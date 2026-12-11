@@ -33,6 +33,11 @@ def test_fs_gty4_cutoff_constants_and_mma_source_cpu() -> None:
         src, in_names = qsa_pf._gqa8_mma_source(bits, qsa_pf._GQA8_MMA_NSG_BY_BITS[bits])
         assert "simdgroup_multiply_accumulate" in src
         assert len(in_names) == (8 if bits == 16 else 12)
+    for bits in (8, 4):
+        src_w, in_names_w = qsa_pf._gqa8_mma_source(bits, 4, has_bf16_window=True)
+        assert "simdgroup_multiply_accumulate" in src_w
+        assert "WinK[" in src_w
+        assert len(in_names_w) == 19
 
 
 @pytest.mark.parametrize(
@@ -164,7 +169,11 @@ def test_indexed_prefill_part_b_dispatch_routing_cpu(
 
         return _run
 
-    monkeypatch.setattr(qsa_pf, "_gqa8_mma_kernel", lambda bits, n_sg: _make_stub("mma", (bits, n_sg)))
+    monkeypatch.setattr(
+        qsa_pf,
+        "_gqa8_mma_kernel",
+        lambda bits, n_sg, has_bf16_window=False: _make_stub("mma", (bits, n_sg, has_bf16_window)),
+    )
     monkeypatch.setattr(qsa_pf, "_gqa8_bf16_kernel", lambda splitk: _make_stub("bf16_partA", (splitk,)))
     monkeypatch.setattr(qsa_pf, "_gqa8_quant_kernel", lambda bits, splitk: _make_stub("quant_partA", (bits, splitk)))
     monkeypatch.setattr(qsa_pf, "_splitk_reduce_kernel", lambda: _make_stub("splitk_reduce", ()))
@@ -192,7 +201,7 @@ def test_indexed_prefill_part_b_dispatch_routing_cpu(
         qsa_pf.indexed_prefill(q, k_bf16, v_bf16, (0,), sel.ends, pad, 0.0625, sel)
         assert events[0][0] == want_tag, f"bf16 T={t_q}: got {events}"
         if want_tag == "mma":
-            assert events[0][1][:2] == (16, 4)
+            assert events[0][1][:3] == (16, 4, False)
 
     for bits_val, k_q, v_q, want_sg in ((8, k_q8, v_q8, 4), (4, k_q4, v_q4, 2)):
         for t_q in (16, 17, 24, 31):
@@ -200,7 +209,7 @@ def test_indexed_prefill_part_b_dispatch_routing_cpu(
             q = mx.zeros((1, 16, t_q, 256), dtype=mx.bfloat16)
             sel = _sel(t_q)
             qsa_pf.indexed_prefill(q, k_q, v_q, (0,), sel.ends, pad, 0.0625, sel, bits=bits_val)
-            assert events == [("mma", (bits_val, want_sg, events[0][1][2]))]
+            assert events == [("mma", (bits_val, want_sg, False, events[0][1][3]))]
 
     # fp32 at bt=16 stays on Split-K (MMA is bf16/fp16 only)
     events.clear()
@@ -209,15 +218,26 @@ def test_indexed_prefill_part_b_dispatch_routing_cpu(
     qsa_pf.indexed_prefill(q_f32, k_bf16, v_bf16, (0,), sel16.ends, pad, 0.0625, sel16)
     assert events[0][0] == "bf16_partA"
 
-    # Quantized with BF16 window overlay stays on general _quant_kernel (has_bf16_window=True)
-    events.clear()
-    q16 = mx.zeros((1, 16, 16, 256), dtype=mx.bfloat16)
+    # Quantized with BF16 window overlay routes to GQA-8 MMA (n_sg=4, has_bf16_window=True)
+    # for bt >= _GQA8_MMA_MIN_BT and falls back to general _quant_kernel for bt < _GQA8_MMA_MIN_BT.
     sink = mx.zeros((1, 8, 2, 256), dtype=mx.bfloat16)
-    qsa_pf.indexed_prefill(
-        q16, k_q4, v_q4, (0,), sel16.ends, pad, 0.0625, sel16,
-        bits=4, k_sink_bf16=sink, v_sink_bf16=sink, sink_lens=mx.array([8], dtype=mx.int32),
-    )
-    assert events[0][0] == "quant_gen" and events[0][1][:2] == (4, True)
+    for bits_val, k_q, v_q in ((4, k_q4, v_q4), (8, k_q8, v_q8)):
+        events.clear()
+        q16 = mx.zeros((1, 16, 16, 256), dtype=mx.bfloat16)
+        qsa_pf.indexed_prefill(
+            q16, k_q, v_q, (0,), sel16.ends, pad, 0.0625, sel16,
+            bits=bits_val, k_sink_bf16=sink, v_sink_bf16=sink, sink_lens=mx.array([8], dtype=mx.int32),
+        )
+        assert events[0][0] == "mma" and events[0][1][:3] == (bits_val, 4, True)
+
+        events.clear()
+        q15 = mx.zeros((1, 16, 15, 256), dtype=mx.bfloat16)
+        sel15 = _sel(15)
+        qsa_pf.indexed_prefill(
+            q15, k_q, v_q, (0,), sel15.ends, pad, 0.0625, sel15,
+            bits=bits_val, k_sink_bf16=sink, v_sink_bf16=sink, sink_lens=mx.array([8], dtype=mx.int32),
+        )
+        assert events[0][0] == "quant_gen" and events[0][1][:2] == (bits_val, True)
 
 
 def test_qsa_call_end_to_end_wiring_and_cpu_safety_cpu(

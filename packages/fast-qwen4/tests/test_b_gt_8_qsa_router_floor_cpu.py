@@ -33,18 +33,19 @@ def _cpu_device():
 
 def test_qsa_batch_b4_slots_1_to_3_integrity_and_drop_pooled_guard_cpu() -> None:
     """`fs-twp1` AC #1: guard `_drop_pooled_bf16` and verify B=4 slots 1..3 stay uncorrupted with index_tail_ring."""
-    # composed_jensen_32b remains strictly b_slots=1
-    with pytest.raises(ValueError, match="composed_jensen_32b QSA indexer requires b_slots=1"):
-        BatchQSAKVCache(
-            4,
-            128,
-            n_kv_heads=2,
-            head_dim=64,
-            index_head_dim=128,
-            compress_ratio=4,
-            indexer_mode="composed_jensen_32b",
-            index_tail_ring=32,
-        )
+    # composed_jensen_32b now supports b_slots >= 2 cleanly (`fs-q28x` Part B)
+    c_comp_b4 = BatchQSAKVCache(
+        4,
+        128,
+        n_kv_heads=2,
+        head_dim=64,
+        index_head_dim=128,
+        compress_ratio=4,
+        indexer_mode="composed_jensen_32b",
+        index_tail_ring=32,
+    )
+    assert c_comp_b4._indexer_32b is not None and c_comp_b4._indexer_32b.b_slots == 4
+    assert c_comp_b4._indexer_32b.mode == "composed_jensen_32b"
 
     # composed_jensen_32b with nonzero left_padding must NEVER drop pooled_keys
     c_pad = BatchQSAKVCache(

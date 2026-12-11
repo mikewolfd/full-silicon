@@ -100,3 +100,43 @@ def test_fused_qsa_indexer_score_cpu_fallback_and_select_wiring_cpu() -> None:
     mx.eval(sel.blocks, sel.complete)
     assert sel.blocks.shape == (2, 6, 8)
     assert indexer.sparse_select_calls == 1
+
+
+def test_fused_qsa_indexer_select_topk_chunked_and_streaming_parity_cpu() -> None:
+    """Verify `fs-1wj2` Part A chunked `T_c` + causal skip + AttnEx streaming Top-K matches exact reference."""
+    q = (mx.random.normal((2, 4, 40, 128)) * 0.4).astype(mx.bfloat16)
+    k = (mx.random.normal((2, 64, 128)) * 0.4).astype(mx.bfloat16)
+    comp = mx.array(
+        [
+            [min(64, (i + 1) * 2) for i in range(40)],
+            [min(64, max(0, i * 2 - 4)) for i in range(40)],
+        ],
+        dtype=mx.int32,
+    )
+    ref_sc = qim._reference_score_and_mask(q, k, comp)
+    ref_blk = qim._select_topk_from_scores(ref_sc, comp, k=8)
+
+    for snc in (None, 16, 24):
+        got_blk = qim.fused_qsa_indexer_select_topk_metal(
+            q,
+            k,
+            comp,
+            k=8,
+            max_t_chunk=12,
+            max_scratch_bytes=4096,
+            stream_n_chunk=snc,
+        )
+        mx.eval(ref_sc, ref_blk, got_blk)
+        rb = np.asarray(ref_blk, dtype=np.int32)
+        gb = np.asarray(got_blk, dtype=np.int32)
+        rs = np.asarray(ref_sc, dtype=np.float32)
+        assert gb.shape == (2, 40, 8)
+        for bi in range(2):
+            for ti in range(40):
+                s_ref = {int(x) for x in rb[bi, ti] if x >= 0}
+                s_got = {int(x) for x in gb[bi, ti] if x >= 0}
+                if s_ref != s_got:
+                    diff_r = sorted(rs[bi, ti, x] for x in (s_ref - s_got))
+                    diff_g = sorted(rs[bi, ti, x] for x in (s_got - s_ref))
+                    assert len(s_ref) == len(s_got)
+                    assert all(abs(a - b) <= 1e-5 for a, b in zip(diff_r, diff_g))

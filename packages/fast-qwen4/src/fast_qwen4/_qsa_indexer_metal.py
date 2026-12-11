@@ -12,12 +12,20 @@ from functools import lru_cache
 import math
 
 import mlx.core as mx
+import numpy as np
+
+from fast_shared.topk_metal import (
+    hist11_fp16bin_topk_f32_metal,
+    should_use_hist11_topk_metal,
+)
 
 QSA_INDEXER_METAL_HEADS: int = 4
 QSA_INDEXER_METAL_HEAD_DIM: int = 128
 QSA_INDEXER_METAL_MIN_T: int = 32
 QSA_INDEXER_METAL_MIN_N: int = 1024
 QSA_INDEXER_METAL_MIN_BT: int = 64
+QSA_INDEXER_MAX_T_CHUNK: int = 256
+QSA_INDEXER_MAX_SCRATCH_BYTES: int = 8 * 1024 * 1024
 
 _INV_SQRT_128: float = 1.0 / math.sqrt(128.0)
 _METAL_AVAILABLE: bool | None = None
@@ -62,6 +70,26 @@ def _build_qsa_indexer_score_bf16_mma_kernel():
 #include <metal_simdgroup_matrix>
 using namespace metal;
 constant constexpr float INV_SQRT_128 = {_INV_SQRT_128:.10f}f;
+inline void _qsa_sg_load_bf8x8(
+    thread simdgroup_matrix<bfloat, 8, 8>& m,
+    const device bfloat* ptr,
+    ulong stride,
+    uint /*my_row*/,
+    uint /*my_col*/
+) {{
+    simdgroup_load(m, ptr, stride);
+}}
+inline void _qsa_sg_load_bf8x8(
+    thread simdgroup_matrix<bfloat, 8, 8>& m,
+    const constant bfloat* ptr,
+    ulong stride,
+    uint my_row,
+    uint my_col
+) {{
+    const ulong off = ulong(my_row) * stride + ulong(my_col);
+    m.thread_elements()[0] = ptr[off];
+    m.thread_elements()[1] = ptr[off + 1ul];
+}}
 """
     source = """
     constexpr uint BM = 32u;
@@ -108,7 +136,7 @@ constant constexpr float INV_SQRT_128 = {_INV_SQRT_128:.10f}f;
     threadgroup bfloat K_sh[BN * K_STRIDE];
     threadgroup float sg_out[4 * 512];
 
-    const device bfloat* k_base = K + size_t(b_idx) * size_t(N) * size_t(D);
+    auto k_base = K + size_t(b_idx) * size_t(N) * size_t(D);
     const uint k_row_in_step = tid >> 4;
     const uint k_col0 = (tid & 15u) * 8u;
     #pragma unroll
@@ -116,7 +144,7 @@ constant constexpr float INV_SQRT_128 = {_INV_SQRT_128:.10f}f;
         uint nr = s * 8u + k_row_in_step;
         uint dst = nr * K_STRIDE + k_col0;
         if (nr < nmax) {
-            const device bfloat* src = k_base + size_t(n0 + nr) * size_t(D) + size_t(k_col0);
+            auto src = k_base + size_t(n0 + nr) * size_t(D) + size_t(k_col0);
             #pragma unroll
             for (uint c = 0u; c < 8u; ++c) K_sh[dst + c] = src[c];
         } else {
@@ -129,6 +157,9 @@ constant constexpr float INV_SQRT_128 = {_INV_SQRT_128:.10f}f;
     const uint sg_m = sg >> 1;
     const uint sg_n = sg & 1u;
     const bool full_m = (sg_m * 16u + 16u) <= tmax;
+    const uint qid = lane >> 2;
+    const uint my_row = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint my_col = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 
     float relu_sum[16];
     #pragma unroll
@@ -142,7 +173,7 @@ constant constexpr float INV_SQRT_128 = {_INV_SQRT_128:.10f}f;
     threadgroup float* my_out = &sg_out[sg * 512u];
 
     for (uint h = 0u; h < 4u; ++h) {
-        const device bfloat* qh_base = Q + q_b_off + size_t(h) * size_t(T) * size_t(D);
+        auto qh_base = Q + q_b_off + size_t(h) * size_t(T) * size_t(D);
 
         simdgroup_matrix<float, 8, 8> acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_matrix<float, 8, 8> acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -154,14 +185,14 @@ constant constexpr float INV_SQRT_128 = {_INV_SQRT_128:.10f}f;
         simdgroup_matrix<float, 8, 8> acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         if (full_m) {
-            const device bfloat* q_r0 = qh_base + size_t(t0 + sg_m * 16u + 0u) * size_t(D);
-            const device bfloat* q_r1 = qh_base + size_t(t0 + sg_m * 16u + 8u) * size_t(D);
+            auto q_r0 = qh_base + size_t(t0 + sg_m * 16u + 0u) * size_t(D);
+            auto q_r1 = qh_base + size_t(t0 + sg_m * 16u + 8u) * size_t(D);
             #pragma unroll
             for (uint k = 0u; k < D; k += 8u) {
                 simdgroup_matrix<bfloat, 8, 8> mq0, mq1;
                 simdgroup_matrix<bfloat, 8, 8> mk0, mk1, mk2, mk3;
-                simdgroup_load(mq0, q_r0 + k, D);
-                simdgroup_load(mq1, q_r1 + k, D);
+                _qsa_sg_load_bf8x8(mq0, q_r0 + k, D, my_row, my_col);
+                _qsa_sg_load_bf8x8(mq1, q_r1 + k, D, my_row, my_col);
                 simdgroup_load(mk0, &K_sh[k_c0 + k], K_STRIDE, ulong2(0, 0), true);
                 simdgroup_load(mk1, &K_sh[k_c1 + k], K_STRIDE, ulong2(0, 0), true);
                 simdgroup_load(mk2, &K_sh[k_c2 + k], K_STRIDE, ulong2(0, 0), true);
@@ -325,12 +356,207 @@ def fused_qsa_indexer_score_and_mask_metal(
     return scores
 
 
+def _select_topk_from_scores(
+    scores: mx.array,
+    complete: mx.array,
+    k: int,
+) -> mx.array:
+    """Select exact top-`k` valid block indices `< complete` from `[B, T, N]` FP32 scores."""
+    n_rows = int(scores.shape[0]) * int(scores.shape[1])
+    n_cols = int(scores.shape[2])
+    if should_use_hist11_topk_metal(n_rows, n_cols, k):
+        return hist11_fp16bin_topk_f32_metal(scores, complete, k=k)
+    if n_cols < k:
+        scores = mx.pad(
+            scores,
+            [(0, 0), (0, 0), (0, k - n_cols)],
+            constant_values=-mx.inf,
+        )
+    blocks = mx.argpartition(scores, kth=-k, axis=-1)[..., -k:]
+    return mx.where(blocks < complete[..., None], blocks.astype(mx.int32), mx.array(-1, dtype=mx.int32))
+
+
+def _stream_topk_over_n_tiles(
+    q_slice: mx.array,
+    k_slice: mx.array,
+    comp_slice: mx.array,
+    *,
+    k: int,
+    n_eff: int,
+    n_chunk: int,
+    force_metal: bool,
+) -> mx.array:
+    """AttnEx-style streaming Top-K over `N` tiles `[ns, ne)` with bounded `[1, T_c, n_chunk]` scratch."""
+    t_c = int(q_slice.shape[2])
+    run_vals = mx.full((1, t_c, k), -mx.inf, dtype=mx.float32)  # guard: allow-fp32
+    run_idx = mx.full((1, t_c, k), -1, dtype=mx.int32)
+    for ns in range(0, n_eff, n_chunk):
+        ne = min(n_eff, ns + n_chunk)
+        n_len = ne - ns
+        comp_rel = mx.minimum(mx.maximum(comp_slice - ns, 0), n_len)
+        tile_sc = fused_qsa_indexer_score_and_mask_metal(
+            q_slice,
+            k_slice[:, ns:ne, :],
+            comp_rel,
+            force_metal=force_metal,
+        )
+        if n_len <= k:
+            tile_idx_rel = mx.broadcast_to(
+                mx.arange(n_len, dtype=mx.int32)[None, None, :], (1, t_c, n_len)
+            )
+            valid_rel = tile_idx_rel < comp_rel[..., None]
+            tile_vals = mx.where(valid_rel, tile_sc, -mx.inf)
+            tile_idx = mx.where(valid_rel, tile_idx_rel + ns, mx.array(-1, dtype=mx.int32))
+        else:
+            tile_idx_rel = _select_topk_from_scores(tile_sc, comp_rel, k)
+            valid_rel = tile_idx_rel >= 0
+            safe_rel = mx.where(valid_rel, tile_idx_rel, 0)
+            tile_vals = mx.where(
+                valid_rel,
+                mx.take_along_axis(tile_sc, safe_rel, axis=-1),
+                -mx.inf,
+            )
+            tile_idx = mx.where(valid_rel, tile_idx_rel + ns, mx.array(-1, dtype=mx.int32))
+
+        cand_vals = mx.concatenate([run_vals, tile_vals], axis=-1)
+        cand_idx = mx.concatenate([run_idx, tile_idx], axis=-1)
+        pick = mx.argpartition(cand_vals, kth=-k, axis=-1)[..., -k:]
+        run_vals = mx.take_along_axis(cand_vals, pick, axis=-1)
+        run_idx = mx.take_along_axis(cand_idx, pick, axis=-1)
+        mx.eval(run_vals, run_idx)  # guard: allow-eval
+    return run_idx
+
+
+def fused_qsa_indexer_select_topk_metal(
+    query: mx.array,
+    pooled: mx.array,
+    complete: mx.array,
+    *,
+    k: int,
+    max_t_chunk: int = QSA_INDEXER_MAX_T_CHUNK,
+    max_scratch_bytes: int = QSA_INDEXER_MAX_SCRATCH_BYTES,
+    stream_n_chunk: int | None = None,
+    force_metal: bool = False,
+) -> mx.array:
+    """Chunked (`T_c <= 256`) + causal upper-tile-skip + AttnEx streaming Top-K block selection (`fs-1wj2`).
+
+    Prevents `[B, T, N]` (`16 GiB` at `128K`) FP32 score-matrix OOMs by bounding peak intermediate
+    indexer scratch to `<= max_scratch_bytes` (`16 MiB` default, `<= 32 MiB` including Top-K scratch)
+    while preserving exact Top-K block parity across `B >= 1` and `L = 2K..128K+`.
+    """
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    if query.ndim != 4 or pooled.ndim != 3:
+        raise ValueError(
+            f"Expected query [B, H, T, D] and pooled [B, N, D]; got {query.shape}, {pooled.shape}"
+        )
+    b_sz, _h_sz, t_sz, d_sz = (int(x) for x in query.shape)
+    b_k, n_sz, d_k = (int(x) for x in pooled.shape)
+    if b_sz != b_k or d_sz != d_k:
+        raise ValueError(f"Mismatched query {query.shape} and pooled {pooled.shape}")
+    if tuple(int(x) for x in complete.shape) != (b_sz, t_sz):
+        raise ValueError(f"Expected complete shape {(b_sz, t_sz)}, got {complete.shape}")
+    if b_sz == 0 or t_sz == 0 or n_sz == 0:
+        return mx.full((b_sz, t_sz, k), -1, dtype=mx.int32)
+
+    t_cap = max(1, min(int(max_t_chunk), t_sz))
+    budget = max(4096, int(max_scratch_bytes))
+    if stream_n_chunk is not None and int(stream_n_chunk) < 1:
+        raise ValueError(f"stream_n_chunk must be >= 1, got {stream_n_chunk}")
+
+    # Fast zero-sync single-shot path when the entire `[B, T, N]` score tensor fits comfortably in budget.
+    if stream_n_chunk is None and (b_sz * t_sz * n_sz * 4) <= budget:
+        scores = fused_qsa_indexer_score_and_mask_metal(
+            query, pooled, complete, force_metal=force_metal
+        )
+        return _select_topk_from_scores(scores, complete, k)
+
+    comp_i32 = mx.contiguous(complete.astype(mx.int32))
+    comp_np = np.asarray(comp_i32, dtype=np.int32)
+    idx_k_np = np.arange(k, dtype=np.int32)[None, :]
+
+    # Assemble chunks into a single host buffer while keeping Metal GPU scratch strictly
+    # bounded to `<= max_scratch_bytes` (zero `[B, T, k]` Metal doubling from `slice_update`/`concatenate`).
+    out_np = np.full((b_sz, t_sz, k), -1, dtype=np.int32)
+
+    for bi in range(b_sz):
+        q_b = query[bi : bi + 1]
+        k_b = pooled[bi : bi + 1]
+        c_b = comp_i32[bi : bi + 1]
+        c_b_np = comp_np[bi]
+        t0 = 0
+        while t0 < t_sz:
+            probe_hi = min(t_sz, t0 + t_cap)
+            probe_max_c = min(n_sz, int(np.max(c_b_np[t0:probe_hi])))
+            if probe_max_c <= 0:
+                t0 = probe_hi
+                continue
+            if probe_max_c <= k:
+                c_sl = c_b_np[t0:probe_hi, None]
+                out_np[bi, t0:probe_hi] = np.where(idx_k_np < c_sl, idx_k_np, -1)
+                t0 = probe_hi
+                continue
+
+            # Pick largest BM=32-aligned T_c <= t_cap whose `[1, T_c, n_eff]` FP32 score fits in budget.
+            raw_t_fit = budget // max(1, probe_max_c * 4)
+            if raw_t_fit >= 32:
+                t_fit = (raw_t_fit // 32) * 32
+            else:
+                t_fit = min(32, t_cap)
+            t_c = min(t_cap, max(1, t_fit), t_sz - t0)
+            t1 = t0 + t_c
+            n_eff = min(n_sz, int(np.max(c_b_np[t0:t1])))
+            if n_eff <= 0:
+                t0 = t1
+                continue
+            if n_eff <= k:
+                c_sl = c_b_np[t0:t1, None]
+                out_np[bi, t0:t1] = np.where(idx_k_np < c_sl, idx_k_np, -1)
+                t0 = t1
+                continue
+
+            q_chunk = q_b[:, :, t0:t1, :]
+            c_chunk = c_b[:, t0:t1]
+            if stream_n_chunk is not None:
+                eff_n_chunk = int(stream_n_chunk)
+            elif (t_c * n_eff * 4) > budget:
+                eff_n_chunk = max(k, ((budget // max(1, t_c * 4)) // 64) * 64)
+                eff_n_chunk = max(k, eff_n_chunk)
+            else:
+                eff_n_chunk = n_eff
+
+            if eff_n_chunk < n_eff:
+                blk = _stream_topk_over_n_tiles(
+                    q_chunk,
+                    k_b,
+                    c_chunk,
+                    k=k,
+                    n_eff=n_eff,
+                    n_chunk=eff_n_chunk,
+                    force_metal=force_metal,
+                )
+            else:
+                sc = fused_qsa_indexer_score_and_mask_metal(
+                    q_chunk,
+                    k_b[:, :n_eff, :],
+                    c_chunk,
+                    force_metal=force_metal,
+                )
+                blk = _select_topk_from_scores(sc, c_chunk, k)
+            out_np[bi, t0:t1] = np.asarray(blk[0], dtype=np.int32)
+            t0 = t1
+    return mx.array(out_np, dtype=mx.int32)
+
+
 __all__ = [
     "QSA_INDEXER_METAL_HEADS",
     "QSA_INDEXER_METAL_HEAD_DIM",
     "QSA_INDEXER_METAL_MIN_BT",
     "QSA_INDEXER_METAL_MIN_N",
     "QSA_INDEXER_METAL_MIN_T",
+    "QSA_INDEXER_MAX_T_CHUNK",
+    "QSA_INDEXER_MAX_SCRATCH_BYTES",
     "fused_qsa_indexer_score_and_mask_metal",
+    "fused_qsa_indexer_select_topk_metal",
     "should_use_qsa_indexer_score_metal",
 ]
