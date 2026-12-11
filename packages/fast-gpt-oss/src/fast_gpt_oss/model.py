@@ -36,7 +36,11 @@ from .kernels import (
     MOE_NAX_MIN_TOKENS,
     KernelSpec,
     build_kernels,
+    hydragen_num_splits,
+    max_cold_tiles,
+    max_hot_tiles,
     max_nax_tiles,
+    max_total_moe_tiles,
 )
 from .tokenizer import FULL_VOCAB_SIZE, O200kVocabRemapper
 
@@ -229,7 +233,7 @@ class GptOssConfig:
             layer_types=tuple(raw.get("layer_types") or default_types),
         )
 
-    def to_kernel_spec(self, *, moe_hot_threshold: int = 8) -> KernelSpec:
+    def to_kernel_spec(self, *, moe_hot_threshold: int = 4) -> KernelSpec:
         return KernelSpec(
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size,
@@ -657,8 +661,8 @@ class FastGptOssModel:
         self._b1_moe_combine_c = _get_compiled_b1_moe_combine()
         self._nax_moe_combine_c = _get_compiled_nax_moe_combine()
         self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
-        self._moe_hot_threshold = 8
-        self._moe_tile_chunk_tokens = 256
+        self._moe_hot_threshold = 4
+        self._moe_tile_chunk_tokens = 2048
         self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
         self._moe_nax_bm64_min_tokens = MOE_NAX_BM64_MIN_TOKENS
         self._nax_params_cache: dict[tuple[int, int], Any] = {}
@@ -1296,17 +1300,18 @@ class FastGptOssModel:
         n_tok = int(pn_2d.shape[0])
         n_assign = n_tok * 4
         hot_thresh = int(self._moe_hot_threshold)
-        max_hot = n_assign // (hot_thresh + 1)
-        max_cold = min(self.num_local_experts, n_assign)
-        grid_y = max(1, max_hot + max_cold)
+        max_hot = max_hot_tiles(n_assign, self.num_local_experts, hot_thresh)
+        max_cold = max_cold_tiles(n_assign, self.num_local_experts)
+        grid_y = max_total_moe_tiles(n_assign, self.num_local_experts, 32)
         hot_meta_len = max(1, max_hot) * 3
         cold_meta_len = max(1, max_cold) * 3
         ntok_arr = mx.array([n_tok], dtype=mx.uint32)
+        bt_tg = 32 if (n_tok <= 8 and self.num_local_experts <= 32) else 256
 
         tok_idx, slot_idx, rweights, hot_meta, cold_meta, meta_counts = self.kernels["moe_build_tiles"](  # guard: allow-fp32
             inputs=[inds_2d.astype(mx.uint32), scores_2d.astype(mx.float32), ntok_arr],
-            grid=(32, 1, 1),
-            threadgroup=(32, 1, 1),
+            grid=(bt_tg, 1, 1),
+            threadgroup=(bt_tg, 1, 1),
             output_shapes=[(n_assign,), (n_assign,), (n_assign,), (hot_meta_len,), (cold_meta_len,), (2,)],
             output_dtypes=[mx.uint32, mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32],
         )
@@ -1324,10 +1329,11 @@ class FastGptOssModel:
             output_shapes=[(n_tok, 4, self.H)],
             output_dtypes=[mx.float32],
         )[0]
+        red_gx = (((self.H // 4) + 31) // 32) * 32
         return self.kernels["moe_reduce4_resid_bf16"](
             inputs=[y_slots, h_2d],
-            grid=(self.H // 4, n_tok, 1),
-            threadgroup=(16, 1, 1),
+            grid=(red_gx, n_tok, 1),
+            threadgroup=(32, 1, 1),
             output_shapes=[(n_tok, self.H)],
             output_dtypes=[mx.bfloat16],
         )[0]
@@ -1412,7 +1418,7 @@ class FastGptOssModel:
         if (
             self.H % 64 != 0
             or self.d_ff % 64 != 0
-            or not (1 <= self.num_local_experts <= 32)
+            or not (1 <= self.num_local_experts <= 256)
             or int(getattr(self, "num_experts_per_tok", 4)) != 4
         ):
             return False
@@ -1457,8 +1463,8 @@ class FastGptOssModel:
         kernels = self.kernels
         tok_idx, slot_idx, rweights, tile_meta, tile_cnt = kernels["moe_build_nax_tiles"](  # guard: allow-fp32
             inputs=[inds_u32, scores_f32, params],
-            grid=(32, 1, 1),
-            threadgroup=(32, 1, 1),
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
             output_shapes=[(n_assign,), (n_assign,), (n_assign,), (max_t * 3,), (1,)],
             output_dtypes=[mx.uint32, mx.uint32, mx.float32, mx.uint32, mx.uint32],
         )
@@ -1476,10 +1482,11 @@ class FastGptOssModel:
             output_shapes=[(n_tok, 4, self.H)],
             output_dtypes=[mx.float32],
         )[0]
+        red_gx = (((self.H // 4) + 31) // 32) * 32
         return kernels["moe_reduce4_resid_bf16"](
             inputs=[y_slots, h_bf16],
-            grid=(self.H // 4, n_tok, 1),
-            threadgroup=(16, 1, 1),
+            grid=(red_gx, n_tok, 1),
+            threadgroup=(32, 1, 1),
             output_shapes=[(n_tok, self.H)],
             output_dtypes=[mx.bfloat16],
         )[0]
@@ -2255,8 +2262,10 @@ class FastGptOssModel:
         suf_lens_arr = batch_cache["suf_lens_arr"]
         swa_init_lens_arr = batch_cache["swa_init_lens_arr"]
         rope_pos_arr = batch_cache["rope_pos_arr"]
+        use_nax_p1 = bool(self._is_m5_nax_moe and "hydragen_p1_nax" in self.kernels)
+        num_sys_splits = hydragen_num_splits(b_sz, l_sys, is_nax=use_nax_p1) if has_sys else 0
         p_hyd_p1 = mx.array([b_sz, l_sys, self.scale_u32], dtype=mx.uint32)
-        p_hyd_p2 = mx.array([cap_full, suf_max, dec_cnt + 1, self.scale_u32, has_sys], dtype=mx.uint32)
+        p_hyd_p2 = mx.array([cap_full, suf_max, dec_cnt + 1, self.scale_u32, num_sys_splits], dtype=mx.uint32)
         p_swa = mx.array([self.swa, end_mod, dec_cnt, self.scale_u32], dtype=mx.uint32)
 
         h = self.embed(tokens_1d)
@@ -2291,20 +2300,22 @@ class FastGptOssModel:
                 if skip_lm_head and li == last_layer_idx:
                     break
                 if has_sys:
-                    if self._is_m5_nax_moe and "hydragen_p1_nax" in self.kernels:
+                    o_sys_shape = (b_sz, self.n_q, self.hd) if num_sys_splits == 1 else (b_sz, num_sys_splits, self.n_q, self.hd)
+                    lse_sys_shape = (b_sz, self.n_q) if num_sys_splits == 1 else (b_sz, num_sys_splits, self.n_q)
+                    if use_nax_p1:
                         o_sys, lse_sys = self.kernels["hydragen_p1_nax"](  # guard: allow-fp32
                             inputs=[q, bc_l["k_sys"], bc_l["v_sys"], p_hyd_p1],
-                            grid=(((b_sz + 7) // 8) * 128, self.n_kv, 1),
+                            grid=(((b_sz + 7) // 8) * 128, self.n_kv, num_sys_splits),
                             threadgroup=(128, 1, 1),
-                            output_shapes=[(b_sz, self.n_q, self.hd), (b_sz, self.n_q)],
+                            output_shapes=[o_sys_shape, lse_sys_shape],
                             output_dtypes=[mx.float16, mx.float32],
                         )
                     else:
                         o_sys, lse_sys = self.kernels["hydragen_p1_mma"](  # guard: allow-fp32
                             inputs=[q, bc_l["k_sys"], bc_l["v_sys"], p_hyd_p1],
-                            grid=(((b_sz + 3) // 4) * 128, self.n_kv, 1),
+                            grid=(((b_sz + 3) // 4) * 128, self.n_kv, num_sys_splits),
                             threadgroup=(128, 1, 1),
-                            output_shapes=[(b_sz, self.n_q, self.hd), (b_sz, self.n_q)],
+                            output_shapes=[o_sys_shape, lse_sys_shape],
                             output_dtypes=[mx.float16, mx.float32],
                         )
                 else:
