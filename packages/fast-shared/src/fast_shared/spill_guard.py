@@ -1999,6 +1999,24 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
                 hot_path="L5 MoE sparse grouped integer-LUT (fs-82ev)",
                 t_metal="bfloat16_t",
             )
+            ctx.capture_one(
+                f"l5_sparse_grp_lut_bt{bt}_r{r}_dg1_scat_bf16",
+                lm,
+                lambda bt=bt, r=r: lm._get_l5_sparse_grouped_lut_kernel(
+                    bt, r, True, True, True, dual_grid=True, use_out_scatter=True
+                ),
+                hot_path="L5 MoE sparse grouped integer-LUT epilogue scatter (fs-l55r)",
+                t_metal="bfloat16_t",
+            )
+    ctx.capture_one(
+        "l5_sparse_grp_reg_bt4_r4_dg1_scat_f32",
+        lm,
+        lambda: lm._get_l5_sparse_grouped_kernel(
+            4, 4, 8, 2, True, True, True, dual_grid=True, use_out_scatter=True
+        ),
+        hot_path="L5 MoE sparse grouped reg FP32 epilogue scatter (fs-l55r)",
+        t_metal="float",
+    )
     for r, kl, rn, dt, tname in (
         (3, 8, 2, "bf16", "bfloat16_t"),
         (4, 8, 2, "fp16", "half"),
@@ -2048,6 +2066,17 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
                     hot_path="L5 Prefill / B>=5 MMA",
                     t_metal="bfloat16_t",
                 )
+    for bm in (16, 32):
+        for r in (4, 5):
+            ctx.capture_one(
+                f"l5_mma_grouped_bm{bm}_r{r}_dg1_scat_bf16",
+                lm,
+                lambda bm=bm, r=r: lm._get_l5_mma_kernel(
+                    "grouped", bm, 64, r, True, True, mx.bfloat16, True, dual_grid=True, use_out_scatter=True
+                ),
+                hot_path="L5 MoE MMA grouped epilogue scatter (fs-l55r)",
+                t_metal="bfloat16_t",
+            )
     for em in ("fast", "accurate"):
         for r in (4, 5):
             ctx.capture_one(
@@ -2088,6 +2117,30 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
         min_gpu_generation="apple10",
         requires_metal4=True,
     )
+    for bm, wm in ((16, 1), (32, 2), (64, 2)):
+        ctx.capture_one(
+            f"l5_naxtile_grp_bm{bm}_r4_dg1_scat_bf16",
+            lm,
+            lambda bm=bm, wm=wm: lm._get_l5_naxtile_kernel(
+                mode_kind="grouped",
+                bm=bm,
+                bn=64,
+                wm=wm,
+                wn=2,
+                sk=32,
+                box_bits=4,
+                symmetric=True,
+                use_subgain=True,
+                dtype=mx.bfloat16,
+                use_explicit_lhs=True,
+                dual_grid=True,
+                use_out_scatter=True,
+            ),
+            hot_path="L5 Apple10 NAXTile grouped epilogue scatter (fs-l55r)",
+            t_metal="bfloat16_t",
+            min_gpu_generation="apple10",
+            requires_metal4=True,
+        )
 
 
 def _collect_fast_shared_l5_d8(ctx: _CollectorCtx) -> None:
@@ -2152,6 +2205,20 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
         t_metal="uint",
     )
     ctx.capture_one(
+        "e8_tile_builder_count_mt",
+        e8,
+        lambda: e8._get_tile_builder_count_mt_kernel(),
+        hot_path="E8 MoE multi-TG sorted tile builder Pass 1 (fs-l55r)",
+        t_metal="uint",
+    )
+    ctx.capture_one(
+        "e8_tile_builder_emit_mt",
+        e8,
+        lambda: e8._get_tile_builder_emit_mt_kernel(),
+        hot_path="E8 MoE multi-TG sorted tile builder Pass 2 (fs-l55r)",
+        t_metal="uint",
+    )
+    ctx.capture_one(
         "e8_swiglu_fwht64_bf16",
         e8,
         lambda: e8._get_swiglu_fwht64_kernel(mx.bfloat16, mx.bfloat16, False),
@@ -2192,7 +2259,42 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
                 t_metal="bfloat16_t",
                 buf_overrides=e8_ov,
             )
+    for bt in (2, 4):
+        ctx.capture_one(
+            f"e8_dense_reg_bt{bt}_3b_bf16",
+            e8,
+            lambda bt=bt: e8._get_sparse_grouped_kernel(bt, 3, 16, True, False, mode_kind="dense"),
+            hot_path="E8 dense Apple9 reg bypass (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+        )
+    for bits, cl in ((3, False), (2, True)):
+        ctx.capture_one(
+            f"e8_sparse_grp_bt4_{bits}b_cl{int(cl)}_scat_bf16",
+            e8,
+            lambda bits=bits, cl=cl: e8._get_sparse_grouped_kernel(
+                4,
+                bits,
+                8,
+                True,
+                True,
+                cl1152=cl,
+                compand_mode="wc1_c" if (bits == 2 and cl) else "none",
+                use_out_scatter=True,
+            ),
+            hot_path="E8 MoE sparse grouped epilogue scatter (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+        )
     for bm in (16, 32):
+        ctx.capture_one(
+            f"e8_dense_mma_bm{bm}_3b_bf16",
+            e8,
+            lambda bm=bm: e8._get_mma_grouped_kernel(bm, 64, 3, True, mx.bfloat16, False, mode_kind="dense"),
+            hot_path="E8 dense Apple9 MMA bypass (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+        )
         for bits, cl in ((3, False), (2, True)):
             ctx.capture_one(
                 f"e8_mma_grp_bm{bm}_{bits}b_cl{int(cl)}_bf16",
@@ -2201,6 +2303,16 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
                     bm, 64, bits, True, mx.bfloat16, True, cl1152=cl
                 ),
                 hot_path="E8 MoE MMA prefill",
+                t_metal="bfloat16_t",
+                buf_overrides=e8_ov,
+            )
+            ctx.capture_one(
+                f"e8_mma_grp_bm{bm}_{bits}b_cl{int(cl)}_scat_bf16",
+                e8,
+                lambda bm=bm, bits=bits, cl=cl: e8._get_mma_grouped_kernel(
+                    bm, 64, bits, True, mx.bfloat16, True, cl1152=cl, use_out_scatter=True
+                ),
+                hot_path="E8 MoE MMA grouped epilogue scatter (fs-l55r)",
                 t_metal="bfloat16_t",
                 buf_overrides=e8_ov,
             )
@@ -2225,6 +2337,29 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
         min_gpu_generation="apple10",
         requires_metal4=True,
     )
+    for bm, wm in ((16, 1), (32, 2), (64, 2)):
+        ctx.capture_one(
+            f"e8_naxtile_grp_bm{bm}_3b_scat_bf16",
+            e8,
+            lambda bm=bm, wm=wm: e8._get_e8_naxtile_kernel(
+                mode_kind="grouped",
+                bm=bm,
+                bn=64,
+                wm=wm,
+                wn=2,
+                sk=32,
+                bits=3,
+                symmetric=True,
+                dtype=mx.bfloat16,
+                use_explicit_lhs=True,
+                use_out_scatter=True,
+            ),
+            hot_path="E8 Apple10 NAXTile grouped epilogue scatter (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+            min_gpu_generation="apple10",
+            requires_metal4=True,
+        )
 
 
 def _collect_fast_shared_kv_decode_metal(ctx: _CollectorCtx) -> None:
@@ -2937,6 +3072,140 @@ def _collect_fast_shared_moe_qmv_metal(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t"},
         buf_overrides=mq_ov,
     )
+    ov_st = {
+        "expert_ids": "const device uint*",
+        "params": "const device uint*",
+        "order": "device uint*",
+        "tile_meta": "device uint*",
+        "tile_count": "device uint*",
+    }
+    ov_bt4 = {
+        **mq_ov,
+        "order": "const device uint*",
+        "tile_meta": "const device uint*",
+        "tile_count": "const device uint*",
+        "n_hot_buf": "const device uint*",
+    }
+    for n_pad in (64, 256, 512, 1024):
+        ctx.capture_one(
+            f"moe_sort_tile_p{n_pad}_m9",
+            mq,
+            lambda n_pad=n_pad: mq._build_bt4_sort_tile_kernel(n_pad, mma_min=9),
+            hot_path="MoE bt4/Zipf-Split bitonic sort-tile (fs-zku3)",
+            t_metal="uint",
+            buf_overrides=ov_st,
+        )
+    for tag, k_dim, i_dim, act in (("qwen4", 2048, 512, "silu"), ("gemma4", 2816, 704, "geglu")):
+        for btag, bits in (("q4", 4), ("q3", 3), ("mix", (4, 3))):
+            ctx.capture_one(
+                f"moe_bt4_gu_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits, act=act: mq._build_bt4_gate_up_act_kernel(
+                    k_dim, i_dim, bits, act=act, lhs_div=8
+                ),
+                hot_path="MoE bt4 sparse-grouped gate+up+act (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+            ctx.capture_one(
+                f"moe_bt4_dn_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits: mq._build_bt4_down_scatter_kernel(
+                    i_dim, k_dim, bits
+                ),
+                hot_path="MoE bt4 sparse-grouped down scatter (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+            ctx.capture_one(
+                f"moe_zsplit_gu_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits, act=act: mq._build_zipf_split_bk64_kernel(
+                    k_dim, 0, bits, is_gu_fused=True, interm_dim=i_dim, act=act, lhs_div=8
+                ),
+                hot_path="MoE Zipf-Split BK=64 gate+up+act (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+            ctx.capture_one(
+                f"moe_zsplit_dn_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits: mq._build_zipf_split_bk64_kernel(
+                    i_dim, k_dim, bits, is_gu_fused=False, lhs_div=1, scatter_out=True
+                ),
+                hot_path="MoE Zipf-Split BK=64 down scatter (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+
+
+def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
+    import mlx.core as mx  # noqa: PLC0415
+    from fast_shared import moe_xort_mixed_metal as omx
+
+    base_ov = {
+        "x": "const device bfloat16_t*",
+        "packed": "const device uint*",
+        "meta": "const device uint*",
+        "pal_dev": "const device half*",
+        "w_hot": "const device uint*",
+        "bias": "const device half*",
+        "lhs_indices": "const device uint*",
+        "rhs_indices": "const device uint*",
+        "params": "const device uint*",
+        "out": "device bfloat16_t*",
+    }
+    for depth in (12, 14):
+        for hf in ("none", "mxfp4", "affine_q4_g64"):
+            ov = dict(base_ov)
+            tdefs = {"T": "bfloat16_t", "ScalarT": "half"}
+            if hf == "mxfp4":
+                ov["s_hot"] = "const device uchar*"
+            elif hf == "affine_q4_g64":
+                ov["s_hot"] = "const device bfloat16_t*"
+                ov["b_hot"] = "const device bfloat16_t*"
+                tdefs["ScaleT"] = "bfloat16_t"
+            for km in (False, True):
+                ctx.capture_one(
+                    f"omx_xort_qmv_L{depth}_{hf}_m{int(km)}_bf16",
+                    omx,
+                    lambda depth=depth, hf=hf, km=km: omx._get_omx_xort_qmv_kernel(
+                        mx,
+                        L=depth,
+                        hot_format=hf,
+                        k_lanes=8,
+                        rn=2,
+                        tg_simds=2,
+                        k_mod64=km,
+                        has_bias=True,
+                        dtype_tag="bf16_f16",
+                    ),
+                    hot_path="oMX-XORT Mixed Hot+XORT MoE QMV",
+                    t_metal="bfloat16_t",
+                    template_defs=tdefs,
+                    buf_overrides=ov,
+                )
+            for act in ("clamped_swiglu", "swiglu", "geglu"):
+                ctx.capture_one(
+                    f"omx_xort_fgu_L{depth}_{hf}_{act}_split_bf16",
+                    omx,
+                    lambda depth=depth, hf=hf, act=act: omx._get_omx_xort_fused_gu_act_kernel(
+                        mx,
+                        L=depth,
+                        hot_format=hf,
+                        act=act,
+                        gu_layout="split",
+                        k_lanes=8,
+                        tg_simds=2,
+                        k_mod64=True,
+                        has_bias=True,
+                        dtype_tag="bf16_f16",
+                    ),
+                    hot_path="oMX-XORT Mixed Hot+XORT Fused Gate-Up-Act",
+                    t_metal="bfloat16_t",
+                    template_defs=tdefs,
+                    buf_overrides=ov,
+                )
 
 
 def _collect_fast_shared_exact_linear_kernels(ctx: _CollectorCtx) -> None:
@@ -3295,6 +3564,40 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
         t_metal="half",
         buf_overrides=vp_ov,
     )
+    ctx.capture_one(
+        "gw1b_maxsim_batch_u4_max",
+        vp,
+        lambda: vp._build_gw1b_maxsim_batch_kernel(512, agg_max=True),
+        hot_path="vpack GW1B batched MaxSim agg=max (fs-r3b0)",
+        t_metal="float",
+        buf_overrides={
+            **vp_ov,
+            "q_bits": "const device uint*",
+            "q_norm": "const device float*",
+            "q_const": "const device float*",
+            "d_bits": "const device uint*",
+            "d_norms": "const device half*",
+            "doc_offsets": "const device int*",
+            "q_toks_param": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "pq4d_c16_maxsim_q16_max",
+        vp,
+        lambda: vp._build_pq4d_c16_maxsim_kernel(512, use_scale_bias=False, agg_max=True),
+        hot_path="vpack PQ4D batched MaxSim agg=max (fs-r3b0)",
+        t_metal="float",
+        buf_overrides={
+            **vp_ov,
+            "T_t": "const device float*",
+            "q_const": "const device float*",
+            "codes": "const device uint*",
+            "doc_offsets": "const device int*",
+            "q_toks_param": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
 
 
 def _collect_fast_shared_weighted_cvp(ctx: _CollectorCtx) -> None:
@@ -3444,6 +3747,14 @@ def _collect_fast_gemma4_kernels(ctx: _CollectorCtx) -> None:
             },
         ),
         ("g4_softcap_argmax", lambda: g4k._get_softcap_argmax_telem_kernel(262144, 262144, 30.0, False), {"raw_lg": "const device bfloat16_t*", "out_idx": "device int*", "stats": "device float*"}),
+        ("g4_softcap_argmax_plain", lambda: g4k._get_softcap_argmax_plain_kernel(262144, 262144, 30.0), {"raw_lg": "const device bfloat16_t*", "out_idx": "device int*"}),
+        ("g4_softcap_argmax_telem_m1", lambda: g4k._get_softcap_argmax_telem_kernel(262144, 262144, 30.0, True), {"raw_lg": "const device bfloat16_t*", "valid_mask": "const device uint*", "out_idx": "device int*", "stats": "device float*"}),
+        ("g4_softcap_argmax_sv1_plain", lambda: g4k._get_softcap_argmax_splitv_stage1_kernel(262144, 262144, 30.0, want_telem=False, has_mask=False), {"raw_lg": "const device bfloat16_t*", "part_idx": "device int*", "part_val": "device float*"}),
+        ("g4_softcap_argmax_sv1_telem_m0", lambda: g4k._get_softcap_argmax_splitv_stage1_kernel(262144, 262144, 30.0, want_telem=True, has_mask=False), {"raw_lg": "const device bfloat16_t*", "part_idx": "device int*", "part_stats": "device float*"}),
+        ("g4_softcap_argmax_sv1_telem_m1", lambda: g4k._get_softcap_argmax_splitv_stage1_kernel(262144, 262144, 30.0, want_telem=True, has_mask=True), {"raw_lg": "const device bfloat16_t*", "valid_mask": "const device uint*", "part_idx": "device int*", "part_stats": "device float*"}),
+        ("g4_softcap_argmax_sv2_plain", lambda: g4k._get_softcap_argmax_splitv_stage2_kernel(want_telem=False, has_mask=False), {"part_idx": "const device int*", "part_val": "const device float*", "out_idx": "device int*"}),
+        ("g4_softcap_argmax_sv2_telem_m0", lambda: g4k._get_softcap_argmax_splitv_stage2_kernel(want_telem=True, has_mask=False), {"part_idx": "const device int*", "part_stats": "const device float*", "out_idx": "device int*", "stats": "device float*"}),
+        ("g4_softcap_argmax_sv2_telem_m1", lambda: g4k._get_softcap_argmax_splitv_stage2_kernel(want_telem=True, has_mask=True), {"part_idx": "const device int*", "part_stats": "const device float*", "out_idx": "device int*", "stats": "device float*"}),
     ):
         ctx.capture_one(
             label,
@@ -4308,6 +4619,7 @@ MODULE_COLLECTORS: dict[str, tuple[str, ModuleCollector]] = {
     "fast_shared.metal_mpp_int8": ("fast-shared", _collect_fast_shared_metal_mpp_int8),
     "fast_shared.moe_qmv_metal": ("fast-shared", _collect_fast_shared_moe_qmv_metal),
     "fast_shared.moe_router_metal": ("fast-shared", _collect_fast_shared_moe_router_metal),
+    "fast_shared.moe_xort_mixed_metal": ("fast-shared", _collect_fast_shared_moe_xort_mixed_metal),
     "fast_shared.qsa_indexer_32b": ("fast-shared", _collect_fast_shared_qsa_indexer_32b),
     "fast_shared.roofline": ("fast-shared", _collect_fast_shared_roofline),
     "fast_shared.subspace_adapter": ("fast-shared", _collect_fast_shared_subspace_adapter),

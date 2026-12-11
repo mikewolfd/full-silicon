@@ -7,11 +7,38 @@ from hashlib import sha256
 import math
 import os
 from pathlib import Path
+import platform
+import re
+import subprocess
 from typing import Any, Iterator, Mapping, Sequence
 
-from fast_shared.bench import gpu_validation_lock, resolve_default_gpu_lock_path
+_M5_BRAND_RE = re.compile(r"\bm5\b", re.IGNORECASE)
 
-HW_LOCK_PATH = resolve_default_gpu_lock_path()
+
+def _resolve_default_hw_lock_path() -> Path:
+    """Pure-stdlib chip-aware GPU lock path resolver matching ``fast_shared.bench``."""
+    held_path = str(os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "") or "").strip()
+    if held_path:
+        return Path(held_path)
+    if platform.system() == "Darwin":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            ).strip()
+            if _M5_BRAND_RE.search(brand):
+                return Path("/tmp/m5_gpu_validation.lock")
+        except Exception:
+            pass
+    return Path("/tmp/m4_gpu_validation.lock")
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HW_LOCK_PATH":
+        return _resolve_default_hw_lock_path()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def runtime_fingerprint(
@@ -74,6 +101,8 @@ def acquire_hw_lock(label: str) -> Iterator[None]:
     if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
         yield
         return
+    from fast_shared.bench import gpu_validation_lock
+
     with gpu_validation_lock(lock_path=None, label=label):
         yield
 

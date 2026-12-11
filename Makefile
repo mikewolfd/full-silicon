@@ -185,6 +185,13 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_uma_headrows_candidate_cpu.py \
 		packages/fast-shared/tests/test_weighted_cvp_l5_fast_cpu.py \
 		packages/fast-shared/tests/test_worktree_artifact_resolution_cpu.py \
+		packages/fast-shared/tests/test_l8nf_const_device_and_4fkm_cpu.py \
+		packages/fast-shared/tests/test_should_force_fused_d256_sdpa_cpu.py \
+		packages/fast-shared/tests/test_e8_l5_zero_gather_const_device_cpu.py \
+		packages/fast-shared/tests/test_gdn_tree_wy_opa7_cpu.py \
+		packages/fast-shared/tests/test_moe_bt4_and_collision_gate_cpu.py \
+		packages/fast-shared/tests/test_native_coreml_neon_and_ane_plans_cpu.py \
+		packages/fast-shared/tests/test_safetensors_stream_cpu.py \
 		packages/fast-decision-models/tests/test_constraints_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_rk3_audit_mode_cpu.py \
 		packages/fast-decision-models/tests/test_kev_gdn_wy_dispatch_cpu.py \
@@ -206,10 +213,12 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_prefix_tree_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_rollback_cpu.py \
 		packages/fast-decision-models/tests/test_review_queue_cpu.py \
+		packages/fast-decision-models/tests/test_laya_worktree_and_ane_fallback_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_ane_fallback_guard_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_q512_qr_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_res_rms_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_vision_cpu.py \
+		packages/fast-embeddinggemma-2/tests/test_emb2_thread_local_stats_cpu.py \
 		packages/fast-gpt-oss/tests/test_fast_gpt_oss.py \
 		packages/fast-gpt-oss/tests/test_loop_abort_cpu.py \
 		packages/fast-gpt-oss/tests/test_router_precision_guard_cpu.py \
@@ -217,6 +226,8 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_wave7_reserve_and_prefix_tree_cpu.py \
 		packages/fast-gpt-oss/tests/test_prefix_disk_gpt_oss_cpu.py \
 		packages/fast-gpt-oss/tests/test_serve_rolling_sse_gpt_oss_cli_cpu.py \
+		packages/fast-gpt-oss/tests/test_tnko_moe_128e_hydragen_splitk_cpu.py \
+		packages/fast-gpt-oss/tests/test_gpt_oss_packager_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1a=$$?; \
 	echo "==> [test-cpu 1b/7] qwen3 / qwen4 / ocr / gemma4 / repo CPU suites"; \
@@ -240,6 +251,7 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_fs_3u0l_long_context_prefill_cpu.py \
 		packages/fast-qwen3/tests/test_qwen3_gdn_wy_dispatch_cpu.py \
 		packages/fast-qwen3/tests/test_qwen3_suffix_mtp_cascade_cpu.py \
+		packages/fast-qwen3/tests/test_qwen3_worktree_paths_cpu.py \
 		packages/fast-qwen4/tests/test_cold_candidate_fallback_cpu.py \
 		packages/fast-qwen4/tests/test_e8_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
@@ -276,6 +288,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_qwen4_suffix_mtp_cascade_cpu.py \
 		packages/fast-qwen4/tests/test_rc5q_b6_optin_cpu.py \
 		packages/fast-qwen4/tests/test_rht128_prefix_tree_cpu.py \
+		packages/fast-qwen4/tests/test_fs_3rwg_q4_b1_const_device_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
@@ -310,6 +323,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_s1_ocr_guard_cpu.py \
 		packages/fast-ocr/tests/test_ovis_gaad_zero_clone_cpu.py \
 		packages/fast-ocr/tests/test_ovis_session_suffix_cpu.py \
+		packages/fast-ocr/tests/test_ocr_worktree_paths_cpu.py \
 		packages/fast-gemma4/tests/test_kie_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
@@ -347,6 +361,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_keqv_v_only_hydragen_cpu.py \
 		packages/fast-gemma4/tests/test_multimodal_surfaces_cpu.py \
 		packages/fast-gemma4/tests/test_playbook_compiler_hist11_cpu.py \
+		packages/fast-gemma4/tests/test_fs_3rwg_const_device_splitv_cpu.py \
 		tests/test_bench_cat6_and_setup_cpu.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_step6_ocr_escalation_packagers_setup_cpu.py \
@@ -368,6 +383,7 @@ test-cpu: hw-check
 	$(PYTHON) -m pytest -v \
 		packages/fast-bge-small/tests/test_fast_bge_small.py \
 		packages/fast-bge-small/tests/test_bge_cpu_batch_amx_cpu.py \
+		packages/fast-bge-small/tests/test_bge_ane_fallback_and_stats_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py \
 		packages/fast-gemma4/tests/test_fast_gemma4.py \
 		packages/fast-gemma4/tests/test_ane_hybrid_and_writer.py \
@@ -377,7 +393,7 @@ test-cpu: hw-check
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
 	echo "==> [test-cpu 5/7] REAPO, Showcase & CPU Hybrid import isolation (no MLX)"; \
-	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py; \
+	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py packages/fast-shared/tests/test_fs_r3b0_y64s_cpu.py tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py; \
 	rc5=$$?; \
 	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
 	$(PYTHON) -m pytest -v \
