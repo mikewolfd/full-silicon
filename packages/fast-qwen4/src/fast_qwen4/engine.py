@@ -1627,8 +1627,8 @@ class FastQwen4Engine:
                 reclaimer = getattr(self, "_wave_reclaimer", None)
                 if reclaimer is not None:
                     reclaimer.reclaim(
-                        batch_w=max(1, len(wave_idx)),
-                        n_docs=len(pil_imgs),
+                        batch_w=max(1, len(wave)),
+                        n_docs=len(imgs),
                         max_tokens=int(max_tokens),
                         mx_mod=mx,
                     )
