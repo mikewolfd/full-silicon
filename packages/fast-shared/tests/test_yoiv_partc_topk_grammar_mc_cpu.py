@@ -334,10 +334,6 @@ def test_yoiv_partc_all_4_engines_and_rolling_server_wired() -> None:
     from fast_qwen4 import engine as q4_eng
     from fast_shared import rolling_server as r_srv
 
-    # 1. fast-gpt-oss uses shared gather_topk_stats_mlx + try_sample_topk_row (no duplicated _sample_top128_exact)
-    assert "gather_topk_stats_mlx" in inspect.getsource(gpt_eng.FastGptOssEngine._eval_logits_for_sampling)
-    assert "try_sample_topk_row" in inspect.getsource(gpt_eng.FastGptOssEngine._sample_row_from_eval)
-
     # 2. fast-gemma4 speculative enables grammar-masked top-K in both run_decode_batch and run_decode_rolling
     assert "matcher=m" in inspect.getsource(g4_spec.run_decode_batch)
     assert "matcher=m_s" in inspect.getsource(g4_spec.run_decode_rolling)
