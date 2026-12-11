@@ -62,6 +62,24 @@ VALID_E8_BACKENDS: tuple[str, ...] = ("auto", "nax", "simdgroup")
 VALID_E8_COMPAND_MODES: tuple[str, ...] = ("none", "wc1_c")
 VALID_E8_INPUT_TRANSFORMS: tuple[str, ...] = ("fwht64", "none")
 
+# Promoted 0-byte, 0-ms EDEN / Hessian scale restoration constants (fs-rf66).
+VALID_E8_SCALE_RESTORE_MODES: tuple[str, ...] = (
+    "none",
+    "auto",
+    "cos",
+    "eden",
+    "h_energy",
+    "h_xcov",
+    "h_xcov_energy",
+    "h_eden",
+)
+E8_SCALE_RESTORE_COS_FLOOR: float = 0.35
+E8_SCALE_RESTORE_MAX_MULT: float = 2.5
+E8_SCALE_RESTORE_H_MIN_MULT: float = 0.5
+E8_SCALE_RESTORE_H_MAX_MULT: float = 2.0
+E8_SCALE_RESTORE_SWIGLU_COS_CAP: float = 1.0
+E8_SCALE_RESTORE_SWIGLU_H_CAP: float = 0.5
+
 # Promoted E8-2b WC1_C parameters (fs-pstv): non-uniform bit-1 step c_b1=1.75
 # with +-0.15625 mirrored shift encoded in IEEE-754 FP16 scales[g] sign bit
 # via the exact central-negation identity C(1.75, +0.15625) == -C(1.75, -0.15625).
@@ -796,6 +814,435 @@ def unpack_e8_2b_cl1152_mx(
     return codes, scales
 
 
+# ---------------------------------------------------------------------------
+# 1C. Zero-Byte, Zero-ms EDEN / Hessian Scale Restoration (fs-rf66)
+# ---------------------------------------------------------------------------
+
+_E8_SKIP_QK_LEAVES: frozenset[str] = frozenset({"q_proj", "k_proj", "wq", "wk"})
+_E8_SWIGLU_LEAVES: frozenset[str] = frozenset(
+    {"gate_proj", "up_proj", "gate_up_proj", "w1", "w3", "wi", "wi_0", "wi_1"}
+)
+_E8_ATTN_SEGMENTS: frozenset[str] = frozenset({"self_attn", "attn", "linear_attn"})
+_E8_HESSIAN_RESTORE_MODES: frozenset[str] = frozenset(
+    {"h_energy", "h_xcov", "h_xcov_energy", "h_eden"}
+)
+
+
+def _e8_classify_projection(
+    proj_name: str | None,
+    proj_kind: str | None,
+) -> tuple[bool, bool]:
+    """Return ``(skip_qk, is_swiglu)`` honoring 2026-12-08 fs-rf66 audit rules."""
+    if proj_kind is not None:
+        kind = str(proj_kind).strip().lower()
+        if kind in ("qk", "q_proj", "k_proj", "skip"):
+            return True, False
+        if kind in ("swiglu", "geglu", "mlp_gate", "mlp_up", "gate_up"):
+            return False, True
+        if kind in ("linear", "residual", "attn", "mlp_down", "down_proj", "other"):
+            return False, False
+        raise ValueError(
+            f"Unsupported proj_kind={proj_kind!r}; expected one of "
+            "('qk', 'q_proj', 'k_proj', 'swiglu', 'geglu', 'linear', 'residual', 'attn', 'down_proj')"
+        )
+    if proj_name is None:
+        return False, False
+    norm = str(proj_name).strip().lower()
+    if not norm:
+        return False, False
+    parts = [p for p in norm.split(".") if p]
+    leaf = parts[-1]
+    if leaf in _E8_SKIP_QK_LEAVES or leaf.endswith("_q_proj") or leaf.endswith("_k_proj"):
+        return True, False
+    if any(seg in _E8_ATTN_SEGMENTS for seg in parts):
+        return False, False
+    if leaf in _E8_SWIGLU_LEAVES or "gate_up" in parts:
+        return False, True
+    return False, False
+
+
+def resolve_e8_scale_restore_spec(
+    *,
+    bits: int,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
+    has_hessian: bool = False,
+) -> tuple[str, float]:
+    """Resolve ``(effective_mode, effective_beta)`` for E8 0-byte scale restoration.
+
+    Enforces all ``fs-rf66`` Stage-0 / 2026-12-08 audit guards:
+      - ``scale_restore="none"`` -> ``("none", 0.0)`` (100% bit-exact legacy MSE).
+      - ``q_proj`` / ``k_proj`` -> skipped (``("none", 0.0)``; annihilated by ``q_norm``/``k_norm``).
+      - SwiGLU projections (`gate_proj`/`up_proj`/`gate_up_proj` or `proj_kind="swiglu"`):
+        caps exponent strictly to ``<= swiglu_beta_cap <= 1.0`` (default ``1.0`` for ``cos``/``eden``/``h_xcov``,
+        ``0.5`` for ``h_energy``/``h_xcov_energy``/``h_eden``; never uncapped ``beta=2.0``).
+      - ``scale_restore="auto"`` picks the promoted ``receipt.json`` winning recipe:
+        ``h_energy`` (``lam=1.0``, SwiGLU ``0.5``) when Hessian is supplied; zero-data
+        ``cos`` (``beta=1.0`` norm-preserving) for E8-2b and ``eden`` (``beta=2.0``, SwiGLU ``1.0``)
+        for E8-3b.
+    """
+    if bits not in (2, 3):
+        raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
+    if scale_restore not in VALID_E8_SCALE_RESTORE_MODES:
+        raise ValueError(
+            f"Unsupported scale_restore={scale_restore!r}; expected one of {VALID_E8_SCALE_RESTORE_MODES}"
+        )
+    if scale_restore_beta is not None:
+        beta_in = float(scale_restore_beta)
+        if not math.isfinite(beta_in) or beta_in < 0.0:
+            raise ValueError(
+                f"scale_restore_beta must be finite and >= 0.0, got {scale_restore_beta!r}"
+            )
+    else:
+        beta_in = None
+
+    if swiglu_beta_cap is not None:
+        sw_cap_in = float(swiglu_beta_cap)
+        if not math.isfinite(sw_cap_in) or sw_cap_in < 0.0 or sw_cap_in > 1.0:
+            raise ValueError(
+                f"swiglu_beta_cap must be in [0.0, 1.0] to prevent SwiGLU variance overshoot, "
+                f"got {swiglu_beta_cap!r}"
+            )
+    else:
+        sw_cap_in = None
+
+    skip_qk, is_swiglu = _e8_classify_projection(proj_name, proj_kind)
+    if scale_restore == "none" or skip_qk:
+        return "none", 0.0
+
+    if scale_restore == "auto":
+        if beta_in == 0.0:
+            return "none", 0.0
+        if has_hessian:
+            eff_mode = "h_energy"
+            default_beta = 1.0
+        elif bits == 2:
+            eff_mode = "cos"
+            default_beta = 1.0
+        else:
+            eff_mode = "eden"
+            default_beta = 2.0
+    else:
+        eff_mode = scale_restore
+        if eff_mode in _E8_HESSIAN_RESTORE_MODES and not has_hessian:
+            raise ValueError(
+                f"scale_restore={scale_restore!r} requires h_diag or restore_hessian"
+            )
+        if eff_mode in ("cos", "h_energy", "h_xcov"):
+            default_beta = 1.0
+        elif eff_mode == "h_xcov_energy":
+            default_beta = 0.5
+        else:  # "eden", "h_eden"
+            default_beta = 2.0
+
+    eff_beta = default_beta if beta_in is None else beta_in
+    if is_swiglu:
+        default_sw_cap = (
+            E8_SCALE_RESTORE_SWIGLU_H_CAP
+            if eff_mode in ("h_energy", "h_xcov_energy", "h_eden")
+            else E8_SCALE_RESTORE_SWIGLU_COS_CAP
+        )
+        eff_sw_cap = default_sw_cap if sw_cap_in is None else sw_cap_in
+        eff_beta = min(eff_beta, eff_sw_cap)
+
+    if eff_beta == 0.0 and eff_mode in ("cos", "eden", "h_energy", "h_xcov"):
+        return "none", 0.0
+    return eff_mode, float(eff_beta)
+
+
+def rescale_e8_scales_sign_safe(
+    scales: np.ndarray | mx.array,
+    mult: np.ndarray,
+) -> np.ndarray:
+    """Multiply E8 FP16 scales by positive ``mult`` preserving sign bits with zero ``-0.0`` (``0x8000``).
+
+    Guarantees:
+      - Zero sign-bit flips on all non-zero scales (critical for ``E8-2b WC1_C`` mirrored sign).
+      - Zero ``-0.0`` (``0x8000``) IEEE-754 FP16 artifacts (exact zeros map to ``+0.0`` ``0x0000``;
+        non-zero scales never underflow below minimum FP16 subnormal ``0x0001``).
+      - Overflow clipped to max finite FP16 ``65504.0`` (``0x7BFF``).
+      - Identical shape, dtype (`float16`), and byte size (`0` extra bytes).
+    """
+    if isinstance(scales, mx.array):
+        mx.eval(scales)  # guard: allow-eval
+        s0_f16 = np.ascontiguousarray(np.asarray(scales), dtype=np.float16)
+    else:
+        s0_f16 = np.ascontiguousarray(scales, dtype=np.float16)
+
+    m_f64 = np.broadcast_to(np.asarray(mult, dtype=np.float64), s0_f16.shape)
+    if not bool(np.all(np.isfinite(m_f64))) or bool(np.any(m_f64 <= 0.0)):
+        raise ValueError("Scale multiplier must contain finite strictly positive values")
+
+    s0_u16 = s0_f16.view(np.uint16)
+    sign_bit = s0_u16 & np.uint16(0x8000)
+    mag0_u16 = s0_u16 & np.uint16(0x7FFF)
+    is_zero = mag0_u16 == np.uint16(0)
+
+    mag0_f64 = mag0_u16.view(np.float16).astype(np.float64)
+    mag_new_f16 = np.clip(mag0_f64 * m_f64, 0.0, 65504.0).astype(np.float16)
+    mag_new_u16 = mag_new_f16.view(np.uint16) & np.uint16(0x7FFF)
+    mag_new_u16 = np.where(is_zero, np.uint16(0), np.maximum(mag_new_u16, np.uint16(1)))
+    out_u16 = np.where(is_zero, np.uint16(0), sign_bit | mag_new_u16).astype(np.uint16)
+    return np.ascontiguousarray(out_u16).view(np.float16)
+
+
+def _e8_mx_or_np_to_f64(arr: Any) -> np.ndarray:
+    if isinstance(arr, mx.array):
+        arr_f32 = arr.astype(mx.float32)  # guard: allow-fp32
+        mx.eval(arr_f32)  # guard: allow-eval
+        return np.asarray(arr_f32, dtype=np.float64)
+    return np.asarray(arr, dtype=np.float64)
+
+
+def _e8_fwht64_np_f64(x: np.ndarray) -> np.ndarray:
+    orig_shape = x.shape
+    return (x.reshape(-1, E8_GROUP_SIZE) @ _get_h64_np().astype(np.float64)).reshape(orig_shape)
+
+
+def _e8_validate_restore_hessian(
+    hessian: Any,
+    k_dim: int,
+    *,
+    damp_ratio: float = 0.0,
+) -> np.ndarray:
+    damp_f = float(damp_ratio)
+    if not math.isfinite(damp_f) or damp_f < 0.0:
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
+    h_arr = _e8_mx_or_np_to_f64(hessian)
+    if not bool(np.all(np.isfinite(h_arr))):
+        raise ValueError("Hessian / h_diag must contain only finite values")
+    if h_arr.ndim == 1:
+        if h_arr.shape != (k_dim,):
+            raise ValueError(f"Expected 1D h_diag of length K={k_dim}, got shape {h_arr.shape}")
+        if bool(np.any(h_arr < 0.0)):
+            raise ValueError(f"1D h_diag must be non-negative, got min {float(np.min(h_arr))}")
+        if damp_f > 0.0:
+            mean_h = float(np.mean(h_arr))
+            if mean_h > 0.0:
+                h_arr = h_arr + damp_f * mean_h
+        return np.ascontiguousarray(h_arr, dtype=np.float64)
+    if h_arr.ndim == 2:
+        if h_arr.shape != (k_dim, k_dim):
+            raise ValueError(
+                f"Expected 2D full-rank Hessian of shape ({k_dim}, {k_dim}), got {h_arr.shape}"
+            )
+        if damp_f > 0.0:
+            mean_d = float(np.mean(np.diag(h_arr)))
+            if mean_d > 0.0:
+                h_arr = h_arr + (damp_f * mean_d) * np.eye(k_dim, dtype=np.float64)
+        return np.ascontiguousarray(h_arr, dtype=np.float64)
+    raise ValueError(f"Expected 1D (K,) or 2D (K, K) Hessian, got shape {h_arr.shape}")
+
+
+def _e8_compute_restore_mult_np(
+    w_orig: np.ndarray,
+    w_dom: np.ndarray,
+    wh_dom: np.ndarray,
+    *,
+    eff_mode: str,
+    eff_beta: float,
+    apply_fwht: bool = False,
+    hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+) -> np.ndarray:
+    """Compute positive per-group multipliers uniformly across ALL rows (Row 0 included)."""
+    prefix = w_dom.shape[:-1]
+    k_dim = int(w_dom.shape[-1])
+    num_groups = k_dim // E8_GROUP_SIZE
+
+    if eff_mode in ("cos", "eden"):
+        wg = w_dom.reshape(*prefix, num_groups, E8_GROUP_SIZE)
+        whg = wh_dom.reshape(*prefix, num_groups, E8_GROUP_SIZE)
+        dot_g = np.sum(wg * whg, axis=-1)
+        nw2 = np.sum(wg * wg, axis=-1)
+        nwh2 = np.sum(whg * whg, axis=-1)
+        denom = np.sqrt(np.maximum(nw2, 1e-30) * np.maximum(nwh2, 1e-30))
+        cos_g = np.where((nw2 > 1e-30) & (nwh2 > 1e-30), dot_g / denom, 0.0)
+        valid = cos_g > E8_SCALE_RESTORE_COS_FLOOR
+        c_safe = np.clip(cos_g, E8_SCALE_RESTORE_COS_FLOOR, 1.0)
+        mult = np.where(valid, np.power(c_safe, -eff_beta), 1.0)
+        return np.clip(mult, 1.0, E8_SCALE_RESTORE_MAX_MULT)
+
+    assert hessian is not None
+    h_arr = _e8_validate_restore_hessian(hessian, k_dim, damp_ratio=damp_ratio)
+    wh_orig = _e8_fwht64_np_f64(wh_dom) if apply_fwht else wh_dom
+
+    if h_arr.ndim == 1:
+        w_h = w_orig * h_arr
+        wh_h = wh_orig * h_arr
+        e_w = np.sum(w_orig * w_h, axis=-1)
+        e_wh = np.sum(w_orig * wh_h, axis=-1)
+        e_h = np.sum(wh_orig * wh_h, axis=-1)
+    else:
+        w_2d = w_orig.reshape(-1, k_dim)
+        wh_2d = wh_orig.reshape(-1, k_dim)
+        w_h = w_2d @ h_arr
+        wh_h = wh_2d @ h_arr
+        e_w = np.sum(w_2d * w_h, axis=-1).reshape(prefix)
+        e_wh = np.sum(w_2d * wh_h, axis=-1).reshape(prefix)
+        e_h = np.sum(wh_2d * wh_h, axis=-1).reshape(prefix)
+
+    valid_r = (e_w > 1e-24) & (e_h > 1e-24) & (e_wh > 1e-24)
+    if eff_mode == "h_xcov":
+        g_raw = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+        g_r = np.power(
+            np.clip(g_raw, E8_SCALE_RESTORE_H_MIN_MULT, E8_SCALE_RESTORE_H_MAX_MULT),
+            eff_beta,
+        )
+    elif eff_mode == "h_energy":
+        g_raw = np.where(valid_r, np.sqrt(e_w / np.maximum(e_h, 1e-30)), 1.0)
+        g_r = np.power(
+            np.clip(g_raw, E8_SCALE_RESTORE_H_MIN_MULT, E8_SCALE_RESTORE_H_MAX_MULT),
+            eff_beta,
+        )
+    elif eff_mode in ("h_xcov_energy", "h_eden"):
+        g_xcov = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+        cos_h = np.where(valid_r, e_wh / np.sqrt(np.maximum(e_w * e_h, 1e-60)), 1.0)
+        cos_h_safe = np.clip(cos_h, E8_SCALE_RESTORE_COS_FLOOR, 1.0)
+        g_raw = np.where(valid_r, g_xcov * np.power(cos_h_safe, -eff_beta), 1.0)
+        g_r = np.clip(g_raw, E8_SCALE_RESTORE_H_MIN_MULT, E8_SCALE_RESTORE_H_MAX_MULT)
+    else:
+        raise ValueError(f"Unsupported effective scale_restore mode={eff_mode!r}")
+
+    return np.broadcast_to(g_r[..., None], (*prefix, num_groups)).copy()
+
+
+def _apply_e8_scale_restore_np(
+    w_orig: np.ndarray,
+    codes_u32: np.ndarray,
+    scales_f16: np.ndarray,
+    *,
+    bits: int,
+    symmetric: bool,
+    compand_mode: str,
+    eff_mode: str,
+    eff_beta: float,
+    apply_fwht: bool = False,
+    w_dom: np.ndarray | None = None,
+    hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+) -> np.ndarray:
+    if eff_mode == "none":
+        return np.ascontiguousarray(scales_f16, dtype=np.float16)
+
+    is_2d = codes_u32.ndim == 2
+    c_3d = codes_u32[None] if is_2d else codes_u32
+    s_3d = scales_f16[None] if is_2d else scales_f16
+    wh_dom_3d = dequantize_e8_np(
+        c_3d,
+        s_3d,
+        bits=bits,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
+    ).astype(np.float64)
+    wh_dom = wh_dom_3d[0] if is_2d else wh_dom_3d
+
+    if w_dom is None:
+        w_dom_eff = _e8_fwht64_np_f64(w_orig) if apply_fwht else w_orig
+    else:
+        w_dom_eff = w_dom
+
+    mult = _e8_compute_restore_mult_np(
+        w_orig,
+        w_dom_eff,
+        wh_dom,
+        eff_mode=eff_mode,
+        eff_beta=eff_beta,
+        apply_fwht=apply_fwht,
+        hessian=hessian,
+        damp_ratio=damp_ratio,
+    )
+    return rescale_e8_scales_sign_safe(scales_f16, mult)
+
+
+def restore_e8_scales(
+    w: np.ndarray | mx.array,
+    codes: np.ndarray | mx.array,
+    scales: np.ndarray | mx.array,
+    *,
+    bits: int = 3,
+    symmetric: bool = True,
+    compand_mode: str = "none",
+    apply_fwht: bool = False,
+    scale_restore: str = "auto",
+    scale_restore_beta: float | None = None,
+    h_diag: Any | None = None,
+    restore_hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
+    return_mlx: bool | None = None,
+) -> mx.array | np.ndarray:
+    """Apply 0-byte, 0-ms EDEN / Hessian scale restoration to quantized E8 ``(codes, scales)``.
+
+    Accepts 2D ``(N, K)`` or 3D ``(E, N, K)`` weights and corresponding packed ``codes``/``scales``.
+    Preserves packed codes, shapes, dtypes, and ``wc1_c`` scale sign bits 100% verbatim while
+    scaling all output rows uniformly (Row 0 included) with zero ``-0.0`` (``0x8000``) artifacts.
+    """
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_mode, eff_beta = resolve_e8_scale_restore_spec(
+        bits=bits,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
+    want_mlx = isinstance(scales, mx.array) if return_mlx is None else bool(return_mlx)
+    if eff_mode == "none":
+        if want_mlx:
+            return scales if isinstance(scales, mx.array) else mx.array(scales, dtype=mx.float16)
+        if isinstance(scales, mx.array):
+            mx.eval(scales)  # guard: allow-eval
+            return np.ascontiguousarray(np.asarray(scales), dtype=np.float16)
+        return np.ascontiguousarray(scales, dtype=np.float16)
+
+    w_f64 = _e8_mx_or_np_to_f64(w)
+    if w_f64.ndim not in (2, 3):
+        raise ValueError(f"Expected 2D (N, K) or 3D (E, N, K) weight tensor, got {w_f64.shape}")
+    if w_f64.shape[-1] % E8_GROUP_SIZE != 0:
+        raise ValueError(f"K={w_f64.shape[-1]} must be divisible by {E8_GROUP_SIZE}")
+
+    if isinstance(codes, mx.array):
+        mx.eval(codes)  # guard: allow-eval
+        c_u32 = np.asarray(codes, dtype=np.uint32)
+    else:
+        c_u32 = np.asarray(codes, dtype=np.uint32)
+    if isinstance(scales, mx.array):
+        mx.eval(scales)  # guard: allow-eval
+        s_f16 = np.asarray(scales, dtype=np.float16)
+    else:
+        s_f16 = np.asarray(scales, dtype=np.float16)
+
+    if s_f16.shape != (*w_f64.shape[:-1], w_f64.shape[-1] // E8_GROUP_SIZE):
+        raise ValueError(
+            f"scales shape {s_f16.shape} mismatches weight shape {w_f64.shape}"
+        )
+
+    s_out = _apply_e8_scale_restore_np(
+        w_f64,
+        c_u32,
+        s_f16,
+        bits=bits,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
+        eff_mode=eff_mode,
+        eff_beta=eff_beta,
+        apply_fwht=apply_fwht,
+        hessian=eff_hessian,
+        damp_ratio=damp_ratio,
+    )
+    if want_mlx:
+        return mx.array(s_out, dtype=mx.float16)
+    return s_out
+
+
 def quantize_e8_block(
     w: np.ndarray | mx.array,
     *,
@@ -806,6 +1253,12 @@ def quantize_e8_block(
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    restore_hessian: Any | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Quantize ``(E, N, K)`` weights into headerless bit-packed algebraic ``E_8`` codes + g64 FP16 gains.
 
@@ -827,6 +1280,12 @@ def quantize_e8_block(
     When ``bits == 2`` and ``eff_compand == 'wc1_c'``, searches both signs ``(+w, -w)`` against
     the non-uniform ``c_b1 = 1.75, shift_offset = -0.15625`` codebook and stores the mirrored
     sign directly in the IEEE-754 FP16 ``scales[g]`` sign bit (zero extra bytes).
+
+    Optional 0-byte, 0-ms EDEN / Hessian scale restoration (``fs-rf66``) is controlled by
+    ``scale_restore`` (default ``"none"`` for 100% bit-exact legacy reproducibility; pass
+    ``"auto"``, ``"cos"``, ``"eden"``, ``"h_energy"``, ``"h_xcov"``, ``"h_xcov_energy"``, or
+    ``"h_eden"``). Preserves ``wc1_c`` sign bits verbatim, scales all rows uniformly (Row 0
+    included), skips ``q_proj``/``k_proj``, and enforces the SwiGLU variance-preserving cap.
     """
     if bits not in (2, 3):
         raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
@@ -836,6 +1295,16 @@ def quantize_e8_block(
         else compand_mode
     )
     _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_e8_scale_restore_spec(
+        bits=bits,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
     if h_diag is not None:
         if eff_compand == "wc1_c":
             from .weighted_cvp import quantize_e8_2b_wc1_c_weighted
@@ -848,21 +1317,40 @@ def quantize_e8_block(
                 damp_ratio=damp_ratio,
                 return_mlx=True,
             )
-            return c_mx, s_mx
-        from .weighted_cvp import quantize_e8_weighted_cvp
+        else:
+            from .weighted_cvp import quantize_e8_weighted_cvp
 
-        c_mx, s_mx = quantize_e8_weighted_cvp(
-            w,
-            h_diag,
-            bits=bits,
-            symmetric=symmetric,
-            alpha_grid=alpha_grid,
-            use_esg=use_esg,
-            damp_ratio=damp_ratio,
-            return_mlx=True,
-        )
+            c_mx, s_mx = quantize_e8_weighted_cvp(
+                w,
+                h_diag,
+                bits=bits,
+                symmetric=symmetric,
+                alpha_grid=alpha_grid,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
+        if eff_restore_mode != "none":
+            s_mx = restore_e8_scales(
+                w,
+                c_mx,
+                s_mx,
+                bits=bits,
+                symmetric=symmetric,
+                compand_mode=eff_compand,
+                apply_fwht=False,
+                scale_restore=eff_restore_mode,
+                scale_restore_beta=eff_restore_beta,
+                restore_hessian=eff_hessian,
+                damp_ratio=damp_ratio,
+                proj_name=proj_name,
+                proj_kind=proj_kind,
+                swiglu_beta_cap=swiglu_beta_cap,
+                return_mlx=True,
+            )
+            assert isinstance(s_mx, mx.array)
         return c_mx, s_mx
-    w_f64 = np.asarray(w, dtype=np.float64)
+    w_f64 = _e8_mx_or_np_to_f64(w)
     if w_f64.ndim != 3:
         raise ValueError(f"Expected 3D weight tensor (E, N, K), got shape {w_f64.shape}")
     e_dim, n_dim, k_dim = w_f64.shape
@@ -944,6 +1432,21 @@ def quantize_e8_block(
     c_full = best_c.reshape(e_dim, n_dim, k_dim // E8_DIM)
     packed = pack_e8_codes(u_full, c_full, bits=bits)
     scales = best_s.reshape(e_dim, n_dim, num_groups)
+    if eff_restore_mode != "none":
+        scales = _apply_e8_scale_restore_np(
+            w_f64,
+            packed,
+            scales,
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=eff_compand,
+            eff_mode=eff_restore_mode,
+            eff_beta=eff_restore_beta,
+            apply_fwht=False,
+            w_dom=w_f64,
+            hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+        )
     return mx.array(packed, dtype=mx.uint32), mx.array(scales, dtype=mx.float16)
 
 
@@ -1272,7 +1775,26 @@ def _quantize_e8_3b_gpu_single(
     symmetric: bool,
     alpha_grid: tuple[float, ...],
     return_stats: bool,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    h_diag: Any | None = None,
+    restore_hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, E8QuantStats]:
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_e8_scale_restore_spec(
+        bits=3,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
+
     e_dim, n_dim, k_dim = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
     t0 = time.perf_counter()
     if apply_fwht:
@@ -1302,6 +1824,53 @@ def _quantize_e8_3b_gpu_single(
         ],
         output_dtypes=[mx.uint32, mx.float16, mx.float32],  # guard: allow-fp32
     )
+    if eff_restore_mode != "none":
+        mx.eval(codes, scales, w_in)  # guard: allow-eval
+        w_orig_f64 = _e8_mx_or_np_to_f64(w)
+        w_dom_f64 = _e8_mx_or_np_to_f64(w_in) if apply_fwht else w_orig_f64
+        c_np = np.asarray(codes, dtype=np.uint32)
+        s_np = np.asarray(scales, dtype=np.float16)
+        s_restored = _apply_e8_scale_restore_np(
+            w_orig_f64,
+            c_np,
+            s_np,
+            bits=3,
+            symmetric=symmetric,
+            compand_mode="none",
+            eff_mode=eff_restore_mode,
+            eff_beta=eff_restore_beta,
+            apply_fwht=apply_fwht,
+            w_dom=w_dom_f64,
+            hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+        )
+        scales = mx.array(s_restored, dtype=mx.float16)
+        mx.eval(scales)  # guard: allow-eval
+        if not return_stats:
+            return codes, scales
+        t2 = time.perf_counter()
+        deq = dequantize_e8_np(
+            c_np,
+            s_restored,
+            bits=3,
+            symmetric=symmetric,
+            compand_mode="none",
+        )
+        sig_val = float(np.sum(w_dom_f64 * w_dom_f64))
+        err_val = float(np.sum((w_dom_f64 - deq.astype(np.float64)) ** 2))
+        sqnr = 10.0 * math.log10(sig_val / max(err_val, 1e-30))
+        return (
+            codes,
+            scales,
+            E8QuantStats(
+                sig_sq=sig_val,
+                err_sq=err_val,
+                sqnr_db=sqnr,
+                fwht_sec=t1 - t0,
+                quant_sec=t2 - t1,
+            ),
+        )
+
     if not return_stats:
         return codes, scales
 
@@ -1338,6 +1907,12 @@ def quantize_e8_layer_weights(
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    restore_hessian: Any | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, E8QuantStats]:
     """Quantize ``(E, N, K)`` MoE weights via optional ``fwht64_metal`` + Conway-Sloane E8.
 
@@ -1346,6 +1921,12 @@ def quantize_e8_layer_weights(
     for legacy uncompanded codes). When ``h_diag`` is supplied (``fs-qiq5`` / ``fs-kg14``),
     delegates to diagonal-``H_ii`` weighted CVP in ``fast_shared.weighted_cvp`` (including stacked
     ``E8-2b wCVP + WC1_C`` for ``bits == 2, symmetric=True``; ``E8-3b`` companding remains blocked).
+
+    Optional 0-byte, 0-ms EDEN / Hessian scale restoration (``fs-rf66``) is controlled by
+    ``scale_restore`` (default ``"none"`` for bit-exact legacy parity; pass ``"auto"``, ``"cos"``,
+    ``"eden"``, ``"h_energy"``, ``"h_xcov"``, ``"h_xcov_energy"``, or ``"h_eden"``). Supply
+    ``restore_hessian`` (1D diagonal ``(K,)`` or 2D full-rank ``(K, K)``) to run Hessian scale
+    restoration on FWHT64-quantized layers without switching the encoder to wCVP.
     """
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim != 3:
@@ -1360,6 +1941,16 @@ def quantize_e8_layer_weights(
     else:
         eff_compand = compand_mode
     _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_e8_scale_restore_spec(
+        bits=bits,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
 
     if h_diag is not None:
         t0 = time.perf_counter()
@@ -1394,6 +1985,25 @@ def quantize_e8_layer_weights(
                 return_mlx=True,
             )
         mx.eval(codes, scales)  # guard: allow-eval
+        if eff_restore_mode != "none":
+            w_orig_f64 = _e8_mx_or_np_to_f64(w_mx)
+            w_dom_f64 = _e8_mx_or_np_to_f64(w_in) if apply_fwht else w_orig_f64
+            s_restored = _apply_e8_scale_restore_np(
+                w_orig_f64,
+                np.asarray(codes, dtype=np.uint32),
+                np.asarray(scales, dtype=np.float16),
+                bits=bits,
+                symmetric=symmetric,
+                compand_mode=eff_compand,
+                eff_mode=eff_restore_mode,
+                eff_beta=eff_restore_beta,
+                apply_fwht=apply_fwht,
+                w_dom=w_dom_f64,
+                hessian=eff_hessian,
+                damp_ratio=damp_ratio,
+            )
+            scales = mx.array(s_restored, dtype=mx.float16)
+            mx.eval(scales)  # guard: allow-eval
         t2 = time.perf_counter()
         if not return_stats:
             return codes, scales
@@ -1440,6 +2050,13 @@ def quantize_e8_layer_weights(
                 symmetric=symmetric,
                 alpha_grid=eff_grid,
                 return_stats=return_stats,
+                scale_restore=eff_restore_mode,
+                scale_restore_beta=eff_restore_beta if eff_restore_mode != "none" else None,
+                restore_hessian=eff_hessian,
+                damp_ratio=damp_ratio,
+                proj_name=proj_name,
+                proj_kind=proj_kind,
+                swiglu_beta_cap=swiglu_beta_cap,
             )
         c_parts: list[mx.array] = []
         s_parts: list[mx.array] = []
@@ -1455,6 +2072,13 @@ def quantize_e8_layer_weights(
                 symmetric=symmetric,
                 alpha_grid=eff_grid,
                 return_stats=return_stats,
+                scale_restore=eff_restore_mode,
+                scale_restore_beta=eff_restore_beta if eff_restore_mode != "none" else None,
+                restore_hessian=eff_hessian,
+                damp_ratio=damp_ratio,
+                proj_name=proj_name,
+                proj_kind=proj_kind,
+                swiglu_beta_cap=swiglu_beta_cap,
             )
             if return_stats:
                 c_p, s_p, st = res  # type: ignore[misc]
@@ -1503,6 +2127,24 @@ def quantize_e8_layer_weights(
         compand_mode=eff_compand,
     )
     mx.eval(codes, scales)  # guard: allow-eval
+    if eff_restore_mode != "none":
+        w_orig_f64 = _e8_mx_or_np_to_f64(w_mx) if apply_fwht else w_np.astype(np.float64)
+        s_restored = _apply_e8_scale_restore_np(
+            w_orig_f64,
+            np.asarray(codes, dtype=np.uint32),
+            np.asarray(scales, dtype=np.float16),
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=eff_compand,
+            eff_mode=eff_restore_mode,
+            eff_beta=eff_restore_beta,
+            apply_fwht=apply_fwht,
+            w_dom=w_np.astype(np.float64),
+            hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+        )
+        scales = mx.array(s_restored, dtype=mx.float16)
+        mx.eval(scales)  # guard: allow-eval
     t2 = time.perf_counter()
     if not return_stats:
         return codes, scales
@@ -7618,6 +8260,12 @@ __all__ = [
     "E8_DIM",
     "E8_GROUP_SIZE",
     "E8_NAX_BK_PADDED",
+    "E8_SCALE_RESTORE_COS_FLOOR",
+    "E8_SCALE_RESTORE_H_MAX_MULT",
+    "E8_SCALE_RESTORE_H_MIN_MULT",
+    "E8_SCALE_RESTORE_MAX_MULT",
+    "E8_SCALE_RESTORE_SWIGLU_COS_CAP",
+    "E8_SCALE_RESTORE_SWIGLU_H_CAP",
     "E8ExpertProjection",
     "E8LayerManifest",
     "E8QuantStats",
@@ -7625,6 +8273,7 @@ __all__ = [
     "VALID_E8_BACKENDS",
     "VALID_E8_COMPAND_MODES",
     "VALID_E8_INPUT_TRANSFORMS",
+    "VALID_E8_SCALE_RESTORE_MODES",
     "dequantize_e8_2b_cl1152_np",
     "dequantize_e8_np",
     "discover_e8_layer_files",
@@ -7650,7 +8299,10 @@ __all__ = [
     "qmm_e8_cl1152",
     "quantize_e8_block",
     "quantize_e8_layer_weights",
+    "rescale_e8_scales_sign_safe",
+    "resolve_e8_scale_restore_spec",
     "resolve_e8_grouped_backend",
+    "restore_e8_scales",
     "save_e8_model_dir",
     "unpack_e8_2b_cl1152",
     "unpack_e8_2b_cl1152_mx",

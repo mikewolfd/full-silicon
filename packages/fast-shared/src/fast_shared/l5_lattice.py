@@ -38,6 +38,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import combinations
 import math
+from typing import Any
 
 import numpy as np
 
@@ -75,6 +76,27 @@ L5_DUAL_GRID_MODES: dict[int, tuple[tuple[float, float], tuple[float, float]]] =
     4: ((5.5, 0.0), (7.0, 0.0)),
     5: ((8.0, 16.0), (8.0, 13.5)),
 }
+
+# Promoted 0-byte, 0-ms EDEN / Hessian scale restoration constants (fs-rf66).
+# Strictly auto-enabled on L5-R3 only; L5-R4 (Stage-0 KILL +1.78% < 3.0%) and L5-R5 (audit vacuous)
+# auto-skip to "none" while remaining explicitly opt-in for diagnostics.
+VALID_L5_SCALE_RESTORE_MODES: tuple[str, ...] = (
+    "none",
+    "auto",
+    "cos",
+    "eden",
+    "h_energy",
+    "h_xcov",
+    "h_xcov_energy",
+    "h_eden",
+)
+L5_SCALE_RESTORE_AUTO_BOX_BITS: tuple[int, ...] = (3,)
+L5_SCALE_RESTORE_COS_FLOOR: float = 0.35
+L5_SCALE_RESTORE_MAX_MULT: float = 2.5
+L5_SCALE_RESTORE_H_MIN_MULT: float = 0.5
+L5_SCALE_RESTORE_H_MAX_MULT: float = 2.0
+L5_SCALE_RESTORE_SWIGLU_COS_CAP: float = 1.0
+L5_SCALE_RESTORE_SWIGLU_H_CAP: float = 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -2572,6 +2594,14 @@ def quantize_l5_block(
     alpha_grid: tuple[float, ...] | None = None,
     fwht_block: int = 0,
     mode: str = "exact",
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    h_diag: Any | None = None,
+    restore_hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> L5QuantizedTensor:
     """Quantize ``(..., K)`` weights into bit-packed algebraic ``L_k`` codes + FP16 group gains.
 
@@ -2582,6 +2612,12 @@ def quantize_l5_block(
 
     Set ``mode="fast"`` to opt into the exact-bound-pruned 2-level Plotkin-Dumer ``B2_4x2``
     decoder (``<= 0.0001 dB`` SQNR loss vs default ``mode="exact"``).
+
+    Optional 0-byte, 0-ms EDEN / Hessian scale restoration (``fs-rf66``) is controlled by
+    ``scale_restore`` (default ``"none"`` for 100% bit-exact legacy reproducibility). In
+    ``"auto"`` mode, enables ``L5-R3`` only (auto-skipping ``L5-R4`` per Stage-0 KILL receipt
+    and ``L5-R5`` per audit fence), skips ``q_proj``/``k_proj``, scales all rows uniformly
+    (Row 0 included), and enforces the SwiGLU variance-preserving cap.
     """
     r = _validate_box_bits(box_bits)
     k = _validate_k_level(k_level)
@@ -2590,6 +2626,16 @@ def quantize_l5_block(
         raise ValueError(f"group_size={group_size} must be a positive multiple of {L5_DIM}")
     if fwht_block not in (0, 32, 64):
         raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_l5_scale_restore_spec(
+        box_bits=r,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
 
     w_f64 = np.asarray(w, dtype=np.float64)
     if w_f64.ndim < 2:
@@ -2680,7 +2726,7 @@ def quantize_l5_block(
         k_level=k,
     )
     scales = best_s.reshape(*row_prefix, num_groups)
-    return L5QuantizedTensor(
+    qt = L5QuantizedTensor(
         codes=packed,
         scales=scales,
         shape=orig_shape,
@@ -2690,6 +2736,20 @@ def quantize_l5_block(
         symmetric=symmetric,
         fwht_block=fwht_block,
     )
+    if eff_restore_mode != "none":
+        return restore_l5_block_scales(
+            w_f64,
+            qt,
+            scale_restore=eff_restore_mode,
+            scale_restore_beta=eff_restore_beta,
+            restore_hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+            proj_name=proj_name,
+            proj_kind=proj_kind,
+            swiglu_beta_cap=swiglu_beta_cap,
+            _w_dom=w_proc,
+        )
+    return qt
 
 
 def dequantize_l5_np(qt: L5QuantizedTensor) -> np.ndarray:
@@ -3116,6 +3176,495 @@ def dequantize_l5_fused_g64_np(
     return out.astype(np.float32)
 
 
+# ---------------------------------------------------------------------------
+# 5B. Zero-Byte, Zero-ms EDEN / Hessian Scale Restoration (fs-rf66)
+# ---------------------------------------------------------------------------
+
+_L5_SKIP_QK_LEAVES: frozenset[str] = frozenset({"q_proj", "k_proj", "wq", "wk"})
+_L5_SWIGLU_LEAVES: frozenset[str] = frozenset(
+    {"gate_proj", "up_proj", "gate_up_proj", "w1", "w3", "wi", "wi_0", "wi_1"}
+)
+_L5_ATTN_SEGMENTS: frozenset[str] = frozenset({"self_attn", "attn", "linear_attn"})
+_L5_HESSIAN_RESTORE_MODES: frozenset[str] = frozenset(
+    {"h_energy", "h_xcov", "h_xcov_energy", "h_eden"}
+)
+
+
+def _l5_classify_projection(
+    proj_name: str | None,
+    proj_kind: str | None,
+) -> tuple[bool, bool]:
+    """Return ``(skip_qk, is_swiglu)`` honoring 2026-12-08 fs-rf66 audit rules."""
+    if proj_kind is not None:
+        kind = str(proj_kind).strip().lower()
+        if kind in ("qk", "q_proj", "k_proj", "skip"):
+            return True, False
+        if kind in ("swiglu", "geglu", "mlp_gate", "mlp_up", "gate_up"):
+            return False, True
+        if kind in ("linear", "residual", "attn", "mlp_down", "down_proj", "other"):
+            return False, False
+        raise ValueError(
+            f"Unsupported proj_kind={proj_kind!r}; expected one of "
+            "('qk', 'q_proj', 'k_proj', 'swiglu', 'geglu', 'linear', 'residual', 'attn', 'down_proj')"
+        )
+    if proj_name is None:
+        return False, False
+    norm = str(proj_name).strip().lower()
+    if not norm:
+        return False, False
+    parts = [p for p in norm.split(".") if p]
+    leaf = parts[-1]
+    if leaf in _L5_SKIP_QK_LEAVES or leaf.endswith("_q_proj") or leaf.endswith("_k_proj"):
+        return True, False
+    if any(seg in _L5_ATTN_SEGMENTS for seg in parts):
+        return False, False
+    if leaf in _L5_SWIGLU_LEAVES or "gate_up" in parts:
+        return False, True
+    return False, False
+
+
+def resolve_l5_scale_restore_spec(
+    *,
+    box_bits: int,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
+    has_hessian: bool = False,
+) -> tuple[str, float]:
+    """Resolve ``(effective_mode, effective_beta)`` for L5 0-byte scale restoration.
+
+    Enforces all ``fs-rf66`` Stage-0 / 2026-12-08 audit guards:
+      - ``scale_restore="none"`` -> ``("none", 0.0)`` (100% bit-exact legacy MSE).
+      - ``q_proj`` / ``k_proj`` -> skipped (``("none", 0.0)``; annihilated by ``q_norm``/``k_norm``).
+      - ``scale_restore="auto"`` strictly auto-skips ``L5-R4`` (honest Stage-0 KILL ``+1.78% < 3.0%``)
+        and ``L5-R5`` (audit vacuous ``0.63% < 1 BF16 ULP``), enabling ``L5-R3`` only:
+        ``h_xcov_energy`` (``beta=0.5``, ``+40.02%`` KL cut) when Hessian is supplied, or
+        zero-data ``cos`` (``beta=0.5``, ``B_cos_beta0.5``) otherwise.
+      - SwiGLU projections (`gate_proj`/`up_proj`/`gate_up_proj` or `proj_kind="swiglu"`):
+        caps exponent strictly to ``<= swiglu_beta_cap <= 1.0`` (default ``1.0`` for
+        ``cos``/``eden``/``h_xcov``, ``0.5`` for ``h_energy``/``h_xcov_energy``/``h_eden``).
+    """
+    r = _validate_box_bits(box_bits)
+    if scale_restore not in VALID_L5_SCALE_RESTORE_MODES:
+        raise ValueError(
+            f"Unsupported scale_restore={scale_restore!r}; expected one of {VALID_L5_SCALE_RESTORE_MODES}"
+        )
+    if scale_restore_beta is not None:
+        beta_in = float(scale_restore_beta)
+        if not math.isfinite(beta_in) or beta_in < 0.0:
+            raise ValueError(
+                f"scale_restore_beta must be finite and >= 0.0, got {scale_restore_beta!r}"
+            )
+    else:
+        beta_in = None
+
+    if swiglu_beta_cap is not None:
+        sw_cap_in = float(swiglu_beta_cap)
+        if not math.isfinite(sw_cap_in) or sw_cap_in < 0.0 or sw_cap_in > 1.0:
+            raise ValueError(
+                f"swiglu_beta_cap must be in [0.0, 1.0] to prevent SwiGLU variance overshoot, "
+                f"got {swiglu_beta_cap!r}"
+            )
+    else:
+        sw_cap_in = None
+
+    skip_qk, is_swiglu = _l5_classify_projection(proj_name, proj_kind)
+    if scale_restore == "none" or skip_qk:
+        return "none", 0.0
+
+    if scale_restore == "auto":
+        if beta_in == 0.0 or r not in L5_SCALE_RESTORE_AUTO_BOX_BITS:
+            # beta=0.0 no-op, or honest Stage-0 KILL on L5-R4 (+1.78% < 3.0%) & vacuous L5-R5 audit fence.
+            return "none", 0.0
+        if has_hessian:
+            eff_mode = "h_xcov_energy"
+            default_beta = 0.5
+        else:
+            eff_mode = "cos"
+            default_beta = 0.5
+    else:
+        eff_mode = scale_restore
+        if eff_mode in _L5_HESSIAN_RESTORE_MODES and not has_hessian:
+            raise ValueError(
+                f"scale_restore={scale_restore!r} requires h_diag or restore_hessian"
+            )
+        if eff_mode in ("cos", "h_energy", "h_xcov"):
+            default_beta = 1.0
+        elif eff_mode == "h_xcov_energy":
+            default_beta = 0.5
+        else:  # "eden", "h_eden"
+            default_beta = 2.0
+
+    eff_beta = default_beta if beta_in is None else beta_in
+    if is_swiglu:
+        default_sw_cap = (
+            L5_SCALE_RESTORE_SWIGLU_H_CAP
+            if eff_mode in ("h_energy", "h_xcov_energy", "h_eden")
+            else L5_SCALE_RESTORE_SWIGLU_COS_CAP
+        )
+        eff_sw_cap = default_sw_cap if sw_cap_in is None else sw_cap_in
+        eff_beta = min(eff_beta, eff_sw_cap)
+
+    if eff_beta == 0.0 and eff_mode in ("cos", "eden", "h_energy", "h_xcov"):
+        return "none", 0.0
+    return eff_mode, float(eff_beta)
+
+
+def rescale_l5_scales_sign_safe(
+    scales: np.ndarray,
+    mult: np.ndarray,
+) -> np.ndarray:
+    """Multiply FP16 L5 scales by positive ``mult`` preserving sign bits with zero ``-0.0`` (``0x8000``)."""
+    s0_f16 = np.ascontiguousarray(scales, dtype=np.float16)
+    m_f64 = np.broadcast_to(np.asarray(mult, dtype=np.float64), s0_f16.shape)
+    if not bool(np.all(np.isfinite(m_f64))) or bool(np.any(m_f64 <= 0.0)):
+        raise ValueError("Scale multiplier must contain finite strictly positive values")
+
+    s0_u16 = s0_f16.view(np.uint16)
+    sign_bit = s0_u16 & np.uint16(0x8000)
+    mag0_u16 = s0_u16 & np.uint16(0x7FFF)
+    is_zero = mag0_u16 == np.uint16(0)
+
+    mag0_f64 = mag0_u16.view(np.float16).astype(np.float64)
+    mag_new_f16 = np.clip(mag0_f64 * m_f64, 0.0, 65504.0).astype(np.float16)
+    mag_new_u16 = mag_new_f16.view(np.uint16) & np.uint16(0x7FFF)
+    mag_new_u16 = np.where(is_zero, np.uint16(0), np.maximum(mag_new_u16, np.uint16(1)))
+    out_u16 = np.where(is_zero, np.uint16(0), sign_bit | mag_new_u16).astype(np.uint16)
+    return np.ascontiguousarray(out_u16).view(np.float16)
+
+
+def rescale_l5_fused_scales_safe(
+    fused: np.ndarray,
+    mult: np.ndarray,
+    *,
+    box_bits: int = 4,
+    dual_grid: bool = False,
+) -> np.ndarray:
+    """Multiply inline FP16 scales in fused-g64 ``L_5`` words by positive ``mult``.
+
+    Guarantees:
+      - ``w3[15]`` dual-grid mode bit (when ``dual_grid=True``) and ``w3[16..31]``
+        (``m0``, ``m1``, 6-bit ``subgain_q``) are preserved **100% verbatim**.
+      - Non-zero FP16 scale sign bits (when ``dual_grid=False``) are preserved verbatim with
+        zero ``-0.0`` (``0x8000``) artifacts.
+      - All lattice code words (``w0``, ``w1``, ``w2``, and upper ``z`` planes) are untouched.
+      - Identical shape, dtype (`uint32`), and byte size (`0` extra bytes).
+    """
+    r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid)
+    wpg = L5_FUSED_WORDS_PER_G64[r]
+
+    arr = np.array(fused, dtype=np.uint32, copy=True)
+    if arr.ndim < 1 or arr.shape[-1] % wpg != 0:
+        raise ValueError(
+            f"Last dim {arr.shape[-1] if arr.ndim else 0} not divisible by {wpg} for box_bits={r}"
+        )
+    prefix = arr.shape[:-1]
+    num_groups = arr.shape[-1] // wpg
+    wg = arr.reshape(*prefix, num_groups, wpg)
+    w3_orig = wg[..., 3]
+    m_f64 = np.broadcast_to(np.asarray(mult, dtype=np.float64), (*prefix, num_groups))
+    if not bool(np.all(np.isfinite(m_f64))) or bool(np.any(m_f64 <= 0.0)):
+        raise ValueError("Scale multiplier must contain finite strictly positive values")
+
+    if dg:
+        hi_bits = w3_orig & np.uint32(0xFFFF8000)
+        sc0_u16 = (w3_orig & np.uint32(0x7FFF)).astype(np.uint16)
+        is_zero = sc0_u16 == np.uint16(0)
+        sc0_f64 = sc0_u16.view(np.float16).astype(np.float64)
+        sc_new_f16 = np.clip(sc0_f64 * m_f64, 0.0, 65504.0).astype(np.float16)
+        sc_new_u16 = sc_new_f16.view(np.uint16) & np.uint16(0x7FFF)
+        sc_new_u16 = np.where(is_zero, np.uint16(0), np.maximum(sc_new_u16, np.uint16(1)))
+        w3_new = hi_bits | sc_new_u16.astype(np.uint32)
+    else:
+        hi_bits = w3_orig & np.uint32(0xFFFF0000)
+        sc0_f16 = (w3_orig & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16)
+        sc_new_f16 = rescale_l5_scales_sign_safe(sc0_f16, m_f64)
+        w3_new = hi_bits | sc_new_f16.view(np.uint16).astype(np.uint32)
+
+    wg[..., 3] = w3_new
+    return np.ascontiguousarray(arr, dtype=np.uint32)
+
+
+def _l5_validate_restore_hessian(
+    hessian: Any,
+    k_dim: int,
+    *,
+    damp_ratio: float = 0.0,
+) -> np.ndarray:
+    damp_f = float(damp_ratio)
+    if not math.isfinite(damp_f) or damp_f < 0.0:
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
+    h_arr = np.asarray(hessian, dtype=np.float64)
+    if not bool(np.all(np.isfinite(h_arr))):
+        raise ValueError("Hessian / h_diag must contain only finite values")
+    if h_arr.ndim == 1:
+        if h_arr.shape != (k_dim,):
+            raise ValueError(f"Expected 1D h_diag of length K={k_dim}, got shape {h_arr.shape}")
+        if bool(np.any(h_arr < 0.0)):
+            raise ValueError(f"1D h_diag must be non-negative, got min {float(np.min(h_arr))}")
+        if damp_f > 0.0:
+            mean_h = float(np.mean(h_arr))
+            if mean_h > 0.0:
+                h_arr = h_arr + damp_f * mean_h
+        return np.ascontiguousarray(h_arr, dtype=np.float64)
+    if h_arr.ndim == 2:
+        if h_arr.shape != (k_dim, k_dim):
+            raise ValueError(
+                f"Expected 2D full-rank Hessian of shape ({k_dim}, {k_dim}), got {h_arr.shape}"
+            )
+        if damp_f > 0.0:
+            mean_d = float(np.mean(np.diag(h_arr)))
+            if mean_d > 0.0:
+                h_arr = h_arr + (damp_f * mean_d) * np.eye(k_dim, dtype=np.float64)
+        return np.ascontiguousarray(h_arr, dtype=np.float64)
+    raise ValueError(f"Expected 1D (K,) or 2D (K, K) Hessian, got shape {h_arr.shape}")
+
+
+def _l5_compute_restore_mult_np(
+    w_orig: np.ndarray,
+    w_dom: np.ndarray,
+    wh_dom: np.ndarray,
+    *,
+    group_size: int,
+    eff_mode: str,
+    eff_beta: float,
+    fwht_block: int = 0,
+    hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+) -> np.ndarray:
+    """Compute positive per-group multipliers uniformly across ALL rows (Row 0 included)."""
+    prefix = w_dom.shape[:-1]
+    k_dim = int(w_dom.shape[-1])
+    num_groups = k_dim // group_size
+
+    if eff_mode in ("cos", "eden"):
+        wg = w_dom.reshape(*prefix, num_groups, group_size)
+        whg = wh_dom.reshape(*prefix, num_groups, group_size)
+        dot_g = np.sum(wg * whg, axis=-1)
+        nw2 = np.sum(wg * wg, axis=-1)
+        nwh2 = np.sum(whg * whg, axis=-1)
+        denom = np.sqrt(np.maximum(nw2, 1e-30) * np.maximum(nwh2, 1e-30))
+        cos_g = np.where((nw2 > 1e-30) & (nwh2 > 1e-30), dot_g / denom, 0.0)
+        valid = cos_g > L5_SCALE_RESTORE_COS_FLOOR
+        c_safe = np.clip(cos_g, L5_SCALE_RESTORE_COS_FLOOR, 1.0)
+        mult = np.where(valid, np.power(c_safe, -eff_beta), 1.0)
+        return np.clip(mult, 1.0, L5_SCALE_RESTORE_MAX_MULT)
+
+    assert hessian is not None
+    h_arr = _l5_validate_restore_hessian(hessian, k_dim, damp_ratio=damp_ratio)
+    if fwht_block == 32:
+        wh_orig = fwht32_np(wh_dom)
+    elif fwht_block == 64:
+        wh_orig = fwht64_np(wh_dom)
+    else:
+        wh_orig = wh_dom
+
+    if h_arr.ndim == 1:
+        w_h = w_orig * h_arr
+        wh_h = wh_orig * h_arr
+        e_w = np.sum(w_orig * w_h, axis=-1)
+        e_wh = np.sum(w_orig * wh_h, axis=-1)
+        e_h = np.sum(wh_orig * wh_h, axis=-1)
+    else:
+        w_2d = w_orig.reshape(-1, k_dim)
+        wh_2d = wh_orig.reshape(-1, k_dim)
+        w_h = w_2d @ h_arr
+        wh_h = wh_2d @ h_arr
+        e_w = np.sum(w_2d * w_h, axis=-1).reshape(prefix)
+        e_wh = np.sum(w_2d * wh_h, axis=-1).reshape(prefix)
+        e_h = np.sum(wh_2d * wh_h, axis=-1).reshape(prefix)
+
+    valid_r = (e_w > 1e-24) & (e_h > 1e-24) & (e_wh > 1e-24)
+    if eff_mode == "h_xcov":
+        g_raw = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+        g_r = np.power(
+            np.clip(g_raw, L5_SCALE_RESTORE_H_MIN_MULT, L5_SCALE_RESTORE_H_MAX_MULT),
+            eff_beta,
+        )
+    elif eff_mode == "h_energy":
+        g_raw = np.where(valid_r, np.sqrt(e_w / np.maximum(e_h, 1e-30)), 1.0)
+        g_r = np.power(
+            np.clip(g_raw, L5_SCALE_RESTORE_H_MIN_MULT, L5_SCALE_RESTORE_H_MAX_MULT),
+            eff_beta,
+        )
+    elif eff_mode in ("h_xcov_energy", "h_eden"):
+        g_xcov = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+        cos_h = np.where(valid_r, e_wh / np.sqrt(np.maximum(e_w * e_h, 1e-60)), 1.0)
+        cos_h_safe = np.clip(cos_h, L5_SCALE_RESTORE_COS_FLOOR, 1.0)
+        g_raw = np.where(valid_r, g_xcov * np.power(cos_h_safe, -eff_beta), 1.0)
+        g_r = np.clip(g_raw, L5_SCALE_RESTORE_H_MIN_MULT, L5_SCALE_RESTORE_H_MAX_MULT)
+    else:
+        raise ValueError(f"Unsupported effective scale_restore mode={eff_mode!r}")
+
+    return np.broadcast_to(g_r[..., None], (*prefix, num_groups)).copy()
+
+
+def restore_l5_block_scales(
+    w: np.ndarray,
+    qt: L5QuantizedTensor,
+    *,
+    scale_restore: str = "auto",
+    scale_restore_beta: float | None = None,
+    h_diag: Any | None = None,
+    restore_hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
+    _w_dom: np.ndarray | None = None,
+) -> L5QuantizedTensor:
+    """Apply 0-byte, 0-ms EDEN / Hessian scale restoration to an ``L5QuantizedTensor``.
+
+    Preserves ``qt.codes`` and exact wire byte count verbatim, scales all rows uniformly
+    (Row 0 included), preserves sign bits with zero ``-0.0`` (``0x8000``), skips ``q_proj``/``k_proj``,
+    auto-skips ``L5-R4``/``L5-R5``, and enforces the SwiGLU variance-preserving cap.
+    """
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_mode, eff_beta = resolve_l5_scale_restore_spec(
+        box_bits=qt.box_bits,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
+    if eff_mode == "none":
+        return qt
+
+    w_f64 = np.asarray(w, dtype=np.float64)
+    if w_f64.shape != qt.shape:
+        raise ValueError(f"Weight shape {w_f64.shape} mismatches qt.shape {qt.shape}")
+
+    if _w_dom is not None:
+        w_dom = _w_dom
+    elif qt.fwht_block == 32:
+        w_dom = fwht32_np(w_f64)
+    elif qt.fwht_block == 64:
+        w_dom = fwht64_np(w_f64)
+    else:
+        w_dom = w_f64
+
+    qt_dom = (
+        L5QuantizedTensor(
+            codes=qt.codes,
+            scales=qt.scales,
+            shape=qt.shape,
+            box_bits=qt.box_bits,
+            k_level=qt.k_level,
+            group_size=qt.group_size,
+            symmetric=qt.symmetric,
+            fwht_block=0,
+        )
+        if qt.fwht_block != 0
+        else qt
+    )
+    wh_dom = dequantize_l5_np(qt_dom).astype(np.float64)
+    mult = _l5_compute_restore_mult_np(
+        w_f64,
+        w_dom,
+        wh_dom,
+        group_size=qt.group_size,
+        eff_mode=eff_mode,
+        eff_beta=eff_beta,
+        fwht_block=qt.fwht_block,
+        hessian=eff_hessian,
+        damp_ratio=damp_ratio,
+    )
+    scales_new = rescale_l5_scales_sign_safe(qt.scales, mult)
+    return L5QuantizedTensor(
+        codes=qt.codes,
+        scales=scales_new,
+        shape=qt.shape,
+        box_bits=qt.box_bits,
+        k_level=qt.k_level,
+        group_size=qt.group_size,
+        symmetric=qt.symmetric,
+        fwht_block=qt.fwht_block,
+    )
+
+
+def restore_l5_fused_g64_scales(
+    w: np.ndarray,
+    fused: np.ndarray,
+    *,
+    box_bits: int = 4,
+    symmetric: bool = True,
+    use_subgain: bool = True,
+    fwht_block: int = 0,
+    dual_grid: bool = False,
+    scale_restore: str = "auto",
+    scale_restore_beta: float | None = None,
+    h_diag: Any | None = None,
+    restore_hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
+    _w_dom: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply 0-byte, 0-ms EDEN / Hessian scale restoration to fused-g64 ``L_5`` ``uint32`` weights.
+
+    Preserves ``w3[15]`` dual-grid mode bits, ``m0``/``m1``/6-bit ``subgain_q``, all lattice code
+    words, and exact byte count (`0` extra bytes, `0` ABI change) verbatim.
+    """
+    r = _validate_box_bits(box_bits)
+    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
+    if fwht_block not in (0, 32, 64):
+        raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_mode, eff_beta = resolve_l5_scale_restore_spec(
+        box_bits=r,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
+    fused_u32 = np.asarray(fused, dtype=np.uint32)
+    if eff_mode == "none" or fused_u32.size == 0:
+        return np.ascontiguousarray(fused_u32, dtype=np.uint32)
+
+    w_f64 = np.asarray(w, dtype=np.float64)
+    if w_f64.ndim < 2 or w_f64.shape[-1] % L5_GROUP_SIZE != 0:
+        raise ValueError(
+            f"Expected weight shape (..., K) with K divisible by {L5_GROUP_SIZE}, got {w_f64.shape}"
+        )
+    if _w_dom is not None:
+        w_dom = _w_dom
+    elif fwht_block == 32:
+        w_dom = fwht32_np(w_f64)
+    elif fwht_block == 64:
+        w_dom = fwht64_np(w_f64)
+    else:
+        w_dom = w_f64
+
+    wh_dom = dequantize_l5_fused_g64_np(
+        fused_u32,
+        box_bits=r,
+        symmetric=symmetric,
+        use_subgain=use_subgain,
+        fwht_block=0,
+        dual_grid=dg,
+    ).astype(np.float64)
+    mult = _l5_compute_restore_mult_np(
+        w_f64,
+        w_dom,
+        wh_dom,
+        group_size=L5_GROUP_SIZE,
+        eff_mode=eff_mode,
+        eff_beta=eff_beta,
+        fwht_block=fwht_block,
+        hessian=eff_hessian,
+        damp_ratio=damp_ratio,
+    )
+    return rescale_l5_fused_scales_safe(fused_u32, mult, box_bits=r, dual_grid=dg)
+
+
 def quantize_l5_fused_g64_np(
     w: np.ndarray,
     *,
@@ -3129,6 +3678,12 @@ def quantize_l5_fused_g64_np(
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    restore_hessian: Any | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> np.ndarray:
     """Pure-NumPy CPU quantizer emitting headerless bit-planed fused-g64 ``L_5`` ``uint32`` weights.
 
@@ -3143,13 +3698,39 @@ def quantize_l5_fused_g64_np(
     ``fast_shared.weighted_cvp.quantize_l5_r4_weighted_cvp`` (``box_bits=4, dual_grid=False``)
     or ``fast_shared.weighted_cvp.quantize_l5_weighted_cvp_stacked`` (``dual_grid=True`` or
     ``box_bits=5``).
+
+    Optional 0-byte, 0-ms EDEN / Hessian scale restoration (``fs-rf66``) is controlled by
+    ``scale_restore`` (default ``"none"`` for 100% bit-exact legacy reproducibility). In
+    ``"auto"`` mode, enables ``L5-R3`` only (auto-skipping ``L5-R4`` per Stage-0 KILL receipt
+    and ``L5-R5`` per audit fence), skips ``q_proj``/``k_proj``, scales all rows uniformly
+    (Row 0 included), preserves ``w3[15]`` dual-grid mode bits & ``subgain_q``, and enforces
+    the SwiGLU variance-preserving cap. On ``box_bits == 3`` with Hessian scale restoration
+    (``scale_restore in {"auto", "h_energy", "h_xcov", "h_xcov_energy", "h_eden"}``), ``h_diag``
+    or ``restore_hessian`` supplies the per-row Hessian without invoking R4/R5 weighted CVP.
     """
     r = _validate_box_bits(box_bits)
     dg = _resolve_dual_grid(r, dual_grid, symmetric=symmetric)
     m_mode = _validate_mode(mode)
     if fwht_block not in (0, 32, 64):
         raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
-    if h_diag is not None:
+
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_l5_scale_restore_spec(
+        box_bits=r,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
+
+    use_r3_restore_only_h = (
+        h_diag is not None
+        and r == 3
+        and scale_restore in ("auto", "h_energy", "h_xcov", "h_xcov_energy", "h_eden")
+    )
+    if h_diag is not None and not use_r3_restore_only_h:
         if r not in (4, 5) or fwht_block != 0:
             raise ValueError(
                 "Weighted CVP (h_diag) in quantize_l5_fused_g64_np requires "
@@ -3158,7 +3739,7 @@ def quantize_l5_fused_g64_np(
         if r == 4 and not dg:
             from .weighted_cvp import quantize_l5_r4_weighted_cvp
 
-            return np.asarray(
+            fused_wcvp = np.asarray(
                 quantize_l5_r4_weighted_cvp(
                     w,
                     h_diag,
@@ -3172,25 +3753,44 @@ def quantize_l5_fused_g64_np(
                 ),
                 dtype=np.uint32,
             )
-        from .weighted_cvp import quantize_l5_weighted_cvp_stacked
+        else:
+            from .weighted_cvp import quantize_l5_weighted_cvp_stacked
 
-        return np.asarray(
-            quantize_l5_weighted_cvp_stacked(
+            fused_wcvp = np.asarray(
+                quantize_l5_weighted_cvp_stacked(
+                    w,
+                    h_diag,
+                    box_bits=r,
+                    dual_grid=dg,
+                    symmetric=symmetric,
+                    use_subgain=use_subgain,
+                    gauge_mode="rms",
+                    alpha_grid=alpha_grid,
+                    use_esg=use_esg,
+                    damp_ratio=damp_ratio,
+                    use_gpu=False,
+                    return_mlx=False,
+                ),
+                dtype=np.uint32,
+            )
+        if eff_restore_mode != "none":
+            return restore_l5_fused_g64_scales(
                 w,
-                h_diag,
+                fused_wcvp,
                 box_bits=r,
-                dual_grid=dg,
                 symmetric=symmetric,
                 use_subgain=use_subgain,
-                gauge_mode="rms",
-                alpha_grid=alpha_grid,
-                use_esg=use_esg,
+                fwht_block=0,
+                dual_grid=dg,
+                scale_restore=eff_restore_mode,
+                scale_restore_beta=eff_restore_beta,
+                restore_hessian=eff_hessian,
                 damp_ratio=damp_ratio,
-                use_gpu=False,
-                return_mlx=False,
-            ),
-            dtype=np.uint32,
-        )
+                proj_name=proj_name,
+                proj_kind=proj_kind,
+                swiglu_beta_cap=swiglu_beta_cap,
+            )
+        return fused_wcvp
 
     w_f64 = np.asarray(w, dtype=np.float64)
     if w_f64.ndim < 2:
@@ -3392,7 +3992,7 @@ def quantize_l5_fused_g64_np(
                         best_s0_fin[take] = s_h[take]
                         best_mode_fin[take] = np.uint8(mi)
 
-        return pack_l5_fused_g64(
+        fused_out = pack_l5_fused_g64(
             best_z_fin.reshape(*row_prefix, num_vecs, L5_DIM),
             best_h_fin.reshape(*row_prefix, num_vecs),
             best_m_fin.reshape(*row_prefix, num_vecs),
@@ -3403,8 +4003,7 @@ def quantize_l5_fused_g64_np(
             dual_grid=True,
             mode_bits=best_mode_fin.reshape(*row_prefix, num_groups),
         )
-
-    if use_subgain:
+    elif use_subgain:
         wv = wg.reshape(g_tot * 2, L5_DIM)
         v_tot = wv.shape[0]
         v_rms = np.sqrt(np.mean(wv * wv, axis=1, keepdims=True)) + 1e-12
@@ -3497,7 +4096,7 @@ def quantize_l5_fused_g64_np(
                 best_s0 = np.where(better, s0_h, best_s0)
                 best_q = np.where(better, cand_q.astype(np.int8), best_q)
 
-        return pack_l5_fused_g64(
+        fused_out = pack_l5_fused_g64(
             best_z.reshape(*row_prefix, num_vecs, L5_DIM),
             best_h.reshape(*row_prefix, num_vecs),
             best_m.reshape(*row_prefix, num_vecs),
@@ -3506,60 +4105,80 @@ def quantize_l5_fused_g64_np(
             box_bits=r,
             subgain_q=best_q.reshape(*row_prefix, num_groups),
         )
+    else:
+        # Plain g64 (shared FP16 scale, subgain_q = 0)
+        g_rms = np.sqrt(np.mean(wg * wg, axis=(1, 2), keepdims=True)) + 1e-12
+        wn = wg / g_rms
+        best_err = np.full((g_tot,), np.inf, dtype=np.float64)
+        best_z_g = np.zeros((g_tot, 2, L5_DIM), dtype=np.uint8)
+        best_h_g = np.zeros((g_tot, 2), dtype=np.uint8)
+        best_m_g = np.zeros((g_tot, 2), dtype=np.uint8)
+        best_a_g = np.zeros((g_tot, 2), dtype=np.uint16)
+        best_s_g = np.zeros((g_tot,), dtype=np.float16)
 
-    # Plain g64 (shared FP16 scale, subgain_q = 0)
-    g_rms = np.sqrt(np.mean(wg * wg, axis=(1, 2), keepdims=True)) + 1e-12
-    wn = wg / g_rms
-    best_err = np.full((g_tot,), np.inf, dtype=np.float64)
-    best_z_g = np.zeros((g_tot, 2, L5_DIM), dtype=np.uint8)
-    best_h_g = np.zeros((g_tot, 2), dtype=np.uint8)
-    best_m_g = np.zeros((g_tot, 2), dtype=np.uint8)
-    best_a_g = np.zeros((g_tot, 2), dtype=np.uint16)
-    best_s_g = np.zeros((g_tot,), dtype=np.float16)
-
-    g_scale = (
-        np.where(
-            (g_linf := np.max(np.abs(wn), axis=(1, 2), keepdims=True)) > 1e-6,
-            half_span / np.maximum(g_linf, 1e-6),
-            1.0,
+        g_scale = (
+            np.where(
+                (g_linf := np.max(np.abs(wn), axis=(1, 2), keepdims=True)) > 1e-6,
+                half_span / np.maximum(g_linf, 1e-6),
+                1.0,
+            )
+            if use_gauge_r5
+            else None
         )
-        if use_gauge_r5
-        else None
-    )
 
-    for alpha in eff_grid:
-        scaled_g = (wn * (g_scale * float(alpha))) if g_scale is not None else (wn * float(alpha))
-        y_flat, z_flat, h_flat, m_flat, a_flat = nearest_l5_bounded(
-            scaled_g.reshape(-1, L5_DIM),
+        for alpha in eff_grid:
+            scaled_g = (wn * (g_scale * float(alpha))) if g_scale is not None else (wn * float(alpha))
+            y_flat, z_flat, h_flat, m_flat, a_flat = nearest_l5_bounded(
+                scaled_g.reshape(-1, L5_DIM),
+                box_bits=r,
+                k_level=L5_MAX_LEVEL,
+                symmetric=symmetric,
+                mode=m_mode,
+            )
+            yg = y_flat.reshape(g_tot, 2, L5_DIM)
+            denom = np.sum(yg * yg, axis=(1, 2))
+            s_opt = np.where(denom > 1e-12, np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12), 0.0)
+            s_h = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
+            xh = yg * s_h.astype(np.float64)[:, None, None]
+            err = np.sum((wg - xh) ** 2, axis=(1, 2))
+            better = err < best_err
+            if np.any(better):
+                best_err = np.where(better, err, best_err)
+                best_z_g[better] = z_flat.reshape(g_tot, 2, L5_DIM)[better]
+                best_h_g[better] = h_flat.reshape(g_tot, 2)[better]
+                best_m_g[better] = m_flat.reshape(g_tot, 2)[better]
+                best_a_g[better] = a_flat.reshape(g_tot, 2)[better]
+                best_s_g[better] = s_h[better]
+
+        fused_out = pack_l5_fused_g64(
+            best_z_g.reshape(*row_prefix, num_vecs, L5_DIM),
+            best_h_g.reshape(*row_prefix, num_vecs),
+            best_m_g.reshape(*row_prefix, num_vecs),
+            best_a_g.reshape(*row_prefix, num_vecs),
+            best_s_g.reshape(*row_prefix, num_groups),
             box_bits=r,
-            k_level=L5_MAX_LEVEL,
-            symmetric=symmetric,
-            mode=m_mode,
+            subgain_q=None,
         )
-        yg = y_flat.reshape(g_tot, 2, L5_DIM)
-        denom = np.sum(yg * yg, axis=(1, 2))
-        s_opt = np.where(denom > 1e-12, np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12), 0.0)
-        s_h = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
-        xh = yg * s_h.astype(np.float64)[:, None, None]
-        err = np.sum((wg - xh) ** 2, axis=(1, 2))
-        better = err < best_err
-        if np.any(better):
-            best_err = np.where(better, err, best_err)
-            best_z_g[better] = z_flat.reshape(g_tot, 2, L5_DIM)[better]
-            best_h_g[better] = h_flat.reshape(g_tot, 2)[better]
-            best_m_g[better] = m_flat.reshape(g_tot, 2)[better]
-            best_a_g[better] = a_flat.reshape(g_tot, 2)[better]
-            best_s_g[better] = s_h[better]
 
-    return pack_l5_fused_g64(
-        best_z_g.reshape(*row_prefix, num_vecs, L5_DIM),
-        best_h_g.reshape(*row_prefix, num_vecs),
-        best_m_g.reshape(*row_prefix, num_vecs),
-        best_a_g.reshape(*row_prefix, num_vecs),
-        best_s_g.reshape(*row_prefix, num_groups),
-        box_bits=r,
-        subgain_q=None,
-    )
+    if eff_restore_mode != "none":
+        return restore_l5_fused_g64_scales(
+            w_f64,
+            fused_out,
+            box_bits=r,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            fwht_block=fwht_block,
+            dual_grid=dg,
+            scale_restore=eff_restore_mode,
+            scale_restore_beta=eff_restore_beta,
+            restore_hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+            proj_name=proj_name,
+            proj_kind=proj_kind,
+            swiglu_beta_cap=swiglu_beta_cap,
+            _w_dom=w_proc,
+        )
+    return fused_out
 
 
 __all__ = [
@@ -3575,11 +4194,19 @@ __all__ = [
     "L5_FUSED_WORDS_PER_G64",
     "L5_GROUP_SIZE",
     "L5_MAX_LEVEL",
+    "L5_SCALE_RESTORE_AUTO_BOX_BITS",
+    "L5_SCALE_RESTORE_COS_FLOOR",
+    "L5_SCALE_RESTORE_H_MAX_MULT",
+    "L5_SCALE_RESTORE_H_MIN_MULT",
+    "L5_SCALE_RESTORE_MAX_MULT",
+    "L5_SCALE_RESTORE_SWIGLU_COS_CAP",
+    "L5_SCALE_RESTORE_SWIGLU_H_CAP",
     "L5_SUBGAIN_LUT",
     "L5_SUBGAIN_STEP",
     "L5_VALID_BOX_BITS",
     "L5QuantStats",
     "L5QuantizedTensor",
+    "VALID_L5_SCALE_RESTORE_MODES",
     "dequantize_l5_fused_g64_np",
     "dequantize_l5_np",
     "ebch_coset_generators",
@@ -3601,6 +4228,11 @@ __all__ = [
     "pack_l5_fused_g64",
     "quantize_l5_block",
     "quantize_l5_fused_g64_np",
+    "rescale_l5_fused_scales_safe",
+    "rescale_l5_scales_sign_safe",
+    "resolve_l5_scale_restore_spec",
+    "restore_l5_block_scales",
+    "restore_l5_fused_g64_scales",
     "rm25_generator_matrix",
     "unpack_l5_codes",
     "unpack_l5_fused_g64",
