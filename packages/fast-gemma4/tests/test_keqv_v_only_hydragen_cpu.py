@@ -76,7 +76,7 @@ def test_keqv_v3c_t8_sys_tiling_and_hoist_msl_invariants(
     assert "for (; t0 + TILE_T <= sys_end; t0 += TILE_T)" in src
     assert "int n_tile = sys_end - t0;" in src
     # Hoisted loop-invariant inv_freq & rotary w_kn loaded once before loops
-    assert src.count("*(const device float4*)(inv_freq + lane * 4)") == 1
+    assert src.count("*_g4_as_f4(inv_freq + lane * 4)") == 1
     assert src.count("float4 w0_rot") == 1
     assert src.count("float4 w2_rot") == 1
     # Safe first-tile a_w guard present in both sys & doc loops
