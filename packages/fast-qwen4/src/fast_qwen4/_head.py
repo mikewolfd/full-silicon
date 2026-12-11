@@ -36,54 +36,117 @@ def _bf16_tiles_kernel():
                 uint row = first + j;
                 float dot = 0.0f;
                 if (row < rows) {
+                    size_t row_off = size_t(row) * size_t(width);
                     for (uint k = lane; k < width; k += 32)
-                        dot = metal::fma(float(x[k]), float(weight[row * width + k]), dot);
+                        dot = metal::fma(float(x[k]), float(weight[row_off + size_t(k)]), dot);
                 }
                 float sum = simd_sum(dot);
                 if (lane == 0) scores[j] = row < rows ? float(static_cast<T>(sum)) : -INFINITY;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (thread_position_in_threadgroup.x != 0) return;
-            float best = -INFINITY, second = -INFINITY, valid_best = -INFINITY;
-            bool nan = false;
-            int id = int(first);
-            uint n = metal::min(rows - first, rows_per_tile);
-            for (uint j = 0; j < n; ++j) {
-                float score = scores[j];
-                if ((as_type<uint>(score) & 0x7fffffffu) > 0x7f800000u) {
-                    nan = true;
-                    continue;
-                }
-                if (score > best) {
-                    second = best;
-                    best = score;
-                    id = int(first + j);
-                } else {
-                    second = metal::max(second, score);
-                }
-                if (TELEMETRY && (!MASKED || allowed[first + j]))
-                    valid_best = metal::max(valid_best, score);
+            if (sg != 0u) return;
+            uint n = (first < rows) ? metal::min(rows - first, rows_per_tile) : 0u;
+            uint j0 = lane;
+            uint j1 = lane + 32u;
+            float s0 = (j0 < n) ? scores[j0] : -INFINITY;
+            float s1 = (j1 < n) ? scores[j1] : -INFINITY;
+            bool nan0 = (j0 < n) && ((as_type<uint>(s0) & 0x7fffffffu) > 0x7f800000u);
+            bool nan1 = (j1 < n) && ((as_type<uint>(s1) & 0x7fffffffu) > 0x7f800000u);
+            bool nan_any = simd_any(nan0 || nan1);
+
+            float best = -INFINITY;
+            float second = -INFINITY;
+            int id = 0x7fffffff;
+            if (j0 < n && !nan0) {
+                best = s0;
+                id = int(first + j0);
             }
-            winner[tile] = nan ? -1 : id;
-            uint i = tile * (TELEMETRY ? 5 : 1);
-            summary[i] = best;
-            if (TELEMETRY) {
-                float z = 0.0f, moment = 0.0f, valid_z = 0.0f;
-                for (uint j = 0; j < n; ++j) {
-                    float score = scores[j];
-                    if (metal::isfinite(best) && metal::isfinite(score)) {
-                        float diff = score - best;
-                        float p = metal::exp(diff);
-                        z += p;
-                        moment += p * diff;
-                    }
-                    if (metal::isfinite(valid_best) && (!MASKED || allowed[first + j]))
-                        valid_z += metal::exp(score - valid_best);
+            if (j1 < n && !nan1) {
+                if (id == 0x7fffffff) {
+                    best = s1;
+                    id = int(first + j1);
+                } else if (s1 > best) {
+                    second = best;
+                    best = s1;
+                    id = int(first + j1);
+                } else {
+                    second = metal::max(second, s1);
                 }
-                summary[i + 1] = second;
-                summary[i + 2] = metal::isfinite(best) ? best + metal::log(z) : best;
-                summary[i + 3] = metal::log(z) - moment / z;
-                summary[i + 4] = metal::isfinite(valid_best) ? valid_best + metal::log(valid_z) : valid_best;
+            }
+
+            #pragma unroll
+            for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+                float ob = simd_shuffle_down(best, offset);
+                float os = simd_shuffle_down(second, offset);
+                int oid = simd_shuffle_down(id, offset);
+                if (oid != 0x7fffffff) {
+                    if (id == 0x7fffffff) {
+                        best = ob;
+                        second = os;
+                        id = oid;
+                    } else if (ob > best || (ob == best && oid < id)) {
+                        second = metal::max(best, os);
+                        best = ob;
+                        id = oid;
+                    } else {
+                        second = metal::max(second, ob);
+                    }
+                }
+            }
+
+            float tile_best = simd_broadcast_first(best);
+            if (!TELEMETRY) {
+                if (lane == 0u) {
+                    winner[tile] = nan_any ? -1 : ((id == 0x7fffffff) ? int(first) : id);
+                    summary[tile] = tile_best;
+                }
+                return;
+            }
+
+            bool a0 = (j0 < n) && !nan0 && (!MASKED || allowed[first + j0]);
+            bool a1 = (j1 < n) && !nan1 && (!MASKED || allowed[first + j1]);
+            float vb = -INFINITY;
+            if (a0) vb = metal::max(vb, s0);
+            if (a1) vb = metal::max(vb, s1);
+            float valid_best = simd_max(vb);
+
+            bool fin_best = metal::isfinite(tile_best);
+            bool fin_vbest = metal::isfinite(valid_best);
+            float z_loc = 0.0f, mom_loc = 0.0f, vz_loc = 0.0f;
+            if (j0 < n) {
+                if (fin_best && metal::isfinite(s0)) {
+                    float diff = s0 - tile_best;
+                    float p = metal::exp(diff);
+                    z_loc += p;
+                    mom_loc += p * diff;
+                }
+                if (fin_vbest && (!MASKED || allowed[first + j0])) {
+                    vz_loc += metal::exp(s0 - valid_best);
+                }
+            }
+            if (j1 < n) {
+                if (fin_best && metal::isfinite(s1)) {
+                    float diff = s1 - tile_best;
+                    float p = metal::exp(diff);
+                    z_loc += p;
+                    mom_loc += p * diff;
+                }
+                if (fin_vbest && (!MASKED || allowed[first + j1])) {
+                    vz_loc += metal::exp(s1 - valid_best);
+                }
+            }
+            float z = simd_sum(z_loc);
+            float moment = simd_sum(mom_loc);
+            float valid_z = simd_sum(vz_loc);
+
+            if (lane == 0u) {
+                winner[tile] = nan_any ? -1 : ((id == 0x7fffffff) ? int(first) : id);
+                size_t i = size_t(tile) * 5ul;
+                summary[i + 0ul] = tile_best;
+                summary[i + 1ul] = second;
+                summary[i + 2ul] = fin_best ? (tile_best + metal::log(z)) : tile_best;
+                summary[i + 3ul] = metal::log(z) - moment / z;
+                summary[i + 4ul] = fin_vbest ? (valid_best + metal::log(valid_z)) : valid_best;
             }
         """,
     )
@@ -273,25 +336,42 @@ def _q6_g64_argmax_rows_kernel(n_rows: int, in_dims: int):
                 }}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (thread_position_in_threadgroup.x < R) {{
-                uint r = thread_position_in_threadgroup.x;
-                uint n = (first < ACTIVE_ROWS) ? metal::min(ACTIVE_ROWS - first, ROWS_PER_TILE) : 0;
+            uint n = (first < ACTIVE_ROWS) ? metal::min(ACTIVE_ROWS - first, ROWS_PER_TILE) : 0u;
+            uint j0 = lane;
+            uint j1 = lane + 32u;
+            for (uint r = sg; r < R; r += 8u) {{
+                float s0 = (j0 < n) ? scores[r][j0] : -INFINITY;
+                float s1 = (j1 < n) ? scores[r][j1] : -INFINITY;
+                bool nan0 = (j0 < n) && ((as_type<uint>(s0) & 0x7fffffffu) > 0x7f800000u);
+                bool nan1 = (j1 < n) && ((as_type<uint>(s1) & 0x7fffffffu) > 0x7f800000u);
+                bool nan_seen = simd_any(nan0 || nan1);
+
                 float best = -INFINITY;
-                bool nan_seen = false;
-                int id = int(first);
-                for (uint j = 0; j < n; ++j) {{
-                    float score = scores[r][j];
-                    if ((as_type<uint>(score) & 0x7fffffffu) > 0x7f800000u) {{
-                        nan_seen = true;
-                        continue;
-                    }}
-                    if (score > best) {{
-                        best = score;
-                        id = int(first + j);
+                int id = 0x7fffffff;
+                if (j0 < n && !nan0) {{
+                    best = s0;
+                    id = int(first + j0);
+                }}
+                if (j1 < n && !nan1 && (id == 0x7fffffff || s1 > best)) {{
+                    best = s1;
+                    id = int(first + j1);
+                }}
+
+                #pragma unroll
+                for (uint offset = 16u; offset > 0u; offset >>= 1u) {{
+                    float ob = simd_shuffle_down(best, offset);
+                    int oid = simd_shuffle_down(id, offset);
+                    if (oid != 0x7fffffff && (id == 0x7fffffff || ob > best || (ob == best && oid < id))) {{
+                        best = ob;
+                        id = oid;
                     }}
                 }}
-                tile_winners[tile * R + r] = nan_seen ? -1 : id;
-                tile_scores[tile * R + r] = bfloat(best);
+
+                if (lane == 0u) {{
+                    size_t out_off = size_t(tile) * size_t(R) + size_t(r);
+                    tile_winners[out_off] = nan_seen ? -1 : ((id == 0x7fffffff) ? int(first) : id);
+                    tile_scores[out_off] = bfloat(best);
+                }}
             }}
         """,
     )

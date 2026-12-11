@@ -907,27 +907,36 @@ def _make_rms_norm_kernel():
     source = r"""
         #pragma clang fp reassociate(off)
         uint row = thread_position_in_grid.y;
-        uint tid = thread_position_in_grid.x;
-        constexpr int kStep = 32;
+        uint tid = thread_position_in_threadgroup.x;
+        constexpr int kStep = ((D >= 256) && ((D % 256) == 0)) ? 256 : 32;
         constexpr int kVec = D / kStep;
-        uint base = row * D;
+        size_t base = size_t(row) * size_t(D);
         float xr[kVec];
         float sq = 0.0f;
         #pragma unroll
         for (int i = 0; i < kVec; ++i) {
           uint d = uint(i) * uint(kStep) + tid;
-          float v = static_cast<float>(x[base + d]);
+          float v = static_cast<float>(x[base + size_t(d)]);
           xr[i] = v;
           sq += v * v;
         }
         float tot = simd_sum(sq);
+        threadgroup float sg_sq[8];
+        if (kStep > 32) {
+          uint sg = simdgroup_index_in_threadgroup;
+          uint lane = thread_index_in_simdgroup;
+          if (lane == 0u) sg_sq[sg] = tot;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          tot = (((sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3]))
+               + ((sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7])));
+        }
         uint bits = as_type<uint>(tot);
         bool fin = (bits & 0x7f800000u) < 0x7f800000u;
         float inv = fin ? rsqrt(tot * (1.0f / float(D)) + float(eps_arr[0])) : as_type<float>(0x7fc00000u);
         #pragma unroll
         for (int i = 0; i < kVec; ++i) {
           uint d = uint(i) * uint(kStep) + tid;
-          out[base + d] = static_cast<T>((xr[i] * inv) * static_cast<float>(w[d]));
+          out[base + size_t(d)] = static_cast<T>((xr[i] * inv) * static_cast<float>(w[d]));
         }
     """
     return mx.fast.metal_kernel(
@@ -1551,6 +1560,7 @@ class PplxRMSNorm(nn.Module):
             and mx.metal.is_available()
         ):
             rows = int(x.size // D)
+            tg = 256 if (D >= 256 and D % 256 == 0) else 32
             return _RMS_NORM_KERNEL(
                 inputs=[
                     x.reshape(rows, D),
@@ -1558,8 +1568,8 @@ class PplxRMSNorm(nn.Module):
                     mx.array([float(self.eps)], dtype=mx.float32),
                 ],
                 template=[("T", x.dtype), ("WgtT", self.weight.dtype), ("D", D)],
-                grid=(32, rows, 1),
-                threadgroup=(32, 1, 1),
+                grid=(tg, rows, 1),
+                threadgroup=(tg, 1, 1),
                 output_shapes=[x.shape],
                 output_dtypes=[x.dtype],
             )[0]
