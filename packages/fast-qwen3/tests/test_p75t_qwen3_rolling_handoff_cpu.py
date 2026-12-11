@@ -715,3 +715,140 @@ def test_b1_handoff_int8_ef4_shared_prefix_parity(tmp_path: Path) -> None:
             assert _sha_tokens(ho_items[i].token_ids) == _sha_tokens(ref_items[i].token_ids)
     finally:
         eng.close()
+
+
+def test_exact_verify_single_slot_tail_ff_drain_routes_exact_path(tmp_path: Path) -> None:
+    """Verify `_EXACT_VERIFY_MODE` routes `b_act==1, s_len>1` through `sa.rope`, per-column `attend_slot_single`, and exact linears (`0.0 ULP`)."""
+    import fast_qwen3.rolling as q3_roll
+    from fast_qwen3.model import exact_verify_context
+
+    tok = _make_tiny_byte_tokenizer(tmp_path)
+    cfg = _small_dense_cfg(vocab_size=tok.vocab_size, tie=True)
+    w = _make_synthetic_qwen3_weights(cfg, seed=47)
+    model = FastQwen3Model(cfg, w, enable_fusion=True)
+
+    prompt = [10, 11, 12, 13, 14, 15]
+    drain_chunk = [20, 21, 22, 23, 24]
+
+    # Reference: sequential s_len == 1 decode steps in slot 1
+    rc_seq = RollingHybridCache(model, b_slots=2, cap=64, gdn_state_mode="fp32")
+    rc_seq.prefill_slots([1], [prompt], prefill_chunk_size=16)
+    seq_hs: list[mx.array] = []
+    pos = len(prompt)
+    for t in drain_chunk:
+        h_s = forward_hidden_rolling(
+            model,
+            rc_seq,
+            mx.array([[t]], dtype=mx.int32),
+            [1],
+            [pos],
+            [pos + 1],
+            max_valid=pos + 1,
+            exact_order=True,
+        )
+        seq_hs.append(h_s)
+        pos += 1
+    h_seq_all = mx.concatenate(seq_hs, axis=1)
+
+    # Batched multi-token chunk drain inside exact_verify_context(True) on slot 1
+    rc_chunk = RollingHybridCache(model, b_slots=2, cap=64, gdn_state_mode="fp32")
+    rc_chunk.prefill_slots([1], [prompt], prefill_chunk_size=16)
+
+    orig_apply_group = q3_roll._apply_maybe_exact_group
+    orig_apply_linear = q3_roll._apply_maybe_exact_linear
+    orig_rope_trig = q3_roll.apply_partial_rope_trig
+    full_kv = next(c for c in rc_chunk.layer_caches if isinstance(c, RollingKVCache))
+    orig_attend_single = full_kv.attend_slot_single
+    orig_attend_roll = full_kv.attend_rolling_decode
+
+    counters = {"exact_group": 0, "exact_linear": 0, "rope_trig": 0, "attend_single": 0, "attend_roll": 0}
+
+    def _spy_group(grp, x):
+        counters["exact_group"] += 1
+        return orig_apply_group(grp, x)
+
+    def _spy_linear(mod, x):
+        counters["exact_linear"] += 1
+        return orig_apply_linear(mod, x)
+
+    def _spy_rope_trig(*args, **kwargs):
+        counters["rope_trig"] += 1
+        return orig_rope_trig(*args, **kwargs)
+
+    def _spy_attend_single(*args, **kwargs):
+        counters["attend_single"] += 1
+        return orig_attend_single(*args, **kwargs)
+
+    def _spy_attend_roll(*args, **kwargs):
+        counters["attend_roll"] += 1
+        return orig_attend_roll(*args, **kwargs)
+
+    q3_roll._apply_maybe_exact_group = _spy_group  # type: ignore[assignment]
+    q3_roll._apply_maybe_exact_linear = _spy_linear  # type: ignore[assignment]
+    q3_roll.apply_partial_rope_trig = _spy_rope_trig  # type: ignore[assignment]
+    full_kv.attend_slot_single = _spy_attend_single  # type: ignore[method-assign]
+    full_kv.attend_rolling_decode = _spy_attend_roll  # type: ignore[method-assign]
+    try:
+        with exact_verify_context(True):
+            h_chunk = forward_hidden_rolling(
+                model,
+                rc_chunk,
+                mx.array([drain_chunk], dtype=mx.int32),
+                [1],
+                [len(prompt)],
+                [len(prompt) + len(drain_chunk)],
+                max_valid=len(prompt) + len(drain_chunk),
+                exact_order=True,
+            )
+    finally:
+        q3_roll._apply_maybe_exact_group = orig_apply_group  # type: ignore[assignment]
+        q3_roll._apply_maybe_exact_linear = orig_apply_linear  # type: ignore[assignment]
+        q3_roll.apply_partial_rope_trig = orig_rope_trig  # type: ignore[assignment]
+        full_kv.attend_slot_single = orig_attend_single  # type: ignore[method-assign]
+        full_kv.attend_rolling_decode = orig_attend_roll  # type: ignore[method-assign]
+
+    mx.eval(h_seq_all, h_chunk)
+    max_diff = float(mx.max(mx.abs(h_seq_all.astype(mx.float32) - h_chunk.astype(mx.float32))).item())
+    assert counters["exact_group"] >= 1
+    assert counters["exact_linear"] >= 1
+    assert counters["rope_trig"] == 0
+    assert counters["attend_single"] == len(drain_chunk)
+    assert counters["attend_roll"] == 0
+    assert max_diff == 0.0, f"Expected 0.0 ULP exact match for single-slot exact tail_ff_drain, got {max_diff}"
+
+
+def test_engine_rolling_suffix_cascade_auto_respects_disabled_engine_policy(tmp_path: Path) -> None:
+    """Verify `suffix_cascade='auto'` on a `suffix_cascade=False` engine does not accidentally enable `roll_suf_dr`."""
+    tok = _make_tiny_byte_tokenizer(tmp_path)
+    cfg = _small_dense_cfg(vocab_size=tok.vocab_size, tie=True)
+    w = _make_synthetic_qwen3_weights(cfg, seed=53)
+    model = FastQwen3Model(cfg, w, enable_fusion=True)
+    eng = FastQwen3Engine(
+        model=model,
+        tokenizer=tok,
+        warmup=False,
+        prefix_cache_mb=0,
+        max_prefix_cache_entries=0,
+        suffix_cascade=False,
+    )
+    try:
+        short_schema = {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": False,
+        }
+        res = eng.generate_batch(
+            ["Short A", "Longer straggler alpha beta alpha beta alpha beta"],
+            per_doc_grammars=[short_schema, None],
+            max_tokens=24,
+            temperature=0.0,
+            batch_size=2,
+            rolling=True,
+            suffix_cascade="auto",
+        )
+        assert res.stats.get("rolling") is True
+        assert int(res.stats.get("b1_handoffs", 0)) == 0
+        assert int((res.stats.get("rolling_stats") or {}).get("b1_suffix_handoffs", 0)) == 0
+    finally:
+        eng.close()

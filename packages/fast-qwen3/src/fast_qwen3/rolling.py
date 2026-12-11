@@ -38,9 +38,12 @@ from .gdn_kernels import (
 )
 from .kernels import apply_partial_rope_trig, fused_sigmoid_attn_gate
 from .model import (
+    _EXACT_VERIFY_MODE,
     DeltaSlotCache,
     FastQwen3Model,
     GrowingKVCache,
+    _apply_maybe_exact_group,
+    _apply_maybe_exact_linear,
     _use_gdn_metal_override,
     exact_gdn_order,
     exact_verify_context,
@@ -955,7 +958,7 @@ def _full_attn_step(
     """Shared `FullAttentionLayer` forward reusing existing `model` weights with zero duplication."""
     sa = layer.self_attn
     b_act, s_len, _ = (int(d) for d in x_in.shape)
-    parts = sa.qkvg_group(x_in)
+    parts = _apply_maybe_exact_group(sa.qkvg_group, x_in)
     q = sa.q_norm(parts["q"].reshape(b_act, s_len, sa.num_q_heads, sa.head_dim)).transpose(0, 2, 1, 3)
     k = sa.k_norm(parts["k"].reshape(b_act, s_len, sa.num_kv_heads, sa.head_dim)).transpose(0, 2, 1, 3)
     v = parts["v"].reshape(b_act, s_len, sa.num_kv_heads, sa.head_dim).transpose(0, 2, 1, 3)
@@ -1005,6 +1008,23 @@ def _full_attn_step(
                 scale=sa.scale,
                 use_apple10_force_fused=sa._use_apple10_force_fused,
             )
+        elif b_act == 1 and s_len > 1 and bool(_EXACT_VERIFY_MODE.get()):
+            sid = int(slot_ids[0]) if not isinstance(slot_ids, mx.array) else int(slot_ids.item())
+            pos0 = (
+                int(positions[0]) if not isinstance(positions, mx.array) else int(positions[0].item())
+            )
+            step_outs: list[mx.array] = []
+            for j in range(s_len):
+                step_outs.append(
+                    kv_cache.attend_slot_single(
+                        sid,
+                        q[:, :, j : j + 1, :],
+                        cur_len=pos0 + j + 1,
+                        scale=sa.scale,
+                        use_apple10_force_fused=sa._use_apple10_force_fused,
+                    )
+                )
+            attn_out = mx.concatenate(step_outs, axis=2)
         else:
             attn_out = kv_cache.attend_rolling_decode(
                 q,
@@ -1017,7 +1037,7 @@ def _full_attn_step(
 
     attn_flat = attn_out.transpose(0, 2, 1, 3).reshape(b_act, s_len, sa.q_dim)
     gated = fused_sigmoid_attn_gate(attn_flat, gate)
-    res = sa.o_proj(gated)
+    res = _apply_maybe_exact_linear(sa.o_proj, gated)
     if sa._o_lora is not None:
         la_t, lb_t, sc = sa._o_lora
         res = res + (mx.matmul(mx.matmul(gated.astype(mx.bfloat16), la_t), lb_t) * sc).astype(res.dtype)
@@ -1439,7 +1459,8 @@ def forward_hidden_rolling(
     s_len = int(toks_2d.shape[1])
     h = model.embed_tokens(toks_2d)
     is_b1_single = b_act == 1 and s_len == 1
-    if is_b1_single:
+    is_b1_exact_multi = b_act == 1 and s_len > 1 and bool(_EXACT_VERIFY_MODE.get())
+    if is_b1_single or is_b1_exact_multi:
         cos_a, sin_a = None, None
         b1_rope_offset = (
             int(positions[0]) if not isinstance(positions, mx.array) else int(pos_arr[0].item())
@@ -1562,7 +1583,11 @@ def forward_hidden_rolling(
                 h = h + delta
             else:
                 sub_c = entry.slice_for_slots(slot_idx)
-                eff_ex = True if (is_b1_single and exact_order is None) else exact_order
+                eff_ex = (
+                    True
+                    if ((is_b1_single or is_b1_exact_multi) and exact_order is None)
+                    else exact_order
+                )
                 h = h + layer.linear_attn(layer.input_layernorm(h), sub_c, exact_order=eff_ex)
                 entry.scatter_from_subcache(slot_idx, sub_c)
         else:

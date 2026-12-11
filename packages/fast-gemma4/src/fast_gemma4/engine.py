@@ -2653,21 +2653,30 @@ class FastGemma4Engine:
                 grammar is not None
                 or (resolved_grammars is not None and any(g is not None for g in resolved_grammars))
             )
+            mm_spec_mode = normalize_speculative_mode(getattr(self, "speculative_mode", "auto"))
             if (
                 (not bool(getattr(self.model, "enable_moe", False)))
                 and speculative is not False
                 and (not collect_telemetry)
                 and (not collect_valid_lse)
             ):
-                mm_mtp_dr = self._maybe_ensure_mtp_drafter(
-                    use_ane=False,
-                    batch_w=1,
-                    temperature=0.0,
-                    speculative=speculative,
-                    has_grammar=has_mm_schema,
+                mm_mtp_dr = None if mm_spec_mode == "suffix" else getattr(self, "mtp_drafter", None)
+                mm_mtp_fn = (
+                    None
+                    if (mm_spec_mode == "suffix" or mm_mtp_dr is not None)
+                    else (
+                        lambda: self._maybe_ensure_mtp_drafter(
+                            use_ane=False,
+                            batch_w=1,
+                            temperature=0.0,
+                            speculative=speculative,
+                            has_grammar=has_mm_schema,
+                        )
+                    )
                 )
-                mm_suf_dr, _ = self._resolve_session_suffix_drafter()
+                mm_suf_dr = None if mm_spec_mode == "mtp" else self._resolve_session_suffix_drafter()[0]
                 roll_extra_kw["mtp_drafter"] = mm_mtp_dr
+                roll_extra_kw["mtp_drafter_fn"] = mm_mtp_fn
                 roll_extra_kw["suffix_drafter"] = mm_suf_dr
                 roll_extra_kw["b1_mtp_handoff"] = True
             else:
@@ -3057,6 +3066,9 @@ class FastGemma4Engine:
                 extra_kw["collect_valid_lse"] = bool(collect_valid_lse)
             req_handoff = bool(_compat_kwargs.get("b1_mtp_handoff", True))
             req_spec = _compat_kwargs.get("speculative", None)
+            r_spec_mode = normalize_speculative_mode(
+                _compat_kwargs.get("speculative_mode", getattr(self, "speculative_mode", "auto"))
+            )
             if (
                 req_handoff
                 and req_spec is not False
@@ -3065,23 +3077,39 @@ class FastGemma4Engine:
                 and (not collect_valid_lse)
                 and (not bool(getattr(self.model, "enable_moe", False)))
             ):
-                r_mtp_dr = (
-                    _compat_kwargs["mtp_drafter"]
-                    if "mtp_drafter" in _compat_kwargs
-                    else self._maybe_ensure_mtp_drafter(
-                        use_ane=False,
-                        batch_w=1,
-                        temperature=float(temperature),
-                        speculative=req_spec,
-                        has_grammar=has_schema,
+                if "mtp_drafter" in _compat_kwargs:
+                    r_mtp_dr = _compat_kwargs["mtp_drafter"]
+                    r_mtp_fn = _compat_kwargs.get("mtp_drafter_fn")
+                elif r_spec_mode == "suffix":
+                    r_mtp_dr = None
+                    r_mtp_fn = None
+                else:
+                    r_mtp_dr = getattr(self, "mtp_drafter", None)
+                    r_mtp_fn = (
+                        _compat_kwargs["mtp_drafter_fn"]
+                        if "mtp_drafter_fn" in _compat_kwargs
+                        else (
+                            None
+                            if r_mtp_dr is not None
+                            else (
+                                lambda: self._maybe_ensure_mtp_drafter(
+                                    use_ane=False,
+                                    batch_w=1,
+                                    temperature=float(temperature),
+                                    speculative=req_spec,
+                                    has_grammar=has_schema,
+                                )
+                            )
+                        )
                     )
-                )
-                r_suf_dr = (
-                    _compat_kwargs["suffix_drafter"]
-                    if "suffix_drafter" in _compat_kwargs
-                    else self._resolve_session_suffix_drafter()[0]
-                )
+                if "suffix_drafter" in _compat_kwargs:
+                    r_suf_dr = _compat_kwargs["suffix_drafter"]
+                elif r_spec_mode == "mtp":
+                    r_suf_dr = None
+                else:
+                    r_suf_dr = self._resolve_session_suffix_drafter()[0]
                 extra_kw["mtp_drafter"] = r_mtp_dr
+                extra_kw["mtp_drafter_fn"] = r_mtp_fn
                 extra_kw["suffix_drafter"] = r_suf_dr
                 extra_kw["b1_mtp_handoff"] = True
             else:
@@ -4225,20 +4253,28 @@ class FastGemma4Engine:
                 )
                 if (
                     (not bool(getattr(self.model, "enable_moe", False)))
-                    and speculative is not False
+                    and eff_spec is not False
                     and float(temperature) <= 0.0
                     and (not collect_telemetry)
                     and (not collect_valid_lse)
                 ):
-                    g_mtp_dr = self._maybe_ensure_mtp_drafter(
-                        use_ane=False,
-                        batch_w=1,
-                        temperature=float(temperature),
-                        speculative=speculative,
-                        has_grammar=has_roll_schema,
+                    g_mtp_dr = None if eff_spec_mode == "suffix" else getattr(self, "mtp_drafter", None)
+                    g_mtp_fn = (
+                        None
+                        if (eff_spec_mode == "suffix" or g_mtp_dr is not None)
+                        else (
+                            lambda: self._maybe_ensure_mtp_drafter(
+                                use_ane=False,
+                                batch_w=1,
+                                temperature=float(temperature),
+                                speculative=eff_spec,
+                                has_grammar=has_roll_schema,
+                            )
+                        )
                     )
-                    g_suf_dr, _ = self._resolve_session_suffix_drafter()
+                    g_suf_dr = None if eff_spec_mode == "mtp" else self._resolve_session_suffix_drafter()[0]
                     roll_extra_kw["mtp_drafter"] = g_mtp_dr
+                    roll_extra_kw["mtp_drafter_fn"] = g_mtp_fn
                     roll_extra_kw["suffix_drafter"] = g_suf_dr
                     roll_extra_kw["b1_mtp_handoff"] = True
                 else:

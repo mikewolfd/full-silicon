@@ -2368,6 +2368,7 @@ def run_decode_rolling(
     repeat_4gram_breaker: bool | None = None,
     decode_fn: Callable[[Sequence[int]], str] | None = None,
     mtp_drafter: Any | None = None,
+    mtp_drafter_fn: Callable[[], Any | None] | None = None,
     suffix_drafter: SessionSuffixTree | None = None,
     b1_mtp_handoff: bool = True,
 ) -> dict[str, Any]:
@@ -2571,13 +2572,20 @@ def run_decode_rolling(
     used_speculative = False
     has_v_only_layers = any(bool(c.get("v_only", False)) for c in cache.get("layers", ()))
     eff_b1_mtp_drafter = None if has_v_only_layers else mtp_drafter
+    eff_b1_mtp_resolver = (
+        None if (has_v_only_layers or eff_b1_mtp_drafter is not None) else mtp_drafter_fn
+    )
     b1_handoff_enabled = bool(
         b1_mtp_handoff
         and float(temperature) <= 0.0
         and (not want_telem)
         and (not bool(getattr(model, "enable_moe", False)))
         and hasattr(model, "forward_verify_mtp_slot")
-        and (eff_b1_mtp_drafter is not None or suffix_drafter is not None)
+        and (
+            eff_b1_mtp_drafter is not None
+            or eff_b1_mtp_resolver is not None
+            or suffix_drafter is not None
+        )
     )
 
     stop_event = threading.Event()
@@ -3266,58 +3274,64 @@ def run_decode_rolling(
                 d_sole = slot_doc[s_sole]
                 rem_sole = max_tokens - len(gen_toks[d_sole])
                 if rem_sole > 1 and len(slot_queue[s_sole]) == 1:
-                    pending_tok = slot_queue[s_sole].popleft()
-                    g_sole = slot_grammar[s_sole]
-                    m_sole = slot_matcher[s_sole]
-                    seed_x = slot_last_x[s_sole]
-                    init_x_sole = seed_x.reshape(1, 1, -1) if seed_x is not None else None
-                    init_off_sole = mx.array([slot_off[s_sole]], dtype=mx.int32)
-                    sys_toks_sole = list(prefix_kv.get("sys_toks", ())) if isinstance(prefix_kv, dict) else []
-                    prompt_sole = sys_toks_sole + suf_list[d_sole]
-                    if suffix_drafter is not None:
-                        suffix_drafter.reset_session()
-                    try:
-                        b1_res = run_decode_suffix_mtp_cascade_b1(
-                            model,
-                            stop_token_ids,
-                            g_sole,
-                            init_x_sole,  # type: ignore[arg-type]
-                            None,
-                            init_off_sole,
-                            cache,
-                            prompt_sole,
-                            suffix_drafter=suffix_drafter,
-                            mtp_drafter=eff_b1_mtp_drafter,
-                            max_tokens=max_tokens,
-                            enable_ff_jump=enable_ff_jump,
-                            preserve_session=False,
-                            repeat_4gram_breaker=eff_repeat_breaker,
-                            decode_fn=eff_decode_fn,
-                            slot_id=s_sole,
-                            initial_matcher=m_sole,
-                            initial_gen_toks=gen_toks[d_sole],
-                            initial_pending_tok=pending_tok,
-                            allow_multi_slot_cache=True,
-                        )
-                    finally:
+                    if eff_b1_mtp_drafter is None and eff_b1_mtp_resolver is not None:
+                        eff_b1_mtp_drafter = eff_b1_mtp_resolver()
+                        eff_b1_mtp_resolver = None
+                    if eff_b1_mtp_drafter is None and suffix_drafter is None:
+                        b1_handoff_enabled = False
+                    else:
+                        pending_tok = slot_queue[s_sole].popleft()
+                        g_sole = slot_grammar[s_sole]
+                        m_sole = slot_matcher[s_sole]
+                        seed_x = slot_last_x[s_sole]
+                        init_x_sole = seed_x.reshape(1, 1, -1) if seed_x is not None else None
+                        init_off_sole = mx.array([slot_off[s_sole]], dtype=mx.int32)
+                        sys_toks_sole = list(prefix_kv.get("sys_toks", ())) if isinstance(prefix_kv, dict) else []
+                        prompt_sole = sys_toks_sole + suf_list[d_sole]
                         if suffix_drafter is not None:
                             suffix_drafter.reset_session()
-                    gen_toks[d_sole] = b1_res["gen_toks"][0]
-                    valid_schemas[d_sole] = bool(b1_res["valid_schemas"][0])
-                    llm_steps += int(b1_res.get("verify_steps", 0))
-                    ff_skipped += int(b1_res.get("ff_tokens_delta", 0))
-                    ff_jump_steps += int(b1_res.get("ff_jump_steps", 0))
-                    ff_jump_tokens += int(b1_res.get("ff_jump_tokens", 0))
-                    mask_fallbacks += int(b1_res.get("mask_fallbacks", 0))
-                    b1_handoffs += 1
-                    if eff_b1_mtp_drafter is not None:
-                        b1_mtp_handoffs += 1
-                    if suffix_drafter is not None:
-                        b1_suffix_handoffs += 1
-                    used_speculative = bool(used_speculative or b1_res.get("used_speculative", False))
-                    _free_slot(s_sole)
-                    decode_sec += time.perf_counter() - td0
-                    break
+                        try:
+                            b1_res = run_decode_suffix_mtp_cascade_b1(
+                                model,
+                                stop_token_ids,
+                                g_sole,
+                                init_x_sole,  # type: ignore[arg-type]
+                                None,
+                                init_off_sole,
+                                cache,
+                                prompt_sole,
+                                suffix_drafter=suffix_drafter,
+                                mtp_drafter=eff_b1_mtp_drafter,
+                                max_tokens=max_tokens,
+                                enable_ff_jump=enable_ff_jump,
+                                preserve_session=False,
+                                repeat_4gram_breaker=eff_repeat_breaker,
+                                decode_fn=eff_decode_fn,
+                                slot_id=s_sole,
+                                initial_matcher=m_sole,
+                                initial_gen_toks=gen_toks[d_sole],
+                                initial_pending_tok=pending_tok,
+                                allow_multi_slot_cache=True,
+                            )
+                        finally:
+                            if suffix_drafter is not None:
+                                suffix_drafter.reset_session()
+                        gen_toks[d_sole] = b1_res["gen_toks"][0]
+                        valid_schemas[d_sole] = bool(b1_res["valid_schemas"][0])
+                        llm_steps += int(b1_res.get("verify_steps", 0))
+                        ff_skipped += int(b1_res.get("ff_tokens_delta", 0))
+                        ff_jump_steps += int(b1_res.get("ff_jump_steps", 0))
+                        ff_jump_tokens += int(b1_res.get("ff_jump_tokens", 0))
+                        mask_fallbacks += int(b1_res.get("mask_fallbacks", 0))
+                        b1_handoffs += 1
+                        if eff_b1_mtp_drafter is not None:
+                            b1_mtp_handoffs += 1
+                        if suffix_drafter is not None:
+                            b1_suffix_handoffs += 1
+                        used_speculative = bool(used_speculative or b1_res.get("used_speculative", False))
+                        _free_slot(s_sole)
+                        decode_sec += time.perf_counter() - td0
+                        break
 
             r = 0
             for s in samp_slots:

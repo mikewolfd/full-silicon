@@ -4499,11 +4499,12 @@ class FastQwen3Engine:
                         and (not collect_telemetry)
                         and speculative is not False
                     )
+                    _eng_mtp_dr = getattr(self, "mtp_drafter", None)
                     roll_mtp_dr = (
-                        self.mtp_drafter
+                        _eng_mtp_dr
                         if (
                             roll_b1_enabled
-                            and self.mtp_drafter is not None
+                            and _eng_mtp_dr is not None
                             and should_use_speculative_qwen(
                                 1,
                                 float(temperature),
@@ -4517,10 +4518,11 @@ class FastQwen3Engine:
                         else None
                     )
                     roll_suf_dr: SessionSuffixTree | None = None
+                    norm_roll_sc = _normalize_suffix_cascade(suffix_cascade)
                     if (
                         roll_b1_enabled
-                        and suffix_cascade is not False
-                        and (suffix_cascade is not None or getattr(self, "_suffix_cascade_policy", None) is not False)
+                        and norm_roll_sc is not False
+                        and (norm_roll_sc is not None or getattr(self, "_suffix_cascade_policy", None) is not False)
                         and should_use_session_suffix_b1_qwen(
                             self.model,
                             batch_size=1,

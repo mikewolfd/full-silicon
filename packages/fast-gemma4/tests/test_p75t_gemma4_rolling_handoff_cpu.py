@@ -694,3 +694,213 @@ def test_gemma4_engine_run_rolling_wires_handoff_and_respects_moe_guard(tmp_path
             assert out["b1_handoffs"] == 1
             assert out["b1_mtp_handoffs"] == 1
 
+
+def test_lazy_mtp_drafter_fn_only_invoked_on_sole_straggler_handoff(tmp_path: Path) -> None:
+    """Verify `mtp_drafter_fn` is NEVER called without a sole straggler, called once when handoff fires, and safe on `None` / `v_only`."""
+    import threading
+    from fast_gemma4.engine import FastGemma4Engine
+
+    tok = _make_tiny_llg_tokenizer(tmp_path)
+    eos = tok.eos_token_id
+
+    # Case 1: matched-length batch -> both docs finish together -> no sole straggler -> resolver called 0 times
+    def _pred_matched(prefix: list[int], corrupted: bool) -> tuple[int, dict[int, float] | None]:
+        assert not corrupted
+        gen_len = max(0, len(prefix) - 6)
+        return (eos, None) if gen_len >= 4 else (50 + gen_len, None)
+
+    m_match = MultiSlotMockGemma4Model(tok.vocab_size, _pred_matched, window_size=16)
+    calls_match = 0
+
+    def _resolve_match():
+        nonlocal calls_match
+        calls_match += 1
+        return _MultiSlotMockMtpDrafter(m_match)
+
+    out_match = run_decode_rolling(
+        m_match,
+        frozenset({eos}),
+        None,
+        m_match.prefill_prefix([1, 2]),
+        [[201, 10, 11, 12], [202, 10, 11, 12]],
+        max_tokens=32,
+        b_slots=2,
+        swa_ring_cap=32,
+        temperature=0.0,
+        mtp_drafter_fn=_resolve_match,
+        suffix_drafter=None,
+        b1_mtp_handoff=True,
+    )
+    assert calls_match == 0
+    assert out_match["b1_handoffs"] == 0
+
+    # Case 2: mixed-length batch -> sole straggler triggers handoff -> resolver called exactly once + 100% SHA-256 parity
+    def _pred_mixed(prefix: list[int], corrupted: bool) -> tuple[int, dict[int, float] | None]:
+        assert not corrupted
+        doc_tag = prefix[2]
+        gen_len = max(0, len(prefix) - 6)
+        if doc_tag == 201:
+            return (eos, None) if gen_len >= 2 else (50 + gen_len, None)
+        return (eos, None) if gen_len >= 12 else (60 + (gen_len % 4), None)
+
+    sufs_mixed = [[201, 10, 11, 12], [202, 60, 61, 62]]
+    m_base = MultiSlotMockGemma4Model(tok.vocab_size, _pred_mixed, window_size=16)
+    base_res = run_decode_rolling(
+        m_base,
+        frozenset({eos}),
+        None,
+        m_base.prefill_prefix([1, 2]),
+        sufs_mixed,
+        max_tokens=32,
+        b_slots=2,
+        swa_ring_cap=32,
+        temperature=0.0,
+        b1_mtp_handoff=False,
+    )
+
+    m_lazy = MultiSlotMockGemma4Model(tok.vocab_size, _pred_mixed, window_size=16)
+    calls_lazy = 0
+
+    def _resolve_lazy():
+        nonlocal calls_lazy
+        calls_lazy += 1
+        return _MultiSlotMockMtpDrafter(m_lazy)
+
+    lazy_res = run_decode_rolling(
+        m_lazy,
+        frozenset({eos}),
+        None,
+        m_lazy.prefill_prefix([1, 2]),
+        sufs_mixed,
+        max_tokens=32,
+        b_slots=2,
+        swa_ring_cap=32,
+        temperature=0.0,
+        mtp_drafter_fn=_resolve_lazy,
+        suffix_drafter=None,
+        b1_mtp_handoff=True,
+    )
+    assert calls_lazy == 1
+    assert lazy_res["b1_handoffs"] == 1
+    assert lazy_res["b1_mtp_handoffs"] == 1
+    for d in range(2):
+        assert _sha_tokens(lazy_res["gen_toks"][d]) == _sha_tokens(base_res["gen_toks"][d])
+
+    # Case 3: resolver returns None and suffix_drafter is None -> no token dropped, exact parity, called once
+    m_none = MultiSlotMockGemma4Model(tok.vocab_size, _pred_mixed, window_size=16)
+    calls_none = 0
+
+    def _resolve_none():
+        nonlocal calls_none
+        calls_none += 1
+        return None
+
+    none_res = run_decode_rolling(
+        m_none,
+        frozenset({eos}),
+        None,
+        m_none.prefill_prefix([1, 2]),
+        sufs_mixed,
+        max_tokens=32,
+        b_slots=2,
+        swa_ring_cap=32,
+        temperature=0.0,
+        mtp_drafter_fn=_resolve_none,
+        suffix_drafter=None,
+        b1_mtp_handoff=True,
+    )
+    assert calls_none == 1
+    assert none_res["b1_handoffs"] == 0
+    for d in range(2):
+        assert _sha_tokens(none_res["gen_toks"][d]) == _sha_tokens(base_res["gen_toks"][d])
+
+    # Case 4: v_only cache layers -> resolver is never invoked even when sole straggler exists
+    m_vo = MultiSlotMockGemma4Model(tok.vocab_size, _pred_mixed, window_size=16, v_only_layers=True)
+    calls_vo = 0
+
+    def _resolve_vo():
+        nonlocal calls_vo
+        calls_vo += 1
+        return _MultiSlotMockMtpDrafter(m_vo)
+
+    vo_res = run_decode_rolling(
+        m_vo,
+        frozenset({eos}),
+        None,
+        m_vo.prefill_prefix([1, 2]),
+        sufs_mixed,
+        max_tokens=32,
+        b_slots=2,
+        swa_ring_cap=32,
+        temperature=0.0,
+        mtp_drafter_fn=_resolve_vo,
+        suffix_drafter=None,
+        b1_mtp_handoff=True,
+    )
+    assert calls_vo == 0
+    assert vo_res["b1_handoffs"] == 0
+    for d in range(2):
+        assert _sha_tokens(vo_res["gen_toks"][d]) == _sha_tokens(base_res["gen_toks"][d])
+
+    # Case 5: FastGemma4Engine.run_rolling respects speculative_mode ("suffix" vs "mtp") and stays lazy on B>=2
+    m_eng = MultiSlotMockGemma4Model(tok.vocab_size, _pred_mixed, window_size=16)
+    eng = FastGemma4Engine.__new__(FastGemma4Engine)
+    eng.model = m_eng
+    eng.tokenizer = tok
+    eng._gpu_lock = threading.Lock()
+    eng._b1_slot_cache_buf = None
+    eng.default_max_b_slots = 16
+    eng.mtp_drafter = None
+    eng._mtp_drafter_auto = True
+    eng._mtp_drafter_auto_attempted = False
+    eng._session_drafters = collections.OrderedDict()
+    eng._ephemeral_suffix_drafter = None
+    eng._session_drafter_max_bytes = 4 << 20
+    eng._max_drafter_sessions = 4
+    eng.resolve_call_kv_i8 = lambda **_kw: False  # type: ignore[method-assign]
+    eng._maybe_get_ane_ring = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    eng._effective_ane_ring_variant = lambda: "fp16"  # type: ignore[method-assign]
+    eng._loop_decode_fn = lambda: tok.decode  # type: ignore[method-assign]
+    eng._engine_apple10_nax = lambda: False  # type: ignore[method-assign]
+    ensure_calls = 0
+
+    def _spy_ensure(**_kw):
+        nonlocal ensure_calls
+        ensure_calls += 1
+        return _MultiSlotMockMtpDrafter(m_eng)
+
+    eng._maybe_ensure_mtp_drafter = _spy_ensure  # type: ignore[method-assign]
+
+    # speculative_mode="suffix" must never invoke _maybe_ensure_mtp_drafter even with a straggler
+    out_suf_only = eng.run_rolling(
+        sys_ids=[1, 2],
+        suf_ids_list=sufs_mixed,
+        max_tokens=32,
+        B_slots=2,
+        swa_ring_cap=32,
+        temperature=0.0,
+        cache_prefix=False,
+        speculative_mode="suffix",
+    )
+    assert ensure_calls == 0
+    assert out_suf_only["b1_handoffs"] == 1
+    assert out_suf_only["b1_mtp_handoffs"] == 0
+    assert out_suf_only["b1_suffix_handoffs"] == 1
+
+    # speculative_mode="mtp" calls _maybe_ensure_mtp_drafter lazily once and skips suffix
+    out_mtp_only = eng.run_rolling(
+        sys_ids=[1, 2],
+        suf_ids_list=sufs_mixed,
+        max_tokens=32,
+        B_slots=2,
+        swa_ring_cap=32,
+        temperature=0.0,
+        cache_prefix=False,
+        speculative_mode="mtp",
+    )
+    assert ensure_calls == 1
+    assert out_mtp_only["b1_handoffs"] == 1
+    assert out_mtp_only["b1_mtp_handoffs"] == 1
+    assert out_mtp_only["b1_suffix_handoffs"] == 0
+
+
