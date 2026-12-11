@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -146,7 +147,10 @@ class _FakeOCRRes:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def test_vlm_escalation_subprocess_isolation_ipc_and_killpg_cpu(tmp_path: Path) -> None:
+def test_vlm_escalation_subprocess_isolation_ipc_and_killpg_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify ephemeral subprocess-isolated VLM escalation, stray-stdout immunity, rotation, batching, and timeout killpg."""
     from fast_shared.vlm_escalation import (
         VlmEscalationSubprocessError,
@@ -257,4 +261,56 @@ def test_vlm_escalation_subprocess_isolation_ipc_and_killpg_cpu(tmp_path: Path) 
             engine_kwargs={"sleep_sec": 30.0},
             timeout_sec=0.35,
             env=env,
+        )
+
+    # Hardening 7a: malformed JSON IPC frame raises VlmEscalationSubprocessError (not raw JSONDecodeError)
+    import fast_shared.vlm_escalation as vlm_mod
+
+    class _BadJsonProc:
+        pid = 999999
+        returncode = 0
+        stdin = None
+        stdout = None
+        stderr = None
+
+        def communicate(self, input=None, timeout=None):
+            return (f"{vlm_mod._VLM_IPC_MARKER}{{not-valid-json\n", "")
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(vlm_mod.subprocess, "Popen", lambda *a, **kw: _BadJsonProc())
+    with pytest.raises(VlmEscalationSubprocessError, match="malformed IPC JSON"):
+        run_vlm_escalation_subprocess(
+            [img_path],
+            [0],
+            factory_spec="stub_qwen4_worker:FakeVlmEngine",
+        )
+
+    # Hardening 7b: mismatched item count from escalation backend raises VlmEscalationSubprocessError
+    class _ShortBatchEngine:
+        model_name = "short-stub"
+
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def ocr_images_batch(self, imgs, **_kw):
+            # Intentionally return only 1 item for 2 flagged pages!
+            return [SimpleNamespace(text="only-one", prompt_tokens=1, completion_tokens=1, finish_reason="stop")]
+
+    from fast_shared.vlm_escalation import execute_vlm_escalation_wave
+
+    with pytest.raises(VlmEscalationSubprocessError, match="returned 1 item"):
+        execute_vlm_escalation_wave(
+            [r0, r1],
+            [img_path, pil_rot],
+            [(0, "low_conf"), (1, "low_conf")],
+            engine_factory=_ShortBatchEngine,
+            subprocess_isolate=False,
         )

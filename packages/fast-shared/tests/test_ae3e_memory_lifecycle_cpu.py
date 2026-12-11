@@ -517,3 +517,109 @@ def test_packagers_optional_locked_swap_window_and_uma_headroom_cpu(
     monkeypatch.setattr("fast_shared.bench.read_host_free_mem_gib", lambda: 1.0)
     rc = x4v_main(["--no-lock", "--min-free-mem-gib", "64.0"])
     assert rc == 2
+
+
+def test_ovis_init_failure_restores_limits_and_lifecycle_hardening_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker 3 & Hardening 4-6: Ovis init error restores limits, shed callbacks unregister, custom dispatcher skips default guard."""
+    import fast_ocr.ovis_engine as ovis_mod
+    import fast_shared.rolling_server as rs_mod
+    import fast_shared.runtime_lessons as rl_mod
+
+    # 1. Blocker 3: FastOvisOCREngine.__init__ restores wired/cache/memory limits when init raises
+    state = {"mem": 32 << 30, "cache": 1 << 30, "wired": 0}
+
+    class _FakeMx:
+        metal = SimpleNamespace(is_available=lambda: True)
+
+        @staticmethod
+        def device_info() -> dict[str, int]:
+            return {
+                "memory_size": 24 << 30,
+                "max_recommended_working_set_size": 20 << 30,
+            }
+
+        @staticmethod
+        def set_memory_limit(v: int) -> int:
+            prev, state["mem"] = state["mem"], int(v)
+            return prev
+
+        @staticmethod
+        def set_cache_limit(v: int) -> int:
+            prev, state["cache"] = state["cache"], int(v)
+            return prev
+
+        @staticmethod
+        def set_wired_limit(v: int) -> int:
+            prev, state["wired"] = state["wired"], int(v)
+            return prev
+
+        @staticmethod
+        def clear_cache() -> None:
+            pass
+
+    monkeypatch.setattr(ovis_mod, "mx", _FakeMx())
+    monkeypatch.setattr(
+        ovis_mod,
+        "resolve_ocr_mlx_limits",
+        lambda **_kw: (12 << 30, 256 << 20, SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        ovis_mod,
+        "resolve_ocr_model_dir",
+        lambda _p: (_ for _ in ()).throw(FileNotFoundError("simulated missing checkpoint")),
+    )
+    monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
+
+    with pytest.raises(FileNotFoundError, match="simulated missing checkpoint"):
+        ovis_mod.FastOvisOCREngine(model_path="/nonexistent/model", apply_memory_limits=True)
+
+    assert state == {"mem": 32 << 30, "cache": 1 << 30, "wired": 0}
+
+    # 2. Hardening 4: EngineMemoryLifecycle(shed_callbacks=[cb]) with governor=None unregisters cb on close()
+    sheds: list[int] = []
+    cb = lambda: sheds.append(1)
+    lc = EngineMemoryLifecycle(
+        apply_wired_limit=False,
+        shed_callbacks=(cb,),
+        mx_mod=_FakeMx(),
+    )
+    assert cb in lc.governor._shed_callbacks
+    lc.close()
+    assert cb not in lc.governor._shed_callbacks
+
+    # 3. Hardening 5: never_raise_existing=True catches resolve_safe_wired_limit_bytes errors cleanly
+    monkeypatch.setattr(
+        rl_mod,
+        "resolve_safe_wired_limit_bytes",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("probe boom")),
+    )
+    lc_nr = EngineMemoryLifecycle(
+        apply_wired_limit=True,
+        never_raise_existing=True,
+        mx_mod=_FakeMx(),
+    ).enter()
+    assert lc_nr.entered is True
+    assert lc_nr.applied_wired_limit_bytes is None
+    assert lc_nr.prev_wired_limit_bytes is None
+    lc_nr.close()
+
+    # 4. Hardening 6: RollingOpenAIChatAdapter(..., dispatcher=custom) skips constructing/arming DeviceMemoryGuard
+    guard_constructed = 0
+
+    def _forbid_guard(*_a: Any, **_kw: Any) -> Any:
+        nonlocal guard_constructed
+        guard_constructed += 1
+        raise AssertionError("DeviceMemoryGuard must not be constructed when custom dispatcher is passed")
+
+    monkeypatch.setattr(rs_mod, "DeviceMemoryGuard", _forbid_guard)
+    custom_disp = SimpleNamespace(close=lambda: None, admission=SimpleNamespace(_memory_guard=None))
+    adapter = RollingOpenAIChatAdapter(
+        _DummyEngine(),
+        dispatcher=custom_disp,
+        max_concurrent_streams=2,
+        min_free_mem_gib=0.0,
+    )
+    assert adapter.dispatcher is custom_disp
+    assert guard_constructed == 0

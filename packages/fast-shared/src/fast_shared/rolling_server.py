@@ -3449,7 +3449,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
             and callable(getattr(engine, "generate_chat_stream", None))
         )
         if memory_guard is _DEFAULT_MEMORY_GUARD:
-            if use_subproc_dispatcher:
+            if use_subproc_dispatcher or dispatcher is not None:
                 eff_memory_guard: DeviceMemoryGuard | None = None
             else:
                 eff_memory_guard = DeviceMemoryGuard()

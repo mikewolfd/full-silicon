@@ -419,7 +419,17 @@ def run_vlm_escalation_subprocess(
         if line.startswith(_VLM_IPC_MARKER):
             raw_json = line[len(_VLM_IPC_MARKER) :].strip()
             if raw_json:
-                frame = json.loads(raw_json)
+                try:
+                    parsed = json.loads(raw_json)
+                except json.JSONDecodeError as exc:
+                    raise VlmEscalationSubprocessError(
+                        f"Tier-3 VLM escalation worker (pid={worker_pid}, rc={proc.returncode}) emitted malformed IPC JSON: {exc}"
+                    ) from exc
+                if not isinstance(parsed, dict):
+                    raise VlmEscalationSubprocessError(
+                        f"Tier-3 VLM escalation worker (pid={worker_pid}, rc={proc.returncode}) emitted non-dict IPC frame: {type(parsed).__name__}"
+                    )
+                frame = parsed
                 break
 
     if frame is None:
@@ -692,6 +702,11 @@ def execute_vlm_escalation_wave(
     ):
         if k in run_meta:
             summary[k] = run_meta[k]
+
+    if len(gen_items) != len(flagged):
+        raise VlmEscalationSubprocessError(
+            f"Tier-3 VLM escalation returned {len(gen_items)} item(s) for {len(flagged)} flagged page(s)"
+        )
 
     for pos, ((idx, reason), rot_cw, gen) in enumerate(zip(flagged, flagged_rots, gen_items)):
         orig = merged[int(idx)]

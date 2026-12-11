@@ -1706,135 +1706,139 @@ class FastOvisOCREngine:
         self._wave_reclaimer = self._memory_lifecycle.reclaimer
         self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
-        if not isinstance(kv_i8, bool) and str(kv_i8).strip().lower() != "auto":
-            _ = normalize_kv_mode(kv_i8)
+        try:
+            if not isinstance(kv_i8, bool) and str(kv_i8).strip().lower() != "auto":
+                _ = normalize_kv_mode(kv_i8)
 
-        self.model_dir = resolve_ocr_model_dir(model_path)
-        self.raw_config: dict[str, Any] = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
-        self.output_format: OutputFormat = output_format
-        self.table_mode: MarkdownTableMode = table_mode
-        self.strict_markdown_grammar: bool = bool(strict_markdown_grammar)
-        self.zoom_recover: ZoomRecoverMode = coerce_zoom_recover_setting(zoom_recover)
-        self.crop_margins: bool = bool(crop_margins)
-        self.crop_pad_px: int = max(0, int(crop_pad_px))
-        self.auto_orient: bool = bool(auto_orient)
-        self.adaptive_resolution: bool = bool(adaptive_resolution)
-        self.deskew: str = normalize_deskew_mode(deskew)
-        self.speculative: SpeculativeMode = speculative
-        self.draft_k: int = max(1, int(draft_k))
-        self.cross_page_suffix: bool = bool(cross_page_suffix)
-        self.session_suffix_max_bytes: int = min(
-            _DEFAULT_PDF_SUFFIX_MAX_BYTES,
-            max(65_536, int(session_suffix_max_bytes)),
-        )
-        self._doc_suffix_tree: SessionSuffixTree | None = None
-        self._doc_suffix_active: bool = False
-        self.vit_quant_bits: int | None = vit_quant_bits
-        self.prefill_chunk_size: int = max(0, int(prefill_chunk_size))
-        self.max_tokens: int = max(1, int(max_tokens))
-        self.loop_breaker: bool = bool(loop_breaker)
-        self.auto_loop_recover: bool = bool(auto_loop_recover)
-        self.strip_headers_footers: bool = bool(strip_headers_footers)
-        self.normalize_faded_scans: bool = bool(normalize_faded_scans)
-        self.continue_on_truncation: bool = bool(continue_on_truncation)
-        self.kv_i8: KVMode | bool | str = kv_i8
-        self.gdn_state_mode: str = str(gdn_state_mode)
-        self.prompt_first: bool = bool(prompt_first)
-        self.drop_white_patches: bool = bool(drop_white_patches)
-        # Full output head by default: an owner decision of 2026-11-28, measured on OvisOCR3.
-        # - CJK pages: 13W/0L, mean 0.21 -> 0.70.
-        # - Latin pages: text near-identical (byte-identical on FinTabNet 30/30 and 148/148, 22/23 OmniDoc, 38/42 olmOCR,
-        #   each changed page within +-0.004); wall 1.045-1.096x; MLX peak slightly lower (no separate subset head).
-        # The same switch governs the OvisOCR2 fallback, which shows the same trade: FinTabNet(30) 30/30 byte-identical,
-        # wall 1.075x, MLX peak 1.97 -> 1.82 GB; CJK 0.10 -> 0.55 (11W/0L/2T); cap-length pages 4 -> 2.
-        # The 140K Latin subset stays opt-in (latin_only=True) for known Latin-only corpora. A pruned vocab_size implies it.
-        self.latin_only: bool = _resolve_latin_only(latin_only, vocab_size)
-        self.script_head_routing: bool = bool(script_head_routing)
-        self.low_confidence_escape: bool = bool(low_confidence_escape)
-        self.languages: tuple[str, ...] | None = tuple(languages) if languages is not None else None
-        self.collect_logprob_confidence: str = _normalize_confidence_mode(collect_logprob_confidence)
-        self._confidence_worker: _StepConfidenceWorker | None = None
-
-        self.image_token_id: int = int(self.raw_config.get("image_token_id", 248056))
-        self.vision_start_token_id: int = int(self.raw_config.get("vision_start_token_id", 248053))
-        self.vision_end_token_id: int = int(self.raw_config.get("vision_end_token_id", 248054))
-        self.video_token_id: int = int(self.raw_config.get("video_token_id", 248057))
-
-        lm_cfg = Qwen3Config.from_dict(self.raw_config)
-        self.tokenizer = FastQwen3Tokenizer(self.model_dir, full_vocab_size=lm_cfg.vocab_size)
-        specials = (
-            self.image_token_id,
-            self.vision_start_token_id,
-            self.vision_end_token_id,
-            self.video_token_id,
-        )
-        self.vocab_remap: QwenVocabRemapper | None = build_ocr_vocab_subset(
-            self.tokenizer,
-            full_vocab_size=lm_cfg.vocab_size,
-            special_ids=specials,
-            target_size=vocab_size,
-            latin_only=self.latin_only,
-            languages=self.languages,
-        )
-        if self.vocab_remap is not None and self.vocab_remap.vocab_size >= lm_cfg.vocab_size:
-            self.vocab_remap = None
-
-        self.vision_model = FastQwen35VisionModel.from_pretrained(
-            self.model_dir,
-            quantize_bits=vit_quant_bits,
-        )
-        self.lm, _ = FastQwen3Model.from_pretrained(
-            self.model_dir,
-            vocab_remap=self.vocab_remap,
-            enable_fusion=enable_fusion,
-            load_mtp_tensors=False,
-        )
-        self._new_to_old: np.ndarray = (
-            self.vocab_remap.new_to_old
-            if self.vocab_remap is not None
-            else np.arange(self.lm.cfg.vocab_size, dtype=np.int32)
-        )
-        self._new_to_old_mx: mx.array | None = (
-            mx.array(self.vocab_remap.new_to_old, dtype=mx.int32)
-            if self.vocab_remap is not None
-            else None
-        )
-        self._old_to_new: np.ndarray | None = (
-            self.vocab_remap.old_to_new if self.vocab_remap is not None else None
-        )
-        self._script_head_k: int | None = None
-        self._script_byte_fallback_ids: frozenset[int] = frozenset()
-        if (
-            self.script_head_routing
-            and self.vocab_remap is None
-            and self.lm.cfg.tie_word_embeddings
-            and getattr(self.lm, "lm_head", None) is None
-            and hasattr(self.lm, "install_leading_vocab_permutation")
-            and _languages_use_latin_only(self.languages)
-        ):
-            lead_perm = compute_latin_leading_permutation(
-                self.tokenizer,
-                int(lm_cfg.vocab_size),
-                specials,
+            self.model_dir = resolve_ocr_model_dir(model_path)
+            self.raw_config: dict[str, Any] = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+            self.output_format: OutputFormat = output_format
+            self.table_mode: MarkdownTableMode = table_mode
+            self.strict_markdown_grammar: bool = bool(strict_markdown_grammar)
+            self.zoom_recover: ZoomRecoverMode = coerce_zoom_recover_setting(zoom_recover)
+            self.crop_margins: bool = bool(crop_margins)
+            self.crop_pad_px: int = max(0, int(crop_pad_px))
+            self.auto_orient: bool = bool(auto_orient)
+            self.adaptive_resolution: bool = bool(adaptive_resolution)
+            self.deskew: str = normalize_deskew_mode(deskew)
+            self.speculative: SpeculativeMode = speculative
+            self.draft_k: int = max(1, int(draft_k))
+            self.cross_page_suffix: bool = bool(cross_page_suffix)
+            self.session_suffix_max_bytes: int = min(
+                _DEFAULT_PDF_SUFFIX_MAX_BYTES,
+                max(65_536, int(session_suffix_max_bytes)),
             )
-            if lead_perm is not None:
-                perm_to_old, k_latin = lead_perm
-                self.lm.install_leading_vocab_permutation(perm_to_old, k_latin)
-                attach_script_head_lead_sidecar(self.lm, self.model_dir, perm_to_old, k_latin)
-                old_to_perm = np.empty(int(lm_cfg.vocab_size), dtype=np.int32)
-                old_to_perm[perm_to_old] = np.arange(int(lm_cfg.vocab_size), dtype=np.int32)
-                self._new_to_old = perm_to_old
-                self._new_to_old_mx = mx.array(perm_to_old, dtype=mx.int32)
-                self._old_to_new = old_to_perm
-                self._script_head_k = k_latin
-                self._script_byte_fallback_ids = _collect_raw_non_ascii_byte_indices(
+            self._doc_suffix_tree: SessionSuffixTree | None = None
+            self._doc_suffix_active: bool = False
+            self.vit_quant_bits: int | None = vit_quant_bits
+            self.prefill_chunk_size: int = max(0, int(prefill_chunk_size))
+            self.max_tokens: int = max(1, int(max_tokens))
+            self.loop_breaker: bool = bool(loop_breaker)
+            self.auto_loop_recover: bool = bool(auto_loop_recover)
+            self.strip_headers_footers: bool = bool(strip_headers_footers)
+            self.normalize_faded_scans: bool = bool(normalize_faded_scans)
+            self.continue_on_truncation: bool = bool(continue_on_truncation)
+            self.kv_i8: KVMode | bool | str = kv_i8
+            self.gdn_state_mode: str = str(gdn_state_mode)
+            self.prompt_first: bool = bool(prompt_first)
+            self.drop_white_patches: bool = bool(drop_white_patches)
+            # Full output head by default: an owner decision of 2026-11-28, measured on OvisOCR3.
+            # - CJK pages: 13W/0L, mean 0.21 -> 0.70.
+            # - Latin pages: text near-identical (byte-identical on FinTabNet 30/30 and 148/148, 22/23 OmniDoc, 38/42 olmOCR,
+            #   each changed page within +-0.004); wall 1.045-1.096x; MLX peak slightly lower (no separate subset head).
+            # The same switch governs the OvisOCR2 fallback, which shows the same trade: FinTabNet(30) 30/30 byte-identical,
+            # wall 1.075x, MLX peak 1.97 -> 1.82 GB; CJK 0.10 -> 0.55 (11W/0L/2T); cap-length pages 4 -> 2.
+            # The 140K Latin subset stays opt-in (latin_only=True) for known Latin-only corpora. A pruned vocab_size implies it.
+            self.latin_only: bool = _resolve_latin_only(latin_only, vocab_size)
+            self.script_head_routing: bool = bool(script_head_routing)
+            self.low_confidence_escape: bool = bool(low_confidence_escape)
+            self.languages: tuple[str, ...] | None = tuple(languages) if languages is not None else None
+            self.collect_logprob_confidence: str = _normalize_confidence_mode(collect_logprob_confidence)
+            self._confidence_worker: _StepConfidenceWorker | None = None
+
+            self.image_token_id: int = int(self.raw_config.get("image_token_id", 248056))
+            self.vision_start_token_id: int = int(self.raw_config.get("vision_start_token_id", 248053))
+            self.vision_end_token_id: int = int(self.raw_config.get("vision_end_token_id", 248054))
+            self.video_token_id: int = int(self.raw_config.get("video_token_id", 248057))
+
+            lm_cfg = Qwen3Config.from_dict(self.raw_config)
+            self.tokenizer = FastQwen3Tokenizer(self.model_dir, full_vocab_size=lm_cfg.vocab_size)
+            specials = (
+                self.image_token_id,
+                self.vision_start_token_id,
+                self.vision_end_token_id,
+                self.video_token_id,
+            )
+            self.vocab_remap: QwenVocabRemapper | None = build_ocr_vocab_subset(
+                self.tokenizer,
+                full_vocab_size=lm_cfg.vocab_size,
+                special_ids=specials,
+                target_size=vocab_size,
+                latin_only=self.latin_only,
+                languages=self.languages,
+            )
+            if self.vocab_remap is not None and self.vocab_remap.vocab_size >= lm_cfg.vocab_size:
+                self.vocab_remap = None
+
+            self.vision_model = FastQwen35VisionModel.from_pretrained(
+                self.model_dir,
+                quantize_bits=vit_quant_bits,
+            )
+            self.lm, _ = FastQwen3Model.from_pretrained(
+                self.model_dir,
+                vocab_remap=self.vocab_remap,
+                enable_fusion=enable_fusion,
+                load_mtp_tensors=False,
+            )
+            self._new_to_old: np.ndarray = (
+                self.vocab_remap.new_to_old
+                if self.vocab_remap is not None
+                else np.arange(self.lm.cfg.vocab_size, dtype=np.int32)
+            )
+            self._new_to_old_mx: mx.array | None = (
+                mx.array(self.vocab_remap.new_to_old, dtype=mx.int32)
+                if self.vocab_remap is not None
+                else None
+            )
+            self._old_to_new: np.ndarray | None = (
+                self.vocab_remap.old_to_new if self.vocab_remap is not None else None
+            )
+            self._script_head_k: int | None = None
+            self._script_byte_fallback_ids: frozenset[int] = frozenset()
+            if (
+                self.script_head_routing
+                and self.vocab_remap is None
+                and self.lm.cfg.tie_word_embeddings
+                and getattr(self.lm, "lm_head", None) is None
+                and hasattr(self.lm, "install_leading_vocab_permutation")
+                and _languages_use_latin_only(self.languages)
+            ):
+                lead_perm = compute_latin_leading_permutation(
                     self.tokenizer,
-                    perm_to_old,
-                    k_latin,
+                    int(lm_cfg.vocab_size),
+                    specials,
                 )
-        self._vision_prepass: AppleVisionOCR | None = None
-        if warmup:
-            self._warmup()
+                if lead_perm is not None:
+                    perm_to_old, k_latin = lead_perm
+                    self.lm.install_leading_vocab_permutation(perm_to_old, k_latin)
+                    attach_script_head_lead_sidecar(self.lm, self.model_dir, perm_to_old, k_latin)
+                    old_to_perm = np.empty(int(lm_cfg.vocab_size), dtype=np.int32)
+                    old_to_perm[perm_to_old] = np.arange(int(lm_cfg.vocab_size), dtype=np.int32)
+                    self._new_to_old = perm_to_old
+                    self._new_to_old_mx = mx.array(perm_to_old, dtype=mx.int32)
+                    self._old_to_new = old_to_perm
+                    self._script_head_k = k_latin
+                    self._script_byte_fallback_ids = _collect_raw_non_ascii_byte_indices(
+                        self.tokenizer,
+                        perm_to_old,
+                        k_latin,
+                    )
+            self._vision_prepass: AppleVisionOCR | None = None
+            if warmup:
+                self._warmup()
+        except BaseException:
+            self.close()
+            raise
 
     def _get_confidence_worker(self) -> _StepConfidenceWorker:
         worker = getattr(self, "_confidence_worker", None)

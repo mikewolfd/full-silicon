@@ -36,6 +36,7 @@ import ctypes
 from dataclasses import dataclass
 import fcntl
 import gc
+import importlib
 import math
 import os
 from pathlib import Path
@@ -3108,12 +3109,12 @@ class WaveMemoryReclaimer:
         self.reclaim_calls += 1
         mx = mx_mod
         if mx is None:
-            try:
-                import mlx.core as _mx
-
-                mx = _mx
-            except Exception:
-                mx = None
+            mx = sys.modules.get("mlx.core")
+            if mx is None:
+                try:
+                    mx = importlib.import_module("mlx.core")
+                except Exception:
+                    mx = None
 
         eff_gate = self.gate_b1_wave_gc if gate_enabled is None else bool(gate_enabled)
         eff_host = self.host_memory_bytes if host_memory_bytes is None else max(0, int(host_memory_bytes or 0))
@@ -3278,13 +3279,12 @@ class EngineMemoryLifecycle:
                 min_b_slots=min_b_slots,
                 poll_interval_sec=poll_interval_sec,
                 shed_cooldown_sec=shed_cooldown_sec,
-                shed_callbacks=shed_callbacks,
+                shed_callbacks=(),
             )
         )
         self._owned_callbacks: list[Callable[..., Any]] = []
-        if governor is not None:
-            for cb in shed_callbacks:
-                self.register_shed_callback(cb)
+        for cb in shed_callbacks:
+            self.register_shed_callback(cb)
 
         init_host = self._explicit_host_bytes or 0
         self.reclaimer: WaveMemoryReclaimer = (
@@ -3311,11 +3311,14 @@ class EngineMemoryLifecycle:
     def _resolve_mx(self) -> Any | None:
         if self._mx_mod is not None:
             return self._mx_mod
+        mx = sys.modules.get("mlx.core")
+        if mx is not None:
+            self._mx_mod = mx
+            return mx
         try:
-            import mlx.core as _mx
-
-            self._mx_mod = _mx
-            return _mx
+            mx = importlib.import_module("mlx.core")
+            self._mx_mod = mx
+            return mx
         except Exception:
             return None
 
@@ -3421,20 +3424,24 @@ class EngineMemoryLifecycle:
 
             if self.apply_wired_limit:
                 if self.never_raise_existing:
-                    target = resolve_safe_wired_limit_bytes(
-                        host_bytes=eff_host,
-                        rec_max_bytes=dev_rec,
-                        env=self._env,
-                        respect_env=self.respect_env,
-                        explicit_limit_bytes=self.wired_limit_bytes,
-                        mx_mod=mx,
-                    )
-                    if target is not None and target > 0:
-                        applied_wl, prev_wl = self._set_limit_guarded(
-                            mx, "set_wired_limit", target, zero_is_unset=True
+                    try:
+                        target = resolve_safe_wired_limit_bytes(
+                            host_bytes=eff_host,
+                            rec_max_bytes=dev_rec,
+                            env=self._env,
+                            respect_env=self.respect_env,
+                            explicit_limit_bytes=self.wired_limit_bytes,
+                            mx_mod=mx,
                         )
-                        self.applied_wired_limit_bytes = applied_wl
-                        self.prev_wired_limit_bytes = prev_wl
+                        if target is not None and target > 0:
+                            applied_wl, prev_wl = self._set_limit_guarded(
+                                mx, "set_wired_limit", target, zero_is_unset=True
+                            )
+                            self.applied_wired_limit_bytes = applied_wl
+                            self.prev_wired_limit_bytes = prev_wl
+                    except Exception:
+                        self.applied_wired_limit_bytes = None
+                        self.prev_wired_limit_bytes = None
                 else:
                     try:
                         from .bench import apply_safe_wired_limit
@@ -3695,7 +3702,6 @@ __all__ = [
     "DisaggregatedCriticBudget",
     "DynamicExecutionPlan",
     "DynamicSiliconPolicy",
-    "EngineMemoryLifecycle",
     "Hetero2WorkStealingQueue",
     "HeteroWorkItem",
     "HostMemorySnapshot",
@@ -3721,7 +3727,6 @@ __all__ = [
     "VALID_PROFILES",
     "VALID_WORKLOADS",
     "WIRED_MEMORY_CEILING_FRACTION",
-    "WaveMemoryReclaimer",
     "advise_nocache_paths",
     "build_block_diagonal_mask",
     "compute_memory_adaptation",
