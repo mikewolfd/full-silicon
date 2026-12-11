@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
-from typing import Sequence
 
 _WEIGHT_ARTIFACT_SUBDIRS: tuple[str, ...] = (
     "weights",
@@ -79,38 +79,57 @@ def _dir_has_real_entries(path: Path, *, max_depth: int = 2) -> bool:
 
 
 def _ane_models_level(art_dir: Path) -> int:
-    """Classify ``artifacts/ane_models`` completeness: 2=Core ML bundle(s), 1=other real entries, 0=missing/empty."""
+    """Classify compiled Core ML ANE bundle completeness: 2=Core ML bundle(s), 1=other real entries, 0=missing/empty."""
     ane_dir = art_dir / "ane_models"
-    if not _safe_is_dir(ane_dir):
-        return 0
     found_other = False
-    try:
-        for entry in ane_dir.iterdir():
-            if entry.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(entry):
-                continue
-            if _is_coreml_bundle_dir(entry):
-                return 2
-            if _safe_is_dir(entry):
-                if entry.name.endswith(_COREML_BUNDLE_SUFFIXES):
+    if _safe_is_dir(ane_dir):
+        try:
+            for entry in ane_dir.iterdir():
+                if entry.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(entry):
                     continue
-                try:
-                    for child in entry.iterdir():
-                        if child.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(child):
-                            continue
-                        if _is_coreml_bundle_dir(child):
-                            return 2
-                        if not _safe_is_dir(child):
-                            found_other = True
-                        elif not child.name.endswith(_COREML_BUNDLE_SUFFIXES) and _dir_has_real_entries(
-                            child, max_depth=1
-                        ):
-                            found_other = True
-                except OSError:
+                if _is_coreml_bundle_dir(entry):
+                    return 2
+                if _safe_is_dir(entry):
+                    if entry.name.endswith(_COREML_BUNDLE_SUFFIXES):
+                        continue
+                    try:
+                        for child in entry.iterdir():
+                            if child.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(child):
+                                continue
+                            if _is_coreml_bundle_dir(child):
+                                return 2
+                            if not _safe_is_dir(child):
+                                found_other = True
+                            elif not child.name.endswith(_COREML_BUNDLE_SUFFIXES) and _dir_has_real_entries(
+                                child, max_depth=1
+                            ):
+                                found_other = True
+                    except OSError:
+                        continue
+                else:
+                    found_other = True
+        except OSError:
+            pass
+    # Decision models (`fast-decision-models`) stage compiled Core ML `.mlmodelc` bundles under `artifacts/laya_typed/`.
+    laya_dir = art_dir / "laya_typed"
+    if _safe_is_dir(laya_dir):
+        try:
+            for entry in laya_dir.iterdir():
+                if entry.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(entry):
                     continue
-            else:
-                found_other = True
-    except OSError:
-        return 0
+                if _is_coreml_bundle_dir(entry):
+                    return 2
+                if _safe_is_dir(entry) and not entry.name.endswith(_COREML_BUNDLE_SUFFIXES):
+                    try:
+                        for child in entry.iterdir():
+                            if child.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(child):
+                                continue
+                            if _is_coreml_bundle_dir(child):
+                                return 2
+                    except OSError:
+                        continue
+        except OSError:
+            pass
     return 1 if found_other else 0
 
 
@@ -238,9 +257,18 @@ def _dedupe_resolved_paths(paths: Sequence[Path]) -> list[Path]:
     return out
 
 
-def _safe_user_cache_home(cache_name: str) -> Path | None:
+def _safe_user_cache_home(
+    cache_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
     try:
-        return (Path.home() / ".cache" / cache_name).resolve()
+        if env is None:
+            return (Path.home() / ".cache" / cache_name).resolve()
+        home_env = (env.get("HOME") or "").strip()
+        if not home_env or home_env.startswith("~"):
+            return None
+        return (Path(home_env) / ".cache" / cache_name).resolve()
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -253,6 +281,9 @@ def resolve_home_dir(
     home: str | Path | None = None,
     depth_up: int = 3,
     marker_dirs: tuple[str, ...] = ("artifacts", "native"),
+    env: Mapping[str, str] | None = None,
+    min_artifact_tier: int = 1,
+    default_fallback: str | Path | None = None,
 ) -> Path:
     """Resolve the package data/runtime root (pure filesystem, zero subprocesses).
 
@@ -260,7 +291,8 @@ def resolve_home_dir(
       1. Explicit ``home`` argument.
       2. Package-specific environment variable (``env_var``).
       3. ``FAST_ARTIFACTS_ROOT`` environment variable (compared against editable checkout ``cand``
-         when ``cand`` also holds artifacts; higher artifact completeness wins, ties favor ``cand``).
+         when ``cand`` also holds artifacts meeting ``min_artifact_tier``; higher artifact
+         completeness wins, ties favor ``cand``).
       4. Completeness-scored discovery across editable checkout ``cand`` (when matching artifact
          ``marker_dirs``), direct sibling checkouts, linked git worktree primary-repo package and
          sibling checkouts (via ``.git`` / ``commondir``), and ``$HOME/.cache/<cache_name>``.
@@ -269,11 +301,12 @@ def resolve_home_dir(
       5. Standalone checkout containing a non-``artifacts`` marker (e.g. ``native/``) ONLY when
          NOT inside a monorepo ``packages/`` directory (so ``fast-silicon/packages/<pkg>/native``
          without ``artifacts/`` does not mask sibling artifacts or ``$HOME/.cache/<cache_name>``).
-      6. Fallback ``$HOME/.cache/<cache_name>``.
+      6. Fallback ``default_fallback`` (when specified), else ``$HOME/.cache/<cache_name>``.
     """
+    eff_env: Mapping[str, str] = os.environ if env is None else env
     if home is not None:
         return Path(home).expanduser().resolve()
-    env_val = (os.environ.get(env_var) or "").strip()
+    env_val = (eff_env.get(env_var) or "").strip()
     if env_val:
         return Path(env_val).expanduser().resolve()
 
@@ -281,18 +314,24 @@ def resolve_home_dir(
     for _ in range(depth_up):
         cand = cand.parent
 
+    fallback_target: Path | None = (
+        Path(default_fallback).expanduser().resolve() if default_fallback is not None else None
+    )
+
     uses_artifacts = any(d == "artifacts" or d.startswith("artifacts/") for d in marker_dirs)
     if not uses_artifacts:
         if any(_safe_exists(cand / d) for d in marker_dirs):
             return cand
-        art_root_env = (os.environ.get("FAST_ARTIFACTS_ROOT") or "").strip()
+        art_root_env = (eff_env.get("FAST_ARTIFACTS_ROOT") or "").strip()
         if art_root_env:
             art_root = Path(art_root_env).expanduser().resolve()
             pkg_root = art_root / cache_name
             if _safe_exists(pkg_root / "artifacts") or not _safe_exists(art_root / "artifacts"):
                 return pkg_root
             return art_root
-        cache_home = _safe_user_cache_home(cache_name)
+        if fallback_target is not None:
+            return fallback_target
+        cache_home = _safe_user_cache_home(cache_name, env=env)
         return cache_home if cache_home is not None else cand
 
     if "artifacts" in marker_dirs:
@@ -304,8 +343,10 @@ def resolve_home_dir(
             if d == "artifacts" or d.startswith("artifacts/")
         )
 
+    eff_min_tier = max(1, int(min_artifact_tier))
+
     # 3. Shared FAST_ARTIFACTS_ROOT override (beats siblings & $HOME/.cache; ties with direct checkout favor cand).
-    art_root_env = (os.environ.get("FAST_ARTIFACTS_ROOT") or "").strip()
+    art_root_env = (eff_env.get("FAST_ARTIFACTS_ROOT") or "").strip()
     if art_root_env:
         art_root = Path(art_root_env).expanduser().resolve()
         pkg_root = art_root / cache_name
@@ -314,9 +355,9 @@ def resolve_home_dir(
         else:
             art_target = art_root
         if cand_has_artifacts:
-            if artifact_completeness_score(art_target) > artifact_completeness_score(cand):
-                return art_target
-            return cand
+            cand_score = artifact_completeness_score(cand)
+            if cand_score >= (eff_min_tier, 0, 0) and cand_score >= artifact_completeness_score(art_target):
+                return cand
         return art_target
 
     # 4. Completeness-scored discovery across checkout, direct siblings, worktree primary repo/siblings, and user cache.
@@ -343,12 +384,12 @@ def resolve_home_dir(
             candidates.append(primary_repo)
             candidates.append(primary_repo.parent / cache_name)
 
-    cache_home = _safe_user_cache_home(cache_name)
+    cache_home = _safe_user_cache_home(cache_name, env=env)
     if cache_home is not None:
         candidates.append(cache_home)
 
     best_path: Path | None = None
-    best_score: tuple[int, int, int] = (0, 0, 0)
+    best_score: tuple[int, int, int] = (eff_min_tier - 1, 0, 0)
     for candidate in _dedupe_resolved_paths(candidates):
         score = artifact_completeness_score(candidate)
         if score > best_score:
@@ -364,7 +405,9 @@ def resolve_home_dir(
     ):
         return cand
 
-    # 6. Default user cache
+    # 6. Explicit fallback or default user cache
+    if fallback_target is not None:
+        return fallback_target
     return cache_home if cache_home is not None else cand
 
 

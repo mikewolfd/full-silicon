@@ -593,28 +593,41 @@ class LayaHeteroEngine:
             eff_mode = norm_mode
 
         self.mode = eff_mode
+        self._requested_mode = norm_mode
+        self._requested_eff_mode = eff_mode
         self.profile = norm_prof
         self.gpu_batch_size = max(1, int(gpu_batch_size))
         self.ane_batch_size = max(1, int(ane_batch_size))
         self._owns_ane = False
         self._owns_gpu = False
+        self.ane_fallback_reason: str | None = None
+        self._ane_fallback_warned = False
 
         if eff_mode in ("ane", "hetero"):
             if ane_backend is not None:
                 self.ane_backend = ane_backend
             else:
-                eff_laya = resolve_laya_dir(laya_dir) if laya_dir is not None else resolve_laya_dir()
-                eff_dylib = Path(dylib_path).expanduser().resolve() if dylib_path is not None else ensure_laya_dylib()
-                self.ane_backend = LayaAneBackend(
-                    eff_laya,
-                    eff_dylib,
-                    pipe_depth=pipe_depth,
-                    auto_prebuilt=auto_prebuilt,
-                    local_files_only=local_files_only,
-                )
-                self._owns_ane = True
+                try:
+                    eff_laya = resolve_laya_dir(laya_dir) if laya_dir is not None else resolve_laya_dir()
+                    eff_dylib = Path(dylib_path).expanduser().resolve() if dylib_path is not None else ensure_laya_dylib()
+                    self.ane_backend = LayaAneBackend(
+                        eff_laya,
+                        eff_dylib,
+                        pipe_depth=pipe_depth,
+                        auto_prebuilt=auto_prebuilt,
+                        local_files_only=local_files_only,
+                    )
+                    self._owns_ane = True
+                except (FileNotFoundError, RuntimeError, OSError) as exc:
+                    if eff_mode == "ane":
+                        raise
+                    self.ane_backend = None
+                    self.ane_fallback_reason = str(exc) or f"{type(exc).__name__} initializing LayaAneBackend"
+                    self.mode = "gpu"
         else:
             self.ane_backend = None
+
+        self.ane_available: bool = self.ane_backend is not None
 
         if eff_mode in ("gpu", "hetero"):
             if gpu_backend is not None:
@@ -644,12 +657,33 @@ class LayaHeteroEngine:
         else:
             self.gpu_backend = None
 
+        if self.effective_encode_mode == "gpu_fallback_no_ane" and not self._ane_fallback_warned:
+            from fast_shared.ane_plans import emit_ane_fallback_warning
+
+            self._ane_fallback_warned = True
+            emit_ane_fallback_warning(
+                "LayaHeteroEngine",
+                requested_mode=norm_mode,
+                reason=self.ane_fallback_reason or "Laya CoreML ANE backend unavailable",
+                stacklevel=2,
+            )
+
         tok_src = self.ane_backend if self.ane_backend is not None else self.gpu_backend
         assert tok_src is not None
         self._tok_delegate = tok_src
         self.max_len = getattr(tok_src, "max_len", 512)
         self.head_max_len = getattr(tok_src, "head_max_len", 192)
         self.pad_id = getattr(tok_src, "pad_id", 50283)
+
+    @property
+    def effective_encode_mode(self) -> str:
+        """Truthful execution mode label for telemetry/receipts (flags hetero->GPU fallback when ANE absent)."""
+        req_eff = getattr(self, "_requested_eff_mode", getattr(self, "mode", "hetero"))
+        cur = str(getattr(self, "mode", "gpu"))
+        ane_ok = bool(getattr(self, "ane_backend", None) is not None and getattr(self, "ane_available", True))
+        if req_eff == "hetero" and not ane_ok and (cur == "gpu" or cur == "hetero"):
+            return "gpu_fallback_no_ane"
+        return cur
 
     def __enter__(self) -> "LayaHeteroEngine":
         return self
@@ -711,6 +745,23 @@ class LayaHeteroEngine:
             return self.ane_backend.score_choice_batch(items_l, temperature_override=temperature_override)
 
         if self.mode == "gpu" or self.ane_backend is None:
+            if (
+                self.mode == "hetero"
+                and self.ane_backend is None
+                and not getattr(self, "_ane_fallback_warned", False)
+            ):
+                from fast_shared.ane_plans import emit_ane_fallback_warning
+
+                self._ane_fallback_warned = True
+                self.ane_available = False
+                if not getattr(self, "ane_fallback_reason", None):
+                    self.ane_fallback_reason = "Laya CoreML ANE backend unavailable"
+                emit_ane_fallback_warning(
+                    "LayaHeteroEngine",
+                    requested_mode=getattr(self, "_requested_mode", self.mode),
+                    reason=str(self.ane_fallback_reason),
+                    stacklevel=2,
+                )
             if is_noul:
                 return self.gpu_backend.score_noul_batch(encoded_items)
             return self.gpu_backend.score_choice_batch(encoded_items, temperature_override=temperature_override)

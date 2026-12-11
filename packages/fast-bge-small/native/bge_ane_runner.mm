@@ -16,6 +16,7 @@
 
 #include "bge_ane_runner.h"
 #include "fast_shared_apple.hpp"
+#include "fast_shared_coreml.hpp"
 
 using fast_shared::now_sec;
 
@@ -133,7 +134,8 @@ static void drain_and_delete_bucket(ANEBucket* bk) {
     delete bk;
 }
 
-// Fast NEON FP16 word + pos lookup into [seqlen, 384] then 8x8 transpose into [384, S].
+// Fast NEON FP16 word + pos lookup streamed 8 rows at a time in registers (zero 384 KiB stack
+// scratch; <= 6 KiB L1 footprint) directly into channel-major [384, S].
 // S must be a multiple of 8 and <= 512.
 static inline void fill_emb_doc_fp16(
     const uint16_t* __restrict__ w_wt0,
@@ -146,83 +148,88 @@ static inline void fill_emb_doc_fp16(
     uint16_t* __restrict__ dst_emb,  // [384, S]
     uint16_t* __restrict__ dst_mask  // [S]
 ) {
-    alignas(64) uint16_t tmp[512 * 384];
-    int sl = std::clamp(seqlen, 0, std::min(S, max_pos));
-    for (int s = 0; s < sl; ++s) {
-        int tid = tok_ids[s];
-        if (static_cast<unsigned>(tid) >= static_cast<unsigned>(vocab_size)) {
-            tid = 100;  // [UNK] fallback
-        }
-        const float16_t* wt = reinterpret_cast<const float16_t*>(w_wt0 + static_cast<size_t>(tid) * 384);
-        const float16_t* wp = reinterpret_cast<const float16_t*>(w_pos + static_cast<size_t>(s) * 384);
-        float16_t* d = reinterpret_cast<float16_t*>(tmp + static_cast<size_t>(s) * 384);
-        for (int c = 0; c < 384; c += 32) {
-            float16x8_t a0 = vld1q_f16(wt + c);
-            float16x8_t a1 = vld1q_f16(wt + c + 8);
-            float16x8_t a2 = vld1q_f16(wt + c + 16);
-            float16x8_t a3 = vld1q_f16(wt + c + 24);
-            float16x8_t b0 = vld1q_f16(wp + c);
-            float16x8_t b1 = vld1q_f16(wp + c + 8);
-            float16x8_t b2 = vld1q_f16(wp + c + 16);
-            float16x8_t b3 = vld1q_f16(wp + c + 24);
-            vst1q_f16(d + c,      vaddq_f16(a0, b0));
-            vst1q_f16(d + c + 8,  vaddq_f16(a1, b1));
-            vst1q_f16(d + c + 16, vaddq_f16(a2, b2));
-            vst1q_f16(d + c + 24, vaddq_f16(a3, b3));
-        }
-    }
-    if (sl < S) {
-        memset(tmp + static_cast<size_t>(sl) * 384, 0, static_cast<size_t>(S - sl) * 384 * sizeof(uint16_t));
-    }
+    static const uint16_t kZeroRow384[384] = {};
+    const int sl = std::clamp(seqlen, 0, std::min(S, max_pos));
+    const int unk_tid = (100 < vocab_size) ? 100 : 0;
+    const uint16x8_t vzero = vdupq_n_u16(0);
 
-    // 8x8 NEON uint16 transpose [S, 384] -> [384, S]
-    for (int s = 0; s < S; s += 8) {
+    int s = 0;
+    for (; s + 8 <= S; s += 8) {
+        if (s >= sl) {
+            for (int c = 0; c < 384; ++c) {
+                vst1q_u16(dst_emb + static_cast<size_t>(c) * S + s, vzero);
+            }
+            continue;
+        }
+        const uint16_t* wt[8];
+        const uint16_t* wp[8];
+        for (int k = 0; k < 8; ++k) {
+            const int pos = s + k;
+            if (pos < sl) {
+                int tid = tok_ids[pos];
+                if (static_cast<unsigned>(tid) >= static_cast<unsigned>(vocab_size)) {
+                    tid = unk_tid;  // [UNK] fallback
+                }
+                wt[k] = w_wt0 + static_cast<size_t>(tid) * 384;
+                wp[k] = w_pos + static_cast<size_t>(pos) * 384;
+            } else {
+                wt[k] = kZeroRow384;
+                wp[k] = kZeroRow384;
+            }
+        }
         for (int c = 0; c < 384; c += 8) {
-            const uint16_t* sp = tmp + static_cast<size_t>(s) * 384 + c;
-            uint16x8_t r0 = vld1q_u16(sp + 0 * 384);
-            uint16x8_t r1 = vld1q_u16(sp + 1 * 384);
-            uint16x8_t r2 = vld1q_u16(sp + 2 * 384);
-            uint16x8_t r3 = vld1q_u16(sp + 3 * 384);
-            uint16x8_t r4 = vld1q_u16(sp + 4 * 384);
-            uint16x8_t r5 = vld1q_u16(sp + 5 * 384);
-            uint16x8_t r6 = vld1q_u16(sp + 6 * 384);
-            uint16x8_t r7 = vld1q_u16(sp + 7 * 384);
-
-            uint16x8_t t0 = vtrn1q_u16(r0, r1);
-            uint16x8_t t1 = vtrn2q_u16(r0, r1);
-            uint16x8_t t2 = vtrn1q_u16(r2, r3);
-            uint16x8_t t3 = vtrn2q_u16(r2, r3);
-            uint16x8_t t4 = vtrn1q_u16(r4, r5);
-            uint16x8_t t5 = vtrn2q_u16(r4, r5);
-            uint16x8_t t6 = vtrn1q_u16(r6, r7);
-            uint16x8_t t7 = vtrn2q_u16(r6, r7);
-
-            uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-            uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-            uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-            uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-            uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-            uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-            uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-            uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-
-            uint16_t* dp = dst_emb + static_cast<size_t>(c) * S + s;
-            vst1q_u16(dp + 0 * S, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
-            vst1q_u16(dp + 4 * S, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
-            vst1q_u16(dp + 1 * S, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
-            vst1q_u16(dp + 5 * S, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
-            vst1q_u16(dp + 2 * S, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
-            vst1q_u16(dp + 6 * S, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
-            vst1q_u16(dp + 3 * S, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
-            vst1q_u16(dp + 7 * S, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
+            const uint16x8_t r0 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[0] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[0] + c))));
+            const uint16x8_t r1 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[1] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[1] + c))));
+            const uint16x8_t r2 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[2] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[2] + c))));
+            const uint16x8_t r3 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[3] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[3] + c))));
+            const uint16x8_t r4 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[4] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[4] + c))));
+            const uint16x8_t r5 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[5] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[5] + c))));
+            const uint16x8_t r6 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[6] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[6] + c))));
+            const uint16x8_t r7 = vreinterpretq_u16_f16(
+                vaddq_f16(vreinterpretq_f16_u16(vld1q_u16(wt[7] + c)), vreinterpretq_f16_u16(vld1q_u16(wp[7] + c))));
+            fast_shared::transpose_u16_8x8_store(
+                r0, r1, r2, r3, r4, r5, r6, r7,
+                dst_emb + static_cast<size_t>(c) * S + s,
+                static_cast<size_t>(S)
+            );
+        }
+    }
+    for (; s < S; ++s) {
+        if (s < sl) {
+            int tid = tok_ids[s];
+            if (static_cast<unsigned>(tid) >= static_cast<unsigned>(vocab_size)) {
+                tid = unk_tid;
+            }
+            const uint16_t* wt = w_wt0 + static_cast<size_t>(tid) * 384;
+            const uint16_t* wp = w_pos + static_cast<size_t>(s) * 384;
+            for (int c = 0; c < 384; ++c) {
+                float16_t a, b;
+                std::memcpy(&a, wt + c, sizeof(a));
+                std::memcpy(&b, wp + c, sizeof(b));
+                float16_t sum = a + b;
+                uint16_t bits = 0;
+                std::memcpy(&bits, &sum, sizeof(bits));
+                dst_emb[static_cast<size_t>(c) * S + s] = bits;
+            }
+        } else {
+            for (int c = 0; c < 384; ++c) {
+                dst_emb[static_cast<size_t>(c) * S + s] = 0;
+            }
         }
     }
 
     const uint16_t mask_zero = 0x0000;
     const uint16_t mask_pad = fp16_bits(kAneMaskNeg);
     int active = (sl > 0) ? sl : 1;
-    for (int s = 0; s < active && s < S; ++s) dst_mask[s] = mask_zero;
-    for (int s = active; s < S; ++s) dst_mask[s] = mask_pad;
+    for (int k = 0; k < active && k < S; ++k) dst_mask[k] = mask_zero;
+    for (int k = active; k < S; ++k) dst_mask[k] = mask_pad;
 }
 
 static inline void l2_normalize_row(const float* src, float* dst) {
@@ -239,25 +246,26 @@ static inline void write_cls_outputs(
     const float* o_f32 = (out_arr.dataType == MLMultiArrayDataTypeFloat32)
         ? static_cast<const float*>(out_arr.dataPointer)
         : nullptr;
-    const float16_t* o_f16 = (o_f32 == nullptr)
-        ? static_cast<const float16_t*>(out_arr.dataPointer)
+    const uint16_t* o_u16 = (o_f32 == nullptr)
+        ? static_cast<const uint16_t*>(out_arr.dataPointer)
         : nullptr;
     for (int j = 0; j < count; ++j) {
         int oi = doc_orig_idx[d_start + j];
         if (o_f32) {
-            l2_normalize_row(o_f32 + j * 384, out_vecs + static_cast<size_t>(oi) * 384);
+            l2_normalize_row(o_f32 + static_cast<size_t>(j) * 384, out_vecs + static_cast<size_t>(oi) * 384);
         } else {
             float tmp[384];
-            for (int c = 0; c < 384; ++c) tmp[c] = static_cast<float>(o_f16[j * 384 + c]);
+            fast_shared::cvt_f16_to_f32(o_u16 + static_cast<size_t>(j) * 384, tmp, 384);
             l2_normalize_row(tmp, out_vecs + static_cast<size_t>(oi) * 384);
         }
     }
 }
 
+// Preserve BGE C ABI: 0=CPUOnly, 1=CPUAndNeuralEngine, 2=All (inverted vs fast_shared::ComputeMode).
 static MLComputeUnits resolve_compute_units(int compute_mode) {
-    if (compute_mode == 0) return MLComputeUnitsCPUOnly;
-    if (compute_mode == 1) return MLComputeUnitsCPUAndNeuralEngine;
-    return MLComputeUnitsAll;
+    if (compute_mode == 0) return fast_shared::resolve_compute_units(fast_shared::ComputeMode::kCpuOnly);
+    if (compute_mode == 1) return fast_shared::resolve_compute_units(fast_shared::ComputeMode::kCpuAndNeuralEngine);
+    return fast_shared::resolve_compute_units(fast_shared::ComputeMode::kAll);
 }
 
 extern "C" const char* bge_ane_last_error(void) {
@@ -333,32 +341,20 @@ extern "C" int bge_ane_get_plan_counts_fn(
                 cfg.functionName = sym_fn;
             }
         }
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block int ane_ops = 0, gpu_ops = 0, cpu_ops = 0;
-        __block int status = 0;
-        [MLComputePlan loadContentsOfURL:url configuration:cfg completionHandler:^(MLComputePlan* plan, NSError* err) {
-            if (err != nil || !plan) {
-                record_ane_error("MLComputePlan", err, "plan load returned nil");
-                status = -2;
-            } else if (plan.modelStructure.program) {
-                auto* fn = plan.modelStructure.program.functions[fn_key];
-                if (!fn && plan.modelStructure.program.functions.count > 0) {
-                    fn = plan.modelStructure.program.functions.allValues.firstObject;
-                }
-                for (MLModelStructureProgramOperation* op in fn.block.operations) {
-                    MLComputePlanDeviceUsage* u = [plan computeDeviceUsageForMLProgramOperation:op];
-                    id pref = u.preferredComputeDevice;
-                    if ([pref isKindOfClass:[MLNeuralEngineComputeDevice class]]) ane_ops++;
-                    else if ([pref isKindOfClass:[MLGPUComputeDevice class]]) gpu_ops++;
-                    else if ([pref isKindOfClass:[MLCPUComputeDevice class]]) cpu_ops++;
-                }
-            }
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-        if (out_ane_ops) *out_ane_ops = ane_ops;
-        if (out_gpu_ops) *out_gpu_ops = gpu_ops;
-        if (out_cpu_ops) *out_cpu_ops = cpu_ops;
+        fast_shared::ComputePlanOptions opts{};
+        opts.function_name = fn_key;
+        opts.retry_tag = "fast_bge_e5plan";
+
+        fast_shared::ComputePlanCounts counts{};
+        std::string plan_err;
+        int status = 0;
+        if (!fast_shared::inspect_compute_plan(url, cfg, counts, plan_err, opts)) {
+            record_ane_error("MLComputePlan", nil, plan_err.empty() ? "plan load returned nil" : plan_err.c_str());
+            status = -2;
+        }
+        if (out_ane_ops) *out_ane_ops = counts.ane_ops;
+        if (out_gpu_ops) *out_gpu_ops = counts.gpu_ops;
+        if (out_cpu_ops) *out_cpu_ops = counts.cpu_ops;
         return status;
     }
 }
@@ -565,9 +561,9 @@ extern "C" double bge_ane_query(int bucket_id, const int32_t* tok_ids, int len, 
             if (bk->out_cls[0].dataType == MLMultiArrayDataTypeFloat32) {
                 l2_normalize_row(static_cast<const float*>(bk->out_cls[0].dataPointer), out_vec384);
             } else {
-                const float16_t* hp = static_cast<const float16_t*>(bk->out_cls[0].dataPointer);
+                const uint16_t* hp = static_cast<const uint16_t*>(bk->out_cls[0].dataPointer);
                 float tmp32[384];
-                for (int c = 0; c < 384; ++c) tmp32[c] = static_cast<float>(hp[c]);
+                fast_shared::cvt_f16_to_f32(hp, tmp32, 384);
                 l2_normalize_row(tmp32, out_vec384);
             }
         }

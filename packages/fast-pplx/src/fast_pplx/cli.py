@@ -1073,9 +1073,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "search":
         return run_search_command(args, _make_engine)
     if args.command == "export-coreai":
-        from .coreai_export import export_pplx_coreai_stage, run_pplx_coreai_sensitivity_sweep
+        from .coreai_export import run_pplx_coreai_export, run_pplx_coreai_sensitivity_sweep
 
-        weights = dict(np.load(args.weights_npz)) if getattr(args, "weights_npz", None) else None
+        weights: dict[str, Any] | None = None
+        if getattr(args, "weights_npz", None):
+            with np.load(args.weights_npz) as raw_npz:
+                weights = {k: raw_npz[k] for k in raw_npz.files}
         if getattr(args, "sweep", False):
             rows = run_pplx_coreai_sensitivity_sweep(
                 out_dir=args.out_dir,
@@ -1087,7 +1090,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(rows, indent=2))
         else:
-            res = export_pplx_coreai_stage(
+            res = run_pplx_coreai_export(
                 out_dir=args.out_dir,
                 ane_weights=weights,
                 layer_start=int(args.layer_start),

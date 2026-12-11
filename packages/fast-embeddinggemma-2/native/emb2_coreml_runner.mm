@@ -11,6 +11,7 @@
 #include "emb2_coreml_runner.h"
 #include "emb2_neon_transpose.hpp"
 #include "fast_shared_apple.hpp"
+#include "fast_shared_coreml.hpp"
 
 namespace {
 
@@ -120,33 +121,20 @@ int emb2_get_plan_counts_fn(
             }
         }
 
-        __block int ane_ops = 0;
-        __block int gpu_ops = 0;
-        __block int cpu_ops = 0;
-        __block int status = 0;
-        dispatch_semaphore_t psem = dispatch_semaphore_create(0);
-        [MLComputePlan loadContentsOfURL:url configuration:cfg completionHandler:^(MLComputePlan* plan, NSError* err) {
-            if (err != nil || !plan) {
-                record_emb2_error("MLComputePlan", err, "plan load returned nil");
-                status = -2;
-            } else if (plan.modelStructure.program) {
-                MLModelStructureProgramFunction* fn = plan.modelStructure.program.functions[fn_key];
-                if (!fn && plan.modelStructure.program.functions.count > 0) {
-                    fn = plan.modelStructure.program.functions.allValues.firstObject;
-                }
-                for (MLModelStructureProgramOperation* op in fn.block.operations) {
-                    id pref = [plan computeDeviceUsageForMLProgramOperation:op].preferredComputeDevice;
-                    if ([pref isKindOfClass:[MLNeuralEngineComputeDevice class]]) ane_ops++;
-                    else if ([pref isKindOfClass:[MLGPUComputeDevice class]]) gpu_ops++;
-                    else if ([pref isKindOfClass:[MLCPUComputeDevice class]]) cpu_ops++;
-                }
-            }
-            dispatch_semaphore_signal(psem);
-        }];
-        dispatch_semaphore_wait(psem, DISPATCH_TIME_FOREVER);
-        if (out_ane_ops) *out_ane_ops = ane_ops;
-        if (out_gpu_ops) *out_gpu_ops = gpu_ops;
-        if (out_cpu_ops) *out_cpu_ops = cpu_ops;
+        fast_shared::ComputePlanOptions opts{};
+        opts.function_name = fn_key;
+        opts.retry_tag = "fast_emb2_e5plan";
+
+        fast_shared::ComputePlanCounts counts{};
+        std::string plan_err;
+        int status = 0;
+        if (!fast_shared::inspect_compute_plan(url, cfg, counts, plan_err, opts)) {
+            record_emb2_error("MLComputePlan", nil, plan_err.empty() ? "plan load returned nil" : plan_err.c_str());
+            status = -2;
+        }
+        if (out_ane_ops) *out_ane_ops = counts.ane_ops;
+        if (out_gpu_ops) *out_gpu_ops = counts.gpu_ops;
+        if (out_cpu_ops) *out_cpu_ops = counts.cpu_ops;
         return status;
     }
 }
@@ -499,9 +487,9 @@ static inline void copy_oi_out_768(float* dst, MLMultiArray* arr) {
         const auto* sp = static_cast<const float*>(arr.dataPointer);
         fast_shared::l2_normalize_f32(sp, dst, 768);
     } else {
-        const auto* hp = static_cast<const float16_t*>(arr.dataPointer);
+        const auto* hp = static_cast<const uint16_t*>(arr.dataPointer);
         float tmp[768];
-        for (int c = 0; c < 768; ++c) tmp[c] = static_cast<float>(hp[c]);
+        fast_shared::cvt_f16_to_f32(hp, tmp, 768);
         fast_shared::l2_normalize_f32(tmp, dst, 768);
     }
 }

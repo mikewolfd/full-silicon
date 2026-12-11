@@ -49,21 +49,17 @@ def resolve_preset_repo(model_or_preset: str | None) -> str:
     return MODEL_PRESETS.get(key.lower(), key)
 
 
-def resolve_home(home: str | Path | None = None) -> Path:
-    """Resolve `fast-qwen3` home directory (`explicit > FAST_QWEN3_HOME > FAST_ARTIFACTS_ROOT > cache`)."""
-    if home is not None:
-        return Path(home).expanduser().resolve()
-    env_home = os.environ.get("FAST_QWEN3_HOME")
-    if env_home:
-        return Path(env_home).expanduser().resolve()
-    cand = Path(__file__).resolve().parents[2]
-    if (cand / "artifacts").is_dir():
-        return cand
-    env_art = os.environ.get("FAST_ARTIFACTS_ROOT")
-    if env_art:
-        art_root = Path(env_art).expanduser().resolve()
-        return (art_root / "fast-qwen3").resolve()
-    return (Path.home() / ".cache" / "fast-qwen3").resolve()
+def resolve_home(home: str | Path | None = None, *, anchor_file: str | Path | None = None) -> Path:
+    """Resolve `fast-qwen3` home directory via shared worktree-aware completeness discovery."""
+    from fast_shared.paths import resolve_home_dir
+
+    return resolve_home_dir(
+        anchor_file if anchor_file is not None else __file__,
+        env_var="FAST_QWEN3_HOME",
+        cache_name="fast-qwen3",
+        home=home,
+        marker_dirs=("artifacts",),
+    )
 
 
 @dataclass(frozen=True)

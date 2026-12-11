@@ -32,28 +32,21 @@ class DecisionModelPaths:
     kev_4b_dir: Path | None = None
 
 
-def resolve_home(home: str | Path | None = None) -> Path:
-    """Resolve `fast-decision-models` home directory (`explicit > env > checkout w/ artifacts > FAST_ARTIFACTS_ROOT > sibling > cache`)."""
-    if home is not None:
-        return Path(home).expanduser().resolve()
-    env_home = os.environ.get("FAST_DECISION_MODELS_HOME")
-    if env_home:
-        return Path(env_home).expanduser().resolve()
-    cand = Path(__file__).resolve().parents[2]
-    if (cand / "artifacts").is_dir():
-        return cand
-    env_art = os.environ.get("FAST_ARTIFACTS_ROOT")
-    if env_art:
-        art_root = Path(env_art).expanduser().resolve()
-        sub = art_root / "fast-decision-models"
-        if (sub / "artifacts").is_dir() or not (art_root / "artifacts").is_dir():
-            return sub
-        return art_root
-    if cand.parent.name == "packages" and len(cand.parents) >= 3:
-        sib = cand.parent.parent.parent / "fast-decision-models"
-        if (sib / "artifacts").is_dir():
-            return sib.resolve()
-    return (Path.home() / ".cache" / "fast-decision-models").resolve()
+def resolve_home(
+    home: str | Path | None = None,
+    *,
+    anchor_file: str | Path | None = None,
+) -> Path:
+    """Resolve `fast-decision-models` home directory via shared worktree-aware completeness discovery."""
+    from fast_shared.paths import resolve_home_dir
+
+    return resolve_home_dir(
+        anchor_file if anchor_file is not None else __file__,
+        env_var="FAST_DECISION_MODELS_HOME",
+        cache_name="fast-decision-models",
+        home=home,
+        marker_dirs=("artifacts",),
+    )
 
 
 def resolve_artifacts_dir(
@@ -194,10 +187,18 @@ def ensure_laya_dylib(
         if shared_include_dir is not None
         else src_root.parent / "fast-shared" / "src" / "fast_shared" / "include"
     )
+    if shared_include_dir is None and not cand_inc.is_dir():
+        try:
+            import fast_shared
+
+            cand_inc = Path(fast_shared.native_include_dir()).resolve()
+        except Exception:
+            pass
     deps: list[Path] = [src_mm, src_h]
-    shared_apple_h = cand_inc / "fast_shared_apple.hpp"
-    if shared_apple_h.is_file():
-        deps.append(shared_apple_h)
+    for hdr_name in ("fast_shared_apple.hpp", "fast_shared_coreml.hpp"):
+        hdr_p = cand_inc / hdr_name
+        if hdr_p.is_file():
+            deps.append(hdr_p)
 
     if not force_rebuild and _is_dylib_fresh(dylib, deps):
         return dylib

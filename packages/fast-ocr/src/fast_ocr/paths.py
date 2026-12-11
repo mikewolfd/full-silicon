@@ -281,8 +281,27 @@ def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _resolve_staged_dir(env_var: str, local_dirname: str, hub_repo: str | None = None) -> Path | None:
-    """Return a locally staged checkpoint: `$env_var` (must be complete), else a Hub snapshot, else `$HOME/.cache/fast-silicon/<name>`."""
+def resolve_home(home: str | Path | None = None, *, anchor_file: str | Path | None = None) -> Path:
+    """Resolve `fast-ocr` home directory via shared worktree-aware completeness discovery."""
+    from fast_shared.paths import resolve_home_dir
+
+    return resolve_home_dir(
+        anchor_file if anchor_file is not None else __file__,
+        env_var="FAST_OCR_HOME",
+        cache_name="fast-ocr",
+        home=home,
+        marker_dirs=("artifacts",),
+    )
+
+
+def _resolve_staged_dir(
+    env_var: str,
+    local_dirname: str,
+    hub_repo: str | None = None,
+    *,
+    anchor_file: str | Path | None = None,
+) -> Path | None:
+    """Return a locally staged checkpoint: `$env_var` (must be complete), Hub snapshot, `$HOME/.cache/fast-silicon/<name>`, or `resolve_home()`."""
     env_dir = os.environ.get(env_var, "").strip()
     if env_dir:
         cand = Path(env_dir).expanduser()
@@ -296,6 +315,14 @@ def _resolve_staged_dir(env_var: str, local_dirname: str, hub_repo: str | None =
     cache_cand = Path.home() / ".cache" / "fast-silicon" / local_dirname
     if _is_complete_ocr_model_dir(cache_cand):
         return cache_cand.resolve()
+    pkg_home = resolve_home(anchor_file=anchor_file)
+    for staged_cand in (
+        pkg_home / "artifacts" / "models" / local_dirname,
+        pkg_home / "artifacts" / local_dirname,
+        pkg_home / local_dirname,
+    ):
+        if _is_complete_ocr_model_dir(staged_cand):
+            return staged_cand.resolve()
     return None
 
 

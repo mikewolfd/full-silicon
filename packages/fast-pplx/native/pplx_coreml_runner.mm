@@ -28,23 +28,8 @@ void set_last_error(const std::string& msg) {
     tl_last_error = msg;
 }
 
-std::string format_nserror(NSError* err, const char* fallback) {
-    if (err == nil) {
-        return fallback ? std::string(fallback) : std::string("unknown CoreML error");
-    }
-    NSString* desc = [err localizedDescription];
-    NSString* domain = [err domain];
-    std::string out;
-    if (domain != nil) {
-        out += [domain UTF8String];
-        out += "(" + std::to_string(static_cast<long long>([err code])) + "): ";
-    }
-    if (desc != nil) {
-        out += [desc UTF8String];
-    } else if (fallback) {
-        out += fallback;
-    }
-    return out;
+inline std::string format_nserror(NSError* err, const char* fallback) {
+    return fast_shared::format_nserror(err, fallback);
 }
 
 std::string json_escape(const std::string& raw) {
@@ -77,150 +62,16 @@ inline MLComputeUnits map_compute_units(int compute_units) {
     return fast_shared::resolve_compute_units(fast_shared::ComputeMode::kCpuAndNeuralEngine);
 }
 
-struct PlanCounts {
-    int total_ops = 0;
-    int ane_ops = 0;
-    int gpu_ops = 0;
-    int cpu_ops = 0;
-    int other_ops = 0;
-};
-
-bool inspect_stage_plan_counts_once(
-    NSURL* url,
-    MLModelConfiguration* cfg,
-    PlanCounts& out_counts,
-    std::string& err_out) {
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block MLComputePlan* captured = nil;
-    __block NSError* captured_err = nil;
-
-    [MLComputePlan loadContentsOfURL:url
-                       configuration:cfg
-                   completionHandler:^(MLComputePlan* _Nullable plan, NSError* _Nullable error) {
-                     captured = plan;
-                     captured_err = error;
-                     dispatch_semaphore_signal(done);
-                   }];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-
-    if (!captured || captured_err != nil) {
-        err_out = format_nserror(captured_err, "MLComputePlan load failed");
-        return false;
-    }
-
-    PlanCounts counts{};
-    MLModelStructureProgram* prog = captured.modelStructure.program;
-    if (prog != nil) {
-        NSString* fn_key = cfg.functionName != nil ? cfg.functionName : @"main";
-        MLModelStructureProgramFunction* main_fn = prog.functions[fn_key];
-        if (main_fn == nil && prog.functions.count > 0) {
-            main_fn = prog.functions.allValues.firstObject;
-        }
-        if (main_fn != nil) {
-            for (MLModelStructureProgramOperation* op in main_fn.block.operations) {
-                ++counts.total_ops;
-                MLComputePlanDeviceUsage* usage = [captured computeDeviceUsageForMLProgramOperation:op];
-                id<MLComputeDeviceProtocol> dev = usage.preferredComputeDevice;
-                if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
-                    ++counts.ane_ops;
-                } else if ([dev isKindOfClass:[MLGPUComputeDevice class]]) {
-                    ++counts.gpu_ops;
-                } else if ([dev isKindOfClass:[MLCPUComputeDevice class]]) {
-                    ++counts.cpu_ops;
-                } else {
-                    ++counts.other_ops;
-                }
-            }
-        }
-    }
-    out_counts = counts;
-    return true;
-}
-
-bool inspect_stage_plan_counts_via_clone(
-    NSURL* src_url,
-    MLModelConfiguration* cfg,
-    NSString* subdir_name,
-    PlanCounts& out_counts,
-    std::string& err_out) {
-    NSFileManager* fm = [NSFileManager defaultManager];
-    NSString* base_dir = [NSTemporaryDirectory() stringByAppendingPathComponent:subdir_name];
-    NSError* fs_err = nil;
-    if (![fm createDirectoryAtPath:base_dir withIntermediateDirectories:YES attributes:nil error:&fs_err]) {
-        err_out = "temp plan dir creation failed: " + format_nserror(fs_err, "mkdir failed");
-        return false;
-    }
-    NSString* model_name = [src_url lastPathComponent];
-    NSURL* dst_url = [NSURL fileURLWithPath:[base_dir stringByAppendingPathComponent:model_name]];
-    [fm removeItemAtURL:dst_url error:nil];
-    if (![fm copyItemAtURL:src_url toURL:dst_url error:&fs_err]) {
-        err_out = "temp plan copy failed: " + format_nserror(fs_err, "copyItemAtURL failed");
-        return false;
-    }
-    PlanCounts retry_counts{};
-    std::string retry_err;
-    bool ok = inspect_stage_plan_counts_once(dst_url, cfg, retry_counts, retry_err);
-    [fm removeItemAtURL:dst_url error:nil];
-    if (!ok) {
-        err_out = retry_err;
-        return false;
-    }
-    out_counts = retry_counts;
-    return true;
-}
+using PlanCounts = fast_shared::ComputePlanCounts;
 
 bool inspect_stage_plan_counts(
     NSURL* url,
     MLModelConfiguration* cfg,
     PlanCounts& out_counts,
     std::string& err_out) {
-    PlanCounts counts{};
-    std::string first_err;
-    bool ok = inspect_stage_plan_counts_once(url, cfg, counts, first_err);
-    auto is_degenerate = [](const PlanCounts& c) -> bool {
-        return c.total_ops > 0 && c.ane_ops == 0 && c.gpu_ops == 0 && c.cpu_ops == 0;
-    };
-    if (ok && !is_degenerate(counts)) {
-        out_counts = counts;
-        return true;
-    }
-
-    // macOS E5RT can retain partially evicted e5bundlecache entries (missing weights.bin
-    // or empty analytics device usages). Retry against a clean APFS CoW clone URL if the
-    // source .mlmodelc exists on disk.
-    NSFileManager* fm = [NSFileManager defaultManager];
-    BOOL is_dir = NO;
-    if (![fm fileExistsAtPath:[url path] isDirectory:&is_dir] || !is_dir) {
-        if (ok) {
-            out_counts = counts;
-            return true;
-        }
-        err_out = first_err;
-        return false;
-    }
-
-    PlanCounts retry_counts{};
-    std::string retry_err;
-    if (inspect_stage_plan_counts_via_clone(url, cfg, @"fast_pplx_e5plan_retry", retry_counts, retry_err) &&
-        !is_degenerate(retry_counts)) {
-        out_counts = retry_counts;
-        return true;
-    }
-
-    NSString* unique_dir = [NSString stringWithFormat:@"fast_pplx_e5plan_%@", [[NSUUID UUID] UUIDString]];
-    if (inspect_stage_plan_counts_via_clone(url, cfg, unique_dir, retry_counts, retry_err)) {
-        [fm removeItemAtPath:[NSTemporaryDirectory() stringByAppendingPathComponent:unique_dir] error:nil];
-        out_counts = retry_counts;
-        return true;
-    }
-    [fm removeItemAtPath:[NSTemporaryDirectory() stringByAppendingPathComponent:unique_dir] error:nil];
-
-    if (ok) {
-        out_counts = counts;
-        return true;
-    }
-    err_out = first_err.empty() ? retry_err : first_err;
-    return false;
+    fast_shared::ComputePlanOptions opts{};
+    opts.retry_tag = "fast_pplx_e5plan";
+    return fast_shared::inspect_compute_plan(url, cfg, out_counts, err_out, opts);
 }
 
 struct PplxSlot {
