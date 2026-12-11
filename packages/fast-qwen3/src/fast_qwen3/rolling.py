@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 from fast_shared.grammar import GrammarHelper, detect_catastrophic_token_loop
+from fast_shared.hw_check import should_force_fused_d256_sdpa
 from fast_shared.kv_quant import _bf16_sdpa_with_lse, get_hadamard_bank, kv_dequant_eval_disabled
 from fast_shared._kv_decode_metal import merge_attention_lse_log2
 
@@ -615,10 +616,21 @@ class RollingKVCache:
         mask: str | mx.array | None,
         use_apple10_force_fused: bool,
     ) -> mx.array:
-        if use_apple10_force_fused and int(q.shape[-1]) == 256:
-            return mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=scale, mask=mask, force_fused=True
-            )
+        if use_apple10_force_fused:
+            dev = mx.default_device()
+            h_q = int(q.shape[1])
+            h_kv = max(1, int(k.shape[1]))
+            if should_force_fused_d256_sdpa(
+                int(q.shape[2]),
+                max(1, h_q // h_kv),
+                int(q.shape[-1]),
+                device_gen=True,
+                dtype=q.dtype,
+                is_gpu=(getattr(dev, "type", dev) == mx.DeviceType.gpu),
+            ):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, force_fused=True
+                )
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
     def attend_slot_single(

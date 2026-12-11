@@ -760,6 +760,84 @@ def detect_apple10_d256_force_fused(
     return True
 
 
+_VALID_FORCE_FUSED_DTYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "bf16",
+        "bfloat16",
+        "mlx.core.bfloat16",
+        "fp16",
+        "float16",
+        "mlx.core.float16",
+    }
+)
+
+
+def _is_apple10_device_gen(device_gen: str | int | bool | None) -> bool:
+    """Return True iff `device_gen` identifies Apple10+ (M5+ / NAX) silicon."""
+    if isinstance(device_gen, bool):
+        return device_gen
+    if device_gen is None:
+        return detect_apple10_d256_force_fused()
+    if isinstance(device_gen, int):
+        return device_gen >= 10
+    if isinstance(device_gen, str):
+        s = device_gen.strip().lower()
+        if not s:
+            return False
+        m_apple = re.search(r"apple(?:_?gpu)?_?(\d+)", s)
+        if m_apple is not None:
+            return int(m_apple.group(1)) >= 10
+        m_g = re.search(r"(?:^|_)g(\d+)(?:[a-z]?)(?:$|[^a-z0-9])", s)
+        if m_g is not None:
+            return int(m_g.group(1)) >= 17
+        m_chip = re.search(r"(?:^|[^a-z0-9])m(\d+)(?:$|[^a-z0-9])", s)
+        if m_chip is not None:
+            return int(m_chip.group(1)) >= 5
+        return False
+    return False
+
+
+def should_force_fused_d256_sdpa(
+    q_len: int,
+    gqa: int,
+    head_dim: int,
+    device_gen: str | int | bool | None = None,
+    *,
+    dtype: Any = None,
+    is_gpu: bool | None = None,
+) -> bool:
+    """Unified two-regime Apple10 (M5+) `D=256` SDPA `force_fused=True` predicate (`fs-jkxx`).
+
+    Returns ``True`` strictly when:
+    - ``head_dim == 256`` (strictly excludes ``D=512``, ``D=128``, etc.)
+    - ``q_len > 0`` and ``gqa > 0``
+    - ``(q_len * gqa <= 32) or (q_len >= 128)`` (unlocks Apple10 NAX FlashAttention for
+      ``L_q >= 128`` while guarding the ``q_len * gqa > 32 and q_len < 128`` MLX
+      vector-SDPA crash/slowdown band)
+    - ``dtype`` (when provided) is BF16 or FP16 (excludes FP32)
+    - ``is_gpu`` (when provided) is ``True`` (excludes CPU execution)
+    - ``device_gen`` identifies Apple10+ / M5+ (strictly false on Apple9 / M4 and unknown
+      hosts; ``None`` delegates to ``detect_apple10_d256_force_fused()``).
+    """
+    if isinstance(head_dim, bool) or int(head_dim) != 256:
+        return False
+    if isinstance(q_len, bool) or isinstance(gqa, bool):
+        return False
+    q_l = int(q_len)
+    g = int(gqa)
+    if q_l <= 0 or g <= 0:
+        return False
+    if not ((q_l * g <= 32) or (q_l >= 128)):
+        return False
+    if is_gpu is False:
+        return False
+    if dtype is not None:
+        dt_str = str(dtype).strip().lower()
+        if dt_str not in _VALID_FORCE_FUSED_DTYPE_NAMES:
+            return False
+    return _is_apple10_device_gen(device_gen)
+
+
 def supports_metal4_fp16(hw: dict[str, Any] | None = None) -> bool:
     """Return True if host supports Metal 4 MPP FP16 tensor operations (macOS >= 26.0, Apple9/Apple10)."""
     info = hw if hw is not None else probe_host_hardware()
@@ -1225,6 +1303,7 @@ __all__ = [
     "preflight_silicon_env",
     "probe_core_ai_support",
     "probe_host_hardware",
+    "should_force_fused_d256_sdpa",
     "summarize_accelerator_placement",
     "supports_apple10_nax",
     "supports_metal4_bf16",

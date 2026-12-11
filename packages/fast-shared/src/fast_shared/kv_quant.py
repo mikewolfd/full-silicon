@@ -26,7 +26,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .hw_check import host_phys_memory_bytes, supports_apple10_nax
+from .hw_check import host_phys_memory_bytes, should_force_fused_d256_sdpa, supports_apple10_nax
 from .runtime_lessons import (
     MASK_NEG_VAL_FP16,
     get_active_mlx_cache_limit_mb,
@@ -189,7 +189,18 @@ def _sdpa_prefill_maybe_qtiled(
     causal tiles cuts peak SDPA RAM `5.2x-5.4x` while preserving exact `0.0` ULP causal parity.
     """
     if force_fused_d256:
-        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, force_fused=True)
+        _, h_q_ff, s_len_ff, d_ff = map(int, q.shape)
+        h_kv_ff = max(1, int(k.shape[1]))
+        dev_ff = mx.default_device()
+        if should_force_fused_d256_sdpa(
+            s_len_ff,
+            max(1, h_q_ff // h_kv_ff),
+            d_ff,
+            device_gen=True,
+            dtype=q.dtype,
+            is_gpu=(getattr(dev_ff, "type", dev_ff) == mx.DeviceType.gpu),
+        ):
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, force_fused=True)
     if _is_apple10_gpu_active():
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
     b, h_q, s_len, d = map(int, q.shape)
@@ -2446,13 +2457,22 @@ class QuantizedKVCache:
                     k_all = k_all.astype(q.dtype)
                 if v_all.dtype != q.dtype:
                     v_all = v_all.astype(q.dtype)
+                dev_d = mx.default_device()
+                gqa_d = max(1, int(q.shape[1]) // max(1, h_kv))
                 return _sdpa_prefill_maybe_qtiled(
                     q,
                     k_all,
                     v_all,
                     scale=scale,
                     mask=eff_mask_d,
-                    force_fused_d256=(use_apple10_force_fused and d == 256),
+                    force_fused_d256=should_force_fused_d256_sdpa(
+                        s_len,
+                        gqa_d,
+                        d,
+                        device_gen=bool(use_apple10_force_fused),
+                        dtype=q.dtype,
+                        is_gpu=(getattr(dev_d, "type", dev_d) == mx.DeviceType.gpu),
+                    ),
                 )
         use_ragged_vlen = valid_lengths is not None and (
             self.row_ends is not None or not isinstance(mask, mx.array)
@@ -2671,7 +2691,16 @@ class QuantizedKVCache:
             (b * needed >= self.dequant_eval_token_threshold)
             or (dequant_nbytes >= self.dequant_eval_bytes_threshold)
         )
-        force_fused_d256 = use_apple10_force_fused and d == 256
+        dev_p = mx.default_device()
+        gqa_p = max(1, int(q.shape[1]) // max(1, h_kv))
+        force_fused_d256 = should_force_fused_d256_sdpa(
+            s_len,
+            gqa_p,
+            d,
+            device_gen=bool(use_apple10_force_fused),
+            dtype=q.dtype,
+            is_gpu=(getattr(dev_p, "type", dev_p) == mx.DeviceType.gpu),
+        )
 
         eff_chunk_bytes = self.dequant_batch_chunk_bytes
         active_cache_mb = get_active_mlx_cache_limit_mb()

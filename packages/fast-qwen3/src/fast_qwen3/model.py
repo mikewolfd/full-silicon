@@ -23,6 +23,7 @@ import numpy as np
 from fast_shared.chunked_head import project_candidate_head_rows
 from fast_shared.cold_head import ColdLMHead, _TILE_ROWS as _COLD_LM_HEAD_TILE_ROWS
 from fast_shared.exact_linear_kernels import multi_row_gemv_exact_bf16, multi_row_qmv_exact_bf16
+from fast_shared.hw_check import should_force_fused_d256_sdpa
 from fast_shared.kv_quant import (
     KVMode,
     QuantizedKVCache,
@@ -323,16 +324,21 @@ def should_use_apple10_force_fused_sdpa(
     q: mx.array,
     k: mx.array,
 ) -> bool:
-    """Gate Apple10 D=256 `force_fused=True` SDPA strictly to GPU calls with `q_len * gqa <= 32`."""
-    if not use_apple10_force_fused or int(q.shape[-1]) != 256:
+    """Gate Apple10 D=256 `force_fused=True` SDPA via the unified two-regime predicate (`fs-jkxx`)."""
+    if not use_apple10_force_fused:
         return False
     dev = mx.default_device()
-    if getattr(dev, "type", dev) != mx.DeviceType.gpu:
-        return False
     h_q = int(q.shape[1])
     h_kv = max(1, int(k.shape[1]))
     gqa = max(1, h_q // h_kv)
-    return (int(q.shape[2]) * gqa) <= 32
+    return should_force_fused_d256_sdpa(
+        int(q.shape[2]),
+        gqa,
+        int(q.shape[-1]),
+        device_gen=True,
+        dtype=q.dtype,
+        is_gpu=(getattr(dev, "type", dev) == mx.DeviceType.gpu),
+    )
 
 
 def _exact_verify_linear(mod: Any, x: mx.array) -> mx.array:
@@ -1436,7 +1442,7 @@ class GrowingKVCache:
                 and (not kv_dequant_eval_disabled())
                 and (b * needed_tot >= 8192 or mat_nbytes > 32 * 1024 * 1024)
             )
-            force_fused_d256 = use_apple10_force_fused and d == 256
+            force_fused_d256 = should_use_apple10_force_fused_sdpa(use_apple10_force_fused, q, k_loc)
             if should_chunk:
                 row_bytes = max(1, 2 * h_kv * needed_tot * d * elem_bytes)
                 b_chunk = max(1, (32 * 1024 * 1024) // row_bytes)
@@ -2635,16 +2641,7 @@ class FullAttentionLayer(nn.Module):
                 # Stateless single-pass inference (`fs-qybv`): bypass O(S^2) safe_training_sdpa
                 # with Apple10 D=256 force_fused parity strictly on GPU BF16/FP16 two-regime calls.
                 eff_mask: str | mx.array | None = None if (attn_mask == "causal" and s_len <= 1) else attn_mask
-                dev = mx.default_device()
-                gqa = max(1, self.num_q_heads // max(1, self.num_kv_heads))
-                use_ff = (
-                    self._use_apple10_force_fused
-                    and int(self.head_dim) == 256
-                    and getattr(dev, "type", dev) == mx.DeviceType.gpu
-                    and s_len >= 1
-                    and q.dtype in (mx.bfloat16, mx.float16)
-                    and ((s_len * gqa) <= 32 or s_len >= 128)
-                )
+                use_ff = should_use_apple10_force_fused_sdpa(self._use_apple10_force_fused, q, k)
                 if use_ff:
                     attn_out = mx.fast.scaled_dot_product_attention(
                         q, k, v, scale=self.scale, mask=eff_mask, force_fused=True

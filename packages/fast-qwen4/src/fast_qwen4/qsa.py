@@ -12,7 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from fast_shared._kv_decode_metal import merge_attention_lse_log2
-from fast_shared.hw_check import detect_apple10_d256_force_fused
+from fast_shared.hw_check import detect_apple10_d256_force_fused, should_force_fused_d256_sdpa
 from fast_shared.kv_quant import (
     _bf16_sdpa_with_lse,
     _scores_softmax_and_lse,
@@ -2212,14 +2212,21 @@ class Qwen4SparseAttention(nn.Module):
             return out
         if return_lse:
             return _bf16_sdpa_with_lse(q, k, v, scale=self.scale, mask=mask)
-        if (
-            self._force_fused
-            and mx.default_device() == mx.gpu
-            and int(q.shape[2]) * (int(q.shape[1]) // int(k.shape[1])) <= 32
-        ):
-            return mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=self.scale, mask=mask, force_fused=True
-            )
+        if self._force_fused:
+            dev = mx.default_device()
+            h_q = int(q.shape[1])
+            h_kv = max(1, int(k.shape[1]))
+            if should_force_fused_d256_sdpa(
+                int(q.shape[2]),
+                max(1, h_q // h_kv),
+                int(q.shape[-1]),
+                device_gen=True,
+                dtype=q.dtype,
+                is_gpu=(getattr(dev, "type", dev) == mx.DeviceType.gpu),
+            ):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=self.scale, mask=mask, force_fused=True
+                )
         return mx.fast.scaled_dot_product_attention(
             q, k, v, scale=self.scale, mask=mask
         )
