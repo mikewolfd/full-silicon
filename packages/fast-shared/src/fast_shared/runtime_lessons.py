@@ -3693,6 +3693,49 @@ def advise_nocache_paths(paths: Iterable[str | Path], *, enabled: bool = True) -
     return advised
 
 
+def resolve_prefill_chunk_size(
+    *,
+    total_tokens: int = 0,
+    is_apple10: bool = False,
+    is_low_ram: bool = False,
+    is_moe: bool = False,
+    hidden_size: int = 2560,
+    uma_headroom_bytes: int | None = None,
+    env_var: str | None = None,
+    low_ram_chunk: int = 1024,
+    high_ram_chunk: int = 2048,
+    tight_uma_bytes: int = 6 << 30,
+) -> int:
+    """Select adaptive `B=1` prefill chunk width (`1024` Apple9/low-RAM/MoE/tight-UMA, `2048` high-RAM Apple10 dense).
+
+    Matches `fast-qwen3/engine.py` empirically validated chunking: `1024` on Apple9, low-RAM hosts,
+    MoE models (including SWA-128 mask cap `<= 4.5 MiB`), large hidden sizes (`>= 4096`), or tight
+    UMA headroom (`< tight_uma_bytes`); `2048` on high-RAM Apple10 dense models. Pure Python only.
+    """
+    if env_var is not None and str(env_var).strip():
+        env_raw = os.environ.get(str(env_var).strip(), "").strip()
+        if env_raw:
+            try:
+                env_val = int(env_raw)
+                if env_val > 0:
+                    return env_val
+            except ValueError:
+                pass
+    _ = total_tokens
+    low_c = max(1, int(low_ram_chunk))
+    high_c = max(1, int(high_ram_chunk))
+    if (
+        (not bool(is_apple10))
+        or bool(is_low_ram)
+        or bool(is_moe)
+        or int(hidden_size) >= 4096
+    ):
+        return low_c
+    if uma_headroom_bytes is not None and int(uma_headroom_bytes) < int(tight_uma_bytes):
+        return low_c
+    return high_c
+
+
 __all__ = [
     "APPLE10_FUSED_SWA_SDPA_SEQ_LENS",
     "DEFAULT_MLX_CACHE_LIMIT_MB",

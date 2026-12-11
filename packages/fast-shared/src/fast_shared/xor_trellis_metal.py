@@ -52,6 +52,8 @@ XORT_VALID_LUT_MODES: tuple[str, ...] = ("auto", "dev_h2", "tg_h2")
 
 DEFAULT_XORT_L: int = 14
 DEFAULT_XORT_PREFILL_DEQUANT_MIN_M: int = 16
+DEFAULT_XORT_MAX_DEQUANT_BYTES: int = 512 * 1024 * 1024  # 512 MiB transient full-E dequant cap
+DEFAULT_XORT_L16_MAX_WORKERS: int = 128  # A1 persistent L2-resident worker pool cap
 DEFAULT_XORT_ALPHA_GRID_1A: tuple[float, ...] = (0.80,)
 DEFAULT_XORT_ALPHA_GRID_2A: tuple[float, ...] = (0.72, 0.90)
 
@@ -692,10 +694,13 @@ _PARAMS_U32_CACHE: dict[tuple[int, ...], Any] = {}
 _LHS_REPEAT_CACHE: dict[tuple[int, int], Any] = {}
 _DUMMY_U32_CACHE: Any | None = None
 _DS_MX_CACHE: dict[tuple[int, bool], Any] = {}
+_PAL16_MX_CACHE: dict[bool, Any] = {}
 
 _QMV_KERNELS: dict[tuple[Any, ...], Any] = {}
 _DEQUANT_KERNELS: dict[tuple[Any, ...], Any] = {}
+_DEQUANT_ACTIVE_KERNELS: dict[tuple[Any, ...], Any] = {}
 _VITERBI_KERNELS: dict[int, Any] = {}
+_SELECT_PACK_KERNEL: Any | None = None
 
 
 def _get_decode_header() -> str:
@@ -897,6 +902,17 @@ def _get_decoded_states_mx(mx: Any, L: int, *, normalized: bool = False) -> Any:
         arr = mx.array(ds_np, dtype=mx.float32)  # guard: allow-fp32
         mx.eval(arr)  # guard: allow-eval
         _DS_MX_CACHE[key] = arr
+    return arr
+
+
+def _get_pal16_mx(mx: Any, *, normalized: bool = False) -> Any:
+    key = bool(normalized)
+    arr = _PAL16_MX_CACHE.get(key)
+    if arr is None:
+        pal = PAL16_FP4_NORM if key else PAL16_FP4
+        arr = mx.array(pal, dtype=mx.float32)  # guard: allow-fp32
+        mx.eval(arr)  # guard: allow-eval
+        _PAL16_MX_CACHE[key] = arr
     return arr
 
 
@@ -1184,6 +1200,171 @@ def _get_dequant_kernel(
     return kern
 
 
+def _get_dequant_active_kernel(
+    mx: Any,
+    *,
+    L: int,
+    k_aligned: bool,
+    dtype_tag: str,
+) -> Any:
+    """Promoted fs-qgwm A3 active-expert MoE dequant kernel (0 B spill, const_device=False)."""
+    key = (L, k_aligned, dtype_tag)
+    kern = _DEQUANT_ACTIVE_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    wfn = f"xort_u64_l{L}"
+    bmask_hex = {16: "0x3FFFu", 14: "0xFFFu", 12: "0x3FFu"}[L]
+
+    comps = ("x", "y", "z", "w")
+    store_blocks: list[str] = []
+    for ci, cc in enumerate(comps):
+        off = ci * 4
+        if k_aligned:
+            store_blocks.append(
+                f"""    {{
+        half2 a = pal_tg[ie.{cc}];
+        half2 b = pal_tg[io.{cc}];
+        out_row[col + {off + 0}u] = static_cast<T>(float(a.x) * sc);
+        out_row[col + {off + 1}u] = static_cast<T>(float(a.y) * sc);
+        out_row[col + {off + 2}u] = static_cast<T>(float(b.x) * sc);
+        out_row[col + {off + 3}u] = static_cast<T>(float(b.y) * sc);
+    }}"""
+            )
+        else:
+            store_blocks.append(
+                f"""    {{
+        half2 a = pal_tg[ie.{cc}];
+        half2 b = pal_tg[io.{cc}];
+        if (col + {off + 0}u < K) out_row[col + {off + 0}u] = static_cast<T>(float(a.x) * sc);
+        if (col + {off + 1}u < K) out_row[col + {off + 1}u] = static_cast<T>(float(a.y) * sc);
+        if (col + {off + 2}u < K) out_row[col + {off + 2}u] = static_cast<T>(float(b.x) * sc);
+        if (col + {off + 3}u < K) out_row[col + {off + 3}u] = static_cast<T>(float(b.y) * sc);
+    }}"""
+            )
+
+    src = f"""
+    uint E_act = params[0];
+    uint N = params[1];
+    uint K = params[2];
+    uint n_g128 = params[3];
+
+    uint tid = thread_position_in_threadgroup.x;
+    threadgroup half2 pal_tg[256];
+    pal_tg[tid] = PAL256_H2[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint word_global = thread_position_in_grid.x;
+    uint total_rows = E_act * N;
+    uint total_words = total_rows * n_g128 * 8u;
+    if (word_global >= total_words) return;
+
+    uint wi = word_global & 7u;
+    uint grp_local = word_global >> 3;
+    uint row_local = grp_local / n_g128;
+    uint g = grp_local - row_local * n_g128;
+    uint e_local = row_local / N;
+    uint n_idx = row_local - e_local * N;
+    uint exp_id = active_experts[e_local];
+
+    size_t src_grp = ((size_t)exp_id * (size_t)N + (size_t)n_idx) * (size_t)n_g128 + (size_t)g;
+    size_t p_base = src_grp * 8u;
+    uint m_word = meta[src_grp];
+    uint w_lo = packed[p_base + wi];
+    uint w_hi = (wi < 7u) ? packed[p_base + wi + 1u] : (m_word & {bmask_hex});
+    float sc = float(as_type<half>(ushort(m_word >> 16)));
+
+    uint P, Bp;
+    {wfn}(w_lo, w_hi, P, Bp);
+    uchar4 ie = as_type<uchar4>((P & 0x0F0F0F0Fu) | ((Bp & 0x0F0F0F0Fu) << 4u));
+    uchar4 io = as_type<uchar4>(((P >> 4u) & 0x0F0F0F0Fu) | (Bp & 0xF0F0F0F0u));
+
+    uint col = g * 128u + wi * 16u;
+    device T* out_row = out + (size_t)row_local * K;
+{chr(10).join(store_blocks)}
+"""
+    kern = mx.fast.metal_kernel(
+        name=f"xort_g128_dequant_active_l{L}_al{int(k_aligned)}_{dtype_tag}",
+        input_names=["packed", "meta", "active_experts", "params"],
+        output_names=["out"],
+        source=src,
+        header=_get_decode_header(),
+        ensure_row_contiguous=True,
+    )
+    _DEQUANT_ACTIVE_KERNELS[key] = kern
+    return kern
+
+
+def dequantize_xor_trellis_active_experts_metal(
+    packed: Any,
+    meta: Any,
+    active_experts: Any,
+    *,
+    K: int,
+    L: int = DEFAULT_XORT_L,
+    dtype: Any | None = None,
+) -> Any:
+    """Materialize only the requested ``active_experts`` slice ``(E_act, N, K)`` from 3D MoE ``xort_g128`` weights.
+
+    Avoids full-``E`` transient BF16 dequantization on sparse ``E=128..256`` MoE layers (``2.3x–32x``
+    lower transient RAM and ``2.0x–20.3x`` faster dequant than full-``E``), bit-exact with
+    ``dequantize_xor_trellis_metal(packed, meta, ...)[active_experts]``.
+    """
+    mx = _import_mlx()
+    e_dim, n_dim, n_g128, is_2d = validate_xort_g128_tensors(packed, meta, K=K, L=L)
+    k_dim = int(K)
+    depth = _validate_depth(L)
+    out_dtype = _resolve_mlx_dtype(mx, dtype, default_bf16=True)
+
+    act_mx = active_experts if isinstance(active_experts, mx.array) else mx.array(active_experts)
+    if act_mx.ndim != 1:
+        raise ValueError(f"active_experts must be 1D (E_act,), got shape {act_mx.shape}")
+    e_act = int(act_mx.shape[0])
+    if e_act == 0 or n_dim == 0:
+        return mx.zeros((e_act, n_dim, k_dim), dtype=out_dtype)
+
+    if not _metal_active(mx):
+        act_np = np.asarray(act_mx, dtype=np.int64)
+        if int(np.min(act_np)) < 0 or int(np.max(act_np)) >= e_dim:
+            raise IndexError(
+                f"active_experts indices out of bounds for E={e_dim}: [{int(np.min(act_np))}, {int(np.max(act_np))}]"
+            )
+        p_np = np.asarray(packed, dtype=np.uint32)
+        m_np = np.asarray(meta, dtype=np.uint32)
+        if is_2d:
+            p_np = p_np[None, :, :]
+            m_np = m_np[None, :, :]
+        w_f32 = dequantize_xor_trellis_np(p_np[act_np], m_np[act_np], K=k_dim, L=depth)
+        return mx.array(w_f32, dtype=out_dtype)
+
+    p_mx = packed if isinstance(packed, mx.array) else mx.array(packed, dtype=mx.uint32)
+    m_mx = meta if isinstance(meta, mx.array) else mx.array(meta, dtype=mx.uint32)
+    if is_2d:
+        p_mx = p_mx[None, :, :]
+        m_mx = m_mx[None, :, :]
+    p_flat = mx.contiguous(p_mx.reshape(e_dim * n_dim * n_g128 * XORT_G128_PACKED_WORDS))
+    m_flat = mx.contiguous(m_mx.reshape(e_dim * n_dim * n_g128))
+    act_u32 = mx.contiguous(act_mx.astype(mx.uint32))
+    params = _get_u32_params(mx, e_act, n_dim, k_dim, n_g128)
+    kern = _get_dequant_active_kernel(
+        mx,
+        L=depth,
+        k_aligned=(k_dim % XORT_GROUP_SIZE == 0),
+        dtype_tag=_dtype_tag(mx, out_dtype),
+    )
+    total_words = e_act * n_dim * n_g128 * XORT_G128_PACKED_WORDS
+    grid_x = ((total_words + 255) // 256) * 256
+    (out_2d,) = kern(
+        inputs=[p_flat, m_flat, act_u32, params],
+        template=[("T", out_dtype)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(e_act * n_dim, k_dim)],
+        output_dtypes=[out_dtype],
+    )
+    return out_2d.reshape(e_act, n_dim, k_dim)
+
+
 def dequantize_xor_trellis_metal(
     packed: Any,
     meta: Any,
@@ -1191,13 +1372,25 @@ def dequantize_xor_trellis_metal(
     K: int,
     L: int = DEFAULT_XORT_L,
     dtype: Any | None = None,
+    active_experts: Any | None = None,
 ) -> Any:
     """Materialize ``xort_g128`` weights to BF16/FP16/FP32 via the ``u64`` funnel-shift decoder.
 
     Defaults to ``mx.bfloat16`` for decoupled ``M >= 16`` prefill GEMM (``x @ W.T`` /
     ``mx.gather_mm``). Preserves 2D ``(N, K)`` vs 3D ``(E, N, K)`` layout and falls back
     cleanly to the bit-exact NumPy oracle when Metal is disabled or running on CPU.
+    When ``active_experts`` is provided, routes directly to
+    :func:`dequantize_xor_trellis_active_experts_metal`.
     """
+    if active_experts is not None:
+        return dequantize_xor_trellis_active_experts_metal(
+            packed,
+            meta,
+            active_experts,
+            K=K,
+            L=L,
+            dtype=dtype,
+        )
     mx = _import_mlx()
     e_dim, n_dim, n_g128, is_2d = validate_xort_g128_tensors(packed, meta, K=K, L=L)
     k_dim = int(K)
@@ -1365,6 +1558,7 @@ def gather_qmm_xor_trellis(
     lut_mode: str = "auto",
     prefill_dequant_min_m: int = DEFAULT_XORT_PREFILL_DEQUANT_MIN_M,
     dequant_dtype: Any | None = None,
+    max_dequant_bytes: int = DEFAULT_XORT_MAX_DEQUANT_BYTES,
 ) -> Any:
     """Gathered quantized matmul ``x[lhs] @ W_xort[rhs]^T`` for ``xort_g128`` weights.
 
@@ -1440,9 +1634,24 @@ def gather_qmm_xor_trellis(
     m_3d = m_mx[None, :, :] if is_2d else m_mx
 
     # Gate full-E BF16 dequantization on dense (e_dim == 1) or high expert reuse (avg_tok_per_exp >= 8.0)
-    # to prevent 4.29 GiB/layer transient OOM on sparse E=128..256 MoE decode waves (fs-9srx).
+    # AND explicit transient byte cap (max_dequant_bytes, default 512 MiB) to prevent multi-GiB/layer
+    # transient OOM on E=128..256 MoE layers (fs-9srx / fs-qgwm).
+    max_bytes = (
+        max_dequant_bytes
+        if (type(max_dequant_bytes) is int and max_dequant_bytes >= 0)
+        else _validate_nonneg_int(max_dequant_bytes, "max_dequant_bytes")
+    )
+    eff_deq_dt_cap = (
+        x_2d.dtype
+        if dequant_dtype is None
+        else _resolve_mlx_dtype(mx, dequant_dtype, default_bf16=True)
+    )
+    deq_elem_bytes = 4 if eff_deq_dt_cap == mx.float32 else 2
+    full_dequant_bytes = e_dim * n_dim * k_dim * deq_elem_bytes
     avg_tok_per_exp = float(m_tasks) / float(max(1, e_dim))
-    allow_full_e_dequant = (e_dim == 1) or (avg_tok_per_exp >= 8.0)
+    allow_full_e_dequant = ((e_dim == 1) or (avg_tok_per_exp >= 8.0)) and (
+        full_dequant_bytes <= max_bytes
+    )
 
     if not _metal_active(mx):
         if m_tokens >= min_m and dequant_dtype is not None and allow_full_e_dequant:
@@ -1666,6 +1875,351 @@ _OMEGA_NORM_PROLOGUE = r"""
         }
     }
 """
+
+
+_VITERBI_L16_HEADER = r"""
+#include <metal_stdlib>
+using namespace metal;
+
+template <typename PalPtr>
+inline float xort_decode_l16_scalar_any(uint s, PalPtr pal) {
+    uint slot = s & 3u;
+    uint hist = s >> 2;
+    uint p0 = popcount(hist & 0x1089u) & 1u;
+    uint p1 = popcount(hist & 0x2112u) & 1u;
+    uint q0 = popcount(hist & 0x0A24u) & 1u;
+    uint q1 = popcount(hist & 0x2441u) & 1u;
+    uint p  = p0 | (p1 << 1);
+    uint bp = slot ^ (q0 | (q1 << 1));
+    return pal[(p << 2) | bp];
+}
+"""
+
+
+def _build_viterbi_l16_s1p_src() -> str:
+    """Promoted fs-qgwm A1 Zero-Double-Pass Exact L=16 Viterbi (T=256 persistent, 0 B spill).
+
+    Eliminates the 2nd DRAM pass & device barrier per step (prev_step_min folded on read),
+    precomputes step-local 256 B ``err_tbl[2][16]`` from 64 B ``pal_sh[16]`` with compile-time
+    zero-popcount XOR constants, and runs a persistent L2-resident worker pool.
+    """
+    tg_threads = 256
+    n_g = 4096 // tg_threads  # 16
+    n_sg = tg_threads // 32  # 8
+
+    p_g_mask = 0
+    qm_g_mask = 0
+    for g in range(n_g):
+        hi = g * tg_threads
+        p0 = bin(hi & 0x0089).count("1") & 1
+        p1 = bin(hi & 0x0112).count("1") & 1
+        q0 = bin(hi & 0x0A24).count("1") & 1
+        q1 = bin(hi & 0x0441).count("1") & 1
+        p_g_mask |= (p0 | (p1 << 1)) << (2 * g)
+        qm_g_mask |= (q0 | (q1 << 1)) << (2 * g)
+
+    return f"""
+    uint n_blocks = params[0];
+    uint omega_per_blk = params[1];
+    uint normalize_omega = params[2];
+    float d_min = as_type<float>(params[3]);
+    float d_max = as_type<float>(params[4]);
+
+    uint tid = thread_position_in_threadgroup.x; // 0..255
+    uint simd_id = tid >> 5;
+    uint lane = thread_index_in_simdgroup;
+
+    // Precompute tid's fixed parity bits ONCE for the entire kernel (zero popcounts in inner loop).
+    uint p_tid  = (popcount(tid & 0x0089u) & 1u) | ((popcount(tid & 0x0112u) & 1u) << 1);
+    uint qm_tid = (popcount(tid & 0x0A24u) & 1u) | ((popcount(tid & 0x0441u) & 1u) << 1);
+
+    threadgroup float  w_sh[128];
+    threadgroup float  om_sh[128];
+    threadgroup float  pal_sh[16];
+    threadgroup float4 err_tbl[2][16];
+    threadgroup float  red_c[2][{n_sg}];
+    threadgroup float  red_b[4];
+    threadgroup uint   red_s[{n_sg}];
+
+    if (tid < 16u) pal_sh[tid] = pal16_in[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 my_pal4 = float4(0.0f);
+    if (tid < 16u) {{
+        uint rp = (tid >> 2) << 2;
+        uint rq = tid & 3u;
+        my_pal4 = float4(pal_sh[rp | (0u ^ rq)], pal_sh[rp | (1u ^ rq)], pal_sh[rp | (2u ^ rq)], pal_sh[rp | (3u ^ rq)]);
+    }}
+
+    uint worker = threadgroup_position_in_grid.x;
+    uint n_workers = threadgroups_per_grid.x;
+    device half*  a0     = a_work + (size_t)worker * (2u * 16384u);
+    device half*  a1     = a0 + 16384u;
+    device uchar* bp_blk = bp_out + (size_t)worker * (128u * 4096u);
+    for (uint blk = worker; blk < n_blocks; blk += n_workers) {{
+        if (tid < 128u) {{
+            w_sh[tid]  = w_in[(size_t)blk * 128u + tid];
+            om_sh[tid] = omega_per_blk ? omega_in[(size_t)blk * 128u + tid] : omega_in[tid];
+        }}
+        for (uint q = tid; q < 4096u; q += {tg_threads}u) {{
+            *(device half4*)(a0 + (q << 2)) = half4(0.0h);
+        }}
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        {{
+            float my_om = (tid < 128u) ? max(om_sh[tid], 0.0f) : 0.0f;
+            float my_w  = (tid < 128u) ? w_sh[tid] : 0.0f;
+            float span  = max(d_max - d_min, 1e-6f);
+            float mid   = 0.5f * (d_min + d_max);
+            float my_sb = my_om * span * (2.0f * fabs(my_w - mid) + 0.5f * span);
+            float sg_om = simd_sum(my_om);
+            float sg_sb = simd_sum(my_sb);
+            if (lane == 0u && simd_id < 4u) {{
+                red_c[0][simd_id] = sg_om;
+                red_b[simd_id]    = sg_sb;
+            }}
+            if (tid < 16u) {{
+                float wt127 = w_sh[127];
+                float wc127 = (normalize_omega != 0u) ? clamp(wt127, d_min, d_max) : wt127;
+                float4 df1 = my_pal4 - wc127;
+                float4 df2 = (normalize_omega != 0u) ? (my_pal4 + (wc127 - 2.0f * wt127)) : df1;
+                err_tbl[0][tid] = df1 * df2;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float om_sum = (red_c[0][0] + red_c[0][1]) + (red_c[0][2] + red_c[0][3]);
+            float sb_sum = (red_b[0] + red_b[1]) + (red_b[2] + red_b[3]);
+            if (tid < 128u) {{
+                if (normalize_omega != 0u) {{
+                    if (om_sum <= 0.0f) om_sh[tid] = 1.0f;
+                    else {{
+                        float om_scale = max(om_sum * (1.0f / 128.0f), sb_sum * (1.0f / 32768.0f));
+                        om_sh[tid] = my_om / max(om_scale, 1e-30f);
+                    }}
+                }} else {{
+                    om_sh[tid] = my_om;
+                }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint cur = 0u;
+        float prev_step_min = 0.0f;
+
+        for (int t = 127; t >= 1; --t) {{
+            uint nxt = 1u - cur;
+            device half* ac = (cur == 0u) ? a0 : a1;
+            device half* an = (cur == 0u) ? a1 : a0;
+            threadgroup float4* err_cur = err_tbl[cur];
+            float4 om4 = float4(om_sh[t]);
+            bool do_sub = (prev_step_min > 0.0f);
+
+            float local_min = 1e38f;
+            for (uint g = 0u; g < {n_g}u; ++g) {{
+                uint q   = tid + g * {tg_threads}u;
+                uint pb  = q << 2;
+                uint pg  = p_tid ^ ((0x{p_g_mask:08X}u >> (g << 1)) & 3u);
+                uint qmg = qm_tid ^ ((0x{qm_g_mask:08X}u >> (g << 1)) & 3u);
+
+                float r0 = float(ac[q]);
+                float c0 = do_sub ? float(half(max(r0 - prev_step_min, 0.0f))) : r0;
+                float4 best = fma(om4, err_cur[(pg << 2) | qmg], float4(c0));
+                uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+
+                #pragma unroll
+                for (uint h = 1u; h < 4u; ++h) {{
+                    float rc = float(ac[(h << 12) + q]);
+                    float bc = do_sub ? float(half(max(rc - prev_step_min, 0.0f))) : rc;
+                    float4 cc = fma(om4, err_cur[((pg ^ h) << 2) | (qmg ^ (h & 2u))], float4(bc));
+                    if (cc.x < best.x) {{ best.x = cc.x; h0 = h; }}
+                    if (cc.y < best.y) {{ best.y = cc.y; h1 = h; }}
+                    if (cc.z < best.z) {{ best.z = cc.z; h2 = h; }}
+                    if (cc.w < best.w) {{ best.w = cc.w; h3 = h; }}
+                }}
+                *(device half4*)(an + pb) = half4(
+                    half(min(best.x, 60000.0f)),
+                    half(min(best.y, 60000.0f)),
+                    half(min(best.z, 60000.0f)),
+                    half(min(best.w, 60000.0f))
+                );
+                bp_blk[(size_t)t * 4096u + q] = uchar(h0 | (h1 << 2) | (h2 << 4) | (h3 << 6));
+                local_min = min(local_min, min(min(best.x, best.y), min(best.z, best.w)));
+            }}
+            if (tid < 16u) {{
+                float wn = w_sh[t - 1];
+                float wnc = (normalize_omega != 0u) ? clamp(wn, d_min, d_max) : wn;
+                float4 df1 = my_pal4 - wnc;
+                float4 df2 = (normalize_omega != 0u) ? (my_pal4 + (wnc - 2.0f * wn)) : df1;
+                err_tbl[nxt][tid] = df1 * df2;
+            }}
+            float sg_m = simd_min(local_min);
+            if (lane == 0u) red_c[cur][simd_id] = sg_m;
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            prev_step_min = min(min(min(red_c[cur][0], red_c[cur][1]), min(red_c[cur][2], red_c[cur][3])),
+                                min(min(red_c[cur][4], red_c[cur][5]), min(red_c[cur][6], red_c[cur][7])));
+            cur = nxt;
+        }}
+
+        device half* ac = (cur == 0u) ? a0 : a1;
+        threadgroup float4* err_cur = err_tbl[cur];
+        float4 om04 = float4(om_sh[0]);
+        bool do_sub0 = (prev_step_min > 0.0f);
+        float my_best = 1e38f;
+        uint my_s0 = 0u;
+        for (uint g = 0u; g < {n_g}u; ++g) {{
+            uint q   = tid + g * {tg_threads}u;
+            uint pb  = q << 2;
+            uint pg  = p_tid ^ ((0x{p_g_mask:08X}u >> (g << 1)) & 3u);
+            uint qmg = qm_tid ^ ((0x{qm_g_mask:08X}u >> (g << 1)) & 3u);
+            #pragma unroll
+            for (uint h = 0u; h < 4u; ++h) {{
+                float rc = float(ac[(h << 12) + q]);
+                float bc = do_sub0 ? float(half(max(rc - prev_step_min, 0.0f))) : rc;
+                uint s_base = (h << 14) + pb;
+                float4 cc = fma(om04, err_cur[((pg ^ h) << 2) | (qmg ^ (h & 2u))], float4(bc));
+                if (cc.x < my_best) {{ my_best = cc.x; my_s0 = s_base + 0u; }}
+                if (cc.y < my_best) {{ my_best = cc.y; my_s0 = s_base + 1u; }}
+                if (cc.z < my_best) {{ my_best = cc.z; my_s0 = s_base + 2u; }}
+                if (cc.w < my_best) {{ my_best = cc.w; my_s0 = s_base + 3u; }}
+            }}
+        }}
+
+        float sg_min = simd_min(my_best);
+        uint win_mask = simd_or((my_best == sg_min) ? (1u << lane) : 0u);
+        uint win_lane = ctz(win_mask);
+        uint sg_s0 = simd_shuffle(my_s0, win_lane);
+        if (lane == 0u) {{ red_c[cur][simd_id] = sg_min; red_s[simd_id] = sg_s0; }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {{
+            float g_best = red_c[cur][0];
+            uint s = red_s[0];
+            for (uint i = 1u; i < {n_sg}u; ++i) {{
+                if (red_c[cur][i] < g_best) {{ g_best = red_c[cur][i]; s = red_s[i]; }}
+            }}
+            device float* ro = recon_out + (size_t)blk * 128u;
+            device uchar* co = codes_out + (size_t)blk * 128u;
+            for (uint t = 0u; t < 128u; ++t) {{
+                ro[t] = xort_decode_l16_scalar_any(s, pal_sh);
+                co[t] = uchar(s & 3u);
+                uint suf = s >> 2;
+                if (t + 1u < 128u) {{
+                    uchar pk = bp_blk[(size_t)(t + 1u) * 4096u + (suf >> 2)];
+                    uint h = (uint(pk) >> ((suf & 3u) << 1)) & 3u;
+                    s = (h << 14) | suf;
+                }} else {{
+                    bnd_out[blk] = suf;
+                }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+"""
+
+
+_SELECT_PACK_GPU_SRC = r"""
+    uint n_blocks = params[0];
+    uint n_alpha  = params[1];
+    float pal_rms = as_type<float>(params[2]);
+    uint bnd_mask = params[3];
+
+    uint blk  = (threadgroup_position_in_grid.x * 4u) + simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup; // 0..31 (4 weights per lane -> 128 weights)
+    if (blk >= n_blocks) return;
+
+    float w0 = w_raw_in[(size_t)blk * 128u + lane * 4u + 0u];
+    float w1 = w_raw_in[(size_t)blk * 128u + lane * 4u + 1u];
+    float w2 = w_raw_in[(size_t)blk * 128u + lane * 4u + 2u];
+    float w3 = w_raw_in[(size_t)blk * 128u + lane * 4u + 3u];
+
+    float p0 = om_prob_in[(size_t)blk * 128u + lane * 4u + 0u];
+    float p1 = om_prob_in[(size_t)blk * 128u + lane * 4u + 1u];
+    float p2 = om_prob_in[(size_t)blk * 128u + lane * 4u + 2u];
+    float p3 = om_prob_in[(size_t)blk * 128u + lane * 4u + 3u];
+
+    float best_err = 1e38f;
+    uint  best_ai  = 0u;
+    ushort best_sc_u16 = 0u;
+
+    for (uint ai = 0u; ai < n_alpha; ++ai) {
+        size_t base = ((size_t)ai * (size_t)n_blocks + (size_t)blk) * 128u + lane * 4u;
+        float z0 = recons_in[base + 0u] * pal_rms;
+        float z1 = recons_in[base + 1u] * pal_rms;
+        float z2 = recons_in[base + 2u] * pal_rms;
+        float z3 = recons_in[base + 3u] * pal_rms;
+
+        float l_num = fma(w0 * z0, p0, fma(w1 * z1, p1, fma(w2 * z2, p2, (w3 * z3) * p3)));
+        float l_den = fma(z0 * z0, p0, fma(z1 * z1, p1, fma(z2 * z2, p2, (z3 * z3) * p3)));
+        float num = simd_sum(l_num);
+        float den = simd_sum(l_den);
+
+        float sc_opt;
+        if (den > 1e-24f) {
+            sc_opt = num / max(den, 1e-24f);
+        } else {
+            float l_nu = fma(w0, z0, fma(w1, z1, fma(w2, z2, w3 * z3)));
+            float l_du = fma(z0, z0, fma(z1, z1, fma(z2, z2, z3 * z3)));
+            float du = simd_sum(l_du);
+            float nu = simd_sum(l_nu);
+            sc_opt = (du > 1e-24f) ? (nu / max(du, 1e-24f)) : 0.0f;
+        }
+        half sc_h = half(clamp(sc_opt, -65504.0f, 65504.0f));
+        float sc_f = float(sc_h);
+
+        float d0 = w0 - z0 * sc_f;
+        float d1 = w1 - z1 * sc_f;
+        float d2 = w2 - z2 * sc_f;
+        float d3 = w3 - z3 * sc_f;
+        float l_err = fma(d0 * d0, p0, fma(d1 * d1, p1, fma(d2 * d2, p2, (d3 * d3) * p3)));
+        float err = simd_sum(l_err);
+
+        if (ai == 0u || err < best_err) {
+            best_err = err;
+            best_ai = ai;
+            best_sc_u16 = as_type<ushort>(sc_h);
+        }
+    }
+
+    size_t c_base = ((size_t)best_ai * (size_t)n_blocks + (size_t)blk) * 128u;
+    if (lane < 8u) {
+        uint word = 0u;
+        uint off = lane * 16u;
+        #pragma unroll
+        for (uint k = 0u; k < 16u; ++k) {
+            word |= (uint(codes_in[c_base + off + k]) & 3u) << (k * 2u);
+        }
+        packed_out[(size_t)blk * 8u + lane] = word;
+    }
+    if (lane == 0u) {
+        uint bnd = bnds_in[(size_t)best_ai * (size_t)n_blocks + (size_t)blk] & bnd_mask;
+        meta_out[blk] = bnd | (uint(best_sc_u16) << 16);
+    }
+"""
+
+
+def _get_select_pack_kernel(mx: Any) -> Any:
+    """Promoted fs-qgwm A1 GPU alpha-sweep select, scale opt & bit-pack kernel (0 B spill)."""
+    global _SELECT_PACK_KERNEL
+    if _SELECT_PACK_KERNEL is None:
+        _SELECT_PACK_KERNEL = mx.fast.metal_kernel(
+            name="xort_select_pack_gpu",
+            input_names=["w_raw_in", "om_prob_in", "recons_in", "codes_in", "bnds_in", "params"],
+            output_names=["packed_out", "meta_out"],
+            source=_SELECT_PACK_GPU_SRC,
+            header=_VITERBI_L16_HEADER,
+            ensure_row_contiguous=True,
+        )
+    return _SELECT_PACK_KERNEL
+
+
+def _extract_pal16_from_l16_decoded_states_np(ds_f32: np.ndarray) -> np.ndarray | None:
+    """Recover the 16-entry palette from a 65536-entry L=16 decoded_states table if exact."""
+    pal = np.empty((16,), dtype=np.float32)
+    for p_idx, hist in enumerate((0x0000, 0x1000, 0x0002, 0x1002)):
+        base = hist << 2
+        pal[p_idx * 4 : (p_idx + 1) * 4] = ds_f32[base : base + 4]
+    if np.array_equal(ds_f32, build_decoded_states_np(16, MASKS_BY_L[16], pal)):
+        return pal
+    return None
 
 
 def _get_viterbi_kernel(mx: Any, L: int) -> Any:
@@ -1975,166 +2529,12 @@ def _get_viterbi_kernel(mx: Any, L: int) -> Any:
             ensure_row_contiguous=True,
         )
     elif L == 16:
-        src = (
-            r"""
-    uint blk = threadgroup_position_in_grid.x;
-    uint n_blocks = params[0];
-    uint omega_per_blk = params[1];
-    uint normalize_omega = params[2];
-    float d_min = as_type<float>(params[3]);
-    float d_max = as_type<float>(params[4]);
-    if (blk >= n_blocks) return;
-
-    uint tid = thread_position_in_threadgroup.x; // 0..255
-    uint simd_id = tid >> 5;
-    uint lane = thread_index_in_simdgroup;
-
-    threadgroup float w_sh[128];
-    threadgroup float om_sh[128];
-    threadgroup float red_c[8];
-    threadgroup float red_b[8];
-    threadgroup uint red_s[8];
-
-    if (tid < 128u) {
-        w_sh[tid] = w_in[(size_t)blk * 128u + tid];
-        om_sh[tid] = omega_per_blk ? omega_in[(size_t)blk * 128u + tid] : omega_in[tid];
-    }
-
-    device half* a0 = a_work + (size_t)blk * (2u * 16384u);
-    device half* a1 = a0 + 16384u;
-    for (uint q = tid; q < 4096u; q += 256u) {
-        uint pb = q << 2;
-        a0[pb + 0u] = half(0.0h); a0[pb + 1u] = half(0.0h);
-        a0[pb + 2u] = half(0.0h); a0[pb + 3u] = half(0.0h);
-    }
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-"""
-            + _OMEGA_NORM_PROLOGUE
-            + r"""
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device uchar* bp_blk = bp_out + (size_t)blk * (128u * 4096u);
-    uint cur = 0u;
-    for (int t = 127; t >= 1; --t) {
-        device half* ac = (cur == 0u) ? a0 : a1;
-        device half* an = (cur == 0u) ? a1 : a0;
-        float wt = w_sh[t];
-        float om = om_sh[t];
-        float w_clip = (normalize_omega != 0u) ? clamp(wt, d_min, d_max) : wt;
-        float w_shf = w_clip - 2.0f * wt;
-
-        float local_min = 1e38f;
-        for (uint g = 0u; g < 16u; ++g) {
-            uint q = tid + g * 256u;
-            uint pb = q << 2;
-            float b0, b1, b2, b3;
-            uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
-            {
-                float base_c = float(ac[q]);
-                float4 ds = *(const device float4*)(decoded_states + pb);
-                float4 df1 = ds - w_clip;
-                float4 df2 = (normalize_omega != 0u) ? (ds + w_shf) : df1;
-                float4 cc = fma(float4(om), df1 * df2, float4(base_c));
-                b0 = cc.x; b1 = cc.y; b2 = cc.z; b3 = cc.w;
-            }
-            #pragma unroll
-            for (uint h = 1u; h < 4u; ++h) {
-                float base_c = float(ac[(h << 12) + q]);
-                float4 ds = *(const device float4*)(decoded_states + (h << 14) + pb);
-                float4 df1 = ds - w_clip;
-                float4 df2 = (normalize_omega != 0u) ? (ds + w_shf) : df1;
-                float4 cc = fma(float4(om), df1 * df2, float4(base_c));
-                if (cc.x < b0) { b0 = cc.x; h0 = h; }
-                if (cc.y < b1) { b1 = cc.y; h1 = h; }
-                if (cc.z < b2) { b2 = cc.z; h2 = h; }
-                if (cc.w < b3) { b3 = cc.w; h3 = h; }
-            }
-            an[pb + 0u] = half(min(b0, 60000.0f));
-            an[pb + 1u] = half(min(b1, 60000.0f));
-            an[pb + 2u] = half(min(b2, 60000.0f));
-            an[pb + 3u] = half(min(b3, 60000.0f));
-            bp_blk[(size_t)t * 4096u + q] = uchar(h0 | (h1 << 2) | (h2 << 4) | (h3 << 6));
-            local_min = min(local_min, min(min(b0, b1), min(b2, b3)));
-        }
-        float sg_m = simd_min(local_min);
-        if (lane == 0u) red_c[simd_id] = sg_m;
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        float step_min = min(min(min(red_c[0], red_c[1]), min(red_c[2], red_c[3])),
-                             min(min(red_c[4], red_c[5]), min(red_c[6], red_c[7])));
-        if (step_min > 0.0f) {
-            for (uint q = tid; q < 4096u; q += 256u) {
-                uint pb = q << 2;
-                an[pb + 0u] = half(max(float(an[pb + 0u]) - step_min, 0.0f));
-                an[pb + 1u] = half(max(float(an[pb + 1u]) - step_min, 0.0f));
-                an[pb + 2u] = half(max(float(an[pb + 2u]) - step_min, 0.0f));
-                an[pb + 3u] = half(max(float(an[pb + 3u]) - step_min, 0.0f));
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-        }
-        cur = 1u - cur;
-    }
-
-    device half* ac = (cur == 0u) ? a0 : a1;
-    float w0 = w_sh[0];
-    float om0 = om_sh[0];
-    float w0_clip = (normalize_omega != 0u) ? clamp(w0, d_min, d_max) : w0;
-    float w0_shf = w0_clip - 2.0f * w0;
-    float my_best = 1e38f;
-    uint my_s0 = 0u;
-    for (uint g = 0u; g < 16u; ++g) {
-        uint q = tid + g * 256u;
-        uint pb = q << 2;
-        #pragma unroll
-        for (uint h = 0u; h < 4u; ++h) {
-            float base_c = float(ac[(h << 12) + q]);
-            uint s_base = (h << 14) + pb;
-            float4 ds = *(const device float4*)(decoded_states + s_base);
-            float4 df1 = ds - w0_clip;
-            float4 df2 = (normalize_omega != 0u) ? (ds + w0_shf) : df1;
-            float4 cc = fma(float4(om0), df1 * df2, float4(base_c));
-            if (cc.x < my_best) { my_best = cc.x; my_s0 = s_base + 0u; }
-            if (cc.y < my_best) { my_best = cc.y; my_s0 = s_base + 1u; }
-            if (cc.z < my_best) { my_best = cc.z; my_s0 = s_base + 2u; }
-            if (cc.w < my_best) { my_best = cc.w; my_s0 = s_base + 3u; }
-        }
-    }
-
-    float sg_min = simd_min(my_best);
-    uint win_mask = simd_or((my_best == sg_min) ? (1u << lane) : 0u);
-    uint win_lane = ctz(win_mask);
-    uint sg_s0 = simd_shuffle(my_s0, win_lane);
-    if (lane == 0u) { red_c[simd_id] = sg_min; red_s[simd_id] = sg_s0; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0u) {
-        float g_best = red_c[0];
-        uint s = red_s[0];
-        for (uint i = 1u; i < 8u; ++i) {
-            if (red_c[i] < g_best) { g_best = red_c[i]; s = red_s[i]; }
-        }
-        device float* ro = recon_out + (size_t)blk * 128u;
-        device uchar* co = codes_out + (size_t)blk * 128u;
-        for (uint t = 0u; t < 128u; ++t) {
-            ro[t] = decoded_states[s];
-            co[t] = uchar(s & 3u);
-            uint suf = s >> 2;
-            if (t + 1u < 128u) {
-                uchar pk = bp_blk[(size_t)(t + 1u) * 4096u + (suf >> 2)];
-                uint h = (uint(pk) >> ((suf & 3u) << 1)) & 3u;
-                s = (h << 14) | suf;
-            } else {
-                bnd_out[blk] = suf;
-            }
-        }
-    }
-"""
-        )
         kern = mx.fast.metal_kernel(
             name="xort_viterbi_g128_l16",
-            input_names=["w_in", "omega_in", "decoded_states", "params"],
+            input_names=["w_in", "omega_in", "pal16_in", "params"],
             output_names=["recon_out", "codes_out", "bnd_out", "bp_out", "a_work"],
-            source=src,
-            header=_VITERBI_HEADER,
+            source=_build_viterbi_l16_s1p_src(),
+            header=_VITERBI_L16_HEADER,
             ensure_row_contiguous=True,
         )
     else:
@@ -2154,11 +2554,14 @@ def viterbi_encode_xor_trellis_gpu(
     *,
     L: int = DEFAULT_XORT_L,
     decoded_states: Any | None = None,
+    pal16: Any | None = None,
     normalize_omega: bool = True,
     chunk_blocks: int | None = None,
 ) -> tuple[Any, Any, Any]:
     """Encode ``(n_blocks, 128)`` weights via fused Metal GPU Viterbi at ``L in {12, 14, 16}``.
 
+    At ``L=16`` uses the promoted ``fs-qgwm`` A1 single-pass, zero-popcount, persistent
+    worker-pool Metal kernel (``2.2x–2.3x`` faster, bit-exact, ``0 B`` spill).
     Applies per-block ``H_ii`` normalization and target-clamped step costs by default
     (``normalize_omega=True``) so ``L=14`` / ``L=16`` FP16 path metrics never saturate on
     extreme outlier weights or high-dynamic-range ``h_diag`` spikes. Falls back cleanly to
@@ -2193,33 +2596,88 @@ def viterbi_encode_xor_trellis_gpu(
         else:
             raise ValueError(f"omega must be 1D (128,) or 2D (n_blocks, 128), got {om_mx.shape}")
 
-    if decoded_states is None:
-        ds_mx = _get_decoded_states_mx(mx, depth, normalized=False)
-        d_min, d_max = float(np.min(PAL16_FP4)), float(np.max(PAL16_FP4))
-    else:
-        ds_mx = (
-            decoded_states
-            if isinstance(decoded_states, mx.array)
-            else mx.array(decoded_states, dtype=mx.float32)  # guard: allow-fp32
-        )
-        if tuple(int(d) for d in ds_mx.shape) != (1 << depth,):
-            raise ValueError(
-                f"decoded_states must have shape ({1 << depth},) for L={depth}, got {ds_mx.shape}"
-            )
-        ds_mx = mx.contiguous(ds_mx.astype(mx.float32))  # guard: allow-fp32
-        mx.eval(ds_mx)  # guard: allow-eval
-        ds_np_check = np.asarray(ds_mx, dtype=np.float32)
-        d_min, d_max = float(np.min(ds_np_check)), float(np.max(ds_np_check))
+    pal16_mx: Any | None = None
+    ds_mx: Any | None = None
+    ds_np_fallback: np.ndarray | None = None
+    pal16_np_fallback: np.ndarray = PAL16_FP4
 
-    if not _metal_active(mx):
+    if pal16 is not None and decoded_states is not None:
+        raise ValueError("Pass at most one of pal16 or decoded_states")
+
+    if pal16 is not None:
+        if pal16 is PAL16_FP4:
+            pal16_mx = _get_pal16_mx(mx, normalized=False)
+            pal16_np_fallback = PAL16_FP4
+            d_min, d_max = float(np.min(PAL16_FP4)), float(np.max(PAL16_FP4))
+            if depth != 16:
+                ds_mx = _get_decoded_states_mx(mx, depth, normalized=False)
+        elif pal16 is PAL16_FP4_NORM:
+            pal16_mx = _get_pal16_mx(mx, normalized=True)
+            pal16_np_fallback = PAL16_FP4_NORM
+            d_min, d_max = float(np.min(PAL16_FP4_NORM)), float(np.max(PAL16_FP4_NORM))
+            if depth != 16:
+                ds_mx = _get_decoded_states_mx(mx, depth, normalized=True)
+        else:
+            pal_arr = np.asarray(pal16, dtype=np.float32)
+            if pal_arr.shape != (16,):
+                raise ValueError(f"pal16 must have shape (16,), got {pal_arr.shape}")
+            pal16_np_fallback = pal_arr
+            d_min, d_max = float(np.min(pal_arr)), float(np.max(pal_arr))
+            pal16_mx = mx.array(pal_arr, dtype=mx.float32)  # guard: allow-fp32
+            if depth != 16:
+                ds_mx = mx.array(
+                    build_decoded_states_np(depth, MASKS_BY_L[depth], pal_arr),
+                    dtype=mx.float32,  # guard: allow-fp32
+                )
+    elif decoded_states is None:
+        pal16_np_fallback = PAL16_FP4
+        d_min, d_max = float(np.min(PAL16_FP4)), float(np.max(PAL16_FP4))
+        if depth == 16:
+            pal16_mx = _get_pal16_mx(mx, normalized=False)
+        else:
+            ds_mx = _get_decoded_states_mx(mx, depth, normalized=False)
+    else:
+        if depth == 16 and decoded_states is _DS_MX_CACHE.get((16, False)):
+            pal16_mx = _get_pal16_mx(mx, normalized=False)
+            pal16_np_fallback = PAL16_FP4
+            d_min, d_max = float(np.min(PAL16_FP4)), float(np.max(PAL16_FP4))
+        elif depth == 16 and decoded_states is _DS_MX_CACHE.get((16, True)):
+            pal16_mx = _get_pal16_mx(mx, normalized=True)
+            pal16_np_fallback = PAL16_FP4_NORM
+            d_min, d_max = float(np.min(PAL16_FP4_NORM)), float(np.max(PAL16_FP4_NORM))
+        else:
+            ds_mx = (
+                decoded_states
+                if isinstance(decoded_states, mx.array)
+                else mx.array(decoded_states, dtype=mx.float32)  # guard: allow-fp32
+            )
+            if tuple(int(d) for d in ds_mx.shape) != (1 << depth,):
+                raise ValueError(
+                    f"decoded_states must have shape ({1 << depth},) for L={depth}, got {ds_mx.shape}"
+                )
+            ds_mx = mx.contiguous(ds_mx.astype(mx.float32))  # guard: allow-fp32
+            mx.eval(ds_mx)  # guard: allow-eval
+            ds_np_check = np.asarray(ds_mx, dtype=np.float32)
+            ds_np_fallback = ds_np_check
+            d_min, d_max = float(np.min(ds_np_check)), float(np.max(ds_np_check))
+            if depth == 16:
+                pal_extracted = _extract_pal16_from_l16_decoded_states_np(ds_np_check)
+                if pal_extracted is not None:
+                    pal16_mx = mx.array(pal_extracted, dtype=mx.float32)  # guard: allow-fp32
+                    pal16_np_fallback = pal_extracted
+
+    use_metal = _metal_active(mx) and not (depth == 16 and pal16_mx is None)
+    if not use_metal:
         w_np = np.asarray(w_mx.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
         om_np = None if omega is None else np.asarray(om_mx.astype(mx.float32), dtype=np.float64)  # guard: allow-fp32
-        ds_np = np.asarray(ds_mx, dtype=np.float32)
+        if ds_np_fallback is None and ds_mx is not None:
+            ds_np_fallback = np.asarray(ds_mx, dtype=np.float32)
         r_np, c_np, b_np = viterbi_encode_xor_trellis_np(
             w_np,
             om_np,
             L=depth,
-            decoded_states=ds_np,
+            pal16=pal16_np_fallback,
+            decoded_states=ds_np_fallback,
             normalize_omega=normalize_omega,
         )
         return (
@@ -2229,7 +2687,13 @@ def viterbi_encode_xor_trellis_gpu(
         )
 
     om_per_blk = 1 if om_mx.ndim == 2 else 0
-    eff_chunk = {12: 2048, 14: 1024, 16: 128}[depth] if chunk_blocks is None else _validate_positive_int(chunk_blocks, "chunk_blocks")
+    # L=16 uses the A1 persistent L2-resident worker pool (fixed <= 128 workers -> <= 72 MiB
+    # scratch regardless of n_blocks), so large layers run in a single GPU launch by default.
+    eff_chunk = (
+        {12: 2048, 14: 1024, 16: 16384}[depth]
+        if chunk_blocks is None
+        else _validate_positive_int(chunk_blocks, "chunk_blocks")
+    )
     kern = _get_viterbi_kernel(mx, depth)
     d_min_bits = _f32_to_u32_bits(d_min)
     d_max_bits = _f32_to_u32_bits(d_max)
@@ -2269,26 +2733,28 @@ def viterbi_encode_xor_trellis_gpu(
             )
             del _bp
         else:
+            n_workers = min(nb, DEFAULT_XORT_L16_MAX_WORKERS)
             r_c, c_c, b_c, _bp, _aw = kern(  # guard: allow-fp32
-                inputs=[wc, omc, ds_mx, params],
-                grid=(nb * 256, 1, 1),
+                inputs=[wc, omc, pal16_mx, params],
+                grid=(n_workers * 256, 1, 1),
                 threadgroup=(256, 1, 1),
                 output_shapes=[
                     (nb, XORT_GROUP_SIZE),
                     (nb, XORT_GROUP_SIZE),
                     (nb,),
-                    (nb, XORT_GROUP_SIZE, 4096),
-                    (nb, 2, 16384),
+                    (n_workers, XORT_GROUP_SIZE, 4096),
+                    (n_workers, 2, 16384),
                 ],
                 output_dtypes=[mx.float32, mx.uint8, mx.uint32, mx.uint8, mx.float16],
             )
             del _bp, _aw
-        mx.eval(r_c, c_c, b_c)  # guard: allow-eval
+        if s0 > 0 or s1 < n_tot:
+            mx.eval(r_c, c_c, b_c)  # guard: allow-eval
+            if depth >= 14:
+                mx.clear_cache()
         recons.append(r_c)
         codes.append(c_c)
         bnds.append(b_c)
-        if depth >= 14:
-            mx.clear_cache()
 
     if len(recons) == 1:
         return recons[0], codes[0], bnds[0]
@@ -2431,35 +2897,90 @@ def quantize_xor_trellis_weights(
     sc_rms = np.maximum(np.maximum(rms_w, 1e-4 * rms_e), 1e-12)
 
     use_gpu = _metal_active(mx)
-    ds_norm_mx = _get_decoded_states_mx(mx, depth, normalized=True) if use_gpu else None
-    om_vit_mx = (
-        mx.array(om_vit_2d.astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
-        if use_gpu
-        else None
-    )
+    if use_gpu:
+        # Promoted fs-qgwm A1 pure-GPU alpha-sweep select & bit-pack in bounded stripes
+        # (<= 16384 blocks/stripe -> bounded transient RAM, zero host round-trips per alpha).
+        n_a = len(eff_alphas)
+        bnd_mask = (1 << (depth - 2)) - 1
+        pal_rms_bits = _f32_to_u32_bits(PAL16_FP4_RMS)
+        k_selpack = _get_select_pack_kernel(mx)
+        alphas_mx = mx.array(list(eff_alphas), dtype=mx.float32).reshape(n_a, 1, 1)  # guard: allow-fp32
+        w_blk_f32 = np.ascontiguousarray(w_pad.reshape(n_blocks, XORT_GROUP_SIZE), dtype=np.float32)
+        om_prob_f32 = np.ascontiguousarray(om_prob_2d, dtype=np.float32)
+        sc_rms_f32 = np.ascontiguousarray(sc_rms, dtype=np.float32)
+        uniform_om_vit = (h_diag is None) and (k_pad == k_dim)
+        om_vit_1d = mx.ones((XORT_GROUP_SIZE,), dtype=mx.float32) if uniform_om_vit else None  # guard: allow-fp32
+        om_vit_f32 = None if uniform_om_vit else np.ascontiguousarray(om_vit_2d, dtype=np.float32)
 
-    best_err: np.ndarray | None = None
-    best_codes = np.zeros((n_blocks, XORT_GROUP_SIZE), dtype=np.uint8)
-    best_bnd = np.zeros((n_blocks,), dtype=np.uint32)
-    best_sc_f16 = np.zeros((n_blocks,), dtype=np.float16)
-    best_recon_raw = np.zeros((n_blocks, XORT_GROUP_SIZE), dtype=np.float64)
+        stripe_blocks = max(1, 16384 // max(1, n_a))
+        packed_parts: list[Any] = []
+        meta_parts: list[Any] = []
+        multi_stripe = n_blocks > stripe_blocks
 
-    for alpha in eff_alphas:
-        wn_f32 = ((wg_f64 / sc_rms) * float(alpha)).astype(np.float32)
-        if use_gpu:
-            rec_mx, cod_mx, bnd_mx = viterbi_encode_xor_trellis_gpu(
-                mx.array(wn_f32, dtype=mx.float32),  # guard: allow-fp32
-                om_vit_mx,
+        for b0 in range(0, n_blocks, stripe_blocks):
+            b1 = min(b0 + stripe_blocks, n_blocks)
+            sb = b1 - b0
+            w_s = mx.array(w_blk_f32[b0:b1], dtype=mx.float32)  # guard: allow-fp32
+            om_prob_s = mx.array(om_prob_f32[b0:b1], dtype=mx.float32)  # guard: allow-fp32
+            sc_rms_s = mx.array(sc_rms_f32[b0:b1], dtype=mx.float32)  # guard: allow-fp32
+            wn_base = w_s / sc_rms_s
+            if n_a == 1:
+                wn_all = mx.contiguous(wn_base * float(eff_alphas[0]))
+            else:
+                wn_all = mx.contiguous(
+                    (wn_base[None, :, :] * alphas_mx).reshape(n_a * sb, XORT_GROUP_SIZE)
+                )
+            if uniform_om_vit:
+                om_vit_all = om_vit_1d
+            else:
+                assert om_vit_f32 is not None
+                om_s = mx.array(om_vit_f32[b0:b1], dtype=mx.float32)  # guard: allow-fp32
+                om_vit_all = om_s if n_a == 1 else mx.tile(om_s, (n_a, 1))
+
+            r_all, c_all, b_all = viterbi_encode_xor_trellis_gpu(
+                wn_all,
+                om_vit_all,
                 L=depth,
-                decoded_states=ds_norm_mx,
+                pal16=PAL16_FP4_NORM,
                 normalize_omega=normalize_omega,
                 chunk_blocks=chunk_blocks,
             )
-            mx.eval(rec_mx, cod_mx, bnd_mx)  # guard: allow-eval
-            rec_norm = np.asarray(rec_mx, dtype=np.float64)
-            cod_np = np.asarray(cod_mx, dtype=np.uint8)
-            bnd_np = np.asarray(bnd_mx, dtype=np.uint32)
-        else:
+            params_sp = _get_u32_params(mx, sb, n_a, pal_rms_bits, bnd_mask)
+            n_tg = (sb + 3) // 4
+            p_s, m_s = k_selpack(
+                inputs=[w_s, om_prob_s, r_all, c_all, b_all, params_sp],
+                grid=(n_tg * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(sb, XORT_G128_PACKED_WORDS), (sb,)],
+                output_dtypes=[mx.uint32, mx.uint32],
+            )
+            if multi_stripe:
+                mx.eval(p_s, m_s)  # guard: allow-eval
+            packed_parts.append(p_s)
+            meta_parts.append(m_s)
+
+        p_flat = packed_parts[0] if len(packed_parts) == 1 else mx.concatenate(packed_parts, axis=0)
+        m_flat = meta_parts[0] if len(meta_parts) == 1 else mx.concatenate(meta_parts, axis=0)
+        packed_mx = p_flat.reshape(*orig_prefix, n_g128 * XORT_G128_PACKED_WORDS)
+        meta_mx = m_flat.reshape(*orig_prefix, n_g128)
+
+        if not return_stats:
+            return packed_mx, meta_mx
+
+        w_hat_mx = dequantize_xor_trellis_metal(
+            packed_mx, meta_mx, K=k_dim, L=depth, dtype=mx.float32  # guard: allow-fp32
+        )
+        mx.eval(packed_mx, meta_mx, w_hat_mx)  # guard: allow-eval
+        w_hat_trim = np.asarray(w_hat_mx, dtype=np.float64).reshape(n_rows, k_dim)
+    else:
+        best_err: np.ndarray | None = None
+        best_codes = np.zeros((n_blocks, XORT_GROUP_SIZE), dtype=np.uint8)
+        best_bnd = np.zeros((n_blocks,), dtype=np.uint32)
+        best_sc_f16 = np.zeros((n_blocks,), dtype=np.float16)
+        best_recon_raw = np.zeros((n_blocks, XORT_GROUP_SIZE), dtype=np.float64)
+
+        for alpha in eff_alphas:
+            wn_f32 = ((wg_f64 / sc_rms) * float(alpha)).astype(np.float32)
             rec_f32, cod_np, bnd_np = viterbi_encode_xor_trellis_np(
                 wn_f32,
                 om_vit_2d,
@@ -2469,56 +2990,56 @@ def quantize_xor_trellis_weights(
             )
             rec_norm = rec_f32.astype(np.float64)
 
-        # Convert unit-RMS palette reconstruction back to exact wire PAL16_FP4 units.
-        z_raw = rec_norm * PAL16_FP4_RMS
-        num = np.sum((wg_f64 * z_raw) * om_prob_2d, axis=-1)
-        den = np.sum((z_raw * z_raw) * om_prob_2d, axis=-1)
-        sc_opt = np.where(den > 1e-24, num / np.maximum(den, 1e-24), 0.0)
-        # Fallback to unweighted scale if weighted denominator vanished on nonzero block
-        zero_den = (den <= 1e-24) & (np.sum(z_raw * z_raw, axis=-1) > 1e-24)
-        if np.any(zero_den):
-            den_u = np.sum(z_raw[zero_den] * z_raw[zero_den], axis=-1)
-            num_u = np.sum(wg_f64[zero_den] * z_raw[zero_den], axis=-1)
-            sc_opt[zero_den] = num_u / np.maximum(den_u, 1e-24)
-        sc_f16 = np.clip(sc_opt, -65504.0, 65504.0).astype(np.float16)
-        w_hat = z_raw * sc_f16.astype(np.float64)[:, None]
+            # Convert unit-RMS palette reconstruction back to exact wire PAL16_FP4 units.
+            z_raw = rec_norm * PAL16_FP4_RMS
+            num = np.sum((wg_f64 * z_raw) * om_prob_2d, axis=-1)
+            den = np.sum((z_raw * z_raw) * om_prob_2d, axis=-1)
+            sc_opt = np.where(den > 1e-24, num / np.maximum(den, 1e-24), 0.0)
+            # Fallback to unweighted scale if weighted denominator vanished on nonzero block
+            zero_den = (den <= 1e-24) & (np.sum(z_raw * z_raw, axis=-1) > 1e-24)
+            if np.any(zero_den):
+                den_u = np.sum(z_raw[zero_den] * z_raw[zero_den], axis=-1)
+                num_u = np.sum(wg_f64[zero_den] * z_raw[zero_den], axis=-1)
+                sc_opt[zero_den] = num_u / np.maximum(den_u, 1e-24)
+            sc_f16 = np.clip(sc_opt, -65504.0, 65504.0).astype(np.float16)
+            w_hat = z_raw * sc_f16.astype(np.float64)[:, None]
 
-        if len(eff_alphas) == 1:
-            best_codes = cod_np
-            best_bnd = bnd_np
-            best_sc_f16 = sc_f16
-            best_recon_raw = w_hat
-        else:
-            diff = wg_f64 - w_hat
-            err = np.sum((diff * diff) * om_prob_2d, axis=-1)
-            if best_err is None:
-                best_err = err
-                best_codes = cod_np.copy()
-                best_bnd = bnd_np.copy()
-                best_sc_f16 = sc_f16.copy()
+            if len(eff_alphas) == 1:
+                best_codes = cod_np
+                best_bnd = bnd_np
+                best_sc_f16 = sc_f16
                 best_recon_raw = w_hat
             else:
-                better = err < best_err
-                if np.any(better):
-                    best_err = np.where(better, err, best_err)
-                    best_codes[better] = cod_np[better]
-                    best_bnd[better] = bnd_np[better]
-                    best_sc_f16[better] = sc_f16[better]
-                    best_recon_raw[better] = w_hat[better]
+                diff = wg_f64 - w_hat
+                err = np.sum((diff * diff) * om_prob_2d, axis=-1)
+                if best_err is None:
+                    best_err = err
+                    best_codes = cod_np.copy()
+                    best_bnd = bnd_np.copy()
+                    best_sc_f16 = sc_f16.copy()
+                    best_recon_raw = w_hat
+                else:
+                    better = err < best_err
+                    if np.any(better):
+                        best_err = np.where(better, err, best_err)
+                        best_codes[better] = cod_np[better]
+                        best_bnd[better] = bnd_np[better]
+                        best_sc_f16[better] = sc_f16[better]
+                        best_recon_raw[better] = w_hat[better]
 
-    packed_np, meta_np = pack_xort_g128_np(
-        best_codes.reshape(*orig_prefix, n_g128, XORT_GROUP_SIZE),
-        best_bnd.reshape(*orig_prefix, n_g128),
-        best_sc_f16.reshape(*orig_prefix, n_g128),
-        L=depth,
-    )
-    packed_mx = mx.array(packed_np, dtype=mx.uint32)
-    meta_mx = mx.array(meta_np, dtype=mx.uint32)
+        packed_np, meta_np = pack_xort_g128_np(
+            best_codes.reshape(*orig_prefix, n_g128, XORT_GROUP_SIZE),
+            best_bnd.reshape(*orig_prefix, n_g128),
+            best_sc_f16.reshape(*orig_prefix, n_g128),
+            L=depth,
+        )
+        packed_mx = mx.array(packed_np, dtype=mx.uint32)
+        meta_mx = mx.array(meta_np, dtype=mx.uint32)
 
-    if not return_stats:
-        return packed_mx, meta_mx
+        if not return_stats:
+            return packed_mx, meta_mx
 
-    w_hat_trim = best_recon_raw.reshape(n_rows, k_pad)[:, :k_dim]
+        w_hat_trim = best_recon_raw.reshape(n_rows, k_pad)[:, :k_dim]
     w_ref_f64 = w_2d.astype(np.float64)
     dw = w_ref_f64 - w_hat_trim
     sig = float(np.sum(w_ref_f64 * w_ref_f64))
@@ -2546,6 +3067,8 @@ __all__ = [
     "DEFAULT_XORT_ALPHA_GRID_1A",
     "DEFAULT_XORT_ALPHA_GRID_2A",
     "DEFAULT_XORT_L",
+    "DEFAULT_XORT_L16_MAX_WORKERS",
+    "DEFAULT_XORT_MAX_DEQUANT_BYTES",
     "DEFAULT_XORT_PREFILL_DEQUANT_MIN_M",
     "FP4_PALETTES",
     "MASKS_BY_L",
@@ -2563,6 +3086,7 @@ __all__ = [
     "XORT_VALID_LUT_MODES",
     "XortQuantStats",
     "build_decoded_states_np",
+    "dequantize_xor_trellis_active_experts_metal",
     "dequantize_xor_trellis_metal",
     "dequantize_xor_trellis_np",
     "gather_qmm_xor_trellis",

@@ -750,6 +750,8 @@ class FastGptOssEngine:
         hd = int(self.model.hd)
         start_pos = start_depth * ct
         cur_parent = parent_key
+        if any(lc.get("qcache") is not None for lc in c1):
+            return start_pos
         for d in range(start_depth + 1, n_full_chunks + 1):
             c_start = (d - 1) * ct
             c_end = d * ct
@@ -792,6 +794,40 @@ class FastGptOssEngine:
         if hasattr(self.model, "_last_hf_2d"):
             self.model._last_hf_2d = None
         return start_pos
+
+    def _prefill_b1_suffix(
+        self,
+        tok_ids: Sequence[int],
+        c1: list[dict[str, Any]],
+    ) -> Any:
+        """Prefill a `B=1` suffix via bounded chunked `forward_b1` (`<= 1024` SWA mask guard)."""
+        import mlx.core as mx
+
+        ids = [int(t) for t in tok_ids]
+        n = len(ids)
+        if bool(getattr(self.model, "_supports_chunked_prefill", False)):
+            return self.model.forward_b1(mx.array(ids, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+        from fast_shared.runtime_lessons import resolve_prefill_chunk_size
+
+        eff_chunk = resolve_prefill_chunk_size(
+            total_tokens=n,
+            is_moe=True,
+            hidden_size=int(getattr(self.model, "H", 2880)),
+            env_var="FAST_GPT_OSS_PREFILL_CHUNK",
+            low_ram_chunk=1024,
+            high_ram_chunk=1024,
+        )
+        if n <= eff_chunk:
+            return self.model.forward_b1(mx.array(ids, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+        lg_last: Any = None
+        for s0 in range(0, n, eff_chunk):
+            s1 = min(n, s0 + eff_chunk)
+            lg_last = self.model.forward_b1(
+                mx.array(ids[s0:s1], dtype=mx.int32)[None, :], c1, last_only=True
+            )[0]
+            if s1 < n:
+                mx.eval(lg_last)  # guard: allow-eval
+        return lg_last
 
     def _prepare_b1_cache_with_tree(
         self,
@@ -1604,7 +1640,7 @@ class FastGptOssEngine:
 
         # Case 1: Explicit two-phase budgeted Harmony reasoning (`analysis_budget > 0`) for constrained & unconstrained!
         if explicit_two_phase:
-            lg_2d = self.model.forward_b1(mx.array(suf, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+            lg_2d = self._prefill_b1_suffix(suf, c1)
             eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
             t_pp = time.perf_counter() - t0
             t_dec0 = time.perf_counter()
@@ -1769,7 +1805,7 @@ class FastGptOssEngine:
             if ff0:
                 ff_skipped += len(ff0)
             suf_eff = suf + ff0
-            lg_2d = self.model.forward_b1(mx.array(suf_eff, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+            lg_2d = self._prefill_b1_suffix(suf_eff, c1)
             eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p, has_grammar=True)
             t_pp = time.perf_counter() - t0
             t_dec0 = time.perf_counter()
@@ -1811,7 +1847,7 @@ class FastGptOssEngine:
             }
 
         # Case 3: Unconstrained generation (chat / multi-channel Harmony).
-        lg_2d = self.model.forward_b1(mx.array(suf, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+        lg_2d = self._prefill_b1_suffix(suf, c1)
         eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
         t_pp = time.perf_counter() - t0
         t_dec0 = time.perf_counter()

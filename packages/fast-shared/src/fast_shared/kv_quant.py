@@ -73,6 +73,7 @@ DEFAULT_DEFER_SEAL_STRIPE_TOKENS: int = 16384
 DEFAULT_SDPA_QTILE_SCORE_BYTES: int = 2200 * 1024 * 1024
 DEFAULT_SDPA_QTILE_TARGET_BYTES: int = 1024 * 1024 * 1024
 _LOG2E: float = 1.4426950408889634
+_LN2: float = math.log(2.0)
 
 
 def kv_dequant_eval_disabled() -> bool:
@@ -171,6 +172,52 @@ def should_defer_seal_bf16_kv(
     return headroom >= int(math.ceil(float(headroom_mult) * req))
 
 
+def _apply_learned_sinks_log2(
+    out: mx.array,
+    lse_log2: mx.array,
+    sinks: mx.array,
+) -> mx.array:
+    """Apply per-head learned attention sinks to `(out, lse_log2)` with 0 NaN on `-1e38` empty rows.
+
+    Rescales attention output by `sigmoid(lse_log2 * ln(2) - sinks)` so weights sum to
+    `Z / (Z + exp(sinks))` exactly matching `mx.fast.scaled_dot_product_attention(..., sinks=sinks)`.
+    """
+    lse_f32 = lse_log2.astype(mx.float32)  # guard: allow-fp32
+    if lse_f32.ndim == out.ndim - 1:
+        lse_f32 = mx.expand_dims(lse_f32, axis=-1)
+    sinks_f32 = sinks.astype(mx.float32)  # guard: allow-fp32
+    if sinks_f32.ndim == 1:
+        sinks_f32 = sinks_f32.reshape(1, -1, 1, 1)
+    zero_f = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
+    valid = lse_f32 > mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+    lse_ln = lse_f32 * mx.array(_LN2, dtype=mx.float32)  # guard: allow-fp32
+    delta = mx.where(valid, lse_ln - sinks_f32, zero_f)
+    gate = mx.where(valid, mx.sigmoid(delta), zero_f)
+    return (out.astype(mx.float32) * gate).astype(out.dtype)  # guard: allow-fp32
+
+
+def _merge_lse_log2(lse1: mx.array, lse2: mx.array) -> mx.array:
+    """Combine two base-2 LSE tensors safely across `-1e38` empty-row sentinels."""
+    l1 = lse1.astype(mx.float32)  # guard: allow-fp32
+    l2 = lse2.astype(mx.float32)  # guard: allow-fp32
+    if l1.ndim == 3:
+        l1 = mx.expand_dims(l1, axis=-1)
+    if l2.ndim == 3:
+        l2 = mx.expand_dims(l2, axis=-1)
+    thresh = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+    neg_big = mx.array(-1e38, dtype=mx.float32)  # guard: allow-fp32
+    safe_neg = mx.array(-100.0, dtype=mx.float32)  # guard: allow-fp32
+    v1 = l1 > thresh
+    v2 = l2 > thresh
+    both = v1 & v2
+    m = mx.maximum(l1, l2)
+    d1 = mx.where(both, l1 - m, safe_neg)
+    d2 = mx.where(both, l2 - m, safe_neg)
+    ln2 = mx.array(_LN2, dtype=mx.float32)  # guard: allow-fp32
+    both_lse = m + mx.log(mx.exp(d1 * ln2) + mx.exp(d2 * ln2)) * mx.array(_LOG2E, dtype=mx.float32)  # guard: allow-fp32
+    return mx.where(both, both_lse, mx.where(v1, l1, mx.where(v2, l2, neg_big)))
+
+
 def _sdpa_prefill_maybe_qtiled(
     q: mx.array,
     k: mx.array,
@@ -181,6 +228,7 @@ def _sdpa_prefill_maybe_qtiled(
     force_fused_d256: bool,
     score_bytes_threshold: int = DEFAULT_SDPA_QTILE_SCORE_BYTES,
     target_bytes: int = DEFAULT_SDPA_QTILE_TARGET_BYTES,
+    sinks: mx.array | None = None,
 ) -> mx.array:
     """Run prefill SDPA, sub-tiling `Q` on large unfused Apple9 `D>=256` calls to cap score-matrix RAM.
 
@@ -188,6 +236,7 @@ def _sdpa_prefill_maybe_qtiled(
     matrices (`2.4 GB` at `S_q=2048, L=32K`; `4.8 GB` at `L=65K`). Sub-tiling `Q` into `256/512`
     causal tiles cuts peak SDPA RAM `5.2x-5.4x` while preserving exact `0.0` ULP causal parity.
     """
+    sinks_dt = None if sinks is None else (sinks if sinks.dtype == q.dtype else sinks.astype(q.dtype))
     if force_fused_d256:
         _, h_q_ff, s_len_ff, d_ff = map(int, q.shape)
         h_kv_ff = max(1, int(k.shape[1]))
@@ -200,9 +249,11 @@ def _sdpa_prefill_maybe_qtiled(
             dtype=q.dtype,
             is_gpu=(getattr(dev_ff, "type", dev_ff) == mx.DeviceType.gpu),
         ):
-            return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, force_fused=True)
+            return mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=scale, mask=mask, sinks=sinks_dt, force_fused=True
+            )
     if _is_apple10_gpu_active():
-        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, sinks=sinks_dt)
     b, h_q, s_len, d = map(int, q.shape)
     kv_len = int(k.shape[2])
     # Unfused causal SDPA materializes FP32 (4 B/elem) attention score matrices.
@@ -238,11 +289,12 @@ def _sdpa_prefill_maybe_qtiled(
                     v[:, :, : q_base + q1, :],
                     scale=scale,
                     mask=(None if (q1 - q0) == 1 else "causal"),
+                    sinks=sinks_dt,
                 )
                 mx.eval(out_t)  # guard: allow-eval
                 parts.append(out_t)
             return mx.concatenate(parts, axis=2)
-    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, sinks=sinks_dt)
 
 KVMode = Literal["bf16", "q8", "q4_quarot"]
 VALID_KV_MODES: frozenset[str] = frozenset({"bf16", "q8", "q4_quarot"})
@@ -686,10 +738,14 @@ def fused_quantized_sdpa(
     row_hot_lens: mx.array | Sequence[int] | None = None,
     row_q_lens: mx.array | Sequence[int] | None = None,
     return_lse: bool = False,
+    sinks: mx.array | None = None,
 ) -> mx.array | tuple[mx.array, mx.array]:
     """Zero-dequantized-KV SDPA using Split-K Metal FlashDecoding (`fs-1dob`, `fs-k7w2`) or `mx.quantized_matmul`."""
     if seq_lens is not None and row_ends is not None:
         raise ValueError("Pass either seq_lens or row_ends, not both")
+    if sinks is not None and return_lse:
+        raise ValueError("return_lse=True cannot be combined with sinks (apply sinks after LSE merge)")
+    need_lse = bool(return_lse or sinks is not None)
 
     from ._kv_decode_metal import (  # noqa: PLC0415
         can_use_flash_decode_quant_gqa_metal,
@@ -714,9 +770,9 @@ def fused_quantized_sdpa(
         row_starts=row_starts,
         row_ends=row_ends,
         row_hot_lens=row_hot_lens,
-        return_lse=return_lse,
+        return_lse=need_lse,
     ):
-        return flash_decode_quant_gqa_metal(
+        m_res = flash_decode_quant_gqa_metal(
             queries,
             q_keys,
             q_values,
@@ -733,8 +789,12 @@ def fused_quantized_sdpa(
             row_starts=row_starts,
             row_ends=row_ends,
             row_hot_lens=row_hot_lens,
-            return_lse=return_lse,
+            return_lse=need_lse,
         )
+        if sinks is not None:
+            assert isinstance(m_res, tuple)
+            return _apply_learned_sinks_log2(m_res[0], m_res[1], sinks)
+        return m_res
 
     b, n_q, l_q, d = map(int, queries.shape)
     n_kv = int(q_keys[0].shape[1])
@@ -827,7 +887,7 @@ def fused_quantized_sdpa(
         else:
             scores = scores + m.astype(scores.dtype)
 
-    if return_lse or has_ragged:
+    if need_lse or has_ragged:
         probs, lse_log2 = _scores_softmax_and_lse(scores, valid_bool=valid_bool, out_dtype=queries.dtype)
     else:
         if valid_bool is not None:
@@ -865,6 +925,9 @@ def fused_quantized_sdpa(
         out = out.reshape(b, n_q, l_q, d)
         if lse_log2 is not None:
             lse_log2 = lse_log2.reshape(b, n_q, l_q, 1)
+    if sinks is not None:
+        assert lse_log2 is not None
+        return _apply_learned_sinks_log2(out, lse_log2, sinks)
     if return_lse:
         assert lse_log2 is not None
         return out, lse_log2
@@ -898,11 +961,14 @@ def fused_quantized_sdpa_shared_prefix(
     suffix_row_ends: mx.array | Sequence[int] | None = None,
     suffix_row_hot_lens: mx.array | Sequence[int] | None = None,
     suffix_row_q_lens: mx.array | Sequence[int] | None = None,
+    sinks: mx.array | None = None,
 ) -> mx.array:
     """Zero-copy 2-pass Hydragen decode attention over `[1, H_kv, L_shared, ...]` prefix + `[B, H_kv, L_suf, ...]` suffix.
 
     Reads the shared prefix once without `mx.repeat` (`B*x` shared-prefix KV RAM savings) and combines
-    prefix + per-slot suffix via exact FP32 online-softmax base-2 LSE merge (`fs-k7w2`).
+    prefix + per-slot suffix via exact FP32 online-softmax base-2 LSE merge (`fs-k7w2`). When
+    `sinks` is provided, both passes run with `sinks=None, return_lse=True` and `_apply_learned_sinks_log2`
+    is applied strictly ONCE to the merged `(out, lse_merged_log2)` (zero double-counting).
     """
     from ._kv_decode_metal import merge_attention_lse_log2  # noqa: PLC0415
 
@@ -925,6 +991,7 @@ def fused_quantized_sdpa_shared_prefix(
     lse_pre: mx.array | None = None
     if has_shared:
         pre_seq_lens = [int(shared_seq_len)] * b if shared_seq_len is not None else None
+        need_pre_lse = bool(has_suffix or sinks is not None)
         if has_shared_q:
             assert shared_q_keys is not None and shared_q_values is not None
             pre_res = fused_quantized_sdpa(
@@ -942,11 +1009,15 @@ def fused_quantized_sdpa_shared_prefix(
                 k_hot_bf16=shared_k_hot_bf16 if has_shared_hot else None,
                 v_hot_bf16=shared_v_hot_bf16 if has_shared_hot else None,
                 seq_lens=pre_seq_lens,
-                return_lse=has_suffix,
+                return_lse=need_pre_lse,
+                sinks=None,
             )
-            if has_suffix:
+            if need_pre_lse:
                 assert isinstance(pre_res, tuple)
                 o_pre, lse_pre = pre_res
+                if not has_suffix:
+                    assert sinks is not None
+                    return _apply_learned_sinks_log2(o_pre, lse_pre, sinks)
             else:
                 assert isinstance(pre_res, mx.array)
                 return pre_res
@@ -964,9 +1035,10 @@ def fused_quantized_sdpa_shared_prefix(
                 seq_lens=pre_seq_lens,
             )
             if not has_suffix:
-                return o_pre
+                return _apply_learned_sinks_log2(o_pre, lse_pre, sinks) if sinks is not None else o_pre
 
     # Pass 2: Per-Slot Suffix (`B` slots, ragged & causal aware)
+    need_suf_lse = bool(has_shared or sinks is not None)
     if has_suffix_q:
         assert suffix_q_keys is not None and suffix_q_values is not None
         suf_res = fused_quantized_sdpa(
@@ -988,9 +1060,13 @@ def fused_quantized_sdpa_shared_prefix(
             row_ends=suffix_row_ends,
             row_hot_lens=suffix_row_hot_lens,
             row_q_lens=suffix_row_q_lens,
-            return_lse=has_shared,
+            return_lse=need_suf_lse,
+            sinks=None,
         )
         if not has_shared:
+            if sinks is not None:
+                assert isinstance(suf_res, tuple)
+                return _apply_learned_sinks_log2(suf_res[0], suf_res[1], sinks)
             assert isinstance(suf_res, mx.array)
             return suf_res
         assert isinstance(suf_res, tuple)
@@ -1012,10 +1088,14 @@ def fused_quantized_sdpa_shared_prefix(
             row_q_lens=suffix_row_q_lens,
         )
         if not has_shared:
-            return o_suf
+            return _apply_learned_sinks_log2(o_suf, lse_suf, sinks) if sinks is not None else o_suf
 
     assert o_pre is not None and lse_pre is not None
-    return merge_attention_lse_log2(o_pre, lse_pre, o_suf, lse_suf, out_dtype=queries.dtype)
+    merged = merge_attention_lse_log2(o_pre, lse_pre, o_suf, lse_suf, out_dtype=queries.dtype)
+    if sinks is not None:
+        lse_merged_log2 = _merge_lse_log2(lse_pre, lse_suf)
+        return _apply_learned_sinks_log2(merged, lse_merged_log2, sinks)
+    return merged
 
 
 class QuantizedKVCache:
@@ -2421,6 +2501,7 @@ class QuantizedKVCache:
         row_hot_lens: mx.array | Sequence[int] | None = None,
         active_mask: Sequence[bool] | Sequence[int] | None = None,
         valid_lengths: mx.array | Sequence[int] | None = None,
+        sinks: mx.array | None = None,
     ) -> mx.array:
         """Write `(k_new, v_new)` and execute fused FlashDecoding for `s_len <= max_fused_q_len` else NAX Flash SDPA.
 
@@ -2473,6 +2554,7 @@ class QuantizedKVCache:
                         dtype=q.dtype,
                         is_gpu=(getattr(dev_d, "type", dev_d) == mx.DeviceType.gpu),
                     ),
+                    sinks=sinks,
                 )
         use_ragged_vlen = valid_lengths is not None and (
             self.row_ends is not None or not isinstance(mask, mx.array)
@@ -2551,6 +2633,7 @@ class QuantizedKVCache:
                     suffix_row_ends=eff_suf_ends,
                     suffix_row_hot_lens=eff_suf_hot,
                     suffix_row_q_lens=eff_row_q_lens,
+                    sinks=sinks,
                 )
 
             eff_ends = (
@@ -2573,7 +2656,7 @@ class QuantizedKVCache:
                         return mx.zeros_like(q)
                     k_bf, v_bf = self.fetch_dequantized(out_dtype=q.dtype)
                     if has_ragged:
-                        out_bf, _ = _bf16_sdpa_with_lse(
+                        out_bf, lse_bf = _bf16_sdpa_with_lse(
                             q,
                             k_bf,
                             v_bf,
@@ -2583,8 +2666,11 @@ class QuantizedKVCache:
                             row_ends=eff_ends,
                             row_q_lens=eff_row_q_lens,
                         )
-                        return out_bf
-                    return mx.fast.scaled_dot_product_attention(q, k_bf, v_bf, scale=scale, mask=eff_mask)
+                        return _apply_learned_sinks_log2(out_bf, lse_bf, sinks) if sinks is not None else out_bf
+                    sinks_dt = None if sinks is None else (sinks if sinks.dtype == q.dtype else sinks.astype(q.dtype))
+                    return mx.fast.scaled_dot_product_attention(
+                        q, k_bf, v_bf, scale=scale, mask=eff_mask, sinks=sinks_dt
+                    )
                 assert self.k_w is not None and self.k_s is not None and self.k_b is not None
                 assert self.v_w is not None and self.v_s is not None and self.v_b is not None
                 k_sk = self.k_sink[:, :, : self.sink_len, :] if (self.sink_len > 0 and self.k_sink is not None) else None
@@ -2609,6 +2695,7 @@ class QuantizedKVCache:
                     row_ends=eff_ends,
                     row_hot_lens=eff_hot,
                     row_q_lens=eff_row_q_lens,
+                    sinks=sinks,
                 )
                 assert isinstance(res, mx.array)
                 return res
@@ -2627,6 +2714,7 @@ class QuantizedKVCache:
                 row_starts=row_starts,
                 row_ends=eff_ends,
                 row_q_lens=eff_row_q_lens,
+                sinks=sinks,
             )
             assert isinstance(res, mx.array)
             return res
@@ -2727,6 +2815,7 @@ class QuantizedKVCache:
                     scale=scale,
                     mask=m_ch,
                     force_fused_d256=force_fused_d256,
+                    sinks=sinks,
                 )
                 del k_ch, v_ch
                 mx.eval(out_ch)  # guard: allow-eval
@@ -2741,6 +2830,7 @@ class QuantizedKVCache:
             scale=scale,
             mask=prefill_mask,
             force_fused_d256=force_fused_d256,
+            sinks=sinks,
         )
         if should_flush:
             del k_dq, v_dq

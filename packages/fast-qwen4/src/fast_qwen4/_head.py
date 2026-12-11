@@ -11,6 +11,7 @@ from fast_shared.cold_head import (
     SafeTensorMMap,
     _TILE_ROWS,
     _mlx_tensor,
+    logit_tile_stats as _logit_tile,
     restore_fp8,
 )
 
@@ -150,25 +151,6 @@ def _bf16_tiles_kernel():
             }
         """,
     )
-
-
-def _logit_tile(y, start, telemetry, valid_mask):
-    best_idx = mx.argmax(y)
-    best = mx.max(y)
-    win = mx.where(mx.any(mx.isnan(y)), -1, best_idx.astype(mx.int32) + start)
-    if not telemetry:
-        return win, best.reshape(1)
-    f = y.astype(mx.float32)
-    second = mx.max(mx.where(mx.arange(y.size) == best_idx, -mx.inf, f))
-    lse = mx.logsumexp(f)
-    center = mx.where(mx.isfinite(best), best, 0)
-    shift = f - center
-    p = mx.exp(f - lse)
-    entropy = lse - center - mx.sum(p * mx.where(mx.isfinite(shift), shift, 0))
-    valid = (
-        lse if valid_mask is None else mx.logsumexp(mx.where(valid_mask, f, -mx.inf))
-    )
-    return win, mx.stack((best.astype(mx.float32), second, lse, entropy, valid))
 
 
 def _argmax_bf16_single_pass(

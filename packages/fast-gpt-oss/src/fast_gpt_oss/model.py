@@ -81,6 +81,96 @@ def _f32_to_u32(val: float) -> int:
     return int(np.array([val], dtype=np.float32).view(np.uint32)[0])
 
 
+def _scan_shard_headers(
+    shards: Sequence[str],
+) -> tuple[dict[str, str], dict[str, tuple[str, tuple[int, ...]]]]:
+    """Read ONLY binary safetensors JSON headers (0 tensor bytes read).
+
+    Returns ``(key_to_shard, key_meta)`` where ``key_meta[k] = (dtype_str, shape_tuple)``.
+    """
+    key_to_shard: dict[str, str] = {}
+    key_meta: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for sp in shards:
+        with open(sp, "rb") as fp:
+            hdr_raw = fp.read(8)
+            if len(hdr_raw) != 8:
+                raise ValueError(f"Truncated safetensors header in {sp}")
+            hdr_len = struct.unpack("<Q", hdr_raw)[0]
+            if hdr_len <= 0 or hdr_len > (64 << 20):
+                raise ValueError(f"Invalid safetensors header length {hdr_len} in {sp}")
+            hdr = json.loads(fp.read(hdr_len).decode("utf-8"))
+            if not isinstance(hdr, dict):
+                raise ValueError(f"Invalid safetensors JSON header in {sp}")
+            for k, entry in hdr.items():
+                if k == "__metadata__" or not isinstance(entry, dict):
+                    continue
+                ks = str(k)
+                key_to_shard[ks] = sp
+                dtype_s = str(entry.get("dtype", ""))
+                shape_t = tuple(int(d) for d in (entry.get("shape") or ()))
+                key_meta[ks] = (dtype_s, shape_t)
+    return key_to_shard, key_meta
+
+
+def validate_omx_xort_metadata(
+    raw_config: dict[str, Any],
+    *,
+    num_layers: int,
+    num_experts: int,
+) -> dict[str, Any] | None:
+    """Fail-closed validation for ``config.json['omx_xort']`` (``omx_xort_v1`` ABI)."""
+    omx = raw_config.get("omx_xort")
+    if omx is None:
+        return None
+    if not isinstance(omx, dict):
+        raise ValueError(f"config.json['omx_xort'] must be a dict, got {type(omx).__name__}")
+
+    fmt = omx.get("format")
+    if fmt != "omx_xort_v1":
+        raise ValueError(f"Unsupported omx_xort format={fmt!r}; expected 'omx_xort_v1'")
+
+    xort_l = omx.get("xort_L")
+    if isinstance(xort_l, bool) or not isinstance(xort_l, int) or xort_l not in (12, 14, 16):
+        raise ValueError(f"Invalid omx_xort.xort_L={xort_l!r}; expected one of (12, 14, 16)")
+
+    from fast_shared.moe_xort_mixed_metal import (
+        normalize_gu_layout,
+        normalize_hot_format,
+        normalize_moe_act,
+    )
+
+    hot_format = normalize_hot_format(omx.get("hot_format", "none"))
+    gu_layout = normalize_gu_layout(omx.get("gu_layout", "split"))
+    act = normalize_moe_act(omx.get("act", "clamped_swiglu"))
+
+    n_hot_raw = omx.get("n_hot_per_layer")
+    if not isinstance(n_hot_raw, (list, tuple)) or len(n_hot_raw) != int(num_layers):
+        raise ValueError(
+            f"omx_xort.n_hot_per_layer must be a list of length num_layers={num_layers}, "
+            f"got {type(n_hot_raw).__name__} len={len(n_hot_raw) if isinstance(n_hot_raw, (list, tuple)) else 'N/A'}"
+        )
+    n_hot_per_layer: list[int] = []
+    for li, val in enumerate(n_hot_raw):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > int(num_experts):
+            raise ValueError(
+                f"Invalid omx_xort.n_hot_per_layer[{li}]={val!r}; expected int in [0, {num_experts}]"
+            )
+        if val > 0 and hot_format == "none":
+            raise ValueError(
+                f"omx_xort.n_hot_per_layer[{li}]={val} > 0 requires hot_format != 'none'"
+            )
+        n_hot_per_layer.append(int(val))
+
+    out = dict(omx)
+    out["format"] = "omx_xort_v1"
+    out["xort_L"] = int(xort_l)
+    out["hot_format"] = hot_format
+    out["gu_layout"] = gu_layout
+    out["act"] = act
+    out["n_hot_per_layer"] = n_hot_per_layer
+    return out
+
+
 def _peek_all_checkpoint_keys(model_dir: Path, shards: Sequence[str]) -> set[str] | None:
     """Inspect expected tensor keys from `model.safetensors.index.json` or binary headers (0 tensor bytes read)."""
     idx_file = model_dir / "model.safetensors.index.json"
@@ -331,9 +421,16 @@ def pack_gpt_oss_layer_tensors(
     f32_dtype: Any = np.float32,
     bf16_dtype: Any | None = None,
     allow_quantized_router: bool = True,
+    omx_xort_meta: dict[str, Any] | None = None,
+    num_local_experts: int | None = None,
+    intermediate_size: int | None = None,
+    swiglu_limit: float = 7.0,
+    swiglu_alpha: float = 1.702,
 ) -> dict[str, Any]:
     """Pack QKV projections and Expert Gate+Up projections for a single layer.
 
+    Supports both legacy MXFP4 checkpoints and unified ``omx_xort_v1`` (``uniform-xort`` /
+    ``omx-xort``) checkpoints produced by ``fast_gpt_oss.packager``.
     Works identically on both NumPy arrays (for zero-GPU CPU tests) and MLX arrays.
     """
     p = f"model.layers.{layer_idx}."
@@ -403,28 +500,152 @@ def pack_gpt_oss_layer_tensors(
             stacklevel=3,
         )
 
-    gu_w = _concat_arrays(
-        [
-            weights[p + "mlp.experts.gate_proj.weight"],
-            weights[p + "mlp.experts.up_proj.weight"],
-        ],
-        axis=1,
+    exp = p + "mlp.experts."
+    has_omx_keys = any(
+        k in weights
+        for k in (
+            exp + "gate_up_proj.xort_packed",
+            exp + "gate_up_proj.hot_weight",
+            exp + "down_proj.xort_packed",
+            exp + "down_proj.hot_weight",
+        )
     )
-    gu_s = _concat_arrays(
-        [
-            weights[p + "mlp.experts.gate_proj.scales"],
-            weights[p + "mlp.experts.up_proj.scales"],
-        ],
-        axis=1,
-    )
-    gu_bias = _concat_arrays(
-        [
-            weights[p + "mlp.experts.gate_proj.bias"],
-            weights[p + "mlp.experts.up_proj.bias"],
-        ],
-        axis=1,
-        dtype=f16_dtype,
-    )
+    is_omx_layer = (omx_xort_meta is not None) or has_omx_keys
+
+    omx_moe: Any | None = None
+    gu_w: Any | None = None
+    gu_s: Any | None = None
+    gu_bias: Any | None = None
+    dn_w: Any | None = None
+    dn_s: Any | None = None
+    dn_bias: Any | None = None
+
+    if is_omx_layer:
+        if omx_xort_meta is None:
+            raise ValueError(
+                f"Layer {layer_idx} contains oMX-XORT expert tensors without config.json['omx_xort'] metadata"
+            )
+        from fast_shared.moe_xort_mixed_metal import OmxXortMoEWeights
+
+        n_hot = int(omx_xort_meta["n_hot_per_layer"][layer_idx])
+        hot_format = str(omx_xort_meta["hot_format"])
+        xort_l = int(omx_xort_meta["xort_L"])
+        gu_layout = str(omx_xort_meta["gu_layout"])
+        act = str(omx_xort_meta["act"])
+
+        gu_w_hot = weights.get(exp + "gate_up_proj.hot_weight")
+        gu_s_hot = weights.get(exp + "gate_up_proj.hot_scales")
+        gu_b_hot = weights.get(exp + "gate_up_proj.hot_biases")
+        dn_w_hot = weights.get(exp + "down_proj.hot_weight")
+        dn_s_hot = weights.get(exp + "down_proj.hot_scales")
+        dn_b_hot = weights.get(exp + "down_proj.hot_biases")
+
+        gu_xp = weights.get(exp + "gate_up_proj.xort_packed")
+        gu_xm = weights.get(exp + "gate_up_proj.xort_meta")
+        dn_xp = weights.get(exp + "down_proj.xort_packed")
+        dn_xm = weights.get(exp + "down_proj.xort_meta")
+
+        eff_n_experts = (
+            int(num_local_experts)
+            if num_local_experts is not None
+            else int(r_w.shape[0])
+        )
+        e_cold = eff_n_experts - n_hot
+        if n_hot > 0:
+            if gu_w_hot is None or gu_s_hot is None or dn_w_hot is None or dn_s_hot is None:
+                raise ValueError(
+                    f"Layer {layer_idx} expects n_hot={n_hot} ({hot_format}) hot expert tensors"
+                )
+            if hot_format == "affine_q4_g64" and (gu_b_hot is None or dn_b_hot is None):
+                raise ValueError(
+                    f"Layer {layer_idx} hot_format='affine_q4_g64' requires hot_biases tensors"
+                )
+            if int(gu_w_hot.shape[0]) != n_hot or int(dn_w_hot.shape[0]) != n_hot:
+                raise ValueError(
+                    f"Layer {layer_idx} hot expert count mismatch: expected n_hot={n_hot}, "
+                    f"got gu={gu_w_hot.shape[0]}, dn={dn_w_hot.shape[0]}"
+                )
+        if e_cold > 0:
+            if gu_xp is None or gu_xm is None or dn_xp is None or dn_xm is None:
+                raise ValueError(
+                    f"Layer {layer_idx} expects e_cold={e_cold} xort_packed/xort_meta tensors"
+                )
+            if int(gu_xp.shape[0]) != e_cold or int(dn_xp.shape[0]) != e_cold:
+                raise ValueError(
+                    f"Layer {layer_idx} cold XORT expert count mismatch: expected e_cold={e_cold}, "
+                    f"got gu={gu_xp.shape[0]}, dn={dn_xp.shape[0]}"
+                )
+
+        if gu_xp is not None:
+            gu_n_dim = int(gu_xp.shape[1])
+        elif gu_w_hot is not None:
+            gu_n_dim = int(gu_w_hot.shape[1])
+        else:
+            raise ValueError(f"Layer {layer_idx} has neither hot nor cold gate_up expert weights")
+        if gu_n_dim <= 0 or gu_n_dim % 2 != 0:
+            raise ValueError(f"Layer {layer_idx} invalid gate_up out_dim={gu_n_dim}")
+        eff_interm = gu_n_dim // 2
+        if intermediate_size is not None and int(intermediate_size) != eff_interm:
+            raise ValueError(
+                f"Layer {layer_idx} intermediate_size mismatch: config={intermediate_size}, tensor={eff_interm}"
+            )
+
+        gu_bias_raw = weights.get(exp + "gate_up_proj.bias")
+        dn_bias_raw = weights.get(exp + "down_proj.bias")
+        bias_dt = bf16_dtype if bf16_dtype is not None else f16_dtype
+        gu_bias = _as_dtype(gu_bias_raw, bias_dt) if gu_bias_raw is not None else None
+        dn_bias = _as_dtype(dn_bias_raw, bias_dt) if dn_bias_raw is not None else None
+
+        omx_moe = OmxXortMoEWeights(
+            k_dim=int(hidden_size),
+            interm_dim=int(eff_interm),
+            num_experts=int(eff_n_experts),
+            n_hot=int(n_hot),
+            hot_format=hot_format,
+            L=int(xort_l),
+            act=act,
+            gu_layout=gu_layout,
+            swiglu_limit=float(swiglu_limit),
+            swiglu_alpha=float(swiglu_alpha),
+            gu_w_hot=gu_w_hot,
+            gu_s_hot=gu_s_hot,
+            gu_b_hot=gu_b_hot,
+            gu_xort_packed=gu_xp,
+            gu_xort_meta=gu_xm,
+            dn_w_hot=dn_w_hot,
+            dn_s_hot=dn_s_hot,
+            dn_b_hot=dn_b_hot,
+            dn_xort_packed=dn_xp,
+            dn_xort_meta=dn_xm,
+            gu_bias=gu_bias,
+            dn_bias=dn_bias,
+        )
+    else:
+        gu_w = _concat_arrays(
+            [
+                weights[exp + "gate_proj.weight"],
+                weights[exp + "up_proj.weight"],
+            ],
+            axis=1,
+        )
+        gu_s = _concat_arrays(
+            [
+                weights[exp + "gate_proj.scales"],
+                weights[exp + "up_proj.scales"],
+            ],
+            axis=1,
+        )
+        gu_bias = _concat_arrays(
+            [
+                weights[exp + "gate_proj.bias"],
+                weights[exp + "up_proj.bias"],
+            ],
+            axis=1,
+            dtype=f16_dtype,
+        )
+        dn_w = weights[exp + "down_proj.weight"]
+        dn_s = weights[exp + "down_proj.scales"]
+        dn_bias = _as_dtype(weights[exp + "down_proj.bias"], f16_dtype)
 
     in_ln_w = weights[p + "input_layernorm.weight"]
     pa_ln_w = weights[p + "post_attention_layernorm.weight"]
@@ -470,12 +691,13 @@ def pack_gpt_oss_layer_tensors(
         "r_bits": r_bits,
         "r_gs": r_gs,
         "_r_quant_checked": bool(r_quant),
+        "omx_moe": omx_moe,
         "gu_w": gu_w,
         "gu_s": gu_s,
         "gu_bias": gu_bias,
-        "dn_w": weights[p + "mlp.experts.down_proj.weight"],
-        "dn_s": weights[p + "mlp.experts.down_proj.scales"],
-        "dn_bias": _as_dtype(weights[p + "mlp.experts.down_proj.bias"], f16_dtype),
+        "dn_w": dn_w,
+        "dn_s": dn_s,
+        "dn_bias": dn_bias,
     }
 
 
@@ -583,8 +805,169 @@ def _get_compiled_nax_moe_combine():
     return _COMPILED_NAX_MOE_COMBINE
 
 
+def snapshot_b1_swa_slots(
+    cache: Sequence[dict[str, Any]],
+    k_spec: int = 0,
+) -> dict[int, dict[str, Any]]:
+    """Capture chronological SWA-128 ring snapshots before speculative verification (`<= 128 KiB`/layer).
+
+    Preserves exact ``0.0`` ULP ring contents even after ``pos >= cap`` wraps and overwrites
+    oldest slots during draft verification.
+    """
+    import mlx.core as mx
+
+    if int(k_spec) < 0:
+        raise ValueError(f"k_spec must be >= 0, got {k_spec}")
+    backup: dict[int, dict[str, Any]] = {}
+    to_eval: list[Any] = []
+    for li, lc in enumerate(cache):
+        if lc.get("is_full", False):
+            continue
+        pos = int(lc["pos"])
+        idx = int(lc["idx"])
+        cap = int(lc["cap"])
+        valid = min(pos, cap)
+        if valid > 0:
+            ring_idx = mx.arange(idx - valid, idx, dtype=mx.int32) % cap
+            k_chrono = mx.contiguous(mx.take(lc["k"], ring_idx, axis=2))
+            v_chrono = mx.contiguous(mx.take(lc["v"], ring_idx, axis=2))
+            to_eval.extend((k_chrono, v_chrono))
+        else:
+            k_chrono = None
+            v_chrono = None
+        backup[li] = {
+            "pos": pos,
+            "idx": idx,
+            "cap": cap,
+            "valid": valid,
+            "k_chrono": k_chrono,
+            "v_chrono": v_chrono,
+            "k_spec": int(k_spec),
+        }
+    if to_eval:
+        mx.eval(*to_eval)  # guard: allow-eval
+    return backup
+
+
+def rewind_b1_cache(
+    cache: Sequence[dict[str, Any]],
+    new_pos: int,
+    swa_backup: dict[int, dict[str, Any]] | None = None,
+) -> None:
+    """Rewind a `B=1` cache (FP16 full, Q4 `QuantizedKVCache` full, and circular SWA-128) to `new_pos`.
+
+    Supports both full speculative rejection (`new_pos == base_pos`) and partial acceptance
+    (`base_pos < new_pos < cur_pos`) at `0.0` ULP exactness even when `pos >= 128` wrapped the ring.
+    Fails closed with `ValueError` if a wrapped SWA ring is rewound without a valid `swa_backup`.
+    """
+    import mlx.core as mx
+
+    tgt = int(new_pos)
+    if tgt < 0:
+        raise ValueError(f"new_pos must be >= 0, got {tgt}")
+
+    to_eval: list[Any] = []
+    for li, lc in enumerate(cache):
+        cur_pos = int(lc["pos"])
+        if tgt > cur_pos:
+            raise ValueError(f"Cannot rewind layer {li} forward from pos={cur_pos} to new_pos={tgt}")
+        if tgt == cur_pos:
+            continue
+
+        if lc.get("is_full", False):
+            qc = lc.get("qcache")
+            if qc is not None:
+                qc.rewind_to(tgt)
+                lc["pos"] = int(qc.offset)
+            else:
+                lc["pos"] = tgt
+            continue
+
+        cap = int(lc["cap"])
+        cur_idx = int(lc["idx"])
+        bk = swa_backup.get(li) if swa_backup is not None else None
+
+        if bk is not None:
+            base_pos = int(bk["pos"])
+            if tgt < base_pos:
+                if cur_pos > cap:
+                    raise ValueError(
+                        f"Cannot rewind wrapped SWA layer {li} to new_pos={tgt} < snapshot base_pos={base_pos}"
+                    )
+                bk = None
+            elif tgt == base_pos:
+                v_len = int(bk["valid"])
+                if v_len > 0:
+                    lc["k"][:, :, :v_len, :] = bk["k_chrono"]
+                    lc["v"][:, :, :v_len, :] = bk["v_chrono"]
+                    to_eval.extend((lc["k"], lc["v"]))
+                lc["pos"] = base_pos
+                lc["idx"] = v_len
+                continue
+            else:
+                # Partial speculative accept: base_pos < tgt < cur_pos
+                n_acc = tgt - base_pos
+                n_step = cur_pos - base_pos
+                if n_step > cap:
+                    raise ValueError(
+                        f"Cannot partially rewind SWA layer {li}: speculative step {n_step} > cap={cap}"
+                    )
+                cur_valid = min(cur_pos, cap)
+                cur_ring = mx.arange(cur_idx - cur_valid, cur_idx, dtype=mx.int32) % cap
+                acc_start = cur_valid - n_step
+                acc_idx = cur_ring[acc_start : acc_start + n_acc]
+                k_acc = mx.take(lc["k"], acc_idx, axis=2)
+                v_acc = mx.take(lc["v"], acc_idx, axis=2)
+                if int(bk["valid"]) > 0 and bk["k_chrono"] is not None:
+                    k_comb = mx.concatenate([bk["k_chrono"], k_acc], axis=2)
+                    v_comb = mx.concatenate([bk["v_chrono"], v_acc], axis=2)
+                else:
+                    k_comb, v_comb = k_acc, v_acc
+                new_valid = min(tgt, cap)
+                lc["k"][:, :, :new_valid, :] = k_comb[:, :, -new_valid:, :]
+                lc["v"][:, :, :new_valid, :] = v_comb[:, :, -new_valid:, :]
+                lc["pos"] = tgt
+                lc["idx"] = new_valid
+                to_eval.extend((lc["k"], lc["v"]))
+                continue
+
+        # Unwrapped rewind without backup
+        if cur_pos <= cap:
+            if tgt > 0:
+                keep_idx = mx.arange(cur_idx - cur_pos, cur_idx - cur_pos + tgt, dtype=mx.int32) % cap
+                k_keep = mx.contiguous(mx.take(lc["k"], keep_idx, axis=2))
+                v_keep = mx.contiguous(mx.take(lc["v"], keep_idx, axis=2))
+                lc["k"][:, :, :tgt, :] = k_keep
+                lc["v"][:, :, :tgt, :] = v_keep
+                to_eval.extend((lc["k"], lc["v"]))
+            lc["pos"] = tgt
+            lc["idx"] = tgt
+        else:
+            raise ValueError(
+                f"Cannot rewind wrapped SWA layer {li} (pos={cur_pos} > cap={cap}) without swa_backup"
+            )
+
+    if to_eval:
+        mx.eval(*to_eval)  # guard: allow-eval
+
+
+def _read_mmap_tensor_mx(mm: Any, key: str) -> Any:
+    """Read a single tensor from `SafeTensorMMap` into an MLX array (0 `mx.load` spike)."""
+    import mlx.core as mx
+    from fast_shared.cold_head import SAFETENSORS_DTYPES
+
+    t = mm.tensor(key)
+    dt = np.dtype(SAFETENSORS_DTYPES[t.kind])
+    dst = np.empty(t.shape, dtype=dt)
+    t.read_all_into(dst)
+    arr = mx.array(dst)
+    return arr.view(mx.bfloat16) if t.kind == "BF16" else arr
+
+
 class FastGptOssModel:
-    """Bare-metal MLX + Metal 4 MPP / Apple10 NAX model implementation for `openai/gpt-oss-20b`."""
+    """Bare-metal MLX + Metal 4 MPP / Apple10 NAX / oMX-XORT model implementation for `gpt-oss` (`20B` & `120B`)."""
+
+    _supports_chunked_prefill: bool = True
 
     def __init__(
         self,
@@ -595,7 +978,8 @@ class FastGptOssModel:
         tokenizer_json_path: str | Path | None = None,
         compile_kernels: bool = True,
         use_cold_lm_head: bool = True,
-        allow_quantized_router: bool = True,
+        allow_quantized_router: bool | None = None,
+        mmap_embed_tokens: bool | str = "auto",
     ) -> None:
         import mlx.core as mx
 
@@ -623,6 +1007,22 @@ class FastGptOssModel:
         self.scale_u32 = _f32_to_u32(self.scale)
         self.eps_arr = mx.array([self.eps], dtype=mx.float32)
 
+        self.omx_xort_meta = validate_omx_xort_metadata(
+            self.raw_config,
+            num_layers=self.num_layers,
+            num_experts=self.num_local_experts,
+        )
+        self.is_omx_xort = self.omx_xort_meta is not None
+
+        if isinstance(mmap_embed_tokens, bool):
+            self._use_mmap_embed = mmap_embed_tokens
+        elif str(mmap_embed_tokens).strip().lower() == "auto":
+            self._use_mmap_embed = bool(self.is_omx_xort or self.num_layers >= 32)
+        else:
+            raise ValueError(
+                f"Unsupported mmap_embed_tokens={mmap_embed_tokens!r}; expected bool or 'auto'"
+            )
+
         self.rope_freqs, self.rope_mscale = make_yarn_rope(
             dims=self.hd,
             base=self.config.rope_theta,
@@ -634,8 +1034,14 @@ class FastGptOssModel:
         self.mscale_arr = mx.array([self.rope_mscale], dtype=mx.float32)
 
         self._cold_lm_head: dict[str, Any] | None = None
+        self._mmap_embed: Any | None = None
         self._last_hf_2d: Any | None = None
-        self.allow_quantized_router = bool(allow_quantized_router)
+        # Fail-closed router precision guard on packed oMX-XORT checkpoints by default.
+        self.allow_quantized_router = (
+            (not self.is_omx_xort)
+            if allow_quantized_router is None
+            else bool(allow_quantized_router)
+        )
         self._load(
             vocab_out=vocab_out,
             vocab_remap_npz=vocab_remap_npz,
@@ -644,10 +1050,14 @@ class FastGptOssModel:
             allow_quantized_router=self.allow_quantized_router,
         )
 
-        # Infer actual MoE intermediate_size from packed down_proj if config omitted it.
-        dn_s0 = self.layers[0]["dn_s"]
+        # Infer actual MoE intermediate_size from packed down_proj / oMX-XORT if config omitted it.
+        dn_s0 = self.layers[0].get("dn_s")
+        omx0 = self.layers[0].get("omx_moe")
         if dn_s0 is not None and int(dn_s0.shape[-1]) * 32 != self.d_ff:
             self.d_ff = int(dn_s0.shape[-1]) * 32
+            self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
+        elif omx0 is not None and int(omx0.interm_dim) != self.d_ff:
+            self.d_ff = int(omx0.interm_dim)
             self.config = GptOssConfig.from_dict({**self.raw_config, "intermediate_size": self.d_ff})
 
         self._lidx4 = mx.arange(4, dtype=mx.uint32)
@@ -667,9 +1077,17 @@ class FastGptOssModel:
         self._moe_nax_bm64_min_tokens = MOE_NAX_BM64_MIN_TOKENS
         self._nax_params_cache: dict[tuple[int, int], Any] = {}
         self._fast_all_quant = bool(
-            self.emb_quant
+            (not self.is_omx_xort)
+            and (self._mmap_embed is None)
+            and self.emb_quant
             and self.lm_quant
-            and all(ld["qkv_quant"] and ld["o_quant"] and ld["r_quant"] for ld in self.layers)
+            and all(
+                (ld.get("omx_moe") is None)
+                and ld["qkv_quant"]
+                and ld["o_quant"]
+                and ld["r_quant"]
+                for ld in self.layers
+            )
         )
 
         self._kernels: dict[str, Any] | None = None
@@ -766,7 +1184,14 @@ class FastGptOssModel:
         use_cold_lm_head: bool = True,
         allow_quantized_router: bool = True,
     ) -> None:
-        """Stream safetensors shards one file at a time, releasing raw tensors + `mx.clear_cache()` per shard."""
+        """Stream safetensors shards one file at a time, releasing raw tensors + `mx.clear_cache()` per shard.
+
+        When ``_use_mmap_embed`` is enabled (auto on ``omx_xort`` or ``num_layers >= 32``),
+        inspects shard headers first and skips ``mx.load()`` on the shard owning
+        ``model.embed_tokens.weight``: attaches disk-backed ``MMapEmbeddingTable(nocache=True)``,
+        reads ``model.norm.weight`` via ``SafeTensorMMap(nocache=True)``, and loads only
+        ``kept_ids`` rows of ``lm_head`` via ``ColdLMHead(nocache=True).rows(kept_ids)``.
+        """
         import mlx.core as mx
 
         mdir = Path(self.model_dir)
@@ -774,7 +1199,14 @@ class FastGptOssModel:
         if not shards:
             raise FileNotFoundError(f"No .safetensors files found in {self.model_dir}")
 
-        all_keys = _peek_all_checkpoint_keys(mdir, shards)
+        key_to_shard: dict[str, str] = {}
+        key_meta: dict[str, tuple[str, tuple[int, ...]]] = {}
+        try:
+            key_to_shard, key_meta = _scan_shard_headers(shards)
+        except Exception:
+            key_to_shard, key_meta = {}, {}
+
+        all_keys = set(key_to_shard.keys()) if key_to_shard else _peek_all_checkpoint_keys(mdir, shards)
         embed_keys = {k for k in all_keys if k.startswith("model.embed_tokens.")} if all_keys else set()
         lm_keys = {k for k in all_keys if k.startswith("lm_head.")} if all_keys else set()
         layer_keys = [
@@ -788,19 +1220,193 @@ class FastGptOssModel:
         norm_loaded = False
         lm_loaded = False
         layers_by_idx: dict[int, dict[str, Any]] = {}
+        skip_mx_load_shards: set[str] = set()
+
+        # Zero-spike non-layer mmap path: never call mx.load() on the embed_tokens shard!
+        if self._use_mmap_embed and "model.embed_tokens.weight" in key_to_shard:
+            from fast_shared.cold_head import ColdLMHead, MMapEmbeddingTable, SafeTensorMMap
+
+            embed_shard = key_to_shard["model.embed_tokens.weight"]
+            skip_mx_load_shards.add(embed_shard)
+
+            emb_w_shape = key_meta["model.embed_tokens.weight"][1]
+            emb_s_shape = key_meta["model.embed_tokens.scales"][1] if "model.embed_tokens.scales" in key_meta else None
+            self.emb_quant, self.emb_bits, self.emb_gs = infer_affine_quant_spec(
+                emb_w_shape, emb_s_shape, self.H
+            )
+            self._mmap_embed = MMapEmbeddingTable(
+                embed_shard,
+                weight_key="model.embed_tokens.weight",
+                scales_key=("model.embed_tokens.scales" if self.emb_quant else None),
+                biases_key=("model.embed_tokens.biases" if self.emb_quant else None),
+                scales_path=key_to_shard.get("model.embed_tokens.scales"),
+                biases_path=key_to_shard.get("model.embed_tokens.biases"),
+                group_size=(int(self.emb_gs) if self.emb_quant else None),
+                bits=(int(self.emb_bits) if self.emb_quant else None),
+                out_dtype=mx.bfloat16,
+                nocache=True,
+            )
+            self.emb_w = None
+            self.emb_s = None
+            self.emb_b = None
+            emb_loaded = True
+
+            if "model.norm.weight" in key_to_shard:
+                norm_shard = key_to_shard["model.norm.weight"]
+                with SafeTensorMMap(norm_shard, nocache=True) as mm_norm:
+                    self.final_norm = _read_mmap_tensor_mx(mm_norm, "model.norm.weight").astype(mx.bfloat16)
+                mx.eval(self.final_norm)  # guard: allow-eval
+                norm_loaded = True
+
+            if "lm_head.weight" in key_to_shard:
+                lm_sources_mm: dict[str, tuple[str, str]] = {
+                    "weight": (key_to_shard["lm_head.weight"], "lm_head.weight"),
+                }
+                for raw_k, fld in (("lm_head.scales", "scales"), ("lm_head.biases", "biases")):
+                    if raw_k in key_to_shard:
+                        lm_sources_mm[fld] = (key_to_shard[raw_k], raw_k)
+                lm_w_shape = key_meta["lm_head.weight"][1]
+                lm_s_shape = key_meta["lm_head.scales"][1] if "lm_head.scales" in key_meta else None
+                self.lm_quant, self.lm_bits, self.lm_gs = infer_affine_quant_spec(
+                    lm_w_shape, lm_s_shape, self.H
+                )
+                self.full_vocab_size = int(lm_w_shape[0])
+                tok_vocab_sz = self._read_tokenizer_vocab_size(tokenizer_json_path)
+                effective_full = (
+                    min(self.full_vocab_size, tok_vocab_sz)
+                    if (tok_vocab_sz is not None and 0 < tok_vocab_sz < self.full_vocab_size)
+                    else self.full_vocab_size
+                )
+                self._tokenizer_vocab_size = tok_vocab_sz
+                kept_ids = self._resolve_kept_vocab_ids(
+                    vocab_out=vocab_out,
+                    vocab_remap_npz=vocab_remap_npz,
+                    tokenizer_json_path=tokenizer_json_path,
+                    tokenizer_vocab_size=tok_vocab_sz,
+                )
+                cold_spec = (
+                    {"group_size": int(self.lm_gs), "bits": int(self.lm_bits), "mode": "affine"}
+                    if self.lm_quant
+                    else None
+                )
+                loader_head = ColdLMHead(
+                    lm_sources_mm,
+                    self.full_vocab_size,
+                    spec=cold_spec,
+                    nocache=True,
+                )
+                try:
+                    if kept_ids is None or len(kept_ids) >= self.full_vocab_size:
+                        row_ids = np.arange(self.full_vocab_size, dtype=np.int32)
+                        self.new_to_old = row_ids
+                        self.old_to_new = row_ids
+                        sub = loader_head.rows(slice(0, self.full_vocab_size))
+                    else:
+                        row_ids = np.asarray(kept_ids, dtype=np.int32)
+                        self.new_to_old = row_ids
+                        self.old_to_new = np.full(self.full_vocab_size, -1, dtype=np.int32)
+                        self.old_to_new[row_ids] = np.arange(len(row_ids), dtype=np.int32)
+                        sub = loader_head.rows(row_ids)
+
+                    self.lm_w = sub.weight if self.lm_quant else sub.weight.astype(mx.float16)
+                    self.lm_s = (
+                        sub.scales.astype(mx.float16)
+                        if (self.lm_quant and sub.scales is not None)
+                        else None
+                    )
+                    self.lm_b = (
+                        sub.biases.astype(mx.float16)
+                        if (self.lm_quant and sub.biases is not None)
+                        else None
+                    )
+                    self.vocab_n = int(self.lm_w.shape[0])
+
+                    lm_eval: list[Any] = [self.lm_w]
+                    if self.lm_s is not None:
+                        lm_eval.append(self.lm_s)
+                    if self.lm_b is not None:
+                        lm_eval.append(self.lm_b)
+
+                    if self.vocab_n < effective_full:
+                        cold_ids = np.flatnonzero(
+                            (self.old_to_new[:effective_full] < 0)
+                        ).astype(np.int32)
+                        if use_cold_lm_head:
+                            self._cold_lm_head = {
+                                "cold_head": loader_head,
+                                "ids": cold_ids,
+                                "wired_bytes": loader_head.wired_bytes,
+                            }
+                            loader_head = None  # ownership transferred
+                        else:
+                            c_sub = loader_head.rows(cold_ids)
+                            cw = c_sub.weight if self.lm_quant else c_sub.weight.astype(mx.float16)
+                            cs = (
+                                c_sub.scales.astype(mx.float16)
+                                if (self.lm_quant and c_sub.scales is not None)
+                                else None
+                            )
+                            cb = (
+                                c_sub.biases.astype(mx.float16)
+                                if (self.lm_quant and c_sub.biases is not None)
+                                else None
+                            )
+                            self._cold_lm_head = {"w": cw, "s": cs, "b": cb, "ids": cold_ids}
+                            lm_eval.append(cw)
+                            if cs is not None:
+                                lm_eval.append(cs)
+                            if cb is not None:
+                                lm_eval.append(cb)
+                    else:
+                        self._cold_lm_head = None
+
+                    mx.eval(*lm_eval)  # guard: allow-eval
+                    del lm_eval
+                    lm_loaded = True
+                finally:
+                    if loader_head is not None:
+                        loader_head.close()
+
+            # If embed_shard also contains layer tensors (e.g. single-shard checkpoint), read ONLY
+            # those residual keys via SafeTensorMMap(nocache=True) without ever calling mx.load().
+            residual_keys = [
+                k
+                for k, sp in key_to_shard.items()
+                if sp == embed_shard
+                and not (
+                    k.startswith("model.embed_tokens.")
+                    or k == "model.norm.weight"
+                    or k.startswith("lm_head.")
+                )
+            ]
+            if residual_keys:
+                with SafeTensorMMap(embed_shard, nocache=True) as mm_res:
+                    for rk in residual_keys:
+                        pending[rk] = _read_mmap_tensor_mx(mm_res, rk)
+            gc.collect()
+            mx.clear_cache()
 
         for s_idx, shard_path in enumerate(shards):
             is_last = s_idx == (len(shards) - 1)
-            shard_tensors = mx.load(shard_path)
-            for raw_k, field_name in (
-                ("lm_head.weight", "weight"),
-                ("lm_head.scales", "scales"),
-                ("lm_head.biases", "biases"),
-            ):
-                if raw_k in shard_tensors:
-                    lm_head_sources[field_name] = (shard_path, raw_k)
-            pending.update(shard_tensors)
-            del shard_tensors
+            if shard_path not in skip_mx_load_shards:
+                shard_tensors = mx.load(shard_path)
+                for raw_k, field_name in (
+                    ("lm_head.weight", "weight"),
+                    ("lm_head.scales", "scales"),
+                    ("lm_head.biases", "biases"),
+                ):
+                    if raw_k in shard_tensors:
+                        lm_head_sources[field_name] = (shard_path, raw_k)
+                if emb_loaded:
+                    for k_drop in [k for k in shard_tensors.keys() if k.startswith("model.embed_tokens.")]:
+                        del shard_tensors[k_drop]
+                if norm_loaded:
+                    shard_tensors.pop("model.norm.weight", None)
+                if lm_loaded:
+                    for k_drop in [k for k in shard_tensors.keys() if k.startswith("lm_head.")]:
+                        del shard_tensors[k_drop]
+                pending.update(shard_tensors)
+                del shard_tensors
             shard_eval: list[Any] = []
 
             if not emb_loaded and "model.embed_tokens.weight" in pending:
@@ -885,6 +1491,7 @@ class FastGptOssModel:
                                 lm_head_sources,
                                 self.full_vocab_size,
                                 spec=cold_spec,
+                                nocache=True,
                             )
                             self._cold_lm_head = {
                                 "cold_head": cold_head,
@@ -934,11 +1541,35 @@ class FastGptOssModel:
                     f32_dtype=mx.float32,
                     bf16_dtype=mx.bfloat16,
                     allow_quantized_router=allow_quantized_router,
+                    omx_xort_meta=self.omx_xort_meta,
+                    num_local_experts=self.num_local_experts,
+                    intermediate_size=self.d_ff,
+                    swiglu_limit=self.config.swiglu_limit,
+                    swiglu_alpha=self.config.swiglu_alpha,
                 )
                 for k_drop in [k for k in pending.keys() if k.startswith(pref)]:
                     del pending[k_drop]
                 layers_by_idx[li] = ld
                 shard_eval.extend(v for v in ld.values() if isinstance(v, mx.array))
+                omx_moe = ld.get("omx_moe")
+                if omx_moe is not None:
+                    for attr in (
+                        "gu_w_hot",
+                        "gu_s_hot",
+                        "gu_b_hot",
+                        "gu_xort_packed",
+                        "gu_xort_meta",
+                        "dn_w_hot",
+                        "dn_s_hot",
+                        "dn_b_hot",
+                        "dn_xort_packed",
+                        "dn_xort_meta",
+                        "gu_bias",
+                        "dn_bias",
+                    ):
+                        val = getattr(omx_moe, attr, None)
+                        if isinstance(val, mx.array):
+                            shard_eval.append(val)
 
             if shard_eval:
                 mx.eval(*shard_eval)  # guard: allow-eval
@@ -987,13 +1618,17 @@ class FastGptOssModel:
         return out
 
     def close(self) -> None:
-        """Release any disk-backed mmap handles held by `_cold_lm_head`."""
+        """Release any disk-backed mmap handles held by `_cold_lm_head` and `_mmap_embed`."""
         cold = getattr(self, "_cold_lm_head", None)
         if isinstance(cold, dict):
             cold_head = cold.get("cold_head")
             if cold_head is not None and callable(getattr(cold_head, "close", None)):
                 cold_head.close()
         self._cold_lm_head = None
+        mmap_emb = getattr(self, "_mmap_embed", None)
+        if mmap_emb is not None and callable(getattr(mmap_emb, "close", None)):
+            mmap_emb.close()
+        self._mmap_embed = None
 
     def __del__(self) -> None:
         try:
@@ -1136,6 +1771,8 @@ class FastGptOssModel:
     def embed(self, tokens: Any) -> Any:
         import mlx.core as mx
 
+        if self._mmap_embed is not None:
+            return self._mmap_embed(tokens)
         if self.emb_quant:
             return mx.dequantize(
                 self.emb_w[tokens],
@@ -1261,14 +1898,61 @@ class FastGptOssModel:
         valid = (diff >= 0) & (diff < self.swa)
         return mx.where(valid, mx.array(0.0, dtype=dtype), mx.array(-float("inf"), dtype=dtype))
 
+    def _resolve_prefill_chunk(
+        self,
+        total_tokens: int,
+        *,
+        prefill_chunk_size: int | None = None,
+    ) -> int:
+        """Resolve bounded prefill chunk size (<= 1024 default -> <= 4.5 MiB SWA-128 mask)."""
+        if prefill_chunk_size is not None:
+            return max(1, int(prefill_chunk_size))
+        from fast_shared.runtime_lessons import resolve_prefill_chunk_size
+
+        is_low_ram = False
+        try:
+            phys_bytes = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+            is_low_ram = 0 < phys_bytes <= (32 << 30)
+        except Exception:
+            is_low_ram = False
+        return resolve_prefill_chunk_size(
+            total_tokens=int(total_tokens),
+            is_apple10=bool(getattr(self, "_is_m5_nax_moe", False)),
+            is_low_ram=is_low_ram,
+            is_moe=True,
+            hidden_size=int(self.H),
+            env_var="FAST_GPT_OSS_PREFILL_CHUNK",
+            low_ram_chunk=1024,
+            high_ram_chunk=1024,
+        )
+
     def _swa_prefill_attn(self, q: Any, k_att: Any, v_att: Any, ld: dict[str, Any]) -> Any:
         """Route `Apple10` (`NAX`) SWA prefill to `mx.fast.scaled_dot_product_attention(..., sinks=...)`
-        while keeping `Apple9` M4 `swa128_prefill_mma` intact."""
+        (tiled <= 1024 Q tokens so `swa_mask` stays <= [1024, 1152] <= 4.5 MiB) while keeping
+        `Apple9` M4 `swa128_prefill_mma` intact."""
         import mlx.core as mx
 
         l_q = int(q.shape[2])
         kv_len = int(k_att.shape[2])
         if self._is_m5_nax_moe or self._kernels is None:
+            max_tile = 1024
+            if l_q > max_tile:
+                swa_offset = kv_len - l_q
+                parts: list[Any] = []
+                for q0 in range(0, l_q, max_tile):
+                    q1 = min(l_q, q0 + max_tile)
+                    k_start = max(0, swa_offset + q0 - (self.swa - 1))
+                    k_end = swa_offset + q1
+                    q_sub = q[:, :, q0:q1, :]
+                    k_sub = k_att[:, :, k_start:k_end, :]
+                    v_sub = v_att[:, :, k_start:k_end, :]
+                    m_sub = self._make_swa_additive_mask(q1 - q0, k_end - k_start, q.dtype)
+                    parts.append(
+                        mx.fast.scaled_dot_product_attention(
+                            q_sub, k_sub, v_sub, scale=self.scale, mask=m_sub, sinks=ld["sinks_f16"]
+                        )
+                    )
+                return mx.concatenate(parts, axis=2)
             swa_mask = self._make_swa_additive_mask(l_q, kv_len, q.dtype)
             return mx.fast.scaled_dot_product_attention(
                 q, k_att, v_att, scale=self.scale, mask=swa_mask, sinks=ld["sinks_f16"]
@@ -1407,6 +2091,8 @@ class FastGptOssModel:
 
     def _can_use_nax_moe(self, n_tok: int) -> bool:
         """Return True when Apple10 exact-`bfloat` `BK=64` `NAXTile` MoE kernels are compiled and profitable."""
+        if getattr(self, "is_omx_xort", False):
+            return False
         if not getattr(self, "_is_m5_nax_moe", False):
             return False
         kernels = self._kernels
@@ -1499,10 +2185,28 @@ class FastGptOssModel:
         scores_2d: Any,
         ld: dict[str, Any],
     ) -> Any:
-        """Unified multi-token MoE residual update: Apple10 `NAXTile` (`M>=24`) + Apple9 `Hot-MPP/Cold-QMV`."""
+        """Unified multi-token MoE residual update: `oMX-XORT` (chunked <= 128 tok), Apple10 `NAXTile` (`M>=24`), or Apple9 `Hot-MPP/Cold-QMV`."""
         import mlx.core as mx
 
         n_tok = int(pn_2d.shape[0])
+        omx_moe = ld.get("omx_moe")
+        if omx_moe is not None:
+            omx_chunk = 128
+            if n_tok <= omx_chunk:
+                return omx_moe(pn_2d, inds_2d, scores_2d, residual=h_2d)
+            outs_omx: list[Any] = []
+            for s0 in range(0, n_tok, omx_chunk):
+                s1 = min(n_tok, s0 + omx_chunk)
+                outs_omx.append(
+                    omx_moe(
+                        pn_2d[s0:s1],
+                        inds_2d[s0:s1],
+                        scores_2d[s0:s1],
+                        residual=h_2d[s0:s1],
+                    )
+                )
+            return mx.concatenate(outs_omx, axis=0)
+
         if self._kernels is None:
             return self._moe_gather_qmm_nax(pn_2d, h_2d, inds_2d, scores_2d, ld)
 
@@ -1541,33 +2245,260 @@ class FastGptOssModel:
         )
         return q, k
 
-    def make_b1_cache(self, max_full_len: int) -> list[dict[str, Any]]:
+    def _resolve_b1_kv_mode(self, max_full_len: int, kv_mode: str = "auto") -> str:
+        mode = str(kv_mode).strip().lower()
+        if mode == "auto":
+            return "q4_quarot" if (self.is_omx_xort and int(max_full_len) >= 32768) else "fp16"
+        if mode in ("fp16", "bf16", "none", "off", "false", "0"):
+            return "fp16"
+        if mode in ("q4_quarot", "q4", "quarot", "kv_q4", "kv_q4_quarot"):
+            return "q4_quarot"
+        if mode in ("q8", "i8", "int8", "kv_q8", "kv_i8"):
+            return "q8"
+        raise ValueError(
+            f"Unsupported kv_mode={kv_mode!r}; expected 'auto', 'fp16', 'q4_quarot', or 'q8'"
+        )
+
+    def make_b1_cache(
+        self,
+        max_full_len: int,
+        *,
+        kv_mode: str = "auto",
+    ) -> list[dict[str, Any]]:
+        """Allocate `B=1` KV cache (FP16 SWA-128 always; FP16 or `q4_quarot`+Sink8+Hot32 on Full-Attn)."""
         import mlx.core as mx
+
+        eff_kv_mode = self._resolve_b1_kv_mode(max_full_len, kv_mode)
+        if eff_kv_mode == "q4_quarot" and (self.hd % 64 != 0):
+            raise ValueError(f"q4_quarot requires head_dim % 64 == 0, got head_dim={self.hd}")
 
         c: list[dict[str, Any]] = []
         eff_full = max(1, int(max_full_len))
-        to_eval = []
+        to_eval: list[Any] = []
+        if eff_kv_mode in ("q4_quarot", "q8"):
+            from fast_shared.kv_quant import QuantizedKVCache, get_hadamard_bank
+
+            use_qr = eff_kv_mode == "q4_quarot"
+            bank = get_hadamard_bank(self.hd) if use_qr else None
+        else:
+            QuantizedKVCache = None
+            use_qr = False
+            bank = None
+
         for lt in self.layer_types:
             is_full = lt == "full_attention"
-            cap = eff_full if is_full else self.swa
-            k = mx.zeros((1, self.n_kv, cap, self.hd), dtype=mx.float16)
-            v = mx.zeros((1, self.n_kv, cap, self.hd), dtype=mx.float16)
-            to_eval.extend((k, v))
-            c.append({"k": k, "v": v, "pos": 0, "idx": 0, "cap": cap, "is_full": is_full})
-        mx.eval(*to_eval)
+            if is_full and QuantizedKVCache is not None:
+                qc = QuantizedKVCache(
+                    bits=4 if use_qr else 8,
+                    group_size=64,
+                    use_quarot=use_qr,
+                    bf16_window=use_qr,
+                    n_sinks=8 if use_qr else 0,
+                    n_hot=32 if use_qr else 0,
+                )
+                c.append(
+                    {
+                        "k": None,
+                        "v": None,
+                        "qcache": qc,
+                        "quarot_bank": bank,
+                        "kv_mode": eff_kv_mode,
+                        "pos": 0,
+                        "idx": 0,
+                        "cap": eff_full,
+                        "is_full": True,
+                    }
+                )
+            else:
+                cap = eff_full if is_full else self.swa
+                k = mx.zeros((1, self.n_kv, cap, self.hd), dtype=mx.float16)
+                v = mx.zeros((1, self.n_kv, cap, self.hd), dtype=mx.float16)
+                to_eval.extend((k, v))
+                c.append(
+                    {
+                        "k": k,
+                        "v": v,
+                        "pos": 0,
+                        "idx": 0,
+                        "cap": cap,
+                        "is_full": is_full,
+                        "kv_mode": "fp16",
+                    }
+                )
+        if to_eval:
+            mx.eval(*to_eval)  # guard: allow-eval
         return c
 
-    def forward_b1(self, tokens: Any, cache: list[dict[str, Any]], last_only: bool = True) -> Any:
-        """Exact `B=1` forward for both prefill (`L>1`) and single-token decode (`L=1`)."""
+    def snapshot_b1_swa_slots(
+        self,
+        cache: Sequence[dict[str, Any]],
+        k_spec: int = 0,
+    ) -> dict[int, dict[str, Any]]:
+        """Method wrapper around :func:`snapshot_b1_swa_slots`."""
+        return snapshot_b1_swa_slots(cache, k_spec=k_spec)
+
+    def rewind_b1_cache(
+        self,
+        cache: Sequence[dict[str, Any]],
+        new_pos: int,
+        swa_backup: dict[int, dict[str, Any]] | None = None,
+    ) -> None:
+        """Method wrapper around :func:`rewind_b1_cache`."""
+        rewind_b1_cache(cache, new_pos, swa_backup=swa_backup)
+
+    def _full_attn_qcache_step(
+        self,
+        q: Any,
+        k: Any,
+        v: Any,
+        lc: dict[str, Any],
+        ld: dict[str, Any],
+        *,
+        mask: str | None,
+    ) -> Any:
+        import mlx.core as mx
+
+        qc = lc["qcache"]
+        bank = lc.get("quarot_bank")
+        if bank is not None:
+            q_in = bank.transform(q)
+            k_in = bank.transform(k)
+            v_in = bank.transform(v)
+        else:
+            q_in, k_in, v_in = q, k, v
+        att = qc.attend(
+            q_in,
+            k_in,
+            v_in,
+            scale=self.scale,
+            mask=mask,
+            use_apple10_force_fused=bool(self._is_m5_nax_moe),
+            sinks=ld["sinks_f32"],
+        )
+        if bank is not None:
+            att = bank.transform(att, inverse=True)
+        lc["pos"] = int(qc.offset)
+        return att if att.dtype == mx.float16 else att.astype(mx.float16)
+
+    def _forward_b1_single_chunk(
+        self,
+        tokens: Any,
+        cache: list[dict[str, Any]],
+        *,
+        last_only: bool = True,
+        skip_lm_head: bool = False,
+    ) -> Any:
+        import mlx.core as mx
+
+        _, l_seq = tokens.shape
+        h = self.embed(tokens)
+
+        for li, ld in enumerate(self.layers):
+            xn = self.rms_f16(h, ld["in_ln"])
+            qkv = self._linear(
+                xn,
+                ld["qkv_w"],
+                ld["qkv_s"],
+                ld["qkv_b"],
+                is_quant=ld["qkv_quant"],
+                bits=ld["qkv_bits"],
+                group_size=ld["qkv_gs"],
+                bias=ld["qkv_bias"],
+            )
+            q, k, v = mx.split(qkv, self.qkv_split_idx, axis=-1)
+            q = q.reshape(1, l_seq, self.n_q, self.hd).transpose(0, 2, 1, 3)
+            k = k.reshape(1, l_seq, self.n_kv, self.hd).transpose(0, 2, 1, 3)
+            v = v.reshape(1, l_seq, self.n_kv, self.hd).transpose(0, 2, 1, 3)
+
+            lc = cache[li]
+            offset = int(lc["pos"])
+            q, k = self._apply_rope(q, k, offset=offset)
+
+            if lc["is_full"]:
+                if lc.get("qcache") is not None:
+                    att = self._full_attn_qcache_step(q, k, v, lc, ld, mask="causal")
+                else:
+                    lc["k"][:, :, offset : offset + l_seq, :] = k
+                    lc["v"][:, :, offset : offset + l_seq, :] = v
+                    lc["pos"] = offset + l_seq
+                    k_att = lc["k"][:, :, : offset + l_seq, :]
+                    v_att = lc["v"][:, :, : offset + l_seq, :]
+                    att = mx.fast.scaled_dot_product_attention(
+                        q, k_att, v_att, scale=self.scale, mask="causal", sinks=ld["sinks_f16"]
+                    )
+            else:
+                cap = int(lc["cap"])
+                end_pos = offset + l_seq
+                if offset == 0:
+                    k_att, v_att = k, v
+                else:
+                    valid = min(offset, cap)
+                    ring_idx = mx.arange(lc["idx"] - valid, lc["idx"], dtype=mx.int32) % cap
+                    k_att = mx.concatenate([lc["k"][:, :, ring_idx, :], k], axis=2)
+                    v_att = mx.concatenate([lc["v"][:, :, ring_idx, :], v], axis=2)
+
+                n_tail = min(int(k_att.shape[2]), cap)
+                lc["k"][:, :, :n_tail, :] = k_att[:, :, -n_tail:, :]
+                lc["v"][:, :, :n_tail, :] = v_att[:, :, -n_tail:, :]
+                lc["pos"] = end_pos
+                lc["idx"] = n_tail
+                att = self._swa_prefill_attn(q, k_att, v_att, ld)
+
+            att_flat = att.transpose(0, 2, 1, 3).reshape(1, l_seq, self.q_dim)
+            o_out = self._linear(
+                att_flat,
+                ld["o_w"],
+                ld["o_s"],
+                ld["o_b"],
+                is_quant=ld["o_quant"],
+                bits=ld["o_bits"],
+                group_size=ld["o_gs"],
+                bias=ld["o_bias"],
+            )
+            h = self._add_resid_bf16_c(h, o_out)
+
+            pn, inds, scores = self._route_f32(h, ld)
+            h = self._moe_forward(
+                pn.reshape(l_seq, self.H),
+                h.reshape(l_seq, self.H),
+                inds.reshape(l_seq, self.num_experts_per_tok),
+                scores.reshape(l_seq, self.num_experts_per_tok),
+                ld,
+            ).reshape(1, l_seq, self.H)
+
+        if skip_lm_head:
+            return None
+        hf = self.rms_f16(h[:, -1:, :] if last_only else h, self.final_norm)
+        self._last_hf_2d = hf.reshape(-1, self.H)[-1:]
+        return self._linear(
+            hf,
+            self.lm_w,
+            self.lm_s,
+            self.lm_b,
+            is_quant=self.lm_quant,
+            bits=self.lm_bits,
+            group_size=self.lm_gs,
+        )
+
+    def forward_b1(
+        self,
+        tokens: Any,
+        cache: list[dict[str, Any]],
+        last_only: bool = True,
+        *,
+        prefill_chunk_size: int | None = None,
+    ) -> Any:
+        """Exact `B=1` forward for both chunked prefill (`L>1`) and single-token decode (`L=1`)."""
         import mlx.core as mx
 
         b_sz, l_seq = tokens.shape
         if b_sz != 1:
             raise ValueError(f"forward_b1 requires B=1, got {b_sz}")
-        h = self.embed(tokens)
 
         if l_seq == 1:
-            if self._fast_all_quant:
+            h = self.embed(tokens)
+            has_qcache = any(lc.get("qcache") is not None for lc in cache)
+            if self._fast_all_quant and not has_qcache:
                 qmm = mx.quantized_matmul
                 gmm = mx.gather_qmm
                 sdpa = mx.fast.scaled_dot_product_attention
@@ -1612,11 +2543,20 @@ class FastGptOssModel:
                     h = self._add_resid_bf16_c(h, o_out)
 
                     pn, inds, scores = self._route_f32(h, ld)
-                    exp_ids = inds[0].astype(mx.uint32)
-                    gu = gmm(pn.reshape(1, 1, 1, self.H), ld["gu_w"], ld["gu_s"], None, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
-                    act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(4, 1, 1, self.d_ff)
-                    dn = gmm(act, ld["dn_w"], ld["dn_s"], None, lhs_indices=self._lidx4, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
-                    h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
+                    omx_moe = ld.get("omx_moe")
+                    if omx_moe is not None:
+                        h = omx_moe(
+                            pn.reshape(1, self.H),
+                            inds.reshape(1, self.num_experts_per_tok),
+                            scores.reshape(1, self.num_experts_per_tok),
+                            residual=h.reshape(1, self.H),
+                        ).reshape(1, 1, self.H)
+                    else:
+                        exp_ids = inds[0].astype(mx.uint32)
+                        gu = gmm(pn.reshape(1, 1, 1, self.H), ld["gu_w"], ld["gu_s"], None, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
+                        act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(4, 1, 1, self.d_ff)
+                        dn = gmm(act, ld["dn_w"], ld["dn_s"], None, lhs_indices=self._lidx4, rhs_indices=exp_ids, transpose=True, group_size=32, bits=4, mode="mxfp4")
+                        h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
 
                 hf = self.rms_f16(h, self.final_norm)
                 self._last_hf_2d = hf.reshape(-1, self.H)
@@ -1644,11 +2584,17 @@ class FastGptOssModel:
                 q, k = self._apply_rope(q, k, offset=offset)
 
                 if lc["is_full"]:
-                    lc["k"][:, :, offset : offset + 1, :] = k
-                    lc["v"][:, :, offset : offset + 1, :] = v
-                    lc["pos"] = offset + 1
-                    k_att = lc["k"][:, :, : offset + 1, :]
-                    v_att = lc["v"][:, :, : offset + 1, :]
+                    if lc.get("qcache") is not None:
+                        att = self._full_attn_qcache_step(q, k, v, lc, ld, mask=None)
+                    else:
+                        lc["k"][:, :, offset : offset + 1, :] = k
+                        lc["v"][:, :, offset : offset + 1, :] = v
+                        lc["pos"] = offset + 1
+                        k_att = lc["k"][:, :, : offset + 1, :]
+                        v_att = lc["v"][:, :, : offset + 1, :]
+                        att = mx.fast.scaled_dot_product_attention(
+                            q, k_att, v_att, scale=self.scale, mask=None, sinks=ld["sinks_f16"]
+                        )
                 else:
                     cap = int(lc["cap"])
                     slot = int(lc["idx"]) % cap
@@ -1659,10 +2605,10 @@ class FastGptOssModel:
                     valid = min(int(lc["pos"]), cap)
                     k_att = lc["k"][:, :, :valid, :]
                     v_att = lc["v"][:, :, :valid, :]
+                    att = mx.fast.scaled_dot_product_attention(
+                        q, k_att, v_att, scale=self.scale, mask=None, sinks=ld["sinks_f16"]
+                    )
 
-                att = mx.fast.scaled_dot_product_attention(
-                    q, k_att, v_att, scale=self.scale, mask=None, sinks=ld["sinks_f16"]
-                )
                 att_1d = att.transpose(0, 2, 1, 3).reshape(1, 1, self.q_dim)
                 o_out = self._linear(
                     att_1d,
@@ -1677,34 +2623,43 @@ class FastGptOssModel:
                 h = self._add_resid_bf16_c(h, o_out)
 
                 pn, inds, scores = self._route_f32(h, ld)
-                exp_ids = inds[0].astype(mx.uint32)
-                gu = mx.gather_qmm(  # guard: allow-lhs-indices guard: allow-unsorted-qmm
-                    pn.reshape(1, 1, 1, self.H),
-                    ld["gu_w"],
-                    ld["gu_s"],
-                    None,
-                    rhs_indices=exp_ids,
-                    transpose=True,
-                    group_size=32,
-                    bits=4,
-                    mode="mxfp4",
-                )
-                act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(
-                    4, 1, 1, self.d_ff
-                )
-                dn = mx.gather_qmm(  # guard: allow-unsorted-qmm
-                    act,
-                    ld["dn_w"],
-                    ld["dn_s"],
-                    None,
-                    lhs_indices=self._lidx4,
-                    rhs_indices=exp_ids,
-                    transpose=True,
-                    group_size=32,
-                    bits=4,
-                    mode="mxfp4",
-                )
-                h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
+                omx_moe = ld.get("omx_moe")
+                if omx_moe is not None:
+                    h = omx_moe(
+                        pn.reshape(1, self.H),
+                        inds.reshape(1, self.num_experts_per_tok),
+                        scores.reshape(1, self.num_experts_per_tok),
+                        residual=h.reshape(1, self.H),
+                    ).reshape(1, 1, self.H)
+                else:
+                    exp_ids = inds[0].astype(mx.uint32)
+                    gu = mx.gather_qmm(  # guard: allow-lhs-indices guard: allow-unsorted-qmm
+                        pn.reshape(1, 1, 1, self.H),
+                        ld["gu_w"],
+                        ld["gu_s"],
+                        None,
+                        rhs_indices=exp_ids,
+                        transpose=True,
+                        group_size=32,
+                        bits=4,
+                        mode="mxfp4",
+                    )
+                    act = self._swiglu_c(gu.reshape(4, 2 * self.d_ff), ld["gu_bias"][exp_ids]).reshape(
+                        4, 1, 1, self.d_ff
+                    )
+                    dn = mx.gather_qmm(  # guard: allow-unsorted-qmm
+                        act,
+                        ld["dn_w"],
+                        ld["dn_s"],
+                        None,
+                        lhs_indices=self._lidx4,
+                        rhs_indices=exp_ids,
+                        transpose=True,
+                        group_size=32,
+                        bits=4,
+                        mode="mxfp4",
+                    )
+                    h = self._b1_moe_combine_c(h, dn, ld["dn_bias"][exp_ids], scores)
 
             hf = self.rms_f16(h, self.final_norm)
             self._last_hf_2d = hf.reshape(-1, self.H)
@@ -1718,87 +2673,70 @@ class FastGptOssModel:
                 group_size=self.lm_gs,
             )
 
-        for li, ld in enumerate(self.layers):
-            xn = self.rms_f16(h, ld["in_ln"])
-            qkv = self._linear(
-                xn,
-                ld["qkv_w"],
-                ld["qkv_s"],
-                ld["qkv_b"],
-                is_quant=ld["qkv_quant"],
-                bits=ld["qkv_bits"],
-                group_size=ld["qkv_gs"],
-                bias=ld["qkv_bias"],
+        eff_chunk = self._resolve_prefill_chunk(l_seq, prefill_chunk_size=prefill_chunk_size)
+        if l_seq <= eff_chunk:
+            return self._forward_b1_single_chunk(
+                tokens,
+                cache,
+                last_only=last_only,
+                skip_lm_head=False,
             )
-            q, k, v = mx.split(qkv, self.qkv_split_idx, axis=-1)
-            q = q.reshape(1, l_seq, self.n_q, self.hd).transpose(0, 2, 1, 3)
-            k = k.reshape(1, l_seq, self.n_kv, self.hd).transpose(0, 2, 1, 3)
-            v = v.reshape(1, l_seq, self.n_kv, self.hd).transpose(0, 2, 1, 3)
 
-            lc = cache[li]
-            offset = int(lc["pos"])
-            q, k = self._apply_rope(q, k, offset=offset)
+        # Multi-chunk prefill (`l_seq > eff_chunk`): keeps SWA-128 mask <= [1024, 1152] (<= 4.5 MiB)
+        # and UMA-gates deferred BF16 sealing on Q4 QuantizedKVCache full-attention layers.
+        qcache_layers = [lc["qcache"] for lc in cache if lc.get("qcache") is not None]
+        started_defer: list[Any] = []
+        if qcache_layers:
+            from fast_shared.kv_quant import should_defer_seal_bf16_kv
 
-            if lc["is_full"]:
-                lc["k"][:, :, offset : offset + l_seq, :] = k
-                lc["v"][:, :, offset : offset + l_seq, :] = v
-                lc["pos"] = offset + l_seq
-                k_att = lc["k"][:, :, : offset + l_seq, :]
-                v_att = lc["v"][:, :, : offset + l_seq, :]
-                att = mx.fast.scaled_dot_product_attention(
-                    q, k_att, v_att, scale=self.scale, mask="causal", sinks=ld["sinks_f16"]
+            cur_pos = int(cache[0]["pos"]) if cache else 0
+            exp_total = cur_pos + l_seq
+            bf16_kv_bytes = len(qcache_layers) * 2 * self.n_kv * exp_total * self.hd * 2
+            if should_defer_seal_bf16_kv(bf16_kv_bytes):
+                for qc in qcache_layers:
+                    if not qc.defer_seal_active and qc.begin_deferred_prefill(expected_total_tokens=exp_total):
+                        started_defer.append(qc)
+
+        all_logits: list[Any] = []
+        final_logits: Any = None
+        try:
+            for s0 in range(0, l_seq, eff_chunk):
+                s1 = min(l_seq, s0 + eff_chunk)
+                is_last_chunk = s1 == l_seq
+                lg = self._forward_b1_single_chunk(
+                    tokens[:, s0:s1],
+                    cache,
+                    last_only=last_only,
+                    skip_lm_head=(last_only and not is_last_chunk),
                 )
-            else:
-                cap = int(lc["cap"])
-                end_pos = offset + l_seq
-                if offset == 0:
-                    k_att, v_att = k, v
-                else:
-                    valid = min(offset, cap)
-                    ring_idx = mx.arange(lc["idx"] - valid, lc["idx"], dtype=mx.int32) % cap
-                    k_att = mx.concatenate([lc["k"][:, :, ring_idx, :], k], axis=2)
-                    v_att = mx.concatenate([lc["v"][:, :, ring_idx, :], v], axis=2)
+                if not is_last_chunk:
+                    eval_arrs: list[Any] = []
+                    for lc in cache:
+                        if lc.get("k") is not None:
+                            eval_arrs.append(lc["k"])
+                        if lc.get("v") is not None:
+                            eval_arrs.append(lc["v"])
+                        qc = lc.get("qcache")
+                        if qc is not None:
+                            for attr in ("_defer_k", "_defer_v", "k_sink", "v_sink", "k_w", "v_w", "k_hot", "v_hot"):
+                                arr = getattr(qc, attr, None)
+                                if arr is not None:
+                                    eval_arrs.append(arr)
+                    if lg is not None:
+                        eval_arrs.append(lg)
+                    if eval_arrs:
+                        mx.eval(*eval_arrs)  # guard: allow-eval
+                if not last_only and lg is not None:
+                    all_logits.append(lg)
+                elif is_last_chunk:
+                    final_logits = lg
+        finally:
+            for qc in started_defer:
+                qc.seal_deferred_prefill()
 
-                n_tail = min(int(k_att.shape[2]), cap)
-                lc["k"][:, :, :n_tail, :] = k_att[:, :, -n_tail:, :]
-                lc["v"][:, :, :n_tail, :] = v_att[:, :, -n_tail:, :]
-                lc["pos"] = end_pos
-                lc["idx"] = n_tail
-                att = self._swa_prefill_attn(q, k_att, v_att, ld)
-
-            att_flat = att.transpose(0, 2, 1, 3).reshape(1, l_seq, self.q_dim)
-            o_out = self._linear(
-                att_flat,
-                ld["o_w"],
-                ld["o_s"],
-                ld["o_b"],
-                is_quant=ld["o_quant"],
-                bits=ld["o_bits"],
-                group_size=ld["o_gs"],
-                bias=ld["o_bias"],
-            )
-            h = self._add_resid_bf16_c(h, o_out)
-
-            pn, inds, scores = self._route_f32(h, ld)
-            h = self._moe_forward(
-                pn.reshape(l_seq, self.H),
-                h.reshape(l_seq, self.H),
-                inds.reshape(l_seq, 4),
-                scores.reshape(l_seq, 4),
-                ld,
-            ).reshape(1, l_seq, self.H)
-
-        hf = self.rms_f16(h[:, -1:, :] if last_only else h, self.final_norm)
-        self._last_hf_2d = hf.reshape(-1, self.H)[-1:]
-        return self._linear(
-            hf,
-            self.lm_w,
-            self.lm_s,
-            self.lm_b,
-            is_quant=self.lm_quant,
-            bits=self.lm_bits,
-            group_size=self.lm_gs,
-        )
+        if not last_only:
+            return mx.concatenate(all_logits, axis=1)
+        return final_logits
 
     # ------------------------------------------------------------------
     # Shared Prefix + Hydragen v2 + Zero-Sync Hybrid Metal 4 MoE Batch
@@ -1816,7 +2754,7 @@ class FastGptOssModel:
             ]
             return {"L_sys": 0, "layers": layers}
 
-        c = self.make_b1_cache(l_sys)
+        c = self.make_b1_cache(l_sys, kv_mode="fp16")
         mx.eval(self.forward_b1(mx.array(ids, dtype=mx.int32)[None, :], c, last_only=True))
         sys_kv: list[dict[str, Any]] = []
         to_eval = []
@@ -1844,12 +2782,18 @@ class FastGptOssModel:
         mx.eval(*to_eval)
         return {"L_sys": l_sys, "layers": sys_kv}
 
-    def clone_b1_cache_from_prefix(self, sp: dict[str, Any], max_full_len: int) -> list[dict[str, Any]]:
+    def clone_b1_cache_from_prefix(
+        self,
+        sp: dict[str, Any],
+        max_full_len: int,
+        *,
+        kv_mode: str = "fp16",
+    ) -> list[dict[str, Any]]:
         """Create a mutable `B=1` KV cache initialized from `compute_shared_prefix`."""
         import mlx.core as mx
 
         l_sys = int(sp["L_sys"])
-        c1 = self.make_b1_cache(max(1, max_full_len))
+        c1 = self.make_b1_cache(max(1, max_full_len), kv_mode=kv_mode)
         if l_sys == 0:
             return c1
 
@@ -1858,10 +2802,21 @@ class FastGptOssModel:
             spl = sp["layers"][li]
             lc = c1[li]
             if lc["is_full"]:
-                lc["k"][0, :, :l_sys, :] = spl["k"]
-                lc["v"][0, :, :l_sys, :] = spl["v"]
-                lc["pos"] = l_sys
-                to_eval.extend((lc["k"], lc["v"]))
+                qc = lc.get("qcache")
+                if qc is not None:
+                    k_in = spl["k"][None, ...]
+                    v_in = spl["v"][None, ...]
+                    bank = lc.get("quarot_bank")
+                    if bank is not None:
+                        k_in = bank.transform(k_in)
+                        v_in = bank.transform(v_in)
+                    qc.write(k_in, v_in)
+                    lc["pos"] = int(qc.offset)
+                else:
+                    lc["k"][0, :, :l_sys, :] = spl["k"]
+                    lc["v"][0, :, :l_sys, :] = spl["v"]
+                    lc["pos"] = l_sys
+                    to_eval.extend((lc["k"], lc["v"]))
             else:
                 valid = int(spl["swa_len"])
                 lc["k"][0, :, :valid, :] = spl["k"][:, self.swa - valid : self.swa, :]
@@ -1869,7 +2824,8 @@ class FastGptOssModel:
                 lc["pos"] = l_sys
                 lc["idx"] = valid
                 to_eval.extend((lc["k"], lc["v"]))
-        mx.eval(*to_eval)
+        if to_eval:
+            mx.eval(*to_eval)  # guard: allow-eval
         return c1
 
     def alloc_batch_cache(
@@ -1920,6 +2876,122 @@ class FastGptOssModel:
             "layers": layers,
         }
 
+    def _prefill_single_batch_slot_chunked(
+        self,
+        b_glob: int,
+        tok_ids: Sequence[int],
+        *,
+        base_suf_len: int,
+        swa_init_by_layer: dict[int, tuple[Any | None, Any | None]],
+        batch_cache: dict[str, Any],
+        eff_chunk: int,
+    ) -> tuple[Any, Any]:
+        """Chunked single-slot prefill into `batch_cache` keeping SWA-128 mask <= [1024, 1152]."""
+        import mlx.core as mx
+
+        l_sys = int(batch_cache["L_sys"])
+        total_ln = len(tok_ids)
+        swa_state: dict[int, tuple[Any | None, Any | None]] = dict(swa_init_by_layer)
+        lg_last: Any = None
+        hf_last: Any = None
+
+        for s0 in range(0, total_ln, eff_chunk):
+            s1 = min(total_ln, s0 + eff_chunk)
+            ln = s1 - s0
+            is_last = s1 == total_ln
+            h_c = self.embed(mx.array(list(tok_ids[s0:s1]), dtype=mx.int32))
+            cur_base = base_suf_len + s0
+
+            for li, ld in enumerate(self.layers):
+                bc_l = batch_cache["layers"][li]
+                xn = self.rms_f16(h_c, ld["in_ln"])
+                qkv = self._linear(
+                    xn,
+                    ld["qkv_w"],
+                    ld["qkv_s"],
+                    ld["qkv_b"],
+                    is_quant=ld["qkv_quant"],
+                    bits=ld["qkv_bits"],
+                    group_size=ld["qkv_gs"],
+                    bias=ld["qkv_bias"],
+                )
+                q, k, v = mx.split(qkv, self.qkv_split_idx, axis=-1)
+                q = q.reshape(1, ln, self.n_q, self.hd).transpose(0, 2, 1, 3)
+                k = k.reshape(1, ln, self.n_kv, self.hd).transpose(0, 2, 1, 3)
+                v = v.reshape(1, ln, self.n_kv, self.hd).transpose(0, 2, 1, 3)
+                q, k = self._apply_rope(q, k, offset=l_sys + cur_base)
+
+                if bc_l["is_full"]:
+                    end_ln = cur_base + ln
+                    bc_l["k_suf"][b_glob : b_glob + 1, :, cur_base:end_ln, :] = k
+                    bc_l["v_suf"][b_glob : b_glob + 1, :, cur_base:end_ln, :] = v
+                    k_suf_b = bc_l["k_suf"][b_glob : b_glob + 1, :, :end_ln, :]
+                    v_suf_b = bc_l["v_suf"][b_glob : b_glob + 1, :, :end_ln, :]
+                    if l_sys > 0 and bc_l["k_sys"] is not None:
+                        k_att = mx.concatenate([bc_l["k_sys"][None, ...], k_suf_b], axis=2)
+                        v_att = mx.concatenate([bc_l["v_sys"][None, ...], v_suf_b], axis=2)
+                    else:
+                        k_att, v_att = k_suf_b, v_suf_b
+                    att_b = mx.fast.scaled_dot_product_attention(
+                        q, k_att, v_att, scale=self.scale, mask="causal", sinks=ld["sinks_f16"]
+                    )
+                else:
+                    k_pre, v_pre = swa_state.get(li, (None, None))
+                    if k_pre is not None and v_pre is not None:
+                        k_att = mx.concatenate([k_pre, k], axis=2)
+                        v_att = mx.concatenate([v_pre, v], axis=2)
+                    else:
+                        k_att, v_att = k, v
+                    n_tail = min(int(k_att.shape[2]), self.swa)
+                    k_tail = k_att[:, :, -n_tail:, :]
+                    v_tail = v_att[:, :, -n_tail:, :]
+                    swa_state[li] = (k_tail, v_tail)
+                    if is_last:
+                        bc_l["k_swa"][b_glob : b_glob + 1, :, self.swa - n_tail : self.swa, :] = k_tail
+                        bc_l["v_swa"][b_glob : b_glob + 1, :, self.swa - n_tail : self.swa, :] = v_tail
+                    att_b = self._swa_prefill_attn(q, k_att, v_att, ld)
+
+                att_flat = att_b.transpose(0, 2, 1, 3).reshape(ln, self.q_dim)
+                o_out = self._linear(
+                    att_flat,
+                    ld["o_w"],
+                    ld["o_s"],
+                    ld["o_b"],
+                    is_quant=ld["o_quant"],
+                    bits=ld["o_bits"],
+                    group_size=ld["o_gs"],
+                    bias=ld["o_bias"],
+                )
+                h_c = self._add_resid_bf16_c(h_c, o_out)
+                pn, inds, scores = self._route_f32(h_c, ld)
+                h_c = self._moe_forward(pn, h_c, inds, scores, ld)
+
+            eval_bufs: list[Any] = []
+            for li_e, layer_c in enumerate(batch_cache["layers"]):
+                if layer_c["is_full"]:
+                    eval_bufs.extend((layer_c["k_suf"], layer_c["v_suf"]))
+                elif is_last:
+                    eval_bufs.extend((layer_c["k_swa"], layer_c["v_swa"]))
+                else:
+                    st_k, st_v = swa_state.get(li_e, (None, None))
+                    if st_k is not None and st_v is not None:
+                        eval_bufs.extend((st_k, st_v))
+            if is_last:
+                hf_last = self.rms_f16(h_c[-1:], self.final_norm)
+                lg_last = self._linear(
+                    hf_last,
+                    self.lm_w,
+                    self.lm_s,
+                    self.lm_b,
+                    is_quant=self.lm_quant,
+                    bits=self.lm_bits,
+                    group_size=self.lm_gs,
+                )
+                eval_bufs.extend((lg_last, hf_last))
+            mx.eval(*eval_bufs)  # guard: allow-eval
+
+        return lg_last, hf_last
+
     def prefill_batch_suffixes(
         self,
         suffix_lists: list[list[int]],
@@ -1933,6 +3005,45 @@ class FastGptOssModel:
         l_sys = int(batch_cache["L_sys"])
         suf_lens = [len(s) for s in suffix_lists]
         batch_cache["suf_max"] = max(suf_lens) if suf_lens else 0
+        eff_prefill_chunk = self._resolve_prefill_chunk(batch_cache["suf_max"])
+        if batch_cache["suf_max"] > eff_prefill_chunk:
+            last_logits_c: list[Any] = []
+            last_hfs_c: list[Any] = []
+            for b_glob, toks_b in enumerate(suffix_lists):
+                swa_init_b: dict[int, tuple[Any | None, Any | None]] = {}
+                for li, bc_l in enumerate(batch_cache["layers"]):
+                    if not bc_l["is_full"]:
+                        swa_sys_len = int(bc_l["swa_sys_len"])
+                        if swa_sys_len > 0:
+                            swa_init_b[li] = (
+                                bc_l["k_swa"][b_glob : b_glob + 1, :, self.swa - swa_sys_len : self.swa, :],
+                                bc_l["v_swa"][b_glob : b_glob + 1, :, self.swa - swa_sys_len : self.swa, :],
+                            )
+                        else:
+                            swa_init_b[li] = (None, None)
+                lg_b, hf_b = self._prefill_single_batch_slot_chunked(
+                    b_glob,
+                    toks_b,
+                    base_suf_len=0,
+                    swa_init_by_layer=swa_init_b,
+                    batch_cache=batch_cache,
+                    eff_chunk=eff_prefill_chunk,
+                )
+                last_logits_c.append(lg_b)
+                last_hfs_c.append(hf_b)
+            self._last_hf_2d = mx.concatenate(last_hfs_c, axis=0)
+            batch_cache["suf_lens_arr"] = mx.array(suf_lens, dtype=mx.uint32)
+            batch_cache["swa_init_lens_arr"] = mx.array(
+                [min(self.swa, l_sys + ln) for ln in suf_lens], dtype=mx.uint32
+            )
+            batch_cache["rope_pos_arr"] = mx.array([l_sys + ln for ln in suf_lens], dtype=mx.int32)
+            mx.eval(
+                batch_cache["suf_lens_arr"],
+                batch_cache["swa_init_lens_arr"],
+                batch_cache["rope_pos_arr"],
+            )  # guard: allow-eval
+            return mx.concatenate(last_logits_c, axis=0)
+
         eff_cd = int(chunk_docs)
         if b_tot > 1 and sum(suf_lens) > 1536 and suf_lens:
             eff_cd = max(1, min(eff_cd, 1536 // max(1, batch_cache["suf_max"])))
@@ -2114,6 +3225,44 @@ class FastGptOssModel:
         if compact_eval:
             mx.eval(*compact_eval)
 
+        max_extra = max((len(x) for x in extra_lists), default=0)
+        eff_prefill_chunk = self._resolve_prefill_chunk(max_extra)
+        if max_extra > eff_prefill_chunk:
+            last_logits_a: list[Any] = []
+            last_hfs_a: list[Any] = []
+            for b_glob, extra_b in enumerate(extra_lists):
+                swa_init_b = {
+                    li: swa_ordered[(li, b_glob)]
+                    for li, bc_l in enumerate(batch_cache["layers"])
+                    if not bc_l["is_full"]
+                }
+                lg_b, hf_b = self._prefill_single_batch_slot_chunked(
+                    b_glob,
+                    extra_b,
+                    base_suf_len=base_suf_lens[b_glob],
+                    swa_init_by_layer=swa_init_b,
+                    batch_cache=batch_cache,
+                    eff_chunk=eff_prefill_chunk,
+                )
+                last_logits_a.append(lg_b)
+                last_hfs_a.append(hf_b)
+            self._last_hf_2d = mx.concatenate(last_hfs_a, axis=0)
+            new_suf_lens = [base_suf_lens[b] + len(extra_lists[b]) for b in range(b_tot)]
+            batch_cache["suf_max"] = max(new_suf_lens) if new_suf_lens else 0
+            batch_cache["dec_cnt"] = 0
+            batch_cache["swa_write"] = 0
+            batch_cache["suf_lens_arr"] = mx.array(new_suf_lens, dtype=mx.uint32)
+            batch_cache["swa_init_lens_arr"] = mx.array(
+                [min(self.swa, l_sys + ln) for ln in new_suf_lens], dtype=mx.uint32
+            )
+            batch_cache["rope_pos_arr"] = mx.array([l_sys + ln for ln in new_suf_lens], dtype=mx.int32)
+            mx.eval(
+                batch_cache["suf_lens_arr"],
+                batch_cache["swa_init_lens_arr"],
+                batch_cache["rope_pos_arr"],
+            )  # guard: allow-eval
+            return mx.concatenate(last_logits_a, axis=0)
+
         last_logits = []
         last_hfs = []
         for b0 in range(0, b_tot, chunk_docs):
@@ -2262,6 +3411,130 @@ class FastGptOssModel:
         suf_lens_arr = batch_cache["suf_lens_arr"]
         swa_init_lens_arr = batch_cache["swa_init_lens_arr"]
         rope_pos_arr = batch_cache["rope_pos_arr"]
+        use_metal_decode = (
+            self._kernels is not None
+            or (mx.metal.is_available() and mx.default_device() == mx.gpu)
+        )
+        if not use_metal_decode:
+            # Pure-MLX CPU / no-Metal fallback matching Hydragen v2 + SWA-128 batch semantics.
+            rope_pos_list = [int(x) for x in rope_pos_arr.tolist()]
+            suf_lens_list = [int(x) for x in suf_lens_arr.tolist()]
+            swa_init_list = [int(x) for x in swa_init_lens_arr.tolist()]
+            h = self.embed(tokens_1d)
+            last_layer_idx = self.num_layers - 1
+            for li, ld in enumerate(self.layers):
+                bc_l = batch_cache["layers"][li]
+                xn = self.rms_f16(h, ld["in_ln"])
+                qkv = self._linear(
+                    xn,
+                    ld["qkv_w"],
+                    ld["qkv_s"],
+                    ld["qkv_b"],
+                    is_quant=ld["qkv_quant"],
+                    bits=ld["qkv_bits"],
+                    group_size=ld["qkv_gs"],
+                    bias=ld["qkv_bias"],
+                )
+                q_all, k_all, v_all = mx.split(qkv, self.qkv_split_idx, axis=-1)
+                q_all = q_all.reshape(b_sz, 1, self.n_q, self.hd).transpose(0, 2, 1, 3)
+                k_all = k_all.reshape(b_sz, 1, self.n_kv, self.hd).transpose(0, 2, 1, 3)
+                v_all = v_all.reshape(b_sz, 1, self.n_kv, self.hd).transpose(0, 2, 1, 3)
+                q_rot_list: list[Any] = []
+                k_rot_list: list[Any] = []
+                for bi in range(b_sz):
+                    qb, kb = self._apply_rope(
+                        q_all[bi : bi + 1], k_all[bi : bi + 1], offset=rope_pos_list[bi]
+                    )
+                    q_rot_list.append(qb)
+                    k_rot_list.append(kb)
+                q_b = mx.concatenate(q_rot_list, axis=0)
+                k_b = mx.concatenate(k_rot_list, axis=0)
+
+                if bc_l["is_full"]:
+                    bc_l["k_suf"][:, :, col_full : col_full + 1, :] = k_b
+                    bc_l["v_suf"][:, :, col_full : col_full + 1, :] = v_all
+                    if skip_lm_head and li == last_layer_idx:
+                        break
+                    att_rows: list[Any] = []
+                    for bi in range(b_sz):
+                        parts_k: list[Any] = []
+                        parts_v: list[Any] = []
+                        if has_sys and bc_l["k_sys"] is not None:
+                            parts_k.append(bc_l["k_sys"][None, ...])
+                            parts_v.append(bc_l["v_sys"][None, ...])
+                        sl_b = suf_lens_list[bi]
+                        if sl_b > 0:
+                            parts_k.append(bc_l["k_suf"][bi : bi + 1, :, :sl_b, :])
+                            parts_v.append(bc_l["v_suf"][bi : bi + 1, :, :sl_b, :])
+                        parts_k.append(bc_l["k_suf"][bi : bi + 1, :, suf_max : col_full + 1, :])
+                        parts_v.append(bc_l["v_suf"][bi : bi + 1, :, suf_max : col_full + 1, :])
+                        k_att_b = mx.concatenate(parts_k, axis=2) if len(parts_k) > 1 else parts_k[0]
+                        v_att_b = mx.concatenate(parts_v, axis=2) if len(parts_v) > 1 else parts_v[0]
+                        att_b = mx.fast.scaled_dot_product_attention(
+                            q_b[bi : bi + 1],
+                            k_att_b,
+                            v_att_b,
+                            scale=self.scale,
+                            mask=None,
+                            sinks=ld["sinks_f16"],
+                        )
+                        att_rows.append(att_b.transpose(0, 2, 1, 3).reshape(1, self.q_dim))
+                    att_flat = mx.concatenate(att_rows, axis=0)
+                else:
+                    bc_l["k_swa"][:, :, col_swa : col_swa + 1, :] = k_b
+                    bc_l["v_swa"][:, :, col_swa : col_swa + 1, :] = v_all
+                    if skip_lm_head and li == last_layer_idx:
+                        break
+                    att_rows = []
+                    for bi in range(b_sz):
+                        v_len_b = min(self.swa, swa_init_list[bi] + dec_cnt + 1)
+                        ring_idx = mx.arange(swa_write + 1 - v_len_b, swa_write + 1, dtype=mx.int32) % self.swa
+                        k_att_b = mx.take(bc_l["k_swa"][bi : bi + 1], ring_idx, axis=2)
+                        v_att_b = mx.take(bc_l["v_swa"][bi : bi + 1], ring_idx, axis=2)
+                        att_b = mx.fast.scaled_dot_product_attention(
+                            q_b[bi : bi + 1],
+                            k_att_b,
+                            v_att_b,
+                            scale=self.scale,
+                            mask=None,
+                            sinks=ld["sinks_f16"],
+                        )
+                        att_rows.append(att_b.transpose(0, 2, 1, 3).reshape(1, self.q_dim))
+                    att_flat = mx.concatenate(att_rows, axis=0)
+
+                o_out = self._linear(
+                    att_flat,
+                    ld["o_w"],
+                    ld["o_s"],
+                    ld["o_b"],
+                    is_quant=ld["o_quant"],
+                    bits=ld["o_bits"],
+                    group_size=ld["o_gs"],
+                    bias=ld["o_bias"],
+                )
+                h = self._add_resid_bf16_c(h, o_out)
+                pn, inds, scores = self._route_f32(h, ld)
+                h = self._moe_forward(pn, h, inds, scores, ld)
+
+            batch_cache["dec_cnt"] = dec_cnt + 1
+            batch_cache["swa_write"] = swa_write + 1
+            batch_cache["rope_pos_arr"] = rope_pos_arr + 1
+            if skip_lm_head:
+                self._last_hf_2d = None
+                return None
+            h_head = h[samp_indices] if samp_indices is not None else h
+            hf = self.rms_f16(h_head, self.final_norm)
+            self._last_hf_2d = hf
+            return self._linear(
+                hf,
+                self.lm_w,
+                self.lm_s,
+                self.lm_b,
+                is_quant=self.lm_quant,
+                bits=self.lm_bits,
+                group_size=self.lm_gs,
+            )
+
         use_nax_p1 = bool(self._is_m5_nax_moe and "hydragen_p1_nax" in self.kernels)
         num_sys_splits = hydragen_num_splits(b_sz, l_sys, is_nax=use_nax_p1) if has_sys else 0
         p_hyd_p1 = mx.array([b_sz, l_sys, self.scale_u32], dtype=mx.uint32)
@@ -2468,4 +3741,7 @@ __all__ = [
     "make_yarn_rope_np",
     "pack_gpt_oss_layer_tensors",
     "prune_lm_head_tensors",
+    "rewind_b1_cache",
+    "snapshot_b1_swa_slots",
+    "validate_omx_xort_metadata",
 ]
