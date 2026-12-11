@@ -4360,29 +4360,124 @@ class FastQwen3Engine:
                             **cascade_kw,
                         )
                 elif can_roll:
+                    ptree = self.prefix_tree
+                    ct = ptree.chunk_tokens if ptree is not None else 0
+                    roll_lcp_ids, _ = split_lcp_ids(encoded, min_lcp=32)
+                    roll_pfx_ids = (
+                        roll_lcp_ids if len(roll_lcp_ids) >= len(sys_prefix_ids) else sys_prefix_ids
+                    )
                     roll_pfx_cache: list[DeltaSlotCache | GrowingKVCache] | None = None
                     roll_pfx_len = 0
                     if (
-                        (self.max_prefix_cache_entries > 0 or self.prefix_tree is not None)
-                        and len(sys_prefix_ids) >= 32
-                        and any(len(enc) > len(sys_prefix_ids) and enc[: len(sys_prefix_ids)] == sys_prefix_ids for enc in encoded)
+                        (self.max_prefix_cache_entries > 0 or ptree is not None)
+                        and len(roll_pfx_ids) >= 32
+                        and any(
+                            len(enc) > len(roll_pfx_ids) and enc[: len(roll_pfx_ids)] == roll_pfx_ids
+                            for enc in encoded
+                        )
                     ):
-                        roll_snap = self._lookup_or_build_prefix(sys_prefix_ids, sightings=n_docs)
+                        roll_snap = self._lookup_or_build_prefix(roll_pfx_ids, sightings=n_docs)
                         if roll_snap is not None:
-                            roll_pfx_len = len(sys_prefix_ids)
+                            roll_pfx_len = len(roll_pfx_ids)
                             max_lcp_seen = max(max_lcp_seen, roll_pfx_len)
                             roll_pfx_cache = restore_hybrid_cache(
                                 roll_snap, batch_size=1, kv_step=eff_roll_cap, kv_i8="bf16"
                             )
 
+                    # Pre-publish multi-chunk prefixes shared by sub-groups (>= 2 docs) beyond `roll_pfx_len`
+                    # so rolling admission reuses `PrefixTree` branches even when batches mix distinct templates.
+                    if ptree is not None and ct > 0:
+                        chunk_groups: dict[tuple[int, ...], list[list[int]]] = {}
+                        for enc in encoded:
+                            if len(enc) > ct:
+                                chunk_groups.setdefault(tuple(enc[:ct]), []).append(enc)
+                        for grp_encs in chunk_groups.values():
+                            if len(grp_encs) < 2:
+                                continue
+                            grp_lcp, _ = split_lcp_ids(grp_encs, min_lcp=ct)
+                            grp_full_len = (len(grp_lcp) // ct) * ct
+                            if grp_full_len > roll_pfx_len:
+                                _, _ = self._restore_from_tree_and_advance_chunks(
+                                    grp_lcp,
+                                    kv_alloc=eff_roll_cap,
+                                    use_kvi8="bf16",
+                                    limit=grp_full_len,
+                                    sightings=len(grp_encs),
+                                )
+
+                    tree_cache_by_leaf: dict[str, list[DeltaSlotCache | GrowingKVCache]] = {}
+                    tree_sketch_kw = self._kv_sketch_kwargs(1)
+
+                    def _materialize_tree_match(match: Any) -> list[DeltaSlotCache | GrowingKVCache]:
+                        tc = self.model.make_cache(kv_step=eff_roll_cap, kv_i8="bf16", **tree_sketch_kw)
+                        g_i = 0
+                        k_i = 0
+                        for entry in tc:
+                            if isinstance(entry, DeltaSlotCache):
+                                snap_item = match.snapshot[g_i]
+                                entry.conv_state = snap_item[0]
+                                if len(snap_item) == 4:
+                                    _, codes, scales, ef = snap_item
+                                    entry.rec_state = (
+                                        dequantize_gdn_state_ef4(codes, scales, ef, dtype=mx.float32)
+                                        if codes is not None
+                                        else None
+                                    )
+                                elif len(snap_item) == 3:
+                                    _, codes, scales = snap_item
+                                    entry.rec_state = (
+                                        dequantize_gdn_state_block32(codes, scales, out_dtype=mx.float32)
+                                        if codes is not None
+                                        else None
+                                    )
+                                else:
+                                    _, rec_raw = snap_item
+                                    entry.rec_state = (
+                                        rec_raw
+                                        if (rec_raw is None or rec_raw.dtype == mx.float32)
+                                        else rec_raw.astype(mx.float32)
+                                    )
+                                g_i += 1
+                            elif isinstance(entry, GrowingKVCache):
+                                entry.append_chunk_payloads([ch[k_i] for ch in match.chunks])
+                                k_i += 1
+                        return tc
+
                     def _roll_prefix_restore(
                         full_ids: Sequence[int], rcache: RollingHybridCache, slot_id: int
                     ) -> int:
+                        nonlocal max_lcp_seen
+                        if ptree is not None and ct > 0 and len(full_ids) - 1 >= ct:
+                            ds = ptree.disk_store
+                            limit_i = len(full_ids) - 1
+                            match = (
+                                ptree.match(
+                                    full_ids,
+                                    limit=limit_i,
+                                    needs_snapshot=True,
+                                    restore_deepest_snapshot_from_disk=True,
+                                )
+                                if ds is not None
+                                else ptree.match(full_ids, limit=limit_i, needs_snapshot=True)
+                            )
+                            if (
+                                not match.is_empty
+                                and match.snapshot is not None
+                                and match.reused_tokens > roll_pfx_len
+                            ):
+                                ptree.record(match, restored=True)
+                                leaf_key = match.keys[-1]
+                                tree_c = tree_cache_by_leaf.get(leaf_key)
+                                if tree_c is None:
+                                    tree_c = _materialize_tree_match(match)
+                                    tree_cache_by_leaf[leaf_key] = tree_c
+                                max_lcp_seen = max(max_lcp_seen, int(match.reused_tokens))
+                                return rcache.restore_slot_from_hybrid_cache(slot_id, tree_c)
                         if (
                             roll_pfx_cache is not None
                             and roll_pfx_len > 0
                             and len(full_ids) > roll_pfx_len
-                            and list(full_ids[:roll_pfx_len]) == sys_prefix_ids
+                            and list(full_ids[:roll_pfx_len]) == roll_pfx_ids
                         ):
                             return rcache.restore_slot_from_hybrid_cache(slot_id, roll_pfx_cache)
                         return 0
@@ -4392,7 +4487,7 @@ class FastQwen3Engine:
                         and roll_pfx_len > 0
                         and roll_b > 1
                         and all(
-                            len(enc) > roll_pfx_len and list(enc[:roll_pfx_len]) == sys_prefix_ids
+                            len(enc) > roll_pfx_len and list(enc[:roll_pfx_len]) == roll_pfx_ids
                             for enc in encoded
                         )
                     )
@@ -4413,9 +4508,15 @@ class FastQwen3Engine:
                         gdn_state_mode="auto",
                         collect_telemetry=collect_telemetry,
                         prefill_chunk_size=512,
-                        prefix_restore_fn=_roll_prefix_restore if roll_pfx_cache is not None else None,
+                        prefix_restore_fn=(
+                            _roll_prefix_restore
+                            if (roll_pfx_cache is not None or (ptree is not None and ct > 0))
+                            else None
+                        ),
                         shared_prefix_cache=roll_pfx_cache if all_share_roll_pfx else None,
                     )
+                    tree_cache_by_leaf.clear()
+                    roll_pfx_cache = None
                     for idx, item in enumerate(roll_items):
                         results[idx] = item
                     extra_stats["rolling"] = True

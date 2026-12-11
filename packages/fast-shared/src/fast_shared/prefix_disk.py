@@ -162,13 +162,14 @@ _DATACLASS_REGISTRY: dict[str, type[Any]] = {}
 _DATACLASS_TAG_BY_QUAL: dict[tuple[str, str], str] = {
     ("fast_qwen4.qsa", "QSASnapshot"): "qsa_snap",
     ("fast_shared.qsa_indexer_32b", "QSAIndexer32BSnapshot"): "qsa_idx32_snap",
+    ("fast_shared.gdn_cache", "DeltaSlotSnapshot"): "delta_slot_snap",
     ("fast_qwen4.model", "DeltaSlotSnapshot"): "delta_slot_snap",
     ("fast_qwen4.ple", "PLESnapshot"): "ple_snap",
 }
 _BUILTIN_DATACLASS_IMPORT: dict[str, tuple[str, str]] = {
     "qsa_snap": ("fast_qwen4.qsa", "QSASnapshot"),
     "qsa_idx32_snap": ("fast_shared.qsa_indexer_32b", "QSAIndexer32BSnapshot"),
-    "delta_slot_snap": ("fast_qwen4.model", "DeltaSlotSnapshot"),
+    "delta_slot_snap": ("fast_shared.gdn_cache", "DeltaSlotSnapshot"),
     "ple_snap": ("fast_qwen4.ple", "PLESnapshot"),
 }
 _REGISTRY_LOCK = threading.RLock()

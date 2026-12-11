@@ -10,6 +10,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from fast_shared.gdn_cache import RollingDeltaSlotCache as _SharedRollingDeltaSlotCache
 from fast_shared.grammar import GrammarHelper, detect_catastrophic_token_loop
 from fast_shared.hw_check import should_force_fused_d256_sdpa
 from fast_shared.kv_quant import _bf16_sdpa_with_lse, get_hadamard_bank, kv_dequant_eval_disabled
@@ -20,8 +21,6 @@ from .gdn_kernels import (
     fused_gdn_pre_recurrence,
     gdn_delta_update_slot_indexed,
     gdn_layer_state_mode,
-    quantize_gdn_state_blk32,
-    quantize_gdn_state_ef4,
     resolve_gdn_state_mode,
 )
 from .kernels import apply_partial_rope_trig, fused_sigmoid_attn_gate
@@ -827,8 +826,8 @@ class RollingKVCache:
         return mx.where(row_has_valid, raw_out, mx.zeros_like(raw_out))
 
 
-class RollingDeltaSlotCache:
-    """Preallocated persistent GDN `conv_state` + recurrent-state slot buffers (dense or block-32 `rec_codes`)."""
+class RollingDeltaSlotCache(_SharedRollingDeltaSlotCache):
+    """Qwen3 rolling adapter over `fast_shared.gdn_cache.RollingDeltaSlotCache` (`conv_k` -> `conv_depth`, Qwen3 `DeltaSlotCache`)."""
 
     def __init__(
         self,
@@ -840,118 +839,29 @@ class RollingDeltaSlotCache:
         head_k_dim: int,
         *,
         gdn_state_mode: str = "auto",
+        layer_idx: int = 1,
+        replay_window: int | None = None,
+        resting_snapshot_codec: bool | str = "auto",
     ) -> None:
-        self.b_slots = int(b_slots)
-        self.conv_depth = max(0, int(conv_k) - 1)
-        self.d_conv = int(d_conv)
-        self.num_v_heads = int(num_v_heads)
-        self.head_v_dim = int(head_v_dim)
-        self.head_k_dim = int(head_k_dim)
-        self.state_mode: str = resolve_gdn_state_mode(
+        resolved_mode = resolve_gdn_state_mode(
             gdn_state_mode,
-            batch_size=self.b_slots,
-            head_k_dim=self.head_k_dim,
+            batch_size=int(b_slots),
+            head_k_dim=int(head_k_dim),
         )
-        self.conv_state: mx.array = mx.zeros(
-            (self.b_slots, self.conv_depth, self.d_conv), dtype=mx.bfloat16
+        super().__init__(
+            int(b_slots),
+            max(0, int(conv_k) - 1),
+            int(d_conv),
+            int(num_v_heads),
+            int(head_v_dim),
+            int(head_k_dim),
+            state_mode=resolved_mode,
+            conv_dtype=mx.bfloat16,
+            replay_window=replay_window,
+            layer_idx=layer_idx,
+            resting_snapshot_codec=resting_snapshot_codec,
+            cache_cls=DeltaSlotCache,
         )
-        self.rec_codes: mx.array | None = None
-        self.rec_scales: mx.array | None = None
-        self.rec_ef: mx.array | None = None
-        self.rec_state: mx.array | None = None
-        if self.state_mode in GDN_BLK32_STATE_MODES:
-            self.rec_codes, self.rec_scales, self.rec_ef = self._zero_blk32(self.b_slots)
-        else:
-            st_dt = mx.bfloat16 if self.state_mode == "bf16" else mx.float32
-            self.rec_state = mx.zeros(
-                (self.b_slots, self.num_v_heads, self.head_v_dim, self.head_k_dim),
-                dtype=st_dt,
-            )
-
-    def _zero_blk32(self, n: int) -> tuple[mx.array, mx.array, mx.array | None]:
-        shape = (n, self.num_v_heads, self.head_v_dim)
-        return (
-            mx.zeros((*shape, self.head_k_dim), dtype=mx.int8),
-            mx.zeros((*shape, self.head_k_dim // 32), dtype=mx.bfloat16),
-            mx.zeros((*shape, self.head_k_dim // 4), dtype=mx.uint16) if self.state_mode == "int8_ef4" else None,
-        )
-
-    def _blk32_pools(self) -> tuple[mx.array, ...]:
-        assert self.rec_codes is not None and self.rec_scales is not None
-        if self.rec_ef is None:
-            return (self.rec_codes, self.rec_scales)
-        return (self.rec_codes, self.rec_scales, self.rec_ef)
-
-    def write_slots(self, slot_ids: mx.array, rec: mx.array | tuple[mx.array, ...]) -> None:
-        """Write per-slot recurrent state (`rec` in this cache's own layout) into `slot_ids` in-place."""
-        if isinstance(rec, tuple):
-            for pool, part in zip(self._blk32_pools(), rec):
-                pool[slot_ids] = part
-        else:
-            assert self.rec_state is not None
-            self.rec_state[slot_ids] = rec.astype(self.rec_state.dtype)
-
-    def slice_for_slots(self, slot_ids: mx.array | Sequence[int]) -> DeltaSlotCache:
-        """Materialize a `DeltaSlotCache` view for `slot_ids` to feed `GatedDeltaLayer` directly."""
-        idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
-        conv = mx.take(self.conv_state, idx, axis=0)
-        if self.state_mode in GDN_BLK32_STATE_MODES:
-            codes, scales, *ef = (mx.take(p, idx, axis=0) for p in self._blk32_pools())
-            return DeltaSlotCache(
-                conv_state=conv,
-                state_mode=self.state_mode,
-                rec_codes=codes,
-                rec_scales=scales,
-                rec_ef=ef[0] if ef else None,
-            )
-        assert self.rec_state is not None
-        return DeltaSlotCache(
-            conv_state=conv,
-            rec_state=mx.take(self.rec_state, idx, axis=0),
-            state_mode=self.state_mode,
-        )
-
-    def scatter_from_subcache(
-        self,
-        slot_ids: mx.array | Sequence[int],
-        sub_cache: DeltaSlotCache,
-    ) -> None:
-        """Scatter updated `sub_cache` state back into persistent `slot_ids` in-place."""
-        idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
-        if sub_cache.conv_state is not None:
-            self.conv_state[idx] = sub_cache.conv_state.astype(self.conv_state.dtype)
-
-        if self.state_mode in GDN_BLK32_STATE_MODES:
-            rec = sub_cache._raw_rec_snapshot()
-            if rec is None:
-                return
-            if not isinstance(rec, tuple):
-                rec = quantize_gdn_state_ef4(rec) if self.rec_ef is not None else quantize_gdn_state_blk32(rec)
-            elif self.rec_ef is not None and len(rec) < 3:
-                rec = (rec[0], rec[1], self._zero_blk32(int(rec[0].shape[0]))[2])
-            self.write_slots(idx, rec[: len(self._blk32_pools())])
-            return
-
-        dense = sub_cache.rec_state
-        if dense is not None:
-            self.write_slots(idx, dense)
-
-    def reset_slots(self, slot_ids: mx.array | Sequence[int]) -> None:
-        """Zero `conv_state` and recurrent state for freed/newly admitted `slot_ids`."""
-        idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
-        n = int(idx.size)
-        if n == 0:
-            return
-        self.conv_state[idx] = mx.zeros(
-            (n, self.conv_depth, self.d_conv), dtype=self.conv_state.dtype
-        )
-        if self.state_mode in GDN_BLK32_STATE_MODES:
-            self.write_slots(idx, tuple(z for z in self._zero_blk32(n) if z is not None))
-        else:
-            assert self.rec_state is not None
-            self.write_slots(
-                idx, mx.zeros((n, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=self.rec_state.dtype)
-            )
 
 
 def _full_attn_step(
@@ -1068,6 +978,7 @@ class RollingHybridCache:
                         la.head_v_dim,
                         la.head_k_dim,
                         gdn_state_mode=gdn_layer_state_mode(self.gdn_state_mode, layer_idx),
+                        layer_idx=layer_idx,
                     )
                 )
             else:
@@ -1110,6 +1021,8 @@ class RollingHybridCache:
                     arrs.extend(entry._blk32_pools())
                 elif entry.rec_state is not None:
                     arrs.append(entry.rec_state)
+                if entry.replay_ring is not None and entry.replay_ring.has_pending:
+                    arrs.extend(entry.replay_ring.arrays())
             else:
                 arrs.extend((entry.k_buf, entry.v_buf))
         return arrs
@@ -1146,19 +1059,26 @@ class RollingHybridCache:
                     raise TypeError(f"Expected GrowingKVCache, got {type(src)}")
                 off = int(src.offset)
                 restored_len = max(restored_len, off)
-                if off > 0 and dst.shared_prefix_len == off:
+                sh = dst.shared_prefix_len
+                if off > 0 and sh == off:
                     # Zero-copy shared prefix already attached in 1x memory (`fs-8pru`) — skip per-slot KV copy!
                     continue
-                if off > 0:
+                if off > sh:
                     if src._qcache is not None:
                         k_dq, v_dq = src._qcache.fetch_dequantized(out_dtype=mx.bfloat16)
                         if bool(getattr(src, "use_quarot", False) or getattr(src._qcache, "use_quarot", False)):
                             bank = get_hadamard_bank(int(k_dq.shape[-1]))
                             k_dq = bank.transform(k_dq, inverse=True)
                             v_dq = bank.transform(v_dq, inverse=True)
-                        dst.scatter_prefill(sid, k_dq, v_dq, start_pos=0)
+                        dst.scatter_prefill(sid, k_dq[:, :, sh:off, :], v_dq[:, :, sh:off, :], start_pos=sh)
+                    elif src._shared_prefix_bf16 is not None:
+                        kp, vp = src._shared_prefix_bf16
+                        if src._offset > 0 and src.keys is not None and src.values is not None:
+                            kp = mx.concatenate([kp, src.keys[:, :, : src._offset, :]], axis=2)
+                            vp = mx.concatenate([vp, src.values[:, :, : src._offset, :]], axis=2)
+                        dst.scatter_prefill(sid, kp[:, :, sh:off, :], vp[:, :, sh:off, :], start_pos=sh)
                     elif src.keys is not None and src.values is not None:
-                        dst.scatter_prefill(sid, src.keys[:, :, :off, :], src.values[:, :, :off, :], start_pos=0)
+                        dst.scatter_prefill(sid, src.keys[:, :, sh:off, :], src.values[:, :, sh:off, :], start_pos=sh)
         self.slot_pos[sid] = restored_len
         self.slot_valid_len[sid] = restored_len
         return restored_len
@@ -1586,6 +1506,7 @@ def run_qwen3_decode_rolling(
     prefix_restore_fn: Callable[..., int] | None = None,
     admit_token_budget: int | None = 4096,
     shared_prefix_cache: Sequence[DeltaSlotCache | GrowingKVCache] | None = None,
+    refill_min: int | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, and exact prompt order."""
     n_docs = len(encoded_prompts)
@@ -1853,12 +1774,20 @@ def run_qwen3_decode_rolling(
     _admit_docs(init_docs, init_slots)
 
     has_async_eval = callable(getattr(mx, "async_eval", None))
+    eff_refill_min = (
+        max(1, eff_b_slots // 4)
+        if refill_min is None
+        else max(1, min(eff_b_slots, int(refill_min)))
+    )
 
     while True:
         active_slots = [s for s in range(eff_b_slots) if slot_doc[s] >= 0]
-        if pending:
-            refill_min = 1
-            if len(free_slots) >= refill_min or not active_slots:
+        if pending and free_slots:
+            if (
+                not active_slots
+                or len(free_slots) >= eff_refill_min
+                or len(pending) <= len(free_slots)
+            ):
                 k_refill = min(len(free_slots), len(pending))
                 r_docs = pending[:k_refill]
                 del pending[:k_refill]
@@ -1941,6 +1870,7 @@ def run_qwen3_decode_rolling(
         "decode_sec": round(decode_sec, 4),
         "llm_steps": llm_steps,
         "refills": refills,
+        "refill_min": eff_refill_min,
         "admit_cohorts": admit_cohorts,
         "admit_token_budget": admit_token_budget,
         "ff_tokens": ff_tokens_count,

@@ -43,6 +43,13 @@ from fast_shared.kv_sketch import (
     sparse_gather_sdpa_4d_quant_ht_metal,
     zero_copy_gather_disabled,
 )
+from fast_shared.moe_qmv_metal import (
+    compute_mixed_prefill_split,
+    gather_qmm_mixed_prefill,
+    moe_qmv_mixed_switch_glu,
+    moe_qmv_uniform_switch_glu,
+    supports_moe_qmv_metal,
+)
 from fast_shared.moe_router_metal import moe_gate_logits_fp32
 
 from ._mpp_linear import install_qwen_mpp_linears
@@ -2077,46 +2084,416 @@ class SparseMoeBlock(nn.Module):
             quantize_group_size=quantize_group_size,
         )
 
-        # Support both `mlx-lm` `switch_mlp.{gate,up,down}_proj` and HF stacked `experts.{gate_up_proj,down_proj}`
+        self._mixed_n_hot: int | None = None
+        self.exp_bits: int = 0
+        self.exp_gs: int = 64
+
+        # Support `mlx-lm` `switch_mlp.{gate,up,down}_proj`, pre-stacked `switch_mlp.gate_up_proj`,
+        # and HF stacked `experts.{gate_up_proj,down_proj}`, storing stacked `gate_up_w` with 0 extra RAM.
         sw_pfx = f"{prefix}.switch_mlp"
         if f"{sw_pfx}.gate_proj.scales" in weights:
             wq_g = weights[f"{sw_pfx}.gate_proj.weight"]
             sc_g = weights[f"{sw_pfx}.gate_proj.scales"].astype(mx.bfloat16)
+            wq_u = weights[f"{sw_pfx}.up_proj.weight"]
+            sc_u = weights[f"{sw_pfx}.up_proj.scales"].astype(mx.bfloat16)
+            b_g = weights.get(f"{sw_pfx}.gate_proj.biases")
+            b_u = weights.get(f"{sw_pfx}.up_proj.biases")
             self.exp_bits = (int(wq_g.shape[-1]) * 32) // self.hidden_size
             self.exp_gs = self.hidden_size // int(sc_g.shape[-1])
             self.exp_quant = True
-            self.gate_w = wq_g
-            self.gate_s = sc_g
-            self.gate_b = weights.get(f"{sw_pfx}.gate_proj.biases")
-            self.up_w = weights[f"{sw_pfx}.up_proj.weight"]
-            self.up_s = weights[f"{sw_pfx}.up_proj.scales"].astype(mx.bfloat16)
-            self.up_b = weights.get(f"{sw_pfx}.up_proj.biases")
+            self.gate_up_w = mx.concatenate([wq_g, wq_u], axis=1)
+            self.gate_up_s = mx.concatenate([sc_g, sc_u], axis=1)
+            self.gate_up_b = (
+                mx.concatenate([b_g.astype(mx.bfloat16), b_u.astype(mx.bfloat16)], axis=1)
+                if (b_g is not None and b_u is not None)
+                else None
+            )
+            del wq_g, wq_u, sc_g, sc_u, b_g, b_u
             self.down_w = weights[f"{sw_pfx}.down_proj.weight"]
             self.down_s = weights[f"{sw_pfx}.down_proj.scales"].astype(mx.bfloat16)
-            self.down_b = weights.get(f"{sw_pfx}.down_proj.biases")
+            dn_b = weights.get(f"{sw_pfx}.down_proj.biases")
+            self.down_b = dn_b.astype(mx.bfloat16) if dn_b is not None else None
+        elif f"{sw_pfx}.gate_up_proj.scales" in weights:
+            wq_gu = weights[f"{sw_pfx}.gate_up_proj.weight"]
+            sc_gu = weights[f"{sw_pfx}.gate_up_proj.scales"].astype(mx.bfloat16)
+            b_gu = weights.get(f"{sw_pfx}.gate_up_proj.biases")
+            self.exp_bits = (int(wq_gu.shape[-1]) * 32) // self.hidden_size
+            self.exp_gs = self.hidden_size // int(sc_gu.shape[-1])
+            self.exp_quant = True
+            self.gate_up_w = wq_gu
+            self.gate_up_s = sc_gu
+            self.gate_up_b = b_gu.astype(mx.bfloat16) if b_gu is not None else None
+            self.down_w = weights[f"{sw_pfx}.down_proj.weight"]
+            self.down_s = weights[f"{sw_pfx}.down_proj.scales"].astype(mx.bfloat16)
+            dn_b = weights.get(f"{sw_pfx}.down_proj.biases")
+            self.down_b = dn_b.astype(mx.bfloat16) if dn_b is not None else None
         elif f"{sw_pfx}.gate_proj.weight" in weights:
             self.exp_quant = False
-            self.gate_w = weights[f"{sw_pfx}.gate_proj.weight"].astype(mx.bfloat16)
-            self.up_w = weights[f"{sw_pfx}.up_proj.weight"].astype(mx.bfloat16)
+            gw = weights[f"{sw_pfx}.gate_proj.weight"].astype(mx.bfloat16)
+            uw = weights[f"{sw_pfx}.up_proj.weight"].astype(mx.bfloat16)
+            self.gate_up_w = mx.concatenate([gw, uw], axis=1)
+            del gw, uw
             self.down_w = weights[f"{sw_pfx}.down_proj.weight"].astype(mx.bfloat16)
         else:
             gu = weights[f"{prefix}.experts.gate_up_proj"].astype(mx.bfloat16)
-            gw, uw = mx.split(gu, 2, axis=1)
             dw = weights[f"{prefix}.experts.down_proj"].astype(mx.bfloat16)
             if quantize_bf16_bits is not None and self.hidden_size % quantize_group_size == 0 and self.moe_inter % quantize_group_size == 0:
                 self.exp_quant = True
                 self.exp_bits = int(quantize_bf16_bits)
                 self.exp_gs = int(quantize_group_size)
-                self.gate_w, self.gate_s, self.gate_b = mx.quantize(gw, group_size=self.exp_gs, bits=self.exp_bits)
-                self.up_w, self.up_s, self.up_b = mx.quantize(uw, group_size=self.exp_gs, bits=self.exp_bits)
-                self.down_w, self.down_s, self.down_b = mx.quantize(dw, group_size=self.exp_gs, bits=self.exp_bits)
+                gu_w, gu_s, gu_b = mx.quantize(gu, group_size=self.exp_gs, bits=self.exp_bits)
+                dn_w, dn_s, dn_b = mx.quantize(dw, group_size=self.exp_gs, bits=self.exp_bits)
+                self.gate_up_w = gu_w
+                self.gate_up_s = gu_s.astype(mx.bfloat16)
+                self.gate_up_b = gu_b.astype(mx.bfloat16)
+                self.down_w = dn_w
+                self.down_s = dn_s.astype(mx.bfloat16)
+                self.down_b = dn_b.astype(mx.bfloat16)
+                del gu, dw, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b
             else:
                 self.exp_quant = False
-                self.gate_w, self.up_w, self.down_w = gw, uw, dw
+                self.gate_up_w, self.down_w = gu, dw
+
+    @property
+    def is_mixed_bit(self) -> bool:
+        return self._mixed_n_hot is not None
+
+    @property
+    def n_hot(self) -> int | None:
+        return self._mixed_n_hot
+
+    def configure_mixed_bit(
+        self,
+        *,
+        n_hot: int,
+        num_experts: int | None = None,
+        gate_up_q4: tuple[mx.array, mx.array, mx.array] | None = None,
+        gate_up_q3: tuple[mx.array, mx.array, mx.array] | None = None,
+        down_q4: tuple[mx.array, mx.array, mx.array] | None = None,
+        down_q3: tuple[mx.array, mx.array, mx.array] | None = None,
+    ) -> SparseMoeBlock:
+        """Bind offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64` expert projections."""
+        total_e = self.num_experts if num_experts is None else int(num_experts)
+        n_hot_i = int(n_hot)
+        if not 0 <= n_hot_i <= total_e:
+            raise ValueError(f"Mixed-bit n_hot={n_hot_i} out of bounds for num_experts={total_e}")
+        if total_e <= 0:
+            raise ValueError("Mixed-bit SparseMoeBlock requires at least 1 expert")
+
+        def _validate_tuple(
+            name: str,
+            tup: tuple[mx.array, mx.array, mx.array] | None,
+            *,
+            expected_e: int,
+            expected_n: int,
+            expected_k: int,
+            bits: int,
+        ) -> tuple[mx.array, mx.array, mx.array]:
+            if tup is None or len(tup) != 3:
+                raise ValueError(f"{name} must be an affine (weight, scales, biases) 3-tuple")
+            w_t, s_t, b_t = tup
+            if w_t is None or s_t is None or b_t is None:
+                raise ValueError(f"{name} requires non-None (weight, scales, biases)")
+            if int(w_t.shape[0]) != expected_e or int(w_t.shape[1]) != expected_n:
+                raise ValueError(
+                    f"{name} weight shape {w_t.shape} does not match expected ({expected_e}, {expected_n}, *)"
+                )
+            exp_w_k = (expected_k * bits) // 32
+            exp_g_k = expected_k // 64
+            if int(w_t.shape[2]) != exp_w_k or int(s_t.shape[2]) != exp_g_k or int(b_t.shape[2]) != exp_g_k:
+                raise ValueError(
+                    f"{name} must be affine Q{bits}_g64 for K={expected_k}, got w={w_t.shape}, s={s_t.shape}, b={b_t.shape}"
+                )
+            return (
+                w_t,
+                s_t if s_t.dtype == mx.bfloat16 else s_t.astype(mx.bfloat16),
+                b_t if b_t.dtype == mx.bfloat16 else b_t.astype(mx.bfloat16),
+            )
+
+        if n_hot_i > 0:
+            gu4 = _validate_tuple(
+                "gate_up_q4",
+                gate_up_q4,
+                expected_e=n_hot_i,
+                expected_n=2 * self.moe_inter,
+                expected_k=self.hidden_size,
+                bits=4,
+            )
+            dn4 = _validate_tuple(
+                "down_q4",
+                down_q4,
+                expected_e=n_hot_i,
+                expected_n=self.hidden_size,
+                expected_k=self.moe_inter,
+                bits=4,
+            )
+        else:
+            gu4 = None
+            dn4 = None
+
+        n_cold = total_e - n_hot_i
+        if n_cold > 0:
+            gu3 = _validate_tuple(
+                "gate_up_q3",
+                gate_up_q3,
+                expected_e=n_cold,
+                expected_n=2 * self.moe_inter,
+                expected_k=self.hidden_size,
+                bits=3,
+            )
+            dn3 = _validate_tuple(
+                "down_q3",
+                down_q3,
+                expected_e=n_cold,
+                expected_n=self.hidden_size,
+                expected_k=self.moe_inter,
+                bits=3,
+            )
+        else:
+            gu3 = None
+            dn3 = None
+
+        for key in (
+            "gate_up_w",
+            "gate_up_s",
+            "gate_up_b",
+            "down_w",
+            "down_s",
+            "down_b",
+            "gate_up_q4_w",
+            "gate_up_q4_s",
+            "gate_up_q4_b",
+            "gate_up_q3_w",
+            "gate_up_q3_s",
+            "gate_up_q3_b",
+            "down_q4_w",
+            "down_q4_s",
+            "down_q4_b",
+            "down_q3_w",
+            "down_q3_s",
+            "down_q3_b",
+        ):
+            self.pop(key, None)
+
+        if gu4 is not None and dn4 is not None:
+            self.gate_up_q4_w, self.gate_up_q4_s, self.gate_up_q4_b = gu4
+            self.down_q4_w, self.down_q4_s, self.down_q4_b = dn4
+        if gu3 is not None and dn3 is not None:
+            self.gate_up_q3_w, self.gate_up_q3_s, self.gate_up_q3_b = gu3
+            self.down_q3_w, self.down_q3_s, self.down_q3_b = dn3
+
+        self.num_experts = total_e
+        self._mixed_n_hot = n_hot_i
+        self.exp_quant = True
+        self.exp_gs = 64
+        return self
+
+    def _mixed_tuples(
+        self,
+    ) -> tuple[
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+    ]:
+        h_gu = (
+            (self["gate_up_q4_w"], self["gate_up_q4_s"], self["gate_up_q4_b"])
+            if "gate_up_q4_w" in self
+            else None
+        )
+        c_gu = (
+            (self["gate_up_q3_w"], self["gate_up_q3_s"], self["gate_up_q3_b"])
+            if "gate_up_q3_w" in self
+            else None
+        )
+        h_dn = (
+            (self["down_q4_w"], self["down_q4_s"], self["down_q4_b"])
+            if "down_q4_w" in self
+            else None
+        )
+        c_dn = (
+            (self["down_q3_w"], self["down_q3_s"], self["down_q3_b"])
+            if "down_q3_w" in self
+            else None
+        )
+        return h_gu, c_gu, h_dn, c_dn
+
+    def _can_qmv_metal(self, x_flat: mx.array, m_tasks: int, *, exact: bool) -> int | None:
+        if exact or not self.exp_quant or self._mixed_n_hot is not None:
+            return None
+        if os.environ.get("FAST_SILICON_DISABLE_MOE_QMV_METAL", "0") == "1":
+            return None
+        min_m = 1 if os.environ.get("FAST_SILICON_MOE_QMV_B1", "0") == "1" else 16
+        if m_tasks < min_m:
+            return None
+        if self.exp_gs != 64 or self.get("gate_up_b") is None or self.get("down_b") is None:
+            return None
+        bits = int(self.exp_bits)
+        if not (
+            supports_moe_qmv_metal(
+                bits=bits,
+                group_size=64,
+                k_dim=self.hidden_size,
+                n_dim=2 * self.moe_inter,
+                m_tasks=m_tasks,
+                dtype=x_flat.dtype,
+                num_experts=self.num_experts,
+            )
+            and supports_moe_qmv_metal(
+                bits=bits,
+                group_size=64,
+                k_dim=self.moe_inter,
+                n_dim=self.hidden_size,
+                m_tasks=m_tasks,
+                dtype=x_flat.dtype,
+                num_experts=self.num_experts,
+            )
+        ):
+            return None
+        return bits
 
     def _run_experts(self, x_flat: mx.array, indices: mx.array) -> mx.array:
-        # Sort expert assignments so `gather_qmm` / `gather_mm` coalesces expert weight tiles (`sorted_indices=True`).
         n_tok = int(x_flat.shape[0])
+        m_tasks = int(indices.size)
+        if m_tasks == 0:
+            return mx.zeros((n_tok, self.top_k, self.hidden_size), dtype=x_flat.dtype)
+
+        exact = bool(_EXACT_VERIFY_MODE.get() or (_GDN_EXACT_ORDER.get() is True))
+
+        if self._mixed_n_hot is not None:
+            h_gu, c_gu, h_dn, c_dn = self._mixed_tuples()
+            if not exact:
+                return moe_qmv_mixed_switch_glu(
+                    x_flat,
+                    *(h_gu if h_gu is not None else (None, None, None)),
+                    *(c_gu if c_gu is not None else (None, None, None)),
+                    *(h_dn if h_dn is not None else (None, None, None)),
+                    *(c_dn if c_dn is not None else (None, None, None)),
+                    indices,
+                    n_hot=self._mixed_n_hot,
+                    k_dim=self.hidden_size,
+                    interm_dim=self.moe_inter,
+                    act="silu",
+                )
+            fl_m = indices.reshape(-1).astype(mx.uint32)
+            ord_m = mx.argsort(fl_m)
+            inv_m = mx.argsort(ord_m)
+            rhs_m = fl_m[ord_m]
+            lhs_m = (ord_m // self.top_k).astype(mx.uint32)
+            split = (
+                compute_mixed_prefill_split(rhs_m, self._mixed_n_hot)
+                if 0 < self._mixed_n_hot < self.num_experts
+                else None
+            )
+            gu_m = gather_qmm_mixed_prefill(
+                mx.contiguous(x_flat),
+                rhs_m,
+                lhs_m,
+                hot_tuple=h_gu,
+                cold_tuple=c_gu,
+                n_hot=self._mixed_n_hot,
+                num_experts=self.num_experts,
+                n_dim=2 * self.moe_inter,
+                split=split,
+            )
+            gm, um = mx.split(gu_m, 2, axis=-1)
+            mid_m = fused_swiglu(gm, um)
+            dn_m = gather_qmm_mixed_prefill(
+                mid_m,
+                rhs_m,
+                mx.arange(m_tasks, dtype=mx.uint32),
+                hot_tuple=h_dn,
+                cold_tuple=c_dn,
+                n_hot=self._mixed_n_hot,
+                num_experts=self.num_experts,
+                n_dim=self.hidden_size,
+                split=split,
+            )
+            return dn_m[inv_m].reshape(n_tok, self.top_k, self.hidden_size)
+
+        qmv_bits = self._can_qmv_metal(x_flat, m_tasks, exact=exact)
+        if qmv_bits is not None:
+            return moe_qmv_uniform_switch_glu(
+                x_flat,
+                self.gate_up_w,
+                self.gate_up_s,
+                self.gate_up_b,
+                self.down_w,
+                self.down_s,
+                self.down_b,
+                indices,
+                bits=qmv_bits,
+                k_dim=self.hidden_size,
+                interm_dim=self.moe_inter,
+                act="silu",
+            )
+
+        # Skip `mx.argsort` for exact verify or small decode batches (`m_tasks < 64`, Row 40).
+        if exact or m_tasks < 64:
+            x_4d = x_flat[:, None, None, :]
+            rhs_u32 = indices.astype(mx.uint32)
+            if self.exp_quant:
+                gu = mx.gather_qmm(  # guard: allow-lhs-indices, guard: allow-unsorted-qmm
+                    x_4d,
+                    self.gate_up_w,
+                    self.gate_up_s,
+                    self.gate_up_b,
+                    rhs_indices=rhs_u32,
+                    transpose=True,
+                    group_size=self.exp_gs,
+                    bits=self.exp_bits,
+                    sorted_indices=False,
+                )
+                g, u = mx.split(gu, 2, axis=-1)
+                act = fused_swiglu(g, u)
+                d = mx.gather_qmm(  # guard: allow-lhs-indices, guard: allow-unsorted-qmm
+                    act,
+                    self.down_w,
+                    self.down_s,
+                    self.down_b,
+                    rhs_indices=rhs_u32,
+                    transpose=True,
+                    group_size=self.exp_gs,
+                    bits=self.exp_bits,
+                    sorted_indices=False,
+                )
+                return d.squeeze(-2)
+
+            gu_wt = mx.swapaxes(self.gate_up_w, -1, -2)
+            dn_wt = mx.swapaxes(self.down_w, -1, -2)
+            if mx.default_device() == mx.cpu:
+                gu_d = mx.gather_mm(
+                    x_4d.astype(mx.float32),  # guard: allow-fp32
+                    gu_wt.astype(mx.float32),  # guard: allow-fp32
+                    rhs_indices=rhs_u32,
+                    sorted_indices=False,
+                ).astype(x_flat.dtype)
+                g_d, u_d = mx.split(gu_d, 2, axis=-1)
+                act_d = fused_swiglu(g_d, u_d)
+                d_d = mx.gather_mm(
+                    act_d.astype(mx.float32),  # guard: allow-fp32
+                    dn_wt.astype(mx.float32),  # guard: allow-fp32
+                    rhs_indices=rhs_u32,
+                    sorted_indices=False,
+                ).astype(x_flat.dtype)
+            else:
+                gu_d = mx.gather_mm(
+                    x_4d,
+                    gu_wt,
+                    rhs_indices=rhs_u32,
+                    sorted_indices=False,
+                )
+                g_d, u_d = mx.split(gu_d, 2, axis=-1)
+                act_d = fused_swiglu(g_d, u_d)
+                d_d = mx.gather_mm(
+                    act_d,
+                    dn_wt,
+                    rhs_indices=rhs_u32,
+                    sorted_indices=False,
+                )
+            return d_d.squeeze(-2)
+
+        # Sort expert assignments so `gather_qmm` / `gather_mm` coalesces expert weight tiles (`sorted_indices=True`).
         fl = indices.reshape(-1)
         ord_i = mx.argsort(fl)
         inv_i = mx.argsort(ord_i)
@@ -2125,11 +2502,11 @@ class SparseMoeBlock(nn.Module):
         x_3d = x_flat.reshape(n_tok, 1, self.hidden_size)
 
         if self.exp_quant:
-            g = mx.gather_qmm(
+            gu = mx.gather_qmm(
                 x_3d,
-                self.gate_w,
-                self.gate_s,
-                self.gate_b,
+                self.gate_up_w,
+                self.gate_up_s,
+                self.gate_up_b,
                 lhs_indices=lhs_idx,
                 rhs_indices=sorted_exp,
                 transpose=True,
@@ -2137,18 +2514,7 @@ class SparseMoeBlock(nn.Module):
                 bits=self.exp_bits,
                 sorted_indices=True,
             )
-            u = mx.gather_qmm(
-                x_3d,
-                self.up_w,
-                self.up_s,
-                self.up_b,
-                lhs_indices=lhs_idx,
-                rhs_indices=sorted_exp,
-                transpose=True,
-                group_size=self.exp_gs,
-                bits=self.exp_bits,
-                sorted_indices=True,
-            )
+            g, u = mx.split(gu, 2, axis=-1)
             act = fused_swiglu(g, u)
             d = mx.gather_qmm(  # guard: allow-lhs-indices
                 act,
@@ -2163,27 +2529,40 @@ class SparseMoeBlock(nn.Module):
             )
             return d[inv_i].reshape(n_tok, self.top_k, self.hidden_size)
 
-        g_d = mx.gather_mm(
-            x_3d,
-            mx.swapaxes(self.gate_w, -1, -2),
-            lhs_indices=lhs_idx,
-            rhs_indices=sorted_exp,
-            sorted_indices=True,
-        )
-        u_d = mx.gather_mm(
-            x_3d,
-            mx.swapaxes(self.up_w, -1, -2),
-            lhs_indices=lhs_idx,
-            rhs_indices=sorted_exp,
-            sorted_indices=True,
-        )
-        act_d = fused_swiglu(g_d, u_d)
-        d_d = mx.gather_mm(
-            act_d,
-            mx.swapaxes(self.down_w, -1, -2),
-            rhs_indices=sorted_exp,
-            sorted_indices=True,
-        )
+        gu_wt = mx.swapaxes(self.gate_up_w, -1, -2)
+        dn_wt = mx.swapaxes(self.down_w, -1, -2)
+        if mx.default_device() == mx.cpu:
+            gu_d = mx.gather_mm(
+                x_3d.astype(mx.float32),  # guard: allow-fp32
+                gu_wt.astype(mx.float32),  # guard: allow-fp32
+                lhs_indices=lhs_idx,
+                rhs_indices=sorted_exp,
+                sorted_indices=True,
+            ).astype(x_flat.dtype)
+            g_d, u_d = mx.split(gu_d, 2, axis=-1)
+            act_d = fused_swiglu(g_d, u_d)
+            d_d = mx.gather_mm(
+                act_d.astype(mx.float32),  # guard: allow-fp32
+                dn_wt.astype(mx.float32),  # guard: allow-fp32
+                rhs_indices=sorted_exp,
+                sorted_indices=True,
+            ).astype(x_flat.dtype)
+        else:
+            gu_d = mx.gather_mm(
+                x_3d,
+                gu_wt,
+                lhs_indices=lhs_idx,
+                rhs_indices=sorted_exp,
+                sorted_indices=True,
+            )
+            g_d, u_d = mx.split(gu_d, 2, axis=-1)
+            act_d = fused_swiglu(g_d, u_d)
+            d_d = mx.gather_mm(
+                act_d,
+                dn_wt,
+                rhs_indices=sorted_exp,
+                sorted_indices=True,
+            )
         return d_d[inv_i].reshape(n_tok, self.top_k, self.hidden_size)
 
     def _project_router_logits(self, proj: nn.Module, x_2d: mx.array) -> mx.array:
