@@ -1031,6 +1031,14 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "IVFMaxSimIndex",
         "IVFPQ4DIndex",
     ),
+    ".grammar": (
+        "GrammarHelperCache",
+        "MatcherRoundTx",
+        "PerDocGrammarHelper",
+    ),
+    ".suffix_drafter": (
+        "ConstrainedMtpWalker",
+    ),
     ".xor_trellis_metal": (
         "DEFAULT_XORT_ALPHA_GRID_1A",
         "DEFAULT_XORT_ALPHA_GRID_2A",
@@ -2294,6 +2302,10 @@ __all__ = [
     "WaveMemoryReclaimer",
     "logit_tile_stats",
     "resolve_prefill_chunk_size",
+    "ConstrainedMtpWalker",
+    "GrammarHelperCache",
+    "MatcherRoundTx",
+    "PerDocGrammarHelper",
 ]
 
 

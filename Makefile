@@ -199,6 +199,10 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_ahy3_vlm_escalation_cpu.py \
 		packages/fast-shared/tests/test_rf66_eden_scale_cpu.py \
 		packages/fast-shared/tests/test_kv_sinks_and_mmap_embed_cpu.py \
+		packages/fast-shared/tests/test_1pnn_grammar_mtp_unification_cpu.py \
+		packages/fast-shared/tests/test_yoiv_partc_topk_grammar_mc_cpu.py \
+		packages/fast-shared/tests/test_6n66_uma_fallback_and_batched_topk_cpu.py \
+		packages/fast-shared/tests/test_a5v7_ignore_eos_all4_cpu.py \
 		packages/fast-decision-models/tests/test_constraints_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_rk3_audit_mode_cpu.py \
 		packages/fast-decision-models/tests/test_kev_gdn_wy_dispatch_cpu.py \
