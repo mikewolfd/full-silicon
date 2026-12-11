@@ -116,7 +116,7 @@ def _engine_kwargs(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | None]:
-    """Inspect target `config.json` without loading weights to detect `120B` / `omx_xort_v1`."""
+    """Inspect target `config.json` offline (never triggering HF downloads) to detect `120B` / `omx_xort_v1`."""
     mdir: Path | None = None
     raw_mdir = getattr(args, "model_dir", None)
     if raw_mdir is not None:
@@ -128,7 +128,7 @@ def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | Non
                 paths = resolve_paths(getattr(args, "home", None))
                 mdir = paths.resolve_model_dir(
                     raw_mdir,
-                    local_files_only=bool(getattr(args, "local_files_only", True)),
+                    local_files_only=True,
                 )
             except Exception:
                 mdir = None
@@ -140,6 +140,14 @@ def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | Non
             mdir = None
 
     if mdir is None:
+        if raw_mdir is not None:
+            raw_s = str(raw_mdir).strip()
+            if (
+                "/" in raw_s
+                and not raw_s.startswith(("/", ".", "~"))
+                and (raw_s == DEFAULT_120B_HF_REPO or "120b" in raw_s.lower())
+            ):
+                return True, raw_s
         return False, None
     cfg_path = mdir / "config.json"
     if not cfg_path.is_file():
@@ -151,9 +159,11 @@ def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | Non
     if not isinstance(cfg, dict):
         return False, None
     n_layers = int(cfg.get("num_hidden_layers", 0) or 0)
+    n_experts = int(cfg.get("num_local_experts", 0) or 0)
     omx = cfg.get("omx_xort")
-    is_120b = bool(n_layers >= 32 or (omx is not None))
-    if not is_120b:
+    is_120b_scale = bool(n_layers >= 32 or n_experts >= 64)
+    should_default_idle = bool(is_120b_scale or (omx is not None))
+    if not should_default_idle:
         return False, None
     dir_name = mdir.name
     is_generic_or_hash = (
@@ -162,11 +172,13 @@ def _detect_120b_serve_target(args: argparse.Namespace) -> tuple[bool, str | Non
         or (len(dir_name) == 40 and all(c in "0123456789abcdefABCDEF" for c in dir_name))
     )
     if not is_generic_or_hash:
-        inferred = dir_name
+        inferred: str | None = dir_name
     elif isinstance(omx, dict) and omx.get("source_repo"):
         inferred = str(omx["source_repo"])
-    else:
+    elif is_120b_scale:
         inferred = DEFAULT_120B_HF_REPO
+    else:
+        inferred = None
     return True, inferred
 
 

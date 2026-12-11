@@ -590,6 +590,11 @@ class FastGptOssEngine:
 
             if self._is_large_model:
                 self._apply_large_model_memory_tuning(mx)
+            elif self.uma_ceiling is not None and self._wave_reclaimer is not None:
+                self._wave_reclaimer.uma_pressure_fraction = min(
+                    float(self._wave_reclaimer.uma_pressure_fraction),
+                    float(self.uma_ceiling),
+                )
 
             self._suffix_speculative: bool = (
                 self._suffix_speculative_cfg
@@ -661,7 +666,7 @@ class FastGptOssEngine:
         if model is None:
             return 0
         explicit_wb = getattr(model, "weight_bytes", None)
-        if isinstance(explicit_wb, (int, np.integer)) and int(explicit_wb) > 0:
+        if isinstance(explicit_wb, (int, np.integer)) and not isinstance(explicit_wb, bool) and int(explicit_wb) > 0:
             return int(explicit_wb)
 
         live_bytes = 0
@@ -770,13 +775,12 @@ class FastGptOssEngine:
         n_layers = int(getattr(model, "num_layers", getattr(cfg, "num_hidden_layers", 0)) or 0)
         n_experts = int(getattr(model, "num_local_experts", getattr(cfg, "num_local_experts", 0)) or 0)
         is_omx = bool(getattr(model, "is_omx_xort", False))
-        is_120b_class = bool(
+        is_120b_scale = bool(
             n_layers >= 32
             or n_experts >= 64
-            or is_omx
             or self._model_weight_bytes >= _LARGE_MODEL_WEIGHT_THRESHOLD_BYTES
         )
-        if not is_120b_class and requested_model_dir is None:
+        if not is_120b_scale and not is_omx and requested_model_dir is None:
             self.model_name = DEFAULT_HF_REPO
             return
         if isinstance(requested_model_dir, str):
@@ -799,7 +803,7 @@ class FastGptOssEngine:
         if isinstance(omx_meta, dict) and omx_meta.get("source_repo"):
             self.model_name = str(omx_meta["source_repo"])
             return
-        self.model_name = DEFAULT_120B_HF_REPO if is_120b_class else DEFAULT_HF_REPO
+        self.model_name = DEFAULT_120B_HF_REPO if is_120b_scale else DEFAULT_HF_REPO
 
     def _apply_large_model_memory_tuning(self, mx: Any) -> None:
         """Apply 120B-class (`>= 25 GiB`) cache limit, governor cooldown, and weight-aware GC watermark."""
@@ -825,8 +829,11 @@ class FastGptOssEngine:
         reclaimer = getattr(self, "_wave_reclaimer", None)
         host_b = int(getattr(self, "_host_memory_bytes", 0) or 0)
         if reclaimer is not None and host_b > 0:
+            cap_frac = 0.76
+            if self.uma_ceiling is not None:
+                cap_frac = min(cap_frac, float(self.uma_ceiling))
             wm_bytes = min(
-                int(0.76 * host_b),
+                int(cap_frac * host_b),
                 max(int(0.72 * host_b), int(self._model_weight_bytes) + (1 << 30)),
             )
             reclaimer.uma_pressure_fraction = wm_bytes / float(host_b)
@@ -1594,7 +1601,11 @@ class FastGptOssEngine:
             for start in range(0, n_total, eff_bs):
                 wave_ids = prompt_ids_list[start : start + eff_bs]
                 for ids in wave_ids:
-                    c1 = self.model.make_b1_cache(len(ids) + 4)
+                    c1 = _make_b1_cache_compat(
+                        self.model,
+                        len(ids) + 4,
+                        kv_mode=getattr(self, "kv_mode", "auto"),
+                    )
                     try:
                         lg_mx: Any = None
                         for c0 in range(0, len(ids), prefill_chunk):
@@ -2512,6 +2523,9 @@ class FastGptOssEngine:
                     rng=rng,
                     stats_counters=samp_stats,
                     recent_ids=p1_ids,
+                    collect_telemetry=collect_telemetry,
+                    collect_valid_lse=False,
+                    telemetry_out=telemetry_steps,
                 )
                 lg_2d = None
                 eval_pack = None  # type: ignore[assignment]
@@ -3129,6 +3143,9 @@ class FastGptOssEngine:
                         rng=rng,
                         stats_counters=samp_stats,
                         recent_ids=p1_ids[orig_i],
+                        collect_telemetry=collect_telemetry,
+                        collect_valid_lse=False,
+                        telemetry_out=slot_telemetry[orig_i],
                     )
                     if (not doc_ignore_eos[orig_i]) and doc_grammars[orig_i] is None and tok_a == self.tokenizer.call_token_id:
                         p1_done_steps[orig_i] = cur_dec_cnt

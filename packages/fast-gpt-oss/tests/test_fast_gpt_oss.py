@@ -2523,7 +2523,14 @@ def test_unconstrained_two_phase_reasoning_budget_and_seam_polish_cpu(
                 collect_valid_lse=True,
             )
             assert hasattr(one_item, "telemetry")
-            assert one_item.telemetry is None
+            assert isinstance(one_item.telemetry, dict)
+            assert one_item.telemetry["n_steps"] == 2
+            assert np.isfinite(float(one_item.telemetry["min_window_margin"]))
+            assert np.isfinite(float(one_item.telemetry["mean_entropy"]))
+            assert len(one_item.telemetry["step_valid_lse"]) == 2
+            assert all(np.isfinite(float(v)) for v in one_item.telemetry["step_valid_lse"])
+            no_tel_item = eng_real.generate("hello", max_tokens=2, reasoning_effort="skip")
+            assert no_tel_item.telemetry is None
         assert cache_calls[-1] == sentinel_prev
 
         # 3. Unconstrained `json_schema=None, reasoning_effort="low", reasoning_budget=16` across 3 Phase-1 trajectories.

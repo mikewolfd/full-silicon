@@ -1112,3 +1112,380 @@ def test_cli_common_120b_flags_serve_default_idle_unload_and_lazy_exports(
     assert fast_gpt_oss.DEFAULT_120B_HF_REPO == "mlx-community/gpt-oss-120b-mxfp4-bf16"
     assert fast_gpt_oss.PackGptOssReport is gpt_oss_packager.PackGptOssReport
     assert fast_gpt_oss.pack_gpt_oss_checkpoint is gpt_oss_packager.pack_gpt_oss_checkpoint
+
+
+def test_serve_detect_120b_never_downloads_and_offline_repo_id_heuristic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BLOCKER 1: `gpt-oss serve --model-dir <120b repo> --no-local-files-only` must never call HF download in parent."""
+    import fast_gpt_oss.paths as gpt_paths
+
+    resolve_calls: list[tuple[str, bool]] = []
+
+    def _spy_resolve_hf(_mdir: Path, repo_id: str, *, local_files_only: bool = False) -> Path:
+        resolve_calls.append((str(repo_id), bool(local_files_only)))
+        if not local_files_only:
+            raise AssertionError("Parent serve process must never trigger network HF download!")
+        raise FileNotFoundError(f"Offline cache miss for {repo_id}")
+
+    monkeypatch.setattr(gpt_paths, "resolve_hf_model_dir", _spy_resolve_hf)
+
+    seen_engs: list[tuple[Any, bool]] = []
+
+    class _DummySrv:
+        host = "127.0.0.1"
+        port = 0
+
+        def __init__(self, model_name: str) -> None:
+            self.adapter = SimpleNamespace(model_name=model_name)
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def close(self) -> None:
+            pass
+
+    def _fake_build_srv(_args: Any, eng: Any, *, is_subprocess_idle: bool = False) -> _DummySrv:
+        seen_engs.append((eng, is_subprocess_idle))
+        return _DummySrv(getattr(eng, "model_name", "m"))
+
+    monkeypatch.setattr(gpt_oss_cli, "_build_serve_server", _fake_build_srv)
+    monkeypatch.setattr(
+        gpt_oss_cli,
+        "_make_engine",
+        lambda _a: (_ for _ in ()).throw(AssertionError("_make_engine should not run when idle_unload_sec=300")),
+    )
+
+    parser = gpt_oss_cli.build_parser()
+    args = parser.parse_args(
+        [
+            "serve",
+            "--home",
+            str(tmp_path / "home_offline"),
+            "--model-dir",
+            "mlx-community/gpt-oss-120b-mxfp4-bf16",
+            "--no-local-files-only",
+        ]
+    )
+    assert args.local_files_only is False
+    assert gpt_oss_cli._cmd_serve(args) == 0
+    out = capsys.readouterr().out
+    assert "idle_unload_sec=300.0" in out
+    assert resolve_calls, "Expected local_files_only=True cache probe"
+    assert all(lfo is True for _, lfo in resolve_calls), f"Saw network resolve call: {resolve_calls}"
+    eng, is_sub = seen_engs[-1]
+    assert is_sub is True
+    assert isinstance(eng, SubprocessIdleEngineManager)
+    assert eng._idle_unload_sec == pytest.approx(300.0)
+    assert eng.model_name == "mlx-community/gpt-oss-120b-mxfp4-bf16"
+
+
+def test_20b_uniform_xort_never_misreports_120b_model_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WARNING 3: A 20B checkpoint packed with `uniform-xort` (`n_layers=24, n_experts=32`) must never report 120B."""
+    import fast_gpt_oss.engine as eng_mod
+    from fast_gpt_oss.paths import DEFAULT_120B_HF_REPO, DEFAULT_HF_REPO
+
+    # Generic directory name `"weights"` with no `source_repo` inside `omx_xort`.
+    mdir_20b_xort = tmp_path / "weights"
+    mdir_20b_xort.mkdir(parents=True)
+    (mdir_20b_xort / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["GptOssForCausalLM"],
+                "hidden_size": 2880,
+                "intermediate_size": 2880,
+                "num_hidden_layers": 24,
+                "num_local_experts": 32,
+                "omx_xort": {
+                    "format": "omx_xort_v1",
+                    "preset": "uniform-xort",
+                    "xort_L": 12,
+                    "hot_format": "none",
+                    "n_hot_per_layer": [0] * 24,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mdir_20b_xort / "model.safetensors").write_bytes(b"")
+    (mdir_20b_xort / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    # 1. CLI `_detect_120b_serve_target`: defaults idle eviction for omx_xort, but NEVER labels as 120B!
+    parser = gpt_oss_cli.build_parser()
+    args_20_xort = parser.parse_args(["serve", "--model-dir", str(mdir_20b_xort)])
+    should_idle, inferred = gpt_oss_cli._detect_120b_serve_target(args_20_xort)
+    assert should_idle is True
+    assert inferred != DEFAULT_120B_HF_REPO
+    assert inferred is None
+
+    # 2. With explicit `omx_xort.source_repo`, CLI returns that exact source_repo.
+    mdir_20b_src = tmp_path / "src_repo_case" / "weights"
+    mdir_20b_src.mkdir(parents=True)
+    (mdir_20b_src / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["GptOssForCausalLM"],
+                "num_hidden_layers": 24,
+                "num_local_experts": 32,
+                "omx_xort": {"format": "omx_xort_v1", "source_repo": "openai/gpt-oss-20b"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    should_idle_src, inferred_src = gpt_oss_cli._detect_120b_serve_target(
+        parser.parse_args(["serve", "--model-dir", str(mdir_20b_src)])
+    )
+    assert should_idle_src is True
+    assert inferred_src == "openai/gpt-oss-20b"
+
+    # 3. Engine `_update_model_name_from_loaded`: 20B uniform-xort never reports DEFAULT_120B_HF_REPO!
+    class _DummyTok:
+        final_channel_seq = (200005, 17196, 200008)
+        final_stop_token_ids = frozenset((200002, 199999))
+        analysis_stop_token_ids = frozenset((200002, 199999))
+        end_token_id = 200007
+        call_token_id = 200012
+        return_token_id = 200002
+        eos_token_id = 199999
+
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def encode(self, _text: str) -> list[int]:
+            return [10, 11]
+
+    class _Dummy20BXortModel:
+        def __init__(self, model_dir: Path, **_kw: Any) -> None:
+            self.model_dir = str(model_dir)
+            self.num_layers = 24
+            self.num_local_experts = 32
+            self.H = 2880
+            self.d_ff = 2880
+            self.q_dim = 4096
+            self.kv_dim = 512
+            self.vocab_n = 131072
+            self.full_vocab_size = 201088
+            self.is_omx_xort = True
+            cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+            self.omx_xort_meta = cfg.get("omx_xort")
+            self.config = SimpleNamespace(num_hidden_layers=24, num_local_experts=32)
+            self._mmap_embed = object()
+            self.weight_bytes = 6 << 30
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eng_mod, "FastGptOssTokenizer", _DummyTok)
+    monkeypatch.setattr(eng_mod, "FastGptOssModel", _Dummy20BXortModel)
+    monkeypatch.setattr(
+        mx,
+        "device_info",
+        lambda: {"memory_size": 48 << 30, "max_recommended_working_set_size": 40 << 30},
+    )
+
+    eng_no_src = FastGptOssEngine(model_dir=mdir_20b_xort, warmup=False)
+    try:
+        assert eng_no_src.model_name != DEFAULT_120B_HF_REPO
+        assert eng_no_src.model_name == DEFAULT_HF_REPO
+    finally:
+        eng_no_src.close()
+
+    (mdir_20b_src / "model.safetensors").write_bytes(b"")
+    (mdir_20b_src / "tokenizer.json").write_text("{}", encoding="utf-8")
+    eng_with_src = FastGptOssEngine(model_dir=mdir_20b_src, warmup=False)
+    try:
+        assert eng_with_src.model_name == "openai/gpt-oss-20b"
+    finally:
+        eng_with_src.close()
+
+
+def test_two_phase_phase1_call_stop_records_telemetry_b1_and_batched() -> None:
+    """WARNING 2: Explicit two-phase Phase 1 stopping on `<|call|>` must record real step telemetry (not n_steps=0)."""
+    call_tid = 9
+    prompt_ids = [10, 11, 12, 13, 14]
+    # `_logits_for_step` indexes by `step_pos`: last prefill token is `step_pos=4`, then 5, 6.
+    # Emit two normal analysis tokens (20, 21), then `<|call|>` (9) in Phase 1.
+    p1_emit = [20, 21, call_tid]
+    target_seq = [0] * (len(prompt_ids) - 1) + p1_emit + [22, 23]
+
+    class _TargetSeqBatchedModel(_DeterministicStatefulGptOssModel):
+        def alloc_batch_cache(self, sp: Any, *, B: int, suf_max: int, max_dec: int) -> dict[str, Any]:
+            del sp, suf_max, max_dec
+            return {"B": B, "pos": 0, "dec_cnt": 0, "step": 0, "layers": []}
+
+        def _row_logits_for_emit(self, win: int) -> np.ndarray:
+            lg = np.full((self.vocab_n,), -5.0, dtype=np.float32)
+            lg[win] = 8.0
+            lg[(win + 1) % self.vocab_n] = 3.5
+            return lg
+
+        def prefill_batch_suffixes(self, suf_lists: list[list[int]], bc: dict[str, Any], **kw: Any) -> mx.array:
+            del kw
+            bc["pos"] = max(len(s) for s in suf_lists)
+            bc["step"] = 0
+            rows = [self._row_logits_for_emit(p1_emit[0]) for _ in suf_lists]
+            return mx.array(np.stack(rows, axis=0), dtype=mx.float32)
+
+        def decode_step_batch(
+            self, tok_mx: mx.array, bc: dict[str, Any], *, samp_indices: Any = None, **kw: Any
+        ) -> mx.array:
+            del kw
+            bc["step"] = int(bc.get("step", 0)) + 1
+            bc["pos"] = int(bc.get("pos", 0)) + 1
+            bc["dec_cnt"] = int(bc.get("dec_cnt", 0)) + 1
+            toks = [int(t) for t in np.asarray(tok_mx).reshape(-1).tolist()]
+            idxs = (
+                [int(i) for i in np.asarray(samp_indices).reshape(-1).tolist()]
+                if samp_indices is not None
+                else list(range(len(toks)))
+            )
+            win = p1_emit[min(bc["step"], len(p1_emit) - 1)]
+            rows = [self._row_logits_for_emit(win) for _ in idxs]
+            return mx.array(np.stack(rows, axis=0), dtype=mx.float32)
+
+        def append_batch_suffixes(
+            self, extra_lists: list[list[int]], bc: dict[str, Any], **kw: Any
+        ) -> mx.array:
+            del bc, kw
+            rows = [self._row_logits_for_emit(1) for _ in extra_lists]
+            return mx.array(np.stack(rows, axis=0), dtype=mx.float32)
+
+    # 1. B=1 explicit two-phase (`reasoning_effort="low"`, `reasoning_budget=6`, `json_schema=None`)
+    m_b1 = _TargetSeqBatchedModel(target_seq=target_seq, eos_id=1)
+    eng_b1 = _make_bare_engine(m_b1, prompt_ids=prompt_ids)
+    eng_b1.tokenizer.call_token_id = call_tid
+    r_b1 = eng_b1.generate_batch(
+        ["call tool"],
+        max_tokens=8,
+        mode="b1",
+        reasoning_effort="low",
+        reasoning_budget=6,
+        collect_telemetry=True,
+    )
+    tel_b1 = r_b1.items[0].telemetry
+    assert isinstance(tel_b1, dict)
+    assert tel_b1["n_steps"] == 3
+    assert math.isfinite(float(tel_b1["min_window_margin"]))
+    assert math.isfinite(float(tel_b1["mean_entropy"]))
+    assert r_b1.items[0].token_ids == [20, 21, call_tid]
+
+    # 2. Batched B=2 explicit two-phase stopping on `<|call|>` in Phase 1
+    m_b2 = _TargetSeqBatchedModel(target_seq=target_seq, eos_id=1)
+    eng_b2 = _make_bare_engine(m_b2, prompt_ids=prompt_ids)
+    eng_b2.tokenizer.call_token_id = call_tid
+    r_b2 = eng_b2.generate_batch(
+        ["call tool a", "call tool b"],
+        max_tokens=8,
+        mode="batched",
+        batch_size=2,
+        reasoning_effort="low",
+        reasoning_budget=6,
+        collect_telemetry=True,
+    )
+    for it in r_b2.items:
+        assert isinstance(it.telemetry, dict)
+        assert it.telemetry["n_steps"] == 3
+        assert math.isfinite(float(it.telemetry["min_window_margin"]))
+        assert math.isfinite(float(it.telemetry["mean_entropy"]))
+        assert it.token_ids == [20, 21, call_tid]
+
+
+def test_nits_bool_weight_bytes_uma_ceiling_reclaimer_cap_and_first_token_kv_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NITs: reject bool weight_bytes, cap WaveMemoryReclaimer by explicit uma_ceiling < 0.72, forward kv_mode in first_token_logits."""
+    import fast_gpt_oss.engine as eng_mod
+
+    # 1. `model.weight_bytes = True` must not short-circuit `_estimate_model_weight_bytes` to 1 byte!
+    eng_stub = FastGptOssEngine.__new__(FastGptOssEngine)
+    eng_stub.model_dir = None
+    eng_stub.model = SimpleNamespace(
+        weight_bytes=True,
+        num_layers=36,
+        num_local_experts=128,
+        H=2880,
+        d_ff=2880,
+        q_dim=4096,
+        kv_dim=512,
+        vocab_n=131072,
+        full_vocab_size=201088,
+        is_omx_xort=True,
+        omx_xort_meta={"n_hot_per_layer": [0] * 36},
+        _mmap_embed=object(),
+    )
+    est = eng_stub._estimate_model_weight_bytes(post_load_active_bytes=0)
+    assert est > (10 << 30), f"bool weight_bytes leaked through: {est}"
+
+    # 2. Explicit `--uma-ceiling 0.65` (< 0.72) caps `reclaimer.uma_pressure_fraction <= 0.65` on both 120B and 20B!
+    mdir_120 = _make_stub_checkpoint_dir(tmp_path, "gpt-oss-120b-cap", num_layers=36, is_omx=True)
+    mdir_20 = _make_stub_checkpoint_dir(tmp_path, "gpt-oss-20b-cap", num_layers=24, is_omx=False)
+
+    class _DummyTok:
+        final_channel_seq = (200005, 17196, 200008)
+        final_stop_token_ids = frozenset((200002, 199999))
+        analysis_stop_token_ids = frozenset((200002, 199999))
+        end_token_id = 200007
+        call_token_id = 200012
+        return_token_id = 200002
+        eos_token_id = 199999
+
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def encode(self, _text: str) -> list[int]:
+            return [10, 11]
+
+    class _CapTestModel:
+        def __init__(self, model_dir: Path, **_kw: Any) -> None:
+            cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+            n_l = int(cfg["num_hidden_layers"])
+            self.model_dir = str(model_dir)
+            self.num_layers = n_l
+            self.num_local_experts = int(cfg["num_local_experts"])
+            self.H = 2880
+            self.d_ff = 2880
+            self.q_dim = 4096
+            self.kv_dim = 512
+            self.vocab_n = 131072
+            self.full_vocab_size = 201088
+            self.is_omx_xort = bool(cfg.get("omx_xort"))
+            self.omx_xort_meta = cfg.get("omx_xort")
+            self.config = SimpleNamespace(num_hidden_layers=n_l, num_local_experts=self.num_local_experts)
+            self._mmap_embed = object() if self.is_omx_xort else None
+            self.weight_bytes = (33 << 30) if n_l >= 32 else (12 << 30)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eng_mod, "FastGptOssTokenizer", _DummyTok)
+    monkeypatch.setattr(eng_mod, "FastGptOssModel", _CapTestModel)
+    monkeypatch.setattr(
+        mx,
+        "device_info",
+        lambda: {"memory_size": 48 << 30, "max_recommended_working_set_size": 40 << 30},
+    )
+
+    for mdir_case in (mdir_120, mdir_20):
+        eng_c = FastGptOssEngine(model_dir=mdir_case, warmup=False, uma_ceiling=0.65)
+        try:
+            assert eng_c._wave_reclaimer.uma_pressure_fraction <= 0.65 + 1e-6
+        finally:
+            eng_c.close()
+
+    # 3. `first_token_logits` forwards `kv_mode=self.kv_mode` to `make_b1_cache`.
+    seen_kv_modes: list[str] = []
+    m_ft = _DeterministicStatefulGptOssModel(target_seq=[5, 6], eos_id=1)
+    orig_mk = m_ft.make_b1_cache
+
+    def _spy_mk(max_full_len: int, *, kv_mode: str = "auto") -> dict[str, Any]:
+        seen_kv_modes.append(kv_mode)
+        return orig_mk(max_full_len, kv_mode=kv_mode)
+
+    m_ft.make_b1_cache = _spy_mk  # type: ignore[method-assign]
+    eng_ft = _make_bare_engine(m_ft, prompt_ids=[10, 11, 12], kv_mode="q4_quarot")
+    eng_ft.tokenizer.vocab_size = m_ft.vocab_n
+    out_logits = eng_ft.first_token_logits(["hi"])
+    assert out_logits.shape == (1, m_ft.vocab_n)
+    assert seen_kv_modes == ["q4_quarot"]
