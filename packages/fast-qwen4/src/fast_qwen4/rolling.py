@@ -108,6 +108,17 @@ class _ActivePass:
     collect_telemetry: bool
 
 
+def _slot_loop_abort(slot: _SlotState, base_loop_abort: bool) -> bool:
+    """Disable loop-abort per unconstrained `ignore_eos=True` slot (even in mixed-schema batches)."""
+    if not base_loop_abort:
+        return False
+    if slot.helper is not None:
+        return True
+    if slot.think_close_id is not None:
+        return slot.stop_ids != frozenset((slot.think_close_id,))
+    return bool(slot.stop_ids)
+
+
 def _default_b_slots(host_gib: float) -> int:
     if host_gib <= 24.0:
         return 2
@@ -779,7 +790,7 @@ class FastQwen4RollingEngine:
             temperature=run.temperature,
             top_p=run.top_p,
             stop_ids=slot.stop_ids,
-            loop_abort=run.loop_abort,
+            loop_abort=_slot_loop_abort(slot, run.loop_abort),
             telemetry=(
                 tuple(
                     dict(row) if isinstance(row, Mapping) else tuple(row)
@@ -2028,6 +2039,7 @@ class FastQwen4RollingEngine:
                     mixed = model.hyper_connection_mixer(
                         slot.last_streams.reshape(1, 1, -1)
                     )[:, 0, :]
+                    slot_la = _slot_loop_abort(slot, loop_abort)
                     picked, step_tel = self.engine._choose(
                         mixed[0],
                         slot.output_ids,
@@ -2037,12 +2049,12 @@ class FastQwen4RollingEngine:
                         top_p=top_p,
                         rng=slot.rng,
                         telemetry=collect_telemetry,
-                        loop_abort=loop_abort,
+                        loop_abort=slot_la,
                     )
                     stats["head_calls"] += 1
                     stats["sampled_tokens"] += 1
                     self._apply_sampled_token(
-                        slot, picked, step_tel, loop_abort=loop_abort
+                        slot, picked, step_tel, loop_abort=slot_la
                     )
                 else:
                     streams = mx.concatenate(
@@ -2111,12 +2123,13 @@ class FastQwen4RollingEngine:
                                 float(batch_topk_stats[2][r]),
                             )
                         )
+                        slot_la = _slot_loop_abort(slot, loop_abort)
                         choose_kw: dict[str, Any] = {
                             "temperature": temperature,
                             "top_p": top_p,
                             "rng": slot.rng,
                             "telemetry": collect_telemetry,
-                            "loop_abort": loop_abort,
+                            "loop_abort": slot_la,
                             "scored_logits": batch_logits[r],
                             "scored_argmax": (
                                 None
@@ -2139,7 +2152,7 @@ class FastQwen4RollingEngine:
                             **choose_kw,
                         )
                         self._apply_sampled_token(
-                            slot, picked, step_tel, loop_abort=loop_abort
+                            slot, picked, step_tel, loop_abort=slot_la
                         )
 
                 for slot in sample_slots:
@@ -2534,7 +2547,14 @@ class FastQwen4RollingEngine:
             stats["thinking_passes"] = 1
             think_doc_indices = [i for i, flag in enumerate(think_enabled) if flag]
             p1_prompts = [encoded_prompts[i] for i in think_doc_indices]
-            p1_stop = self.engine.stop_ids | frozenset((think_close_id,))
+            p1_stops = [
+                (
+                    frozenset((think_close_id,))
+                    if (ignore_eos and resolved_schemas[i] is None)
+                    else (self.engine.stop_ids | frozenset((think_close_id,)))
+                )
+                for i in think_doc_indices
+            ]
             p1_cap = max(
                 max(len(p) + think_budget + len(think_close_ids) for p in p1_prompts),
                 1,
@@ -2544,7 +2564,7 @@ class FastQwen4RollingEngine:
                 [think_budget] * len(think_doc_indices),
                 phase="think",
                 per_doc_grammar=None,
-                stop_ids_per_doc=[p1_stop] * len(think_doc_indices),
+                stop_ids_per_doc=p1_stops,
                 think_close_id=think_close_id,
                 temperature=eff_temp,
                 top_p=eff_top_p,

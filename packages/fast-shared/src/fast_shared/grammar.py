@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 import ctypes
+import inspect
 import json
 import os
 import re
@@ -18,6 +19,43 @@ import numpy as np
 
 DEFAULT_MAX_WHITESPACE_RUN: int = 32
 DEFAULT_GRAMMAR_CACHE_ENTRIES: int = 64
+_UNSET: Any = object()
+_CLS_INIT_PARAMS_CACHE: dict[Any, tuple[frozenset[str], bool]] = {}
+
+
+def _callable_accepted_kwargs(fn: Any) -> tuple[frozenset[str], bool]:
+    cached = _CLS_INIT_PARAMS_CACHE.get(fn)
+    if cached is not None:
+        return cached
+    try:
+        sig = inspect.signature(fn)
+        names = frozenset(
+            name
+            for name, p in sig.parameters.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        names, has_varkw = frozenset(), True
+    res = (names, has_varkw)
+    _CLS_INIT_PARAMS_CACHE[fn] = res
+    return res
+
+
+def _canonicalize_cache_val(val: Any) -> Any:
+    if isinstance(val, (str, bytes, int, float, bool, type(None))):
+        return val
+    if isinstance(val, tuple):
+        return ("tuple", tuple(_canonicalize_cache_val(v) for v in val))
+    if isinstance(val, list):
+        return ("list", tuple(_canonicalize_cache_val(v) for v in val))
+    if isinstance(val, dict):
+        return ("dict", tuple(sorted((str(k), _canonicalize_cache_val(v)) for k, v in val.items())))
+    if isinstance(val, (set, frozenset)):
+        return ("set", tuple(sorted((repr(v), _canonicalize_cache_val(v)) for v in val)))
+    if isinstance(val, np.ndarray):
+        return ("ndarray", str(val.dtype), val.shape, zlib.crc32(np.ascontiguousarray(val).view(np.uint8)))
+    return ("obj", type(val), id(val))
 _JSON_WS_BYTES = frozenset((0x20, 0x09, 0x0A, 0x0D))  # space, tab, LF, CR
 _PROFILE_CACHE_LOCK = threading.Lock()
 _PROFILE_CACHE: OrderedDict[tuple[int, int], "WhitespaceProfile"] = OrderedDict()
@@ -650,7 +688,8 @@ def try_sample_topk_row(
         s_kth_rel = (s_kth_val - m_valid_val) / eff_t
         tail_cap_kth = float(n_tail) * float(np.exp(s_kth_rel)) if n_tail > 0 else 0.0
         shift = (m_max_val - m_valid_val) / eff_t
-        z_rem_pad = z_rem + 1e-6 * max(z_all, 1.0)
+        lse_err = 4.0 * 1.1920929e-7 * max(abs(float(lse)), abs(m_max_s), 1.0) + 2e-6
+        z_rem_pad = z_rem + float(np.expm1(lse_err)) * max(z_all, 1.0)
         if n_tail == 0:
             z_tail_hi = 0.0
         elif shift < 700.0:
@@ -1210,25 +1249,53 @@ class GrammarHelperCache:
         new_to_old: np.ndarray | None = None,
         *,
         helper_cls: type[GrammarHelper] = GrammarHelper,
-        whitespace_flexible: bool | None = False,
-        separators: tuple[str, str] | None = None,
-        max_whitespace_run: int | None = 0,
-        eos_token_id: int | None = None,
-        canon_bpe_tier_a: bool | None = None,
+        whitespace_flexible: Any = _UNSET,
+        separators: Any = _UNSET,
+        max_whitespace_run: Any = _UNSET,
+        eos_token_id: Any = _UNSET,
+        canon_bpe_tier_a: Any = _UNSET,
         **extra_kwargs: Any,
     ) -> GrammarHelper:
         """Return a cached `helper_cls` for `(schema, layout, guard, vocab_sig)` or compile outside the lock."""
         resolve_fn = getattr(helper_cls, "_resolve_init_params", GrammarHelper._resolve_init_params)
-        resolve_kw: dict[str, Any] = {
-            "whitespace_flexible": whitespace_flexible,
-            "max_whitespace_run": max_whitespace_run,
-            "eos_token_id": eos_token_id,
-            "separators": separators,
-        }
-        if canon_bpe_tier_a is not None:
-            resolve_kw["canon_bpe_tier_a"] = canon_bpe_tier_a
+        init_names, init_has_varkw = _callable_accepted_kwargs(helper_cls.__init__)
+        resolve_names, resolve_has_varkw = _callable_accepted_kwargs(resolve_fn)
+
+        resolve_kw: dict[str, Any] = {}
+        init_kw: dict[str, Any] = {}
+        if whitespace_flexible is not _UNSET:
+            resolve_kw["whitespace_flexible"] = whitespace_flexible
+            init_kw["whitespace_flexible"] = whitespace_flexible
+        if max_whitespace_run is not _UNSET:
+            resolve_kw["max_whitespace_run"] = max_whitespace_run
+            init_kw["max_whitespace_run"] = max_whitespace_run
+        if eos_token_id is not _UNSET:
+            resolve_kw["eos_token_id"] = eos_token_id
+            init_kw["eos_token_id"] = eos_token_id
+        if separators is not _UNSET:
+            resolve_kw["separators"] = separators
+            if separators is not None or "separators" in init_names or init_has_varkw:
+                init_kw["separators"] = separators
+        if canon_bpe_tier_a is not _UNSET and canon_bpe_tier_a is not None:
+            accepts_canon = "canon_bpe_tier_a" in init_names or init_has_varkw
+            if not accepts_canon:
+                if bool(canon_bpe_tier_a):
+                    raise ValueError(
+                        f"canon_bpe_tier_a=True is strictly Gemma-4-only (Row 190); unsupported by {helper_cls.__name__}"
+                    )
+            else:
+                init_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
+                if "canon_bpe_tier_a" in resolve_names or resolve_has_varkw:
+                    resolve_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
+
+        for ek, ev in extra_kwargs.items():
+            init_kw[ek] = ev
+            if ek in resolve_names or resolve_has_varkw:
+                resolve_kw[ek] = ev
+
         resolved = resolve_fn(tokenizer, schema, new_to_old, **resolve_kw)
         ltok = resolved["ltok"]
+        extra_key = tuple(sorted((k, _canonicalize_cache_val(v)) for k, v in extra_kwargs.items()))
         cache_key = (
             helper_cls,
             resolved["schema_str"],
@@ -1239,6 +1306,7 @@ class GrammarHelperCache:
             resolved["canon_bpe_tier_a"],
             resolved["vocab_sig"],
             (id(ltok), int(ltok.vocab_size)),
+            extra_key,
         )
         with self._lock:
             existing = self._entries.get(cache_key)
@@ -1247,16 +1315,6 @@ class GrammarHelperCache:
                 self._hits += 1
                 return existing
 
-        init_kw: dict[str, Any] = {
-            "whitespace_flexible": whitespace_flexible,
-            "max_whitespace_run": max_whitespace_run,
-            "eos_token_id": eos_token_id,
-            **extra_kwargs,
-        }
-        if separators is not None:
-            init_kw["separators"] = separators
-        if canon_bpe_tier_a is not None:
-            init_kw["canon_bpe_tier_a"] = canon_bpe_tier_a
         compiled = helper_cls(tokenizer, resolved["schema_str"], new_to_old, **init_kw)
 
         with self._lock:
@@ -2227,11 +2285,11 @@ class PerDocGrammarHelper:
         schemas: Sequence[str | dict[str, Any] | None],
         new_to_old: np.ndarray | None = None,
         *,
-        whitespace_flexible: bool | None = None,
-        max_whitespace_run: int | None = 0,
-        eos_token_id: int | None = None,
-        separators: tuple[str, str] | None = None,
-        canon_bpe_tier_a: bool | None = None,
+        whitespace_flexible: Any = _UNSET,
+        max_whitespace_run: Any = _UNSET,
+        eos_token_id: Any = _UNSET,
+        separators: Any = _UNSET,
+        canon_bpe_tier_a: Any = _UNSET,
         std_schema: str | dict[str, Any] | None = None,
         sync_ff_with_std: bool = True,
         helper_cls: type[GrammarHelper] = GrammarHelper,
@@ -2256,15 +2314,23 @@ class PerDocGrammarHelper:
                         canon_bpe_tier_a=canon_bpe_tier_a,
                     )
                 else:
-                    init_kw: dict[str, Any] = {
-                        "whitespace_flexible": whitespace_flexible,
-                        "max_whitespace_run": max_whitespace_run,
-                        "eos_token_id": eos_token_id,
-                    }
-                    if separators is not None:
+                    init_names, init_has_varkw = _callable_accepted_kwargs(helper_cls.__init__)
+                    init_kw: dict[str, Any] = {}
+                    if whitespace_flexible is not _UNSET:
+                        init_kw["whitespace_flexible"] = whitespace_flexible
+                    if max_whitespace_run is not _UNSET:
+                        init_kw["max_whitespace_run"] = max_whitespace_run
+                    if eos_token_id is not _UNSET:
+                        init_kw["eos_token_id"] = eos_token_id
+                    if separators is not _UNSET and (separators is not None or "separators" in init_names or init_has_varkw):
                         init_kw["separators"] = separators
-                    if canon_bpe_tier_a is not None:
-                        init_kw["canon_bpe_tier_a"] = canon_bpe_tier_a
+                    if canon_bpe_tier_a is not _UNSET and canon_bpe_tier_a is not None:
+                        if "canon_bpe_tier_a" in init_names or init_has_varkw:
+                            init_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
+                        elif bool(canon_bpe_tier_a):
+                            raise ValueError(
+                                f"canon_bpe_tier_a=True is strictly Gemma-4-only (Row 190); unsupported by {helper_cls.__name__}"
+                            )
                     helper = helper_cls(tokenizer, key, new_to_old, **init_kw)
                 compiled[key] = helper
             return helper

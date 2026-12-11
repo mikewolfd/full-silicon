@@ -675,7 +675,7 @@ def test_gemma4_mtp_and_cascade_ff_splice_exact_greedy_parity() -> None:
     assert res_on["valid_schemas"] == [True]
     assert res_on["gen_toks"] == res_off["gen_toks"]
     assert res_on["verify_steps"] <= res_off["verify_steps"]
-    assert res_on["ff_spliced"] > 0 or d_on.prefix_calls > 0 or res_on["ff_bypassed"] >= 0
+    assert res_on["ff_spliced"] > 0 or res_on["ff_bypassed"] > 0
 
     # 2. `run_decode_suffix_mtp_cascade_b1`: ff_splice=False vs ff_splice=True -> 100% greedy parity
     m_c_off = _DeterministicJsonMockGemma4Model(target_rem, tok.vocab_size)
@@ -720,7 +720,67 @@ def test_gemma4_mtp_and_cascade_ff_splice_exact_greedy_parity() -> None:
     assert res_c_on["gen_toks"] == res_c_off["gen_toks"] == res_off["gen_toks"]
     assert res_c_on["verify_steps"] <= res_c_off["verify_steps"]
 
-    # Row 192/64 policy check: temperature > 0 disables default ff_splice
+    # Row 192/64 policy check: temperature > 0 unconditionally disables ff_splice even if explicitly requested
     assert resolve_mtp_ff_splice(None, temperature=0.6, default_greedy=True) is False
+    assert resolve_mtp_ff_splice(True, temperature=0.6, default_greedy=True) is False
     assert resolve_mtp_ff_splice(None, temperature=0.0, default_greedy=False) is False
     assert resolve_mtp_ff_splice(None, temperature=0.0, default_greedy=True) is True
+
+
+def test_grammar_helper_cache_preserves_subclass_defaults_separators_row190_and_extra_kwargs() -> None:
+    """Regression for BLOCKER-2: GrammarHelperCache preserves per-subclass Row-24 defaults, separators, Row-190 fence, and extra_kwargs."""
+    from fast_gemma4.grammar import GrammarHelper as GemmaGrammarHelper
+    from fast_gpt_oss.grammar import GrammarHelper as GptOssGrammarHelper
+    from fast_qwen4.grammar import Qwen4GrammarHelper
+
+    tok = _MiniJsonTokenizer()
+    new_to_old = np.arange(tok.vocab_size, dtype=np.int32)
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "val": {"type": "integer"}},
+        "required": ["name", "val"],
+        "additionalProperties": False,
+    }
+
+    cache = GrammarHelperCache(max_entries=64)
+    # 1. Omitting kwargs in get_or_compile MUST match direct construction identically across all 3 subclasses!
+    for cls in (GemmaGrammarHelper, GptOssGrammarHelper, Qwen4GrammarHelper):
+        direct = cls(tok, schema, new_to_old)
+        cached = cache.get_or_compile(tok, schema, new_to_old, helper_cls=cls)
+        assert cached.separators == direct.separators, f"{cls.__name__} separators mismatch"
+        assert cached.whitespace_flexible == direct.whitespace_flexible, f"{cls.__name__} whitespace_flexible mismatch"
+        assert cached.max_whitespace_run == direct.max_whitespace_run, f"{cls.__name__} max_whitespace_run mismatch"
+        assert cached.canon_bpe_tier_a == direct.canon_bpe_tier_a, f"{cls.__name__} canon_bpe_tier_a mismatch"
+
+        # 2. Explicit separators=(", ", ": ") and canon_bpe_tier_a=False on cache miss MUST succeed across all 3 subclasses!
+        sep_cached = cache.get_or_compile(
+            tok,
+            schema,
+            new_to_old,
+            helper_cls=cls,
+            separators=(", ", ": "),
+            canon_bpe_tier_a=False,
+        )
+        assert sep_cached.separators == (", ", ": ")
+        assert sep_cached.canon_bpe_tier_a is False
+
+    # 3. Row 190 fail-closed: canon_bpe_tier_a=True on non-Gemma-4 subclasses MUST raise ValueError!
+    with pytest.raises(ValueError):
+        cache.get_or_compile(tok, schema, new_to_old, helper_cls=GptOssGrammarHelper, canon_bpe_tier_a=True)
+    with pytest.raises(ValueError):
+        GptOssGrammarHelper(tok, schema, new_to_old, canon_bpe_tier_a=True)
+    with pytest.raises(ValueError):
+        cache.get_or_compile(tok, schema, new_to_old, helper_cls=Qwen4GrammarHelper, canon_bpe_tier_a=True)
+
+    # 4. Distinct extra_kwargs MUST NOT collide in cache_key!
+    class _ExtraTagHelper(GrammarHelper):
+        def __init__(self, tokenizer: Any, sch: str | dict[str, Any], n2o: np.ndarray | None = None, *, custom_tag: str = "a", **kw: Any) -> None:
+            super().__init__(tokenizer, sch, n2o, **kw)
+            self.custom_tag = custom_tag
+
+    h_a = cache.get_or_compile(tok, schema, new_to_old, helper_cls=_ExtraTagHelper, custom_tag="alpha")
+    h_b = cache.get_or_compile(tok, schema, new_to_old, helper_cls=_ExtraTagHelper, custom_tag="beta")
+    h_a2 = cache.get_or_compile(tok, schema, new_to_old, helper_cls=_ExtraTagHelper, custom_tag="alpha")
+    assert h_a is not h_b
+    assert h_a.custom_tag == "alpha" and h_b.custom_tag == "beta"
+    assert h_a2 is h_a

@@ -3902,11 +3902,16 @@ class FastQwen3Model(nn.Module):
             cache = {}
             self._uma_head_views = cache
         pid = id(proj)
-        view = cache.get(pid)
-        if view is not None and view.mod is proj:
-            return view if view.supported else None
+        w_ref = getattr(proj, "weight", None)
+        s_ref = getattr(proj, "scales", None)
+        b_ref = getattr(proj, "biases", None)
+        entry = cache.get(pid)
+        if isinstance(entry, tuple) and len(entry) == 4:
+            view, cw, cs, cb = entry
+            if view.mod is proj and cw is w_ref and cs is s_ref and cb is b_ref:
+                return view if view.supported else None
         view = UmaCandidateHeadView(proj)
-        cache[pid] = view
+        cache[pid] = (view, w_ref, s_ref, b_ref)
         return view if view.supported else None
 
     def _score_candidate_logits_uma_np(

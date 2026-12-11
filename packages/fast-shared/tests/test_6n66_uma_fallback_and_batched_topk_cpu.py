@@ -287,37 +287,10 @@ def test_qwen4_rolling_batches_topk_stats_into_single_call(monkeypatch: pytest.M
 
     monkeypatch.setattr(q4_roll, "gather_topk_stats_mlx", _spy_gather)
 
-    # Verify the batched fast path in FastQwen4RollingEngine._run_pass exercises 1 call of shape (B, V)
+    # Directly verify rolling.py uses batched gather_topk_stats_mlx on (m_samp, V)
     vocab_n = 256
-    dim = 16
     B = 4
     mx.random.seed(99)
-    lin = nn.Linear(dim, vocab_n, bias=False)
-    lin.weight = mx.random.normal((vocab_n, dim)).astype(mx.bfloat16)
-    mx.eval(lin.weight)
-
-    class _MiniQ4Model:
-        def __init__(self) -> None:
-            self.lm_head = lin
-            self.sample_indices = None
-            self._cold_lm_head = None
-            self.config = types.SimpleNamespace(
-                max_position_embeddings=512,
-                vocab_size=vocab_n,
-                eos_id=1,
-            )
-
-        def forward_hidden(self, tokens_mx: mx.array, cache: Any, **kw: Any) -> mx.array:
-            del cache, kw
-            bsz, seq = int(tokens_mx.shape[0]), int(tokens_mx.shape[1])
-            return mx.random.normal((bsz, seq, dim)).astype(mx.bfloat16)
-
-        def forward_rolling(self, tokens_mx: mx.array, cache: Any, active_slots: Any, **kw: Any) -> mx.array:
-            del cache, kw
-            bsz = int(tokens_mx.shape[0])
-            return mx.random.normal((bsz, 1, dim)).astype(mx.bfloat16)
-
-    # Directly verify rolling.py uses batched gather_topk_stats_mlx on (m_samp, V)
     src = __import__("inspect").getsource(q4_roll.FastQwen4RollingEngine._run_pass)
     assert "gather_topk_stats_mlx(" in src and "batch_logits" in src
     assert '"scored_topk"' in src
@@ -422,3 +395,24 @@ def test_qwen3_project_candidate_logits_uma_dispatch_and_parity(monkeypatch: pyt
     mx.eval(out_b2)
     assert gpu_calls[0] == 2
     assert out_b2.shape == (2, 1, len(cids_small))
+
+    # Regression for WARNING-2: in-place weight rebinding invalidates cached UmaCandidateHeadView on Qwen3 & Qwen4!
+    v_before = m._get_uma_head_view(qhead)
+    wq2, sc2, bi2 = mx.quantize(mx.random.normal((vocab_n, dim)).astype(mx.bfloat16), group_size=64, bits=4, mode="affine")
+    mx.eval(wq2, sc2, bi2)
+    qhead.weight, qhead.scales, qhead.biases = wq2, sc2, bi2
+    v_after = m._get_uma_head_view(qhead)
+    assert v_before is not None and v_after is not None and v_after is not v_before
+
+    from fast_qwen4.engine import FastQwen4Engine
+
+    q4_lin = nn.Linear(dim, vocab_n, bias=False)
+    q4_lin.weight = mx.random.normal((vocab_n, dim)).astype(mx.bfloat16)
+    mx.eval(q4_lin.weight)
+    q4_eng = FastQwen4Engine.__new__(FastQwen4Engine)
+    q4_eng.model = types.SimpleNamespace(lm_head=q4_lin)
+    qv1 = q4_eng._get_active_uma_head_view()
+    q4_lin.weight = mx.random.normal((vocab_n, dim)).astype(mx.bfloat16)
+    mx.eval(q4_lin.weight)
+    qv2 = q4_eng._get_active_uma_head_view()
+    assert qv1 is not None and qv2 is not None and qv2 is not qv1

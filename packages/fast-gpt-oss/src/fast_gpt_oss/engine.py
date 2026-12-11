@@ -1613,6 +1613,7 @@ class FastGptOssEngine:
 
         t_dec0 = time.perf_counter()
         t_pp = 0.0
+        eff_ignore_eos = bool(ignore_eos and eff_grammar is None)
 
         # Case 1: Explicit two-phase budgeted Harmony reasoning (`analysis_budget > 0`) for constrained & unconstrained!
         if explicit_two_phase:
@@ -1640,7 +1641,7 @@ class FastGptOssEngine:
                 )
                 lg_2d = None
                 eval_pack = None  # type: ignore[assignment]
-                if eff_grammar is None and tok_orig == self.tokenizer.call_token_id:
+                if (not eff_ignore_eos) and eff_grammar is None and tok_orig == self.tokenizer.call_token_id:
                     out_ids = [tok_orig]
                     stopped_in_p1 = True
                     break
@@ -1714,6 +1715,8 @@ class FastGptOssEngine:
                 finished_p2 = bool(matcher.is_stopped())
             else:
                 chunk = inj_prefix + trans_part
+                if not chunk:
+                    chunk = [self._dummy_pad_id]
                 lg_2d = self.model.forward_b1(mx.array(chunk, dtype=mx.int32)[None, :], c1, last_only=True)[0]
                 eval_pack = self._eval_logits_for_sampling(
                     lg_2d, temperature=temperature, top_p=top_p, has_grammar=False
@@ -1740,10 +1743,10 @@ class FastGptOssEngine:
                     in_final_p2, should_stop = self._advance_channel_and_check_stop(
                         tok_orig, out_ids, in_final_p2
                     )
-                    if should_stop:
+                    if (not eff_ignore_eos) and should_stop:
                         finished_p2 = True
                         break
-                    if self._is_catastrophic_loop(out_ids):
+                    if (not eff_ignore_eos) and self._is_catastrophic_loop(out_ids):
                         loop_aborted_p2 = True
                         break
                     if len(out_ids) >= max_tokens:
@@ -1834,7 +1837,6 @@ class FastGptOssEngine:
         in_final = bool(started_in_final)
         cur_max_tokens = int(max_tokens)
         reserve_triggered = False
-        eff_ignore_eos = bool(ignore_eos and eff_grammar is None)
         while len(out_ids) < cur_max_tokens:
             tok_orig, _ = self._sample_row_from_eval(
                 eval_pack,
@@ -2102,7 +2104,7 @@ class FastGptOssEngine:
                         stats_counters=samp_stats,
                         recent_ids=p1_ids[orig_i],
                     )
-                    if doc_grammars[orig_i] is None and tok_a == self.tokenizer.call_token_id:
+                    if (not doc_ignore_eos[orig_i]) and doc_grammars[orig_i] is None and tok_a == self.tokenizer.call_token_id:
                         p1_done_steps[orig_i] = cur_dec_cnt
                         out_ids[orig_i].append(tok_a)
                         finished_flags[orig_i] = True

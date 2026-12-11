@@ -304,6 +304,10 @@ def test_gpt_oss_ignore_eos_reaches_max_tokens_and_zero_diff_when_false() -> Non
             del bc, kw
             return self._eos_lg(len(suf_lists))
 
+        def append_batch_suffixes(self, extra_lists: list[list[int]], bc: dict[str, Any], **kw: Any) -> mx.array:
+            del bc, kw
+            return self._eos_lg(len(extra_lists))
+
         def decode_step_batch(self, tok_mx: mx.array, bc: dict[str, Any], *, samp_indices: Any = None, **kw: Any) -> mx.array:
             del bc, kw
             n = int(samp_indices.shape[0]) if samp_indices is not None else int(tok_mx.shape[0])
@@ -354,6 +358,23 @@ def test_gpt_oss_ignore_eos_reaches_max_tokens_and_zero_diff_when_false() -> Non
     r_t2 = eng.generate_batch(["hi", "hello"], max_tokens=20, mode="batch", ignore_eos=True)
     assert [it.completion_tokens for it in r_t2.items] == [20, 20]
     assert [it.finish_reason for it in r_t2.items] == ["length", "length"]
+
+    # Regression for BLOCKER-3: explicit two-phase reasoning (`reasoning_budget=4, ignore_eos=True`)
+    # MUST reach (20, "length") in BOTH mode="b1" and mode="batch"!
+    eng._trans_ids = (2,)
+    eng.default_reasoning_effort = "low"
+    r_tp_b1 = eng.generate_batch(
+        ["hi"], max_tokens=20, mode="b1", reasoning_effort="low", reasoning_budget=4, ignore_eos=True
+    )
+    assert [(it.completion_tokens, it.finish_reason) for it in r_tp_b1.items] == [(20, "length")]
+
+    r_tp_batch = eng.generate_batch(
+        ["hi", "hello"], max_tokens=20, mode="batch", reasoning_effort="low", reasoning_budget=4, ignore_eos=True
+    )
+    assert [(it.completion_tokens, it.finish_reason) for it in r_tp_batch.items] == [
+        (20, "length"),
+        (20, "length"),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -502,3 +523,36 @@ def test_qwen4_ignore_eos_reaches_max_tokens_and_zero_diff_when_false() -> None:
     assert [it.finish_reason for it in res_bt.items] == ["length", "length"]
     assert captured[-1]["stop_ids_per_doc"] == [frozenset(), frozenset()]
     assert captured[-1]["loop_abort"] is False
+
+    # Regression for WARNING-1: per-slot `_slot_loop_abort` disables loop-abort for unconstrained ignore_eos=True slots
+    # even inside a mixed-schema batch, and `_run_two_pass_chat_single(..., ignore_eos=True)` honors ignore_eos!
+    from fast_qwen4.rolling import _slot_loop_abort
+
+    slot_unconstrained_ign = types.SimpleNamespace(helper=None, stop_ids=frozenset(), think_close_id=None)
+    slot_schema_doc = types.SimpleNamespace(helper=object(), stop_ids=frozenset((eos_id,)), think_close_id=None)
+    slot_think_ign = types.SimpleNamespace(helper=None, stop_ids=frozenset((7,)), think_close_id=7)
+    slot_think_norm = types.SimpleNamespace(helper=None, stop_ids=frozenset((eos_id, 7)), think_close_id=7)
+    assert _slot_loop_abort(slot_unconstrained_ign, True) is False
+    assert _slot_loop_abort(slot_schema_doc, True) is True
+    assert _slot_loop_abort(slot_think_ign, True) is False
+    assert _slot_loop_abort(slot_think_norm, True) is True
+
+    eng.tokenizer.encode = lambda s, **kw: [7] if "</think>" in str(s) else [2, 3, 4]
+    eng._forward = lambda toks, cache: mx.zeros((1, 1, dim), dtype=mx.float32)
+    eng._decode = lambda tid, cache: mx.zeros((1, 1, dim), dtype=mx.float32)
+    tp_ign = eng._run_two_pass_chat_single(
+        [2, 3, 4],
+        think_budget=4,
+        answer_max=16,
+        temperature=0.0,
+        top_p=1.0,
+        seed=0,
+        json_schema=None,
+        whitespace_flexible=None,
+        collect_telemetry=False,
+        loop_abort=True,
+        tools=None,
+        effort="low",
+        ignore_eos=True,
+    )
+    assert tp_ign.answer_tokens == 16 and tp_ign.finish_reason == "length"

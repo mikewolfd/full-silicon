@@ -37,7 +37,7 @@ from fast_shared.suffix_drafter import (
     PendingMtpPair,
     SessionSuffixTree,
     build_prompt_ngrams,
-    resolve_mtp_ff_splice as _resolve_mtp_ff_splice,
+    resolve_mtp_ff_splice as _shared_resolve_mtp_ff_splice,
     select_dinkelbach_draft_len,
     verify_constrained_mtp_round as _verify_constrained_mtp_round,
 )
@@ -57,6 +57,23 @@ _TOP_M_CONSTRAINED = 16
 # Canonical Qwen4 vision control/pad IDs (`QWEN4_VISION_START_ID`, `QWEN4_VISION_END_ID`,
 # `QWEN4_IMAGE_TOKEN_ID` from `.vision`, kept inline here to avoid importing PIL on text paths).
 _QWEN4_VISION_TOKEN_IDS: frozenset[int] = frozenset((248053, 248054, 248056))
+
+
+def _resolve_mtp_ff_splice(
+    ff_splice: bool | None,
+    *,
+    temperature: float = 0.0,
+    telemetry: Any | None = None,
+    default_greedy: bool = True,
+) -> bool:
+    """Qwen4 MTP FF-splice policy shim preserving explicit `ff_splice=True` override compatibility."""
+    return _shared_resolve_mtp_ff_splice(
+        ff_splice,
+        temperature=temperature,
+        telemetry=telemetry,
+        default_greedy=default_greedy,
+        strict_greedy=False,
+    )
 
 
 def _require_non_bool_int(val: Any, name: str) -> int:

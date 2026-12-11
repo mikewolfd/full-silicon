@@ -37,6 +37,9 @@ class _StubGrammar:
                 self._mask_u32[oid >> 5] |= np.uint32(1 << (oid & 31))
         self._mask_lock = threading.Lock()
         self._mask_buf = np.zeros(self.mask_nwords, dtype=np.uint32)
+        self._mask_ptr = int(self._mask_buf.ctypes.data)
+        self._mask_nbytes = int(self._mask_buf.nbytes)
+        self._mask_ptr_calls = 0
         self._k_word = (self.new_to_old.astype(np.uint32) >> 5).astype(np.intp)
         self._k_bit = (np.uint32(1) << (self.new_to_old.astype(np.uint32) & np.uint32(31))).astype(np.uint32)
         self._allowed_orig_set = frozenset(
@@ -44,6 +47,7 @@ class _StubGrammar:
         )
 
     def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+        self._mask_ptr_calls += 1
         arr = np.ctypeslib.as_array((__import__("ctypes").c_uint8 * nbytes).from_address(ptr))
         src = self._mask_u32.view(np.uint8)
         arr[: src.size] = src
@@ -122,8 +126,10 @@ def _topk_exact_probs_if_accepted(
     z_topk = float(np.sum(np.exp(s_top - m_k)))
     z_rem = max(0.0, z_all - z_topk)
     n_tail = max(0, n_v - k_eff)
+    lse_err = 4.0 * 1.1920929e-7 * max(abs(float(lse)), abs(m_k), 1.0) + 2e-6
+    z_rem_pad = z_rem + float(np.expm1(lse_err)) * max(z_all, 1.0)
     z_tail_hi = min(
-        z_rem + 1e-6 * max(z_all, 1.0),
+        z_rem_pad,
         float(n_tail) * float(np.exp(s_kth - m_k)),
     )
     valid_mask_k = stub.allowed_mask[top_idx]
@@ -203,6 +209,7 @@ def test_yoiv_partc_10000_trial_exact_distribution_monte_carlo() -> None:
         stub = _StubGrammar(allowed, new_to_old=n2o)
 
         fast = _topk_exact_probs_if_accepted(logits, stub, temperature=temp, top_p=top_p, k=k)
+        assert stub._mask_ptr_calls > 0, "Expected unsafe_compute_mask_ptr bitmask fast path to run"
         if fast is None:
             continue
         accepted += 1
@@ -220,6 +227,52 @@ def test_yoiv_partc_10000_trial_exact_distribution_monte_carlo() -> None:
 
     assert accepted > 2000, f"Expected substantial acceptance rate across 10k trials, got {accepted}/{n_trials}"
     assert mismatches == 0, f"Found {mismatches} / {n_trials} distribution mismatches (> 1e-6)"
+
+
+def test_yoiv_partc_float32_lse_ulp_masked_top1_zero_false_accepts() -> None:
+    """Regression for BLOCKER-1: float32 lse division/rounding ULP slack prevents false accepts when rank-0 is masked."""
+    vocab_n = 150_000
+    k = 128
+    n2o = np.arange(vocab_n, dtype=np.int32)
+    tail_ids = [k + 10, k + 20, k + 30, k + 40]
+
+    for m0 in (30.0, 60.0):
+        for temp in (0.6, 0.3, 0.15, 0.1):
+            for gap in (1.0, 5.0, 10.0, 20.0):
+                logits = np.full(vocab_n, -120.0, dtype=np.float32)
+                logits[0] = m0  # rank-0 INVALID
+                s_val = m0 - gap
+                logits[1] = s_val + 0.01  # rank-1 VALID
+                logits[2:k] = s_val + 0.005  # invalid decoys filling top-K
+                for tid in tail_ids:
+                    logits[tid] = s_val  # 4 valid tail tokens outside top-K carrying ~80% of valid mass
+
+                allowed = np.zeros(vocab_n, dtype=np.bool_)
+                allowed[1] = True
+                for tid in tail_ids:
+                    allowed[tid] = True
+                stub = _StubGrammar(allowed, new_to_old=n2o)
+
+                gathered = gather_topk_stats_mlx(
+                    mx.array(logits[None, :], dtype=mx.float32), temperature=temp, top_k=k
+                )
+                assert gathered is not None
+                ti, tv, lse = gathered
+                res = try_sample_topk_row(
+                    ti[0],
+                    tv[0],
+                    float(lse[0]),
+                    n2o,
+                    temperature=temp,
+                    top_p=0.80,
+                    rng=np.random.default_rng(0),
+                    grammar=stub,
+                    matcher=stub,
+                    vocab_size=vocab_n,
+                    return_was_masked=True,
+                )
+                assert stub._mask_ptr_calls == 1
+                assert res is None, f"False accept on masked rank-0 float32 lse regime (M0={m0}, T={temp}, gap={gap}): {res}"
 
 
 def test_yoiv_partc_try_sample_topk_row_api_and_return_was_masked() -> None:

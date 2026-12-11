@@ -4132,7 +4132,7 @@ class FastQwen3Engine:
                         max_wave_tokens=max_wave_tokens,
                         stop_ids=(
                             frozenset()
-                            if (ignore_eos and all(g is None and s is None for g, s in zip(grammars, schema_objs)))
+                            if (ignore_eos and any(g is None and s is None for g, s in zip(grammars, schema_objs)))
                             else self.tokenizer.stop_token_ids
                         ),
                         pad_token_id=self.tokenizer.eos_token_id,

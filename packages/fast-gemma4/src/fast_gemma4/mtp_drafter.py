@@ -1100,7 +1100,6 @@ def run_decode_mtp(
                     if row_dr:
                         queues[b0].clear()
                         dr_s = [int(t) for t in row_dr[:avail_k]]
-                        L_s = m_pend + len(dr_s)
                         batch_seq = np.asarray([pend_toks + dr_s], dtype=np.int32)
                         n_ff_feed = [m_pend]
                         first_toks = [int(pend_toks[0])]

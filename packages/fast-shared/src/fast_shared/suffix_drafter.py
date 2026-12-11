@@ -1766,12 +1766,16 @@ def resolve_mtp_ff_splice(
     temperature: float = 0.0,
     telemetry: Any | None = None,
     default_greedy: bool = True,
+    strict_greedy: bool = True,
 ) -> bool:
     """Resolve GaaD FF-splicing policy for constrained MTP (`arXiv:2605.07698v1`, Row 192/64).
 
-    Defaults off when `temperature > 0` or per-token telemetry auditing is active, and may
-    always be overridden explicitly via `ff_splice=True/False`.
+    When `strict_greedy=True` (default), unconditionally disabled when `temperature > 0`
+    (Row 192/64 exactness invariant). At greedy `temperature <= 0`, defaults off when per-token
+    telemetry auditing is active, and may be overridden explicitly via `ff_splice=True/False`.
     """
+    if strict_greedy and float(temperature) > 0.0:
+        return False
     if ff_splice is not None:
         return bool(ff_splice)
     return bool(default_greedy) and float(temperature) <= 0.0 and telemetry is None

@@ -62,6 +62,7 @@ class GrammarHelper(_BaseGrammarHelper):
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         eos_token_id: int | None = None,
+        separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = True,
     ) -> None:
         super().__init__(
@@ -69,7 +70,7 @@ class GrammarHelper(_BaseGrammarHelper):
             schema,
             new_to_old,
             # A fixed space lets Gemma finish the key delimiter before predicting a string value.
-            separators=(",", ": ") if whitespace_flexible is None else (",", ":"),
+            separators=separators if separators is not None else ((",", ": ") if whitespace_flexible is None else (",", ":")),
             whitespace_flexible=bool(whitespace_flexible),
             max_whitespace_run=max_whitespace_run,
             eos_token_id=eos_token_id,

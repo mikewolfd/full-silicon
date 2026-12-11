@@ -1807,11 +1807,27 @@ class FastQwen4Engine:
         head = getattr(self.model, "lm_head", None)
         if head is None:
             return None
+        sig = (
+            id(head),
+            getattr(head, "weight", None),
+            getattr(head, "scales", None),
+            getattr(head, "biases", None),
+        )
         cached = getattr(self, "_active_uma_head_view", None)
-        if cached is not None and cached.mod is head:
+        cached_sig = getattr(self, "_active_uma_head_sig", None)
+        if (
+            cached is not None
+            and cached.mod is head
+            and cached_sig is not None
+            and cached_sig[0] == sig[0]
+            and cached_sig[1] is sig[1]
+            and cached_sig[2] is sig[2]
+            and cached_sig[3] is sig[3]
+        ):
             return cached if cached.supported else None
         view = UmaCandidateHeadView(head)
         self._active_uma_head_view = view
+        self._active_uma_head_sig = sig
         return view if view.supported else None
 
     def _choose(
@@ -1992,25 +2008,31 @@ class FastQwen4Engine:
                 and (type(head_obj) is HeadRows or (uma_view is not None and uma_view.supported))
             )
             if can_active_cand:
+                row_is_bf16 = getattr(row, "dtype", None) == mx.bfloat16
                 if type(head_obj) is HeadRows:
                     if head_obj.spec is not None:
                         round_bf16 = bool(
-                            head_obj.scales is not None
+                            row_is_bf16
+                            and head_obj.scales is not None
                             and head_obj.scales.dtype == mx.bfloat16
                         )
                     else:
                         round_bf16 = bool(
-                            head_obj.weight is not None
+                            row_is_bf16
+                            and head_obj.weight is not None
                             and head_obj.weight.dtype == mx.bfloat16
                         )
                 elif uma_view is not None and uma_view.supported:
                     round_bf16 = bool(
-                        uma_view.s_is_bf16
-                        if uma_view.is_quant
-                        else (uma_view.w_dtype == mx.bfloat16)
+                        row_is_bf16
+                        and (
+                            uma_view.s_is_bf16
+                            if uma_view.is_quant
+                            else (uma_view.w_dtype == mx.bfloat16)
+                        )
                     )
                 else:
-                    round_bf16 = True
+                    round_bf16 = row_is_bf16
 
                 def active_candidate_logits(
                     allowed_active_indices: np.ndarray,
@@ -2466,6 +2488,7 @@ class FastQwen4Engine:
         loop_abort: bool,
         tools: Sequence[dict] | None,
         effort: str,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         """Run bounded two-pass thinking + answer on one live B=1 cache."""
         think_close_ids = list(self.tokenizer.encode(THINK_C, allow_special=True))
@@ -2481,7 +2504,13 @@ class FastQwen4Engine:
         cache = self._make_b1_cache(cap)
         hidden = self._prefill(prompt_ids, cache)
         rng_think = np.random.default_rng(None if seed is None else int(seed) ^ 0x51A7)
-        think_stops = self.stop_ids | frozenset((think_close_id,))
+        eff_ignore_eos = bool(ignore_eos and json_schema is None)
+        eff_loop_abort = bool(loop_abort and not eff_ignore_eos)
+        think_stops = (
+            frozenset((think_close_id,))
+            if eff_ignore_eos
+            else (self.stop_ids | frozenset((think_close_id,)))
+        )
         think_ids: list[int] = []
         think_reason = "length"
         while len(think_ids) < think_budget:
@@ -2494,7 +2523,7 @@ class FastQwen4Engine:
                 top_p=top_p,
                 rng=rng_think,
                 telemetry=False,
-                loop_abort=loop_abort,
+                loop_abort=eff_loop_abort,
             )
             if picked < 0:
                 think_reason = "invalid_logits"
@@ -2503,7 +2532,7 @@ class FastQwen4Engine:
                 think_reason = "think_close" if picked == think_close_id else "stop"
                 break
             think_ids.append(picked)
-            if loop_abort and _is_repeat_abort(think_ids, None, self.tokenizer):
+            if eff_loop_abort and _is_repeat_abort(think_ids, None, self.tokenizer):
                 think_reason = "loop"
                 break
             if len(think_ids) < think_budget:
@@ -2571,7 +2600,9 @@ class FastQwen4Engine:
             hidden = self._forward(np.asarray([bridge], dtype=np.int32), cache)
             rng_ans = np.random.default_rng(seed)
             ans_stops = (
-                self.stop_ids if matcher is None else frozenset((helper.eos_token_id,))
+                frozenset()
+                if eff_ignore_eos
+                else (self.stop_ids if matcher is None else frozenset((helper.eos_token_id,)))
             )
             while len(output) < answer_max:
                 if matcher is not None and matcher.is_stopped():
@@ -2586,7 +2617,7 @@ class FastQwen4Engine:
                     top_p=top_p,
                     rng=rng_ans,
                     telemetry=collect_telemetry,
-                    loop_abort=loop_abort,
+                    loop_abort=eff_loop_abort,
                 )
                 if picked < 0:
                     reason = "invalid_logits"
@@ -2602,7 +2633,7 @@ class FastQwen4Engine:
                 output.append(picked)
                 if stats is not None and step is not None:
                     stats.append(step)
-                if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
+                if eff_loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
                     reason = "loop"
                     break
                 if matcher is not None and matcher.is_stopped():
@@ -2674,6 +2705,7 @@ class FastQwen4Engine:
         session_id=None,
         session_drafter=None,
         use_proud_adapter=True,
+        ignore_eos: bool = False,
     ):
         eff_enable, effort, eff_think_budget, eff_ans_max = resolve_thinking_controls(
             enable_thinking=enable_thinking,
@@ -2725,6 +2757,7 @@ class FastQwen4Engine:
                     loop_abort=bool(loop_abort),
                     tools=tools,
                     effort=effort,
+                    ignore_eos=bool(ignore_eos),
                 )
 
         result = self.generate(
@@ -2743,6 +2776,7 @@ class FastQwen4Engine:
             session_drafter=session_drafter,
             enable_thinking=False,
             use_proud_adapter=bool(use_proud_adapter),
+            ignore_eos=bool(ignore_eos),
         )
         if json_schema is None:
             _apply_assistant_parsing(

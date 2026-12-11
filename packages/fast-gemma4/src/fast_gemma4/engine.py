@@ -3653,7 +3653,19 @@ class FastGemma4Engine:
                 resolved_grammars is not None and any(g is not None for g in resolved_grammars)
             )
             eff_ignore_eos = bool(ignore_eos and not has_schema)
-            eff_stop_ids = frozenset() if eff_ignore_eos else self.tokenizer.stop_token_ids
+            any_unconstrained = (
+                (grammar is None)
+                if resolved_grammars is None
+                else any(g is None for g in resolved_grammars)
+            )
+            # Grammar-constrained docs terminate via matcher.is_stopped(), so empty stop_ids
+            # honors ignore_eos=True per unconstrained doc (including mixed-schema batches)
+            # while leaving all-schema batches untouched.
+            eff_stop_ids = (
+                frozenset()
+                if (ignore_eos and any_unconstrained)
+                else self.tokenizer.stop_token_ids
+            )
             _, req_ane_batch = _parse_use_ane_ring(use_ane_ring)
             eff_kv_i8 = self.resolve_call_kv_i8(
                 has_schema=has_schema,
