@@ -441,10 +441,12 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
     ".cold_head": (
         "ColdLMHead",
         "HeadRows",
+        "MMapEmbeddingTable",
         "SafeTensorMMap",
         "SafeTensorRange",
         "UMA_CANDIDATE_MAX_K",
         "UmaCandidateHeadView",
+        "logit_tile_stats",
         "restore_fp8",
         "score_candidate_rows_1d",
     ),
@@ -506,6 +508,11 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
     ".exact_linear_kernels": (
         "multi_row_gemv_exact_bf16",
         "multi_row_qmv_exact_bf16",
+    ),
+    ".gdn_cache": (
+        "DeltaSlotCache",
+        "DeltaSlotSnapshot",
+        "RollingDeltaSlotCache",
     ),
     ".gdn_kernels": (
         "GDN_BLK32_STATE_MODES",
@@ -1142,6 +1149,7 @@ from .runtime_lessons import (
     DisaggregatedCriticBudget,
     DynamicExecutionPlan,
     DynamicSiliconPolicy,
+    EngineMemoryLifecycle,
     Hetero2WorkStealingQueue,
     HeteroWorkItem,
     HostMemorySnapshot,
@@ -1159,6 +1167,7 @@ from .runtime_lessons import (
     ThermalLevel,
     ThermalStateSnapshot,
     ThrottleTier,
+    WaveMemoryReclaimer,
     advise_nocache_paths,
     build_block_diagonal_mask,
     compute_memory_adaptation,
@@ -1173,6 +1182,7 @@ from .runtime_lessons import (
     recommend_silicon_budget,
     recommended_safe_wired_limit_bytes,
     resolve_dynamic_execution_plan,
+    resolve_prefill_chunk_size,
     resolve_safe_wired_limit_bytes,
     sample_host_memory,
     select_speculative_policy,
@@ -2276,6 +2286,14 @@ __all__ = [
     "DEFAULT_L5_D8_NAX_MIN_TOKENS",
     "L5_D8_NAX_BK_PADDED",
     "quantize_l5_d8_g128_metal",
+    "DeltaSlotCache",
+    "DeltaSlotSnapshot",
+    "EngineMemoryLifecycle",
+    "MMapEmbeddingTable",
+    "RollingDeltaSlotCache",
+    "WaveMemoryReclaimer",
+    "logit_tile_stats",
+    "resolve_prefill_chunk_size",
 ]
 
 

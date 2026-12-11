@@ -8,8 +8,8 @@
         "macos_version": "26.6",
         "supports_metal4": true,
         "supports_apple10_nax": false,
-        "total_audited": 412,
-        "zero_spill_count": 396,
+        "total_audited": 426,
+        "zero_spill_count": 410,
         "spilling_count": 16,
         "skipped_count": 18,
         "const_device_violation_count": 8
@@ -82,8 +82,8 @@
         "macos_version": "27.2.1",
         "supports_metal4": true,
         "supports_apple10_nax": true,
-        "total_audited": 430,
-        "zero_spill_count": 413,
+        "total_audited": 444,
+        "zero_spill_count": 427,
         "spilling_count": 17,
         "skipped_count": 0,
         "const_device_violation_count": 8

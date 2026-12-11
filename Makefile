@@ -198,6 +198,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_ae3e_memory_lifecycle_cpu.py \
 		packages/fast-shared/tests/test_ahy3_vlm_escalation_cpu.py \
 		packages/fast-shared/tests/test_rf66_eden_scale_cpu.py \
+		packages/fast-shared/tests/test_kv_sinks_and_mmap_embed_cpu.py \
 		packages/fast-decision-models/tests/test_constraints_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_rk3_audit_mode_cpu.py \
 		packages/fast-decision-models/tests/test_kev_gdn_wy_dispatch_cpu.py \
@@ -234,6 +235,8 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_serve_rolling_sse_gpt_oss_cli_cpu.py \
 		packages/fast-gpt-oss/tests/test_tnko_moe_128e_hydragen_splitk_cpu.py \
 		packages/fast-gpt-oss/tests/test_gpt_oss_packager_cpu.py \
+		packages/fast-gpt-oss/tests/test_gpt_oss_120b_model_cpu.py \
+		packages/fast-gpt-oss/tests/test_gpt_oss_rolling_and_swa_chunk_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1a=$$?; \
 	echo "==> [test-cpu 1b/7] qwen3 / qwen4 / ocr / gemma4 / repo CPU suites"; \
@@ -259,6 +262,7 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_qwen3_suffix_mtp_cascade_cpu.py \
 		packages/fast-qwen3/tests/test_qwen3_worktree_paths_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_rolling_lcp_and_moe_cpu.py \
+		packages/fast-qwen3/tests/test_p75t_qwen3_rolling_handoff_cpu.py \
 		packages/fast-qwen4/tests/test_cold_candidate_fallback_cpu.py \
 		packages/fast-qwen4/tests/test_e8_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
@@ -370,6 +374,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_multimodal_surfaces_cpu.py \
 		packages/fast-gemma4/tests/test_playbook_compiler_hist11_cpu.py \
 		packages/fast-gemma4/tests/test_fs_3rwg_const_device_splitv_cpu.py \
+		packages/fast-gemma4/tests/test_p75t_gemma4_rolling_handoff_cpu.py \
 		tests/test_bench_cat6_and_setup_cpu.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_step6_ocr_escalation_packagers_setup_cpu.py \

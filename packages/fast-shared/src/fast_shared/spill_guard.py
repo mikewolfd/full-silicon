@@ -3890,6 +3890,59 @@ def _collect_fast_shared_xor_trellis_metal(ctx: _CollectorCtx) -> None:
                 "bp_out": "device uchar*",
             },
         )
+    ctx.capture_one(
+        "xort_viterbi_L16",
+        xt,
+        lambda: xt._get_viterbi_kernel(mx, L=16),
+        hot_path="XOR-Trellis L=16 Viterbi quantizer (fs-qgwm A1)",
+        t_metal="float",
+        buf_overrides={
+            "w_in": "const device float*",
+            "omega_in": "const device float*",
+            "pal16_in": "const device float*",
+            "params": "const device uint*",
+            "recon_out": "device float*",
+            "codes_out": "device uchar*",
+            "bnd_out": "device uint*",
+            "bp_out": "device uchar*",
+            "a_work": "device half*",
+        },
+    )
+    ctx.capture_one(
+        "xort_select_pack_gpu",
+        xt,
+        lambda: xt._get_select_pack_kernel(mx),
+        hot_path="XOR-Trellis GPU alpha-select & bit-pack (fs-qgwm A1)",
+        t_metal="uint",
+        buf_overrides={
+            "w_raw_in": "const device float*",
+            "om_prob_in": "const device float*",
+            "recons_in": "const device float*",
+            "codes_in": "const device uchar*",
+            "bnds_in": "const device uint*",
+            "params": "const device uint*",
+            "packed_out": "device uint*",
+            "meta_out": "device uint*",
+        },
+    )
+    for L in (12, 14, 16):
+        for k_al in (True, False):
+            for dtag, tm in (("bf16", "bfloat16_t"), ("f16", "half")):
+                ctx.capture_one(
+                    f"xort_g128_dequant_active_l{L}_al{int(k_al)}_{dtag}",
+                    xt,
+                    lambda L=L, k_al=k_al, dtag=dtag: xt._get_dequant_active_kernel(
+                        mx, L=L, k_aligned=k_al, dtype_tag=dtag
+                    ),
+                    hot_path="XOR-Trellis active-expert MoE dequant (fs-qgwm A3)",
+                    t_metal=tm,
+                    buf_overrides={
+                        "packed": "const device uint*",
+                        "meta": "const device uint*",
+                        "active_experts": "const device uint*",
+                        "params": "const device uint*",
+                    },
+                )
 
 
 def _collect_fast_gemma4_kernels(ctx: _CollectorCtx) -> None:
