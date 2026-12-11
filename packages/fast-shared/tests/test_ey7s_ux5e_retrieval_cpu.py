@@ -460,6 +460,168 @@ def test_search_maxsim_batched_metal_single_dispatch_and_chunking_pure_cpu_mock(
     assert vc._is_apple10_gpu(types.SimpleNamespace(device_info=lambda: {"device_name": "Apple M5", "architecture": "applegpu_g17g"})) is True
 
 
+def test_direct_and_rerank_metal_multichunk_per_chunk_eval_pure_cpu_mock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercises `_direct_fp16_maxsim_metal` (b_chunk & qt_chunk) and `rerank_maxsim_fp16_metal` per-chunk `mx.eval`."""
+    rng = np.random.default_rng(20261211)
+    dim = 128
+    b_q = 7
+    q_toks = 6
+    lens = np.array([0, 4, 3, 5, 0, 2, 6, 4], dtype=np.int32)
+    n_docs = int(lens.size)
+    offs = np.zeros((n_docs + 1,), dtype=np.int32)
+    np.cumsum(lens, out=offs[1:])
+    n_toks = int(offs[-1])
+    doc_f32 = _unit_vecs(rng, n_toks, dim)
+    doc_f16 = doc_f32.astype(np.float16)
+    q_f32 = _unit_vecs(rng, b_q, q_toks, dim)
+    q_f16 = q_f32.astype(np.float16)
+
+    # Exact FP16 MaxSim reference [B_q, N_docs]
+    ref_scores = np.full((b_q, n_docs), -1e30, dtype=np.float32)
+    qf = q_f16.astype(np.float32)
+    df = doc_f16.astype(np.float32)
+    for qi in range(b_q):
+        sims_q = (qf[qi] @ df.T).astype(np.float16).astype(np.float32)
+        for di in range(n_docs):
+            j0, j1 = int(offs[di]), int(offs[di + 1])
+            if j1 > j0:
+                ref_scores[qi, di] = float(np.sum(np.max(sims_q[:, j0:j1], axis=1), dtype=np.float32))
+
+    eval_count = 0
+
+    class _FakeArr(np.ndarray):
+        def astype(self, dtype: Any, *args: Any, **kwargs: Any) -> Any:
+            return np.asarray(self, dtype=dtype).view(_FakeArr)
+
+        def reshape(self, *shape: Any, **kwargs: Any) -> Any:
+            return np.ndarray.reshape(self, *shape).view(_FakeArr)
+
+    def _wrap(x: Any, dtype: Any = None) -> _FakeArr:
+        return np.asarray(x, dtype=dtype).view(_FakeArr)
+
+    def _fake_eval(*_args: Any) -> None:
+        nonlocal eval_count
+        eval_count += 1
+
+    fake_mx = types.SimpleNamespace(
+        float16=np.float16,
+        float32=np.float32,
+        int32=np.int32,
+        uint32=np.uint32,
+        array=_wrap,
+        zeros=lambda shape, dtype=None: np.zeros(shape, dtype=dtype).view(_FakeArr),
+        arange=lambda n, dtype=None: np.arange(n, dtype=dtype).view(_FakeArr),
+        contiguous=lambda x: np.ascontiguousarray(x).view(_FakeArr),
+        matmul=lambda a, b: (np.asarray(a, dtype=np.float32) @ np.asarray(b, dtype=np.float32)).astype(np.float16).view(_FakeArr),
+        where=lambda cond, x, y: np.where(np.asarray(cond), np.asarray(x), np.asarray(y)).view(_FakeArr),
+        concatenate=lambda xs, axis=0: np.concatenate([np.asarray(v) for v in xs], axis=axis).view(_FakeArr),
+        broadcast_to=lambda x, shape: np.broadcast_to(np.asarray(x), shape).view(_FakeArr),
+        argpartition=lambda x, kth, axis=-1: np.argpartition(np.asarray(x), kth=kth, axis=axis).view(_FakeArr),
+        argsort=lambda x, axis=-1: np.argsort(np.asarray(x), axis=axis, kind="stable").view(_FakeArr),
+        take_along_axis=lambda a, i, axis=-1: np.take_along_axis(np.asarray(a), np.asarray(i), axis=axis).view(_FakeArr),
+        eval=_fake_eval,
+    )
+
+    def _fake_sims_reduce_kernel():
+        def _call(*, inputs, output_shapes, output_dtypes, grid, threadgroup):
+            sims_np, offs_np, params_np = [np.asarray(x) for x in inputs]
+            cb, cqt, nd, nt = [int(v) for v in params_np]
+            s3 = sims_np.astype(np.float32).reshape(cb, cqt, nt)
+            out = np.full((cb, nd), -1e30, dtype=np.float32)
+            for qi in range(cb):
+                for di in range(nd):
+                    j0, j1 = int(offs_np[di]), int(offs_np[di + 1])
+                    if j1 > j0:
+                        out[qi, di] = float(np.sum(np.max(s3[qi, :, j0:j1], axis=1), dtype=np.float32))
+            return (_wrap(out, dtype=np.float32),)
+
+        return _call
+
+    def _fake_rerank_kernel(d_val: int, q_tile: int = 32):
+        def _call(*, inputs, output_shapes, output_dtypes, grid, threadgroup):
+            q_in, d_in, offs_in, cand_in, q_param = [np.asarray(x) for x in inputs]
+            qt, cb, top_r, q_stride, q_off = [int(v) for v in q_param]
+            qf_in = q_in.astype(np.float32)
+            df_in = d_in.astype(np.float32)
+            out = np.full((cb, top_r), -1e30, dtype=np.float32)
+            for qi in range(cb):
+                q_sl = qf_in[qi, q_off : q_off + qt, :]
+                for ci in range(top_r):
+                    di = int(cand_in[qi, ci])
+                    j0, j1 = int(offs_in[di]), int(offs_in[di + 1])
+                    if j1 > j0:
+                        out[qi, ci] = float(np.sum(np.max(q_sl @ df_in[j0:j1].T, axis=1), dtype=np.float32))
+            return (_wrap(out, dtype=np.float32),)
+
+        return _call
+
+    monkeypatch.setattr(vc, "_resolve_use_metal", lambda use_metal: fake_mx if use_metal is not False else None)
+    monkeypatch.setattr(vc, "_build_fp16_maxsim_sims_reduce_kernel", _fake_sims_reduce_kernel)
+    monkeypatch.setattr(vc, "_build_fp16_maxsim_rerank_kernel", _fake_rerank_kernel)
+
+    q_mx = _wrap(q_f16, dtype=np.float16)
+    d_mx_f32 = _wrap(doc_f32, dtype=np.float32)  # also tests float32 -> float16 auto-cast!
+    o_mx = _wrap(offs, dtype=np.int32)
+
+    # 1. _direct_fp16_maxsim_metal single-chunk: zero extra eval inside helper
+    eval_count = 0
+    got_single = np.asarray(vc._direct_fp16_maxsim_metal(fake_mx, q_mx, d_mx_f32, o_mx, max_scratch_bytes=64 * 1024 * 1024))
+    assert eval_count == 0
+    np.testing.assert_allclose(got_single, ref_scores, atol=1e-4)
+
+    # 2. _direct_fp16_maxsim_metal b_chunk multi-chunk (b_chunk=2 -> ceil(7/2)=4 evals!)
+    per_q_bytes = q_toks * n_toks * 2
+    eval_count = 0
+    got_bchunk = np.asarray(vc._direct_fp16_maxsim_metal(fake_mx, q_mx, d_mx_f32, o_mx, max_scratch_bytes=per_q_bytes * 2))
+    assert eval_count == 4
+    np.testing.assert_allclose(got_bchunk, ref_scores, atol=1e-4)
+
+    # 3. _direct_fp16_maxsim_metal qt_chunk multi-chunk (max_elems = 2*n_toks -> qt_chunk=2 -> 7*3=21 evals!)
+    eval_count = 0
+    got_qtchunk = np.asarray(vc._direct_fp16_maxsim_metal(fake_mx, q_mx, d_mx_f32, o_mx, max_scratch_bytes=2 * n_toks * 2))
+    assert eval_count == b_q * ((q_toks + 1) // 2)
+    np.testing.assert_allclose(got_qtchunk, ref_scores, atol=1e-4)
+    assert np.all(got_qtchunk[:, 0] == np.float32(-1e30)) and np.all(got_qtchunk[:, 4] == np.float32(-1e30))
+
+    # 4. rerank_maxsim_fp16_metal batched single-chunk vs multi-chunk per-chunk mx.eval + parity
+    s1_mx = _wrap(ref_scores, dtype=np.float32)
+    d_mx_f16 = _wrap(doc_f16, dtype=np.float16)
+    eval_count = 0
+    td_s, ts_s = vc.rerank_maxsim_fp16_metal(s1_mx, q_mx, d_mx_f16, o_mx, top_r=6, top_k=4, max_scratch_bytes=64 * 1024 * 1024)
+    assert eval_count == 0
+
+    # Force b_chunk=2 -> ceil(7/2)=4 chunks -> 4 per-chunk mx.eval calls!
+    per_q_rr = n_docs * 8 + 6 * 28 + q_toks * dim * 2
+    eval_count = 0
+    td_m, ts_m = vc.rerank_maxsim_fp16_metal(s1_mx, q_mx, d_mx_f16, o_mx, top_r=6, top_k=4, max_scratch_bytes=per_q_rr * 2)
+    assert eval_count == 4
+    assert np.array_equal(np.asarray(td_m), np.asarray(td_s))
+    np.testing.assert_allclose(np.asarray(ts_m), np.asarray(ts_s), atol=1e-5)
+
+
+def test_pq4d_ivf_batch_topk_validation_errors() -> None:
+    q = np.zeros((4, 128), dtype=np.float32)
+    qc = np.zeros((4,), dtype=np.float32)
+    cb = np.zeros((16, 4), dtype=np.float32)
+    pb = np.zeros((2, 16, 32), dtype=np.uint8)
+    pl = np.zeros((4, 2), dtype=np.int32)
+    lbo = np.array([0, 1, 2], dtype=np.int32)
+    sb = np.ones((64, 2), dtype=np.float16)
+
+    with pytest.raises(ValueError, match="q_c_rot"):
+        ck.pq4d_c16_ivf_batch_topk_fastscan(np.zeros((2, 2, 128), dtype=np.float32), qc, cb, pb, pl, lbo, sb, k=5)
+    with pytest.raises(ValueError, match="q_const"):
+        ck.pq4d_c16_ivf_batch_topk_fastscan(q, np.zeros((3,), dtype=np.float32), cb, pb, pl, lbo, sb, k=5)
+    with pytest.raises(ValueError, match="codebook_f32"):
+        ck.pq4d_c16_ivf_batch_topk_fastscan(q, qc, np.zeros((8, 4), dtype=np.float32), pb, pl, lbo, sb, k=5)
+    with pytest.raises(ValueError, match="raw_codes"):
+        ck.pq4d_c16_ivf_batch_topk_fastscan(
+            q, qc, cb, pb, pl, lbo, sb, raw_codes=np.zeros((32, 16), dtype=np.uint8), k=5
+        )
+
+
 def test_vpack_search_dense_cpu_uses_neon_rerank_with_tie_determinism() -> None:
     rng = np.random.default_rng(1234)
     dim = 128

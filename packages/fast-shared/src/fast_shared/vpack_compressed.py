@@ -7059,8 +7059,8 @@ def pq4d_c16_maxsim_score_metal(
 def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
     """Coalesced `simdgroup_half8x8 -> simdgroup_float8x8` batched FP16 MaxSim rerank kernel (`fs-ux5e`).
 
-    - `q_tile=16`: 4 simdgroups (128 threads) tile `Q[16] x J[32]` (`9.0 KiB` TG SRAM).
-    - `q_tile=32`: 4 simdgroups (128 threads) tile `Q[32] x J[16]` (`9.1 KiB` TG SRAM).
+    - `q_tile=16`: 4 simdgroups (128 threads) tile `Q[16] x J[32]` (`8.75 KiB` TG SRAM).
+    - `q_tile=32`: 4 simdgroups (128 threads) tile `Q[32] x J[16]` (`8.75 KiB` TG SRAM).
     Zero padding buffers, zero `const device` casts, 0 B AGX stack spill on Apple9 & Apple10.
     """
     mx = _resolve_use_metal(True)
@@ -7069,8 +7069,6 @@ def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
     if q_tile not in (16, 32):
         raise ValueError(f"q_tile must be 16 or 32, got {q_tile}")
     j_tile = 32 if q_tile == 16 else 16
-    q_passes = q_tile // 16
-    d_passes = j_tile // 16
 
     if q_tile == 16:
         mma_and_store = """
@@ -7201,7 +7199,6 @@ def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
         threadgroup_barrier(mem_flags::mem_threadgroup);
         """
 
-    del q_passes, d_passes
     src = f"""
     constexpr uint D = {d}u;
     constexpr uint Q_TILE = {q_tile}u;
@@ -7376,7 +7373,8 @@ def _direct_fp16_maxsim_metal(
     max_elems = max(1, int(max_scratch_bytes) // 2)
     per_q_elems = q_toks * n_toks
     q_c = mx.contiguous(q_f16_3d if q_f16_3d.dtype == mx.float16 else q_f16_3d.astype(mx.float16))
-    d_t = doc_toks_f16.T
+    d_f16 = doc_toks_f16 if doc_toks_f16.dtype == mx.float16 else doc_toks_f16.astype(mx.float16)
+    d_t = d_f16.T
 
     if per_q_elems <= max_elems:
         b_chunk = max(1, min(b_q, max_elems // per_q_elems))
@@ -7394,6 +7392,8 @@ def _direct_fp16_maxsim_metal(
                 grid=(n_tg_x * 128, cb, 1),
                 threadgroup=(128, 1, 1),
             )
+            if b_chunk < b_q:
+                mx.eval(sc_chunk)  # guard: allow-eval
             chunks.append(sc_chunk)
         return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
 
@@ -7416,6 +7416,7 @@ def _direct_fp16_maxsim_metal(
                 threadgroup=(128, 1, 1),
             )
             acc = part if acc is None else mx.where(nonempty_2d, acc + part, neg_inf_mx)
+            mx.eval(acc)  # guard: allow-eval
         assert acc is not None
         row_chunks.append(acc)
     return row_chunks[0] if len(row_chunks) == 1 else mx.concatenate(row_chunks, axis=0)
@@ -7620,12 +7621,15 @@ def rerank_maxsim_fp16_metal(
                     )
             assert cand_scores is not None
             if not sort_output and eff_k == eff_r:
-                out_d_chunks.append(cand_docs)
-                out_s_chunks.append(cand_scores)
+                chunk_d, chunk_s = cand_docs, cand_scores
             else:
                 order = mx.argsort(-cand_scores, axis=-1)[:, :eff_k]
-                out_d_chunks.append(mx.take_along_axis(cand_docs, order, axis=-1))
-                out_s_chunks.append(mx.take_along_axis(cand_scores, order, axis=-1))
+                chunk_d = mx.take_along_axis(cand_docs, order, axis=-1)
+                chunk_s = mx.take_along_axis(cand_scores, order, axis=-1)
+            if b_chunk < b_q:
+                mx.eval(chunk_d, chunk_s)  # guard: allow-eval
+            out_d_chunks.append(chunk_d)
+            out_s_chunks.append(chunk_s)
 
         if len(out_d_chunks) == 1:
             return out_d_chunks[0], out_s_chunks[0]

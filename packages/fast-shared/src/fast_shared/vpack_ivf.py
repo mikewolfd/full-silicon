@@ -69,7 +69,6 @@ _PAD_BIAS_F16: np.float16 = np.float16(-65504.0)
 
 _IVF_POOL_LOCK = threading.Lock()
 _IVF_POOL: ThreadPoolExecutor | None = None
-_IVF_POOL_WORKERS: int = 0
 
 
 def _resolve_ivf_outer_workers(eff_thr_cfg: int, q_n: int) -> int:
@@ -88,25 +87,21 @@ def _resolve_ivf_outer_workers(eff_thr_cfg: int, q_n: int) -> int:
 
 def _get_ivf_thread_pool(min_workers: int) -> ThreadPoolExecutor:
     """Lazy persistent thread pool for pure-Python/fallback outer-Q IVF batching."""
-    global _IVF_POOL, _IVF_POOL_WORKERS
+    global _IVF_POOL
     target = max(2, min(32, int(min_workers)))
     with _IVF_POOL_LOCK:
-        if _IVF_POOL is not None and _IVF_POOL_WORKERS >= target:
-            return _IVF_POOL
         if _IVF_POOL is None:
             cap = max(target, min(32, int(os.cpu_count() or 4)))
             _IVF_POOL = ThreadPoolExecutor(max_workers=cap, thread_name_prefix="fs-ivf-q")
-            _IVF_POOL_WORKERS = cap
             atexit.register(_shutdown_ivf_thread_pool)
         return _IVF_POOL
 
 
 def _shutdown_ivf_thread_pool() -> None:
-    global _IVF_POOL, _IVF_POOL_WORKERS
+    global _IVF_POOL
     with _IVF_POOL_LOCK:
         pool = _IVF_POOL
         _IVF_POOL = None
-        _IVF_POOL_WORKERS = 0
     if pool is not None:
         pool.shutdown(wait=False)
 

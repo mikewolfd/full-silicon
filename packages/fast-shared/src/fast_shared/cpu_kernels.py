@@ -15603,7 +15603,7 @@ static inline int gather_u16_le_cutoff(
 ) {
     int gathered = 0;
     int si = 0;
-#if FS_ARM64 && FS_ENABLE_NEON
+#if FS_ARM64 && FS_ENABLE_DOTPROD
     const uint16x8_t vcut = vdupq_n_u16(cut_u);
     for (; si + 8 <= scan_n; si += 8) {
         uint16x8_t vd = vld1q_u16(dists + si);
@@ -17400,8 +17400,8 @@ FS_API void FS_EXPORT(dense_fp16_rerank_candidates)(
             FsVec<ScoreId> scored(static_cast<size_t>(nv));
             const int n_tasks = fs_min(workers, fs_max(1, nv / 64));
             parallel_for_chunks(n_tasks, [&](int tid) {
-                const int c0 = (tid * nv) / n_tasks;
-                const int c1 = ((tid + 1) * nv) / n_tasks;
+                const int c0 = static_cast<int>((static_cast<int64_t>(tid) * nv) / n_tasks);
+                const int c1 = static_cast<int>((static_cast<int64_t>(tid + 1) * nv) / n_tasks);
                 if (c0 < c1) score_valid_ids(q_f32, v_ids.data() + c0, c1 - c0, scored.data() + c0);
             });
             if (score_only) {
@@ -22560,6 +22560,8 @@ def pq4d_c16_ivf_batch_topk_fastscan(
     was_1d = qr.ndim == 1
     if was_1d:
         qr = qr[None, :]
+    if qr.ndim != 2:
+        raise ValueError(f"q_c_rot must be 1D or 2D, got shape {qr.shape}")
     qc = np.ascontiguousarray(np.atleast_1d(q_const), dtype=np.float32)
     cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
     pb = np.ascontiguousarray(packed_blocks, dtype=np.uint8)
@@ -22568,6 +22570,10 @@ def pq4d_c16_ivf_batch_topk_fastscan(
         pl = pl[None, :]
     lbo = np.ascontiguousarray(list_block_offsets, dtype=np.int32)
     q_n, dim = int(qr.shape[0]), int(qr.shape[1])
+    if qc.shape != (q_n,):
+        raise ValueError(f"q_const must have shape ({q_n},), got {qc.shape}")
+    if cb.shape != (16, 4):
+        raise ValueError(f"codebook_f32 must have shape (16, 4), got {cb.shape}")
     if dim <= 0 or (dim % 8) != 0:
         raise ValueError(f"pq4d_c16 requires dim > 0 and divisible by 8, got {dim}")
     if pb.ndim != 3 or int(pb.shape[1]) != dim // 8 or int(pb.shape[2]) != 32:
@@ -22593,6 +22599,8 @@ def pq4d_c16_ivf_batch_topk_fastscan(
         sb = None
         sb_u16 = None
         sb_ptr = 0
+    if raw_u8 is not None and raw_u8.shape != (n_vecs, dim // 8):
+        raise ValueError(f"raw_codes must unpack to shape ({n_vecs}, {dim // 8}), got {raw_u8.shape}")
 
     bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_vecs)
     _keepalive = (bs_arr, sb_u16, raw_u8)
