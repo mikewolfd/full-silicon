@@ -2797,6 +2797,7 @@ def test_spawn_isolated_worker_handles_nonnewline_prefix_and_worker_out_file_cpu
         max_coarse_tokens=None,
         timeout_sec=30,
     )
+    monkeypatch.setattr(out, "resolve_default_gpu_lock_path", lambda: "/tmp/m4_gpu_validation.lock")
     monkeypatch.setattr(subprocess, "Popen", _fake_popen_file)
     recs = out._spawn_isolated_worker(
         python_exe=sys.executable,

@@ -8,11 +8,11 @@
         "macos_version": "26.6",
         "supports_metal4": true,
         "supports_apple10_nax": false,
-        "total_audited": 379,
-        "zero_spill_count": 363,
+        "total_audited": 412,
+        "zero_spill_count": 396,
         "spilling_count": 16,
         "skipped_count": 18,
-        "const_device_violation_count": 17
+        "const_device_violation_count": 8
       },
       "kernels": {
         "fast_shared.l5_metal::l5_enc_accurate_r4_dg1": {
@@ -70,43 +70,7 @@
         "fast_shared.metal_mpp_bf16::mpp_bf16_geglu_64x32": {
           "spill_bytes": 144
         },
-        "fast_qwen4._qsa_indexer_metal::qsa_indexer_score_bf16_mma": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.argmax::argmax_conf_stats_1pass": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.argmax::argmax_nan": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
         "fast_shared.metal_mpp::mpp_matmul_64x64_none": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_encode_blocks_rb2_112": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_kt2": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_kt4": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_q_prep": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_score_qt4": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.topk_metal::hist11_fp16bin_topk_f32_1tg": {
           "spill_bytes": 0,
           "const_device_violation": true
         }
@@ -118,11 +82,11 @@
         "macos_version": "27.2.1",
         "supports_metal4": true,
         "supports_apple10_nax": true,
-        "total_audited": 397,
-        "zero_spill_count": 380,
+        "total_audited": 430,
+        "zero_spill_count": 413,
         "spilling_count": 17,
         "skipped_count": 0,
-        "const_device_violation_count": 17
+        "const_device_violation_count": 8
       },
       "kernels": {
         "fast_shared.l5_metal::l5_enc_accurate_r4_dg1": {
@@ -183,43 +147,7 @@
         "fast_bge_small.gpu::bge_varlen_fa32_mpp_32x64": {
           "spill_bytes": 48
         },
-        "fast_qwen4._qsa_indexer_metal::qsa_indexer_score_bf16_mma": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.argmax::argmax_conf_stats_1pass": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.argmax::argmax_nan": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
         "fast_shared.metal_mpp::mpp_matmul_64x64_none": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_encode_blocks_rb2_112": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_kt2": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_kt4": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_q_prep": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_score_qt4": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.topk_metal::hist11_fp16bin_topk_f32_1tg": {
           "spill_bytes": 0,
           "const_device_violation": true
         }

@@ -192,6 +192,12 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_moe_bt4_and_collision_gate_cpu.py \
 		packages/fast-shared/tests/test_native_coreml_neon_and_ane_plans_cpu.py \
 		packages/fast-shared/tests/test_safetensors_stream_cpu.py \
+		packages/fast-shared/tests/test_qy8z_metal_kernels_cpu.py \
+		packages/fast-shared/tests/test_qsa_composed_batched_cpu.py \
+		packages/fast-shared/tests/test_gdn_cache_unified_cpu.py \
+		packages/fast-shared/tests/test_ae3e_memory_lifecycle_cpu.py \
+		packages/fast-shared/tests/test_ahy3_vlm_escalation_cpu.py \
+		packages/fast-shared/tests/test_rf66_eden_scale_cpu.py \
 		packages/fast-decision-models/tests/test_constraints_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_rk3_audit_mode_cpu.py \
 		packages/fast-decision-models/tests/test_kev_gdn_wy_dispatch_cpu.py \
@@ -252,6 +258,7 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_qwen3_gdn_wy_dispatch_cpu.py \
 		packages/fast-qwen3/tests/test_qwen3_suffix_mtp_cascade_cpu.py \
 		packages/fast-qwen3/tests/test_qwen3_worktree_paths_cpu.py \
+		packages/fast-qwen3/tests/test_fast_qwen3_rolling_lcp_and_moe_cpu.py \
 		packages/fast-qwen4/tests/test_cold_candidate_fallback_cpu.py \
 		packages/fast-qwen4/tests/test_e8_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
@@ -324,6 +331,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_ovis_gaad_zero_clone_cpu.py \
 		packages/fast-ocr/tests/test_ovis_session_suffix_cpu.py \
 		packages/fast-ocr/tests/test_ocr_worktree_paths_cpu.py \
+		packages/fast-ocr/tests/test_apple_vision_escalation_cpu.py \
 		packages/fast-gemma4/tests/test_kie_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
@@ -393,7 +401,7 @@ test-cpu: hw-check
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
 	echo "==> [test-cpu 5/7] REAPO, Showcase & CPU Hybrid import isolation (no MLX)"; \
-	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py packages/fast-shared/tests/test_fs_r3b0_y64s_cpu.py tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py; \
+	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py packages/fast-shared/tests/test_fs_r3b0_y64s_cpu.py packages/fast-shared/tests/test_ey7s_ux5e_retrieval_cpu.py tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py; \
 	rc5=$$?; \
 	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
 	$(PYTHON) -m pytest -v \

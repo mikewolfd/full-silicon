@@ -2944,6 +2944,52 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t"},
         buf_overrides=ks_ov,
     )
+    # D512 <= 16,384 B TG SRAM variants (fs-qmbh B)
+    ctx.capture_one(
+        "kv_sketch_d512_bf16_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_bf16_kernel(4, "th", 0.044194, 4, 8),
+        hot_path="SketchKVCacheD512 BF16 sg8 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_kvi8_th_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(4, 0.044194, 4, 8, 1),
+        hot_path="SketchKVCacheD512 kv_i8 TH sg8 qh1 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "K": "const device int8_t*", "V": "const device int8_t*"},
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_kvi8_th_sg4_qh2",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(4, 0.044194, 4, 4, 2),
+        hot_path="SketchKVCacheD512 kv_i8 TH sg4 qh2 gather (<=12352B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "K": "const device int8_t*", "V": "const device int8_t*"},
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_kvi8_batched_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(4, 0.044194, 4, 8, False),
+        hot_path="SketchKVCacheD512 B>1 kv_i8 sg8 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "K": "const device int8_t*", "V": "const device int8_t*"},
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_vonly_batched_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(4, 0.044194, 128, False, 4, 8, False),
+        hot_path="SketchKVCacheD512 B>1 V-only sg8 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=ks_ov,
+    )
 
 
 def _collect_fast_shared_topk_metal(ctx: _CollectorCtx) -> None:
@@ -3268,6 +3314,58 @@ def _collect_fast_shared_argmax(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t", "V": "262144"},
         buf_overrides={"x": "const device bfloat16_t*", "out_idx": "device int*"},
     )
+    for tag, mtype in (("bf16", "bfloat16_t"), ("f16", "half"), ("f32", "float")):
+        ctx.capture_one(
+            f"argmax_conf_splitv_s1_{tag}",
+            am,
+            lambda: am._get_argmax_conf_splitv_s1_kernel(),
+            hot_path="2-stage Split-V argmax + confidence stats S1 (fs-qy8z)",
+            t_metal=mtype,
+            template_defs={"T": mtype, "V": "248077"},
+            buf_overrides={
+                "x": f"const device {mtype}*",
+                "part_idx": "device int*",
+                "part_stats": "device float*",
+            },
+        )
+        ctx.capture_one(
+            f"argmax_nan_splitv_s1_{tag}",
+            am,
+            lambda: am._get_argmax_nan_splitv_s1_kernel(),
+            hot_path="2-stage Split-V NaN-safe argmax S1 (fs-qy8z)",
+            t_metal=mtype,
+            template_defs={"T": mtype, "V": "248077"},
+            buf_overrides={
+                "x": f"const device {mtype}*",
+                "part_idx": "device int*",
+                "part_val": "device float*",
+            },
+        )
+    ctx.capture_one(
+        "argmax_conf_splitv_s2",
+        am,
+        lambda: am._get_argmax_conf_splitv_s2_kernel(),
+        hot_path="2-stage Split-V argmax + confidence stats S2 (fs-qy8z)",
+        t_metal="float",
+        buf_overrides={
+            "part_idx": "const device int*",
+            "part_stats": "const device float*",
+            "out_idx": "device int*",
+            "stats": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "argmax_nan_splitv_s2",
+        am,
+        lambda: am._get_argmax_nan_splitv_s2_kernel(),
+        hot_path="2-stage Split-V NaN-safe argmax S2 (fs-qy8z)",
+        t_metal="float",
+        buf_overrides={
+            "part_idx": "const device int*",
+            "part_val": "const device float*",
+            "out_idx": "device int*",
+        },
+    )
 
 
 def _collect_fast_shared_kv_quant(ctx: _CollectorCtx) -> None:
@@ -3392,13 +3490,23 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         "s_head": "const device float*",
         "r_haar_f16": "const device half*",
         "r_eff_f16": "const device half*",
+        "r_base_pad_f16": "const device half*",
         "c_pre": "const device float*",
+        "mu_slots": "const device float*",
+        "e0_slots": "const device float*",
+        "s_head_slots": "const device float*",
+        "c_pre_slots": "const device float*",
         "jensen_scale": "const device float*",
         "keys_u64": "const device ulong*",
+        "blk_indices": "const device int*",
         "complete_per_t": "const device int*",
+        "complete_b_t": "const device int*",
+        "slot_ids": "const device uint*",
         "slice_cfg": "const device int*",
         "blk_scores": "device float*",
+        "scores": "device float*",
         "out_keys": "device ulong*",
+        "out_u64": "device ulong*",
         "q_prep": "device float*",
         "q_in": "const device float*",
     }
@@ -3431,6 +3539,15 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         buf_overrides=qi_ov,
     )
     ctx.capture_one(
+        "qsa_encode_blocks_composed_defl128_batched",
+        qi,
+        lambda: qi._build_encode_blocks_composed_defl128_batched_kernel(),
+        hot_path="QSA 32B composed defl128 batched block encoder (fs-q28x)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=qi_ov,
+    )
+    ctx.capture_one(
         "qsa_idx_rb2_112_q_prep",
         qi,
         lambda: qi._build_rb2_112_q_prep_kernel(),
@@ -3439,10 +3556,22 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t"},
         buf_overrides={
             **qi_ov,
-            "mu_slots": "const device float*",
-            "slot_ids": "const device int*",
             "q_planes": "device ulong*",
             "q_meta": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "qsa_idx_composed_q_prep",
+        qi,
+        lambda: qi._build_composed_q_prep_kernel(),
+        hot_path="QSA 32B composed query prep (fs-q28x)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "device ulong*",
+            "q_meta": "device float*",
+            "q_ab": "device float*",
         },
     )
     ctx.capture_one(
@@ -3452,8 +3581,45 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         hot_path="QSA 32B qt4 scorer",
         t_metal="bfloat16_t",
         template_defs={"T": "bfloat16_t"},
-        buf_overrides=qi_ov,
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+        },
     )
+    ctx.capture_one(
+        "qsa_idx_composed_score_qt4_kt2",
+        qi,
+        lambda: qi._build_composed_score_qt4_kernel(k_tile=2),
+        hot_path="QSA 32B composed qt4 kt2 scorer (fs-q28x)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+            "q_ab": "const device float*",
+        },
+    )
+    for kt in (2, 4):
+        ctx.capture_one(
+            f"qsa_idx_rb2_112_persist_kt{kt}",
+            qi,
+            lambda kt=kt: qi._build_persistent_indexer_rb2_112_kernel(k_tile=kt, jensen_mode="linear"),
+            hot_path="QSA 32B persistent-SM RB2-112 scorer (fs-q28x)",
+            t_metal="bfloat16_t",
+            template_defs={"T": "bfloat16_t"},
+            buf_overrides=qi_ov,
+        )
+        ctx.capture_one(
+            f"qsa_idx_composed_persist_kt{kt}",
+            qi,
+            lambda kt=kt: qi._build_persistent_indexer_composed_kernel(k_tile=kt),
+            hot_path="QSA 32B persistent-SM composed scorer (fs-q28x)",
+            t_metal="bfloat16_t",
+            template_defs={"T": "bfloat16_t"},
+            buf_overrides=qi_ov,
+        )
 
 
 def _collect_fast_shared_roofline(ctx: _CollectorCtx) -> None:
@@ -3595,6 +3761,38 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
             "codes": "const device uint*",
             "doc_offsets": "const device int*",
             "q_toks_param": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
+    for qt in (16, 32):
+        for dim in (128, 512, 768, 1024, 2048):
+            ctx.capture_one(
+                f"vpack_fp16_maxsim_rerank_qt{qt}_d{dim}",
+                vp,
+                lambda dim=dim, qt=qt: vp._build_fp16_maxsim_rerank_kernel(dim, q_tile=qt),
+                hot_path="vpack FP16 MaxSim rerank MMA (fs-ux5e)",
+                t_metal="half",
+                buf_overrides={
+                    **vp_ov,
+                    "Q_f16": "const device half*",
+                    "doc_toks_f16": "const device half*",
+                    "doc_offsets": "const device int*",
+                    "cand_docs": "const device uint*",
+                    "q_toks_param": "const device uint*",
+                    "cand_scores": "device float*",
+                },
+            )
+    ctx.capture_one(
+        "vpack_fp16_maxsim_sims_reduce",
+        vp,
+        lambda: vp._build_fp16_maxsim_sims_reduce_kernel(),
+        hot_path="vpack FP16 MaxSim sims reduce (fs-ux5e)",
+        t_metal="half",
+        buf_overrides={
+            **vp_ov,
+            "sims_f16": "const device half*",
+            "doc_offsets": "const device int*",
+            "params": "const device uint*",
             "doc_scores": "device float*",
         },
     )
@@ -3890,6 +4088,15 @@ def _collect_fast_qwen4_qsa_prefill(ctx: _CollectorCtx) -> None:
             qp,
             lambda b=b, nsg=nsg: qp._gqa8_mma_kernel(b, nsg),
             hot_path="Qwen4 QSA MMA prefill (fs-nje0)",
+            t_metal="bfloat16_t",
+            template_defs=qp_td,
+        )
+    for b in (4, 8):
+        ctx.capture_one(
+            f"qsa_prefill_mma_b{b}_sg4_win",
+            qp,
+            lambda b=b: qp._gqa8_mma_kernel(b, 4, has_bf16_window=True),
+            hot_path="Qwen4 QSA MMA prefill BF16 window (fs-1wj2)",
             t_metal="bfloat16_t",
             template_defs=qp_td,
         )
