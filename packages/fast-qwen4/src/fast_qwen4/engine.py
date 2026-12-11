@@ -481,7 +481,7 @@ class FastQwen4Engine:
         e8_backend: str = "auto",
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
-        l5_fused_swiglu_min_rows: int = 256,
+        l5_fused_swiglu_min_rows: int = 128,
         xort_dir: str | Path | None = None,
         proud_basis: str | Path | None = None,
         prefix_cache_mb: int | str | None = "auto",

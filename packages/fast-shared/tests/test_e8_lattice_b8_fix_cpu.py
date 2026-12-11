@@ -12,6 +12,8 @@ import pytest
 import fast_shared.e8_lattice as e8_mod
 from fast_shared.e8_lattice import (
     DEFAULT_E8_DIRECT_BYPASS_MAX_AVG,
+    DEFAULT_E8_FP32_DIRECT_BYPASS_MAX_AVG,
+    DEFAULT_E8_SIMDGROUP_DIRECT_BYPASS_MAX_AVG,
     DEFAULT_E8_SIMDGROUP_MMA_MIN_AVG,
     E8ExpertProjection,
     FastE8SwitchGLUAdapter,
@@ -54,23 +56,51 @@ def _force_cpu_device() -> Any:
 
 
 def test_e8_direct_bypass_and_tile_mode_thresholds() -> None:
-    """Verify B=8..31 (E=128) & B=8..63 (E=256) take direct bypass and Apple9 avoids premature MMA16."""
-    assert DEFAULT_E8_DIRECT_BYPASS_MAX_AVG == 2.0
+    """Verify calibrated Apple9/Apple10 E8 direct bypass & grouped tile-mode thresholds (`fs-l55r`)."""
+    assert DEFAULT_E8_DIRECT_BYPASS_MAX_AVG == 0.75
+    assert DEFAULT_E8_SIMDGROUP_DIRECT_BYPASS_MAX_AVG == 1.5
+    assert DEFAULT_E8_FP32_DIRECT_BYPASS_MAX_AVG == 2.0
     assert DEFAULT_E8_SIMDGROUP_MMA_MIN_AVG == 5.0
 
-    # E=256, top_k=8 (Qwen4-35B-A3B): B=8..63 -> avg_per_exp = 0.25..1.97 < 2.0 -> direct bypass
-    for b in (1, 4, 8, 12, 16, 24, 31, 32, 48, 63):
+    # Apple9 / simdgroup BF16/FP16: bypass strictly below 1.5 (`B=1..47` at E=256, `B=1..23` at E=128)
+    for b in (1, 4, 8, 12, 16, 24, 31, 32, 47):
         assert _should_e8_direct_bypass(
-            e_dim=256, m_tasks=b * 8, b_tile=None, backend="auto"
-        ), f"Expected direct bypass for E=256, B={b}"
-    assert not _should_e8_direct_bypass(e_dim=256, m_tasks=64 * 8, b_tile=None, backend="auto")
+            e_dim=256, m_tasks=b * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="simdgroup"
+        ), f"Expected Apple9 direct bypass for E=256, B={b}"
+    assert not _should_e8_direct_bypass(
+        e_dim=256, m_tasks=48 * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="simdgroup"
+    )
+    for b in (1, 4, 8, 12, 16, 23):
+        assert _should_e8_direct_bypass(
+            e_dim=128, m_tasks=b * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="simdgroup"
+        ), f"Expected Apple9 direct bypass for E=128, B={b}"
+    assert not _should_e8_direct_bypass(
+        e_dim=128, m_tasks=24 * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="simdgroup"
+    )
 
-    # E=128, top_k=8 (Gemma4-26B-A4B): B=8..31 -> avg_per_exp = 0.50..1.94 < 2.0 -> direct bypass
-    for b in (1, 4, 8, 12, 15, 16, 24, 31):
+    # Apple10 / NAX BF16/FP16: bypass strictly below 0.75 (`NAXTile BM=16` wins 1.16x-1.65x at >= 0.75)
+    for b in (1, 4, 8, 16, 23):
         assert _should_e8_direct_bypass(
-            e_dim=128, m_tasks=b * 8, b_tile=None, backend="auto"
-        ), f"Expected direct bypass for E=128, B={b}"
-    assert not _should_e8_direct_bypass(e_dim=128, m_tasks=32 * 8, b_tile=None, backend="auto")
+            e_dim=256, m_tasks=b * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="nax"
+        ), f"Expected Apple10 direct bypass for E=256, B={b}"
+    assert not _should_e8_direct_bypass(
+        e_dim=256, m_tasks=24 * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="nax"
+    )
+    for b in (1, 4, 8, 11):
+        assert _should_e8_direct_bypass(
+            e_dim=128, m_tasks=b * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="nax"
+        )
+    assert not _should_e8_direct_bypass(
+        e_dim=128, m_tasks=12 * 8, b_tile=None, backend="auto", dtype=mx.bfloat16, eff_backend="nax"
+    )
+
+    # FP32 retains < 2.0 direct bypass on both architectures
+    assert _should_e8_direct_bypass(
+        e_dim=256, m_tasks=63 * 8, b_tile=None, backend="auto", dtype=mx.float32  # guard: allow-fp32
+    )
+    assert not _should_e8_direct_bypass(
+        e_dim=256, m_tasks=64 * 8, b_tile=None, backend="auto", dtype=mx.float32  # guard: allow-fp32
+    )
 
     # Explicit overrides and dense E=1 stay respected
     assert not _should_e8_direct_bypass(e_dim=256, m_tasks=64, b_tile=4, backend="auto")
@@ -78,11 +108,15 @@ def test_e8_direct_bypass_and_tile_mode_thresholds() -> None:
     assert not _should_e8_direct_bypass(e_dim=256, m_tasks=64, b_tile=None, backend="nax")
     assert not _should_e8_direct_bypass(e_dim=1, m_tasks=1, b_tile=None, backend="auto")
 
-    # Apple9 / simdgroup uses zero-spill sparse b_tile=2 below 5.0 (no b_tile=4 spill, no 2.3x MMA16 cliff)
-    for avg in (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 4.99):
+    # Apple9 / simdgroup: sparse bt2 for <1.5, zero-spill sparse bt4 for [1.5, 5.0), MMA16/32 for >=5.0
+    for avg in (0.5, 1.0, 1.49):
         assert _select_e8_grouped_tile_mode(
             avg_per_exp=avg, b_tile=None, eff_backend="simdgroup"
         ) == ("sparse", 2)
+    for avg in (1.5, 2.0, 3.0, 4.0, 4.99):
+        assert _select_e8_grouped_tile_mode(
+            avg_per_exp=avg, b_tile=None, eff_backend="simdgroup"
+        ) == ("sparse", 4)
     assert _select_e8_grouped_tile_mode(avg_per_exp=5.0, b_tile=None, eff_backend="simdgroup") == (
         "mma",
         16,
@@ -96,15 +130,16 @@ def test_e8_direct_bypass_and_tile_mode_thresholds() -> None:
         32,
     )
 
-    # Apple10 NAX thresholds remain intact
-    assert _select_e8_grouped_tile_mode(avg_per_exp=1.5, b_tile=None, eff_backend="nax") == (
+    # Apple10 NAX: sparse bt2 for <0.75, NAXTile BM=16 for [0.75, 28.0), BM=32/64/128 above
+    assert _select_e8_grouped_tile_mode(avg_per_exp=0.5, b_tile=None, eff_backend="nax") == (
         "sparse",
-        4,
+        2,
     )
-    assert _select_e8_grouped_tile_mode(avg_per_exp=2.0, b_tile=None, eff_backend="nax") == (
-        "mma",
-        16,
-    )
+    for avg in (0.75, 1.0, 1.5, 2.0, 16.0):
+        assert _select_e8_grouped_tile_mode(avg_per_exp=avg, b_tile=None, eff_backend="nax") == (
+            "mma",
+            16,
+        )
     assert _select_e8_grouped_tile_mode(avg_per_exp=64.0, b_tile=None, eff_backend="nax") == (
         "mma",
         64,
@@ -236,7 +271,7 @@ def test_zero_wasted_argsort_in_grouped_and_adapter_bypass(
         assert np.array_equal(np.asarray(y_from_sorted.view(mx.uint16)), np.asarray(y_exact.view(mx.uint16)))
         assert np.array_equal(np.asarray(y_call.view(mx.uint16)), np.asarray(y_exact.view(mx.uint16)))
 
-    # B) Mocked GPU Metal path: E=256, B=8..63 & E=128, B=8..31 MUST run 0 argsorts & 0 tile-builder calls!
+    # B) Mocked GPU Metal path: E=256, B=8..47 & E=128, B=8..23 (avg < 1.5 on simdgroup) MUST run 0 argsorts & 0 tile builds!
     monkeypatch.setattr(e8_mod, "_metal_active", lambda: True)
     monkeypatch.setattr(e8_mod, "resolve_e8_grouped_backend", lambda _b, _dt: "simdgroup")
 
@@ -259,7 +294,7 @@ def test_zero_wasted_argsort_in_grouped_and_adapter_bypass(
     monkeypatch.setattr(e8_mod, "gather_qmm_e8", _spy_qmm_e8)
     monkeypatch.setattr(e8_mod, "gather_qmm_e8_cl1152", _spy_qmm_cl)
 
-    for e_cnt, batches in ((256, (8, 16, 31, 32, 48, 63)), (128, (8, 12, 15, 16, 24, 31))):
+    for e_cnt, batches in ((256, (8, 16, 31, 32, 47)), (128, (8, 12, 15, 16, 23))):
         c3_e = mx.zeros((e_cnt, 64, 6), dtype=mx.uint32)
         s3_e = mx.ones((e_cnt, 64, 1), dtype=mx.float16)
         c2_e = mx.zeros((e_cnt, 64, 4), dtype=mx.uint32)
@@ -321,15 +356,15 @@ def test_sorted_path_still_sorts_when_avg_per_exp_reaches_grouped_regime(
     monkeypatch.setattr(e8_mod, "_get_sparse_grouped_kernel", _dummy_kernel)
     monkeypatch.setattr(e8_mod, "_get_mma_grouped_kernel", _dummy_kernel)
 
-    # E=128, B=32, top_k=8 -> m_tasks=256 -> avg_per_exp = 2.0 -> sparse b_tile=2 on simdgroup, 2 argsorts
+    # E=128, B=32, top_k=8 -> m_tasks=256 -> avg_per_exp = 2.0 -> sparse b_tile=4 on simdgroup, 1 argsort + epilogue scatter
     c3 = mx.zeros((128, 64, 6), dtype=mx.uint32)
     s3 = mx.ones((128, 64, 1), dtype=mx.float16)
     x = mx.zeros((32, 64), dtype=mx.bfloat16)
     rhs = mx.zeros((32, 8), dtype=mx.uint32)
     y = gather_qmm_e8_grouped(x, c3, s3, None, rhs, bits=3, sorted_indices=False)
     assert y.shape == (32, 8, 64)
-    assert tile_calls == [2]
-    assert argsort_calls == [256, 256]
+    assert tile_calls == [4]
+    assert argsort_calls == [256]
 
 
 # ---------------------------------------------------------------------------

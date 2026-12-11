@@ -155,9 +155,17 @@ def test_l5_wxgd_grouped_plan_and_tile_mode_thresholds() -> None:
     p128 = _select_l5_nax_grouped_plan(128)
     assert (p128.bm, p128.bn, p128.num_sgs, p128.wm, p128.wn) == (128, 64, 4, 4, 1)
 
-    assert _select_l5_grouped_tile_mode(b_tile=None, avg_per_exp=1.5, eff_backend="nax") == (
+    assert _select_l5_grouped_tile_mode(b_tile=None, avg_per_exp=0.75, eff_backend="nax") == (
         "sparse",
         4,
+    )
+    assert _select_l5_grouped_tile_mode(b_tile=None, avg_per_exp=1.0, eff_backend="nax") == (
+        "mma",
+        16,
+    )
+    assert _select_l5_grouped_tile_mode(b_tile=None, avg_per_exp=1.5, eff_backend="nax") == (
+        "mma",
+        16,
     )
     assert _select_l5_grouped_tile_mode(b_tile=None, avg_per_exp=2.0, eff_backend="nax") == (
         "mma",
@@ -232,9 +240,11 @@ def test_l5_wxgd_generated_msl_invariants(
         assert "tg_x" not in src, f"Arm 1 {kname} must not allocate tg_x"
         assert "const device uint* wp" not in src, f"Arm 1 {kname} must tolerate constant small buffers"
         assert "Ws[BN * 72]" in src
-        assert "array<int, 2>{1, 72}" in src
+        assert "array<int, 2>{1, BK_PAD}" in hdr
+        assert "tX_dev.template slice<64, BM>" in hdr
+        assert "l5_mpp_make_dest<" in src and ", BM, BN, 72>" in src
+        assert "l5_mpp_run_k_step<" in src
         assert "BM, BN, 64, false, true, true," in src
-        assert "auto tX_k = tX_dev.slice<64, BM>(k_off, int(t_start));" in src
         assert inputs == ["x", "fused", "params"]
         assert "0x7FFFu" not in src, "fs-esam must NOT be mixed into fs-wxgd Part B"
         if use_subgain:
