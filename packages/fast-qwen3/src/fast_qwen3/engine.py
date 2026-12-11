@@ -4399,17 +4399,18 @@ class FastQwen3Engine:
                             if grp_full_len > roll_pfx_len:
                                 _, _ = self._restore_from_tree_and_advance_chunks(
                                     grp_lcp,
-                                    kv_alloc=eff_roll_cap,
+                                    kv_alloc=max(ct, grp_full_len),
                                     use_kvi8="bf16",
                                     limit=grp_full_len,
                                     sightings=len(grp_encs),
                                 )
 
                     tree_cache_by_leaf: dict[str, list[DeltaSlotCache | GrowingKVCache]] = {}
-                    tree_sketch_kw = self._kv_sketch_kwargs(1)
 
                     def _materialize_tree_match(match: Any) -> list[DeltaSlotCache | GrowingKVCache]:
-                        tc = self.model.make_cache(kv_step=eff_roll_cap, kv_i8="bf16", **tree_sketch_kw)
+                        tc = self.model.make_cache(
+                            kv_step=max(1, int(match.reused_tokens)), kv_i8="bf16"
+                        )
                         g_i = 0
                         k_i = 0
                         for entry in tc:
@@ -4491,6 +4492,70 @@ class FastQwen3Engine:
                             for enc in encoded
                         )
                     )
+                    roll_is_moe = bool(getattr(self.model.cfg, "is_moe", False))
+                    roll_b1_enabled = (
+                        (not roll_is_moe)
+                        and float(temperature) <= 0.0
+                        and (not collect_telemetry)
+                        and speculative is not False
+                    )
+                    roll_mtp_dr = (
+                        self.mtp_drafter
+                        if (
+                            roll_b1_enabled
+                            and self.mtp_drafter is not None
+                            and should_use_speculative_qwen(
+                                1,
+                                float(temperature),
+                                speculative=speculative,
+                                has_drafter_or_lookup=True,
+                                has_native_mtp=True,
+                                hidden_size=self.model.cfg.hidden_size,
+                                is_moe=False,
+                            )
+                        )
+                        else None
+                    )
+                    roll_suf_dr: SessionSuffixTree | None = None
+                    if (
+                        roll_b1_enabled
+                        and suffix_cascade is not False
+                        and (suffix_cascade is not None or getattr(self, "_suffix_cascade_policy", None) is not False)
+                        and should_use_session_suffix_b1_qwen(
+                            self.model,
+                            batch_size=1,
+                            temperature=float(temperature),
+                            speculative=speculative,
+                            has_native_mtp=(roll_mtp_dr is not None),
+                            collect_telemetry=collect_telemetry,
+                            has_session_context=False,
+                            allow_cascade=(roll_mtp_dr is not None),
+                        )
+                    ):
+                        roll_suf_dr, _ = self._resolve_session_suffix_drafter()
+
+                    roll_b1_handoff_fn: Callable[..., Any] | None = None
+                    if roll_b1_enabled and (roll_mtp_dr is not None or roll_suf_dr is not None):
+                        from .rolling import continue_qwen3_b1_from_rolling  # noqa: PLC0415
+
+                        def _roll_b1_handoff(handoff_state: Any) -> tuple[Any, dict[str, Any]]:
+                            return continue_qwen3_b1_from_rolling(
+                                self.model,
+                                self.tokenizer,
+                                handoff_state,
+                                self._finalize_item,
+                                self._select_tokens_from_hidden,
+                                select_from_logits_fn=self._select_next_token_with_meta,
+                                new_to_old=self._new_to_old,
+                                new_to_old_mx=self._new_to_old_mx,
+                                mtp_drafter=roll_mtp_dr,
+                                suffix_drafter=roll_suf_dr,
+                                preserve_session=False,
+                                allow_ff_jump=bool(allow_ff_jump),
+                            )
+
+                        roll_b1_handoff_fn = _roll_b1_handoff
+
                     roll_items, roll_stats = run_qwen3_decode_rolling(
                         self.model,
                         self.tokenizer,
@@ -4514,6 +4579,10 @@ class FastQwen3Engine:
                             else None
                         ),
                         shared_prefix_cache=roll_pfx_cache if all_share_roll_pfx else None,
+                        b1_handoff_fn=roll_b1_handoff_fn,
+                        mtp_drafter=roll_mtp_dr,
+                        suffix_drafter=roll_suf_dr,
+                        b1_mtp_handoff=roll_b1_enabled,
                     )
                     tree_cache_by_leaf.clear()
                     roll_pfx_cache = None
@@ -4522,6 +4591,8 @@ class FastQwen3Engine:
                     extra_stats["rolling"] = True
                     extra_stats["rolling_stats"] = roll_stats
                     extra_stats["mask_fallbacks"] = int(roll_stats.get("mask_fallbacks", 0) or 0)
+                    extra_stats["b1_handoffs"] = int(roll_stats.get("b1_handoffs", 0) or 0)
+                    extra_stats["b1_mtp_handoffs"] = int(roll_stats.get("b1_mtp_handoffs", 0) or 0)
                     if hasattr(mx, "clear_cache"):
                         mx.clear_cache()
                 else:

@@ -2649,6 +2649,29 @@ class FastGemma4Engine:
             if collect_telemetry or collect_valid_lse:
                 roll_extra_kw["collect_telemetry"] = bool(collect_telemetry)
                 roll_extra_kw["collect_valid_lse"] = bool(collect_valid_lse)
+            has_mm_schema = bool(
+                grammar is not None
+                or (resolved_grammars is not None and any(g is not None for g in resolved_grammars))
+            )
+            if (
+                (not bool(getattr(self.model, "enable_moe", False)))
+                and speculative is not False
+                and (not collect_telemetry)
+                and (not collect_valid_lse)
+            ):
+                mm_mtp_dr = self._maybe_ensure_mtp_drafter(
+                    use_ane=False,
+                    batch_w=1,
+                    temperature=0.0,
+                    speculative=speculative,
+                    has_grammar=has_mm_schema,
+                )
+                mm_suf_dr, _ = self._resolve_session_suffix_drafter()
+                roll_extra_kw["mtp_drafter"] = mm_mtp_dr
+                roll_extra_kw["suffix_drafter"] = mm_suf_dr
+                roll_extra_kw["b1_mtp_handoff"] = True
+            else:
+                roll_extra_kw["b1_mtp_handoff"] = False
 
             self.model.prefill_slots_lazy_lg = _mm_prefill_slots  # type: ignore[method-assign]
             try:
@@ -3032,6 +3055,37 @@ class FastGemma4Engine:
             if collect_telemetry or collect_valid_lse:
                 extra_kw["collect_telemetry"] = bool(collect_telemetry)
                 extra_kw["collect_valid_lse"] = bool(collect_valid_lse)
+            req_handoff = bool(_compat_kwargs.get("b1_mtp_handoff", True))
+            req_spec = _compat_kwargs.get("speculative", None)
+            if (
+                req_handoff
+                and req_spec is not False
+                and float(temperature) <= 0.0
+                and (not collect_telemetry)
+                and (not collect_valid_lse)
+                and (not bool(getattr(self.model, "enable_moe", False)))
+            ):
+                r_mtp_dr = (
+                    _compat_kwargs["mtp_drafter"]
+                    if "mtp_drafter" in _compat_kwargs
+                    else self._maybe_ensure_mtp_drafter(
+                        use_ane=False,
+                        batch_w=1,
+                        temperature=float(temperature),
+                        speculative=req_spec,
+                        has_grammar=has_schema,
+                    )
+                )
+                r_suf_dr = (
+                    _compat_kwargs["suffix_drafter"]
+                    if "suffix_drafter" in _compat_kwargs
+                    else self._resolve_session_suffix_drafter()[0]
+                )
+                extra_kw["mtp_drafter"] = r_mtp_dr
+                extra_kw["suffix_drafter"] = r_suf_dr
+                extra_kw["b1_mtp_handoff"] = True
+            else:
+                extra_kw["b1_mtp_handoff"] = False
             return run_decode_rolling(
                 self.model,
                 self.tokenizer.stop_token_ids,
@@ -4165,6 +4219,30 @@ class FastGemma4Engine:
                 if getattr(self, "kv_sketch_k", None) is not None:
                     roll_extra_kw["kv_sketch_k"] = getattr(self, "kv_sketch_k", None)
                     roll_extra_kw["kv_sketch_min_seq_len"] = getattr(self, "kv_sketch_min_seq_len", None)
+                has_roll_schema = bool(
+                    grammar is not None
+                    or (resolved_grammars is not None and any(g is not None for g in resolved_grammars))
+                )
+                if (
+                    (not bool(getattr(self.model, "enable_moe", False)))
+                    and speculative is not False
+                    and float(temperature) <= 0.0
+                    and (not collect_telemetry)
+                    and (not collect_valid_lse)
+                ):
+                    g_mtp_dr = self._maybe_ensure_mtp_drafter(
+                        use_ane=False,
+                        batch_w=1,
+                        temperature=float(temperature),
+                        speculative=speculative,
+                        has_grammar=has_roll_schema,
+                    )
+                    g_suf_dr, _ = self._resolve_session_suffix_drafter()
+                    roll_extra_kw["mtp_drafter"] = g_mtp_dr
+                    roll_extra_kw["suffix_drafter"] = g_suf_dr
+                    roll_extra_kw["b1_mtp_handoff"] = True
+                else:
+                    roll_extra_kw["b1_mtp_handoff"] = False
                 roll_res = run_decode_rolling(
                     self.model,
                     self.tokenizer.stop_token_ids,
@@ -4209,6 +4287,8 @@ class FastGemma4Engine:
                     "ane_busy_sec": float(roll_res.get("ane_busy_sec", 0.0)),
                     "ane_nan_fallbacks": int(roll_res.get("ane_nan_fallbacks", 0)),
                     "gpu_boot_cohorts": int(roll_res.get("gpu_boot_cohorts", 0)),
+                    "b1_handoffs": int(roll_res.get("b1_handoffs", 0)),
+                    "b1_mtp_handoffs": int(roll_res.get("b1_mtp_handoffs", 0)),
                 }
                 if roll_res.get("used_speculative"):
                     any_spec_used = True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 import time
 from typing import Any
 
@@ -11,10 +12,22 @@ import mlx.core as mx
 import numpy as np
 
 from fast_shared.gdn_cache import RollingDeltaSlotCache as _SharedRollingDeltaSlotCache
-from fast_shared.grammar import GrammarHelper, detect_catastrophic_token_loop
+from fast_shared.grammar import (
+    GrammarHelper,
+    _effective_rollback_cap,
+    apply_loop_breaker_penalties_1d,
+    compute_loop_breaker_penalties,
+    detect_catastrophic_token_loop,
+    rollback_matcher_exact,
+    safe_argmax_1d,
+    supports_deep_copy,
+    supports_zero_clone_rollback,
+)
 from fast_shared.hw_check import should_force_fused_d256_sdpa
 from fast_shared.kv_quant import _bf16_sdpa_with_lse, get_hadamard_bank, kv_dequant_eval_disabled
 from fast_shared._kv_decode_metal import merge_attention_lse_log2
+from fast_shared.pld_drafter import filter_drafts_with_grammar
+from fast_shared.suffix_drafter import CascadeRouterState, SessionSuffixTree
 
 from .gdn_kernels import (
     GDN_BLK32_STATE_MODES,
@@ -29,6 +42,18 @@ from .model import (
     FastQwen3Model,
     GrowingKVCache,
     _use_gdn_metal_override,
+    exact_gdn_order,
+    exact_verify_context,
+)
+from .mtp_drafter import (
+    CASCADE_SUFFIX_MIN_MATCH_LEN,
+    DENSE_SUFFIX_MAX_DRAFT_K,
+    Qwen3MtpCatchupController,
+    _fn_accepts_kwarg,
+    _preserve_whitespace_guard,
+    draft_suffix_candidates_qwen3,
+    recommended_draft_k,
+    verify_draft_sequence_b1,
 )
 
 
@@ -650,11 +675,21 @@ class RollingKVCache:
             if loc_len == 0:
                 k_1 = self._shared_k[:, :, :clen, :]
                 v_1 = self._shared_v[:, :, :clen, :]
-            else:
-                k_loc = self.k_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3)
-                v_loc = self.v_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3)
-                k_1 = mx.concatenate([self._shared_k, k_loc], axis=2)
-                v_1 = mx.concatenate([self._shared_v, v_loc], axis=2)
+                return self._run_sdpa(
+                    q_1_h_s_d, k_1, v_1, scale=scale, mask=eff_mask, use_apple10_force_fused=use_apple10_force_fused
+                )
+            k_loc = self.k_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3)
+            v_loc = self.v_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3)
+            if int(q_1_h_s_d.shape[2]) <= 8:
+                o_pre, lse_pre = _bf16_sdpa_with_lse(
+                    q_1_h_s_d, self._shared_k, self._shared_v, scale=scale, mask=None
+                )
+                o_loc, lse_loc = _bf16_sdpa_with_lse(
+                    q_1_h_s_d, k_loc, v_loc, scale=scale, mask=eff_mask
+                )
+                return merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=q_1_h_s_d.dtype)
+            k_1 = mx.concatenate([self._shared_k, k_loc], axis=2)
+            v_1 = mx.concatenate([self._shared_v, v_loc], axis=2)
             return self._run_sdpa(
                 q_1_h_s_d, k_1, v_1, scale=scale, mask=eff_mask, use_apple10_force_fused=use_apple10_force_fused
             )
@@ -825,6 +860,43 @@ class RollingKVCache:
         )
         return mx.where(row_has_valid, raw_out, mx.zeros_like(raw_out))
 
+    def extract_b1_cache(
+        self,
+        slot_id: int,
+        valid_len: int,
+        *,
+        kv_step: int | None = None,
+    ) -> GrowingKVCache:
+        """Extract one slot's active BF16 KV state into a detached `B=1` `GrowingKVCache`."""
+        sid = int(slot_id)
+        if not (0 <= sid < self.b_slots):
+            raise ValueError(f"slot_id={sid} out of bounds for b_slots={self.b_slots}")
+        vlen = int(valid_len)
+        if vlen < 0 or vlen > self.total_cap:
+            raise ValueError(f"valid_len={vlen} out of bounds for total_cap={self.total_cap}")
+
+        eff_step = max(64, int(kv_step) if kv_step is not None else max(vlen + 64, 256))
+        gc = GrowingKVCache(step=eff_step, kv_i8="bf16")
+        if self._shared_len > 0:
+            assert self._shared_k is not None and self._shared_v is not None
+            if vlen <= self._shared_len:
+                if vlen > 0:
+                    gc._shared_prefix_bf16 = (
+                        mx.contiguous(self._shared_k[:, :, :vlen, :]),
+                        mx.contiguous(self._shared_v[:, :, :vlen, :]),
+                    )
+            else:
+                gc._shared_prefix_bf16 = (self._shared_k, self._shared_v)
+                loc_len = vlen - self._shared_len
+                k_loc = mx.contiguous(self.k_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3))
+                v_loc = mx.contiguous(self.v_buf[sid : sid + 1, :loc_len, :, :].transpose(0, 2, 1, 3))
+                gc._write_bf16(k_loc, v_loc)
+        elif vlen > 0:
+            k_1 = mx.contiguous(self.k_buf[sid : sid + 1, :vlen, :, :].transpose(0, 2, 1, 3))
+            v_1 = mx.contiguous(self.v_buf[sid : sid + 1, :vlen, :, :].transpose(0, 2, 1, 3))
+            gc._write_bf16(k_1, v_1)
+        return gc
+
 
 class RollingDeltaSlotCache(_SharedRollingDeltaSlotCache):
     """Qwen3 rolling adapter over `fast_shared.gdn_cache.RollingDeltaSlotCache` (`conv_k` -> `conv_depth`, Qwen3 `DeltaSlotCache`)."""
@@ -919,14 +991,29 @@ def _full_attn_step(
     else:
         assert positions is not None and valid_lens is not None
         kv_cache.scatter_decode_step(slot_ids, positions, k, v)
-        attn_out = kv_cache.attend_rolling_decode(
-            q,
-            slot_ids,
-            valid_lens,
-            scale=sa.scale,
-            use_apple10_force_fused=sa._use_apple10_force_fused,
-            max_valid=max_valid,
-        )
+        if b_act == 1 and s_len == 1:
+            sid = int(slot_ids[0]) if not isinstance(slot_ids, mx.array) else int(slot_ids.item())
+            vlen_0 = (
+                int(max_valid)
+                if max_valid is not None
+                else (int(valid_lens[0]) if not isinstance(valid_lens, mx.array) else int(valid_lens.item()))
+            )
+            attn_out = kv_cache.attend_slot_single(
+                sid,
+                q,
+                cur_len=vlen_0,
+                scale=sa.scale,
+                use_apple10_force_fused=sa._use_apple10_force_fused,
+            )
+        else:
+            attn_out = kv_cache.attend_rolling_decode(
+                q,
+                slot_ids,
+                valid_lens,
+                scale=sa.scale,
+                use_apple10_force_fused=sa._use_apple10_force_fused,
+                max_valid=max_valid,
+            )
 
     attn_flat = attn_out.transpose(0, 2, 1, 3).reshape(b_act, s_len, sa.q_dim)
     gated = fused_sigmoid_attn_gate(attn_flat, gate)
@@ -1082,6 +1169,26 @@ class RollingHybridCache:
         self.slot_pos[sid] = restored_len
         self.slot_valid_len[sid] = restored_len
         return restored_len
+
+    def extract_b1_cache(
+        self,
+        slot_id: int,
+        *,
+        b1_cap: int | None = None,
+    ) -> list[DeltaSlotCache | GrowingKVCache]:
+        """Extract one slot's active hybrid state (`0.0 ULP` GDN + BF16 KV) into a detached `B=1` cache list."""
+        sid = int(slot_id)
+        if not (0 <= sid < self.b_slots):
+            raise ValueError(f"slot_id={sid} out of bounds for b_slots={self.b_slots}")
+        vlen = int(self.slot_valid_len[sid])
+        eff_step = max(64, int(b1_cap) if b1_cap is not None else max(vlen + 64, 256))
+        out: list[DeltaSlotCache | GrowingKVCache] = []
+        for entry in self.layer_caches:
+            if isinstance(entry, RollingDeltaSlotCache):
+                out.append(entry.extract_b1_cache(sid, cache_cls=DeltaSlotCache))
+            else:
+                out.append(entry.extract_b1_cache(sid, vlen, kv_step=eff_step))
+        return out
 
     def _prefill_single_chunked(
         self,
@@ -1312,8 +1419,9 @@ def forward_hidden_rolling(
     valid_lens: Sequence[int] | mx.array,
     *,
     max_valid: int | None = None,
+    exact_order: bool | None = None,
 ) -> mx.array:
-    """Run 1 batched rolling decode step across active `slot_ids` reusing all `model` weights."""
+    """Run 1 batched rolling decode step (or uniform `s_len > 1` chunk drain) across active `slot_ids`."""
     toks_2d = token_ids[:, None] if token_ids.ndim == 1 else token_ids
     slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
     pos_arr = positions if isinstance(positions, mx.array) else mx.array(positions, dtype=mx.int32)
@@ -1327,16 +1435,28 @@ def forward_hidden_rolling(
     else:
         eff_max_valid = int(max_valid)
 
-    h = model.embed_tokens(toks_2d)
-    cos_a, sin_a = model.precompute_rope_trig(pos_arr[:, None])
-
     b_act = int(toks_2d.shape[0])
+    s_len = int(toks_2d.shape[1])
+    h = model.embed_tokens(toks_2d)
+    is_b1_single = b_act == 1 and s_len == 1
+    if is_b1_single:
+        cos_a, sin_a = None, None
+        b1_rope_offset = (
+            int(positions[0]) if not isinstance(positions, mx.array) else int(pos_arr[0].item())
+        )
+    else:
+        b1_rope_offset = 0
+        if s_len == 1:
+            pos_2d = pos_arr[:, None]
+        else:
+            pos_2d = pos_arr[:, None] + mx.arange(s_len, dtype=mx.int32)[None, :]
+        cos_a, sin_a = model.precompute_rope_trig(pos_2d)
+
     env_metal = _use_gdn_metal_override()
     use_slot_gdn = bool(
         mx.metal.is_available()
         and mx.default_device().type == mx.DeviceType.gpu
-        and int(toks_2d.shape[1]) == 1
-        and b_act > 0
+        and s_len == 1
     )
     active_list = (
         [int(x) for x in slot_ids]
@@ -1356,8 +1476,15 @@ def forward_hidden_rolling(
                 or (entry.state_mode in ("bf16", "fp32") and env_metal is not False)
                 or (env_metal is True)
             )
+            # Route sole-slot `b_act == 1` steps on production modes (`fp32`, `bf16`, `int8_ef4`, or explicit
+            # `exact_order=True`) through `GatedDeltaLayer(..., exact_order=True)` so `b1_mtp_handoff=False`
+            # stays `0.0 ULP` bit-exact with `continue_qwen3_b1_from_rolling`, while preserving legacy `int8_blk32`.
+            b1_route_exact_gdn = bool(
+                is_b1_single and (exact_order is True or entry.state_mode != "int8_blk32")
+            )
             can_fused_gdn = bool(
                 use_slot_gdn
+                and (not b1_route_exact_gdn)
                 and use_gdn_kernel
                 and entry.conv_depth == 3
                 and la.conv_k == 4
@@ -1367,6 +1494,8 @@ def forward_hidden_rolling(
                 and h.dtype in (mx.bfloat16, mx.float16)
             )
             if can_fused_gdn:
+                if entry.replay_ring is not None and entry.replay_ring.has_pending:
+                    entry.flush_replay_ring()
                 is_contig_full = (
                     b_act == entry.b_slots and active_list == list(range(entry.b_slots))
                 )
@@ -1433,7 +1562,8 @@ def forward_hidden_rolling(
                 h = h + delta
             else:
                 sub_c = entry.slice_for_slots(slot_idx)
-                h = h + layer.linear_attn(layer.input_layernorm(h), sub_c)
+                eff_ex = True if (is_b1_single and exact_order is None) else exact_order
+                h = h + layer.linear_attn(layer.input_layernorm(h), sub_c, exact_order=eff_ex)
                 entry.scatter_from_subcache(slot_idx, sub_c)
         else:
             assert isinstance(entry, RollingKVCache)
@@ -1443,7 +1573,7 @@ def forward_hidden_rolling(
                 layer.input_layernorm(h),
                 cos_a=cos_a,
                 sin_a=sin_a,
-                rope_offset=0,
+                rope_offset=b1_rope_offset,
                 slot_ids=slot_idx,
                 positions=pos_arr,
                 valid_lens=valid_arr,
@@ -1486,6 +1616,705 @@ def _fold_upfront_ff(
     return matcher, list(prompt_ids) + up_clean, list(up_clean), False, False
 
 
+@dataclass
+class Qwen3B1HandoffState:
+    """Detached sole-slot state handed from `run_qwen3_decode_rolling` to a `B=1` continuation loop."""
+
+    doc_index: int
+    slot_id: int
+    cache: list[DeltaSlotCache | GrowingKVCache]
+    cur_h_1d: mx.array
+    prompt_ids: list[int]
+    prefill_ids: list[int]
+    answer_ids: list[int]
+    pending_token: int
+    remaining_tokens: int
+    max_tokens: int
+    position: int
+    grammar: GrammarHelper | None
+    matcher: Any | None
+    schema_obj: dict[str, Any] | None
+    mtp_drafter: Any | None = None
+    suffix_drafter: SessionSuffixTree | None = None
+
+
+def _collect_b1_cache_arrays(cache: Sequence[DeltaSlotCache | GrowingKVCache]) -> list[mx.array]:
+    arrs: list[mx.array] = []
+    for entry in cache:
+        if isinstance(entry, DeltaSlotCache):
+            if entry.conv_state is not None:
+                arrs.append(entry.conv_state)
+            if entry.rec_codes is not None and entry.rec_scales is not None:
+                arrs.append(entry.rec_codes)
+                arrs.append(entry.rec_scales)
+                if entry.rec_ef is not None:
+                    arrs.append(entry.rec_ef)
+            elif entry._rec_state is not None:
+                arrs.append(entry._rec_state)
+        elif isinstance(entry, GrowingKVCache):
+            if entry._shared_prefix_bf16 is not None:
+                arrs.extend(entry._shared_prefix_bf16)
+            if entry.keys is not None and entry.values is not None:
+                arrs.append(entry.keys)
+                arrs.append(entry.values)
+    return arrs
+
+
+def continue_qwen3_b1_from_rolling(
+    model: FastQwen3Model,
+    tokenizer: Any,
+    state: Qwen3B1HandoffState,
+    finalize_item_fn: Callable[..., Any],
+    select_tokens_fn: Callable[..., tuple[dict[int, int], dict[int, dict[str, float] | None], int]],
+    *,
+    select_from_logits_fn: Callable[..., tuple[int, dict[str, float] | None, bool]] | None = None,
+    new_to_old: np.ndarray | None = None,
+    new_to_old_mx: mx.array | None = None,
+    mtp_drafter: Any | None = None,
+    suffix_drafter: SessionSuffixTree | None = None,
+    preserve_session: bool = False,
+    allow_ff_jump: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """Continue a sole surviving rolling slot at `B=1` using `SessionSuffixTree` / `Qwen3MtpDrafter` with `exact_gdn_order=True`."""
+    stop_token_ids: frozenset[int] = frozenset(int(t) for t in tokenizer.stop_token_ids)
+    eff_max_tokens = max(0, int(state.max_tokens))
+    cache = state.cache
+    gram = state.grammar
+    matcher = state.matcher
+    answer_ids = list(state.answer_ids)
+    history_ids = list(state.prompt_ids) + list(answer_ids)
+    pending_tokens: list[int] = [int(state.pending_token)]
+    cur_h_1d = state.cur_h_1d
+    mtp_pos = int(state.position)
+
+    eff_mtp = mtp_drafter if mtp_drafter is not None else state.mtp_drafter
+    eff_suffix = suffix_drafter if suffix_drafter is not None else state.suffix_drafter
+    is_moe = bool(getattr(getattr(model, "cfg", None), "is_moe", False))
+    matcher_rollback_ok = bool(
+        matcher is None or supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher)
+    )
+    use_native_mtp = bool(eff_mtp is not None and (not is_moe) and matcher_rollback_ok)
+    use_suffix = bool(eff_suffix is not None and (not is_moe) and matcher_rollback_ok)
+    use_spec = bool(use_native_mtp or use_suffix)
+    used_mtp_flag = use_native_mtp
+    used_suffix_flag = use_suffix
+
+    if new_to_old is None:
+        vremap = getattr(model, "vocab_remap", None)
+        if vremap is not None and getattr(vremap, "new_to_old", None) is not None:
+            new_to_old = np.asarray(vremap.new_to_old, dtype=np.int32)
+        else:
+            new_to_old = np.arange(int(getattr(model, "vocab_n", model.cfg.vocab_size)), dtype=np.int32)
+    old_to_new = (
+        model.vocab_remap.old_to_new
+        if getattr(model, "vocab_remap", None) is not None
+        else None
+    )
+    if new_to_old_mx is None and getattr(model, "vocab_remap", None) is not None:
+        new_to_old_mx = mx.array(new_to_old, dtype=mx.int32)
+    n_vocab_eff = int(len(new_to_old))
+    vocab_size_full = int(getattr(model, "vocab_n", model.cfg.vocab_size))
+
+    def _decode_fn(ids: Sequence[int]) -> str:
+        return str(tokenizer.decode(list(ids), skip_special_tokens=False))
+
+    mtp_cache = eff_mtp.make_cache() if (use_native_mtp and eff_mtp is not None) else None
+    mtp_breaker = (
+        eff_mtp.make_circuit_breaker(
+            has_grammar=(matcher is not None),
+            single_submission=True,
+        )
+        if (use_native_mtp and eff_mtp is not None and hasattr(eff_mtp, "make_circuit_breaker"))
+        else None
+    )
+    mtp_catchup = (
+        Qwen3MtpCatchupController(eff_mtp, model, mtp_cache)
+        if (use_native_mtp and eff_mtp is not None and mtp_cache is not None)
+        else None
+    )
+    router = CascadeRouterState(hysteresis_k0=1, mtp_breaker=mtp_breaker)
+    draft_k = recommended_draft_k(1, has_grammar=(gram is not None)) if use_native_mtp else 0
+    has_shared_pfx = any(
+        isinstance(c, GrowingKVCache) and getattr(c, "_shared_prefix_bf16", None) is not None
+        for c in cache
+    )
+    eff_suffix_max_k = min(DENSE_SUFFIX_MAX_DRAFT_K, 7) if has_shared_pfx else DENSE_SUFFIX_MAX_DRAFT_K
+    eff_suffix_min_match_len = CASCADE_SUFFIX_MIN_MATCH_LEN if use_native_mtp else 2
+    ewma_suffix_p = 0.85
+    fh_has_keep_from_col = _fn_accepts_kwarg(model.forward_hidden, "keep_from_col")
+
+    llm_steps = 0
+    ff_tokens_added = 0
+    mask_fallbacks = 0
+    loop_aborts = 0
+    spec_verify_calls = 0
+    total_draft_proposed = 0
+    total_draft_accepted = 0
+    hit_max_flag = False
+    stopped = bool(len(answer_ids) >= eff_max_tokens or (matcher is not None and matcher.is_stopped()))
+
+    def _consume_single_tok(tid: int) -> None:
+        nonlocal ff_tokens_added, loop_aborts, hit_max_flag, stopped, pending_tokens
+        if tid < 0 or tid in stop_token_ids:
+            stopped = True
+            pending_tokens = []
+            return
+        answer_ids.append(tid)
+        history_ids.append(tid)
+        if use_suffix and eff_suffix is not None:
+            eff_suffix.commit_tokens([tid])
+        if len(answer_ids) >= 16 and (len(answer_ids) % 8 == 0):
+            if detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_fn) is not None:
+                loop_aborts += 1
+                stopped = True
+                pending_tokens = []
+                return
+        if matcher is not None:
+            matcher.consume_token(tid)
+            if matcher.is_stopped():
+                is_ok = bool(matcher.is_accepting())
+                hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
+                stopped = True
+                pending_tokens = []
+                return
+            if len(answer_ids) >= eff_max_tokens:
+                hit_max_flag = True
+                stopped = True
+                pending_tokens = []
+                return
+            ff_clean: list[int] = []
+            stopped_by_ff = False
+            for ft in matcher.compute_ff_tokens():
+                fti = int(ft)
+                if fti in stop_token_ids:
+                    stopped_by_ff = True
+                    break
+                if len(answer_ids) + len(ff_clean) >= eff_max_tokens:
+                    break
+                ff_clean.append(fti)
+            if ff_clean:
+                matcher.consume_tokens(ff_clean)
+                answer_ids.extend(ff_clean)
+                history_ids.extend(ff_clean)
+                if use_suffix and eff_suffix is not None:
+                    eff_suffix.commit_tokens(ff_clean)
+                ff_tokens_added += len(ff_clean)
+            if stopped_by_ff or matcher.is_stopped():
+                is_ok = bool(matcher.is_accepting())
+                hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
+                stopped = True
+                pending_tokens = []
+                return
+            if len(answer_ids) >= eff_max_tokens:
+                hit_max_flag = True
+                stopped = True
+                pending_tokens = []
+                return
+            pending_tokens = [tid] + ff_clean
+            return
+        if len(answer_ids) >= eff_max_tokens:
+            hit_max_flag = True
+            stopped = True
+            pending_tokens = []
+            return
+        pending_tokens = [tid]
+
+    try:
+        if use_suffix and eff_suffix is not None:
+            if not preserve_session:
+                eff_suffix.reset_session()
+            eff_suffix.begin_request(history_ids)
+
+        with exact_gdn_order(True):
+            while not stopped and pending_tokens:
+                rem_room = eff_max_tokens - len(answer_ids)
+                if rem_room <= 0:
+                    hit_max_flag = True
+                    stopped = True
+                    break
+
+                if use_spec and len(pending_tokens) == 1 and rem_room >= 2:
+                    last_tok = pending_tokens[0]
+                    rem_draft_room = rem_room - 1
+                    pen_near = (
+                        compute_loop_breaker_penalties(
+                            answer_ids,
+                            window=96,
+                            min_prior_hits=3,
+                            base_penalty=8.0,
+                            stop_token_ids=stop_token_ids,
+                            decode_fn=_decode_fn,
+                        )
+                        if use_native_mtp
+                        else {}
+                    )
+
+                    suffix_drafts: list[int] = []
+                    if use_suffix and eff_suffix is not None and not pen_near:
+                        suffix_cap_k = min(eff_suffix_max_k, rem_draft_room)
+                        if suffix_cap_k >= 1:
+                            suffix_drafts = draft_suffix_candidates_qwen3(
+                                eff_suffix,
+                                history_ids,
+                                cap_k=suffix_cap_k,
+                                is_moe=False,
+                                min_match_len=eff_suffix_min_match_len,
+                                max_draft_k=eff_suffix_max_k,
+                                ewma_suffix_p=ewma_suffix_p,
+                                base_rows=1,
+                                matcher=matcher,
+                                stop_ids=stop_token_ids,
+                                gram=gram,
+                                vocab_size=vocab_size_full,
+                                new_to_old=new_to_old,
+                                old_to_new=old_to_new,
+                                strict_ff_boundary=True,
+                            )
+
+                    cap_k_mtp = min(draft_k, rem_draft_room) if use_native_mtp else 0
+                    route = router.choose_route(
+                        suffix_drafts,
+                        has_mtp=bool(use_native_mtp and mtp_catchup is not None and eff_mtp is not None),
+                        seed_valid=True,
+                        safe_k_mtp=max(0, cap_k_mtp),
+                    )
+
+                    if route in ("suffix", "mtp"):
+                        is_suffix_route = route == "suffix"
+                        drafts: list[int] = []
+                        mtp_draft_base_off = 0
+                        mtp_round_active = False
+                        if is_suffix_route:
+                            drafts = list(suffix_drafts)
+                        else:
+                            assert eff_mtp is not None and mtp_cache is not None and mtp_catchup is not None
+                            mtp_round_active = True
+                            mtp_draft_base_off = mtp_catchup.begin_round()
+                            if not pen_near:
+                                d_tok_mx = mx.array([[last_tok]], dtype=mx.int32)
+                                d_prev_h = cur_h_1d[None, None, :]
+                                step_arrs: list[tuple[mx.array, mx.array]] = []
+                                for _ in range(cap_k_mtp):
+                                    dh = eff_mtp.forward_hidden(d_tok_mx, d_prev_h, model, mtp_cache)
+                                    dl = model.project_logits(dh)
+                                    dl_row = dl[0, 0, :n_vocab_eff] if int(dl.shape[-1]) > n_vocab_eff else dl[0, 0]
+                                    idx_m = mx.argmax(dl_row, axis=-1)
+                                    has_nan_m = mx.any(mx.isnan(dl_row))
+                                    nxt_m = (
+                                        new_to_old_mx[idx_m] if new_to_old_mx is not None else idx_m
+                                    ).astype(mx.int32)
+                                    step_arrs.append((nxt_m, has_nan_m))
+                                    d_tok_mx = nxt_m.reshape(1, 1)
+                                    d_prev_h = dh
+                                mx.eval(*[arr for pair in step_arrs for arr in pair])  # guard: allow-eval
+                                for nxt_m, has_nan_m in step_arrs:
+                                    if bool(np.asarray(has_nan_m).item()):  # guard: allow-sync
+                                        break
+                                    d_next = int(np.asarray(nxt_m).item())  # guard: allow-sync
+                                    drafts.append(d_next)
+                                    if d_next in stop_token_ids:
+                                        break
+                            else:
+                                d_tok = last_tok
+                                d_prev_h = cur_h_1d[None, None, :]
+                                for _ in range(cap_k_mtp):
+                                    dh = eff_mtp.forward_hidden(
+                                        mx.array([[d_tok]], dtype=mx.int32), d_prev_h, model, mtp_cache
+                                    )
+                                    dl = model.project_logits(dh)
+                                    mx.eval(dh, dl)  # guard: allow-eval
+                                    dl_np = np.asarray(dl[0, 0].astype(mx.float32))  # guard: allow-sync
+                                    if dl_np.shape[-1] > n_vocab_eff:
+                                        dl_np = dl_np[:n_vocab_eff]
+                                    d_pen = compute_loop_breaker_penalties(
+                                        answer_ids + drafts,
+                                        window=96,
+                                        min_prior_hits=4,
+                                        base_penalty=8.0,
+                                        stop_token_ids=stop_token_ids,
+                                        decode_fn=_decode_fn,
+                                    )
+                                    if d_pen:
+                                        dl_np, d_idx = apply_loop_breaker_penalties_1d(dl_np, d_pen, old_to_new)
+                                    else:
+                                        d_idx = safe_argmax_1d(dl_np)
+                                    if d_idx < 0 or d_idx >= n_vocab_eff:
+                                        break
+                                    d_next = int(new_to_old[d_idx])  # guard: allow-sync
+                                    drafts.append(d_next)
+                                    if d_next in stop_token_ids:
+                                        break
+                                    d_tok = d_next
+                                    d_prev_h = dh
+
+                            if matcher is not None and drafts:
+                                with _preserve_whitespace_guard(matcher):
+                                    drafts = filter_drafts_with_grammar(
+                                        drafts,
+                                        matcher,
+                                        stop_token_ids,
+                                        json_gram=gram,
+                                        vocab_size=vocab_size_full,
+                                        new_to_old=new_to_old,
+                                        old_to_new=old_to_new,
+                                    )
+
+                        if (
+                            drafts
+                            and matcher is not None
+                            and not supports_zero_clone_rollback(matcher, len(drafts))
+                            and not supports_deep_copy(matcher)
+                        ):
+                            drafts = drafts[: _effective_rollback_cap(matcher, len(drafts))]
+
+                        if not drafts:
+                            if mtp_round_active and mtp_cache is not None and mtp_catchup is not None:
+                                mtp_cache.rewind_to(mtp_draft_base_off)
+                                mtp_catchup.clear_round_checkpoint()
+                                mtp_round_active = False
+                        else:
+                            use_zc_spec = (
+                                matcher is not None and supports_zero_clone_rollback(matcher, len(drafts))
+                            )
+                            spec_matcher = (
+                                matcher
+                                if use_zc_spec
+                                else (matcher.deep_copy() if matcher is not None else None)
+                            )
+                            spec_consumed = 0
+                            round_mask_fb = 0
+
+                            def _pick_greedy_gpu(
+                                step_idx: int,
+                                top1_idx: int,
+                                _stats: tuple[float, float, float] | None,
+                                lazy_logits_fn: Callable[[], np.ndarray],
+                            ) -> int:
+                                nonlocal round_mask_fb, spec_consumed
+                                hist_slice = answer_ids + drafts[:step_idx]
+                                if select_from_logits_fn is None:
+                                    h1d = getattr(lazy_logits_fn, "hidden_1d", None)
+                                    assert h1d is not None
+                                    tids_s, _, fb_s = select_tokens_fn(
+                                        h1d[None, :],
+                                        [0],
+                                        1,
+                                        matchers=[spec_matcher],
+                                        grammars=[gram if spec_matcher is not None else None],
+                                        recent_tokens_by_row=[hist_slice],
+                                        rngs=[None],
+                                        temperature=0.0,
+                                        top_p=1.0,
+                                        repeat_penalty=True,
+                                        collect_telemetry=False,
+                                    )
+                                    round_mask_fb += int(fb_s)
+                                    t_out = int(tids_s[0])
+                                else:
+                                    cand_ok = False
+                                    t_out = -1
+                                    if 0 <= top1_idx < n_vocab_eff:
+                                        cand_tid = int(new_to_old[top1_idx])  # guard: allow-sync
+                                        is_pen = False
+                                        if cand_tid not in stop_token_ids:
+                                            min_hits = 5 if spec_matcher is not None else 4
+                                            pen = compute_loop_breaker_penalties(
+                                                hist_slice,
+                                                window=96,
+                                                min_prior_hits=min_hits,
+                                                base_penalty=8.0,
+                                                stop_token_ids=stop_token_ids,
+                                                decode_fn=_decode_fn,
+                                            )
+                                            is_pen = bool(pen and cand_tid in pen)
+                                        if (not is_pen) and (
+                                            spec_matcher is None
+                                            or bool(spec_matcher.validate_tokens([cand_tid]))
+                                        ):
+                                            t_out = cand_tid
+                                            cand_ok = True
+                                    if not cand_ok:
+                                        step_logits = lazy_logits_fn()
+                                        t_out, _, was_masked = select_from_logits_fn(
+                                            step_logits,
+                                            full_hidden_1d=getattr(lazy_logits_fn, "hidden_1d", None),
+                                            matcher=spec_matcher,
+                                            gram=(gram if spec_matcher is not None else None),
+                                            recent_tokens=hist_slice,
+                                            temperature=0.0,
+                                            repeat_penalty=True,
+                                            collect_telemetry=False,
+                                        )
+                                        if was_masked:
+                                            round_mask_fb += 1
+                                if (
+                                    step_idx < len(drafts)
+                                    and t_out >= 0
+                                    and t_out == int(drafts[step_idx])
+                                    and t_out not in stop_token_ids
+                                    and spec_matcher is not None
+                                ):
+                                    if use_zc_spec:
+                                        if int(spec_matcher.try_consume_tokens([t_out])) != 1:
+                                            raise RuntimeError(
+                                                f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                            )
+                                        spec_consumed += 1
+                                    else:
+                                        if spec_matcher.consume_token(t_out) is False:
+                                            raise RuntimeError(
+                                                f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                            )
+                                return t_out
+
+                            with _preserve_whitespace_guard(matcher, enabled=use_zc_spec):
+                                try:
+                                    emitted, acc_h, n_drafts_matched = verify_draft_sequence_b1(
+                                        model,
+                                        cache,
+                                        last_tok,
+                                        drafts,
+                                        pick_token_gpu_fn=_pick_greedy_gpu,
+                                        stop_token_ids=stop_token_ids,
+                                        vocab_limit=(
+                                            n_vocab_eff if getattr(model, "vocab_remap", None) is None else None
+                                        ),
+                                        exact_order=True,
+                                        exact_verify=True,
+                                    )
+                                finally:
+                                    if use_zc_spec and spec_consumed > 0 and matcher is not None:
+                                        rollback_matcher_exact(matcher, spec_consumed)
+
+                            llm_steps += 1
+                            spec_verify_calls += 1
+                            total_draft_proposed += len(drafts)
+                            total_draft_accepted += n_drafts_matched
+                            mask_fallbacks += round_mask_fb
+
+                            staged_suffix: list[int] = []
+                            round_next_pending: list[int] = []
+                            for idx_e, etok in enumerate(emitted):
+                                last_e = idx_e == (len(emitted) - 1)
+                                if etok < 0 or etok in stop_token_ids:
+                                    stopped = True
+                                    round_next_pending = []
+                                    break
+                                if len(answer_ids) >= eff_max_tokens:
+                                    hit_max_flag = True
+                                    stopped = True
+                                    round_next_pending = []
+                                    break
+                                answer_ids.append(etok)
+                                history_ids.append(etok)
+                                staged_suffix.append(etok)
+                                if len(answer_ids) >= 16 and (len(answer_ids) % 8 == 0):
+                                    if detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_fn) is not None:
+                                        loop_aborts += 1
+                                        stopped = True
+                                        round_next_pending = []
+                                        break
+                                if matcher is not None:
+                                    matcher.consume_token(etok)
+                                    if matcher.is_stopped():
+                                        is_ok = bool(matcher.is_accepting())
+                                        hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
+                                        stopped = True
+                                        round_next_pending = []
+                                        break
+                                    if last_e:
+                                        if len(answer_ids) >= eff_max_tokens:
+                                            hit_max_flag = True
+                                            stopped = True
+                                            round_next_pending = []
+                                            break
+                                        ff_clean: list[int] = []
+                                        stopped_by_ff = False
+                                        for ft in matcher.compute_ff_tokens():
+                                            fti = int(ft)
+                                            if fti in stop_token_ids:
+                                                stopped_by_ff = True
+                                                break
+                                            if len(answer_ids) + len(ff_clean) >= eff_max_tokens:
+                                                break
+                                            ff_clean.append(fti)
+                                        if ff_clean:
+                                            matcher.consume_tokens(ff_clean)
+                                            answer_ids.extend(ff_clean)
+                                            history_ids.extend(ff_clean)
+                                            staged_suffix.extend(ff_clean)
+                                            ff_tokens_added += len(ff_clean)
+                                        if stopped_by_ff or matcher.is_stopped():
+                                            is_ok = bool(matcher.is_accepting())
+                                            hit_max_flag = bool(len(answer_ids) >= eff_max_tokens and not is_ok)
+                                            stopped = True
+                                            round_next_pending = []
+                                            break
+                                        if len(answer_ids) >= eff_max_tokens:
+                                            hit_max_flag = True
+                                            stopped = True
+                                            round_next_pending = []
+                                            break
+                                        round_next_pending = [etok] + ff_clean
+                                    else:
+                                        round_next_pending = [etok]
+                                else:
+                                    if len(answer_ids) >= eff_max_tokens:
+                                        hit_max_flag = True
+                                        stopped = True
+                                        round_next_pending = []
+                                        break
+                                    round_next_pending = [etok]
+
+                            if use_suffix and eff_suffix is not None and staged_suffix:
+                                eff_suffix.commit_tokens(staged_suffix)
+
+                            prev_h_for_mtp = cur_h_1d
+                            cur_h_1d = acc_h[0, -1]
+                            if is_suffix_route:
+                                if (
+                                    use_native_mtp
+                                    and mtp_catchup is not None
+                                    and not stopped
+                                    and not (mtp_breaker is not None and mtp_breaker.tripped)
+                                ):
+                                    committed_inputs = [last_tok] + [int(d) for d in drafts[:n_drafts_matched]]
+                                    h_pairs = [prev_h_for_mtp[None, None, :]] + [
+                                        acc_h[:, i : i + 1, :] for i in range(n_drafts_matched)
+                                    ]
+                                    mtp_catchup.enqueue_pairs(committed_inputs, h_pairs, start_pos=mtp_pos)
+                                ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
+                                    float(n_drafts_matched) / float(max(1, len(drafts)))
+                                )
+                                router.record_suffix(len(drafts), n_drafts_matched, eff_suffix)
+                            else:
+                                assert mtp_catchup is not None
+                                accepted_h_list = [acc_h[:, i : i + 1, :] for i in range(n_drafts_matched)]
+                                mtp_catchup.commit_after_mtp_verify(
+                                    mtp_draft_base_off,
+                                    drafts[:n_drafts_matched],
+                                    accepted_h_list,
+                                    start_pos=mtp_pos + 1,
+                                    stopped=stopped,
+                                )
+                                router.record_mtp(len(drafts), n_drafts_matched, observe_breaker=False)
+                                if mtp_breaker is not None and use_native_mtp:
+                                    tripped = mtp_breaker.observe(
+                                        len(drafts),
+                                        n_drafts_matched,
+                                        allow_trip=bool(not stopped and len(answer_ids) < eff_max_tokens),
+                                    )
+                                    if tripped:
+                                        use_native_mtp = False
+                                        if use_suffix:
+                                            eff_suffix_min_match_len = 2
+                                        else:
+                                            use_spec = False
+
+                            mtp_pos += 1 + n_drafts_matched
+                            pending_tokens = round_next_pending
+                            continue
+
+                # Standard K=0 or multi-token FF step (holding exact_gdn_order=True)
+                k0_span = list(pending_tokens)
+                k_span = len(k0_span)
+                prev_h_k0 = cur_h_1d
+                all_h_k0: mx.array | None = None
+                if k_span == 1:
+                    sh = model.forward_hidden(
+                        mx.array([k0_span], dtype=mx.int32),
+                        cache,
+                        exact_order=True,
+                    )
+                    llm_steps += 1
+                    all_h_k0 = sh
+                    last_h = sh[:, -1:, :]
+                elif use_native_mtp and mtp_catchup is not None:
+                    parts_h: list[mx.array] = []
+                    with exact_verify_context(True):
+                        for pos_sp in range(0, k_span, 8):
+                            chunk = k0_span[pos_sp : pos_sp + 8]
+                            ch_h = model.forward_hidden(
+                                mx.array([chunk], dtype=mx.int32),
+                                cache,
+                                exact_order=True,
+                            )
+                            llm_steps += 1
+                            parts_h.append(ch_h)
+                    all_h_k0 = parts_h[0] if len(parts_h) == 1 else mx.concatenate(parts_h, axis=1)
+                    last_h = all_h_k0[:, -1:, :]
+                else:
+                    with exact_verify_context(True):
+                        for pos_sp in range(0, k_span, 8):
+                            chunk = k0_span[pos_sp : pos_sp + 8]
+                            k_c = len(chunk)
+                            chunk_arr = mx.array([chunk], dtype=mx.int32)
+                            if fh_has_keep_from_col and (allow_ff_jump or k_c > 1):
+                                sh = model.forward_hidden(
+                                    chunk_arr,
+                                    cache,
+                                    exact_order=True,
+                                    keep_from_col=k_c - 1,
+                                )
+                            else:
+                                sh = model.forward_hidden(chunk_arr, cache, exact_order=True)
+                            llm_steps += 1
+                            last_h = sh[:, -1:, :]
+
+                h_2d = last_h[:, 0, :]
+                cur_h_1d = h_2d[0]
+                if (
+                    use_native_mtp
+                    and mtp_catchup is not None
+                    and all_h_k0 is not None
+                    and not (mtp_breaker is not None and mtp_breaker.tripped)
+                ):
+                    h_pairs = [prev_h_k0[None, None, :]] + [
+                        all_h_k0[:, j - 1 : j, :] for j in range(1, k_span)
+                    ]
+                    mtp_catchup.enqueue_pairs(k0_span, h_pairs, start_pos=mtp_pos)
+                mtp_pos += k_span
+
+                tids_step, _, step_fb = select_tokens_fn(
+                    h_2d,
+                    [0],
+                    1,
+                    matchers=[matcher],
+                    grammars=[gram],
+                    recent_tokens_by_row=[answer_ids],
+                    rngs=[None],
+                    temperature=0.0,
+                    top_p=1.0,
+                    repeat_penalty=True,
+                    collect_telemetry=False,
+                )
+                mask_fallbacks += int(step_fb)
+                _consume_single_tok(int(tids_step[0]))
+    finally:
+        if use_suffix and eff_suffix is not None and not preserve_session:
+            eff_suffix.reset_session()
+
+    item = finalize_item_fn(
+        prompt_tokens=len(state.prompt_ids),
+        answer_ids=answer_ids,
+        reasoning_text=None,
+        hit_max_tokens=hit_max_flag,
+        schema_obj=state.schema_obj,
+        telemetry=None,
+    )
+    return item, {
+        "llm_steps": llm_steps,
+        "ff_tokens": ff_tokens_added,
+        "mask_fallbacks": mask_fallbacks,
+        "loop_aborts": loop_aborts,
+        "used_mtp": used_mtp_flag,
+        "used_suffix": used_suffix_flag,
+        "spec_verify_calls": spec_verify_calls,
+        "total_draft_proposed": total_draft_proposed,
+        "total_draft_accepted": total_draft_accepted,
+    }
+
+
 def run_qwen3_decode_rolling(
     model: FastQwen3Model,
     tokenizer: Any,
@@ -1507,8 +2336,13 @@ def run_qwen3_decode_rolling(
     admit_token_budget: int | None = 4096,
     shared_prefix_cache: Sequence[DeltaSlotCache | GrowingKVCache] | None = None,
     refill_min: int | None = None,
+    tail_ff_max_b: int = 2,
+    b1_handoff_fn: Callable[..., Any] | None = None,
+    mtp_drafter: Any | None = None,
+    suffix_drafter: Any | None = None,
+    b1_mtp_handoff: bool = True,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, and exact prompt order."""
+    """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, tail FF drain, and B=1 straggler handoff."""
     n_docs = len(encoded_prompts)
     if n_docs == 0:
         return [], {
@@ -1522,6 +2356,14 @@ def run_qwen3_decode_rolling(
             "ff_tokens": 0,
             "mask_fallbacks": 0,
             "loop_aborts": 0,
+            "b1_handoffs": 0,
+            "b1_mtp_handoffs": 0,
+            "b1_suffix_handoffs": 0,
+            "tail_drains": 0,
+            "tail_drained_tokens": 0,
+            "spec_verify_calls": 0,
+            "total_draft_proposed": 0,
+            "total_draft_accepted": 0,
         }
     if len(grammars) != n_docs or len(schema_objs) != n_docs:
         raise ValueError(
@@ -1591,6 +2433,14 @@ def run_qwen3_decode_rolling(
             "ff_tokens": ff_tokens_count,
             "mask_fallbacks": 0,
             "loop_aborts": 0,
+            "b1_handoffs": 0,
+            "b1_mtp_handoffs": 0,
+            "b1_suffix_handoffs": 0,
+            "tail_drains": 0,
+            "tail_drained_tokens": 0,
+            "spec_verify_calls": 0,
+            "total_draft_proposed": 0,
+            "total_draft_accepted": 0,
         }
 
     # Sort pending admission queue by input length (longest first for tight cohorts and bounded tail).
@@ -1621,6 +2471,17 @@ def run_qwen3_decode_rolling(
     admit_cohorts = 0
     mask_fallbacks = 0
     loop_aborts = 0
+    b1_handoffs = 0
+    b1_mtp_handoffs = 0
+    b1_suffix_handoffs = 0
+    tail_drains = 0
+    tail_drained_tokens = 0
+    spec_verify_calls = 0
+    total_draft_proposed = 0
+    total_draft_accepted = 0
+    eff_tail_ff_max_b = max(0, int(tail_ff_max_b))
+    max_ff_drain_chunk = 8
+    is_moe_model = bool(getattr(getattr(model, "cfg", None), "is_moe", False))
 
     def _decode_fn(ids: Sequence[int]) -> str:
         return str(tokenizer.decode(list(ids), skip_special_tokens=False))
@@ -1802,6 +2663,170 @@ def run_qwen3_decode_rolling(
                 break
             continue
 
+        # Tail forced-token chunk drain (`tail_ff_max_b=2`): drain queued FF spans in uniform chunks
+        # (leaving 1 final token for sampling) instead of stepping 1 forced token per dense step.
+        if (
+            not pending
+            and eff_tail_ff_max_b > 0
+            and 0 < len(active_slots) <= eff_tail_ff_max_b
+        ):
+            while True:
+                drain_slots = [s for s in active_slots if len(slot_queue[s]) >= 3]
+                if not drain_slots:
+                    break
+                td_drain0 = time.perf_counter()
+                k_drain = min(
+                    max_ff_drain_chunk,
+                    *(len(slot_queue[s]) - 1 for s in drain_slots),
+                )
+                drain_toks: list[list[int]] = []
+                drain_pos: list[int] = []
+                drain_valid: list[int] = []
+                drain_max_v = 0
+                for s in drain_slots:
+                    chunk = slot_queue[s][:k_drain]
+                    del slot_queue[s][:k_drain]
+                    pos_s = rolling_cache.slot_pos[s]
+                    vlen_s = rolling_cache.slot_valid_len[s] + k_drain
+                    if vlen_s > eff_cap:
+                        raise ValueError(f"Slot {s} decode length {vlen_s} exceeds Cap={eff_cap}")
+                    drain_toks.append(chunk)
+                    drain_pos.append(pos_s)
+                    drain_valid.append(vlen_s)
+                    rolling_cache.slot_pos[s] = pos_s + k_drain
+                    rolling_cache.slot_valid_len[s] = vlen_s
+                    if vlen_s > drain_max_v:
+                        drain_max_v = vlen_s
+                drain_ctx = (
+                    exact_verify_context(True)
+                    if (float(temperature) <= 0.0 and len(drain_slots) == 1 and not is_moe_model)
+                    else None
+                )
+                if drain_ctx is not None:
+                    with drain_ctx:
+                        sh_drain = forward_hidden_rolling(
+                            model,
+                            rolling_cache,
+                            mx.array(drain_toks, dtype=mx.int32),
+                            drain_slots,
+                            drain_pos,
+                            drain_valid,
+                            max_valid=drain_max_v,
+                            exact_order=True,
+                        )
+                else:
+                    sh_drain = forward_hidden_rolling(
+                        model,
+                        rolling_cache,
+                        mx.array(drain_toks, dtype=mx.int32),
+                        drain_slots,
+                        drain_pos,
+                        drain_valid,
+                        max_valid=drain_max_v,
+                        exact_order=(True if float(temperature) <= 0.0 else None),
+                    )
+                llm_steps += 1
+                tail_drains += 1
+                tail_drained_tokens += k_drain * len(drain_slots)
+                rolling_cache.cur_h[mx.array(drain_slots, dtype=mx.int32)] = sh_drain[:, -1, :].astype(
+                    rolling_cache.cur_h.dtype
+                )
+                if has_async_eval:
+                    mx.async_eval(*rolling_cache.state_arrays(), rolling_cache.cur_h)  # guard: allow-eval
+                else:
+                    mx.eval(*rolling_cache.state_arrays(), rolling_cache.cur_h)  # guard: allow-eval
+                decode_sec += time.perf_counter() - td_drain0
+
+        # Sole-slot B=1 straggler handoff (`fs-p75t` Part A, mirroring `fast-qwen4/rolling.py:1717-1757`).
+        if (
+            b1_mtp_handoff
+            and not pending
+            and len(active_slots) == 1
+            and float(temperature) <= 0.0
+            and not collect_telemetry
+            and (
+                b1_handoff_fn is not None
+                or ((not is_moe_model) and (mtp_drafter is not None or suffix_drafter is not None))
+            )
+        ):
+            s_sole = active_slots[0]
+            d_sole = slot_doc[s_sole]
+            rem_sole = eff_max_tokens - len(ans_ids[d_sole])
+            m_sole = matchers[d_sole]
+            m_rollback_ok = bool(
+                b1_handoff_fn is not None
+                or m_sole is None
+                or supports_zero_clone_rollback(m_sole)
+                or supports_deep_copy(m_sole)
+            )
+            if rem_sole > 1 and len(slot_queue[s_sole]) == 1 and m_rollback_ok:
+                td_h0 = time.perf_counter()
+                b1_cache = rolling_cache.extract_b1_cache(s_sole, b1_cap=eff_cap)
+                cur_h_b1 = mx.contiguous(rolling_cache.cur_h[s_sole])
+                b1_arrs = _collect_b1_cache_arrays(b1_cache)
+                mx.eval(cur_h_b1, *b1_arrs)  # guard: allow-eval
+                # Release the multi-slot rolling banks before B=1 speculative continuation (0 extra peak RAM).
+                rolling_cache.layer_caches.clear()
+                handoff_state = Qwen3B1HandoffState(
+                    doc_index=d_sole,
+                    slot_id=s_sole,
+                    cache=b1_cache,
+                    cur_h_1d=cur_h_b1,
+                    prompt_ids=list(encoded_prompts[d_sole]),
+                    prefill_ids=list(prefill_ids_by_doc[d_sole]),
+                    answer_ids=list(ans_ids[d_sole]),
+                    pending_token=int(slot_queue[s_sole][0]),
+                    remaining_tokens=rem_sole,
+                    max_tokens=eff_max_tokens,
+                    position=int(rolling_cache.slot_pos[s_sole]),
+                    grammar=grammars[d_sole],
+                    matcher=m_sole,
+                    schema_obj=schema_objs[d_sole],
+                    mtp_drafter=mtp_drafter,
+                    suffix_drafter=suffix_drafter,
+                )
+                slot_doc[s_sole] = -1
+                slot_queue[s_sole].clear()
+                free_slots.append(s_sole)
+
+                if b1_handoff_fn is not None:
+                    ho_res = b1_handoff_fn(handoff_state)
+                else:
+                    ho_res = continue_qwen3_b1_from_rolling(
+                        model,
+                        tokenizer,
+                        handoff_state,
+                        finalize_item_fn,
+                        select_tokens_fn,
+                        mtp_drafter=mtp_drafter,
+                        suffix_drafter=suffix_drafter,
+                    )
+
+                if isinstance(ho_res, tuple) and len(ho_res) == 2 and isinstance(ho_res[1], dict):
+                    ho_item, ho_meta = ho_res
+                else:
+                    ho_item = ho_res
+                    ho_meta = {
+                        "used_mtp": bool(mtp_drafter is not None),
+                        "used_suffix": bool(suffix_drafter is not None),
+                    }
+
+                results[d_sole] = ho_item
+                b1_handoffs += 1
+                if ho_meta.get("used_mtp"):
+                    b1_mtp_handoffs += 1
+                if ho_meta.get("used_suffix"):
+                    b1_suffix_handoffs += 1
+                llm_steps += int(ho_meta.get("llm_steps", 0) or 0)
+                ff_tokens_count += int(ho_meta.get("ff_tokens", 0) or 0)
+                mask_fallbacks += int(ho_meta.get("mask_fallbacks", 0) or 0)
+                loop_aborts += int(ho_meta.get("loop_aborts", 0) or 0)
+                spec_verify_calls += int(ho_meta.get("spec_verify_calls", 0) or 0)
+                total_draft_proposed += int(ho_meta.get("total_draft_proposed", 0) or 0)
+                total_draft_accepted += int(ho_meta.get("total_draft_accepted", 0) or 0)
+                decode_sec += time.perf_counter() - td_h0
+                break
+
         td0 = time.perf_counter()
         step_toks: list[int] = []
         step_pos: list[int] = []
@@ -1876,16 +2901,26 @@ def run_qwen3_decode_rolling(
         "ff_tokens": ff_tokens_count,
         "mask_fallbacks": mask_fallbacks,
         "loop_aborts": loop_aborts,
+        "b1_handoffs": b1_handoffs,
+        "b1_mtp_handoffs": b1_mtp_handoffs,
+        "b1_suffix_handoffs": b1_suffix_handoffs,
+        "tail_drains": tail_drains,
+        "tail_drained_tokens": tail_drained_tokens,
+        "spec_verify_calls": spec_verify_calls,
+        "total_draft_proposed": total_draft_proposed,
+        "total_draft_accepted": total_draft_accepted,
     }
     return final_items, stats
 
 
 __all__ = [
+    "Qwen3B1HandoffState",
     "RollingDeltaSlotCache",
     "RollingHybridCache",
     "RollingKVCache",
     "_can_use_flash_decode_metal",
     "attend_rolling_flash_decode",
+    "continue_qwen3_b1_from_rolling",
     "forward_hidden_rolling",
     "run_qwen3_decode_rolling",
 ]
