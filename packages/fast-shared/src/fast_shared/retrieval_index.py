@@ -35,6 +35,7 @@ from .cpu_kernels import (
     NF4_DEFAULT_RHT_SEED,
     CpuBackendMode,
     get_cpu_retrieval_lib,
+    rerank_dense_fp16_candidates_fast,
     resolve_cpu_backend,
     rht_transform_cpu,
 )
@@ -82,6 +83,7 @@ _VECTOR_SPACE_EXPECTED_DIM: dict[str, int] = {
 L5EncoderMode = Literal["B2_4x2", "B2_1x1"]
 L5_R4_DEFAULT_COMPAND_MODE: Literal["none", "dg_55_75", "dg_65_75"] = "dg_55_75"
 _SMALL_CORPUS_BYPASS_MAX_VECS: int = 8192
+_MAXSIM_ALL_SIMS_CAP_BYTES: int = 64 * 1024 * 1024  # 64 MiB hard cap (fs-pr2h H3 / fs-ux5e)
 VALID_WINDOW_AGGS: frozenset[str] = frozenset({"maxsim", "hybrid", "top2_mean", "mean"})
 _AGG_MODE_TO_ID: dict[str, int] = {
     "maxsim": 0,
@@ -2152,38 +2154,22 @@ class CompactRetrievalIndex:
         assert self.rerank_fp16 is not None
         rr_f16 = self.rerank_fp16
         q_n = int(q_trunc.shape[0])
-        out_idx = np.full((q_n, k), -1, dtype=np.int32)
-        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
         if q_n == 0 or int(cand_idx.shape[1]) == 0:
-            return out_idx, out_sc
+            return np.full((q_n, k), -1, dtype=np.int32), np.full((q_n, k), -1e30, dtype=np.float32)
 
         if self.doc_offsets is None:
-            has_sentinel = bool(np.any(cand_idx < 0))
-            if not has_sentinel:
-                n_c = int(cand_idx.shape[1])
-                take = min(k, n_c)
-                gathered_f32 = np.take(rr_f16, cand_idx, axis=0).astype(np.float32)
-                scores_mat = np.matmul(gathered_f32, q_trunc[:, :, None])[..., 0].astype(np.float32, copy=False)
-                for qi in range(q_n):
-                    row_ids = cand_idx[qi]
-                    row_scs = scores_mat[qi]
-                    order = np.lexsort((row_ids, -row_scs))[:take]
-                    out_idx[qi, :take] = row_ids[order]
-                    out_sc[qi, :take] = row_scs[order]
-                return out_idx, out_sc
+            return rerank_dense_fp16_candidates_fast(
+                q_trunc,
+                rr_f16,
+                cand_idx,
+                k=int(k),
+                use_neon=self.use_neon,
+                cpu_backend=self.cpu_backend,
+                max_threads=self.max_threads,
+            )
 
-            for qi in range(q_n):
-                row_c = cand_idx[qi]
-                valid_c = row_c[row_c >= 0]
-                n_c = int(valid_c.size)
-                if n_c == 0:
-                    continue
-                sc_c = (rr_f16[valid_c].astype(np.float32) @ q_trunc[qi]).astype(np.float32, copy=False)
-                take = min(k, n_c)
-                order = np.lexsort((valid_c, -sc_c))[:take]
-                out_idx[qi, :take] = valid_c[order]
-                out_sc[qi, :take] = sc_c[order]
-            return out_idx, out_sc
+        out_idx = np.full((q_n, k), -1, dtype=np.int32)
+        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
 
         offs = self.doc_offsets
         for qi in range(q_n):
@@ -4298,47 +4284,81 @@ def _exact_fp16_maxsim_small_bypass(
     rr_store: np.ndarray,
     offs: np.ndarray,
     k: int,
+    *,
+    max_all_sims_bytes: int = _MAXSIM_ALL_SIMS_CAP_BYTES,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact vectorized FP16 MaxSim bypass when `eff_r >= n_docs` and `n_vecs <= 8192` (`fs-pr2h`)."""
+    """Exact vectorized FP16 MaxSim bypass when `eff_r >= n_docs` and `n_vecs <= 8192` (`fs-pr2h` H3 / `fs-ux5e`).
+
+    Chunks `all_sims` across query batches (and query tokens for very long queries) so peak
+    similarity-matrix scratch never exceeds `max_all_sims_bytes` (default `64 MiB`).
+    """
     n_q, q_toks, dim = int(q3.shape[0]), int(q3.shape[1]), int(q3.shape[2])
     n_docs = max(0, int(offs.size) - 1)
+    n_vecs = int(rr_store.shape[0])
     eff_k = min(int(k), n_docs)
     out_idx = np.full((n_q, k), -1, dtype=np.int32)
     out_sc = np.full((n_q, k), -1e30, dtype=np.float32)
     if n_q == 0 or n_docs == 0:
         return out_idx, out_sc
 
-    q_f16 = q3.astype(np.float16).astype(np.float32).reshape(n_q * q_toks, dim)
-    rr_f32 = rr_store.astype(np.float32)
-    all_sims = (q_f16 @ rr_f32.T).astype(np.float32).reshape(n_q, q_toks, rr_store.shape[0])
-
     lens = np.diff(offs)
     has_empty = bool(np.any(lens == 0))
     doc_scores = np.full((n_q, n_docs), -1e30, dtype=np.float32)
-    if not has_empty and rr_store.shape[0] > 0:
-        per_tok_max = np.maximum.reduceat(all_sims, offs[:-1], axis=2)
-        doc_scores = np.sum(per_tok_max, axis=1, dtype=np.float32)
-    else:
-        nonempty = np.flatnonzero(lens > 0)
-        if nonempty.size > 0 and rr_store.shape[0] > 0:
-            starts = offs[nonempty]
-            ends = offs[nonempty + 1]
-            for d_id, j0, j1 in zip(nonempty.tolist(), starts.tolist(), ends.tolist()):
-                doc_scores[:, d_id] = np.sum(np.max(all_sims[:, :, j0:j1], axis=2), axis=1, dtype=np.float32)
+    nonempty = np.flatnonzero(lens > 0) if has_empty else None
+    if q_toks == 0:
+        if not has_empty:
+            doc_scores.fill(np.float32(0.0))
+        elif nonempty is not None and nonempty.size > 0:
+            doc_scores[:, nonempty] = np.float32(0.0)
+    elif n_vecs > 0:
+        rr_f32 = rr_store.astype(np.float32)
+        max_elems = max(1, int(max_all_sims_bytes) // 4)
+        per_q_elems = q_toks * n_vecs
+        starts = offs[nonempty].tolist() if (has_empty and nonempty is not None and nonempty.size > 0) else []
+        ends = offs[nonempty + 1].tolist() if (has_empty and nonempty is not None and nonempty.size > 0) else []
+        nonempty_list = nonempty.tolist() if (has_empty and nonempty is not None and nonempty.size > 0) else []
+
+        if per_q_elems <= max_elems:
+            q_chunk = max(1, min(n_q, max_elems // per_q_elems))
+            for q0 in range(0, n_q, q_chunk):
+                q1 = min(q0 + q_chunk, n_q)
+                cq = q1 - q0
+                q_f16 = q3[q0:q1].astype(np.float16).astype(np.float32).reshape(cq * q_toks, dim)
+                all_sims = (q_f16 @ rr_f32.T).astype(np.float32).reshape(cq, q_toks, n_vecs)
+                if not has_empty:
+                    per_tok_max = np.maximum.reduceat(all_sims, offs[:-1], axis=2)
+                    doc_scores[q0:q1] = np.sum(per_tok_max, axis=1, dtype=np.float32)
+                elif nonempty_list:
+                    for d_id, j0, j1 in zip(nonempty_list, starts, ends):
+                        doc_scores[q0:q1, d_id] = np.sum(
+                            np.max(all_sims[:, :, j0:j1], axis=2), axis=1, dtype=np.float32
+                        )
+        else:
+            qt_chunk = max(1, max_elems // n_vecs)
+            if not has_empty:
+                doc_scores.fill(np.float32(0.0))
+            elif nonempty is not None and nonempty.size > 0:
+                doc_scores[:, nonempty] = np.float32(0.0)
+            for qi in range(n_q):
+                for qt0 in range(0, q_toks, qt_chunk):
+                    qt1 = min(qt0 + qt_chunk, q_toks)
+                    q_f16 = q3[qi, qt0:qt1].astype(np.float16).astype(np.float32)
+                    all_sims_2d = (q_f16 @ rr_f32.T).astype(np.float32)
+                    if not has_empty:
+                        per_tok_max = np.maximum.reduceat(all_sims_2d, offs[:-1], axis=1)
+                        doc_scores[qi] += np.sum(per_tok_max, axis=0, dtype=np.float32)
+                    elif nonempty_list:
+                        for d_id, j0, j1 in zip(nonempty_list, starts, ends):
+                            doc_scores[qi, d_id] += np.float32(
+                                np.sum(np.max(all_sims_2d[:, j0:j1], axis=1), dtype=np.float32)
+                            )
 
     all_docs = np.arange(n_docs, dtype=np.int32)
     for qi in range(n_q):
         row = doc_scores[qi]
-        if eff_k < n_docs:
-            part = np.argpartition(-row, eff_k - 1)[:eff_k].astype(np.int32)
-            sub_sc = row[part]
-            order = np.lexsort((part, -sub_sc))
-            out_idx[qi, :eff_k] = part[order]
-            out_sc[qi, :eff_k] = sub_sc[order]
-        else:
-            order = np.lexsort((all_docs, -row))
-            out_idx[qi, :eff_k] = all_docs[order]
-            out_sc[qi, :eff_k] = row[order]
+        order = np.lexsort((all_docs, -row))[:eff_k]
+        out_idx[qi, :eff_k] = all_docs[order]
+        out_sc[qi, :eff_k] = row[order]
     return out_idx, out_sc
 
 

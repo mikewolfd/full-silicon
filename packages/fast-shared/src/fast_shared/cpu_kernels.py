@@ -12641,6 +12641,92 @@ static inline void dot_f16_1q_2d(
     out1 = s1;
 }
 
+static inline void dot_f16_1q_4d(
+    const float* __restrict__ q0,
+    const uint16_t* __restrict__ d0,
+    const uint16_t* __restrict__ d1,
+    const uint16_t* __restrict__ d2,
+    const uint16_t* __restrict__ d3,
+    int D,
+    float out4[4]
+) {
+    int k = 0;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f);
+    float32x4_t a20 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f);
+    float32x4_t a30 = vdupq_n_f32(0.0f), a31 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        float32x4_t ql = vld1q_f32(q0 + k);
+        float32x4_t qh = vld1q_f32(q0 + k + 4);
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(d0 + k));
+        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(d1 + k));
+        float16x8_t v2 = vreinterpretq_f16_u16(vld1q_u16(d2 + k));
+        float16x8_t v3 = vreinterpretq_f16_u16(vld1q_u16(d3 + k));
+        a00 = vfmaq_f32(a00, ql, vcvt_f32_f16(vget_low_f16(v0)));
+        a01 = vfmaq_f32(a01, qh, vcvt_f32_f16(vget_high_f16(v0)));
+        a10 = vfmaq_f32(a10, ql, vcvt_f32_f16(vget_low_f16(v1)));
+        a11 = vfmaq_f32(a11, qh, vcvt_f32_f16(vget_high_f16(v1)));
+        a20 = vfmaq_f32(a20, ql, vcvt_f32_f16(vget_low_f16(v2)));
+        a21 = vfmaq_f32(a21, qh, vcvt_f32_f16(vget_high_f16(v2)));
+        a30 = vfmaq_f32(a30, ql, vcvt_f32_f16(vget_low_f16(v3)));
+        a31 = vfmaq_f32(a31, qh, vcvt_f32_f16(vget_high_f16(v3)));
+    }
+    s0 = vaddvq_f32(vaddq_f32(a00, a01));
+    s1 = vaddvq_f32(vaddq_f32(a10, a11));
+    s2 = vaddvq_f32(vaddq_f32(a20, a21));
+    s3 = vaddvq_f32(vaddq_f32(a30, a31));
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW && FS_ENABLE_F16C
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 qv = _mm512_loadu_ps(q0 + k);
+        a0 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + k))), a0);
+        a1 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d1 + k))), a1);
+        a2 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d2 + k))), a2);
+        a3 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d3 + k))), a3);
+    }
+    s0 = fs_hsum_ps512(a0);
+    s1 = fs_hsum_ps512(a1);
+    s2 = fs_hsum_ps512(a2);
+    s3 = fs_hsum_ps512(a3);
+    if (k + 8 <= D) {
+        __m256 qv = _mm256_loadu_ps(q0 + k);
+        s0 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)))));
+        s1 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + k)))));
+        s2 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d2 + k)))));
+        s3 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d3 + k)))));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2 && FS_ENABLE_F16C
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        __m256 qv = _mm256_loadu_ps(q0 + k);
+        a0 = fs_fmadd_ps256(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k))), a0);
+        a1 = fs_fmadd_ps256(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + k))), a1);
+        a2 = fs_fmadd_ps256(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d2 + k))), a2);
+        a3 = fs_fmadd_ps256(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d3 + k))), a3);
+    }
+    s0 = fs_hsum_ps256(a0);
+    s1 = fs_hsum_ps256(a1);
+    s2 = fs_hsum_ps256(a2);
+    s3 = fs_hsum_ps256(a3);
+#endif
+    for (; k < D; ++k) {
+        const float qv = q0[k];
+        s0 += qv * fp16_bits_to_f32(d0[k]);
+        s1 += qv * fp16_bits_to_f32(d1[k]);
+        s2 += qv * fp16_bits_to_f32(d2[k]);
+        s3 += qv * fp16_bits_to_f32(d3[k]);
+    }
+    out4[0] = s0;
+    out4[1] = s1;
+    out4[2] = s2;
+    out4[3] = s3;
+}
+
 static inline void dot_f16_4q_1d(
     const float* __restrict__ q0, const float* __restrict__ q1,
     const float* __restrict__ q2, const float* __restrict__ q3,
@@ -15506,6 +15592,63 @@ FS_API void FS_EXPORT(fp32_topk)(
     FS_EXPORT(fp32_topk_filtered)(q_f32, d_f32, Q, N, D, top_k, max_threads, nullptr, 0, out_indices, out_scores);
 }
 
+static inline int gather_u16_le_cutoff(
+    const uint16_t* __restrict__ dists,
+    int scan_n,
+    uint16_t cut_u,
+    int rem_eq,
+    const int32_t* __restrict__ allowed_docs,
+    int32_t* __restrict__ out_ids,
+    int max_out
+) {
+    int gathered = 0;
+    int si = 0;
+#if FS_ARM64 && FS_ENABLE_NEON
+    const uint16x8_t vcut = vdupq_n_u16(cut_u);
+    for (; si + 8 <= scan_n; si += 8) {
+        uint16x8_t vd = vld1q_u16(dists + si);
+        uint16x8_t mask = vcleq_u16(vd, vcut);
+        if (vmaxvq_u16(mask) == 0u) continue;
+        for (int u = 0; u < 8; ++u) {
+            const uint16_t d = dists[si + u];
+            if (d < cut_u) {
+                if (gathered < max_out) out_ids[gathered++] = (allowed_docs == nullptr) ? (si + u) : allowed_docs[si + u];
+            } else if (d == cut_u && rem_eq > 0) {
+                --rem_eq;
+                if (gathered < max_out) out_ids[gathered++] = (allowed_docs == nullptr) ? (si + u) : allowed_docs[si + u];
+            }
+        }
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2
+    const __m256i vbias = _mm256_set1_epi16(static_cast<short>(-32768));
+    const __m256i vcut_b = _mm256_xor_si256(_mm256_set1_epi16(static_cast<short>(cut_u)), vbias);
+    for (; si + 16 <= scan_n; si += 16) {
+        __m256i vd_b = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dists + si)), vbias);
+        __m256i gt = _mm256_cmpgt_epi16(vd_b, vcut_b);
+        if (static_cast<uint32_t>(_mm256_movemask_epi8(gt)) == 0xFFFFFFFFu) continue;
+        for (int u = 0; u < 16; ++u) {
+            const uint16_t d = dists[si + u];
+            if (d < cut_u) {
+                if (gathered < max_out) out_ids[gathered++] = (allowed_docs == nullptr) ? (si + u) : allowed_docs[si + u];
+            } else if (d == cut_u && rem_eq > 0) {
+                --rem_eq;
+                if (gathered < max_out) out_ids[gathered++] = (allowed_docs == nullptr) ? (si + u) : allowed_docs[si + u];
+            }
+        }
+    }
+#endif
+    for (; si < scan_n; ++si) {
+        const uint16_t d = dists[si];
+        if (d < cut_u) {
+            if (gathered < max_out) out_ids[gathered++] = (allowed_docs == nullptr) ? si : allowed_docs[si];
+        } else if (d == cut_u && rem_eq > 0) {
+            --rem_eq;
+            if (gathered < max_out) out_ids[gathered++] = (allowed_docs == nullptr) ? si : allowed_docs[si];
+        }
+    }
+    return gathered;
+}
+
 FS_API void FS_EXPORT(binary_topr_rerank_int8_filtered)(
     const uint8_t* __restrict__ q_bits,
     const int8_t* __restrict__ q_i8,
@@ -15622,7 +15765,228 @@ FS_API void FS_EXPORT(binary_topr_rerank_int8_filtered)(
         topk_finalize(cand_heap, eff_k, top_k, out_indices + static_cast<size_t>(qi) * top_k, out_scores + static_cast<size_t>(qi) * top_k);
     };
 
-    if (workers <= 1 || (static_cast<uint64_t>(Q) * static_cast<uint64_t>(scan_n) * static_cast<uint64_t>(fs_max(1, n_bytes))) < (2ULL << 20)) {
+    const uint64_t work_bin = static_cast<uint64_t>(Q) * static_cast<uint64_t>(scan_n) * static_cast<uint64_t>(fs_max(1, n_bytes));
+
+    // 4-query Hamming register-tiled path (4x fewer d_bits loads + full-core doc-sharded L1 tiling, bit-exact, fs-ey7s)
+    if (n_bytes > 0 && n_bytes <= 8191 && Q >= 4) {
+        const int32_t* allowed_ptr = (allow_bitset == nullptr) ? nullptr : allowed_docs.data();
+        auto score_shortlist = [&](int qi, const int32_t* c_ids, int n_c, FsVec<ScoreId>& cand_heap) {
+            const int8_t* qr = q_i8 + static_cast<size_t>(qi) * D_rerank;
+            const float qs = q_sc[qi];
+            const int32_t qbias = q_bias[qi];
+            cand_heap.clear();
+            for (int r = 0; r < n_c; ++r) {
+                const int32_t di = c_ids[r];
+#if defined(__GNUC__) || defined(__clang__)
+                if (r + 2 < n_c) {
+                    const int32_t pdi = c_ids[r + 2];
+                    __builtin_prefetch(d_i8 + static_cast<size_t>(pdi) * D_rerank, 0, 1);
+                }
+#endif
+                float sc = static_cast<float>(dot_i8_1_qbias(qr, d_i8 + static_cast<size_t>(di) * D_rerank, D_rerank, qbias)) * (qs * fp16_bits_to_f32(d_sc_u16[di]));
+                topk_push(cand_heap, eff_k, sc, di);
+            }
+            topk_finalize(cand_heap, eff_k, top_k, out_indices + static_cast<size_t>(qi) * top_k, out_scores + static_cast<size_t>(qi) * top_k);
+        };
+
+        const int n_q_groups = (Q + 3) / 4;
+        if (
+            workers >= 2
+            && work_bin >= (512ULL << 10)
+            && scan_n >= 2048
+            && n_q_groups < workers
+            && static_cast<uint64_t>(Q) * static_cast<uint64_t>(scan_n) <= (16ULL << 20)
+        ) {
+            // Doc-sharded L1-tiled 4-query Hamming across ALL `workers` cores (loads d_bits once per tile into L1d!)
+            const int n_shards = fs_min(workers, fs_max(1, scan_n / 1024));
+            FsVec<uint16_t> all_dists(static_cast<size_t>(Q) * static_cast<size_t>(scan_n));
+            FsVec<int> shard_hists(static_cast<size_t>(n_shards) * static_cast<size_t>(Q) * static_cast<size_t>(hist_len));
+            shard_hists.fill(0);
+
+            parallel_for_chunks(n_shards, [&](int sh) {
+                const int s0 = static_cast<int>((static_cast<int64_t>(sh) * scan_n) / n_shards);
+                const int s1 = static_cast<int>((static_cast<int64_t>(sh + 1) * scan_n) / n_shards);
+                int* sh_hist_base = shard_hists.data() + static_cast<size_t>(sh) * static_cast<size_t>(Q) * static_cast<size_t>(hist_len);
+                constexpr int DOC_TILE = 256;
+                for (int b0 = s0; b0 < s1; b0 += DOC_TILE) {
+                    const int b1 = fs_min(b0 + DOC_TILE, s1);
+                    int qi = 0;
+                    for (; qi + 4 <= Q; qi += 4) {
+                        const uint8_t* qb0 = q_bits + static_cast<size_t>(qi + 0) * n_bytes;
+                        const uint8_t* qb1 = q_bits + static_cast<size_t>(qi + 1) * n_bytes;
+                        const uint8_t* qb2 = q_bits + static_cast<size_t>(qi + 2) * n_bytes;
+                        const uint8_t* qb3 = q_bits + static_cast<size_t>(qi + 3) * n_bytes;
+                        uint16_t* o0 = all_dists.data() + static_cast<size_t>(qi + 0) * scan_n;
+                        uint16_t* o1 = all_dists.data() + static_cast<size_t>(qi + 1) * scan_n;
+                        uint16_t* o2 = all_dists.data() + static_cast<size_t>(qi + 2) * scan_n;
+                        uint16_t* o3 = all_dists.data() + static_cast<size_t>(qi + 3) * scan_n;
+                        int* h0 = sh_hist_base + static_cast<size_t>(qi + 0) * hist_len;
+                        int* h1 = sh_hist_base + static_cast<size_t>(qi + 1) * hist_len;
+                        int* h2 = sh_hist_base + static_cast<size_t>(qi + 2) * hist_len;
+                        int* h3 = sh_hist_base + static_cast<size_t>(qi + 3) * hist_len;
+                        if (allowed_ptr == nullptr) {
+                            for (int di = b0; di < b1; ++di) {
+                                uint16_t d4[4];
+                                hamming_distance_4q_1d(qb0, qb1, qb2, qb3, d_bits + static_cast<size_t>(di) * n_bytes, n_bytes, d4);
+                                o0[di] = d4[0]; h0[d4[0]] += 1;
+                                o1[di] = d4[1]; h1[d4[1]] += 1;
+                                o2[di] = d4[2]; h2[d4[2]] += 1;
+                                o3[di] = d4[3]; h3[d4[3]] += 1;
+                            }
+                        } else {
+                            for (int si = b0; si < b1; ++si) {
+                                const int di = allowed_ptr[si];
+                                uint16_t d4[4];
+                                hamming_distance_4q_1d(qb0, qb1, qb2, qb3, d_bits + static_cast<size_t>(di) * n_bytes, n_bytes, d4);
+                                o0[si] = d4[0]; h0[d4[0]] += 1;
+                                o1[si] = d4[1]; h1[d4[1]] += 1;
+                                o2[si] = d4[2]; h2[d4[2]] += 1;
+                                o3[si] = d4[3]; h3[d4[3]] += 1;
+                            }
+                        }
+                    }
+                    for (; qi < Q; ++qi) {
+                        const uint8_t* qb = q_bits + static_cast<size_t>(qi) * n_bytes;
+                        uint16_t* o = all_dists.data() + static_cast<size_t>(qi) * scan_n;
+                        int* h = sh_hist_base + static_cast<size_t>(qi) * hist_len;
+                        if (allowed_ptr == nullptr) {
+                            for (int di = b0; di < b1; ++di) {
+                                const uint16_t d = static_cast<uint16_t>(hamming_distance(qb, d_bits + static_cast<size_t>(di) * n_bytes, n_bytes));
+                                o[di] = d;
+                                h[d] += 1;
+                            }
+                        } else {
+                            for (int si = b0; si < b1; ++si) {
+                                const int di = allowed_ptr[si];
+                                const uint16_t d = static_cast<uint16_t>(hamming_distance(qb, d_bits + static_cast<size_t>(di) * n_bytes, n_bytes));
+                                o[si] = d;
+                                h[d] += 1;
+                            }
+                        }
+                    }
+                }
+            });
+
+            const int q_tasks = fs_min(workers, Q);
+            parallel_for_chunks(q_tasks, [&](int tid) {
+                const int q0 = (tid * Q) / q_tasks;
+                const int q1 = ((tid + 1) * Q) / q_tasks;
+                FsVec<int32_t> short_ids(static_cast<size_t>(eff_r));
+                FsVec<ScoreId> cand_heap;
+                cand_heap.reserve(static_cast<size_t>(eff_k));
+                for (int qi = q0; qi < q1; ++qi) {
+                    int cum = 0;
+                    int rem_eq = 0;
+                    uint16_t cut_u = static_cast<uint16_t>(hist_len - 1);
+                    for (int b = 0; b < hist_len; ++b) {
+                        int c = 0;
+                        for (int sh = 0; sh < n_shards; ++sh) {
+                            c += shard_hists[(static_cast<size_t>(sh) * Q + qi) * hist_len + b];
+                        }
+                        if (cum + c >= eff_r) {
+                            cut_u = static_cast<uint16_t>(b);
+                            rem_eq = eff_r - cum;
+                            break;
+                        }
+                        cum += c;
+                    }
+                    const int gathered = gather_u16_le_cutoff(
+                        all_dists.data() + static_cast<size_t>(qi) * scan_n,
+                        scan_n,
+                        cut_u,
+                        rem_eq,
+                        allowed_ptr,
+                        short_ids.data(),
+                        eff_r
+                    );
+                    score_shortlist(qi, short_ids.data(), gathered, cand_heap);
+                }
+            });
+            return;
+        }
+
+        auto run_q_range_4q = [&](int q0, int q1) {
+            FsVec<uint16_t> d4_buf(static_cast<size_t>(4) * static_cast<size_t>(scan_n));
+            FsVec<int> hists(static_cast<size_t>(4) * static_cast<size_t>(hist_len));
+            FsVec<int32_t> short_ids(static_cast<size_t>(eff_r));
+            FsVec<ScoreId> cand_heap;
+            cand_heap.reserve(static_cast<size_t>(eff_k));
+
+            int qi = q0;
+            for (; qi + 4 <= q1; qi += 4) {
+                hists.fill(0);
+                const uint8_t* qb0 = q_bits + static_cast<size_t>(qi + 0) * n_bytes;
+                const uint8_t* qb1 = q_bits + static_cast<size_t>(qi + 1) * n_bytes;
+                const uint8_t* qb2 = q_bits + static_cast<size_t>(qi + 2) * n_bytes;
+                const uint8_t* qb3 = q_bits + static_cast<size_t>(qi + 3) * n_bytes;
+                uint16_t* o0 = d4_buf.data() + static_cast<size_t>(0) * scan_n;
+                uint16_t* o1 = d4_buf.data() + static_cast<size_t>(1) * scan_n;
+                uint16_t* o2 = d4_buf.data() + static_cast<size_t>(2) * scan_n;
+                uint16_t* o3 = d4_buf.data() + static_cast<size_t>(3) * scan_n;
+                int* h0 = hists.data() + static_cast<size_t>(0) * hist_len;
+                int* h1 = hists.data() + static_cast<size_t>(1) * hist_len;
+                int* h2 = hists.data() + static_cast<size_t>(2) * hist_len;
+                int* h3 = hists.data() + static_cast<size_t>(3) * hist_len;
+                if (allowed_ptr == nullptr) {
+                    for (int di = 0; di < N; ++di) {
+                        uint16_t d4[4];
+                        hamming_distance_4q_1d(qb0, qb1, qb2, qb3, d_bits + static_cast<size_t>(di) * n_bytes, n_bytes, d4);
+                        o0[di] = d4[0]; h0[d4[0]] += 1;
+                        o1[di] = d4[1]; h1[d4[1]] += 1;
+                        o2[di] = d4[2]; h2[d4[2]] += 1;
+                        o3[di] = d4[3]; h3[d4[3]] += 1;
+                    }
+                } else {
+                    for (int si = 0; si < scan_n; ++si) {
+                        const int di = allowed_ptr[si];
+                        uint16_t d4[4];
+                        hamming_distance_4q_1d(qb0, qb1, qb2, qb3, d_bits + static_cast<size_t>(di) * n_bytes, n_bytes, d4);
+                        o0[si] = d4[0]; h0[d4[0]] += 1;
+                        o1[si] = d4[1]; h1[d4[1]] += 1;
+                        o2[si] = d4[2]; h2[d4[2]] += 1;
+                        o3[si] = d4[3]; h3[d4[3]] += 1;
+                    }
+                }
+                for (int t = 0; t < 4; ++t) {
+                    int rem_eq = 0;
+                    const uint16_t cut_u = static_cast<uint16_t>(find_hist_cutoff(hists.data() + static_cast<size_t>(t) * hist_len, hist_len, eff_r, rem_eq));
+                    const int gathered = gather_u16_le_cutoff(
+                        d4_buf.data() + static_cast<size_t>(t) * scan_n,
+                        scan_n,
+                        cut_u,
+                        rem_eq,
+                        allowed_ptr,
+                        short_ids.data(),
+                        eff_r
+                    );
+                    score_shortlist(qi + t, short_ids.data(), gathered, cand_heap);
+                }
+            }
+            if (qi < q1) {
+                FsVec<uint32_t> dists(static_cast<size_t>(scan_n));
+                FsVec<int> hist(static_cast<size_t>(hist_len));
+                for (; qi < q1; ++qi) run_single_query(qi, dists, hist, cand_heap);
+            }
+        };
+
+        if (workers <= 1 || work_bin < (512ULL << 10)) {
+            run_q_range_4q(0, Q);
+            return;
+        }
+        if (n_q_groups >= 2) {
+            const int n_tasks = fs_min(workers, n_q_groups);
+            parallel_for_chunks(n_tasks, [&](int tid) {
+                const int g0 = (tid * n_q_groups) / n_tasks;
+                const int g1 = ((tid + 1) * n_q_groups) / n_tasks;
+                const int q0 = g0 * 4;
+                const int q1 = fs_min(Q, g1 * 4);
+                if (q0 < q1) run_q_range_4q(q0, q1);
+            });
+            return;
+        }
+    }
+
+    if (workers <= 1 || work_bin < (2ULL << 20)) {
         FsVec<uint32_t> dists(static_cast<size_t>(scan_n));
         FsVec<int> hist(static_cast<size_t>(hist_len));
         FsVec<ScoreId> cand_heap;
@@ -16303,6 +16667,107 @@ FS_API void FS_EXPORT(pq4d_c16_topk)(
     );
 }
 
+FS_API void FS_EXPORT(pq4d_c16_ivf_batch_topk)(
+    const float* __restrict__ q_c_rot,
+    const float* __restrict__ q_const,
+    const float* __restrict__ codebook_f32,
+    const uint8_t* __restrict__ packed_blocks,
+    const uint8_t* __restrict__ raw_codes_u8,
+    const uint16_t* __restrict__ scale_bias_u16,
+    const int32_t* __restrict__ probed_lists,
+    const int32_t* __restrict__ list_block_offsets,
+    int Q, int N, int D, int nlist, int nprobe,
+    int top_k, int lut_bits, int polish_extra, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    auto fill_row_empty = [&](int qi) {
+        int32_t* oi = out_indices + static_cast<size_t>(qi) * top_k;
+        float* os = out_scores + static_cast<size_t>(qi) * top_k;
+        for (int k = 0; k < top_k; ++k) {
+            oi[k] = -1;
+            os[k] = -1e30f;
+        }
+    };
+    auto fill_all_empty = [&]() {
+        for (int qi = 0; qi < Q; ++qi) fill_row_empty(qi);
+    };
+    if (N <= 0 || nlist <= 0 || nprobe <= 0) {
+        fill_all_empty();
+        return;
+    }
+    try {
+        const int workers = detect_worker_threads(max_threads);
+        auto run_query = [&](int qi, int inner_threads, FsVec<int32_t>& local_blks) {
+            local_blks.clear();
+            const int32_t* plist = probed_lists + static_cast<size_t>(qi) * nprobe;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const int cid = plist[pi];
+                if (cid < 0 || cid >= nlist) continue;
+                const int b0 = list_block_offsets[cid];
+                const int b1 = list_block_offsets[cid + 1];
+                for (int b = b0; b < b1; ++b) local_blks.push_back(b);
+            }
+            const int n_pb = static_cast<int>(local_blks.size());
+            if (n_pb <= 0) {
+                fill_row_empty(qi);
+                return;
+            }
+            const int sub_slots = n_pb * 32;
+            const int q_k = fs_min(top_k, sub_slots);
+            int32_t* oi = out_indices + static_cast<size_t>(qi) * top_k;
+            float* os = out_scores + static_cast<size_t>(qi) * top_k;
+            const int eff_thr = (inner_threads == 0 && sub_slots <= 8192) ? 1 : inner_threads;
+            if (lut_bits == 6) {
+                pq4d_c16_topk_impl<6>(
+                    q_c_rot + static_cast<size_t>(qi) * D, q_const + qi,
+                    codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16,
+                    1, N, D, q_k, polish_extra, eff_thr,
+                    allow_bitset, bitset_words, local_blks.data(), n_pb, oi, os
+                );
+            } else if (lut_bits == 7) {
+                pq4d_c16_topk_impl<7>(
+                    q_c_rot + static_cast<size_t>(qi) * D, q_const + qi,
+                    codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16,
+                    1, N, D, q_k, polish_extra, eff_thr,
+                    allow_bitset, bitset_words, local_blks.data(), n_pb, oi, os
+                );
+            } else {
+                pq4d_c16_topk_impl<8>(
+                    q_c_rot + static_cast<size_t>(qi) * D, q_const + qi,
+                    codebook_f32, packed_blocks, raw_codes_u8, scale_bias_u16,
+                    1, N, D, q_k, polish_extra, eff_thr,
+                    allow_bitset, bitset_words, local_blks.data(), n_pb, oi, os
+                );
+            }
+            for (int k = q_k; k < top_k; ++k) {
+                oi[k] = -1;
+                os[k] = -1e30f;
+            }
+        };
+
+        if (Q == 1 || workers <= 1) {
+            FsVec<int32_t> local_blks;
+            local_blks.reserve(static_cast<size_t>(nprobe) * 8);
+            const int inner_thr = (Q == 1) ? max_threads : 1;
+            for (int qi = 0; qi < Q; ++qi) run_query(qi, inner_thr, local_blks);
+            return;
+        }
+        const int n_tasks = fs_min(workers, Q);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int q0 = (tid * Q) / n_tasks;
+            const int q1 = ((tid + 1) * Q) / n_tasks;
+            FsVec<int32_t> local_blks;
+            local_blks.reserve(static_cast<size_t>(nprobe) * 8);
+            for (int qi = q0; qi < q1; ++qi) run_query(qi, 1, local_blks);
+        });
+    } catch (...) {
+        fill_all_empty();
+    }
+}
+
 FS_API void FS_EXPORT(pq4d_c16_maxsim_scores_filtered)(
     const float* __restrict__ q_c_rot, const float* __restrict__ q_const,
     const float* __restrict__ codebook_f32, const uint8_t* __restrict__ packed_blocks,
@@ -16758,6 +17223,207 @@ FS_API void FS_EXPORT(fp16_maxsim_rerank_candidates)(
             const size_t tot = static_cast<size_t>(N_q) * static_cast<size_t>(R);
             for (size_t i = 0; i < tot; ++i) out_scores[i] = -1e30f;
         }
+    }
+}
+
+FS_API void FS_EXPORT(dense_fp16_rerank_candidates)(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ rr_f16_u16,
+    const int32_t* __restrict__ cand_ids,
+    int Q, int N, int D, int R, int top_k, int max_threads,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_scores
+) {
+    if (Q <= 0 || out_scores == nullptr) return;
+    const bool score_only = (out_indices == nullptr);
+    auto fill_empty_all = [&]() {
+        if (score_only) {
+            if (R > 0) {
+                const size_t tot = static_cast<size_t>(Q) * static_cast<size_t>(R);
+                for (size_t i = 0; i < tot; ++i) out_scores[i] = -1e30f;
+            }
+        } else if (top_k > 0) {
+            const size_t tot = static_cast<size_t>(Q) * static_cast<size_t>(top_k);
+            for (size_t i = 0; i < tot; ++i) {
+                out_indices[i] = -1;
+                out_scores[i] = -1e30f;
+            }
+        }
+    };
+    if (score_only) {
+        if (R <= 0) return;
+    } else {
+        if (top_k <= 0) return;
+    }
+    if (N <= 0 || R <= 0 || D < 0) {
+        fill_empty_all();
+        return;
+    }
+    try {
+        const size_t d_stride = static_cast<size_t>(D);
+        const int workers = detect_worker_threads(max_threads);
+        const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(R) * static_cast<uint64_t>(fs_max(1, D));
+
+        auto score_valid_ids = [&](const float* qr, const int32_t* v_ids, int nv, ScoreId* dst) {
+            int i = 0;
+            for (; i + 4 <= nv; i += 4) {
+                const int32_t id0 = v_ids[i + 0];
+                const int32_t id1 = v_ids[i + 1];
+                const int32_t id2 = v_ids[i + 2];
+                const int32_t id3 = v_ids[i + 3];
+#if defined(__GNUC__) || defined(__clang__)
+                if (i + 8 <= nv) {
+                    __builtin_prefetch(rr_f16_u16 + static_cast<size_t>(v_ids[i + 4]) * d_stride, 0, 0);
+                    __builtin_prefetch(rr_f16_u16 + static_cast<size_t>(v_ids[i + 5]) * d_stride, 0, 0);
+                    __builtin_prefetch(rr_f16_u16 + static_cast<size_t>(v_ids[i + 6]) * d_stride, 0, 0);
+                    __builtin_prefetch(rr_f16_u16 + static_cast<size_t>(v_ids[i + 7]) * d_stride, 0, 0);
+                }
+#endif
+                float s4[4];
+                dot_f16_1q_4d(
+                    qr,
+                    rr_f16_u16 + static_cast<size_t>(id0) * d_stride,
+                    rr_f16_u16 + static_cast<size_t>(id1) * d_stride,
+                    rr_f16_u16 + static_cast<size_t>(id2) * d_stride,
+                    rr_f16_u16 + static_cast<size_t>(id3) * d_stride,
+                    D, s4
+                );
+                dst[i + 0] = ScoreId{s4[0], id0};
+                dst[i + 1] = ScoreId{s4[1], id1};
+                dst[i + 2] = ScoreId{s4[2], id2};
+                dst[i + 3] = ScoreId{s4[3], id3};
+            }
+            for (; i + 2 <= nv; i += 2) {
+                const int32_t id0 = v_ids[i + 0];
+                const int32_t id1 = v_ids[i + 1];
+                float s0 = 0.0f, s1 = 0.0f;
+                dot_f16_1q_2d(
+                    qr,
+                    rr_f16_u16 + static_cast<size_t>(id0) * d_stride,
+                    rr_f16_u16 + static_cast<size_t>(id1) * d_stride,
+                    D, s0, s1
+                );
+                dst[i + 0] = ScoreId{s0, id0};
+                dst[i + 1] = ScoreId{s1, id1};
+            }
+            for (; i < nv; ++i) {
+                const int32_t id0 = v_ids[i];
+                const float s0 = dot_f16_1q_1d(qr, rr_f16_u16 + static_cast<size_t>(id0) * d_stride, D);
+                dst[i] = ScoreId{s0, id0};
+            }
+        };
+
+        auto run_query_topk = [&](int qi, FsVec<int32_t>& v_ids, FsVec<ScoreId>& scored) {
+            const float* qr = q_f32 + static_cast<size_t>(qi) * d_stride;
+            const int32_t* crow = cand_ids + static_cast<size_t>(qi) * static_cast<size_t>(R);
+            int32_t* oi = out_indices + static_cast<size_t>(qi) * static_cast<size_t>(top_k);
+            float* os = out_scores + static_cast<size_t>(qi) * static_cast<size_t>(top_k);
+            v_ids.clear();
+            for (int r = 0; r < R; ++r) {
+                const int32_t d = crow[r];
+                if (d >= 0 && d < N) v_ids.push_back(d);
+            }
+            const int nv = static_cast<int>(v_ids.size());
+            if (nv <= 0) {
+                for (int k = 0; k < top_k; ++k) {
+                    oi[k] = -1;
+                    os[k] = -1e30f;
+                }
+                return;
+            }
+            if (static_cast<int>(scored.size()) < nv) scored.resize(static_cast<size_t>(nv));
+            score_valid_ids(qr, v_ids.data(), nv, scored.data());
+            const int eff_k = fs_min(top_k, nv);
+            topk_finalize_buf(scored.data(), nv, eff_k, top_k, oi, os);
+        };
+
+        auto run_query_scores = [&](int qi, FsVec<int32_t>& v_ids, FsVec<int32_t>& v_pos, FsVec<ScoreId>& scored) {
+            const float* qr = q_f32 + static_cast<size_t>(qi) * d_stride;
+            const int32_t* crow = cand_ids + static_cast<size_t>(qi) * static_cast<size_t>(R);
+            float* os = out_scores + static_cast<size_t>(qi) * static_cast<size_t>(R);
+            v_ids.clear();
+            v_pos.clear();
+            for (int r = 0; r < R; ++r) {
+                const int32_t d = crow[r];
+                if (d >= 0 && d < N) {
+                    v_ids.push_back(d);
+                    v_pos.push_back(r);
+                } else {
+                    os[r] = -1e30f;
+                }
+            }
+            const int nv = static_cast<int>(v_ids.size());
+            if (nv <= 0) return;
+            if (static_cast<int>(scored.size()) < nv) scored.resize(static_cast<size_t>(nv));
+            score_valid_ids(qr, v_ids.data(), nv, scored.data());
+            for (int i = 0; i < nv; ++i) os[v_pos[i]] = scored[i].score;
+        };
+
+        if (Q > 1 && workers > 1 && work >= (64ULL << 10)) {
+            const int n_tasks = fs_min(workers, Q);
+            parallel_for_chunks(n_tasks, [&](int tid) {
+                const int q0 = (tid * Q) / n_tasks;
+                const int q1 = ((tid + 1) * Q) / n_tasks;
+                FsVec<int32_t> v_ids;
+                FsVec<int32_t> v_pos;
+                FsVec<ScoreId> scored;
+                v_ids.reserve(static_cast<size_t>(R));
+                if (score_only) v_pos.reserve(static_cast<size_t>(R));
+                scored.reserve(static_cast<size_t>(R));
+                for (int qi = q0; qi < q1; ++qi) {
+                    if (score_only) run_query_scores(qi, v_ids, v_pos, scored);
+                    else run_query_topk(qi, v_ids, scored);
+                }
+            });
+            return;
+        }
+
+        if (Q == 1 && workers > 1 && R >= 256 && work >= (256ULL << 10)) {
+            FsVec<int32_t> v_ids;
+            FsVec<int32_t> v_pos;
+            v_ids.reserve(static_cast<size_t>(R));
+            if (score_only) v_pos.reserve(static_cast<size_t>(R));
+            for (int r = 0; r < R; ++r) {
+                const int32_t d = cand_ids[r];
+                if (d >= 0 && d < N) {
+                    v_ids.push_back(d);
+                    if (score_only) v_pos.push_back(r);
+                } else if (score_only) {
+                    out_scores[r] = -1e30f;
+                }
+            }
+            const int nv = static_cast<int>(v_ids.size());
+            if (nv <= 0) {
+                if (!score_only) fill_empty_all();
+                return;
+            }
+            FsVec<ScoreId> scored(static_cast<size_t>(nv));
+            const int n_tasks = fs_min(workers, fs_max(1, nv / 64));
+            parallel_for_chunks(n_tasks, [&](int tid) {
+                const int c0 = (tid * nv) / n_tasks;
+                const int c1 = ((tid + 1) * nv) / n_tasks;
+                if (c0 < c1) score_valid_ids(q_f32, v_ids.data() + c0, c1 - c0, scored.data() + c0);
+            });
+            if (score_only) {
+                for (int i = 0; i < nv; ++i) out_scores[v_pos[i]] = scored[i].score;
+            } else {
+                topk_finalize_buf(scored.data(), nv, fs_min(top_k, nv), top_k, out_indices, out_scores);
+            }
+            return;
+        }
+
+        FsVec<int32_t> v_ids;
+        FsVec<int32_t> v_pos;
+        FsVec<ScoreId> scored;
+        v_ids.reserve(static_cast<size_t>(R));
+        if (score_only) v_pos.reserve(static_cast<size_t>(R));
+        scored.reserve(static_cast<size_t>(R));
+        for (int qi = 0; qi < Q; ++qi) {
+            if (score_only) run_query_scores(qi, v_ids, v_pos, scored);
+            else run_query_topk(qi, v_ids, scored);
+        }
+    } catch (...) {
+        fill_empty_all();
     }
 }
 
@@ -18122,6 +18788,7 @@ void P##pq4d_c16_pack_blocks(const uint8_t*, int, int, int, uint8_t*); \
 void P##pq4d_c16_scores(const float*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, float*); \
 void P##pq4d_c16_topk(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, int, int, int, int, int, int, int, int32_t*, float*); \
 void P##pq4d_c16_topk_filtered(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, int, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*); \
+void P##pq4d_c16_ivf_batch_topk(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, const int32_t*, const int32_t*, int, int, int, int, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
 void P##pq4d_c16_maxsim_scores(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, float*); \
 void P##pq4d_c16_maxsim_scores_filtered(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*); \
 void P##pq4d_c16_maxsim_scores_batch_filtered(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*); \
@@ -18133,6 +18800,7 @@ void P##gw1b_4bq_maxsim_scores_filtered(const uint8_t*, const float*, const floa
 void P##gw1b_4bq_maxsim_scores_batch_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*); \
 void P##gw1b_4bq_maxsim_topk_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*); \
 void P##fp16_maxsim_rerank_candidates(const float*, const uint16_t*, const int32_t*, const int32_t*, int, int, int, int, int, int, int, float*); \
+void P##dense_fp16_rerank_candidates(const float*, const uint16_t*, const int32_t*, int, int, int, int, int, int, int32_t*, float*); \
 void P##rabitq_siftmax_maxsim_topk_filtered(const float*, const uint8_t*, const float*, const float*, const float*, const float*, const float*, const float*, const int32_t*, const uint8_t*, const float*, const float*, const float*, const float*, const float*, const float*, const float*, const uint16_t*, const int32_t*, float, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*, int64_t*); \
 void P##gw1b_1bq_score_dense(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, const uint64_t*, int, float*); \
 void P##gw1b_1bq_topk_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
@@ -18335,6 +19003,12 @@ FS_DISP_API void fast_cpu_pq4d_c16_topk_filtered(const float* a, const float* b,
     tbl[active_tier_idx()](a, b, c, d, e, f, g, h, i, j, k, l, m, bs, bw, bi, nb, n, o);
 }
 
+FS_DISP_API void fast_cpu_pq4d_c16_ivf_batch_topk(const float* a, const float* b, const float* c, const uint8_t* d, const uint8_t* e, const uint16_t* f, const int32_t* pl, const int32_t* lbo, int q, int n, int dim, int nl, int np, int tk, int lb, int pe, int mt, const uint64_t* bs, int bw, int32_t* oi, float* os) {
+    using Fn = void(*)(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, const int32_t*, const int32_t*, int, int, int, int, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
+    FS_DISPATCH_TABLE(pq4d_c16_ivf_batch_topk, Fn);
+    tbl[active_tier_idx()](a, b, c, d, e, f, pl, lbo, q, n, dim, nl, np, tk, lb, pe, mt, bs, bw, oi, os);
+}
+
 FS_DISP_API void fast_cpu_pq4d_c16_maxsim_scores(const float* a, const float* b, const float* c, const uint8_t* d, const uint8_t* e, const uint16_t* f, const int32_t* g, int h, int i, int j, int k, int l, int m, float* n) {
     using Fn = void(*)(const float*, const float*, const float*, const uint8_t*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, float*);
     FS_DISPATCH_TABLE(pq4d_c16_maxsim_scores, Fn);
@@ -18399,6 +19073,12 @@ FS_DISP_API void fast_cpu_fp16_maxsim_rerank_candidates(const float* q, const ui
     using Fn = void(*)(const float*, const uint16_t*, const int32_t*, const int32_t*, int, int, int, int, int, int, int, float*);
     FS_DISPATCH_TABLE(fp16_maxsim_rerank_candidates, Fn);
     tbl[active_tier_idx()](q, rr, offs, cids, nq, qt, nd, d, r, agg, mt, out);
+}
+
+FS_DISP_API void fast_cpu_dense_fp16_rerank_candidates(const float* q, const uint16_t* rr, const int32_t* cids, int nq, int n, int d, int r, int tk, int mt, int32_t* oi, float* os) {
+    using Fn = void(*)(const float*, const uint16_t*, const int32_t*, int, int, int, int, int, int, int32_t*, float*);
+    FS_DISPATCH_TABLE(dense_fp16_rerank_candidates, Fn);
+    tbl[active_tier_idx()](q, rr, cids, nq, n, d, r, tk, mt, oi, os);
 }
 
 FS_DISP_API void fast_cpu_rabitq_siftmax_maxsim_topk_filtered(
@@ -20530,6 +21210,15 @@ def _bind_retrieval_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.fast_cpu_pq4d_c16_topk_filtered.restype = None
+    lib.fast_cpu_pq4d_c16_ivf_batch_topk.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_pq4d_c16_ivf_batch_topk.restype = None
     lib.fast_cpu_pq4d_c16_maxsim_scores.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -20602,6 +21291,12 @@ def _bind_retrieval_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.fast_cpu_fp16_maxsim_rerank_candidates.restype = None
+    lib.fast_cpu_dense_fp16_rerank_candidates.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_dense_fp16_rerank_candidates.restype = None
     lib.fast_cpu_rabitq_siftmax_maxsim_topk_filtered.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -21823,6 +22518,117 @@ def pq4d_c16_topk_dense_fastscan(
 
 
 pq4d_c16_search_topk_fastscan = pq4d_c16_topk_dense_fastscan
+
+
+def pq4d_c16_ivf_batch_topk_fastscan(
+    q_c_rot: "np.ndarray",
+    q_const: "np.ndarray",
+    codebook_f32: "np.ndarray",
+    packed_blocks: "np.ndarray",
+    probed_lists: "np.ndarray",
+    list_block_offsets: "np.ndarray",
+    scale_bias_f16: "np.ndarray | None" = None,
+    *,
+    num_vectors: int | None = None,
+    k: int = 10,
+    raw_codes: "np.ndarray | None" = None,
+    lut_bits: int = 6,
+    polish_extra: int = 48,
+    allow_bitset: "np.ndarray | None" = None,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple["np.ndarray", "np.ndarray"] | None:
+    """Outer-Q parallel C++ IVF-PQ4D FastScan Top-K across per-query probed lists (`fs-ey7s`).
+
+    Returns `(slot_indices [Q, k], slot_scores [Q, k])` or `None` if C++ backend is unavailable
+    (e.g. `cpu_backend='numpy'`), allowing callers to fall back cleanly.
+    """
+    import numpy as np
+
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    if lut_bits not in (6, 7, 8):
+        raise ValueError(f"lut_bits must be 6, 7, or 8, got {lut_bits!r}")
+    if polish_extra < 0:
+        raise ValueError(f"polish_extra must be non-negative, got {polish_extra}")
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is None:
+        return None
+
+    qr = np.ascontiguousarray(q_c_rot, dtype=np.float32)
+    was_1d = qr.ndim == 1
+    if was_1d:
+        qr = qr[None, :]
+    qc = np.ascontiguousarray(np.atleast_1d(q_const), dtype=np.float32)
+    cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
+    pb = np.ascontiguousarray(packed_blocks, dtype=np.uint8)
+    pl = np.ascontiguousarray(probed_lists, dtype=np.int32)
+    if pl.ndim == 1:
+        pl = pl[None, :]
+    lbo = np.ascontiguousarray(list_block_offsets, dtype=np.int32)
+    q_n, dim = int(qr.shape[0]), int(qr.shape[1])
+    if dim <= 0 or (dim % 8) != 0:
+        raise ValueError(f"pq4d_c16 requires dim > 0 and divisible by 8, got {dim}")
+    if pb.ndim != 3 or int(pb.shape[1]) != dim // 8 or int(pb.shape[2]) != 32:
+        raise ValueError(f"packed_blocks must have shape [n_blocks, {dim // 8}, 32], got {pb.shape}")
+    if pl.ndim != 2 or int(pl.shape[0]) != q_n:
+        raise ValueError(f"probed_lists must have shape ({q_n}, nprobe), got {pl.shape}")
+    if lbo.ndim != 1 or lbo.size < 1:
+        raise ValueError(f"list_block_offsets must be 1D with length >= 1, got {lbo.shape}")
+    nlist = int(lbo.size) - 1
+    nprobe = int(pl.shape[1])
+
+    raw_u8 = _as_pq4d_codes_u8(raw_codes) if raw_codes is not None else None
+    if scale_bias_f16 is not None:
+        sb = np.ascontiguousarray(scale_bias_f16, dtype=np.float16)
+        n_vecs = int(sb.shape[0]) if num_vectors is None else int(num_vectors)
+        if sb.ndim != 2 or sb.shape != (n_vecs, 2):
+            raise ValueError(f"scale_bias_f16 must have shape ({n_vecs}, 2), got {sb.shape}")
+        sb_u16 = sb.view(np.uint16)
+        sb_ptr = int(sb_u16.ctypes.data) if n_vecs > 0 else 0
+    else:
+        inferred = int(raw_u8.shape[0]) if raw_u8 is not None else int(pb.shape[0]) * 32
+        n_vecs = inferred if num_vectors is None else int(num_vectors)
+        sb = None
+        sb_u16 = None
+        sb_ptr = 0
+
+    bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_vecs)
+    _keepalive = (bs_arr, sb_u16, raw_u8)
+    del _keepalive
+
+    if q_n == 0 or n_vecs == 0 or nlist == 0 or nprobe == 0 or (allow_bitset is not None and bs_words == 0):
+        ei = np.full((q_n, k), -1, dtype=np.int32)
+        es = np.full((q_n, k), -1e30, dtype=np.float32)
+        return (ei[0], es[0]) if was_1d else (ei, es)
+
+    out_i = np.empty((q_n, k), dtype=np.int32)
+    out_s = np.empty((q_n, k), dtype=np.float32)
+    lib.fast_cpu_pq4d_c16_ivf_batch_topk(
+        qr.ctypes.data,
+        qc.ctypes.data,
+        cb.ctypes.data,
+        pb.ctypes.data,
+        int(raw_u8.ctypes.data) if raw_u8 is not None else 0,
+        sb_ptr,
+        pl.ctypes.data,
+        lbo.ctypes.data,
+        int(q_n),
+        int(n_vecs),
+        int(dim),
+        int(nlist),
+        int(nprobe),
+        int(k),
+        int(lut_bits),
+        int(polish_extra),
+        int(max_threads),
+        bs_ptr,
+        int(bs_words),
+        out_i.ctypes.data,
+        out_s.ctypes.data,
+    )
+    return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 
 def pq4d_c16_score_maxsim_fastscan(
@@ -23192,6 +23998,143 @@ def fp16_maxsim_rerank_candidates_fast(
             else:
                 out[qi, ci] = np.float32(np.sum(per_q, dtype=np.float32))
     return out[0] if was_single else out
+
+
+def rerank_dense_fp16_candidates_fast(
+    q_f32: "np.ndarray",
+    rerank_fp16: "np.ndarray",
+    cand_ids: "np.ndarray",
+    *,
+    k: int | None = None,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "tuple[np.ndarray, np.ndarray] | np.ndarray":
+    """Multi-ISA C++17 SIMD dense FP16 candidate gather + dot + deterministic top-K reranker (`fs-ey7s`).
+
+    When `k` is given (`k > 0`), returns `(top_ids [Q, k] int32, top_scores [Q, k] float32)`
+    (or 1D `[k]` when `q_f32` is 1D), sorted by `(-score, doc_id)` matching `np.lexsort` with
+    sentinels (`< 0` or `>= N`) excluded and unused tail slots padded with `(-1, -1e30)`.
+    When `k is None`, returns unsorted candidate scores `[Q, R]` (or `[R]` when 1D) with `-1e30`
+    at sentinel positions.
+    """
+    import numpy as np
+
+    if k is not None and int(k) <= 0:
+        raise ValueError(f"k must be positive when specified, got {k}")
+
+    q_arr = np.ascontiguousarray(q_f32, dtype=np.float32)
+    was_1d = q_arr.ndim == 1
+    if was_1d:
+        q_arr = q_arr[None, :]
+    elif q_arr.ndim != 2:
+        raise ValueError(f"q_f32 must be 1D [D] or 2D [Q, D], got {q_arr.shape}")
+
+    c_arr = np.ascontiguousarray(cand_ids, dtype=np.int32)
+    if c_arr.ndim == 1:
+        if int(q_arr.shape[0]) == 1:
+            c_arr = c_arr[None, :]
+        else:
+            c_arr = np.ascontiguousarray(
+                np.broadcast_to(c_arr[None, :], (int(q_arr.shape[0]), int(c_arr.shape[0]))).copy(),
+                dtype=np.int32,
+            )
+    elif c_arr.ndim != 2 or int(c_arr.shape[0]) != int(q_arr.shape[0]):
+        raise ValueError(
+            f"cand_ids must have shape [Q={int(q_arr.shape[0])}, R] or [R], got {c_arr.shape}"
+        )
+
+    rr_raw = np.asarray(rerank_fp16)
+    if rr_raw.ndim != 2:
+        raise ValueError(f"rerank_fp16 must be 2D [N, D], got {rr_raw.shape}")
+    rr_f16 = (
+        rr_raw
+        if (rr_raw.dtype == np.float16 and rr_raw.flags.c_contiguous)
+        else np.ascontiguousarray(rr_raw, dtype=np.float16)
+    )
+    q_n, dim = int(q_arr.shape[0]), int(q_arr.shape[1])
+    n_docs = int(rr_f16.shape[0])
+    if int(rr_f16.shape[1]) != dim:
+        raise ValueError(f"rerank_fp16 dim {int(rr_f16.shape[1])} != query dim {dim}")
+    n_cand = int(c_arr.shape[1])
+
+    if k is None:
+        if q_n == 0 or n_cand == 0:
+            empty_s = np.empty((q_n, n_cand), dtype=np.float32)
+            return empty_s[0] if was_1d else empty_s
+        if n_docs == 0:
+            full_s = np.full((q_n, n_cand), np.float32(-1e30), dtype=np.float32)
+            return full_s[0] if was_1d else full_s
+    else:
+        eff_top_k = int(k)
+        if q_n == 0 or n_cand == 0 or n_docs == 0:
+            ei = np.full((q_n, eff_top_k), -1, dtype=np.int32)
+            es = np.full((q_n, eff_top_k), np.float32(-1e30), dtype=np.float32)
+            return (ei[0], es[0]) if was_1d else (ei, es)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        rr_u16 = rr_f16.view(np.uint16)
+        if k is None:
+            out_s = np.empty((q_n, n_cand), dtype=np.float32)
+            lib.fast_cpu_dense_fp16_rerank_candidates(
+                q_arr.ctypes.data,
+                rr_u16.ctypes.data,
+                c_arr.ctypes.data,
+                int(q_n),
+                int(n_docs),
+                int(dim),
+                int(n_cand),
+                0,
+                int(max_threads),
+                0,
+                out_s.ctypes.data,
+            )
+            return out_s[0] if was_1d else out_s
+        eff_top_k = int(k)
+        out_i = np.empty((q_n, eff_top_k), dtype=np.int32)
+        out_s = np.empty((q_n, eff_top_k), dtype=np.float32)
+        lib.fast_cpu_dense_fp16_rerank_candidates(
+            q_arr.ctypes.data,
+            rr_u16.ctypes.data,
+            c_arr.ctypes.data,
+            int(q_n),
+            int(n_docs),
+            int(dim),
+            int(n_cand),
+            int(eff_top_k),
+            int(max_threads),
+            out_i.ctypes.data,
+            out_s.ctypes.data,
+        )
+        return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
+
+    # Portable NumPy reference fallback
+    if k is None:
+        out_s = np.full((q_n, n_cand), np.float32(-1e30), dtype=np.float32)
+        for qi in range(q_n):
+            row_c = c_arr[qi]
+            valid_m = (row_c >= 0) & (row_c < n_docs)
+            if bool(np.any(valid_m)):
+                vc = row_c[valid_m]
+                out_s[qi, valid_m] = (rr_f16[vc].astype(np.float32) @ q_arr[qi]).astype(np.float32, copy=False)
+        return out_s[0] if was_1d else out_s
+
+    eff_top_k = int(k)
+    out_i = np.full((q_n, eff_top_k), -1, dtype=np.int32)
+    out_s = np.full((q_n, eff_top_k), np.float32(-1e30), dtype=np.float32)
+    for qi in range(q_n):
+        row_c = c_arr[qi]
+        valid_c = row_c[(row_c >= 0) & (row_c < n_docs)]
+        nv = int(valid_c.size)
+        if nv == 0:
+            continue
+        sc_c = (rr_f16[valid_c].astype(np.float32) @ q_arr[qi]).astype(np.float32, copy=False)
+        take = min(eff_top_k, nv)
+        order = np.lexsort((valid_c, -sc_c))[:take]
+        out_i[qi, :take] = valid_c[order]
+        out_s[qi, :take] = sc_c[order]
+    return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 
 def rabitq_siftmax_maxsim_topk_fast(
@@ -25141,12 +26084,14 @@ __all__ = [
     "ple_cache_insert_cpu",
     "ple_cache_probe_cpu",
     "ple_q4_g32_to_bf16_cpu",
+    "pq4d_c16_ivf_batch_topk_fastscan",
     "pq4d_c16_maxsim_search_topk_fastscan",
     "pq4d_c16_score_dense_fastscan",
     "pq4d_c16_score_maxsim_fastscan",
     "pq4d_c16_search_topk_fastscan",
     "pq4d_c16_topk_dense_fastscan",
     "rabitq_siftmax_maxsim_topk_fast",
+    "rerank_dense_fp16_candidates_fast",
     "resolve_cpu_backend",
     "rht_transform_cpu",
     "search_binary_int8_topk",

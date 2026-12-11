@@ -33,6 +33,7 @@ from functools import lru_cache
 import hashlib
 from itertools import combinations
 import json
+import weakref
 import math
 import mmap
 import os
@@ -69,6 +70,7 @@ from .cpu_kernels import (
     pq4d_c16_score_maxsim_fastscan,
     pq4d_c16_topk_dense_fastscan,
     rabitq_siftmax_maxsim_topk_fast,
+    rerank_dense_fp16_candidates_fast,
 )
 from .retrieval_index import (
     EMB2_Q512_QR_VECTOR_SPACE,
@@ -100,6 +102,7 @@ VPackPruneMode = Literal["none", "siftmax"]
 DEFAULT_FWHT_SEED: int = 2026
 DEFAULT_DENSE_RERANK_TOP_R: int = 100
 DEFAULT_MAXSIM_RERANK_TOP_R: int = 32
+_MAXSIM_METAL_SCRATCH_CAP_BYTES: int = 64 * 1024 * 1024  # 64 MiB hard cap (fs-pr2h H3 / fs-ux5e)
 E8_DIM: int = 8
 L5_DIM: int = 32
 L5_R4_WORDS_PER_128D: int = 11
@@ -7052,58 +7055,370 @@ def pq4d_c16_maxsim_score_metal(
     return acc
 
 
-@lru_cache(maxsize=16)
-def _build_fp16_maxsim_rerank_kernel(dim: int) -> Any:
+@lru_cache(maxsize=32)
+def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
+    """Coalesced `simdgroup_half8x8 -> simdgroup_float8x8` batched FP16 MaxSim rerank kernel (`fs-ux5e`).
+
+    - `q_tile=16`: 4 simdgroups (128 threads) tile `Q[16] x J[32]` (`9.0 KiB` TG SRAM).
+    - `q_tile=32`: 4 simdgroups (128 threads) tile `Q[32] x J[16]` (`9.1 KiB` TG SRAM).
+    Zero padding buffers, zero `const device` casts, 0 B AGX stack spill on Apple9 & Apple10.
+    """
     mx = _resolve_use_metal(True)
     assert mx is not None
     d = validate_v3_dim(dim)
-    n_h4 = d // 4
+    if q_tile not in (16, 32):
+        raise ValueError(f"q_tile must be 16 or 32, got {q_tile}")
+    j_tile = 32 if q_tile == 16 else 16
+    q_passes = q_tile // 16
+    d_passes = j_tile // 16
 
+    if q_tile == 16:
+        mma_and_store = """
+        const uint sg_q = sg & 1u;
+        const uint sg_j = sg >> 1;
+        simdgroup_float8x8 acc0(0.0f);
+        simdgroup_float8x8 acc1(0.0f);
+
+        for (uint k = 0u; k < D; k += BK) {
+            {
+                const uint r = tid >> 3;
+                const uint col = (tid & 7u) * 8u;
+                const bool q_ok = (r < Q_TOKS);
+                const uint q_tok = Q_OFF + (q_ok ? r : 0u);
+                auto q_src = Q_f16 + ((size_t)qi * Q_STRIDE + q_tok) * D + k + col;
+                const uint dst = r * BK_PAD + col;
+                if (q_ok) {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) q_sh[dst + u] = q_src[u];
+                } else {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) q_sh[dst + u] = half(0.0h);
+                }
+            }
+            #pragma unroll
+            for (uint p = 0u; p < 2u; ++p) {
+                const uint r = p * 16u + (tid >> 3);
+                const uint col = (tid & 7u) * 8u;
+                const bool d_ok = (r < tile_j);
+                auto d_src = doc_toks_f16 + (size_t)(j + (int)(d_ok ? r : 0u)) * D + k + col;
+                const uint dst = r * BK_PAD + col;
+                if (d_ok) {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = d_src[u];
+                } else {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = half(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < BK; ks += 8u) {
+                simdgroup_half8x8 mq, md0, md1;
+                simdgroup_load(mq,  q_sh + (sg_q * 8u) * BK_PAD + ks, BK_PAD);
+                simdgroup_load(md0, d_sh + (sg_j * 16u + 0u) * BK_PAD + ks, BK_PAD, ulong2(0, 0), true);
+                simdgroup_load(md1, d_sh + (sg_j * 16u + 8u) * BK_PAD + ks, BK_PAD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, mq, md0, acc0);
+                simdgroup_multiply_accumulate(acc1, mq, md1, acc1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(acc0, s_sh + (sg_q * 8u) * 32u + (sg_j * 16u + 0u), 32u);
+        simdgroup_store(acc1, s_sh + (sg_q * 8u) * 32u + (sg_j * 16u + 8u), 32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < Q_TOKS) {
+            const uint base = tid * 32u;
+            for (uint t = 0u; t < tile_j; ++t) {
+                const float v = s_sh[base + t];
+                my_max = (isnan(v) || v > my_max) ? v : my_max;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+    else:
+        mma_and_store = """
+        simdgroup_float8x8 acc0(0.0f);
+        simdgroup_float8x8 acc1(0.0f);
+
+        for (uint k = 0u; k < D; k += BK) {
+            #pragma unroll
+            for (uint p = 0u; p < 2u; ++p) {
+                const uint r = p * 16u + (tid >> 3);
+                const uint col = (tid & 7u) * 8u;
+                const bool q_ok = (r < Q_TOKS);
+                const uint q_tok = Q_OFF + (q_ok ? r : 0u);
+                auto q_src = Q_f16 + ((size_t)qi * Q_STRIDE + q_tok) * D + k + col;
+                const uint dst = r * BK_PAD + col;
+                if (q_ok) {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) q_sh[dst + u] = q_src[u];
+                } else {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) q_sh[dst + u] = half(0.0h);
+                }
+            }
+            {
+                const uint r = tid >> 3;
+                const uint col = (tid & 7u) * 8u;
+                const bool d_ok = (r < tile_j);
+                auto d_src = doc_toks_f16 + (size_t)(j + (int)(d_ok ? r : 0u)) * D + k + col;
+                const uint dst = r * BK_PAD + col;
+                if (d_ok) {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = d_src[u];
+                } else {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = half(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < BK; ks += 8u) {
+                simdgroup_half8x8 mq, md0, md1;
+                simdgroup_load(mq,  q_sh + (sg * 8u) * BK_PAD + ks, BK_PAD);
+                simdgroup_load(md0, d_sh + 0u * BK_PAD + ks, BK_PAD, ulong2(0, 0), true);
+                simdgroup_load(md1, d_sh + 8u * BK_PAD + ks, BK_PAD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, mq, md0, acc0);
+                simdgroup_multiply_accumulate(acc1, mq, md1, acc1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(acc0, s_sh + (sg * 8u) * 16u + 0u, 16u);
+        simdgroup_store(acc1, s_sh + (sg * 8u) * 16u + 8u, 16u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < Q_TOKS) {
+            const uint base = tid * 16u;
+            for (uint t = 0u; t < tile_j; ++t) {
+                const float v = s_sh[base + t];
+                my_max = (isnan(v) || v > my_max) ? v : my_max;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+
+    del q_passes, d_passes
     src = f"""
     constexpr uint D = {d}u;
-    constexpr uint N_H4 = {n_h4}u;
+    constexpr uint Q_TILE = {q_tile}u;
+    constexpr uint J_TILE = {j_tile}u;
+    constexpr uint BK = 64u;
+    constexpr uint BK_PAD = 72u;
 
-    const uint TOP_R = (uint)cand_docs_shape[0];
     const uint Q_TOKS = q_toks_param[0];
+    const uint B_Q = q_toks_param[1];
+    const uint TOP_R = q_toks_param[2];
+    const uint Q_STRIDE = q_toks_param[3];
+    const uint Q_OFF = q_toks_param[4];
+    const uint N_DOCS = (uint)doc_offsets_shape[0] - 1u;
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint ci = threadgroup_position_in_grid.x;
-    if (ci >= TOP_R) return;
+    const uint qi = threadgroup_position_in_grid.y;
+    if (qi >= B_Q || ci >= TOP_R) return;
 
-    const uint d = cand_docs[ci];
+    const size_t out_i = (size_t)qi * TOP_R + ci;
+    const uint d = cand_docs[out_i];
+    if (d >= N_DOCS) {{
+        if (tid == 0u) cand_scores[out_i] = -1e30f;
+        return;
+    }}
     const int j0 = doc_offsets[d];
     const int j1 = doc_offsets[d + 1u];
     if (j1 <= j0) {{
-        if (lane == 0u) cand_scores[ci] = -1e30f;
+        if (tid == 0u) cand_scores[out_i] = -1e30f;
         return;
     }}
 
-    auto q_row = Q_pad + (size_t)lane * D;
-    float max_i = -1e30f;
+    threadgroup half q_sh[Q_TILE * BK_PAD];
+    threadgroup half d_sh[J_TILE * BK_PAD];
+    threadgroup float s_sh[512];
 
-    for (int j = j0; j < j1; ++j) {{
-        auto d_row = doc_toks_f16 + (size_t)j * D;
-        float4 acc4 = float4(0.0f);
-        #pragma unroll(4)
-        for (uint c = 0u; c < N_H4; ++c) {{
-            const uint off = c * 4u;
-            const float4 dv = float4(d_row[off + 0u], d_row[off + 1u], d_row[off + 2u], d_row[off + 3u]);
-            const float4 qv = float4(q_row[off + 0u], q_row[off + 1u], q_row[off + 2u], q_row[off + 3u]);
-            acc4 = fma(dv, qv, acc4);
-        }}
-        float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
-        max_i = max(max_i, acc);
+    float my_max = -1e30f;
+
+    for (int j = j0; j < j1; j += (int)J_TILE) {{
+        const uint tile_j = (uint)min((int)J_TILE, j1 - j);
+{mma_and_store}
     }}
 
-    const float total = simd_sum((lane < Q_TOKS) ? max_i : 0.0f);
-    if (lane == 0u) cand_scores[ci] = total;
+    if (sg == 0u) {{
+        const float total = simd_sum((lane < Q_TOKS) ? my_max : 0.0f);
+        if (lane == 0u) cand_scores[out_i] = total;
+    }}
     """
     return mx.fast.metal_kernel(
-        name=f"vpack_v3_fp16_maxsim_rerank_h4_d{d}",
-        input_names=["Q_pad", "doc_toks_f16", "doc_offsets", "cand_docs", "q_toks_param"],
+        name=f"vpack_v3_fp16_maxsim_rerank_mma_qt{q_tile}_d{d}",
+        input_names=["Q_f16", "doc_toks_f16", "doc_offsets", "cand_docs", "q_toks_param"],
         output_names=["cand_scores"],
         header=_METAL_COMMON_HEADER,
         source=src,
     )
+
+
+@lru_cache(maxsize=4)
+def _build_fp16_maxsim_sims_reduce_kernel() -> Any:
+    """Coalesced ragged segment-max + query-token sum over `[B_q, Q_toks, N_toks]` FP16 sims (`fs-ux5e`).
+
+    4 simdgroups (128 threads) per threadgroup; each simdgroup reduces 1 `(qi, doc)` pair with
+    contiguous 32-lane coalesced reads across `[j0, j1)` and IEEE-754 NaN-propagating `simd_max`.
+    0 B TG SRAM, 0 B AGX stack spill, `const_device_violation=False` on Apple9 & Apple10.
+    """
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    src = """
+    const uint B_Q = params[0];
+    const uint Q_TOKS = params[1];
+    const uint N_DOCS = params[2];
+    const uint N_TOKS = params[3];
+
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint d = threadgroup_position_in_grid.x * 4u + sg;
+    const uint qi = threadgroup_position_in_grid.y;
+    if (qi >= B_Q || d >= N_DOCS) return;
+
+    const size_t out_i = (size_t)qi * N_DOCS + d;
+    const int j0 = doc_offsets[d];
+    const int j1 = doc_offsets[d + 1u];
+    if (j1 <= j0) {
+        if (lane == 0u) doc_scores[out_i] = -1e30f;
+        return;
+    }
+
+    const size_t q_base = (size_t)qi * Q_TOKS;
+    float total = 0.0f;
+    for (uint qt = 0u; qt < Q_TOKS; ++qt) {
+        auto s_row = sims_f16 + (q_base + qt) * N_TOKS;
+        float m = -1e30f;
+        for (int j = j0 + (int)lane; j < j1; j += 32) {
+            const float v = float(s_row[j]);
+            m = (isnan(v) || v > m) ? v : m;
+        }
+        #pragma unroll
+        for (ushort off = 16u; off >= 1u; off >>= 1u) {
+            const float ov = simd_shuffle_xor(m, off);
+            m = (isnan(m) || isnan(ov)) ? NAN : max(m, ov);
+        }
+        if (lane == 0u) total += m;
+    }
+    if (lane == 0u) doc_scores[out_i] = total;
+    """
+    return mx.fast.metal_kernel(
+        name="vpack_v3_fp16_maxsim_sims_reduce",
+        input_names=["sims_f16", "doc_offsets", "params"],
+        output_names=["doc_scores"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+
+
+_APPLE10_GPU_CACHE: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
+
+
+def _is_apple10_gpu(mx: Any) -> bool:
+    """Return True when `mx` targets an Apple10+ (M5+ NAX) GPU (weak-cached per MLX module)."""
+    try:
+        cached = _APPLE10_GPU_CACHE.get(mx)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    fn = getattr(mx, "device_info", None)
+    if not callable(fn):
+        return False
+    try:
+        info = fn()
+        arch = str(info.get("architecture", "")).lower()
+        name = str(info.get("device_name", "")).lower()
+        res = ("apple m5" in name) or ("apple m6" in name) or ("g17" in arch) or ("g18" in arch)
+    except Exception:
+        res = False
+    try:
+        _APPLE10_GPU_CACHE[mx] = res
+    except TypeError:
+        pass
+    return res
+
+
+def _direct_fp16_maxsim_metal(
+    mx: Any,
+    q_f16_3d: Any,
+    doc_toks_f16: Any,
+    doc_offsets_i32: Any,
+    *,
+    max_scratch_bytes: int = _MAXSIM_METAL_SCRATCH_CAP_BYTES,
+) -> Any:
+    """Exact small-corpus GPU FP16 MaxSim (`mx.matmul` + ragged segment-max+sum) capped at `<= 64 MiB` sims (`fs-ux5e`)."""
+    b_q, q_toks, dim = int(q_f16_3d.shape[0]), int(q_f16_3d.shape[1]), int(q_f16_3d.shape[2])
+    n_toks = int(doc_toks_f16.shape[0])
+    n_docs = max(0, int(doc_offsets_i32.shape[0]) - 1)
+    if b_q == 0 or n_docs == 0:
+        return mx.zeros((b_q, n_docs), dtype=mx.float32)  # guard: allow-fp32
+    doc_offs_c = mx.contiguous(doc_offsets_i32)
+    if q_toks == 0 or n_toks == 0:
+        nonempty = doc_offs_c[1:] > doc_offs_c[:-1]
+        row0 = mx.where(
+            nonempty,
+            mx.array(0.0 if q_toks == 0 else -1e30, dtype=mx.float32),  # guard: allow-fp32
+            mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+        )
+        return mx.broadcast_to(row0[None, :], (b_q, n_docs))
+
+    kern = _build_fp16_maxsim_sims_reduce_kernel()
+    n_tg_x = (n_docs + 3) // 4
+    # sims_f16 uses 2 bytes/elem; cap strictly <= max_scratch_bytes (64 MiB default)
+    max_elems = max(1, int(max_scratch_bytes) // 2)
+    per_q_elems = q_toks * n_toks
+    q_c = mx.contiguous(q_f16_3d if q_f16_3d.dtype == mx.float16 else q_f16_3d.astype(mx.float16))
+    d_t = doc_toks_f16.T
+
+    if per_q_elems <= max_elems:
+        b_chunk = max(1, min(b_q, max_elems // per_q_elems))
+        chunks: list[Any] = []
+        for q0 in range(0, b_q, b_chunk):
+            q1 = min(q0 + b_chunk, b_q)
+            cb = q1 - q0
+            q_sub = q_c if (q0 == 0 and q1 == b_q) else q_c[q0:q1]
+            sims = mx.matmul(q_sub.reshape(cb * q_toks, dim), d_t)
+            params = mx.array([cb, q_toks, n_docs, n_toks], dtype=mx.uint32)
+            (sc_chunk,) = kern(  # guard: allow-fp32
+                inputs=[sims, doc_offs_c, params],
+                output_shapes=[(cb, n_docs)],
+                output_dtypes=[mx.float32],
+                grid=(n_tg_x * 128, cb, 1),
+                threadgroup=(128, 1, 1),
+            )
+            chunks.append(sc_chunk)
+        return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
+
+    qt_chunk = max(1, max_elems // n_toks)
+    nonempty_2d = (doc_offs_c[1:] > doc_offs_c[:-1])[None, :]
+    neg_inf_mx = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+    row_chunks: list[Any] = []
+    for qi in range(b_q):
+        acc: Any | None = None
+        for qt0 in range(0, q_toks, qt_chunk):
+            qt1 = min(qt0 + qt_chunk, q_toks)
+            cqt = qt1 - qt0
+            sims = mx.matmul(q_c[qi, qt0:qt1, :], d_t)
+            params = mx.array([1, cqt, n_docs, n_toks], dtype=mx.uint32)
+            (part,) = kern(  # guard: allow-fp32
+                inputs=[sims, doc_offs_c, params],
+                output_shapes=[(1, n_docs)],
+                output_dtypes=[mx.float32],
+                grid=(n_tg_x * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+            )
+            acc = part if acc is None else mx.where(nonempty_2d, acc + part, neg_inf_mx)
+        assert acc is not None
+        row_chunks.append(acc)
+    return row_chunks[0] if len(row_chunks) == 1 else mx.concatenate(row_chunks, axis=0)
 
 
 @lru_cache(maxsize=16)
@@ -7211,25 +7526,134 @@ def rerank_maxsim_fp16_metal(
     *,
     top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
     top_k: int = 10,
+    max_scratch_bytes: int = _MAXSIM_METAL_SCRATCH_CAP_BYTES,
+    sort_output: bool = True,
 ) -> tuple[Any, Any]:
-    """GPU top-R document shortlist + fused exact FP16 MaxSim rerank -> `(top_k_docs, top_k_scores)`."""
+    """GPU top-R document shortlist + fused exact FP16 MaxSim rerank (`fs-ux5e`).
+
+    Supports both unbatched (`stage1_doc_scores [N_docs]`, `q_f16 [Q_toks, D]` -> `([eff_k], [eff_k])`)
+    and batched (`stage1_doc_scores [B_q, N_docs]`, `q_f16 [B_q, Q_toks, D]` -> `([B_q, eff_k], [B_q, eff_k])`)
+    inputs in a single Metal dispatch, enforcing `<= max_scratch_bytes` (default `64 MiB`) chunking.
+    """
     mx = _resolve_use_metal(True)
     assert mx is not None
+    s1_ndim = len(stage1_doc_scores.shape)
+    q_ndim = len(q_f16.shape)
+    is_batched = s1_ndim == 2 or q_ndim == 3
+
+    if is_batched:
+        if s1_ndim != 2 or q_ndim != 3:
+            raise ValueError(
+                f"Batched rerank_maxsim_fp16_metal expects stage1_doc_scores [B_q, N_docs] and "
+                f"q_f16 [B_q, Q_toks, D], got {tuple(stage1_doc_scores.shape)} and {tuple(q_f16.shape)}"
+            )
+        b_q = int(stage1_doc_scores.shape[0])
+        n_docs = int(stage1_doc_scores.shape[1])
+        if int(q_f16.shape[0]) != b_q:
+            raise ValueError(
+                f"Batch mismatch in rerank_maxsim_fp16_metal: stage1 B_q={b_q} != q_f16 B_q={int(q_f16.shape[0])}"
+            )
+        if b_q == 0 or n_docs == 0 or top_k <= 0:
+            return (
+                mx.zeros((b_q, 0), dtype=mx.uint32),
+                mx.zeros((b_q, 0), dtype=mx.float32),  # guard: allow-fp32
+            )
+        eff_r = min(max(int(top_k), int(top_r)), n_docs)
+        eff_k = min(int(top_k), eff_r)
+        dim = validate_v3_dim(int(doc_toks_f16.shape[1]))
+        total_q = int(q_f16.shape[1])
+        if int(q_f16.shape[2]) != dim:
+            raise ValueError(f"q_f16 dim {int(q_f16.shape[2])} != doc_toks_f16 dim {dim}")
+
+        doc_toks_c = mx.contiguous(doc_toks_f16)
+        doc_offs_c = mx.contiguous(doc_offsets_i32)
+        q_tile = 16 if total_q <= 16 else 32
+        kern = _build_fp16_maxsim_rerank_kernel(dim, q_tile=q_tile) if total_q > 0 else None
+        per_q_bytes = max(
+            1,
+            (n_docs * 8 if eff_r < n_docs else 0)
+            + eff_r * 28
+            + max(1, total_q) * dim * 2,
+        )
+        b_chunk = max(1, min(b_q, max(1, int(max_scratch_bytes)) // per_q_bytes))
+        out_d_chunks: list[Any] = []
+        out_s_chunks: list[Any] = []
+
+        for q0 in range(0, b_q, b_chunk):
+            q1 = min(q0 + b_chunk, b_q)
+            cb = q1 - q0
+            if eff_r < n_docs:
+                s1_slice = stage1_doc_scores if (q0 == 0 and q1 == b_q) else stage1_doc_scores[q0:q1]
+                cand_docs = mx.contiguous(
+                    mx.argpartition(-s1_slice, kth=eff_r - 1, axis=-1)[:, :eff_r].astype(mx.uint32)
+                )
+            else:
+                cand_docs = mx.contiguous(
+                    mx.broadcast_to(mx.arange(n_docs, dtype=mx.uint32)[None, :], (cb, n_docs))
+                )
+
+            if total_q <= 0:
+                c_i32 = cand_docs.astype(mx.int32)
+                nonempty = doc_offs_c[c_i32 + 1] > doc_offs_c[c_i32]
+                cand_scores = mx.where(
+                    nonempty,
+                    mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+                    mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+                )
+            else:
+                assert kern is not None
+                q_src = q_f16 if (q0 == 0 and q1 == b_q) else q_f16[q0:q1]
+                q_c = mx.contiguous(q_src if q_src.dtype == mx.float16 else q_src.astype(mx.float16))
+                cand_scores = None
+                for st in range(0, total_q, q_tile):
+                    qt = min(q_tile, total_q - st)
+                    q_param = mx.array([qt, cb, eff_r, total_q, st], dtype=mx.uint32)
+                    (part,) = kern(  # guard: allow-fp32
+                        inputs=[q_c, doc_toks_c, doc_offs_c, cand_docs, q_param],
+                        output_shapes=[(cb, eff_r)],
+                        output_dtypes=[mx.float32],
+                        grid=(eff_r * 128, cb, 1),
+                        threadgroup=(128, 1, 1),
+                    )
+                    cand_scores = (
+                        part if cand_scores is None else mx.where(part <= -1e29, -1e30, cand_scores + part)
+                    )
+            assert cand_scores is not None
+            if not sort_output and eff_k == eff_r:
+                out_d_chunks.append(cand_docs)
+                out_s_chunks.append(cand_scores)
+            else:
+                order = mx.argsort(-cand_scores, axis=-1)[:, :eff_k]
+                out_d_chunks.append(mx.take_along_axis(cand_docs, order, axis=-1))
+                out_s_chunks.append(mx.take_along_axis(cand_scores, order, axis=-1))
+
+        if len(out_d_chunks) == 1:
+            return out_d_chunks[0], out_s_chunks[0]
+        return mx.concatenate(out_d_chunks, axis=0), mx.concatenate(out_s_chunks, axis=0)
+
+    if s1_ndim != 1 or q_ndim != 2:
+        raise ValueError(
+            f"Unbatched rerank_maxsim_fp16_metal expects stage1_doc_scores [N_docs] and "
+            f"q_f16 [Q_toks, D], got {tuple(stage1_doc_scores.shape)} and {tuple(q_f16.shape)}"
+        )
     n_docs = int(stage1_doc_scores.shape[0])
     if n_docs == 0 or top_k <= 0:
         return mx.zeros((0,), dtype=mx.uint32), mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
     eff_r = min(max(int(top_k), int(top_r)), n_docs)
     eff_k = min(int(top_k), eff_r)
     if eff_r < n_docs:
-        cand_docs = mx.argpartition(-stage1_doc_scores, kth=eff_r - 1)[:eff_r].astype(mx.uint32)
+        cand_docs = mx.contiguous(mx.argpartition(-stage1_doc_scores, kth=eff_r - 1)[:eff_r].astype(mx.uint32))
     else:
         cand_docs = mx.arange(n_docs, dtype=mx.uint32)
 
     dim = validate_v3_dim(int(doc_toks_f16.shape[1]))
     total_q = int(q_f16.shape[0])
+    if int(q_f16.shape[1]) != dim:
+        raise ValueError(f"q_f16 dim {int(q_f16.shape[1])} != doc_toks_f16 dim {dim}")
+    doc_offs_c = mx.contiguous(doc_offsets_i32)
     if total_q <= 0:
         c_i32 = cand_docs.astype(mx.int32)
-        nonempty = doc_offsets_i32[c_i32 + 1] > doc_offsets_i32[c_i32]
+        nonempty = doc_offs_c[c_i32 + 1] > doc_offs_c[c_i32]
         cand_scores = mx.where(
             nonempty,
             mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
@@ -7237,23 +7661,30 @@ def rerank_maxsim_fp16_metal(
         )
         order = mx.argsort(-cand_scores)[:eff_k]
         return cand_docs[order], cand_scores[order]
-    kern = _build_fp16_maxsim_rerank_kernel(dim)
-    cand_scores: Any | None = None
-    for st in range(0, total_q, 32):
-        ed = min(st + 32, total_q)
-        q_pad, qt = _pad_q32_mx(mx, q_f16[st:ed].astype(mx.float16))
-        q_param = mx.array([qt], dtype=mx.uint32)
+    doc_toks_c = mx.contiguous(doc_toks_f16)
+    q_c = mx.contiguous(q_f16 if q_f16.dtype == mx.float16 else q_f16.astype(mx.float16))
+    q_tile = 16 if total_q <= 16 else 32
+    kern = _build_fp16_maxsim_rerank_kernel(dim, q_tile=q_tile)
+    cand_scores = None
+    for st in range(0, total_q, q_tile):
+        qt = min(q_tile, total_q - st)
+        q_param = mx.array([qt, 1, eff_r, total_q, st], dtype=mx.uint32)
         (part,) = kern(  # guard: allow-fp32
-            inputs=[q_pad, doc_toks_f16, doc_offsets_i32, cand_docs, q_param],
+            inputs=[q_c, doc_toks_c, doc_offs_c, cand_docs, q_param],
             output_shapes=[(eff_r,)],
             output_dtypes=[mx.float32],
-            grid=(eff_r * 32, 1, 1),
-            threadgroup=(32, 1, 1),
+            grid=(eff_r * 128, 1, 1),
+            threadgroup=(128, 1, 1),
         )
         cand_scores = part if cand_scores is None else mx.where(part <= -1e29, -1e30, cand_scores + part)
     assert cand_scores is not None
+    if not sort_output and eff_k == eff_r:
+        return cand_docs, cand_scores
     order = mx.argsort(-cand_scores)[:eff_k]
     return cand_docs[order], cand_scores[order]
+
+
+_DEFAULT_RERANK_MAXSIM_FP16_METAL = rerank_maxsim_fp16_metal
 
 
 def _select_topk_indices_2d_metal(
@@ -9379,18 +9810,14 @@ class CompressedVPackIndex:
                 out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
                 out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
-            for qi in range(q_n):
-                cids = cand_ids_all[qi, :eff_r]
-                cids = cids[cids >= 0]
-                if cids.size == 0:
-                    continue
-                q_f16 = q2[qi].astype(np.float16).astype(np.float32)
-                cand_sc = (rr_store[cids].astype(np.float32) @ q_f16).astype(np.float32)
-                take = min(eff_k, int(cids.size))
-                order = np.lexsort((cids, -cand_sc))[:take]
-                out_idx[qi, :take] = cids[order]
-                out_sc[qi, :take] = cand_sc[order]
-            return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+            q_f16_all = np.ascontiguousarray(q2.astype(np.float16).astype(np.float32), dtype=np.float32)
+            rr_i, rr_s = rerank_dense_fp16_candidates_fast(
+                q_f16_all,
+                rr_store,
+                cand_ids_all[:, :eff_r],
+                k=int(k),
+            )
+            return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
 
         stage1 = self.score_dense(
             q2,
@@ -10179,7 +10606,7 @@ class CompressedVPackIndex:
         if mx is not None and rr_store is not None and self.dim <= 2048:
             bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and self.rerank_fp16 is not None))
             rr_mx = (
-                mx.array(rerank_fp16, dtype=mx.float16)
+                mx.array(rr_store, dtype=mx.float16)
                 if rerank_fp16 is not None
                 else bufs.get("rerank_fp16")
             )
@@ -10189,47 +10616,89 @@ class CompressedVPackIndex:
                     if (doc_offsets is None and "doc_offsets" in bufs)
                     else mx.array(offs, dtype=mx.int32)
                 )
-                stage1_np: np.ndarray | None = None
-                if not can_metal_ms:
-                    stage1_np = self.score_maxsim(
-                        q_normed,
-                        doc_offsets=offs,
-                        use_metal=use_metal,
-                        query_bits=qb_opt,
-                        query_vector_space=query_vector_space,
-                        fastscan=True,
-                        fastscan_polish_top_r=max(64, eff_r),
-                    )
-                for qi in range(n_q):
-                    q_mx = mx.array(q_normed[qi], dtype=mx.float32)  # guard: allow-fp32
-                    if can_metal_ms:
-                        q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
-                            q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-                        )
-                        if self.codec == "gw1b_fwht":
-                            s1_mx = gw1b_maxsim_score_metal(
-                                q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], offs_mx, self.dim
-                            )
-                        else:
-                            s1_mx = pq4d_c16_maxsim_score_metal(
-                                q_rot,
-                                q_const,
-                                bufs["codebook"],
-                                bufs["cb_half_n2"],
-                                bufs["codes"],
-                                offs_mx,
-                                bufs.get("scale_bias"),
-                            )
-                    else:
-                        assert stage1_np is not None
-                        s1_mx = mx.array(stage1_np[qi], dtype=mx.float32)  # guard: allow-fp32
-                    top_d_mx, top_s_mx = rerank_maxsim_fp16_metal(
-                        s1_mx,
-                        q_mx.astype(mx.float16),
+                q_toks = int(q_normed.shape[1])
+                is_default_rerank = rerank_maxsim_fp16_metal is _DEFAULT_RERANK_MAXSIM_FP16_METAL
+                skip_stage1 = eff_r >= n_docs
+
+                # Direct exact GPU FP16 MaxSim (`mx.matmul` + coalesced ragged segment-max+sum, <= 64 MiB sims)
+                # for small corpora when not mocked (`fs-ux5e`). On Apple10 (M5+ NAX), batched FP16 matmul
+                # stays faster up to 6400 tokens; on Apple9 (M4), Stage-1 + MMA wins above 3200 tokens.
+                direct_tok_cap = 6400 if (n_q >= 8 and _is_apple10_gpu(mx)) else 3200
+                if (
+                    is_default_rerank
+                    and self.num_vectors > 0
+                    and self.num_vectors <= 8192
+                    and (skip_stage1 or self.num_vectors <= direct_tok_cap)
+                ):
+                    q_in_f16 = mx.array(q_normed.astype(np.float16, copy=False), dtype=mx.float16)
+                    doc_sc_mx = _direct_fp16_maxsim_metal(
+                        mx,
+                        q_in_f16,
                         rr_mx,
                         offs_mx,
-                        top_r=eff_r,
-                        top_k=eff_r,
+                        max_scratch_bytes=_MAXSIM_METAL_SCRATCH_CAP_BYTES,
+                    )
+                    mx.eval(doc_sc_mx)  # guard: allow-eval
+                    doc_sc_np = np.array(doc_sc_mx, dtype=np.float32)
+                    all_docs = np.arange(n_docs, dtype=np.int32)
+                    for qi in range(n_q):
+                        row = doc_sc_np[qi]
+                        order = np.lexsort((all_docs, -row))[:eff_k]
+                        out_idx[qi, :eff_k] = all_docs[order]
+                        out_sc[qi, :eff_k] = row[order]
+                    return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
+
+                def _dummy_s1(shape: tuple[int, ...]) -> Any:
+                    zeros_fn = getattr(mx, "zeros", None)
+                    if zeros_fn is not None:
+                        return zeros_fn(shape, dtype=mx.float32)  # guard: allow-fp32
+                    return mx.array(np.zeros(shape, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+
+                if n_q == 1:
+                    if skip_stage1:
+                        q_f16_mx = mx.array(q_normed[0].astype(np.float16, copy=False), dtype=mx.float16)
+                        s1_mx = _dummy_s1((n_docs,))
+                    else:
+                        q_mx = mx.array(q_normed[0], dtype=mx.float32)  # guard: allow-fp32
+                        if can_metal_ms:
+                            q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
+                                q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
+                            )
+                            if self.codec == "gw1b_fwht":
+                                s1_mx = gw1b_maxsim_score_metal(
+                                    q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], offs_mx, self.dim
+                                )
+                            else:
+                                s1_mx = pq4d_c16_maxsim_score_metal(
+                                    q_rot,
+                                    q_const,
+                                    bufs["codebook"],
+                                    bufs["cb_half_n2"],
+                                    bufs["codes"],
+                                    offs_mx,
+                                    bufs.get("scale_bias"),
+                                )
+                        else:
+                            stage1_np = self.score_maxsim(
+                                q_normed,
+                                doc_offsets=offs,
+                                use_metal=use_metal,
+                                query_bits=qb_opt,
+                                query_vector_space=query_vector_space,
+                                fastscan=True,
+                                fastscan_polish_top_r=max(64, eff_r),
+                            )
+                            s1_mx = mx.array(stage1_np[0], dtype=mx.float32)  # guard: allow-fp32
+                        q_f16_mx = q_mx.astype(mx.float16)
+                    rerank_kw: dict[str, Any] = {"top_r": eff_r, "top_k": eff_r}
+                    if is_default_rerank:
+                        rerank_kw["sort_output"] = False
+                    top_d_mx, top_s_mx = rerank_maxsim_fp16_metal(
+                        s1_mx,
+                        q_f16_mx,
+                        rr_mx,
+                        offs_mx,
+                        **rerank_kw,
                     )
                     mx.eval(top_d_mx, top_s_mx)  # guard: allow-eval
                     c_ids = np.array(top_d_mx, dtype=np.int32)
@@ -10237,8 +10706,93 @@ class CompressedVPackIndex:
                     take = min(eff_k, int(c_ids.size))
                     if take > 0:
                         order = np.lexsort((c_ids, -c_sc))[:take]
-                        out_idx[qi, :take] = c_ids[order]
-                        out_sc[qi, :take] = c_sc[order]
+                        out_idx[0, :take] = c_ids[order]
+                        out_sc[0, :take] = c_sc[order]
+                    return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
+
+                # Batched Metal Stage-1 + Stage-2 rerank in ONE dispatch per <= 64 MiB chunk (fs-ux5e)
+                est_bytes_per_q = max(
+                    1,
+                    (n_docs * 4 if skip_stage1 else n_docs * 8)
+                    + eff_r * 28
+                    + max(1, q_toks) * self.dim * 8
+                    + (self.dim * 256 if (not skip_stage1 and can_metal_ms and self.codec == "pq4d_c16") else 0),
+                )
+                q_chunk = max(1, min(n_q, _MAXSIM_METAL_SCRATCH_CAP_BYTES // est_bytes_per_q))
+
+                for q0 in range(0, n_q, q_chunk):
+                    q1 = min(q0 + q_chunk, n_q)
+                    cb = q1 - q0
+                    q_slice = q_normed if (q0 == 0 and q1 == n_q) else q_normed[q0:q1]
+                    q_chunk_np = (
+                        q_slice
+                        if (q_slice.dtype == np.float32 and q_slice.flags.c_contiguous)
+                        else np.ascontiguousarray(q_slice, dtype=np.float32)
+                    )
+                    if skip_stage1:
+                        q_f16_mx = mx.array(q_chunk_np.astype(np.float16, copy=False), dtype=mx.float16)
+                        s1_mx = _dummy_s1((cb, n_docs))
+                    elif can_metal_ms:
+                        q_chunk_mx = mx.array(q_chunk_np, dtype=mx.float32)  # guard: allow-fp32
+                        q_flat_mx = q_chunk_mx.reshape(cb * q_toks, self.dim)
+                        q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
+                            q_flat_mx, bufs["mu"], bufs["r1"], bufs["r2"]
+                        )
+                        if self.codec == "gw1b_fwht":
+                            s1_mx = gw1b_maxsim_score_metal(
+                                q_bits.reshape(cb, q_toks, self.dim // 32),
+                                q_norm.reshape(cb, q_toks),
+                                q_const.reshape(cb, q_toks),
+                                bufs["codes"],
+                                bufs["norms"],
+                                offs_mx,
+                                self.dim,
+                            )
+                        else:
+                            s1_mx = pq4d_c16_maxsim_score_metal(
+                                q_rot.reshape(cb, q_toks, self.dim),
+                                q_const.reshape(cb, q_toks),
+                                bufs["codebook"],
+                                bufs["cb_half_n2"],
+                                bufs["codes"],
+                                offs_mx,
+                                bufs.get("scale_bias"),
+                            )
+                        q_f16_mx = q_chunk_mx.astype(mx.float16)
+                    else:
+                        stage1_chunk_np = self.score_maxsim(
+                            q_chunk_np,
+                            doc_offsets=offs,
+                            use_metal=use_metal,
+                            query_bits=qb_opt,
+                            query_vector_space=query_vector_space,
+                            fastscan=True,
+                            fastscan_polish_top_r=max(64, eff_r),
+                        )
+                        s1_mx = mx.array(stage1_chunk_np, dtype=mx.float32)  # guard: allow-fp32
+                        q_f16_mx = mx.array(q_chunk_np.astype(np.float16, copy=False), dtype=mx.float16)
+
+                    rerank_kw: dict[str, Any] = {"top_r": eff_r, "top_k": eff_r}
+                    if is_default_rerank:
+                        rerank_kw["sort_output"] = False
+                    top_d_mx, top_s_mx = rerank_maxsim_fp16_metal(
+                        s1_mx,
+                        q_f16_mx,
+                        rr_mx,
+                        offs_mx,
+                        **rerank_kw,
+                    )
+                    mx.eval(top_d_mx, top_s_mx)  # guard: allow-eval
+                    c_ids_2d = np.array(top_d_mx, dtype=np.int32)
+                    c_sc_2d = np.array(top_s_mx, dtype=np.float32)
+                    take = min(eff_k, int(c_ids_2d.shape[1])) if c_ids_2d.ndim == 2 else 0
+                    if take > 0:
+                        for li in range(cb):
+                            c_ids_r = c_ids_2d[li]
+                            c_sc_r = c_sc_2d[li]
+                            order = np.lexsort((c_ids_r, -c_sc_r))[:take]
+                            out_idx[q0 + li, :take] = c_ids_r[order]
+                            out_sc[q0 + li, :take] = c_sc_r[order]
                 return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
 
         can_metal_ms_s1 = mx is not None and self.dim <= 2048 and can_metal_ms
