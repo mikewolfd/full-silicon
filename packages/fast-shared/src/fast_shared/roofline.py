@@ -688,17 +688,22 @@ def measure_dram_bw(
     eff_prewarm_ms = max(_MIN_DVFS_PREWARM_MS, raw_prewarm) if raw_prewarm > 0.0 else 0.0
     dvfs_prewarm_ran = False
 
+    stream_hdr = """#include <metal_stdlib>
+using namespace metal;
+inline uint4 _rf_ld_u4(const device uint* p, uint idx) { return ((const device uint4*)p)[idx]; }
+inline uint4 _rf_ld_u4(const constant uint* p, uint idx) { return ((const constant uint4*)p)[idx]; }
+"""
     stream_read = mx.fast.metal_kernel(
         name="fs_probe_stream_read_u4",
         input_names=["src"],
         output_names=["dst"],
+        header=stream_hdr,
         source="""
-            const device uint4* s4 = (const device uint4*)src;
             uint gid = thread_position_in_grid.x;
-            uint4 v0 = s4[gid * 4 + 0];
-            uint4 v1 = s4[gid * 4 + 1];
-            uint4 v2 = s4[gid * 4 + 2];
-            uint4 v3 = s4[gid * 4 + 3];
+            uint4 v0 = _rf_ld_u4(src, gid * 4 + 0);
+            uint4 v1 = _rf_ld_u4(src, gid * 4 + 1);
+            uint4 v2 = _rf_ld_u4(src, gid * 4 + 2);
+            uint4 v3 = _rf_ld_u4(src, gid * 4 + 3);
             uint s = (v0.x ^ v0.y ^ v0.z ^ v0.w) ^ (v1.x ^ v1.y ^ v1.z ^ v1.w)
                    ^ (v2.x ^ v2.y ^ v2.z ^ v2.w) ^ (v3.x ^ v3.y ^ v3.z ^ v3.w);
             if (s == 0xFFFFFFFFu) dst[0] = s;
@@ -708,11 +713,11 @@ def measure_dram_bw(
         name="fs_probe_stream_copy_u4",
         input_names=["src"],
         output_names=["dst"],
+        header=stream_hdr,
         source="""
-            const device uint4* s4 = (const device uint4*)src;
             device uint4* d4 = (device uint4*)dst;
             uint gid = thread_position_in_grid.x;
-            d4[gid] = s4[gid];
+            d4[gid] = _rf_ld_u4(src, gid);
         """,
     )
 
@@ -850,27 +855,57 @@ def measure_dram_bw(
 def _build_mpp_64x64(dtype_str: str) -> Any:
     import mlx.core as mx
 
-    hdr = """#include <metal_stdlib>
+    tname = "bfloat" if dtype_str == "bfloat16" else "half"
+    hdr = f"""#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+
+inline void _rf_mpp_64x64_dispatch(
+    const device {tname}* A,
+    const device {tname}* B,
+    device {tname}* C,
+    uint M, uint K, uint N, uint m_off, uint n_off, uint tid
+) {{
+    (void)tid;
+    auto tA = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(A), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(B), dextents<int32_t, 2>(K, N));
+    auto tC = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(N, M));
+    auto mA = tA.slice(0, int(m_off));
+    auto mB = tB.slice(0, int(n_off));
+    auto mC = tC.slice(int(n_off), int(m_off));
+    constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    op.run(mA, mB, mC);
+}}
+
+template <typename PtrA, typename PtrB>
+inline void _rf_mpp_64x64_dispatch(
+    PtrA A,
+    PtrB B,
+    device {tname}* C,
+    uint M, uint K, uint N, uint m_off, uint n_off, uint tid
+) {{
+    for (uint idx = tid; idx < 64u * 64u; idx += 128u) {{
+        uint r = m_off + (idx >> 6);
+        uint c = n_off + (idx & 63u);
+        if (r < M && c < N) {{
+            float acc = 0.0f;
+            for (uint k = 0u; k < K; ++k) {{
+                acc = fma(float(A[(size_t)r * K + k]), float(B[(size_t)c * K + k]), acc);
+            }}
+            C[(size_t)r * N + c] = static_cast<{tname}>(acc);
+        }}
+    }}
+}}
 """
-    tname = "bfloat" if dtype_str == "bfloat16" else "half"
-    src = f"""
+    src = """
 const uint M = Dims[0], K = Dims[1], N = Dims[2];
 const uint n_off = threadgroup_position_in_grid.x * 64u;
 const uint m_off = threadgroup_position_in_grid.y * 64u;
 if (m_off >= M || n_off >= N) return;
-auto tA = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(A), dextents<int32_t, 2>(K, M));
-auto tB = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(B), dextents<int32_t, 2>(K, N));
-auto tC = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(N, M));
-auto mA = tA.slice(0, int(m_off));
-auto mB = tB.slice(0, int(n_off));
-auto mC = tC.slice(int(n_off), int(m_off));
-constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
-matmul2d<desc, execution_simdgroups<4>> op;
-op.run(mA, mB, mC);
+_rf_mpp_64x64_dispatch(A, B, C, M, K, N, m_off, n_off, thread_index_in_threadgroup);
 """
     return mx.fast.metal_kernel(
         name=f"fs_probe_mpp_64x64_{dtype_str}",

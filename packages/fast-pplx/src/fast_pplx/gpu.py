@@ -1668,10 +1668,10 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
     uint c_row = ((uint)C_shape[0] == 1u) ? l : row;
 
     uint src_off = (sg < 8u) ? (sg * 512u) : (4096u + (sg - 8u) * 256u);
-    const device T* sp = QKV + (size_t)row * 5120u + src_off;
+    auto sp = QKV + (size_t)row * 5120u + src_off;
 
-    float4 x_lo = float4(*(const device vec<T, 4>*)(sp + lane * 4u));
-    float4 x_hi = float4(*(const device vec<T, 4>*)(sp + 128u + lane * 4u));
+    float4 x_lo = float4(_fs_ld_v4(sp + lane * 4u));
+    float4 x_hi = float4(_fs_ld_v4(sp + 128u + lane * 4u));
 
     if (sg >= 10u) {
         uint vh = sg - 10u;
@@ -1682,19 +1682,18 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
     }
 
     if (sg < 8u) {
-        const device T* gp_in = sp + 256u;
+        auto gp_in = sp + 256u;
         device T* gp_out = Gate + (size_t)row * 2048u + sg * 256u;
-        *(device vec<T, 4>*)(gp_out + lane * 4u)       = *(const device vec<T, 4>*)(gp_in + lane * 4u);
-        *(device vec<T, 4>*)(gp_out + 128u + lane * 4u) = *(const device vec<T, 4>*)(gp_in + 128u + lane * 4u);
+        *(device vec<T, 4>*)(gp_out + lane * 4u)       = _fs_ld_v4(gp_in + lane * 4u);
+        *(device vec<T, 4>*)(gp_out + 128u + lane * 4u) = _fs_ld_v4(gp_in + 128u + lane * 4u);
     }
 
     float sq = dot(x_lo, x_lo) + dot(x_hi, x_hi);
     float tot = simd_sum(sq);
     float inv = rsqrt(tot * (1.0f / 256.0f) + float(Eps[0]));
 
-    const device float* wp = (sg < 8u) ? Wq : Wk;
-    float4 w_lo = *(const device float4*)(wp + lane * 4u);
-    float4 w_hi = *(const device float4*)(wp + 128u + lane * 4u);
+    float4 w_lo = (sg < 8u) ? _fs_ld_f4(Wq + lane * 4u)       : _fs_ld_f4(Wk + lane * 4u);
+    float4 w_hi = (sg < 8u) ? _fs_ld_f4(Wq + 128u + lane * 4u) : _fs_ld_f4(Wk + 128u + lane * 4u);
 
     float4 n_lo = (x_lo * inv) * w_lo;
     float4 n_hi = (x_hi * inv) * w_hi;
@@ -1706,8 +1705,8 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
 
     if (lane < 16u) {
         uint c_idx = (lane & 7u) * 4u;
-        float4 c4 = float4(*(const device vec<T, 4>*)(C + (size_t)c_row * 32u + c_idx));
-        float4 s4 = float4(*(const device vec<T, 4>*)(S_sin + (size_t)c_row * 32u + c_idx));
+        float4 c4 = float4(_fs_ld_v4(C + (size_t)c_row * 32u + c_idx));
+        float4 s4 = float4(_fs_ld_v4(S_sin + (size_t)c_row * 32u + c_idx));
         float4 mate4 = float4(mate0, mate1, mate2, mate3);
         if (lane < 8u) {
             n_lo = n_lo * c4 - mate4 * s4;

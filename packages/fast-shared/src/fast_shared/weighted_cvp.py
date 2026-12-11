@@ -905,9 +905,9 @@ def _get_e8_weighted_metal_kernel(bits: int) -> Any:
     if (g >= n_groups) return;
 
     uint g_col = g % groups_per_row;
-    const device T* wp = w + (size_t)g * 64u + lane8 * 8u;
-    const device float* ocp = om_cvp + (size_t)g_col * 64u + lane8 * 8u;
-    const device float* oep = om_ev + (size_t)g_col * 64u + lane8 * 8u;
+    auto wp = w + (size_t)g * 64u + lane8 * 8u;
+    auto ocp = om_cvp + (size_t)g_col * 64u + lane8 * 8u;
+    auto oep = om_ev + (size_t)g_col * 64u + lane8 * 8u;
 
     float wv[8], oc[8], oe[8];
     float w_ss = 0.0f;

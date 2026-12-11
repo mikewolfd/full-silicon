@@ -714,8 +714,23 @@ inline float4 load_x4(const device half* p) {{
     return float4(float(h.x), float(h.y), float(h.z), float(h.w));
 }}
 
+inline float4 load_x4(const constant half* p) {{
+    half4 h = *(const constant half4*)p;
+    return float4(float(h.x), float(h.y), float(h.z), float(h.w));
+}}
+
 inline float4 load_x4(const device bfloat16_t* p) {{
     uint2 raw = *(const device uint2*)p;
+    return float4(
+        as_type<float>(raw.x << 16),
+        as_type<float>(raw.x & 0xFFFF0000u),
+        as_type<float>(raw.y << 16),
+        as_type<float>(raw.y & 0xFFFF0000u)
+    );
+}}
+
+inline float4 load_x4(const constant bfloat16_t* p) {{
+    uint2 raw = *(const constant uint2*)p;
     return float4(
         as_type<float>(raw.x << 16),
         as_type<float>(raw.x & 0xFFFF0000u),
@@ -728,8 +743,49 @@ inline float4 load_x4(const device float* p) {{
     return *(const device float4*)p;
 }}
 
+inline float4 load_x4(const constant float* p) {{
+    return *(const constant float4*)p;
+}}
+
+inline uint4 xort_load_u4(const device uint* p) {{
+    return *(const device uint4*)p;
+}}
+
+inline uint4 xort_load_u4(const constant uint* p) {{
+    return *(const constant uint4*)p;
+}}
+
+inline half2 xort_load_h2(const device half* p, uint idx) {{
+    return ((const device half2*)p)[idx];
+}}
+
+inline half2 xort_load_h2(const constant half* p, uint idx) {{
+    return ((const constant half2*)p)[idx];
+}}
+
+inline half2 xort_load_h2(const device half2* p, uint idx) {{
+    return p[idx];
+}}
+
+inline half2 xort_load_h2(const constant half2* p, uint idx) {{
+    return p[idx];
+}}
+
 template <typename T>
 inline float4 load_x4_masked(const device T* x_base, uint col, uint K) {{
+    if (((K & 3u) == 0u) && (col + 4u <= K)) {{
+        return load_x4(x_base + col);
+    }}
+    return float4(
+        (col + 0u < K) ? float(x_base[col + 0u]) : 0.0f,
+        (col + 1u < K) ? float(x_base[col + 1u]) : 0.0f,
+        (col + 2u < K) ? float(x_base[col + 2u]) : 0.0f,
+        (col + 3u < K) ? float(x_base[col + 3u]) : 0.0f
+    );
+}}
+
+template <typename T>
+inline float4 load_x4_masked(const constant T* x_base, uint col, uint K) {{
     if (((K & 3u) == 0u) && (col + 4u <= K)) {{
         return load_x4(x_base + col);
     }}
@@ -895,7 +951,7 @@ def _get_qmv_kernel(
     else:
         tg_setup = ""
         # Native `half2` L1 load from 4 KiB-padded device buffer (`pal_dev[:512]` active 1 KiB).
-        lut_expr = lambda idx: f"((const device half2*)pal_dev)[{idx}]"
+        lut_expr = lambda idx: f"xort_load_h2(pal_dev, {idx})"
         in_names = ["x", "packed", "meta", "pal_dev", "lhs_indices", "rhs_indices", "params"]
 
     row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
@@ -904,9 +960,9 @@ def _get_qmv_kernel(
     load_lines: list[str] = []
     for r in range(rn):
         load_lines.append(
-            f"        const device uint* p_{r} = w_exp + ((size_t)r{r}_idx * n_g128 + g_clamped) * 8u;"
+            f"        auto p_{r} = w_exp + ((size_t)r{r}_idx * n_g128 + g_clamped) * 8u;"
         )
-        load_lines.append(f"        uint4 qv_{r} = *((const device uint4*)p_{r} + sub2);")
+        load_lines.append(f"        uint4 qv_{r} = xort_load_u4(p_{r} + sub2 * 4u);")
         load_lines.append(
             f"        uint w0_{r} = qv_{r}.x, w1_{r} = qv_{r}.y, w2_{r} = qv_{r}.z, w3_{r} = qv_{r}.w;"
         )
@@ -1002,9 +1058,9 @@ def _get_qmv_kernel(
     uint n_g128 = (K + 127u) >> 7;
     uint sub2 = lane_k & 1u;
     uint g_in_step = lane_k >> 1;
-    const device uint* w_exp = packed + (size_t)exp * ((size_t)N * n_g128 * 8u);
-    const device uint* meta_exp = meta + (size_t)exp * ((size_t)N * n_g128);
-    const device T* x_ptr = x + (size_t)tok * K;
+    auto w_exp = packed + (size_t)exp * ((size_t)N * n_g128 * 8u);
+    auto meta_exp = meta + (size_t)exp * ((size_t)N * n_g128);
+    auto x_ptr = x + (size_t)tok * K;
 {acc_decls}
     for (uint g_base = 0u; g_base < n_g128; g_base += {groups_per_step}u) {{
         uint g = g_base + g_in_step;
@@ -1012,7 +1068,7 @@ def _get_qmv_kernel(
         uint g_clamped = g_valid ? g : 0u;
         float g_mask = g_valid ? 1.0f : 0.0f;
         uint col_base = g_clamped * 128u + sub2 * 64u;
-        const device T* x_lane = x_ptr + col_base;
+        auto x_lane = x_ptr + col_base;
         (void)x_lane;
 {chr(10).join(load_lines)}
 {chr(10).join(dec_lines)}
@@ -1575,6 +1631,9 @@ def qmm_xor_trellis(
 _VITERBI_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
+
+inline float4 xort_load_f4(const device float* p) { return *(const device float4*)p; }
+inline float4 xort_load_f4(const constant float* p) { return *(const constant float4*)p; }
 """
 
 _OMEGA_NORM_PROLOGUE = r"""
@@ -1664,7 +1723,7 @@ def _get_viterbi_kernel(mx: Any, L: int) -> Any:
         uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
         {
             float base_c = a_buf[cur][tid];
-            float4 ds = *(const device float4*)(decoded_states + p_base);
+            float4 ds = xort_load_f4(decoded_states + p_base);
             float4 df1 = ds - w_clip;
             float4 df2 = (normalize_omega != 0u) ? (ds + w_shf) : df1;
             float4 cc = fma(float4(om), df1 * df2, float4(base_c));
@@ -1673,7 +1732,7 @@ def _get_viterbi_kernel(mx: Any, L: int) -> Any:
         #pragma unroll
         for (uint h = 1u; h < 4u; ++h) {
             float base_c = a_buf[cur][(h << 8) + tid];
-            float4 ds = *(const device float4*)(decoded_states + (h << 10) + p_base);
+            float4 ds = xort_load_f4(decoded_states + (h << 10) + p_base);
             float4 df1 = ds - w_clip;
             float4 df2 = (normalize_omega != 0u) ? (ds + w_shf) : df1;
             float4 cc = fma(float4(om), df1 * df2, float4(base_c));
@@ -1701,7 +1760,7 @@ def _get_viterbi_kernel(mx: Any, L: int) -> Any:
     for (uint h = 0u; h < 4u; ++h) {
         float base_c = a_buf[cur][(h << 8) + tid];
         uint s_base = (h << 10) + p_base;
-        float4 ds = *(const device float4*)(decoded_states + s_base);
+        float4 ds = xort_load_f4(decoded_states + s_base);
         float4 df1 = ds - w0_clip;
         float4 df2 = (normalize_omega != 0u) ? (ds + w0_shf) : df1;
         float4 cc = fma(float4(om0), df1 * df2, float4(base_c));
@@ -1809,7 +1868,7 @@ def _get_viterbi_kernel(mx: Any, L: int) -> Any:
             uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
             {
                 float base_c = float(a_buf[cur][q]);
-                float4 ds = *(const device float4*)(decoded_states + pb);
+                float4 ds = xort_load_f4(decoded_states + pb);
                 float4 df1 = ds - w_clip;
                 float4 df2 = (normalize_omega != 0u) ? (ds + w_shf) : df1;
                 float4 cc = fma(float4(om), df1 * df2, float4(base_c));
@@ -1818,7 +1877,7 @@ def _get_viterbi_kernel(mx: Any, L: int) -> Any:
             #pragma unroll
             for (uint h = 1u; h < 4u; ++h) {
                 float base_c = float(a_buf[cur][(h << 10) + q]);
-                float4 ds = *(const device float4*)(decoded_states + (h << 12) + pb);
+                float4 ds = xort_load_f4(decoded_states + (h << 12) + pb);
                 float4 df1 = ds - w_clip;
                 float4 df2 = (normalize_omega != 0u) ? (ds + w_shf) : df1;
                 float4 cc = fma(float4(om), df1 * df2, float4(base_c));
@@ -1866,7 +1925,7 @@ def _get_viterbi_kernel(mx: Any, L: int) -> Any:
         for (uint h = 0u; h < 4u; ++h) {
             float base_c = float(a_buf[cur][(h << 10) + q]);
             uint s_base = (h << 12) + pb;
-            float4 ds = *(const device float4*)(decoded_states + s_base);
+            float4 ds = xort_load_f4(decoded_states + s_base);
             float4 df1 = ds - w0_clip;
             float4 df2 = (normalize_omega != 0u) ? (ds + w0_shf) : df1;
             float4 cc = fma(float4(om0), df1 * df2, float4(base_c));
