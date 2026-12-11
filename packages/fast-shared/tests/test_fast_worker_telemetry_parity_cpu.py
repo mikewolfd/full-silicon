@@ -641,20 +641,25 @@ def test_unified_wired_limit_profiles_and_migrated_engines_cpu(
     assert "with wired_limit():" in roofline_src
     assert 'wired_limit(hw["max_recommended_working_set_bytes"]' not in roofline_src
 
-    # Verify remaining migrated engines delegate directly to apply_safe_wired_limit / resolve_safe_wired_limit_bytes.
-    for rel_path, expected_sym in (
-        ("packages/fast-gemma4/src/fast_gemma4/engine.py", "apply_safe_wired_limit"),
-        ("packages/fast-qwen3/src/fast_qwen3/engine.py", "apply_safe_wired_limit"),
-        ("packages/fast-qwen4/src/fast_qwen4/engine.py", "resolve_safe_wired_limit_bytes"),
-        ("packages/fast-gpt-oss/src/fast_gpt_oss/engine.py", "apply_safe_wired_limit"),
-        ("packages/fast-decision-models/src/fast_decision_models/kev_mlx.py", "apply_safe_wired_limit"),
-        ("scripts/benchmark_monorepo.py", "apply_safe_wired_limit"),
-        ("scripts/public_baselines.py", "apply_safe_wired_limit"),
+    # Verify remaining migrated engines delegate directly to EngineMemoryLifecycle / apply_safe_wired_limit / resolve_safe_wired_limit_bytes.
+    for rel_path, expected_syms in (
+        ("packages/fast-gemma4/src/fast_gemma4/engine.py", ("EngineMemoryLifecycle", "apply_safe_wired_limit")),
+        ("packages/fast-qwen3/src/fast_qwen3/engine.py", ("EngineMemoryLifecycle", "apply_safe_wired_limit")),
+        ("packages/fast-qwen4/src/fast_qwen4/engine.py", ("EngineMemoryLifecycle", "resolve_safe_wired_limit_bytes")),
+        ("packages/fast-gpt-oss/src/fast_gpt_oss/engine.py", ("EngineMemoryLifecycle", "apply_safe_wired_limit")),
+        ("packages/fast-ocr/src/fast_ocr/ovis_engine.py", ("EngineMemoryLifecycle", "apply_safe_wired_limit")),
+        ("packages/fast-decision-models/src/fast_decision_models/kev_mlx.py", ("EngineMemoryLifecycle", "apply_safe_wired_limit")),
+        ("packages/fast-decision-models/src/fast_decision_models/laya_hetero.py", ("EngineMemoryLifecycle", "apply_safe_wired_limit")),
+        ("packages/fast-decision-models/src/fast_decision_models/reward_model.py", ("EngineMemoryLifecycle", "apply_safe_wired_limit")),
+        ("scripts/benchmark_monorepo.py", ("apply_safe_wired_limit",)),
+        ("scripts/public_baselines.py", ("apply_safe_wired_limit",)),
     ):
         fpath = repo_root / rel_path
         if fpath.is_file():
             txt = fpath.read_text(encoding="utf-8")
-            assert expected_sym in txt, f"{rel_path} missing unified helper {expected_sym}"
+            assert any(sym in txt for sym in expected_syms), (
+                f"{rel_path} missing unified wired-limit helper (expected one of {expected_syms})"
+            )
 
 
 # ---------------------------------------------------------------------------

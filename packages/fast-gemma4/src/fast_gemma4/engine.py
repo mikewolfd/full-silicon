@@ -15,7 +15,7 @@ import warnings
 import mlx.core as mx
 import numpy as np
 
-from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
+from fast_shared.bench import restore_wired_limit
 from fast_shared.grammar import detect_catastrophic_token_loop
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
@@ -25,6 +25,7 @@ from fast_shared.prefix_tree import (
     chain_key,
     recommended_prefix_budget_bytes,
 )
+from fast_shared.runtime_lessons import EngineMemoryLifecycle, WaveMemoryReclaimer
 from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .ane_pipeline import (
@@ -595,17 +596,20 @@ class FastGemma4Engine:
         self.default_max_b_slots = int(max_b_slots) if max_b_slots is not None else (128 if self._is_low_ram else 256)
         eff_prefix_cache = (2 if self._is_low_ram else 8) if max_prefix_cache is None else int(max_prefix_cache)
 
-        # Bound MLX buffer allocator cache to 256 MB (`16.9 GB -> ~5.5 GB` RSS hygiene; restored in close()).
-        self._prev_cache_limit: int | None = None
-        set_cl = getattr(mx, "set_cache_limit", None)
-        if callable(set_cl):
-            try:
-                self._prev_cache_limit = int(set_cl(self.DEFAULT_CACHE_LIMIT_BYTES))
-            except Exception:
-                self._prev_cache_limit = None
-
-        # Pin Metal wired working set cleanly (restored in close()) to eliminate macOS swap/page-fault jitter.
-        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(mx_mod=mx)
+        # Bound MLX buffer allocator cache to 256 MB (`16.9 GB -> ~5.5 GB` RSS hygiene) and pin
+        # safe Metal wired limit via unified `EngineMemoryLifecycle` (restored in close()).
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=self.DEFAULT_CACHE_LIMIT_BYTES,
+            apply_wired_limit=True,
+            host_bytes=(int(self._host_ram_gib * (1 << 30)) if self._host_ram_gib > 0.0 else None),
+            mx_mod=mx,
+        ).enter()
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._wave_reclaimer.is_low_ram = self._is_low_ram
+        self._prev_cache_limit: int | None = self._memory_lifecycle.prev_cache_limit_bytes
+        self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
         try:
             self.paths: Gemma4Paths = resolve_paths(home)
@@ -966,6 +970,19 @@ class FastGemma4Engine:
             out["prefix_disk"] = pds.stats()
         return out
 
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient prefix/grammar/drafter buffers under Mach VM memory pressure (`fs-ae3e`)."""
+        self._b1_slot_cache_buf = None
+        if hasattr(self, "_grammar_cache"):
+            self._grammar_cache.clear()
+        self.clear_session_drafters()
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is not None and callable(getattr(ptree, "clear", None)):
+            try:
+                ptree.clear()
+            except Exception:
+                pass
+
     def close(self) -> None:
         self.mtp_drafter = None
         self._mtp_drafter_auto_attempted = False
@@ -990,6 +1007,12 @@ class FastGemma4Engine:
                 model._ple_mmap_i8 = None  # type: ignore[attr-defined]
             if getattr(model, "_ple_mmap_scales", None) is not None:
                 model._ple_mmap_scales = None  # type: ignore[attr-defined]
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close(clear_cache=True)
+            self._prev_cache_limit = None
+            self._prev_wired_limit = None
+            return
         prev_cl = getattr(self, "_prev_cache_limit", None)
         if prev_cl is not None:
             set_cl = getattr(mx, "set_cache_limit", None)
@@ -1079,11 +1102,10 @@ class FastGemma4Engine:
     def _b1_gc_watermark_bytes(self) -> int:
         """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
         host_gib = float(getattr(self, "_host_ram_gib", 0.0) or 0.0)
-        is_low_ram = bool(getattr(self, "_is_low_ram", False))
-        if host_gib > 0.0:
-            cap = (1 << 30) if is_low_ram else (2 << 30)
-            return max(512 << 20, min(int(host_gib * 0.10 * (1 << 30)), cap))
-        return (512 << 20) if is_low_ram else (2 << 30)
+        return WaveMemoryReclaimer.compute_gc_watermark_bytes(
+            int(host_gib * (1 << 30)) if host_gib > 0.0 else 0,
+            is_low_ram=bool(getattr(self, "_is_low_ram", False)),
+        )
 
     def _acquire_b1_slot_cache(
         self,
@@ -1205,79 +1227,27 @@ class FastGemma4Engine:
         prompt_tokens: int = 0,
         clear_mlx_on_small_batch: bool = True,
     ) -> bool:
-        """Decouple fast `<0.2 ms` `mx.clear_cache()` from stop-the-world `gc.collect()` on `B=1` turns."""
-        gate_enabled = bool(getattr(self, "_gate_b1_wave_gc", True))
-        cache_bytes = 0
-        get_cm = getattr(mx, "get_cache_memory", None)
-        if callable(get_cm):
-            try:
-                cache_bytes = int(get_cm())
-            except Exception:
-                cache_bytes = 0
-        is_low_ram = bool(getattr(self, "_is_low_ram", False))
-        # Set explicit flush watermark strictly above MLX's 256 MiB cache limit (`DEFAULT_CACHE_LIMIT_BYTES`)
-        # so MLX manages steady-state B=1 buffer reuse organically without +2.5 ms full-pool `tlbi` flushes.
-        metal_watermark = (192 << 20) if is_low_ram else (384 << 20)
-        if not gate_enabled:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            if callable(getattr(mx, "clear_cache", None)):
-                mx.clear_cache()
-            return True
-
-        large_wave = (
-            int(batch_w) > 1
-            or int(n_docs) > 1
-            or int(cap_full) >= 2048
-            or int(prompt_tokens) >= 4096
-        )
-        gc_watermark = self._b1_gc_watermark_bytes()
-        active_bytes = 0
-        get_am = getattr(mx, "get_active_memory", None)
-        if callable(get_am):
-            try:
-                active_bytes = int(get_am())
-            except Exception:
-                active_bytes = 0
+        """Decouple fast `<0.2 ms` `mx.clear_cache()` from stop-the-world `gc.collect()` via `WaveMemoryReclaimer`."""
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is None:
+            reclaimer = WaveMemoryReclaimer()
+            self._wave_reclaimer = reclaimer
         host_gib = float(getattr(self, "_host_ram_gib", 0.0) or 0.0)
-        uma_pressure = host_gib > 0.0 and (active_bytes + cache_bytes) > int(host_gib * 0.72 * (1 << 30))
-        severe_gc_pressure = cache_bytes > gc_watermark or uma_pressure
-
-        period = int(getattr(self, "_b1_gc_period", 64))
-        periodic_due = False
-        if not large_wave and not severe_gc_pressure and period > 0:
-            skip_cnt = int(getattr(self, "_b1_gc_skip_count", 0)) + 1
-            if skip_cnt >= period:
-                periodic_due = True
-                self._b1_gc_skip_count = 0
-            else:
-                self._b1_gc_skip_count = skip_cnt
-
-        did_gc = False
-        if large_wave or severe_gc_pressure or periodic_due:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            did_gc = True
-            if not clear_mlx_on_small_batch and callable(get_cm):
-                try:
-                    cache_bytes = int(get_cm())
-                except Exception:
-                    pass
-
-        did_clear = False
-        should_clear_mlx = (
-            cache_bytes > metal_watermark
-            or uma_pressure
-            or int(n_docs) >= 8
-            or int(cap_full) >= 2048
-            or int(prompt_tokens) >= 4096
-            or (did_gc and clear_mlx_on_small_batch)
+        reclaimer.skip_count = int(getattr(self, "_b1_gc_skip_count", 0))
+        reclaimed = reclaimer.reclaim(
+            batch_w=batch_w,
+            n_docs=n_docs,
+            cap_full=cap_full,
+            prompt_tokens=prompt_tokens,
+            clear_mlx_on_small_batch=clear_mlx_on_small_batch,
+            host_memory_bytes=int(host_gib * (1 << 30)) if host_gib > 0.0 else 0,
+            is_low_ram=bool(getattr(self, "_is_low_ram", False)),
+            gate_enabled=bool(getattr(self, "_gate_b1_wave_gc", True)),
+            b1_gc_period=int(getattr(self, "_b1_gc_period", 64)),
+            mx_mod=mx,
         )
-        if should_clear_mlx and callable(getattr(mx, "clear_cache", None)):
-            mx.clear_cache()
-            did_clear = True
-
-        return did_gc or did_clear
+        self._b1_gc_skip_count = reclaimer.skip_count
+        return reclaimed
 
     def _can_use_prefix_tree(self) -> bool:
         ptree = getattr(self, "prefix_tree", None)
@@ -3656,6 +3626,21 @@ class FastGemma4Engine:
             )
             if ring_for_batch is not None:
                 use_ane = False
+            gov = getattr(self, "_memory_governor", None)
+            if gov is not None and wave_bs >= 1:
+                try:
+                    wave_bs = max(
+                        1,
+                        int(
+                            gov.adapt(
+                                wave_bs,
+                                base_cache_limit_mb=max(1, self.DEFAULT_CACHE_LIMIT_BYTES >> 20),
+                                apply_mlx=True,
+                            ).b_slots
+                        ),
+                    )
+                except Exception:
+                    pass
             waves = [list(range(i0, min(n_docs, i0 + wave_bs))) for i0 in range(0, n_docs, wave_bs)]
 
             all_gen_toks: list[list[int]] = [[] for _ in range(n_docs)]

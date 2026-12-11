@@ -1553,15 +1553,12 @@ def score_next_token_logprobs_mlx(
                 results[orig_i] = logsumexp_group_probs(sub_np[0], local_groups)
 
                 del cache, cur_h, logits_2d, sub_logits
-                if orig_i + 1 < n and hasattr(mx, "clear_cache"):
-                    if callable(get_cache_mem):
-                        try:
-                            if int(get_cache_mem()) > (256 << 20):
-                                mx.clear_cache()
-                        except Exception:
-                            pass
-                    elif (orig_i + 1) % 8 == 0:
-                        mx.clear_cache()
+                if orig_i + 1 < n:
+                    from fast_shared.runtime_lessons import WaveMemoryReclaimer
+
+                    if "_genrm_reclaimer" not in locals():
+                        _genrm_reclaimer = WaveMemoryReclaimer()
+                    _genrm_reclaimer.reclaim(batch_w=1, n_docs=1, mx_mod=mx)
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
         return results
@@ -1660,8 +1657,12 @@ def score_next_token_logprobs_mlx(
                 results[orig_i] = logsumexp_group_probs(sub_np[r], local_groups)
 
             del cache, cur_h, logits_2d, sub_logits
-            if start + eff_bs < n and hasattr(mx, "clear_cache"):
-                mx.clear_cache()
+            if start + eff_bs < n:
+                from fast_shared.runtime_lessons import WaveMemoryReclaimer
+
+                if "_genrm_batch_reclaimer" not in locals():
+                    _genrm_batch_reclaimer = WaveMemoryReclaimer()
+                _genrm_batch_reclaimer.reclaim(batch_w=b_sz, n_docs=n, mx_mod=mx)
 
     if hasattr(mx, "clear_cache"):
         mx.clear_cache()
@@ -2248,6 +2249,13 @@ class GenRMScorer:
         self.prefix_profile: str = str(prefix_profile).strip() or "auto"
         self.audit_mode: Literal["rk3_deep_faithfulness"] | None = eff_audit_mode
         self.rk3_platt_a: float = eff_rk3_a
+        from fast_shared.runtime_lessons import EngineMemoryLifecycle
+
+        self._memory_lifecycle = EngineMemoryLifecycle(apply_wired_limit=False)
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        if self._owns_prefix_tree and self.prefix_tree is not None:
+            self._memory_lifecycle.register_shed_callback(self.shed_prefix_cache)
         self.rk3_platt_b: float = eff_rk3_b
         self._lock = threading.Lock()
 
@@ -3069,6 +3077,9 @@ class GenRMScorer:
         return int(self.prefix_tree.clear())
 
     def close(self) -> None:
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close()
         eng = self._engine
         owns = self._owns_engine
         self._engine = None

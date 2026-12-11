@@ -28,7 +28,7 @@ import warnings
 
 import numpy as np
 
-from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
+from fast_shared.bench import restore_wired_limit
 from fast_shared.grammar import (
     compute_loop_breaker_penalties,
     detect_catastrophic_token_loop,
@@ -45,6 +45,7 @@ from fast_shared.prefix_tree import (
     chain_key,
     recommended_prefix_budget_bytes,
 )
+from fast_shared.runtime_lessons import EngineMemoryLifecycle, WaveMemoryReclaimer
 
 from .grammar import GrammarHelper
 from .model import FastGptOssModel
@@ -309,29 +310,28 @@ class FastGptOssEngine:
 
         import mlx.core as mx
 
-        self._prev_cache_limit: int | None = None
-        self._prev_wired_limit: int | None = None
         self._wired_limit_restored = False
         self._host_memory_bytes: int = 0
         self._max_rec_ws_bytes: int = 0
         self._b1_gc_skip_count: int = 0
-        set_cache = getattr(mx, "set_cache_limit", None)
-        if callable(set_cache):
-            try:
-                self._prev_cache_limit = int(set_cache(self.DEFAULT_CACHE_LIMIT_BYTES))
-            except Exception:
-                self._prev_cache_limit = None
         try:
             dev_info = mx.device_info()
             self._host_memory_bytes = int(dev_info.get("memory_size", 0))
             self._max_rec_ws_bytes = int(dev_info.get("max_recommended_working_set_size", 0))
         except Exception:
             pass
-        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=self.DEFAULT_CACHE_LIMIT_BYTES,
+            apply_wired_limit=True,
             host_bytes=self._host_memory_bytes or None,
             rec_max_bytes=self._max_rec_ws_bytes or None,
             mx_mod=mx,
-        )
+        ).enter()
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._prev_cache_limit: int | None = self._memory_lifecycle.prev_cache_limit_bytes
+        self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
         try:
             self.tokenizer = FastGptOssTokenizer(tok_json)
@@ -399,10 +399,32 @@ class FastGptOssEngine:
     def default_max_b_slots(self) -> int:
         return recommended_max_wave_batch(getattr(self, "_host_memory_bytes", 0) or None)
 
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient prefix/grammar caches under Mach VM memory pressure (`fs-ae3e`)."""
+        with self._lock:
+            ptree = getattr(self, "prefix_tree", None)
+            if ptree is not None and callable(getattr(ptree, "clear", None)):
+                try:
+                    ptree.clear()
+                except Exception:
+                    pass
+            pc = getattr(self, "_prefix_cache", None)
+            if pc is not None:
+                pc.clear()
+            gc_map = getattr(self, "_grammar_cache", None)
+            if gc_map is not None:
+                gc_map.clear()
+
     def _restore_wired_limit(self) -> None:
         if getattr(self, "_wired_limit_restored", True):
             return
         self._wired_limit_restored = True
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close()
+            self._prev_cache_limit = None
+            self._prev_wired_limit = None
+            return
         prev_cl = getattr(self, "_prev_cache_limit", None)
         if prev_cl is not None:
             try:
@@ -514,10 +536,7 @@ class FastGptOssEngine:
         """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
         host_bytes = int(getattr(self, "_host_memory_bytes", 0) or 0)
         is_low_ram = bool(getattr(self, "_is_low_ram", False)) or (0 < host_bytes < (32 << 30))
-        if host_bytes > 0:
-            cap = (1 << 30) if is_low_ram else (2 << 30)
-            return max(512 << 20, min(int(host_bytes * 0.10), cap))
-        return (512 << 20) if is_low_ram else (2 << 30)
+        return WaveMemoryReclaimer.compute_gc_watermark_bytes(host_bytes, is_low_ram=is_low_ram)
 
     def _maybe_reclaim_wave_memory(
         self,
@@ -527,64 +546,43 @@ class FastGptOssEngine:
         max_tokens: int = 0,
         mx_mod: Any | None = None,
     ) -> bool:
-        """Decouple fast `mx.clear_cache()` from stop-the-world `gc.collect()` on small `B=1` waves."""
+        """Decouple fast `mx.clear_cache()` from stop-the-world `gc.collect()` via `WaveMemoryReclaimer`."""
         mx = mx_mod
         if mx is None:
             import mlx.core as mx  # noqa: PLC0415
 
-        gate_enabled = bool(getattr(self, "_gate_b1_wave_gc", True))
-        cache_bytes = 0
-        get_cm = getattr(mx, "get_cache_memory", None)
-        if callable(get_cm):
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None and mx_mod is None:
             try:
-                cache_bytes = int(get_cm())
+                gov.adapt(
+                    max(1, int(batch_w)),
+                    base_cache_limit_mb=max(1, self.DEFAULT_CACHE_LIMIT_BYTES >> 20),
+                    apply_mlx=True,
+                )
             except Exception:
-                cache_bytes = 0
+                pass
+
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is None:
+            reclaimer = WaveMemoryReclaimer()
+            self._wave_reclaimer = reclaimer
         host_bytes = int(getattr(self, "_host_memory_bytes", 0) or 0)
         is_low_ram = bool(getattr(self, "_is_low_ram", False)) or (0 < host_bytes < (32 << 30))
-        # Set explicit flush watermark strictly above MLX's 256 MiB cache limit (`DEFAULT_CACHE_LIMIT_BYTES`)
-        # on >=32 GiB hosts so MLX manages steady-state B=1 buffer reuse without full-pool `tlbi` flushes.
-        metal_watermark = (192 << 20) if is_low_ram else (384 << 20)
-        if not gate_enabled:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            if callable(getattr(mx, "clear_cache", None)):
-                mx.clear_cache()
-            return True
-
-        active_bytes = 0
-        get_am = getattr(mx, "get_active_memory", None)
-        if callable(get_am):
-            try:
-                active_bytes = int(get_am())
-            except Exception:
-                active_bytes = 0
-        gc_watermark = self._b1_gc_watermark_bytes()
-        uma_pressure = host_bytes > 0 and (active_bytes + cache_bytes) > int(host_bytes * 0.72)
-        large_wave = int(batch_w) > 1 or int(prompt_tokens) >= 4096 or int(max_tokens) >= 2048
-        severe_gc_pressure = cache_bytes > gc_watermark or uma_pressure
-
-        period = int(getattr(self, "_b1_gc_period", 64))
-        periodic_due = False
-        if not large_wave and not severe_gc_pressure and period > 0:
-            skip_cnt = int(getattr(self, "_b1_gc_skip_count", 0)) + 1
-            if skip_cnt >= period:
-                periodic_due = True
-                self._b1_gc_skip_count = 0
-            else:
-                self._b1_gc_skip_count = skip_cnt
-
-        did_gc = False
-        if large_wave or severe_gc_pressure or periodic_due:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            did_gc = True
-
-        did_clear = False
-        if (did_gc or uma_pressure or cache_bytes > metal_watermark) and callable(getattr(mx, "clear_cache", None)):
-            mx.clear_cache()
-            did_clear = True
-        return did_gc or did_clear
+        reclaimer.skip_count = int(getattr(self, "_b1_gc_skip_count", 0))
+        reclaimed = reclaimer.reclaim(
+            batch_w=batch_w,
+            n_docs=1,
+            prompt_tokens=prompt_tokens,
+            max_tokens=max_tokens,
+            clear_mlx_on_small_batch=True,
+            host_memory_bytes=host_bytes,
+            is_low_ram=is_low_ram,
+            gate_enabled=bool(getattr(self, "_gate_b1_wave_gc", True)),
+            b1_gc_period=int(getattr(self, "_b1_gc_period", 64)),
+            mx_mod=mx,
+        )
+        self._b1_gc_skip_count = reclaimer.skip_count
+        return reclaimed
 
     def _get_grammar(
         self,

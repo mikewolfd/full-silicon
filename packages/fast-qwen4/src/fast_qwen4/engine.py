@@ -25,7 +25,11 @@ from fast_shared.grammar import (
     validate_json_against_schema,
 )
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
-from fast_shared.runtime_lessons import resolve_safe_wired_limit_bytes
+from fast_shared.runtime_lessons import (
+    EngineMemoryLifecycle,
+    WaveMemoryReclaimer,
+    resolve_safe_wired_limit_bytes,
+)
 from fast_shared.suffix_drafter import MOE_SUFFIX_MIN_MATCH_LEN, SessionSuffixTree
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
@@ -53,86 +57,50 @@ from .vocab import Qwen4VocabRemapper
 _CACHE_LIMIT = 256 << 20
 _LIMIT_LOCK = RLock()
 _LIMIT_USERS = 0
-_LIMIT_RESTORE = []
+_SHARED_LIFECYCLE: EngineMemoryLifecycle | None = None
 
 
 def _metal_active():
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
-def _set_cap(name, limit, *, zero_is_unset=False):
-    setter = getattr(mx, name, None)
-    if not callable(setter) or limit <= 0:
-        return
-    try:
-        old = setter(limit)
-        if (old != 0 or not zero_is_unset) and old <= limit:
-            setter(old)
-        else:
-            _LIMIT_RESTORE.append((setter, old))
-    except (RuntimeError, ValueError, NotImplementedError):
-        pass
-
-
 class Qwen4MemoryLimits:
-    """Share process-wide MLX memory caps and restore them after the last user."""
+    """Share process-wide MLX memory caps via `EngineMemoryLifecycle` and restore them after the last user."""
 
     def __init__(self):
         self._active = False
 
     def __enter__(self):
-        global _LIMIT_USERS
+        global _LIMIT_USERS, _SHARED_LIFECYCLE
         with _LIMIT_LOCK:
             if self._active or not _metal_active():
                 return self
             if _LIMIT_USERS == 0:
-                _set_cap("set_cache_limit", _CACHE_LIMIT)
-                try:
-                    dev = mx.device_info()
-                    rec = (
-                        int(dev.get("max_recommended_working_set_size", 0) or 0)
-                        if isinstance(dev, Mapping)
-                        else 0
-                    )
-                    host = host_phys_memory_bytes(default=0)
-                    if host <= 0 and isinstance(dev, Mapping):
-                        host = int(dev.get("memory_size", 0) or 0)
-                    wired_cap = resolve_safe_wired_limit_bytes(
-                        host_bytes=host,
-                        rec_max_bytes=rec,
-                        respect_env=True,
-                    )
-                    if wired_cap is not None and wired_cap > 0:
-                        _set_cap(
-                            "set_wired_limit",
-                            wired_cap,
-                            zero_is_unset=True,
-                        )
-                except (
-                    AttributeError,
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                    NotImplementedError,
-                ):
-                    pass
+                lifecycle = EngineMemoryLifecycle(
+                    cache_limit_bytes=_CACHE_LIMIT,
+                    apply_wired_limit=True,
+                    respect_env=True,
+                    never_raise_existing=True,
+                    metal_active_fn=_metal_active,
+                    host_memory_bytes_fn=host_phys_memory_bytes,
+                    mx_mod=mx,
+                )
+                lifecycle.enter()
+                _SHARED_LIFECYCLE = lifecycle
             _LIMIT_USERS += 1
             self._active = True
         return self
 
     def __exit__(self, *_):
-        global _LIMIT_USERS
+        global _LIMIT_USERS, _SHARED_LIFECYCLE
         with _LIMIT_LOCK:
             if self._active:
                 self._active = False
                 _LIMIT_USERS -= 1
-                if _LIMIT_USERS == 0:
-                    while _LIMIT_RESTORE:
-                        setter, limit = _LIMIT_RESTORE.pop()
-                        try:
-                            setter(limit)
-                        except (RuntimeError, ValueError, NotImplementedError):
-                            pass
+                if _LIMIT_USERS == 0 and _SHARED_LIFECYCLE is not None:
+                    lifecycle = _SHARED_LIFECYCLE
+                    _SHARED_LIFECYCLE = None
+                    lifecycle.close()
 
 
 @dataclass
@@ -599,6 +567,15 @@ class FastQwen4Engine:
             )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=_CACHE_LIMIT,
+            apply_wired_limit=False,
+            host_bytes=host_phys_memory_bytes(default=0) or None,
+            mx_mod=mx,
+        )
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
         self._closed = False
         self.model = None
         self.vision_model = vision_model
@@ -958,11 +935,30 @@ class FastQwen4Engine:
                 self._ephemeral_suffix_drafter.reset_session()
             return self._ephemeral_suffix_drafter, False
 
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient caches under Mach VM memory pressure (`fs-ae3e`)."""
+        with self._lock:
+            if not getattr(self, "_active_stream", False):
+                sessions = getattr(self, "_session_drafters", None)
+                if sessions is not None:
+                    sessions.clear()
+                self._ephemeral_suffix_drafter = None
+            for rolling_obj in list(getattr(self, "_rolling_cache", {}).values()):
+                ptree = getattr(rolling_obj, "prefix_tree", None)
+                if ptree is not None and callable(getattr(ptree, "clear", None)):
+                    try:
+                        ptree.clear()
+                    except Exception:
+                        pass
+
     def close(self):
         with self._lock:
             self._check_no_active_stream("close")
             if not self._closed:
                 self._closed = True
+                lifecycle = getattr(self, "_memory_lifecycle", None)
+                if lifecycle is not None:
+                    lifecycle.close()
                 for rolling_obj in list(self._rolling_cache.values()):
                     ptree = getattr(rolling_obj, "prefix_tree", None)
                     if ptree is not None and getattr(ptree, "disk_store", None) is not None:
@@ -1591,7 +1587,16 @@ class FastQwen4Engine:
                     )
                     del cache
                 del wave_vis, prefix_snap
-                mx.clear_cache()
+                reclaimer = getattr(self, "_wave_reclaimer", None)
+                if reclaimer is not None:
+                    reclaimer.reclaim(
+                        batch_w=max(1, len(wave_idx)),
+                        n_docs=len(pil_imgs),
+                        max_tokens=int(max_tokens),
+                        mx_mod=mx,
+                    )
+                else:
+                    mx.clear_cache()
         return results
 
     def _resolve_mtp_draft_k(
@@ -3321,10 +3326,17 @@ class FastQwen4Engine:
                     full = raw[:v_full]
                 out_rows.append(full)
                 del cache
-                if ((idx + 1) % eff_bs == 0 or (idx + 1) == n_total) and callable(
-                    getattr(mx, "clear_cache", None)
-                ):
-                    mx.clear_cache()
+                if (idx + 1) % eff_bs == 0 or (idx + 1) == n_total:
+                    reclaimer = getattr(self, "_wave_reclaimer", None)
+                    if reclaimer is not None:
+                        reclaimer.reclaim(
+                            batch_w=eff_bs,
+                            n_docs=n_total,
+                            prompt_tokens=len(ids),
+                            mx_mod=mx,
+                        )
+                    elif callable(getattr(mx, "clear_cache", None)):
+                        mx.clear_cache()
 
             return np.ascontiguousarray(np.stack(out_rows, axis=0), dtype=np.float32)
 

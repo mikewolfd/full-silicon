@@ -49,6 +49,7 @@ from fast_shared.pld_drafter import (
 )
 from fast_shared.suffix_drafter import SessionSuffixTree
 from fast_shared.kv_quant import KVMode, normalize_kv_mode
+from fast_shared.runtime_lessons import EngineMemoryLifecycle, WaveMemoryReclaimer
 from fast_qwen3.kernels import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
 from fast_qwen3.model import DeltaSlotCache, FastQwen3Model, GrowingKVCache, Qwen3Config
 from fast_qwen3.mtp_drafter import verify_draft_sequence_b1
@@ -1679,6 +1680,7 @@ class FastOvisOCREngine:
     ) -> None:
         self._prev_mlx_memory_limit: int | None = None
         self._prev_mlx_cache_limit: int | None = None
+        self._prev_mlx_wired_limit: int | None = None
         self._mlx_budget: Any | None = None
         if apply_memory_limits:
             mem_bytes, cache_bytes, budget = resolve_ocr_mlx_limits(
@@ -1686,10 +1688,23 @@ class FastOvisOCREngine:
                 cache_limit_gb=cache_limit_gb,
             )
             self._mlx_budget = budget
-            if mem_bytes is not None and callable(getattr(mx, "set_memory_limit", None)):
-                self._prev_mlx_memory_limit = int(mx.set_memory_limit(mem_bytes))
-            if cache_bytes is not None and callable(getattr(mx, "set_cache_limit", None)):
-                self._prev_mlx_cache_limit = int(mx.set_cache_limit(cache_bytes))
+            self._memory_lifecycle = EngineMemoryLifecycle(
+                memory_limit_bytes=mem_bytes,
+                cache_limit_bytes=cache_bytes,
+                apply_wired_limit=True,
+                mx_mod=mx,
+            ).enter()
+            self._prev_mlx_memory_limit = self._memory_lifecycle.prev_memory_limit_bytes
+            self._prev_mlx_cache_limit = self._memory_lifecycle.prev_cache_limit_bytes
+            self._prev_mlx_wired_limit = self._memory_lifecycle.prev_wired_limit_bytes
+        else:
+            self._memory_lifecycle = EngineMemoryLifecycle(
+                apply_wired_limit=False,
+                mx_mod=mx,
+            )
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
         if not isinstance(kv_i8, bool) and str(kv_i8).strip().lower() != "auto":
             _ = normalize_kv_mode(kv_i8)
@@ -2068,7 +2083,23 @@ class FastOvisOCREngine:
 
         instruction = str(prompt) if prompt is not None else _default_instruction(strict_md, tmode)
 
-        mx.clear_cache()
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            try:
+                base_cache_mb = (
+                    max(1, self._memory_lifecycle.cache_limit_bytes >> 20)
+                    if getattr(self, "_memory_lifecycle", None) is not None
+                    and self._memory_lifecycle.cache_limit_bytes is not None
+                    else 256
+                )
+                gov.adapt(1, base_cache_limit_mb=base_cache_mb, apply_mlx=True)
+            except Exception:
+                pass
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is not None:
+            reclaimer.reclaim(batch_w=1, n_docs=1, mx_mod=mx)
+        else:
+            mx.clear_cache()
         if hasattr(getattr(self, "lm", None), "set_leading_vocab_slice"):
             self.lm.set_leading_vocab_slice(False)
         t_total0 = time.perf_counter()
@@ -3211,7 +3242,11 @@ class FastOvisOCREngine:
                 conf_session.finish()
             aborted_tokens = len(gen_ids)
             del cache
-            mx.clear_cache()
+            reclaimer = getattr(self, "_wave_reclaimer", None)
+            if reclaimer is not None:
+                reclaimer.reclaim(batch_w=2, n_docs=2, mx_mod=mx)
+            else:
+                mx.clear_cache()
             if crop_box is not None and int(_loop_retry_depth) == 0:
                 retry_action = "retry_uncropped"
                 retry_crop = False
@@ -4200,8 +4235,24 @@ class FastOvisOCREngine:
             return results_b1
 
         # Batched `B >= 2` path: parallel ANE prepass + shared `batched_multimodal_generate` + per-page recovery
-        mx.clear_cache()
         n_items = len(sources)
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            try:
+                base_cache_mb = (
+                    max(1, self._memory_lifecycle.cache_limit_bytes >> 20)
+                    if getattr(self, "_memory_lifecycle", None) is not None
+                    and self._memory_lifecycle.cache_limit_bytes is not None
+                    else 256
+                )
+                gov.adapt(max(1, n_items), base_cache_limit_mb=base_cache_mb, apply_mlx=True)
+            except Exception:
+                pass
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is not None:
+            reclaimer.reclaim(batch_w=max(1, n_items), n_docs=n_items, mx_mod=mx)
+        else:
+            mx.clear_cache()
 
         t_load0 = time.perf_counter()
         raw_imgs = [load_image(src) for src in sources]
@@ -5093,13 +5144,25 @@ class FastOvisOCREngine:
                 native_pdf_texts=nat_hints if any(nat_hints) else None,
             )
 
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient cross-page suffix state under Mach VM memory pressure (`fs-ae3e`)."""
+        if not getattr(self, "_doc_suffix_active", False):
+            self.reset_document_suffix_tree()
+
     def close(self) -> None:
-        """Clear MLX caches and restore any host memory/cache limits applied at init."""
+        """Clear MLX caches and restore any host memory/cache/wired limits applied at init."""
         self.reset_document_suffix_tree()
         worker = getattr(self, "_confidence_worker", None)
         if worker is not None:
             worker.close()
             self._confidence_worker = None
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close(clear_cache=True)
+            self._prev_mlx_memory_limit = None
+            self._prev_mlx_cache_limit = None
+            self._prev_mlx_wired_limit = None
+            return
         prev_mem = getattr(self, "_prev_mlx_memory_limit", None)
         if prev_mem is not None and callable(getattr(mx, "set_memory_limit", None)):
             mx.set_memory_limit(int(prev_mem))

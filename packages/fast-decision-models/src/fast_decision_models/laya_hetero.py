@@ -343,12 +343,18 @@ class LayaMlxGpuBackend(LayaTokenizerHelper):
             max_len=max_len,
         )
 
-        set_cache = getattr(mx, "set_cache_limit", None)
-        if callable(set_cache):
-            try:
-                self._prev_cache_limit = int(set_cache(_LAYA_GPU_CACHE_LIMIT_BYTES))
-            except Exception:
-                self._prev_cache_limit = None
+        from fast_shared.runtime_lessons import EngineMemoryLifecycle
+
+        # Preserve Row 136 512 MiB cache cap while applying safe wired limit & Mach VM governor.
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=_LAYA_GPU_CACHE_LIMIT_BYTES,
+            apply_wired_limit=True,
+            mx_mod=mx,
+        ).enter()
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._prev_cache_limit = self._memory_lifecycle.prev_cache_limit_bytes
+        self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
 
         try:
             raw_w = mx.load(str(snap / "model.safetensors"))
@@ -370,6 +376,12 @@ class LayaMlxGpuBackend(LayaTokenizerHelper):
         if getattr(self, "_limits_restored", True):
             return
         self._limits_restored = True
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close()
+            self._prev_cache_limit = None
+            self._prev_wired_limit = None
+            return
         if self._prev_cache_limit is not None:
             set_cache = getattr(self._mx, "set_cache_limit", None)
             if callable(set_cache):
@@ -402,8 +414,26 @@ class LayaMlxGpuBackend(LayaTokenizerHelper):
         lanes = _pack_laya_segments(encoded_items, range(n_items), lane_cap=self.pack_seq_len)
         lanes.sort(key=lambda ln: sum(len(encoded_items[i]["ids"]) for i in ln))
 
-        for w0 in range(0, len(lanes), self.batch_size):
-            sub_lanes = lanes[w0 : w0 + self.batch_size]
+        eff_bs = max(1, int(self.batch_size))
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            try:
+                # Preserve Row 136 512 MiB cache cap on healthy batches.
+                eff_bs = max(
+                    1,
+                    int(
+                        gov.adapt(
+                            eff_bs,
+                            base_cache_limit_mb=_LAYA_GPU_CACHE_LIMIT_BYTES >> 20,
+                            apply_mlx=True,
+                        ).b_slots
+                    ),
+                )
+            except Exception:
+                pass
+
+        for w0 in range(0, len(lanes), eff_bs):
+            sub_lanes = lanes[w0 : w0 + eff_bs]
             ids_mx, pos_mx, qt_mx, full_m, swa_m, m_meta = _build_laya_packed_batch_tensors(
                 mx,
                 np,

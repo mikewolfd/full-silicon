@@ -1539,6 +1539,21 @@ class FastQwen4RollingEngine:
         )
         model = self.engine.model
         eff_b_slots = min(self.b_slots, n_docs)
+        gov = getattr(self.engine, "_memory_governor", None)
+        if gov is not None and eff_b_slots >= 1:
+            try:
+                eff_b_slots = max(
+                    1,
+                    int(
+                        gov.adapt(
+                            eff_b_slots,
+                            base_cache_limit_mb=256,
+                            apply_mlx=True,
+                        ).b_slots
+                    ),
+                )
+            except Exception:
+                pass
         resolve_idx = getattr(self.engine, "resolve_indexer_mode", None)
         if callable(resolve_idx):
             eff_idx_mode = resolve_idx(pass_capacity, b_slots=eff_b_slots)
@@ -2187,6 +2202,14 @@ class FastQwen4RollingEngine:
                     self._after_wave_hook(self)
         finally:
             self._active_pass = None
+            reclaimer = getattr(self.engine, "_wave_reclaimer", None)
+            if reclaimer is not None:
+                reclaimer.reclaim(
+                    batch_w=1,
+                    n_docs=1,
+                    clear_mlx_on_small_batch=False,
+                    mx_mod=mx,
+                )
 
         return [item for item in results if item is not None]
 
@@ -2501,8 +2524,19 @@ class FastQwen4RollingEngine:
                 rng_doc_indices=think_doc_indices,
             )
 
-            # Release Pass 1 resources and clear MLX cache once before Pass 2.
-            mx.clear_cache()
+            # Release Pass 1 resources via WaveMemoryReclaimer before Pass 2.
+            reclaimer = getattr(self.engine, "_wave_reclaimer", None)
+            if reclaimer is not None:
+                reclaimer.reclaim(
+                    batch_w=max(1, min(self.b_slots, len(p1_prompts))),
+                    n_docs=len(p1_prompts),
+                    cap_full=p1_cap,
+                    prompt_tokens=sum(len(p) for p in p1_prompts),
+                    force_metal_clear=True,
+                    mx_mod=mx,
+                )
+            else:
+                mx.clear_cache()
 
             final_items: list[GenerationItem | None] = [None] * n_docs
             p2_doc_indices: list[int] = []

@@ -4,12 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
 from typing import Any
+
+from fast_shared.hf import (
+    DEFAULT_SHA256_MANIFEST_FILENAME,
+    compute_file_sha256,
+    core_model_manifest_files as _core_model_manifest_files,
+    find_local_hf_snapshot,
+    hf_hub_roots as _hub_roots,
+    is_complete_model_dir as _is_complete_ocr_model_dir,
+    verify_model_sha256_manifest as _shared_verify_model_sha256_manifest,
+    write_model_sha256_manifest as _shared_write_model_sha256_manifest,
+)
 
 DEFAULT_OVIS_REPO: str = "mlx-community/OvisOCR2-8bit"
 DEFAULT_OVIS_GFM_REPO: str = "mikewolfd/OvisOCR2-8bit-gfm"
@@ -24,7 +33,7 @@ DEFAULT_OVIS_GFM_REPO: str = "mikewolfd/OvisOCR2-8bit-gfm"
 OVIS3_SOURCE_REPO: str = "ATH-MaaS/OvisOCR3"
 OVIS3_MODEL_DIR_ENV: str = "FAST_OCR_OVIS3_MODEL_DIR"
 OVIS3_LOCAL_DIRNAME: str = "ovisocr3_8bit"
-OVIS3_MANIFEST_FILENAME: str = "sha256_manifest.json"
+OVIS3_MANIFEST_FILENAME: str = DEFAULT_SHA256_MANIFEST_FILENAME
 OVIS3_CONVERSION_RECIPE: dict[str, Any] = {
     "source_repo": OVIS3_SOURCE_REPO,
     "q_bits": 8,
@@ -82,57 +91,6 @@ _DEFAULT_OVIS_PRESETS: frozenset[str] = frozenset({"", "ovis"})
 _BASE_OVIS_PRESETS: frozenset[str] = frozenset({"", "ovis", "ovisocr2", "ovis2"})
 
 
-def _hub_roots() -> tuple[Path, ...]:
-    roots: list[Path] = []
-    hub_cache = os.environ.get("HF_HUB_CACHE", "").strip()
-    if hub_cache:
-        roots.append(Path(hub_cache).expanduser())
-    hf_home = os.environ.get("HF_HOME", "").strip()
-    if hf_home:
-        roots.append(Path(hf_home).expanduser() / "hub")
-    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-    deduped: list[Path] = []
-    seen: set[Path] = set()
-    for root in roots:
-        if root not in seen:
-            seen.add(root)
-            deduped.append(root)
-    return tuple(deduped)
-
-
-def _is_complete_ocr_model_dir(path: Path) -> bool:
-    return (
-        path.is_dir()
-        and (path / "config.json").is_file()
-        and (path / "tokenizer.json").is_file()
-        and any(path.glob("*.safetensors"))
-    )
-
-
-def compute_file_sha256(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
-    """Stream a file in chunks and return its lowercase SHA-256 hex digest."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as fh:
-        while True:
-            chunk = fh.read(chunk_size)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _core_model_manifest_files(model_dir: Path) -> list[str]:
-    """Return sorted relative core model filenames to include in a SHA-256 manifest."""
-    names: list[str] = []
-    for fixed in ("config.json", "tokenizer.json", "model.safetensors.index.json"):
-        if (model_dir / fixed).is_file():
-            names.append(fixed)
-    for st in sorted(model_dir.glob("*.safetensors")):
-        if st.is_file():
-            names.append(st.name)
-    return sorted(dict.fromkeys(names))
-
-
 def write_model_sha256_manifest(
     model_dir: Path | str,
     *,
@@ -140,31 +98,14 @@ def write_model_sha256_manifest(
     recipe: Mapping[str, Any] | None = None,
     manifest_name: str = OVIS3_MANIFEST_FILENAME,
 ) -> Path:
-    """Compute SHA-256 checksums for core model files and atomically write `sha256_manifest.json`."""
-    root = Path(model_dir).expanduser().resolve()
-    if not _is_complete_ocr_model_dir(root):
-        raise FileNotFoundError(f"Cannot write SHA-256 manifest for incomplete OCR model directory: {root}")
-    rel_files = _core_model_manifest_files(root)
-    files_map = {rel: compute_file_sha256(root / rel) for rel in rel_files}
-    payload: dict[str, Any] = {
-        "schema_version": 1,
-        "source_repo": source_repo,
-        "recipe": dict(recipe) if recipe is not None else dict(OVIS3_CONVERSION_RECIPE),
-        "files": files_map,
-    }
-    manifest_path = root / manifest_name
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{manifest_name}.", suffix=".tmp", dir=str(root))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp_path, manifest_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return manifest_path
+    """Compute SHA-256 checksums for core OCR model files and atomically write `sha256_manifest.json`."""
+    return _shared_write_model_sha256_manifest(
+        model_dir,
+        source_repo=source_repo,
+        recipe=dict(recipe) if recipe is not None else dict(OVIS3_CONVERSION_RECIPE),
+        manifest_name=manifest_name,
+        complete_validator=_is_complete_ocr_model_dir,
+    )
 
 
 def verify_model_sha256_manifest(
@@ -174,107 +115,18 @@ def verify_model_sha256_manifest(
     require_manifest: bool = False,
     manifest_name: str = OVIS3_MANIFEST_FILENAME,
 ) -> dict[str, Any]:
-    """Verify core model files against `expected_hashes` or `<model_dir>/sha256_manifest.json`."""
-    root = Path(model_dir).expanduser().resolve()
-    complete = _is_complete_ocr_model_dir(root)
-    manifest_path = root / manifest_name
-    manifest_present = manifest_path.is_file()
-
-    expected_map: dict[str, str] = {}
-    if expected_hashes is not None:
-        expected_map = {str(k): str(v).strip().lower() for k, v in expected_hashes.items()}
-    elif manifest_present:
-        try:
-            raw_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            return {
-                "ok": False,
-                "verified": False,
-                "manifest_present": True,
-                "checked_files": 0,
-                "mismatches": [],
-                "missing": [],
-                "digests": {},
-                "error": f"Failed to parse {manifest_name}: {exc}",
-            }
-        raw_files = raw_doc.get("files") if isinstance(raw_doc, Mapping) else None
-        if not isinstance(raw_files, Mapping) or not raw_files:
-            return {
-                "ok": False,
-                "verified": False,
-                "manifest_present": True,
-                "checked_files": 0,
-                "mismatches": [],
-                "missing": [],
-                "digests": {},
-                "error": f"Invalid or empty `files` mapping in {manifest_name}",
-            }
-        expected_map = {str(k): str(v).strip().lower() for k, v in raw_files.items()}
-    else:
-        if require_manifest:
-            return {
-                "ok": False,
-                "verified": False,
-                "manifest_present": False,
-                "checked_files": 0,
-                "mismatches": [],
-                "missing": [manifest_name],
-                "digests": {},
-                "error": f"{manifest_name} not found in {root}",
-            }
-        return {
-            "ok": complete,
-            "verified": False,
-            "manifest_present": False,
-            "checked_files": 0,
-            "mismatches": [],
-            "missing": [] if complete else ["incomplete_model_dir"],
-            "digests": {},
-        }
-
-    missing: list[str] = []
-    mismatches: list[dict[str, str]] = []
-    digests: dict[str, str] = {}
-    for rel, exp in sorted(expected_map.items()):
-        rel_path = Path(rel)
-        if rel_path.is_absolute() or ".." in rel_path.parts:
-            mismatches.append({"file": rel, "expected": exp, "actual": "<invalid-path>"})
-            continue
-        target = (root / rel_path).resolve()
-        try:
-            target.relative_to(root)
-        except ValueError:
-            mismatches.append({"file": rel, "expected": exp, "actual": "<outside-model-dir>"})
-            continue
-        if not target.is_file():
-            missing.append(rel)
-            continue
-        actual = compute_file_sha256(target)
-        digests[rel] = actual
-        if actual != exp:
-            mismatches.append({"file": rel, "expected": exp, "actual": actual})
-
-    ok = complete and len(expected_map) > 0 and not missing and not mismatches
-    return {
-        "ok": ok,
-        "verified": ok,
-        "manifest_present": manifest_present,
-        "checked_files": len(digests),
-        "mismatches": mismatches,
-        "missing": missing,
-        "digests": digests,
-    }
+    """Verify core OCR model files against `expected_hashes` or `<model_dir>/sha256_manifest.json`."""
+    return _shared_verify_model_sha256_manifest(
+        model_dir,
+        expected_hashes=expected_hashes,
+        require_manifest=require_manifest,
+        manifest_name=manifest_name,
+        complete_validator=_is_complete_ocr_model_dir,
+    )
 
 
 def _find_local_hf_snapshot(repo_id: str) -> Path | None:
-    slug = "models--" + repo_id.replace("/", "--")
-    for hub_root in _hub_roots():
-        hub_snaps = hub_root / slug / "snapshots"
-        if hub_snaps.is_dir():
-            for snap in reversed(sorted(s for s in hub_snaps.iterdir() if s.is_dir())):
-                if _is_complete_ocr_model_dir(snap):
-                    return snap.resolve()
-    return None
+    return find_local_hf_snapshot(repo_id, validator=_is_complete_ocr_model_dir)
 
 
 def _env_truthy(name: str) -> bool:
@@ -301,7 +153,7 @@ def _resolve_staged_dir(
     *,
     anchor_file: str | Path | None = None,
 ) -> Path | None:
-    """Return a locally staged checkpoint: `$env_var` (must be complete), Hub snapshot, `$HOME/.cache/fast-silicon/<name>`, or `resolve_home()`."""
+    """Return a locally staged checkpoint: `$env_var` (must be complete), Hub snapshot, `$FAST_ARTIFACTS_ROOT`, `$HOME/.cache/fast-silicon/<name>`, or `resolve_home()`."""
     env_dir = os.environ.get(env_var, "").strip()
     if env_dir:
         cand = Path(env_dir).expanduser()
@@ -312,6 +164,18 @@ def _resolve_staged_dir(
         local_snap = _find_local_hf_snapshot(hub_repo)
         if local_snap is not None:
             return local_snap
+    art_root_env = os.environ.get("FAST_ARTIFACTS_ROOT", "").strip()
+    if art_root_env:
+        art_root = Path(art_root_env).expanduser()
+        for art_cand in (
+            art_root / "fast-ocr" / "artifacts" / "models" / local_dirname,
+            art_root / "fast-ocr" / "artifacts" / local_dirname,
+            art_root / "fast-ocr" / local_dirname,
+            art_root / "models" / local_dirname,
+            art_root / local_dirname,
+        ):
+            if _is_complete_ocr_model_dir(art_cand):
+                return art_cand.resolve()
     cache_cand = Path.home() / ".cache" / "fast-silicon" / local_dirname
     if _is_complete_ocr_model_dir(cache_cand):
         return cache_cand.resolve()

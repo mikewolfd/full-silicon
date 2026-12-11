@@ -1392,23 +1392,19 @@ class KevMlxBackend:
             max_rec = int(dev_info.get("max_recommended_working_set_size", 0))
         except Exception:
             pass
-        try:
-            from fast_shared.bench import apply_safe_wired_limit
+        from fast_shared.runtime_lessons import EngineMemoryLifecycle
 
-            _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(
-                host_bytes=host_mem_bytes or None,
-                rec_max_bytes=max_rec or None,
-                mx_mod=mx,
-            )
-        except Exception:
-            self._prev_wired_limit = None
-
-        set_cache = getattr(mx, "set_cache_limit", None)
-        if callable(set_cache):
-            try:
-                self._prev_cache_limit = int(set_cache(_KEV_CACHE_LIMIT_BYTES))
-            except Exception:
-                self._prev_cache_limit = None
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=_KEV_CACHE_LIMIT_BYTES,
+            apply_wired_limit=True,
+            host_bytes=host_mem_bytes or None,
+            rec_max_bytes=max_rec or None,
+            mx_mod=mx,
+        ).enter()
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._prev_wired_limit = self._memory_lifecycle.prev_wired_limit_bytes
+        self._prev_cache_limit = self._memory_lifecycle.prev_cache_limit_bytes
 
         default_max_br = 16 if (0 < host_mem_bytes <= (24 << 30)) else 32
         self.max_branch_batch = max(1, int(max_branch_batch or default_max_br))
@@ -1422,6 +1418,8 @@ class KevMlxBackend:
             profile=self.profile,
             prefix_admission_min_hits=prefix_admission_min_hits,
         )
+        if self._owns_prefix_tree and self.prefix_tree is not None:
+            self._memory_lifecycle.register_shed_callback(self.shed_prefix_cache)
 
         try:
             if is_local_staged:
@@ -1547,6 +1545,16 @@ class KevMlxBackend:
         self._limits_restored = True
         mx = self._mx
         if mx is None:
+            self._prev_wired_limit = None
+            self._prev_cache_limit = None
+            lifecycle = getattr(self, "_memory_lifecycle", None)
+            if lifecycle is not None:
+                lifecycle._mx_mod = None
+                lifecycle.close()
+            return
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close()
             self._prev_wired_limit = None
             self._prev_cache_limit = None
             return
@@ -1691,6 +1699,20 @@ class KevMlxBackend:
 
     def _maybe_clear_wave_cache(self) -> None:
         mx = self._mx
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            try:
+                gov.adapt(
+                    max(1, int(getattr(self, "batch_docs", 1))),
+                    base_cache_limit_mb=_KEV_CACHE_LIMIT_BYTES >> 20,
+                    apply_mlx=True,
+                )
+            except Exception:
+                pass
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is not None:
+            reclaimer.reclaim(batch_w=1, n_docs=1, mx_mod=mx)
+            return
         get_cache_mem = getattr(mx, "get_cache_memory", None)
         if callable(get_cache_mem):
             try:

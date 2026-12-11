@@ -3390,6 +3390,9 @@ class _SubprocessStreamDispatcher:
             self._closed = True
 
 
+_DEFAULT_MEMORY_GUARD: Any = object()
+
+
 class RollingOpenAIChatAdapter(OpenAIChatAdapter):
     """``OpenAIChatAdapter`` wired to ``ContinuousStreamingDispatcher`` + SALT 429 admission.
 
@@ -3411,7 +3414,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
         per_stream_mem_gib: float = 0.0,
         retry_after_sec: int = DEFAULT_RETRY_AFTER_SEC,
         free_mem_reader: Callable[[], float | None] | None = None,
-        memory_guard: DeviceMemoryGuard | None = None,
+        memory_guard: DeviceMemoryGuard | None = _DEFAULT_MEMORY_GUARD,
         model_name: str | None = None,
         owned_by: str = "local",
         extra_key: str = "fast_chat",
@@ -3439,14 +3442,26 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
             prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
             include_agx_telemetry=include_agx_telemetry,
         )
-        if dispatcher is not None:
-            self.dispatcher: Any = dispatcher
-        elif (
+        use_subproc_dispatcher = (
             backend is None
             and _has_lifecycle_api(engine)
             and not _has_inprocess_slot_model(engine)
             and callable(getattr(engine, "generate_chat_stream", None))
-        ):
+        )
+        if memory_guard is _DEFAULT_MEMORY_GUARD:
+            if use_subproc_dispatcher:
+                eff_memory_guard: DeviceMemoryGuard | None = None
+            else:
+                eff_memory_guard = DeviceMemoryGuard()
+                try:
+                    eff_memory_guard.arm()
+                except Exception:
+                    pass
+        else:
+            eff_memory_guard = memory_guard
+        if dispatcher is not None:
+            self.dispatcher: Any = dispatcher
+        elif use_subproc_dispatcher:
             self.dispatcher = _SubprocessStreamDispatcher(
                 engine,
                 max_concurrent_streams=max_concurrent_streams,
@@ -3454,7 +3469,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
                 per_stream_mem_gib=per_stream_mem_gib,
                 retry_after_sec=retry_after_sec,
                 free_mem_reader=free_mem_reader,
-                memory_guard=memory_guard,
+                memory_guard=eff_memory_guard,
             )
         else:
             self.dispatcher = ContinuousStreamingDispatcher(
@@ -3465,7 +3480,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
                 per_stream_mem_gib=per_stream_mem_gib,
                 retry_after_sec=retry_after_sec,
                 free_mem_reader=free_mem_reader,
-                memory_guard=memory_guard,
+                memory_guard=eff_memory_guard,
                 engine_lock=self.batcher._engine_lock,
             )
         if prefix_disk_dir is not None:
