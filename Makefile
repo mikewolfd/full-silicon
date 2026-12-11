@@ -241,6 +241,7 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_gpt_oss_packager_cpu.py \
 		packages/fast-gpt-oss/tests/test_gpt_oss_120b_model_cpu.py \
 		packages/fast-gpt-oss/tests/test_gpt_oss_rolling_and_swa_chunk_cpu.py \
+		packages/fast-gpt-oss/tests/test_gpt_oss_120b_engine_cli_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1a=$$?; \
 	echo "==> [test-cpu 1b/7] qwen3 / qwen4 / ocr / gemma4 / repo CPU suites"; \
