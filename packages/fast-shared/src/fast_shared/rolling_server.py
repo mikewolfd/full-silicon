@@ -2529,18 +2529,30 @@ class GptOssRollingSlotBackend:
         matcher = st.req.matcher
         is_np = isinstance(row_obj, np.ndarray)
 
-        def _lazy_f32_row() -> np.ndarray:
-            if is_np:
-                arr = np.asarray(row_obj, dtype=np.float32).reshape(-1)
-            else:
-                import mlx.core as mx
+        raw_holder: list[np.ndarray | None] = [None]
+        pen_holder: list[np.ndarray | None] = [None]
 
-                r_f32 = row_obj.reshape(-1).astype(mx.float32)  # guard: allow-fp32
-                mx.eval(r_f32)  # guard: allow-eval
-                arr = np.asarray(r_f32, dtype=np.float32)
-            if penalties:
-                arr, _ = apply_loop_breaker_penalties_1d(arr, self._map_penalties_to_row(penalties, len(arr)))
-            return arr
+        def _raw_f32_row() -> np.ndarray:
+            if raw_holder[0] is None:
+                if is_np:
+                    raw_holder[0] = np.asarray(row_obj, dtype=np.float32).reshape(-1)
+                else:
+                    import mlx.core as mx
+
+                    r_f32 = row_obj.reshape(-1).astype(mx.float32)  # guard: allow-fp32
+                    mx.eval(r_f32)  # guard: allow-eval
+                    raw_holder[0] = np.asarray(r_f32, dtype=np.float32)
+            return raw_holder[0]
+
+        def _lazy_f32_row() -> np.ndarray:
+            if pen_holder[0] is None:
+                arr = _raw_f32_row()
+                if penalties:
+                    arr, _ = apply_loop_breaker_penalties_1d(
+                        arr, self._map_penalties_to_row(penalties, len(arr))
+                    )
+                pen_holder[0] = arr
+            return pen_holder[0]
 
         if grammar is None:
             if st.req.temperature <= 0.0 and not penalties:
@@ -2577,14 +2589,7 @@ class GptOssRollingSlotBackend:
                 am = mx.argmax(row_obj.reshape(-1))
                 mx.eval(am)  # guard: allow-eval
                 top1_new = int(am.item())
-            row_holder: list[np.ndarray | None] = [None]
-
-            def _cached_row() -> np.ndarray:
-                if row_holder[0] is None:
-                    row_holder[0] = _lazy_f32_row()
-                return row_holder[0]
-
-            row_getter = _cached_row
+            row_getter = _lazy_f32_row
 
         hf_2d = getattr(self.model, "_last_hf_2d", None)
         comp_full = getattr(self.model, "compute_full_logits_1d", None)
@@ -2594,7 +2599,8 @@ class GptOssRollingSlotBackend:
         def _full_logits_cb() -> np.ndarray | None:
             if not (has_cold and callable(comp_full)):
                 return None
-            full = comp_full(row_getter(), row_idx=row_idx, hf_2d=hf_2d)
+            # Pass unpenalized raw pruned logits so hot tokens are penalized exactly once.
+            full = comp_full(_raw_f32_row(), row_idx=row_idx, hf_2d=hf_2d)
             if full is not None and penalties:
                 full, _ = apply_loop_breaker_penalties_1d(full, penalties)
             return full
@@ -2602,8 +2608,10 @@ class GptOssRollingSlotBackend:
         def _full_cand_cb(cids: np.ndarray) -> np.ndarray | None:
             if not (has_cold and callable(comp_cand)):
                 return None
-            out_c = comp_cand(cids, row_getter(), row_idx=row_idx, hf_2d=hf_2d)
+            # Pass unpenalized raw pruned logits so hot tokens are penalized exactly once.
+            out_c = comp_cand(cids, _raw_f32_row(), row_idx=row_idx, hf_2d=hf_2d)
             if out_c is not None and penalties:
+                out_c = np.array(out_c, copy=True)
                 for idx_c, cid in enumerate(cids):
                     p_val = penalties.get(int(cid))
                     if p_val is not None:
@@ -2956,18 +2964,19 @@ class GptOssRollingSlotBackend:
                     for i, sid in enumerate(self._batch_slot_ids)
                     if sid in live_set and len(self._slots[sid].pending_input) <= 1
                 ]
-                for i, sid in enumerate(self._batch_slot_ids):
-                    if sid in live_set and len(self._slots[sid].pending_input) > 1:
-                        st = self._slots[sid]
-                        max_rem = max(1, st.req.max_tokens - len(st.gen_toks))
-                        st.private_cache = self.model.extract_b1_cache(bc, i, max_rem)
                 if len(keep_pairs) <= 1:
                     self._unpack_batch_cache_to_private(
                         drop_sids={sid for sid in self._batch_slot_ids if sid not in live_set}
                     )
-                elif len(keep_pairs) < len(self._batch_slot_ids):
-                    self.model.compact_batch_cache(bc, [i for i, _ in keep_pairs])
-                    self._batch_slot_ids = [sid for _, sid in keep_pairs]
+                else:
+                    for i, sid in enumerate(self._batch_slot_ids):
+                        if sid in live_set and len(self._slots[sid].pending_input) > 1:
+                            st = self._slots[sid]
+                            max_rem = max(1, st.req.max_tokens - len(st.gen_toks))
+                            st.private_cache = self.model.extract_b1_cache(bc, i, max_rem)
+                    if len(keep_pairs) < len(self._batch_slot_ids):
+                        self.model.compact_batch_cache(bc, [i for i, _ in keep_pairs])
+                        self._batch_slot_ids = [sid for _, sid in keep_pairs]
 
         # Admit into Hydragen v2 batched decode when >= max(2, max_slots // 4) eligible FP16 slots are active.
         if self._batch_cache is None and self._batching_enabled():

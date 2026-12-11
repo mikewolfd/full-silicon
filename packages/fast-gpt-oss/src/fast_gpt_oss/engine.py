@@ -641,8 +641,18 @@ class FastGptOssEngine:
         to_eval: list[Any] = []
         for lc in c1:
             if lc["is_full"]:
-                k_out = mx.contiguous(lc["k"][0, :, :l_sys, :])
-                v_out = mx.contiguous(lc["v"][0, :, :l_sys, :])
+                qc = lc.get("qcache")
+                if qc is not None:
+                    k_dq, v_dq = qc.fetch_dequantized(out_dtype=mx.float16)
+                    bank = lc.get("quarot_bank")
+                    if bank is not None:
+                        k_dq = bank.transform(k_dq, inverse=True).astype(mx.float16)
+                        v_dq = bank.transform(v_dq, inverse=True).astype(mx.float16)
+                    k_out = mx.contiguous(k_dq[0, :, :l_sys, :])
+                    v_out = mx.contiguous(v_dq[0, :, :l_sys, :])
+                else:
+                    k_out = mx.contiguous(lc["k"][0, :, :l_sys, :])
+                    v_out = mx.contiguous(lc["v"][0, :, :l_sys, :])
                 sys_kv.append({"is_full": True, "k": k_out, "v": v_out, "swa_len": 0})
                 to_eval.extend((k_out, v_out))
             else:
@@ -692,7 +702,13 @@ class FastGptOssEngine:
             mx.eval(*to_eval)
         return {"L_sys": reused, "layers": layers}
 
-    def _restore_b1_cache_from_match(self, match: PrefixMatch, max_full_len: int) -> list[dict[str, Any]]:
+    def _restore_b1_cache_from_match(
+        self,
+        match: PrefixMatch,
+        max_full_len: int,
+        *,
+        kv_mode: str = "auto",
+    ) -> list[dict[str, Any]]:
         """Allocate a mutable `B=1` KV cache and restore `PrefixTree` chunks + SWA snapshots directly."""
         import mlx.core as mx
 
@@ -700,24 +716,40 @@ class FastGptOssEngine:
         ct = int(self.prefix_tree.chunk_tokens) if self.prefix_tree is not None else DEFAULT_CHUNK_TOKENS
         swa = int(self.model.swa)
         valid_swa = min(reused, swa)
-        c1 = self.model.make_b1_cache(max(1, int(max_full_len)))
+        cap_len = max(1, int(max_full_len))
+        try:
+            c1 = self.model.make_b1_cache(cap_len, kv_mode=kv_mode)
+        except TypeError:
+            c1 = self.model.make_b1_cache(cap_len)
         full_idx = 0
         swa_idx = 0
         to_eval: list[Any] = []
         for lc in c1:
             if lc["is_full"]:
-                if len(match.chunks) == 1:
-                    k_src, v_src = match.chunks[0][full_idx]
-                    lc["k"][0, :, :reused, :] = k_src
-                    lc["v"][0, :, :reused, :] = v_src
+                qc = lc.get("qcache")
+                if qc is not None:
+                    bank = lc.get("quarot_bank")
+                    for ch in match.chunks:
+                        k_in = ch[full_idx][0][None, ...]
+                        v_in = ch[full_idx][1][None, ...]
+                        if bank is not None:
+                            k_in = bank.transform(k_in)
+                            v_in = bank.transform(v_in)
+                        qc.write(k_in, v_in)
+                    lc["pos"] = int(qc.offset)
                 else:
-                    for ch_i, ch in enumerate(match.chunks):
-                        c0 = ch_i * ct
-                        c1_end = c0 + ct
-                        lc["k"][0, :, c0:c1_end, :] = ch[full_idx][0]
-                        lc["v"][0, :, c0:c1_end, :] = ch[full_idx][1]
-                lc["pos"] = reused
-                to_eval.extend((lc["k"], lc["v"]))
+                    if len(match.chunks) == 1:
+                        k_src, v_src = match.chunks[0][full_idx]
+                        lc["k"][0, :, :reused, :] = k_src
+                        lc["v"][0, :, :reused, :] = v_src
+                    else:
+                        for ch_i, ch in enumerate(match.chunks):
+                            c0 = ch_i * ct
+                            c1_end = c0 + ct
+                            lc["k"][0, :, c0:c1_end, :] = ch[full_idx][0]
+                            lc["v"][0, :, c0:c1_end, :] = ch[full_idx][1]
+                    lc["pos"] = reused
+                    to_eval.extend((lc["k"], lc["v"]))
                 full_idx += 1
             else:
                 k_swa, v_swa = match.snapshot[swa_idx]
@@ -931,7 +963,7 @@ class FastGptOssEngine:
             if int(match.reused_tokens) == len(ids_list):
                 sp = self._build_sp_from_match(match)
                 return sp, time.perf_counter() - t0, True
-            c1 = self._restore_b1_cache_from_match(match, max_full_len=len(ids_list))
+            c1 = self._restore_b1_cache_from_match(match, max_full_len=len(ids_list), kv_mode="fp16")
             start_pos = int(match.reused_tokens)
             depth = len(match.keys)
             if n_full_chunks > depth and ptree.should_write_snapshots():
@@ -970,7 +1002,10 @@ class FastGptOssEngine:
             sp = self.model.compute_shared_prefix(ids_list)
             return sp, time.perf_counter() - t0, False
 
-        c1 = self.model.make_b1_cache(len(ids_list))
+        try:
+            c1 = self.model.make_b1_cache(len(ids_list), kv_mode="fp16")
+        except TypeError:
+            c1 = self.model.make_b1_cache(len(ids_list))
         start_pos = self._publish_chunks_into_tree(
             ptree,
             ids_list,

@@ -1248,6 +1248,7 @@ def _get_dequant_active_kernel(
     uint N = params[1];
     uint K = params[2];
     uint n_g128 = params[3];
+    uint E_total = params[4];
 
     uint tid = thread_position_in_threadgroup.x;
     threadgroup half2 pal_tg[256];
@@ -1255,9 +1256,8 @@ def _get_dequant_active_kernel(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint word_global = thread_position_in_grid.x;
-    uint total_rows = E_act * N;
-    uint total_words = total_rows * n_g128 * 8u;
-    if (word_global >= total_words) return;
+    size_t total_words = (size_t)E_act * (size_t)N * (size_t)n_g128 * 8u;
+    if ((size_t)word_global >= total_words) return;
 
     uint wi = word_global & 7u;
     uint grp_local = word_global >> 3;
@@ -1266,12 +1266,13 @@ def _get_dequant_active_kernel(
     uint e_local = row_local / N;
     uint n_idx = row_local - e_local * N;
     uint exp_id = active_experts[e_local];
+    if (exp_id >= E_total) return;
 
     size_t src_grp = ((size_t)exp_id * (size_t)N + (size_t)n_idx) * (size_t)n_g128 + (size_t)g;
     size_t p_base = src_grp * 8u;
     uint m_word = meta[src_grp];
-    uint w_lo = packed[p_base + wi];
-    uint w_hi = (wi < 7u) ? packed[p_base + wi + 1u] : (m_word & {bmask_hex});
+    uint w_lo = packed[p_base + (size_t)wi];
+    uint w_hi = (wi < 7u) ? packed[p_base + (size_t)wi + 1u] : (m_word & {bmask_hex});
     float sc = float(as_type<half>(ushort(m_word >> 16)));
 
     uint P, Bp;
@@ -1280,7 +1281,7 @@ def _get_dequant_active_kernel(
     uchar4 io = as_type<uchar4>(((P >> 4u) & 0x0F0F0F0Fu) | (Bp & 0xF0F0F0F0u));
 
     uint col = g * 128u + wi * 16u;
-    device T* out_row = out + (size_t)row_local * K;
+    device T* out_row = out + (size_t)row_local * (size_t)K;
 {chr(10).join(store_blocks)}
 """
     kern = mx.fast.metal_kernel(
@@ -1323,12 +1324,16 @@ def dequantize_xor_trellis_active_experts_metal(
     if e_act == 0 or n_dim == 0:
         return mx.zeros((e_act, n_dim, k_dim), dtype=out_dtype)
 
+    # Validate bounds consistently on BOTH CPU and Metal GPU paths BEFORE uint32 cast.
+    act_np = np.asarray(act_mx, dtype=np.int64)
+    min_exp = int(np.min(act_np))
+    max_exp = int(np.max(act_np))
+    if min_exp < 0 or max_exp >= e_dim:
+        raise IndexError(
+            f"active_experts indices out of bounds for E={e_dim}: [{min_exp}, {max_exp}]"
+        )
+
     if not _metal_active(mx):
-        act_np = np.asarray(act_mx, dtype=np.int64)
-        if int(np.min(act_np)) < 0 or int(np.max(act_np)) >= e_dim:
-            raise IndexError(
-                f"active_experts indices out of bounds for E={e_dim}: [{int(np.min(act_np))}, {int(np.max(act_np))}]"
-            )
         p_np = np.asarray(packed, dtype=np.uint32)
         m_np = np.asarray(meta, dtype=np.uint32)
         if is_2d:
@@ -1337,6 +1342,14 @@ def dequantize_xor_trellis_active_experts_metal(
         w_f32 = dequantize_xor_trellis_np(p_np[act_np], m_np[act_np], K=k_dim, L=depth)
         return mx.array(w_f32, dtype=out_dtype)
 
+    total_words = e_act * n_dim * n_g128 * XORT_G128_PACKED_WORDS
+    grid_x = ((total_words + 255) // 256) * 256
+    if grid_x > 0xFFFFFFFF or max(e_act, n_dim, k_dim, n_g128, e_dim) > 0xFFFFFFFF:
+        raise ValueError(
+            f"Active-expert dequant launch exceeds uint32 grid limit: "
+            f"E_act={e_act}, N={n_dim}, K={k_dim}, total_words={total_words}"
+        )
+
     p_mx = packed if isinstance(packed, mx.array) else mx.array(packed, dtype=mx.uint32)
     m_mx = meta if isinstance(meta, mx.array) else mx.array(meta, dtype=mx.uint32)
     if is_2d:
@@ -1344,16 +1357,14 @@ def dequantize_xor_trellis_active_experts_metal(
         m_mx = m_mx[None, :, :]
     p_flat = mx.contiguous(p_mx.reshape(e_dim * n_dim * n_g128 * XORT_G128_PACKED_WORDS))
     m_flat = mx.contiguous(m_mx.reshape(e_dim * n_dim * n_g128))
-    act_u32 = mx.contiguous(act_mx.astype(mx.uint32))
-    params = _get_u32_params(mx, e_act, n_dim, k_dim, n_g128)
+    act_u32 = mx.contiguous(mx.array(act_np.astype(np.uint32), dtype=mx.uint32))
+    params = _get_u32_params(mx, e_act, n_dim, k_dim, n_g128, e_dim)
     kern = _get_dequant_active_kernel(
         mx,
         L=depth,
         k_aligned=(k_dim % XORT_GROUP_SIZE == 0),
         dtype_tag=_dtype_tag(mx, out_dtype),
     )
-    total_words = e_act * n_dim * n_g128 * XORT_G128_PACKED_WORDS
-    grid_x = ((total_words + 255) // 256) * 256
     (out_2d,) = kern(
         inputs=[p_flat, m_flat, act_u32, params],
         template=[("T", out_dtype)],

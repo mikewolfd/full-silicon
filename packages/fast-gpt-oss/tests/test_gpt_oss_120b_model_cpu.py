@@ -442,3 +442,199 @@ def test_omx_xort_quantized_router_fails_closed_by_default(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="Quantized MoE router"):
         FastGptOssModel(out_dir, compile_kernels=False)
+
+
+def test_prefix_tree_restore_and_shared_prefix_on_120b_q4_quarot_32k(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER 1: _restore_b1_cache_from_match, prefill_shared_prefix, and _extract_sp_from_b1_cache
+    work seamlessly on 120B oMX-XORT when max_full_len >= 32768 auto-selects q4_quarot."""
+    from fast_gpt_oss import packager as _pkg_mod
+    from fast_gpt_oss.engine import FastGptOssEngine
+    from fast_shared.prefix_tree import PrefixTree
+
+    _orig_q = _pkg_mod._quantize_xort_chunk_np
+    _cache: dict[tuple[bytes, int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+    def _memo_q(w_f32: np.ndarray, **kw: Any) -> tuple[np.ndarray, np.ndarray]:
+        w_np = np.asarray(w_f32, dtype=np.float32)
+        if w_np.ndim == 3:
+            Lv, nav = int(kw.get("L", 12)), int(kw.get("n_alpha", 1))
+            m_keys, m_rows, r_keys, seen = [], [], [], set()
+            for ei in range(w_np.shape[0]):
+                ck = (w_np[ei].tobytes(), Lv, nav)
+                r_keys.append(ck)
+                if ck not in _cache and ck not in seen:
+                    seen.add(ck)
+                    m_keys.append(ck)
+                    m_rows.append(w_np[ei])
+            if m_rows:
+                pu, mu = _orig_q(np.stack(m_rows, axis=0), **kw)
+                for im, ck in enumerate(m_keys):
+                    _cache[ck] = (pu[im].copy(), mu[im].copy())
+            return (
+                np.ascontiguousarray(np.stack([_cache[ck][0] for ck in r_keys], axis=0)),
+                np.ascontiguousarray(np.stack([_cache[ck][1] for ck in r_keys], axis=0)),
+            )
+        return _orig_q(w_f32, **kw)
+
+    monkeypatch.setattr(_pkg_mod, "_quantize_xort_chunk_np", _memo_q)
+    src_dir = _build_synthetic_128e_source_checkpoint(tmp_path / "src_pt", num_layers=2, num_experts=16, hidden=64, interm=32)
+    out_dir = tmp_path / "packed_pt"
+    pack_gpt_oss_checkpoint(
+        source=src_dir,
+        output_dir=out_dir,
+        preset="uniform-xort",
+        xort_L=12,
+        n_alpha=1,
+        embed_quant="bf16",
+        lm_head_quant="bf16",
+        attn_quant="bf16",
+        force_cpu=True,
+    )
+    model = FastGptOssModel(out_dir, compile_kernels=False)
+    try:
+        ct = 32
+        ptree = PrefixTree(byte_budget=16 * 1024 * 1024, chunk_tokens=ct, admission_min_hits=1)
+
+        class _EngStub:
+            def __init__(self) -> None:
+                self.model = model
+                self.prefix_tree = ptree
+                self.min_prefix_cache_tokens = ct
+
+            _can_use_prefix_tree = FastGptOssEngine._can_use_prefix_tree
+            _extract_sp_from_b1_cache = FastGptOssEngine._extract_sp_from_b1_cache
+            _build_sp_from_match = FastGptOssEngine._build_sp_from_match
+            _restore_b1_cache_from_match = FastGptOssEngine._restore_b1_cache_from_match
+            _publish_chunks_into_tree = FastGptOssEngine._publish_chunks_into_tree
+            _get_or_compute_prefix = FastGptOssEngine._get_or_compute_prefix
+
+        eng = _EngStub()
+        prefix_ids = [(i * 5 + 1) % 400 for i in range(72)]  # 2 full chunks (64) + 8 tail
+
+        # 1. Cold _get_or_compute_prefix: forces kv_mode="fp16" even if auto would pick q4_quarot!
+        kv_modes_seen: list[str] = []
+        orig_make = model.make_b1_cache
+
+        def _spy_make(max_full_len: int, *, kv_mode: str = "auto") -> list[dict[str, Any]]:
+            kv_modes_seen.append(kv_mode)
+            return orig_make(max_full_len, kv_mode=kv_mode)
+
+        monkeypatch.setattr(model, "make_b1_cache", _spy_make)
+        sp_cold, _, hit_cold = eng._get_or_compute_prefix(prefix_ids, sightings=1)
+        assert not hit_cold and sp_cold["L_sys"] == len(prefix_ids)
+        assert kv_modes_seen[-1] == "fp16"
+
+        # 2. Warm partial _get_or_compute_prefix (reuses 64 tokens, extends to 80) passes kv_mode="fp16"
+        sp_warm, _, hit_warm = eng._get_or_compute_prefix(prefix_ids + [11, 12, 13, 14, 15, 16, 17, 18], sightings=1)
+        assert hit_warm and sp_warm["L_sys"] == len(prefix_ids) + 8
+        assert kv_modes_seen[-1] == "fp16"
+
+        # 3. _restore_b1_cache_from_match at max_full_len=32768 auto-selects q4_quarot without TypeError!
+        monkeypatch.setattr(model, "make_b1_cache", orig_make)
+        match = ptree.match(prefix_ids, limit=64, needs_snapshot=True)
+        assert not match.is_empty and match.reused_tokens == 64
+        c_32k = eng._restore_b1_cache_from_match(match, max_full_len=32768)
+        assert c_32k[1]["qcache"] is not None and c_32k[1]["quarot_bank"] is not None
+        assert c_32k[0]["pos"] == 64 and c_32k[1]["pos"] == 64 and c_32k[1]["qcache"].offset == 64
+
+        lg_restored = model.forward_b1(mx.array([prefix_ids[64:]], dtype=mx.int32), c_32k, last_only=True)
+        c_ref = model.make_b1_cache(32768, kv_mode="q4_quarot")
+        lg_ref = model.forward_b1(mx.array([prefix_ids], dtype=mx.int32), c_ref, last_only=True)
+        mx.eval(lg_restored, lg_ref)
+        np.testing.assert_allclose(
+            np.asarray(lg_restored.astype(mx.float32)),
+            np.asarray(lg_ref.astype(mx.float32)),
+            atol=5e-2,
+            rtol=5e-2,
+        )
+
+        # 4. Defensive _extract_sp_from_b1_cache on a q4_quarot cache returns valid FP16 shared_prefix!
+        sp_from_q4 = eng._extract_sp_from_b1_cache(c_32k, len(prefix_ids))
+        assert sp_from_q4["L_sys"] == len(prefix_ids)
+        assert sp_from_q4["layers"][1]["k"].dtype == mx.float16
+        assert tuple(sp_from_q4["layers"][1]["k"].shape) == (model.n_kv, len(prefix_ids), model.hd)
+    finally:
+        model.close()
+
+
+def test_separate_lm_head_shard_skipped_missing_interm_inferred_and_cpu_decode_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WARNING 5 + NIT-2 + WARNING 2: dedicated lm_head shard is never passed to mx.load(),
+    omitted intermediate_size is inferred from omx_moe.interm_dim, and decode_step_batch
+    never dispatches Metal kernels on CPU or when compile_kernels=False."""
+    src_dir = _build_synthetic_128e_source_checkpoint(
+        tmp_path / "src_sep", num_layers=1, num_experts=4, hidden=64, interm=32
+    )
+    out_dir = tmp_path / "packed_sep"
+    pack_gpt_oss_checkpoint(
+        source=src_dir,
+        output_dir=out_dir,
+        preset="uniform-xort",
+        xort_L=12,
+        n_alpha=1,
+        embed_quant="bf16",
+        lm_head_quant="q4",
+        attn_quant="bf16",
+        force_cpu=True,
+    )
+    # Split model-nonlayer.safetensors into separate model-embed.safetensors and model-lm-head.safetensors
+    nonlayer = out_dir / "model-nonlayer.safetensors"
+    nl_tensors = dict(mx.load(str(nonlayer)))
+    emb_only = {k: v for k, v in nl_tensors.items() if not k.startswith("lm_head.")}
+    lm_only = {k: v for k, v in nl_tensors.items() if k.startswith("lm_head.")}
+    assert emb_only and lm_only
+    mx.save_safetensors(str(out_dir / "model-embed.safetensors"), emb_only)
+    mx.save_safetensors(str(out_dir / "model-lm-head.safetensors"), lm_only)
+    nonlayer.unlink()
+
+    idx_path = out_dir / "model.safetensors.index.json"
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    for k in emb_only:
+        idx["weight_map"][k] = "model-embed.safetensors"
+    for k in lm_only:
+        idx["weight_map"][k] = "model-lm-head.safetensors"
+    idx_path.write_text(json.dumps(idx, indent=2), encoding="utf-8")
+
+    # Omit intermediate_size from config.json to test NIT-2 inference from omx0.interm_dim!
+    cfg_path = out_dir / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg.pop("intermediate_size", None)
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    loaded_shards: list[str] = []
+    orig_load = mx.load
+
+    def _spy_load(p: str, *a: Any, **kw: Any) -> Any:
+        loaded_shards.append(Path(p).name)
+        return orig_load(p, *a, **kw)
+
+    monkeypatch.setattr(mx, "load", _spy_load)
+    model = FastGptOssModel(out_dir, compile_kernels=False)
+    try:
+        assert "model-embed.safetensors" not in loaded_shards
+        assert "model-lm-head.safetensors" not in loaded_shards
+        assert model.d_ff == 32
+
+        # WARNING 2: compile_kernels=False MUST NOT silently compile Metal kernels in decode_step_batch!
+        sp = model.compute_shared_prefix([1, 2, 3, 4])
+        bc = model.alloc_batch_cache(sp, B=2, suf_max=2, max_dec=4)
+        _ = model.prefill_batch_suffixes([[5, 6], [7, 8]], bc)
+        lg_cpu = model.decode_step_batch(mx.array([9, 10], dtype=mx.int32), bc)
+        mx.eval(lg_cpu)
+        assert model._kernels is None
+        assert lg_cpu.shape == (2, model.vocab_n)
+
+        # WARNING 2: even when _kernels_are_metal=True, CPU default device MUST NOT call Metal kernels!
+        def _boom(*a: Any, **kw: Any) -> Any:
+            raise AssertionError("Metal kernel must not be dispatched when default_device is CPU!")
+
+        model._kernels = {"yarn_rope_split_b": _boom}
+        model._kernels_are_metal = True
+        lg_cpu2 = model.decode_step_batch(mx.array([11, 12], dtype=mx.int32), bc)
+        mx.eval(lg_cpu2)
+        assert lg_cpu2.shape == (2, model.vocab_n)
+    finally:
+        model.close()

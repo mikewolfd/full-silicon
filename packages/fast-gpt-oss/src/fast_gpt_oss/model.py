@@ -1091,6 +1091,7 @@ class FastGptOssModel:
         )
 
         self._kernels: dict[str, Any] | None = None
+        self._kernels_are_metal: bool = False
         if compile_kernels:
             self._ensure_kernels()
 
@@ -1243,6 +1244,7 @@ class FastGptOssModel:
                 biases_path=key_to_shard.get("model.embed_tokens.biases"),
                 group_size=(int(self.emb_gs) if self.emb_quant else None),
                 bits=(int(self.emb_bits) if self.emb_quant else None),
+                hidden_size=self.H,
                 out_dtype=mx.bfloat16,
                 nocache=True,
             )
@@ -1367,17 +1369,27 @@ class FastGptOssModel:
                     if loader_head is not None:
                         loader_head.close()
 
+            # Skip mx.load() on any shard whose keys were already handled via zero-spike mmap
+            # (covers both a combined model-nonlayer shard and a dedicated lm_head-only shard!).
+            handled_nonlayer_keys: set[str] = set()
+            for k in key_to_shard:
+                if (
+                    (emb_loaded and k.startswith("model.embed_tokens."))
+                    or (norm_loaded and k == "model.norm.weight")
+                    or (lm_loaded and k.startswith("lm_head."))
+                ):
+                    handled_nonlayer_keys.add(k)
+            shard_keys_map: dict[str, list[str]] = {}
+            for k, sp in key_to_shard.items():
+                shard_keys_map.setdefault(sp, []).append(k)
+            for sp, sks in shard_keys_map.items():
+                if sks and all(k in handled_nonlayer_keys for k in sks):
+                    skip_mx_load_shards.add(sp)
+
             # If embed_shard also contains layer tensors (e.g. single-shard checkpoint), read ONLY
             # those residual keys via SafeTensorMMap(nocache=True) without ever calling mx.load().
             residual_keys = [
-                k
-                for k, sp in key_to_shard.items()
-                if sp == embed_shard
-                and not (
-                    k.startswith("model.embed_tokens.")
-                    or k == "model.norm.weight"
-                    or k.startswith("lm_head.")
-                )
+                k for k in shard_keys_map.get(embed_shard, ()) if k not in handled_nonlayer_keys
             ]
             if residual_keys:
                 with SafeTensorMMap(embed_shard, nocache=True) as mm_res:
@@ -1543,7 +1555,7 @@ class FastGptOssModel:
                     allow_quantized_router=allow_quantized_router,
                     omx_xort_meta=self.omx_xort_meta,
                     num_local_experts=self.num_local_experts,
-                    intermediate_size=self.d_ff,
+                    intermediate_size=self.raw_config.get("intermediate_size"),
                     swiglu_limit=self.config.swiglu_limit,
                     swiglu_alpha=self.config.swiglu_alpha,
                 )
@@ -1587,6 +1599,7 @@ class FastGptOssModel:
                 self.config.to_kernel_spec(moe_hot_threshold=self._moe_hot_threshold),
                 include_apple10_nax=bool(self._is_m5_nax_moe),
             )
+            self._kernels_are_metal = True
         return self._kernels
 
     @property
@@ -1785,10 +1798,17 @@ class FastGptOssModel:
             )
         return self.emb_w[tokens].astype(mx.bfloat16)
 
+    def _can_use_metal_kernels(self, mx: Any) -> bool:
+        if self._kernels is None:
+            return False
+        if not bool(getattr(self, "_kernels_are_metal", False)):
+            return True
+        return bool(mx.metal.is_available() and mx.default_device() == mx.gpu)
+
     def rms_f16(self, h: Any, w: Any) -> Any:
         import mlx.core as mx
 
-        if self._kernels is None:
+        if not self._can_use_metal_kernels(mx) or "rmsnorm_bf16_to_f16" not in self._kernels:
             return mx.fast.rms_norm(h, w, self.eps).astype(mx.float16)
         shape = h.shape
         n_tok = int(math.prod(shape[:-1]))
@@ -1806,7 +1826,7 @@ class FastGptOssModel:
         import mlx.core as mx
 
         if (
-            self._kernels is None
+            not self._can_use_metal_kernels(mx)
             or "rmsnorm_bf16_to_f16_f32" not in self._kernels
             or h.dtype != mx.bfloat16
             or w.dtype != mx.bfloat16
@@ -1829,7 +1849,7 @@ class FastGptOssModel:
         import mlx.core as mx
 
         if (
-            self._kernels is None
+            not self._can_use_metal_kernels(mx)
             or "rmsnorm_bf16_to_bf16_f32" not in self._kernels
             or h.dtype != mx.bfloat16
             or w.dtype != mx.bfloat16
@@ -2718,7 +2738,20 @@ class FastGptOssModel:
                             eval_arrs.append(lc["v"])
                         qc = lc.get("qcache")
                         if qc is not None:
-                            for attr in ("_defer_k", "_defer_v", "k_sink", "v_sink", "k_w", "v_w", "k_hot", "v_hot"):
+                            for attr in (
+                                "_defer_k",
+                                "_defer_v",
+                                "k_sink",
+                                "v_sink",
+                                "k_w",
+                                "k_s",
+                                "k_b",
+                                "v_w",
+                                "v_s",
+                                "v_b",
+                                "k_hot",
+                                "v_hot",
+                            ):
                                 arr = getattr(qc, attr, None)
                                 if arr is not None:
                                     eval_arrs.append(arr)
@@ -3411,10 +3444,7 @@ class FastGptOssModel:
         suf_lens_arr = batch_cache["suf_lens_arr"]
         swa_init_lens_arr = batch_cache["swa_init_lens_arr"]
         rope_pos_arr = batch_cache["rope_pos_arr"]
-        use_metal_decode = (
-            self._kernels is not None
-            or (mx.metal.is_available() and mx.default_device() == mx.gpu)
-        )
+        use_metal_decode = self._can_use_metal_kernels(mx)
         if not use_metal_decode:
             # Pure-MLX CPU / no-Metal fallback matching Hydragen v2 + SWA-128 batch semantics.
             rope_pos_list = [int(x) for x in rope_pos_arr.tolist()]

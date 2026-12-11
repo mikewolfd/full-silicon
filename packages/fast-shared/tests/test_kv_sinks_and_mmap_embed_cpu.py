@@ -491,6 +491,63 @@ def test_xort_active_expert_dequant_cpu_bit_exact_and_oob(L: int, K: int) -> Non
         dequantize_xor_trellis_active_experts_metal(
             mx.array(packed), mx.array(meta), mx.array([0, e_dim], dtype=mx.uint32), K=K, L=L
         )
+    with pytest.raises(IndexError):
+        dequantize_xor_trellis_active_experts_metal(
+            mx.array(packed), mx.array(meta), mx.array([-1, 0], dtype=mx.int32), K=K, L=L
+        )
+
+
+def test_mmap_embedding_table_quant_ambiguity_fail_closed_and_hidden_size_disambiguation(
+    tmp_path: Path,
+) -> None:
+    """WARNING 4: q8_g32 vs q4_g64 and q4_g128 vs q8_g64 MUST fail closed unless disambiguated."""
+    rng = np.random.default_rng(4242)
+    for label, bits, gs, hidden in (("q8_g32", 8, 32, 128), ("q4_g128", 4, 128, 256)):
+        vocab = 32
+        w_f32 = (rng.standard_normal((vocab, hidden)) * 0.15).astype(np.float32)
+        qw, qs, qb = mx.quantize(mx.array(w_f32, dtype=mx.bfloat16), group_size=gs, bits=bits)
+        mx.eval(qw, qs, qb)
+        w_ref = mx.dequantize(qw, qs, qb, group_size=gs, bits=bits, mode="affine", dtype=mx.bfloat16)
+        mx.eval(w_ref)
+
+        st_path = tmp_path / f"ambig_{label}.safetensors"
+        qw_np = np.asarray(qw, dtype=np.uint32)
+        _write_safetensors_raw(
+            st_path,
+            {
+                "model.embed_tokens.weight": ("U32", tuple(qw_np.shape), qw_np.tobytes(order="C")),
+                "model.embed_tokens.scales": (
+                    "BF16",
+                    tuple(qs.shape),
+                    _f32_to_bf16_bytes(np.asarray(qs.astype(mx.float32), dtype=np.float32)),
+                ),
+                "model.embed_tokens.biases": (
+                    "BF16",
+                    tuple(qb.shape),
+                    _f32_to_bf16_bytes(np.asarray(qb.astype(mx.float32), dtype=np.float32)),
+                ),
+            },
+        )
+        # Ambiguous auto-inference MUST fail closed!
+        with pytest.raises(ValueError, match="Ambiguous quantized embedding spec"):
+            MMapEmbeddingTable(st_path, weight_key="model.embed_tokens.weight")
+
+        # Explicit hidden_size disambiguates uniquely with 0.0 ULP parity!
+        with MMapEmbeddingTable(st_path, weight_key="model.embed_tokens.weight", hidden_size=hidden) as emb:
+            assert emb.bits == bits and emb.group_size == gs and emb.hidden_size == hidden
+            idx = mx.array([0, 7, 31], dtype=mx.int32)
+            got = emb(idx)
+            ref = w_ref[idx]
+            mx.eval(got, ref)
+            np.testing.assert_array_equal(
+                np.asarray(got.astype(mx.float32)),
+                np.asarray(ref.astype(mx.float32)),
+            )
+
+        # Conflicting hidden_size + bits fails closed!
+        wrong_bits = 4 if bits == 8 else 8
+        with pytest.raises(ValueError, match="Conflicting bits"):
+            MMapEmbeddingTable(st_path, weight_key="model.embed_tokens.weight", hidden_size=hidden, bits=wrong_bits)
 
 
 def test_gather_qmm_max_dequant_bytes_oom_cap_and_l16_viterbi_cpu(monkeypatch: pytest.MonkeyPatch) -> None:

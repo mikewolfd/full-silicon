@@ -1039,6 +1039,7 @@ class MMapEmbeddingTable:
         biases_path: str | Path | None = None,
         group_size: int | None = None,
         bits: int | None = None,
+        hidden_size: int | None = None,
         nocache: bool = True,
         use_mmap: bool = True,
         cache_max_bytes: int = 8 * 1024 * 1024,
@@ -1120,7 +1121,33 @@ class MMapEmbeddingTable:
                     )
                 w_cols = int(self._weight_range.shape[1])
                 s_cols = int(self._scales_range.shape[1])
-                if group_size is not None and bits is not None:
+                if hidden_size is not None:
+                    hidden = int(hidden_size)
+                    if hidden <= 0:
+                        raise ValueError(f"hidden_size must be positive, got {hidden}")
+                    if hidden % s_cols != 0:
+                        raise ValueError(
+                            f"hidden_size={hidden} not divisible by scales_cols={s_cols}"
+                        )
+                    if (w_cols * 32) % hidden != 0:
+                        raise ValueError(
+                            f"weight_cols={w_cols} incompatible with hidden_size={hidden}"
+                        )
+                    gs_i = hidden // s_cols
+                    b_i = (w_cols * 32) // hidden
+                    if b_i not in (4, 8):
+                        raise ValueError(
+                            f"Unsupported affine bits={b_i} for hidden_size={hidden}, weight={self._weight_range.shape}"
+                        )
+                    if bits is not None and int(bits) != b_i:
+                        raise ValueError(
+                            f"Conflicting bits={bits} vs inferred bits={b_i} for hidden_size={hidden}"
+                        )
+                    if group_size is not None and int(group_size) != gs_i:
+                        raise ValueError(
+                            f"Conflicting group_size={group_size} vs inferred group_size={gs_i} for hidden_size={hidden}"
+                        )
+                elif group_size is not None and bits is not None:
                     gs_i = int(group_size)
                     b_i = int(bits)
                     hidden = s_cols * gs_i
@@ -1148,20 +1175,25 @@ class MMapEmbeddingTable:
                     if b_i not in (4, 8):
                         raise ValueError(f"Unsupported inferred affine bits={b_i}; expected 4 or 8")
                 else:
-                    inferred: tuple[int, int, int] | None = None
-                    for cand_gs in (64, 32, 128):
+                    matches: list[tuple[int, int, int]] = []
+                    for cand_gs in (32, 64, 128):
                         cand_h = s_cols * cand_gs
                         if (w_cols * 32) % cand_h == 0:
                             cand_b = (w_cols * 32) // cand_h
                             if cand_b in (4, 8):
-                                inferred = (cand_b, cand_gs, cand_h)
-                                break
-                    if inferred is None:
+                                matches.append((cand_b, cand_gs, cand_h))
+                    if not matches:
                         raise ValueError(
                             f"Cannot infer affine (bits, group_size) for weight={self._weight_range.shape}, "
                             f"scales={self._scales_range.shape}"
                         )
-                    b_i, gs_i, hidden = inferred
+                    if len(matches) > 1:
+                        raise ValueError(
+                            f"Ambiguous quantized embedding spec for weight={self._weight_range.shape}, "
+                            f"scales={self._scales_range.shape}: candidates={matches}; "
+                            "pass explicit bits=, group_size=, or hidden_size=."
+                        )
+                    b_i, gs_i, hidden = matches[0]
 
                 self.is_quantized = True
                 self.bits = b_i

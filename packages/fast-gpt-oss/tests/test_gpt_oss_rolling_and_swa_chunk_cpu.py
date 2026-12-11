@@ -1,5 +1,5 @@
 """Pure-CPU tests for fs-yoiv Part A (`GptOssRollingSlotBackend` 5 fixes + batched decode)
-and Part B (Apple10 SWA-128 mask <= [1024, 1152] chunked prefill + 4x256 multi-chunk tree publish)."""
+and Part B (Apple10 SWA-128 mask <= [1024, 1152] chunked prefill + `_prefill_b1_suffix`)."""
 
 from __future__ import annotations
 
@@ -387,8 +387,109 @@ def test_gpt_oss_rolling_harmony_channel_stop_grammar_and_loop_breaker() -> None
     assert out_l.token_ids == (99,), f"Loop breaker failed to penalize repeated token 40: got {out_l.token_ids}"
 
 
+def test_cold_head_grammar_fallback_penalizes_hot_tokens_once() -> None:
+    """WARNING 1: Cold-head grammar fallback MUST NOT double-penalize hot tokens under 4-gram loop-breaker."""
+
+    class _PrunedColdModel:
+        def __init__(self) -> None:
+            self.new_to_old = np.array([10, 11, 40, 13], dtype=np.int32)
+            self.old_to_new = np.full(64, -1, dtype=np.int32)
+            for ni, oi in enumerate(self.new_to_old):
+                self.old_to_new[int(oi)] = ni
+            self._cold_lm_head = {"present": True}
+            self._last_hf_2d = None
+
+        def make_b1_cache(self, max_full_len: int) -> list[dict[str, Any]]:
+            return [{"is_full": True, "pos": 0, "cap": max_full_len}]
+
+        def forward_b1(self, tokens: Any, cache: Any, last_only: bool = True) -> np.ndarray:
+            # Hot token orig_id=40 (pruned idx=2) has raw logit 10.0; others -5.0.
+            # With single 8.0 penalty -> 10.0 - 8.0 = +2.0 > cold token 50's 0.0.
+            # With double 16.0 penalty -> 10.0 - 16.0 = -6.0 < 0.0 (BUG!).
+            lg = np.array([[[-5.0, -5.0, 10.0, -5.0]]], dtype=np.float32)
+            return lg
+
+        def compute_full_logits_1d(self, pruned_logits: np.ndarray, **kwargs: Any) -> np.ndarray:
+            full = np.full(64, -20.0, dtype=np.float32)
+            for ni, oi in enumerate(self.new_to_old):
+                full[int(oi)] = pruned_logits[ni]
+            full[50] = 0.0  # cold candidate token
+            return full
+
+        def compute_candidate_logits_1d(
+            self, cids: np.ndarray, pruned_logits: np.ndarray, **kwargs: Any
+        ) -> np.ndarray:
+            full = self.compute_full_logits_1d(pruned_logits)
+            return np.array([full[int(c)] for c in cids], dtype=np.float32)
+
+    observed: dict[str, Any] = {}
+
+    class _InspectGrammar:
+        upfront_ff: list[int] = []
+
+        def new_matcher(self) -> Any:
+            class _M:
+                def consume_token(self, t: int) -> bool:
+                    return True
+
+                def compute_ff_tokens(self) -> list[int]:
+                    return []
+
+                def is_stopped(self) -> bool:
+                    return False
+
+            return _M()
+
+        def pick_valid_token(
+            self,
+            matcher: Any,
+            logits_1d: Any,
+            argmax_idx: int,
+            *,
+            full_logits_1d: Any = None,
+            full_candidate_logits_fn: Any = None,
+            **kwargs: Any,
+        ) -> tuple[int, bool]:
+            observed["pruned"] = logits_1d().copy()
+            observed["full"] = full_logits_1d().copy()
+            observed["cand"] = full_candidate_logits_fn(np.array([40, 50], dtype=np.int32)).copy()
+            return 40, True
+
+    class _ColdEng:
+        def __init__(self) -> None:
+            self.model = _PrunedColdModel()
+            self.tokenizer = _HarmonyFakeTokenizer()
+            self.prefix_tree = None
+            self.repeat_4gram_breaker = True
+
+        def encode_prompts(self, prompts: Any, **kwargs: Any) -> list[list[int]]:
+            return [[1, 2, 3]]
+
+        def get_grammar(self, schema: Any, **kwargs: Any) -> _InspectGrammar:
+            return _InspectGrammar()
+
+    be = GptOssRollingSlotBackend(_ColdEng(), max_slots=2)
+    req = be.prepare_request("hi", max_tokens=20, temperature=0.0, top_p=1.0, seed=1, kwargs={"json_schema": {"type": "object"}})
+    be.prefill_slots([(0, req)])
+    st = be._slots[0]
+    st.done = False
+    st.gen_toks = [11, 12, 13, 40] * 5 + [11, 12, 13]
+    st.pending_input = [13]
+    pen = be._repeat_penalties(st)[40]
+    assert pen > 0.0
+    _ = be.decode_step_slots([0])
+
+    # Single penalty (never double-penalized): pruned, full, and candidate logits for hot token 40
+    # MUST all equal `10.0 - pen` (NOT `10.0 - 2 * pen`)!
+    expected_hot = 10.0 - float(pen)
+    assert observed["pruned"][2] == pytest.approx(expected_hot, abs=1e-4)
+    assert observed["full"][40] == pytest.approx(expected_hot, abs=1e-4)
+    assert observed["cand"][0] == pytest.approx(expected_hot, abs=1e-4)
+    assert observed["cand"][1] == pytest.approx(0.0, abs=1e-4)
+
+
 # ---------------------------------------------------------------------------
-# 2. `fs-yoiv` Part B: Apple10 SWA-128 Mask Bound & 4x256 Multi-Chunk Publish
+# 2. `fs-yoiv` Part B: Apple10 SWA-128 Mask Bound & `_prefill_b1_suffix`
 # ---------------------------------------------------------------------------
 
 
