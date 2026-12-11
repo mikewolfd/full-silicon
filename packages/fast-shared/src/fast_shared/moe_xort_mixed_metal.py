@@ -1912,7 +1912,10 @@ def moe_xort_mixed_switch_glu(
     if m_tasks == 0:
         if scores is not None:
             out_z = mx.zeros((*exp_mx.shape[:-1], k_i), dtype=mx.bfloat16)
-            return out_z if residual is None else (residual.astype(mx.bfloat16) + out_z)
+            if residual is None:
+                return out_z
+            resid_mx = residual if isinstance(residual, mx.array) else mx.array(residual)
+            return resid_mx.astype(mx.bfloat16) + out_z
         return mx.zeros((*exp_mx.shape, k_i), dtype=x_2d.dtype)
     if m_tasks != m_tokens * top_k:
         raise ValueError(f"Mismatch between x tokens ({m_tokens}) * top_k ({top_k}) and experts.size ({m_tasks})")

@@ -14,6 +14,8 @@ import pytest
 import fast_gpt_oss.paths as gpt_paths
 from fast_gpt_oss.packager import (
     DEFAULT_120B_SOURCE_REPO,
+    DEFAULT_EDEN_BETA,
+    DEFAULT_XORT_L,
     extract_packed_layer_moe_spec,
     pack_gpt_oss_checkpoint,
     quantize_affine_u32_np,
@@ -72,6 +74,8 @@ def _build_synthetic_gpt_oss_mxfp4_dir(
         "num_experts_per_tok": min(2, num_experts),
         "swiglu_limit": 7.0,
         "swiglu_alpha": 1.702,
+        "quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+        "quantization_config": {"quant_method": "mxfp4"},
     }
     (root / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     (root / "tokenizer.json").write_text(json.dumps({"version": "1.0", "synthetic": True}), encoding="utf-8")
@@ -657,3 +661,154 @@ def test_pack_interrupted_and_fail_closed_resume_cpu(tmp_path: Path) -> None:
     final_manifest = json.loads((out_dir / PACK_MANIFEST_FILENAME).read_text(encoding="utf-8"))
     assert final_manifest["finalized"] is True
     assert sorted(final_manifest["completed_layers"].keys()) == ["0", "1"]
+
+
+def test_chunked_affine_eden_recalibration_and_stale_config_cleanup_cpu(tmp_path: Path) -> None:
+    """Verify chunked quantize_affine_u32_np parity, locked L=12 + EDEN beta=1.0, stale config cleanup, and fail-closed guards."""
+    assert DEFAULT_XORT_L == 12
+    assert DEFAULT_EDEN_BETA == 1.0
+
+    # 1. Chunked quantize_affine_u32_np MUST match unchunked bit-for-bit across 2D & 3D, bits=4 & 8
+    rng = np.random.default_rng(99)
+    for shape in ((29, 128), (3, 11, 128)):
+        w = (rng.standard_normal(shape) * 0.15).astype(np.float32)
+        for bits in (4, 8):
+            w_full, s_full, b_full = quantize_affine_u32_np(w, bits=bits, group_size=64, row_chunk=10000)
+            w_chk, s_chk, b_chk = quantize_affine_u32_np(w, bits=bits, group_size=64, row_chunk=5)
+            np.testing.assert_array_equal(w_full.array, w_chk.array)
+            np.testing.assert_array_equal(s_full.array, s_chk.array)
+            np.testing.assert_array_equal(b_full.array, b_chk.array)
+
+    # 2. EDEN beta=1.0 vs beta=0.0: preserves low boundary bits & packed codes, rescales FP16 scales cleanly
+    src_dir = _build_synthetic_gpt_oss_mxfp4_dir(
+        tmp_path / "src_eden",
+        num_layers=1,
+        num_experts=1,
+        hidden_size=64,
+        intermediate_size=32,
+    )
+    out_b0 = tmp_path / "out_eden_0"
+    out_b1 = tmp_path / "out_eden_1"
+    rep0 = pack_gpt_oss_checkpoint(src_dir, out_b0, eden_beta=0.0, n_alpha=1, force_cpu=True)
+    rep1 = pack_gpt_oss_checkpoint(src_dir, out_b1, eden_beta=1.0, n_alpha=1, force_cpu=True)
+    assert rep0.xort_L == 12 and rep0.eden_beta == 0.0
+    assert rep1.xort_L == 12 and rep1.eden_beta == 1.0
+
+    # Stale source quantization/quantization_config MUST be stripped from output config.json
+    cfg1 = json.loads((out_b1 / "config.json").read_text(encoding="utf-8"))
+    assert "quantization" not in cfg1
+    assert "quantization_config" not in cfg1
+    assert cfg1["omx_xort"]["eden_beta"] == 1.0
+    assert cfg1["omx_xort"]["xort_L"] == 12
+
+    t0, _, _ = load_safetensors_dir(out_b0)
+    t1, _, _ = load_safetensors_dir(out_b1)
+    pk = "model.layers.0.mlp.experts.gate_up_proj.xort_packed"
+    mk = "model.layers.0.mlp.experts.gate_up_proj.xort_meta"
+    np.testing.assert_array_equal(t0[pk].array, t1[pk].array)
+    m0 = t0[mk].array
+    m1 = t1[mk].array
+    np.testing.assert_array_equal(m0 & np.uint32(0xFFFF), m1 & np.uint32(0xFFFF))
+    s0 = np.abs((m0 >> np.uint32(16)).astype(np.uint16).view(np.float16).astype(np.float32))
+    s1 = np.abs((m1 >> np.uint32(16)).astype(np.uint16).view(np.float16).astype(np.float32))
+    assert np.all(np.isfinite(s1))
+    assert np.any(s1 > s0), "Expected EDEN beta=1.0 to upscale group FP16 scales via 1/cos_H"
+    assert np.all(s1 <= s0 * 2.01 + 1e-4)
+
+    # 3. Changing eden_beta on --resume fails closed AND failed --resume on fresh dir never writes aux files
+    with pytest.raises(PackResumeMismatchError):
+        pack_gpt_oss_checkpoint(src_dir, out_b1, eden_beta=0.5, n_alpha=1, resume=True, force_cpu=True)
+    untouched_dir = tmp_path / "resume_missing_dir"
+    with pytest.raises(FileNotFoundError, match="Cannot --resume"):
+        pack_gpt_oss_checkpoint(src_dir, untouched_dir, n_alpha=1, resume=True, force_cpu=True)
+    assert not untouched_dir.exists()
+
+    # 4. Fail-closed check: affine expert `.biases` alongside `.scales` is rejected
+    bad_src = tmp_path / "src_bad_affine_exp"
+    _build_synthetic_gpt_oss_mxfp4_dir(bad_src, num_layers=1, num_experts=1, hidden_size=64, intermediate_size=32)
+    bt, _, _ = load_safetensors_dir(bad_src)
+    bt["model.layers.0.mlp.experts.gate_proj.biases"] = array_to_raw_tensor(
+        np.zeros((1, 32, 1), dtype=np.float32), "BF16"
+    )
+    write_safetensors_dir(bad_src, bt, write_index=True)
+    with pytest.raises(ValueError, match="affine-quantized expert"):
+        pack_gpt_oss_checkpoint(bad_src, tmp_path / "out_bad_exp", n_alpha=1, force_cpu=True)
+
+
+def test_stream_lexicographic_12layer_index_sorts_shards_and_bounds_staging_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --stream-hf-shards sorts shard_order (ignoring lexicographic layers.10..11 encounter order) and bounds staging."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+    src_12l = tmp_path / "src_12l"
+    # Build 12 layers with tiny shapes (E=1, H=64, I=32) split across 4 sequential shards,
+    # with boundary layers 2, 5, 8 spanning adjacent shards and a lexicographically-sorted index!
+    _build_synthetic_gpt_oss_mxfp4_dir(
+        src_12l,
+        num_layers=12,
+        num_experts=1,
+        hidden_size=64,
+        intermediate_size=32,
+    )
+    all_t, _, _ = load_safetensors_dir(src_12l)
+    for stale in src_12l.glob("*.safetensors"):
+        stale.unlink()
+
+    shard_buckets: list[dict[str, RawTensor]] = [{}, {}, {}, {}]
+    for k, v in all_t.items():
+        if k.startswith("model.layers."):
+            li = int(k.split(".")[2])
+            if li < 2:
+                s_idx = 0
+            elif li == 2:
+                s_idx = 0 if ".self_attn." in k or "layernorm" in k else 1
+            elif li < 5:
+                s_idx = 1
+            elif li == 5:
+                s_idx = 1 if ".self_attn." in k or "layernorm" in k else 2
+            elif li < 8:
+                s_idx = 2
+            elif li == 8:
+                s_idx = 2 if ".self_attn." in k or "layernorm" in k else 3
+            else:
+                s_idx = 3
+            shard_buckets[s_idx][k] = v
+        else:
+            # Split non_layer across shard 0 (embed) and shard 3 (lm_head/norm) just like real HF checkpoints!
+            shard_buckets[0 if "embed_tokens" in k else 3][k] = v
+
+    wmap: dict[str, str] = {}
+    total_b = 0
+    expected_shards = [f"model-{i:05d}-of-00004.safetensors" for i in range(1, 5)]
+    for fname, smap in zip(expected_shards, shard_buckets, strict=True):
+        total_b += write_safetensors_file(src_12l / fname, smap)
+        for k in smap:
+            wmap[k] = fname
+    # write_safetensors_index sorts keys lexicographically (`layers.0`, `layers.1`, `layers.10`, `layers.11`, `layers.2`, ...)
+    write_safetensors_index(src_12l, wmap, total_bytes=total_b)
+
+    # Confirm index encounter order would have been OUT-OF-ORDER (shard 4 before shard 2)!
+    idx_loaded = json.loads((src_12l / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    encounter = list(dict.fromkeys(idx_loaded["weight_map"].values()))
+    assert encounter != expected_shards
+
+    out_12l = tmp_path / "out_12l"
+    with _LoopbackDirServer(src_12l) as srv:
+        rep = pack_gpt_oss_checkpoint(
+            "synthetic/gpt-oss-12l-lex",
+            out_12l,
+            stream_hf_shards=True,
+            base_url=srv.base_url,
+            temp_parent=tmp_path / "stream12_tmp",
+            n_alpha=1,
+            force_cpu=True,
+        )
+
+    assert rep.extra["shard_order"] == expected_shards
+    assert rep.extra["max_staged_buckets"] <= 2, (
+        f"Expected bounded staging <= 2 buckets (non_layer + 1 boundary layer), got {rep.extra['max_staged_buckets']}"
+    )
+    assert rep.streamed_remote_shards == 4
+    assert rep.streamed_bytes_unlinked == rep.streamed_bytes_downloaded > 0

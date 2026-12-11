@@ -236,6 +236,16 @@ def test_omx_xort_cpu_fallback_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     got = np.asarray(out.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
     assert float(np.max(np.abs(got - ref))) <= 1e-3
 
+    # Also verify m_tasks == 0 cleanly wraps a NumPy residual array
+    zero_x = np.zeros((0, k_dim), dtype=np.float32)
+    zero_e = np.zeros((0, 2), dtype=np.uint32)
+    zero_s = np.zeros((0, 2), dtype=np.float32)
+    zero_r = np.zeros((0, k_dim), dtype=np.float32)
+    out_zero = omx.moe_xort_mixed_switch_glu(
+        zero_x, zero_e, k_dim=k_dim, interm_dim=i_dim, scores=zero_s, residual=zero_r
+    )
+    assert tuple(out_zero.shape) == (0, k_dim) and out_zero.dtype == mx.bfloat16
+
 
 def test_omx_xort_spill_guard_zero_spill_and_const_device_cpu() -> None:
     """Pure-CPU Mach-O Field-14 stack-spill (0 B) and const_device audit on host Metal compiler."""

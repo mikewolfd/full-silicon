@@ -327,6 +327,68 @@ def test_direct_http_shard_streamer_url_resolution_and_truncation_cpu(
                 with st.stream_shard("bad.safetensors"):
                     pass
             assert list(st.temp_dir.iterdir()) == []
+            with pytest.raises(IOError, match="Truncated HTTP metadata download"):
+                st.fetch_bytes("bad.safetensors")
+
+
+def test_direct_http_shard_streamer_strips_auth_on_cross_host_302_redirect_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cross-host 302 redirect (e.g. HF Hub -> CDN/S3) strips Authorization on target host."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+    cfg_bytes = json.dumps({"num_hidden_layers": 2}).encode("utf-8")
+    arr = np.arange(64, dtype=np.float32).reshape(8, 8)
+    shard_bytes = _make_valid_safetensors_bytes("w", arr)
+
+    # Target CDN server (distinct host:port netloc)
+    with _LoopbackFileServer({"config.json": cfg_bytes, "model.safetensors": shard_bytes}) as cdn_srv:
+        origin_requests: list[dict[str, str]] = []
+
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                rel = self.path.lstrip("/")
+                origin_requests.append(
+                    {
+                        "path": rel,
+                        "authorization": str(self.headers.get("Authorization", "")),
+                        "user_agent": str(self.headers.get("User-Agent", "")),
+                    }
+                )
+                self.send_response(302)
+                self.send_header("Location", f"{cdn_srv.base_url}/{rel}")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        origin_url = f"http://127.0.0.1:{origin_srv.server_address[1]}"
+        t = threading.Thread(target=origin_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with DirectHttpShardStreamer(
+                base_url=origin_url,
+                token="hf-origin-secret-token",
+                user_agent="fast-silicon-redirect-test/1.0",
+                temp_parent=tmp_path / "redir_tmp",
+            ) as st:
+                assert st.fetch_json("config.json") == {"num_hidden_layers": 2}
+                with st.stream_shard("model.safetensors") as sp:
+                    locs, _ = scan_safetensors_file(sp)
+                    np.testing.assert_array_equal(read_tensor_np(locs["w"]).array, arr)
+        finally:
+            origin_srv.shutdown()
+            origin_srv.server_close()
+            t.join(timeout=5.0)
+
+        assert len(origin_requests) == 2
+        assert len(cdn_srv.requests) == 2
+        for o_req in origin_requests:
+            assert o_req["authorization"] == "Bearer hf-origin-secret-token"
+        for c_req in cdn_srv.requests:
+            assert c_req["authorization"] == "", f"Authorization leaked across 302 redirect: {c_req!r}"
 
 
 def test_pack_manifest_atomic_save_and_fail_closed_resume_cpu(tmp_path: Path) -> None:

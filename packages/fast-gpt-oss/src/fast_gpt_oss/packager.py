@@ -42,6 +42,7 @@ import re
 import shutil
 from typing import Any
 import urllib.error
+import uuid
 
 import numpy as np
 
@@ -74,12 +75,12 @@ from fast_shared.safetensors_stream import (
 from fast_shared.xor_trellis_metal import (
     DEFAULT_XORT_ALPHA_GRID_1A,
     DEFAULT_XORT_ALPHA_GRID_2A,
-    DEFAULT_XORT_L,
     PAL16_FP4_NORM,
     PAL16_FP4_RMS,
     XORT_G128_PACKED_WORDS,
     XORT_GROUP_SIZE,
     XORT_VALID_DEPTHS,
+    dequantize_xor_trellis_np,
     pack_xort_g128_np,
     viterbi_encode_xor_trellis_np,
 )
@@ -91,8 +92,13 @@ VALID_PRESETS: tuple[str, ...] = ("uniform-xort", "omx-xort")
 VALID_EMBED_HEAD_QUANTS: tuple[str, ...] = ("bf16", "q4", "q8", "keep")
 VALID_ATTN_QUANTS: tuple[str, ...] = ("bf16", "keep")
 
+# Phase 1A locked L=12 (187.64 vs 216.97 mnats at L=14, 3.17x faster pack) + EDEN beta=1.0 (-9.32% KL -> 170.15 mnats).
+DEFAULT_XORT_L: int = 12
+DEFAULT_EDEN_BETA: float = 1.0
+DEFAULT_EDEN_MIN_COS: float = 0.5
 DEFAULT_XORT_N_ALPHA: int = 2
 DEFAULT_AFFINE_GROUP_SIZE: int = 64
+DEFAULT_AFFINE_ROW_CHUNK: int = 4096
 DEFAULT_EXPERT_ENCODE_CHUNK: int = 4
 
 _BF16_ONE_U16 = np.uint16(0x3F80)
@@ -179,53 +185,66 @@ def quantize_affine_u32_np(
     *,
     bits: int = 4,
     group_size: int = DEFAULT_AFFINE_GROUP_SIZE,
+    row_chunk: int = DEFAULT_AFFINE_ROW_CHUNK,
 ) -> tuple[RawTensor, RawTensor, RawTensor]:
-    """Pure-NumPy MLX-compatible affine quantizer (`bits in {4, 8}`, `group_size=64`, `BF16` scales/biases)."""
+    """Pure-NumPy MLX-compatible bounded-RAM affine quantizer (`bits in {4, 8}`, `group_size=64`, `BF16` scales/biases).
+
+    Processes leading rows in bounded `row_chunk` slices (default `4096` rows -> ~45 MiB scratch
+    instead of ~8.6 GiB on 120B `(201088, 2880)` embeddings/LM head).
+    """
     if bits not in (4, 8):
         raise ValueError(f"Unsupported affine bits={bits}; expected 4 or 8")
+    if int(row_chunk) <= 0:
+        raise ValueError(f"row_chunk must be positive, got {row_chunk}")
     w = np.ascontiguousarray(weight_f32, dtype=np.float32)
     if w.ndim < 2:
         raise ValueError(f"Expected >=2D matrix for affine quantization, got shape {w.shape}")
-    prefix = w.shape[:-1]
+    prefix = tuple(int(d) for d in w.shape[:-1])
     in_f = int(w.shape[-1])
     if in_f % group_size != 0 or (in_f * bits) % 32 != 0:
         raise ValueError(f"in_f={in_f} incompatible with bits={bits}, group_size={group_size}")
 
+    n_rows = int(math.prod(prefix))
     n_groups = in_f // group_size
+    packed_cols = (in_f * bits) // 32
     maxq = float((1 << bits) - 1)
-    wg = w.reshape(*prefix, n_groups, group_size)
 
-    biases_u16 = f32_to_bf16_u16(wg.min(axis=-1))
-    biases_f32 = bf16_u16_to_f32(biases_u16)
+    w_2d = w.reshape(n_rows, in_f)
+    packed_out = np.empty((n_rows, packed_cols), dtype=np.dtype("<u4"))
+    scales_out = np.empty((n_rows, n_groups), dtype=np.dtype("<u2"))
+    biases_out = np.empty((n_rows, n_groups), dtype=np.dtype("<u2"))
 
-    span = np.maximum(wg.max(axis=-1) - biases_f32, 0.0)
-    raw_scale = np.where(span > 0.0, span / maxq, 1.0).astype(np.float32)
-    scales_u16 = f32_to_bf16_u16(raw_scale)
-    scales_f32 = bf16_u16_to_f32(scales_u16)
-    zero_mask = scales_f32 == 0.0
-    if np.any(zero_mask):
-        fallback_u16 = np.where(span <= 0.0, _BF16_ONE_U16, _BF16_MIN_POS_NORMAL_U16)
-        scales_u16 = np.where(zero_mask, fallback_u16, scales_u16).astype(np.uint16)
+    step = int(row_chunk)
+    for r0 in range(0, n_rows, step):
+        r1 = min(n_rows, r0 + step)
+        wg = w_2d[r0:r1].reshape(r1 - r0, n_groups, group_size)
+
+        biases_u16 = f32_to_bf16_u16(wg.min(axis=-1))
+        biases_f32 = bf16_u16_to_f32(biases_u16)
+
+        span = np.maximum(wg.max(axis=-1) - biases_f32, 0.0)
+        raw_scale = np.where(span > 0.0, span / maxq, 1.0).astype(np.float32)
+        scales_u16 = f32_to_bf16_u16(raw_scale)
         scales_f32 = bf16_u16_to_f32(scales_u16)
+        zero_mask = scales_f32 == 0.0
+        if np.any(zero_mask):
+            fallback_u16 = np.where(span <= 0.0, _BF16_ONE_U16, _BF16_MIN_POS_NORMAL_U16)
+            scales_u16 = np.where(zero_mask, fallback_u16, scales_u16).astype(np.uint16)
+            scales_f32 = bf16_u16_to_f32(scales_u16)
 
-    q_int = np.clip(
-        np.rint((wg - biases_f32[..., None]) / scales_f32[..., None]),
-        0.0,
-        maxq,
-    ).astype(np.uint32).reshape(*prefix, in_f)
-    packed_u32 = _pack_q_int_u32_np(q_int, bits=bits)
+        q_int = np.clip(
+            np.rint((wg - biases_f32[..., None]) / scales_f32[..., None]),
+            0.0,
+            maxq,
+        ).astype(np.uint32).reshape(r1 - r0, in_f)
+        packed_out[r0:r1] = _pack_q_int_u32_np(q_int, bits=bits)
+        scales_out[r0:r1] = scales_u16.astype(np.dtype("<u2"), copy=False)
+        biases_out[r0:r1] = biases_u16.astype(np.dtype("<u2"), copy=False)
+
     return (
-        RawTensor(dtype="U32", shape=tuple(int(d) for d in packed_u32.shape), array=packed_u32),
-        RawTensor(
-            dtype="BF16",
-            shape=(*prefix, n_groups),
-            array=np.ascontiguousarray(scales_u16, dtype=np.dtype("<u2")),
-        ),
-        RawTensor(
-            dtype="BF16",
-            shape=(*prefix, n_groups),
-            array=np.ascontiguousarray(biases_u16, dtype=np.dtype("<u2")),
-        ),
+        RawTensor(dtype="U32", shape=(*prefix, packed_cols), array=packed_out.reshape(*prefix, packed_cols)),
+        RawTensor(dtype="BF16", shape=(*prefix, n_groups), array=scales_out.reshape(*prefix, n_groups)),
+        RawTensor(dtype="BF16", shape=(*prefix, n_groups), array=biases_out.reshape(*prefix, n_groups)),
     )
 
 
@@ -315,12 +334,126 @@ def quantize_mxfp4_np(weight_f32: np.ndarray) -> tuple[RawTensor, RawTensor]:
 # ---------------------------------------------------------------------------
 
 
+def _prepare_xort_om_blocks_np(
+    h_diag: np.ndarray | None,
+    *,
+    orig_prefix: tuple[int, ...],
+    k_dim: int,
+    n_g128: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build `(om_vit, om_prob)` `(n_blocks, 128)` with exact tail-pad zero masking."""
+    n_rows = int(math.prod(orig_prefix))
+    k_pad = n_g128 * XORT_GROUP_SIZE
+    n_blocks = n_rows * n_g128
+
+    valid_row = np.ones((n_rows, k_pad), dtype=np.float64)
+    if k_pad > k_dim:
+        valid_row[:, k_dim:] = 0.0
+
+    om_row = valid_row.copy()
+    if h_diag is not None:
+        hd = np.asarray(h_diag, dtype=np.float64)
+        hd = np.maximum(np.nan_to_num(hd, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+        if hd.ndim == 1 and hd.shape[0] == k_dim:
+            om_row[:, :k_dim] = hd[None, :]
+        elif hd.shape == (*orig_prefix, k_dim):
+            om_row[:, :k_dim] = hd.reshape(n_rows, k_dim)
+        elif hd.ndim == 2 and len(orig_prefix) == 2 and hd.shape == (orig_prefix[0], k_dim):
+            om_row[:, :k_dim] = np.repeat(hd, orig_prefix[1], axis=0)
+        else:
+            raise ValueError(f"Incompatible h_diag shape {hd.shape} for weights {(*orig_prefix, k_dim)}")
+        if k_pad > k_dim:
+            om_row[:, k_dim:] = 0.0
+
+    valid_blk = valid_row.reshape(n_blocks, XORT_GROUP_SIZE)
+    valid_cnt = np.maximum(np.sum(valid_blk, axis=-1, keepdims=True), 1.0)
+    om_blk = om_row.reshape(n_blocks, XORT_GROUP_SIZE) * valid_blk
+
+    blk_sum = np.sum(om_blk, axis=-1, keepdims=True)
+    om_prob = np.where(
+        blk_sum > 1e-24,
+        om_blk / np.maximum(blk_sum, 1e-24),
+        valid_blk / valid_cnt,
+    )
+    blk_mean = np.sum(om_blk, axis=-1, keepdims=True) / valid_cnt
+    om_vit = np.where(
+        blk_mean > 1e-24,
+        om_blk / np.maximum(blk_mean, 1e-24),
+        valid_blk,
+    )
+    return om_vit, om_prob
+
+
+def apply_eden_scale_recalibration_np(
+    w_f32: np.ndarray,
+    packed_u32: np.ndarray,
+    meta_u32: np.ndarray,
+    *,
+    h_diag: np.ndarray | None = None,
+    L: int = DEFAULT_XORT_L,
+    eden_beta: float = DEFAULT_EDEN_BETA,
+    min_cos_h: float = DEFAULT_EDEN_MIN_COS,
+) -> np.ndarray:
+    """Apply Phase-1A Capped-SwiGLU EDEN per-`g128` scale recalibration `s_new = s / (cos_H ** beta)`.
+
+    Preserves low 16 boundary bits in `meta_u32` bit-exact and rescales only the upper-16-bit FP16
+    scale in place (returning a new `uint32` array). Degenerate/zero-norm blocks default to `cos_H=1.0`,
+    and positive `cos_H` is safely clamped to `[min_cos_h, 1.0]` so outlier/zero blocks never explode.
+    """
+    beta = float(eden_beta)
+    if not math.isfinite(beta) or beta < 0.0:
+        raise ValueError(f"eden_beta must be finite and >= 0.0, got {eden_beta}")
+    if beta == 0.0 or w_f32.size == 0:
+        return np.ascontiguousarray(meta_u32, dtype=np.dtype("<u4"))
+
+    w_arr = np.ascontiguousarray(w_f32, dtype=np.float32)
+    orig_prefix = tuple(int(d) for d in w_arr.shape[:-1])
+    k_dim = int(w_arr.shape[-1])
+    n_g128 = (k_dim + XORT_GROUP_SIZE - 1) // XORT_GROUP_SIZE
+    k_pad = n_g128 * XORT_GROUP_SIZE
+    n_rows = int(math.prod(orig_prefix))
+    n_blocks = n_rows * n_g128
+
+    w_hat = dequantize_xor_trellis_np(packed_u32, meta_u32, K=k_dim, L=L).reshape(n_rows, k_dim)
+    w_2d = w_arr.reshape(n_rows, k_dim)
+    if k_pad == k_dim:
+        w_pad = w_2d
+        wh_pad = w_hat
+    else:
+        w_pad = np.zeros((n_rows, k_pad), dtype=np.float32)
+        wh_pad = np.zeros((n_rows, k_pad), dtype=np.float32)
+        w_pad[:, :k_dim] = w_2d
+        wh_pad[:, :k_dim] = w_hat
+
+    _, om_prob = _prepare_xort_om_blocks_np(h_diag, orig_prefix=orig_prefix, k_dim=k_dim, n_g128=n_g128)
+    wg = w_pad.reshape(n_blocks, XORT_GROUP_SIZE).astype(np.float64)
+    whg = wh_pad.reshape(n_blocks, XORT_GROUP_SIZE).astype(np.float64)
+
+    num = np.sum((wg * whg) * om_prob, axis=-1)
+    w_n2 = np.sum((wg * wg) * om_prob, axis=-1)
+    wh_n2 = np.sum((whg * whg) * om_prob, axis=-1)
+    denom = np.sqrt(np.maximum(w_n2 * wh_n2, 0.0))
+
+    valid_cos = (w_n2 > 1e-24) & (wh_n2 > 1e-24) & (denom > 1e-24) & (num > 0.0)
+    raw_cos = np.where(valid_cos, num / np.maximum(denom, 1e-24), 1.0)
+    cos_safe = np.clip(np.where(np.isfinite(raw_cos), raw_cos, 1.0), float(min_cos_h), 1.0)
+    mult = np.power(cos_safe, -beta).astype(np.float32).reshape(*orig_prefix, n_g128)
+
+    m_u32 = np.ascontiguousarray(meta_u32, dtype=np.uint32)
+    bnd = m_u32 & np.uint32(0xFFFF)
+    sc_f32 = (m_u32 >> np.uint32(16)).astype(np.uint16).view(np.float16).astype(np.float32)
+    sc_new = np.clip(sc_f32 * mult, -65504.0, 65504.0).astype(np.float16)
+    sc_u32 = sc_new.view(np.uint16).astype(np.uint32)
+    return np.ascontiguousarray(bnd | (sc_u32 << np.uint32(16)), dtype=np.dtype("<u4"))
+
+
 def _quantize_xort_chunk_np(
     w_f32: np.ndarray,
     *,
     h_diag: np.ndarray | None = None,
     L: int = DEFAULT_XORT_L,
     n_alpha: int = DEFAULT_XORT_N_ALPHA,
+    eden_beta: float = DEFAULT_EDEN_BETA,
     force_cpu: bool = False,
     chunk_blocks: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -328,12 +461,15 @@ def _quantize_xort_chunk_np(
 
     Uses the Metal Viterbi encoder via ``quantize_xor_trellis_weights`` when GPU is active and
     ``not force_cpu``, and falls back to the pure-NumPy ``viterbi_encode_xor_trellis_np`` path
-    (zero MLX/GPU usage) when ``force_cpu=True`` or ``FAST_SILICON_CPU_ONLY=1``.
+    (zero MLX/GPU usage) when ``force_cpu=True`` or ``FAST_SILICON_CPU_ONLY=1``. Applies Phase-1A
+    Capped-SwiGLU EDEN scale recalibration uniformly across both paths when ``eden_beta > 0.0``.
     """
     if L not in XORT_VALID_DEPTHS:
         raise ValueError(f"Unsupported xort_L={L}; expected one of {XORT_VALID_DEPTHS}")
     if int(n_alpha) <= 0:
         raise ValueError(f"n_alpha must be positive, got {n_alpha}")
+    if not math.isfinite(float(eden_beta)) or float(eden_beta) < 0.0:
+        raise ValueError(f"eden_beta must be finite and >= 0.0, got {eden_beta}")
 
     cpu_only = bool(force_cpu) or (os.environ.get("FAST_SILICON_CPU_ONLY", "0") == "1")
     if not cpu_only:
@@ -357,6 +493,10 @@ def _quantize_xort_chunk_np(
                 m_np = np.ascontiguousarray(np.asarray(m_mx), dtype=np.dtype("<u4"))
                 del p_mx, m_mx
                 mx.clear_cache()
+                if float(eden_beta) > 0.0:
+                    m_np = apply_eden_scale_recalibration_np(
+                        w_f32, p_np, m_np, h_diag=h_diag, L=L, eden_beta=eden_beta
+                    )
                 return p_np, m_np
         except ImportError:
             pass
@@ -383,32 +523,9 @@ def _quantize_xort_chunk_np(
 
     n_blocks = n_rows * n_g128
     wg_f64 = w_pad.reshape(n_blocks, XORT_GROUP_SIZE).astype(np.float64)
-
-    # Curvature weights (default uniform on valid columns, 0 on tail pad)
-    om_row = np.ones((n_rows, k_pad), dtype=np.float64)
-    if k_pad > k_dim:
-        om_row[:, k_dim:] = 0.0
-    if h_diag is not None:
-        hd = np.asarray(h_diag, dtype=np.float64)
-        hd = np.maximum(np.nan_to_num(hd, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
-        if hd.ndim == 1 and hd.shape[0] == k_dim:
-            om_row[:, :k_dim] = hd[None, :]
-        elif hd.shape == (*orig_prefix, k_dim):
-            om_row[:, :k_dim] = hd.reshape(n_rows, k_dim)
-        elif hd.ndim == 2 and len(orig_prefix) == 2 and hd.shape == (orig_prefix[0], k_dim):
-            om_row[:, :k_dim] = np.repeat(hd, orig_prefix[1], axis=0)
-        else:
-            raise ValueError(f"Incompatible h_diag shape {hd.shape} for weights {w_arr.shape}")
-
-    om_blk = om_row.reshape(n_blocks, XORT_GROUP_SIZE)
-    blk_sum = np.sum(om_blk, axis=-1, keepdims=True)
-    om_prob = np.where(
-        blk_sum > 1e-24,
-        om_blk / np.maximum(blk_sum, 1e-24),
-        1.0 / float(XORT_GROUP_SIZE),
+    om_vit, om_prob = _prepare_xort_om_blocks_np(
+        h_diag, orig_prefix=orig_prefix, k_dim=k_dim, n_g128=n_g128
     )
-    blk_mean = np.mean(om_blk, axis=-1, keepdims=True)
-    om_vit = np.where(blk_mean > 1e-24, om_blk / np.maximum(blk_mean, 1e-24), 1.0)
 
     rms_w = np.sqrt(np.sum((wg_f64 * wg_f64) * om_prob, axis=-1, keepdims=True))
     rms_e = np.sqrt(np.mean(wg_f64 * wg_f64, axis=-1, keepdims=True))
@@ -473,10 +590,13 @@ def _quantize_xort_chunk_np(
         best_sc_f16.reshape(*orig_prefix, n_g128),
         L=L,
     )
-    return (
-        np.ascontiguousarray(packed_np, dtype=np.dtype("<u4")),
-        np.ascontiguousarray(meta_np, dtype=np.dtype("<u4")),
-    )
+    packed_out = np.ascontiguousarray(packed_np, dtype=np.dtype("<u4"))
+    meta_out = np.ascontiguousarray(meta_np, dtype=np.dtype("<u4"))
+    if float(eden_beta) > 0.0:
+        meta_out = apply_eden_scale_recalibration_np(
+            w_arr, packed_out, meta_out, h_diag=h_diag, L=L, eden_beta=eden_beta
+        )
+    return packed_out, meta_out
 
 
 # ---------------------------------------------------------------------------
@@ -623,6 +743,7 @@ class PackGptOssReport:
     manifest_path: str
     config_path: str
     hot_mxfp4_preserved_bit_exact_layers: int = 0
+    eden_beta: float = DEFAULT_EDEN_BETA
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -634,6 +755,7 @@ class PackGptOssReport:
             "num_experts": self.num_experts,
             "xort_L": self.xort_L,
             "n_alpha": self.n_alpha,
+            "eden_beta": self.eden_beta,
             "hot_format": self.hot_format,
             "n_hot_per_layer": list(self.n_hot_per_layer),
             "embed_quant": self.embed_quant,
@@ -676,12 +798,12 @@ def _bucket_for_key(key: str) -> tuple[str, int | None]:
 def _read_tensor_from_bucket(
     key: str,
     *,
-    staged: Mapping[str, RawTensor],
+    staged: dict[str, RawTensor],
     locs: Mapping[str, TensorLocation],
     fp_cache: dict[Path, Any] | None = None,
 ) -> RawTensor:
     if key in staged:
-        return staged[key]
+        return staged.pop(key)
     return read_tensor_np(locs[key], fp_cache=fp_cache)
 
 
@@ -741,6 +863,7 @@ def _pack_linear_matrix_mode(
         else:
             w_f32 = w_rt.to_float32()
         qw, qs, qb = quantize_affine_u32_np(w_f32, bits=bits, group_size=group_size)
+        del w_f32
         out_tensors[w_key] = _to_wire_tuple(qw)
         out_tensors[s_key] = _to_wire_tuple(qs)
         out_tensors[b_key] = _to_wire_tuple(qb)
@@ -791,14 +914,49 @@ def _pack_non_layer_bucket(
 
 
 def _detect_expert_source_layout(prefix: str, keys: set[str]) -> tuple[str, str]:
-    """Return `(layout, format)` where layout in `('split', 'fused')`, format in `('mxfp4', 'dense')`."""
+    """Return `(layout, format)` where layout in `('split', 'fused')`, format in `('mxfp4', 'dense')`.
+
+    Fails closed if affine `.biases` tensors are present alongside `.scales` (non-MXFP4 quantized
+    source) or if `.scales` are inconsistent across gate/up/down projections.
+    """
     exp = f"{prefix}mlp.experts."
     if f"{exp}gate_proj.weight" in keys and f"{exp}up_proj.weight" in keys:
-        is_mxfp4 = (f"{exp}gate_proj.scales" in keys) and (f"{exp}up_proj.scales" in keys)
-        return "split", ("mxfp4" if is_mxfp4 else "dense")
+        has_g_s = f"{exp}gate_proj.scales" in keys
+        has_u_s = f"{exp}up_proj.scales" in keys
+        has_d_s = f"{exp}down_proj.scales" in keys
+        has_any_b = any(
+            f"{exp}{p}.biases" in keys for p in ("gate_proj", "up_proj", "down_proj")
+        )
+        if has_any_b:
+            raise ValueError(
+                f"Layer prefix {prefix!r}: affine-quantized expert `.biases` detected alongside `.scales`; "
+                "fast_gpt_oss.packager expects native MXFP4 or dense float source experts."
+            )
+        if has_g_s or has_u_s or has_d_s:
+            if not (has_g_s and has_u_s and has_d_s):
+                raise ValueError(
+                    f"Layer prefix {prefix!r}: inconsistent MXFP4 expert scales "
+                    f"(gate={has_g_s}, up={has_u_s}, down={has_d_s})"
+                )
+            return "split", "mxfp4"
+        return "split", "dense"
     if f"{exp}gate_up_proj.weight" in keys:
-        is_mxfp4 = f"{exp}gate_up_proj.scales" in keys
-        return "fused", ("mxfp4" if is_mxfp4 else "dense")
+        has_gu_s = f"{exp}gate_up_proj.scales" in keys
+        has_d_s = f"{exp}down_proj.scales" in keys
+        has_any_b = (f"{exp}gate_up_proj.biases" in keys) or (f"{exp}down_proj.biases" in keys)
+        if has_any_b:
+            raise ValueError(
+                f"Layer prefix {prefix!r}: affine-quantized expert `.biases` detected alongside `.scales`; "
+                "fast_gpt_oss.packager expects native MXFP4 or dense float source experts."
+            )
+        if has_gu_s or has_d_s:
+            if not (has_gu_s and has_d_s):
+                raise ValueError(
+                    f"Layer prefix {prefix!r}: inconsistent MXFP4 expert scales "
+                    f"(gate_up={has_gu_s}, down={has_d_s})"
+                )
+            return "fused", "mxfp4"
+        return "fused", "dense"
     raise ValueError(
         f"Layer prefix {prefix!r}: missing MoE expert weights "
         f"(expected {exp}gate_proj.weight+{exp}up_proj.weight or {exp}gate_up_proj.weight)"
@@ -817,6 +975,7 @@ def _pack_single_layer_bucket(
     perm_new_to_old: Sequence[int],
     xort_L: int,
     n_alpha: int,
+    eden_beta: float,
     attn_quant: str,
     allow_quantized_router: bool,
     expert_chunk: int,
@@ -882,7 +1041,17 @@ def _pack_single_layer_bucket(
     is_identity_perm = np.array_equal(perm_idx, np.arange(num_experts, dtype=np.int64))
 
     if r_is_quant:
-        rw_orig_f32 = dequantize_affine_u32_np(get_rt(rw_k), get_rt(rs_k), get_rt(rbi_k))
+        rw_rt_q = get_rt(rw_k)
+        rs_rt_q = get_rt(rs_k)
+        if rbi_k in keys:
+            rw_orig_f32 = dequantize_affine_u32_np(rw_rt_q, rs_rt_q, get_rt(rbi_k))
+        elif rs_rt_q.dtype == "U8":
+            rw_orig_f32 = dequantize_mxfp4_np(rw_rt_q.array, rs_rt_q.array)
+        else:
+            raise ValueError(
+                f"Quantized MoE router at {rw_k!r} is missing affine biases tensor {rbi_k!r} "
+                f"and scales dtype={rs_rt_q.dtype!r} is not MXFP4 U8."
+            )
         rw_orig_u16 = f32_to_bf16_u16(rw_orig_f32)
         rw_orig_f32 = bf16_u16_to_f32(rw_orig_u16)
     else:
@@ -970,6 +1139,13 @@ def _pack_single_layer_bucket(
     cold_orig_ids = perm_idx[n_hot:]
     e_cold = int(cold_orig_ids.shape[0])
 
+    gu_w_src_u32: np.ndarray | None = None
+    gu_s_src_u8: np.ndarray | None = None
+    dn_w_src_u32: np.ndarray | None = None
+    dn_s_src_u8: np.ndarray | None = None
+    gu_src_f32: np.ndarray | None = None
+    dn_src_f32: np.ndarray | None = None
+
     if src_fmt == "mxfp4":
         if layout == "split":
             gw_u32 = np.ascontiguousarray(get_rt(f"{exp}gate_proj.weight").array, dtype=np.uint32)
@@ -990,12 +1166,6 @@ def _pack_single_layer_bucket(
         dn_n_dim = int(dn_w_src_u32.shape[1])
         dn_k_dim = int(dn_w_src_u32.shape[2]) * 8
 
-        def _get_gu_f32_slice(orig_ids: np.ndarray) -> np.ndarray:
-            return dequantize_mxfp4_np(gu_w_src_u32[orig_ids], gu_s_src_u8[orig_ids])
-
-        def _get_dn_f32_slice(orig_ids: np.ndarray) -> np.ndarray:
-            return dequantize_mxfp4_np(dn_w_src_u32[orig_ids], dn_s_src_u8[orig_ids])
-
         # Hot experts [0, n_hot)
         if n_hot > 0:
             if hot_format == "mxfp4":
@@ -1008,16 +1178,26 @@ def _pack_single_layer_bucket(
                 out[f"{exp}gate_up_proj.hot_scales"] = ("U8", tuple(int(d) for d in hot_gu_s.shape), hot_gu_s.tobytes(order="C"))
                 out[f"{exp}down_proj.hot_weight"] = ("U32", tuple(int(d) for d in hot_dn_w.shape), hot_dn_w.tobytes(order="C"))
                 out[f"{exp}down_proj.hot_scales"] = ("U8", tuple(int(d) for d in hot_dn_s.shape), hot_dn_s.tobytes(order="C"))
+                del hot_gu_w, hot_gu_s, hot_dn_w, hot_dn_s
                 hot_mxfp4_exact = True
             elif hot_format == "affine_q4_g64":
-                h_gu_w, h_gu_s, h_gu_b = quantize_affine_u32_np(_get_gu_f32_slice(hot_orig_ids), bits=4, group_size=64)
-                h_dn_w, h_dn_s, h_dn_b = quantize_affine_u32_np(_get_dn_f32_slice(hot_orig_ids), bits=4, group_size=64)
+                h_gu_w, h_gu_s, h_gu_b = quantize_affine_u32_np(
+                    dequantize_mxfp4_np(gu_w_src_u32[hot_orig_ids], gu_s_src_u8[hot_orig_ids]),
+                    bits=4,
+                    group_size=64,
+                )
+                h_dn_w, h_dn_s, h_dn_b = quantize_affine_u32_np(
+                    dequantize_mxfp4_np(dn_w_src_u32[hot_orig_ids], dn_s_src_u8[hot_orig_ids]),
+                    bits=4,
+                    group_size=64,
+                )
                 out[f"{exp}gate_up_proj.hot_weight"] = _to_wire_tuple(h_gu_w)
                 out[f"{exp}gate_up_proj.hot_scales"] = _to_wire_tuple(h_gu_s)
                 out[f"{exp}gate_up_proj.hot_biases"] = _to_wire_tuple(h_gu_b)
                 out[f"{exp}down_proj.hot_weight"] = _to_wire_tuple(h_dn_w)
                 out[f"{exp}down_proj.hot_scales"] = _to_wire_tuple(h_dn_s)
                 out[f"{exp}down_proj.hot_biases"] = _to_wire_tuple(h_dn_b)
+                del h_gu_w, h_gu_s, h_gu_b, h_dn_w, h_dn_s, h_dn_b
             else:
                 raise ValueError(f"n_hot={n_hot} > 0 requires hot_format in ('mxfp4', 'affine_q4_g64'), got {hot_format!r}")
     else:
@@ -1034,29 +1214,29 @@ def _pack_single_layer_bucket(
         gu_n_dim, gu_k_dim = int(gu_src_f32.shape[1]), int(gu_src_f32.shape[2])
         dn_n_dim, dn_k_dim = int(dn_src_f32.shape[1]), int(dn_src_f32.shape[2])
 
-        def _get_gu_f32_slice(orig_ids: np.ndarray) -> np.ndarray:
-            return np.ascontiguousarray(gu_src_f32[orig_ids], dtype=np.float32)
-
-        def _get_dn_f32_slice(orig_ids: np.ndarray) -> np.ndarray:
-            return np.ascontiguousarray(dn_src_f32[orig_ids], dtype=np.float32)
-
         if n_hot > 0:
             if hot_format == "mxfp4":
-                h_gu_w, h_gu_s = quantize_mxfp4_np(_get_gu_f32_slice(hot_orig_ids))
-                h_dn_w, h_dn_s = quantize_mxfp4_np(_get_dn_f32_slice(hot_orig_ids))
+                h_gu_w, h_gu_s = quantize_mxfp4_np(np.ascontiguousarray(gu_src_f32[hot_orig_ids], dtype=np.float32))
+                h_dn_w, h_dn_s = quantize_mxfp4_np(np.ascontiguousarray(dn_src_f32[hot_orig_ids], dtype=np.float32))
                 out[f"{exp}gate_up_proj.hot_weight"] = _to_wire_tuple(h_gu_w)
                 out[f"{exp}gate_up_proj.hot_scales"] = _to_wire_tuple(h_gu_s)
                 out[f"{exp}down_proj.hot_weight"] = _to_wire_tuple(h_dn_w)
                 out[f"{exp}down_proj.hot_scales"] = _to_wire_tuple(h_dn_s)
+                del h_gu_w, h_gu_s, h_dn_w, h_dn_s
             elif hot_format == "affine_q4_g64":
-                h_gu_w, h_gu_s, h_gu_b = quantize_affine_u32_np(_get_gu_f32_slice(hot_orig_ids), bits=4, group_size=64)
-                h_dn_w, h_dn_s, h_dn_b = quantize_affine_u32_np(_get_dn_f32_slice(hot_orig_ids), bits=4, group_size=64)
+                h_gu_w, h_gu_s, h_gu_b = quantize_affine_u32_np(
+                    np.ascontiguousarray(gu_src_f32[hot_orig_ids], dtype=np.float32), bits=4, group_size=64
+                )
+                h_dn_w, h_dn_s, h_dn_b = quantize_affine_u32_np(
+                    np.ascontiguousarray(dn_src_f32[hot_orig_ids], dtype=np.float32), bits=4, group_size=64
+                )
                 out[f"{exp}gate_up_proj.hot_weight"] = _to_wire_tuple(h_gu_w)
                 out[f"{exp}gate_up_proj.hot_scales"] = _to_wire_tuple(h_gu_s)
                 out[f"{exp}gate_up_proj.hot_biases"] = _to_wire_tuple(h_gu_b)
                 out[f"{exp}down_proj.hot_weight"] = _to_wire_tuple(h_dn_w)
                 out[f"{exp}down_proj.hot_scales"] = _to_wire_tuple(h_dn_s)
                 out[f"{exp}down_proj.hot_biases"] = _to_wire_tuple(h_dn_b)
+                del h_gu_w, h_gu_s, h_gu_b, h_dn_w, h_dn_s, h_dn_b
             else:
                 raise ValueError(f"n_hot={n_hot} > 0 requires hot_format in ('mxfp4', 'affine_q4_g64'), got {hot_format!r}")
 
@@ -1074,32 +1254,63 @@ def _pack_single_layer_bucket(
             end = min(e_cold, start + step)
             chunk_orig_ids = cold_orig_ids[start:end]
 
-            w_gu_c = _get_gu_f32_slice(chunk_orig_ids)
+            if src_fmt == "mxfp4":
+                assert gu_w_src_u32 is not None and gu_s_src_u8 is not None
+                w_gu_c = dequantize_mxfp4_np(gu_w_src_u32[chunk_orig_ids], gu_s_src_u8[chunk_orig_ids])
+            else:
+                assert gu_src_f32 is not None
+                w_gu_c = np.ascontiguousarray(gu_src_f32[chunk_orig_ids], dtype=np.float32)
             hd_gu_c = None
             if h_diag_gu is not None:
                 hd_gu_c = h_diag_gu[chunk_orig_ids] if h_diag_gu.ndim == 2 else h_diag_gu
             gp, gm = _quantize_xort_chunk_np(
-                w_gu_c, h_diag=hd_gu_c, L=xort_L, n_alpha=n_alpha, force_cpu=force_cpu
+                w_gu_c,
+                h_diag=hd_gu_c,
+                L=xort_L,
+                n_alpha=n_alpha,
+                eden_beta=eden_beta,
+                force_cpu=force_cpu,
             )
             gu_packed[start:end] = gp
             gu_meta[start:end] = gm
             del w_gu_c, gp, gm
 
-            w_dn_c = _get_dn_f32_slice(chunk_orig_ids)
+            if src_fmt == "mxfp4":
+                assert dn_w_src_u32 is not None and dn_s_src_u8 is not None
+                w_dn_c = dequantize_mxfp4_np(dn_w_src_u32[chunk_orig_ids], dn_s_src_u8[chunk_orig_ids])
+            else:
+                assert dn_src_f32 is not None
+                w_dn_c = np.ascontiguousarray(dn_src_f32[chunk_orig_ids], dtype=np.float32)
             hd_dn_c = None
             if h_diag_dn is not None:
                 hd_dn_c = h_diag_dn[chunk_orig_ids] if h_diag_dn.ndim == 2 else h_diag_dn
             dp, dm = _quantize_xort_chunk_np(
-                w_dn_c, h_diag=hd_dn_c, L=xort_L, n_alpha=n_alpha, force_cpu=force_cpu
+                w_dn_c,
+                h_diag=hd_dn_c,
+                L=xort_L,
+                n_alpha=n_alpha,
+                eden_beta=eden_beta,
+                force_cpu=force_cpu,
             )
             dn_packed[start:end] = dp
             dn_meta[start:end] = dm
             del w_dn_c, dp, dm
 
+        # Release source expert arrays BEFORE `.tobytes()` serializes wire payloads (keeps peak RSS < 6 GiB on 120B).
+        gu_w_src_u32 = gu_s_src_u8 = dn_w_src_u32 = dn_s_src_u8 = None
+        gu_src_f32 = dn_src_f32 = None
+
         out[f"{exp}gate_up_proj.xort_packed"] = ("U32", tuple(int(d) for d in gu_packed.shape), gu_packed.tobytes(order="C"))
+        del gu_packed
         out[f"{exp}gate_up_proj.xort_meta"] = ("U32", tuple(int(d) for d in gu_meta.shape), gu_meta.tobytes(order="C"))
+        del gu_meta
         out[f"{exp}down_proj.xort_packed"] = ("U32", tuple(int(d) for d in dn_packed.shape), dn_packed.tobytes(order="C"))
+        del dn_packed
         out[f"{exp}down_proj.xort_meta"] = ("U32", tuple(int(d) for d in dn_meta.shape), dn_meta.tobytes(order="C"))
+        del dn_meta
+    else:
+        gu_w_src_u32 = gu_s_src_u8 = dn_w_src_u32 = dn_s_src_u8 = None
+        gu_src_f32 = dn_src_f32 = None
 
     # Copy any unhandled residual layer tensors verbatim
     for k in sorted(keys):
@@ -1120,6 +1331,7 @@ def _build_pack_options(
     preset: str,
     xort_L: int,
     n_alpha: int,
+    eden_beta: float,
     hot_format: str,
     n_hot_per_layer: list[int],
     embed_quant: str,
@@ -1133,6 +1345,7 @@ def _build_pack_options(
         "preset": str(preset),
         "xort_L": int(xort_L),
         "n_alpha": int(n_alpha),
+        "eden_beta": float(eden_beta),
         "hot_format": str(hot_format),
         "n_hot_per_layer": [int(x) for x in n_hot_per_layer],
         "embed_quant": str(embed_quant),
@@ -1142,6 +1355,25 @@ def _build_pack_options(
         "perms_sha256": str(perms_sha256),
         "h_diag_sha256": h_diag_sha256,
     }
+
+
+def _write_json_atomic(path: Path, payload_obj: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    text = json.dumps(payload_obj, indent=2) + "\n"
+    try:
+        with tmp.open("w", encoding="utf-8") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return path
 
 
 def _extract_layer_h_diag(
@@ -1174,6 +1406,7 @@ def pack_gpt_oss_checkpoint(
     preset: str = DEFAULT_PRESET,
     xort_L: int = DEFAULT_XORT_L,
     n_alpha: int = DEFAULT_XORT_N_ALPHA,
+    eden_beta: float = DEFAULT_EDEN_BETA,
     n_hot: int | Sequence[int] = 0,
     hot_format: str | None = None,
     embed_quant: str = "bf16",
@@ -1198,6 +1431,8 @@ def pack_gpt_oss_checkpoint(
         raise ValueError(f"Unsupported preset={preset!r}; expected one of {VALID_PRESETS}")
     if xort_L not in XORT_VALID_DEPTHS:
         raise ValueError(f"Unsupported xort_L={xort_L}; expected one of {XORT_VALID_DEPTHS}")
+    if not math.isfinite(float(eden_beta)) or float(eden_beta) < 0.0:
+        raise ValueError(f"eden_beta must be finite and >= 0.0, got {eden_beta}")
     if embed_quant not in VALID_EMBED_HEAD_QUANTS:
         raise ValueError(f"Unsupported embed_quant={embed_quant!r}; expected one of {VALID_EMBED_HEAD_QUANTS}")
     if lm_head_quant not in VALID_EMBED_HEAD_QUANTS:
@@ -1215,7 +1450,8 @@ def pack_gpt_oss_checkpoint(
         eff_hot_format = normalize_hot_format("mxfp4" if hot_format is None else hot_format)
 
     odir = Path(output_dir).expanduser().resolve()
-    odir.mkdir(parents=True, exist_ok=True)
+    if not resume:
+        odir.mkdir(parents=True, exist_ok=True)
 
     # Optional diagonal Hessian / curvature map for XORT encoding
     h_diag_map: dict[str, np.ndarray] | None = None
@@ -1233,6 +1469,7 @@ def pack_gpt_oss_checkpoint(
     streamed_shards = 0
     streamed_down = 0
     streamed_unlinked = 0
+    extra_telemetry: dict[str, Any] = {}
 
     try:
         if stream_hf_shards:
@@ -1254,18 +1491,6 @@ def pack_gpt_oss_checkpoint(
                     raise
                 # Single-shard remote checkpoint fallback (`model.safetensors`)
                 weight_map = {}
-            # Copy optional tokenizer/chat aux files once (never touching HF_HOME)
-            for aux_name in _OPTIONAL_AUX_FILES:
-                dst_aux = odir / aux_name
-                if dst_aux.exists():
-                    continue
-                try:
-                    data = streamer.fetch_bytes(aux_name)
-                    dst_aux.write_bytes(data)
-                except urllib.error.HTTPError as exc:
-                    if exc.code == 404:
-                        continue
-                    raise
         else:
             source_dir = Path(source).expanduser().resolve()
             cfg_path = source_dir / "config.json"
@@ -1273,11 +1498,6 @@ def pack_gpt_oss_checkpoint(
                 raise FileNotFoundError(f"Missing config.json in source={source_dir}")
             cfg_bytes = cfg_path.read_bytes()
             raw_config = json.loads(cfg_bytes.decode("utf-8"))
-            for aux_name in _OPTIONAL_AUX_FILES:
-                src_aux = source_dir / aux_name
-                dst_aux = odir / aux_name
-                if src_aux.is_file() and not dst_aux.exists():
-                    shutil.copy2(src_aux, dst_aux)
 
         config_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
         num_layers = int(raw_config.get("num_hidden_layers", 24))
@@ -1302,6 +1522,7 @@ def pack_gpt_oss_checkpoint(
             preset=preset,
             xort_L=xort_L,
             n_alpha=n_alpha,
+            eden_beta=float(eden_beta),
             hot_format=eff_hot_format,
             n_hot_per_layer=n_hot_per_layer,
             embed_quant=embed_quant,
@@ -1312,7 +1533,7 @@ def pack_gpt_oss_checkpoint(
             h_diag_sha256=h_diag_sha256,
         )
 
-        # Resume validation (fail closed on ANY option/source/preset/hash mismatch!)
+        # Resume validation BEFORE mutating `odir` (fail closed on ANY option/source/preset/hash mismatch!)
         if resume:
             manifest = load_and_validate_pack_manifest_for_resume(
                 odir,
@@ -1337,6 +1558,28 @@ def pack_gpt_oss_checkpoint(
             save_pack_manifest_atomic(odir, manifest)
             layers_resumed = []
 
+        # Copy optional tokenizer/chat aux files only AFTER resume validation succeeds (never mutates odir on failed resume)
+        if stream_hf_shards:
+            assert streamer is not None
+            for aux_name in _OPTIONAL_AUX_FILES:
+                dst_aux = odir / aux_name
+                if dst_aux.exists():
+                    continue
+                try:
+                    data = streamer.fetch_bytes(aux_name)
+                    dst_aux.write_bytes(data)
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 404:
+                        continue
+                    raise
+        else:
+            assert source_dir is not None
+            for aux_name in _OPTIONAL_AUX_FILES:
+                src_aux = source_dir / aux_name
+                dst_aux = odir / aux_name
+                if src_aux.is_file() and not dst_aux.exists():
+                    shutil.copy2(src_aux, dst_aux)
+
         layers_packed_this_run: list[int] = []
         max_router_perm_diff = 0.0
         hot_mxfp4_exact_layers = 0
@@ -1345,6 +1588,7 @@ def pack_gpt_oss_checkpoint(
             "format": "omx_xort_v1",
             "preset": preset,
             "xort_L": str(xort_L),
+            "eden_beta": f"{float(eden_beta):.6g}",
             "hot_format": eff_hot_format,
         }
 
@@ -1392,6 +1636,7 @@ def pack_gpt_oss_checkpoint(
                 perm_new_to_old=perms_new_to_old[li],
                 xort_L=xort_L,
                 n_alpha=n_alpha,
+                eden_beta=float(eden_beta),
                 attn_quant=attn_quant,
                 allow_quantized_router=allow_quantized_router,
                 expert_chunk=expert_chunk,
@@ -1472,22 +1717,21 @@ def pack_gpt_oss_checkpoint(
                             raise ValueError(f"Remote shard missing tensors for layer {li}")
                         _commit_layer(li, layer_keys[li], lambda k: read_tensor_np(locs[k]))
             else:
-                # Multi-shard streaming: track bucket -> shards, download 1 shard at a time,
-                # stage only cross-shard boundary tensors, and unlink every shard immediately!
-                shard_order: list[str] = []
+                # Multi-shard streaming: sort shard filenames strictly (`model-00001..model-00013`)
+                # instead of `weight_map` encounter order so lexicographical index keys (`layers.10..19`)
+                # never pin multiple cross-shard layers in `staged_tensors`!
                 seen_s: set[str] = set()
                 bucket_keys: dict[tuple[str, int | None], set[str]] = defaultdict(set)
                 bucket_shards: dict[tuple[str, int | None], set[str]] = defaultdict(set)
                 shard_buckets: dict[str, set[tuple[str, int | None]]] = defaultdict(set)
 
                 for k, sname in weight_map.items():
-                    if sname not in seen_s:
-                        seen_s.add(sname)
-                        shard_order.append(sname)
+                    seen_s.add(sname)
                     b = _bucket_for_key(k)
                     bucket_keys[b].add(k)
                     bucket_shards[b].add(sname)
                     shard_buckets[sname].add(b)
+                shard_order = sorted(seen_s)
 
                 def _bucket_already_done(b: tuple[str, int | None]) -> bool:
                     if b[0] == "non_layer":
@@ -1500,6 +1744,7 @@ def pack_gpt_oss_checkpoint(
                 remaining_shards: dict[tuple[str, int | None], set[str]] = {
                     b: set(ss) for b, ss in bucket_shards.items()
                 }
+                max_staged_buckets = 0
 
                 for sname in shard_order:
                     needed_buckets = [b for b in shard_buckets[sname] if not _bucket_already_done(b)]
@@ -1529,6 +1774,10 @@ def pack_gpt_oss_checkpoint(
                                 for k in bucket_keys[b]:
                                     if k in locs:
                                         staged_tensors[b][k] = read_tensor_np(locs[k])
+                                max_staged_buckets = max(max_staged_buckets, len(staged_tensors))
+
+                extra_telemetry["shard_order"] = list(shard_order)
+                extra_telemetry["max_staged_buckets"] = int(max_staged_buckets)
 
             streamed_shards = streamer.files_streamed
             streamed_down = streamer.total_bytes_downloaded
@@ -1560,12 +1809,15 @@ def pack_gpt_oss_checkpoint(
 
         write_safetensors_index(odir, weight_map_out, total_bytes=total_payload_bytes)
 
-        # Write updated `config.json` with unified `omx_xort` metadata block
+        # Write updated `config.json` atomically, stripping stale source quantization metadata
         out_cfg = dict(raw_config)
+        out_cfg.pop("quantization", None)
+        out_cfg.pop("quantization_config", None)
         out_cfg["omx_xort"] = {
             "format": "omx_xort_v1",
             "preset": preset,
             "xort_L": int(xort_L),
+            "eden_beta": float(eden_beta),
             "xort_group_size": XORT_GROUP_SIZE,
             "hot_format": eff_hot_format,
             "n_hot_per_layer": [int(x) for x in n_hot_per_layer],
@@ -1579,8 +1831,7 @@ def pack_gpt_oss_checkpoint(
             "source_revision": revision,
             "perm_new_to_old": perms_new_to_old if any(nh > 0 for nh in n_hot_per_layer) else None,
         }
-        cfg_out_path = odir / "config.json"
-        cfg_out_path.write_text(json.dumps(out_cfg, indent=2) + "\n", encoding="utf-8")
+        cfg_out_path = _write_json_atomic(odir / "config.json", out_cfg)
 
         manifest.finalized = True
         manifest_path = save_pack_manifest_atomic(odir, manifest)
@@ -1610,6 +1861,8 @@ def pack_gpt_oss_checkpoint(
             manifest_path=str(manifest_path),
             config_path=str(cfg_out_path),
             hot_mxfp4_preserved_bit_exact_layers=hot_mxfp4_exact_layers,
+            eden_beta=float(eden_beta),
+            extra=extra_telemetry,
         )
     finally:
         if streamer is not None:
@@ -1680,6 +1933,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", choices=VALID_PRESETS, default=DEFAULT_PRESET)
     p.add_argument("--xort-L", type=int, choices=XORT_VALID_DEPTHS, default=DEFAULT_XORT_L)
     p.add_argument("--n-alpha", type=int, default=DEFAULT_XORT_N_ALPHA)
+    p.add_argument(
+        "--eden-beta",
+        type=float,
+        default=DEFAULT_EDEN_BETA,
+        help="Capped-SwiGLU EDEN scale recalibration exponent (default: 1.0; 0.0 disables).",
+    )
     p.add_argument("--n-hot", type=int, default=0)
     p.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64"), default=None)
     p.add_argument("--embed-quant", choices=VALID_EMBED_HEAD_QUANTS, default="bf16")
@@ -1707,6 +1966,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         preset=args.preset,
         xort_L=args.xort_L,
         n_alpha=args.n_alpha,
+        eden_beta=args.eden_beta,
         n_hot=args.n_hot,
         hot_format=args.hot_format,
         embed_quant=args.embed_quant,
@@ -1729,14 +1989,19 @@ __all__ = [
     "DEFAULT_120B_SOURCE_REPO",
     "DEFAULT_20B_SOURCE_REPO",
     "DEFAULT_AFFINE_GROUP_SIZE",
+    "DEFAULT_AFFINE_ROW_CHUNK",
+    "DEFAULT_EDEN_BETA",
+    "DEFAULT_EDEN_MIN_COS",
     "DEFAULT_EXPERT_ENCODE_CHUNK",
     "DEFAULT_PRESET",
+    "DEFAULT_XORT_L",
     "DEFAULT_XORT_N_ALPHA",
     "PACK_MANIFEST_FILENAME",
     "PackGptOssReport",
     "VALID_ATTN_QUANTS",
     "VALID_EMBED_HEAD_QUANTS",
     "VALID_PRESETS",
+    "apply_eden_scale_recalibration_np",
     "build_arg_parser",
     "dequantize_affine_u32_np",
     "extract_packed_layer_moe_spec",

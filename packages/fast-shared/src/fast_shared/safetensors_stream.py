@@ -32,6 +32,7 @@ import struct
 import tempfile
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -766,6 +767,26 @@ def compute_file_sha256(path: str | Path, *, chunk_bytes: int = 8 * 1024 * 1024)
     return h.hexdigest()
 
 
+class _CrossOriginStripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip `Authorization` headers across host/port redirects or HTTPS->HTTP downgrades."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_p = urllib.parse.urlparse(req.full_url)
+        new_p = urllib.parse.urlparse(new_req.full_url)
+        cross_host = old_p.netloc.lower() != new_p.netloc.lower()
+        scheme_downgrade = old_p.scheme.lower() == "https" and new_p.scheme.lower() != "https"
+        if cross_host or scheme_downgrade:
+            for attr in ("headers", "unredirected_hdrs"):
+                hdr_dict = getattr(new_req, attr, None)
+                if isinstance(hdr_dict, dict):
+                    for k in [hk for hk in hdr_dict if hk.lower() == "authorization"]:
+                        del hdr_dict[k]
+        return new_req
+
+
 class DirectHttpShardStreamer:
     """Stream remote HF / HTTP checkpoint shards into an ephemeral temp dir with guaranteed unlink.
 
@@ -817,6 +838,7 @@ class DirectHttpShardStreamer:
         self.total_bytes_downloaded: int = 0
         self.total_bytes_unlinked: int = 0
 
+        self._opener = urllib.request.build_opener(_CrossOriginStripAuthRedirectHandler)
         atexit.register(self.close)
 
     def resolve_url(self, filename: str) -> str:
@@ -856,7 +878,13 @@ class DirectHttpShardStreamer:
             raise RuntimeError("DirectHttpShardStreamer is closed")
         url = self.resolve_url(filename)
         req = self._build_request(url)
-        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+        with self._opener.open(req, timeout=self.timeout_sec) as resp:
+            content_len_raw = resp.headers.get("Content-Length")
+            expected_len = int(content_len_raw) if (content_len_raw and content_len_raw.isdigit()) else None
+            if expected_len is not None and expected_len > int(max_bytes):
+                raise ValueError(
+                    f"Metadata file {filename!r} Content-Length={expected_len} exceeded max_bytes={max_bytes}"
+                )
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -867,6 +895,10 @@ class DirectHttpShardStreamer:
                 if total > int(max_bytes):
                     raise ValueError(f"Metadata file {filename!r} exceeded max_bytes={max_bytes}")
                 chunks.append(blk)
+        if expected_len is not None and total != expected_len:
+            raise IOError(
+                f"Truncated HTTP metadata download for {filename!r}: got {total} B, expected Content-Length={expected_len} B"
+            )
         return b"".join(chunks)
 
     def fetch_json(self, filename: str) -> Any:
@@ -884,7 +916,7 @@ class DirectHttpShardStreamer:
         hasher = hashlib.sha256()
         nbytes = 0
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with self._opener.open(req, timeout=self.timeout_sec) as resp:
                 content_len_raw = resp.headers.get("Content-Length")
                 expected_len = int(content_len_raw) if (content_len_raw and content_len_raw.isdigit()) else None
                 with tmp.open("wb") as fp:
@@ -941,6 +973,10 @@ class DirectHttpShardStreamer:
         if self._closed:
             return
         self._closed = True
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
         for p in list(self._active_files):
             try:
                 if p.exists() or p.is_symlink():
