@@ -4284,3 +4284,75 @@ def test_benchmark_outcomes_best_case_flag_defaults_and_overrides_cpu(
     assert 'use_neon_ret = not bool(getattr(extra, "pure_numpy_retrieval", False))' in src
     assert 'speculative_override=(False if (pkg_name == "fast-qwen4" and batch_sz > 1) else None)' in src
     assert 'model_settings["effective_mtp_loaded"] = getattr(getattr(eng, "model", None), "mtp", None) is not None' in src
+
+
+def test_qwen4_hw_gate_evaluate_gate_paired_ratio_and_parity_cpu() -> None:
+    """fs-7mci: evaluate_gate uses cosine+agreement parity and paired speed ratios."""
+    q4_gate = _load_script("test_fs_7mci_q4_gate_eval", "bench_qwen4_hw_gate.py")
+
+    base_receipt = {
+        "chip": "Apple M4 Pro",
+        "chat": {
+            "chat_low": {"reasoning": True, "content": True, "finish_reason": "stop"},
+            "chat_off": {"reasoning": False, "content": True, "finish_reason": "stop"},
+        },
+        "pipelined": {"prose": True},
+        "parity": {
+            "prose": {
+                "token_agreement": 0.9995,
+                "min_logit_cosine": 0.99995,
+                "sha_fast": "aaa",
+                "sha_reference": "bbb",
+                "exact_sha_match": False,
+            },
+            "json": {
+                "token_agreement": 1.0,
+                "min_logit_cosine": 0.99999,
+                "sha_fast": "ccc",
+                "sha_reference": "ccc",
+                "exact_sha_match": True,
+            },
+        },
+        "trials": [
+            {
+                "engine": "fast",
+                "fast_b1": True,
+                "prefill_tokens": 5000,
+                "decode_tok_s": 44.5,
+                "prefill_tok_s": 610.0,
+                "steady_gib": {"mlx_active": 18.2},
+                "prefill_peak_gib": {"phys_footprint": 21.4},
+            }
+        ],
+        "pairs": [{"pair": 1, "decode_ratio": 1.14, "prefill_ratio": 1.06}],
+    }
+    acc = q4_gate.evaluate_gate(base_receipt)
+    assert acc == {"self_checks": True, "parity": True, "memory": True, "speed": True}
+
+    # Fails parity when token_agreement or min_logit_cosine drops below threshold
+    bad_parity = dict(base_receipt, parity={"prose": {"token_agreement": 0.98, "min_logit_cosine": 0.99999}})
+    assert q4_gate.evaluate_gate(bad_parity)["parity"] is False
+
+    # Fails paired speed when decode_ratio < 1.09 even if absolute tok/s is high
+    bad_ratio = dict(
+        base_receipt,
+        trials=[dict(base_receipt["trials"][0], decode_tok_s=55.0, prefill_tok_s=700.0)],
+        pairs=[{"pair": 1, "decode_ratio": 1.04, "prefill_ratio": 1.05}],
+    )
+    assert q4_gate.evaluate_gate(bad_ratio)["speed"] is False
+
+    # Standalone (no pairs) uses BW-aware chip decode floor + >= 620 prefill floor
+    standalone_m5 = dict(
+        base_receipt,
+        chip="Apple M5",
+        trials=[dict(base_receipt["trials"][0], decode_tok_s=28.0, prefill_tok_s=650.0)],
+        pairs=[],
+    )
+    assert q4_gate.evaluate_gate(standalone_m5)["speed"] is True
+    standalone_pro_slow = dict(
+        base_receipt,
+        chip="Apple M4 Pro",
+        trials=[dict(base_receipt["trials"][0], decode_tok_s=35.0, prefill_tok_s=650.0)],
+        pairs=[],
+    )
+    assert q4_gate.evaluate_gate(standalone_pro_slow)["speed"] is False
