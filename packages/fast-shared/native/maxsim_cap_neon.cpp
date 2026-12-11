@@ -75,37 +75,51 @@ struct FlatTopK {
     ScoreId* buf;
     int cap;
     int size;
-    int min_idx;
     float min_val;
 
     inline void init(ScoreId* storage, int k) {
         buf = storage;
         cap = k;
         size = 0;
-        min_idx = 0;
         min_val = -1e30f;
     }
 
-    inline void recompute_min() {
-        int mi = 0;
-        for (int i = 1; i < size; ++i) {
-            if (better_than(buf[mi], buf[i])) mi = i;
+    inline void sift_down(int idx) {
+        const ScoreId item = buf[idx];
+        const int n = size;
+        while (true) {
+            const int left = (idx << 1) + 1;
+            if (left >= n) break;
+            int worst = left;
+            const int right = left + 1;
+            if (right < n && better_than(buf[worst], buf[right])) {
+                worst = right;
+            }
+            if (!better_than(item, buf[worst])) break;
+            buf[idx] = buf[worst];
+            idx = worst;
         }
-        min_idx = mi;
-        min_val = buf[mi].score;
+        buf[idx] = item;
     }
 
     inline void push(float sc, int32_t id) {
         if (cap <= 0 || !std::isfinite(sc)) return;
-        ScoreId item{sc, id};
         if (size < cap) {
-            buf[size++] = item;
-            if (size == cap) recompute_min();
+            buf[size++] = ScoreId{sc, id};
+            if (size == cap) {
+                for (int i = (size >> 1) - 1; i >= 0; --i) {
+                    sift_down(i);
+                }
+                min_val = buf[0].score;
+            }
             return;
         }
-        if (better_than(item, buf[min_idx])) {
-            buf[min_idx] = item;
-            recompute_min();
+        if (sc < min_val) return;
+        const ScoreId item{sc, id};
+        if (better_than(item, buf[0])) {
+            buf[0] = item;
+            sift_down(0);
+            min_val = buf[0].score;
         }
     }
 
@@ -299,8 +313,11 @@ inline void fill_empty_topk(int Q, int top_k, int32_t* out_idx, float* out_sc) {
 }
 
 inline void finalize_topk(ScoreId* items, int n, int eff_k, int top_k, int32_t* out_idx, float* out_sc) {
-    std::sort(items, items + n, better_than);
     int take = std::min(n, eff_k);
+    if (n > take && take > 0) {
+        std::nth_element(items, items + take, items + n, better_than);
+    }
+    std::sort(items, items + take, better_than);
     for (int i = 0; i < take; ++i) {
         out_idx[i] = items[i].id;
         out_sc[i] = items[i].score;
@@ -950,8 +967,10 @@ void mesc_pruned_i8cap_int8_doc_topk(
             const ScoreId* src = partial_seed.data() + static_cast<size_t>(tid) * eff_k;
             for (int j = 0; j < partial_seed_sz[tid]; ++j) all_seeds.push_back(src[j]);
         }
-        std::sort(all_seeds.begin(), all_seeds.end(), better_than);
         int n_seed = std::min(eff_k, static_cast<int>(all_seeds.size()));
+        if (static_cast<int>(all_seeds.size()) > n_seed && n_seed > 0) {
+            std::nth_element(all_seeds.begin(), all_seeds.begin() + n_seed, all_seeds.end(), better_than);
+        }
         std::vector<ScoreId> seed_exact(static_cast<size_t>(std::max(1, eff_k)));
         FlatTopK h_seed;
         h_seed.init(seed_exact.data(), eff_k);
@@ -1341,8 +1360,10 @@ void mesc_pruned_i8cap_fp16_doc_topk(
             const ScoreId* src = partial_seed.data() + static_cast<size_t>(tid) * eff_k;
             for (int j = 0; j < partial_seed_sz[tid]; ++j) all_seeds.push_back(src[j]);
         }
-        std::sort(all_seeds.begin(), all_seeds.end(), better_than);
         int n_seed = std::min(eff_k, static_cast<int>(all_seeds.size()));
+        if (static_cast<int>(all_seeds.size()) > n_seed && n_seed > 0) {
+            std::nth_element(all_seeds.begin(), all_seeds.begin() + n_seed, all_seeds.end(), better_than);
+        }
         std::vector<ScoreId> seed_exact(static_cast<size_t>(std::max(1, eff_k)));
         FlatTopK h_seed;
         h_seed.init(seed_exact.data(), eff_k);

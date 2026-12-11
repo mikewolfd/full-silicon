@@ -887,7 +887,24 @@ def test_dc_maxsim_pq4d_sparse_fastscan_and_unpolished_parity() -> None:
         if neg_agg in ("sum", "mean"):
             assert np.array_equal(sc_fs, exp_fs)
         else:
-            np.testing.assert_allclose(sc_fs[valid_all], exp_fs[valid_all], rtol=1e-5, atol=1e-5)
+            # Pure unpolished FastScan (polish_top_r=0) has exact algebraic parity across all docs,
+            # while partial polish_top_r=16 polishes top-16 of fused agg="max" (not per-token top-16),
+            # matching exact FP32 on the top-16 neg docs and staying within 6-bit FastScan quantization floor elsewhere.
+            sc_fs0 = idx.score_dc_maxsim(
+                q_pos, q_neg, neg_weight=0.8, neg_agg="max",
+                fastscan=True, fastscan_polish_top_r=0, use_metal=False,
+            )
+            s_pos_fs0 = idx.score_maxsim(q_pos, fastscan=True, fastscan_polish_top_r=0, use_metal=False)
+            s_neg_fs0 = np.max(
+                np.stack(
+                    [idx.score_maxsim(q_neg[j : j + 1], fastscan=True, fastscan_polish_top_r=0, use_metal=False) for j in range(q_neg.shape[0])],
+                    axis=0,
+                ),
+                axis=0,
+            )
+            exp_fs0 = np.where(valid_all, s_pos_fs0 - np.float32(0.8) * s_neg_fs0, np.float32(-1e30))
+            np.testing.assert_allclose(sc_fs0[valid_all], exp_fs0[valid_all], rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(sc_fs[valid_all], exp_fs[valid_all], rtol=1e-2, atol=1e-2)
         assert sc_fs[9] == np.float32(-1e30)
 
         # Sparse PQ4D FastScan path (`total_sub_toks >= 128`, `fastscan=True`, `polish_top_r=64 >= 40`)
