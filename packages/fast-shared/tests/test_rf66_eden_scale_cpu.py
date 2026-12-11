@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import warnings
 
 import mlx.core as mx
 import numpy as np
@@ -26,7 +27,11 @@ import pytest
 
 from fast_shared import e8_lattice as e8
 from fast_shared.e8_lattice import (
+    E8_DIM,
     E8_GROUP_SIZE,
+    E8_SCALE_RESTORE_H_MAX_MULT,
+    E8_SCALE_RESTORE_H_MIN_MULT,
+    E8_SCALE_RESTORE_MAX_MULT,
     VALID_E8_SCALE_RESTORE_MODES,
     dequantize_e8_np,
     quantize_e8_block,
@@ -36,12 +41,17 @@ from fast_shared.e8_lattice import (
     restore_e8_scales,
 )
 from fast_shared.l5_lattice import (
+    L5_DIM,
     L5_FUSED_WORDS_PER_G64,
     L5_SCALE_RESTORE_AUTO_BOX_BITS,
+    L5_SCALE_RESTORE_H_MAX_MULT,
+    L5_SCALE_RESTORE_H_MIN_MULT,
+    L5_SCALE_RESTORE_MAX_MULT,
     VALID_L5_SCALE_RESTORE_MODES,
     dequantize_l5_fused_g64_np,
     dequantize_l5_np,
     extract_l5_dual_grid_modes,
+    fwht32_np,
     fwht64_np,
     quantize_l5_block,
     quantize_l5_fused_g64_np,
@@ -52,6 +62,7 @@ from fast_shared.l5_lattice import (
     restore_l5_fused_g64_scales,
     unpack_l5_fused_g64,
 )
+from fast_shared.weighted_cvp import compute_esg_permutation, validate_h_diag
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +127,10 @@ def test_l5_scale_restore_does_not_import_mlx() -> None:
         "f = quantize_l5_fused_g64_np(w, box_bits=3, fwht_block=64, h_diag=h, scale_restore='auto')\n"
         "f2 = restore_l5_fused_g64_scales(w, f, box_bits=3, fwht_block=64, scale_restore='cos')\n"
         "f3 = rescale_l5_fused_scales_safe(f2, np.full((8, 2), 1.05), box_bits=3, dual_grid=False)\n"
-        "assert f3.shape == f.shape and qt_h.nbytes == qt.nbytes\n"
+        "f4_esg = quantize_l5_fused_g64_np(\n"
+        "    w, box_bits=4, fwht_block=0, dual_grid=True, h_diag=h, use_esg=True, scale_restore='h_energy'\n"
+        ")\n"
+        "assert f3.shape == f.shape and qt_h.nbytes == qt.nbytes and f4_esg.shape == (8, 12)\n"
         "assert 'mlx' not in sys.modules, 'l5_lattice scale restoration imported mlx!'\n"
     )
     env = dict(os.environ)
@@ -1011,3 +1025,585 @@ def test_l5_r3_var_ratio_restoration_zero_data_and_hessian() -> None:
     qh_hvr = _h_var_ratio(w, dequantize_l5_np(qt_he), h_diag)
     assert abs(qh_hvr - 1.0) < abs(qb_hvr - 1.0)
     assert abs(qh_hvr - 1.0) < 0.015
+
+
+# ---------------------------------------------------------------------------
+# 7. ESG Permutation Domain Alignment, FWHT-32, Log-Space Bounds & Hardening
+# ---------------------------------------------------------------------------
+
+
+def test_esg_permutation_domain_alignment_e8_and_l5() -> None:
+    """use_esg=True + h_diag + scale_restore aligns codes/scales in true ESG-permuted space across all 3 entrypoints."""
+    rng = np.random.default_rng(7001)
+    k_dim = 256
+    w_3d = (rng.standard_normal((2, 16, k_dim)) * 0.05).astype(np.float32)
+    # Strongly anisotropic h_diag so ESG permutation differs wildly from identity!
+    h_diag = np.exp(np.linspace(-2.5, 2.5, k_dim) + rng.standard_normal(k_dim) * 0.6).astype(np.float32)
+    h_full = _make_full_rank_hessian(rng, k_dim)
+    damp = 0.01
+
+    h_val_e8 = validate_h_diag(h_diag, k_dim, damp_ratio=damp)
+    perm_e8, inv_perm_e8 = compute_esg_permutation(h_val_e8, E8_DIM)
+    assert not np.array_equal(perm_e8, np.arange(k_dim))
+    w_3d_p8 = np.take(w_3d, perm_e8, axis=-1)
+    h_damped = h_diag.astype(np.float64) + damp * float(np.mean(h_diag))
+    h_damped_p8 = h_damped[perm_e8]
+    h_full_damped = h_full + (damp * float(np.mean(np.diag(h_full)))) * np.eye(k_dim, dtype=np.float64)
+    h_full_damped_p8 = h_full_damped[np.ix_(perm_e8, perm_e8)]
+
+    # 1. quantize_e8_block (both bits=2 WC1_C and bits=3 plain) with use_esg=True
+    for bits, cmode in ((2, "wc1_c"), (3, "none")):
+        c_b, s_b = quantize_e8_block(
+            w_3d, bits=bits, symmetric=True, compand_mode=cmode, h_diag=h_diag, use_esg=True, damp_ratio=damp
+        )
+        c_cos, s_cos = quantize_e8_block(
+            w_3d,
+            bits=bits,
+            symmetric=True,
+            compand_mode=cmode,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="cos",
+            scale_restore_beta=1.0,
+        )
+        c_h1, s_h1 = quantize_e8_block(
+            w_3d,
+            bits=bits,
+            symmetric=True,
+            compand_mode=cmode,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_energy",
+        )
+        c_h2, s_h2 = quantize_e8_block(
+            w_3d,
+            bits=bits,
+            symmetric=True,
+            compand_mode=cmode,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_energy",
+            restore_hessian=h_full,
+        )
+        c_hx, s_hx = quantize_e8_block(
+            w_3d,
+            bits=bits,
+            symmetric=True,
+            compand_mode=cmode,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_xcov_energy",
+        )
+        mx.eval(c_b, s_b, c_cos, s_cos, c_h1, s_h1, c_h2, s_h2, c_hx, s_hx)
+        for c_cmp in (c_cos, c_h1, c_h2, c_hx):
+            np.testing.assert_array_equal(np.asarray(c_b), np.asarray(c_cmp))
+
+        # Verify bit-exact parity vs manual restore_e8_scales on ESG-permuted inputs
+        s_manual_cos = restore_e8_scales(
+            w_3d_p8,
+            c_b,
+            s_b,
+            bits=bits,
+            symmetric=True,
+            compand_mode=cmode,
+            scale_restore="cos",
+            scale_restore_beta=1.0,
+            return_mlx=False,
+        )
+        s_manual_h1 = restore_e8_scales(
+            w_3d_p8,
+            c_b,
+            s_b,
+            bits=bits,
+            symmetric=True,
+            compand_mode=cmode,
+            scale_restore="h_energy",
+            h_diag=h_diag[perm_e8],
+            damp_ratio=damp,
+            return_mlx=False,
+        )
+        s_manual_h2 = restore_e8_scales(
+            w_3d_p8,
+            c_b,
+            s_b,
+            bits=bits,
+            symmetric=True,
+            compand_mode=cmode,
+            scale_restore="h_energy",
+            restore_hessian=h_full[np.ix_(perm_e8, perm_e8)],
+            damp_ratio=damp,
+            return_mlx=False,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(s_cos).view(np.uint16), np.asarray(s_manual_cos).view(np.uint16)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(s_h1).view(np.uint16), np.asarray(s_manual_h1).view(np.uint16)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(s_h2).view(np.uint16), np.asarray(s_manual_h2).view(np.uint16)
+        )
+
+        db = dequantize_e8_np(np.asarray(c_b), np.asarray(s_b), bits=bits, compand_mode=cmode)
+        dcos = dequantize_e8_np(np.asarray(c_cos), np.asarray(s_cos), bits=bits, compand_mode=cmode)
+        dh1 = dequantize_e8_np(np.asarray(c_h1), np.asarray(s_h1), bits=bits, compand_mode=cmode)
+        dh2 = dequantize_e8_np(np.asarray(c_h2), np.asarray(s_h2), bits=bits, compand_mode=cmode)
+        dhx = dequantize_e8_np(np.asarray(c_hx), np.asarray(s_hx), bits=bits, compand_mode=cmode)
+
+        assert abs(_var_ratio(w_3d_p8, dcos) - 1.0) < abs(_var_ratio(w_3d_p8, db) - 1.0)
+        assert abs(_var_ratio(w_3d_p8, dcos) - 1.0) < 0.05
+        assert abs(_h_var_ratio(w_3d_p8, dh1, h_damped_p8) - 1.0) < abs(_h_var_ratio(w_3d_p8, db, h_damped_p8) - 1.0)
+        assert abs(_h_var_ratio(w_3d_p8, dh1, h_damped_p8) - 1.0) < 0.01
+        assert abs(_h_var_ratio(w_3d_p8, dh2, h_full_damped_p8) - 1.0) < abs(_h_var_ratio(w_3d_p8, db, h_full_damped_p8) - 1.0)
+        assert abs(_h_var_ratio(w_3d_p8, dh2, h_full_damped_p8) - 1.0) < 0.01
+        assert abs(_h_var_ratio(w_3d_p8, dhx, h_damped_p8) - 1.0) < abs(_h_var_ratio(w_3d_p8, db, h_damped_p8) - 1.0)
+
+    # 2. quantize_e8_layer_weights with use_esg=True for BOTH apply_fwht=False and apply_fwht=True
+    for apply_fwht in (False, True):
+        cl_b, sl_b, st_b = quantize_e8_layer_weights(
+            w_3d,
+            bits=2,
+            apply_fwht=apply_fwht,
+            symmetric=True,
+            compand_mode="wc1_c",
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            return_stats=True,
+        )
+        cl_cos, sl_cos = quantize_e8_layer_weights(
+            w_3d,
+            bits=2,
+            apply_fwht=apply_fwht,
+            symmetric=True,
+            compand_mode="wc1_c",
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="cos",
+            scale_restore_beta=1.0,
+        )
+        cl_h1, sl_h1, st_h1 = quantize_e8_layer_weights(
+            w_3d,
+            bits=2,
+            apply_fwht=apply_fwht,
+            symmetric=True,
+            compand_mode="wc1_c",
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_energy",
+            return_stats=True,
+        )
+        cl_h2, sl_h2 = quantize_e8_layer_weights(
+            w_3d,
+            bits=2,
+            apply_fwht=apply_fwht,
+            symmetric=True,
+            compand_mode="wc1_c",
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_energy",
+            restore_hessian=h_full,
+        )
+        mx.eval(cl_b, sl_b, cl_cos, sl_cos, cl_h1, sl_h1, cl_h2, sl_h2)
+
+        # Stats SQNR in true permuted quantized domain is healthy (> 9 dB)
+        assert st_b.sqnr_db > 9.0 and st_h1.sqnr_db > 8.0
+
+        db_dom = dequantize_e8_np(np.asarray(cl_b), np.asarray(sl_b), bits=2, compand_mode="wc1_c")
+        dcos_dom = dequantize_e8_np(np.asarray(cl_cos), np.asarray(sl_cos), bits=2, compand_mode="wc1_c")
+        dh1_dom = dequantize_e8_np(np.asarray(cl_h1), np.asarray(sl_h1), bits=2, compand_mode="wc1_c")
+        dh2_dom = dequantize_e8_np(np.asarray(cl_h2), np.asarray(sl_h2), bits=2, compand_mode="wc1_c")
+
+        w_dom_perm = np.take(fwht64_np(w_3d) if apply_fwht else w_3d, perm_e8, axis=-1)
+        sl_manual_cos = restore_e8_scales(
+            w_dom_perm,
+            cl_b,
+            sl_b,
+            bits=2,
+            symmetric=True,
+            compand_mode="wc1_c",
+            apply_fwht=False,
+            scale_restore="cos",
+            scale_restore_beta=1.0,
+            return_mlx=False,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(sl_cos).view(np.uint16), np.asarray(sl_manual_cos).view(np.uint16)
+        )
+        assert abs(_var_ratio(w_dom_perm, dcos_dom) - 1.0) < abs(_var_ratio(w_dom_perm, db_dom) - 1.0)
+        assert abs(_var_ratio(w_dom_perm, dcos_dom) - 1.0) < 0.08
+
+        if apply_fwht:
+            # True activation-space dequantization: inv_perm THEN inverse FWHT64
+            db_act = fwht64_np(np.take(db_dom, inv_perm_e8, axis=-1))
+            dh1_act = fwht64_np(np.take(dh1_dom, inv_perm_e8, axis=-1))
+            dh2_act = fwht64_np(np.take(dh2_dom, inv_perm_e8, axis=-1))
+            assert abs(_h_var_ratio(w_3d, dh1_act, h_damped) - 1.0) < abs(_h_var_ratio(w_3d, db_act, h_damped) - 1.0)
+            assert abs(_h_var_ratio(w_3d, dh1_act, h_damped) - 1.0) < 0.015
+            assert abs(_h_var_ratio(w_3d, dh2_act, h_full_damped) - 1.0) < abs(_h_var_ratio(w_3d, db_act, h_full_damped) - 1.0)
+            assert abs(_h_var_ratio(w_3d, dh2_act, h_full_damped) - 1.0) < 0.015
+        else:
+            assert abs(_h_var_ratio(w_3d_p8, dh1_dom, h_damped_p8) - 1.0) < abs(_h_var_ratio(w_3d_p8, db_dom, h_damped_p8) - 1.0)
+            assert abs(_h_var_ratio(w_3d_p8, dh1_dom, h_damped_p8) - 1.0) < 0.01
+            assert abs(_h_var_ratio(w_3d_p8, dh2_dom, h_full_damped_p8) - 1.0) < abs(_h_var_ratio(w_3d_p8, db_dom, h_full_damped_p8) - 1.0)
+            assert abs(_h_var_ratio(w_3d_p8, dh2_dom, h_full_damped_p8) - 1.0) < 0.01
+
+    # 3. quantize_l5_fused_g64_np (R4 dual_grid=False & dual_grid=True) with use_esg=True
+    w_2d = w_3d[0]
+    h_val_l5 = validate_h_diag(h_diag, k_dim, damp_ratio=damp)
+    perm_l5, _ = compute_esg_permutation(h_val_l5, L5_DIM)
+    assert not np.array_equal(perm_l5, np.arange(k_dim))
+    w_2d_p32 = np.take(w_2d, perm_l5, axis=-1)
+    h_damped_p32 = h_damped[perm_l5]
+    h_full_damped_p32 = h_full_damped[np.ix_(perm_l5, perm_l5)]
+
+    for dg in (False, True):
+        f_b = quantize_l5_fused_g64_np(
+            w_2d, box_bits=4, fwht_block=0, use_subgain=True, dual_grid=dg, h_diag=h_diag, use_esg=True, damp_ratio=damp
+        )
+        f_cos = quantize_l5_fused_g64_np(
+            w_2d,
+            box_bits=4,
+            fwht_block=0,
+            use_subgain=True,
+            dual_grid=dg,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="cos",
+            scale_restore_beta=1.0,
+        )
+        f_h1 = quantize_l5_fused_g64_np(
+            w_2d,
+            box_bits=4,
+            fwht_block=0,
+            use_subgain=True,
+            dual_grid=dg,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_energy",
+        )
+        f_h2 = quantize_l5_fused_g64_np(
+            w_2d,
+            box_bits=4,
+            fwht_block=0,
+            use_subgain=True,
+            dual_grid=dg,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_energy",
+            restore_hessian=h_full,
+        )
+        f_hx = quantize_l5_fused_g64_np(
+            w_2d,
+            box_bits=4,
+            fwht_block=0,
+            use_subgain=True,
+            dual_grid=dg,
+            h_diag=h_diag,
+            use_esg=True,
+            damp_ratio=damp,
+            scale_restore="h_xcov_energy",
+        )
+        if dg:
+            m_b = extract_l5_dual_grid_modes(f_b, box_bits=4)
+            for f_cmp in (f_cos, f_h1, f_h2, f_hx):
+                np.testing.assert_array_equal(m_b, extract_l5_dual_grid_modes(f_cmp, box_bits=4))
+
+        db = dequantize_l5_fused_g64_np(f_b, box_bits=4, use_subgain=True, dual_grid=dg)
+        dcos = dequantize_l5_fused_g64_np(f_cos, box_bits=4, use_subgain=True, dual_grid=dg)
+        dh1 = dequantize_l5_fused_g64_np(f_h1, box_bits=4, use_subgain=True, dual_grid=dg)
+        dh2 = dequantize_l5_fused_g64_np(f_h2, box_bits=4, use_subgain=True, dual_grid=dg)
+        dhx = dequantize_l5_fused_g64_np(f_hx, box_bits=4, use_subgain=True, dual_grid=dg)
+
+        # Bit-exact parity vs manual restore_l5_fused_g64_scales on ESG-permuted inputs
+        f_manual_h1 = restore_l5_fused_g64_scales(
+            w_2d_p32,
+            f_b,
+            box_bits=4,
+            use_subgain=True,
+            dual_grid=dg,
+            scale_restore="h_energy",
+            h_diag=h_diag[perm_l5],
+            damp_ratio=damp,
+        )
+        np.testing.assert_array_equal(f_h1, f_manual_h1)
+
+        assert abs(_var_ratio(w_2d_p32, dcos) - 1.0) < abs(_var_ratio(w_2d_p32, db) - 1.0)
+        assert abs(_var_ratio(w_2d_p32, dcos) - 1.0) < 0.05
+        assert abs(_h_var_ratio(w_2d_p32, dh1, h_damped_p32) - 1.0) < abs(_h_var_ratio(w_2d_p32, db, h_damped_p32) - 1.0)
+        assert abs(_h_var_ratio(w_2d_p32, dh1, h_damped_p32) - 1.0) < 0.01
+        assert abs(_h_var_ratio(w_2d_p32, dh2, h_full_damped_p32) - 1.0) < abs(_h_var_ratio(w_2d_p32, db, h_full_damped_p32) - 1.0)
+        assert abs(_h_var_ratio(w_2d_p32, dh2, h_full_damped_p32) - 1.0) < 0.01
+        assert abs(_h_var_ratio(w_2d_p32, dhx, h_damped_p32) - 1.0) < abs(_h_var_ratio(w_2d_p32, db, h_damped_p32) - 1.0)
+
+
+def test_l5_fwht32_scale_restoration() -> None:
+    """L5-R3 fwht_block=32 restores var_ratio & activation-space h_var_ratio toward 1.0."""
+    rng = np.random.default_rng(7002)
+    w = (rng.standard_normal((16, 256)) * 0.05).astype(np.float32)
+    h_diag = np.exp(rng.standard_normal(256) * 1.0).astype(np.float32)
+    h_full = _make_full_rank_hessian(rng, 256)
+
+    # 1. quantize_l5_fused_g64_np with fwht_block=32
+    f_b = quantize_l5_fused_g64_np(w, box_bits=3, fwht_block=32, use_subgain=True)
+    f_c = quantize_l5_fused_g64_np(
+        w, box_bits=3, fwht_block=32, use_subgain=True, scale_restore="cos", scale_restore_beta=1.0
+    )
+    f_h1 = quantize_l5_fused_g64_np(
+        w, box_bits=3, fwht_block=32, use_subgain=True, h_diag=h_diag, scale_restore="h_energy"
+    )
+    f_h2 = quantize_l5_fused_g64_np(
+        w, box_bits=3, fwht_block=32, use_subgain=True, restore_hessian=h_full, scale_restore="h_energy"
+    )
+    db = dequantize_l5_fused_g64_np(f_b, box_bits=3, use_subgain=True, fwht_block=32)
+    dc = dequantize_l5_fused_g64_np(f_c, box_bits=3, use_subgain=True, fwht_block=32)
+    dh1 = dequantize_l5_fused_g64_np(f_h1, box_bits=3, use_subgain=True, fwht_block=32)
+    dh2 = dequantize_l5_fused_g64_np(f_h2, box_bits=3, use_subgain=True, fwht_block=32)
+    assert abs(_var_ratio(w, dc) - 1.0) < abs(_var_ratio(w, db) - 1.0)
+    assert abs(_var_ratio(w, dc) - 1.0) < 0.015
+    assert abs(_h_var_ratio(w, dh1, h_diag) - 1.0) < abs(_h_var_ratio(w, db, h_diag) - 1.0)
+    assert abs(_h_var_ratio(w, dh1, h_diag) - 1.0) < 0.015
+    assert abs(_h_var_ratio(w, dh2, h_full) - 1.0) < abs(_h_var_ratio(w, db, h_full) - 1.0)
+    assert abs(_h_var_ratio(w, dh2, h_full) - 1.0) < 0.015
+
+    # 2. quantize_l5_block with fwht_block=32 (group_size=32)
+    qt_b = quantize_l5_block(w, box_bits=3, group_size=32, fwht_block=32, mode="fast")
+    qt_c = quantize_l5_block(
+        w, box_bits=3, group_size=32, fwht_block=32, mode="fast", scale_restore="cos", scale_restore_beta=1.0
+    )
+    qt_h = quantize_l5_block(
+        w, box_bits=3, group_size=32, fwht_block=32, mode="fast", h_diag=h_diag, scale_restore="h_energy"
+    )
+    assert abs(_var_ratio(w, dequantize_l5_np(qt_c)) - 1.0) < abs(_var_ratio(w, dequantize_l5_np(qt_b)) - 1.0)
+    assert abs(_h_var_ratio(w, dequantize_l5_np(qt_h), h_diag) - 1.0) < abs(
+        _h_var_ratio(w, dequantize_l5_np(qt_b), h_diag) - 1.0
+    )
+    assert abs(_h_var_ratio(w, dequantize_l5_np(qt_h), h_diag) - 1.0) < 0.015
+    # Verify fwht32_np involution sanity
+    assert float(np.max(np.abs(fwht32_np(fwht32_np(w)) - w))) < 1e-5
+
+
+def test_large_beta_bounded_logspace_no_overflow_or_warning() -> None:
+    """Large beta (e.g. 2.0, 1500.0) stays strictly within [H_MIN_MULT, H_MAX_MULT] / [1.0, MAX_MULT] with 0 warnings."""
+    rng = np.random.default_rng(7003)
+    w_e8 = (rng.standard_normal((1, 12, 128)) * 0.05).astype(np.float32)
+    w_l5 = w_e8[0]
+    h_diag = np.exp(rng.standard_normal(128) * 1.2).astype(np.float32)
+
+    c_e8, s_e8 = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="wc1_c")
+    mx.eval(c_e8, s_e8)
+    s_e8_np = np.asarray(s_e8, dtype=np.float16)
+    f_l5 = quantize_l5_fused_g64_np(w_l5, box_bits=3, fwht_block=0, use_subgain=True)
+    _, _, _, _, _, sc_l5_0, _ = unpack_l5_fused_g64(f_l5, box_bits=3, dual_grid=False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for beta_big in (2.0, 1500.0):
+            for mode in ("cos", "eden", "h_xcov", "h_energy", "h_xcov_energy", "h_eden"):
+                hess = h_diag if mode.startswith("h_") else None
+                sr = restore_e8_scales(
+                    w_e8,
+                    c_e8,
+                    s_e8_np,
+                    bits=2,
+                    symmetric=True,
+                    compand_mode="wc1_c",
+                    scale_restore=mode,
+                    scale_restore_beta=beta_big,
+                    restore_hessian=hess,
+                    return_mlx=False,
+                )
+                assert bool(np.all(np.isfinite(sr)))
+                nz = np.abs(s_e8_np.astype(np.float64)) > 1e-4
+                ratios = np.abs(sr.astype(np.float64)[nz]) / np.abs(s_e8_np.astype(np.float64)[nz])
+                if mode in ("cos", "eden"):
+                    assert float(np.min(ratios)) >= 1.0 - 0.02
+                    assert float(np.max(ratios)) <= E8_SCALE_RESTORE_MAX_MULT + 0.05
+                else:
+                    assert float(np.min(ratios)) >= E8_SCALE_RESTORE_H_MIN_MULT - 0.02
+                    assert float(np.max(ratios)) <= E8_SCALE_RESTORE_H_MAX_MULT + 0.05
+
+                fr = restore_l5_fused_g64_scales(
+                    w_l5,
+                    f_l5,
+                    box_bits=3,
+                    use_subgain=True,
+                    scale_restore=mode,
+                    scale_restore_beta=beta_big,
+                    restore_hessian=hess,
+                )
+                _, _, _, _, _, sc_r, _ = unpack_l5_fused_g64(fr, box_bits=3, dual_grid=False)
+                assert bool(np.all(np.isfinite(sc_r)))
+                nz_l = np.abs(sc_l5_0.astype(np.float64)) > 1e-4
+                ratios_l = np.abs(sc_r.astype(np.float64)[nz_l]) / np.abs(sc_l5_0.astype(np.float64)[nz_l])
+                if mode in ("cos", "eden"):
+                    assert float(np.min(ratios_l)) >= 1.0 - 0.02
+                    assert float(np.max(ratios_l)) <= L5_SCALE_RESTORE_MAX_MULT + 0.05
+                else:
+                    assert float(np.min(ratios_l)) >= L5_SCALE_RESTORE_H_MIN_MULT - 0.02
+                    assert float(np.max(ratios_l)) <= L5_SCALE_RESTORE_H_MAX_MULT + 0.05
+
+    rt_warns = [w_msg for w_msg in caught if issubclass(w_msg.category, RuntimeWarning)]
+    assert len(rt_warns) == 0, f"Unexpected RuntimeWarnings: {[str(w_msg.message) for w_msg in rt_warns]}"
+
+
+def test_nonfinite_and_huge_weights_fallback_cleanly() -> None:
+    """Inf, NaN, and >1e154 weight rows fall back cleanly to 1.0 with zero RuntimeWarnings while healthy rows restore."""
+    rng = np.random.default_rng(7004)
+    w_e8 = (rng.standard_normal((1, 8, 128)) * 0.05).astype(np.float64)
+    c_e8, s_e8 = quantize_e8_block(w_e8.astype(np.float32), bits=2, symmetric=True, compand_mode="wc1_c")
+    mx.eval(c_e8, s_e8)
+    s_e8_np = np.asarray(s_e8, dtype=np.float16)
+
+    w_l5 = w_e8[0].copy()
+    f_l5 = quantize_l5_fused_g64_np(w_l5.astype(np.float32), box_bits=3, fwht_block=0, use_subgain=True)
+    qt_l5 = quantize_l5_block(w_l5.astype(np.float32), box_bits=3, fwht_block=0, mode="fast")
+
+    # Corrupt rows 0..2 in the reference weight tensor passed to restore_* helpers:
+    # row 0 = +inf, row 1 = NaN, row 2 = 1e160 (whose square overflows float64!)
+    w_bad_e8 = w_e8.copy()
+    w_bad_e8[0, 0, 0] = np.inf
+    w_bad_e8[0, 1, 0] = np.nan
+    w_bad_e8[0, 2, :] = 1e160
+    w_bad_l5 = w_bad_e8[0]
+    h_diag = np.exp(rng.standard_normal(128) * 0.8).astype(np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for mode in ("cos", "h_energy", "h_xcov", "h_xcov_energy", "h_eden"):
+            hess = h_diag if mode.startswith("h_") else None
+            sr = restore_e8_scales(
+                w_bad_e8,
+                c_e8,
+                s_e8_np,
+                bits=2,
+                symmetric=True,
+                compand_mode="wc1_c",
+                scale_restore=mode,
+                restore_hessian=hess,
+                return_mlx=False,
+            )
+            assert bool(np.all(np.isfinite(sr)))
+            # Corrupted rows 0, 1, 2 (group 0 for cos; full row for Hessian) fall back to multiplier 1.0
+            np.testing.assert_array_equal(sr.view(np.uint16)[0, 0, 0], s_e8_np.view(np.uint16)[0, 0, 0])
+            np.testing.assert_array_equal(sr.view(np.uint16)[0, 1, 0], s_e8_np.view(np.uint16)[0, 1, 0])
+            np.testing.assert_array_equal(sr.view(np.uint16)[0, 2, :], s_e8_np.view(np.uint16)[0, 2, :])
+            # Healthy rows 3..7 still get restored!
+            assert not np.array_equal(sr.view(np.uint16)[0, 3:], s_e8_np.view(np.uint16)[0, 3:])
+
+            fr = restore_l5_fused_g64_scales(
+                w_bad_l5,
+                f_l5,
+                box_bits=3,
+                use_subgain=True,
+                scale_restore=mode,
+                restore_hessian=hess,
+            )
+            np.testing.assert_array_equal(fr[2], f_l5[2])
+            assert not np.array_equal(fr[3:], f_l5[3:])
+
+            qtr = restore_l5_block_scales(
+                w_bad_l5,
+                qt_l5,
+                scale_restore=mode,
+                restore_hessian=hess,
+            )
+            np.testing.assert_array_equal(qtr.scales.view(np.uint16)[2], qt_l5.scales.view(np.uint16)[2])
+            assert not np.array_equal(qtr.scales.view(np.uint16)[3:], qt_l5.scales.view(np.uint16)[3:])
+
+    rt_warns = [w_msg for w_msg in caught if issubclass(w_msg.category, RuntimeWarning)]
+    assert len(rt_warns) == 0, f"Unexpected RuntimeWarnings: {[str(w_msg.message) for w_msg in rt_warns]}"
+
+
+def test_input_validation_dot_proj_name_shape_mismatch_and_xcov_beta0() -> None:
+    """Dot-only proj_name never crashes, mismatched codes/fused shapes raise ValueError, and h_xcov_energy/h_eden beta=0 matches h_xcov."""
+    # 1. Dot-only proj_name edge cases (Warning 4)
+    for dot_name in (".", "...", " . ", ""):
+        assert resolve_e8_scale_restore_spec(bits=2, scale_restore="cos", proj_name=dot_name) == ("cos", 1.0)
+        assert resolve_l5_scale_restore_spec(box_bits=3, scale_restore="cos", proj_name=dot_name) == ("cos", 1.0)
+
+    # 2. Explicit codes / fused shape validation (Warning 4)
+    rng = np.random.default_rng(7005)
+    w_e8 = (rng.standard_normal((1, 4, 128)) * 0.05).astype(np.float32)
+    c_e8, s_e8 = quantize_e8_block(w_e8, bits=2, symmetric=True, compand_mode="wc1_c")
+    mx.eval(c_e8, s_e8)
+    with pytest.raises(ValueError, match="codes shape"):
+        restore_e8_scales(
+            w_e8,
+            np.zeros((1, 4, 4), dtype=np.uint32),
+            s_e8,
+            bits=2,
+            compand_mode="wc1_c",
+            scale_restore="cos",
+        )
+    w_l5 = w_e8[0]
+    with pytest.raises(ValueError, match="fused shape"):
+        restore_l5_fused_g64_scales(
+            w_l5,
+            np.zeros((4, 4), dtype=np.uint32),
+            box_bits=3,
+            scale_restore="cos",
+        )
+
+    # 3. Explicit h_xcov_energy / h_eden with beta=0.0 applies g_xcov (matches h_xcov lam=1.0)
+    h_diag = np.exp(rng.standard_normal(128) * 0.9).astype(np.float32)
+    assert resolve_e8_scale_restore_spec(
+        bits=2, scale_restore="h_xcov_energy", scale_restore_beta=0.0, has_hessian=True
+    ) == ("h_xcov_energy", 0.0)
+    assert resolve_l5_scale_restore_spec(
+        box_bits=3, scale_restore="h_eden", scale_restore_beta=0.0, has_hessian=True
+    ) == ("h_eden", 0.0)
+
+    s_xcov = restore_e8_scales(
+        w_e8, c_e8, s_e8, bits=2, compand_mode="wc1_c", scale_restore="h_xcov", restore_hessian=h_diag, return_mlx=False
+    )
+    s_xe0 = restore_e8_scales(
+        w_e8,
+        c_e8,
+        s_e8,
+        bits=2,
+        compand_mode="wc1_c",
+        scale_restore="h_xcov_energy",
+        scale_restore_beta=0.0,
+        restore_hessian=h_diag,
+        return_mlx=False,
+    )
+    s_ed0 = restore_e8_scales(
+        w_e8,
+        c_e8,
+        s_e8,
+        bits=2,
+        compand_mode="wc1_c",
+        scale_restore="h_eden",
+        scale_restore_beta=0.0,
+        restore_hessian=h_diag,
+        return_mlx=False,
+    )
+    np.testing.assert_array_equal(s_xcov.view(np.uint16), s_xe0.view(np.uint16))
+    np.testing.assert_array_equal(s_xcov.view(np.uint16), s_ed0.view(np.uint16))
+
+    f_l5 = quantize_l5_fused_g64_np(w_l5, box_bits=3, fwht_block=0, use_subgain=True)
+    f_xcov = restore_l5_fused_g64_scales(
+        w_l5, f_l5, box_bits=3, use_subgain=True, scale_restore="h_xcov", restore_hessian=h_diag
+    )
+    f_xe0 = restore_l5_fused_g64_scales(
+        w_l5,
+        f_l5,
+        box_bits=3,
+        use_subgain=True,
+        scale_restore="h_xcov_energy",
+        scale_restore_beta=0.0,
+        restore_hessian=h_diag,
+    )
+    np.testing.assert_array_equal(f_xcov, f_xe0)
+

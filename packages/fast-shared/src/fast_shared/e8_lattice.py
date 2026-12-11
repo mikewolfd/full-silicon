@@ -851,6 +851,8 @@ def _e8_classify_projection(
     if not norm:
         return False, False
     parts = [p for p in norm.split(".") if p]
+    if not parts:
+        return False, False
     leaf = parts[-1]
     if leaf in _E8_SKIP_QK_LEAVES or leaf.endswith("_q_proj") or leaf.endswith("_k_proj"):
         return True, False
@@ -883,6 +885,10 @@ def resolve_e8_scale_restore_spec(
         ``h_energy`` (``lam=1.0``, SwiGLU ``0.5``) when Hessian is supplied; zero-data
         ``cos`` (``beta=1.0`` norm-preserving) for E8-2b and ``eden`` (``beta=2.0``, SwiGLU ``1.0``)
         for E8-3b.
+      - ``scale_restore_beta=0.0`` resolves to ``("none", 0.0)`` for ``"auto"``, ``"cos"``,
+        ``"eden"``, ``"h_energy"``, and ``"h_xcov"``; explicit ``"h_xcov_energy"`` or ``"h_eden"``
+        with ``scale_restore_beta=0.0`` still applies cross-covariance projection
+        ``g_xcov * cos_h^0 = g_xcov``.
     """
     if bits not in (2, 3):
         raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
@@ -1037,6 +1043,22 @@ def _e8_validate_restore_hessian(
     raise ValueError(f"Expected 1D (K,) or 2D (K, K) Hessian, got shape {h_arr.shape}")
 
 
+def _e8_permute_hessian(hessian: Any | None, perm: np.ndarray) -> Any | None:
+    if hessian is None:
+        return None
+    h_arr = _e8_mx_or_np_to_f64(hessian)
+    k_dim = int(perm.shape[0])
+    if h_arr.ndim == 1:
+        if h_arr.shape != (k_dim,):
+            return h_arr
+        return np.ascontiguousarray(h_arr[perm], dtype=np.float64)
+    if h_arr.ndim == 2:
+        if h_arr.shape != (k_dim, k_dim):
+            return h_arr
+        return np.ascontiguousarray(h_arr[np.ix_(perm, perm)], dtype=np.float64)
+    return h_arr
+
+
 def _e8_compute_restore_mult_np(
     w_orig: np.ndarray,
     w_dom: np.ndarray,
@@ -1047,6 +1069,7 @@ def _e8_compute_restore_mult_np(
     apply_fwht: bool = False,
     hessian: Any | None = None,
     damp_ratio: float = 0.0,
+    esg_inv_perm: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute positive per-group multipliers uniformly across ALL rows (Row 0 included)."""
     prefix = w_dom.shape[:-1]
@@ -1056,56 +1079,108 @@ def _e8_compute_restore_mult_np(
     if eff_mode in ("cos", "eden"):
         wg = w_dom.reshape(*prefix, num_groups, E8_GROUP_SIZE)
         whg = wh_dom.reshape(*prefix, num_groups, E8_GROUP_SIZE)
-        dot_g = np.sum(wg * whg, axis=-1)
-        nw2 = np.sum(wg * wg, axis=-1)
-        nwh2 = np.sum(whg * whg, axis=-1)
-        denom = np.sqrt(np.maximum(nw2, 1e-30) * np.maximum(nwh2, 1e-30))
-        cos_g = np.where((nw2 > 1e-30) & (nwh2 > 1e-30), dot_g / denom, 0.0)
-        valid = cos_g > E8_SCALE_RESTORE_COS_FLOOR
-        c_safe = np.clip(cos_g, E8_SCALE_RESTORE_COS_FLOOR, 1.0)
-        mult = np.where(valid, np.power(c_safe, -eff_beta), 1.0)
-        return np.clip(mult, 1.0, E8_SCALE_RESTORE_MAX_MULT)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            dot_g = np.sum(wg * whg, axis=-1)
+            nw2 = np.sum(wg * wg, axis=-1)
+            nwh2 = np.sum(whg * whg, axis=-1)
+            denom = np.sqrt(np.maximum(nw2, 1e-30)) * np.sqrt(np.maximum(nwh2, 1e-30))
+            cos_ok = (
+                np.isfinite(dot_g)
+                & np.isfinite(nw2)
+                & np.isfinite(nwh2)
+                & np.isfinite(denom)
+                & (nw2 > 1e-30)
+                & (nwh2 > 1e-30)
+                & (denom > 1e-30)
+            )
+            cos_g = np.where(cos_ok, dot_g / np.where(cos_ok, denom, 1.0), 0.0)
+            valid = cos_ok & np.isfinite(cos_g) & (cos_g > E8_SCALE_RESTORE_COS_FLOOR)
+            c_safe = np.clip(np.where(valid, cos_g, 1.0), E8_SCALE_RESTORE_COS_FLOOR, 1.0)
+            log_max_cos = math.log(E8_SCALE_RESTORE_MAX_MULT)
+            mult = np.where(
+                valid,
+                np.exp(np.clip(-eff_beta * np.log(c_safe), 0.0, log_max_cos)),
+                1.0,
+            )
+        return mult
 
     assert hessian is not None
     h_arr = _e8_validate_restore_hessian(hessian, k_dim, damp_ratio=damp_ratio)
-    wh_orig = _e8_fwht64_np_f64(wh_dom) if apply_fwht else wh_dom
+    wh_aligned = np.take(wh_dom, esg_inv_perm, axis=-1) if esg_inv_perm is not None else wh_dom
+    wh_orig = _e8_fwht64_np_f64(wh_aligned) if apply_fwht else wh_aligned
 
-    if h_arr.ndim == 1:
-        w_h = w_orig * h_arr
-        wh_h = wh_orig * h_arr
-        e_w = np.sum(w_orig * w_h, axis=-1)
-        e_wh = np.sum(w_orig * wh_h, axis=-1)
-        e_h = np.sum(wh_orig * wh_h, axis=-1)
-    else:
-        w_2d = w_orig.reshape(-1, k_dim)
-        wh_2d = wh_orig.reshape(-1, k_dim)
-        w_h = w_2d @ h_arr
-        wh_h = wh_2d @ h_arr
-        e_w = np.sum(w_2d * w_h, axis=-1).reshape(prefix)
-        e_wh = np.sum(w_2d * wh_h, axis=-1).reshape(prefix)
-        e_h = np.sum(wh_2d * wh_h, axis=-1).reshape(prefix)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if h_arr.ndim == 1:
+            w_h = w_orig * h_arr
+            wh_h = wh_orig * h_arr
+            e_w = np.sum(w_orig * w_h, axis=-1)
+            e_wh = np.sum(w_orig * wh_h, axis=-1)
+            e_h = np.sum(wh_orig * wh_h, axis=-1)
+        else:
+            w_2d = w_orig.reshape(-1, k_dim)
+            wh_2d = wh_orig.reshape(-1, k_dim)
+            w_h = w_2d @ h_arr
+            wh_h = wh_2d @ h_arr
+            e_w = np.sum(w_2d * w_h, axis=-1).reshape(prefix)
+            e_wh = np.sum(w_2d * wh_h, axis=-1).reshape(prefix)
+            e_h = np.sum(wh_2d * wh_h, axis=-1).reshape(prefix)
 
-    valid_r = (e_w > 1e-24) & (e_h > 1e-24) & (e_wh > 1e-24)
-    if eff_mode == "h_xcov":
-        g_raw = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
-        g_r = np.power(
-            np.clip(g_raw, E8_SCALE_RESTORE_H_MIN_MULT, E8_SCALE_RESTORE_H_MAX_MULT),
-            eff_beta,
+        valid_r = (
+            np.isfinite(e_w)
+            & np.isfinite(e_h)
+            & np.isfinite(e_wh)
+            & (e_w > 1e-24)
+            & (e_h > 1e-24)
+            & (e_wh > 1e-24)
         )
-    elif eff_mode == "h_energy":
-        g_raw = np.where(valid_r, np.sqrt(e_w / np.maximum(e_h, 1e-30)), 1.0)
-        g_r = np.power(
-            np.clip(g_raw, E8_SCALE_RESTORE_H_MIN_MULT, E8_SCALE_RESTORE_H_MAX_MULT),
-            eff_beta,
-        )
-    elif eff_mode in ("h_xcov_energy", "h_eden"):
-        g_xcov = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
-        cos_h = np.where(valid_r, e_wh / np.sqrt(np.maximum(e_w * e_h, 1e-60)), 1.0)
-        cos_h_safe = np.clip(cos_h, E8_SCALE_RESTORE_COS_FLOOR, 1.0)
-        g_raw = np.where(valid_r, g_xcov * np.power(cos_h_safe, -eff_beta), 1.0)
-        g_r = np.clip(g_raw, E8_SCALE_RESTORE_H_MIN_MULT, E8_SCALE_RESTORE_H_MAX_MULT)
-    else:
-        raise ValueError(f"Unsupported effective scale_restore mode={eff_mode!r}")
+        log_h_min = math.log(E8_SCALE_RESTORE_H_MIN_MULT)
+        log_h_max = math.log(E8_SCALE_RESTORE_H_MAX_MULT)
+        if eff_mode == "h_xcov":
+            g_raw = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+            g_ok = valid_r & np.isfinite(g_raw) & (g_raw > 0.0)
+            g_clipped = np.clip(
+                np.where(g_ok, g_raw, 1.0),
+                E8_SCALE_RESTORE_H_MIN_MULT,
+                E8_SCALE_RESTORE_H_MAX_MULT,
+            )
+            g_r = np.where(
+                g_ok,
+                np.exp(np.clip(eff_beta * np.log(g_clipped), log_h_min, log_h_max)),
+                1.0,
+            )
+        elif eff_mode == "h_energy":
+            g_raw = np.where(valid_r, np.sqrt(np.maximum(e_w, 0.0) / np.maximum(e_h, 1e-30)), 1.0)
+            g_ok = valid_r & np.isfinite(g_raw) & (g_raw > 0.0)
+            g_clipped = np.clip(
+                np.where(g_ok, g_raw, 1.0),
+                E8_SCALE_RESTORE_H_MIN_MULT,
+                E8_SCALE_RESTORE_H_MAX_MULT,
+            )
+            g_r = np.where(
+                g_ok,
+                np.exp(np.clip(eff_beta * np.log(g_clipped), log_h_min, log_h_max)),
+                1.0,
+            )
+        elif eff_mode in ("h_xcov_energy", "h_eden"):
+            g_xcov = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+            denom_h = np.sqrt(np.maximum(e_w, 1e-30)) * np.sqrt(np.maximum(e_h, 1e-30))
+            denom_ok = valid_r & np.isfinite(denom_h) & (denom_h > 1e-30)
+            cos_h = np.where(denom_ok, e_wh / np.where(denom_ok, denom_h, 1.0), 1.0)
+            cos_h_ok = denom_ok & np.isfinite(cos_h) & np.isfinite(g_xcov) & (g_xcov > 0.0)
+            cos_h_safe = np.clip(
+                np.where(cos_h_ok, cos_h, 1.0),
+                E8_SCALE_RESTORE_COS_FLOOR,
+                1.0,
+            )
+            g_xcov_safe = np.where(cos_h_ok, g_xcov, 1.0)
+            log_g = np.clip(
+                np.log(g_xcov_safe) - eff_beta * np.log(cos_h_safe),
+                log_h_min,
+                log_h_max,
+            )
+            g_r = np.where(cos_h_ok, np.exp(log_g), 1.0)
+        else:
+            raise ValueError(f"Unsupported effective scale_restore mode={eff_mode!r}")
 
     return np.broadcast_to(g_r[..., None], (*prefix, num_groups)).copy()
 
@@ -1124,6 +1199,7 @@ def _apply_e8_scale_restore_np(
     w_dom: np.ndarray | None = None,
     hessian: Any | None = None,
     damp_ratio: float = 0.0,
+    esg_inv_perm: np.ndarray | None = None,
 ) -> np.ndarray:
     if eff_mode == "none":
         return np.ascontiguousarray(scales_f16, dtype=np.float16)
@@ -1154,6 +1230,7 @@ def _apply_e8_scale_restore_np(
         apply_fwht=apply_fwht,
         hessian=hessian,
         damp_ratio=damp_ratio,
+        esg_inv_perm=esg_inv_perm,
     )
     return rescale_e8_scales_sign_safe(scales_f16, mult)
 
@@ -1220,6 +1297,12 @@ def restore_e8_scales(
     else:
         s_f16 = np.asarray(scales, dtype=np.float16)
 
+    exp_codes_shape = (*w_f64.shape[:-1], (w_f64.shape[-1] * bits) // 32)
+    if c_u32.shape != exp_codes_shape:
+        raise ValueError(
+            f"codes shape {c_u32.shape} mismatches weight shape {w_f64.shape} for bits={bits} "
+            f"(expected {exp_codes_shape})"
+        )
     if s_f16.shape != (*w_f64.shape[:-1], w_f64.shape[-1] // E8_GROUP_SIZE):
         raise ValueError(
             f"scales shape {s_f16.shape} mismatches weight shape {w_f64.shape}"
@@ -1331,8 +1414,18 @@ def quantize_e8_block(
                 return_mlx=True,
             )
         if eff_restore_mode != "none":
+            w_rest: Any = w
+            h_rest: Any = eff_hessian
+            if use_esg:
+                from .weighted_cvp import compute_esg_permutation, validate_h_diag
+
+                w_rest_np = _e8_mx_or_np_to_f64(w)
+                h_valid = validate_h_diag(h_diag, int(w_rest_np.shape[-1]), damp_ratio=damp_ratio)
+                perm, _ = compute_esg_permutation(h_valid, E8_DIM)
+                w_rest = np.take(w_rest_np, perm, axis=-1)
+                h_rest = _e8_permute_hessian(eff_hessian, perm)
             s_mx = restore_e8_scales(
-                w,
+                w_rest,
                 c_mx,
                 s_mx,
                 bits=bits,
@@ -1341,7 +1434,7 @@ def quantize_e8_block(
                 apply_fwht=False,
                 scale_restore=eff_restore_mode,
                 scale_restore_beta=eff_restore_beta,
-                restore_hessian=eff_hessian,
+                restore_hessian=h_rest,
                 damp_ratio=damp_ratio,
                 proj_name=proj_name,
                 proj_kind=proj_kind,
@@ -1985,9 +2078,26 @@ def quantize_e8_layer_weights(
                 return_mlx=True,
             )
         mx.eval(codes, scales)  # guard: allow-eval
+        esg_perm: np.ndarray | None = None
+        esg_inv_perm: np.ndarray | None = None
+        if use_esg and (eff_restore_mode != "none" or return_stats):
+            from .weighted_cvp import compute_esg_permutation, validate_h_diag
+
+            h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio)
+            esg_perm, esg_inv_perm = compute_esg_permutation(h_valid, E8_DIM)
         if eff_restore_mode != "none":
             w_orig_f64 = _e8_mx_or_np_to_f64(w_mx)
             w_dom_f64 = _e8_mx_or_np_to_f64(w_in) if apply_fwht else w_orig_f64
+            h_rest = eff_hessian
+            inv_perm_for_restore: np.ndarray | None = None
+            if esg_perm is not None:
+                if apply_fwht:
+                    w_dom_f64 = np.take(w_dom_f64, esg_perm, axis=-1)
+                    inv_perm_for_restore = esg_inv_perm
+                else:
+                    w_orig_f64 = np.take(w_orig_f64, esg_perm, axis=-1)
+                    w_dom_f64 = w_orig_f64
+                    h_rest = _e8_permute_hessian(eff_hessian, esg_perm)
             s_restored = _apply_e8_scale_restore_np(
                 w_orig_f64,
                 np.asarray(codes, dtype=np.uint32),
@@ -1999,8 +2109,9 @@ def quantize_e8_layer_weights(
                 eff_beta=eff_restore_beta,
                 apply_fwht=apply_fwht,
                 w_dom=w_dom_f64,
-                hessian=eff_hessian,
+                hessian=h_rest,
                 damp_ratio=damp_ratio,
+                esg_inv_perm=inv_perm_for_restore,
             )
             scales = mx.array(s_restored, dtype=mx.float16)
             mx.eval(scales)  # guard: allow-eval
@@ -2010,6 +2121,8 @@ def quantize_e8_layer_weights(
         w_f32 = w_in.astype(mx.float32)  # guard: allow-fp32
         mx.eval(w_f32)  # guard: allow-eval
         w_np = np.asarray(w_f32, dtype=np.float32)
+        if esg_perm is not None:
+            w_np = np.take(w_np, esg_perm, axis=-1)
         deq = dequantize_e8_np(
             np.asarray(codes),
             np.asarray(scales),
