@@ -34,9 +34,11 @@ if TYPE_CHECKING:
 from .grammar import (
     _effective_rollback_cap,
     matcher_has_any_pruned_token as _matcher_has_any_pruned_token,
+    preserve_whitespace_guards,
     rollback_matcher_exact,
     supports_deep_copy,
     supports_zero_clone_rollback,
+    take_ff_prefix,
 )
 
 _SENTINEL: int = -1
@@ -1343,6 +1345,23 @@ class PendingMtpPair:
     prev_hidden: Any
     rope_pos: int
 
+    def __len__(self) -> int:
+        return 3
+
+    def __iter__(self):
+        yield self.token_id
+        yield self.prev_hidden
+        yield self.rope_pos
+
+    def __getitem__(self, index: int) -> Any:
+        if index == 0 or index == -3:
+            return self.token_id
+        if index == 1 or index == -2:
+            return self.prev_hidden
+        if index == 2 or index == -1:
+            return self.rope_pos
+        raise IndexError(f"PendingMtpPair index out of range: {index}")
+
 
 def _concat_hidden_axis1(arrays: Sequence[Any]) -> Any:
     """Concatenate `[1, 1, D]` hidden tensors along axis 1 without importing MLX eagerly."""
@@ -1541,8 +1560,444 @@ class CascadeRouterState:
             self.mtp_breaker.observe(int(n_proposed), int(n_accepted))
 
 
+def build_prompt_ngrams(
+    token_ids: Sequence[int],
+    *,
+    max_per_key: int = 4,
+) -> tuple[dict[tuple[int, int, int], list[int]], dict[tuple[int, int], list[int]]]:
+    """Index original-ID trigram and bigram continuations for prompt lookup during constrained MTP DFS."""
+    t3: dict[tuple[int, int, int], list[int]] = {}
+    t2: dict[tuple[int, int], list[int]] = {}
+    ids = [int(t) for t in token_ids]
+    n = len(ids)
+    # Iterate newest-first so recent prompt phrasing takes priority.
+    for i in range(n - 1, 1, -1):
+        nxt = ids[i]
+        k2 = (ids[i - 2], ids[i - 1])
+        bucket2 = t2.setdefault(k2, [])
+        if nxt not in bucket2 and len(bucket2) < max_per_key:
+            bucket2.append(nxt)
+        if i >= 3:
+            k3 = (ids[i - 3], ids[i - 2], ids[i - 1])
+            bucket3 = t3.setdefault(k3, [])
+            if nxt not in bucket3 and len(bucket3) < max_per_key:
+                bucket3.append(nxt)
+    return t3, t2
+
+
+class ConstrainedMtpWalker:
+    """Hardened single-matcher DFS walker (`take_ff_prefix` + prompt n-grams + MTP spine + recursive guard preservation)."""
+
+    def __init__(
+        self,
+        matcher: Any,
+        vocab_size: int,
+        stop_token_ids: AbstractSet[int],
+        t3: dict[tuple[int, int, int], list[int]],
+        t2: dict[tuple[int, int], list[int]],
+        *,
+        ff_splice: bool = True,
+    ) -> None:
+        self.matcher = matcher
+        self.vocab_size = int(vocab_size)
+        self.stop_token_ids = frozenset(int(t) for t in stop_token_ids)
+        self.t3 = t3
+        self.t2 = t2
+        self.ff_splice = bool(ff_splice)
+
+    def _reach(self, rows_rem: int) -> tuple[int, ...]:
+        if rows_rem <= 0 or not self.ff_splice:
+            return ()
+        raw = take_ff_prefix(self.matcher, self.stop_token_ids)
+        out: list[int] = []
+        for tid in raw:
+            if not (0 <= tid < self.vocab_size):
+                break
+            out.append(tid)
+            if len(out) >= rows_rem:
+                break
+        return tuple(out)
+
+    def _prompt_lookup_candidates(self, ctx: Sequence[int]) -> list[int]:
+        if len(ctx) >= 3:
+            hit = self.t3.get((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
+            if hit:
+                return [int(t) for t in hit]
+        if len(ctx) >= 2:
+            hit2 = self.t2.get((int(ctx[-2]), int(ctx[-1])))
+            if hit2:
+                return [int(t) for t in hit2]
+        return []
+
+    def _walk(
+        self,
+        cand_step: int,
+        slots_rem: int,
+        cands_by_step: Sequence[Sequence[int]],
+        ctx: list[int],
+        shifted: bool,
+        *,
+        max_branch: int = 4,
+    ) -> tuple[list[int], bool]:
+        if slots_rem <= 0:
+            return [], False
+
+        ff = self._reach(slots_rem)
+        if ff:
+            n_ff = int(self.matcher.try_consume_tokens(list(ff)))
+            if n_ff > 0:
+                taken = [int(t) for t in ff[:n_ff]]
+                ctx.extend(taken)
+                try:
+                    accepting = bool(
+                        self.matcher.is_stopped() and self.matcher.is_accepting()
+                    )
+                    if accepting or n_ff >= slots_rem:
+                        return taken, accepting
+                    tail, tail_acc = self._walk(
+                        cand_step,
+                        slots_rem - n_ff,
+                        cands_by_step,
+                        ctx,
+                        True,
+                        max_branch=max_branch,
+                    )
+                    return taken + tail, tail_acc
+                finally:
+                    del ctx[-n_ff:]
+                    self.matcher.rollback(n_ff)
+
+        pl = self._prompt_lookup_candidates(ctx)
+        step_i = min(cand_step, len(cands_by_step) - 1) if cands_by_step else 0
+        dr = [int(t) for t in cands_by_step[step_i]] if cands_by_step else []
+
+        ordered: list[tuple[int, bool, int]] = []
+        seen: set[int] = set()
+        if not shifted and dr:
+            t0 = dr[0]
+            if 0 <= t0 < self.vocab_size and t0 not in self.stop_token_ids:
+                seen.add(t0)
+                ordered.append((t0, False, cand_step + 1))
+        for pt in pl:
+            if (
+                pt not in seen
+                and 0 <= pt < self.vocab_size
+                and pt not in self.stop_token_ids
+            ):
+                seen.add(pt)
+                ordered.append((pt, True, cand_step))
+        for dt in dr:
+            if (
+                dt not in seen
+                and 0 <= dt < self.vocab_size
+                and dt not in self.stop_token_ids
+            ):
+                seen.add(dt)
+                ordered.append(
+                    (dt, shifted or not dr or dt != dr[0], cand_step + 1)
+                )
+
+        best_path: list[int] = []
+        best_acc = False
+        tried = 0
+        branch_limit = (
+            max_branch if cand_step == 0 and not shifted else min(2, max_branch)
+        )
+        for tok, child_shifted, next_cand_step in ordered:
+            n_tok = int(self.matcher.try_consume_tokens([tok]))
+            if n_tok <= 0:
+                continue
+            tried += 1
+            ctx.append(tok)
+            try:
+                accepting = bool(
+                    self.matcher.is_stopped() and self.matcher.is_accepting()
+                )
+                if accepting or slots_rem == 1:
+                    cand_path, cand_acc = [tok], accepting
+                else:
+                    tail, cand_acc = self._walk(
+                        next_cand_step,
+                        slots_rem - 1,
+                        cands_by_step,
+                        ctx,
+                        child_shifted,
+                        max_branch=branch_limit,
+                    )
+                    cand_path = [tok] + tail
+            finally:
+                ctx.pop()
+                self.matcher.rollback(n_tok)
+
+            if (len(cand_path) > len(best_path)) or (
+                cand_acc and not best_acc and len(cand_path) == len(best_path)
+            ):
+                best_path = cand_path
+                best_acc = cand_acc
+            if (
+                len(best_path) >= slots_rem
+                or tried >= branch_limit
+                or (not child_shifted and best_path)
+            ):
+                break
+        return best_path, best_acc
+
+    def build_draft(
+        self,
+        cands_by_step: Sequence[Sequence[int]],
+        ctx: Sequence[int],
+        max_draft: int,
+    ) -> list[int]:
+        eff_max = min(int(max_draft), _effective_rollback_cap(self.matcher, int(max_draft)))
+        if eff_max <= 0 or (
+            self.matcher.is_stopped() and self.matcher.is_accepting()
+        ):
+            return []
+        with preserve_whitespace_guards(self.matcher):
+            path, _ = self._walk(
+                0, eff_max, cands_by_step, [int(t) for t in ctx], False
+            )
+            return path[:eff_max]
+
+
+def resolve_mtp_ff_splice(
+    ff_splice: bool | None,
+    *,
+    temperature: float = 0.0,
+    telemetry: Any | None = None,
+    default_greedy: bool = True,
+) -> bool:
+    """Resolve GaaD FF-splicing policy for constrained MTP (`arXiv:2605.07698v1`, Row 192/64).
+
+    Defaults off when `temperature > 0` or per-token telemetry auditing is active, and may
+    always be overridden explicitly via `ff_splice=True/False`.
+    """
+    if ff_splice is not None:
+        return bool(ff_splice)
+    return bool(default_greedy) and float(temperature) <= 0.0 and telemetry is None
+
+
+def verify_constrained_mtp_round(
+    matcher: Any,
+    pending_tokens: Sequence[int],
+    draft_path: Sequence[int],
+    choose_row_fn: Callable[[int, list[int]], int],
+    *,
+    output_prefix: Sequence[int],
+    remaining: int,
+    stop_ids: AbstractSet[int],
+    stop_reason_fn: Callable[[int], str],
+    is_repeat_abort_fn: Callable[[list[int]], bool] | None = None,
+    can_bypass_ff_fn: Callable[[int], bool] | None = None,
+    ff_splice: bool = True,
+    default_reason: str = "length",
+) -> dict[str, Any]:
+    """Verify `pending_tokens + draft_path` in-place on `matcher` with zero `deep_copy()` calls.
+
+    When `ff_splice=True` (strictly greedy `T <= 0`):
+      - Deterministic single-choice `take_ff_prefix(matcher, stop_ids)` slots bypass
+        `choose_row_fn` (zero redundant grammar mask applications / `lm_head` projections).
+      - Post-mismatch and post-bonus deterministic FF runs fold directly into `next_pending`
+        so multi-token anchor runs sustain speculation across JSON key boundaries.
+      - Any exception unwinds `matcher.rollback(matcher_consumed)` atomically before re-raising.
+    """
+    m_pend = len(pending_tokens)
+    if m_pend < 1:
+        raise ValueError("verify_constrained_mtp_round requires len(pending_tokens) >= 1")
+    draft_toks = [int(t) for t in draft_path]
+    k_len = len(draft_toks)
+    rem_cap = max(0, int(remaining))
+
+    if matcher.is_stopped():
+        return {
+            "staged_output": [],
+            "accepted_drafts": 0,
+            "keep_c": m_pend,
+            "next_pending": [],
+            "next_seed_row": m_pend - 1,
+            "done": True,
+            "reason": "stop",
+            "matcher_consumed": 0,
+            "ff_bypassed": 0,
+            "ff_spliced": 0,
+            "choose_evals": 0,
+        }
+    if rem_cap <= 0:
+        return {
+            "staged_output": [],
+            "accepted_drafts": 0,
+            "keep_c": m_pend,
+            "next_pending": [],
+            "next_seed_row": m_pend - 1,
+            "done": True,
+            "reason": "stop" if matcher.is_accepting() else "length",
+            "matcher_consumed": 0,
+            "ff_bypassed": 0,
+            "ff_spliced": 0,
+            "choose_evals": 0,
+        }
+
+    staged_output: list[int] = []
+    out_buf = [int(t) for t in output_prefix]
+    accepted_drafts = 0
+    matcher_consumed = 0
+    ff_bypassed = 0
+    ff_spliced = 0
+    choose_evals = 0
+    done = False
+    staged_reason = default_reason
+    next_pending: list[int] = []
+
+    def _can_bypass(tid: int) -> bool:
+        if tid in stop_ids:
+            return False
+        if can_bypass_ff_fn is not None and not bool(can_bypass_ff_fn(tid)):
+            return False
+        return bool(matcher.validate_tokens([tid]))
+
+    def _splice_ff_tail(target_pending: list[int]) -> None:
+        nonlocal matcher_consumed, ff_spliced, done, staged_reason
+        if done or matcher.is_stopped() or (rem_cap - len(staged_output)) <= 0:
+            return
+        for raw_ft in take_ff_prefix(matcher, stop_ids):
+            ftok = int(raw_ft)
+            if not _can_bypass(ftok):
+                break
+            if not matcher.consume_token(ftok):
+                raise RuntimeError(f"Deterministic FF consume_token failed on {ftok}")
+            matcher_consumed += 1
+            staged_output.append(ftok)
+            out_buf.append(ftok)
+            target_pending.append(ftok)
+            ff_spliced += 1
+            if is_repeat_abort_fn is not None and is_repeat_abort_fn(out_buf):
+                staged_reason = "loop"
+                done = True
+                target_pending.clear()
+                break
+            if matcher.is_stopped():
+                staged_reason = "stop"
+                done = True
+                target_pending.clear()
+                break
+            if rem_cap - len(staged_output) <= 0:
+                staged_reason = "stop" if matcher.is_accepting() else "length"
+                done = True
+                target_pending.clear()
+                break
+
+    try:
+        j = 0
+        while j <= k_len:
+            if matcher.is_stopped():
+                staged_reason = "stop"
+                done = True
+                break
+
+            if ff_splice:
+                ff_cur = take_ff_prefix(matcher, stop_ids)
+                if ff_cur:
+                    if j < k_len:
+                        ftok = int(ff_cur[0])
+                        if _can_bypass(ftok):
+                            if not matcher.consume_token(ftok):
+                                raise RuntimeError(
+                                    f"Deterministic FF consume_token failed on {ftok}"
+                                )
+                            matcher_consumed += 1
+                            staged_output.append(ftok)
+                            out_buf.append(ftok)
+                            ff_bypassed += 1
+                            if is_repeat_abort_fn is not None and is_repeat_abort_fn(out_buf):
+                                staged_reason = "loop"
+                                done = True
+                                break
+                            if matcher.is_stopped():
+                                staged_reason = "stop"
+                                done = True
+                                break
+                            if rem_cap - len(staged_output) <= 0:
+                                staged_reason = (
+                                    "stop" if matcher.is_accepting() else "length"
+                                )
+                                done = True
+                                break
+                            if ftok == draft_toks[j]:
+                                accepted_drafts += 1
+                                j += 1
+                                continue
+                            next_pending = [ftok]
+                            _splice_ff_tail(next_pending)
+                            break
+                    else:
+                        _splice_ff_tail(next_pending)
+                        if done or next_pending:
+                            break
+
+            verify_row = (m_pend - 1) + j
+            choose_evals += 1
+            picked = int(choose_row_fn(verify_row, out_buf))
+            if picked < 0:
+                staged_reason = "invalid_logits"
+                done = True
+                break
+            if not matcher.validate_tokens([picked]):
+                staged_reason = "no_valid_token"
+                done = True
+                break
+            if picked in stop_ids:
+                staged_reason = stop_reason_fn(picked)
+                done = True
+                break
+            if not matcher.consume_token(picked):
+                raise RuntimeError(f"choose_row_fn returned unconsumable token {picked}")
+            matcher_consumed += 1
+            staged_output.append(picked)
+            out_buf.append(picked)
+            if is_repeat_abort_fn is not None and is_repeat_abort_fn(out_buf):
+                staged_reason = "loop"
+                done = True
+                break
+            if matcher.is_stopped():
+                staged_reason = "stop"
+                done = True
+                break
+            if rem_cap - len(staged_output) <= 0:
+                staged_reason = "stop" if matcher.is_accepting() else "length"
+                done = True
+                break
+            if j < k_len and picked == draft_toks[j]:
+                accepted_drafts += 1
+                j += 1
+                continue
+            next_pending = [picked]
+            if ff_splice:
+                _splice_ff_tail(next_pending)
+            break
+    except BaseException:
+        if matcher_consumed > 0:
+            matcher.rollback(matcher_consumed)
+        raise
+
+    keep_c = m_pend + accepted_drafts
+    return {
+        "staged_output": staged_output,
+        "accepted_drafts": accepted_drafts,
+        "keep_c": keep_c,
+        "next_pending": next_pending,
+        "next_seed_row": keep_c - 1,
+        "done": done,
+        "reason": staged_reason,
+        "matcher_consumed": matcher_consumed,
+        "ff_bypassed": ff_bypassed,
+        "ff_spliced": ff_spliced,
+        "choose_evals": choose_evals,
+    }
+
+
 __all__ = [
     "CascadeRouterState",
+    "ConstrainedMtpWalker",
     "DraftTree",
     "LazyMtpCatchupTracker",
     "MOE_CPU_SUFFIX_COST",
@@ -1552,7 +2007,10 @@ __all__ = [
     "PendingMtpPair",
     "SessionSuffixTree",
     "build_causal_mask",
+    "build_prompt_ngrams",
     "prune_tree_with_grammar",
+    "resolve_mtp_ff_splice",
     "select_dinkelbach_draft_len",
+    "verify_constrained_mtp_round",
     "verify_tree_greedy",
 ]

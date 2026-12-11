@@ -819,41 +819,50 @@ class Gemma4RollingSlotBackend:
 
         if need_logits_rows:
             import mlx.core as mx
-            from fast_gemma4.grammar import sample_unconstrained
-            from fast_gemma4.speculative import _pick_valid_token_safe
+            from .grammar import pick_valid_token_safe as _pick_valid_token_safe, sample_unconstrained
             fb_rows = mx.array([x[0] for x in need_logits_rows], dtype=mx.int32)
             x_fb = x_in[fb_rows]
             lg_fb = self.model._apply_lm_head(x_fb, apply_softcap=True)
 
-            # Fast top-k MLX sampling path for unconstrained temperature > 0 without repeat penalties.
-            all_unconstrained_sampled = all(
-                st.req.grammar is None and st.req.temperature > 0.0 and not pen
+            # Fast exact top-K MLX sampling path for temperature > 0 (unconstrained + grammar-masked) without repeat penalties.
+            all_sampled_no_pen = all(
+                st.req.temperature > 0.0
+                and not pen
+                and (st.req.grammar is None or (0.0 < float(st.req.top_p) < 1.0))
                 for _, _, st, _, pen in need_logits_rows
             )
-            if all_unconstrained_sampled and len({st.req.temperature for _, _, st, _, _ in need_logits_rows}) == 1:
+            if all_sampled_no_pen and len({st.req.temperature for _, _, st, _, _ in need_logits_rows}) == 1:
                 temp_shared = need_logits_rows[0][2].req.temperature
                 lg_2d = lg_fb[:, 0, :]
-                ti_arr, tv_arr, lse_arr = gather_topk_stats_mlx(lg_2d, temperature=temp_shared, top_k=128)
-                fallback_sub: list[int] = []
-                for k_i, (_, sid, st, _am_j, _pen) in enumerate(need_logits_rows):
-                    picked = try_sample_topk_row(
-                        ti_arr[k_i],
-                        tv_arr[k_i],
-                        float(lse_arr[k_i]),
-                        self._new_to_old,
-                        temperature=st.req.temperature,
-                        top_p=st.req.top_p,
-                        rng=st.rng,
-                    )
-                    if picked is not None and picked >= 0:
-                        out[sid] = self._consume_token(st, int(picked))
-                    else:
-                        fallback_sub.append(k_i)
-                if not fallback_sub:
-                    return out
-                need_logits_rows = [need_logits_rows[k_i] for k_i in fallback_sub]
-                lg_fb = lg_fb[mx.array(fallback_sub, dtype=mx.int32)]
-                x_fb = x_fb[mx.array(fallback_sub, dtype=mx.int32)]
+                gathered_srv = gather_topk_stats_mlx(lg_2d, temperature=temp_shared, top_k=128)
+                if gathered_srv is not None:
+                    ti_arr, tv_arr, lse_arr = gathered_srv
+                    v_dim_srv = int(lg_2d.shape[-1])
+                    fallback_sub: list[int] = []
+                    for k_i, (_, sid, st, _am_j, _pen) in enumerate(need_logits_rows):
+                        picked = try_sample_topk_row(
+                            ti_arr[k_i],
+                            tv_arr[k_i],
+                            float(lse_arr[k_i]),
+                            self._new_to_old,
+                            temperature=st.req.temperature,
+                            top_p=st.req.top_p,
+                            rng=st.rng,
+                            grammar=st.req.grammar,
+                            matcher=st.req.matcher,
+                            vocab_size=v_dim_srv,
+                        )
+                        if picked is not None and picked >= 0:
+                            if st.req.grammar is not None and st.req.matcher is not None:
+                                st.req.matcher.consume_token(int(picked))
+                            out[sid] = self._consume_token(st, int(picked))
+                        else:
+                            fallback_sub.append(k_i)
+                    if not fallback_sub:
+                        return out
+                    need_logits_rows = [need_logits_rows[k_i] for k_i in fallback_sub]
+                    lg_fb = lg_fb[mx.array(fallback_sub, dtype=mx.int32)]
+                    x_fb = x_fb[mx.array(fallback_sub, dtype=mx.int32)]
 
             mx.eval(lg_fb)
             lg_np = np.asarray(lg_fb[:, 0, :].astype(mx.float32))

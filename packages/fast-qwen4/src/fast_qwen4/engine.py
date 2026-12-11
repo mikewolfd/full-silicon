@@ -12,8 +12,16 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from fast_shared.cold_head import (
+    HeadRows,
+    UmaCandidateHeadView,
+    score_candidate_rows_1d,
+)
 from fast_shared.grammar import (
+    DEFAULT_GRAMMAR_CACHE_ENTRIES,
     DEFAULT_MAX_WHITESPACE_RUN,
+    GrammarHelper,
+    GrammarHelperCache,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
     gather_topk_stats_mlx,
@@ -673,6 +681,9 @@ class FastQwen4Engine:
                     model.config.eos_id,
                 )
             )
+            self._grammar_cache = GrammarHelperCache(
+                max_entries=DEFAULT_GRAMMAR_CACHE_ENTRIES
+            )
             if self._load_vision_opt and self.vision_model is None:
                 self.ensure_vision_loaded()
         except BaseException:
@@ -935,9 +946,35 @@ class FastQwen4Engine:
                 self._ephemeral_suffix_drafter.reset_session()
             return self._ephemeral_suffix_drafter, False
 
+    def _get_grammar_cache(self) -> GrammarHelperCache:
+        cache = getattr(self, "_grammar_cache", None)
+        if not isinstance(cache, GrammarHelperCache):
+            cache = GrammarHelperCache(max_entries=DEFAULT_GRAMMAR_CACHE_ENTRIES)
+            self._grammar_cache = cache
+        return cache
+
+    def _get_grammar_helper(
+        self,
+        schema: str | dict[str, Any],
+        *,
+        whitespace_flexible: bool | None = None,
+        max_whitespace_run: int | None = DEFAULT_MAX_WHITESPACE_RUN,
+    ) -> Qwen4GrammarHelper:
+        return self._get_grammar_cache().get_or_compile(
+            self.tokenizer,
+            schema,
+            self.new_to_old,
+            helper_cls=Qwen4GrammarHelper,
+            whitespace_flexible=whitespace_flexible,
+            max_whitespace_run=max_whitespace_run,
+        )  # type: ignore[return-value]
+
     def _on_memory_shed(self, *_args: Any) -> None:
         """Drop transient caches under Mach VM memory pressure (`fs-ae3e`)."""
         with self._lock:
+            g_cache = getattr(self, "_grammar_cache", None)
+            if g_cache is not None and callable(getattr(g_cache, "clear", None)):
+                g_cache.clear()
             if not getattr(self, "_active_stream", False):
                 sessions = getattr(self, "_session_drafters", None)
                 if sessions is not None:
@@ -1766,6 +1803,17 @@ class FastQwen4Engine:
         tokens = np.asarray([[token_id]], dtype=np.int32)
         return self._forward(tokens, cache)
 
+    def _get_active_uma_head_view(self) -> UmaCandidateHeadView | None:
+        head = getattr(self.model, "lm_head", None)
+        if head is None:
+            return None
+        cached = getattr(self, "_active_uma_head_view", None)
+        if cached is not None and cached.mod is head:
+            return cached if cached.supported else None
+        view = UmaCandidateHeadView(head)
+        self._active_uma_head_view = view
+        return view if view.supported else None
+
     def _choose(
         self,
         hidden,
@@ -1781,6 +1829,7 @@ class FastQwen4Engine:
         scored_logits=None,
         scored_argmax=None,
         scored_stats=None,
+        scored_topk=None,
     ):
         row = hidden.reshape(-1)
         logits = None if scored_logits is None else scored_logits.reshape(-1)
@@ -1816,7 +1865,7 @@ class FastQwen4Engine:
                     best_idx = mx.argmax(logits).astype(mx.int32)
                     idx = mx.where(mx.any(mx.isnan(logits)), -1, best_idx)
                     mx.async_eval(idx)
-            else:
+            elif scored_topk is None:
                 mx.async_eval(logits)
         elif scored_argmax is not None and temperature == 0 and not telemetry:
             precomputed_argmax = int(scored_argmax)
@@ -1891,6 +1940,13 @@ class FastQwen4Engine:
                 raw = np.asarray(
                     self.model.compute_full_logits_1d(row).astype(mx.float32)
                 )
+                if penalties:
+                    raw = np.array(raw, copy=True)
+                    for old_tid, pen_v in penalties.items():
+                        if 0 <= int(old_tid) < raw.size:
+                            raw[int(old_tid)] = np.float32(
+                                float(raw[int(old_tid)]) - float(pen_v)
+                            )
                 pad = max(0, helper.ltok.vocab_size - raw.size)
                 return np.pad(raw, (0, pad), constant_values=-np.inf) if pad else raw
 
@@ -1911,42 +1967,169 @@ class FastQwen4Engine:
                 )
                 mx.eval(raw)  # guard: allow-eval (rare cold-vocab grammar fallback)
                 scored = np.asarray(raw.reshape(-1).astype(mx.float32))
+                if penalties:
+                    scored = np.array(scored, copy=True)
+                    for idx_c, old_tid in enumerate(ids_in):
+                        pen_v = penalties.get(int(old_tid))
+                        if pen_v is not None:
+                            scored[idx_c] = np.float32(float(scored[idx_c]) - float(pen_v))
                 if bool(np.all(in_bounds)):
                     return scored
                 out = np.full(cids.size, -np.inf, dtype=np.float32)
                 out[in_bounds] = scored
                 return out
 
-            picked, was_masked = helper.pick_valid_token(
-                matcher,
-                adjusted_logits,
-                argmax,
-                temperature=temperature,
-                top_p=top_p,
-                rng=rng,
-                fallback_to_full_vocab=can_full_fallback,
-                full_logits_1d=full_logits if can_full_fallback else None,
-                full_candidate_logits_fn=full_candidate_logits if can_full_fallback else None,
+            head_obj = getattr(self.model, "lm_head", None)
+            uma_view = (
+                self._get_active_uma_head_view()
+                if (logits is None and work is None and head_obj is not None)
+                else None
             )
+            can_active_cand = bool(
+                logits is None
+                and work is None
+                and head_obj is not None
+                and (type(head_obj) is HeadRows or (uma_view is not None and uma_view.supported))
+            )
+            if can_active_cand:
+                if type(head_obj) is HeadRows:
+                    if head_obj.spec is not None:
+                        round_bf16 = bool(
+                            head_obj.scales is not None
+                            and head_obj.scales.dtype == mx.bfloat16
+                        )
+                    else:
+                        round_bf16 = bool(
+                            head_obj.weight is not None
+                            and head_obj.weight.dtype == mx.bfloat16
+                        )
+                elif uma_view is not None and uma_view.supported:
+                    round_bf16 = bool(
+                        uma_view.s_is_bf16
+                        if uma_view.is_quant
+                        else (uma_view.w_dtype == mx.bfloat16)
+                    )
+                else:
+                    round_bf16 = True
+
+                def active_candidate_logits(
+                    allowed_active_indices: np.ndarray,
+                ) -> np.ndarray | None:
+                    cand = score_candidate_rows_1d(
+                        head_obj,
+                        row,
+                        allowed_active_indices,
+                        uma_view=uma_view,
+                        round_to_bf16=round_bf16,
+                    )
+                    if cand is None:
+                        return None
+                    if penalties:
+                        cand = np.array(cand, copy=True)
+                        cand_orig = self.new_to_old[allowed_active_indices]
+                        for idx_c, old_tid in enumerate(cand_orig):
+                            pen_v = penalties.get(int(old_tid))
+                            if pen_v is not None:
+                                cand[idx_c] = np.float32(
+                                    float(cand[idx_c]) - float(pen_v)
+                                )
+                    return cand
+
+                active_cand_cb: Any = active_candidate_logits
+            else:
+                active_cand_cb = None
+
+            picked_topk_g: tuple[int, bool] | None = None
+            if (
+                temperature > 0.0
+                and 0.0 < float(top_p) < 1.0
+                and work is None
+                and not penalties
+            ):
+                if scored_topk is not None:
+                    ti_g, tv_g, lse_g = scored_topk
+                    picked_topk_g = try_sample_topk_row(
+                        ti_g,
+                        tv_g,
+                        float(lse_g),
+                        self.new_to_old,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=rng,
+                        grammar=helper,
+                        matcher=matcher,
+                        vocab_size=len(self.new_to_old),
+                        return_was_masked=True,
+                    )
+                elif logits is not None:
+                    gathered_g = gather_topk_stats_mlx(
+                        logits[None], temperature=temperature, top_k=128
+                    )
+                    if gathered_g is not None:
+                        ti_g, tv_g, lse_g = gathered_g
+                        picked_topk_g = try_sample_topk_row(
+                            ti_g[0],
+                            tv_g[0],
+                            float(lse_g[0]),
+                            self.new_to_old,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                            grammar=helper,
+                            matcher=matcher,
+                            vocab_size=len(self.new_to_old),
+                            return_was_masked=True,
+                        )
+            if picked_topk_g is not None and picked_topk_g[0] >= 0:
+                picked, was_masked = int(picked_topk_g[0]), bool(picked_topk_g[1])
+            else:
+                pick_kw: dict[str, Any] = {
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "rng": rng,
+                    "fallback_to_full_vocab": can_full_fallback,
+                    "full_logits_1d": full_logits if can_full_fallback else None,
+                    "full_candidate_logits_fn": full_candidate_logits if can_full_fallback else None,
+                }
+                if active_cand_cb is not None and isinstance(helper, GrammarHelper):
+                    pick_kw["active_candidate_logits_fn"] = active_cand_cb
+                picked, was_masked = helper.pick_valid_token(
+                    matcher,
+                    adjusted_logits,
+                    argmax,
+                    **pick_kw,
+                )
         elif temperature == 0:
             picked = int(self.new_to_old[argmax]) if argmax >= 0 else -1
         else:
             picked = None
             if work is None and top_p < 1:
-                gathered = gather_topk_stats_mlx(
-                    logits[None], temperature=temperature, top_k=128
-                )
-                if gathered is not None:
-                    top_idx, top_vals, lse = gathered
+                if scored_topk is not None:
+                    ti_r, tv_r, lse_r = scored_topk
                     picked = try_sample_topk_row(
-                        top_idx[0],
-                        top_vals[0],
-                        lse[0],
+                        ti_r,
+                        tv_r,
+                        float(lse_r),
                         self.new_to_old,
                         temperature=temperature,
                         top_p=top_p,
                         rng=rng,
                     )
+                else:
+                    gathered = gather_topk_stats_mlx(
+                        logits[None], temperature=temperature, top_k=128
+                    )
+                    if gathered is not None:
+                        top_idx, top_vals, lse = gathered
+                        picked = try_sample_topk_row(
+                            top_idx[0],
+                            top_vals[0],
+                            lse[0],
+                            self.new_to_old,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                        )
             if picked is None:
                 work = active_logits() if work is None else work
                 picked = sample_unconstrained(
@@ -1987,6 +2170,7 @@ class FastQwen4Engine:
         session_drafter=None,
         enable_thinking=False,
         use_proud_adapter=True,
+        ignore_eos: bool = False,
     ):
         """Generate from raw text or original token IDs. Chat applies the chat template."""
         if (
@@ -2015,10 +2199,8 @@ class FastQwen4Engine:
             helper = matcher = None
             output = []
             if json_schema is not None:
-                helper = Qwen4GrammarHelper(
-                    self.tokenizer,
+                helper = self._get_grammar_helper(
                     json_schema,
-                    self.new_to_old,
                     whitespace_flexible=whitespace_flexible,
                 )
                 matcher = helper.new_matcher()
@@ -2059,6 +2241,7 @@ class FastQwen4Engine:
                         last_streams = self._prefill_with_streams(
                             prompt_in, cache, mtp_tracker
                         )
+                        eff_ignore_eos = bool(ignore_eos and helper is None)
                         b1_state = Qwen4B1State(
                             doc_index=0,
                             phase="answer",
@@ -2074,11 +2257,15 @@ class FastQwen4Engine:
                             temperature=0.0,
                             top_p=float(top_p),
                             stop_ids=(
-                                self.stop_ids
-                                if helper is None
-                                else frozenset((helper.eos_token_id,))
+                                frozenset()
+                                if eff_ignore_eos
+                                else (
+                                    self.stop_ids
+                                    if helper is None
+                                    else frozenset((helper.eos_token_id,))
+                                )
                             ),
-                            loop_abort=bool(loop_abort),
+                            loop_abort=bool(loop_abort and not eff_ignore_eos),
                             telemetry=None,
                         )
                         eff_suffix_drafter, preserve_sess = (
@@ -2106,11 +2293,17 @@ class FastQwen4Engine:
                 cache = self._make_b1_cache(cap)
                 hidden = self._prefill(tokens + output, cache)
                 rng = np.random.default_rng(seed)
+                eff_ignore_eos_ar = bool(ignore_eos and matcher is None)
                 ar_stop_ids = (
-                    self.stop_ids
-                    if matcher is None
-                    else frozenset((helper.eos_token_id,))
+                    frozenset()
+                    if eff_ignore_eos_ar
+                    else (
+                        self.stop_ids
+                        if matcher is None
+                        else frozenset((helper.eos_token_id,))
+                    )
                 )
+                eff_loop_abort_ar = bool(loop_abort and not eff_ignore_eos_ar)
                 eff_ff_splice = (
                     matcher is not None
                     and float(temperature) <= 0.0
@@ -2190,7 +2383,7 @@ class FastQwen4Engine:
                     output.append(picked)
                     if stats is not None and step is not None:
                         stats.append(step)
-                    if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
+                    if eff_loop_abort_ar and _is_repeat_abort(output, matcher, self.tokenizer):
                         reason = "loop"
                         break
                     if matcher is not None and matcher.is_stopped():
@@ -2359,10 +2552,8 @@ class FastQwen4Engine:
         helper = matcher = None
         output: list[int] = []
         if json_schema is not None:
-            helper = Qwen4GrammarHelper(
-                self.tokenizer,
+            helper = self._get_grammar_helper(
                 json_schema,
-                self.new_to_old,
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
             )
@@ -2661,6 +2852,7 @@ class FastQwen4Engine:
         compact: bool | None = None,
         use_proud_adapter: bool = True,
         resident_weight_gib: float | None = None,
+        ignore_eos: bool = False,
     ):
         """Generate a batch of text prompts or chat message lists via the rolling scheduler."""
         from .rolling import (
@@ -2803,6 +2995,7 @@ class FastQwen4Engine:
                 preserve_thinking=preserve_thinking,
                 collect_telemetry=bool(collect_telemetry),
                 loop_abort=bool(loop_abort),
+                ignore_eos=bool(ignore_eos),
             )
 
             for idx, (item, spec) in enumerate(zip(res.items, resolved_schemas)):
@@ -2949,10 +3142,8 @@ class FastQwen4Engine:
             helper = matcher = None
             upfront: list[int] = []
             if json_schema is not None:
-                helper = Qwen4GrammarHelper(
-                    self.tokenizer,
+                helper = self._get_grammar_helper(
                     json_schema,
-                    self.new_to_old,
                     whitespace_flexible=eff_ws,
                     max_whitespace_run=eff_max_ws,
                 )

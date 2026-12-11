@@ -12,6 +12,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from fast_shared.grammar import take_ff_prefix
+from fast_shared.suffix_drafter import (
+    ConstrainedMtpWalker as _ConstrainedMtpWalker,
+    resolve_mtp_ff_splice,
+)
+
 from .grammar import GrammarHelper
 from .kernels import (
     fused_geglu_split,
@@ -47,6 +53,8 @@ DEFAULT_QAT_MTP_DRAFTER_REPO: str = "google/gemma-4-E2B-it-qat-q4_0-unquantized-
 DEFAULT_MTP_TOP_K: int = 32
 MAX_MTP_BATCH_SIZE: int = 4
 MAX_CONSTRAINED_MTP_BATCH_SIZE_APPLE9: int = 2
+DEFAULT_GEMMA4_MTP_FF_SPLICE: bool = False
+MAX_GEMMA4_FF_SPLICE_PREFIX: int = 4
 
 _APPLE10_NAX_CACHE: bool | None = None
 
@@ -281,138 +289,6 @@ def draft_scan_top_candidates(
     best_local = best_flat % per_centroid
     best_c = mx.take_along_axis(top_c, best_c_pos, axis=1)
     return order_2d[best_c, best_local]
-
-
-class _ConstrainedMtpWalker:
-    """Splash-style single-`LLMatcher` DFS walker (`_reach` / `_walk` + prompt lookup + rollback)."""
-
-    def __init__(
-        self,
-        matcher: Any,
-        vocab_size: int,
-        stop_token_ids: frozenset[int],
-        t3: dict[tuple[int, int, int], list[int]],
-        t2: dict[tuple[int, int], list[int]],
-    ) -> None:
-        self.matcher = matcher
-        self.vocab_size = int(vocab_size)
-        self.stop_token_ids = stop_token_ids
-        self.t3 = t3
-        self.t2 = t2
-
-    def _reach(self, rows_rem: int) -> tuple[int, ...]:
-        if rows_rem <= 0:
-            return ()
-        return tuple(int(t) for t in self.matcher.compute_ff_tokens()[:rows_rem])
-
-    def _prompt_lookup_candidates(self, ctx: Sequence[int]) -> list[int]:
-        if len(ctx) >= 3:
-            hit = self.t3.get((int(ctx[-3]), int(ctx[-2]), int(ctx[-1])))
-            if hit:
-                return [int(t) for t in hit]
-        if len(ctx) >= 2:
-            hit2 = self.t2.get((int(ctx[-2]), int(ctx[-1])))
-            if hit2:
-                return [int(t) for t in hit2]
-        return []
-
-    def _walk(
-        self,
-        cand_step: int,
-        slots_rem: int,
-        cands_by_step: Sequence[Sequence[int]],
-        ctx: list[int],
-        shifted: bool,
-        *,
-        max_branch: int = 4,
-    ) -> tuple[list[int], bool]:
-        """DFS up to `slots_rem` tokens using `try_consume_tokens` + `rollback`; restores matcher state."""
-        if slots_rem <= 0:
-            return [], False
-
-        ff = self._reach(slots_rem)
-        if ff:
-            n_ff = int(self.matcher.try_consume_tokens(list(ff)))
-            if n_ff > 0:
-                taken = list(ff[:n_ff])
-                accepting = bool(self.matcher.is_stopped() and self.matcher.is_accepting())
-                if accepting or n_ff >= slots_rem:
-                    self.matcher.rollback(n_ff)
-                    return taken, accepting
-                ctx.extend(taken)
-                tail, tail_acc = self._walk(
-                    cand_step,
-                    slots_rem - n_ff,
-                    cands_by_step,
-                    ctx,
-                    True,
-                    max_branch=max_branch,
-                )
-                del ctx[-n_ff:]
-                self.matcher.rollback(n_ff)
-                return taken + tail, tail_acc
-
-        pl = self._prompt_lookup_candidates(ctx)
-        step_i = min(cand_step, len(cands_by_step) - 1) if cands_by_step else 0
-        dr = [int(t) for t in cands_by_step[step_i]] if cands_by_step else []
-
-        ordered: list[tuple[int, bool, int]] = []
-        seen: set[int] = set()
-        if not shifted and dr:
-            t0 = dr[0]
-            if 0 <= t0 < self.vocab_size and t0 not in self.stop_token_ids:
-                seen.add(t0)
-                ordered.append((t0, False, cand_step + 1))
-        for pt in pl:
-            if pt not in seen and 0 <= pt < self.vocab_size and pt not in self.stop_token_ids:
-                seen.add(pt)
-                ordered.append((pt, True, cand_step))
-        for dt in dr:
-            if dt not in seen and 0 <= dt < self.vocab_size and dt not in self.stop_token_ids:
-                seen.add(dt)
-                ordered.append((dt, shifted or not dr or dt != dr[0], cand_step + 1))
-
-        best_path: list[int] = []
-        best_acc = False
-        tried = 0
-        branch_limit = max_branch if cand_step == 0 and not shifted else min(2, max_branch)
-        for tok, child_shifted, next_cand_step in ordered:
-            if self.matcher.try_consume_tokens([tok]) <= 0:
-                continue
-            tried += 1
-            accepting = bool(self.matcher.is_stopped() and self.matcher.is_accepting())
-            if accepting or slots_rem == 1:
-                cand_path, cand_acc = [tok], accepting
-            else:
-                ctx.append(tok)
-                tail, cand_acc = self._walk(
-                    next_cand_step,
-                    slots_rem - 1,
-                    cands_by_step,
-                    ctx,
-                    child_shifted,
-                    max_branch=branch_limit,
-                )
-                ctx.pop()
-                cand_path = [tok] + tail
-            self.matcher.rollback(1)
-            if (len(cand_path) > len(best_path)) or (cand_acc and not best_acc and len(cand_path) == len(best_path)):
-                best_path = cand_path
-                best_acc = cand_acc
-            if len(best_path) >= slots_rem or (tried >= branch_limit) or (not child_shifted and best_path):
-                break
-        return best_path, best_acc
-
-    def build_draft(
-        self,
-        cands_by_step: Sequence[Sequence[int]],
-        ctx: Sequence[int],
-        max_draft: int,
-    ) -> list[int]:
-        if max_draft <= 0 or (self.matcher.is_stopped() and self.matcher.is_accepting()):
-            return []
-        path, _ = self._walk(0, int(max_draft), cands_by_step, [int(t) for t in ctx], False)
-        return path[: int(max_draft)]
 
 
 class Gemma4MtpDrafter:
@@ -708,7 +584,8 @@ class Gemma4MtpDrafter:
         *,
         slot_idx: mx.array | None = None,
         top_m: int = 1,
-    ) -> tuple[mx.array, mx.array]:
+        return_tokens: bool = True,
+    ) -> tuple[mx.array | None, mx.array]:
         """Run one MTP step for `B <= 4` -> `(next_token_ids [B] or [B, M], next_hidden [B, 1, H_target])`."""
         B = int(last_tokens.shape[0])
         if not (1 <= B <= self.MAX_BATCH_SIZE):
@@ -783,6 +660,8 @@ class Gemma4MtpDrafter:
             )
 
         next_hidden = self.post_projection(x_in)
+        if not return_tokens:
+            return None, next_hidden
         if int(top_m) > 1:
             next_tok = self.draft_scan_top_m(x_in[:, 0, :], k=self.top_k, top_m=int(top_m))
         else:
@@ -842,6 +721,56 @@ class Gemma4MtpDrafter:
             nxt_cands, cur_h = self.draft_step(
                 cur_toks, cur_h, cache, off_kv, off_cur, slot_idx=slot_idx, top_m=m_eff
             )
+            assert nxt_cands is not None
+            nxt_top1 = nxt_cands[:, 0:1] if m_eff > 1 else nxt_cands[:, None]
+            cols.append((nxt_cands if m_eff > 1 else nxt_top1)[:, None, :])
+            cur_toks = nxt_top1
+        return mx.concatenate(cols, axis=1)
+
+    def draft_k_candidates_from_prefix(
+        self,
+        prefix_tokens: mx.array,
+        seed_hidden: mx.array,
+        cache: dict[str, Any],
+        off_cur: mx.array,
+        k: int,
+        *,
+        top_m: int = 16,
+        slot_idx: mx.array | None = None,
+    ) -> mx.array:
+        """Teacher-force a deterministic forced prefix `[B, M_p]` (`M_p >= 1`), then draft `k` steps `[B, k, M]`."""
+        B = int(prefix_tokens.shape[0])
+        m_p = int(prefix_tokens.shape[1])
+        if not (1 <= B <= self.MAX_BATCH_SIZE):
+            raise ValueError(f"Gemma4MtpDrafter is strictly gated to 1 <= B <= {self.MAX_BATCH_SIZE}, got B={B}")
+        if m_p < 1:
+            raise ValueError(f"prefix_tokens must have M_p >= 1, got {m_p}")
+        if int(k) <= 0:
+            raise ValueError(f"draft_k must be positive, got {k}")
+        if m_p == 1:
+            return self.draft_k_candidates(
+                prefix_tokens[:, 0], seed_hidden, cache, off_cur, k, top_m=top_m, slot_idx=slot_idx
+            )
+        m_eff = max(1, int(top_m))
+        off_kv = mx.maximum(off_cur - 1, 0)
+        cur_h = seed_hidden.reshape(B, 1, self.target.hidden_size)
+        for p_idx in range(m_p - 1):
+            _, cur_h = self.draft_step(
+                prefix_tokens[:, p_idx : p_idx + 1],
+                cur_h,
+                cache,
+                off_kv,
+                off_cur,
+                slot_idx=slot_idx,
+                return_tokens=False,
+            )
+        cur_toks = prefix_tokens[:, m_p - 1 : m_p]
+        cols: list[mx.array] = []
+        for _ in range(int(k)):
+            nxt_cands, cur_h = self.draft_step(
+                cur_toks, cur_h, cache, off_kv, off_cur, slot_idx=slot_idx, top_m=m_eff
+            )
+            assert nxt_cands is not None
             nxt_top1 = nxt_cands[:, 0:1] if m_eff > 1 else nxt_cands[:, None]
             cols.append((nxt_cands if m_eff > 1 else nxt_top1)[:, None, :])
             cur_toks = nxt_top1
@@ -869,6 +798,7 @@ def run_decode_mtp(
     apple10_nax: bool | None = None,
     repeat_4gram_breaker: bool | None = None,
     decode_fn: Callable[[Sequence[int]], str] | None = None,
+    ff_splice: bool | None = None,
 ) -> dict[str, Any]:
     """Speculative MTP decode (`B=1..4` Apple9 / `B=1` Apple10, `T=0`) supporting constrained JSON + DFS."""
     if not (1 <= int(B) <= MAX_MTP_BATCH_SIZE):
@@ -957,6 +887,8 @@ def run_decode_mtp(
     active = list(range(B))
 
     ff_skipped = 0
+    ff_bypassed = 0
+    ff_spliced = 0
     mask_fallbacks = 0
     verify_steps = 1
     mtp_rounds = 0
@@ -964,6 +896,30 @@ def run_decode_mtp(
     mtp_accepted = 0
     ff_jump_steps = 0
     ff_jump_tokens = 0
+    eff_ff_splice = resolve_mtp_ff_splice(
+        ff_splice,
+        temperature=0.0,
+        default_greedy=DEFAULT_GEMMA4_MTP_FF_SPLICE,
+    )
+    use_lazy_logits = bool(
+        eff_ff_splice and callable(getattr(model, "_apply_lm_head", None))
+    )
+    old_to_new = getattr(model, "old_to_new", None)
+    has_cold_head = getattr(model, "_cold_lm_head", None) is not None
+
+    def _can_bypass_ff_tok(m_cur: Any, tid: int) -> bool:
+        if tid in stop_token_ids or not (0 <= tid < vocab_sz):
+            return False
+        if old_to_new is not None and not has_cold_head:
+            if not (0 <= tid < len(old_to_new) and int(old_to_new[tid]) >= 0):
+                return False
+        return bool(m_cur.validate_tokens([tid]))
+
+    def _compute_lazy_row_logits(x_row_1d: mx.array) -> np.ndarray:
+        lg_1 = model._apply_lm_head(x_row_1d.reshape(1, 1, -1), apply_softcap=True)
+        lg_f32 = lg_1.reshape(-1).astype(mx.float32)  # guard: allow-fp32 (lazy fallback D2H)
+        mx.eval(lg_f32)  # guard: allow-eval (rare grammar/repeat-breaker fallback logits)
+        return np.asarray(lg_f32, dtype=np.float32)
 
     def _append_tok(orig_b: int, tok: int) -> None:
         gen_toks[orig_b].append(tok)
@@ -1067,7 +1023,10 @@ def run_decode_mtp(
             sample_and_queue(active[r], lg_sub0[k_i], am0_list[r], x_row_mx=init_x[r, 0])
 
     seed_h = init_x[:, 0, :]
-    seed_valid = [len(queues[b]) == 1 and not done[b] for b in active]
+    seed_valid = [
+        (len(queues[b]) >= 1 if (eff_ff_splice and B == 1) else len(queues[b]) == 1) and not done[b]
+        for b in active
+    ]
     off_cur = init_off
 
     while True:
@@ -1094,7 +1053,63 @@ def run_decode_mtp(
         L_step = cur_k + 1
 
         q_lens = [len(queues[b]) for b in active]
-        if enable_ff_jump and min(q_lens) >= 2 and min(q_lens) == max(q_lens):
+        # GaaD FF-splicing (`fs-1pnn` Part C): when B=1 has a short forced prefix (`2 <= m_pend <= 4`),
+        # teacher-force `pending[:-1]` through the stateless MTP drafter and verify `[pending + drafts]`
+        # in ONE target forward pass (`keep_from_col = m_pend - 1`) instead of a draft-less FF jump!
+        spliced_b1_handled = False
+        if (
+            eff_ff_splice
+            and B_cur == 1
+            and seed_valid[0]
+            and matchers[active[0]] is not None
+            and 2 <= q_lens[0] <= MAX_GEMMA4_FF_SPLICE_PREFIX
+            and hasattr(model, "forward_verify_mtp_slot")
+            and hasattr(drafter, "draft_k_candidates_from_prefix")
+        ):
+            b0 = active[0]
+            m0 = matchers[b0]
+            assert m0 is not None
+            m_pend = q_lens[0]
+            avail_k = min(cur_k, max(0, 8 - m_pend))
+            if avail_k >= 1 and not (m0.is_stopped() and m0.is_accepting()):
+                k_tot_max = m_pend + avail_k
+                cur_swa_cap = int(cache["layers"][model.swa_layers[0]]["cap"]) if cache.get("layers") else 512
+                full_cap = int(cache["layers"][model.full_layers[0]]["cap"]) if cache.get("layers") else 1024
+                swa_ok = (cur_swa_cap >= model.window_size + k_tot_max - 1) or (full_cap <= cur_swa_cap)
+                if not swa_ok:
+                    priv_max = int(mx.max(off_cur).item()) - int(cache["l_sys"])  # guard: allow-sync (ring wrap check)
+                    swa_ok = (priv_max + k_tot_max - 1) < cur_swa_cap
+                if swa_ok:
+                    pend_toks = list(queues[b0])
+                    top_m_req = max(1, int(constrained_top_m))
+                    mtp_cands = drafter.draft_k_candidates_from_prefix(
+                        mx.array([pend_toks], dtype=mx.int32),
+                        seed_h,
+                        cache,
+                        off_cur,
+                        avail_k,
+                        top_m=top_m_req,
+                        slot_idx=(slot_mx if is_slot_cache else None),
+                    )
+                    mx.eval(mtp_cands)  # guard: allow-eval (GaaD FF-splice draft candidate readback)
+                    t3, t2 = prompt_tables[b0]
+                    walker = _ConstrainedMtpWalker(
+                        m0, vocab_sz, stop_token_ids, t3, t2, ff_splice=True
+                    )
+                    row_dr = walker.build_draft(mtp_cands.tolist()[0][:avail_k], doc_ctx[b0], avail_k)
+                    if row_dr:
+                        queues[b0].clear()
+                        dr_s = [int(t) for t in row_dr[:avail_k]]
+                        L_s = m_pend + len(dr_s)
+                        batch_seq = np.asarray([pend_toks + dr_s], dtype=np.int32)
+                        n_ff_feed = [m_pend]
+                        first_toks = [int(pend_toks[0])]
+                        drafts = [dr_s]
+                        mtp_rounds += 1
+                        ff_spliced += m_pend
+                        spliced_b1_handled = True
+
+        if (not spliced_b1_handled) and enable_ff_jump and min(q_lens) >= 2 and min(q_lens) == max(q_lens):
             max_jmp = int(cache.get("drain_slack", 64)) if is_slot_cache else 64
             k_cand = min(max(2, max_jmp), min(q_lens))
             cur_swa_cap = int(cache["layers"][model.swa_layers[0]]["cap"]) if cache.get("layers") else 512
@@ -1110,17 +1125,24 @@ def run_decode_mtp(
                     for cj in range(k_cand):
                         seq_np[r, cj] = q.popleft()
                 seq_mx = mx.array(seq_np, dtype=mx.int32)
+                lg_j: mx.array | None = None
                 if is_slot_cache and hasattr(model, "forward_ff_jump_slot"):
-                    lg_j, am_j = model.forward_ff_jump_slot(seq_mx, cache, off_cur, slot_mx, return_logits=True)
+                    out_j, am_j = model.forward_ff_jump_slot(
+                        seq_mx, cache, off_cur, slot_mx, return_logits=(not use_lazy_logits)
+                    )
+                    if not use_lazy_logits:
+                        lg_j = out_j
                 elif hasattr(model, "forward_verify_mtp_slot"):
-                    lg_j, am_j_2d = model.forward_verify_mtp_slot(
+                    out_j, am_j_2d = model.forward_verify_mtp_slot(
                         seq_mx,
                         cache,
                         off_cur,
                         slot_idx=(slot_mx if is_slot_cache else None),
-                        return_logits=True,
+                        return_logits=(not use_lazy_logits),
                         keep_from_col=k_cand - 1,
                     )
+                    if not use_lazy_logits:
+                        lg_j = out_j
                     am_j = am_j_2d[:, 0]
                 elif is_slot_cache:
                     lg_j = model.forward_step_slot(
@@ -1142,99 +1164,116 @@ def run_decode_mtp(
                     if len(queues[b]) == 0 and not sample_and_queue(b, None, am_jl[r]):
                         need_m.append(r)
                 if need_m:
-                    lg_sub = np.array(lg_j[mx.array(need_m, dtype=mx.int32), 0, :].astype(mx.float32))  # guard: allow-sync (lazy D2H on evaluated logits)
-                    for k_i, r in enumerate(need_m):
-                        sample_and_queue(active[r], lg_sub[k_i], am_jl[r], x_row_mx=x_j[r, 0])
+                    if lg_j is not None:
+                        lg_sub = np.array(lg_j[mx.array(need_m, dtype=mx.int32), 0, :].astype(mx.float32))  # guard: allow-sync (lazy D2H on evaluated logits)
+                        for k_i, r in enumerate(need_m):
+                            sample_and_queue(active[r], lg_sub[k_i], am_jl[r], x_row_mx=x_j[r, 0])
+                    else:
+                        for r in need_m:
+                            row_lg_j = _compute_lazy_row_logits(x_j[r, 0])
+                            sample_and_queue(active[r], row_lg_j, am_jl[r], x_row_mx=x_j[r, 0])
                 off_cur = off_cur + k_cand
                 seed_h = x_j[:, 0, :]
-                seed_valid = [len(queues[b]) == 1 and not done[b] for b in active]
+                seed_valid = [
+                    (len(queues[b]) >= 1 if (eff_ff_splice and B_cur == 1) else len(queues[b]) == 1) and not done[b]
+                    for b in active
+                ]
                 verify_steps += 1
                 ff_jump_steps += 1
                 ff_jump_tokens += k_cand * B_cur
                 del lg_j, am_j, x_j
                 continue
 
-        batch_seq = np.full((B_cur, L_step), fallback_pad, dtype=np.int32)
-        n_ff_feed = [0] * B_cur
-        first_toks = [fallback_pad] * B_cur
-        drafts: list[list[int]] = [[] for _ in range(B_cur)]
-        need_mtp_rows: list[int] = []
-        mtp_anchors: list[int] = []
+        if not spliced_b1_handled:
+            batch_seq = np.full((B_cur, L_step), fallback_pad, dtype=np.int32)
+            n_ff_feed = [0] * B_cur
+            first_toks = [fallback_pad] * B_cur
+            drafts = [[] for _ in range(B_cur)]
+            need_mtp_rows: list[int] = []
+            mtp_anchors: list[int] = []
 
-        for r, b in enumerate(active):
-            q = queues[b]
-            fed: list[int] = []
-            while q and len(fed) < L_step:
-                fed.append(q.popleft())
-            n_ff_feed[r] = len(fed)
-            if fed:
-                first_toks[r] = int(fed[0])
-            if not q and len(fed) == 1 and seed_valid[r]:
-                need_mtp_rows.append(r)
-                mtp_anchors.append(int(fed[0]))
-            else:
-                pad_t = fed[-1] if fed else fallback_pad
-                while len(fed) < L_step:
-                    fed.append(pad_t)
-                batch_seq[r] = fed
-
-        if need_mtp_rows:
-            mtp_rounds += 1
-            anc_by_row = {r: mtp_anchors[idx] for idx, r in enumerate(need_mtp_rows)}
-            all_anc = [anc_by_row.get(r, first_toks[r]) for r in range(B_cur)]
-            any_constrained_row = any(matchers[active[r]] is not None for r in need_mtp_rows)
-            top_m_req = max(1, int(constrained_top_m)) if any_constrained_row else 1
-            mtp_cands = drafter.draft_k_candidates(
-                mx.array(all_anc, dtype=mx.int32)[:, None],
-                seed_h,
-                cache,
-                off_cur,
-                cur_k,
-                top_m=top_m_req,
-                slot_idx=(slot_mx if is_slot_cache else None),
-            )
-            mx.eval(mtp_cands)  # guard: allow-eval (draft candidate tree merged into grammar verify batch)
-            mtp_cands_list = mtp_cands.tolist()
-            for r in need_mtp_rows:
-                b = active[r]
-                row_cands = mtp_cands_list[r]
-                m_row = matchers[b]
-                if m_row is None:
-                    row_dr = [int(step_cands[0]) for step_cands in row_cands[:cur_k]]
+            for r, b in enumerate(active):
+                q = queues[b]
+                fed: list[int] = []
+                while q and len(fed) < L_step:
+                    fed.append(q.popleft())
+                n_ff_feed[r] = len(fed)
+                if fed:
+                    first_toks[r] = int(fed[0])
+                if not q and len(fed) == 1 and seed_valid[r]:
+                    need_mtp_rows.append(r)
+                    mtp_anchors.append(int(fed[0]))
                 else:
-                    t3, t2 = prompt_tables[b]
-                    walker = _ConstrainedMtpWalker(
-                        m_row,
-                        vocab_sz,
-                        stop_token_ids,
-                        t3,
-                        t2,
-                    )
-                    row_dr = walker.build_draft(row_cands[:cur_k], doc_ctx[b], cur_k)
-                batch_seq[r, 0] = anc_by_row[r]
-                if row_dr:
-                    n_dr = min(len(row_dr), cur_k)
-                    batch_seq[r, 1 : 1 + n_dr] = row_dr[:n_dr]
-                drafts[r] = [int(t) for t in row_dr[:cur_k]]
+                    pad_t = fed[-1] if fed else fallback_pad
+                    while len(fed) < L_step:
+                        fed.append(pad_t)
+                    batch_seq[r] = fed
 
+            if need_mtp_rows:
+                mtp_rounds += 1
+                anc_by_row = {r: mtp_anchors[idx] for idx, r in enumerate(need_mtp_rows)}
+                all_anc = [anc_by_row.get(r, first_toks[r]) for r in range(B_cur)]
+                any_constrained_row = any(matchers[active[r]] is not None for r in need_mtp_rows)
+                top_m_req = max(1, int(constrained_top_m)) if any_constrained_row else 1
+                mtp_cands = drafter.draft_k_candidates(
+                    mx.array(all_anc, dtype=mx.int32)[:, None],
+                    seed_h,
+                    cache,
+                    off_cur,
+                    cur_k,
+                    top_m=top_m_req,
+                    slot_idx=(slot_mx if is_slot_cache else None),
+                )
+                mx.eval(mtp_cands)  # guard: allow-eval (draft candidate tree merged into grammar verify batch)
+                mtp_cands_list = mtp_cands.tolist()
+                for r in need_mtp_rows:
+                    b = active[r]
+                    row_cands = mtp_cands_list[r]
+                    m_row = matchers[b]
+                    if m_row is None:
+                        row_dr = [int(step_cands[0]) for step_cands in row_cands[:cur_k]]
+                    else:
+                        t3, t2 = prompt_tables[b]
+                        walker = _ConstrainedMtpWalker(
+                            m_row,
+                            vocab_sz,
+                            stop_token_ids,
+                            t3,
+                            t2,
+                        )
+                        row_dr = walker.build_draft(row_cands[:cur_k], doc_ctx[b], cur_k)
+                    batch_seq[r, 0] = anc_by_row[r]
+                    if row_dr:
+                        n_dr = min(len(row_dr), cur_k)
+                        batch_seq[r, 1 : 1 + n_dr] = row_dr[:n_dr]
+                    drafts[r] = [int(t) for t in row_dr[:cur_k]]
+
+        L_eff_seq = int(batch_seq.shape[1])
         keep_from_col = 0
-        if enable_ff_jump and L_step >= 2:
+        if spliced_b1_handled:
+            keep_from_col = n_ff_feed[0] - 1
+            ff_jump_steps += 1
+            ff_jump_tokens += n_ff_feed[0]
+        elif enable_ff_jump and L_eff_seq >= 2:
             min_nf = min(n_ff_feed)
             if min_nf >= 2:
-                keep_from_col = min(L_step - 1, min_nf - 1)
+                keep_from_col = min(L_eff_seq - 1, min_nf - 1)
                 ff_jump_steps += 1
                 ff_jump_tokens += (keep_from_col + 1) * B_cur
 
         batch_mx = mx.array(batch_seq, dtype=mx.int32)
+        lg_step: mx.array | None = None
         if hasattr(model, "forward_verify_mtp_slot"):
-            lg_step, am_mx = model.forward_verify_mtp_slot(
+            out_step, am_mx = model.forward_verify_mtp_slot(
                 batch_mx,
                 cache,
                 off_cur,
                 slot_idx=(slot_mx if is_slot_cache else None),
-                return_logits=True,
+                return_logits=(not use_lazy_logits),
                 keep_from_col=keep_from_col,
             )
+            if not use_lazy_logits:
+                lg_step = out_step
         elif is_slot_cache:
             lg_step = model.forward_step_slot(
                 batch_mx, cache, off_cur, slot_mx, apply_softcap=True, keep_from_col=keep_from_col
@@ -1252,8 +1291,18 @@ def run_decode_mtp(
         if any(int(x) < 0 for row in am_list for x in row):
             raise FloatingPointError("NaN logits detected in run_decode_mtp verification step")
         verify_steps += 1
+        eff_keep_col = L_eff_seq - int(x_step.shape[1])
 
         lg_full_np: np.ndarray | None = None
+
+        def _row_step_logits(r_idx: int, pos_idx: int) -> np.ndarray:
+            nonlocal lg_full_np
+            if lg_step is not None:
+                if lg_full_np is None:
+                    lg_full_np = np.array(lg_step.astype(mx.float32))  # guard: allow-sync (lazy D2H on evaluated logits)
+                return lg_full_np[r_idx, pos_idx]
+            return _compute_lazy_row_logits(x_step[r_idx, pos_idx])
+
         acc_lens = [0] * B_cur
         seed_col_idx = [0] * B_cur
         next_seed_valid = [False] * B_cur
@@ -1265,7 +1314,7 @@ def run_decode_mtp(
 
             if queues[b]:
                 acc_lens[r] = nf
-                seed_col_idx[r] = max(0, nf - 1 - keep_from_col)
+                seed_col_idx[r] = max(0, nf - 1 - eff_keep_col)
                 next_seed_valid[r] = False
                 continue
 
@@ -1275,15 +1324,56 @@ def run_decode_mtp(
             j = 0
             while j < len(dr):
                 d_tok = dr[j]
-                pos = (nf - 1 - keep_from_col) + j
+                pos = (nf - 1 - eff_keep_col) + j
+                if eff_ff_splice and m_b is not None:
+                    ff_pre = take_ff_prefix(m_b, stop_token_ids)
+                    if ff_pre and _can_bypass_ff_tok(m_b, int(ff_pre[0])):
+                        ftok = int(ff_pre[0])
+                        m_b.consume_token(ftok)
+                        _append_tok(b, ftok)
+                        ff_bypassed += 1
+                        ff_skipped += 1
+                        if len(gen_toks[b]) >= max_tokens or (m_b.is_stopped() and m_b.is_accepting()):
+                            if ftok == d_tok:
+                                matched += 1
+                                mtp_accepted += 1
+                            done[b] = True
+                            queues[b].clear()
+                            acc_lens[r] = nf + matched
+                            seed_col_idx[r] = pos
+                            stopped = True
+                            break
+                        if ftok == d_tok:
+                            matched += 1
+                            mtp_accepted += 1
+                            j += 1
+                            continue
+                        queues[b].append(ftok)
+                        for raw_tail in take_ff_prefix(m_b, stop_token_ids):
+                            ttok = int(raw_tail)
+                            if not _can_bypass_ff_tok(m_b, ttok):
+                                break
+                            m_b.consume_token(ttok)
+                            _append_tok(b, ttok)
+                            queues[b].append(ttok)
+                            ff_skipped += 1
+                            if len(gen_toks[b]) >= max_tokens or (m_b.is_stopped() and m_b.is_accepting()):
+                                done[b] = True
+                                queues[b].clear()
+                                break
+                        acc_lens[r] = nf + matched
+                        seed_col_idx[r] = pos
+                        next_seed_valid[r] = (
+                            (len(queues[b]) >= 1 if B_cur == 1 else len(queues[b]) == 1) and not done[b]
+                        )
+                        stopped = True
+                        break
                 eff_am = am_list[r][pos]
                 pred_orig = int(new_to_old[eff_am])
                 adj_lg: np.ndarray | None = None
                 pen = _row_repeat_penalties(b, constrained=(m_b is not None))
                 if pen and pred_orig in pen:
-                    if lg_full_np is None:
-                        lg_full_np = np.array(lg_step.astype(mx.float32))  # guard: allow-sync (lazy D2H on evaluated logits)
-                    adj_lg, eff_am = _apply_repeat_penalties_row(lg_full_np[r, pos], pen, model.old_to_new)
+                    adj_lg, eff_am = _apply_repeat_penalties_row(_row_step_logits(r, pos), pen, model.old_to_new)
                     pred_orig = int(new_to_old[eff_am])
                 if m_b is None:
                     if pred_orig == d_tok:
@@ -1308,14 +1398,15 @@ def run_decode_mtp(
 
                 if not m_b.validate_tokens([pred_orig]):
                     if adj_lg is None:
-                        if lg_full_np is None:
-                            lg_full_np = np.array(lg_step.astype(mx.float32))  # guard: allow-sync (lazy D2H on evaluated logits)
-                        sample_and_queue(b, lg_full_np[r, pos], eff_am, x_row_mx=x_step[r, pos], penalized=False)
+                        sample_and_queue(b, _row_step_logits(r, pos), eff_am, x_row_mx=x_step[r, pos], penalized=False)
                     else:
                         sample_and_queue(b, adj_lg, eff_am, x_row_mx=x_step[r, pos], penalized=True)
                     acc_lens[r] = nf + matched
                     seed_col_idx[r] = pos
-                    next_seed_valid[r] = len(queues[b]) == 1 and not done[b]
+                    next_seed_valid[r] = (
+                        (len(queues[b]) >= 1 if (eff_ff_splice and B_cur == 1) else len(queues[b]) == 1)
+                        and not done[b]
+                    )
                     stopped = True
                     break
                 if pred_orig == d_tok:
@@ -1357,14 +1448,19 @@ def run_decode_mtp(
                             done[b] = True
                             queues[b].clear()
                             acc_lens[r] = nf + matched
-                            seed_col_idx[r] = pos + n_ff_in_dr
+                            seed_col_idx[r] = min(pos + 1 + n_ff_in_dr, int(x_step.shape[1]) - 1)
                             stopped = True
                             break
                         if ff_rem:
                             queues[b].extend(ff_rem)
                             acc_lens[r] = nf + matched
-                            seed_col_idx[r] = pos + n_ff_in_dr
-                            next_seed_valid[r] = False
+                            cand_seed_col = pos + 1 + n_ff_in_dr
+                            if eff_ff_splice and B_cur == 1 and cand_seed_col < int(x_step.shape[1]):
+                                seed_col_idx[r] = cand_seed_col
+                                next_seed_valid[r] = True
+                            else:
+                                seed_col_idx[r] = min(cand_seed_col, int(x_step.shape[1]) - 1)
+                                next_seed_valid[r] = False
                             stopped = True
                             break
                         j += 1 + n_ff_in_dr
@@ -1374,21 +1470,44 @@ def run_decode_mtp(
                     sample_and_queue(b, adj_lg, eff_am, penalized=(adj_lg is not None))
                     acc_lens[r] = nf + matched
                     seed_col_idx[r] = pos
-                    next_seed_valid[r] = len(queues[b]) == 1 and not done[b]
+                    next_seed_valid[r] = (
+                        (len(queues[b]) >= 1 if (eff_ff_splice and B_cur == 1) else len(queues[b]) == 1)
+                        and not done[b]
+                    )
                     stopped = True
                     break
 
             if not stopped:
-                pos = (nf - 1 - keep_from_col) + len(dr)
+                pos = (nf - 1 - eff_keep_col) + len(dr)
                 if pos >= 0:
-                    ok = sample_and_queue(b, None, am_list[r][pos])
-                    if not ok:
-                        if lg_full_np is None:
-                            lg_full_np = np.array(lg_step.astype(mx.float32))  # guard: allow-sync (lazy D2H on evaluated logits)
-                        sample_and_queue(b, lg_full_np[r, pos], am_list[r][pos], x_row_mx=x_step[r, pos])
+                    bonus_bypassed = False
+                    if eff_ff_splice and m_b is not None:
+                        ff_bonus = take_ff_prefix(m_b, stop_token_ids)
+                        if ff_bonus and _can_bypass_ff_tok(m_b, int(ff_bonus[0])):
+                            bonus_bypassed = True
+                            ff_bypassed += 1
+                            for raw_bt in ff_bonus:
+                                btok = int(raw_bt)
+                                if not _can_bypass_ff_tok(m_b, btok):
+                                    break
+                                m_b.consume_token(btok)
+                                _append_tok(b, btok)
+                                queues[b].append(btok)
+                                ff_skipped += 1
+                                if len(gen_toks[b]) >= max_tokens or (m_b.is_stopped() and m_b.is_accepting()):
+                                    done[b] = True
+                                    queues[b].clear()
+                                    break
+                    if not bonus_bypassed:
+                        ok = sample_and_queue(b, None, am_list[r][pos])
+                        if not ok:
+                            sample_and_queue(b, _row_step_logits(r, pos), am_list[r][pos], x_row_mx=x_step[r, pos])
                 acc_lens[r] = nf + len(dr)
                 seed_col_idx[r] = max(0, pos)
-                next_seed_valid[r] = len(queues[b]) == 1 and not done[b]
+                next_seed_valid[r] = (
+                    (len(queues[b]) >= 1 if (eff_ff_splice and B_cur == 1) else len(queues[b]) == 1)
+                    and not done[b]
+                )
 
         row_ix = mx.arange(B_cur, dtype=mx.int32)
         col_ix = mx.array(seed_col_idx, dtype=mx.int32)
@@ -1416,6 +1535,8 @@ def run_decode_mtp(
         "mtp_accepted": mtp_accepted,
         "mtp_proposed": mtp_proposed,
         "ff_tokens": ff_skipped + tot_upfront,
+        "ff_bypassed": ff_bypassed,
+        "ff_spliced": ff_spliced,
         "ff_jump_steps": ff_jump_steps,
         "ff_jump_tokens": ff_jump_tokens,
         "mask_fallbacks": mask_fallbacks,
@@ -1627,6 +1748,7 @@ def _run_decode_mtp_unconstrained(
 
 
 __all__ = [
+    "DEFAULT_GEMMA4_MTP_FF_SPLICE",
     "DEFAULT_MTP_DRAFTER_REPO",
     "DEFAULT_MTP_TOP_K",
     "DEFAULT_QAT_MTP_DRAFTER_REPO",

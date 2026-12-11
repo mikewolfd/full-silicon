@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -23,6 +23,31 @@ from fast_shared.grammar import (
 class GrammarHelper(_BaseGrammarHelper):
     """Pruned-vocab `llguidance` helper with a space after JSON colons by default."""
 
+    @classmethod
+    def _resolve_init_params(
+        cls,
+        tokenizer: Any,
+        schema: str | dict[str, Any],
+        new_to_old: np.ndarray | None = None,
+        *,
+        whitespace_flexible: bool | None = None,
+        max_whitespace_run: int | None = None,
+        eos_token_id: int | None = None,
+        separators: tuple[str, str] | None = None,
+        canon_bpe_tier_a: bool = False,
+        _allow_ws_guard_when_fixed: bool = False,
+    ) -> dict[str, Any]:
+        return _BaseGrammarHelper._resolve_init_params(
+            tokenizer,
+            schema,
+            new_to_old,
+            whitespace_flexible=bool(whitespace_flexible),
+            max_whitespace_run=max_whitespace_run,
+            eos_token_id=eos_token_id,
+            separators=separators if separators is not None else ((",", ": ") if whitespace_flexible is None else (",", ":")),
+            canon_bpe_tier_a=canon_bpe_tier_a,
+        )
+
     def __init__(
         self,
         tokenizer: Any,
@@ -39,31 +64,9 @@ class GrammarHelper(_BaseGrammarHelper):
             new_to_old,
             separators=(",", ": ") if whitespace_flexible is None else (",", ":"),
             whitespace_flexible=bool(whitespace_flexible),
+            max_whitespace_run=max_whitespace_run,
             eos_token_id=eos_token_id,
         )
-        self.whitespace_flexible = bool(whitespace_flexible)
-        if not self.whitespace_flexible:
-            self.max_whitespace_run = 0
-        elif max_whitespace_run is None:
-            self.max_whitespace_run = DEFAULT_MAX_WHITESPACE_RUN
-        else:
-            if int(max_whitespace_run) < 0:
-                raise ValueError(f"max_whitespace_run must be >= 0 (0 disables), got {max_whitespace_run}")
-            self.max_whitespace_run = int(max_whitespace_run)
-        self._ws_profile: WhitespaceProfile | None = (
-            get_whitespace_profile(self.ltok) if self.max_whitespace_run > 0 else None
-        )
-
-    def new_matcher(self):
-        inner = self._llguidance.LLMatcher(self.ltok, self.gram)
-        if self._ws_profile is not None and self.max_whitespace_run > 0:
-            m: Any = WhitespaceGuardedMatcher(inner, WhitespaceGuard(self.max_whitespace_run, self._ws_profile))
-            if self.upfront_ff:
-                m.consume_tokens(self.upfront_ff)
-            return m
-        if self.upfront_ff:
-            inner.consume_tokens(self.upfront_ff)
-        return inner
 
 
 __all__ = [

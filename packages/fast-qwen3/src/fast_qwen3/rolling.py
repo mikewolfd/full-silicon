@@ -1699,9 +1699,13 @@ def continue_qwen3_b1_from_rolling(
     suffix_drafter: SessionSuffixTree | None = None,
     preserve_session: bool = False,
     allow_ff_jump: bool = False,
+    ignore_eos: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Continue a sole surviving rolling slot at `B=1` using `SessionSuffixTree` / `Qwen3MtpDrafter` with `exact_gdn_order=True`."""
-    stop_token_ids: frozenset[int] = frozenset(int(t) for t in tokenizer.stop_token_ids)
+    eff_ignore_eos = bool(ignore_eos and state.grammar is None and state.schema_obj is None)
+    stop_token_ids: frozenset[int] = (
+        frozenset() if eff_ignore_eos else frozenset(int(t) for t in tokenizer.stop_token_ids)
+    )
     eff_max_tokens = max(0, int(state.max_tokens))
     cache = state.cache
     gram = state.grammar
@@ -1788,7 +1792,7 @@ def continue_qwen3_b1_from_rolling(
         history_ids.append(tid)
         if use_suffix and eff_suffix is not None:
             eff_suffix.commit_tokens([tid])
-        if len(answer_ids) >= 16 and (len(answer_ids) % 8 == 0):
+        if (not eff_ignore_eos) and len(answer_ids) >= 16 and (len(answer_ids) % 8 == 0):
             if detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_fn) is not None:
                 loop_aborts += 1
                 stopped = True
@@ -2133,7 +2137,7 @@ def continue_qwen3_b1_from_rolling(
                                 answer_ids.append(etok)
                                 history_ids.append(etok)
                                 staged_suffix.append(etok)
-                                if len(answer_ids) >= 16 and (len(answer_ids) % 8 == 0):
+                                if (not eff_ignore_eos) and len(answer_ids) >= 16 and (len(answer_ids) % 8 == 0):
                                     if detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_fn) is not None:
                                         loop_aborts += 1
                                         stopped = True
@@ -2319,6 +2323,9 @@ def continue_qwen3_b1_from_rolling(
         if use_suffix and eff_suffix is not None and not preserve_session:
             eff_suffix.reset_session()
 
+    fin_kw: dict[str, Any] = {}
+    if eff_ignore_eos and _fn_accepts_kwarg(finalize_item_fn, "ignore_eos"):
+        fin_kw["ignore_eos"] = True
     item = finalize_item_fn(
         prompt_tokens=len(state.prompt_ids),
         answer_ids=answer_ids,
@@ -2326,6 +2333,7 @@ def continue_qwen3_b1_from_rolling(
         hit_max_tokens=hit_max_flag,
         schema_obj=state.schema_obj,
         telemetry=None,
+        **fin_kw,
     )
     return item, {
         "llm_steps": llm_steps,
@@ -2366,6 +2374,7 @@ def run_qwen3_decode_rolling(
     mtp_drafter: Any | None = None,
     suffix_drafter: Any | None = None,
     b1_mtp_handoff: bool = True,
+    ignore_eos: bool = False,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Continuous-batching rolling slot decoder with length-sorted admission, FF folding, tail FF drain, and B=1 straggler handoff."""
     n_docs = len(encoded_prompts)
@@ -2397,6 +2406,10 @@ def run_qwen3_decode_rolling(
 
     stop_token_ids: frozenset[int] = frozenset(int(t) for t in tokenizer.stop_token_ids)
     eff_max_tokens = max(0, int(max_tokens))
+    doc_ignore_eos: list[bool] = [
+        bool(ignore_eos and grammars[d] is None and schema_objs[d] is None) for d in range(n_docs)
+    ]
+    fin_accepts_ignore_eos = bool(any(doc_ignore_eos) and _fn_accepts_kwarg(finalize_item_fn, "ignore_eos"))
 
     results: list[Any | None] = [None] * n_docs
     matchers: list[Any | None] = [None] * n_docs
@@ -2513,6 +2526,7 @@ def run_qwen3_decode_rolling(
 
     def _finish_slot(slot_id: int, *, hit_max_flag: bool) -> None:
         d = slot_doc[slot_id]
+        fin_kw: dict[str, Any] = {"ignore_eos": True} if (fin_accepts_ignore_eos and doc_ignore_eos[d]) else {}
         results[d] = finalize_item_fn(
             prompt_tokens=len(encoded_prompts[d]),
             answer_ids=ans_ids[d],
@@ -2520,6 +2534,7 @@ def run_qwen3_decode_rolling(
             hit_max_tokens=hit_max_flag,
             schema_obj=schema_objs[d],
             telemetry=tels[d],
+            **fin_kw,
         )
         slot_doc[slot_id] = -1
         slot_queue[slot_id].clear()
@@ -2529,14 +2544,15 @@ def run_qwen3_decode_rolling(
         nonlocal ff_tokens_count, loop_aborts
         d = slot_doc[slot_id]
         m = matchers[d]
+        ig_d = doc_ignore_eos[d]
         if tel is not None and tels[d] is not None:
             tels[d].append(tel)  # type: ignore[union-attr]
-        if tid in stop_token_ids:
+        if (not ig_d) and tid in stop_token_ids:
             _finish_slot(slot_id, hit_max_flag=False)
             return
 
         ans_ids[d].append(tid)
-        if len(ans_ids[d]) >= 16 and (len(ans_ids[d]) % 8 == 0):
+        if (not ig_d) and len(ans_ids[d]) >= 16 and (len(ans_ids[d]) % 8 == 0):
             if detect_catastrophic_token_loop(ans_ids[d], decode_fn=_decode_fn) is not None:
                 loop_aborts += 1
                 _finish_slot(slot_id, hit_max_flag=False)
@@ -2825,6 +2841,7 @@ def run_qwen3_decode_rolling(
                         select_tokens_fn,
                         mtp_drafter=mtp_drafter,
                         suffix_drafter=suffix_drafter,
+                        ignore_eos=doc_ignore_eos[d_sole],
                     )
 
                 if isinstance(ho_res, tuple) and len(ho_res) == 2 and isinstance(ho_res[1], dict):

@@ -21,7 +21,13 @@ import mlx.nn as nn
 import numpy as np
 
 from fast_shared.chunked_head import project_candidate_head_rows
-from fast_shared.cold_head import ColdLMHead, _TILE_ROWS as _COLD_LM_HEAD_TILE_ROWS
+from fast_shared.cold_head import (
+    UMA_CANDIDATE_MAX_K,
+    ColdLMHead,
+    UmaCandidateHeadView,
+    _TILE_ROWS as _COLD_LM_HEAD_TILE_ROWS,
+    score_candidate_rows_1d,
+)
 from fast_shared.exact_linear_kernels import multi_row_gemv_exact_bf16, multi_row_qmv_exact_bf16
 from fast_shared.hw_check import should_force_fused_d256_sdpa
 from fast_shared.kv_quant import (
@@ -3890,6 +3896,110 @@ class FastQwen3Model(nn.Module):
             return self.embed_tokens.as_linear(h)
         return mx.matmul(h, self.embed_tokens.weight.T)
 
+    def _get_uma_head_view(self, proj: Any) -> UmaCandidateHeadView | None:
+        cache = getattr(self, "_uma_head_views", None)
+        if cache is None:
+            cache = {}
+            self._uma_head_views = cache
+        pid = id(proj)
+        view = cache.get(pid)
+        if view is not None and view.mod is proj:
+            return view if view.supported else None
+        view = UmaCandidateHeadView(proj)
+        cache[pid] = view
+        return view if view.supported else None
+
+    def _score_candidate_logits_uma_np(
+        self,
+        h: mx.array,
+        token_ids: Any,
+        *,
+        precision: Literal["native", "fp32"] = "native",
+        full_vocab: bool = False,
+    ) -> tuple[np.ndarray, Any] | None:
+        """Zero-copy UMA `O(K)` candidate scorer returning `(float32[K], out_dtype)` without MLX wrap."""
+        is_single_row = h.ndim == 1 or (h.ndim >= 2 and math.prod(int(d) for d in h.shape[:-1]) == 1)
+        if not is_single_row:
+            return None
+        k_raw = int(token_ids.size) if isinstance(token_ids, mx.array) else int(np.asarray(token_ids).size)
+        if not (0 < k_raw <= UMA_CANDIDATE_MAX_K):
+            return None
+
+        proj: Any
+        if full_vocab and self._cold_lm_head is not None:
+            proj = self._cold_lm_head
+        elif full_vocab and self.vocab_remap is not None and self.cfg.tie_word_embeddings:
+            proj = self.embed_tokens
+        elif self.lm_head is not None:
+            proj = self.lm_head
+        else:
+            proj = self.embed_tokens
+
+        softcap = getattr(self.cfg, "final_logit_softcapping", None)
+        use_sc = softcap is not None and float(softcap) > 0.0
+        tids_np = np.asarray(token_ids, dtype=np.int64).reshape(-1)
+        if isinstance(proj, ColdLMHead):
+            in_bounds = (tids_np >= 0) & (tids_np < int(proj.size))
+            if not bool(np.any(in_bounds)):
+                out_dt = mx.float32 if (precision == "fp32" or use_sc) else h.dtype  # guard: allow-fp32
+                return np.full(tids_np.size, -np.inf, dtype=np.float32), out_dt
+            ids_in = tids_np if bool(np.all(in_bounds)) else tids_np[in_bounds]
+            uniq_ids, inv = np.unique(ids_in, return_inverse=True)
+            sub_rows = proj.rows(uniq_ids)
+            uma_view = UmaCandidateHeadView(sub_rows)
+            if not uma_view.supported:
+                return None
+            proj_bf16 = bool(
+                uma_view.s_is_bf16 if uma_view.is_quant else (uma_view.w_dtype == mx.bfloat16)
+            )
+            sub_scored = score_candidate_rows_1d(
+                sub_rows,
+                h,
+                np.arange(uniq_ids.size, dtype=np.int64),
+                uma_view=uma_view,
+                softcap=softcap,
+                round_to_bf16=(precision == "native" and proj_bf16 and h.dtype == mx.bfloat16),
+                max_uma_k=UMA_CANDIDATE_MAX_K,
+            )
+            if sub_scored is None:
+                return None
+            lg_in = sub_scored[inv] if uniq_ids.size != ids_in.size else sub_scored
+            if bool(np.all(in_bounds)):
+                scored_np = lg_in
+            else:
+                scored_np = np.full(tids_np.size, -np.inf, dtype=np.float32)
+                scored_np[in_bounds] = lg_in
+        else:
+            uma_view = self._get_uma_head_view(proj)
+            if uma_view is None or not uma_view.supported:
+                return None
+            proj_bf16 = bool(
+                uma_view.s_is_bf16 if uma_view.is_quant else (uma_view.w_dtype == mx.bfloat16)
+            )
+            scored_np = score_candidate_rows_1d(
+                proj,
+                h,
+                tids_np,
+                uma_view=uma_view,
+                softcap=softcap,
+                round_to_bf16=(precision == "native" and proj_bf16 and h.dtype == mx.bfloat16),
+                max_uma_k=UMA_CANDIDATE_MAX_K,
+            )
+            if scored_np is None:
+                return None
+
+        if precision == "fp32" or use_sc:
+            out_dt = mx.float32  # guard: allow-fp32
+        elif proj_bf16 and h.dtype == mx.bfloat16:
+            out_dt = mx.bfloat16
+        elif (not uma_view.is_quant and uma_view.w_dtype == mx.float32) or (
+            uma_view.is_quant and not uma_view.s_is_bf16 and not uma_view.s_is_f16
+        ):
+            out_dt = mx.float32  # guard: allow-fp32
+        else:
+            out_dt = h.dtype
+        return scored_np, out_dt
+
     def project_candidate_logits(
         self,
         h: mx.array,
@@ -3904,8 +4014,18 @@ class FastQwen3Model(nn.Module):
           exact native-dtype matmul / `quantized_matmul` (matching `project_logits(h) -> mx.take(ids)`
           bit-for-bit at `0.0 ULP` while avoiding the full `248,320`-row GEMM).
         - `precision="fp32"` dequantizes/upcasts only the `K` target rows to FP32 to avoid BF16 ULP binning.
+        - Single-row small-`K` (`K <= UMA_CANDIDATE_MAX_K`) dispatches zero-copy via `UmaCandidateHeadView`
+          + `score_candidate_rows_1d`, avoiding Metal command-buffer round-trips (`fs-6n66`).
         - Unrecognized custom/wrapped heads safely fall back to `project_logits` + `mx.take`.
         """
+        uma_res = self._score_candidate_logits_uma_np(
+            h, token_ids, precision=precision, full_vocab=full_vocab
+        )
+        if uma_res is not None:
+            scored_np, out_dt = uma_res
+            out_shape = (*tuple(int(d) for d in h.shape[:-1]), int(scored_np.size))
+            return mx.array(scored_np, dtype=out_dt).reshape(out_shape)
+
         proj: Any
         if full_vocab and self._cold_lm_head is not None:
             proj = self._cold_lm_head
@@ -3917,6 +4037,7 @@ class FastQwen3Model(nn.Module):
             proj = self.embed_tokens
 
         softcap = getattr(self.cfg, "final_logit_softcapping", None)
+
         sliced = project_candidate_head_rows(
             proj,
             h,

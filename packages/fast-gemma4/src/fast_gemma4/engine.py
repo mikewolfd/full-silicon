@@ -2058,6 +2058,7 @@ class FastGemma4Engine:
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
         max_soft_tokens: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         eff_thinking = bool(enable_thinking)
         if not eff_thinking and json_schema is None:
@@ -2117,16 +2118,22 @@ class FastGemma4Engine:
                     speculative=speculative,
                     has_grammar=(grammar is not None),
                 )
+                eff_ignore_eos = bool(ignore_eos and grammar is None)
+                eff_stop_ids = frozenset() if eff_ignore_eos else self.tokenizer.stop_token_ids
                 decode_fn = self._loop_decode_fn() if grammar is None else None
                 # Never abort schema-constrained JSON mid-object; valid long lists repeat keys legitimately.
-                guarded_model = self.model if grammar is not None else _MultimodalLoopGuardModel(self.model, decode_fn=decode_fn)
+                guarded_model = (
+                    self.model
+                    if (grammar is not None or eff_ignore_eos)
+                    else _MultimodalLoopGuardModel(self.model, decode_fn=decode_fn)
+                )
                 t_dec_guard0 = time.perf_counter()
                 try:
                     if mtp_drafter is not None and cache.get("_last_x_in") is not None:
                         dec_res = run_decode_mtp(
                             guarded_model,
                             mtp_drafter,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             grammar,
                             lg0,
                             ob0,
@@ -2143,7 +2150,7 @@ class FastGemma4Engine:
                     else:
                         dec_res = run_decode_batch(
                             guarded_model,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             grammar,
                             lg0,
                             ob0,
@@ -2253,6 +2260,7 @@ class FastGemma4Engine:
         kv_i8: bool | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
         """Execute batched continuous multimodal rolling (`n >= 2`) or `B=1` MTP (`n == 1` / `batch_size == 1`)."""
         if len(images_list) != len(prompts):
@@ -2317,6 +2325,7 @@ class FastGemma4Engine:
                         max_whitespace_run=max_whitespace_run,
                         canon_bpe_tier_a=canon_bpe_tier_a,
                         max_soft_tokens=max_soft_tokens,
+                        ignore_eos=ignore_eos,
                     )
                     st = self.last_multimodal_stats
                     tot_vis += float(st.get("vision_sec", 0.0))
@@ -2339,6 +2348,7 @@ class FastGemma4Engine:
                         whitespace_flexible=whitespace_flexible,
                         max_whitespace_run=max_whitespace_run,
                         canon_bpe_tier_a=canon_bpe_tier_a,
+                        ignore_eos=ignore_eos,
                     )
                 items.append(it)
                 tot_prompt += int(it.prompt_tokens)
@@ -2683,10 +2693,11 @@ class FastGemma4Engine:
                 roll_extra_kw["b1_mtp_handoff"] = False
 
             self.model.prefill_slots_lazy_lg = _mm_prefill_slots  # type: ignore[method-assign]
+            mm_stop_ids = frozenset() if (ignore_eos and not has_mm_schema) else self.tokenizer.stop_token_ids
             try:
                 roll_res = run_decode_rolling(
                     self.model,
-                    self.tokenizer.stop_token_ids,
+                    mm_stop_ids,
                     grammar,
                     pkv,
                     tagged_sufs,
@@ -2831,6 +2842,7 @@ class FastGemma4Engine:
         session_id: str | None = None,
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         if images:
             return self._generate_multimodal(
@@ -2851,6 +2863,7 @@ class FastGemma4Engine:
                 max_whitespace_run=max_whitespace_run,
                 canon_bpe_tier_a=canon_bpe_tier_a,
                 max_soft_tokens=max_soft_tokens,
+                ignore_eos=ignore_eos,
             )
         res = self.generate_batch(
             [prompt],
@@ -2882,6 +2895,7 @@ class FastGemma4Engine:
             session_id=session_id,
             speculative_mode=speculative_mode,
             cascade_hysteresis_k0=cascade_hysteresis_k0,
+            ignore_eos=ignore_eos,
         )
         return res.items[0]
 
@@ -3378,6 +3392,7 @@ class FastGemma4Engine:
         session_id: str | None = None,
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
         if not prompts:
             return GenerationBatchResult(items=[], stats={"docs_per_sec": 0.0, "decode_tok_s": 0.0})
@@ -3424,6 +3439,7 @@ class FastGemma4Engine:
                 session_id=session_id,
                 speculative_mode=speculative_mode,
                 cascade_hysteresis_k0=cascade_hysteresis_k0,
+                ignore_eos=ignore_eos,
             )
         finally:
             self._exit_batch_adapters(pb_gate, pr_rt)
@@ -3466,6 +3482,7 @@ class FastGemma4Engine:
         session_id: str | None = None,
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
 
         if images_list is not None:
@@ -3499,6 +3516,7 @@ class FastGemma4Engine:
                     kv_i8=kv_i8 if isinstance(kv_i8, bool) else None,
                     collect_telemetry=collect_telemetry,
                     collect_valid_lse=collect_valid_lse,
+                    ignore_eos=ignore_eos,
                 )
 
         if per_doc_grammars is not None and len(per_doc_grammars) != len(prompts):
@@ -3562,6 +3580,7 @@ class FastGemma4Engine:
             and eff_two_pass_budget is not None
             and json_schema is None
             and per_doc_grammars is None
+            and not ignore_eos
             and not collect_telemetry
             and not collect_valid_lse
         ):
@@ -3633,6 +3652,8 @@ class FastGemma4Engine:
             has_schema = (grammar is not None) or (
                 resolved_grammars is not None and any(g is not None for g in resolved_grammars)
             )
+            eff_ignore_eos = bool(ignore_eos and not has_schema)
+            eff_stop_ids = frozenset() if eff_ignore_eos else self.tokenizer.stop_token_ids
             _, req_ane_batch = _parse_use_ane_ring(use_ane_ring)
             eff_kv_i8 = self.resolve_call_kv_i8(
                 has_schema=has_schema,
@@ -3753,7 +3774,7 @@ class FastGemma4Engine:
                     return run_decode_mtp(
                         self.model,
                         mtp_drafter,
-                        self.tokenizer.stop_token_ids,
+                        eff_stop_ids,
                         grammar,
                         lg0,
                         ob0,
@@ -3777,7 +3798,7 @@ class FastGemma4Engine:
                     w_prompts = [full_prompts[idx] for idx in w_indices]
                     return run_decode_prompt_lookup(
                         self.model,
-                        self.tokenizer.stop_token_ids,
+                        eff_stop_ids,
                         grammar,
                         lg0,
                         ob0,
@@ -3790,7 +3811,7 @@ class FastGemma4Engine:
                     )
                 dec_res = run_decode_batch(
                     self.model,
-                    self.tokenizer.stop_token_ids,
+                    eff_stop_ids,
                     grammar,
                     lg0,
                     ob0,
@@ -3977,7 +3998,7 @@ class FastGemma4Engine:
                         doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
                         dec_res = run_decode_suffix_mtp_cascade_b1(
                             self.model,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             doc_g,
                             x0,
                             am0,
@@ -4034,7 +4055,7 @@ class FastGemma4Engine:
                         dec_res = run_decode_mtp(
                             self.model,
                             mtp_drafter_w,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             grammar,
                             x_or_lg0,
                             ob0,
@@ -4093,7 +4114,7 @@ class FastGemma4Engine:
                         doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
                         dec_res = run_decode_session_suffix_b1(
                             self.model,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             doc_g,
                             x0,
                             ob0,
@@ -4281,7 +4302,7 @@ class FastGemma4Engine:
                     roll_extra_kw["b1_mtp_handoff"] = False
                 roll_res = run_decode_rolling(
                     self.model,
-                    self.tokenizer.stop_token_ids,
+                    eff_stop_ids,
                     grammar,
                     pkv,
                     suf_all,

@@ -32,9 +32,11 @@ from fast_shared.bench import restore_wired_limit
 from fast_shared.grammar import (
     compute_loop_breaker_penalties,
     detect_catastrophic_token_loop,
+    gather_topk_stats_mlx,
     normalize_json_schema,
     safe_argmax_1d,
     sample_unconstrained,
+    try_sample_topk_row,
     validate_json_against_schema,
 )
 from fast_shared.prefix_tree import (
@@ -1190,25 +1192,22 @@ class FastGptOssEngine:
         keep_hf = hf_2d if (has_grammar and hf_2d is not None and getattr(self.model, "_cold_lm_head", None) is not None) else None
 
         if self._should_use_gpu_top128(lg_2d, temperature=temperature, top_p=top_p):
-            k_cand = 128
-            lg_f32 = lg_2d.astype(mx.float32)
-            inv_temp = float(1.0 / float(temperature))
-            scaled = lg_f32 * inv_temp
-            lse_mx = mx.logsumexp(scaled, axis=-1)
-            top_idx_mx = mx.argpartition(-scaled, kth=k_cand - 1, axis=-1)[:, :k_cand]
-            top_scaled_mx = mx.take_along_axis(scaled, top_idx_mx, axis=-1)
-            if keep_hf is not None:
-                mx.eval(top_idx_mx, top_scaled_mx, lse_mx, keep_hf)
-            else:
-                mx.eval(top_idx_mx, top_scaled_mx, lse_mx)
-            return {
-                "mode": "top128",
-                "lg_2d": lg_2d,
-                "hf_2d": keep_hf,
-                "top_idx_np": np.asarray(top_idx_mx, dtype=np.int32),
-                "top_scaled_np": np.asarray(top_scaled_mx, dtype=np.float32),
-                "lse_np": np.asarray(lse_mx, dtype=np.float32),
-            }
+            gathered = gather_topk_stats_mlx(
+                lg_2d,
+                temperature=float(temperature),
+                top_k=128,
+                sync_arrays=(keep_hf,) if keep_hf is not None else (),
+            )
+            if gathered is not None:
+                ti_arr, tv_arr, lse_arr = gathered
+                return {
+                    "mode": "top128",
+                    "lg_2d": lg_2d,
+                    "hf_2d": keep_hf,
+                    "top_idx_np": np.asarray(ti_arr, dtype=np.int32),
+                    "top_vals_np": np.asarray(tv_arr, dtype=np.float32),
+                    "lse_np": np.asarray(lse_arr, dtype=np.float32),
+                }
 
         if hasattr(lg_2d, "ndim") and hasattr(lg_2d, "dtype"):
             from fast_shared.argmax import gpu_argmax_nan
@@ -1380,101 +1379,42 @@ class FastGptOssEngine:
             )
 
         raw_idx = eval_pack["top_idx_np"][row_idx]
-        raw_sc = eval_pack["top_scaled_np"][row_idx].astype(np.float64)
+        raw_vals = eval_pack["top_vals_np"][row_idx]
         lse_val = float(eval_pack["lse_np"][row_idx])
-        ord128 = np.lexsort((raw_idx, -raw_sc))
-        s_sorted = raw_sc[ord128]
-        idx_sorted = raw_idx[ord128]
-        top1_new = int(idx_sorted[0])
-        m_max = float(s_sorted[0])
-        s_kth = float(s_sorted[-1])
-
-        cand_old_all = n2o[idx_sorted]
+        ord128 = np.lexsort((raw_idx, -raw_vals.astype(np.float64)))
+        top1_new = int(raw_idx[ord128[0]])
+        cand_old_all = n2o[raw_idx]
         has_top128_penalty = bool(penalties) and any(int(t) in penalties for t in cand_old_all)
 
-        if not has_top128_penalty and np.isfinite(m_max) and np.isfinite(lse_val):
-            w_128 = np.exp(s_sorted - m_max)
-            sum_top128 = float(w_128.sum())
-            z_all = float(np.exp(lse_val - m_max))
-            z_rem = max(0.0, z_all - sum_top128)
-            n_tail = max(0, int(lg_2d.shape[-1]) - len(idx_sorted))
-            tail_cap_kth = float(n_tail) * float(np.exp(s_kth - m_max))
-            z_tail_hi = min(z_rem + 1e-6 * max(z_all, 1.0), tail_cap_kth)
-
-            if grammar is not None:
-                cand_old = cand_old_all
-                mask_owner = grammar if hasattr(grammar, "_mask_ptr") else getattr(grammar, "_gh_std", None)
-                if mask_owner is not None and hasattr(matcher, "unsafe_compute_mask_ptr"):
-                    lock_ctx = getattr(mask_owner, "_mask_lock", None)
-                    if lock_ctx is not None:
-                        with lock_ctx:
-                            matcher.unsafe_compute_mask_ptr(mask_owner._mask_ptr, mask_owner._mask_nbytes)
-                            cand_ok = ((mask_owner._mask_buf[cand_old >> 5] >> (cand_old & 31)) & 1) != 0
-                    else:
-                        matcher.unsafe_compute_mask_ptr(mask_owner._mask_ptr, mask_owner._mask_nbytes)
-                        cand_ok = ((mask_owner._mask_buf[cand_old >> 5] >> (cand_old & 31)) & 1) != 0
-                elif hasattr(matcher, "validate_tokens"):
-                    cand_ok = np.array(
-                        [bool(matcher.validate_tokens([int(t)])) for t in cand_old],
-                        dtype=bool,
+        if not has_top128_penalty:
+            topk_res = try_sample_topk_row(
+                raw_idx,
+                raw_vals,
+                lse_val,
+                n2o,
+                temperature=temperature,
+                top_p=top_p,
+                rng=rng,
+                grammar=grammar,
+                matcher=matcher,
+                vocab_size=int(lg_2d.shape[-1]),
+                return_was_masked=True,
+            )
+            if topk_res is not None:
+                picked_old, was_masked = topk_res
+                if stats_counters is not None:
+                    stats_counters["top128_fast_hits"] = (
+                        stats_counters.get("top128_fast_hits", 0) + 1
                     )
-                else:
-                    cand_ok = None
+                return int(picked_old), bool(was_masked)
 
-                if cand_ok is not None:
-                    step_was_masked[0] = not bool(cand_ok[0])
-                if cand_ok is not None and bool(np.any(cand_ok)):
-                    was_masked = not bool(cand_ok[0])
-                    valid_new = idx_sorted[cand_ok]
-                    valid_s = s_sorted[cand_ok]
-                    valid_w = w_128[cand_ok]
-                    m_v = len(valid_new)
-                    cum_w = np.cumsum(valid_w)
-                    z_top_valid = float(cum_w[-1])
-                    if z_top_valid > 0.0:
-                        z_lo = z_top_valid
-                        z_hi = z_top_valid + z_tail_hi
-                        cut_lo = max(1, int(np.searchsorted(cum_w / z_lo, top_p, side="right")) + 1)
-                        cut_hi = max(1, int(np.searchsorted(cum_w / z_hi, top_p, side="right")) + 1)
-                        if cut_lo == cut_hi and cut_hi <= m_v and float(valid_s[cut_lo - 1]) > s_kth:
-                            keep_new = valid_new[:cut_lo]
-                            sub_p = valid_w[:cut_lo]
-                            sub_p = sub_p / float(sub_p.sum())
-                            picked_new = int(rng.choice(keep_new, p=sub_p))
-                            if stats_counters is not None:
-                                stats_counters["top128_fast_hits"] = (
-                                    stats_counters.get("top128_fast_hits", 0) + 1
-                                )
-                            return int(n2o[picked_new]), was_masked
-
-                return grammar.pick_valid_token(
-                    matcher,
-                    _lazy_full_row,
-                    top1_new,
-                    temperature=temperature,
-                    top_p=top_p,
-                    rng=rng,
-                    fallback_to_full_vocab=True,
-                    full_logits_1d=full_logits_cb,
-                    full_candidate_logits_fn=full_cand_cb,
-                )
-
-            cum_w = np.cumsum(w_128)
-            z_lo = sum_top128
-            z_hi = sum_top128 + z_tail_hi
-            if z_lo > 0.0:
-                cut_lo = max(1, int(np.searchsorted(cum_w / z_lo, top_p, side="right")) + 1)
-                cut_hi = max(1, int(np.searchsorted(cum_w / z_hi, top_p, side="right")) + 1)
-                if cut_lo == cut_hi and cut_hi <= len(idx_sorted) and float(s_sorted[cut_lo - 1]) > s_kth:
-                    keep_new = idx_sorted[:cut_lo]
-                    sub_p = w_128[:cut_lo]
-                    sub_p = sub_p / float(sub_p.sum())
-                    picked_new = int(rng.choice(keep_new, p=sub_p))
-                    if stats_counters is not None:
-                        stats_counters["top128_fast_hits"] = (
-                            stats_counters.get("top128_fast_hits", 0) + 1
-                        )
-                    return int(self.model.new_to_old[picked_new]), False
+        if grammar is not None and matcher is not None and not has_top128_penalty:
+            top1_old = int(n2o[top1_new]) if 0 <= top1_new < len(n2o) else -1
+            step_was_masked[0] = (
+                True
+                if top1_old < 0 or not hasattr(matcher, "validate_tokens")
+                else not bool(matcher.validate_tokens([top1_old]))
+            )
 
         if has_top128_penalty:
             step_was_masked[0] = grammar is not None
@@ -1634,6 +1574,7 @@ class FastGptOssEngine:
         started_in_final: bool,
         analysis_budget: int,
         auto_answer_reserve_applied: bool = False,
+        ignore_eos: bool = False,
     ) -> dict[str, Any]:
         import mlx.core as mx
 
@@ -1893,6 +1834,7 @@ class FastGptOssEngine:
         in_final = bool(started_in_final)
         cur_max_tokens = int(max_tokens)
         reserve_triggered = False
+        eff_ignore_eos = bool(ignore_eos and eff_grammar is None)
         while len(out_ids) < cur_max_tokens:
             tok_orig, _ = self._sample_row_from_eval(
                 eval_pack,
@@ -1909,10 +1851,10 @@ class FastGptOssEngine:
             eval_pack = None  # type: ignore[assignment]
             out_ids.append(tok_orig)
             in_final, should_stop = self._advance_channel_and_check_stop(tok_orig, out_ids, in_final)
-            if should_stop:
+            if (not eff_ignore_eos) and should_stop:
                 finished = True
                 break
-            if self._is_catastrophic_loop(out_ids):
+            if (not eff_ignore_eos) and self._is_catastrophic_loop(out_ids):
                 loop_aborted = True
                 break
             if len(out_ids) >= cur_max_tokens:
@@ -2050,6 +1992,7 @@ class FastGptOssEngine:
         analysis_budget: int = 0,
         chunk_docs: int = 8,
         auto_answer_reserve_applied: bool = False,
+        ignore_eos: bool = False,
     ) -> dict[str, Any]:
         import mlx.core as mx
 
@@ -2081,6 +2024,7 @@ class FastGptOssEngine:
         matchers = [self._new_doc_matcher(doc_grammars[i], i) for i in range(b_sz)]
         samp_stats: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
         any_wave_grammar = any(g is not None for g in doc_grammars)
+        doc_ignore_eos = [bool(ignore_eos and doc_grammars[i] is None) for i in range(b_sz)]
         two_phase_budgeted = bool(analysis_budget > 0 and not started_in_final and not auto_answer_reserve_applied)
         slot_max_tokens = [int(max_tokens)] * b_sz
         slot_two_phase_final = [two_phase_budgeted] * b_sz
@@ -2366,10 +2310,10 @@ class FastGptOssEngine:
                         tok, out_ids[orig_i], in_final_slots[orig_i]
                     )
                     in_final_slots[orig_i] = in_fin
-                    if should_stop:
+                    if (not doc_ignore_eos[orig_i]) and should_stop:
                         finished_flags[orig_i] = True
                         continue
-                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                    if (not doc_ignore_eos[orig_i]) and self._is_catastrophic_loop(out_ids[orig_i]):
                         slot_loop_aborted[orig_i] = True
                         continue
                     if len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
@@ -2452,12 +2396,13 @@ class FastGptOssEngine:
                         tok, out_ids[orig_i], in_final_slots[orig_i]
                     )
                     in_final_slots[orig_i] = in_fin
-                    if should_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
-                        finished_flags[orig_i] = should_stop
-                        slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
+                    eff_stop = (not doc_ignore_eos[orig_i]) and should_stop
+                    if eff_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
+                        finished_flags[orig_i] = eff_stop
+                        slot_hit_length[orig_i] = (not eff_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
                         keep_orig = []
                         break
-                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                    if (not doc_ignore_eos[orig_i]) and self._is_catastrophic_loop(out_ids[orig_i]):
                         slot_loop_aborted[orig_i] = True
                         keep_orig = []
                         break
@@ -2570,12 +2515,13 @@ class FastGptOssEngine:
                         tok, out_ids[orig_i], in_final_slots[orig_i]
                     )
                     in_final_slots[orig_i] = in_fin
-                    if should_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
-                        finished_flags[orig_i] = should_stop
-                        slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
+                    eff_stop = (not doc_ignore_eos[orig_i]) and should_stop
+                    if eff_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
+                        finished_flags[orig_i] = eff_stop
+                        slot_hit_length[orig_i] = (not eff_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
                         keep_orig = []
                         break
-                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                    if (not doc_ignore_eos[orig_i]) and self._is_catastrophic_loop(out_ids[orig_i]):
                         slot_loop_aborted[orig_i] = True
                         keep_orig = []
                         break
@@ -2691,6 +2637,7 @@ class FastGptOssEngine:
         compact: bool | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         res = self.generate_batch(
             [prompt],
@@ -2711,6 +2658,7 @@ class FastGptOssEngine:
             compact=compact,
             collect_telemetry=collect_telemetry,
             collect_valid_lse=collect_valid_lse,
+            ignore_eos=ignore_eos,
         )
         return res.items[0]
 
@@ -2738,6 +2686,7 @@ class FastGptOssEngine:
         chunk_docs: int = 8,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
         del speculative, collect_telemetry, collect_valid_lse  # Accepted for cross-engine API parity.
         n_docs = len(prompts)
@@ -2760,7 +2709,7 @@ class FastGptOssEngine:
         has_any_schema = (json_schema is not None) or (
             per_doc_grammars is not None and any(g is not None for g in per_doc_grammars)
         )
-        eff_auto_reserve = bool(auto_answer_reserve and use_chat_template)
+        eff_auto_reserve = bool(auto_answer_reserve and use_chat_template and not (ignore_eos and not has_any_schema))
         eff_effort, ana_budget = resolve_reasoning_params(
             has_schema=has_any_schema,
             reasoning_effort=reasoning_effort,
@@ -2861,6 +2810,7 @@ class FastGptOssEngine:
                         started_in_final=started_in_final,
                         analysis_budget=ana_budget,
                         auto_answer_reserve_applied=auto_answer_reserve_applied,
+                        ignore_eos=bool(ignore_eos),
                     )
                     all_out_ids[idx] = res_1["out_ids"]
                     all_ana_ids[idx] = res_1["ana_ids"]
@@ -2910,6 +2860,7 @@ class FastGptOssEngine:
                             started_in_final=started_in_final,
                             analysis_budget=ana_budget,
                             auto_answer_reserve_applied=auto_answer_reserve_applied,
+                            ignore_eos=bool(ignore_eos),
                         )
                         all_out_ids[orig_0] = res_1["out_ids"]
                         all_ana_ids[orig_0] = res_1["ana_ids"]
@@ -2948,6 +2899,7 @@ class FastGptOssEngine:
                             analysis_budget=ana_budget,
                             chunk_docs=chunk_docs,
                             auto_answer_reserve_applied=auto_answer_reserve_applied,
+                            ignore_eos=bool(ignore_eos),
                         )
                         w_ana = w_res.get("ana_ids")
                         w_tp_fin = bool(w_res.get("two_phase_final", False))
