@@ -95,6 +95,7 @@ from ._vpack_common import (  # noqa: F401
     _MISSING_VIDX,
     _cached_fwht_signs,
     _cpu_only_env,
+    _FWHT_BUILD_ROWS,
     _fwht128_np,
     _h128_blocks_np,
     _h128_matrix_np,
@@ -2447,7 +2448,7 @@ class CompressedVPackIndex:
         mx = _resolve_use_metal(use_metal)
 
         # Center + 2-pass FWHT in bounded chunks
-        chunk = 16384
+        chunk = _FWHT_BUILD_ROWS
         d_c_rot = np.empty((n_vecs, dim), dtype=np.float32)
         norms_f16: np.ndarray | None = (
             np.empty((n_vecs,), dtype=np.float16) if eff_codec == "gw1b_fwht" else None

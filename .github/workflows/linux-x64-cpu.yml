@@ -249,6 +249,7 @@ jobs:
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_vpack_grouped9.py::test_bounded_grouped_rows_and_rejections \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py
 
       - name: Run pure-CPU pytest suite (clang++ + multi-ISA mode)
@@ -264,6 +265,7 @@ jobs:
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_vpack_grouped9.py::test_bounded_grouped_rows_and_rejections \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py
 
       - name: Native AVX-512 tier matrix + QEMU auto-downgrade verification

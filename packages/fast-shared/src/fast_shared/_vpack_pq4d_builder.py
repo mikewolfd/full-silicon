@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from ._vpack_grouped9 import PACKED_TYPES
-from ._vpack_common import _cached_fwht_signs, _resolve_use_metal, fwht128x2, fwht128x2_mlx, l2_normalize_f32
+from ._vpack_common import _FWHT_BLAS_BLOCKS, _FWHT_BUILD_ROWS, _cached_fwht_signs, _resolve_use_metal, fwht128x2, fwht128x2_mlx, l2_normalize_f32
 from ._vpack_pq4d import _train_pq4d_centroids, encode_pq4d_c16_with_codebook
 
 # The ordinary in-memory builder is cheaper on small inputs. Above 64 MiB of FP32
@@ -62,14 +62,40 @@ def build_rows(raw, *, seed, iters, use_metal, precision, include_fp16):
         r1, r2 = _cached_fwht_signs(dim, int(seed))
         device_rotation = mx is not None and n >= 512
         if device_rotation:
-            center, first, second = (mx.array(a) for a in (mu, r1, r2))
+            center, first_signs, second_signs = (mx.array(a) for a in (mu, r1, r2))
 
-        def rotate(rows):
-            if device_rotation:
-                result = fwht128x2_mlx(mx.array(rows) - center[None, :], first, second, chunk_rows=step)
+        def rotated_batches(selected):
+            # CPU BLAS can sum a short matrix tail in a different order. Preserve
+            # the ordinary builder's original row positions and matrix shapes.
+            if not device_rotation:
+                blocks = dim // 128
+                rows_per_call, remainder = divmod(_FWHT_BLAS_BLOCKS, blocks)
+                width = _FWHT_BUILD_ROWS
+                if remainder == 0 and rows_per_call and width % rows_per_call == 0:
+                    width = rows_per_call
+                for start in range(0, n, width):
+                    stop = min(start + width, n)
+                    if selected is not None:
+                        first, last = np.searchsorted(selected, (start, stop))
+                        if first == last:
+                            continue
+                    rows, _ = _normalize(raw[start:stop])
+                    rotated = fwht128x2(rows - mu[None, :], r1, r2)
+                    if selected is None:
+                        yield start, slice(start, stop), rotated
+                    else:
+                        ids = selected[first:last]
+                        yield first, ids, rotated[ids - start]
+                return
+
+            size = n if selected is None else len(selected)
+            for start in range(0, size, step):
+                sl = slice(start, min(start + step, size))
+                loc = sl if selected is None else selected[sl]
+                rows, _ = _normalize(raw[loc])
+                result = fwht128x2_mlx(mx.array(rows) - center[None, :], first_signs, second_signs, chunk_rows=step)
                 mx.eval(result)  # guard: allow-eval
-                return np.asarray(result, dtype=np.float32)
-            return fwht128x2(rows - mu[None, :], r1, r2)
+                yield start, loc, np.asarray(result, dtype=np.float32)
 
         # Sample the same 4D blocks and consume the same RNG draws as the ordinary builder.
         g = dim // 4
@@ -82,21 +108,16 @@ def build_rows(raw, *, seed, iters, use_metal, precision, include_fp16):
         # Sorting locates all requested four-coordinate blocks in a row group in O(log Q).
         perm = np.argsort(inverse, kind="stable")
         sorted_inverse = inverse[perm]
-        for pos in range(0, len(unique_rows), step):
-            end = min(pos + step, len(unique_rows))
+        for pos, _, rotated in rotated_batches(unique_rows):
+            end = pos + len(rotated)
             sel = perm[np.searchsorted(sorted_inverse, pos) : np.searchsorted(sorted_inverse, end)]
-            rows, _ = _normalize(raw[unique_rows[pos:end]])
-            rotated = rotate(rows).reshape(len(rows), g, 4)
+            rotated = rotated.reshape(len(rotated), g, 4)
             sample[sel] = rotated[inverse[sel] - pos, sample_ids[sel] % g]
         centroids = _train_pq4d_centroids(sample, rng, iters, mx if count >= 256 else None)
 
         # Use original row order even when zero embeddings were excluded from fitting.
         nonzero = np.flatnonzero(valid_rows) if count < n else None
-        for pos in range(0, count, step):
-            sl = slice(pos, min(pos + step, count))
-            loc = sl if nonzero is None else nonzero[sl]
-            rows, _ = _normalize(raw[loc])
-            rotated = rotate(rows)
+        for _, loc, rotated in rotated_batches(nonzero):
             codes[loc], scale_bias[loc] = encode_pq4d_c16_with_codebook(
                 rotated,
                 centroids,

@@ -151,6 +151,10 @@ def _h128_matrix_np() -> np.ndarray:
     return h
 
 
+_FWHT_BUILD_ROWS = 16384
+_FWHT_BLAS_BLOCKS = 65536
+
+
 def _fwht128_np(x: np.ndarray) -> np.ndarray:
     """Vectorized pure-NumPy orthonormal 128-point Hadamard transform along the last axis (`D % 128 == 0`)."""
     arr = np.asarray(x, dtype=np.float32)
@@ -167,7 +171,7 @@ def _fwht128_np(x: np.ndarray) -> np.ndarray:
     # Bound temporary matmul chunk size for large batches while keeping BLAS SGEMM saturated.
     # Multiply by unscaled +-1 H_128 first and apply 1/sqrt(128) once after summation to avoid
     # accumulating 128 irrational scale rounding errors.
-    chunk = 65536
+    chunk = _FWHT_BLAS_BLOCKS
     if n_blocks <= chunk:
         out = flat @ h_unscaled
         out *= inv_sqrt_128
