@@ -91,3 +91,22 @@ On each Mac at R128, FP16 returned all ten reference neighbors for 988 of the 1,
 The source is the revision-pinned MS MARCO development query file. The sampler first reconstructs all 1,000 original query rows and verifies their embeddings against the prior fixture. It then excludes those rows, repeated normalized text and repeated source embedding bytes. The FP64 reference ranks every passage and breaks ties by corpus row. Sixteen original control queries reproduced all 160 reference IDs in order. [Source query file](https://huggingface.co/datasets/CohereLabs/beir-embed-english-v3/blob/f018922a46a51388348a307ec2fef28019a33026/msmarco/queries/dev.parquet)
 
 Run the sampler with `disjoint_million.py select DATA --parquet PATH`. Run `disjoint_million.py truth DATA` under four-thread worker headroom, then copy its `truth.npy` and `result.json` into DATA as `truth.npy` and `reference.json`. The `search DATA --chip CHIP --arm PRECISION` command reads the fixed settings from the earlier matched-recall receipt. Depths 128 and 256 were chosen before computing the new reference neighbors.
+
+## Experimental MaxSim refinement on Metal
+
+A prototype decodes eight packed coordinates at a time inside the existing FP16 MaxSim matrix-multiply reranker. It reads only rows belonging to candidate documents. Packed10 uses one scale per row, grouped9 uses one per 16 coordinates, and the experimental grouped12 uses one per 32. On M4 Pro and M5, the compiled 1,024-dimensional kernels reported zero spill bytes at both query tile widths, 16 and 32. The fused scores and ranked IDs matched the FP16 reranker run on fully reconstructed packed rows for each precision, including queries spanning multiple tiles.
+
+For the 11,938 LegalBench-RAG document vectors, the FP16 refinement arrays occupied 24,449,024 bytes. Grouped9 used 15,280,640 bytes (37.5% smaller), packed10 used 15,304,516 bytes, and grouped12 used 19,100,800 bytes (21.9% smaller). These figures cover refinement payloads. The probe kept reference arrays in memory to check correctness.
+
+Four-thread headroom runs searched 735 passages and 60 whole contracts. Each precision used a fixed rerank depth selected on the 568 LegalBench questions. For passage search, FP16 R47, grouped9 R69 and grouped12 R66 recovered exactly 5,678 of 5,680 exhaustive FP32 neighbors. For contract search, FP16 R30, grouped9 R38 and grouped12 R30 recovered 5,675. The tested packed10 depths yielded no exact match to either target. At the original depths R64 and R32, all four formats returned an answer-overlapping passage in the top ten for 521 of 568 questions and an answer-bearing contract for 564.
+
+| Collection | Mac | FP16 batch-16 latency | Grouped9 batch-16 latency |
+| --- | --- | ---: | ---: |
+| Passages | M4 Pro | 1.256 ms | 1.373 ms |
+| Passages | M5 | 1.755 ms | 1.933 ms |
+| Contracts | M4 Pro | 3.091 ms | 3.616 ms |
+| Contracts | M5 | 4.270 ms | 5.022 ms |
+
+Using the passage depths unchanged on the independent NanoSciFact collection, grouped9 and grouped12 recovered 500 of 500 exhaustive top-ten neighbors on both Macs. FP16 recovered 499. Each found a labeled relevant document first for 33 of 50 questions and in the top ten for 44.
+
+FP16 remains the public MaxSim refinement format. Grouped9 offers the largest measured payload reduction at matched LegalBench recall, with higher batch latency. Run `scratch/vpack_public_cpu_audit/metal_packed_maxsim.py` with the FastPplx embedding archive, adding `--scifact` for the independent collection. [Paired timings, depth sweeps, retrieval quality and spill counts](../../docs/benchmarks/vpack_maxsim_packed_refinement.json)
