@@ -14,6 +14,13 @@ def docs(n):
     return rows
 
 
+def test_packed10_reconstruct_uses_each_selected_rows_scale():
+    packed = Packed10.encode(docs(7))
+    expected = unpack_rows(packed.high, packed.low).astype(np.float32) * packed.scales[:, None]
+    for ids in (3, slice(1, 5), np.array([[6, 1], [3, 1]]), np.array([], dtype=np.int32)):
+        np.testing.assert_array_equal(packed.reconstruct(ids), expected[ids])
+
+
 @pytest.mark.parametrize("external", [True, False])
 def test_public_roundtrip_append_filter_and_empty(tmp_path, external):
     path = tmp_path / "docs.vpack"

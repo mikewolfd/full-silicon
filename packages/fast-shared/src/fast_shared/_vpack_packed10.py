@@ -268,7 +268,8 @@ class Packed10:
         return tuple(memoryview(a.reshape(-1)).cast("B") for a in (self.high, self.low, self.scales))
 
     def reconstruct(self, vidx):
-        return unpack_rows(self.high[vidx], self.low[vidx]).astype(np.float32) * self.scales[vidx]
+        values = unpack_rows(self.high[vidx], self.low[vidx]).astype(np.float32)
+        return values * self.scales[vidx][..., None]
 
     def cpu_scores(self, queries, ids, backend, max_threads=0):
         q = np.ascontiguousarray(queries, dtype=np.float32)
