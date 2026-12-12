@@ -41,7 +41,7 @@ The default `cpu_backend="auto"` selects a supported kernel on the host.
 NumPy and BLAS thread limits are configured separately.
 Pass `use_rerank=False` to search just the compressed codes in an index that also stores FP16 vectors.
 
-### Single-query Metal search on a uniform L5 index
+### Smaller PQ4D refinement stores
 
 For a dense `pq4d_c16` index, pass `rerank_precision="packed10"` to
 `CompressedVPackIndex.build` or `write_vpack_v3` to store each document with
@@ -58,9 +58,11 @@ coordinates. At 1,024 dimensions this takes 1,280 bytes per passage (37.5% below
 FP16). The v3 writer supports inline and digest-bound external `.g9` storage.
 
 Use the ordinary `search_dense` call, including `allow_ids` or `allow_mask`,
-on CPU or Metal. The packed CPU refinement runs on one thread after the parallel
-PQ4D scan. Choose `rerank_top_r` using held-out queries from your workload.
+on CPU or Metal. CPU refinement uses the same thread limit as the PQ4D scan.
+Small shortlists run on one thread to avoid dispatch overhead. Choose `rerank_top_r` using held-out queries from your workload.
 The existing FP16 option remains the default.
+
+### Single-query Metal search on a uniform L5 index
 
 Pass `l5_split_r512=True` to `search_dense` to scan the sign bits first, then score 512 passages with full L5. The option works with existing uniform (`l5_compand_mode="none"`) indexes, including memory-mapped files. The first eligible search caches an additional `dim / 8 + 2` GPU bytes per passage for signs and norms. `rerank_top_r` controls how many of the 512 passages receive optional FP16 refinement. Measure recall on your own queries when choosing this depth.
 
