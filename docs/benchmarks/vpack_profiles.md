@@ -18,6 +18,7 @@ Use `selected` to answer which run met a specific requirement. Use `tradeoffs` t
 | Bulk lookup | bulk | 99% | — | Highest sustained queries per second across batches of 16, 64 and 256 |
 | Offline distribution | dense | 95% | 10 ms | Smallest serialized index including reranking data |
 | Filtered search | filtered | 99% eligible | 5 ms | Lowest median time with zero forbidden results. Separate winners for 128, 10,000 and 50,000 eligible rows |
+| Opt-in masked search | filtered | 99% eligible | 5 ms | Compare masks and ID arrays at 10,000 eligible rows separately from ordinary filtered search |
 | High precision | dense, precision | 99.9% | 50 ms | Highest recall. Separate single-vector and multi-vector (MaxSim) results |
 | Million-passage search | large_ivf, large_tune, large_scan | 95%, 99% | 20 ms | Lowest median time at each floor on one index. Compare inverted lists with a compressed full scan |
 

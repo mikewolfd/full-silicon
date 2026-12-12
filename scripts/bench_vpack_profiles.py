@@ -27,6 +27,7 @@ TARGETS = {
     "bulk": (0.99, None, "qps"),
     "offline": (0.95, 10, "bytes"),
     "filtered": (0.99, 5, "p50_ms"),
+    "filtered_fast": (0.99, 5, "p50_ms"),
     "high_precision": (0.999, 50, "recall"),
     "high_precision_maxsim": (0.999, 50, "recall"),
     "large": (0.95, 20, "p50_ms"),
@@ -584,6 +585,26 @@ def filtered(args, add, index, config, docs, q, references):
 
                 metrics = measure(lookup, q, references[key], mask, 1, args.repeats)
                 add(dict(config, profiles=["filtered"], depth=depth, allowed=count, filter=how, **metrics))
+
+            if count == 10000 and config["precision"] == "grouped9":
+                from fast_shared import vpack_profile
+
+                fast = vpack_profile("filtered_fast")
+
+                def masked(x):
+                    return fast.search(index, x, k=10, max_threads=4, **kw)
+
+                metrics = measure(masked, q, references[key], mask, 1, args.repeats)
+                add(
+                    dict(
+                        config,
+                        profiles=["filtered_fast"],
+                        depth=fast.depth,
+                        allowed=count,
+                        filter=how,
+                        **metrics,
+                    )
+                )
 
 
 def vocabulary(args, add, docs):
