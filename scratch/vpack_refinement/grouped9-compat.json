@@ -1,0 +1,32 @@
+{
+  "production_source_commit": "9594abd0",
+  "jobs": [
+    {
+      "id": "job-4ccf167aaecf",
+      "platform": "macOS M5",
+      "passed": 27,
+      "skipped": 0,
+      "tests": "grouped9, packed10 and bounded build",
+      "exit_code": 0,
+      "quiesce": "headroom"
+    },
+    {
+      "id": "job-bd68ac78a230",
+      "platform": "macOS M4 Pro",
+      "passed": 27,
+      "skipped": 0,
+      "tests": "grouped9, packed10 and bounded build",
+      "exit_code": 0,
+      "quiesce": "headroom"
+    },
+    {
+      "id": "job-673d5b09481b",
+      "platform": "Linux arm64",
+      "passed": 5,
+      "skipped": 1,
+      "tests": "grouped9",
+      "exit_code": 0,
+      "quiesce": "headroom"
+    }
+  ]
+}
