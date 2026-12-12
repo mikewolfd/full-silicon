@@ -31,7 +31,7 @@ ROUTES = {
     "GET": ("/ /health /api/version /api/tags /api/ps /v1/models /v1/models/{id} "
             "/v1/cache /v1/lifecycle /v1/responses/{id} /v1/files /v1/files/{id} /v1/files/{id}/content "
             "/v1/batches /v1/batches/{id} /v1/messages/batches /v1/messages/batches/{id} "
-            "/v1/messages/batches/{id}/results"),
+            "/v1/messages/batches/{id}/results /v1/batches/{id}/jobs /v1/messages/batches/{id}/jobs"),
     "POST": ("/api/show /api/chat /api/generate /api/embed /api/embeddings /api/blobs/{id} "
              "/api/pull /api/push /api/create /api/copy /v1/chat/completions /v1/completions "
              "/v1/embeddings /v1/responses /v1/messages /v1/messages/count_tokens /v1/files "
@@ -126,7 +126,7 @@ def running_gateway(tmp_path, models, *options):
 
 @pytest.fixture
 def gateway(tmp_path):
-    with running_gateway(tmp_path, "gemma4,bge-small") as client:
+    with running_gateway(tmp_path, "gemma4,bge-small", "--batch-job-views") as client:
         yield client
 
 
@@ -215,6 +215,8 @@ def check_batches(c):
         batch = c.poll("/v1/batches/{id}", bid, "status", {"completed", "failed", "cancelled"})
         assert batch["request_counts"] == {"total": 2, "completed": 2, "failed": 0}, batch
         assert bid in {row["id"] for row in c.json("GET", "/v1/batches")["data"]}
+        groups = c.json("GET", "/v1/batches/{id}/jobs", id=bid)["data"]
+        assert groups and all(r["mode"] == "local" and r["job_id"] is None for r in groups)
         rows = c.rows("GET", "/v1/files/{id}/content", id=batch["output_file_id"])
         assert [row["custom_id"] for row in rows] == ["row-0", "row-1"]
         for row in rows:
@@ -240,6 +242,9 @@ def check_batches(c):
             assert c.json("POST", "/v1/messages/batches/{id}/cancel", id=bid)["processing_status"] == "canceling"
         batch = c.poll("/v1/messages/batches/{id}", bid, "processing_status", {"ended"})
         assert bid in {row["id"] for row in c.json("GET", "/v1/messages/batches")["data"]}
+        if not cancel:
+            groups = c.json("GET", "/v1/messages/batches/{id}/jobs", id=bid)["data"]
+            assert len(groups) == 2 and all(r["mode"] == "local" for r in groups)
         rows = c.rows("GET", "/v1/messages/batches/{id}/results", id=bid)
         assert [row["custom_id"] for row in rows] == [item["custom_id"] for item in items]
         outcomes = [row["result"]["type"] for row in rows]

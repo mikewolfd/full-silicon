@@ -32,7 +32,7 @@ import numpy as np
 from .bench import clear_mlx_arena, wired_limit
 from .embeddings import accepts_kwarg, resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
 from .hw_check import host_phys_memory_bytes
-from .runtime_lessons import recommended_safe_wired_limit_bytes, resolve_safe_wired_limit_bytes
+from .runtime_lessons import resolve_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB decoded per image
@@ -216,7 +216,10 @@ def match_cors_origin(
     low = clean.lower()
     if low in _APP_CORS_ORIGINS:
         return clean
-    parsed = urlsplit(clean)
+    try:
+        parsed = urlsplit(clean)
+    except ValueError:
+        return None
     if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_CORS_HOSTS:
         if parsed.username is not None or parsed.password is not None:
             return None
@@ -3656,6 +3659,10 @@ def make_unified_handler(
     model_aliases: Mapping[str, str] | None = None,
     model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     batch_storage_dir: str | Path | None = None,
+    batch_job_views: bool = False,
+    batch_concurrency: int = 1,
+    batch_chunks_per_job: int = 1,
+    batch_chunk_size: int = 32,
     fast_worker_executor: Any | None = None,
     model_batch_targets: Mapping[str, Any] | None = None,
     cors_allowed_origins: Sequence[str] | None = None,
@@ -3962,6 +3969,10 @@ def make_unified_handler(
             model_aliases=aliases,
             response_store=resp_store,
             storage_dir=batch_storage_dir,
+            batch_job_views=batch_job_views,
+            batch_concurrency=batch_concurrency,
+            batch_chunks_per_job=batch_chunks_per_job,
+            batch_chunk_size=batch_chunk_size,
             fast_worker_executor=fast_worker_executor,
             model_batch_targets=model_batch_targets,
         )
@@ -3994,6 +4005,10 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
         model_aliases: Mapping[str, str] | None = None,
         model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
         batch_storage_dir: str | Path | None = None,
+        batch_job_views: bool = False,
+        batch_concurrency: int = 1,
+        batch_chunks_per_job: int = 1,
+        batch_chunk_size: int = 32,
         fast_worker_executor: Any | None = None,
         model_batch_targets: Mapping[str, Any] | None = None,
         cors_allowed_origins: Sequence[str] | None = None,
@@ -4009,6 +4024,8 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
                     prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
                     model_subdir=mid,
                 )
+        if not 1 <= batch_chunk_size <= 32:
+            raise ValueError("Batch chunk size must be between 1 and 32")
         # Bind before opening the batch journal. No requests are served until start().
         super().__init__(
             JsonHTTPHandler,
@@ -4031,6 +4048,10 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
                 model_aliases=model_aliases,
                 model_metadata=model_metadata,
                 batch_storage_dir=batch_storage_dir,
+                batch_job_views=batch_job_views,
+                batch_concurrency=batch_concurrency,
+                batch_chunks_per_job=batch_chunks_per_job,
+                batch_chunk_size=batch_chunk_size,
                 fast_worker_executor=fast_worker_executor,
                 model_batch_targets=model_batch_targets,
                 cors_allowed_origins=cors_allowed_origins,

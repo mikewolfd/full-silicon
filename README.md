@@ -153,6 +153,20 @@ Treat this directory as sensitive. It contains prompts and results. Active input
 
 Use matching gateway and worker builds for portable jobs and offline GPU reservation checks. Updated workers identify their own reservation even without coordinator status. An older worker cannot provide this proof. The gateway still blocks unknown locks and independent strict jobs.
 
+### Control local batch execution
+
+The default is one batch at a time and one chunk per worker job. With a private storage directory and a local `--batch-executor fast-worker`, you can adjust three independent limits.
+
+| Option | Behavior |
+| --- | --- |
+| `--batch-chunk-size 2` | Run up to two generation prompts per model call. Accepts 1 through 32 and defaults to 32. |
+| `--batch-chunks-per-job 2` | Load the model once and run up to two compatible chunks in sequence. Accepts 1, 2 or 4. |
+| `--batch-concurrency 2` | Let two independent batches submit work. Each batch can have one outstanding job. The worker controls hardware admission. |
+
+The gateway rotates waiting durable batches after each committed group. It keeps different models, options and batches separate. Grouping stops at 1 MiB of serialized inputs and options or 65,536 requested generation tokens. Each group publishes together. A cancelled group can lose all its uncommitted rows. Keep the same chunk settings across restarts and retain enough slots to reconnect to every outstanding job. Grouping requires a local runner that understands `--run-batch-group`. It does not enable cross-job caching or distribute work across machines.
+
+For a private gateway bound to loopback and used by a single trusted operator, `--batch-job-views` enables `GET /v1/batches/{id}/jobs` and `GET /v1/messages/batches/{id}/jobs`. Both require durable storage. Use `?offset=0&limit=20` to start and follow `next_offset` until it is null. The maximum page size is 100. A page shows the group, attempt, execution mode, worker job ID, state and a short reason when available. Local calls appear after commit with a null job ID. Keep these views disabled on shared gateways. Worker authentication does not identify individual HTTP callers.
+
 ### Check scheduled batches
 
 On Apple Silicon with Gemma 4 staged and a local authenticated worker running, run `make test-gateway-worker` directly from the repository root. It starts the installed CLI, kills it during real jobs, restarts it twice, and verifies worker IDs, results and both cancellation routes. The gateway submits its own GPU jobs. Keep this target outside an existing GPU reservation. The separate `make test-hw` suite covers local execution and the offline guard under a worker reservation.

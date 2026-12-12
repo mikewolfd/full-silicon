@@ -30,12 +30,13 @@ from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 import uuid
 
+from fast_shared.batch_group import run_group, split_chunks
 from fast_shared.batch_worker import WorkerRecovery, child_identity, run_recoverable
 from fast_shared.idle_evict import (
     CapacityExhaustedError,
     SubprocessGenerationBatchResult,
     _deserialize_batch_result,
-    _serialize_generation_item,
+    _serialize_batch_result,
     _json_safe,
 )
 
@@ -386,6 +387,10 @@ class FastWorkerBatchExecutor:
 
     @staticmethod
     def _build_chunk_bundle_bytes(chunk_payload: Mapping[str, Any]) -> tuple[bytes, str]:
+        # A remote installation may ignore chunk_sizes and combine all rows
+        # into one oversized batch. Require a verified local worker for groups.
+        if "chunk_sizes" in chunk_payload:
+            raise RuntimeError("Grouped batch execution requires a local worker")
         raw_json = json.dumps(_json_safe(chunk_payload), ensure_ascii=False).encode("utf-8")
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -416,14 +421,15 @@ class FastWorkerBatchExecutor:
         self, batch_id: str, model_id: str, target: BatchChunkTarget,
         require: dict[str, Any], bundle_id: str | None,
         local_in_path: Path | None, local_out_path: Path | None,
-        **options: Any,
+        *, grouped: bool = False, **options: Any,
     ) -> Any:
         from fast_worker.models import JobSpec
 
         remote = bundle_id is not None
         cmd = [
             self.remote_python_executable if remote else self.python_executable,
-            "-m", "fast_shared.worker_bridge", "--run-batch-chunk",
+            # Older children must reject groups before opening the model.
+            "-m", "fast_shared.worker_bridge", "--run-batch-group" if grouped else "--run-batch-chunk",
             "--input", "chunk_in.json" if remote else str(local_in_path),
             "--output", "chunk_out.json" if remote else str(local_out_path),
         ]
@@ -495,6 +501,7 @@ class FastWorkerBatchExecutor:
         try:
             spec = self._chunk_spec(
                 batch_id, model_id, target, require, bundle_id, local_in_path, local_out_path,
+                grouped="chunk_sizes" in chunk_payload,
             )
             rec = client.submit_job(spec)
             fw_job_id = str(rec.job_id)
@@ -555,62 +562,60 @@ def deserialize_batch_result(raw_out: Mapping[str, Any]) -> SubprocessGeneration
     return _deserialize_batch_result(raw_out)
 
 
-def execute_batch_chunk_file(input_path: Path, output_path: Path) -> int:
-    """Worker entrypoint executed inside a `fast-worker` job to process one batch chunk."""
+def _execute_chunk(engine: Any, payload: dict) -> dict:
+    kind = payload.get("kind")
+    if kind == "embeddings":
+        from fast_shared.server import run_embedding_request
+
+        req = dict(payload.get("embed_req") or {})
+        status, body = run_embedding_request(engine, req, model_name=payload.get("model_name"))
+        return {"kind": kind, "status": int(status), "payload": _json_safe(body)}
+    if kind not in ("chat", "completions"):
+        raise ValueError(f"Unsupported batch chunk kind: {kind!r}")
+
+    from fast_shared.server import _filter_supported_kwargs, _fn_has_explicit_kwarg
+
+    prompts = list(payload.get("prompts") or [])
+    gen_kwargs = dict(payload.get("gen_kwargs") or {})
+    gb_fn = getattr(engine, "generate_batch", None)
+    raw_tools = gen_kwargs.get("tools")
+    if isinstance(raw_tools, list) and raw_tools and not _fn_has_explicit_kwarg(gb_fn, "tools"):
+        tool_block = "Available tools (JSON schema):\n" + json.dumps(raw_tools, ensure_ascii=False, sort_keys=True)
+        injected: list[Any] = []
+        for p in prompts:
+            if isinstance(p, list):
+                msgs = [dict(m) if isinstance(m, Mapping) else m for m in p]
+                if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+                    msgs[0]["content"] = (msgs[0]["content"] + "\n\n" + tool_block).strip()
+                else:
+                    msgs.insert(0, {"role": "system", "content": tool_block})
+                injected.append(msgs)
+            else:
+                injected.append(p)
+        prompts = injected
+        gen_kwargs.pop("tools", None)
+    if gb_fn is not None:
+        gen_kwargs = _filter_supported_kwargs(gb_fn, gen_kwargs)
+    return {"kind": kind, **_serialize_batch_result(engine.generate_batch(prompts, **gen_kwargs))}
+
+
+def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bool = False) -> int:
+    """Run a single chunk or a bounded group under one worker reservation."""
     payload = json.loads(input_path.read_text(encoding="utf-8"))
-    kind = str(payload.get("kind") or "")
-    factory_spec = str(payload.get("factory") or "")
-    factory_kwargs = dict(payload.get("factory_kwargs") or {})
-    model_name = payload.get("model_name")
-
+    if grouped != ("chunk_sizes" in payload):
+        raise ValueError("Batch runner mode does not match input chunk sizes")
     identity = child_identity(payload, input_path)
-    factory = _import_factory(factory_spec)
-    if identity is not None and time.time() >= identity["deadline"]:
+    deadline = identity["deadline"] if identity else None
+    chunks = split_chunks(payload)
+    factory = _import_factory(str(payload.get("factory") or ""))
+    if deadline is not None and time.time() >= deadline:
         raise TimeoutError("batch expired before model load")
-    engine = factory(**factory_kwargs)
+    engine = factory(**dict(payload.get("factory_kwargs") or {}))
     try:
-        if kind == "embeddings":
-            from fast_shared.server import run_embedding_request
-
-            req = dict(payload.get("embed_req") or {})
-            status, resp_payload = run_embedding_request(engine, req, model_name=model_name)
-            out_obj: dict[str, Any] = {
-                "kind": "embeddings",
-                "status": int(status),
-                "payload": _json_safe(resp_payload),
-            }
-        elif kind in ("chat", "completions"):
-            from fast_shared.server import _filter_supported_kwargs, _fn_has_explicit_kwarg
-
-            prompts = list(payload.get("prompts") or [])
-            gen_kwargs = dict(payload.get("gen_kwargs") or {})
-            gb_fn = getattr(engine, "generate_batch", None)
-            raw_tools = gen_kwargs.get("tools")
-            if isinstance(raw_tools, list) and raw_tools and not _fn_has_explicit_kwarg(gb_fn, "tools"):
-                tool_block = "Available tools (JSON schema):\n" + json.dumps(raw_tools, ensure_ascii=False, sort_keys=True)
-                injected: list[Any] = []
-                for p in prompts:
-                    if isinstance(p, list):
-                        msgs = [dict(m) if isinstance(m, Mapping) else m for m in p]
-                        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
-                            msgs[0]["content"] = (msgs[0]["content"] + "\n\n" + tool_block).strip()
-                        else:
-                            msgs.insert(0, {"role": "system", "content": tool_block})
-                        injected.append(msgs)
-                    else:
-                        injected.append(p)
-                prompts = injected
-                gen_kwargs.pop("tools", None)
-            if gb_fn is not None:
-                gen_kwargs = _filter_supported_kwargs(gb_fn, gen_kwargs)
-            res = engine.generate_batch(prompts, **gen_kwargs)
-            out_obj = {
-                "kind": kind,
-                "items": [_serialize_generation_item(it) for it in res.items],
-                "stats": _json_safe(dict(getattr(res, "stats", {}) or {})),
-            }
+        if len(chunks) == 1:
+            out_obj = _execute_chunk(engine, payload)
         else:
-            raise ValueError(f"Unsupported batch chunk kind: {kind!r}")
+            out_obj = run_group(chunks, lambda chunk: _execute_chunk(engine, chunk), deadline)
     finally:
         close_fn = getattr(engine, "close", None)
         if callable(close_fn):
@@ -623,23 +628,30 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path) -> int:
         out_obj["_worker"] = identity
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + f".{uuid.uuid4().hex[:8]}.tmp")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(json.dumps(_json_safe(out_obj), ensure_ascii=False).encode("utf-8"))
-        if identity is not None:
-            f.flush()
-            os.fsync(f.fileno())
-    os.replace(tmp_path, output_path)
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(json.dumps(out_obj, ensure_ascii=False, default=_json_safe).encode("utf-8"))
+            if identity is not None:
+                f.flush()
+                os.fsync(f.fileno())
+        if deadline is not None and time.time() >= deadline:
+            raise TimeoutError("batch expired before publishing results")
+        os.replace(tmp_path, output_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Full Silicon fast-worker batch chunk runner")
-    parser.add_argument("--run-batch-chunk", action="store_true", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--run-batch-chunk", action="store_true")
+    mode.add_argument("--run-batch-group", action="store_true")
     parser.add_argument("--input", required=True, help="Input chunk spec JSON path")
     parser.add_argument("--output", required=True, help="Output chunk result JSON path")
     args = parser.parse_args(argv)
-    return execute_batch_chunk_file(Path(args.input), Path(args.output))
+    return execute_batch_chunk_file(Path(args.input), Path(args.output), grouped=args.run_batch_group)
 
 
 __all__ = [

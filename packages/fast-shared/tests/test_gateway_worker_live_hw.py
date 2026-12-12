@@ -84,7 +84,7 @@ def _local_worker():
 
 
 @contextmanager
-def _gateway(directory, worker, node_id, state, token, *, crash=False):
+def _gateway(directory, worker, node_id, state, token, *, crash=False, grouped=False, chunks=None, slots=1):
     cli = Path(sys.executable).with_name("full-silicon")
     assert cli.parent == ROOT / ".venv" / "bin" and cli.is_file()
     for package in ("fast_worker", "fast_shared", "fast_gemma4"):
@@ -95,6 +95,9 @@ def _gateway(directory, worker, node_id, state, token, *, crash=False):
         process = subprocess.Popen(
             [sys.executable, __file__, worker.base_url, node_id, str(cli), "serve",
              "--models", "gemma4", "--port", "0", "--batch-storage-dir", str(directory / "batch"),
+             "--batch-job-views", "--batch-chunk-size", "1" if grouped else "32",
+             "--batch-chunks-per-job", str(chunks or (2 if grouped else 1)),
+             "--batch-concurrency", str(slots),
              "--batch-executor", "fast-worker", "--fast-worker-url", worker.base_url,
              "--fast-worker-state-dir", str(state), "--fast-worker-token-file", str(token)],
             stdout=output, stderr=subprocess.STDOUT, start_new_session=True, cwd=ROOT,
@@ -152,8 +155,8 @@ def _terminal(worker, job_id):
     return job
 
 
-def _submit(c, messages, cancel, *, split=False):
-    bodies = [CHAT, CHAT]
+def _submit(c, messages, cancel, *, split=False, grouped=False):
+    bodies = [CHAT] * (4 if grouped else 2)
     if cancel:
         # A short answer can beat the agent's five-second cancellation poll.
         # Give each row a distinct long prefill, well inside the 32K context.
@@ -176,7 +179,7 @@ def _submit(c, messages, cancel, *, split=False):
     return bid, route, field, terminal
 
 
-def _observe(c, worker, node_id, directory, batch, *, previous=None):
+def _observe(c, worker, node_id, directory, batch, *, previous=None, grouped=False):
     bid, route, field, terminal = batch
     label = f"batch:{bid}:gemma4"
     deadline = time.monotonic() + 120
@@ -187,7 +190,10 @@ def _observe(c, worker, node_id, directory, batch, *, previous=None):
     job, = matches
     assert job.job_id and job.spec.queue == "gpu" and job.spec.require["node_id"] == node_id
     assert job.spec.sync_mode == "none" and job.spec.bundle_id is None and not job.spec.artifacts
-    assert job.cmd[:5] == [sys.executable, "-m", "fast_shared.worker_bridge", "--run-batch-chunk", "--input"]
+    flag = "--run-batch-group" if grouped else "--run-batch-chunk"
+    assert job.cmd[:5] == [sys.executable, "-m", "fast_shared.worker_bridge", flag, "--input"]
+    if grouped:
+        assert json.loads(Path(job.cmd[5]).read_bytes())["chunk_sizes"] == [1, 1]
     assert job.cmd[6] == "--output" and len(job.cmd) == 8
     assert all(Path(path).parent == (directory / "batch").resolve() for path in job.cmd[5::2])
     assert f"verified local submission {label}" in (directory / "gateway.log").read_text()
@@ -230,22 +236,22 @@ def _cancel(c, batch, messages):
     assert ack[field] == ("canceling" if messages else "cancelling")
 
 
-def _results(c, batch, messages, cancel):
+def _results(c, batch, messages, cancel, count=2):
     bid = batch["id"]
     if messages:
         assert batch["processing_status"] == "ended"
-        assert batch["request_counts"] == dict(processing=0, succeeded=0 if cancel else 2,
-                                              errored=0, canceled=2 if cancel else 0, expired=0)
+        assert batch["request_counts"] == dict(processing=0, succeeded=0 if cancel else count,
+                                              errored=0, canceled=count if cancel else 0, expired=0)
         data = c.raw("GET", "/v1/messages/batches/{id}/results", id=bid)[1]
     elif cancel:
         assert batch["status"] == "cancelled" and not batch["output_file_id"] and not batch["error_file_id"]
         assert batch["request_counts"] == dict(total=2, completed=0, failed=0)
         return b""
     else:
-        assert batch["status"] == "completed" and batch["request_counts"] == dict(total=2, completed=2, failed=0)
+        assert batch["status"] == "completed" and batch["request_counts"] == dict(total=count, completed=count, failed=0)
         data = c.raw("GET", "/v1/files/{id}/content", id=batch["output_file_id"])[1]
     rows = [json.loads(line) for line in data.splitlines()]
-    assert [r["custom_id"] for r in rows] == ["row-0", "row-1"]
+    assert [r["custom_id"] for r in rows] == [f"row-{i}" for i in range(count)]
     for row in rows:
         if cancel:
             assert row["result"]["type"] == "canceled"
@@ -304,36 +310,48 @@ def test_installed_gateway_scheduled_chat_and_cancellation(tmp_path, local_worke
         _run_batch(client, worker, node_id, tmp_path, messages=True, cancel=True)
 
 
-def _committed_row(directory, bid):
+def _committed_rows(directory, bid, count):
     # Read before killing the CLI so the first recovery opens the crashed database.
     journal = directory / "batch" / ".batch-journal" / "journal.sqlite3"
     with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
-        first, second = db.execute(
+        rows = db.execute(
             "SELECT result FROM items WHERE batch_id=? ORDER BY ordinal", (bid,)
         ).fetchall()
-    assert first[0] and second[0] is None
-    return json.loads(first[0])
+    assert len(rows) == count * 2 and all(value is None for (value,) in rows[count:])
+    return [json.loads(value) for (value,) in rows[:count]]
+
+
+def _check_pages(c, route, bid, ids):
+    for n, jid in enumerate(ids):
+        page = c.json("GET", route + f"/jobs?limit=1&offset={n}", id=bid)
+        row, = page["data"]
+        assert row["job_id"] == jid and row["group"] == n + 1
+        assert row["attempt"] == 1 and row["mode"] == "worker"
+        assert page["has_more"] == (n + 1 < len(ids))
+        assert page["next_offset"] == (n + 1 if page["has_more"] else None)
 
 
 @pytest.mark.parametrize("messages", [False, True], ids=["openai", "messages"])
 @pytest.mark.parametrize("cancel", [False, True], ids=["success", "cancel"])
-def test_installed_gateway_restart(tmp_path, local_worker, messages, cancel):
+@pytest.mark.parametrize("grouped", [False, True], ids=["single", "grouped"])
+def test_installed_gateway_restart(tmp_path, local_worker, messages, cancel, grouped):
+    count = 4 if grouped and not cancel else 2
     worker, node_id, _, _ = local_worker
     label = None
     try:
-        with _gateway(tmp_path, *local_worker, crash=True) as c:
-            batch = _submit(c, messages, cancel, split=True)
+        with _gateway(tmp_path, *local_worker, crash=True, grouped=grouped) as c:
+            batch = _submit(c, messages, cancel, split=not grouped, grouped=grouped)
             bid, route, field, terminal = batch
             label = f"batch:{bid}:gemma4"
-            first = _observe(c, worker, node_id, tmp_path, batch)
+            first = _observe(c, worker, node_id, tmp_path, batch, grouped=grouped)
             job_ids = {first[0]}
             if cancel:
                 active = first
                 _cancel(c, batch, messages)
             else:
-                active = _observe(c, worker, node_id, tmp_path, batch, previous=first[0])
+                active = _observe(c, worker, node_id, tmp_path, batch, previous=first[0], grouped=grouped)
                 job_ids.add(active[0])
-                committed = _committed_row(tmp_path, bid)
+                committed = _committed_rows(tmp_path, bid, count // 2)
 
         # The CLI died with a real child still running. Exercise both immediate
         # reattachment and collecting a result produced while the CLI was down.
@@ -341,32 +359,96 @@ def test_installed_gateway_restart(tmp_path, local_worker, messages, cancel):
         if messages and not cancel:
             job = _terminal(worker, active[0])
             assert job.state == "succeeded"
-            item, = json.loads(Path(job.cmd[7]).read_bytes())["items"]
-        with _gateway(tmp_path, *local_worker) as c:
+            items = json.loads(Path(job.cmd[7]).read_bytes())["items"]
+        with _gateway(tmp_path, *local_worker, grouped=grouped) as c:
             result = c.poll(route, bid, field, terminal)
             _check_receipt(worker, node_id, active, cancel)
             assert result["id"] == bid
-            data = _results(c, result, messages, cancel)
+            ids = [first[0]] if cancel else [first[0], active[0]]
+            _check_pages(c, route, bid, ids)
+            data = _results(c, result, messages, cancel, count)
             if not cancel:
                 _check_receipt(worker, node_id, first, False)
-                row0, row1 = map(json.loads, data.splitlines())
-                assert row0 == committed
+                rows = list(map(json.loads, data.splitlines()))
+                assert rows[:count // 2] == committed
                 if messages:
-                    assert row1["result"]["message"]["content"][0]["text"].strip() == item["text"].strip()
+                    assert [row["result"]["message"]["content"][0]["text"].strip()
+                            for row in rows[count // 2:]] == [item["text"].strip() for item in items]
             assert {j.job_id for j in _matching(worker, label)} == job_ids
 
-        with _gateway(tmp_path, *local_worker) as c:
+        with _gateway(tmp_path, *local_worker, grouped=grouped) as c:
             restored = c.json("GET", route, id=bid)
             # Messages results_url can reference a different ephemeral HTTP port.
             if messages:
                 for status in (restored, result):
                     assert status.pop("results_url").endswith(route.format(id=bid) + "/results")
             assert restored == result
-            assert _results(c, restored, messages, cancel) == data
+            _check_pages(c, route, bid, ids)
+            assert _results(c, restored, messages, cancel, count) == data
         assert {j.job_id for j in _matching(worker, label)} == job_ids
     finally:
         if label:
             _cleanup(worker, label)
+
+
+def test_grouped_cache_stays_within_job(tmp_path, local_worker):
+    worker, node_id, _, _ = local_worker
+    code = "".join(f"VALUE_{i} = {i}\n" for i in range(320))
+    prompt = f"Python code:\n{code}\nprint(6 * 7)\nWhat does this print? Answer only the number."
+    changed = prompt.replace("VALUE_0", "FIRST")
+    bodies = [{**CHAT, "messages": [{"role": "user", "content": text}]}
+              for text in (prompt, prompt, prompt, changed, prompt)]
+    with _gateway(tmp_path, *local_worker, grouped=True, chunks=4) as c:
+        bid, _ = openai_batch(c, "/v1/chat/completions", bodies)
+        label = f"batch:{bid}:gemma4"
+        try:
+            route = "/v1/batches/{id}"
+            batch = c.poll(route, bid, "status", {"completed", "failed"})
+            assert batch["request_counts"] == dict(total=5, completed=5, failed=0)
+            rows = c.rows("GET", "/v1/files/{id}/content", id=batch["output_file_id"])
+            assert [r["custom_id"] for r in rows] == [f"row-{i}" for i in range(5)]
+            results = [r["response"]["body"] for r in rows]
+            assert [r["choices"][0]["message"]["content"].strip() for r in results] == ["42"] * 5
+            hits = [r["usage"]["prompt_tokens_details"]["cached_tokens"] for r in results]
+            print("Grouped cached tokens", hits, flush=True)
+            assert hits[0] == hits[3] == hits[4] == 0 and hits[2] >= 2048
+            jobs = sorted(_matching(worker, label), key=lambda job: job.started_at)
+            assert [job.cmd[3] for job in jobs] == ["--run-batch-group", "--run-batch-chunk"]
+            assert all(job.node_id == node_id and job.state == "succeeded" and job.attempts == 1 for job in jobs)
+            _check_pages(c, route, bid, [job.job_id for job in jobs])
+        finally:
+            _cleanup(worker, label)
+
+
+def test_concurrent_batches_cancel_queued_then_running(tmp_path, local_worker):
+    worker, node_id, _, _ = local_worker
+    with _gateway(tmp_path, *local_worker, grouped=True, slots=2) as c:
+        a = _submit(c, False, True, grouped=True)
+        labels = [f"batch:{a[0]}:gemma4"]
+        try:
+            running = _observe(c, worker, node_id, tmp_path, a, grouped=True)
+            b = _submit(c, True, True, grouped=True)
+            labels.append(f"batch:{b[0]}:gemma4")
+            deadline = time.monotonic() + 30
+            while not (queued := _matching(worker, labels[1])):
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            job, = queued
+            assert job.state in ("pending", "queued")
+            _cancel(c, b, True)
+            result = c.poll(b[1], b[0], b[2], b[3])
+            _results(c, result, True, True)
+            stopped = worker.get_job(job.job_id)
+            assert stopped.state == "cancelled" and stopped.attempts == 0
+            _check_pages(c, b[1], b[0], [job.job_id])
+            assert worker.get_job(running[0]).state == "running"
+            _cancel(c, a, False)
+            result = c.poll(a[1], a[0], a[2], a[3])
+            _results(c, result, False, True)
+            _check_receipt(worker, node_id, running, True)
+        finally:
+            for label in reversed(labels):
+                _cleanup(worker, label)
 
 
 if __name__ == "__main__":
