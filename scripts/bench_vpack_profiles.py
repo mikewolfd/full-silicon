@@ -242,7 +242,17 @@ def compare(paths):
 
 def run(args, vp):
     if args.group == "list":
-        print(json.dumps(dict(groups=GROUPS, targets=TARGETS, large_99_floor=0.99), indent=2))
+        from dataclasses import asdict
+        from fast_shared.vpack_profiles import VPACK_PROFILES, vpack_profile
+
+        presets = {}
+        for chip in ("M4 Pro", "M5"):
+            settings = {name: asdict(vpack_profile(name, chip=chip)) for name in VPACK_PROFILES}
+            settings["bulk_metal"] = asdict(vpack_profile("bulk", metal=True))
+            for count in (128, 10000, 50000):
+                settings[f"filtered_{count}"] = asdict(vpack_profile("filtered", documents=100000, eligible=count))
+            presets[chip] = settings
+        print(json.dumps(dict(groups=GROUPS, targets=TARGETS, large_99_floor=0.99, presets=presets), indent=2))
         return 0
     if args.group == "report":
         if not args.inputs:

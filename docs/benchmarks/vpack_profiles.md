@@ -55,3 +55,27 @@ Use `--group list` to print the targets without loading the fixtures. For a lab,
 - `vpack_fiqa` contains `corpus.parquet`, `queries.parquet` and matching vector arrays under `eg2` and `pplx`. The [judgment file](../../scripts/bench_vpack_fiqa.json) records the BeIR/fiqa-qrels revision, hashes and labels mapped to sampled row numbers. Only queries with a retained positive count toward normalized discounted cumulative gain (nDCG), which rewards placing relevant passages near the top. This sample covers 50,000 passages, 35 development queries and 52 test queries. The size field covers the dense index only.
 - The LegalBench-RAG archive needs `lb2_sub_vecs`, `lb2_chunk4k_offsets`, `lb2_qp_vecs` and `lb2_qp_offsets`. The reference sums the best passage-vector similarity for each query vector. This checks agreement with exhaustive MaxSim.
 - All dense queries including any short final batch count toward quality. Only full batches count toward throughput. Timings use deterministic samples and at least three passes by default. The 256-query batch uses at least 32 timed calls. Repeat with `--repeats` for longer measurements. Only the bulk group compares Metal with CPU.
+
+## Use the measured settings in an application
+
+New shared v3 builds use `pq4d_c16` and FP16 refinement. Dense queries rerank 64 candidates by default. PQ4D MaxSim reranks 128. An explicit depth wins over the stored v3 depth. Other codecs keep their previous 100/32 depths. The v2 writer and encoder-specific builders retain their own format and codec defaults.
+
+```python
+from fast_shared import vpack_profile
+
+profile = vpack_profile()  # general, CPU
+index = profile.build(passages)
+ids, scores = profile.search(index, query, k=10)
+
+bulk = vpack_profile("bulk", metal=True)
+gpu_index = bulk.build(passages)  # CPU encoding, Metal search
+for start in range(0, len(queries), bulk.batch):
+    ids, scores = bulk.search(gpu_index, queries[start:start + bulk.batch])
+```
+
+Use `profiles --group list` to print resolved options. Pass `chip="M5"` for the tested base M5 overrides. With no chip the resolver uses the M4 Pro settings. The batch value is a suggestion and does not buffer requests. Explicit Metal requires availability. On CPU use `bulk` without the Metal flag. General R64 provides recall margin over the faster `local_rag` R48 setting.
+
+- Use `interactive`, `agent_memory`, `offline` or `high_precision` for those workloads. For `high_precision_maxsim` supply `doc_offsets` to build and a token matrix to search. No probabilistic pruning is enabled.
+- Pass `documents` and `eligible` to `vpack_profile("filtered", ...)` for the measured 100K filter sizes. Always supply the actual `allow_ids` or `allow_mask` to search. Counts do not grant access. Other sizes use PQ FP16 R64.
+- For `hybrid`, construct `profile.pipeline(index, bm25_index)` and call its search method with text and vectors. For `vocabulary` pass `**profile.write_kwargs` to `write_vpack` with the actual resource ID mapping and `rerank_top_r=profile.depth` to `CompactRetrievalSemanticIndex.from_vpack`. Calibrate acceptance thresholds on real terms. Search over raw vectors returns row IDs.
+- `large` and `large_99` use 128 inverted lists on the million-passage workload. `large_low_memory` uses a grouped9 full scan at R128. Choose it when the measured IVF build peak of about 12.4 GiB is too high. Measured recall on this fixture does not guarantee recall on new data.

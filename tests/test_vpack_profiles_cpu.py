@@ -108,3 +108,69 @@ def test_pinned_judgments_are_disjoint():
         splits = labels["models"][name]["splits"]
         assert not set(splits["dev"]).intersection(splits["test"])
         assert [sum(bool(q) for q in splits[s].values()) for s in ("dev", "test")] == [35, 52]
+
+
+def test_public_presets_and_cli(capsys):
+    import fast_shared as fs
+
+    args = cli.build_parser().parse_args(["profiles", "--group", "list"])
+    assert args.func(args) == 0
+    presets = json.loads(capsys.readouterr().out)["presets"]
+    assert set(profiles.TARGETS) <= set(fs.VPACK_PROFILES)
+    assert presets["M5"]["interactive"]["codec"] == "binary_i8"
+    assert presets["M4 Pro"]["interactive"]["depth"] == 40
+    assert presets["M4 Pro"]["bulk_metal"]["depth"] == 192
+    assert presets["M5"]["bulk_metal"]["batch"] == 256
+    assert presets["M5"]["filtered_10000"]["precision"] == "grouped9"
+    with pytest.raises(ValueError):
+        fs.vpack_profile("typo")
+
+
+def test_v3_defaults_and_reopen(tmp_path):
+    import fast_shared as fs
+
+    docs = np.random.default_rng(1).normal(size=(192, 384)).astype("f")
+    index = fs.build_compressed_index(docs, use_metal=False)
+    assert index.codec == "pq4d_c16" and index.rerank_fp16 is not None
+    assert index.default_rerank_top_r == 64
+    expected = index.search_dense(docs[:2], rerank_top_r=64, use_metal=False)
+    actual = fs.search_compressed_dense(index, docs[:2], use_metal=False)
+    np.testing.assert_array_equal(actual[0], expected[0])
+    path = tmp_path / "test.vpack"
+    fs.write_vpack_v3(path, index)
+    with fs.open_vpack_v3(path) as handle:
+        assert handle.header["defaultRerankTopR"] == 64
+    raw = path.read_bytes()
+    import re
+
+    revised, count = re.subn(rb'("defaultRerankTopR"\s*:\s*)64', rb"\g<1>96", raw, count=1)
+    assert count == 1
+    path.write_bytes(revised)
+    with fs.open_vpack_v3(path) as handle:
+        assert handle.index.default_rerank_top_r == 96
+    with fs.CompactRetrievalSemanticIndex.from_vpack(path, use_metal=False) as lookup:
+        assert lookup._rerank_top_r == 96
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["general", "agent_memory", "offline", "filtered", "large_low_memory", "large_99", "high_precision_maxsim"],
+)
+def test_profile_executes_real_search(name):
+    import fast_shared as fs
+
+    docs = np.random.default_rng(2).normal(size=(256, 384)).astype("f")
+    p = fs.vpack_profile(name)
+    index = p.build(docs, **({"doc_offsets": np.arange(0, 257, 2)} if p.maxsim else {}))
+    if p.maxsim:
+        assert index.default_rerank_top_r == 128
+    opts = {}
+    if p.filtered:
+        with pytest.raises(ValueError, match="requires"):
+            p.search(index, docs[0])
+        opts["allow_ids"] = np.arange(0, 256, 2)
+    ids, scores = p.search(index, docs[:2] if p.maxsim else docs[0], k=3, **opts)
+    assert ids.shape == scores.shape == (3,)
+    assert ids[0] == 0 and np.all(np.diff(scores) <= 0)
+    if p.filtered:
+        assert all(i % 2 == 0 for i in ids)
