@@ -51,10 +51,19 @@ class MeasuredEngine:
         start = perf_counter()
         from fast_gemma4.engine import FastGemma4Engine
 
-        self.path = Path(proof)
+        imported = perf_counter()
         self.engine = FastGemma4Engine(model_dir=model_dir, local_files_only=True, warmup=False,
                                        default_mode="gpu", **(cache or {"prefix_cache_mb": 0}))
-        self.proof = dict(pid=os.getpid(), load_s=perf_counter() - start, prefills=[])
+        loaded = perf_counter()
+        self.path = Path(proof)
+        self.proof = dict(pid=os.getpid(), load_s=loaded - start, import_s=imported - start,
+                          init_s=loaded - imported, prefills=[], calls=[])
+        self.disk = getattr(self.engine, "prefix_disk_store", None)
+        if cache.get("prefix_disk_dir") and self.disk is None:
+            self.engine.close()
+            raise RuntimeError("Requested disk cache is unavailable")
+        if self.disk is not None:
+            self._observe_restores(self.engine.prefix_tree)
         prefill = self.engine.model.prefill_slots_lazy_lg
 
         def observe(suffixes, slots, *args, **kwargs):
@@ -65,9 +74,42 @@ class MeasuredEngine:
 
         self.engine.model.prefill_slots_lazy_lg = observe
 
+    def _observe_restores(self, tree):
+        # A segment read may be discarded, or only part of a match may come
+        # from disk. Count the actual chunks accepted by PrefixTree.record.
+        # Keep only their identities so the observer never pins model buffers.
+        get, record = self.disk.get, tree.record
+        self._reads = set()
+
+        def read(*args, **kwargs):
+            segment = get(*args, **kwargs)
+            if segment is not None:
+                self._reads.update(map(id, segment.chunks))
+            return segment
+
+        def accepted(match, *, restored, **kwargs):
+            result = record(match, restored=restored, **kwargs)
+            if restored:
+                count = sum(id(chunk) in self._reads for chunk in match.chunks)
+                self.proof["calls"][-1]["restored_tokens"] += count * tree.chunk_tokens
+            self._reads.clear()
+            return result
+
+        self.disk.get, tree.record = read, accepted
+
     def generate_batch(self, prompts, **kwargs):
         self.proof["prefills"].append([])
-        return self.engine.generate_batch(prompts, **kwargs)
+        call = dict(restored_tokens=0, disk_hit_delta=0)
+        self.proof["calls"].append(call)
+        if self.disk is not None:
+            self._reads.clear()
+            before = self.disk.disk_hits
+        result = self.engine.generate_batch(prompts, **kwargs)
+        if self.disk is not None:
+            call["disk_hit_delta"] = self.disk.disk_hits - before
+            if result.stats["prefix_disk"]["disk_hits"] != self.disk.disk_hits:
+                raise RuntimeError("Inconsistent disk telemetry")
+        return result
 
     def close(self):
         start = perf_counter()
@@ -132,20 +174,45 @@ def launch(chunks, model_dir, width, **cache):
         return result["payload"], json.loads(proof.read_text())
 
 
+def _loads(jobs):
+    """Count engine instances separately from calls, rows and worker launches."""
+    return dict(engine_loads=len(jobs), engine_calls=sum(len(j["calls"]) for j in jobs),
+                load_s=sum(j["load_s"] for j in jobs))
+
+
+def _cache_counts(stats, calls):
+    if len(stats) != len(calls):
+        raise RuntimeError("Incomplete cache probe")
+    for row, call in zip(stats, calls):
+        cached, restored, delta = row["prefix_reused_tokens"], call["restored_tokens"], call["disk_hit_delta"]
+        if (any(type(n) is not int or n < 0 for n in (cached, restored, delta))
+                or restored > cached or (restored and not delta)):
+            raise RuntimeError("Invalid cache counters")
+    return dict(cached_tokens=[row["prefix_reused_tokens"] for row in stats],
+                restored_tokens=[c["restored_tokens"] for c in calls],
+                disk_hit_delta=[c["disk_hit_delta"] for c in calls],
+                disk_hits=[row.get("prefix_disk", {}).get("disk_hits", 0) for row in stats])
+
+
 def cache_probe(model_dir, limit):
-    """Screen native disk reuse between fresh children in a private test directory."""
+    """Compare equal admission demand in four cold children vs one primed process."""
     code = "".join(f"VALUE_{i} = {i}\n" for i in range(320))
     prompt = f"Python code:\n{code}\nprint(6 * 7)\nWhat does this print? Answer only the number."
     changed = prompt.replace("VALUE_0", "FIRST")
     before = _swap_mib()
     children, reference = [], None
+    # The observations used to decide admission may live only in memory.
+    # Each reader below is a new process, including the two post-primer reads.
+    cases = [
+        ("disabled", None, [prompt]),
+        *((f"singleton_{i}", "single", [prompt]) for i in range(1, 5)),
+        ("singleton_reuse", "single", [prompt, changed]),
+        ("admit", "primed", [prompt] * 4),
+        ("reuse", "primed", [prompt, changed]),
+        ("isolated", "isolated", [prompt]),
+    ]
     with tempfile.TemporaryDirectory() as directory:
-        for label, storage, texts in [
-            ("admit", "a", [prompt] * 4),
-            ("reuse", "a", [prompt, changed]),
-            ("isolated", "b", [prompt]),
-            ("disabled", None, [prompt]),
-        ]:
+        for label, storage, texts in cases:
             if check_uma_headroom(6.0) is None:
                 raise RuntimeError("Missing memory measurement")
             options = {} if not storage else dict(prefix_disk_dir=str(Path(directory) / storage),
@@ -155,27 +222,30 @@ def cache_probe(model_dir, limit):
             result, proof = launch(chunks, model_dir, 1, **options)
             elapsed = perf_counter() - start
             stats = result.get("chunk_stats", [result["stats"]])
-            hits = [row["prefix_reused_tokens"] for row in stats]
-            disk = [row.get("prefix_disk", {}).get("disk_hits", 0) for row in stats]
-            if len(result["items"]) != len(texts) or len(hits) != len(texts):
+            if len(result["items"]) != len(texts) or len(stats) != len(texts):
                 raise RuntimeError("Incomplete cache probe")
+            counts = _cache_counts(stats, proof["calls"])
+            cold = label in {"disabled", "singleton_1", "admit", "isolated"}
+            for i, text in enumerate(texts):
+                if (text == changed or (cold and i == 0)) and (
+                    counts["cached_tokens"][i] or counts["disk_hit_delta"][i]
+                ):
+                    raise RuntimeError("Unexpected cache sharing")
             for item in result["items"]:
                 if reference is None:
                     reference = item["token_ids"]
-                if item["text"].strip() != "42" or item["token_ids"] != reference:
+                if not reference or item["text"].strip() != "42" or item["token_ids"] != reference:
                     raise RuntimeError("Cache result differs from cold answer")
             peak = _peak_bytes() + proof["peak_bytes"]
             if peak > limit or _swap_mib() > before:
                 raise RuntimeError("Unsafe cache probe")
-            children.append(dict(label=label, cached_tokens=hits, disk_hits=disk, pid=proof["pid"],
-                                 elapsed_s=elapsed, estimated_peak_bytes=peak))
-    warm, reused, isolated, disabled = children
-    if (len({c["pid"] for c in children}) != len(children) or warm["cached_tokens"][0] != 0
-            or reused["cached_tokens"][1] != 0 or isolated["cached_tokens"] != [0]
-            or disabled["cached_tokens"] != [0]):
-        raise RuntimeError("Unexpected cache sharing or process reuse")
-    return dict(children=children, reuse_observed=reused["cached_tokens"][0] >= 2048
-                and reused["disk_hits"][0] > 0, qualified=False)
+            children.append(dict(label=label, **proof, **counts, elapsed_s=elapsed, estimated_peak_bytes=peak))
+    if len({c["pid"] for c in children}) != len(children):
+        raise RuntimeError("Unexpected process reuse")
+    by_label = {c["label"]: c for c in children}
+    return dict(children=children, **_loads(children),
+                singleton_reuse_observed=by_label["singleton_reuse"]["restored_tokens"][0] >= 2048,
+                reuse_observed=by_label["reuse"]["restored_tokens"][0] >= 2048, qualified=False)
 
 
 def trial(chunks, group, model_dir, width):
@@ -192,7 +262,8 @@ def trial(chunks, group, model_dir, width):
         stats = payload.get("chunk_stats", [payload["stats"]])
         sizes = [len(c) for c in part]
         job["admitted"] = sizes
-        if (job["prefills"] != [[n] for n in sizes] or [s["docs"] for s in stats] != sizes
+        if (job["prefills"] != [[n] for n in sizes] or len(job["calls"]) != len(sizes)
+                or [s["docs"] for s in stats] != sizes
                 or len(payload["items"]) != sum(sizes)):
             raise RuntimeError(f"Admission mismatch: expected {sizes}, got {job['prefills']}")
         job["stats"] = [{k: s[k] for k in ("docs", "mode_used", "kv_i8", "rolling", "prompt_tokens",
@@ -208,7 +279,7 @@ def trial(chunks, group, model_dir, width):
     valid = (all(r["correct"] for r in rows) and len({j["pid"] for j in jobs}) == len(jobs)
              and all(s["mode_used"] == "gpu" and not s["kv_i8"] and not s["prefix_reused_tokens"]
                      for job in jobs for s in job["stats"]))
-    return dict(group=group, configured_width=width, jobs=jobs, rows=rows, valid=valid, peak_bytes=peak,
+    return dict(group=group, configured_width=width, jobs=jobs, **_loads(jobs), rows=rows, valid=valid, peak_bytes=peak,
                 cold_s=jobs[0]["published_s"], elapsed_s=elapsed, swap_delta_mib=swap,
                 available_gib=available, correct_per_s=sum(r["correct"] for r in rows) / elapsed)
 
