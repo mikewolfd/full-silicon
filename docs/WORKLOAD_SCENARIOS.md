@@ -82,7 +82,9 @@ The preview lists the request. A value of `null` for Gemma drafting delegates th
 
 For Gemma E2B, test greedy suffix lookup on one edit and compare it with drafting disabled. The same scenario on a different checkpoint, a sampled request or a batch may follow a different path. For Apple Vision and Ovis, check table cells as well as literal values. A photo of a ledger and its native PDF can follow different routes.
 
-The current Gemma rolling answer pass does not support drafting. If a bounded thinking request needs that pass, inspect `drafting_by_pass.answer` as well as `thinking`. A true overall value means at least one pass drafted. A single-pass result can also report `kv_i8`, which tells you whether the engine used an eight-bit attention cache.
+The current Gemma rolling answer pass does not support drafting. If a bounded thinking request needs that pass, inspect `drafting_by_pass.answer` as well as `thinking`. A true overall value means at least one pass drafted. On single-pass requests, `kv_i8` records the resolved policy. Check `slot_kv_i8` for the allocated cache and `json_layout` for the grammar the decoder opened. Missing observations cannot confirm that a request took effect.
+
+Use the [source and settings comparison](../tests/fixtures/workloads/README.md#compare-sources-fields-and-settings) to inspect original answers, supported fields, and the cases a setting gained or lost. See the [rollback procedure](WORKLOAD_ROLLBACK.md) before moving a gateway with saved jobs between versions.
 
 ### Local catalogs
 
