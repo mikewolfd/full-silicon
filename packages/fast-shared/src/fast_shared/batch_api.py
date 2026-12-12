@@ -479,7 +479,7 @@ class AnthropicBatchJob:
 
 
 class _RotateBatch(RecoveryPending):
-    """A cancelled direct call needs a fresh pass to finalize."""
+    """Resume after restoring a saved group or cancelling a direct call."""
 
 
 class BatchManager:
@@ -725,6 +725,11 @@ class BatchManager:
                 self._count(job, row)
                 # A suspended durable batch retains only committed ordinals.
                 results[index] = None if job.progress else row
+            if entries and job.progress and job.progress.restoring and not job.progress.saved:
+                # Only the original group was prepared on this recovery pass.
+                count = len(job.items if isinstance(job, OpenAIBatchJob) else job.requests)
+                if len(results) < count:
+                    raise _RotateBatch
 
     def _ordered_results(self, job, results):
         if not self.journal:
@@ -1537,7 +1542,8 @@ class BatchManager:
                     body={"error": {"message": "`input` must be a string or list of strings", "type": "invalid_request_error"}},
                 )
                 continue
-            if not texts or len(texts) > self.embed_batch_texts:
+            restoring = job.progress and job.progress.restoring
+            if len(texts) > self.embed_batch_texts or (not texts and not restoring):
                 self._record_openai_item(job, results_by_idx, idx, cid, status_code=400,
                     body={"error": {"message": "Embedding row must be nonempty and within the text limit", "type": "invalid_request_error"}})
                 continue
@@ -1596,6 +1602,14 @@ class BatchManager:
         boundaries = iter(zip(sizes, usage))
         offset = end = 0
         for it_idx, it_cid, req_lbl, it_texts, _ in chunk:
+            if not it_texts:
+                # Older jobs could include an empty row. It owns no vectors
+                # and consumes no usage boundary, even at the end of a chunk.
+                self._record_openai_item(
+                    job, results_by_idx, it_idx, it_cid, status_code=400,
+                    body={"error": {"message": "Embedding row must be nonempty", "type": "invalid_request_error"}},
+                )
+                continue
             if offset == end:
                 width, counts = next(boundaries)
                 end += width
@@ -1787,8 +1801,7 @@ class BatchManager:
         items: list[dict[str, Any]],
         results_by_idx: dict[int, dict[str, Any] | None],
     ) -> Iterator[None]:
-        saved = set(job.progress.saved[0][0]) if job.progress and job.progress.saved else set()
-        grouped: dict[tuple[str, str, bool], list[tuple[int, str, str, list[str], dict[str, Any]]]] = {}
+        grouped: dict[tuple[str, str], list[tuple[int, str, str, list[str], dict[str, Any]]]] = {}
         fallback_items: list[tuple[int, str, str, Any, dict[str, Any]]] = []
 
         for idx, item in pending_rows(job, items, results_by_idx):
@@ -1841,14 +1854,12 @@ class BatchManager:
                         body={"error": {"message": str(exc), "type": "invalid_request_error"}},
                     )
                     continue
-                # Never fill a partially occupied, already submitted group with
-                # later rows, even when their generation options match.
-                key = (mid, sig, idx in saved)
+                key = (mid, sig)
                 grouped.setdefault(key, []).append((idx, cid, str(raw_model or mid), prompts, eff_kw))
             else:
                 fallback_items.append((idx, cid, mid, obj, body))
 
-        for (mid, _, _), entries in grouped.items():
+        for (mid, _), entries in grouped.items():
             obj = self.chat_map[mid]
             extra_key = getattr(obj, "extra_key", None)
             for chunk, prompts, sizes in self._groups(entries, mid, obj, "completions"):

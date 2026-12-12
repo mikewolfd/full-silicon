@@ -181,3 +181,41 @@ def test_image_row_keeps_ineligible_local_path(tmp_path, monkeypatch):
         direct.assert_called_once()
         worker.resolve_client.assert_not_called()
         assert mgr.journal.job_page(bid, 0, 1)[0]["local"] is True
+
+
+@pytest.mark.parametrize("kind", ["completion", "embedding", "legacy-empty"])
+def test_resume_validates_unsent_rows_after_saved_group(tmp_path, kind):
+    embedding = kind != "completion"
+    endpoint = "/v1/embeddings" if embedding else _ENDPOINT
+    bodies = ([{"model": "gemma4", "input": ["A"]}, {"model": "gemma4", "input": []}]
+              if embedding else [{**TEXT, "prompt": "A"}, {**TEXT, "prompt": ["B", "C"]}])
+    saved = [0, 1] if kind == "legacy-empty" else [0]
+    calls = []
+
+    class Resume(Scheduled):
+        def run_chunk(self, **kw):
+            payload = kw["chunk_payload"]
+            state = kw["recovery"].load()
+            calls.append((state["job_id"], payload["embed_req"]["input"] if embedding else payload["prompts"]))
+            result = super().run_chunk(**kw)
+            if embedding:
+                result["chunk_usage"] = [{"prompt_tokens": 1}]
+            return result
+
+    opts = dict(fast_worker_executor=Resume(lambda *_: None), model_batch_targets={"gemma4": _TARGET},
+                chat_batch_chunk_size=1, embedding_engines={"gemma4": _RecordingEmbeddingEngine()})
+    engine = _RecordingChatEngine()
+    with closing(manager(tmp_path, engine, **opts)) as mgr:
+        mgr._ensure_worker_started_locked = lambda: None
+        bid = upload(mgr, bodies, endpoint).batch_id
+        mgr.journal.save_dispatch(bid, saved, {"job_id": "saved", "phase": "attached"})
+
+    with closing(manager(tmp_path, engine, **opts)) as mgr:
+        result = terminal(mgr, bid)
+        assert result["status"] == "completed", result
+        assert calls == [("saved", ["A"])]
+        assert result["request_counts"] == dict(total=2, completed=1, failed=1)
+        good = json.loads(mgr.file_store.read_bytes(result["output_file_id"]))
+        bad = json.loads(mgr.file_store.read_bytes(result["error_file_id"]))
+        assert good["custom_id"] == "0" and good["response"]["status_code"] == 200
+        assert bad["custom_id"] == "1" and bad["response"]["status_code"] == 400
