@@ -274,9 +274,8 @@ def pack_sign_bits_u32(x: np.ndarray) -> np.ndarray:
     n_words = d // 32
     if arr.size == 0:
         return np.empty((*arr.shape[:-1], n_words), dtype=np.uint32)
-    bits = (arr >= 0.0).astype(np.uint32).reshape(*arr.shape[:-1], n_words, 32)
-    shifts = np.arange(32, dtype=np.uint32)
-    return np.ascontiguousarray(np.sum(bits << shifts, axis=-1, dtype=np.uint32), dtype=np.uint32)
+    packed = np.packbits(arr >= 0.0, axis=-1, bitorder="little")
+    return np.ascontiguousarray(packed).view("<u4").astype(np.uint32, copy=False)
 
 
 def unpack_sign_bits_u32(packed_u32: np.ndarray) -> np.ndarray:

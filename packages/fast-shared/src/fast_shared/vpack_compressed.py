@@ -527,6 +527,27 @@ def _mk_tmp_path(directory: Path, prefix: str, suffix: str = ".tmp") -> Path:
     return Path(raw_name)
 
 
+def _rotate_query_cpu(
+    q_f32: np.ndarray,
+    mu_f32: np.ndarray,
+    r1_f32: np.ndarray,
+    r2_f32: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    q2 = np.asarray(q_f32, dtype=np.float32)
+    if q2.ndim == 1:
+        q2 = q2[None, :]
+    q_c = q2 - mu_f32[None, :]
+    q_rot = fwht128x2(q_c, r1_f32, r2_f32)
+    q_sq = np.sum(q_c * q_c, axis=-1, dtype=np.float32)
+    q_raw_sq = np.sum(q2 * q2, axis=-1, dtype=np.float32)
+    q_const = np.where(
+        q_raw_sq < np.float32(1e-12),
+        np.float32(0.5) - np.float32(0.5) * q_sq,
+        np.float32(1.0) - np.float32(0.5) * q_sq,
+    ).astype(np.float32)
+    return q_rot, q_sq, q_const
+
+
 def prepare_queries_cpu(
     q_f32: np.ndarray,
     mu_f32: np.ndarray,
@@ -534,21 +555,8 @@ def prepare_queries_cpu(
     r2_f32: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Center, 2-pass FWHT rotate, sign-pack, and compute sphere constants on CPU."""
-    q2 = np.asarray(q_f32, dtype=np.float32)
-    if q2.ndim == 1:
-        q2 = q2[None, :]
-    q_c = q2 - mu_f32[None, :]
-    q_rot = fwht128x2(q_c, r1_f32, r2_f32)
-    q_bits = pack_sign_bits_u32(q_rot)
-    q_sq = np.sum(q_c * q_c, axis=-1, dtype=np.float32)
-    q_raw_sq = np.sum(q2 * q2, axis=-1, dtype=np.float32)
-    q_norm = np.sqrt(q_sq).astype(np.float32)
-    q_const = np.where(
-        q_raw_sq < np.float32(1e-12),
-        np.float32(0.5) - np.float32(0.5) * q_sq,
-        np.float32(1.0) - np.float32(0.5) * q_sq,
-    ).astype(np.float32)
-    return q_rot, q_bits, q_norm, q_const
+    q_rot, q_sq, q_const = _rotate_query_cpu(q_f32, mu_f32, r1_f32, r2_f32)
+    return q_rot, pack_sign_bits_u32(q_rot), np.sqrt(q_sq), q_const
 
 
 def _build_siftmax_tables_cpu(
@@ -4214,7 +4222,7 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = cand_sc[qi, order]
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
-        q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
+        q_rot, q_sq, q_const = _rotate_query_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
         stage1_k = eff_r if rr_store is not None else eff_k
         if self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
@@ -4269,7 +4277,7 @@ class CompressedVPackIndex:
         else:
             assert self.norms_f16 is not None
             cand_ids_all, cand_sc_all = gw1b_1bq_topk_dense(
-                q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim,
+                pack_sign_bits_u32(q_rot), np.sqrt(q_sq), q_const, self.codes_u32, self.norms_f16, self.dim,
                 k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
             )
         if rr_store is None:

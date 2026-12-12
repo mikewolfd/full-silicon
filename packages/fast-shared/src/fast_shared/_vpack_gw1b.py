@@ -40,13 +40,12 @@ def quantize_query_4bit_planes_cpu(q_rot: np.ndarray) -> tuple[np.ndarray, np.nd
         delta[:, None] > np.float32(0.0),
         np.clip(np.floor((q / safe_delta + np.float32(15.0)) * np.float32(0.5) + np.float32(0.5)), 0.0, 15.0),
         0.0,
-    ).astype(np.uint32)
-    shifts = np.arange(32, dtype=np.uint32)
+    ).astype(np.uint8)
     planes = np.empty((n_q, 4, n_words), dtype=np.uint32)
-    k_blk = k_idx.reshape(n_q, n_words, 32)
     for bp in range(4):
-        bits = (k_blk >> np.uint32(bp)) & np.uint32(1)
-        planes[:, bp, :] = np.sum(bits << shifts, axis=-1, dtype=np.uint32)
+        bits = k_idx & np.uint8(1 << bp)
+        packed = np.packbits(bits, axis=-1, bitorder="little")
+        planes[:, bp, :] = np.ascontiguousarray(packed).view("<u4")
     return np.ascontiguousarray(planes, dtype=np.uint32), np.ascontiguousarray(delta, dtype=np.float32)
 
 

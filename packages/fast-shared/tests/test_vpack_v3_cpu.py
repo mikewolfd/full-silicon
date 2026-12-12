@@ -1679,3 +1679,19 @@ def test_vpack_v3_unbiased_rabitq_pq4d_and_e8_compat_calibration_and_parity(tmp_
 
 
 
+
+
+def test_cpu_bit_packing_wire_order_on_strided_input() -> None:
+    from fast_shared.vpack_compressed import pack_sign_bits_u32, quantize_query_4bit_planes_cpu
+
+    # Populate a strided view. Each pair of 16 coordinates runs through the full 4-bit grid.
+    x = np.empty((2, 256), dtype=np.float32)[:, ::2]
+    x[:] = np.tile(np.arange(-15, 16, 2, dtype=np.float32), 8)
+    planes, delta = quantize_query_4bit_planes_cpu(x)
+    expected = np.array([0xAAAAAAAA, 0xCCCCCCCC, 0xF0F0F0F0, 0xFF00FF00], dtype=np.uint32)
+    np.testing.assert_array_equal(planes, np.broadcast_to(expected[None, :, None], (2, 4, 4)))
+    np.testing.assert_array_equal(delta, [1, 1])
+    x[:, :4] = [0.0, -0.0, np.nan, -np.inf]
+    words = pack_sign_bits_u32(x)
+    np.testing.assert_array_equal(words[:, 0], np.array([0xFF00FF03] * 2, dtype=np.uint32))
+    np.testing.assert_array_equal(words[:, 1:], np.full((2, 3), 0xFF00FF00, dtype=np.uint32))
