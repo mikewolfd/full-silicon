@@ -139,11 +139,14 @@ def _prepare(
             raise RuntimeError("unapproved remote batch worker placement")
     elif not executor._pin_local_node(client, require):
         raise RuntimeError("cannot confirm local batch worker placement")
+    if not payload.get("_model_stamp"):
+        raise ValueError("Missing verified batch model")
     if not state:
         tag = uuid.uuid4().hex
         recovery.checkpoint(
             state, phase="prepared", tag=tag, deadline=recovery.deadline,
             coordinator=client.base_url, remote=remote, payload_sha256=_digest(payload),
+            model_stamp=payload.get("_model_stamp"),
             input=str(work_dir.absolute() / f"fw_chunk_in_{tag}.json"),
             output=str(work_dir.absolute() / f"fw_chunk_out_{tag}.json"),
             job_id=None, deduplicated=None, node_id=None, lease_token=0,
@@ -163,7 +166,7 @@ def _prepare(
         _write(Path(state["input"]), json.dumps(payload, ensure_ascii=False).encode())
     spec = executor._chunk_spec(
         batch_id, model_id, target, require, bundle_id, Path(state["input"]), Path(state["output"]),
-        grouped="chunk_sizes" in payload,
+        grouped="chunk_sizes" in payload, verified=True,
         tags=["full-silicon-batch", tag], dedupe_key=tag, retries=0,
         retry_on_lease_loss=False, rerun_on_contention=0, preemptible=False,
     )
@@ -305,6 +308,8 @@ def _poll(
 def _decode(state: dict, data: bytes) -> dict:
     result = json.loads(data)
     expected = {**_identity(state), "job_id": state["job_id"], "node_id": state["node_id"]}
+    if state.get("model_stamp"):
+        expected["verified_model_stamp"] = state["model_stamp"]
     proof = result.pop("_worker", None) if isinstance(result, dict) else None
     if isinstance(proof, dict) and "lease_token" in proof:
         expected["lease_token"] = state["lease_token"]
@@ -362,8 +367,17 @@ def run_recoverable(
     if recovery.shutdown.is_set():
         raise RecoveryPending("gateway shutting down")
     payload = _json_safe(chunk_payload)
-    if state and (state["payload_sha256"] != _digest(payload) or state["deadline"] != recovery.deadline):
-        raise RecoveryPending("journalled worker request has changed")
+    # A byte-identical rollback can have a new inode. Reconcile existing work
+    # with its exact original payload. Only fresh submissions use a new stamp.
+    if state:
+        stamp = payload.get("_model_stamp")
+        if state.get("model_stamp") and stamp:
+            payload["_model_stamp"] = state["model_stamp"]
+        if state["payload_sha256"] != _digest(payload) or state["deadline"] != recovery.deadline:
+            raise RecoveryPending("journalled worker request has changed")
+        if state["phase"] == "prepared" and stamp != state.get("model_stamp"):
+            payload["_model_stamp"] = stamp
+            recovery.checkpoint(state, model_stamp=stamp, payload_sha256=_digest(payload))
     if state.get("phase") == "terminal":
         return _result(state)
     if cancel.is_set() or time.time() >= recovery.deadline:

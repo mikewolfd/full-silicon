@@ -13,6 +13,7 @@ import mlx.nn as nn
 import numpy as np
 
 from .grammar import GrammarHelper
+from .paths import DEFAULT_MTP_DRAFTER_REPO, DEFAULT_QAT_MTP_DRAFTER_REPO, resolve_mtp_drafter_dir
 from .kernels import (
     fused_geglu_split,
     fused_norm_add_norm,
@@ -42,8 +43,6 @@ from .speculative import (
     _update_ngrams_from_tail,
 )
 
-DEFAULT_MTP_DRAFTER_REPO: str = "google/gemma-4-E2B-it-assistant"
-DEFAULT_QAT_MTP_DRAFTER_REPO: str = "google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant"
 DEFAULT_MTP_TOP_K: int = 32
 MAX_MTP_BATCH_SIZE: int = 4
 MAX_CONSTRAINED_MTP_BATCH_SIZE_APPLE9: int = 2
@@ -149,47 +148,6 @@ def recommended_mtp_draft_k(
             return 3
         return 3 if has_grammar else 4
     return 2
-
-
-def _has_drafter_weights(cand: Path) -> bool:
-    return cand.is_dir() and any(cand.glob("model*.safetensors"))
-
-
-def resolve_mtp_drafter_dir(
-    drafter_repo_or_dir: str | Path = DEFAULT_MTP_DRAFTER_REPO,
-    *,
-    local_files_only: bool = True,
-) -> Path:
-    """Resolve local checkpoint directory or HuggingFace cache snapshot for the Gemma-4 E2B MTP assistant."""
-    p = Path(drafter_repo_or_dir).expanduser()
-    if _has_drafter_weights(p):
-        return p.resolve()
-    from huggingface_hub import snapshot_download
-
-    repo_str = str(drafter_repo_or_dir)
-    candidates = (
-        [repo_str, DEFAULT_MTP_DRAFTER_REPO]
-        if (local_files_only and repo_str == DEFAULT_QAT_MTP_DRAFTER_REPO)
-        else [repo_str]
-    )
-    last_err: Exception | None = None
-    for cand_repo in candidates:
-        try:
-            snap = Path(
-                snapshot_download(
-                    cand_repo,
-                    allow_patterns=["*.safetensors", "config.json"],
-                    local_files_only=local_files_only,
-                )
-            )
-            if _has_drafter_weights(snap):
-                return snap
-            last_err = FileNotFoundError(f"Missing model*.safetensors in {snap}")
-        except Exception as exc:
-            last_err = exc
-    if last_err is not None:
-        raise last_err
-    raise FileNotFoundError(f"Unable to resolve MTP drafter: {drafter_repo_or_dir}")
 
 
 def draft_scan_top_k(

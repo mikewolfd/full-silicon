@@ -57,6 +57,7 @@ from fast_shared.worker_bridge import (
 )
 from fast_shared.cache_usage import client_stats
 from fast_shared.batch_journal import BatchJournal, FileRecord, JournalError, JournalFull
+from fast_shared.batch_identity import binding, digest, expected_stamp
 from fast_shared.batch_recovery import (
     PRIVATE_INPUT, PRIVATE_RESULTS, Progress, cleanup_committed, execution_identity, pending_rows,
     publish_turn, read_results, snapshot_previous,
@@ -598,7 +599,7 @@ class BatchManager:
                         self._retire(bid)
                         del jobs[bid]
 
-    def _admit(self, job, now, items, input_id):
+    def _admit(self, job, now, items, input_id, identity):
         self._expire_terminal()
         opts = {}
         endpoint = getattr(job, "endpoint", None)
@@ -609,7 +610,7 @@ class BatchManager:
         self.journal.create_batch(
             job.batch_id, protocol="openai" if endpoint else "messages", input_file_id=input_id,
             custom_ids=[item["custom_id"] for item in items], options=opts,
-            identity=execution_identity(self, items, embeddings=endpoint == "/v1/embeddings"),
+            identity=identity,
             created_at=now, expires_at=now + 86400,
             # Serialized rows, response turns and up to two output files.
             reserve_bytes=4 * self.file_store.max_file_bytes,
@@ -763,10 +764,13 @@ class BatchManager:
                 job.canceled_count = job.expired_count = 0
         if len(results) == len(items) and not progress.saved:
             return results
+        if job.cancel_event.is_set() or time.time() >= record.expires_at:
+            progress.cancel(self.fast_worker_executor)
+            return results
         changed = execution_identity(
             self, items, embeddings=record.options.get("endpoint") == "/v1/embeddings",
         ) != record.identity
-        if job.cancel_event.is_set() or changed or time.time() >= record.expires_at:
+        if changed or job.cancel_event.is_set() or time.time() >= record.expires_at:
             progress.cancel(self.fast_worker_executor)
             if changed and not job.cancel_event.is_set():
                 raise JournalError("Batch execution configuration changed")
@@ -936,7 +940,33 @@ class BatchManager:
     def _direct_slot(self, job, model_id, obj):
         if self._requires_worker(model_id, obj):
             raise RuntimeError("This model requires fast-worker for batch inference")
-        return self._checked_lock(job, self._direct_lock)
+        return self._model_lock(job, self._direct_lock, model_id)
+
+    def _verified_model(self, job, mid):
+        if not job.progress:
+            return None
+        record = job.progress.record
+        sources = self.emb_map if record.options.get("endpoint") == "/v1/embeddings" else self.chat_map
+        obj = sources[mid]
+        target = self._resolve_chunk_target(mid, obj)
+        model = binding(getattr(obj, "engine", obj), target)
+        if model.identity != record.identity["model_sha256"].get(digest(mid)):
+            raise JournalError("Batch model or pack policy changed")
+        return model
+
+    @contextmanager
+    def _model_lock(self, job, lock, mid):
+        with self._checked_lock(job, lock):
+            if not job.progress:
+                yield
+                return
+            stamp = self._verified_model(job, mid).stamp
+            self._before_direct(job)
+            token = expected_stamp.set(stamp)
+            try:
+                yield
+            finally:
+                expected_stamp.reset(token)
 
     def _execute_generate_chunk(
         self,
@@ -959,6 +989,7 @@ class BatchManager:
             if resumed and target is None:
                 raise RecoveryPending("Cannot resume without the original target")
             if (resumed or client is not None) and target is not None:
+                model = self._verified_model(job, model_id)
                 raw_out = self.fast_worker_executor.run_chunk(
                     batch_id=job.batch_id,
                     model_id=model_id,
@@ -967,6 +998,7 @@ class BatchManager:
                         **({"chunk_sizes": sizes} if len(sizes) > 1 else {}),
                         "kind": kind,
                         "factory": target.factory,
+                        **(model.worker_fields() if model else {}),
                         "factory_kwargs": target.factory_kwargs,
                         "model_name": model_id,
                         "prompts": prompts,
@@ -983,7 +1015,7 @@ class BatchManager:
             raise RuntimeError("Grouped generation requires a worker")
         engine = getattr(obj, "engine", obj)
         lock = self.chat_locks[model_id]
-        with self._direct_slot(job, model_id, obj), self._checked_lock(job, lock):
+        with self._direct_slot(job, model_id, obj), self._model_lock(job, lock, model_id):
             res = engine.generate_batch(prompts, **kw)
             clear_mlx_arena(256)
             return self._generation_results(res, sizes, [getattr(res, "stats", None)], row_widths)
@@ -1006,6 +1038,7 @@ class BatchManager:
             if resumed and target is None:
                 raise RecoveryPending("Cannot resume without the original target")
             if (resumed or client is not None) and target is not None:
+                model = self._verified_model(job, model_id)
                 raw_out = self.fast_worker_executor.run_chunk(
                     batch_id=job.batch_id,
                     model_id=model_id,
@@ -1014,6 +1047,7 @@ class BatchManager:
                         **({"chunk_sizes": sizes} if len(sizes) > 1 else {}),
                         "kind": "embeddings",
                         "factory": target.factory,
+                        **(model.worker_fields() if model else {}),
                         "factory_kwargs": target.factory_kwargs,
                         "model_name": model_id,
                         "embed_req": embed_req,
@@ -1110,10 +1144,12 @@ class BatchManager:
             items=items,
             total_count=len(items),
         )
+        # Never hold the cancellation lock during the first weight scan.
+        identity = execution_identity(self, items, embeddings=endpoint == "/v1/embeddings") if self.journal else None
         with self._lock:
             self._ensure_worker_started_locked()
             if self.journal:
-                self._admit(job, now, items, input_file_id)
+                self._admit(job, now, items, input_file_id, identity)
             self._openai_batches[batch_id] = job
             self._openai_batches.move_to_end(batch_id)
             while not self.journal and len(self._openai_batches) > self.max_batches:
@@ -1202,6 +1238,7 @@ class BatchManager:
             requests=parsed,
             processing_count=len(parsed),
         )
+        identity = execution_identity(self, parsed) if self.journal else None
         with self._lock:
             self._ensure_worker_started_locked()
             if self.journal:
@@ -1209,7 +1246,7 @@ class BatchManager:
                 data = json.dumps(parsed, ensure_ascii=False).encode()
                 source = self.journal.create_file(data, filename="messages.json", purpose=PRIVATE_INPUT)
                 try:
-                    self._admit(job, int(now_epoch), parsed, source.file_id)
+                    self._admit(job, int(now_epoch), parsed, source.file_id, identity)
                 except Exception:
                     self.journal.delete_file(source.file_id)
                     raise
@@ -1771,7 +1808,7 @@ class BatchManager:
                 job.hardware_batch_calls += 1
             try:
                 # Multimodal and adapter-only rows cannot use the text worker.
-                with self._checked_lock(job, self._direct_lock):
+                with self._model_lock(job, self._direct_lock, mid):
                     st, payload, _ = dispatch_chat_completion(
                         obj, body, model_name=mid, lock=self._checked_lock(job, self.chat_locks[mid]),
                     )
@@ -2058,7 +2095,7 @@ class BatchManager:
                 job.hardware_batch_calls += 1
             try:
                 # Multimodal and adapter-only rows cannot use the text worker.
-                with self._checked_lock(job, self._direct_lock):
+                with self._model_lock(job, self._direct_lock, mid):
                     st, payload, _, _ = dispatch_responses_request(
                         obj,
                         body,
@@ -2222,7 +2259,7 @@ class BatchManager:
                 job.hardware_batch_calls += 1
             try:
                 # Multimodal and adapter-only rows cannot use the text worker.
-                with self._checked_lock(job, self._direct_lock):
+                with self._model_lock(job, self._direct_lock, mid):
                     res = dispatch_anthropic_messages(
                         obj,
                         params,

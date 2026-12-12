@@ -449,6 +449,7 @@ class _WorkerHandle:
     default_mode: str
     load_sec: float
     worker_mem: dict[str, float]
+    model_stamp: str | None = None
     prefix_tree_count: int = 0
     prefix_chunk_tokens: int = 256
     has_disk_store: bool = False
@@ -815,6 +816,11 @@ class SubprocessIdleEngineManager:
         if self._env_override:
             eff_env.update(self._env_override)
         eff_env.setdefault("PYTHONUNBUFFERED", "1")
+        from .batch_identity import expected_stamp
+
+        eff_env.pop("FAST_BATCH_EXPECTED_STAMP", None)
+        if expected_stamp.get() is not None:
+            eff_env["FAST_BATCH_EXPECTED_STAMP"] = expected_stamp.get()
 
         t0 = time.perf_counter()
         proc = subprocess.Popen(
@@ -924,6 +930,7 @@ class SubprocessIdleEngineManager:
             default_mode=str(payload.get("default_mode", "gpu") or "gpu"),
             load_sec=spawn_sec,
             worker_mem=dict(payload.get("mem") or {}),
+            model_stamp=payload.get("model_stamp"),
             prefix_tree_count=pt_count,
             prefix_chunk_tokens=pt_ct if pt_ct > 0 else 256,
             has_disk_store=pt_has_disk,
@@ -1098,6 +1105,16 @@ class SubprocessIdleEngineManager:
             handle.stderr_thread.join(timeout=2.0)
 
     def _acquire_worker_lease(self) -> _WorkerHandle:
+        from .batch_identity import expected_stamp, verify_factory
+
+        verify_factory(self._factory, self._factory_kwargs, expected_stamp.get())
+        handle = self._lease_worker()
+        if expected_stamp.get() is not None and expected_stamp.get() != handle.model_stamp:
+            self._release_worker_lease(handle)
+            raise RuntimeError("Loaded worker does not match the admitted batch model")
+        return handle
+
+    def _lease_worker(self) -> _WorkerHandle:
         """Acquire an active-request lease on a live worker, performing single-flight spawn if needed."""
         while True:
             should_spawn = False
@@ -1988,8 +2005,12 @@ def _run_worker_main(
     prefix_disk_dir: str | None = None,
     prefix_disk_budget_mb: int = 2048,
 ) -> int:
-    # Reserve original stdout solely for marker-prefixed IPC frames so stray prints never corrupt IPC.
-    ipc_out = sys.stdout
+    # Native libraries can write a warning without a newline directly to fd 1.
+    # Give IPC its own pipe descriptor before importing the engine. Redirect
+    # both Python and native diagnostics away from ready and result frames.
+    sys.stdout.flush()
+    ipc_out = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
     ipc_lock = threading.Lock()
 
@@ -2005,7 +2026,17 @@ def _run_worker_main(
         if not isinstance(kwargs, dict):
             raise ValueError("--factory-kwargs-json must decode to a JSON object")
         factory_fn = _resolve_factory_spec(factory_spec)
-        engine = factory_fn(**kwargs)
+        from fast_shared.batch_identity import load_engine, startup_stamp
+
+        stamp = startup_stamp(factory_spec, kwargs)
+        required = os.environ.pop("FAST_BATCH_EXPECTED_STAMP", None)
+        if required and stamp != required:
+            raise RuntimeError("Batch model changed before local worker startup")
+        # A preload or interactive call may become the first batch worker.
+        durable = os.environ.pop("FAST_BATCH_DURABLE", None) == "1"
+        engine = load_engine(factory_fn, kwargs, stamp if durable else required)
+        if stamp and stamp != startup_stamp(factory_spec, kwargs):
+            stamp = None
         if prefix_disk_dir:
             from fast_shared.server import attach_prefix_disk_store
 
@@ -2060,6 +2091,7 @@ def _run_worker_main(
     _emit(
         {
             "event": "ready",
+            "model_stamp": stamp,
             "pid": os.getpid(),
             "load_sec": load_sec,
             "model_name": str(getattr(engine, "model_name", "fast-subprocess-engine") or "fast-subprocess-engine"),

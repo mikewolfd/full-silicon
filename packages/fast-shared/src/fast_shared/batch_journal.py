@@ -398,8 +398,11 @@ class BatchJournal:
             if not row:
                 return None
             fields = dict(row)
-            for k in ("options", "identity"):
-                fields[k] = json.loads(fields[k])
+            fields["options"] = json.loads(fields["options"])
+            # A legacy record can lack identity. Keep completed rows readable
+            # and let recovery refuse pending execution without proof.
+            identity = json.loads(fields["identity"] or "{}")
+            fields["identity"] = identity if isinstance(identity, dict) else {}
             return BatchRecord(**fields)
 
     def _require(self, batch_id: str) -> BatchRecord:

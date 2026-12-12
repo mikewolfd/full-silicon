@@ -102,6 +102,7 @@ def test_forced_worker_does_not_fall_back_when_target_exists(tmp_path):
 
 @pytest.mark.parametrize("following_size", [2, 1])
 def test_restart_preserves_submitted_scalar_group_and_batch_size(tmp_path, following_size):
+    from fast_shared.batch_identity import binding
     from fast_shared.batch_worker import _digest
     from fast_shared.server import _UNSET, _completion_kwargs
 
@@ -110,6 +111,7 @@ def test_restart_preserves_submitted_scalar_group_and_batch_size(tmp_path, follo
     second = {**TEXT, "prompt": "second", "batch_size": following_size}
     original = {
         "kind": "completions", "factory": _TARGET.factory, "factory_kwargs": {},
+        **binding(engine, _TARGET).worker_fields(),
         "model_name": "gemma4", "prompts": ["first"], "gen_kwargs": _completion_kwargs(first, engine, _UNSET),
     }
     worker = Echo(lambda *_: None)

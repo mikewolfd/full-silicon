@@ -63,6 +63,7 @@ def test_stop_while_waiting_for_direct_slot(tmp_path, second, stop):
             return super().generate_batch(prompts, **kw)
 
     class Fallback:
+        batch_model_identity = "stateless-fallback-v1"
         calls = 0
 
         def handle_chat_completion(self, req, **kw):

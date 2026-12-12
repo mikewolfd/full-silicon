@@ -148,6 +148,7 @@ class _RecordingChatEngine:
     """Pure-CPU deterministic chat + multimodal mock engine tracking batch sizes & kwargs."""
 
     model_name = "mock-chat-v1"
+    batch_model_identity = "stateless-chat-v1"
     default_mode = "gpu"
     ane_available = False
 
@@ -295,6 +296,7 @@ class _MockEmbeddingTokenizer:
 
 
 class _RecordingEmbeddingEngine:
+    batch_model_identity = "stateless-embed-v1"
     model_name = "mock-embed-v1"
     dim = 4
     max_dim = 4

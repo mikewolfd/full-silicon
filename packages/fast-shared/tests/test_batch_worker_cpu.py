@@ -25,7 +25,7 @@ from fast_worker.models import NodeCapabilities
 
 
 class Recorder:
-    def __init__(self, log):
+    def __init__(self, log, model_dir):
         with open(log, "a") as handle:
             handle.write("load\n")
 
@@ -49,13 +49,21 @@ def case(tmp_path):
             threading.Event(), int(time.time()) + 60,
         )
         log = tmp_path / "loads"
-        target = BatchChunkTarget(f"{__name__}:Recorder", {"log": str(log)}, profile="cpu", approx_ram_gb=1)
+        from fast_shared.batch_identity import model_proof
+
+        weights = tmp_path / "model"
+        weights.mkdir()
+        (weights / "weights").write_bytes(b"test weights")
+        target = BatchChunkTarget(f"{__name__}:Recorder", {"log": str(log), "model_dir": str(weights)},
+                                  profile="cpu", approx_ram_gb=1)
         cancel = threading.Event()
 
         def run():
+            content, stamp = model_proof(target.factory, target.factory_kwargs)
             return executor.run_chunk(
                 batch_id="batch1", model_id="m1", target=target, work_dir=tmp_path,
                 chunk_payload={"kind": "chat", "factory": target.factory,
+                               "_model_stamp": stamp, "_model_sha256": content,
                                "factory_kwargs": target.factory_kwargs, "prompts": ["ok"]},
                 cancel_event=cancel, recovery=recovery,
             )
@@ -220,6 +228,7 @@ def test_remote_download_interrupted_then_reopened_locally(case):
     job = _claim(c)
     assert job.spec.bundle_id and job.spec.sync_mode == "bundle"
     identity = {k: state[k] for k in ("tag", "deadline", "payload_sha256", "job_id")}
+    identity["verified_model_stamp"] = state["model_stamp"]
     data = json.dumps({"_worker": {**identity, "node_id": "node", "lease_token": job.fencing_token}, "kind": "chat"}).encode()
     c.http.upload_artifact(job.job_id, "chunk_out.json", data, node_id="node", fencing_token=job.fencing_token)
     c.http.complete_job(job.job_id, "node", job.fencing_token, state="succeeded")
@@ -430,6 +439,7 @@ def test_real_http_artifact_archive(case, durable, extra):
             state = c.recovery.load()
             body["_worker"] = {**{k: state[k] for k in ("tag", "deadline", "payload_sha256")},
                                "node_id": "node", "job_id": job.job_id, "lease_token": job.fencing_token}
+            body["_worker"]["verified_model_stamp"] = state["model_stamp"]
             if extra == "unfenced":
                 del body["_worker"]["lease_token"]
         if extra != "missing":
@@ -490,3 +500,51 @@ def test_matching_coordinator_url_does_not_authorize_an_upload(case, monkeypatch
     c.client.upload_bundle.assert_not_called()
     c.client.submit_job.assert_not_called()
     c.client.submit_job_result.assert_not_called()
+
+
+def test_verified_prepared_request_refreshes_stamp_only_before_submit(case):
+    c = case
+    c.executor.before_local_submit_hook = lambda *_: c.recovery.shutdown.set()
+    with pytest.raises(RecoveryPending):
+        c.run()
+    old = c.recovery.load()
+    assert old["phase"] == "prepared"
+    c.client.submit_job_result.assert_not_called()
+    c.executor.before_local_submit_hook = None
+    c.recovery.shutdown.clear()
+    file = c.weights / "weights"
+    file.rename(c.tmp_path / "saved")
+    file.write_bytes((c.tmp_path / "saved").read_bytes())
+    state = _interrupt(c)
+    assert state["model_stamp"] != old["model_stamp"]
+    job = _claim(c)
+    assert "--verify-batch-model" in job.cmd
+    _finish(c, job)
+    file.unlink()
+    (c.tmp_path / "saved").rename(file)
+    assert c.run()["items"][0]["text"] == "ok"
+    assert c.recovery.load()["model_stamp"] == state["model_stamp"]
+    c.client.submit_job_result.assert_called_once()
+    assert c.log.read_text() == "load\n"
+
+
+@pytest.mark.parametrize("restored", [True, False])
+def test_replacement_after_submission_before_claim(case, restored):
+    c = case
+    state = _interrupt(c)
+    file = c.weights / "weights"
+    replacement = c.tmp_path / "replacement"
+    replacement.write_bytes(file.read_bytes() if restored else b"fake weights")
+    replacement.replace(file)
+    job = _claim(c)
+    if restored:
+        _finish(c, job)
+        assert c.run()["items"][0]["text"] == "ok"
+        assert c.recovery.load()["model_stamp"] == state["model_stamp"]
+        assert c.log.read_text() == "load\n"
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            _finish(c, job)
+        assert not c.log.exists()
+        assert not Path(state["output"]).exists()
+    c.client.submit_job_result.assert_called_once()

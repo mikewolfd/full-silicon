@@ -58,6 +58,7 @@ class TinySubprocMockEngine:
     ) -> None:
         # Deliberately emit noisy stdout & stderr to verify IPC framing immunity.
         print("NOISY_STDOUT_BANNER_SHOULD_NOT_BREAK_IPC", flush=True)
+        os.write(1, b"native warning without a newline before ready")
         print("NOISY_STDERR_WARNING_SHOULD_NOT_BREAK_IPC", file=sys.stderr, flush=True)
         if startup_delay_sec > 0.0:
             time.sleep(float(startup_delay_sec))
@@ -78,6 +79,7 @@ class TinySubprocMockEngine:
 
     def generate_batch(self, prompts: Sequence[Any], **kwargs: Any) -> Any:
         print("STRAY_BATCH_STDOUT_NOISE", flush=True)
+        os.write(1, b"native warning without a newline before result")
         delay = float(kwargs.get("batch_delay_sec", self.batch_delay_sec))
         if delay > 0.0:
             time.sleep(delay)

@@ -2906,6 +2906,12 @@ class FastGemma4Model:
             except Exception:
                 pass
 
+        # A durable first load must not change the admitted checkpoint by
+        # publishing a new cache. Standalone loads retain their normal cache.
+        from fast_shared.batch_identity import derived_cache_dir
+
+        cache_dir = derived_cache_dir(cache_dir)
+        cache_json = cache_dir / cache_json.name
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp_dir = Path(tempfile.mkdtemp(prefix=".ple_build.", dir=str(cache_dir)))
         try:
