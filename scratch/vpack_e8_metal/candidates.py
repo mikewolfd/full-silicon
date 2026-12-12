@@ -180,7 +180,7 @@ def score(q, qc, c, s):
     lanes = 16 if (dim // 16) % 16 == 0 else 8
     rows_per_sg = 16 * 32 // lanes
     groups = (n + rows_per_sg - 1) // rows_per_sg
-    return kernel("score", dim)(
+    return kernel("score", dim)(  # guard: allow-fp32 — retrieval rank scores match the production ABI
         inputs=[q, qc, c, s],
         output_shapes=[(n,)],
         output_dtypes=[mx.float32],
