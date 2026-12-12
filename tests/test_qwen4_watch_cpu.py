@@ -40,7 +40,7 @@ Path({str(pids)!r}).write_text(f"{{os.getpid()}} {{child.pid}}")
 child.wait()
 Path({str(later)!r}).touch()
 """
-    def scan(_):
+    def scan(_, _watch):
         if pids.exists():
             if issue == "host_wired_missing":
                 wired["unavailable"] += 1
@@ -70,7 +70,7 @@ Path({str(later)!r}).touch()
 
 
 def test_clean_worker_and_final_scan(monkeypatch, signals):
-    monkeypatch.setattr(watch, "_contenders", lambda _: 0)
+    monkeypatch.setattr(watch, "_contenders", lambda *_: 0)
     code = 'import sys; open(sys.argv[-1], "w").write(\'{"done":true}\')'
     worker, report = watch.run_watched([sys.executable, "-c", code], *signals)
     assert worker["payload"] == {"done": True}
@@ -78,7 +78,7 @@ def test_clean_worker_and_final_scan(monkeypatch, signals):
 
 
 def test_stale_during_preflight_scan_prevents_launch(monkeypatch, signals):
-    def scan(_):
+    def scan(_, _watch):
         signals[1]["last_sample_ns"] -= 2_000_000_000
         return 0
 
@@ -114,7 +114,7 @@ time.sleep(30)
     monkeypatch.setattr(pressure, "sample", lambda: dict(used_bytes=0, pageouts=1, swapouts=0))
     wired = dict(samples=2, unavailable=0, peak_bytes=4, limit_bytes=10, last_sample_ns=time.monotonic_ns())
     monkeypatch.setattr(qwen4_startup, "monitor_wired", lambda _: nullcontext(wired))
-    monkeypatch.setattr(qwen4_watch, "_contenders", lambda _: int(pid_file.exists()))
+    monkeypatch.setattr(qwen4_watch, "_contenders", lambda *_: int(pid_file.exists()))
 
     @contextmanager
     def lock(**kwargs):
@@ -131,3 +131,13 @@ time.sleep(30)
     assert receipt["lock"]["finalized"] and receipt["watch"]["launched"]
     assert receipt["reasons"] == ["live_contention", "interrupted"]
     assert not receipt["deployment_approved"]
+
+
+def test_contention_receipt_excludes_command_and_pid(monkeypatch, signals):
+    probe = SimpleNamespace(list_processes=lambda: [SimpleNamespace(pid=os.getpid())])
+    scan = SimpleNamespace(contender_count=2, categories=["os_indexing_or_backup"], contenders=["sensitive"])
+    monkeypatch.setattr(watch, "create_telemetry_probe", lambda **_: probe)
+    monkeypatch.setattr(watch, "scan_quiescence", lambda **_: scan)
+    worker, report = watch.run_watched(["never-launch"], *signals)
+    assert worker is None and not report["launched"] and report["max_contenders"] == 2
+    assert report["categories"] == ["os_indexing_or_backup"] and "sensitive" not in str(report)

@@ -15,15 +15,19 @@ class _Interrupt(Exception):
     """Propagate through process group teardown before recording a refusal."""
 
 
-def _contenders(probe):
+def _contenders(probe, watch):
     processes = probe.list_processes()
     if not any(p.pid == os.getpid() for p in processes):
         return None
     # The worker and all its descendants share this job's reservation.
-    return scan_quiescence(
+    scan = scan_quiescence(
         processes=processes, managed_pids=(os.getpid(),), active_gpu_jobs=1,
         legacy_lock_held_by_self=True,
-    ).contender_count
+    )
+    # Keep only the fixed scheduler categories. Commands and PIDs stay local.
+    if scan.contender_count:
+        watch["categories"] = scan.categories
+    return scan.contender_count
 
 
 def run_watched(cmd, counters, wired, *, timeout_sec=210):
@@ -49,7 +53,7 @@ def run_watched(cmd, counters, wired, *, timeout_sec=210):
             raise _Interrupt(issue)
         previous = point
         try:
-            count = _contenders(probe)
+            count = _contenders(probe, watch)
         except Exception as exc:
             raise _Interrupt("contention_unavailable") from exc
         if count is None:
