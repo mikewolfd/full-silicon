@@ -951,7 +951,7 @@ def test_fastscan_q_chunk_boundary_and_parallel_topk_heap_merge() -> None:
         assert float(np.max(np.abs(l5_fs[qi] - l5_ref[qi, exp_f]))) <= 2e-5
 
 
-def test_fastscan_nan_and_inf_query_propagation_and_topk_safety() -> None:
+def test_fastscan_nan_and_inf_query_propagation_and_topk_safety(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify NaN/±Inf queries never trigger llrint/comparator UB, propagate NaN in dense scores,
     and produce empty (-1, -1e30) Top-K results with zero bogus finite hits across all backends."""
     rng = np.random.default_rng(8803)
@@ -1011,19 +1011,15 @@ def test_fastscan_nan_and_inf_query_propagation_and_topk_safety() -> None:
     docs = _unit_vecs(rng, 48, 128)
     idx_rr = CompressedVPackIndex.build(docs, codec="l5_r4", include_rerank_fp16=True, use_metal=False)
     import fast_shared.vpack_compressed as vc
-    orig_prep = vc.prepare_queries_cpu
+    original_rotate = vc.fwht128x2
 
-    def _prep_first_nan(q2, mu, r1, r2):
-        qr, qb, qn, qconst = orig_prep(q2, mu, r1, r2)
-        qr = qr.copy()
-        qr[0, 5] = np.nan
-        return qr, qb, qn, qconst
+    def rotate_first_nan(centered, r1, r2):
+        rotated = original_rotate(centered, r1, r2)
+        rotated[0, 5] = np.nan
+        return rotated
 
-    vc.prepare_queries_cpu = _prep_first_nan  # type: ignore[assignment]
-    try:
-        ti_rr, ts_rr = idx_rr.search_dense(np.vstack([docs[0], docs[3]]), k=4, use_metal=False)
-    finally:
-        vc.prepare_queries_cpu = orig_prep  # type: ignore[assignment]
+    monkeypatch.setattr(vc, "fwht128x2", rotate_first_nan)
+    ti_rr, ts_rr = idx_rr.search_dense(np.vstack([docs[0], docs[3]]), k=4, use_metal=False)
     assert np.all(ti_rr[0] == -1) and np.all(ts_rr[0] == np.float32(-1e30))
     assert int(ti_rr[1, 0]) == 3 and np.isfinite(ts_rr[1, 0])
 
