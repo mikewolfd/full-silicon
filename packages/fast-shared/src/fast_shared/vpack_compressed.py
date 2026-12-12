@@ -1191,7 +1191,8 @@ def _q_center_fwht_rotate_metal(q: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any,
     validate_v3_dim(dim)
     if not n:
         return mx.zeros((0, dim), mx.float32), mx.zeros((0,), mx.float32)  # guard: allow-fp32
-    rot, const = _build_q_center_fwht_pack_kernel(dim, rotate_only=True)(
+    # Dense scorers consume FP32 rotations and constants from the original packed kernel.
+    rot, const = _build_q_center_fwht_pack_kernel(dim, rotate_only=True)(  # guard: allow-fp32
         inputs=[q.astype(mx.float32), mu, r1, r2],  # guard: allow-fp32
         output_shapes=[(n, dim), (n,)],
         output_dtypes=[mx.float32, mx.float32],  # guard: allow-fp32
