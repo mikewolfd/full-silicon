@@ -66,6 +66,7 @@ from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
     _UNSET,
+    _before_adapter_dispatch,
     _filter_supported_kwargs,
     _completion_kwargs,
     _gen_kwargs,
@@ -766,7 +767,9 @@ class BatchManager:
             # A direct call has no coordinator to reattach to. Preserve prior
             # rows, report the uncertain group and resume only untouched rows.
             progress.members = progress.saved[0][0]
-            progress.local = True
+            # A prior recovery may have marked the local call terminal, then
+            # exited before publishing. Keep that unknown outcome intact.
+            progress.local = progress.state["phase"] == "running"
             message = "Local execution interrupted before results were saved. The request was not repeated."
             for idx in progress.members:
                 cid = items[idx]["custom_id"]
@@ -938,7 +941,16 @@ class BatchManager:
         # direct batch slot. Recheck immediately before using the model.
         with lock:
             self._before_direct(job, ordinal)
-            yield
+            if ordinal is None:
+                yield
+                return
+            # Fallback adapters use their own engine lock, sometimes on the
+            # thread of a concurrent request. Recheck there before inference.
+            token = _before_adapter_dispatch.set(lambda: self._before_direct(job))
+            try:
+                yield
+            finally:
+                _before_adapter_dispatch.reset(token)
 
     def _requires_worker(self, model_id, obj):
         return (getattr(self.fast_worker_executor, "mode", None) == "fast-worker"

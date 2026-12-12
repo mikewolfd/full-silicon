@@ -443,3 +443,37 @@ def test_batch_schema_rejects_text_stops_before_dispatch(tmp_path, route, body):
         assert error["status_code"] == 400 and "JSON schema" in error["body"]["error"]["message"]
         assert terminal(mgr, upload(mgr, [body], route).batch_id)["request_counts"]["completed"] == 1
         assert len(engine.batch_calls) == 1
+
+
+def test_second_crash_during_config_change_keeps_prior_rows_and_refuses_replay(tmp_path, monkeypatch):
+    engine = _RecordingChatEngine()
+    with monkeypatch.context() as m:
+        m.setattr(BatchManager, "_ensure_worker_started_locked", lambda self: None)
+        with closing(manager(tmp_path, engine, chat_batch_chunk_size=1)) as mgr:
+            bid = upload(mgr, [CHAT, CHAT, CHAT]).batch_id
+            mgr.journal.commit_rows(bid, [RowResult(0, {"custom_id": "0", "response": {"status_code": 200}})])
+            mgr.journal.save_dispatch(bid, [1], {"phase": "running", "local": True})
+
+        def interrupt(point):
+            if point == "dispatch.committed":
+                raise OSError("interrupted before failure publication")
+
+        with closing(manager(tmp_path, engine, chat_batch_chunk_size=2)) as mgr:
+            mgr.journal._checkpoint = interrupt
+            with pytest.raises(OSError, match="interrupted before failure publication"):
+                mgr._execute_batch(*mgr._queue.get_nowait())
+            assert mgr.journal.dispatches(bid, active_only=True) == [
+                ([1], {"phase": "terminal", "local": True, "status": "unknown"})
+            ]
+
+    assert not engine.batch_calls
+    with closing(manager(tmp_path, engine, chat_batch_chunk_size=1)) as mgr:
+        info = terminal(mgr, bid)
+        assert info["status"] == "completed"
+        lines = mgr.file_store.read_bytes(info["output_file_id"]).splitlines()
+        assert [json.loads(line)["custom_id"] for line in lines] == ["0", "2"]
+        error = json.loads(mgr.file_store.read_bytes(info["error_file_id"]))
+        assert error["custom_id"] == "1" and error["response"]["status_code"] == 500
+        assert mgr.journal.dispatches(bid)[0][1]["status"] == "unknown"
+        assert not mgr.journal.dispatches(bid, active_only=True)
+    assert [call["batch_size"] for call in engine.batch_calls] == [1]
