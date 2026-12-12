@@ -7,6 +7,7 @@ import base64
 import binascii
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
+from contextvars import ContextVar
 import ctypes
 from dataclasses import dataclass, field
 import hashlib
@@ -2971,6 +2972,9 @@ def _extra_key_value(value: Any) -> Any:
         return json.dumps(value, sort_keys=False, ensure_ascii=False, separators=(",", ":"), default=repr)
 
 
+_before_adapter_dispatch: ContextVar[Callable[[], None] | None] = ContextVar("before_adapter_dispatch", default=None)
+
+
 @dataclass
 class _PendingChatRequest:
     key: tuple[Any, ...]
@@ -2978,6 +2982,7 @@ class _PendingChatRequest:
     max_tokens: int
     kwargs: dict[str, Any]
     images_list: list[list[Any]] | None = None
+    before_dispatch: Callable[[], None] | None = field(default_factory=_before_adapter_dispatch.get)
     done: threading.Event = field(default_factory=threading.Event)
     items: list[Any] | None = None
     stats: dict[str, Any] | None = None
@@ -3223,7 +3228,9 @@ class ChatMicroBatcher:
                 total_prompts = len(head.prompts)
                 keep: list[_PendingChatRequest] = []
                 for req in self._pending:
-                    if total_prompts + len(req.prompts) <= self.max_batch_size and req.key == head.key:
+                    # Cancelling a fallback must not fail an unrelated interactive request.
+                    if (total_prompts + len(req.prompts) <= self.max_batch_size and req.key == head.key
+                            and req.before_dispatch is head.before_dispatch):
                         batch.append(req)
                         total_prompts += len(req.prompts)
                     else:
@@ -3245,6 +3252,8 @@ class ChatMicroBatcher:
 
             try:
                 with self._engine_lock:
+                    if head.before_dispatch is not None:
+                        head.before_dispatch()
                     if is_multimodal and flat_images is not None:
                         res = _dispatch_multimodal_engine_batch(
                             self.engine,
