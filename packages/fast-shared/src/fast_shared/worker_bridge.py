@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from fast_shared.batch_group import run_group, split_chunks
-from fast_shared.batch_worker import WorkerRecovery, child_identity, run_recoverable
+from fast_shared.batch_worker import WorkerRecovery, child_identity, download_chunk, run_recoverable
 from fast_shared.idle_evict import (
     CapacityExhaustedError,
     SubprocessGenerationBatchResult,
@@ -358,6 +358,14 @@ class FastWorkerBatchExecutor:
             url = (self.coordinator_url or os.environ.get("FAST_WORKER_URL") or "").strip().rstrip("/")
         return url, bool(url and not _is_loopback_url(url))
 
+    def _check_portable(self, client: Any) -> None:
+        # A coordinator URL selects a scheduler, not a trusted model host.
+        # Keep portable dispatch restricted to explicitly injected transports
+        # until the gateway can verify a pinned destination before upload.
+        if (client is not self._client_override or self._is_remote_override is not True
+                or self.destination() != (client.base_url.rstrip("/"), True)):
+            raise RuntimeError("unapproved remote batch worker placement")
+
     def resolve_client(self) -> tuple[Any | None, bool]:
         """Return `(client, is_remote)` or `(None, False)` when local execution should be used."""
         if self.mode == "local":
@@ -481,10 +489,11 @@ class FastWorkerBatchExecutor:
         bundle_id: str | None = None
 
         require = dict(target.require or {})
-        if not is_remote:
-            is_remote = not self._pin_local_node(client, require)
+        if not is_remote and not self._pin_local_node(client, require):
+            raise RuntimeError("cannot confirm local batch worker placement")
 
         if is_remote:
+            self._check_portable(client)
             archive_bytes, sha = self._build_chunk_bundle_bytes(chunk_payload)
             up = client.upload_bundle(archive_bytes, sha256=sha)
             bundle_id = str(up["bundle_id"])
@@ -521,7 +530,7 @@ class FastWorkerBatchExecutor:
                 st = str(cur.state.value if hasattr(cur.state, "value") else cur.state).upper()
                 if st == "SUCCEEDED":
                     if is_remote:
-                        raw_out = client.download_artifact(fw_job_id, "chunk_out.json")
+                        raw_out = download_chunk(client, cur)
                         return dict(json.loads(raw_out.decode("utf-8")))
                     assert local_out_path is not None
                     return dict(json.loads(local_out_path.read_text(encoding="utf-8")))

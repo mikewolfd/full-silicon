@@ -166,6 +166,9 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_batch_jobs_cpu.py \
 		packages/fast-shared/tests/test_batch_group_runner_cpu.py \
 		packages/fast-shared/tests/test_batch_scheduling_cpu.py \
+		packages/fast-shared/tests/test_batch_lab_cpu.py \
+		packages/fast-shared/tests/test_benchmark_batch_groups_cpu.py \
+		packages/fast-shared/tests/test_batch_width_cpu.py \
 		packages/fast-shared/tests/test_gateway_reservation_cpu.py \
 		packages/fast-shared/tests/test_prefix_disk_cpu.py \
 		packages/fast-shared/tests/test_prefix_pinning_cpu.py \

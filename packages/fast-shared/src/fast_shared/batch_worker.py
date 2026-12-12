@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 import time
 from typing import Any, TYPE_CHECKING
@@ -132,10 +133,11 @@ def _prepare(
     payload: dict, work_dir: Path, cancel: threading.Event,
 ) -> Any:
     require = dict(target.require or {})
-    if remote and (executor.destination() != (client.base_url.rstrip("/"), True)
-                   or (recovery.destination_sha256 and destination_digest(executor) != recovery.destination_sha256)):
-        raise RuntimeError("unapproved remote batch worker placement")
-    if not remote and not executor._pin_local_node(client, require):
+    if remote:
+        executor._check_portable(client)
+        if recovery.destination_sha256 and destination_digest(executor) != recovery.destination_sha256:
+            raise RuntimeError("unapproved remote batch worker placement")
+    elif not executor._pin_local_node(client, require):
         raise RuntimeError("cannot confirm local batch worker placement")
     if not state:
         tag = uuid.uuid4().hex
@@ -213,6 +215,24 @@ def _attach(client: Any, recovery: WorkerRecovery, state: dict, spec: Any) -> No
                         deduplicated=result.deduped if result else None)
 
 
+def download_chunk(client: Any, job: Any) -> bytes:
+    """HTTP agents publish one bounded archive. Older clients may expose a bare file."""
+    from fast_worker.sync import syncer_for_mode
+
+    names = getattr(job, "artifact_ids", None)
+    if not names or names == ["chunk_out.json"]:
+        return client.download_artifact(job.job_id, "chunk_out.json")
+    if names != ["artifacts.tar.gz"]:
+        raise ValueError("unexpected batch worker artifacts")
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp).resolve()
+        files = syncer_for_mode("bundle").download_artifacts(job, directory, client)
+        output = directory / "chunk_out.json"
+        if files != [output] or output.is_symlink() or not output.is_file():
+            raise ValueError("expected exactly one batch output")
+        return output.read_bytes()
+
+
 def _poll(
     client: Any, recovery: WorkerRecovery, state: dict, interval: float,
     cancel: threading.Event | None, submitted: Callable[[str], None] | None = None,
@@ -266,7 +286,7 @@ def _poll(
         path = Path(state["output"])
         try:
             if state["remote"]:
-                data = client.download_artifact(job_id, "chunk_out.json")
+                data = download_chunk(client, job)
                 _write(path, data)
             else:
                 data = path.read_bytes()
@@ -288,7 +308,7 @@ def _decode(state: dict, data: bytes) -> dict:
     proof = result.pop("_worker", None) if isinstance(result, dict) else None
     if isinstance(proof, dict) and "lease_token" in proof:
         expected["lease_token"] = state["lease_token"]
-    elif state["lease_token"] != 1:
+    else:
         # Older local agents have no fence in the child. Only one execution
         # can have created the private marker for this input.
         if state["remote"] or not Path(state["input"]).with_suffix(".started").is_file():

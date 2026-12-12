@@ -125,3 +125,42 @@ def test_fair_rotation_and_bounded_admission(tmp_path, slots):
         assert order[:2] == [a, b]
         if slots == 1:
             assert order == [a, b, c, a, a]
+
+
+@pytest.mark.parametrize("endpoint,body", [("/v1/chat/completions", CHAT), ("/v1/completions", TEXT),
+                                           ("/v1/responses", RESPONSE)])
+def test_rotation_reuses_prepared_groups(tmp_path, monkeypatch, endpoint, body):
+    """Prepare once per batch. Read only on initial recovery and final publication."""
+    from fast_shared import batch_api
+
+    first, release = threading.Event(), threading.Event()
+    order, reads, prepared = [], [], []
+    read_results, pending_rows = batch_api.read_results, batch_api.pending_rows
+
+    def read(journal, bid):
+        reads.append(bid)
+        return read_results(journal, bid)
+
+    def prepare(job, items, results):
+        prepared.append(job.batch_id)
+        return pending_rows(job, items, results)
+
+    def hold(bid, payload):
+        order.append(bid)
+        first.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(batch_api, "read_results", read)
+    monkeypatch.setattr(batch_api, "pending_rows", prepare)
+    opts = settings(hold, chat_batch_chunk_size=1)
+    with closing(manager(tmp_path, _RecordingChatEngine(), **opts)) as mgr:
+        try:
+            a = upload(mgr, [body] * 12, endpoint).batch_id
+            assert first.wait(5)
+            b = upload(mgr, [body] * 12, endpoint).batch_id
+        finally:
+            release.set()
+        assert [len(output(mgr, bid)) for bid in (a, b)] == [12, 12]
+        assert order == [a, b] * 12
+        assert prepared == [a, b]
+        assert reads == [a, b, a, b]

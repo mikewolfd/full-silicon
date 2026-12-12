@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+import ast
 import hashlib
 import importlib.util
 import json
@@ -18,7 +19,7 @@ import time
 
 import pytest
 
-from test_gateway_live_hw import CHAT, Client, openai_batch
+from test_gateway_live_hw import CHAT, EMBED, RESPONSE, Client, check_vectors, openai_batch
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -84,7 +85,8 @@ def _local_worker():
 
 
 @contextmanager
-def _gateway(directory, worker, node_id, state, token, *, crash=False, grouped=False, chunks=None, slots=1):
+def _gateway(directory, worker, node_id, state, token, *, crash=False, grouped=False, chunks=None, slots=1,
+             models="gemma4"):
     cli = Path(sys.executable).with_name("full-silicon")
     assert cli.parent == ROOT / ".venv" / "bin" and cli.is_file()
     for package in ("fast_worker", "fast_shared", "fast_gemma4"):
@@ -94,7 +96,7 @@ def _gateway(directory, worker, node_id, state, token, *, crash=False, grouped=F
     with log.open("w") as output:
         process = subprocess.Popen(
             [sys.executable, __file__, worker.base_url, node_id, str(cli), "serve",
-             "--models", "gemma4", "--port", "0", "--batch-storage-dir", str(directory / "batch"),
+             "--models", models, "--port", "0", "--batch-storage-dir", str(directory / "batch"),
              "--batch-job-views", "--batch-chunk-size", "1" if grouped else "32",
              "--batch-chunks-per-job", str(chunks or (2 if grouped else 1)),
              "--batch-concurrency", str(slots),
@@ -289,6 +291,9 @@ def _run_batch(c, worker, node_id, directory, *, messages=False, cancel=False):
         _check_receipt(worker, node_id, observed, cancel)
         assert [j.job_id for j in _matching(worker, label)] == [observed[0]]
         _results(c, result, messages, cancel)
+        if messages and not cancel:
+            assert bid in {r["id"] for r in c.json("GET", "/v1/messages/batches")["data"]}
+            assert c.json("DELETE", route, id=bid)["id"] == bid
     finally:
         _cleanup(worker, label)
 
@@ -307,6 +312,7 @@ def test_installed_gateway_scheduled_chat_and_cancellation(tmp_path, local_worke
     with _gateway(tmp_path, worker, node_id, state, token) as client:
         _run_batch(client, worker, node_id, tmp_path)
         _run_batch(client, worker, node_id, tmp_path, cancel=True)
+        _run_batch(client, worker, node_id, tmp_path, messages=True)
         _run_batch(client, worker, node_id, tmp_path, messages=True, cancel=True)
 
 
@@ -420,14 +426,15 @@ def test_grouped_cache_stays_within_job(tmp_path, local_worker):
             _cleanup(worker, label)
 
 
-def test_concurrent_batches_cancel_queued_then_running(tmp_path, local_worker):
+@pytest.mark.parametrize("messages_first", [False, True], ids=["queued-messages", "queued-openai"])
+def test_concurrent_batches_cancel_queued_then_running(tmp_path, local_worker, messages_first):
     worker, node_id, _, _ = local_worker
     with _gateway(tmp_path, *local_worker, grouped=True, slots=2) as c:
-        a = _submit(c, False, True, grouped=True)
+        a = _submit(c, messages_first, True, grouped=True)
         labels = [f"batch:{a[0]}:gemma4"]
         try:
             running = _observe(c, worker, node_id, tmp_path, a, grouped=True)
-            b = _submit(c, True, True, grouped=True)
+            b = _submit(c, not messages_first, True, grouped=True)
             labels.append(f"batch:{b[0]}:gemma4")
             deadline = time.monotonic() + 30
             while not (queued := _matching(worker, labels[1])):
@@ -435,19 +442,75 @@ def test_concurrent_batches_cancel_queued_then_running(tmp_path, local_worker):
                 time.sleep(0.05)
             job, = queued
             assert job.state in ("pending", "queued")
-            _cancel(c, b, True)
+            _cancel(c, b, not messages_first)
             result = c.poll(b[1], b[0], b[2], b[3])
-            _results(c, result, True, True)
+            _results(c, result, not messages_first, True)
             stopped = worker.get_job(job.job_id)
             assert stopped.state == "cancelled" and stopped.attempts == 0
             _check_pages(c, b[1], b[0], [job.job_id])
             assert worker.get_job(running[0]).state == "running"
-            _cancel(c, a, False)
+            _cancel(c, a, messages_first)
             result = c.poll(a[1], a[0], a[2], a[3])
-            _results(c, result, False, True)
+            _results(c, result, messages_first, True)
             _check_receipt(worker, node_id, running, True)
         finally:
             for label in reversed(labels):
+                _cleanup(worker, label)
+
+
+def test_installed_gateway_scheduled_endpoints(tmp_path, local_worker):
+    worker, node_id, _, _ = local_worker
+    route = "/v1/batches/{id}"
+    prefix = "# This file contains math helpers.\n" * 80 + "def combine(a, b):\n    return ("
+    suffix = ")\n\nassert combine(2, 3) == 5\n"
+    code = dict(model="qwen3", prompt=prefix, suffix=suffix, temperature=0, max_tokens=10)
+    reverse = {**EMBED, "input": EMBED["input"][::-1]}
+    with _gateway(tmp_path, *local_worker, models="gemma4,qwen3,bge-small") as c:
+        for endpoint, bodies in [
+            ("/v1/responses", [RESPONSE]),
+            ("/v1/completions", [code]),
+            ("/v1/embeddings", [EMBED, reverse, {**EMBED, "input": []}]),
+        ]:
+            bid, fid = openai_batch(c, endpoint, bodies)
+            label = f"batch:{bid}:{bodies[0]['model']}"
+            try:
+                batch = c.poll(route, bid, "status", {"completed", "failed", "cancelled"})
+                assert batch["status"] == "completed", batch
+                assert bid in {r["id"] for r in c.json("GET", "/v1/batches")["data"]}
+                job, = _matching(worker, label)
+                assert job.state == "succeeded" and job.attempts == 1
+                assert job.node_id == job.spec.require["node_id"] == node_id
+                assert job.spec.sync_mode == "none" and job.lease_expires_at is None
+                assert job.receipt["job_id"] == job.job_id and job.receipt["exit_code"] == 0
+                assert job.receipt["fencing_token"] == job.fencing_token > 0
+                assert not any(Path(path).exists() for path in job.cmd[5::2])
+                _check_pages(c, route, bid, [job.job_id])
+                rows = c.rows("GET", "/v1/files/{id}/content", id=batch["output_file_id"])
+                count = 2 if endpoint == "/v1/embeddings" else 1
+                assert [r["custom_id"] for r in rows] == [f"row-{i}" for i in range(count)]
+                assert all(r["response"]["status_code"] == 200 for r in rows)
+                outputs = [r["response"]["body"] for r in rows]
+                if endpoint == "/v1/embeddings":
+                    error, = c.rows("GET", "/v1/files/{id}/content", id=batch["error_file_id"])
+                    assert error["custom_id"] == "row-2" and error["response"]["status_code"] == 400
+                    vectors = [[e["embedding"] for e in r["data"]] for r in outputs]
+                    check_vectors(vectors[0])
+                    for a, b in zip(vectors[0], reversed(vectors[1]), strict=True):
+                        assert a == pytest.approx(b, abs=1e-5)
+                elif endpoint == "/v1/completions":
+                    text = outputs[0]["choices"][0]["text"]
+                    expected = ast.parse(prefix + "a + b" + suffix)
+                    assert ast.dump(ast.parse(prefix + text + suffix)) == ast.dump(expected), text
+                else:
+                    assert outputs[0]["output_text"].strip()
+                assert c.json("DELETE", "/v1/files/{id}", id=fid)["deleted"]
+                for file_id in (batch["output_file_id"], batch.get("error_file_id")):
+                    if file_id:
+                        # Completed batch results must remain readable on restart.
+                        refusal = c.json("DELETE", "/v1/files/{id}", id=file_id, status=409)
+                        assert "pinned" in refusal["error"]["message"]
+                        assert c.rows("GET", "/v1/files/{id}/content", id=file_id)
+            finally:
                 _cleanup(worker, label)
 
 

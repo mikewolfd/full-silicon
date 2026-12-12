@@ -151,7 +151,9 @@ The gateway saves inputs, completed rows and worker job IDs before publishing re
 
 Treat this directory as sensitive. It contains prompts and results. Active inputs stay pinned. Terminal batch records and generated files become eligible for cleanup after 24 hours when new work is admitted. Delete public uploads with the Files API after use. Stored batch Responses follow the response store's expiry and deletion rules. Single-request conversation history outside a batch remains in memory.
 
-Use matching gateway and worker builds for portable jobs and offline GPU reservation checks. Updated workers identify their own reservation even without coordinator status. An older worker cannot provide this proof. The gateway still blocks unknown locks and independent strict jobs.
+The gateway CLI pins worker jobs to a verified local node. A coordinator URL alone cannot authorize uploading prompts. Both temporary and durable batches refuse unverified placement before staging data. Image rows that require a multimodal adapter still run locally. A completion row with an array of prompts must fit within the configured chunk size.
+
+Use matching gateway and worker builds for offline GPU reservation checks. Updated workers identify their own reservation even without coordinator status. An older worker cannot provide this proof. The gateway still blocks unknown locks and independent strict jobs.
 
 ### Control local batch execution
 
@@ -169,7 +171,18 @@ For a private gateway bound to loopback and used by a single trusted operator, `
 
 ### Check scheduled batches
 
-On Apple Silicon with Gemma 4 staged and a local authenticated worker running, run `make test-gateway-worker` directly from the repository root. It starts the installed CLI, kills it during real jobs, restarts it twice, and verifies worker IDs, results and both cancellation routes. The gateway submits its own GPU jobs. Keep this target outside an existing GPU reservation. The separate `make test-hw` suite covers local execution and the offline guard under a worker reservation.
+On Apple Silicon with Gemma 4, Qwen3 and BGE Small staged and a local authenticated worker running, run `make test-gateway-worker` directly from the repository root. It starts the installed CLI, kills it during real jobs, restarts it twice, and verifies worker IDs, results and both cancellation routes. The gateway submits its own GPU jobs. Keep this target outside an existing GPU reservation. The separate `make test-hw` suite covers local execution and the offline guard under a worker reservation.
+
+For a two-machine check, use an authenticated lab coordinator with one M4 Pro and one M5 online. Run the first command outside any worker reservation. It bundles Python sources and a fixed synthetic example, verifies model files and runtime versions before inference, and checks that both jobs overlap even after accounting for clock differences. It never enables portable gateway placement. Use `--chips` to specify a different pair.
+
+```bash
+.venv/bin/python packages/fast-shared/scripts/qualify_batch_lab.py --out /private/tmp/batch-lab.json
+.venv/bin/fast-worker run --profile bench --cpu-cores 4 --quiesce strict --sync none -- \
+  .venv/bin/python packages/fast-shared/scripts/benchmark_batch_groups.py \
+  --widths 1 2 4 8 16 32 --groups 2 4 --out /private/tmp/batch-groups.json
+```
+
+The benchmark compares fresh processes with groups of two or four sequential chunks. Add `--mixed` for uneven prompt lengths and a partial final chunk. Use `--cache-probe` separately to check native Gemma disk reuse across fresh processes in a temporary directory. Results cover admitted slots and time through publication. They cannot establish active decode width, interactive latency or scheduling fairness. Keep the worker receipt alongside each report.
 
 ### Code completion and prefix caching
 
