@@ -1,5 +1,6 @@
 """Run the ordinary v3 writer, mmap reader and search_dense at matched empirical recall."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -147,21 +148,43 @@ def times(indexes, schedules, queries, metal):
 
 
 def run(model, precision="packed10"):
-    raw, queries, hashes = load(model)
-    if model == "msmarco":
-        truth = np.load(
-            Path.home()
-            / ".cache/fast-silicon/msmarco_cohere_v3_100k_dev1k_v1/gt_ids.npy"
-        )[:, :10]
-    else:
-        docs = vp.l2_normalize_f32(raw)
-        truth = np.concatenate(
-            [
-                order(vp.l2_normalize_f32(q) @ docs.T, 10)
-                for q in np.array_split(queries, 32)
-            ]
+    if model == "msmarco1m":
+        hashes = {
+            "corpus": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+            "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f",
+            "gt_ids": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4",
+        }
+        root = Path.home() / ".cache/fast-silicon"
+        million = root / "vc72_msmarco_cohere_1m"
+        paths = {
+            "corpus": million / "corpus.npy",
+            "gt_ids": million / "gt_ids.npy",
+            "queries": root / "msmarco_cohere_v3_100k_dev1k_v1/queries.npy",
+        }
+        for name, path in paths.items():
+            with path.open("rb") as f:
+                assert hashlib.file_digest(f, "sha256").hexdigest() == hashes[name]
+        raw, queries, truth = (
+            np.load(paths[name], mmap_mode="r")
+            for name in ("corpus", "queries", "gt_ids")
         )
-        del docs
+
+    else:
+        raw, queries, hashes = load(model)
+        if model == "msmarco":
+            truth = np.load(
+                Path.home()
+                / ".cache/fast-silicon/msmarco_cohere_v3_100k_dev1k_v1/gt_ids.npy"
+            )[:, :10]
+        else:
+            docs = vp.l2_normalize_f32(raw)
+            truth = np.concatenate(
+                [
+                    order(vp.l2_normalize_f32(q) @ docs.T, 10)
+                    for q in np.array_split(queries, 32)
+                ]
+            )
+            del docs
     with TemporaryDirectory() as d:
         from contextlib import ExitStack
 
@@ -260,7 +283,8 @@ def run(model, precision="packed10"):
                     "measured_hits": actual,
                     "holdout": holdout,
                     "timing": times(indexes, sc, queries, metal)
-                    if len(actual) == 2 and all(hits == goal for hits in actual.values())
+                    if len(actual) == 2
+                    and all(hits == goal for hits in actual.values())
                     else {},
                 }
                 print(model, backend, actual, flush=True)
