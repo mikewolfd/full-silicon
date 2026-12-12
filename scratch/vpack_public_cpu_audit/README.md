@@ -304,7 +304,7 @@ For v3 files with one sequential resource ID per document, the public writers ac
 | 25K documents, 1/2/5/8 vectors | 2,401,888 | 2,201,764 | 8.33% | 1.05× | 1.04× | 1.09× |
 | 25K documents, 0/2/5/9 vectors | 2,401,888 | 2,301,856 | 4.16% | 1.02× | 1.01× | 0.98× |
 
-Ratios measure median within-pair search throughput for the public top-40 resource API on real MS MARCO Cohere embeddings. The multi-vector fixtures use synthetic document boundaries. Both Mac CPUs ran 20 alternating pairs and Linux ran ten, with four threads and headroom. Each configuration returned all 1,600 ranked IDs and scores identically across the four fixtures. M5 Metal ratios ranged from 1.02× to 1.03× over ten pairs. M4 Pro Metal passed the same parity check.
+Ratios measure median within-pair search throughput for the public top-40 resource API on real MS MARCO Cohere embeddings. The multi-vector fixtures use synthetic document boundaries. Both Mac CPUs ran 20 alternating pairs and Linux ran ten, with four threads and headroom. Each configuration returned all 1,600 ranked IDs and scores identically across the four fixtures. M5 Metal ratios ranged from 1.02× to 1.03× over ten pairs. M4 Pro Metal passed the same parity check with ratios of 1.02× to 1.05× over ten pairs.
 
 With empty documents, validating the stored reverse map raised the median warm open and close time from roughly 0.10 to 0.13 ms on M5 and from 0.92 to 1.18 ms on Linux. M4 Pro open times varied considerably between runs. [File sizes, paired timings and input digests](../../docs/benchmarks/vpack_identity_rids.json)
 
