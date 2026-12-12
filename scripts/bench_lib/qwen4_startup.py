@@ -27,11 +27,12 @@ def monitor_wired(capacity_bytes):
             snap = sample_host_memory()
             amount = snap.wired_bytes
             if snap.host_mem_bytes == capacity_bytes and isinstance(amount, int) and not isinstance(amount, bool) and 0 < amount <= capacity_bytes:
+                evidence["last_sample_ns"] = time.monotonic_ns()
                 evidence["samples"] += 1
                 evidence["peak_bytes"] = max(amount, evidence["peak_bytes"] or 0)
                 return
-        except OSError:
-            pass
+        except Exception:
+            pass  # An unavailable reading permanently invalidates this run.
         evidence["unavailable"] += 1
 
     def poll():
@@ -97,7 +98,7 @@ class Timeline:
         except OSError:
             io = None
         row = dict(
-            phase=phase, io=io, start_ns=start, end_ns=time.monotonic_ns(), counters=point,
+            phase=phase, io=io, start_ns=start, counters=point,
             vm={k: vm.get(k) for k in (
                 "Pages free", "Pages speculative", "File-backed pages", "Pages wired down", "Compressions",
                 "Pages occupied by compressor", "Pageins", "Pageouts", "Swapouts",
@@ -126,6 +127,7 @@ class Timeline:
             issue = "host_wired_over_limit"
         if not closing and (not self.guard.armed or self.guard.check()[1]):
             issue = "device_guard"
+        row["end_ns"] = time.monotonic_ns()
         if issue:
             row["issue"] = issue
             if not closing:
@@ -413,7 +415,17 @@ def run(args, read_vm):
         else:
             with ExitStack() as stack:
                 uncached = data.setdefault("uncached", []) if args.nocache else None
-                with loader_events(mark, uncached=uncached):
+                worker_limit = getattr(args, "process", {}).get("safe_wired_limit_bytes")
+                ceiling = min(cap * 80 // 100, worker_limit or cap)
+
+                def mark_load(phase, **fields):
+                    if phase in ("before.tokenizer", "before.open_shard", "loaded"):
+                        limit = data["wired_limit_bytes"] = runtime._WIRED_LIMIT
+                        if not isinstance(limit, int) or isinstance(limit, bool) or not 0 < limit <= ceiling:
+                            raise StopProbe("invalid_wired_limit")
+                    mark(phase, **fields)
+
+                with loader_events(mark_load, uncached=uncached):
                     if args.probe == "startup":
                         from .qwen4_admission import require_admission
 
@@ -430,10 +442,7 @@ def run(args, read_vm):
                     raise StopProbe("no_reader_observed")
                 if not any(e.get("operation") == "complete" and e["boundary"] == "after" for e in timeline.events):
                     raise StopProbe("no_component_observed")
-                mark("loaded")
-                data["wired_limit_bytes"] = runtime._WIRED_LIMIT
-                if not 0 < (data["wired_limit_bytes"] or 0) <= cap * 80 // 100:
-                    raise StopProbe("invalid_wired_limit")
+                mark_load("loaded")
                 mx.synchronize()
                 mark("synchronized")
                 data["offload_ratio"] = engine.model._cold_expert_offload_ratio

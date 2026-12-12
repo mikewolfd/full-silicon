@@ -150,3 +150,18 @@ def test_cli_emits_predictions_and_preserves_existing_evidence(tiny, monkeypatch
     with pytest.raises(FileExistsError):
         layout.main()
     assert _digest(out) == original
+
+
+def test_tied_embeddings_are_also_used_as_head(tiny):
+    path = tiny / "model.safetensors.index.json"
+    index = json.loads(path.read_text())
+    shard = index["weight_map"].pop("lm_head.weight")
+    _write_shard(tiny / shard, [key for key, file in index["weight_map"].items() if file == shard])
+    index["metadata"]["total_size"] = sum(p.stat().st_size for p in tiny.glob("*.safetensors"))
+    path.write_text(json.dumps(index))
+    (tiny / "config.json").write_text(json.dumps({"num_hidden_layers": 2, "text_config": {"tie_word_embeddings": True}}))
+    report = _inspect(tiny)
+    head, embed = report["shards"][0]["events"][:2]
+    assert head["component"] == embed["component"] == "embed_tokens"
+    assert head["operation"] == "head" and head["new_bytes"] == 0
+    assert embed["operation"] == "complete" and report["selected_bytes"] == 72

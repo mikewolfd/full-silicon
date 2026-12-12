@@ -30,22 +30,20 @@ def run_watched(cmd, counters, wired, *, timeout_sec=210):
     """Return the child result and a separate receipt even on live interruption."""
     watch = dict(status="refused", launched=False, polls=0, scans=0, max_contenders=0)
     previous = counters["start"]
-    samples = wired["samples"]
-    last_update = time.monotonic()
     worker = probe = None
 
+    def check_wired():
+        if issue := wired_issue(wired):
+            raise _Interrupt(issue)
+        if time.monotonic_ns() - wired.get("last_sample_ns", 0) >= 1_000_000_000:
+            raise _Interrupt("host_wired_stale")
+
     def check(pid=None):
-        nonlocal previous, samples, last_update
+        nonlocal previous
         if pid is not None:
             watch["launched"] = True
             watch["polls"] += 1
-        if issue := wired_issue(wired):
-            raise _Interrupt(issue)
-        now = time.monotonic()
-        if wired["samples"] != samples:
-            samples, last_update = wired["samples"], now
-        elif now - last_update >= 1:
-            raise _Interrupt("host_wired_stale")
+        check_wired()
         point = watch["last_pressure"] = pressure.sample()
         if issue := pressure.assess(dict(start=previous, end=point))[1]:
             raise _Interrupt(issue)
@@ -60,8 +58,7 @@ def run_watched(cmd, counters, wired, *, timeout_sec=210):
         watch["max_contenders"] = max(count, watch["max_contenders"])
         if count:
             raise _Interrupt("live_contention")
-        if issue := wired_issue(wired):
-            raise _Interrupt(issue)
+        check_wired()
 
     try:
         try:

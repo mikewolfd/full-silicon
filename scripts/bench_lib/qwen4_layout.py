@@ -86,12 +86,12 @@ def _header(path, keys):
 
 def _components(index, config):
     # Mirror _checkpoint.py with no MTP, no overlays and no cold expert offload.
-    cfg = config.get("text_config", config)
+    cfg = {**config, **(config.get("text_config") or {})}
     layers = cfg["num_hidden_layers"]
     if not _natural(layers) or not 0 < layers <= len(index):
         raise ValueError("invalid layer count")
     required = {"embed_tokens", "hyper_connection_mixer", *(f"layers.{i}" for i in range(layers))}
-    if not cfg.get("tie_word_embeddings", config.get("tie_word_embeddings", False)):
+    if not cfg.get("tie_word_embeddings", False):
         required.add("lm_head")
     shards = defaultdict(set)
     names, locations, seen = {}, defaultdict(set), set()
@@ -136,6 +136,10 @@ def inspect_layout(root, *, index_sha256=INDEX_SHA256, config_sha256=CONFIG_SHA2
         for component, size in sorted(added.items()):
             locations[component].remove(file)
             selected += size
+            if component == "embed_tokens" and "lm_head" not in locations and not locations[component]:
+                events.append(dict(shard=file, component=component, operation="head",
+                                   new_tensors=0, new_bytes=0, component_bytes=pending[component] + size,
+                                   pending_bytes=pending.total()))
             total = pending.pop(component, 0) + size
             if locations[component]:
                 operation = "partial"

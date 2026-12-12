@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ from scripts.bench_lib import qwen4_watch as watch
 @pytest.fixture
 def signals(monkeypatch):
     start = dict(used_bytes=10, pageouts=5, swapouts=0)
-    wired = dict(samples=1, unavailable=0, peak_bytes=5, limit_bytes=10)
+    wired = dict(last_sample_ns=time.monotonic_ns(), samples=1, unavailable=0, peak_bytes=5, limit_bytes=10)
     monkeypatch.setattr(watch.pressure, "sample", lambda: start.copy())
     monkeypatch.setattr(watch, "create_telemetry_probe", lambda **_: SimpleNamespace(list_processes=lambda: []))
     return {"start": start}, wired
@@ -55,6 +56,7 @@ Path({str(later)!r}).touch()
                 monkeypatch.setattr(watch.pressure, "sample", lambda: dict(counters["start"], pageouts=6))
         if issue != "host_wired_stale":
             wired["samples"] += 1
+            wired["last_sample_ns"] = time.monotonic_ns()
         return 0
 
     monkeypatch.setattr(watch, "_contenders", scan)
@@ -73,3 +75,14 @@ def test_clean_worker_and_final_scan(monkeypatch, signals):
     worker, report = watch.run_watched([sys.executable, "-c", code], *signals)
     assert worker["payload"] == {"done": True}
     assert report["status"] == "ok" and report["scans"] == report["polls"] + 2
+
+
+def test_stale_during_preflight_scan_prevents_launch(monkeypatch, signals):
+    def scan(_):
+        signals[1]["last_sample_ns"] -= 2_000_000_000
+        return 0
+
+    monkeypatch.setattr(watch, "_contenders", scan)
+    worker, report = watch.run_watched(["never-launch"], *signals)
+    assert worker is None and not report["launched"]
+    assert report["issue"] == "host_wired_stale"

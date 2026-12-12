@@ -265,7 +265,7 @@ def test_unidentified_partial_is_never_evaluated(monkeypatch):
     assert not calls
 
 
-@pytest.mark.parametrize("failure", ["residency_required", "snapshot_changed", "outside_control_range", "no_component_observed", None])
+@pytest.mark.parametrize("failure", ["residency_required", "snapshot_changed", "outside_control_range", "no_component_observed", "invalid_wired_limit", None])
 def test_admission_runs_after_residency_and_before_construction(tmp_path, monkeypatch, failure):
     from contextlib import nullcontext
     from scripts.bench_lib import strict
@@ -300,6 +300,9 @@ def test_admission_runs_after_residency_and_before_construction(tmp_path, monkey
 
     def construct(*args, **kwargs):
         calls.append("construct")
+        if failure == "invalid_wired_limit":
+            module.engine._WIRED_LIMIT = None
+            toy_load(module._checkpoint)
         if not failure:
             toy_load(module._checkpoint)
         return nullcontext(SimpleNamespace(model=SimpleNamespace(_cold_expert_offload_ratio=0)))
@@ -308,7 +311,9 @@ def test_admission_runs_after_residency_and_before_construction(tmp_path, monkey
     module.FastQwen4Engine = construct
     result = startup.run(args, lambda: {})
     assert result.get("stopped") == failure and result["events"][-1]["phase"] == "closed"
-    if failure in (None, "no_component_observed"):
+    if failure == "invalid_wired_limit":
+        assert calls == ["admit", "construct"]
+    elif failure in (None, "no_component_observed"):
         assert calls[:2] == ["admit", "construct"]
     else:
         assert calls == (["admit"] if failure == "outside_control_range" else [])
