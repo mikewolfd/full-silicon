@@ -1395,6 +1395,7 @@ class FastQwen4Engine:
         imgs = list(images)
         if not imgs:
             return []
+        speculative = _normalize_speculative(speculative, engine=self)
         if len(imgs) == 1:
             return [
                 self.ocr_image(

@@ -53,11 +53,13 @@ def test_reject_prohibited_drafting_before_any_model_work(engine, monkeypatch):
 
     monkeypatch.setattr(engine, "_load_mtp_policy", False)
     messages = [{"role": "user", "content": "a"}]
+    assert engine.ocr_images_batch([], speculative=True) == []
     for request in (
         lambda: engine.generate("a", max_tokens=1, speculative=True),
         lambda: engine.chat(messages, max_tokens=1, speculative=True),
         lambda: list(engine.generate_chat_stream(messages, max_tokens=1, speculative=True)),
         lambda: engine.generate_vlm("missing.jpg", max_tokens=1, speculative=True),
+        lambda: engine.ocr_images_batch(["missing.jpg", "missing2.jpg"], max_tokens=1, speculative=True),
         lambda: engine.generate_batch(["a", "b", "c"], batch_size=2, max_tokens=3, speculative=True),
         lambda: engine.generate_batch(["a", "b"], batch_size=2, max_tokens=1, speculative=True),
         lambda: FastQwen4RollingEngine(engine, b_slots=2, speculative=True),
