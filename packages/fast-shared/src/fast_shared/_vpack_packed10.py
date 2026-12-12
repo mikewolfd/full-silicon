@@ -95,7 +95,12 @@ static inline float fp16_scale(uint16_t v) {
 
 template<class Work>
 static void refinement_ranges(int nq, int depth, int dim, int max_threads, Work work) {
-    if (max_threads == 1 || int64_t(nq) * depth * dim < 256 * 1024) {
+    int threshold = 256 * 1024;
+#if defined(__APPLE__) && defined(__aarch64__)
+    // A single 128 x 1024 shortlist can already amortize dispatch on Apple Silicon.
+    if (nq == 1) threshold = 128 * 1024;
+#endif
+    if (max_threads == 1 || int64_t(nq) * depth * dim < threshold) {
         work(0, nq, 0, depth);
         return;
     }
@@ -341,10 +346,18 @@ def sorted_topk(ids, scores, k, n_docs):
     valid = (ids >= 0) & (ids < n_docs) & np.isfinite(scores)
     ranked_scores = np.where(valid, scores, -np.inf)
     best = np.lexsort((ids, -ranked_scores), axis=1)[:, :k]
+    # Gather just the winners. Only allocate padded outputs when there
+    # are fewer candidate columns than the requested width.
+    rows = np.arange(len(ids))[:, None]
+    keep = valid[rows, best]
+    chosen = np.where(keep, ids[rows, best].astype(np.int32, copy=False), -1)
+    values = np.where(keep, scores[rows, best], -1e30).astype(np.float32, copy=False)
+    if best.shape[1] == k:
+        return chosen, values
     out_i = np.full((len(ids), k), -1, np.int32)
     out_s = np.full((len(ids), k), -1e30, np.float32)
-    out_i[:, : best.shape[1]] = np.take_along_axis(np.where(valid, ids, -1), best, axis=1)
-    out_s[:, : best.shape[1]] = np.take_along_axis(np.where(valid, scores, -1e30), best, axis=1)
+    out_i[:, : best.shape[1]] = chosen
+    out_s[:, : best.shape[1]] = values
     return out_i, out_s
 
 

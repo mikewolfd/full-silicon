@@ -241,3 +241,20 @@ def test_compact_cpu_scores_decode_every_subnormal_scale(precision):
     for backend in ("portable_cpp", "auto"):
         actual = store.cpu_scores(query, ids, backend, 1)
         np.testing.assert_array_equal(actual[0].view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.parametrize("width", [2, 6, 9])
+def test_sorted_topk_gathers_valid_winners_and_preserves_padding(width):
+    from fast_shared._vpack_packed10 import sorted_topk
+
+    ids = np.array([[7, 2, -1, 5, 8, 9], [1, 3, 2, 6, 0, 4]], np.int32)
+    scores = np.array([[1, 1, 3, np.inf, np.nan, 8], [3, 2, 2, 1, -np.inf, 4]], np.float32)
+    actual_ids, actual_scores = sorted_topk(ids, scores, width, 9)
+    expected_ids = np.full((2, 9), -1, np.int32)
+    expected_scores = np.full((2, 9), -1e30, np.float32)
+    expected_ids[0, :2] = [2, 7]
+    expected_scores[0, :2] = [1, 1]
+    expected_ids[1, :5] = [4, 1, 2, 3, 6]
+    expected_scores[1, :5] = [4, 3, 2, 2, 1]
+    np.testing.assert_array_equal(actual_ids, expected_ids[:, :width], strict=True)
+    np.testing.assert_array_equal(actual_scores, expected_scores[:, :width], strict=True)

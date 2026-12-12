@@ -250,3 +250,43 @@ def test_duplicate_pages_reuse_refined_candidates_without_changing_depth(tmp_pat
         calls.clear()
         index.search_rids(q, top_k=10, min_cosine=-1, rerank_top_r=32)
         assert calls[:2] == [32, 40]
+
+
+@pytest.mark.parametrize("layout", ["identity", "ordered", "duplicate", "gap", "permuted"])
+def test_direct_resources_limit_document_page_only_for_proven_unique_ids(tmp_path, monkeypatch, layout):
+    docs = np.eye(128, dtype=np.float32)
+    ids = [[3 * i + 7] for i in range(128)]
+    if layout == "identity":
+        ids = None
+    elif layout == "duplicate":
+        ids[1] = ids[0]
+    elif layout == "gap":
+        ids[0] += ids[1]
+        ids[1] = []
+    elif layout == "permuted":
+        ids[0], ids[1] = ids[1], ids[0]
+    path = tmp_path / "direct.vpack"
+    digest = write_vpack(
+        path, docs, ids, rid_layout="identity" if ids is None else "explicit",
+        mode="pq4d_c16", rerank_precision="grouped9", use_metal=False, pq_iters=2,
+    )
+    with CompactRetrievalSemanticIndex.from_vpack(
+        path, trusted_sidecar_digest=digest, rerank_top_r=128, use_metal=False,
+    ) as index:
+        widths = []
+        original = index.compressed_index.search_dense
+
+        def record(block, **kwargs):
+            widths.append(kwargs["k"])
+            return original(block, **kwargs)
+
+        monkeypatch.setattr(index.compressed_index, "search_dense", record)
+        q = np.arange(128, 0, -1, dtype=np.float32)
+        rows = index.search_rids_batch([q, q], top_k=10, min_cosine=-1)
+        expected = list(range(128)) if ids is None else list(dict.fromkeys(i for group in ids for i in group))
+        assert [i for i, _ in rows[0]] == expected[:10]
+        assert rows[0] == rows[1] == index.search_rids(q, top_k=10, min_cosine=-1)
+        assert widths == ([10, 10] if layout in ("identity", "ordered") else [80, 80])
+        allowed = expected[1:12:2]
+        hits = index.search_rids(q, top_k=10, allowed_rids=allowed, min_cosine=-1)
+        assert [i for i, _ in hits] == allowed

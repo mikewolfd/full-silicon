@@ -562,13 +562,12 @@ def _rotate_query_cpu(
         q2 = q2[None, :]
     q_c = q2 - mu_f32[None, :]
     q_rot = fwht128x2(q_c, r1_f32, r2_f32)
-    q_sq = np.sum(q_c * q_c, axis=-1, dtype=np.float32)
-    q_raw_sq = np.sum(q2 * q2, axis=-1, dtype=np.float32)
-    q_const = np.where(
-        q_raw_sq < np.float32(1e-12),
-        np.float32(0.5) - np.float32(0.5) * q_sq,
-        np.float32(1.0) - np.float32(0.5) * q_sq,
-    ).astype(np.float32)
+    q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32)
+    q_raw_sq = (q2 * q2).sum(axis=-1, dtype=np.float32)
+    # Select the offset before subtracting, avoiding a second copy of
+    # the same float32 norm calculation for zero and nonzero queries.
+    offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
+    q_const = offset - np.float32(0.5) * q_sq
     return q_rot, q_sq, q_const
 
 

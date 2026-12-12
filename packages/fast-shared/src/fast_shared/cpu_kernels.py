@@ -5419,16 +5419,28 @@ static void pq4d_c16_topk_impl(
         }
     };
 
-    // For batched queries (Q >= 16), parallelize directly over 4-query groups:
-    // ONE barrier, ZERO cross-thread heap merge, 100% parallel FP32 polish!
-    const int n_q_groups = (Q + 3) / 4;
-    if (workers > 1 && Q >= 16 && work >= (2ULL << 20)) {
+    // Large batches share a scan across groups of four queries. On Apple
+    // Silicon, smaller balanced batches can also avoid merging document
+    // partitions and rescoring the shortlist on a single thread. Leave
+    // at most one query slot idle in the last round (e.g. 7 on 4 cores).
+#if defined(__APPLE__) && FS_ARM64
+    // Above the 16 MiB packed-code budget, prefer partitioning the
+    // corpus so workers do not each have to stream the entire index.
+    const bool short_batch = !has_filter && polish_extra > 0 && Q >= 4 && Q < 16;
+    const bool split_queries = short_batch && static_cast<uint64_t>(N) * n_bytes <= (16ULL << 20) &&
+        Q >= workers && (Q % workers == 0 || (Q + 1) % workers == 0);
+#else
+    constexpr bool short_batch = false, split_queries = false;
+#endif
+    const int group_size = split_queries ? 1 : 4;
+    const int n_q_groups = (Q + group_size - 1) / group_size;
+    if (workers > 1 && (Q >= 16 || split_queries) && work >= (2ULL << 20)) {
         const int n_q_tasks = fs_min(workers, n_q_groups);
         parallel_for_chunks(n_q_tasks, [&](int tid) {
             const int g0 = (tid * n_q_groups) / n_q_tasks;
             const int g1 = ((tid + 1) * n_q_groups) / n_q_tasks;
-            const int q_start = g0 * 4;
-            const int q_end = fs_min(Q, g1 * 4);
+            const int q_start = g0 * group_size;
+            const int q_end = fs_min(Q, g1 * group_size);
             const int q_cnt = q_end - q_start;
             if (q_cnt <= 0) return;
 
@@ -5492,8 +5504,10 @@ static void pq4d_c16_topk_impl(
                           out_indices + static_cast<size_t>(qi)*top_k, out_scores + static_cast<size_t>(qi)*top_k);
     };
 
-    // Only launch a polish barrier if Q >= 64 (avoids double-barrier tax at Q=1..32!)
-    if (workers > 1 && Q >= 64 && polish_extra > 0) {
+    // When splitting by documents, parallelize the independent merges
+    // for short batches with enough FP32 scoring work to amortize it.
+    const bool costly_merge = short_batch && n_tasks > 1 && static_cast<uint64_t>(Q) * eff_over * n_bytes >= 65536;
+    if (workers > 1 && polish_extra > 0 && (Q >= 64 || costly_merge)) {
         const int nt = fs_min(workers, Q);
         parallel_for_chunks(nt, [&](int tid) {
             const int q0 = (tid * Q) / nt, q1 = ((tid + 1) * Q) / nt;

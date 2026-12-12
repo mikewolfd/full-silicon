@@ -1379,3 +1379,28 @@ def test_pq4d_lut6_batched_selection_matches_small_groups() -> None:
         want_ids, want_scores = pq4d_c16_topk_dense_fastscan(queries[group], const[group], book, blocks, sb, **kwargs)
         np.testing.assert_array_equal(ids[group], want_ids)
         np.testing.assert_array_equal(scores[group].view(np.uint32), want_scores.view(np.uint32))
+
+
+def test_pq4d_short_batches_match_serial_across_worker_boundaries():
+    # Enough work to enter native parallel scanning even at Q=4. Repeated
+    # rows force score ties across worker partitions and a partial last block.
+    rng = np.random.default_rng(4129)
+    n, dim = 8195, 512
+    queries = _unit_vecs(rng, 16, dim)
+    constants = np.ones(16, dtype=np.float32)
+    codes = rng.integers(0, 2**32, (97, dim // 32), dtype=np.uint32)
+    codes = np.resize(codes, (n, dim // 32))
+    blocks = pack_pq4d_c16_fastscan_blocks(codes)
+    book = rng.standard_normal((16, 4), dtype=np.float32)
+
+    def run(q, threads):
+        return pq4d_c16_topk_dense_fastscan(
+            queries[:q], constants[:q], book, blocks, num_vectors=n,
+            k=128, polish_extra=48, raw_codes=codes, max_threads=threads,
+        )
+
+    ids, scores = run(16, 1)
+    for count in (3, 4, 5, 7, 8, 12, 15, 16):
+        got_ids, got_scores = run(count, 4)
+        np.testing.assert_array_equal(got_ids, ids[:count])
+        np.testing.assert_array_equal(got_scores, scores[:count])

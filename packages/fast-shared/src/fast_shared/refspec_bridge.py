@@ -422,6 +422,7 @@ class CompactRetrievalSemanticIndex:
     """
 
     _identity_rids: bool = False
+    _direct_rids: bool = False
 
     def __init__(
         self,
@@ -699,6 +700,14 @@ class CompactRetrievalSemanticIndex:
                 obj._identity_rids = v3_handle.header.get("ridLayout") == "identity"
                 obj._rid_offsets = v3_handle.rid_offsets_u32
                 obj._rids = v3_handle.rids_u32
+                # Validated offsets span [0, N]. N strictly increasing steps
+                # then guarantee exactly one slot per document. Monotone
+                # resource IDs prove uniqueness without a set or a sort.
+                obj._direct_rids = obj._identity_rids or (
+                    len(obj._rids) == cidx.num_docs
+                    and bool(np.all(obj._rid_offsets[1:] > obj._rid_offsets[:-1]))
+                    and bool(np.all(obj._rids[1:] > obj._rids[:-1]))
+                )
                 obj._rid_to_primary_window = None
                 obj._rid_to_vidx_u32 = v3_handle.rid_to_vidx_u32
                 obj._empty_doc_count = 0
@@ -1127,7 +1136,7 @@ class CompactRetrievalSemanticIndex:
             slots = np.isin(self._rids, ids)
         # One indexed vector may serve several resources. Filter again when
         # expanding hits so a permitted alias never admits its siblings.
-        if slots.size == self.num_docs and np.all(np.diff(self._rid_offsets) == 1):
+        if self._direct_rids or (slots.size == self.num_docs and np.all(np.diff(self._rid_offsets) == 1)):
             return np.flatnonzero(slots), None
         docs = np.searchsorted(self._rid_offsets[1:], np.flatnonzero(slots), side="right")
         return np.unique(docs), slots
@@ -1143,20 +1152,27 @@ class CompactRetrievalSemanticIndex:
     ) -> list[tuple[int, float]]:
         threshold = float(min_score)
         out: list[tuple[int, float]] = []
+        ranked = zip(top_doc_ids.tolist(), top_scores.tolist())
+        if self._direct_rids:
+            # Dense search returns distinct documents. With one unique ID
+            # each, we can skip span slicing and deduplication.
+            for doc_idx, score in ranked:
+                if doc_idx < 0 or not math.isfinite(score) or score < threshold:
+                    continue
+                rid = doc_idx if self._identity_rids else int(self._rids[doc_idx])
+                out.append((rid, score))
+                if len(out) >= top_k:
+                    break
+            return out
         seen: set[int] = set()
-        for doc_idx_raw, score_raw in zip(top_doc_ids.tolist(), top_scores.tolist()):
-            doc_idx = int(doc_idx_raw)
-            score = float(score_raw)
+        for doc_idx, score in ranked:
             if doc_idx < 0 or not math.isfinite(score) or score < threshold:
                 continue
-            if self._identity_rids:
-                resource_ids = (doc_idx,)
-            else:
-                r0 = int(self._rid_offsets[doc_idx])
-                r1 = int(self._rid_offsets[doc_idx + 1])
-                resource_ids = self._rids[r0:r1]
-                if allowed_slots is not None:
-                    resource_ids = resource_ids[allowed_slots[r0:r1]]
+            r0 = int(self._rid_offsets[doc_idx])
+            r1 = int(self._rid_offsets[doc_idx + 1])
+            resource_ids = self._rids[r0:r1]
+            if allowed_slots is not None:
+                resource_ids = resource_ids[allowed_slots[r0:r1]]
             for rid_val in resource_ids:
                 rid_int = int(rid_val)
                 if rid_int not in seen:
@@ -1170,7 +1186,7 @@ class CompactRetrievalSemanticIndex:
         """Use more of an already ranked shortlist before rescanning for distinct IDs."""
         k = min(available, int(top_k) + self._empty_doc_count)
         cidx = self._compressed_index
-        if not k or self._identity_rids or cidx is None or cidx.is_multi_vector:
+        if not k or self._direct_rids or cidx is None or cidx.is_multi_vector:
             return k
         # Packed refinement sorts the whole candidate set. Native unfiltered
         # CPU FP16 also breaks ties by doc ID. Preserve the old page boundaries
@@ -1192,7 +1208,7 @@ class CompactRetrievalSemanticIndex:
         # Only widen a full, still-eligible document page. Exhausted filters,
         # padding and scores below the floor cannot contribute more resources.
         return (
-            not self._identity_rids and len(hits) < top_k and 0 < k < available
+            not self._direct_rids and len(hits) < top_k and 0 < k < available
             and len(ids) == k and ids[-1] >= 0 and math.isfinite(scores[-1])
             and float(scores[-1]) >= float(cutoff)
         )
