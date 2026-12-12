@@ -1,5 +1,5 @@
 {
-  "method": "Packed10 PQ4D public search at 100K passages on four cores with headroom. The candidate spreads the existing scalar-owner SIMD scoring across four worker chunks. Both arms use identical 256 sampled queries. Tests compare all returned IDs and FP32 score bits. Four alternating ABBA/BAAB rounds retain full search time including selection, refinement, ordering and materialization.",
+  "method": "Packed10 PQ4D public search at 100K passages on four cores with headroom. The candidate spreads the existing scalar-owner SIMD scoring across four worker chunks. Both arms use identical 256 sampled queries. Tests compare all returned IDs and FP32 score bits. Four ABBA rounds retain full search time including selection, refinement, ordering and materialization.",
   "expected_comparisons": [
     "M5 prototype",
     "M4 Pro prototype",

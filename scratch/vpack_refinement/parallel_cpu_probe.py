@@ -38,8 +38,8 @@ def run():
             reference = []
             passes = []
             for rnd in range(4):
-                order = ("serial", "parallel", "parallel", "serial")
-                for arm in order if rnd % 2 == 0 else reversed(order):
+                first, second = ("serial", "parallel") if rnd % 2 == 0 else ("parallel", "serial")
+                for arm in (first, second, second, first):
 
                     def score(q, ids, backend, max_threads=0):
                         assert max_threads == 4

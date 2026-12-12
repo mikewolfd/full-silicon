@@ -242,8 +242,8 @@ def run(probe):
         )
         if not probe:
             for rnd in range(4):
-                order = ("fp16", "grouped9", "grouped9", "fp16")
-                for arm in order if rnd % 2 == 0 else reversed(order):
+                first, second = ("fp16", "grouped9") if rnd % 2 == 0 else ("grouped9", "fp16")
+                for arm in (first, second, second, first):
                     result["passes"].append(
                         dict(round=rnd, arm=arm, result=invoke("time", arm, 64 + rnd))
                     )
