@@ -57,3 +57,20 @@ Both Macs wrote identical complete file sizes for the two formats. Grouped9 save
 | M5 | Metal | 2.789 | 2.790 | 14.880 | 14.848 |
 
 Each cell reports the median of eight pass medians. Each timed pass recovered exactly 9,951 of 10,000 reference neighbors. A separate depth schedule fitted on the first half of the queries recovered 4,953/5,000 (99.06%) with FP16 and 4,950/5,000 (99.00%) with grouped9 on the M4 Pro. On M5 the corresponding held-out results were 4,957/5,000 (99.14%) and 4,954/5,000 (99.08%). On each machine these held-out counts were identical across CPU, Metal and both batch shapes. Both jobs had zero swap growth. The worker reported fair thermal state on M4 Pro and nominal on M5. These receipts use four ABBA rounds. Subsequent harness runs alternate ABBA and BAAB. [Full 1M timings, held-out counts and worker receipts](../../docs/benchmarks/vpack_grouped9_public_1m_headroom.json)
+
+## CPU refinement allocations
+
+The native packed10 and grouped9 scorers read scales by document ID directly from the index. At 16 queries and 4,096 candidates per query on M4 Pro, peak Python allocations inside the scoring call fell from 853,588 to 263,460 bytes for packed10 and from 591,348 to 263,460 bytes for grouped9. The returned FP32 score matrix alone occupies 262,144 bytes. Invalid candidate IDs returned negative infinity. All score bits matched the previous scorer.
+
+The four-thread M4 Pro public search on 100,000 MS MARCO passages returned the same top-ten IDs and scores for all 96 sampled queries. Across single queries and batches of 16 at depths 64 and 256, median paired speed ratios ranged from 0.991× to 1.033×. The most consistent benefit was the reduction in temporary memory. Linux ARM64 and translated x86-64 each passed 15 CPU cases, including bitwise conversion of every positive finite binary16 scale. [Measurements and raw rounds](../../docs/benchmarks/vpack_direct_refinement_scales_headroom.json)
+
+To reproduce the paired comparison, put the two baseline Python modules in an empty temporary directory and pass its path to the probe from the repository root. Run each timing command under four-thread worker headroom on a machine with the 100K MS MARCO fixture.
+
+```sh
+baseline_dir=$(mktemp -d)
+for module in _vpack_packed10 _vpack_grouped9; do
+    git show "5cab665e:packages/fast-shared/src/fast_shared/${module}.py" > "$baseline_dir/${module}.py"
+done
+python scratch/vpack_refinement/scale_gather_probe.py "$baseline_dir"
+python scratch/vpack_refinement/scale_gather_probe.py "$baseline_dir" --public
+```
