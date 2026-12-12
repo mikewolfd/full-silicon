@@ -1,0 +1,376 @@
+{
+  "driver": "ae3c6e7d",
+  "method": "In-memory grouped nine-bit document refinement with one FP16 scale per 16 coordinates. Both compared indexes share PQ4D codes. Calibration matches exact top-ten neighbor hits across batches of 16 and verifies the counts before timing. Full Metal search includes query preparation, selection, scoring and host return. Timing is omitted if exact matching fails. Sizes count document refinement arrays only.",
+  "expected_comparisons": [
+    "M5",
+    "M4 Pro"
+  ],
+  "results": {
+    "M5": {
+      "job": "job-e7c203561f3c",
+      "bundle": "4eb2d4f21666294e79931b7754d0d1ab9e4667ad08fddbf0dce2b1e415204441",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 4230.785,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "model": "bge",
+          "hashes": {
+            "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+            "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+          },
+          "rows": 20000,
+          "dim": 384,
+          "goal": 5095,
+          "slots": 5120,
+          "fp16_bytes": 15360000,
+          "grouped9_bytes": 9600000,
+          "score_reference_max_error": 2.384185791015625e-07,
+          "matched": {
+            "fp16": {
+              "low": 143,
+              "high": 143,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            },
+            "grouped9": {
+              "low": 386,
+              "high": 386,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.5412386249999998,
+                  0.5258982031249999,
+                  0.5351985703125001,
+                  0.5222425781250001
+                ],
+                "grouped9": [
+                  0.5336686406249997,
+                  0.53327928125,
+                  0.5503043671875,
+                  0.5512490156249997
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.5305483867187499,
+                "grouped9": 0.5419865039062499
+              },
+              "p50_ms": {
+                "fp16": 0.5280834999999999,
+                "grouped9": 0.5351665
+              },
+              "p95_ms": {
+                "fp16": 0.5685311,
+                "grouped9": 0.58052065
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  1.036895875,
+                  1.000286375,
+                  1.021390625,
+                  1.02797925
+                ],
+                "grouped9": [
+                  1.3413385,
+                  1.33417725,
+                  1.3404322499999999,
+                  1.414083375
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 1.0246849375,
+                "grouped9": 1.340885375
+              },
+              "p50_ms": {
+                "fp16": 1.012083,
+                "grouped9": 1.3380625
+              },
+              "p95_ms": {
+                "fp16": 1.04928315,
+                "grouped9": 1.42463765
+              }
+            }
+          }
+        },
+        {
+          "model": "eg2",
+          "hashes": {
+            "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+            "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+          },
+          "rows": 50000,
+          "dim": 512,
+          "goal": 5095,
+          "slots": 5120,
+          "fp16_bytes": 51200000,
+          "grouped9_bytes": 32000000,
+          "score_reference_max_error": 2.384185791015625e-07,
+          "matched": {
+            "fp16": {
+              "low": 84,
+              "high": 84,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            },
+            "grouped9": {
+              "low": 96,
+              "high": 96,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.468740546875,
+                  0.7816721718749996,
+                  0.7947454609375,
+                  0.7949147031249999
+                ],
+                "grouped9": [
+                  0.5076113203124999,
+                  0.5989515624999998,
+                  0.8127789843749997,
+                  0.8105501640625001
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.7882088164062497,
+                "grouped9": 0.70475086328125
+              },
+              "p50_ms": {
+                "fp16": 0.7792284999999999,
+                "grouped9": 0.7781665
+              },
+              "p95_ms": {
+                "fp16": 0.8273813999999999,
+                "grouped9": 0.84184635
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  2.4251093750000003,
+                  1.6835832499999999,
+                  1.52039575,
+                  1.5598278749999999
+                ],
+                "grouped9": [
+                  2.14341675,
+                  1.737197875,
+                  1.5612289999999998,
+                  1.454046875
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 1.6217055624999999,
+                "grouped9": 1.6492134374999998
+              },
+              "p50_ms": {
+                "fp16": 1.679312,
+                "grouped9": 1.67925
+              },
+              "p95_ms": {
+                "fp16": 2.4659372,
+                "grouped9": 2.3223977
+              }
+            }
+          }
+        },
+        {
+          "model": "pplx",
+          "hashes": {
+            "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+            "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+          },
+          "rows": 50000,
+          "dim": 1024,
+          "goal": 5095,
+          "slots": 5120,
+          "fp16_bytes": 102400000,
+          "grouped9_bytes": 64000000,
+          "score_reference_max_error": 1.1920928955078125e-07,
+          "matched": {
+            "fp16": {
+              "low": 38,
+              "high": 46,
+              "high_batches": 30,
+              "hits": 5095,
+              "batches": 32
+            },
+            "grouped9": {
+              "low": 47,
+              "high": 47,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.4127610937499999,
+                  0.47065032031250004,
+                  0.7028776015625001,
+                  0.9730351874999998
+                ],
+                "grouped9": [
+                  0.418607734375,
+                  0.43678905468750007,
+                  0.5310331640624997,
+                  0.9971370546874996
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.5867639609375,
+                "grouped9": 0.48391110937499987
+              },
+              "p50_ms": {
+                "fp16": 0.537875,
+                "grouped9": 0.4806045
+              },
+              "p95_ms": {
+                "fp16": 0.9885704999999999,
+                "grouped9": 1.0146769
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  3.2473593749999994,
+                  1.762156125,
+                  1.5806716249999997,
+                  1.4602864999999998
+                ],
+                "grouped9": [
+                  2.223864625,
+                  1.892515875,
+                  1.685552,
+                  1.3744690000000002
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 1.6714138749999998,
+                "grouped9": 1.7890339375
+              },
+              "p50_ms": {
+                "fp16": 1.6764999999999999,
+                "grouped9": 1.798979
+              },
+              "p95_ms": {
+                "fp16": 3.9150205,
+                "grouped9": 2.2772731
+              }
+            }
+          }
+        },
+        {
+          "model": "msmarco",
+          "hashes": {
+            "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+            "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+          },
+          "rows": 100000,
+          "dim": 1024,
+          "goal": 9951,
+          "slots": 10000,
+          "fp16_bytes": 204800000,
+          "grouped9_bytes": 128000000,
+          "score_reference_max_error": 5.960464477539063e-08,
+          "matched": {
+            "fp16": {
+              "low": 65,
+              "high": 65,
+              "high_batches": 0,
+              "hits": 9951,
+              "batches": 63
+            },
+            "grouped9": {
+              "low": 62,
+              "high": 70,
+              "high_batches": 57,
+              "hits": 9951,
+              "batches": 63
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.5429228984375001,
+                  0.5350084843750001,
+                  0.5251132812499998,
+                  0.5410969687500002
+                ],
+                "grouped9": [
+                  0.5327695,
+                  0.53223275,
+                  0.5324003906249998,
+                  0.5506269296874999
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.5380527265625001,
+                "grouped9": 0.5325849453124999
+              },
+              "p50_ms": {
+                "fp16": 0.525917,
+                "grouped9": 0.531875
+              },
+              "p95_ms": {
+                "fp16": 0.5872499999999999,
+                "grouped9": 0.56307515
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  2.0433855,
+                  1.855078,
+                  1.8419532499999998,
+                  1.8345153749999998
+                ],
+                "grouped9": [
+                  1.9573281249999999,
+                  1.866994625,
+                  1.8295152499999998,
+                  1.8314479999999997
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 1.8485156249999999,
+                "grouped9": 1.8492213124999999
+              },
+              "p50_ms": {
+                "fp16": 1.8470005,
+                "grouped9": 1.8497914999999998
+              },
+              "p95_ms": {
+                "fp16": 2.0674501499999995,
+                "grouped9": 1.9974268999999998
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
