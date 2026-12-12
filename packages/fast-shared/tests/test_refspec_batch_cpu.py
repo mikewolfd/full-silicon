@@ -97,3 +97,57 @@ def test_batch_multivector_and_empty(tmp_path):
         )
         with CompactRetrievalSemanticIndex.from_vpack(path, use_metal=False) as index:
             assert index.search_rids_batch(docs) == [index.search_rids(q) for q in docs]
+
+
+@pytest.mark.parametrize("mode", ["pq4d_c16", "flat_f16", "binary_i8", "ivf_i8"])
+def test_resource_filters_before_selection_and_after_alias_expansion(tmp_path, mode):
+    docs = np.random.default_rng(9).standard_normal((48, 128), dtype=np.float32)
+    path = tmp_path / "filtered.vpack"
+    mapping = [[3, 21], [3], [17, 25]] + [[i + 100] for i in range(45)]
+    write_vpack(path, docs, mapping, mode=mode, use_metal=False)
+    with CompactRetrievalSemanticIndex.from_vpack(path, use_metal=False) as index:
+        assert index.recommended_min_cosine is None
+        mask = bytearray(145)
+        mask[17] = 1
+        for allowed in ([17, 17], {17}, bytes(mask), mask, memoryview(mask)):
+            options = dict(top_k=1, min_cosine=-1, allowed_rids=allowed, rerank_top_r=2)
+            results = index.search_rids_batch(docs[:3], **options)
+            assert results == [index.search_rids(q, **options) for q in docs[:3]]
+            assert [[i for i, _ in row] for row in results] == [[17]] * 3
+        assert index.search_rids(docs[0], allowed_rids=set()) == []
+        assert index.search_rids_batch(docs[:2], allowed_rids=[999]) == [[], []]
+        with pytest.raises(TypeError, match="integer"):
+            index.search_rids(docs[0], allowed_rids=[3.5])
+        with pytest.raises(ValueError, match="byte mask"):
+            index.search_rids(docs[0], allowed_rids=b"\x02")
+
+
+@pytest.mark.parametrize("ragged", [True, False])
+def test_identity_filter_and_depth(tmp_path, monkeypatch, ragged):
+    docs = np.random.default_rng(10).standard_normal((48, 128), dtype=np.float32)
+    path = tmp_path / "identity.vpack"
+    write_vpack(
+        path,
+        docs,
+        mode="pq4d_c16",
+        rerank_precision="grouped9",
+        rid_layout="identity",
+        doc_offsets=np.arange(0, 49, 2) if ragged else None,
+        use_metal=False,
+    )
+    with CompactRetrievalSemanticIndex.from_vpack(path, use_metal=False) as index:
+        method = "search_maxsim" if ragged else "search_dense"
+        original = getattr(index.compressed_index, method)
+        depths = []
+
+        def record(q, **kw):
+            depths.append(kw["rerank_top_r"])
+            return original(q, **kw)
+
+        monkeypatch.setattr(index.compressed_index, method, record)
+        for allowed in ([2, 4, 99], b"\x00\x00\x01\x00\x01"):
+            result = index.search_rids_batch(
+                docs[:3], allowed_rids=allowed, min_cosine=-1, rerank_top_r=7
+            )
+            assert all({i for i, _ in row} == {2, 4} for row in result)
+        assert set(depths) == {7}
