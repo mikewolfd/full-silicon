@@ -1,0 +1,77 @@
+{
+  "arm": "mem256",
+  "build": {
+    "end": 775013864,
+    "peak": 775013864
+  },
+  "resident": [
+    {
+      "end": 775112168,
+      "peak": 775505384
+    },
+    {
+      "end": 775144936,
+      "peak": 775505384
+    },
+    {
+      "end": 775210472,
+      "peak": 775505384
+    },
+    {
+      "end": 775210472,
+      "peak": 775505384
+    },
+    {
+      "end": 775259624,
+      "peak": 775505384
+    }
+  ],
+  "cold": [
+    [
+      1,
+      19.788249999999998,
+      "17707892e8f3cd4b5db33f563e5f8124897dd490c03bbbc93a9b1dbd62597ded"
+    ],
+    [
+      2,
+      0.661709,
+      "06c5b768f0ee4309940023591303a41a20d1f527bed09092738f9217326fdc56"
+    ],
+    [
+      4,
+      0.9059999999999999,
+      "15e30b891859aae1d08ca31fb6a58e4cc48dc34968b48230b5aa34f64c1c33c0"
+    ],
+    [
+      8,
+      1.556625,
+      "0b45eb434eafd5e313c3c22e59b8beb33b5c5b3136c60acdade8ac916f5d2e61"
+    ],
+    [
+      16,
+      2.124125,
+      "98ce5fbc1c6d23fef2a2512039c58b5a03d5ff7060267cbdce80c85e0c4a3098"
+    ]
+  ],
+  "queries": "a4f0767beca559bf89b5efb104b04f1846720f783471d11db2398739a34eff4e",
+  "cache_bytes": 12800000,
+  "job": "job-48382c3022fb",
+  "host": "Apple M5",
+  "backend": "neon",
+  "end_state": {
+    "end": 775259624,
+    "peak": 775505384
+  },
+  "script_sha256": "b2bff9ea033a993f377b51bd72f3370d7c08eeec671bf565ed69847d1a2bce59",
+  "worker": {
+    "duration_sec": 2.206273166986648,
+    "job_id": "job-48382c3022fb",
+    "peak_phys_footprint_mib": 773.625,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "exit_code": 0,
+    "cores": 4
+  }
+}

@@ -25,6 +25,7 @@ class VPackProfile:
     maxsim: bool = False
     hybrid: bool = False
     filtered: bool = False
+    prefer_masked_scan: bool = False
 
     def build(self, vectors, **options):
         """Build an in-memory index. IVF trains on the same prefix used by the profile sweep."""
@@ -51,9 +52,10 @@ class VPackProfile:
 
         if (options.get("doc_offsets") is not None) != self.maxsim:
             raise ValueError("Only high_precision_maxsim requires and accepts doc_offsets")
-        return CompressedVPackIndex.build(
-            vectors, codec=self.codec, rerank_precision=self.precision, use_metal=False, **options
-        )
+        options.setdefault("use_metal", False)
+        index = CompressedVPackIndex.build(vectors, codec=self.codec, rerank_precision=self.precision, **options)
+        index._stored_depth = self.depth
+        return index
 
     def search(self, index, queries, k: int = 10, **options):
         """Return IDs then scores. Supply filters explicitly, even with the filtered profile."""
@@ -69,11 +71,15 @@ class VPackProfile:
         if self.codec == "binary_i8":
             return index.search(queries, k=k, **kwargs)
         kwargs.setdefault("use_metal", self.use_metal)
+        if self.prefer_masked_scan:
+            kwargs.setdefault("prefer_masked_scan", True)
         search = index.search_maxsim if self.maxsim else index.search_dense
         return search(queries, k=k, **kwargs)
 
     def pipeline(self, index, bm25_index):
         """Use the existing hybrid pipeline with the FiQA settings."""
+        if not self.hybrid:
+            raise ValueError("Only the hybrid profile supports pipeline()")
         from .hybrid_retrieval import HybridRetrievalPipeline
 
         return HybridRetrievalPipeline(
@@ -87,24 +93,31 @@ class VPackProfile:
 
     @property
     def write_kwargs(self) -> dict[str, Any]:
-        """Arguments to write_vpack. Pass the same depth explicitly on resource lookup."""
+        """Arguments to write_vpack. Only v3 stores a default depth."""
         if self.codec == "ivf_pq4d":
             raise ValueError("Use save_ivf_index for an IVF index")
         if self.codec == "binary_i8":
             return {"mode": self.codec}
-        return {"mode": self.codec, "rerank_precision": self.precision, "use_metal": False}
+        return {
+            "mode": self.codec,
+            "rerank_precision": self.precision,
+            "default_rerank_top_r": self.depth,
+            "use_metal": False,
+        }
 
 
 _BASE = {
     "general": VPackProfile(DEFAULT_DENSE_RERANK_TOP_R),
     "interactive": VPackProfile(40),
-    "local_rag": VPackProfile(48),
+    # The extra 46 microseconds on M4 Pro cut queries missing a neighbor from 82 to 8.
+    "local_rag": VPackProfile(128),
     "agent_memory": VPackProfile(64, precision="packed10"),
     "vocabulary": VPackProfile(32),
     "hybrid": VPackProfile(256, hybrid=True),
     "bulk": VPackProfile(48, batch=256),
     "offline": VPackProfile(192, "binary_i8", "int8"),
     "filtered": VPackProfile(64, filtered=True),
+    "filtered_fast": VPackProfile(256, precision="grouped9", filtered=True, prefer_masked_scan=True),
     "high_precision": VPackProfile(384),
     "high_precision_maxsim": VPackProfile(DEFAULT_MAXSIM_RERANK_TOP_R, maxsim=True),
     "large": VPackProfile(64, "ivf_pq4d", nprobe=28),

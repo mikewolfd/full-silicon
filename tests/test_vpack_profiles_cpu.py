@@ -84,7 +84,9 @@ def test_report_combines_devices_per_chip(tmp_path):
     ):
         path = tmp_path / f"{i}.json"
         path.write_text(
-            json.dumps(dict(host=dict(chip=chip), threads=4, rows=[row("bulk", device=device, qps=qps)]))
+            json.dumps(
+                dict(host=dict(chip=chip, commit="abc"), threads=4, rows=[row("bulk", device=device, qps=qps)])
+            )
         )
         inputs.append(str(path))
     out = tmp_path / "report.json"
@@ -174,3 +176,133 @@ def test_profile_executes_real_search(name):
     assert ids[0] == 0 and np.all(np.diff(scores) <= 0)
     if p.filtered:
         assert all(i % 2 == 0 for i in ids)
+
+
+def test_dispatch_precedes_timing_and_restores_hook():
+    old = sys.getprofile()
+    calls = []
+
+    def search(block):
+        calls.append(sys.getprofile() is old)
+        return block, np.ones_like(block)
+
+    truth = np.arange(2).reshape(-1, 1)
+    mask = np.ones(2, bool)
+    with pytest.raises(RuntimeError, match="Expected native IVF"):
+        profiles.measure(search, truth, truth, mask, 1, 2, require_native_ivf=True)
+    assert calls == [False]
+    calls.clear()
+    result = profiles.measure(search, truth, truth, mask, 1, 2)
+    assert calls == [False, True, True, True, True, True]
+    assert result["scores_sha256"] == profiles.fingerprint(np.ones_like(truth, dtype="<f8"))
+    assert sys.getprofile() is old
+    with pytest.raises(ZeroDivisionError):
+        profiles.trace_dispatch(lambda _: 1 / 0, truth)
+    assert sys.getprofile() is old
+
+
+def test_declines_and_fallback_are_not_native_dispatch():
+    def pq4d_c16_ivf_batch_topk_fastscan():
+        return None
+
+    def rerank_dense_fp16_candidates_fast():
+        return 1
+
+    _, trace = profiles.trace_dispatch(
+        lambda _: (pq4d_c16_ivf_batch_topk_fastscan(), rerank_dense_fp16_candidates_fast()), None
+    )
+    assert trace == {
+        "pq4d_c16_ivf_batch_topk_fastscan:declined": 1,
+        "rerank_dense_fp16_candidates_fast:fallback": 1,
+    }
+
+
+def test_report_refuses_different_sources(tmp_path):
+    paths = [tmp_path / f"run{i}.json" for i in range(2)]
+    for i, path in enumerate(paths):
+        path.write_text(
+            json.dumps(
+                dict(
+                    host=dict(chip="M5", commit="unknown"), threads=4, source_sha256=str(i), rows=[row("large")]
+                )
+            )
+        )
+    with pytest.raises(ValueError, match="different vpack source"):
+        profiles.compare(paths)
+
+
+def test_tradeoffs_retain_useful_near_misses_but_never_failed_checks():
+    speed = row("local_rag", recall=0.989, p50_ms=0.1, p95_ms=0.2)
+    quality = row("local_rag", recall=1.0)
+    slower = row("local_rag", recall=0.99, p95_ms=0.6)
+    broken = row("local_rag", p50_ms=0.01, checks=False)
+    choices = [speed, quality, slower, broken]
+    assert profiles.tradeoffs(choices) == {"local_rag": [speed, quality]}
+    assert profiles.select(choices, "local_rag") == quality
+
+
+def test_unknown_sources_cannot_be_pooled(tmp_path):
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(dict(host=dict(chip="M5"), threads=4, rows=[row("large")])))
+    with pytest.raises(ValueError, match="unversioned"):
+        profiles.compare([path, path])
+
+
+def test_legacy_mode_switch_and_explicit_profile_depth(tmp_path):
+    import fast_shared as fs
+
+    docs = np.random.default_rng(42).normal(size=(256, 384)).astype("f")
+    legacy = fs.build_compressed_index(docs, codec="gw1b_fwht", use_metal=False)
+    assert legacy._default_depth(maxsim=True) == 32 and legacy._default_depth(maxsim=False) == 100
+    p = fs.vpack_profile("high_precision")
+    idx = p.build(docs, use_metal=False)
+    assert idx.default_rerank_top_r == 384 and idx._default_depth(maxsim=True) == 128
+    path = tmp_path / "saved.vpack"
+    fs.write_vpack_v3(path, idx)
+    with fs.open_vpack_v3(path) as opened:
+        assert opened.index.default_rerank_top_r == 384
+
+
+def test_masked_profile_explicit_eligibility_and_fallback():
+    import fast_shared as fs
+
+    p = fs.vpack_profile("filtered_fast")
+    docs = np.random.default_rng(21).normal(size=(640, 384)).astype("f")
+    idx = p.build(docs)
+    with pytest.raises(ValueError, match="requires"):
+        p.search(idx, docs[0])
+    with pytest.raises(ValueError, match="hybrid"):
+        p.pipeline(idx, None)
+    allowed = np.arange(0, 640, 2)
+    for backend in ("auto", "numpy"):
+        ids, _ = p.search(idx, docs[:4], allow_ids=allowed, cpu_backend=backend)
+        assert np.isin(ids, allowed).all()
+    ids, _ = p.search(idx, docs[0], allow_ids=allowed[:2])
+    assert set(ids) == {-1, 0, 2}
+    ids, _ = p.search(idx, docs[0], allow_ids=allowed[:0])
+    assert (ids == -1).all()
+
+
+def test_vocabulary_depth_round_trips_and_v2_rejects_unsupported_option(tmp_path):
+    import fast_shared as fs
+
+    docs = np.random.default_rng(76).normal(size=(128, 384)).astype("f")
+    path = tmp_path / "terms.vpack"
+    p = fs.vpack_profile("vocabulary")
+    fs.write_vpack(path, docs, **p.write_kwargs)
+    with fs.CompactRetrievalSemanticIndex.from_vpack(path, use_metal=False) as idx:
+        assert idx._rerank_top_r == 32
+    with fs.CompactRetrievalSemanticIndex.from_vpack(path, use_metal=False, rerank_top_r=80) as idx:
+        assert idx._rerank_top_r == 80
+    with pytest.raises(ValueError, match="requires a v3"):
+        fs.write_vpack(path, docs, default_rerank_top_r=32)
+    with pytest.raises(ValueError, match="positive integer"):
+        fs.write_vpack_v3(path, docs, default_rerank_top_r=True)
+
+
+def test_local_rag_uses_quality_choice_even_when_r48_qualifies():
+    import fast_shared as fs
+
+    for chip in ("M4 Pro", "M5"):
+        assert fs.vpack_profile("local_rag", chip=chip).depth == 128
+        assert fs.vpack_profile("bulk", chip=chip).depth == 48

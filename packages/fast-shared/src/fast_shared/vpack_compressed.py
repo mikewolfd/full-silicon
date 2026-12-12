@@ -2257,11 +2257,14 @@ class CompressedVPackIndex:
 
     @property
     def default_rerank_top_r(self) -> int:
-        if self._stored_depth is not None:
+        return self._default_depth(maxsim=self.is_multi_vector)
+
+    def _default_depth(self, *, maxsim: bool) -> int:
+        if self._stored_depth is not None and maxsim == self.is_multi_vector:
             return self._stored_depth
         if self.codec != DEFAULT_VPACK_CODEC or self.rerank_fp16 is None:
-            return 32 if self.is_multi_vector else 100
-        return DEFAULT_MAXSIM_RERANK_TOP_R if self.is_multi_vector else DEFAULT_DENSE_RERANK_TOP_R
+            return 32 if maxsim else 100
+        return DEFAULT_MAXSIM_RERANK_TOP_R if maxsim else DEFAULT_DENSE_RERANK_TOP_R
 
     @property
     def nbytes(self) -> int:
@@ -3930,6 +3933,7 @@ class CompressedVPackIndex:
         query_vector_space: str | None,
         allow_bitset: np.ndarray,
         allowed_ids: np.ndarray,
+        prefer_masked_scan: bool = False,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -3966,8 +3970,16 @@ class CompressedVPackIndex:
 
         mx = _resolve_use_metal(use_metal)
 
-        # Sparse CPU filter: score ONLY allowed_ids in O(n_allowed)
-        if mx is None and (n_allowed * 4 <= n_vecs or n_allowed <= 2048):
+        # The masked scanner has a different tie order at the shortlist boundary.
+        # Use it for sparse grouped9 only when the caller explicitly requests it.
+        sparse = mx is None and (n_allowed * 4 <= n_vecs or n_allowed <= 2048)
+        masked = (
+            sparse and prefer_masked_scan and self.codec == "pq4d_c16"
+            and self.rerank_grouped9 is not None and n_allowed > 128
+            and cpu_backend != "numpy"
+            and _cpu_kernels.get_cpu_retrieval_lib(cpu_backend=cpu_backend)[1] is not None
+        )
+        if sparse and not masked:
             q_rot, q_sq, q_const = _rotate_query_cpu(
                 q2, self.mu_f32, self._r1_f32, self._r2_f32
             )
@@ -4205,6 +4217,7 @@ class CompressedVPackIndex:
         use_metal: bool | Literal["auto"] | None = "auto",
         query_bits: int = 4,
         l5_split_r512: bool = False,
+        prefer_masked_scan: bool = False,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
         query_vector_space: str | None = None,
@@ -4216,6 +4229,10 @@ class CompressedVPackIndex:
         CPU kernels use `cpu_backend` and at most `max_threads` worker threads
         (zero selects the kernel default). NumPy and BLAS manage their own threads.
         Set `use_rerank=False` to return compressed scores even with an FP16 store.
+
+        With `prefer_masked_scan=True`, filtered PQ4D grouped9 requests prefer native
+        CPU bitset scoring over subset scoring. The shortlist can change, including
+        at score ties. The same eligibility mask applies in both paths.
 
         With `l5_split_r512=True`, a single unfiltered Metal query on a uniform L5
         index scans its sign bits, then scores 512 candidates with full L5. This
@@ -4230,7 +4247,7 @@ class CompressedVPackIndex:
         )
         k = _validate_positive_int(k, name="k")
         if rerank_top_r is None:
-            rerank_top_r = self.default_rerank_top_r if not self.is_multi_vector else DEFAULT_DENSE_RERANK_TOP_R
+            rerank_top_r = self._default_depth(maxsim=False)
         rerank_top_r = _validate_non_negative_int(rerank_top_r, name="rerank_top_r")
         max_threads = _validate_non_negative_int(max_threads, name="max_threads")
         query_bits = _validate_query_bits(query_bits)
@@ -4260,6 +4277,7 @@ class CompressedVPackIndex:
                         q2, depth, rerank_top_r=0, rr_store=None, use_metal=use_metal,
                         query_bits=query_bits, query_vector_space=query_vector_space,
                         allow_bitset=allow_bitset, allowed_ids=allowed_ids,
+                        prefer_masked_scan=prefer_masked_scan,
                         cpu_backend=cpu_backend, max_threads=max_threads,
                     )
                 f_idx, f_sc = packed.topk(
@@ -4904,6 +4922,7 @@ class CompressedVPackIndex:
         alpha = _validate_neg_weight(neg_weight)
         eff_agg = validate_dc_neg_agg(neg_agg)
         qb_opt = _validate_query_bits_opt(query_bits)
+        explicit_depth = rerank_top_r
         if rerank_top_r is None:
             rerank_top_r = 32  # Contrastive queries have a separate, uncalibrated shortlist.
         eff_prune_mode = validate_prune_mode(prune_mode)
@@ -4947,7 +4966,7 @@ class CompressedVPackIndex:
                 qp_raw,
                 k=eff_k_req,
                 doc_offsets=None if doc_offsets is None else offs,
-                rerank_top_r=int(rerank_top_r),
+                rerank_top_r=explicit_depth,
                 rerank_fp16=rr_store if rerank_fp16 is not None else None,
                 use_metal=use_metal,
                 query_bits=qb_opt,
@@ -5128,7 +5147,7 @@ class CompressedVPackIndex:
                 siftmax_t_sigma=siftmax_t_sigma,
             )
         if rerank_top_r is None:
-            rerank_top_r = self.default_rerank_top_r if self.is_multi_vector else DEFAULT_MAXSIM_RERANK_TOP_R
+            rerank_top_r = self._default_depth(maxsim=True)
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -5529,6 +5548,7 @@ def write_vpack_v3(
     include_rerank_fp16: bool = True,
     rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     rerank_sidecar: bool = False,
+    default_rerank_top_r: int | None = None,
     rid_layout: Literal["explicit", "identity"] = "explicit",
     pq_iters: int = 12,
     l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
@@ -5551,6 +5571,8 @@ def write_vpack_v3(
     When `rerank_sidecar=True` and `include_rerank_fp16=True`, the FP16 rerank vectors are written
     to a sibling `<stem>.rerank.f16` file so the primary `.vpack` remains 15.7x-16.0x compressed.
     """
+    if default_rerank_top_r is not None:
+        default_rerank_top_r = _validate_positive_int(default_rerank_top_r, name="default_rerank_top_r")
     if rid_layout not in ("explicit", "identity"):
         raise ValueError(f"Unknown vpack RID layout {rid_layout!r}")
     if rid_layout == "identity" and rids_per_doc is not None:
@@ -5754,7 +5776,7 @@ def write_vpack_v3(
         "maxRid": int(max_rid),
         "nClusters": 0,
         "fwhtSeed": int(cidx.fwht_seed),
-        "defaultRerankTopR": int(cidx.default_rerank_top_r),
+        "defaultRerankTopR": default_rerank_top_r or int(cidx.default_rerank_top_r),
         "hasRerankFp16": bool(has_inline_rerank),
         "rerankSidecar": sidecar_name,
         "rerankSidecarSha256": sidecar_sha256,
