@@ -128,21 +128,42 @@ class Progress:
         if self.shutdown.is_set() or time.time() >= self.record.expires_at:
             raise RecoveryPending("Batch paused or deadline reached")
 
-    def before_fallback(self):
+    def _require_local_tracking(self):
+        # Older journals did not distinguish a queued row from a local call
+        # interrupted after generation but before the result transaction.
+        if self.record.options.get("tracks_local") is not True:
+            raise RuntimeError("Cannot verify whether this legacy batch already ran locally")
+
+    def before_fallback(self, ordinal: int | None = None):
         self.check()
+        if self.local:
+            return  # Rechecking after waiting for the engine lock.
         if self.saved:
             raise JournalError("Cannot repeat submitted work on a local engine")
+        self._require_local_tracking()
+        if ordinal is not None:
+            self.members = [ordinal]
+        if not self.members:
+            raise JournalError("Missing local dispatch group")
+        self.save({"phase": "running", "local": True})
         self.local = True
 
-    def begin(self, members: list[int]) -> WorkerRecovery:
+    def begin(self, members: list[int], *, executor) -> WorkerRecovery:
         self.check()
         if self.saved and self.saved[0][0] != members:
             raise JournalError("Cannot change a submitted group's membership")
         self.members = members
+        if not self.saved and getattr(executor, "mode", None) == "auto":
+            # An available worker today cannot rule out a local call yesterday.
+            self._require_local_tracking()
         return self.recovery
 
     def cancel(self, executor):
         if self.saved and self.state["phase"] != "terminal":
+            if self.state.get("local"):
+                # Only the serial owner calls cancel, after leaving the engine.
+                self.save({"phase": "terminal", "local": True, "status": "unknown"})
+                return
             if executor is None:
                 raise RecoveryPending("Original worker unavailable")
             cancel_recovered(executor, self.recovery)
@@ -162,7 +183,7 @@ class Progress:
             return []
         rows = [self.staged[i] for i in expected]
         state = self.state if self.members else None
-        if state and state.get("phase") != "terminal":
+        if state and not self.local and state.get("phase") != "terminal":
             raise RecoveryPending("Worker has not confirmed teardown")
         local_status = None
         if self.local:

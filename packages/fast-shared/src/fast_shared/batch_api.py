@@ -592,7 +592,7 @@ class BatchManager:
 
     def _admit(self, job, now, items, input_id):
         self._expire_terminal()
-        opts = {}
+        opts = {"tracks_local": True}
         endpoint = getattr(job, "endpoint", None)
         if endpoint:
             opts.update(endpoint=endpoint, metadata=job.metadata)
@@ -609,7 +609,7 @@ class BatchManager:
 
     def _outstanding(self, batch_id):
         # A submitting job can already be running even without a recorded ID.
-        return any(state.get("phase") not in ("prepared", "terminal")
+        return any(not state.get("local") and state.get("phase") not in ("prepared", "terminal")
                    for _, state in self.journal.dispatches(batch_id, active_only=True))
 
     def _restore(self):
@@ -762,11 +762,30 @@ class BatchManager:
             progress.cancel(self.fast_worker_executor)
             if changed and not job.cancel_event.is_set():
                 raise JournalError("Batch execution configuration changed")
+        elif progress.state and progress.state.get("local"):
+            # A direct call has no coordinator to reattach to. Preserve prior
+            # rows, report the uncertain group and resume only untouched rows.
+            progress.members = progress.saved[0][0]
+            progress.local = True
+            message = "Local execution interrupted before results were saved. The request was not repeated."
+            for idx in progress.members:
+                cid = items[idx]["custom_id"]
+                if isinstance(job, OpenAIBatchJob):
+                    self._record_openai_item(job, results, idx, cid, status_code=500,
+                                             body={"error": {"type": "server_error", "message": message}})
+                else:
+                    self._record(job, results, idx, {
+                        "custom_id": cid, "result": {
+                            "type": "errored", "error": build_anthropic_error(message, error_type="api_error"),
+                        },
+                    })
         return results
 
     def _finish_durable(self, job, status, output=None, errors=None):
         # Caller holds the same lock as both cancellation handlers.
         if status in ("cancelled", "expired") and job.progress and job.progress.state:
+            if job.progress.state.get("local"):
+                job.progress.cancel(self.fast_worker_executor)
             if job.progress.state.get("phase") != "terminal":
                 # Cancellation may have landed between _restart and grouping.
                 raise RecoveryPending("Reconciling outstanding worker before publication")
@@ -904,31 +923,31 @@ class BatchManager:
         return zip(res.items, per_row)
 
     @staticmethod
-    def _before_direct(job):
+    def _before_direct(job, ordinal=None):
         # Waiting for another local call may outlast cancellation or the deadline.
         if job.cancel_event.is_set():
             if job.progress:
                 raise _RotateBatch
             raise RuntimeError("Batch cancelled before direct inference")
         if job.progress:
-            job.progress.before_fallback()
+            job.progress.before_fallback(ordinal)
 
     @contextmanager
-    def _checked_lock(self, job, lock):
+    def _checked_lock(self, job, lock, ordinal=None):
         # Dispatch can block behind an interactive call even after taking the
         # direct batch slot. Recheck immediately before using the model.
         with lock:
-            self._before_direct(job)
+            self._before_direct(job, ordinal)
             yield
 
     def _requires_worker(self, model_id, obj):
         return (getattr(self.fast_worker_executor, "mode", None) == "fast-worker"
                 and self._resolve_chunk_target(model_id, obj) is not None)
 
-    def _direct_slot(self, job, model_id, obj):
+    def _direct_slot(self, job, model_id, obj, ordinal=None):
         if self._requires_worker(model_id, obj):
             raise RuntimeError("This model requires fast-worker for batch inference")
-        return self._checked_lock(job, self._direct_lock)
+        return self._checked_lock(job, self._direct_lock, ordinal)
 
     def _execute_generate_chunk(
         self,
@@ -943,7 +962,7 @@ class BatchManager:
         kind: Literal["chat", "completions"],
         row_widths: list[int] | None = None,
     ) -> Any:
-        recovery = job.progress.begin(members) if job.progress else None
+        recovery = job.progress.begin(members, executor=self.fast_worker_executor) if job.progress else None
         if self.fast_worker_executor is not None:
             resumed = recovery and recovery.load()
             client = None if resumed else self.fast_worker_executor.resolve_client()[0]
@@ -992,7 +1011,7 @@ class BatchManager:
         eng: Any,
         embed_req: dict[str, Any],
     ) -> tuple[int, dict[str, Any], list[dict] | None]:
-        recovery = job.progress.begin(members) if job.progress else None
+        recovery = job.progress.begin(members, executor=self.fast_worker_executor) if job.progress else None
         if self.fast_worker_executor is not None:
             resumed = recovery and recovery.load()
             client = None if resumed else self.fast_worker_executor.resolve_client()[0]
@@ -1758,7 +1777,7 @@ class BatchManager:
                 job.hardware_batch_calls += 1
             try:
                 # Multimodal and adapter-only rows cannot use the text worker.
-                with self._checked_lock(job, self._direct_lock):
+                with self._checked_lock(job, self._direct_lock, idx):
                     st, payload, _ = dispatch_chat_completion(
                         obj, body, model_name=mid, lock=self._checked_lock(job, self.chat_locks[mid]),
                     )
@@ -1893,7 +1912,7 @@ class BatchManager:
             with self._lock:
                 job.hardware_batch_calls += 1
             try:
-                with self._direct_slot(job, mid, obj):
+                with self._direct_slot(job, mid, obj, idx):
                     st, payload, _ = dispatch_completion(
                         obj, body, model_name=mid, lock=self._checked_lock(job, self.chat_locks[mid]),
                     )
@@ -2041,7 +2060,7 @@ class BatchManager:
                 job.hardware_batch_calls += 1
             try:
                 # Multimodal and adapter-only rows cannot use the text worker.
-                with self._checked_lock(job, self._direct_lock):
+                with self._checked_lock(job, self._direct_lock, idx):
                     st, payload, _, _ = dispatch_responses_request(
                         obj,
                         body,
@@ -2199,7 +2218,7 @@ class BatchManager:
                 job.hardware_batch_calls += 1
             try:
                 # Multimodal and adapter-only rows cannot use the text worker.
-                with self._checked_lock(job, self._direct_lock):
+                with self._checked_lock(job, self._direct_lock, idx):
                     res = dispatch_anthropic_messages(
                         obj,
                         params,
