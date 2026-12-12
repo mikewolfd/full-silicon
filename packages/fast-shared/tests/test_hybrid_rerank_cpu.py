@@ -509,3 +509,30 @@ def test_bm25_cpp_sparse_and_gated_bmw_parity() -> None:
     hi, hs = pipe_cpp.search(queries, q_vecs, k=5, mode="hybrid")
     assert hi.shape == (len(queries), 5) and hs.shape == (len(queries), 5)
     assert np.all(hi >= 0)
+
+
+def test_hybrid_vpack_dense_forwards_cpu_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from fast_shared import vpack_compressed as vc
+
+    rng = np.random.default_rng(508)
+    docs = rng.normal(size=(32, 128)).astype(np.float32)
+    dense = vc.CompressedVPackIndex.build(docs, codec="gw1b_fwht", use_metal=False)
+    pipe = HybridRetrievalPipeline(
+        dense_index=dense,
+        bm25_index=BM25Index(["passage"] * len(docs)),
+        dense_use_metal=False,
+        dense_cpu_backend="portable_cpp",
+        dense_max_threads=4,
+    )
+    scan = Mock(wraps=vc.gw1b_4bq_topk_dense_fast)
+    rerank = Mock(wraps=vc.rerank_dense_fp16_candidates_fast)
+    monkeypatch.setattr(vc, "gw1b_4bq_topk_dense_fast", scan)
+    monkeypatch.setattr(vc, "rerank_dense_fp16_candidates_fast", rerank)
+    ids, _ = pipe.search("passage", docs[7], mode="dense", k=3)
+    assert ids[0] == 7
+    for kernel in (scan, rerank):
+        kernel.assert_called_once()
+        assert kernel.call_args.kwargs["cpu_backend"] == "portable_cpp"
+        assert kernel.call_args.kwargs["max_threads"] == 4

@@ -3778,6 +3778,8 @@ class CompressedVPackIndex:
         *,
         query_bits: int = 4,
         fastscan: bool = True,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
     ) -> np.ndarray:
         """Score `[Q, M]` strictly over the indexed `subset_ids` without touching disallowed rows."""
         sub_codes = np.ascontiguousarray(self.codes_u32[subset_ids], dtype=np.uint32)
@@ -3787,10 +3789,12 @@ class CompressedVPackIndex:
             if query_bits == 4:
                 q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
                 return gw1b_4bq_score_dense_fast(
-                    q_planes, q_delta, q_const, sub_codes, sub_norms, self.dim
+                    q_planes, q_delta, q_const, sub_codes, sub_norms, self.dim,
+                    cpu_backend=cpu_backend, max_threads=max_threads,
                 )
             return gw1b_score_dense_cpu(
-                q_bits, q_norm, q_const, sub_codes, sub_norms, self.dim, use_fastscan=fastscan
+                q_bits, q_norm, q_const, sub_codes, sub_norms, self.dim, use_fastscan=fastscan,
+                cpu_backend=cpu_backend, max_threads=max_threads,
             )
         if self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
@@ -3804,13 +3808,17 @@ class CompressedVPackIndex:
             assert self.scale_bias_f16 is not None
             sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
             return l5_r4_score_dense_cpu(
-                q_rot, q_const, sub_codes, sub_sb, compand_mode=self.l5_compand_mode, use_fastscan=fastscan
+                q_rot, q_const, sub_codes, sub_sb, compand_mode=self.l5_compand_mode, use_fastscan=fastscan,
+                cpu_backend=cpu_backend, max_threads=max_threads,
             )
         assert self.scale_bias_f16 is not None
         sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
         if self.codec == "e8q_c4":
             return e8q_c4_score_cpu(q_rot, q_const, sub_codes, sub_sb)
-        return e8_2b_score_dense_cpu(q_rot, q_const, sub_codes, sub_sb, use_fastscan=fastscan)
+        return e8_2b_score_dense_cpu(
+            q_rot, q_const, sub_codes, sub_sb, use_fastscan=fastscan,
+            cpu_backend=cpu_backend, max_threads=max_threads,
+        )
 
     def _search_dense_filtered(
         self,
@@ -3824,6 +3832,8 @@ class CompressedVPackIndex:
         query_vector_space: str | None,
         allow_bitset: np.ndarray,
         allowed_ids: np.ndarray,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """In-scan filtered Dense Top-K (never post-filters Top-K; 0 leaked disallowed IDs)."""
         q_n = int(q2.shape[0])
@@ -3864,7 +3874,8 @@ class CompressedVPackIndex:
                 q2, self.mu_f32, self._r1_f32, self._r2_f32
             )
             sub_stage1 = self._score_dense_subset_cpu(
-                q_rot, q_bits, q_norm, q_const, allowed_ids, query_bits=query_bits
+                q_rot, q_bits, q_norm, q_const, allowed_ids, query_bits=query_bits,
+                cpu_backend=cpu_backend, max_threads=max_threads,
             )
             for qi in range(q_n):
                 row = sub_stage1[qi]
@@ -3912,6 +3923,8 @@ class CompressedVPackIndex:
                     self.scale_bias_f16,
                     num_vectors=n_vecs,
                     k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
                     raw_codes=self.codes_u32,
                     allow_bitset=allow_bitset,
                 )
@@ -3948,6 +3961,8 @@ class CompressedVPackIndex:
                 self.norms_f16,
                 self.dim,
                 k=stage1_k,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
                 allow_bitset=allow_bitset,
             )
             if rr_store is None:
@@ -3980,6 +3995,8 @@ class CompressedVPackIndex:
                 self.norms_f16,
                 self.dim,
                 k=stage1_k,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
                 allow_bitset=allow_bitset,
             )
             if rr_store is None:
@@ -4011,6 +4028,8 @@ class CompressedVPackIndex:
                     self.codes_u32,
                     self.scale_bias_f16,
                     k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
                     compand_mode=self.l5_compand_mode,
                     allow_bitset=allow_bitset,
                 )
@@ -4021,6 +4040,8 @@ class CompressedVPackIndex:
                     self.codes_u32,
                     self.scale_bias_f16,
                     k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
                     allow_bitset=allow_bitset,
                 )
             if rr_store is None:
@@ -4082,14 +4103,21 @@ class CompressedVPackIndex:
         *,
         rerank_top_r: int = DEFAULT_DENSE_RERANK_TOP_R,
         rerank_fp16: np.ndarray | None = None,
+        use_rerank: bool = True,
         use_metal: bool | Literal["auto"] | None = "auto",
         query_bits: int = 4,
         l5_split_r512: bool = False,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
         query_vector_space: str | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return top-k row indices and scores.
+
+        CPU kernels use `cpu_backend` and at most `max_threads` worker threads
+        (zero selects the kernel default). NumPy and BLAS manage their own threads.
+        Set `use_rerank=False` to return compressed scores even with an FP16 store.
 
         With `l5_split_r512=True`, a single unfiltered Metal query on a uniform L5
         index scans its sign bits, then scores 512 candidates with full L5. This
@@ -4104,6 +4132,7 @@ class CompressedVPackIndex:
         )
         k = _validate_positive_int(k, name="k")
         rerank_top_r = _validate_non_negative_int(rerank_top_r, name="rerank_top_r")
+        max_threads = _validate_non_negative_int(max_threads, name="max_threads")
         query_bits = _validate_query_bits(query_bits)
         q2, was_1d = self._normalize_queries(query_vecs)
         q_n = int(q2.shape[0])
@@ -4115,6 +4144,8 @@ class CompressedVPackIndex:
             return (ei[0], es[0]) if was_1d else (ei, es)
 
         rr_store = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
+        if not use_rerank:
+            rr_store = None
         if allow_bitset is not None:
             assert allowed_ids is not None
             f_idx, f_sc = self._search_dense_filtered(
@@ -4127,6 +4158,8 @@ class CompressedVPackIndex:
                 query_vector_space=query_vector_space,
                 allow_bitset=allow_bitset,
                 allowed_ids=allowed_ids,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
             )
             return (f_idx[0], f_sc[0]) if was_1d else (f_idx, f_sc)
 
@@ -4135,12 +4168,10 @@ class CompressedVPackIndex:
 
         mx = _resolve_use_metal(use_metal)
         if mx is not None and self.dim <= 2048:
-            bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and self.rerank_fp16 is not None))
-            rr_mx = (
-                mx.array(rerank_fp16, dtype=mx.float16)
-                if rerank_fp16 is not None
-                else bufs.get("rerank_fp16")
-            )
+            bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and rr_store is not None))
+            rr_mx = None
+            if rr_store is not None:
+                rr_mx = mx.array(rr_store, dtype=mx.float16) if rerank_fp16 is not None else bufs.get("rerank_fp16")
             q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
             if rr_mx is not None and eff_r >= n_vecs:
                 all_ids_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.uint32)[None, :], (q_n, n_vecs))
@@ -4196,6 +4227,8 @@ class CompressedVPackIndex:
                     self.scale_bias_f16,
                     num_vectors=n_vecs,
                     k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
                     raw_codes=self.codes_u32,
                 )
             elif self.codec == "l5_r4":
@@ -4206,6 +4239,8 @@ class CompressedVPackIndex:
                     self.codes_u32,
                     self.scale_bias_f16,
                     k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
                     compand_mode=self.l5_compand_mode,
                 )
             elif self.codec == "e8_2b":
@@ -4216,21 +4251,27 @@ class CompressedVPackIndex:
                     self.codes_u32,
                     self.scale_bias_f16,
                     k=stage1_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
                 )
             elif query_bits == 4:
                 assert self.norms_f16 is not None
                 q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
                 cand_ids_all, cand_sc_all = gw1b_4bq_topk_dense_fast(
-                    q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim, k=stage1_k
+                    q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim,
+                    k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
                 )
             else:
                 assert self.norms_f16 is not None
                 cand_ids_all, cand_sc_all = gw1b_1bq_topk_dense(
-                    q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim, k=stage1_k
+                    q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim,
+                    k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
                 )
-            out_idx = np.full((q_n, k), -1, dtype=np.int32)
-            out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
             if rr_store is None:
+                if eff_k == k:
+                    return (cand_ids_all[0], cand_sc_all[0]) if was_1d else (cand_ids_all, cand_sc_all)
+                out_idx = np.full((q_n, k), -1, dtype=np.int32)
+                out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
                 out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
                 out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
@@ -4240,6 +4281,8 @@ class CompressedVPackIndex:
                 rr_store,
                 cand_ids_all[:, :eff_r],
                 k=int(k),
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
             )
             return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
 

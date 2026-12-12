@@ -33,6 +33,14 @@ isa = detect_cpu_isa()           # Cross-platform backend selection: neon / avx5
 mem = read_process_rusage_v6(os.getpid())  # Physical + Neural Engine footprint
 ```
 
+### Four-thread CPU vector search
+
+`index.search_dense(query, k=10, rerank_top_r=64, use_metal=False, max_threads=4)`
+uses up to four native threads for the compressed scan and FP16 reranking.
+The default `cpu_backend="auto"` selects a supported kernel on the host.
+NumPy and BLAS thread limits are configured separately.
+Pass `use_rerank=False` to search just the compressed codes in an index that also stores FP16 vectors.
+
 ### Single-query Metal search on a uniform L5 index
 
 Pass `l5_split_r512=True` to `search_dense` to scan the sign bits first, then score 512 passages with full L5. The option works with existing uniform (`l5_compand_mode="none"`) indexes, including memory-mapped files. The first eligible search caches an additional `dim / 8 + 2` GPU bytes per passage for signs and norms. `rerank_top_r` controls how many of the 512 passages receive optional FP16 refinement. Measure recall on your own queries when choosing this depth.

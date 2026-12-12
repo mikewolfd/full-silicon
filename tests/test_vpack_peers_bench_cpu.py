@@ -636,7 +636,7 @@ def test_vpack_cpu_search_with_threads_pads_when_n_lt_k(monkeypatch: pytest.Monk
     idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", include_rerank_fp16=True, use_metal=False)
     expected_ids, expected_scores = idx.search_dense(q, k=10, rerank_top_r=10, use_metal=False, query_bits=4)
     rerank = Mock(wraps=ck.rerank_dense_fp16_candidates_fast)
-    monkeypatch.setattr(ck, "rerank_dense_fp16_candidates_fast", rerank)
+    monkeypatch.setattr(vp_mod, "rerank_dense_fp16_candidates_fast", rerank)
 
     ids0, sc0 = vp._vpack_cpu_search_with_threads(
         idx, q, k=10, rerank_top_r=0, query_bits=4, fastscan=True, cpu_backend="auto", max_threads=2, ck_mod=ck, vp_mod=vp_mod
@@ -648,6 +648,9 @@ def test_vpack_cpu_search_with_threads_pads_when_n_lt_k(monkeypatch: pytest.Monk
     assert ids_r.shape == (2, 10) and sc_r.shape == (2, 10)
     assert np.all(ids0[:, :4] >= 0) and np.all(ids0[:, 4:] == -1)
     assert np.all(ids_r[:, :4] >= 0) and np.all(ids_r[:, 4:] == -1)
+    raw_ids, raw_scores = idx.search_dense(q, k=10, use_metal=False, use_rerank=False, max_threads=2)
+    np.testing.assert_array_equal(ids0, raw_ids)
+    np.testing.assert_array_equal(sc0, raw_scores)
     rerank.assert_called_once()
     assert rerank.call_args.args[2].shape == (2, 4)
     assert rerank.call_args.kwargs == {"k": 10, "cpu_backend": "auto", "max_threads": 2}

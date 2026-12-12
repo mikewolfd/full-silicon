@@ -2306,6 +2306,7 @@ class _VectorIndexDispatch:
     has_agg: bool
     has_hybrid_alpha: bool
     has_q_neg: bool = False
+    has_max_threads: bool = False
     has_allow_mask: bool = False
     has_allow_ids: bool = False
 
@@ -2363,6 +2364,8 @@ class HybridRetrievalPipeline:
         genrm_batch_size: int | None = None,
         query_vector_space: str | None = None,
         dense_use_metal: bool | None = None,
+        dense_cpu_backend: CpuBackendMode = "auto",
+        dense_max_threads: int = 0,
         dense_rerank_k: int | None = None,
         dense_nprobe: int | None = None,
     ) -> None:
@@ -2627,6 +2630,8 @@ class HybridRetrievalPipeline:
         )
         self.allow_hybrid_r1_agree_bypass: bool = bool(allow_hybrid_r1_agree_bypass)
         self.query_vector_space: str | None = query_vector_space
+        self.dense_cpu_backend = dense_cpu_backend
+        self.dense_max_threads = _validate_potas_int_arg(dense_max_threads, "dense_max_threads", min_value=0)
         self.dense_use_metal: bool | None = dense_use_metal
         if dense_rerank_k is not None:
             if (
@@ -2940,6 +2945,8 @@ class HybridRetrievalPipeline:
         return cls(
             dense_index=dense_idx,
             bm25_index=bm25_idx,
+            dense_cpu_backend=cpu_backend,
+            dense_max_threads=max_threads,
             maxsim_index=eff_maxsim_idx,
             dense_partitions=dense_partitions,
             dense_partition_doc_ids=dense_partition_doc_ids,
@@ -3012,7 +3019,8 @@ class HybridRetrievalPipeline:
                 has_rerank_top_r=_fn_accepts_kwarg(search_dense_fn, "rerank_top_r"),
                 has_rerank_k=False,
                 has_nprobe=False,
-                has_cpu_backend=False,
+                has_cpu_backend=_fn_accepts_kwarg(search_dense_fn, "cpu_backend"),
+                has_max_threads=_fn_accepts_kwarg(search_dense_fn, "max_threads"),
                 has_query_vector_space=_fn_accepts_kwarg(search_dense_fn, "query_vector_space"),
                 has_use_metal=_fn_accepts_kwarg(search_dense_fn, "use_metal"),
                 has_agg=False,
@@ -3064,8 +3072,8 @@ class HybridRetrievalPipeline:
         except TypeError:
             return None
 
-    @staticmethod
     def _search_vector_index(
+        self,
         idx_obj: Any,
         q_arr: np.ndarray,
         *,
@@ -3158,6 +3166,10 @@ class HybridRetrievalPipeline:
             if dispatch is None or dispatch.kind != "search_dense" or dispatch.fn_key is not cur_key:
                 dispatch = HybridRetrievalPipeline._build_vector_index_dispatch(idx_obj)
             kw_dense: dict[str, Any] = {"k": k}
+            if dispatch.has_cpu_backend and self.dense_cpu_backend != "auto":
+                kw_dense["cpu_backend"] = self.dense_cpu_backend
+            if dispatch.has_max_threads and self.dense_max_threads:
+                kw_dense["max_threads"] = self.dense_max_threads
             if dispatch.has_rerank_top_r:
                 kw_dense["rerank_top_r"] = rerank_top_r
             if query_vector_space is not None and dispatch.has_query_vector_space:
