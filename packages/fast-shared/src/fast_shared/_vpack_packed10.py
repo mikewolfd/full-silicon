@@ -77,8 +77,22 @@ def _metal_source(dim):
     return name, source
 
 
-_PARALLEL_CPP = r"""
+_REFINEMENT_COMMON_CPP = r"""
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+// Scales are finite non-negative IEEE binary16 values, validated when opening the index.
+static inline float fp16_scale(uint16_t v) {
+    const uint32_t exp = v >> 10;
+    if (exp == 0) return std::ldexp(float(v & 1023), -24);
+    const uint32_t bits = ((exp + 112) << 23) | ((uint32_t(v) & 1023) << 13);
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
 template<class Work>
 static void refinement_ranges(int nq, int depth, int dim, int max_threads, Work work) {
     if (max_threads == 1 || int64_t(nq) * depth * dim < 256 * 1024) {
@@ -108,7 +122,7 @@ using I4 = int32_t __attribute__((vector_size(16)));
 using C4 = int8_t __attribute__((vector_size(4)));
 
 static void score_candidates(const float* queries, const int32_t* ids,
-                                const int8_t* high, const uint8_t* low, const float* candidate_scales,
+                                const int8_t* high, const uint8_t* low, const uint16_t* scales,
                                 int n_queries, int depth, int dim, int n_docs, float* scores) {
     for (int qi = 0; qi < n_queries; ++qi) {
         const float* query = queries + size_t(qi) * dim;
@@ -132,16 +146,16 @@ static void score_candidates(const float* queries, const int32_t* ids,
                 I4 values = __builtin_convertvector(top, I4) * 4 + (bits & 3);
                 sum += q * __builtin_convertvector(values, F4);
             }
-            scores[candidate] = (sum[0] + sum[1] + sum[2] + sum[3]) * candidate_scales[candidate];
+            scores[candidate] = (sum[0] + sum[1] + sum[2] + sum[3]) * fp16_scale(scales[id]);
         }
     }
 }
 extern "C" __attribute__((visibility("default"))) void packed10_scores(
         const float* queries, const int32_t* ids, const int8_t* high, const uint8_t* low,
-        const float* scales, int nq, int depth, int dim, int docs, int max_threads, float* scores) {
+        const uint16_t* scales, int nq, int depth, int dim, int docs, int max_threads, float* scores) {
     refinement_ranges(nq, depth, dim, max_threads, [&](int qb, int qe, int rb, int re) {
         const size_t offset = size_t(qb) * depth + rb;
-        score_candidates(queries + size_t(qb) * dim, ids + offset, high, low, scales + offset,
+        score_candidates(queries + size_t(qb) * dim, ids + offset, high, low, scales,
                          qe - qb, re - rb, dim, docs, scores + offset);
     });
 }
@@ -153,7 +167,7 @@ extern "C" __attribute__((visibility("default"))) void packed10_scores(
 def _cpu_kernel():
     try:
         lib = ck._compile_shared_kernel(
-            "vpack_packed10", ck._COMMON_RUNTIME_CPP + _PARALLEL_CPP + _CPP_SOURCE, "portable_cpp"
+            "vpack_packed10", ck._COMMON_RUNTIME_CPP + _REFINEMENT_COMMON_CPP + _CPP_SOURCE, "portable_cpp"
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -200,9 +214,6 @@ class Packed10:
     @staticmethod
     def gpu_kernel(dim):
         return _metal_kernel(dim)
-
-    def native_scales(self, safe_ids):
-        return np.ascontiguousarray(self.scales[safe_ids], dtype=np.float32)
 
     def fallback_dot(self, query, ids):
         values = unpack_rows(self.high[ids], self.low[ids])
@@ -261,22 +272,21 @@ class Packed10:
         self._check_shapes(q, ids)
         if len(self.scales) == 0:
             return np.full(ids.shape, -np.inf, np.float32)
-        valid = (ids >= 0) & (ids < len(self.scales))
-        safe = np.where(valid, ids, 0)
         mode = ck.resolve_cpu_backend(backend)
         fn = None if mode == "numpy" else self.native_kernel()
         if fn is None:
             # Bound temporary gathers even when a caller requests an exhaustive rerank.
             scores = np.empty(ids.shape, np.float32)
-            for qi, row in enumerate(safe):
+            for qi, row in enumerate(ids):
                 for start in range(0, len(row), 64):
                     c = row[start : start + 64]
-                    scores[qi, start : start + len(c)] = self.fallback_dot(q[qi], c)
-            return np.where(valid, scores, -np.inf)
-        selected = self.native_scales(safe)
+                    valid = (c >= 0) & (c < len(self.scales))
+                    partial = self.fallback_dot(q[qi], np.where(valid, c, 0))
+                    scores[qi, start : start + len(c)] = np.where(valid, partial, -np.inf)
+            return scores
         out = np.empty(ids.shape, np.float32)
         fn(
-            *(a.ctypes.data for a in (q, ids, self.high, self.low, selected)),
+            *(a.ctypes.data for a in (q, ids, self.high, self.low, self.scales)),
             *ids.shape,
             q.shape[1],
             len(self.scales),

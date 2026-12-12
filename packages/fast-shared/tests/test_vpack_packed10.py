@@ -201,3 +201,16 @@ def test_parallel_native_refinement_preserves_score_bits(nq, depth):
     for workers in (2, 4):
         many = store.cpu_scores(q, ids, "portable_cpp", max_threads=workers)
         np.testing.assert_array_equal(many.view(np.uint32), one.view(np.uint32))
+
+
+def test_native_document_scale_matches_every_positive_finite_binary16():
+    if Packed10.native_kernel() is None:
+        pytest.skip("native C++ compiler unavailable")
+    scales = np.arange(1, 0x7c00, dtype=np.uint16).view(np.float16)
+    high = np.zeros((len(scales), 4), dtype=np.int8)
+    low = np.ones((len(scales), 1), dtype=np.uint8)
+    store = Packed10(high, low, scales)
+    ids = np.arange(len(scales) - 1, -1, -1, dtype=np.int32)[None, :]
+    query = np.array([[1, 0, 0, 0]], dtype=np.float32)
+    scores = store.cpu_scores(query, ids, "portable_cpp", max_threads=1)
+    np.testing.assert_array_equal(scores.view(np.uint32), scales[ids].astype(np.float32).view(np.uint32))

@@ -39,16 +39,6 @@ using F4 = float __attribute__((vector_size(16)));
 using I4 = int32_t __attribute__((vector_size(16)));
 using C4 = int8_t __attribute__((vector_size(4)));
 
-// Scales are finite non-negative IEEE binary16 values, validated when opening the index.
-static inline float fp16_scale(uint16_t v) {
-    const uint32_t exp = v >> 10;
-    if (exp == 0) return std::ldexp(float(v & 1023), -24);
-    const uint32_t bits = ((exp + 112) << 23) | ((uint32_t(v) & 1023) << 13);
-    float out;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
 extern "C" __attribute__((visibility("default"))) void grouped9_scores(
         const float* queries, const int32_t* ids, const int8_t* high, const uint8_t* low,
         const uint16_t* scales, int nq, int depth, int dim, int docs, int max_threads, float* out) {
@@ -91,7 +81,7 @@ extern "C" __attribute__((visibility("default"))) void grouped9_scores(
 def _cpu_kernel():
     try:
         lib = ck._compile_shared_kernel(
-            "vpack_grouped9", ck._COMMON_RUNTIME_CPP + packed._PARALLEL_CPP + _CPP_SOURCE, "portable_cpp"
+            "vpack_grouped9", ck._COMMON_RUNTIME_CPP + packed._REFINEMENT_COMMON_CPP + _CPP_SOURCE, "portable_cpp"
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -170,10 +160,6 @@ class Grouped9(packed.Packed10):
     @staticmethod
     def scale_shape(count, dim):
         return (count, dim // 16)
-
-    def native_scales(self, safe_ids):
-        # Group scales are looked up by document ID inside the native decoder.
-        return self.scales
 
     def reconstruct(self, ids):
         high, low = self.high[ids], self.low[ids]
