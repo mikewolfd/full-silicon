@@ -4714,7 +4714,8 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         launch["expected"][0]["slice_hash"] = suite["slice_hash"]
         row.update(config_hash=digest, slice_hash=suite["slice_hash"], snapshot_fingerprint="snap",
                    checkpoint_config_sha256="cfg", policy_hash=frozen["policy_hash"], n_items=len(ids),
-                   item_ids=ids, source_ids=ids, per_item_valid=[True] * len(ids), per_item_effective_scores=[1] * len(ids),
+                   item_ids=ids, source_ids=ids, per_item_valid=[True] * len(ids), n_valid=len(ids), valid_rate=1.0,
+                   per_item_effective_scores=[1] * len(ids),
                    wall_sec=11 if candidate else 10, peak_bytes=peak, close_lifetime_bytes=peak,
                    memory_4bucket_gb={"peak_combined_with_model_mapped_bytes": peak, "mapped_available": True})
         steps = _execution_steps(slots, 400)
@@ -4732,6 +4733,7 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         row["diagnostics"].update(**identity, item_ids=ids, slice_ids=slices, installed_overlays={}, tool_check=frozen["tool_check"],
                                   executions=[dict(trace, request_digest=h) for h in frozen["request_digests"]],
                                   memory_phases=phases, fp32_router=True, effective_mtp_loaded=False, device_guard_armed=True,
+                                  valid_schema_rate=1.0, repeat_loop_count=0, finish_length_count=0,
                                   critical_substitutions=dict.fromkeys(names, 0),
                                   critical_case_ids={name: [] for name in names}, inputs_hash="cases",
                                   case_outputs=ids.copy(), output_hash=strict.fingerprint(ids),
@@ -4781,7 +4783,21 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     case.manifest.update(frozen)
     case.report.write_text(json.dumps(doc))
     assert case.replay() == [0, 0]
+    flags_only = json.loads(json.dumps(doc))
+    for row in flags_only["results"]:
+        row.pop("n_valid")
+        row.pop("valid_rate")
+    assert strict.check(frozen, flags_only)["status"] == "PASS"
+    for key, value in (("n_valid", 0), ("n_valid", 801), ("n_valid", False), ("n_valid", 800.0),
+                       ("valid_rate", 0), ("valid_rate", True)):
+        changed = json.loads(json.dumps(doc))
+        changed["results"][1][key] = value
+        case.report.write_text(json.dumps(changed))
+        assert case.replay() == [1, 1]
     for mutate in (
+        lambda d: d.update(finish_length_count=1),
+        lambda d: d.update(repeat_loop_count=1),
+        lambda d: d.update(valid_schema_rate=0.9),
         lambda d: d.pop("tool_check"),
         lambda d: d.pop("case_sha256"),
         lambda d: d["case_sha256"].reverse(),

@@ -15,6 +15,7 @@ from threading import Event, Thread
 import numpy as np
 
 from fast_shared.bench import sample_host_swap_used_mib
+from fast_shared.outcome_eval.evidence import validity_matches
 from fast_shared.outcome_eval.metrics import evaluate_memory_gate, evaluate_promotion_gates
 from fast_shared.runtime_lessons import sample_host_memory
 
@@ -263,13 +264,11 @@ def assess_slice(report, *, calibration=False):
             if valid is None:
                 unknown.append(f"{tag} missing item validity")
             elif (
-                len(valid) != n
-                or any(not isinstance(v, bool) for v in valid)
-                or sum(valid) != r["n_valid"]
+                "n_valid" not in r or not validity_matches(r, n)
                 or any(not v and x != 0 for v, x in zip(valid, scores))
             ):
                 failed.append(f"{tag} inconsistent validity or credit")
-            if valid is not None and not all(valid):
+            if isinstance(valid, list) and not all(valid):
                 failed.append(f"{tag} invalid observation")
             complete = diag.get("per_item_complete")
             if complete is not None:

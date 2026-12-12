@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
+import hashlib
 import json
 import re
 from typing import Any
@@ -73,6 +74,7 @@ def _ids(rows: Iterable[Row], kind: str, errors: list[str]) -> Counter:
 def _case_hashes(rows, errors):
     """A digest-bearing schedule must bind every observation to its own case."""
     hashes = {}
+    common = {}
     if any(isinstance(row, Mapping) and "case_sha256" in row for row in rows):
         for i, row in enumerate(rows):
             try:
@@ -84,17 +86,26 @@ def _case_hashes(rows, errors):
                 errors.append(f"expected[{i}] missing or invalid case_sha256")
             else:
                 hashes[key] = digest
+                # The same case on the same route must survive both arms and all repeats.
+                scope = tuple(row[k] for k in ID_FIELDS if k not in ("arm", "cycle", "repeat"))
+                if common.setdefault(scope, digest) != digest:
+                    errors.append(f"expected[{i}] conflicting case_sha256 for {row['case']!r}")
     return hashes
 
 
 def observed_cases(row, ids):
     """Expand child observations without substituting hashes from the schedule."""
-    hashes = (row.get("diagnostics") or {}).get("case_sha256")
+    diag = row.get("diagnostics") or {}
+    hashes = diag.get("case_sha256")
+    if "case_sha256" in row:
+        singleton = [row["case_sha256"]]
+        if len(ids) != 1 or ("case_sha256" in diag and hashes != singleton):
+            hashes = None  # Contradictory sources cannot establish identity.
+        else:
+            hashes = singleton
     for i, item in enumerate(ids):
         if isinstance(hashes, list) and len(hashes) == len(ids):
             yield {"case": item, "case_sha256": hashes[i]}
-        elif len(ids) == 1 and "case_sha256" in row and hashes is None:
-            yield {"case": item, "case_sha256": row["case_sha256"]}
         else:
             yield {"case": item}
 
@@ -109,7 +120,29 @@ def validate_manifest(manifest: Row) -> None:
         raise ValueError("manifest requires a nonempty expected list")
     errors: list[str] = []
     ids = _ids(manifest["expected"], "expected", errors)
-    _case_hashes(manifest["expected"], errors)
+    hashes = _case_hashes(manifest["expected"], errors)
+    if "cases" in manifest:
+        if not hashes or not isinstance(manifest["cases"], list) or not manifest["cases"]:
+            raise ValueError("frozen cases require a complete case_sha256 schedule")
+        catalog = {}
+        for case in manifest["cases"]:
+            if not isinstance(case, Mapping) or not all(
+                isinstance(case.get(k), str) and case[k].strip() for k in ("scenario", "subtask", "case")
+            ):
+                raise ValueError("invalid frozen case identity")
+            key = (case["scenario"], case["subtask"], case["case"])
+            if key in catalog:
+                raise ValueError(f"duplicate frozen case {key}")
+            payload = json.dumps(case, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+            catalog[key] = hashlib.sha256(payload.encode()).hexdigest()
+        for row in manifest["expected"]:
+            if not isinstance(row, Mapping) or not all(
+                isinstance(row.get(k), str) for k in ("scenario", "subtask", "case")
+            ):
+                continue
+            key = tuple(row[k] for k in ("scenario", "subtask", "case"))
+            if catalog.get(key) != row.get("case_sha256"):
+                errors.append(f"case_sha256 differs from frozen case {key}")
     pairs = defaultdict(Counter)
     for key in ids:
         row = dict(zip(ID_FIELDS, key))

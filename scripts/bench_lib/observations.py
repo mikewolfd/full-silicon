@@ -322,9 +322,13 @@ def execution_issue(row, manifest):
     issue = _case_issue(manifest, diag, ids, names, outputs)
     if issue:
         return issue
-    valid = row.get("per_item_valid")
-    if not isinstance(valid, list) or len(valid) != len(ids) or any(flag is not True for flag in valid):
-        return "missing or invalid per-case schema or completion evidence"
+    from fast_shared.outcome_eval.evidence import validity_matches
+
+    if (not validity_matches(row, len(ids)) or not all(row["per_item_valid"])
+            or not _integer(diag.get("finish_length_count")) or diag["finish_length_count"] != 0
+            or not _integer(diag.get("repeat_loop_count")) or diag["repeat_loop_count"] != 0
+            or type(diag.get("valid_schema_rate")) not in (int, float) or diag["valid_schema_rate"] != 1):
+        return "missing or inconsistent validity, schema or completion evidence"
     if (cases.keys() != set(names) or any(len(set(flagged)) != len(flagged)
             or not set(flagged) <= {item for item, capability in zip(ids, names) if capability == name}
             for name, flagged in cases.items())):
