@@ -86,6 +86,10 @@ The command exits nonzero except on `PASS`. The [gate implementation](../scripts
 
 An interval that crosses a threshold or a same-arm spread above half the decision margin leaves the result unresolved. Use `--confirmation` with a fresh matched report before rejecting on timing alone. Both combined memory including mapped weights and sampled host wired memory must stay at or below 78% of measured capacity. Require no swap growth and no device guard trip. Missing readings cannot count as zero. Sampling at the boundaries and every 250 milliseconds can miss shorter wired-memory spikes.
 
+The standalone benchmark can skip an optional package. A planned run and a paired comparison require every observation. Qualification checks both arms against the cases that passed during calibration, so a shared regression fails even when the two arms agree.
+
+When only the benchmark’s generic throughput threshold fails, qualification retains the warning in `benchmark_timing_reasons` and uses the thresholds above. The saved comparison must show that quality and memory passed. Missing coverage and failed repeats still block qualification.
+
 ## Attach supporting evidence
 
 - For lossless drafting, `--parity` supplies the same scenario through option-pair identifiers, `temperature=0` and one pair per case. Each pair holds `case`, `document_id`, `off` and `on` token ID lists. Include `off_top2` and `on_top2` keyed by token position for mismatch analysis. Stop on the first difference. Require 30,000 matched tokens from independent sources per chip, checkpoint and path. For transcription and layout conversion include at least one output of 1,024 tokens or more on each path. Report counts with the result. A sample cannot prove equivalence on other inputs.

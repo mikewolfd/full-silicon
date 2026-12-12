@@ -110,7 +110,7 @@ The completed Qwen4 sequence followed three interrupted starts with HTTP 429 and
 
 ### Integrated regression checks
 
-The final runtime and tests are at `2e215709` on the isolated branch. On M4 Pro, 317 combined checks passed and one optional Core AI test skipped because `coreai_opt` was unavailable. The repository guard reported zero errors and zero warnings. The comparison replay again accepted the complete input and rejected each of the four incomplete inputs. The shared wheel included all 15 catalog entries.
+Before merge review, the M4 Pro ran 317 successful checks at `2e215709`. One optional Core AI test skipped because `coreai_opt` was unavailable. The repository guard reported zero errors and zero warnings. The comparison replay again accepted the complete input and rejected each of the four incomplete inputs. The shared wheel included all 15 catalog entries.
 
 An independent check used simulated worker results through the actual benchmark command. A peak of 79% stopped the schedule even when final memory use was well below 78%. A peak of exactly 78% passed. A previously perfect case that regressed stopped the trial as soon as both matching observations arrived, in either order. A control with multiple batches in reversed order completed all eight legs.
 
@@ -125,4 +125,13 @@ The broader CPU sweep **did not pass as a single run**. It began at `f89f7775`, 
 | Seven checks covering embedding memory, worker timeouts, telemetry and latency | Each passed separately on the preserved starting point and on the integrated code. Those reruns do not establish stability under contention. |
 | Metal kernel registry | The spill guard still finds the same seven unregistered `fast_shared._vpack_*` modules on both revisions. The workload changes do not touch these kernels or their registry. |
 
-The branch leaves preset selection opt-in. Production adoption still needs the relevant held-out evidence, including answer quality, coverage and memory checks. No new model option qualified for promotion.
+### Changes after independent review
+
+Fable High and Sol xHigh independently reviewed `8546d4a4`. After the fixes, 299 focused CPU tests passed on the M4 Pro at `3341b703`. On the M5, 306 passed against the proposed merge with `ca46506f`. The difference comes from seven additional tests on the target branch. The repository guard found no errors or warnings. These checks cover software behavior. The live model measurements above predate the review fixes.
+
+- Batch requests preserve an explicit chat template setting. Clients can send neutral sampling options. Failed or cancelled responses remain readable, but clients cannot continue from them. For Gemma with thinking enabled, use `stream=false` because the rolling stream cannot separate thinking from the answer.
+- OCR joins an unfinished HTML table before formatting it. The final page must validate and a trimmed loop still blocks completion. A claim retry checks the complete selected passage and retains the original attempt. Explicit evidence ranges remain mandatory.
+- Unsupported engine settings leave a healthy worker available. Buffered calls can finish after a disconnect. While a worker shuts down, the gateway reserves the larger of its last measured footprint and its catalog estimate until the process exits.
+- The [qualification checks](WORKLOAD_QUALIFICATION.md) verify the comparison order, retain failed observations and detect answers lost by both arms after calibration. A standalone skip earns no credit in a paired comparison.
+
+Preset selection remains opt-in. Production adoption still needs the relevant held-out evidence, including answer quality, coverage and memory checks. No new model option qualified for promotion.
