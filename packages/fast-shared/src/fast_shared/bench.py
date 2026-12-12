@@ -2290,6 +2290,8 @@ def run_supervised_process(
             cmd, cwd=cwd, env=child_env, text=True, start_new_session=True,
             stdin=subprocess.PIPE if input_text is not None else None,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            # Teardown can interrupt a multibyte diagnostic on either pipe.
+            **({"errors": "replace"} if poll_worker is not None else {}),
         )
         groups: set[int] = set()
         deadline = time.monotonic() + timeout

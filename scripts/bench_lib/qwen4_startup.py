@@ -415,6 +415,7 @@ def run(args, read_vm):
             if strict.model_identity(root)["snapshot_fingerprint"] != data["snapshot_fingerprint"]:
                 raise StopProbe("snapshot_changed")
             if progress:
+                # Tag the last residency measurement with the post-sampling cache count.
                 row = timeline.events[-1]
                 progress("sampled", row["io"], row["active"])
         if args.probe == "read":

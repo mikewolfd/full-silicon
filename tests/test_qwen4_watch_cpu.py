@@ -107,6 +107,7 @@ import os, time
 from pathlib import Path
 assert os.environ["QWEN4_WATCH_PARENT"] == str(os.getppid())
 print("unrelated text must stay private")
+os.write(2, bytes([255]))
 print('Q4_PROGRESS {{"phase":"sampled","suppressed":true,"pyc_files":0,"read_bytes":12,"written_bytes":0}}', flush=True)
 Path({str(pid_file)!r}).write_text(str(os.getpid()))
 time.sleep(30)
@@ -155,3 +156,20 @@ def test_interrupted_progress_filters_untrusted_output(capsys):
              + row.replace("42", "false") + row.replace("12", "-1") + row + row.rstrip())
     assert watch._partial(mixed) == [dict(phase="before.partial.layers.17", read_bytes=42, written_bytes=12,
                                           suppressed=False, pyc_files=None, active_bytes=None)]
+
+
+def test_timeout_preserves_last_phase_and_remains_ineligible(monkeypatch, signals):
+    def scan(*_):
+        signals[1]["last_sample_ns"] = time.monotonic_ns()
+        return 0
+
+    monkeypatch.setattr(watch, "_contenders", scan)
+    code = """
+import time
+print('Q4_PROGRESS {"phase":"imports","read_bytes":0,"written_bytes":40,"suppressed":false}', flush=True)
+time.sleep(30)
+"""
+    worker, report = watch.run_watched([sys.executable, "-c", code], *signals, timeout_sec=1)
+    assert worker["timed_out"] and not worker["payload"]
+    assert report["status"] == "refused" and report["issue"] == "worker_timeout"
+    assert report["partial"][-1]["written_bytes"] == 40

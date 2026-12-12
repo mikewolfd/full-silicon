@@ -111,7 +111,12 @@ def run_watched(cmd, counters, wired, *, timeout_sec=210):
             cmd, timeout_sec=timeout_sec, poll_worker=check, env={"QWEN4_WATCH_PARENT": str(os.getpid())},
         )
         check()
-        watch["status"] = "ok"
+        if worker["timed_out"]:
+            watch["issue"] = "worker_timeout"
+        elif worker["status"] != "ok":
+            watch["issue"] = "worker_failed"
+        else:
+            watch["status"] = "ok"
     except WorkerInterrupted as exc:
         watch["issue"] = str(exc)
         if watch["launched"] and worker is None:
@@ -119,4 +124,6 @@ def run_watched(cmd, counters, wired, *, timeout_sec=210):
     finally:
         if close := getattr(probe, "close", None):
             close()
+    if worker and not worker.get("payload"):
+        watch["partial"] = _partial(worker.get("stdout"))
     return worker, watch

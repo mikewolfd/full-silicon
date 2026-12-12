@@ -283,7 +283,8 @@ def main():
     if worker is None:
         reasons.append("interrupted" if watch["launched"] else "not_launched")
     elif worker["returncode"] != 0 or not payload:
-        reasons.append("worker_failed")
+        if "worker_failed" not in reasons:
+            reasons.append("worker_failed")
     elif args.probe != "idle" and (not payload.get("mapped_available") or
                                   not 0 < payload.get("peak_bytes", 0) <= host["capacity_bytes"] * 78 // 100):
         reasons.append("invalid_peak")
