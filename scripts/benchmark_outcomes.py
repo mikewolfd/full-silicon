@@ -153,7 +153,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 from bench_lib.compare import compare_record_key as _compare_record_key  # noqa: E402
-from bench_lib.workloads import ARMS, ID_FIELDS, PAIR_FIELDS, coverage_errors, observed_cases, validate_manifest  # noqa: E402
+from bench_lib.workloads import (  # noqa: E402
+    ARMS, ID_FIELDS, PAIR_FIELDS, coverage_errors, observed_cases, schema_sha256, validate_manifest,
+)
 
 _INITIAL_LOCK_PATH = str(resolve_default_gpu_lock_path(env={}))
 _LOCK_PATH = _INITIAL_LOCK_PATH
@@ -4332,7 +4334,10 @@ def _run_llm_worker(
                     **model_settings,
                 }
                 if pkg_name == "fast-gemma4":
-                    diag7.update(batch_record.get(7, {}), device_guard_tripped=guard_tripped, case_sha256=case_hashes)
+                    diag7.update(
+                        batch_record.get(7, {}), device_guard_tripped=guard_tripped, case_sha256=case_hashes,
+                        schema_sha256=[schema_sha256(item["schema"]) for item in ext_items],
+                    )
                     diag7.update(_gemma_structured_diagnostics(
                         gemma_batches, ext_eval["per_item_valid"], extra, use_ext_llg, cat_batch[7],
                     ))

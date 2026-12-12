@@ -54,6 +54,12 @@ def _identity(row: Row) -> tuple:
     return tuple(row[k] for k in ID_FIELDS)
 
 
+def schema_sha256(schema: Mapping) -> str:
+    """Preserve property order because it can change the grammar's forced tokens."""
+    raw = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def _describe(row: Row) -> str:
     return " ".join(f"{k}={row.get(k)!r}" for k in ID_FIELDS)
 

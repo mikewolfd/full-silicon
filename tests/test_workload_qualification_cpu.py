@@ -456,3 +456,92 @@ def test_qualification_keeps_observed_hashes_through_calibration_and_trial():
         result = q.qualify(manifest, aa, ab)
         assert result["verdict"] == "FAIL" and "case_sha256" in str(result["failures"])
         hashes.reverse()
+
+
+def _gemma_external_reports():
+    import hashlib
+    import json
+
+    from scripts.bench_lib.workloads import schema_sha256
+
+    baseline = "--categories 7 --external-structured-eval env --batch-size 1"
+    candidate = baseline + " --gemma-json-layout compact"
+    aa, ab, again = [_receipt(i, ratio, "structured-extraction") for i, ratio in enumerate((1, 1.2, 1.2), 1)]
+    ids = aa["results"][0]["child_records"][0]["diagnostics"]["item_ids"]
+    schema = {
+        "type": "object", "properties": {"vendor": {"type": "string"}, "id": {"type": "string"}},
+        "required": ["vendor", "id"], "additionalProperties": False,
+    }
+    rows = [{
+        "id": case, "case": case, "scenario": "structured-extraction", "subtask": "quote",
+        "system_prompt": f"Extract record {case}", "prompt": f"Delta ID {case}",
+        "schema": schema, "gold": {"vendor": "Delta", "id": case}, "exact_fields": ["vendor", "id"],
+    } for case in ids]
+    hashes = {
+        row["case"]: hashlib.sha256((json.dumps(row, sort_keys=True, indent=2) + "\n").encode()).hexdigest()
+        for row in rows
+    }
+    route = f"External-Structured-Eval({len(rows)})"
+    for run in (aa, ab, again):
+        run["workload_flags"] = [baseline, baseline if run is aa else candidate]
+        plan = run["expected_manifest"]
+        plan["qualification"].update(baseline_flags=baseline, candidate_flags=candidate, batch_size=1)
+        for row in plan["expected"]:
+            row.update(route=route, option_pair="layout", case_sha256=hashes[row["case"]])
+        for parent in run["results"]:
+            for leg in parent["child_records"]:
+                leg.update(package="fast-gemma4", category=7, route=route, option_pair="layout")
+                layout = "compact" if run is not aa and leg["arm"] == "candidate" else "fixed"
+                diag = leg["diagnostics"]
+                diag["effective_options"] = {"gemma_json_layout": layout}
+                diag["case_sha256"] = [hashes[case] for case in diag["item_ids"]]
+                diag["schema_sha256"] = [schema_sha256(schema)] * len(ids)
+    return aa, ab, again, rows
+
+
+def test_gemma_external_cases_need_frozen_hashes_even_when_ids_and_flags_match():
+    aa, ab, _, _ = _gemma_external_reports()
+    manifest = aa["expected_manifest"]
+    assert q.qualify(manifest, aa, ab)["verdict"] == "PASS"
+    ab["results"][1]["child_records"][-1]["diagnostics"]["case_sha256"][0] = "f" * 64
+    assert q.qualify(manifest, aa, ab)["verdict"] == "FAIL"
+    for run in (aa, ab):
+        for row in run["expected_manifest"]["expected"]:
+            del row["case_sha256"]
+    result = q.qualify(manifest, aa, ab)
+    assert result["verdict"] == "UNVERIFIED" and "case_sha256" in str(result["unverified"])
+
+
+def test_gemma_external_schema_observations_cover_every_repeat_and_arm():
+    aa, ab, again, _ = _gemma_external_reports()
+    manifest = aa["expected_manifest"]
+    for report in (aa, ab, again):
+        diag = report["results"][1]["child_records"][-1]["diagnostics"]
+        hashes = diag.pop("schema_sha256")
+        result = q.qualify(manifest, aa, ab, confirmation=again)
+        assert result["verdict"] == "UNVERIFIED" and "schema_sha256" in str(result["unverified"])
+        diag["schema_sha256"] = ["f" * 64, *hashes[1:]]
+        assert q.qualify(manifest, aa, ab, confirmation=again)["verdict"] == "FAIL"
+        diag["schema_sha256"] = hashes
+
+
+def test_gemma_external_schema_order_survives_sorted_manifest_with_explicit_digest():
+    import json
+
+    from scripts.bench_lib.workloads import schema_sha256
+
+    aa, ab, _, cases = _gemma_external_reports()
+    for run in (aa, ab):
+        run["expected_manifest"]["cases"] = cases
+    manifest = aa["expected_manifest"]
+    assert q.qualify(manifest, aa, ab)["verdict"] == "PASS"
+    # Reversing properties preserves the canonical case hash but changes the grammar.
+    schema = cases[0]["schema"]
+    digest = schema_sha256(schema)
+    schema["properties"] = dict(reversed(schema["properties"].items()))
+    assert q.qualify(manifest, aa, ab)["verdict"] == "FAIL"
+    for run in (aa, ab):
+        for row in run["expected_manifest"]["expected"]:
+            row["schema_sha256"] = digest
+    aa, ab = json.loads(json.dumps([aa, ab], sort_keys=True))
+    assert q.qualify(aa["expected_manifest"], aa, ab)["verdict"] == "PASS"

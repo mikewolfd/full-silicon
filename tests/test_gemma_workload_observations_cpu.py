@@ -13,7 +13,7 @@ from fast_gemma4.grammar import new_doc_matcher
 from fast_gemma4.tokenizer import FastGemma4Tokenizer
 from scripts import benchmark_outcomes as bo
 from scripts.bench_lib.workload_qualification import _observed_change
-from scripts.bench_lib.workloads import observed_cases, validate_manifest
+from scripts.bench_lib.workloads import observed_cases, schema_sha256, validate_manifest
 
 
 SCHEMA = {
@@ -127,6 +127,9 @@ def test_case_hashes_bind_original_rows_and_small_batches_cannot_qualify_larger_
     assert diag["json_layout"] == "fixed" and diag["buffered_requests"][0]["item_indices"] == [0, 2]
     assert _observed_change(row, {"gemma_json_layout"}, parsed) is None
     cases = list(map(json.loads, (tmp_path / "cases.jsonl").read_text().splitlines()))
+    assert diag["schema_sha256"] == [schema_sha256(case["schema"]) for case in cases]
+    properties = {"first": {"type": "string"}, "second": {"type": "number"}}
+    assert schema_sha256({"properties": properties}) != schema_sha256({"properties": dict(reversed(properties.items()))})
     observed = list(observed_cases(row, diag["item_ids"]))
     assert [o["case"] for o in observed] == ["0", "1", "2"]
     expected = [
