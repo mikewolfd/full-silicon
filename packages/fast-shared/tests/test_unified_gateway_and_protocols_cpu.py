@@ -1410,6 +1410,33 @@ def test_local_batch_pins_node_and_cleans_input_on_submit_failure(tmp_path: Path
     assert not list(tmp_path.glob("fw_chunk_*"))
 
 
+@pytest.mark.parametrize("state,reaping", [("EVICTING", None), ("UNLOADED", 123)])
+def test_gateway_reserves_capacity_until_exit(state, reaping):
+    class Manager:
+        def __init__(self, name):
+            self.name = name
+
+        def status(self):
+            if self.name == "next":
+                return {"state": "UNLOADED"}
+            return {"state": state, "reaping_pid": reaping, "active_requests": 0}
+
+        def evict_now(self, **kwargs):
+            pytest.fail("worker is already stopping")
+
+    coordinator = UmaBudgetCoordinator(max_loaded_models=1, max_uma_bytes=6 * 1024**3)
+    for name in ("previous", "next"):
+        coordinator.register(ModelSpec(name, "chat", "demo", "demo:chat", approx_ram_gb=4), Manager(name))
+    with pytest.raises(CapacityExhaustedError):
+        coordinator.prepare_for_spawn("next")
+    with pytest.raises(CapacityExhaustedError):
+        coordinator.ensure_headroom_for_external_gb(4)
+    state, reaping = "UNLOADED", None
+    coordinator.prepare_for_spawn("next")
+    coordinator.release_spawn("next")
+    coordinator.ensure_headroom_for_external_gb(4)
+
+
 def test_unified_gateway_lazy_spawn_uma_lru_swap_and_fast_worker_evict_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

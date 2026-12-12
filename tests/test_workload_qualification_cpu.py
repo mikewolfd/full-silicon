@@ -216,6 +216,26 @@ def test_qualification_keeps_order_and_aggregate_evidence():
     assert q.qualify(manifest, aa, ab)["verdict"] == "FAIL"
 
 
+def test_qualification_applies_the_frozen_timing_floors_and_preserves_generic_evidence():
+    aa, ab = _receipt(1, 0.995), _receipt(2, 0.99)
+    for run in (aa, ab):
+        run["expected_manifest"]["qualification"]["metric"] = "control"
+        left, right = (p["child_records"][0] for p in run["results"])
+        gate = q.evaluate_promotion_gates(left, right, host_mem_gb=24, min_eot_ratio=1.0)
+        assert gate.verdict == "FAIL" and gate.reasons[0].startswith("Gate3(EOT)")
+        run["comparisons"][0].update(gate.to_dict())
+        run["results"][1].update(gate_verdict=gate.verdict, gate_reasons=list(gate.reasons))
+    out = q.qualify(aa["expected_manifest"], aa, ab)
+    assert out["verdict"] == "PASS"
+    assert out["trial"]["benchmark_timing_reasons"] == list(gate.reasons)
+    ab["comparisons"][0]["gate2_memory_pass"] = False
+    assert q.qualify(aa["expected_manifest"], aa, ab)["verdict"] == "FAIL"
+    ab = _receipt(2, 1.0)
+    ab["expected_manifest"]["qualification"]["metric"] = "control"
+    ab["comparisons"][0].update(verdict="UNRESOLVED", quality_status="UNRESOLVED", gate1_quality_pass=False)
+    assert q.qualify(aa["expected_manifest"], aa, ab)["verdict"] == "UNRESOLVED"
+
+
 def test_gate_checks_calibration_before_qualification_and_confirmation():
     aa, trial, again = _receipt(1, 1.0), _receipt(2, 1.2), _receipt(3, 1.2)
     manifest = aa["expected_manifest"]

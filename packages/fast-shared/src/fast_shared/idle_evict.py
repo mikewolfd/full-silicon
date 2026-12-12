@@ -996,6 +996,16 @@ class SubprocessIdleEngineManager:
 
     def _handle_unexpected_worker_exit(self, handle: _WorkerHandle) -> None:
         """Wake all in-flight waiters with ``WorkerCrashError``, reap PID, and reset to ``UNLOADED``."""
+        with self._cv:
+            # The reader may see EOF immediately after the startup handshake.
+            while self._state == "STARTING" and not self._closed:
+                self._cv.wait()
+            if self._worker is not handle:
+                return  # An intentional eviction already owns teardown.
+            self._state = "EVICTING"
+            self._worker = None
+            self._crash_count += 1
+            self._cv.notify_all()
         try:
             handle.proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
@@ -1008,12 +1018,8 @@ class SubprocessIdleEngineManager:
             crash_msg += f"; stderr tail:\n{tail_txt}"
 
         with self._cv:
-            if self._worker is handle:
-                self._worker = None
-                self._crash_count += 1
-                if not self._closed and self._state == "READY":
-                    self._state = "UNLOADED"
-                self._cv.notify_all()
+            self._state = "CLOSED" if self._closed else "UNLOADED"
+            self._cv.notify_all()
 
         with handle.pending_lock:
             pending_qs = list(handle.pending.values())
@@ -1125,9 +1131,8 @@ class SubprocessIdleEngineManager:
                         self._last_activity_mono = self._clock()
                         self._last_activity_epoch = time.time()
                         return self._worker
-                    # Worker died between reader wakeup and this caller; reset to UNLOADED.
-                    self._worker = None
-                    self._state = "UNLOADED"
+                    # Only the IPC reader can release a crashed worker's reservation.
+                    raise WorkerCrashError("Worker exited and is awaiting cleanup")
 
                 if self._state == "EVICTING":
                     self._cv.wait()
@@ -1246,8 +1251,6 @@ class SubprocessIdleEngineManager:
                             self._last_activity_mono = self._clock()
                             self._last_activity_epoch = time.time()
                         return self._worker
-                    self._worker = None
-                    self._state = "UNLOADED"
                     return None
                 if self._state == "STARTING":
                     attempt = self._inflight_spawn

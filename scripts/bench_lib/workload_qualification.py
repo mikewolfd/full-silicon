@@ -483,12 +483,31 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
             if base is not None and (base == applied) != (name == "calibration"):
                 gaps.append(f"{name} options did not produce the planned difference")
         out = output[name] = assess_slice(run, calibration=name == "calibration")
-        # Preserve a negative aggregate even if all its individual repeats passed.
-        # A timing-only miss needs independent confirmation before rejection.
+        # A generic throughput floor can be stricter than the frozen calibration
+        # or control floor. Keep its result, but use the measured interval above
+        # if the saved comparison verifies that only the timing gate failed.
+        timing_reasons = None
+        for comparison in comparisons:
+            quality = comparison.get("quality_status")
+            if (
+                comparison.get("gate2_memory_pass") is False or quality == "FAIL"
+                or (comparison.get("gate1_quality_pass") is False and quality != "UNRESOLVED")
+            ):
+                failures.append(f"{name} failed aggregate quality or memory check")
+            reasons = comparison.get("reasons")
+            if (
+                len(comparisons) == 1 and comparison.get("verdict") == "FAIL"
+                and comparison.get("gate1_quality_pass") is True
+                and comparison.get("gate2_memory_pass") is True
+                and comparison.get("gate3_eot_pass") is False
+                and quality == "PASS"
+                and reasons and all(str(r).startswith("Gate3(EOT)") for r in reasons)
+            ):
+                timing_reasons = out["benchmark_timing_reasons"] = reasons
         aggregates = [(p.get("gate_verdict"), p.get("gate_reasons")) for p in run["results"]]
         aggregates += [(c.get("verdict"), c.get("reasons")) for c in comparisons]
         for verdict, reasons in aggregates:
-            if verdict == "PASS":
+            if verdict == "PASS" or (verdict == "FAIL" and timing_reasons and reasons == timing_reasons):
                 continue
             if verdict == "UNRESOLVED" or (
                 verdict == "FAIL" and reasons and all(str(r).startswith("Gate3(EOT)") for r in reasons)

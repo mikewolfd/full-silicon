@@ -1249,6 +1249,32 @@ def test_buffered_disconnect_allows_queued_work_on_same_worker(mock_factory_env)
         assert mgr.spawn_count == 1
 
 
+def test_unexpected_exit_does_not_admit_a_replacement_while_reaping(mock_factory_env, monkeypatch):
+    factory, env, _ = mock_factory_env
+    with SubprocessIdleEngineManager(factory, env=env, idle_unload_sec=None) as mgr:
+        mgr.ensure_loaded()
+        entered, release = threading.Event(), threading.Event()
+        reap = mgr._hard_reap_proc
+
+        def delayed_reap(proc):
+            entered.set()
+            release.wait(5)
+            reap(proc)
+
+        monkeypatch.setattr(mgr, "_hard_reap_proc", delayed_reap)
+        os.kill(mgr.worker_pid, signal.SIGKILL)
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                assert entered.wait(3)
+                assert mgr.state == "EVICTING"
+                assert mgr._acquire_live_worker_lease_if_ready() is None
+                pending = pool.submit(mgr.ensure_loaded)
+                assert not pending.done() and mgr.spawn_count == 1
+            finally:
+                release.set()
+            assert pending.result(timeout=5)["loaded"] and mgr.spawn_count == 2
+
+
 def test_delayed_reap_blocks_duplicate_load_then_recovers(mock_factory_env, monkeypatch):
     factory, env, _ = mock_factory_env
     with SubprocessIdleEngineManager(factory, env=env, idle_unload_sec=None) as mgr:
