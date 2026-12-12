@@ -57,6 +57,18 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def generation_payload(payload: dict, saved: Mapping[str, Any] | None) -> dict:
+    """Restore the exact submitted shape for jobs created before option tracking."""
+    kwargs = payload["gen_kwargs"]
+    if saved and "_requested_options" in kwargs:
+        previous = {**payload, "gen_kwargs": {k: v for k, v in kwargs.items() if k != "_requested_options"}}
+        if _digest(_json_safe(previous)) == saved.get("payload_sha256"):
+            return previous
+    # A different prompt, option, target or grouping must still fail the normal
+    # digest check in run_recoverable. Never change the saved digest.
+    return payload
+
+
 def child_identity(payload: dict, input_path: Path | None = None) -> dict | None:
     """Check the exact request and absolute deadline before importing the model."""
     identity = payload.pop("_worker", None)

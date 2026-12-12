@@ -147,7 +147,7 @@ class _MockBatchResult:
 class _RecordingChatEngine:
     """Pure-CPU deterministic chat + multimodal mock engine tracking batch sizes & kwargs."""
 
-    supported_generation_options = {"temperature", "top_p", "seed", "reasoning_effort"}
+    supported_generation_options = {"temperature", "top_p", "seed", "reasoning_effort", "batch_size"}
     model_name = "mock-chat-v1"
     default_mode = "gpu"
     ane_available = False

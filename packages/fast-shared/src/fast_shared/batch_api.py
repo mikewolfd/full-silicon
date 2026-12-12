@@ -61,7 +61,7 @@ from fast_shared.batch_recovery import (
     PRIVATE_INPUT, PRIVATE_RESULTS, Progress, cleanup_committed, execution_identity, pending_rows,
     publish_turn, read_results, snapshot_previous,
 )
-from fast_shared.batch_worker import RecoveryPending
+from fast_shared.batch_worker import RecoveryPending, generation_payload
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
@@ -955,7 +955,7 @@ class BatchManager:
                     batch_id=job.batch_id,
                     model_id=model_id,
                     target=target,
-                    chunk_payload={
+                    chunk_payload=generation_payload({
                         **({"chunk_sizes": sizes} if len(sizes) > 1 else {}),
                         "kind": kind,
                         "factory": target.factory,
@@ -963,7 +963,7 @@ class BatchManager:
                         "model_name": model_id,
                         "prompts": prompts,
                         "gen_kwargs": kw,
-                    },
+                    }, resumed),
                     work_dir=self._chunk_work_dir(),
                     cancel_event=job.cancel_event,
                     on_job_submitted=lambda jid: self._record_fw_job_id(job, jid),
