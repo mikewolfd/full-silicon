@@ -14,7 +14,8 @@ def _result(monkeypatch, case, parts, finish="stop", *, status=200, done=True, r
     if receipt is None:
         receipt = {"route": "mock", "worker_pid": 9, "effective": {"json_schema": "schema" in case}}
     if status != 200:
-        raw = b'{"error":{"message":"unsupported option"}}'
+        reason = "GPU is reserved by fast-worker (private detail)" if status == 429 else "unsupported option"
+        raw = json.dumps({"error": {"message": reason}}).encode()
     elif stream:
         events = [{"choices": [{"delta": chunk, "finish_reason": None}]} for chunk in parts]
         events.append({"choices": [{"delta": {}, "finish_reason": finish}], "serving": receipt})
@@ -40,6 +41,13 @@ def test_actual_stop_and_negative_control(monkeypatch, case):
     assert _result(monkeypatch, case, parts, stop=["NANA"])["status"] == "FAIL"
     assert _result(monkeypatch, case, parts, status=400, stop=["NANA"])["status"] == "REFUSED"
     assert _result(monkeypatch, case, [{"content": "BA"}], stop=["NANA"])["status"] == "PASS"
+
+
+@pytest.mark.parametrize("http,category", [(429, "worker_reserved"), (503, "unavailable")])
+def test_unavailable_never_counts_as_a_refusal_or_leaks_details(monkeypatch, http, category):
+    row = _result(monkeypatch, "stream-stop", [], status=http, stop=["NANA"])
+    assert row["status"] == "FAIL" and row["error"] == category
+    assert "private detail" not in json.dumps(row)
 
 
 def test_stream_must_finish_and_match_its_own_schema(monkeypatch):

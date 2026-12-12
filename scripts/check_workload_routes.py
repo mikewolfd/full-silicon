@@ -71,9 +71,16 @@ def _check(gateway, spec, case, *, values=("ok", "blue"), **options):
         response = conn.getresponse()
         row["http"] = response.status
         if response.status != 200:
+            # Drain the response before closing the connection. Keep only a fixed
+            # category because server messages can contain request data.
+            error = json.load(response).get("error", {})
+            if response.status == 429:
+                reserved = "GPU is reserved by fast-worker" in str(error)
+                row["error"] = "worker_reserved" if reserved else "capacity"
+            elif response.status == 503:
+                row["error"] = "unavailable"
             # A refusal can satisfy a negative control, never a positive capability check.
             if response.status in (400, 422) and ("stop" in options or "tool_choice" in options):
-                error = json.load(response).get("error", {})
                 if error and "text/event-stream" not in response.getheader("Content-Type", ""):
                     row["status"] = "REFUSED"
             return row
@@ -134,7 +141,8 @@ def probe(spec, *, rotate=False):
                         row.update(status="FAIL", error="worker_identity")
                     row.update(phase=phase, generation=st["generation"], worker_pid=st["worker_pid"])
                     if not st["worker_pid"] or st["generation"] <= previous:
-                        row.update(status="FAIL", error="no_fresh_worker")
+                        row["status"] = "FAIL"
+                        row.setdefault("error", "no_fresh_worker")
                     yield row
                     if row["status"] == "FAIL":
                         return
