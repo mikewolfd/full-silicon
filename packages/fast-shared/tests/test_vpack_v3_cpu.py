@@ -1371,6 +1371,8 @@ def test_vpack_v3_vector_space_roundtrip_and_fail_closed_mismatch(
     with CompactRetrievalSemanticIndex.from_vpack(tagged_vp, trusted_sidecar_digest=digest) as sidx:
         with pytest.raises(ValueError, match="Vector space mismatch"):
             sidx.search_rids(docs[0], top_k=3)
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            sidx.search_rids_batch(docs[:2], top_k=3)
 
     # Multi-vector MaxSim tagged index also enforces query_vector_space
     if codec == "e8_2b":

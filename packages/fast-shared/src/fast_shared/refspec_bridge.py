@@ -1190,6 +1190,64 @@ class CompactRetrievalSemanticIndex:
             top_doc_ids, top_scores, top_k=top_k, min_score=min_cosine
         )
 
+    def search_rids_batch(
+        self,
+        query_vectors: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        top_k: int = 40,
+        min_cosine: float = 0.55,
+        nprobe: int = 24,
+    ) -> list[list[tuple[int, float]]]:
+        """Search an existing group of queries and return one hit list per input row.
+
+        Keep this handle open across calls. Refined dense PQ4D searches run
+        in groups of up to 16. Other formats use the single-query path. A zero or
+        nonfinite query yields an empty list in its original position.
+        """
+        if self._closed:
+            raise ValueError("CompactRetrievalSemanticIndex is closed")
+        queries = np.asarray(query_vectors, dtype=np.float32)
+        if queries.shape == (0,):
+            return []
+        cidx = self._compressed_index
+        dims = (cidx.dim,) if cidx is not None else (self._index.dim, self._index.raw_dim)
+        if queries.ndim != 2 or queries.shape[1] not in dims:
+            raise ValueError(f"query_vectors must be 2D with width in {dims}, got shape {queries.shape}")
+        # Unrefined scan scores can round differently in a batch at the cutoff.
+        if (
+            len(queries) <= 1
+            or cidx is None
+            or cidx.is_multi_vector
+            or cidx.codec != "pq4d_c16"
+            or (cidx.rerank_fp16 is None and cidx.packed_refinement is None)
+        ):
+            return [
+                self.search_rids(q, top_k=top_k, min_cosine=min_cosine, nprobe=nprobe)
+                for q in queries
+            ]
+
+        results: list[list[tuple[int, float]]] = [[] for _ in queries]
+        if top_k <= 0 or cidx.num_docs == 0:
+            return results
+        k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
+        for start in range(0, len(queries), 16):
+            block = queries[start : start + 16]
+            # Match the scalar norm test even at the near-zero cutoff.
+            valid = [i for i, q in enumerate(block) if 1e-12 < float(np.linalg.norm(q)) < math.inf]
+            if not valid:
+                continue
+            ids, scores = cidx.search_dense(
+                block if len(valid) == len(block) else block[valid],
+                k=k,
+                rerank_top_r=max(self._rerank_top_r, k),
+                use_metal=self._use_metal,
+            )
+            for row, doc_ids, doc_scores in zip(valid, ids, scores, strict=True):
+                results[start + row] = self._expand_doc_hits_to_rids(
+                    doc_ids, doc_scores, top_k=top_k, min_score=min_cosine
+                )
+        return results
+
     def search_maxsim_rids(
         self,
         query_toks: np.ndarray,
