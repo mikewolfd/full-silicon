@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import bisect
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import itertools
 import math
 from typing import Any, Literal, Sequence
@@ -149,7 +149,12 @@ class OCRTimings:
 
 @dataclass(frozen=True)
 class OCRResult:
-    """Result for a single OCR page across native PDF text, Apple Vision (ANE), or Qwen3.5 VLM."""
+    """A page's selected rendering and evidence. Keep document text out of telemetry.
+
+    `raw_text` retains the selected backend's legacy output, which may include
+    continuations. `initial_raw_text` preserves the first decode before recovery.
+    Extra attempts belong to this page, including crops and discarded retries.
+    """
 
     text: str
     raw_text: str
@@ -165,6 +170,58 @@ class OCRResult:
     timings: OCRTimings = field(default_factory=OCRTimings)
     finish_reason: str = "stop"
     metadata: dict[str, Any] = field(default_factory=dict)
+    initial_raw_text: str | None = None
+    attempts: tuple[dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.initial_raw_text is None:
+            object.__setattr__(self, "initial_raw_text", self.raw_text)
+
+    @property
+    def complete(self) -> bool:
+        """A trimmed loop can have a usable prefix even though decoding stopped early."""
+        return self.finish_reason == "stop" and not self.metadata.get("loop_trim")
+
+    def attempt(self, action: str, *, selected: bool, **details: Any) -> dict[str, Any]:
+        """Retain an additional decode without copying timings, logits or image buffers."""
+        record = {
+            "action": action,
+            "selected": selected,
+            "page_index": self.page_index,
+            "backend_used": self.backend_used,
+            "raw_text": self.raw_text,
+            "finish_reason": self.finish_reason,
+            "complete": self.complete,
+            "rotation_applied_cw": self.rotation_applied_cw,
+            "cropped_box_px": self.cropped_box_px,
+            **details,
+        }
+        if self.raw_text != self.initial_raw_text:
+            record["initial_raw_text"] = self.initial_raw_text
+        if self.text != self.raw_text:
+            record["text"] = self.text
+        if self.attempts:
+            record["attempts"] = self.attempts
+        for key in ("loop_trim", "zoom_recovery", "table_qa_recovery", "truncation_continuation",
+                    "stripped_furniture", "plain_text", "empty_read", "selected_initial_raw_text"):
+            if key in self.metadata:
+                record[key] = self.metadata[key]
+        return record
+
+    def replaced_by(self, retry: OCRResult, action: str) -> OCRResult:
+        """Keep the discarded page and any nested attempts when a retry wins."""
+        metadata = retry.metadata
+        if retry.initial_raw_text != retry.raw_text and not any(
+            item["raw_text"] == retry.initial_raw_text for item in retry.attempts
+        ):
+            # The winning decode may itself have appended a continuation or a zoom crop.
+            metadata = {**metadata, "selected_initial_raw_text": retry.initial_raw_text}
+        return replace(
+            retry,
+            initial_raw_text=self.initial_raw_text,
+            metadata=metadata,
+            attempts=(self.attempt(action, selected=False), *retry.attempts),
+        )
 
 
 DEFAULT_CONFIDENCE_WINDOW: int = 16

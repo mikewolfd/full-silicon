@@ -80,6 +80,7 @@ from .region_router import (
     extract_escalation_regions,
     merge_region_markdown,
 )
+from .table_qa import render_plain_tables
 from .types import (
     DEFAULT_TABLE_MODE,
     MarkdownTableMode,
@@ -770,7 +771,9 @@ def _is_likely_native_heading(line: str, *, prev_blank: bool, next_blank: bool) 
     return False
 
 
-def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE) -> str:
+def _format_native_pdf_markdown(
+    raw_text: str, *, table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE, retained_edges: Sequence[str] = (),
+) -> str:
     """Apply lightweight heading, list, de-hyphenation, and paragraph preservation to native PDF text."""
     text = strip_invisible(raw_text).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
@@ -805,7 +808,10 @@ def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode 
         prev_blank = idx == 0 or not raw_lines[idx - 1].strip()
         next_blank = idx + 1 == n or not raw_lines[idx + 1].strip()
 
-        if _NATIVE_ATX_RE.match(stripped):
+        if raw_ln.strip() in retained_edges:
+            _flush_para()
+            blocks.append([raw_ln.strip()])
+        elif _NATIVE_ATX_RE.match(stripped):
             _flush_para()
             blocks.append([stripped])
             heading_count += 1
@@ -968,10 +974,13 @@ def _is_clean_two_column_native_prose(
     return (left_prose / float(len(left))) >= 0.65 and (right_prose / float(len(right))) >= 0.65
 
 
-def _merge_vision_prepass_timing(result: OCRResult, vision_result: OCRResult | None) -> OCRResult:
-    """Fold ANE Vision pre-analysis latency into an escalated VLM `OCRResult` if not already counted."""
+def _finish_ovis_result(result: OCRResult, vision_result: OCRResult | None) -> OCRResult:
+    """Render injected engines consistently and retain the Vision prepass with its timing."""
+    result = render_plain_tables(result)
     if vision_result is None:
         return result
+    prepass = vision_result.attempt("vision_prepass", selected=False, page_index=result.page_index)
+    result = replace(result, attempts=(prepass, *result.attempts))
     vis_ms = float(vision_result.timings.apple_vision_ms)
     if vis_ms <= 0.0 or result.timings.apple_vision_ms > 0.0:
         return result
@@ -981,6 +990,33 @@ def _merge_vision_prepass_timing(result: OCRResult, vision_result: OCRResult | N
         total_ms=float(result.timings.total_ms) + vis_ms,
     )
     return replace(result, timings=updated_timings)
+
+
+def _region_attempts(
+    segments: Sequence[PageSegment], crops: Sequence[OCRResult], page_index: int,
+) -> tuple[dict[str, Any], ...]:
+    regions = (seg for seg in segments if seg.kind != "prose" and seg.crop_box_px is not None)
+    return tuple(
+        crop.attempt("region", selected=True, page_index=page_index, region=seg.kind, crop_box_px=seg.crop_box_px)
+        for seg, crop in zip(regions, crops, strict=True)
+    )
+
+
+def _crop_finish(crops: Sequence[OCRResult]) -> str:
+    return next((r.finish_reason if r.finish_reason != "stop" else "loop" for r in crops if not r.complete), "stop")
+
+
+def _keep_escalated_pages(previous: list[OCRResult], merged: list[OCRResult]) -> list[OCRResult]:
+    """The shared escalation helper replaces both text fields and carries forward the old metadata."""
+    for i, (original, new) in enumerate(zip(previous, merged, strict=True)):
+        if new.backend_used != original.backend_used and "qwen4_vlm_escalation" in new.metadata:
+            metadata = dict(new.metadata)
+            for key in ("loop_trim", "plain_text", "zoom_recovery", "table_qa_recovery", "truncation_continuation",
+                        "selected_initial_raw_text", "empty_read", "stripped_furniture"):
+                metadata.pop(key, None)
+            chosen = replace(new, attempts=(), initial_raw_text=new.raw_text, metadata=metadata)
+            merged[i] = original.replaced_by(render_plain_tables(chosen), "qwen4_vlm_escalation")
+    return merged
 
 
 class AutoOCRPipeline:
@@ -1290,7 +1326,7 @@ class AutoOCRPipeline:
                 summary[k] = v
 
         self.last_qwen4_escalation_summary = dict(summary)
-        return merged
+        return _keep_escalated_pages(annotated, merged)
 
     def _maybe_escalate_qwen4_pages(
         self,
@@ -1330,7 +1366,7 @@ class AutoOCRPipeline:
             validation_cls=_OCRMarkdownValidation,
         )
         self.last_qwen4_escalation_summary = summary
-        return merged
+        return _keep_escalated_pages(results, merged)
 
     def _get_vision_ocr(self) -> Any:
         if self._vision is None:
@@ -1535,7 +1571,7 @@ class AutoOCRPipeline:
             candidates["native_pdf_text"] = native_pdf_text
         kw = _filter_accepted_kwargs(fn, candidates)
         res = fn(source, **kw)
-        return _merge_vision_prepass_timing(res, pre_analysis)
+        return _finish_ovis_result(res, pre_analysis)
 
     def _run_vision_batch(
         self,
@@ -1641,9 +1677,8 @@ class AutoOCRPipeline:
                 candidates["native_pdf_texts"] = list(native_pdf_texts)
             kw = _filter_accepted_kwargs(batch_fn, candidates)
             results = list(batch_fn(list(sources), **kw))
-            if pre_analyses is not None:
-                results = [_merge_vision_prepass_timing(r, p) for r, p in zip(results, pre_analyses)]
-            return results
+            pre = pre_analyses if pre_analyses is not None else [None] * len(sources)
+            return [_finish_ovis_result(r, p) for r, p in zip(results, pre, strict=True)]
 
         out: list[OCRResult] = []
         pre_seq: Sequence[OCRResult | None] = pre_analyses if pre_analyses is not None else [None] * len(sources)
@@ -1669,6 +1704,7 @@ class AutoOCRPipeline:
         all_crops: Sequence[Image.Image],
         all_prompts: Sequence[str | None],
         *,
+        page_indices: Sequence[int],
         table_mode: MarkdownTableMode,
         batch_size: int | None = None,
     ) -> list[OCRResult]:
@@ -1683,6 +1719,7 @@ class AutoOCRPipeline:
                 batch_fn,
                 {
                     "prompts": list(all_prompts),
+                    "page_indices": list(page_indices),
                     "output_format": "raw",
                     "table_mode": table_mode,
                     "strict_markdown_grammar": False,
@@ -1702,16 +1739,20 @@ class AutoOCRPipeline:
                     ),
                 },
             )
-            return list(batch_fn(list(all_crops), **batch_kw))
+            results = list(batch_fn(list(all_crops), **batch_kw))
+            if len(results) != len(all_crops):
+                raise ValueError(f"Expected {len(all_crops)} OCR regions, received {len(results)}")
+            return results
         img_fn = getattr(ovis, "ocr_image", None) or getattr(ovis, "recognize_image", None)
         if img_fn is None:
             return []
         crop_results: list[OCRResult] = []
-        for crop_im, crop_pr in zip(all_crops, all_prompts):
+        for crop_im, crop_pr, idx in zip(all_crops, all_prompts, page_indices, strict=True):
             kw = _filter_accepted_kwargs(
                 img_fn,
                 {
                     "prompt": crop_pr,
+                    "page_index": idx,
                     "output_format": "raw",
                     "table_mode": table_mode,
                     "strict_markdown_grammar": False,
@@ -1783,6 +1824,7 @@ class AutoOCRPipeline:
         crop_results = self._run_ovis_region_crops(
             all_crops,
             all_prompts,
+            page_indices=[idx for _, idx, _, _, _, start, end in page_plans for _ in range(start, end)],
             table_mode=table_mode,
             batch_size=batch_size,
         )
@@ -1813,6 +1855,8 @@ class AutoOCRPipeline:
             routed[pos] = OCRResult(
                 text=merged,
                 raw_text=merged,
+                initial_raw_text=v_res.initial_raw_text,
+                attempts=(*v_res.attempts, *_region_attempts(segs, sub, page_idx)),
                 backend_used=f"{sub[0].backend_used}+ane-regions",
                 page_index=page_idx,
                 output_format=output_format,
@@ -1835,7 +1879,7 @@ class AutoOCRPipeline:
                     generated_tokens=gen_toks,
                     peak_memory_gb=max((float(r.timings.peak_memory_gb) for r in sub), default=0.0),
                 ),
-                finish_reason="stop",
+                finish_reason=_crop_finish(sub),
                 metadata=meta,
             )
         return routed
@@ -1913,6 +1957,7 @@ class AutoOCRPipeline:
         crop_results = self._run_ovis_region_crops(
             all_crops,
             all_prompts,
+            page_indices=[page.page_index for page, _, _, start, end in page_plans for _ in range(start, end)],
             table_mode=table_mode,
             batch_size=batch_size,
         )
@@ -1960,6 +2005,8 @@ class AutoOCRPipeline:
             spliced[page.page_index] = OCRResult(
                 text=merged,
                 raw_text=merged,
+                initial_raw_text=page.native_text,
+                attempts=_region_attempts(segs, sub, page.page_index),
                 backend_used=f"{sub[0].backend_used}+native-splice",
                 page_index=page.page_index,
                 output_format=output_format,
@@ -1980,7 +2027,7 @@ class AutoOCRPipeline:
                     generated_tokens=gen_toks,
                     peak_memory_gb=max((float(r.timings.peak_memory_gb) for r in sub), default=0.0),
                 ),
-                finish_reason="stop",
+                finish_reason=_crop_finish(sub),
                 metadata=meta,
             )
         return spliced
@@ -2314,14 +2361,17 @@ class AutoOCRPipeline:
         native_furniture: list[str] = []
         if output_format == "markdown":
             text_for_md = raw_text
-            if self.strip_headers_footers and len([ln for ln in text_for_md.splitlines() if ln.strip()]) >= 2:
-                text_for_md = strip_running_headers_footers(
+            retained_edges: list[str] = []
+            if len([ln for ln in text_for_md.splitlines() if ln.strip()]) >= 2:
+                body = strip_running_headers_footers(
                     text_for_md,
                     vision_lines=ordered_lines,
-                    dropped=native_furniture,
+                    dropped=native_furniture if self.strip_headers_footers else retained_edges,
                     pre_reflow=True,
                 )
-            rendered = _format_native_pdf_markdown(text_for_md, table_mode=table_mode)
+                if self.strip_headers_footers:
+                    text_for_md = body
+            rendered = _format_native_pdf_markdown(text_for_md, table_mode=table_mode, retained_edges=retained_edges)
             validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
         else:
             rendered = raw_text
@@ -2352,6 +2402,7 @@ class AutoOCRPipeline:
         return OCRResult(
             text=rendered,
             raw_text=raw_text,
+            initial_raw_text=page.native_text,
             backend_used="native",
             page_index=page.page_index,
             output_format=output_format,
@@ -2586,7 +2637,7 @@ class AutoOCRPipeline:
                     "threshold_mean_logprob": thresh,
                     **prior_info[pos],
                 }
-            out[pos] = replace(new_r, timings=merged_timings, metadata=meta)
+            out[pos] = prev_r.replaced_by(replace(new_r, timings=merged_timings, metadata=meta), "confidence_escalation")
         return out
 
     def _prepare_auto_images(
@@ -2657,7 +2708,7 @@ class AutoOCRPipeline:
             )
             out_imgs[pos] = hi_im
             if refreshed:
-                out_vis[pos] = refreshed[0]
+                out_vis[pos] = v_res.replaced_by(refreshed[0], "adaptive_upscale")
             upscale_dpis[int(idx)] = int(up_dpi)
             extra_ms_by_idx[int(idx)] = float(up_ren_ms)
         return out_imgs, out_vis, upscale_dpis, extra_ms_by_idx
@@ -2863,7 +2914,7 @@ class AutoOCRPipeline:
                     output_format=output_format,
                 )
                 for p_e, hi_r in zip(refresh_pos, refreshed):
-                    esc_vis[p_e] = hi_r
+                    esc_vis[p_e] = esc_vis[p_e].replaced_by(hi_r, "triage_refresh")
             hi_imgs, esc_vis, upscale_dpis, extra_hi_ms = self._apply_adaptive_pdf_upscale(
                 pdf_path,
                 hi_imgs,
@@ -3365,15 +3416,32 @@ class AutoOCRPipeline:
                     return rel
             return p
 
-        def _format_image_outcome(res: OCRResult) -> tuple[str, str, bool, float, dict[str, Any]]:
+        def _page_evidence(res: OCRResult) -> dict[str, Any]:
+            # The row already contains the joined text. Record boundaries and only distinct raw reads.
+            record = {
+                "page_index": res.page_index, "backend_used": res.backend_used, "text_length": len(res.text),
+                "complete": res.complete, "finish_reason": res.finish_reason, "attempts": res.attempts,
+                "rotation_applied_cw": res.rotation_applied_cw, "cropped_box_px": res.cropped_box_px,
+            }
+            if res.raw_text != res.text:
+                record["raw_text"] = res.raw_text
+            if res.initial_raw_text != res.raw_text:
+                record["initial_raw_text"] = res.initial_raw_text
+            return record
+
+        def _valid_page(res: OCRResult) -> bool:
+            if not res.complete:
+                return False
             if schema is not None:
-                is_valid = _is_valid_json_text(res.text)
-            elif res.markdown_validation is not None:
-                is_valid = bool(res.markdown_validation.valid)
-            else:
-                is_valid = bool(res.text.strip())
+                return _is_valid_json_text(res.text)
+            if res.metadata.get("empty_read") == "blank":
+                return True
+            return res.markdown_validation.valid if res.markdown_validation is not None else bool(res.text.strip())
+
+        def _format_image_outcome(res: OCRResult) -> tuple[str, str, bool, float, dict[str, Any]]:
             meta = {
                 "page_count": 1,
+                "page_evidence": [_page_evidence(res)],
                 "page_index": int(res.page_index),
                 "output_format": res.output_format,
                 "table_mode": res.table_mode,
@@ -3383,7 +3451,7 @@ class AutoOCRPipeline:
                 "decode_tps": float(res.timings.decode_tps),
                 "metadata": res.metadata,
             }
-            return res.text, res.backend_used, is_valid, float(res.timings.total_ms), meta
+            return res.text, res.backend_used, _valid_page(res), float(res.timings.total_ms), meta
 
         def _ocr_pdf_row(
             pdf_p: Path,
@@ -3429,16 +3497,11 @@ class AutoOCRPipeline:
                 )
             ocr_txt = "\n\n".join(r.text for r in pages)
             backends = ",".join(dict.fromkeys(r.backend_used for r in pages)) if pages else self.backend
-            if schema is not None:
-                is_valid = bool(pages) and all(_is_valid_json_text(r.text) for r in pages)
-            else:
-                is_valid = bool(pages) and all(
-                    (r.markdown_validation.valid if r.markdown_validation is not None else bool(r.text.strip()))
-                    for r in pages
-                )
+            is_valid = bool(pages) and all(_valid_page(r) for r in pages)
             row_ms = sum(float(r.timings.total_ms) for r in pages)
             meta = {
                 "page_count": len(pages),
+                "page_evidence": [_page_evidence(r) for r in pages],
                 "page_indices": [int(r.page_index) for r in pages],
                 "output_format": pages[0].output_format if pages else fmt,
                 "table_mode": pages[0].table_mode if pages else tmode,

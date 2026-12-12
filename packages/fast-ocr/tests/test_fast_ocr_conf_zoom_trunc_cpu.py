@@ -460,11 +460,18 @@ def test_ocr_images_batched_confidence_zoom_and_non_loop_truncation_cpu(
     assert outs[1].metadata["zoom_recovery"]["appended"] is True
     assert outs[1].metadata["zoom_recovery"]["confidence_gate"]["triggered"] is True
     assert "780.25" in outs[1].text
+    assert outs[1].initial_raw_text != outs[1].raw_text
+    crop = outs[1].metadata["zoom_recovery"]["crops"][0]
+    assert crop["selected"] and crop["raw_text"] == "Travel Expense Pending $780.25"
 
     # Item 2 (non-looping truncation) continued cleanly; Items 3 (OCR-4 evicted) & 4 (loop at cap) did NOT continue
     assert cont_calls == [2]
     assert outs[2].metadata["truncation_continuation"]["applied"] is True
     assert outs[2].finish_reason == "stop"
     assert "Final continued paragraph." in outs[2].text
+    assert "Final continued paragraph." not in outs[2].initial_raw_text
+    continuation = outs[2].metadata["truncation_continuation"]["attempt"]
+    assert continuation["selected"] and continuation["raw_text"] == "Final continued paragraph."
+    assert outs[2].complete and not outs[3].complete and not outs[4].complete
     assert "truncation_continuation" not in outs[3].metadata and outs[3].finish_reason == "loop"
     assert "truncation_continuation" not in outs[4].metadata and outs[4].finish_reason == "length"
