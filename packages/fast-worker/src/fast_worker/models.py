@@ -1845,6 +1845,7 @@ class NodeTelemetry:
     active_ane_slots: int = 0
     sampled_at: float = 0.0
     idle_cpu_cores: float | None = None
+    resident_mem_gb: float = 0.0
 
     def __post_init__(self) -> None:
         self.burden_state = _coerce_enum_soft(BurdenState, self.burden_state)
@@ -1886,6 +1887,7 @@ class NodeTelemetry:
             "external_flock_holder_ownership": self.external_flock_holder_ownership,
             "active_jobs": int(self.active_jobs),
             "active_mem_gb": float(self.active_mem_gb),
+            "resident_mem_gb": float(self.resident_mem_gb),
             "active_cpu_cores": int(self.active_cpu_cores),
             "active_gpu_slots": int(self.active_gpu_slots),
             "active_ane_slots": int(self.active_ane_slots),
@@ -2038,6 +2040,7 @@ class NodeTelemetry:
             external_flock_holder_ownership=raw_holder_ownership,
             active_jobs=active_jobs,
             active_mem_gb=active_mem_gb,
+            resident_mem_gb=_parse_float(data.get("resident_mem_gb", 0.0), "resident_mem_gb"),
             active_cpu_cores=active_cpu_cores,
             active_gpu_slots=active_gpu_slots,
             active_ane_slots=active_ane_slots,

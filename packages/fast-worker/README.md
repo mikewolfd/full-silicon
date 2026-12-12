@@ -9,6 +9,14 @@ Runs 100% locally over loopback or LAN/Tailscale/SSH-tunnels using Python 3.12+ 
 - **Supported:** Python 3.12+ on macOS Apple Silicon (`M1–M5+`, verified on 48 GB M4 Pro macOS 26.6 and 24 GB Base M5) and Linux (`x86_64` / `ARM64`, MLX-free).
 - **Runtime dependencies:** None (pure Python stdlib).
 
+## Local batch residency
+
+`FAST_WORKER_LOCAL_RESIDENT_SEC` controls how long the agent may keep one verified Gemma 4 batch process idle. The default is zero. Set a positive interval up to 30 seconds on a dedicated local agent with a matching coordinator. The gateway also needs `--batch-resident`, durable local storage and `--batch-executor fast-worker`. See the [gateway instructions](../../README.md#reuse-a-local-batch-model-across-jobs).
+
+Only local, node-pinned, single-attempt GPU jobs with the same gateway scope, verified model, owner and placement can reuse a process. There is no network listener. The agent sends each claim over an inherited socket and revokes its proof when execution ends. A watchdog stops generation if the agent loses contact or the acknowledged lease expires. Idle memory is reported as `resident_mem_gb`. Strict reservations, other GPU work, pressure, waiting legacy jobs, interactive load requests and shutdown can end the idle period early.
+
+Use the individual job receipt for timing and reuse evidence. The per-job log records status only. The long-lived child's raw output is discarded to prevent sending later output under an earlier job ID.
+
 ## Quickstart
 
 ### Single-machine zero-config

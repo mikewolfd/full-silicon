@@ -57,6 +57,8 @@ def test_real_bridge_group_size_and_observed_prefill(bench, monkeypatch, group, 
     assert events == ["open", *([width] * group), "close"] * (4 // group)
     assert [job["prefills"] for job in result["jobs"]] == [[[width]] * group] * (4 // group)
     assert result["peak_bytes"] == 4_000_000_000
+    assert result["engine_loads"] == 4 // group and result["engine_calls"] == 4
+    assert result["load_s"] == sum(j["import_s"] + j["init_s"] for j in result["jobs"])
     assert len(result["rows"]) == 4 * width and all(r["correct"] for r in result["rows"])
     # This double does not create subprocesses. The evidence must reject PID reuse.
     assert result["valid"] == (group == 4)
@@ -182,28 +184,100 @@ def test_bundle_cli_persists_evidence(bench, monkeypatch, tmp_path, failure):
         assert case["comparison"]["screen_passed"] == (failure is None)
 
 
-@pytest.mark.parametrize("scenario", ["hit", "miss", "isolated", "edited", "drift"])
+def test_restores_count_only_applied_disk_chunks(bench, monkeypatch, tmp_path):
+    from fast_shared.prefix_tree import PrefixMatch, PrefixTree
+
+    class Disk:
+        disk_hits = 5
+
+        def get(self, *args):
+            self.disk_hits += 1
+            return SimpleNamespace(chunks=(object(), object()))
+
+        def observe(self, *args, **kwargs):
+            pass
+
+    class Engine:
+        def __init__(self, **kwargs):
+            self.model = SimpleNamespace(prefill_slots_lazy_lg=None)
+            self.prefix_disk_store = Disk()
+            self.prefix_tree = PrefixTree(byte_budget=1 << 20, chunk_tokens=256, disk_store=self.prefix_disk_store)
+
+        def generate_batch(self, prompts):
+            if prompts[0] == "read":
+                applied, discarded = self.prefix_disk_store.get("entry").chunks
+            else:
+                applied = object()
+            # This successful match includes one RAM-backed chunk.
+            match = PrefixMatch(keys=("a", "b"), chunks=(applied, object()), reused_tokens=512)
+            self.prefix_tree.record(match, restored=True)
+            return SimpleNamespace(stats={"prefix_reused_tokens": 512, "prefix_disk": {"disk_hits": 6}})
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "fast_gemma4.engine", SimpleNamespace(FastGemma4Engine=Engine))
+    clock = iter((10, 11, 14, 16, 17))
+    monkeypatch.setattr(bench, "perf_counter", lambda: next(clock))
+    output = tmp_path / "proof.json"
+    measured = bench.MeasuredEngine(output, "test", prefix_disk_dir=str(tmp_path))
+    measured.generate_batch(["read"])
+    measured.generate_batch(["ram"])
+    measured.close()
+    proof = json.loads(output.read_text())
+    assert proof["import_s"] == 1 and proof["init_s"] == 3 and proof["load_s"] == 4
+    assert proof["close_s"] == 1
+    assert proof["calls"] == [
+        {"restored_tokens": 256, "disk_hit_delta": 1},
+        {"restored_tokens": 0, "disk_hit_delta": 0},
+    ]
+
+
+@pytest.mark.parametrize("scenario", [
+    "primed", "singleton", "miss", "isolated", "edited", "drift", "bad_delta", "excess", "missing", "same_pid", "read_only",
+])
 def test_private_disk_probe_requires_a_measured_hit_and_checks_boundaries(bench, monkeypatch, scenario):
-    calls = []
+    roots = []
 
     def launch(chunks, model_dir, width, **options):
-        index = len(calls)
-        calls.append(options.get("prefix_disk_dir"))
-        hits = [[0, 0, 3072, 3072], [3072, 0], [0], [0]][index]
-        stats = [{"prefix_reused_tokens": h, "prefix_disk": {"disk_hits": int(h > 0)}} for h in hits]
-        if scenario == "miss" and index == 1:
-            stats[0]["prefix_disk"]["disk_hits"] = 0
-        if (scenario == "isolated" and index == 2) or (scenario == "edited" and index == 1):
-            stats[-1]["prefix_reused_tokens"] = 3072
-        items = [{"text": "42", "token_ids": [1 if scenario == "drift" and index == 1 else 0]} for _ in chunks]
-        return dict(items=items, stats=stats[0], chunk_stats=stats), dict(pid=index, peak_bytes=10)
+        index = len(roots)
+        roots.append(options.get("prefix_disk_dir"))
+        reader = len(chunks) == 2
+        primed = index == 7
+        restored = reader and (scenario != "miss" if primed else scenario == "singleton")
+        cached = [0, 0, 3072, 3072] if len(chunks) == 4 else [3072, 0] if reader else [0]
+        if (scenario == "isolated" and index == 8) or (scenario == "edited" and primed):
+            cached[-1] = 3072
+        # A disk read alone cannot prove restoration. Even a cumulative hit
+        # paired with a RAM hit does not establish a disk restore on this call.
+        stats = [{"prefix_reused_tokens": n, "prefix_disk": {"disk_hits": int(reader)}} for n in cached]
+        calls = [dict(restored_tokens=3072 if restored and i == 0 else 0,
+                      disk_hit_delta=int(reader and i == 0)) for i in range(len(chunks))]
+        if scenario == "read_only" and index == 8:
+            calls[0]["disk_hit_delta"] = 1
+        if scenario == "bad_delta" and primed:
+            calls[0]["disk_hit_delta"] = 0
+        if scenario == "excess" and primed:
+            calls[0]["restored_tokens"] += 1
+        if scenario == "missing":
+            calls.clear()
+        items = [{"text": "42", "token_ids": [1 if scenario == "drift" and primed else 0]} for _ in chunks]
+        return dict(items=items, stats=stats[0], chunk_stats=stats), dict(
+            pid=0 if scenario == "same_pid" else index, peak_bytes=10, load_s=0.5, calls=calls)
 
     monkeypatch.setattr(bench, "launch", launch)
-    if scenario in ("hit", "miss"):
-        result = bench.cache_probe("model", 8_000_000_000)
-        assert result["reuse_observed"] == (scenario == "hit")
-        assert calls[0] == calls[1] != calls[2] and not calls[3]
-        assert not Path(calls[0]).parent.exists() and not result["qualified"]
-    else:
+    if scenario not in ("primed", "singleton", "miss"):
         with pytest.raises(RuntimeError):
             bench.cache_probe("model", 8_000_000_000)
+        return
+    result = bench.cache_probe("model", 8_000_000_000)
+    assert result["reuse_observed"] == (scenario != "miss")
+    assert result["singleton_reuse_observed"] == (scenario == "singleton")
+    assert result["engine_loads"] == 9 and result["engine_calls"] == 14 and result["load_s"] == 4.5
+    assert not roots[0] and len(set(roots[1:6])) == 1 and roots[6] == roots[7]
+    assert len({roots[1], roots[7], roots[8]}) == 3
+    assert not Path(roots[1]).parent.exists() and not result["qualified"]
+    reader = result["children"][7]
+    assert reader["disk_hits"] == [1, 1]
+    assert reader["disk_hit_delta"] == [1, 0]
+    assert reader["restored_tokens"] == ([0, 0] if scenario == "miss" else [3072, 0])

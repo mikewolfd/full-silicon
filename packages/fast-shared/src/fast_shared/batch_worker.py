@@ -166,7 +166,7 @@ def _prepare(
         _write(Path(state["input"]), json.dumps(payload, ensure_ascii=False).encode())
     spec = executor._chunk_spec(
         batch_id, model_id, target, require, bundle_id, Path(state["input"]), Path(state["output"]),
-        grouped="chunk_sizes" in payload, verified=True,
+        grouped="chunk_sizes" in payload, verified=True, resident_stamp=payload["_model_stamp"],
         tags=["full-silicon-batch", tag], dedupe_key=tag, retries=0,
         retry_on_lease_loss=False, rerun_on_contention=0, preemptible=False,
     )

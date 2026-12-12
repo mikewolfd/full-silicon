@@ -550,8 +550,19 @@ class BoPFAgedSJFPolicy:
         if job.workload_class in GPU_WORKLOAD_CLASSES and bool(tel.external_flock_held):
             return AdmissionDecision(False, "external_flock_held")
 
-        # 7. Unified UMA memory budget, live free UMA floor, and free swap floor.
+        # The agent synchronously retires or reuses its one idle process
+        # before any new GPU job. CPU/ANE jobs may overlap it.
         active_mem_gb = sum(j.mem_gb for j in active_jobs)
+        # A claim snapshot can precede the GPU job's completion by a few
+        # milliseconds. Its process can still be resident after the store
+        # removes the job from active_jobs.
+        if tel.active_gpu_slots and job.workload_class not in GPU_WORKLOAD_CLASSES:
+            active_mem_gb = max(active_mem_gb, tel.active_mem_gb)
+        if tel.resident_mem_gb:
+            if tel.free_uma_gb is None or tel.resident_mem_gb < 0:
+                return AdmissionDecision(False, "resident_memory_unknown")
+            if job.workload_class not in GPU_WORKLOAD_CLASSES:
+                active_mem_gb += tel.resident_mem_gb
         max_uma_gb = node.caps.mem_gb * cfg.max_uma_fraction
         if active_mem_gb + job.mem_gb > max_uma_gb + 1e-9:
             return AdmissionDecision(
