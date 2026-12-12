@@ -1,6 +1,8 @@
 # M5 E8 Metal Stage-0 decision · fs-08j3
 
-Keep the shipped encoder and single-query scorer. The fastest prototype changed packed codes on tied inputs and occasionally changed FP16 scale or bias by one representable step. Its 24–37× encoding gain on ordinary embeddings does not satisfy the index compatibility requirement. The scorer met the accuracy requirement and missed both speed thresholds.
+The original Stage-0 decision kept the shipped encoder and single-query scorer. A subsequent end-to-end study promoted the corrected encoder as an opt-in. [Public build measurements](../../docs/benchmarks/vpack_e8_fused_public_build_headroom.json)
+
+The fastest initial prototype changed packed codes on tied inputs and occasionally changed FP16 scale or bias by one representable step. Its 24–37× encoding gain on ordinary embeddings does not satisfy the index compatibility requirement. The scorer met the accuracy requirement and missed both speed thresholds.
 
 ## Encoder
 
@@ -26,7 +28,7 @@ The last attempt preserves metadata yet changes nine codes. It reached 8.25×, 8
 
 ## Encoder rounding investigation
 
-The fastest byte-compatible candidate achieved 10.41× on BGE, 13.03× on EmbeddingGemma and 19.41× on FastPplx. Keep the shipped encoder. The candidate missed the 15× gate on two of the three fixtures. These measurements cover 1,024 rows per model and include host materialization.
+The fastest byte-compatible candidate achieved 10.41× on BGE, 13.03× on EmbeddingGemma and 19.41× on FastPplx. The candidate missed the original 15× gate on two of the three fixtures. These measurements cover 1,024 rows per model and include host materialization.
 
 The original nine differences came from choosing between two nearly equidistant E8 cosets. Both implementations chose identical corrected D8 coordinates on every traced block. MLX computes each squared residual using precise power, then adds its eight terms in coordinate order. Ordinary Metal multiplication changed the last bits of 49,408 of 131,072 sampled terms. Metal's precise power with a runtime exponent matched every term. On one seed-640 tie the shipped distances were 0.8341607451 and 0.8341606855. The original fused calculation rounded both to the lower value and chose the first coset.
 
