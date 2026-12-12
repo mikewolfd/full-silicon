@@ -5,6 +5,80 @@
     "M4 Pro"
   ],
   "results": {
+    "M5": {
+      "job": "job-e302b717b543",
+      "bundle": "f3c44ae578e20af3b5196986bb499fe8a6b3f70e2a524568d07d9ff3a7a2d541",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 141.75,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": {
+        "vpack_packed10_dense_rerank_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d128": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d384": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d512": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d768": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d128": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d384": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d512": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d768": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_grouped9_dense_rerank_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        }
+      }
+    },
     "M4 Pro": {
       "job": "job-61e6daaa198d",
       "bundle": "f3c44ae578e20af3b5196986bb499fe8a6b3f70e2a524568d07d9ff3a7a2d541",

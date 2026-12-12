@@ -13,6 +13,7 @@ The bounded builder preserved every measured output byte at one million 1,024-di
 | M4 Pro | Bounded | fp16 | 1,000,000 | 5.23 | 2,606 | 6,364 | 169 |
 | M5 | Original | packed10 | 100,000 | 1.29 | 1,699 | 2,015 | 384 |
 | M5 | Bounded | packed10 | 100,000 | 1.47 | 529 | 955 | 169 |
+| M5 | Original | packed10 | 250,000 | 3.40 | 3,092 | 4,001 | 384 |
 | M5 | Bounded | packed10 | 250,000 | 3.13 | 749 | 1,640 | 169 |
 | M5 | Bounded | packed10 | 1,000,000 | 13.20 | 1,864 | 5,641 | 169 |
 | M5 | Bounded | fp16 | 1,000,000 | 8.46 | 2,588 | 6,367 | 169 |
@@ -24,7 +25,7 @@ The table reports one ordinary Metal-backed build per configuration at four thre
 
 The old and bounded builds produced identical SHA-256 digests on the same chip for the mean, centroids, codes, scale and bias, and document refinement. FP16 adds one output array. Packed10 adds high bits, low bits and row scales. Compare the per-array digests in each receipt. M4 Pro and M5 centroids can differ after Metal training. The relevant baseline is the original builder on each chip.
 
-M4 Pro measurements include direct original-versus-bounded comparisons at 250K FP16 and 1M FP16 and packed10. The M5 measurements include an original-versus-bounded comparison at 100K packed10. For the million-row M5 equivalence check, the original rotation and centroid fitter used a temporary disk-backed array to fit alongside other jobs. That legacy reference produced all eight unique final array hashes for the two refinement formats. Its receipt is `staged-original-M5-1000000.json`. This check establishes the original output bytes. The table gives peak footprint and elapsed time only for ordinary builds.
+M4 Pro measurements include direct original-versus-bounded comparisons at 250K FP16 and 1M FP16 and packed10. The M5 measurements include direct original-versus-bounded comparisons at 100K and 250K packed10. At 250K, the bounded builder used 75.8% less peak physical memory and reproduced all seven output-array hashes. For the million-row M5 equivalence check, the original rotation and centroid fitter used a temporary disk-backed array to fit alongside other jobs. That legacy reference produced all eight unique final array hashes for the two refinement formats. Its receipt is `staged-original-M5-1000000.json`. This check establishes the original output bytes. The table gives peak footprint and elapsed time only for ordinary builds.
 
 ## Reproduction
 

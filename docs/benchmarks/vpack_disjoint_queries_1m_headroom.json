@@ -274,6 +274,250 @@
           }
         }
       }
+    },
+    "M5 FP16": {
+      "job": "job-751cb9804304",
+      "bundle": "c3e6f706425f1bcf5e7a19f656a548a7fa49c75776bea2e45f2957b557aac82e",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 3584.008,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": {
+        "chip": "M5",
+        "precision": "fp16",
+        "code_sha256": "f9d4e65ffba9e8eae0bd97c6c93bd06cb850f83a7182afca6d40bb6da5bd52af",
+        "truth_sha256": "45c6a095c78914ae5561c0748ddeaeeba7ce2fbce64e0328afc59a5cbb037e39",
+        "counts": {
+          "cpu_R65": {
+            "hits": 9953,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              6,
+              32,
+              961
+            ]
+          },
+          "cpu_R128": {
+            "hits": 9988,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              12,
+              988
+            ]
+          },
+          "cpu_R256": {
+            "hits": 9993,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              7,
+              993
+            ]
+          },
+          "metal_R65": {
+            "hits": 9953,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              6,
+              32,
+              961
+            ]
+          },
+          "metal_R128": {
+            "hits": 9988,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              12,
+              988
+            ]
+          },
+          "metal_R256": {
+            "hits": 9993,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              7,
+              993
+            ]
+          }
+        }
+      }
+    },
+    "M5 grouped9": {
+      "job": "job-e60ec737b339",
+      "bundle": "c3e6f706425f1bcf5e7a19f656a548a7fa49c75776bea2e45f2957b557aac82e",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 3297.007,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": {
+        "chip": "M5",
+        "precision": "grouped9",
+        "code_sha256": "f9d4e65ffba9e8eae0bd97c6c93bd06cb850f83a7182afca6d40bb6da5bd52af",
+        "truth_sha256": "45c6a095c78914ae5561c0748ddeaeeba7ce2fbce64e0328afc59a5cbb037e39",
+        "counts": {
+          "cpu_R69": {
+            "hits": 9953,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              4,
+              36,
+              959
+            ]
+          },
+          "cpu_R128": {
+            "hits": 9978,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              22,
+              978
+            ]
+          },
+          "cpu_R256": {
+            "hits": 9983,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              17,
+              983
+            ]
+          },
+          "metal_R69": {
+            "hits": 9953,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              4,
+              36,
+              959
+            ]
+          },
+          "metal_R128": {
+            "hits": 9978,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              22,
+              978
+            ]
+          },
+          "metal_R256": {
+            "hits": 9983,
+            "slots": 10000,
+            "query_hit_histogram": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              17,
+              983
+            ]
+          }
+        }
+      }
     }
   }
 }

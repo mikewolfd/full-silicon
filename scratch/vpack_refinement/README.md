@@ -62,7 +62,7 @@ Each cell reports the median of eight pass medians. Each timed pass recovered ex
 
 The native packed10 and grouped9 scorers read scales by document ID directly from the index. At 16 queries and 4,096 candidates per query on M4 Pro, peak Python allocations inside the scoring call fell from 853,588 to 263,460 bytes for packed10 and from 591,348 to 263,460 bytes for grouped9. The returned FP32 score matrix alone occupies 262,144 bytes. Invalid candidate IDs returned negative infinity. All score bits matched the previous scorer.
 
-The four-thread M4 Pro public search on 100,000 MS MARCO passages returned the same top-ten IDs and scores for all 96 sampled queries. Across single queries and batches of 16 at depths 64 and 256, median paired speed ratios ranged from 0.991× to 1.033×. The most consistent benefit was the reduction in temporary memory. Linux ARM64 and translated x86-64 each passed 15 CPU cases, including bitwise conversion of every positive finite binary16 scale. [Measurements and raw rounds](../../docs/benchmarks/vpack_direct_refinement_scales_headroom.json)
+The four-thread M4 Pro public search on 100,000 MS MARCO passages returned the same top-ten IDs and scores for all 96 sampled queries. Across single queries and batches of 16 at depths 64 and 256, median paired speed ratios ranged from 0.991× to 1.033×. On M5, the same eight public search comparisons ranged from 0.995× to 1.048× and preserved every ID and score bit. At 16 queries and 4,096 candidates, peak Python allocations on M5 fell from 853,540 to 263,364 bytes for packed10 and from 591,300 to 263,364 bytes for grouped9. The most consistent benefit on both Macs was the reduction in temporary memory. Linux ARM64 and translated x86-64 each passed 15 CPU cases, including bitwise conversion of every positive finite binary16 scale. [Measurements and raw rounds](../../docs/benchmarks/vpack_direct_refinement_scales_headroom.json)
 
 To reproduce the paired comparison, put the two baseline Python modules in an empty temporary directory and pass its path to the probe from the repository root. Run each timing command under four-thread worker headroom on a machine with the 100K MS MARCO fixture.
 
@@ -77,14 +77,16 @@ python scratch/vpack_refinement/scale_gather_probe.py "$baseline_dir" --public
 
 ## Recall on 1,000 new queries
 
-On M4 Pro, the depths previously calibrated to 99.51% recall recovered 9,950 of 10,000 exact neighbors with FP16 and 9,949 with grouped9 on a disjoint set of 1,000 queries. A fixed depth of 128 cleared the original target with both formats. CPU and Metal returned the same aggregate hit counts and the same distribution of hits per query. These counts measure overlap with the ten exact neighbors of the 1M MS MARCO corpus.
+On M4 Pro, the depths previously calibrated to 99.51% recall recovered 9,950 of 10,000 exact neighbors with FP16 and 9,949 with grouped9 on a disjoint set of 1,000 queries. On M5, the original settings recovered 9,953 with each format. A fixed depth of 128 cleared the 99.51% target with both formats on both Macs. CPU and Metal returned the same aggregate hit counts and the same distribution of hits per query. These counts measure overlap with the ten exact neighbors of the 1M MS MARCO corpus.
 
-| M4 Pro precision | Original depth | Recall at original depth | Recall at R128 | Recall at R256 |
+| Mac and precision | Original depth | Recall at original depth | Recall at R128 | Recall at R256 |
 | --- | ---: | ---: | ---: | ---: |
-| FP16 | 64 | 99.50% | 99.88% | 99.93% |
-| Grouped9 | 69 | 99.49% | 99.78% | 99.83% |
+| M4 Pro FP16 | 64 | 99.50% | 99.88% | 99.93% |
+| M4 Pro grouped9 | 69 | 99.49% | 99.78% | 99.83% |
+| M5 FP16 | 65 | 99.53% | 99.88% | 99.93% |
+| M5 grouped9 | 69 | 99.53% | 99.78% | 99.83% |
 
-At R128, FP16 returned all ten reference neighbors for 988 of the 1,000 queries. Grouped9 did so for 978. Both formats use the same first-stage codebook on this machine. Each index reopened through the authenticated v3 reader. Both jobs used four threads and headroom with zero swap growth. [Exact counts and query hit distributions](../../docs/benchmarks/vpack_disjoint_queries_1m_headroom.json)
+On each Mac at R128, FP16 returned all ten reference neighbors for 988 of the 1,000 queries. Grouped9 did so for 978. The two formats use the same first-stage codebook on each machine. Each index reopened through the authenticated v3 reader. All four disjoint-query jobs used four threads and headroom with zero swap growth. [Exact counts and query hit distributions](../../docs/benchmarks/vpack_disjoint_queries_1m_headroom.json)
 
 The source is the revision-pinned MS MARCO development query file. The sampler first reconstructs all 1,000 original query rows and verifies their embeddings against the prior fixture. It then excludes those rows, repeated normalized text and repeated source embedding bytes. The FP64 reference ranks every passage and breaks ties by corpus row. Sixteen original control queries reproduced all 160 reference IDs in order. [Source query file](https://huggingface.co/datasets/CohereLabs/beir-embed-english-v3/blob/f018922a46a51388348a307ec2fef28019a33026/msmarco/queries/dev.parquet)
 
