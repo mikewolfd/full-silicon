@@ -58,7 +58,8 @@ class StopBuffer:
         return tail
 
 
-# Terminal engine errors must never become successful turns in protocol adapters.
+# Only recognized finishes can validate a saved turn.
+GENERATION_COMPLETIONS = frozenset({"stop", "stop_sequence", "end_turn", "eos", "tool_calls", "tool_use", "function_call"})
 GENERATION_FAILURES = frozenset({"no_valid_token", "invalid_logits", "loop", "loop_abort", "error", "unavailable", "cancelled"})
 
 
@@ -90,6 +91,8 @@ def settings(kw: Mapping[str, Any]) -> dict[str, Any]:
 
 def check_requirements(kw: Mapping[str, Any]) -> None:
     """Reject contradictory explicit requirements before any work is queued."""
+    if kw.get("stop") and kw.get("json_schema") is not None:
+        raise ValueError("Text stop sequences could break the requested JSON schema")
     if kw.get("tool_choice") not in (None, "auto", "none"):
         raise ValueError("This endpoint cannot enforce a required or named tool_choice")
     if kw.get("tools") and kw.get("tool_choice") != "none" and kw.get("use_chat_template") is False:

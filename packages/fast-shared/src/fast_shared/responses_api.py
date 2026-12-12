@@ -21,7 +21,7 @@ from typing import Any, Callable
 from urllib.parse import unquote
 import uuid
 
-from fast_shared.serving_options import GENERATION_FAILURES
+from fast_shared.serving_options import GENERATION_COMPLETIONS
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
@@ -596,9 +596,9 @@ def _build_assistant_turn_for_store(
 
 
 def _response_status(reason: str) -> str:
-    if reason in GENERATION_FAILURES:
-        return "failed"
-    return "incomplete" if reason in ("length", "max_tokens", "content_filter") else "completed"
+    if reason in GENERATION_COMPLETIONS:
+        return "completed"
+    return "incomplete" if reason in ("length", "max_tokens", "content_filter") else "failed"
 
 
 def _item_status(reason: str) -> str:
@@ -628,7 +628,7 @@ def _format_nonstream_response(
     choices = oai_payload.get("choices") or []
     c0 = choices[0] if choices and isinstance(choices[0], Mapping) else {}
     msg = c0.get("message") if isinstance(c0.get("message"), Mapping) else {}
-    finish_reason = str(c0.get("finish_reason") or "stop")
+    finish_reason = str(c0.get("finish_reason") or "unknown")
     text = str(msg.get("content") or "")
     reasoning = msg.get("reasoning") or msg.get("reasoning_content")
     raw_tcs = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
@@ -775,7 +775,7 @@ def iter_responses_sse_events(
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
-        finish_reason = "stop"
+        finish_reason = None
 
         def _close_reasoning() -> Iterator[tuple[str, dict[str, Any]]]:
             nonlocal reas_open
@@ -803,7 +803,7 @@ def iter_responses_sse_events(
             done_item = {
                 "id": reas_item_id,
                 "type": "reasoning",
-                "status": _item_status(finish_reason),
+                "status": _item_status(finish_reason or "stop"),
                 "summary": [{"type": "summary_text", "text": full_reas}],
             }
             final_output.append(done_item)
@@ -839,7 +839,7 @@ def iter_responses_sse_events(
             done_item = {
                 "id": msg_item_id,
                 "type": "message",
-                "status": _item_status(finish_reason),
+                "status": _item_status(finish_reason or "stop"),
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": full_text, "annotations": []}],
             }
@@ -1017,6 +1017,9 @@ def iter_responses_sse_events(
                             },
                         )
 
+        # A transition between output items can close an item early. Only a
+        # terminal reason from the adapter establishes a successful response.
+        finish_reason = finish_reason or "unknown"
         if reas_open:
             yield from _close_reasoning()
         if msg_open:

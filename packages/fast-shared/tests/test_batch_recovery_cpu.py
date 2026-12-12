@@ -426,3 +426,20 @@ def test_legacy_auto_job_cannot_switch_to_worker_and_repeat_an_unrecorded_call(t
     assert not engine.batch_calls
     executor.resolve_client.assert_not_called()
     executor.run_chunk.assert_not_called()
+
+
+@pytest.mark.parametrize("route,body", [
+    ("/v1/chat/completions", {**CHAT, "response_format": {"type": "json_object"}}),
+    ("/v1/completions", {"prompt": "next", "json_schema": {"type": "object"}}),
+    ("/v1/responses", {"input": "next", "text": {"format": {"type": "json_object"}}}),
+])
+def test_batch_schema_rejects_text_stops_before_dispatch(tmp_path, route, body):
+    engine = _RecordingChatEngine()
+    with closing(manager(tmp_path, engine)) as mgr:
+        bid = upload(mgr, [{**body, "extra_body": {"stop": "}"}}], route).batch_id
+        info = terminal(mgr, bid)
+        assert not engine.batch_calls
+        error = json.loads(mgr.file_store.read_bytes(info["error_file_id"]))["response"]
+        assert error["status_code"] == 400 and "JSON schema" in error["body"]["error"]["message"]
+        assert terminal(mgr, upload(mgr, [body], route).batch_id)["request_counts"]["completed"] == 1
+        assert len(engine.batch_calls) == 1

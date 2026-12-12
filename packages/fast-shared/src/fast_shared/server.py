@@ -33,7 +33,9 @@ import numpy as np
 from .bench import clear_mlx_arena, wired_limit
 from .embeddings import accepts_kwarg, resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
 from .hw_check import host_phys_memory_bytes
-from .serving_options import StopBuffer, apply_stop_sequences, check_requirements, checked_kwargs, client, settings
+from .serving_options import (
+    GENERATION_COMPLETIONS, StopBuffer, apply_stop_sequences, check_requirements, checked_kwargs, client, settings,
+)
 from .runtime_lessons import resolve_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -1097,12 +1099,9 @@ def build_text_completion(
     return payload
 
 
-def _take_stops(kw: dict[str, Any]) -> list[str]:
-    """Apply text stops at the HTTP boundary, independent of the chosen engine."""
-    stops = kw.pop("stop", [])
-    if stops and kw.get("json_schema") is not None:
-        raise ValueError("Text stop sequences could break the requested JSON schema")
-    return stops
+def _matched_stop_reason(reason: str) -> str:
+    """A text match can shorten an answer but cannot turn a failure into success."""
+    return "stop" if reason in GENERATION_COMPLETIONS or reason in ("length", "max_tokens") else reason
 
 
 def _record_stops(serving: dict[str, Any], matched: bool) -> None:
@@ -1118,9 +1117,10 @@ def _stopped_item(item: Any, stops: Sequence[str], serving: dict[str, Any]) -> A
     _record_stops(serving, found is not None)
     if not found:
         return item
-    serving.update(finish_reason="stop", engine_finish_reason=item.finish_reason)
+    reason = _matched_stop_reason(item.finish_reason)
+    serving.update(finish_reason=reason, engine_finish_reason=item.finish_reason)
     return SimpleNamespace(
-        text=text, finish_reason="stop", prompt_tokens=item.prompt_tokens, completion_tokens=item.completion_tokens,
+        text=text, finish_reason=reason, prompt_tokens=item.prompt_tokens, completion_tokens=item.completion_tokens,
         reasoning=getattr(item, "reasoning", None), ttft_ms=getattr(item, "ttft_ms", None),
     )
 
@@ -1336,7 +1336,7 @@ def iter_chat_sse_events(
                 streamed_chunks += 1
                 yield content_event(delta_text)
             if buffer.matched:
-                finish_reason = "stop"
+                finish_reason = _matched_stop_reason(finish_reason)
                 break
             if tool_calls_chunk:
                 formatted_tcs = _format_sse_tool_calls(tool_calls_chunk, tool_call_index)
@@ -3407,7 +3407,7 @@ class OpenAIChatAdapter:
             stream_sig_fn = stream_fn
         try:
             kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
-            stops = _take_stops(kw)
+            stops = kw.pop("stop", [])
             kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
             norm_msgs, images = parse_openai_multimodal_messages(
                 msgs,
@@ -3569,7 +3569,7 @@ class OpenAIChatAdapter:
 
         req_model = str(req.get("model") or model_name or self.model_name)
         kw = _completion_kwargs(req, self.engine, self.default_whitespace_flexible)
-        stops = _take_stops(kw)
+        stops = kw.pop("stop", [])
         kw = _preflight_generation(self.engine.generate_batch, req, kw)
         kw.setdefault("_requested_options", _requested_options(req, kw))
         items, stats = self.batcher.submit_prompts(prompts, **kw)
@@ -3718,7 +3718,7 @@ def dispatch_chat_completion(
     stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None) if stream else None
     try:
         kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
-        stops = _take_stops(kw)
+        stops = kw.pop("stop", [])
         kw["use_chat_template"] = extract_request_param(req, "use_chat_template", True)
         norm_msgs, images = parse_openai_multimodal_messages(
             msgs,
@@ -3854,7 +3854,7 @@ def dispatch_completion(
     eff_model = str(req.get("model") or model_name or getattr(engine_or_adapter, "model_name", "fast-chat"))
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", _UNSET)
     kw = _completion_kwargs(req, engine_or_adapter, default_ws)
-    stops = _take_stops(kw)
+    stops = kw.pop("stop", [])
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
     fn = engine_or_adapter.generate_batch
     kw = _preflight_generation(fn, req, kw)
