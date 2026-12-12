@@ -1,6 +1,5 @@
 """The bounded builder preserves the v3 output of the original fit on the same platform."""
 
-import os
 import numpy as np
 import pytest
 from fast_shared import _vpack_pq4d_builder as builder
@@ -17,7 +16,7 @@ from fast_shared import vpack_compressed as vp
         pytest.param(
             True,
             marks=pytest.mark.skipif(
-                os.environ.get("VPACK_PACKED10_METAL_TEST") != "1", reason="requires allocated Metal"
+                not vp.metal_available(), reason="Apple Metal required"
             ),
         ),
     ],
