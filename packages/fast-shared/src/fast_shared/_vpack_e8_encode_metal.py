@@ -10,7 +10,7 @@ _EXACT_SOURCE = r"""
     constexpr uint D = DIM;
     const uint block = thread_position_in_grid.x;
     const uint row = thread_position_in_grid.y;
-    const uint alpha = thread_position_in_grid.coord;
+    const uint alpha = thread_position_in_grid.z;
     const size_t base = (size_t)row * D + block * 8;
     const size_t dest = (size_t)alpha * (size_t)xn_shape[0] * D + base;
     float v[8], weights[8];
