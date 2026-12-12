@@ -2,6 +2,55 @@
 
 Use `CompactRetrievalSemanticIndex.search_rids_batch` on an open handle when the queries are already available. Keep isolated requests on `search_rids`. Refined dense PQ4D searches can share a scan across up to 16 rows. With `use_metal=False`, this includes dense CPU filters with more than 4,096 eligible documents covering over a quarter of the corpus, and filters where packed refinement scores every eligible document. Other filtered searches keep the scalar path to preserve cutoff behavior.
 
+## Unfiltered search after ca46506f
+
+For CPU search on 100K passages, the largest throughput gains came from batches of 4 to 15 already available queries. Sixteen still had the best absolute throughput among the sizes measured. An isolated query can use the same open handle without waiting for other queries.
+
+The table measures warm public calls on MS MARCO Cohere embeddings with PQ4D, grouped9, explicit resource IDs starting at one, R128, top ten and a cosine floor of −1. Single-query times are averages over serial calls. For batches, times are amortized per query. Each time column uses its own median. A gain is the median of eight paired ratios, so dividing two displayed times can give a slightly different value.
+
+| CPU index | Queries per call | M5 before → after (µs/query) | Gain | M4 Pro before → after (µs/query) | Gain |
+|---|---:|---:|---:|---:|---:|
+| 100K | 1 | 266.0 → 253.4 | 1.04× | 331.8 → 293.1 | 1.13× |
+| 100K | 4 | 174.1 → 142.3 | 1.22× | 226.7 → 173.3 | 1.31× |
+| 100K | 5 | 173.6 → 159.1 | 1.09× | 221.0 → 192.8 | 1.15× |
+| 100K | 8 | 159.2 → 130.5 | 1.22× | 201.8 → 158.0 | 1.28× |
+| 100K | 12 | 164.1 → 132.5 | 1.24× | 197.4 → 154.5 | 1.28× |
+| 100K | 15 | 165.7 → 118.4 | 1.40× | 193.5 → 135.5 | 1.44× |
+| 100K | 16 | 116.0 → 109.7 | 1.06× | 133.6 → 124.8 | 1.06× |
+| 1M | 1 | 1771.1 → 1751.1 | 1.01× | 1380.0 → 1359.8 | 1.02× |
+| 1M | 4 | 1052.6 → 822.5 | 1.28× | 1288.7 → 982.8 | 1.31× |
+| 1M | 8 | 877.8 → 852.2 | 1.03× | 1021.2 → 981.7 | 1.02× |
+| 1M | 16 | 840.1 → 832.5 | 1.01× | 906.4 → 901.0 | 1.00× |
+
+At the default top 40 and 0.55 cutoff, four-query batches on 100K gained 1.21× on M5 and 1.32× on M4 Pro. The same batch size also improved for identity IDs and FP16 reranking. The 100K Metal results changed little. At 16 queries the paired ratios were 1.04× on M5 and 1.00× on M4 Pro. The M4 Pro identity-ID Metal control at top ten and batch 16 measured 0.97×. The GPU kernels did not change.
+
+The 1M four-query speedup varied. On M5, a repeat measured 1.03× versus 1.28× above. The new implementation stayed near 825 µs per query, while the parent varied from 851 to 1,053 µs. M4 Pro showed similar variability during development. Plan around the smaller gains at this size.
+
+### What changed
+
+- On Apple Silicon, balanced short batches can split by query, avoiding partial result merges. A five-query trial on four M5 cores slowed down with that approach. The implementation keeps the split by document when more than one query slot would go unused or the packed codes exceed 16 MiB. This conservative size limit separates the 100K and 1M cases tested here. The exact crossover between those sizes remains unmeasured.
+- When scanning by document, workers can now merge and rescore separate shortlists in parallel. A trial streaming the full 1M codes on each worker slowed eight-query M4 Pro batches to 0.89× the parent. The size limit avoids this case.
+- A single packed shortlist of 128 × 1,024 can use multiple Apple CPU cores. The query rotation computes the squared norm term once. Packed refinement gathers the winners before filling any required padding.
+- On open, the bridge recognizes identity layouts and proves when explicit IDs strictly increase with one ID per document. Those lookups skip overfetching and deduplication. Other mappings retain the general path for aliases and holes.
+
+The timings exclude opening the file, building the index and generating embeddings. Explicit layouts now require up to two additional linear comparisons at open. No open-time gain is claimed. The tests compare IDs, order and scores against the prior implementation on the same pack. They do not calibrate a new recall target or compare with FAISS.
+
+### Verification and reproduction
+
+Both Macs used four threads and headroom. The benchmark alternated ABBA and BAAB and checked results after every timed call. Seed 30013 selected 128 queries from 1,000 for 100K and the first 64 of those for 1M. Each run used a single index. The 1M run used Metal for the build and CPU for the timed searches. The Metal controls at 100K preceded the final CPU-only query rotation change. [Timings and worker receipts](unfiltered.json)
+
+The independent sample excluded those 128 queries. It checked 9,045 result lists including repeated IDs, forbidden aliases, ties, invalid queries and exact score cutoffs. Each matched the parent, with zero disallowed IDs. The M4 Pro NEON one-query and four-query scan loops had identical disassembly after normalizing addresses. No additional register spills appeared in those loops.
+
+To reproduce, extract the baseline next to [unfiltered.py](unfiltered.py) in a disposable checkout and include the extracted package in the worker bundle.
+
+```sh
+base=scratch/vpack_rid_batch/old_shared
+mkdir "$base"
+git archive ca46506f:packages/fast-shared/src/fast_shared | tar -xf - -C "$base"
+```
+
+Run `python scratch/vpack_rid_batch/unfiltered.py` under the benchmark worker with the repository and fast-shared sources on the Python path. Use separate jobs with `--metal` for 100K Metal or `--million` for 1M CPU. Collect each job's `result.json`. Run `--audit` separately for the held-out comparison.
+
 ## Filtered and repeated resource IDs
 
 On 100K MS MARCO Cohere passages, admitting half the resource IDs reduced a single CPU search to about 0.72 ms on both Macs. The one-ID-per-document case can use the allowed slots directly as document positions. Eligible CPU filters share a scan across up to 16 queries. When documents share an ID or lack a mapping, the bridge can read a wider prefix of an already ranked shortlist before repeating the search. It preserves the previous sequence of rerank depths.

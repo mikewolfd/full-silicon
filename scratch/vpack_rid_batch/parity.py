@@ -43,12 +43,11 @@ def compare(old, new, queries):
     return lists, hits
 
 
-def main():
-    before = original(Path(sys.argv[1]))
+def audit(before, timed_seed, timed_count):
     root = Path.home() / ".cache/fast-silicon/msmarco_cohere_v3_100k_dev1k_v1"
     docs = np.load(root / "corpus.npy", mmap_mode="r")[:8800, :128].copy()
     docs[1:32] = docs[0]
-    timed = np.random.default_rng(31793).choice(1000, 64, replace=False)
+    timed = np.random.default_rng(timed_seed).choice(1000, timed_count, replace=False)
     remaining = np.setdiff1d(np.arange(1000), timed)
     sample = np.random.default_rng(4828).choice(remaining, 64, replace=False)
     queries = np.load(root / "queries.npy")[sample, :128]
@@ -80,4 +79,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    audit(original(Path(sys.argv[1])), 31793, 64)
