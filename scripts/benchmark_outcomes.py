@@ -4035,6 +4035,7 @@ def _run_llm_worker(
                     diag4["output_hash"] = strict.fingerprint(diag4["case_outputs"])
                     diag4["num_mask_fallbacks"] = tot_fb_4
                     if pkg_name == "fast-qwen4" and len(executions) == 2:
+                        diag4["reference_sha256"] = strict.fingerprint(strict.case_references(lq_items, bfcl_items))
                         diag4.update(qwen4_cases(lq_items, bfcl_items, [t.get("request_digest") for t in executions]))
                     critical = critical_cases(lq_items, lq_txt, bfcl_items, bf_txt)
                     diag4.update(tool_check=TOOL_CHECK, critical_case_ids=critical,

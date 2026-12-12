@@ -108,6 +108,7 @@ def freeze(model_dir, *, profile="medium-2m", batch=1, candidate_batch=None, lim
     requests = request_digests(Qwen4Tokenizer(root), extraction, tools)
     manifest = {
         **qwen4_cases(extraction, tools, requests),
+        "case_references": strict.case_references(extraction, tools),
         "calibration_sha256": calibrations.pop(),
         "tool_check": TOOL_CHECK,
         "request_digests": requests,

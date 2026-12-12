@@ -4701,7 +4701,12 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     identity = dict(case_sha256=[strict.fingerprint(item) for item in ids], scenario="cat4-offline",
                     source_grouping="document-bfcl-question-v1", extraction_check="exact-json-fields-v1",
                     calibration_sha256=strict.fingerprint("calibration"), required_fields={})
-    frozen.update(identity)
+    refs = [
+        [dict(id=i, schema={"type": "object"}, extraction={"value": 1}) for i in ids[:400]],
+        [dict(id=i, functions=[], is_irrelevance=True, ground_truth=[]) for i in ids[400:]],
+    ]
+    outputs = ['{"value":1}'] * 400 + ['{"tool_calls":[]}'] * 400
+    frozen.update(identity, case_references=refs)
     suite.update(item_ids=ids, source_ids=ids, slice_ids=slices, min_score=0, max_loss=0.01,
                  slice_hash=strict.fingerprint([ids, ids]))
     for row, launch in zip(doc["results"], doc["launches"], strict=True):
@@ -4738,7 +4743,8 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
                                   valid_schema_rate=1.0, repeat_loop_count=0, finish_length_count=0,
                                   critical_substitutions=dict.fromkeys(names, 0),
                                   critical_case_ids={name: [] for name in names}, inputs_hash="cases",
-                                  case_outputs=ids.copy(), output_hash=strict.fingerprint(ids),
+                                  case_outputs=outputs.copy(), output_hash=strict.fingerprint(outputs),
+                                  reference_sha256=strict.fingerprint(refs),
                                   num_mask_fallbacks=0, device_guard_tripped=False)
     report = strict.check(frozen, doc)
     if candidate_slots > 6:
@@ -4782,7 +4788,7 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     legacy["ranking"].pop("execution_version")
     legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
     assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
-    for version in (2, 3):
+    for version in (2, 3, 4):
         legacy["ranking"]["execution_version"] = version
         legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
         assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
@@ -4796,6 +4802,19 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     case.manifest.update(frozen)
     case.report.write_text(json.dumps(doc))
     assert case.replay() == [0, 0]
+    for index, raw in (
+        (0, '{"value":1.00000000000000001}'),
+        (0, '{"value":2,"value":1}'),
+        (0, '{}'),
+        (400, '400'),
+        (400, '{"tool_calls":[{"name":"transfer","arguments":{}}]}'),
+    ):
+        changed = json.loads(json.dumps(doc))
+        diag = changed["results"][1]["diagnostics"]
+        diag["case_outputs"][index] = raw
+        diag["output_hash"] = strict.fingerprint(diag["case_outputs"])
+        case.report.write_text(json.dumps(changed))
+        assert case.replay() == [1, 1]
     flags_only = json.loads(json.dumps(doc))
     for row in flags_only["results"]:
         row.pop("n_valid")
@@ -4812,6 +4831,8 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         lambda d: d.update(repeat_loop_count=1),
         lambda d: d.update(valid_schema_rate=0.9),
         lambda d: d.pop("tool_check"),
+        lambda d: d.pop("reference_sha256"),
+        lambda d: d.update(reference_sha256="0" * 64),
         lambda d: d.pop("extraction_check"),
         lambda d: d.update(extraction_check="rounded"),
         lambda d: d.pop("source_ids"),
@@ -4842,6 +4863,18 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         mutate(changed["results"][1]["diagnostics"])
         case.report.write_text(json.dumps(changed))
         assert case.replay() == [1, 1]
+
+
+def test_qualification_freezes_only_scoring_fields_and_requires_relevant_answers():
+    from scripts.bench_lib import strict
+
+    fields = dict(id="a", schema={"type": "object"}, extraction={"amount": 0.1},
+                  extraction_json='{"amount":0.10000000000000001}')
+    tool = dict(id="b", split="irrelevance", functions=[], ground_truth=[])
+    refs = strict.case_references([dict(fields, document="private")], [dict(tool, question="private")])
+    assert refs == [[fields], [tool]]
+    with pytest.raises(ValueError, match="missing reference"):
+        strict.case_references([fields], [dict(tool, split="simple")])
 
 
 def test_qualification_replay_keeps_disagreements_independent(strict_runners):
