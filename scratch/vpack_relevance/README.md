@@ -13,3 +13,15 @@ python scratch/vpack_relevance/hybrid_fiqa.py scratch/vpack_relevance/labels.jso
 ```
 
 The dense study selects rerank depth on the development queries and applies it to held-out test queries. The hybrid study uses the shipped defaults with both fusion options and no relevance tuning. BM25 reads full passage text. The dense embeddings use the existing 96-token input limit. Each evaluation writes its own `result.json` in the worker directory.
+
+## What keyword search adds
+
+The M5 CPU run used the ordinary hybrid pipeline on the same 56 held-out FiQA questions, with PQ4D for dense search and full passage text for BM25. The table shows nDCG@10 for questions with a relevant passage present. Both fusion methods used their shipped settings.
+
+| Embedding model | Evaluable questions | Dense | BM25 | Default hybrid | Reciprocal-rank fusion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BGE-small | 36 | 0.4870 | 0.2831 | 0.5059 | 0.4818 |
+| EmbeddingGemma 2 | 52 | 0.3366 | 0.2463 | 0.3744 | 0.3833 |
+| FastPplx | 52 | 0.5541 | 0.2463 | 0.5550 | 0.5167 |
+
+Adding keywords helped EmbeddingGemma 2 most. Default fusion improved 15 questions, tied 34 and worsened seven compared with dense search. The change for FastPplx was small, with nine improvements and nine losses. BGE used a 20K-passage slice. The other two used 50K, so the scores compare modes within a row. [Per-model results and all-query means](../../docs/benchmarks/vpack_bm25_fiqa_judged_relevance.json)
