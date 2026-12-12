@@ -214,3 +214,23 @@ def test_native_document_scale_matches_every_positive_finite_binary16():
     query = np.array([[1, 0, 0, 0]], dtype=np.float32)
     scores = store.cpu_scores(query, ids, "portable_cpp", max_threads=1)
     np.testing.assert_array_equal(scores.view(np.uint32), scales[ids].astype(np.float32).view(np.uint32))
+
+
+@pytest.mark.parametrize("precision", ["packed10", "grouped9"])
+def test_compact_cpu_scores_decode_every_subnormal_scale(precision):
+    from fast_shared._vpack_grouped9 import PACKED_TYPES
+
+    count, dim = 1025, 16
+    store = PACKED_TYPES[precision].encode(np.ones((count, dim), dtype=np.float32))
+    # Each row's first element decodes to 4 for packed10 and 2 for grouped9.
+    store.high[:] = 1
+    store.low[:] = 0
+    bits = np.arange(count, dtype=np.uint16)
+    store.scales.view(np.uint16).reshape(count, -1)[:] = bits[:, None]
+    query = np.zeros((1, dim), dtype=np.float32)
+    query[0, 0] = 1
+    ids = np.arange(count, dtype=np.int32)[None, :]
+    expected = bits.view(np.float16).astype(np.float32) * (4 if precision == "packed10" else 2)
+    for backend in ("portable_cpp", "auto"):
+        actual = store.cpu_scores(query, ids, backend, 1)
+        np.testing.assert_array_equal(actual[0].view(np.uint32), expected.view(np.uint32))

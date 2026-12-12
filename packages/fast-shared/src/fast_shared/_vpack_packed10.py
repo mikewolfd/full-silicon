@@ -86,7 +86,7 @@ _REFINEMENT_COMMON_CPP = r"""
 // Scales are finite non-negative IEEE binary16 values, validated when opening the index.
 static inline float fp16_scale(uint16_t v) {
     const uint32_t exp = v >> 10;
-    if (exp == 0) return std::ldexp(float(v & 1023), -24);
+    if (exp == 0) return float(v & 1023) * 0x1p-24f;
     const uint32_t bits = ((exp + 112) << 23) | ((uint32_t(v) & 1023) << 13);
     float out;
     std::memcpy(&out, &bits, sizeof(out));
@@ -164,10 +164,14 @@ extern "C" __attribute__((visibility("default"))) void packed10_scores(
 
 
 @cache
-def _cpu_kernel():
+def _cpu_kernel(mode="portable_cpp"):
     try:
         lib = ck._compile_shared_kernel(
-            "vpack_packed10", ck._COMMON_RUNTIME_CPP + _REFINEMENT_COMMON_CPP + _CPP_SOURCE, "portable_cpp"
+            "vpack_packed10",
+            ck._COMMON_RUNTIME_CPP + _REFINEMENT_COMMON_CPP + _CPP_SOURCE,
+            mode,
+            isa_info=ck.detect_cpu_isa() if mode == "avx2" else None,
+            extra_flags=["-ffp-contract=off"] if mode == "avx2" else None,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -208,8 +212,8 @@ class Packed10:
         return dim + dim // cls.low_divisor + 2 * int(np.prod(cls.scale_shape(1, dim)))
 
     @staticmethod
-    def native_kernel():
-        return _cpu_kernel()
+    def native_kernel(mode="portable_cpp"):
+        return _cpu_kernel(mode)
 
     @staticmethod
     def gpu_kernel(dim):
@@ -273,7 +277,9 @@ class Packed10:
         if len(self.scales) == 0:
             return np.full(ids.shape, -np.inf, np.float32)
         mode = ck.resolve_cpu_backend(backend)
-        fn = None if mode == "numpy" else self.native_kernel()
+        fn = None if mode == "numpy" else self.native_kernel("avx2" if mode == "avx2" else "portable_cpp")
+        if fn is None and mode == "avx2":
+            fn = self.native_kernel("portable_cpp")
         if fn is None:
             # Bound temporary gathers even when a caller requests an exhaustive rerank.
             scores = np.empty(ids.shape, np.float32)

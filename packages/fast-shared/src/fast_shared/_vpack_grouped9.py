@@ -78,10 +78,14 @@ extern "C" __attribute__((visibility("default"))) void grouped9_scores(
 
 
 @cache
-def _cpu_kernel():
+def _cpu_kernel(mode="portable_cpp"):
     try:
         lib = ck._compile_shared_kernel(
-            "vpack_grouped9", ck._COMMON_RUNTIME_CPP + packed._REFINEMENT_COMMON_CPP + _CPP_SOURCE, "portable_cpp"
+            "vpack_grouped9",
+            ck._COMMON_RUNTIME_CPP + packed._REFINEMENT_COMMON_CPP + _CPP_SOURCE,
+            mode,
+            isa_info=ck.detect_cpu_isa() if mode == "avx2" else None,
+            extra_flags=["-ffp-contract=off"] if mode == "avx2" else None,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -154,8 +158,8 @@ class Grouped9(packed.Packed10):
     gpu_kernel = staticmethod(metal_kernel)
 
     @staticmethod
-    def native_kernel():
-        return _cpu_kernel()
+    def native_kernel(mode="portable_cpp"):
+        return _cpu_kernel(mode)
 
     @staticmethod
     def scale_shape(count, dim):
