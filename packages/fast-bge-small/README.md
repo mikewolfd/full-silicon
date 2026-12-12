@@ -81,6 +81,8 @@ Parallel 9-shape Core ML compile (`--jobs 4`) completes in `2.24 s` on M5 (vs. `
 | Synthetic (993,944) | `ane` | 16.77 s | 59,261 tok/s | 0 (0) | 4,000 (993,944) |
 | Document OCR (981,829) | **`hetero`** | **4.57 s** | **215,022 tok/s** | 1,856 (632,487) | 2,144 (349,342) |
 
+On M4 Pro, packed GPU matrix operations default to 64 output columns per tile. In four cooled passes over the same 4,000 OCR documents, combined GPU and Neural Engine throughput averaged 878 docs/s with 64 columns and 806 docs/s with 128 columns at matched GPU clocks. Other supported chips use 128 columns.
+
 On the 64-doc verification fixture (`bge-small verify`), minimum cosine similarity vs. FP16 reference is `0.999998` (`gpu`), `0.999984` (`hetero`), and `0.999986` (24-tok `ane`).
 
 ## What keeps it fast
