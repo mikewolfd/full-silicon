@@ -10,14 +10,19 @@ This tests the execution substrate. It cannot certify durable remote recovery.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
+import http.client
+import io
 from importlib import metadata
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -88,31 +93,52 @@ print(json.dumps(dict(origins=[m.__file__ for m in (worker_bridge, batch_identit
                 sources={p.name: digest(p.read_bytes()) for p in sources})
 
 
+def _local_get(connection, route, headers=None):
+    connection.request("GET", route, headers=headers or {})
+    with connection.getresponse() as response:
+        verify(response.status == 200, "local coordinator request refused")
+        return json.loads(response.read(1 << 20))
+
+
 def plan():
-    """Query only a known local daemon. Never follow a remote coordinator override."""
-    from fast_worker.client import HttpCoordinatorClient, load_token, read_daemon_info, resolve_state_dir
+    """Never send credentials unless the saved daemon identifies itself first."""
+    from fast_worker.client import load_token, read_daemon_info, resolve_state_dir
+    from fast_worker.models import NodeRecord
+    from fast_worker.protocol import ROUTE_HEALTHZ, ROUTE_NODES
 
     runner = installed_runner()
     info = read_daemon_info(resolve_state_dir()) or {}
     port = info.get("port")
-    verify(type(port) is int and 0 < port < 65536 and info.get("instance_id")
-           and info.get("node_id") and info.get("token_path"), "local coordinator required")
-    token, _ = load_token(token_file=info["token_path"])
-    client = HttpCoordinatorClient(f"http://127.0.0.1:{port}", token, timeout_sec=0.5)
-    health = client.health()
-    verify(health.get("authenticated") is True and health.get("instance_id") == info["instance_id"],
-           "local coordinator identity mismatch")
-    nodes = [dict(local=n.node_id == info["node_id"], chip=n.caps.chip_family,
-                  agent=n.caps.code_fingerprint, online=n.status == "online")
-             for n in client.list_nodes()]
-    verify(any(node["local"] and node["online"] for node in nodes), "local node unavailable")
+    verify(type(port) is int and 0 < port < 65536 and info.get("url") == f"http://127.0.0.1:{port}"
+           and all(isinstance(info.get(key), str) and info[key].strip()
+                   for key in ("instance_id", "node_id", "token_path")), "local coordinator required")
 
-    # Matching startup fingerprints are informational. The installed client
-    # cannot guarantee an immutable pin or independently enforce lease expiry.
-    return dict(status="protected_placement_refused", durable_portable_qualified=False,
-                reasons=["mutable_node_requirement", "unverified_lease_watchdog",
-                         "remote_installation_unverified"],
-                installed=runner, coordinator=health.get("code_fingerprint"), nodes=nodes)
+    # Matching startup fingerprints cannot guarantee immutable placement.
+    reasons = ["mutable_node_requirement", "unverified_lease_watchdog", "remote_installation_unverified"]
+    report = dict(status="protected_placement_refused", durable_portable_qualified=False,
+                  reasons=reasons, installed=runner, coordinator=None, nodes=[])
+    # Direct HTTP has no environment proxies or redirects. Do not reconnect
+    # between checking the instance and sending credentials to that same peer.
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)) as connection:
+        connection.connect()
+        connection.auto_open = False
+        health = _local_get(connection, ROUTE_HEALTHZ)
+        verify(health.get("service") == "fast-worker" and health.get("ok") is True,
+               "unexpected local service")
+        if "instance_id" not in health:
+            reasons.append("coordinator_identity_unverified")
+            return report
+        verify(health["instance_id"] == info["instance_id"] and connection.sock is not None,
+               "local coordinator identity mismatch")
+        token, _ = load_token(token_file=info["token_path"])
+        verify(token, "local token unavailable")
+        data = _local_get(connection, ROUTE_NODES, {"Authorization": f"Bearer {token}"})
+    records = [NodeRecord.from_dict(row) for row in data["nodes"]]
+    nodes = [dict(local=n.node_id == info["node_id"], chip=n.caps.chip_family,
+                  agent=n.caps.code_fingerprint, online=n.status == "online") for n in records]
+    verify(any(node["local"] and node["online"] for node in nodes), "local node unavailable")
+    report.update(coordinator=health.get("code_fingerprint"), nodes=nodes)
+    return report
 
 
 def identity():
@@ -209,14 +235,41 @@ def validate_runtime(runtime, code):
         verify(runtime[0].get(key) and runtime[0][key] == runtime[1].get(key), f"mismatched {key}")
 
 
+def _finite(*values):
+    return all(type(v) in (int, float) and math.isfinite(v) for v in values)
+
+
+def verified_receipt(job, jid, node):
+    r = job.receipt
+    verify(job.job_id == jid and job.node_id == node and job.state == "succeeded"
+           and type(job.attempts) is int and job.attempts == 1
+           and type(job.exit_code) is int and job.exit_code == 0
+           and type(job.fencing_token) is int and job.fencing_token > 0,
+           "invalid completed job")
+    verify(isinstance(r, dict) and r.get("job_id") == jid and r.get("node_id") == node
+           and r.get("state") == job.state
+           and type(r.get("attempt")) is int and r["attempt"] == job.attempts
+           and type(r.get("fencing_token")) is int and r["fencing_token"] == job.fencing_token
+           and type(r.get("exit_code")) is int and r["exit_code"] == job.exit_code,
+           "receipt mismatch")
+    verify(_finite(job.started_at, job.finished_at, r.get("started_at"), r.get("finished_at"),
+                   r.get("queue_wait_sec"), r.get("swap_delta_mib"))
+           and job.started_at < job.finished_at and r["started_at"] < r["finished_at"]
+           and r["queue_wait_sec"] >= 0 and r["swap_delta_mib"] <= 0, "invalid timing or swap evidence")
+    keep = ("job_id", "state", "attempt", "fencing_token", "started_at", "finished_at", "queue_wait_sec",
+            "peak_phys_footprint_mib", "swap_delta_mib", "exit_code")
+    return dict(node=digest(node.encode()), **{k: r[k] for k in keep})
+
+
 def validate_pair(proofs):
     verify(len(proofs) == 2 and len({p["node"] for p in proofs}) == len({p["job_id"] for p in proofs}) == 2,
            "two nodes required")
     starts, ends = [], []
     for p in proofs:
         receipt, execution = p["receipt"], p["execution"]
-        verify(receipt["swap_delta_mib"] is not None and receipt["swap_delta_mib"] <= 0,
-               "swap growth or missing measurement")
+        verify(_finite(receipt["swap_delta_mib"], receipt["started_at"], receipt["finished_at"],
+                       p["started_at"], p["finished_at"], execution["start"], execution["end"])
+               and receipt["swap_delta_mib"] <= 0, "invalid timing or swap evidence")
         verify(execution["answers"] == ["42"] * (4 * REPEATS), "wrong result")
         verify(receipt["started_at"] <= execution["start"] < execution["end"] <= receipt["finished_at"],
                "invalid execution interval")
@@ -297,18 +350,13 @@ def run_pair(client, nodes, bundle, tag, report, out, runtime=None):
             while (j := client.get_job(jid)).state not in TERMINAL_JOB_STATES:
                 verify(time.monotonic() < until, "worker timeout")
                 time.sleep(0.25)
-            verify(j.state == "succeeded" and j.node_id == node and j.attempts == 1, f"{jid} ended {j.state}")
-            r = j.receipt
-            verify(r and r["job_id"] == jid and r["node_id"] == node and r["attempt"] == 1
-                   and r["exit_code"] == 0 and r["fencing_token"] == j.fencing_token, "receipt mismatch")
+            receipt = verified_receipt(j, jid, node)
             with tempfile.TemporaryDirectory() as work:
                 syncer_for_mode("bundle").download_artifacts(j, Path(work), client)
                 proof = json.loads((Path(work) / ARTIFACT).read_bytes())
-            verify(j.job_id == jid, "job mismatch")
             validate_artifact(proof, j, node, runtime[len(proofs)] if runtime else None)
-            proof.update(started_at=j.started_at, finished_at=j.finished_at)
-            proof["receipt"] = {k: r[k] for k in ("attempt", "started_at", "finished_at", "queue_wait_sec",
-                                                   "peak_phys_footprint_mib", "swap_delta_mib", "exit_code")}
+            proof.update(started_at=j.started_at, finished_at=j.finished_at, receipt=receipt,
+                         state=j.state, attempts=j.attempts, fencing_token=j.fencing_token, exit_code=j.exit_code)
             proofs.append(proof)
         return proofs
     finally:
@@ -318,9 +366,37 @@ def run_pair(client, nodes, bundle, tag, report, out, runtime=None):
             raise RuntimeError("worker teardown unconfirmed")
 
 
+def checked_bundle():
+    """Compare the actual archive to committed Python blobs before any upload."""
+    from fast_worker.sync import pack_bundle
+
+    roots = [f"packages/{pkg}/src" for pkg in PACKAGES]
+    listing = subprocess.check_output(["git", "ls-tree", "-rz", "HEAD", "--", str(SCRIPT), *roots], cwd=ROOT)
+    expected = {}
+    for entry in listing.split(b"\0"):
+        if entry.endswith(b".py"):
+            meta, path = entry.split(b"\t", 1)
+            mode, kind, oid = meta.decode().split()
+            verify(mode in ("100644", "100755") and kind == "blob", "unsupported tracked source")
+            expected[os.fsdecode(path)] = oid
+    verify(str(SCRIPT) in expected and all(any(p.startswith(r + "/") for p in expected) for r in roots),
+           "missing tracked package source")
+    archive, sha = pack_bundle(ROOT, include_globs=[str(SCRIPT), *(f"{root}/*.py" for root in roots)])
+    verify(digest(archive) == sha, "invalid archive digest")
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        for member in tar:
+            oid = expected.pop(member.name, None)
+            verify(member.isfile() and oid, "unexpected bundle member")
+            blob = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+            blob.update(f"blob {member.size}\0".encode())
+            blob.update(tar.extractfile(member).read())
+            verify(blob.hexdigest() == oid, "bundle differs from committed source")
+    verify(not expected, "missing bundle member")
+    return archive, sha
+
+
 def qualify(out, chips):
     from fast_worker.client import connect_or_autostart
-    from fast_worker.sync import pack_bundle
 
     client = connect_or_autostart(auto_start=False)
     verify(client and client.health().get("authenticated"), "authenticated coordinator required")
@@ -331,7 +407,7 @@ def qualify(out, chips):
         verify(len(candidates) == 1, f"expected one available {chip}")
         nodes.append(candidates[0])
     verify(len(set(nodes)) == 2, "select two different chips")
-    archive, sha = pack_bundle(ROOT, include_globs=[str(SCRIPT), *(f"packages/{pkg}/src/*.py" for pkg in PACKAGES)])
+    archive, sha = checked_bundle()
     bundle = client.upload_bundle(archive, sha256=sha)["bundle_id"]
     verify(bundle == sha, "bundle mismatch")
     report = dict(chips=chips, bundle=sha, submitted=[], unconfirmed=[], durable_portable_qualified=False, status="incomplete")
