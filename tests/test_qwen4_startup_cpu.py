@@ -1,6 +1,8 @@
 """Exercise startup stop boundaries without initializing MLX or opening a model."""
 
 import os
+import re
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -144,3 +146,183 @@ def test_read_only_residency_query_on_small_file(tmp_path):
     result = startup.sample_residency(tmp_path, lambda _: None)
     assert result["resident_bytes"] in (0, page, 2 * page)
     assert path.read_bytes() == b"a" * (page + 1)
+
+
+def fake_checkpoint(monkeypatch, on_eval=lambda: None):
+    calls = []
+    shards = {
+        "a.safetensors": {"model.layers.0.weight": 3},
+        "b.safetensors": {"model.layers.0.scales": 2, "lm_head.weight": 7},
+    }
+
+    def load(path):
+        calls.append(("load", path))
+        return {name: SimpleNamespace(nbytes=n) for name, n in shards[os.path.basename(path)].items()}
+
+    def evaluate(*args):
+        partial = isinstance(args[0], dict)
+        arrays = args[0].values() if partial else args
+        calls.append(("partial" if partial else "final", [a.nbytes for a in arrays]))
+        on_eval()
+        return "evaluated"
+
+    def complete(model, component, values):
+        result = loader.mx.eval(*values.values())
+        values.clear()
+        return result
+
+    def head(model, values, names):
+        return loader.mx.eval(values["weight"])
+
+    loader = SimpleNamespace(
+        mx=SimpleNamespace(load=load, eval=evaluate),
+        _canonical=lambda k: k.removeprefix("model."), _LAYER=re.compile(r"layers\.\d+\."),
+        _complete=complete, _finish_head=head, _ple_tables=lambda: None,
+    )
+    engine = SimpleNamespace(Qwen4Tokenizer=type("Tokenizer", (), {}), _WIRED_LIMIT=75)
+    module = SimpleNamespace(_checkpoint=loader, engine=engine)
+    monkeypatch.setitem(sys.modules, "fast_qwen4", module)
+    return module, calls
+
+
+def toy_load(loader):
+    values = {"weight": loader.mx.load("dir/a.safetensors")["model.layers.0.weight"]}
+    assert loader.mx.eval(values) == "evaluated"
+    shard = loader.mx.load("dir/b.safetensors")
+    values["scales"] = shard["model.layers.0.scales"]
+    assert loader._complete(None, "layers.0", values) == "evaluated"
+    assert loader._finish_head(None, {"weight": shard["lm_head.weight"]}, {"weight": "lm_head.weight"}) == "evaluated"
+
+
+def test_loader_trace_preserves_dispatch_and_counts_logical_bytes(monkeypatch):
+    _, _, timeline = make_timeline(monkeypatch)
+    module, calls = fake_checkpoint(monkeypatch)
+    loader = module._checkpoint
+    originals = vars(loader).copy()
+    toy_load(loader)
+    control = calls.copy()
+    calls.clear()
+    with startup.loader_events(timeline.mark):
+        assert loader.mx is not originals["mx"]
+        toy_load(loader)
+    assert vars(loader) == originals
+    assert calls == control == [
+        ("load", "dir/a.safetensors"), ("partial", [3]),
+        ("load", "dir/b.safetensors"), ("final", [3, 2]), ("final", [7]),
+    ]
+    rows = [row for row in timeline.events if "operation" in row]
+    assert [(r["shard"], r["component"], r["operation"], r["boundary"],
+             r["new_bytes"], r["component_bytes"], r["pending_bytes"]) for r in rows] == [
+        ("a.safetensors", "layers.0", "partial", "before", 3, 3, 0),
+        ("a.safetensors", "layers.0", "partial", "after", 3, 3, 3),
+        ("b.safetensors", "layers.0", "complete", "before", 2, 5, 3),
+        ("b.safetensors", "layers.0", "complete", "after", 2, 5, 0),
+        ("b.safetensors", "lm_head", "head", "before", 7, 7, 0),
+        ("b.safetensors", "lm_head", "head", "after", 7, 7, 0),
+    ]
+    for row in rows:
+        assert row["io"] == {"read_bytes": 0, "written_bytes": 0}
+        assert row["active"] == 5 and row["peak"] == 6 and row["combined_peak"] == 12
+        assert row["vm"]["Pages free"] == 0 and row["counters"]["pageouts"] == 2
+
+
+@pytest.mark.parametrize("failure", ["paging_activity", "pressure_invalid", "missing_process_io", "missing_memory_data"])
+def test_partial_failure_restores_hooks_and_stops_before_next_shard(monkeypatch, failure):
+    point, _, timeline = make_timeline(monkeypatch)
+
+    def disrupt():
+        if failure == "paging_activity":
+            point["pageouts"] += 1
+        elif failure == "pressure_invalid":
+            point.pop("swapouts")
+        elif failure == "missing_memory_data":
+            timeline.read_vm = lambda: {}
+        else:
+            def unavailable():
+                raise OSError("counters unavailable")
+            monkeypatch.setattr(startup, "process_io", unavailable)
+
+    module, calls = fake_checkpoint(monkeypatch, disrupt)
+    loader = module._checkpoint
+    originals = vars(loader).copy()
+    tokenizer_init = module.engine.Qwen4Tokenizer.__init__
+    with pytest.raises(startup.StopProbe, match=failure), startup.loader_events(timeline.mark):
+        toy_load(loader)
+    timeline.mark("closed", closing=True)
+    assert vars(loader) == originals
+    assert module.engine.Qwen4Tokenizer.__init__ is tokenizer_init
+    assert calls == [("load", "dir/a.safetensors"), ("partial", [3])]
+    assert [(e["phase"], e["issue"]) for e in timeline.events[-2:]] == [
+        ("partial.layers.0", failure), ("closed", failure),
+    ]
+
+
+def test_unidentified_partial_is_never_evaluated(monkeypatch):
+    _, _, timeline = make_timeline(monkeypatch)
+    module, calls = fake_checkpoint(monkeypatch)
+    with pytest.raises(startup.StopProbe, match="unidentified_partial_component"), startup.loader_events(timeline.mark):
+        module._checkpoint.mx.eval({"unknown": SimpleNamespace(nbytes=7)})
+    assert not calls
+
+
+@pytest.mark.parametrize("failure", ["residency_required", "snapshot_changed", "outside_control_range", "no_component_observed", None])
+def test_admission_runs_after_residency_and_before_construction(tmp_path, monkeypatch, failure):
+    from contextlib import nullcontext
+    from scripts.bench_lib import strict
+
+    _, _, timeline = make_timeline(monkeypatch)
+    timeline.events.clear()
+    timeline.guard.lines = (73, 74)
+    timeline.guard.arm = lambda: None
+    timeline.mx.synchronize = lambda: None
+    monkeypatch.setattr(startup, "Timeline", lambda *args: timeline)
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=timeline.mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", timeline.mx)
+    monkeypatch.setitem(sys.modules, "fast_shared.bench", SimpleNamespace(
+        DeviceMemoryGuard=lambda: timeline.guard, FourBucketMemoryProbe=lambda **kw: timeline.meter,
+    ))
+    monkeypatch.setattr(strict, "host_metadata", lambda: {"capacity_bytes": 100})
+    identities = iter(["snapshot", "changed" if failure == "snapshot_changed" else "snapshot"])
+    monkeypatch.setattr(strict, "model_identity", lambda root: dict(snapshot_fingerprint=next(identities)))
+    (tmp_path / "a.safetensors").write_bytes(b"abc")
+    monkeypatch.setattr(startup, "_resident_pages", lambda *_: 1)
+    module, calls = fake_checkpoint(monkeypatch)
+    args = SimpleNamespace(model=tmp_path, probe="startup", sample_residency=failure != "residency_required",
+                           nocache=False)
+
+    def admit(request, data):
+        assert request is args and data["device_guard_lines"] == [73, 74]
+        assert data["residency"]["resident_bytes"] == data["page_bytes"]
+        assert [e["phase"] for e in data["events"]] == ["start", "residency.1"]
+        calls.append("admit")
+        if failure == "outside_control_range":
+            raise ValueError(failure)
+
+    def construct(*args, **kwargs):
+        calls.append("construct")
+        if not failure:
+            toy_load(module._checkpoint)
+        return nullcontext(SimpleNamespace(model=SimpleNamespace(_cold_expert_offload_ratio=0)))
+
+    monkeypatch.setitem(sys.modules, "scripts.bench_lib.qwen4_admission", SimpleNamespace(require_admission=admit))
+    module.FastQwen4Engine = construct
+    result = startup.run(args, lambda: {})
+    assert result.get("stopped") == failure and result["events"][-1]["phase"] == "closed"
+    if failure in (None, "no_component_observed"):
+        assert calls[:2] == ["admit", "construct"]
+    else:
+        assert calls == (["admit"] if failure == "outside_control_range" else [])
+
+
+def test_tied_head_counts_input_bytes_once(monkeypatch):
+    _, _, timeline = make_timeline(monkeypatch)
+    module, _ = fake_checkpoint(monkeypatch)
+    loader = module._checkpoint
+    loader.mx.load = lambda path: {"embed_tokens.weight": SimpleNamespace(nbytes=9)}
+    with startup.loader_events(timeline.mark):
+        values = {"weight": loader.mx.load("a.safetensors")["embed_tokens.weight"]}
+        loader._finish_head(None, values, {"weight": "embed_tokens.weight"})
+        loader._complete(None, "embed_tokens", values)
+    assert [(r["operation"], r["new_bytes"]) for r in timeline.events if r.get("boundary") == "after"] == [
+        ("head", 0), ("complete", 9),
+    ]
