@@ -134,8 +134,15 @@ class Progress:
         if self.record.options.get("tracks_local") is not True:
             raise RuntimeError("Cannot verify whether this legacy batch already ran locally")
 
-    def before_fallback(self, ordinal: int | None = None):
+    def _check_dispatch(self):
         self.check()
+        if self.saved and self.staged:
+            # One member failed validation during recovery. The others may
+            # already have run as part of the original, indivisible group.
+            raise RuntimeError("Cannot rerun part of a rejected worker group")
+
+    def before_fallback(self, ordinal: int | None = None):
+        self._check_dispatch()
         if self.local:
             return  # Rechecking after waiting for the engine lock.
         if self.saved:
@@ -149,7 +156,7 @@ class Progress:
         self.local = True
 
     def begin(self, members: list[int], *, executor) -> WorkerRecovery:
-        self.check()
+        self._check_dispatch()
         if self.saved and self.saved[0][0] != members:
             raise JournalError("Cannot change a submitted group's membership")
         self.members = members
