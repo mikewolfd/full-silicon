@@ -863,6 +863,8 @@ class FastQwen4RollingEngine:
             completion_tokens=n_out,
             answer_tokens=n_out,
         )
+        if (trace := engine_trace(self.engine)) is not None:
+            trace.finish_case(slot.slot_id)
         run.slots[slot.slot_id] = None
 
     def _observe_ram_prefix_target(
@@ -1831,6 +1833,8 @@ class FastQwen4RollingEngine:
                             telemetry=[] if collect_telemetry else None,
                         )
                         run.slots[slot_id] = slot
+                        if trace is not None:
+                            trace.start_case(slot_id, doc_idx)
 
                         upfront_accepted: list[int] = []
                         if matcher is not None and per_doc_grammar is not None:
@@ -2159,6 +2163,8 @@ class FastQwen4RollingEngine:
                             toks_np[r, :k] = q_list[:k]
                         s_ids = tuple(s.slot_id for s in drain_slots)
                         v_lens = tuple(ks) if any(k != max_k for k in ks) else None
+                        if trace is not None:
+                            trace.draining = True
                         out = model.forward_streams(
                             mx.array(toks_np, dtype=mx.int32),
                             cache,
@@ -2168,6 +2174,8 @@ class FastQwen4RollingEngine:
                             valid_lengths=v_lens,
                             exact=False,
                         )
+                        if trace is not None:
+                            trace.draining = False
                         stats["tail_drains"] += 1
                         stats["tail_drained_tokens"] += sum(ks)
                         for r, (s, k) in enumerate(zip(drain_slots, ks)):

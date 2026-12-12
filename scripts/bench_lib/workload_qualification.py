@@ -379,7 +379,7 @@ def _observed_change(leg, changed, requested):
 
 def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, deterministic=None, parse_flags=None):
     """Combine measured evidence for one slice. Never change a product default."""
-    from .workloads import ID_FIELDS, REQUIRED_BASELINES, coverage_errors, validate_manifest
+    from .workloads import ID_FIELDS, REQUIRED_BASELINES, coverage_errors, observed_cases, validate_manifest
 
     validate_manifest(manifest)
     expected = manifest["expected"]
@@ -478,7 +478,8 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
                         calibrated_passes.add(case)
                     elif name != "calibration" and case in calibrated_passes and score != 1:
                         lost.add(case)
-                observed.extend({**leg, "case": item} for item in ids)
+                identity = {k: leg.get(k) for k in (*ID_FIELDS, "status", "gate_verdict")}
+                observed.extend({**identity, **item} for item in observed_cases(leg, ids))
         failures.extend(f"{name} lost calibrated case {case!r}" for case in sorted(lost))
         failures.extend(coverage_errors(expected, observed))
         for (arm, cycle, repeat), applied in observations.items():

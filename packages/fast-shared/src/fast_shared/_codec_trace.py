@@ -22,6 +22,9 @@ class CodecTrace:
             "wired_limit_bytes": wired_limit_bytes,
             "cold_expert_offload_ratio": getattr(engine.model, "_cold_expert_offload_ratio", None),
             "admissions": [],
+            "step_widths": [],
+            "step_cases": [],
+            "case_windows": [],
             "dispatch": [],
             "indexer_selections": [],
             "errors": [],
@@ -30,6 +33,8 @@ class CodecTrace:
         if not wired_limit_bytes:
             self.error("wired_limit_unavailable")
         self.requested_slots = None
+        self._live = {}
+        self.draining = False
         self.phase = None
         self._counts = Counter()
         self._sources = {}
@@ -118,7 +123,22 @@ class CodecTrace:
             self.fallback("indexer_bf16_retained")
         self.result["admissions"].append(row)
 
-    def wave(self, phase: str, slots: int):
+    def start_case(self, slot, index):
+        """Record half-open forward intervals, including requests completed by grammar alone."""
+        if slot in self._live:
+            self.error("occupied_slot")
+        window = [index, len(self.result["step_widths"]), None]
+        self.result["case_windows"].append(window)
+        self._live[slot] = window
+
+    def finish_case(self, slot):
+        window = self._live.pop(slot, None)
+        if window is None:
+            self.error("unknown_slot")
+        else:
+            window[2] = len(self.result["step_widths"])
+
+    def wave(self, phase: str, slots: int, slot_ids=None):
         """Start one target-model forward, including a second call in the same phase."""
         if self._forward_started:
             self._check_coverage()
@@ -129,6 +149,15 @@ class CodecTrace:
             return
         row = self.result["admissions"][-1]
         row["active_slots"] = max(row["active_slots"], slots)
+        self.result["step_widths"].append(slots)
+        indices = []
+        if self._live:
+            for slot in range(slots) if slot_ids is None else slot_ids:
+                if slot not in self._live:
+                    self.error("inactive_slot")
+                else:
+                    indices.append(self._live[slot][0])
+        self.result["step_cases"].append(["drain" if self.draining else phase, indices])
         counts = row.setdefault("forwards", {})
         counts[phase] = counts.get(phase, 0) + 1
 
@@ -214,10 +243,10 @@ def engine_trace(engine) -> CodecTrace | None:
     return trace if trace is not None and trace.engine is engine else None
 
 
-def trace_forward(model, slots: int):
+def trace_forward(model, slots: int, slot_ids=None):
     trace = current_trace.get()
     if trace is not None and trace.engine.model is model:
-        trace.wave(trace.phase, slots)
+        trace.wave(trace.phase, slots, slot_ids)
 
 
 def trace_selection(indexer, cache, *, packed: bool):

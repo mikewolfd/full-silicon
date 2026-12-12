@@ -38,7 +38,7 @@ import numpy as np
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bench_lib import strict
-from bench_lib.observations import TOOL_CHECK, case_identity, critical_cases, load_checked_qwen4, record_peaks
+from bench_lib.observations import TOOL_CHECK, case_identity, critical_cases, load_checked_qwen4, qwen4_cases, record_peaks
 
 from fast_shared.bench import (
     DeviceMemoryGuard,
@@ -153,7 +153,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 from bench_lib.compare import compare_record_key as _compare_record_key  # noqa: E402
-from bench_lib.workloads import ARMS, ID_FIELDS, PAIR_FIELDS, coverage_errors, validate_manifest  # noqa: E402
+from bench_lib.workloads import ARMS, ID_FIELDS, PAIR_FIELDS, coverage_errors, observed_cases, validate_manifest  # noqa: E402
 
 _INITIAL_LOCK_PATH = str(resolve_default_gpu_lock_path(env={}))
 _LOCK_PATH = _INITIAL_LOCK_PATH
@@ -4034,6 +4034,8 @@ def _run_llm_worker(
                     diag4["case_outputs"] = [*lq_txt, *bf_txt]
                     diag4["output_hash"] = strict.fingerprint(diag4["case_outputs"])
                     diag4["num_mask_fallbacks"] = tot_fb_4
+                    if pkg_name == "fast-qwen4" and len(executions) == 2:
+                        diag4.update(qwen4_cases(lq_items, bfcl_items, [t.get("request_digest") for t in executions]))
                     critical = critical_cases(lq_items, lq_txt, bfcl_items, bf_txt)
                     diag4.update(tool_check=TOOL_CHECK, critical_case_ids=critical,
                                  critical_substitutions={k: len(v) for k, v in critical.items()},
@@ -6404,6 +6406,11 @@ def _run_worker_main(args: argparse.Namespace) -> int:
             if args.policy_hash:
                 rec["policy_hash"] = args.policy_hash
                 rec["pack_hashes"] = pack_hashes
+                if pkg_name == "fast-qwen4" and rec.get("suite_id") == "cat4":
+                    calibrations = {strict.calibration_hash(getattr(extra, key + "_dir")) for key in pack_hashes}
+                    if len(calibrations) > 1:
+                        raise ValueError("inconsistent pack calibration")
+                    rec["diagnostics"]["calibration_sha256"] = next(iter(calibrations), strict.calibration_hash())
     out_file = getattr(args, "worker_out_file", None)
     write_worker_json({"records": recs}, worker_out_file=out_file, marker=_WORKER_MARKER)
     if recs and all(r.get("status") == "skipped" for r in recs):
@@ -6638,7 +6645,7 @@ def _observations(records: Sequence[Mapping[str, Any]], arm: str, errors: list[s
                 if valid and child.get("n_valid", len(ids)) != sum(flag is True for flag in valid):
                     errors.append(f"inconsistent validity count in {_record_label(child)}: {ids}")
             identity = {k: child.get(k) for k in (*ID_FIELDS, "status", "gate_verdict", "gate_reasons", "error")}
-            observed.extend({**identity, "case": item_id} for item_id in ids)
+            observed.extend({**identity, **item} for item in observed_cases(child, ids))
     return observed
 
 

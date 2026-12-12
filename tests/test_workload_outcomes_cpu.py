@@ -550,3 +550,33 @@ def test_workload_single_arm_flags_dispatched_once(harness):
 def test_unknown_workload_flags_still_fail_closed():
     with pytest.raises(ValueError, match="unknown workload arguments"):
         bo._parse_extra_flags(["--unknown-codec"], strict=True)
+
+
+def test_observed_digests_follow_cases_through_child_expansion():
+    plan = _plan()
+    expected = plan["expected"]
+    for row in expected:
+        row["case_sha256"] = row["case"] * 64
+    validate_manifest(plan)
+    observed = []
+    errors = []
+    for arm in ARMS:
+        child = _row(arm, ids=("b", "a"))
+        child.update({k: v for k, v in expected[0].items() if k not in ("case", "case_sha256")})
+        child["arm"] = arm
+        child["diagnostics"]["case_sha256"] = ["b" * 64, "a" * 64]
+        observed.extend(bo._observations([{"child_records": [child]}], arm, errors))
+    assert not errors and not coverage_errors(expected, observed[::-1])
+    for row in observed:
+        digest = row.pop("case_sha256")
+        assert "case_sha256" in str(coverage_errors(expected, observed))
+        row["case_sha256"] = "b" * 64 if digest.startswith("a") else "a" * 64
+        assert "case_sha256" in str(coverage_errors(expected, observed))
+        row["case_sha256"] = digest
+    for bad in (None, "bad", True):
+        expected[0]["case_sha256"] = bad
+        with pytest.raises(ValueError, match="case_sha256"):
+            validate_manifest(plan)
+    del expected[0]["case_sha256"]
+    with pytest.raises(ValueError, match="case_sha256"):
+        validate_manifest(plan)
