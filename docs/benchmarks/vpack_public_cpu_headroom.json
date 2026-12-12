@@ -883,6 +883,119 @@
         ]
       }
     },
+    "M4 Pro FAISS": {
+      "job": "job-b6361e7305dd",
+      "bundle": "eea55f0af7bdcbcb2435bd944ff5ec6a746dd121dc355ea95c9773bccbef5efd",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 1997.831,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "fair",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        [
+          "ENV",
+          {
+            "faiss": "1.16.1",
+            "macos": "26.6",
+            "python": "3.13.14",
+            "numpy": "2.5.5",
+            "cpu_backend": "neon",
+            "benchmark_sha256": "a95004011864784849f70651bf0238a468aac7b8872a24e73cd8a7b1f5a143de",
+            "kernels_sha256": "2594ef38352c7a58264024eaac42082d7fe37681fedb1b54c9528b7c49e81a9d",
+            "inputs": {
+              "corpus.npy": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+              "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f",
+              "gt_ids.npy": "33c08475eef17a89a4a742444c3256235e877c8dd4a9ae16965d1fc913520a77"
+            }
+          }
+        ],
+        [
+          "MATCH",
+          {
+            "low": 55,
+            "high": 56,
+            "low_hits": 9946,
+            "high_hits": 9953,
+            "at64": 9968,
+            "target_hits": 9951,
+            "low_batches": 2,
+            "high_batches": 5,
+            "schedule": [
+              55,
+              56,
+              56,
+              55,
+              56,
+              56,
+              56
+            ]
+          }
+        ],
+        [
+          "REP",
+          {
+            "rep": 1,
+            "queries_per_engine": 14000,
+            "vpack_ns": 1336969415,
+            "faiss_ns": 1434193626,
+            "vpack_qps": 10471.443731568086,
+            "faiss_qps": 9761.582917535572,
+            "vpack_over_faiss": 1.0727198467737573
+          }
+        ],
+        [
+          "REP",
+          {
+            "rep": 2,
+            "queries_per_engine": 14000,
+            "vpack_ns": 1408738708,
+            "faiss_ns": 1502885500,
+            "vpack_qps": 9937.967857698704,
+            "faiss_qps": 9315.413582738007,
+            "vpack_over_faiss": 1.0668305566286747
+          }
+        ],
+        [
+          "REP",
+          {
+            "rep": 3,
+            "queries_per_engine": 14000,
+            "vpack_ns": 1502296876,
+            "faiss_ns": 1684724875,
+            "vpack_qps": 9319.063511119222,
+            "faiss_qps": 8309.962182994419,
+            "vpack_over_faiss": 1.1214327220633853
+          }
+        ],
+        [
+          "REP",
+          {
+            "rep": 4,
+            "queries_per_engine": 14000,
+            "vpack_ns": 1394872333,
+            "faiss_ns": 1479422250,
+            "vpack_qps": 10036.760833795963,
+            "faiss_qps": 9463.153606078318,
+            "vpack_over_faiss": 1.060614806817593
+          }
+        ],
+        [
+          "REP",
+          {
+            "rep": 5,
+            "queries_per_engine": 14000,
+            "vpack_ns": 1442315624,
+            "faiss_ns": 1532293667,
+            "vpack_qps": 9706.613287023507,
+            "faiss_qps": 9136.62981288038,
+            "vpack_over_faiss": 1.0623844334088695
+          }
+        ]
+      ]
+    },
     "M5 FAISS": {
       "job": "job-b75099f1b481",
       "bundle": "eea55f0af7bdcbcb2435bd944ff5ec6a746dd121dc355ea95c9773bccbef5efd",
