@@ -375,6 +375,7 @@ test-cpu: hw-check
 		tests/test_arrivals_cpu.py \
 		tests/test_bench_observations_cpu.py \
 		tests/test_qwen4_actions_cpu.py tests/test_qwen4_startup_cpu.py \
+		tests/test_qwen4_layout_cpu.py tests/test_qwen4_admission_cpu.py tests/test_qwen4_watch_cpu.py \
 		tests/test_step6_ocr_escalation_packagers_setup_cpu.py \
 		tests/test_step7_coreml_ane_rank_mtp_wiring_cpu.py \
 		tests/test_fs_xzgh_b32_prefix_cal_ocr_cpu.py \

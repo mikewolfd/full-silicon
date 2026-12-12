@@ -198,3 +198,99 @@ def test_diagnostic_changes_only_instruction_and_keeps_disjoint_cases(monkeypatc
     assert [row["is_irrelevance"] for row in cases] == [True, False, True, True]
     assert all(row["functions"] == base["functions"] for row in cases)
     assert cases[1]["ground_truth"][0]["evolve_creatures"]["generations"] == [17]
+
+
+def test_rolling_steps_validate_refill_partial_completion_and_silent_clamp():
+    from copy import deepcopy
+
+    trace = dict(slot_ceiling=6, step_widths=[2, 2, 1, 2, 1, 1],
+                 step_cases=[["prefill", [0, 1]], ["decode", [0, 1]], ["prefill", [2]],
+                             ["decode", [1, 2]], ["drain", [1]], ["decode", [1]]],
+                 case_windows=[[0, 0, 2], [1, 0, 6], [2, 2, 5]],
+                 admissions=[dict(forwards=dict(prefill=2, decode=4))])
+
+    def check(t):
+        return observations._step_issue(t, 2, 3, 24 * 2**30)
+
+    assert check(trace) is None
+    for mutate in (
+        lambda t: t["step_widths"].pop(),
+        lambda t: t["step_widths"].__setitem__(4, True),
+        lambda t: t["step_cases"][3][1].__setitem__(0, 0),
+        lambda t: t["step_cases"][3][1].__setitem__(0, 2),
+        lambda t: t["case_windows"][2].__setitem__(2, None),
+        lambda t: t["admissions"][0]["forwards"].update(decode=2),
+        lambda t: t.update(slot_ceiling=1),
+    ):
+        bad = deepcopy(trace)
+        mutate(bad)
+        assert check(bad)
+    trace["step_cases"][4][0] = "decode"
+    assert check(trace) == "silent decode clamp"
+
+
+@pytest.mark.parametrize("n", [400, 800])
+def test_required_recipient_checked_on_each_output_before_averaging(n):
+    rows = [dict(id=str(i), document=f"document {i}", extraction={"recipient": "A"},
+                 schema={"required": ["recipient"]}) for i in range(n)]
+    requests = ["a" * 64, "b" * 64]
+    frozen = observations.qwen4_cases(rows, [], requests)
+    frozen["calibration_sha256"] = "f" * 64
+    ids = [item["id"] for item in rows]
+    outputs = ['{"recipient":"A"}'] * n
+
+    def issue():
+        return observations._case_issue(frozen, dict(frozen, item_ids=ids), ids, ["liquidai_extraction"] * n, outputs)
+
+    assert issue() is None
+    outputs[0] = '{"amount":4500}'
+    assert issue() == "missing required field for 0: recipient"
+    outputs[0] = '{"recipient":"A","recipient":"B"}'
+    assert issue() == "invalid required output for 0"
+    for field in ("extraction", "document"):
+        changed = [dict(rows[0], **{field: "changed"}), *rows[1:]]
+        assert observations.qwen4_cases(changed, [], requests)["case_sha256"] != frozen["case_sha256"]
+    assert observations.qwen4_cases(rows, [], requests[::-1])["case_sha256"] != frozen["case_sha256"]
+
+
+def test_calibration_identity_requires_explicit_or_verified_weight_only_source(tmp_path):
+    import json
+    from scripts.bench_lib import strict
+
+    archived = json.loads((strict.REPO_ROOT / "docs/benchmarks/codec-screen/packs.json").read_text())
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps(archived))
+    assert strict.calibration_hash(tmp_path / "l5") == strict.calibration_hash()
+    archived["sha256"].popitem()
+    receipt.write_text(json.dumps(archived))
+    with pytest.raises(ValueError, match="lacks calibration"):
+        strict.calibration_hash(tmp_path / "l5")
+    receipt.write_text(json.dumps(dict(archived, calibration_sha256="invalid")))
+    with pytest.raises(ValueError, match="invalid calibration"):
+        strict.calibration_hash(tmp_path / "l5")
+    receipt.write_text(json.dumps(dict(archived, calibration_sha256="f" * 64)))
+    assert strict.calibration_hash(tmp_path / "l5") == "f" * 64
+
+
+def test_bfcl_variants_keep_case_identity_but_share_question_source():
+    question = [[{"role": "user", "content": "Show the balance."}]]
+    first = {"id": "check", "question": question, "functions": [{"name": "balance"}]}
+    second = {"id": "abstain", "question": [[{"content": "Show the balance.", "role": "user"}]],
+              "functions": [{"name": "pay"}]}
+    third = {"id": "other", "question": [[{"role": "user", "content": "Pay the balance."}]]}
+    rows = [first, second, third]
+    record = observations.case_identity("a", "cat4", "mlx", "on", bfcl_v3=rows)
+    assert record["item_ids"] == ["check", "abstain", "other"]
+    a, b, c = record["source_ids"]
+    assert a == b and a != c
+    assert "balance" not in a
+    reversed_rows = observations.case_identity("b", "cat4", "mlx", "on", bfcl_v3=rows[::-1])
+    assert reversed_rows["source_ids"] == [c, b, a]
+
+
+def test_bfcl_explicit_source_precedes_question_fallback():
+    item = {"id": "case", "question": [[{"role": "user", "content": "Which tool?"}]]}
+    rows = [dict(item, source_id="case"), dict(item, template_id="topic"), dict(item, document_id=""),
+            {"id": "missing", "question": []}]
+    record = observations.case_identity("a", "cat4", "mlx", "on", bfcl_v3=rows)
+    assert record["source_ids"] == ["bfcl_v3/case", "bfcl_v3/topic", "", ""]

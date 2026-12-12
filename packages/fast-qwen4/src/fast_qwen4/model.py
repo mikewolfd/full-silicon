@@ -3965,7 +3965,7 @@ class Qwen4LanguageModel(nn.Module):
                 )
             return out
 
-        trace_forward(self, b)
+        trace_forward(self, b, slot_ids)
         is_ragged = any(val != t for val in eff_lengths)
         eff_v_lens = tuple(eff_lengths) if is_ragged else None
         embeddings = self.embed_tokens(inputs)

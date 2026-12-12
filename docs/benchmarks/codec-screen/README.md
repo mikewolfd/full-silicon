@@ -118,11 +118,25 @@ I withheld the longer hardware comparison. The older tuned report recorded a 600
 
 ## Decision rules
 
-Freeze a policy before inspecting results. Apply the user's Qwen4 ceilings separately to extraction and tool use. Each capability may lose at most **one percentage point**. A single critical substitution disqualifies the affected arm. The screening scorer conservatively flags a supplied wrong or invented non-null field value, a wrong tool or arguments, and a call when abstention was required. It compares arrays by position. Missing, malformed and truncated answers lose task credit. Inspect flagged case IDs and specify any narrower domain rules before final evaluation.
+Freeze a policy before inspecting results. Apply the user's Qwen4 ceilings separately to extraction and tool use. Each capability may lose at most **one percentage point**. A single critical substitution disqualifies the affected arm. The screening scorer flags a supplied wrong or invented value, a null replacing a known value, wrong tools or arguments, and a call when abstention was required. It compares arrays by position. The public task score still counts omissions. Qualification checks each required field before averaging, and blocks comparisons with missing, malformed or truncated output evidence. Inspect flagged case IDs and specify any narrower domain rules before final evaluation.
 
 For memory, allow at most 10% loss in correct work per second against the matched baseline. Check every repeat. The limits can tighten for a workload. A ranking never approves deployment. The evaluator groups related source IDs, keeps the worst repeat per source and evaluates a one-sided bound with the error probability divided among the capabilities. Small public samples are screens. Gains in one capability cannot pay for losses in another.
 
 Each configuration receives a fit decision for every decimal bucket. The worker's actual byte capacity, guard, wired limit, paging counters and tighter job cap are independent checks. A changed batch, pack, operating system or cache needs fresh evidence. Supply the shadow lookup with a digest of a freshly verified manifest, including the current packs and reference answers. It can refuse admission under pressure without rewriting historical fit.
+
+### Independent sources for extraction and tool use
+
+Keep every test case and its score. When BFCL supplies no source, document or template ID, group repeated questions by the hash of the question, even when the menu of available functions changes. Missing questions without an explicit source cannot support qualification. Both the input freezer and the running benchmark use this rule. Regenerate older BFCL manifests before a new run. Leave historical results attached to their original manifests.
+
+For one frozen pair and two capabilities, the default error probability of 0.05 gives 0.025 per capability. With equally weighted independent sources, even zero measured loss requires **368 sources per capability** to put the one-sided upper bound within one percentage point. One full unit of noncritical score loss requires 655. A critical substitution still disqualifies the affected arm. Related or unevenly sized groups can require more cases. Repeats and batch widths never add independent sources.
+
+The largest Tier 1 screen has 150 items per capability. Even in the best case the upper bound is 2.43 percentage points, and this screen is public. Check for prior use, overlapping documents, repeated questions and shared templates before freezing a separate held-out evaluation. Unique hashes alone do not establish independence.
+
+### Evidence required for replay
+
+The worker hashes each case, including its reference, position and actual tokenized request. Replay matches the ordered hashes, scenario and calibration to the frozen manifest. The native control and the paired weight-only converter explicitly record that no calibration data was used. For older packs only the source and complete layer checksums in [the archived conversion](packs.json) establish that recipe.
+
+The opt-in Qwen4 trace records request indices at each model forward and the steps when each request entered and left. A request can finish while others continue. A normal decode step must include every live request. Chunked prompt processing and forced-token drains can process subsets. Replay checks those widths against host limits, admission and layer dispatch counts. A model tested with two active requests cannot qualify at eight. Only the new execution checks produce a version 2 execution record for shadow lookup. Older reports remain available for diagnosis.
 
 ## Reproduction
 

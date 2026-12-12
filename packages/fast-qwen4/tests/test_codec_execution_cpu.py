@@ -76,6 +76,11 @@ def test_rolling_governor_precision_and_reuse(engine, monkeypatch):
         row["active_slots"],
     ) == (6, 3, 2, 2)
     assert row["kv_mode"] == row["indexer_mode"] == "bf16"
+    assert set(report["step_widths"]) == {1, 2}
+    assert sorted(i for i, _, _ in report["case_windows"]) == [0, 1, 2]
+    assert all(start < end for _, start, end in report["case_windows"])
+    for width, (_, docs) in zip(report["step_widths"], report["step_cases"], strict=True):
+        assert len(set(docs)) == width
     assert row["gdn_layers"] == {"0": "fp32"}
     assert {d["phase"] for d in report["dispatch"]} == {"prefill", "decode"}
     assert report["errors"] == ["wired_limit_unavailable"]
@@ -270,3 +275,23 @@ def test_rendered_request_matches_frozen_chat_inputs(engine):
     assert report["request_digest"] == request_digest(
         [list(tokens)], [None], max_tokens=3, temperature=0, thinking=False, whitespace_flexible=True,
     )
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 6, 8])
+def test_observed_steps_match_live_documents(engine, monkeypatch, width):
+    from fast_qwen4 import engine as implementation, rolling
+    from scripts.bench_lib.observations import _step_issue
+
+    # Exercise the actual rolling loop on CPU, including a final partial group.
+    for module in (implementation, rolling):
+        monkeypatch.setattr(module, "host_phys_memory_gib", lambda: 48)
+    monkeypatch.setattr(engine._memory_governor, "adapt", lambda *a, **kw: SimpleNamespace(b_slots=width))
+    with engine.capture_execution() as trace:
+        result = engine.generate_batch(
+            [str(i) for i in range(width + 1)], max_tokens=3, speculative=False,
+            batch_size=width, use_chat_template=False,
+        )
+    assert len(result.items) == width + 1
+    assert _step_issue(trace, width, width + 1, 48 * 2**30) is None
+    assert min(trace["step_widths"]) == 1
+    assert "cpu_dispatch" in trace["fallbacks"]

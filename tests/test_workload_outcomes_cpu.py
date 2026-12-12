@@ -550,3 +550,69 @@ def test_workload_single_arm_flags_dispatched_once(harness):
 def test_unknown_workload_flags_still_fail_closed():
     with pytest.raises(ValueError, match="unknown workload arguments"):
         bo._parse_extra_flags(["--unknown-codec"], strict=True)
+
+
+def test_observed_digests_follow_cases_through_child_expansion():
+    plan = _plan()
+    expected = plan["expected"]
+    for row in expected:
+        row["case_sha256"] = row["case"] * 64
+    validate_manifest(plan)
+    observed = []
+    errors = []
+    for arm in ARMS:
+        child = _row(arm, ids=("b", "a"))
+        child.update({k: v for k, v in expected[0].items() if k not in ("case", "case_sha256")})
+        child["arm"] = arm
+        child["diagnostics"]["case_sha256"] = ["b" * 64, "a" * 64]
+        observed.extend(bo._observations([{"child_records": [child]}], arm, errors))
+    assert not errors and not coverage_errors(expected, observed[::-1])
+    for row in observed:
+        digest = row.pop("case_sha256")
+        assert "case_sha256" in str(coverage_errors(expected, observed))
+        row["case_sha256"] = "b" * 64 if digest.startswith("a") else "a" * 64
+        assert "case_sha256" in str(coverage_errors(expected, observed))
+        row["case_sha256"] = digest
+    for bad in (None, "bad", True):
+        expected[0]["case_sha256"] = bad
+        with pytest.raises(ValueError, match="case_sha256"):
+            validate_manifest(plan)
+    del expected[0]["case_sha256"]
+    with pytest.raises(ValueError, match="case_sha256"):
+        validate_manifest(plan)
+
+
+def test_same_case_hash_cannot_drift_with_its_observation():
+    import hashlib
+
+    plan = _plan(repeats=2, ids=("a",))
+    expected = plan["expected"]
+    case = {k: expected[0][k] for k in ("scenario", "subtask", "case")}
+    raw = json.dumps(case, indent=2, sort_keys=True) + "\n"
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    for row in expected:
+        row["case_sha256"] = digest
+    validate_manifest(plan)
+    expected[-1]["case_sha256"] = "d" * 64
+    with pytest.raises(ValueError, match="conflicting case_sha256"):
+        validate_manifest(plan)
+    expected[-1]["case_sha256"] = digest
+    plan["cases"] = [case]
+    validate_manifest(plan)
+    with pytest.raises(ValueError, match="complete case_sha256"):
+        validate_manifest(dict(_plan(), cases=[case]))
+    case["request"] = {"temperature": 1}
+    with pytest.raises(ValueError, match="differs from frozen"):
+        validate_manifest(plan)
+
+
+def test_duplicate_digest_sources_must_agree():
+    from bench_lib.workloads import observed_cases
+
+    item = {"case": "a", "case_sha256": "a" * 64}
+    row = {**item, "diagnostics": {"case_sha256": [item["case_sha256"]]}}
+    assert list(observed_cases(row, ["a"])) == [item]
+    row["case_sha256"] = "b" * 64
+    assert list(observed_cases(row, ["a"])) == [{"case": "a"}]
+    row.pop("diagnostics")
+    assert list(observed_cases(row, ["a"])) == [row]

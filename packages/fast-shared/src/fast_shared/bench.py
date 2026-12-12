@@ -2258,9 +2258,18 @@ def _defer_worker_cancellation() -> Iterator[list[int]]:
             raise SystemExit(128 + pending[0])
 
 
+class WorkerInterrupted(Exception):
+    """Raise in a live check to retain buffered diagnostics after verified teardown."""
+
+    output: str | None = None
+    stderr: str | None = None
+    returncode: int | None = None
+
+
 def run_supervised_process(
     cmd: Sequence[str], *, timeout: float, cwd: str | Path | None = None,
     env: Mapping[str, str] | None = None, input_text: str | None = None,
+    poll_worker: Callable[[int], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Own a fresh process group through lock release, even across nested setsid()."""
     try:
@@ -2281,13 +2290,18 @@ def run_supervised_process(
             cmd, cwd=cwd, env=child_env, text=True, start_new_session=True,
             stdin=subprocess.PIPE if input_text is not None else None,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            # Teardown can interrupt a multibyte diagnostic on either pipe.
+            **({"errors": "replace"} if poll_worker is not None else {}),
         )
         groups: set[int] = set()
         deadline = time.monotonic() + timeout
-        timed_out = None
+        failure = None
         stdout = stderr = ""
         try:
             while not cancelled:
+                # A failed live check follows the same teardown path as cancellation.
+                if poll_worker is not None:
+                    poll_worker(proc.pid)
                 try:
                     remaining = max(0, deadline - time.monotonic())
                     kwargs = {"input": input_text} if input_text is not None else {}
@@ -2297,11 +2311,14 @@ def run_supervised_process(
                     input_text = None  # communicate resumes the original input after timeout
                     if time.monotonic() >= deadline or proc.poll() is not None:
                         exc.timeout = timeout
-                        timed_out = exc
+                        failure = exc
                         raise
                     if _force_kill_and_reap_pgid:
                         _, current = list_descendant_tree(proc.pid, proc.pid)
                         groups.update(g for g in current if g != proc.pid)
+        except WorkerInterrupted as exc:
+            failure = exc
+            raise
         finally:
             try:
                 if proc.returncode is not None:
@@ -2339,17 +2356,17 @@ def run_supervised_process(
                     except ProcessLookupError:
                         pass
                     proc.wait(timeout=3)
-                if timed_out is not None:
-                    # A deadline can interrupt communicate before it reads the
+                if failure is not None:
+                    # A live stop or deadline can interrupt the read of the
                     # final diagnostics. A retry returns the full buffers, so
                     # replace the partial capture instead of appending to it.
                     try:
-                        timed_out.output, timed_out.stderr = proc.communicate(timeout=0.25)
+                        failure.output, failure.stderr = proc.communicate(timeout=0.25)
                     except (subprocess.TimeoutExpired, OSError, ValueError):
-                        pass  # Preserve the original capture and timeout.
+                        pass  # Preserve the original failure.
             finally:
-                if timed_out is not None:
-                    timed_out.returncode = proc.returncode
+                if failure is not None:
+                    failure.returncode = proc.returncode
                 for stream in (getattr(proc, name, None) for name in ("stdin", "stdout", "stderr")):
                     if stream is not None:
                         stream.close()
@@ -2368,6 +2385,7 @@ def run_isolated_json_worker(
     env: Mapping[str, str] | None = None,
     skip_exit_codes: Sequence[int] = (EXIT_SKIP,),
     stderr_tail_lines: int = 20,
+    poll_worker: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Run an isolated worker subprocess and extract its structured JSON result.
 
@@ -2399,7 +2417,8 @@ def run_isolated_json_worker(
 
     try:
         try:
-            proc = run_supervised_process(worker_cmd, cwd=cwd, env=eff_env, timeout=float(timeout_sec))
+            options = {"poll_worker": poll_worker} if poll_worker is not None else {}
+            proc = run_supervised_process(worker_cmd, cwd=cwd, env=eff_env, timeout=float(timeout_sec), **options)
             out_s, err_s = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
             full_out = _coerce_subprocess_text(exc.stdout)
