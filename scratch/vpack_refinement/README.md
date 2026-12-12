@@ -1,13 +1,19 @@
 # Dense document refinement at matched recall
 
-The v3 writer supports opt-in `rerank_precision="packed10"` with dense `pq4d_c16`. At 100,000 MS MARCO passages and 1,024 dimensions, the complete index and external refinement occupy 142,605,696 bytes. FP16 occupies 219,205,504 bytes. The four-thread M5 runs recovered exactly 9,951 of 10,000 reference neighbors for both configurations. The M5 CPU favored FP16, while Metal stayed within 3% for a single query and a batch of 16.
+The v3 writer supports opt-in `rerank_precision="packed10"` with dense `pq4d_c16`. At 100,000 MS MARCO passages and 1,024 dimensions, the complete index and external refinement occupy 142,605,696 bytes. FP16 occupies 219,205,504 bytes. Four-thread CPU and Metal runs recovered exactly 9,951 of 10,000 reference neighbors for both configurations on both Macs. At that recall the original single-threaded packed decoder added CPU time. Metal single-query latency improved on the M4 Pro and changed by 0.013 ms on the M5. Both runs saw zero swap growth. The worker recorded fair thermal state on the M4 Pro and nominal on the M5.
 
-| M5 MS MARCO 100K | FP16 | Packed10 |
-| --- | ---: | ---: |
-| CPU, single query | 0.383 ms | 0.434 ms |
-| CPU, batch of 16 | 2.798 ms | 3.382 ms |
-| Metal, single query | 0.529 ms | 0.542 ms |
-| Metal, batch of 16 | 1.863 ms | 1.826 ms |
+Wall times below are milliseconds. Each pair gives FP16 / packed10. Recall is the measured hit count for each arm on that machine. The BGE and EmbeddingGemma 2 rows show the lower target that both arms reached.
+
+| Data and Mac | Hits / possible | CPU, one | CPU, 16 | Metal, one | Metal, 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MS MARCO 100K, M4 Pro | 9,951 / 10,000 | 0.236 / 0.274 | 1.619 / 2.034 | 1.228 / 1.075 | 2.220 / 2.237 |
+| MS MARCO 100K, M5 | 9,951 / 10,000 | 0.383 / 0.434 | 2.798 / 3.382 | 0.529 / 0.542 | 1.863 / 1.826 |
+| FiQA FastPplx, M4 Pro | 5,095 / 5,120 | 0.182 / 0.214 | 1.028 / 1.328 | 0.831 / 0.863 | 1.414 / 1.355 |
+| FiQA FastPplx, M5 | 5,095 / 5,120 | 0.269 / 0.300 | 1.604 / 2.013 | 0.743 / 0.594 | 1.725 / 1.842 |
+| FiQA BGE, M4 Pro | 5,069 / 5,120 | 0.146 / 0.203 | 0.463 / 0.939 | 0.549 / 0.558 | 0.917 / 1.004 |
+| FiQA BGE, M5 | 5,069 / 5,120 | 0.199 / 0.272 | 0.642 / 1.225 | 0.519 / 0.535 | 0.978 / 1.016 |
+| FiQA EmbeddingGemma 2, M4 Pro | 5,069 / 5,120 | 0.155 / 0.187 | 0.679 / 0.981 | 0.698 / 0.713 | 2.051 / 2.081 |
+| FiQA EmbeddingGemma 2, M5 | 5,069 / 5,120 | 0.232 / 0.263 | 1.045 / 1.390 | 0.767 / 0.692 | 1.562 / 1.744 |
 
 Results depend on the embedding model. Packed10 at depth 512 reached 5,077 of 5,120 neighbors with BGE-small on FiQA and 5,090 with EmbeddingGemma 2. Both fell short of 99.51%. FastPplx reached 5,095 at depth 52 with packed10. FiQA uses 512 real development queries distinct from the passages. BGE has 20,000 passages at 384 dimensions. EmbeddingGemma 2 and FastPplx each have 50,000 at 512 and 1,024 dimensions respectively. FastPplx includes 35 all-zero documents.
 
@@ -15,7 +21,7 @@ Results depend on the embedding model. Packed10 at depth 512 reached 5,077 of 5,
 
 `public_benchmark.py` builds two complete v3 indexes from the same normalized passages, writes them, verifies their digests, reopens them and checks that their first-stage codes agree. It measures ordinary `search_dense` calls including CPU preparation, scan, candidate selection, refinement, synchronization and delivery of the result. The timed sample contains eight seeded batches of 16 queries. Four interleaved passes per arm supply the median of pass means. The JSON also retains individual pass times and latency percentiles. A batch latency covers all 16 queries.
 
-To compare exactly equal measured recall, the harness selects two fixed rerank depths and applies them to consecutive batches by position. It replays the full query set to verify the hit counts. It also calibrates on one seeded half of the queries and applies those settings to the other half. On the independent MS MARCO half, FP16 recovered 4,972 of 5,000 neighbors and packed10 recovered 4,973. The full-set match estimates latency at equal observed quality. The half split measures how the selected settings transfer to unseen queries.
+To compare exactly equal measured recall, the harness selects two fixed rerank depths and applies them to consecutive batches by position. It replays the full query set to verify the hit counts. It also calibrates on one seeded half of the queries and applies those settings to the other half. On the independent MS MARCO half, FP16 recovered 4,972 of 5,000 neighbors and packed10 recovered 4,974 on the M4 Pro and 4,973 on the M5. The full-set match estimates latency at equal observed quality. The half split measures how the selected settings transfer to unseen queries.
 
 MS MARCO uses the 100K Cohere BEIR fixture with 1,000 development queries and its published exact cosine neighbors, accumulated in FP64. FiQA uses exhaustive normalized FP32 cosine with document-row tie breaking. All timed jobs requested four threads and headroom. The scan can use all four CPU threads. The original packed10 measurements used one CPU refinement thread. The current CPU decoder also distributes large shortlists across the configured thread budget. Metal scores the shortlist directly. Files named `public` hold normal entry-point results. Files named `int8` hold row-symmetric INT8 comparisons with the same PQ4D shortlist. The earlier M5 `int10` and `fused` receipts diagnose decode overhead before integration.
 
