@@ -6118,12 +6118,18 @@ static FS_NOINLINE uint32_t gw1b_1bq_hamming_1x1_kernel(
     return h;
 }
 
-static inline void build_gw1b_cos_lut(int D, FsVec<float>& cos_lut) {
-    cos_lut.resize(static_cast<size_t>(D) + 1);
+static inline const float* gw1b_cos_lut(int D) {
+    // All worker chunks finish before their caller can replace its dimension.
+    // Each caller thread retains one table regardless of the number of indexes.
+    static thread_local FsVec<float> cos_lut;
+    const size_t size = static_cast<size_t>(D) + 1;
+    if (cos_lut.size() == size) return cos_lut.data();
+    cos_lut.resize(size);
     const double step = FS_PI / static_cast<double>(D);
     for (int h = 0; h <= D; ++h) {
         cos_lut[static_cast<size_t>(h)] = static_cast<float>(std::cos(static_cast<double>(h) * step));
     }
+    return cos_lut.data();
 }
 
 static void gw1b_1bq_score_dense_impl(
@@ -6142,13 +6148,10 @@ static void gw1b_1bq_score_dense_impl(
         return;
     }
     const int n_bytes = D / 8;
-    FsVec<float> cos_lut;
-    build_gw1b_cos_lut(D, cos_lut);
-    const float* cl = cos_lut.data();
+    const float* cl = gw1b_cos_lut(D);
 
-    const int workers = detect_worker_threads(max_threads);
     const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(N) * static_cast<uint64_t>(n_bytes);
-    const int n_tasks = (workers <= 1 || work < (1ULL << 19)) ? 1 : fs_min(workers, fs_max(1, N / 512));
+    const int n_tasks = work < (1ULL << 19) ? 1 : fs_min(detect_worker_threads(max_threads), fs_max(1, N / 512));
 
     parallel_for_chunks(n_tasks, [&](int tid) {
         const int d0 = static_cast<int>((static_cast<int64_t>(tid) * N) / n_tasks);
@@ -6270,13 +6273,10 @@ static void gw1b_1bq_topk_impl(
     }
 
     const int eff_k = fs_min(top_k, scan_n), n_bytes = D / 8;
-    FsVec<float> cos_lut;
-    build_gw1b_cos_lut(D, cos_lut);
-    const float* cl = cos_lut.data();
+    const float* cl = gw1b_cos_lut(D);
 
-    const int workers = detect_worker_threads(max_threads);
     const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(scan_n) * static_cast<uint64_t>(n_bytes);
-    const int n_tasks = (workers <= 1 || work < (1ULL << 19)) ? 1 : fs_min(workers, fs_max(1, scan_n / 512));
+    const int n_tasks = work < (1ULL << 19) ? 1 : fs_min(detect_worker_threads(max_threads), fs_max(1, scan_n / 512));
     FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
     FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
 
@@ -6565,9 +6565,7 @@ static void gw1b_1bq_maxsim_scores_impl(
     }
 
     const int n_bytes = D / 8;
-    FsVec<float> cos_lut;
-    build_gw1b_cos_lut(D, cos_lut);
-    const float* cl = cos_lut.data();
+    const float* cl = gw1b_cos_lut(D);
 
     const int n_items = has_filter ? static_cast<int>(active_docs.size()) : N_docs;
     int64_t active_toks = has_filter ? 0 : static_cast<int64_t>(N_toks);
@@ -6646,9 +6644,7 @@ static void gw1b_1bq_maxsim_scores_batch_impl(
     }
 
     const int n_bytes = D / 8;
-    FsVec<float> cos_lut;
-    build_gw1b_cos_lut(D, cos_lut);
-    const float* cl = cos_lut.data();
+    const float* cl = gw1b_cos_lut(D);
 
     const int n_items = has_filter ? static_cast<int>(active_docs.size()) : N_docs;
     int64_t active_toks = has_filter ? 0 : static_cast<int64_t>(N_toks);
@@ -6828,9 +6824,7 @@ static void gw1b_1bq_maxsim_topk_impl(
     }
 
     const int n_bytes = D / 8;
-    FsVec<float> cos_lut;
-    build_gw1b_cos_lut(D, cos_lut);
-    const float* cl = cos_lut.data();
+    const float* cl = gw1b_cos_lut(D);
 
     int64_t active_toks = has_filter ? 0 : static_cast<int64_t>(N_toks);
     if (has_filter) {
