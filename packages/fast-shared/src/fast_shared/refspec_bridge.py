@@ -2936,7 +2936,7 @@ def write_vpack(
     doc_offsets: np.ndarray | Sequence[int] | None = None,
     fwht_seed: int = 2026,
     include_rerank_fp16: bool = True,
-    rerank_precision: Literal["fp16", "packed10"] | None = None,
+    rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     rerank_sidecar: bool = False,
     pq_iters: int = 12,
     e8_fused_encode: bool = False,

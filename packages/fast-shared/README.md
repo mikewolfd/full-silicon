@@ -52,6 +52,11 @@ recognizes either inline storage or a content-addressed sibling selected with
 sibling when copying an external index and pass the writer's digest as
 `trusted_sidecar_digest` to bind the file to its contents.
 
+For a smaller dense PQ4D refinement payload, select `rerank_precision="grouped9"`.
+It stores nine bits per coordinate and one FP16 scale for each group of sixteen
+coordinates. At 1,024 dimensions this takes 1,280 bytes per passage (37.5% below
+FP16). The v3 writer supports inline and digest-bound external `.g9` storage.
+
 Use the ordinary `search_dense` call, including `allow_ids` or `allow_mask`,
 on CPU or Metal. The packed CPU refinement runs on one thread after the parallel
 PQ4D scan. Choose `rerank_top_r` using held-out queries from your workload.

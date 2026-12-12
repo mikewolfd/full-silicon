@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-from . import _vpack_packed10
+from ._vpack_grouped9 import PACKED_TYPES
 from ._vpack_common import _cached_fwht_signs, _resolve_use_metal, fwht128x2, fwht128x2_mlx, l2_normalize_f32
 from ._vpack_pq4d import _train_pq4d_centroids, encode_pq4d_c16_with_codebook
 
@@ -27,10 +27,11 @@ def build_rows(raw, *, seed, iters, use_metal, precision, include_fp16):
     sums = np.zeros(dim, np.float64)
     step = min(_GROUP, max(1, (16 << 20) // (4 * dim)))
     high = low = scales = fp16 = None
-    if precision == "packed10":
+    row_type = PACKED_TYPES.get(precision)
+    if row_type is not None:
         high = np.empty((n, dim), np.int8)
-        low = np.empty((n, dim // 4), np.uint8)
-        scales = np.empty(n, np.float16)
+        low = np.empty((n, dim // row_type.low_divisor), np.uint8)
+        scales = np.empty(row_type.scale_shape(n, dim), np.float16)
     elif include_fp16:
         fp16 = np.empty((n, dim), np.float16)
 
@@ -45,8 +46,8 @@ def build_rows(raw, *, seed, iters, use_metal, precision, include_fp16):
         sums = np.sum(block, axis=0)
         if high is not None:
             if not np.all(np.isfinite(rows)):
-                raise ValueError("packed10 requires finite normalized document vectors")
-            high[sl], low[sl], scales[sl] = _vpack_packed10.encode_rows(rows)
+                raise ValueError(f"{precision} requires finite normalized document vectors")
+            high[sl], low[sl], scales[sl] = row_type.encode_planes(rows)
         elif fp16 is not None:
             fp16[sl] = rows
     count = int(np.count_nonzero(valid_rows))
@@ -106,12 +107,13 @@ def build_rows(raw, *, seed, iters, use_metal, precision, include_fp16):
                 _metal_min_rows=1,
                 chunk_vecs=step,
             )
-    packed = _vpack_packed10.Packed10(high, low, scales) if high is not None else None
+    packed = row_type(high, low, scales) if high is not None else None
     return dict(
         mu_f32=mu,
         codebook_f32=centroids,
         codes_u32=codes,
         scale_bias_f16=scale_bias,
         rerank_fp16=fp16,
-        rerank_packed10=packed,
+        rerank_packed10=packed if precision == "packed10" else None,
+        rerank_grouped9=packed if precision == "grouped9" else None,
     )

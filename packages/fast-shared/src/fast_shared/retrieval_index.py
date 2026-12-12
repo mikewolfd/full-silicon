@@ -4012,7 +4012,7 @@ def build_compressed_index(
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
     fwht_seed: int = 2026,
     include_rerank_fp16: bool = True,
-    rerank_precision: Literal["fp16", "packed10"] | None = None,
+    rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     pq_iters: int = 12,
     l5_encoder: L5EncoderMode = "B2_4x2",
     l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
