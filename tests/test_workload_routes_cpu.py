@@ -1,0 +1,60 @@
+"""A 200 or a complete-looking prefix is insufficient for route acceptance."""
+
+from io import BytesIO
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import check_workload_routes as routes
+
+
+def _result(monkeypatch, case, parts, finish="stop", *, status=200, done=True, **options):
+    stream = case.startswith("stream")
+    if status != 200:
+        raw = b'{"error":{"message":"unsupported option"}}'
+    elif stream:
+        events = [{"choices": [{"delta": chunk, "finish_reason": None}]} for chunk in parts]
+        events.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+        raw = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+        if done:
+            raw += b"data: [DONE]\n\n"
+    else:
+        raw = json.dumps({"choices": [{"message": parts[0], "finish_reason": finish}]}).encode()
+    response = BytesIO(raw)
+    response.status = status
+    response.getheader = lambda name, default: "application/json"
+    conn = SimpleNamespace(request=lambda *a: None, getresponse=lambda: response, close=response.close)
+    monkeypatch.setattr(routes.http.client, "HTTPConnection", lambda *a, **kw: conn)
+    return routes._check(SimpleNamespace(host="", port=0), SimpleNamespace(model_id="sample", extra_key="stats"),
+                         case, **options)
+
+
+@pytest.mark.parametrize("case", ["plain", "stream"])
+def test_actual_stop_and_negative_control(monkeypatch, case):
+    parts = [{"content": "BANANA"}]
+    assert _result(monkeypatch, case, parts)["status"] == "PASS"
+    assert _result(monkeypatch, case, parts, status=400)["status"] == "FAIL"
+    assert _result(monkeypatch, case, parts, stop=["NANA"])["status"] == "FAIL"
+    assert _result(monkeypatch, case, parts, status=400, stop=["NANA"])["status"] == "REFUSED"
+    assert _result(monkeypatch, case, [{"content": "BA"}], stop=["NANA"])["status"] == "PASS"
+
+
+def test_stream_must_finish_and_match_its_own_schema(monkeypatch):
+    parts = [{"content": '{"code":'}, {"content": '"blue"}'}]
+    row = _result(monkeypatch, "stream-schema", parts)
+    assert row["status"] == "PASS" and row["chunks"] == 2
+    assert "blue" not in json.dumps(row)
+    assert _result(monkeypatch, "stream-schema", parts, "length")["status"] == "FAIL"
+    assert _result(monkeypatch, "stream-schema", parts, done=False)["status"] == "FAIL"
+    assert _result(monkeypatch, "stream-schema", parts, values=("x", "y"))["status"] == "FAIL"
+
+
+def test_partial_tool_call_does_not_count(monkeypatch):
+    call = {"id": "c", "function": {"name": "lookup_color", "arguments": '{"code":'}}
+    parts = [{"tool_calls": [call]}]
+    opts = {"tool_choice": "required", "tools": routes._TOOLS}
+    assert _result(monkeypatch, "stream-tool", parts, "tool_calls", **opts)["status"] == "FAIL"
+    parts.append({"tool_calls": [{"function": {"arguments": "7}"}}]})
+    assert _result(monkeypatch, "stream-tool", parts, "length", **opts)["status"] == "FAIL"
+    assert _result(monkeypatch, "stream-tool", parts, "tool_calls", **opts)["status"] == "PASS"
