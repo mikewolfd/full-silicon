@@ -612,8 +612,12 @@ class AgentConfig:
     drain_grace_sec: float = 30.0
     log_flush_interval_sec: float = 0.25
     max_log_bytes: int = 50 * 1024 * 1024
+    resident_idle_sec: float = field(default_factory=lambda: float(os.getenv("FAST_WORKER_LOCAL_RESIDENT_SEC", "0")))
 
     def __post_init__(self) -> None:
+        _validate_nonneg_finite(self.resident_idle_sec, "resident_idle_sec")
+        if self.resident_idle_sec > 30:
+            raise ValidationError("resident_idle_sec cannot exceed 30")
         if not isinstance(self.state_dir, Path):
             object.__setattr__(self, "state_dir", Path(self.state_dir))
         object.__setattr__(
@@ -1017,6 +1021,7 @@ class _ActiveJob:
     job: JobRecord
     fencing_token: int
     handle: RunningProcessHandle | None = None
+    lease_until: float = 0.0
     phase: str = "starting"  # starting | running | finishing
     uses_legacy_lock: bool = False
     acquiring_legacy_lock: bool = False
@@ -1229,6 +1234,12 @@ class WorkerAgent:
             chip=self._hw.chip_family or self._hw.arch or None,
             ram_gb=self._hw.mem_gb if (self._hw.mem_gb and self._hw.mem_gb > 0.0) else None,
         )
+        self._resident = None
+        if config.resident_idle_sec and config.gpu_slots in (None, 1):
+            from .resident import ResidentPool, idle_marker
+
+            self._resident = ResidentPool(self._executor, config.resident_idle_sec, config.legacy_queue_root,
+                                          marker=idle_marker(self._state_dir, self._node_id))
         self._code_fingerprint: str = compute_code_fingerprint()
         self._caps: NodeCapabilities = _build_node_capabilities(
             self._hw,
@@ -1319,6 +1330,15 @@ class WorkerAgent:
         self._agent_logs_dir.mkdir(parents=True, exist_ok=True)
 
         self._register_with_backoff()
+        if self._resident:
+            try:
+                health = self._client.health()
+                compatible = health.get("authenticated") and health.get("code_fingerprint") == self._code_fingerprint
+            except Exception:
+                compatible = False
+            if not compatible:
+                # Older schedulers cannot account for idle memory.
+                self._resident = None
 
         with self._state_lock:
             if (
@@ -1438,6 +1458,8 @@ class WorkerAgent:
             self._drain_event.set()
             self._run_wakeup_event.set()
             self._state_cv.notify_all()
+        if self._resident:
+            self._resident.retire(close=True)
         self._legacy_ticket_bridge.clear()
 
         with self._shutdown_lock:
@@ -1551,6 +1573,9 @@ class WorkerAgent:
             ):
                 self._state_cv.notify_all()
 
+        if self._resident and (self._draining or rec.reserved_strict_job_id):
+            self._resident.retire()
+
     def _build_thresholds(self, *, min_free_mem_gb: float | None = None) -> BurdenThresholds:
         with self._state_lock:
             cfg = self._node_config
@@ -1601,6 +1626,13 @@ class WorkerAgent:
         active_cpu_cores = 0
         counted_jobs = 0
 
+        resident_mem_gb = 0.0
+        if self._resident:
+            pid, resident_mem_gb = self._resident.snapshot()
+            if pid:
+                managed_pids.add(pid)
+                managed_pgids.add(pid)
+                self_holds_lock = True
         for entry, handle, uses_legacy_lock, acquiring_legacy_lock in entry_snaps:
             if uses_legacy_lock and acquiring_legacy_lock:
                 self_holds_lock = True
@@ -1638,6 +1670,7 @@ class WorkerAgent:
             "active_ane": active_ane,
             "active_mem": active_mem,
             "active_mem_gb": round(active_mem_gb, 3),
+            "resident_mem_gb": resident_mem_gb,
             "active_cpu_cores": active_cpu_cores,
         }
 
@@ -1941,6 +1974,7 @@ class WorkerAgent:
             external_flock_holder_ownership=ext_flock_ownership,
             active_jobs=int(snap["active_jobs"]),
             active_mem_gb=float(snap["active_mem_gb"]),
+            resident_mem_gb=snap.get("resident_mem_gb", 0.0),
             active_cpu_cores=int(snap["active_cpu_cores"]),
             active_gpu_slots=int(snap["active_gpu"]),
             active_ane_slots=int(snap["active_ane"]),
@@ -2422,6 +2456,8 @@ class WorkerAgent:
     def _claim_loop(self) -> None:
         transient_backoff = self._config.claim_poll_sec
         while not self._stop_event.is_set() and not self._shutdown_requested:
+            if self._resident:
+                self._resident.yield_if_requested()
             with self._state_lock:
                 if self._stop_event.is_set() or self._shutdown_requested:
                     break
@@ -2442,6 +2478,12 @@ class WorkerAgent:
                 self._wait_poll(self._config.claim_poll_sec)
                 continue
 
+            if self._resident and (
+                telemetry.free_uma_gb is None or telemetry.vm_pressure != "normal"
+                or telemetry.thermal_state == "critical" or telemetry.swap_delta_10s_mib > 0
+                or assessment.burden_state in ("pressured", "draining")
+            ):
+                self._resident.retire(force=True)
             # Hard stop on DRAINING or CRITICAL pressure (running jobs remain untouched).
             # Under soft PRESSURED, defer to coordinator scheduler.py as the single policy
             # authority (which blocks priority>=0, CPU, and strict jobs while still allowing
@@ -3057,6 +3099,8 @@ class WorkerAgent:
 
     def _execute_strict_reservation(self, reserved_job_id: str) -> None:
         """Execute two-step reserving_strict protocol: pause/drain -> evict -> quiesce -> re-claim."""
+        if self._resident:
+            self._resident.retire()
         paused_handles: list[RunningProcessHandle] = []
         with self._state_lock:
             self._reserving_strict_job_id = reserved_job_id
@@ -3558,6 +3602,7 @@ class WorkerAgent:
                 break
             try:
                 liveness_kw = self._heartbeat_liveness_kwargs(entry)
+                sent_at = time.monotonic()
                 res = self._client.heartbeat_job(
                     entry.job.job_id,
                     self._node_id,
@@ -3574,6 +3619,12 @@ class WorkerAgent:
             if res.abort:
                 self._trigger_job_abort(entry, fencing=True)
                 break
+            if self._resident and getattr(res, "lease_expires_at", None):
+                # A blocked or delayed renewal cannot revive an expired claim.
+                now = time.monotonic()
+                if now < entry.lease_until:
+                    entry.lease_until = min(sent_at + self._config.lease_ttl_sec,
+                                            now + res.lease_expires_at - time.time())
             if res.cancel_requested and not entry.cancel_requested:
                 self._trigger_job_abort(entry, fencing=False)
             elif getattr(res, "preempt_requested", False) and not entry.preempt_requested:
@@ -3601,6 +3652,10 @@ class WorkerAgent:
             quiesce_degraded=bool(quiesce_degraded),
             quiesce_degraded_wait_sec=quiesce_degraded_wait_sec,
         )
+        if self._resident and job.lease_expires_at:
+            entry.lease_until = time.monotonic() + min(
+                self._config.lease_ttl_sec, job.lease_expires_at - time.time()
+            )
         if quiesce_degraded and initial_degraded_assessment is not None:
             self._record_contender_sample(
                 entry,
@@ -3915,11 +3970,20 @@ class WorkerAgent:
         materialized = False
         retain_workdir_for_rsync = False
         local_log = self._agent_logs_dir / f"{job.job_id}_{entry.fencing_token}.log"
+        resident_run = None
         log_shipper: _LocalLogShipper | None = None
         pre_sample: HostBurdenSample | None = None
         pre_contenders = 0
 
         try:
+            use_resident = False
+            if self._resident and (job.workload_class in GPU_WORKLOAD_CLASSES or _is_strict_job(job)):
+                from .resident import eligible
+
+                use_resident = eligible(job, self._node_id) and not _is_strict_job(job)
+                if not use_resident:
+                    # Materialization and preflight can consume the job's memory budget.
+                    self._resident.retire()
             # -1. Zero-lock --preflight check BEFORE eviction, strict quiescence, demotion, or flock.
             preflight_cmd = (job.preflight_cmd or "").strip()
             if preflight_cmd:
@@ -4107,6 +4171,8 @@ class WorkerAgent:
                     return
 
             # 0. Strict eviction + Row-61 quiescence when claimed directly on an idle node.
+            if self._resident and _is_strict_job(job):
+                self._resident.retire()
             if _is_strict_job(job) and not skip_strict_precheck:
                 with self._state_lock:
                     entry.phase = "quiescing"
@@ -4367,7 +4433,16 @@ class WorkerAgent:
                 entry.acquiring_legacy_lock = bool(legacy_lock_path)
 
             try:
-                handle = self._executor.launch(exec_spec)
+                if self._resident and job.workload_class in GPU_WORKLOAD_CLASSES:
+                    if (use_resident and legacy_lock_path
+                            and pre_sample.free_uma_gb is not None and pre_sample.vm_pressure == "normal"
+                            and pre_sample.thermal_state != "critical" and (pre_sample.swap_delta_10s_mib or 0) <= 0):
+                        handle = resident_run = self._resident.launch(exec_spec, entry)
+                    else:
+                        self._resident.retire()
+                        handle = self._executor.launch(exec_spec)
+                else:
+                    handle = self._executor.launch(exec_spec)
             except LegacyLockBusyError:
                 with self._state_lock:
                     entry.acquiring_legacy_lock = False
@@ -4503,6 +4578,8 @@ class WorkerAgent:
             artifact_names: list[str] = []
             artifact_error: str | None = None
             extra_receipt: dict[str, Any] = {}
+            if self._resident and getattr(handle, "metrics", None):
+                extra_receipt["resident"] = handle.metrics
             if pre_quiescence_error:
                 extra_receipt["quiescence_passed"] = False
             with self._state_lock:
@@ -4628,6 +4705,10 @@ class WorkerAgent:
                 )
         finally:
             hb_stop.set()
+            if resident_run is not None:
+                self._resident.finish(resident_run, False)
+                if entry.abort_event.is_set() or self._draining or self._coordinator_reserved_strict_job_id:
+                    self._resident.retire()
             if log_shipper is not None:
                 try:
                     log_shipper._stop_event.set()

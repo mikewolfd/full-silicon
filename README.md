@@ -182,6 +182,33 @@ The table shows the range across admitted widths 1, 2, 4, 8, 16 and 32. The pack
 | Mixed lengths | 2 | +70–89% | 5.9–34.6% |
 | Mixed lengths | 4 | +163–237% | 18.5–65.9% |
 
+### Reuse a local batch model across jobs
+
+By default, each worker job starts a fresh process. A private loopback gateway can keep one Gemma 4 model loaded briefly between durable batch jobs. Use this experimental option only for a single trusted operator. Start a dedicated local worker with `FAST_WORKER_LOCAL_RESIDENT_SEC=5` in its environment and use a matching coordinator and agent. Then add `--batch-resident` to the gateway command.
+
+```bash
+.venv/bin/full-silicon serve --models gemma4 --batch-executor fast-worker --batch-resident \
+    --batch-storage-dir "$HOME/.local/state/full-silicon/batches"
+```
+
+Each job still enters the queue, gets its own lease and publishes its own results. The agent keeps the GPU lock during the idle interval and accounts for that memory. The gateway can ask an idle worker to release the GPU before loading an interactive model. Active reservations still take precedence. The model runner clears prompt, grammar and drafting state before acknowledging success. When the gateway has an interactive GPU model loaded or starting, new batch jobs use fresh processes to protect chat latency. Other models, disk-backed prefix caches and remote jobs also use fresh processes. The worker receipt includes `extra.resident` with the process ID, whether it reused the model, load time and generation time.
+
+To roll back, stop new submissions, let active jobs finish and restart the same gateway without `--batch-resident`. Keep the same private batch directory for recovery. Set the worker interval to zero on its next start to disable retention for all gateways. A gateway restart creates a new reuse scope.
+
+The following checks use the installed CLI and a private scheduler inside a hardware reservation. The benchmark compares four separate submissions per arm in fresh, resident, resident, fresh order. Add `--interactive` to measure a warmed chat request during each job and verify fresh execution under both settings. The optional `--handoff` probe measures how long a subsequent express job waits for the device. Reported memory is an estimate. These runs alone do not qualify a configuration as the default.
+
+```bash
+.venv/bin/fast-worker run --profile gpu --sync none --est-sec 150 -- \
+    .venv/bin/python -m pytest -q packages/fast-shared/tests/test_batch_resident_hw.py
+.venv/bin/fast-worker run --profile bench --cpu-cores 8 --sync none --est-sec 650 -- \
+    .venv/bin/python packages/fast-shared/scripts/benchmark_batch_resident.py --handoff --out resident.json
+.venv/bin/python packages/fast-shared/scripts/qualify_batch_lab.py --plan
+```
+
+The read-only lab check verifies the installed runner and, on macOS, the local coordinator process. It never uploads prompts or runs models. A successful synthetic test on two Macs cannot establish that protected jobs will stay on their assigned machines.
+
+### Inspect batch jobs
+
 For a private gateway bound to loopback and used by a single trusted operator, `--batch-job-views` enables `GET /v1/batches/{id}/jobs` and `GET /v1/messages/batches/{id}/jobs`. Both require durable storage. Use `?offset=0&limit=20` to start and follow `next_offset` until it is null. The maximum page size is 100. A page shows the group, attempt, execution mode, worker job ID, state and a short reason when available. Local calls appear after commit with a null job ID. Keep these views disabled on shared gateways. Worker authentication does not identify individual HTTP callers.
 
 ### Check scheduled batches

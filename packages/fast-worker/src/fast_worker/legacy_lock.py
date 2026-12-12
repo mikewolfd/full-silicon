@@ -224,6 +224,16 @@ class LegacyFlockGuard:
                 except OSError:
                     self._close_proof_locked()
 
+    def revoke_child_proof(self) -> None:
+        """Drop all claim-specific record locks, retaining the device flock."""
+        with self._lock:
+            if self._proof is not None:
+                try:
+                    fcntl.lockf(self._proof, fcntl.LOCK_UN, 0, 0)
+                except OSError:
+                    self._close_proof_locked()
+                    raise
+
     def _close_proof_locked(self) -> None:
         if self._proof is not None:
             try:

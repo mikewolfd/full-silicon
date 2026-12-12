@@ -135,7 +135,7 @@ def probe_legacy_gpu_flock_busy(lock_paths: Sequence[str] = _DEFAULT_GPU_LOCK_PA
 
 
 class FastWorkerQuiescenceGuard:
-    """Read-only guard preventing GPU model respawns while `fast-worker` holds the GPU for strict benchmarks."""
+    """Guard preventing GPU model respawns while `fast-worker` holds the GPU for strict benchmarks."""
 
     def __init__(
         self,
@@ -146,6 +146,7 @@ class FastWorkerQuiescenceGuard:
         state_dir: str | Path | None = None,
         block_on_any_gpu_job: bool = False,
         check_legacy_gpu_flock: bool = True,
+        yield_idle_resident: bool = False,
         gpu_lock_paths: Sequence[str] = _DEFAULT_GPU_LOCK_PATHS,
         retry_after_sec: int = 5,
         cache_ttl_sec: float = 0.25,
@@ -157,6 +158,7 @@ class FastWorkerQuiescenceGuard:
         self.state_dir = state_dir
         self.block_on_any_gpu_job = bool(block_on_any_gpu_job)
         self.check_legacy_gpu_flock = bool(check_legacy_gpu_flock)
+        self.yield_idle_resident = yield_idle_resident
         self.gpu_lock_paths = tuple(gpu_lock_paths)
         self.retry_after_sec = max(1, int(retry_after_sec))
         self.cache_ttl_sec = max(0.0, float(cache_ttl_sec))
@@ -179,7 +181,17 @@ class FastWorkerQuiescenceGuard:
         try:
             st = client.status(include_why=False, include_terminal=False)
             if hasattr(st, "to_dict"):
-                return st.to_dict()
+                st = st.to_dict()
+            if self.yield_idle_resident:
+                from fast_worker.client import read_daemon_info, resolve_state_dir
+                info = read_daemon_info(resolve_state_dir(self.state_dir)) or {}
+                if not info.get("instance_id") or info["instance_id"] != client.health().get("instance_id"):
+                    return None
+                local = next(n for n in st["nodes"] if n["node_id"] == info["node_id"])
+                path = local["config"].get("legacy_gpu_lock_path")
+                if path and path not in self.gpu_lock_paths:
+                    with self._lock:
+                        self.gpu_lock_paths = (*self.gpu_lock_paths, path)
             if isinstance(st, Mapping):
                 return st
         except Exception:
@@ -219,6 +231,10 @@ class FastWorkerQuiescenceGuard:
                 reserved = node.get("reserved_strict_job_id", "")
                 if reserved == own[0] or (reserved is None and own_strict_running):
                     continue
+            # The coordinator records a strict reservation before the agent
+            # releases its idle GPU lock and updates its burden sample.
+            if node.get("reserved_strict_job_id"):
+                return f"node {node.get('node_id', 'local')} in reserving_strict"
             tel = node.get("telemetry")
             if isinstance(tel, Mapping):
                 bstate = str(tel.get("burden_state") or "").strip().lower()
@@ -235,6 +251,8 @@ class FastWorkerQuiescenceGuard:
                 return self._last_result
 
         st = self._read_cluster_status()
+        if self.yield_idle_resident and st is None:
+            return True, "local worker identity unavailable"
         own = None
         lock_name = None
         if self.check_legacy_gpu_flock:
@@ -266,10 +284,31 @@ class FastWorkerQuiescenceGuard:
             self._last_result = result
         return result
 
+    def _request_idle_release(self) -> bool:
+        # The marker never grants access. Recheck the real lock and scheduler
+        # before spawning, including if another job won the handoff.
+        try:
+            from fast_worker.client import read_daemon_info, resolve_state_dir
+            from fast_worker.resident import idle_marker
+
+            state = resolve_state_dir(self.state_dir)
+            info = read_daemon_info(state) or {}
+            if info.get("node_id"):
+                idle_marker(state, info["node_id"]).unlink()
+                return True
+        except (ImportError, OSError):
+            pass
+        return False
+
     def assert_spawn_allowed(self, model_id: str, *, uses_gpu: bool = True) -> None:
         if not self.enabled or not uses_gpu:
             return
-        busy, reason = self.check_busy()
+        busy, reason = self.check_busy(bypass_cache=self.yield_idle_resident)
+        if busy and self.yield_idle_resident and self._request_idle_release():
+            deadline = time.monotonic() + 1.5
+            while probe_legacy_gpu_flock_busy(self.gpu_lock_paths) and time.monotonic() < deadline:
+                time.sleep(0.025)
+            busy, reason = self.check_busy(bypass_cache=True)
         if busy:
             raise CapacityExhaustedError(
                 f"Cannot load `{model_id}` while GPU is reserved by fast-worker ({reason}); retry shortly.",
@@ -321,6 +360,8 @@ class FastWorkerBatchExecutor:
         self,
         *,
         mode: BatchExecutorMode = "auto",
+        resident: bool = False,
+        allow_resident: Callable[[], bool] | None = None,
         coordinator_url: str | None = None,
         token_file: str | Path | None = None,
         state_dir: str | Path | None = None,
@@ -335,6 +376,8 @@ class FastWorkerBatchExecutor:
         if mode not in ("local", "fast-worker", "auto"):
             raise ValueError(f"Unsupported batch_executor mode {mode!r}; choose local|fast-worker|auto")
         self.mode: BatchExecutorMode = mode
+        self.resident_scope = uuid.uuid4().hex if resident else None
+        self.allow_resident = allow_resident
         self.coordinator_url = coordinator_url
         self.token_file = token_file
         self.state_dir = state_dir
@@ -429,7 +472,7 @@ class FastWorkerBatchExecutor:
         self, batch_id: str, model_id: str, target: BatchChunkTarget,
         require: dict[str, Any], bundle_id: str | None,
         local_in_path: Path | None, local_out_path: Path | None,
-        *, grouped: bool = False, verified: bool = False, **options: Any,
+        *, grouped: bool = False, verified: bool = False, resident_stamp: str | None = None, **options: Any,
     ) -> Any:
         from fast_worker.models import JobSpec
 
@@ -444,6 +487,15 @@ class FastWorkerBatchExecutor:
         if verified:
             # An older executable must refuse before it can open the model.
             cmd.append("--verify-batch-model")
+            if (resident_stamp and self.resident_scope and not remote and target.profile == "gpu"
+                    and isinstance(require.get("node_id"), str) and require["node_id"]):
+                from .batch_resident import GEMMA
+                from .batch_identity import digest
+
+                if (target.factory == GEMMA and not target.factory_kwargs.get("prefix_disk_dir")
+                        and (self.allow_resident is None or self.allow_resident())):
+                    key = digest([self.resident_scope, resident_stamp, model_id, require])
+                    cmd.append("--resident-key=" + digest(require["node_id"])[:32] + key[:32])
         overrides: dict[str, Any] = {
             "label": f"batch:{batch_id}:{model_id}",
             "tags": ["full-silicon-batch", model_id],
@@ -611,7 +663,8 @@ def _execute_chunk(engine: Any, payload: dict) -> dict:
     return {"kind": kind, **_serialize_batch_result(engine.generate_batch(prompts, **gen_kwargs))}
 
 
-def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bool = False, verified: bool = False) -> int:
+def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bool = False,
+                             verified: bool = False, resident=None) -> int:
     """Run a single chunk or a bounded group under one worker reservation."""
     payload = json.loads(input_path.read_text(encoding="utf-8"))
     if grouped != ("chunk_sizes" in payload):
@@ -630,10 +683,16 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
     kwargs = dict(payload.get("factory_kwargs") or {})
     stamp = payload.get("_model_stamp")
     current = verify_factory(spec, kwargs, stamp, payload.get("_model_sha256"))
+    if resident is not None:
+        from .batch_resident import GEMMA, reset
+        if spec != GEMMA or not verified:
+            raise ValueError("Unsupported resident factory")
     factory = _import_factory(spec)
     if deadline is not None and time.time() >= deadline:
         raise TimeoutError("batch expired before model load")
-    engine = load_engine(factory, kwargs, current)
+    engine = (load_engine(factory, kwargs, current) if resident is None
+              else resident.acquire(factory, kwargs, current))
+    started = time.monotonic() if resident is not None else 0.0
     try:
         verify_factory(spec, kwargs, current)
         if len(chunks) == 1:
@@ -641,8 +700,11 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
         else:
             out_obj = run_group(chunks, lambda chunk: _execute_chunk(engine, chunk), deadline)
     finally:
+        if resident is not None:
+            resident.generation_sec = time.monotonic() - started
+            reset(engine)
         close_fn = getattr(engine, "close", None)
-        if callable(close_fn):
+        if resident is None and callable(close_fn):
             try:
                 close_fn()
             except Exception:
@@ -650,6 +712,8 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
 
     if identity is not None:
         if durable:
+            # Lazy model components may first be mapped during generation.
+            verify_factory(spec, kwargs, current)
             identity["verified_model_stamp"] = stamp
         out_obj["_worker"] = identity
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -675,9 +739,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--run-batch-chunk", action="store_true")
     mode.add_argument("--run-batch-group", action="store_true")
     parser.add_argument("--verify-batch-model", action="store_true")
+    parser.add_argument("--resident-key", help=argparse.SUPPRESS)
     parser.add_argument("--input", required=True, help="Input chunk spec JSON path")
     parser.add_argument("--output", required=True, help="Output chunk result JSON path")
     args = parser.parse_args(argv)
+    fd = os.environ.pop("FAST_WORKER_RESIDENT_FD", None)
+    if args.resident_key:
+        from .batch_identity import digest
+        if not args.resident_key.startswith(digest(os.environ.get("FAST_WORKER_NODE_ID"))[:32]):
+            raise RuntimeError("Resident batch moved off the pinned node")
+    if args.resident_key and fd:
+        from .batch_resident import serve
+        return serve(int(fd), args.resident_key, execute_batch_chunk_file)
     return execute_batch_chunk_file(Path(args.input), Path(args.output), grouped=args.run_batch_group,
                                     verified=args.verify_batch_model)
 

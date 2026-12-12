@@ -23,6 +23,10 @@ def test_requires_balanced_identical_correct_trials(bench):
     assert comparison["parity"] and comparison["gain"] == pytest.approx(2/3)
     assert comparison["fitting_gb"] == [[16, 24, 36, 48]] * 2
     assert comparison["paired_correct_per_s"]["n_paired"] == 2
+    assert comparison["interactive_p95_s"] == [None, None]
+    for index, trial in enumerate(trials):
+        trial["jobs"][0]["interactive_s"] = 0.1 * index
+    assert bench.compare(trials)["interactive_p95_s"] == pytest.approx([0.3, 0.2])
     with pytest.raises(ValueError):
         bench.compare(trials[:-1])
     with pytest.raises(ValueError):
@@ -35,7 +39,7 @@ def test_requires_balanced_identical_correct_trials(bench):
 def test_capture_before_cleanup_and_verify_claim(bench, tmp_path):
     path = tmp_path / "output"
     result = dict(stats=dict(docs=1, prefix_reused_tokens=0),
-                  items=[dict(text="42", token_ids=[42], finish_reason="stop")],
+                  items=[dict(text="42", prompt_tokens=3, completion_tokens=1, token_ids=[42], finish_reason="stop")],
                   _worker=dict(job_id="j", lease_token=1, verified_model_stamp="model"))
     path.write_text(json.dumps(result))
     resident = dict(pid=1234, reused=True, load_sec=0, generation_sec=0.5)
@@ -54,12 +58,13 @@ def test_capture_before_cleanup_and_verify_claim(bench, tmp_path):
     assert not path.exists() and outputs["j"] == result
     details = {"cached_tokens": 0}
     rows = [dict(response=dict(body=dict(choices=[dict(message=dict(content="42"))],
-                                         usage=dict(prompt_tokens_details=details))))]
+                                         usage=dict(prompt_tokens_details=details, prompt_tokens=3,
+                                                    completion_tokens=1, total_tokens=4))))]
     args = (lab, job, outputs["j"], rows, [(None, "42")], pids, True, 1)
     metrics, answers = bench.check_job(*args)
     assert metrics["pid"] == 1234 and answers == [("42", [42], "stop", True)]
     assert str(tmp_path) not in json.dumps(metrics)
-    for source, key, value in [(details, "cached_tokens", 1), (resident, "pid", 7777),
+    for source, key, value in [(outputs["j"]["items"][0], "prompt_tokens", 1), (details, "cached_tokens", 1), (resident, "pid", 7777),
                                (resident, "load_sec", 1), (receipt, "fencing_token", 2)]:
         original = source[key]
         source[key] = value

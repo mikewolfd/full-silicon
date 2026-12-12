@@ -165,6 +165,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_batch_identity_cpu.py \
 		packages/fast-shared/tests/test_batch_recovery_cpu.py \
 		packages/fast-shared/tests/test_batch_worker_cpu.py \
+		packages/fast-shared/tests/test_batch_resident_cpu.py \
 		packages/fast-shared/tests/test_batch_bind_cpu.py \
 		packages/fast-shared/tests/test_batch_dispatch_cancel_cpu.py \
 		packages/fast-shared/tests/test_batch_jobs_cpu.py \
@@ -172,6 +173,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_batch_scheduling_cpu.py \
 		packages/fast-shared/tests/test_batch_lab_cpu.py \
 		packages/fast-shared/tests/test_benchmark_batch_groups_cpu.py \
+		packages/fast-shared/tests/test_benchmark_batch_resident_cpu.py \
 		packages/fast-shared/tests/test_batch_width_cpu.py \
 		packages/fast-shared/tests/test_gateway_reservation_cpu.py \
 		packages/fast-shared/tests/test_prefix_disk_cpu.py \
@@ -413,6 +415,7 @@ test-cpu: hw-check
 		packages/fast-worker/tests/test_placement_and_executor_cpu.py \
 		packages/fast-worker/tests/test_coordinator_cpu.py \
 		packages/fast-worker/tests/test_agent_runtime_cpu.py \
+		packages/fast-worker/tests/test_resident_cpu.py \
 		packages/fast-worker/tests/test_cli_and_sync_cpu.py; \
 	rc6=$$?; \
 	echo "=== test-cpu group summary ==="; \

@@ -34,7 +34,7 @@ MESSAGES = "/v1/messages/batches/{id}"
 
 
 @contextmanager
-def local_agent(root: Path, *, idle_sec=5.0):
+def local_agent(root: Path, *, idle_sec=5.0, lease_sec=30.0):
     """Use this checkout's worker, leaving any shared daemon and GPU lock untouched."""
     from fast_shared.bench import is_gpu_lock_inherited
 
@@ -48,7 +48,7 @@ def local_agent(root: Path, *, idle_sec=5.0):
             agent = WorkerAgent(worker, AgentConfig(
                 state_dir=state, node_id="resident-test", gpu_slots=1, auto_scan_weights=False,
                 legacy_gpu_lock_path=str(state / "gpu.lock"), legacy_queue_root=state / "queue",
-                claim_poll_sec=0.05, lease_heartbeat_sec=0.2, resident_idle_sec=idle_sec,
+                claim_poll_sec=0.05, lease_heartbeat_sec=0.2, resident_idle_sec=idle_sec, lease_ttl_sec=lease_sec,
             ))
             server.set_local_node_id(agent.node_id)
             try:
@@ -70,14 +70,12 @@ def gateway(root: Path, lab, *, resident=True, crash=False, width=32, slots=1, c
     assert cli.is_file() and Path(sys.executable).parent == cli.parent
     log = root / "gateway.log"
     cmd = [
-        sys.executable, scheduled.__file__, lab.worker.base_url, lab.node_id, str(cli), "serve",
+        sys.executable, __file__, lab.worker.base_url, lab.node_id, str(cli), "serve",
         "--models", "gemma4", "--port", "0", "--batch-storage-dir", str(root.resolve() / "batch"),
         "--batch-job-views", "--batch-chunk-size", str(width), "--batch-chunks-per-job", str(chunks),
         "--batch-concurrency", str(slots), "--batch-executor", "fast-worker",
         "--fast-worker-url", lab.worker.base_url, "--fast-worker-state-dir", str(lab.state),
         "--fast-worker-token-file", str(lab.token),
-        # Only the outer scheduler competes for the host GPU lock.
-        "--no-fast-worker-guard",
     ]
     if resident:
         cmd.append("--batch-resident")
@@ -93,7 +91,9 @@ def gateway(root: Path, lab, *, resident=True, crash=False, width=32, slots=1, c
                     break
                 assert process.poll() is None and time.monotonic() < deadline, contents
                 time.sleep(0.05)
-            yield Client(int(ready[1]))
+            client = Client(int(ready[1]))
+            client.pid = process.pid
+            yield client
         finally:
             if process.poll() is None:
                 process.send_signal(signal.SIGKILL if crash else signal.SIGTERM)
@@ -186,9 +186,9 @@ def test_resident_reuses_weights_without_reusing_prompts(tmp_path):
         # The process and its GPU reservation must disappear on idle expiry.
         deadline = time.monotonic() + 15
         while True:
-            try:
-                os.killpg(pid, 0)
-            except ProcessLookupError:
+            # macOS can return EPERM while the group leader is a zombie.
+            groups = subprocess.check_output(["/bin/ps", "-axo", "pgid="], text=True)
+            if str(pid) not in groups.split():
                 break
             assert time.monotonic() < deadline, pid
             time.sleep(0.1)
@@ -303,3 +303,99 @@ def test_resident_reloads_changed_checkpoint(tmp_path, monkeypatch):
         assert _answer(row, False) and not changed["reused"] and changed["pid"] != first["pid"]
         with pytest.raises(ProcessLookupError):
             os.killpg(first["pid"], 0)
+
+
+def test_restore_between_submission_and_claim_then_disable(tmp_path, monkeypatch):
+    """New file versions with the same bytes need fresh mappings under the original claim."""
+    from test_batch_identity_hw import _private_checkpoint
+
+    home = tmp_path / "model"
+    config = _private_checkpoint(home).parent / "config.json"
+    monkeypatch.setenv("FAST_GEMMA4_HOME", str(home))
+    with local_agent(tmp_path, idle_sec=30) as lab:
+        with gateway(tmp_path, lab) as c:
+            row, first = _one(c, lab)
+            original = lab.store.submit_job_with_dedupe
+            submitted = []
+
+            def restore(spec):
+                assert config.is_symlink()
+                new = home / "restored-config"
+                new.write_bytes(config.read_bytes())
+                new.replace(config)
+                submitted.append(spec.dedupe_key)
+                return original(spec)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(lab.store, "submit_job_with_dedupe", restore)
+                restored, cold = _one(c, lab)
+            assert len(submitted) == 1
+            assert cold["pid"] != first["pid"] and not cold["reused"]
+            assert _answer(row, False) == _answer(restored, False)
+
+        with gateway(tmp_path, lab, resident=False) as c:
+            bid = submit(c, False, [CHAT])
+            fresh, = results(c, bid, False)
+            assert _answer(row, False) == _answer(fresh, False)
+            job, = jobs(lab, bid)
+            assert "resident" not in job.receipt["extra"]
+            assert lab.agent._resident.snapshot() == (None, 0.0)
+
+
+def test_expired_lease_kills_generation_while_heartbeat_stalls(tmp_path, monkeypatch):
+    from fast_worker.placement import list_pgid_pids
+
+    with local_agent(tmp_path, idle_sec=30, lease_sec=2) as lab, gateway(tmp_path, lab) as c:
+        _, warm = _one(c, lab)
+        entered, resume = threading.Event(), threading.Event()
+
+        def stall(*args, **kwargs):
+            entered.set()
+            resume.wait(15)
+            raise TimeoutError("simulated lost coordinator")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lab.worker, "heartbeat_job", stall)
+            try:
+                bid, *_ = scheduled._submit(c, False, True)
+                job = _wait_job(lab, bid, started=True)
+                assert entered.wait(5)
+                assert list_pgid_pids(warm["pid"])
+                deadline = time.monotonic() + 5
+                while list_pgid_pids(warm["pid"]):
+                    assert time.monotonic() < deadline, "expired process survived"
+                    time.sleep(0.05)
+                assert not Path(job.cmd[job.cmd.index("--output") + 1]).exists()
+            finally:
+                resume.set()
+        lost = scheduled._terminal(lab.worker, job.job_id)
+        assert lost.attempts == 1 and lost.state in ("failed", "lease_lost")
+        assert [j.job_id for j in jobs(lab, bid)] == [job.job_id]
+
+
+def test_idle_model_yields_to_interactive_load(tmp_path):
+    from fast_worker.placement import list_pgid_pids
+
+    with local_agent(tmp_path, idle_sec=30) as lab, gateway(tmp_path, lab) as c:
+        _, warm = _one(c, lab)
+        assert list_pgid_pids(warm["pid"])
+        reply = c.json("POST", "/v1/chat/completions", CHAT)
+        assert reply["choices"][0]["message"]["content"].strip()
+        assert not list_pgid_pids(warm["pid"])
+        bid = submit(c, False, [CHAT])
+        item, = results(c, bid, False)
+        assert _answer(item, False) == reply["choices"][0]["message"]["content"].strip()
+        job, = jobs(lab, bid)
+        assert "resident" not in job.receipt["extra"]
+        assert not any(arg.startswith("--resident-key=") for arg in job.cmd)
+
+
+if __name__ == "__main__":
+    from functools import partial
+    from fast_shared import gateway as gateway_module
+
+    # The outer worker controls the machine-wide locks for the test. Remove
+    # only these default paths. The production guard must discover the private
+    # agent's actual lock via authenticated status before interactive startup.
+    gateway_module.FastWorkerQuiescenceGuard = partial(gateway_module.FastWorkerQuiescenceGuard, gpu_lock_paths=())
+    scheduled._launch()

@@ -1075,6 +1075,15 @@ class RunningProcessHandle:
         assert self._receipt is not None
         return self._receipt
 
+    def bind_resident_lease(self, env: dict[str, str]) -> None:
+        if self._lock_guard is None or not self.is_running:
+            raise RuntimeError("Resident process has no GPU reservation")
+        self._lock_guard.bind_child_proof(env, self.pgid)
+
+    def unbind_resident_lease(self) -> None:
+        if self._lock_guard is not None:
+            self._lock_guard.revoke_child_proof()
+
     def _refresh_detached_descendants(self) -> tuple[dict[int, int], set[int]]:
         """Discover any ``start_new_session=True`` descendant PIDs/PGIDs and prune dead ones."""
         self_pid = os.getpid()
@@ -1452,6 +1461,7 @@ class JobExecutor:
         self,
         spec: ExecutionSpec,
         *,
+        control_fd: int | None = None,
         on_output_liveness: Callable[[float, str], None] | None = None,
     ) -> RunningProcessHandle:
         """Acquire optional legacy flock, plan placement, and start the job subprocess."""
@@ -1510,6 +1520,10 @@ class JobExecutor:
                 clear_m4_lock_env_key=(M4_LOCK_HELD_ENV if lock_guard is not None else None),
             )
 
+            # The local agent alone can provide this private socket.
+            child_env.pop("FAST_WORKER_RESIDENT_FD", None)
+            if control_fd is not None:
+                child_env["FAST_WORKER_RESIDENT_FD"] = str(control_fd)
             child_env.pop(GPU_PROOF_ENV, None)
             if lock_guard is not None:
                 lock_guard.prepare_child_proof(child_env, spec.job_id)
@@ -1543,6 +1557,7 @@ class JobExecutor:
                 start_new_session=True,
                 preexec_fn=preexec_fn,
                 close_fds=True,
+                pass_fds=() if control_fd is None else (control_fd,),
             )
             if lock_guard is not None:
                 lock_guard.bind_child_proof(child_env, proc.pid)
