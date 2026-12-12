@@ -179,3 +179,24 @@ On M4 Pro, 568 tier-2 questions searched 735 passages built from 11,938 FastPplx
 At eight probes, doubling the candidate pool recovered 42 additional neighbors. Doubling rerank depth at either fixed pool recovered the same neighbors by count. The public retrieval pipeline at eight probes and depth 64 also matched individual native calls on every returned ID and score across the 568 questions. This sweep measured retrieval quality. [All nine settings and input digests](../../docs/benchmarks/vpack_ivf_maxsim_legal_m4pro.json)
 
 Run `ivf_maxsim_legal.py ARCHIVE --output RESULT.json` against the FastPplx tier-2 embedding archive to reproduce the recall sweep.
+
+## FP16 scoring for a fixed MaxSim candidate set
+
+When the filter leaves at most as many eligible passages as the FP16 rerank depth, vpack can score those passages directly. This also applies to a full scan whose entire corpus fits within the rerank budget. On a newly built index this path skips construction of the transposed PQ scan blocks. The native reranker batches queries within a bounded tile. For small token sets it uses individual calls to preserve the accumulator chosen for one query. On macOS, queries with more than eight phrases and an incomplete final group of eight use the previous candidate order to preserve FP32 score rounding.
+
+The sample comprises 32 LegalBench-RAG questions with eight phrase vectors each and the first 192 passages in the embedding cache. The three machines used four cores, four threads and headroom. Every measured before/after search returned the same IDs and FP32 score bits. In all four configurations, the top ten recovered all 320 exhaustive neighbors on each machine.
+
+| Eligible passages | FP16 depth | Queries per call | M4 Pro speedup | M5 speedup | Linux AVX2 speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 64 | 1 | 2.42× | 2.37× | 2.63× |
+| 16 | 64 | 16 | 4.62× | 4.78× | 5.01× |
+| 64 | 64 | 1 | 2.18× | 2.20× | 2.91× |
+| 64 | 64 | 16 | 2.93× | 2.85× | 4.88× |
+| 128 | 64 | 1 | 1.01× | 1.02× | 1.04× |
+| 128 | 64 | 16 | 1.01× | 1.00× | 1.01× |
+| All 192 | 192 | 1 | 2.08× | 2.08× | 3.54× |
+| All 192 | 192 | 16 | 3.09× | 2.30× | 5.50× |
+
+Speedups are the median within-round ratios from eight alternating paired passes. At 128 eligible passages and depth 64, both paths used the compressed scan to choose the shortlist. The timings include query preparation, candidate selection and ranking. [Paired timings and reference-neighbor counts](../../docs/benchmarks/vpack_ivf_filtered_maxsim_headroom.json)
+
+Prepare the real fixture with `ivf_filtered_maxsim.py prepare ARCHIVE FIXTURE.npz`. Extract `packages/fast-shared/src/fast_shared/vpack_ivf.py` from commit `efa9181a` as `ivf_reference.txt`. Run `ivf_filtered_maxsim.py compare FIXTURE.npz ivf_reference.txt result.json` using the four-thread benchmark worker.

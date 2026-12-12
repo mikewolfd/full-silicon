@@ -22,6 +22,7 @@ import json
 import math
 import mmap
 import os
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -2528,15 +2529,67 @@ class IVFMaxSimIndex:
         out_sc = np.full((n_q, top_k), -1e30, dtype=np.float32)
         out_id = np.full((n_q, top_k), -1, dtype=np.int64)
 
-        # Direct allowed bypass when filter is highly selective (guarantees 1.00 exact recall at 1% selectivity!)
-        direct_all_allowed = False
-        if allow_bitset is not None:
-            assert allowed_docs is not None
-            if int(allowed_docs.size) <= max(eff_cand_budget, 512) or eff_nprobe >= self.nlist:
-                direct_all_allowed = True
+        # With a fixed candidate set there is no centroid routing to perform.
+        fixed_docs = None
+        if allowed_docs is not None:
+            if allowed_docs.size <= max(eff_cand_budget, 512) or eff_nprobe >= self.nlist:
+                fixed_docs = allowed_docs
+        elif eff_nprobe >= self.nlist and candidate_docs is None:
+            fixed_docs = np.arange(n_docs, dtype=np.int32)
 
-        full_unfiltered = allow_bitset is None and eff_nprobe >= self.nlist and candidate_docs is None
-        all_docs_arange = np.arange(n_docs, dtype=np.int32) if full_unfiltered else None
+        if fixed_docs is not None:
+            # The compressed shortlist cannot remove any document when every
+            # candidate fits the FP16 budget. Keep legacy empty-token semantics.
+            # Accelerate can round an incomplete eight-phrase group differently
+            # when the same passages reach SGEMM in a different order.
+            phrases = q_normed.shape[1]
+            apple_tail = sys.platform == "darwin" and phrases >= 8 and phrases % 8 != 0
+            if self.rerank_fp16 is not None and eff_rerank_k >= fixed_docs.size and not apple_tail:
+                lengths = self.doc_offsets_i32[fixed_docs + 1] - self.doc_offsets_i32[fixed_docs]
+            else:
+                lengths = None
+            if (
+                lengths is not None
+                and np.all(lengths > 0)
+                and phrases > 0
+                and np.isfinite(q_normed).all()
+            ):
+                ext_ids = self.doc_ids_i64[fixed_docs]
+                take = min(int(top_k), int(fixed_docs.size))
+                # A larger batch can switch small token sets to a different native
+                # accumulator. Keep single-query arithmetic below its 64-token threshold.
+                tile = 1
+                if n_q > 1 and lengths.sum() >= 64:
+                    # Limit temporary query copies and candidate score matrices.
+                    tile = max(1, min(16, 65536 // max(len(fixed_docs), q_normed.shape[1] * self.dim)))
+                for start in range(0, n_q, tile):
+                    batch = q_normed[start : start + tile].astype(np.float16).astype(np.float32)
+                    scores = fp16_maxsim_rerank_candidates_fast(
+                        batch,
+                        self.rerank_fp16,
+                        self.doc_offsets_i32,
+                        np.broadcast_to(fixed_docs, (len(batch), len(fixed_docs))),
+                        agg="sum",
+                        cpu_backend=cpu_backend,
+                        max_threads=eff_thr,
+                    )
+                    for qi, row in enumerate(scores, start):
+                        order = np.lexsort((ext_ids, -row))[:take]
+                        out_sc[qi, :take] = row[order]
+                        out_id[qi, :take] = ext_ids[order]
+            else:
+                for qi, q_mat in enumerate(q_normed):
+                    q_rot, q_const = _prepare_pq4d_queries_cpu(
+                        q_mat, self.mu_f32, self._r1_f32, self._r2_f32
+                    )
+                    out_sc[qi], out_id[qi] = self._score_candidate_docs_maxsim(
+                        q_mat, q_rot, q_const, fixed_docs,
+                        top_k=int(top_k),
+                        eff_rerank_k=eff_rerank_k,
+                        cpu_backend=cpu_backend,
+                        max_threads=eff_thr,
+                    )
+            return (out_sc[0], out_id[0]) if was_2d else (out_sc, out_id)
 
         c_offs = self.centroid_doc_offsets_i32
         c_docs = self.centroid_doc_ids_i32
@@ -2549,38 +2602,6 @@ class IVFMaxSimIndex:
             q_rot, q_const = _prepare_pq4d_queries_cpu(
                 q_mat, self.mu_f32, self._r1_f32, self._r2_f32
             )
-
-            if direct_all_allowed:
-                assert allowed_docs is not None
-                sc_q, id_q = self._score_candidate_docs_maxsim(
-                    q_mat,
-                    q_rot,
-                    q_const,
-                    allowed_docs,
-                    top_k=int(top_k),
-                    eff_rerank_k=eff_rerank_k,
-                    cpu_backend=cpu_backend,
-                    max_threads=eff_thr,
-                )
-                out_sc[qi] = sc_q
-                out_id[qi] = id_q
-                continue
-
-            if full_unfiltered:
-                assert all_docs_arange is not None
-                sc_q, id_q = self._score_candidate_docs_maxsim(
-                    q_mat,
-                    q_rot,
-                    q_const,
-                    all_docs_arange,
-                    top_k=int(top_k),
-                    eff_rerank_k=eff_rerank_k,
-                    cpu_backend=cpu_backend,
-                    max_threads=eff_thr,
-                )
-                out_sc[qi] = sc_q
-                out_id[qi] = id_q
-                continue
 
             # PLAID-style coarse token-centroid interaction routing
             q_c_sims = q_mat @ cent_t  # [Q_toks, nlist]

@@ -458,6 +458,56 @@ def test_ivfpq4d_incremental_append_tail_refill_custom_ids_and_empty() -> None:
     assert int(ei2[0]) == 5
 
 
+@pytest.mark.parametrize("backend", ["auto", "numpy"])
+def test_ivfmaxsim_filtered_fp16_skips_packing_and_respects_external_id_ties(backend) -> None:
+    values = np.eye(2, 128, dtype=np.float32)
+    # External IDs 90 and 10 have identical passage vectors.
+    with IVFMaxSimIndex.build(
+        values[[0, 0, 1]], [0, 1, 2, 3], doc_ids=[90, 10, 30], nlist=2, max_threads=4
+    ) as index:
+        queries = values[:, None, :]
+        scores, ids = index.search(queries, top_k=3, allow_ids=[90, 10], rerank_k=2, cpu_backend=backend)
+        np.testing.assert_array_equal(ids, [[10, 90, -1], [10, 90, -1]])
+        np.testing.assert_array_equal(scores[:, :2], [[1, 1], [0, 0]])
+        assert np.all(scores[:, 2] == np.float32(-1e30))
+        assert index._packed_blocks is None
+
+        scores, ids = index.search(queries[0], top_k=1, nprobe=2, rerank_k=3, cpu_backend=backend)
+        np.testing.assert_array_equal(ids, [10])
+        np.testing.assert_array_equal(scores, [1])
+        assert index._packed_blocks is None
+
+        index.search(queries[0], top_k=1, allow_ids=[90, 10], rerank_k=1, cpu_backend=backend)
+        assert index._packed_blocks is not None
+
+
+def test_ivfmaxsim_small_fp16_pool_has_identical_batched_and_individual_scores() -> None:
+    rng = np.random.default_rng(17)
+    docs = rng.normal(size=(26, 128)).astype(np.float32)
+    queries = rng.normal(size=(16, 8, 128)).astype(np.float32)
+    with IVFMaxSimIndex.build(docs, [0, 4, 11, 24, 26], nlist=2, max_threads=4) as index:
+        options = dict(top_k=3, allow_ids=[0, 1, 2], rerank_k=3)
+        scores, ids = index.search(queries, **options)
+        individual = [index.search(query, **options) for query in queries]
+        np.testing.assert_array_equal(ids, np.stack([row[1] for row in individual]))
+        np.testing.assert_array_equal(scores.view(np.uint32), np.stack([row[0] for row in individual]).view(np.uint32))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Accelerate arithmetic")
+def test_ivfmaxsim_partial_apple_phrase_group_keeps_compressed_candidate_order() -> None:
+    rng = np.random.default_rng(43)
+    docs = rng.standard_normal((96, 128), dtype=np.float32)
+    queries = rng.standard_normal((2, 9, 128), dtype=np.float32)
+    with IVFMaxSimIndex.build(docs, [0, 32, 64, 96], nlist=2, max_threads=4) as index:
+        options = dict(top_k=2, allow_ids=[0, 1], rerank_k=2)
+        scores, ids = index.search(queries, **options)
+        assert index._packed_blocks is not None
+        for qi, query in enumerate(queries):
+            single_scores, single_ids = index.search(query, **options)
+            np.testing.assert_array_equal(ids[qi], single_ids)
+            np.testing.assert_array_equal(scores[qi].view(np.uint32), single_scores.view(np.uint32))
+
+
 def test_ivfmaxsim_nprobe_eq_nlist_and_append_parity() -> None:
     """IVFMaxSimIndex with nprobe == nlist matches full-scan MaxSim and supports incremental append."""
     dim = 128
