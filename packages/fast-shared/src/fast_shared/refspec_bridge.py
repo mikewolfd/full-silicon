@@ -2936,6 +2936,7 @@ def write_vpack(
     doc_offsets: np.ndarray | Sequence[int] | None = None,
     fwht_seed: int = 2026,
     include_rerank_fp16: bool = True,
+    rerank_precision: Literal["fp16", "packed10"] | None = None,
     rerank_sidecar: bool = False,
     pq_iters: int = 12,
     use_metal: bool | None = None,
@@ -2955,6 +2956,7 @@ def write_vpack(
             doc_offsets=doc_offsets,
             fwht_seed=fwht_seed,
             include_rerank_fp16=include_rerank_fp16,
+            rerank_precision=rerank_precision,
             rerank_sidecar=rerank_sidecar,
             pq_iters=pq_iters,
             pack_sha256=pack_sha256,
@@ -2969,6 +2971,8 @@ def write_vpack(
             f"Unsupported vpack mode {mode!r}; expected one of "
             f"{sorted(_VPACK_V2_MODES | _VPACK_V3_CODECS)}"
         )
+    if rerank_precision is not None:
+        raise ValueError("rerank_precision requires a v3 codec")
     if doc_offsets is not None:
         raise ValueError("vpack v2 modes do not support ragged doc_offsets; use a v3 codec")
 

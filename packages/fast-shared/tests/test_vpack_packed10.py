@@ -1,7 +1,5 @@
 """Public v3 write/open/search coverage for opt-in dense PQ4D packed refinement."""
 
-import os
-
 import numpy as np
 import pytest
 
@@ -115,9 +113,7 @@ def test_packed_bits_and_invalid_inline_payload(tmp_path):
         vp.open_vpack_v3(path)
 
 
-@pytest.mark.skipif(
-    os.environ.get("VPACK_PACKED10_METAL_TEST") != "1", reason="requires an allocated Metal worker"
-)
+@pytest.mark.skipif(not vp.metal_available(), reason="Apple Metal required")
 def test_metal_matches_packed_reference():
     idx = vp.CompressedVPackIndex.from_vectors(
         docs(129), codec="pq4d_c16", rerank_precision="packed10", use_metal=False
@@ -156,7 +152,7 @@ def test_invalid_candidates_and_missing_compiler(monkeypatch, no_compiler):
         module._cpu_kernel.cache_clear()
 
 
-@pytest.mark.skipif(os.environ.get("VPACK_PACKED10_METAL_TEST") != "1", reason="requires allocated Metal")
+@pytest.mark.skipif(not vp.metal_available(), reason="Apple Metal required")
 def test_invalid_metal_gather():
     import mlx.core as mx
 
@@ -167,3 +163,23 @@ def test_invalid_metal_gather():
     i, s = p.topk(q, ids, k=3, mx=mx, backend="auto")
     np.testing.assert_equal(i, [[2, -1, -1], [-1, -1, -1]])
     np.testing.assert_equal(s[i == -1], np.float32(-1e30))
+
+
+def test_packed_refinement_public_build_and_refspec_writer(tmp_path):
+    from fast_shared.refspec_bridge import write_vpack
+    from fast_shared.retrieval_index import build_compressed_index, search_compressed_dense
+    from fast_shared.vpack_compressed import open_vpack_v3
+
+    rows = np.eye(128, dtype=np.float32)[:20]
+    opts = dict(rerank_precision="packed10", use_metal=False)
+    index = build_compressed_index(rows, codec="pq4d_c16", **opts)
+    expected = search_compressed_dense(index, rows[3], k=4, use_metal=False, max_threads=4)
+    path = tmp_path / "test.vpack"
+    write_vpack(path, rows, mode="pq4d_c16", **opts)
+    with open_vpack_v3(path) as handle:
+        assert handle.header["rerankPrecision"] == "packed10"
+        actual = search_compressed_dense(handle, rows[3], k=4, use_metal=False, max_threads=4)
+        np.testing.assert_array_equal(actual[0], expected[0])
+        np.testing.assert_array_equal(actual[1], expected[1])
+    with pytest.raises(ValueError, match="v3"):
+        write_vpack(path, rows, mode="binary_i8", **opts)
