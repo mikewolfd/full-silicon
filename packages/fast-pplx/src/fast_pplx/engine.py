@@ -30,6 +30,7 @@ from fast_shared.retrieval_index import (
     _normalize_and_validate_doc_metadata,
     _resolve_compressed_target_dim,
     _unwrap_compressed_index,
+    as_ivf_query_batch,
     build_compressed_index as _build_compressed_index,
     search_engine_compressed_vectors,
 )
@@ -2709,12 +2710,16 @@ class FastPplx:
         tdim = int(mrl_dim) if mrl_dim is not None else int(getattr(self, "max_dim", 1024))
         if isinstance(corpus, np.ndarray):
             vecs = np.ascontiguousarray(corpus, dtype=np.float32)
-        elif sub_chunk_chars is not None and corpus:
-            vecs, eff_offsets = self.encode_documents_multivector(
-                corpus,  # type: ignore[arg-type]
-                dimensions=tdim,
-                mode=encode_mode,
+        elif sub_chunk_chars is not None:
+            from fast_shared.hybrid_retrieval import encode_contextual_subchunks
+
+            if corpus and not isinstance(corpus[0], str):
+                raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+            vecs, chunk_offsets = encode_contextual_subchunks(
+                self, corpus, sub_chunk_chars=sub_chunk_chars, dimensions=tdim, encode_mode=encode_mode
             )
+            if corpus or doc_offsets is None:
+                eff_offsets = chunk_offsets
         elif not corpus:
             vecs = np.empty((0, tdim), dtype=np.float32)
         else:
@@ -2756,6 +2761,7 @@ class FastPplx:
                 normalize=True,
                 mode=encode_mode,
             )
+            q_vecs = as_ivf_query_batch(index, q_vecs)
         top_s, top_i = index.search(
             q_vecs,
             top_k=k,

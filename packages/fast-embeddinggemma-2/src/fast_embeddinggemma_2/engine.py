@@ -37,6 +37,7 @@ from fast_shared.retrieval_index import (
     _normalize_and_validate_doc_metadata,
     _resolve_compressed_target_dim,
     _unwrap_compressed_index,
+    as_ivf_query_batch,
     build_compressed_index as _build_compressed_index,
     build_ivf_index as _build_ivf_index,
     search_engine_compressed_vectors,
@@ -2625,6 +2626,7 @@ class FastEmbeddingGemma2:
                     vector_space="mrl",
                 )
                 eff_q_vs = None
+            q_vecs = as_ivf_query_batch(index, q_vecs)
         top_s, top_i = index.search(
             q_vecs,
             top_k=k,

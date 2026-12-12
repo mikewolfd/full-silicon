@@ -4692,6 +4692,17 @@ def search_compressed_maxsim(
     )
 
 
+def as_ivf_query_batch(index: Any, vectors: np.ndarray) -> np.ndarray:
+    """Adapt one embedding per query to the token axis expected by IVF MaxSim."""
+    from .vpack_ivf import IVFMaxSimIndex
+
+    if isinstance(index, IVFMaxSimIndex):
+        return vectors[:, None, :] if vectors.ndim == 2 else vectors
+    if vectors.ndim == 3:
+        raise ValueError(f"3D multi-token query_vecs shape {vectors.shape} is not supported on this IVF search path")
+    return vectors
+
+
 def build_ivf_index(
     vecs: np.ndarray | Sequence[np.ndarray],
     *,

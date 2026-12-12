@@ -27,6 +27,7 @@ from fast_shared.retrieval_index import (
     _attach_compressed_metadata,
     _normalize_and_validate_doc_metadata,
     _resolve_compressed_target_dim,
+    as_ivf_query_batch,
     build_compressed_index as _build_compressed_index,
     build_ivf_index as _build_ivf_index,
     search_engine_compressed_vectors,
@@ -1282,6 +1283,7 @@ class FastBgeSmall:
         else:
             q_list = [queries] if was_single else list(queries)
             q_vecs = self.encode_texts(q_list, is_query=True, add_query_prefix=add_query_prefix, mode=encode_mode)
+            q_vecs = as_ivf_query_batch(index, q_vecs)
         top_s, top_i = index.search(
             q_vecs,
             top_k=k,

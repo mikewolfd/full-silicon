@@ -35,6 +35,7 @@ from .retrieval_index import (
     _resolve_allow_filter,
     _resolve_partition_calibrators,
     _validate_potas_int_arg,
+    as_ivf_query_batch,
     build_engine_index,
     score_document_windows,
     validate_vector_space,
@@ -3205,10 +3206,7 @@ class HybridRetrievalPipeline:
                 raise ValueError(
                     "DC-MaxSim `q_neg` is not supported on IVF indexes; use a multi-vector `.vpack v3` or `CompactRetrievalIndex`"
                 )
-            if q_arr.ndim == 3:
-                raise ValueError(
-                    f"3D multi-token query_vecs shape {q_arr.shape} is not supported on this IVF search path"
-                )
+            q_arr = as_ivf_query_batch(idx_obj, q_arr)
             # Pure-CPU IVFPQ4DIndex / IVFMaxSimIndex (`vpack_ivf.py`) returns FAISS-order (scores_f32, ids_i64).
             # Bound IVF FP16 rerank_k to max(120, k) by default instead of inheriting binary_int8's 256 shortlist.
             kw_ivf: dict[str, Any] = {"top_k": k}
