@@ -11,6 +11,8 @@ from scripts import check_workload_routes as routes
 
 def _result(monkeypatch, case, parts, finish="stop", *, status=200, done=True, receipt=None, **options):
     stream = case.startswith("stream")
+    if receipt is None:
+        receipt = {"route": "mock", "worker_pid": 9, "effective": {"json_schema": "schema" in case}}
     if status != 200:
         raw = b'{"error":{"message":"unsupported option"}}'
     elif stream:
@@ -63,7 +65,8 @@ def test_partial_tool_call_does_not_count(monkeypatch):
 @pytest.mark.parametrize("case", ["schema", "stream-schema"])
 def test_grammar_and_drafting_are_checked_at_dispatch(monkeypatch, case):
     parts = [{"content": '{"code":"ok"}'}]
-    receipt = {"worker_pid": 9, "effective": {"json_schema": True, "speculative": False}}
+    receipt = {"route": "worker", "worker_pid": 9, "effective": {"json_schema": True, "speculative": False}}
+    assert _result(monkeypatch, case, parts, receipt={})["error"] == "missing_dispatch"
     row = _result(monkeypatch, case, parts, receipt=receipt, speculative=False)
     assert row["worker_pid"] == 9 and row["status"] == "PASS"
     receipt["effective"].pop("speculative")

@@ -98,14 +98,16 @@ def _check(gateway, spec, case, *, values=("ok", "blue"), **options):
         else:
             expected = "BA" if "stop" in options else "BANANA"
             valid = output.strip() == expected and finish == "stop"
-        if info:
-            effective = info.get("effective", {})
-            if schema and effective.get("json_schema") is not True:
-                row["error"] = "missing_schema"
-                valid = False
-            if options.get("speculative") is False and effective.get("speculative") is not False:
-                row["error"] = "draft_setting_unconfirmed"
-                valid = False
+        effective = info.get("effective") or {}
+        if not info.get("route") or not info.get("worker_pid") or not effective:
+            row["error"] = "missing_dispatch"
+            valid = False
+        elif schema and effective.get("json_schema") is not True:
+            row["error"] = "missing_schema"
+            valid = False
+        elif options.get("speculative") is False and effective.get("speculative") is not False:
+            row["error"] = "draft_setting_unconfirmed"
+            valid = False
         row["status"] = "PASS" if valid else "FAIL"
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, IndexError) as exc:
         row["error"] = type(exc).__name__
