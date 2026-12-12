@@ -29,7 +29,7 @@ def _page(text: str, page_index: int = 0, **kwargs) -> OCRResult:
 
 
 def test_plain_tables_preserve_literals_empty_fields_and_order() -> None:
-    prose = "Keep <field>, <table-name>, <td-id>, 3 < 9 and 9 > 3.\n"
+    prose = "Keep <field>, <table-name>, <td-id>, x<th and y>2, 3 < 9 and 9 > 3.\n"
     html = "<table><tr><td>café</td><td></td><td>&lt;123&gt;</td></tr></table>"
     gfm = "| Alias | Value |\n| --- | --- |\n| A\\|B | -001.50 |\n| C:\\data | +02 |\n"
     source = prose + html + "\n" + gfm + "End."
@@ -61,6 +61,8 @@ def test_short_markdown_separators_and_single_columns_render_as_text(source, row
     "<table><tr><td>1</td></tr><tr><td>2</td><td>3</td></tr></table>",
     "<table><tr><td>X<br>Y</td></tr></table>",
     "<table><tr><td>1</tr></table>",
+    "Before <td rowspan=2>unfinished",
+    "Before <table",
     "a | b | c\n--- | ---\n1 | 2",
     "a | b\n--- | ---\n1 | 2 | 3",
 ])

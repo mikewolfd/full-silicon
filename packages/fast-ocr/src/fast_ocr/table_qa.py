@@ -562,7 +562,9 @@ def render_plain_tables(result: OCRResult) -> OCRResult:
 
     def append_prose(segment: str) -> None:
         nonlocal count
-        if re.search(r"</?(?:table|tr|td|th|thead|tbody|tfoot)(?=[\s/>]|$)", segment, re.I):
+        # A comparison such as x<th and y>2 is prose. Require a closing
+        # delimiter, an attribute assignment or a tag cut off at end of input.
+        if re.search(r"</?(?:table|tr|td|th|thead|tbody|tfoot)(?=\s*(?:/?>|$)|\s+[\w:.-]+\s*=)", segment, re.I):
             raise ValueError("incomplete table markup")
         lines = segment.splitlines(keepends=True)
         pos = 0
