@@ -95,6 +95,7 @@ from .retrieval_index import (
     validate_vector_space,
     validate_vector_space_match,
 )
+from .vpack_profiles import DEFAULT_VPACK_CODEC, VPACK_PROFILES, VPackProfile, vpack_profile
 from .refspec_bridge import (
     CompactRetrievalSemanticIndex,
     FastSiliconQueryEncoder,
@@ -1328,6 +1329,10 @@ __all__ = [
     "detect_cgroup_cpu_limit",
     "IVFMaxSimIndex",
     "IVFPQ4DIndex",
+    "DEFAULT_VPACK_CODEC",
+    "VPACK_PROFILES",
+    "VPackProfile",
+    "vpack_profile",
     "VPackV3Index",
     "encode_pq4d_c16_with_codebook",
     "CompactRetrievalSemanticIndex",

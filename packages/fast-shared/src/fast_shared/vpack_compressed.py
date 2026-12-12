@@ -44,6 +44,7 @@ import tempfile
 from typing import Any, Literal
 import numpy as np
 from . import cpu_kernels as _cpu_kernels
+from .vpack_profiles import DEFAULT_DENSE_RERANK_TOP_R, DEFAULT_MAXSIM_RERANK_TOP_R, DEFAULT_VPACK_CODEC
 from .cpu_kernels import (
     CpuBackendMode as CpuBackendMode,
     e8_2b_maxsim_search_topk_fastscan,
@@ -236,8 +237,6 @@ VPACK_V3_SCHEMA_VERSION: str = "3"
 VALID_DC_NEG_AGGS: frozenset[str] = frozenset({"sum", "mean", "max"})
 VALID_VPACK_PRUNE_MODES: frozenset[str] = frozenset({"none", "siftmax"})
 VPackPruneMode = Literal["none", "siftmax"]
-DEFAULT_DENSE_RERANK_TOP_R: int = 100
-DEFAULT_MAXSIM_RERANK_TOP_R: int = 32
 
 
 def validate_v3_codec(codec: str) -> VPackV3Codec:
@@ -2192,6 +2191,7 @@ class CompressedVPackIndex:
     l5_compand_mode: L5R4CompandMode = "none"
     rerank_packed10: _vpack_packed10.Packed10 | None = None
     rerank_grouped9: Grouped9 | None = None
+    _stored_depth: int | None = field(default=None, init=False, repr=False)
     _r1_f32: np.ndarray = field(init=False, repr=False)
     _r2_f32: np.ndarray = field(init=False, repr=False)
     _mlx_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
@@ -2257,6 +2257,10 @@ class CompressedVPackIndex:
 
     @property
     def default_rerank_top_r(self) -> int:
+        if self._stored_depth is not None:
+            return self._stored_depth
+        if self.codec != DEFAULT_VPACK_CODEC or self.rerank_fp16 is None:
+            return 32 if self.is_multi_vector else 100
         return DEFAULT_MAXSIM_RERANK_TOP_R if self.is_multi_vector else DEFAULT_DENSE_RERANK_TOP_R
 
     @property
@@ -2395,7 +2399,7 @@ class CompressedVPackIndex:
         cls,
         vectors: np.ndarray,
         *,
-        codec: VPackV3Codec = "gw1b_fwht",
+        codec: VPackV3Codec = DEFAULT_VPACK_CODEC,
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         fwht_seed: int = DEFAULT_FWHT_SEED,
         include_rerank_fp16: bool = True,
@@ -2677,7 +2681,7 @@ class CompressedVPackIndex:
         cls,
         vectors: np.ndarray,
         *,
-        codec: VPackV3Codec = "gw1b_fwht",
+        codec: VPackV3Codec = DEFAULT_VPACK_CODEC,
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         fwht_seed: int = DEFAULT_FWHT_SEED,
         include_rerank_fp16: bool = True,
@@ -4195,7 +4199,7 @@ class CompressedVPackIndex:
         query_vecs: np.ndarray,
         k: int = 10,
         *,
-        rerank_top_r: int = DEFAULT_DENSE_RERANK_TOP_R,
+        rerank_top_r: int | None = None,
         rerank_fp16: np.ndarray | None = None,
         use_rerank: bool = True,
         use_metal: bool | Literal["auto"] | None = "auto",
@@ -4225,6 +4229,8 @@ class CompressedVPackIndex:
             context="CompressedVPackIndex.search_dense",
         )
         k = _validate_positive_int(k, name="k")
+        if rerank_top_r is None:
+            rerank_top_r = self.default_rerank_top_r if not self.is_multi_vector else DEFAULT_DENSE_RERANK_TOP_R
         rerank_top_r = _validate_non_negative_int(rerank_top_r, name="rerank_top_r")
         max_threads = _validate_non_negative_int(max_threads, name="max_threads")
         query_bits = _validate_query_bits(query_bits)
@@ -4865,7 +4871,7 @@ class CompressedVPackIndex:
         neg_weight: float = 1.0,
         neg_agg: DCNegAgg = "sum",
         doc_offsets: np.ndarray | Sequence[int] | None = None,
-        rerank_top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
+        rerank_top_r: int | None = None,
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | Literal["auto"] | None = "auto",
         query_bits: int | None = None,
@@ -4898,6 +4904,8 @@ class CompressedVPackIndex:
         alpha = _validate_neg_weight(neg_weight)
         eff_agg = validate_dc_neg_agg(neg_agg)
         qb_opt = _validate_query_bits_opt(query_bits)
+        if rerank_top_r is None:
+            rerank_top_r = 32  # Contrastive queries have a separate, uncalibrated shortlist.
         eff_prune_mode = validate_prune_mode(prune_mode)
         if siftmax_t_sigma is not None:
             _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
@@ -5071,7 +5079,7 @@ class CompressedVPackIndex:
         k: int = 10,
         *,
         doc_offsets: np.ndarray | Sequence[int] | None = None,
-        rerank_top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
+        rerank_top_r: int | None = None,
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | Literal["auto"] | None = "auto",
         query_bits: int | None = None,
@@ -5119,6 +5127,8 @@ class CompressedVPackIndex:
                 prune_mode=eff_prune_mode,
                 siftmax_t_sigma=siftmax_t_sigma,
             )
+        if rerank_top_r is None:
+            rerank_top_r = self.default_rerank_top_r if self.is_multi_vector else DEFAULT_MAXSIM_RERANK_TOP_R
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -5513,7 +5523,7 @@ def write_vpack_v3(
     vectors: np.ndarray | CompressedVPackIndex,
     rids_per_doc: Sequence[int | Sequence[int]] | None = None,
     *,
-    codec: VPackV3Codec = "gw1b_fwht",
+    codec: VPackV3Codec = DEFAULT_VPACK_CODEC,
     doc_offsets: np.ndarray | Sequence[int] | None = None,
     fwht_seed: int = DEFAULT_FWHT_SEED,
     include_rerank_fp16: bool = True,
@@ -5946,7 +5956,7 @@ def search_dc_maxsim(
     neg_weight: float = 1.0,
     neg_agg: DCNegAgg = "sum",
     doc_offsets: np.ndarray | Sequence[int] | None = None,
-    rerank_top_r: int = DEFAULT_MAXSIM_RERANK_TOP_R,
+    rerank_top_r: int | None = None,
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | Literal["auto"] | None = "auto",
     query_bits: int | None = None,
@@ -6409,6 +6419,8 @@ def open_vpack_v3(
             vector_space=vector_space,
             l5_compand_mode=l5_compand_mode,
         )
+        if "defaultRerankTopR" in header:
+            cidx._stored_depth = _validate_positive_int(header["defaultRerankTopR"], name="defaultRerankTopR")
         return VPackV3MmapHandle(
             path=resolved,
             header=header,

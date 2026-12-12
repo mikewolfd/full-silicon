@@ -336,7 +336,7 @@ def test_vpack_v3_maxsim_ragged_roundtrip_and_metal_cpu_parity(
         assert sidx.is_multi_window
         assert sidx.num_docs == n_docs
         assert sidx.num_windows == n_toks
-        assert sidx._rerank_top_r == 32
+        assert sidx._rerank_top_r == (128 if codec == "pq4d_c16" else 32)
         cidx = sidx.compressed_index
         assert cidx is not None and cidx.doc_offsets_i32 is not None
 
