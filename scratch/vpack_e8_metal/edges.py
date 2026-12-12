@@ -9,9 +9,9 @@ from candidates import encode
 from fast_shared import vpack_compressed as vp
 
 
-def edge_cases(encoder=encode):
+def edge_cases(encoder=encode, seed=640):
     dims = (128, 384, 512, 768, 1024)
-    rng = np.random.default_rng(640)
+    rng = np.random.default_rng(seed)
     result = {}
     mx.set_memory_limit(768 * 1024**2)
     for d in dims:
