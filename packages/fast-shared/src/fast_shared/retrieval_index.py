@@ -31,6 +31,7 @@ from typing import Any, Literal
 import numpy as np
 
 from . import cpu_kernels as _cpu_kernels
+from .vpack_profiles import DEFAULT_VPACK_CODEC
 from ._vpack_common import VALID_VPACK_V3_CODECS as VALID_COMPRESSED_CODECS, VPackV3Codec as CompressedCodec
 from .cpu_kernels import (
     NF4_DEFAULT_RHT_SEED,
@@ -3992,7 +3993,7 @@ def _meta_sidecar_path(vpack_path: Path) -> Path:
 def build_compressed_index(
     vectors: np.ndarray,
     *,
-    codec: CompressedCodec = "gw1b_fwht",
+    codec: CompressedCodec = DEFAULT_VPACK_CODEC,
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
     fwht_seed: int = 2026,
     include_rerank_fp16: bool = True,
@@ -4048,7 +4049,7 @@ def search_compressed_dense(
     query_vecs: np.ndarray,
     k: int = 10,
     *,
-    rerank_top_r: int = 100,
+    rerank_top_r: int | None = None,
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | Literal["auto"] | None = None,
     query_bits: int = 4,
@@ -4060,7 +4061,7 @@ def search_compressed_dense(
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
     allow_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Search a `CompressedVPackIndex` for Dense top-k (optional Stage-2 FP16 rerank, default R=100)."""
+    """Search a `CompressedVPackIndex` for Dense top-k (optional Stage-2 FP16 rerank, PQ4D default R=64)."""
     cidx = _unwrap_compressed_index(index)
     return cidx.search_dense(
         query_vecs,
@@ -4640,7 +4641,7 @@ def search_compressed_maxsim(
     k: int = 10,
     *,
     doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
-    rerank_top_r: int = 32,
+    rerank_top_r: int | None = None,
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | Literal["auto"] | None = None,
     query_bits: int | None = None,

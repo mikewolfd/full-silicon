@@ -1,0 +1,32 @@
+{
+  "chip": "M4 Pro",
+  "queries_sha256": "3c193da506b0d01a61cf68733b4048c6f1bb8d28f30b3b401764609fa76220f0",
+  "truth_sha256": "b572fd862153d322f554aef3e47268a251f40e31580b7d5880523f9b62762d62",
+  "rows": {
+    "local_rag": {
+      "codec": "pq4d_c16",
+      "precision": "fp16",
+      "depth": 48,
+      "1": {
+        "hits": 9916,
+        "slots": 10000,
+        "recall": 0.9916,
+        "worst_misses": 3,
+        "missed_queries": 69,
+        "ids_sha256": "96364574f3feac6a62817f7d73633e5c6c025a2417c8fec7542f6e646dbc8226",
+        "changed_order_vs_b1": 0
+      }
+    }
+  },
+  "worker": {
+    "job_id": "job-af5ae59bb6dc",
+    "exit_code": 0,
+    "duration_sec": 19.194141792002483,
+    "peak_phys_footprint_mib": 4055.875,
+    "swap_delta_mib": 0.0,
+    "quiesce_mode": "headroom",
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "cores": 4
+  }
+}
