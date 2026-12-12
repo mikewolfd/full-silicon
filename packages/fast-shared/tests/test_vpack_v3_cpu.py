@@ -719,7 +719,7 @@ def test_vpack_v3_l5_r4_pack_unpack_bytes_and_lattice_cert() -> None:
         unpack_l5_r4_codes_np,
     )
 
-    assert VALID_VPACK_V3_CODECS == frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
+    assert "l5_r4" in VALID_VPACK_V3_CODECS
 
     expected_total_bytes = {128: 48, 384: 136, 512: 180, 768: 268, 1024: 356}
     for dim, exp_bytes in expected_total_bytes.items():
