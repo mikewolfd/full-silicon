@@ -58,3 +58,16 @@ The original profile put 381 ms of a 433 ms batch in the native scan and selecti
 | Hand-assigned registers for the whole loop | 0 | 1.087× |
 
 Each exploratory variant ran ten paired rounds with identical outputs. The release uses four queries and two explicit lookup temporaries. It accounts for carries between adjacent byte sums in registers, then restores document order before candidate selection. The compiled loop check is part of the Linux x86 CI build for GCC and Clang. Run it on the native worker with `python scripts/check_pq4d_x86_spills.py`, or pass `--library` to inspect an already-built ELF library. [Loop check](../../scripts/check_pq4d_x86_spills.py)
+
+## AVX2 candidate selection and compact reranking
+
+On the eight-vCPU Linux droplet, four worker threads searched 100K Cohere passages in batches of 1,000 under headroom. PQ4D checked whether each passage could still enter the top 64 before calculating its floating-point score. The release comparison against the previous spill-free lookup recovered the same 10,000 ranked IDs and FP32 score bits. The median paired throughput ratio was 1.096×, with 9 of ten rounds faster.
+
+At 99.51% matched aggregate top-ten recall, vpack reached 3,237 queries/s and FAISS reached 3,429 queries/s. The median within-round vpack/FAISS throughput ratio was 0.932×, with vpack ahead in 0 of five rounds. Across the five rounds, median average latency per 1,000-query batch was 308.9 ms for vpack and 291.6 ms for FAISS. GCC and Clang produced zero direct stack accesses in the inspected lookup loop and the entire sparse scoring function, including the heap update. Run the Linux CI check with `python scripts/check_pq4d_x86_spills.py --include-selection` on an AVX2/FMA machine. Independent parity checks covered 56 cases including short final blocks, tied scores, missing scales, subnormal scales, nonfinite inputs and filtered searches.
+
+| Compact refinement at R128 | Refinement storage per passage | Recall@10 | AVX2 scoring throughput vs. portable C++ | Release whole-search throughput vs. previous compact path |
+| --- | ---: | ---: | ---: | ---: |
+| packed10 | 1,282 bytes | 99.80% | 1.291× | 1.029× |
+| grouped9 | 1,280 bytes | 99.81% | 1.287× | 1.074× |
+
+The compact comparisons held the PQ4D scan fixed to isolate the reranking change. All 128,000 compact candidate scores matched the portable implementation bit for bit on the fixture. Multiplying the ten-bit significand by the exact power of two for subnormal half-precision scales removed a library call. Each format also matched the old scorer across all 1,024 nonnegative subnormal-or-zero bit patterns and the smallest normal scale. The compact rows use their own measured recall. [Search rounds, native checks and index settings](../../docs/benchmarks/vpack_linux_avx2_selection.json)
