@@ -2,6 +2,7 @@
 """Head-to-head VPack vs Peer Vector Engine Benchmark Suite & Quick Settings Validator (`fs-vc72`).
 
 Subcommands:
+    profiles         Compare candidate settings against workload-specific targets.
     matrix           Exhaustive constrained grid, exact reference checks and optional per-case timings.
     validate         Fast (< 10 s) CPU settings matrix validator covering all .vpack v3, L5,
                      CompactRetrievalIndex, IVFPQ4DIndex, filtered search, MaxSim, and
@@ -527,6 +528,16 @@ def build_parser() -> argparse.ArgumentParser:
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import bench_vpack_matrix as matrix
+    import bench_vpack_profiles as profiles
+
+    p_profiles = sub.add_parser("profiles", help="Evaluate vpack workload profiles on real data.")
+    profiles.arguments(p_profiles)
+
+    def run_profiles(args: argparse.Namespace) -> int:
+        vp._ensure_fast_shared_importable()
+        return profiles.run(args, vp)
+
+    p_profiles.set_defaults(func=run_profiles)
 
     p_matrix = sub.add_parser("matrix", help="Validate all applicable combinations in a finite vpack grid.")
     matrix.arguments(p_matrix)
