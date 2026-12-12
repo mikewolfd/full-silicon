@@ -2939,6 +2939,7 @@ def write_vpack(
     rerank_precision: Literal["fp16", "packed10"] | None = None,
     rerank_sidecar: bool = False,
     pq_iters: int = 12,
+    e8_fused_encode: bool = False,
     use_metal: bool | None = None,
 ) -> str:
     """Write a `.vpack` binary sidecar (`schemaVersion="2"` for v2 modes, `"3"` for v3 codecs).
@@ -2964,6 +2965,7 @@ def write_vpack(
             model_id=model_id,
             pack_id=pack_id,
             use_metal=use_metal,
+            e8_fused_encode=e8_fused_encode,
         )
 
     if mode not in _VPACK_V2_MODES:
@@ -2973,6 +2975,8 @@ def write_vpack(
         )
     if rerank_precision is not None:
         raise ValueError("rerank_precision requires a v3 codec")
+    if e8_fused_encode:
+        raise ValueError("e8_fused_encode requires mode=e8_2b")
     if doc_offsets is not None:
         raise ValueError("vpack v2 modes do not support ragged doc_offsets; use a v3 codec")
 

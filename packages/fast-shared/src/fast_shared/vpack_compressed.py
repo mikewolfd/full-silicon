@@ -2682,6 +2682,7 @@ class CompressedVPackIndex:
                 l5_encoder=l5_encoder,
                 l5_compand_mode=self.l5_compand_mode,
                 l5_alpha_mode=l5_alpha_mode,
+                e8_fused_encode=e8_fused_encode,
                 use_metal=use_metal,
                 vector_space=self.vector_space,
             )

@@ -4017,6 +4017,7 @@ def build_compressed_index(
     l5_encoder: L5EncoderMode = "B2_4x2",
     l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
     fallback_to_e8: bool = False,
+    e8_fused_encode: bool = False,
     use_metal: bool | Literal["auto"] | None = None,
     vector_space: str | None = None,
 ) -> Any:
@@ -4035,6 +4036,7 @@ def build_compressed_index(
         l5_compand_mode=l5_compand_mode,
         fallback_to_e8=fallback_to_e8,
         use_metal=use_metal,
+        e8_fused_encode=e8_fused_encode,
         vector_space=vector_space,
     )
 
