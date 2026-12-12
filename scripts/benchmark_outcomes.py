@@ -650,6 +650,11 @@ def _build_record(
     sub_benchmarks: Mapping[str, Any],
     host_mem_gb: float,
 ) -> dict[str, Any]:
+    # A loop-trimmed OCR prefix can have a legacy finish reason of "stop".
+    # Keep that reason alongside completeness and award no credit to incomplete pages.
+    complete = diagnostics.get("per_item_complete")
+    if complete and any(c is False for c in complete):
+        valid_flags = [v and c is not False for v, c in zip(valid_flags, complete, strict=True)]
     summary = compute_outcome_metrics(valid_flags, item_scores, max(wall_sec, 1e-6))
     rec = summary.to_dict()
 
@@ -713,8 +718,8 @@ def _resolve_ocr_max_tokens(pkg_name: str, extra: argparse.Namespace) -> int:
     return 8192 if pkg_name == "fast-ocr" else 4096
 
 
-def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
-    p = argparse.ArgumentParser(add_help=False)
+def _parse_extra_flags(extra_args: Sequence[str], *, strict: bool = False) -> argparse.Namespace:
+    p = argparse.ArgumentParser(add_help=False, allow_abbrev=not strict)
     p.add_argument("--mode", default=None)
     p.add_argument("--ane-profile", default=None)
     p.add_argument("--ane-variant", default="fp16")
@@ -833,7 +838,9 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--visual-chunks", type=int, default=8)
     p.add_argument("--no-visual-crop-margins", action="store_true", default=False)
     p.add_argument("--grid-bucket-step", type=int, default=None)
-    ns, _ = p.parse_known_args(list(extra_args))
+    ns, unknown = p.parse_known_args(list(extra_args))
+    if strict and unknown:
+        raise ValueError(f"unknown workload arguments: {unknown!r}")
     return ns
 
 
@@ -4376,6 +4383,9 @@ def _summarize_cat5_rates(
         "model_family": family,
         "backends_used": backends_used,
         "per_item_backend": [m.get("backend_used") for m in metas],
+        "per_item_complete": [m.get("complete") for m in metas],
+        "per_item_speculative_mode": [m.get("speculative_mode") for m in metas],
+        "per_item_drafted_tokens": [m.get("drafted_tokens") for m in metas],
         "per_item_finish_reason": [m.get("finish_reason") for m in metas],
         "per_item_elapsed_sec": [m.get("elapsed_sec") for m in metas],
         "pages_per_sec": round(float(n_pages) / wall, 4),
@@ -4733,6 +4743,9 @@ def _run_cat5_worker(
 
     def _fast_result_meta(res: Any) -> dict[str, Any]:
         return {
+            "complete": getattr(res, "complete", res.finish_reason == "stop"),
+            "speculative_mode": (getattr(res, "metadata", None) or {}).get("speculative_mode"),
+            "drafted_tokens": getattr(res.timings, "drafted_tokens", None),
             "backend_used": res.backend_used,
             "finish_reason": res.finish_reason,
             "model_family": default_family,
@@ -5514,6 +5527,16 @@ def _run_cat5_worker(
             gemma4_eng.close()
         if fast_eng is not None and hasattr(fast_eng, "close"):
             fast_eng.close()
+    if pkg_name == "fast-ocr":
+        for record in records:
+            suite = next(iter(record.get("sub_benchmarks") or {}), "")
+            width = _resolve_cat5_suite_batch_size(suite, extra)
+            record["diagnostics"].update(
+                phase="warm", batch_size=width, requested_speculative=extra.speculative,
+            )
+            # Only the serial dispatch guarantees one caller request per item.
+            if width == 1:
+                record["diagnostics"]["request_count"] = record["n_items"]
     if pkg_name == "fast-ocr" and extra.ocr_model and eff_backend != "apple-vision":
         for record in records:
             # The selected checkpoint may be bypassed by auto routing. Keep
@@ -6795,6 +6818,23 @@ def _cmd_stage_gov(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_qualify(args: argparse.Namespace) -> int:
+    """Keep a benchmark's descriptive result separate from adopting a default."""
+    from bench_lib.workload_qualification import qualify
+
+    def read(path):
+        return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
+
+    try:
+        result = qualify(read(args.expected_manifest), read(args.calibration), read(args.trial),
+                         confirmation=read(args.confirmation), parity=read(args.parity),
+                         deterministic=read(args.deterministic), parse_flags=_parse_extra_flags)
+    except (ValueError, KeyError, TypeError, OSError, IndexError, AttributeError) as exc:
+        result = {"verdict": "FAIL", "error": f"invalid evidence: {exc}"}
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0 if result["verdict"] == "PASS" else 1
+
+
 def _cmd_compare(args: argparse.Namespace) -> int:
     base_doc = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
     cand_doc = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
@@ -6837,6 +6877,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         ev = evaluate_promotion_gates(
             br,
             cr,
+            **({"max_host_fraction": 0.78} if manifest else {}),
             profile=args.gate_profile,
             lossless_tolerance=args.lossless_tolerance,
             min_eot_ratio=float(args.min_eot_ratio),
@@ -7161,6 +7202,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     abba_arms = [parse_abba_arm(x) for x in (args.abba_compare or [])]
     try:
         manifest = _manifest(args.expected_manifest)
+        if manifest:
+            if abba_arms and args.extra_args:
+                raise ValueError("--extra-args cannot override labeled arms")
+            for _, flags in abba_arms or [("", args.extra_args or "")]:
+                _parse_extra_flags(shlex.split(flags), strict=True)
         if len(abba_arms) > 2:
             raise ValueError("ABBA requires exactly two arms")
         paired = len(abba_arms) == 2
@@ -7230,6 +7276,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if (opt_lock_path is None and opt_min_free_gib is None)
         else _hw_lock(opt_lock_path, min_free_mem_gib=opt_min_free_gib)
     )
+    if manifest:
+        from bench_lib.workload_qualification import monitor_wired, hard_failure
+
     lock_info: SwapWindowInfo | None = None
     try:
         with lock_ctx as lock_info:
@@ -7254,9 +7303,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     lbl, fl = abba_arms[side if paired else 0] if abba_arms else ("", args.extra_args or "")
                     if paired:
                         print(f"  ABBA step {step + 1}/{len(schedule)} [{tag}:{lbl}]...", file=sys.stderr, flush=True)
-                    recs = _spawn_isolated_worker(
-                        python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=fl, args=args
-                    )
+                    with monitor_wired() if manifest else _null_ctx() as wired:
+                        recs = _spawn_isolated_worker(
+                            python_exe=worker_py, pkg_name=pkg, label=lbl, extra_flags=fl, args=args
+                        )
+                    if manifest:
+                        for rec in recs:
+                            rec["diagnostics"] = {**(rec.get("diagnostics") or {}), "wired": wired}
                     if not recs:
                         errors.append(f"missing worker output {pkg} {arm} repeat={index + 1}")
                     for rec in recs:
@@ -7281,6 +7334,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
                         elif "scenario" in row:
                             errors.append(f"workload record requires --expected-manifest: {_record_label(row)}")
                         per_arm[arm][index].append(row)
+                    if manifest and hard_failure(recs, wired, host_mem, lock_info):
+                        errors.append(f"stop after hard failure or memory limit on {pkg} {arm} repeat {index + 1}")
+                        break
+                if manifest and errors:
+                    break
     except InsufficientUmaHeadroomError as exc:
         print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
         return 2
@@ -7315,6 +7373,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         for ra, rb in (pairs if not errors else []):
             ev = evaluate_promotion_gates(
                 ra, rb, profile=args.gate_profile,
+                **({"max_host_fraction": 0.78} if manifest else {}),
                 lossless_tolerance=args.lossless_tolerance,
                 min_eot_ratio=float(args.min_eot_ratio),
                 host_mem_gb=host_mem if host_mem > 0 else None,
@@ -7367,6 +7426,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "coverage_errors": errors,
     }
     if manifest:
+        payload["workload_flags"] = [fl for _, fl in abba_arms] or [args.extra_args or ""]
         payload["expected_manifest"] = manifest
     if isinstance(lock_info, Mapping):
         payload["lock_telemetry"] = dict(lock_info)
@@ -7601,6 +7661,15 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--markdown", action="store_true", help="Render cross-chip/cross-family Markdown tables instead of JSON")
     cp.add_argument("--markdown-out", default=None, help="Optional path to write Markdown comparison tables")
     cp.set_defaults(func=_cmd_compare)
+
+    q = sub.add_parser("qualify", help="Check a frozen workload slice against calibration and release criteria")
+    q.add_argument("--expected-manifest", required=True)
+    q.add_argument("--calibration", required=True, help="Baseline vs itself using the same ABBA schedule")
+    q.add_argument("--trial", required=True, help="Native baseline vs candidate ABBA JSON")
+    q.add_argument("--confirmation", help="Fresh trial confirming a timing regression")
+    q.add_argument("--parity", help="Greedy off/on token evidence for lossless drafting")
+    q.add_argument("--deterministic", help="Separate matched deterministic baseline results")
+    q.set_defaults(func=_cmd_qualify)
 
     pg = sub.add_parser(
         "parity-gate-v2",
