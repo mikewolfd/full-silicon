@@ -135,3 +135,31 @@ Eight paired rounds measured public search with four threads and headroom. The t
 | M5 | Contracts | 5.046 ms | 4.386 ms | 1.15× |
 
 On the earlier grouped Cohere fixture, batch-16 PQ4D fell from 9.366 to 3.388 ms on M5 and 2.516 to 2.061 ms on M4 Pro, preserving 637 of 640 neighbors at R64. Reproduce with the two probe scripts in this directory and the corresponding reference modules from commit `0d328d76`. [Measurements, input digests and spill counts](../../docs/benchmarks/vpack_pq4d_short_maxsim.json)
+
+## Inverted-list routing at 99.51% recall
+
+Each CPU engine searched the same 100,000 real 1,024-dimensional MS MARCO passages. Each timed call returned ten IDs for one query. The four configurations used product quantization with four-bit codes and refinement against stored vectors. Vpack stored FP16 refinement vectors. FAISS 1.16.1 stored FP32 vectors in `IndexRefineFlat`. The routed configurations each trained 128 inverted lists and reranked 128 candidates. The full scans calibrated their rerank depth. All eight timed passes for every configuration recovered exactly 9,951 of 10,000 exhaustive neighbors. Each pass used four threads and headroom with the same shuffled query order within a machine.
+
+Each latency is the median of the eight per-pass median call times, in milliseconds.
+
+| Machine | Vpack full scan | Vpack routed | FAISS full scan | FAISS routed |
+| --- | ---: | ---: | ---: | ---: |
+| M4 Pro | 0.221 | 0.239 | 0.513 | 0.382 |
+| M5 | 0.199 | 0.210 | 0.466 | 0.356 |
+| Linux AVX2 | 2.274 | 2.456 | 3.354 | 2.613 |
+
+All three machines matched recall at vpack full-scan R64, 85 probed lists for vpack IVF, and 83 for FAISS IVF. The flat FAISS index used R56 for the first 509 query positions and R55 for the rest. Vpack visited an average of 65,276 passages when probing 85 lists. Probing 79 lists placed only 9,950 reference neighbors in the scanned lists, even assuming perfect ranking. The first probe count whose lists contained 9,951 was 80. The counts describe this corpus and these trained centroids.
+
+The complete Mac index files occupied 219,205,504 bytes for full-scan vpack, 221,189,128 for routed vpack, 422,465,727 for flat FAISS and 424,025,638 for routed FAISS. Vpack's file totals include refinement sidecars. These are persisted sizes.
+
+Freezing the settings and applying them to 1,000 disjoint queries produced the following top-ten hit counts out of 10,000. The reference used exhaustive FP64 dot products and corpus-row tie breaks. Sixteen control queries reproduced all reference IDs in order.
+
+| Machine | Vpack full scan | Vpack routed | FAISS full scan | FAISS routed |
+| --- | ---: | ---: | ---: | ---: |
+| M4 Pro | 9958 | 9950 | 9964 | 9953 |
+| M5 | 9958 | 9950 | 9964 | 9953 |
+| Linux AVX2 | 9958 | 9950 | 9964 | 9953 |
+
+Sorting selected list IDs into storage order in the Python caller preserved every output ID and score bit on both Macs. Its median whole-search latency was higher in all eight comparisons, at probe counts 8 and 85 for one query and batches of 16. The index retains its existing list order. The Python fallback for batched IVF searches now honors the first `OMP_NUM_THREADS` value for automatic outer query parallelism, including four-thread fast-worker jobs. [Repeated timings, routing coverage, index sizes and independent-query results](../../docs/benchmarks/vpack_ivf_100k_headroom.json)
+
+To reproduce, use `disjoint_million.py select` to populate a directory with the independent query embeddings. Run `ivf_matched.py --reference DIRECTORY` and place the resulting `truth.npy` in that directory. Run `ivf_matched.py DIRECTORY` with both the repository and fast-shared source on the Python path, using a four-thread headroom worker. The FAISS peer uses the repository peer-benchmark environment in a separate process.

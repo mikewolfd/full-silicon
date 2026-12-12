@@ -72,7 +72,7 @@ _IVF_POOL: ThreadPoolExecutor | None = None
 
 
 def _resolve_ivf_outer_workers(eff_thr_cfg: int, q_n: int) -> int:
-    """Resolve outer query-batch worker count (`q_n >= 4` and `eff_thr_cfg != 1`)."""
+    """Choose Python query workers using the explicit hint or the job’s OpenMP thread limit."""
     if eff_thr_cfg == 1 or q_n < 4:
         return 1
     try:
@@ -81,7 +81,13 @@ def _resolve_ivf_outer_workers(eff_thr_cfg: int, q_n: int) -> int:
     except Exception:
         hw = int(os.cpu_count() or 1)
     hw = max(1, min(64, hw))
-    eff = min(hw, int(eff_thr_cfg)) if eff_thr_cfg > 1 else hw
+    if eff_thr_cfg <= 0:
+        outer = os.environ.get("OMP_NUM_THREADS", "0").partition(",")[0]
+        try:
+            eff_thr_cfg = int(outer)
+        except ValueError:
+            eff_thr_cfg = 0
+    eff = min(hw, eff_thr_cfg) if eff_thr_cfg > 0 else hw
     return max(1, min(q_n, eff))
 
 

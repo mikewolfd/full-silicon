@@ -56,9 +56,9 @@ def select(parquet, dest):
     ), indent=2) + "\n")
 
 
-def ground_truth(data):
-    corpus_path = MILLION / "corpus.npy"
-    assert digest(corpus_path) == CORPUS_HASH
+def ground_truth(data, corpus_dir=MILLION, expected_hash=CORPUS_HASH):
+    corpus_path = corpus_dir / "corpus.npy"
+    assert digest(corpus_path) == expected_hash
     docs = np.load(corpus_path, mmap_mode="r")
     anchors = np.load(OLD / "queries.npy")[:16]
     queries = np.concatenate([anchors, np.load(data / "queries.npy")]).astype(np.float64)
@@ -75,9 +75,9 @@ def ground_truth(data):
             candidates = np.concatenate((best_ids[i], start + local))
             top = np.lexsort((candidates, -values))[:10]
             best_scores[i], best_ids[i] = values[top], candidates[top]
-    np.testing.assert_array_equal(best_ids[:len(anchors)], np.load(MILLION / "gt_ids.npy")[:len(anchors)])
+    np.testing.assert_array_equal(best_ids[:len(anchors)], np.load(corpus_dir / "gt_ids.npy")[:len(anchors)])
     np.save("truth.npy", best_ids[len(anchors):])
-    Path("result.json").write_text(json.dumps(dict(corpus_sha256=CORPUS_HASH,
+    Path("result.json").write_text(json.dumps(dict(corpus_sha256=expected_hash,
         queries_sha256=digest(data / "queries.npy"), truth_sha256=digest(Path("truth.npy")),
         control_queries=len(anchors), control_ids_matched=True, rows=len(docs),
         new_queries=len(queries)-len(anchors)), indent=2) + "\n")

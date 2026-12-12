@@ -908,3 +908,30 @@ def test_ivfpq4d_50k_384d_sublinear_speedup_recall_and_fast_mmap(tmp_path: Path)
         f"Expected >= 3.0x speedup vs linear brute-force, got {speedup:.2f}x "
         f"(brute={brute_ms_per_q:.3f} ms/q, ivf={ivf_ms_per_q:.3f} ms/q)"
     )
+
+
+def test_ivfpq4d_python_query_pool_honors_worker_limit(monkeypatch):
+    from fast_shared import vpack_ivf as ivf
+
+    rng = np.random.default_rng(87)
+    docs = rng.normal(size=(160, 128)).astype("f4")
+    index = ivf.IVFPQ4DIndex.build(docs, nlist=8, kmeans_iters=2, pq_iters=2)
+    monkeypatch.setattr(ivf, "detect_cpu_isa", lambda: {"p_cores": 12})
+    requested = []
+    get_pool = ivf._get_ivf_thread_pool
+
+    def pool(workers):
+        requested.append(workers)
+        return get_pool(workers)
+
+    monkeypatch.setattr(ivf, "_get_ivf_thread_pool", pool)
+    options = dict(top_k=3, nprobe=3, rerank_k=12, cpu_backend="numpy")
+    expected = index.search(docs[:16], max_threads=1, **options)
+    for setting, hint, workers in (("4", 0, 4), ("2,1", 0, 2), ("1", 6, 6), ("invalid", 0, 12)):
+        monkeypatch.setenv("OMP_NUM_THREADS", setting)
+        result = index.search(docs[:16], max_threads=hint, **options)
+        assert requested.pop() == workers
+        np.testing.assert_equal(result, expected)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    np.testing.assert_equal(index.search(docs[:16], max_threads=0, **options), expected)
+    assert not requested
