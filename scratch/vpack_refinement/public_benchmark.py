@@ -120,16 +120,8 @@ def times(indexes, schedules, queries, metal):
     for b in [1, 16]:
         runs = {a: [] for a in indexes}
         latency = {a: [] for a in indexes}
-        for arm in (
-            "fp16",
-            "packed10",
-            "packed10",
-            "fp16",
-            "packed10",
-            "fp16",
-            "fp16",
-            "packed10",
-        ):
+        first, second = indexes
+        for arm in (first, second, second, first, second, first, first, second):
             sc = schedules[arm]
             total = 0.0
             for group in selected:
