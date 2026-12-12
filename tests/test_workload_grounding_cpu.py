@@ -24,6 +24,22 @@ def test_frozen_controls(name):
     assert not score_case(case, case["pages"], case["bad"])["passed"]
 
 
+@pytest.mark.parametrize("name", CASES)
+def test_runtime_controls_without_offline_scoring(name):
+    case = CASES[name]
+    request, shown = case["request"], case["pages"]
+    good = validate_grounding(request, shown, case["expected"])
+    assert good["passed"] and good["safe"] == case["expected"]
+    bad = validate_grounding(request, shown, case["bad"])
+    assert not bad["passed"] and bad["status"] == "rejected"
+    if "vendor" in request:
+        changed = {k for k, value in case["bad"].items() if value != case["expected"][k]}
+        assert changed == set(bad["unresolved"])
+        assert bad["safe"] == {k: value for k, value in case["expected"].items() if k not in changed}
+    else:
+        assert bad["safe"] == ({"answer": None, "pages": []} if "pages" in request else ABSTAIN)
+
+
 def test_sources_and_splits():
     for name, position in (("first", 0), ("middle", 2), ("last", 4)):
         assert list(CASES[name]["pages"])[position] == "A-07"
@@ -66,6 +82,28 @@ def test_page_miss_empty_search_and_failure_are_different():
     assert empty["status"] == "abstained" and empty["passed"]
     failed = score_case(CASES["no-hit"], {}, ABSTAIN, search_failed=True)
     assert failed["status"] == "search_failed" and failed["safe"] is None and not failed["passed"]
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_terminal_newlines_do_not_turn_present_evidence_into_absence(ending):
+    case = CASES["first"]
+    shown = {page: text + ending for page, text in FIELDS["pages"].items()}
+    assert not validate_grounding(case["request"], shown, ABSTAIN)["passed"]
+    assert validate_grounding(case["request"], shown, case["expected"])["passed"]
+    invoice = validate_grounding(FIELDS["request"], shown, GOOD)
+    assert invoice["passed"] and invoice["evidence"]["A-07"] == [shown["A-07"]]
+
+
+@pytest.mark.parametrize("text", ["", "Packing list 0007.", "Invoice number ???.", "Invoice number 1. More."])
+def test_unreadable_requested_page_cannot_establish_absence(text):
+    case = CASES["first"]
+    for output in (ABSTAIN, case["expected"]):
+        result = validate_grounding(case["request"], {"A-07": text}, output)
+        assert not result["passed"] and result["status"] == "unresolved"
+        assert not result["checks"]["readable"] and result["safe"] == ABSTAIN
+    conflict = CASES["conflict"]
+    shown = {**conflict["pages"], "R-10": text}
+    assert not validate_grounding(conflict["request"], shown, conflict["expected"])["passed"]
 
 
 def test_only_exact_page_and_literal_claim_can_support_an_answer():
