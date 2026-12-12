@@ -77,3 +77,52 @@ A functional timing sample used Qwen3 on the same M4 Pro with an explicit warmup
 | Streamed strict object | 52.72 | 51.88 |
 
 The largest observed difference between medians was under one millisecond. This sample has too few independent runs to distinguish overhead from ordinary variation. It does not measure parallel capacity, the later direct API changes or latency to the first useful token.
+
+### Layout conversion on real pages
+
+The M4 Pro ran the standard outcome harness on four preselected English PureDocBench pages from the real track. A warm Ovis OCR3 x4v worker produced Markdown one page at a time at 300 dpi. We ran one four-leg cycle with native settings in both arms, then one cycle with drafting disabled in the candidate. All 32 page observations completed. Each setting reproduced the same four scores on its repeats.
+
+| Page | Native draft tokens | Draft tokens with drafting off | Native score | Score with drafting off |
+| --- | ---: | ---: | ---: | ---: |
+| Release notes | 505 | 0 | 0.927432 | 0.927432 |
+| Course catalog | 1,153 | 0 | 0.884670 | 0.884670 |
+| Utility bill | 1,718 | 0 | 0.456187 | 0.456961 |
+| Meeting memo | 5,348 | 0 | 0.981756 | 0.981756 |
+
+The native worker reported `vision+self` on every page. The candidate reported `off`. These observations verify that the switch worked. The utility bill score changed, and the other three scores alone cannot establish identical text. Peak combined memory including mapped weights reached 6.58 GB rounded up. Sampled wired memory stayed below 18% of capacity. No leg recorded swap growth or a device guard trip.
+
+**Qualification returned `UNVERIFIED` with exit code 1.** The run used visible examples and shared machine capacity, with four requests per leg. Even identical settings produced a throughput ratio of 1.0331, outside the allowed 0.99 to 1.01 range. We used the second cycle only to check dispatch and scoring. Timing remains unresolved. A decision would require independent held-out pages, adequate calibration, repeated cycles and matched token evidence.
+
+### Cold starts, reloads and concurrent requests
+
+On the M4 Pro, each model passed 25 response checks and 16 clean evictions. Each refused both enforced-tool requests with HTTP 400. The four completed sequences used 64 distinct worker starts, with cold and reload checks for all four first requests under both drafting settings. All successful calls reported the dispatch route and effective settings. Disabled drafting appeared in the effective settings on all the relevant routes.
+
+| Local model | Plain stream | Schema stream | Worker queue delay for two simultaneous schemas, ms |
+| --- | --- | --- | ---: |
+| Qwen3.5 4B | Buffered batch | Buffered batch | 0.02 and 52.83 |
+| Gemma 4 E2B | Incremental rolling | One chunk | 0.07 and 0.05 |
+| GPT-OSS 20B | Incremental rolling | Incremental rolling | 0.07 and 0.04 |
+| Qwen4 35B A3B | Incremental native | Incremental native | 0.01 and 607.11 |
+
+Both conflicting schemas returned an allowed value for their own request on every model. On Qwen3 and Qwen4 the longer queue delay nearly matched the first request’s service time, 52.89 and 607.23 ms respectively. This is evidence of serialization for those two pairs. The functional probe did not measure sustained throughput.
+
+The completed Qwen4 sequence followed three interrupted starts with HTTP 429 and one partial run that waited for another reservation after eight successful loads. The first refusal lacked a recorded reason. The revised probe identified scheduler reservations on the next two. The final run started from scratch and kept the gateway guard enabled. GPT-OSS passed the response checks, but system swap grew by 1,963.31 MiB during its run. That run fails the memory requirement for qualification. The measurement is system-wide and cannot attribute the increase to the model alone.
+
+### Integrated regression checks
+
+The final runtime and tests are at `2e215709` on the isolated branch. On M4 Pro, 317 combined checks passed and one optional Core AI test skipped because `coreai_opt` was unavailable. The repository guard reported zero errors and zero warnings. The comparison replay again accepted the complete input and rejected each of the four incomplete inputs. The shared wheel included all 15 catalog entries.
+
+An independent check used simulated worker results through the actual benchmark command. A peak of 79% stopped the schedule even when final memory use was well below 78%. A peak of exactly 78% passed. A previously perfect case that regressed stopped the trial as soon as both matching observations arrived, in either order. A control with multiple batches in reversed order completed all eight legs.
+
+An M5 ran 150 focused tests from an archive of the same revision. All passed. These CPU checks cover the scenarios, scoring, comparisons, document fidelity, gateway behavior and worker cancellation. The live model examples above used the M4 Pro.
+
+The broader CPU sweep **did not pass as a single run**. It began at `f89f7775`, spanned the serving and qualification fixes and reached its 40-minute wall-clock limit in group 4 after 527 seconds of scheduler pauses. The continuation ran groups 4 through 6. Counting group 4 only from the continuation gives 5,941 passes, 39 skips and 13 failures before targeted rechecks.
+
+| Initial failures | Follow-up |
+| --- | --- |
+| Three serving fixtures | The test engines now declare their supported options explicitly. The original response assertions pass. |
+| OCR continuation and Gemma native validation | The continuation test now checks the retained attempt and all previous fields. Building the package’s existing native library satisfied the Gemma prerequisite. Both passed. |
+| Seven checks covering embedding memory, worker timeouts, telemetry and latency | Each passed separately on the preserved starting point and on the integrated code. Those reruns do not establish stability under contention. |
+| Metal kernel registry | The spill guard still finds the same seven unregistered `fast_shared._vpack_*` modules on both revisions. The workload changes do not touch these kernels or their registry. |
+
+The branch leaves preset selection opt-in. Production adoption still needs the relevant held-out evidence, including answer quality, coverage and memory checks. No new model option qualified for promotion.
