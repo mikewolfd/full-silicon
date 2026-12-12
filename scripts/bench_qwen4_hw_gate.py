@@ -488,6 +488,11 @@ def _serialized(directory=None):
 
 
 def run_gate(directory, *, pairs=4, tokens=128, reference=None, no_chat=False):
+    # Loading this script by file path leaves its sibling modules off sys.path.
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from bench_lib.strict import model_identity
     from fast_qwen4.tokenizer import Qwen4Tokenizer
 
     vocab = Qwen4Tokenizer(directory).mapped_vocab_size
@@ -600,7 +605,6 @@ def run_gate(directory, *, pairs=4, tokens=128, reference=None, no_chat=False):
             "trials": trials,
             "pairs": comparisons,
         }
-        from bench_lib.strict import model_identity
         receipt.update(model_identity(directory))
         if not no_chat:
             receipt["acceptance"] = evaluate_gate(receipt)
