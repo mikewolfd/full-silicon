@@ -1,6 +1,6 @@
 # Public vpack CPU and writer comparisons
 
-These probes use the cached Cohere MS MARCO corpus in `$HOME/.cache/fast-silicon/msmarco_cohere_v3_100k_dev1k_v1`. From the repository root, run `python scratch/vpack_public_cpu_audit/prepare_references.py` to extract the older implementations from their recorded Git revisions before creating a worker bundle. Include the generated `old_packing.py`, `previous.py` and `old_writer.txt` in the bundle.
+These probes use the cached Cohere MS MARCO corpus in `$HOME/.cache/fast-silicon/msmarco_cohere_v3_100k_dev1k_v1`. From the repository root, run `python scratch/vpack_public_cpu_audit/prepare_references.py` to extract the older implementations from their recorded Git revisions before creating a worker bundle. Include the generated `old_packing.py`, `previous.py`, `old_writer.txt` and `prep_baseline.py` in the bundle.
 
 Use the benchmark profile with four cores, four threads and headroom. Set `PYTHONPATH=packages/fast-shared/src:.` and cap BLAS and OpenMP at four threads. The Mac probes write `result.json` to the worker's current directory. The native x86 probes write the files listed below.
 
@@ -8,6 +8,7 @@ Use the benchmark profile with four cores, four threads and headroom. Set `PYTHO
 | --- | --- |
 | `python check.py` | Public PQ4D R64 and previous benchmark helper on 100K passages, with exact ID and score checks at batch sizes 1, 16 and 1,000. |
 | `python faiss_matched.py run` | Public PQ4D R64 and FAISS PQ FastScan with FP32 refinement at identical aggregate top-ten recall. FAISS uses the existing peer benchmark environment. |
+| `python prep_probe.py` | Compare CPU query preparation and filtered top-k results against the previous public implementation on 4,096 real passages. |
 | `python pack_check.py` | Query preparation and bit packing on 4,096 real passages. It checks strided inputs, empty batches, and exact search outputs before reporting paired timing. |
 | `python write_probe.py` | V3 writer bytes, elapsed time and temporary allocations for FP16 and packed10, inline and external. Allocation tracing and uninstrumented timing use separate passes. |
 | `python x86_dispatch.py` | Time portable C++, SSE4.2 and AVX2 on identical public indexes in all six backend orders. Writes `x86-dispatch.json`. |
@@ -71,3 +72,26 @@ At 99.51% matched aggregate top-ten recall, vpack reached 3,237 queries/s and FA
 | grouped9 | 1,280 bytes | 99.81% | 1.287× | 1.074× |
 
 The compact comparisons held the PQ4D scan fixed to isolate the reranking change. All 128,000 compact candidate scores matched the portable implementation bit for bit on the fixture. Multiplying the ten-bit significand by the exact power of two for subnormal half-precision scales removed a library call. Each format also matched the old scorer across all 1,024 nonnegative subnormal-or-zero bit patterns and the smallest normal scale. The compact rows use their own measured recall. [Search rounds, native checks and index settings](../../docs/benchmarks/vpack_linux_avx2_selection.json)
+
+## CPU preparation for filtered searches
+
+Only the symmetric one-bit GW1B scorer needs packed query signs and the square root of the centered query norm. Other CPU scorers can use the rotated query and score constant directly. In the 128-query, 1,024-dimensional case this removes a 128 KiB sign mask and a 16 KiB packed output from each affected preparation call.
+
+These public filtered searches scored sixteen eligible passages from an index of 4,096 Cohere passages, with four threads and headroom. At batch 16, median paired throughput relative to the previous code is shown below.
+
+| Codec and query precision | M4 Pro | M5 | Linux AVX2 |
+| --- | ---: | ---: | ---: |
+| PQ4D | 1.038× | 1.031× | 1.045× |
+| GW1B, four-bit query | 1.029× | 1.026× | 1.045× |
+| E8 | 1.019× | 1.024× | 0.995× |
+| L5 | 1.026× | 1.018× | 1.054× |
+
+All tested batches returned the same ranked IDs and score bits on each machine. The MaxSim score matrices also matched on the grouped-token fixture. The one-bit GW1B control continued to form packed signs. All twelve affected codec/batch combinations ran faster on each Mac. On Linux, ten ran faster. E8 at batch 16 and L5 at batch 128 had lower median throughput. A one-core compile overlapped the last part of the Linux L5 run under headroom. [Filtered preparation receipts and all batch sizes](../../docs/benchmarks/vpack_filtered_cpu_preparation.json)
+
+## AVX2 PQ4D cache tuning
+
+The scan reuses four query lookup tables across a slab of 32-passage blocks. A separate query tile bounds the number of queries whose lookup tables a worker revisits before moving to the next range. The native search swept eleven configurations at 100K passages, 1,024 dimensions, batch 1,000 and R64. Eight passage blocks and 64 queries per tile reached 1.033× baseline throughput in eight screening rounds and 1.034× in twelve fresh confirmation rounds.
+
+In the fixed build, the median paired throughput ratio against the previous vpack was 1.009×, with five of ten rounds faster. At 99.51% aggregate recall it reached 2,689 queries/s against 2,745 for FAISS. The median paired vpack/FAISS ratio was 0.993×.
+
+Vpack retains the existing scan default. At batch 512 the initial six-round improvement of 5.5% reversed to a 2.9% slowdown across twelve new rounds. At batch 1,000 the fixed candidate gained about 1% in both series, winning five of ten and seven of twelve rounds. Ranked IDs and score bits matched throughout. GCC and Clang each passed the full scorer and lookup-loop spill checks. [Cache settings and matched-recall timings](../../docs/benchmarks/vpack_linux_avx2_cache.json)
