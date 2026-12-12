@@ -2,6 +2,8 @@
 
 **Keep Qwen4 inference paused on the tested configurations.** The first new M5 page-outs appeared while the loader was turning checkpoint tensors into resident weights. The tokenizer, mapped table setup and initial shard opening had already completed without page-outs. The [phase records](startup.json) include the two stopped loads, the bounded read and two controls. A failed load supplies a lower bound on resource use up to that point. It cannot establish a successful fit in any bucket.
 
+The [subsequent startup preflight](startup-preflight.md) verified seven shard headers, separated child import writes from host paging and stopped four of six no-load controls on contention. A startup now requires a reviewed admission record and a fresh in-child residency check.
+
 ## What happened on the M5
 
 The probes used the same native oQ3e snapshot, isolated processes, a 24 GiB host, strict scheduling and no generation. The host reported 16 KiB pages. Every probe finished with unchanged swap usage and no new swap-outs.
@@ -51,7 +53,7 @@ Two earlier loads began with 15.55 and 16.33 GiB free and still recorded 109 and
 
 ## Measuring the cache at startup
 
-Use `--sample-residency` on both the control and startup probes. The diagnostic checks each checkpoint shard in 64 MiB read-only windows with `mincore`. It records resident pages without reading tensor contents and checks pressure after each shard. A missing measurement, empty shard, changed snapshot or pressure failure stops the probe. The sample is optional and does not affect serving or timed benchmark paths.
+Use `--sample-residency` on both the control and startup probes. The diagnostic checks each checkpoint shard in 64 MiB read-only windows with `mincore`. It records resident pages without reading tensor contents and checks pressure after each shard. A missing measurement, empty shard, changed snapshot or pressure failure stops the probe. The sample is mandatory for startup and for controls used to qualify it. Serving and timed benchmark paths are unchanged.
 
 Compare the free, speculative, wired and file-backed pages at the end of sampling, along with each shard’s resident page count and the checkpoint fingerprint. Resident checkpoint pages overlap file-backed memory. Adding them to free or reclaimable memory can double count the same pages. A passing control alone cannot establish safe loading.
 
