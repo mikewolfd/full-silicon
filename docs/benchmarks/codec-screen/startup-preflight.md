@@ -1,6 +1,22 @@
 # Qwen4 startup preflight on 12 December 2026
 
-**Keep the model load on hold.** Two of eight M5 controls finished. The live parent stopped the other six on contention. No block completed the default, suppressed, suppressed, default sequence. No eligible pair establishes a pressure improvement. The [first six controls](startup-preflight.json) and [two later interruptions](startup-interruptions.json) include report and receipt hashes. The [earlier loads](startup.md) remain the last direct evidence of paging under model construction.
+**The M5 worker now proves the live launch. Model startup remains on hold.** Two of ten no-load controls finished across the [initial six](startup-preflight.json), [next two](startup-interruptions.json) and [two after the worker update](startup-m5-update.json). Neither complete control had a matching treatment. The [earlier loads](startup.md) remain the last direct evidence of paging during construction.
+
+## What changed with the M5 worker
+
+The M5 alone moved from worker build `6af5bfd20ac4` to `6c8bc6586cba` from published revision `ac1d134f`. The worker had no active jobs or reservations and received no new work during the switch. Its settings and hardware capabilities matched afterward. The coordinator and M4 Pro kept their previous versions.
+
+A scheduled CPU probe on `2c39fbaf` ran the diagnostic subprocess without weights. The job and node hashes matched the receipt. The child reported a first attempt and reservation token 1, matching the worker record. The [isolated test](../../../tests/test_qwen4_admission_cpu.py) also rejects a requeue after preemption even if the attempt counter returns to one.
+
+| Separate no-load attempts | Live scans | Wired samples | Scheduler ticks during execution | Outcome |
+|---|---:|---:|---:|---|
+| Fresh bundle, first default arm | 36 | 31 | 5 | Indexing or backup interrupted the run |
+| Pre-staged private directory, first default arm | 32 | 28 | 4 | Indexing or backup interrupted the run |
+| 90-second quiet check, separate from both blocks | 98 | 121 | 18 | Browser activity at 43.6 seconds |
+
+Both default arms sampled all seven shards and recorded 10,018,816 bytes of process writes, 103 bytecode files and zero active MLX bytes at the last progress message. Host page-outs, swap-outs and swap usage stayed flat through teardown. Neither arm reached a valid close. The worker recorded a contender at the start of the fresh run and zero contended ticks during execution in both runs. The live monitor stopped both. The pre-staged trial used four hash-checked copies of 226 files. The worker verified the sources again and removed the temporary copies.
+
+These results rule out a missing launch flag as the current blocker. They leave the cause of prior paging unresolved. Wait for a sustained quiet window before a new complete block. Keep each failed arm separate and retain the live checks through close. No batch ran and no memory bucket or optimization objective qualified.
 
 ## What the first six controls showed
 
@@ -54,7 +70,7 @@ The predictor yields 71 partial evaluations, 42 component completions and one he
 
 ## Requirements before a new load
 
-1. Use a sustained quiet host and a worker that supplies first-attempt and fencing information to the live child. Worker build `6af5bfd2` differed from client `6c8bc658`. Completed receipts confirmed attempt one, while the running children lacked live proof. Preserve the older controls for analysis. No shared daemon restart occurred.
+1. Confirm the M5 still runs the verified worker and can stay quiet. Recheck launch proof after a service change. Keep the live child checks for every run.
 2. Run a whole new A–B–B–A block with one source, interpreter, checkpoint, host, limits and staging policy. Set worker retries and contention reruns to zero. Preserve the recorded workload and host settings. Keep M4 Pro independent. Its host was externally busy and its checkpoint differs.
 3. Check each initial and post-residency VM reading within half a percent of host capacity between paired arms. This diagnostic tolerance was fixed before the trials. Also require overlapping observed ranges, matching shard residency, initial I/O and read deltas, both write reductions and complete clean telemetry. The startup child must fall within the repeated B ranges. Independent review must document a material reason to expect less pressure before creating a record with [freeze_admission](../../../scripts/bench_lib/qwen4_admission.py). The implementation currently supports bytecode suppression only. A different intervention requires separate review and tests.
 4. Only then pass the record and its SHA-256 to `--probe startup --sample-residency --admission FILE --admission-digest HEX` in a strict job. Check measured load, synchronization, close, process exit and lock release. Reject any invalid boundary. Keep the production loader and dispatch settings unchanged.
