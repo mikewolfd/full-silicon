@@ -2688,9 +2688,9 @@ class GenRMScorer:
     ) -> ClaimAudit:
         """Check a single claim before allowing an exact field correction.
 
-        Ranges refer to the original context. By default the entire source is
-        required. A retry uses a caller-selected passage, preserving the first
-        attempt. A binary "no" alone cannot establish a contradiction. For a
+        Ranges refer to the original context. By default require the entire
+        source on the first attempt and the entire selected passage on retry.
+        Explicit ranges are mandatory on both attempts. For a
         literal field the caller may identify its authoritative value by range.
         Require a second positive check of that value on the same evidence.
         """
@@ -2706,8 +2706,8 @@ class GenRMScorer:
             reason = "empty source" if not source.strip() else "empty claim"
             return ClaimAudit("UNVERIFIED", (EvidenceAttempt((), (), False, None, "UNVERIFIED", reason),))
         full = (0, len(source))
-        required = [full] if required_ranges is None else list(required_ranges)
-        if not required:
+        required = [] if required_ranges is None else list(required_ranges)
+        if required_ranges is not None and not required:
             raise ValueError("required_ranges cannot be empty")
         if replacement_range is not None:
             if not literal_field:
@@ -2725,7 +2725,7 @@ class GenRMScorer:
         def assess(passage: SourceRange, text: str, *, replacement: bool = False) -> str:
             lo, hi = passage
             ranges = tuple((lo + a, lo + b) for a, b in _balanced_ranges(hi - lo, max_context_chars))
-            truncated = ranges != (full,)
+            truncated = ranges != (passage,)
             prompt = format_ragtruth_prompt(
                 context=source[lo:hi], query=item.get("query"), response=text,
                 max_context_chars=max_context_chars, prompt_order=prompt_order,
@@ -2743,7 +2743,8 @@ class GenRMScorer:
                     raise _UnverifiedEvidence("tokenizer did not preserve the full prompt")
 
             try:
-                if any(not any(a <= start and end <= b for a, b in ranges) for start, end in required):
+                targets = [passage, *required] if required_ranges is None else required
+                if any(not any(a <= start and end <= b for a, b in ranges) for start, end in targets):
                     raise _UnverifiedEvidence("required source range omitted")
                 if self._logit_scorer is not None and max_prompt_tokens is not None:
                     raise _UnverifiedEvidence("text scorer cannot verify a token limit")

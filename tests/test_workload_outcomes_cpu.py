@@ -387,6 +387,24 @@ def test_genrm_evidence_after_formatter_and_token_limits(order):
             assert len(engine.seen) == 2
 
 
+def test_genrm_retry_defaults_to_passage_without_losing_global_literal_check():
+    source = _source(6000)
+    start = source.index("UNIQUE-MIDDLE")
+    span = (start, start + 13)
+    item = {"context": source, "output": "UNIQUE-MIDDLE"}
+    opts = {"profile": PROFILE, "literal_field": True, "retry_range": span}
+    audit = GenRMScorer(_TokenJudge()).audit_ragtruth_claim(item, **opts)
+    first, retry = audit.attempts
+    assert audit.verdict == "SUPPORTED" and first.truncated and not first.source_ranges
+    assert retry.source_ranges == (span,) and not retry.truncated
+    negative = GenRMScorer(logit_scorer=lambda *_: [[0.1, 0.9]])
+    for claim, expected in (("NOT-IN-DOCUMENT", "ABSENT"), ("FIRST", "UNVERIFIED")):
+        result = negative.audit_ragtruth_claim({**item, "output": claim}, **opts)
+        assert result.verdict == expected and not result.repair_allowed
+    excluded = negative.audit_ragtruth_claim(item, **opts, required_ranges=[(0, 5), span])
+    assert excluded.verdict == "UNVERIFIED" and not excluded.attempts[-1].source_ranges
+
+
 def test_genrm_requires_verified_counterevidence_and_distinguishes_empty():
     rows = []
 
@@ -421,6 +439,22 @@ def test_ocr_manifest_matches_pinned_pages_and_rejects_duplicate_ids():
     observed[-1] = observed[-2]
     errors = coverage_errors(plan["expected"], observed)
     assert "duplicate" in str(errors) and "missing" in str(errors)
+
+
+def test_optional_package_skip_is_harmless_only_in_standalone_runs(harness, monkeypatch, tmp_path):
+    row = dict(package="fast-gemma4", category=3, config_label="default",
+               status="skipped", gate_verdict="SKIP", error="optional runtime missing")
+    response = dict(status="skipped", returncode=bo.EXIT_SKIP, timed_out=False, payload={"records": [row]})
+    monkeypatch.setattr(bo, "run_isolated_json_worker", lambda *a, **kw: response)
+    receipt = tmp_path / "single.json"
+    args = ["run", "--packages", "fast-gemma4", "--cooldown-sec", "0", "--json-out", str(receipt)]
+    assert bo.main(args) == 0
+    report = json.loads(receipt.read_text())
+    (skipped,) = report["results"]
+    assert skipped["status"] == "skipped" and skipped["gate_verdict"] == "SKIP"
+    assert bo._record_errors([skipped])  # Paired runs require every observation.
+    response["payload"]["records"] = [_row("base")]
+    assert bo.main([*args, "--advisory-gates"]) == 1  # An inconsistent exit is a failure.
 
 
 def test_failed_worker_with_payload_is_not_success(monkeypatch):

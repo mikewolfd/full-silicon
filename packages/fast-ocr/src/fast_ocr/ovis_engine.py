@@ -3438,7 +3438,8 @@ class FastOvisOCREngine:
                 peak_gb = max(peak_gb, float(c_res.timings.peak_memory_gb))
                 if decode_ms > 0.0:
                     decode_tps = total_gen / (decode_ms / 1000.0)
-                if c_res.complete:
+                # A closing table or fence can be valid only after stitching.
+                if c_res.finish_reason == "stop" and not c_res.metadata.get("loop_trim"):
                     hit_eos = True
                 validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
@@ -3804,7 +3805,11 @@ class FastOvisOCREngine:
         temperature: float,
     ) -> tuple[str, str, OCRResult | None, dict[str, Any]]:
         """Run one bounded continuation pass after a non-looping `finish_reason='length'` truncation."""
-        tail_anchor = rendered[-320:].strip()
+        # Formatting a partial table can close it early or convert it to GFM.
+        # Keep its original syntax until the continuation supplies the end tag.
+        lower = raw_text.lower()
+        open_table = lower.rfind("<table") > lower.rfind("</table>")
+        tail_anchor = (raw_text if open_table else rendered)[-320:].strip()
         cont_prompt = (
             "Continue transcribing ONLY the remaining untranscribed content from the image starting "
             "immediately after the excerpt below. Do not repeat rows or lines already present in the excerpt. "
@@ -3834,7 +3839,12 @@ class FastOvisOCREngine:
             auto_loop_recover=True,
             _continuation_depth=1,
         )
-        merged = self._stitch_continuation_markdown(rendered, c_res.text, table_mode=table_mode)
+        suffix = c_res.raw_text.lower()
+        if open_table and "</table>" in suffix and "<table" not in suffix.partition("</table>")[0]:
+            merged = self._stitch_continuation_markdown(raw_text, c_res.raw_text, table_mode=table_mode)
+            merged, _ = extract_and_strip_bbox_img_tags(merged)
+        else:
+            merged = self._stitch_continuation_markdown(rendered, c_res.text, table_mode=table_mode)
         cont_furniture: list[str] = []
         if do_strip_hf:
             hf_rot = ((int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360) if vision_res is not None else 0
@@ -4865,7 +4875,7 @@ class FastOvisOCREngine:
                         peak_gb = max(peak_gb, float(c_res.timings.peak_memory_gb))
                         if dec_ms > 0.0:
                             decode_tps = total_gen / (dec_ms / 1000.0)
-                        if c_res.complete:
+                        if c_res.finish_reason == "stop" and not c_res.metadata.get("loop_trim"):
                             eff_finish_reason = "stop"
                         validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 

@@ -6361,10 +6361,14 @@ def _spawn_isolated_worker(
     payload = res.get("payload")
     if isinstance(payload, dict) and isinstance(payload.get("records"), list):
         recs = list(payload["records"])
-        if res["status"] != "ok" or res.get("returncode"):
+        clean_skip = (
+            res["status"] == "skipped" and res.get("returncode") == EXIT_SKIP and recs
+            and all(_skipped_record(row) for row in recs)
+        )
+        if not clean_skip and (res["status"] != "ok" or res.get("returncode")):
             for row in recs:
                 row.update(
-                    status=res["status"] if res["status"] != "ok" else "failed",
+                    status="failed",
                     gate_verdict="FAIL",
                     gate_reasons=[*row.get("gate_reasons", []), f"worker exit={res.get('returncode')}"],
                 )
@@ -6470,6 +6474,10 @@ def _observations(records: Sequence[Mapping[str, Any]], arm: str, errors: list[s
 def _record_label(row: Mapping[str, Any]) -> str:
     extra = " ".join(f"{k}={row[k]}" for k in ID_FIELDS if k in row)
     return f"{_compare_record_key(row)} config={row.get('config_label')} {extra}".strip()
+
+
+def _skipped_record(row: Mapping[str, Any]) -> bool:
+    return row.get("status") == "skipped" and row.get("gate_verdict") == "SKIP"
 
 
 def _record_errors(records: Sequence[Mapping[str, Any]], *, legacy: bool = False) -> list[str]:
@@ -7360,7 +7368,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         for index, records in enumerate(runs, 1):
             if manifest or paired:
                 errors.extend(f"{arm} repeat={index} {msg}" for msg in _record_errors(records))
-            elif any(r.get("status") != "ok" for r in records):
+            elif any(r.get("status") != "ok" and not _skipped_record(r) for r in records):
                 errors.extend(_record_errors(records))
             if manifest:
                 observed.extend(_observations(records, arm, errors))
