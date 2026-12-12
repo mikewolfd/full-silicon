@@ -1,0 +1,72 @@
+{
+  "driver": "33a20dbb",
+  "method": "Each format is built and written, then the complete file and sidecar are verified and reopened in a separate process. The probe runs real single-query and 16-query CPU and Metal searches at R512. Process peaks are OS physical footprints, with a separate coordinator measurement for the entire job. The first-stage code hash and input hashes match across the two arms.",
+  "expected_comparisons": [
+    "M5"
+  ],
+  "results": {
+    "M5": {
+      "job": "job-1fd469eccb75",
+      "bundle": "7f643f6a3d6c49a53b4e988fdeb77aba4b095e602221cdf534ca14ebbe13865b",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 2586.209,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": {
+        "arms": {
+          "fp16": {
+            "digest": "sha256:f534b0caa50347f863b25dfa2194977245629c685f71dbb6ff628a0207be5d5c",
+            "code_sha256": "f9d4e65ffba9e8eae0bd97c6c93bd06cb850f83a7182afca6d40bb6da5bd52af",
+            "bytes": 2192005504,
+            "slots": 10000,
+            "hashes": {
+              "corpus": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+              "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f",
+              "gt_ids": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4"
+            },
+            "peak_footprint_mib": 2541.41153717041,
+            "probe": {
+              "cpu": {
+                "16": "ok",
+                "1": "ok"
+              },
+              "metal": {
+                "16": "ok",
+                "1": "ok"
+              },
+              "peak_footprint_mib": 2407.2696075439453
+            }
+          },
+          "grouped9": {
+            "digest": "sha256:6e4e662358b355095491c5fae72484ce9093bb18b14d8b8a7775a4ecca127d14",
+            "code_sha256": "f9d4e65ffba9e8eae0bd97c6c93bd06cb850f83a7182afca6d40bb6da5bd52af",
+            "bytes": 1424005696,
+            "slots": 10000,
+            "hashes": {
+              "corpus": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+              "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f",
+              "gt_ids": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4"
+            },
+            "peak_footprint_mib": 1812.082908630371,
+            "probe": {
+              "cpu": {
+                "16": "ok",
+                "1": "ok"
+              },
+              "metal": {
+                "16": "ok",
+                "1": "ok"
+              },
+              "peak_footprint_mib": 1733.7529525756836
+            }
+          }
+        },
+        "passes": []
+      }
+    }
+  }
+}
