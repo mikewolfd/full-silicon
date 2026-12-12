@@ -429,8 +429,10 @@ def translate_responses_request(
 
     if req.get("seed") is not None:
         oai_req["seed"] = int(req["seed"])
-    if req.get("stop") is not None:
-        oai_req["stop"] = req["stop"]
+    for key in ("stop", "top_k", "repetition_penalty", "frequency_penalty", "presence_penalty", "min_p",
+                "reasoning_budget", "thinking_budget_tokens", "answer_max_tokens", "enable_thinking", "speculative"):
+        if req.get(key) is not None:
+            oai_req[key] = req[key]
     if req.get("prompt_cache_key") is not None:
         oai_req["prompt_cache_key"] = str(req["prompt_cache_key"])
     elif conv_root_id is not None:
@@ -463,6 +465,8 @@ def translate_responses_request(
         eff = raw_reas.get("effort")
         if eff is not None:
             eff_s = str(eff).strip().lower()
+            if oai_req.get("enable_thinking") is not None and oai_req["enable_thinking"] != (eff_s != "none"):
+                raise ResponsesAPIError(400, "Conflicting reasoning and enable_thinking")
             if eff_s in ("low", "medium", "high"):
                 oai_req["enable_thinking"] = True
                 oai_req["reasoning_effort"] = eff_s
@@ -1284,7 +1288,7 @@ def attach_responses_routes(
                         extra_headers={"Retry-After": str(retry_after)},
                     )
                     return
-                self._send_error(500, str(exc), err_type="server_error")
+                self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     ResponsesAugmentedHandler.__name__ = f"Responses{handler_cls.__name__}"
     return ResponsesAugmentedHandler

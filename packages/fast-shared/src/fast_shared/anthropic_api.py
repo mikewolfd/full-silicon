@@ -31,6 +31,8 @@ from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
     _gen_kwargs,
+    _filter_supported_kwargs,
+    _preflight_generation,
     _resolve_route_target,
     clear_mlx_arena,
     get_engine_lock,
@@ -489,6 +491,7 @@ class TranslatedAnthropicRequest:
     canonical_prefix_hash: str
     metadata: dict[str, Any] | None = None
     message_end_offsets: tuple[int, ...] = ()
+    explicit_controls: frozenset[str] = frozenset()
 
     def to_openai_request(self) -> dict[str, Any]:
         """Build an OpenAI-compatible chat request dict suitable for `OpenAIChatAdapter`."""
@@ -496,11 +499,18 @@ class TranslatedAnthropicRequest:
             "model": self.model,
             "messages": list(self.messages),
             "max_tokens": self.max_tokens,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
             "stream": self.stream,
-            "enable_thinking": self.enable_thinking,
         }
+        if "temperature" in self.explicit_controls:
+            req["temperature"] = self.temperature
+        if "top_p" in self.explicit_controls:
+            req["top_p"] = self.top_p
+        if self.top_k is not None:
+            req["top_k"] = self.top_k
+        if "thinking" in self.explicit_controls:
+            req["enable_thinking"] = self.enable_thinking
+        if self.tool_choice is not None:
+            req["tool_choice"] = self.tool_choice
         if self.thinking_budget_tokens is not None:
             req["thinking_budget_tokens"] = self.thinking_budget_tokens
         if self.tools:
@@ -776,6 +786,7 @@ def translate_anthropic_request(
             tool_choice = "required"
         elif tctype == "none":
             tool_choice = "none"
+            canon_tools = None
         elif tctype == "tool":
             tname = raw_tc.get("name")
             if not isinstance(tname, str) or not tname.strip():
@@ -1048,6 +1059,7 @@ def translate_anthropic_request(
         canonical_prefix_hash=prefix_hash,
         metadata=metadata,
         message_end_offsets=tuple(message_end_offsets),
+        explicit_controls=frozenset(k for k in ("temperature", "top_p", "thinking") if req.get(k) is not None),
     )
 
 
@@ -2460,6 +2472,11 @@ def dispatch_anthropic_messages(
         except (TypeError, ValueError):
             pass
 
+    if translated.stream and hasattr(engine_or_adapter, "dispatcher") and not getattr(engine, "_delegates_generation", False):
+        target_fn = engine_or_adapter.generate_chat_stream
+    kw = _preflight_generation(target_fn, openai_req, kw)
+    if translated.stream and callable(getattr(engine_or_adapter, "generate_chat_stream", None)) or not is_adapter:
+        kw = _filter_supported_kwargs(target_fn, kw)
     eng_lock = lock if lock is not None else get_engine_lock(engine)
     precomputed_prompt_ids = _pre_pin_disk_sessions(engine_or_adapter, msgs_for_engine, kw, translated)
 
@@ -2931,7 +2948,7 @@ def attach_anthropic_routes(
                     return
                 send_anthropic_json(
                     self,
-                    500,
+                    503 if getattr(exc, "status_code", None) == 503 else 500,
                     build_anthropic_error(str(exc), error_type="api_error"),
                     extra_headers={"anthropic-version": anth_ver},
                 )

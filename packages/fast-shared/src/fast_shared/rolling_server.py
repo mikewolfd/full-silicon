@@ -52,6 +52,7 @@ from fast_shared.grammar import (
 )
 from fast_shared.hw_check import host_phys_memory_gib
 from fast_shared.prefix_tree import ROOT_KEY, chain_key
+from fast_shared.serving_options import check_requirements, checked_kwargs, receive_chunk
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -1989,18 +1990,20 @@ class Qwen4RollingSlotBackend:
                 r_fn(list(slot_ids))
 
     def _sample_from_streams(self, slot_ids: Sequence[int], last_streams: Any) -> dict[int, SlotStepOutput]:
+        # forward_streams returns unmixed hidden states. The real Qwen4
+        # lm_head_argmax is single-row and returns (hidden, index).
+        mixer = getattr(self.model, "hyper_connection_mixer", None)
+        if callable(mixer):
+            last_streams = mixer(last_streams)
         all_greedy = all(self._slots[sid].req.temperature <= 0.0 for sid in slot_ids)
         argmax_fn = getattr(self.model, "lm_head_argmax", None)
-        if all_greedy and callable(argmax_fn):
+        if all_greedy and callable(argmax_fn) and len(slot_ids) == 1:
             am = argmax_fn(last_streams)
             if isinstance(am, tuple):
-                am = am[0]
-            if not isinstance(am, np.ndarray):
-                import mlx.core as mx
-
-                mx.eval(am)  # guard: allow-eval (Qwen4 greedy rolling argmax)
-            picked = [int(v) for v in am.tolist()]
-            return {sid: self._consume_token(self._slots[sid], tid) for sid, tid in zip(slot_ids, picked)}
+                am = am[1]
+            sid = slot_ids[0]
+            tid = int(am.item()) if hasattr(am, "item") else int(am)
+            return {sid: self._consume_token(self._slots[sid], tid)}
 
         slice_fn = getattr(self.model, "lm_head_slice", None)
         if callable(slice_fn):
@@ -2028,6 +2031,9 @@ class Qwen4RollingSlotBackend:
         return out
 
     def _consume_token(self, st: _GenericSlotState, tid: int) -> SlotStepOutput:
+        remap = getattr(self.engine, "new_to_old", None)
+        if remap is not None:
+            tid = int(remap[tid])
         emitted: tuple[int, ...] = ()
         if tid in self._stop_token_ids:
             st.done = True
@@ -3112,14 +3118,9 @@ class StreamingGeneratorSlotBackend:
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
         call_kw = dict(kwargs)
-        call_kw.update(
-            {
-                "max_tokens": int(max_tokens),
-                "temperature": float(temperature),
-                "top_p": float(top_p),
-                "seed": int(seed),
-            }
-        )
+        call_kw.setdefault("_requested_options", list(kwargs))
+        call_kw.update(max_tokens=int(max_tokens), temperature=float(temperature), top_p=float(top_p), seed=int(seed))
+        call_kw = checked_kwargs(self.engine.generate_chat_stream, call_kw)
         raw_len = len(messages) if isinstance(messages, str) else sum(len(str(m.get("content", ""))) for m in messages)
         return PreparedStreamRequest(
             prompt_ids=[0] * max(1, min(raw_len, 16)),
@@ -3634,6 +3635,35 @@ class ContinuousStreamingDispatcher:
             if self._closed:
                 raise RuntimeError("ContinuousStreamingDispatcher is closed")
 
+        cancel = kwargs.pop("_cancel_event", None)
+        check_requirements(kwargs)
+        backend = self.backend
+        if not isinstance(backend, StreamingGeneratorSlotBackend):
+            kwargs.pop("_requested_options", None)
+        if isinstance(backend, (Gemma4RollingSlotBackend, GptOssRollingSlotBackend,
+                                Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
+            for key in ("stop", "top_k", "repetition_penalty", "reasoning_budget", "thinking_budget_tokens",
+                        "answer_max_tokens", "preserve_thinking", "batch_size", "tools"):
+                if kwargs.get(key) is not None:
+                    raise ValueError(f"{type(backend).__name__} does not support {key}")
+            if kwargs.get("speculative") or kwargs.get("mode") not in (None, "auto", "gpu"):
+                raise ValueError("Rolling streams require a compatible GPU mode and no speculative drafting")
+            if isinstance(backend, (Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
+                if kwargs.get("json_schema") is not None or kwargs.get("enable_thinking"):
+                    raise ValueError("Qwen slot streaming does not support json_schema or thinking")
+            if kwargs.get("reasoning_effort") is not None and not isinstance(backend, GptOssRollingSlotBackend):
+                raise ValueError("Rolling stream does not support reasoning_effort")
+            if isinstance(backend, GptOssRollingSlotBackend) and kwargs.get("reasoning_effort") not in (
+                None, "skip", "none", "low", "medium", "high"
+            ):
+                raise ValueError("Unsupported GPT-OSS rolling reasoning_effort")
+            if isinstance(backend, GptOssRollingSlotBackend) and kwargs.get("json_schema") is not None and (
+                kwargs.get("enable_thinking") or kwargs.get("reasoning_effort") not in (None, "none", "skip")
+            ):
+                raise ValueError("GPT-OSS rolling streams cannot combine thinking with json_schema")
+            if kwargs.get("compact") is True:
+                kwargs["whitespace_flexible"] = False
+
         ticket = self.admission.try_admit(label="rolling_sse_stream")
         try:
             prepared = self.backend.prepare_request(
@@ -3644,6 +3674,10 @@ class ContinuousStreamingDispatcher:
                 seed=int(seed),
                 kwargs=kwargs,
             )
+            if kwargs.get("json_schema") is not None and isinstance(
+                backend, (Gemma4RollingSlotBackend, GptOssRollingSlotBackend)
+            ) and (prepared.grammar is None or prepared.matcher is None):
+                raise ValueError("Rolling stream failed to attach json_schema grammar")
         except BaseException:
             ticket.release()
             raise
@@ -3664,16 +3698,20 @@ class ContinuousStreamingDispatcher:
                 prepared=prepared,
                 ticket=ticket,
                 prefix_key=rf_key,
+                cancelled=cancel if cancel is not None else threading.Event(),
             )
             self._pending.append(req)
             self._cv.notify_all()
 
-        return self._iter_request_chunks(req)
+        it = self._iter_request_chunks(req)
+        next(it)  # Enter the cleanup scope even if the caller closes before reading.
+        return it
 
     def _iter_request_chunks(self, req: _StreamRequest) -> Iterator[dict[str, Any]]:
         try:
+            yield {}
             while True:
-                item = req.out_queue.get()
+                item = receive_chunk(req.out_queue, cancel=req.cancelled)
                 if item is _STREAM_EOF:
                     break
                 if isinstance(item, BaseException):
@@ -4100,8 +4138,10 @@ class _SubprocessStreamDispatcher:
 
         def _iter_guarded() -> Iterator[dict[str, Any]]:
             completed = False
-            inner = self.engine.generate_chat_stream(messages, **kwargs)
+            inner = None
             try:
+                yield {}
+                inner = self.engine.generate_chat_stream(messages, **kwargs)
                 yield from inner
                 completed = True
             finally:
@@ -4118,7 +4158,9 @@ class _SubprocessStreamDispatcher:
                         self._cancelled_total += 1
                 ticket.release()
 
-        return _iter_guarded()
+        it = _iter_guarded()
+        next(it)  # Ensure close() before first output releases the ticket.
+        return it
 
     def stats(self) -> dict[str, Any]:
         in_flight = self.admission.in_flight
@@ -4396,7 +4438,7 @@ def make_rolling_chat_handler(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
-            self._send_error(500, str(exc), err_type="server_error")
+            self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
         dispatch_delete_session_http(self, adapter=adapter)

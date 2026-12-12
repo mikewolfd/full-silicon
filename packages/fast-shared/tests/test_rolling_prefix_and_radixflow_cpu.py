@@ -894,6 +894,51 @@ class _MockFallbackStreamEngine:
             }
 
 
+@pytest.mark.parametrize("factory", [_MockQwen3Engine, _MockQwen4Engine, _MockGptOssEngine, _PureNumpyGemma4Engine])
+def test_slots_refuse_missing_grammar_before_output_and_release_unread_stream(factory):
+    dispatcher = ContinuousStreamingDispatcher(
+        factory(), max_concurrent_streams=1, host_ram_gib=48, min_free_mem_gib=0
+    )
+    try:
+        with pytest.raises(ValueError, match="json_schema"):
+            dispatcher.stream_chat("BANANA", json_schema={"type": "object"})
+        assert dispatcher.admission.in_flight == 0
+        dispatcher.stream_chat("early", max_tokens=8).close()
+        deadline = time.monotonic() + 2
+        while dispatcher.admission.in_flight and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert dispatcher.admission.in_flight == 0
+        assert list(dispatcher.stream_chat("reuse", max_tokens=1))
+    finally:
+        dispatcher.close()
+
+
+def test_qwen4_slots_mix_hidden_states_and_remap_single_and_multiple_rows():
+    engine = _MockQwen4Engine()
+    engine.new_to_old = np.arange(64) + 1
+
+    def mix(rows):
+        out = np.zeros_like(rows)
+        for r in range(len(out)):
+            out[r, ..., 11 + r] = 5
+        return out
+
+    def argmax(row):
+        assert len(row) == 1
+        return row, np.argmax(row)
+
+    engine.model.hyper_connection_mixer = mix
+    engine.model.lm_head_argmax = argmax
+    backend = build_rolling_slot_backend(engine, max_slots=2)
+    for count in (1, 2):
+        requests = [(i, backend.prepare_request("abc", max_tokens=1, temperature=0, top_p=1, seed=1, kwargs={}))
+                    for i in range(count)]
+        result = backend.prefill_slots(requests)
+        for i in range(count):
+            assert result[i].token_ids == (12 + i,)
+            backend.release_slot(i)
+
+
 def test_qwen3_qwen4_gpt_oss_and_fallback_rolling_backends_concurrent_isolation() -> None:
     """Verify factory dispatch, concurrent multi-stream parity, and disconnect cleanup for
     Qwen3, Qwen4 (256E MoE/GDN), GPT-OSS, and fallback generator engines."""

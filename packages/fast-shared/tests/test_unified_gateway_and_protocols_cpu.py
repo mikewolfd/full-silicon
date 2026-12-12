@@ -147,6 +147,7 @@ class _MockBatchResult:
 class _RecordingChatEngine:
     """Pure-CPU deterministic chat + multimodal mock engine tracking batch sizes & kwargs."""
 
+    supported_generation_options = {"temperature", "top_p", "seed", "reasoning_effort"}
     model_name = "mock-chat-v1"
     default_mode = "gpu"
     ane_available = False
@@ -1694,6 +1695,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="stop, top_k"):
+        execute_batch_chunk_file(in_strict, out_strict)
+    assert not out_strict.exists()
+    supported = json.loads(in_strict.read_text(encoding="utf-8"))
+    del supported["gen_kwargs"]["top_k"], supported["gen_kwargs"]["stop"]
+    in_strict.write_text(json.dumps(supported), encoding="utf-8")
     assert execute_batch_chunk_file(in_strict, out_strict) == 0
     strict_res = json.loads(out_strict.read_text(encoding="utf-8"))
     assert strict_res["items"][0]["text"] == "strict:tools=True:max=42"
@@ -1742,7 +1749,7 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         )
         assert st == 200 and json.loads(raw)["message"]["content"] == "mm-model:mm:1"
 
-        # Strict-signature engine via SubprocessIdleEngineManager with tools + top_k -> zero TypeError!
+        # Refuse unsupported controls, then prove the optional prompt-tool fallback still works.
         st, _, raw = _http_call(
             gw.host,
             gw.port,
@@ -1756,6 +1763,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
                 "messages": [{"role": "user", "content": "hello"}],
                 "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
             },
+        )
+        assert st == 400 and "stop, top_k" in json.loads(raw)["error"]["message"]
+        st, _, raw = _http_call(
+            gw.host, gw.port, "POST", "/v1/chat/completions",
+            json_body={"model": "strict-model", "max_tokens": 24, "messages": [{"role": "user", "content": "hello"}],
+                       "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}]},
         )
         assert st == 200
         assert json.loads(raw)["choices"][0]["message"]["content"] == "strict:tools=True:max=24"
