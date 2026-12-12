@@ -167,6 +167,17 @@ The default is one batch at a time and one chunk per worker job. With a private 
 
 The gateway rotates waiting durable batches after each committed group. It keeps different models, options and batches separate. Grouping stops at 1 MiB of serialized inputs and options or 65,536 requested generation tokens. Each group publishes together. A cancelled group can lose all its uncommitted rows. Keep the same chunk settings across restarts and retain enough slots to reconnect to every outstanding job. Grouping requires a local runner that understands `--run-batch-group`. It does not enable cross-job caching or distribute work across machines.
 
+**Keep one chunk per job for latency-sensitive work.** On a 24 GB M5, grouping raised throughput but delayed the first published group in all 24 comparisons. None met the 5% latency limit. Grouping remains an explicit opt-in.
+
+The table shows the range across admitted widths 1, 2, 4, 8, 16 and 32. The package benchmark ran 208 timed trials in alternating pairs under strict worker reservations with Gemma 4, MLX 0.32.5, greedy decoding and a 12-token limit. The comparisons used identical answers and token sequences with zero swap growth. The first-result measurement includes process startup and publication. It excludes queue time and competing interactive requests.
+
+| Inputs | Chunks per job | Correct answers per second vs. one chunk | Increase in first-result p95 |
+| --- | ---: | ---: | ---: |
+| Uniform | 2 | +82–88% | 6.7–9.7% |
+| Uniform | 4 | +208–237% | 18.6–29.6% |
+| Mixed lengths | 2 | +70–89% | 5.9–34.6% |
+| Mixed lengths | 4 | +163–237% | 18.5–65.9% |
+
 For a private gateway bound to loopback and used by a single trusted operator, `--batch-job-views` enables `GET /v1/batches/{id}/jobs` and `GET /v1/messages/batches/{id}/jobs`. Both require durable storage. Use `?offset=0&limit=20` to start and follow `next_offset` until it is null. The maximum page size is 100. A page shows the group, attempt, execution mode, worker job ID, state and a short reason when available. Local calls appear after commit with a null job ID. Keep these views disabled on shared gateways. Worker authentication does not identify individual HTTP callers.
 
 ### Check scheduled batches
