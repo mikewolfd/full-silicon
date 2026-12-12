@@ -3116,6 +3116,7 @@ def write_vpack(
     include_rerank_fp16: bool = True,
     rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     rerank_sidecar: bool = False,
+    default_rerank_top_r: int | None = None,
     rid_layout: Literal["explicit", "identity"] = "explicit",
     pq_iters: int = 12,
     e8_fused_encode: bool = False,
@@ -3138,6 +3139,7 @@ def write_vpack(
             include_rerank_fp16=include_rerank_fp16,
             rerank_precision=rerank_precision,
             rerank_sidecar=rerank_sidecar,
+            default_rerank_top_r=default_rerank_top_r,
             rid_layout=rid_layout,
             pq_iters=pq_iters,
             pack_sha256=pack_sha256,
@@ -3153,6 +3155,8 @@ def write_vpack(
             f"Unsupported vpack mode {mode!r}; expected one of "
             f"{sorted(_VPACK_V2_MODES | _VPACK_V3_CODECS)}"
         )
+    if default_rerank_top_r is not None:
+        raise ValueError("default_rerank_top_r requires a v3 codec")
     if rid_layout != "explicit":
         raise ValueError("The identity RID layout requires a v3 codec")
     if rerank_precision is not None:

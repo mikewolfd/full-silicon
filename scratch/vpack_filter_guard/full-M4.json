@@ -1,0 +1,77 @@
+{
+  "arm": "full",
+  "build": {
+    "end": 778012016,
+    "peak": 778012016
+  },
+  "resident": [
+    {
+      "end": 778192240,
+      "peak": 778585456
+    },
+    {
+      "end": 778192240,
+      "peak": 778585456
+    },
+    {
+      "end": 778257776,
+      "peak": 778585456
+    },
+    {
+      "end": 778257776,
+      "peak": 778585456
+    },
+    {
+      "end": 778290544,
+      "peak": 778585456
+    }
+  ],
+  "cold": [
+    [
+      1,
+      30.3215,
+      "17707892e8f3cd4b5db33f563e5f8124897dd490c03bbbc93a9b1dbd62597ded"
+    ],
+    [
+      2,
+      2.922208,
+      "06c5b768f0ee4309940023591303a41a20d1f527bed09092738f9217326fdc56"
+    ],
+    [
+      4,
+      5.262125,
+      "15e30b891859aae1d08ca31fb6a58e4cc48dc34968b48230b5aa34f64c1c33c0"
+    ],
+    [
+      8,
+      9.104417,
+      "0b45eb434eafd5e313c3c22e59b8beb33b5c5b3136c60acdade8ac916f5d2e61"
+    ],
+    [
+      16,
+      19.166375,
+      "98ce5fbc1c6d23fef2a2512039c58b5a03d5ff7060267cbdce80c85e0c4a3098"
+    ]
+  ],
+  "queries": "a4f0767beca559bf89b5efb104b04f1846720f783471d11db2398739a34eff4e",
+  "cache_bytes": 0,
+  "job": "job-9ae2e76e0980",
+  "host": "Apple M4 Pro",
+  "backend": "neon",
+  "end_state": {
+    "end": 778323312,
+    "peak": 778749296
+  },
+  "script_sha256": "d6a00d0f72f2c585768a70a1a021c83af272a9c7684a1fc3a025eb85fa95b3b7",
+  "worker": {
+    "duration_sec": 2.596613375004381,
+    "job_id": "job-9ae2e76e0980",
+    "peak_phys_footprint_mib": 776.531,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "exit_code": 0,
+    "cores": 4
+  }
+}

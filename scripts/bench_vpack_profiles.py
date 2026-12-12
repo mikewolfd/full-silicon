@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from time import perf_counter_ns
 
@@ -31,6 +32,7 @@ TARGETS = {
     "large": (0.95, 20, "p50_ms"),
 }
 GROUPS = (
+    "selector",
     "large_ivf",
     "large_tune",
     "large_scan",
@@ -48,6 +50,11 @@ def arguments(p):
     p.add_argument("--group", choices=(*GROUPS, "report", "list"), required=True)
     p.add_argument("--root", type=Path, default=ROOT, help="Parent of the vpack fixture directories")
     p.add_argument("--metal", action="store_true")
+    p.add_argument(
+        "--require-native-ivf",
+        action="store_true",
+        help="Reject IVF runs unless both native scan and FP16 refinement execute",
+    )
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--output", type=Path, default=Path("result.json"))
     p.add_argument("--inputs", nargs="+", type=Path, help="Group JSON files to combine with --group report")
@@ -96,15 +103,76 @@ def assess(ids, scores, truth, mask):
         worst_misses=truth.shape[1] - min(hits),
         missed_queries=sum(h < truth.shape[1] for h in hits),
         ids_sha256=fingerprint(ids.astype("<i8")),
+        scores_sha256=fingerprint(scores.astype("<f8")),
     )
 
 
-def measure(fn, q, truth, mask, width, repeats):
+def source_digest():
+    """Bundle jobs may lack Git metadata. Hash the actual Python and embedded kernel sources."""
+    import fast_shared
+
+    root = Path(fast_shared.__file__).parent
+    digest = hashlib.sha256()
+    for path in [
+        Path(__file__),
+        Path(__file__).with_name("bench_vpack_matrix.py"),
+        *sorted(root.rglob("*.py")),
+    ]:
+        name = path.relative_to(root) if path.is_relative_to(root) else path.name
+        digest.update(str(name).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+_NATIVE_IVF = ("pq4d_c16_ivf_batch_topk_fastscan", "rerank_dense_fp16_candidates_fast")
+_TRACKED = {
+    *_NATIVE_IVF,
+    "pq4d_c16_topk_dense_fastscan",
+    "pq4d_c16_search_topk_fastscan",
+    "_score_dense_subset_cpu",
+    "hist11_fp16bin_topk_f32_metal",
+    "rerank_dense_fp16_batch_metal",
+    "rerank_dense_fp16_metal",
+    "fp16_maxsim_rerank_candidates_fast",
+    "rabitq_siftmax_maxsim_topk_fast",
+}
+
+
+def trace_dispatch(fn, block):
+    """Observe the first quality block without replacing cached functions or timing the hook."""
+    counts = {}
+
+    def observe(frame, event, result):
+        name = frame.f_code.co_name
+        if event != "return" or name not in _TRACKED:
+            return
+        if result is None:
+            name += ":declined"
+        elif name in _NATIVE_IVF or name == "pq4d_c16_topk_dense_fastscan":
+            # These wrappers also support a NumPy path. A wrapper call alone is insufficient.
+            name += ":native" if frame.f_locals.get("lib") is not None else ":fallback"
+        counts[name] = counts.get(name, 0) + 1
+
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(observe)
+        output = fn(block)
+    finally:
+        sys.setprofile(previous)
+    return output, counts
+
+
+def measure(fn, q, truth, mask, width, repeats, *, require_native_ivf=False):
     """Check all rows outside timing. Use equal, full-width blocks for the latency sample."""
     ids = []
     scores = []
     for j in range(0, len(q), width):
-        rows, sc = fn(q[j : j + width])
+        block = q[j : j + width]
+        if j == 0:
+            (rows, sc), dispatch = trace_dispatch(fn, block)
+            if require_native_ivf and not all(dispatch.get(name + ":native") for name in _NATIVE_IVF):
+                raise RuntimeError(f"Expected native IVF scan and FP16 refinement, observed {dispatch}")
+        else:
+            rows, sc = fn(block)
         ids.append(np.atleast_2d(rows))
         scores.append(np.atleast_2d(sc))
     quality = assess(np.concatenate(ids), np.concatenate(scores), truth, mask)
@@ -120,7 +188,7 @@ def measure(fn, q, truth, mask, width, repeats):
             t = perf_counter_ns()
             fn(block)
             samples.append((perf_counter_ns() - t) / 1e6)
-    return dict(quality, batch=width, **timing(samples, width))
+    return dict(quality, dispatch=dispatch, batch=width, **timing(samples, width))
 
 
 def timing(times, width=1):
@@ -133,8 +201,37 @@ def timing(times, width=1):
     )
 
 
+def objective(profile, row):
+    metric = TARGETS[profile][2]
+    value = row[metric]
+    return -value if metric in ("correct_first", "qps", "recall", "dev_ndcg") else value
+
+
+def tradeoffs(rows):
+    """Show additional choices when a workload can trade recall, latency, or size for its objective."""
+    groups = {}
+    for row in rows:
+        if not row.get("checks", True):
+            continue
+        for profile in row["profiles"]:
+            label = f"filtered_{row['allowed']}" if profile == "filtered" else profile
+            cost = (objective(profile, row), -row["recall"], row["p95_ms"], row["bytes"])
+            groups.setdefault(label, []).append((cost, row))
+
+    result = {}
+    for label, choices in groups.items():
+        result[label] = [
+            row
+            for cost, row in choices
+            if not any(
+                other != cost and all(a <= b for a, b in zip(other, cost, strict=True)) for other, _ in choices
+            )
+        ]
+    return result
+
+
 def select(rows, profile, minimum=None):
-    floor, limit, metric = TARGETS[profile]
+    floor, limit, _ = TARGETS[profile]
     if minimum is not None:
         floor = minimum
     eligible = [
@@ -145,8 +242,9 @@ def select(rows, profile, minimum=None):
         and (limit is None or r["p95_ms"] < limit)
         and r.get("checks", True)
     ]
-    sign = -1 if metric in ("correct_first", "qps", "recall", "dev_ndcg") else 1
-    return min(eligible, key=lambda r: (sign * r[metric], r["p50_ms"], -r["recall"], r["bytes"]), default=None)
+    return min(
+        eligible, key=lambda r: (objective(profile, r), r["p50_ms"], -r["recall"], r["bytes"]), default=None
+    )
 
 
 def large(args, add):
@@ -187,7 +285,7 @@ def large(args, add):
                 build_s=build_s,
                 depth=depth,
                 nprobe=probes,
-                **measure(search, q, truth, mask, 1, args.repeats),
+                **measure(search, q, truth, mask, 1, args.repeats, require_native_ivf=args.require_native_ivf),
             )
         )
 
@@ -213,6 +311,7 @@ def compare(paths):
     """Rank only measured candidates. Keep missing and failed profiles distinct."""
     by_chip = {}
     unverified = []
+    sources = set()
     for path in paths:
         run = json.loads(path.read_text())
         worker = run.get("worker", {})
@@ -226,6 +325,11 @@ def compare(paths):
         ):
             raise ValueError(f"Expected successful four-thread headroom run in {path.name}")
         host = run["host"]["chip"]
+        sources.add(run.get("source_sha256") or run["host"].get("commit") or "unknown")
+        if "unknown" in sources and len(paths) > 1:
+            raise ValueError("Cannot pool unversioned runs. Supply a verified source hash or commit.")
+        if len(sources) > 1:
+            raise ValueError("Cannot rank different vpack source versions together")
         for row in run["rows"]:
             by_chip.setdefault(host, []).append(dict(row, source=path.name))
     result = {}
@@ -233,11 +337,18 @@ def compare(paths):
         present = {p for row in rows for p in row["profiles"]}
         result[host] = dict(
             selected=select_all(rows),
+            tradeoffs=tradeoffs(rows),
             missing=sorted(set(TARGETS) - present),
             devices=sorted({r["device"] for r in rows}),
             candidates=len(rows),
         )
-    return dict(targets=TARGETS, large_99_floor=0.99, chips=result, unverified_worker_inputs=unverified)
+    return dict(
+        targets=TARGETS,
+        large_99_floor=0.99,
+        chips=result,
+        source_version=next(iter(sources), "unknown"),
+        unverified_worker_inputs=unverified,
+    )
 
 
 def run(args, vp):
@@ -250,7 +361,9 @@ def run(args, vp):
             settings = {name: asdict(vpack_profile(name, chip=chip)) for name in VPACK_PROFILES}
             settings["bulk_metal"] = asdict(vpack_profile("bulk", metal=True))
             for count in (128, 10000, 50000):
-                settings[f"filtered_{count}"] = asdict(vpack_profile("filtered", documents=100000, eligible=count))
+                settings[f"filtered_{count}"] = asdict(
+                    vpack_profile("filtered", documents=100000, eligible=count)
+                )
             presets[chip] = settings
         print(json.dumps(dict(groups=GROUPS, targets=TARGETS, large_99_floor=0.99, presets=presets), indent=2))
         return 0
@@ -265,8 +378,10 @@ def run(args, vp):
     caps = ("OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "OPENBLAS_NUM_THREADS")
     if any(os.environ.get(cap) != "4" for cap in caps) or args.repeats < 1:
         raise ValueError("Use positive repeats and set all thread limits to four: " + ", ".join(caps))
-    if args.metal and args.group != "bulk":
-        raise ValueError("Use --metal with the bulk group")
+    if args.require_native_ivf and args.group not in ("large_ivf", "large_tune"):
+        raise ValueError("--require-native-ivf requires large_ivf or large_tune")
+    if args.metal and args.group not in ("bulk", "selector"):
+        raise ValueError("Use --metal with the bulk or selector group")
     if args.metal:
         from fast_shared.vpack_compressed import metal_available
 
@@ -295,6 +410,7 @@ def run(args, vp):
     summary = select_all(rows)
     report = dict(
         group=args.group,
+        source_sha256=source_digest(),
         host=vp.detect_host_metadata(),
         repeats=args.repeats,
         threads=4,
@@ -302,6 +418,7 @@ def run(args, vp):
         targets=TARGETS,
         rows=rows,
         selected=summary,
+        tradeoffs=tradeoffs(rows),
     )
     args.output.write_text(json.dumps(report, allow_nan=False) + "\n")
     return 0
@@ -320,6 +437,26 @@ def workloads(args, add):
     from fast_shared.vpack_compressed import CompressedVPackIndex
 
     mask = np.ones(len(docs), bool)
+    if args.group == "selector":
+        # Isolate batch dispatch. Never let a control compete for the bulk preset.
+        idx = CompressedVPackIndex.build(docs, codec=PQ, rerank_precision="grouped9", use_metal=False)
+
+        def control(x):
+            return idx.search_dense(x, k=10, rerank_top_r=128, use_metal=args.metal, max_threads=4)
+
+        for width in (1, 2, 4, *range(7, 17)):
+            add(
+                dict(
+                    profiles=[],
+                    codec=PQ,
+                    precision="grouped9",
+                    depth=128,
+                    docs=len(docs),
+                    bytes=int(idx.total_nbytes),
+                    **measure(control, q, truth, mask, width, args.repeats),
+                )
+            )
+        return
     references = {}
     for codec, precision_name in [(PQ, "grouped9"), (PQ, "fp16"), (PQ, "packed10")] + (
         [("e8q_c4", "fp16")] if args.metal else []

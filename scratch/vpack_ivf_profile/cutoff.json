@@ -1,0 +1,29 @@
+{
+  "job": {
+    "job_id": "job-ca3de2940275",
+    "queue": "vc72-cpu",
+    "workload_class": "cpu_compute",
+    "state": "succeeded",
+    "duration_sec": 0.8784925840445794,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "quiesce_mode": "headroom",
+    "peak_phys_footprint_mib": 188.453,
+    "swap_delta_mib": 0.0,
+    "quiescence_contenders_start": 0,
+    "free_uma_start_gb": 19.83,
+    "free_uma_end_gb": 19.83,
+    "valid_row61": false,
+    "requested_cpu_cores": 4,
+    "end_pgrp_footprint_mib": 188.453,
+    "quiesce_degraded": null
+  },
+  "witness": {
+    "chip": "M5",
+    "row": 0,
+    "rank": 1,
+    "document": 0,
+    "old": 0.9999522566795349,
+    "native": 0.9999521970748901
+  }
+}
