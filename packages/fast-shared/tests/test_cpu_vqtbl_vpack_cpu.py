@@ -1354,3 +1354,28 @@ def test_compact_retrieval_index_nan_safety_and_dense_boundary_ties_cpu() -> Non
     idx_i8_nan.scales_f16[3] = np.float16(0.01)
     ni, ns = idx_i8_nan.search(base_docs[3], k=4)
     assert int(ni[0]) == 3 and np.all(ni[1:] == -1) and np.all(ns[1:] == np.float32(-1e30))
+
+
+def test_pq4d_lut6_batched_selection_matches_small_groups() -> None:
+    """Exercise multiple selection slabs, tied scores, sentinels and a short final block."""
+    from fast_shared.cpu_kernels import resolve_cpu_backend
+
+    if resolve_cpu_backend("auto") != "avx2":
+        pytest.skip("the AVX2 slab selection path needs native AVX2")
+    rng = np.random.default_rng(92171)
+    count, dim = 2051, 384
+    blocks = rng.integers(0, 256, ((count + 31) // 32, dim // 8, 32), dtype=np.uint8)
+    blocks[16:32] = blocks[:16]
+    book = rng.standard_normal((16, 4)).astype(np.float32)
+    queries = rng.standard_normal((36, dim)).astype(np.float32)
+    const = rng.standard_normal(len(queries)).astype(np.float32)
+    sb = np.column_stack((rng.uniform(0.9, 1.1, count), rng.uniform(-0.6, -0.4, count))).astype(np.float16)
+    sb[512:1024] = sb[:512]
+    sb[1025] = (0, 1)
+    kwargs = dict(num_vectors=count, k=11, lut_bits=6, polish_extra=0, cpu_backend="avx2", max_threads=1)
+    ids, scores = pq4d_c16_topk_dense_fastscan(queries, const, book, blocks, sb, **kwargs)
+    for offset in range(0, len(queries), 4):
+        group = slice(offset, offset + 4)
+        want_ids, want_scores = pq4d_c16_topk_dense_fastscan(queries[group], const[group], book, blocks, sb, **kwargs)
+        np.testing.assert_array_equal(ids[group], want_ids)
+        np.testing.assert_array_equal(scores[group].view(np.uint32), want_scores.view(np.uint32))

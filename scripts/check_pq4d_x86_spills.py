@@ -1,4 +1,4 @@
-"""Check the native Linux AVX2 PQ4D lookup loop for direct stack accesses."""
+"""Check native Linux AVX2 PQ4D hot loops for direct stack accesses."""
 
 import argparse
 import hashlib
@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 
-def inspect_loop(binary, name):
+def inspect_loop(binary, name, opcode_prefix="vpshufb"):
     symbols = subprocess.check_output(["nm", str(binary)], text=True).splitlines()
     functions = [
         fields[2]
@@ -49,7 +49,7 @@ def inspect_loop(binary, name):
             body = [
                 op for address, op in instructions.items() if start <= address <= end
             ]
-            if any(op.startswith("vpshufb") for op in body):
+            if any(op.startswith(opcode_prefix) for op in body):
                 loops.append(
                     {
                         "symbol": function,
@@ -59,7 +59,7 @@ def inspect_loop(binary, name):
                     }
                 )
     if not loops:
-        raise RuntimeError(f"Could not locate the AVX2 lookup loop for {name!r}")
+        raise RuntimeError(f"Could not locate a {name!r} loop containing {opcode_prefix!r}")
     return loops
 
 
@@ -68,6 +68,9 @@ def main():
     parser.add_argument("--symbol", default="pq4d_blk32_4q_lut6_2u_kernel")
     parser.add_argument(
         "--library", type=Path, help="Inspect an already-built ELF library"
+    )
+    parser.add_argument(
+        "--include-selection", action="store_true", help="Also check the AVX2/FMA sparse scoring loop"
     )
     args = parser.parse_args()
     binary = args.library
@@ -79,6 +82,8 @@ def main():
             raise RuntimeError(f"AVX2 library unavailable, resolved to {active!r}")
         binary = Path(library._name)
     loops = inspect_loop(binary, args.symbol)
+    if args.include_selection:
+        loops.extend(inspect_loop(binary, "pq4d_push_possible_lanes", "vfmadd"))
     print(
         json.dumps(
             {

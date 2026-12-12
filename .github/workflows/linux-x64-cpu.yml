@@ -237,7 +237,7 @@ jobs:
                       if mode == "avx2_vnni":
                           assert "zmm" not in dis, f"zmm leaked into {cxx_name} {mode}"
                   subprocess.run(
-                      [sys.executable, "scripts/check_pq4d_x86_spills.py", "--library", str(tdp / "ret_avx2.so")],
+                      [sys.executable, "scripts/check_pq4d_x86_spills.py", "--library", str(tdp / "ret_avx2.so"), "--include-selection"],
                       check=True,
                   )
                   print(f"  PASS {cxx_name} disassembly checks")
