@@ -75,6 +75,8 @@ with open_vpack_v3(index_path) as index:
     )
 ```
 
+On a single index of one million MS MARCO passages, split-plane search recovered 9,951 of 10,000 exact neighbors on both Macs. Median single-query latency fell from 4.10 to 2.44 ms on M4 Pro and from 4.43 to 2.59 ms on M5. The median paired speedup over full L5 was 1.71× on both machines with four threads and headroom. [Public single-query results](../../docs/benchmarks/vpack_public_l5_split_r512_1m_headroom.json)
+
 ### Batched dense search with E8Q C4
 
 Choose `codec="e8q_c4"` when building a dense index to store each block of eight coordinates in four bits. The optional FP16 vectors let search refine the top candidates. The codec supports single queries and batches on Metal, plus a NumPy CPU path. Tune `rerank_top_r` against held-out queries from your corpus.
