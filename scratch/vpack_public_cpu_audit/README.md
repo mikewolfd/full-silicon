@@ -200,3 +200,22 @@ The sample comprises 32 LegalBench-RAG questions with eight phrase vectors each 
 Speedups are the median within-round ratios from eight alternating paired passes. At 128 eligible passages and depth 64, both paths used the compressed scan to choose the shortlist. The timings include query preparation, candidate selection and ranking. [Paired timings and reference-neighbor counts](../../docs/benchmarks/vpack_ivf_filtered_maxsim_headroom.json)
 
 Prepare the real fixture with `ivf_filtered_maxsim.py prepare ARCHIVE FIXTURE.npz`. Extract `packages/fast-shared/src/fast_shared/vpack_ivf.py` from commit `efa9181a` as `ivf_reference.txt`. Run `ivf_filtered_maxsim.py compare FIXTURE.npz ivf_reference.txt result.json` using the four-thread benchmark worker.
+
+## Packed eligibility filters at 100K and 1M passages
+
+Each index uses the first 128 coordinates of real Cohere MS MARCO embeddings, rounded to FP16 before building a PQ4D index. Each passage and each query have one vector. All three CPU workers used four threads and headroom. The timing includes filter resolution, FP16 scoring and selection of the top ten. All 32 queries matched the previous ranked IDs and FP32 score bits at both filter sizes. Each configuration recovered 320 of 320 exhaustive neighbors among the eligible passages.
+
+The latency columns are median round times for 32 serial calls divided by 32, in microseconds per query. Speedup uses the median of the eight paired round ratios.
+
+| Machine | Total passages | Prior latency, 16 eligible | Current latency, 16 eligible | Speedup at 16 eligible | Speedup at 128 eligible |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M4 Pro | 100K | 73.7 | 35.8 | 2.06× | 1.96× |
+| M4 Pro | 1M | 336.7 | 49.8 | 6.73× | 6.55× |
+| M5 | 100K | 64.4 | 30.8 | 2.10× | 2.02× |
+| M5 | 1M | 304.6 | 44.6 | 6.80× | 6.48× |
+| Linux AVX2 | 100K | 837.1 | 580.4 | 1.49× | 1.44× |
+| Linux AVX2 | 1M | 3962.5 | 708.6 | 5.53× | 5.03× |
+
+Sparse packed filters expand only occupied 64-bit words. For small eligible sets in large FP16-backed indexes, the reranker receives only the selected token boundaries and reads the original FP16 rows in place. Using a list of passage IDs also benefits from the shorter token-boundary check. The result file includes that separate end-to-end control. The dense-filter control also checked 12.5% and 50% eligibility during filter resolution. A separate Metal probe on each Mac compared a Boolean mask and an oversized packed mask on 4,099 two-vector passages. All 80 returned IDs and score bits matched. [Worker settings, paired timings, peak allocations and recall](../../docs/benchmarks/vpack_packed_filter_headroom.json)
+
+To reproduce the CPU comparison, extract `packages/fast-shared/src/fast_shared/vpack_compressed.py` from commit `5efd13a3` and pass that file to `packed_filter.py`. The probe uses the cached 1M passage corpus and 100K benchmark queries by default. Pass `--search-filter ids` for the plain-ID control. Run `packed_filter_metal_check.py` under a GPU worker for the Metal parity check.

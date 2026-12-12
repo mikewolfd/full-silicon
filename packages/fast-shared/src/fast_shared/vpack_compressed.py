@@ -391,8 +391,24 @@ def _resolve_dc_allow_filter(
         elif arr.dtype == np.uint64:
             if arr.ndim != 1:
                 raise ValueError(f"allow_bitset must be 1D uint64 array, got shape {arr.shape}")
-            mask = _cpu_kernels._unpack_allow_bitset_mask(arr, int(n_docs))
-            assert mask is not None
+            n_words = (n_docs + 63) // 64
+            words = np.zeros(n_words, dtype=np.uint64)
+            count = min(n_words, arr.size)
+            words[:count] = arr[:count]
+            tail = n_docs % 64
+            if tail:
+                words[-1] &= np.uint64((1 << tail) - 1)
+            # Unpack only occupied words for sparse filters. In the dense case
+            # each bit position is already a document ID, so skip remapping.
+            occupied = np.flatnonzero(words)
+            if occupied.size * 10 < n_words:
+                raw = words[occupied].astype("<u8", copy=False).view(np.uint8)
+                positions = np.flatnonzero(np.unpackbits(raw, bitorder="little").view(np.bool_))
+                ids = occupied[positions >> 6] * 64 + (positions & 63)
+            else:
+                raw = words.astype("<u8", copy=False).view(np.uint8)
+                ids = np.flatnonzero(np.unpackbits(raw, bitorder="little").view(np.bool_))
+            return words, ids.astype(np.int32)
         else:
             raise ValueError(f"allow_bitset must have dtype uint64 or bool, got {arr.dtype}")
         bitset = pack_allow_bitset(mask, int(n_docs))
@@ -4430,7 +4446,16 @@ class CompressedVPackIndex:
 
             # Exact FP16 MaxSim fast path when allowed docs fit in rerank budget
             if rr_store is not None and eff_r >= n_allowed and total_sub_toks <= 8192:
-                all_doc_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, offs, allowed_docs)
+                score_offsets, score_ids = offs, allowed_docs
+                if isinstance(rr_store, np.ndarray) and n_docs >= max(4096, 8 * n_allowed):
+                    # Point into the original FP16 rows. Odd local IDs are the selected
+                    # documents, with gaps between them represented by even IDs.
+                    score_offsets = np.empty(2 * n_allowed + 1, dtype=np.int32)
+                    score_offsets[0] = 0
+                    score_offsets[1::2] = starts
+                    score_offsets[2::2] = ends
+                    score_ids = np.arange(1, 2 * n_allowed, 2, dtype=np.int32)
+                all_doc_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, score_offsets, score_ids)
                 for qi in range(n_q):
                     doc_sc = all_doc_sc[qi]
                     part = (

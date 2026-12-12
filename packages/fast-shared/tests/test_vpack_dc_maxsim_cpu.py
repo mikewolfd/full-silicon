@@ -43,6 +43,60 @@ from fast_shared.vpack_compressed import (
 )
 
 
+@pytest.mark.parametrize("n_docs", [0, 63, 64, 65, 2049])
+def test_packed_allow_filter_clips_tail_and_zero_fills_missing_words(n_docs) -> None:
+    n_words = (n_docs + 63) // 64
+    for count in (0, 1, n_words, n_words + 2):
+        for dense in (False, True):
+            # Include strided input, bits above the final document, and bit 63.
+            storage = np.zeros(2 * count, dtype=np.uint64)
+            words = storage[::2]
+            if dense:
+                words.fill(np.iinfo(np.uint64).max)
+            elif count:
+                words[-1] = np.uint64((1 << 63) | 3)
+            saved = words.copy()
+            bits, ids = vc._resolve_dc_allow_filter(None, None, words, n_docs)
+            expected = [i for i in range(n_docs) if i // 64 < count and int(words[i // 64]) >> (i % 64) & 1]
+            np.testing.assert_array_equal(ids, expected)
+            np.testing.assert_array_equal(bits, pack_allow_bitset(expected, n_docs))
+            np.testing.assert_array_equal(words, saved)
+            assert ids.dtype == np.int32 and bits.dtype == np.uint64
+
+
+def test_sparse_fp16_search_preserves_ragged_spans_and_original_ids(monkeypatch) -> None:
+    rng = np.random.default_rng(650)
+    lengths = np.zeros(4101, dtype=np.int32)
+    lengths[[0, 5, 64, 65, 4099, 4100]] = [2, 4, 3, 1, 5, 2]
+    offsets = np.r_[np.int32(0), np.cumsum(lengths, dtype=np.int32)]
+    docs = rng.standard_normal((offsets[-1], 128), dtype=np.float32)
+    query = rng.standard_normal((3, 2, 128), dtype=np.float32)
+    index = CompressedVPackIndex.build(docs, doc_offsets=offsets, codec="gw1b_fwht", use_metal=False)
+    selected = np.array([0, 4, 5, 65, 4099, 4100], dtype=np.int32)
+    expected = vc._rerank_maxsim_fp16_candidates_cpu(
+        l2_normalize_f32(query), index.rerank_fp16, offsets, selected
+    )
+    score_native = vc.fp16_maxsim_rerank_candidates_fast
+
+    def check_spans(q, store, compact, local_ids, **kwargs):
+        assert np.shares_memory(store, index.rerank_fp16)
+        assert len(compact) == 2 * len(selected) + 1
+        np.testing.assert_array_equal(compact[local_ids], offsets[selected])
+        np.testing.assert_array_equal(compact[local_ids + 1], offsets[selected + 1])
+        return score_native(q, store, compact, local_ids, **kwargs)
+
+    monkeypatch.setattr(vc, "fp16_maxsim_rerank_candidates_fast", check_spans)
+    ids, scores = index.search_maxsim(
+        query, k=len(selected) + 1, rerank_top_r=16,
+        allow_bitset=pack_allow_bitset(selected, len(lengths)), use_metal=False,
+    )
+    for row in range(len(query)):
+        order = np.lexsort((selected, -expected[row]))
+        np.testing.assert_array_equal(ids[row, :-1], selected[order])
+        np.testing.assert_array_equal(scores[row, :-1].view(np.uint32), expected[row, order].view(np.uint32))
+    assert np.all(ids[:, -1] == -1)
+
+
 def _make_ragged_corpus(
     n_docs: int,
     dim: int,
