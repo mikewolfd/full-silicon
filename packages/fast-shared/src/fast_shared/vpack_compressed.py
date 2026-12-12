@@ -201,7 +201,7 @@ from ._vpack_l5 import (  # noqa: F401
     validate_l5_r4_alpha_mode,
     validate_l5_r4_compand_mode,
 )
-from . import _vpack_packed10
+from . import _vpack_packed10, _vpack_pq4d_builder
 from ._vpack_e8q_c4 import C4_ROOTS, e8q_c4_score_cpu, e8q_c4_score_metal, encode_e8q_c4
 from ._vpack_pq4d import (  # noqa: F401
     _build_pq4d_c16_dense_kernel,
@@ -2323,7 +2323,7 @@ class CompressedVPackIndex:
         if e8_fused_encode and eff_codec != "e8_2b":
             raise ValueError("e8_fused_encode requires codec=e8_2b")
         applied_l5_cm: L5R4CompandMode = eff_l5_cm if eff_codec == "l5_r4" else "none"
-        arr = np.asarray(vectors, dtype=np.float32)
+        arr = np.asarray(vectors)
         if arr.ndim != 2:
             raise ValueError(f"vectors must be a 2D array [N, D], got shape {arr.shape}")
         n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]))
@@ -2349,6 +2349,13 @@ class CompressedVPackIndex:
             raise ValueError(f"Unsupported rerank_precision {rerank_precision!r}")
         if rerank_precision == "packed10" and (eff_codec != "pq4d_c16" or offs_i32 is not None):
             raise ValueError("packed10 refinement requires a dense pq4d_c16 index")
+        if eff_codec == "pq4d_c16" and n_vecs * dim * 4 > _vpack_pq4d_builder.BOUNDED_BUILD_THRESHOLD_BYTES:
+            buffers = _vpack_pq4d_builder.build_rows(
+                arr, seed=fwht_seed, iters=pq_iters, use_metal=use_metal,
+                precision=rerank_precision, include_fp16=include_rerank_fp16,
+            )
+            return cls(codec=eff_codec, dim=dim, fwht_seed=fwht_seed, doc_offsets_i32=offs_i32,
+                       vector_space=eff_vs, **buffers)
         normed = l2_normalize_f32(arr)
         zero_mask = np.linalg.norm(normed, axis=-1) < np.float32(1e-6)
         has_zero = bool(np.any(zero_mask))

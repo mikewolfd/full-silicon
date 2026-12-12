@@ -1,0 +1,117 @@
+"""Build PQ4D codes and refinement planes in bounded row groups."""
+
+from __future__ import annotations
+
+import numpy as np
+from . import _vpack_packed10
+from ._vpack_common import _cached_fwht_signs, _resolve_use_metal, fwht128x2, fwht128x2_mlx, l2_normalize_f32
+from ._vpack_pq4d import _train_pq4d_centroids, encode_pq4d_c16_with_codebook
+
+# The ordinary in-memory builder is cheaper on small inputs. Above 64 MiB of FP32
+# source coordinates, cap each normalization, rotation and assignment at 4,096 rows.
+BOUNDED_BUILD_THRESHOLD_BYTES = 64 << 20
+_GROUP = 4096
+
+
+def _normalize(raw):
+    rows = l2_normalize_f32(raw)
+    valid = ~(np.linalg.norm(rows, axis=-1) < np.float32(1e-6))
+    if not valid.all():
+        rows[~valid] = 0
+    return rows, valid
+
+
+def build_rows(raw, *, seed, iters, use_metal, precision, include_fp16):
+    n, dim = raw.shape
+    valid_rows = np.empty(n, np.bool_)
+    sums = np.zeros(dim, np.float64)
+    step = min(_GROUP, max(1, (16 << 20) // (4 * dim)))
+    high = low = scales = fp16 = None
+    if precision == "packed10":
+        high = np.empty((n, dim), np.int8)
+        low = np.empty((n, dim // 4), np.uint8)
+        scales = np.empty(n, np.float16)
+    elif include_fp16:
+        fp16 = np.empty((n, dim), np.float16)
+
+    for pos in range(0, n, step):
+        sl = slice(pos, pos + step)
+        rows, valid = _normalize(raw[sl])
+        valid_rows[sl] = valid
+        # Carry the previous FP64 partial into the same row-order reduction as np.mean.
+        block = np.empty((len(rows) + 1, dim), np.float64)
+        block[0] = sums
+        block[1:] = rows
+        sums = np.sum(block, axis=0)
+        if high is not None:
+            if not np.all(np.isfinite(rows)):
+                raise ValueError("packed10 requires finite normalized document vectors")
+            high[sl], low[sl], scales[sl] = _vpack_packed10.encode_rows(rows)
+        elif fp16 is not None:
+            fp16[sl] = rows
+    count = int(np.count_nonzero(valid_rows))
+    mu = (sums / max(count, 1)).astype(np.float32)
+    codes = np.zeros((n, dim // 32), np.uint32)
+    scale_bias = np.empty((n, 2), np.float16)
+    scale_bias[:, 0] = 0
+    scale_bias[:, 1] = 1
+    centroids = np.zeros((16, 4), np.float32)
+    if count:
+        mx = _resolve_use_metal(use_metal)
+        r1, r2 = _cached_fwht_signs(dim, int(seed))
+        device_rotation = mx is not None and n >= 512
+        if device_rotation:
+            center, first, second = (mx.array(a) for a in (mu, r1, r2))
+
+        def rotate(rows):
+            if device_rotation:
+                result = fwht128x2_mlx(mx.array(rows) - center[None, :], first, second, chunk_rows=step)
+                mx.eval(result)  # guard: allow-eval
+                return np.asarray(result, dtype=np.float32)
+            return fwht128x2(rows - mu[None, :], r1, r2)
+
+        # Sample the same 4D blocks and consume the same RNG draws as the ordinary builder.
+        g = dim // 4
+        rng = np.random.default_rng(int(seed) + 1)
+        sample_ids = rng.choice(count * g, size=min(count * g, 65536), replace=False)
+        ord_rows = sample_ids // g
+        source = np.flatnonzero(valid_rows)[ord_rows] if count < n else ord_rows
+        unique_rows, inverse = np.unique(source, return_inverse=True)
+        sample = np.empty((len(sample_ids), 4), np.float32)
+        # Sorting locates all requested four-coordinate blocks in a row group in O(log Q).
+        perm = np.argsort(inverse, kind="stable")
+        sorted_inverse = inverse[perm]
+        for pos in range(0, len(unique_rows), step):
+            end = min(pos + step, len(unique_rows))
+            sel = perm[np.searchsorted(sorted_inverse, pos) : np.searchsorted(sorted_inverse, end)]
+            rows, _ = _normalize(raw[unique_rows[pos:end]])
+            rotated = rotate(rows).reshape(len(rows), g, 4)
+            sample[sel] = rotated[inverse[sel] - pos, sample_ids[sel] % g]
+        centroids = _train_pq4d_centroids(sample, rng, iters, mx if count >= 256 else None)
+
+        # Use original row order even when zero embeddings were excluded from fitting.
+        nonzero = np.flatnonzero(valid_rows) if count < n else None
+        for pos in range(0, count, step):
+            sl = slice(pos, min(pos + step, count))
+            loc = sl if nonzero is None else nonzero[sl]
+            rows, _ = _normalize(raw[loc])
+            rotated = rotate(rows)
+            codes[loc], scale_bias[loc] = encode_pq4d_c16_with_codebook(
+                rotated,
+                centroids,
+                normalize=False,
+                apply_fwht=False,
+                return_scale_bias=True,
+                use_metal=bool(mx is not None and count >= 256),
+                _metal_min_rows=1,
+                chunk_vecs=step,
+            )
+    packed = _vpack_packed10.Packed10(high, low, scales) if high is not None else None
+    return dict(
+        mu_f32=mu,
+        codebook_f32=centroids,
+        codes_u32=codes,
+        scale_bias_f16=scale_bias,
+        rerank_fp16=fp16,
+        rerank_packed10=packed,
+    )

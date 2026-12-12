@@ -56,6 +56,7 @@ def encode_pq4d_c16_with_codebook(
     return_scale_bias: bool = True,
     use_metal: bool | Literal["auto"] | None = "auto",
     chunk_vecs: int = 4096,
+    _metal_min_rows: int = 256,
 ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
     """Encode `(N, D)` vectors against a frozen `(16, 4)` codebook (+ optional frozen `mu_f32` & FWHT).
 
@@ -108,7 +109,7 @@ def encode_pq4d_c16_with_codebook(
     sb_out = np.empty((n_vecs, 2), dtype=np.float16) if return_scale_bias else None
 
     mx = _resolve_use_metal(use_metal)
-    if mx is not None and n_vecs >= 256:
+    if mx is not None and n_vecs >= _metal_min_rows:
         cent_mx = mx.array(cb, dtype=mx.float32)  # guard: allow-fp32
         c_n2_mx = mx.sum(cent_mx * cent_mx, axis=-1)[None, :]
         cent_t_mx = cent_mx.T
@@ -194,6 +195,62 @@ def encode_pq4d_c16_with_codebook(
     return packed_out
 
 
+def _train_pq4d_centroids(samp_np, rng, iters, mx):
+    """Train exactly 16 shared centroids on a seeded sample of four-coordinate blocks."""
+    n_samp, n_centroids = len(samp_np), 16
+    # K-means++ seeded initialization on CPU sample
+    cent = np.zeros((n_centroids, 4), dtype=np.float32)
+    cent[0] = samp_np[int(rng.integers(0, n_samp))]
+    min_d2 = np.sum((samp_np - cent[0]) ** 2, axis=-1)
+    for ci in range(1, n_centroids):
+        tot = float(np.sum(min_d2))
+        if tot > 1e-12:
+            probs = min_d2 / tot
+            pick = int(rng.choice(n_samp, p=probs))
+        else:
+            pick = int(rng.integers(0, n_samp))
+        cent[ci] = samp_np[pick]
+        d2_new = np.sum((samp_np - cent[ci]) ** 2, axis=-1)
+        min_d2 = np.minimum(min_d2, d2_new)
+
+    if mx is not None:
+        samp_mx = mx.array(samp_np, dtype=mx.float32)  # guard: allow-fp32
+        cent_mx = mx.array(cent, dtype=mx.float32)  # guard: allow-fp32
+        for _ in range(int(iters)):
+            c_n2 = mx.sum(cent_mx * cent_mx, axis=-1)[None, :]
+            cid = mx.argmin(c_n2 - 2.0 * mx.matmul(samp_mx, cent_mx.T), axis=-1)
+            mx.eval(cid)  # guard: allow-eval
+            cid_np = np.array(cid, dtype=np.int32)
+            counts = np.bincount(cid_np, minlength=n_centroids).astype(np.float32)
+            new_cent = np.array(cent_mx, dtype=np.float32)
+            for col in range(4):
+                sums = np.bincount(cid_np, weights=samp_np[:, col], minlength=n_centroids).astype(
+                    np.float32
+                )
+                non_empty = counts > 0
+                new_cent[non_empty, col] = sums[non_empty] / counts[non_empty]
+            cent_mx = mx.array(new_cent, dtype=mx.float32)  # guard: allow-fp32
+
+        cent_np = np.ascontiguousarray(np.array(cent_mx, dtype=np.float32), dtype=np.float32)
+    else:
+        # Pure-NumPy Lloyd iterations
+        for _ in range(int(iters)):
+            c_n2 = np.sum(cent * cent, axis=-1)[None, :]
+            cid_np = np.argmin(c_n2 - np.float32(2.0) * (samp_np @ cent.T), axis=-1).astype(np.int32)
+            counts = np.bincount(cid_np, minlength=n_centroids).astype(np.float32)
+            new_cent = cent.copy()
+            for col in range(4):
+                sums = np.bincount(cid_np, weights=samp_np[:, col], minlength=n_centroids).astype(
+                    np.float32
+                )
+                non_empty = counts > 0
+                new_cent[non_empty, col] = sums[non_empty] / counts[non_empty]
+            cent = new_cent
+        cent_np = np.ascontiguousarray(cent, dtype=np.float32)
+
+    return cent_np
+
+
 def fit_and_encode_pq4d_c16(
     d_centered_rot: np.ndarray,
     *,
@@ -235,57 +292,8 @@ def fit_and_encode_pq4d_c16(
         n_samp = total_blocks
         samp_np = np.ascontiguousarray(blocks_all, dtype=np.float32)
 
-    # K-means++ seeded initialization on CPU sample
-    cent = np.zeros((n_centroids, 4), dtype=np.float32)
-    cent[0] = samp_np[int(rng.integers(0, n_samp))]
-    min_d2 = np.sum((samp_np - cent[0]) ** 2, axis=-1)
-    for ci in range(1, n_centroids):
-        tot = float(np.sum(min_d2))
-        if tot > 1e-12:
-            probs = min_d2 / tot
-            pick = int(rng.choice(n_samp, p=probs))
-        else:
-            pick = int(rng.integers(0, n_samp))
-        cent[ci] = samp_np[pick]
-        d2_new = np.sum((samp_np - cent[ci]) ** 2, axis=-1)
-        min_d2 = np.minimum(min_d2, d2_new)
-
     mx = _resolve_use_metal(use_metal)
-    if mx is not None and n_vecs >= 256:
-        samp_mx = mx.array(samp_np, dtype=mx.float32)  # guard: allow-fp32
-        cent_mx = mx.array(cent, dtype=mx.float32)  # guard: allow-fp32
-        for _ in range(int(iters)):
-            c_n2 = mx.sum(cent_mx * cent_mx, axis=-1)[None, :]
-            cid = mx.argmin(c_n2 - 2.0 * mx.matmul(samp_mx, cent_mx.T), axis=-1)
-            mx.eval(cid)  # guard: allow-eval
-            cid_np = np.array(cid, dtype=np.int32)
-            counts = np.bincount(cid_np, minlength=n_centroids).astype(np.float32)
-            new_cent = np.array(cent_mx, dtype=np.float32)
-            for col in range(4):
-                sums = np.bincount(cid_np, weights=samp_np[:, col], minlength=n_centroids).astype(
-                    np.float32
-                )
-                non_empty = counts > 0
-                new_cent[non_empty, col] = sums[non_empty] / counts[non_empty]
-            cent_mx = mx.array(new_cent, dtype=mx.float32)  # guard: allow-fp32
-
-        cent_np = np.ascontiguousarray(np.array(cent_mx, dtype=np.float32), dtype=np.float32)
-    else:
-        # Pure-NumPy Lloyd iterations
-        for _ in range(int(iters)):
-            c_n2 = np.sum(cent * cent, axis=-1)[None, :]
-            cid_np = np.argmin(c_n2 - np.float32(2.0) * (samp_np @ cent.T), axis=-1).astype(np.int32)
-            counts = np.bincount(cid_np, minlength=n_centroids).astype(np.float32)
-            new_cent = cent.copy()
-            for col in range(4):
-                sums = np.bincount(cid_np, weights=samp_np[:, col], minlength=n_centroids).astype(
-                    np.float32
-                )
-                non_empty = counts > 0
-                new_cent[non_empty, col] = sums[non_empty] / counts[non_empty]
-            cent = new_cent
-        cent_np = np.ascontiguousarray(cent, dtype=np.float32)
-
+    cent_np = _train_pq4d_centroids(samp_np, rng, iters, mx if n_vecs >= 256 else None)
     enc = encode_pq4d_c16_with_codebook(
         arr,
         cent_np,
