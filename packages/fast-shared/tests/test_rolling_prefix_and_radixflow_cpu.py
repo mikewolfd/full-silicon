@@ -881,6 +881,46 @@ class _MockGptOssEngine:
         self.tokenizer = _MockSimpleTokenizer()
 
 
+@pytest.mark.parametrize("factory", [_MockGptOssEngine, _PureNumpyGemma4Engine])
+@pytest.mark.parametrize("choices,limit", [
+    (["ok", "blue"], 11), (["ok", "blue"], 10), (["ok", "blue"], 15),
+    (["blue"], 0), (["blue"], 11), (["blue"], 15), (["blue"], 20),
+])
+def test_rolling_grammar_only_consumes_emitted_tokens(factory, choices, limit):
+    from fast_shared.grammar import GrammarHelper
+    from test_grammar_deepcopy_cpu import _ByteLevelTokenizerWrapper
+
+    tok = _ByteLevelTokenizerWrapper()
+    tok.decode = tok._raw.decode
+    schema = {"type": "object", "properties": {"code": {"enum": choices}},
+              "required": ["code"], "additionalProperties": False}
+    grammar = GrammarHelper(tok, schema, whitespace_flexible=False)
+    engine = factory()
+    engine.tokenizer = tok
+    engine.get_grammar = lambda *args, **kwargs: grammar
+    # Force the single choice "b" when the upfront prefix stops at {"code":".
+    b = tok.encode("b")[0]
+    if isinstance(engine, _PureNumpyGemma4Engine):
+        engine.model.new_to_old[:] = b
+    else:
+        logits = np.zeros((1, tok._raw.get_vocab_size()), dtype=np.float32)
+        logits[0, b] = 10
+        engine.model.forward_b1 = lambda *args, **kwargs: logits
+    backend = build_rolling_slot_backend(engine, max_slots=1)
+    req = backend.prepare_request("BANANA", max_tokens=limit, temperature=0, top_p=1, seed=1,
+                                  kwargs={"json_schema": schema, "whitespace_flexible": False})
+    out = backend.prefill_slots([(0, req)])[0]
+    full = '{"code":"blue"}'
+    expected = full[:limit]
+    assert out.done and out.finish_reason == ("stop" if expected == full else "length")
+    assert out.delta_text == expected and out.completion_tokens == len(tok.encode(expected))
+    assert out.token_ids == tuple(tok.encode(expected))
+    assert req.matcher.is_stopped() == (expected == full)
+    assert req.matcher.is_accepting() == (expected == full)
+    if expected != full:
+        assert req.matcher.compute_ff_tokens() == tok.encode(full[limit:])
+
+
 def test_harmony_stream_keeps_analysis_separate_and_uses_native_reserve():
     from fast_gpt_oss.engine import FastGptOssEngine
     from types import SimpleNamespace

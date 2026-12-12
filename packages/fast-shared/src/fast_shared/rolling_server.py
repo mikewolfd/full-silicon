@@ -488,6 +488,42 @@ class RollingSlotBackend(Protocol):
         ...
 
 
+def _rolling_matcher(grammar: Any, limit: int) -> tuple[Any, list[int]]:
+    upfront = [int(t) for t in (getattr(grammar, "upfront_ff", ()) or ())]
+    if len(upfront) <= limit:
+        return grammar.new_matcher(), upfront
+    # The default matcher has already consumed the entire forced prefix.
+    matcher = grammar.new_matcher(consume_upfront=False)
+    if limit > 0:
+        matcher.consume_tokens(upfront[:limit])
+    return matcher, upfront
+
+
+def _upfront_finish(req: PreparedStreamRequest) -> str | None:
+    if req.max_tokens <= 0 or len(req.upfront_tokens) > req.max_tokens:
+        return "length"
+    if req.matcher is not None and req.matcher.is_stopped():
+        return "stop" if getattr(req.matcher, "is_accepting", lambda: True)() else "length"
+    return "length" if len(req.upfront_tokens) == req.max_tokens else None
+
+
+def _consume_forced(matcher: Any, remaining: int, stops: frozenset[int] = frozenset()) -> tuple[list[int], str | None]:
+    """Advance the grammar only over the suffix that can actually be returned."""
+    forced = (matcher.compute_ff_tokens() or ()) if remaining > 0 else ()
+    taken: list[int] = []
+    for token in forced[:remaining]:
+        if token in stops:
+            break
+        taken.append(int(token))
+    if taken:
+        matcher.consume_tokens(taken)
+    if len(taken) < len(forced):
+        return taken, "stop" if forced[len(taken)] in stops else "length"
+    if matcher.is_stopped() and getattr(matcher, "is_accepting", lambda: True)():
+        return taken, "stop"
+    return taken, "length" if len(taken) == remaining else None
+
+
 @dataclass
 class _Gemma4SlotState:
     req: PreparedStreamRequest
@@ -684,8 +720,7 @@ class Gemma4RollingSlotBackend:
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                 )
-                matcher = grammar.new_matcher()
-                upfront = list(getattr(grammar, "upfront_ff", ()))
+                matcher, upfront = _rolling_matcher(grammar, max_tokens)
 
         raw_prompt = [int(t) for t in encoded]
         if not raw_prompt and not upfront:
@@ -746,20 +781,12 @@ class Gemma4RollingSlotBackend:
                 st.done = True
                 st.finish_reason = "stop"
             else:
-                st.pending_input.append(orig_id)
-                ff = m.compute_ff_tokens()
-                if ff:
-                    m.consume_tokens(ff)
-                    st.gen_toks.extend(ff)
-                    emitted_ids.extend(int(t) for t in ff)
-                    if m.is_stopped() and m.is_accepting():
-                        st.done = True
-                        st.finish_reason = "stop"
-                    else:
-                        st.pending_input.extend(int(t) for t in ff)
-                if not st.done and len(st.gen_toks) >= st.req.max_tokens:
-                    st.done = True
-                    st.finish_reason = "stop" if (m.is_stopped() and m.is_accepting()) else "length"
+                ff, st.finish_reason = _consume_forced(m, st.req.max_tokens - len(st.gen_toks))
+                st.gen_toks.extend(ff)
+                emitted_ids.extend(ff)
+                st.done = st.finish_reason is not None
+                if not st.done:
+                    st.pending_input.extend(emitted_ids)
 
         delta_txt, st.emitted_chars = flush_utf8_delta(
             self._decode_ids,
@@ -1209,11 +1236,9 @@ class Gemma4RollingSlotBackend:
                 rng=np.random.default_rng(req.seed),
             )
             self._slots[sid] = st
-            if req.max_tokens <= 0 or len(st.gen_toks) >= req.max_tokens:
+            if reason := _upfront_finish(req):
                 st.done = True
-                st.finish_reason = "length" if req.max_tokens <= 0 else (
-                    "stop" if (req.matcher is not None and req.matcher.is_stopped() and req.matcher.is_accepting()) else "length"
-                )
+                st.finish_reason = reason
                 delta_txt, st.emitted_chars = flush_utf8_delta(
                     self._decode_ids, st.gen_toks, st.emitted_chars, final=True
                 )
@@ -1295,6 +1320,8 @@ class Gemma4RollingSlotBackend:
 
         step_out = self._sample_outputs(target_slots, x_in, am_mx)
         for sid, s_out in step_out.items():
+            if self._slots[sid].req.upfront_tokens:
+                s_out.token_ids = tuple(self._slots[sid].req.upfront_tokens) + s_out.token_ids
             s_out.reused_tokens = int(reused_by_slot.get(sid, 0))
         out.update(step_out)
         return out
@@ -2738,27 +2765,16 @@ class GptOssRollingSlotBackend:
                         st.done = True
                         st.finish_reason = "length"
                     else:
-                        st.pending_input.append(int(orig_id))
-                        ff = list(m.compute_ff_tokens() or ())
-                        if ff:
-                            m.consume_tokens(ff)
-                            rem = max(0, st.req.max_tokens - len(st.gen_toks))
-                            ff_take = [int(t) for t in ff[:rem]]
-                            for t_ff in ff_take:
-                                if t_ff in self._final_stop_token_ids:
-                                    st.done = True
-                                    st.finish_reason = "stop"
-                                    break
-                                st.gen_toks.append(t_ff)
-                                st.last_tok = t_ff
-                                emitted.append(t_ff)
-                                st.pending_input.append(t_ff)
-                            if not st.done and m.is_stopped():
-                                st.done = True
-                                st.finish_reason = "stop"
-                            elif not st.done and len(st.gen_toks) >= st.req.max_tokens:
-                                st.done = True
-                                st.finish_reason = "length"
+                        ff, st.finish_reason = _consume_forced(
+                            m, st.req.max_tokens - len(st.gen_toks), self._final_stop_token_ids
+                        )
+                        st.gen_toks.extend(ff)
+                        emitted.extend(ff)
+                        st.last_tok = st.gen_toks[-1]
+                        st.done = st.finish_reason is not None
+                        if not st.done:
+                            st.pending_input.append(int(orig_id))
+                            st.pending_input.extend(ff)
 
         # Harmony starts inside analysis. Hide the transition tokens and
         # restart UTF-8 delta tracking when the final answer actually begins.
@@ -2865,8 +2881,7 @@ class GptOssRollingSlotBackend:
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                 )
-                matcher = grammar.new_matcher()
-                upfront = [int(t) for t in (getattr(grammar, "upfront_ff", ()) or ())]
+                matcher, upfront = _rolling_matcher(grammar, max_tokens)
 
         raw_prompt_len = len(prompt_ids)
         full_prompt = prompt_ids + upfront
@@ -2922,13 +2937,9 @@ class GptOssRollingSlotBackend:
                 prompt_ids_full=list(req.prompt_ids),
             )
             self._slots[sid_i] = st
-            if req.max_tokens <= 0 or len(st.gen_toks) >= req.max_tokens or (
-                req.matcher is not None and req.matcher.is_stopped()
-            ):
+            if reason := _upfront_finish(req):
                 st.done = True
-                st.finish_reason = (
-                    "stop" if (req.matcher is not None and req.matcher.is_stopped()) else "length"
-                )
+                st.finish_reason = reason
                 delta_txt, st.emitted_chars = flush_utf8_delta(
                     self._decode_ids, st.gen_toks, st.emitted_chars, final=True
                 )
