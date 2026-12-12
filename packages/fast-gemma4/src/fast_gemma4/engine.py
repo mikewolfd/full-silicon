@@ -26,6 +26,7 @@ from fast_shared.prefix_tree import (
     recommended_prefix_budget_bytes,
 )
 from fast_shared.runtime_lessons import EngineMemoryLifecycle, WaveMemoryReclaimer
+from fast_shared.serving_options import UnsupportedGenerationOption
 from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .ane_pipeline import (
@@ -1032,7 +1033,7 @@ class FastGemma4Engine:
 
     def _ensure_ane_ready(self) -> tuple[AnePrefixRunner, np.ndarray, np.ndarray]:
         if not self.ane_available or self._ane_bundle is None:
-            raise RuntimeError("ANE Early14 bundle or libgemma4_ane_prefix.dylib is unavailable.")
+            raise UnsupportedGenerationOption("ANE Early14 bundle or libgemma4_ane_prefix.dylib is unavailable.")
         if self._ane_runner is None:
             self._ane_runner = AnePrefixRunner(self.paths.lib_ane_prefix, self._ane_bundle)
         if self._w_emb is None or self._w_pli14 is None:
@@ -1673,7 +1674,7 @@ class FastGemma4Engine:
             self._ane_ring_checked = True
         if self._ane_ring_bundle is None:
             if require:
-                raise RuntimeError(
+                raise UnsupportedGenerationOption(
                     f"No valid {variant} ANE ring bundle (`0` CPU runtime ops) available for {self.model.model_dir}."
                 )
             return None

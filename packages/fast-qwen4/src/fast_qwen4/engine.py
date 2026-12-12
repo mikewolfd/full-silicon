@@ -38,6 +38,7 @@ from fast_shared.runtime_lessons import (
     WaveMemoryReclaimer,
     resolve_safe_wired_limit_bytes,
 )
+from fast_shared.serving_options import UnsupportedGenerationOption
 from fast_shared.suffix_drafter import MOE_SUFFIX_MIN_MATCH_LEN, SessionSuffixTree
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
@@ -1025,7 +1026,7 @@ class FastQwen4Engine:
                 raise RuntimeError("Qwen4 engine is closed")
             if self._load_mtp_policy is False:
                 if required:
-                    raise RuntimeError("MTP loading is prohibited (load_mtp=False)")
+                    raise UnsupportedGenerationOption("MTP loading is prohibited (load_mtp=False)")
                 return False
             if self.model.mtp is not None:
                 return True
@@ -1648,7 +1649,7 @@ class FastQwen4Engine:
             return 0
         if self._load_mtp_policy is False:
             if speculative is True:
-                raise RuntimeError("speculative=True conflicts with load_mtp=False")
+                raise UnsupportedGenerationOption("speculative=True conflicts with load_mtp=False")
             return 0
         from .mtp import recommended_mtp_draft_k
 

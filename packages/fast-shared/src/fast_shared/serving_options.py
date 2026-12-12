@@ -16,6 +16,10 @@ import time
 from typing import Any
 
 
+class UnsupportedGenerationOption(RuntimeError):
+    """A request conflicts with the loaded engine. Its device state is still usable."""
+
+
 def apply_stop_sequences(text: str, stop_sequences: Sequence[str]) -> tuple[str, str | None]:
     """Truncate `text` at the earliest matched stop sequence, returning `(trimmed, matched)`."""
     if not text or not stop_sequences:

@@ -590,6 +590,7 @@ class SubprocessIdleEngineManager:
         self._cv = threading.Condition(self._lock)
         self._state: LifecycleState = "UNLOADED"
         self._worker: _WorkerHandle | None = None
+        self._reaping_pid: int | None = None
         self._generation: int = 0
         self._active_requests: int = 0
         self._req_seq: int = 0
@@ -734,6 +735,7 @@ class SubprocessIdleEngineManager:
                 "loaded": loaded,
                 "model_name": self.model_name,
                 "worker_pid": live_pid,
+                "reaping_pid": self._reaping_pid,
                 "generation": self._generation,
                 "active_requests": self._active_requests,
                 "idle_unload_sec": self._idle_unload_sec,
@@ -996,15 +998,14 @@ class SubprocessIdleEngineManager:
         """Wake all in-flight waiters with ``WorkerCrashError``, reap PID, and reset to ``UNLOADED``."""
         try:
             handle.proc.wait(timeout=1.0)
-        except Exception:
-            self._hard_reap_proc(handle.proc)
+        except subprocess.TimeoutExpired:
+            pass
+        self._hard_reap_proc(handle.proc)
         rc = handle.proc.returncode
         tail_txt = "\n".join(list(handle.stderr_tail)[-10:])
         crash_msg = f"Worker subprocess pid={handle.pid} exited unexpectedly (rc={rc})"
         if tail_txt:
             crash_msg += f"; stderr tail:\n{tail_txt}"
-
-        self._hard_reap_proc(handle.proc)
 
         with self._cv:
             if self._worker is handle:
@@ -1045,7 +1046,24 @@ class SubprocessIdleEngineManager:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.wait(timeout=5.0)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            # A late exit must neither strand EVICTING waiters nor let a
+            # second model allocate memory while the old process still owns it.
+            with self._cv:
+                self._reaping_pid = proc.pid
+                self._cv.notify_all()
+
+            def finish_reap() -> None:
+                proc.wait()
+                self._close_pipes_safe(proc)
+                with self._cv:
+                    self._reaping_pid = None
+                    self._cv.notify_all()
+
+            threading.Thread(target=finish_reap, name="idle-evict-reap", daemon=True).start()
+            return
         self._close_pipes_safe(proc)
 
     def _terminate_worker(self, handle: _WorkerHandle, *, graceful: bool = True) -> None:
@@ -1096,6 +1114,8 @@ class SubprocessIdleEngineManager:
             with self._cv:
                 if self._closed:
                     raise RuntimeError("SubprocessIdleEngineManager is closed")
+                if self._reaping_pid is not None:
+                    raise WorkerCrashError(f"Waiting to reap previous worker pid={self._reaping_pid}")
 
                 if self._state == "READY" and self._worker is not None:
                     if self._worker.unavailable:
@@ -1257,11 +1277,13 @@ class SubprocessIdleEngineManager:
             self._cv.notify_all()
 
         if evict_after_close is not None:
-            self._terminate_worker(evict_after_close, graceful=True)
-            with self._cv:
-                self._evict_count += 1
-                self._state = "CLOSED" if self._closed else "UNLOADED"
-                self._cv.notify_all()
+            try:
+                self._terminate_worker(evict_after_close, graceful=True)
+            finally:
+                with self._cv:
+                    self._evict_count += 1
+                    self._state = "CLOSED" if self._closed else "UNLOADED"
+                    self._cv.notify_all()
 
     def _register_request(self, handle: _WorkerHandle) -> tuple[int, queue.SimpleQueue[dict[str, Any]]]:
         with self._lock:
@@ -1643,8 +1665,10 @@ class SubprocessIdleEngineManager:
         req_id: int | None = None
         from fast_shared.serving_options import receive_chunk
 
-        finished_normally = False
+        awaiting_terminal = False
         stats = kwargs.pop("_serving_stats", None)
+        route = None
+        started = time.monotonic()
         try:
             eff_kwargs = dict(kwargs)
             if session_id is not None:
@@ -1659,6 +1683,7 @@ class SubprocessIdleEngineManager:
                     "kwargs": _json_safe(eff_kwargs),
                 },
             )
+            awaiting_terminal = True
             while True:
                 try:
                     ev = receive_chunk(q, self._request_timeout_sec)
@@ -1669,6 +1694,7 @@ class SubprocessIdleEngineManager:
 
                 ev_type = ev.get("event")
                 if ev_type == "route":
+                    route = ev["serving"]["route"]
                     if stats is not None:
                         stats.update(ev["serving"])
                 elif ev_type == "chunk":
@@ -1680,23 +1706,33 @@ class SubprocessIdleEngineManager:
                 elif ev_type == "stream_end":
                     if stats is not None:
                         stats.update(ev.get("serving") or {})
-                    finished_normally = True
+                    awaiting_terminal = False
                     break
                 elif ev_type == "error":
-                    finished_normally = True
+                    awaiting_terminal = False
                     raise _reconstruct_worker_error(ev)
                 else:
                     raise RuntimeError(f"Unexpected IPC stream event {ev_type!r}")
         finally:
             if req_id is not None:
-                if not finished_normally:
+                if awaiting_terminal:
                     self._send_cancel_best_effort(handle, req_id)
                     # Wait for generator cleanup (or a racing normal finish)
                     # before advertising this worker as idle and evictable.
-                    deadline = time.monotonic() + self._shutdown_timeout_sec
+                    cancel_deadline = time.monotonic() + self._shutdown_timeout_sec
+                    request_deadline = None if self._request_timeout_sec is None else started + self._request_timeout_sec
                     try:
-                        while q.get(timeout=max(0.0, deadline - time.monotonic())).get("event") in ("route", "chunk"):
-                            pass
+                        while True:
+                            # The owner thread cannot interrupt a queued or
+                            # buffered batch. Let it drain under its normal
+                            # request limit, even if the route frame raced us.
+                            deadline = request_deadline if route in (None, "generate_batch") else cancel_deadline
+                            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                            event = q.get(timeout=remaining)
+                            if event["event"] == "route":
+                                route = event["serving"]["route"]
+                            elif event["event"] != "chunk":
+                                break
                     except queue.Empty:
                         handle.unavailable = True
                 self._unregister_request(handle, req_id)
@@ -1877,10 +1913,9 @@ class SubprocessIdleEngineManager:
             self._evict_count += 1
             self._last_evict_sec = evict_sec
             self._last_evict_parent_mem = parent_mem
-            if not self._closed:
-                self._state = "UNLOADED"
+            self._state = "CLOSED" if self._closed else "UNLOADED"
             self._cv.notify_all()
-        return True
+            return self._reaping_pid is None
 
     def _watchdog_loop(self) -> None:
         while True:
@@ -1912,8 +1947,7 @@ class SubprocessIdleEngineManager:
                     self._evict_count += 1
                     self._last_evict_sec = evict_sec
                     self._last_evict_parent_mem = parent_mem
-                    if not self._closed:
-                        self._state = "UNLOADED"
+                    self._state = "CLOSED" if self._closed else "UNLOADED"
                     self._cv.notify_all()
 
     def close(self, *, timeout: float = 5.0) -> None:
@@ -2121,7 +2155,7 @@ def _run_worker_main(
             _dispatch_multimodal_engine_batch, _inject_openai_tools_into_messages, _multimodal_target,
             _prepare_generation_batch,
         )
-        from fast_shared.serving_options import buffered_chunk, check_requirements, settings
+        from fast_shared.serving_options import UnsupportedGenerationOption, buffered_chunk, check_requirements, settings
 
         req_id = req["id"]
         stream = req["cmd"] == "stream"
@@ -2225,7 +2259,9 @@ def _run_worker_main(
         except BaseException as exc:
             if not cancel.is_set():
                 kind = type(exc).__name__
-                if isinstance(exc, RuntimeError) and getattr(exc, "status_code", None) != 429:
+                if isinstance(exc, UnsupportedGenerationOption):
+                    kind = "ValueError"
+                elif isinstance(exc, RuntimeError) and getattr(exc, "status_code", None) != 429:
                     # A failed device stream can poison subsequent calls. Never
                     # replay the failed request or run more work on this engine.
                     unavailable.set()

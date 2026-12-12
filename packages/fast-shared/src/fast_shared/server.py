@@ -1508,9 +1508,14 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
                     "answer_max_tokens", "tool_choice", "stop", "temperature", "top_p", "top_k"):
             if req.get(key) is not None and extra.get(key) is not None and req[key] != extra[key]:
                 raise ValueError(f"Conflicting {key} and extra_body.{key}")
-    for key in ("presence_penalty", "frequency_penalty", "logit_bias", "min_p", "typical_p", "scenario"):
-        if extract_request_param(req, key) is not None:
-            raise ValueError(f"Unsupported generation option: {key}")
+    # Some clients always send neutral sampling options. Check both locations
+    # so a top-level default cannot hide a non-neutral extra_body value.
+    for options in (req, extra) if isinstance(extra, Mapping) else (req,):
+        for key, neutral in (("presence_penalty", 0), ("frequency_penalty", 0), ("logit_bias", {}),
+                             ("min_p", 0), ("typical_p", 1), ("scenario", None)):
+            value = options.get(key)
+            if value is not None and (isinstance(value, bool) or value != neutral):
+                raise ValueError(f"Unsupported generation option: {key}")
     for key in ("enable_thinking", "use_chat_template", "compact", "preserve_thinking", "whitespace_flexible"):
         val = extract_request_param(req, key)
         if val is not None and not isinstance(val, bool):

@@ -12,6 +12,19 @@ from fast_gemma4 import cli as gemma
 from fast_ocr import cli as ocr
 
 
+def test_generation_conflicts_are_distinct_from_failed_inference():
+    from fast_gemma4.engine import FastGemma4Engine
+    from fast_qwen4.engine import FastQwen4Engine
+    from fast_shared.serving_options import UnsupportedGenerationOption
+
+    with pytest.raises(UnsupportedGenerationOption, match="load_mtp=False"):
+        FastQwen4Engine._resolve_mtp_draft_k(
+            SimpleNamespace(_load_mtp_policy=False), has_grammar=False, speculative=True
+        )
+    with pytest.raises(UnsupportedGenerationOption, match="bundle"):
+        FastGemma4Engine._ensure_ane_ready(SimpleNamespace(ane_available=False))
+
+
 def test_inventory_names_and_inherited_defaults():
     catalog = json.loads(
         files("fast_shared").joinpath("workload_scenarios.json").read_text()

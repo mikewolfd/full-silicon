@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -160,6 +161,12 @@ class OwnerEngine(TinySubprocMockEngine):
             raise RuntimeError("injected device failure")
         if prompts == ["unavailable"]:
             raise ValueError("unsupported request")
+        if prompts == ["configuration"]:
+            from fast_shared.serving_options import UnsupportedGenerationOption
+            raise UnsupportedGenerationOption("incompatible model configuration")
+        if prompts == ["slow"]:
+            self._touch("batch_started")
+            time.sleep(self.batch_delay_sec)
         code = json_schema["properties"]["code"]["enum"][0] if json_schema is not None else None
         text = json.dumps({"code": code}) if code else "BANANA"
         items = [SimpleNamespace(text=text[:max_tokens], prompt_tokens=1, completion_tokens=min(max_tokens, len(text)),
@@ -1193,6 +1200,9 @@ def test_worker_cold_options_eviction_and_recovery(mock_factory_env, engine):
             worker_pid = mgr.worker_pid
             with pytest.raises(ValueError):
                 mgr.generate_batch(["unavailable"])
+            with pytest.raises(ValueError, match="incompatible model configuration"):
+                mgr.generate_batch(["configuration"])
+            assert mgr.generate_batch(["healthy"]).items[0].text == "BANANA"
             assert mgr.worker_pid == worker_pid
             with pytest.raises(WorkerCrashError, match="injected device failure"):
                 mgr.generate_batch(["poison"])
@@ -1201,6 +1211,72 @@ def test_worker_cold_options_eviction_and_recovery(mock_factory_env, engine):
             assert mgr.worker_pid != worker_pid
         finally:
             adapter.close()
+
+
+def test_buffered_disconnect_allows_queued_work_on_same_worker(mock_factory_env):
+    from fast_shared.serving_options import client
+
+    _, env, markers = mock_factory_env
+    with SubprocessIdleEngineManager(
+        "_mock_subproc_engine:OwnerEngine", env=env, idle_unload_sec=None,
+        shutdown_timeout_sec=0.04, request_timeout_sec=5,
+        factory_kwargs={"batch_delay_sec": 0.5, "marker_dir": str(markers)},
+    ) as mgr:
+        mgr.ensure_loaded()
+        pid = mgr.worker_pid
+        reader, writer = socket.socketpair()
+
+        def stream():
+            client.connection = reader
+            try:
+                with pytest.raises(ConnectionAbortedError):
+                    list(mgr.iter_generate_stream("slow"))
+            finally:
+                del client.connection
+
+        with reader, writer, ThreadPoolExecutor(2) as pool:
+            dropped = pool.submit(stream)
+            deadline = time.monotonic() + 3
+            while not (markers / "batch_started").exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert (markers / "batch_started").exists()
+            writer.shutdown(socket.SHUT_WR)
+            queued = pool.submit(mgr.generate_batch, ["queued"])
+            dropped.result(timeout=4)
+            assert queued.result(timeout=4).items[0].text == "BANANA"
+        assert mgr.active_requests == 0 and mgr.worker_pid == pid
+        assert mgr.generate_batch(["next"]).items[0].text == "BANANA"
+        assert mgr.spawn_count == 1
+
+
+def test_delayed_reap_blocks_duplicate_load_then_recovers(mock_factory_env, monkeypatch):
+    factory, env, _ = mock_factory_env
+    with SubprocessIdleEngineManager(factory, env=env, idle_unload_sec=None) as mgr:
+        mgr.ensure_loaded()
+        proc = mgr._worker.proc
+        wait = proc.wait
+        release = threading.Event()
+
+        def delayed_wait(timeout=None):
+            if timeout == 5.0:
+                raise subprocess.TimeoutExpired("mock", timeout)
+            if timeout is None:
+                release.wait(5)
+            return wait(timeout=timeout)
+
+        monkeypatch.setattr(proc, "wait", delayed_wait)
+        try:
+            assert not mgr.evict_now()
+            assert mgr.state == "UNLOADED"
+            with pytest.raises(WorkerCrashError, match="reap"):
+                mgr.ensure_loaded()
+            assert mgr.spawn_count == 1
+        finally:
+            release.set()
+        with mgr._cv:
+            assert mgr._cv.wait_for(lambda: mgr._reaping_pid is None, timeout=2)
+        assert mgr.generate_batch(["after"]).items[0].text == "ECHO:after"
+        assert mgr.worker_pid != proc.pid
 
 
 def test_disconnect_before_first_output_cancels_and_releases_slot(mock_factory_env):
@@ -1250,8 +1326,14 @@ def test_gateway_preflight_refuses_before_headers_and_preserves_native_tools(moc
                 def post(path, **req):
                     return _http_post_json(server.host, server.port, path, {"model": "q", **req})
 
+                neutral = dict(presence_penalty=0, frequency_penalty=0.0, logit_bias={}, min_p=0, typical_p=1.0)
                 for stream in (False, True):
+                    for extra in (neutral, {"extra_body": neutral}):
+                        status, _, body = post("/v1/chat/completions", messages=messages, stream=stream, **extra)
+                        assert status == 200, body
                     for key, value in (("top_k", 3), ("repetition_penalty", 1.2),
+                                       ("presence_penalty", 0.1), ("frequency_penalty", False), ("min_p", 0.2),
+                                       ("logit_bias", {"9": 2}), ("typical_p", 0.8), ("scenario", "code"),
                                        ("tool_choice", "required"), ("reasoning_effort", "high")):
                         status, headers, body = post("/v1/chat/completions", messages=messages, stream=stream,
                                                      tools=tools, **{key: value})
