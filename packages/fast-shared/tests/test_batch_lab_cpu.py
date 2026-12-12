@@ -2,8 +2,10 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -116,6 +118,7 @@ def test_current_store_allows_changing_a_queued_batch_pin(update, relax):
 
 @pytest.mark.parametrize("drift", [
     None, "instance", "unknown", "auth", "offline", "health_redirect", "nodes_redirect", "closed", "url",
+    "auth_instance", "changed_peer", "public_file",
 ])
 @pytest.mark.parametrize("synthetic", [False, True])
 def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic, tmp_path):
@@ -149,7 +152,7 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
                 if drift == "health_redirect":
                     status = 302
             elif self.path == "/v1/health":
-                data = dict(authenticated=True, instance_id="owner")
+                data = dict(authenticated=True, pid=os.getpid(), instance_id="other" if drift == "auth_instance" else "owner")
             elif self.path == "/v1/bundles":
                 data = dict(bundle_id=digest)
             elif self.path == "/v1/nodes":
@@ -167,7 +170,7 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
             self.send_response(status)
             if status in (302, 307):
                 self.send_header("Location", url + "/redirected")
-            if drift == "closed":
+            if drift in ("closed", "changed_peer"):
                 self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -176,12 +179,19 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         port = server.server_port
         url = f"http://127.0.0.1:{port}"
-        info = dict(port=port, instance_id="owner", node_id="private-node", token_path="private-token",
+        info = dict(port=port, pid=os.getpid(), instance_id="owner", node_id="private-node", token_path="private-token",
                     url=url + "/unexpected" if drift == "url" else url)
         monkeypatch.setenv("FAST_WORKER_URL", "https://scheduler.invalid")
         monkeypatch.setenv("http_proxy", url)
         monkeypatch.setenv("no_proxy", "")
-        monkeypatch.setattr("fast_worker.client.read_daemon_info", lambda _: info)
+        state = tmp_path / "state"
+        state.mkdir(mode=0o700)
+        daemon = state / "daemon.json"
+        daemon.write_text(json.dumps(info))
+        daemon.chmod(0o644 if drift == "public_file" else 0o600)
+        monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(state))
+        monkeypatch.setattr(lab, "_owns_peer", lambda sock, pid:
+                            drift != "unknown" and not (drift == "changed_peer" and len(requests) > 1))
         load = Mock(return_value=("private-value", None))
         monkeypatch.setattr("fast_worker.client.load_token", load)
         monkeypatch.setattr(lab, "installed_runner", lambda: {"worker": "v", "schema": 2})
@@ -189,7 +199,7 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
         thread.start()
         try:
             if synthetic:
-                if drift:
+                if drift not in (None, "closed"):
                     with pytest.raises(RuntimeError):
                         lab.qualify(report_path, ["local", "remote"])
                     pair.assert_not_called()
@@ -197,13 +207,13 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
                     lab.qualify(report_path, ["local", "remote"])
                     assert pair.call_count == 2
                     assert json.loads(report_path.read_text())["status"] == "synthetic_pair_passed"
-            elif drift in (None, "unknown"):
+            elif drift in (None, "unknown", "closed"):
                 report = lab.plan()
                 assert report["status"] == "protected_placement_refused"
                 assert not report["durable_portable_qualified"]
                 assert "mutable_node_requirement" in report["reasons"]
                 assert "private-" not in json.dumps(report)
-                if drift:
+                if drift == "unknown":
                     assert not report["nodes"] and "coordinator_identity_unverified" in report["reasons"]
                 else:
                     assert report["nodes"][0]["local"] and report["nodes"][0]["online"]
@@ -213,17 +223,55 @@ def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic
         finally:
             server.shutdown()
             thread.join(timeout=1)
-        expected = [] if drift == "url" else [("/healthz", None)]
-        if drift in (None, "nodes_redirect", "auth", "offline"):
-            if synthetic:
-                expected.append(("/v1/health", "Bearer private-value"))
-            expected.append(("/v1/nodes", "Bearer private-value"))
-            if synthetic and not drift:
+        expected = [] if drift in ("url", "public_file") else [("/healthz", None)]
+        if drift in (None, "nodes_redirect", "auth", "offline", "closed", "auth_instance", "changed_peer"):
+            expected.append(("/v1/health", "Bearer private-value"))
+            if drift not in ("auth_instance", "changed_peer"):
+                expected.append(("/v1/nodes", "Bearer private-value"))
+            if synthetic and drift in (None, "closed"):
                 expected.append(("/v1/bundles", "Bearer private-value"))
         else:
             load.assert_not_called()
         assert requests == expected
-        assert len(ports) <= 1
+        if drift in ("closed", "changed_peer"):
+            assert len(ports) == len(requests)
+        else:
+            assert len(ports) <= 1
+
+
+@pytest.mark.parametrize("pid,ports,accepted", [
+    (42, "4321->127.0.0.1:1234", True),
+    (12, "4321->127.0.0.1:1234", False),
+    (42, "1234->127.0.0.1:4321", False),
+    (42, "4321->127.0.0.1:12345", False),
+])
+def test_peer_proof_matches_server_socket_and_pid(monkeypatch, pid, ports, accepted):
+    monkeypatch.setattr(lab.sys, "platform", "darwin")
+    sock = Mock()
+    sock.getpeername.return_value = ("127.0.0.1", 4321)
+    sock.getsockname.return_value = ("127.0.0.1", 1234)
+    output = Mock(return_value=f"p{pid}\nf1\nn127.0.0.1:{ports}\n")
+    monkeypatch.setattr(lab.subprocess, "check_output", output)
+    assert lab._owns_peer(sock, 42) is accepted
+    assert "-sTCP:ESTABLISHED" in output.call_args.args[0]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS lsof")
+def test_plan_with_isolated_coordinator(monkeypatch, tmp_path):
+    from fast_worker.coordinator import CoordinatorConfig, CoordinatorServer
+    from fast_worker.models import NodeCapabilities
+
+    state = tmp_path / "state"
+    monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(state))
+    monkeypatch.setattr(lab, "installed_runner", lambda: {})
+    with CoordinatorServer(CoordinatorConfig(state_dir=state, bind_host="127.0.0.1", port=0)) as server:
+        server.set_local_node_id("local")
+        with lab._local_client() as (client, info, health):
+            assert health["instance_id"] == info["instance_id"] == server.instance_id
+            client.register_node("local", NodeCapabilities(chip_family="test"))
+        report = lab.plan()
+        assert report["status"] == "protected_placement_refused"
+        assert report["nodes"][0]["local"] and report["nodes"][0]["online"]
 
 
 @pytest.mark.parametrize("change", ["node", "job_id", "runtime", "placement", "lease", "bool", "missing"])
