@@ -666,6 +666,9 @@ def test_abba_spec_parsing_and_fail_closed() -> None:
     _, p_m = vp._parse_local_vpack_spec("vpack:pq4d_c16:nofastscan:metal:R=0")
     assert p_m["codec"] == "pq4d_c16" and p_m["fastscan"] is False and p_m["use_metal"] is True and p_m["rerank_top_r"] == 0
 
+    _, p_c4 = vp._parse_local_vpack_spec("vpack:e8q_c4:metal:R=64")
+    assert p_c4["codec"] == "e8q_c4" and p_c4["use_metal"] and p_c4["rerank_top_r"] == 64
+
     for bad_local in (
         "vpack:gw1b_fwht:bogus_tok",
         "vpack:gw1b_fwht:q2:R=10",

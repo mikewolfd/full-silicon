@@ -4214,108 +4214,82 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = cand_sc[qi, order]
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
-        if self.codec in ("pq4d_c16", "l5_r4", "e8_2b", "gw1b_fwht"):
-            q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
-            stage1_k = eff_r if rr_store is not None else eff_k
-            if self.codec == "pq4d_c16":
-                assert self.codebook_f32 is not None
-                cand_ids_all, cand_sc_all = pq4d_c16_topk_dense_fastscan(
-                    q_rot,
-                    q_const,
-                    self.codebook_f32,
-                    self._get_pq4d_fastscan_blocks(),
-                    self.scale_bias_f16,
-                    num_vectors=n_vecs,
-                    k=stage1_k,
-                    cpu_backend=cpu_backend,
-                    max_threads=max_threads,
-                    raw_codes=self.codes_u32,
-                )
-            elif self.codec == "l5_r4":
-                assert self.scale_bias_f16 is not None
-                cand_ids_all, cand_sc_all = l5_r4_topk_dense_fastscan(
-                    q_rot,
-                    q_const,
-                    self.codes_u32,
-                    self.scale_bias_f16,
-                    k=stage1_k,
-                    cpu_backend=cpu_backend,
-                    max_threads=max_threads,
-                    compand_mode=self.l5_compand_mode,
-                )
-            elif self.codec == "e8_2b":
-                assert self.scale_bias_f16 is not None
-                cand_ids_all, cand_sc_all = e8_2b_topk_dense_fastscan(
-                    q_rot,
-                    q_const,
-                    self.codes_u32,
-                    self.scale_bias_f16,
-                    k=stage1_k,
-                    cpu_backend=cpu_backend,
-                    max_threads=max_threads,
-                )
-            elif query_bits == 4:
-                assert self.norms_f16 is not None
-                q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
-                cand_ids_all, cand_sc_all = gw1b_4bq_topk_dense_fast(
-                    q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim,
-                    k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
-                )
-            else:
-                assert self.norms_f16 is not None
-                cand_ids_all, cand_sc_all = gw1b_1bq_topk_dense(
-                    q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim,
-                    k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
-                )
-            if rr_store is None:
-                if eff_k == k:
-                    return (cand_ids_all[0], cand_sc_all[0]) if was_1d else (cand_ids_all, cand_sc_all)
-                out_idx = np.full((q_n, k), -1, dtype=np.int32)
-                out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
-                out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
-                out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
-                return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
-            q_f16_all = np.ascontiguousarray(q2.astype(np.float16).astype(np.float32), dtype=np.float32)
-            rr_i, rr_s = rerank_dense_fp16_candidates_fast(
-                q_f16_all,
-                rr_store,
-                cand_ids_all[:, :eff_r],
-                k=int(k),
+        q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
+        stage1_k = eff_r if rr_store is not None else eff_k
+        if self.codec == "pq4d_c16":
+            assert self.codebook_f32 is not None
+            cand_ids_all, cand_sc_all = pq4d_c16_topk_dense_fastscan(
+                q_rot,
+                q_const,
+                self.codebook_f32,
+                self._get_pq4d_fastscan_blocks(),
+                self.scale_bias_f16,
+                num_vectors=n_vecs,
+                k=stage1_k,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+                raw_codes=self.codes_u32,
+            )
+        elif self.codec == "l5_r4":
+            assert self.scale_bias_f16 is not None
+            cand_ids_all, cand_sc_all = l5_r4_topk_dense_fastscan(
+                q_rot,
+                q_const,
+                self.codes_u32,
+                self.scale_bias_f16,
+                k=stage1_k,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+                compand_mode=self.l5_compand_mode,
+            )
+        elif self.codec == "e8_2b":
+            assert self.scale_bias_f16 is not None
+            cand_ids_all, cand_sc_all = e8_2b_topk_dense_fastscan(
+                q_rot,
+                q_const,
+                self.codes_u32,
+                self.scale_bias_f16,
+                k=stage1_k,
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
             )
-            return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
-
-        stage1 = self.score_dense(
-            q2,
-            use_metal=use_metal,
-            query_bits=query_bits,
-            query_vector_space=query_vector_space,
+        elif self.codec == "e8q_c4":
+            assert self.scale_bias_f16 is not None
+            stage1 = e8q_c4_score_cpu(q_rot, q_const, self.codes_u32, self.scale_bias_f16)
+            cand_ids_all, cand_sc_all = _cpu_kernels._numpy_exact_topk_from_scores(
+                stage1, np.arange(n_vecs, dtype=np.int32), stage1_k
+            )
+        elif query_bits == 4:
+            assert self.norms_f16 is not None
+            q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+            cand_ids_all, cand_sc_all = gw1b_4bq_topk_dense_fast(
+                q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim,
+                k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
+            )
+        else:
+            assert self.norms_f16 is not None
+            cand_ids_all, cand_sc_all = gw1b_1bq_topk_dense(
+                q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim,
+                k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
+            )
+        if rr_store is None:
+            if eff_k == k:
+                return (cand_ids_all[0], cand_sc_all[0]) if was_1d else (cand_ids_all, cand_sc_all)
+            out_idx = np.full((q_n, k), -1, dtype=np.int32)
+            out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+            out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
+            out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
+            return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+        q_f16_all = np.ascontiguousarray(q2.astype(np.float16).astype(np.float32), dtype=np.float32)
+        rr_i, rr_s = rerank_dense_fp16_candidates_fast(
+            q_f16_all,
+            rr_store,
+            cand_ids_all[:, :eff_r],
+            k=int(k),
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
         )
-        out_idx = np.full((q_n, k), -1, dtype=np.int32)
-        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
-        all_ids = np.arange(n_vecs, dtype=np.int32)
-
-        for qi in range(q_n):
-            row = stage1[qi]
-            if rr_store is not None:
-                cand_ids = (
-                    np.argpartition(-row, eff_r - 1)[:eff_r].astype(np.int32)
-                    if eff_r < n_vecs
-                    else all_ids
-                )
-                q_f16 = q2[qi].astype(np.float16).astype(np.float32)
-                cand_sc = (rr_store[cand_ids].astype(np.float32) @ q_f16).astype(np.float32)
-                order = np.lexsort((cand_ids, -cand_sc))[:eff_k]
-                out_idx[qi, :eff_k] = cand_ids[order]
-                out_sc[qi, :eff_k] = cand_sc[order]
-            else:
-                part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_vecs else all_ids
-                sub_sc = row[part]
-                order = np.lexsort((part, -sub_sc))
-                out_idx[qi, :eff_k] = part[order]
-                out_sc[qi, :eff_k] = sub_sc[order]
-        return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+        return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
 
     def _search_maxsim_filtered(
         self,

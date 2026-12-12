@@ -146,3 +146,20 @@ def test_c4_rejects_relabelled_other_codec(tmp_path):
         path.write_bytes(prefix.ljust(body, b"\0") + payload[body:])
         with pytest.raises(ValueError, match="e8q_c4"):
             vp.open_vpack_v3(path)
+
+
+def test_c4_cpu_rerank_and_stage1_ties(monkeypatch):
+    from unittest.mock import Mock
+
+    rows = np.repeat(np.eye(1, 128, dtype=np.float32), 16, axis=0)
+    index = vp.CompressedVPackIndex.build(rows, codec="e8q_c4", use_metal=False)
+    rerank = Mock(wraps=vp.rerank_dense_fp16_candidates_fast)
+    monkeypatch.setattr(vp, "rerank_dense_fp16_candidates_fast", rerank)
+    opts = dict(k=3, rerank_top_r=8, use_metal=False, cpu_backend="portable_cpp", max_threads=4)
+    ids, _ = index.search_dense(rows[0], use_rerank=False, **opts)
+    np.testing.assert_array_equal(ids, np.arange(3))
+    rerank.assert_not_called()
+    ids, _ = index.search_dense(rows[0], **opts)
+    np.testing.assert_array_equal(ids, np.arange(3))
+    rerank.assert_called_once()
+    assert rerank.call_args.kwargs == {"k": 3, "cpu_backend": "portable_cpp", "max_threads": 4}

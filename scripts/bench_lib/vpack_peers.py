@@ -41,7 +41,8 @@ PEER_PACKAGE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("rabitqlib", "rabitqlib==0.9.0", "rabitqlib"),
 )
 
-VPACK_CODECS: tuple[str, ...] = ("gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4")
+VPACK_MAXSIM_CODECS: tuple[str, ...] = ("gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4")
+VPACK_CODECS = (*VPACK_MAXSIM_CODECS, "e8q_c4")
 L5_ENCODERS: tuple[str, ...] = ("B2_4x2", "B2_1x1")
 L5_COMPAND_MODES: tuple[str, ...] = ("none", "dg_55_75", "dg_65_75")
 L5_ALPHA_MODES: tuple[str, ...] = ("1a", "4a")
@@ -1908,7 +1909,7 @@ def run_quick_settings_validator(
     ms_bitset = ri.pack_allow_bitset(ms_mask, maxsim_docs)
     ms_gt_filt, _ = compute_exact_fp32_maxsim_topk(ms_toks, ms_offs, ms_q, k=k, allow_mask=ms_mask)
 
-    for codec in VPACK_CODECS:
+    for codec in VPACK_MAXSIM_CODECS:
         build_kw_ms: dict[str, Any] = {}
         if codec == "pq4d_c16":
             build_kw_ms["pq_iters"] = 6
@@ -2326,7 +2327,7 @@ def run_quick_settings_validator(
                 )
             )
         else:
-            for codec in VPACK_CODECS:
+            for codec, _, _, _ in base_codecs:
                 v_idx = built_vpack_cpu.get(codec)
                 if v_idx is None:
                     add_cell(ValidationCell(group="metal", name=f"metal/{codec}", status="FAIL", detail="missing base index"))
@@ -2547,7 +2548,7 @@ def _vpack_cpu_search_with_threads(
     vp_mod: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run CPU `.vpack v3` search with explicit `cpu_backend` & `max_threads` (timing `prepare_queries_cpu`!)."""
-    if fastscan:
+    if fastscan or idx.codec == "e8q_c4":
         return idx.search_dense(
             queries,
             k=k,
