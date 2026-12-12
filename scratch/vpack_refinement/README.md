@@ -39,6 +39,8 @@ For batches of 16, sharing four CPU threads across the packed10 shortlist improv
 
 The exhaustive INT8 reference recovered 4,962 of 5,120 BGE neighbors, 4,987 of 5,120 EmbeddingGemma 2 neighbors, 5,097 of 5,120 FastPplx neighbors and 9,949 of 10,000 MS MARCO neighbors. Only FastPplx clears the 99.51% target with rowwise symmetric INT8 on these fixtures. The FP16 reference recovered 5,116, 5,116, 5,119 and 9,999, respectively. The independent Linux arm64 native CPU smoke test passed six packed10 cases, with the two Metal cases skipped, in worker job `job-f7850c8faec5`.
 
+On M4 Pro the 100K grouped9 files had the same size as on M5. At the settings calibrated to 99.51% recall, FP16 and grouped9 took 1.900 and 2.085 ms per Metal batch of 16. Their single-query times using the same depth schedule were 1.035 and 0.897 ms. CPU took 1.603 and 1.747 ms per batch, and 0.235 and 0.265 ms for a single query. These 100K studies check full-set recall with batches of 16. The 1M study also replays every single query at the exact matched count. [Both-Mac results](../../docs/benchmarks/vpack_grouped9_public_headroom.json)
+
 ## One million passages
 
 The 1M MS MARCO fixture shares 1,000 queries with the 100K benchmark and uses exhaustive top-ten reference IDs for the full corpus. On M5, the complete single index and external sidecar required 2,192,005,504 bytes with FP16 or 1,424,005,696 bytes with grouped9. The two formats produced identical first-stage code hashes. Reopening one index at a time and issuing real CPU and Metal queries at R512 peaked at 2,407 MiB with FP16 and 1,734 MiB with grouped9. [Measured file sizes and process footprints](../../docs/benchmarks/vpack_1m_single_resident_memory.json)
