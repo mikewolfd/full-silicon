@@ -74,3 +74,18 @@ done
 python scratch/vpack_refinement/scale_gather_probe.py "$baseline_dir"
 python scratch/vpack_refinement/scale_gather_probe.py "$baseline_dir" --public
 ```
+
+## Recall on 1,000 new queries
+
+On M4 Pro, the depths previously calibrated to 99.51% recall recovered 9,950 of 10,000 exact neighbors with FP16 and 9,949 with grouped9 on a disjoint set of 1,000 queries. A fixed depth of 128 cleared the original target with both formats. CPU and Metal returned the same aggregate hit counts and the same distribution of hits per query. These counts measure overlap with the ten exact neighbors of the 1M MS MARCO corpus.
+
+| M4 Pro precision | Original depth | Recall at original depth | Recall at R128 | Recall at R256 |
+| --- | ---: | ---: | ---: | ---: |
+| FP16 | 64 | 99.50% | 99.88% | 99.93% |
+| Grouped9 | 69 | 99.49% | 99.78% | 99.83% |
+
+At R128, FP16 returned all ten reference neighbors for 988 of the 1,000 queries. Grouped9 did so for 978. Both formats use the same first-stage codebook on this machine. Each index reopened through the authenticated v3 reader. Both jobs used four threads and headroom with zero swap growth. [Exact counts and query hit distributions](../../docs/benchmarks/vpack_disjoint_queries_1m_headroom.json)
+
+The source is the revision-pinned MS MARCO development query file. The sampler first reconstructs all 1,000 original query rows and verifies their embeddings against the prior fixture. It then excludes those rows, repeated normalized text and repeated source embedding bytes. The FP64 reference ranks every passage and breaks ties by corpus row. Sixteen original control queries reproduced all 160 reference IDs in order. [Source query file](https://huggingface.co/datasets/CohereLabs/beir-embed-english-v3/blob/f018922a46a51388348a307ec2fef28019a33026/msmarco/queries/dev.parquet)
+
+Run the sampler with `disjoint_million.py select DATA --parquet PATH`. Run `disjoint_million.py truth DATA` under four-thread worker headroom, then copy its `truth.npy` and `result.json` into DATA as `truth.npy` and `reference.json`. The `search DATA --chip CHIP --arm PRECISION` command reads the fixed settings from the earlier matched-recall receipt. Depths 128 and 256 were chosen before computing the new reference neighbors.
