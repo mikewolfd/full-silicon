@@ -2292,6 +2292,7 @@ class HostMemorySnapshot:
     uma_fraction: float
     host_headroom_fraction: float
     source: str
+    wired_bytes: int | None = None
 
     @property
     def host_mem_gb(self) -> float:
@@ -2518,6 +2519,9 @@ def sample_host_memory() -> HostMemorySnapshot:
         uma_fraction=uma_frac,
         host_headroom_fraction=headroom_frac,
         source="mach_host_statistics64" if (vm_kr == 0 and task_kr == 0) else "mach_partial",
+        # vm_statistics64.wire_count is the fourth natural_t. Preserve failed samples.
+        wired_bytes=(struct.unpack_from("<I", vm_raw, 12)[0] * page_size
+                     if vm_kr == 0 and page_kr == 0 and vm_cnt.value >= 4 else None),
     )
 
 
