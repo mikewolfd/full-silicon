@@ -346,9 +346,13 @@ _DEFAULT_AUTO_SUFFIX_CASCADE: bool = True
 _MAX_SESSION_DRAFTER_BYTES: int = 4 * 1024 * 1024
 
 
-def _normalize_speculative(speculative: bool | str | None) -> bool | None:
+def _normalize_speculative(speculative: bool | str | None, *, engine: "FastQwen4Engine") -> bool | None:
     if speculative is None or speculative == "auto":
         return None
+    # A short request or a full rolling batch may never reach the one-row
+    # draft path. Reject contradictory options before dispatch on every route.
+    if speculative is True and engine._load_mtp_policy is False:
+        raise UnsupportedGenerationOption("speculative=True conflicts with load_mtp=False")
     if isinstance(speculative, bool):
         return speculative
     raise ValueError(
@@ -1158,7 +1162,7 @@ class FastQwen4Engine:
             strip_ocr_wrapper,
         )
 
-        speculative = _normalize_speculative(speculative)
+        speculative = _normalize_speculative(speculative, engine=self)
         _normalize_suffix_cascade(suffix_cascade)
         prompt_text = QWEN4_OCR_PROMPT if prompt is None else str(prompt)
         pil_img = image if isinstance(image, _PILImage.Image) else _PILImage.open(image).convert("RGB")
@@ -1633,12 +1637,8 @@ class FastQwen4Engine:
         speculative: bool | str | None,
     ) -> int:
         """Resolve B=1 draft depth `K` and lazily load MTP only when eligible."""
-        speculative = _normalize_speculative(speculative)
-        if speculative is False:
-            return 0
-        if self._load_mtp_policy is False:
-            if speculative is True:
-                raise UnsupportedGenerationOption("speculative=True conflicts with load_mtp=False")
+        speculative = _normalize_speculative(speculative, engine=self)
+        if speculative is False or self._load_mtp_policy is False:
             return 0
         from .mtp import recommended_mtp_draft_k
 
@@ -2031,7 +2031,7 @@ class FastQwen4Engine:
             or not 0 < top_p <= 1
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        speculative = _normalize_speculative(speculative)
+        speculative = _normalize_speculative(speculative, engine=self)
         _normalize_suffix_cascade(suffix_cascade)
         with self._lock, self._no_active_stream_scope("generate"), self._proud_batch_scope(
             enable_thinking=bool(enable_thinking),
@@ -2532,7 +2532,7 @@ class FastQwen4Engine:
             or not 0 < top_p <= 1
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        speculative = _normalize_speculative(speculative)
+        speculative = _normalize_speculative(speculative, engine=self)
         _normalize_suffix_cascade(suffix_cascade)
         tools = validate_tools_spec(tools)
         if tools and json_schema is not None:
@@ -2720,7 +2720,7 @@ class FastQwen4Engine:
             or not (0.0 < float(top_p) <= 1.0)
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        speculative = _normalize_speculative(speculative)
+        speculative = _normalize_speculative(speculative, engine=self)
         eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
             resolve_thinking_controls(
                 enable_thinking=enable_thinking,
@@ -2911,7 +2911,7 @@ class FastQwen4Engine:
             or not (0.0 < float(top_p) <= 1.0)
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
-        speculative = _normalize_speculative(speculative)
+        speculative = _normalize_speculative(speculative, engine=self)
         _normalize_suffix_cascade(suffix_cascade)
         eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
             resolve_thinking_controls(

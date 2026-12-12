@@ -9,6 +9,7 @@ import pytest
 from fast_qwen4 import FastQwen4Engine, Qwen4Tokenizer
 from fast_qwen4.engine import resolve_qsa_indexer_mode, resolve_qsa_kv_mode
 from fast_shared._codec_trace import CodecTrace, current_trace
+from fast_shared.serving_options import UnsupportedGenerationOption
 from test_fast_qwen4_rolling_cpu import _build_toy_model, cpu, toy_dir  # noqa: F401
 
 
@@ -47,6 +48,25 @@ def test_single_trace_and_cleanup(engine):
     assert current_trace.get() is None
 
 
+def test_reject_prohibited_drafting_before_any_model_work(engine, monkeypatch):
+    from fast_qwen4.rolling import FastQwen4RollingEngine
+
+    monkeypatch.setattr(engine, "_load_mtp_policy", False)
+    messages = [{"role": "user", "content": "a"}]
+    for request in (
+        lambda: engine.generate("a", max_tokens=1, speculative=True),
+        lambda: engine.chat(messages, max_tokens=1, speculative=True),
+        lambda: list(engine.generate_chat_stream(messages, max_tokens=1, speculative=True)),
+        lambda: engine.generate_vlm("missing.jpg", max_tokens=1, speculative=True),
+        lambda: engine.generate_batch(["a", "b", "c"], batch_size=2, max_tokens=3, speculative=True),
+        lambda: engine.generate_batch(["a", "b"], batch_size=2, max_tokens=1, speculative=True),
+        lambda: FastQwen4RollingEngine(engine, b_slots=2, speculative=True),
+    ):
+        with pytest.raises(UnsupportedGenerationOption, match="load_mtp=False"), engine.capture_execution() as trace:
+            request()
+        assert not trace["dispatch"]
+
+
 def test_rolling_governor_precision_and_reuse(engine, monkeypatch):
     def generate():
         with engine.capture_execution() as report:
@@ -69,6 +89,7 @@ def test_rolling_governor_precision_and_reuse(engine, monkeypatch):
     monkeypatch.setattr(engine._memory_governor, "adapt", reduce_slots)
     report = generate()
     (row,) = report["admissions"]
+    assert report["slot_ceiling"] >= row["configured_slots"]
     assert (
         row["requested_slots"],
         row["configured_slots"],
