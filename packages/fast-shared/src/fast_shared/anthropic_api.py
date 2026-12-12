@@ -27,7 +27,7 @@ from typing import Any, Callable, Literal
 import uuid
 
 from fast_shared.embeddings import accepts_kwarg
-from fast_shared.serving_options import StopBuffer, apply_stop_sequences as _apply_stop_sequences
+from fast_shared.serving_options import GENERATION_FAILURES, StopBuffer, apply_stop_sequences as _apply_stop_sequences
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -1119,15 +1119,15 @@ def map_stop_reason(
     matched_stop_sequence: str | None = None,
 ) -> tuple[str, str | None]:
     """Map internal / OpenAI `finish_reason` to Anthropic `(stop_reason, stop_sequence)`."""
+    norm = (finish_reason or "stop").strip().lower()
+    if norm in GENERATION_FAILURES:
+        raise AnthropicAPIError(500, f"Generation failed ({norm})", error_type="api_error")
     if matched_stop_sequence is not None:
         return "stop_sequence", matched_stop_sequence
-    if has_tool_use:
-        return "tool_use", None
-    norm = (finish_reason or "stop").strip().lower()
-    if norm in ("tool_calls", "tool_use", "function_call"):
-        return "tool_use", None
     if norm in ("length", "max_tokens"):
         return "max_tokens", None
+    if has_tool_use or norm in ("tool_calls", "tool_use", "function_call"):
+        return "tool_use", None
     if norm in ("stop_sequence",):
         return "stop_sequence", matched_stop_sequence
     if norm in ("content_filter", "refusal"):

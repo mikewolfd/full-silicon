@@ -3695,6 +3695,9 @@ class FastGptOssEngine:
             budget = options.get("thinking_budget_tokens")
         if enabled is False or budget == 0:
             return "skip", 0
+        if budget and effort is None and self.default_reasoning_effort in ("skip", "none"):
+            # An explicit positive budget requires starting in analysis.
+            effort = "low"
         return resolve_reasoning_params(
             has_schema=options.get("json_schema") is not None,
             reasoning_effort=effort,

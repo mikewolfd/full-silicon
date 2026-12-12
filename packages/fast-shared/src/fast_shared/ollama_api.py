@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Callable, Literal
 
+from fast_shared.serving_options import GENERATION_FAILURES
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
@@ -424,9 +425,7 @@ def _map_ollama_done_reason(finish_reason: str | None) -> str:
     fr = (finish_reason or "stop").strip().lower()
     if fr in ("length", "max_tokens"):
         return "length"
-    if fr in ("tool_calls", "tool_use"):
-        return "stop"
-    return "stop"
+    return fr if fr in GENERATION_FAILURES else "stop"
 
 
 def _resolve_ollama_model_key(

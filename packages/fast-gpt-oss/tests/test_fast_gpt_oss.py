@@ -387,6 +387,18 @@ def test_model_packing_config_rope_and_kernel_specs_cpu() -> None:
     assert int(o2n[55]) == 2 and int(o2n[1]) == -1 and int(n2o[2]) == 55
 
 
+def test_explicit_reasoning_budget_overrides_default_skip():
+    from fast_gpt_oss.engine import FastGptOssEngine
+
+    engine = FastGptOssEngine.__new__(FastGptOssEngine)
+    engine.default_reasoning_effort = "skip"
+    assert engine.resolve_serving_reasoning({}) == ("skip", 0)
+    assert engine.resolve_serving_reasoning({"reasoning_budget": 32}) == ("low", 32)
+    assert engine.resolve_serving_reasoning({"thinking_budget_tokens": 16}) == ("low", 16)
+    with pytest.raises(ValueError, match="Conflicting"):
+        engine.resolve_serving_reasoning({"reasoning_effort": "skip", "reasoning_budget": 32})
+
+
 def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
     assert split_lcp_ids([[1, 2, 3]]) == ([], [[1, 2, 3]])
     assert split_lcp_ids([[1, 2, 3, 4], [1, 2, 3]]) == ([1, 2], [[3, 4], [3]])

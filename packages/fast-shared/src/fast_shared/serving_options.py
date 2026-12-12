@@ -54,6 +54,10 @@ class StopBuffer:
         return tail
 
 
+# Terminal engine errors must never become successful turns in protocol adapters.
+GENERATION_FAILURES = frozenset({"no_valid_token", "invalid_logits", "loop", "loop_abort", "error", "unavailable", "cancelled"})
+
+
 # Only these fields may appear in serving diagnostics. Never record prompts,
 # schemas, stop strings, tool descriptions, session IDs or arbitrary kwargs.
 _SCALARS = {

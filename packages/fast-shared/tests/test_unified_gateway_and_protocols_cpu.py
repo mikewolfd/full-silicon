@@ -554,6 +554,39 @@ def test_ollama_api_end_to_end_chat_generate_embed_tools_vision_and_501() -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("reason", ["length", "no_valid_token", "invalid_logits", "loop", "loop_abort", "stop"])
+def test_generation_finish_status_survives_protocol_translation(reason):
+    from fast_shared.anthropic_api import AnthropicAPIError, map_stop_reason
+    from fast_shared.ollama_api import _map_ollama_done_reason
+    from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
+
+    translated = translate_responses_request({"input": "question"}, resolved_model="q")
+    common = dict(response_id="resp_test", created_at=1, model_label="q", translated=translated, store=None)
+    text = '{"code":"ok"}' if reason == "stop" else '{"code":"'
+    payload = {"choices": [{"message": {"content": text}, "finish_reason": reason}]}
+    result = _format_nonstream_response(**common, oai_payload=payload)
+    stream = [{"choices": [{"delta": {"content": text}}]}, {"choices": [{"delta": {}, "finish_reason": reason}]}]
+    events = list(iter_responses_sse_events(**common, chat_sse_events=stream))
+    expected = {"length": "incomplete", "stop": "completed"}.get(reason, "failed")
+    assert events[-1][0] == f"response.{expected}"
+    item_status = "completed" if reason == "stop" else "incomplete"
+    assert next(e["item"] for name, e in events if name == "response.output_item.done")["status"] == item_status
+    for response in (result, events[-1][1]["response"]):
+        assert response["status"] == expected and response["output_text"] == text
+        assert response["output"][0]["status"] == item_status
+        if expected == "failed":
+            assert reason in response["error"]["message"]
+        if reason == "length":
+            assert response["incomplete_details"]["reason"] == "max_output_tokens"
+    assert _map_ollama_done_reason(reason) == reason
+    if expected == "failed":
+        with pytest.raises(AnthropicAPIError, match=reason) as caught:
+            map_stop_reason(reason)
+        assert caught.value.status == 500
+    else:
+        assert map_stop_reason(reason)[0] == ("max_tokens" if reason == "length" else "end_turn")
+
+
 def test_openai_responses_api_streaming_tools_schema_and_previous_response_id() -> None:
     chat_eng = _RecordingChatEngine(model_name="qwen4")
     adapter = OpenAIChatAdapter(chat_eng, model_name="qwen4", default_whitespace_flexible=None)
