@@ -358,3 +358,71 @@ def test_restart_rejects_changed_worker_destination_before_upload(tmp_path, monk
     executor.resolve_client.assert_not_called()
     client.upload_bundle.assert_not_called()
     assert not engine.batch_calls
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("messages", [False, True])
+def test_interrupted_local_group_preserves_neighbors_without_replay(tmp_path, width, messages):
+    import sqlite3
+    from test_unified_gateway_and_protocols_cpu import _poll_until
+
+    engine = _RecordingChatEngine()
+    options = {"chat_batch_chunk_size": width}
+    with closing(manager(tmp_path, engine, **options)) as mgr:
+        mgr._ensure_worker_started_locked = lambda: None
+        requests = [dict(CHAT, messages=[{"role": "user", "content": str(i)}]) for i in range(width * 2 + 1)]
+        if messages:
+            job = mgr.create_anthropic_batch({"requests": [
+                {"custom_id": str(i), "params": body} for i, body in enumerate(requests)
+            ]})
+        else:
+            job = upload(mgr, requests)
+
+        def interrupt(point):
+            if point == "rows.before_commit" and len(engine.batch_calls) == 2:
+                raise sqlite3.OperationalError("interrupted")
+
+        mgr.journal._checkpoint = interrupt
+        bid = job.batch_id
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            mgr._execute_batch(*mgr._queue.get_nowait())
+        assert mgr.journal.dispatches(bid, active_only=True) == [
+            (list(range(width, 2 * width)), {"local": True, "phase": "running"})
+        ]
+    for _ in range(2):
+        with closing(manager(tmp_path, engine, **options)) as mgr:
+            if messages:
+                _poll_until(lambda: mgr.get_anthropic_batch(bid).results_file_id)
+                state, body = mgr.read_anthropic_results_bytes(bid)
+                assert state == "ready"
+                types = [json.loads(row)["result"]["type"] for row in body.splitlines()]
+                assert types == ["succeeded"] * width + ["errored"] * width + ["succeeded"]
+            else:
+                info = terminal(mgr, bid)
+                assert info["request_counts"] == {"completed": width + 1, "failed": width, "total": 2 * width + 1}
+                rows = mgr.file_store.read_bytes(info["error_file_id"]).splitlines()
+                assert [json.loads(row)["response"]["status_code"] for row in rows] == [500] * width
+            assert not mgr.journal.dispatches(bid, active_only=True)
+            assert [s["status"] for _, s in mgr.journal.dispatches(bid)] == ["succeeded", "failed", "succeeded"]
+        prompts = [prompt for call in engine.batch_calls for prompt in call["prompts"]]
+        assert [p[-1]["content"] for p in prompts] == [str(i) for i in range(2 * width + 1)]
+
+
+def test_legacy_auto_job_cannot_switch_to_worker_and_repeat_an_unrecorded_call(tmp_path):
+    engine = _RecordingChatEngine()
+    executor = Mock(mode="auto")
+    options = dict(fast_worker_executor=executor, model_batch_targets={"gemma4": BatchChunkTarget("unused:factory", {})})
+    with closing(manager(tmp_path, engine, **options)) as mgr:
+        mgr._ensure_worker_started_locked = lambda: None
+        bid = upload(mgr, [CHAT]).batch_id
+        previous = mgr.journal.get_batch(bid).options
+        del previous["tracks_local"]
+        with mgr.journal._db as db:
+            db.execute("UPDATE batches SET options=? WHERE batch_id=?", (json.dumps(previous).encode(), bid))
+    with closing(manager(tmp_path, engine, **options)) as mgr:
+        info = terminal(mgr, bid)
+        assert info["request_counts"]["failed"] == 1
+        assert b"already ran locally" in mgr.file_store.read_bytes(info["error_file_id"])
+    assert not engine.batch_calls
+    executor.resolve_client.assert_not_called()
+    executor.run_chunk.assert_not_called()
