@@ -43,8 +43,8 @@ For example, an invoice returned as JSON can contain a schema-defined field name
 | --- | --- | --- |
 | `original-writing` | `gemma4 generate` | Disable speculative decoding with `--no-speculative`. |
 | `editing-revision` | `gemma4 generate` | Select `--speculative-mode=suffix` where supported. This can match ordinary CLI behavior. Reuse across turns requires the same live engine and session. |
-| `verbatim-transcription` | `fast-ocr run` | Request text and keep running headers and footers. Ovis can return markup, including HTML tables. |
-| `layout-conversion` | `fast-ocr run` | Select the usual Markdown output. Add `--no-strip-headers-footers` to retain running lines. Check words and identifiers after reflow. |
+| `verbatim-transcription` | `fast-ocr run` | Request text and keep running headers and footers. Check the original decode and page results for unreadable regions or table shapes that cannot be represented as plain rows. |
+| `layout-conversion` | `fast-ocr run` | Select the usual Markdown output. For faithful output, check that retained titles are separate from body text. Accept a page-linked record of removed material only when the caller allows it. |
 
 ```sh
 gemma4 generate --scenario original-writing 'Write one sentence about a lighthouse.'
@@ -53,7 +53,22 @@ fast-ocr run report.pdf --scenario verbatim-transcription
 fast-ocr run report.pdf --scenario layout-conversion --no-strip-headers-footers --table-mode=gfm --no-cross-page-suffix
 ```
 
-Use `--scenario-config FILE` to read a catalog you control. The file replaces the bundled catalog for that invocation. A catalog can contain one scenario, and each scenario can configure either or both commands. Each list contains native switches or `--option=value` strings. Unknown scenarios, unsupported feature names, and invalid option values for the selected command produce a CLI error.
+### Inspect resolved options
+
+Add `--show-settings` to see the settings after overrides without loading a model or reading the input. For example, these commands show how to override writing and page cleanup.
+
+```sh
+gemma4 generate --scenario original-writing --speculative --show-settings
+fast-ocr run report.pdf --scenario layout-conversion --no-strip-headers-footers --show-settings
+```
+
+The preview lists the request. A value of `null` for Gemma drafting delegates the choice to the engine. With a selected scenario, `--json` adds the scenario name and requested settings. Gemma reports the observed settings on the individual generation result when available. A missing or null observation means the path did not report it. For OCR, read `results[].backend_used`, `output_format`, `table_mode` and `finish_reason` on each page. These can differ between pages. Do not infer a speed improvement from the selected flags.
+
+For Gemma E2B, test greedy suffix lookup on one edit and compare it with drafting disabled. The same scenario on a different checkpoint, a sampled request or a batch may follow a different path. For Apple Vision and Ovis, check table cells as well as literal values. A photo of a ledger and its native PDF can follow different routes.
+
+### Local catalogs
+
+Use `--scenario-config FILE` to read a catalog you control. The file replaces the bundled catalog for that invocation. A catalog can contain one scenario, and each scenario can configure either or both commands. Each list contains native switches or `--option=value` strings. Unknown scenarios, duplicate catalog keys, unsupported feature names and invalid option values for the selected command produce a CLI error. Catalogs cannot set input paths or supply prompts, credentials or tools. The HTTP server does not load client-supplied catalog files.
 
 ```json
 {

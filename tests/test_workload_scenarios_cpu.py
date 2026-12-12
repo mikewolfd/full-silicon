@@ -171,3 +171,115 @@ def test_missing_or_unselected_config_fails(tmp_path):
         with pytest.raises(SystemExit) as exc:
             gemma.build_parser().parse_args(["generate", *arguments])
         assert exc.value.code == 2
+
+
+def test_preview_keeps_request_private_and_needs_no_input(monkeypatch, capsys):
+    monkeypatch.setattr(gemma, "_make_engine", lambda _: pytest.fail("loaded model"))
+    monkeypatch.setattr(ocr, "_resolve_input_paths", lambda _: pytest.fail("opened document"))
+    for module, argv, name, key in (
+        (gemma, ["generate", "PRIVATE", "--scenario", "original-writing", "--speculative"],
+         "original-writing", "speculative"),
+        (ocr, ["run", "PRIVATE.pdf", "--strip-headers-footers", "--scenario", "verbatim-transcription"],
+         "verbatim-transcription", "strip_headers_footers"),
+    ):
+        args = module.build_parser().parse_args([*argv, "--show-settings"])
+        assert args.func(args) == 0
+        raw = capsys.readouterr().out
+        assert "PRIVATE" not in raw
+        preview = json.loads(raw)
+        assert preview["name"] == name
+        assert preview["requested"][key] is True
+        assert "effective" not in preview
+
+
+def test_duplicate_names_and_conflicting_cli_switches_fail(tmp_path):
+    parser = gemma.build_parser()
+    path = tmp_path / "bad.json"
+    path.write_text('{"custom": {}, "custom": {"gemma4 generate": ["--speculative"]}}')
+    for flags in (["--scenario", "custom", "--scenario-config", str(path)],
+                  ["--no-speculative", "--speculative"]):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(["generate", *flags])
+        assert exc.value.code == 2
+
+
+def test_gemma_json_observes_dispatch_without_leaking_other_stats(monkeypatch, capsys):
+    from fast_gemma4.engine import FastGemma4Engine, GenerationBatchResult, GenerationItem
+
+    engine = object.__new__(FastGemma4Engine)
+    item = GenerationItem("ok", None, [1], 1, 1, False, True, "stop")
+    stats = {"speculative": False, "mode_used": "gpu", "private": "DO NOT PRINT"}
+    engine.generate_batch = Mock(return_value=GenerationBatchResult([item], stats))
+    engine.close = Mock()
+    monkeypatch.setattr(gemma, "_make_engine", lambda args: engine)
+    for flags in ([], ["--scenario", "editing-revision"]):
+        args = gemma.build_parser().parse_args(["generate", "Q", "--json", *flags])
+        assert args.func(args) == 0
+        raw = capsys.readouterr().out
+        assert "DO NOT PRINT" not in raw
+        payload = json.loads(raw)
+        if not flags:
+            assert "scenario" not in payload
+        else:
+            assert payload["scenario"]["requested"]["speculative_mode"] == "suffix"
+            assert payload["scenario"]["effective"] == {"speculative": False, "mode_used": "gpu"}
+
+
+def test_ocr_json_keeps_page_observations_separate_from_preset(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(ocr, "_build_ocr_from_args", lambda _: nullcontext())
+    monkeypatch.setattr(ocr, "_resolve_input_paths", lambda paths: paths)
+    monkeypatch.setattr(ocr, "_run_inputs", lambda *a, **kw: [(Path("p.pdf"), Mock())])
+    monkeypatch.setattr(ocr, "_serialize_result", lambda *a: {"backend_used": "apple-vision"})
+    args = ocr.build_parser().parse_args(["run", "p.pdf", "--scenario", "layout-conversion", "--json"])
+    assert args.func(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["scenario"]["requested"]["backend"] == "auto"
+    assert data["results"][0]["backend_used"] == "apple-vision"
+
+
+@pytest.mark.parametrize("name,expected", [("original-writing", False), ("editing-revision", True)])
+def test_answer_after_thinking_respects_preset_and_reports_both_passes(monkeypatch, capsys, name, expected):
+    from threading import RLock
+    from fast_gemma4 import engine
+
+    args = gemma.build_parser().parse_args(["generate", "Q", "--scenario", name, "--enable-thinking", "--json"])
+    eng = object.__new__(engine.FastGemma4Engine)
+    eng.default_mode = "auto"
+    eng._gpu_lock = RLock()
+    eng.close = Mock()
+    eng.model = SimpleNamespace(prefill_prefix=lambda ids: None, enable_moe=False)
+    eng.tokenizer = SimpleNamespace(encode_channel_close_suffix=lambda: [111], decode=lambda *a, **kw: "ok",
+                                    stop_token_ids=frozenset())
+    eng.encode_prompts = Mock(return_value=[[2, 3]])
+    eng.resolve_call_kv_i8 = Mock(return_value=False)
+    eng._maybe_get_ane_ring = Mock(return_value=None)
+    eng._resolve_session_suffix_drafter = Mock(return_value=("mock-drafter", False))
+    eng._effective_ane_ring_variant = Mock(return_value="fp16")
+    eng._loop_decode_fn = Mock(return_value=None)
+    real_batch = eng.generate_batch
+
+    def generate_batch(prompts, **kwargs):
+        if kwargs.get("auto_answer_reserve") is False:
+            assert kwargs["speculative"] is (None if expected else False)
+            assert kwargs["speculative_mode"] == ("suffix" if expected else "auto")
+            partial = engine.GenerationItem("partial", None, [4], 2, 1, False, True, "length")
+            return engine.GenerationBatchResult([partial], {"mode_used": "gpu", "speculative": False})
+        return real_batch(prompts, **kwargs)
+
+    def decode(*args, **kwargs):
+        assert kwargs["b1_mtp_handoff"] is expected
+        assert kwargs.get("suffix_drafter") == ("mock-drafter" if expected else None)
+        assert kwargs.get("mtp_drafter_fn") is None
+        return {"gen_toks": [[5]], "used_speculative": expected, "b1_suffix_handoffs": int(expected)}
+
+    eng.generate_batch = generate_batch
+    monkeypatch.setattr(gemma, "_make_engine", lambda args: eng)
+    monkeypatch.setattr(engine, "mx", SimpleNamespace(get_peak_memory=lambda: 0))
+    monkeypatch.setattr(engine, "run_decode_rolling", decode)
+    assert args.func(args) == 0
+    settings = json.loads(capsys.readouterr().out)["scenario"]["effective"]
+    assert settings["speculative"] is expected
+    assert settings["drafting_by_pass"]["thinking"]["speculative"] is False
+    assert settings["drafting_by_pass"]["answer"]["speculative"] is expected
