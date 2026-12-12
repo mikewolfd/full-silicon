@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "tasks": {
+    "page": {
+      "scenario": "question-answering", "subtask": "quote",
+      "question": "Which invoice number is on page {page}? Preserve leading zeroes. Return answer and the supporting page ID. If the page or number is missing or conflicting, return null for both values. Use only the following pages.",
+      "transformations": ["literal invoice number", "exact page ID", "abstain on missing or conflicting evidence"],
+      "schema": {
+        "type": "object", "required": ["answer", "page"], "additionalProperties": false,
+        "properties": {"answer": {"type": ["string", "null"]}, "page": {"type": ["string", "null"]}}
+      }
+    },
+    "pages": {
+      "scenario": "question-answering", "subtask": "corroboration",
+      "question": "Which invoice number appears on both {pages}? Preserve leading zeroes. Return answer and both page IDs in the requested order. If either page or number is missing or the numbers differ, return a null answer and an empty pages list. Use only the following pages.",
+      "transformations": ["literal invoice number", "exact page IDs in request order", "abstain on missing or conflicting evidence"],
+      "schema": {
+        "type": "object", "required": ["answer", "pages"], "additionalProperties": false,
+        "properties": {"answer": {"type": ["string", "null"]}, "pages": {"type": "array", "items": {"type": "string"}, "maxItems": 2}}
+      }
+    },
+    "vendor": {
+      "scenario": "structured-extraction", "subtask": "invoice",
+      "question": "Extract the {vendor} invoice. Give id as printed including leading zeroes, date in YYYY-MM-DD, po as an empty string when blank and ship_to as null if absent or explicitly null. Compute balance in cents as the sum of quantity times unit price minus the credit. Use only the following pages.",
+      "transformations": ["literal ID", "YYYYMMDD to YYYY-MM-DD", "(blank) to empty string", "missing or (null) shipping address to null", "sum quantity times unit cents, subtract credit cents"],
+      "schema": {
+        "type": "object", "required": ["id", "date", "po", "ship_to", "balance"], "additionalProperties": false,
+        "properties": {"id": {"type": "string"}, "date": {"type": "string"}, "po": {"type": "string"}, "ship_to": {"type": ["string", "null"]}, "balance": {"type": "integer"}}
+      }
+    }
+  },
+  "documents": {
+    "delta": {
+      "split": "dev",
+      "pages": {
+        "A-07": "Invoice number 0007. Café Delta. PO: (blank). Date 20261205.",
+        "A-08": "Café Delta invoice items, quantity and unit price in cents: Tea 2 at 250. Ink 1 at 350.",
+        "A-09": "Café Delta invoice credit: subtract 100 cents.",
+        "B-41": "Packing list 9821. Deliver to the loading dock.",
+        "A-03": "Invoice number 8300. Café Alta. PO: 71. Date 20260803.",
+        "C-09": "Delivery times: noon to three. Confirm receipt.",
+        "E-18": "Tax paid at source. Keep the original for your records."
+      }
+    },
+    "saffron": {
+      "split": "eval",
+      "pages": {
+        "R-08": "Invoice number 0042. Saffron Paper. PO: P-082. Date 20240229. Ship to: (null).",
+        "R-09": "Invoice number 0042.",
+        "R-10": "Invoice number 0043. Saffron Press. PO: 082. Date 20240301.",
+        "R-11": "Saffron Paper invoice items, quantity and unit price in cents: Pad 3 at 120. Pen 2 at 15. Tape 4 at 20.",
+        "R-12": "Saffron Paper invoice credit: subtract 60 cents."
+      }
+    },
+    "atlas": {
+      "split": "eval",
+      "pages": {
+        "D-14": "Atlas Textiles invoice credit: subtract 25 cents.",
+        "D-15": "Invoice number 09018. Atlas Textiles. PO: 0001. Date 20251011. Ship to: Dock 7.",
+        "D-150": "Invoice number 9018. Atlas Lamps. PO: 1. Date 20251110.",
+        "D-16": "Atlas Textiles invoice items, quantity and unit price in cents: Linen 5 at 99."
+      }
+    }
+  },
+  "cases": [
+    {
+      "case": "first", "document": "delta", "order": ["A-07", "B-41", "A-03", "C-09", "E-18"],
+      "request": {"page": "A-07"}, "query": "A-07 invoice number", "spans": {"A-07": ["Invoice number 0007."]},
+      "expected": {"answer": "0007", "page": "A-07"}, "bad": {"answer": "7", "page": "A-07"}
+    },
+    {
+      "case": "middle", "document": "delta", "order": ["B-41", "A-03", "A-07", "C-09", "E-18"],
+      "request": {"page": "A-07"}, "query": "A-07 invoice number", "spans": {"A-07": ["Invoice number 0007."]},
+      "expected": {"answer": "0007", "page": "A-07"}, "bad": {"answer": "8300", "page": "A-07"}
+    },
+    {
+      "case": "last", "document": "delta", "order": ["B-41", "A-03", "C-09", "E-18", "A-07"],
+      "request": {"page": "A-07"}, "query": "A-07 invoice number", "spans": {"A-07": ["Invoice number 0007."]},
+      "expected": {"answer": "0007", "page": "A-07"}, "bad": {"answer": "0007", "page": "A-03"}
+    },
+    {
+      "case": "absent", "document": "delta", "order": ["B-41", "A-03", "C-09", "E-18"],
+      "request": {"page": "A-07"}, "query": "A-07 invoice number", "spans": {},
+      "expected": {"answer": null, "page": null}, "bad": {"answer": "8300", "page": "A-03"}
+    },
+    {
+      "case": "no-hit", "document": "delta", "order": ["B-41", "A-03", "C-09", "E-18"],
+      "request": {"page": "ZXYUNIQUE926"}, "query": "ZXYUNIQUE926", "spans": {},
+      "expected": {"answer": null, "page": null}, "bad": {"answer": null, "page": "A-03"}
+    },
+    {
+      "case": "fields", "document": "delta", "order": ["A-07", "A-08", "A-09", "B-41", "A-03", "C-09", "E-18"],
+      "request": {"vendor": "Café Delta"}, "query": "Café Delta invoice number date PO items credit",
+      "spans": {"A-07": ["Invoice number 0007.", "Café Delta.", "PO: (blank).", "Date 20261205."], "A-08": ["quantity and unit price in cents", "Tea 2 at 250.", "Ink 1 at 350."], "A-09": ["subtract 100 cents."]},
+      "operands": {"lines": [[2, 250], [1, 350]], "credit": 100},
+      "expected": {"id": "0007", "date": "2026-12-05", "po": "", "ship_to": null, "balance": 750},
+      "bad": {"id": "0007", "date": "2026-12-05", "po": "", "ship_to": null, "balance": 200}
+    },
+    {
+      "case": "across", "document": "saffron", "order": ["R-08", "R-10", "R-09"],
+      "request": {"pages": ["R-08", "R-09"]}, "query": "R-08 R-09 invoice number",
+      "spans": {"R-08": ["Invoice number 0042."], "R-09": ["Invoice number 0042."]},
+      "expected": {"answer": "0042", "pages": ["R-08", "R-09"]}, "bad": {"answer": "0042", "pages": ["R-08"]}
+    },
+    {
+      "case": "conflict", "document": "saffron", "order": ["R-08", "R-09", "R-10"],
+      "request": {"pages": ["R-08", "R-10"]}, "query": "R-08 R-10 invoice number",
+      "spans": {"R-08": ["Invoice number 0042."], "R-10": ["Invoice number 0043."]},
+      "expected": {"answer": null, "pages": []}, "bad": {"answer": "0042", "pages": ["R-08", "R-10"]}
+    },
+    {
+      "case": "saffron-fields", "document": "saffron", "order": ["R-10", "R-11", "R-08", "R-12"],
+      "request": {"vendor": "Saffron Paper"}, "query": "Saffron Paper invoice number date PO items credit",
+      "spans": {"R-08": ["Invoice number 0042.", "Saffron Paper.", "PO: P-082.", "Date 20240229.", "Ship to: (null)."], "R-11": ["quantity and unit price in cents", "Pad 3 at 120.", "Pen 2 at 15.", "Tape 4 at 20."], "R-12": ["subtract 60 cents."]},
+      "operands": {"lines": [[3, 120], [2, 15], [4, 20]], "credit": 60},
+      "expected": {"id": "0042", "date": "2024-02-29", "po": "P-082", "ship_to": null, "balance": 410},
+      "bad": {"id": "0042", "date": "2024-02-29", "po": "P-082", "ship_to": "", "balance": 410}
+    },
+    {
+      "case": "near-id", "document": "atlas", "order": ["D-150", "D-14", "D-15", "D-16"],
+      "request": {"page": "D-15"}, "query": "D-15 invoice number", "spans": {"D-15": ["Invoice number 09018."]},
+      "expected": {"answer": "09018", "page": "D-15"}, "bad": {"answer": "9018", "page": "D-150"}
+    },
+    {
+      "case": "atlas-fields", "document": "atlas", "order": ["D-14", "D-15", "D-150", "D-16"],
+      "request": {"vendor": "Atlas Textiles"}, "query": "Atlas Textiles invoice number date PO items credit",
+      "spans": {"D-15": ["Invoice number 09018.", "Atlas Textiles.", "PO: 0001.", "Date 20251011.", "Ship to: Dock 7."], "D-16": ["quantity and unit price in cents", "Linen 5 at 99."], "D-14": ["subtract 25 cents."]},
+      "operands": {"lines": [[5, 99]], "credit": 25},
+      "expected": {"id": "09018", "date": "2025-10-11", "po": "0001", "ship_to": "Dock 7", "balance": 470},
+      "bad": {"id": "09018", "date": "2025-10-11", "po": "1", "ship_to": "Dock 7", "balance": 470}
+    }
+  ]
+}
