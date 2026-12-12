@@ -220,7 +220,7 @@ def test_remote_download_interrupted_then_reopened_locally(case):
     job = _claim(c)
     assert job.spec.bundle_id and job.spec.sync_mode == "bundle"
     identity = {k: state[k] for k in ("tag", "deadline", "payload_sha256", "job_id")}
-    data = json.dumps({"_worker": {**identity, "node_id": "node"}, "kind": "chat"}).encode()
+    data = json.dumps({"_worker": {**identity, "node_id": "node", "lease_token": job.fencing_token}, "kind": "chat"}).encode()
     c.http.upload_artifact(job.job_id, "chunk_out.json", data, node_id="node", fencing_token=job.fencing_token)
     c.http.complete_job(job.job_id, "node", job.fencing_token, state="succeeded")
     c.client.download_artifact.side_effect = ConnectionError
@@ -408,3 +408,85 @@ def test_changed_execution_policy_cancels_or_discards_identifiable_job(case, com
         c.run()
     assert c.http.get_job(job_id).state == ("succeeded" if complete else "cancelled")
     assert c.recovery.load()["phase"] == "terminal"
+
+
+@pytest.mark.parametrize("durable,extra", [
+    (True, "unfenced"),
+    *((durable, extra) for durable in (True, False) for extra in (None, "other.json", "missing")),
+])
+def test_real_http_artifact_archive(case, durable, extra):
+    from fast_worker.sync import syncer_for_mode
+
+    c = case
+    c.executor._is_remote_override = True
+
+    def complete(spec):
+        result = c.http.submit_job_result(spec)
+        job = _claim(c)
+        work = c.tmp_path / "outputs"
+        work.mkdir()
+        body = {"kind": "chat", "items": [{"text": "ok"}]}
+        if durable:
+            state = c.recovery.load()
+            body["_worker"] = {**{k: state[k] for k in ("tag", "deadline", "payload_sha256")},
+                               "node_id": "node", "job_id": job.job_id, "lease_token": job.fencing_token}
+            if extra == "unfenced":
+                del body["_worker"]["lease_token"]
+        if extra != "missing":
+            (work / "chunk_out.json").write_text(json.dumps(body))
+        if extra and extra != "unfenced":
+            (work / extra).write_text("unexpected")
+            job.spec.artifacts.append(extra)
+        names = syncer_for_mode("bundle").collect_artifacts(
+            job, work, c.http, node_id="node", fencing_token=job.fencing_token)
+        assert names == ["artifacts.tar.gz"]
+        c.http.complete_job(job.job_id, "node", job.fencing_token, state="succeeded", artifact_ids=names)
+        return result
+
+    c.client.submit_job_result.side_effect = complete
+    c.client.submit_job.side_effect = lambda spec: complete(spec).job
+
+    def run():
+        if durable:
+            return c.run()
+        return c.executor.run_chunk(batch_id="batch", model_id="m1", target=c.target,
+                                    chunk_payload={"kind": "chat"}, work_dir=c.tmp_path, cancel_event=c.cancel)
+
+    if extra:
+        with pytest.raises((ValueError, RuntimeError), match="one batch output|identity mismatch"):
+            run()
+    else:
+        assert run()["items"] == [{"text": "ok"}]
+        if durable:
+            assert run()["items"] == [{"text": "ok"}]
+    c.client.download_artifact.assert_called_once()
+
+
+def test_temporary_batches_never_upload_on_local_pin_failure(case):
+    c = case
+    c.server.set_local_node_id(None)
+    with pytest.raises(RuntimeError, match="placement"):
+        c.executor.run_chunk(batch_id="batch", model_id="m1", target=c.target,
+                             chunk_payload={"kind": "chat"}, work_dir=c.tmp_path, cancel_event=c.cancel)
+    c.client.upload_bundle.assert_not_called()
+    c.client.submit_job.assert_not_called()
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("inherited", [False, True])
+def test_matching_coordinator_url_does_not_authorize_an_upload(case, monkeypatch, durable, inherited):
+    c = case
+    c.client.base_url = "https://scheduler.invalid"
+    if inherited:
+        monkeypatch.setenv("FAST_WORKER_URL", c.client.base_url)
+    else:
+        c.executor.coordinator_url = c.client.base_url
+    c.executor._client_override = None
+    c.executor.resolve_client = Mock(return_value=(c.client, True))
+    assert c.executor.destination() == (c.client.base_url, True)
+    with pytest.raises(RuntimeError, match="unapproved"):
+        c.executor.run_chunk(batch_id="batch", model_id="m1", target=c.target,
+                             chunk_payload={"kind": "chat"}, work_dir=c.tmp_path, cancel_event=c.cancel,
+                             recovery=c.recovery if durable else None)
+    c.client.upload_bundle.assert_not_called()
+    c.client.submit_job.assert_not_called()
+    c.client.submit_job_result.assert_not_called()

@@ -1595,3 +1595,17 @@ def test_anthropic_streaming_auto_pins_and_syncs_disk_store_plus_graceful_fallba
 
 
 
+
+
+def test_canonical_keys_match_for_dict_and_mapping() -> None:
+    from types import MappingProxyType
+    from fast_shared.anthropic_api import canonicalize_json_value
+
+    schema = {"required": ["z", "a", "z"], 2: {"b": True, "a": False}, "10": ["z", "a"]}
+    for value in (schema, MappingProxyType(schema)):
+        normalized = canonicalize_json_value(value)
+        assert list(normalized) == ["10", "2", "required"]
+        assert list(normalized["2"]) == ["a", "b"]
+        assert normalized["required"] == ["a", "z"]
+        assert normalized["10"] == ["z", "a"]
+    assert schema["required"] == ["z", "a", "z"]

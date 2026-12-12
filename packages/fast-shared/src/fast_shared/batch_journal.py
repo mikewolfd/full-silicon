@@ -440,6 +440,15 @@ class BatchJournal:
             return [JournalRow(i, cid, json.loads(r) if r else None, json.loads(s) if s else None)
                     for i, cid, r, s in records]
 
+    def job_page(self, batch_id: str, offset: int, limit: int) -> list[dict]:
+        if not 0 <= offset < 1 << 63 or not 1 <= limit <= _PAGE_SIZE:
+            raise ValueError("Invalid job page")
+        with self._lock:
+            return [json.loads(state) for (state,) in self._db.execute(
+                "SELECT state FROM dispatch WHERE batch_id=? ORDER BY rowid LIMIT ? OFFSET ?",
+                (batch_id, limit, offset),
+            )]
+
     def dispatches(self, batch_id: str, *, active_only: bool = False) -> list[tuple[list[int], dict]]:
         with self._lock:
             return [(json.loads(indices), json.loads(state)) for indices, state in self._db.execute(
@@ -475,7 +484,8 @@ class BatchJournal:
                 "AND json_extract(CAST(response AS TEXT),'$.response.id')=?", (response_id,),
             )
 
-    def commit_rows(self, batch_id: str, results: Sequence[RowResult], *, dispatch: dict | None = None) -> None:
+    def commit_rows(self, batch_id: str, results: Sequence[RowResult], *,
+                    dispatch: dict | None = None, local_status: str | None = None) -> None:
         with self._lock, self._transaction("rows"):
             batch = self._require(batch_id)
             if batch.status != "in_progress" or not results:
@@ -488,6 +498,14 @@ class BatchJournal:
                     (batch_id, json.dumps([r.ordinal for r in results]), _encode(dispatch)),
                 ).rowcount:
                     raise JournalError("Stale or incomplete worker result")
+            if local_status is not None:
+                if dispatch or local_status not in ("succeeded", "failed"):
+                    raise JournalError("Invalid local group")
+                self._db.execute(
+                    "INSERT INTO dispatch(batch_id,ordinals,state,committed) VALUES(?,?,?,1)",
+                    (batch_id, json.dumps([r.ordinal for r in results]),
+                     _encode(dict(phase="terminal", status=local_status, local=True))),
+                )
             size = 0
             for row in results:
                 result = _encode(row.result)

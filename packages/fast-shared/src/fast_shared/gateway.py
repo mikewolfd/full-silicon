@@ -21,7 +21,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import importlib.util
 import json
-import math
 import os
 from pathlib import Path
 import plistlib
@@ -30,7 +29,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from typing import Any, Callable, Literal
 import urllib.error
 import urllib.request
@@ -692,6 +690,10 @@ class UnifiedModelGateway:
         prefix_disk_dir: str | Path | None = None,
         prefix_disk_budget_mb: int = 2048,
         batch_storage_dir: str | Path | None = None,
+        batch_job_views: bool = False,
+        batch_concurrency: int = 1,
+        batch_chunks_per_job: int = 1,
+        batch_chunk_size: int = 32,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         enable_anthropic: bool = True,
         enable_responses: bool = True,
@@ -837,6 +839,10 @@ class UnifiedModelGateway:
             model_aliases=self.model_aliases,
             model_metadata=self.model_metadata,
             batch_storage_dir=batch_storage_dir,
+            batch_job_views=batch_job_views,
+            batch_concurrency=batch_concurrency,
+            batch_chunks_per_job=batch_chunks_per_job,
+            batch_chunk_size=batch_chunk_size,
             fast_worker_executor=self.fast_worker_executor,
             model_batch_targets=self.model_batch_targets,
             cors_allowed_origins=cors_allowed_origins,
@@ -1033,6 +1039,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         prefix_disk_dir=args.prefix_disk_dir,
         prefix_disk_budget_mb=args.prefix_disk_budget_mb,
         batch_storage_dir=args.batch_storage_dir,
+        batch_job_views=args.batch_job_views,
+        batch_concurrency=args.batch_concurrency,
+        batch_chunks_per_job=args.batch_chunks_per_job,
+        batch_chunk_size=args.batch_chunk_size,
         enable_anthropic=(not args.no_anthropic),
         enable_responses=(not args.no_responses),
         enable_batches=(not args.no_batches),
@@ -1111,6 +1121,11 @@ def _add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--allow-downloads", action="store_true", help="Allow lazy workers to fetch missing HF weights")
     p.add_argument("--prefix-disk-dir", default=None, help="Optional L2 PrefixDiskStore root directory")
     p.add_argument("--prefix-disk-budget-mb", type=int, default=2048, help="Per-model PrefixDiskStore budget in MiB")
+    p.add_argument("--batch-job-views", action="store_true", help="Enable private loopback batch job pages")
+    p.add_argument("--batch-concurrency", type=int, choices=(1, 2), default=1, help="Maximum active durable batches")
+    p.add_argument("--batch-chunks-per-job", type=int, choices=(1, 2, 4), default=1,
+                   help="Maximum compatible chunks per local worker job")
+    p.add_argument("--batch-chunk-size", type=int, default=32, help="Generation prompts per chunk (1-32)")
     p.add_argument("--batch-storage-dir", default=None, help="Optional persistent directory for /v1/files & batches")
     p.add_argument(
         "--batch-executor",
@@ -1251,6 +1266,11 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
         prog_args.extend(["--prefix-disk-budget-mb", str(args.prefix_disk_budget_mb)])
     if getattr(args, "batch_storage_dir", None):
         prog_args.extend(["--batch-storage-dir", str(Path(args.batch_storage_dir).expanduser().resolve())])
+    if getattr(args, "batch_job_views", False):
+        prog_args.append("--batch-job-views")
+    for opt in ("batch_concurrency", "batch_chunks_per_job", "batch_chunk_size"):
+        if getattr(args, opt, None) is not None:
+            prog_args.extend(["--" + opt.replace("_", "-"), str(getattr(args, opt))])
     prog_args.extend(["--batch-executor", str(args.batch_executor)])
     if getattr(args, "fast_worker_url", None):
         prog_args.extend(["--fast-worker-url", str(args.fast_worker_url)])
