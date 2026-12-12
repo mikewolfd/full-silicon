@@ -9,18 +9,18 @@ import pytest
 from scripts import check_workload_routes as routes
 
 
-def _result(monkeypatch, case, parts, finish="stop", *, status=200, done=True, **options):
+def _result(monkeypatch, case, parts, finish="stop", *, status=200, done=True, receipt=None, **options):
     stream = case.startswith("stream")
     if status != 200:
         raw = b'{"error":{"message":"unsupported option"}}'
     elif stream:
         events = [{"choices": [{"delta": chunk, "finish_reason": None}]} for chunk in parts]
-        events.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+        events.append({"choices": [{"delta": {}, "finish_reason": finish}], "serving": receipt})
         raw = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
         if done:
             raw += b"data: [DONE]\n\n"
     else:
-        raw = json.dumps({"choices": [{"message": parts[0], "finish_reason": finish}]}).encode()
+        raw = json.dumps({"choices": [{"message": parts[0], "finish_reason": finish}], "stats": {"serving": receipt}}).encode()
     response = BytesIO(raw)
     response.status = status
     response.getheader = lambda name, default: "application/json"
@@ -58,3 +58,15 @@ def test_partial_tool_call_does_not_count(monkeypatch):
     parts.append({"tool_calls": [{"function": {"arguments": "7}"}}]})
     assert _result(monkeypatch, "stream-tool", parts, "length", **opts)["status"] == "FAIL"
     assert _result(monkeypatch, "stream-tool", parts, "tool_calls", **opts)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("case", ["schema", "stream-schema"])
+def test_grammar_and_drafting_are_checked_at_dispatch(monkeypatch, case):
+    parts = [{"content": '{"code":"ok"}'}]
+    receipt = {"worker_pid": 9, "effective": {"json_schema": True, "speculative": False}}
+    row = _result(monkeypatch, case, parts, receipt=receipt, speculative=False)
+    assert row["worker_pid"] == 9 and row["status"] == "PASS"
+    receipt["effective"].pop("speculative")
+    assert _result(monkeypatch, case, parts, receipt=receipt, speculative=False)["status"] == "FAIL"
+    receipt["effective"].pop("json_schema")
+    assert _result(monkeypatch, case, parts, receipt=receipt)["status"] == "FAIL"

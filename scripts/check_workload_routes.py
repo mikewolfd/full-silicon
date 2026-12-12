@@ -82,8 +82,9 @@ def _check(gateway, spec, case, *, values=("ok", "blue"), **options):
         output = "".join(parts)
         row.update(chunks=len(parts), finish=finish)
         # No prompts, generated content, reasoning or tool arguments in the report.
-        info = (body.get(spec.extra_key) or {}).get("serving") or {}
-        for key in ("route", "delivery", "fallback_reason", "queue_ms"):
+        info = body.get("serving") or (body.get(spec.extra_key) or {}).get("serving") or {}
+        for key in ("worker_pid", "route", "delivery", "fallback_reason", "queue_ms", "service_ms",
+                    "completion_tokens_per_sec", "requested", "effective"):
             if key in info:
                 row[key] = info[key]
         if "tool_choice" in options:
@@ -97,6 +98,14 @@ def _check(gateway, spec, case, *, values=("ok", "blue"), **options):
         else:
             expected = "BA" if "stop" in options else "BANANA"
             valid = output.strip() == expected and finish == "stop"
+        if info:
+            effective = info.get("effective", {})
+            if schema and effective.get("json_schema") is not True:
+                row["error"] = "missing_schema"
+                valid = False
+            if options.get("speculative") is False and effective.get("speculative") is not False:
+                row["error"] = "draft_setting_unconfirmed"
+                valid = False
         row["status"] = "PASS" if valid else "FAIL"
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, IndexError) as exc:
         row["error"] = type(exc).__name__
@@ -119,6 +128,8 @@ def probe(spec, *, rotate=False):
                     previous = manager.generation
                     row = _check(gateway, spec, first, **options)
                     st = manager.status()
+                    if row.get("worker_pid") != st["worker_pid"] and row["status"] == "PASS":
+                        row.update(status="FAIL", error="worker_identity")
                     row.update(phase=phase, generation=st["generation"], worker_pid=st["worker_pid"])
                     if not st["worker_pid"] or st["generation"] <= previous:
                         row.update(status="FAIL", error="no_fresh_worker")
