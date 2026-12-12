@@ -3731,6 +3731,17 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
         buf_overrides=vp_ov,
     )
     ctx.capture_one(
+        "vpack_packed10_dense_rerank_d1024",
+        vp._vpack_packed10,
+        lambda: vp._vpack_packed10._metal_kernel(1024),
+        hot_path="vpack packed10 dense rerank",
+        t_metal="float",
+        buf_overrides={
+            "q": "const device half*", "ids": "const device uint*", "high": "const device char*",
+            "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
+        },
+    )
+    ctx.capture_one(
         "gw1b_maxsim_batch_u4_max",
         vp,
         lambda: vp._build_gw1b_maxsim_batch_kernel(512, agg_max=True),
