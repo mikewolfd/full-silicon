@@ -4330,6 +4330,7 @@ def _run_llm_worker(
                     "completion_tokens": tot_ext_comp,
                     "completion_tokens_per_sec": round(tot_ext_comp / max(wall7, 1e-6), 2),
                     "mask_fallbacks": tot_ext_fb,
+                    "mask_fallback_rate": tot_ext_fb / max(1, tot_ext_comp),
                     "memory_guard_tripped": guard_tripped,
                     **model_settings,
                 }

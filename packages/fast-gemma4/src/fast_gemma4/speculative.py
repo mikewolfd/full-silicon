@@ -1166,7 +1166,7 @@ def run_decode_session_suffix_b1(
     drafter.begin_request(doc_prompt)
     synced_len = len(doc_prompt)
 
-    matcher = grammar.new_matcher() if grammar is not None else None
+    matcher, json_layout = new_doc_matcher(grammar)
     gen_toks: list[int] = []
     ctx: list[int] = [int(t) for t in doc_prompt]
     queue: collections.deque[int] = collections.deque()
@@ -1533,6 +1533,7 @@ def run_decode_session_suffix_b1(
         "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
         "used_speculative": True,
         "speculative_backend": "session_suffix_linear",
+        "per_item_json_layout": [json_layout],
         "k0_steps": k0_steps,
         "spec_verify_calls": spec_verify_calls,
         "total_draft_proposed": total_draft_proposed,
@@ -1636,7 +1637,7 @@ def run_decode_suffix_mtp_cascade_b1(
         _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
     )
 
-    matcher = grammar.new_matcher() if grammar is not None else None
+    matcher, json_layout = new_doc_matcher(grammar)
     slot_idx = mx.array([0], dtype=mx.int32)
     off_cur = init_off.reshape(1).astype(mx.int32)
 
@@ -2270,6 +2271,7 @@ def run_decode_suffix_mtp_cascade_b1(
         "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
         "used_speculative": bool(suffix_drafter is not None or mtp_drafter is not None),
         "speculative_backend": backend_name,
+        "per_item_json_layout": [json_layout],
         "k0_steps": router.k0_steps,
         "hysteresis_suppressed_steps": router.hysteresis_suppressed_steps,
         "suffix_verify_calls": router.suffix_verify_calls,
@@ -2513,6 +2515,7 @@ def run_decode_rolling(
     ane_cohorts = 0
     ane_busy_sec = 0.0
     ane_nan_fallbacks = 0
+    ane_covered_tokens = 0
     gpu_boot_cohorts = 0
 
     stop_event = threading.Event()
@@ -2818,6 +2821,7 @@ def run_decode_rolling(
                 mx.clear_cache()
 
     def _admit_ane_cohort(item: dict[str, Any], target_slots: list[int]) -> None:
+        nonlocal ane_covered_tokens
         nonlocal prefill_sec, decode_sec, llm_steps, ane_cohorts, ane_busy_sec, ane_nan_fallbacks, peak_active_slots
         peak_active_slots = max(peak_active_slots, B_slots - len(free_slots))
         tp0 = time.perf_counter()
@@ -2843,6 +2847,7 @@ def run_decode_rolling(
             )
             ane_nan_fallbacks += 1
             covered = [0] * K
+        ane_covered_tokens += sum(int(n) for n in covered)
 
         l_sys_i = int(cache["l_sys"])
         # Finish on the GPU whatever suffix the ANE chunks did not cover.
@@ -3243,6 +3248,7 @@ def run_decode_rolling(
             "decode_tok_s": tot_gen / max(decode_sec, 1e-9),
             "used_speculative": False,
             "used_ane_ring": active_ane_ring is not None,
+            "ane_covered_tokens": ane_covered_tokens,
             "ane_cohorts": ane_cohorts,
             "ane_busy_sec": ane_busy_sec,
             "ane_nan_fallbacks": ane_nan_fallbacks,

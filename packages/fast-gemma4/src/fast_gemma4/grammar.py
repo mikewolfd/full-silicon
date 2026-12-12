@@ -77,12 +77,12 @@ class GrammarHelper(_BaseGrammarHelper):
         return m
 
 
-def new_doc_matcher(helper: Any, index: int) -> tuple[Any, str | None]:
+def new_doc_matcher(helper: Any, index: int | None = None) -> tuple[Any, str | None]:
     """Open a matcher and identify the JSON layout from its compiler settings."""
     if helper is None:
         return None, None
     by_doc = getattr(helper, "new_matcher_for_doc", None)
-    if callable(by_doc):
+    if index is not None and callable(by_doc):
         # A custom dispatcher may substitute a different grammar for this document.
         return by_doc(index), None
     matcher = helper.new_matcher()

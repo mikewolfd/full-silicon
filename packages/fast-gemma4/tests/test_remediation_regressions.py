@@ -275,16 +275,18 @@ def test_p0_ane_nan_inf_detection_and_gpu_fallback_cpu() -> None:
 
     bad_chunk = np.full((1, 1, 1, ANE_CHUNK_S, 256), np.nan, dtype=np.float16)
     good_chunk = np.ones((1, 1, 1, ANE_CHUNK_S, 256), dtype=np.float16)
+    ane_res = {"chunks": {0: ([0], [3], bad_chunk, good_chunk, good_chunk, good_chunk)}, "covered": [3]}
     cache = {"batch_size": 1, "layers": [{"k": mx.zeros((1, 8, 1, 4)), "v": mx.zeros((1, 8, 1, 4))}]}
     with pytest.warns(RuntimeWarning, match="Non-finite"):
         ingest_ane_finish_tail_and_last(
             _FallbackModel(),  # type: ignore[arg-type]
             cache,
             [[1, 2, 3, 4]],
-            {"chunks": {0: ([0], [3], bad_chunk, good_chunk, good_chunk, good_chunk)}, "covered": [3]},
+            ane_res,
             lcp=0,
         )
     assert ingested_calls == 0
+    assert ane_res["covered_tokens_used"] == 0
     assert gpu_steps == 3  # All 3 prefix tokens recomputed cleanly on GPU!
 
     # run_decode_rolling `_admit_ane_cohort` falls back to GPU prefill (`start_s0=0`) when scattered k_s has NaN
@@ -353,6 +355,7 @@ def test_p0_ane_nan_inf_detection_and_gpu_fallback_cpu() -> None:
                 ane_cohort_size=1,
             )
     assert roll_out["ane_nan_fallbacks"] == 1
+    assert roll_out["ane_covered_tokens"] == 0
     assert gpu_fallback_starts == [0]
 
 

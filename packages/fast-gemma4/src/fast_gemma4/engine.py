@@ -3706,6 +3706,7 @@ class FastGemma4Engine:
             tot_dec_sec = 0.0
             tot_out_toks = 0
             tot_ff_toks = 0
+            tot_mask_fallbacks = 0
             any_spec_used = False
             rolling_used = False
             used_ane_ring_flag = False
@@ -3841,6 +3842,9 @@ class FastGemma4Engine:
 
                     tp0 = time.perf_counter()
                     lg0, ob0, _, _, _ = ingest_ane_finish_tail_and_last(self.model, cache, sufs_w, ane_cur, lcp)
+                    extra_roll_stats["ane_covered_tokens"] = extra_roll_stats.get("ane_covered_tokens", 0) + int(
+                        ane_cur.get("covered_tokens_used", 0)
+                    )
                     tot_pre_sec += time.perf_counter() - tp0
 
                     # Overlap next wave's CPU+ANE prefill concurrently while GPU decodes current wave!
@@ -3864,6 +3868,7 @@ class FastGemma4Engine:
                     tot_dec_sec += dec_res["decode_sec"]
                     tot_out_toks += dec_res["tot_out_tok"]
                     tot_ff_toks += dec_res["ff_tokens"]
+                    tot_mask_fallbacks += int(dec_res.get("mask_fallbacks", 0))
                     for r, doc_i in enumerate(w_docs):
                         all_gen_toks[doc_i] = dec_res["gen_toks"][r]
 
@@ -4105,6 +4110,7 @@ class FastGemma4Engine:
                     tot_dec_sec += dec_res["decode_sec"]
                     tot_out_toks += dec_res["tot_out_tok"]
                     tot_ff_toks += dec_res["ff_tokens"]
+                    tot_mask_fallbacks += int(dec_res.get("mask_fallbacks", 0))
                     if "ff_jump_steps" in dec_res:
                         extra_roll_stats["ff_jump_steps"] = extra_roll_stats.get("ff_jump_steps", 0) + int(
                             dec_res.get("ff_jump_steps", 0)
@@ -4268,6 +4274,7 @@ class FastGemma4Engine:
                 tot_out_toks = roll_res["tot_out_tok"]
                 tot_ff_toks = roll_res["ff_tokens"]
                 used_ane_ring_flag = bool(roll_res.get("used_ane_ring", False))
+                tot_mask_fallbacks = roll_res["mask_fallbacks"]
                 extra_roll_stats = {
                     "per_item_json_layout": roll_res.get("per_item_json_layout"),
                     "slot_kv_i8": roll_res.get("slot_kv_i8"),
@@ -4277,8 +4284,8 @@ class FastGemma4Engine:
                     "ff_early14_steps": roll_res["ff_early14_steps"],
                     "ff_jump_steps": int(roll_res.get("ff_jump_steps", 0)),
                     "ff_jump_tokens": int(roll_res.get("ff_jump_tokens", 0)),
-                    "mask_fallbacks": roll_res["mask_fallbacks"],
                     "used_ane_ring": used_ane_ring_flag,
+                    "ane_covered_tokens": int(roll_res.get("ane_covered_tokens", 0)),
                     "ane_cohorts": int(roll_res.get("ane_cohorts", 0)),
                     "ane_busy_sec": float(roll_res.get("ane_busy_sec", 0.0)),
                     "ane_nan_fallbacks": int(roll_res.get("ane_nan_fallbacks", 0)),
@@ -4339,7 +4346,8 @@ class FastGemma4Engine:
             peak_gb = mx.get_peak_memory() / (1024**3)
             stats = {
                 "mode_requested": eff_mode,
-                "mode_used": "hetero_ane_gpu" if (used_ane_wave or used_ane_ring_flag) else "gpu",
+                "mode_used": "hetero_ane_gpu" if extra_roll_stats.get("ane_covered_tokens") else "gpu",
+                "mask_fallbacks": tot_mask_fallbacks,
                 "rolling": rolling_used,
                 "kv_i8": actual_kv_i8_used,
                 "speculative": any_spec_used,

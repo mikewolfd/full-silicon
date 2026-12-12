@@ -48,6 +48,7 @@ def run(tmp_path, monkeypatch):
 
     def generate(prompts, *, per_doc_grammars, batch_size, **kwargs):
         stats = dict(docs=len(prompts), b_slots=batch_size, peak_active_slots=batch_size, mode_used="gpu",
+                     mask_fallbacks=1, completion_tokens=10,
                      slot_kv_i8=True, speculative=False, per_item_json_layout=[])
         items = []
         for i, prompt in enumerate(prompts):
@@ -96,6 +97,7 @@ def test_actual_layout_change_and_unchanged_gpu_reach_scorer(run):
         assert _observed_change(row, {"gemma_json_layout"}, parsed) == {"gemma_json_layout": layout}
         seen.append(_observed_change(row, {"mode"}, parsed))
         diag = row["diagnostics"]
+        assert diag["mask_fallback_rate"] == 0.1
         assert diag["request_count"] == 1 and diag["delivery"] == "buffered"
         assert 0 < diag["first_useful_seconds"][0] <= row["wall_sec"]
     assert seen == [{"mode": "gpu"}] * 4
@@ -164,6 +166,7 @@ def test_real_slot_refills_observe_cache_and_occupancy(monkeypatch, width):
     assert result["peak_active_slots"] == result["b_slots"] == width
     assert sorted(admitted) == list(range(19))
     assert result["slot_kv_i8"] is False
+    assert result["ane_covered_tokens"] == 0
     assert result["per_item_json_layout"] == [None] * 19
 
 
