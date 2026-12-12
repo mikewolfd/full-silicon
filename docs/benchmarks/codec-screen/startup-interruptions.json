@@ -1,0 +1,157 @@
+{
+  "source": "d97903a96e6fa5003700144dc8eeaec82339a688",
+  "tree": "776f58a3652c159d5b40a7521e4a151172636183",
+  "client_fingerprint": "0.1.0+6c8bc6586cba",
+  "coordinator_fingerprint": "0.1.0+6af5bfd20ac4",
+  "submitted_files": 224,
+  "submitted_manifest_sha256": "76cfe74f4042aff89c1b7eec8e65b9da121111e9ae6fd5e78528fb3678c6dfcc",
+  "diagnostic_only": true,
+  "eligible": false,
+  "deployment_approved": false,
+  "model_loaded": false,
+  "observed_batch": null,
+  "launch_probe": {
+    "report_sha256": "cefd55c19d422a61f03a902a633a08399193ce40c3f4c7616af7b56ade022f0f",
+    "receipt_sha256": "c0b3da55fc55a075678c6476f6cd92a40e2957c0c30ba49c9496696db2cfc22d",
+    "first_claim_path": true,
+    "env_attempt": null,
+    "env_fence": null,
+    "has_coordinator": false,
+    "receipt_attempt": 1,
+    "receipt_fence": 1
+  },
+  "quiet_check": {
+    "report_sha256": "d1a1168e8a8abd0c00b06b971486c9ca66b950cd0493f5d90a4111c12a55e10b",
+    "receipt_sha256": "9316c641b84b870361021f3ab109093c6a23a86641e12434590e208ca7aa799b",
+    "live_scans": 67,
+    "seconds": 30.225971541018225,
+    "wired_samples": 86,
+    "scheduler_ticks": 10
+  },
+  "observations": [
+    {
+      "report_sha256": "bca623b5aff4d5fe3ae1a0e335fee180702a4f748be0947ff4984a190fd71f1e",
+      "receipt_sha256": "f3aed085374f5416fca241c13b936b27d4acc5cdc78d5c01c570a7c20c90aeb9",
+      "purpose": "aborted_block_first_arm",
+      "reasons": [
+        "live_contention",
+        "interrupted"
+      ],
+      "category": [
+        "os_indexing_or_backup"
+      ],
+      "fully_sampled_shards": 7,
+      "worker_state": "failed",
+      "live_scans": 11,
+      "scheduler_ticks": 1,
+      "scheduler_contended_ticks": 1,
+      "lock": {
+        "finalized": true,
+        "inherited": true,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_start": 19.553
+      },
+      "wired_samples": 10,
+      "pressure": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        }
+      },
+      "child": [
+        {
+          "phase": "imports",
+          "suppressed": false,
+          "read_bytes": 0,
+          "written_bytes": 7356416,
+          "pyc_files": 75,
+          "active_bytes": null
+        },
+        {
+          "phase": "start",
+          "suppressed": false,
+          "read_bytes": 0,
+          "written_bytes": 10002432,
+          "pyc_files": null,
+          "active_bytes": 0
+        },
+        {
+          "phase": "sampled",
+          "suppressed": false,
+          "read_bytes": 0,
+          "written_bytes": 10002432,
+          "pyc_files": 103,
+          "active_bytes": 0
+        }
+      ]
+    },
+    {
+      "report_sha256": "02fd4cfec876e30d85db762aa84c500e408ea6368d9226fb3f9e3f2f465e4fe1",
+      "receipt_sha256": "89444f5bf9abda79b9c3bc13265141aeb616c7d54abbd4a0ae5ac61719590954",
+      "purpose": "standalone_suppression",
+      "reasons": [
+        "live_contention",
+        "interrupted"
+      ],
+      "category": [
+        "browser"
+      ],
+      "fully_sampled_shards": 7,
+      "worker_state": "failed",
+      "live_scans": 30,
+      "scheduler_ticks": 3,
+      "scheduler_contended_ticks": 0,
+      "lock": {
+        "finalized": true,
+        "inherited": true,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_start": 19.553
+      },
+      "wired_samples": 27,
+      "pressure": {
+        "start": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        },
+        "end": {
+          "used_bytes": 645529600,
+          "pageouts": 19117,
+          "swapouts": 9703132
+        }
+      },
+      "child": [
+        {
+          "phase": "imports",
+          "suppressed": true,
+          "read_bytes": 0,
+          "written_bytes": 0,
+          "pyc_files": 0,
+          "active_bytes": null
+        },
+        {
+          "phase": "start",
+          "suppressed": true,
+          "read_bytes": 0,
+          "written_bytes": 0,
+          "pyc_files": null,
+          "active_bytes": 0
+        },
+        {
+          "phase": "sampled",
+          "suppressed": true,
+          "read_bytes": 0,
+          "written_bytes": 0,
+          "pyc_files": 0,
+          "active_bytes": 0
+        }
+      ]
+    }
+  ]
+}

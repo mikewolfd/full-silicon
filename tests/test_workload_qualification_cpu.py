@@ -432,3 +432,27 @@ def test_qualification_needs_real_checkpoint_and_resolved_mode():
         assert q.qualify(manifest, aa, ab)["verdict"] == "UNVERIFIED"
     diag["effective_options"]["mode"] = "ane"
     assert q.qualify(manifest, aa, ab)["verdict"] == "PASS"
+
+
+def test_qualification_keeps_observed_hashes_through_calibration_and_trial():
+    import hashlib
+
+    def digest(item):
+        return hashlib.sha256(item.encode()).hexdigest()
+
+    aa, ab = _receipt(1, 1.0), _receipt(2, 1.2)
+    for run in (aa, ab):
+        for row in run["expected_manifest"]["expected"]:
+            row["case_sha256"] = digest(row["case"])
+        for parent in run["results"]:
+            for leg in parent["child_records"]:
+                diag = leg["diagnostics"]
+                diag["case_sha256"] = list(map(digest, diag["item_ids"]))
+    manifest = aa["expected_manifest"]
+    assert not q.qualify(manifest, aa, ab)["failures"]
+    for run in (aa, ab):
+        hashes = run["results"][1]["child_records"][-1]["diagnostics"]["case_sha256"]
+        hashes.reverse()
+        result = q.qualify(manifest, aa, ab)
+        assert result["verdict"] == "FAIL" and "case_sha256" in str(result["failures"])
+        hashes.reverse()

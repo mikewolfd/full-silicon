@@ -7,6 +7,7 @@ from collections import Counter
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import shlex
 from typing import Mapping
@@ -44,6 +45,24 @@ def pack_identity(codec, directory, *, verify=False):
                     raise ValueError(f"{codec} pack checksum failed at layer {key}")
         files[key] = (rel, digest, info.st_size, info.st_mtime_ns, info.st_ino)
     return fingerprint([body, files, receipt["revision"]])
+
+
+def calibration_hash(directory=None):
+    """The original Q4 screen uses weight-only conversion without calibration data."""
+    if directory is None:
+        return fingerprint({"calibration": "none"})
+    receipt = json.loads((worker_model(directory).parent / "receipt.json").read_text())
+    if "calibration_sha256" not in receipt:
+        # The archived paired conversion predates this field. Only its exact
+        # source and complete layer hashes establish the weight-only recipe.
+        archived = json.loads((REPO_ROOT / "docs/benchmarks/codec-screen/packs.json").read_text())
+        if all(receipt.get(key) == archived[key] for key in ("revision", "layers", "sha256")):
+            return calibration_hash()
+        raise ValueError("pack receipt lacks calibration identity")
+    digest = receipt["calibration_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid calibration identity")
+    return digest
 
 
 def check_qwen4_slots(capacity_bytes: int, requested: int | None) -> None:
@@ -178,6 +197,10 @@ class Run:
                                                 "allow_contended", "dry_run", "compare", "rebuild_manifest")):
             raise ValueError("qualification requires live paired runs with all scores, guards and gates enabled")
         self.manifest = manifest_for(args)
+        if "policy" in self.manifest and not all(
+            key in self.manifest for key in ("scenario", "calibration_sha256", "case_sha256", "required_fields")
+        ):
+            raise ValueError("freeze current Qwen4 case and calibration evidence before launching")
         self.path = Path(args.json_out).expanduser()
         if self.path.resolve() == args.qualification_manifest.resolve():
             raise ValueError("qualification manifest cannot be the output path")
@@ -471,6 +494,7 @@ def check(manifest: dict, doc: dict) -> dict:
         from fast_shared.outcome_eval.qualification import rank_pair
 
         ranking = rank_pair(manifest, rows, lock_swap_delta_mib=swap)
+        ranking["execution_version"] = 2
         ranking["execution_host"] = {k: host.get(k) for k in ("chip", "macos_ver", "mlx_ver", "machine")}
         ranking["manifest_hash"] = fingerprint(manifest)
         ranking["snapshot_fingerprint"] = manifest["snapshot_fingerprint"]

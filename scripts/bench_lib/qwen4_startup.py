@@ -6,6 +6,7 @@ from functools import wraps
 import mmap
 import os
 import struct
+import subprocess
 from threading import Event, Thread
 import time
 from unittest.mock import patch
@@ -26,11 +27,12 @@ def monitor_wired(capacity_bytes):
             snap = sample_host_memory()
             amount = snap.wired_bytes
             if snap.host_mem_bytes == capacity_bytes and isinstance(amount, int) and not isinstance(amount, bool) and 0 < amount <= capacity_bytes:
+                evidence["last_sample_ns"] = time.monotonic_ns()
                 evidence["samples"] += 1
                 evidence["peak_bytes"] = max(amount, evidence["peak_bytes"] or 0)
                 return
-        except OSError:
-            pass
+        except Exception:
+            pass  # An unavailable reading permanently invalidates this run.
         evidence["unavailable"] += 1
 
     def poll():
@@ -83,13 +85,20 @@ class Timeline:
         self.limit = limit
         self.events = []
 
-    def mark(self, phase, *, closing=False):
+    def mark(self, phase, *, closing=False, **fields):
         start = time.monotonic_ns()
-        vm = self.read_vm()
+        try:
+            vm = self.read_vm() or {}
+        except (OSError, subprocess.SubprocessError):
+            vm = {}
         stats = self.meter.snapshot(evict_mapped=False)
         point = pressure.sample()
+        try:
+            io = process_io()
+        except OSError:
+            io = None
         row = dict(
-            phase=phase, io=process_io(), start_ns=start, end_ns=time.monotonic_ns(), counters=point,
+            phase=phase, io=io, start_ns=start, counters=point,
             vm={k: vm.get(k) for k in (
                 "Pages free", "Pages speculative", "File-backed pages", "Pages wired down", "Compressions",
                 "Pages occupied by compressor", "Pageins", "Pageouts", "Swapouts",
@@ -98,12 +107,17 @@ class Timeline:
             peak=self.mx.get_peak_memory(), mapped=stats["mapped_files"]["model_bytes"],
             physical=stats["phys_footprint"]["phys_footprint_bytes"],
             physical_peak=stats["phys_footprint"]["lifetime_max_phys_footprint_bytes"],
-            combined_peak=stats["peak_combined_with_model_mapped_bytes"],
+            combined_peak=stats["peak_combined_with_model_mapped_bytes"], **fields,
         )
         self.events.append(row)
         issue = pressure.assess(dict(start=self.events[0]["counters"], end=point))[1]
         if not issue and len(self.events) > 1:
             issue = pressure.assess(dict(start=self.events[-2]["counters"], end=point))[1]
+        if not isinstance(io, dict) or any(
+            not isinstance(io.get(k), int) or isinstance(io[k], bool) or io[k] < 0
+            for k in ("read_bytes", "written_bytes")
+        ):
+            issue = "missing_process_io"
         if any(v is None for v in row["vm"].values()) or not stats["mapped_files"]["available"]:
             issue = "missing_memory_data"
         if not 0 < row["combined_peak"] <= self.limit:
@@ -113,6 +127,7 @@ class Timeline:
             issue = "host_wired_over_limit"
         if not closing and (not self.guard.armed or self.guard.check()[1]):
             issue = "device_guard"
+        row["end_ns"] = time.monotonic_ns()
         if issue:
             row["issue"] = issue
             if not closing:
@@ -150,38 +165,118 @@ def bypass_cache(path, previous):
         os.close(fd)
 
 
+class _LoaderTrace:
+    """Wrap only the checkpoint module's MLX binding in the diagnostic child."""
+
+    def __init__(self, loader, mark, uncached):
+        self.loader = loader
+        self.mx = loader.mx
+        self.mark = mark
+        self.uncached = uncached
+        self.pending = {}
+        self.components = {}
+        self.shard = None
+
+    def __getattr__(self, attr):
+        return getattr(self.mx, attr)
+
+    def _component(self, name):
+        key = self.loader._canonical(name)
+        match = self.loader._LAYER.match(key)
+        return match[0][:-1] if match else key.partition(".")[0]
+
+    def load(self, path, *args, **kwargs):
+        self.shard = os.path.basename(path)
+        self.mark("before.open_shard", shard=self.shard)
+        if self.uncached is not None:
+            previous = shard_fds(path)
+        shard = self.mx.load(path, *args, **kwargs)
+        if self.uncached is not None:
+            bypass_cache(path, previous)
+            self.uncached.append(self.shard)
+        # A partial eval includes at least one array from this shard. Keep
+        # identities only so skipped tensors can be released by the loader.
+        self.components = {id(array): self._component(name) for name, array in shard.items()}
+        self.mark("open_shard", shard=self.shard)
+        return shard
+
+    @contextmanager
+    def measure(self, operation, component, values, phase):
+        # These are logical tensor bytes. MLX and process counters measure
+        # actual allocations independently, including temporary conversions.
+        total = sum(int(array.nbytes) for array in values.values())
+        added = total - self.pending.get(component, 0)
+        tied_head = operation == "head" and component == "embed_tokens"
+        if not self.shard or added < 0:
+            raise StopProbe("invalid_component_trace")
+        fields = dict(shard=self.shard, component=component, operation=operation,
+                      component_bytes=total, new_bytes=0 if tied_head else added)
+        self.mark("before." + phase, boundary="before", pending_bytes=sum(self.pending.values()), **fields)
+        if operation == "partial":
+            yield
+            self.pending[component] = total
+        else:
+            # Final materialization can also eval a single dict of parameters.
+            # Restore the loader's original binding for all calls inside it.
+            with patch.object(self.loader, "mx", self.mx):
+                yield
+            if not tied_head:
+                self.pending.pop(component, None)
+        self.mark(phase, boundary="after", pending_bytes=sum(self.pending.values()), **fields)
+
+    def eval(self, *args, **kwargs):
+        # Final materializations bypass this proxy inside measure().
+        if len(args) != 1 or not isinstance(args[0], dict):
+            return self.mx.eval(*args, **kwargs)
+        matches = {self.components[id(a)] for a in args[0].values() if id(a) in self.components}
+        if len(matches) != 1:
+            raise StopProbe("unidentified_partial_component")
+        component = matches.pop()
+        with self.measure("partial", component, args[0], f"partial.{component}"):
+            return self.mx.eval(*args, **kwargs)
+
+
 @contextmanager
 def loader_events(mark, *, uncached=None):
     """Observe lazy shard opening and the boundaries that actually realize weights."""
     from fast_qwen4 import _checkpoint as loader, engine
 
+    trace = _LoaderTrace(loader, mark, uncached)
+    complete = loader._complete
+    finish_head = loader._finish_head
+
+    @wraps(complete)
+    def traced_complete(model, component, values, *args, **kwargs):
+        with trace.measure("complete", component, values, f"materialize.{component}"):
+            return complete(model, component, values, *args, **kwargs)
+
+    @wraps(finish_head)
+    def traced_head(model, values, names, *args, **kwargs):
+        component = trace._component(names["weight"])
+        with trace.measure("head", component, values, "head"):
+            return finish_head(model, values, names, *args, **kwargs)
+
     with ExitStack() as stack:
-        def wrap(module, attr, name, before=False):
+        def wrap(module, attr, name):
             fn = getattr(module, attr)
 
             @wraps(fn)
             def call(*args, **kwargs):
-                label = name if attr != "_complete" else f"{name}.{args[1]}"
-                if before:
-                    mark("before." + label)
-                change = uncached is not None and attr == "load"
-                if change:
-                    previous = shard_fds(args[0])
+                mark("before." + name)
                 result = fn(*args, **kwargs)
-                if change:
-                    bypass_cache(args[0], previous)
-                    uncached.append(os.path.basename(args[0]))
-                mark(label)
+                mark(name)
                 return result
 
             stack.enter_context(patch.object(module, attr, call))
 
-        wrap(engine.Qwen4Tokenizer, "__init__", "tokenizer", before=True)
-        wrap(loader, "_ple_tables", "ple", before=True)
-        wrap(loader, "_complete", "materialize")
-        wrap(loader, "_finish_head", "head")
-        wrap(loader.mx, "load", "open_shard", before=True)
+        wrap(engine.Qwen4Tokenizer, "__init__", "tokenizer")
+        wrap(loader, "_ple_tables", "ple")
+        stack.enter_context(patch.object(loader, "mx", trace))
+        stack.enter_context(patch.object(loader, "_complete", traced_complete))
+        stack.enter_context(patch.object(loader, "_finish_head", traced_head))
         yield
+        if trace.pending:
+            raise StopProbe("unfinished_component_trace")
 
 
 def _resident_pages(fd, offset, length, page_bytes):
@@ -296,10 +391,22 @@ def run(args, read_vm):
     guard.arm()
     cap = strict.host_metadata()["capacity_bytes"]
     timeline = Timeline(meter, guard, mx, read_vm, cap * 78 // 100)
-    mark = timeline.mark
+    progress = getattr(args, "progress", None)
+
+    def mark(phase, **kwargs):
+        timeline.mark(phase, **kwargs)
+        if progress and phase != "idle":
+            row = timeline.events[-1]
+            if not row.get("issue"):
+                progress(phase, row["io"], row["active"])
+
     data = dict(events=timeline.events, page_bytes=os.sysconf("SC_PAGE_SIZE"), **strict.model_identity(root))
+    lines = guard.lines
+    data["device_guard_lines"] = list(lines) if lines else None
     try:
         mark("start")
+        if args.probe == "startup" and not args.sample_residency:
+            raise StopProbe("residency_required")
         if args.sample_residency:
             try:
                 data["residency"] = sample_residency(root, mark)
@@ -307,6 +414,10 @@ def run(args, read_vm):
                 raise StopProbe("residency_unavailable") from exc
             if strict.model_identity(root)["snapshot_fingerprint"] != data["snapshot_fingerprint"]:
                 raise StopProbe("snapshot_changed")
+            if progress:
+                # Tag the last residency measurement with the post-sampling cache count.
+                row = timeline.events[-1]
+                progress("sampled", row["io"], row["active"])
         if args.probe == "read":
             data["read_bytes"] = read_control(root, mark)
         elif args.probe == "control":
@@ -316,7 +427,24 @@ def run(args, read_vm):
         else:
             with ExitStack() as stack:
                 uncached = data.setdefault("uncached", []) if args.nocache else None
-                with loader_events(mark, uncached=uncached):
+                worker_limit = getattr(args, "process", {}).get("safe_wired_limit_bytes")
+                ceiling = min(cap * 80 // 100, worker_limit or cap)
+
+                def mark_load(phase, **fields):
+                    if phase in ("before.tokenizer", "before.open_shard", "loaded"):
+                        limit = data["wired_limit_bytes"] = runtime._WIRED_LIMIT
+                        if not isinstance(limit, int) or isinstance(limit, bool) or not 0 < limit <= ceiling:
+                            raise StopProbe("invalid_wired_limit")
+                    mark(phase, **fields)
+
+                with loader_events(mark_load, uncached=uncached):
+                    if args.probe == "startup":
+                        from .qwen4_admission import require_admission
+
+                        try:
+                            require_admission(args, data)
+                        except ValueError as exc:
+                            raise StopProbe(str(exc)) from exc
                     engine = stack.enter_context(FastQwen4Engine(
                         root, local_files_only=True, load_mtp=False, cold_expert_offload_ratio=0.0,
                         kv_mode="bf16", indexer_mode="bf16", gdn_state_mode="fp32", fp32_router=True,
@@ -324,10 +452,9 @@ def run(args, read_vm):
                     ))
                 if args.nocache and not uncached:
                     raise StopProbe("no_reader_observed")
-                mark("loaded")
-                data["wired_limit_bytes"] = runtime._WIRED_LIMIT
-                if not 0 < (data["wired_limit_bytes"] or 0) <= cap * 80 // 100:
-                    raise StopProbe("invalid_wired_limit")
+                if not any(e.get("operation") == "complete" and e["boundary"] == "after" for e in timeline.events):
+                    raise StopProbe("no_component_observed")
+                mark_load("loaded")
                 mx.synchronize()
                 mark("synchronized")
                 data["offload_ratio"] = engine.model._cold_expert_offload_ratio

@@ -1,6 +1,5 @@
 """Untimed, isolated Qwen4 diagnostics. Never authorizes a deployment or a ranking."""
 
-import argparse
 import json
 import os
 from pathlib import Path
@@ -9,12 +8,43 @@ import subprocess
 import sys
 import time
 
-from bench_lib import pressure, strict
-from bench_lib.qwen4_startup import monitor_wired, wired_issue
-from fast_shared.bench import (
-    DeviceMemoryGuard, FourBucketMemoryProbe, locked_swap_window,
-    run_isolated_json_worker, write_worker_json,
-)
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGES = ("fast_worker", "fast_shared", "fast_qwen4")
+SOURCE_DIRS = (ROOT / "scripts", *(ROOT / "packages" / name.replace("_", "-") / "src" for name in PACKAGES))
+
+
+def early_io():
+    """Sample Darwin rusage_info_v4 before importing bench_lib, NumPy or any project modules."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    import struct
+
+    buf = ctypes.create_string_buffer(512)
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+    if lib.proc_pid_rusage(os.getpid(), 4, ctypes.byref(buf)):
+        raise OSError("early process I/O counters unavailable")
+    reads, writes = struct.unpack_from("=QQ", buf, 144)
+    return dict(read_bytes=reads, written_bytes=writes)
+
+
+def pyc_count():
+    return sum(1 for directory in SOURCE_DIRS for _ in directory.rglob("*.pyc"))
+
+
+def start_process():
+    io_early = early_io()
+    before = pyc_count()
+    from bench_lib.qwen4_admission import process_identity
+
+    return dict(io_early=io_early, pyc_before=before, **process_identity(ROOT, SOURCE_DIRS, PACKAGES))
+
+
+def write_report(path, report):
+    with path.open("x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(report, stream, indent=2)
+        stream.write("\n")
 
 
 def snapshot():
@@ -60,6 +90,7 @@ def intent_cases(fresh=False):
 
 
 def intent_check(engine, guard, args):
+    from bench_lib import strict
     import benchmark_outcomes as bench
     import mlx.core as mx
 
@@ -101,6 +132,8 @@ def diagnose(args):
 
         return run(args, snapshot)
 
+    from bench_lib import strict
+    from fast_shared.bench import DeviceMemoryGuard, FourBucketMemoryProbe
     from fast_qwen4.engine import FastQwen4Engine
     import mlx.core as mx
 
@@ -147,9 +180,13 @@ def diagnose(args):
 
 
 def main():
+    # run_isolated_json_worker appends this flag to the fresh interpreter.
+    process = start_process() if "--worker-out-file" in sys.argv else None
+    import argparse
+
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("model", type=Path)
-    cli.add_argument("--probe", choices=["idle", "load", "intent", "control", "startup", "read", "actions"], required=True)
+    cli.add_argument("model", type=Path, nargs="?")
+    cli.add_argument("--probe", choices=["process", "idle", "load", "intent", "control", "startup", "read", "actions"], required=True)
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--worker-out-file", type=Path)
     cli.add_argument("--batch", type=int, choices=(1, 2, 4, 6, 8, 16), default=1)
@@ -158,10 +195,19 @@ def main():
     cli.add_argument("--offload", type=float, choices=(0.0, 0.5), default=0.0)
     cli.add_argument("--sample-residency", action="store_true",
                      help="measure cached checkpoint pages before control or startup")
+    cli.add_argument("--admission", type=Path, help="reviewed startup admission record")
+    cli.add_argument("--admission-digest", help="frozen admission file SHA-256")
     cli.add_argument("--nocache", action="store_true", help="isolate file caching on the lazy MLX reader")
     cli.add_argument("--fresh", action="store_true", help="use standard tool cases outside medium-2m")
     args = cli.parse_args()
-    if args.probe in ("idle", "control", "startup", "read", "actions") and args.offload:
+    if args.probe == "startup":
+        if not args.sample_residency or not args.admission or not args.admission_digest:
+            cli.error("startup requires --sample-residency, --admission and --admission-digest")
+    elif args.admission or args.admission_digest:
+        cli.error("admission options require --probe startup")
+    if (args.model is None) != (args.probe == "process"):
+        cli.error("provide a model for all probes except process")
+    if args.probe in ("process", "idle", "control", "startup", "read", "actions") and args.offload:
         cli.error("this probe does not support offload")
     if args.sample_residency and args.probe not in ("control", "startup"):
         cli.error("--sample-residency requires control or startup")
@@ -178,8 +224,42 @@ def main():
         cli.error("--fresh requires intent")
     if args.probe == "intent" and not args.fresh and args.batch > 4:
         cli.error("the intent probe has only four cases")
+    if args.worker_out_file and process is None:
+        cli.error("use the full --worker-out-file argument")
+    if args.probe == "process":
+        # Minimal flag propagation check. No model, hardware probes or scheduler lock.
+        if args.worker_out_file:
+            print(json.dumps(dict(**process, io_imported=early_io(), pyc_after=pyc_count())))
+        else:
+            output = subprocess.check_output(
+                [sys.executable, *sys.argv, "--worker-out-file", "-"], text=True, timeout=30,
+            )
+            write_report(args.out, dict(probe="process", parent_dont_write_bytecode=sys.dont_write_bytecode,
+                                        process=json.loads(output)))
+        return 0
+
+    if args.worker_out_file and os.getenv("QWEN4_WATCH_PARENT") != str(os.getppid()):
+        cli.error("diagnostic child requires the live parent supervisor")
+    from bench_lib import pressure, strict
+    from bench_lib.qwen4_startup import monitor_wired, wired_issue
+    from bench_lib.qwen4_watch import emit_progress, run_watched
+    from fast_shared.bench import locked_swap_window, write_worker_json
+
     if args.worker_out_file:
-        write_worker_json(diagnose(args), worker_out_file=args.worker_out_file)
+        args.process = process
+        args.host = strict.host_metadata()
+        process["io_imported"] = early_io()
+        if args.probe in ("control", "startup") and process["io_imported"]:
+            def progress(phase, io, active=None):
+                emit_progress(phase, **io, suppressed=process["dont_write_bytecode"], active_bytes=active,
+                              pyc_files=pyc_count() if phase in ("imports", "sampled") else None)
+
+            args.progress = progress
+            progress("imports", process["io_imported"])
+        payload = diagnose(args)
+        process["pyc_after"] = pyc_count()
+        payload.update(process=process, child_host=args.host)
+        write_worker_json(payload, worker_out_file=args.worker_out_file)
         return 0
     if args.out.exists():
         cli.error("choose a new output path")
@@ -190,23 +270,21 @@ def main():
         cli.error(str(exc))
     with locked_swap_window(label="qwen4-diagnose", min_free_mem_gib=18 if "oQ3e" in str(args.model) else 24) as lock:
         with pressure.window(True) as counters, monitor_wired(host["capacity_bytes"]) as wired:
-            if counters["start"] is None:
-                raise RuntimeError("missing pressure counters")
-            worker = None if wired_issue(wired) else run_isolated_json_worker([sys.executable, *sys.argv], timeout_sec=210)
+            worker, watch = run_watched([sys.executable, *sys.argv], counters, wired)
     payload = (worker or {}).get("payload") or {}
-    reasons = []
+    reasons = [watch["issue"]] if watch.get("issue") else []
     issue = pressure.assess(counters)[1]
-    if issue:
+    if issue and issue not in reasons:
         reasons.append(issue)
-    if issue := wired_issue(wired):
+    if (issue := wired_issue(wired)) and issue not in reasons:
         reasons.append(issue)
     if not lock.get("finalized") or lock.get("swap_delta_mib", 1) > 0:
         reasons.append("invalid_lock")
     if worker is None:
-        reasons.append("not_launched")
+        reasons.append("interrupted" if watch["launched"] else "not_launched")
     elif worker["returncode"] != 0 or not payload:
-        reasons.append("worker_failed")
-        print(worker.get("stderr_tail"))
+        if "worker_failed" not in reasons:
+            reasons.append("worker_failed")
     elif args.probe != "idle" and (not payload.get("mapped_available") or
                                   not 0 < payload.get("peak_bytes", 0) <= host["capacity_bytes"] * 78 // 100):
         reasons.append("invalid_peak")
@@ -215,12 +293,11 @@ def main():
             reasons.append(event["issue"])
     if payload.get("stopped") and payload["stopped"] not in reasons:
         reasons.append(payload["stopped"])
-    report = dict(probe=args.probe, nocache=args.nocache, diagnostic_only=True, deployment_approved=False,
-                  host=host, counters=counters, wired=wired, reasons=reasons, **payload)
-    with args.out.open("x") as stream:
-        os.fchmod(stream.fileno(), 0o600)
-        json.dump(report, stream, indent=2)
-        stream.write("\n")
+    lock_info = {key: lock.get(key) for key in ("finalized", "inherited", "swap_delta_mib", "free_mem_gib_start")}
+    report = dict(lock=lock_info, probe=args.probe, nocache=args.nocache, diagnostic_only=True, deployment_approved=False,
+                  parent_dont_write_bytecode=sys.dont_write_bytecode,
+                  host=host, counters=counters, wired=wired, watch=watch, reasons=reasons, **payload)
+    write_report(args.out, report)
     print(args.probe, reasons, counters)
     return int(bool(reasons))
 
