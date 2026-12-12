@@ -256,3 +256,59 @@ def test_interruption_refused_before_consulting_missing_payload():
                   watch={"status": "refused", "partial": [{"phase": "sampled"}]})
     with pytest.raises(ValueError, match="admission_invalid_control"):
         admit.freeze_admission(**inputs)
+
+
+@pytest.mark.parametrize("release", [None, "external_flock_busy", "preempted_by:operator"])
+def test_process_probe_reads_current_worker_claim_before_startup(tmp_path, release):
+    """Exercise the published worker and real diagnostic child without a checkpoint."""
+    from fast_worker.agent import _ActiveJob
+    from fast_worker.client import HttpCoordinatorClient
+    from fast_worker.coordinator import CoordinatorConfig, CoordinatorServer
+    from fast_worker.models import JobSpec, NodeCapabilities, WorkloadClass
+    from fast_worker.placement import build_child_env
+
+    output = tmp_path / "process.json"
+    launcher = ROOT / "scripts/qwen4_diagnose.py"
+    with CoordinatorServer(CoordinatorConfig(state_dir=tmp_path / "state", port=0)) as server:
+        server.set_local_node_id("node")
+        client = HttpCoordinatorClient(server.url, server.token)
+        client.register_node("node", NodeCapabilities())
+        client.submit_job(JobSpec(
+            cmd=[sys.executable, "-B", str(launcher), "--probe", "process", "--out", str(output)],
+            workload_class=WorkloadClass.CPU_COMPUTE,
+        ))
+        job = client.claim_job("node").job
+        assert job is not None
+        retry = release == "preempted_by:operator"
+        if release:
+            if retry:
+                assert client.preempt_job(job.job_id, requeue=True).preempt_requested
+            client.release_job(job.job_id, "node", job.fencing_token, reason=release)
+            job = client.claim_job("node").job
+            assert job is not None and job.fencing_token > 1
+        # Both releases restore the count. Only requeue after launch disqualifies the claim.
+        assert job.attempts == 1
+        active = _ActiveJob(job, job.fencing_token)
+        env = build_child_env(
+            base_env={k: v for k, v in os.environ.items() if not k.startswith("FAST_WORKER_")},
+            spec_env=active.child_env(job.node_id),
+        )
+        subprocess.run(job.cmd, env=env, check=True, timeout=40)
+        process = json.loads(output.read_text())["process"]
+        live = client.get_job(job.job_id)
+        assert process["worker_job_sha256"] == admit._hash(live.job_id)
+        assert process["worker_node_sha256"] == admit._hash(live.node_id)
+        assert process["fence"] == live.fencing_token > 0
+        assert process["first_attempt"] is (not retry)
+        client.complete_job(job.job_id, "node", job.fencing_token, state="succeeded", exit_code=0)
+
+    args, data = prepare(tmp_path)
+    for key in ("worker_job_sha256", "worker_node_sha256", "first_attempt", "fence"):
+        args.process[key] = process[key]
+    if retry:
+        with pytest.raises(ValueError, match="admission_attempt"):
+            admit.require_admission(args, data)
+        assert "admission_digest" not in data
+    else:
+        admit.require_admission(args, data)
+        assert data["admission_digest"] == args.admission_digest
