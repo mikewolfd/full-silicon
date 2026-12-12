@@ -1164,6 +1164,18 @@ class CompactRetrievalSemanticIndex:
                         return out
         return out
 
+    def _needs_more_docs(
+        self, hits: list[tuple[int, float]], top_k: int, ids: np.ndarray,
+        scores: np.ndarray, k: int, available: int, cutoff: float,
+    ) -> bool:
+        # Only widen a full, still-eligible document page. Exhausted filters,
+        # padding and scores below the floor cannot contribute more resources.
+        return (
+            not self._identity_rids and len(hits) < top_k and 0 < k < available
+            and len(ids) == k and ids[-1] >= 0 and math.isfinite(scores[-1])
+            and float(scores[-1]) >= float(cutoff)
+        )
+
     def search_rids(
         self,
         query_vector: Sequence[float],
@@ -1177,7 +1189,9 @@ class CompactRetrievalSemanticIndex:
         """Return up to ``top_k`` resource IDs and scores, highest similarity first.
 
         ``allowed_rids`` accepts integer IDs or a 0/1 byte mask indexed by RID.
-        ``rerank_top_r`` overrides the handle's refinement depth for this call.
+        If aliases or unmapped rows leave holes, search expands the document
+        count until the score cutoff or exhaustion. ``rerank_top_r`` sets the
+        initial refinement depth, which always covers the requested documents.
         """
         if self._closed:
             raise ValueError("CompactRetrievalSemanticIndex is closed")
@@ -1213,26 +1227,31 @@ class CompactRetrievalSemanticIndex:
         if not math.isfinite(norm) or norm <= 1e-12:
             return []
 
-        k = min(self.num_docs if docs is None else len(docs), int(top_k) + self._empty_doc_count)
+        available = self.num_docs if docs is None else len(docs)
+        k = min(available, int(top_k) + self._empty_doc_count)
         if not k:
             return []
         depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
-        if cidx is not None:
-            search = cidx.search_maxsim if cidx.is_multi_vector else cidx.search_dense
-            ids, scores = search(
-                q[None, :] if cidx.is_multi_vector else q,
-                k=k, rerank_top_r=max(depth, k), use_metal=self._use_metal, allow_ids=docs,
+        if cidx is None and rerank_top_r is None:
+            depth = max(depth, max(1, int(nprobe)) * 16, k * 4)
+        while True:
+            if cidx is not None:
+                search = cidx.search_maxsim if cidx.is_multi_vector else cidx.search_dense
+                ids, scores = search(
+                    q[None, :] if cidx.is_multi_vector else q,
+                    k=k, rerank_top_r=max(depth, k), use_metal=self._use_metal, allow_ids=docs,
+                )
+            else:
+                ids, scores = self._index.search(
+                    q, k=k, rerank_top_r=max(depth, k), agg=self._agg,
+                    hybrid_alpha=self._hybrid_alpha, allow_ids=docs,
+                )
+            hits = self._expand_doc_hits_to_rids(
+                ids, scores, top_k=top_k, min_score=min_cosine, allowed_slots=slots
             )
-        else:
-            if rerank_top_r is None:
-                depth = max(depth, max(1, int(nprobe)) * 16, k * 4)
-            ids, scores = self._index.search(
-                q, k=k, rerank_top_r=max(depth, k), agg=self._agg,
-                hybrid_alpha=self._hybrid_alpha, allow_ids=docs,
-            )
-        return self._expand_doc_hits_to_rids(
-            ids, scores, top_k=top_k, min_score=min_cosine, allowed_slots=slots
-        )
+            if not self._needs_more_docs(hits, top_k, ids, scores, k, available, min_cosine):
+                return hits
+            k = min(available, 2 * k)
 
     def search_rids_batch(
         self,
@@ -1278,24 +1297,29 @@ class CompactRetrievalSemanticIndex:
         results: list[list[tuple[int, float]]] = [[] for _ in queries]
         if top_k <= 0 or cidx.num_docs == 0:
             return results
-        k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
+        initial_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
         depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
         for start in range(0, len(queries), 16):
             block = queries[start : start + 16]
             # Match the scalar norm test even at the near-zero cutoff.
-            valid = [i for i, q in enumerate(block) if 1e-12 < float(np.linalg.norm(q)) < math.inf]
-            if not valid:
-                continue
-            ids, scores = cidx.search_dense(
-                block if len(valid) == len(block) else block[valid],
-                k=k,
-                rerank_top_r=max(depth, k),
-                use_metal=self._use_metal,
-            )
-            for row, doc_ids, doc_scores in zip(valid, ids, scores, strict=True):
-                results[start + row] = self._expand_doc_hits_to_rids(
-                    doc_ids, doc_scores, top_k=top_k, min_score=min_cosine
+            pending = [i for i, q in enumerate(block) if 1e-12 < float(np.linalg.norm(q)) < math.inf]
+            k = initial_k
+            while pending:
+                ids, scores = cidx.search_dense(
+                    block if len(pending) == len(block) else block[pending],
+                    k=k, rerank_top_r=max(depth, k), use_metal=self._use_metal,
                 )
+                retry = []
+                for row, doc_ids, doc_scores in zip(pending, ids, scores, strict=True):
+                    hits = self._expand_doc_hits_to_rids(
+                        doc_ids, doc_scores, top_k=top_k, min_score=min_cosine
+                    )
+                    if self._needs_more_docs(hits, top_k, doc_ids, doc_scores, k, cidx.num_docs, min_cosine):
+                        retry.append(row)
+                    else:
+                        results[start + row] = hits
+                pending = retry
+                k = min(cidx.num_docs, 2 * k)
         return results
 
     def search_maxsim_rids(
@@ -1352,12 +1376,9 @@ class CompactRetrievalSemanticIndex:
         if q_arr.shape[0] == 0 and q_neg is None:
             return []
         eff_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
-        eff_r = (
-            max(eff_k, int(rerank_top_r))
-            if rerank_top_r is not None
-            else max(self._rerank_top_r, eff_k)
-        )
+        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
         eff_metal = self._use_metal if use_metal is None else use_metal
+        extra: dict[str, Any] = {}
         if has_extra:
             q_neg_in: np.ndarray | None = None
             if q_neg is not None:
@@ -1369,28 +1390,25 @@ class CompactRetrievalSemanticIndex:
                     raise ValueError(f"q_neg must have numeric dtype, got {q_neg_raw.dtype}")
                 q_neg_arr = np.asarray(q_neg_raw, dtype=np.float32)
                 q_neg_in = q_neg_arr[None, :] if q_neg_arr.ndim == 1 else q_neg_arr
-            top_doc_ids, top_scores = cidx.search_maxsim(
-                q_arr,
-                k=eff_k,
-                rerank_top_r=eff_r,
-                use_metal=eff_metal,
+            extra = dict(
                 query_bits=query_bits,
                 prune_mode=eff_prune_mode,
                 siftmax_t_sigma=siftmax_t_sigma,
                 q_neg=q_neg_in,
                 neg_weight=neg_weight,
-                neg_agg=neg_agg,  # type: ignore[arg-type]
+                neg_agg=neg_agg,
                 allow_ids=allow_ids,
                 allow_mask=allow_mask,
                 allow_bitset=allow_bitset,
             )
-        else:
-            top_doc_ids, top_scores = cidx.search_maxsim(
-                q_arr, k=eff_k, rerank_top_r=eff_r, use_metal=eff_metal
+        while True:
+            ids, scores = cidx.search_maxsim(
+                q_arr, k=eff_k, rerank_top_r=max(eff_k, depth), use_metal=eff_metal, **extra
             )
-        return self._expand_doc_hits_to_rids(
-            top_doc_ids, top_scores, top_k=top_k, min_score=min_score
-        )
+            hits = self._expand_doc_hits_to_rids(ids, scores, top_k=top_k, min_score=min_score)
+            if not self._needs_more_docs(hits, top_k, ids, scores, eff_k, cidx.num_docs, min_score):
+                return hits
+            eff_k = min(cidx.num_docs, 2 * eff_k)
 
     def search_dc_maxsim_rids(
         self,

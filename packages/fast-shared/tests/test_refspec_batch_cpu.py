@@ -151,3 +151,32 @@ def test_identity_filter_and_depth(tmp_path, monkeypatch, ragged):
             )
             assert all({i for i, _ in row} == {2, 4} for row in result)
         assert set(depths) == {7}
+
+
+@pytest.mark.parametrize("mode,multi", [("flat_f16", False), ("pq4d_c16", False), ("pq4d_c16", True)])
+def test_distinct_resources_survive_aliases_gaps_and_filters(tmp_path, mode, multi):
+    docs = np.eye(128, dtype=np.float32)[:32].copy()
+    # The first six rows contribute one eligible ID. The last alias is forbidden.
+    mapping = [[17], [], [17], [17], [17], [17], [18, 777], [19]] + [[20]] * 24
+    path = tmp_path / "shared.vpack"
+    pin = write_vpack(
+        path, docs, mapping, mode=mode, use_metal=False,
+        doc_offsets=list(range(33)) if multi else None,
+    )
+    q = np.zeros(128, dtype=np.float32)
+    q[:8] = np.arange(8, 0, -1)
+    with CompactRetrievalSemanticIndex.from_vpack(
+        path, trusted_sidecar_digest=pin, use_metal=False, rerank_top_r=32,
+    ) as index:
+        queries = np.stack([q, docs[6], np.zeros_like(q), q])
+        for allowed, want in [(None, [17, 18, 777, 19]), ({17, 18, 19}, [17, 18, 19])]:
+            opts = dict(top_k=4, min_cosine=0.01, allowed_rids=allowed)
+            batch = index.search_rids_batch(queries, **opts)
+            assert batch == [index.search_rids(v, **opts) for v in queries]
+            assert [rid for rid, _ in batch[0]] == want
+            assert batch[2] == []
+            assert [rid for rid, _ in index.search_rids(q, **(opts | {"min_cosine": 0.3}))] == [17]
+        if multi:
+            assert [rid for rid, _ in index.search_maxsim_rids(q, top_k=4)] == [17, 18, 777, 19]
+            filtered = index.search_maxsim_rids(q, top_k=4, allow_ids=[0, 1, 2, 3, 4, 5, 7])
+            assert [rid for rid, _ in filtered] == [17, 19]

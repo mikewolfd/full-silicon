@@ -45,3 +45,20 @@ Run each probe separately from the repository root under the four-thread benchma
 
 - [probe.py](probe.py) and [defaults.py](defaults.py) accept `--data` pointing at the 100K Cohere fixture with corpus, queries and exact IDs. Add `--metal` for GPU search. The smaller prefix uses fresh exhaustive dot products accumulated in FP64.
 - Prepare a label map using the [FiQA instructions](../vpack_relevance/README.md). Pass its path to [cutoff.py](cutoff.py) on a machine with the three matching embedding caches.
+
+## Distinct resource coverage
+
+A document can point to several resources, share an ID with another document, or have no ID. Taking ten documents then removing duplicate IDs left valid results out. The bridge now doubles the document count only for rows that still need results and have a full page above or at the score floor. It stops at the floor, exhausted candidates, or enough distinct IDs. Identity layouts keep the single pass. Very repetitive mappings can require extra scans and a deeper rerank.
+
+The table shows eligible top-ten hits across 64 queries for each of v2 flat FP16 and v3 PQ4D with FP16 refinement. Both formats gave the same counts. These are controlled mappings on the first 128 MS MARCO Cohere passages. They measure coverage under stress, not the frequency of duplicate IDs in deployed packs.
+
+| Mapping | Original | Updated | Independent reference |
+|---|---:|---:|---:|
+| Four documents per ID | 431 | 640 | 640 |
+| Four documents per ID, odd IDs allowed | 387 | 640 | 640 |
+| Every fourth document unmapped | 471 | 640 | 640 |
+| One ID per document | 640 | 640 | 640 |
+
+The reference ranks normalized vectors in double precision, then expands and filters IDs independently. Refinement covered all 128 documents, with a cosine floor of −1. This isolates mapping errors from approximate candidate selection. The one-to-one results stayed in order. On a second query sample, all 1,264 added hits across the two formats belonged in the reference top ten. Among 64 randomly selected additions, 63 had the same rank. Half-precision rounding reversed two scores about 0.00000165 apart in positions nine and ten. No disallowed ID appeared.
+
+Use [distinct.py](distinct.py) with the cache directory containing `corpus.npy` and `queries.npy`. First point `PYTHONPATH` at the `packages/fast-shared/src` tree from `eafd5646` and run with `--save baseline.json`. Switch to the candidate source and run with `--compare baseline.json`. The query seeds are 20261212 and 732519. Seed 40937 samples the additions.
