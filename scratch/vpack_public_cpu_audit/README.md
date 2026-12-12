@@ -40,3 +40,21 @@ All three backends returned identical ranked IDs at all tested shapes. AVX2 chan
 At 99.51% aggregate recall, PQ4D R64 reached 2,533 queries/s and FAISS PQ FastScan with refinement reached 2,937 queries/s in batches of 1,000. FAISS led in all five paired rounds. The median vpack/FAISS ratio was 0.867×. Both engines searched the same 100K passages and 1,000 queries as the two Mac runs. FAISS mixed two batches at depth 55 and five at depth 56 to match vpack's aggregate top-ten recall exactly. [Corrected build and timing rounds](../../docs/benchmarks/vpack_linux_x86_avx2_headroom.json)
 
 Splitting the same 1,000 queries into smaller public calls reduced throughput on this VM. The median was 2,369 queries/s in one call, 1,602 at 256 queries per call, 1,182 at 128, 831 at 64 and 956 at 32. All chunk sizes returned the same 10,000 ranked IDs and FP32 score bits. These five rotating-order rounds measured vpack alone. [Chunk sweep](../../docs/benchmarks/vpack_linux_x86_avx2_headroom.json)
+
+## AVX2 register use
+
+On the native Linux droplet the revised four-query PQ4D lookup loop had zero stack accesses in the GCC and Clang builds. The original GCC loop had ten per iteration. In the final GCC comparison, the median 1,000-query call took 410.9 ms before and 383.9 ms after. The median within-round throughput ratio was 1.074×, with all ten rounds faster. Both builds returned all 10,000 ranked IDs and score bits identically.
+
+At 99.51% matched top-ten recall, the committed AVX2 path reached 2,619 queries/s and FAISS reached 2,752 queries/s. The median within-round vpack/FAISS ratio was 0.926×. These runs used 100K real passages, four threads, warmed indexes and headroom. [Worker and assembly receipts](../../docs/benchmarks/vpack_linux_avx2_registers.json)
+
+The original profile put 381 ms of a 433 ms batch in the native scan and selection call, 20 ms in rotation and 11 ms in FP16 reranking. Sampling one in 128 block operations within the native loop attributed 72% of sampled time to table lookup and accumulation, and 28% to converting scores and selecting candidates.
+
+| GCC experiment | Stack accesses per lookup-loop iteration | Median throughput relative to original |
+| --- | ---: | ---: |
+| Packed totals with compiler-managed temporaries | 9 | 1.092× |
+| Two queries per scan | 0 | 0.950× |
+| One code byte per step | 3 | 0.939× |
+| Four queries, two explicit lookup temporaries | 0 | 1.113× |
+| Hand-assigned registers for the whole loop | 0 | 1.087× |
+
+Each exploratory variant ran ten paired rounds with identical outputs. The release uses four queries and two explicit lookup temporaries. It accounts for carries between adjacent byte sums in registers, then restores document order before candidate selection. The compiled loop check is part of the Linux x86 CI build for GCC and Clang. Run it on the native worker with `python scripts/check_pq4d_x86_spills.py`, or pass `--library` to inspect an already-built ELF library. [Loop check](../../scripts/check_pq4d_x86_spills.py)
