@@ -421,6 +421,8 @@ class CompactRetrievalSemanticIndex:
          ``vector_for_rid(rid)`` reconstruction of each concept's primary window vector.
     """
 
+    _identity_rids: bool = False
+
     def __init__(
         self,
         vectors: np.ndarray | CompactRetrievalIndex,
@@ -694,6 +696,7 @@ class CompactRetrievalSemanticIndex:
                 obj._agg = "maxsim"
                 obj._hybrid_alpha = 0.7
                 obj._rerank_top_r = max(1, default_r)
+                obj._identity_rids = v3_handle.header.get("ridLayout") == "identity"
                 obj._rid_offsets = v3_handle.rid_offsets_u32
                 obj._rids = v3_handle.rids_u32
                 obj._rid_to_primary_window = None
@@ -1112,9 +1115,13 @@ class CompactRetrievalSemanticIndex:
             score = float(score_raw)
             if doc_idx < 0 or not math.isfinite(score) or score < threshold:
                 continue
-            r0 = int(self._rid_offsets[doc_idx])
-            r1 = int(self._rid_offsets[doc_idx + 1])
-            for rid_val in self._rids[r0:r1]:
+            if self._identity_rids:
+                resource_ids = (doc_idx,)
+            else:
+                r0 = int(self._rid_offsets[doc_idx])
+                r1 = int(self._rid_offsets[doc_idx + 1])
+                resource_ids = self._rids[r0:r1]
+            for rid_val in resource_ids:
                 rid_int = int(rid_val)
                 if rid_int not in seen:
                     seen.add(rid_int)
@@ -2938,6 +2945,7 @@ def write_vpack(
     include_rerank_fp16: bool = True,
     rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     rerank_sidecar: bool = False,
+    rid_layout: Literal["explicit", "identity"] = "explicit",
     pq_iters: int = 12,
     e8_fused_encode: bool = False,
     use_metal: bool | None = None,
@@ -2959,6 +2967,7 @@ def write_vpack(
             include_rerank_fp16=include_rerank_fp16,
             rerank_precision=rerank_precision,
             rerank_sidecar=rerank_sidecar,
+            rid_layout=rid_layout,
             pq_iters=pq_iters,
             pack_sha256=pack_sha256,
             source_manifest_digest=source_manifest_digest,
@@ -2973,6 +2982,8 @@ def write_vpack(
             f"Unsupported vpack mode {mode!r}; expected one of "
             f"{sorted(_VPACK_V2_MODES | _VPACK_V3_CODECS)}"
         )
+    if rid_layout != "explicit":
+        raise ValueError("The identity RID layout requires a v3 codec")
     if rerank_precision is not None:
         raise ValueError("rerank_precision requires a v3 codec")
     if e8_fused_encode:

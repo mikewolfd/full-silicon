@@ -41,6 +41,19 @@ The default `cpu_backend="auto"` selects a supported kernel on the host.
 NumPy and BLAS thread limits are configured separately.
 Pass `use_rerank=False` to search just the compressed codes in an index that also stores FP16 vectors.
 
+### Sequential resource IDs in v3 files
+
+When each document's resource ID equals its zero-based position, pass
+`rid_layout="identity"` to `write_vpack_v3` or `write_vpack` and omit
+`rids_per_doc`. The reader shares memory-mapped offsets with the resource ID
+lookups. This saves eight bytes per document in dense indexes and in
+multi-vector indexes where every document has a vector. When some documents
+have no vectors, the file keeps the reverse lookup and saves four bytes per
+document. Header size and alignment also affect the file size.
+
+Use the updated reader for these files. The default `rid_layout="explicit"`
+supports older readers, custom IDs and multiple resources per document.
+
 ### Smaller PQ4D refinement stores
 
 For a dense `pq4d_c16` index, pass `rerank_precision="packed10"` to

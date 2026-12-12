@@ -5510,6 +5510,7 @@ def write_vpack_v3(
     include_rerank_fp16: bool = True,
     rerank_precision: Literal["fp16", "packed10", "grouped9"] | None = None,
     rerank_sidecar: bool = False,
+    rid_layout: Literal["explicit", "identity"] = "explicit",
     pq_iters: int = 12,
     l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
     l5_compand_mode: L5R4CompandMode | None = None,
@@ -5523,12 +5524,18 @@ def write_vpack_v3(
     e8_fused_encode: bool = False,
     vector_space: str | None = None,
 ) -> str:
-    """Write a backward-compatible `.vpack v3` (`RFVP0001`, `schemaVersion = "3"`) container.
+    """Write a `.vpack v3` (`RFVP0001`, `schemaVersion = "3"`) container.
 
+    The default explicit RID layout supports older readers. The opt-in identity
+    layout shares sequential resource IDs with their offsets and needs an identity-aware reader.
     Returns the `sha256:...` digest of the written `.vpack` file.
     When `rerank_sidecar=True` and `include_rerank_fp16=True`, the FP16 rerank vectors are written
     to a sibling `<stem>.rerank.f16` file so the primary `.vpack` remains 15.7x-16.0x compressed.
     """
+    if rid_layout not in ("explicit", "identity"):
+        raise ValueError(f"Unknown vpack RID layout {rid_layout!r}")
+    if rid_layout == "identity" and rids_per_doc is not None:
+        raise ValueError("The identity RID layout requires default sequential resource IDs")
     validate_vector_space(vector_space)
     eff_l5_am_arg = validate_l5_r4_alpha_mode(l5_alpha_mode)
     target = Path(out_path).expanduser().resolve()
@@ -5595,11 +5602,16 @@ def write_vpack_v3(
         if n_docs == 0:
             rid_to_vidx = np.array([_MISSING_VIDX], dtype=np.uint32)
         elif cidx.doc_offsets_i32 is None:
-            rid_to_vidx = rids_u32
+            rid_to_vidx = None if rid_layout == "identity" else rids_u32
         else:
             offsets = cidx.doc_offsets_i32
-            rid_to_vidx = offsets[:-1].astype(np.uint32)
-            rid_to_vidx[offsets[1:] == offsets[:-1]] = _MISSING_VIDX
+            empty = offsets[1:] == offsets[:-1]
+            if rid_layout == "identity" and not np.any(empty):
+                # Every primary vector is already the first offset of its document.
+                rid_to_vidx = None
+            else:
+                rid_to_vidx = offsets[:-1].astype(np.uint32)
+                rid_to_vidx[empty] = _MISSING_VIDX
     else:
         if len(rids_per_doc) != n_docs:
             raise ValueError(f"len(rids_per_doc)={len(rids_per_doc)} != n_docs={n_docs}")
@@ -5701,8 +5713,10 @@ def write_vpack_v3(
             packed_digest = "sha256:" + digest.hexdigest()
 
     add_array("rid_offsets_u32", rid_offsets, np.uint32)
-    add_array("rids_u32", rids_u32, np.uint32)
-    add_array("rid_to_vidx_u32", rid_to_vidx, np.uint32)
+    if rid_layout == "explicit":
+        add_array("rids_u32", rids_u32, np.uint32)
+    if rid_to_vidx is not None:
+        add_array("rid_to_vidx_u32", rid_to_vidx, np.uint32)
 
     base_header: dict[str, Any] = {
         "recordType": "AtlasSemanticSidecar",
@@ -5728,6 +5742,8 @@ def write_vpack_v3(
         "builtAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sections": {},
     }
+    if rid_layout == "identity":
+        base_header["ridLayout"] = "identity"
     if packed_digest is not None:
         base_header["rerankPrecision"] = packed_store.precision
         base_header[packed_store.digest_key] = packed_digest
@@ -6154,8 +6170,24 @@ def open_vpack_v3(
         # Validate ALL section bounds and alignments BEFORE creating any np.frombuffer views!
         off_mu = _checked_section("mu_f32", dim * 4, align=4)
         off_rid_offsets = _checked_section("rid_offsets_u32", (n_docs + 1) * 4, align=4)
-        off_rids = _checked_section("rids_u32", mapped_count * 4, align=4)
-        off_rid_to_vidx = _checked_section("rid_to_vidx_u32", (max_rid + 1) * 4, align=4)
+        rid_layout = header.get("ridLayout", "explicit")
+        if rid_layout not in ("identity", "explicit"):
+            raise ValueError(f"Unknown vpack RID layout {rid_layout!r}")
+        has_spans = "doc_offsets_i32" in secs
+        dense_identity = rid_layout == "identity" and n_docs > 0 and not has_spans
+        if rid_layout == "identity":
+            if (
+                mapped_count != n_docs
+                or max_rid != max(n_docs - 1, 0)
+                or header.get("multiVector") is not has_spans
+                or (not has_spans and n_docs != n_vecs)
+            ):
+                raise ValueError("Inconsistent identity RID counts or document layout")
+            if "rids_u32" in secs or (dense_identity and "rid_to_vidx_u32" in secs):
+                raise ValueError("Identity RID layout declares redundant RID sections")
+            off_rids = off_rid_offsets
+        else:
+            off_rids = _checked_section("rids_u32", mapped_count * 4, align=4)
 
         off_codes: int
         off_norms: int | None = None
@@ -6192,6 +6224,18 @@ def open_vpack_v3(
             if codec == "e8q_c4":
                 raise ValueError("e8q_c4 supports dense indexes only")
             off_doc_offs = _checked_section("doc_offsets_i32", (n_docs + 1) * 4, align=4)
+
+        share_spans = (
+            rid_layout == "identity" and n_docs > 0 and off_doc_offs is not None
+            and "rid_to_vidx_u32" not in secs
+        )
+        if dense_identity:
+            off_rid_to_vidx = off_rid_offsets
+        elif share_spans:
+            assert off_doc_offs is not None
+            off_rid_to_vidx = off_doc_offs
+        else:
+            off_rid_to_vidx = _checked_section("rid_to_vidx_u32", (max_rid + 1) * 4, align=4)
 
         off_rerank: int | None = None
         if "rerank_f16" in secs:
@@ -6254,7 +6298,13 @@ def open_vpack_v3(
         rid_to_vidx_u32 = np.frombuffer(mm, dtype=np.uint32, count=max_rid + 1, offset=off_rid_to_vidx)
         if int(rid_offsets_u32[0]) != 0 or int(rid_offsets_u32[-1]) != mapped_count:
             raise ValueError("vpack v3 rid_offsets_u32 endpoints invalid")
-        if n_docs > 0 and bool(np.any(rid_offsets_u32[1:] < rid_offsets_u32[:-1])):
+        if rid_layout == "identity":
+            # With endpoints 0 and N, N strictly increasing steps must each equal one.
+            if np.any(rid_offsets_u32[1:] <= rid_offsets_u32[:-1]):
+                raise ValueError("Identity RID offsets must equal the document ordinals")
+            if n_docs == 0 and rid_to_vidx_u32[0] != _MISSING_VIDX:
+                raise ValueError("Invalid empty identity RID mapping")
+        elif n_docs > 0 and bool(np.any(rid_offsets_u32[1:] < rid_offsets_u32[:-1])):
             raise ValueError("vpack v3 rid_offsets_u32 must be monotonically non-decreasing")
 
         mu_view = np.frombuffer(mm, dtype=np.float32, count=dim, offset=off_mu)
@@ -6279,6 +6329,18 @@ def open_vpack_v3(
                 or (n_docs > 0 and bool(np.any(doc_offs_view[1:] < doc_offs_view[:-1])))
             ):
                 raise ValueError("vpack v3 doc_offsets_i32 endpoints or monotonicity invalid")
+
+        if share_spans:
+            assert doc_offs_view is not None
+            if np.any(doc_offs_view[1:] == doc_offs_view[:-1]):
+                raise ValueError("Empty documents require an explicit identity RID reverse map")
+        elif rid_layout == "identity" and doc_offs_view is not None:
+            for start in range(0, n_docs, 65536):
+                stop = min(start + 65536, n_docs)
+                first = doc_offs_view[start:stop].astype(np.uint32)
+                first[doc_offs_view[start + 1:stop + 1] == first] = _MISSING_VIDX
+                if not np.array_equal(rid_to_vidx_u32[start:stop], first):
+                    raise ValueError("Identity RID reverse map disagrees with document spans")
 
         sidecar_name = header.get("rerankSidecar")
         if row_type is not None:

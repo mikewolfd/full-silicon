@@ -1725,3 +1725,80 @@ def test_cpu_scoring_packs_signs_only_for_one_bit_queries(monkeypatch, codec, qu
         calls.clear()
         search()
         assert bool(calls) == (codec == "gw1b_fwht" and query_bits == 1)
+
+
+@pytest.mark.parametrize("offsets", [None, [0, 2, 2, 5, 8], [0, 2, 3, 5, 8], [0], [0, 0, 0]])
+def test_identity_rids_public_roundtrip(tmp_path, offsets):
+    rows = 8 if offsets is None else offsets[-1]
+    docs = np.random.default_rng(93).normal(size=(rows, 128)).astype(np.float32)
+    paths = {}
+    for layout in ("explicit", "identity"):
+        path = tmp_path / f"{layout}.vpack"
+        write_vpack(path, docs, mode="pq4d_c16", doc_offsets=offsets,
+                    rid_layout=layout, pq_iters=2, use_metal=False)
+        paths[layout] = path
+    with open_vpack_v3(paths["explicit"]) as old, open_vpack_v3(paths["identity"]) as new:
+        assert "ridLayout" not in old.header and new.header["ridLayout"] == "identity"
+        assert "rids_u32" not in new.header["sections"]
+        for name in ("rid_offsets_u32", "rids_u32", "rid_to_vidx_u32"):
+            value = getattr(new, name)
+            np.testing.assert_array_equal(value, getattr(old, name))
+            assert value.dtype == np.uint32 and not value.flags.writeable
+        if rows and offsets is None:
+            assert np.shares_memory(new.rids_u32, new.rid_to_vidx_u32)
+        elif rows and np.all(np.diff(offsets) > 0):
+            assert np.shares_memory(new.index.doc_offsets_i32, new.rid_to_vidx_u32)
+        del value
+    with (
+        CompactRetrievalSemanticIndex.from_vpack(paths["explicit"], use_metal=False) as old,
+        CompactRetrievalSemanticIndex.from_vpack(paths["identity"], use_metal=False) as new,
+    ):
+        for rid in range(-1, new.num_docs + 1):
+            np.testing.assert_array_equal(new.vector_for_rid(rid), old.vector_for_rid(rid))
+        if rows and offsets is None:
+            assert new.search_rids(docs[0], min_cosine=-1) == old.search_rids(docs[0], min_cosine=-1)
+        elif rows:
+            assert new.search_maxsim_rids(docs[:2], min_score=-1) == old.search_maxsim_rids(docs[:2], min_score=-1)
+
+
+def test_identity_rids_reject_inconsistent_file(tmp_path):
+    docs = np.ones((4, 128), np.float32)
+    path = tmp_path / "identity.vpack"
+    with pytest.raises(ValueError, match="default sequential"):
+        write_vpack(path, docs, [8, 5, 2, 3], mode="gw1b_fwht", rid_layout="identity")
+    with pytest.raises(ValueError, match="v3 codec"):
+        write_vpack(path, docs, mode="binary_i8", rid_layout="identity")
+    write_vpack_v3(path, docs, rid_layout="identity", use_metal=False)
+    raw = path.read_bytes()
+    for field, value in (("ridLayout", "unknown"), ("mappedResourceCount", 3), ("multiVector", True)):
+        path.write_bytes(_rewrite_v3_header(raw, lambda h: h.update({field: value})))
+        with pytest.raises(ValueError, match="RID"):
+            open_vpack_v3(path)
+    path.write_bytes(raw)
+    with open_vpack_v3(path) as h:
+        pos = h.header["sections"]["rid_offsets_u32"]["offset"] + 4
+    with path.open("r+b") as f:
+        f.seek(pos)
+        f.write(struct.pack("<I", 0))
+    with pytest.raises(ValueError, match="ordinals"):
+        open_vpack_v3(path)
+
+
+@pytest.mark.parametrize("offsets", [[0, 1, 4], [0, 0, 4]])
+def test_identity_rids_reject_corrupt_reverse_mapping(tmp_path, offsets):
+    path = tmp_path / "ragged.vpack"
+    docs = np.ones((4, 128), np.float32)
+    write_vpack_v3(path, docs, doc_offsets=offsets, rid_layout="identity", use_metal=False)
+    with open_vpack_v3(path) as handle:
+        sections = handle.header["sections"]
+        if offsets[1]:
+            # Introduce an empty document after the writer shared the primary offsets.
+            pos = sections["doc_offsets_i32"]["offset"] + 4
+        else:
+            # Turn the missing primary vector of the first document into vector zero.
+            pos = sections["rid_to_vidx_u32"]["offset"]
+    with path.open("r+b") as file:
+        file.seek(pos)
+        file.write(struct.pack("<I", 0))
+    with pytest.raises(ValueError, match="RID reverse map"):
+        open_vpack_v3(path)

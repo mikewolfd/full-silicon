@@ -292,3 +292,20 @@ Dense IVF, multi-vector IVF and the compact retrieval index now share a writer t
 The table gives median within-pair write speedups under the four-thread headroom worker, with 12 pairs per Mac and six on Linux. It measures the public save call through shard replacement. Durable flush latency and query latency were outside the timing interval. File hashes, ranked IDs and score bits matched for all six configurations on all three machines, including saves without refinement. M4 Pro disk timings varied substantially, particularly in the initial pilot. [Per-round timings, file sizes, allocation peaks and hashes](../../docs/benchmarks/vpack_mmap_writer_headroom.json)
 
 To reproduce, extract `vpack_ivf.py` and `retrieval_index.py` from `ac7a5598`. Run `mmap_writer.py prior_ivf.py prior_compact.py --corpus corpus.npy` under the four-thread headroom worker using the MS MARCO Cohere fixture.
+
+## Sequential resource IDs
+
+For v3 files with one sequential resource ID per document, the public writers accept `rid_layout="identity"`. The reader checks the sequence and shares its memory-mapped offsets with the resource ID views. Dense documents use the same sequence for reverse lookup. Multi-vector documents can share their first vector offsets unless a document is empty. The RefSpec search API can then return document numbers directly.
+
+| PQ4D fixture | Explicit bytes | Identity bytes | Smaller | M4 Pro CPU | M5 CPU | Linux x86-64 CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100K × 128 dense | 3,201,792 | 2,401,668 | 25.0% | 1.09× | 1.10× | 1.17× |
+| 20K × 1,024 dense with FP16 at R64 | 43,845,440 | 43,685,316 | 0.37% | 1.13× | 1.10× | 1.11× |
+| 25K documents, 1/2/5/8 vectors | 2,401,888 | 2,201,764 | 8.33% | 1.05× | 1.04× | 1.09× |
+| 25K documents, 0/2/5/9 vectors | 2,401,888 | 2,301,856 | 4.16% | 1.02× | 1.01× | 0.98× |
+
+Ratios measure median within-pair search throughput for the public top-40 resource API on real MS MARCO Cohere embeddings. The multi-vector fixtures use synthetic document boundaries. Both Mac CPUs ran 20 alternating pairs and Linux ran ten, with four threads and headroom. Each configuration returned all 1,600 ranked IDs and scores identically across the four fixtures. M5 Metal ratios ranged from 1.02× to 1.03× over ten pairs. M4 Pro Metal passed the same parity check.
+
+With empty documents, validating the stored reverse map raised the median warm open and close time from roughly 0.10 to 0.13 ms on M5 and from 0.92 to 1.18 ms on Linux. M4 Pro open times varied considerably between runs. [File sizes, paired timings and input digests](../../docs/benchmarks/vpack_identity_rids.json)
+
+Run `rid_layout.py` under the four-thread headroom benchmark worker with the MS MARCO Cohere cache. Add `--metal` for GPU search. The default explicit writer remains compatible with older readers. A compatibility check against `f5ae48df` covered 14 combinations of inline and external FP16, packed10 and grouped9 refinement. The old reader rejected identity files and read the new explicit files.
