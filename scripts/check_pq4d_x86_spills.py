@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 
-def inspect_loop(binary, name, opcode_prefix="vpshufb"):
+def inspect_loop(binary, name, opcode_prefix="vpshufb", *, whole_function=False):
     symbols = subprocess.check_output(["nm", str(binary)], text=True).splitlines()
     functions = [
         fields[2]
@@ -41,6 +41,18 @@ def inspect_loop(binary, name, opcode_prefix="vpshufb"):
         if any(re.match(r"mov\s+rbp,\s*rsp\b", op) for op in instructions.values()):
             registers.append("rbp")
         stack = re.compile(r"\[\s*(?:" + "|".join(registers) + r")\s*[+\]\-]")
+        if whole_function:
+            body = list(instructions.values())
+            if any(op.startswith(opcode_prefix) for op in body):
+                loops.append(
+                    {
+                        "symbol": function,
+                        "offset": 0,
+                        "instructions": len(body),
+                        "stack_accesses": [op for op in body if stack.search(op)],
+                    }
+                )
+            continue
         for end, branch in instructions.items():
             jump = re.match(r"j(?!mp\b)\w+\s+([0-9a-f]+)\s", branch)
             if jump is None:
@@ -70,7 +82,7 @@ def main():
         "--library", type=Path, help="Inspect an already-built ELF library"
     )
     parser.add_argument(
-        "--include-selection", action="store_true", help="Also check the AVX2/FMA sparse scoring loop"
+        "--include-selection", action="store_true", help="Also check the entire AVX2/FMA sparse scorer, including the heap update"
     )
     args = parser.parse_args()
     binary = args.library
@@ -83,7 +95,7 @@ def main():
         binary = Path(library._name)
     loops = inspect_loop(binary, args.symbol)
     if args.include_selection:
-        loops.extend(inspect_loop(binary, "pq4d_push_possible_lanes", "vfmadd"))
+        loops.extend(inspect_loop(binary, "pq4d_push_possible_lanes", "vfmadd", whole_function=True))
     print(
         json.dumps(
             {

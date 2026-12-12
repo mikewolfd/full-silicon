@@ -5019,22 +5019,27 @@ static void pq4d_c16_scores_impl(
 // The slab bound uses the same two rounded FMAs as the AVX2 + F16C scorer.
 #define FS_PQ4D_AVX2_SLAB_SCREEN (FS_X86_64 && FS_ENABLE_AVX2 && FS_ENABLE_F16C && FS_ENABLE_FMA && !FS_ENABLE_AVX512_BW && !FS_ENABLE_AVX2_VNNI)
 #if FS_PQ4D_AVX2_SLAB_SCREEN
+struct Pq4dDocParams {
+    float scale;
+    float bias;
+};
+
 struct Pq4dSlabBounds {
     float min_scale = INFINITY, max_scale = 0, max_bias = -INFINITY;
     bool usable = true;
-    Pq4dSlabBounds(const uint16_t* scale_bias, int count, float* doc_scales, float* doc_biases) {
+    Pq4dSlabBounds(const uint16_t* scale_bias, int count, Pq4dDocParams* docs) {
         if (!scale_bias) {
             usable = false;
             return;
         }
         for (int j = 0; j < count; ++j) {
-            doc_scales[j] = fp16_bits_to_f32(scale_bias[j * 2]);
-            doc_biases[j] = fp16_bits_to_f32(scale_bias[j * 2 + 1]);
-            usable &= doc_scales[j] > 0 && doc_biases[j] <= 0 && std::isfinite(doc_scales[j]) &&
-                      std::isfinite(doc_biases[j]);
-            min_scale = fs_min(min_scale, doc_scales[j]);
-            max_scale = fs_max(max_scale, doc_scales[j]);
-            max_bias = fs_max(max_bias, doc_biases[j]);
+            docs[j].scale = fp16_bits_to_f32(scale_bias[j * 2]);
+            docs[j].bias = fp16_bits_to_f32(scale_bias[j * 2 + 1]);
+            usable &= docs[j].scale > 0 && docs[j].bias <= 0 && std::isfinite(docs[j].scale) &&
+                      std::isfinite(docs[j].bias);
+            min_scale = fs_min(min_scale, docs[j].scale);
+            max_scale = fs_max(max_scale, docs[j].scale);
+            max_bias = fs_max(max_bias, docs[j].bias);
         }
     }
     // A positive document scale makes the score monotone in the integer sum.
@@ -5074,16 +5079,37 @@ static inline uint32_t pq4d_possible_lanes(const uint16_t* sums, int cutoff) {
         _mm256_movemask_epi8(_mm256_permute4x64_epi64(_mm256_packs_epi16(first, second), 0xD8)));
 }
 
-static FS_NOINLINE void pq4d_push_possible_lanes(uint32_t mask, const uint16_t* sums, const float* doc_scales,
-                                                 const float* doc_biases, float lut_scale, float lut_bias,
+static FS_NOINLINE void pq4d_push_possible_lanes(uint32_t mask, const uint16_t* sums, const Pq4dDocParams* docs,
+                                                  float lut_scale, float lut_bias,
                                                  float query_const, int first_doc, FlatTopK& heap) {
     while (mask) {
         const int j = ctz64(mask);
         mask &= mask - 1;
         const float raw = std::fma(static_cast<float>(sums[j]), lut_scale, lut_bias);
-        const float score = std::fma(raw, doc_scales[j], query_const + doc_biases[j]);
-        if (score > heap.thresh)
-            heap.push(score, first_doc + j);
+        const float score = std::fma(raw, docs[j].scale, query_const + docs[j].bias);
+        if (!(score > heap.thresh))
+            continue;
+#if defined(__clang__)
+        // Clang calls FlatTopK::push out of line and spills the three scoring constants.
+        // The cutoff is valid only after the heap fills. Replace its worst hit in a single
+        // downward pass, keeping the scoring constants live across successful insertions.
+        const ScoreId hit{score, first_doc + j};
+        int parent = 0;
+        while (parent < heap.size / 2) {
+            int child = 2 * parent + 1;
+            if (child + 1 < heap.size && HitWorseFirst{}(heap.data[child], heap.data[child + 1]))
+                ++child;
+            if (!HitWorseFirst{}(hit, heap.data[child]))
+                break;
+            heap.data[parent] = heap.data[child];
+            parent = child;
+        }
+        heap.data[parent] = hit;
+        heap.thresh = heap.data[0].score;
+#else
+        // GCC keeps the existing heap update and the scoring constants in registers.
+        heap.push(score, first_doc + j);
+#endif
     }
 }
 #endif
@@ -5180,7 +5206,7 @@ static void pq4d_c16_topk_impl(
             if (!has_filter) {
 #if FS_PQ4D_AVX2_SLAB_SCREEN
 
-                alignas(32) float doc_scales[32 * BLK_SLAB], doc_biases[32 * BLK_SLAB];
+                alignas(32) Pq4dDocParams docs[32 * BLK_SLAB];
 #endif
                 for (int bs = sb0; bs < sb1; bs += BLK_SLAB) {
                     const int be = fs_min(sb1, bs + BLK_SLAB);
@@ -5188,7 +5214,7 @@ static void pq4d_c16_topk_impl(
                     Pq4dSlabBounds bounds(LUT_BITS == 6 && q_cnt >= 32 && scale_bias_u16
                                               ? scale_bias_u16 + static_cast<size_t>(bs) * 64
                                               : nullptr,
-                                          fs_min((be - bs) * 32, N - bs * 32), doc_scales, doc_biases);
+                                          fs_min((be - bs) * 32, N - bs * 32), docs);
 #endif
                     int lq = 0;
                     for (; lq + 4 <= q_cnt; lq += 4) {
@@ -5218,8 +5244,7 @@ static void pq4d_c16_topk_impl(
                                     if (cutoffs[lane] >= 0) {
                                         const uint32_t mask = pq4d_possible_lanes(sums, cutoffs[lane]);
                                         if (mask) {
-                                            pq4d_push_possible_lanes(mask, sums, doc_scales + (blk - bs) * 32,
-                                                                     doc_biases + (blk - bs) * 32, l_sc[qi + lane], l_bi[qi + lane],
+                                            pq4d_push_possible_lanes(mask, sums, docs + (blk - bs) * 32, l_sc[qi + lane], l_bi[qi + lane],
                                                                      q_const[qi + lane], d0, heap);
                                         }
                                         continue;
