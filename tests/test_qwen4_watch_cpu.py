@@ -106,6 +106,8 @@ def test_parent_saves_interrupted_receipt_after_reaping(tmp_path, monkeypatch):
 import os, time
 from pathlib import Path
 assert os.environ["QWEN4_WATCH_PARENT"] == str(os.getppid())
+print("unrelated text must stay private")
+print('Q4_PROGRESS {{"phase":"sampled","suppressed":true,"pyc_files":0,"read_bytes":12,"written_bytes":0}}', flush=True)
 Path({str(pid_file)!r}).write_text(str(os.getpid()))
 time.sleep(30)
 """)
@@ -130,7 +132,10 @@ time.sleep(30)
     receipt = json.loads(out.read_bytes())
     assert receipt["lock"]["finalized"] and receipt["watch"]["launched"]
     assert receipt["reasons"] == ["live_contention", "interrupted"]
-    assert not receipt["deployment_approved"]
+    assert not receipt["deployment_approved"] and "events" not in receipt
+    assert receipt["watch"]["partial"] == [dict(phase="sampled", suppressed=True, pyc_files=0,
+                                                  read_bytes=12, written_bytes=0, active_bytes=None)]
+    assert "private" not in str(receipt)
 
 
 def test_contention_receipt_excludes_command_and_pid(monkeypatch, signals):
@@ -141,3 +146,12 @@ def test_contention_receipt_excludes_command_and_pid(monkeypatch, signals):
     worker, report = watch.run_watched(["never-launch"], *signals)
     assert worker is None and not report["launched"] and report["max_contenders"] == 2
     assert report["categories"] == ["os_indexing_or_backup"] and "sensitive" not in str(report)
+
+
+def test_interrupted_progress_filters_untrusted_output(capsys):
+    watch.emit_progress("before.partial.layers.17", read_bytes=42, written_bytes=12, suppressed=False)
+    row = capsys.readouterr().out
+    mixed = ("other output\nQ4_PROGRESS {bad}\n" + row.replace("before.partial.layers.17", "/private/other")
+             + row.replace("42", "false") + row.replace("12", "-1") + row + row.rstrip())
+    assert watch._partial(mixed) == [dict(phase="before.partial.layers.17", read_bytes=42, written_bytes=12,
+                                          suppressed=False, pyc_files=None, active_bytes=None)]

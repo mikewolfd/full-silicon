@@ -242,13 +242,20 @@ def main():
         cli.error("diagnostic child requires the live parent supervisor")
     from bench_lib import pressure, strict
     from bench_lib.qwen4_startup import monitor_wired, wired_issue
-    from bench_lib.qwen4_watch import run_watched
+    from bench_lib.qwen4_watch import emit_progress, run_watched
     from fast_shared.bench import locked_swap_window, write_worker_json
 
     if args.worker_out_file:
         args.process = process
         args.host = strict.host_metadata()
         process["io_imported"] = early_io()
+        if args.probe in ("control", "startup") and process["io_imported"]:
+            def progress(phase, io, active=None):
+                emit_progress(phase, **io, suppressed=process["dont_write_bytecode"], active_bytes=active,
+                              pyc_files=pyc_count() if phase in ("imports", "sampled") else None)
+
+            args.progress = progress
+            progress("imports", process["io_imported"])
         payload = diagnose(args)
         process["pyc_after"] = pyc_count()
         payload.update(process=process, child_host=args.host)

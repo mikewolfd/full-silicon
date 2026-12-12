@@ -391,7 +391,15 @@ def run(args, read_vm):
     guard.arm()
     cap = strict.host_metadata()["capacity_bytes"]
     timeline = Timeline(meter, guard, mx, read_vm, cap * 78 // 100)
-    mark = timeline.mark
+    progress = getattr(args, "progress", None)
+
+    def mark(phase, **kwargs):
+        timeline.mark(phase, **kwargs)
+        if progress and phase != "idle":
+            row = timeline.events[-1]
+            if not row.get("issue"):
+                progress(phase, row["io"], row["active"])
+
     data = dict(events=timeline.events, page_bytes=os.sysconf("SC_PAGE_SIZE"), **strict.model_identity(root))
     lines = guard.lines
     data["device_guard_lines"] = list(lines) if lines else None
@@ -406,6 +414,9 @@ def run(args, read_vm):
                 raise StopProbe("residency_unavailable") from exc
             if strict.model_identity(root)["snapshot_fingerprint"] != data["snapshot_fingerprint"]:
                 raise StopProbe("snapshot_changed")
+            if progress:
+                row = timeline.events[-1]
+                progress("sampled", row["io"], row["active"])
         if args.probe == "read":
             data["read_bytes"] = read_control(root, mark)
         elif args.probe == "control":

@@ -2258,6 +2258,14 @@ def _defer_worker_cancellation() -> Iterator[list[int]]:
             raise SystemExit(128 + pending[0])
 
 
+class WorkerInterrupted(Exception):
+    """Raise in a live check to retain buffered diagnostics after verified teardown."""
+
+    output: str | None = None
+    stderr: str | None = None
+    returncode: int | None = None
+
+
 def run_supervised_process(
     cmd: Sequence[str], *, timeout: float, cwd: str | Path | None = None,
     env: Mapping[str, str] | None = None, input_text: str | None = None,
@@ -2285,7 +2293,7 @@ def run_supervised_process(
         )
         groups: set[int] = set()
         deadline = time.monotonic() + timeout
-        timed_out = None
+        failure = None
         stdout = stderr = ""
         try:
             while not cancelled:
@@ -2301,11 +2309,14 @@ def run_supervised_process(
                     input_text = None  # communicate resumes the original input after timeout
                     if time.monotonic() >= deadline or proc.poll() is not None:
                         exc.timeout = timeout
-                        timed_out = exc
+                        failure = exc
                         raise
                     if _force_kill_and_reap_pgid:
                         _, current = list_descendant_tree(proc.pid, proc.pid)
                         groups.update(g for g in current if g != proc.pid)
+        except WorkerInterrupted as exc:
+            failure = exc
+            raise
         finally:
             try:
                 if proc.returncode is not None:
@@ -2343,17 +2354,17 @@ def run_supervised_process(
                     except ProcessLookupError:
                         pass
                     proc.wait(timeout=3)
-                if timed_out is not None:
-                    # A deadline can interrupt communicate before it reads the
+                if failure is not None:
+                    # A live stop or deadline can interrupt the read of the
                     # final diagnostics. A retry returns the full buffers, so
                     # replace the partial capture instead of appending to it.
                     try:
-                        timed_out.output, timed_out.stderr = proc.communicate(timeout=0.25)
+                        failure.output, failure.stderr = proc.communicate(timeout=0.25)
                     except (subprocess.TimeoutExpired, OSError, ValueError):
-                        pass  # Preserve the original capture and timeout.
+                        pass  # Preserve the original failure.
             finally:
-                if timed_out is not None:
-                    timed_out.returncode = proc.returncode
+                if failure is not None:
+                    failure.returncode = proc.returncode
                 for stream in (getattr(proc, name, None) for name in ("stdin", "stdout", "stderr")):
                     if stream is not None:
                         stream.close()
