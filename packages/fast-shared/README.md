@@ -100,6 +100,27 @@ The public Metal search returned identical top-10 hit counts for C4 and `pq4d_c1
 
 With one record ID per passage and inline FP16 refinement, the 20K × 512D v3 file measured 21.44 MB for C4 and 22.08 MB for PQ4D. At 250K × 1024D, the files measured 532.01 MB and 548.01 MB. File sizes include the packed codes, lookup data, mappings and header.
 
+### Faster E8 index builds on Metal
+
+Set `e8_fused_encode=True` when building or appending an `e8_2b` index. The option combines the four candidate code searches in a Metal kernel and uses the reference rounding for close choices. Both Macs produced identical packed codes, FP16 metadata, centering vectors, FP16 rerank vectors, and reopened search results relative to their respective stock builds. CPU, small inputs, custom alpha grids and other supported dimensions use the stock encoder.
+
+```python
+from fast_shared.vpack_compressed import write_vpack_v3
+
+write_vpack_v3(
+    "passages.vpack", passage_embeddings, codec="e8_2b",
+    e8_fused_encode=True, use_metal=True,
+)
+```
+
+The totals include normalization, rotation, encoding, writing a v3 file with inline FP16 refinement, and reopening it. Each corpus used warm filesystem cache, four threads, and worker headroom. Median paired speedups are calculated per round. [Public build, byte parity and compiler measurements](../../docs/benchmarks/vpack_e8_fused_public_build_headroom.json)
+
+| FiQA embeddings | M4 Pro stock → fused | M4 Pro speedup | M5 stock → fused | M5 speedup |
+| --- | ---: | ---: | ---: | ---: |
+| BGE, 20K × 384D | 180 → 53 ms | 3.53× | 314 → 83 ms | 3.79× |
+| EmbeddingGemma, 50K × 512D | 603 → 175 ms | 3.40× | 999 → 237 ms | 4.34× |
+| FastPplx, 50K × 1024D | 1,201 → 291 ms | 4.12× | 1,968 → 373 ms | 5.36× |
+
 ## Core capabilities
 
 | Capability | Module | What it provides |

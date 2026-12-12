@@ -10,10 +10,10 @@ import fast_exact_fma
 import vectorized
 
 
-def check():
+def check(encoders=None):
     rng = np.random.default_rng(8017)
     results = {}
-    for name, enc in (
+    for name, enc in encoders or (
         ("guarded", fast_exact.encode),
         ("guard_fma", fast_exact_fma.encode),
         ("vectorized", vectorized.encode),
@@ -60,8 +60,8 @@ def check():
                 total += n
         results[name] = {"row_comparisons": total, "mismatched_shapes": bad}
         print(name, total, bad, flush=True)
-    Path("boundaries.json").write_text(json.dumps(results, indent=2) + "\n")
+    return results
 
 
 if __name__ == "__main__":
-    check()
+    Path("boundaries.json").write_text(json.dumps(check(), indent=2) + "\n")
