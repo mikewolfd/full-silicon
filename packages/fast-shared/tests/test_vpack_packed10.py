@@ -183,3 +183,21 @@ def test_packed_refinement_public_build_and_refspec_writer(tmp_path):
         np.testing.assert_array_equal(actual[1], expected[1])
     with pytest.raises(ValueError, match="v3"):
         write_vpack(path, rows, mode="binary_i8", **opts)
+
+
+@pytest.mark.parametrize(("nq", "depth"), [(1, 319), (7, 129)])
+def test_parallel_native_refinement_preserves_score_bits(nq, depth):
+    from fast_shared import _vpack_packed10 as module
+
+    if module._cpu_kernel() is None:
+        pytest.skip("native C++ compiler unavailable")
+    rng = np.random.default_rng(861)
+    corpus = rng.normal(size=(321, 1024)).astype(np.float32)
+    store = Packed10.encode(vp.l2_normalize_f32(corpus))
+    q = rng.normal(size=(nq, 1024)).astype(np.float32)
+    ids = rng.integers(-1, 324, size=(nq, depth), dtype=np.int32)
+    ids[:, 0] = -1
+    one = store.cpu_scores(q, ids, "portable_cpp", max_threads=1)
+    for workers in (2, 4):
+        many = store.cpu_scores(q, ids, "portable_cpp", max_threads=workers)
+        np.testing.assert_array_equal(many.view(np.uint32), one.view(np.uint32))

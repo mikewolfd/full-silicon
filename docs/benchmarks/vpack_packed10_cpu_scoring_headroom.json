@@ -1,0 +1,562 @@
+{
+  "method": "Packed10 PQ4D public search at 100K passages on four cores with headroom. The candidate spreads the existing scalar-owner SIMD scoring across four worker chunks. Both arms use identical 256 sampled queries. Tests compare all returned IDs and FP32 score bits. Four alternating ABBA/BAAB rounds retain full search time including selection, refinement, ordering and materialization.",
+  "expected_comparisons": [
+    "M5",
+    "M4 Pro"
+  ],
+  "results": {
+    "M5": {
+      "job": "job-99e892d37840",
+      "bundle": "beb10d9907ec02d907702bdf44e69301f20903ac89bd306ff46de7a4c466e077",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 1498.109,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": {
+        "hashes": {
+          "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+          "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f",
+          "gt_ids": "33c08475eef17a89a4a742444c3256235e877c8dd4a9ae16965d1fc913520a77"
+        },
+        "rows": 100000,
+        "dim": 1024,
+        "queries": 256,
+        "native_code_sha256": "5bcd0f4bb8753bc4339ee053f711f851dd2ab6422c5df9de840578c5acab012b",
+        "results": [
+          {
+            "batch": 1,
+            "depth": 64,
+            "hits": 2554,
+            "slots": 2560,
+            "passes": [
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 94533669
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 106575465
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 99957371
+              },
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 98230174
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 98921168
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 99112923
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 96500455
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 96356638
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 97130042
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 102083216
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 96895337
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 95888346
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 99411713
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 103917288
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 105689485
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 100617944
+              }
+            ]
+          },
+          {
+            "batch": 1,
+            "depth": 128,
+            "hits": 2558,
+            "slots": 2560,
+            "passes": [
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 123614172
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 118127252
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 115015465
+              },
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 115984952
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 119689369
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 119133489
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 113646792
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 119175365
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 120168626
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 113954609
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 116032254
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 119325075
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 116586711
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 115436776
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 113318363
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 120168289
+              }
+            ]
+          },
+          {
+            "batch": 1,
+            "depth": 256,
+            "hits": 2559,
+            "slots": 2560,
+            "passes": [
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 155977240
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 146818085
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 143404380
+              },
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 158417790
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 158102288
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 145429708
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 145223204
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 157188252
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 158556263
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 145035333
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 144716259
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 158484846
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 156723422
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 144455917
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 144659780
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 158372627
+              }
+            ]
+          },
+          {
+            "batch": 16,
+            "depth": 64,
+            "hits": 2554,
+            "slots": 2560,
+            "passes": [
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 50389753
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 45336497
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 44729207
+              },
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 50316417
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 50046375
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 45388918
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 45232587
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 49944125
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 50181208
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 45549836
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 46541332
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 50174543
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 50223543
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 45618126
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 45182835
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 49824750
+              }
+            ]
+          },
+          {
+            "batch": 16,
+            "depth": 128,
+            "hits": 2558,
+            "slots": 2560,
+            "passes": [
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 62627832
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 51396838
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 51735123
+              },
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 62185999
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 61976166
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 51991754
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 51954666
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 62163291
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 66868168
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 53279541
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 57880209
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 70454999
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 69112292
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 52938624
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 57201332
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 69227292
+              }
+            ]
+          },
+          {
+            "batch": 16,
+            "depth": 256,
+            "hits": 2559,
+            "slots": 2560,
+            "passes": [
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 89816334
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 64571417
+              },
+              {
+                "round": 0,
+                "arm": "parallel",
+                "ns": 73186211
+              },
+              {
+                "round": 0,
+                "arm": "serial",
+                "ns": 93071415
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 88154249
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 71884125
+              },
+              {
+                "round": 1,
+                "arm": "parallel",
+                "ns": 70377249
+              },
+              {
+                "round": 1,
+                "arm": "serial",
+                "ns": 92015086
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 89001249
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 66010418
+              },
+              {
+                "round": 2,
+                "arm": "parallel",
+                "ns": 73472043
+              },
+              {
+                "round": 2,
+                "arm": "serial",
+                "ns": 92435959
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 90299207
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 66613419
+              },
+              {
+                "round": 3,
+                "arm": "parallel",
+                "ns": 72097582
+              },
+              {
+                "round": 3,
+                "arm": "serial",
+                "ns": 95085582
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

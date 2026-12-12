@@ -8,35 +8,9 @@ from unittest.mock import patch
 
 import numpy as np
 from fast_shared import _vpack_packed10 as packed
-from fast_shared import cpu_kernels as ck
 from fast_shared.vpack_compressed import CompressedVPackIndex
 
 ROOT = Path.home() / ".cache/fast-silicon/msmarco_cohere_v3_100k_dev1k_v1"
-
-# Each worker runs the production dot-product kernel over disjoint candidates.
-# The probe fixes the search budget at four for both the scan and refinement.
-WRAPPER = r"""
-extern "C" __attribute__((visibility("default"))) void score_parallel(
-        const float* queries, const int32_t* ids, const int8_t* high,
-        const uint8_t* low, const float* scales, int nq, int depth,
-        int dim, int docs, float* scores) {
-    const int chunks = std::min(detect_worker_threads(4), nq == 1 ? depth : nq);
-    parallel_for_chunks(chunks, [&](int t) {
-        if (nq == 1) {
-            const int begin = int(int64_t(depth) * t / chunks);
-            const int end = int(int64_t(depth) * (t + 1) / chunks);
-            packed10_scores(queries, ids + begin, high, low, scales + begin,
-                            1, end - begin, dim, docs, scores + begin);
-        } else {
-            const int begin = int(int64_t(nq) * t / chunks);
-            const int end = int(int64_t(nq) * (t + 1) / chunks);
-            const size_t offset = size_t(begin) * depth;
-            packed10_scores(queries + size_t(begin) * dim, ids + offset, high, low,
-                            scales + offset, end - begin, depth, dim, docs, scores + offset);
-        }
-    });
-}
-"""
 
 
 def run():
@@ -50,25 +24,15 @@ def run():
     index = CompressedVPackIndex.build(
         arrays["corpus"], codec="pq4d_c16", rerank_precision="packed10", use_metal=False
     )
-    baseline = packed._cpu_kernel()
-    if baseline is None:
+    if packed._cpu_kernel() is None:
         raise RuntimeError("production native refinement unavailable")
-    lib = ck._compile_shared_kernel(
-        "packed10_parallel_probe",
-        "#include <algorithm>\n"
-        + ck._COMMON_RUNTIME_CPP
-        + packed._CPP_SOURCE
-        + WRAPPER,
-        "portable_cpp",
-    )
-    candidate = lib.score_parallel
-    candidate.argtypes = baseline.argtypes
-    candidate.restype = None
+    store = index.rerank_packed10
+    score_candidates = store.cpu_scores
     positions = np.random.default_rng(619).permutation(len(arrays["queries"]))[:256]
     queries = arrays["queries"][positions]
     truth = arrays["gt_ids"][positions]
     results = []
-    native = {"serial": baseline, "parallel": candidate}
+    budgets = {"serial": 1, "parallel": 4}
     for batch in (1, 16):
         for depth in (64, 128, 256):
             reference = []
@@ -76,7 +40,12 @@ def run():
             for rnd in range(4):
                 order = ("serial", "parallel", "parallel", "serial")
                 for arm in order if rnd % 2 == 0 else reversed(order):
-                    with patch.object(packed, "_cpu_kernel", lambda: native[arm]):
+
+                    def score(q, ids, backend, max_threads=0):
+                        assert max_threads == 4
+                        return score_candidates(q, ids, backend, budgets[arm])
+
+                    with patch.object(store, "cpu_scores", score):
                         index.search_dense(
                             queries[:batch],
                             k=10,
