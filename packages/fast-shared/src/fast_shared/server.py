@@ -1126,6 +1126,11 @@ def _stopped_item(item: Any, stops: Sequence[str], serving: dict[str, Any]) -> A
     )
 
 
+# Capture the caller's policy when creating the iterator. Responses needs
+# evidence of completion, while chat accepts plain token iterators ending at EOF.
+_require_stream_finish_reason = ContextVar("require_stream_finish_reason", default=False)
+
+
 def iter_chat_sse_events(
     req_model: str,
     item: Any,
@@ -1134,6 +1139,7 @@ def iter_chat_sse_events(
     request_start_perf: float | None = None,
     stats_out: dict[str, Any] | None = None,
     stop_sequences: Sequence[str] = (),
+    require_finish_reason: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Yield incremental OpenAI `chat.completion.chunk` SSE events from a token stream or completed item."""
     t0 = request_start_perf if request_start_perf is not None else time.perf_counter()
@@ -1231,7 +1237,7 @@ def iter_chat_sse_events(
     streamed_chunks = 0
     output_chunks = 0
     source_chunks = 0
-    finish_reason = "stop"
+    finish_reason = None
     buffer = StopBuffer(stop_sequences)
 
     def content_event(text: str) -> dict[str, Any]:
@@ -1337,7 +1343,7 @@ def iter_chat_sse_events(
                 streamed_chunks += 1
                 yield content_event(delta_text)
             if buffer.matched:
-                finish_reason = _matched_stop_reason(finish_reason)
+                finish_reason = "stop" if finish_reason is None else _matched_stop_reason(finish_reason)
                 break
             if tool_calls_chunk:
                 formatted_tcs = _format_sse_tool_calls(tool_calls_chunk, tool_call_index)
@@ -1372,6 +1378,8 @@ def iter_chat_sse_events(
         if callable(close_fn):
             close_fn()
 
+    if finish_reason is None:
+        finish_reason = "unknown" if require_finish_reason else "stop"
     eff_ttft_ms = ttft_ms_opt if ttft_ms_opt is not None else round((time.perf_counter() - t0) * 1000.0, 3)
     total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     eff_comp_toks = explicit_comp_toks if explicit_comp_toks is not None else streamed_chunks
@@ -3508,6 +3516,7 @@ class OpenAIChatAdapter:
                         request_start_perf=t0,
                         stats_out=stats_box,
                         stop_sequences=stops,
+                        require_finish_reason=_require_stream_finish_reason.get(),
                     ),
                     True,
                 )
@@ -3794,7 +3803,8 @@ def dispatch_chat_completion(
 
             return 200, iter_chat_sse_events(eff_model, _locked_gen(), include_usage=include_usage,
                                              request_start_perf=t0, stats_out={"serving": ctx["serving"]},
-                                             stop_sequences=stops), True
+                                             stop_sequences=stops,
+                                             require_finish_reason=_require_stream_finish_reason.get()), True
 
     t0_batch = time.perf_counter()
     with eng_lock:

@@ -26,6 +26,7 @@ from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
     _pop_openai_response_headers,
+    _require_stream_finish_reason,
     _resolve_route_target,
     _set_openai_response_headers,
     dispatch_chat_completion,
@@ -1169,6 +1170,7 @@ def dispatch_responses_request(
     created_at = int(time.time())
 
     _set_openai_response_headers(None)
+    token = _require_stream_finish_reason.set(translated.stream)
     try:
         status, payload, is_sse = dispatch_chat_completion(
             target_obj,
@@ -1180,6 +1182,8 @@ def dispatch_responses_request(
     except Exception:
         _pop_openai_response_headers()
         raise
+    finally:
+        _require_stream_finish_reason.reset(token)
 
     if status != 200:
         err_msg = (
