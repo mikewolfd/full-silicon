@@ -109,6 +109,9 @@ def test_apple_vision_bands3_auto_retries_bands2_on_strip_drop() -> None:
     assert res.backend_used == "apple-vision:accurate:b2"
     assert res.metadata["bands"] == 2
     assert res.metadata["vision_completeness_retry"]["adopted"] is True
+    assert res.initial_raw_text == res.attempts[0]["raw_text"]
+    assert "band3 strip" in res.initial_raw_text and "band2 line" in res.raw_text
+    assert res.attempts[0]["action"] == "retry_bands" and not res.attempts[0]["selected"]
     assert res.metadata["vision_completeness_retry"]["reason"] == "interior_strip_drop"
     assert len(mock_engine.strip_heights) == 5
 
@@ -118,3 +121,16 @@ def test_apple_vision_bands3_auto_retries_bands2_on_strip_drop() -> None:
     _ = check_vision_vertical_ink_completeness(_lines_for_bands([(0.09, 0.11)]), big)  # warmup numpy paths
     res_big = check_vision_vertical_ink_completeness(_lines_for_bands([(0.09, 0.11)]), big)
     assert res_big["ms"] < 1.5
+
+
+def test_empty_read_distinguishes_blank_page_from_visible_ink() -> None:
+    ocr = AppleVisionOCR(bands=1, auto_orient=False, engine=lambda *_args: [])
+    for bands in ([], [(0.1, 0.2)]):
+        image = _draw_text_bars_image(bands)
+        direct = ocr.recognize_image(image, page_index=1)
+        shared = ocr.recognize_rgb_buffer(image.tobytes(), *image.size, page_index=1)
+        for result in (direct, shared):
+            assert result.complete is (not bands)
+            assert result.finish_reason == ("unreadable" if bands else "stop")
+            assert result.metadata["empty_read"] == ("ink_detected" if bands else "blank")
+            assert result.page_index == 1 and result.raw_text == ""

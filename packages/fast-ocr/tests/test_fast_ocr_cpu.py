@@ -2897,6 +2897,33 @@ def test_ovis_preserves_caller_peak_memory_and_long_period_loop_recovery_cpu(
     assert all(int(c.get("_post_cap_retries", 0)) == 1 for c in retry_calls)  # post-cap retries are counted
 
 
+def test_ovis_text_keeps_original_decode_and_detects_an_empty_scan(tmp_path, monkeypatch) -> None:
+    tokens: list[int] = []
+
+    def next_token(state, eos_id):
+        idx = state["attempt_step"]
+        return tokens[idx] if idx < len(tokens) else eos_id
+
+    engine, tokenizer, _ = _build_stub_ovis_engine(tmp_path, monkeypatch, next_token)
+    raw = "<table><tr><td>Wick</td><td>0012</td></tr></table>"
+    tokens.extend(tokenizer.encode(raw))
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        image = Image.new("RGB", (64, 64), "white")
+        page = engine.ocr_image(image, page_index=7, output_format="text")
+        assert page.text == "Wick\t0012" and page.page_index == 7
+        assert page.raw_text == page.initial_raw_text == raw and page.complete
+        tokens.clear()
+        blank = engine.ocr_image(image, output_format="text")
+        assert blank.complete and blank.metadata["empty_read"] == "blank"
+        image.paste("black", (20, 20, 50, 30))
+        unreadable = engine.ocr_image(image, output_format="text")
+        assert not unreadable.complete and unreadable.finish_reason == "unreadable"
+    finally:
+        mx.set_default_device(previous_device)
+
+
 def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Cropped -> uncropped -> loop-breaker retries on a loop the breaker cannot break: the last retry stops and trims.
 
@@ -2938,6 +2965,11 @@ def test_ovis_last_loop_retry_stops_and_trims_cpu(tmp_path: Path, monkeypatch: p
         trim = res.metadata["loop_trim"]
         assert trim["action"] == "trim_last_retry" and trim["detected_period"] == 12
         assert res.finish_reason == "stop"
+        assert not res.complete
+        assert len(res.attempts) == 3
+        assert res.initial_raw_text == res.attempts[0]["raw_text"]
+        assert res.attempts[-1]["action"] == "trim_last_retry"
+        assert all(not attempt["selected"] for attempt in res.attempts)
         assert _FINAL_LOOP_STOP_TOKENS <= trim["decoded_tokens"] - trim["detected_at_tokens"] < _FINAL_LOOP_STOP_TOKENS + 8
         assert trim["decoded_tokens"] < 8192
         assert len(prefix) <= trim["kept_tokens"] < len(prefix) + len(cycle)
@@ -3396,6 +3428,8 @@ def test_ovis_single_page_vertical_split_pre_recovery_retry_cpu(
     assert rec["split_issues_before"] == 1
     assert rec["split_issues_after"] == 0
     assert res.raw_text == clean_html
+    assert res.initial_raw_text == res.attempts[0]["raw_text"] == split_html
+    assert res.attempts[0]["table_qa_recovery"]["repairs"][0]["after"] == "100.00"
     assert detect_vertical_split_tables(res.text) == []
 
 

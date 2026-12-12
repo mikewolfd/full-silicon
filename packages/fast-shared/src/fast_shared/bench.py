@@ -2375,21 +2375,26 @@ def summarize_cold_warm_latencies(
     }
 
 
-def read_host_swap_used_mib() -> float:
-    """Return current macOS host swap usage in MiB via `sysctl -n vm.swapusage` (`0.0` off-macOS)."""
+def sample_host_swap_used_mib() -> float | None:
+    """Return current macOS swap usage in MiB, preserving missing measurements."""
     if platform.system() != "Darwin":
-        return 0.0
+        return None
     try:
         out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
-        return 0.0
-    m = re.search(r"used\s*=\s*([0-9.]+)\s*([KMGTP]?)", out, re.IGNORECASE)
+        return None
+    m = re.search(r"used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)", out, re.IGNORECASE)
     if not m:
-        return 0.0
+        return None
     val = float(m.group(1))
     unit = m.group(2).upper()
     scale = {"K": 1.0 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}.get(unit, 1.0)
     return round(val * scale, 2)
+
+
+def read_host_swap_used_mib() -> float:
+    """Retain the legacy zero fallback for callers outside strict qualification."""
+    return sample_host_swap_used_mib() or 0.0
 
 
 class InsufficientUmaHeadroomError(RuntimeError):

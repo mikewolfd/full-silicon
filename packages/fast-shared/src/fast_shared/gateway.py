@@ -581,32 +581,51 @@ class UmaBudgetCoordinator:
         with self._budget_lock:
             self._admitted_spawns.discard(target_model_id)
 
+    def _resident_usage(self, target: str | None = None) -> tuple[int, int, list[tuple[float, str, Any]], bool]:
+        """Count reserved, loaded and stopping models until their processes exit."""
+        loaded_bytes = loaded_count = 0
+        idle = []
+        stopping = False
+        for mid, mgr in self._managers.items():
+            if mid == target:
+                continue
+            st = mgr.status()
+            state = str(st.get("state") or "UNLOADED").upper()
+            retiring = state == "EVICTING" or st.get("reaping_pid") is not None
+            if not retiring and state != "READY" and mid not in self._admitted_spawns:
+                continue
+            stopping |= retiring
+            spec = self._specs[mid]
+            footprint = self._estimate_loaded_bytes(spec, st)
+            if retiring:
+                # The last sample may precede allocations made by an in-flight call.
+                footprint = max(footprint, int(spec.approx_ram_gb * 1024**3))
+            loaded_bytes += footprint
+            loaded_count += 1
+            if not retiring and state == "READY" and int(st.get("active_requests") or 0) == 0:
+                idle.append((float(st.get("last_activity_epoch") or 0.0), mid, mgr))
+        return loaded_bytes, loaded_count, idle, stopping
+
     def ensure_headroom_for_external_gb(self, needed_gb: float, *, exclude_model_id: str | None = None) -> None:
         """Evict LRU idle resident models before submitting a local GPU `fast-worker` batch job."""
         needed_bytes = int(max(0.1, float(needed_gb)) * (1024**3))
         with self._budget_lock:
             while True:
-                loaded_bytes = 0
-                idle_victims: list[tuple[float, str, Any]] = []
-                for mid, mgr in self._managers.items():
-                    if exclude_model_id and mid == exclude_model_id:
-                        pass
-                    st = mgr.status()
-                    state = str(st.get("state") or "UNLOADED").upper()
-                    if state != "READY" and mid not in self._admitted_spawns:
-                        continue
-                    est = self._estimate_loaded_bytes(self._specs[mid], st)
-                    loaded_bytes += est
-                    if state == "READY" and int(st.get("active_requests", 0) or 0) == 0:
-                        last_act = float(st.get("last_activity_epoch", 0.0) or 0.0)
-                        idle_victims.append((last_act, mid, mgr))
-                if (loaded_bytes + needed_bytes) <= self.max_uma_bytes or not idle_victims:
+                loaded_bytes, _, idle_victims, stopping = self._resident_usage()
+                if (loaded_bytes + needed_bytes) <= self.max_uma_bytes:
+                    return
+                if not idle_victims:
+                    if stopping:
+                        raise CapacityExhaustedError("Waiting for a worker to release memory")
                     return
                 idle_victims.sort(key=lambda t: t[0])
                 _, _, victim_mgr = idle_victims[0]
                 if victim_mgr.evict_now(wait_if_busy=False):
                     self.lru_evictions_total += 1
                 else:
+                    _, _, _, stopping = self._resident_usage()
+                    if stopping:
+                        raise CapacityExhaustedError("Waiting for a worker to release memory")
                     return
 
     def prepare_for_spawn(self, target_model_id: str) -> None:
@@ -621,25 +640,7 @@ class UmaBudgetCoordinator:
 
         with self._budget_lock:
             while True:
-                loaded_bytes = 0
-                loaded_count = 0
-                idle_victims: list[tuple[float, str, Any]] = []
-
-                for mid, mgr in self._managers.items():
-                    if mid == target_model_id:
-                        continue
-                    st = mgr.status()
-                    state = str(st.get("state") or "UNLOADED").upper()
-                    is_admitted = mid in self._admitted_spawns
-                    if state != "READY" and not is_admitted:
-                        continue
-                    other_spec = self._specs[mid]
-                    est = self._estimate_loaded_bytes(other_spec, st)
-                    loaded_bytes += est
-                    loaded_count += 1
-                    if state == "READY" and int(st.get("active_requests", 0) or 0) == 0:
-                        last_act = float(st.get("last_activity_epoch", 0.0) or 0.0)
-                        idle_victims.append((last_act, mid, mgr))
+                loaded_bytes, loaded_count, idle_victims, _ = self._resident_usage(target_model_id)
 
                 over_uma = (loaded_count > 0) and ((loaded_bytes + needed_bytes) > self.max_uma_bytes)
                 over_slots = (self.max_loaded_models is not None) and ((loaded_count + 1) > self.max_loaded_models)
@@ -780,7 +781,9 @@ class UnifiedModelGateway:
                 max_seq_len=spec.context_length,
                 preload=False,
                 python_executable=python_executable,
-                use_rolling_in_worker=(spec.kind == "chat"),
+                # Qwen3.5 uses its native batch grammar for buffered streams.
+                # Qwen4's native stream also handles reasoning and tool parsing.
+                use_rolling_in_worker=spec.kind == "chat" and spec.package not in ("fast_qwen3", "fast_qwen4"),
                 prefix_disk_dir=sub_disk_dir,
                 prefix_disk_budget_mb=prefix_disk_budget_mb,
                 before_spawn_hook=self.coordinator.make_before_spawn_hook(spec.model_id),

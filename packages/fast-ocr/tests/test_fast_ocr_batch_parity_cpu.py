@@ -326,6 +326,12 @@ def test_ocr_images_compact_fp32_gdn_and_selective_b1_split_fallback_cpu(monkeyp
     assert "vertical_split_b1_fallback" not in results[2].metadata
 
     assert results[1].text == clean_html
+    assert results[1].initial_raw_text == split_html
+    assert results[1].raw_text == clean_html
+    assert results[1].attempts[0]["raw_text"] == split_html
+    assert results[1].attempts[0]["page_index"] == 1
+    assert not results[1].attempts[0]["selected"]
+    assert not results[0].attempts and not results[2].attempts
     assert results[1].metadata["vertical_split_b1_fallback"] is True
     rec = results[1].metadata["vertical_split_recovery"]
     assert rec["tables_before"] == 5
@@ -367,6 +373,16 @@ def test_ocr_images_compact_fp32_gdn_and_selective_b1_split_fallback_cpu(monkeyp
     assert seen_bmg_gdn == ["int8_blk32"]
     assert eng_keep.gdn_state_mode == "int8_blk32"
     assert "vertical_split_b1_fallback" not in res2[1].metadata
+    assert res2[1].attempts[0]["raw_text"] == split_html
+    assert not res2[1].attempts[0]["selected"]
+
+    eng_keep.tokenizer.register(10, "<table><tr><td>Wick</td><td>0012</td></tr></table>")
+    eng_keep.tokenizer.register(11, "<table><tr><td rowspan='2'>Wick</td></tr></table>")
+    grid, merged = eng_keep.ocr_images(imgs[:2], page_indices=[4, 8], output_format="text")
+    assert grid.text == "Wick\t0012" and grid.page_index == 4 and grid.complete
+    assert merged.page_index == 8 and not merged.complete and "rowspan" in merged.raw_text
+    with pytest.raises(ValueError, match="Expected 3 OCR pages, received 2"):
+        eng_keep.ocr_images(imgs, output_format="text")
 
 
 def test_summarize_html_tables_detects_vertical_split_vs_unified_ledger_cpu() -> None:

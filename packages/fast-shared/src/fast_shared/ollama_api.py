@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Callable, Literal
 
+from fast_shared.serving_options import GENERATION_FAILURES
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
@@ -319,6 +320,9 @@ def _translate_ollama_options_and_format(
     if opts is not None:
         if not isinstance(opts, Mapping):
             raise OllamaAPIError(400, "`options` must be an object")
+        for key in ("min_p", "frequency_penalty", "presence_penalty", "typical_p"):
+            if opts.get(key) is not None:
+                openai_req[key] = opts[key]
         if opts.get("temperature") is not None:
             openai_req["temperature"] = float(opts["temperature"])
         if opts.get("top_p") is not None:
@@ -370,6 +374,8 @@ def _translate_ollama_options_and_format(
         else:
             raise OllamaAPIError(400, "`think` must be a boolean or 'low'|'medium'|'high'")
 
+    if req.get("tool_choice") is not None:
+        openai_req["tool_choice"] = req["tool_choice"]
     tools = req.get("tools")
     if tools is not None:
         if not isinstance(tools, list):
@@ -419,9 +425,7 @@ def _map_ollama_done_reason(finish_reason: str | None) -> str:
     fr = (finish_reason or "stop").strip().lower()
     if fr in ("length", "max_tokens"):
         return "length"
-    if fr in ("tool_calls", "tool_use"):
-        return "stop"
-    return "stop"
+    return fr if fr in GENERATION_FAILURES else "stop"
 
 
 def _resolve_ollama_model_key(
@@ -1320,7 +1324,7 @@ def attach_ollama_routes(
                         extra_headers={"Retry-After": str(retry_after)},
                     )
                     return
-                _send_ollama_json(self, 500, {"error": str(exc)})
+                _send_ollama_json(self, 503 if getattr(exc, "status_code", None) == 503 else 500, {"error": str(exc)})
 
         def _handle_ollama_embed(self, req: dict[str, Any], *, legacy: bool) -> None:
             raw_model = req.get("model")

@@ -194,7 +194,23 @@ def test_continuation_stitching_and_opt_in_truncation_recovery() -> None:
     assert calls[0]["_continuation_depth"] == 1
     assert calls[0]["max_tokens"] == 2048
     assert c_res is not None
-    assert cont_meta == {"applied": True, "continuation_tokens": 14, "continuation_finish_reason": "stop"}
+    assert cont_meta == {
+        "applied": True,
+        "continuation_tokens": 14,
+        "continuation_finish_reason": "stop",
+        "attempt": {
+            "action": "continue",
+            "selected": True,
+            "page_index": 0,
+            "backend_used": "ovis:stub",
+            "raw_text": "| ID | Val |\n| --- | ---: |\n| row3 | 30 |",
+            "finish_reason": "stop",
+            "complete": True,
+            "incomplete_reason": None,
+            "rotation_applied_cw": 0,
+            "cropped_box_px": None,
+        },
+    }
     assert "| row1 | 10 |" in merged_c and "| row3 | 30 |" in merged_c
     assert merged_c.count("| ID | Val |") == 1
     assert raw_c.endswith("| row3 | 30 |")
