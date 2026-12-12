@@ -48,6 +48,10 @@ def test_plain_tables_preserve_literals_empty_fields_and_order() -> None:
     ("| Qty |\n| --- |\n| 0007 |", "Qty\n0007"),
     ("|A|B|\n|-|-|\n|1|2|", "A\tB\n1\t2"),
     ("|A|B|\n|:-|-:|\n|1|2|", "A\tB\n1\t2"),
+    ("Name | Symbol\n--- | ---\nX | " + r"\|", "Name\tSymbol\nX\t|"),
+    ("Name | Symbol\n--- | ---\nX | " + r"\||", "Name\tSymbol\nX\t|"),
+    ("Name | Symbol\n--- | ---\nX | " + r"\\|", "Name\tSymbol\nX\t" + r"\\"),
+    ("Name | Symbol\n--- | ---\nX | " + r"\\\\|", "Name\tSymbol\nX\t" + r"\\\\"),
 ])
 def test_short_markdown_separators_and_single_columns_render_as_text(source, rows) -> None:
     result = render_plain_tables(_page(source))

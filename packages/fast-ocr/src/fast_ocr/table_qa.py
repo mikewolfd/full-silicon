@@ -451,8 +451,6 @@ def _split_gfm_row(line: str, *, plain: bool = False) -> list[str]:
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
-    if s.endswith("|") and not s.endswith(r"\|"):
-        s = s[:-1]
     cells: list[str] = []
     cur: list[str] = []
 
@@ -476,7 +474,10 @@ def _split_gfm_row(line: str, *, plain: bool = False) -> list[str]:
             cur.append(ch)
     if plain and esc:
         cur.append("\\")
-    finish_cell()
+    # An unescaped terminal delimiter already finished the cell. The loop
+    # distinguishes literal pipes from separators after any number of escapes.
+    if cur or esc or not cells:
+        finish_cell()
     return cells
 
 

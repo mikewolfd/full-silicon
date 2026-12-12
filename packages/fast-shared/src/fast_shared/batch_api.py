@@ -69,6 +69,7 @@ from fast_shared.server import (
     clear_mlx_arena,
     dispatch_chat_completion,
     dispatch_completion,
+    extract_request_param,
     get_engine_lock,
     parse_openai_multimodal_messages,
     run_embedding_request,
@@ -1177,7 +1178,7 @@ class BatchManager:
                 default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                 kw = _gen_kwargs(body, default_whitespace_flexible=default_ws)
                 kw.pop("max_soft_tokens", None)
-                kw["use_chat_template"] = bool(body.get("use_chat_template", True))
+                kw["use_chat_template"] = bool(extract_request_param(body, "use_chat_template", True))
                 norm_msgs, images = parse_openai_multimodal_messages(
                     msgs,
                     allow_local_image_files=bool(getattr(obj, "allow_local_image_files", False)),
@@ -1303,7 +1304,7 @@ class BatchManager:
                     default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                     kw = _gen_kwargs(body, default_whitespace_flexible=default_ws)
                     kw.pop("max_soft_tokens", None)
-                    kw["use_chat_template"] = bool(body.get("use_chat_template", True))
+                    kw["use_chat_template"] = bool(extract_request_param(body, "use_chat_template", True))
                     kw = _preflight_generation(gen_batch_fn, body, kw)
                     eff_kw = _batch_kwargs(gen_batch_fn, body, kw)
                     sig = _kwarg_signature(eff_kw)

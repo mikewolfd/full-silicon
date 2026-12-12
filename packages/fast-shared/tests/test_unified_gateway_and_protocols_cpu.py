@@ -587,6 +587,29 @@ def test_generation_finish_status_survives_protocol_translation(reason):
         assert map_stop_reason(reason)[0] == ("max_tokens" if reason == "length" else "end_turn")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reason", ["error", "cancelled"])
+def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: str) -> None:
+    from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
+
+    store = ResponseStore()
+    translated = translate_responses_request({"input": "question"}, resolved_model="q", store=store)
+    common = dict(response_id="resp_error", created_at=1, model_label="q", translated=translated, store=store)
+    if stream:
+        events = [{"choices": [{"delta": {"content": "failed partial"}, "finish_reason": reason}]}]
+        list(iter_responses_sse_events(**common, chat_sse_events=events))
+    else:
+        payload = {"choices": [{"message": {"content": "failed partial"}, "finish_reason": reason}]}
+        _format_nonstream_response(**common, oai_payload=payload)
+    response = store.get("resp_error").response
+    assert response["status"] in {"failed", "cancelled"} and response["output_text"] == "failed partial"
+    with pytest.raises(ResponsesAPIError, match="Cannot continue") as caught:
+        translate_responses_request(
+            {"previous_response_id": "resp_error", "input": "continue"}, resolved_model="q", store=store
+        )
+    assert caught.value.status == 400 and caught.value.param == "previous_response_id"
+
+
 def test_openai_responses_api_streaming_tools_schema_and_previous_response_id() -> None:
     chat_eng = _RecordingChatEngine(model_name="qwen4")
     adapter = OpenAIChatAdapter(chat_eng, model_name="qwen4", default_whitespace_flexible=None)
@@ -798,6 +821,34 @@ def _poll_until(fn: Any, *, timeout: float = 5.0) -> Any:
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out polling batch completion")
         time.sleep(0.02)
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/completions"])
+@pytest.mark.parametrize("width", [1, 2, 4, 8, 16])
+def test_openai_batch_respects_nested_chat_template(tmp_path: Path, endpoint: str, width: int) -> None:
+    engine = _RecordingChatEngine()
+    mgr = BatchManager(chat_engines={"demo": engine}, storage_dir=tmp_path)
+    try:
+        records = []
+        for i in range(width * 2):
+            overrides = {"use_chat_template": True} if i % 2 else {}
+            prompt = f"item {i}"
+            content = ({"messages": [{"role": "user", "content": prompt}]}
+                       if endpoint == "/v1/chat/completions" else {"prompt": prompt})
+            body = {"model": "demo", **content, "extra_body": {"use_chat_template": False}, **overrides}
+            records.append(json.dumps({"custom_id": str(i), "method": "POST", "url": endpoint, "body": body}))
+        source = mgr.file_store.create_file("\n".join(records).encode(), filename="items.jsonl", purpose="batch")
+        job = mgr.create_openai_batch({"input_file_id": source.file_id, "endpoint": endpoint})
+        _poll_until(lambda: job if job.status in {"completed", "failed"} else None)
+        assert job.completed_count == 2 * width and job.failed_count == 0
+        assert len(engine.batch_calls) == 2
+        for call in engine.batch_calls:
+            assert call["batch_size"] == width
+            for prompt in call["prompts"]:
+                text = prompt[0]["content"] if isinstance(prompt, list) else prompt
+                assert call["kw"]["use_chat_template"] is bool(int(text.split()[-1]) % 2)
+    finally:
+        mgr.close()
 
 
 def test_openai_and_anthropic_native_batches_use_true_hardware_batching() -> None:

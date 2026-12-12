@@ -1032,6 +1032,20 @@ def test_qwen4_slots_mix_hidden_states_and_remap_single_and_multiple_rows():
             backend.release_slot(i)
 
 
+@pytest.mark.parametrize("schema", [None, {"type": "object"}])
+def test_gemma_rolling_refuses_thinking_before_admission(schema):
+    dispatcher = ContinuousStreamingDispatcher(
+        _PureNumpyGemma4Engine(), max_concurrent_streams=1, host_ram_gib=48, min_free_mem_gib=0
+    )
+    try:
+        with pytest.raises(ValueError, match="separate thinking"):
+            dispatcher.stream_chat("question", enable_thinking=True, json_schema=schema, max_tokens=512)
+        assert dispatcher.admission.in_flight == 0
+        assert list(dispatcher.stream_chat("answer", enable_thinking=False, max_tokens=1))
+    finally:
+        dispatcher.close()
+
+
 def test_qwen3_qwen4_gpt_oss_and_fallback_rolling_backends_concurrent_isolation() -> None:
     """Verify factory dispatch, concurrent multi-stream parity, and disconnect cleanup for
     Qwen3, Qwen4 (256E MoE/GDN), GPT-OSS, and fallback generator engines."""

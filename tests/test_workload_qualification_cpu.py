@@ -155,6 +155,7 @@ def _receipt(timestamp, ratio, scenario="question-answering"):
     run.update(
         timestamp_epoch=timestamp,
         dataset_lock_sha256="frozen",
+        comparisons=[{"abba_order": list("ABBA" * 3), "verdict": "PASS"}],
         workload_flags=["--mode gpu", "--mode gpu" if timestamp == 1 else "--mode ane"],
     )
     run["lock_telemetry"]["finalized"] = True
@@ -164,6 +165,7 @@ def _receipt(timestamp, ratio, scenario="question-answering"):
     )
     manifest["expected"] = []
     for parent in run["results"]:
+        parent["gate_verdict"] = "PASS"
         for leg in parent["child_records"]:
             leg["diagnostics"]["model_checkpoint"] = "demo"
             leg["diagnostics"]["effective_options"] = {
@@ -182,6 +184,36 @@ def _receipt(timestamp, ratio, scenario="question-answering"):
                 info = {k: leg[k] for k in ID_FIELDS if k != "case"}
                 manifest["expected"].append(dict(info, case=case))
     return run
+
+
+@pytest.mark.parametrize("phase", ["trial", "confirmation"])
+def test_qualification_blocks_shared_regressions_against_calibration(phase):
+    aa, ab, again = _receipt(1, 1.0), _receipt(2, 1.2), _receipt(3, 1.2)
+    run = ab if phase == "trial" else again
+    for parent in run["results"]:
+        for leg in parent["child_records"]:
+            leg["per_item_effective_scores"] = [0.5] * leg["n_items"]
+            leg["objective_score_e2e"] = 0.5
+            leg["effective_outcome_per_sec"] *= 0.5
+    out = q.qualify(aa["expected_manifest"], aa, ab, confirmation=again)
+    assert out["verdict"] == "FAIL"
+    assert f"{phase} lost calibrated case '0'" in out["failures"]
+
+
+def test_qualification_keeps_order_and_aggregate_evidence():
+    aa, ab = _receipt(1, 1.0), _receipt(2, 1.2)
+    manifest = aa["expected_manifest"]
+    ab["comparisons"][0]["abba_order"] = list("AABB" * 3)
+    assert q.qualify(manifest, aa, ab)["verdict"] == "FAIL"
+    del ab["comparisons"][0]["abba_order"]
+    assert q.qualify(manifest, aa, ab)["verdict"] == "UNVERIFIED"
+    ab = _receipt(2, 1.2)
+    ab["results"][1]["gate_verdict"] = "FAIL"
+    assert q.qualify(manifest, aa, ab)["verdict"] == "FAIL"
+    ab["results"][1]["gate_reasons"] = ["Gate3(EOT) ratio below required"]
+    assert q.qualify(manifest, aa, ab)["verdict"] == "UNRESOLVED"
+    ab["comparisons"][0]["verdict"] = "FAIL"
+    assert q.qualify(manifest, aa, ab)["verdict"] == "FAIL"
 
 
 def test_gate_checks_calibration_before_qualification_and_confirmation():

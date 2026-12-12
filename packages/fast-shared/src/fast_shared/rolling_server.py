@@ -3691,6 +3691,8 @@ class ContinuousStreamingDispatcher:
                     raise ValueError(f"{type(backend).__name__} does not support {key}")
             if kwargs.get("speculative") or kwargs.get("mode") not in (None, "auto", "gpu"):
                 raise ValueError("Rolling streams require a compatible GPU mode and no speculative drafting")
+            if isinstance(backend, Gemma4RollingSlotBackend) and kwargs.get("enable_thinking"):
+                raise ValueError("Gemma rolling streams cannot separate thinking from the answer. Use stream=false.")
             if isinstance(backend, (Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
                 if kwargs.get("json_schema") is not None or kwargs.get("enable_thinking"):
                     raise ValueError("Qwen slot streaming does not support json_schema or thinking")

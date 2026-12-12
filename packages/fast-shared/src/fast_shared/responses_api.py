@@ -378,6 +378,8 @@ def translate_responses_request(
         prior_entry = store.get(prev_id)
         if prior_entry is None:
             raise ResponsesAPIError(404, f"Previous response `{prev_id}` not found", param="previous_response_id")
+        if prior_entry.response.get("status") in {"failed", "cancelled"}:
+            raise ResponsesAPIError(400, "Cannot continue a failed or cancelled response", param="previous_response_id")
         prior_msgs = [dict(m) for m in prior_entry.conversation_messages]
         conv_root_id = prior_entry.conversation_root_id or prev_id
 

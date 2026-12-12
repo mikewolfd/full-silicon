@@ -406,6 +406,8 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
     fixed_width = None
     fixed_backends = {}
     fixed_order = None
+    calibrated_passes = set()
+    planned_order = list("ABBA") * len({row["cycle"] for row in expected})
     for name, run in reports.items():
         if run["expected_manifest"] != manifest:
             raise ValueError(f"{name} differs from the frozen schedule")
@@ -422,8 +424,14 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
             raise ValueError(f"{name} settings differ from plan")
         if run["lock_telemetry"].get("finalized") is not True:
             gaps.append(f"{name} lock measurements are incomplete")
+        comparisons = run.get("comparisons") or []
+        if len(comparisons) != 1 or not comparisons[0].get("abba_order"):
+            gaps.append(f"{name} needs one comparison with measured ABBA order")
+        elif comparisons[0]["abba_order"] != planned_order:
+            failures.append(f"{name} did not follow the planned ABBA order")
         observed = []
         observations = {}
+        lost = set()
         for parent in run["results"]:
             if parent.get("status", "ok") != "ok" or parent.get("verdict", "PASS") != "PASS":
                 failures.append(f"{name} failed result")
@@ -460,7 +468,13 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
                     fixed_width = width
                 if leg["arm"] != parent["arm"] or len(ids) != leg["n_items"] or set(ids) != cases:
                     raise ValueError("arm or input set changed between repeats")
+                for case, score in zip(ids, leg["per_item_effective_scores"], strict=True):
+                    if name == "calibration" and score == 1:
+                        calibrated_passes.add(case)
+                    elif name != "calibration" and case in calibrated_passes and score != 1:
+                        lost.add(case)
                 observed.extend({**leg, "case": item} for item in ids)
+        failures.extend(f"{name} lost calibrated case {case!r}" for case in sorted(lost))
         failures.extend(coverage_errors(expected, observed))
         for (arm, cycle, repeat), applied in observations.items():
             if arm != "candidate" or applied is None:
@@ -469,6 +483,23 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
             if base is not None and (base == applied) != (name == "calibration"):
                 gaps.append(f"{name} options did not produce the planned difference")
         out = output[name] = assess_slice(run, calibration=name == "calibration")
+        # Preserve a negative aggregate even if all its individual repeats passed.
+        # A timing-only miss needs independent confirmation before rejection.
+        aggregates = [(p.get("gate_verdict"), p.get("gate_reasons")) for p in run["results"]]
+        aggregates += [(c.get("verdict"), c.get("reasons")) for c in comparisons]
+        for verdict, reasons in aggregates:
+            if verdict == "PASS":
+                continue
+            if verdict == "UNRESOLVED" or (
+                verdict == "FAIL" and reasons and all(str(r).startswith("Gate3(EOT)") for r in reasons)
+            ):
+                if out["verdict"] == "PASS":
+                    out["unresolved"].append("aggregate comparison did not pass")
+                    out["verdict"] = "UNRESOLVED"
+            elif verdict in ("FAIL", "BLOCKED"):
+                failures.append(f"{name} failed aggregate comparison")
+            else:
+                gaps.append(f"{name} aggregate verdict missing or unknown")
         if out["verdict"] == "FAIL":
             failures.append(f"{name} failed")
         if out["verdict"] == "UNVERIFIED":
