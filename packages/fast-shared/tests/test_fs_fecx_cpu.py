@@ -253,8 +253,8 @@ def test_n1_tiny_buffers_compile_and_parity_e8_and_fp16_rerank(tmp_path: Path, d
 
 
 @pytest.mark.parametrize("dim", [384, 512, 768, 1024])
-def test_pq4d_c16_maxsim_fp32_lut_strict_parity_q1_17_32_40(dim: int) -> None:
-    """Verify `pq4d_c16_maxsim_score_metal` passes strict `<= 1e-4` parity vs CPU across Q={1,17,32,40}."""
+def test_pq4d_c16_maxsim_fp32_lut_strict_parity_at_tile_boundaries(dim: int) -> None:
+    """Verify `pq4d_c16_maxsim_score_metal` matches CPU within `1e-4` across the 8- and 16-token tile boundaries."""
     rng = np.random.default_rng(9500 + dim)
     n_docs = 32
     # Exercise empty(0), 1-tok odd tail(1), 2-tok tail(2,3,7,15), exact 16-tile(16,32),
@@ -289,7 +289,7 @@ def test_pq4d_c16_maxsim_fp32_lut_strict_parity_q1_17_32_40(dim: int) -> None:
 
     valid_mask = np.arange(n_docs) != 3
     for label, idx in (("unbiased_sb", idx_sb), ("legacy_no_sb", idx_leg)):
-        for q_len in (1, 16, 17, 32, 40):
+        for q_len in (1, 7, 8, 9, 16, 17, 32, 40):
             q_sub = q40[:q_len]
             sc_cpu = idx.score_maxsim(q_sub, use_metal=False)
             assert sc_cpu.shape == (n_docs,)

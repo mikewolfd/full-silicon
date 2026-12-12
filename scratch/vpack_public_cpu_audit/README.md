@@ -118,3 +118,20 @@ The fixture groups 12,288 real MS MARCO Cohere passage embeddings into 1,920 rag
 With both depths fixed, the next 61 queries recovered 607 of 610 neighbors with GW1B (99.51%) and 608 with PQ4D (99.67%) on each Mac. The GW1B primary file occupied 1,633,472 bytes and PQ4D occupied 1,658,304 bytes. Each used a 25,165,824-byte FP16 rerank sidecar. [Measurements, sizes, per-depth recall and spill counts](../../docs/benchmarks/vpack_metal_maxsim_queries.json)
 
 Run the preparation probe with the prior module as its only argument. Extract it using `git show ac020bfe:packages/fast-shared/src/fast_shared/vpack_compressed.py`. The depth probe uses the current implementation and computes its own FP32 reference.
+
+## PQ4D MaxSim for short queries
+
+For queries of up to eight tokens, each Metal SIMD group scores four document tokens against eight query tokens. A 1,024-dimensional query uses a 128 KiB FP32 lookup table, down from 256 KiB. The scorer reads packed document words directly and keeps each partial score in a register. Both Macs reported zero stack spill bytes for all 48 short-query lookup and scoring variants. Each passed 864 comparisons against the prior scorer, covering ragged and empty documents, scales present and absent, NaNs, aggregation modes, and both single and batched calls.
+
+On LegalBench-RAG tier 2, 568 real questions supplied two through eight FastPplx phrase vectors each. The same 11,938 contextual subchunk vectors formed 735 passages or 60 whole contracts. Every query returned identical ranked IDs and score bits before and after. Against exhaustive FP32 MaxSim, passage search recovered 5,678 of 5,680 top-ten neighbors at R64, and contract search recovered 5,675 at R32. Using the dataset's labeled answer spans, the top ten included an overlapping passage for 521 of 568 questions and an answer-bearing contract for 564. The first result met those criteria for 179 and 530 questions, respectively.
+
+Eight paired rounds measured public search with four threads and headroom. The table gives median latency for a batch of 16 eight-phrase questions. On single eight-phrase questions, passage search reached 1.10× on M4 Pro and 1.17× on M5. Whole-contract search reached 1.07× and 1.15× respectively.
+
+| Mac | Collection | Prior latency | New latency | Paired speedup |
+| --- | --- | ---: | ---: | ---: |
+| M4 Pro | Passages | 1.603 ms | 1.285 ms | 1.25× |
+| M4 Pro | Contracts | 3.528 ms | 3.226 ms | 1.10× |
+| M5 | Passages | 2.400 ms | 1.843 ms | 1.30× |
+| M5 | Contracts | 5.046 ms | 4.386 ms | 1.15× |
+
+On the earlier grouped Cohere fixture, batch-16 PQ4D fell from 9.366 to 3.388 ms on M5 and 2.516 to 2.061 ms on M4 Pro, preserving 637 of 640 neighbors at R64. Reproduce with the two probe scripts in this directory and the corresponding reference modules from commit `0d328d76`. [Measurements, input digests and spill counts](../../docs/benchmarks/vpack_pq4d_short_maxsim.json)

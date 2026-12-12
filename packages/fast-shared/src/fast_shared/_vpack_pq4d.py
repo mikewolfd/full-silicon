@@ -727,15 +727,17 @@ def pq4d_c16_dense_batch_score_metal(
 
 
 @lru_cache(maxsize=32)
-def _build_pq4d_c16_maxsim_lut_kernel(dim: int, subtract_cb_half_n2: bool = False) -> Any:
-    """Exact IEEE-754 FP32 `[B_q, G, 16, 16]` LUT builder for `pq4d_c16` MaxSim.
+def _build_pq4d_c16_maxsim_lut_kernel(dim: int, subtract_cb_half_n2: bool = False, *, q_tile: int = 16) -> Any:
+    """Exact IEEE-754 FP32 `[B_q, G, 16, q_tile]` LUT builder for `pq4d_c16` MaxSim.
 
     Computes the 4-term FMA dot product in FP32 (avoiding Apple10 NAX TF32 matmul truncation)
-    and outputs `[B_q, G, 16, 16]` (`<= 256 KiB` per query at `D=1024`) so each query LUT stays hot in cache.
+    and outputs `[B_q, G, 16, q_tile]` (`<= 256 KiB` per query at `D=1024`) so each query LUT stays hot in cache.
     """
     mx = _resolve_use_metal(True)
     assert mx is not None
     d = validate_v3_dim(dim)
+    if q_tile not in (8, 16):
+        raise ValueError("PQ4D MaxSim LUT width must be 8 or 16")
     g = d // 4
     if subtract_cb_half_n2:
         cbh_decl = """    threadgroup float cbh_sh[16];
@@ -751,6 +753,7 @@ def _build_pq4d_c16_maxsim_lut_kernel(dim: int, subtract_cb_half_n2: bool = Fals
 
     src = f"""
     constexpr uint G = {g}u;
+    constexpr uint QT = {q_tile}u;
     const uint tid = thread_position_in_threadgroup.x;
     const uint qy = threadgroup_position_in_grid.y;
     threadgroup float cb_sh[64];
@@ -759,30 +762,101 @@ def _build_pq4d_c16_maxsim_lut_kernel(dim: int, subtract_cb_half_n2: bool = Fals
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint idx = thread_position_in_grid.x;
-    const uint total = G * 16u;
+    const uint total = G * QT;
     if (idx >= total) return;
 
-    const uint q = idx & 15u;
-    const uint gi = idx >> 4;
-    const size_t qb = ((size_t)qy * 16u + (size_t)q) * (G * 4u) + gi * 4u;
+    const uint q = idx % QT;
+    const uint gi = idx / QT;
+    const size_t qb = ((size_t)qy * QT + (size_t)q) * (G * 4u) + gi * 4u;
     const float q0 = q_pad[qb + 0u];
     const float q1 = q_pad[qb + 1u];
     const float q2 = q_pad[qb + 2u];
     const float q3 = q_pad[qb + 3u];
-    const size_t dst = ((size_t)qy * G + (size_t)gi) * 256u + q;
+    const size_t dst = ((size_t)qy * G + (size_t)gi) * (16u * QT) + q;
     #pragma unroll(16)
     for (uint c = 0u; c < 16u; ++c) {{
         const uint cb = c * 4u;
-        T_t[dst + (c << 4)] = fma(q0, cb_sh[cb + 0u],
+        T_t[dst + (c * QT)] = fma(q0, cb_sh[cb + 0u],
                               fma(q1, cb_sh[cb + 1u],
                               fma(q2, cb_sh[cb + 2u],
                                   q3 * cb_sh[cb + 3u]))){cbh_sub};
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_c16_maxsim_lut16{k_suffix}_d{d}",
+        name=f"vpack_v3_pq4d_c16_maxsim_lut{q_tile}{k_suffix}_d{d}",
         input_names=in_names,
         output_names=["T_t"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+
+
+@lru_cache(maxsize=32)
+def _build_pq4d_c16_maxsim_q8_kernel(dim: int, use_scale_bias: bool, agg_max: bool) -> Any:
+    """One SIMD group scores four document tokens against eight query tokens at a time."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d = validate_v3_dim(dim)
+    if d > 1024:
+        raise ValueError(f"Metal pq4d_c16 MaxSim supports dim <= 1024, got {d}")
+    inputs = ["T_t", "q_const", "codes", "doc_offsets", "q_toks_param"]
+    scale = ""
+    if use_scale_bias:
+        inputs.append("scale_bias")
+        scale = """
+            const float bias = float(scale_bias[(size_t)j * 2u + 1u]);
+            acc = bias > 0.0f ? (isnan(acc) ? acc : -qc)
+                              : fma(acc, float(scale_bias[(size_t)j * 2u]), bias);
+        """
+    neutral = "-INFINITY" if agg_max else "0.0f"
+    combine = "(isnan(v) || isnan(peer)) ? NAN : max(v, peer)" if agg_max else "v + peer"
+    src = f"""
+        constexpr uint WORDS = {d // 32}u;
+        const uint lane = thread_index_in_simdgroup;
+        const uint doc = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+        const uint batch = threadgroup_position_in_grid.y;
+        const uint n_docs = uint(doc_offsets_shape[0]) - 1u;
+        if (doc >= n_docs) return;
+        const int start = doc_offsets[doc], end = doc_offsets[doc + 1u];
+        const size_t out = (size_t)batch * n_docs + doc;
+        if (start == end) {{
+            if (lane == 0u) doc_scores[out] = -1e30f;
+            return;
+        }}
+        const uint token = lane & 7u;
+        const float qc = q_const[(size_t)batch * 8u + token];
+        auto lut = T_t + (size_t)batch * WORDS * 1024u + token;
+        float best = -1e30f;
+        for (int j = start + int(lane >> 3); j < end; j += 4) {{
+            float acc = 0.0f;
+            for (uint wi = 0; wi < WORDS; ++wi) {{
+                uint w = codes[(size_t)j * WORDS + wi];
+                auto t = lut + wi * 1024u;
+                acc += (t[  0u + ( w        & 15u) * 8u] + t[128u + ((w >>  4) & 15u) * 8u])
+                     + (t[256u + ((w >>  8) & 15u) * 8u] + t[384u + ((w >> 12) & 15u) * 8u])
+                     + (t[512u + ((w >> 16) & 15u) * 8u] + t[640u + ((w >> 20) & 15u) * 8u])
+                     + (t[768u + ((w >> 24) & 15u) * 8u] + t[896u + ((w >> 28) & 15u) * 8u]);
+            }}
+            {scale}
+            best = (isnan(acc) || acc > best) ? acc : best;
+        }}
+        #pragma unroll
+        for (ushort off = 16u; off >= 8u; off >>= 1) {{
+            float peer = simd_shuffle_xor(best, off);
+            best = (isnan(best) || isnan(peer)) ? NAN : max(best, peer);
+        }}
+        float v = token < q_toks_param[0] ? best + qc : {neutral};
+        #pragma unroll
+        for (ushort off = 4u; off >= 1u; off >>= 1) {{
+            float peer = simd_shuffle_xor(v, off);
+            v = {combine};
+        }}
+        if (lane == 0u) doc_scores[out] = v;
+    """
+    return mx.fast.metal_kernel(
+        name=f"vpack_v3_pq4d_maxsim_q8_sb{int(use_scale_bias)}_max{int(agg_max)}_d{d}",
+        input_names=inputs,
+        output_names=["doc_scores"],
         header=_METAL_COMMON_HEADER,
         source=src,
     )

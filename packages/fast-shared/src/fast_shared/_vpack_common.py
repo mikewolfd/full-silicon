@@ -403,10 +403,14 @@ def _pad_q32_batch_mx(mx: Any, arr: Any) -> tuple[Any, int]:
 
 
 def _pad_q16_batch_mx(mx: Any, arr: Any) -> tuple[Any, int]:
+    return _pad_query_batch_mx(mx, arr, 16)
+
+
+def _pad_query_batch_mx(mx: Any, arr: Any, width: int) -> tuple[Any, int]:
     q_toks = int(arr.shape[1])
-    if q_toks <= 0 or q_toks > 16:
-        raise ValueError(f"Metal MaxSim Q16 batch chunk expects 1 <= Q_toks <= 16, got {q_toks}")
-    if q_toks == 16:
-        return mx.contiguous(arr), 16
-    pad_shape = (int(arr.shape[0]), 16 - q_toks, *arr.shape[2:])
+    if q_toks <= 0 or q_toks > width:
+        raise ValueError(f"Metal MaxSim Q{width} batch chunk expects 1 <= Q_toks <= {width}, got {q_toks}")
+    if q_toks == width:
+        return mx.contiguous(arr), width
+    pad_shape = (int(arr.shape[0]), width - q_toks, *arr.shape[2:])
     return mx.concatenate([arr, mx.zeros(pad_shape, dtype=arr.dtype)], axis=1), q_toks

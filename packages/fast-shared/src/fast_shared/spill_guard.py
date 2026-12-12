@@ -3798,6 +3798,28 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
             "doc_scores": "device float*",
         },
     )
+    for dim in range(128, 1025, 128):
+        for sb in (False, True):
+            ctx.capture_one(
+                f"pq4d_maxsim_lut8_d{dim}_sb{int(sb)}", vp,
+                lambda dim=dim, sb=sb: vp._build_pq4d_c16_maxsim_lut_kernel(
+                    dim, subtract_cb_half_n2=not sb, q_tile=8
+                ),
+                hot_path="PQ4D short query LUT", t_metal="float",
+                buf_overrides={"T_t": "device float*"},
+            )
+            for agg_max in (False, True):
+                ctx.capture_one(
+                    f"pq4d_maxsim_q8_d{dim}_sb{int(sb)}_max{int(agg_max)}", vp,
+                    lambda dim=dim, sb=sb, agg_max=agg_max: vp._build_pq4d_c16_maxsim_q8_kernel(
+                        dim, use_scale_bias=sb, agg_max=agg_max
+                    ),
+                    hot_path="PQ4D short query scorer", t_metal="float",
+                    buf_overrides={
+                        **vp_ov, "scale_bias": "const device half*",
+                        "q_toks_param": "const device uint*", "doc_scores": "device float*",
+                    },
+                )
     ctx.capture_one(
         "pq4d_c16_maxsim_q16_max",
         vp,
