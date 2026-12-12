@@ -2800,6 +2800,7 @@ class FastQwen4Engine:
             eff_b_slots = max(1, min(req_slots, max_slots, n_docs))
             if (trace := engine_trace(self)) is not None:
                 trace.requested_slots = req_slots
+                trace.result["slot_ceiling"] = max_slots
                 trace.result["request_digest"] = request_digest(
                     encoded_prompts, resolved_schemas, max_tokens=eff_ans_max, temperature=temperature,
                     thinking=eff_enable, whitespace_flexible=eff_ws,

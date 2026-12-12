@@ -4670,7 +4670,15 @@ def test_qualification_rejects_ignored_flags(strict_runners):
             strict_runners.hard.strict.check_package_flags("fast-qwen4", flag)
 
 
-@pytest.mark.parametrize("candidate_slots", [2, 8, 16])
+def _execution_steps(slots, count):
+    """Two forwards per group with a possibly partial last group."""
+    groups = [list(range(i, min(i + slots, count))) for i in range(0, count, slots)]
+    steps = [[phase, group] for group in groups for phase in ("prefill", "decode")]
+    windows = [[item, 2 * index, 2 * index + 2] for index, group in enumerate(groups) for item in group]
+    return dict(step_cases=steps, step_widths=[len(group) for _, group in steps], case_windows=windows)
+
+
+@pytest.mark.parametrize("candidate_slots", [2, 6, 8, 16])
 def test_qualification_independent_decisions_and_dispatch_replay(strict_runners, candidate_slots):
     from fast_shared.outcome_eval.qualification import policy_hash, qwen4_policy
 
@@ -4689,6 +4697,9 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     suite = frozen["suites"][0]
     ids = [str(i) for i in range(800)]
     slices = [name for name in names for _ in range(400)]
+    identity = dict(case_sha256=[strict.fingerprint(item) for item in ids], scenario="cat4-offline",
+                    calibration_sha256=strict.fingerprint("calibration"), required_fields={})
+    frozen.update(identity)
     suite.update(item_ids=ids, source_ids=ids, slice_ids=slices, min_score=0, max_loss=0.01,
                  slice_hash=strict.fingerprint([ids, ids]))
     for row, launch in zip(doc["results"], doc["launches"], strict=True):
@@ -4703,26 +4714,37 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         launch["expected"][0]["slice_hash"] = suite["slice_hash"]
         row.update(config_hash=digest, slice_hash=suite["slice_hash"], snapshot_fingerprint="snap",
                    checkpoint_config_sha256="cfg", policy_hash=frozen["policy_hash"], n_items=len(ids),
-                   item_ids=ids, source_ids=ids, per_item_effective_scores=[1] * len(ids),
+                   item_ids=ids, source_ids=ids, per_item_valid=[True] * len(ids), n_valid=len(ids), valid_rate=1.0,
+                   per_item_effective_scores=[1] * len(ids),
                    wall_sec=11 if candidate else 10, peak_bytes=peak, close_lifetime_bytes=peak,
                    memory_4bucket_gb={"peak_combined_with_model_mapped_bytes": peak, "mapped_available": True})
+        steps = _execution_steps(slots, 400)
+        waves = len(steps["step_cases"]) // 2
         admission = dict(requested_slots=slots, configured_slots=slots, active_slots=slots,
+                         forwards={"prefill": waves, "decode": waves},
                          post_governor_slots=slots, kv_mode="bf16", indexer_mode="bf16",
                          gdn_state_mode="fp32", gdn_layers={"0": "fp32"})
         trace = dict(wired_limit_bytes=18_000_000_000, cold_expert_offload_ratio=0, errors=[], fallbacks=[],
-                     admissions=[admission], dispatch=[
+                     slot_ceiling=6, **steps, admissions=[admission], dispatch=[
                          dict(phase=phase, layer=0, backend="mlx", codec="native", projection="switch",
-                              calls=1, path="qmm") for phase in ("prefill", "decode")])
+                              calls=waves, path="qmm") for phase in ("prefill", "decode")])
         measurements = {"mapped_available": True, "four_bucket_v6": {"peak_combined_with_model_mapped_bytes": peak}}
         phases = dict.fromkeys(("after_load", "after_warmup", "after_workload"), measurements)
-        row["diagnostics"].update(slice_ids=slices, installed_overlays={}, tool_check=frozen["tool_check"],
+        row["diagnostics"].update(**identity, item_ids=ids, slice_ids=slices, installed_overlays={}, tool_check=frozen["tool_check"],
                                   executions=[dict(trace, request_digest=h) for h in frozen["request_digests"]],
                                   memory_phases=phases, fp32_router=True, effective_mtp_loaded=False, device_guard_armed=True,
+                                  valid_schema_rate=1.0, repeat_loop_count=0, finish_length_count=0,
                                   critical_substitutions=dict.fromkeys(names, 0),
                                   critical_case_ids={name: [] for name in names}, inputs_hash="cases",
                                   case_outputs=ids.copy(), output_hash=strict.fingerprint(ids),
                                   num_mask_fallbacks=0, device_guard_tripped=False)
     report = strict.check(frozen, doc)
+    if candidate_slots > 6:
+        assert report["status"] == "BLOCKED" and "unsupported Qwen4 batch size" in report["reasons"]
+        case.manifest.update(frozen)
+        case.report.write_text(json.dumps(doc))
+        assert case.replay() == [1, 1]
+        return
     assert report["status"] == "PASS", report["reasons"]
     assert not report["deployment_approved"]
     decisions = {(d["bucket_gb"], d["optimization"]): d["winner"] for d in report["ranking"]["decisions"]}
@@ -4754,15 +4776,41 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
                                    **{**opts, **change})["reason"] == reason
     assert shadow_codec_choice({**report, "ranking_hash": "stale"}, bucket_gb=24, optimization="speed",
                                **opts)["reason"] == "invalidate_table"
+    legacy = json.loads(json.dumps(report))
+    legacy["ranking"].pop("execution_version")
+    legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
+    assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
     case.manifest.update(frozen)
     case.report.write_text(json.dumps(doc))
     assert case.replay() == [0, 0]
+    flags_only = json.loads(json.dumps(doc))
+    for row in flags_only["results"]:
+        row.pop("n_valid")
+        row.pop("valid_rate")
+    assert strict.check(frozen, flags_only)["status"] == "PASS"
+    for key, value in (("n_valid", 0), ("n_valid", 801), ("n_valid", False), ("n_valid", 800.0),
+                       ("valid_rate", 0), ("valid_rate", True)):
+        changed = json.loads(json.dumps(doc))
+        changed["results"][1][key] = value
+        case.report.write_text(json.dumps(changed))
+        assert case.replay() == [1, 1]
     for mutate in (
+        lambda d: d.update(finish_length_count=1),
+        lambda d: d.update(repeat_loop_count=1),
+        lambda d: d.update(valid_schema_rate=0.9),
         lambda d: d.pop("tool_check"),
+        lambda d: d.pop("case_sha256"),
+        lambda d: d["case_sha256"].reverse(),
+        lambda d: d.update(scenario="changed"),
+        lambda d: d.update(calibration_sha256="e" * 64),
+        lambda d: d["executions"][0].pop("step_widths"),
+        lambda d: d["executions"][0]["step_widths"].__setitem__(1, 1),
+        lambda d: d["executions"][0]["case_windows"][0].__setitem__(2, 1),
         lambda d: d["executions"][0].update(request_digest="c" * 64),
         lambda d: d["executions"].reverse(),
         lambda d: d["executions"][0]["dispatch"].pop(),
         lambda d: d["executions"][0]["dispatch"][0].update(codec="e8"),
+        lambda d: d["executions"][0]["dispatch"][0].update(calls=1),
         lambda d: d["executions"][0]["dispatch"][0].update(backend="cpu"),
         lambda d: d["executions"][0]["admissions"][0].update(active_slots=candidate_slots // 2),
         lambda d: d["executions"][0]["admissions"][0].update(indexer_mode="auto"),
@@ -4776,6 +4824,7 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         mutate(changed["results"][1]["diagnostics"])
         case.report.write_text(json.dumps(changed))
         assert case.replay() == [1, 1]
+
 
 def test_qualification_replay_keeps_disagreements_independent(strict_runners):
     summarize = strict_runners.hard.strict.replay_summary

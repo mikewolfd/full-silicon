@@ -252,3 +252,15 @@ def test_fit_distinguishes_unknown_from_measured_miss():
         fitting_buckets(None)
     with pytest.raises(ValueError):
         bucket_caps(92)
+
+
+@pytest.mark.parametrize("mismatch", [
+    dict(n_valid=0), dict(n_valid=2.0), dict(valid_rate=0), dict(valid_rate=True),
+    dict(per_item_valid=[True, 1]), dict(per_item_valid=[True]), dict(per_item_valid=None),
+])
+def test_summary_must_match_individual_validity(control, mismatch):
+    row = control[1][1]
+    row.update(per_item_valid=[True, True], n_valid=2, valid_rate=1.0)
+    check(control)
+    row.update(mismatch)
+    check(control, "FAIL", "inconsistent_validity")

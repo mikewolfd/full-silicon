@@ -158,6 +158,18 @@ def _check_execution(row, findings):
         findings.unresolved.add("execution_not_verified")
 
 
+def validity_matches(row, count):
+    """Check the worker totals against the ordered flags before credit is aggregated."""
+    flags = row.get("per_item_valid")
+    if (not isinstance(flags, list) or len(flags) != count or not count
+            or any(not isinstance(flag, bool) for flag in flags)):
+        return False
+    valid = sum(flags)
+    rate = row.get("valid_rate")
+    return (("n_valid" not in row or (_integer(row["n_valid"]) and valid == row["n_valid"]))
+            and ("valid_rate" not in row or (_score(rate) and rate == round(valid / count, 6))))
+
+
 def _check_scores(row, suite, findings):
     for field in ("item_ids", "source_ids"):
         if row.get(field) is None:
@@ -167,6 +179,8 @@ def _check_scores(row, suite, findings):
     count = len(suite["item_ids"])
     if not _positive_int(row.get("n_items")) or row["n_items"] != count:
         findings.unresolved.add("invalid_item_count")
+    if "per_item_valid" in row and not validity_matches(row, count):
+        findings.failed.add("inconsistent_validity")
     items, score = row.get("per_item_effective_scores"), row.get("objective_score_e2e")
     if not _score(score):
         findings.unresolved.add("invalid_objective_score")
