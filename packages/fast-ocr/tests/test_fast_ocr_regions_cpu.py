@@ -590,6 +590,7 @@ def test_phase_b_engine_pipeline_cli_wiring(tmp_path: Path, monkeypatch: pytest.
                 text="<table><tr><th>Metric</th><th>2025</th><th>2026</th></tr><tr><td>Revenue</td><td>$1,250.00</td><td>$1,480.00</td></tr></table>",
                 raw_text="table",
                 backend_used="ovis:stub",
+                finish_reason="length",
                 timings=OCRTimings(decode_ms=5.0, total_ms=10.0, generated_tokens=20),
             )
 
@@ -598,8 +599,12 @@ def test_phase_b_engine_pipeline_cli_wiring(tmp_path: Path, monkeypatch: pytest.
 
     page_im = Image.new("RGB", (1000, 1400), "white")
     with FastOCR(backend="auto", region_routing=True, vision_ocr=_FakeVision(), ovis_engine=_FakeOvis()) as pipe:
-        out_r = pipe.ocr_image(page_im)
+        out_r = pipe.ocr_image(page_im, page_index=7)
     assert out_r.backend_used == "ovis:stub+ane-regions"
+    assert out_r.finish_reason == "length" and not out_r.complete
+    assert out_r.attempts[0]["action"] == "region" and out_r.attempts[0]["selected"]
+    assert out_r.attempts[0]["raw_text"] == "table" and out_r.attempts[0]["crop_box_px"]
+    assert out_r.attempts[0]["page_index"] == crop_spy[0]["page_index"] == 7
     assert out_r.metadata["region_routing"]["min_pixels"] == REGION_CROP_MIN_PIXELS
     assert len(crop_spy) == 1 and crop_spy[0]["min_pixels"] == REGION_CROP_MIN_PIXELS
     assert "| Metric | 2025 | 2026 |" in out_r.text

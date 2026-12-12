@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape as html_escape
 from html.parser import HTMLParser
 import math
 import re
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 from .preprocess import rotate_box_normalized
-from .types import OCRBox, OCRLine
+from .types import OCRBox, OCRLine, OCRResult
 
 IssueKind = Literal[
     "heading_with_amount",
@@ -82,7 +82,7 @@ _TOTAL_COLUMN_HEADER_RE = re.compile(
 _FOOTNOTE_ROW_RE = re.compile(r"^\s*[*†‡§]*\s*(?:note|notes)\s*:", re.IGNORECASE)
 _CONTINUATION_HEADING_RE = re.compile(r"(?:[—–\-]\s*CON\.?|CONTINUED)\s*$", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
-_HTML_TABLE_BLOCK_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
+_HTML_TABLE_BLOCK_RE = re.compile(r"<table(?=[\s/>]).*?</table\s*>", re.IGNORECASE | re.DOTALL)
 _HTML_TR_RE = re.compile(r"(<tr\b[^>]*>)(.*?)(</tr>)", re.IGNORECASE | re.DOTALL)
 _HTML_CELL_RE = re.compile(r"<(t[dh])\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 
@@ -328,8 +328,10 @@ def _format_money(val: float) -> str:
 class _HTMLTableExtractor(HTMLParser):
     """Lightweight stdlib HTML `<table>` extractor expanding `colspan` and tracking `<thead>` rows."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, plain: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self._plain = plain
+        self._tags: list[str] = []
         self.tables: list[ParsedTable] = []
         self._table_depth = 0
         self._in_thead = False
@@ -345,6 +347,13 @@ class _HTMLTableExtractor(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
+        if self._plain:
+            parent = self._tags[-1] if self._tags else None
+            if t not in _PLAIN_TABLE_CHILDREN.get(parent, ()):
+                raise ValueError("unsupported table structure")
+            if any(k in ("colspan", "rowspan") and v != "1" for k, v in attrs):
+                raise ValueError("merged table cells")
+            self._tags.append(t)
         if t == "table":
             self._table_depth += 1
             if self._table_depth == 1:
@@ -379,9 +388,13 @@ class _HTMLTableExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if self._plain and (not self._tags or self._tags.pop() != t):
+            raise ValueError("unbalanced table tags")
         if t == "table":
             if self._table_depth == 1 and self._cur_rows:
                 max_cols = max((len(r) for r in self._cur_rows), default=0)
+                if self._plain and any(len(r) != max_cols for r in self._cur_rows):
+                    raise ValueError("ragged table")
                 if max_cols > 0:
                     norm_rows = tuple(
                         tuple(r + [""] * (max_cols - len(r))) for r in self._cur_rows
@@ -407,14 +420,19 @@ class _HTMLTableExtractor(HTMLParser):
                 self._in_thead = False
             elif t in ("td", "th") and self._in_cell:
                 raw_txt = "".join(self._cell_buf)
-                cleaned_lines = [" ".join(ln.split()) for ln in raw_txt.splitlines()]
-                cell_txt = "\n".join(ln for ln in cleaned_lines if ln).strip()
+                if self._plain:
+                    cell_txt = raw_txt.strip()
+                else:
+                    cleaned_lines = [" ".join(ln.split()) for ln in raw_txt.splitlines()]
+                    cell_txt = "\n".join(ln for ln in cleaned_lines if ln).strip()
                 self._cur_row.append(cell_txt)
                 for _ in range(self._cell_colspan - 1):
                     self._cur_row.append("")
                 self._in_cell = False
                 self._cell_buf = []
             elif t == "tr" and self._in_row:
+                if not self._cur_row and self._plain:
+                    raise ValueError("empty table row")
                 if self._cur_row:
                     self._cur_rows.append(self._cur_row)
                     is_hdr = bool(self._in_thead or (self._cur_row_has_th and not self._cur_row_has_td))
@@ -425,9 +443,11 @@ class _HTMLTableExtractor(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._table_depth == 1 and self._in_cell:
             self._cell_buf.append(data)
+        elif self._plain and data.strip():
+            raise ValueError("text outside table cell")
 
 
-def _split_gfm_row(line: str) -> list[str]:
+def _split_gfm_row(line: str, *, plain: bool = False) -> list[str]:
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
@@ -435,23 +455,36 @@ def _split_gfm_row(line: str) -> list[str]:
         s = s[:-1]
     cells: list[str] = []
     cur: list[str] = []
+
+    def finish_cell() -> None:
+        text = "".join(cur)
+        cells.append(text.strip(" ") if plain else " ".join(text.split()))
+        cur.clear()
+
     esc = False
     for ch in s:
         if esc:
+            if plain and ch != "|":
+                cur.append("\\")
             cur.append(ch)
             esc = False
         elif ch == "\\":
             esc = True
         elif ch == "|":
-            cells.append(" ".join("".join(cur).split()).strip())
-            cur = []
+            finish_cell()
         else:
             cur.append(ch)
-    cells.append(" ".join("".join(cur).split()).strip())
+    if plain and esc:
+        cur.append("\\")
+    finish_cell()
     return cells
 
 
-def _is_gfm_separator_row(cells: Sequence[str]) -> bool:
+def _is_gfm_separator_row(cells: Sequence[str], *, plain: bool = False) -> bool:
+    if plain:
+        # Match the Markdown validator's one-or-more dashes and single-column grids.
+        # Keep the stricter minimums used for financial table QA below.
+        return bool(cells) and all(re.fullmatch(r":?-+:?", cell) for cell in cells)
     if len(cells) < 2:
         return False
     return all(bool(_GFM_SEP_CELL_RE.match(c.replace(" ", ""))) for c in cells if c != "") and any(
@@ -459,30 +492,113 @@ def _is_gfm_separator_row(cells: Sequence[str]) -> bool:
     )
 
 
-def _extract_gfm_tables(text: str) -> list[ParsedTable]:
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
-    tables: list[ParsedTable] = []
+def _gfm_ranges(lines: Sequence[str], *, plain: bool = False) -> Iterator[tuple[int, int, list[list[str]]]]:
+    """Yield source line ranges and original row widths before QA pads blank cells."""
     n = len(lines)
     i = 0
     while i + 1 < n:
         line = lines[i].strip()
         nxt = lines[i + 1].strip()
         if "|" in line and "|" in nxt:
-            hdr_cells = _split_gfm_row(line)
+            hdr_cells = _split_gfm_row(line, plain=plain)
             sep_cells = _split_gfm_row(nxt)
-            if len(hdr_cells) >= 2 and len(sep_cells) == len(hdr_cells) and _is_gfm_separator_row(sep_cells):
+            separator = _is_gfm_separator_row(sep_cells, plain=plain)
+            if plain and separator and len(sep_cells) != len(hdr_cells):
+                raise ValueError("ragged table header")
+            if separator and len(sep_cells) == len(hdr_cells):
                 rows: list[list[str]] = [hdr_cells]
                 j = i + 2
                 while j < n and "|" in lines[j] and lines[j].strip():
-                    rows.append(_split_gfm_row(lines[j]))
+                    rows.append(_split_gfm_row(lines[j], plain=plain))
                     j += 1
-                max_cols = max(len(r) for r in rows)
-                norm_rows = tuple(tuple(r + [""] * (max_cols - len(r))) for r in rows)
-                tables.append(ParsedTable(rows=norm_rows, header_row_count=1, source_format="gfm"))
+                yield i, j, rows
                 i = j
                 continue
         i += 1
+
+
+def _extract_gfm_tables(text: str) -> list[ParsedTable]:
+    tables: list[ParsedTable] = []
+    for _, _, rows in _gfm_ranges(text.splitlines()):
+        max_cols = max(len(r) for r in rows)
+        norm_rows = tuple(tuple(r + [""] * (max_cols - len(r))) for r in rows)
+        tables.append(ParsedTable(rows=norm_rows, header_row_count=1, source_format="gfm"))
     return tables
+
+
+def _plain_rows(rows: Sequence[Sequence[str]]) -> str:
+    if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
+        raise ValueError("empty or ragged table")
+    if any(re.search(r"[\t\r\n]|<br(?=[\s/>])", cell, re.I) for row in rows for cell in row):
+        raise ValueError("multiline table cell")
+    return "\n".join("\t".join(row) for row in rows)
+
+
+_PLAIN_TABLE_CHILDREN = {
+    None: ("table",), "table": ("thead", "tbody", "tfoot", "tr"),
+    "thead": ("tr",), "tbody": ("tr",), "tfoot": ("tr",), "tr": ("th", "td"),
+}
+
+
+def _plain_html_table(block: str) -> str:
+    """Use the QA parser without its usual span expansion and missing-cell padding."""
+    parser = _HTMLTableExtractor(plain=True)
+    parser.feed(block)
+    parser.close()
+    if len(parser.tables) != 1:
+        raise ValueError("empty or malformed table")
+    return _plain_rows(parser.tables[0].rows)
+
+
+def render_plain_tables(result: OCRResult) -> OCRResult:
+    """Render recognized HTML/GFM grids in place, preserving prose and literal angle brackets."""
+    if result.output_format != "text" or "plain_text" in result.metadata:
+        return result
+    text = result.text
+    if "|" not in text and "<" not in text:
+        return result
+    parts: list[str] = []
+    count = 0
+
+    def append_prose(segment: str) -> None:
+        nonlocal count
+        if re.search(r"</?(?:table|tr|td|th|thead|tbody|tfoot)(?=[\s/>]|$)", segment, re.I):
+            raise ValueError("incomplete table markup")
+        lines = segment.splitlines(keepends=True)
+        pos = 0
+        for start, end, rows in _gfm_ranges(lines, plain=True):
+            parts.extend(lines[pos:start])
+            parts.append(_plain_rows(rows))
+            if lines[end - 1].endswith(("\n", "\r")):
+                parts.append("\n")
+            count += 1
+            pos = end
+        parts.extend(lines[pos:])
+
+    try:
+        pos = 0
+        for block in _HTML_TABLE_BLOCK_RE.finditer(text):
+            append_prose(text[pos:block.start()])
+            if block.start() > pos and text[block.start() - 1] not in "\r\n":
+                parts.append("\n")
+            parts.append(_plain_html_table(block.group()))
+            if block.end() < len(text) and text[block.end()] not in "\r\n":
+                parts.append("\n")
+            count += 1
+            pos = block.end()
+        append_prose(text[pos:])
+    except ValueError as exc:
+        # Preserve the original in raw_text. Never present a partial or flattened grid as faithful.
+        return replace(
+            result, text="", finish_reason="unsupported_format" if result.complete else result.finish_reason,
+            metadata={**result.metadata, "plain_text": {"status": "unsupported", "reason": str(exc)}},
+        )
+    if not count:
+        return result
+    return replace(
+        result, text="".join(parts),
+        metadata={**result.metadata, "plain_text": {"status": "rendered", "tables": count, "delimiter": "\t"}},
+    )
 
 
 def parse_tables_from_text(text: str) -> list[ParsedTable]:
@@ -1963,13 +2079,13 @@ def _extract_band_rightmost_money(
     *,
     allow_implied_cents: bool,
     min_x0: float = 0.72,
-) -> float | None:
+) -> tuple[float, OCRLine] | None:
     for ln in reversed(band):
         if ln.box.x0 < min_x0:
             continue
         val = _parse_vision_money_token(ln.text, allow_implied_cents=allow_implied_cents)
         if val is not None:
-            return val
+            return val, ln
     return None
 
 
@@ -2254,7 +2370,7 @@ def recover_truncated_table_amounts(
 
     pieces: list[str] = []
     cursor = 0
-    total_recovered = 0
+    repairs: list[dict[str, Any]] = []
     for ti, m in enumerate(html_matches):
         pieces.append(text[cursor : m.start()])
         tbl_html = m.group(0)
@@ -2312,21 +2428,35 @@ def recover_truncated_table_amounts(
                         matched_band_by_row[ri] = bi_mid
 
             recovered_by_row: dict[int, str] = {}
+            evidence: dict[int, OCRLine] = {}
             for ri, bi in sorted(matched_band_by_row.items()):
-                amt_val = _extract_band_rightmost_money(
+                match = _extract_band_rightmost_money(
                     bands[bi],
                     allow_implied_cents=allow_implied_cents,
                 )
-                if amt_val is not None:
-                    recovered_by_row[ri] = _format_money(amt_val)
+                if match is not None:
+                    amount, evidence[ri] = match
+                    recovered_by_row[ri] = _format_money(amount)
             if recovered_by_row:
                 tbl_html = _patch_html_table_block(tbl_html, parsed, recovered_by_row)
-                total_recovered += len(recovered_by_row)
+                patched = parse_tables_from_text(tbl_html)[0]
+                for ri, value in recovered_by_row.items():
+                    if patched.rows[ri] == parsed.rows[ri] or patched.rows[ri][-1] != value:
+                        continue
+                    line = evidence[ri]
+                    col = len(patched.rows[ri]) - 1
+                    repairs.append({
+                        "table_index": ti, "row_index": ri, "column_index": col,
+                        "before": parsed.rows[ri][col] if col < len(parsed.rows[ri]) else None,
+                        "after": value, "vision_text": line.text,
+                        "vision_box": [line.box.x0, line.box.y0, line.box.x1, line.box.y1],
+                        "line_rotation_cw": line_rotation_cw,
+                    })
         pieces.append(tbl_html)
         cursor = m.end()
     pieces.append(text[cursor:])
 
-    if total_recovered <= 0:
+    if not repairs:
         return text, None
 
     candidate = "".join(pieces)
@@ -2342,7 +2472,8 @@ def recover_truncated_table_amounts(
 
     return candidate, {
         "applied": True,
-        "recovered_rows": int(total_recovered),
+        "recovered_rows": len(repairs),
+        "repairs": repairs,
         "issues_before": len(before.issues),
         "issues_after": len(after.issues),
         "split_issues_before": sum(1 for iss in before.issues if iss.kind == "vertical_table_split"),

@@ -312,6 +312,9 @@ def test_pipeline_confidence_escalation_opt_in(tmp_path: Path, monkeypatch: pyte
 
     assert render_dpis == [(180, [0, 1]), (300, [0])]
     assert outs[0].text == "Page 0 retry=True"
+    assert outs[0].initial_raw_text == outs[0].attempts[0]["raw_text"] == "Page 0 retry=False"
+    assert outs[0].attempts[0]["action"] == "confidence_escalation"
+    assert not outs[0].attempts[0]["selected"] and not outs[1].attempts
     assert outs[0].metadata["confidence_escalation"]["triggered"] is True
     assert outs[0].metadata["confidence_escalation"]["escalate_dpi"] == 300
     assert outs[1].text == "Page 1 retry=False"
@@ -432,6 +435,10 @@ def test_region_router_multicolumn_guard_and_digital_pdf_hybrid_splice(tmp_path:
     assert crop_calls[0]["min_pixels"] == 4096
     r0, r1 = res_list
     assert r0.backend_used == "ovis:stub+native-splice"
+    assert "Global software revenue expanded solidly" in r0.initial_raw_text
+    assert len(r0.attempts) == 1 and r0.attempts[0]["selected"]
+    assert r0.attempts[0]["raw_text"] == "table"
+    assert r0.attempts[0]["crop_box_px"] and r0.attempts[0]["page_index"] == 0
     assert r0.metadata["region_routing"]["mode"] == "digital_pdf_splice"
     assert "Global software revenue expanded solidly" in r0.text
     assert "| Cloud Platform | $1,250.00 | $1,680.00 |" in r0.text

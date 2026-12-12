@@ -8,6 +8,7 @@ from dataclasses import asdict
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any, Sequence
 
@@ -479,7 +480,7 @@ def _run_inputs(
         if not pending_imgs:
             return
         outs = ocr.ocr_images(pending_imgs, batch_size=batch_size)
-        for p, res in zip(pending_imgs, outs):
+        for p, res in zip(pending_imgs, outs, strict=True):
             records.append((p, res))
         pending_imgs.clear()
 
@@ -511,8 +512,12 @@ def _serialize_result(path: Path, res: OCRResult) -> dict[str, Any]:
         "rotation_applied_cw": res.rotation_applied_cw,
         "cropped_box_px": list(res.cropped_box_px) if res.cropped_box_px is not None else None,
         "finish_reason": res.finish_reason,
+        "complete": res.complete,
+        "incomplete_reason": res.incomplete_reason,
         "text": res.text,
         "raw_text": res.raw_text,
+        "initial_raw_text": res.initial_raw_text,
+        "attempts": list(res.attempts),
         "markdown_validation": val_dict,
         "analysis": analysis_dict,
         "timings": asdict(res.timings),
@@ -538,14 +543,20 @@ def _write_run_output(
         for src, res in records:
             grouped.setdefault(src, []).append(res)
         for src, items in grouped.items():
+            if any(not item.complete for item in items):
+                continue
             target_file = out_path / f"{src.stem}{ext}"
             target_file.write_text("\n\n".join(item.text for item in items), encoding="utf-8")
         if as_json:
             (out_path / "results.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return
 
+    # Combined transcripts require every document. Diagnostic JSON keeps all available pages.
+    write_json = as_json or out_path.suffix.lower() == ".json"
+    if not write_json and any(not res.complete for _, res in records):
+        return
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if as_json or out_path.suffix.lower() == ".json":
+    if write_json:
         out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     else:
         out_path.write_text("\n\n".join(res.text for _, res in records), encoding="utf-8")
@@ -571,6 +582,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "results": [_serialize_result(p, r) for p, r in records],
     }
 
+    incomplete = [(src, r) for src, r in records if not r.complete]
+    for src, result in incomplete:
+        plain = result.metadata.get("plain_text", {})
+        reason = plain.get("reason") or result.incomplete_reason
+        print(f"{src} page {result.page_index} incomplete ({reason})", file=sys.stderr)
+
     if args.out is not None:
         _write_run_output(
             args.out,
@@ -582,9 +599,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-    elif args.out is None:
+    elif args.out is None and not incomplete:
         print("\n\n".join(res.text for _, res in records))
-    return 0
+    return 2 if incomplete else 0
 
 
 def _summarize_benchmark(
@@ -618,7 +635,7 @@ def _summarize_benchmark(
     peak_mem = max((float(t.peak_memory_gb) for t in timings), default=0.0)
 
     checked = sum(1 for _, r in records if r.markdown_validation is not None)
-    valid = sum(1 for _, r in records if r.markdown_validation is not None and r.markdown_validation.valid)
+    valid = sum(1 for _, r in records if r.complete and r.markdown_validation is not None and r.markdown_validation.valid)
     tables = sum(r.markdown_validation.table_count for _, r in records if r.markdown_validation is not None)
     backend_counts = dict(Counter(r.backend_used for _, r in records))
 
@@ -626,6 +643,7 @@ def _summarize_benchmark(
         "backend": backend,
         "repeats": repeats,
         "pages": n_pages,
+        "incomplete_pages": sum(not r.complete for _, r in records),
         "wall_ms": round(wall_ms, 3),
         "pages_per_sec": round((n_pages / (wall_ms / 1000.0)) if wall_ms > 0.0 else 0.0, 3),
         "stage_sum_ms": stage_sum_ms,
@@ -897,7 +915,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             checks.append(
                 {
                     "name": "image_ocr",
-                    "ok": bool(val_ok),
+                    "ok": res.complete and bool(val_ok),
+                    "complete": res.complete,
                     "backend_used": res.backend_used,
                     "chars": len(res.text),
                     "valid_markdown": val_ok,
