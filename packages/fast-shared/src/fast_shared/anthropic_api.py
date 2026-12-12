@@ -34,6 +34,7 @@ from fast_shared.server import (
     _gen_kwargs,
     _filter_supported_kwargs,
     _preflight_generation,
+    _requested_options,
     _resolve_route_target,
     clear_mlx_arena,
     get_engine_lock,
@@ -2437,6 +2438,8 @@ def dispatch_anthropic_messages(
     kw = _preflight_generation(target_fn, openai_req, kw)
     if not is_adapter or (translated.stream and callable(getattr(engine_or_adapter, "generate_chat_stream", None))):
         kw = _filter_supported_kwargs(target_fn, kw)
+    else:
+        kw.setdefault("_requested_options", _requested_options(openai_req, kw))
     eng_lock = lock if lock is not None else get_engine_lock(engine)
     precomputed_prompt_ids = _pre_pin_disk_sessions(engine_or_adapter, msgs_for_engine, kw, translated)
 

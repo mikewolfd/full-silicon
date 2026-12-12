@@ -476,6 +476,53 @@ def test_abrupt_tcp_disconnect_releases_slot_immediately_with_zero_leaks() -> No
     assert stats["cancelled_total"] >= 1
 
 
+def test_cancel_waits_for_prefill_and_backend_release_before_acknowledging() -> None:
+    prefilling, prefill_done, releasing, release_done = (threading.Event() for _ in range(4))
+    cancel, acknowledged = threading.Event(), threading.Event()
+
+    class DelayedBackend(MockRollingSlotBackend):
+        def prefill_slots(self, pairs):
+            prefilling.set()
+            assert prefill_done.wait(5)
+            return super().prefill_slots(pairs)
+
+        def release_slot(self, slot_id):
+            releasing.set()
+            assert release_done.wait(5)
+            super().release_slot(slot_id)
+
+    backend = DelayedBackend()
+    disp = ContinuousStreamingDispatcher(backend=backend, max_concurrent_streams=1, min_free_mem_gib=0.0)
+    try:
+        it = disp.stream_chat("[TAG=cancel]", _cancel_event=cancel)
+        assert prefilling.wait(2)
+
+        def consume() -> None:
+            cancel.set()
+            with pytest.raises(ConnectionAbortedError):
+                next(it)
+            it.close()
+            acknowledged.set()
+
+        consumer = threading.Thread(target=consume)
+        consumer.start()
+        assert cancel.wait(2)
+        assert not acknowledged.wait(0.1)
+        prefill_done.set()
+        assert releasing.wait(2)
+        assert not acknowledged.wait(0.1)
+        release_done.set()
+        consumer.join(2)
+        assert acknowledged.is_set()
+        assert disp.active_slots == disp.admission.in_flight == 0
+        assert backend.released_slots == [0]
+        assert list(disp.stream_chat("[TAG=reuse]", max_tokens=1))[0]["content"] == "reuse:0 "
+    finally:
+        prefill_done.set()
+        release_done.set()
+        disp.close()
+
+
 def test_rapid_generator_close_disconnect_storm_zero_slot_leak() -> None:
     backend = MockRollingSlotBackend(prefill_delay_sec=0.002, decode_delay_sec=0.004)
     disp = ContinuousStreamingDispatcher(

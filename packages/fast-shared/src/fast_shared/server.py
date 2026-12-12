@@ -1144,6 +1144,9 @@ def iter_chat_sse_events(
 
     is_completed_item = hasattr(item, "text") and not isinstance(item, Iterator)
     if is_completed_item:
+        if stop_sequences:
+            serving = stats_out.setdefault("serving", {}) if stats_out is not None else {}
+            item = _stopped_item(item, stop_sequences, serving)
         yield role_event
         raw_ttft = getattr(item, "ttft_ms", None)
         ttft_ms = round(float(raw_ttft), 3) if raw_ttft is not None else round((time.perf_counter() - t0) * 1000.0, 3)
@@ -2689,7 +2692,12 @@ def _prepare_generation_batch(
     call_kw = dict(kw)
     if requested is not None:
         call_kw["_requested_options"] = list(requested)
-    if call_kw.get("tools") and not _fn_has_explicit_kwarg(fn, "tools"):
+    check_requirements(call_kw)
+    if call_kw.pop("tool_choice", None) == "none":
+        call_kw.pop("tools", None)
+    if call_kw.get("tools") and not (
+        _fn_has_explicit_kwarg(fn, "tools") or getattr(getattr(fn, "__self__", None), "_delegates_generation", False)
+    ):
         tools = call_kw.pop("tools")
         if any(not isinstance(p, list) for p in prompts):
             raise ValueError("Tool definitions require chat messages")
@@ -2783,6 +2791,8 @@ def _prepare_openai_chat_request(
                 else:
                     eff_msgs = _inject_openai_tools_into_messages(msgs, canon_tools)
 
+    if canon_tools:
+        check_requirements({**kw, "tools": canon_tools})
     raw_session_id = extract_request_param(req, "session_id")
     if raw_session_id is not None and (not isinstance(raw_session_id, str) or not raw_session_id.strip()):
         raise ValueError("`session_id` must be a non-empty string")
@@ -3008,8 +3018,8 @@ class ChatMicroBatcher:
         seed: int,
         mode: str | None = None,
         speculative: bool | None = None,
-        whitespace_flexible: bool | None = True,
-        use_chat_template: bool = True,
+        whitespace_flexible: bool | None = _UNSET,
+        use_chat_template: bool = _UNSET,
         enable_thinking: bool | None = None,
         system_prompt: str | None = None,
         compact: bool | None = None,
@@ -3017,7 +3027,15 @@ class ChatMicroBatcher:
         **extra_kwargs: Any,
     ) -> _PendingChatRequest:
         eff_seed = 0 if float(temperature) == 0.0 else int(seed)
+        requested = extra_kwargs.pop("_requested_options", None)
         clean_extra = {k: v for k, v in extra_kwargs.items() if v is not None}
+        implicit = set()
+        if whitespace_flexible is _UNSET:
+            whitespace_flexible = True
+            implicit.add("whitespace_flexible")
+        if use_chat_template is _UNSET:
+            use_chat_template = True
+            implicit.add("use_chat_template")
         # Partition buckets by `max_tokens` and modality so shorter or text-only requests never stall
         # behind or force mixed-batch sequential fallback on multimodal EarlyExit14 rolling prefill.
         key = (
@@ -3053,6 +3071,16 @@ class ChatMicroBatcher:
             kwargs["compact"] = bool(compact)
         if system_prompt is not None:
             kwargs["system_prompt"] = system_prompt
+        target = _multimodal_target(self.engine) if images_list is not None else self.engine.generate_batch
+        if requested is None:
+            # Direct Python submissions have not been through adapter preflight.
+            requested = sorted(k for k, value in kwargs.items() if k not in implicit and value is not None)
+            prompts, kwargs = _prepare_generation_batch(target, prompts, kwargs, requested)
+        else:
+            # Adapters already chose native tools or their prompt fallback.
+            kwargs = checked_kwargs(target, {**kwargs, "_requested_options": requested})
+        if "_requested_options" in kwargs:
+            key += (tuple(kwargs["_requested_options"]),)
         return _PendingChatRequest(
             key=key,
             prompts=prompts,
@@ -3101,8 +3129,8 @@ class ChatMicroBatcher:
         seed: int,
         mode: str | None = None,
         speculative: bool | None = None,
-        whitespace_flexible: bool | None = True,
-        use_chat_template: bool = True,
+        whitespace_flexible: bool | None = _UNSET,
+        use_chat_template: bool = _UNSET,
         enable_thinking: bool | None = None,
         system_prompt: str | None = None,
         compact: bool | None = None,
@@ -3142,8 +3170,8 @@ class ChatMicroBatcher:
         seed: int,
         mode: str | None = None,
         speculative: bool | None = None,
-        whitespace_flexible: bool | None = True,
-        use_chat_template: bool = True,
+        whitespace_flexible: bool | None = _UNSET,
+        use_chat_template: bool = _UNSET,
         enable_thinking: bool | None = None,
         system_prompt: str | None = None,
         compact: bool | None = None,
@@ -3210,7 +3238,6 @@ class ChatMicroBatcher:
                         flat_images.extend(req.images_list)
             batch_max_tokens = int(head.max_tokens)
             run_kwargs = dict(head.kwargs)
-            run_kwargs["max_tokens"] = batch_max_tokens
 
             try:
                 with self._engine_lock:
@@ -3222,7 +3249,7 @@ class ChatMicroBatcher:
                             run_kwargs,
                         )
                     else:
-                        res = self.engine.generate_batch(flat_prompts, **_filter_supported_kwargs(self.engine.generate_batch, run_kwargs))
+                        res = self.engine.generate_batch(flat_prompts, **run_kwargs)
                     clear_mlx_arena(256)
                 if len(res.items) != len(flat_prompts):
                     raise RuntimeError(f"Expected {len(flat_prompts)} items from generate_batch, got {len(res.items)}")
@@ -3469,10 +3496,12 @@ class OpenAIChatAdapter:
                     ),
                     True,
                 )
-            item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
-            if not has_images:
-                _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        kw.setdefault("_requested_options", _requested_options(req, kw))
+        item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
+        if not has_images:
+            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if is_stream:
             stats_box = _batch_stats(stats, ctx, item, stream=True)
             item = _stopped_item(item, stops, stats_box["serving"])
             self.last_stream_stats = stats_box
@@ -3501,10 +3530,6 @@ class OpenAIChatAdapter:
                 True,
             )
 
-        item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
-        if not has_images:
-            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         raw_ttft = getattr(item, "ttft_ms", None)
         ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
         eff_stats = _batch_stats(stats, ctx, item, stream=False)
@@ -3542,6 +3567,7 @@ class OpenAIChatAdapter:
         kw.pop("max_soft_tokens", None)
         kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
         kw = _preflight_generation(self.engine.generate_batch, req, kw)
+        kw.setdefault("_requested_options", _requested_options(req, kw))
         items, stats = self.batcher.submit_prompts(prompts, **kw)
         return _render_text_completion(req_model, req, kw, items, stats, self.extra_key, stops)
 

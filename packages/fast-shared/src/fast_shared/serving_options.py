@@ -88,6 +88,8 @@ def check_requirements(kw: Mapping[str, Any]) -> None:
     """Reject contradictory explicit requirements before any work is queued."""
     if kw.get("tool_choice") not in (None, "auto", "none"):
         raise ValueError("This endpoint cannot enforce a required or named tool_choice")
+    if kw.get("tools") and kw.get("tool_choice") != "none" and kw.get("use_chat_template") is False:
+        raise ValueError("Tools require use_chat_template=True")
     enabled = kw.get("enable_thinking")
     if enabled is not None and not isinstance(enabled, bool):
         raise ValueError("enable_thinking must be boolean")
