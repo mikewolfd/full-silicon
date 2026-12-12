@@ -33,7 +33,7 @@ from fast_shared.suffix_drafter import (
     SessionSuffixTree,
 )
 
-from .grammar import GrammarHelper, sample_unconstrained
+from .grammar import GrammarHelper, new_doc_matcher, sample_unconstrained
 from .model import FastGemma4Model, safe_argmax_with_nan_guard
 from .per_doc_grammar import compute_rolling_doc_order
 
@@ -2372,13 +2372,11 @@ def run_decode_rolling(
             return len(up_fn(d))
         return len(getattr(g, "upfront_ff", ()))
 
+    layouts: list[str | None] = [None] * N
+
     def _new_doc_matcher(d: int, g: Any) -> Any:
-        if g is None:
-            return None
-        by_doc = getattr(g, "new_matcher_for_doc", None)
-        if callable(by_doc):
-            return by_doc(d)
-        return g.new_matcher()
+        matcher, layouts[d] = new_doc_matcher(g, d)
+        return matcher
 
     if N == 0:
         empty_res: dict[str, Any] = {
@@ -2492,6 +2490,7 @@ def run_decode_rolling(
     slot_queue: list[collections.deque[int]] = [collections.deque() for _ in range(B_slots)]
     slot_off = [0] * B_slots
     free_slots = list(range(B_slots))
+    peak_active_slots = 0
 
     in_toks_np = np.empty((B_slots, 1), dtype=np.int32)
     offs_np = np.empty(B_slots, dtype=np.int32)
@@ -2760,7 +2759,8 @@ def run_decode_rolling(
                     _process_sampled_token(s, oid)
 
     def _admit_batch(doc_indices: list[int], target_slots: list[int]) -> None:
-        nonlocal prefill_sec, decode_sec, llm_steps
+        nonlocal prefill_sec, decode_sec, llm_steps, peak_active_slots
+        peak_active_slots = max(peak_active_slots, B_slots - len(free_slots))
         tp0 = time.perf_counter()
         sub_sufs = [suf_list[d] for d in doc_indices]
         if want_telem:
@@ -2818,7 +2818,8 @@ def run_decode_rolling(
                 mx.clear_cache()
 
     def _admit_ane_cohort(item: dict[str, Any], target_slots: list[int]) -> None:
-        nonlocal prefill_sec, decode_sec, llm_steps, ane_cohorts, ane_busy_sec, ane_nan_fallbacks
+        nonlocal prefill_sec, decode_sec, llm_steps, ane_cohorts, ane_busy_sec, ane_nan_fallbacks, peak_active_slots
+        peak_active_slots = max(peak_active_slots, B_slots - len(free_slots))
         tp0 = time.perf_counter()
         doc_indices = item["doc_ids"]
         sub_sufs = item["sufs"]
@@ -3232,6 +3233,10 @@ def run_decode_rolling(
         tot_up = sum(_doc_upfront_len(d) for d in range(N))
         tot_gen = sum(len(g) for g in gen_toks) + tot_up
         roll_out: dict[str, Any] = {
+            "per_item_json_layout": layouts,
+            "slot_kv_i8": cache.get("kv_i8"),
+            "b_slots": B_slots,
+            "peak_active_slots": peak_active_slots,
             "prefill_sec": prefill_sec,
             "decode_sec": decode_sec,
             "swa_ring_cap": int(cache.get("swa_cap", eff_swa_ring_cap)),

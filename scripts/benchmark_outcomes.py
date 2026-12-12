@@ -665,6 +665,9 @@ def _build_record(
         valid_flags = [v and c is not False for v, c in zip(valid_flags, complete, strict=True)]
     summary = compute_outcome_metrics(valid_flags, item_scores, max(wall_sec, 1e-6))
     rec = summary.to_dict()
+    if package == "fast-gemma4" and "first_useful_seconds" in diagnostics:
+        # Rounding down the enclosing duration can make a measured delivery appear to follow it.
+        rec["wall_sec"] = wall_sec
 
     eff_vec = compute_effective_item_scores(valid_flags, item_scores)
     # The legacy gate compares rounded GB to nominal GiB. Strict workers
@@ -3271,6 +3274,80 @@ def _cat3_identity(
     return identity
 
 
+def _gemma_batch_options(stats: Mapping[str, Any], count: int, guided: bool) -> dict[str, Any]:
+    """Report settings evidenced by this decode, never by its request or a previous pass."""
+    if stats.get("docs") != count or stats.get("two_pass_thinking"):
+        return {}
+    options: dict[str, Any] = {}
+    layouts = stats.get("per_item_json_layout")
+    if guided and isinstance(layouts, list) and len(layouts) == count and count:
+        if layouts[0] in ("fixed", "compact", "flexible") and all(v == layouts[0] for v in layouts):
+            options["gemma_json_layout"] = layouts[0]
+    mode = stats.get("mode_used")
+    if mode in ("gpu", "hetero_ane_gpu"):
+        options["mode"] = "gpu" if mode == "gpu" else "hetero"
+    cache = stats.get("slot_kv_i8")
+    if type(cache) is bool:
+        options.update(kv_i8=cache, no_kv_i8=not cache)
+    proposed = stats.get("mtp_proposed")
+    if stats.get("speculative") is False and proposed in (0, None):
+        options["mtp_drafter"] = False
+    elif (stats.get("speculative") is True and stats.get("speculative_backend") == "mtp"
+          and type(proposed) is int and proposed > 0):
+        options["mtp_drafter"] = True
+    return options
+
+
+def _gemma_structured_diagnostics(
+    batches: Sequence[tuple[Sequence[int], Mapping[str, Any]]],
+    valid: Sequence[bool],
+    extra: argparse.Namespace,
+    guided: bool,
+) -> dict[str, Any]:
+    """A buffered call delivers all its items together. Count it once, even across slot refills."""
+    reasons: list[str | None] = [None] * len(valid)
+    item_seconds: list[float | None] = [None] * len(valid)
+    requests = []
+    request_seconds = []
+    for indices, stats in batches:
+        if not indices:
+            continue
+        options = _gemma_batch_options(stats, len(indices), guided)
+        requests.append({
+            "item_indices": list(indices),
+            "effective_options": options,
+            "b_slots": stats.get("b_slots"),
+            "peak_active_slots": stats.get("peak_active_slots"),
+            "mtp_proposed": stats.get("mtp_proposed"),
+        })
+        elapsed = stats["buffered_seconds"]
+        for index, reason, usable in zip(indices, stats["finish_reasons"], stats["usable"], strict=True):
+            reasons[index] = reason
+            if usable and valid[index] and elapsed > 0 and math.isfinite(elapsed):
+                item_seconds[index] = elapsed
+        request_seconds.append(next((item_seconds[i] for i in indices if item_seconds[i] is not None), None))
+
+    # Mixed settings and unsupported paths remain visible per request but cannot qualify a whole leg.
+    applied = [r["effective_options"] for r in requests]
+    effective = {
+        k: v for k, v in applied[0].items() if all(row.get(k) == v for row in applied)
+    } if applied else {}
+    return {
+        "requested_json_layout": extra.gemma_json_layout if guided else None,
+        "json_layout": effective.get("gemma_json_layout"),
+        "requested_batch_size": extra.batch_size,
+        "effective_options": effective,
+        "phase": "warm",
+        "delivery": "buffered",
+        "request_count": len(requests),
+        "buffered_requests": requests,
+        "first_useful_seconds": request_seconds,
+        "per_item_first_useful_seconds": item_seconds,
+        "per_item_finish_reason": reasons,
+        "per_item_complete": [r == "stop" if r else None for r in reasons],
+    }
+
+
 def _run_llm_worker(
     pkg_name: str,
     *,
@@ -3597,6 +3674,8 @@ def _run_llm_worker(
                 "mask_fallbacks": 0,
             }
 
+        # Include compilation and all internal waves in time to the returned, buffered reply.
+        observed_start = time.perf_counter() if pkg_name == "fast-gemma4" and category in (4, 7) else None
         safe_grammars = None
         if per_doc_schemas is not None:
             if pkg_name == "fast-qwen4":
@@ -3677,6 +3756,16 @@ def _run_llm_worker(
         reasons = [it.finish_reason for it in res.items]
         tok_ids = [list(it.token_ids) for it in res.items]
         st = dict(res.stats)
+        if observed_start is not None:
+            if len(res.items) != len(prompts):
+                raise ValueError(f"Gemma returned {len(res.items)} replies for {len(prompts)} prompts")
+            st["buffered_seconds"] = time.perf_counter() - observed_start
+            st["finish_reasons"] = reasons
+            st["usable"] = [
+                it.finish_reason == "stop" and bool(it.text.strip())
+                and getattr(it, "valid_json", None) is True and getattr(it, "valid_schema", None) is True
+                for it in res.items
+            ]
         st["grammar_compile_fallbacks"] = 0
         return texts, reasons, tok_ids, st
 
@@ -4003,11 +4092,12 @@ def _run_llm_worker(
                     "device_guard_tripped": guard_tripped,
                     "decode_path": sorted({p for p in map(_engaged_decode_path, (lq_st, bf_st)) if p}),
                 }
-                if model_settings:
-                    if pkg_name == "fast-gemma4":
-                        diag4.update(model_settings, json_layout=extra.gemma_json_layout if use_llg else None)
-                    else:
-                        diag4.update(model_settings)
+                diag4.update(model_settings)
+                if pkg_name == "fast-gemma4":
+                    diag4.update(_gemma_structured_diagnostics(
+                        [(range(len(lq_items)), lq_st), (range(len(lq_items), len(all_v4)), bf_st)],
+                        all_v4, extra, use_llg,
+                    ))
                 if pkg_name == "fast-qwen4":
                     after_work = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=qwen4_ple_path)
                     qwen4_mem_phases["after_workload"] = after_work
@@ -4180,6 +4270,7 @@ def _run_llm_worker(
                 tot_ext_fb = 0
                 # Group by distinct system_prompt while restoring original item order
                 by_sp: dict[str | None, list[int]] = {}
+                gemma_batches = []
                 for i_ext, it_ext in enumerate(ext_items):
                     sp_val = it_ext.get("system_prompt")
                     sp_key = str(sp_val) if sp_val else None
@@ -4196,6 +4287,8 @@ def _run_llm_worker(
                         enable_thinking=False,
                         category=7,
                     )
+                    if pkg_name == "fast-gemma4":
+                        gemma_batches.append((idxs, st_ext))
                     for pos, orig_i in enumerate(idxs):
                         ext_outputs[orig_i] = txs[pos] if pos < len(txs) else ""
                         ext_frs[orig_i] = frs[pos] if pos < len(frs) else "stop"
@@ -4221,6 +4314,11 @@ def _run_llm_worker(
                     "memory_guard_tripped": guard_tripped,
                     **model_settings,
                 }
+                if pkg_name == "fast-gemma4":
+                    diag7.update(batch_record.get(7, {}), device_guard_tripped=guard_tripped)
+                    diag7.update(_gemma_structured_diagnostics(
+                        gemma_batches, ext_eval["per_item_valid"], extra, use_ext_llg,
+                    ))
                 if pub_llm is not None:
                     _merge_daemon_telemetry(mem7, diag7, pub_llm.telemetry())
                 sub7 = {k: v for k, v in ext_eval.items() if not k.startswith("per_item_")}
