@@ -1020,8 +1020,8 @@ def score_dc_maxsim_exact_cpu(
     return out[0] if was_single else out
 
 
-@lru_cache(maxsize=16)
-def _build_q_center_fwht_pack_kernel(dim: int) -> Any:
+@lru_cache(maxsize=32)
+def _build_q_center_fwht_pack_kernel(dim: int, *, rotate_only: bool = False) -> Any:
     mx = _resolve_use_metal(True)
     assert mx is not None
     validate_v3_dim(dim)
@@ -1032,6 +1032,7 @@ def _build_q_center_fwht_pack_kernel(dim: int) -> Any:
     n_words = dim // 32
     inv_sqrt128 = 1.0 / math.sqrt(128.0)
 
+    norm_store = "" if rotate_only else "q_norm[q_idx] = metal::sqrt(tot_sq);"
     src = f"""
     constexpr uint D = {dim}u;
     constexpr uint B = {n_blk}u;
@@ -1073,11 +1074,51 @@ def _build_q_center_fwht_pack_kernel(dim: int) -> Any:
         float tot_sq = simd_sum(v);
         float tot_raw_sq = simd_sum(vr);
         if (lane == 0u) {{
-            q_norm[q_idx] = metal::sqrt(tot_sq);
+            {norm_store}
             q_const[q_idx] = ((tot_raw_sq < 1e-12f) ? 0.5f : 1.0f) - 0.5f * tot_sq;
         }}
     }}
 
+    """
+    if rotate_only:
+        # One SIMD group owns a block. Its 32 lanes hold four coordinates each.
+        src += """
+        for (uint block = sg; block < B; block += 8u) {
+            uint base = 128u * block + lane;
+            float4 v = vpack_h128(buf, base, lane) * INV_SQRT128;
+            for (uint j = 0; j < 4u; ++j) {
+                uint dst = (lane + 32u * j) * B + block;
+                tmp[dst] = v[j] * r2[dst];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint block = sg; block < B; block += 8u) {
+            uint base = 128u * block + lane;
+            float4 v = vpack_h128(tmp, base, lane) * INV_SQRT128;
+            for (uint j = 0; j < 4u; ++j)
+                q_c_rot[q_base + base + 32u * j] = v[j];
+        }
+        """
+        return mx.fast.metal_kernel(
+            name=f"vpack_v3_q_fwht_rotate_d{dim}",
+            input_names=["Q", "mu", "r1", "r2"],
+            output_names=["q_c_rot", "q_const"],
+            header=_METAL_COMMON_HEADER + """
+            inline float4 vpack_h128(threadgroup const float* data, uint base, uint lane) {
+                float4 v(data[base], data[base + 32], data[base + 64], data[base + 96]);
+                #pragma unroll
+                for (ushort step = 1; step < 32; step <<= 1) {
+                    float4 other = simd_shuffle_xor(v, step);
+                    v = (lane & step) ? other - v : v + other;
+                }
+                v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+                return float4(v.xy + v.zw, v.xy - v.zw);
+            }
+            """,
+            source=src,
+        )
+
+    src += f"""
     for (uint step = 1u; step < 128u; step <<= 1) {{
         for (uint p = tid; p < HALF_D; p += 256u) {{
             uint b_id = p >> 6;
@@ -1139,6 +1180,25 @@ def _build_q_center_fwht_pack_kernel(dim: int) -> Any:
         header=_METAL_COMMON_HEADER,
         source=src,
     )
+
+
+def _q_center_fwht_rotate_metal(q: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any, Any]:
+    """Rotate normalized dense queries and compute their scoring constants."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    q = q[None, :] if q.ndim == 1 else q
+    n, dim = q.shape
+    validate_v3_dim(dim)
+    if not n:
+        return mx.zeros((0, dim), mx.float32), mx.zeros((0,), mx.float32)  # guard: allow-fp32
+    rot, const = _build_q_center_fwht_pack_kernel(dim, rotate_only=True)(
+        inputs=[q.astype(mx.float32), mu, r1, r2],  # guard: allow-fp32
+        output_shapes=[(n, dim), (n,)],
+        output_dtypes=[mx.float32, mx.float32],  # guard: allow-fp32
+        grid=(256, n, 1),
+        threadgroup=(256, 1, 1),
+    )
+    return rot, const
 
 
 def q_center_fwht_pack_metal(q_f32: Any, mu_f32: Any, r1_f32: Any, r2_f32: Any) -> tuple[Any, Any, Any, Any]:
@@ -2917,7 +2977,7 @@ class CompressedVPackIndex:
             mx.eval(signs, norms)  # guard: allow-eval
             bufs["l5_sign_scan"] = (signs, norms)
         signs, norms = bufs["l5_sign_scan"]
-        rot, _, _, const = q_center_fwht_pack_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+        rot, const = _q_center_fwht_rotate_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
         planes, delta = quantize_query_4bit_planes_mlx(rot)
         coarse = gw1b_4bq_dense_batch_score_metal(planes, delta, const, signs, norms, self.dim)
         rows = _select_topk_indices_2d_metal(mx, coarse, 512, out_dtype=mx.uint32)
@@ -2926,17 +2986,18 @@ class CompressedVPackIndex:
 
     def _score_dense_stage1_metal(self, mx: Any, bufs: dict[str, Any], q_mx: Any, *, query_bits: int) -> Any:
         """Single-graph Metal Stage-1 Dense scorer `[Q, N]` across all `.vpack v3` codecs (`fs-bxwc`, `fs-7v2y`)."""
-        q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
-            q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-        )
-        if self.codec == "gw1b_fwht":
-            if query_bits == 4:
-                q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
-                return gw1b_4bq_dense_batch_score_metal(
-                    q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
-                )
+        if self.codec == "gw1b_fwht" and query_bits == 1:
+            _, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
+                q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
+            )
             return gw1b_dense_batch_score_metal(
                 q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], self.dim
+            )
+        q_rot, q_const = _q_center_fwht_rotate_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+        if self.codec == "gw1b_fwht":
+            q_planes, q_delta = quantize_query_4bit_planes_mlx(q_rot)
+            return gw1b_4bq_dense_batch_score_metal(
+                q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
             )
         if self.codec == "pq4d_c16":
             return pq4d_c16_dense_batch_score_metal(

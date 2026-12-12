@@ -95,3 +95,9 @@ The scan reuses four query lookup tables across a slab of 32-passage blocks. A s
 In the fixed build, the median paired throughput ratio against the previous vpack was 1.009×, with five of ten rounds faster. At 99.51% aggregate recall it reached 2,689 queries/s against 2,745 for FAISS. The median paired vpack/FAISS ratio was 0.993×.
 
 Vpack retains the existing scan default. At batch 512 the initial six-round improvement of 5.5% reversed to a 2.9% slowdown across twelve new rounds. At batch 1,000 the fixed candidate gained about 1% in both series, winning five of ten and seven of twelve rounds. Ranked IDs and score bits matched throughout. GCC and Clang each passed the full scorer and lookup-loop spill checks. [Cache settings and matched-recall timings](../../docs/benchmarks/vpack_linux_avx2_cache.json)
+
+## Dense Metal query rotation
+
+The dense scorers that consume rotated coordinates now skip sign packing and the square root used by one-bit GW1B. Each 32-lane SIMD group keeps four coordinates per lane during each 128-point transform. The two transforms share their intermediate permutation through threadgroup memory. The spill guard compiled every supported dimension from 128 through 2,048 in increments of 128. It reported zero stack spill bytes per thread for all 16 variants on M4 Pro and M5.
+
+On the CPU-built 100K Cohere PQ4D index, both Metal paths returned identical ranked IDs and score bits at R64 and 99.51% recall. In eight paired four-thread headroom rounds, the median old/new latency ratios for preparing 128 queries were 1.121× on M4 Pro and 1.083× on M5. Complete single-query search reached 1.015× and 1.010× respectively. At batch 16, complete search reached 0.999× and 1.007×. [Measurements and spill counts](../../docs/benchmarks/vpack_metal_dense_query_rotation.json)
