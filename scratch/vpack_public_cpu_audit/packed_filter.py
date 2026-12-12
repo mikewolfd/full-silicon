@@ -38,16 +38,36 @@ def paired(calls, repetitions):
     )
 
 
-def run(corpus, queries, baseline, sizes, search_filter):
+def run(
+    corpus, queries, baseline, sizes, search_filter, retrieval_baseline=None, search_counts=(16, 128)
+):
     module = dict(vp.__dict__)
+    if retrieval_baseline:
+        from fast_shared import retrieval_index
+
+        reference = dict(retrieval_index.__dict__)
+        tree = ast.parse(retrieval_baseline.read_text())
+        names = {"pack_allow_bitset", "_resolve_allow_filter", "_pack_allow_filter"}
+        definitions = [
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
+        ]
+        exec(compile(ast.Module(definitions, []), str(retrieval_baseline), "exec"), reference)
+        module["_resolve_allow_filter"] = reference["_resolve_allow_filter"]
+        module["pack_allow_bitset"] = reference["pack_allow_bitset"]
     historical = ast.parse(baseline.read_text())
-    targets = {"_resolve_dc_allow_filter", "_search_maxsim_filtered"}
+    index = next(
+        node for node in historical.body
+        if isinstance(node, ast.ClassDef) and node.name == "CompressedVPackIndex"
+    )
     functions = [
-        node
-        for node in ast.walk(historical)
-        if isinstance(node, ast.FunctionDef) and node.name in targets
+        node for node in historical.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_resolve_dc_allow_filter"
     ]
-    assert len(functions) == 2 and {fn.name for fn in functions} == targets
+    functions += [
+        node for node in index.body
+        if isinstance(node, ast.FunctionDef) and node.name in ("search_maxsim", "_search_maxsim_filtered")
+    ]
+    assert len(functions) == 3
     exec(
         compile(ast.Module(body=functions, type_ignores=[]), str(baseline), "exec"),
         module,
@@ -78,18 +98,20 @@ def run(corpus, queries, baseline, sizes, search_filter):
         )
         report["sizes"][n] = result
         rng = np.random.default_rng(614)
-        for count in (0, 16, 128, n // 8, n // 2):
+        counts = dict.fromkeys((0, 16, 128, n // 8, n // 2, *search_counts))
+        for count in counts:
             selected = np.sort(rng.choice(n, size=count, replace=False)).astype(
                 np.int32
             )
             bits = vp.pack_allow_bitset(selected, n)
-            calls = [lambda f=f: f(None, None, bits, n) for f in (old, new)]
+            args = (selected, None, None, n) if search_filter == "ids" else (None, None, bits, n)
+            calls = [lambda f=f: f(*args) for f in (old, new)]
             for call in calls:
                 words, ids = call()
                 np.testing.assert_array_equal(words, bits)
                 np.testing.assert_array_equal(ids, selected)
             result["filter"][count] = paired(calls, 40 if count <= 128 else 8)
-            if count not in (16, 128):
+            if count not in search_counts:
                 continue
 
             restriction = (
@@ -99,12 +121,13 @@ def run(corpus, queries, baseline, sizes, search_filter):
             )
 
             def search(resolver, filtered):
+                entry = module["search_maxsim"] if resolver is old else type(idx).search_maxsim
                 with patch.object(
                     vp, "_resolve_dc_allow_filter", resolver
                 ), patch.object(type(idx), "_search_maxsim_filtered", filtered):
                     return [
-                        idx.search_maxsim(
-                            q[None, :],
+                        entry(
+                            idx, q[None, :],
                             k=10,
                             rerank_top_r=128,
                             use_metal=False,
@@ -166,12 +189,19 @@ if __name__ == "__main__":
     )
     parser.add_argument("--sizes", type=int, nargs="+", default=[100_000, 1_000_000])
     parser.add_argument("--search-filter", choices=("packed", "ids"), default="packed")
+    parser.add_argument("--retrieval-baseline", type=Path)
+    parser.add_argument("--search-counts", type=int, nargs="+", default=[16, 128])
+    parser.add_argument("--query-count", type=int, default=32)
     args = parser.parse_args()
+    if args.query_count < 1 or any(count < 10 or count > min(args.sizes) for count in args.search_counts):
+        parser.error("Use a positive query count and between ten and the smallest index size eligible IDs.")
     out = run(
         np.load(args.corpus, mmap_mode="r"),
-        np.ascontiguousarray(np.load(args.queries)[:32, :128], dtype=np.float32),
+        np.ascontiguousarray(np.load(args.queries)[:args.query_count, :128], dtype=np.float32),
         args.baseline,
         args.sizes,
         args.search_filter,
+        args.retrieval_baseline,
+        args.search_counts,
     )
     Path("result.json").write_text(json.dumps(out, indent=2) + "\n")

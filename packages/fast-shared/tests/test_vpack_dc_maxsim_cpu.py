@@ -90,6 +90,12 @@ def test_sparse_fp16_search_preserves_ragged_spans_and_original_ids(monkeypatch)
         query, k=len(selected) + 1, rerank_top_r=16,
         allow_bitset=pack_allow_bitset(selected, len(lengths)), use_metal=False,
     )
+    iter_ids, iter_scores = index.search_maxsim(
+        query, k=len(selected) + 1, rerank_top_r=16,
+        allow_ids=iter(selected[::-1]), use_metal=False,
+    )
+    np.testing.assert_array_equal(iter_ids, ids)
+    np.testing.assert_array_equal(iter_scores.view(np.uint32), scores.view(np.uint32))
     for row in range(len(query)):
         order = np.lexsort((selected, -expected[row]))
         np.testing.assert_array_equal(ids[row, :-1], selected[order])

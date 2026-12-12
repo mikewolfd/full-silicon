@@ -219,3 +219,25 @@ The latency columns are median round times for 32 serial calls divided by 32, in
 Sparse packed filters expand only occupied 64-bit words. For small eligible sets in large FP16-backed indexes, the reranker receives only the selected token boundaries and reads the original FP16 rows in place. Using a list of passage IDs also benefits from the shorter token-boundary check. The result file includes that separate end-to-end control. The dense-filter control also checked 12.5% and 50% eligibility during filter resolution. A separate Metal probe on each Mac compared a Boolean mask and an oversized packed mask on 4,099 two-vector passages. All 80 returned IDs and score bits matched. [Worker settings, paired timings, peak allocations and recall](../../docs/benchmarks/vpack_packed_filter_headroom.json)
 
 To reproduce the CPU comparison, extract `packages/fast-shared/src/fast_shared/vpack_compressed.py` from commit `5efd13a3` and pass that file to `packed_filter.py`. The probe uses the cached 1M passage corpus and 100K benchmark queries by default. Pass `--search-filter ids` for the plain-ID control. Run `packed_filter_metal_check.py` under a GPU worker for the Metal parity check.
+
+## Filtering by a list of passage IDs
+
+MaxSim now skips building a corpus-wide bitmap when it can search a short list of IDs directly. Pruning still gets a bitmap. Larger lists are converted to a membership mask once, which also yields the sorted, deduplicated IDs. Both representations now agree when a caller supplies a single-use iterator.
+
+The comparison against `f602505e` uses the 128-coordinate Cohere inputs above, R128, four threads and headroom. The sparse case searches 1M passages with 16 eligible. The dense case searches 100K passages with 50K eligible. Latency covers the full public query on a warmed index.
+
+| Machine | Sparse prior (µs) | Sparse current (µs) | Sparse speedup | Dense prior (ms) | Dense current (ms) | Dense speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M4 Pro | 39.6 | 33.1 | 1.19× | 3.989 | 1.369 | 2.83× |
+| M5 | 32.3 | 27.0 | 1.20× | 3.256 | 1.239 | 2.63× |
+| Linux AVX2 | 740.8 | 618.1 | 1.22× | 33.792 | 9.682 | 3.37× |
+
+Both versions returned identical ranked IDs and score bits on each machine. At 100K and 1M, 32 queries recovered all 320 eligible reference neighbors for lists of 16 and 128 passages. At 100K, eight queries recovered 74/80 neighbors with 12,500 eligible and 69/80 with 50,000 eligible. A separate check of the Metal-enabled API on each Mac matched a Boolean mask for all 160 ranked IDs and score bits across sparse and dense lists. [Paired latency, allocations and recall](../../docs/benchmarks/vpack_id_filter_headroom.json)
+
+To reproduce, extract `vpack_compressed.py` and `retrieval_index.py` from `f602505e`. Run `packed_filter.py vpack_compressed.py --retrieval-baseline retrieval_index.py --search-filter ids` under the benchmark worker. For the dense case, add `--sizes 100000 --query-count 8 --search-counts 12500 50000`.
+
+### PQ4D scan selection experiment
+
+For 12,500 eligible passages out of 100K, the default search gathers and repacks eligible token codes. An experiment used the index's existing packed blocks and passed the eligibility bitmap directly to the native scan. The warmed-index speedups at that filter size were 6.93× on M4 Pro, 6.47× on M5, 8.78× on Linux AVX2. Both scans returned identical ranked IDs and score bits for the eight queries at every tested filter size. Cold packing costs and ragged multi-vector documents remain to be measured before changing scan selection.
+
+To reproduce, use the current `vpack_compressed.py` as the experimental reference, changing the first sparse-branch condition in `_search_maxsim_filtered` to `n_allowed <= 512`. Run the public comparison with `--search-filter packed --sizes 100000 --query-count 8 --search-counts 4096 12500 25000`. The experimental reference is the bitset-scan arm.

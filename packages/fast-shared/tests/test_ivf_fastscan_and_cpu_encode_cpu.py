@@ -30,6 +30,7 @@ import pytest
 
 from fast_shared.retrieval_index import (
     CompactRetrievalIndex,
+    _resolve_allow_filter,
     pack_allow_bitset,
     search_compressed_dense,
     search_compressed_maxsim,
@@ -707,6 +708,22 @@ def test_pack_allow_bitset_contract_and_edge_cases() -> None:
         for i in range(n_docs):
             bit = int((bs_list[i >> 6] >> np.uint64(i & 63)) & np.uint64(1))
             assert bit == int(mask[i])
+
+
+@pytest.mark.parametrize("count", [0, 4, 127])
+def test_resolve_id_filter_once(count):
+    n_docs = 193
+    ids = list(reversed(range(count))) * 2 + [-1, n_docs, n_docs + 10]
+    expected = np.arange(count, dtype=np.int32)
+    bits, resolved = _resolve_allow_filter(iter(ids), None, n_docs)
+    np.testing.assert_array_equal(bits, pack_allow_bitset(expected, n_docs))
+    np.testing.assert_array_equal(resolved, expected)
+    optional_bits, sparse_ids = _resolve_allow_filter(ids, None, n_docs, skip_sparse_words=True)
+    np.testing.assert_array_equal(sparse_ids, expected)
+    if count < 10:
+        assert optional_bits is None
+    else:
+        np.testing.assert_array_equal(optional_bits, bits)
 
 
 def test_adversarial_1pct_selectivity_dense_filters() -> None:

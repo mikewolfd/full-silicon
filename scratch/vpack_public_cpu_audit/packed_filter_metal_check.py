@@ -29,3 +29,17 @@ np.testing.assert_array_equal(ids, ref_ids)
 np.testing.assert_array_equal(scores.view(np.uint32), ref_scores.view(np.uint32))
 assert np.all(mask[ids])
 print("Metal MaxSim matched 80 eligible IDs and score bits.")
+
+for eligible in (np.flatnonzero(mask), np.arange(0, n, 64, dtype=np.int32)):
+    selected = np.zeros(n, dtype=np.bool_)
+    selected[eligible] = True
+    expected_ids, expected_scores = index.search_maxsim(
+        queries, k=10, rerank_top_r=32, use_metal=True, allow_mask=selected
+    )
+    actual_ids, actual_scores = index.search_maxsim(
+        queries, k=10, rerank_top_r=32, use_metal=True, allow_ids=eligible[::-1]
+    )
+    np.testing.assert_array_equal(actual_ids, expected_ids)
+    np.testing.assert_array_equal(actual_scores.view(np.uint32), expected_scores.view(np.uint32))
+    assert np.all(selected[actual_ids])
+print("Sparse and dense ID lists matched the mask for all 160 IDs and score bits.")

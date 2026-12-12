@@ -373,6 +373,8 @@ def _resolve_dc_allow_filter(
     allow_mask: np.ndarray | None,
     allow_bitset: np.ndarray | None,
     n_docs: int,
+    *,
+    skip_sparse_words: bool = False,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Validate and resolve `(allow_ids, allow_mask, allow_bitset)` -> `(allow_bitset_u64, allowed_ids_i32)`."""
     n_spec = int(allow_ids is not None) + int(allow_mask is not None) + int(allow_bitset is not None)
@@ -414,7 +416,7 @@ def _resolve_dc_allow_filter(
         bitset = pack_allow_bitset(mask, int(n_docs))
         allowed_i32 = np.flatnonzero(mask).astype(np.int32)
         return bitset, allowed_i32
-    return _resolve_allow_filter(allow_ids, allow_mask, int(n_docs))
+    return _resolve_allow_filter(allow_ids, allow_mask, int(n_docs), skip_sparse_words=skip_sparse_words)
 
 
 def _validate_dc_queries_raw(
@@ -4416,7 +4418,7 @@ class CompressedVPackIndex:
         rr_store: np.ndarray | Grouped9 | None,
         use_metal: bool | Literal["auto"] | None,
         query_vector_space: str | None,
-        allow_bitset: np.ndarray,
+        allow_bitset: np.ndarray | None,
         allowed_docs: np.ndarray,
         query_bits: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -4629,6 +4631,7 @@ class CompressedVPackIndex:
                     out_sc[qi, :eff_k] = sub_vals[order]
             return out_idx, out_sc
 
+        assert allow_bitset is not None
         # Dense filter: feature-detect Wave 1 C++ MaxSim topk allow_bitset fast-path if available.
         # Note: `e8_2b`, `l5_r4`, and `gw1b_4bq` have no Metal MaxSim kernel, and `gw1b_1bq`/`pq4d_c16` Metal
         # kernels cannot skip disallowed docs via `allow_bitset`; preserve Metal when explicitly
@@ -5118,7 +5121,9 @@ class CompressedVPackIndex:
         if offs is None:
             raise ValueError("search_maxsim requires `doc_offsets` on the index or as an argument")
         n_docs = max(0, int(offs.size) - 1)
-        allow_bs, allowed_docs = _resolve_dc_allow_filter(allow_ids, allow_mask, allow_bitset, n_docs)
+        allow_bs, allowed_docs = _resolve_dc_allow_filter(
+            allow_ids, allow_mask, allow_bitset, n_docs, skip_sparse_words=eff_prune_mode == "none"
+        )
         q_arr = np.asarray(query_toks, dtype=np.float32)
         was_2d = q_arr.ndim == 2
         if was_2d:
@@ -5151,8 +5156,7 @@ class CompressedVPackIndex:
             )
             return (sf_idx[0], sf_sc[0]) if was_2d else (sf_idx, sf_sc)
 
-        if allow_bs is not None:
-            assert allowed_docs is not None
+        if allowed_docs is not None:
             f_idx, f_sc = self._search_maxsim_filtered(
                 q_normed,
                 offs,

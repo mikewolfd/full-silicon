@@ -192,19 +192,29 @@ def pack_allow_bitset(
     Bit `(doc_id % 64)` of word `(doc_id // 64)` is `1` iff `doc_id` is allowed.
     Integer IDs outside `[0, n_docs)` are ignored; duplicates are idempotent.
     """
+    words, _ = _pack_allow_filter(allow_ids, n_docs, include_ids=False)
+    assert words is not None
+    return words
+
+
+def _pack_allow_filter(
+    allow_ids: Iterable[int] | np.ndarray,
+    n_docs: int,
+    *,
+    include_ids: bool,
+    skip_sparse_words: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Pack membership and optionally enumerate it from the same validated input."""
     if isinstance(n_docs, (bool, np.bool_)) or not isinstance(n_docs, (int, np.integer)) or int(n_docs) < 0:
         raise ValueError(f"n_docs must be a non-negative integer, got {n_docs!r}")
     n = int(n_docs)
     n_words = (n + 63) // 64
     if n == 0:
-        return np.empty((0,), dtype=np.uint64)
+        ids = np.empty(0, dtype=np.int32) if include_ids else None
+        return np.empty(0, dtype=np.uint64), ids
 
     if isinstance(allow_ids, np.ndarray):
         arr = allow_ids
-    elif isinstance(allow_ids, (set, frozenset)):
-        if not allow_ids:
-            return np.zeros((n_words,), dtype=np.uint64)
-        arr = np.asarray(list(allow_ids))
     elif isinstance(allow_ids, Sequence) and not isinstance(allow_ids, (str, bytes, bytearray)):
         arr = np.asarray(allow_ids)
     elif isinstance(allow_ids, Iterable) and not isinstance(allow_ids, (str, bytes, bytearray)):
@@ -219,90 +229,62 @@ def pack_allow_bitset(
             raise ValueError(
                 f"Boolean allow_mask must be 1D of length n_docs={n}, got shape {arr.shape}"
             )
-        pad = n_words * 64 - n
-        b = np.pad(arr, (0, pad), mode="constant", constant_values=False) if pad else arr
-        packed_u8 = np.ascontiguousarray(np.packbits(b, bitorder="little"), dtype=np.uint8)
-        return np.ascontiguousarray(
-            packed_u8.view("<u8").astype(np.uint64, copy=False), dtype=np.uint64
-        )
+        mask = arr
+    else:
+        if arr.ndim > 1:
+            raise ValueError(f"allow_ids must be 1D, got shape {arr.shape}")
+        if arr.size == 0:
+            ids = np.empty(0, dtype=np.int32) if include_ids else None
+            words = None if skip_sparse_words else np.zeros(n_words, dtype=np.uint64)
+            return words, ids
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"allow_ids must contain integers or booleans, got dtype={arr.dtype}")
+        valid = arr[(arr >= 0) & (arr < n)].astype(np.int64, copy=False)
+        if valid.size * 16 < n:
+            ids = np.unique(valid).astype(np.int32) if include_ids else None
+            if skip_sparse_words:
+                return None, ids
+            words = np.zeros(n_words, dtype=np.uint64)
+            if valid.size:
+                bits = np.uint64(1) << (valid & 63).astype(np.uint64)
+                np.bitwise_or.at(words, valid >> 6, bits)
+            return words, ids
+        mask = np.zeros(n, dtype=np.bool_)
+        mask[valid] = True
 
-    if arr.ndim > 1:
-        raise ValueError(f"allow_ids must be 1D, got shape {arr.shape}")
-    if arr.size == 0:
-        return np.zeros((n_words,), dtype=np.uint64)
-    if not np.issubdtype(arr.dtype, np.integer):
-        raise ValueError(
-            f"allow_ids must contain integers or booleans, got dtype={arr.dtype}"
-        )
-    ids_i64 = arr.astype(np.int64, copy=False)
-    valid = ids_i64[(ids_i64 >= 0) & (ids_i64 < n)]
-    if valid.size == 0:
-        return np.zeros((n_words,), dtype=np.uint64)
-    if valid.size * 16 < n:
-        out = np.zeros((n_words,), dtype=np.uint64)
-        u_ids = valid.astype(np.uint64, copy=False)
-        np.bitwise_or.at(out, u_ids >> np.uint64(6), np.uint64(1) << (u_ids & np.uint64(63)))
-        return out
-    mask = np.zeros((n,), dtype=np.bool_)
-    mask[valid] = True
-    pad = n_words * 64 - n
-    b = np.pad(mask, (0, pad), mode="constant", constant_values=False) if pad else mask
-    packed_u8 = np.ascontiguousarray(np.packbits(b, bitorder="little"), dtype=np.uint8)
-    return np.ascontiguousarray(
-        packed_u8.view("<u8").astype(np.uint64, copy=False), dtype=np.uint64
-    )
+    packed = np.packbits(mask, bitorder="little")
+    tail_bytes = (-packed.size) % 8
+    if tail_bytes:
+        packed = np.pad(packed, (0, tail_bytes))
+    words = packed.view("<u8").astype(np.uint64, copy=False)
+    ids = np.flatnonzero(mask).astype(np.int32) if include_ids else None
+    return words, ids
 
 
 def _resolve_allow_filter(
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None,
     allow_mask: np.ndarray | None,
     n_docs: int,
+    *,
+    skip_sparse_words: bool = False,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Validate and resolve `(allow_ids, allow_mask)` -> `(allow_bitset_u64, sorted_allowed_ids_i32)`."""
-    if allow_ids is None and allow_mask is None:
-        return None, None
-    if allow_ids is not None and allow_mask is not None:
-        raise ValueError("Specify at most one of allow_ids or allow_mask, not both")
-
+    """Return sorted IDs and packed words. ID-driven scans can omit sparse words."""
     if allow_mask is not None:
-        mask_arr = np.asarray(allow_mask)
-        if mask_arr.dtype != np.bool_ or mask_arr.ndim != 1 or int(mask_arr.shape[0]) != int(n_docs):
+        if allow_ids is not None:
+            raise ValueError("Specify at most one of allow_ids or allow_mask, not both")
+        mask = np.asarray(allow_mask)
+        if mask.dtype != np.bool_ or mask.ndim != 1 or mask.size != n_docs:
             raise ValueError(
                 f"allow_mask must be a 1D bool array of length {n_docs}, "
-                f"got shape={mask_arr.shape}, dtype={mask_arr.dtype}"
+                f"got shape={mask.shape}, dtype={mask.dtype}"
             )
-        bitset = pack_allow_bitset(mask_arr, n_docs)
-        allowed_i32 = np.flatnonzero(mask_arr).astype(np.int32)
-        return bitset, allowed_i32
-
-    assert allow_ids is not None
+        return _pack_allow_filter(mask, n_docs, include_ids=True)
+    if allow_ids is None:
+        return None, None
     if isinstance(allow_ids, np.ndarray) and allow_ids.dtype == np.bool_:
-        if allow_ids.ndim != 1 or int(allow_ids.shape[0]) != int(n_docs):
-            raise ValueError(
-                f"Boolean allow_ids must be 1D of length {n_docs}, got shape {allow_ids.shape}"
-            )
-        bitset = pack_allow_bitset(allow_ids, n_docs)
-        allowed_i32 = np.flatnonzero(allow_ids).astype(np.int32)
-        return bitset, allowed_i32
-
-    bitset = pack_allow_bitset(allow_ids, n_docs)
-    if n_docs == 0:
-        return bitset, np.empty((0,), dtype=np.int32)
-    if isinstance(allow_ids, np.ndarray):
-        arr = allow_ids
-    elif isinstance(allow_ids, (set, frozenset)):
-        arr = np.asarray(list(allow_ids), dtype=np.int64) if allow_ids else np.empty((0,), dtype=np.int64)
-    else:
-        arr = np.asarray(list(allow_ids) if not isinstance(allow_ids, Sequence) else allow_ids)
-    if arr.dtype == np.bool_:
-        return bitset, np.flatnonzero(arr).astype(np.int32)
-    if arr.size == 0:
-        return bitset, np.empty((0,), dtype=np.int32)
-    ids_i64 = arr.astype(np.int64, copy=False)
-    valid = ids_i64[(ids_i64 >= 0) & (ids_i64 < n_docs)]
-    if valid.size == 0:
-        return bitset, np.empty((0,), dtype=np.int32)
-    return bitset, np.unique(valid).astype(np.int32)
+        if allow_ids.ndim != 1 or allow_ids.size != n_docs:
+            raise ValueError(f"Boolean allow_ids must be 1D of length {n_docs}, got shape {allow_ids.shape}")
+    return _pack_allow_filter(allow_ids, n_docs, include_ids=True, skip_sparse_words=skip_sparse_words)
 
 
 def validate_vector_space(
