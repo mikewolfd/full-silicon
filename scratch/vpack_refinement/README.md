@@ -46,3 +46,14 @@ On M4 Pro the 100K grouped9 files had the same size as on M5. At the settings ca
 The 1M MS MARCO fixture shares 1,000 queries with the 100K benchmark and uses exhaustive top-ten reference IDs for the full corpus. On M5, the complete single index and external sidecar required 2,192,005,504 bytes with FP16 or 1,424,005,696 bytes with grouped9. The two formats produced identical first-stage code hashes. Reopening one index at a time and issuing real CPU and Metal queries at R512 peaked at 2,407 MiB with FP16 and 1,734 MiB with grouped9. [Measured file sizes and process footprints](../../docs/benchmarks/vpack_1m_single_resident_memory.json)
 
 Run `python scratch/vpack_refinement/serial_million.py paired` under four-thread benchmark headroom to compare latencies at equal observed recall. This harness opens one complete index per pass, warms its search path and times only the public search call. It checks single-query and batch-of-16 recall independently, calibrates a separate policy on half the queries for the holdout result, and runs two passes per arm in each of four alternating rounds.
+
+Both Macs wrote identical complete file sizes for the two formats. Grouped9 saved 768 MB per million passages (35.0%). At equal observed recall, median Metal latency changed by at most 0.004 ms for one query and 0.032 ms for a batch of 16. Single-query CPU latency increased by 0.041–0.042 ms.
+
+| Mac | Device | FP16, one (ms) | Grouped9, one (ms) | FP16, 16 (ms) | Grouped9, 16 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M4 Pro | CPU | 1.194 | 1.236 | 13.083 | 13.008 |
+| M4 Pro | Metal | 2.052 | 2.056 | 12.169 | 12.171 |
+| M5 | CPU | 2.721 | 2.762 | 18.571 | 18.570 |
+| M5 | Metal | 2.789 | 2.790 | 14.880 | 14.848 |
+
+Each cell reports the median of eight pass medians. Each timed pass recovered exactly 9,951 of 10,000 reference neighbors. A separate depth schedule fitted on the first half of the queries recovered 4,953/5,000 (99.06%) with FP16 and 4,950/5,000 (99.00%) with grouped9 on the M4 Pro. On M5 the corresponding held-out results were 4,957/5,000 (99.14%) and 4,954/5,000 (99.08%). On each machine these held-out counts were identical across CPU, Metal and both batch shapes. Both jobs had zero swap growth. The worker reported fair thermal state on M4 Pro and nominal on M5. These receipts use four ABBA rounds. Subsequent harness runs alternate ABBA and BAAB. [Full 1M timings, held-out counts and worker receipts](../../docs/benchmarks/vpack_grouped9_public_1m_headroom.json)
