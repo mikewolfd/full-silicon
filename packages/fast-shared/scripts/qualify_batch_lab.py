@@ -3,14 +3,15 @@
 Use --plan to inspect the installed local runner and scheduler without loading a
 model, submitting jobs or uploading files. This always refuses protected placement.
 
-Use --out alone outside a reservation to run the synthetic pair. Only bundled
+Use --out alone outside a reservation with a local daemon that exposes its
+instance before authentication and supports keep-alive. Only bundled
 package sources and the fixed test vector travel. No gateway traffic, tokens, weights, or user files enter the bundle.
 This tests the execution substrate. It cannot certify durable remote recovery.
 """
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import io
@@ -25,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from urllib.parse import urlencode
 import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -93,30 +95,25 @@ print(json.dumps(dict(origins=[m.__file__ for m in (worker_bridge, batch_identit
                 sources={p.name: digest(p.read_bytes()) for p in sources})
 
 
-def _local_get(connection, route, headers=None):
-    connection.request("GET", route, headers=headers or {})
+def _local_get(connection, route):
+    connection.request("GET", route)
     with connection.getresponse() as response:
         verify(response.status == 200, "local coordinator request refused")
         return json.loads(response.read(1 << 20))
 
 
-def plan():
+@contextmanager
+def _local_client(timeout=15):
     """Never send credentials unless the saved daemon identifies itself first."""
-    from fast_worker.client import load_token, read_daemon_info, resolve_state_dir
-    from fast_worker.models import NodeRecord
-    from fast_worker.protocol import ROUTE_HEALTHZ, ROUTE_NODES
+    from fast_worker.client import HttpCoordinatorClient, load_token, read_daemon_info, resolve_state_dir
+    from fast_worker.protocol import ROUTE_HEALTHZ
 
-    runner = installed_runner()
     info = read_daemon_info(resolve_state_dir()) or {}
     port = info.get("port")
     verify(type(port) is int and 0 < port < 65536 and info.get("url") == f"http://127.0.0.1:{port}"
            and all(isinstance(info.get(key), str) and info[key].strip()
                    for key in ("instance_id", "node_id", "token_path")), "local coordinator required")
 
-    # Matching startup fingerprints cannot guarantee immutable placement.
-    reasons = ["mutable_node_requirement", "unverified_lease_watchdog", "remote_installation_unverified"]
-    report = dict(status="protected_placement_refused", durable_portable_qualified=False,
-                  reasons=reasons, installed=runner, coordinator=None, nodes=[])
     # Direct HTTP has no environment proxies or redirects. Do not reconnect
     # between checking the instance and sending credentials to that same peer.
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)) as connection:
@@ -126,14 +123,41 @@ def plan():
         verify(health.get("service") == "fast-worker" and health.get("ok") is True,
                "unexpected local service")
         if "instance_id" not in health:
-            reasons.append("coordinator_identity_unverified")
-            return report
+            yield None, info, health
+            return
         verify(health["instance_id"] == info["instance_id"] and connection.sock is not None,
                "local coordinator identity mismatch")
         token, _ = load_token(token_file=info["token_path"])
         verify(token, "local token unavailable")
-        data = _local_get(connection, ROUTE_NODES, {"Authorization": f"Bearer {token}"})
-    records = [NodeRecord.from_dict(row) for row in data["nodes"]]
+
+        class LocalClient(HttpCoordinatorClient):
+            # Keep the worker's request encoding and record parsing. Every
+            # authenticated request must use the already verified socket.
+            def _request_raw(self, method, path, *, query=None, body=None, headers=None, timeout_sec=None):
+                verify(connection.sock is not None, "local coordinator disconnected")
+                connection.sock.settimeout(timeout_sec or timeout)
+                if query:
+                    path += "?" + urlencode(query)
+                headers = {**(headers or {}), "Authorization": f"Bearer {self._token}"}
+                connection.request(method, path, body=body, headers=headers)
+                with connection.getresponse() as response:
+                    verify(200 <= response.status < 300, "local coordinator request refused")
+                    return response.status, response.read()
+
+        yield LocalClient(info["url"], token, timeout_sec=timeout), info, health
+
+
+def plan():
+    runner = installed_runner()
+    # Matching startup fingerprints cannot guarantee immutable placement.
+    reasons = ["mutable_node_requirement", "unverified_lease_watchdog", "remote_installation_unverified"]
+    report = dict(status="protected_placement_refused", durable_portable_qualified=False,
+                  reasons=reasons, installed=runner, coordinator=None, nodes=[])
+    with _local_client(timeout=0.5) as (client, info, health):
+        if client is None:
+            reasons.append("coordinator_identity_unverified")
+            return report
+        records = client.list_nodes()
     nodes = [dict(local=n.node_id == info["node_id"], chip=n.caps.chip_family,
                   agent=n.caps.code_fingerprint, online=n.status == "online") for n in records]
     verify(any(node["local"] and node["online"] for node in nodes), "local node unavailable")
@@ -396,10 +420,15 @@ def checked_bundle():
 
 
 def qualify(out, chips):
-    from fast_worker.client import connect_or_autostart
+    with _local_client() as (client, info, _):
+        verify(client is not None, "local coordinator identity unverified")
+        health = client.health()
+        verify(health.get("authenticated") is True and health.get("instance_id") == info["instance_id"],
+               "authenticated local coordinator required")
+        _qualify(client, out, chips)
 
-    client = connect_or_autostart(auto_start=False)
-    verify(client and client.health().get("authenticated"), "authenticated coordinator required")
+
+def _qualify(client, out, chips):
     available = client.list_nodes()
     nodes = []
     for chip in chips:

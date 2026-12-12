@@ -117,13 +117,29 @@ def test_current_store_allows_changing_a_queued_batch_pin(update, relax):
 @pytest.mark.parametrize("drift", [
     None, "instance", "unknown", "auth", "offline", "health_redirect", "nodes_redirect", "closed", "url",
 ])
-def test_plan_contacts_only_the_saved_loopback_instance(monkeypatch, drift):
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_contacts_only_the_saved_loopback_instance(monkeypatch, drift, synthetic, tmp_path):
     requests = []
+    ports = set()
+    bundle = b"mock package"
+    digest = lab.digest(bundle)
+    monkeypatch.setattr(lab, "checked_bundle", lambda: (bundle, digest))
+    pair = Mock(side_effect=[[{"runtime": {}}, {"runtime": {}}], []])
+    monkeypatch.setattr(lab, "run_pair", pair)
+    monkeypatch.setattr(lab, "validate_runtime", Mock())
+    monkeypatch.setattr(lab, "fingerprint", lambda: "sha")
+    monkeypatch.setattr(lab, "validate_pair", lambda _: 1)
+    report_path = tmp_path / "out.json"
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def do_POST(self):
+            assert self.rfile.read(int(self.headers["Content-Length"])) == bundle
+            self.do_GET()
+
         def do_GET(self):
+            ports.add(self.client_address[1])
             requests.append((self.path, self.headers.get("Authorization")))
             status = 200
             if self.path == "/healthz":
@@ -132,10 +148,15 @@ def test_plan_contacts_only_the_saved_loopback_instance(monkeypatch, drift):
                     data["instance_id"] = "other" if drift == "instance" else "owner"
                 if drift == "health_redirect":
                     status = 302
+            elif self.path == "/v1/health":
+                data = dict(authenticated=True, instance_id="owner")
+            elif self.path == "/v1/bundles":
+                data = dict(bundle_id=digest)
             elif self.path == "/v1/nodes":
                 node = dict(node_id="private-node", caps=dict(chip_family="local", code_fingerprint="v"),
                             status="offline" if drift == "offline" else "online")
-                data = {"nodes": [node]}
+                other = dict(node_id="other-node", caps=dict(chip_family="remote"), status="online")
+                data = {"nodes": [node, other]}
                 if drift == "nodes_redirect":
                     status = 307
                 if drift == "auth":
@@ -167,7 +188,16 @@ def test_plan_contacts_only_the_saved_loopback_instance(monkeypatch, drift):
         thread = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
         thread.start()
         try:
-            if drift in (None, "unknown"):
+            if synthetic:
+                if drift:
+                    with pytest.raises(RuntimeError):
+                        lab.qualify(report_path, ["local", "remote"])
+                    pair.assert_not_called()
+                else:
+                    lab.qualify(report_path, ["local", "remote"])
+                    assert pair.call_count == 2
+                    assert json.loads(report_path.read_text())["status"] == "synthetic_pair_passed"
+            elif drift in (None, "unknown"):
                 report = lab.plan()
                 assert report["status"] == "protected_placement_refused"
                 assert not report["durable_portable_qualified"]
@@ -185,10 +215,15 @@ def test_plan_contacts_only_the_saved_loopback_instance(monkeypatch, drift):
             thread.join(timeout=1)
         expected = [] if drift == "url" else [("/healthz", None)]
         if drift in (None, "nodes_redirect", "auth", "offline"):
+            if synthetic:
+                expected.append(("/v1/health", "Bearer private-value"))
             expected.append(("/v1/nodes", "Bearer private-value"))
+            if synthetic and not drift:
+                expected.append(("/v1/bundles", "Bearer private-value"))
         else:
             load.assert_not_called()
         assert requests == expected
+        assert len(ports) <= 1
 
 
 @pytest.mark.parametrize("change", ["node", "job_id", "runtime", "placement", "lease", "bool", "missing"])
@@ -300,8 +335,7 @@ def test_bundle_must_match_committed_sources_before_upload(monkeypatch, tmp_path
     client.health.return_value = {"authenticated": True}
     client.list_nodes.return_value = [SimpleNamespace(node_id=chip, status="online",
                                                      caps=SimpleNamespace(chip_family=chip)) for chip in ("A", "B")]
-    monkeypatch.setattr("fast_worker.client.connect_or_autostart", lambda **kwargs: client)
     with pytest.raises(RuntimeError, match="bundle"):
-        lab.qualify(tmp_path / "report.json", ["A", "B"])
+        lab._qualify(client, tmp_path / "report.json", ["A", "B"])
     client.upload_bundle.assert_not_called()
     client.submit_job.assert_not_called()
