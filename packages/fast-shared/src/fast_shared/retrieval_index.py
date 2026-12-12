@@ -4019,7 +4019,7 @@ def build_compressed_index(
     use_metal: bool | Literal["auto"] | None = None,
     vector_space: str | None = None,
 ) -> Any:
-    """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, or `l5_r4`)."""
+    """Build a `.vpack v3` `CompressedVPackIndex` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`, or dense-only `e8q_c4`)."""
     from .vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
 
     return CompressedVPackIndex.build(

@@ -447,7 +447,7 @@ def add_index_arguments(
         "--codec",
         choices=("l5_r4", "e8_2b", "pq4d_c16", "gw1b_fwht", "e8q_c4"),
         default="l5_r4",
-        help=".vpack v3 codec (default: l5_r4)",
+        help=".vpack v3 codec (default l5_r4). e8q_c4 supports dense indexes only.",
     )
     parser.add_argument(
         "--l5-compand-mode",
