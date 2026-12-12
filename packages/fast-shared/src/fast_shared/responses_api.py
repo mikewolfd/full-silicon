@@ -430,7 +430,8 @@ def translate_responses_request(
     if req.get("seed") is not None:
         oai_req["seed"] = int(req["seed"])
     for key in ("stop", "top_k", "repetition_penalty", "frequency_penalty", "presence_penalty", "min_p",
-                "reasoning_budget", "thinking_budget_tokens", "answer_max_tokens", "enable_thinking", "speculative"):
+                "reasoning_effort", "reasoning_budget", "thinking_budget_tokens", "answer_max_tokens",
+                "enable_thinking", "speculative"):
         if req.get(key) is not None:
             oai_req[key] = req[key]
     if req.get("prompt_cache_key") is not None:
@@ -462,9 +463,15 @@ def translate_responses_request(
         if not isinstance(raw_reas, Mapping):
             raise ResponsesAPIError(400, "`reasoning` must be an object", param="reasoning")
         reasoning_cfg = dict(raw_reas)
+        if raw_reas.get("budget_tokens") is not None:
+            if oai_req.get("reasoning_budget", raw_reas["budget_tokens"]) != raw_reas["budget_tokens"]:
+                raise ResponsesAPIError(400, "Conflicting reasoning budgets")
+            oai_req["reasoning_budget"] = raw_reas["budget_tokens"]
         eff = raw_reas.get("effort")
         if eff is not None:
             eff_s = str(eff).strip().lower()
+            if oai_req.get("reasoning_effort", eff_s) != eff_s:
+                raise ResponsesAPIError(400, "Conflicting reasoning efforts")
             if oai_req.get("enable_thinking") is not None and oai_req["enable_thinking"] != (eff_s != "none"):
                 raise ResponsesAPIError(400, "Conflicting reasoning and enable_thinking")
             if eff_s in ("low", "medium", "high"):

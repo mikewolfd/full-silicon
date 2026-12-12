@@ -1764,7 +1764,7 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
                 "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
             },
         )
-        assert st == 400 and "stop, top_k" in json.loads(raw)["error"]["message"]
+        assert st == 400 and "top_k" in json.loads(raw)["error"]["message"]
         st, _, raw = _http_call(
             gw.host, gw.port, "POST", "/v1/chat/completions",
             json_body={"model": "strict-model", "max_tokens": 24, "messages": [{"role": "user", "content": "hello"}],

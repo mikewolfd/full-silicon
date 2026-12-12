@@ -52,7 +52,7 @@ from fast_shared.grammar import (
 )
 from fast_shared.hw_check import host_phys_memory_gib
 from fast_shared.prefix_tree import ROOT_KEY, chain_key
-from fast_shared.serving_options import check_requirements, checked_kwargs, receive_chunk
+from fast_shared.serving_options import buffered_chunk, check_requirements, checked_kwargs, receive_chunk
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -2204,6 +2204,8 @@ class GptOssRollingSlotBackend:
         in_final_channel: bool = False
         prompt_ids_full: list[int] = field(default_factory=list)
         upfront_emitted: bool = False
+        analysis_end: int | None = None
+        answer_start: int | None = None
 
     def __init__(
         self,
@@ -2758,14 +2760,27 @@ class GptOssRollingSlotBackend:
                                 st.done = True
                                 st.finish_reason = "length"
 
+        # Harmony starts inside analysis. Hide the transition tokens and
+        # restart UTF-8 delta tracking when the final answer actually begins.
+        ids = st.gen_toks
+        reasoning = False
+        if self._has_harmony_channels and not st.req.extra.get("started_in_final"):
+            if st.in_final_channel:
+                if st.answer_start is None:
+                    st.answer_start = len(ids)
+                    st.emitted_chars = 0
+                ids = ids[st.answer_start:]
+            else:
+                reasoning = True
+                if st.analysis_end is None and orig_id in (self._end_token_id, self._final_channel_seq[0]):
+                    st.analysis_end = max(0, len(ids) - 1)
+                ids = ids[:st.analysis_end]
         delta_txt, st.emitted_chars = flush_utf8_delta(
-            self._decode_ids,
-            st.gen_toks,
-            st.emitted_chars,
-            final=st.done,
+            self._decode_ids, ids, st.emitted_chars, final=st.done or (reasoning and st.analysis_end is not None),
         )
         return SlotStepOutput(
-            delta_text=delta_txt,
+            delta_text="" if reasoning else delta_txt,
+            reasoning_text=delta_txt if reasoning else "",
             token_ids=tuple(emitted),
             done=st.done,
             finish_reason=st.finish_reason,
@@ -3638,6 +3653,23 @@ class ContinuousStreamingDispatcher:
         cancel = kwargs.pop("_cancel_event", None)
         check_requirements(kwargs)
         backend = self.backend
+        resolve = getattr(self.engine, "resolve_serving_reasoning", None)
+        if isinstance(backend, GptOssRollingSlotBackend) and callable(resolve):
+            opts = dict(kwargs, max_tokens=max_tokens, temperature=temperature, top_p=top_p, seed=seed)
+            effort, budget = resolve(opts)
+            if budget:
+                # In-process adapters need the same native two-pass policy as workers.
+                call_kw = checked_kwargs(self.engine.generate_batch, opts)
+                ticket = self.admission.try_admit(label="buffered_reasoning")
+                try:
+                    with self._engine_lock:
+                        result = self.engine.generate_batch([messages], **call_kw)
+                    return iter((buffered_chunk(result.items[0]),))
+                finally:
+                    ticket.release()
+            kwargs["reasoning_effort"] = effort
+            kwargs.pop("thinking_budget_tokens", None)
+            kwargs.pop("reasoning_budget", None)
         if not isinstance(backend, StreamingGeneratorSlotBackend):
             kwargs.pop("_requested_options", None)
         if isinstance(backend, (Gemma4RollingSlotBackend, GptOssRollingSlotBackend,

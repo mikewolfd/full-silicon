@@ -32,7 +32,7 @@ import numpy as np
 from .bench import clear_mlx_arena, wired_limit
 from .embeddings import accepts_kwarg, resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
 from .hw_check import host_phys_memory_bytes
-from .serving_options import check_requirements, checked_kwargs, client, settings
+from .serving_options import StopBuffer, apply_stop_sequences, check_requirements, checked_kwargs, client, settings
 from .runtime_lessons import recommended_safe_wired_limit_bytes, resolve_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -1092,6 +1092,34 @@ def build_text_completion(
     return payload
 
 
+def _take_stops(kw: dict[str, Any]) -> list[str]:
+    """Apply text stops at the HTTP boundary, independent of the chosen engine."""
+    stops = kw.pop("stop", [])
+    if stops and kw.get("json_schema") is not None:
+        raise ValueError("Text stop sequences could break the requested JSON schema")
+    return stops
+
+
+def _record_stops(serving: dict[str, Any], matched: bool) -> None:
+    for field in ("requested", "effective"):
+        serving[field] = {**serving.get(field, {}), "stop": True}
+    serving["stop_matched"] = matched
+
+
+def _stopped_item(item: Any, stops: Sequence[str], serving: dict[str, Any]) -> Any:
+    if not stops:
+        return item
+    text, found = apply_stop_sequences(item.text, stops)
+    _record_stops(serving, found is not None)
+    if not found:
+        return item
+    serving.update(finish_reason="stop", engine_finish_reason=item.finish_reason)
+    return SimpleNamespace(
+        text=text, finish_reason="stop", prompt_tokens=item.prompt_tokens, completion_tokens=item.completion_tokens,
+        reasoning=getattr(item, "reasoning", None), ttft_ms=getattr(item, "ttft_ms", None),
+    )
+
+
 def iter_chat_sse_events(
     req_model: str,
     item: Any,
@@ -1099,6 +1127,7 @@ def iter_chat_sse_events(
     include_usage: bool = False,
     request_start_perf: float | None = None,
     stats_out: dict[str, Any] | None = None,
+    stop_sequences: Sequence[str] = (),
 ) -> Iterator[dict[str, Any]]:
     """Yield incremental OpenAI `chat.completion.chunk` SSE events from a token stream or completed item."""
     t0 = request_start_perf if request_start_perf is not None else time.perf_counter()
@@ -1208,7 +1237,18 @@ def iter_chat_sse_events(
     explicit_comp_toks: int | None = None
     streamed_chunks = 0
     output_chunks = 0
+    source_chunks = 0
     finish_reason = "stop"
+    buffer = StopBuffer(stop_sequences)
+
+    def content_event(text: str) -> dict[str, Any]:
+        return {
+            "id": cmpl_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": req_model,
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+        }
 
     # Peek the first chunk BEFORE emitting the assistant role header so prefill /
     # first-token generation failures surface cleanly before HTTP 200 SSE commit.
@@ -1280,6 +1320,10 @@ def iter_chat_sse_events(
                     finish_reason = str(raw_chunk.finish_reason)
 
             if delta_text or reasoning_text or tool_calls_chunk:
+                source_chunks += 1
+            if delta_text and stop_sequences:
+                delta_text = buffer.feed(delta_text)
+            if delta_text or reasoning_text or tool_calls_chunk:
                 output_chunks += 1
                 if ttft_ms_opt is None:
                     ttft_ms_opt = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1294,13 +1338,10 @@ def iter_chat_sse_events(
                 }
             if delta_text:
                 streamed_chunks += 1
-                yield {
-                    "id": cmpl_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req_model,
-                    "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}],
-                }
+                yield content_event(delta_text)
+            if buffer.matched:
+                finish_reason = "stop"
+                break
             if tool_calls_chunk:
                 formatted_tcs = _format_sse_tool_calls(tool_calls_chunk, tool_call_index)
                 tool_call_index += len(formatted_tcs)
@@ -1318,6 +1359,10 @@ def iter_chat_sse_events(
                         }
                     ],
                 }
+        if tail := buffer.flush():
+            output_chunks += 1
+            streamed_chunks += 1
+            yield content_event(tail)
     except BaseException as exc:
         if stats_out is not None:
             reason = "cancelled" if isinstance(exc, (GeneratorExit, ConnectionError)) else (
@@ -1333,6 +1378,8 @@ def iter_chat_sse_events(
     eff_ttft_ms = ttft_ms_opt if ttft_ms_opt is not None else round((time.perf_counter() - t0) * 1000.0, 3)
     total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     eff_comp_toks = explicit_comp_toks if explicit_comp_toks is not None else streamed_chunks
+    # Flushing stop holdback can split one buffered response into two writes.
+    incremental = output_chunks > 1 and source_chunks > 1
     if stats_out is not None:
         stats_out.update(
             {
@@ -1341,12 +1388,14 @@ def iter_chat_sse_events(
                 "prompt_tokens": prompt_toks,
                 "completion_tokens": eff_comp_toks,
                 "finish_reason": finish_reason,
-                "streaming": output_chunks > 1,
+                "streaming": incremental,
             }
         )
         if "serving" in stats_out:
+            if stop_sequences:
+                _record_stops(stats_out["serving"], bool(buffer.matched))
             stats_out["serving"].update(
-                delivery="incremental" if output_chunks > 1 else "buffered",
+                delivery="incremental" if incremental else "buffered",
                 chunks=output_chunks, finish_reason=finish_reason,
             )
 
@@ -1406,9 +1455,12 @@ def iter_completion_sse_events(
 
 def _render_text_completion(
     model: str, req: dict[str, Any], kw: dict[str, Any], items: list[Any], stats: Mapping[str, Any], extra_key: str,
+    stops: Sequence[str],
 ) -> tuple[int, dict[str, Any] | list[dict[str, Any]], bool]:
     stream = bool(req.get("stream"))
     serving = dict(stats.get("serving") or _serving_stats(req, kw, "generate_batch"))
+    if stops:
+        items = [_stopped_item(it, stops, serving) for it in items]
     serving.update(delivery="buffered" if stream else "batch", finish_reason=[it.finish_reason for it in items])
     if stream:
         serving["fallback_reason"] = "text completions use batch generation"
@@ -1447,6 +1499,12 @@ def schema_cache_key(schema: Any) -> str | None:
 
 
 def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSET) -> dict[str, Any]:
+    extra = req.get("extra_body")
+    if isinstance(extra, Mapping):
+        for key in ("enable_thinking", "reasoning_effort", "reasoning_budget", "thinking_budget_tokens",
+                    "answer_max_tokens", "tool_choice", "stop", "temperature", "top_p", "top_k"):
+            if req.get(key) is not None and extra.get(key) is not None and req[key] != extra[key]:
+                raise ValueError(f"Conflicting {key} and extra_body.{key}")
     for key in ("presence_penalty", "frequency_penalty", "logit_bias", "min_p", "typical_p", "scenario"):
         if extract_request_param(req, key) is not None:
             raise ValueError(f"Unsupported generation option: {key}")
@@ -3316,6 +3374,7 @@ class OpenAIChatAdapter:
             stream_sig_fn = stream_fn
         try:
             kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
+            stops = _take_stops(kw)
             kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
             norm_msgs, images = parse_openai_multimodal_messages(
                 msgs,
@@ -3406,6 +3465,7 @@ class OpenAIChatAdapter:
                         include_usage=include_usage,
                         request_start_perf=t0,
                         stats_out=stats_box,
+                        stop_sequences=stops,
                     ),
                     True,
                 )
@@ -3414,6 +3474,7 @@ class OpenAIChatAdapter:
                 _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             stats_box = _batch_stats(stats, ctx, item, stream=True)
+            item = _stopped_item(item, stops, stats_box["serving"])
             self.last_stream_stats = stats_box
             raw_ttft = getattr(item, "ttft_ms", None)
             ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
@@ -3447,6 +3508,7 @@ class OpenAIChatAdapter:
         raw_ttft = getattr(item, "ttft_ms", None)
         ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
         eff_stats = _batch_stats(stats, ctx, item, stream=False)
+        item = _stopped_item(item, stops, eff_stats["serving"])
         hdrs, cached_toks = _build_openai_telemetry_headers(
             item,
             eff_stats,
@@ -3476,11 +3538,12 @@ class OpenAIChatAdapter:
 
         req_model = str(req.get("model") or model_name or self.model_name)
         kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
+        stops = _take_stops(kw)
         kw.pop("max_soft_tokens", None)
         kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
         kw = _preflight_generation(self.engine.generate_batch, req, kw)
         items, stats = self.batcher.submit_prompts(prompts, **kw)
-        return _render_text_completion(req_model, req, kw, items, stats, self.extra_key)
+        return _render_text_completion(req_model, req, kw, items, stats, self.extra_key, stops)
 
 
 def make_chat_handler(
@@ -3625,6 +3688,7 @@ def dispatch_chat_completion(
     stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None) if stream else None
     try:
         kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+        stops = _take_stops(kw)
         kw["use_chat_template"] = extract_request_param(req, "use_chat_template", True)
         norm_msgs, images = parse_openai_multimodal_messages(
             msgs,
@@ -3690,7 +3754,8 @@ def dispatch_chat_completion(
                         clear_mlx_arena(256)
 
             return 200, iter_chat_sse_events(eff_model, _locked_gen(), include_usage=include_usage,
-                                             request_start_perf=t0, stats_out={"serving": ctx["serving"]}), True
+                                             request_start_perf=t0, stats_out={"serving": ctx["serving"]},
+                                             stop_sequences=stops), True
 
     t0_batch = time.perf_counter()
     with eng_lock:
@@ -3704,6 +3769,7 @@ def dispatch_chat_completion(
     elapsed_ms = (time.perf_counter() - t0_batch) * 1000.0
     item = res.items[0]
     eff_stats = _batch_stats(getattr(res, "stats", {}) or {}, ctx, item, stream=stream)
+    item = _stopped_item(item, stops, eff_stats["serving"])
     if has_images:
         eff_stats["multimodal_batch"] = True
     raw_ttft = getattr(item, "ttft_ms", None)
@@ -3758,6 +3824,7 @@ def dispatch_completion(
     eff_model = str(req.get("model") or model_name or getattr(engine_or_adapter, "model_name", "fast-chat"))
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", _UNSET)
     kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+    stops = _take_stops(kw)
     kw.pop("max_soft_tokens", None)
     kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
@@ -3766,7 +3833,7 @@ def dispatch_completion(
     with eng_lock:
         res = fn(prompts, **_filter_supported_kwargs(fn, kw))
         clear_mlx_arena(256)
-    return _render_text_completion(eff_model, req, kw, res.items, res.stats, extra_key)
+    return _render_text_completion(eff_model, req, kw, res.items, res.stats, extra_key, stops)
 
 
 def _resolve_route_target(

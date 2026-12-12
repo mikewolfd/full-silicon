@@ -165,7 +165,8 @@ class OwnerEngine(TinySubprocMockEngine):
         items = [SimpleNamespace(text=text[:max_tokens], prompt_tokens=1, completion_tokens=min(max_tokens, len(text)),
                                  finish_reason="length" if max_tokens < len(text) else "stop",
                                  reasoning="yes" if enable_thinking else None) for _ in prompts]
-        return SimpleNamespace(items=items, stats={"grammar_attached": code is not None, "thinking": enable_thinking})
+        return SimpleNamespace(items=items, stats={"grammar_attached": code is not None, "thinking": enable_thinking,
+                                                "sampling": [temperature, top_p, seed]})
 
 
 class HelperEngine(OwnerEngine):
@@ -191,6 +192,10 @@ class NativeOwnerEngine(OwnerEngine):
         result = self.generate_batch([messages], json_schema=json_schema, enable_thinking=enable_thinking,
                                      speculative=speculative, max_tokens=max_tokens)
         item = result.items[0]
+        if tools and messages[-1]["role"] == "tool":
+            assert messages[-1]["tool_call_id"] == "call-1"
+            yield {"content": "RESULT", "finish_reason": "stop"}
+            return
         if tools:
             yield {"tool_calls":[{"type":"function","id":"call-1","function":{"name":"lookup","arguments":"{}"}}],
                    "finish_reason":"tool_calls"}
@@ -1170,6 +1175,21 @@ def test_worker_cold_options_eviction_and_recovery(mock_factory_env, engine):
                 _, result, _ = adapter.handle_chat_completion(req)
                 assert result["fast_chat"]["thinking"] is thinking
                 assert result["fast_chat"]["serving"]["finish_reason"] == "length"
+            _, result, _ = adapter.handle_chat_completion({
+                "messages": messages, "temperature": 0.45, "top_p": 0.85, "seed": 13
+            })
+            assert result["fast_chat"]["sampling"] == [0.45, 0.85, 13]
+            for key in ("requested", "effective"):
+                controls = result["fast_chat"]["serving"][key]
+                assert [controls[k] for k in ("temperature", "top_p", "seed")] == [0.45, 0.85, 13]
+            _, result, _ = adapter.handle_chat_completion({
+                "messages": messages, "max_tokens": 2, "stream": True, "stop": "NANA"
+            })
+            events = list(result)
+            assert events[-1]["choices"][0]["finish_reason"] == "length"
+            assert events[-1]["serving"]["delivery"] == "buffered"
+            assert events[-1]["serving"]["stop_matched"] is False
+            assert "".join(ev["choices"][0]["delta"].get("content", "") for ev in events) == "BA"
             worker_pid = mgr.worker_pid
             with pytest.raises(ValueError):
                 mgr.generate_batch(["unavailable"])
@@ -1231,18 +1251,32 @@ def test_gateway_preflight_refuses_before_headers_and_preserves_native_tools(moc
                     return _http_post_json(server.host, server.port, path, {"model": "q", **req})
 
                 for stream in (False, True):
-                    for key, value in (("top_k", 3), ("repetition_penalty", 1.2), ("stop", ["NANA"]),
+                    for key, value in (("top_k", 3), ("repetition_penalty", 1.2),
                                        ("tool_choice", "required"), ("reasoning_effort", "high")):
                         status, headers, body = post("/v1/chat/completions", messages=messages, stream=stream,
                                                      tools=tools, **{key: value})
                         assert status == 400 and "application/json" in headers["content-type"], body
                         assert key in body and "BANANA" not in body
                     for path, opts in (
+                        ("/v1/chat/completions", {"messages": messages, "stop": ["NANA"]}),
                         ("/v1/completions", {"prompt": "Return BANANA", "stop": "NANA"}),
                         ("/v1/responses", {"input": "Return BANANA", "stop": "NANA"}),
                         ("/api/chat", {"messages": messages, "options": {"stop": ["NANA"]}}),
                         ("/api/generate", {"prompt": "Return BANANA", "options": {"stop": ["NANA"]}}),
+                    ):
+                        status, headers, body = post(path, **opts, stream=stream)
+                        assert status == 200 and '"BA"' in body and '"BAN"' not in body and '"ANA"' not in body, (path, body)
+                        assert '"BANANA"' not in body and "NANA" not in body
+                    for path, opts in (
+                        ("/v1/chat/completions", {"messages": messages, "stop": "NA", "json_schema": {"type": "object"}}),
                         ("/v1/messages", {"messages": messages, "max_tokens": 32, "top_k": 5}),
+                        ("/v1/messages", {"messages": messages, "max_tokens": 32,
+                                          "thinking": {"type": "disabled", "budget_tokens": 8}}),
+                        ("/v1/messages", {"messages": messages, "max_tokens": 32,
+                                          "thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}),
+                        ("/v1/responses", {"input": "question", "reasoning": {"effort": "none", "budget_tokens": 8}}),
+                        ("/v1/chat/completions", {"messages": messages, "enable_thinking": True,
+                                                  "extra_body": {"enable_thinking": False}}),
                         ("/v1/messages", {"messages": messages, "max_tokens": 32, "tool_choice": {"type": "any"}}),
                         ("/v1/chat/completions", {"messages": messages, "enable_thinking": False,
                                                   "extra_body": {"thinking_budget_tokens": 8}}),
@@ -1254,7 +1288,15 @@ def test_gateway_preflight_refuses_before_headers_and_preserves_native_tools(moc
                                            stop_sequences=["NANA"])
                     assert status == 200 and "BANANA" not in body and '"BA"' in body
                 status, _, body = post("/v1/chat/completions", messages=messages, tools=tools, stream=True)
-                assert status == 200 and '"lookup"' in body and '"tool_calls"' in body
+                assert status == 200 and '"lookup"' in body and '"tool_calls"' in body and '"call-1"' in body
+                result = [
+                    *messages,
+                    {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "id": "call-1",
+                     "function": {"name": "lookup", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call-1", "content": "42"},
+                ]
+                status, _, body = post("/v1/chat/completions", messages=result, tools=tools, stream=True)
+                assert status == 200 and '"RESULT"' in body and '"tool_calls"' not in body
                 status, _, body = post("/v1/chat/completions", messages=messages, tools=tools, tool_choice="none",
                                        stream=True)
                 assert status == 200 and "lookup" not in body and '"BAN"' in body and '"ANA"' in body

@@ -6,7 +6,7 @@ engine and which stream or batch implementation will handle the request.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import inspect
 import queue
 import select
@@ -14,6 +14,44 @@ import socket
 import threading
 import time
 from typing import Any
+
+
+def apply_stop_sequences(text: str, stop_sequences: Sequence[str]) -> tuple[str, str | None]:
+    """Truncate `text` at the earliest matched stop sequence, returning `(trimmed, matched)`."""
+    if not text or not stop_sequences:
+        return text, None
+    best_pos: int | None = None
+    best_seq: str | None = None
+    for seq in stop_sequences:
+        if not seq:
+            continue
+        pos = text.find(seq)
+        if pos != -1 and (best_pos is None or pos < best_pos or (pos == best_pos and len(seq) > len(best_seq or ""))):
+            best_pos = pos
+            best_seq = seq
+    if best_pos is None:
+        return text, None
+    return text[:best_pos], best_seq
+
+
+class StopBuffer:
+    """Withhold the suffix that could still complete a stop across text chunks."""
+
+    def __init__(self, sequences: Sequence[str]):
+        self.sequences = sequences
+        self.keep = max((len(s) - 1 for s in sequences), default=0)
+        self.pending = ""
+        self.matched: str | None = None
+
+    def feed(self, text: str) -> str:
+        prefix, self.matched = apply_stop_sequences(self.pending + text, self.sequences)
+        end = len(prefix) if self.matched else max(0, len(prefix) - self.keep)
+        self.pending = prefix[end:]
+        return prefix[:end]
+
+    def flush(self) -> str:
+        tail, self.pending = self.pending, ""
+        return tail
 
 
 # Only these fields may appear in serving diagnostics. Never record prompts,
@@ -25,7 +63,7 @@ _SCALARS = {
     "preserve_thinking", "batch_size",
 }
 _ENUMS = {
-    "mode": {"gpu", "ane", "auto", "hetero", "cpu"},
+    "mode": {"gpu", "ane", "auto", "hetero", "cpu", "b1", "batched"},
     "reasoning_effort": {"none", "off", "skip", "low", "medium", "high", "minimal", "xhigh"},
 }
 _CONTROLS = _SCALARS | _ENUMS.keys() | {"stop", "json_schema", "tools", "system_prompt"}
@@ -58,8 +96,8 @@ def check_requirements(kw: Mapping[str, Any]) -> None:
         raise ValueError("Conflicting reasoning_budget and thinking_budget_tokens")
     if budget is None:
         budget = alternate
-    if budget is not None and budget < 0:
-        raise ValueError("Thinking budget must be nonnegative")
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0):
+        raise ValueError("Thinking budget must be a nonnegative integer")
     off = effort is not None and str(effort).lower() in {"off", "skip", "none"}
     if (enabled is False or off or budget == 0) and (
         enabled is True or (effort is not None and not off) or (budget or 0) > 0
@@ -85,12 +123,6 @@ def checked_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
         return kw
 
     family = type(obj).__module__.split(".")[0]
-    if family == "fast_gpt_oss" and kw.get("reasoning_effort") not in (None, "low", "medium", "high", "none", "skip", "off"):
-        raise ValueError("Unsupported GPT-OSS reasoning_effort")
-    if family == "fast_gpt_oss" and (kw.get("enable_thinking") is False or kw.get("reasoning_effort") == "off"):
-        # Harmony defaults to low reasoning for plain requests, even with
-        # enable_thinking=False. Its explicit off switch is effort="skip".
-        kw["reasoning_effort"] = "skip"
     if family == "fast_gemma4":
         # The text two-pass path alone enforces separate token budgets.
         effort = kw.get("reasoning_effort")
@@ -108,6 +140,9 @@ def checked_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
             kw.get("enable_thinking") and kw.get("max_tokens", 512) >= 512
         ):
             raise ValueError("Gemma answer_max_tokens requires bounded thinking")
+    if family == "fast_qwen3" and kw.get("enable_thinking") is False:
+        # A positive engine default would otherwise re-enable two-phase thinking.
+        kw["thinking_budget_tokens"] = 0
     if family == "fast_qwen3" and kw.get("use_chat_template") is True:
         # This engine always formats chat messages.
         required.discard("use_chat_template")
@@ -131,6 +166,20 @@ def checked_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
     if not accepts_extra or "_ignored_kwargs" in params:
         kw = {k: v for k, v in kw.items() if k in supported}
     return kw
+
+
+def buffered_chunk(item: Any) -> dict[str, Any]:
+    """Represent a completed answer as one buffered event, including truncation."""
+    out = {
+        "content": str(getattr(item, "text", "") or ""),
+        "prompt_tokens": int(getattr(item, "prompt_tokens", 0) or 0),
+        "completion_tokens": int(getattr(item, "completion_tokens", 0) or 0),
+        "finish_reason": str(getattr(item, "finish_reason", "stop") or "stop"),
+    }
+    for key in ("reasoning", "tool_calls"):
+        if getattr(item, key, None):
+            out[key] = getattr(item, key)
+    return out
 
 
 # The HTTP connection stays local to the request thread. A blocked SSE

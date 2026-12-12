@@ -881,6 +881,59 @@ class _MockGptOssEngine:
         self.tokenizer = _MockSimpleTokenizer()
 
 
+def test_harmony_stream_keeps_analysis_separate_and_uses_native_reserve():
+    from fast_gpt_oss.engine import FastGptOssEngine
+    from types import SimpleNamespace
+
+    class Engine(_MockGptOssEngine):
+        default_reasoning_effort = "low"
+        resolve_serving_reasoning = FastGptOssEngine.resolve_serving_reasoning
+
+        def generate_batch(
+            self, prompts, *, max_tokens, temperature, top_p, seed, reasoning_budget=None, enable_thinking=None, **kwargs
+        ):
+            assert (temperature, top_p, seed) == (0.0, 1.0, 42)
+            effort, budget = self.resolve_serving_reasoning(
+                dict(kwargs, max_tokens=max_tokens, reasoning_budget=reasoning_budget, enable_thinking=enable_thinking)
+            )
+            return SimpleNamespace(items=[SimpleNamespace(text=f"answer {budget}", reasoning=effort, finish_reason="stop")])
+
+    engine = Engine()
+    engine.tokenizer.end_token_id = 3
+    engine.tokenizer.final_channel_seq = (4, 5)
+    engine.tokenizer.analysis_stop_token_ids = {2}
+    engine.tokenizer.final_stop_token_ids = {2, 3}
+    emitted = [10, 3, 4, 5, 11, 12, 3]
+
+    def forward(toks, cache, **kwargs):
+        logits = np.zeros((1, 64), dtype=np.float32)
+        logits[0, emitted[cache["acc"]]] = 8
+        cache["acc"] += 1
+        return logits
+
+    engine.model.forward_b1 = forward
+    dispatcher = ContinuousStreamingDispatcher(engine, host_ram_gib=48, min_free_mem_gib=0)
+    try:
+        for limit in (32, 511):
+            chunks = list(dispatcher.stream_chat("question", max_tokens=limit))
+            assert "".join(c.get("reasoning", "") for c in chunks) == "[10]"
+            assert "".join(c.get("content", "") for c in chunks) == "[11][12]"
+            assert chunks[-1]["finish_reason"] == "stop"
+        chunks = list(dispatcher.stream_chat("question", max_tokens=1))
+        assert chunks[-1]["finish_reason"] == "length" and not any(c.get("content") for c in chunks)
+        chunks = list(dispatcher.stream_chat("question", max_tokens=512))
+        assert len(chunks) == 1 and chunks[0]["content"] == "answer 384"
+        chunks = list(dispatcher.stream_chat("question", max_tokens=32, enable_thinking=False))
+        assert chunks[0]["content"] == "[10]" and not any(c.get("reasoning") for c in chunks)
+        chunks = list(dispatcher.stream_chat("question", max_tokens=32, enable_thinking=True, reasoning_budget=8))
+        assert chunks[0]["reasoning"] == "low" and chunks[0]["content"] == "answer 8"
+        with pytest.raises(ValueError, match="Conflicting"):
+            dispatcher.stream_chat("question", enable_thinking=False, reasoning_budget=8)
+        assert dispatcher.admission.in_flight == 0
+    finally:
+        dispatcher.close()
+
+
 class _MockFallbackStreamEngine:
     def generate_chat_stream(self, messages: Any, **kwargs: Any) -> Iterator[dict[str, Any]]:
         max_t = int(kwargs.get("max_tokens", 4))

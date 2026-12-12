@@ -1668,7 +1668,10 @@ class SubprocessIdleEngineManager:
                     ) from exc
 
                 ev_type = ev.get("event")
-                if ev_type == "chunk":
+                if ev_type == "route":
+                    if stats is not None:
+                        stats.update(ev["serving"])
+                elif ev_type == "chunk":
                     chunk = ev.get("chunk")
                     if isinstance(chunk, dict):
                         yield chunk
@@ -1692,7 +1695,7 @@ class SubprocessIdleEngineManager:
                     # before advertising this worker as idle and evictable.
                     deadline = time.monotonic() + self._shutdown_timeout_sec
                     try:
-                        while q.get(timeout=max(0.0, deadline - time.monotonic())).get("event") == "chunk":
+                        while q.get(timeout=max(0.0, deadline - time.monotonic())).get("event") in ("route", "chunk"):
                             pass
                     except queue.Empty:
                         handle.unavailable = True
@@ -2099,12 +2102,26 @@ def _run_worker_main(
         with cancel_lock:
             cancel_events.pop(req_id, None)
 
-    def _run_inference(req: dict[str, Any], cancel: threading.Event, queued: float) -> None:
+    resolve_reasoning = getattr(engine, "resolve_serving_reasoning", None)
+
+    def _can_use_slots(req: dict[str, Any]) -> bool:
+        if req["cmd"] != "stream" or rolling_dispatcher is None:
+            return False
+        if not callable(resolve_reasoning):
+            return True
+        try:
+            # A two-pass budget or automatic answer reserve needs the native
+            # generator on the loading thread, even when the client wants SSE.
+            return resolve_reasoning(req["kwargs"])[1] == 0
+        except (TypeError, ValueError):
+            return False  # Surface validation through the normal error frame.
+
+    def _run_inference(req: dict[str, Any], cancel: threading.Event, queued: float, use_slots: bool = False) -> None:
         from fast_shared.server import (
             _dispatch_multimodal_engine_batch, _inject_openai_tools_into_messages, _multimodal_target,
             _prepare_generation_batch,
         )
-        from fast_shared.serving_options import check_requirements, settings
+        from fast_shared.serving_options import buffered_chunk, check_requirements, settings
 
         req_id = req["id"]
         stream = req["cmd"] == "stream"
@@ -2119,7 +2136,7 @@ def _run_worker_main(
             requested = raw_kw.pop("_requested_options", list(raw_kw))
             check_requirements({k: raw_kw.get(k) for k in requested})
             mm = req["cmd"] == "multimodal_batch"
-            use_slots = stream and rolling_dispatcher is not None
+            policy = resolve_reasoning(raw_kw) if callable(resolve_reasoning) else None
             native_stream = stream and callable(getattr(engine, "generate_chat_stream", None))
             prompts = [req.get("messages")] if stream else list(req.get("prompts") or [])
             if use_slots:
@@ -2143,6 +2160,13 @@ def _run_worker_main(
                 "effective": settings(call_kw),
                 "fallback_reason": None,
             }
+            if policy is not None:
+                effort, budget = policy
+                receipt["effective"].update(enable_thinking=effort not in ("skip", "none"),
+                                            reasoning_effort=effort, reasoning_budget=budget)
+                if stream and budget:
+                    receipt["fallback_reason"] = "native reasoning budget or answer reserve"
+
             def record_rate(tokens: int) -> None:
                 # Worker service time includes prefill, decode and stream relay.
                 elapsed = time.perf_counter() - started
@@ -2152,6 +2176,8 @@ def _run_worker_main(
 
             if raw_kw.get("tools") and not call_kw.get("tools"):
                 receipt["fallback_reason"] = "tools supplied as prompt text"
+            if stream:
+                _emit({"event": "route", "id": req_id, "serving": receipt})
             if use_slots:
                 gen = rolling_dispatcher.stream_chat(prompts[0], _cancel_event=cancel, **call_kw)
                 record_rate(_relay_stream(req_id, gen, cancel))
@@ -2193,16 +2219,7 @@ def _run_worker_main(
                     return
                 item = res.items[0]
                 receipt["fallback_reason"] = receipt["fallback_reason"] or "no compatible incremental stream"
-                chunk = {
-                    "content": str(getattr(item, "text", "") or ""),
-                    "prompt_tokens": int(getattr(item, "prompt_tokens", 0) or 0),
-                    "completion_tokens": int(getattr(item, "completion_tokens", 0) or 0),
-                    "finish_reason": str(getattr(item, "finish_reason", "stop") or "stop"),
-                }
-                for key in ("reasoning", "tool_calls"):
-                    if getattr(item, key, None):
-                        chunk[key] = _json_safe(getattr(item, key))
-                _emit({"event": "chunk", "id": req_id, "chunk": chunk})
+                _emit({"event": "chunk", "id": req_id, "chunk": _json_safe(buffered_chunk(item))})
             if not cancel.is_set():
                 _emit({"event": "stream_end", "id": req_id, "mem": _snapshot_mem_mb(), "serving": receipt})
         except BaseException as exc:
@@ -2525,8 +2542,8 @@ def _run_worker_main(
             req, cancel, queued = entry
             if cancel is None:
                 _handle_rpc(int(req["id"]), str(req["cmd"]), req)
-            elif req["cmd"] == "stream" and rolling_dispatcher is not None:
-                threading.Thread(target=_run_inference, args=entry, daemon=True).start()
+            elif _can_use_slots(req):
+                threading.Thread(target=_run_inference, args=(*entry, True), daemon=True).start()
             else:
                 _run_inference(*entry)
         if rolling_dispatcher is not None:

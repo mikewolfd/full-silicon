@@ -3677,6 +3677,34 @@ class FastGptOssEngine:
             "telemetry_steps": slot_telemetry,
         }
 
+    def resolve_serving_reasoning(self, options: dict[str, Any]) -> tuple[str, int]:
+        """Resolve an explicit off switch separately from the default Harmony policy."""
+        from fast_shared.serving_options import check_requirements
+
+        check_requirements(options)
+        enabled = options.get("enable_thinking")
+        effort = options.get("reasoning_effort")
+        if effort is not None:
+            effort = effort.strip().lower()
+            if effort == "off":
+                effort = "skip"
+            if effort not in _EFFORT_DEFAULT_BUDGET:
+                raise ValueError(f"Unsupported reasoning_effort={effort!r}")
+        budget = options.get("reasoning_budget")
+        if budget is None:
+            budget = options.get("thinking_budget_tokens")
+        if enabled is False or budget == 0:
+            return "skip", 0
+        return resolve_reasoning_params(
+            has_schema=options.get("json_schema") is not None,
+            reasoning_effort=effort,
+            reasoning_budget=budget,
+            enable_thinking=bool(enabled),
+            default_effort=self.default_reasoning_effort,
+            max_tokens=options.get("max_tokens", 512),
+            auto_answer_reserve=bool(options.get("auto_answer_reserve", True) and options.get("use_chat_template", True)),
+        )
+
     def generate(
         self,
         prompt: PromptInput,
@@ -3691,7 +3719,7 @@ class FastGptOssEngine:
         speculative: bool | None = None,
         use_chat_template: bool = True,
         whitespace_flexible: bool | None = None,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
         auto_answer_reserve: bool = True,
@@ -3739,7 +3767,7 @@ class FastGptOssEngine:
         speculative: bool | None = None,
         use_chat_template: bool = True,
         whitespace_flexible: bool | None = None,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
         auto_answer_reserve: bool = True,
@@ -3772,15 +3800,14 @@ class FastGptOssEngine:
             per_doc_grammars is not None and any(g is not None for g in per_doc_grammars)
         )
         eff_auto_reserve = bool(auto_answer_reserve and use_chat_template and not (ignore_eos and not has_any_schema))
-        eff_effort, ana_budget = resolve_reasoning_params(
-            has_schema=has_any_schema,
-            reasoning_effort=reasoning_effort,
-            reasoning_budget=reasoning_budget,
-            enable_thinking=bool(enable_thinking),
-            default_effort=self.default_reasoning_effort,
-            max_tokens=max_tokens,
-            auto_answer_reserve=eff_auto_reserve,
-        )
+        eff_effort, ana_budget = self.resolve_serving_reasoning({
+            "json_schema": True if has_any_schema else None,
+            "reasoning_effort": reasoning_effort,
+            "reasoning_budget": reasoning_budget,
+            "enable_thinking": enable_thinking,
+            "max_tokens": max_tokens,
+            "auto_answer_reserve": eff_auto_reserve,
+        })
         auto_reserve_info = _resolve_auto_answer_reserve(
             has_schema=has_any_schema,
             eff_effort=eff_effort,

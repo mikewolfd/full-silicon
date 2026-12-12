@@ -403,6 +403,14 @@ def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
 
     # CLI parser smoke check
     parser = build_parser()
+    assert parser.parse_args(["generate"]).enable_thinking is None
+    assert parser.parse_args(["generate", "--enable-thinking"]).enable_thinking is True
+    assert parser.parse_args(["generate", "--disable-thinking"]).enable_thinking is False
+    from fast_gpt_oss.cli import main
+
+    with pytest.raises(SystemExit) as conflict:
+        main(["generate", "--disable-thinking", "--reasoning-budget", "8"])
+    assert conflict.value.code == 2
     ns = parser.parse_args(["serve", "--port", "9091", "--coalesce-ms", "5", "--reasoning-effort", "skip"])
     assert ns.cmd == "serve" and ns.port == 9091 and ns.reasoning_effort == "skip"
 
@@ -411,6 +419,7 @@ def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
     batch_sizes: list[int] = []
 
     class _MockGptOssEngine:
+        supported_generation_options = {"reasoning_effort"}
         model_name = "openai/gpt-oss-20b"
         default_mode = "auto"
         default_reasoning_effort = "low"
@@ -770,6 +779,8 @@ def test_http_adapter_whitespace_flexible_and_compact_contract_cpu(tmp_path: Pat
     spaced_ids = tok.encode('{"ok": true}')
     compact_ids = tok.encode('{"ok":true}')
 
+    from functools import wraps
+
     class _SpyGptOssEngine(FastGptOssEngine):
         model_name = "openai/gpt-oss-20b"
 
@@ -788,6 +799,7 @@ def test_http_adapter_whitespace_flexible_and_compact_contract_cpu(tmp_path: Pat
             self.received_kwargs: list[dict[str, object]] = []
             self.observed_eff_ws: list[tuple[bool, bool | None]] = []
 
+        @wraps(FastGptOssEngine.generate_batch)
         def generate_batch(self, prompts, **kwargs):
             self.received_kwargs.append(dict(kwargs))
             return super().generate_batch(prompts, **kwargs)

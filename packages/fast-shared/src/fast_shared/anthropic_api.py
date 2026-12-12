@@ -27,6 +27,7 @@ from typing import Any, Callable, Literal
 import uuid
 
 from fast_shared.embeddings import accepts_kwarg
+from fast_shared.serving_options import StopBuffer, apply_stop_sequences as _apply_stop_sequences
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -492,6 +493,7 @@ class TranslatedAnthropicRequest:
     metadata: dict[str, Any] | None = None
     message_end_offsets: tuple[int, ...] = ()
     explicit_controls: frozenset[str] = frozenset()
+    reasoning_effort: str | None = None
 
     def to_openai_request(self) -> dict[str, Any]:
         """Build an OpenAI-compatible chat request dict suitable for `OpenAIChatAdapter`."""
@@ -507,6 +509,8 @@ class TranslatedAnthropicRequest:
             req["top_p"] = self.top_p
         if self.top_k is not None:
             req["top_k"] = self.top_k
+        if self.reasoning_effort is not None:
+            req["reasoning_effort"] = self.reasoning_effort
         if "thinking" in self.explicit_controls:
             req["enable_thinking"] = self.enable_thinking
         if self.tool_choice is not None:
@@ -724,6 +728,8 @@ def translate_anthropic_request(
             raise AnthropicAPIError(400, "`thinking` must be an object")
         ttype = raw_thinking.get("type")
         if ttype == "disabled":
+            if raw_thinking.get("budget_tokens") is not None:
+                raise AnthropicAPIError(400, "Disabled thinking cannot have a token budget")
             enable_thinking = False
             thinking_budget_tokens = None
         elif ttype == "enabled":
@@ -802,6 +808,9 @@ def translate_anthropic_request(
 
     # json_schema / response_format / output_config
     json_schema, response_format = _extract_anthropic_json_schema(req)
+    effort = (req.get("output_config") or {}).get("effort")
+    if stop_sequences and json_schema is not None:
+        raise AnthropicAPIError(400, "Text stop sequences could break the requested JSON schema")
     if canon_tools and json_schema is not None:
         raise AnthropicAPIError(400, "Cannot combine `tools` with `output_config`/`response_format`/`json_schema`")
 
@@ -1060,6 +1069,7 @@ def translate_anthropic_request(
         metadata=metadata,
         message_end_offsets=tuple(message_end_offsets),
         explicit_controls=frozenset(k for k in ("temperature", "top_p", "thinking") if req.get(k) is not None),
+        reasoning_effort=effort,
     )
 
 
@@ -1123,24 +1133,6 @@ def map_stop_reason(
     if norm in ("content_filter", "refusal"):
         return "refusal", None
     return "end_turn", None
-
-
-def _apply_stop_sequences(text: str, stop_sequences: Sequence[str]) -> tuple[str, str | None]:
-    """Truncate `text` at the earliest matched stop sequence, returning `(trimmed, matched)`."""
-    if not text or not stop_sequences:
-        return text, None
-    best_pos: int | None = None
-    best_seq: str | None = None
-    for seq in stop_sequences:
-        if not seq:
-            continue
-        pos = text.find(seq)
-        if pos != -1 and (best_pos is None or pos < best_pos or (pos == best_pos and len(seq) > len(best_seq or ""))):
-            best_pos = pos
-            best_seq = seq
-    if best_pos is None:
-        return text, None
-    return text[:best_pos], best_seq
 
 
 def _extract_cache_and_perf_metrics(item: Any, stats: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1657,19 +1649,13 @@ def iter_anthropic_sse_events(
         next_block_index: int = 0
         active_tool_stream_idx: int | None = None
         emitted_tool_use = False
-        matched_stop_seq: str | None = None
-
-        # Holdback buffer for incremental stop_sequences detection on text blocks
-        max_stop_len = max((len(s) for s in stop_sequences), default=0)
-        text_pending_buf = ""
+        stop_buffer = StopBuffer(stop_sequences)
 
         def _close_active_block() -> Iterator[tuple[str, dict[str, Any]]]:
-            nonlocal active_kind, active_tool_stream_idx, text_pending_buf
+            nonlocal active_kind, active_tool_stream_idx
             if active_kind is None:
                 return
-            if active_kind == "text" and text_pending_buf:
-                rem = text_pending_buf
-                text_pending_buf = ""
+            if active_kind == "text" and (rem := stop_buffer.flush()):
                 yield (
                     "content_block_delta",
                     {
@@ -1749,44 +1735,18 @@ def iter_anthropic_sse_events(
                             "content_block": {"type": "text", "text": ""},
                         },
                     )
-                if max_stop_len > 0:
-                    text_pending_buf += txt
-                    trimmed, found = _apply_stop_sequences(text_pending_buf, stop_sequences)
-                    if found is not None:
-                        matched_stop_seq = found
-                        text_pending_buf = ""
-                        if trimmed:
-                            yield (
-                                "content_block_delta",
-                                {
-                                    "type": "content_block_delta",
-                                    "index": active_block_index,
-                                    "delta": {"type": "text_delta", "text": trimmed},
-                                },
-                            )
-                        break
-                    # Emit prefix guaranteed not to overlap a future stop sequence
-                    holdback = max_stop_len - 1
-                    if len(text_pending_buf) > holdback:
-                        safe_out = text_pending_buf[: len(text_pending_buf) - holdback]
-                        text_pending_buf = text_pending_buf[len(text_pending_buf) - holdback :]
-                        yield (
-                            "content_block_delta",
-                            {
-                                "type": "content_block_delta",
-                                "index": active_block_index,
-                                "delta": {"type": "text_delta", "text": safe_out},
-                            },
-                        )
-                else:
+                safe_out = stop_buffer.feed(txt)
+                if safe_out:
                     yield (
                         "content_block_delta",
                         {
                             "type": "content_block_delta",
                             "index": active_block_index,
-                            "delta": {"type": "text_delta", "text": txt},
+                            "delta": {"type": "text_delta", "text": safe_out},
                         },
                     )
+                if stop_buffer.matched:
+                    break
 
             # 3. Tool calls (supports both full tool-call objects and incremental argument fragments)
             tcs = fields["tool_calls"]
@@ -1869,7 +1829,7 @@ def iter_anthropic_sse_events(
     stop_reason, stop_seq = map_stop_reason(
         finish_reason,
         has_tool_use=emitted_tool_use,
-        matched_stop_sequence=matched_stop_seq,
+        matched_stop_sequence=stop_buffer.matched,
     )
     final_telemetry = compute_wait_saved_telemetry(
         prompt_tokens=prompt_tokens,
@@ -2475,7 +2435,7 @@ def dispatch_anthropic_messages(
     if translated.stream and hasattr(engine_or_adapter, "dispatcher") and not getattr(engine, "_delegates_generation", False):
         target_fn = engine_or_adapter.generate_chat_stream
     kw = _preflight_generation(target_fn, openai_req, kw)
-    if translated.stream and callable(getattr(engine_or_adapter, "generate_chat_stream", None)) or not is_adapter:
+    if not is_adapter or (translated.stream and callable(getattr(engine_or_adapter, "generate_chat_stream", None))):
         kw = _filter_supported_kwargs(target_fn, kw)
     eng_lock = lock if lock is not None else get_engine_lock(engine)
     precomputed_prompt_ids = _pre_pin_disk_sessions(engine_or_adapter, msgs_for_engine, kw, translated)
