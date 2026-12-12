@@ -30,8 +30,13 @@ def case_identity(
             source = next(
                 (row[k] for k in ("source_id", "document_id", "template_id")
                  if row.get(k) is not None),
-                item,
+                None,
             )
+            if source is None and dataset == "bfcl_v3":
+                # Different tool menus can reuse the same underlying request.
+                source = fingerprint(row["question"]) if row.get("question") else ""
+            if source is None:
+                source = item
             if row.get("document") and source == item:
                 source = hashlib.sha256(str(row["document"]).encode()).hexdigest()
             items.append(item)

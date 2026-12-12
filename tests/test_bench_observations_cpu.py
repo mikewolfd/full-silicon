@@ -270,3 +270,27 @@ def test_calibration_identity_requires_explicit_or_verified_weight_only_source(t
         strict.calibration_hash(tmp_path / "l5")
     receipt.write_text(json.dumps(dict(archived, calibration_sha256="f" * 64)))
     assert strict.calibration_hash(tmp_path / "l5") == "f" * 64
+
+
+def test_bfcl_variants_keep_case_identity_but_share_question_source():
+    question = [[{"role": "user", "content": "Show the balance."}]]
+    first = {"id": "check", "question": question, "functions": [{"name": "balance"}]}
+    second = {"id": "abstain", "question": [[{"content": "Show the balance.", "role": "user"}]],
+              "functions": [{"name": "pay"}]}
+    third = {"id": "other", "question": [[{"role": "user", "content": "Pay the balance."}]]}
+    rows = [first, second, third]
+    record = observations.case_identity("a", "cat4", "mlx", "on", bfcl_v3=rows)
+    assert record["item_ids"] == ["check", "abstain", "other"]
+    a, b, c = record["source_ids"]
+    assert a == b and a != c
+    assert "balance" not in a
+    reversed_rows = observations.case_identity("b", "cat4", "mlx", "on", bfcl_v3=rows[::-1])
+    assert reversed_rows["source_ids"] == [c, b, a]
+
+
+def test_bfcl_explicit_source_precedes_question_fallback():
+    item = {"id": "case", "question": [[{"role": "user", "content": "Which tool?"}]]}
+    rows = [dict(item, source_id="case"), dict(item, template_id="topic"), dict(item, document_id=""),
+            {"id": "missing", "question": []}]
+    record = observations.case_identity("a", "cat4", "mlx", "on", bfcl_v3=rows)
+    assert record["source_ids"] == ["bfcl_v3/case", "bfcl_v3/topic", "", ""]

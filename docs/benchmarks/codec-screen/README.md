@@ -124,6 +124,14 @@ For memory, allow at most 10% loss in correct work per second against the matche
 
 Each configuration receives a fit decision for every decimal bucket. The worker's actual byte capacity, guard, wired limit, paging counters and tighter job cap are independent checks. A changed batch, pack, operating system or cache needs fresh evidence. Supply the shadow lookup with a digest of a freshly verified manifest, including the current packs and reference answers. It can refuse admission under pressure without rewriting historical fit.
 
+### Independent sources for extraction and tool use
+
+Keep every test case and its score. When BFCL supplies no source, document or template ID, group repeated questions by the hash of the question, even when the menu of available functions changes. Missing questions without an explicit source cannot support qualification. Both the input freezer and the running benchmark use this rule. Regenerate older BFCL manifests before a new run. Leave historical results attached to their original manifests.
+
+For one frozen pair and two capabilities, the default error probability of 0.05 gives 0.025 per capability. With equally weighted independent sources, even zero measured loss requires **368 sources per capability** to put the one-sided upper bound within one percentage point. One full unit of noncritical score loss requires 655. A critical substitution still disqualifies the affected arm. Related or unevenly sized groups can require more cases. Repeats and batch widths never add independent sources.
+
+The largest Tier 1 screen has 150 items per capability. Even in the best case the upper bound is 2.43 percentage points, and this screen is public. Check for prior use, overlapping documents, repeated questions and shared templates before freezing a separate held-out evaluation. Unique hashes alone do not establish independence.
+
 ### Evidence required for replay
 
 The worker hashes each case, including its reference, position and actual tokenized request. Replay matches the ordered hashes, scenario and calibration to the frozen manifest. The native control and the paired weight-only converter explicitly record that no calibration data was used. For older packs only the source and complete layer checksums in [the archived conversion](packs.json) establish that recipe.
