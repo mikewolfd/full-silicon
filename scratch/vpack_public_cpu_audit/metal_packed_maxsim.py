@@ -23,6 +23,8 @@ def packed_kernel(dim, tile, mode):
         "auto d_src = doc_toks_f16 + (size_t)(j + (int)(d_ok ? r : 0u)) * D + k + col;"
     )
     statement = "for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = d_src[u];"
+    if declaration not in src:
+        declaration = "auto d_src = doc_toks_f16 + (size_t)(j + (int)r) * D + k + col;"
     assert src.count(declaration) == src.count(statement) == 1
     divisor, bits, scale_index = {
         "packed10": (4, 2, "row"),

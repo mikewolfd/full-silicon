@@ -119,9 +119,10 @@ def test_bounded_grouped_rows_and_rejections(monkeypatch):
         np.testing.assert_equal(getattr(new, name), getattr(old, name))
     for name in ("high", "low", "scales"):
         np.testing.assert_equal(getattr(new.rerank_grouped9, name), getattr(old.rerank_grouped9, name))
-    for overrides in (dict(codec="e8q_c4"), dict(doc_offsets=[0, len(docs)])):
-        with pytest.raises(ValueError, match="dense pq4d"):
-            vp.CompressedVPackIndex.build(docs, **{**kwargs, **overrides})
+    with pytest.raises(ValueError, match="pq4d"):
+        vp.CompressedVPackIndex.build(docs, **{**kwargs, "codec": "e8q_c4"})
+    multi = vp.CompressedVPackIndex.build(docs, doc_offsets=[0, len(docs)], **kwargs)
+    np.testing.assert_equal(multi.rerank_grouped9.high, new.rerank_grouped9.high)
 
 
 @pytest.mark.parametrize("nq,r", [(1, 321), (7, 129)])
@@ -166,3 +167,109 @@ def test_grouped_metal_public_and_invalid_ids():
     )
     np.testing.assert_array_equal(i, [[1, -1, -1], [-1, -1, -1]])
     np.testing.assert_array_equal(s[i == -1], np.float32(-1e30))
+
+@pytest.mark.parametrize("external", [False, True])
+def test_multivector_grouped9_lifecycle(tmp_path, external):
+    offsets = np.array([0, 2, 5, 5, 7, 8, 12], np.int32)
+    rows = fixture(12)
+    file = tmp_path / "multi.vpack"
+    vp.write_vpack_v3(file, rows, codec="pq4d_c16", doc_offsets=offsets,
+                      rerank_precision="grouped9", rerank_sidecar=external, use_metal=False)
+    with vp.open_vpack_v3(file) as handle:
+        idx = handle.index
+        assert idx.is_multi_vector and idx.rerank_fp16 is None
+        assert idx.rerank_grouped9.nbytes == 12 * 160
+        decoded = reference(rows).astype("f2").astype("f4")
+        queries = fixture(16).reshape(2, 8, -1)
+        q = vp.l2_normalize_f32(queries).astype("f2").astype("f4")
+        expected = np.stack([vp.maxsim_aggregate_cpu(x @ decoded.T, offsets) for x in q])
+        for metal in ([False, True] if vp.metal_available() else [False]):
+            for allowed in (None, [0, 1, 4, 5]):
+                pool = np.arange(6) if allowed is None else np.asarray(allowed)
+                ids, scores = handle.search_maxsim(queries, k=3, rerank_top_r=6, allow_ids=allowed, use_metal=metal)
+                order = np.lexsort((np.broadcast_to(pool, (2, len(pool))), -expected[:, pool]))[:, :3]
+                np.testing.assert_array_equal(ids, pool[order])
+                np.testing.assert_allclose(scores, np.take_along_axis(expected, ids, axis=-1), atol=2e-5)
+            neg = queries[:, :3]
+            base = idx.rerank_grouped9
+            oracle = vp.CompressedVPackIndex.build(rows, codec="pq4d_c16", doc_offsets=offsets, use_metal=False)
+            oracle.rerank_fp16 = decoded.astype("f2")
+            for agg in ("max", "sum", "mean"):
+                for filt in (None, [0, 1, 4, 5]):
+                    opts = dict(k=3, rerank_top_r=6, neg_agg=agg, allow_ids=filt, use_metal=metal)
+                    a, b = handle.search_dc_maxsim(queries, neg, **opts)
+                    x, y = oracle.search_dc_maxsim(queries, neg, **opts)
+                    np.testing.assert_equal(a, x)
+                    np.testing.assert_allclose(b, y, atol=2e-5)
+            assert idx.rerank_grouped9 is base
+        with pytest.raises(ValueError, match="override"):
+            idx.search_maxsim(queries, rerank_fp16=decoded, use_metal=False)
+        idx.append(rows[:0], doc_offsets=[0, 0], use_metal=False)
+        idx.append(rows[:4], doc_offsets=[0, 3, 4], use_metal=False)
+        assert idx.num_vectors == 16 and idx.doc_offsets_i32.tolist() == [*offsets, 12, 15, 16]
+        vp.write_vpack_v3(file.with_name("appended.vpack"), idx, rerank_sidecar=external)
+    with vp.open_vpack_v3(file.with_name("appended.vpack")) as h:
+        assert h.index.rerank_grouped9.high.shape == (16, 128)
+    if external:
+        with vp.open_vpack_v3(file, load_rerank_sidecar=False) as h:
+            assert h.index.rerank_grouped9 is None and h.index.is_multi_vector
+
+
+@pytest.mark.parametrize("agg", ["sum", "mean", "max"])
+def test_grouped9_maxsim_shares_decoded_rows_and_tiles_long_docs(monkeypatch, agg):
+    offsets = np.array([0, 4, 12, 12, 1111, 1120, 1122], np.int32)
+    packed = g9.Grouped9.encode(fixture(int(offsets[-1]), 512))
+    decode = packed._decode_selected_rows
+    reference_rows = packed.reconstruct(slice(None)).astype(np.float16)
+    queries = fixture(6, 512).reshape(2, 3, 512)
+    ids = np.array([[0, 0, 3, 4, 2, -1], [4, 3, 3, 2, 0, 100]])
+    seen = []
+
+    def track(rows):
+        selected = np.arange(offsets[-1])[rows]
+        assert len(selected) <= 1024
+        seen.extend(selected.tolist())
+        return decode(rows)
+
+    monkeypatch.setattr(type(packed), "_decode_selected_rows", lambda self, rows: track(rows))
+    desired = g9.ck.fp16_maxsim_rerank_candidates_fast(queries, reference_rows, offsets, ids, agg=agg)
+    np.testing.assert_allclose(packed.maxsim_scores(queries, offsets, ids, agg), desired, atol=2e-5)
+    assert sorted(seen) == [*range(4), *range(12, 1120)]
+
+
+def test_empty_multivector_append_preserves_document_ids(tmp_path):
+    path = tmp_path / "empty.vpack"
+    rows = fixture(12)
+    vp.write_vpack_v3(path, rows[:0], codec="pq4d_c16", doc_offsets=[0, 0],
+                      rerank_precision="grouped9", use_metal=False)
+    with vp.open_vpack_v3(path) as handle:
+        handle.index.append(rows[:0], doc_offsets=[0, 0], use_metal=False)
+        handle.index.append(rows, doc_offsets=[0, 2, 12], use_metal=False)
+        np.testing.assert_equal(handle.index.doc_offsets_i32, [0, 0, 0, 2, 12])
+        np.testing.assert_equal(handle.index.rerank_grouped9.reconstruct(slice(None)), reference(rows))
+
+    raw = path.read_bytes()
+    import re
+
+    corrupted, count = re.subn(rb'("multiVector"\s*:\s*)true', rb'\g<1>null', raw, count=1)
+    assert count == 1
+    path.write_bytes(corrupted)
+    with pytest.raises(ValueError):
+        vp.open_vpack_v3(path)
+
+
+def test_grouped9_decode_fp16_matches_materialized_bits(monkeypatch):
+    rng = np.random.default_rng(87)
+    top = rng.integers(-128, 128, size=(512, 1024), dtype=np.int8)
+    bottom = rng.integers(0, 256, size=(512, 128), dtype=np.uint8)
+    scale = (np.arange(512 * 64, dtype=np.uint16) % 31743 + 1).view(np.float16).reshape(512, 64)
+    packed = g9.Grouped9(top, bottom, scale)
+    rows = rng.permutation(512)
+    for bad in (-1, 512):
+        with pytest.raises(IndexError):
+            packed._decode_selected_rows(np.array([bad]))
+    with np.errstate(over="ignore"):
+        wanted = packed.reconstruct(rows).astype(np.float16).view(np.uint16)
+        np.testing.assert_equal(packed._decode_selected_rows(rows).view(np.uint16), wanted)
+        monkeypatch.setattr(g9, "_row_decoder", lambda: None)
+        np.testing.assert_equal(packed._decode_selected_rows(rows).view(np.uint16), wanted)

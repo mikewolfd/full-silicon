@@ -3854,6 +3854,19 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
                     "cand_scores": "device float*",
                 },
             )
+    for dim in range(128, 2049, 128):
+        for tile in (16, 32):
+            ctx.capture_one(
+                f"vpack_grouped9_maxsim_qt{tile}_d{dim}", vp,
+                lambda dim=dim, tile=tile: vp._build_fp16_maxsim_rerank_kernel(dim, tile, grouped9=True),
+                hot_path="grouped9 MaxSim shortlist refinement", t_metal="half",
+                buf_overrides={
+                    "Q_f16": "const device half*", "high": "const device char*", "low": "const device uchar*",
+                    "scales": "const device half*", "doc_offsets": "const device int*",
+                    "cand_docs": "const device uint*", "q_toks_param": "const device uint*",
+                    "cand_scores": "device float*",
+                },
+            )
     ctx.capture_one(
         "vpack_fp16_maxsim_sims_reduce",
         vp,

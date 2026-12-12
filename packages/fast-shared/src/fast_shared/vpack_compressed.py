@@ -717,7 +717,7 @@ def _prepare_siftmax_queries_cpu(
 
 def _rerank_maxsim_fp16_candidates_cpu(
     q_normed: np.ndarray,
-    rr_store: np.ndarray,
+    rr_store: np.ndarray | Grouped9,
     offs: np.ndarray,
     cand_docs: np.ndarray,
     *,
@@ -728,11 +728,17 @@ def _rerank_maxsim_fp16_candidates_cpu(
     """SIMD C++17 FP16 Stage-2 MaxSim (or DC-MaxSim) candidate reranker matching exact FP16 query rounding."""
     q_f16 = q_normed.astype(np.float16).astype(np.float32)
     c_i32 = np.ascontiguousarray(cand_docs, dtype=np.int32)
-    s_pos = fp16_maxsim_rerank_candidates_fast(q_f16, rr_store, offs, c_i32, agg="sum")
+
+    def score(query, agg):
+        if isinstance(rr_store, Grouped9):
+            return rr_store.maxsim_scores(query, offs, c_i32, agg)
+        return fp16_maxsim_rerank_candidates_fast(query, rr_store, offs, c_i32, agg=agg)
+
+    s_pos = score(q_f16, "sum")
     if q_neg_normed is None or alpha == 0.0 or int(q_neg_normed.shape[-2]) == 0:
         return s_pos
     q_neg_f16 = q_neg_normed.astype(np.float16).astype(np.float32)
-    s_neg = fp16_maxsim_rerank_candidates_fast(q_neg_f16, rr_store, offs, c_i32, agg=neg_agg)
+    s_neg = score(q_neg_f16, neg_agg)
     n_docs = max(0, int(offs.size) - 1)
     if n_docs == 0:
         return np.full_like(s_pos, np.float32(-1e30))
@@ -1455,7 +1461,7 @@ def pq4d_c16_maxsim_score_metal(
 
 
 @lru_cache(maxsize=32)
-def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
+def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32, *, grouped9: bool = False) -> Any:
     """Coalesced `simdgroup_half8x8 -> simdgroup_float8x8` batched FP16 MaxSim rerank kernel (`fs-ux5e`).
 
     - `q_tile=16`: 4 simdgroups (128 threads) tile `Q[16] x J[32]` (`8.75 KiB` TG SRAM).
@@ -1468,6 +1474,26 @@ def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
     if q_tile not in (16, 32):
         raise ValueError(f"q_tile must be 16 or 32, got {q_tile}")
     j_tile = 32 if q_tile == 16 else 16
+
+    if grouped9:
+        load_docs = """
+                const size_t base = (size_t)(j + (int)r) * D + k + col;
+                const uint lower = low[base / 8u];
+                const float scale = float(scales[base / 16u]);
+                #pragma unroll
+                for (uint u = 0u; u < 8u; ++u) {
+                    const int value = 2 * int(high[base + u]) + int((lower >> u) & 1u);
+                    d_sh[dst + u] = half(float(value) * scale);
+                }
+        """
+        doc_inputs = ["high", "low", "scales"]
+    else:
+        load_docs = """
+                auto d_src = doc_toks_f16 + (size_t)(j + (int)r) * D + k + col;
+                #pragma unroll
+                for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = d_src[u];
+        """
+        doc_inputs = ["doc_toks_f16"]
 
     if q_tile == 16:
         mma_and_store = """
@@ -1497,11 +1523,9 @@ def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
                 const uint r = p * 16u + (tid >> 3);
                 const uint col = (tid & 7u) * 8u;
                 const bool d_ok = (r < tile_j);
-                auto d_src = doc_toks_f16 + (size_t)(j + (int)(d_ok ? r : 0u)) * D + k + col;
                 const uint dst = r * BK_PAD + col;
                 if (d_ok) {
-                    #pragma unroll
-                    for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = d_src[u];
+                    """ + load_docs + """
                 } else {
                     #pragma unroll
                     for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = half(0.0h);
@@ -1560,11 +1584,9 @@ def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
                 const uint r = tid >> 3;
                 const uint col = (tid & 7u) * 8u;
                 const bool d_ok = (r < tile_j);
-                auto d_src = doc_toks_f16 + (size_t)(j + (int)(d_ok ? r : 0u)) * D + k + col;
                 const uint dst = r * BK_PAD + col;
                 if (d_ok) {
-                    #pragma unroll
-                    for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = d_src[u];
+                    """ + load_docs + """
                 } else {
                     #pragma unroll
                     for (uint u = 0u; u < 8u; ++u) d_sh[dst + u] = half(0.0h);
@@ -1649,8 +1671,8 @@ def _build_fp16_maxsim_rerank_kernel(dim: int, q_tile: int = 32) -> Any:
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"vpack_v3_fp16_maxsim_rerank_mma_qt{q_tile}_d{d}",
-        input_names=["Q_f16", "doc_toks_f16", "doc_offsets", "cand_docs", "q_toks_param"],
+        name=f"vpack_v3_{'grouped9' if grouped9 else 'fp16'}_maxsim_rerank_mma_qt{q_tile}_d{d}",
+        input_names=["Q_f16", *doc_inputs, "doc_offsets", "cand_docs", "q_toks_param"],
         output_names=["cand_scores"],
         header=_METAL_COMMON_HEADER,
         source=src,
@@ -1937,6 +1959,9 @@ def rerank_maxsim_fp16_metal(
     """
     mx = _resolve_use_metal(True)
     assert mx is not None
+    grouped9 = isinstance(doc_toks_f16, Grouped9)
+    dim = validate_v3_dim(int((doc_toks_f16.high if grouped9 else doc_toks_f16).shape[1]))
+    kernel_options = {"grouped9": True} if grouped9 else {}
     s1_ndim = len(stage1_doc_scores.shape)
     q_ndim = len(q_f16.shape)
     is_batched = s1_ndim == 2 or q_ndim == 3
@@ -1960,15 +1985,14 @@ def rerank_maxsim_fp16_metal(
             )
         eff_r = min(max(int(top_k), int(top_r)), n_docs)
         eff_k = min(int(top_k), eff_r)
-        dim = validate_v3_dim(int(doc_toks_f16.shape[1]))
         total_q = int(q_f16.shape[1])
         if int(q_f16.shape[2]) != dim:
             raise ValueError(f"q_f16 dim {int(q_f16.shape[2])} != doc_toks_f16 dim {dim}")
 
-        doc_toks_c = mx.contiguous(doc_toks_f16)
+        doc_inputs = doc_toks_f16.metal_buffers(mx) if grouped9 else (mx.contiguous(doc_toks_f16),)
         doc_offs_c = mx.contiguous(doc_offsets_i32)
         q_tile = 16 if total_q <= 16 else 32
-        kern = _build_fp16_maxsim_rerank_kernel(dim, q_tile=q_tile) if total_q > 0 else None
+        kern = _build_fp16_maxsim_rerank_kernel(dim, q_tile=q_tile, **kernel_options) if total_q > 0 else None
         per_q_bytes = max(
             1,
             (n_docs * 8 if eff_r < n_docs else 0)
@@ -2009,7 +2033,7 @@ def rerank_maxsim_fp16_metal(
                     qt = min(q_tile, total_q - st)
                     q_param = mx.array([qt, cb, eff_r, total_q, st], dtype=mx.uint32)
                     (part,) = kern(  # guard: allow-fp32
-                        inputs=[q_c, doc_toks_c, doc_offs_c, cand_docs, q_param],
+                        inputs=[q_c, *doc_inputs, doc_offs_c, cand_docs, q_param],
                         output_shapes=[(cb, eff_r)],
                         output_dtypes=[mx.float32],
                         grid=(eff_r * 128, cb, 1),
@@ -2049,7 +2073,6 @@ def rerank_maxsim_fp16_metal(
     else:
         cand_docs = mx.arange(n_docs, dtype=mx.uint32)
 
-    dim = validate_v3_dim(int(doc_toks_f16.shape[1]))
     total_q = int(q_f16.shape[0])
     if int(q_f16.shape[1]) != dim:
         raise ValueError(f"q_f16 dim {int(q_f16.shape[1])} != doc_toks_f16 dim {dim}")
@@ -2064,16 +2087,16 @@ def rerank_maxsim_fp16_metal(
         )
         order = mx.argsort(-cand_scores)[:eff_k]
         return cand_docs[order], cand_scores[order]
-    doc_toks_c = mx.contiguous(doc_toks_f16)
+    doc_inputs = doc_toks_f16.metal_buffers(mx) if grouped9 else (mx.contiguous(doc_toks_f16),)
     q_c = mx.contiguous(q_f16 if q_f16.dtype == mx.float16 else q_f16.astype(mx.float16))
     q_tile = 16 if total_q <= 16 else 32
-    kern = _build_fp16_maxsim_rerank_kernel(dim, q_tile=q_tile)
+    kern = _build_fp16_maxsim_rerank_kernel(dim, q_tile=q_tile, **kernel_options)
     cand_scores = None
     for st in range(0, total_q, q_tile):
         qt = min(q_tile, total_q - st)
         q_param = mx.array([qt, 1, eff_r, total_q, st], dtype=mx.uint32)
         (part,) = kern(  # guard: allow-fp32
-            inputs=[q_c, doc_toks_c, doc_offs_c, cand_docs, q_param],
+            inputs=[q_c, *doc_inputs, doc_offs_c, cand_docs, q_param],
             output_shapes=[(eff_r,)],
             output_dtypes=[mx.float32],
             grid=(eff_r * 128, 1, 1),
@@ -2181,10 +2204,12 @@ class CompressedVPackIndex:
         if self.rerank_grouped9 is not None and self.rerank_packed10 is not None:
             raise ValueError("An index can carry only one packed refinement precision")
         if self.packed_refinement is not None and (
-            self.codec != "pq4d_c16" or self.is_multi_vector or self.rerank_fp16 is not None
+            self.codec != "pq4d_c16"
+            or (self.is_multi_vector and self.rerank_packed10 is not None)
+            or self.rerank_fp16 is not None
             or self.packed_refinement.high.shape != (self.num_vectors, self.dim)
         ):
-            raise ValueError(f"{self.packed_refinement.precision} refinement requires a matching dense PQ4D index")
+            raise ValueError(f"{self.packed_refinement.precision} refinement requires a compatible PQ4D index with matching rows")
         self.fwht_seed = int(self.fwht_seed)
         r1, r2 = _cached_fwht_signs(self.dim, self.fwht_seed)
         self._r1_f32 = r1
@@ -2395,8 +2420,10 @@ class CompressedVPackIndex:
 
         if rerank_precision not in (None, "fp16", *PACKED_TYPES):
             raise ValueError(f"Unsupported rerank_precision {rerank_precision!r}")
-        if rerank_precision in PACKED_TYPES and (eff_codec != "pq4d_c16" or offs_i32 is not None):
-            raise ValueError(f"{rerank_precision} refinement requires a dense pq4d_c16 index")
+        if rerank_precision == "packed10" and (eff_codec != "pq4d_c16" or offs_i32 is not None):
+            raise ValueError("packed10 refinement requires a dense pq4d_c16 index")
+        if rerank_precision == "grouped9" and eff_codec != "pq4d_c16":
+            raise ValueError("grouped9 refinement requires a pq4d_c16 index")
         if eff_codec == "pq4d_c16" and n_vecs * dim * 4 > _vpack_pq4d_builder.BOUNDED_BUILD_THRESHOLD_BYTES:
             buffers = _vpack_pq4d_builder.build_rows(
                 arr, seed=fwht_seed, iters=pq_iters, use_metal=use_metal,
@@ -2725,6 +2752,7 @@ class CompressedVPackIndex:
                 self.doc_offsets_i32 = np.ascontiguousarray(
                     np.concatenate([self.doc_offsets_i32, tail], axis=0), dtype=np.int32
                 )
+                self._mlx_cache.clear()
             return 0
 
         old_n = self.num_vectors
@@ -3508,8 +3536,7 @@ class CompressedVPackIndex:
         or `4`), `pq4d_c16`, `e8_2b`, and `l5_r4`. When `q_neg is None`, `neg_weight == 0.0`, or
         `q_neg` is empty (`Q- == 0`), returns exact bit-identical `score_maxsim` scores.
         """
-        if self.packed_refinement is not None:
-            raise ValueError(f"{self.packed_refinement.precision} refinement supports dense search only")
+        self._check_maxsim_refinement(doc_offsets)
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
@@ -3638,8 +3665,7 @@ class CompressedVPackIndex:
         When `q_neg is None` and optional DC/filter arguments are omitted, executes the zero-overhead
         bit-identical legacy `MaxSim` fast path.
         """
-        if self.packed_refinement is not None:
-            raise ValueError(f"{self.packed_refinement.precision} refinement supports dense search only")
+        self._check_maxsim_refinement(doc_offsets)
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if (
@@ -3674,7 +3700,7 @@ class CompressedVPackIndex:
             context="CompressedVPackIndex.score_maxsim",
         )
         offs = (
-            np.ascontiguousarray(doc_offsets, dtype=np.int32)
+            _validate_doc_offsets(doc_offsets, self.num_vectors)
             if doc_offsets is not None
             else self.doc_offsets_i32
         )
@@ -4371,7 +4397,7 @@ class CompressedVPackIndex:
         k: int,
         *,
         rerank_top_r: int,
-        rr_store: np.ndarray | None,
+        rr_store: np.ndarray | Grouped9 | None,
         use_metal: bool | Literal["auto"] | None,
         query_vector_space: str | None,
         allow_bitset: np.ndarray,
@@ -4763,6 +4789,28 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = sub_vals[order]
         return out_idx, out_sc
 
+    def _check_maxsim_refinement(self, doc_offsets: Any) -> None:
+        packed = self.packed_refinement
+        if packed is not None and (self.rerank_packed10 is not None or (
+            self.doc_offsets_i32 is None and doc_offsets is None
+        )):
+            raise ValueError(f"{packed.precision} refinement on this index supports dense search only")
+
+    def _maxsim_refinement(self, override: np.ndarray | None) -> Grouped9 | np.ndarray | None:
+        if self.rerank_grouped9 is not None:
+            if override is not None:
+                raise ValueError("Cannot override grouped9 refinement with rerank_fp16")
+            return self.rerank_grouped9
+        rows = override if override is not None else self.rerank_fp16
+        if rows is None:
+            return None
+        rows = np.asarray(rows)
+        if not np.issubdtype(rows.dtype, np.floating):
+            raise ValueError(f"rerank_fp16 must have floating dtype, got {rows.dtype}")
+        if rows.shape != (self.num_vectors, self.dim):
+            raise ValueError(f"rerank_fp16 must have shape ({self.num_vectors}, {self.dim}), got {rows.shape}")
+        return np.ascontiguousarray(rows, dtype=np.float16)
+
     def search_dc_maxsim(
         self,
         q_pos: np.ndarray,
@@ -4792,8 +4840,7 @@ class CompressedVPackIndex:
         strict in-scan filtering (0 leaked disallowed docs). When `q_neg is None`, `neg_weight == 0.0`,
         or `q_neg` is empty, delegates to the zero-overhead bit-identical `search_maxsim` path.
         """
-        if self.packed_refinement is not None:
-            raise ValueError(f"{self.packed_refinement.precision} refinement supports dense search only")
+        self._check_maxsim_refinement(doc_offsets)
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
@@ -4831,20 +4878,7 @@ class CompressedVPackIndex:
         qp_raw, qn_raw, was_single = _validate_dc_queries_raw(q_pos, q_neg, self.dim)
         n_q = int(qp_raw.shape[0])
 
-        rr_store: np.ndarray | None = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
-        if rr_store is not None:
-            rr_arr = np.asarray(rr_store)
-            if rr_arr.dtype == np.bool_ or not np.issubdtype(rr_arr.dtype, np.floating):
-                raise ValueError(f"rerank_fp16 must have floating dtype, got {rr_arr.dtype}")
-            if rr_arr.ndim != 2 or rr_arr.shape != (self.num_vectors, self.dim):
-                raise ValueError(
-                    f"rerank_fp16 must have shape ({self.num_vectors}, {self.dim}), got {rr_arr.shape}"
-                )
-            rr_store = (
-                rr_arr
-                if (rr_arr.dtype == np.float16 and rr_arr.flags.c_contiguous)
-                else np.ascontiguousarray(rr_arr, dtype=np.float16)
-            )
+        rr_store = self._maxsim_refinement(rerank_fp16)
 
         if n_q == 0 or n_docs == 0:
             ei = np.full((n_q, eff_k_req), -1, dtype=np.int32)
@@ -4903,7 +4937,10 @@ class CompressedVPackIndex:
                     if e > s
                 ]
                 flat_toks = np.concatenate(spans)
-                rr_sub = rr_store[flat_toks].astype(np.float32)
+                rr_sub = (
+                    rr_store._decode_selected_rows(flat_toks) if isinstance(rr_store, Grouped9)
+                    else rr_store[flat_toks]
+                ).astype(np.float32)
                 valid_sub = cand_lens > 0
                 q_pos_toks = int(qp_norm.shape[1])
                 for qi in range(n_q):
@@ -5005,8 +5042,7 @@ class CompressedVPackIndex:
         siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Multi-Vector `MaxSim` (or opt-in `DC-MaxSim` when `q_neg` is given) returning `(top_k_docs, top_k_scores)`."""
-        if self.packed_refinement is not None:
-            raise ValueError(f"{self.packed_refinement.precision} refinement supports dense search only")
+        self._check_maxsim_refinement(doc_offsets)
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
@@ -5050,7 +5086,7 @@ class CompressedVPackIndex:
             raise ValueError(f"k must be positive, got {k}")
         mx = _resolve_use_metal(use_metal)
         offs = (
-            np.ascontiguousarray(doc_offsets, dtype=np.int32)
+            _validate_doc_offsets(doc_offsets, self.num_vectors)
             if doc_offsets is not None
             else self.doc_offsets_i32
         )
@@ -5069,25 +5105,12 @@ class CompressedVPackIndex:
             return (ei[0], es[0]) if was_2d else (ei, es)
 
         q_normed = l2_normalize_f32(q_arr)
-        rr_store = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
-        if rr_store is not None:
-            rr_arr = np.asarray(rr_store)
-            if rr_arr.dtype == np.bool_ or not np.issubdtype(rr_arr.dtype, np.floating):
-                raise ValueError(f"rerank_fp16 must have floating dtype, got {rr_arr.dtype}")
-            if rr_arr.ndim != 2 or rr_arr.shape != (self.num_vectors, self.dim):
-                raise ValueError(
-                    f"rerank_fp16 must have shape ({self.num_vectors}, {self.dim}), got {rr_arr.shape}"
-                )
-            rr_store = (
-                rr_arr
-                if (rr_arr.dtype == np.float16 and rr_arr.flags.c_contiguous)
-                else np.ascontiguousarray(rr_arr, dtype=np.float16)
-            )
+        rr_store = self._maxsim_refinement(rerank_fp16)
 
         # Opt-in Probabilistic RaBitQ/SiftMax pruning (Paper #7) over exact FP16 Stage-2.
         if (
             eff_prune_mode == "siftmax"
-            and rr_store is not None
+            and rr_store is not None and not isinstance(rr_store, Grouped9)
             and use_metal is not True
             and self.num_vectors > 0
         ):
@@ -5130,10 +5153,8 @@ class CompressedVPackIndex:
         )
         if mx is not None and rr_store is not None and self.dim <= 2048:
             bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and self.rerank_fp16 is not None))
-            rr_mx = (
-                mx.array(rr_store, dtype=mx.float16)
-                if rerank_fp16 is not None
-                else bufs.get("rerank_fp16")
+            rr_mx = rr_store if isinstance(rr_store, Grouped9) else (
+                mx.array(rr_store, dtype=mx.float16) if rerank_fp16 is not None else bufs.get("rerank_fp16")
             )
             if rr_mx is not None:
                 offs_mx = (
@@ -5150,7 +5171,7 @@ class CompressedVPackIndex:
                 # stays faster up to 6400 tokens; on Apple9 (M4), Stage-1 + MMA wins above 3200 tokens.
                 direct_tok_cap = 6400 if (n_q >= 8 and _is_apple10_gpu(mx)) else 3200
                 if (
-                    is_default_rerank
+                    is_default_rerank and not isinstance(rr_mx, Grouped9)
                     and self.num_vectors > 0
                     and self.num_vectors <= 8192
                     and (skip_stage1 or self.num_vectors <= direct_tok_cap)
@@ -6148,9 +6169,10 @@ def open_vpack_v3(
         off_packed = None
         packed_digest = None
         if row_type is not None:
-            if (codec != "pq4d_c16" or off_doc_offs is not None or header.get("multiVector") is not False
-                or n_docs != n_vecs or off_rerank is not None or header.get("hasRerankFp16") is not False):
-                raise ValueError(f"{precision} refinement requires a dense PQ4D index without FP16 refinement")
+            multi = off_doc_offs is not None
+            if (codec != "pq4d_c16" or (multi and precision != "grouped9") or header.get("multiVector") is not multi
+                or (not multi and n_docs != n_vecs) or off_rerank is not None or header.get("hasRerankFp16") is not False):
+                raise ValueError(f"{precision} refinement requires compatible PQ4D document metadata without FP16 refinement")
             packed_digest = header.get(row_type.digest_key)
             if not isinstance(packed_digest,str) or re.fullmatch(r"sha256:[0-9a-f]{64}",packed_digest) is None:
                 raise ValueError(f"Missing or invalid {precision} digest")

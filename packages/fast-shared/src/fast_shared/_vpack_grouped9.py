@@ -1,4 +1,4 @@
-"""Nine-bit dense document refinement with an FP16 scale per sixteen coordinates."""
+"""Nine-bit document refinement with an FP16 scale per sixteen coordinates."""
 
 from functools import cache
 import ctypes
@@ -97,6 +97,68 @@ def _cpu_kernel(mode="portable_cpp"):
     return fn
 
 
+_DECODE_CPP = r"""
+#include <cstddef>
+#include <cstdint>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#else
+#include <immintrin.h>
+#endif
+
+extern "C" void grouped9_decode_fp16(const int32_t* rows, const int8_t* high,
+        const uint8_t* low, const uint16_t* scales, int count, int dim, uint16_t* output) {
+    for (int i = 0; i < count; ++i) {
+        const size_t base = size_t(rows[i]) * dim;
+        uint16_t* out = output + size_t(i) * dim;
+        for (int j = 0; j < dim; j += 8) {
+            const size_t pos = base + j;
+            const uint8_t bits = low[pos / 8];
+            const uint16_t scale = scales[pos / 16];
+#if defined(__aarch64__)
+            const int8x8_t shifts = {0, -1, -2, -3, -4, -5, -6, -7};
+            const uint8x8_t bottom = vand_u8(vshl_u8(vdup_n_u8(bits), shifts), vdup_n_u8(1));
+            const int16x8_t values = vaddq_s16(vshll_n_s8(vld1_s8(high + pos), 1),
+                                                vreinterpretq_s16_u16(vmovl_u8(bottom)));
+            const float16x8_t scaled = vmulq_f16(vcvtq_f16_s16(values),
+                                                  vreinterpretq_f16_u16(vdupq_n_u16(scale)));
+            vst1q_u16(out + j, vreinterpretq_u16_f16(scaled));
+#else
+            const __m256i top = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(high + pos)));
+            const __m256i shifted = _mm256_srlv_epi32(_mm256_set1_epi32(bits),
+                                                       _mm256_setr_epi32(0,1,2,3,4,5,6,7));
+            const __m256i values = _mm256_or_si256(_mm256_slli_epi32(top, 1),
+                                                    _mm256_and_si256(shifted, _mm256_set1_epi32(1)));
+            const __m256 scaled = _mm256_mul_ps(_mm256_cvtepi32_ps(values), _mm256_set1_ps(_cvtsh_ss(scale)));
+            _mm_storeu_si128((__m128i*)(out + j), _mm256_cvtps_ph(scaled, _MM_FROUND_TO_NEAREST_INT));
+#endif
+        }
+    }
+}
+"""
+
+
+@cache
+def _row_decoder():
+    isa = ck.detect_cpu_isa()
+    if isa["machine"] in ("arm64", "aarch64") and isa["system"] == "Darwin":
+        mode = "neon"
+    elif isa.get("x86_avx2") and isa.get("x86_f16c") and isa.get("x86_xcr0_avx") and isa.get("x86_popcnt"):
+        mode = "avx2"
+    else:
+        return None
+    try:
+        lib = ck._compile_shared_kernel("grouped9_decode", _DECODE_CPP, mode, isa_info=isa)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if lib is None:
+        return None
+    fn = lib.grouped9_decode_fp16
+    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 2 + [ctypes.c_void_p]
+    fn.restype = None
+    return fn
+
+
 @cache
 def _metal_source(dim):
     source = f"""
@@ -171,6 +233,72 @@ class Grouped9(packed.Packed10):
         integers = high.astype(np.int16) * 2 + bits
         grouped = integers.reshape(*high.shape[:-1], high.shape[-1] // 16, 16)
         return (grouped * self.scales[ids, ..., None].astype(np.float32)).reshape(high.shape)
+
+    def _decode_selected_rows(self, rows):
+        """Decode candidate row IDs directly into FP16."""
+        if rows.size and (rows.min() < 0 or rows.max() >= len(self.high)):
+            raise IndexError("grouped9 candidate row outside the stored vectors")
+        kernel = _row_decoder()
+        if kernel is None:
+            return self.reconstruct(rows).astype(np.float16)
+        rows = np.ascontiguousarray(rows, dtype=np.int32)
+        decoded = np.empty((len(rows), self.high.shape[1]), dtype=np.float16)
+        kernel(rows.ctypes.data, self.high.ctypes.data, self.low.ctypes.data, self.scales.ctypes.data,
+               len(rows), decoded.shape[1], decoded.ctypes.data)
+        return decoded
+
+    def maxsim_scores(self, queries, offsets, candidates, agg="sum"):
+        """Refine shortlisted documents with bounded row decoding, including long documents."""
+        single = queries.ndim == 2
+        batch = queries[None, :, :] if single else queries
+        ids = np.broadcast_to(candidates, (len(batch), candidates.shape[-1]))
+        scores = np.full(ids.shape, -1e30, dtype=np.float32)
+        valid = (ids >= 0) & (ids < len(offsets) - 1)
+        docs = np.unique(ids[valid])
+        docs = docs[offsets[docs + 1] > offsets[docs]]
+        if not len(docs):
+            return scores[0] if single else scores
+
+        # Decode each shortlisted document once per batch, keeping temporary row storage bounded.
+        lengths = offsets[docs + 1] - offsets[docs]
+        prefix = np.r_[0, np.cumsum(lengths, dtype=np.int64)]
+        mapped = np.searchsorted(docs, ids).clip(max=len(docs) - 1)
+        valid &= docs[mapped] == ids
+        if batch.shape[1] == 0:
+            scores[valid] = 0
+            return scores[0] if single else scores
+
+        row_limit = max(1, (8 << 20) // (16 * self.high.shape[1]))
+        start = 0
+        while start < len(docs):
+            end = max(start + 1, int(np.searchsorted(prefix, prefix[start] + row_limit, side="right")) - 1)
+            active = valid & (mapped >= start) & (mapped < end)
+            if lengths[start] > row_limit:
+                # A long document spans several tiles. Reduce per query token before combining tokens.
+                wanted = np.flatnonzero(active.any(axis=1))
+                tokens = batch[wanted].reshape(-1, 1, batch.shape[-1])
+                best = np.full(len(tokens), -1e30, dtype=np.float32)
+                lo, hi = offsets[docs[start]:docs[start] + 2]
+                for base in range(int(lo), int(hi), row_limit):
+                    decoded = self._decode_selected_rows(np.arange(base, min(base + row_limit, hi)))
+                    partial = ck.fp16_maxsim_rerank_candidates_fast(
+                        tokens, decoded, np.array([0, len(decoded)]), np.array([0])
+                    )
+                    np.maximum(best, partial[:, 0], out=best)
+                reduce = {"sum": np.sum, "mean": np.mean, "max": np.max}[agg]
+                combined = reduce(best.reshape(len(wanted), -1), axis=1)
+                qi, rank = np.nonzero(active)
+                scores[qi, rank] = combined[np.searchsorted(wanted, qi)]
+            else:
+                local_offsets = prefix[start:end + 1] - prefix[start]
+                shifts = offsets[docs[start:end]] - local_offsets[:-1]
+                rows = np.arange(local_offsets[-1]) + np.repeat(shifts, lengths[start:end])
+                decoded = self._decode_selected_rows(rows)
+                local_ids = np.where(active, mapped - start, -1)
+                partial = ck.fp16_maxsim_rerank_candidates_fast(batch, decoded, local_offsets, local_ids, agg=agg)
+                scores[active] = partial[active]
+            start = end
+        return scores[0] if single else scores
 
     def fallback_dot(self, query, ids):
         return np.einsum("d,rd->r", query, self.reconstruct(ids), dtype=np.float32)

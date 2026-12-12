@@ -306,15 +306,18 @@ class Packed10:
         if q.ndim != 2 or ids.ndim != 2 or q.shape[0] != ids.shape[0] or q.shape[1] != self.high.shape[1]:
             raise ValueError(f"{self.precision} expects one candidate row per matching query vector")
 
-    def metal_scores(self, mx, q, ids):
-        self._check_shapes(q, ids)
+    def metal_buffers(self, mx):
         if self._device is None:
             self._device = tuple(mx.array(a) for a in (self.high, self.low, self.scales))
+        return self._device
+
+    def metal_scores(self, mx, q, ids):
+        self._check_shapes(q, ids)
         n, depth = ids.shape
         kern = self.gpu_kernel(q.shape[1])
         # Refined dot scores accumulate in float32 to preserve near-tie ranking.
         (out,) = kern(  # guard: allow-fp32
-            inputs=[q.astype(mx.float16), ids.astype(mx.uint32), *self._device],
+            inputs=[q.astype(mx.float16), ids.astype(mx.uint32), *self.metal_buffers(mx)],
             output_shapes=[(n, depth)],
             output_dtypes=[mx.float32],  # guard: allow-fp32
             grid=(((depth + 3) // 4) * 128, n, 1),

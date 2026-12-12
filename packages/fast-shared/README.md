@@ -52,15 +52,30 @@ recognizes either inline storage or a content-addressed sibling selected with
 sibling when copying an external index and pass the writer's digest as
 `trusted_sidecar_digest` to bind the file to its contents.
 
-For a smaller dense PQ4D refinement payload, select `rerank_precision="grouped9"`.
+For a smaller PQ4D refinement payload, select `rerank_precision="grouped9"`.
 It stores nine bits per coordinate and one FP16 scale for each group of sixteen
-coordinates. At 1,024 dimensions this takes 1,280 bytes per passage (37.5% below
+coordinates. At 1,024 dimensions this takes 1,280 bytes per vector (37.5% below
 FP16). The v3 writer supports inline and digest-bound external `.g9` storage.
 
 Use the ordinary `search_dense` call, including `allow_ids` or `allow_mask`,
 on CPU or Metal. CPU refinement uses the same thread limit as the PQ4D scan.
 Small shortlists run on one thread to avoid dispatch overhead. Choose `rerank_top_r` using held-out queries from your workload.
 The existing FP16 option remains the default.
+
+For multi-vector PQ4D, pass the document token boundaries as `doc_offsets` and
+select `grouped9` when writing. Search the reopened index with `search_maxsim`.
+Metal decodes shortlisted document rows inside the scoring kernel. CPU shares
+decoded rows across queries in each batch. Rerank depth affects recall for
+each precision. [LegalBench size, latency and recall measurements](../../scratch/vpack_refinement/README.md#public-grouped9-maxsim)
+
+```python
+from fast_shared.vpack_compressed import open_vpack_v3, write_vpack_v3
+
+write_vpack_v3("passages.vpack", token_embeddings, doc_offsets=offsets,
+               codec="pq4d_c16", rerank_precision="grouped9", rerank_sidecar=True)
+with open_vpack_v3("passages.vpack") as index:
+    ids, scores = index.search_maxsim(query_tokens, k=10, rerank_top_r=69, use_metal=True)
+```
 
 ### Single-query Metal search on a uniform L5 index
 

@@ -109,4 +109,21 @@ Four-thread headroom runs searched 735 passages and 60 whole contracts. Each pre
 
 Using the passage depths unchanged on the independent NanoSciFact collection, grouped9 and grouped12 recovered 500 of 500 exhaustive top-ten neighbors on both Macs. FP16 recovered 499. Each found a labeled relevant document first for 33 of 50 questions and in the top ten for 44.
 
-FP16 remains the public MaxSim refinement format. Grouped9 offers the largest measured payload reduction at matched LegalBench recall, with higher batch latency. Run `scratch/vpack_public_cpu_audit/metal_packed_maxsim.py` with the FastPplx embedding archive, adding `--scifact` for the independent collection. [Paired timings, depth sweeps, retrieval quality and spill counts](../../docs/benchmarks/vpack_maxsim_packed_refinement.json)
+FP16 is the default MaxSim refinement format. Grouped9 offers the largest measured payload reduction at matched LegalBench recall, with higher batch latency. Run `scratch/vpack_public_cpu_audit/metal_packed_maxsim.py` with the FastPplx embedding archive, adding `--scifact` for the independent collection. [Paired timings, depth sweeps, retrieval quality and spill counts](../../docs/benchmarks/vpack_maxsim_packed_refinement.json)
+
+## Public grouped9 MaxSim
+
+The v3 writer accepts `rerank_precision="grouped9"` for multi-vector `pq4d_c16` indexes. Pass `doc_offsets` when building, then call `search_maxsim` on the reopened index. Both inline and external refinement support append, filtered search and negative query tokens.
+
+For 735 LegalBench passages, the complete memory-mapped index and sidecar used 16,873,916 bytes with grouped9 and 26,042,108 bytes with FP16, a 35.2% reduction on disk. Each format recovered 5,678 of 5,680 exhaustive top-ten neighbors on CPU and Metal. For the same vectors grouped into 60 contracts, the two file sizes were 16,863,152 and 26,031,344 bytes, and both formats recovered 5,675 neighbors. Passage depths were 47 for FP16 and 69 for grouped9. Contract depths were 30 and 38, respectively.
+
+Each cell gives **FP16 / grouped9 latency in milliseconds** for one complete search call with eight query tokens per query. Batch 16 returns results for all sixteen queries. The worker used four threads and headroom. Times are medians across eight paired rounds with reversing order.
+
+| Mac | Collection | Metal single | Metal batch 16 | CPU single | CPU batch 16 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M4 Pro | Passages | 0.33 / 0.34 | 1.24 / 1.35 | 0.39 / 0.66 | 5.02 / 6.14 |
+| M4 Pro | Contracts | 2.17 / 2.15 | 3.09 / 3.63 | 2.32 / 4.80 | 29.04 / 36.72 |
+| M5 | Passages | 0.29 / 0.30 | 1.75 / 1.92 | 0.36 / 0.61 | 5.10 / 6.19 |
+| M5 | Contracts | 1.75 / 1.80 | 4.29 / 5.03 | 2.37 / 4.21 | 33.90 / 40.58 |
+
+Metal decodes eight coordinates at a time inside the candidate scoring kernel. Both Macs compiled all 32 dimension and query-tile combinations with zero reported spill bytes. CPU decodes documents shared across a batch once, in bounded row tiles. The native decoder produced bit-identical FP16 rows to the materialized reference across all positive finite binary16 scales in the test. The compiled NEON loops on both Macs and the GCC 12.2 AVX2/F16C loop on the Linux droplet each had zero stack accesses. The x86 loop uses 256-bit arithmetic and writes eight FP16 results with a 128-bit store. [Public search timings, file sizes and compiled loops](../../docs/benchmarks/vpack_grouped9_maxsim_public.json)
