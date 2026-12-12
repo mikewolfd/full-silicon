@@ -145,7 +145,6 @@ from ._vpack_gw1b import (  # noqa: F401
     gw1b_4bq_score_dense_cpu,
     gw1b_dense_batch_score_metal,
     gw1b_dense_score_metal,
-    gw1b_maxsim_score_metal,
     gw1b_score_dense_cpu,
     quantize_query_4bit_planes_cpu,
     quantize_query_4bit_planes_mlx,
@@ -211,7 +210,6 @@ from ._vpack_pq4d import (  # noqa: F401
     pack_nibbles_u32,
     pq4d_c16_dense_batch_score_metal,
     pq4d_c16_dense_score_metal,
-    pq4d_c16_maxsim_score_metal,
     pq4d_c16_score_dense_cpu,
     unpack_nibbles_u32,
 )
@@ -1152,6 +1150,257 @@ def q_center_fwht_pack_metal(q_f32: Any, mu_f32: Any, r1_f32: Any, r2_f32: Any) 
         threadgroup=(256, 1, 1),
     )
     return q_c_rot, q_bits, q_norm, q_const
+
+
+def gw1b_maxsim_score_metal(
+    q_bits: Any,
+    q_norm: Any,
+    q_const: Any,
+    d_bits: Any,
+    d_norms_f16: Any,
+    doc_offsets_i32: Any,
+    dim: int,
+    *,
+    agg: DCNegAgg = "sum",
+) -> Any:
+    """Metal `gw1b_fwht` MaxSim scorer (`[Q_toks, W]` -> `[N_docs]` or `[N_q, Q_toks, W]` -> `[N_q, N_docs]`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    if agg not in ("sum", "mean", "max"):
+        raise ValueError(f"Unsupported agg {agg!r}; expected 'sum', 'mean', or 'max'")
+    agg_max = agg == "max"
+    n_docs = int(doc_offsets_i32.shape[0]) - 1
+    is_batched = len(q_bits.shape) == 3
+    if is_batched:
+        n_q = int(q_bits.shape[0])
+        total_q = int(q_bits.shape[1])
+        if n_docs <= 0 or n_q <= 0:
+            return mx.zeros((n_q, max(0, n_docs)), dtype=mx.float32)  # guard: allow-fp32
+        nonempty = doc_offsets_i32[1:] > doc_offsets_i32[:-1]
+        if total_q <= 0:
+            row0 = mx.where(
+                nonempty,
+                mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+                mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+            )
+            return mx.broadcast_to(row0[None, :], (n_q, n_docs))
+        if n_q == 1:
+            res_1d = gw1b_maxsim_score_metal(
+                q_bits[0], q_norm[0], q_const[0], d_bits, d_norms_f16, doc_offsets_i32, dim, agg=agg
+            )
+            return res_1d[None, :]
+        kern = _build_gw1b_maxsim_batch_kernel(dim, agg_max=agg_max)
+        n_qy_tg = (n_q + 3) // 4
+        acc: Any | None = None
+        nan_mx = mx.array(float("nan"), dtype=mx.float32)  # guard: allow-fp32
+        neg_inf_mx = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+        nonempty_2d = nonempty[None, :]
+        for st in range(0, total_q, 32):
+            ed = min(st + 32, total_q)
+            qb_pad, qt = _pad_q32_batch_mx(mx, q_bits[:, st:ed, :])
+            qn_pad, _ = _pad_q32_batch_mx(mx, q_norm[:, st:ed])
+            qc_pad, _ = _pad_q32_batch_mx(mx, q_const[:, st:ed])
+            q_param = mx.array([qt, n_q], dtype=mx.uint32)
+            (part,) = kern(  # guard: allow-fp32
+                inputs=[qb_pad, qn_pad, qc_pad, d_bits, d_norms_f16, doc_offsets_i32, q_param],
+                output_shapes=[(n_q, n_docs)],
+                output_dtypes=[mx.float32],
+                grid=(n_docs * 128, n_qy_tg, 1),
+                threadgroup=(128, 1, 1),
+            )
+            if acc is None:
+                acc = part
+            elif agg_max:
+                comb = mx.where(mx.isnan(acc) | mx.isnan(part), nan_mx, mx.maximum(acc, part))
+                acc = mx.where(nonempty_2d, comb, neg_inf_mx)
+            else:
+                acc = mx.where(nonempty_2d, acc + part, neg_inf_mx)
+        assert acc is not None
+        if agg == "mean" and total_q > 1:
+            acc = mx.where(nonempty_2d, acc / mx.array(float(total_q), dtype=mx.float32), neg_inf_mx)  # guard: allow-fp32
+        return acc
+
+    if n_docs <= 0:
+        return mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
+    total_q = int(q_bits.shape[0])
+    nonempty = doc_offsets_i32[1:] > doc_offsets_i32[:-1]
+    if total_q <= 0:
+        return mx.where(
+            nonempty,
+            mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+            mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+        )
+
+    kern = _build_gw1b_maxsim_kernel(dim, agg_max=agg_max)
+    n_tg = (n_docs + 3) // 4
+    acc = None
+    nan_mx = mx.array(float("nan"), dtype=mx.float32)  # guard: allow-fp32
+    neg_inf_mx = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+    for st in range(0, total_q, 32):
+        ed = min(st + 32, total_q)
+        qb_pad, qt = _pad_q32_mx(mx, q_bits[st:ed])
+        qn_pad, _ = _pad_q32_mx(mx, q_norm[st:ed])
+        qc_pad, _ = _pad_q32_mx(mx, q_const[st:ed])
+        q_param = mx.array([qt], dtype=mx.uint32)
+        (part,) = kern(  # guard: allow-fp32
+            inputs=[qb_pad, qn_pad, qc_pad, d_bits, d_norms_f16, doc_offsets_i32, q_param],
+            output_shapes=[(n_docs,)],
+            output_dtypes=[mx.float32],
+            grid=(n_tg * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+        )
+        if acc is None:
+            acc = part
+        elif agg_max:
+            comb = mx.where(mx.isnan(acc) | mx.isnan(part), nan_mx, mx.maximum(acc, part))
+            acc = mx.where(nonempty, comb, neg_inf_mx)
+        else:
+            acc = mx.where(nonempty, acc + part, neg_inf_mx)
+    assert acc is not None
+    if agg == "mean" and total_q > 1:
+        acc = mx.where(nonempty, acc / mx.array(float(total_q), dtype=mx.float32), neg_inf_mx)  # guard: allow-fp32
+    return acc
+
+
+def pq4d_c16_maxsim_score_metal(
+    q_c_rot: Any,
+    q_const: Any,
+    codebook_f32: Any,
+    cb_half_n2: Any,
+    codes_packed_u32: Any,
+    doc_offsets_i32: Any,
+    scale_bias_f16: Any | None = None,
+    *,
+    agg: DCNegAgg = "sum",
+) -> Any:
+    """Metal `pq4d_c16` MaxSim scorer (`[Q_toks, D]` -> `[N_docs]` or `[N_q, Q_toks, D]` -> `[N_q, N_docs]`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    if agg not in ("sum", "mean", "max"):
+        raise ValueError(f"Unsupported agg {agg!r}; expected 'sum', 'mean', or 'max'")
+    agg_max = agg == "max"
+    n_docs = int(doc_offsets_i32.shape[0]) - 1
+    is_batched = len(q_c_rot.shape) == 3
+    if is_batched:
+        n_q = int(q_c_rot.shape[0])
+        total_q = int(q_c_rot.shape[1])
+        dim = validate_v3_dim(int(q_c_rot.shape[2]))
+        if n_docs <= 0 or n_q <= 0:
+            return mx.zeros((n_q, max(0, n_docs)), dtype=mx.float32)  # guard: allow-fp32
+        nonempty = doc_offsets_i32[1:] > doc_offsets_i32[:-1]
+        if total_q <= 0:
+            row0 = mx.where(
+                nonempty,
+                mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+                mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+            )
+            return mx.broadcast_to(row0[None, :], (n_q, n_docs))
+        g = dim // 4
+        use_sb = scale_bias_f16 is not None
+        lut_kern = _build_pq4d_c16_maxsim_lut_kernel(dim, subtract_cb_half_n2=(not use_sb))
+        kern = _build_pq4d_c16_maxsim_kernel(dim, use_scale_bias=use_sb, agg_max=agg_max)
+        lut_grid_x = ((g * 16 + 255) // 256) * 256
+        n_tg = (n_docs + 3) // 4
+        nan_mx = mx.array(float("nan"), dtype=mx.float32)  # guard: allow-fp32
+        neg_inf_mx = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+        nonempty_2d = nonempty[None, :]
+        q_batch_cap = 64
+        out_chunks: list[Any] = []
+        for q0 in range(0, n_q, q_batch_cap):
+            q1 = min(q0 + q_batch_cap, n_q)
+            b_q = q1 - q0
+            acc: Any | None = None
+            for st in range(0, total_q, 16):
+                ed = min(st + 16, total_q)
+                q_pad, qt = _pad_q16_batch_mx(mx, q_c_rot[q0:q1, st:ed, :])
+                qc_pad, _ = _pad_q16_batch_mx(mx, q_const[q0:q1, st:ed])
+                lut_inputs = [q_pad, codebook_f32] if use_sb else [q_pad, codebook_f32, cb_half_n2]
+                (t_t_f32,) = lut_kern(  # guard: allow-fp32
+                    inputs=lut_inputs,
+                    output_shapes=[(b_q, g, 16, 16)],
+                    output_dtypes=[mx.float32],
+                    grid=(lut_grid_x, b_q, 1),
+                    threadgroup=(256, 1, 1),
+                )
+                q_param = mx.array([qt], dtype=mx.uint32)
+                k_inputs = [t_t_f32, qc_pad, codes_packed_u32, doc_offsets_i32, q_param]
+                if use_sb:
+                    k_inputs.append(scale_bias_f16)
+                (part,) = kern(  # guard: allow-fp32
+                    inputs=k_inputs,
+                    output_shapes=[(b_q, n_docs)],
+                    output_dtypes=[mx.float32],
+                    grid=(n_tg * 128, b_q, 1),
+                    threadgroup=(128, 1, 1),
+                )
+                if acc is None:
+                    acc = part
+                elif agg_max:
+                    comb = mx.where(mx.isnan(acc) | mx.isnan(part), nan_mx, mx.maximum(acc, part))
+                    acc = mx.where(nonempty_2d, comb, neg_inf_mx)
+                else:
+                    acc = mx.where(nonempty_2d, acc + part, neg_inf_mx)
+            assert acc is not None
+            if agg == "mean" and total_q > 1:
+                acc = mx.where(nonempty_2d, acc / mx.array(float(total_q), dtype=mx.float32), neg_inf_mx)  # guard: allow-fp32
+            out_chunks.append(acc)
+        return out_chunks[0] if len(out_chunks) == 1 else mx.concatenate(out_chunks, axis=0)
+
+    if n_docs <= 0:
+        return mx.zeros((0,), dtype=mx.float32)  # guard: allow-fp32
+    total_q = int(q_c_rot.shape[0])
+    nonempty = doc_offsets_i32[1:] > doc_offsets_i32[:-1]
+    if total_q <= 0:
+        return mx.where(
+            nonempty,
+            mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+            mx.array(-1e30, dtype=mx.float32),  # guard: allow-fp32
+        )
+
+    dim = validate_v3_dim(int(q_c_rot.shape[1]))
+    g = dim // 4
+    use_sb = scale_bias_f16 is not None
+    lut_kern = _build_pq4d_c16_maxsim_lut_kernel(dim, subtract_cb_half_n2=(not use_sb))
+    kern = _build_pq4d_c16_maxsim_kernel(dim, use_scale_bias=use_sb, agg_max=agg_max)
+    lut_grid_x = ((g * 16 + 255) // 256) * 256
+    n_tg = (n_docs + 3) // 4
+    acc = None
+    nan_mx = mx.array(float("nan"), dtype=mx.float32)  # guard: allow-fp32
+    neg_inf_mx = mx.array(-1e30, dtype=mx.float32)  # guard: allow-fp32
+    for st in range(0, total_q, 16):
+        ed = min(st + 16, total_q)
+        q_pad, qt = _pad_q16_mx(mx, q_c_rot[st:ed])
+        qc_pad, _ = _pad_q16_mx(mx, q_const[st:ed])
+        lut_inputs = [q_pad, codebook_f32] if use_sb else [q_pad, codebook_f32, cb_half_n2]
+        (t_t_f32,) = lut_kern(  # guard: allow-fp32
+            inputs=lut_inputs,
+            output_shapes=[(g, 16, 16)],
+            output_dtypes=[mx.float32],
+            grid=(lut_grid_x, 1, 1),
+            threadgroup=(256, 1, 1),
+        )
+        q_param = mx.array([qt], dtype=mx.uint32)
+        k_inputs = [t_t_f32, qc_pad, codes_packed_u32, doc_offsets_i32, q_param]
+        if use_sb:
+            k_inputs.append(scale_bias_f16)
+        (part,) = kern(  # guard: allow-fp32
+            inputs=k_inputs,
+            output_shapes=[(n_docs,)],
+            output_dtypes=[mx.float32],
+            grid=(n_tg * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+        )
+        if acc is None:
+            acc = part
+        elif agg_max:
+            comb = mx.where(mx.isnan(acc) | mx.isnan(part), nan_mx, mx.maximum(acc, part))
+            acc = mx.where(nonempty, comb, neg_inf_mx)
+        else:
+            acc = mx.where(nonempty, acc + part, neg_inf_mx)
+    assert acc is not None
+    if agg == "mean" and total_q > 1:
+        acc = mx.where(nonempty, acc / mx.array(float(total_q), dtype=mx.float32), neg_inf_mx)  # guard: allow-fp32
+    return acc
 
 
 @lru_cache(maxsize=32)
