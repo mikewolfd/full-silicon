@@ -75,6 +75,31 @@ with open_vpack_v3(index_path) as index:
     )
 ```
 
+### Batched dense search with E8Q C4
+
+Choose `codec="e8q_c4"` when building a dense index to store each block of eight coordinates in four bits. The optional FP16 vectors let search refine the top candidates. The codec supports single queries and batches on Metal, plus a NumPy CPU path. Tune `rerank_top_r` against held-out queries from your corpus.
+
+```python
+from fast_shared.vpack_compressed import open_vpack_v3, write_vpack_v3
+
+write_vpack_v3("passages.vpack", passage_embeddings, codec="e8q_c4")
+with open_vpack_v3("passages.vpack") as index:
+    ids, scores = index.search_dense(
+        query_batch, k=10, rerank_top_r=281, use_metal=True
+    )
+```
+
+The public Metal search returned identical top-10 hit counts for C4 and `pq4d_c16` on 512 queries, using four CPU threads and worker headroom. The table shows median paired throughput ratios for **batches of 16**. Each arm used adjacent rerank depths calibrated on these evaluation batches. The example depth of 281 comes from the 250K M5 fixture. [Paired throughput, exact depths and per-round results](../../docs/benchmarks/vpack_public_e8q_c4_matched_b16_headroom.json)
+
+| Corpus | Mac | C4 / PQ at 99.00% recall | C4 / PQ at 99.51% recall |
+| --- | --- | ---: | ---: |
+| 20K FiQA, 512D | M4 Pro | 1.29× | 1.13× |
+| 20K FiQA, 512D | M5 | 1.22× | 1.06× |
+| 250K MS MARCO, 1024D | M4 Pro | 1.61× | 1.55× |
+| 250K MS MARCO, 1024D | M5 | 1.62× | 1.54× |
+
+With one record ID per passage and inline FP16 refinement, the 20K × 512D v3 file measured 21.44 MB for C4 and 22.08 MB for PQ4D. At 250K × 1024D, the files measured 532.01 MB and 548.01 MB. File sizes include the packed codes, lookup data, mappings and header.
+
 ## Core capabilities
 
 | Capability | Module | What it provides |

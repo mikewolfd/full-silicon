@@ -11,8 +11,6 @@ import time
 import mlx.core as mx
 import numpy as np
 from fast_shared import vpack_compressed as vp
-from metal import MetalC4
-from screen import C4Index, c4
 
 BATCH = 16
 NQ = 512
@@ -25,6 +23,9 @@ def sha(array):
 
 def indexes(docs, tmp):
     """Stream the rotation to disk so the 250K build fits on the smaller Mac."""
+    from metal import MetalC4
+    from screen import C4Index, c4
+
     n, dim = docs.shape
     normed = np.memmap(tmp / "normed", mode="w+", shape=docs.shape, dtype=np.float32)
     for start in range(0, n, STEP):
@@ -104,7 +105,7 @@ def plans(index, batches, truth, targets):
     return result
 
 
-def run(dataset):
+def run(dataset, *, build_indexes=indexes):
     cache = Path.home() / ".cache/fast-silicon"
     if dataset == "fiqa":
         root = cache / "vpack_fiqa/eg2"
@@ -119,7 +120,7 @@ def run(dataset):
     assert len(qs) == NQ and len(docs) == n
     mx.set_cache_limit(128 << 20)
     with tempfile.TemporaryDirectory() as temp:
-        engines = indexes(docs, Path(temp))
+        engines = build_indexes(docs, Path(temp))
     truth = truth_ids(qs, engines["pq"].rerank_fp16)
     hashes = dict(corpus=sha(docs), queries=sha(qs), truth=sha(truth))
     batches = qs.reshape(-1, BATCH, qs.shape[-1])
