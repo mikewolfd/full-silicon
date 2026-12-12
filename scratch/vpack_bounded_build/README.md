@@ -32,3 +32,15 @@ M4 Pro measurements include direct original-versus-bounded comparisons at 250K F
 Run `measure.py` with `BUILD_ROWS` and `BUILD_PRECISION` under a four-thread fast-worker benchmark on a machine with the pinned fixture. It opens the source NPY file read-only, calls `CompressedVPackIndex.build` with Metal encoding, PQ4D and eight fitting iterations, and hashes the output. Each JSON receipt contains the corpus hash, worker bundle and command digests, swap, physical footprint and per-array SHA-256 digests. The million-row in-memory outputs contain 1,414,004,352 bytes with packed10 or 2,180,004,352 with FP16. The separate v3 writer adds file headers and record IDs.
 
 The original source is `f7212241bc91682f25224c3b677cda48f5df9842`. The bounded version is `62681dab49467dc7a3ab4c0214326e4bf9d68fe0`. It retains the same random sample of 65,536 four-coordinate blocks and seeded centroid fitting. Bounded preprocessing and encoding write directly into the final output buffers. The small-input and bounded-input paths have byte-for-byte tests for CPU, Metal, both refinement choices, ragged input and zero rows. `staged_legacy.py` reproduces the legacy reference using the original 16,384-row Metal rotation, fitter, and a single temporary 3.82 GiB array.
+
+## Native Linux x86-64 CPU build
+
+On 100K Cohere passages, the original bounded CPU builder changed the FP32 centroids because gathering sparse training rows changed the shape of the OpenBLAS matrix multiplication. The corrected builder rotates the original row groups before gathering the sample. It reproduced all five ordinary FP16 index array hashes on native x86-64.
+
+| CPU build | Seconds | Peak RSS (MiB) | Arrays matching the ordinary build |
+| --- | ---: | ---: | ---: |
+| Ordinary | 14.32 | 1,771 | 5/5 |
+| Previous bounded | 13.27 | 1,028 | 4/5 |
+| Corrected bounded | 17.77 | 1,073 | 5/5 |
+
+Each build ran once in a fresh child process with four threads and headroom. The corrected build reduced peak RSS by 39% and took 24% longer than the ordinary build. [Build times and array hashes](../../docs/benchmarks/vpack_linux_x86_avx2_headroom.json)

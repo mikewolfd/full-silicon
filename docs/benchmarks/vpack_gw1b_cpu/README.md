@@ -33,7 +33,7 @@ PYTHONPATH=packages/fast-shared/src python scratch/vpack_gw1b_cpu/bench.py basel
 
 Apple Silicon and Linux ARM64 select `neon` automatically when the CPU advertises dot-product instructions. An explicit `neon_i8mm` request also requires I8MM support. GW1B uses the same NEON population-count kernel in both libraries. x86-64 dispatch checks CPU features and operating-system vector register support before selecting among SSE4.2, AVX2, AVX-VNNI, AVX-512BW, AVX-512VNNI, and AVX-512VNNI with vector population count. A portable C++ implementation and a NumPy implementation are available.
 
-The two connected hardware benchmark workers are Apple Silicon Macs. The local Linux ARM64 guest runs under Apple’s Virtualization Framework. Rosetta exposes SSE4.2 by default and AVX2 with `ROSETTA_ADVERTISE_AVX=1`. The repository’s native Linux x86-64 CI workflow covers published revisions. This local candidate has no native x86-64 timing receipt.
+The two connected hardware benchmark workers are Apple Silicon Macs. The local Linux ARM64 guest runs under Apple’s Virtualization Framework. Rosetta exposes SSE4.2 by default and AVX2 with `ROSETTA_ADVERTISE_AVX=1`. The repository’s native Linux x86-64 CI workflow covers published revisions. A subsequent native Linux x86-64 run exercised portable C++, SSE4.2 and AVX2 on the same DigitalOcean virtual machine. AVX2 was selected automatically.
 
 The parity harness runs the dense scorer, dense top-k, single and batched MaxSim scorers, and MaxSim top-k. Two or four concurrent callers cycle through dimensions 128, 384, 512, 1,024 and 2,048. It compares every score and ID against the same backend before the change, including repeated dimension switches.
 
@@ -46,3 +46,7 @@ Debian GCC 12 advertises IEEE half precision on AArch64 but accepts the C++ stor
 The GCC compatibility test applies this two-conversion fix to both versions before testing their native score parity. It also checks the new scores against the original NumPy implementation. The real-passage recovery test compares the prior automatic backend with the repaired automatic backend.
 
 On the M4 Pro’s Linux ARM64 guest, automatic dispatch recovered from NumPy to NEON. With 4,096 real passages and the same 128 queries, median public search latency fell from 488.12 to 171.55 microseconds (2.85×). All eight paired rounds improved. The top ten IDs agreed in all 1,280 positions and the largest absolute score difference was 1.20e-7. Both arms ran in the same Linux guest, with the container limited to four virtual CPUs and the Mac worker reserving four cores under headroom. [Linux recovery receipt](linux_gcc_recovery.json)
+
+### Native Linux x86-64 with AVX2
+
+The GW1B scorer with cached dimension tables returned identical ranked IDs and score bits to the previous scorer. Median single-query latencies across rounds were 844 to 724 µs at 512 passages, 1,557 to 1,564 µs at 4,096, and 3,139 to 3,019 µs at 100K. The corresponding median within-round speed ratios were 1.17×, 1.07× and 1.02×. At 4,096 rows the paired statistic and the two independent medians differ in direction. All three native backends also passed concurrent kernel parity checks across five dimensions and five operations. [Per-round latency and parity](../vpack_linux_x86_avx2_headroom.json)

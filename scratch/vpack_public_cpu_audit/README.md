@@ -2,7 +2,7 @@
 
 These probes use the cached Cohere MS MARCO corpus in `$HOME/.cache/fast-silicon/msmarco_cohere_v3_100k_dev1k_v1`. From the repository root, run `python scratch/vpack_public_cpu_audit/prepare_references.py` to extract the older implementations from their recorded Git revisions before creating a worker bundle. Include the generated `old_packing.py`, `previous.py` and `old_writer.txt` in the bundle.
 
-Use the benchmark profile with four cores, four threads and headroom. Set `PYTHONPATH=packages/fast-shared/src:.` and cap BLAS and OpenMP at four threads. Each command writes `result.json` to the worker's current directory.
+Use the benchmark profile with four cores, four threads and headroom. Set `PYTHONPATH=packages/fast-shared/src:.` and cap BLAS and OpenMP at four threads. The Mac probes write `result.json` to the worker's current directory. The native x86 probes write the files listed below.
 
 | Command under `scratch/vpack_public_cpu_audit/` | Measurement |
 | --- | --- |
@@ -10,6 +10,8 @@ Use the benchmark profile with four cores, four threads and headroom. Set `PYTHO
 | `python faiss_matched.py run` | Public PQ4D R64 and FAISS PQ FastScan with FP32 refinement at identical aggregate top-ten recall. FAISS uses the existing peer benchmark environment. |
 | `python pack_check.py` | Query preparation and bit packing on 4,096 real passages. It checks strided inputs, empty batches, and exact search outputs before reporting paired timing. |
 | `python write_probe.py` | V3 writer bytes, elapsed time and temporary allocations for FP16 and packed10, inline and external. Allocation tracing and uninstrumented timing use separate passes. |
+| `python x86_dispatch.py` | Time portable C++, SSE4.2 and AVX2 on identical public indexes in all six backend orders. Writes `x86-dispatch.json`. |
+| `python x86_query_chunks.py` | Search 1,000 queries in chunks of 32 through 1,000 with AVX2. Writes `chunks.json`. |
 
 ## Public CPU search and writer results
 
@@ -20,3 +22,21 @@ On M4 Pro, the same 100K-passage comparison produced 9,938 queries/s for vpack a
 On M5, writing the 100K × 1,024 index with inline FP16 refinement took a median 130.1 ms, down from 170.3 ms. Temporary allocations during the write fell from 221.3 MiB to 2.4 MiB. Inline packed10 writes fell from 181.5 to 146.2 ms and from 148.2 to 2.4 MiB. The probes compared the entire output file by SHA-256 and reopened it. Timing and allocation tracing ran in separate passes. [V3 writer receipts](../../docs/benchmarks/vpack_writer_memory_headroom.json)
 
 On M4 Pro the inline FP16 write fell from 135.5 to 111.2 ms, and inline packed10 fell from 169.0 to 145.2 ms. Temporary allocations fell to 2.4 MiB for both formats on both Macs. [Writer results](../../docs/benchmarks/vpack_writer_memory_headroom.json)
+
+## Native x86-64 CPU search
+
+Automatic dispatch selected AVX2 on the eight-vCPU DigitalOcean machine. The worker used four threads under headroom. Each backend searched the same index. The table gives median call latency across six balanced run orders, in milliseconds. Single-query and batch-16 tests used the same 96 queries. The batch of 1,000 used the full held-out query set.
+
+| Codec | Queries per call | Portable C++ | SSE4.2 | AVX2 |
+| --- | ---: | ---: | ---: | ---: |
+| `pq4d_c16` | 1 | 10.68 | 4.35 | 3.10 |
+| `pq4d_c16` | 16 | 171.45 | 42.16 | 25.02 |
+| `pq4d_c16` | 1,000 | 6,694.16 | 1,000.26 | 438.54 |
+| `gw1b_fwht` | 1 | 7.05 | 3.18 | 2.92 |
+| `gw1b_fwht` | 16 | 136.46 | 30.63 | 26.53 |
+
+All three backends returned identical ranked IDs at all tested shapes. AVX2 changed FP32 score rounding by up to 1.26e-6. The host exposes SSE4.2, AVX2 and F16C. Execution on AVX-VNNI and AVX-512 hardware remains unmeasured here. [Native Linux receipts](../../docs/benchmarks/vpack_linux_x86_avx2_headroom.json)
+
+At 99.51% aggregate recall, PQ4D R64 reached 2,533 queries/s and FAISS PQ FastScan with refinement reached 2,937 queries/s in batches of 1,000. FAISS led in all five paired rounds. The median vpack/FAISS ratio was 0.867×. Both engines searched the same 100K passages and 1,000 queries as the two Mac runs. FAISS mixed two batches at depth 55 and five at depth 56 to match vpack's aggregate top-ten recall exactly. [Corrected build and timing rounds](../../docs/benchmarks/vpack_linux_x86_avx2_headroom.json)
+
+Splitting the same 1,000 queries into smaller public calls reduced throughput on this VM. The median was 2,369 queries/s in one call, 1,602 at 256 queries per call, 1,182 at 128, 831 at 64 and 956 at 32. All chunk sizes returned the same 10,000 ranked IDs and FP32 score bits. These five rotating-order rounds measured vpack alone. [Chunk sweep](../../docs/benchmarks/vpack_linux_x86_avx2_headroom.json)
