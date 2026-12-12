@@ -8,6 +8,7 @@ on:
       - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
+      - "scripts/check_pq4d_x86_spills.py"
       - ".github/workflows/linux-x64-cpu.yml"
   pull_request:
     paths:
@@ -15,6 +16,7 @@ on:
       - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
+      - "scripts/check_pq4d_x86_spills.py"
       - ".github/workflows/linux-x64-cpu.yml"
   workflow_dispatch:
 
@@ -234,6 +236,10 @@ jobs:
                           assert "vpopcntq" not in dis, f"vpopcntq leaked into {cxx_name} {mode}"
                       if mode == "avx2_vnni":
                           assert "zmm" not in dis, f"zmm leaked into {cxx_name} {mode}"
+                  subprocess.run(
+                      [sys.executable, "scripts/check_pq4d_x86_spills.py", "--library", str(tdp / "ret_avx2.so")],
+                      check=True,
+                  )
                   print(f"  PASS {cxx_name} disassembly checks")
           PY
 

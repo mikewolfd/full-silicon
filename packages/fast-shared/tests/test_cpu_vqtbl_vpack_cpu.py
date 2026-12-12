@@ -145,6 +145,29 @@ def test_pq4d_c16_pack_blocks_bit_exact_across_backends(dim: int, n_vecs: int) -
     assert np.array_equal(p_auto, p_np)
 
 
+@pytest.mark.parametrize("dim", [4088, 4096])
+def test_pq4d_lut6_packed_accumulator_carries(dim: int) -> None:
+    # Adjacent bytes contribute different totals. At 4096 dimensions the
+    # largest document's 6-bit sum reaches 64,512 before dequantization.
+    n = 61
+    pattern = np.array([0x00, 0xFF, 0xF0, 0xFF, 0x0F, 0x00, 0xFF], np.uint8)
+    codes = np.resize(pattern, 64).reshape(2, 1, 32)
+    blocks = np.broadcast_to(codes, (2, dim // 8, 32)).copy()
+    queries = np.broadcast_to(np.array([0.5, 1, 2, 4], np.float32)[:, None], (4, dim)).copy()
+    book = np.zeros((16, 4), np.float32)
+    book[15] = 1
+    scale_bias = np.zeros((n, 2), np.float16)
+    scale_bias[:, 0] = 1
+    scores = pq4d_c16_score_dense_fastscan(
+        queries, np.zeros(4, np.float32), book, blocks, scale_bias,
+        num_vectors=n, lut_bits=6, cpu_backend="auto", max_threads=4,
+    )
+    docs = codes.reshape(-1)[:n]
+    groups = ((docs & 15) == 15).astype(np.int32) + ((docs >> 4) == 15)
+    expected = queries[:, :1] * (groups * (dim // 2))
+    np.testing.assert_allclose(scores, expected, rtol=2e-7, atol=0)
+
+
 @pytest.mark.parametrize("dim", [128, 384, 1024])
 @pytest.mark.parametrize("n_vecs", [1, 31, 32, 33, 133])
 @pytest.mark.parametrize("use_scale_bias", [True, False])

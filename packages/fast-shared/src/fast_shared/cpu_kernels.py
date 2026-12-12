@@ -3432,7 +3432,9 @@ static inline void avx2_store_u16_32(__m256i slo, __m256i shi, uint16_t* dst32) 
     _mm_storeu_si128(reinterpret_cast<__m128i*>(dst32 + 24), _mm256_extracti128_si256(shi, 1));
 }
 
-// 32 docs x 4 queries, AVX2 256-bit vpshufb, LUT-6bit 2-step u8 unroll (8 YMM accs -> minimal spills!)
+// Each two-byte step sums four 6-bit lookups (at most 252 per document).
+// Keep adjacent document totals in packed words and keep odd totals separately.
+// The eight accumulators and four nibble masks must fit together in YMM registers.
 static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
     const uint8_t* __restrict__ blk,
     const uint8_t* __restrict__ l0, const uint8_t* __restrict__ l1,
@@ -3441,8 +3443,8 @@ static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
 ) {
     const __m256i m0f = _mm256_set1_epi8(0x0F);
     const __m256i zero = _mm256_setzero_si256();
-    __m256i a0l = zero, a0h = zero, a1l = zero, a1h = zero;
-    __m256i a2l = zero, a2h = zero, a3l = zero, a3h = zero;
+    __m256i packed0 = zero, odd0 = zero, packed1 = zero, odd1 = zero;
+    __m256i packed2 = zero, odd2 = zero, packed3 = zero, odd3 = zero;
     int m = 0;
     for (; m + 2 <= n_bytes; m += 2) {
         const size_t o0 = static_cast<size_t>(m) * 32, o1 = static_cast<size_t>(m + 1) * 32;
@@ -3450,7 +3452,30 @@ static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
         __m256i lo0 = _mm256_and_si256(c0, m0f), hi0 = _mm256_and_si256(_mm256_srli_epi16(c0, 4), m0f);
         __m256i c1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + o1));
         __m256i lo1 = _mm256_and_si256(c1, m0f), hi1 = _mm256_and_si256(_mm256_srli_epi16(c1, 4), m0f);
-        auto st2 = [&](const uint8_t* lq, __m256i& al, __m256i& ah) {
+        auto accumulate_pair = [&](const uint8_t* lq, __m256i& packed, __m256i& odd) {
+#if defined(__GNUC__) || defined(__clang__)
+            // Two early-clobber temporaries bound the live lookup values. GCC
+            // otherwise interleaves queries and spills accumulators in this loop.
+            __m256i tmp, sum;
+            asm volatile(
+                "vbroadcasti128 0(%[lut]), %[sum]\n\t"
+                "vpshufb %[lo0], %[sum], %[sum]\n\t"
+                "vbroadcasti128 16(%[lut]), %[tmp]\n\t"
+                "vpshufb %[hi0], %[tmp], %[tmp]\n\t"
+                "vpaddb %[tmp], %[sum], %[sum]\n\t"
+                "vbroadcasti128 32(%[lut]), %[tmp]\n\t"
+                "vpshufb %[lo1], %[tmp], %[tmp]\n\t"
+                "vpaddb %[tmp], %[sum], %[sum]\n\t"
+                "vbroadcasti128 48(%[lut]), %[tmp]\n\t"
+                "vpshufb %[hi1], %[tmp], %[tmp]\n\t"
+                "vpaddb %[tmp], %[sum], %[sum]\n\t"
+                "vpaddw %[sum], %[packed], %[packed]\n\t"
+                "vpsrlw $8, %[sum], %[tmp]\n\t"
+                "vpaddw %[tmp], %[odd], %[odd]"
+                : [tmp] "=&x"(tmp), [sum] "=&x"(sum), [packed] "+x"(packed), [odd] "+x"(odd)
+                : [lut] "r"(lq + o0), [lo0] "x"(lo0), [hi0] "x"(hi0),
+                  [lo1] "x"(lo1), [hi1] "x"(hi1), "m"(*reinterpret_cast<const uint8_t (*)[64]>(lq + o0)));
+#else
             __m256i ll0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0)));
             __m256i lh0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0 + 16)));
             __m256i s0 = _mm256_add_epi8(_mm256_shuffle_epi8(ll0, lo0), _mm256_shuffle_epi8(lh0, hi0));
@@ -3458,28 +3483,41 @@ static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
             __m256i lh1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o1 + 16)));
             __m256i s1 = _mm256_add_epi8(_mm256_shuffle_epi8(ll1, lo1), _mm256_shuffle_epi8(lh1, hi1));
             __m256i s = _mm256_add_epi8(s0, s1);
-            al = _mm256_add_epi16(al, _mm256_unpacklo_epi8(s, zero));
-            ah = _mm256_add_epi16(ah, _mm256_unpackhi_epi8(s, zero));
+            packed = _mm256_add_epi16(packed, s);
+            odd = _mm256_add_epi16(odd, _mm256_srli_epi16(s, 8));
+#endif
         };
-        st2(l0, a0l, a0h); st2(l1, a1l, a1h); st2(l2, a2l, a2h); st2(l3, a3l, a3h);
+        accumulate_pair(l0, packed0, odd0);
+        accumulate_pair(l1, packed1, odd1);
+        accumulate_pair(l2, packed2, odd2);
+        accumulate_pair(l3, packed3, odd3);
     }
     if (m < n_bytes) {
         const size_t o0 = static_cast<size_t>(m) * 32;
         __m256i c0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + o0));
         __m256i lo0 = _mm256_and_si256(c0, m0f), hi0 = _mm256_and_si256(_mm256_srli_epi16(c0, 4), m0f);
-        auto st1 = [&](const uint8_t* lq, __m256i& al, __m256i& ah) {
+        auto accumulate_tail = [&](const uint8_t* lq, __m256i& packed, __m256i& odd) {
             __m256i ll0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0)));
             __m256i lh0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0 + 16)));
             __m256i s = _mm256_add_epi8(_mm256_shuffle_epi8(ll0, lo0), _mm256_shuffle_epi8(lh0, hi0));
-            al = _mm256_add_epi16(al, _mm256_unpacklo_epi8(s, zero));
-            ah = _mm256_add_epi16(ah, _mm256_unpackhi_epi8(s, zero));
+            packed = _mm256_add_epi16(packed, s);
+            odd = _mm256_add_epi16(odd, _mm256_srli_epi16(s, 8));
         };
-        st1(l0, a0l, a0h); st1(l1, a1l, a1h); st1(l2, a2l, a2h); st1(l3, a3l, a3h);
+        accumulate_tail(l0, packed0, odd0);
+        accumulate_tail(l1, packed1, odd1);
+        accumulate_tail(l2, packed2, odd2);
+        accumulate_tail(l3, packed3, odd3);
     }
-    avx2_store_u16_32(a0l, a0h, out4x32 + 0);
-    avx2_store_u16_32(a1l, a1h, out4x32 + 32);
-    avx2_store_u16_32(a2l, a2h, out4x32 + 64);
-    avx2_store_u16_32(a3l, a3h, out4x32 + 96);
+    // Each packed word accumulated even + 256 * odd modulo 2^16.
+    // Subtraction recovers the even document total before interleaving.
+    auto store_interleaved = [](__m256i packed, __m256i odd, uint16_t* dst) {
+        const __m256i even = _mm256_sub_epi16(packed, _mm256_slli_epi16(odd, 8));
+        avx2_store_u16_32(_mm256_unpacklo_epi16(even, odd), _mm256_unpackhi_epi16(even, odd), dst);
+    };
+    store_interleaved(packed0, odd0, out4x32 + 0);
+    store_interleaved(packed1, odd1, out4x32 + 32);
+    store_interleaved(packed2, odd2, out4x32 + 64);
+    store_interleaved(packed3, odd3, out4x32 + 96);
 }
 
 static FS_NOINLINE void pq4d_blk64_1q_lut6_2u_kernel(
