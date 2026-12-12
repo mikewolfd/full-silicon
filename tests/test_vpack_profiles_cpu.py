@@ -306,3 +306,28 @@ def test_local_rag_uses_quality_choice_even_when_r48_qualifies():
     for chip in ("M4 Pro", "M5"):
         assert fs.vpack_profile("local_rag", chip=chip).depth == 128
         assert fs.vpack_profile("bulk", chip=chip).depth == 48
+
+
+def test_filter_sweep_exercises_the_public_masked_profile_separately(monkeypatch):
+    class Index:
+        def search_dense(self, q, **kw):
+            return kw
+
+    def measure(fn, *args):
+        call = fn(None)
+        if call.get("prefer_masked_scan"):
+            assert call["rerank_top_r"] == 256
+            assert ("allow_mask" in call) != ("allow_ids" in call)
+            return {"native_requested": True}
+        return {"native_requested": False}
+
+    monkeypatch.setattr(profiles, "measure", measure)
+    q = np.ones((128, 1))
+    truth = {(n, profiles.fingerprint(q)): None for n in (128, 10000, 50000)}
+    args = cli.build_parser().parse_args(["profiles", "--group", "filtered"])
+    rows = []
+    profiles.filtered(args, rows.append, Index(), {"precision": "grouped9"}, range(100000), q, truth)
+    fast = [r for r in rows if r["profiles"] == ["filtered_fast"]]
+    assert {r["filter"] for r in fast} == {"mask", "ids"}
+    assert len(fast) == 2 and all(r["allowed"] == 10000 for r in fast)
+    assert all(r["native_requested"] == (r in fast) for r in rows)
