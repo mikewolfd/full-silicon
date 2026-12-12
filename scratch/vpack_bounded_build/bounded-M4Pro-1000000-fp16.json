@@ -1,0 +1,35 @@
+{
+  "job": "job-af26a25c90c5",
+  "chip": "M4 Pro",
+  "bundle_sha256": "e378d3aa54d91836310ae571b7c5284ac40406b5f9904c5c4523bb329d70c626",
+  "command_sha256": "596266bf7af90e5cd0b05a18cd27583d1fbaa8c4272c6ee4fd9743afe6f0d1df",
+  "threads": 4,
+  "worker": {
+    "quiesce_mode": "headroom",
+    "duration_sec": 7.319594167001924,
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "peak_phys_footprint_mib": 2605.818
+  },
+  "result": {
+    "n": 1000000,
+    "dim": 1024,
+    "precision": "fp16",
+    "elapsed_s": 5.232250124998245,
+    "process_high_water_rss_mib": 6364.265625,
+    "mlx_peak_mib": 168.66470336914062,
+    "index_payload_bytes": 2180004352,
+    "sha256": {
+      "mu": "fa8527a054fe5c02130f755c6d7f8fc49e0d3d66318a0b0bcbcbd109ea849336",
+      "codebook": "93618362b519e5346a0744096e32ef52a91430b18da197510dc803f4ac316793",
+      "codes": "4db7a3594fa4960030d726c9afd0e1f3af3232b84f8e42da5ddd6b4ec516b453",
+      "scale_bias": "02aa21036dbcff94f33d275c00b4bb197cc4bff304810279fd8f681612a106eb",
+      "refine_fp16": "7ba393718aa912f79d050322209b570dcfdee81c49aba4682f206cff30e4b62f"
+    },
+    "source": {
+      "corpus.npy": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+      "gt_ids.npy": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4"
+    }
+  }
+}
