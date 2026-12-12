@@ -162,7 +162,7 @@ def validity_matches(row, count):
     """Check the worker totals against the ordered flags before credit is aggregated."""
     flags = row.get("per_item_valid")
     if (not isinstance(flags, list) or len(flags) != count or not count
-            or any(type(flag) is not bool for flag in flags)):
+            or any(not isinstance(flag, bool) for flag in flags)):
         return False
     valid = sum(flags)
     rate = row.get("valid_rate")
