@@ -1801,11 +1801,18 @@ static inline uint32_t bitset_block32_mask(
     return raw & valid_mask;
 }
 
+// AArch64 GCC 12 advertises IEEE binary16 but only accepts __fp16 in C++.
+#if FS_ARM64 && defined(__GNUC__) && !defined(__clang__) && defined(__ARM_FP16_FORMAT_IEEE)
+using FsArmFloat16 = __fp16;
+#elif FS_ARM64 && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+using FsArmFloat16 = _Float16;
+#endif
+
 static inline float fp16_bits_to_f32(uint16_t h) {
 #if FS_X86_64 && FS_ENABLE_F16C
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 #elif FS_ARM64 && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
-    _Float16 f;
+    FsArmFloat16 f;
     std::memcpy(&f, &h, sizeof(f));
     return static_cast<float>(f);
 #else
@@ -2612,7 +2619,7 @@ static inline uint16_t f32_to_fp16_bits(float v) {
 #if FS_X86_64 && FS_ENABLE_F16C
     return static_cast<uint16_t>(_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT), 0));
 #elif FS_ARM64 && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
-    _Float16 f = static_cast<_Float16>(v);
+    FsArmFloat16 f = static_cast<FsArmFloat16>(v);
     uint16_t h = 0;
     std::memcpy(&h, &f, sizeof(h));
     return h;
