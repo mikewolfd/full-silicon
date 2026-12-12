@@ -80,3 +80,34 @@ def test_fused_public_write_append_and_reopen(tmp_path):
         base.search_dense(x[20:24], k=5, use_metal=True),
         optimized.search_dense(x[20:24], k=5, use_metal=True),
     )
+
+
+def test_fused_option_reaches_encoder_from_all_constructors(tmp_path, monkeypatch):
+    from fast_shared import build_compressed_index
+    from fast_shared.refspec_bridge import write_vpack
+
+    rows = embeddings(97)
+    selected = []
+    encoder = vp.encode_e8_2b
+
+    def record(*args, **kwargs):
+        selected.append(kwargs["fused"])
+        return encoder(*args, **kwargs)
+
+    monkeypatch.setattr(vp, "encode_e8_2b", record)
+    empty = vp.CompressedVPackIndex.build(rows[:0], codec="e8_2b", use_metal=False)
+    empty.append(rows, e8_fused_encode=True, use_metal=False)
+    built = build_compressed_index(
+        rows, codec="e8_2b", e8_fused_encode=True, use_metal=False
+    )
+    path = tmp_path / "generic.vpack"
+    write_vpack(path, rows, mode="e8_2b", e8_fused_encode=True, use_metal=False)
+    assert selected == [True, True, True]
+    with vp.open_vpack_v3(path) as mapped:
+        for index in (built, mapped.index):
+            equal(
+                (empty.codes_u32, empty.scale_bias_f16),
+                (index.codes_u32, index.scale_bias_f16),
+            )
+    with pytest.raises(ValueError, match="requires mode=e8_2b"):
+        write_vpack(path, rows, mode="binary_i8", e8_fused_encode=True)
