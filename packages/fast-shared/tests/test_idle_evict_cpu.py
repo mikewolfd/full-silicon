@@ -1291,9 +1291,11 @@ def test_delayed_reap_blocks_duplicate_load_then_recovers(mock_factory_env, monk
             return wait(timeout=timeout)
 
         monkeypatch.setattr(proc, "wait", delayed_wait)
+        mgr._worker.worker_mem = {"phys_footprint_mb": 8192}
         try:
             assert not mgr.evict_now()
             assert mgr.state == "UNLOADED"
+            assert mgr.status()["worker_mem"]["phys_footprint_mb"] == 8192
             with pytest.raises(WorkerCrashError, match="reap"):
                 mgr.ensure_loaded()
             assert mgr.spawn_count == 1
@@ -1301,6 +1303,7 @@ def test_delayed_reap_blocks_duplicate_load_then_recovers(mock_factory_env, monk
             release.set()
         with mgr._cv:
             assert mgr._cv.wait_for(lambda: mgr._reaping_pid is None, timeout=2)
+        assert mgr.status()["worker_mem"] is None
         assert mgr.generate_batch(["after"]).items[0].text == "ECHO:after"
         assert mgr.worker_pid != proc.pid
 

@@ -1411,7 +1411,8 @@ def test_local_batch_pins_node_and_cleans_input_on_submit_failure(tmp_path: Path
 
 
 @pytest.mark.parametrize("state,reaping", [("EVICTING", None), ("UNLOADED", 123)])
-def test_gateway_reserves_capacity_until_exit(state, reaping):
+@pytest.mark.parametrize("cap,slots,estimate,measured", [(16, 1, 4, 4), (10, None, 4, 8), (10, None, 8, 4)])
+def test_gateway_reserves_capacity_until_exit(state, reaping, cap, slots, estimate, measured):
     class Manager:
         def __init__(self, name):
             self.name = name
@@ -1419,22 +1420,24 @@ def test_gateway_reserves_capacity_until_exit(state, reaping):
         def status(self):
             if self.name == "next":
                 return {"state": "UNLOADED"}
-            return {"state": state, "reaping_pid": reaping, "active_requests": 0}
+            return {"state": state, "reaping_pid": reaping, "active_requests": 0,
+                    "worker_mem": {"phys_footprint_mb": measured * 1024}}
 
         def evict_now(self, **kwargs):
             pytest.fail("worker is already stopping")
 
-    coordinator = UmaBudgetCoordinator(max_loaded_models=1, max_uma_bytes=6 * 1024**3)
-    for name in ("previous", "next"):
-        coordinator.register(ModelSpec(name, "chat", "demo", "demo:chat", approx_ram_gb=4), Manager(name))
+    coordinator = UmaBudgetCoordinator(max_loaded_models=slots, max_uma_bytes=cap * 1024**3)
+    for name, size in (("previous", estimate), ("next", 5)):
+        coordinator.register(ModelSpec(name, "chat", "demo", "demo:chat", approx_ram_gb=size), Manager(name))
     with pytest.raises(CapacityExhaustedError):
         coordinator.prepare_for_spawn("next")
-    with pytest.raises(CapacityExhaustedError):
-        coordinator.ensure_headroom_for_external_gb(4)
+    if slots is None:
+        with pytest.raises(CapacityExhaustedError):
+            coordinator.ensure_headroom_for_external_gb(5)
     state, reaping = "UNLOADED", None
     coordinator.prepare_for_spawn("next")
     coordinator.release_spawn("next")
-    coordinator.ensure_headroom_for_external_gb(4)
+    coordinator.ensure_headroom_for_external_gb(5)
 
 
 def test_unified_gateway_lazy_spawn_uma_lru_swap_and_fast_worker_evict_hook(

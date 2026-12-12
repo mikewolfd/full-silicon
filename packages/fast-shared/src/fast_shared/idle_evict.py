@@ -724,6 +724,8 @@ class SubprocessIdleEngineManager:
             worker = self._worker
             live_pid = int(worker.pid) if (worker is not None and worker.proc.poll() is None) else None
             worker_mem = dict(worker.worker_mem) if worker is not None else None
+            if self._state == "EVICTING" or self._reaping_pid is not None:
+                worker_mem = dict(self._last_worker_mem or {})
             loaded = bool(self._state == "READY" and live_pid is not None)
             expires_at_epoch: float | None = None
             if loaded and self._idle_unload_sec is not None:
@@ -994,6 +996,15 @@ class SubprocessIdleEngineManager:
             if not handle.intentional_stop.is_set():
                 self._handle_unexpected_worker_exit(handle)
 
+    def _detach_worker_locked(self) -> _WorkerHandle:
+        """Retain the last measured footprint through shutdown and delayed reap."""
+        handle = self._worker
+        assert handle is not None
+        self._last_worker_mem = dict(handle.worker_mem)
+        self._state = "EVICTING"
+        self._worker = None
+        return handle
+
     def _handle_unexpected_worker_exit(self, handle: _WorkerHandle) -> None:
         """Wake all in-flight waiters with ``WorkerCrashError``, reap PID, and reset to ``UNLOADED``."""
         with self._cv:
@@ -1002,8 +1013,7 @@ class SubprocessIdleEngineManager:
                 self._cv.wait()
             if self._worker is not handle:
                 return  # An intentional eviction already owns teardown.
-            self._state = "EVICTING"
-            self._worker = None
+            self._detach_worker_locked()
             self._crash_count += 1
             self._cv.notify_all()
         try:
@@ -1151,6 +1161,7 @@ class SubprocessIdleEngineManager:
 
                 if self._state == "UNLOADED":
                     self._state = "STARTING"
+                    self._last_worker_mem = None
                     self._attempt_seq += 1
                     next_gen = self._generation + 1
                     attempt = _SpawnAttempt(attempt_id=self._attempt_seq)
@@ -1274,9 +1285,7 @@ class SubprocessIdleEngineManager:
                 and self._worker is handle
                 and self._state != "EVICTING"
             ):
-                self._state = "EVICTING"
-                evict_after_close = self._worker
-                self._worker = None
+                evict_after_close = self._detach_worker_locked()
             self._cv.notify_all()
 
         if evict_after_close is not None:
@@ -1893,9 +1902,7 @@ class SubprocessIdleEngineManager:
                 if self._state != "READY" or self._worker is None:
                     return False
                 if self._active_requests == 0:
-                    self._state = "EVICTING"
-                    handle_to_evict = self._worker
-                    self._worker = None
+                    handle_to_evict = self._detach_worker_locked()
                     break
                 if not wait_if_busy:
                     return False
@@ -1937,9 +1944,7 @@ class SubprocessIdleEngineManager:
                     self._cv.wait(timeout=max(self._watchdog_min_sleep_sec, rem))
                     continue
 
-                self._state = "EVICTING"
-                handle_to_evict = self._worker
-                self._worker = None
+                handle_to_evict = self._detach_worker_locked()
 
             if handle_to_evict is not None:
                 t0 = time.perf_counter()
@@ -1969,9 +1974,7 @@ class SubprocessIdleEngineManager:
                 return
             self._closed = True
             if self._worker is not None and self._state != "EVICTING":
-                self._state = "EVICTING"
-                handle_to_stop = self._worker
-                self._worker = None
+                handle_to_stop = self._detach_worker_locked()
             self._cv.notify_all()
 
         if handle_to_stop is not None:

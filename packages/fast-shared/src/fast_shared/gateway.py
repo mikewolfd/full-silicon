@@ -595,7 +595,12 @@ class UmaBudgetCoordinator:
             if not retiring and state != "READY" and mid not in self._admitted_spawns:
                 continue
             stopping |= retiring
-            loaded_bytes += self._estimate_loaded_bytes(self._specs[mid], st)
+            spec = self._specs[mid]
+            footprint = self._estimate_loaded_bytes(spec, st)
+            if retiring:
+                # The last sample may precede allocations made by an in-flight call.
+                footprint = max(footprint, int(spec.approx_ram_gb * 1024**3))
+            loaded_bytes += footprint
             loaded_count += 1
             if not retiring and state == "READY" and int(st.get("active_requests") or 0) == 0:
                 idle.append((float(st.get("last_activity_epoch") or 0.0), mid, mgr))
