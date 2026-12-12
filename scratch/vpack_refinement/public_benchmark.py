@@ -46,27 +46,25 @@ def audit(dim, precision="packed10"):
     return {k: row[k] for k in ("status", "spill_bytes", "const_device_violation")}
 
 
-def grouped_hits(index, queries, truth, depth, metal):
-    hits = []
-    for i in range(0, len(queries), 16):
+def grouped_hits(index, queries, truth, depth, metal, batch_size=16):
+    # A schedule assigns depth per group of 16 incoming queries, even for Q1.
+    hits = np.zeros((len(queries) + 15) // 16, dtype=np.int32)
+    for start in range(0, len(queries), batch_size):
+        end = start + batch_size
         ids, _ = index.search_dense(
-            queries[i : i + 16],
-            k=10,
-            rerank_top_r=depth,
-            use_metal=metal,
-            max_threads=4,
+            queries[start:end], k=10, rerank_top_r=depth, use_metal=metal, max_threads=4
         )
-        hits.append(recall(truth[i : i + 16], ids))
-    return np.asarray(hits)
+        hits[start // 16] += recall(truth[start:end], ids)
+    return hits
 
 
-def calibrate(index, queries, truth, goal, metal):
+def calibrate(index, queries, truth, goal, metal, batch_size=16):
     # The schedule depends only on incoming batch position, never on query or neighbor identity.
     cache = {}
 
     def measure(d):
         if d not in cache:
-            cache[d] = grouped_hits(index, queries, truth, d, metal)
+            cache[d] = grouped_hits(index, queries, truth, d, metal, batch_size)
         return cache[d]
 
     if measure(512).sum() < goal:
@@ -147,7 +145,7 @@ def times(indexes, schedules, queries, metal):
     return ans
 
 
-def run(model, precision="packed10"):
+def inputs(model):
     if model == "msmarco1m":
         hashes = {
             "corpus": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
@@ -185,6 +183,11 @@ def run(model, precision="packed10"):
                 ]
             )
             del docs
+    return raw, queries, truth, hashes
+
+
+def run(model, precision="packed10"):
+    raw, queries, truth, hashes = inputs(model)
     with TemporaryDirectory() as d:
         from contextlib import ExitStack
 
