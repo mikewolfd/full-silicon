@@ -210,16 +210,20 @@ class _LoaderTrace:
         fields = dict(shard=self.shard, component=component, operation=operation,
                       component_bytes=total, new_bytes=0 if tied_head else added)
         self.mark("before." + phase, boundary="before", pending_bytes=sum(self.pending.values()), **fields)
-        yield
         if operation == "partial":
+            yield
             self.pending[component] = total
-        elif not tied_head:
-            self.pending.pop(component, None)
+        else:
+            # Final materialization can also eval a single dict of parameters.
+            # Restore the loader's original binding for all calls inside it.
+            with patch.object(self.loader, "mx", self.mx):
+                yield
+            if not tied_head:
+                self.pending.pop(component, None)
         self.mark(phase, boundary="after", pending_bytes=sum(self.pending.values()), **fields)
 
     def eval(self, *args, **kwargs):
-        # Only the existing partial-component call takes a single dictionary.
-        # Forward final module evaluations with their original array arguments.
+        # Final materializations bypass this proxy inside measure().
         if len(args) != 1 or not isinstance(args[0], dict):
             return self.mx.eval(*args, **kwargs)
         matches = {self.components[id(a)] for a in args[0].values() if id(a) in self.components}

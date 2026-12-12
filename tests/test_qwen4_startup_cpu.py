@@ -326,3 +326,21 @@ def test_tied_head_counts_input_bytes_once(monkeypatch):
     assert [(r["operation"], r["new_bytes"]) for r in timeline.events if r.get("boundary") == "after"] == [
         ("head", 0), ("complete", 9),
     ]
+
+
+def test_single_parameter_dictionary_in_final_materialization(monkeypatch):
+    _, _, timeline = make_timeline(monkeypatch)
+    module, calls = fake_checkpoint(monkeypatch)
+    loader = module._checkpoint
+    # _materialize calls mx.eval(*[module.parameters()]) without packed groups.
+    loader._complete = lambda model, component, values: loader.mx.eval(dict(values))
+    loader._finish_head = lambda model, values, names: loader.mx.eval({"new": SimpleNamespace(nbytes=7)})
+    toy_load(loader)
+    control = calls.copy()
+    calls.clear()
+    with startup.loader_events(timeline.mark):
+        toy_load(loader)
+    assert calls == control
+    assert [e["operation"] for e in timeline.events if e.get("boundary") == "after"] == [
+        "partial", "complete", "head",
+    ]
