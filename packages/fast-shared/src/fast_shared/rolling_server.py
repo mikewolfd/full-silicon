@@ -3775,8 +3775,20 @@ class ContinuousStreamingDispatcher:
                 removed_from_pending = True
             self._cv.notify_all()
         if removed_from_pending:
-            req.slot_released.set()
-            req.ticket.release()
+            self._release_slot(None, req)
+        elif threading.current_thread() is not self._worker:
+            # The IPC worker must not acknowledge cancellation while a GPU step
+            # still owns the slot. The parent enforces its usual teardown timeout.
+            req.slot_released.wait()
+
+    def _release_slot(self, sid: int | None, req: _StreamRequest) -> None:
+        if sid is not None:
+            try:
+                self.backend.release_slot(sid)
+            except Exception:
+                pass
+        req.ticket.release()
+        req.slot_released.set()
 
     def _finish_slot_locked(
         self,
@@ -3799,7 +3811,6 @@ class ContinuousStreamingDispatcher:
         if error is not None:
             req.out_queue.put(error)
         req.out_queue.put(_STREAM_EOF)
-        req.slot_released.set()
 
     def _reap_cancelled_slots(self) -> list[tuple[int, _StreamRequest]]:
         reaped: list[tuple[int, _StreamRequest]] = []
@@ -3823,14 +3834,7 @@ class ContinuousStreamingDispatcher:
                 reaped.append((sid, req))
 
         for sid, req in reaped:
-            if sid >= 0:
-                try:
-                    self.backend.release_slot(sid)
-                except Exception:
-                    pass
-            else:
-                req.slot_released.set()
-            req.ticket.release()
+            self._release_slot(sid if sid >= 0 else None, req)
         return reaped
 
     def _emit_step_outputs(
@@ -3887,11 +3891,7 @@ class ContinuousStreamingDispatcher:
                         self._finish_slot_locked(sid, req, cancelled=was_cancelled)
                 self._cv.notify_all()
             for sid, req, _ in completed:
-                try:
-                    self.backend.release_slot(sid)
-                except Exception:
-                    pass
-                req.ticket.release()
+                self._release_slot(sid, req)
 
     def _worker_loop(self) -> None:
         was_busy = False
@@ -3917,12 +3917,15 @@ class ContinuousStreamingDispatcher:
                 # (with RadixFlow state-ready traversal when enabled or explicit prefix keys present).
                 waiting_for_external_producer = False
                 if self._pending and self._free_slots and not self._closed:
-                    live_pending = [r for r in self._pending if not r.cancelled.is_set()]
-                    dead_pending = [r for r in self._pending if r.cancelled.is_set()]
-                    for dead in dead_pending:
-                        dead.finished = True
-                        self._cancelled_total += 1
-                        dead.slot_released.set()
+                    live_pending = []
+                    for req in self._pending:
+                        # External cancellation can race this partition.
+                        if req.cancelled.is_set():
+                            req.finished = True
+                            self._cancelled_total += 1
+                            dead_pending.append(req)
+                        else:
+                            live_pending.append(req)
 
                     ext_inflight: set[str] = set()
                     ext_fn = getattr(self.backend, "inflight_prefix_keys", None)
@@ -3994,11 +3997,10 @@ class ContinuousStreamingDispatcher:
                     active_pairs = sorted(self._active.items(), key=lambda kv: kv[0])
                 elif waiting_for_external_producer and not admit_pairs and not self._active and not self._closed:
                     self._cv.wait(timeout=0.005)
-                    continue
 
             # Release SALT tickets for dropped pending requests outside `self._cv` to preserve lock ordering.
             for dead in dead_pending:
-                dead.ticket.release()
+                self._release_slot(None, dead)
 
             # Step A: Prefill newly admitted length-compatible group (emits token 0 immediately).
             if admit_pairs:
@@ -4063,16 +4065,12 @@ class ContinuousStreamingDispatcher:
 
     def _fail_slots(self, pairs: Sequence[tuple[int, _StreamRequest]], exc: BaseException) -> None:
         with self._cv:
-            for sid, req in pairs:
-                if self._active.get(sid) is req:
-                    self._finish_slot_locked(sid, req, cancelled=False, error=exc)
+            active = [(sid, req) for sid, req in pairs if self._active.get(sid) is req]
+            for sid, req in active:
+                self._finish_slot_locked(sid, req, cancelled=False, error=exc)
             self._cv.notify_all()
-        for sid, req in pairs:
-            try:
-                self.backend.release_slot(sid)
-            except Exception:
-                pass
-            req.ticket.release()
+        for sid, req in active:
+            self._release_slot(sid, req)
 
     def reset_backend_cache(self) -> None:
         """Release backend KV cache buffers when idle (used by ``IdleEvictionManager``)."""
@@ -4093,14 +4091,13 @@ class ContinuousStreamingDispatcher:
                 req.finished = True
                 req.out_queue.put(RuntimeError("ContinuousStreamingDispatcher closed"))
                 req.out_queue.put(_STREAM_EOF)
-                req.slot_released.set()
             for sid, req in list(self._active.items()):
                 req.cancelled.set()
                 active_drop.append((sid, req))
             self._cv.notify_all()
 
         for req in pending_drop:
-            req.ticket.release()
+            self._release_slot(None, req)
 
         self._worker.join(timeout=timeout)
         with self._engine_lock:

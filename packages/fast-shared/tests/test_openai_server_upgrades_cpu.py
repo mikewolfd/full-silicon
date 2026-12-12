@@ -22,10 +22,12 @@ import pytest
 
 from fast_shared.prefix_tree import PrefixTree
 from fast_shared.server import (
+    ChatMicroBatcher,
     ManagedHTTPServer,
     OpenAIChatAdapter,
     UnifiedOpenAIServer,
     canonicalize_openai_tools,
+    iter_chat_sse_events,
     make_chat_handler,
 )
 
@@ -403,6 +405,58 @@ def test_openai_native_tools_and_legacy_engine_compat_and_fail_closed() -> None:
             },
         )
         assert st_bad_cc == 400
+
+
+@pytest.mark.parametrize("prompts", [False, True])
+def test_microbatcher_validates_direct_options_before_filtering(prompts: bool) -> None:
+    calls = []
+
+    class Strict:
+        def generate_batch(self, inputs, *, max_tokens, temperature, top_p, seed):
+            calls.append(inputs)
+            return SimpleNamespace(items=[SimpleNamespace(text="BANANA")])
+
+    batcher = ChatMicroBatcher(Strict())
+    submit = batcher.submit_prompts if prompts else batcher.submit
+    inputs = ["hi"] if prompts else [{"role": "user", "content": "hi"}]
+    defaults = dict(json_schema=None, max_tokens=20, temperature=0.0, top_p=1.0, seed=42)
+    for unsupported in (
+        {"stop": ["NANA"]}, {"json_schema": {"type": "object"}}, {"top_k": 3},
+        {"reasoning_effort": "high"}, {"enable_thinking": False, "thinking_budget_tokens": 512},
+        {"use_chat_template": False}, {"whitespace_flexible": True}, {"tool_choice": "required"},
+    ):
+        with pytest.raises(ValueError):
+            submit(inputs, **{**defaults, **unsupported})
+    assert not calls
+    submit(inputs, **defaults)
+    assert len(calls) == 1
+
+
+def test_completed_chat_sse_item_honors_text_stops() -> None:
+    item = SimpleNamespace(text="BANANA", finish_reason="length", prompt_tokens=1, completion_tokens=2)
+    stats = {}
+    chunks = list(iter_chat_sse_events("model", item, stats_out=stats, stop_sequences=["NANA"]))
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks) == "BA"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert stats["serving"]["stop_matched"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tools_require_a_chat_template(stream: bool) -> None:
+    engine = _FakePrefixEngine(accept_tools=True, accept_session_id=False)
+    adapter = OpenAIChatAdapter(engine, model_name="test")
+    request = {
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+        "messages": [{"role": "user", "content": "hello"}],
+        "use_chat_template": False,
+        "stream": stream,
+    }
+    status, err, is_stream = adapter.handle_chat_completion(request)
+    assert status == 400 and not is_stream
+    assert "use_chat_template" in err["error"]["message"]
+    assert not engine.calls
+    status, _, _ = adapter.handle_chat_completion({**request, "tool_choice": "none"})
+    assert status == 200 and not engine.calls[-1]["tools"]
 
 
 def test_unified_openai_server_lifecycle_routes_and_telemetry() -> None:
