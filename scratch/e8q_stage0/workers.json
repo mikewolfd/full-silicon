@@ -1,0 +1,110 @@
+{
+  "receipt.json": {
+    "job_id": "job-119e4c732b24",
+    "state": "succeeded",
+    "queue": "gpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 1254.438,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "reference_quality.json": {
+    "job_id": "job-49e3bdaa929d",
+    "state": "succeeded",
+    "queue": "cpu",
+    "quiesce_mode": "none",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 1559.158,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "metal_eg2_20k.json": {
+    "job_id": "job-0c4ed5f12160",
+    "state": "succeeded",
+    "queue": "gpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 774.001,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "cpu_eg2_20k.json": {
+    "job_id": "job-ffada3794d29",
+    "state": "succeeded",
+    "queue": "vc72-cpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 485.391,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "cpu_binary_20k.json": {
+    "job_id": "job-d2cb16248201",
+    "state": "succeeded",
+    "queue": "vc72-cpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 388.609,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "cpu_cohere_250k.json": {
+    "job_id": "job-5fd47f84b526",
+    "state": "succeeded",
+    "queue": "vc72-cpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 4800.531,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "cpu_binary_250k.json": {
+    "job_id": "job-3499f5db8fa1",
+    "state": "succeeded",
+    "queue": "vc72-cpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 6948.609,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "metal_cohere_250k.json": {
+    "job_id": "job-eb2d1d4c2138",
+    "state": "succeeded",
+    "queue": "gpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 6258.302,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  },
+  "c8-m4pro.json": {
+    "job_id": "job-4ddc9687a598",
+    "state": "succeeded",
+    "queue": "vc72-cpu",
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "peak_phys_footprint_mib": 1319.094,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "chip": "M4 Pro",
+    "cpu_cores": 4
+  }
+}
