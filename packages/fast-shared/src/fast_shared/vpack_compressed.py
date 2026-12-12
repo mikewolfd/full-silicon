@@ -2996,7 +2996,7 @@ class CompressedVPackIndex:
             out = np.array(sc_all, dtype=np.float32)
             return out[0] if was_1d else out
 
-        q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+        q_rot, q_sq, q_const = _rotate_query_cpu(
             q2, self.mu_f32, self._r1_f32, self._r2_f32
         )
         if self.codec == "gw1b_fwht":
@@ -3007,6 +3007,8 @@ class CompressedVPackIndex:
                     q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, self.dim
                 )
             else:
+                q_bits = pack_sign_bits_u32(q_rot)
+                q_norm = np.sqrt(q_sq)
                 out = gw1b_score_dense_cpu(
                     q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, self.dim, use_fastscan=fastscan
                 )
@@ -3158,7 +3160,7 @@ class CompressedVPackIndex:
             assert self.codebook_f32 is not None
             packed = self._get_pq4d_fastscan_blocks()
             q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q_flat, self.mu_f32, self._r1_f32, self._r2_f32
             )
             out = pq4d_c16_score_maxsim_fastscan(
@@ -3193,7 +3195,7 @@ class CompressedVPackIndex:
         elif fastscan and self.codec == "gw1b_fwht" and eff_qbits == 4:
             assert self.norms_f16 is not None
             q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q_flat, self.mu_f32, self._r1_f32, self._r2_f32
             )
             q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
@@ -3211,7 +3213,7 @@ class CompressedVPackIndex:
         elif fastscan and self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
             q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q_flat, self.mu_f32, self._r1_f32, self._r2_f32
             )
             out = e8_2b_score_maxsim_fastscan(
@@ -3226,7 +3228,7 @@ class CompressedVPackIndex:
         elif fastscan and self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q_flat, self.mu_f32, self._r1_f32, self._r2_f32
             )
             out = l5_r4_score_maxsim_fastscan(
@@ -3316,7 +3318,7 @@ class CompressedVPackIndex:
                     row0 = np.where(valid_sub, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
                     return np.ascontiguousarray(np.broadcast_to(row0[None, :], (n_q, n_allowed)).copy(), dtype=np.float32)
                 q_flat = np.ascontiguousarray(q_3d.reshape(n_q * qt, self.dim), dtype=np.float32)
-                q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+                q_rot, q_sq, q_const = _rotate_query_cpu(
                     q_flat, self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 if self.codec == "gw1b_fwht":
@@ -3335,6 +3337,8 @@ class CompressedVPackIndex:
                             doc_ids=allowed_docs,
                         )
                     else:
+                        q_bits = pack_sign_bits_u32(q_rot)
+                        q_norm = np.sqrt(q_sq)
                         full_sc = gw1b_1bq_score_maxsim_fast(
                             q_bits.reshape(n_q, qt, self.dim // 32),
                             q_norm.reshape(n_q, qt),
@@ -3412,7 +3416,7 @@ class CompressedVPackIndex:
                     row0 = np.where(valid_sub, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
                     return np.ascontiguousarray(np.broadcast_to(row0[None, :], (n_q, n_allowed)).copy(), dtype=np.float32)
                 q_flat = np.ascontiguousarray(q_3d.reshape(n_q * qt, self.dim), dtype=np.float32)
-                q_rot, _, _, q_const = prepare_queries_cpu(
+                q_rot, _, q_const = _rotate_query_cpu(
                     q_flat, self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 return pq4d_c16_score_maxsim_fastscan(
@@ -3443,11 +3447,11 @@ class CompressedVPackIndex:
             qt = int(q_2d.shape[0])
             if qt == 0:
                 return np.where(valid_sub, np.float32(0.0), np.float32(-1e30)).astype(np.float32)
-            q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+            q_rot, q_sq, q_const = _rotate_query_cpu(
                 q_2d, self.mu_f32, self._r1_f32, self._r2_f32
             )
             tok_sc = self._score_dense_subset_cpu(
-                q_rot, q_bits, q_norm, q_const, flat_toks, query_bits=eff_qbits, fastscan=fastscan
+                q_rot, q_sq, q_const, flat_toks, query_bits=eff_qbits, fastscan=fastscan
             )
             return _maxsim_aggregate_with_mode_cpu(tok_sc, sub_offsets, agg=agg)
 
@@ -3762,7 +3766,7 @@ class CompressedVPackIndex:
             assert self.codebook_f32 is not None
             packed = self._get_pq4d_fastscan_blocks()
             q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q_flat, self.mu_f32, self._r1_f32, self._r2_f32
             )
             out = pq4d_c16_score_maxsim_fastscan(
@@ -3796,7 +3800,7 @@ class CompressedVPackIndex:
         if fastscan and self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
             q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q_flat, self.mu_f32, self._r1_f32, self._r2_f32
             )
             out = e8_2b_score_maxsim_fastscan(
@@ -3811,7 +3815,7 @@ class CompressedVPackIndex:
         if fastscan and self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             q_flat = np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32)
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q_flat, self.mu_f32, self._r1_f32, self._r2_f32
             )
             out = l5_r4_score_maxsim_fastscan(
@@ -3839,8 +3843,7 @@ class CompressedVPackIndex:
     def _score_dense_subset_cpu(
         self,
         q_rot: np.ndarray,
-        q_bits: np.ndarray,
-        q_norm: np.ndarray,
+        q_sq: np.ndarray,
         q_const: np.ndarray,
         subset_ids: np.ndarray,
         *,
@@ -3860,6 +3863,8 @@ class CompressedVPackIndex:
                     q_planes, q_delta, q_const, sub_codes, sub_norms, self.dim,
                     cpu_backend=cpu_backend, max_threads=max_threads,
                 )
+            q_bits = pack_sign_bits_u32(q_rot)
+            q_norm = np.sqrt(q_sq)
             return gw1b_score_dense_cpu(
                 q_bits, q_norm, q_const, sub_codes, sub_norms, self.dim, use_fastscan=fastscan,
                 cpu_backend=cpu_backend, max_threads=max_threads,
@@ -3938,11 +3943,11 @@ class CompressedVPackIndex:
 
         # Sparse CPU filter: score ONLY allowed_ids in O(n_allowed)
         if mx is None and (n_allowed * 4 <= n_vecs or n_allowed <= 2048):
-            q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+            q_rot, q_sq, q_const = _rotate_query_cpu(
                 q2, self.mu_f32, self._r1_f32, self._r2_f32
             )
             sub_stage1 = self._score_dense_subset_cpu(
-                q_rot, q_bits, q_norm, q_const, allowed_ids, query_bits=query_bits,
+                q_rot, q_sq, q_const, allowed_ids, query_bits=query_bits,
                 cpu_backend=cpu_backend, max_threads=max_threads,
             )
             for qi in range(q_n):
@@ -3980,7 +3985,7 @@ class CompressedVPackIndex:
                 pq_fn = pq4d_c16_topk_dense_fastscan
             if _fn_accepts_kwarg(pq_fn, "allow_bitset"):
                 assert self.codebook_f32 is not None
-                q_rot, _, _, q_const = prepare_queries_cpu(
+                q_rot, _, q_const = _rotate_query_cpu(
                     q2, self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 cand_ids_all, cand_sc_all = pq_fn(
@@ -4017,7 +4022,7 @@ class CompressedVPackIndex:
             gw1b_4bq_topk_dense_fast, "allow_bitset"
         ):
             assert self.norms_f16 is not None
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q2, self.mu_f32, self._r1_f32, self._r2_f32
             )
             q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
@@ -4086,7 +4091,7 @@ class CompressedVPackIndex:
 
         if mx is None and self.codec in ("l5_r4", "e8_2b"):
             assert self.scale_bias_f16 is not None
-            q_rot, _, _, q_const = prepare_queries_cpu(
+            q_rot, _, q_const = _rotate_query_cpu(
                 q2, self.mu_f32, self._r1_f32, self._r2_f32
             )
             if self.codec == "l5_r4":
@@ -4446,7 +4451,7 @@ class CompressedVPackIndex:
                 stage1_k = eff_r if rr_store is not None else eff_k
                 c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
                 for qi in range(n_q):
-                    q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+                    q_rot, q_sq, q_const = _rotate_query_cpu(
                         q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                     )
                     if self.codec == "gw1b_fwht":
@@ -4466,6 +4471,8 @@ class CompressedVPackIndex:
                                 doc_ids=allowed_docs,
                             )
                         else:
+                            q_bits = pack_sign_bits_u32(q_rot)
+                            q_norm = np.sqrt(q_sq)
                             c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
                                 q_bits,
                                 q_norm,
@@ -4549,7 +4556,7 @@ class CompressedVPackIndex:
                 else None
             )
             for qi in range(n_q):
-                q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+                q_rot, q_sq, q_const = _rotate_query_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 if sub_packed is not None:
@@ -4567,8 +4574,7 @@ class CompressedVPackIndex:
                 else:
                     tok_sc = self._score_dense_subset_cpu(
                         q_rot,
-                        q_bits,
-                        q_norm,
+                        q_sq,
                         q_const,
                         flat_toks,
                         query_bits=eff_qbits,
@@ -4627,7 +4633,7 @@ class CompressedVPackIndex:
                 ms_extra["polish_top_r"] = max(64, eff_r)
             c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
             for qi in range(n_q):
-                q_rot, _, _, q_const = prepare_queries_cpu(
+                q_rot, _, q_const = _rotate_query_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 c_ids, c_sc = ms_topk_fn(
@@ -4668,7 +4674,7 @@ class CompressedVPackIndex:
             stage1_k = eff_r if rr_store is not None else eff_k
             c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
             for qi in range(n_q):
-                q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+                q_rot, q_sq, q_const = _rotate_query_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 if self.codec == "gw1b_fwht":
@@ -4688,6 +4694,8 @@ class CompressedVPackIndex:
                             allow_bitset=allow_bitset,
                         )
                     else:
+                        q_bits = pack_sign_bits_u32(q_rot)
+                        q_norm = np.sqrt(q_sq)
                         c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
                             q_bits,
                             q_norm,
@@ -5345,7 +5353,7 @@ class CompressedVPackIndex:
             packed = self._get_pq4d_fastscan_blocks() if self.codec == "pq4d_c16" else None
             c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
             for qi in range(n_q):
-                q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
+                q_rot, q_sq, q_const = _rotate_query_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 if self.codec == "gw1b_fwht":
@@ -5356,6 +5364,8 @@ class CompressedVPackIndex:
                             q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, offs, self.dim, k=stage1_k, agg="sum"
                         )
                     else:
+                        q_bits = pack_sign_bits_u32(q_rot)
+                        q_norm = np.sqrt(q_sq)
                         c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
                             q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, offs, self.dim, k=stage1_k, agg="sum"
                         )

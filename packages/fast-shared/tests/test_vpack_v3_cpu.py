@@ -1695,3 +1695,33 @@ def test_cpu_bit_packing_wire_order_on_strided_input() -> None:
     words = pack_sign_bits_u32(x)
     np.testing.assert_array_equal(words[:, 0], np.array([0xFF00FF03] * 2, dtype=np.uint32))
     np.testing.assert_array_equal(words[:, 1:], np.full((2, 3), 0xFF00FF00, dtype=np.uint32))
+
+
+@pytest.mark.parametrize("codec, query_bits", [("gw1b_fwht", 1), ("gw1b_fwht", 4), ("pq4d_c16", 4)])
+def test_cpu_scoring_packs_signs_only_for_one_bit_queries(monkeypatch, codec, query_bits) -> None:
+    from fast_shared import vpack_compressed as vp
+
+    rng = np.random.default_rng(752)
+    docs = rng.normal(size=(64, 128)).astype(np.float32)
+    queries = rng.normal(size=(4, 128)).astype(np.float32)
+    index = vp.CompressedVPackIndex.build(
+        docs, codec=codec, doc_offsets=np.arange(0, 65, 4), include_rerank_fp16=False, use_metal=False
+    )
+    original = vp.pack_sign_bits_u32
+    calls = []
+
+    def pack(values):
+        calls.append(values.shape)
+        return original(values)
+
+    monkeypatch.setattr(vp, "pack_sign_bits_u32", pack)
+    kwargs = dict(query_bits=query_bits, use_metal=False)
+    for search in (
+        lambda: index.score_dense(queries, **kwargs),
+        lambda: index.search_dense(queries, k=4, allow_ids=np.arange(8), max_threads=1, **kwargs),
+        lambda: index.score_maxsim(queries, **kwargs),
+        lambda: index.search_maxsim(queries, k=4, allow_ids=np.arange(8), **kwargs),
+    ):
+        calls.clear()
+        search()
+        assert bool(calls) == (codec == "gw1b_fwht" and query_bits == 1)
