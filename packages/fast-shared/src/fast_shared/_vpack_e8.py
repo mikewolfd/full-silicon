@@ -140,10 +140,13 @@ def encode_e8_2b(
     symmetric: bool = True,
     alpha_grid: tuple[float, ...] = (0.85, 0.95, 1.05, 1.15),
     use_metal: bool | Literal["auto"] | None = "auto",
+    fused: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Encode `(N, D)` centered-rotated vectors into Conway-Sloane `E8-2.0b` codes + FP16 `(scale, bias)`.
 
     Returns `(codes_u32 [N, D // 16], scale_bias_f16 [N, 2])` (`0 B` codebook!).
+    Set `fused=True` to use the guarded Metal encoder on supported normalized
+    default-grid batches. Other shapes, grids and numeric ranges use the stock path.
     """
     arr = np.asarray(d_centered_rot, dtype=np.float32)
     if arr.ndim != 2:
@@ -160,9 +163,15 @@ def encode_e8_2b(
     sb_out = np.empty((n_vecs, 2), dtype=np.float16)
 
     if mx is not None and n_vecs >= 256:
+        fuse_chunks = (fused and symmetric and tuple(alpha_grid) == (0.85, 0.95, 1.05, 1.15)
+                       and dim in (128, 384, 512, 768, 1024))
         for st in range(0, n_vecs, chunk_vecs):
             ed = min(st + chunk_vecs, n_vecs)
             c_n = ed - st
+            if fuse_chunks and np.min(arr[st:ed]) >= -2.0 and np.max(arr[st:ed]) <= 2.0:
+                from ._vpack_e8_encode_metal import encode_chunk
+                codes_out[st:ed], sb_out[st:ed] = encode_chunk(mx, arr[st:ed], alpha_grid)
+                continue
             x = mx.array(arr[st:ed], dtype=mx.float32)  # guard: allow-fp32
             x_n2 = mx.sum(x * x, axis=-1)
             rms = mx.sqrt(x_n2 / float(dim))[:, None] + 1e-12
