@@ -261,7 +261,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             temperature=args.temperature,
             mode=args.mode,
             whitespace_flexible=eff_ws,
-            enable_thinking=bool(args.enable_thinking),
+            enable_thinking=args.enable_thinking,
             reasoning_effort=args.reasoning_effort,
             reasoning_budget=args.reasoning_budget,
         )
@@ -696,7 +696,9 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--mode", choices=("auto", "b1", "batched"), default="auto")
     gn.add_argument("--reasoning-effort", choices=("skip", "none", "low", "medium", "high"), default=None)
     gn.add_argument("--reasoning-budget", type=int, default=None)
-    gn.add_argument("--enable-thinking", action="store_true")
+    thinking = gn.add_mutually_exclusive_group()
+    thinking.add_argument("--enable-thinking", action="store_true", default=None)
+    thinking.add_argument("--disable-thinking", dest="enable_thinking", action="store_false")
     gn.add_argument("--show-reasoning", action="store_true")
     gn.add_argument("--compact-json", action="store_true")
     gn.add_argument("--whitespace-flexible", action=argparse.BooleanOptionalAction, default=None)
@@ -805,6 +807,13 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.func is _cmd_generate:
+        from fast_shared.serving_options import check_requirements
+
+        try:
+            check_requirements(vars(args))
+        except ValueError as exc:
+            parser.error(str(exc))
     warn_if_untested_hardware()
     return int(args.func(args))
 

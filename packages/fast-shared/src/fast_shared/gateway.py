@@ -780,7 +780,9 @@ class UnifiedModelGateway:
                 max_seq_len=spec.context_length,
                 preload=False,
                 python_executable=python_executable,
-                use_rolling_in_worker=(spec.kind == "chat"),
+                # Qwen3.5 uses its native batch grammar for buffered streams.
+                # Qwen4's native stream also handles reasoning and tool parsing.
+                use_rolling_in_worker=spec.kind == "chat" and spec.package not in ("fast_qwen3", "fast_qwen4"),
                 prefix_disk_dir=sub_disk_dir,
                 prefix_disk_budget_mb=prefix_disk_budget_mb,
                 before_spawn_hook=self.coordinator.make_before_spawn_hook(spec.model_id),

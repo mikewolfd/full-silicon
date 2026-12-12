@@ -52,6 +52,7 @@ from fast_shared.grammar import (
 )
 from fast_shared.hw_check import host_phys_memory_gib
 from fast_shared.prefix_tree import ROOT_KEY, chain_key
+from fast_shared.serving_options import buffered_chunk, check_requirements, checked_kwargs, receive_chunk
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -487,6 +488,42 @@ class RollingSlotBackend(Protocol):
         ...
 
 
+def _rolling_matcher(grammar: Any, limit: int) -> tuple[Any, list[int]]:
+    upfront = [int(t) for t in (getattr(grammar, "upfront_ff", ()) or ())]
+    if len(upfront) <= limit:
+        return grammar.new_matcher(), upfront
+    # The default matcher has already consumed the entire forced prefix.
+    matcher = grammar.new_matcher(consume_upfront=False)
+    if limit > 0:
+        matcher.consume_tokens(upfront[:limit])
+    return matcher, upfront
+
+
+def _upfront_finish(req: PreparedStreamRequest) -> str | None:
+    if req.max_tokens <= 0 or len(req.upfront_tokens) > req.max_tokens:
+        return "length"
+    if req.matcher is not None and req.matcher.is_stopped():
+        return "stop" if getattr(req.matcher, "is_accepting", lambda: True)() else "length"
+    return "length" if len(req.upfront_tokens) == req.max_tokens else None
+
+
+def _consume_forced(matcher: Any, remaining: int, stops: frozenset[int] = frozenset()) -> tuple[list[int], str | None]:
+    """Advance the grammar only over the suffix that can actually be returned."""
+    forced = (matcher.compute_ff_tokens() or ()) if remaining > 0 else ()
+    taken: list[int] = []
+    for token in forced[:remaining]:
+        if token in stops:
+            break
+        taken.append(int(token))
+    if taken:
+        matcher.consume_tokens(taken)
+    if len(taken) < len(forced):
+        return taken, "stop" if forced[len(taken)] in stops else "length"
+    if matcher.is_stopped() and getattr(matcher, "is_accepting", lambda: True)():
+        return taken, "stop"
+    return taken, "length" if len(taken) == remaining else None
+
+
 @dataclass
 class _Gemma4SlotState:
     req: PreparedStreamRequest
@@ -683,8 +720,7 @@ class Gemma4RollingSlotBackend:
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                 )
-                matcher = grammar.new_matcher()
-                upfront = list(getattr(grammar, "upfront_ff", ()))
+                matcher, upfront = _rolling_matcher(grammar, max_tokens)
 
         raw_prompt = [int(t) for t in encoded]
         if not raw_prompt and not upfront:
@@ -745,20 +781,12 @@ class Gemma4RollingSlotBackend:
                 st.done = True
                 st.finish_reason = "stop"
             else:
-                st.pending_input.append(orig_id)
-                ff = m.compute_ff_tokens()
-                if ff:
-                    m.consume_tokens(ff)
-                    st.gen_toks.extend(ff)
-                    emitted_ids.extend(int(t) for t in ff)
-                    if m.is_stopped() and m.is_accepting():
-                        st.done = True
-                        st.finish_reason = "stop"
-                    else:
-                        st.pending_input.extend(int(t) for t in ff)
-                if not st.done and len(st.gen_toks) >= st.req.max_tokens:
-                    st.done = True
-                    st.finish_reason = "stop" if (m.is_stopped() and m.is_accepting()) else "length"
+                ff, st.finish_reason = _consume_forced(m, st.req.max_tokens - len(st.gen_toks))
+                st.gen_toks.extend(ff)
+                emitted_ids.extend(ff)
+                st.done = st.finish_reason is not None
+                if not st.done:
+                    st.pending_input.extend(emitted_ids)
 
         delta_txt, st.emitted_chars = flush_utf8_delta(
             self._decode_ids,
@@ -1208,11 +1236,9 @@ class Gemma4RollingSlotBackend:
                 rng=np.random.default_rng(req.seed),
             )
             self._slots[sid] = st
-            if req.max_tokens <= 0 or len(st.gen_toks) >= req.max_tokens:
+            if reason := _upfront_finish(req):
                 st.done = True
-                st.finish_reason = "length" if req.max_tokens <= 0 else (
-                    "stop" if (req.matcher is not None and req.matcher.is_stopped() and req.matcher.is_accepting()) else "length"
-                )
+                st.finish_reason = reason
                 delta_txt, st.emitted_chars = flush_utf8_delta(
                     self._decode_ids, st.gen_toks, st.emitted_chars, final=True
                 )
@@ -1294,6 +1320,8 @@ class Gemma4RollingSlotBackend:
 
         step_out = self._sample_outputs(target_slots, x_in, am_mx)
         for sid, s_out in step_out.items():
+            if self._slots[sid].req.upfront_tokens:
+                s_out.token_ids = tuple(self._slots[sid].req.upfront_tokens) + s_out.token_ids
             s_out.reused_tokens = int(reused_by_slot.get(sid, 0))
         out.update(step_out)
         return out
@@ -1989,18 +2017,20 @@ class Qwen4RollingSlotBackend:
                 r_fn(list(slot_ids))
 
     def _sample_from_streams(self, slot_ids: Sequence[int], last_streams: Any) -> dict[int, SlotStepOutput]:
+        # forward_streams returns unmixed hidden states. The real Qwen4
+        # lm_head_argmax is single-row and returns (hidden, index).
+        mixer = getattr(self.model, "hyper_connection_mixer", None)
+        if callable(mixer):
+            last_streams = mixer(last_streams)
         all_greedy = all(self._slots[sid].req.temperature <= 0.0 for sid in slot_ids)
         argmax_fn = getattr(self.model, "lm_head_argmax", None)
-        if all_greedy and callable(argmax_fn):
+        if all_greedy and callable(argmax_fn) and len(slot_ids) == 1:
             am = argmax_fn(last_streams)
             if isinstance(am, tuple):
-                am = am[0]
-            if not isinstance(am, np.ndarray):
-                import mlx.core as mx
-
-                mx.eval(am)  # guard: allow-eval (Qwen4 greedy rolling argmax)
-            picked = [int(v) for v in am.tolist()]
-            return {sid: self._consume_token(self._slots[sid], tid) for sid, tid in zip(slot_ids, picked)}
+                am = am[1]
+            sid = slot_ids[0]
+            tid = int(am.item()) if hasattr(am, "item") else int(am)
+            return {sid: self._consume_token(self._slots[sid], tid)}
 
         slice_fn = getattr(self.model, "lm_head_slice", None)
         if callable(slice_fn):
@@ -2028,6 +2058,9 @@ class Qwen4RollingSlotBackend:
         return out
 
     def _consume_token(self, st: _GenericSlotState, tid: int) -> SlotStepOutput:
+        remap = getattr(self.engine, "new_to_old", None)
+        if remap is not None:
+            tid = int(remap[tid])
         emitted: tuple[int, ...] = ()
         if tid in self._stop_token_ids:
             st.done = True
@@ -2198,6 +2231,8 @@ class GptOssRollingSlotBackend:
         in_final_channel: bool = False
         prompt_ids_full: list[int] = field(default_factory=list)
         upfront_emitted: bool = False
+        analysis_end: int | None = None
+        answer_start: int | None = None
 
     def __init__(
         self,
@@ -2730,36 +2765,38 @@ class GptOssRollingSlotBackend:
                         st.done = True
                         st.finish_reason = "length"
                     else:
-                        st.pending_input.append(int(orig_id))
-                        ff = list(m.compute_ff_tokens() or ())
-                        if ff:
-                            m.consume_tokens(ff)
-                            rem = max(0, st.req.max_tokens - len(st.gen_toks))
-                            ff_take = [int(t) for t in ff[:rem]]
-                            for t_ff in ff_take:
-                                if t_ff in self._final_stop_token_ids:
-                                    st.done = True
-                                    st.finish_reason = "stop"
-                                    break
-                                st.gen_toks.append(t_ff)
-                                st.last_tok = t_ff
-                                emitted.append(t_ff)
-                                st.pending_input.append(t_ff)
-                            if not st.done and m.is_stopped():
-                                st.done = True
-                                st.finish_reason = "stop"
-                            elif not st.done and len(st.gen_toks) >= st.req.max_tokens:
-                                st.done = True
-                                st.finish_reason = "length"
+                        ff, st.finish_reason = _consume_forced(
+                            m, st.req.max_tokens - len(st.gen_toks), self._final_stop_token_ids
+                        )
+                        st.gen_toks.extend(ff)
+                        emitted.extend(ff)
+                        st.last_tok = st.gen_toks[-1]
+                        st.done = st.finish_reason is not None
+                        if not st.done:
+                            st.pending_input.append(int(orig_id))
+                            st.pending_input.extend(ff)
 
+        # Harmony starts inside analysis. Hide the transition tokens and
+        # restart UTF-8 delta tracking when the final answer actually begins.
+        ids = st.gen_toks
+        reasoning = False
+        if self._has_harmony_channels and not st.req.extra.get("started_in_final"):
+            if st.in_final_channel:
+                if st.answer_start is None:
+                    st.answer_start = len(ids)
+                    st.emitted_chars = 0
+                ids = ids[st.answer_start:]
+            else:
+                reasoning = True
+                if st.analysis_end is None and orig_id in (self._end_token_id, self._final_channel_seq[0]):
+                    st.analysis_end = max(0, len(ids) - 1)
+                ids = ids[:st.analysis_end]
         delta_txt, st.emitted_chars = flush_utf8_delta(
-            self._decode_ids,
-            st.gen_toks,
-            st.emitted_chars,
-            final=st.done,
+            self._decode_ids, ids, st.emitted_chars, final=st.done or (reasoning and st.analysis_end is not None),
         )
         return SlotStepOutput(
-            delta_text=delta_txt,
+            delta_text="" if reasoning else delta_txt,
+            reasoning_text=delta_txt if reasoning else "",
             token_ids=tuple(emitted),
             done=st.done,
             finish_reason=st.finish_reason,
@@ -2844,8 +2881,7 @@ class GptOssRollingSlotBackend:
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                 )
-                matcher = grammar.new_matcher()
-                upfront = [int(t) for t in (getattr(grammar, "upfront_ff", ()) or ())]
+                matcher, upfront = _rolling_matcher(grammar, max_tokens)
 
         raw_prompt_len = len(prompt_ids)
         full_prompt = prompt_ids + upfront
@@ -2901,13 +2937,9 @@ class GptOssRollingSlotBackend:
                 prompt_ids_full=list(req.prompt_ids),
             )
             self._slots[sid_i] = st
-            if req.max_tokens <= 0 or len(st.gen_toks) >= req.max_tokens or (
-                req.matcher is not None and req.matcher.is_stopped()
-            ):
+            if reason := _upfront_finish(req):
                 st.done = True
-                st.finish_reason = (
-                    "stop" if (req.matcher is not None and req.matcher.is_stopped()) else "length"
-                )
+                st.finish_reason = reason
                 delta_txt, st.emitted_chars = flush_utf8_delta(
                     self._decode_ids, st.gen_toks, st.emitted_chars, final=True
                 )
@@ -3112,14 +3144,9 @@ class StreamingGeneratorSlotBackend:
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
         call_kw = dict(kwargs)
-        call_kw.update(
-            {
-                "max_tokens": int(max_tokens),
-                "temperature": float(temperature),
-                "top_p": float(top_p),
-                "seed": int(seed),
-            }
-        )
+        call_kw.setdefault("_requested_options", list(kwargs))
+        call_kw.update(max_tokens=int(max_tokens), temperature=float(temperature), top_p=float(top_p), seed=int(seed))
+        call_kw = checked_kwargs(self.engine.generate_chat_stream, call_kw)
         raw_len = len(messages) if isinstance(messages, str) else sum(len(str(m.get("content", ""))) for m in messages)
         return PreparedStreamRequest(
             prompt_ids=[0] * max(1, min(raw_len, 16)),
@@ -3634,6 +3661,52 @@ class ContinuousStreamingDispatcher:
             if self._closed:
                 raise RuntimeError("ContinuousStreamingDispatcher is closed")
 
+        cancel = kwargs.pop("_cancel_event", None)
+        check_requirements(kwargs)
+        backend = self.backend
+        resolve = getattr(self.engine, "resolve_serving_reasoning", None)
+        if isinstance(backend, GptOssRollingSlotBackend) and callable(resolve):
+            opts = dict(kwargs, max_tokens=max_tokens, temperature=temperature, top_p=top_p, seed=seed)
+            effort, budget = resolve(opts)
+            if budget:
+                # In-process adapters need the same native two-pass policy as workers.
+                call_kw = checked_kwargs(self.engine.generate_batch, opts)
+                ticket = self.admission.try_admit(label="buffered_reasoning")
+                try:
+                    with self._engine_lock:
+                        result = self.engine.generate_batch([messages], **call_kw)
+                    return iter((buffered_chunk(result.items[0]),))
+                finally:
+                    ticket.release()
+            kwargs["reasoning_effort"] = effort
+            kwargs.pop("thinking_budget_tokens", None)
+            kwargs.pop("reasoning_budget", None)
+        if not isinstance(backend, StreamingGeneratorSlotBackend):
+            kwargs.pop("_requested_options", None)
+        if isinstance(backend, (Gemma4RollingSlotBackend, GptOssRollingSlotBackend,
+                                Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
+            for key in ("stop", "top_k", "repetition_penalty", "reasoning_budget", "thinking_budget_tokens",
+                        "answer_max_tokens", "preserve_thinking", "batch_size", "tools"):
+                if kwargs.get(key) is not None:
+                    raise ValueError(f"{type(backend).__name__} does not support {key}")
+            if kwargs.get("speculative") or kwargs.get("mode") not in (None, "auto", "gpu"):
+                raise ValueError("Rolling streams require a compatible GPU mode and no speculative drafting")
+            if isinstance(backend, (Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
+                if kwargs.get("json_schema") is not None or kwargs.get("enable_thinking"):
+                    raise ValueError("Qwen slot streaming does not support json_schema or thinking")
+            if kwargs.get("reasoning_effort") is not None and not isinstance(backend, GptOssRollingSlotBackend):
+                raise ValueError("Rolling stream does not support reasoning_effort")
+            if isinstance(backend, GptOssRollingSlotBackend) and kwargs.get("reasoning_effort") not in (
+                None, "skip", "none", "low", "medium", "high"
+            ):
+                raise ValueError("Unsupported GPT-OSS rolling reasoning_effort")
+            if isinstance(backend, GptOssRollingSlotBackend) and kwargs.get("json_schema") is not None and (
+                kwargs.get("enable_thinking") or kwargs.get("reasoning_effort") not in (None, "none", "skip")
+            ):
+                raise ValueError("GPT-OSS rolling streams cannot combine thinking with json_schema")
+            if kwargs.get("compact") is True:
+                kwargs["whitespace_flexible"] = False
+
         ticket = self.admission.try_admit(label="rolling_sse_stream")
         try:
             prepared = self.backend.prepare_request(
@@ -3644,6 +3717,10 @@ class ContinuousStreamingDispatcher:
                 seed=int(seed),
                 kwargs=kwargs,
             )
+            if kwargs.get("json_schema") is not None and isinstance(
+                backend, (Gemma4RollingSlotBackend, GptOssRollingSlotBackend)
+            ) and (prepared.grammar is None or prepared.matcher is None):
+                raise ValueError("Rolling stream failed to attach json_schema grammar")
         except BaseException:
             ticket.release()
             raise
@@ -3664,16 +3741,20 @@ class ContinuousStreamingDispatcher:
                 prepared=prepared,
                 ticket=ticket,
                 prefix_key=rf_key,
+                cancelled=cancel if cancel is not None else threading.Event(),
             )
             self._pending.append(req)
             self._cv.notify_all()
 
-        return self._iter_request_chunks(req)
+        it = self._iter_request_chunks(req)
+        next(it)  # Enter the cleanup scope even if the caller closes before reading.
+        return it
 
     def _iter_request_chunks(self, req: _StreamRequest) -> Iterator[dict[str, Any]]:
         try:
+            yield {}
             while True:
-                item = req.out_queue.get()
+                item = receive_chunk(req.out_queue, cancel=req.cancelled)
                 if item is _STREAM_EOF:
                     break
                 if isinstance(item, BaseException):
@@ -4100,8 +4181,10 @@ class _SubprocessStreamDispatcher:
 
         def _iter_guarded() -> Iterator[dict[str, Any]]:
             completed = False
-            inner = self.engine.generate_chat_stream(messages, **kwargs)
+            inner = None
             try:
+                yield {}
+                inner = self.engine.generate_chat_stream(messages, **kwargs)
                 yield from inner
                 completed = True
             finally:
@@ -4118,7 +4201,9 @@ class _SubprocessStreamDispatcher:
                         self._cancelled_total += 1
                 ticket.release()
 
-        return _iter_guarded()
+        it = _iter_guarded()
+        next(it)  # Ensure close() before first output releases the ticket.
+        return it
 
     def stats(self) -> dict[str, Any]:
         in_flight = self.admission.in_flight
@@ -4396,7 +4481,7 @@ def make_rolling_chat_handler(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
-            self._send_error(500, str(exc), err_type="server_error")
+            self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
         dispatch_delete_session_http(self, adapter=adapter)

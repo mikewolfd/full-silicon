@@ -6,6 +6,7 @@ and use `http.client.HTTPConnection` for HTTP verification.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -40,6 +41,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Iterator, Sequence
@@ -141,6 +143,65 @@ class TinySubprocMockEngine:
     def close(self) -> None:
         self._closed = True
         self._touch(f"closed_{os.getpid()}.txt")
+
+
+class OwnerEngine(TinySubprocMockEngine):
+    # Like Qwen3, silently ignores unknown kwargs. The server must refuse
+    # unsupported controls independently of this catch-all.
+    generate_chat_stream = None
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.owner = threading.get_ident()
+
+    def generate_batch(self, prompts, *, json_schema=None, enable_thinking=None, speculative=None,
+                       max_tokens=32, temperature=0.0, top_p=1.0, seed=42, **_ignored_kwargs):
+        assert self.owner == threading.get_ident(), "wrong loading thread"
+        if prompts == ["poison"]:
+            raise RuntimeError("injected device failure")
+        if prompts == ["unavailable"]:
+            raise ValueError("unsupported request")
+        code = json_schema["properties"]["code"]["enum"][0] if json_schema is not None else None
+        text = json.dumps({"code": code}) if code else "BANANA"
+        items = [SimpleNamespace(text=text[:max_tokens], prompt_tokens=1, completion_tokens=min(max_tokens, len(text)),
+                                 finish_reason="length" if max_tokens < len(text) else "stop",
+                                 reasoning="yes" if enable_thinking else None) for _ in prompts]
+        return SimpleNamespace(items=items, stats={"grammar_attached": code is not None, "thinking": enable_thinking,
+                                                "sampling": [temperature, top_p, seed]})
+
+
+class HelperEngine(OwnerEngine):
+    def __init__(self, **kwargs):
+        import subprocess
+
+        super().__init__(**kwargs)
+        self.child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def generate_batch(self, prompts):
+        return super().generate_batch(prompts) if prompts else SimpleNamespace(items=[], stats={"helper": self.child.pid})
+
+
+class NativeOwnerEngine(OwnerEngine):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # The gateway must prefer native chat streaming over shared Qwen4 slots.
+        self.model = SimpleNamespace(forward_streams=lambda: None, make_rolling_cache=lambda: None)
+
+    def generate_chat_stream(self, messages, *, json_schema=None, enable_thinking=None, speculative=None,
+                             max_tokens=32, tools=None, **_ignored_kwargs):
+        result = self.generate_batch([messages], json_schema=json_schema, enable_thinking=enable_thinking,
+                                     speculative=speculative, max_tokens=max_tokens)
+        item = result.items[0]
+        if tools and messages[-1]["role"] == "tool":
+            assert messages[-1]["tool_call_id"] == "call-1"
+            yield {"content": "RESULT", "finish_reason": "stop"}
+            return
+        if tools:
+            yield {"tool_calls":[{"type":"function","id":"call-1","function":{"name":"lookup","arguments":"{}"}}],
+                   "finish_reason":"tool_calls"}
+            return
+        yield {"content":item.text[:3], "reasoning":item.reasoning}
+        yield {"content":item.text[3:], "finish_reason":item.finish_reason}
 
 
 def create_mock_engine(**kwargs: Any) -> TinySubprocMockEngine:
@@ -1028,4 +1089,217 @@ if __name__ == "__main__":
             proc.wait(timeout=5.0)
 
 
+def test_worker_eviction_reaps_helpers_after_group_leader_exit(mock_factory_env):
+    _, env, _ = mock_factory_env
+    with SubprocessIdleEngineManager("_mock_subproc_engine:HelperEngine", env=env) as mgr:
+        pid = mgr.generate_batch([]).stats["helper"]
+        group = mgr.worker_pid
+        try:
+            assert os.getpgid(pid) == group
+            assert mgr.evict_now()
+            deadline = time.monotonic() + 2
+            while _pid_is_alive_or_zombie(pid)[0] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not _pid_is_alive_or_zombie(pid)[0]
+        finally:
+            try:
+                if os.getpgid(pid) == group:
+                    os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
+
+def test_worker_concurrent_schema_and_thinking_are_isolated(mock_factory_env):
+    _, env, _ = mock_factory_env
+    with SubprocessIdleEngineManager("_mock_subproc_engine:NativeOwnerEngine", env=env) as mgr:
+        mgr.ensure_loaded()
+        barrier = threading.Barrier(4)
+
+        def send(idx):
+            code = ("ok", "blue")[idx % 2]
+            schema = {"type": "object", "properties": {"code": {"enum": [code]}}, "required": ["code"]}
+            barrier.wait(timeout=5)
+            chunks = list(mgr.generate_chat_stream("Return BANANA", json_schema=schema, enable_thinking=bool(idx // 2)))
+            assert json.loads("".join(c["content"] for c in chunks)) == {"code": code}
+            assert bool(chunks[0].get("reasoning")) == bool(idx // 2)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(send, range(4)))
+        assert mgr.active_requests == 0 and mgr.spawn_count == 1
+        assert mgr.evict_now()
+
+
+@pytest.mark.parametrize("engine", ["OwnerEngine", "NativeOwnerEngine"])
+def test_worker_cold_options_eviction_and_recovery(mock_factory_env, engine):
+    _, env, _ = mock_factory_env
+    with SubprocessIdleEngineManager(f"_mock_subproc_engine:{engine}", env=env, idle_unload_sec=None) as mgr:
+        adapter = RollingOpenAIChatAdapter(mgr, min_free_mem_gib=0, memory_guard=None)
+        try:
+            messages = [{"role": "user", "content": "Return BANANA. PRIVATE DOCUMENT"}]
+            # Every format gets the first call on a new process. Re-run with
+            # drafting disabled, keeping the natural (omitted) setting distinct.
+            pids = set()
+            for drafting in (None, False):
+                for stream, code in ((False, None), (False, "ok"), (True, None), (True, "blue")):
+                    assert not mgr.is_loaded
+                    req = {"messages": messages, "stream": stream, "max_tokens": 32}
+                    if code:
+                        schema = {"type": "object", "properties": {"code": {"enum": [code]}},
+                                  "required": ["code"], "additionalProperties": False}
+                        req["response_format"] = {"type": "json_schema", "json_schema": {"strict": True, "schema": schema}}
+                    if drafting is not None:
+                        req["speculative"] = drafting
+                    status, payload, sse = adapter.handle_chat_completion(req)
+                    assert (status, sse) == (200, stream)
+                    if stream:
+                        events = list(payload)
+                        text = "".join(e["choices"][0]["delta"].get("content", "") for e in events)
+                        receipt = events[-1]["serving"]
+                        assert receipt["delivery"] == ("incremental" if engine == "NativeOwnerEngine" else "buffered")
+                        assert receipt["route"] == ("generate_chat_stream" if engine == "NativeOwnerEngine" else "generate_batch")
+                    else:
+                        text = payload["choices"][0]["message"]["content"]
+                        receipt = payload["fast_chat"]["serving"]
+                        assert payload["fast_chat"]["grammar_attached"] == bool(code)
+                    assert text == (json.dumps({"code": code}) if code else "BANANA")
+                    assert receipt["effective"].get("speculative") is drafting
+                    assert receipt["finish_reason"] == "stop" and receipt["queue_ms"] >= 0
+                    assert "PRIVATE" not in json.dumps(receipt) and "blue" not in json.dumps(receipt)
+                    assert receipt["worker_pid"] == mgr.worker_pid and mgr.worker_pid not in pids
+                    pids.add(mgr.worker_pid)
+                    assert mgr.evict_now() and mgr.active_requests == 0
+            for thinking in (None, True, False):
+                req = {"messages": messages, "max_tokens": 2}
+                if thinking is not None:
+                    req["enable_thinking"] = thinking
+                _, result, _ = adapter.handle_chat_completion(req)
+                assert result["fast_chat"]["thinking"] is thinking
+                assert result["fast_chat"]["serving"]["finish_reason"] == "length"
+            _, result, _ = adapter.handle_chat_completion({
+                "messages": messages, "temperature": 0.45, "top_p": 0.85, "seed": 13
+            })
+            assert result["fast_chat"]["sampling"] == [0.45, 0.85, 13]
+            for key in ("requested", "effective"):
+                controls = result["fast_chat"]["serving"][key]
+                assert [controls[k] for k in ("temperature", "top_p", "seed")] == [0.45, 0.85, 13]
+            _, result, _ = adapter.handle_chat_completion({
+                "messages": messages, "max_tokens": 2, "stream": True, "stop": "NANA"
+            })
+            events = list(result)
+            assert events[-1]["choices"][0]["finish_reason"] == "length"
+            assert events[-1]["serving"]["delivery"] == "buffered"
+            assert events[-1]["serving"]["stop_matched"] is False
+            assert "".join(ev["choices"][0]["delta"].get("content", "") for ev in events) == "BA"
+            worker_pid = mgr.worker_pid
+            with pytest.raises(ValueError):
+                mgr.generate_batch(["unavailable"])
+            assert mgr.worker_pid == worker_pid
+            with pytest.raises(WorkerCrashError, match="injected device failure"):
+                mgr.generate_batch(["poison"])
+            assert not mgr.is_loaded
+            assert mgr.generate_batch(["next"]).items[0].text == "BANANA"
+            assert mgr.worker_pid != worker_pid
+        finally:
+            adapter.close()
+
+
+def test_disconnect_before_first_output_cancels_and_releases_slot(mock_factory_env):
+    factory, env, marker_dir = mock_factory_env
+    with SubprocessIdleEngineManager(factory, env=env, idle_unload_sec=None, factory_kwargs={
+        "stream_delay_sec": 0.25, "marker_dir": str(marker_dir)
+    }) as mgr:
+        adapter = RollingOpenAIChatAdapter(mgr, min_free_mem_gib=0, max_concurrent_streams=1, memory_guard=None)
+        try:
+            # A Python stream can be closed before it is advanced at all.
+            it = adapter.dispatcher.stream_chat("early")
+            it.close()
+            assert adapter.dispatcher.active_slots == 0 and mgr.spawn_count == 0
+            mgr.ensure_loaded()
+            with ManagedHTTPServer(make_rolling_chat_handler(adapter), port=0, mlx_cache_limit_mb=None,
+                                   use_wired_limit=False) as srv:
+                conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                conn.request("POST", "/v1/chat/completions", body=json.dumps({
+                    "stream": True, "max_tokens": 128, "messages": [{"role": "user", "content": "early"}]
+                }), headers={"Content-Type": "application/json"})
+                deadline = time.monotonic() + 3
+                while not mgr.active_requests and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                assert mgr.active_requests == 1
+                conn.close()
+                while adapter.dispatcher.active_slots and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert adapter.dispatcher.active_slots == mgr.active_requests == 0
+                assert adapter.last_stream_stats["serving"]["finish_reason"] == "cancelled"
+                assert list(adapter.dispatcher.stream_chat("reuse", max_tokens=1))[0]["content"] == "tok0 "
+                assert mgr.evict_now()
+        finally:
+            adapter.close()
+
+
+def test_gateway_preflight_refuses_before_headers_and_preserves_native_tools(mock_factory_env):
+    _, env, _ = mock_factory_env
+    from fast_shared.server import UnifiedOpenAIServer
+
+    messages = [{"role": "user", "content": "Return BANANA"}]
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    with SubprocessIdleEngineManager("_mock_subproc_engine:NativeOwnerEngine", env=env) as mgr:
+        adapter = RollingOpenAIChatAdapter(mgr, min_free_mem_gib=0, memory_guard=None)
+        try:
+            with UnifiedOpenAIServer(chat_engines={"q": adapter}, default_chat_model="q", port=0,
+                                     use_wired_limit=False, mlx_cache_limit_mb=None, include_agx_telemetry=False) as server:
+                def post(path, **req):
+                    return _http_post_json(server.host, server.port, path, {"model": "q", **req})
+
+                for stream in (False, True):
+                    for key, value in (("top_k", 3), ("repetition_penalty", 1.2),
+                                       ("tool_choice", "required"), ("reasoning_effort", "high")):
+                        status, headers, body = post("/v1/chat/completions", messages=messages, stream=stream,
+                                                     tools=tools, **{key: value})
+                        assert status == 400 and "application/json" in headers["content-type"], body
+                        assert key in body and "BANANA" not in body
+                    for path, opts in (
+                        ("/v1/chat/completions", {"messages": messages, "stop": ["NANA"]}),
+                        ("/v1/completions", {"prompt": "Return BANANA", "stop": "NANA"}),
+                        ("/v1/responses", {"input": "Return BANANA", "stop": "NANA"}),
+                        ("/api/chat", {"messages": messages, "options": {"stop": ["NANA"]}}),
+                        ("/api/generate", {"prompt": "Return BANANA", "options": {"stop": ["NANA"]}}),
+                    ):
+                        status, headers, body = post(path, **opts, stream=stream)
+                        assert status == 200 and '"BA"' in body and '"BAN"' not in body and '"ANA"' not in body, (path, body)
+                        assert '"BANANA"' not in body and "NANA" not in body
+                    for path, opts in (
+                        ("/v1/chat/completions", {"messages": messages, "stop": "NA", "json_schema": {"type": "object"}}),
+                        ("/v1/messages", {"messages": messages, "max_tokens": 32, "top_k": 5}),
+                        ("/v1/messages", {"messages": messages, "max_tokens": 32,
+                                          "thinking": {"type": "disabled", "budget_tokens": 8}}),
+                        ("/v1/messages", {"messages": messages, "max_tokens": 32,
+                                          "thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}),
+                        ("/v1/responses", {"input": "question", "reasoning": {"effort": "none", "budget_tokens": 8}}),
+                        ("/v1/chat/completions", {"messages": messages, "enable_thinking": True,
+                                                  "extra_body": {"enable_thinking": False}}),
+                        ("/v1/messages", {"messages": messages, "max_tokens": 32, "tool_choice": {"type": "any"}}),
+                        ("/v1/chat/completions", {"messages": messages, "enable_thinking": False,
+                                                  "extra_body": {"thinking_budget_tokens": 8}}),
+                    ):
+                        status, headers, body = post(path, **opts, stream=stream)
+                        assert status == 400 and "application/json" in headers["content-type"], (path, body)
+                        assert "BANANA" not in body
+                    status, _, body = post("/v1/messages", messages=messages, max_tokens=32, stream=stream,
+                                           stop_sequences=["NANA"])
+                    assert status == 200 and "BANANA" not in body and '"BA"' in body
+                status, _, body = post("/v1/chat/completions", messages=messages, tools=tools, stream=True)
+                assert status == 200 and '"lookup"' in body and '"tool_calls"' in body and '"call-1"' in body
+                result = [
+                    *messages,
+                    {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "id": "call-1",
+                     "function": {"name": "lookup", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call-1", "content": "42"},
+                ]
+                status, _, body = post("/v1/chat/completions", messages=result, tools=tools, stream=True)
+                assert status == 200 and '"RESULT"' in body and '"tool_calls"' not in body
+                status, _, body = post("/v1/chat/completions", messages=messages, tools=tools, tool_choice="none",
+                                       stream=True)
+                assert status == 200 and "lookup" not in body and '"BAN"' in body and '"ANA"' in body
+                assert mgr.active_requests == adapter.dispatcher.active_slots == 0
+        finally:
+            adapter.close()

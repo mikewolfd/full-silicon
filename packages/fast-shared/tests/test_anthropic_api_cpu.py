@@ -547,6 +547,7 @@ def test_request_translation_edge_cases_and_fail_closed_validation() -> None:
 class _LiveMockQwen4Engine:
     """Mock engine mimicking `FastQwen4Engine` (batch + incremental stream + tokenizer + cache stats)."""
 
+    supported_generation_options = {"temperature", "top_p", "enable_thinking", "thinking_budget_tokens", "json_schema"}
     model_name = "fast-qwen4-mock"
     gdn_state_mode = "fp32"
     new_to_old = [0, 1, 2, 3]

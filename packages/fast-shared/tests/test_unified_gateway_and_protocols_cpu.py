@@ -147,6 +147,7 @@ class _MockBatchResult:
 class _RecordingChatEngine:
     """Pure-CPU deterministic chat + multimodal mock engine tracking batch sizes & kwargs."""
 
+    supported_generation_options = {"temperature", "top_p", "seed", "reasoning_effort"}
     model_name = "mock-chat-v1"
     default_mode = "gpu"
     ane_available = False
@@ -551,6 +552,39 @@ def test_ollama_api_end_to_end_chat_generate_embed_tools_vision_and_501() -> Non
 # ---------------------------------------------------------------------------
 # 2. OpenAI Responses API Tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reason", ["length", "no_valid_token", "invalid_logits", "loop", "loop_abort", "stop"])
+def test_generation_finish_status_survives_protocol_translation(reason):
+    from fast_shared.anthropic_api import AnthropicAPIError, map_stop_reason
+    from fast_shared.ollama_api import _map_ollama_done_reason
+    from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
+
+    translated = translate_responses_request({"input": "question"}, resolved_model="q")
+    common = dict(response_id="resp_test", created_at=1, model_label="q", translated=translated, store=None)
+    text = '{"code":"ok"}' if reason == "stop" else '{"code":"'
+    payload = {"choices": [{"message": {"content": text}, "finish_reason": reason}]}
+    result = _format_nonstream_response(**common, oai_payload=payload)
+    stream = [{"choices": [{"delta": {"content": text}}]}, {"choices": [{"delta": {}, "finish_reason": reason}]}]
+    events = list(iter_responses_sse_events(**common, chat_sse_events=stream))
+    expected = {"length": "incomplete", "stop": "completed"}.get(reason, "failed")
+    assert events[-1][0] == f"response.{expected}"
+    item_status = "completed" if reason == "stop" else "incomplete"
+    assert next(e["item"] for name, e in events if name == "response.output_item.done")["status"] == item_status
+    for response in (result, events[-1][1]["response"]):
+        assert response["status"] == expected and response["output_text"] == text
+        assert response["output"][0]["status"] == item_status
+        if expected == "failed":
+            assert reason in response["error"]["message"]
+        if reason == "length":
+            assert response["incomplete_details"]["reason"] == "max_output_tokens"
+    assert _map_ollama_done_reason(reason) == reason
+    if expected == "failed":
+        with pytest.raises(AnthropicAPIError, match=reason) as caught:
+            map_stop_reason(reason)
+        assert caught.value.status == 500
+    else:
+        assert map_stop_reason(reason)[0] == ("max_tokens" if reason == "length" else "end_turn")
 
 
 def test_openai_responses_api_streaming_tools_schema_and_previous_response_id() -> None:
@@ -1694,6 +1728,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="stop, top_k"):
+        execute_batch_chunk_file(in_strict, out_strict)
+    assert not out_strict.exists()
+    supported = json.loads(in_strict.read_text(encoding="utf-8"))
+    del supported["gen_kwargs"]["top_k"], supported["gen_kwargs"]["stop"]
+    in_strict.write_text(json.dumps(supported), encoding="utf-8")
     assert execute_batch_chunk_file(in_strict, out_strict) == 0
     strict_res = json.loads(out_strict.read_text(encoding="utf-8"))
     assert strict_res["items"][0]["text"] == "strict:tools=True:max=42"
@@ -1742,7 +1782,7 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         )
         assert st == 200 and json.loads(raw)["message"]["content"] == "mm-model:mm:1"
 
-        # Strict-signature engine via SubprocessIdleEngineManager with tools + top_k -> zero TypeError!
+        # Refuse unsupported controls, then prove the optional prompt-tool fallback still works.
         st, _, raw = _http_call(
             gw.host,
             gw.port,
@@ -1756,6 +1796,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
                 "messages": [{"role": "user", "content": "hello"}],
                 "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
             },
+        )
+        assert st == 400 and "top_k" in json.loads(raw)["error"]["message"]
+        st, _, raw = _http_call(
+            gw.host, gw.port, "POST", "/v1/chat/completions",
+            json_body={"model": "strict-model", "max_tokens": 24, "messages": [{"role": "user", "content": "hello"}],
+                       "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}]},
         )
         assert st == 200
         assert json.loads(raw)["choices"][0]["message"]["content"] == "strict:tools=True:max=24"
