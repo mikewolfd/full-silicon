@@ -19,6 +19,9 @@ def extract(revision, path, name):
 
 
 if __name__ == "__main__":
+    (HERE / "prep_baseline.py").write_bytes(
+        subprocess.check_output(["git", "show", f"b7a4f556:{PKG}/vpack_compressed.py"])
+    )
     (HERE / "previous.py").write_text(
         "from __future__ import annotations\nimport numpy as np\n"
         + extract(
