@@ -233,7 +233,8 @@ class Packed10:
             self._device = tuple(mx.array(a) for a in (self.high, self.low, self.scales))
         n, depth = ids.shape
         kern = _metal_kernel(q.shape[1])
-        (out,) = kern(
+        # Refined dot scores accumulate in float32 to preserve near-tie ranking.
+        (out,) = kern(  # guard: allow-fp32
             inputs=[q.astype(mx.float16), ids.astype(mx.uint32), *self._device],
             output_shapes=[(n, depth)],
             output_dtypes=[mx.float32],  # guard: allow-fp32

@@ -43,6 +43,20 @@ Pass `use_rerank=False` to search just the compressed codes in an index that als
 
 ### Single-query Metal search on a uniform L5 index
 
+For a dense `pq4d_c16` index, pass `rerank_precision="packed10"` to
+`CompressedVPackIndex.build` or `write_vpack_v3` to store each document with
+10 bits per coordinate and one FP16 scale. At 1,024 dimensions the refinement
+takes 1,282 bytes per passage, versus 2,048 bytes for FP16. `open_vpack_v3`
+recognizes either inline storage or a content-addressed sibling selected with
+`rerank_sidecar=True`. Deploy the updated reader with the index. Preserve the
+sibling when copying an external index and pass the writer's digest as
+`trusted_sidecar_digest` to bind the file to its contents.
+
+Use the ordinary `search_dense` call, including `allow_ids` or `allow_mask`,
+on CPU or Metal. The packed CPU refinement runs on one thread after the parallel
+PQ4D scan. Choose `rerank_top_r` using held-out queries from your workload.
+The existing FP16 option remains the default.
+
 Pass `l5_split_r512=True` to `search_dense` to scan the sign bits first, then score 512 passages with full L5. The option works with existing uniform (`l5_compand_mode="none"`) indexes, including memory-mapped files. The first eligible search caches an additional `dim / 8 + 2` GPU bytes per passage for signs and norms. `rerank_top_r` controls how many of the 512 passages receive optional FP16 refinement. Measure recall on your own queries when choosing this depth.
 
 ```python
