@@ -78,7 +78,8 @@ def _metal_source(dim):
 
 
 _CPP_SOURCE = r"""
-// Single-thread refinement. The parallel stage-one scan owns the search thread budget.
+// Called after stage-one scanning completes. Each worker owns disjoint scores.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -87,7 +88,7 @@ using F4 = float __attribute__((vector_size(16)));
 using I4 = int32_t __attribute__((vector_size(16)));
 using C4 = int8_t __attribute__((vector_size(4)));
 
-extern "C" __attribute__((visibility("default"))) void packed10_scores(const float* queries, const int32_t* ids,
+static void score_candidates(const float* queries, const int32_t* ids,
                                 const int8_t* high, const uint8_t* low, const float* candidate_scales,
                                 int n_queries, int depth, int dim, int n_docs, float* scores) {
     for (int qi = 0; qi < n_queries; ++qi) {
@@ -116,19 +117,44 @@ extern "C" __attribute__((visibility("default"))) void packed10_scores(const flo
         }
     }
 }
+extern "C" __attribute__((visibility("default"))) void packed10_scores(
+        const float* queries, const int32_t* ids, const int8_t* high, const uint8_t* low,
+        const float* scales, int nq, int depth, int dim, int docs, int max_threads, float* scores) {
+    // Small shortlists take less time to score locally than to dispatch.
+    if (max_threads == 1 || int64_t(nq) * depth * dim < 256 * 1024) {
+        score_candidates(queries, ids, high, low, scales, nq, depth, dim, docs, scores);
+        return;
+    }
+    const int chunks = std::min(detect_worker_threads(max_threads), nq == 1 ? depth : nq);
+    parallel_for_chunks(chunks, [&](int t) {
+        if (nq == 1) {
+            const int begin = int(int64_t(depth) * t / chunks);
+            const int end = int(int64_t(depth) * (t + 1) / chunks);
+            score_candidates(queries, ids + begin, high, low, scales + begin,
+                             1, end - begin, dim, docs, scores + begin);
+        } else {
+            const int begin = int(int64_t(nq) * t / chunks);
+            const int end = int(int64_t(nq) * (t + 1) / chunks);
+            const size_t offset = size_t(begin) * depth;
+            score_candidates(queries + size_t(begin) * dim, ids + offset, high, low,
+                             scales + offset, end - begin, depth, dim, docs, scores + offset);
+        }
+    });
+}
+
 """
 
 
 @cache
 def _cpu_kernel():
     try:
-        lib = ck._compile_shared_kernel("vpack_packed10", _CPP_SOURCE, "portable_cpp")
+        lib = ck._compile_shared_kernel("vpack_packed10", ck._COMMON_RUNTIME_CPP + _CPP_SOURCE, "portable_cpp")
     except (OSError, subprocess.SubprocessError):
         return None
     if lib is None:
         return None
     fn = lib.packed10_scores
-    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
     fn.restype = None
     return fn
 
@@ -191,7 +217,7 @@ class Packed10:
     def reconstruct(self, vidx):
         return unpack_rows(self.high[vidx], self.low[vidx]).astype(np.float32) * self.scales[vidx]
 
-    def cpu_scores(self, queries, ids, backend):
+    def cpu_scores(self, queries, ids, backend, max_threads=0):
         q = np.ascontiguousarray(queries, dtype=np.float32)
         ids = np.ascontiguousarray(ids, dtype=np.int32)
         self._check_shapes(q, ids)
@@ -219,6 +245,7 @@ class Packed10:
             *ids.shape,
             q.shape[1],
             len(self.scales),
+            max_threads,
             out.ctypes.data,
         )
         return out
@@ -243,11 +270,11 @@ class Packed10:
         )
         return out
 
-    def topk(self, q, ids, k, *, mx, backend):
+    def topk(self, q, ids, k, *, mx, backend, max_threads=0):
         if ids.shape[1] == 0:
             scores = np.empty(ids.shape, np.float32)
         elif mx is None:
-            scores = self.cpu_scores(q, ids, backend)
+            scores = self.cpu_scores(q, ids, backend, max_threads)
         else:
             device_scores = self.metal_scores(mx, mx.array(q), mx.array(ids))
             mx.eval(device_scores)  # guard: allow-eval

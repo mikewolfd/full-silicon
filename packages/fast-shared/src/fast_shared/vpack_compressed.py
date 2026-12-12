@@ -4197,7 +4197,9 @@ class CompressedVPackIndex:
                         allow_bitset=allow_bitset, allowed_ids=allowed_ids,
                         cpu_backend=cpu_backend, max_threads=max_threads,
                     )
-                f_idx, f_sc = packed.topk(q2, ids, k, mx=_resolve_use_metal(use_metal), backend=cpu_backend)
+                f_idx, f_sc = packed.topk(
+                    q2, ids, k, mx=_resolve_use_metal(use_metal), backend=cpu_backend, max_threads=max_threads
+                )
                 return (f_idx[0], f_sc[0]) if was_1d else (f_idx, f_sc)
             f_idx, f_sc = self._search_dense_filtered(
                 q2,
@@ -4330,7 +4332,7 @@ class CompressedVPackIndex:
                 k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
             )
         if packed is not None:
-            rr_i, rr_s = packed.topk(q2, cand_ids_all, k, mx=None, backend=cpu_backend)
+            rr_i, rr_s = packed.topk(q2, cand_ids_all, k, mx=None, backend=cpu_backend, max_threads=max_threads)
             return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
         if rr_store is None:
             if eff_k == k:
