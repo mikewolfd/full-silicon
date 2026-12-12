@@ -2311,6 +2311,7 @@ class CompressedVPackIndex:
         l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
         fallback_to_e8: bool = False,
         use_metal: bool | Literal["auto"] | None = "auto",
+        e8_fused_encode: bool = False,
         vector_space: str | None = None,
     ) -> CompressedVPackIndex:
         """Build a `CompressedVPackIndex` from `[N, D]` embeddings (L2-normalized automatically)."""
@@ -2319,6 +2320,8 @@ class CompressedVPackIndex:
         eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
         eff_l5_am = validate_l5_r4_alpha_mode(l5_alpha_mode)
         eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
+        if e8_fused_encode and eff_codec != "e8_2b":
+            raise ValueError("e8_fused_encode requires codec=e8_2b")
         applied_l5_cm: L5R4CompandMode = eff_l5_cm if eff_codec == "l5_r4" else "none"
         arr = np.asarray(vectors, dtype=np.float32)
         if arr.ndim != 2:
@@ -2545,7 +2548,7 @@ class CompressedVPackIndex:
         if eff_codec == "e8q_c4":
             codes_u32, sb_f16 = encode_e8q_c4(d_c_rot)
         else:
-            codes_u32, sb_f16 = encode_e8_2b(d_c_rot, symmetric=True, use_metal=use_metal)
+            codes_u32, sb_f16 = encode_e8_2b(d_c_rot, symmetric=True, use_metal=use_metal, fused=e8_fused_encode)
         if has_zero:
             codes_u32[zero_mask] = np.uint32(0)
             sb_f16[zero_mask, 0] = np.float16(0.0)
@@ -2578,6 +2581,7 @@ class CompressedVPackIndex:
         l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
         fallback_to_e8: bool = False,
         use_metal: bool | Literal["auto"] | None = "auto",
+        e8_fused_encode: bool = False,
         vector_space: str | None = None,
     ) -> CompressedVPackIndex:
         """Build a `.vpack v3` index from `[N, D]` vectors (alias for `build`, works with zero MLX)."""
@@ -2594,6 +2598,7 @@ class CompressedVPackIndex:
             l5_alpha_mode=l5_alpha_mode,
             fallback_to_e8=fallback_to_e8,
             use_metal=use_metal,
+            e8_fused_encode=e8_fused_encode,
             vector_space=vector_space,
         )
 
@@ -2622,11 +2627,14 @@ class CompressedVPackIndex:
         *,
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         use_metal: bool | Literal["auto"] | None = "auto",
+        e8_fused_encode: bool = False,
         pq_iters: int = 12,
         l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
         l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
     ) -> int:
         """Incrementally append `[M, D]` vectors against frozen `mu_f32` and `codebook_f32` (O(1) refit)."""
+        if e8_fused_encode and self.codec != "e8_2b":
+            raise ValueError("e8_fused_encode requires codec=e8_2b")
         arr = np.asarray(vectors, dtype=np.float32)
         if arr.ndim == 1:
             arr = arr[None, :]
@@ -2808,7 +2816,7 @@ class CompressedVPackIndex:
             if self.codec == "e8q_c4":
                 new_codes, new_sb = encode_e8q_c4(new_rot)
             else:
-                new_codes, new_sb = encode_e8_2b(new_rot, symmetric=True, use_metal=use_metal)
+                new_codes, new_sb = encode_e8_2b(new_rot, symmetric=True, use_metal=use_metal, fused=e8_fused_encode)
             if has_zero:
                 new_codes[zero_mask] = np.uint32(0)
                 new_sb[zero_mask, 0] = np.float16(0.0)
@@ -5486,6 +5494,7 @@ def write_vpack_v3(
     model_id: str = "unknown",
     pack_id: str = "",
     use_metal: bool | Literal["auto"] | None = "auto",
+    e8_fused_encode: bool = False,
     vector_space: str | None = None,
 ) -> str:
     """Write a backward-compatible `.vpack v3` (`RFVP0001`, `schemaVersion = "3"`) container.
@@ -5500,6 +5509,8 @@ def write_vpack_v3(
     target.parent.mkdir(parents=True, exist_ok=True)
 
     if isinstance(vectors, CompressedVPackIndex):
+        if e8_fused_encode:
+            raise ValueError("e8_fused_encode applies when building from vectors")
         cidx = vectors
         if rerank_precision not in (None, "fp16", "packed10"):
             raise ValueError(f"Unsupported rerank_precision {rerank_precision!r}")
@@ -5541,6 +5552,7 @@ def write_vpack_v3(
             l5_alpha_mode=eff_l5_am_arg,
             fallback_to_e8=False,
             use_metal=use_metal,
+            e8_fused_encode=e8_fused_encode,
             vector_space=vector_space,
         )
         eff_vector_space = cidx.vector_space
