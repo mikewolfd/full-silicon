@@ -103,6 +103,45 @@ def _align64(offset: int) -> int:
     return offset if rem == 0 else offset + (64 - rem)
 
 
+def _write_aligned_shard(
+    out_dir: Path,
+    magic: bytes,
+    arrays: list[tuple[str, np.ndarray | None]],
+    *,
+    filename: str = "index.bin",
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Atomically write contiguous array sections with 64-byte alignment."""
+    sections: dict[str, dict[str, Any]] = {}
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=out_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(magic.ljust(64, b"\x00"))
+            cursor = fh.tell()
+            for name, arr in arrays:
+                if arr is None:
+                    continue
+                contig = np.ascontiguousarray(arr)
+                offset = _align64(cursor)
+                fh.write(bytes(offset - cursor))
+                fh.write(contig)
+                sections[name] = {
+                    "offset": offset,
+                    "nbytes": contig.nbytes,
+                    "dtype": contig.dtype.str,
+                    "shape": list(contig.shape),
+                }
+                cursor = offset + contig.nbytes
+                # Release a strided section's copy before converting the next one.
+                del contig
+            total_bytes = _align64(cursor)
+            fh.write(bytes(total_bytes - cursor))
+        os.replace(tmp_name, out_dir / filename)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return sections, total_bytes
+
+
 def _exact_topk_row(
     row: np.ndarray,
     doc_ids: np.ndarray,
@@ -1301,7 +1340,6 @@ class CompactRetrievalIndex:
         """Persist this index as a 64-byte-aligned binary shard + JSON header for zero-copy multi-worker `mmap`."""
         out_dir = Path(dir_path).expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
-        bin_path = out_dir / "index.bin"
         manifest_path = out_dir / "manifest.json"
 
         raw_arrays: list[tuple[str, np.ndarray | None]] = [
@@ -1315,43 +1353,7 @@ class CompactRetrievalIndex:
             ("window_to_doc", self.window_to_doc),
         ]
 
-        sections: dict[str, dict[str, Any]] = {}
-        payloads: list[tuple[str, int, bytes]] = []
-        cursor = _COMPACT_MMAP_ALIGN  # Reserve 64-byte magic prefix so file is always >= 64B & aligned
-        for name, arr in raw_arrays:
-            if arr is None:
-                continue
-            contig = np.ascontiguousarray(arr)
-            off = _align64(cursor)
-            raw_bytes = contig.tobytes()
-            sections[name] = {
-                "offset": int(off),
-                "nbytes": int(len(raw_bytes)),
-                "dtype": contig.dtype.str,
-                "shape": [int(s) for s in contig.shape],
-            }
-            payloads.append((name, off, raw_bytes))
-            cursor = off + len(raw_bytes)
-        total_bytes = _align64(cursor)
-
-        fd_bin, tmp_bin_name = tempfile.mkstemp(prefix=".index.bin.", suffix=".tmp", dir=str(out_dir))
-        os.close(fd_bin)
-        tmp_bin = Path(tmp_bin_name)
-        try:
-            with tmp_bin.open("wb") as fh:
-                fh.write(_COMPACT_MMAP_MAGIC + b"\x00" * (_COMPACT_MMAP_ALIGN - len(_COMPACT_MMAP_MAGIC)))
-                for _, off, raw_bytes in payloads:
-                    pad = off - fh.tell()
-                    if pad > 0:
-                        fh.write(b"\x00" * pad)
-                    fh.write(raw_bytes)
-                tail_pad = total_bytes - fh.tell()
-                if tail_pad > 0:
-                    fh.write(b"\x00" * tail_pad)
-            os.replace(tmp_bin, bin_path)
-        except BaseException:
-            tmp_bin.unlink(missing_ok=True)
-            raise
+        sections, total_bytes = _write_aligned_shard(out_dir, _COMPACT_MMAP_MAGIC, raw_arrays)
 
         manifest: dict[str, Any] = {
             "schemaVersion": _COMPACT_MMAP_SCHEMA_VERSION,

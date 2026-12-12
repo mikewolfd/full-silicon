@@ -278,3 +278,17 @@ The GCC 12.2 build of the four-query PQ4D lookup loop read or wrote the stack te
 Each ratio is the median of 30 paired warmed-index timings across three worker jobs on the same Linux x86-64 host, with four threads and headroom. All ranked IDs and FP32 score bits matched. The timings varied across jobs. The GCC change provides a verified spill reduction with a small whole-search effect. The Clang candidate lost throughput on both full-dimensional shapes. [Paired timings, worker receipts and loop disassembly](../../docs/benchmarks/vpack_sse42_lookup.json)
 
 To reproduce the public comparison, build the reference from `9c790479` and the candidate with the same compiler and force the SSE4.2 backend. For the exploratory Clang candidate, enable `FS_PQ4D_SSE_PACKED_ACCUM` in a separate checkout before compiling. Run `sse_lookup.py --prior prior.so --current candidate.so --corpus rows128.npy rows1024.npy --queries queries1024.npy --output result.json` under the four-thread headroom worker. The input digests accompany the timings. To check the release binary, run `python scripts/check_pq4d_x86_spills.py --backend sse42 --library release.so`.
+
+## Memory-mapped index writes
+
+Dense IVF, multi-vector IVF and the compact retrieval index now share a writer that streams contiguous arrays directly into a temporary shard. It converts strided arrays one section at a time. On 20,000 real 1,024-dimensional passage vectors, peak traced allocation for an IVF save with FP16 refinement fell from 39.1 MiB to at most 11.1 KiB. For the compact INT8 index with FP16 refinement it fell from 58.6 MiB to at most 8.4 KiB. These figures cover temporary Python and NumPy allocations during the save. The source index was already resident.
+
+| Public save with FP16 refinement | M4 Pro | M5 | Linux x86-64 |
+| --- | ---: | ---: | ---: |
+| Dense IVF PQ4D | 1.13× | 1.34× | 1.63× |
+| Multi-vector IVF MaxSim | 1.13× | 1.36× | 1.51× |
+| Compact INT8 | 1.16× | 1.33× | 1.69× |
+
+The table gives median within-pair write speedups under the four-thread headroom worker, with 12 pairs per Mac and six on Linux. It measures the public save call through shard replacement. Durable flush latency and query latency were outside the timing interval. File hashes, ranked IDs and score bits matched for all six configurations on all three machines, including saves without refinement. M4 Pro disk timings varied substantially, particularly in the initial pilot. [Per-round timings, file sizes, allocation peaks and hashes](../../docs/benchmarks/vpack_mmap_writer_headroom.json)
+
+To reproduce, extract `vpack_ivf.py` and `retrieval_index.py` from `ac7a5598`. Run `mmap_writer.py prior_ivf.py prior_compact.py --corpus corpus.npy` under the four-thread headroom worker using the MS MARCO Cohere fixture.

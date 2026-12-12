@@ -22,6 +22,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import os
 import sys
 import time
 
@@ -31,6 +32,7 @@ import pytest
 from fast_shared.retrieval_index import (
     CompactRetrievalIndex,
     _resolve_allow_filter,
+    _write_aligned_shard,
     pack_allow_bitset,
     search_compressed_dense,
     search_compressed_maxsim,
@@ -558,6 +560,28 @@ def test_ivfmaxsim_nprobe_eq_nlist_and_append_parity() -> None:
 # ---------------------------------------------------------------------------
 # 3. 64-Byte Aligned Zero-Copy `save_mmap` / `load_mmap` Round-Trips
 # ---------------------------------------------------------------------------
+
+
+def test_streamed_shard_layout_and_failed_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    values = np.arange(20, dtype=">i2").reshape(4, 5)[:, ::-2]
+    empty = np.empty((0, 3), dtype=np.float16)
+    sections, size = _write_aligned_shard(tmp_path, b"test", [("strided", values), ("empty", empty), ("absent", None)])
+    path = tmp_path / "index.bin"
+    expected = b"test".ljust(64, b"\x00") + values.tobytes().ljust(64, b"\x00")
+    assert path.read_bytes() == expected and size == 128
+    assert sections == {
+        "strided": {"offset": 64, "nbytes": 24, "dtype": ">i2", "shape": [4, 3]},
+        "empty": {"offset": 128, "nbytes": 0, "dtype": empty.dtype.str, "shape": [0, 3]},
+    }
+
+    def fail_replace(source, target):
+        raise OSError("injected replacement failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="injected replacement failure"):
+        _write_aligned_shard(tmp_path, b"test", [("new", np.zeros(7, np.int32))])
+    assert path.read_bytes() == expected
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_save_load_mmap_64b_aligned_zero_copy_bit_identical(tmp_path: Path) -> None:

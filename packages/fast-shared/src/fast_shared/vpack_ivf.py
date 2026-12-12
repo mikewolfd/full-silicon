@@ -42,7 +42,7 @@ from .cpu_kernels import (
     rerank_dense_fp16_candidates_fast,
 )
 from .retrieval_index import (
-    _align64,
+    _write_aligned_shard,
     _fn_accepts_kwarg,
     _resolve_allow_filter,
     _safe_madvise,
@@ -275,55 +275,6 @@ def _validate_doc_ids_for_insert(
         count == 0 or np.array_equal(arr, np.arange(start_default, start_default + count, dtype=np.int64))
     )
     return arr, is_identity
-
-
-def _write_aligned_shard(
-    out_dir: Path,
-    magic: bytes,
-    arrays: list[tuple[str, np.ndarray | None]],
-    *,
-    filename: str = "index.bin",
-) -> tuple[dict[str, dict[str, Any]], int]:
-    """Atomically write 64-byte-aligned binary arrays with a 64-byte magic prefix."""
-    sections: dict[str, dict[str, Any]] = {}
-    payloads: list[tuple[int, bytes]] = []
-    cursor = _IVF_ALIGN
-    for name, arr in arrays:
-        if arr is None:
-            continue
-        contig = np.ascontiguousarray(arr)
-        off = _align64(cursor)
-        raw = contig.tobytes()
-        sections[name] = {
-            "offset": int(off),
-            "nbytes": int(len(raw)),
-            "dtype": contig.dtype.str,
-            "shape": [int(s) for s in contig.shape],
-        }
-        payloads.append((off, raw))
-        cursor = off + len(raw)
-    total_bytes = _align64(cursor)
-
-    target = out_dir / filename
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(out_dir))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with tmp_path.open("wb") as fh:
-            fh.write(magic + b"\x00" * (_IVF_ALIGN - len(magic)))
-            for off, raw in payloads:
-                pad = off - fh.tell()
-                if pad > 0:
-                    fh.write(b"\x00" * pad)
-                fh.write(raw)
-            tail = total_bytes - fh.tell()
-            if tail > 0:
-                fh.write(b"\x00" * tail)
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return sections, total_bytes
 
 
 def _open_aligned_shard(
