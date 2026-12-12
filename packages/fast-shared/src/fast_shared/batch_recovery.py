@@ -34,6 +34,8 @@ def execution_identity(manager, items, *, embeddings=False):
     spec = [list(models.items()), manager.chat_batch_chunk_size, manager.embed_batch_texts,
             getattr(manager.fast_worker_executor, "mode", "local")]
     from .worker_bridge import FastWorkerBatchExecutor
+    if manager.batch_chunks_per_job > 1:
+        spec.append(manager.batch_chunks_per_job)
     identity = {"schema": 1}
     if isinstance(manager.fast_worker_executor, FastWorkerBatchExecutor):
         identity["destination_sha256"] = destination_digest(manager.fast_worker_executor)
@@ -62,6 +64,8 @@ def publish_turn(store: ResponseStore, journal: BatchJournal, turn: dict) -> Non
 
 
 def cleanup_committed(state):
+    if state.get("local"):
+        return
     try:
         cleanup_worker(state)
     except OSError:
@@ -70,16 +74,17 @@ def cleanup_committed(state):
 
 
 def pending_rows(job, items, results):
-    """Keep an already submitted group first even if its first sibling finished."""
+    """Restore only the saved group before validating or staging unrelated rows."""
     active = job.progress.saved if job.progress else None
     members = active[0][0] if active else []
     for idx in members:
         if idx in results:
             raise JournalError("Active group contains a committed ordinal")
         yield idx, items[idx]
-    reserved = set(members)
+    if active:
+        return
     for idx, item in enumerate(items):
-        if idx not in results and idx not in reserved:
+        if idx not in results:
             yield idx, item
 
 
@@ -98,9 +103,11 @@ class Progress:
             self.turns = ResponseStore(max_entries=len(previous) + 128, ttl_sec=86400)
             for key, entry in previous.items():
                 self.turns.put(key, response={}, **entry)
+        self.local = False
         self.members: list[int] = []
         self.staged: dict[int, RowResult] = {}
         self.saved = journal.dispatches(record.batch_id, active_only=True)
+        self.restoring = bool(self.saved)
         self.state = self.saved[0][1] if self.saved else None
         self.recovery = WorkerRecovery(lambda: self.state, self.save, shutdown, record.expires_at,
                                        record.identity.get("destination_sha256"))
@@ -119,6 +126,7 @@ class Progress:
         self.check()
         if self.saved:
             raise JournalError("Cannot repeat submitted work on a local engine")
+        self.local = True
 
     def begin(self, members: list[int]) -> WorkerRecovery:
         self.check()
@@ -150,7 +158,13 @@ class Progress:
         state = self.state if self.members else None
         if state and state.get("phase") != "terminal":
             raise RecoveryPending("Worker has not confirmed teardown")
-        self.journal.commit_rows(self.record.batch_id, rows, dispatch=state)
+        local_status = None
+        if self.local:
+            failed = any(r.result.get("response", {}).get("status_code", 200) >= 400
+                         or r.result.get("result", {}).get("type") == "errored" for r in rows)
+            local_status = "failed" if failed else "succeeded"
+        self.journal.commit_rows(self.record.batch_id, rows, dispatch=state, local_status=local_status)
+        self.local = False
         self.staged.clear()
         self.members = []
         if state:

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import struct
@@ -50,9 +49,6 @@ from fast_shared.retrieval_index import (
     build_compressed_index,
     open_compressed_index,
     save_compressed_index,
-    score_compressed_dense,
-    search_compressed_dense,
-    search_engine_compressed_vectors,
 )
 from fast_shared.vpack_compressed import l2_normalize_f32
 
@@ -568,3 +564,34 @@ def test_fast_embeddinggemma2_q512_qr_end_to_end_and_strict_gating(tmp_path: Pat
     h_test = np.stack([_det_hidden_512(d) for d in docs[:4]], axis=0)
     assert float(np.max(np.abs(eng.project_hidden_to_q512(h_test) - eng.project_to_q512(l2_normalize_f32(h_test @ w_proj.T))))) < 2e-6
     assert float(np.max(np.abs(eng.reconstruct_from_q512(eng.project_to_q512(vecs_768[:4])) - vecs_768[:4]))) < 5e-6
+
+
+def test_projection_qr_guarded_allocation_cpu():
+    """Catch native buffer overruns even when the computed basis looks correct."""
+    import os
+    import platform
+
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        pytest.skip("Guard Malloc requires macOS on Apple Silicon")
+    code = """
+import ctypes as ct
+import numpy as np
+from fast_embeddinggemma_2._qr_subspace import compute_canonical_qr_basis
+
+# A protected interpreter can discard DYLD_INSERT_LIBRARIES at startup.
+dyld = ct.CDLL(None)
+dyld._dyld_get_image_name.argtypes = [ct.c_uint32]
+dyld._dyld_get_image_name.restype = ct.c_char_p
+assert any((dyld._dyld_get_image_name(i) or b"").endswith(b"/libgmalloc.dylib")
+           for i in range(dyld._dyld_image_count())), "Guard Malloc did not load"
+weights = np.random.default_rng(2026).standard_normal((768, 512)).astype(np.float32)
+original = weights.copy()
+basis = compute_canonical_qr_basis(weights)
+assert np.array_equal(weights, original)
+assert np.max(np.abs(basis.q_f32 @ basis.r_f32 - weights)) < 1e-5
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DYLD_INSERT_LIBRARIES": "/usr/lib/libgmalloc.dylib"},
+        check=True, timeout=60,
+    )
