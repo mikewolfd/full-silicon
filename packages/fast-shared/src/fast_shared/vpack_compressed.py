@@ -4558,24 +4558,18 @@ class CompressedVPackIndex:
                         out_sc[qi, :take] = cand_sc[order]
                 return out_idx, out_sc
 
-            spans = [
-                np.arange(int(s), int(e), dtype=np.int32)
-                for s, e in zip(starts.tolist(), ends.tolist())
-                if e > s
-            ]
-            flat_toks = np.concatenate(spans)
+            if np.all(lens == 1):
+                flat_toks = starts
+            else:
+                # Translate compact token positions back into their original document spans.
+                flat_toks = np.arange(total_sub_toks, dtype=np.int32)
+                flat_toks += np.repeat(starts - sub_offsets[:-1], lens)
 
-            # Score ONLY the allowed tokens via compressed codec
-            sub_packed = (
-                pack_pq4d_c16_fastscan_blocks(self.codes_u32[flat_toks])
-                if (self.codec == "pq4d_c16" and total_sub_toks >= 128)
-                else None
-            )
-            sub_codes_u32 = (
-                np.ascontiguousarray(self.codes_u32[flat_toks], dtype=np.uint32)
-                if sub_packed is not None
-                else None
-            )
+            sub_codes_u32 = None
+            sub_packed = None
+            if self.codec == "pq4d_c16" and total_sub_toks >= 128:
+                sub_codes_u32 = self.codes_u32[flat_toks]
+                sub_packed = pack_pq4d_c16_fastscan_blocks(sub_codes_u32)
             sub_sb_f16 = (
                 np.ascontiguousarray(self.scale_bias_f16[flat_toks], dtype=np.float16)
                 if (sub_packed is not None and self.scale_bias_f16 is not None)
