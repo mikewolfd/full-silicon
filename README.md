@@ -151,6 +151,10 @@ The gateway saves inputs, completed rows and worker job IDs before publishing re
 
 Treat this directory as sensitive. It contains prompts and results. Active inputs stay pinned. Terminal batch records and generated files become eligible for cleanup after 24 hours when new work is admitted. Delete public uploads with the Files API after use. Stored batch Responses follow the response store's expiry and deletion rules. Single-request conversation history outside a batch remains in memory.
 
+Stage the model, any optional packs and any selected Qwen4 compact vocabulary map locally before accepting durable batches. The gateway reads the model files to compute SHA-256 hashes on first use and checks them again after restart. Keep files stable while jobs run. A change to the weights, tokenizer or pack policy, or a missing identity in an older journal, prevents pending rows from running. Completed results stay readable. Restoring the original bytes before reopening lets pending work resume. Once a batch has failed, submit a new batch to retry it.
+
+Drain outstanding jobs before upgrading and run the gateway and batch runner from the same build. For a software downgrade, use a separate storage directory and preserve the newer journal. Custom in-process engines must provide a trusted, nonempty `batch_model_identity` string identifying the weights and policy actually loaded. A path or model name alone is insufficient.
+
 The gateway CLI pins worker jobs to a verified local node. A coordinator URL alone cannot authorize uploading prompts. Both temporary and durable batches refuse unverified placement before staging data. Image rows that require a multimodal adapter still run locally. A completion row with an array of prompts must fit within the configured chunk size.
 
 Use matching gateway and worker builds for offline GPU reservation checks. Updated workers identify their own reservation even without coordinator status. An older worker cannot provide this proof. The gateway still blocks unknown locks and independent strict jobs.

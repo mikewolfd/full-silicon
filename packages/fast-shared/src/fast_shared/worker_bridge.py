@@ -429,7 +429,7 @@ class FastWorkerBatchExecutor:
         self, batch_id: str, model_id: str, target: BatchChunkTarget,
         require: dict[str, Any], bundle_id: str | None,
         local_in_path: Path | None, local_out_path: Path | None,
-        *, grouped: bool = False, **options: Any,
+        *, grouped: bool = False, verified: bool = False, **options: Any,
     ) -> Any:
         from fast_worker.models import JobSpec
 
@@ -441,6 +441,9 @@ class FastWorkerBatchExecutor:
             "--input", "chunk_in.json" if remote else str(local_in_path),
             "--output", "chunk_out.json" if remote else str(local_out_path),
         ]
+        if verified:
+            # An older executable must refuse before it can open the model.
+            cmd.append("--verify-batch-model")
         overrides: dict[str, Any] = {
             "label": f"batch:{batch_id}:{model_id}",
             "tags": ["full-silicon-batch", model_id],
@@ -608,19 +611,31 @@ def _execute_chunk(engine: Any, payload: dict) -> dict:
     return {"kind": kind, **_serialize_batch_result(engine.generate_batch(prompts, **gen_kwargs))}
 
 
-def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bool = False) -> int:
+def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bool = False, verified: bool = False) -> int:
     """Run a single chunk or a bounded group under one worker reservation."""
     payload = json.loads(input_path.read_text(encoding="utf-8"))
     if grouped != ("chunk_sizes" in payload):
         raise ValueError("Batch runner mode does not match input chunk sizes")
+    durable = "_worker" in payload
+    if durable != verified or (verified and not payload.get("_model_stamp")):
+        raise ValueError("Durable batch requires verified model input")
     identity = child_identity(payload, input_path)
+    if verified and identity is None:
+        raise ValueError("Durable batch requires verified worker identity")
     deadline = identity["deadline"] if identity else None
     chunks = split_chunks(payload)
-    factory = _import_factory(str(payload.get("factory") or ""))
+    from .batch_identity import load_engine, verify_factory
+
+    spec = str(payload.get("factory") or "")
+    kwargs = dict(payload.get("factory_kwargs") or {})
+    stamp = payload.get("_model_stamp")
+    current = verify_factory(spec, kwargs, stamp, payload.get("_model_sha256"))
+    factory = _import_factory(spec)
     if deadline is not None and time.time() >= deadline:
         raise TimeoutError("batch expired before model load")
-    engine = factory(**dict(payload.get("factory_kwargs") or {}))
+    engine = load_engine(factory, kwargs, current)
     try:
+        verify_factory(spec, kwargs, current)
         if len(chunks) == 1:
             out_obj = _execute_chunk(engine, payload)
         else:
@@ -634,6 +649,8 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
                 pass
 
     if identity is not None:
+        if durable:
+            identity["verified_model_stamp"] = stamp
         out_obj["_worker"] = identity
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + f".{uuid.uuid4().hex[:8]}.tmp")
@@ -657,10 +674,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--run-batch-chunk", action="store_true")
     mode.add_argument("--run-batch-group", action="store_true")
+    parser.add_argument("--verify-batch-model", action="store_true")
     parser.add_argument("--input", required=True, help="Input chunk spec JSON path")
     parser.add_argument("--output", required=True, help="Output chunk result JSON path")
     args = parser.parse_args(argv)
-    return execute_batch_chunk_file(Path(args.input), Path(args.output), grouped=args.run_batch_group)
+    return execute_batch_chunk_file(Path(args.input), Path(args.output), grouped=args.run_batch_group,
+                                    verified=args.verify_batch_model)
 
 
 __all__ = [

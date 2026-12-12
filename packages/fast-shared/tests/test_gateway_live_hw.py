@@ -83,7 +83,7 @@ class Client:
 
 
 @contextmanager
-def running_gateway(tmp_path, models, *options):
+def running_gateway(tmp_path, models, *options, hold_queue=False):
     cli = Path(sys.executable).with_name("full-silicon")
     # Run the installed entry point in its own interpreter. Check sys.modules in
     # that same process after shutdown, including imports made while serving.
@@ -93,6 +93,14 @@ def running_gateway(tmp_path, models, *options):
         "try: runpy.run_path(sys.argv[0], run_name='__main__')\n"
         "finally: assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules\n"
     )
+    if hold_queue:
+        # Create a deterministic crash point after HTTP admission but before
+        # dispatch. All runs that load weights use the unmodified CLI.
+        launcher = (
+            "import threading\n"
+            "from fast_shared.batch_api import BatchManager\n"
+            "BatchManager._worker_loop = lambda self: threading.Event().wait()\n"
+        ) + launcher
     log = tmp_path / "gateway.log"
     with log.open("w") as output:
         process = subprocess.Popen(
@@ -114,14 +122,18 @@ def running_gateway(tmp_path, models, *options):
                 time.sleep(0.1)
             yield Client(int(ready[1]))
         finally:
-            if process.poll() is None:
+            if hold_queue:
+                process.kill()
+                assert process.wait(timeout=10) == -signal.SIGKILL
+            elif process.poll() is None:
                 process.terminate()
                 try:
                     process.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
-            assert process.returncode == 0, log.read_text()
+            if not hold_queue:
+                assert process.returncode == 0, log.read_text()
 
 
 @pytest.fixture

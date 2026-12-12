@@ -196,7 +196,7 @@ def _observe(c, worker, node_id, directory, batch, *, previous=None, grouped=Fal
     assert job.cmd[:5] == [sys.executable, "-m", "fast_shared.worker_bridge", flag, "--input"]
     if grouped:
         assert json.loads(Path(job.cmd[5]).read_bytes())["chunk_sizes"] == [1, 1]
-    assert job.cmd[6] == "--output" and len(job.cmd) == 8
+    assert job.cmd[6] == "--output" and job.cmd[8:] == ["--verify-batch-model"]
     assert all(Path(path).parent == (directory / "batch").resolve() for path in job.cmd[5::2])
     assert f"verified local submission {label}" in (directory / "gateway.log").read_text()
     print(label, job.job_id, "local GPU", flush=True)

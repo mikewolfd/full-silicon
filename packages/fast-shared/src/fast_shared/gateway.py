@@ -785,6 +785,7 @@ class UnifiedModelGateway:
                 max_dim=(spec.embedding_length if spec.embedding_length > 0 else None),
                 max_seq_len=spec.context_length,
                 preload=False,
+                env={"FAST_BATCH_DURABLE": "1"} if batch_storage_dir else None,
                 python_executable=python_executable,
                 use_rolling_in_worker=(spec.kind == "chat"),
                 prefix_disk_dir=sub_disk_dir,

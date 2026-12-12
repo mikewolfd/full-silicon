@@ -2829,6 +2829,16 @@ class ChatMicroBatcher:
         )
 
     def _enqueue_and_wait(self, entry: _PendingChatRequest) -> tuple[list[Any], dict[str, Any]]:
+        from .batch_identity import expected_stamp
+
+        # A shared leader runs followers in its own thread and context. Keep
+        # verified calls on the admitting thread while sharing the engine lock.
+        if expected_stamp.get() is not None:
+            isolated = ChatMicroBatcher(self.engine, lock=self._engine_lock, max_batch_size=self.max_batch_size)
+            return isolated._queue_entry(entry)
+        return self._queue_entry(entry)
+
+    def _queue_entry(self, entry: _PendingChatRequest) -> tuple[list[Any], dict[str, Any]]:
         leader_token: int | None = None
         with self._cv:
             self._pending.append(entry)

@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 
+from .batch_identity import binding, digest
 from .batch_journal import BatchJournal, BatchRecord, JournalError, RowResult
 from .batch_worker import RecoveryPending, WorkerRecovery, cancel_recovered, cleanup_worker, destination_digest
 from .responses_api import ResponseStore
@@ -19,6 +20,7 @@ PRIVATE_RESULTS = "anthropic_batch_results"
 def execution_identity(manager, items, *, embeddings=False):
     """Keep configuration secrets out of the journal and pin only referenced models."""
     models = {}
+    weights = {}
     for item in items:
         requested = (item.get("body") or item.get("params") or {}).get("model")
         name = requested if isinstance(requested, str) else None
@@ -28,6 +30,8 @@ def execution_identity(manager, items, *, embeddings=False):
         mid, obj, _ = resolve(name)
         target = manager._resolve_chunk_target(mid, obj) if obj is not None else None
         engine = getattr(obj, "engine", obj)
+        if obj is not None and digest(mid) not in weights:
+            weights[digest(mid)] = binding(engine, target).identity
         config = asdict(target) if target else None
         models[name] = [mid, config, type(engine).__module__, type(engine).__qualname__,
                         callable(getattr(engine, "generate_batch", None))]
@@ -36,7 +40,7 @@ def execution_identity(manager, items, *, embeddings=False):
     from .worker_bridge import FastWorkerBatchExecutor
     if manager.batch_chunks_per_job > 1:
         spec.append(manager.batch_chunks_per_job)
-    identity = {"schema": 1}
+    identity = {"schema": 2, "model_sha256": weights}
     if isinstance(manager.fast_worker_executor, FastWorkerBatchExecutor):
         identity["destination_sha256"] = destination_digest(manager.fast_worker_executor)
     raw = json.dumps(spec, sort_keys=True, default=str).encode()

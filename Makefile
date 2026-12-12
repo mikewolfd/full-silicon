@@ -162,6 +162,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_openai_server_upgrades_cpu.py \
 		packages/fast-shared/tests/test_unified_gateway_and_protocols_cpu.py \
 		packages/fast-shared/tests/test_batch_journal_cpu.py \
+		packages/fast-shared/tests/test_batch_identity_cpu.py \
 		packages/fast-shared/tests/test_batch_recovery_cpu.py \
 		packages/fast-shared/tests/test_batch_worker_cpu.py \
 		packages/fast-shared/tests/test_batch_bind_cpu.py \
