@@ -4699,7 +4699,7 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     ids = [str(i) for i in range(800)]
     slices = [name for name in names for _ in range(400)]
     identity = dict(case_sha256=[strict.fingerprint(item) for item in ids], scenario="cat4-offline",
-                    source_grouping="document-bfcl-question-v1",
+                    source_grouping="document-bfcl-question-v1", extraction_check="exact-json-fields-v1",
                     calibration_sha256=strict.fingerprint("calibration"), required_fields={})
     frozen.update(identity)
     suite.update(item_ids=ids, source_ids=ids, slice_ids=slices, min_score=0, max_loss=0.01,
@@ -4782,9 +4782,10 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     legacy["ranking"].pop("execution_version")
     legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
     assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
-    legacy["ranking"]["execution_version"] = 2
-    legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
-    assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
+    for version in (2, 3):
+        legacy["ranking"]["execution_version"] = version
+        legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
+        assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
     old_doc = json.loads(json.dumps(doc))
     old_doc["qualification_manifest"].pop("source_grouping")
     for row in old_doc["results"]:
@@ -4811,6 +4812,8 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         lambda d: d.update(repeat_loop_count=1),
         lambda d: d.update(valid_schema_rate=0.9),
         lambda d: d.pop("tool_check"),
+        lambda d: d.pop("extraction_check"),
+        lambda d: d.update(extraction_check="rounded"),
         lambda d: d.pop("source_ids"),
         lambda d: d["source_ids"].__setitem__(-1, d["source_ids"][-2]),
         lambda d: d.update(source_grouping="item-id-v0"),

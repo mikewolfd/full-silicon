@@ -283,6 +283,7 @@ def test_bfcl_variants_keep_case_identity_but_share_question_source():
     assert record["item_ids"] == ["check", "abstain", "other"]
     frozen = observations.qwen4_cases([], rows, ["a" * 64, "b" * 64])
     assert frozen["source_grouping"] == "document-bfcl-question-v1"
+    assert frozen["extraction_check"] == "exact-json-fields-v1"
     a, b, c = record["source_ids"]
     assert a == b and a != c
     assert "balance" not in a
@@ -296,3 +297,20 @@ def test_bfcl_explicit_source_precedes_question_fallback():
             {"id": "missing", "question": []}]
     record = observations.case_identity("a", "cat4", "mlx", "on", bfcl_v3=rows)
     assert record["source_ids"] == ["bfcl_v3/case", "bfcl_v3/topic", "", ""]
+
+
+def test_critical_extraction_checks_exact_amounts_and_duplicate_keys():
+    gold = {"items": [{"amount": 0.1}]}
+    examples = [dict(id=str(i), extraction=gold) for i in range(5)]
+    examples.append(dict(id="raw", extraction='{"amount": 45.00000000000000001}'))
+    outputs = [
+        '{"items":[{"amount":0.10}]}',
+        '{"items":[{"amount":1e-1}]}',
+        '{"items":[{"amount":0.10000000000000001}]}',
+        '{"items":[{"amount":4500,"amount":0.1}]}',
+        '{"items":[{"amount":NaN}]}',
+        '{"amount":45}',
+    ]
+    assert observations.critical_cases(examples, outputs, [], []) == {
+        "liquidai_extraction": ["2", "3", "4", "raw"]
+    }

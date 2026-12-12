@@ -16,6 +16,7 @@ import math
 from .evidence import bucket_caps, validate_evidence
 
 QWEN4_SOURCE_GROUPING = "document-bfcl-question-v1"
+QWEN4_EXTRACTION_CHECK = "exact-json-fields-v1"
 
 
 def qwen4_policy(slice_names, *, blind: bool, speed_tie_fraction: float, memory_tie_bytes: int,
@@ -158,6 +159,9 @@ def _index(manifest, records):
             if (manifest.get("source_grouping") != QWEN4_SOURCE_GROUPING
                     or diag.get("source_grouping") != QWEN4_SOURCE_GROUPING):
                 return None, "unverified_source_grouping"
+            if (manifest.get("extraction_check") != QWEN4_EXTRACTION_CHECK
+                    or diag.get("extraction_check") != QWEN4_EXTRACTION_CHECK):
+                return None, "unverified_extraction_check"
             if diag.get("source_ids") != suite["source_ids"]:
                 return None, "mismatched_source_ids"
         rows[arm, row["repeat"]].append(row)

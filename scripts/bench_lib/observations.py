@@ -99,7 +99,7 @@ TOOL_CHECK = "exact-json-arguments-v1"
 
 def qwen4_cases(extraction, tools, request_digests):
     """Bind each input and reference to its position in the actual tokenized request."""
-    from fast_shared.outcome_eval.qualification import QWEN4_SOURCE_GROUPING
+    from fast_shared.outcome_eval.qualification import QWEN4_EXTRACTION_CHECK, QWEN4_SOURCE_GROUPING
 
     required = {}
     hashes = []
@@ -114,7 +114,7 @@ def qwen4_cases(extraction, tools, request_digests):
                 if schema.get("required"):
                     required[str(item["id"]).strip()] = schema["required"]
     return dict(scenario="cat4-offline", case_sha256=hashes, required_fields=required,
-                source_grouping=QWEN4_SOURCE_GROUPING)
+                source_grouping=QWEN4_SOURCE_GROUPING, extraction_check=QWEN4_EXTRACTION_CHECK)
 
 
 def _exact_json(raw):
@@ -173,16 +173,20 @@ def critical_cases(examples, outputs, tool_items, tool_outputs):
             return any(changed(value, gold.get(key)) for key, value in pred.items())
         if isinstance(pred, list) and isinstance(gold, list):
             return any(changed(v, gold[i] if i < len(gold) else None) for i, v in enumerate(pred))
+        # The dataset loader has already decoded numeric reference fields.
+        if isinstance(gold, float):
+            gold = Decimal(str(gold))
         return isinstance(pred, bool) != isinstance(gold, bool) or pred != gold
 
     failed = {"liquidai_extraction": [], "bfcl_v3": []}
     for row, raw in zip(examples, outputs, strict=True):
         gold = row["extraction"]
         try:
-            pred = json.loads(_strip_json_fences(raw))
-        except ValueError:
-            continue  # invalid outputs already receive zero task credit
-        if changed(pred, json.loads(gold) if isinstance(gold, str) else gold):
+            pred = _exact_json(_strip_json_fences(raw))
+        except (ValueError, RecursionError, InvalidOperation):
+            failed["liquidai_extraction"].append(str(row["id"]))
+            continue
+        if changed(pred, _exact_json(gold) if isinstance(gold, str) else gold):
             failed["liquidai_extraction"].append(str(row["id"]))
     for row, raw in zip(tool_items, tool_outputs, strict=True):
         if not _safe_arguments(row, raw):

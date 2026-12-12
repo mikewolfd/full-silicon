@@ -494,7 +494,7 @@ def check(manifest: dict, doc: dict) -> dict:
         from fast_shared.outcome_eval.qualification import rank_pair
 
         ranking = rank_pair(manifest, rows, lock_swap_delta_mib=swap)
-        ranking["execution_version"] = 3
+        ranking["execution_version"] = 4
         ranking["execution_host"] = {k: host.get(k) for k in ("chip", "macos_ver", "mlx_ver", "machine")}
         ranking["manifest_hash"] = fingerprint(manifest)
         ranking["snapshot_fingerprint"] = manifest["snapshot_fingerprint"]

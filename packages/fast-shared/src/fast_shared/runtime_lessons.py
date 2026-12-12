@@ -1530,7 +1530,7 @@ def shadow_codec_choice(
               "reason": "unqualified", "deployment_approved": False}
     ranking = verdict.get("ranking")
     if (verdict.get("status") != "PASS" or not isinstance(ranking, Mapping)
-            or ranking.get("version") != 1 or ranking.get("execution_version") != 3
+            or ranking.get("version") != 1 or ranking.get("execution_version") != 4
             or ranking.get("status") != "PASS"
             or not ranking.get("evidence_id") or verdict.get("scope") != "offline_comparison"):
         return result
