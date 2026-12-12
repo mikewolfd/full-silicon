@@ -3,8 +3,7 @@
 Use --plan to inspect the installed local runner and scheduler without loading a
 model, submitting jobs or uploading files. This always refuses protected placement.
 
-Use --out alone outside a reservation with a local daemon that exposes its
-instance before authentication and supports keep-alive. Only bundled
+Use --out alone outside a reservation with a verified local macOS daemon. Only bundled
 package sources and the fixed test vector travel. No gateway traffic, tokens, weights, or user files enter the bundle.
 This tests the execution substrate. It cannot certify durable remote recovery.
 """
@@ -21,6 +20,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import stat
 import subprocess
 import sys
 import tarfile
@@ -102,39 +102,71 @@ def _local_get(connection, route):
         return json.loads(response.read(1 << 20))
 
 
+def _owns_peer(sock, pid):
+    """Require the server half of this exact established TCP connection."""
+    if sys.platform != "darwin":
+        return False
+    server, client = sock.getpeername(), sock.getsockname()
+    expected = f"n{server[0]}:{server[1]}->{client[0]}:{client[1]}"
+    try:
+        rows = subprocess.check_output(
+            ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-u", str(os.geteuid()),
+             "-iTCP", "-sTCP:ESTABLISHED", "-Fpn"],
+            timeout=0.5, text=True, stderr=subprocess.DEVNULL,
+        ).splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return [row for row in rows if row.startswith("p")] == [f"p{pid}"] and expected in rows
+
+
 @contextmanager
 def _local_client(timeout=15):
-    """Never send credentials unless the saved daemon identifies itself first."""
+    """Prove the peer before sending a credential and the instance before use."""
     from fast_worker.client import HttpCoordinatorClient, load_token, read_daemon_info, resolve_state_dir
     from fast_worker.protocol import ROUTE_HEALTHZ
 
-    info = read_daemon_info(resolve_state_dir()) or {}
+    state = resolve_state_dir()
+    for path, kind in ((state, stat.S_ISDIR), (state / "daemon.json", stat.S_ISREG)):
+        meta = path.lstat()
+        verify(kind(meta.st_mode) and meta.st_uid == os.geteuid() and not meta.st_mode & 0o077,
+               "private local coordinator state required")
+    info = read_daemon_info(state) or {}
+    pid = info.get("pid")
+    verify(type(pid) is int and pid > 1, "local coordinator pid required")
     port = info.get("port")
     verify(type(port) is int and 0 < port < 65536 and info.get("url") == f"http://127.0.0.1:{port}"
            and all(isinstance(info.get(key), str) and info[key].strip()
                    for key in ("instance_id", "node_id", "token_path")), "local coordinator required")
 
-    # Direct HTTP has no environment proxies or redirects. Do not reconnect
-    # between checking the instance and sending credentials to that same peer.
+    # The coordinator closes each response. Disable implicit reconnect so
+    # that every new socket must pass the OS ownership check before use.
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)) as connection:
         connection.connect()
         connection.auto_open = False
         health = _local_get(connection, ROUTE_HEALTHZ)
         verify(health.get("service") == "fast-worker" and health.get("ok") is True,
                "unexpected local service")
-        if "instance_id" not in health:
+        verify(health.get("instance_id", info["instance_id"]) == info["instance_id"],
+               "local coordinator identity mismatch")
+
+        def trusted():
+            if connection.sock is None:
+                connection.connect()
+            if not _owns_peer(connection.sock, pid):
+                connection.close()
+                return False
+            return True
+
+        if not trusted():
             yield None, info, health
             return
-        verify(health["instance_id"] == info["instance_id"] and connection.sock is not None,
-               "local coordinator identity mismatch")
         token, _ = load_token(token_file=info["token_path"])
         verify(token, "local token unavailable")
 
         class LocalClient(HttpCoordinatorClient):
-            # Keep the worker's request encoding and record parsing. Every
-            # authenticated request must use the already verified socket.
+            # Keep the worker's request encoding and record parsing.
             def _request_raw(self, method, path, *, query=None, body=None, headers=None, timeout_sec=None):
-                verify(connection.sock is not None, "local coordinator disconnected")
+                verify(trusted(), "unverified local coordinator peer")
                 connection.sock.settimeout(timeout_sec or timeout)
                 if query:
                     path += "?" + urlencode(query)
@@ -144,7 +176,12 @@ def _local_client(timeout=15):
                     verify(200 <= response.status < 300, "local coordinator request refused")
                     return response.status, response.read()
 
-        yield LocalClient(info["url"], token, timeout_sec=timeout), info, health
+        client = LocalClient(info["url"], token, timeout_sec=timeout)
+        authenticated = client.health()
+        verify(authenticated.get("authenticated") is True and authenticated.get("pid") == pid
+               and authenticated.get("instance_id") == info["instance_id"],
+               "authenticated local coordinator required")
+        yield client, info, authenticated
 
 
 def plan():
@@ -420,11 +457,8 @@ def checked_bundle():
 
 
 def qualify(out, chips):
-    with _local_client() as (client, info, _):
+    with _local_client() as (client, _, _):
         verify(client is not None, "local coordinator identity unverified")
-        health = client.health()
-        verify(health.get("authenticated") is True and health.get("instance_id") == info["instance_id"],
-               "authenticated local coordinator required")
         _qualify(client, out, chips)
 
 
