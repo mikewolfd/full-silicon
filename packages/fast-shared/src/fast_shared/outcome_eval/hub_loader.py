@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+from decimal import Decimal
 import gzip
 import hashlib
 import html as _html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -388,17 +390,21 @@ def read_arrow_ipc_rows(path: str | Path) -> list[dict[str, Any]]:
 
 def read_jsonl_rows(path: str | Path) -> list[dict[str, Any]]:
     """Read UTF-8 JSONL (or JSON list) records."""
+    return _read_jsonl_rows(path, json.loads)
+
+
+def _read_jsonl_rows(path: str | Path, decode: Callable[[str], Any]) -> list[dict[str, Any]]:
     text = Path(path).read_text(encoding="utf-8").strip()
     if not text:
         return []
     if text.startswith("["):
-        parsed = json.loads(text)
+        parsed = decode(text)
         return list(parsed) if isinstance(parsed, list) else []
     rows: list[dict[str, Any]] = []
     for line in text.splitlines():
         s = line.strip()
         if s:
-            rows.append(json.loads(s))
+            rows.append(decode(s))
     return rows
 
 
@@ -1266,6 +1272,41 @@ def load_livebench_reasoning(
 # ---------------------------------------------------------------------------
 
 
+def _source_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: row[k] for k in ("source_id", "document_id", "template_id") if k in row}
+
+
+def _reference_json(raw: str) -> tuple[Any, bool]:
+    """Decode public scorer values and detect decimals lost by the float round trip."""
+    rounded = False
+
+    def number(token: str) -> float:
+        nonlocal rounded
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite reference number")
+        if Decimal(str(value)) != Decimal(token):
+            rounded = True
+        return value
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate reference JSON key")
+        return obj
+
+    data = json.loads(raw, object_pairs_hook=unique, parse_float=number, parse_constant=number)
+    return data, rounded
+
+
+def _bfcl_answer_json(raw: str) -> Any:
+    # BFCL's argument matcher consumes decoded numeric candidates only.
+    data, rounded = _reference_json(raw)
+    if rounded:
+        raise ValueError("BFCL reference would lose decimal precision")
+    return data
+
+
 def load_liquidai_extraction(
     *,
     tier: str = "tier1",
@@ -1292,7 +1333,9 @@ def load_liquidai_extraction(
             raw_schema = r.get("schema")
             raw_ext = r.get("extraction")
             schema_obj = json.loads(raw_schema) if isinstance(raw_schema, str) else raw_schema
-            ext_obj = json.loads(raw_ext) if isinstance(raw_ext, str) else raw_ext
+            ext_obj, rounded = _reference_json(raw_ext) if isinstance(raw_ext, str) else (raw_ext, False)
+            if not isinstance(ext_obj, dict):
+                raise ValueError("expected LiquidAI reference object")
             recs.append(
                 {
                     "id": str(r.get("id") or f"{split_name}:{idx}"),
@@ -1302,6 +1345,9 @@ def load_liquidai_extraction(
                     "document": str(r.get("document") or ""),
                     "schema": schema_obj,
                     "extraction": ext_obj,
+                    # Keep ordinary case hashes stable. Bind the original text if float decoding lost digits.
+                    **({"extraction_json": raw_ext} if rounded else {}),
+                    **_source_fields(r),
                 }
             )
         return stratified_sha256_sample(
@@ -1351,8 +1397,12 @@ def load_bfcl_v3(
             p_a = download_pinned_file(
                 "bfcl_v3", spec["answers"], lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
             )
-            for a_row in read_jsonl_rows(p_a):
-                ans_map[str(a_row["id"])] = a_row.get("ground_truth")
+            for a_row in _read_jsonl_rows(p_a, _bfcl_answer_json):
+                answer_id = str(a_row["id"])
+                truth = a_row.get("ground_truth")
+                if answer_id in ans_map or not isinstance(truth, list) or not truth:
+                    raise ValueError(f"duplicate or invalid BFCL reference for {answer_id}")
+                ans_map[answer_id] = truth
 
         is_irrel = sp_name == "irrelevance"
         sp_items: list[dict[str, Any]] = []
@@ -1366,6 +1416,7 @@ def load_bfcl_v3(
                     "functions": r.get("function") or [],
                     "ground_truth": [] if is_irrel else (ans_map.get(rid) or []),
                     "is_irrelevance": is_irrel,
+                    **_source_fields(r),
                 }
             )
         out.extend(

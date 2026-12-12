@@ -32,13 +32,14 @@ def case_identity(
                  if row.get(k) is not None),
                 None,
             )
-            if source is None and dataset == "bfcl_v3":
-                # Different tool menus can reuse the same underlying request.
-                source = fingerprint(row["question"]) if row.get("question") else ""
             if source is None:
-                source = item
-            if row.get("document") and source == item:
-                source = hashlib.sha256(str(row["document"]).encode()).hexdigest()
+                if dataset == "bfcl_v3":
+                    # Different tool menus can reuse the same underlying request.
+                    source = fingerprint(row["question"]) if row.get("question") else ""
+                elif row.get("document"):
+                    source = hashlib.sha256(str(row["document"]).encode()).hexdigest()
+                else:
+                    source = item
             items.append(item)
             sources.append(f"{dataset}/{source}" if str(source).strip() else "")
             slices.append(dataset)
@@ -180,7 +181,7 @@ def critical_cases(examples, outputs, tool_items, tool_outputs):
 
     failed = {"liquidai_extraction": [], "bfcl_v3": []}
     for row, raw in zip(examples, outputs, strict=True):
-        gold = row["extraction"]
+        gold = row.get("extraction_json", row["extraction"])
         try:
             pred = _exact_json(_strip_json_fences(raw))
         except (ValueError, RecursionError, InvalidOperation):
