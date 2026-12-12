@@ -3815,7 +3815,8 @@ class FastGemma4Engine:
                     return False
                 return mtp_gate or should_use_speculative(eff_spec, False, min(n_docs, wave_bs), temperature)
 
-            if use_ane and resolved_grammars is None and ring_for_batch is None:
+            used_ane_wave = use_ane and resolved_grammars is None and ring_for_batch is None
+            if used_ane_wave:
                 self._b1_slot_cache_buf = None
                 ane_worker = self._get_ane_worker(sys_ids, pkv)
                 ane_cur = ane_worker.run_wave_cpu_ane([suf_all[i] for i in waves[0]])
@@ -3878,6 +3879,8 @@ class FastGemma4Engine:
             elif _should_enter_mtp_spec_waves():
                 can_slot_mtp = _can_slot_mtp
                 wave_valid_schemas: list[bool | None] = [None] * n_docs
+                wave_layouts: list[str | None] = [None] * n_docs
+                wave_caches: set[bool | None] = set()
                 for w_docs in waves:
                     Bw = len(w_docs)
                     sufs_w = [suf_all[i] for i in w_docs]
@@ -4177,10 +4180,14 @@ class FastGemma4Engine:
                             dec_res.get("suffix_memory_bytes", 0)
                         )
                     w_valids = dec_res.get("valid_schemas")
+                    w_layouts = dec_res.get("per_item_json_layout")
+                    wave_caches.add(cache.get("kv_i8"))
                     for r, doc_i in enumerate(w_docs):
                         all_gen_toks[doc_i] = dec_res["gen_toks"][r]
                         if w_valids is not None:
                             wave_valid_schemas[doc_i] = bool(w_valids[r])
+                        if w_layouts is not None:
+                            wave_layouts[doc_i] = w_layouts[r]
                     if reusable_b1_cache:
                         self._release_b1_slot_cache(cache)
                     del cache
@@ -4193,6 +4200,12 @@ class FastGemma4Engine:
                     )
                 if all(v is not None for v in wave_valid_schemas):
                     roll_valid_schemas = [bool(v) for v in wave_valid_schemas]
+                extra_roll_stats.update(
+                    per_item_json_layout=wave_layouts,
+                    slot_kv_i8=next(iter(wave_caches)) if len(wave_caches) == 1 else None,
+                    b_slots=wave_bs,
+                    peak_active_slots=max(map(len, waves)),
+                )
             else:
                 self._b1_slot_cache_buf = None
                 rolling_used = True
@@ -4249,6 +4262,10 @@ class FastGemma4Engine:
                 tot_ff_toks = roll_res["ff_tokens"]
                 used_ane_ring_flag = bool(roll_res.get("used_ane_ring", False))
                 extra_roll_stats = {
+                    "per_item_json_layout": roll_res.get("per_item_json_layout"),
+                    "slot_kv_i8": roll_res.get("slot_kv_i8"),
+                    "b_slots": roll_res.get("b_slots"),
+                    "peak_active_slots": roll_res.get("peak_active_slots"),
                     "llm_steps": roll_res["llm_steps"],
                     "ff_early14_steps": roll_res["ff_early14_steps"],
                     "ff_jump_steps": int(roll_res.get("ff_jump_steps", 0)),
@@ -4315,7 +4332,7 @@ class FastGemma4Engine:
             peak_gb = mx.get_peak_memory() / (1024**3)
             stats = {
                 "mode_requested": eff_mode,
-                "mode_used": "hetero_ane_gpu" if (use_ane or used_ane_ring_flag) else "gpu",
+                "mode_used": "hetero_ane_gpu" if (used_ane_wave or used_ane_ring_flag) else "gpu",
                 "rolling": rolling_used,
                 "kv_i8": actual_kv_i8_used,
                 "speculative": any_spec_used,

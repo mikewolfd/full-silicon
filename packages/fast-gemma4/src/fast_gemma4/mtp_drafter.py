@@ -12,7 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .grammar import GrammarHelper
+from .grammar import GrammarHelper, new_doc_matcher
 from .kernels import (
     fused_geglu_split,
     fused_norm_add_norm,
@@ -929,22 +929,17 @@ def run_decode_mtp(
             return list(up_fn(orig_doc_ids[b]))
         return list(getattr(h, "upfront_ff", ()))
 
-    def _new_doc_matcher(b: int) -> Any:
-        h = doc_helpers[b]
-        if h is None:
-            return None
-        by_doc = getattr(h, "new_matcher_for_doc", None)
-        if callable(by_doc):
-            return by_doc(orig_doc_ids[b])
-        return h.new_matcher()
-
     upfront_lists = [_helper_upfront_tokens(b) for b in range(B)]
     upfront_lens = [len(u) for u in upfront_lists]
     fallback_pad = next((int(u[0]) for u in upfront_lists if u), int(new_to_old[0]))
 
     is_slot_cache = "swa_cap" in cache
     slot_mx = mx.arange(B, dtype=mx.int32)
-    matchers = [_new_doc_matcher(b) for b in range(B)]
+    matchers, layouts = [], []
+    for b in range(B):
+        matcher, layout = new_doc_matcher(doc_helpers[b], orig_doc_ids[b])
+        matchers.append(matcher)
+        layouts.append(layout)
     doc_ctx: list[list[int]] = [
         [int(t) for t in doc_prompts[b]] if doc_prompts is not None else [] for b in range(B)
     ]
@@ -1408,6 +1403,7 @@ def run_decode_mtp(
         "decode_sec": dec_sec,
         "gen_toks": gen_toks,
         "valid_schemas": valid_schemas,
+        "per_item_json_layout": layouts,
         "tot_out_tok": tot_gen,
         "verify_steps": verify_steps,
         "acc_tok_per_step": tot_gen / max(B * verify_steps, 1),
