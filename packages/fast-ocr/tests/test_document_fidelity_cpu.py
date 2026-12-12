@@ -7,6 +7,7 @@ from PIL import Image
 import pytest
 
 from fast_ocr import FastOCR, cli
+from fast_ocr.markdown_struct import validate_markdown
 from fast_ocr.table_qa import render_plain_tables
 from fast_ocr.types import OCRResult
 
@@ -28,7 +29,7 @@ def _page(text: str, page_index: int = 0, **kwargs) -> OCRResult:
 
 
 def test_plain_tables_preserve_literals_empty_fields_and_order() -> None:
-    prose = "Keep <field>, 3 < 9 and 9 > 3.\n"
+    prose = "Keep <field>, <table-name>, <td-id>, 3 < 9 and 9 > 3.\n"
     html = "<table><tr><td>café</td><td></td><td>&lt;123&gt;</td></tr></table>"
     gfm = "| Alias | Value |\n| --- | --- |\n| A\\|B | -001.50 |\n| C:\\data | +02 |\n"
     source = prose + html + "\n" + gfm + "End."
@@ -36,10 +37,22 @@ def test_plain_tables_preserve_literals_empty_fields_and_order() -> None:
     assert result.text == prose + "café\t\t<123>\nAlias\tValue\nA|B\t-001.50\nC:\\data\t+02\nEnd."
     assert result.initial_raw_text == result.raw_text == source and result.complete
     assert result.metadata["plain_text"]["tables"] == 2
+    assert render_plain_tables(_page(prose)).text == prose
     assert render_plain_tables(result) is result
     for fmt in ("markdown", "raw"):
         original = OCRResult(text=source, raw_text=source, output_format=fmt, backend_used="ovis:fixture")
         assert render_plain_tables(original) is original
+
+
+@pytest.mark.parametrize(("source", "rows"), [
+    ("| Qty |\n| --- |\n| 0007 |", "Qty\n0007"),
+    ("|A|B|\n|-|-|\n|1|2|", "A\tB\n1\t2"),
+    ("|A|B|\n|:-|-:|\n|1|2|", "A\tB\n1\t2"),
+])
+def test_short_markdown_separators_and_single_columns_render_as_text(source, rows) -> None:
+    result = render_plain_tables(_page(source))
+    assert result.complete and result.text == rows and result.raw_text == source
+    assert result.metadata["plain_text"]["tables"] == 1
 
 
 @pytest.mark.parametrize("source", [
@@ -70,6 +83,12 @@ def test_selected_retry_preserves_its_pre_continuation_read() -> None:
 
 class _LedgerReads:
     def ocr_image(self, src, *, page_index, output_format):
+        if output_format == "markdown":
+            raw = LEDGER[:-8] if Path(src).stem == "cut" else LEDGER
+            return OCRResult(
+                text=raw, raw_text=raw, backend_used="ovis:fixture", page_index=page_index,
+                markdown_validation=validate_markdown(raw),
+            )
         assert output_format == "text"
         if Path(src).stem == "merged":
             return _page(MERGED, page_index)
@@ -119,6 +138,36 @@ def test_ledger_cli_single_batch_and_truncated_json(tmp_path, monkeypatch, capsy
     assert cli.main(["run", str(paths[2]), *options[:-1], "--out", str(transcript)]) == 2
     assert transcript.read_text() == "prior result"
     assert capsys.readouterr().out == ""
+
+    directory = tmp_path / "transcripts"
+    assert cli.main(["run", *map(str, paths), *options[:-1], "--out", f"{directory}/"]) == 2
+    errors = capsys.readouterr().err
+    assert "merged.png" in errors and "cut.png" in errors and "ledger.png" not in errors
+    assert list(directory.iterdir()) == [directory / "ledger.txt"]
+    assert (directory / "ledger.txt").read_text() == PLAIN
+
+
+def test_incomplete_markdown_keeps_status_evidence_and_skips_transcript(tmp_path, monkeypatch, capsys) -> None:
+    path = tmp_path / "cut.png"
+    Image.new("RGB", (16, 16), "white").save(path)
+    monkeypatch.setattr(cli, "FastOCR", lambda **kwargs: FastOCR(ovis_engine=_LedgerReads(), **kwargs))
+    output = tmp_path / "markdown"
+    output.mkdir()
+    assert cli.main(["run", str(path), "--backend", "ovis", "--json", "--out", str(output)]) == 2
+    captured = capsys.readouterr()
+    assert "cut.png" in captured.err and "invalid_markdown" in captured.err
+    assert "Glass lens" not in captured.err and not (output / "cut.md").exists()
+    record, = json.loads((output / "results.json").read_text())["results"]
+    assert record == json.loads(captured.out)["results"][0]
+    assert record["finish_reason"] == "stop" and not record["complete"]
+    assert record["incomplete_reason"] == "invalid_markdown"
+    assert record["raw_text"] == LEDGER[:-8]
+    assert not record["markdown_validation"]["html_tables_balanced"]
+    assert record["markdown_validation"]["errors"]
+
+    advisory = validate_markdown(LEDGER, allow_html_tables=False)
+    assert advisory.errors == ("unexpected_raw_html_table",)
+    assert OCRResult(text=LEDGER, raw_text=LEDGER, backend_used="ovis:fixture", markdown_validation=advisory).complete
 
 
 def test_parquet_retains_evidence_and_rejects_parseable_truncation(tmp_path, monkeypatch) -> None:

@@ -513,6 +513,7 @@ def _serialize_result(path: Path, res: OCRResult) -> dict[str, Any]:
         "cropped_box_px": list(res.cropped_box_px) if res.cropped_box_px is not None else None,
         "finish_reason": res.finish_reason,
         "complete": res.complete,
+        "incomplete_reason": res.incomplete_reason,
         "text": res.text,
         "raw_text": res.raw_text,
         "initial_raw_text": res.initial_raw_text,
@@ -550,8 +551,12 @@ def _write_run_output(
             (out_path / "results.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return
 
+    # Combined transcripts require every document. Diagnostic JSON keeps all available pages.
+    write_json = as_json or out_path.suffix.lower() == ".json"
+    if not write_json and any(not res.complete for _, res in records):
+        return
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if as_json or out_path.suffix.lower() == ".json":
+    if write_json:
         out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     else:
         out_path.write_text("\n\n".join(res.text for _, res in records), encoding="utf-8")
@@ -577,14 +582,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "results": [_serialize_result(p, r) for p, r in records],
     }
 
-    incomplete = [r for _, r in records if not r.complete]
-    for result in incomplete:
+    incomplete = [(src, r) for src, r in records if not r.complete]
+    for src, result in incomplete:
         plain = result.metadata.get("plain_text", {})
-        reason = plain.get("reason") or ("loop" if result.metadata.get("loop_trim") else result.finish_reason)
-        print(f"Page {result.page_index} incomplete ({reason})", file=sys.stderr)
+        reason = plain.get("reason") or result.incomplete_reason
+        print(f"{src} page {result.page_index} incomplete ({reason})", file=sys.stderr)
 
-    # Keep diagnostic JSON available on failure without overwriting a transcript with a partial read.
-    if args.out is not None and (not incomplete or args.json or Path(args.out).suffix.lower() == ".json"):
+    if args.out is not None:
         _write_run_output(
             args.out,
             records,

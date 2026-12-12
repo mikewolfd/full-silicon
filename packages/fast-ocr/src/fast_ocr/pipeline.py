@@ -1003,7 +1003,7 @@ def _region_attempts(
 
 
 def _crop_finish(crops: Sequence[OCRResult]) -> str:
-    return next((r.finish_reason if r.finish_reason != "stop" else "loop" for r in crops if not r.complete), "stop")
+    return next((reason for r in crops if (reason := r.incomplete_reason)), "stop")
 
 
 def _keep_escalated_pages(previous: list[OCRResult], merged: list[OCRResult]) -> list[OCRResult]:
@@ -3421,6 +3421,7 @@ class AutoOCRPipeline:
             record = {
                 "page_index": res.page_index, "backend_used": res.backend_used, "text_length": len(res.text),
                 "complete": res.complete, "finish_reason": res.finish_reason, "attempts": res.attempts,
+                "incomplete_reason": res.incomplete_reason,
                 "rotation_applied_cw": res.rotation_applied_cw, "cropped_box_px": res.cropped_box_px,
             }
             if res.raw_text != res.text:

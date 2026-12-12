@@ -178,9 +178,22 @@ class OCRResult:
             object.__setattr__(self, "initial_raw_text", self.raw_text)
 
     @property
+    def incomplete_reason(self) -> str | None:
+        """Keep decoder status separate from structural failure of the chosen rendering."""
+        if self.finish_reason != "stop":
+            return self.finish_reason
+        if self.metadata.get("loop_trim"):
+            return "loop"
+        val = self.markdown_validation
+        if self.output_format == "markdown" and val is not None and not (
+            val.fence_balanced and val.math_balanced and val.html_tables_balanced and val.gfm_tables_rectangular
+        ):
+            return "invalid_markdown"
+        return None
+
+    @property
     def complete(self) -> bool:
-        """A trimmed loop can have a usable prefix even though decoding stopped early."""
-        return self.finish_reason == "stop" and not self.metadata.get("loop_trim")
+        return self.incomplete_reason is None
 
     def attempt(self, action: str, *, selected: bool, **details: Any) -> dict[str, Any]:
         """Retain an additional decode without copying timings, logits or image buffers."""
@@ -192,6 +205,7 @@ class OCRResult:
             "raw_text": self.raw_text,
             "finish_reason": self.finish_reason,
             "complete": self.complete,
+            "incomplete_reason": self.incomplete_reason,
             "rotation_applied_cw": self.rotation_applied_cw,
             "cropped_box_px": self.cropped_box_px,
             **details,

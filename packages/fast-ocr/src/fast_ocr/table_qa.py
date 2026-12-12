@@ -82,7 +82,7 @@ _TOTAL_COLUMN_HEADER_RE = re.compile(
 _FOOTNOTE_ROW_RE = re.compile(r"^\s*[*†‡§]*\s*(?:note|notes)\s*:", re.IGNORECASE)
 _CONTINUATION_HEADING_RE = re.compile(r"(?:[—–\-]\s*CON\.?|CONTINUED)\s*$", re.IGNORECASE)
 _GFM_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
-_HTML_TABLE_BLOCK_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
+_HTML_TABLE_BLOCK_RE = re.compile(r"<table(?=[\s/>]).*?</table\s*>", re.IGNORECASE | re.DOTALL)
 _HTML_TR_RE = re.compile(r"(<tr\b[^>]*>)(.*?)(</tr>)", re.IGNORECASE | re.DOTALL)
 _HTML_CELL_RE = re.compile(r"<(t[dh])\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 
@@ -480,7 +480,11 @@ def _split_gfm_row(line: str, *, plain: bool = False) -> list[str]:
     return cells
 
 
-def _is_gfm_separator_row(cells: Sequence[str]) -> bool:
+def _is_gfm_separator_row(cells: Sequence[str], *, plain: bool = False) -> bool:
+    if plain:
+        # Match the Markdown validator's one-or-more dashes and single-column grids.
+        # Keep the stricter minimums used for financial table QA below.
+        return bool(cells) and all(re.fullmatch(r":?-+:?", cell) for cell in cells)
     if len(cells) < 2:
         return False
     return all(bool(_GFM_SEP_CELL_RE.match(c.replace(" ", ""))) for c in cells if c != "") and any(
@@ -498,9 +502,10 @@ def _gfm_ranges(lines: Sequence[str], *, plain: bool = False) -> Iterator[tuple[
         if "|" in line and "|" in nxt:
             hdr_cells = _split_gfm_row(line, plain=plain)
             sep_cells = _split_gfm_row(nxt)
-            if plain and _is_gfm_separator_row(sep_cells) and len(sep_cells) != len(hdr_cells):
+            separator = _is_gfm_separator_row(sep_cells, plain=plain)
+            if plain and separator and len(sep_cells) != len(hdr_cells):
                 raise ValueError("ragged table header")
-            if len(hdr_cells) >= 2 and len(sep_cells) == len(hdr_cells) and _is_gfm_separator_row(sep_cells):
+            if separator and len(sep_cells) == len(hdr_cells):
                 rows: list[list[str]] = [hdr_cells]
                 j = i + 2
                 while j < n and "|" in lines[j] and lines[j].strip():
@@ -524,7 +529,7 @@ def _extract_gfm_tables(text: str) -> list[ParsedTable]:
 def _plain_rows(rows: Sequence[Sequence[str]]) -> str:
     if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
         raise ValueError("empty or ragged table")
-    if any(re.search(r"[\t\r\n]|<br\b", cell, re.I) for row in rows for cell in row):
+    if any(re.search(r"[\t\r\n]|<br(?=[\s/>])", cell, re.I) for row in rows for cell in row):
         raise ValueError("multiline table cell")
     return "\n".join("\t".join(row) for row in rows)
 
@@ -557,7 +562,7 @@ def render_plain_tables(result: OCRResult) -> OCRResult:
 
     def append_prose(segment: str) -> None:
         nonlocal count
-        if re.search(r"</?(?:table|tr|td|th|thead|tbody|tfoot)\b", segment, re.I):
+        if re.search(r"</?(?:table|tr|td|th|thead|tbody|tfoot)(?=[\s/>]|$)", segment, re.I):
             raise ValueError("incomplete table markup")
         lines = segment.splitlines(keepends=True)
         pos = 0
