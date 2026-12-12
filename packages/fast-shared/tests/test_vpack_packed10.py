@@ -132,3 +132,38 @@ def test_metal_matches_packed_reference():
         cand = np.arange(129) if allowed is None else np.asarray(allowed)
         order = np.lexsort((np.broadcast_to(cand, (len(q), len(cand))), -ref[:, cand]), axis=1)[:, :5]
         np.testing.assert_equal(ids, cand[order])
+
+
+@pytest.mark.parametrize("no_compiler", [False, True])
+def test_invalid_candidates_and_missing_compiler(monkeypatch, no_compiler):
+    from fast_shared import _vpack_packed10 as module
+
+    p = Packed10.encode(vp.l2_normalize_f32(docs(3)))
+    q = np.ones((2, 128), np.float32)
+    q[1, 0] = np.nan
+    ids = np.array([[-1, 1, 7], [0, 2, -1]], np.int32)
+    if no_compiler:
+        module._cpu_kernel.cache_clear()
+        monkeypatch.setattr(module.ck, "_compile_shared_kernel", lambda *args, **kwargs: None)
+    try:
+        i, s = p.topk(q, ids, k=3, mx=None, backend="portable_cpp")
+        np.testing.assert_equal(i, [[1, -1, -1], [-1, -1, -1]])
+        np.testing.assert_equal(s[i == -1], np.float32(-1e30))
+        np.testing.assert_allclose(s[0, 0], q[0] @ p.reconstruct(1), atol=2e-6)
+        with pytest.raises(ValueError, match="matching query"):
+            p.cpu_scores(q[:, :64], ids, "auto")
+    finally:
+        module._cpu_kernel.cache_clear()
+
+
+@pytest.mark.skipif(os.environ.get("VPACK_PACKED10_METAL_TEST") != "1", reason="requires allocated Metal")
+def test_invalid_metal_gather():
+    import mlx.core as mx
+
+    p = Packed10.encode(vp.l2_normalize_f32(docs(4)))
+    q = np.ones((2, 128), np.float32)
+    q[1, 0] = np.nan
+    ids = np.array([[-1, 2, 8], [0, 1, 2]], np.int32)
+    i, s = p.topk(q, ids, k=3, mx=mx, backend="auto")
+    np.testing.assert_equal(i, [[2, -1, -1], [-1, -1, -1]])
+    np.testing.assert_equal(s[i == -1], np.float32(-1e30))

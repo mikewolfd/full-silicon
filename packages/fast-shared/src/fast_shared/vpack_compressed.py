@@ -4260,6 +4260,9 @@ class CompressedVPackIndex:
             mx.eval(cand_mx, cand_sc_mx)  # guard: allow-eval
             cand_ids = np.array(cand_mx, dtype=np.int32)
             cand_sc = np.array(cand_sc_mx, dtype=np.float32)
+            if packed is not None:
+                out_idx, out_sc = _vpack_packed10.sorted_topk(cand_ids, cand_sc, k, n_vecs)
+                return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
             out_idx = np.full((q_n, k), -1, dtype=np.int32)
             out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
             for qi in range(q_n):

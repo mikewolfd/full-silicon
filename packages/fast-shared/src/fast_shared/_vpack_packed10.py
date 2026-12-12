@@ -55,6 +55,10 @@ def _metal_source(dim):
         if (rank >= depth) return;
         const size_t cand = (size_t)row * depth + rank;
         const uint doc = ids[cand];
+        if (doc >= uint(high_shape[0])) {{
+            if (!lane) scores[cand] = -INFINITY;
+            return;
+        }}
         const size_t offset = (size_t)doc * dim;
         const size_t query_offset = (size_t)row * dim;
         float acc = 0;
@@ -74,7 +78,7 @@ def _metal_source(dim):
 
 
 _CPP_SOURCE = r"""
-// Candidate IDs have already been validated by the PQ4D search.
+// Single-thread refinement. The parallel stage-one scan owns the search thread budget.
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -85,13 +89,18 @@ using C4 = int8_t __attribute__((vector_size(4)));
 
 extern "C" __attribute__((visibility("default"))) void packed10_scores(const float* queries, const int32_t* ids,
                                 const int8_t* high, const uint8_t* low, const float* candidate_scales,
-                                int n_queries, int depth, int dim, float* scores) {
+                                int n_queries, int depth, int dim, int n_docs, float* scores) {
     for (int qi = 0; qi < n_queries; ++qi) {
         const float* query = queries + size_t(qi) * dim;
         for (int r = 0; r < depth; ++r) {
             size_t candidate = size_t(qi) * depth + r;
-            const int8_t* h = high + size_t(ids[candidate]) * dim;
-            const uint8_t* l = low + size_t(ids[candidate]) * (dim / 4);
+            const int32_t id = ids[candidate];
+            if (id < 0 || id >= n_docs) {
+                scores[candidate] = -INFINITY;
+                continue;
+            }
+            const int8_t* h = high + size_t(id) * dim;
+            const uint8_t* l = low + size_t(id) * (dim / 4);
             F4 sum = {};
             for (int d = 0; d < dim; d += 4) {
                 F4 q;
@@ -119,7 +128,7 @@ def _cpu_kernel():
     if lib is None:
         return None
     fn = lib.packed10_scores
-    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
     fn.restype = None
     return fn
 
@@ -185,30 +194,41 @@ class Packed10:
     def cpu_scores(self, queries, ids, backend):
         q = np.ascontiguousarray(queries, dtype=np.float32)
         ids = np.ascontiguousarray(ids, dtype=np.int32)
+        self._check_shapes(q, ids)
+        if len(self.scales) == 0:
+            return np.full(ids.shape, -np.inf, np.float32)
+        valid = (ids >= 0) & (ids < len(self.scales))
+        safe = np.where(valid, ids, 0)
         mode = ck.resolve_cpu_backend(backend)
         fn = None if mode == "numpy" else _cpu_kernel()
         if fn is None:
-            # Bound gather temporaries to 64 candidate rows, including exhaustive reranks.
+            # Bound temporary gathers even when a caller requests an exhaustive rerank.
             scores = np.empty(ids.shape, np.float32)
-            for qi, row in enumerate(ids):
+            for qi, row in enumerate(safe):
                 for start in range(0, len(row), 64):
                     c = row[start : start + 64]
                     values = unpack_rows(self.high[c], self.low[c])
                     scores[qi, start : start + len(c)] = (
                         np.einsum("d,rd->r", q[qi], values, dtype=np.float32) * self.scales[c]
                     )
-            return scores
-        selected = np.ascontiguousarray(self.scales[ids], dtype=np.float32)
+            return np.where(valid, scores, -np.inf)
+        selected = np.ascontiguousarray(self.scales[safe], dtype=np.float32)
         out = np.empty(ids.shape, np.float32)
         fn(
             *(a.ctypes.data for a in (q, ids, self.high, self.low, selected)),
             *ids.shape,
             q.shape[1],
+            len(self.scales),
             out.ctypes.data,
         )
         return out
 
+    def _check_shapes(self, q, ids):
+        if q.ndim != 2 or ids.ndim != 2 or q.shape[0] != ids.shape[0] or q.shape[1] != self.high.shape[1]:
+            raise ValueError("packed10 expects one candidate row per matching query vector")
+
     def metal_scores(self, mx, q, ids):
+        self._check_shapes(q, ids)
         if self._device is None:
             self._device = tuple(mx.array(a) for a in (self.high, self.low, self.scales))
         n, depth = ids.shape
@@ -223,24 +243,26 @@ class Packed10:
         return out
 
     def topk(self, q, ids, k, *, mx, backend):
-        n, depth = ids.shape
-        out_i = np.full((n, k), -1, np.int32)
-        out_s = np.full((n, k), -1e30, np.float32)
-        if depth:
-            # Filtered searches can return sentinel IDs. Never gather an invalid address.
-            valid = (ids >= 0) & (ids < len(self.scales))
-            safe = np.where(valid, ids, 0).astype(np.int32, copy=False)
-            if mx is None:
-                scores = self.cpu_scores(q, safe, backend)
-            else:
-                device_scores = self.metal_scores(mx, mx.array(q), mx.array(safe))
-                mx.eval(device_scores)  # guard: allow-eval
-                scores = np.asarray(device_scores)
-            scores = np.where(valid, scores, -1e30)
-            best = np.lexsort((ids, -scores), axis=1)[:, :k]
-            out_i[:, : best.shape[1]] = np.take_along_axis(np.where(valid, ids, -1), best, axis=1)
-            out_s[:, : best.shape[1]] = np.take_along_axis(scores, best, axis=1)
-        return out_i, out_s
+        if ids.shape[1] == 0:
+            scores = np.empty(ids.shape, np.float32)
+        elif mx is None:
+            scores = self.cpu_scores(q, ids, backend)
+        else:
+            device_scores = self.metal_scores(mx, mx.array(q), mx.array(ids))
+            mx.eval(device_scores)  # guard: allow-eval
+            scores = np.asarray(device_scores)
+        return sorted_topk(ids, scores, k, len(self.scales))
+
+
+def sorted_topk(ids, scores, k, n_docs):
+    valid = (ids >= 0) & (ids < n_docs) & np.isfinite(scores)
+    ranked_scores = np.where(valid, scores, -np.inf)
+    best = np.lexsort((ids, -ranked_scores), axis=1)[:, :k]
+    out_i = np.full((len(ids), k), -1, np.int32)
+    out_s = np.full((len(ids), k), -1e30, np.float32)
+    out_i[:, : best.shape[1]] = np.take_along_axis(np.where(valid, ids, -1), best, axis=1)
+    out_s[:, : best.shape[1]] = np.take_along_axis(np.where(valid, scores, -1e30), best, axis=1)
+    return out_i, out_s
 
 
 def load_buffer(buffer, offset, count, dim, digest):
