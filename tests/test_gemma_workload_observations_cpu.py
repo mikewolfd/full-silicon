@@ -8,11 +8,12 @@ import pytest
 from tokenizers import AddedToken, Tokenizer, decoders, pre_tokenizers
 from tokenizers.models import BPE
 
-from fast_gemma4 import engine
+from fast_gemma4 import engine, speculative
 from fast_gemma4.grammar import new_doc_matcher
 from fast_gemma4.tokenizer import FastGemma4Tokenizer
 from scripts import benchmark_outcomes as bo
 from scripts.bench_lib.workload_qualification import _observed_change
+from scripts.bench_lib.workloads import observed_cases, validate_manifest
 
 
 SCHEMA = {
@@ -67,9 +68,12 @@ def run(tmp_path, monkeypatch):
 
     def evaluate(*flags, cases=(("ordinary", "A"),)):
         source = tmp_path / "cases.jsonl"
-        source.write_text("".join(json.dumps(dict(id=str(i), prompt=p, system_prompt=s, schema=SCHEMA,
-                                                 gold={"id": "42"}, exact_fields=["id"])) + "\n"
-                                  for i, (p, s) in enumerate(cases)))
+        rows = [
+            dict(id=str(i), case=str(i), scenario="structured-extraction", subtask="invoice",
+                 prompt=p, system_prompt=s, schema=SCHEMA, gold={"id": "42"}, exact_fields=["id"])
+            for i, (p, s) in enumerate(cases)
+        ]
+        source.write_text("".join(json.dumps(row) + "\n" for row in rows))
         extra = bo._parse_extra_flags(["--categories", "7", "--external-structured-eval", str(source), *flags])
         row, = bo._run_llm_worker(
             "fast-gemma4", tier="tier1", config_label="toy", extra=extra, lock={}, cache_dir=tmp_path,
@@ -103,13 +107,54 @@ def test_grouped_replies_deliver_together_in_original_order(run, width):
     row, _ = run("--batch-size", str(width), cases=cases)
     diag = row["diagnostics"]
     assert diag["request_count"] == 2
+    assert diag["observed_batch_size"] == width
     assert [r["peak_active_slots"] for r in diag["buffered_requests"]] == [width, 1]
     first, incomplete = diag["first_useful_seconds"]
     assert first > 0 and incomplete is None
     assert diag["per_item_first_useful_seconds"] == [first, None] + [first] * 16
     assert not row["per_item_valid"][1] and row["per_item_effective_scores"][1] == 0
+
+
+def test_missing_reply_cannot_be_replaced_by_default_stop(run):
     with pytest.raises(ValueError, match="1 replies for 2 prompts"):
         run(cases=[("ordinary", "A"), ("discard", "A")])
+
+
+def test_case_hashes_bind_original_rows_and_small_batches_cannot_qualify_larger_widths(run, tmp_path):
+    row, parsed = run("--batch-size", "16", cases=[("a", "A"), ("b", "B"), ("é", "A")])
+    diag = row["diagnostics"]
+    assert diag["batch_size"] == 16 and diag["observed_batch_size"] == 2
+    assert diag["json_layout"] == "fixed" and diag["buffered_requests"][0]["item_indices"] == [0, 2]
+    assert _observed_change(row, {"gemma_json_layout"}, parsed) is None
+    cases = list(map(json.loads, (tmp_path / "cases.jsonl").read_text().splitlines()))
+    observed = list(observed_cases(row, diag["item_ids"]))
+    assert [o["case"] for o in observed] == ["0", "1", "2"]
+    expected = [
+        dict(scenario="structured-extraction", subtask="invoice", model="toy", interface="_worker",
+             route=row["benchmark"], chip="cpu", option_pair="layout", arm=arm, cycle=1, repeat=1, **item)
+        for arm in ("baseline", "candidate") for item in observed
+    ]
+    validate_manifest({"cases": cases, "expected": expected})
+    cases[2]["prompt"] = "changed"
+    with pytest.raises(ValueError, match="case_sha256 differs"):
+        validate_manifest({"cases": cases, "expected": expected})
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 8, 16])
+def test_real_slot_refills_observe_cache_and_occupancy(monkeypatch, width):
+    # Stop on the first token so a single call admits 19 documents in several waves.
+    monkeypatch.setattr(speculative, "mx", SimpleNamespace(eval=lambda *args: None))
+    model = SimpleNamespace(
+        new_to_old=np.arange(2),
+        make_slot_cache=lambda *a, **kw: {"kv_i8": False},
+        prefill_slots_lazy_lg=lambda docs, slots, *a, **kw: (None, np.ones(len(slots)), list(map(len, docs))),
+    )
+    result = speculative.run_decode_rolling(
+        model, frozenset({1}), None, {}, [[i] for i in range(19)], b_slots=width, kv_i8=True,
+    )
+    assert result["peak_active_slots"] == result["b_slots"] == width
+    assert result["slot_kv_i8"] is False
+    assert result["per_item_json_layout"] == [None] * 19
 
 
 def test_stale_missing_or_mixed_observations_do_not_verify():

@@ -3303,21 +3303,27 @@ def _gemma_structured_diagnostics(
     valid: Sequence[bool],
     extra: argparse.Namespace,
     guided: bool,
+    configured_batch_size: int,
 ) -> dict[str, Any]:
     """A buffered call delivers all its items together. Count it once, even across slot refills."""
     reasons: list[str | None] = [None] * len(valid)
     item_seconds: list[float | None] = [None] * len(valid)
     requests = []
     request_seconds = []
+    active_widths = []
     for indices, stats in batches:
         if not indices:
             continue
         options = _gemma_batch_options(stats, len(indices), guided)
+        slots, active = stats.get("b_slots"), stats.get("peak_active_slots")
+        if (type(slots) is int and type(active) is int
+                and 0 < active <= slots <= min(len(indices), configured_batch_size)):
+            active_widths.append(active)
         requests.append({
             "item_indices": list(indices),
             "effective_options": options,
-            "b_slots": stats.get("b_slots"),
-            "peak_active_slots": stats.get("peak_active_slots"),
+            "b_slots": slots,
+            "peak_active_slots": active,
             "mtp_proposed": stats.get("mtp_proposed"),
         })
         elapsed = stats["buffered_seconds"]
@@ -3332,11 +3338,15 @@ def _gemma_structured_diagnostics(
     effective = {
         k: v for k, v in applied[0].items() if all(row.get(k) == v for row in applied)
     } if applied else {}
+    # The legacy batch_size field is a limit. Only qualify that width if a call reached it
+    # and every call accounted for its slots. Keep each actual observation above.
+    peak = max(active_widths) if requests and len(active_widths) == len(requests) else None
     return {
         "requested_json_layout": extra.gemma_json_layout if guided else None,
         "json_layout": effective.get("gemma_json_layout"),
         "requested_batch_size": extra.batch_size,
-        "effective_options": effective,
+        "observed_batch_size": peak,
+        "effective_options": effective if peak == configured_batch_size else {},
         "phase": "warm",
         "delivery": "buffered",
         "request_count": len(requests),
@@ -4096,7 +4106,7 @@ def _run_llm_worker(
                 if pkg_name == "fast-gemma4":
                     diag4.update(_gemma_structured_diagnostics(
                         [(range(len(lq_items)), lq_st), (range(len(lq_items), len(all_v4)), bf_st)],
-                        all_v4, extra, use_llg,
+                        all_v4, extra, use_llg, cat_batch[4],
                     ))
                 if pkg_name == "fast-qwen4":
                     after_work = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=qwen4_ple_path)
@@ -4261,6 +4271,13 @@ def _run_llm_worker(
             )
             if ext_path_str:
                 ext_items = load_external_structured_eval(ext_path_str, max_items=4 if smoke else max_items)
+                # Match workloads.validate_manifest's canonical case bytes before grouping by prompt.
+                if pkg_name == "fast-gemma4":
+                    case_hashes = [
+                        hashlib.sha256((json.dumps(item, indent=2, sort_keys=True, ensure_ascii=False,
+                                                   allow_nan=False) + "\n").encode()).hexdigest()
+                        for item in ext_items
+                    ]
                 use_ext_llg = (pub_llm is None) and (not bool(extra.no_llguidance))
                 _mx_reset_peak()
                 t_ext0 = time.perf_counter()
@@ -4315,9 +4332,9 @@ def _run_llm_worker(
                     **model_settings,
                 }
                 if pkg_name == "fast-gemma4":
-                    diag7.update(batch_record.get(7, {}), device_guard_tripped=guard_tripped)
+                    diag7.update(batch_record.get(7, {}), device_guard_tripped=guard_tripped, case_sha256=case_hashes)
                     diag7.update(_gemma_structured_diagnostics(
-                        gemma_batches, ext_eval["per_item_valid"], extra, use_ext_llg,
+                        gemma_batches, ext_eval["per_item_valid"], extra, use_ext_llg, cat_batch[7],
                     ))
                 if pub_llm is not None:
                     _merge_daemon_telemetry(mem7, diag7, pub_llm.telemetry())
