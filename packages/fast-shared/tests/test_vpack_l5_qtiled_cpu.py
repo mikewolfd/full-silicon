@@ -176,6 +176,8 @@ def test_l5_r4_dense_batch_score_metal_asymmetric_and_vpack_e2e(tmp_path: Path):
 
 @pytest.mark.parametrize("sidecar", [False, True])
 def test_l5_r512_mmap_scores_global_ids_and_append(tmp_path: Path, sidecar: bool):
+    from fast_shared.retrieval_index import search_compressed_dense
+
     if _CPU_ONLY or not metal_available():
         pytest.skip("Requires Metal")
     rng = np.random.default_rng(876)
@@ -196,7 +198,7 @@ def test_l5_r512_mmap_scores_global_ids_and_append(tmp_path: Path, sidecar: bool
             np.testing.assert_allclose(actual[1], expected[1])
         assert "l5_sign_scan" not in index._mlx_cache
 
-        ids, scores = handle.search_dense(query, use_metal=True, l5_split_r512=True)
+        ids, scores = search_compressed_dense(handle, query, use_metal=True, l5_split_r512=True)
         assert ids[0] == len(docs) - 1
         assert index._mlx_cache["l5_sign_scan"][1][0].item() == -1
         ref = docs @ query if sidecar else index.score_dense(query, use_metal=True)
