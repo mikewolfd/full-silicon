@@ -97,6 +97,50 @@ def child(action, root, arm, seed):
                                     index, queries, truth, schedule, metal, size
                                 ),
                             )
+                        train, unseen = np.array_split(
+                            np.random.default_rng(64).permutation(len(queries)), 2
+                        )
+                        train_goal = int(np.ceil(0.9951 * len(train) * 10))
+                        prior = (
+                            result[device]
+                            .get(16, {})
+                            .get("holdout", {})
+                            .get("calibration")
+                            if size == 1
+                            else None
+                        )
+                        if (
+                            prior
+                            and "low" in prior
+                            and replay(
+                                index, queries[train], truth[train], prior, metal, size
+                            )
+                            == train_goal
+                        ):
+                            calibrated = prior
+                        else:
+                            calibrated = calibrate(
+                                index,
+                                queries[train],
+                                truth[train],
+                                train_goal,
+                                metal,
+                                size,
+                            )
+                        holdout = {
+                            "calibration": calibrated,
+                            "unseen_slots": len(unseen) * 10,
+                        }
+                        if "low" in calibrated:
+                            holdout["unseen_hits"] = replay(
+                                index,
+                                queries[unseen],
+                                truth[unseen],
+                                calibrated,
+                                metal,
+                                size,
+                            )
+                        schedule = dict(schedule, holdout=holdout)
                         result[device][size] = schedule
                         continue
                     schedule = settings["calibration"][device][str(size)]
