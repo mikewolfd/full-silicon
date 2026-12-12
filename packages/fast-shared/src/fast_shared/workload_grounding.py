@@ -43,7 +43,9 @@ def _answer(key, target, shown, output):
     pages = target if key == "pages" else [target]
     evidence, numbers = {}, set()
     for page in pages:
-        text = shown.get(page, "")
+        if page not in shown:
+            continue
+        text = shown[page].rstrip("\r\n")
         match = re.fullmatch(_NUMBER, text) or _HEADER.fullmatch(text)
         if match:
             numbers.add(match["id"])
@@ -51,12 +53,17 @@ def _answer(key, target, shown, output):
     abstention = {"answer": None, key: [] if key == "pages" else None}
     supported = len(evidence) == len(pages) and len(numbers) == 1
     required = {"answer": next(iter(numbers)), key: target} if supported else abstention
-    checks = {"shape": output.keys() == required.keys()}
+    # A shown page we could not parse cannot prove absence or a conflict.
+    readable = all(page not in shown or page in evidence for page in pages)
+    checks = {"shape": output.keys() == required.keys(), "readable": readable}
     checks.update({field: output.get(field, ...) == value for field, value in required.items()})
     passed = all(checks.values())
+    status = "verified" if supported else "abstained"
+    if not passed:
+        status = "rejected" if readable else "unresolved"
     return {
         "passed": passed,
-        "status": ("verified" if supported else "abstained") if passed else "rejected",
+        "status": status,
         "checks": checks,
         "safe": required if passed else abstention,
         "unresolved": [] if passed else list(required),
@@ -80,7 +87,8 @@ def _lines(text):
 def _invoice(vendor, shown, output):
     evidence, headers, tables, credits = {}, [], [], []
     prefix = vendor + " invoice "
-    for page, text in shown.items():
+    for page, source in shown.items():
+        text = source.rstrip("\r\n")
         if text.startswith("Invoice number ") and f". {vendor}." in text:
             headers.append(_HEADER.fullmatch(text))
         elif text.startswith(prefix + "items"):
@@ -90,7 +98,7 @@ def _invoice(vendor, shown, output):
             credits.append(int(match[1]) if match else None)
         else:
             continue
-        evidence[page] = [text]
+        evidence[page] = [source]
 
     # A vendor must identify a single record before any cross-page computation.
     values, states = {}, {}
