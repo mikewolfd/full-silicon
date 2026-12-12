@@ -1,0 +1,83 @@
+{
+  "method": "Compile the twelve registered dense refinement and fused E8 Metal kernel specifications. Require successful compile, zero reported spill bytes and no const-device violation.",
+  "expected_comparisons": [
+    "M5",
+    "M4 Pro"
+  ],
+  "results": {
+    "M4 Pro": {
+      "job": "job-61e6daaa198d",
+      "bundle": "f3c44ae578e20af3b5196986bb499fe8a6b3f70e2a524568d07d9ff3a7a2d541",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "auto",
+        "peak_phys_footprint_mib": 144.188,
+        "thermal_state_start": "fair",
+        "thermal_state_end": "fair",
+        "swap_delta_mib": 0.0
+      },
+      "result": {
+        "vpack_packed10_dense_rerank_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d128": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d384": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d512": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d768": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_guarded_encode_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d128": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d384": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d512": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d768": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_e8_exact_encode_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        },
+        "vpack_grouped9_dense_rerank_d1024": {
+          "status": "ok",
+          "spill_bytes": 0,
+          "const_device_violation": false
+        }
+      }
+    }
+  }
+}
