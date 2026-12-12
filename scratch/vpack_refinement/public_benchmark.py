@@ -8,16 +8,17 @@ from time import perf_counter_ns
 
 import numpy as np
 from fast_shared import vpack_compressed as vp
-from fast_shared import _vpack_packed10 as packed
+from fast_shared import _vpack_grouped9, _vpack_packed10
 from fast_shared import spill_guard as sg
 from ceiling import load, order, recall
 
 
-def audit(dim):
-    name, source = packed._metal_source(dim)
+def audit(dim, precision="packed10"):
+    modules = {"packed10": _vpack_packed10, "grouped9": _vpack_grouped9}
+    name, source = modules[precision]._metal_source(dim)
     spec = sg.KernelAuditSpec(
         key=name,
-        module="vpack_packed10",
+        module=f"vpack_{precision}",
         package="fast-shared",
         label=name,
         source=source,
@@ -145,7 +146,7 @@ def times(indexes, schedules, queries, metal):
     return ans
 
 
-def run(model):
+def run(model, precision="packed10"):
     raw, queries, hashes = load(model)
     if model == "msmarco":
         truth = np.load(
@@ -173,8 +174,8 @@ def run(model):
                 "bytes": {},
                 "backends": {},
             }
-            result["compiler"] = audit(raw.shape[1])
-            for arm in ("fp16", "packed10"):
+            result["compiler"] = audit(raw.shape[1], precision)
+            for arm in ("fp16", precision):
                 p = Path(d) / arm / "index.vpack"
                 digest = vp.write_vpack_v3(
                     p,
@@ -194,7 +195,7 @@ def run(model):
                 )
                 indexes[arm] = handle
             np.testing.assert_array_equal(
-                indexes["fp16"].index.codes_u32, indexes["packed10"].index.codes_u32
+                indexes["fp16"].index.codes_u32, indexes[precision].index.codes_u32
             )
             rng = np.random.default_rng(64)
             calibration, evaluation = np.array_split(rng.permutation(len(queries)), 2)
@@ -259,7 +260,7 @@ def run(model):
                     "measured_hits": actual,
                     "holdout": holdout,
                     "timing": times(indexes, sc, queries, metal)
-                    if len(actual) == 2
+                    if len(actual) == 2 and all(hits == goal for hits in actual.values())
                     else {},
                 }
                 print(model, backend, actual, flush=True)
@@ -269,5 +270,5 @@ def run(model):
 if __name__ == "__main__":
     out = []
     for model in os.environ.get("REFINEMENT_DATASETS", "msmarco").split(","):
-        out.append(run(model))
+        out.append(run(model, os.environ.get("REFINEMENT_PRECISION", "packed10")))
         Path("result.json").write_text(json.dumps(out, indent=2))

@@ -104,9 +104,7 @@ def _cpu_kernel():
 
 
 @cache
-def metal_kernel(dim):
-    import mlx.core as mx
-
+def _metal_source(dim):
     source = f"""
         constexpr uint dim = {dim}u;
         const uint row = threadgroup_position_in_grid.y;
@@ -139,8 +137,16 @@ def metal_kernel(dim):
         const float dot = simd_sum(total);
         if (lane == 0) scores[slot] = dot;
     """
+    return f"grouped9_gather_d{dim}", source
+
+
+@cache
+def metal_kernel(dim):
+    import mlx.core as mx
+
+    name, source = _metal_source(dim)
     return mx.fast.metal_kernel(
-        name=f"grouped9_gather_d{dim}",
+        name=name,
         input_names=["q", "ids", "high", "low", "scales"],
         output_names=["scores"],
         source=source,
