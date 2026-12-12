@@ -1,8 +1,8 @@
 # Qwen4 startup preflight on 12 December 2026
 
-**Keep the model load on hold.** Two of six M5 controls finished. The live parent stopped the other four on contention. No block completed the default, suppressed, suppressed, default sequence. No eligible pair establishes a pressure improvement. The [measurements and receipt hashes](startup-preflight.json) preserve each attempt, including failures. The [earlier loads](startup.md) remain the last direct evidence of paging under model construction.
+**Keep the model load on hold.** Two of eight M5 controls finished. The live parent stopped the other six on contention. No block completed the default, suppressed, suppressed, default sequence. No eligible pair establishes a pressure improvement. The [first six controls](startup-preflight.json) and [two later interruptions](startup-interruptions.json) include report and receipt hashes. The [earlier loads](startup.md) remain the last direct evidence of paging under model construction.
 
-## What the controls showed
+## What the first six controls showed
 
 The M5 ran macOS 27.2.1, Python 3.13.18 and MLX 0.32.5 with a 24 GiB physical capacity. A uses the default child bytecode setting. B passes `-e PYTHONDONTWRITEBYTECODE=1` through the worker. Both launch the parent with `-B`. Every control used an isolated child, the original oQ3e snapshot, `--probe control --sample-residency`, strict scheduling and zero automatic retries. A failed control ends its block. Missing arms stay missing.
 
@@ -23,9 +23,22 @@ The second fresh attempt added anonymous category reporting. Before the next blo
 
 A separate CPU pilot used the same source and interpreter in two fresh bundles and opened no checkpoint. Parent `-B` left bytecode generation enabled in the default child. It created 67 files and recorded 6,766,592 written bytes. Explicit suppression created zero files and recorded zero writes. The pilot establishes flag propagation and a source of import writes.
 
-The two successful residency controls both used A. Each started at zero written bytes, reached 7,352,320 after initial imports and 9,998,336 by the first phase. The count stayed flat through close. Each produced 103 bytecode files. The process measurements do not identify the owner of historical host page-outs. Neither B control completed, so the full effect on startup remains unknown.
+The two successful residency controls both used A. Each started at zero written bytes, reached 7,352,320 after initial imports and 9,998,336 by the first phase. The count stayed flat through close. Each produced 103 bytecode files. The process measurements do not identify the owner of historical host page-outs. Neither B control in this initial series completed, so the full effect on startup remains unknown.
 
 The scheduler estimated 19.59–19.60 GiB available at launch in those two successful controls. After sampling, free pages accounted for 2.84 and 2.80 GiB. The checkpoint already had 6.76 GiB resident in each. File-backed pages can overlap those measurements. Do not add them together. The previous native load reached 15.535 GiB active and earlier jobs paged even when starting above 16 GiB free. The pilot's write reduction supplies no evidence of a comparable reduction in required resident memory.
+
+## What survived the next two interruptions
+
+At `d97903a9`, the child began sending numeric progress through the existing output pipe. The parent keeps these messages separately from completed results on interruption or timeout. They cannot satisfy the admission checks. An independent 30-second quiet check passed 67 live process scans and ten scheduler samples before the next attempt.
+
+| No-load diagnostic | After imports | At first phase | After sampling all seven shards | Bytecode files after sampling | Interruption |
+|---|---:|---:|---:|---:|---|
+| Default child, first arm of a stopped block | 7,356,416 B | 10,002,432 B | 10,002,432 B | 103 | Indexing or backup |
+| Suppressed child, separate diagnostic | 0 B | 0 B | 0 B | 0 | Browser activity |
+
+These are cumulative process writes. Both jobs used the same 224 submitted files. Both reached the last residency check with zero active MLX bytes and neither reached a valid close. The worker recorded one contended tick out of one on the default job and zero out of three on the standalone job. Live monitoring stopped both and the lock windows finalized with unchanged pressure counters. The standalone observation cannot fill a missing arm. The evidence supports investigating bytecode generation as a source of early writes. It does not show that those writes caused host page-outs.
+
+An independent worker job verified that the bundle directory name matched the job's first claim. The child received neither the attempt flag nor the fencing token, and the read-only client found no live coordinator connection. A completed receipt confirmed attempt one and fence one after exit. The directory name alone cannot establish an active reservation. The startup check still requires live launch metadata. No worker was restarted.
 
 ## What the checkpoint requires
 

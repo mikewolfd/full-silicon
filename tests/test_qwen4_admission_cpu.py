@@ -245,3 +245,14 @@ def test_unrelated_early_writes_are_not_an_import_benefit():
     inputs["references"][0][0]["process"]["io_early"] = dict(read_bytes=4, written_bytes=20)
     with pytest.raises(ValueError, match="admission_no_write_reduction"):
         admit.freeze_admission(**inputs)
+
+
+def test_interruption_refused_before_consulting_missing_payload():
+    inputs = controls()
+    report, _ = inputs["controls"][0]
+    for key in ("process", "events", "child_host", "mapped_available"):
+        del report[key]
+    report.update(reasons=["live_contention", "interrupted"],
+                  watch={"status": "refused", "partial": [{"phase": "sampled"}]})
+    with pytest.raises(ValueError, match="admission_invalid_control"):
+        admit.freeze_admission(**inputs)

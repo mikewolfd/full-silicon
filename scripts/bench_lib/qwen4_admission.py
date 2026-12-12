@@ -130,13 +130,13 @@ def _observation(data, host, process, *, suppressed, control):
 
 
 def _control(data, receipt, suppressed):
-    process = data["process"]
     _check(data["probe"] == "control" and data["nocache"] is False and data["diagnostic_only"] is True
            and data["parent_dont_write_bytecode"] is True
            and data["deployment_approved"] is False and data["reasons"] == [] and not data.get("stopped")
            and data["mapped_available"] is True and data["watch"]["status"] == "ok"
            and data["child_host"] == data["host"] and not pressure.assess(data["counters"])[1],
            "admission_invalid_control")
+    process = data["process"]
     watch = data["watch"]
     _check(watch["launched"] is True and not watch.get("issue") and _count(watch["polls"], 1)
            and watch["scans"] == watch["polls"] + 2 and _count(watch["max_contenders"]) == 0

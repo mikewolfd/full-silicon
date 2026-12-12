@@ -2,7 +2,7 @@
 
 **Keep Qwen4 inference paused on the tested configurations.** The first new M5 page-outs appeared while the loader was turning checkpoint tensors into resident weights. The tokenizer, mapped table setup and initial shard opening had already completed without page-outs. The [phase records](startup.json) include the two stopped loads, the bounded read and two controls. A failed load supplies a lower bound on resource use up to that point. It cannot establish a successful fit in any bucket.
 
-The [subsequent startup preflight](startup-preflight.md) verified seven shard headers, separated child import writes from host paging and stopped four of six no-load controls on contention. A startup now requires a reviewed admission record and a fresh in-child residency check.
+The [subsequent startup preflight](startup-preflight.md) verified seven shard headers, separated child import writes from host paging and stopped six of eight no-load controls on contention. A startup now requires a reviewed admission record and a fresh in-child residency check.
 
 ## What happened on the M5
 
