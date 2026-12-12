@@ -384,16 +384,51 @@ class GenRMChoiceRerankResult:
     none_log_odds: float | None = None
 
 
+SourceRange = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class EvidenceAttempt:
+    """Half-open character offsets in the original source. No document text."""
+
+    formatted_ranges: tuple[SourceRange, ...]
+    source_ranges: tuple[SourceRange, ...]  # Actually sent to the judge
+    truncated: bool
+    token_count: int | None
+    verdict: str
+    reason: str | None
+    replacement: bool = False
+
+
+@dataclass(frozen=True)
+class ClaimAudit:
+    verdict: str
+    attempts: tuple[EvidenceAttempt, ...]
+    replacement_range: SourceRange | None = None
+
+    @property
+    def repair_allowed(self) -> bool:
+        return self.verdict == "CONTRADICTED" and self.replacement_range is not None
+
+
+class _UnverifiedEvidence(Exception):
+    """A prompt would silently lose evidence or exceed the judge's limit."""
+
+
+def _balanced_ranges(length: int, max_chars: int) -> tuple[SourceRange, ...]:
+    if max_chars <= 0 or length <= max_chars:
+        return ((0, length),)
+    head_n = int(max_chars * 0.65)
+    tail_n = max_chars - head_n - 15  # Preserve the historical formatter and fitted profiles.
+    if tail_n <= 0:
+        return ((0, max_chars),)
+    return ((0, head_n), (length - tail_n, length))
+
+
 def truncate_balanced(text: str, max_chars: int) -> str:
     """Truncate text preserving 65% head and 35% tail when exceeding ``max_chars``."""
     s = str(text or "")
-    if max_chars <= 0 or len(s) <= max_chars:
-        return s
-    head_n = int(max_chars * 0.65)
-    tail_n = max_chars - head_n - 15
-    if tail_n <= 0:
-        return s[:max_chars]
-    return f"{s[:head_n]}\n[...truncated...]\n{s[-tail_n:]}"
+    return "\n[...truncated...]\n".join(s[a:b] for a, b in _balanced_ranges(len(s), max_chars))
 
 
 def logsumexp_group_probs(
@@ -1679,6 +1714,23 @@ def _is_log_space_array(arr: np.ndarray) -> bool:
     )
 
 
+class _InvalidJudgeScores(Exception):
+    """The judge received the prompt, but its output cannot support a repair."""
+
+
+def _validate_audit_scores(rows: Any, shape: tuple[int, int], *, raw_logits: bool = False) -> None:
+    # Ordinary probability scoring has a tolerant normalization fallback. A
+    # fabricated uniform distribution cannot count as a judge's endorsement.
+    try:
+        values = np.asarray(rows, dtype=np.float64)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise _InvalidJudgeScores("invalid judge scores") from exc
+    if values.shape != shape or not np.isfinite(values).all():
+        raise _InvalidJudgeScores("missing or non-finite judge scores")
+    if not raw_logits and any(not _is_log_space_array(row) and max(row) <= 0 for row in values):
+        raise _InvalidJudgeScores("judge scores have no probability mass")
+
+
 def _normalize_choice_probs(
     raw_probs: Sequence[float] | np.ndarray,
     k: int,
@@ -2351,6 +2403,7 @@ class GenRMScorer:
         verdict_suffix: str = "Answer:",
         option_variants: Sequence[Sequence[str]] | None = None,
         _observations: list[_PrefillObservation] | None = None,
+        _check_sequence: Callable[[Any, Sequence[int]], None] | None = None,
         _gdn_state_mode: str | None = None,
         _pin_singleton_bf16: bool = False,
         _batch_size: int | None = None,
@@ -2375,6 +2428,8 @@ class GenRMScorer:
 
         if self._logit_scorer is not None:
             raw_rows = self._logit_scorer(prompt_list, system_prompt, verdict_suffix, eff_variants)
+            if _check_sequence is not None:
+                _validate_audit_scores(raw_rows, (len(prompt_list), k), raw_logits=self._logit_scorer_returns_logits)
             if len(raw_rows) != len(prompt_list):
                 raise ValueError(
                     f"logit_scorer returned {len(raw_rows)} rows for {len(prompt_list)} prompts"
@@ -2400,6 +2455,9 @@ class GenRMScorer:
             tok.encode_chat(p, system_prompt=system_prompt, enable_thinking=False) + suffix_ids
             for p in prompt_list
         ]
+        if _check_sequence is not None:
+            for seq in full_seqs:
+                _check_sequence(tok, seq)
         if _observations is not None:
             _observations.extend(_PrefillObservation(len(seq)) for seq in full_seqs)
 
@@ -2423,6 +2481,8 @@ class GenRMScorer:
                 prefix_profile=self.prefix_profile,
                 audit_mode=self.audit_mode,
             )
+        if _check_sequence is not None:
+            _validate_audit_scores(raw_rows, (len(prompt_list), k))
         normed = [_normalize_choice_probs(row, k) for row in raw_rows]
         if self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
             return [
@@ -2487,6 +2547,7 @@ class GenRMScorer:
         yes_variants: Sequence[str] | None = None, no_variants: Sequence[str] | None = None,
         template_text: str = "input", context_chars: int = 0, behaviour_digest: str | None = None,
         batch_size: int | None = None,
+        _check_sequence: Callable[[Any, Sequence[int]], None] | None = None,
     ) -> list[GenRMBinaryResult]:
         if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
@@ -2503,6 +2564,7 @@ class GenRMScorer:
         probabilities = self._binary_probabilities(
             prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, yes_variants=y_var, no_variants=n_var,
             _observations=observations, _gdn_state_mode="fp32", _pin_singleton_bf16=True, _batch_size=eff_batch,
+            **({"_check_sequence": _check_sequence} if _check_sequence is not None else {}),
         )
         eng = self._engine
         model_dir = getattr(eng, "model_dir", None)
@@ -2612,6 +2674,116 @@ class GenRMScorer:
             behaviour_digest=behaviour_digest,
             batch_size=batch_size,
         )
+
+    def audit_ragtruth_claim(
+        self, item: Mapping[str, Any], *, profile: CalibrationProfile,
+        required_ranges: Sequence[SourceRange] | None = None,
+        retry_range: SourceRange | None = None,
+        max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS,
+        max_prompt_tokens: int | None = None,
+        literal_field: bool = False,
+        replacement_range: SourceRange | None = None,
+        empty_is_valid: bool = False,
+        prompt_order: Literal["context_first", "prompt_first"] = "context_first",
+    ) -> ClaimAudit:
+        """Check a single claim before allowing an exact field correction.
+
+        Ranges refer to the original context. By default the entire source is
+        required. A retry uses a caller-selected passage, preserving the first
+        attempt. A binary "no" alone cannot establish a contradiction. For a
+        literal field the caller may identify its authoritative value by range.
+        Require a second positive check of that value on the same evidence.
+        """
+        source = item.get("context")
+        claim = item.get("output", item.get("response"))
+        if not isinstance(source, str) or not isinstance(claim, str):
+            raise ValueError("context and output must be strings")
+        if max_prompt_tokens is not None:
+            _validate_non_bool_int("max_prompt_tokens", max_prompt_tokens, min_value=1)
+        if claim == "" and empty_is_valid and replacement_range is None:
+            return ClaimAudit("VALID_EMPTY", ())
+        if not source.strip() or not claim.strip():
+            reason = "empty source" if not source.strip() else "empty claim"
+            return ClaimAudit("UNVERIFIED", (EvidenceAttempt((), (), False, None, "UNVERIFIED", reason),))
+        full = (0, len(source))
+        required = [full] if required_ranges is None else list(required_ranges)
+        if not required:
+            raise ValueError("required_ranges cannot be empty")
+        if replacement_range is not None:
+            if not literal_field:
+                raise ValueError("replacement requires a literal field")
+            required.append(replacement_range)
+        passages = [full] if retry_range is None else [full, retry_range]
+        for start, end in [*required, *passages]:
+            _validate_non_bool_int("start", start, min_value=0)
+            _validate_non_bool_int("end", end, min_value=1)
+            if not start < end <= len(source):
+                raise ValueError("invalid source range")
+
+        attempts: list[EvidenceAttempt] = []
+
+        def assess(passage: SourceRange, text: str, *, replacement: bool = False) -> str:
+            lo, hi = passage
+            ranges = tuple((lo + a, lo + b) for a, b in _balanced_ranges(hi - lo, max_context_chars))
+            truncated = ranges != (full,)
+            prompt = format_ragtruth_prompt(
+                context=source[lo:hi], query=item.get("query"), response=text,
+                max_context_chars=max_context_chars, prompt_order=prompt_order,
+            )
+            token_count = None
+
+            def check_sequence(tokenizer: Any, seq: Sequence[int]) -> None:
+                nonlocal token_count
+                token_count = len(seq)
+                limits = (max_prompt_tokens, getattr(tokenizer, "model_max_length", None))
+                if any(isinstance(limit, (int, np.integer)) and token_count > limit for limit in limits):
+                    raise _UnverifiedEvidence("prompt token limit")
+                decode = getattr(tokenizer, "decode", None)
+                if not callable(decode) or prompt not in decode(seq, skip_special_tokens=False):
+                    raise _UnverifiedEvidence("tokenizer did not preserve the full prompt")
+
+            try:
+                if any(not any(a <= start and end <= b for a, b in ranges) for start, end in required):
+                    raise _UnverifiedEvidence("required source range omitted")
+                if self._logit_scorer is not None and max_prompt_tokens is not None:
+                    raise _UnverifiedEvidence("text scorer cannot verify a token limit")
+                decision, = self._binary_decisions(
+                    [prompt], profile=profile, system_prompt=RAGTRUTH_GENRM_SYSTEM,
+                    verdict_suffix=_VERDICT_SUFFIX, template_text=format_ragtruth_prompt(
+                        context="context", query="query", response="response", prompt_order=prompt_order,
+                    ),
+                    context_chars=max_context_chars, _check_sequence=check_sequence,
+                )
+            except _InvalidJudgeScores as exc:
+                attempts.append(EvidenceAttempt(ranges, ranges, truncated, token_count, "UNVERIFIED", str(exc), replacement))
+                return "UNVERIFIED"
+            except _UnverifiedEvidence as exc:
+                attempts.append(EvidenceAttempt(ranges, (), True, token_count, "UNVERIFIED", str(exc), replacement))
+                return "UNVERIFIED"
+            verdict = str(decision.verdict)
+            attempts.append(EvidenceAttempt(ranges, ranges, truncated, token_count, verdict, decision.reason, replacement))
+            return verdict
+
+        for passage in passages:
+            verdict = assess(passage, claim)
+            if verdict == "yes":
+                if replacement_range is not None and claim != source[slice(*replacement_range)]:
+                    break  # The judge and the designated source value disagree.
+                if literal_field and not any(claim in source[a:b] for a, b in attempts[-1].source_ranges):
+                    break
+                return ClaimAudit("SUPPORTED", tuple(attempts))
+            if verdict == "no":
+                if replacement_range is not None:
+                    a, b = replacement_range
+                    replacement = source[a:b]
+                    if replacement.strip() and replacement != claim and assess(passage, replacement, replacement=True) == "yes":
+                        return ClaimAudit("CONTRADICTED", tuple(attempts), replacement_range)
+                elif literal_field and not attempts[-1].truncated and claim not in source:
+                    return ClaimAudit("ABSENT", tuple(attempts))
+                break
+            if verdict != "UNVERIFIED" or attempts[-1].source_ranges:
+                break  # Retry only when the source could not be delivered.
+        return ClaimAudit("UNVERIFIED", tuple(attempts))
 
     def score_pairwise_swap_invariant(
         self,
@@ -3106,6 +3278,8 @@ __all__ = [
     "DEFAULT_YES_VARIANTS",
     "GenRMBestOfKResult",
     "GenRMBinaryResult",
+    "ClaimAudit",
+    "EvidenceAttempt",
     "GenRMChoiceRerankResult",
     "GenRMNoGoldAbstention",
     "GenRMPairwiseResult",
