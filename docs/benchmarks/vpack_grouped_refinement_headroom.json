@@ -1,0 +1,395 @@
+{
+  "method": "Normalized real passage vectors with a symmetric signed integer and one FP16 scale per coordinate group. Exhaustive neighbor results score the reconstructed passages with FP16-rounded queries and FP32 accumulation. The shortlist study fixes PQ4D candidates on CPU, varies refinement depth on the first seeded half and reports the second half separately. Sizes count the document refinement payload only. These are offline precision experiments.",
+  "expected_comparisons": [
+    "M5 exhaustive",
+    "PQ4D shortlist"
+  ],
+  "results": {
+    "M5 exhaustive": {
+      "job": "job-648e37c34e93",
+      "bundle": "8f058ac0a8fd944fbd84dd0a07fc89f8c3d125d2162104ffe1f98885bdd76949",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "auto",
+        "peak_phys_footprint_mib": 1659.908,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "dataset": "bge",
+          "hashes": {
+            "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+            "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+          },
+          "rows": 20000,
+          "dim": 384,
+          "queries": 512,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 384,
+              "refinement_bytes_per_row": 768,
+              "hits_first_half": 2558,
+              "hits_second_half": 2557,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 10,
+              "width": 384,
+              "refinement_bytes_per_row": 482,
+              "hits_first_half": 2538,
+              "hits_second_half": 2539,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 384,
+              "refinement_bytes_per_row": 386,
+              "hits_first_half": 2487,
+              "hits_second_half": 2476,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 390,
+              "hits_first_half": 2506,
+              "hits_second_half": 2493,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 396,
+              "hits_first_half": 2524,
+              "hits_second_half": 2509,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 408,
+              "hits_first_half": 2538,
+              "hits_second_half": 2524,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 438,
+              "hits_first_half": 2529,
+              "hits_second_half": 2528,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 444,
+              "hits_first_half": 2536,
+              "hits_second_half": 2533,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 456,
+              "hits_first_half": 2541,
+              "hits_second_half": 2541,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            }
+          ]
+        },
+        {
+          "dataset": "eg2",
+          "hashes": {
+            "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+            "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+          },
+          "rows": 50000,
+          "dim": 512,
+          "queries": 512,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 512,
+              "refinement_bytes_per_row": 1024,
+              "hits_first_half": 2558,
+              "hits_second_half": 2555,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 10,
+              "width": 512,
+              "refinement_bytes_per_row": 642,
+              "hits_first_half": 2547,
+              "hits_second_half": 2543,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 512,
+              "refinement_bytes_per_row": 514,
+              "hits_first_half": 2495,
+              "hits_second_half": 2491,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 520,
+              "hits_first_half": 2515,
+              "hits_second_half": 2509,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 528,
+              "hits_first_half": 2517,
+              "hits_second_half": 2512,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 544,
+              "hits_first_half": 2535,
+              "hits_second_half": 2528,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 584,
+              "hits_first_half": 2533,
+              "hits_second_half": 2534,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 592,
+              "hits_first_half": 2546,
+              "hits_second_half": 2543,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 608,
+              "hits_first_half": 2545,
+              "hits_second_half": 2540,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            }
+          ]
+        },
+        {
+          "dataset": "pplx",
+          "hashes": {
+            "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+            "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+          },
+          "rows": 50000,
+          "dim": 1024,
+          "queries": 512,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 1024,
+              "refinement_bytes_per_row": 2048,
+              "hits_first_half": 2559,
+              "hits_second_half": 2560,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 10,
+              "width": 1024,
+              "refinement_bytes_per_row": 1282,
+              "hits_first_half": 2559,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 1024,
+              "refinement_bytes_per_row": 1026,
+              "hits_first_half": 2550,
+              "hits_second_half": 2546,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 1040,
+              "hits_first_half": 2556,
+              "hits_second_half": 2550,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 1056,
+              "hits_first_half": 2553,
+              "hits_second_half": 2548,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 1088,
+              "hits_first_half": 2551,
+              "hits_second_half": 2552,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 1168,
+              "hits_first_half": 2556,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 1184,
+              "hits_first_half": 2556,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 1216,
+              "hits_first_half": 2559,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            }
+          ]
+        },
+        {
+          "dataset": "msmarco",
+          "hashes": {
+            "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+            "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+          },
+          "rows": 100000,
+          "dim": 1024,
+          "queries": 1000,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 1024,
+              "refinement_bytes_per_row": 2048,
+              "hits_first_half": 4999,
+              "hits_second_half": 5000,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 10,
+              "width": 1024,
+              "refinement_bytes_per_row": 1282,
+              "hits_first_half": 4991,
+              "hits_second_half": 4996,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 1024,
+              "refinement_bytes_per_row": 1026,
+              "hits_first_half": 4979,
+              "hits_second_half": 4970,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 1040,
+              "hits_first_half": 4984,
+              "hits_second_half": 4978,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 1056,
+              "hits_first_half": 4985,
+              "hits_second_half": 4984,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 1088,
+              "hits_first_half": 4988,
+              "hits_second_half": 4987,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 1168,
+              "hits_first_half": 4993,
+              "hits_second_half": 4993,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 1184,
+              "hits_first_half": 4991,
+              "hits_second_half": 4993,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 1216,
+              "hits_first_half": 4992,
+              "hits_second_half": 4993,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
