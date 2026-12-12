@@ -1,0 +1,288 @@
+[
+  {
+    "job_id": "job-e699a69b9249",
+    "environment": "M5, Darwin arm64 hardware",
+    "state": "succeeded",
+    "checks": [
+      {
+        "backend": "neon",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 4,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "dimension_changes": 40,
+        "parity": "exact",
+        "operations": 5
+      },
+      {
+        "backend": "neon_i8mm",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 4,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "dimension_changes": 40,
+        "parity": "exact",
+        "operations": 5
+      },
+      {
+        "backend": "portable_cpp",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 4,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "dimension_changes": 40,
+        "parity": "exact",
+        "operations": 5
+      },
+      {
+        "backend": "numpy",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 4,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "dimension_changes": 40,
+        "parity": "exact",
+        "operations": 5
+      }
+    ]
+  },
+  {
+    "job_id": "job-958ef49b98da",
+    "environment": "M4 Pro, Darwin arm64 hardware",
+    "state": "succeeded",
+    "checks": [
+      {
+        "backend": "neon",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact"
+      },
+      {
+        "backend": "neon_i8mm",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact"
+      },
+      {
+        "backend": "portable_cpp",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact"
+      },
+      {
+        "backend": "numpy",
+        "architecture": "arm64",
+        "system": "Darwin",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact"
+      }
+    ]
+  },
+  {
+    "job_id": "job-ae41eeb0a86e",
+    "environment": "Rosetta SSE4.2, x86_64 translation",
+    "state": "succeeded",
+    "checks": [
+      {
+        "backend": "sse42",
+        "architecture": "x86_64",
+        "system": "Darwin",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact"
+      },
+      {
+        "backend": "portable_cpp",
+        "architecture": "x86_64",
+        "system": "Darwin",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact"
+      }
+    ]
+  },
+  {
+    "job_id": "job-f61efe4e0910",
+    "environment": "Rosetta AVX2, x86_64 translation",
+    "state": "succeeded",
+    "checks": [
+      {
+        "backend": "avx2",
+        "architecture": "x86_64",
+        "system": "Darwin",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact"
+      }
+    ]
+  },
+  {
+    "job_id": "job-0fa5061b8f49",
+    "environment": "Linux aarch64, ARM64 guest on M4 Pro, GCC-compatible baseline",
+    "state": "succeeded",
+    "checks": [
+      {
+        "backend": "neon",
+        "architecture": "aarch64",
+        "system": "Linux",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact",
+        "numpy_reference": true
+      },
+      {
+        "backend": "neon_i8mm",
+        "architecture": "aarch64",
+        "system": "Linux",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact",
+        "numpy_reference": true
+      },
+      {
+        "backend": "portable_cpp",
+        "architecture": "aarch64",
+        "system": "Linux",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact",
+        "numpy_reference": true
+      },
+      {
+        "backend": "numpy",
+        "architecture": "aarch64",
+        "system": "Linux",
+        "caller_threads": 2,
+        "dimensions": [
+          128,
+          384,
+          512,
+          1024,
+          2048
+        ],
+        "operations": 5,
+        "dimension_changes": 20,
+        "parity": "exact",
+        "numpy_reference": true
+      }
+    ]
+  },
+  {
+    "job_id": "job-1a186b29c0f9",
+    "environment": "Darwin x86_64 multi-tier cross-build and translated tests",
+    "state": "succeeded",
+    "checks": [],
+    "pytest": "60 passed, 158 deselected in 117.60s (0:01:57)"
+  }
+]

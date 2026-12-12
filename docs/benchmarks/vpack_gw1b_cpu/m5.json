@@ -1,0 +1,115 @@
+{
+  "operation": "CompressedVPackIndex.search_dense",
+  "codec": "gw1b_fwht",
+  "query_bits": 1,
+  "k": 10,
+  "rerank_top_r": 64,
+  "max_threads": 4,
+  "dataset": "CohereLabs/beir-embed-english-v3",
+  "revision": "f018922a46a51388348a307ec2fef28019a33026",
+  "model": "embed-english-v3.0",
+  "queries": 128,
+  "architecture": "arm64",
+  "backend": "neon",
+  "facade_sha256": "2360ec5aa2c8f9f609acefe2e6e842832ca20b9cd64b708d44255b3515973deb",
+  "cpu_source_sha256": {
+    "before": "2594ef38352c7a58264024eaac42082d7fe37681fedb1b54c9528b7c49e81a9d",
+    "after": "a135824d58e551b5111a7097b1e4b85ceba2bdade7700575ffb5f76037395873"
+  },
+  "measurements": [
+    {
+      "rows": 512,
+      "round_p50_us": {
+        "before": [
+          79.5415,
+          72.1875,
+          71.146,
+          74.917,
+          71.8335,
+          71.4795,
+          70.396,
+          76.0415
+        ],
+        "after": [
+          75.0,
+          73.0835,
+          67.187,
+          67.541,
+          67.75,
+          66.625,
+          67.438,
+          71.7705
+        ]
+      },
+      "result_sha256": "b925d7d46a38a044b19a463d542dbca521ef75cfd3c2be1426f7a86cf144bfe7",
+      "recall_hits": 1261,
+      "recall_slots": 1280
+    },
+    {
+      "rows": 4096,
+      "round_p50_us": {
+        "before": [
+          117.042,
+          115.541,
+          119.229,
+          117.625,
+          115.1875,
+          116.5205,
+          116.1875,
+          143.95850000000002
+        ],
+        "after": [
+          111.2915,
+          111.8545,
+          111.2915,
+          111.646,
+          136.14600000000002,
+          112.1455,
+          111.771,
+          134.625
+        ]
+      },
+      "result_sha256": "5c4eee98802990e3c1bfcf35ce5f605a103801c8b8912e867f818d19e9880041",
+      "recall_hits": 1235,
+      "recall_slots": 1280
+    },
+    {
+      "rows": 100000,
+      "round_p50_us": {
+        "before": [
+          330.9795,
+          330.75,
+          314.89599999999996,
+          296.0205,
+          287.54150000000004,
+          290.7915,
+          290.52099999999996,
+          293.771
+        ],
+        "after": [
+          314.52099999999996,
+          315.83299999999997,
+          330.14549999999997,
+          316.79200000000003,
+          286.83299999999997,
+          288.29200000000003,
+          288.521,
+          295.97900000000004
+        ]
+      },
+      "result_sha256": "6603e90c5c6a41d8f7a2dedbab7756347349589423d691ea3621d85d8901a30c",
+      "recall_hits": 1227,
+      "recall_slots": 1280
+    }
+  ],
+  "worker": {
+    "job_id": "job-979185b4d815",
+    "profile": "bench",
+    "requested_cpu_cores": 4,
+    "state": "succeeded",
+    "quiesce_mode": "headroom",
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "swap_delta_mib": 0.0
+  }
+}
