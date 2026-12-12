@@ -263,3 +263,18 @@ Cold here means the first filtered query without cached transposed PQ4D blocks. 
 The single-vector fixture uses 100K real Cohere embeddings at 128 coordinates. The ragged fixture groups those embeddings into 25K documents, including empty spans, and four embeddings per query. The legal fixture retains the original 1,024-dimensional phrase vectors and passage boundaries. At the tabled settings the searches recovered 40/40, 36/40 and 79/80 exhaustive reference neighbors respectively. Every integrated configuration matched the previous ranked IDs and score bits on all three machines. The four-query LUT6 lookup loop had zero direct stack accesses on both Macs and Linux AVX2. [All shapes, paired timings, temporary allocations and assembly checks](../../docs/benchmarks/vpack_filtered_pq4d_layouts.json)
 
 Extract `vpack_compressed.py` from `ba5b9ee5` and `4f1f0755` into distinct files. Under the four-thread benchmark worker, run `scan_layouts.py prior.py --compact-reference compact.py`. For LegalBench, add `--legal fixture.npz`, using the fixture from `ivf_filtered_maxsim.py prepare`. Run `scan_asm_probe.py` for the ARM64 lookup-loop check and `scripts/check_pq4d_x86_spills.py --include-selection` for Linux AVX2.
+
+## SSE4.2 register use
+
+The GCC 12.2 build of the four-query PQ4D lookup loop read or wrote the stack ten times per inner iteration. Keeping two lookup temporaries and accumulating adjacent byte totals as packed words removed all ten accesses. Clang 14.0.6 already kept its original accumulators in registers. The release uses the packed layout with GCC and the original layout with Clang. Linux CI inspects the compiled SSE4.2 loop under both compilers. The selected binaries matched the executable code of the corresponding benchmark arms byte for byte. Each compiler passed 92 focused carry, score and top-k parity tests.
+
+| Real passage embeddings | Public search at R64 | Packed / original throughput, GCC | Packed / original throughput, Clang | Recall@10 in both arms |
+| --- | --- | ---: | ---: | ---: |
+| 100K × 128 | Dense batch of 16 | 1.020× | 1.010× | 481/640 |
+| 100K × 128 | Filtered four-vector MaxSim | 0.999× | 1.058× | 70/80 |
+| 20K × 1,024 | Dense batch of 16 | 1.026× | 0.977× | 638/640 |
+| 20K × 1,024 | Filtered four-vector MaxSim | 1.019× | 0.951× | 80/80 |
+
+Each ratio is the median of 30 paired warmed-index timings across three worker jobs on the same Linux x86-64 host, with four threads and headroom. All ranked IDs and FP32 score bits matched. The timings varied across jobs. The GCC change provides a verified spill reduction with a small whole-search effect. The Clang candidate lost throughput on both full-dimensional shapes. [Paired timings, worker receipts and loop disassembly](../../docs/benchmarks/vpack_sse42_lookup.json)
+
+To reproduce the public comparison, build the reference from `9c790479` and the candidate with the same compiler and force the SSE4.2 backend. For the exploratory Clang candidate, enable `FS_PQ4D_SSE_PACKED_ACCUM` in a separate checkout before compiling. Run `sse_lookup.py --prior prior.so --current candidate.so --corpus rows128.npy rows1024.npy --queries queries1024.npy --output result.json` under the four-thread headroom worker. The input digests accompany the timings. To check the release binary, run `python scripts/check_pq4d_x86_spills.py --backend sse42 --library release.so`.

@@ -1,4 +1,4 @@
-"""Check native Linux AVX2 PQ4D hot loops for direct stack accesses."""
+"""Check native Linux SSE4.2 and AVX2 PQ4D hot loops for direct stack accesses."""
 
 import argparse
 import hashlib
@@ -77,6 +77,7 @@ def inspect_loop(binary, name, opcode_prefix="vpshufb", *, whole_function=False)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("avx2", "sse42"), default="avx2")
     parser.add_argument("--symbol", default="pq4d_blk32_4q_lut6_2u_kernel")
     parser.add_argument(
         "--library", type=Path, help="Inspect an already-built ELF library"
@@ -85,15 +86,18 @@ def main():
         "--include-selection", action="store_true", help="Also check the entire AVX2/FMA sparse scorer, including the heap update"
     )
     args = parser.parse_args()
+    if args.include_selection and args.backend != "avx2":
+        parser.error("--include-selection requires the AVX2/FMA scorer")
     binary = args.library
     if binary is None:
         from fast_shared.cpu_kernels import get_cpu_retrieval_lib
 
-        active, library = get_cpu_retrieval_lib("avx2")
-        if active != "avx2" or library is None:
-            raise RuntimeError(f"AVX2 library unavailable, resolved to {active!r}")
+        active, library = get_cpu_retrieval_lib(args.backend)
+        if active != args.backend or library is None:
+            raise RuntimeError(f"{args.backend} library unavailable, resolved to {active!r}")
         binary = Path(library._name)
-    loops = inspect_loop(binary, args.symbol)
+    shuffle = "pshufb" if args.backend == "sse42" else "vpshufb"
+    loops = inspect_loop(binary, args.symbol, shuffle)
     if args.include_selection:
         loops.extend(inspect_loop(binary, "pq4d_push_possible_lanes", "vfmadd", whole_function=True))
     print(

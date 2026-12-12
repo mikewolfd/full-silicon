@@ -3682,7 +3682,12 @@ static FS_NOINLINE void pq4d_blk32_1q_u16_kernel(
 }
 
 #elif FS_X86_64 && FS_ENABLE_SSE42
-// SSE4.2 / SSSE3 128-bit pshufb FastScan kernels (2x 16-doc halves => 8 XMM accumulators, ZERO spills!)
+// GCC spills the widened accumulators. Clang keeps the original lane layout in registers.
+#if defined(__GNUC__) && !defined(__clang__)
+#define FS_PQ4D_SSE_PACKED_ACCUM 1
+#else
+#define FS_PQ4D_SSE_PACKED_ACCUM 0
+#endif
 static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
     const uint8_t* __restrict__ blk,
     const uint8_t* __restrict__ l0, const uint8_t* __restrict__ l1,
@@ -3691,10 +3696,13 @@ static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
 ) {
     const __m128i m0f = _mm_set1_epi8(0x0F);
     const __m128i zero = _mm_setzero_si128();
+#if FS_PQ4D_SSE_PACKED_ACCUM
+#pragma GCC unroll 2
+#endif
     for (int half = 0; half < 2; ++half) {
         const size_t h_off = static_cast<size_t>(half) * 16;
-        __m128i a0l = zero, a0h = zero, a1l = zero, a1h = zero;
-        __m128i a2l = zero, a2h = zero, a3l = zero, a3h = zero;
+        __m128i acc0a = zero, acc0b = zero, acc1a = zero, acc1b = zero;
+        __m128i acc2a = zero, acc2b = zero, acc3a = zero, acc3b = zero;
         int m = 0;
         for (; m + 2 <= n_bytes; m += 2) {
             const size_t o0 = static_cast<size_t>(m) * 32, o1 = static_cast<size_t>(m + 1) * 32;
@@ -3702,7 +3710,30 @@ static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
             __m128i lo0 = _mm_and_si128(c0, m0f), hi0 = _mm_and_si128(_mm_srli_epi16(c0, 4), m0f);
             __m128i c1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + o1 + h_off));
             __m128i lo1 = _mm_and_si128(c1, m0f), hi1 = _mm_and_si128(_mm_srli_epi16(c1, 4), m0f);
-            auto st2 = [&](const uint8_t* lq, __m128i& al, __m128i& ah) {
+            auto accumulate_pair = [&](const uint8_t* lq, __m128i& a, __m128i& b) {
+#if FS_PQ4D_SSE_PACKED_ACCUM
+                // Bound each query's four table lookups to two temporary XMM registers.
+                __m128i sum, tmp;
+                asm volatile(
+                    "movdqu 0(%[lut]), %[sum]\n\t"
+                    "pshufb %[lo0], %[sum]\n\t"
+                    "movdqu 16(%[lut]), %[tmp]\n\t"
+                    "pshufb %[hi0], %[tmp]\n\t"
+                    "paddb %[tmp], %[sum]\n\t"
+                    "movdqu 32(%[lut]), %[tmp]\n\t"
+                    "pshufb %[lo1], %[tmp]\n\t"
+                    "paddb %[tmp], %[sum]\n\t"
+                    "movdqu 48(%[lut]), %[tmp]\n\t"
+                    "pshufb %[hi1], %[tmp]\n\t"
+                    "paddb %[tmp], %[sum]\n\t"
+                    "paddw %[sum], %[packed]\n\t"
+                    "psrlw $8, %[sum]\n\t"
+                    "paddw %[sum], %[odd]"
+                    : [tmp] "=&x"(tmp), [sum] "=&x"(sum), [packed] "+x"(a), [odd] "+x"(b)
+                    : [lut] "r"(lq + o0), [lo0] "x"(lo0), [hi0] "x"(hi0),
+                      [lo1] "x"(lo1), [hi1] "x"(hi1),
+                      "m"(*reinterpret_cast<const uint8_t (*)[64]>(lq + o0)));
+#else
                 __m128i ll0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0));
                 __m128i lh0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0 + 16));
                 __m128i s0 = _mm_add_epi8(_mm_shuffle_epi8(ll0, lo0), _mm_shuffle_epi8(lh0, hi0));
@@ -3710,34 +3741,57 @@ static FS_NOINLINE void pq4d_blk32_4q_lut6_2u_kernel(
                 __m128i lh1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o1 + 16));
                 __m128i s1 = _mm_add_epi8(_mm_shuffle_epi8(ll1, lo1), _mm_shuffle_epi8(lh1, hi1));
                 __m128i s = _mm_add_epi8(s0, s1);
-                al = _mm_add_epi16(al, _mm_unpacklo_epi8(s, zero));
-                ah = _mm_add_epi16(ah, _mm_unpackhi_epi8(s, zero));
+                a = _mm_add_epi16(a, _mm_unpacklo_epi8(s, zero));
+                b = _mm_add_epi16(b, _mm_unpackhi_epi8(s, zero));
+#endif
             };
-            st2(l0, a0l, a0h); st2(l1, a1l, a1h); st2(l2, a2l, a2h); st2(l3, a3l, a3h);
+            accumulate_pair(l0, acc0a, acc0b);
+            accumulate_pair(l1, acc1a, acc1b);
+            accumulate_pair(l2, acc2a, acc2b);
+            accumulate_pair(l3, acc3a, acc3b);
         }
         if (m < n_bytes) {
             const size_t o0 = static_cast<size_t>(m) * 32;
             __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + o0 + h_off));
             __m128i lo0 = _mm_and_si128(c0, m0f), hi0 = _mm_and_si128(_mm_srli_epi16(c0, 4), m0f);
-            auto st1 = [&](const uint8_t* lq, __m128i& al, __m128i& ah) {
+            auto accumulate_tail = [&](const uint8_t* lq, __m128i& a, __m128i& b) {
                 __m128i ll0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0));
                 __m128i lh0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lq + o0 + 16));
                 __m128i s = _mm_add_epi8(_mm_shuffle_epi8(ll0, lo0), _mm_shuffle_epi8(lh0, hi0));
-                al = _mm_add_epi16(al, _mm_unpacklo_epi8(s, zero));
-                ah = _mm_add_epi16(ah, _mm_unpackhi_epi8(s, zero));
+#if FS_PQ4D_SSE_PACKED_ACCUM
+                a = _mm_add_epi16(a, s);
+                b = _mm_add_epi16(b, _mm_srli_epi16(s, 8));
+#else
+                a = _mm_add_epi16(a, _mm_unpacklo_epi8(s, zero));
+                b = _mm_add_epi16(b, _mm_unpackhi_epi8(s, zero));
+#endif
             };
-            st1(l0, a0l, a0h); st1(l1, a1l, a1h); st1(l2, a2l, a2h); st1(l3, a3l, a3h);
+            accumulate_tail(l0, acc0a, acc0b);
+            accumulate_tail(l1, acc1a, acc1b);
+            accumulate_tail(l2, acc2a, acc2b);
+            accumulate_tail(l3, acc3a, acc3b);
         }
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 0  + h_off), a0l);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 8  + h_off), a0h);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 32 + h_off), a1l);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 40 + h_off), a1h);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 64 + h_off), a2l);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 72 + h_off), a2h);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 96 + h_off), a3l);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out4x32 + 104 + h_off), a3h);
+        auto store = [&](uint16_t* dst, __m128i a, __m128i b) {
+#if FS_PQ4D_SSE_PACKED_ACCUM
+            // Each byte sum is at most 4 * 63. Treat adjacent even/odd byte sums as
+            // one word and accumulate the odd lane separately. Subtraction recovers
+            // the even sum modulo 65536 before we interleave the two lane totals.
+            __m128i even = _mm_sub_epi16(a, _mm_slli_epi16(b, 8));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_unpacklo_epi16(even, b));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), _mm_unpackhi_epi16(even, b));
+#else
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), a);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), b);
+#endif
+        };
+        store(out4x32 + h_off, acc0a, acc0b);
+        store(out4x32 + h_off + 32, acc1a, acc1b);
+        store(out4x32 + h_off + 64, acc2a, acc2b);
+        store(out4x32 + h_off + 96, acc3a, acc3b);
     }
 }
+
+#undef FS_PQ4D_SSE_PACKED_ACCUM
 
 static FS_NOINLINE void pq4d_blk64_1q_lut6_2u_kernel(
     const uint8_t* __restrict__ blk0, const uint8_t* __restrict__ blk1,
