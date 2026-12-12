@@ -2261,6 +2261,7 @@ def _defer_worker_cancellation() -> Iterator[list[int]]:
 def run_supervised_process(
     cmd: Sequence[str], *, timeout: float, cwd: str | Path | None = None,
     env: Mapping[str, str] | None = None, input_text: str | None = None,
+    poll_worker: Callable[[int], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Own a fresh process group through lock release, even across nested setsid()."""
     try:
@@ -2288,6 +2289,9 @@ def run_supervised_process(
         stdout = stderr = ""
         try:
             while not cancelled:
+                # A failed live check follows the same teardown path as cancellation.
+                if poll_worker is not None:
+                    poll_worker(proc.pid)
                 try:
                     remaining = max(0, deadline - time.monotonic())
                     kwargs = {"input": input_text} if input_text is not None else {}
@@ -2368,6 +2372,7 @@ def run_isolated_json_worker(
     env: Mapping[str, str] | None = None,
     skip_exit_codes: Sequence[int] = (EXIT_SKIP,),
     stderr_tail_lines: int = 20,
+    poll_worker: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Run an isolated worker subprocess and extract its structured JSON result.
 
@@ -2399,7 +2404,8 @@ def run_isolated_json_worker(
 
     try:
         try:
-            proc = run_supervised_process(worker_cmd, cwd=cwd, env=eff_env, timeout=float(timeout_sec))
+            options = {"poll_worker": poll_worker} if poll_worker is not None else {}
+            proc = run_supervised_process(worker_cmd, cwd=cwd, env=eff_env, timeout=float(timeout_sec), **options)
             out_s, err_s = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
             full_out = _coerce_subprocess_text(exc.stdout)
