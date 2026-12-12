@@ -3074,19 +3074,10 @@ def run_decode_rolling(
                     if not samp_slots and not ff_slots:
                         continue
                 elif next_doc < N:
-                    k = min(len(free_slots), N - next_doc)
-                    r_slots = free_slots[:k]
-                    del free_slots[:k]
-                    _admit_batch(doc_order[next_doc : next_doc + k], r_slots)
-                    next_doc += k
-                    for s in range(B_slots):
-                        if slot_doc[s] >= 0:
-                            if len(slot_queue[s]) == 1:
-                                samp_slots.append(s)
-                            else:
-                                ff_slots.append(s)
-                    if not samp_slots and not ff_slots:
-                        break
+                    # Every slot finished during prefill. The normal refill above
+                    # must still admit the remaining documents, even if they all
+                    # stop on their first token too.
+                    continue
                 else:
                     break
 

@@ -144,15 +144,22 @@ def test_case_hashes_bind_original_rows_and_small_batches_cannot_qualify_larger_
 def test_real_slot_refills_observe_cache_and_occupancy(monkeypatch, width):
     # Stop on the first token so a single call admits 19 documents in several waves.
     monkeypatch.setattr(speculative, "mx", SimpleNamespace(eval=lambda *args: None))
+    admitted = []
+
+    def prefill(docs, slots, *_args, **_kwargs):
+        admitted.extend(doc[0] for doc in docs)
+        return None, np.ones(len(slots)), list(map(len, docs))
+
     model = SimpleNamespace(
         new_to_old=np.arange(2),
         make_slot_cache=lambda *a, **kw: {"kv_i8": False},
-        prefill_slots_lazy_lg=lambda docs, slots, *a, **kw: (None, np.ones(len(slots)), list(map(len, docs))),
+        prefill_slots_lazy_lg=prefill,
     )
     result = speculative.run_decode_rolling(
         model, frozenset({1}), None, {}, [[i] for i in range(19)], b_slots=width, kv_i8=True,
     )
     assert result["peak_active_slots"] == result["b_slots"] == width
+    assert sorted(admitted) == list(range(19))
     assert result["slot_kv_i8"] is False
     assert result["per_item_json_layout"] == [None] * 19
 

@@ -2892,9 +2892,16 @@ class FastGemma4Engine:
             k: res.stats[k] for k in ("mode_used", "speculative", "speculative_backend",
                                       "two_pass_thinking", "auto_answer_reserve", "drafting_by_pass") if k in res.stats
         }
-        # Two-pass stats inherit the first pass's cache policy only.
-        if "kv_i8" in res.stats and not res.stats.get("two_pass_thinking"):
-            item.generation_settings["kv_i8"] = res.stats["kv_i8"]
+        # Two-pass stats may only describe the first pass. Keep the resolved
+        # cache policy separate from what the allocated slots actually used.
+        if not res.stats.get("two_pass_thinking"):
+            if "kv_i8" in res.stats:
+                item.generation_settings["kv_i8"] = res.stats["kv_i8"]
+            if type(res.stats.get("slot_kv_i8")) is bool:
+                item.generation_settings["slot_kv_i8"] = res.stats["slot_kv_i8"]
+            layouts = res.stats.get("per_item_json_layout")
+            if isinstance(layouts, list) and len(layouts) == 1 and layouts[0] in ("fixed", "compact", "flexible"):
+                item.generation_settings["json_layout"] = layouts[0]
         return item
 
     def extract_kie(
