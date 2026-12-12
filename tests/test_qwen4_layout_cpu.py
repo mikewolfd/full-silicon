@@ -68,6 +68,8 @@ def test_header_only_and_pending_live_set(tiny, monkeypatch):
     assert data["layers_by_shard_count"] == {"2": 2}
     assert data["selected_bytes"] == 7 * 12
     assert data["peak_pending_bytes"] == 24
+    assert [s["staged_bytes"] for s in data["shards"]] == [36, 72]
+    assert all(s["loader_opens"] for s in data["shards"])
     assert [s["pending_bytes"] for s in data["shards"]] == [24, 0]
     assert [e["component"] for e in data["shards"][0]["events"]] == ["embed_tokens", "layers.0", "layers.1"]
     assert str(tiny) not in json.dumps(data)

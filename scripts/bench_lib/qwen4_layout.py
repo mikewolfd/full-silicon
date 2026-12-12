@@ -130,6 +130,8 @@ def inspect_layout(root, *, index_sha256=INDEX_SHA256, config_sha256=CONFIG_SHA2
                 added[names[key]] += size
                 counts[names[key]] += 1
         events = []
+        # All selected references enter the lazy dictionary before the first eval.
+        staged_bytes = pending.total() + added.total()
         # The loader sorts component names lexically, including layer numbers.
         for component, size in sorted(added.items()):
             locations[component].remove(file)
@@ -145,7 +147,8 @@ def inspect_layout(root, *, index_sha256=INDEX_SHA256, config_sha256=CONFIG_SHA2
             events.append(dict(shard=file, component=component, operation=operation,
                                new_tensors=counts[component], new_bytes=size,
                                component_bytes=total, pending_bytes=pending.total()))
-        records.append(dict(**record, events=events, pending_bytes=pending.total(),
+        records.append(dict(**record, events=events, loader_opens=bool(events),
+                            staged_bytes=staged_bytes, pending_bytes=pending.total(),
                             pending_components=dict(pending)))
     file_bytes = sum(s["file_bytes"] for s in records)
     # The pinned MLX export includes the 8-byte length and JSON in its index total.
@@ -153,7 +156,7 @@ def inspect_layout(root, *, index_sha256=INDEX_SHA256, config_sha256=CONFIG_SHA2
         raise ValueError("aggregate file size differs from index")
     return dict(diagnostic_only=True, deployment_approved=False, model="native_no_mtp_no_offload",
                 index_sha256=index_sha256, config_sha256=config_sha256,
-                byte_basis="logical tensor bytes, excluding completed components from pending",
+                byte_basis="logical bytes, staged includes lazy references, pending counts evaluated partials only",
                 file_bytes=file_bytes, selected_bytes=selected, peak_pending_bytes=peak,
                 layers_by_shard_count=dict(histogram), predicted_partial_layer_evaluations=partial_layers,
                 shards=records)
