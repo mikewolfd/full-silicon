@@ -1,7 +1,10 @@
 """Check a synthetic grouped Gemma workload on two independent fast-worker nodes.
 
-Run outside a reservation. Only bundled package sources and the fixed test vector
-travel. No gateway traffic, tokens, weights, or user files enter the bundle.
+Use --plan to inspect the installed local runner and scheduler without loading a
+model, submitting jobs or uploading files. This always refuses protected placement.
+
+Use --out alone outside a reservation to run the synthetic pair. Only bundled
+package sources and the fixed test vector travel. No gateway traffic, tokens, weights, or user files enter the bundle.
 This tests the execution substrate. It cannot certify durable remote recovery.
 """
 from __future__ import annotations
@@ -13,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import subprocess
 import sys
 import tempfile
 import time
@@ -23,6 +27,8 @@ SCRIPT = Path(__file__).relative_to(ROOT)
 PACKAGES = ("fast-shared", "fast-gemma4", "fast-worker")
 ARTIFACT = "batch-proof.json"
 REPEATS = 4
+FACTORY = "fast_gemma4.engine:FastGemma4Engine"
+OPTIONS = dict(warmup=False, local_files_only=True)
 
 
 def digest(data):
@@ -41,37 +47,100 @@ def verify(condition, message):
         raise RuntimeError(message)
 
 
+def installed_runner():
+    """Run the installed module, without letting the checkout shadow it."""
+    deadline = time.monotonic() + 3.5
+
+    def run(*args):
+        result = subprocess.run([sys.executable, "-I", *args], cwd=ROOT,
+                                timeout=max(0.0, deadline - time.monotonic()),
+                                check=True, capture_output=True, text=True)
+        return result.stdout
+
+    flags = run("-m", "fast_shared.worker_bridge", "--help").split()
+    for option in ("--run-batch-chunk", "--run-batch-group", "--verify-batch-model"):
+        verify(option in flags, "missing installed batch runner option")
+
+    # A help banner alone cannot distinguish a stale installation. Identify
+    # the executable sources and query the journal schema with zero rows.
+    raw = run("-c", """
+import json, sys
+from types import SimpleNamespace
+from fast_shared import batch_identity, batch_recovery, worker_bridge
+from fast_worker import models
+
+manager = SimpleNamespace(chat_batch_chunk_size=1, embed_batch_texts=1,
+                          fast_worker_executor=None, batch_chunks_per_job=1)
+identity = batch_recovery.execution_identity(manager, [])
+print(json.dumps(dict(origins=[m.__file__ for m in (worker_bridge, batch_identity, batch_recovery, models)],
+                      identity=identity, worker=models.compute_code_fingerprint(),
+                      mlx_loaded="mlx" in sys.modules or "mlx.core" in sys.modules)))
+""")
+    proof = json.loads(raw)
+    shared = ROOT / "packages/fast-shared/src/fast_shared"
+    sources = [shared / name for name in ("worker_bridge.py", "batch_identity.py", "batch_recovery.py")]
+    sources.append(ROOT / "packages/fast-worker/src/fast_worker/models.py")
+    verify([Path(p).resolve() for p in proof["origins"]] == sources, "wrong installed runner source")
+    verify(not proof["mlx_loaded"], "runner preflight loaded MLX")
+    identity = proof["identity"]
+    verify(identity["schema"] == 2 and identity.get("model_sha256") == {}, "unsupported model identity")
+    return dict(worker=proof["worker"], schema=identity["schema"], python=platform.python_version(),
+                sources={p.name: digest(p.read_bytes()) for p in sources})
+
+
+def plan():
+    """Query only a known local daemon. Never follow a remote coordinator override."""
+    from fast_worker.client import HttpCoordinatorClient, load_token, read_daemon_info, resolve_state_dir
+
+    runner = installed_runner()
+    info = read_daemon_info(resolve_state_dir()) or {}
+    port = info.get("port")
+    verify(type(port) is int and 0 < port < 65536 and info.get("instance_id")
+           and info.get("node_id") and info.get("token_path"), "local coordinator required")
+    token, _ = load_token(token_file=info["token_path"])
+    client = HttpCoordinatorClient(f"http://127.0.0.1:{port}", token, timeout_sec=0.5)
+    health = client.health()
+    verify(health.get("authenticated") is True and health.get("instance_id") == info["instance_id"],
+           "local coordinator identity mismatch")
+    nodes = [dict(local=n.node_id == info["node_id"], chip=n.caps.chip_family,
+                  agent=n.caps.code_fingerprint, online=n.status == "online")
+             for n in client.list_nodes()]
+    verify(any(node["local"] and node["online"] for node in nodes), "local node unavailable")
+
+    # Matching startup fingerprints are informational. The installed client
+    # cannot guarantee an immutable pin or independently enforce lease expiry.
+    return dict(status="protected_placement_refused", durable_portable_qualified=False,
+                reasons=["mutable_node_requirement", "unverified_lease_watchdog",
+                         "remote_installation_unverified"],
+                installed=runner, coordinator=health.get("code_fingerprint"), nodes=nodes)
+
+
 def identity():
     import fast_gemma4
-    from fast_gemma4.paths import resolve_paths
+    from fast_shared.batch_identity import model_proof
     import fast_shared.worker_bridge as bridge
     import fast_worker
 
     for module in (fast_gemma4, bridge, fast_worker):
         verify(Path(module.__file__).resolve().is_relative_to(ROOT), "wrong import source")
-    paths = resolve_paths()
-    model = paths.resolve_model_dir(local_files_only=True)
-    files = [model / "config.json", paths.resolve_tokenizer_json(model)]
-    files.extend(sorted(model.glob("*.safetensors")))
-    verify(len(files) > 2, "weights unavailable")
-    files.extend(p for p in (model / "tokenizer_config.json", model / "chat_template.jinja") if p.is_file())
-    assets = {}
-    for p in files:
-        with p.open("rb") as f:
-            assets[p.name] = hashlib.file_digest(f, "sha256").hexdigest()
-    return dict(code=fingerprint(), assets=assets, python=platform.python_version(),
-                platform=platform.machine(), mlx=metadata.version("mlx"), metal=metadata.version("mlx-metal"), tokenizer=metadata.version("tokenizers"),
-                fenced=bool(os.getenv("FAST_WORKER_FENCING_TOKEN")), runner=hasattr(bridge, "split_chunks"))
+    # Compare content across nodes. A file version stamp is local to one
+    # worker and is used only to verify that the inputs stay stable at load.
+    content, stamp = model_proof(FACTORY, OPTIONS)
+    runtime = dict(code=fingerprint(), assets={"model_sha256": content},
+                   python=platform.python_version(), platform=platform.machine(),
+                   mlx=metadata.version("mlx"), metal=metadata.version("mlx-metal"),
+                   tokenizer=metadata.version("tokenizers"),
+                   fenced=bool(os.getenv("FAST_WORKER_FENCING_TOKEN")), runner=hasattr(bridge, "split_chunks"))
+    return runtime, stamp
 
 
-def execute():
+def execute(stamp):
     from fast_shared.worker_bridge import execute_batch_chunk_file
 
     # The worker resolves the checkpoint in its own filesystem.
     code = "".join(f"VALUE_{i} = {i}\n" for i in range(320))
     prompt = f"Python code:\n{code}\nprint(6 * 7)\nWhat does this print? Answer only the number."
-    payload = dict(kind="chat", factory="fast_gemma4.engine:FastGemma4Engine",
-                   factory_kwargs=dict(warmup=False, local_files_only=True),
+    payload = dict(kind="chat", factory=FACTORY, factory_kwargs=OPTIONS, _model_stamp=stamp,
                    gen_kwargs=dict(temperature=0, max_tokens=16, enable_thinking=False, mode="gpu"),
                    prompts=[[dict(role="user", content=prompt)] for _ in range(4)],
                    chunk_sizes=[1, 1, 1, 1])
@@ -94,24 +163,50 @@ def execute():
 
 
 def child(expected_node, expected_identity):
-    from fast_shared.bench import check_uma_headroom
-
     node = digest(os.environ["FAST_WORKER_NODE_ID"].encode())
     verify(node == expected_node, "node mismatch")
-    env = identity()
-    proof = dict(node=node, job_id=os.environ["FAST_WORKER_JOB_ID"], runtime=env)
+    fence = os.environ.get("FAST_WORKER_FENCING_TOKEN")
+    first = os.environ.get("FAST_WORKER_FIRST_ATTEMPT")
+    if fence is not None or first is not None:
+        verify(fence and fence.isdecimal() and int(fence) > 0 and first == "1", "invalid worker claim")
+    env, stamp = identity()
+    proof = dict(node=node, job_id=os.environ["FAST_WORKER_JOB_ID"], runtime=env,
+                 lease_token=int(fence) if fence else None)
     if expected_identity:
+        from fast_shared.bench import check_uma_headroom
+
         verify(digest(json.dumps(env, sort_keys=True).encode()) == expected_identity, "runtime drift")
         verify(check_uma_headroom(6.0) is not None, "memory headroom unknown")
-        proof["execution"] = execute()
+        proof["execution"] = execute(stamp)
     Path(ARTIFACT).write_text(json.dumps(proof))
 
 
+def validate_artifact(proof, job, node, runtime):
+    verify(proof["node"] == digest(node.encode()) and proof["job_id"] == job.job_id, "artifact mismatch")
+    verify(job.spec.require.get("node_id") == node, "placement changed")
+    env = proof["runtime"]
+    if runtime is not None:
+        verify(json.dumps(env, sort_keys=True) == json.dumps(runtime, sort_keys=True),
+               "execution runtime differs from preflight")
+    # Legacy synthetic probes may have no fence. They never qualify remote
+    # placement. A reported fence must match the completed job and receipt.
+    token = proof["lease_token"]
+    if env.get("fenced") is True:
+        verify(type(token) is int and token > 0 and token == job.fencing_token, "lease mismatch")
+    else:
+        verify(env.get("fenced") is False and token is None, "inconsistent fence")
+
+
 def validate_runtime(runtime, code):
+    verify(len(runtime) == 2, "two runtimes required")
     for env in runtime:
-        verify(env["code"] == code and env["runner"] and env["platform"] == "arm64", "incompatible runner")
-    for key in ("assets", "mlx", "metal", "tokenizer"):
-        verify(runtime[0][key] == runtime[1][key], f"mismatched {key}")
+        verify(env["code"] == code and env["runner"] is True and env["platform"] == "arm64", "incompatible runner")
+        assets = env.get("assets")
+        value = assets.get("model_sha256") if isinstance(assets, dict) else None
+        verify(isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value),
+               "invalid model identity")
+    for key in ("assets", "mlx", "metal", "tokenizer", "python"):
+        verify(runtime[0].get(key) and runtime[0][key] == runtime[1].get(key), f"mismatched {key}")
 
 
 def validate_pair(proofs):
@@ -209,7 +304,8 @@ def run_pair(client, nodes, bundle, tag, report, out, runtime=None):
             with tempfile.TemporaryDirectory() as work:
                 syncer_for_mode("bundle").download_artifacts(j, Path(work), client)
                 proof = json.loads((Path(work) / ARTIFACT).read_bytes())
-            verify(proof["node"] == digest(node.encode()) and proof["job_id"] == jid, "artifact mismatch")
+            verify(j.job_id == jid, "job mismatch")
+            validate_artifact(proof, j, node, runtime[len(proofs)] if runtime else None)
             proof.update(started_at=j.started_at, finished_at=j.finished_at)
             proof["receipt"] = {k: r[k] for k in ("attempt", "started_at", "finished_at", "queue_wait_sec",
                                                    "peak_phys_footprint_mib", "swap_delta_mib", "exit_code")}
@@ -256,12 +352,20 @@ def qualify(out, chips):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--child")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--child")
+    mode.add_argument("--plan", action="store_true", help="read-only local preflight with no uploads or jobs")
     parser.add_argument("--expected")
     parser.add_argument("--chips", nargs=2, default=["M4 Pro", "M5"])
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    if args.child:
+    if args.plan:
+        report = json.dumps(plan(), indent=2) + "\n"
+        if args.out:
+            args.out.write_text(report)
+        else:
+            print(report, end="")
+    elif args.child:
         child(args.child, args.expected)
     elif args.out:
         qualify(args.out, args.chips)
