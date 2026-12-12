@@ -2115,6 +2115,8 @@ class CompressedVPackIndex:
         if self.codec == "e8q_c4":
             if self.doc_offsets_i32 is not None:
                 raise ValueError("e8q_c4 supports dense indexes only")
+            if self.norms_f16 is not None or self.codebook_f32 is not None:
+                raise ValueError("e8q_c4 uses fixed roots and per-vector scale/bias")
             if (
                 self.codes_u32.ndim != 2
                 or self.codes_u32.shape[1] != self.dim // 64
@@ -5872,6 +5874,10 @@ def open_vpack_v3(
         if not isinstance(codec_raw, str) or codec_raw not in VALID_VPACK_V3_CODECS:
             raise ValueError(f"Unsupported vpack v3 codec {codec_raw!r} in {resolved}")
         codec = validate_v3_codec(codec_raw)
+        if "e8q_c4" in (header.get("codec"), header.get("mode")) and any(
+            name in header and header[name] != "e8q_c4" for name in ("codec", "mode")
+        ):
+            raise ValueError("Inconsistent e8q_c4 codec and mode in vpack header")
 
         def _req_int(key: str, *, min_val: int = 0) -> int:
             val = header.get(key)
@@ -5884,6 +5890,8 @@ def open_vpack_v3(
         dim = validate_v3_dim(_req_int("dimensions", min_val=128))
         n_vecs = _req_int("uniqueVectorCount", min_val=0)
         n_docs = _req_int("docCount", min_val=0) if "docCount" in header else n_vecs
+        if codec == "e8q_c4" and (header.get("multiVector", False) is not False or n_docs != n_vecs):
+            raise ValueError("e8q_c4 requires one vector per document")
         mapped_count = _req_int("mappedResourceCount", min_val=0)
         max_rid = _req_int("maxRid", min_val=0)
         n_clusters = _req_int("nClusters", min_val=0) if "nClusters" in header else 0
@@ -6002,6 +6010,13 @@ def open_vpack_v3(
             code_words = dim // (64 if codec == "e8q_c4" else 16)
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
             off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
+            if codec == "e8q_c4" and (
+                secs["codes_u32"]["nbytes"] != n_vecs * code_words * 4
+                or secs["scale_bias_f16"]["nbytes"] != n_vecs * 4
+                or "norms_f16" in secs
+                or "codebook_f32" in secs
+            ):
+                raise ValueError("e8q_c4 file has incompatible packed codes or metadata")
 
         off_doc_offs: int | None = None
         if "doc_offsets_i32" in secs:

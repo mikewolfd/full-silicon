@@ -123,3 +123,26 @@ def test_c4_metal_tail_parity_cache_invalidation_and_topk(tmp_path, dim):
         ids, _ = opened.search_dense(q, k=3, rerank_top_r=25, use_metal=True)
         nonzero = np.arange(len(q)) != 5
         np.testing.assert_array_equal(ids[nonzero, 0], np.arange(len(q))[nonzero])
+
+
+def test_c4_rejects_relabelled_other_codec(tmp_path):
+    path = tmp_path / "incompatible.vpack"
+    vp.write_vpack_v3(
+        path, np.eye(128, dtype=np.float32)[:8], codec="e8_2b", use_metal=False
+    )
+    payload = path.read_bytes()
+    # Keep the payload offsets unchanged while changing only the JSON codec IDs.
+    import json
+    import struct
+
+    end = 16 + struct.unpack("<Q", payload[8:16])[0]
+    header = json.loads(payload[16:end])
+    body = min(sec["offset"] for sec in header["sections"].values())
+    for mode in ("e8_2b", "e8q_c4"):
+        header.update(codec="e8q_c4", mode=mode)
+        encoded = json.dumps(header, separators=(",", ":")).encode()
+        assert 16 + len(encoded) <= body
+        prefix = payload[:8] + struct.pack("<Q", len(encoded)) + encoded
+        path.write_bytes(prefix.ljust(body, b"\0") + payload[body:])
+        with pytest.raises(ValueError, match="e8q_c4"):
+            vp.open_vpack_v3(path)
