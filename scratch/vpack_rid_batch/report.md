@@ -1,8 +1,31 @@
 # Batched RefSpec resource search
 
-Use `CompactRetrievalSemanticIndex.search_rids_batch` on an open handle when the queries are already available. Keep isolated requests on `search_rids`. Unfiltered, refined dense PQ4D searches share a scan across up to 16 rows. Filtered queries and other formats use the scalar method because their search semantics differ or their raw scores can round differently at a cutoff.
+Use `CompactRetrievalSemanticIndex.search_rids_batch` on an open handle when the queries are already available. Keep isolated requests on `search_rids`. Refined dense PQ4D searches can share a scan across up to 16 rows. With `use_metal=False`, this includes dense CPU filters with more than 4,096 eligible documents covering over a quarter of the corpus, and filters where packed refinement scores every eligible document. Other filtered searches keep the scalar path to preserve cutoff behavior.
 
-## Search throughput
+## Filtered and repeated resource IDs
+
+On 100K MS MARCO Cohere passages, admitting half the resource IDs reduced a single CPU search to about 0.72 ms on both Macs. The one-ID-per-document case can use the allowed slots directly as document positions. Eligible CPU filters share a scan across up to 16 queries. When documents share an ID or lack a mapping, the bridge can read a wider prefix of an already ranked shortlist before repeating the search. It preserves the previous sequence of rerank depths.
+
+| CPU workload | M5 before → after (ms) | Gain | M4 Pro before → after (ms) | Gain |
+|---|---:|---:|---:|---:|
+| Single, half eligible | 3.07 → 0.72 | 4.28× | 3.59 → 0.72 | 5.03× |
+| Batch, half eligible | 33.75 → 11.02 | 3.06× | 32.93 → 9.70 | 3.34× |
+| Batch, half eligible, FP16 | 33.06 → 12.33 | 2.67× | 31.80 → 11.29 | 2.83× |
+| Batch, 64 eligible | 3.19 → 1.08 | 2.93× | 3.93 → 1.20 | 3.28× |
+| Batch, every fourth document mapped | 38.50 → 10.97 | 3.51× | 33.32 → 9.37 | 3.53× |
+| Batch, 128 shared IDs | 13.73 → 9.73 | 1.40× | 12.50 → 8.95 | 1.41× |
+| Batch, 128 shared IDs, half eligible | 47.65 → 10.99 | 4.38× | 45.99 → 9.56 | 4.82× |
+| Batch, ordinary unfiltered control | 9.80 → 9.87 | 0.99× | 9.26 → 9.16 | 1.02× |
+
+The single row reports the median time for 16 serial calls divided by 16. Each batch row measures all 64 queries. The two times are separate medians and each gain is the median of eight paired ratios in alternating ABBA and BAAB order. All optimized rows won eight of eight pairs on both Macs. The ordinary control showed little change. Both workers used four threads and headroom and reported zero swap growth.
+
+The baseline is `c1d6b867`. Both implementations read the same open PQ4D pack with 1,024 dimensions, grouped9 unless marked FP16, CPU requested explicitly, R128, top ten and a −1 cosine floor. The embeddings are real. We assigned synthetic resource IDs starting at one, allowed odd IDs for the half filter and used a repeating cycle of 128 IDs for the sharing stress case. Every timed result matched the baseline in ID, order and score. [Worker measurements, including identity layouts](filtered.json)
+
+The [additional parity check](parity.py) used 64 disjoint queries (seed 4828), 8,800 documents truncated to 128 dimensions, tied vectors, a shared forbidden alias, zero and NaN queries, and cutoffs including a returned score. All 9,045 result lists across grouped9, packed10 and FP16 matched the parent with no forbidden IDs. This checks consistency with the previous search. It does not measure recall against exhaustive search.
+
+To reproduce the timing comparison, save the baseline with `git show c1d6b867:packages/fast-shared/src/fast_shared/refspec_bridge.py > parent_bridge.txt`. Include that file in the worker bundle and pass it to [filtered.py](filtered.py) on a worker with the 100K Cohere fixture. Run parity.py with the same argument and source paths. Both scripts check the source hash before loading it.
+
+## Unfiltered search throughput
 
 These medians cover 128 MS MARCO Cohere queries, from embeddings to ranked IDs. They exclude embedding generation and queue delay. Both methods used the same mapped 1,024-dimensional PQ4D pack with grouped9 refinement, sequential IDs, R128 and a minimum cosine of −1.0. The public methods returned identical IDs in order and identical scores. They recovered 1,279 of 1,280 exhaustive top-ten neighbors at 20K and 1,277 at 100K.
 
@@ -21,7 +44,7 @@ These medians cover 128 MS MARCO Cohere queries, from embeddings to ranked IDs. 
 
 Each gain is the median of paired ratios. The two time columns show separate medians. The resident trials used eight pairs in alternating ABBA and BAAB order. The stress trial used 43 inputs with repeats, invalid rows and a partial group. The reopen trial included opening, authenticating and closing the pack once per 128 queries over four pairs with a warm file cache. All runs used four threads and headroom. The first Linux job recorded 0.75 MiB of host swap growth. The table uses the repeat with no net growth. [Worker results and raw timings](result.json)
 
-These paired runs measured the unfiltered batch implementation before the RefSpec compatibility update. The follow-up added optional filters and per-call rerank depth. Filtered searches reuse the eligibility map across the batch and score one query at a time to preserve cutoff behavior.
+These paired runs measured the unfiltered batch implementation before the RefSpec compatibility update. The follow-up added optional filters and per-call rerank depth. That version reused the eligibility map across the batch and scored filtered queries one at a time.
 
 A [repeat after the compatibility update](compatibility.json) at `efffd96c` confirmed identical rankings and scores. At 100K, median paired throughput gains were 2.16× on M5 CPU, 2.61× on M4 Pro CPU, 3.95× on M5 Metal.
 
@@ -37,7 +60,17 @@ FiQA evaluates relevance judged by people. For each model, we selected the highe
 | EmbeddingGemma 2 | 52 | 0.3362 | 0.3362 | 0.75 | 0.3176 |
 | FastPplx | 52 | 0.5519 | 0.4110 | 0.25 | 0.5519 |
 
-Keep 0.55 for compatibility. The selected threshold hurt EmbeddingGemma 2 on unseen questions. FastPplx lost 11 of 56 queries to empty results at 0.55. For nearest-neighbor recall use −1.0. A service that needs to withhold weak matches should evaluate false positives on unanswerable questions as well. [FiQA measurements and label hashes](cutoff.json)
+### Choosing an opt-in floor
+
+For FastPplx searches that prioritize surfacing a relevant passage, pass `min_cosine=0.25` to `search_rids` or `search_rids_batch`. Keep the 0.55 default when returning weak matches is costly. At 0.45 the results fall between those two choices. We chose this intermediate setting by taking the highest floor that preserved at least 95% of the best development nDCG@10. The rule was exploratory and the 95% goal did not quite hold on the test questions.
+
+| FastPplx floor | Test nDCG@10 | Questions with a judged hit | Empty lists | Nonempty after withholding known answers |
+|---|---:|---:|---:|---:|
+| 0.55 (default) | 0.4110 | 31/52 | 11/56 | 29/52 |
+| 0.45 | 0.5222 | 39/52 | 6/56 | 44/52 |
+| 0.25 | 0.5519 | 42/52 | 0/56 | 52/52 |
+
+For the last column we excluded all known relevant passages for each question before candidate selection. Unjudged passages may also answer the question, so this is a measure of willingness to return a result, not a false-positive rate. At 0.25 the search returned all 560 slots, the same as no floor. The lower threshold gave no gain over 0.55 for BGE-small or EmbeddingGemma 2. Both Macs produced identical metrics using four CPU threads and headroom. [FiQA measurements and label hashes](cutoff.json)
 
 ## Reproduction
 

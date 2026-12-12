@@ -1127,6 +1127,8 @@ class CompactRetrievalSemanticIndex:
             slots = np.isin(self._rids, ids)
         # One indexed vector may serve several resources. Filter again when
         # expanding hits so a permitted alias never admits its siblings.
+        if slots.size == self.num_docs and np.all(np.diff(self._rid_offsets) == 1):
+            return np.flatnonzero(slots), None
         docs = np.searchsorted(self._rid_offsets[1:], np.flatnonzero(slots), side="right")
         return np.unique(docs), slots
 
@@ -1163,6 +1165,25 @@ class CompactRetrievalSemanticIndex:
                     if len(out) >= top_k:
                         return out
         return out
+
+    def _first_page_size(self, top_k: int, available: int, depth: int, filtered: bool) -> int:
+        """Use more of an already ranked shortlist before rescanning for distinct IDs."""
+        k = min(available, int(top_k) + self._empty_doc_count)
+        cidx = self._compressed_index
+        if not k or self._identity_rids or cidx is None or cidx.is_multi_vector:
+            return k
+        # Packed refinement sorts the whole candidate set. Native unfiltered
+        # CPU FP16 also breaks ties by doc ID. Preserve the old page boundaries
+        # on other paths (e.g. filtered FP16 can partition ties at k).
+        if cidx.packed_refinement is None and (
+            filtered or self._use_metal is not False or cidx.rerank_fp16 is None
+        ):
+            return k
+        # Keep the doubling sequence, including the first depth beyond R.
+        # Bound extra result materialization even for exhaustive refinement.
+        while 2 * k <= min(depth, available, 128):
+            k *= 2
+        return k
 
     def _needs_more_docs(
         self, hits: list[tuple[int, float]], top_k: int, ids: np.ndarray,
@@ -1228,10 +1249,10 @@ class CompactRetrievalSemanticIndex:
             return []
 
         available = self.num_docs if docs is None else len(docs)
-        k = min(available, int(top_k) + self._empty_doc_count)
+        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
+        k = self._first_page_size(top_k, available, depth, docs is not None)
         if not k:
             return []
-        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
         if cidx is None and rerank_top_r is None:
             depth = max(depth, max(1, int(nprobe)) * 16, k * 4)
         while True:
@@ -1265,8 +1286,9 @@ class CompactRetrievalSemanticIndex:
     ) -> list[list[tuple[int, float]]]:
         """Search an existing group of queries and return one hit list per input row.
 
-        Keep this handle open across calls. Unfiltered dense PQ4D searches
-        with refinement run in groups of up to 16. Other requests use the
+        Keep this handle open across calls. Refined dense PQ4D searches can
+        share a scan across up to 16 queries, including CPU filters on the
+        native scan and exact packed refinement paths. Other requests use the
         single-query path with one shared resource filter. A zero or
         nonfinite query yields an empty list in its original position.
         """
@@ -1279,26 +1301,33 @@ class CompactRetrievalSemanticIndex:
         dims = (cidx.dim,) if cidx is not None else (self._index.dim, self._index.raw_dim)
         if queries.ndim != 2 or queries.shape[1] not in dims:
             raise ValueError(f"query_vectors must be 2D with width in {dims}, got shape {queries.shape}")
-        # Filtered and unrefined scores can round differently in a batch at the cutoff.
+        docs, slots = self._resource_filter(allowed_rids)
+        available = self.num_docs if docs is None else len(docs)
+        if top_k <= 0 or not available:
+            return [[] for _ in queries]
+        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
+        # Sparse NumPy screening and direct FP16 matrix products can round
+        # differently in a batch. Never change membership at the cutoff.
         if (
             len(queries) <= 1
-            or allowed_rids is not None
             or cidx is None
             or cidx.is_multi_vector
             or cidx.codec != "pq4d_c16"
             or (cidx.rerank_fp16 is None and cidx.packed_refinement is None)
+            or (docs is not None and not (
+                self._use_metal is False and (
+                    (available > 4096 and available * 4 > cidx.num_docs)
+                    or (cidx.packed_refinement is not None and available <= max(top_k, depth))
+                )
+            ))
         ):
-            docs, slots = self._resource_filter(allowed_rids)
             return [
                 self._search_rids_one(q, top_k, min_cosine, nprobe, rerank_top_r, docs, slots)
                 for q in queries
             ]
 
         results: list[list[tuple[int, float]]] = [[] for _ in queries]
-        if top_k <= 0 or cidx.num_docs == 0:
-            return results
-        initial_k = min(cidx.num_docs, int(top_k) + self._empty_doc_count)
-        depth = self._rerank_top_r if rerank_top_r is None else int(rerank_top_r)
+        initial_k = self._first_page_size(top_k, available, depth, docs is not None)
         for start in range(0, len(queries), 16):
             block = queries[start : start + 16]
             # Match the scalar norm test even at the near-zero cutoff.
@@ -1307,19 +1336,19 @@ class CompactRetrievalSemanticIndex:
             while pending:
                 ids, scores = cidx.search_dense(
                     block if len(pending) == len(block) else block[pending],
-                    k=k, rerank_top_r=max(depth, k), use_metal=self._use_metal,
+                    k=k, rerank_top_r=max(depth, k), use_metal=self._use_metal, allow_ids=docs,
                 )
                 retry = []
                 for row, doc_ids, doc_scores in zip(pending, ids, scores, strict=True):
                     hits = self._expand_doc_hits_to_rids(
-                        doc_ids, doc_scores, top_k=top_k, min_score=min_cosine
+                        doc_ids, doc_scores, top_k=top_k, min_score=min_cosine, allowed_slots=slots
                     )
-                    if self._needs_more_docs(hits, top_k, doc_ids, doc_scores, k, cidx.num_docs, min_cosine):
+                    if self._needs_more_docs(hits, top_k, doc_ids, doc_scores, k, available, min_cosine):
                         retry.append(row)
                     else:
                         results[start + row] = hits
                 pending = retry
-                k = min(cidx.num_docs, 2 * k)
+                k = min(available, 2 * k)
         return results
 
     def search_maxsim_rids(

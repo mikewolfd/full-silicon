@@ -180,3 +180,73 @@ def test_distinct_resources_survive_aliases_gaps_and_filters(tmp_path, mode, mul
             assert [rid for rid, _ in index.search_maxsim_rids(q, top_k=4)] == [17, 18, 777, 19]
             filtered = index.search_maxsim_rids(q, top_k=4, allow_ids=[0, 1, 2, 3, 4, 5, 7])
             assert [rid for rid, _ in filtered] == [17, 19]
+
+
+@pytest.mark.parametrize("precision", ["grouped9", "packed10", "fp16"])
+def test_filtered_cpu_batch_stays_on_the_scalar_ranking(tmp_path, monkeypatch, precision):
+    docs = np.random.default_rng(491).standard_normal((8448, 128), dtype=np.float32)
+    ids = [[i + 1] for i in range(len(docs))]
+    # A permitted and a forbidden alias share the best vector. A missing
+    # mapping balances the extra slot, so counting slots alone is unsafe.
+    ids[0] = [2, 1]
+    ids[1] = []
+    path = tmp_path / "mask.vpack"
+    pin = write_vpack(
+        path, docs, ids, mode="pq4d_c16", rerank_precision=precision, pq_iters=2, use_metal=False,
+    )
+    q = docs[:20].copy()
+    q[1] = 0
+    q[5] = np.nan
+    q[-1] = q[0]
+    with CompactRetrievalSemanticIndex.from_vpack(
+        path, trusted_sidecar_digest=pin, use_metal=False, rerank_top_r=64,
+    ) as index:
+        calls = []
+        original = index.compressed_index.search_dense
+
+        def record(block, **kwargs):
+            calls.append(1 if block.ndim == 1 else len(block))
+            return original(block, **kwargs)
+
+        monkeypatch.setattr(index.compressed_index, "search_dense", record)
+        for count in (4224, 128, 32):
+            mask = bytes([0, 1]) * count
+            opts = dict(allowed_rids=mask, top_k=10, min_cosine=-1)
+            expected = [index.search_rids(v, **opts) for v in q]
+            assert expected[0][0][0] == 1
+            assert all(mask[rid] for row in expected for rid, _ in row)
+            calls.clear()
+            assert index.search_rids_batch(q, **opts) == expected
+            shared = count == 4224 or (count == 32 and precision != "fp16")
+            assert calls == ([14, 4] if shared else [1] * 18)
+            opts["min_cosine"] = expected[0][-1][1]
+            assert index.search_rids_batch(q, **opts) == [index.search_rids(v, **opts) for v in q]
+
+
+def test_duplicate_pages_reuse_refined_candidates_without_changing_depth(tmp_path, monkeypatch):
+    docs = np.eye(128, dtype=np.float32)
+    path = tmp_path / "duplicates.vpack"
+    pin = write_vpack(
+        path, docs, [[i // 8] for i in range(128)], mode="pq4d_c16",
+        rerank_precision="grouped9", use_metal=False, pq_iters=2,
+    )
+    q = np.arange(128, 0, -1, dtype=np.float32)
+    with CompactRetrievalSemanticIndex.from_vpack(
+        path, trusted_sidecar_digest=pin, rerank_top_r=128, use_metal=False,
+    ) as index:
+        calls = []
+        original = index.compressed_index.search_dense
+
+        def record(block, **kwargs):
+            calls.append(kwargs["rerank_top_r"])
+            return original(block, **kwargs)
+
+        monkeypatch.setattr(index.compressed_index, "search_dense", record)
+        result = index.search_rids_batch([q, q], top_k=10, min_cosine=-1)
+        assert calls == [128]
+        assert [rid for rid, _ in result[0]] == list(range(10))
+        assert result[0] == result[1] == index.search_rids(q, top_k=10, min_cosine=-1)
+        assert calls == [128, 128]
+        calls.clear()
+        index.search_rids(q, top_k=10, min_cosine=-1, rerank_top_r=32)
+        assert calls[:2] == [32, 40]

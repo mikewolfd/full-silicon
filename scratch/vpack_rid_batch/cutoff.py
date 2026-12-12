@@ -46,20 +46,48 @@ def evaluate(path, spec):
             )[:, :10]
             raw = handle.search_rids_batch(q, top_k=10, min_cosine=-1)
             assert raw == [handle.search_rids(v, top_k=10, min_cosine=-1) for v in q]
+            # Withhold every known relevant document before candidate
+            # selection. Unjudged documents can still be relevant.
+            withheld = []
+            for query, relevant in zip(q, labels, strict=True):
+                if relevant:
+                    mask = np.ones(len(docs), dtype=np.uint8)
+                    mask[list(map(int, relevant))] = 0
+                    row = handle.search_rids(
+                        query, top_k=10, min_cosine=-1, allowed_rids=mask.tobytes()
+                    )
+                    assert all(mask[i] for i, _ in row)
+                    withheld.append(row)
             results = {}
             for threshold in thresholds:
                 ids = [[i for i, s in row if s >= threshold] for row in raw]
+                if split == "test":
+                    actual = handle.search_rids_batch(q, top_k=10, min_cosine=threshold)
+                    assert actual == [
+                        [hit for hit in row if hit[1] >= threshold] for row in raw
+                    ]
                 results[threshold] = dict(
                     metrics(ids, truth, labels),
                     empty=sum(not row for row in ids),
                     returned=sum(map(len, ids)),
+                    answered=sum(
+                        bool(set(row).intersection(map(int, relevant)))
+                        for row, relevant in zip(ids, labels, strict=True)
+                    ),
+                    withheld_queries=len(withheld),
+                    withheld_nonempty=sum(
+                        any(s >= threshold for _, s in row) for row in withheld
+                    ),
                 )
             return results
 
         dev = score("dev", [-1.0] + [i / 20 for i in range(21)])
         chosen = max(dev, key=lambda t: (dev[t]["ndcg_at_10"], t))
-        test = score("test", sorted({-1.0, 0.55, chosen}))
-    return dict(dev=dev, selected=chosen, test=test)
+        # Compare a more selective policy with an explicit quality budget.
+        target = 0.95 * dev[chosen]["ndcg_at_10"]
+        selective = max(t for t, row in dev.items() if row["ndcg_at_10"] >= target)
+        test = score("test", sorted({-1.0, 0.25, 0.55, chosen, selective}))
+    return dict(dev=dev, selected=chosen, selective=selective, test=test)
 
 
 def main():
@@ -72,7 +100,7 @@ def main():
         for model in MODELS:
             row = evaluate(Path(temp) / (model + ".vpack"), mapping["models"][model])
             out["models"][model] = row
-            print(model, row["selected"], row["test"], flush=True)
+            print(model, row["selected"], flush=True)
     Path("result.json").write_text(json.dumps(out, indent=2))
 
 
