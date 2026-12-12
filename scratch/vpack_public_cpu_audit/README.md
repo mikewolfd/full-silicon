@@ -18,3 +18,5 @@ At batch 1,000 on the 100K-passage corpus, the public CPU search recovered 9,951
 On M4 Pro, the same 100K-passage comparison produced 9,938 queries/s for vpack and 9,315 for FAISS at 99.51% recall. Vpack won all five paired rounds on each Mac. The median within-round M4 Pro ratio was 1.067×. [Per-round results](../../docs/benchmarks/vpack_public_cpu_headroom.json)
 
 On M5, writing the 100K × 1,024 index with inline FP16 refinement took a median 130.1 ms, down from 170.3 ms. Temporary allocations during the write fell from 221.3 MiB to 2.4 MiB. Inline packed10 writes fell from 181.5 to 146.2 ms and from 148.2 to 2.4 MiB. The probes compared the entire output file by SHA-256 and reopened it. Timing and allocation tracing ran in separate passes. [V3 writer receipts](../../docs/benchmarks/vpack_writer_memory_headroom.json)
+
+On M4 Pro the inline FP16 write fell from 135.5 to 111.2 ms, and inline packed10 fell from 169.0 to 145.2 ms. Temporary allocations fell to 2.4 MiB for both formats on both Macs. [Writer results](../../docs/benchmarks/vpack_writer_memory_headroom.json)
