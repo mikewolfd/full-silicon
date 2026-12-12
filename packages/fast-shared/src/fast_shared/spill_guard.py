@@ -3676,14 +3676,15 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
         "cand_ids": "const device int*",
     }
     for dim in range(128, 2049, 128):
-        ctx.capture_one(
-            f"vpack_q_fwht_rotate_d{dim}",
-            vp,
-            lambda dim=dim: vp._build_q_center_fwht_pack_kernel(dim, rotate_only=True),
-            hot_path="vpack dense query rotation",
-            t_metal="float",
-            buf_overrides=vp_ov,
-        )
+        for output in ("rotate", "signs"):
+            ctx.capture_one(
+                f"vpack_q_fwht_{output}_d{dim}",
+                vp,
+                lambda dim=dim, output=output: vp._build_q_center_fwht_pack_kernel(dim, output=output),
+                hot_path="vpack query preparation",
+                t_metal="float",
+                buf_overrides={**vp_ov, "q_bits": "device uint*"},
+            )
     ctx.capture_one(
         "vpack_q_fwht_pack_d512",
         vp,

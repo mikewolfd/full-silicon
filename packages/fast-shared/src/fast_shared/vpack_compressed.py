@@ -1020,8 +1020,8 @@ def score_dc_maxsim_exact_cpu(
     return out[0] if was_single else out
 
 
-@lru_cache(maxsize=32)
-def _build_q_center_fwht_pack_kernel(dim: int, *, rotate_only: bool = False) -> Any:
+@lru_cache(maxsize=48)
+def _build_q_center_fwht_pack_kernel(dim: int, *, output: Literal["full", "rotate", "signs"] = "full") -> Any:
     mx = _resolve_use_metal(True)
     assert mx is not None
     validate_v3_dim(dim)
@@ -1032,7 +1032,7 @@ def _build_q_center_fwht_pack_kernel(dim: int, *, rotate_only: bool = False) -> 
     n_words = dim // 32
     inv_sqrt128 = 1.0 / math.sqrt(128.0)
 
-    norm_store = "" if rotate_only else "q_norm[q_idx] = metal::sqrt(tot_sq);"
+    norm_store = "" if output == "rotate" else "q_norm[q_idx] = metal::sqrt(tot_sq);"
     src = f"""
     constexpr uint D = {dim}u;
     constexpr uint B = {n_blk}u;
@@ -1080,7 +1080,17 @@ def _build_q_center_fwht_pack_kernel(dim: int, *, rotate_only: bool = False) -> 
     }}
 
     """
-    if rotate_only:
+    if output != "full":
+        if output == "rotate":
+            store = "q_c_rot[q_base + base + 32u * j] = v[j] * INV_SQRT128;"
+            names = ["q_c_rot", "q_const"]
+        else:
+            # The sign test uses the unscaled result, just as the full pack does.
+            store = """
+                uint word = simd_or(v[j] >= 0.0f ? (1u << lane) : 0u);
+                if (lane == 0u) q_bits[(size_t)q_idx * N_WORDS + 4u * block + j] = word;
+            """
+            names = ["q_bits", "q_norm", "q_const"]
         # One SIMD group owns a block. Its 32 lanes hold four coordinates each.
         src += """
         for (uint block = sg; block < B; block += 8u) {
@@ -1094,15 +1104,16 @@ def _build_q_center_fwht_pack_kernel(dim: int, *, rotate_only: bool = False) -> 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint block = sg; block < B; block += 8u) {
             uint base = 128u * block + lane;
-            float4 v = vpack_h128(tmp, base, lane) * INV_SQRT128;
-            for (uint j = 0; j < 4u; ++j)
-                q_c_rot[q_base + base + 32u * j] = v[j];
+            float4 v = vpack_h128(tmp, base, lane);
+            for (uint j = 0; j < 4u; ++j) {
+        """ + store + """
+            }
         }
         """
         return mx.fast.metal_kernel(
-            name=f"vpack_v3_q_fwht_rotate_d{dim}",
+            name=f"vpack_v3_q_fwht_{output}_d{dim}",
             input_names=["Q", "mu", "r1", "r2"],
-            output_names=["q_c_rot", "q_const"],
+            output_names=names,
             header=_METAL_COMMON_HEADER + """
             inline float4 vpack_h128(threadgroup const float* data, uint base, uint lane) {
                 float4 v(data[base], data[base + 32], data[base + 64], data[base + 96]);
@@ -1183,7 +1194,7 @@ def _build_q_center_fwht_pack_kernel(dim: int, *, rotate_only: bool = False) -> 
 
 
 def _q_center_fwht_rotate_metal(q: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any, Any]:
-    """Rotate normalized dense queries and compute their scoring constants."""
+    """Rotate normalized query vectors and compute their scoring constants."""
     mx = _resolve_use_metal(True)
     assert mx is not None
     q = q[None, :] if q.ndim == 1 else q
@@ -1192,7 +1203,7 @@ def _q_center_fwht_rotate_metal(q: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any,
     if not n:
         return mx.zeros((0, dim), mx.float32), mx.zeros((0,), mx.float32)  # guard: allow-fp32
     # Dense scorers consume FP32 rotations and constants from the original packed kernel.
-    rot, const = _build_q_center_fwht_pack_kernel(dim, rotate_only=True)(  # guard: allow-fp32
+    rot, const = _build_q_center_fwht_pack_kernel(dim, output="rotate")(  # guard: allow-fp32
         inputs=[q.astype(mx.float32), mu, r1, r2],  # guard: allow-fp32
         output_shapes=[(n, dim), (n,)],
         output_dtypes=[mx.float32, mx.float32],  # guard: allow-fp32
@@ -1200,6 +1211,21 @@ def _q_center_fwht_rotate_metal(q: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any,
         threadgroup=(256, 1, 1),
     )
     return rot, const
+
+
+def _q_center_fwht_signs_metal(q: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any, Any, Any]:
+    """Return only the packed signs, norms and constants consumed by the one-bit scorer."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n, dim = q.shape
+    bits, norms, const = _build_q_center_fwht_pack_kernel(dim, output="signs")(  # guard: allow-fp32
+        inputs=[q.astype(mx.float32), mu, r1, r2],  # guard: allow-fp32
+        output_shapes=[(n, dim // 32), (n,), (n,)],
+        output_dtypes=[mx.uint32, mx.float32, mx.float32],  # guard: allow-fp32
+        grid=(256, n, 1),
+        threadgroup=(256, 1, 1),
+    )
+    return bits, norms, const
 
 
 def q_center_fwht_pack_metal(q_f32: Any, mu_f32: Any, r1_f32: Any, r2_f32: Any) -> tuple[Any, Any, Any, Any]:
@@ -2988,7 +3014,7 @@ class CompressedVPackIndex:
     def _score_dense_stage1_metal(self, mx: Any, bufs: dict[str, Any], q_mx: Any, *, query_bits: int) -> Any:
         """Single-graph Metal Stage-1 Dense scorer `[Q, N]` across all `.vpack v3` codecs (`fs-bxwc`, `fs-7v2y`)."""
         if self.codec == "gw1b_fwht" and query_bits == 1:
-            _, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
+            q_bits, q_norm, q_const = _q_center_fwht_signs_metal(
                 q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
             )
             return gw1b_dense_batch_score_metal(
@@ -3110,6 +3136,24 @@ class CompressedVPackIndex:
             )
         return out[0] if was_1d else out
 
+    def _score_maxsim_stage1_metal(
+        self, bufs: dict[str, Any], q: Any, offsets: Any, *, agg: DCNegAgg = "sum"
+    ) -> Any:
+        """Score normalized tokens. Preserve the leading batch axis if supplied."""
+        token_shape = q.shape[:-1]
+        flat = q.reshape(-1, self.dim)
+        if self.codec == "gw1b_fwht":
+            bits, norms, const = _q_center_fwht_signs_metal(flat, bufs["mu"], bufs["r1"], bufs["r2"])
+            return gw1b_maxsim_score_metal(
+                bits.reshape(*token_shape, self.dim // 32), norms.reshape(*token_shape),
+                const.reshape(*token_shape), bufs["codes"], bufs["norms"], offsets, self.dim, agg=agg,
+            )
+        rotated, const = _q_center_fwht_rotate_metal(flat, bufs["mu"], bufs["r1"], bufs["r2"])
+        return pq4d_c16_maxsim_score_metal(
+            rotated.reshape(*q.shape), const.reshape(*token_shape), bufs["codebook"],
+            bufs["cb_half_n2"], bufs["codes"], offsets, bufs.get("scale_bias"), agg=agg,
+        )
+
     def _score_maxsim_agg_raw(
         self,
         q_normed: np.ndarray,
@@ -3169,53 +3213,9 @@ class CompressedVPackIndex:
                 if (offs is self.doc_offsets_i32 and "doc_offsets" in bufs)
                 else mx.array(offs, dtype=mx.int32)
             )
-            q_flat_mx = mx.array(
-                np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32),
-                dtype=mx.float32,
-            )  # guard: allow-fp32
-            q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
-                q_flat_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-            )
-            if self.codec == "gw1b_fwht":
-                n_words = self.dim // 32
-                if n_q == 1:
-                    sc_mx = gw1b_maxsim_score_metal(
-                        q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], offs_mx, self.dim, agg=agg
-                    )
-                else:
-                    sc_mx = gw1b_maxsim_score_metal(
-                        q_bits.reshape(n_q, q_toks, n_words),
-                        q_norm.reshape(n_q, q_toks),
-                        q_const.reshape(n_q, q_toks),
-                        bufs["codes"],
-                        bufs["norms"],
-                        offs_mx,
-                        self.dim,
-                        agg=agg,
-                    )
-            else:
-                if n_q == 1:
-                    sc_mx = pq4d_c16_maxsim_score_metal(
-                        q_rot,
-                        q_const,
-                        bufs["codebook"],
-                        bufs["cb_half_n2"],
-                        bufs["codes"],
-                        offs_mx,
-                        bufs.get("scale_bias"),
-                        agg=agg,
-                    )
-                else:
-                    sc_mx = pq4d_c16_maxsim_score_metal(
-                        q_rot.reshape(n_q, q_toks, self.dim),
-                        q_const.reshape(n_q, q_toks),
-                        bufs["codebook"],
-                        bufs["cb_half_n2"],
-                        bufs["codes"],
-                        offs_mx,
-                        bufs.get("scale_bias"),
-                        agg=agg,
-                    )
+            tokens = q_normed[0] if n_q == 1 else q_normed
+            q_mx = mx.array(np.ascontiguousarray(tokens), dtype=mx.float32)  # guard: allow-fp32
+            sc_mx = self._score_maxsim_stage1_metal(bufs, q_mx, offs_mx, agg=agg)
             mx.eval(sc_mx)  # guard: allow-eval
             out = np.array(sc_mx, dtype=np.float32).reshape(n_q, n_docs)
         elif fastscan and self.codec == "pq4d_c16":
@@ -3776,49 +3776,9 @@ class CompressedVPackIndex:
                 if (doc_offsets is None and "doc_offsets" in bufs)
                 else mx.array(offs, dtype=mx.int32)
             )
-            q_flat_mx = mx.array(
-                np.ascontiguousarray(q_normed.reshape(n_q * q_toks, self.dim), dtype=np.float32),
-                dtype=mx.float32,
-            )  # guard: allow-fp32
-            q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
-                q_flat_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-            )
-            if self.codec == "gw1b_fwht":
-                if n_q == 1:
-                    sc_mx = gw1b_maxsim_score_metal(
-                        q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], offs_mx, self.dim
-                    )
-                else:
-                    sc_mx = gw1b_maxsim_score_metal(
-                        q_bits.reshape(n_q, q_toks, self.dim // 32),
-                        q_norm.reshape(n_q, q_toks),
-                        q_const.reshape(n_q, q_toks),
-                        bufs["codes"],
-                        bufs["norms"],
-                        offs_mx,
-                        self.dim,
-                    )
-            else:
-                if n_q == 1:
-                    sc_mx = pq4d_c16_maxsim_score_metal(
-                        q_rot,
-                        q_const,
-                        bufs["codebook"],
-                        bufs["cb_half_n2"],
-                        bufs["codes"],
-                        offs_mx,
-                        bufs.get("scale_bias"),
-                    )
-                else:
-                    sc_mx = pq4d_c16_maxsim_score_metal(
-                        q_rot.reshape(n_q, q_toks, self.dim),
-                        q_const.reshape(n_q, q_toks),
-                        bufs["codebook"],
-                        bufs["cb_half_n2"],
-                        bufs["codes"],
-                        offs_mx,
-                        bufs.get("scale_bias"),
-                    )
+            tokens = q_normed[0] if n_q == 1 else q_normed
+            q_mx = mx.array(np.ascontiguousarray(tokens), dtype=mx.float32)  # guard: allow-fp32
+            sc_mx = self._score_maxsim_stage1_metal(bufs, q_mx, offs_mx)
             mx.eval(sc_mx)  # guard: allow-eval
             out = np.array(sc_mx, dtype=np.float32).reshape(n_q, n_docs)
             return out[0] if was_2d else out
@@ -5275,23 +5235,7 @@ class CompressedVPackIndex:
                     else:
                         q_mx = mx.array(q_normed[0], dtype=mx.float32)  # guard: allow-fp32
                         if can_metal_ms:
-                            q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
-                                q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-                            )
-                            if self.codec == "gw1b_fwht":
-                                s1_mx = gw1b_maxsim_score_metal(
-                                    q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], offs_mx, self.dim
-                                )
-                            else:
-                                s1_mx = pq4d_c16_maxsim_score_metal(
-                                    q_rot,
-                                    q_const,
-                                    bufs["codebook"],
-                                    bufs["cb_half_n2"],
-                                    bufs["codes"],
-                                    offs_mx,
-                                    bufs.get("scale_bias"),
-                                )
+                            s1_mx = self._score_maxsim_stage1_metal(bufs, q_mx, offs_mx)
                         else:
                             stage1_np = self.score_maxsim(
                                 q_normed,
@@ -5348,30 +5292,7 @@ class CompressedVPackIndex:
                         s1_mx = _dummy_s1((cb, n_docs))
                     elif can_metal_ms:
                         q_chunk_mx = mx.array(q_chunk_np, dtype=mx.float32)  # guard: allow-fp32
-                        q_flat_mx = q_chunk_mx.reshape(cb * q_toks, self.dim)
-                        q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
-                            q_flat_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-                        )
-                        if self.codec == "gw1b_fwht":
-                            s1_mx = gw1b_maxsim_score_metal(
-                                q_bits.reshape(cb, q_toks, self.dim // 32),
-                                q_norm.reshape(cb, q_toks),
-                                q_const.reshape(cb, q_toks),
-                                bufs["codes"],
-                                bufs["norms"],
-                                offs_mx,
-                                self.dim,
-                            )
-                        else:
-                            s1_mx = pq4d_c16_maxsim_score_metal(
-                                q_rot.reshape(cb, q_toks, self.dim),
-                                q_const.reshape(cb, q_toks),
-                                bufs["codebook"],
-                                bufs["cb_half_n2"],
-                                bufs["codes"],
-                                offs_mx,
-                                bufs.get("scale_bias"),
-                            )
+                        s1_mx = self._score_maxsim_stage1_metal(bufs, q_chunk_mx, offs_mx)
                         q_f16_mx = q_chunk_mx.astype(mx.float16)
                     else:
                         stage1_chunk_np = self.score_maxsim(

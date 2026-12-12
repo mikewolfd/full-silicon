@@ -362,17 +362,17 @@ def test_search_maxsim_batched_metal_single_dispatch_and_chunking_pure_cpu_mock(
         eval=_fake_eval,
     )
 
-    def _fake_fwht(q_mx: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any, Any, Any, Any]:
+    def _fake_fwht(q_mx: Any, mu: Any, r1: Any, r2: Any) -> tuple[Any, Any, Any]:
         stats["fwht"] += 1
-        qr, qb, qn, qc = vc.prepare_queries_cpu(np.asarray(q_mx), mu, r1, r2)
+        _, qb, qn, qc = vc.prepare_queries_cpu(np.asarray(q_mx), mu, r1, r2)
         return (
-            fake_mx.array(qr, dtype=np.float32),
             fake_mx.array(qb, dtype=np.uint32),
             fake_mx.array(qn, dtype=np.float32),
             fake_mx.array(qc, dtype=np.float32),
         )
 
-    def _fake_gw1b_s1(qb: Any, qn: Any, qc: Any, codes: Any, norms: Any, doffs: Any, d: int) -> Any:
+    def _fake_gw1b_s1(qb: Any, qn: Any, qc: Any, codes: Any, norms: Any, doffs: Any, d: int, *, agg: str) -> Any:
+        assert agg == "sum"
         stats["stage1"] += 1
         qb_np = np.asarray(qb)
         qn_np = np.asarray(qn)
@@ -430,7 +430,7 @@ def test_search_maxsim_batched_metal_single_dispatch_and_chunking_pure_cpu_mock(
             "rerank_fp16": fake_mx.array(idx.rerank_fp16, dtype=np.float16),
         },
     )
-    monkeypatch.setattr(vc, "q_center_fwht_pack_metal", _fake_fwht)
+    monkeypatch.setattr(vc, "_q_center_fwht_signs_metal", _fake_fwht)
     monkeypatch.setattr(vc, "gw1b_maxsim_score_metal", _fake_gw1b_s1)
     monkeypatch.setattr(vc, "rerank_maxsim_fp16_metal", _fake_rerank_metal)
 

@@ -101,3 +101,20 @@ Vpack retains the existing scan default. At batch 512 the initial six-round impr
 The dense scorers that consume rotated coordinates now skip sign packing and the square root used by one-bit GW1B. Each 32-lane SIMD group keeps four coordinates per lane during each 128-point transform. The two transforms share their intermediate permutation through threadgroup memory. The spill guard compiled every supported dimension from 128 through 2,048 in increments of 128. It reported zero stack spill bytes per thread for all 16 variants on M4 Pro and M5.
 
 On the CPU-built 100K Cohere PQ4D index, both Metal paths returned identical ranked IDs and score bits at R64 and 99.51% recall. In eight paired four-thread headroom rounds, the median old/new latency ratios for preparing 128 queries were 1.121× on M4 Pro and 1.083× on M5. Complete single-query search reached 1.015× and 1.010× respectively. At batch 16, complete search reached 0.999× and 1.007×. [Measurements and spill counts](../../docs/benchmarks/vpack_metal_dense_query_rotation.json)
+
+## Metal MaxSim query preparation and rerank depth
+
+The one-bit GW1B scorer consumes packed signs, a norm and a scoring constant. At 1,024 dimensions those outputs occupy 136 bytes per query token. The original kernel also emitted 4,096 bytes of rotated coordinates. PQ4D MaxSim now requests only its coordinates and scoring constant. Both preparation kernels reported zero spill bytes at every supported dimension on M4 Pro and M5. Scores and ranked IDs matched the prior implementation bit for bit on each Mac. This includes the sum, mean and max negative-token aggregations.
+
+The fixture groups 12,288 real MS MARCO Cohere passage embeddings into 1,920 ragged documents, with 384 empty documents. Each query groups eight real query embeddings. The recall figures describe retrieval on these synthetic groups. Evaluation of a trained token-level retriever requires its own token embeddings and relevance judgments. The FP32 reference ranks all documents by exact MaxSim. On the first 64 queries, GW1B at R123 and PQ4D at R64 both recovered 637 of 640 neighbors (99.53%). Across eight paired four-thread headroom rounds over those 64 queries, median latency per call was:
+
+| Mac | Queries per call | GW1B R123 | PQ4D R64 | Median paired speedup |
+| --- | ---: | ---: | ---: | ---: |
+| M4 Pro | 1 | 0.287 ms | 0.340 ms | 1.18× |
+| M4 Pro | 16 | 1.104 ms | 2.519 ms | 2.28× |
+| M5 | 1 | 0.281 ms | 0.354 ms | 1.26× |
+| M5 | 16 | 1.447 ms | 9.354 ms | 6.46× |
+
+With both depths fixed, the next 61 queries recovered 607 of 610 neighbors with GW1B (99.51%) and 608 with PQ4D (99.67%) on each Mac. The GW1B primary file occupied 1,633,472 bytes and PQ4D occupied 1,658,304 bytes. Each used a 25,165,824-byte FP16 rerank sidecar. [Measurements, sizes, per-depth recall and spill counts](../../docs/benchmarks/vpack_metal_maxsim_queries.json)
+
+Run the preparation probe with the prior module as its only argument. Extract it using `git show ac020bfe:packages/fast-shared/src/fast_shared/vpack_compressed.py`. The depth probe uses the current implementation and computes its own FP32 reference.
