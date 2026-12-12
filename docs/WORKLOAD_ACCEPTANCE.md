@@ -1,0 +1,79 @@
+# Evidence for workload settings
+
+**Keep the current defaults.** Selecting a preset can change how a model produces an answer. It cannot establish that the answer is correct. On one synthetic invoice, Gemma returned a complete object matching the schema. Two of five fields matched the reference. The invoice ID, blank purchase order and calculated balance were wrong.
+
+This review covers the isolated implementation based on `eafd5646` with the existing inventory and local presets preserved in `2e756c83`. The [15 scenarios](WORKLOAD_SCENARIOS.md) and four bundled overrides are unchanged. No checkpoint, index, kernel or released configuration changed. No result here establishes a new speed or lossless drafting guarantee. Adoption remains a separate decision.
+
+## What the checks establish
+
+The [controls](../tests/fixtures/workloads/controls.json) contain 20 answer pairs across 15 scenarios. The CPU tests check that all 20 expected answers pass and all 20 deliberately wrong answers fail. They also test the three direct baselines and an unavailable code runner. These are tests of the scoring logic. A model must still answer independent examples.
+
+**Verified** below applies to the stated example or software behavior. **Inherited** means the preset leaves the command’s normal policy in place. **Unsupported** means a request is refused or a required capability is absent. **Unverified** means required evidence is missing. **Unresolved** means the sample cannot support a decision. A refusal can pass a negative test and earns no task credit.
+
+### Requests for text or data
+
+All generated examples in this table used the local Gemma 4 E2B command-line model on an Apple M4 Pro with 48 GB of memory, GPU mode and zero temperature. The tests used separate processes without an explicit warmup. The checks with the synthetic invoice are visible examples, so they cannot qualify a default.
+
+| Scenario and subtask | Settings and evidence | Decision |
+| --- | --- | --- |
+| `question-answering`, literal span and missing answer | Inherited. Session suffix lookup ran. The 107-token source and three 2,699-token contexts with the fact first, in the middle and last all returned `0007`. The 2,643-token context without it returned the requested missing-answer marker. | Verified 5 of 5. Retrieval versus full context, paraphrases and multi-source synthesis with citations remain unverified. |
+| `original-writing`, title and longer instructions | The preset disabled drafting. Native and preset text hashes matched on four IFEval prompts. Three passed their instruction checks with 105, 309 and 365 output tokens. Both arms hit the 512-token cap on the fourth. The title control rejects a truncated title. | Verified 3 of 4 on each arm. A blind comparison of long-form quality remains unverified. |
+| `structured-extraction`, copied, normalized, absent and computed fields | Inherited suffix lookup with a JSON schema. The invoice used 121 prompt and 55 output tokens. The ISO date and missing shipping address were correct. The ID, blank order field and balance failed. The expected balance is `2 × 250 + 350 − 100 = 750` cents. | Failed value check. Field conflicts, null, omission and blank are separate control outcomes. |
+| `template-completion`, fixed receipt | Inherited. The CPU reference renderer fills known slots and compares the fixed bytes, including repeated spaces and a blank field. | Verified control. Generation for unresolved slots is unverified. |
+| `editing-revision`, typo, redaction and patching | Preset selected suffix lookup. One 36-token prompt produced the same 12-token correction in both arms. The CPU redaction control protects a longer, similar identifier. | Verified example. Long edits, batched edits, revision-specific patches and general draft parity are unverified. |
+| `summarization-rewriting-translation` | Inherited. The CPU control checks an attributed quotation and retained facts. | Verified control only. Summary coverage, audience adaptation and independent language assessment need separate evidence. |
+
+### Documents and visual interpretation
+
+The hardware example uses `fast-ocr run` on the M4 Pro and a one-page PDF containing a title, three columns and three ledger entries. All five outputs retained their initial decode. The test checked the codes `0007`, `0012` and `0100` separately from row and column structure.
+
+| Scenario and subtask | Settings and evidence | Decision |
+| --- | --- | --- |
+| `verbatim-transcription`, native text, scan and ledger | Text output retains running lines. Auto selected Ovis x4v. Both auto and forced Ovis produced tab-separated rows matching the header and all nine data cells. Explicit Apple Vision preserved the three codes as lines. | Verified literal codes on all three routes. Vision alone supplied no grid. Unsupported table shapes preserve raw text and fail the plain rendering. |
+| `layout-conversion`, heading, reading order and table | Usual Markdown cleanup. Auto and Ovis reproduced all ledger rows. The three-page native test also checks retained titles independently of body text starting with `Orchard`. Removed running lines have a page association. | Verified the example and CPU header regression. Faithful conversion of arbitrary pages remains unverified. |
+| `visual-interpretation`, checkbox or diagram | Inherited. The CPU pair changes one marked box while keeping labels fixed. | Verified scorer. Visual inference by Gemma or Qwen4 and chart interpretation remain unverified. |
+
+A transcript with `complete=false` can contain readable text. Inspect `incomplete_reason`, `initial_raw_text`, `raw_text`, `attempts` and the selected output before using it. Diagnostic JSON is available on failure. A combined transcript requires every page to be complete. Directory output keeps complete documents and reports failed inputs. The blank-scan check is a heuristic. A non-text picture may be marked unreadable, and very faint marks can escape detection.
+
+### Decisions, calculations and sessions
+
+These controls ran on CPU with fixtures or controlled callbacks. No model score or index change is implied.
+
+| Scenario and subtask | Settings and evidence | Decision |
+| --- | --- | --- |
+| `comparison-reconciliation` | Inherited. Direct key matching retains both row positions, duplicate keys, additions, removals and totals. | Verified deterministic control. Ambiguous entity matching remains unverified. |
+| `classification-search-ranking` | Inherited. Checked label order and a ranked list separately. Keep BGE, EmbeddingGemma-2 and PPLX prefixes, vector bases, dimensions and chunk settings fixed. Laya labels, Kev experiments and Skywork preferences serve different questions. | Verified controls. No new recall, unknown-label, preference or index claims. |
+| `calculation-reasoning` | Inherited. Integer arithmetic reproduces the invoice subtotal and credit. GPT-OSS serving tests distinguish 32, 511 and 512 token policies, explicit effort and disabled thinking. | Verified arithmetic and dispatch tests. Model arithmetic, reasoning quality and time to a usable final answer remain unverified. |
+| `code-queries-tool-calls` | Inherited. Inert call and no-call controls check the tool name and typed arguments. Protocol tests keep tool result IDs. Required tool selection is refused where the service cannot enforce it. | Verified controls. Completion, infill, new programs, edits, executed SQL and tool effects remain unverified. No isolated generated-code runner was available. |
+| `verification-repair` | Inherited. GenRM’s opt-in audit records source ranges, omitted evidence, token limits and retries. The 4,022-character source retains the only support. Formatting the 12,022-character source omits it. Unavailable evidence or nonfinite scores prevent repair. | Verified with callbacks, including a fresh evaluation of the relevant passage. No live judge accuracy claim. |
+| `multi-turn` | Inherited. Interleaved facts, corrections, replay, eviction and tool results have distinct checks. | Verified control logic. Sustained mixed-user throughput and real tool waits remain unverified. |
+
+## Serving and measurement checks
+
+Run the [gateway probe](../scripts/check_workload_routes.py) against local weights under `fast-worker`. A plain request asks for `BANANA`. A conflicting schema permits only a one-field object containing `ok` or `blue`. A stop at `NANA` must leave `BA`. Tests send incompatible schemas concurrently, require a subsequent plain response and check that eviction releases the worker. Each first-request rotation covers plain, structured, streamed plain and streamed structured output, with native drafting settings and with drafting explicitly disabled, before and after eviction.
+
+```sh
+.venv/bin/fast-worker run --profile gpu --sync none -- \
+  .venv/bin/python scripts/check_workload_routes.py qwen3 --rotate --output qwen3.json
+```
+
+The initial Qwen3 check on the M4 Pro returned HTTP 500 on a cold first call. After warmup both streamed and ordinary requests silently ignored a stop and a required tool. The revised worker runs native calls on its loading thread and records queue and service times. The first four-model check exposed an additional GPT-OSS streaming mismatch. After separating reasoning from final-answer output, all four models passed 11 functional checks and refused both requests requiring an enforced tool. No tools were invoked.
+
+A single result chunk is buffered delivery. The sample showed buffered Qwen3, incremental Qwen4 native generation and rolling Gemma and GPT-OSS output. Gemma returned the short structured example in one chunk. GPT-OSS routes requests needing answer reserves through its native buffered path. These examples cannot establish interruption during a buffered call.
+
+The [benchmark harness](../scripts/benchmark_outcomes.py) accepted the complete archived comparison with two matched pairs. It failed when a candidate was skipped, a baseline was missing, both errors left one surviving pair, or nothing matched. Frozen-list tests also remove the same case from both arms. Additional checks reject invalid items inside otherwise valid batches, adverse repeat diagnostics in either order, lost evidence, unobserved settings and missing memory readings.
+
+See [qualification criteria](WORKLOAD_QUALIFICATION.md) for the distinction between useful controls, measured evidence and a promotion decision.
+
+### Warm request overhead
+
+A functional timing sample used Qwen3 on the same M4 Pro with an explicit warmup. Four fresh gateway processes ran in baseline, revised, revised, baseline order. Each process warmed all four requests and repeated each three times. All 48 timed responses matched their expected output. Times are median client wall time in milliseconds, six observations per cell, from one cycle under shared machine load.
+
+| Request | Preserved starting point | Integrated serving at `f89f7775` |
+| --- | ---: | ---: |
+| Plain | 88.28 | 87.97 |
+| Strict object | 52.84 | 52.27 |
+| Streamed plain | 87.50 | 87.61 |
+| Streamed strict object | 52.72 | 51.88 |
+
+The largest observed difference between medians was under one millisecond. This sample has too few independent runs to distinguish overhead from ordinary variation. It does not measure parallel capacity, the later direct API changes or latency to the first useful token.

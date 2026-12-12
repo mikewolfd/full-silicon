@@ -2,7 +2,7 @@
 
 Use a scenario to describe the requested result and, when useful, select feature settings for one command. A hundred-page report might produce a one-word answer, a two-page summary, or a hundred pages of Markdown. The same source calls for different work in each case.
 
-See the [model defaults review](reviews/workload-defaults/README.md) for recommended starting points, tested gateway behavior and limits on document fidelity.
+Read the [evidence by scenario](WORKLOAD_ACCEPTANCE.md) for tested behavior and limits. Use the [qualification guide](WORKLOAD_QUALIFICATION.md) to compare a proposed change with the native settings.
 
 ## Scenario inventory
 
@@ -62,7 +62,7 @@ gemma4 generate --scenario original-writing --speculative --show-settings
 fast-ocr run report.pdf --scenario layout-conversion --no-strip-headers-footers --show-settings
 ```
 
-The preview lists the request. A value of `null` for Gemma drafting delegates the choice to the engine. With a selected scenario, `--json` adds the scenario name and requested settings. Gemma reports the observed settings on the individual generation result when available. A missing or null observation means the path did not report it. For OCR, read `results[].backend_used`, `output_format`, `table_mode` and `finish_reason` on each page. These can differ between pages. Do not infer a speed improvement from the selected flags.
+The preview lists the request. A value of `null` for Gemma drafting delegates the choice to the engine. With a selected scenario, `--json` adds the scenario name and requested settings. Gemma reports the observed settings on the individual generation result when available. A missing or null observation means the path did not report it. For bounded thinking, `drafting_by_pass` shows the separate thinking and answer decisions. For OCR, read `results[].backend_used`, `output_format`, `table_mode`, `complete`, `incomplete_reason` and `finish_reason` on each page. A trimmed loop can end with `stop` and still be incomplete. These can differ between pages. Do not infer a speed improvement from the selected flags.
 
 For Gemma E2B, test greedy suffix lookup on one edit and compare it with drafting disabled. The same scenario on a different checkpoint, a sampled request or a batch may follow a different path. For Apple Vision and Ovis, check table cells as well as literal values. A photo of a ledger and its native PDF can follow different routes.
 
