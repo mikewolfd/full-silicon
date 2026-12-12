@@ -31,7 +31,8 @@ def process_identity(root, directories, packages):
     return dict(
         pid=os.getpid(), interpreter_sha256=_hash(sys.executable), python=sys.version.split()[0],
         source_sha256=fingerprint(sources), local_sources=local, host_sha256=_hash(os.uname().nodename),
-        first_attempt=os.getenv("FAST_WORKER_FIRST_ATTEMPT") == "1",
+        first_attempt=(os.environ["FAST_WORKER_FIRST_ATTEMPT"] == "1"
+                       if "FAST_WORKER_FIRST_ATTEMPT" in os.environ else None),
         fence=int(os.getenv("FAST_WORKER_FENCING_TOKEN") or 0),
         worker_job_sha256=_hash(os.getenv("FAST_WORKER_JOB_ID")),
         worker_node_sha256=_hash(os.getenv("FAST_WORKER_NODE_ID")),
@@ -64,7 +65,10 @@ def _observation(data, host, process, *, suppressed, control):
     _check(process["local_sources"] is True and process["dont_write_bytecode"] is suppressed
            and process["env_suppressed"] is suppressed, "admission_process")
     _count(process["pid"], 1)
-    _check(process["first_attempt"] is True and _count(process["fence"], 1), "admission_attempt")
+    # Older daemons expose the attempt only in the completed receipt. This
+    # suffices for a no-load control, never to authorize a live model load.
+    if not control:
+        _check(process["first_attempt"] is True and _count(process["fence"], 1), "admission_attempt")
     _digest(process["worker_job_sha256"])
     _check(_count(process["pyc_before"]) == 0, "admission_bundle_not_fresh")
     _check(all(host[k] and host[k] != "unknown" for k in ("chip", "macos_ver", "mlx_ver", "python_ver")))
@@ -110,6 +114,11 @@ def _observation(data, host, process, *, suppressed, control):
     for key in ("read_bytes", "written_bytes"):
         counts = [_count(io[key]) for io in ios]
         _check(counts == sorted(counts), "admission_io")
+    for io_key in ("read_bytes", "written_bytes"):
+        early = ios[0][io_key]
+        readings["early." + io_key] = [early, early]
+    read_delta = ios[-1]["read_bytes"] - ios[0]["read_bytes"]
+    readings["preload_read_delta"] = [read_delta, read_delta]
     identity = dict(
         host=host, page_bytes=page, shards=sizes, limit_bytes=limit, safe_wired_limit_bytes=safe,
         device_guard_lines=lines, nocache=False, snapshot_fingerprint=_digest(data["snapshot_fingerprint"]),
@@ -117,7 +126,7 @@ def _observation(data, host, process, *, suppressed, control):
         **{k: _digest(process[k]) for k in
            ("source_sha256", "interpreter_sha256", "host_sha256", "worker_node_sha256")},
     )
-    return identity, readings, ios[-1]["written_bytes"]
+    return identity, readings, ios[-1]["written_bytes"] - ios[0]["written_bytes"]
 
 
 def _control(data, receipt, suppressed):
@@ -128,6 +137,11 @@ def _control(data, receipt, suppressed):
            and data["mapped_available"] is True and data["watch"]["status"] == "ok"
            and data["child_host"] == data["host"] and not pressure.assess(data["counters"])[1],
            "admission_invalid_control")
+    watch = data["watch"]
+    _check(watch["launched"] is True and not watch.get("issue") and _count(watch["polls"], 1)
+           and watch["scans"] == watch["polls"] + 2 and _count(watch["max_contenders"]) == 0
+           and data["lock"]["finalized"] is True and data["lock"]["swap_delta_mib"] <= 0,
+           "admission_supervision")
     extra = receipt["extra"]
     _check(receipt["exit_code"] == 0 and receipt["state"] == "succeeded" and receipt["quiesce_mode"] == "strict"
            and receipt["workload_class"] == "exclusive_bench" and receipt["valid_row61"] is True
@@ -137,7 +151,9 @@ def _control(data, receipt, suppressed):
            and math.isfinite(receipt["swap_delta_mib"]) and receipt["swap_delta_mib"] <= 0
            and extra["quiesce_degraded"] is False and extra["contenders_seen"] == []
            and _count(extra["during_contended_ticks"]) == 0 and _count(extra["during_total_ticks"], 1)
-           and _count(receipt["fencing_token"], 1) == process["fence"]
+           and _count(receipt["fencing_token"], 1)
+           and ((process["first_attempt"] is None and process["fence"] == 0)
+                or (process["first_attempt"] is True and receipt["fencing_token"] == process["fence"]))
            and _hash(receipt["job_id"]) == process["worker_job_sha256"]
            and _hash(receipt["node_id"]) == process["worker_node_sha256"], "admission_worker")
     wired = data["wired"]

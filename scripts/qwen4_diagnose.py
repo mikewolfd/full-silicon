@@ -285,7 +285,8 @@ def main():
             reasons.append(event["issue"])
     if payload.get("stopped") and payload["stopped"] not in reasons:
         reasons.append(payload["stopped"])
-    report = dict(probe=args.probe, nocache=args.nocache, diagnostic_only=True, deployment_approved=False,
+    lock_info = {key: lock.get(key) for key in ("finalized", "inherited", "swap_delta_mib", "free_mem_gib_start")}
+    report = dict(lock=lock_info, probe=args.probe, nocache=args.nocache, diagnostic_only=True, deployment_approved=False,
                   parent_dont_write_bytecode=sys.dont_write_bytecode,
                   host=host, counters=counters, wired=wired, watch=watch, reasons=reasons, **payload)
     write_report(args.out, report)

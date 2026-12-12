@@ -68,7 +68,9 @@ def observation(job, *, suppressed=True, control=True, free=10):
     report = dict(
         probe="control", nocache=False, diagnostic_only=True, deployment_approved=False,
         parent_dont_write_bytecode=True,
-        process=process, child_host=host, host=host, reasons=[], watch=dict(status="ok"), events=events,
+        process=process, child_host=host, host=host, reasons=[], events=events,
+        watch=dict(status="ok", launched=True, polls=20, scans=22, max_contenders=0),
+        lock=dict(finalized=True, swap_delta_mib=0),
         page_bytes=4096, device_guard_lines=[710000, 730000],
         snapshot_fingerprint="d" * 64, checkpoint_config_sha256="e" * 64,
         residency=dict(shards=[dict(file="one.safetensors", size=8192, resident_pages=1)], resident_bytes=4096),
@@ -150,7 +152,7 @@ def test_control_must_be_matched_complete_and_independent(issue):
 
 @pytest.mark.parametrize("issue", [
     "digest", "missing", "snapshot", "worker_limit", "host", "residency", "nocache", "source",
-    "guard", "sample", "retry", "unsuppressed", "start", "free", "nonfinite", "writes", "replay",
+    "guard", "sample", "reads", "retry", "unknown_attempt", "unsuppressed", "start", "free", "nonfinite", "writes", "replay",
 ])
 def test_refuse_before_constructor(tmp_path, issue):
     args, data = prepare(tmp_path)
@@ -175,6 +177,10 @@ def test_refuse_before_constructor(tmp_path, issue):
         data["device_guard_lines"][1] += 1
     elif issue == "sample":
         args.sample_residency = False
+    elif issue == "reads":
+        data["events"][-1]["io"]["read_bytes"] += 1 << 30
+    elif issue == "unknown_attempt":
+        args.process.update(first_attempt=None, fence=0)
     elif issue == "retry":
         args.process["first_attempt"] = False
     elif issue == "unsuppressed":
@@ -222,3 +228,20 @@ def test_child_entry_cannot_skip_parent_watch(tmp_path):
                              "--worker-out-file", tmp_path / "child"], capture_output=True, text=True, timeout=10)
     assert result.returncode == 2 and "live parent supervisor" in result.stderr
     assert not (tmp_path / "child").exists()
+
+
+def test_legacy_control_needs_complete_receipt():
+    inputs = controls()
+    report, receipt = inputs["references"][0]
+    report["process"].update(first_attempt=None, fence=0)
+    assert admit.freeze_admission(**inputs)
+    receipt["attempt"] = 2
+    with pytest.raises(ValueError, match="admission_worker"):
+        admit.freeze_admission(**inputs)
+
+
+def test_unrelated_early_writes_are_not_an_import_benefit():
+    inputs = controls()
+    inputs["references"][0][0]["process"]["io_early"] = dict(read_bytes=4, written_bytes=20)
+    with pytest.raises(ValueError, match="admission_no_write_reduction"):
+        admit.freeze_admission(**inputs)

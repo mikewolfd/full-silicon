@@ -86,3 +86,48 @@ def test_stale_during_preflight_scan_prevents_launch(monkeypatch, signals):
     worker, report = watch.run_watched(["never-launch"], *signals)
     assert worker is None and not report["launched"]
     assert report["issue"] == "host_wired_stale"
+
+
+def test_parent_saves_interrupted_receipt_after_reaping(tmp_path, monkeypatch):
+    import json
+    from contextlib import contextmanager, nullcontext
+    from pathlib import Path
+
+    from fast_shared import bench
+    from scripts import qwen4_diagnose as cli
+
+    monkeypatch.syspath_prepend(str(Path(cli.__file__).parent))
+    from bench_lib import pressure, qwen4_startup, qwen4_watch, strict
+
+    pid_file = tmp_path / "worker"
+    out = tmp_path / "result.json"
+    child = tmp_path / "stall.py"
+    child.write_text(f"""
+import os, time
+from pathlib import Path
+assert os.environ["QWEN4_WATCH_PARENT"] == str(os.getppid())
+Path({str(pid_file)!r}).write_text(str(os.getpid()))
+time.sleep(30)
+""")
+    monkeypatch.setattr(sys, "argv", [str(child), "unused", "--probe", "control", "--out", str(out)])
+    monkeypatch.setattr(strict, "host_metadata", lambda: {"capacity_bytes": 24 << 30})
+    monkeypatch.setattr(pressure, "sample", lambda: dict(used_bytes=0, pageouts=1, swapouts=0))
+    wired = dict(samples=2, unavailable=0, peak_bytes=4, limit_bytes=10, last_sample_ns=time.monotonic_ns())
+    monkeypatch.setattr(qwen4_startup, "monitor_wired", lambda _: nullcontext(wired))
+    monkeypatch.setattr(qwen4_watch, "_contenders", lambda _: int(pid_file.exists()))
+
+    @contextmanager
+    def lock(**kwargs):
+        state = {"swap_delta_mib": 0}
+        yield state
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+        assert not out.exists()
+        state["finalized"] = True
+
+    monkeypatch.setattr(bench, "locked_swap_window", lock)
+    assert cli.main() == 1
+    receipt = json.loads(out.read_bytes())
+    assert receipt["lock"]["finalized"] and receipt["watch"]["launched"]
+    assert receipt["reasons"] == ["live_contention", "interrupted"]
+    assert not receipt["deployment_approved"]
