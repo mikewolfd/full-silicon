@@ -1,0 +1,284 @@
+"""Packed 10-bit dense document refinement for PQ4D v3 indexes."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import mmap
+import os
+import stat
+import subprocess
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from . import cpu_kernels as ck
+
+SHIFTS = np.array([0, 2, 4, 6], np.uint8)
+
+
+def encode_rows(docs):
+    n, dim = docs.shape
+    if dim % 4:
+        raise ValueError("packed row width must be divisible by four")
+    high = np.empty((n, dim), np.int8)
+    low = np.empty((n, dim // 4), np.uint8)
+    scales = np.empty(n, np.float16)
+    for offset in range(0, n, 1024):
+        sl = slice(offset, offset + 1024)
+        rows = docs[sl]
+        max_abs = np.max(np.abs(rows), axis=1)
+        scales[sl] = np.where(max_abs > 0, max_abs / 511, 1 / 511)
+        values = np.rint(rows / scales[sl, None].astype(np.float32)).clip(-511, 511).astype(np.int16)
+        high[sl] = (values >> 2).astype(np.int8)
+        bits = (values & 3).astype(np.uint8).reshape(len(values), dim // 4, 4)
+        low[sl] = np.bitwise_or.reduce(bits << SHIFTS, axis=-1)
+    return high, low, scales
+
+
+def unpack_rows(high, low):
+    bits = ((low[..., None] >> SHIFTS) & 3).reshape(high.shape)
+    return high.astype(np.int16) * 4 + bits
+
+
+@cache
+def _metal_source(dim):
+    name = f"packed10_gather_dot_d{dim}"
+    source = f"""
+        constexpr uint dim = {dim}u;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint rank = 4u * threadgroup_position_in_grid.x + simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint depth = ids_shape[1];
+        if (rank >= depth) return;
+        const size_t cand = (size_t)row * depth + rank;
+        const uint doc = ids[cand];
+        const size_t offset = (size_t)doc * dim;
+        const size_t query_offset = (size_t)row * dim;
+        float acc = 0;
+        for (uint j = lane; j < dim / 4u; j += 32u) {{
+            const uint byte = (uint)low[offset / 4u + j];
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {{
+                const uint coord = 4u * j + k;
+                const int v = 4 * int(high[offset + coord]) + int((byte >> (k * 2u)) & 3u);
+                acc = fma(float(q[query_offset + coord]), float(v), acc);
+            }}
+        }}
+        const float total = simd_sum(acc);
+        if (!lane) scores[cand] = total * float(scales[doc]);
+    """
+    return name, source
+
+
+_CPP_SOURCE = r"""
+// Candidate IDs have already been validated by the PQ4D search.
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+using F4 = float __attribute__((vector_size(16)));
+using I4 = int32_t __attribute__((vector_size(16)));
+using C4 = int8_t __attribute__((vector_size(4)));
+
+extern "C" __attribute__((visibility("default"))) void packed10_scores(const float* queries, const int32_t* ids,
+                                const int8_t* high, const uint8_t* low, const float* candidate_scales,
+                                int n_queries, int depth, int dim, float* scores) {
+    for (int qi = 0; qi < n_queries; ++qi) {
+        const float* query = queries + size_t(qi) * dim;
+        for (int r = 0; r < depth; ++r) {
+            size_t candidate = size_t(qi) * depth + r;
+            const int8_t* h = high + size_t(ids[candidate]) * dim;
+            const uint8_t* l = low + size_t(ids[candidate]) * (dim / 4);
+            F4 sum = {};
+            for (int d = 0; d < dim; d += 4) {
+                F4 q;
+                C4 top;
+                std::memcpy(&q, query + d, sizeof(q));
+                std::memcpy(&top, h + d, sizeof(top));
+                const int bottom = l[d / 4];
+                I4 bits = I4{bottom, bottom, bottom, bottom} >> I4{0, 2, 4, 6};
+                I4 values = __builtin_convertvector(top, I4) * 4 + (bits & 3);
+                sum += q * __builtin_convertvector(values, F4);
+            }
+            scores[candidate] = (sum[0] + sum[1] + sum[2] + sum[3]) * candidate_scales[candidate];
+        }
+    }
+}
+"""
+
+
+@cache
+def _cpu_kernel():
+    try:
+        lib = ck._compile_shared_kernel("vpack_packed10", _CPP_SOURCE, "portable_cpp")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if lib is None:
+        return None
+    fn = lib.packed10_scores
+    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    fn.restype = None
+    return fn
+
+
+@cache
+def _metal_kernel(dim):
+    import mlx.core as mx
+
+    name, source = _metal_source(dim)
+    return mx.fast.metal_kernel(
+        name=name, input_names=["q", "ids", "high", "low", "scales"], output_names=["scores"], source=source
+    )
+
+
+@dataclass
+class Packed10:
+    high: np.ndarray
+    low: np.ndarray
+    scales: np.ndarray
+    _device: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        n, dim = self.high.shape
+        if (
+            dim % 4
+            or self.high.dtype != np.int8
+            or self.low.shape != (n, dim // 4)
+            or self.low.dtype != np.uint8
+            or self.scales.shape != (n,)
+            or self.scales.dtype != np.float16
+            or not all(a.flags.c_contiguous for a in (self.high, self.low, self.scales))
+            or not np.all(np.isfinite(self.scales))
+            or not np.all(self.scales > 0)
+        ):
+            raise ValueError("Invalid packed10 row planes or scales")
+
+    @classmethod
+    def encode(cls, docs):
+        if not np.all(np.isfinite(docs)):
+            raise ValueError("packed10 requires finite normalized document vectors")
+        return cls(*encode_rows(docs))
+
+    def append(self, docs):
+        extra = encode_rows(docs)
+        return Packed10(
+            *(
+                np.concatenate((a, b), axis=0)
+                for a, b in zip((self.high, self.low, self.scales), extra, strict=True)
+            )
+        )
+
+    @property
+    def nbytes(self):
+        return self.high.nbytes + self.low.nbytes + self.scales.nbytes
+
+    def payload(self):
+        # memoryview.cast rejects empty multidimensional shapes.
+        return b"".join(memoryview(a.reshape(-1)).cast("B") for a in (self.high, self.low, self.scales))
+
+    def reconstruct(self, vidx):
+        return unpack_rows(self.high[vidx], self.low[vidx]).astype(np.float32) * self.scales[vidx]
+
+    def cpu_scores(self, queries, ids, backend):
+        q = np.ascontiguousarray(queries, dtype=np.float32)
+        ids = np.ascontiguousarray(ids, dtype=np.int32)
+        mode = ck.resolve_cpu_backend(backend)
+        fn = None if mode == "numpy" else _cpu_kernel()
+        if fn is None:
+            # Bound gather temporaries to 64 candidate rows, including exhaustive reranks.
+            scores = np.empty(ids.shape, np.float32)
+            for qi, row in enumerate(ids):
+                for start in range(0, len(row), 64):
+                    c = row[start : start + 64]
+                    values = unpack_rows(self.high[c], self.low[c])
+                    scores[qi, start : start + len(c)] = (
+                        np.einsum("d,rd->r", q[qi], values, dtype=np.float32) * self.scales[c]
+                    )
+            return scores
+        selected = np.ascontiguousarray(self.scales[ids], dtype=np.float32)
+        out = np.empty(ids.shape, np.float32)
+        fn(
+            *(a.ctypes.data for a in (q, ids, self.high, self.low, selected)),
+            *ids.shape,
+            q.shape[1],
+            out.ctypes.data,
+        )
+        return out
+
+    def metal_scores(self, mx, q, ids):
+        if self._device is None:
+            self._device = tuple(mx.array(a) for a in (self.high, self.low, self.scales))
+        n, depth = ids.shape
+        kern = _metal_kernel(q.shape[1])
+        (out,) = kern(
+            inputs=[q.astype(mx.float16), ids.astype(mx.uint32), *self._device],
+            output_shapes=[(n, depth)],
+            output_dtypes=[mx.float32],  # guard: allow-fp32
+            grid=(((depth + 3) // 4) * 128, n, 1),
+            threadgroup=(128, 1, 1),
+        )
+        return out
+
+    def topk(self, q, ids, k, *, mx, backend):
+        n, depth = ids.shape
+        out_i = np.full((n, k), -1, np.int32)
+        out_s = np.full((n, k), -1e30, np.float32)
+        if depth:
+            # Filtered searches can return sentinel IDs. Never gather an invalid address.
+            valid = (ids >= 0) & (ids < len(self.scales))
+            safe = np.where(valid, ids, 0).astype(np.int32, copy=False)
+            if mx is None:
+                scores = self.cpu_scores(q, safe, backend)
+            else:
+                device_scores = self.metal_scores(mx, mx.array(q), mx.array(safe))
+                mx.eval(device_scores)  # guard: allow-eval
+                scores = np.asarray(device_scores)
+            scores = np.where(valid, scores, -1e30)
+            best = np.lexsort((ids, -scores), axis=1)[:, :k]
+            out_i[:, : best.shape[1]] = np.take_along_axis(np.where(valid, ids, -1), best, axis=1)
+            out_s[:, : best.shape[1]] = np.take_along_axis(scores, best, axis=1)
+        return out_i, out_s
+
+
+def load_buffer(buffer, offset, count, dim, digest):
+    high_bytes = count * dim
+    low_bytes = high_bytes // 4
+    size = high_bytes + low_bytes + 2 * count
+    with memoryview(buffer)[offset : offset + size] as payload:
+        actual = "sha256:" + hashlib.sha256(payload).hexdigest()
+    if actual != digest:
+        raise ValueError("packed10 refinement digest mismatch")
+    high = np.frombuffer(buffer, dtype=np.int8, count=high_bytes, offset=offset).reshape(count, dim)
+    low = np.frombuffer(buffer, dtype=np.uint8, count=low_bytes, offset=offset + high_bytes).reshape(
+        count, dim // 4
+    )
+    scales = np.frombuffer(buffer, dtype="<f2", count=count, offset=offset + high_bytes + low_bytes)
+    return Packed10(high, low, scales)
+
+
+def open_external(path: Path, count, dim, digest):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError(f"Cannot open packed10 refinement sidecar {path.name!r}") from exc
+    handle = os.fdopen(fd, "rb")
+    mapped = None
+    try:
+        st = os.fstat(fd)
+        size = count * (dim + dim // 4 + 2)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+            raise ValueError("Invalid packed10 refinement sidecar size or type")
+        mapped = mmap.mmap(fd, 0, access=mmap.ACCESS_READ) if size else None
+        rows = load_buffer(mapped if mapped is not None else b"", 0, count, dim, digest)
+        return rows, handle, mapped
+    except BaseException:
+        if mapped is not None:
+            try:
+                mapped.close()
+            except BufferError:
+                pass
+        handle.close()
+        raise

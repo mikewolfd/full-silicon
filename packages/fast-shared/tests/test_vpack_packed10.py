@@ -1,0 +1,134 @@
+"""Public v3 write/open/search coverage for opt-in dense PQ4D packed refinement."""
+
+import os
+
+import numpy as np
+import pytest
+
+from fast_shared import vpack_compressed as vp
+from fast_shared._vpack_packed10 import Packed10, unpack_rows
+
+
+def docs(n):
+    rows = np.random.default_rng(814).normal(size=(n, 128)).astype(np.float32)
+    if n > 1:
+        rows[-1] = 0
+    return rows
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_public_roundtrip_append_filter_and_empty(tmp_path, external):
+    path = tmp_path / "docs.vpack"
+    args = dict(codec="pq4d_c16", use_metal=False, rerank_precision="packed10")
+    digest = vp.write_vpack_v3(path, docs(0), rerank_sidecar=external, **args)
+    q = docs(4)[:3]
+    with vp.open_vpack_v3(path, trusted_sidecar_digest=digest) as handle:
+        idx = handle.index
+        assert idx.rerank_fp16 is None and idx.rerank_packed10 is not None
+        ids, _ = idx.search_dense(q, k=4, use_metal=False)
+        assert np.all(ids == -1)
+        assert idx.append(docs(36), use_metal=False) == 36
+        assert idx.append(docs(0), use_metal=False) == 0
+        idx.append(docs(5), use_metal=False)
+        digest = vp.write_vpack_v3(path, idx, rerank_sidecar=external)
+    with vp.open_vpack_v3(path, trusted_sidecar_digest=digest) as handle:
+        idx = handle.index
+        p = idx.rerank_packed10
+        assert p is not None and len(p.scales) == 41
+        assert idx.total_nbytes - idx.nbytes == 41 * (128 + 32 + 2)
+        truth = vp.l2_normalize_f32(q) @ (unpack_rows(p.high, p.low).astype(np.float32) * p.scales[:, None]).T
+        cand = np.broadcast_to(np.arange(41), truth.shape)
+        expected = np.lexsort((cand, -truth), axis=-1)[:, :10]
+        ids, scores = idx.search_dense(q, k=10, rerank_top_r=41, use_metal=False, max_threads=4)
+        np.testing.assert_equal(ids, expected)
+        np.testing.assert_allclose(scores, np.take_along_axis(truth, ids, axis=1), rtol=2e-5, atol=2e-6)
+        # Repeated IDs, ties, an empty allowlist, padding, and actual in-scan filtering.
+        for allowed in ([2, 1, 2, 7], [], list(range(0, 41, 2))):
+            allow = np.unique(allowed).astype(np.int32)
+            for depth in (7, 41):
+                ids, sc = idx.search_dense(
+                    q[0], k=5, rerank_top_r=depth, allow_ids=allowed, use_metal=False, cpu_backend="numpy"
+                )
+                assert set(ids[ids >= 0]).issubset(allow)
+                if depth >= len(allow):
+                    best = allow[np.lexsort((allow, -truth[0, allow]))][:5]
+                    np.testing.assert_equal(ids[: len(best)], best)
+                    np.testing.assert_equal(ids[len(best) :], -1)
+                np.testing.assert_allclose(sc[ids >= 0], truth[0, ids[ids >= 0]], rtol=2e-5, atol=3e-6)
+        bypass = idx.search_dense(q, use_rerank=False, k=4, use_metal=False)
+        idx.rerank_packed10 = None
+        native = idx.search_dense(q, k=4, use_metal=False)
+        np.testing.assert_equal(bypass, native)
+
+
+def test_field_rejection_and_identity(tmp_path):
+    q = docs(32)
+    args = dict(codec="pq4d_c16", use_metal=False, rerank_sidecar=True, rerank_precision="packed10")
+    path = tmp_path / "test.vpack"
+    digest = vp.write_vpack_v3(path, q, **args)
+    with vp.open_vpack_v3(path, trusted_sidecar_digest=digest) as h:
+        p = tmp_path / h.header["rerankSidecar"]
+        with pytest.raises(ValueError, match="override"):
+            h.search_dense(q, k=2, use_metal=False, rerank_fp16=q.astype(np.float16))
+        with pytest.raises(ValueError, match="dense search"):
+            h.search_maxsim(q, k=2, use_metal=False)
+        with pytest.raises(ValueError, match="disagrees"):
+            vp.write_vpack_v3(tmp_path / "bad.vpack", h.index, rerank_precision="fp16")
+    alt = tmp_path / "other.vpack"
+    vp.write_vpack_v3(alt, -q, **args)
+    with vp.open_vpack_v3(alt) as h:
+        other = tmp_path / h.header["rerankSidecar"]
+    p.write_bytes(other.read_bytes())
+    with pytest.raises(ValueError, match="digest mismatch"):
+        vp.open_vpack_v3(path)
+    p.unlink()
+    with pytest.raises(ValueError, match="Cannot open"):
+        vp.open_vpack_v3(path)
+    p.symlink_to(other)
+    with pytest.raises(ValueError, match="Cannot open"):
+        vp.open_vpack_v3(path)
+    with vp.open_vpack_v3(path, load_rerank_sidecar=False) as h:
+        assert h.index.rerank_packed10 is None
+    for bad in ({"codec": "e8_2b"}, {"doc_offsets": [0, 32]}, {"rerank_precision": "int9"}):
+        with pytest.raises(ValueError):
+            vp.CompressedVPackIndex.build(q, **{**args_without_sidecar(args), **bad})
+
+
+def args_without_sidecar(args):
+    return {k: v for k, v in args.items() if k != "rerank_sidecar"}
+
+
+def test_packed_bits_and_invalid_inline_payload(tmp_path):
+    levels = np.append(np.arange(-511, 512, dtype=np.int16), 0).reshape(1, 1024)
+    p = Packed10.encode(levels.astype(np.float32) / 511)
+    np.testing.assert_equal(unpack_rows(p.high, p.low), levels)
+    path = tmp_path / "inline.vpack"
+    vp.write_vpack_v3(path, docs(5), codec="pq4d_c16", use_metal=False, rerank_precision="packed10")
+    with vp.open_vpack_v3(path) as h:
+        off = h.header["sections"]["rerank_p10"]["offset"]
+    with path.open("r+b") as f:
+        f.seek(off)
+        first = f.read(1)
+        f.seek(off)
+        f.write(bytes([first[0] ^ 2]))
+    with pytest.raises(ValueError, match="digest"):
+        vp.open_vpack_v3(path)
+
+
+@pytest.mark.skipif(
+    os.environ.get("VPACK_PACKED10_METAL_TEST") != "1", reason="requires an allocated Metal worker"
+)
+def test_metal_matches_packed_reference():
+    idx = vp.CompressedVPackIndex.from_vectors(
+        docs(129), codec="pq4d_c16", rerank_precision="packed10", use_metal=False
+    )
+    q = docs(17)[:16]
+    p = idx.rerank_packed10
+    raw = unpack_rows(p.high, p.low).astype(np.float32) * p.scales[:, None]
+    ref = vp.l2_normalize_f32(q).astype(np.float16).astype(np.float32) @ raw.T
+    for allowed in (None, [1, 2, 3, 4, 5, 6]):
+        ids, s = idx.search_dense(q, k=5, rerank_top_r=129, use_metal=True, allow_ids=allowed)
+        np.testing.assert_allclose(s, np.take_along_axis(ref, ids, axis=1), atol=3e-6)
+        cand = np.arange(129) if allowed is None else np.asarray(allowed)
+        order = np.lexsort((np.broadcast_to(cand, (len(q), len(cand))), -ref[:, cand]), axis=1)[:, :5]
+        np.testing.assert_equal(ids, cand[order])

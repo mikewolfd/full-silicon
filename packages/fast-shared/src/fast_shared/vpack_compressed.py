@@ -37,6 +37,7 @@ import weakref
 import math
 import mmap
 import os
+import re
 from pathlib import Path
 import struct
 import tempfile
@@ -200,6 +201,7 @@ from ._vpack_l5 import (  # noqa: F401
     validate_l5_r4_alpha_mode,
     validate_l5_r4_compand_mode,
 )
+from . import _vpack_packed10
 from ._vpack_e8q_c4 import C4_ROOTS, e8q_c4_score_cpu, e8q_c4_score_metal, encode_e8q_c4
 from ._vpack_pq4d import (  # noqa: F401
     _build_pq4d_c16_dense_kernel,
@@ -2103,6 +2105,7 @@ class CompressedVPackIndex:
     rerank_sidecar_name: str | None = None
     vector_space: str | None = None
     l5_compand_mode: L5R4CompandMode = "none"
+    rerank_packed10: _vpack_packed10.Packed10 | None = None
     _r1_f32: np.ndarray = field(init=False, repr=False)
     _r2_f32: np.ndarray = field(init=False, repr=False)
     _mlx_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
@@ -2134,6 +2137,11 @@ class CompressedVPackIndex:
                 or self.scale_bias_f16.dtype != np.float16
             ):
                 raise ValueError("Invalid e8q_c4 packed codes or scale_bias_f16")
+        if self.rerank_packed10 is not None and (
+            self.codec != "pq4d_c16" or self.is_multi_vector or self.rerank_fp16 is not None
+            or self.rerank_packed10.high.shape != (self.num_vectors, self.dim)
+        ):
+            raise ValueError("packed10 refinement requires a matching dense PQ4D index")
         self.fwht_seed = int(self.fwht_seed)
         r1, r2 = _cached_fwht_signs(self.dim, self.fwht_seed)
         self._r1_f32 = r1
@@ -2177,7 +2185,7 @@ class CompressedVPackIndex:
     def total_nbytes(self) -> int:
         """Total bytes including optional FP16 rerank store."""
         rr = int(self.rerank_fp16.nbytes) if self.rerank_fp16 is not None else 0
-        return self.nbytes + rr
+        return self.nbytes + rr + (self.rerank_packed10.nbytes if self.rerank_packed10 is not None else 0)
 
     @property
     def compression_ratio_vs_fp16(self) -> float:
@@ -2285,6 +2293,7 @@ class CompressedVPackIndex:
         self.scale_bias_f16 = None
         self.doc_offsets_i32 = None
         self.rerank_fp16 = None
+        self.rerank_packed10 = None
 
     @classmethod
     def build(
@@ -2295,6 +2304,7 @@ class CompressedVPackIndex:
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         fwht_seed: int = DEFAULT_FWHT_SEED,
         include_rerank_fp16: bool = True,
+        rerank_precision: Literal["fp16", "packed10"] | None = None,
         pq_iters: int = 12,
         l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
         l5_compand_mode: L5R4CompandMode | None = None,
@@ -2332,14 +2342,19 @@ class CompressedVPackIndex:
                     f"doc_offsets must be 1D, non-decreasing, start at 0, and end at N={n_vecs}"
                 )
 
+        if rerank_precision not in (None, "fp16", "packed10"):
+            raise ValueError(f"Unsupported rerank_precision {rerank_precision!r}")
+        if rerank_precision == "packed10" and (eff_codec != "pq4d_c16" or offs_i32 is not None):
+            raise ValueError("packed10 refinement requires a dense pq4d_c16 index")
         normed = l2_normalize_f32(arr)
         zero_mask = np.linalg.norm(normed, axis=-1) < np.float32(1e-6)
         has_zero = bool(np.any(zero_mask))
         if has_zero:
             normed[zero_mask] = np.float32(0.0)
+        packed10 = _vpack_packed10.Packed10.encode(normed) if rerank_precision == "packed10" else None
         rerank_f16 = (
             np.ascontiguousarray(normed.astype(np.float16), dtype=np.float16)
-            if include_rerank_fp16
+            if include_rerank_fp16 and packed10 is None
             else None
         )
 
@@ -2368,6 +2383,7 @@ class CompressedVPackIndex:
                     scale_bias_f16=np.empty((0, 2), dtype=np.float16),
                     doc_offsets_i32=offs_i32,
                     rerank_fp16=rerank_f16,
+                    rerank_packed10=packed10,
                     vector_space=eff_vs,
                 )
             if eff_codec == "l5_r4":
@@ -2496,6 +2512,7 @@ class CompressedVPackIndex:
                 scale_bias_f16=sb_f16,
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
+                rerank_packed10=packed10,
                 vector_space=eff_vs,
             )
 
@@ -2554,6 +2571,7 @@ class CompressedVPackIndex:
         doc_offsets: np.ndarray | Sequence[int] | None = None,
         fwht_seed: int = DEFAULT_FWHT_SEED,
         include_rerank_fp16: bool = True,
+        rerank_precision: Literal["fp16", "packed10"] | None = None,
         pq_iters: int = 12,
         l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
         l5_compand_mode: L5R4CompandMode | None = None,
@@ -2569,6 +2587,7 @@ class CompressedVPackIndex:
             doc_offsets=doc_offsets,
             fwht_seed=fwht_seed,
             include_rerank_fp16=include_rerank_fp16,
+            rerank_precision=rerank_precision,
             pq_iters=pq_iters,
             l5_encoder=l5_encoder,
             l5_compand_mode=l5_compand_mode,
@@ -2650,6 +2669,7 @@ class CompressedVPackIndex:
                 doc_offsets=new_offs_i32,
                 fwht_seed=self.fwht_seed,
                 include_rerank_fp16=(self.rerank_fp16 is not None),
+                rerank_precision="packed10" if self.rerank_packed10 is not None else None,
                 pq_iters=pq_iters,
                 l5_encoder=l5_encoder,
                 l5_compand_mode=self.l5_compand_mode,
@@ -2663,6 +2683,7 @@ class CompressedVPackIndex:
             self.codebook_f32 = built.codebook_f32
             self.scale_bias_f16 = built.scale_bias_f16
             self.rerank_fp16 = built.rerank_fp16
+            self.rerank_packed10 = built.rerank_packed10
             if self.doc_offsets_i32 is not None and built.doc_offsets_i32 is not None:
                 if self.doc_offsets_i32.size > 1:
                     self.doc_offsets_i32 = np.ascontiguousarray(
@@ -2681,6 +2702,7 @@ class CompressedVPackIndex:
         has_zero = bool(np.any(zero_mask))
         if has_zero:
             normed[zero_mask] = np.float32(0.0)
+        packed_appended = self.rerank_packed10.append(normed) if self.rerank_packed10 is not None else None
         if self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             has_sb = self.scale_bias_f16 is not None
@@ -2798,6 +2820,7 @@ class CompressedVPackIndex:
                 np.concatenate([self.scale_bias_f16, new_sb], axis=0), dtype=np.float16
             )
 
+        self.rerank_packed10 = packed_appended
         if self.rerank_fp16 is not None:
             new_rr = np.ascontiguousarray(normed.astype(np.float16), dtype=np.float16)
             self.rerank_fp16 = np.ascontiguousarray(
@@ -3435,6 +3458,8 @@ class CompressedVPackIndex:
         or `4`), `pq4d_c16`, `e8_2b`, and `l5_r4`. When `q_neg is None`, `neg_weight == 0.0`, or
         `q_neg` is empty (`Q- == 0`), returns exact bit-identical `score_maxsim` scores.
         """
+        if self.rerank_packed10 is not None:
+            raise ValueError("packed10 refinement supports dense search only")
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
@@ -3563,6 +3588,8 @@ class CompressedVPackIndex:
         When `q_neg is None` and optional DC/filter arguments are omitted, executes the zero-overhead
         bit-identical legacy `MaxSim` fast path.
         """
+        if self.rerank_packed10 is not None:
+            raise ValueError("packed10 refinement supports dense search only")
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if (
@@ -4146,6 +4173,9 @@ class CompressedVPackIndex:
         q_n = int(q2.shape[0])
         n_vecs = self.num_vectors
         allow_bitset, allowed_ids = _resolve_allow_filter(allow_ids, allow_mask, n_vecs)
+        packed = self.rerank_packed10 if use_rerank else None
+        if packed is not None and rerank_fp16 is not None:
+            raise ValueError("Cannot combine packed10 refinement with a rerank_fp16 override")
         if q_n == 0 or n_vecs == 0:
             ei = np.full((q_n, k), -1, dtype=np.int32)
             es = np.full((q_n, k), -1e30, dtype=np.float32)
@@ -4156,6 +4186,19 @@ class CompressedVPackIndex:
             rr_store = None
         if allow_bitset is not None:
             assert allowed_ids is not None
+            if packed is not None:
+                depth = min(max(k, rerank_top_r), allowed_ids.size)
+                if depth == allowed_ids.size:
+                    ids = np.broadcast_to(allowed_ids, (q_n, depth))
+                else:
+                    ids, _ = self._search_dense_filtered(
+                        q2, depth, rerank_top_r=0, rr_store=None, use_metal=use_metal,
+                        query_bits=query_bits, query_vector_space=query_vector_space,
+                        allow_bitset=allow_bitset, allowed_ids=allowed_ids,
+                        cpu_backend=cpu_backend, max_threads=max_threads,
+                    )
+                f_idx, f_sc = packed.topk(q2, ids, k, mx=_resolve_use_metal(use_metal), backend=cpu_backend)
+                return (f_idx[0], f_sc[0]) if was_1d else (f_idx, f_sc)
             f_idx, f_sc = self._search_dense_filtered(
                 q2,
                 int(k),
@@ -4181,10 +4224,11 @@ class CompressedVPackIndex:
             if rr_store is not None:
                 rr_mx = mx.array(rr_store, dtype=mx.float16) if rerank_fp16 is not None else bufs.get("rerank_fp16")
             q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
-            if rr_mx is not None and eff_r >= n_vecs:
+            if (rr_mx is not None or packed is not None) and eff_r >= n_vecs:
                 all_ids_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.uint32)[None, :], (q_n, n_vecs))
-                all_sc = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, all_ids_mx, self.dim)
-                if eff_k < n_vecs:
+                all_sc = (packed.metal_scores(mx, q_mx, all_ids_mx) if packed is not None else
+                          rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, all_ids_mx, self.dim))
+                if eff_k < n_vecs and packed is None:
                     cand_mx = _select_topk_indices_2d_metal(mx, all_sc, eff_k, out_dtype=mx.int32)
                     cand_sc_mx = mx.take_along_axis(all_sc, cand_mx, axis=-1)
                 else:
@@ -4192,7 +4236,7 @@ class CompressedVPackIndex:
                     cand_sc_mx = all_sc
             else:
                 shortlist = None
-                depth = eff_r if rr_mx is not None else eff_k
+                depth = eff_r if rr_mx is not None or packed is not None else eff_k
                 if (
                     l5_split_r512
                     and self.codec == "l5_r4"
@@ -4205,7 +4249,9 @@ class CompressedVPackIndex:
                     stage1_mx = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
                 local_ids = _select_topk_indices_2d_metal(mx, stage1_mx, depth, out_dtype=mx.uint32)
                 cand_mx = local_ids if shortlist is None else mx.take_along_axis(shortlist, local_ids, axis=-1)
-                if rr_mx is not None:
+                if packed is not None:
+                    cand_sc_mx = packed.metal_scores(mx, q_mx, cand_mx)
+                elif rr_mx is not None:
                     cand_sc_mx = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, cand_mx, self.dim)
                 elif depth == n_vecs:
                     cand_sc_mx = stage1_mx
@@ -4223,7 +4269,7 @@ class CompressedVPackIndex:
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
         q_rot, q_sq, q_const = _rotate_query_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
-        stage1_k = eff_r if rr_store is not None else eff_k
+        stage1_k = eff_r if rr_store is not None or packed is not None else eff_k
         if self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             cand_ids_all, cand_sc_all = pq4d_c16_topk_dense_fastscan(
@@ -4280,6 +4326,9 @@ class CompressedVPackIndex:
                 pack_sign_bits_u32(q_rot), np.sqrt(q_sq), q_const, self.codes_u32, self.norms_f16, self.dim,
                 k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
             )
+        if packed is not None:
+            rr_i, rr_s = packed.topk(q2, cand_ids_all, k, mx=None, backend=cpu_backend)
+            return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
         if rr_store is None:
             if eff_k == k:
                 return (cand_ids_all[0], cand_sc_all[0]) if was_1d else (cand_ids_all, cand_sc_all)
@@ -4724,6 +4773,8 @@ class CompressedVPackIndex:
         strict in-scan filtering (0 leaked disallowed docs). When `q_neg is None`, `neg_weight == 0.0`,
         or `q_neg` is empty, delegates to the zero-overhead bit-identical `search_maxsim` path.
         """
+        if self.rerank_packed10 is not None:
+            raise ValueError("packed10 refinement supports dense search only")
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
@@ -4935,6 +4986,8 @@ class CompressedVPackIndex:
         siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Multi-Vector `MaxSim` (or opt-in `DC-MaxSim` when `q_neg` is given) returning `(top_k_docs, top_k_scores)`."""
+        if self.rerank_packed10 is not None:
+            raise ValueError("packed10 refinement supports dense search only")
         if self.codec == "e8q_c4":
             raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
@@ -5355,6 +5408,8 @@ class CompressedVPackIndex:
         """Reconstruct a unit-L2 float32 vector for window/vector index `vidx`."""
         if vidx < 0 or vidx >= self.num_vectors:
             raise IndexError(f"vidx={vidx} out of range [0, {self.num_vectors})")
+        if self.rerank_packed10 is not None:
+            return l2_normalize_f32(self.rerank_packed10.reconstruct(vidx))
         if self.rerank_fp16 is not None:
             return l2_normalize_f32(self.rerank_fp16[vidx].astype(np.float32))
         if self.codec == "gw1b_fwht":
@@ -5414,6 +5469,7 @@ def write_vpack_v3(
     doc_offsets: np.ndarray | Sequence[int] | None = None,
     fwht_seed: int = DEFAULT_FWHT_SEED,
     include_rerank_fp16: bool = True,
+    rerank_precision: Literal["fp16", "packed10"] | None = None,
     rerank_sidecar: bool = False,
     pq_iters: int = 12,
     l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
@@ -5440,6 +5496,13 @@ def write_vpack_v3(
 
     if isinstance(vectors, CompressedVPackIndex):
         cidx = vectors
+        if rerank_precision not in (None, "fp16", "packed10"):
+            raise ValueError(f"Unsupported rerank_precision {rerank_precision!r}")
+        if (rerank_precision == "packed10" and cidx.rerank_packed10 is None) or (
+            rerank_precision == "fp16" and cidx.rerank_packed10 is not None
+        ):
+            raise ValueError("rerank_precision disagrees with the built index")
+
         eff_codec = cidx.codec
         if l5_compand_mode is not None:
             eff_l5_cm_arg = validate_l5_r4_compand_mode(l5_compand_mode)
@@ -5466,6 +5529,7 @@ def write_vpack_v3(
             doc_offsets=doc_offsets,
             fwht_seed=fwht_seed,
             include_rerank_fp16=include_rerank_fp16,
+            rerank_precision=rerank_precision,
             pq_iters=pq_iters,
             l5_encoder=l5_encoder,
             l5_compand_mode=applied_l5_cm,
@@ -5562,6 +5626,24 @@ def write_vpack_v3(
             sections.append(("rerank_f16", rr_bytes))
             has_inline_rerank = True
 
+    packed_digest: str | None = None
+    if cidx.rerank_packed10 is not None and (include_rerank_fp16 or rerank_precision == "packed10"):
+        payload = cidx.rerank_packed10.payload()
+        hex_digest = hashlib.sha256(payload).hexdigest()
+        packed_digest = "sha256:" + hex_digest
+        if rerank_sidecar:
+            # A content-addressed sibling keeps the previous index readable until replacement.
+            sidecar_name = f"{target.stem}.{hex_digest}.p10"
+            sc_tmp = _mk_tmp_path(target.parent, f".{target.name}.")
+            try:
+                sc_tmp.write_bytes(payload)
+                os.replace(sc_tmp, target.parent / sidecar_name)
+            finally:
+                sc_tmp.unlink(missing_ok=True)
+            sidecar_sha256 = packed_digest
+        else:
+            sections.append(("rerank_p10", payload))
+
     sections.append(("rid_offsets_u32", rid_offsets.tobytes()))
     sections.append(("rids_u32", rids_u32.tobytes()))
     sections.append(("rid_to_vidx_u32", rid_to_vidx.tobytes()))
@@ -5590,6 +5672,9 @@ def write_vpack_v3(
         "builtAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sections": {},
     }
+    if packed_digest is not None:
+        base_header["rerankPrecision"] = "packed10"
+        base_header["packed10Sha256"] = packed_digest
     if eff_vector_space is not None:
         base_header["vectorSpace"] = eff_vector_space
     if eff_codec == "l5_r4" and cidx.l5_compand_mode != "none":
@@ -5860,6 +5945,7 @@ def open_vpack_v3(
     sb_view: np.ndarray | None = None
     doc_offs_view: np.ndarray | None = None
     rerank_view: np.ndarray | None = None
+    packed_view: _vpack_packed10.Packed10 | None = None
     cidx: CompressedVPackIndex | None = None
 
     try:
@@ -6053,6 +6139,30 @@ def open_vpack_v3(
         if "rerank_f16" in secs:
             off_rerank = _checked_section("rerank_f16", n_vecs * dim * 2, align=2)
 
+        precision = header.get("rerankPrecision")
+        packed_digest = header.get("packed10Sha256")
+        off_packed = None
+        if precision == "packed10":
+            if (codec != "pq4d_c16" or off_doc_offs is not None or header.get("multiVector") is not False
+                or n_docs != n_vecs or off_rerank is not None or header.get("hasRerankFp16") is not False):
+                raise ValueError("packed10 refinement requires a dense PQ4D index without FP16 refinement")
+            if not isinstance(packed_digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", packed_digest) is None:
+                raise ValueError("Missing or invalid packed10 digest")
+            external = header.get("rerankSidecar")
+            if ("rerank_p10" in secs) == (external is not None):
+                raise ValueError("packed10 refinement requires exactly one inline or external payload")
+            if external is None:
+                size = n_vecs * (dim + dim // 4 + 2)
+                off_packed = _checked_section("rerank_p10", size, align=2)
+                if secs["rerank_p10"]["nbytes"] != size:
+                    raise ValueError("Incorrect packed10 section length")
+            elif (not isinstance(external, str) or Path(external).name != external
+                  or not external.endswith("." + packed_digest[7:] + ".p10")
+                  or header.get("rerankSidecarSha256") != packed_digest):
+                raise ValueError("Invalid packed10 sidecar identity")
+        elif precision is not None or "rerank_p10" in secs or packed_digest is not None:
+            raise ValueError("Unknown or inconsistent vpack rerank precision")
+
         # Validate any extra/unrecognized declared sections so none collide with the header or exceed EOF.
         for sec_name, sec_meta in secs.items():
             if not isinstance(sec_name, str):
@@ -6107,7 +6217,13 @@ def open_vpack_v3(
                 raise ValueError("vpack v3 doc_offsets_i32 endpoints or monotonicity invalid")
 
         sidecar_name = header.get("rerankSidecar")
-        if off_rerank is not None:
+        if precision == "packed10":
+            if off_packed is not None:
+                packed_view = _vpack_packed10.load_buffer(mm, off_packed, n_vecs, dim, packed_digest)
+            elif load_rerank_sidecar:
+                packed_view, rerank_file, rerank_mm = _vpack_packed10.open_external(
+                    resolved.parent / sidecar_name, n_vecs, dim, packed_digest)
+        elif off_rerank is not None:
             rerank_view = np.frombuffer(mm, dtype=np.float16, count=n_vecs * dim, offset=off_rerank).reshape(
                 n_vecs, dim
             )
@@ -6152,6 +6268,7 @@ def open_vpack_v3(
             scale_bias_f16=sb_view,
             doc_offsets_i32=doc_offs_view,
             rerank_fp16=rerank_view,
+            rerank_packed10=packed_view,
             rerank_sidecar_name=sidecar_name if isinstance(sidecar_name, str) else None,
             vector_space=vector_space,
             l5_compand_mode=l5_compand_mode,
@@ -6181,6 +6298,7 @@ def open_vpack_v3(
         sb_view = None
         doc_offs_view = None
         rerank_view = None
+        packed_view = None
         if rerank_mm is not None:
             with contextlib.suppress(BufferError):
                 rerank_mm.close()
