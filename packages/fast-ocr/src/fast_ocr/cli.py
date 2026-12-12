@@ -151,7 +151,8 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
     )
     p.add_argument(
         "--strict-markdown-grammar",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Enable opt-in JIT `llguidance` column-count lock during VLM table decoding",
     )
     p.add_argument(
@@ -237,6 +238,10 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         action="store_true",
         help="Disable per-PDF bounded cross-page SessionSuffixTree speculative drafting (fs-xg7a)",
     )
+    p.add_argument(
+        "--cross-page-suffix", dest="no_cross_page_suffix", action="store_false",
+        default=argparse.SUPPRESS, help="Enable cross-page suffix lookup within one PDF",
+    )
     p.add_argument("--max-tokens", type=int, default=8192, help="Maximum generated tokens per page for VLM backend")
     p.add_argument("--vocab-size", type=int, default=None, help="Optional pruned output vocab size for VLM")
     p.add_argument(
@@ -301,6 +306,10 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         "--no-strip-headers-footers",
         action="store_true",
         help="Disable single-page and cross-page running header/footer stripping (preserves printed page codes)",
+    )
+    p.add_argument(
+        "--strip-headers-footers", dest="no_strip_headers_footers", action="store_false",
+        default=argparse.SUPPRESS, help="Strip running headers and footers",
     )
     p.add_argument(
         "--escalate-qwen4",
@@ -955,13 +964,18 @@ def _cmd_convert_x4v(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """Create the `fast-ocr` CLI argument parser."""
+    from fast_shared.workload_scenarios import ScenarioArgumentParser
+
     parser = argparse.ArgumentParser(
         prog="fast-ocr",
         description="Zero-training Apple Silicon OCR (`AppleVisionOCR` + `FastOvisOCREngine` + `AutoOCRPipeline`)",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=ScenarioArgumentParser)
 
-    p_run = sub.add_parser("run", help="Run OCR on image(s), PDF(s), or a directory")
+    p_run = sub.add_parser(
+        "run", help="Run OCR on image(s), PDF(s), or a directory",
+        scenario_command="fast-ocr run",
+    )
     p_run.add_argument("inputs", nargs="+", help="Image file(s), PDF file(s), or directory")
     _add_shared_ocr_args(p_run, allow_all_backend=False)
     p_run.add_argument("--out", default=None, help="Output file or directory path")

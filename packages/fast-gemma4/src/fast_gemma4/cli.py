@@ -1148,9 +1148,11 @@ def _cmd_compile_playbook(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from fast_shared.workload_scenarios import ScenarioArgumentParser
+
     p = argparse.ArgumentParser(prog="gemma4", description="Apple Silicon (M4 / M5+) fast-gemma4 CLI (E2B / E4B)")
     p.add_argument("--home", default=None, help="Override FAST_GEMMA4_HOME directory")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=ScenarioArgumentParser)
 
     sw = sub.add_parser("setup-weights", help="Stage tokenizer + prebuilt vocab remap/Early14 ANE (or build from source with --from-source)")
     sw.add_argument("--model-dir", default=None)
@@ -1166,7 +1168,11 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--from-source", action="store_true", help="Compile Core ML ANE bundles locally via build_ane_models.py")
     sa.set_defaults(func=_cmd_setup_ane)
 
-    gn = sub.add_parser("generate", help="Generate structured JSON or text from a single prompt")
+    gn = sub.add_parser(
+        "generate",
+        help="Generate structured JSON or text from a single prompt",
+        scenario_command="gemma4 generate",
+    )
     _add_model_args(gn)
     gn.add_argument("prompt", nargs="?", default="Summarize this item as JSON.")
     gn.add_argument("--system", default=None)
