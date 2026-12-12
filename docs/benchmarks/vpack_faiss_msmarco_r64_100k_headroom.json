@@ -1,0 +1,240 @@
+{
+  "source_url": "https://huggingface.co/datasets/CohereLabs/beir-embed-english-v3",
+  "dataset": {
+    "dataset": "CohereLabs/beir-embed-english-v3",
+    "subset": "msmarco",
+    "revision": "f018922a46a51388348a307ec2fef28019a33026",
+    "model": "embed-english-v3.0",
+    "documents": 100000,
+    "queries": 1000,
+    "dimensions": 1024,
+    "corpus_selection": "First 100000 rows of msmarco/corpus/0000.parquet",
+    "query_selection": "1000 distinct rows from msmarco/queries/dev.parquet, NumPy default_rng(64), sorted in original order",
+    "document_ids_sha256": "de287f6fd2459640affb0974c614163c897371fdc0d2e7464860bf61db6edcc1",
+    "query_ids_sha256": "5a3d8610957ee7cb64409c846f703293c23a38be1745a528688b73b97b19fde0",
+    "ground_truth": "Brute-force inner product over all L2-normalized FP32 vectors, accumulated in float64, ties broken by corpus row",
+    "fp32_reference_sample_hits": 320,
+    "fp32_reference_sample_slots": 320,
+    "sha256": {
+      "corpus.npy": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+      "gt_ids.npy": "33c08475eef17a89a4a742444c3256235e877c8dd4a9ae16965d1fc913520a77",
+      "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+    }
+  },
+  "method": "CPU-only dense search. Vpack pq4d_c16 uses FastScan and native FP16 reranking at R=64. FAISS IndexPQFastScan(1024,256,4,inner product) plus IndexRefineFlat; training uses the first 16384 passages. Calibrate adjacent FAISS rerank depths on these queries. Mix whole 1000-query batches in exact proportions so total FP32-reference top-ten hits match vpack. Five warmed paired repetitions. Every block runs A-B-B-A, rotated depth schedule each repetition, both legs timed inside the engine process. Throughput is total queries divided by total search time per engine per repetition. Index building, I/O, calibration, worker launch and interprocess communication are outside timings.",
+  "batch_queries": 1000,
+  "threads": 4,
+  "default_admission": "headroom",
+  "prep_script_sha256": "08540a798040535da0554e8739d20f9e367325a1cdfa4fa95408c06fe8eb8a94",
+  "driver_sha256": "c59d00a39aeb80ff47adbd6616d71657ebc5fea29e24d804dfe398aa18be8f72",
+  "results": [
+    {
+      "chip": "M4 Pro",
+      "job": "job-3244cad1c2b0",
+      "prep_job": "job-226fa0f79492",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "environment": {
+        "faiss": "1.16.1",
+        "macos": "26.6",
+        "python": "3.13.14",
+        "numpy": "2.5.5",
+        "cpu_backend": "neon",
+        "benchmark_sha256": "05a897716da10632fa261b7af15a50a44341e8896f1d4765ae9b60f49dded983",
+        "kernels_sha256": "2594ef38352c7a58264024eaac42082d7fe37681fedb1b54c9528b7c49e81a9d",
+        "inputs": {
+          "corpus.npy": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+          "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f",
+          "gt_ids.npy": "33c08475eef17a89a4a742444c3256235e877c8dd4a9ae16965d1fc913520a77"
+        }
+      },
+      "worker": {
+        "quiesce_mode": "headroom",
+        "duration_sec": 17.484817374992417,
+        "queue_wait_sec": 0.467,
+        "attempt": 1,
+        "quiescence_contenders_start": 2,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0,
+        "valid_row61": false,
+        "requested_cpu_cores": 4,
+        "cpu_util_start_pct": null
+      },
+      "matched_recall_at_10": 0.9951,
+      "matching": {
+        "low": 55,
+        "high": 56,
+        "low_hits": 9946,
+        "high_hits": 9953,
+        "at64": 9968,
+        "target_hits": 9951,
+        "low_batches": 2,
+        "high_batches": 5,
+        "schedule": [
+          55,
+          56,
+          56,
+          55,
+          56,
+          56,
+          56
+        ]
+      },
+      "paired_repetitions": [
+        {
+          "rep": 1,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1314606710,
+          "faiss_ns": 1418832916,
+          "vpack_qps": 10649.572905344443,
+          "faiss_qps": 9867.264737182062,
+          "vpack_over_faiss": 1.079283184246032
+        },
+        {
+          "rep": 2,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1297507043,
+          "faiss_ns": 1406444462,
+          "vpack_qps": 10789.922163066054,
+          "faiss_qps": 9954.179050974855,
+          "vpack_over_faiss": 1.083959019403951
+        },
+        {
+          "rep": 3,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1268893124,
+          "faiss_ns": 1368022540,
+          "vpack_qps": 11033.238131094167,
+          "faiss_qps": 10233.74951117399,
+          "vpack_over_faiss": 1.0781227466088783
+        },
+        {
+          "rep": 4,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1398781620,
+          "faiss_ns": 1468788249,
+          "vpack_qps": 10008.710294606244,
+          "faiss_qps": 9531.666671170378,
+          "vpack_over_faiss": 1.0500482905973558
+        },
+        {
+          "rep": 5,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1259938124,
+          "faiss_ns": 1361343206,
+          "vpack_qps": 11111.656781646841,
+          "faiss_qps": 10283.960678171556,
+          "vpack_over_faiss": 1.0804841762213395
+        }
+      ],
+      "vpack_median_qps": 10789.922163066054,
+      "faiss_median_qps": 9954.179050974855,
+      "median_paired_ratio": 1.079283184246032,
+      "paired_wins": 5
+    },
+    {
+      "chip": "M5",
+      "job": "job-0f82b837aabd",
+      "prep_job": "job-54e03fc87251",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "environment": {
+        "faiss": "1.16.1",
+        "macos": "27.2.1",
+        "python": "3.13.18",
+        "numpy": "2.5.5",
+        "cpu_backend": "neon",
+        "benchmark_sha256": "05a897716da10632fa261b7af15a50a44341e8896f1d4765ae9b60f49dded983",
+        "kernels_sha256": "2594ef38352c7a58264024eaac42082d7fe37681fedb1b54c9528b7c49e81a9d",
+        "inputs": {
+          "corpus.npy": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+          "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f",
+          "gt_ids.npy": "33c08475eef17a89a4a742444c3256235e877c8dd4a9ae16965d1fc913520a77"
+        }
+      },
+      "worker": {
+        "quiesce_mode": "headroom",
+        "duration_sec": 17.434178708004765,
+        "queue_wait_sec": 2.9,
+        "attempt": 1,
+        "quiescence_contenders_start": 0,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0,
+        "valid_row61": false,
+        "requested_cpu_cores": 4,
+        "cpu_util_start_pct": 13.19
+      },
+      "matched_recall_at_10": 0.9951,
+      "matching": {
+        "low": 55,
+        "high": 56,
+        "low_hits": 9946,
+        "high_hits": 9953,
+        "at64": 9968,
+        "target_hits": 9951,
+        "low_batches": 2,
+        "high_batches": 5,
+        "schedule": [
+          55,
+          56,
+          56,
+          55,
+          56,
+          56,
+          56
+        ]
+      },
+      "paired_repetitions": [
+        {
+          "rep": 1,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1301184835,
+          "faiss_ns": 1434594000,
+          "vpack_qps": 10759.42450558917,
+          "faiss_qps": 9758.858603897688,
+          "vpack_over_faiss": 1.1025289885122278
+        },
+        {
+          "rep": 2,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1348072541,
+          "faiss_ns": 1498214751,
+          "vpack_qps": 10385.197809618467,
+          "faiss_qps": 9344.45478570782,
+          "vpack_over_faiss": 1.1113754678873768
+        },
+        {
+          "rep": 3,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1347537501,
+          "faiss_ns": 1512265752,
+          "vpack_qps": 10389.32125422163,
+          "faiss_qps": 9257.632120204227,
+          "vpack_over_faiss": 1.122243908520361
+        },
+        {
+          "rep": 4,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1357988374,
+          "faiss_ns": 1510391541,
+          "vpack_qps": 10309.36661023285,
+          "faiss_qps": 9269.119708344553,
+          "vpack_over_faiss": 1.1122271515116815
+        },
+        {
+          "rep": 5,
+          "queries_per_engine": 14000,
+          "vpack_ns": 1363776582,
+          "faiss_ns": 1512331667,
+          "vpack_qps": 10265.611086728573,
+          "faiss_qps": 9257.228626159555,
+          "vpack_over_faiss": 1.1089291948261362
+        }
+      ],
+      "vpack_median_qps": 10385.197809618467,
+      "faiss_median_qps": 9269.119708344553,
+      "median_paired_ratio": 1.1113754678873768,
+      "paired_wins": 5
+    }
+  ]
+}

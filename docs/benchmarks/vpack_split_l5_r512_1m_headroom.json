@@ -1,0 +1,376 @@
+{
+  "dataset": "Cohere MS MARCO, one global index of 1,000,000 1024-dimensional passages and 1,000 dev queries",
+  "target_hits": 9951,
+  "top10_slots": 10000,
+  "method": "Four threads and headroom. Five warmed single-query rounds per arm. Split and full alternate order within the same Metal job. FAISS CPU runs in a separate job. Refinement depth calibrated on the same queries that are timed. p50 and p99 reported as medians of per-round percentiles. L5 uses B2_4x2 uniform single-alpha and FP16 vector refinement; FAISS uses IndexPQFastScan + IndexRefineFlat FP32. Timers include scoring, selection, refinement and host result IDs. They exclude build, calibration, query embedding, and validation.",
+  "inputs": {
+    "corpus.npy": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+    "gt_ids.npy": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4",
+    "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+  },
+  "results": {
+    "M4 Pro": {
+      "l5": {
+        "engine": "Metal uniform L5",
+        "split_shortlist": 512,
+        "calibration": {
+          "split": {
+            "hits": 9951,
+            "low_depth": 17,
+            "high_depth": 18,
+            "high_queries": 81,
+            "seed": 64,
+            "candidate_coverage": 10000
+          },
+          "full": {
+            "hits": 9951,
+            "low_depth": 17,
+            "high_depth": 18,
+            "high_queries": 81,
+            "seed": 64,
+            "candidate_coverage": 10000
+          }
+        },
+        "rounds": [
+          {
+            "split": {
+              "hits": 9951,
+              "p50_ms": 1.925812,
+              "p99_ms": 2.1249493399999997
+            },
+            "full": {
+              "hits": 9951,
+              "p50_ms": 3.2450415,
+              "p99_ms": 3.52139917
+            }
+          },
+          {
+            "full": {
+              "hits": 9951,
+              "p50_ms": 3.2453960000000004,
+              "p99_ms": 3.44524575
+            },
+            "split": {
+              "hits": 9951,
+              "p50_ms": 1.8937914999999998,
+              "p99_ms": 2.10142084
+            }
+          },
+          {
+            "split": {
+              "hits": 9951,
+              "p50_ms": 1.9000625,
+              "p99_ms": 2.08002583
+            },
+            "full": {
+              "hits": 9951,
+              "p50_ms": 3.3510004999999996,
+              "p99_ms": 5.405697419999999
+            }
+          },
+          {
+            "full": {
+              "hits": 9951,
+              "p50_ms": 3.409917,
+              "p99_ms": 3.60946
+            },
+            "split": {
+              "hits": 9951,
+              "p50_ms": 1.9139995,
+              "p99_ms": 2.13839482
+            }
+          },
+          {
+            "split": {
+              "hits": 9951,
+              "p50_ms": 1.9110624999999999,
+              "p99_ms": 2.10208467
+            },
+            "full": {
+              "hits": 9951,
+              "p50_ms": 3.5559585,
+              "p99_ms": 3.804135
+            }
+          }
+        ],
+        "summary": {
+          "split": {
+            "p50_ms": 1.9110624999999999,
+            "p99_ms": 2.10208467
+          },
+          "full": {
+            "p50_ms": 3.3510004999999996,
+            "p99_ms": 3.60946
+          }
+        },
+        "job_id": "job-0520aa92245c",
+        "bundle_id": "e33f3def212b816c3165d2329c0aaa3bd016269e28bdd1e63629359f13a1a1ca",
+        "worker": {
+          "quiesce_mode": "headroom",
+          "swap_delta_mib": 0.0,
+          "peak_phys_footprint_mib": 5614.958,
+          "thermal_state_start": "nominal",
+          "thermal_state_end": "nominal",
+          "queue_wait_sec": 0.39
+        },
+        "cpu_cores": 4,
+        "cpu_threads": 4
+      },
+      "faiss": {
+        "engine": "FAISS CPU PQ FastScan + RefineFlat",
+        "version": "1.16.1",
+        "rounds": [
+          {
+            "hits": 9951,
+            "p50_ms": 4.7445005,
+            "p99_ms": 6.851624829999999
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.848812,
+            "p99_ms": 12.036431489999984
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.867042,
+            "p99_ms": 8.587657589999997
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.694729000000001,
+            "p99_ms": 5.9011090799999995
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.8256250000000005,
+            "p99_ms": 5.88203467
+          }
+        ],
+        "summary": {
+          "faiss": {
+            "p50_ms": 4.8256250000000005,
+            "p99_ms": 6.851624829999999
+          }
+        },
+        "job_id": "job-1fa545f7fe99",
+        "bundle_id": "5fd4a643df19c41888c969ebfee1eec5fefe359c10345e9882b21e384e7f29e9",
+        "worker": {
+          "quiesce_mode": "headroom",
+          "swap_delta_mib": 0.0,
+          "peak_phys_footprint_mib": 4215.141,
+          "thermal_state_start": "nominal",
+          "thermal_state_end": "nominal",
+          "queue_wait_sec": 0.238
+        },
+        "cpu_cores": 4,
+        "cpu_threads": 4
+      },
+      "faiss_original_build": {
+        "engine": "FAISS CPU PQ FastScan + RefineFlat",
+        "version": "1.16.1",
+        "rounds": [
+          {
+            "hits": 9951,
+            "p50_ms": 4.6080000000000005,
+            "p99_ms": 5.49739634
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.5431045,
+            "p99_ms": 5.323574669999999
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.684646,
+            "p99_ms": 5.351152079999999
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.585103999999999,
+            "p99_ms": 5.27362583
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 4.5248539999999995,
+            "p99_ms": 5.20825875
+          }
+        ],
+        "summary": {
+          "faiss": {
+            "p50_ms": 4.585103999999999,
+            "p99_ms": 5.323574669999999
+          }
+        },
+        "job_id": "job-5b06411f8d39",
+        "bundle_id": "231b0c0cb743a3aa61b77c601e0227ac2269511948d9497777d263975cb4f4e7",
+        "worker": {
+          "quiesce_mode": "headroom",
+          "swap_delta_mib": 0.0,
+          "peak_phys_footprint_mib": 10050.057,
+          "thermal_state_start": "nominal",
+          "thermal_state_end": "nominal",
+          "queue_wait_sec": 0.156
+        },
+        "cpu_cores": 4,
+        "cpu_threads": 4
+      }
+    },
+    "M5": {
+      "l5": {
+        "engine": "Metal uniform L5",
+        "split_shortlist": 512,
+        "calibration": {
+          "split": {
+            "hits": 9951,
+            "low_depth": 17,
+            "high_depth": 18,
+            "high_queries": 81,
+            "seed": 64,
+            "candidate_coverage": 10000
+          },
+          "full": {
+            "hits": 9951,
+            "low_depth": 17,
+            "high_depth": 18,
+            "high_queries": 81,
+            "seed": 64,
+            "candidate_coverage": 10000
+          }
+        },
+        "rounds": [
+          {
+            "split": {
+              "hits": 9951,
+              "p50_ms": 2.9017085,
+              "p99_ms": 3.07188042
+            },
+            "full": {
+              "hits": 9951,
+              "p50_ms": 4.5735,
+              "p99_ms": 5.02222575
+            }
+          },
+          {
+            "full": {
+              "hits": 9951,
+              "p50_ms": 4.599270499999999,
+              "p99_ms": 5.056687499999999
+            },
+            "split": {
+              "hits": 9951,
+              "p50_ms": 2.9641875,
+              "p99_ms": 3.6017115
+            }
+          },
+          {
+            "split": {
+              "hits": 9951,
+              "p50_ms": 2.948729,
+              "p99_ms": 3.13202018
+            },
+            "full": {
+              "hits": 9951,
+              "p50_ms": 4.6015415,
+              "p99_ms": 5.306035659999999
+            }
+          },
+          {
+            "full": {
+              "hits": 9951,
+              "p50_ms": 4.7621459999999995,
+              "p99_ms": 5.28095884
+            },
+            "split": {
+              "hits": 9951,
+              "p50_ms": 3.003333,
+              "p99_ms": 3.3978306599999994
+            }
+          },
+          {
+            "split": {
+              "hits": 9951,
+              "p50_ms": 2.9682085000000002,
+              "p99_ms": 3.14159934
+            },
+            "full": {
+              "hits": 9951,
+              "p50_ms": 4.6272079999999995,
+              "p99_ms": 5.16907875
+            }
+          }
+        ],
+        "summary": {
+          "split": {
+            "p50_ms": 2.9641875,
+            "p99_ms": 3.14159934
+          },
+          "full": {
+            "p50_ms": 4.6015415,
+            "p99_ms": 5.16907875
+          }
+        },
+        "job_id": "job-1879b6318cc2",
+        "bundle_id": "e33f3def212b816c3165d2329c0aaa3bd016269e28bdd1e63629359f13a1a1ca",
+        "worker": {
+          "quiesce_mode": "headroom",
+          "swap_delta_mib": 0.0,
+          "peak_phys_footprint_mib": 5549.755,
+          "thermal_state_start": "nominal",
+          "thermal_state_end": "nominal",
+          "queue_wait_sec": 1143.091
+        },
+        "cpu_cores": 4,
+        "cpu_threads": 4
+      },
+      "faiss": {
+        "engine": "FAISS CPU PQ FastScan + RefineFlat",
+        "version": "1.16.1",
+        "rounds": [
+          {
+            "hits": 9951,
+            "p50_ms": 9.6906665,
+            "p99_ms": 9.74792242
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 8.463353999999999,
+            "p99_ms": 9.728544909999998
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 7.46425,
+            "p99_ms": 7.51560009
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 6.650062999999999,
+            "p99_ms": 6.75081083
+          },
+          {
+            "hits": 9951,
+            "p50_ms": 6.6484795000000005,
+            "p99_ms": 6.695445
+          }
+        ],
+        "summary": {
+          "faiss": {
+            "p50_ms": 7.46425,
+            "p99_ms": 7.51560009
+          }
+        },
+        "job_id": "job-7e741cb3cf95",
+        "bundle_id": "5fd4a643df19c41888c969ebfee1eec5fefe359c10345e9882b21e384e7f29e9",
+        "worker": {
+          "quiesce_mode": "headroom",
+          "swap_delta_mib": 0.0,
+          "peak_phys_footprint_mib": 4211.75,
+          "thermal_state_start": "nominal",
+          "thermal_state_end": "nominal",
+          "queue_wait_sec": 1152.131
+        },
+        "cpu_cores": 4,
+        "cpu_threads": 4
+      }
+    }
+  }
+}

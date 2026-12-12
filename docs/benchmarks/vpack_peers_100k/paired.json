@@ -1,0 +1,538 @@
+[
+  {
+    "chip": "M5",
+    "job": "job-bffaefff82e7",
+    "status": "ok",
+    "arm": "faiss",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 200,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9922,
+    "slots": 10000,
+    "low": 47,
+    "high": 48,
+    "low_hits": 9917,
+    "high_hits": 9922,
+    "low_batches": 0,
+    "high_batches": 1,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 2000,
+        "vpack_ns": 119895583,
+        "peer_ns": 229837082,
+        "vpack_qps": 16681.18165787642,
+        "peer_qps": 8701.816010699265,
+        "ratio": 1.9169770582791195
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 2000,
+        "vpack_ns": 95486083,
+        "peer_ns": 230468250,
+        "vpack_qps": 20945.46071179818,
+        "peer_qps": 8677.984928509675,
+        "ratio": 2.4136318378459403
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 2000,
+        "vpack_ns": 94489916,
+        "peer_ns": 235724708,
+        "vpack_qps": 21166.279796459974,
+        "peer_qps": 8484.473337432239,
+        "ratio": 2.494707562233413
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 2000,
+        "vpack_ns": 94836375,
+        "peer_ns": 242838792,
+        "vpack_qps": 21088.95452825986,
+        "peer_qps": 8235.916442872109,
+        "ratio": 2.560608121092777
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 2000,
+        "vpack_ns": 95083292,
+        "peer_ns": 245971749,
+        "vpack_qps": 21034.18968707983,
+        "peer_qps": 8131.015078483668,
+        "ratio": 2.586908213064394
+      }
+    ]
+  },
+  {
+    "chip": "M4 Pro",
+    "job": "job-0d08adf963e4",
+    "status": "ok",
+    "arm": "faiss",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 200,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9922,
+    "slots": 10000,
+    "low": 47,
+    "high": 48,
+    "low_hits": 9917,
+    "high_hits": 9922,
+    "low_batches": 0,
+    "high_batches": 1,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 2000,
+        "vpack_ns": 125522709,
+        "peer_ns": 200034958,
+        "vpack_qps": 15933.371865006515,
+        "peer_qps": 9998.25240546205,
+        "ratio": 1.59361568590748
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 2000,
+        "vpack_ns": 133424208,
+        "peer_ns": 206670875,
+        "vpack_qps": 14989.783563114723,
+        "peer_qps": 9677.22229849755,
+        "ratio": 1.5489758425247688
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 2000,
+        "vpack_ns": 148117875,
+        "peer_ns": 195550334,
+        "vpack_qps": 13502.759204451184,
+        "peer_qps": 10227.545814368183,
+        "ratio": 1.3202345361760017
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 2000,
+        "vpack_ns": 146823626,
+        "peer_ns": 195641792,
+        "vpack_qps": 13621.785910668083,
+        "peer_qps": 10222.764673919977,
+        "ratio": 1.332495302901728
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 2000,
+        "vpack_ns": 131150209,
+        "peer_ns": 194251083,
+        "vpack_qps": 15249.689766030033,
+        "peer_qps": 10295.952893091464,
+        "ratio": 1.4811343762326754
+      }
+    ]
+  },
+  {
+    "chip": "M5",
+    "job": "job-6be250d66894",
+    "status": "ok",
+    "arm": "graph",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 50,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9354,
+    "slots": 10000,
+    "low": 64,
+    "high": 65,
+    "low_hits": 9352,
+    "high_hits": 9359,
+    "low_batches": 5,
+    "high_batches": 2,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 14000,
+        "vpack_ns": 466524168,
+        "peer_ns": 238091750,
+        "vpack_qps": 30009.16342666303,
+        "peer_qps": 58800.86143261999,
+        "ratio": 0.5103524454492998
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 14000,
+        "vpack_ns": 432325330,
+        "peer_ns": 203764958,
+        "vpack_qps": 32383.020444349168,
+        "peer_qps": 68706.61244903551,
+        "ratio": 0.47132320005399636
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 14000,
+        "vpack_ns": 427520916,
+        "peer_ns": 195675418,
+        "vpack_qps": 32746.935824772605,
+        "peer_qps": 71547.05554276623,
+        "ratio": 0.4576978825522539
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 14000,
+        "vpack_ns": 422512334,
+        "peer_ns": 191140668,
+        "vpack_qps": 33135.12736411619,
+        "peer_qps": 73244.48609753734,
+        "ratio": 0.45239074133158913
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 14000,
+        "vpack_ns": 422227959,
+        "peer_ns": 188262750,
+        "vpack_qps": 33157.44422315719,
+        "peer_qps": 74364.15329107856,
+        "ratio": 0.44587940231594186
+      }
+    ]
+  },
+  {
+    "chip": "M5",
+    "job": "job-6be250d66894",
+    "status": "ok",
+    "arm": "graph",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 100,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9748,
+    "slots": 10000,
+    "low": 176,
+    "high": 177,
+    "low_hits": 9746,
+    "high_hits": 9749,
+    "low_batches": 1,
+    "high_batches": 2,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 6000,
+        "vpack_ns": 249877375,
+        "peer_ns": 181926751,
+        "vpack_qps": 24011.777776999617,
+        "peer_qps": 32980.3064531175,
+        "ratio": 0.7280641194505905
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 6000,
+        "vpack_ns": 232142833,
+        "peer_ns": 181969334,
+        "vpack_qps": 25846.156534154125,
+        "peer_qps": 32972.58866705529,
+        "ratio": 0.7838679818299624
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 6000,
+        "vpack_ns": 234945625,
+        "peer_ns": 181691917,
+        "vpack_qps": 25537.82391138375,
+        "peer_qps": 33022.932990464295,
+        "ratio": 0.773336030411292
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 6000,
+        "vpack_ns": 232735875,
+        "peer_ns": 182078999,
+        "vpack_qps": 25780.29708569854,
+        "peer_qps": 32952.72949078548,
+        "ratio": 0.7823417812144347
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 6000,
+        "vpack_ns": 232441000,
+        "peer_ns": 181840625,
+        "vpack_qps": 25813.00200911199,
+        "peer_qps": 32995.92706525288,
+        "ratio": 0.78230873641053
+      }
+    ]
+  },
+  {
+    "chip": "M5",
+    "job": "job-6be250d66894",
+    "status": "ok",
+    "arm": "graph",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 200,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9922,
+    "slots": 10000,
+    "low": 461,
+    "high": 462,
+    "low_hits": 9921,
+    "high_hits": 9922,
+    "low_batches": 0,
+    "high_batches": 1,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 2000,
+        "vpack_ns": 103792750,
+        "peer_ns": 157112541,
+        "vpack_qps": 19269.16860763396,
+        "peer_qps": 12729.728558078632,
+        "ratio": 1.513714021451402
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 2000,
+        "vpack_ns": 94151792,
+        "peer_ns": 156987958,
+        "vpack_qps": 21242.29350833811,
+        "peer_qps": 12739.830656310594,
+        "ratio": 1.667392140555328
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 2000,
+        "vpack_ns": 87365499,
+        "peer_ns": 157265542,
+        "vpack_qps": 22892.331903237915,
+        "peer_qps": 12717.344019327515,
+        "ratio": 1.800087492203301
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 2000,
+        "vpack_ns": 91925375,
+        "peer_ns": 155559250,
+        "vpack_qps": 21756.77825627581,
+        "peer_qps": 12856.83750725206,
+        "ratio": 1.6922340539812863
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 2000,
+        "vpack_ns": 98136541,
+        "peer_ns": 155285000,
+        "vpack_qps": 20379.768632766463,
+        "peer_qps": 12879.54406414013,
+        "ratio": 1.5823361860695702
+      }
+    ]
+  },
+  {
+    "chip": "M4 Pro",
+    "job": "job-8de231ab0978",
+    "status": "ok",
+    "arm": "graph",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 50,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9354,
+    "slots": 10000,
+    "low": 64,
+    "high": 65,
+    "low_hits": 9352,
+    "high_hits": 9359,
+    "low_batches": 5,
+    "high_batches": 2,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 14000,
+        "vpack_ns": 607848250,
+        "peer_ns": 195012126,
+        "vpack_qps": 23032.064335136278,
+        "peer_qps": 71790.40753599086,
+        "ratio": 0.3208237022974073
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 14000,
+        "vpack_ns": 656819415,
+        "peer_ns": 195517375,
+        "vpack_qps": 21314.838873939192,
+        "peer_qps": 71604.88933528286,
+        "ratio": 0.29767295322718196
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 14000,
+        "vpack_ns": 668201333,
+        "peer_ns": 191915087,
+        "vpack_qps": 20951.76903815006,
+        "peer_qps": 72948.92871033115,
+        "ratio": 0.287211469840034
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 14000,
+        "vpack_ns": 644355125,
+        "peer_ns": 186289874,
+        "vpack_qps": 21727.149295196497,
+        "peer_qps": 75151.69611419673,
+        "ratio": 0.28911056461295315
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 14000,
+        "vpack_ns": 636615835,
+        "peer_ns": 191566417,
+        "vpack_qps": 21991.284586881193,
+        "peer_qps": 73081.70304192723,
+        "ratio": 0.3009136852525825
+      }
+    ]
+  },
+  {
+    "chip": "M4 Pro",
+    "job": "job-8de231ab0978",
+    "status": "ok",
+    "arm": "graph",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 100,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9748,
+    "slots": 10000,
+    "low": 176,
+    "high": 177,
+    "low_hits": 9746,
+    "high_hits": 9749,
+    "low_batches": 1,
+    "high_batches": 2,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 6000,
+        "vpack_ns": 351265667,
+        "peer_ns": 186611417,
+        "vpack_qps": 17081.08865646696,
+        "peer_qps": 32152.37361388237,
+        "ratio": 0.5312543596809876
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 6000,
+        "vpack_ns": 272260166,
+        "peer_ns": 180350500,
+        "vpack_qps": 22037.74458875486,
+        "peer_qps": 33268.55206944256,
+        "ratio": 0.6624197092423723
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 6000,
+        "vpack_ns": 320100541,
+        "peer_ns": 181420500,
+        "vpack_qps": 18744.110776120182,
+        "peer_qps": 33072.33747013155,
+        "ratio": 0.5667609915098519
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 6000,
+        "vpack_ns": 285608291,
+        "peer_ns": 179022627,
+        "vpack_qps": 21007.79350274534,
+        "peer_qps": 33515.316474492356,
+        "ratio": 0.6268117300558337
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 6000,
+        "vpack_ns": 291322251,
+        "peer_ns": 173035500,
+        "vpack_qps": 20595.749138297026,
+        "peer_qps": 34674.965541752994,
+        "ratio": 0.5939659583366325
+      }
+    ]
+  },
+  {
+    "chip": "M4 Pro",
+    "job": "job-8de231ab0978",
+    "status": "ok",
+    "arm": "graph",
+    "vpack_codec": "gw1b_fwht",
+    "device": "metal",
+    "query_bits": 1,
+    "rerank_top_r": 200,
+    "query_tile": 64,
+    "threads": 4,
+    "matched_hits": 9922,
+    "slots": 10000,
+    "low": 461,
+    "high": 462,
+    "low_hits": 9921,
+    "high_hits": 9922,
+    "low_batches": 0,
+    "high_batches": 1,
+    "paired_repetitions": [
+      {
+        "rep": 1,
+        "queries_per_arm": 2000,
+        "vpack_ns": 125560333,
+        "peer_ns": 137666749,
+        "vpack_qps": 15928.597449641999,
+        "peer_qps": 14527.836347758892,
+        "ratio": 1.0964191135109524
+      },
+      {
+        "rep": 2,
+        "queries_per_arm": 2000,
+        "vpack_ns": 117089417,
+        "peer_ns": 140600541,
+        "vpack_qps": 17080.96300453866,
+        "peer_qps": 14224.696333138576,
+        "ratio": 1.2007963196195606
+      },
+      {
+        "rep": 3,
+        "queries_per_arm": 2000,
+        "vpack_ns": 128261542,
+        "peer_ns": 136065666,
+        "vpack_qps": 15593.138588650369,
+        "peer_qps": 14698.785217425828,
+        "ratio": 1.0608453935475062
+      },
+      {
+        "rep": 4,
+        "queries_per_arm": 2000,
+        "vpack_ns": 108910001,
+        "peer_ns": 138393459,
+        "vpack_qps": 18363.786444185233,
+        "peer_qps": 14451.550054833155,
+        "ratio": 1.2707139631740523
+      },
+      {
+        "rep": 5,
+        "queries_per_arm": 2000,
+        "vpack_ns": 112219208,
+        "peer_ns": 140713249,
+        "vpack_qps": 17822.260873557403,
+        "peer_qps": 14213.30268623106,
+        "ratio": 1.2539141160219203
+      }
+    ]
+  }
+]
