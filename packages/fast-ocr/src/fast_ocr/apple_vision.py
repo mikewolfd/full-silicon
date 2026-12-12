@@ -784,6 +784,12 @@ _ISOLATED_DELIMITER_TEXTS: frozenset[str] = frozenset(
 )
 
 
+def _empty_scan_status(image: Image.Image) -> str:
+    """Check empty reads for visible ink. Use the Vision darkness and ink-crop speck thresholds."""
+    with image.convert("L") as gray:
+        return "ink_detected" if sum(gray.histogram()[:230]) >= 16 else "blank"
+
+
 def check_vision_vertical_ink_completeness(
     lines: Sequence[OCRLine],
     image: Image.Image,
@@ -1093,9 +1099,13 @@ def _worker_recognize_batch(args: tuple[str, int, bool, tuple[str, ...], str, tu
             {
                 "text": res.text,
                 "raw_text": res.raw_text,
+                "initial_raw_text": res.initial_raw_text,
+                "attempts": list(res.attempts),
+                "complete": res.complete,
+                "finish_reason": res.finish_reason,
                 "page_index": idx,
                 "total_ms": res.timings.total_ms,
-                "valid": res.markdown_validation.valid if res.markdown_validation else True,
+                "valid": res.complete and (res.markdown_validation is None or res.markdown_validation.valid),
             }
         )
     return out
@@ -1172,6 +1182,15 @@ class AppleVisionOCR:
                 )
             return self._engine
 
+    def _discarded_read(
+        self, lines: Sequence[OCRLine], page_index: int, rotation: int, bands: int, action: str,
+    ) -> dict[str, Any]:
+        text = "\n".join(ln.text for ln in lines)
+        return OCRResult(
+            text=text, raw_text=text, backend_used=f"apple-vision:{self.level}:b{bands}",
+            page_index=page_index, rotation_applied_cw=rotation,
+        ).attempt(action, selected=False)
+
     def _maybe_retry_banded_completeness(
         self,
         engine: Callable[[bytes, int, int], list[tuple[str, float, list[float]]]],
@@ -1182,6 +1201,9 @@ class AppleVisionOCR:
         lines: list[OCRLine],
         raw_dets: list[tuple[str, float, list[float]]],
         raw_vecs: list[tuple[float, float]] | None,
+        attempts: list[dict[str, Any]],
+        page_index: int,
+        rotation: int,
     ) -> tuple[list[OCRLine], list[tuple[str, float, list[float]]], list[tuple[float, float]] | None, int, dict[str, Any] | None]:
         """Retry with `bands=2` when `bands >= 3` drops edge or interior text strips on the page."""
         if self.bands < 3 or not lines:
@@ -1202,8 +1224,12 @@ class AppleVisionOCR:
             "orig_chars": orig_chars,
             "retry_chars": retry_chars,
         }
+        retry_lines = _dets_to_ocr_lines(dets2)
+        attempts.append(self._discarded_read(
+            lines if adopted else retry_lines, page_index, rotation, self.bands if adopted else 2, "retry_bands",
+        ))
         if adopted:
-            return _dets_to_ocr_lines(dets2), dets2, vecs2, 2, retry_meta
+            return retry_lines, dets2, vecs2, 2, retry_meta
         return lines, raw_dets, raw_vecs, self.bands, retry_meta
 
     def recognize_image(
@@ -1215,17 +1241,41 @@ class AppleVisionOCR:
     ) -> OCRResult:
         """Recognize text on one image via ANE Vision, optionally synthesizing structured Markdown."""
         t_start = time.perf_counter()
-        t_prep0 = t_start
         img = load_image(source)
+        return self._recognize_loaded(img, page_index, output_format, t_start, close_image=img is not source)
+
+    def recognize_rgb_buffer(
+        self,
+        rgb_buf: bytes | bytearray | memoryview,
+        width: int,
+        height: int,
+        *,
+        page_index: int = 0,
+        output_format: OutputFormat = "markdown",
+    ) -> OCRResult:
+        """Recognize an already EXIF-upright contiguous RGB buffer with zero PIL/tobytes copies."""
+        t_start = time.perf_counter()
+        img = Image.frombuffer("RGB", (int(width), int(height)), rgb_buf, "raw", "RGB", 0, 1)
+        return self._recognize_loaded(img, page_index, output_format, t_start, close_image=True, rgb_buf=rgb_buf)
+
+    def _recognize_loaded(
+        self, img: Image.Image, page_index: int, output_format: OutputFormat, t_start: float, *,
+        close_image: bool, rgb_buf: bytes | bytearray | memoryview | None = None,
+    ) -> OCRResult:
+        """Use the same retry and evidence rules for image and shared-buffer reads."""
+        attempts: list[dict[str, Any]] = []
+        w, h = img.size
         last_rgb_buf: bytes | bytearray | memoryview | None = None
         try:
-            w, h = img.size
             vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
             vw, vh = vis_img.size
-            last_rgb_buf = vis_img.tobytes()
-            if vis_img is not img:
-                vis_img.close()
-            prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+            if vis_img is img and rgb_buf is not None:
+                last_rgb_buf = rgb_buf
+            else:
+                last_rgb_buf = vis_img.tobytes()
+                if vis_img is not img:
+                    vis_img.close()
+            prep_ms = (time.perf_counter() - t_start) * 1000.0
 
             t_vis0 = time.perf_counter()
             engine = self._get_engine()
@@ -1234,10 +1284,14 @@ class AppleVisionOCR:
             if self.auto_orient:
                 rot_deg = _infer_rotation_cw_from_detections(raw_dets, vectors=raw_vecs)
                 if rot_deg != 0:
+                    attempts.append(self._discarded_read(
+                        _dets_to_ocr_lines(raw_dets), page_index, 0, self.bands, "retry_rotated",
+                    ))
                     rot_img = rotate_image_cw(img, rot_deg)
-                    if img is not source:
+                    if close_image:
                         img.close()
                     img = rot_img
+                    close_image = True
                     w, h = img.size
                     vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
                     vw, vh = vis_img.size
@@ -1252,16 +1306,17 @@ class AppleVisionOCR:
             retry_meta: dict[str, Any] | None = None
             if last_rgb_buf is not None:
                 lines, raw_dets, raw_vecs, used_bands, retry_meta = self._maybe_retry_banded_completeness(
-                    engine, last_rgb_buf, vw, vh, img, lines, raw_dets, raw_vecs
+                    engine, last_rgb_buf, vw, vh, img, lines, raw_dets, raw_vecs, attempts, page_index, applied_rot
                 )
             vis_ms = (time.perf_counter() - t_vis0) * 1000.0
 
             t_post0 = time.perf_counter()
             raw_text = "\n".join(ln.text for ln in lines)
             analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
+            empty_status = _empty_scan_status(img) if not raw_text.strip() else None
         finally:
             del last_rgb_buf
-            if img is not source:
+            if close_image:
                 img.close()
 
         validation = None
@@ -1285,111 +1340,15 @@ class AppleVisionOCR:
         }
         if retry_meta is not None:
             meta["vision_completeness_retry"] = retry_meta
+        if empty_status:
+            meta["empty_read"] = empty_status
+        replaced_first = applied_rot != 0 or (retry_meta and retry_meta["adopted"])
         return OCRResult(
             text=rendered,
             raw_text=raw_text,
-            backend_used=f"apple-vision:{self.level}:b{used_bands}",
-            page_index=int(page_index),
-            output_format=output_format,
-            table_mode="gfm",
-            rotation_applied_cw=applied_rot,
-            lines=tuple(lines),
-            analysis=analysis,
-            markdown_validation=validation,
-            timings=OCRTimings(
-                preprocess_ms=prep_ms,
-                apple_vision_ms=vis_ms,
-                postprocess_ms=post_ms,
-                total_ms=total_ms,
-            ),
-            metadata=meta,
-        )
-
-    def recognize_rgb_buffer(
-        self,
-        rgb_buf: bytes | bytearray | memoryview,
-        width: int,
-        height: int,
-        *,
-        page_index: int = 0,
-        output_format: OutputFormat = "markdown",
-    ) -> OCRResult:
-        """Recognize an already EXIF-upright contiguous RGB buffer with zero PIL/tobytes copies."""
-        t_start = time.perf_counter()
-        t_prep0 = t_start
-        w, h = int(width), int(height)
-        img = Image.frombuffer("RGB", (w, h), rgb_buf, "raw", "RGB", 0, 1)
-        last_rgb_buf: bytes | bytearray | memoryview | None = None
-        try:
-            vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
-            vw, vh = vis_img.size
-            if vis_img is img:
-                last_rgb_buf = rgb_buf
-            else:
-                last_rgb_buf = vis_img.tobytes()
-                vis_img.close()
-            prep_ms = (time.perf_counter() - t_prep0) * 1000.0
-
-            t_vis0 = time.perf_counter()
-            engine = self._get_engine()
-            raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, last_rgb_buf, vw, vh, bands=self.bands)
-            applied_rot = 0
-            if self.auto_orient:
-                rot_deg = _infer_rotation_cw_from_detections(raw_dets, vectors=raw_vecs)
-                if rot_deg != 0:
-                    rot_img = rotate_image_cw(img, rot_deg)
-                    img.close()
-                    img = rot_img
-                    w, h = img.size
-                    vis_img, vis_scale = self._prepare_vision_image(img, min_long_edge=self.min_long_edge)
-                    vw, vh = vis_img.size
-                    last_rgb_buf = vis_img.tobytes()
-                    if vis_img is not img:
-                        vis_img.close()
-                    raw_dets, raw_vecs = _recognize_banded_with_vectors(engine, last_rgb_buf, vw, vh, bands=self.bands)
-                    applied_rot = rot_deg
-
-            lines = _dets_to_ocr_lines(raw_dets)
-            used_bands = self.bands
-            retry_meta: dict[str, Any] | None = None
-            if last_rgb_buf is not None:
-                lines, raw_dets, raw_vecs, used_bands, retry_meta = self._maybe_retry_banded_completeness(
-                    engine, last_rgb_buf, vw, vh, img, lines, raw_dets, raw_vecs
-                )
-            vis_ms = (time.perf_counter() - t_vis0) * 1000.0
-
-            t_post0 = time.perf_counter()
-            raw_text = "\n".join(ln.text for ln in lines)
-            analysis = analyze_page_from_lines(lines, img, w, h, raw_detections=raw_dets, vectors=raw_vecs)
-        finally:
-            del last_rgb_buf
-            img.close()
-            del img
-
-        validation = None
-        if output_format == "markdown":
-            from .markdown_struct import synthesize_markdown_from_lines, validate_markdown
-
-            rendered = synthesize_markdown_from_lines(lines)
-            validation = validate_markdown(rendered, allow_html_tables=False)
-        else:
-            rendered = raw_text
-
-        post_ms = (time.perf_counter() - t_post0) * 1000.0
-        total_ms = (time.perf_counter() - t_start) * 1000.0
-        meta: dict[str, Any] = {
-            "bands": used_bands,
-            "level": self.level,
-            "language_correction": self.language_correction,
-            "vision_upscale": vis_scale,
-            **_get_macos_vision_provenance(),
-            "request_revision": getattr(engine, "revision", None),
-        }
-        if retry_meta is not None:
-            meta["vision_completeness_retry"] = retry_meta
-        return OCRResult(
-            text=rendered,
-            raw_text=raw_text,
+            initial_raw_text=attempts[0]["raw_text"] if replaced_first else raw_text,
+            attempts=tuple(attempts),
+            finish_reason="unreadable" if empty_status == "ink_detected" else "stop",
             backend_used=f"apple-vision:{self.level}:b{used_bands}",
             page_index=int(page_index),
             output_format=output_format,
@@ -1434,5 +1393,7 @@ class AppleVisionOCR:
             for local_i, item in enumerate(res_list):
                 orig_idx = worker_idx + local_i * n_workers
                 item["page_index"] = orig_idx
+                for attempt in item["attempts"]:
+                    attempt["page_index"] = orig_idx
                 ordered[orig_idx] = item
         return ordered

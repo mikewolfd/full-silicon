@@ -147,6 +147,7 @@ class _MockBatchResult:
 class _RecordingChatEngine:
     """Pure-CPU deterministic chat + multimodal mock engine tracking batch sizes & kwargs."""
 
+    supported_generation_options = {"temperature", "top_p", "seed", "reasoning_effort"}
     model_name = "mock-chat-v1"
     default_mode = "gpu"
     ane_available = False
@@ -553,6 +554,62 @@ def test_ollama_api_end_to_end_chat_generate_embed_tools_vision_and_501() -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("reason", ["length", "no_valid_token", "invalid_logits", "loop", "loop_abort", "stop"])
+def test_generation_finish_status_survives_protocol_translation(reason):
+    from fast_shared.anthropic_api import AnthropicAPIError, map_stop_reason
+    from fast_shared.ollama_api import _map_ollama_done_reason
+    from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
+
+    translated = translate_responses_request({"input": "question"}, resolved_model="q")
+    common = dict(response_id="resp_test", created_at=1, model_label="q", translated=translated, store=None)
+    text = '{"code":"ok"}' if reason == "stop" else '{"code":"'
+    payload = {"choices": [{"message": {"content": text}, "finish_reason": reason}]}
+    result = _format_nonstream_response(**common, oai_payload=payload)
+    stream = [{"choices": [{"delta": {"content": text}}]}, {"choices": [{"delta": {}, "finish_reason": reason}]}]
+    events = list(iter_responses_sse_events(**common, chat_sse_events=stream))
+    expected = {"length": "incomplete", "stop": "completed"}.get(reason, "failed")
+    assert events[-1][0] == f"response.{expected}"
+    item_status = "completed" if reason == "stop" else "incomplete"
+    assert next(e["item"] for name, e in events if name == "response.output_item.done")["status"] == item_status
+    for response in (result, events[-1][1]["response"]):
+        assert response["status"] == expected and response["output_text"] == text
+        assert response["output"][0]["status"] == item_status
+        if expected == "failed":
+            assert reason in response["error"]["message"]
+        if reason == "length":
+            assert response["incomplete_details"]["reason"] == "max_output_tokens"
+    assert _map_ollama_done_reason(reason) == reason
+    if expected == "failed":
+        with pytest.raises(AnthropicAPIError, match=reason) as caught:
+            map_stop_reason(reason)
+        assert caught.value.status == 500
+    else:
+        assert map_stop_reason(reason)[0] == ("max_tokens" if reason == "length" else "end_turn")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reason", ["error", "cancelled"])
+def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: str) -> None:
+    from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
+
+    store = ResponseStore()
+    translated = translate_responses_request({"input": "question"}, resolved_model="q", store=store)
+    common = dict(response_id="resp_error", created_at=1, model_label="q", translated=translated, store=store)
+    if stream:
+        events = [{"choices": [{"delta": {"content": "failed partial"}, "finish_reason": reason}]}]
+        list(iter_responses_sse_events(**common, chat_sse_events=events))
+    else:
+        payload = {"choices": [{"message": {"content": "failed partial"}, "finish_reason": reason}]}
+        _format_nonstream_response(**common, oai_payload=payload)
+    response = store.get("resp_error").response
+    assert response["status"] in {"failed", "cancelled"} and response["output_text"] == "failed partial"
+    with pytest.raises(ResponsesAPIError, match="Cannot continue") as caught:
+        translate_responses_request(
+            {"previous_response_id": "resp_error", "input": "continue"}, resolved_model="q", store=store
+        )
+    assert caught.value.status == 400 and caught.value.param == "previous_response_id"
+
+
 def test_openai_responses_api_streaming_tools_schema_and_previous_response_id() -> None:
     chat_eng = _RecordingChatEngine(model_name="qwen4")
     adapter = OpenAIChatAdapter(chat_eng, model_name="qwen4", default_whitespace_flexible=None)
@@ -764,6 +821,34 @@ def _poll_until(fn: Any, *, timeout: float = 5.0) -> Any:
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out polling batch completion")
         time.sleep(0.02)
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/completions"])
+@pytest.mark.parametrize("width", [1, 2, 4, 8, 16])
+def test_openai_batch_respects_nested_chat_template(tmp_path: Path, endpoint: str, width: int) -> None:
+    engine = _RecordingChatEngine()
+    mgr = BatchManager(chat_engines={"demo": engine}, storage_dir=tmp_path)
+    try:
+        records = []
+        for i in range(width * 2):
+            overrides = {"use_chat_template": True} if i % 2 else {}
+            prompt = f"item {i}"
+            content = ({"messages": [{"role": "user", "content": prompt}]}
+                       if endpoint == "/v1/chat/completions" else {"prompt": prompt})
+            body = {"model": "demo", **content, "extra_body": {"use_chat_template": False}, **overrides}
+            records.append(json.dumps({"custom_id": str(i), "method": "POST", "url": endpoint, "body": body}))
+        source = mgr.file_store.create_file("\n".join(records).encode(), filename="items.jsonl", purpose="batch")
+        job = mgr.create_openai_batch({"input_file_id": source.file_id, "endpoint": endpoint})
+        _poll_until(lambda: job if job.status in {"completed", "failed"} else None)
+        assert job.completed_count == 2 * width and job.failed_count == 0
+        assert len(engine.batch_calls) == 2
+        for call in engine.batch_calls:
+            assert call["batch_size"] == width
+            for prompt in call["prompts"]:
+                text = prompt[0]["content"] if isinstance(prompt, list) else prompt
+                assert call["kw"]["use_chat_template"] is bool(int(text.split()[-1]) % 2)
+    finally:
+        mgr.close()
 
 
 def test_openai_and_anthropic_native_batches_use_true_hardware_batching() -> None:
@@ -1329,6 +1414,36 @@ def test_local_batch_pins_node_and_cleans_input_on_submit_failure(tmp_path: Path
     assert not list(tmp_path.glob("fw_chunk_*"))
 
 
+@pytest.mark.parametrize("state,reaping", [("EVICTING", None), ("UNLOADED", 123)])
+@pytest.mark.parametrize("cap,slots,estimate,measured", [(16, 1, 4, 4), (10, None, 4, 8), (10, None, 8, 4)])
+def test_gateway_reserves_capacity_until_exit(state, reaping, cap, slots, estimate, measured):
+    class Manager:
+        def __init__(self, name):
+            self.name = name
+
+        def status(self):
+            if self.name == "next":
+                return {"state": "UNLOADED"}
+            return {"state": state, "reaping_pid": reaping, "active_requests": 0,
+                    "worker_mem": {"phys_footprint_mb": measured * 1024}}
+
+        def evict_now(self, **kwargs):
+            pytest.fail("worker is already stopping")
+
+    coordinator = UmaBudgetCoordinator(max_loaded_models=slots, max_uma_bytes=cap * 1024**3)
+    for name, size in (("previous", estimate), ("next", 5)):
+        coordinator.register(ModelSpec(name, "chat", "demo", "demo:chat", approx_ram_gb=size), Manager(name))
+    with pytest.raises(CapacityExhaustedError):
+        coordinator.prepare_for_spawn("next")
+    if slots is None:
+        with pytest.raises(CapacityExhaustedError):
+            coordinator.ensure_headroom_for_external_gb(5)
+    state, reaping = "UNLOADED", None
+    coordinator.prepare_for_spawn("next")
+    coordinator.release_spawn("next")
+    coordinator.ensure_headroom_for_external_gb(5)
+
+
 def test_unified_gateway_lazy_spawn_uma_lru_swap_and_fast_worker_evict_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1698,6 +1813,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="stop, top_k"):
+        execute_batch_chunk_file(in_strict, out_strict)
+    assert not out_strict.exists()
+    supported = json.loads(in_strict.read_text(encoding="utf-8"))
+    del supported["gen_kwargs"]["top_k"], supported["gen_kwargs"]["stop"]
+    in_strict.write_text(json.dumps(supported), encoding="utf-8")
     assert execute_batch_chunk_file(in_strict, out_strict) == 0
     strict_res = json.loads(out_strict.read_text(encoding="utf-8"))
     assert strict_res["items"][0]["text"] == "strict:tools=True:max=42"
@@ -1746,7 +1867,7 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         )
         assert st == 200 and json.loads(raw)["message"]["content"] == "mm-model:mm:1"
 
-        # Strict-signature engine via SubprocessIdleEngineManager with tools + top_k -> zero TypeError!
+        # Refuse unsupported controls, then prove the optional prompt-tool fallback still works.
         st, _, raw = _http_call(
             gw.host,
             gw.port,
@@ -1760,6 +1881,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
                 "messages": [{"role": "user", "content": "hello"}],
                 "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
             },
+        )
+        assert st == 400 and "top_k" in json.loads(raw)["error"]["message"]
+        st, _, raw = _http_call(
+            gw.host, gw.port, "POST", "/v1/chat/completions",
+            json_body={"model": "strict-model", "max_tokens": 24, "messages": [{"role": "user", "content": "hello"}],
+                       "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}]},
         )
         assert st == 200
         assert json.loads(raw)["choices"][0]["message"]["content"] == "strict:tools=True:max=24"

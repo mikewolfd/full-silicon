@@ -651,7 +651,7 @@ class GrammarHelper:
             get_canon_bpe_profile(self.ltok, include_other_valid=False) if self.canon_bpe_tier_a else None
         )
 
-    def new_matcher(self):
+    def new_matcher(self, *, consume_upfront: bool = True):
         m: Any = self._llguidance.LLMatcher(self.ltok, self.gram)
         if self._canon_bpe_profile is not None:
             m = CanonBPEGuardedMatcher(
@@ -659,7 +659,7 @@ class GrammarHelper:
                 CanonBPEStaticGuard(self._canon_bpe_profile, eos_token_id=self.eos_token_id),
                 enforce_dynamic=False,
             )
-        if self.upfront_ff:
+        if consume_upfront and self.upfront_ff:
             m.consume_tokens(self.upfront_ff)
         return m
 

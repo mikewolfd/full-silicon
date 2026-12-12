@@ -46,6 +46,16 @@ python scripts/setup_all.py --packages ocr --ocr-model ovisocr3
 .venv/bin/fast-ocr parquet inputs.parquet out_ocr/ --backend auto --shard-rows 64 --json
 ```
 
+## Checking a transcript
+
+Use `fast-ocr run packet.pdf --json --out pages.json` to review each source file and zero-based page index. `text` holds the chosen rendering. `raw_text` holds the selected backend output, which can include continuations or zoom crops. `initial_raw_text` preserves the first read before recovery. `attempts` keeps the other reads with their page and crop coordinates. Check `metadata` for continuation and zoom attempts, stripped headers and footers, and table repairs with the original Vision text and normalized box. Treat these files as document contents.
+
+With `--format text`, Ovis converts rectangular HTML and Markdown tables into tab-separated rows, including blank cells. Merged cells, ragged rows and incomplete markup require review. The result retains the source in `raw_text` and explains the unsupported shape in `metadata.plain_text`. To keep detected page titles on separate lines in native Markdown, use `--no-strip-headers-footers`.
+
+Check `complete` before using a page. Token limits, trimmed loops, unsupported grids, unreadable pages and incomplete selected regions can leave a partial result. The command returns exit code 2 and still supplies requested JSON. It skips incomplete transcript files. A completed read does not establish transcription accuracy.
+
+When a scan yields no text, Apple Vision and Ovis check for at least 16 pixels darker than 230 on a 0–255 grayscale. Visible ink yields `finish_reason="unreadable"`. A blank scan can complete with empty text. This simple check can flag images without words and miss very faint marks. It cannot detect every omission on a partly readable page.
+
 ## Routing and key defaults
 
 | Tier | Trigger | Behavior |

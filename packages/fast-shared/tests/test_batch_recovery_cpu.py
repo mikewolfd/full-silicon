@@ -70,7 +70,7 @@ def test_response_commit_reopen_and_delete_http(tmp_path):
 def test_snapshot_previous_and_expired_response(tmp_path):
     engine = _RecordingChatEngine(model_name="gemma4")
     store = ResponseStore()
-    store.put("resp_prior", response={}, model="gemma4",
+    store.put("resp_prior", response={"status": "completed"}, model="gemma4",
               conversation_messages=[{"role": "user", "content": "prior"}])
     with closing(manager(tmp_path, engine, response_store=store)) as mgr:
         mgr._ensure_worker_started_locked = lambda: None
@@ -89,6 +89,55 @@ def test_snapshot_previous_and_expired_response(tmp_path):
         assert mgr.response_store.get(rid) is None
     with closing(manager(tmp_path, engine, response_store=ResponseStore())) as mgr:
         assert mgr.response_store.get(rid) is None
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("state,code", [
+    ("completed", 200), ("incomplete", 200), ("failed", 400),
+    ("cancelled", 400), ("legacy", 400), ("missing", 404),
+])
+def test_previous_turn_eligibility_at_dispatch(tmp_path, state, code, reopen):
+    engine = _RecordingChatEngine(model_name="gemma4")
+    store = ResponseStore()
+    if state != "missing":
+        store.put("resp_prior", response={"status": state, "private": "do not snapshot"},
+                  model="gemma4", conversation_messages=[{"role": "user", "content": "prior"}])
+
+    def check(mgr, bid):
+        info = terminal(mgr, bid)
+        fid = info["output_file_id"] if code == 200 else info["error_file_id"]
+        response = json.loads(mgr.file_store.read_bytes(fid))["response"]
+        assert response["status_code"] == code
+        if code == 200:
+            assert len(engine.batch_calls) == 1
+            assert engine.batch_calls[0]["prompts"][0][0]["content"] == "prior"
+        else:
+            assert response["body"]["error"]["param"] == "previous_response_id"
+            assert not engine.batch_calls
+
+    with closing(manager(tmp_path, engine, response_store=store)) as mgr:
+        if reopen:
+            mgr._ensure_worker_started_locked = lambda: None
+        job = upload(mgr, [{"model": "gemma4", "previous_response_id": "resp_prior",
+                            "input": "next"}], "/v1/responses")
+        if not reopen:
+            check(mgr, job.batch_id)
+        else:
+            options = mgr.journal.get_batch(job.batch_id).options
+            if state != "missing":
+                prior = options["previous"]["resp_prior"]
+                assert prior["status"] == state and "private" not in prior
+                if state == "legacy":
+                    del prior["status"]
+                    with mgr.journal._db as db:
+                        db.execute("UPDATE batches SET options=? WHERE batch_id=?",
+                                   (json.dumps(options).encode(), job.batch_id))
+        if state != "missing":
+            assert store.get("resp_prior").response["status"] == state
+    if reopen:
+        assert not engine.batch_calls
+        with closing(manager(tmp_path, engine, response_store=ResponseStore())) as mgr:
+            check(mgr, job.batch_id)
 
 
 @pytest.mark.parametrize("issue", ["deadline", "changed", "cancel", "committed"])

@@ -62,7 +62,7 @@ class GrammarHelper(_BaseGrammarHelper):
             get_whitespace_profile(self.ltok) if self.max_whitespace_run > 0 else None
         )
 
-    def new_matcher(self):
+    def new_matcher(self, *, consume_upfront: bool = True):
         m: Any = self._llguidance.LLMatcher(self.ltok, self.gram)
         if self._canon_bpe_profile is not None:
             m = CanonBPEGuardedMatcher(
@@ -72,7 +72,7 @@ class GrammarHelper(_BaseGrammarHelper):
             )
         if self._ws_profile is not None and self.max_whitespace_run > 0:
             m = WhitespaceGuardedMatcher(m, WhitespaceGuard(self.max_whitespace_run, self._ws_profile))
-        if self.upfront_ff:
+        if consume_upfront and self.upfront_ff:
             m.consume_tokens(self.upfront_ff)
         return m
 

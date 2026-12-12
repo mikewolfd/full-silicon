@@ -881,6 +881,102 @@ class _MockGptOssEngine:
         self.tokenizer = _MockSimpleTokenizer()
 
 
+@pytest.mark.parametrize("factory", [_MockGptOssEngine, _PureNumpyGemma4Engine])
+@pytest.mark.parametrize("choices,limit", [
+    (["ok", "blue"], 11), (["ok", "blue"], 10), (["ok", "blue"], 15),
+    (["blue"], 0), (["blue"], 11), (["blue"], 15), (["blue"], 20),
+])
+def test_rolling_grammar_only_consumes_emitted_tokens(factory, choices, limit):
+    if factory is _PureNumpyGemma4Engine:
+        from fast_gemma4.grammar import GrammarHelper
+    else:
+        from fast_gpt_oss.grammar import GrammarHelper
+    from test_grammar_deepcopy_cpu import _ByteLevelTokenizerWrapper
+
+    tok = _ByteLevelTokenizerWrapper()
+    tok.decode = tok._raw.decode
+    schema = {"type": "object", "properties": {"code": {"enum": choices}},
+              "required": ["code"], "additionalProperties": False}
+    grammar = GrammarHelper(tok, schema, whitespace_flexible=False)
+    engine = factory()
+    engine.tokenizer = tok
+    engine.get_grammar = lambda *args, **kwargs: grammar
+    # Force the single choice "b" when the upfront prefix stops at {"code":".
+    b = tok.encode("b")[0]
+    if isinstance(engine, _PureNumpyGemma4Engine):
+        engine.model.new_to_old[:] = b
+    else:
+        logits = np.zeros((1, tok._raw.get_vocab_size()), dtype=np.float32)
+        logits[0, b] = 10
+        engine.model.forward_b1 = lambda *args, **kwargs: logits
+    backend = build_rolling_slot_backend(engine, max_slots=1)
+    req = backend.prepare_request("BANANA", max_tokens=limit, temperature=0, top_p=1, seed=1,
+                                  kwargs={"json_schema": schema, "whitespace_flexible": False})
+    out = backend.prefill_slots([(0, req)])[0]
+    full = '{"code":"blue"}'
+    expected = full[:limit]
+    assert out.done and out.finish_reason == ("stop" if expected == full else "length")
+    assert out.delta_text == expected and out.completion_tokens == len(tok.encode(expected))
+    assert out.token_ids == tuple(tok.encode(expected))
+    assert req.matcher.is_stopped() == (expected == full)
+    assert req.matcher.is_accepting() == (expected == full)
+    if expected != full:
+        assert req.matcher.compute_ff_tokens() == tok.encode(full[limit:])
+
+
+def test_harmony_stream_keeps_analysis_separate_and_uses_native_reserve():
+    from fast_gpt_oss.engine import FastGptOssEngine
+    from types import SimpleNamespace
+
+    class Engine(_MockGptOssEngine):
+        default_reasoning_effort = "low"
+        resolve_serving_reasoning = FastGptOssEngine.resolve_serving_reasoning
+
+        def generate_batch(
+            self, prompts, *, max_tokens, temperature, top_p, seed, reasoning_budget=None, enable_thinking=None, **kwargs
+        ):
+            assert (temperature, top_p, seed) == (0.0, 1.0, 42)
+            effort, budget = self.resolve_serving_reasoning(
+                dict(kwargs, max_tokens=max_tokens, reasoning_budget=reasoning_budget, enable_thinking=enable_thinking)
+            )
+            return SimpleNamespace(items=[SimpleNamespace(text=f"answer {budget}", reasoning=effort, finish_reason="stop")])
+
+    engine = Engine()
+    engine.tokenizer.end_token_id = 3
+    engine.tokenizer.final_channel_seq = (4, 5)
+    engine.tokenizer.analysis_stop_token_ids = {2}
+    engine.tokenizer.final_stop_token_ids = {2, 3}
+    emitted = [10, 3, 4, 5, 11, 12, 3]
+
+    def forward(toks, cache, **kwargs):
+        logits = np.zeros((1, 64), dtype=np.float32)
+        logits[0, emitted[cache["acc"]]] = 8
+        cache["acc"] += 1
+        return logits
+
+    engine.model.forward_b1 = forward
+    dispatcher = ContinuousStreamingDispatcher(engine, host_ram_gib=48, min_free_mem_gib=0)
+    try:
+        for limit in (32, 511):
+            chunks = list(dispatcher.stream_chat("question", max_tokens=limit))
+            assert "".join(c.get("reasoning", "") for c in chunks) == "[10]"
+            assert "".join(c.get("content", "") for c in chunks) == "[11][12]"
+            assert chunks[-1]["finish_reason"] == "stop"
+        chunks = list(dispatcher.stream_chat("question", max_tokens=1))
+        assert chunks[-1]["finish_reason"] == "length" and not any(c.get("content") for c in chunks)
+        chunks = list(dispatcher.stream_chat("question", max_tokens=512))
+        assert len(chunks) == 1 and chunks[0]["content"] == "answer 384"
+        chunks = list(dispatcher.stream_chat("question", max_tokens=32, enable_thinking=False))
+        assert chunks[0]["content"] == "[10]" and not any(c.get("reasoning") for c in chunks)
+        chunks = list(dispatcher.stream_chat("question", max_tokens=32, enable_thinking=True, reasoning_budget=8))
+        assert chunks[0]["reasoning"] == "low" and chunks[0]["content"] == "answer 8"
+        with pytest.raises(ValueError, match="Conflicting"):
+            dispatcher.stream_chat("question", enable_thinking=False, reasoning_budget=8)
+        assert dispatcher.admission.in_flight == 0
+    finally:
+        dispatcher.close()
+
+
 class _MockFallbackStreamEngine:
     def generate_chat_stream(self, messages: Any, **kwargs: Any) -> Iterator[dict[str, Any]]:
         max_t = int(kwargs.get("max_tokens", 4))
@@ -892,6 +988,65 @@ class _MockFallbackStreamEngine:
                 "completion_tokens": i + 1,
                 "finish_reason": "length" if i + 1 >= max_t else None,
             }
+
+
+@pytest.mark.parametrize("factory", [_MockQwen3Engine, _MockQwen4Engine, _MockGptOssEngine, _PureNumpyGemma4Engine])
+def test_slots_refuse_missing_grammar_before_output_and_release_unread_stream(factory):
+    dispatcher = ContinuousStreamingDispatcher(
+        factory(), max_concurrent_streams=1, host_ram_gib=48, min_free_mem_gib=0
+    )
+    try:
+        with pytest.raises(ValueError, match="json_schema"):
+            dispatcher.stream_chat("BANANA", json_schema={"type": "object"})
+        assert dispatcher.admission.in_flight == 0
+        dispatcher.stream_chat("early", max_tokens=8).close()
+        deadline = time.monotonic() + 2
+        while dispatcher.admission.in_flight and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert dispatcher.admission.in_flight == 0
+        assert list(dispatcher.stream_chat("reuse", max_tokens=1))
+    finally:
+        dispatcher.close()
+
+
+def test_qwen4_slots_mix_hidden_states_and_remap_single_and_multiple_rows():
+    engine = _MockQwen4Engine()
+    engine.new_to_old = np.arange(64) + 1
+
+    def mix(rows):
+        out = np.zeros_like(rows)
+        for r in range(len(out)):
+            out[r, ..., 11 + r] = 5
+        return out
+
+    def argmax(row):
+        assert len(row) == 1
+        return row, np.argmax(row)
+
+    engine.model.hyper_connection_mixer = mix
+    engine.model.lm_head_argmax = argmax
+    backend = build_rolling_slot_backend(engine, max_slots=2)
+    for count in (1, 2):
+        requests = [(i, backend.prepare_request("abc", max_tokens=1, temperature=0, top_p=1, seed=1, kwargs={}))
+                    for i in range(count)]
+        result = backend.prefill_slots(requests)
+        for i in range(count):
+            assert result[i].token_ids == (12 + i,)
+            backend.release_slot(i)
+
+
+@pytest.mark.parametrize("schema", [None, {"type": "object"}])
+def test_gemma_rolling_refuses_thinking_before_admission(schema):
+    dispatcher = ContinuousStreamingDispatcher(
+        _PureNumpyGemma4Engine(), max_concurrent_streams=1, host_ram_gib=48, min_free_mem_gib=0
+    )
+    try:
+        with pytest.raises(ValueError, match="separate thinking"):
+            dispatcher.stream_chat("question", enable_thinking=True, json_schema=schema, max_tokens=512)
+        assert dispatcher.admission.in_flight == 0
+        assert list(dispatcher.stream_chat("answer", enable_thinking=False, max_tokens=1))
+    finally:
+        dispatcher.close()
 
 
 def test_qwen3_qwen4_gpt_oss_and_fallback_rolling_backends_concurrent_isolation() -> None:

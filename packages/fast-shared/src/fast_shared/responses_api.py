@@ -21,6 +21,7 @@ from typing import Any, Callable
 from urllib.parse import unquote
 import uuid
 
+from fast_shared.serving_options import GENERATION_FAILURES
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
@@ -393,6 +394,12 @@ def translate_responses_request(
         prior_entry = store.get(prev_id)
         if prior_entry is None:
             raise ResponsesAPIError(404, f"Previous response `{prev_id}` not found", param="previous_response_id")
+        # A truncated turn can be continued. Failed, cancelled and unverified
+        # turns stay readable but cannot contribute to the next model call.
+        if prior_entry.response.get("status") not in ("completed", "incomplete"):
+            raise ResponsesAPIError(
+                400, "Cannot continue a failed, cancelled or unverified response", param="previous_response_id"
+            )
         prior_msgs = [dict(m) for m in prior_entry.conversation_messages]
         conv_root_id = prior_entry.conversation_root_id or prev_id
 
@@ -445,8 +452,11 @@ def translate_responses_request(
 
     if req.get("seed") is not None:
         oai_req["seed"] = int(req["seed"])
-    if req.get("stop") is not None:
-        oai_req["stop"] = req["stop"]
+    for key in ("stop", "top_k", "repetition_penalty", "frequency_penalty", "presence_penalty", "min_p",
+                "reasoning_effort", "reasoning_budget", "thinking_budget_tokens", "answer_max_tokens",
+                "enable_thinking", "speculative"):
+        if req.get(key) is not None:
+            oai_req[key] = req[key]
     if req.get("prompt_cache_key") is not None:
         oai_req["prompt_cache_key"] = str(req["prompt_cache_key"])
     elif conv_root_id is not None:
@@ -476,9 +486,17 @@ def translate_responses_request(
         if not isinstance(raw_reas, Mapping):
             raise ResponsesAPIError(400, "`reasoning` must be an object", param="reasoning")
         reasoning_cfg = dict(raw_reas)
+        if raw_reas.get("budget_tokens") is not None:
+            if oai_req.get("reasoning_budget", raw_reas["budget_tokens"]) != raw_reas["budget_tokens"]:
+                raise ResponsesAPIError(400, "Conflicting reasoning budgets")
+            oai_req["reasoning_budget"] = raw_reas["budget_tokens"]
         eff = raw_reas.get("effort")
         if eff is not None:
             eff_s = str(eff).strip().lower()
+            if oai_req.get("reasoning_effort", eff_s) != eff_s:
+                raise ResponsesAPIError(400, "Conflicting reasoning efforts")
+            if oai_req.get("enable_thinking") is not None and oai_req["enable_thinking"] != (eff_s != "none"):
+                raise ResponsesAPIError(400, "Conflicting reasoning and enable_thinking")
             if eff_s in ("low", "medium", "high"):
                 oai_req["enable_thinking"] = True
                 oai_req["reasoning_effort"] = eff_s
@@ -577,6 +595,27 @@ def _build_assistant_turn_for_store(
     return msg
 
 
+def _response_status(reason: str) -> str:
+    if reason in GENERATION_FAILURES:
+        return "failed"
+    return "incomplete" if reason in ("length", "max_tokens", "content_filter") else "completed"
+
+
+def _item_status(reason: str) -> str:
+    return "completed" if _response_status(reason) == "completed" else "incomplete"
+
+
+def _finished_response(reason: str, **kwargs: Any) -> dict[str, Any]:
+    status = _response_status(reason)
+    result = build_responses_object(
+        **kwargs, status=status,
+        incomplete_reason="content_filter" if reason == "content_filter" else "max_output_tokens",
+    )
+    if status == "failed":
+        result["error"] = {"code": "server_error", "message": f"Generation failed ({reason})"}
+    return result
+
+
 def _format_nonstream_response(
     *,
     response_id: str,
@@ -600,7 +639,7 @@ def _format_nonstream_response(
             {
                 "id": f"rs_{uuid.uuid4().hex[:16]}",
                 "type": "reasoning",
-                "status": "completed",
+                "status": _item_status(finish_reason),
                 "summary": [{"type": "summary_text", "text": str(reasoning)}],
             }
         )
@@ -609,7 +648,7 @@ def _format_nonstream_response(
             {
                 "id": f"msg_{uuid.uuid4().hex[:16]}",
                 "type": "message",
-                "status": "completed",
+                "status": _item_status(finish_reason),
                 "role": "assistant",
                 "content": [
                     {
@@ -631,7 +670,7 @@ def _format_nonstream_response(
             {
                 "id": f"fc_{uuid.uuid4().hex[:16]}",
                 "type": "function_call",
-                "status": "completed",
+                "status": _item_status(finish_reason),
                 "call_id": call_id,
                 "name": str(fn.get("name") or f"fn_{idx}"),
                 "arguments": args_str,
@@ -650,17 +689,15 @@ def _format_nonstream_response(
         "total_tokens": in_toks + out_toks,
     }
 
-    is_incomplete = finish_reason == "length"
-    resp_obj = build_responses_object(
+    resp_obj = _finished_response(
+        finish_reason,
         response_id=response_id,
         created_at=created_at,
         model=model_label,
-        status=("incomplete" if is_incomplete else "completed"),
         output=output,
         output_text=text,
         usage=usage_obj,
         translated=translated,
-        incomplete_reason=("max_output_tokens" if is_incomplete else None),
     )
 
     if translated.store and store is not None:
@@ -766,7 +803,7 @@ def iter_responses_sse_events(
             done_item = {
                 "id": reas_item_id,
                 "type": "reasoning",
-                "status": "completed",
+                "status": _item_status(finish_reason),
                 "summary": [{"type": "summary_text", "text": full_reas}],
             }
             final_output.append(done_item)
@@ -802,7 +839,7 @@ def iter_responses_sse_events(
             done_item = {
                 "id": msg_item_id,
                 "type": "message",
-                "status": "completed",
+                "status": _item_status(finish_reason),
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": full_text, "annotations": []}],
             }
@@ -997,7 +1034,7 @@ def iter_responses_sse_events(
             done_fc = {
                 "id": slot["id"],
                 "type": "function_call",
-                "status": "completed",
+                "status": _item_status(finish_reason),
                 "call_id": slot["call_id"],
                 "name": slot["name"],
                 "arguments": slot["arguments"],
@@ -1014,7 +1051,7 @@ def iter_responses_sse_events(
             empty_item = {
                 "id": empty_id,
                 "type": "message",
-                "status": "completed",
+                "status": _item_status(finish_reason),
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": "", "annotations": []}],
             }
@@ -1030,17 +1067,15 @@ def iter_responses_sse_events(
             "output_tokens_details": {"reasoning_tokens": 0},
             "total_tokens": prompt_tokens + completion_tokens,
         }
-        is_incomplete = finish_reason == "length"
-        final_resp = build_responses_object(
+        final_resp = _finished_response(
+            finish_reason,
             response_id=response_id,
             created_at=created_at,
             model=model_label,
-            status=("incomplete" if is_incomplete else "completed"),
             output=final_output,
             output_text=full_text,
             usage=usage_obj,
             translated=translated,
-            incomplete_reason=("max_output_tokens" if is_incomplete else None),
         )
         if translated.store and store is not None:
             stored_tcs = [
@@ -1060,7 +1095,7 @@ def iter_responses_sse_events(
             )
 
         yield _emit(
-            "response.incomplete" if is_incomplete else "response.completed",
+            f"response.{final_resp['status']}",
             {"response": final_resp},
         )
     finally:
@@ -1300,7 +1335,7 @@ def attach_responses_routes(
                         extra_headers={"Retry-After": str(retry_after)},
                     )
                     return
-                self._send_error(500, str(exc), err_type="server_error")
+                self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     ResponsesAugmentedHandler.__name__ = f"Responses{handler_cls.__name__}"
     return ResponsesAugmentedHandler

@@ -51,7 +51,8 @@ def snapshot_previous(items, store):
             key = previous.strip()
             turn = store.get(key)
             if turn:
-                snapshots[key] = dict(conversation_messages=turn.conversation_messages,
+                snapshots[key] = dict(status=turn.response.get("status"),
+                                      conversation_messages=turn.conversation_messages,
                                       conversation_root_id=turn.conversation_root_id, model=turn.model)
     return snapshots
 
@@ -102,7 +103,12 @@ class Progress:
             previous = record.options["previous"]
             self.turns = ResponseStore(max_entries=len(previous) + 128, ttl_sec=86400)
             for key, entry in previous.items():
-                self.turns.put(key, response={}, **entry)
+                # Older journals omitted the status. Never infer success from saved text.
+                self.turns.put(
+                    key, response={"status": entry.get("status")},
+                    conversation_messages=entry["conversation_messages"],
+                    conversation_root_id=entry["conversation_root_id"], model=entry["model"],
+                )
         self.local = False
         self.members: list[int] = []
         self.staged: dict[int, RowResult] = {}

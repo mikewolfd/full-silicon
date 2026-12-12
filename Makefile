@@ -298,6 +298,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_rc5q_b6_optin_cpu.py \
 		packages/fast-qwen4/tests/test_rht128_prefix_tree_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
+		packages/fast-ocr/tests/test_document_fidelity_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_docling_steals_cpu.py \
@@ -378,6 +379,7 @@ test-cpu: hw-check
 		tests/test_step7_coreml_ane_rank_mtp_wiring_cpu.py \
 		tests/test_fs_xzgh_b32_prefix_cal_ocr_cpu.py \
 		tests/test_workload_outcomes_cpu.py tests/test_workload_qualification_cpu.py \
+		tests/test_workload_routes_cpu.py tests/test_workload_scenarios_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
 		tests/test_benchmark_hardest_cpu.py \
 		tests/test_bench_lib_w10_cpu.py \
