@@ -2817,6 +2817,24 @@ class CompressedVPackIndex:
             raise ValueError(f"Expected query shape [Q, {self.dim}] or [{self.dim}], got {q.shape}")
         return l2_normalize_f32(q), was_1d
 
+    def _score_l5_split_r512_metal(self, mx: Any, bufs: dict[str, Any], q_mx: Any) -> tuple[Any, Any]:
+        """Return global row IDs and full L5 scores for the single-query sign shortlist."""
+        if "l5_sign_scan" not in bufs:
+            words = self.dim // 32
+            signs = mx.contiguous(bufs["codes"][:, words : 2 * words])
+            bias = bufs["scale_bias"][:, 1].astype(mx.float32)  # guard: allow-fp32
+            # L5 stores +1 bias for zero embeddings. The sign scorer uses a negative norm.
+            norms = mx.where(bias > 0, -1, mx.sqrt(mx.maximum(-2 * bias, 0))).astype(mx.float16)
+            mx.eval(signs, norms)  # guard: allow-eval
+            bufs["l5_sign_scan"] = (signs, norms)
+        signs, norms = bufs["l5_sign_scan"]
+        rot, _, _, const = q_center_fwht_pack_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+        planes, delta = quantize_query_4bit_planes_mlx(rot)
+        coarse = gw1b_4bq_dense_batch_score_metal(planes, delta, const, signs, norms, self.dim)
+        rows = _select_topk_indices_2d_metal(mx, coarse, 512, out_dtype=mx.uint32)
+        scores = l5_r4_dense_batch_score_metal(rot, const, bufs["codes"][rows[0]], bufs["scale_bias"][rows[0]])
+        return rows, scores
+
     def _score_dense_stage1_metal(self, mx: Any, bufs: dict[str, Any], q_mx: Any, *, query_bits: int) -> Any:
         """Single-graph Metal Stage-1 Dense scorer `[Q, N]` across all `.vpack v3` codecs (`fs-bxwc`, `fs-7v2y`)."""
         q_rot, q_bits, q_norm, q_const = q_center_fwht_pack_metal(
@@ -4030,11 +4048,19 @@ class CompressedVPackIndex:
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | Literal["auto"] | None = "auto",
         query_bits: int = 4,
+        l5_split_r512: bool = False,
         query_vector_space: str | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Search Dense index returning `(top_k_indices [Q, k], top_k_scores [Q, k])`."""
+        """Return top-k row indices and scores.
+
+        With `l5_split_r512=True`, a single unfiltered Metal query on a uniform L5
+        index scans its sign bits, then scores 512 candidates with full L5. This
+        approximate shortlist can change recall. Other shapes, codecs, filters,
+        CPU searches and requests needing over 512 candidates use the regular path.
+        The first eligible call caches a sign mirror and FP16 norms on the GPU.
+        """
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -4090,16 +4116,26 @@ class CompressedVPackIndex:
                     cand_mx = all_ids_mx.astype(mx.int32)
                     cand_sc_mx = all_sc
             else:
-                stage1_mx = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
-                if rr_mx is not None:
-                    cand_mx = _select_topk_indices_2d_metal(mx, stage1_mx, eff_r, out_dtype=mx.uint32)
-                    cand_sc_mx = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, cand_mx, self.dim)
-                elif eff_k < n_vecs:
-                    cand_mx = _select_topk_indices_2d_metal(mx, stage1_mx, eff_k, out_dtype=mx.int32)
-                    cand_sc_mx = mx.take_along_axis(stage1_mx, cand_mx, axis=-1)
+                shortlist = None
+                depth = eff_r if rr_mx is not None else eff_k
+                if (
+                    l5_split_r512
+                    and self.codec == "l5_r4"
+                    and self.l5_compand_mode == "none"
+                    and q_n == 1
+                    and depth <= 512 < n_vecs
+                ):
+                    shortlist, stage1_mx = self._score_l5_split_r512_metal(mx, bufs, q_mx)
                 else:
-                    cand_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.int32)[None, :], (q_n, n_vecs))
+                    stage1_mx = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
+                local_ids = _select_topk_indices_2d_metal(mx, stage1_mx, depth, out_dtype=mx.uint32)
+                cand_mx = local_ids if shortlist is None else mx.take_along_axis(shortlist, local_ids, axis=-1)
+                if rr_mx is not None:
+                    cand_sc_mx = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, cand_mx, self.dim)
+                elif depth == n_vecs:
                     cand_sc_mx = stage1_mx
+                else:
+                    cand_sc_mx = mx.take_along_axis(stage1_mx, local_ids, axis=-1)
             mx.eval(cand_mx, cand_sc_mx)  # guard: allow-eval
             cand_ids = np.array(cand_mx, dtype=np.int32)
             cand_sc = np.array(cand_sc_mx, dtype=np.float32)

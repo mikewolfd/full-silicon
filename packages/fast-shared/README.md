@@ -33,6 +33,19 @@ isa = detect_cpu_isa()           # Cross-platform backend selection: neon / avx5
 mem = read_process_rusage_v6(os.getpid())  # Physical + Neural Engine footprint
 ```
 
+### Single-query Metal search on a uniform L5 index
+
+Pass `l5_split_r512=True` to `search_dense` to scan the sign bits first, then score 512 passages with full L5. The option works with existing uniform (`l5_compand_mode="none"`) indexes, including memory-mapped files. The first eligible search caches an additional `dim / 8 + 2` GPU bytes per passage for signs and norms. `rerank_top_r` controls how many of the 512 passages receive optional FP16 refinement. Measure recall on your own queries when choosing this depth.
+
+```python
+from fast_shared.vpack_compressed import open_vpack_v3
+
+with open_vpack_v3(index_path) as index:
+    ids, scores = index.search_dense(
+        query_embedding, k=10, rerank_top_r=32, use_metal=True, l5_split_r512=True
+    )
+```
+
 ## Core capabilities
 
 | Capability | Module | What it provides |
