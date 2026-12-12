@@ -552,6 +552,11 @@ def _write_run_output(
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    from fast_shared.workload_scenarios import scenario_settings
+
+    if getattr(args, "show_settings", False):
+        print(json.dumps(scenario_settings(args), indent=2))
+        return 0
     paths = _resolve_input_paths(args.inputs)
     with _build_ocr_from_args(args) as ocr:
         records = _run_inputs(
@@ -571,6 +576,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "results": [_serialize_result(p, r) for p, r in records],
     }
 
+    if getattr(args, "scenario", None):
+        # Per-page results already carry the observed backend, format and table mode.
+        payload["scenario"] = scenario_settings(args)
     if args.out is not None:
         _write_run_output(
             args.out,

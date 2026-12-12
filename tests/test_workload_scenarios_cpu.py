@@ -171,3 +171,69 @@ def test_missing_or_unselected_config_fails(tmp_path):
         with pytest.raises(SystemExit) as exc:
             gemma.build_parser().parse_args(["generate", *arguments])
         assert exc.value.code == 2
+
+
+def test_preview_keeps_request_private_and_needs_no_input(monkeypatch, capsys):
+    monkeypatch.setattr(gemma, "_make_engine", lambda _: pytest.fail("loaded model"))
+    monkeypatch.setattr(ocr, "_resolve_input_paths", lambda _: pytest.fail("opened document"))
+    for module, argv, name, key in (
+        (gemma, ["generate", "PRIVATE", "--scenario", "original-writing", "--speculative"],
+         "original-writing", "speculative"),
+        (ocr, ["run", "PRIVATE.pdf", "--strip-headers-footers", "--scenario", "verbatim-transcription"],
+         "verbatim-transcription", "strip_headers_footers"),
+    ):
+        args = module.build_parser().parse_args([*argv, "--show-settings"])
+        assert args.func(args) == 0
+        raw = capsys.readouterr().out
+        assert "PRIVATE" not in raw
+        preview = json.loads(raw)
+        assert preview["name"] == name
+        assert preview["requested"][key] is True
+        assert "effective" not in preview
+
+
+def test_duplicate_names_and_conflicting_cli_switches_fail(tmp_path):
+    parser = gemma.build_parser()
+    path = tmp_path / "bad.json"
+    path.write_text('{"custom": {}, "custom": {"gemma4 generate": ["--speculative"]}}')
+    for flags in (["--scenario", "custom", "--scenario-config", str(path)],
+                  ["--no-speculative", "--speculative"]):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(["generate", *flags])
+        assert exc.value.code == 2
+
+
+def test_gemma_json_observes_dispatch_without_leaking_other_stats(monkeypatch, capsys):
+    from fast_gemma4.engine import FastGemma4Engine, GenerationBatchResult, GenerationItem
+
+    engine = object.__new__(FastGemma4Engine)
+    item = GenerationItem("ok", None, [1], 1, 1, False, True, "stop")
+    stats = {"speculative": False, "mode_used": "gpu", "private": "DO NOT PRINT"}
+    engine.generate_batch = Mock(return_value=GenerationBatchResult([item], stats))
+    engine.close = Mock()
+    monkeypatch.setattr(gemma, "_make_engine", lambda args: engine)
+    for flags in ([], ["--scenario", "editing-revision"]):
+        args = gemma.build_parser().parse_args(["generate", "Q", "--json", *flags])
+        assert args.func(args) == 0
+        raw = capsys.readouterr().out
+        assert "DO NOT PRINT" not in raw
+        payload = json.loads(raw)
+        if not flags:
+            assert "scenario" not in payload
+        else:
+            assert payload["scenario"]["requested"]["speculative_mode"] == "suffix"
+            assert payload["scenario"]["effective"] == {"speculative": False, "mode_used": "gpu"}
+
+
+def test_ocr_json_keeps_page_observations_separate_from_preset(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(ocr, "_build_ocr_from_args", lambda _: nullcontext())
+    monkeypatch.setattr(ocr, "_resolve_input_paths", lambda paths: paths)
+    monkeypatch.setattr(ocr, "_run_inputs", lambda *a, **kw: [(Path("p.pdf"), Mock())])
+    monkeypatch.setattr(ocr, "_serialize_result", lambda *a: {"backend_used": "apple-vision"})
+    args = ocr.build_parser().parse_args(["run", "p.pdf", "--scenario", "layout-conversion", "--json"])
+    assert args.func(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["scenario"]["requested"]["backend"] == "auto"
+    assert data["results"][0]["backend_used"] == "apple-vision"

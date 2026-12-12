@@ -34,13 +34,44 @@ _OPTIONS = {
 }
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate catalog key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def scenario_settings(args: argparse.Namespace) -> dict:
+    """Expose resolved request options without paths, prompts, schema or session IDs."""
+    if getattr(args, "cmd", None) == "generate":
+        options = {
+            "speculative": True if args.speculative else False if args.no_speculative else None,
+            "speculative_mode": args.speculative_mode,
+            "mode": args.mode,
+        }
+    else:
+        options = {
+            "backend": args.backend,
+            "output_format": args.output_format,
+            "table_mode": args.table_mode,
+            "strict_markdown_grammar": args.strict_markdown_grammar,
+            "deskew": args.deskew,
+            "speculative": args.speculative,
+            "cross_page_suffix": not args.no_cross_page_suffix,
+            "strip_headers_footers": not args.no_strip_headers_footers,
+        }
+    return {"name": args.scenario, "requested": options}
+
+
 def _preset_flags(name: str, command: str, path: Path | None) -> list[str]:
     source = (
         path
         if path is not None
         else files("fast_shared").joinpath("workload_scenarios.json")
     )
-    catalog = json.loads(source.read_text(encoding="utf-8"))
+    catalog = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     if not isinstance(catalog, dict):
         raise ValueError(
             f"expected a JSON object mapping scenario names to settings in {source}"
@@ -84,6 +115,10 @@ class ScenarioArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self.scenario_command = scenario_command
         if scenario_command:
+            self.add_argument(
+                "--show-settings", action="store_true",
+                help="Print resolved scenario options as JSON and exit before loading a model or reading inputs",
+            )
             self.add_argument(
                 "--scenario", metavar="NAME", help="Use named workload feature defaults"
             )

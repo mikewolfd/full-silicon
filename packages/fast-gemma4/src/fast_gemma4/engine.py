@@ -78,6 +78,7 @@ class GenerationItem:
     finish_reason: str
     telemetry: list[dict[str, float]] | None = None
     reasoning: str | None = None
+    generation_settings: dict[str, Any] | None = None
 
 
 def _decode_answer_and_reasoning(tokenizer: Any, full_out_ids: Sequence[int]) -> tuple[str, str | None, list[int]]:
@@ -2223,6 +2224,10 @@ class FastGemma4Engine:
                 self.last_multimodal_stats["loop_period"] = int(dec_res.get("loop_period", 0))
                 self.last_multimodal_stats["loop_repeats"] = int(dec_res.get("loop_repeats", 0))
             return GenerationItem(
+                generation_settings={
+                    "speculative": self.last_multimodal_stats["used_speculative"],
+                    "speculative_backend": self.last_multimodal_stats["speculative_backend"],
+                },
                 text=txt,
                 parsed=parsed,
                 token_ids=full_out_ids,
@@ -2897,7 +2902,12 @@ class FastGemma4Engine:
             cascade_hysteresis_k0=cascade_hysteresis_k0,
             ignore_eos=ignore_eos,
         )
-        return res.items[0]
+        item = res.items[0]
+        item.generation_settings = {
+            k: res.stats[k] for k in ("mode_used", "speculative", "speculative_backend",
+                                      "two_pass_thinking", "auto_answer_reserve") if k in res.stats
+        }
+        return item
 
     def extract_kie(
         self,
