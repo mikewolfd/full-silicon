@@ -2,6 +2,7 @@
 """Head-to-head VPack vs Peer Vector Engine Benchmark Suite & Quick Settings Validator (`fs-vc72`).
 
 Subcommands:
+    matrix           Exhaustive constrained grid, exact reference checks and optional per-case timings.
     validate         Fast (< 10 s) CPU settings matrix validator covering all .vpack v3, L5,
                      CompactRetrievalIndex, IVFPQ4DIndex, filtered search, MaxSim, and
                      negative/fail-closed setting combinations (--metal optional).
@@ -522,6 +523,22 @@ def build_parser() -> argparse.ArgumentParser:
         description="VPack head-to-head peer benchmark suite & quick settings validator (fs-vc72).",
     )
     sub = ap.add_subparsers(dest="command", required=True)
+
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    import bench_vpack_matrix as matrix
+
+    p_matrix = sub.add_parser("matrix", help="Validate all applicable combinations in a finite vpack grid.")
+    matrix.arguments(p_matrix)
+
+    def run_matrix(args: argparse.Namespace) -> int:
+        vp._ensure_fast_shared_importable()
+        try:
+            return matrix.run(args, vp)
+        except (OSError, ValueError) as exc:
+            p_matrix.error(str(exc))
+
+    p_matrix.set_defaults(func=run_matrix)
 
     # 1. validate
     p_val = sub.add_parser("validate", help="Fast (< 10 s) quick settings matrix validator.")
