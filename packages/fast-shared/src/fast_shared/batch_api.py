@@ -707,6 +707,14 @@ class BatchManager:
                 job.errored_count += 1
 
     def _record(self, job, results, idx, result):
+        progress = job.progress
+        if progress and progress.saved and not progress.members:
+            # Updated validation can reject an old group before begin(). Poll
+            # outside the manager lock and publish only after confirmed teardown.
+            if self._succeeded(job, result) or idx not in progress.saved[0][0]:
+                raise RecoveryPending("Unexpected result before restoring the worker group")
+            progress.cancel(self.fast_worker_executor)
+            progress.members = progress.saved[0][0]
         with self._lock:
             if idx in results or (job.progress and job.cancel_event.is_set()):
                 return
