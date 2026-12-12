@@ -10,10 +10,7 @@ from fast_shared import topk_metal as hist
 integrated = p.vp._select_topk_indices_2d_metal
 
 
-def prior(mx, scores, k, *, out_dtype, **kwargs):
-    if hist.should_use_hist11_topk_metal(*scores.shape, k):
-        return hist.hist11_fp16bin_topk_f32_metal(scores, k=k).astype(out_dtype)
-    return mx.argpartition(scores, kth=-k, axis=-1)[:, -k:].astype(out_dtype)
+prior = p.STOCK
 
 
 def check_calls(h, q):
@@ -64,7 +61,7 @@ def main(control_only=False):
             path, trusted_sidecar_digest=pin, use_metal=True, rerank_top_r=128
         ) as h:
             data["dispatch"] = check_calls(h, q)
-            for b in ((16,) if control_only else range(8, 17)):
+            for b in (16,) if control_only else range(8, 17):
                 calls = [
                     lambda start=j: p.query(h, q[start : start + b], 10, -1)
                     for j in range(0, len(q) - b + 1, b)

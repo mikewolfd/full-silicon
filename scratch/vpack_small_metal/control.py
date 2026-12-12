@@ -70,4 +70,7 @@ def main():
 
 
 if __name__ == "__main__":
+    from probe import STOCK, vp
+
+    vp._select_topk_indices_2d_metal = STOCK
     main()

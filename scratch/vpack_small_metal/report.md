@@ -1,4 +1,6 @@
-# fs-lq3o · Hold the Metal selector change
+# fs-lq3o · Original Metal selector experiment
+
+This historical experiment replays the old dispatch policy. See the [subsequent repair](../vpack_stable_topk/report.md) for current behavior.
 
 Selecting the best 128 candidates with Hist11Exact sped up every tested batch of 8–15 queries on ordinary data. **Reject this change for now.** On both Macs, equal scores at the cutoff changed all 92 of 92 public top-ten resource lists across those widths. The stock batch of 16 already has this problem.
 
@@ -32,7 +34,7 @@ Median µs per query for full batches, ranked top ten from a warm index. Ratios 
 
 The end-to-end advantage at 15 persisted with eight full calls and a tail of eight, at 1.83× on M5 and 1.56× on M4 Pro. The same call width and scoring tiles in both arms isolate the selection change. At full width 15 the median and 99th percentile call durations went from 3.28/3.35 to 1.77/1.84 ms on M5 and 2.32/3.15 to 1.53/2.15 ms on M4 Pro. These tail estimates are descriptive, with 64 calls per arm in that cell.
 
-[The probe](probe.py) followed the [open-index benchmark](../vpack_rid_batch/unfiltered.py) on the same Cohere MS MARCO data with 1,024 dimensions, PQ4D, grouped9 and 128 candidates. It recorded actual selector widths for 1, 2, 4 and 8 through 16 without padding. Widths 1, 2, 4 and 16 retained stock dispatch. Mixed runs included the actual tail. The primary pool used 128 queries and the separate pool used 160. Full-batch runs dropped partial tails. No embedding generation or queue time enters the timing.
+[The probe](probe.py) followed the open-index benchmark on the same Cohere MS MARCO data with 1,024 dimensions, PQ4D, grouped9 and 128 candidates. It recorded actual selector widths for 1, 2, 4 and 8 through 16 without padding. Widths 1, 2, 4 and 16 retained stock dispatch. Mixed runs included the actual tail. The primary pool used 128 queries and the separate pool used 160. Full-batch runs dropped partial tails. No embedding generation or queue time enters the timing.
 
 Each cell used ABBA then BAAB twice. All ordinary shortlists matched as sets. Ranked IDs and score bits matched at top ten and at top 40 with a 0.55 cutoff. Duplicate IDs on ordinary passages, invalid queries, empty batches and exact cutoff tests also passed. For each width 8–15 the forced path won 8/8 pairs across all timed workloads, with lower observed p99. An unchanged M4 Pro control at width 2 and top 40 had an 8% p99 increase. Other CPU checks ran concurrently on that Mac. Treat small timing deltas cautiously.
 

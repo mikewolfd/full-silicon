@@ -15,12 +15,20 @@ from fast_shared.refspec_bridge import (
     write_vpack,
 )
 
-STOCK = vp._select_topk_indices_2d_metal
+
+# Use the original dispatch even when replaying after the repair.
+def prior(mx, scores, k, *, out_dtype, **kwargs):
+    if hist.should_use_hist11_topk_metal(*scores.shape, k):
+        return hist.hist11_fp16bin_topk_f32_metal(scores, k=k).astype(out_dtype)
+    return mx.argpartition(scores, kth=-k, axis=-1)[:, -k:].astype(out_dtype)
+
+
+STOCK = prior
 WIDTHS = range(8, 16)
 ORDER = (0, 1, 1, 0, 1, 0, 0, 1) * 2
 
 
-def direct(mx, scores, k, *, out_dtype):
+def direct(mx, scores, k, *, out_dtype, **kwargs):
     if scores.shape[0] in WIDTHS and scores.shape[1] == 100000 and k == 128:
         return hist.hist11_fp16bin_topk_f32_metal(scores, k=k, force_metal=True).astype(
             out_dtype
@@ -109,7 +117,7 @@ def cell(handle, q, b, k, full, capture=False):
     calls = [lambda c=c: query(handle, c, k, floor) for c in chunks]
     matrices = []
 
-    def collect(mx, scores, k, *, out_dtype):
+    def collect(mx, scores, k, *, out_dtype, **kwargs):
         assert k == 128 and scores.shape[1] == 100000 and scores.dtype == mx.float32
         matrices.append(scores)
         return STOCK(mx, scores, k, out_dtype=out_dtype)
