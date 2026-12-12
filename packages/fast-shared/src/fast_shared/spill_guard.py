@@ -3741,6 +3741,35 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
             "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
         },
     )
+    from fast_shared import _vpack_e8_encode_metal as fused_e8
+    from fast_shared import _vpack_grouped9 as grouped9
+
+    for exact in (False, True):
+        inputs = {"exponent": "const device float*"} if exact else {
+            "src": "const device float*", "norms": "const device float*", "flags": "device uint*",
+        }
+        for dim in (128, 384, 512, 768, 1024):
+            descriptor = fused_e8.kernel_spec(dim, exact=exact)
+            ctx.add_captured(
+                descriptor["name"], descriptor, hot_path="vpack E8 fused index build",
+                t_metal="float",
+                buf_overrides={
+                    **inputs, "xn": "const device float*", "alphas": "const device float*",
+                    "codes": "device uint*", "selected": "device half*",
+                },
+            )
+
+    ctx.capture_one(
+        "vpack_grouped9_dense_rerank_d1024",
+        grouped9,
+        lambda: grouped9.metal_kernel(1024),
+        hot_path="vpack grouped9 dense rerank",
+        t_metal="float",
+        buf_overrides={
+            "q": "const device half*", "ids": "const device uint*", "high": "const device char*",
+            "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
+        },
+    )
     ctx.capture_one(
         "gw1b_maxsim_batch_u4_max",
         vp,
