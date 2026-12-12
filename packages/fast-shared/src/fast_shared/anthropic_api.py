@@ -156,16 +156,6 @@ def canonicalize_json_value(
     t = type(node)
     if t is str or t is int or t is float or t is bool or node is None:
         return node
-    if t is dict:
-        keys = sorted(node.keys()) if all(type(k) is str for k in node) else sorted(node.keys(), key=str)
-        return {
-            (k if type(k) is str else str(k)): canonicalize_json_value(
-                node[k],
-                sort_schema_sets=sort_schema_sets,
-                _parent_key=(k if type(k) is str else str(k)),
-            )
-            for k in keys
-        }
     if t is list:
         items = [
             canonicalize_json_value(item, sort_schema_sets=sort_schema_sets, _parent_key=None)
@@ -180,7 +170,9 @@ def canonicalize_json_value(
                     key=lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":")),
                 )
         return items
-    if isinstance(node, Mapping):
+    if t is dict or isinstance(node, Mapping):
+        # Sort once even for mixed key types. Reuse the normalized key
+        # when choosing how to canonicalize the value.
         out: dict[str, Any] = {}
         for k in sorted(node.keys(), key=str):
             ks = str(k)
