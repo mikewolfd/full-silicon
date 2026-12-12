@@ -163,3 +163,19 @@ Freezing the settings and applying them to 1,000 disjoint queries produced the f
 Sorting selected list IDs into storage order in the Python caller preserved every output ID and score bit on both Macs. Its median whole-search latency was higher in all eight comparisons, at probe counts 8 and 85 for one query and batches of 16. The index retains its existing list order. The Python fallback for batched IVF searches now honors the first `OMP_NUM_THREADS` value for automatic outer query parallelism, including four-thread fast-worker jobs. [Repeated timings, routing coverage, index sizes and independent-query results](../../docs/benchmarks/vpack_ivf_100k_headroom.json)
 
 To reproduce, use `disjoint_million.py select` to populate a directory with the independent query embeddings. Run `ivf_matched.py --reference DIRECTORY` and place the resulting `truth.npy` in that directory. Run `ivf_matched.py DIRECTORY` with both the repository and fast-shared source on the Python path, using a four-thread headroom worker. The FAISS peer uses the repository peer-benchmark environment in a separate process.
+
+## Contextual passage routing on LegalBench-RAG
+
+On M4 Pro, 568 tier-2 questions searched 735 passages built from 11,938 FastPplx subchunk vectors. Each question used two to eight phrase vectors. The exhaustive FP32 reference summed the best token similarity for each query phrase, then selected the ten highest-scoring passages. The CPU worker used four threads and headroom.
+
+| Lists probed out of 32 | Passage candidates | FP16 rerank depth | Recovered neighbors out of 5,680 | Recall@10 |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 256 | 64 | 5,626 | 99.05% |
+| 8 | 256 | 128 | 5,626 | 99.05% |
+| 8 | 512 | 64 | 5,668 | 99.79% |
+| 16 | 512 | 64 | 5,673 | 99.88% |
+| 32 | All 735 | 64 | 5,678 | 99.96% |
+
+At eight probes, doubling the candidate pool recovered 42 additional neighbors. Doubling rerank depth at either fixed pool recovered the same neighbors by count. The public retrieval pipeline at eight probes and depth 64 also matched individual native calls on every returned ID and score across the 568 questions. This sweep measured retrieval quality. [All nine settings and input digests](../../docs/benchmarks/vpack_ivf_maxsim_legal_m4pro.json)
+
+Run `ivf_maxsim_legal.py ARCHIVE --output RESULT.json` against the FastPplx tier-2 embedding archive to reproduce the recall sweep.
