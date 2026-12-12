@@ -6429,6 +6429,16 @@ def _observations(records: Sequence[Mapping[str, Any]], arm: str, errors: list[s
                 or len(child.get("per_item_effective_scores") or []) != len(ids)
             ):
                 errors.append(f"case/score count mismatch in {_record_label(child)}: {ids}")
+            if child.get("status") == "ok":
+                valid = child.get("per_item_valid")
+                if not isinstance(valid, list) or len(valid) != len(ids):
+                    errors.append(f"missing or mismatched per_item_valid in {_record_label(child)}: {ids}")
+                    valid = []
+                for index, item_id in enumerate(ids):
+                    if index >= len(valid) or valid[index] is not True:
+                        errors.append(f"invalid case={item_id!r} in {_record_label(child)}")
+                if valid and child.get("n_valid", len(ids)) != sum(flag is True for flag in valid):
+                    errors.append(f"inconsistent validity count in {_record_label(child)}: {ids}")
             identity = {k: child.get(k) for k in (*ID_FIELDS, "status", "gate_verdict", "gate_reasons", "error")}
             observed.extend({**identity, "case": item_id} for item_id in ids)
     return observed
@@ -6463,7 +6473,9 @@ def _record_errors(records: Sequence[Mapping[str, Any]], *, legacy: bool = False
 def _pair_key(row: Mapping[str, Any]) -> tuple:
     if "scenario" in row:
         # The manifest fixes each arm's model, interface and route independently.
-        return tuple(row.get(k) for k in PAIR_FIELDS)
+        ids = (row.get("diagnostics") or {}).get("item_ids")
+        cases = tuple(map(str, ids)) if isinstance(ids, list) else (row.get("case"),)
+        return tuple(cases if k == "case" else row.get(k) for k in PAIR_FIELDS)
     return _compare_record_key(row)
 
 

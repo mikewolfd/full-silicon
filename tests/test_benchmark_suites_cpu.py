@@ -1914,20 +1914,30 @@ def test_cat5_cross_family_and_m4_vs_m5_rates(tmp_path: Path, capsys: pytest.Cap
     m4_json = tmp_path / "m4_ocr.json"
     m5_json = tmp_path / "m5_ocr.json"
     md_file = tmp_path / "m4_vs_m5.md"
-    m4_json.write_text(
-        json.dumps({"environment": {"chip": "Apple M4 Pro", "mem_gb": 48.0}, "dataset_lock_sha256": "abc", "results": m4_rows}),
-        encoding="utf-8",
-    )
-    m5_json.write_text(
-        json.dumps({"environment": {"chip": "Apple M5", "mem_gb": 24.0}, "dataset_lock_sha256": "abc", "results": m5_rows}),
-        encoding="utf-8",
-    )
+    def write_reports(baseline, candidate):
+        for path, chip, memory, rows in (
+            (m4_json, "Apple M4 Pro", 48.0, baseline),
+            (m5_json, "Apple M5", 24.0, candidate),
+        ):
+            path.write_text(json.dumps({
+                "environment": {"chip": chip, "mem_gb": memory}, "dataset_lock_sha256": "abc", "results": rows,
+            }), encoding="utf-8")
 
+    write_reports(m4_rows, m5_rows)
+    assert out.main(["compare", str(m4_json), str(m5_json), "--min-eot-ratio", "0.0"]) == 1
+    incomplete = json.loads(capsys.readouterr().out)
+    assert incomplete["verdict"] == "FAIL"
+    for arm in ("baseline", "candidate"):
+        assert any(arm in msg and "public-deepseek-ocr2-mlx-vlm" in msg and "skipped" in msg
+                   for msg in incomplete["coverage_errors"])
+
+    eligible = {"fast-ocr", "public-glm-ocr-mlx-vlm", "public-rapidocr"}
+    write_reports([r for r in m4_rows if r["package"] in eligible], [r for r in m5_rows if r["package"] in eligible])
     rc_json = out.main(["compare", str(m4_json), str(m5_json), "--min-eot-ratio", "0.0", "--markdown-out", str(md_file)])
     assert rc_json == 0
     cmp_payload = json.loads(capsys.readouterr().out)
     assert cmp_payload["verdict"] == "PASS"
-    assert len(cmp_payload["comparisons"]) == 3  # skipped package cleanly ignored
+    assert len(cmp_payload["comparisons"]) == 3
     fast_cmp = next(c for c in cmp_payload["comparisons"] if c["package"] == "fast-ocr")
     assert fast_cmp["baseline_chip"] == "Apple M4 Pro"
     assert fast_cmp["candidate_chip"] == "Apple M5"

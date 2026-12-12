@@ -71,13 +71,13 @@ def test_baselines_use_inputs_and_code_is_inert():
     assert score_control(code, "raise RuntimeError()", INVOICE)["verdict"] == "UNVERIFIED"
 
 
-def _row(arm, *, benchmark="quote", ids=("a", "b"), wall=2.0, fail=False):
+def _row(arm, *, benchmark="quote", ids=("a", "b"), wall=2.0, fail=False, valid_flags=None):
     row = bo._build_record(
         package="fast-gemma4",
         category=3,
         config_label=arm,
         benchmark=benchmark,
-        valid_flags=[True] * len(ids),
+        valid_flags=valid_flags if valid_flags is not None else [True] * len(ids),
         item_scores=[1.0] * len(ids),
         wall_sec=wall,
         diagnostics={"item_ids": list(ids), "latency": [0.25] * len(ids)},
@@ -355,7 +355,9 @@ def test_genrm_evidence_after_formatter_and_token_limits(order):
             assert all(word in engine.seen[0] for word in ("FIRST", "UNIQUE-MIDDLE", "LAST"))
             limited = scorer.audit_ragtruth_claim(item, **opts, max_prompt_tokens=first.token_count - 1)
             assert limited.verdict == "UNVERIFIED" and not limited.repair_allowed
-            assert limited.attempts[0].source_ranges == () and limited.attempts[0].reason == "prompt token limit"
+            assert (
+                limited.attempts[0].source_ranges == () and limited.attempts[0].reason == "prompt token limit"
+            )
         else:
             assert audit.verdict == "UNVERIFIED" and not audit.repair_allowed
             assert first.truncated and first.formatted_ranges == ((0, 5200), (9237, 12022))
@@ -407,7 +409,12 @@ def test_ocr_manifest_matches_pinned_pages_and_rejects_duplicate_ids():
 
 def test_failed_worker_with_payload_is_not_success(monkeypatch):
     args = bo.build_parser().parse_args(["run", "--packages", "fast-gemma4"])
-    response = {"status": "failed", "returncode": 7, "timed_out": False, "payload": {"records": [_row("base")]}}
+    response = {
+        "status": "failed",
+        "returncode": 7,
+        "timed_out": False,
+        "payload": {"records": [_row("base")]},
+    }
     monkeypatch.setattr(bo, "run_isolated_json_worker", lambda *a, **kw: response)
     (row,) = bo._spawn_isolated_worker(
         python_exe=sys.executable,
@@ -534,3 +541,100 @@ def test_native_ocr_ids_reach_run_receipt(monkeypatch, tmp_path):
     assert result["diagnostics"]["per_item_backend"] == ["vision", "ovis"]
     assert result["diagnostics"]["per_item_elapsed_sec"] == [0.1, 0.2]
     assert result["model"] == "x4v" and result["route"] == "PureDocBench-EN(2)"
+
+
+@pytest.mark.parametrize("scores", [[float("nan")] * 2, [float("inf"), 0.5], [0.0, 0.0]])
+def test_invalid_replacement_scores_never_authorize_repair(scores):
+    rows = [[0.1, 0.9], scores]
+    scorer = GenRMScorer(logit_scorer=lambda *args: [rows.pop(0)])
+    audit = scorer.audit_ragtruth_claim(
+        {"context": "Invoice 0007", "output": "0008"},
+        profile=PROFILE,
+        literal_field=True,
+        replacement_range=(8, 12),
+    )
+    assert audit.verdict == "UNVERIFIED" and not audit.repair_allowed
+    first, second = audit.attempts
+    assert first.verdict == "no"
+    assert second.replacement and second.verdict == "UNVERIFIED"
+    assert second.source_ranges == first.source_ranges and "score" in second.reason
+
+
+def test_invalid_engine_scores_preserve_delivered_evidence_and_stop_retry():
+    engine = _TokenJudge()
+    engine.score_next_token_logprobs = lambda *args, **kw: [[float("nan")] * 2]
+    audit = GenRMScorer(engine).audit_ragtruth_claim(
+        {"context": "Invoice 0007", "output": "0007"},
+        profile=PROFILE,
+        retry_range=(0, 12),
+    )
+    assert audit.verdict == "UNVERIFIED" and not audit.repair_allowed
+    (attempt,) = audit.attempts
+    assert attempt.source_ranges == ((0, 12),) and attempt.token_count > 0
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_saved_compare_checks_diagnostics_of_every_repeat(tmp_path, reverse):
+    (base,) = bo._aggregate_abba_records([[_row("base")], [_row("base")]])
+    rows = [_row("cand"), _row("cand")]
+    rows[1]["diagnostics"]["repeat_loop_count"] = 1
+    if reverse:
+        rows.reverse()
+    (cand,) = bo._aggregate_abba_records([[r] for r in rows])
+    result = _compare(tmp_path, {"results": [base]}, {"results": [cand]})
+    assert result["verdict"] == "FAIL" and "repeat_loop_count" in str(result)
+
+
+def test_diagnostics_follow_cycle_and_repeat_instead_of_position():
+    (base,) = bo._aggregate_abba_records([[_row("base")], [_row("base")]])
+    (cand,) = bo._aggregate_abba_records([[_row("cand")], [_row("cand")]])
+    base["child_records"][0]["diagnostics"]["mask_fallback_rate"] = 0.1
+    cand["child_records"][0]["diagnostics"]["mask_fallback_rate"] = 0.1
+    cand["child_records"].reverse()
+    assert bo.evaluate_promotion_gates(base, cand, profile="quantized").verdict == "PASS"
+    cand["child_records"][0]["diagnostics"]["mask_fallback_rate"] = 0.1
+    ev = bo.evaluate_promotion_gates(base, cand, profile="quantized")
+    assert ev.verdict == "FAIL" and "mask_fallback_rate" in str(ev.reasons)
+    cand["child_records"][0]["diagnostics"]["device_guard_tripped"] = True
+    cand["child_records"][0]["parity_gate_v2"] = {"passed": False}
+    ev = bo.evaluate_promotion_gates(base, cand)
+    assert ev.verdict == "FAIL" and not ev.gate2_memory_pass and not ev.gate1_quality_pass
+
+
+def test_workload_invalid_cases_block_run_and_saved_compare(harness, tmp_path):
+    def worker(**kw):
+        return [_row(kw["label"], ids=("a", "b", "c"), valid_flags=[True, False, False])]
+
+    plan = _plan(ids=("a", "b", "c"))
+    reports = []
+    for arm in ARMS:
+        code, doc = harness(plan, worker, "--arm", arm)
+        assert doc["results"][0]["gate_verdict"] == "PASS"  # A partially valid batch.
+        assert code == 1
+        assert all(any(f"case='{case}'" in msg for msg in doc["coverage_errors"]) for case in ("b", "c"))
+        del doc["coverage_errors"]
+        reports.append(doc)
+    assert _compare(tmp_path, *reports)["verdict"] == "FAIL"
+    for doc in reports:
+        del doc["results"][0]["per_item_valid"]
+    assert _compare(tmp_path, *reports)["verdict"] == "FAIL"
+
+
+def test_disjoint_batches_in_one_plan_pair_by_ordered_ids(harness, tmp_path):
+    def worker(**kw):
+        batches = [_row(kw["label"], ids=ids) for ids in (("a", "b"), ("c", "d"))]
+        return batches if kw["label"] == "base" else batches[::-1]
+
+    (code, doc) = harness(_plan(2, tuple("abcd")), worker, "--abba-compare", "base:", "cand:")
+    assert code == 0 and len(doc["comparisons"]) == 2
+    reports = [
+        {
+            "expected_manifest": doc["expected_manifest"],
+            "results": [r for r in doc["results"] if r["arm"] == arm],
+        }
+        for arm in ARMS
+    ]
+    reports[1]["results"].reverse()
+    assert _compare(tmp_path, *reports)["verdict"] == "PASS"
+    reports[1]["results"][0]["diagnostics"]["item_ids"].reverse()
+    assert _compare(tmp_path, *reports)["verdict"] == "FAIL"

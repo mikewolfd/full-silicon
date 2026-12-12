@@ -1714,6 +1714,23 @@ def _is_log_space_array(arr: np.ndarray) -> bool:
     )
 
 
+class _InvalidJudgeScores(Exception):
+    """The judge received the prompt, but its output cannot support a repair."""
+
+
+def _validate_audit_scores(rows: Any, shape: tuple[int, int], *, raw_logits: bool = False) -> None:
+    # Ordinary probability scoring has a tolerant normalization fallback. A
+    # fabricated uniform distribution cannot count as a judge's endorsement.
+    try:
+        values = np.asarray(rows, dtype=np.float64)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise _InvalidJudgeScores("invalid judge scores") from exc
+    if values.shape != shape or not np.isfinite(values).all():
+        raise _InvalidJudgeScores("missing or non-finite judge scores")
+    if not raw_logits and any(not _is_log_space_array(row) and max(row) <= 0 for row in values):
+        raise _InvalidJudgeScores("judge scores have no probability mass")
+
+
 def _normalize_choice_probs(
     raw_probs: Sequence[float] | np.ndarray,
     k: int,
@@ -2411,6 +2428,8 @@ class GenRMScorer:
 
         if self._logit_scorer is not None:
             raw_rows = self._logit_scorer(prompt_list, system_prompt, verdict_suffix, eff_variants)
+            if _check_sequence is not None:
+                _validate_audit_scores(raw_rows, (len(prompt_list), k), raw_logits=self._logit_scorer_returns_logits)
             if len(raw_rows) != len(prompt_list):
                 raise ValueError(
                     f"logit_scorer returned {len(raw_rows)} rows for {len(prompt_list)} prompts"
@@ -2462,6 +2481,8 @@ class GenRMScorer:
                 prefix_profile=self.prefix_profile,
                 audit_mode=self.audit_mode,
             )
+        if _check_sequence is not None:
+            _validate_audit_scores(raw_rows, (len(prompt_list), k))
         normed = [_normalize_choice_probs(row, k) for row in raw_rows]
         if self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
             return [
@@ -2733,6 +2754,9 @@ class GenRMScorer:
                     ),
                     context_chars=max_context_chars, _check_sequence=check_sequence,
                 )
+            except _InvalidJudgeScores as exc:
+                attempts.append(EvidenceAttempt(ranges, ranges, truncated, token_count, "UNVERIFIED", str(exc), replacement))
+                return "UNVERIFIED"
             except _UnverifiedEvidence as exc:
                 attempts.append(EvidenceAttempt(ranges, (), True, token_count, "UNVERIFIED", str(exc), replacement))
                 return "UNVERIFIED"
@@ -2757,8 +2781,8 @@ class GenRMScorer:
                 elif literal_field and not attempts[-1].truncated and claim not in source:
                     return ClaimAudit("ABSENT", tuple(attempts))
                 break
-            if verdict != "UNVERIFIED":
-                break  # Calibration uncertainty is not an invitation to retry.
+            if verdict != "UNVERIFIED" or attempts[-1].source_ranges:
+                break  # Retry only when the source could not be delivered.
         return ClaimAudit("UNVERIFIED", tuple(attempts))
 
     def score_pairwise_swap_invariant(
