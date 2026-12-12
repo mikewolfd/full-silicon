@@ -41,6 +41,37 @@ The default `cpu_backend="auto"` selects a supported kernel on the host.
 NumPy and BLAS thread limits are configured separately.
 Pass `use_rerank=False` to search just the compressed codes in an index that also stores FP16 vectors.
 
+### Batch resource lookup in RefSpec
+
+Open a pack once and reuse the handle for each group of query embeddings.
+Pass a matrix with one row per query. The result has one ranked list of
+`(resource_id, score)` pairs per row, including an empty list for a zero
+or nonfinite query. Use `search_rids` for a single query.
+
+```python
+from fast_shared.refspec_bridge import CompactRetrievalSemanticIndex
+
+with CompactRetrievalSemanticIndex.from_vpack(
+    path, trusted_sidecar_digest=digest, rerank_top_r=128, use_metal=False
+) as index:
+    for queries in query_groups:
+        hits = index.search_rids_batch(queries, top_k=10, min_cosine=-1.0)
+        consume(hits)
+```
+
+For unfiltered searches, refined dense `pq4d_c16` indexes process up to
+16 queries per scan on CPU or Metal. The last group runs immediately.
+Other searches retain the single-query path. Both methods accept
+`allowed_rids` as a collection of resource IDs or a byte mask indexed by
+resource ID, with one byte per ID (0 or 1). A batch shares one filter.
+A per-call `rerank_top_r` overrides the handle's refinement depth.
+
+Both methods default to 40 hits and a minimum cosine of 0.55. Packs
+carry no calibrated floor, so `recommended_min_cosine` returns `None`.
+Use a minimum of −1.0 for nearest-neighbor comparisons. For
+relevance filtering, validate the cutoff on labeled queries for the
+embedding model and corpus. [Batch and cutoff measurements](../../scratch/vpack_rid_batch/report.md)
+
 ### Sequential resource IDs in v3 files
 
 When each document's resource ID equals its zero-based position, pass
