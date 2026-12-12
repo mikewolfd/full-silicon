@@ -342,6 +342,16 @@ def test_absent_swap_never_counts_as_a_zero_measurement(monkeypatch):
     assert bench.sample_host_swap_used_mib() == 0.0
 
 
+@pytest.mark.parametrize("peak", ["peak_combined_with_model_mapped_gb", "peak_footprint_gb", "phys_footprint"])
+def test_peak_limit_stops_before_another_leg_even_after_memory_is_released(peak):
+    row = _report()["results"][0]["child_records"][0]
+    memory = row["memory_4bucket_gb"]
+    for fraction, stop in ((0.78, False), (0.79, True)):
+        value = 24.0 * fraction
+        memory[peak] = {"peak_footprint_gb": value} if peak == "phys_footprint" else value
+        assert q.hard_failure([row], {}, 24.0, {}) is stop
+
+
 def test_hard_failure_stops_before_another_leg():
     row = _report()["results"][0]["child_records"][0]
     assert not q.hard_failure([row], {}, 24.0, {})

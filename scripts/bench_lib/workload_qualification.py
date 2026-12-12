@@ -15,7 +15,7 @@ from threading import Event, Thread
 import numpy as np
 
 from fast_shared.bench import sample_host_swap_used_mib
-from fast_shared.outcome_eval.metrics import evaluate_promotion_gates
+from fast_shared.outcome_eval.metrics import evaluate_memory_gate, evaluate_promotion_gates
 from fast_shared.runtime_lessons import sample_host_memory
 
 
@@ -69,19 +69,32 @@ def hard_failure(records, wired, host_mem, lock_info):
     ):
         return True
     for row in records:
-        combined = (row.get("memory_4bucket_gb") or {}).get("combined_with_model_mapped_gb")
         diag = row.get("diagnostics") or {}
+        memory_ok, _, _, _ = evaluate_memory_gate(
+            row.get("memory_4bucket_gb"),
+            host_mem_gb=host_mem,
+            max_host_fraction=HOST_FRACTION,
+            device_guard_tripped=bool(diag.get("device_guard_tripped")),
+        )
         if (
             row.get("gate_verdict") != "PASS"
             or row.get("status") != "ok"
             or row.get("verdict", "PASS") != "PASS"
-            or diag.get("device_guard_tripped")
+            or not memory_ok
             or diag.get("repeat_loop_count")
             or any(v is False for v in row.get("per_item_valid") or [])
-            or (host_mem and combined and combined > host_mem * HOST_FRACTION)
         ):
             return True
     return not records
+
+
+def lost_passing_cases(baseline, candidate):
+    """Report regressions on matched cases before another repeat can hide them."""
+    ids = (baseline.get("diagnostics") or {}).get("item_ids") or [baseline.get("case")]
+    left = baseline.get("per_item_effective_scores") or []
+    right = candidate.get("per_item_effective_scores") or []
+    # Coverage validation reports missing items separately.
+    return [case for case, x, y in zip(ids, left, right) if x == 1 and y != 1]
 
 
 def greedy_parity(pairs, *, scenario):
@@ -280,11 +293,8 @@ def assess_slice(report, *, calibration=False):
             failed.append("different case order")
         if any(x and not y for x, y in zip(left.get("per_item_valid", []), right.get("per_item_valid", []))):
             failed.append("lost a valid case")
-        if any(
-            x == 1 and y != 1
-            for x, y in zip(left["per_item_effective_scores"], right["per_item_effective_scores"], strict=True)
-        ):
-            failed.append("lost a passing case")
+        for case in lost_passing_cases(left, right):
+            failed.append(f"lost a passing case {case!r}")
         for record in (left, right):
             if (
                 record["status"] != "ok"

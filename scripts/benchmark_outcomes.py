@@ -7277,7 +7277,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         else _hw_lock(opt_lock_path, min_free_mem_gib=opt_min_free_gib)
     )
     if manifest:
-        from bench_lib.workload_qualification import monitor_wired, hard_failure
+        from bench_lib.workload_qualification import hard_failure, lost_passing_cases, monitor_wired
 
     lock_info: SwapWindowInfo | None = None
     try:
@@ -7337,6 +7337,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     if manifest and hard_failure(recs, wired, host_mem, lock_info):
                         errors.append(f"stop after hard failure or memory limit on {pkg} {arm} repeat {index + 1}")
                         break
+                    if manifest and paired and min(counts.values()) > index:
+                        # In ABBA the second candidate arrives before its paired baseline.
+                        sides = [[r for r in per_arm[a][index] if r.get("package") == pkg] for a in ARMS]
+                        for left, right in _match_records(*sides, errors, abba=True):
+                            for case in lost_passing_cases(left, right):
+                                errors.append(f"lost a passing case {case!r} in {_record_label(right)}")
+                        if errors:
+                            break
                 if manifest and errors:
                     break
     except InsufficientUmaHeadroomError as exc:

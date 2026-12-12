@@ -278,6 +278,22 @@ def test_abba_complete_multiple_cycles_and_preaggregation_omission(harness, monk
     assert all("missing-both" in msg for msg in report["coverage_errors"])
 
 
+@pytest.mark.parametrize("failure_at,stop_after", [(2, 2), (3, 4)])
+def test_stop_as_soon_as_a_paired_case_regresses(harness, failure_at, stop_after):
+    calls = []
+
+    def worker(**kw):
+        calls.append(kw["label"])
+        row = _row(kw["label"])
+        if len(calls) == failure_at:
+            row["per_item_effective_scores"][1] = 0.9
+        return [row]
+
+    code, report = harness(_plan(4), worker, "--abba-compare", "base:", "cand:", "--abba-rounds", "4")
+    assert code == 1 and len(calls) == stop_after
+    assert any("lost a passing case 'b'" in err for err in report["coverage_errors"])
+
+
 @pytest.mark.parametrize("mistake", ["skipped", "failed", "duplicate", "failed-verdict", "extra", "missing"])
 def test_abba_failure_cannot_be_overwritten(harness, mistake):
     calls = 0
