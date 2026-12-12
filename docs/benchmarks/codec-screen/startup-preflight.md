@@ -2,6 +2,25 @@
 
 **The M5 worker now proves the live launch. Model startup remains on hold.** Two of ten no-load controls finished across the [initial six](startup-preflight.json), [next two](startup-interruptions.json) and [two after the worker update](startup-m5-update.json). Neither complete control had a matching treatment. The [earlier loads](startup.md) remain the last direct evidence of paging during construction.
 
+## Sustained quiet observations after the update
+
+**None of four strict checks stayed quiet for 90 seconds.** Each stopped at its first live interruption. The [observation records](startup-quiet-windows.json) include the report and worker receipt hashes. These are readiness checks on `0585b3fd`. They did not sample the checkpoint or add to the ten earlier residency controls.
+
+| Preceding observation | Staging | Seconds before stop | Live interruption | Process scans | Contended scheduler ticks |
+|---|---|---:|---|---:|---:|
+| Scheduler idle for 90.97 s | Fresh | 5.065 | High CPU use | 12 | 0 of 3 |
+| Scheduler idle for 90.74 s | Fresh | 24.963 | Indexing or backup | 56 | 1 of 11 |
+| On-device monitor quiet for 90.12 s | Fresh | 15.422 | High CPU use | 35 | 1 of 7 |
+| Scheduler idle for 91.16 s | Prepared ahead | 15.612 | High CPU use | 36 | 0 of 7 |
+
+The passive observer checked worker telemetry about every two seconds. A separate pausable CPU observer scanned processes directly, resetting the timer on contention or a sampling gap. The strict jobs then acquired an exclusive reservation and checked processes, paging and wired memory. They required a fresh first attempt and matching reservation, no automatic retries and no timed relaxation of strict admission. No strict check had missing wired samples, a process scan gap over one second, new page-outs, swap-outs or swap growth. All four finalized their locks.
+
+Two interruptions fell between scheduler samples. A clean scheduler count alone would have missed them. The pre-staged check used the same readiness script and five verified private directories, one for the check and four for the planned comparison. The failed check prevented all four arms from starting. The worker rechecked the files and removed the copies. This result leaves the role of unpacking unresolved.
+
+A seven-minute CPU observation during other scheduled work found only 1.54 seconds of continuous quiet. The final eight-minute observation looked for a longer three-minute opportunity and found 42.57 seconds at most. Its 1,030 samples included 305 interruptions, mostly compute activity. The longer search was diagnostic. The strict readiness target remains 90 seconds. An earlier observer launch used the wrong script filename and exited before sampling. Its receipt is recorded separately.
+
+Resume when host activity changes. Preserve the process checks through close and require independent evidence of lower pressure before a model load. The absence of paging without weights cannot predict what happens during weight loading.
+
 ## What changed with the M5 worker
 
 The M5 alone moved from worker build `6af5bfd20ac4` to `6c8bc6586cba` from published revision `ac1d134f`. The worker had no active jobs or reservations and received no new work during the switch. Its settings and hardware capabilities matched afterward. The coordinator and M4 Pro kept their previous versions.
