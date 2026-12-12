@@ -99,6 +99,8 @@ TOOL_CHECK = "exact-json-arguments-v1"
 
 def qwen4_cases(extraction, tools, request_digests):
     """Bind each input and reference to its position in the actual tokenized request."""
+    from fast_shared.outcome_eval.qualification import QWEN4_SOURCE_GROUPING
+
     required = {}
     hashes = []
     for name, rows, request in zip(("liquidai_extraction", "bfcl_v3"), (extraction, tools),
@@ -111,7 +113,8 @@ def qwen4_cases(extraction, tools, request_digests):
                     schema = json.loads(schema)
                 if schema.get("required"):
                     required[str(item["id"]).strip()] = schema["required"]
-    return dict(scenario="cat4-offline", case_sha256=hashes, required_fields=required)
+    return dict(scenario="cat4-offline", case_sha256=hashes, required_fields=required,
+                source_grouping=QWEN4_SOURCE_GROUPING)
 
 
 def _exact_json(raw):

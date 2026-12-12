@@ -281,6 +281,8 @@ def test_bfcl_variants_keep_case_identity_but_share_question_source():
     rows = [first, second, third]
     record = observations.case_identity("a", "cat4", "mlx", "on", bfcl_v3=rows)
     assert record["item_ids"] == ["check", "abstain", "other"]
+    frozen = observations.qwen4_cases([], rows, ["a" * 64, "b" * 64])
+    assert frozen["source_grouping"] == "document-bfcl-question-v1"
     a, b, c = record["source_ids"]
     assert a == b and a != c
     assert "balance" not in a

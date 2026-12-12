@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -4698,6 +4699,7 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     ids = [str(i) for i in range(800)]
     slices = [name for name in names for _ in range(400)]
     identity = dict(case_sha256=[strict.fingerprint(item) for item in ids], scenario="cat4-offline",
+                    source_grouping="document-bfcl-question-v1",
                     calibration_sha256=strict.fingerprint("calibration"), required_fields={})
     frozen.update(identity)
     suite.update(item_ids=ids, source_ids=ids, slice_ids=slices, min_score=0, max_loss=0.01,
@@ -4730,7 +4732,7 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
                               calls=waves, path="qmm") for phase in ("prefill", "decode")])
         measurements = {"mapped_available": True, "four_bucket_v6": {"peak_combined_with_model_mapped_bytes": peak}}
         phases = dict.fromkeys(("after_load", "after_warmup", "after_workload"), measurements)
-        row["diagnostics"].update(**identity, item_ids=ids, slice_ids=slices, installed_overlays={}, tool_check=frozen["tool_check"],
+        row["diagnostics"].update(**identity, item_ids=ids, source_ids=ids, slice_ids=slices, installed_overlays={}, tool_check=frozen["tool_check"],
                                   executions=[dict(trace, request_digest=h) for h in frozen["request_digests"]],
                                   memory_phases=phases, fp32_router=True, effective_mtp_loaded=False, device_guard_armed=True,
                                   valid_schema_rate=1.0, repeat_loop_count=0, finish_length_count=0,
@@ -4780,6 +4782,16 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
     legacy["ranking"].pop("execution_version")
     legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
     assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
+    legacy["ranking"]["execution_version"] = 2
+    legacy["ranking_hash"] = strict.fingerprint(legacy["ranking"])
+    assert shadow_codec_choice(legacy, bucket_gb=24, optimization="memory", **opts)["selected"] is None
+    old_doc = json.loads(json.dumps(doc))
+    old_doc["qualification_manifest"].pop("source_grouping")
+    for row in old_doc["results"]:
+        row["diagnostics"].pop("source_grouping")
+    case.manifest.update(old_doc["qualification_manifest"])
+    case.report.write_text(json.dumps(old_doc))
+    assert case.replay() == [1, 1]
     case.manifest.update(frozen)
     case.report.write_text(json.dumps(doc))
     assert case.replay() == [0, 0]
@@ -4799,6 +4811,9 @@ def test_qualification_independent_decisions_and_dispatch_replay(strict_runners,
         lambda d: d.update(repeat_loop_count=1),
         lambda d: d.update(valid_schema_rate=0.9),
         lambda d: d.pop("tool_check"),
+        lambda d: d.pop("source_ids"),
+        lambda d: d["source_ids"].__setitem__(-1, d["source_ids"][-2]),
+        lambda d: d.update(source_grouping="item-id-v0"),
         lambda d: d.pop("case_sha256"),
         lambda d: d["case_sha256"].reverse(),
         lambda d: d.update(scenario="changed"),

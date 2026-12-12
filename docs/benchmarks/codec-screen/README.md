@@ -136,7 +136,9 @@ The largest Tier 1 screen has 150 items per capability. Even in the best case th
 
 The worker hashes each case, including its reference, position and actual tokenized request. Replay matches the ordered hashes, scenario and calibration to the frozen manifest. The native control and the paired weight-only converter explicitly record that no calibration data was used. For older packs only the source and complete layer checksums in [the archived conversion](packs.json) establish that recipe.
 
-The opt-in Qwen4 trace records request indices at each model forward and the steps when each request entered and left. A request can finish while others continue. A normal decode step must include every live request. Chunked prompt processing and forced-token drains can process subsets. Replay checks those widths against host limits, admission and layer dispatch counts. A model tested with two active requests cannot qualify at eight. Only the new execution checks produce a version 2 execution record for shadow lookup. Older reports remain available for diagnosis.
+The opt-in Qwen4 trace records request indices at each model forward and the steps when each request entered and left. A request can finish while others continue. A normal decode step must include every live request. Chunked prompt processing and forced-token drains can process subsets. Replay checks those widths against host limits, admission and layer dispatch counts. A model tested with two active requests cannot qualify at eight. Only version 3 execution records qualify for shadow lookup. Older reports remain available for diagnosis.
+
+Both the frozen plan and every worker must record `document-bfcl-question-v1`. Replay checks the worker’s ordered source IDs against the frozen groups before it ranks a pair. This prevents an older report from counting different tool menus for the same question as independent evidence. Regenerate future plans from the inputs. Preserve old reports and their original plans together.
 
 ## Reproduction
 

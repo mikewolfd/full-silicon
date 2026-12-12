@@ -15,6 +15,8 @@ import math
 
 from .evidence import bucket_caps, validate_evidence
 
+QWEN4_SOURCE_GROUPING = "document-bfcl-question-v1"
+
 
 def qwen4_policy(slice_names, *, blind: bool, speed_tie_fraction: float, memory_tie_bytes: int,
                  bucket_percent: int = 80, min_repeats: int = 2, alpha: float = 0.05,
@@ -151,6 +153,13 @@ def _index(manifest, records):
         diag = row.get("diagnostics")
         if not isinstance(diag, Mapping) or diag.get("slice_ids") != suite["slice_ids"]:
             return None, "mismatched_slice_ids"
+        if row["package"] == "fast-qwen4" and row["suite_id"] == "cat4":
+            # Older workers treated each tool menu as an independent question.
+            if (manifest.get("source_grouping") != QWEN4_SOURCE_GROUPING
+                    or diag.get("source_grouping") != QWEN4_SOURCE_GROUPING):
+                return None, "unverified_source_grouping"
+            if diag.get("source_ids") != suite["source_ids"]:
+                return None, "mismatched_source_ids"
         rows[arm, row["repeat"]].append(row)
     return rows, None
 
