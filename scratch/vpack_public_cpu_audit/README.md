@@ -241,3 +241,25 @@ To reproduce, extract `vpack_compressed.py` and `retrieval_index.py` from `f6025
 For 12,500 eligible passages out of 100K, the default search gathers and repacks eligible token codes. An experiment used the index's existing packed blocks and passed the eligibility bitmap directly to the native scan. The warmed-index speedups at that filter size were 6.93× on M4 Pro, 6.47× on M5, 8.78× on Linux AVX2. Both scans returned identical ranked IDs and score bits for the eight queries at every tested filter size. Cold packing costs and ragged multi-vector documents remain to be measured before changing scan selection.
 
 To reproduce, use the current `vpack_compressed.py` as the experimental reference, changing the first sparse-branch condition in `_search_maxsim_filtered` to `n_allowed <= 512`. Run the public comparison with `--search-filter packed --sizes 100000 --query-count 8 --search-counts 4096 12500 25000`. The experimental reference is the bitset-scan arm.
+
+## Cold and warm filtered PQ4D MaxSim
+
+For a cold sparse query, search builds a compact token list with array operations and gathers the codes once. If the full packed blocks are already resident, multi-token queries covering at least one eighth of the documents can pass the eligible IDs directly to the native scorer. That reuse path requires at least 128 eligible tokens. Both paths preserve the existing exact rerank shortcut.
+
+Cold here means the first filtered query without cached transposed PQ4D blocks. The native library and source index were already loaded. Warm queries start with the blocks resident. All jobs used four threads and headroom. The prior column uses revision `ba5b9ee5`. Latencies are in milliseconds per query.
+
+| Machine | Layout | Block cache | Eligible | Prior | Integrated | Paired speedup |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| M4 Pro | Single | Cold | 12,500 | 3.763 | 0.539 | 7.12× |
+| M4 Pro | Ragged | Warm | 6,250 | 2.240 | 0.343 | 6.56× |
+| M4 Pro | Legal | Warm | 48 | 0.309 | 0.295 | 1.04× |
+| M5 | Single | Cold | 12,500 | 2.995 | 0.463 | 6.44× |
+| M5 | Ragged | Warm | 6,250 | 1.967 | 0.271 | 7.25× |
+| M5 | Legal | Warm | 48 | 0.274 | 0.258 | 1.06× |
+| Linux AVX2 | Single | Cold | 12,500 | 32.702 | 3.862 | 8.59× |
+| Linux AVX2 | Ragged | Warm | 6,250 | 25.298 | 2.877 | 8.71× |
+| Linux AVX2 | Legal | Warm | 48 | 4.422 | 3.555 | 1.24× |
+
+The single-vector fixture uses 100K real Cohere embeddings at 128 coordinates. The ragged fixture groups those embeddings into 25K documents, including empty spans, and four embeddings per query. The legal fixture retains the original 1,024-dimensional phrase vectors and passage boundaries. At the tabled settings the searches recovered 40/40, 36/40 and 79/80 exhaustive reference neighbors respectively. Every integrated configuration matched the previous ranked IDs and score bits on all three machines. The four-query LUT6 lookup loop had zero direct stack accesses on both Macs and Linux AVX2. [All shapes, paired timings, temporary allocations and assembly checks](../../docs/benchmarks/vpack_filtered_pq4d_layouts.json)
+
+Extract `vpack_compressed.py` from `ba5b9ee5` and `4f1f0755` into distinct files. Under the four-thread benchmark worker, run `scan_layouts.py prior.py --compact-reference compact.py`. For LegalBench, add `--legal fixture.npz`, using the fixture from `ivf_filtered_maxsim.py prepare`. Run `scan_asm_probe.py` for the ARM64 lookup-loop check and `scripts/check_pq4d_x86_spills.py --include-selection` for Linux AVX2.

@@ -4435,7 +4435,7 @@ class CompressedVPackIndex:
         eff_k = min(int(k), n_allowed)
         eff_r = min(max(eff_k, int(rerank_top_r)), n_allowed)
 
-        # Sparse filter: gather ONLY tokens of allowed_docs for O(n_allowed) scoring!
+        # Score eligible documents directly, using compact token spans when needed.
         if n_allowed * 4 <= n_docs or n_allowed <= 512:
             starts = offs[allowed_docs]
             ends = offs[allowed_docs + 1]
@@ -4558,39 +4558,52 @@ class CompressedVPackIndex:
                         out_sc[qi, :take] = cand_sc[order]
                 return out_idx, out_sc
 
-            if np.all(lens == 1):
-                flat_toks = starts
+            use_fastscan = self.codec == "pq4d_c16" and total_sub_toks >= 128
+            packed = None
+            scan_docs = None
+            # Reuse the full token layout for substantial multi-token queries only if
+            # it is already resident. A first filtered query packs just its own rows.
+            if (
+                use_fastscan
+                and self._pq4d_fastscan_blocks is not None
+                and q_normed.shape[1] > 1
+                and n_allowed * 8 >= n_docs
+                and _cpu_kernels.get_cpu_retrieval_lib()[1] is not None
+            ):
+                packed = self._pq4d_fastscan_blocks
+                scan_docs = allowed_docs
+                scan_offsets, codes, scales = offs, self.codes_u32, self.scale_bias_f16
             else:
-                # Translate compact token positions back into their original document spans.
-                flat_toks = np.arange(total_sub_toks, dtype=np.int32)
-                flat_toks += np.repeat(starts - sub_offsets[:-1], lens)
-
-            sub_codes_u32 = None
-            sub_packed = None
-            if self.codec == "pq4d_c16" and total_sub_toks >= 128:
-                sub_codes_u32 = self.codes_u32[flat_toks]
-                sub_packed = pack_pq4d_c16_fastscan_blocks(sub_codes_u32)
-            sub_sb_f16 = (
-                np.ascontiguousarray(self.scale_bias_f16[flat_toks], dtype=np.float16)
-                if (sub_packed is not None and self.scale_bias_f16 is not None)
-                else None
-            )
+                if np.all(lens == 1):
+                    flat_toks = starts
+                else:
+                    # Translate compact token positions back into their original document spans.
+                    flat_toks = np.arange(total_sub_toks, dtype=np.int32)
+                    flat_toks += np.repeat(starts - sub_offsets[:-1], lens)
+                if use_fastscan:
+                    scan_offsets = sub_offsets
+                    codes = self.codes_u32[flat_toks]
+                    scales = self.scale_bias_f16[flat_toks] if self.scale_bias_f16 is not None else None
+                    packed = pack_pq4d_c16_fastscan_blocks(codes)
             for qi in range(n_q):
                 q_rot, q_sq, q_const = _rotate_query_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                 )
-                if sub_packed is not None:
+                if packed is not None:
                     assert self.codebook_f32 is not None
                     doc_sc = pq4d_c16_score_maxsim_fastscan(
                         q_rot,
                         q_const,
                         self.codebook_f32,
-                        sub_packed,
-                        sub_offsets,
-                        sub_sb_f16,
-                        raw_codes=sub_codes_u32,
+                        packed,
+                        scan_offsets,
+                        scales,
+                        raw_codes=codes,
+                        doc_ids=scan_docs,
                         polish_top_r=max(64, eff_r),
                     )
+                    if scan_docs is not None:
+                        doc_sc = doc_sc[scan_docs]
                 else:
                     tok_sc = self._score_dense_subset_cpu(
                         q_rot,

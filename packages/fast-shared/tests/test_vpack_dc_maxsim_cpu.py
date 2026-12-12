@@ -103,6 +103,43 @@ def test_sparse_fp16_search_preserves_ragged_spans_and_original_ids(monkeypatch)
     assert np.all(ids[:, -1] == -1)
 
 
+@pytest.mark.parametrize("refinement", [False, True])
+def test_filtered_pq4d_reuses_resident_blocks_and_preserves_ties(monkeypatch, refinement):
+    rng = np.random.default_rng(517)
+    lengths = np.tile(np.array([0, 1, 2, 3, 4, 5, 8, 9], dtype=np.int32), 64)
+    offsets = np.r_[np.int32(0), np.cumsum(lengths, dtype=np.int32)]
+    distinct = rng.standard_normal((19, 128), dtype=np.float32)
+    docs = distinct[rng.integers(len(distinct), size=offsets[-1])]
+    queries = rng.standard_normal((2, 4, 128), dtype=np.float32)
+    queries[1] = 0
+    index = CompressedVPackIndex.build(
+        docs, doc_offsets=offsets, codec="pq4d_c16", pq_iters=3,
+        include_rerank_fp16=refinement, use_metal=False,
+    )
+    eligible = np.sort(rng.choice(len(lengths), size=96, replace=False)).astype(np.int32)
+    options = dict(k=10, rerank_top_r=24, allow_ids=eligible, use_metal=False)
+    cold_ids, cold_scores = index.search_maxsim(queries, **options)
+    assert index._pq4d_fastscan_blocks is None
+
+    packed = index._get_pq4d_fastscan_blocks()
+    native, library = vc._cpu_kernels.get_cpu_retrieval_lib()
+    score = vc.pq4d_c16_score_maxsim_fastscan
+    used = []
+
+    def check_layout(*args, **kwargs):
+        used.append(args[3] is packed)
+        if args[3] is packed:
+            np.testing.assert_array_equal(kwargs["doc_ids"], eligible)
+        return score(*args, **kwargs)
+
+    monkeypatch.setattr(vc, "pq4d_c16_score_maxsim_fastscan", check_layout)
+    warm_ids, warm_scores = index.search_maxsim(queries, **options)
+    assert used == [library is not None] * len(queries), native
+    np.testing.assert_array_equal(warm_ids, cold_ids)
+    np.testing.assert_array_equal(warm_scores.view(np.uint32), cold_scores.view(np.uint32))
+    assert np.isin(warm_ids, eligible).all()
+
+
 def _make_ragged_corpus(
     n_docs: int,
     dim: int,
