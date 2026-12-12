@@ -1,0 +1,239 @@
+{
+  "method": "Four fixed public pipeline modes search the same held-out queries and passage IDs. Lexical search uses full text and dense search uses the existing 96-token passage embeddings. All modes return ten results and use the shipped candidate depths. The all-query mean scores sampled queries without an in-corpus positive as zero. Counts of improvements and losses compare each query against dense PQ4D search.",
+  "expected_comparisons": [
+    "M4 Pro hybrid",
+    "M5 hybrid"
+  ],
+  "results": {
+    "M5 hybrid": {
+      "job": "job-a53f43eee051",
+      "bundle": "4a0223028dc0348f9fd5bf999d9ea78a8cb0eadf37b0fefce014a53fe17861f2",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "auto",
+        "peak_phys_footprint_mib": 1163.688,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": -16.0
+      },
+      "result": [
+        {
+          "model": "eg2",
+          "dataset": {
+            "model": "eg2",
+            "dataset": "BeIR/fiqa",
+            "revision": "12dc171a9d06c5d67745ad2bdc96a38b0910682a",
+            "max_tokens": 96,
+            "seed": 64,
+            "dimensions": 512,
+            "splits": {
+              "queries": {
+                "count": 512,
+                "sha256": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124",
+                "ids_sha256": "4c9706fc12075bf479b4a3c551e27665956361bf8019d7ba5a29a680ce06ac92"
+              },
+              "corpus": {
+                "count": 50000,
+                "sha256": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+                "ids_sha256": "615511cbe3e314b3167ee54642d80279cc0b82d37c1c37d963afcfc889f01edb"
+              }
+            }
+          },
+          "qrels_revision": "252958f2d646e22cab6d0c72dd3f0d5de6d0655a",
+          "qrels_sha256": {
+            "dev": "03b27e547cd29dc721c3b93ce8ddd70df6b2d0ce954d8ef3659d386e8cd72c11",
+            "test": "6adc2a640dcdd22bb8b3858f89107adef2a7c3db20a63550dfa7a0f71e379e44"
+          },
+          "queries": 56,
+          "queries_with_positive": 52,
+          "metrics": {
+            "dense": {
+              "ndcg_at_10_all": 0.3125468388029137,
+              "ndcg_at_10_with_positive": 0.3365889033262147,
+              "queries_with_hit": 33,
+              "versus_dense": {
+                "improved": 0,
+                "tied": 56,
+                "worse": 0
+              }
+            },
+            "bm25": {
+              "ndcg_at_10_all": 0.22873526432816155,
+              "ndcg_at_10_with_positive": 0.24633028466109705,
+              "queries_with_hit": 21,
+              "versus_dense": {
+                "improved": 9,
+                "tied": 20,
+                "worse": 27
+              }
+            },
+            "hybrid_default": {
+              "ndcg_at_10_all": 0.347625182216714,
+              "ndcg_at_10_with_positive": 0.3743655808487689,
+              "queries_with_hit": 35,
+              "versus_dense": {
+                "improved": 15,
+                "tied": 34,
+                "worse": 7
+              }
+            },
+            "hybrid_rrf": {
+              "ndcg_at_10_all": 0.35589250774372516,
+              "ndcg_at_10_with_positive": 0.3832688544932425,
+              "queries_with_hit": 34,
+              "versus_dense": {
+                "improved": 14,
+                "tied": 32,
+                "worse": 10
+              }
+            }
+          }
+        },
+        {
+          "model": "bge",
+          "dataset": {
+            "model": "bge",
+            "dataset": "BeIR/fiqa",
+            "revision": "12dc171a9d06c5d67745ad2bdc96a38b0910682a",
+            "max_tokens": 96,
+            "seed": 64,
+            "dimensions": 384,
+            "splits": {
+              "queries": {
+                "count": 512,
+                "sha256": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203",
+                "ids_sha256": "4c9706fc12075bf479b4a3c551e27665956361bf8019d7ba5a29a680ce06ac92"
+              },
+              "corpus": {
+                "count": 20000,
+                "sha256": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+                "ids_sha256": "22485d285a7bed4d639556e92b77973da8070c35e1d385f0f80afd03fc2121ef"
+              }
+            }
+          },
+          "qrels_revision": "252958f2d646e22cab6d0c72dd3f0d5de6d0655a",
+          "qrels_sha256": {
+            "dev": "03b27e547cd29dc721c3b93ce8ddd70df6b2d0ce954d8ef3659d386e8cd72c11",
+            "test": "6adc2a640dcdd22bb8b3858f89107adef2a7c3db20a63550dfa7a0f71e379e44"
+          },
+          "queries": 56,
+          "queries_with_positive": 36,
+          "metrics": {
+            "dense": {
+              "ndcg_at_10_all": 0.31306479250962976,
+              "ndcg_at_10_with_positive": 0.4869896772372019,
+              "queries_with_hit": 25,
+              "versus_dense": {
+                "improved": 0,
+                "tied": 56,
+                "worse": 0
+              }
+            },
+            "bm25": {
+              "ndcg_at_10_all": 0.18200631347392096,
+              "ndcg_at_10_with_positive": 0.2831209320705438,
+              "queries_with_hit": 16,
+              "versus_dense": {
+                "improved": 6,
+                "tied": 32,
+                "worse": 18
+              }
+            },
+            "hybrid_default": {
+              "ndcg_at_10_all": 0.3252301758988576,
+              "ndcg_at_10_with_positive": 0.5059136069537783,
+              "queries_with_hit": 28,
+              "versus_dense": {
+                "improved": 8,
+                "tied": 42,
+                "worse": 6
+              }
+            },
+            "hybrid_rrf": {
+              "ndcg_at_10_all": 0.30973951568352664,
+              "ndcg_at_10_with_positive": 0.481817024396597,
+              "queries_with_hit": 27,
+              "versus_dense": {
+                "improved": 8,
+                "tied": 39,
+                "worse": 9
+              }
+            }
+          }
+        },
+        {
+          "model": "pplx",
+          "dataset": {
+            "model": "pplx",
+            "dataset": "BeIR/fiqa",
+            "revision": "12dc171a9d06c5d67745ad2bdc96a38b0910682a",
+            "max_tokens": 96,
+            "seed": 64,
+            "dimensions": 1024,
+            "splits": {
+              "queries": {
+                "count": 512,
+                "sha256": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551",
+                "ids_sha256": "4c9706fc12075bf479b4a3c551e27665956361bf8019d7ba5a29a680ce06ac92"
+              },
+              "corpus": {
+                "count": 50000,
+                "sha256": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+                "ids_sha256": "615511cbe3e314b3167ee54642d80279cc0b82d37c1c37d963afcfc889f01edb"
+              }
+            }
+          },
+          "qrels_revision": "252958f2d646e22cab6d0c72dd3f0d5de6d0655a",
+          "qrels_sha256": {
+            "dev": "03b27e547cd29dc721c3b93ce8ddd70df6b2d0ce954d8ef3659d386e8cd72c11",
+            "test": "6adc2a640dcdd22bb8b3858f89107adef2a7c3db20a63550dfa7a0f71e379e44"
+          },
+          "queries": 56,
+          "queries_with_positive": 52,
+          "metrics": {
+            "dense": {
+              "ndcg_at_10_all": 0.5144983329546149,
+              "ndcg_at_10_with_positive": 0.5540751277972776,
+              "queries_with_hit": 42,
+              "versus_dense": {
+                "improved": 0,
+                "tied": 56,
+                "worse": 0
+              }
+            },
+            "bm25": {
+              "ndcg_at_10_all": 0.22873526432816155,
+              "ndcg_at_10_with_positive": 0.24633028466109705,
+              "queries_with_hit": 21,
+              "versus_dense": {
+                "improved": 4,
+                "tied": 16,
+                "worse": 36
+              }
+            },
+            "hybrid_default": {
+              "ndcg_at_10_all": 0.5153932856456297,
+              "ndcg_at_10_with_positive": 0.555038923002986,
+              "queries_with_hit": 41,
+              "versus_dense": {
+                "improved": 9,
+                "tied": 38,
+                "worse": 9
+              }
+            },
+            "hybrid_rrf": {
+              "ndcg_at_10_all": 0.47981681858570674,
+              "ndcg_at_10_with_positive": 0.5167258046307611,
+              "queries_with_hit": 43,
+              "versus_dense": {
+                "improved": 12,
+                "tied": 25,
+                "worse": 19
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
