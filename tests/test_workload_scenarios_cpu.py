@@ -237,3 +237,49 @@ def test_ocr_json_keeps_page_observations_separate_from_preset(monkeypatch, caps
     data = json.loads(capsys.readouterr().out)
     assert data["scenario"]["requested"]["backend"] == "auto"
     assert data["results"][0]["backend_used"] == "apple-vision"
+
+
+@pytest.mark.parametrize("name,expected", [("original-writing", False), ("editing-revision", True)])
+def test_answer_after_thinking_respects_preset_and_reports_both_passes(monkeypatch, capsys, name, expected):
+    from threading import RLock
+    from fast_gemma4 import engine
+
+    args = gemma.build_parser().parse_args(["generate", "Q", "--scenario", name, "--enable-thinking", "--json"])
+    eng = object.__new__(engine.FastGemma4Engine)
+    eng.default_mode = "auto"
+    eng._gpu_lock = RLock()
+    eng.close = Mock()
+    eng.model = SimpleNamespace(prefill_prefix=lambda ids: None, enable_moe=False)
+    eng.tokenizer = SimpleNamespace(encode_channel_close_suffix=lambda: [111], decode=lambda *a, **kw: "ok",
+                                    stop_token_ids=frozenset())
+    eng.encode_prompts = Mock(return_value=[[2, 3]])
+    eng.resolve_call_kv_i8 = Mock(return_value=False)
+    eng._maybe_get_ane_ring = Mock(return_value=None)
+    eng._resolve_session_suffix_drafter = Mock(return_value=("mock-drafter", False))
+    eng._effective_ane_ring_variant = Mock(return_value="fp16")
+    eng._loop_decode_fn = Mock(return_value=None)
+    real_batch = eng.generate_batch
+
+    def generate_batch(prompts, **kwargs):
+        if kwargs.get("auto_answer_reserve") is False:
+            assert kwargs["speculative"] is (None if expected else False)
+            assert kwargs["speculative_mode"] == ("suffix" if expected else "auto")
+            partial = engine.GenerationItem("partial", None, [4], 2, 1, False, True, "length")
+            return engine.GenerationBatchResult([partial], {"mode_used": "gpu", "speculative": False})
+        return real_batch(prompts, **kwargs)
+
+    def decode(*args, **kwargs):
+        assert kwargs["b1_mtp_handoff"] is expected
+        assert kwargs.get("suffix_drafter") == ("mock-drafter" if expected else None)
+        assert kwargs.get("mtp_drafter_fn") is None
+        return {"gen_toks": [[5]], "used_speculative": expected, "b1_suffix_handoffs": int(expected)}
+
+    eng.generate_batch = generate_batch
+    monkeypatch.setattr(gemma, "_make_engine", lambda args: eng)
+    monkeypatch.setattr(engine, "mx", SimpleNamespace(get_peak_memory=lambda: 0))
+    monkeypatch.setattr(engine, "run_decode_rolling", decode)
+    assert args.func(args) == 0
+    settings = json.loads(capsys.readouterr().out)["scenario"]["effective"]
+    assert settings["speculative"] is expected
+    assert settings["drafting_by_pass"]["thinking"]["speculative"] is False
+    assert settings["drafting_by_pass"]["answer"]["speculative"] is expected

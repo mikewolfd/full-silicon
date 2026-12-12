@@ -2905,7 +2905,7 @@ class FastGemma4Engine:
         item = res.items[0]
         item.generation_settings = {
             k: res.stats[k] for k in ("mode_used", "speculative", "speculative_backend",
-                                      "two_pass_thinking", "auto_answer_reserve") if k in res.stats
+                                      "two_pass_thinking", "auto_answer_reserve", "drafting_by_pass") if k in res.stats
         }
         return item
 
@@ -3187,6 +3187,8 @@ class FastGemma4Engine:
         kv_i8: bool | str | None,
         profile: str | None,
         auto_answer_reserve_applied: bool = False,
+        speculative_mode: str = "auto",
+        cascade_hysteresis_k0: int = 1,
     ) -> GenerationBatchResult:
         """Run rolling Pass-1 thinking up to `thinking_budget`, then close unclosed `<|channel>` and decode `answer_budget`."""
         t0 = time.perf_counter()
@@ -3209,6 +3211,8 @@ class FastGemma4Engine:
             seed=seed,
             mode=mode,
             speculative=speculative,
+            speculative_mode=speculative_mode,
+            cascade_hysteresis_k0=cascade_hysteresis_k0,
             batch_size=batch_size,
             compact=compact,
             use_chat_template=use_chat_template,
@@ -3272,6 +3276,7 @@ class FastGemma4Engine:
         pass2_pre_sec = 0.0
         pass2_out_tok = 0
         pass2_ane = False
+        drafting = {"thinking": {k: res1.stats.get(k) for k in ("speculative", "speculative_backend")}}
         if pass2_indices and int(answer_budget) > 0:
             if callable(getattr(mx, "clear_cache", None)):
                 mx.clear_cache()
@@ -3291,7 +3296,15 @@ class FastGemma4Engine:
                 enable_ff_jump=enable_ff_jump,
                 mode=mode,
                 cache_prefix=(len(pass2_indices) > 1),
+                speculative=speculative,
+                speculative_mode=speculative_mode,
             )
+            backends = [name for key, name in (("b1_suffix_handoffs", "session_suffix_linear"),
+                                                 ("b1_mtp_handoffs", "mtp")) if roll2.get(key)]
+            drafting["answer"] = {
+                "speculative": roll2.get("used_speculative"),
+                "speculative_backend": "+".join(backends) or None,
+            }
             pass2_pre_sec = float(roll2.get("prefill_sec", 0.0) or 0.0)
             pass2_dec_sec = float(roll2.get("decode_sec", 0.0) or 0.0)
             pass2_out_tok = int(roll2.get("tot_out_tok", 0) or 0)
@@ -3336,6 +3349,12 @@ class FastGemma4Engine:
             else "gpu"
         )
         stats = dict(res1.stats)
+        if "answer" in drafting:
+            used = [step["speculative"] for step in drafting.values()]
+            stats["speculative"] = True if any(used) else (None if None in used else False)
+            names = {step["speculative_backend"] for step in drafting.values() if step["speculative"]}
+            stats["speculative_backend"] = next(iter(names)) if len(names) == 1 else None
+        stats["drafting_by_pass"] = drafting
         stats.update(
             {
                 "mode_used": mode_used,
@@ -3620,6 +3639,8 @@ class FastGemma4Engine:
                 kv_i8=kv_i8,
                 profile=profile,
                 auto_answer_reserve_applied=auto_reserve_used,
+                speculative_mode=eff_spec_mode,
+                cascade_hysteresis_k0=eff_hysteresis_k0,
             )
 
         with self._gpu_lock:
