@@ -238,9 +238,12 @@ def main():
                                         process=json.loads(output)))
         return 0
 
+    if args.worker_out_file and os.getenv("QWEN4_WATCH_PARENT") != str(os.getppid()):
+        cli.error("diagnostic child requires the live parent supervisor")
     from bench_lib import pressure, strict
     from bench_lib.qwen4_startup import monitor_wired, wired_issue
-    from fast_shared.bench import locked_swap_window, run_isolated_json_worker, write_worker_json
+    from bench_lib.qwen4_watch import run_watched
+    from fast_shared.bench import locked_swap_window, write_worker_json
 
     if args.worker_out_file:
         args.process = process
@@ -260,20 +263,18 @@ def main():
         cli.error(str(exc))
     with locked_swap_window(label="qwen4-diagnose", min_free_mem_gib=18 if "oQ3e" in str(args.model) else 24) as lock:
         with pressure.window(True) as counters, monitor_wired(host["capacity_bytes"]) as wired:
-            if counters["start"] is None:
-                raise RuntimeError("missing pressure counters")
-            worker = None if wired_issue(wired) else run_isolated_json_worker([sys.executable, *sys.argv], timeout_sec=210)
+            worker, watch = run_watched([sys.executable, *sys.argv], counters, wired)
     payload = (worker or {}).get("payload") or {}
-    reasons = []
+    reasons = [watch["issue"]] if watch.get("issue") else []
     issue = pressure.assess(counters)[1]
-    if issue:
+    if issue and issue not in reasons:
         reasons.append(issue)
-    if issue := wired_issue(wired):
+    if (issue := wired_issue(wired)) and issue not in reasons:
         reasons.append(issue)
     if not lock.get("finalized") or lock.get("swap_delta_mib", 1) > 0:
         reasons.append("invalid_lock")
     if worker is None:
-        reasons.append("not_launched")
+        reasons.append("interrupted" if watch["launched"] else "not_launched")
     elif worker["returncode"] != 0 or not payload:
         reasons.append("worker_failed")
     elif args.probe != "idle" and (not payload.get("mapped_available") or
@@ -286,7 +287,7 @@ def main():
         reasons.append(payload["stopped"])
     report = dict(probe=args.probe, nocache=args.nocache, diagnostic_only=True, deployment_approved=False,
                   parent_dont_write_bytecode=sys.dont_write_bytecode,
-                  host=host, counters=counters, wired=wired, reasons=reasons, **payload)
+                  host=host, counters=counters, wired=wired, watch=watch, reasons=reasons, **payload)
     write_report(args.out, report)
     print(args.probe, reasons, counters)
     return int(bool(reasons))

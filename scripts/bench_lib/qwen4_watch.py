@@ -66,7 +66,9 @@ def run_watched(cmd, counters, wired, *, timeout_sec=210):
         except Exception as exc:
             raise _Interrupt("contention_unavailable") from exc
         check()
-        worker = run_isolated_json_worker(cmd, timeout_sec=timeout_sec, poll_worker=check)
+        worker = run_isolated_json_worker(
+            cmd, timeout_sec=timeout_sec, poll_worker=check, env={"QWEN4_WATCH_PARENT": str(os.getpid())},
+        )
         check()
         watch["status"] = "ok"
     except _Interrupt as exc:

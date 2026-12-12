@@ -56,7 +56,7 @@ def observation(job, *, suppressed=True, control=True, free=10):
     writes = dict(io, written_bytes=0 if suppressed else 20)
     process = dict(
         local_sources=True, dont_write_bytecode=suppressed, env_suppressed=suppressed,
-        pid=12, python="3.13", pyc_before=0, pyc_after=0 if suppressed else 2,
+        first_attempt=True, fence=1, pid=12, python="3.13", pyc_before=0, pyc_after=0 if suppressed else 2,
         source_sha256="a" * 64, host_sha256="b" * 64, interpreter_sha256="c" * 64,
         worker_job_sha256=admit._hash(job), worker_node_sha256=admit._hash("node"),
         safe_wired_limit_bytes=720000, io_early=io, io_imported=writes,
@@ -77,7 +77,7 @@ def observation(job, *, suppressed=True, control=True, free=10):
         peak_bytes=33000, mapped_available=True,
     )
     start = {"A1": 1, "B1": 2, "B2": 3, "A2": 4}.get(job, 5)
-    worker = dict(job_id=job, node_id="node", state="succeeded", quiesce_mode="strict",
+    worker = dict(fencing_token=1, job_id=job, node_id="node", state="succeeded", quiesce_mode="strict",
                   started_at=start, finished_at=start+0.9, exit_code=0,
                   workload_class="exclusive_bench", valid_row61=True, evicted_servers=[], attempt=1,
                   quiescence_contenders_start=0, swap_delta_mib=0,
@@ -150,7 +150,7 @@ def test_control_must_be_matched_complete_and_independent(issue):
 
 @pytest.mark.parametrize("issue", [
     "digest", "missing", "snapshot", "worker_limit", "host", "residency", "nocache", "source",
-    "guard", "sample", "unsuppressed", "start", "free", "nonfinite", "writes", "replay",
+    "guard", "sample", "retry", "unsuppressed", "start", "free", "nonfinite", "writes", "replay",
 ])
 def test_refuse_before_constructor(tmp_path, issue):
     args, data = prepare(tmp_path)
@@ -175,6 +175,8 @@ def test_refuse_before_constructor(tmp_path, issue):
         data["device_guard_lines"][1] += 1
     elif issue == "sample":
         args.sample_residency = False
+    elif issue == "retry":
+        args.process["first_attempt"] = False
     elif issue == "unsuppressed":
         args.process["dont_write_bytecode"] = False
     elif issue == "start":
@@ -204,3 +206,19 @@ def test_replaying_a_rehashed_record_still_requires_bounds_and_change(tmp_path, 
     args, data = prepare(tmp_path, record)
     with pytest.raises(ValueError):
         admit.require_admission(args, data)
+
+
+def test_matching_early_free_pages_cannot_hide_later_drop():
+    inputs = controls()
+    inputs["controls"][0][0]["events"][1]["vm"]["Pages free"] = 1
+    with pytest.raises(ValueError, match="admission_unmatched_endpoint"):
+        admit.freeze_admission(**inputs)
+
+
+def test_child_entry_cannot_skip_parent_watch(tmp_path):
+    result = subprocess.run([sys.executable, ROOT / "scripts/qwen4_diagnose.py", "unused",
+                             "--probe", "startup", "--out", tmp_path / "out", "--sample-residency",
+                             "--admission", "unused", "--admission-digest", "a" * 64,
+                             "--worker-out-file", tmp_path / "child"], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2 and "live parent supervisor" in result.stderr
+    assert not (tmp_path / "child").exists()
