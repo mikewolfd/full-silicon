@@ -382,16 +382,22 @@ def pq4d_c16_score_dense_cpu(
     return scores
 
 
+def _nibble_scan_layout(dim: int) -> tuple[int, int, int]:
+    # C4 uses two packed words per 128 actual dimensions, PQ uses four.
+    if dim <= 0 or dim % 64:
+        raise ValueError("Nibble scan layout dimension must be a positive multiple of 64")
+    words = dim // 32
+    lanes = 8 if words % 8 == 0 else (4 if words % 4 == 0 else 2)
+    return dim // 4, words, lanes
+
+
 @lru_cache(maxsize=32)
 def _build_pq4d_c16_dense_kernel(
     dim: int, batch_iters: int = 16, use_scale_bias: bool = False
 ) -> tuple[Any, int]:
     mx = _resolve_use_metal(True)
     assert mx is not None
-    d = validate_v3_dim(dim)
-    g = d // 4
-    n_words = d // 32
-    lanes = 8 if (n_words % 8 == 0) else 4
+    g, n_words, lanes = _nibble_scan_layout(dim)
     iters_k = n_words // lanes
     vecs_per_sg = 32 // lanes
     vecs_per_tg_iter = 4 * vecs_per_sg
@@ -533,10 +539,7 @@ def _build_pq4d_c16_dense_qtiled_kernel(
     """2D Q-tiled `pq4d_c16` Dense Metal kernel with `<= 16 KiB` TG SRAM LUT (`fs-7v2y`, `fs-nwnd`)."""
     mx = _resolve_use_metal(True)
     assert mx is not None
-    d = validate_v3_dim(dim)
-    g = d // 4
-    n_words = d // 32
-    lanes = 8 if (n_words % 8 == 0) else 4
+    g, n_words, lanes = _nibble_scan_layout(dim)
     iters_k = n_words // lanes
     vecs_per_sg = 32 // lanes
     vecs_per_tg_iter = 4 * vecs_per_sg
@@ -657,7 +660,7 @@ def _build_pq4d_c16_dense_qtiled_kernel(
     }}
     """
     kern = mx.fast.metal_kernel(
-        name=f"vpack_v3_pq4d_c16_dense{k_suffix}_qt{q_tile}_f16s{int(use_fp16_sram)}_sr{int(use_sram)}_d{d}_b{batch_iters}",
+        name=f"vpack_v3_pq4d_c16_dense{k_suffix}_qt{q_tile}_f16s{int(use_fp16_sram)}_sr{int(use_sram)}_d{dim}_b{batch_iters}",
         input_names=in_names,
         output_names=["scores"],
         header=_METAL_COMMON_HEADER,

@@ -45,6 +45,7 @@ import numpy as np
 
 from .embeddings import accepts_kwarg, truncate_and_normalize
 from .retrieval_index import (
+    VALID_COMPRESSED_CODECS as _VPACK_V3_CODECS,
     VALID_INDEX_MODES,
     VALID_WINDOW_AGGS,
     CompactRetrievalIndex,
@@ -61,7 +62,6 @@ _VPACK_MAGIC = b"RFVP0001"
 _VPACK_SCHEMA_VERSION = "2"
 _VPACK_V3_SCHEMA_VERSION = "3"
 _VPACK_V2_MODES: frozenset[str] = frozenset({"binary_i8", "ivf_i8", "flat_f16"})
-_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
 _MISSING_VIDX = 0xFFFFFFFF
 
 

@@ -31,6 +31,7 @@ from typing import Any, Literal
 import numpy as np
 
 from . import cpu_kernels as _cpu_kernels
+from ._vpack_common import VALID_VPACK_V3_CODECS as VALID_COMPRESSED_CODECS, VPackV3Codec as CompressedCodec
 from .cpu_kernels import (
     NF4_DEFAULT_RHT_SEED,
     CpuBackendMode,
@@ -72,8 +73,6 @@ NF4_MIDPOINTS_I8: np.ndarray = np.array(
     dtype=np.float32,
 )
 NF4_GAUSS_SCALE: float = 46.47600
-VALID_COMPRESSED_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
-CompressedCodec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"]
 EMB2_Q512_QR_VECTOR_SPACE: str = "emb2_q512_qr_v1"
 VALID_VECTOR_SPACES: frozenset[str] = frozenset({EMB2_Q512_QR_VECTOR_SPACE})
 VectorSpace = Literal["emb2_q512_qr_v1"]

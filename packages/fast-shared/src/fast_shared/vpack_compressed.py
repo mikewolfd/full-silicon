@@ -1,4 +1,4 @@
-"""Production `.vpack v3` compressed-domain retrieval codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`).
+"""Production `.vpack v3` compressed-domain retrieval codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`, dense-only `e8q_c4`).
 
 Dependency-light (`numpy` + lazy `mlx`) implementation of compressed-domain Dense and
 multi-vector `MaxSim` retrieval across Apple Silicon Metal GPU and portable NumPy CPU:
@@ -88,6 +88,7 @@ from ._vpack_common import (  # noqa: F401
     DCNegAgg,
     DEFAULT_FWHT_SEED,
     VPackV3Codec,
+    VALID_VPACK_V3_CODECS,
     _MAXSIM_METAL_SCRATCH_CAP_BYTES,
     _METAL_COMMON_HEADER,
     _MISSING_VIDX,
@@ -199,6 +200,7 @@ from ._vpack_l5 import (  # noqa: F401
     validate_l5_r4_alpha_mode,
     validate_l5_r4_compand_mode,
 )
+from ._vpack_e8q_c4 import C4_ROOTS, e8q_c4_score_cpu, e8q_c4_score_metal, encode_e8q_c4
 from ._vpack_pq4d import (  # noqa: F401
     _build_pq4d_c16_dense_kernel,
     _build_pq4d_c16_dense_qtiled_kernel,
@@ -225,7 +227,6 @@ def __getattr__(name: str) -> Any:
 VPACK_MAGIC: bytes = b"RFVP0001"
 VPACK_V2_SCHEMA_VERSION: str = "2"
 VPACK_V3_SCHEMA_VERSION: str = "3"
-VALID_VPACK_V3_CODECS: frozenset[str] = frozenset({"gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"})
 VALID_DC_NEG_AGGS: frozenset[str] = frozenset({"sum", "mean", "max"})
 VALID_VPACK_PRUNE_MODES: frozenset[str] = frozenset({"none", "siftmax"})
 VPackPruneMode = Literal["none", "siftmax"]
@@ -2075,7 +2076,7 @@ def _select_topk_indices_2d_metal(
 
 @dataclass
 class CompressedVPackIndex:
-    """Compressed-domain retrieval index backing `.vpack v3` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`).
+    """Compressed-domain retrieval index backing `.vpack v3` (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`, dense-only `e8q_c4`).
 
     Holds contiguous or zero-copy `mmap`-backed NumPy buffers and lazily caches Metal GPU
     mirrors when queried with `use_metal=True` (or `use_metal=None` on Apple Silicon GPU).
@@ -2111,6 +2112,18 @@ class CompressedVPackIndex:
             raise ValueError(
                 f"l5_compand_mode={self.l5_compand_mode!r} is only valid for codec='l5_r4', got codec={self.codec!r}"
             )
+        if self.codec == "e8q_c4":
+            if self.doc_offsets_i32 is not None:
+                raise ValueError("e8q_c4 supports dense indexes only")
+            if (
+                self.codes_u32.ndim != 2
+                or self.codes_u32.shape[1] != self.dim // 64
+                or self.codes_u32.dtype != np.uint32
+                or self.scale_bias_f16 is None
+                or self.scale_bias_f16.shape != (len(self.codes_u32), 2)
+                or self.scale_bias_f16.dtype != np.float16
+            ):
+                raise ValueError("Invalid e8q_c4 packed codes or scale_bias_f16")
         self.fwht_seed = int(self.fwht_seed)
         r1, r2 = _cached_fwht_signs(self.dim, self.fwht_seed)
         self._r1_f32 = r1
@@ -2295,6 +2308,8 @@ class CompressedVPackIndex:
 
         offs_i32: np.ndarray | None = None
         if doc_offsets is not None:
+            if eff_codec == "e8q_c4":
+                raise ValueError("e8q_c4 supports dense indexes only")
             offs_i32 = np.ascontiguousarray(doc_offsets, dtype=np.int32)
             if (
                 offs_i32.ndim != 1
@@ -2363,7 +2378,7 @@ class CompressedVPackIndex:
                 dim=dim,
                 fwht_seed=fwht_seed,
                 mu_f32=mu_f32,
-                codes_u32=np.empty((0, dim // 16), dtype=np.uint32),
+                codes_u32=np.empty((0, dim // (64 if eff_codec == "e8q_c4" else 16)), dtype=np.uint32),
                 scale_bias_f16=np.empty((0, 2), dtype=np.float16),
                 doc_offsets_i32=offs_i32,
                 rerank_fp16=rerank_f16,
@@ -2500,7 +2515,10 @@ class CompressedVPackIndex:
                 l5_compand_mode=applied_l5_cm,
             )
 
-        codes_u32, sb_f16 = encode_e8_2b(d_c_rot, symmetric=True, use_metal=use_metal)
+        if eff_codec == "e8q_c4":
+            codes_u32, sb_f16 = encode_e8q_c4(d_c_rot)
+        else:
+            codes_u32, sb_f16 = encode_e8_2b(d_c_rot, symmetric=True, use_metal=use_metal)
         if has_zero:
             codes_u32[zero_mask] = np.uint32(0)
             sb_f16[zero_mask, 0] = np.float16(0.0)
@@ -2755,7 +2773,10 @@ class CompressedVPackIndex:
         else:
             assert self.scale_bias_f16 is not None
             new_rot = fwht128x2(normed - self.mu_f32[None, :], self._r1_f32, self._r2_f32)
-            new_codes, new_sb = encode_e8_2b(new_rot, symmetric=True, use_metal=use_metal)
+            if self.codec == "e8q_c4":
+                new_codes, new_sb = encode_e8q_c4(new_rot)
+            else:
+                new_codes, new_sb = encode_e8_2b(new_rot, symmetric=True, use_metal=use_metal)
             if has_zero:
                 new_codes[zero_mask] = np.uint32(0)
                 new_sb[zero_mask, 0] = np.float16(0.0)
@@ -2791,6 +2812,8 @@ class CompressedVPackIndex:
             c["codes"] = mx.array(self.codes_u32, dtype=mx.uint32)
             if self.norms_f16 is not None:
                 c["norms"] = mx.array(self.norms_f16, dtype=mx.float16)
+            if self.codec == "e8q_c4":
+                c["c4_roots"] = mx.array(C4_ROOTS)
             if self.codebook_f32 is not None:
                 cb_mx = mx.array(self.codebook_f32, dtype=mx.float32)  # guard: allow-fp32
                 c["codebook"] = cb_mx
@@ -2866,6 +2889,8 @@ class CompressedVPackIndex:
                 bufs["scale_bias"],
                 compand_mode=self.l5_compand_mode,
             )
+        if self.codec == "e8q_c4":
+            return e8q_c4_score_metal(mx, q_rot, q_const, bufs["codes"], bufs["scale_bias"], bufs["c4_roots"])
         return e8_2b_dense_batch_score_metal(q_rot, q_const, bufs["codes"], bufs["scale_bias"])
 
     def score_dense(
@@ -2935,6 +2960,9 @@ class CompressedVPackIndex:
                 out = pq4d_c16_score_dense_cpu(
                     q_rot, q_const, self.codebook_f32, self.codes_u32, self.scale_bias_f16
                 )
+        elif self.codec == "e8q_c4":
+            assert self.scale_bias_f16 is not None
+            out = e8q_c4_score_cpu(q_rot, q_const, self.codes_u32, self.scale_bias_f16)
         elif self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             out = l5_r4_score_dense_cpu(
@@ -3397,6 +3425,8 @@ class CompressedVPackIndex:
         or `4`), `pq4d_c16`, `e8_2b`, and `l5_r4`. When `q_neg is None`, `neg_weight == 0.0`, or
         `q_neg` is empty (`Q- == 0`), returns exact bit-identical `score_maxsim` scores.
         """
+        if self.codec == "e8q_c4":
+            raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
             raise ValueError("CompressedVPackIndex views have been released")
         validate_vector_space_match(
@@ -3523,6 +3553,8 @@ class CompressedVPackIndex:
         When `q_neg is None` and optional DC/filter arguments are omitted, executes the zero-overhead
         bit-identical legacy `MaxSim` fast path.
         """
+        if self.codec == "e8q_c4":
+            raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if (
             q_neg is not None
             or type(neg_weight) not in (int, float)
@@ -3774,6 +3806,8 @@ class CompressedVPackIndex:
             )
         assert self.scale_bias_f16 is not None
         sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
+        if self.codec == "e8q_c4":
+            return e8q_c4_score_cpu(q_rot, q_const, sub_codes, sub_sb)
         return e8_2b_score_dense_cpu(q_rot, q_const, sub_codes, sub_sb, use_fastscan=fastscan)
 
     def _search_dense_filtered(
@@ -4663,6 +4697,8 @@ class CompressedVPackIndex:
         strict in-scan filtering (0 leaked disallowed docs). When `q_neg is None`, `neg_weight == 0.0`,
         or `q_neg` is empty, delegates to the zero-overhead bit-identical `search_maxsim` path.
         """
+        if self.codec == "e8q_c4":
+            raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
             raise ValueError("CompressedVPackIndex views have been released")
         validate_vector_space_match(
@@ -4872,6 +4908,8 @@ class CompressedVPackIndex:
         siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Multi-Vector `MaxSim` (or opt-in `DC-MaxSim` when `q_neg` is given) returning `(top_k_docs, top_k_scores)`."""
+        if self.codec == "e8q_c4":
+            raise ValueError("e8q_c4 supports dense search only; MaxSim is unavailable")
         if self.codes_u32 is None:
             raise ValueError("CompressedVPackIndex views have been released")
         eff_prune_mode = validate_prune_mode(prune_mode)
@@ -5305,6 +5343,12 @@ class CompressedVPackIndex:
                 return np.zeros((self.dim,), dtype=np.float32)
             nibbles = unpack_nibbles_u32(self.codes_u32[vidx])
             d_rot_hat = self.codebook_f32[nibbles].reshape(-1).astype(np.float32)
+        elif self.codec == "e8q_c4":
+            assert self.scale_bias_f16 is not None
+            scale, bias = self.scale_bias_f16[vidx]
+            if bias > 0:
+                return np.zeros(self.dim, dtype=np.float32)
+            d_rot_hat = C4_ROOTS[unpack_nibbles_u32(self.codes_u32[vidx])].reshape(-1) * scale
         elif self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             if float(self.scale_bias_f16[vidx, 1]) > 0.0:
@@ -5955,12 +5999,14 @@ def open_vpack_v3(
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
             off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
         else:
-            code_words = dim // 16
+            code_words = dim // (64 if codec == "e8q_c4" else 16)
             off_codes = _checked_section("codes_u32", n_vecs * code_words * 4, align=4)
             off_sb = _checked_section("scale_bias_f16", n_vecs * 2 * 2, align=2)
 
         off_doc_offs: int | None = None
         if "doc_offsets_i32" in secs:
+            if codec == "e8q_c4":
+                raise ValueError("e8q_c4 supports dense indexes only")
             off_doc_offs = _checked_section("doc_offsets_i32", (n_docs + 1) * 4, align=4)
 
         off_rerank: int | None = None

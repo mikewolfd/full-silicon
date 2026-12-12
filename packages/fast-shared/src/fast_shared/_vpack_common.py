@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 import os
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import numpy as np
 
-VPackV3Codec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"]
+VPackV3Codec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4", "e8q_c4"]
+VALID_VPACK_V3_CODECS: frozenset[str] = frozenset(get_args(VPackV3Codec))
 DCNegAgg = Literal["sum", "mean", "max"]
 
 DEFAULT_FWHT_SEED: int = 2026
