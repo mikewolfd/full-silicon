@@ -1,4 +1,4 @@
-"""Inspect the emitted grouped9 unpack-and-scale loop on Apple ARM64 or Linux AVX2."""
+"""Inspect the emitted grouped9 unpack-and-scale loop on ARM64 or Linux AVX2."""
 
 import json
 import re
@@ -10,10 +10,12 @@ def audit():
     isa = g9.ck.detect_cpu_isa()
     assert g9._row_decoder() is not None, "Native grouped9 decoder unavailable"
     apple = isa["system"] == "Darwin"
-    mode = "neon" if apple else "avx2"
-    lib = g9.ck._compile_shared_kernel("grouped9_decode", g9._DECODE_CPP, mode, isa_info=isa)
+    mode = "neon" if isa["machine"] in ("arm64", "aarch64") else "avx2"
+    lib = g9._row_decoder_library()
     symbol = "grouped9_decode_fp16"
-    flags = [f"--disassemble-symbols=_{symbol}"] if apple else [f"--disassemble={symbol}", "-M", "intel"]
+    flags = [f"--disassemble-symbols=_{symbol}"] if apple else [f"--disassemble={symbol}"]
+    if mode == "avx2" and not apple:
+        flags += ["-M", "intel"]
     asm = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", *flags, lib._name], text=True)
     ops = {int(pc, 16): op for pc, op in re.findall(r"^\s*([0-9a-f]+):\s+([^\n]+)", asm, re.M)}
     loops = []

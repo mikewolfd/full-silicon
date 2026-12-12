@@ -117,7 +117,7 @@ The v3 writer accepts `rerank_precision="grouped9"` for multi-vector `pq4d_c16` 
 
 For 735 LegalBench passages, the complete memory-mapped index and sidecar used 16,873,916 bytes with grouped9 and 26,042,108 bytes with FP16, a 35.2% reduction on disk. Each format recovered 5,678 of 5,680 exhaustive top-ten neighbors on CPU and Metal. For the same vectors grouped into 60 contracts, the two file sizes were 16,863,152 and 26,031,344 bytes, and both formats recovered 5,675 neighbors. Passage depths were 47 for FP16 and 69 for grouped9. Contract depths were 30 and 38, respectively.
 
-Each cell gives **FP16 / grouped9 latency in milliseconds** for one complete search call with eight query tokens per query. Batch 16 returns results for all sixteen queries. The worker used four threads and headroom. Times are medians across eight paired rounds with reversing order.
+Each cell gives **FP16 / grouped9 latency in milliseconds** for one complete search call with eight query tokens per query. Batch 16 returns results for all sixteen queries. The worker requested four threads and headroom. In this revision, the native CPU pool could still select all performance cores. The CPU measurements in the next section verify the effective four-thread limit. Times are medians across eight paired rounds with reversing order.
 
 | Mac | Collection | Metal single | Metal batch 16 | CPU single | CPU batch 16 |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -127,3 +127,22 @@ Each cell gives **FP16 / grouped9 latency in milliseconds** for one complete sea
 | M5 | Contracts | 1.75 / 1.80 | 4.29 / 5.03 | 2.37 / 4.21 | 33.90 / 40.58 |
 
 Metal decodes eight coordinates at a time inside the candidate scoring kernel. Both Macs compiled all 32 dimension and query-tile combinations with zero reported spill bytes. CPU decodes documents shared across a batch once, in bounded row tiles. The native decoder produced bit-identical FP16 rows to the materialized reference across all positive finite binary16 scales in the test. The compiled NEON loops on both Macs and the GCC 12.2 AVX2/F16C loop on the Linux droplet each had zero stack accesses. The x86 loop uses 256-bit arithmetic and writes eight FP16 results with a 128-bit store. [Public search timings, file sizes and compiled loops](../../docs/benchmarks/vpack_grouped9_maxsim_public.json)
+
+## Grouped9 CPU tile size and native thread limits
+
+The native decoder now expands up to 4 MiB of FP16 rows per tile, compared with 1 MiB previously. Larger tiles let the scorer cover more shortlisted documents per call and keep more long documents within one tile. The portable NumPy path retains the 1 MiB output limit because it also expands intermediate bit planes. Each tile releases its FP16 buffer before the next allocation. The disk format and rerank depths are identical in both runs.
+
+Both Macs swept 2, 4 and 8 MiB on the first sixteen eight-token LegalBench queries. The 4 MiB candidate then ran eight paired rounds against the previous release on a different set of sixteen eight-token queries. The speedup columns compare grouped9 against its previous release on this second set. The latency columns come from separate FP16 and grouped9 searches at matched recall using the original sixteen queries. Each latency pair gives **FP16 / grouped9** milliseconds per complete call. The compiled CPU runtime reported four native workers on both Macs, and all timings used headroom.
+
+| Mac | Collection | Single-query speedup | Batch-16 speedup | Single-query ms | Batch-16 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M4 Pro | Passages | 1.17× | 1.09× | 0.42 / 0.62 | 5.88 / 7.01 |
+| M4 Pro | Contracts | 1.27× | 1.16× | 2.96 / 4.18 | 41.33 / 45.45 |
+| M5 | Passages | 1.12× | 1.09× | 0.61 / 0.87 | 8.62 / 9.98 |
+| M5 | Contracts | 1.33× | 1.15× | 3.37 / 4.73 | 45.14 / 51.15 |
+
+With four threads, both formats recovered 5,678 of 5,680 exhaustive passage neighbors and 5,675 contract neighbors on each Mac. The tile change preserved all ranked IDs across all 568 questions on each collection and all passage score bits. On each Mac, 533 of 5,680 contract scores changed by at most 0.00000144. Peak Python-traced allocations for a passage batch grew from 3.08 to 5.11 MiB and a contract batch grew from 3.53 to 5.03 MiB. These allocation figures exclude native library scratch space.
+
+The same release comparison on the four-vCPU Linux AVX2 container improved single-query / batch-16 passage searches by 1.17× / 1.09× and contract searches by 1.37× / 1.16×. In a Linux ARM64 VM on M4 Pro, the previous release used NumPy to decode shortlisted rows. The candidate used NEON and improved passage searches by 2.38× / 1.73× and contract searches by 3.68× / 1.40×. Peak traced allocations for a passage batch in the VM fell from 6.32 to 5.11 MiB. Both Linux runs preserved every ranked ID. The compiled ARM64 decoder loop had zero direct stack accesses. Linux enables this kernel when the process has the vector FP16 capability in its auxiliary vector. [Kernel capability reference](https://docs.kernel.org/arch/arm64/elf_hwcaps.html) · [Measurements and assembly](../../docs/benchmarks/vpack_grouped9_cpu_tiles.json)
+
+To reproduce, save `packages/fast-shared/src/fast_shared/_vpack_grouped9.py` from commit `eb08af3f` to a temporary Python file. Under `fast-worker run --profile bench --cpu-cores 4 --cpu-threads 4 --quiesce headroom`, run `scratch/vpack_public_cpu_audit/grouped9_tile_probe.py ARCHIVE --baseline REFERENCE.py`. Add `--confirm-mib 4` for the second query set and all-question agreement checks. The probe verifies the effective native thread count before timing.

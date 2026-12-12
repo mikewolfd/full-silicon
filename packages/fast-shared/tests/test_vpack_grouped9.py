@@ -217,6 +217,7 @@ def test_multivector_grouped9_lifecycle(tmp_path, external):
 
 @pytest.mark.parametrize("agg", ["sum", "mean", "max"])
 def test_grouped9_maxsim_shares_decoded_rows_and_tiles_long_docs(monkeypatch, agg):
+    monkeypatch.setattr(g9, "_NATIVE_MAXSIM_TILE_BYTES", 1 << 20)
     offsets = np.array([0, 4, 12, 12, 1111, 1120, 1122], np.int32)
     packed = g9.Grouped9.encode(fixture(int(offsets[-1]), 512))
     decode = packed._decode_selected_rows
@@ -273,3 +274,25 @@ def test_grouped9_decode_fp16_matches_materialized_bits(monkeypatch):
         np.testing.assert_equal(packed._decode_selected_rows(rows).view(np.uint16), wanted)
         monkeypatch.setattr(g9, "_row_decoder", lambda: None)
         np.testing.assert_equal(packed._decode_selected_rows(rows).view(np.uint16), wanted)
+
+
+def test_linux_arm64_without_vector_fp16_skips_native_decoder(monkeypatch):
+    monkeypatch.setattr(g9.ck, "detect_cpu_isa", lambda: {"machine": "aarch64", "system": "Linux"})
+    monkeypatch.setattr(g9, "_linux_arm64_has_fp16", lambda: False)
+    assert g9._row_decoder_library.__wrapped__() is None
+
+def test_native_auto_threads_honor_worker_setting(monkeypatch):
+    lib = g9.ck._compile_shared_kernel(
+        "vpack_thread_limit_test",
+        g9.ck._COMMON_RUNTIME_CPP + '\nextern "C" int query_limit(int hint) { return detect_worker_threads(hint); }',
+        "portable_cpp",
+    )
+    if lib is None:
+        pytest.skip("Native compiler unavailable")
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    machine = lib.query_limit(0)
+    for setting, expected in (("1", 1), ("2,1", min(2, machine)), ("4", min(4, machine)),
+                              ("invalid", machine), ("0", machine)):
+        monkeypatch.setenv("OMP_NUM_THREADS", setting)
+        assert lib.query_limit(0) == expected
+        assert lib.query_limit(2) == min(2, machine)

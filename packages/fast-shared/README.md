@@ -65,7 +65,9 @@ The existing FP16 option remains the default.
 For multi-vector PQ4D, pass the document token boundaries as `doc_offsets` and
 select `grouped9` when writing. Search the reopened index with `search_maxsim`.
 Metal decodes shortlisted document rows inside the scoring kernel. CPU shares
-decoded rows across queries in each batch. Rerank depth affects recall for
+decoded rows across queries in each batch. The native CPU scorer honors the worker’s
+automatic thread limit through `OMP_NUM_THREADS`. Linux ARM64 uses NEON when the
+kernel advertises half-precision vector arithmetic. Rerank depth affects recall for
 each precision. [LegalBench size, latency and recall measurements](../../scratch/vpack_refinement/README.md#public-grouped9-maxsim)
 
 ```python

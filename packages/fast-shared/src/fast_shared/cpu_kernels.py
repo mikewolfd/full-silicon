@@ -1285,6 +1285,16 @@ static int detect_worker_threads(int max_hint) {
     if (cg_lim > 0 && cg_lim < threads) {
         threads = cg_lim;
     }
+    // Auto-sized native kernels share the outer thread setting used by fast-worker and BLAS.
+    if (max_hint <= 0) {
+        if (const char* value = std::getenv("OMP_NUM_THREADS")) {
+            char* end = nullptr;
+            const long outer = std::strtol(value, &end, 10);
+            if (outer > 0 && outer < threads && (*end == '\0' || *end == ',')) {
+                threads = static_cast<int>(outer);
+            }
+        }
+    }
     if (max_hint > 0 && max_hint < threads) {
         threads = max_hint;
     }

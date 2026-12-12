@@ -8,6 +8,9 @@ from . import cpu_kernels as ck
 from . import _vpack_packed10 as packed
 
 
+_NATIVE_MAXSIM_TILE_BYTES = 4 << 20
+
+
 def encode_rows(docs):
     n, dim = docs.shape
     if dim % 16:
@@ -138,19 +141,40 @@ extern "C" void grouped9_decode_fp16(const int32_t* rows, const int8_t* high,
 """
 
 
+def _linux_arm64_has_fp16():
+    try:
+        getauxval = ctypes.CDLL(None).getauxval
+    except (AttributeError, OSError):
+        return False
+    getauxval.argtypes = [ctypes.c_ulong]
+    getauxval.restype = ctypes.c_ulong
+    # Linux arm64 AT_HWCAP and HWCAP_ASIMDHP (vector half-precision arithmetic).
+    return bool(getauxval(16) & (1 << 10))
+
+
 @cache
-def _row_decoder():
+def _row_decoder_library():
     isa = ck.detect_cpu_isa()
-    if isa["machine"] in ("arm64", "aarch64") and isa["system"] == "Darwin":
+    extra_flags = None
+    if isa["machine"] in ("arm64", "aarch64"):
         mode = "neon"
+        if isa["system"] == "Linux" and _linux_arm64_has_fp16():
+            extra_flags = ["-march=armv8.2-a+fp16"]
+        elif isa["system"] != "Darwin":
+            return None
     elif isa.get("x86_avx2") and isa.get("x86_f16c") and isa.get("x86_xcr0_avx") and isa.get("x86_popcnt"):
         mode = "avx2"
     else:
         return None
     try:
-        lib = ck._compile_shared_kernel("grouped9_decode", _DECODE_CPP, mode, isa_info=isa)
+        return ck._compile_shared_kernel("grouped9_decode", _DECODE_CPP, mode, isa_info=isa, extra_flags=extra_flags)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+@cache
+def _row_decoder():
+    lib = _row_decoder_library()
     if lib is None:
         return None
     fn = lib.grouped9_decode_fp16
@@ -268,7 +292,9 @@ class Grouped9(packed.Packed10):
             scores[valid] = 0
             return scores[0] if single else scores
 
-        row_limit = max(1, (8 << 20) // (16 * self.high.shape[1]))
+        # The SIMD unpacker writes only FP16. NumPy also expands the bit planes and FP32 scales.
+        decoded_bytes = _NATIVE_MAXSIM_TILE_BYTES if _row_decoder() is not None else 1 << 20
+        row_limit = max(1, decoded_bytes // (2 * self.high.shape[1]))
         start = 0
         while start < len(docs):
             end = max(start + 1, int(np.searchsorted(prefix, prefix[start] + row_limit, side="right")) - 1)
@@ -284,6 +310,7 @@ class Grouped9(packed.Packed10):
                     partial = ck.fp16_maxsim_rerank_candidates_fast(
                         tokens, decoded, np.array([0, len(decoded)]), np.array([0])
                     )
+                    del decoded
                     np.maximum(best, partial[:, 0], out=best)
                 reduce = {"sum": np.sum, "mean": np.mean, "max": np.max}[agg]
                 combined = reduce(best.reshape(len(wanted), -1), axis=1)
@@ -296,6 +323,7 @@ class Grouped9(packed.Packed10):
                 decoded = self._decode_selected_rows(rows)
                 local_ids = np.where(active, mapped - start, -1)
                 partial = ck.fp16_maxsim_rerank_candidates_fast(batch, decoded, local_offsets, local_ids, agg=agg)
+                del decoded
                 scores[active] = partial[active]
             start = end
         return scores[0] if single else scores

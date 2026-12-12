@@ -5,7 +5,6 @@ import statistics
 import time
 from pathlib import Path
 
-import mlx.core as mx
 import numpy as np
 from fast_shared import spill_guard, vpack_compressed as vp
 
@@ -36,6 +35,8 @@ def paired(before, after, repeats):
 
 
 def main():
+    import mlx.core as mx
+
     specs = spill_guard.collect_repo_kernels(
         Path.cwd(), modules=["fast_shared.vpack_compressed"]
     )
