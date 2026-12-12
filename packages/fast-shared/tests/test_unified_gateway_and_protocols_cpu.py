@@ -588,8 +588,8 @@ def test_generation_finish_status_survives_protocol_translation(reason):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("reason", ["error", "cancelled"])
-def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: str) -> None:
+@pytest.mark.parametrize("reason", ["error", "cancelled", "failed", "unknown", None])
+def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: str | None) -> None:
     from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
 
     store = ResponseStore()
