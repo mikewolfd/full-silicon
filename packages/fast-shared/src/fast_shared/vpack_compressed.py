@@ -5547,9 +5547,20 @@ def write_vpack_v3(
     n_docs = cidx.num_docs
     dim = cidx.dim
 
-    # Normalize RID mappings (default 1:1 rid == doc_idx when omitted).
     if rids_per_doc is None:
-        norm_rids: list[tuple[int, ...]] = [(i,) for i in range(n_docs)]
+        if n_docs > _MISSING_VIDX:
+            raise ValueError("Default document RIDs exceed the v3 uint32 range")
+        rid_offsets = np.arange(n_docs + 1, dtype=np.uint32)
+        rids_u32 = rid_offsets[:-1]
+        max_rid = max(n_docs - 1, 0)
+        if n_docs == 0:
+            rid_to_vidx = np.array([_MISSING_VIDX], dtype=np.uint32)
+        elif cidx.doc_offsets_i32 is None:
+            rid_to_vidx = rids_u32
+        else:
+            offsets = cidx.doc_offsets_i32
+            rid_to_vidx = offsets[:-1].astype(np.uint32)
+            rid_to_vidx[offsets[1:] == offsets[:-1]] = _MISSING_VIDX
     else:
         if len(rids_per_doc) != n_docs:
             raise ValueError(f"len(rids_per_doc)={len(rids_per_doc)} != n_docs={n_docs}")
@@ -5560,96 +5571,98 @@ def write_vpack_v3(
             else:
                 norm_rids.append(tuple(int(r) for r in entry))  # type: ignore[union-attr]
 
-    rid_offsets = np.zeros(n_docs + 1, dtype=np.uint32)
-    flat_rids: list[int] = []
-    max_rid = 0
-    for i, rids in enumerate(norm_rids):
-        for r in rids:
-            if r < 0 or r >= _MISSING_VIDX:
-                raise ValueError(f"rid must be in [0, {_MISSING_VIDX - 1}], got {r}")
-            flat_rids.append(r)
-            if r > max_rid:
-                max_rid = r
-        rid_offsets[i + 1] = len(flat_rids)
+        rid_offsets = np.zeros(n_docs + 1, dtype=np.uint32)
+        flat_rids: list[int] = []
+        max_rid = 0
+        for i, rids in enumerate(norm_rids):
+            for r in rids:
+                if r < 0 or r >= _MISSING_VIDX:
+                    raise ValueError(f"rid must be in [0, {_MISSING_VIDX - 1}], got {r}")
+                flat_rids.append(r)
+                if r > max_rid:
+                    max_rid = r
+            rid_offsets[i + 1] = len(flat_rids)
 
-    rids_u32 = np.asarray(flat_rids, dtype=np.uint32)
-    rid_to_vidx = np.full(max_rid + 1, _MISSING_VIDX, dtype=np.uint32)
-    for d_idx, rids in enumerate(norm_rids):
-        if cidx.doc_offsets_i32 is not None:
-            j0, j1 = int(cidx.doc_offsets_i32[d_idx]), int(cidx.doc_offsets_i32[d_idx + 1])
-            primary = j0 if j1 > j0 else _MISSING_VIDX
-        else:
-            primary = d_idx
-        for r in rids:
-            if rid_to_vidx[r] == _MISSING_VIDX:
-                rid_to_vidx[r] = primary
+        rids_u32 = np.asarray(flat_rids, dtype=np.uint32)
+        rid_to_vidx = np.full(max_rid + 1, _MISSING_VIDX, dtype=np.uint32)
+        for d_idx, rids in enumerate(norm_rids):
+            if cidx.doc_offsets_i32 is not None:
+                j0, j1 = int(cidx.doc_offsets_i32[d_idx]), int(cidx.doc_offsets_i32[d_idx + 1])
+                primary = j0 if j1 > j0 else _MISSING_VIDX
+            else:
+                primary = d_idx
+            for r in rids:
+                if rid_to_vidx[r] == _MISSING_VIDX:
+                    rid_to_vidx[r] = primary
 
-    sections: list[tuple[str, bytes]] = [
-        ("mu_f32", np.ascontiguousarray(cidx.mu_f32, dtype=np.float32).tobytes()),
-        ("codes_u32", np.ascontiguousarray(cidx.codes_u32, dtype=np.uint32).tobytes()),
-    ]
+    sections: dict[str, tuple[memoryview, ...]] = {}
+
+    def add_array(name: str, array: np.ndarray, dtype: Any) -> None:
+        # Flatten before casting so empty multidimensional arrays also work.
+        buf = np.ascontiguousarray(array, dtype=dtype).reshape(-1)
+        sections[name] = (memoryview(buf).cast("B"),)
+
+    add_array("mu_f32", cidx.mu_f32, np.float32)
+    add_array("codes_u32", cidx.codes_u32, np.uint32)
     if eff_codec == "gw1b_fwht":
         assert cidx.norms_f16 is not None
-        sections.append(("norms_f16", np.ascontiguousarray(cidx.norms_f16, dtype=np.float16).tobytes()))
+        add_array("norms_f16", cidx.norms_f16, np.float16)
     elif eff_codec == "pq4d_c16":
         assert cidx.codebook_f32 is not None
-        sections.append(("codebook_f32", np.ascontiguousarray(cidx.codebook_f32, dtype=np.float32).tobytes()))
+        add_array("codebook_f32", cidx.codebook_f32, np.float32)
         if cidx.scale_bias_f16 is not None:
-            sections.append(
-                ("scale_bias_f16", np.ascontiguousarray(cidx.scale_bias_f16, dtype=np.float16).tobytes())
-            )
+            add_array("scale_bias_f16", cidx.scale_bias_f16, np.float16)
     else:
         assert cidx.scale_bias_f16 is not None
-        sections.append(
-            ("scale_bias_f16", np.ascontiguousarray(cidx.scale_bias_f16, dtype=np.float16).tobytes())
-        )
-
+        add_array("scale_bias_f16", cidx.scale_bias_f16, np.float16)
     if cidx.doc_offsets_i32 is not None:
-        sections.append(
-            ("doc_offsets_i32", np.ascontiguousarray(cidx.doc_offsets_i32, dtype=np.int32).tobytes())
-        )
+        add_array("doc_offsets_i32", cidx.doc_offsets_i32, np.int32)
 
     sidecar_name: str | None = None
     sidecar_sha256: str | None = None
     has_inline_rerank = False
     if include_rerank_fp16 and cidx.rerank_fp16 is not None:
-        rr_bytes = np.ascontiguousarray(cidx.rerank_fp16, dtype=np.float16).tobytes()
+        add_array("rerank_f16", cidx.rerank_fp16, np.float16)
         if rerank_sidecar:
             sidecar_name = f"{target.stem}.rerank.f16"
             sidecar_path = target.parent / sidecar_name
             sc_tmp = _mk_tmp_path(target.parent, f".{sidecar_name}.")
             try:
-                sc_tmp.write_bytes(rr_bytes)
+                with sc_tmp.open("wb") as f:
+                    f.writelines(sections.pop("rerank_f16"))
+                sidecar_sha256 = _sha256_file(sc_tmp)
                 os.replace(sc_tmp, sidecar_path)
             except BaseException:
                 sc_tmp.unlink(missing_ok=True)
                 raise
-            sidecar_sha256 = f"sha256:{hashlib.sha256(rr_bytes).hexdigest()}"
         else:
-            sections.append(("rerank_f16", rr_bytes))
             has_inline_rerank = True
 
     packed_digest: str | None = None
     if cidx.rerank_packed10 is not None and (include_rerank_fp16 or rerank_precision == "packed10"):
-        payload = cidx.rerank_packed10.payload()
-        hex_digest = hashlib.sha256(payload).hexdigest()
-        packed_digest = "sha256:" + hex_digest
+        parts = cidx.rerank_packed10.payload_parts()
         if rerank_sidecar:
             # A content-addressed sibling keeps the previous index readable until replacement.
-            sidecar_name = f"{target.stem}.{hex_digest}.p10"
             sc_tmp = _mk_tmp_path(target.parent, f".{target.name}.")
             try:
-                sc_tmp.write_bytes(payload)
+                with sc_tmp.open("wb") as f:
+                    f.writelines(parts)
+                packed_digest = _sha256_file(sc_tmp)
+                sidecar_name = f"{target.stem}.{packed_digest[7:]}.p10"
                 os.replace(sc_tmp, target.parent / sidecar_name)
             finally:
                 sc_tmp.unlink(missing_ok=True)
             sidecar_sha256 = packed_digest
         else:
-            sections.append(("rerank_p10", payload))
+            sections["rerank_p10"] = parts
+            digest = hashlib.sha256()
+            for part in parts:
+                digest.update(part)
+            packed_digest = "sha256:" + digest.hexdigest()
 
-    sections.append(("rid_offsets_u32", rid_offsets.tobytes()))
-    sections.append(("rids_u32", rids_u32.tobytes()))
-    sections.append(("rid_to_vidx_u32", rid_to_vidx.tobytes()))
+    add_array("rid_offsets_u32", rid_offsets, np.uint32)
+    add_array("rids_u32", rids_u32, np.uint32)
+    add_array("rid_to_vidx_u32", rid_to_vidx, np.uint32)
 
     base_header: dict[str, Any] = {
         "recordType": "AtlasSemanticSidecar",
@@ -5684,16 +5697,17 @@ def write_vpack_v3(
         base_header["l5CompandMode"] = cidx.l5_compand_mode
 
     sec_meta: dict[str, dict[str, int]] = {}
+    section_sizes = {name: sum(map(len, parts)) for name, parts in sections.items()}
     header_bytes = b""
     for _ in range(8):
         cand = dict(base_header, sections=sec_meta)
         header_bytes = json.dumps(cand, sort_keys=True, separators=(",", ":")).encode("utf-8")
         cursor = _align64(len(VPACK_MAGIC) + 8 + len(header_bytes))
         new_meta: dict[str, dict[str, int]] = {}
-        for name, payload in sections:
+        for name, size in section_sizes.items():
             off = _align64(cursor)
-            new_meta[name] = {"offset": off, "nbytes": len(payload)}
-            cursor = off + len(payload)
+            new_meta[name] = {"offset": off, "nbytes": size}
+            cursor = off + size
         if new_meta == sec_meta:
             break
         sec_meta = new_meta
@@ -5708,17 +5722,18 @@ def write_vpack_v3(
             handle.write(VPACK_MAGIC)
             handle.write(struct.pack("<Q", len(header_bytes)))
             handle.write(header_bytes)
-            for name, payload in sections:
+            for name, parts in sections.items():
                 pad = sec_meta[name]["offset"] - handle.tell()
                 if pad > 0:
                     handle.write(b"\x00" * pad)
-                handle.write(payload)
+                handle.writelines(parts)
+        file_digest = _sha256_file(tmp_path)
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
-    return _sha256_file(target)
+    return file_digest
 
 
 class VPackV3MmapHandle:

@@ -184,9 +184,9 @@ class Packed10:
     def nbytes(self):
         return self.high.nbytes + self.low.nbytes + self.scales.nbytes
 
-    def payload(self):
+    def payload_parts(self) -> tuple[memoryview, ...]:
         # memoryview.cast rejects empty multidimensional shapes.
-        return b"".join(memoryview(a.reshape(-1)).cast("B") for a in (self.high, self.low, self.scales))
+        return tuple(memoryview(a.reshape(-1)).cast("B") for a in (self.high, self.low, self.scales))
 
     def reconstruct(self, vidx):
         return unpack_rows(self.high[vidx], self.low[vidx]).astype(np.float32) * self.scales[vidx]
