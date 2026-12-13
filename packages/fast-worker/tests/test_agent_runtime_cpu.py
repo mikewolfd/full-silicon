@@ -6936,6 +6936,177 @@ def test_agent_live_status_scheduler_pause_and_timeout_receipt_fs_d9i1(tmp_path:
         store.close()
 
 
+def test_agent_recovers_from_stalled_pre_exec_timeout_and_cancellation_fs_badk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WorkerAgent fails or cancels stalled pre-exec launches within deadline, reaps children, and runs the next CPU job (fs-badk)."""
+    import fast_worker.executor as executor_mod
+    from fast_worker.placement import CoreSetAllocator, HostPlacementCaps, LinuxAffinityPlacement
+
+    available_cpus = (
+        sorted(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else [0]
+    )
+    pool_cpus = available_cpus[:1]
+    alloc = CoreSetAllocator(pool_cpus)
+    caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=1,
+        perf_cores=1,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    real_executor = JobExecutor(
+        placement_backend=LinuxAffinityPlacement(caps, allocator=alloc),
+        default_launch_timeout_sec=0.35,
+    )
+
+    timeout_pid_file = tmp_path / "agent_timeout_pid.txt"
+    cancel_pid_file = tmp_path / "agent_cancel_pid.txt"
+    orig_script = executor_mod._POSIX_SPAWN_BOOTSTRAP_SCRIPT
+    # Marker file selects whether a given launch should stall before setsid/exec.
+    stall_mode: dict[str, Path | None] = {"pid_file": timeout_pid_file}
+    orig_build = executor_mod._build_bootstrap_argv
+
+    def _maybe_stalled_bootstrap(
+        full_cmd: list[str],
+        *,
+        cwd: str | Path | None,
+        affinity: list[int] | None,
+        nice: int | None,
+        keep_fds: tuple[int, ...] = (),
+        script: str | None = None,
+    ) -> list[str]:
+        target_pid_file = stall_mode["pid_file"]
+        if target_pid_file is not None and any("STALL_ME" in str(arg) for arg in full_cmd):
+            stall_script = (
+                "import os,pathlib,time\n"
+                f"pathlib.Path({str(target_pid_file)!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(60)\n"
+            )
+            return orig_build(
+                full_cmd,
+                cwd=cwd,
+                affinity=affinity,
+                nice=nice,
+                keep_fds=keep_fds,
+                script=stall_script,
+            )
+        return orig_build(
+            full_cmd,
+            cwd=cwd,
+            affinity=affinity,
+            nice=nice,
+            keep_fds=keep_fds,
+            script=script or orig_script,
+        )
+
+    monkeypatch.setattr(executor_mod, "_build_bootstrap_argv", _maybe_stalled_bootstrap)
+
+    def _cpu_job(jid: str, code: str) -> JobRecord:
+        return JobRecord(
+            job_id=jid,
+            spec=JobSpec.from_profile(
+                Profile.CPU,
+                [sys.executable, "-c", code],
+                cwd=str(tmp_path),
+                cpu_cores=1,
+            ),
+            state=JobState.RUNNING,
+            created_at=time.time(),
+            enqueued_at=time.time(),
+            fencing_token=1,
+        )
+
+    # Part A: Stalled pre-exec launch hits LaunchTimeoutError, reaps child, then next CPU job succeeds.
+    queue_jobs: list[JobRecord] = [
+        _cpu_job("badk-stall-timeout", "print('STALL_ME_TIMEOUT')"),
+        _cpu_job("badk-next-after-timeout", "print('AFTER_TIMEOUT_OK')"),
+    ]
+    client = FakeCoordinatorClient()
+
+    def _claim(_n: str, _ttl: float, _tel: Any) -> ClaimResult:
+        if queue_jobs:
+            return ClaimResult(job=queue_jobs.pop(0))
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client.claim_handler = _claim
+    cancel_jid: dict[str, str | None] = {"target": None}
+
+    def _hb_job(jid: str, _nid: str, _ft: int, _ttl: float) -> LeaseHeartbeatResult:
+        return LeaseHeartbeatResult(
+            abort=False,
+            cancel_requested=(jid == cancel_jid["target"]),
+        )
+
+    client.heartbeat_job_handler = _hb_job
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "badk_agent",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.2,
+            claim_poll_sec=0.02,
+            lease_ttl_sec=2.0,
+            lease_heartbeat_sec=0.03,
+        ),
+        probe=FakeProbe(),
+        executor=real_executor,
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: len(client.completions) >= 2,
+            timeout=15.0,
+            message="agent did not recover from stalled pre-exec launch timeout",
+        )
+        by_id = {c["job_id"]: c for c in client.completions}
+        assert by_id["badk-stall-timeout"]["state"] == JobState.FAILED
+        assert "LaunchTimeoutError" in str(by_id["badk-stall-timeout"]["failure_reason"])
+        assert by_id["badk-next-after-timeout"]["state"] == JobState.SUCCEEDED
+        assert timeout_pid_file.exists()
+        stalled_timeout_pid = int(timeout_pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(stalled_timeout_pid, 0)
+        assert all(v == 0 for v in alloc.in_use_counts().values())
+
+        # Part B: Stalled pre-exec launch cancelled by coordinator heartbeat before timeout;
+        # zero children survive cancellation and next CPU job succeeds.
+        real_executor._default_launch_timeout_sec = 30.0  # noqa: SLF001
+        stall_mode["pid_file"] = cancel_pid_file
+        queue_jobs.append(_cpu_job("badk-stall-cancel", "print('STALL_ME_CANCEL')"))
+        _wait_until(
+            lambda: cancel_pid_file.exists() and cancel_pid_file.stat().st_size > 0,
+            timeout=5.0,
+            message="stalled cancel child did not write pid file",
+        )
+        stalled_cancel_pid = int(cancel_pid_file.read_text(encoding="utf-8").strip())
+        cancel_jid["target"] = "badk-stall-cancel"
+        queue_jobs.append(_cpu_job("badk-next-after-cancel", "print('AFTER_CANCEL_OK')"))
+
+        _wait_until(
+            lambda: len(client.completions) >= 4,
+            timeout=15.0,
+            message="agent did not cancel stalled pre-exec launch and run next CPU job",
+        )
+        by_id = {c["job_id"]: c for c in client.completions}
+        assert by_id["badk-stall-cancel"]["state"] == JobState.CANCELLED
+        assert by_id["badk-stall-cancel"]["failure_reason"] == "cancelled"
+        assert by_id["badk-next-after-cancel"]["state"] == JobState.SUCCEEDED
+        with pytest.raises(ProcessLookupError):
+            os.kill(stalled_cancel_pid, 0)
+        assert all(v == 0 for v in alloc.in_use_counts().values())
+    finally:
+        agent.shutdown(grace_sec=1.0)
+
+
+
 
 
 

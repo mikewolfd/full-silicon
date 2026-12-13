@@ -54,6 +54,8 @@ from .executor import (
     ExecutionReceipt,
     ExecutionSpec,
     JobExecutor,
+    LaunchCancelledError,
+    LaunchTimeoutError,
     RunningProcessHandle,
     _force_kill_and_reap_pgid,
 )
@@ -4465,6 +4467,8 @@ class WorkerAgent:
                 exec_spec_kwargs["base_repo_dir"] = str(eff_base_repo)
             if "stall_timeout_sec" in exec_spec_fields:
                 exec_spec_kwargs["stall_timeout_sec"] = job.stall_timeout_sec
+            if "launch_cancel_event" in exec_spec_fields:
+                exec_spec_kwargs["launch_cancel_event"] = entry.abort_event
             if "on_output_liveness" in exec_spec_fields:
                 exec_spec_kwargs["on_output_liveness"] = _on_exec_liveness
             exec_spec = ExecutionSpec(**exec_spec_kwargs)
@@ -4501,6 +4505,43 @@ class WorkerAgent:
                     exclude_job_id=job.job_id,
                 )
                 self._safe_release_job(entry, reason="external_flock_busy")
+                return
+            except LaunchCancelledError:
+                with self._state_lock:
+                    entry.acquiring_legacy_lock = False
+                    if self._reserving_strict_job_id == job.job_id:
+                        self._reserving_strict_job_id = None
+                if entry.fencing_aborted:
+                    return
+                if entry.cancel_requested:
+                    self._ship_agent_error_log(
+                        entry,
+                        f"[fast-worker] launch cancelled before exec on {self._node_id}",
+                    )
+                    post_sample = self._probe.sample_burden()
+                    receipt = self._assemble_receipt(
+                        entry=entry,
+                        exec_receipt=None,
+                        state=str(JobState.CANCELLED),
+                        exit_code=None,
+                        failure_reason="cancelled",
+                        pre_sample=pre_sample,
+                        post_sample=post_sample,
+                        pre_contenders=pre_contenders,
+                        artifact_names=[],
+                        pinned_cores=None,
+                        extra={"quiescence_passed": False} if pre_quiescence_error else None,
+                    )
+                    self._safe_complete_job(
+                        entry,
+                        state=JobState.CANCELLED,
+                        exit_code=None,
+                        failure_reason="cancelled",
+                        receipt=receipt,
+                        artifact_ids=[],
+                    )
+                    return
+                self._safe_release_job(entry, reason="agent_shutdown")
                 return
             except Exception as exc:
                 with self._state_lock:

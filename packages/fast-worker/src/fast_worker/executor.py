@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field, replace
+import json
 import math
 import os
 from pathlib import Path
+import selectors
 import shutil
 import signal
 import subprocess
@@ -63,10 +65,21 @@ VALID_RECEIPT_STATES: tuple[str, ...] = (
 DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024
 DEFAULT_WATCHDOG_INTERVAL_SEC = 2.0
 DEFAULT_LIVENESS_THROTTLE_SEC = 0.5
+DEFAULT_LAUNCH_TIMEOUT_SEC = 15.0
 _MAX_PARTIAL_LINE_BYTES = 4096
 _POLL_SLICE_SEC = 0.05
+_LAUNCH_POLL_SLICE_SEC = 0.05
 _TEARDOWN_POLL_SEC = 0.02
 _SIGKILL_WAIT_SEC = 5.0
+_LAUNCH_ERR_PREFIX = b"__FW_LAUNCH_ERR__:"
+
+
+class LaunchTimeoutError(TimeoutError):
+    """Raised when a child process fails to complete pre-exec setup within its startup deadline."""
+
+
+class LaunchCancelledError(RuntimeError):
+    """Raised when cancellation or shutdown interrupts a child before exec completes."""
 
 
 @dataclass(frozen=True)
@@ -93,6 +106,12 @@ class ExecutionSpec:
     python_mode: str = "none"
     base_repo_dir: str | None = None
     stall_timeout_sec: float | None = None
+    launch_timeout_sec: float = DEFAULT_LAUNCH_TIMEOUT_SEC
+    launch_cancel_event: threading.Event | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
     on_output_liveness: Callable[[float, str], None] | None = field(
         default=None,
         repr=False,
@@ -171,6 +190,16 @@ class ExecutionSpec:
                     f"stall_timeout_sec must be finite > 0, got {self.stall_timeout_sec!r}"
                 )
             object.__setattr__(self, "stall_timeout_sec", float(self.stall_timeout_sec))
+        if (
+            isinstance(self.launch_timeout_sec, bool)
+            or not isinstance(self.launch_timeout_sec, (int, float))
+            or not math.isfinite(self.launch_timeout_sec)
+            or self.launch_timeout_sec <= 0.0
+        ):
+            raise ValueError(
+                f"launch_timeout_sec must be finite > 0, got {self.launch_timeout_sec!r}"
+            )
+        object.__setattr__(self, "launch_timeout_sec", float(self.launch_timeout_sec))
         if self.on_output_liveness is not None and not callable(self.on_output_liveness):
             raise ValueError("on_output_liveness must be callable or None")
 
@@ -615,6 +644,178 @@ def _make_preexec_fn(plan: PlacementPlan) -> Callable[[], None] | None:
     return _preexec
 
 
+_POSIX_SPAWN_BOOTSTRAP_SCRIPT = (
+    "import json,os,signal,sys\n"
+    "sync_fd=os.dup(2)\n"
+    "os.dup2(1,2)\n"
+    "try:\n"
+    " for _n in ('SIGPIPE','SIGXFZ','SIGXFSZ'):\n"
+    "  _s=getattr(signal,_n,None)\n"
+    "  if _s is not None:\n"
+    "   try:signal.signal(_s,signal.SIG_DFL)\n"
+    "   except(OSError,ValueError):pass\n"
+    " if os.getsid(0)!=os.getpid():os.setsid()\n"
+    " cfg=json.loads(sys.argv[1])\n"
+    " cmd=sys.argv[2:]\n"
+    " cwd=cfg.get('cwd')\n"
+    " if cwd is not None:os.chdir(cwd)\n"
+    " aff=cfg.get('affinity')\n"
+    " if aff is not None and hasattr(os,'sched_setaffinity'):"
+    "os.sched_setaffinity(0,set(aff))\n"
+    " nice=cfg.get('nice')\n"
+    " if nice is not None:\n"
+    "  try:os.setpriority(os.PRIO_PROCESS,0,int(nice))\n"
+    "  except PermissionError:pass\n"
+    " _keep={sync_fd}|set(cfg.get('keep_fds') or ())\n"
+    " _fd_dir='/proc/self/fd' if os.path.isdir('/proc/self/fd') else "
+    "('/dev/fd' if os.path.isdir('/dev/fd') else None)\n"
+    " if _fd_dir is not None:\n"
+    "  try:_fds=[int(_x) for _x in os.listdir(_fd_dir) if _x.isdigit()]\n"
+    "  except OSError:_fds=[]\n"
+    " else:\n"
+    "  try:\n"
+    "   import resource\n"
+    "   _lim=min(4096,int(resource.getrlimit(resource.RLIMIT_NOFILE)[0]))\n"
+    "  except Exception:_lim=256\n"
+    "  _fds=range(3,_lim)\n"
+    " for _fd in _fds:\n"
+    "  if _fd>=3 and _fd not in _keep:\n"
+    "   try:os.close(_fd)\n"
+    "   except OSError:pass\n"
+    " os.execvp(cmd[0],cmd)\n"
+    "except BaseException as _e:\n"
+    " _en=getattr(_e,'errno',None)\n"
+    " _p=b'__FW_LAUNCH_ERR__:'+json.dumps({"
+    "'type':type(_e).__name__,"
+    "'errno':_en if isinstance(_en,int) else None,"
+    "'msg':str(_e)"
+    "}).encode('utf-8',errors='replace')\n"
+    " try:os.write(sync_fd,_p)\n"
+    " except OSError:pass\n"
+    " os._exit(127)\n"
+)
+
+
+def _build_bootstrap_argv(
+    full_cmd: list[str],
+    *,
+    cwd: str | Path | None,
+    affinity: list[int] | None,
+    nice: int | None,
+    keep_fds: tuple[int, ...] = (),
+    script: str | None = None,
+) -> list[str]:
+    """Build a lock-free ``posix_spawn`` bootstrap argv that applies setsid/cwd/affinity/nice
+    in a single-threaded freshly exec'd process before replacing itself via ``os.execvp``.
+    """
+    cfg: dict[str, Any] = {
+        "cwd": os.fspath(cwd) if cwd is not None else None,
+        "affinity": list(affinity) if affinity is not None else None,
+        "nice": int(nice) if nice is not None else None,
+    }
+    if keep_fds:
+        cfg["keep_fds"] = [int(fd) for fd in keep_fds]
+    py_exe = os.path.abspath(sys.executable)
+    return [
+        py_exe,
+        "-S",
+        "-I",
+        "-c",
+        _POSIX_SPAWN_BOOTSTRAP_SCRIPT if script is None else script,
+        json.dumps(cfg, separators=(",", ":")),
+        *full_cmd,
+    ]
+
+
+def _reconstruct_launch_error(raw: bytes, returncode: int | None) -> Exception:
+    """Reconstruct the original OSError/exception emitted on the pre-exec sync pipe."""
+    idx = raw.find(_LAUNCH_ERR_PREFIX)
+    if idx != -1:
+        json_part = raw[idx + len(_LAUNCH_ERR_PREFIX) :]
+        try:
+            info = json.loads(json_part.decode("utf-8", errors="replace"))
+        except Exception:
+            info = None
+        if isinstance(info, dict):
+            err_no = info.get("errno")
+            msg = str(info.get("msg") or "child pre-exec failure")
+            err_type = str(info.get("type") or "")
+            if isinstance(err_no, int):
+                return OSError(err_no, msg)
+            if err_type == "FileNotFoundError":
+                return FileNotFoundError(msg)
+            if err_type == "PermissionError":
+                return PermissionError(msg)
+            return RuntimeError(f"{err_type}: {msg}" if err_type else msg)
+    detail = raw.decode("utf-8", errors="replace").strip()
+    return OSError(
+        f"child pre-exec bootstrap failed (rc={returncode})"
+        + (f": {detail}" if detail else "")
+    )
+
+
+def _wait_for_launch_ready(
+    proc: subprocess.Popen[bytes],
+    *,
+    timeout_sec: float,
+    cancel_event: threading.Event | None,
+    job_id: str,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> None:
+    """Wait up to ``timeout_sec`` for the bootstrap child to close its O_CLOEXEC sync pipe on exec."""
+    sync_pipe = proc.stderr
+    if sync_pipe is None:
+        return
+    mono = monotonic_fn if monotonic_fn is not None else time.monotonic
+    deadline = mono() + max(0.0, float(timeout_sec))
+    chunks: list[bytes] = []
+    total_bytes = 0
+    sync_fd = sync_pipe.fileno()
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(sync_fd, selectors.EVENT_READ)
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise LaunchCancelledError(
+                        f"job {job_id!r} cancelled before child completed exec"
+                    )
+                remaining = deadline - mono()
+                if remaining <= 0.0:
+                    raise LaunchTimeoutError(
+                        f"job {job_id!r} stalled before exec for >{timeout_sec:.2f}s"
+                    )
+                slice_sec = min(_LAUNCH_POLL_SLICE_SEC, remaining)
+                try:
+                    events = sel.select(timeout=slice_sec)
+                except InterruptedError:
+                    continue
+                if not events:
+                    continue
+                try:
+                    chunk = os.read(sync_fd, 4096)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total_bytes += len(chunk)
+                if total_bytes >= 65536:
+                    break
+    finally:
+        try:
+            sync_pipe.close()
+        except Exception:
+            pass
+
+    if chunks:
+        raw = b"".join(chunks)
+        try:
+            rc = proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            rc = proc.poll()
+        raise _reconstruct_launch_error(raw, rc)
+
+
 def _safe_killpg(pgid: int, sig: int) -> bool:
     if pgid <= 0:
         return False
@@ -745,6 +946,9 @@ def _force_kill_and_reap_pgid(
         now = time.monotonic()
         if last_kill_mono is None or (now - last_kill_mono) >= 0.25:
             _discover_descendants()
+            if proc.poll() is None:
+                _safe_kill_pid(int(proc.pid), signal.SIGCONT)
+                _safe_kill_pid(int(proc.pid), signal.SIGKILL)
             for tpg in list(tracked_pgids):
                 _safe_killpg(tpg, signal.SIGCONT)
                 _safe_killpg(tpg, signal.SIGKILL)
@@ -1489,12 +1693,27 @@ class JobExecutor:
         self,
         placement_backend: PlacementBackend | None = None,
         *,
+        default_launch_timeout_sec: float | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         time_fn: Callable[[], float] | None = None,
     ) -> None:
         self._placement: PlacementBackend = (
             placement_backend if placement_backend is not None else create_placement_backend()
         )
+        if default_launch_timeout_sec is not None:
+            if (
+                isinstance(default_launch_timeout_sec, bool)
+                or not isinstance(default_launch_timeout_sec, (int, float))
+                or not math.isfinite(default_launch_timeout_sec)
+                or default_launch_timeout_sec <= 0.0
+            ):
+                raise ValueError(
+                    "default_launch_timeout_sec must be finite > 0, "
+                    f"got {default_launch_timeout_sec!r}"
+                )
+            self._default_launch_timeout_sec: float | None = float(default_launch_timeout_sec)
+        else:
+            self._default_launch_timeout_sec = None
         self._monotonic_fn = monotonic_fn
         self._time_fn = time_fn
 
@@ -1578,7 +1797,22 @@ class JobExecutor:
                 lock_guard.prepare_child_proof(child_env, spec.job_id)
 
             full_cmd = [*plan.argv_prefix, *resolved_cmd]
-            preexec_fn = _make_preexec_fn(plan)
+            keep_fds = tuple(fd for fd in (control_fd, lease_fd) if fd is not None)
+            bootstrap_argv = _build_bootstrap_argv(
+                full_cmd,
+                cwd=spec.cwd,
+                affinity=plan.preexec_affinity,
+                nice=plan.preexec_nice,
+                keep_fds=keep_fds,
+            )
+            effective_launch_timeout = (
+                self._default_launch_timeout_sec
+                if self._default_launch_timeout_sec is not None
+                and spec.launch_timeout_sec == DEFAULT_LAUNCH_TIMEOUT_SEC
+                else spec.launch_timeout_sec
+            )
+            if spec.timeout_sec is not None and effective_launch_timeout == DEFAULT_LAUNCH_TIMEOUT_SEC:
+                effective_launch_timeout = min(effective_launch_timeout, max(spec.timeout_sec, 1.0))
 
             # Open/validate log file BEFORE spawning so bad log_path never spawns an orphan child.
             log_file_path = Path(spec.log_path)
@@ -1596,20 +1830,30 @@ class JobExecutor:
             started_at = self._time_fn() if self._time_fn is not None else time.time()
             started_mono = self._monotonic_fn() if self._monotonic_fn is not None else time.monotonic()
             log_writer.set_start_timestamps(started_at, started_mono)
-            proc = subprocess.Popen(
-                full_cmd,
-                cwd=spec.cwd,
-                env=child_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                preexec_fn=preexec_fn,
-                close_fds=True,
-                pass_fds=tuple(fd for fd in (control_fd, lease_fd) if fd is not None),
-            )
+            # Launch via lock-free posix_spawn (when keep_fds is empty: preexec_fn=None, cwd=None,
+            # start_new_session=False, close_fds=False) or pure-C fork_exec (with pass_fds=keep_fds,
+            # still zero preexec_fn) into our single-threaded bootstrap helper, which runs setsid(),
+            # chdir(), sched_setaffinity(), setpriority(), FD cleanup, and os.execvp() with a bounded
+            # O_CLOEXEC sync pipe on stderr (fs-badk).
+            popen_kwargs: dict[str, Any] = {
+                "env": child_env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "close_fds": bool(keep_fds),
+            }
+            if keep_fds:
+                popen_kwargs["pass_fds"] = keep_fds
+            proc = subprocess.Popen(bootstrap_argv, **popen_kwargs)
             if lock_guard is not None:
                 lock_guard.bind_child_proof(child_env, proc.pid)
+            _wait_for_launch_ready(
+                proc,
+                timeout_sec=effective_launch_timeout,
+                cancel_event=spec.launch_cancel_event,
+                job_id=spec.job_id,
+                monotonic_fn=self._monotonic_fn,
+            )
             log_writer.start(proc.stdout)
             log_started = True
 
@@ -1643,6 +1887,11 @@ class JobExecutor:
                 time_fn=self._time_fn,
             )
         except BaseException:
+            if proc is not None and proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
             if proc is not None and lease_fd is not None:
                 _reap_protected(proc)
             elif proc is not None:

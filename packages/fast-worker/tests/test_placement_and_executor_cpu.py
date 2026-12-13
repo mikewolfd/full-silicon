@@ -2268,4 +2268,334 @@ def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_pat
     assert ExecutionReceipt.from_dict(json.loads(json.dumps(receipt.to_dict()))) == receipt
 
 
+def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent daemon threads + child placement run lock-free (no preexec_fn) and apply affinity/nice (fs-badk)."""
+    import fast_worker.executor as executor_mod
+
+    if hasattr(os, "sched_getaffinity"):
+        available_cpus = sorted(os.sched_getaffinity(0))
+    else:
+        available_cpus = list(range(max(2, os.cpu_count() or 2)))
+
+    # Use LinuxAffinityPlacement with real online CPUs so Linux CI verifies real sched_setaffinity
+    # and both macOS and Linux verify nice priority + session isolation + CoreSetAllocator release.
+    if len(available_cpus) >= 2:
+        alloc = CoreSetAllocator(available_cpus[:2])
+        cores_per_job = 1
+        num_jobs = 2
+    else:
+        alloc = CoreSetAllocator(available_cpus)
+        cores_per_job = 1
+        num_jobs = 1
+
+    caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=len(available_cpus),
+        perf_cores=len(available_cpus),
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    placement = LinuxAffinityPlacement(caps, allocator=alloc)
+    executor = JobExecutor(placement_backend=placement)
+
+    popen_calls: list[dict[str, Any]] = []
+    real_popen = subprocess.Popen
+
+    def _spy_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        popen_calls.append({"preexec_fn": kwargs.get("preexec_fn"), "close_fds": kwargs.get("close_fds")})
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(executor_mod.subprocess, "Popen", _spy_popen)
+
+    # Background daemon threads actively churning Python locks, allocator, JSON, and logging.
+    stop_churn = threading.Event()
+    churn_lock = threading.Lock()
+
+    def _churn_worker(idx: int) -> None:
+        n = 0
+        while not stop_churn.is_set():
+            payload = json.dumps({"t": idx, "n": n, "buf": list(range(32))})
+            json.loads(payload)
+            with churn_lock:
+                n += 1
+
+    churn_threads = [
+        threading.Thread(target=_churn_worker, args=(i,), daemon=True) for i in range(4)
+    ]
+    for t in churn_threads:
+        t.start()
+
+    probe_code = (
+        "import json, os, pathlib, sys; "
+        "aff = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None; "
+        "nice = os.getpriority(os.PRIO_PROCESS, 0); "
+        "sid = os.getsid(0); pgid = os.getpgid(0); pid = os.getpid(); "
+        "sys.stdout.write('out-ok\\n'); sys.stderr.write('err-ok\\n'); "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'aff': aff, 'nice': nice, 'sid': sid, 'pgid': pgid, 'pid': pid"
+        "}))"
+    )
+    try:
+        results: list[tuple[ExecutionReceipt, dict[str, Any], list[int] | None, Path]] = []
+        errors: list[BaseException] = []
+        results_lock = threading.Lock()
+
+        def _launch_one(i: int) -> None:
+            try:
+                out_json = tmp_path / f"placed_{i}.json"
+                log_path = tmp_path / f"placed_{i}.log"
+                handle = executor.launch(
+                    ExecutionSpec(
+                        job_id=f"fs-badk-concurrent-{i}",
+                        cmd=[sys.executable, "-c", probe_code, str(out_json)],
+                        cwd=str(tmp_path),
+                        placement=PlacementRequest(
+                            core_tier="eff",
+                            cpu_cores=cores_per_job,
+                            cpu_threads=cores_per_job,
+                        ),
+                        log_path=str(log_path),
+                    )
+                )
+                expected_aff = list(handle.plan.preexec_affinity or [])
+                receipt = handle.wait(timeout=15.0)
+                data = json.loads(out_json.read_text(encoding="utf-8"))
+                with results_lock:
+                    results.append((receipt, data, expected_aff, log_path))
+            except BaseException as exc:
+                with results_lock:
+                    errors.append(exc)
+
+        launch_threads = [threading.Thread(target=_launch_one, args=(i,)) for i in range(num_jobs)]
+        for t in launch_threads:
+            t.start()
+        for t in launch_threads:
+            t.join(timeout=20.0)
+            assert not t.is_alive()
+    finally:
+        stop_churn.set()
+        for t in churn_threads:
+            t.join(timeout=5.0)
+
+    assert not errors, f"concurrent launches failed: {errors!r}"
+    assert len(results) == num_jobs
+    assert len(popen_calls) == num_jobs
+    for call in popen_calls:
+        # Must NEVER pass preexec_fn (avoids multi-threaded fork deadlock) and must use close_fds=False
+        # so CPython takes its lock-free _posix_spawn() fast path.
+        assert call["preexec_fn"] is None
+        assert call["close_fds"] is False
+
+    seen_affinities: list[tuple[int, ...]] = []
+    for receipt, data, expected_aff, log_path in results:
+        assert receipt.state == "succeeded"
+        assert data["sid"] == data["pid"]
+        assert data["pgid"] == data["pid"]
+        assert data["nice"] >= 10
+        if hasattr(os, "sched_getaffinity"):
+            assert data["aff"] == expected_aff
+            seen_affinities.append(tuple(data["aff"]))
+        log_text = log_path.read_text(encoding="utf-8")
+        assert "out-ok" in log_text
+        assert "err-ok" in log_text
+
+    if num_jobs == 2 and hasattr(os, "sched_getaffinity"):
+        assert len(set(seen_affinities)) == 2
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+
+
+def test_stalled_pre_exec_launch_timeout_reaps_child_and_unblocks_next_job_fs_badk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled pre-exec child (retaining parent SID) times out cleanly, releases cores/lock, and unblocks the next CPU job (fs-badk)."""
+    import fast_worker.executor as executor_mod
+    from fast_worker.executor import LaunchTimeoutError
+    from fast_worker.legacy_lock import is_lock_busy
+
+    available_cpus = (
+        sorted(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else [0, 1]
+    )
+    pool_cpus = available_cpus[:2] if len(available_cpus) >= 2 else available_cpus
+    alloc = CoreSetAllocator(pool_cpus)
+    caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=len(pool_cpus),
+        perf_cores=len(pool_cpus),
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    placement = LinuxAffinityPlacement(caps, allocator=alloc)
+    executor = JobExecutor(placement_backend=placement)
+    lock_file = tmp_path / "launch_timeout.lock"
+    pid_file = tmp_path / "stalled_child.json"
+
+    # Simulate pre-setsid, pre-exec stall matching the fs-badk incident (child still shares daemon SID).
+    stalled_script = (
+        "import json,os,pathlib,time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(json.dumps({{'pid':os.getpid(),'sid':os.getsid(0)}}))\n"
+        "time.sleep(60)\n"
+    )
+    orig_script = executor_mod._POSIX_SPAWN_BOOTSTRAP_SCRIPT
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", stalled_script)
+
+    t0 = time.monotonic()
+    with pytest.raises(LaunchTimeoutError):
+        executor.launch(
+            ExecutionSpec(
+                job_id="fs-badk-stalled-1",
+                cmd=[sys.executable, "-c", "print('never-execs')"],
+                cwd=str(tmp_path),
+                placement=PlacementRequest(core_tier="eff", cpu_cores=len(pool_cpus)),
+                legacy_lock_path=str(lock_file),
+                launch_timeout_sec=0.35,
+                log_path=str(tmp_path / "stalled.log"),
+            )
+        )
+    elapsed = time.monotonic() - t0
+    assert 0.25 <= elapsed < 5.0
+
+    # Stalled child retained daemon SID and is now completely killed and reaped; resources released.
+    stalled_info = json.loads(pid_file.read_text(encoding="utf-8"))
+    assert stalled_info["sid"] == os.getsid(0)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(stalled_info["pid"]), 0)
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+    # Restore bootstrap and verify the very next CPU job acquires the same cores & lock and succeeds.
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", orig_script)
+    out_json = tmp_path / "next_job.json"
+    next_code = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'aff': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None, "
+        "'nice': os.getpriority(os.PRIO_PROCESS, 0)"
+        "}))"
+    )
+    next_handle = executor.launch(
+        ExecutionSpec(
+            job_id="fs-badk-next-2",
+            cmd=[sys.executable, "-c", next_code, str(out_json)],
+            cwd=str(tmp_path),
+            placement=PlacementRequest(core_tier="eff", cpu_cores=len(pool_cpus)),
+            legacy_lock_path=str(lock_file),
+            log_path=str(tmp_path / "next.log"),
+        )
+    )
+    next_receipt = next_handle.wait(timeout=15.0)
+    assert next_receipt.state == "succeeded"
+    next_data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert next_data["nice"] >= 10
+    if hasattr(os, "sched_getaffinity"):
+        assert next_data["aff"] == sorted(pool_cpus)
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+
+@pytest.mark.parametrize("after_setsid", [False, True])
+def test_stalled_pre_exec_launch_cancellation_leaves_no_surviving_child_fs_badk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_setsid: bool
+) -> None:
+    """Cancelling a stalled pre-exec launch (before or after setsid) leaves zero surviving children (fs-badk)."""
+    import fast_worker.executor as executor_mod
+    from fast_worker.executor import LaunchCancelledError
+
+    available_cpus = (
+        sorted(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else [0]
+    )
+    pool_cpus = available_cpus[:1]
+    alloc = CoreSetAllocator(pool_cpus)
+    caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=1,
+        perf_cores=1,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    executor = JobExecutor(placement_backend=LinuxAffinityPlacement(caps, allocator=alloc))
+    pid_file = tmp_path / f"cancel_pid_{after_setsid}.txt"
+    setsid_line = "if os.getsid(0)!=os.getpid():os.setsid()\n" if after_setsid else ""
+    stalled_script = (
+        "import os,pathlib,time\n"
+        f"{setsid_line}"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    orig_script = executor_mod._POSIX_SPAWN_BOOTSTRAP_SCRIPT
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", stalled_script)
+
+    cancel_event = threading.Event()
+    caught: list[BaseException] = []
+
+    def _run_launch() -> None:
+        try:
+            executor.launch(
+                ExecutionSpec(
+                    job_id=f"fs-badk-cancel-{after_setsid}",
+                    cmd=[sys.executable, "-c", "print('never')"],
+                    cwd=str(tmp_path),
+                    placement=PlacementRequest(core_tier="eff", cpu_cores=1),
+                    launch_timeout_sec=30.0,
+                    launch_cancel_event=cancel_event,
+                    log_path=str(tmp_path / f"cancel_{after_setsid}.log"),
+                )
+            )
+        except BaseException as exc:
+            caught.append(exc)
+
+    th = threading.Thread(target=_run_launch)
+    t0 = time.monotonic()
+    th.start()
+    wait_deadline = time.monotonic() + 5.0
+    while not (pid_file.exists() and pid_file.stat().st_size > 0) and time.monotonic() < wait_deadline:
+        time.sleep(0.01)
+    assert pid_file.exists()
+    stalled_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    cancel_event.set()
+    th.join(timeout=5.0)
+    elapsed = time.monotonic() - t0
+    assert not th.is_alive()
+    assert elapsed < 5.0
+    assert len(caught) == 1 and isinstance(caught[0], LaunchCancelledError)
+    with pytest.raises(ProcessLookupError):
+        os.kill(stalled_pid, 0)
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+
+    # Verify next job succeeds immediately after cancellation.
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", orig_script)
+    h2 = executor.launch(
+        ExecutionSpec(
+            job_id=f"fs-badk-after-cancel-{after_setsid}",
+            cmd=[sys.executable, "-c", "print('recovered')"],
+            cwd=str(tmp_path),
+            placement=PlacementRequest(core_tier="eff", cpu_cores=1),
+            log_path=str(tmp_path / f"after_cancel_{after_setsid}.log"),
+        )
+    )
+    rec2 = h2.wait(timeout=15.0)
+    assert rec2.state == "succeeded"
+    assert "recovered" in (tmp_path / f"after_cancel_{after_setsid}.log").read_text(encoding="utf-8")
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+
+
+
 
