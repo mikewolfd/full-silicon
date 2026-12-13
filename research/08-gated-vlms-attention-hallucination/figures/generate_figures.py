@@ -5,8 +5,8 @@ Generates all 4 Okabe-Ito, colorblind- and grayscale-safe vector PDF figures str
 archived JSON/JSONL receipts in `../artifact/receipts/` (zero hardcoded data scalars):
 
   1. fig1_sink_anatomy_ladder.pdf
-       (a) 6-VLM 3-point architectural sink & visual-mass dissociation ladder (N=90/model).
-       (b) Layer-depth profiles of prefix sink (a_pre), visual mass (alpha_vis), and gate.
+       (a) 6-VLM 3-point architectural sink & non-sink visual-mass dissociation ladder (confirmatory 2,490 pages; or N=90/model with --wave1b-only).
+       (b) Layer-depth profiles of prefix sink (a_pre), non-sink visual mass (alpha_vis_nosink), and gate.
   2. fig2_universal_falsification.pdf
        (a) Wave 1B 6-VLM hard-slice discrimination (ALL vs HC>2 across 9 detector families).
        (b) Wave 2B pre-registered Blind discrimination (N=120, exact Sun & Xu DeLong 95% CIs).
@@ -295,25 +295,41 @@ def _build_mock_wave2b_audits(w1b: Mapping[str, Any]) -> dict[str, dict[str, Any
 # ---------------------------------------------------------------------------
 
 
-def make_fig1(rec_dir: Path, out_dir: Path, png_dir: Path | None = None) -> Path:
-    w1b = json.loads((rec_dir / "wave1b_canary_summary.json").read_text(encoding="utf-8"))
-    tel_p = rec_dir / "wave1b_run_telemetry.json"
-    tel = json.loads(tel_p.read_text(encoding="utf-8"))["models"] if tel_p.is_file() else {}
+def make_fig1(
+    rec_dir: Path,
+    out_dir: Path,
+    png_dir: Path | None = None,
+    *,
+    use_wave2b: bool = True,
+) -> Path:
+    has_all_w2b = use_wave2b and all((rec_dir / f"wave2b_pages_{mk}.jsonl").is_file() for mk in LADDER_ORDER)
+    if has_all_w2b:
+        tel_p = rec_dir / "wave2b_hardware_provenance.json"
+        tel = json.loads(tel_p.read_text(encoding="utf-8"))["models"] if tel_p.is_file() else {}
+        models = list(LADDER_ORDER)
+    else:
+        w1b = json.loads((rec_dir / "wave1b_canary_summary.json").read_text(encoding="utf-8"))
+        tel_p = rec_dir / "wave1b_run_telemetry.json"
+        tel = json.loads(tel_p.read_text(encoding="utf-8"))["models"] if tel_p.is_file() else {}
+        models = [mk for mk in LADDER_ORDER if mk in w1b["models"]]
+        assert len(models) == 6, f"Expected 6 Wave 1B models, found {len(models)}"
 
-    models = [mk for mk in LADDER_ORDER if mk in w1b["models"]]
-    assert len(models) == 6, f"Expected 6 Wave 1B models, found {len(models)}"
-
-    # Load exact 90-page JSONLs for bootstrap SEs and layer-depth curves
+    # Load per-page JSONLs for exact means, 95% SEs, pooled tier ratios, and layer-depth curves
     apre_m, apre_se = [], []
     avis_m, avis_se = [], []
     top4_m, top4_se = [], []
+    page_counts: list[int] = []
     depth_profiles: dict[str, dict[str, np.ndarray]] = {}
 
     for mk in models:
-        rows = _read_jsonl(rec_dir / f"wave1b_pages_{mk}.jsonl")
-        assert len(rows) == 90, f"Expected 90 pages for {mk}, got {len(rows)}"
+        jsonl_name = f"wave2b_pages_{mk}.jsonl" if has_all_w2b else f"wave1b_pages_{mk}.jsonl"
+        rows = _read_jsonl(rec_dir / jsonl_name)
+        if not has_all_w2b:
+            assert len(rows) == 90, f"Expected 90 pages for {mk}, got {len(rows)}"
+        page_counts.append(len(rows))
         v_pre = np.array([float(r["attn_metrics"]["a_pre_mean"]) for r in rows], dtype=np.float64)
-        v_vis = np.array([float(r["attn_metrics"]["alpha_vis_raw_mean"]) for r in rows], dtype=np.float64)
+        vis_key = "alpha_vis_nosink_mean" if has_all_w2b else "alpha_vis_raw_mean"
+        v_vis = np.array([float(r["attn_metrics"][vis_key]) for r in rows], dtype=np.float64)
         v_t4 = np.array([float(r["attn_metrics"]["top4_vis_sink"]) for r in rows], dtype=np.float64)
         assert np.all(np.isfinite(v_pre)) and np.all(np.isfinite(v_vis)) and np.all(np.isfinite(v_t4))
 
@@ -331,7 +347,8 @@ def make_fig1(rec_dir: Path, out_dir: Path, png_dir: Path | None = None) -> Path
         denom_l = max(1, n_tot_l - 1)
         x_depth = np.array([li / float(denom_l) for li in l_ints], dtype=np.float64)
         y_pre = np.array([np.mean([float(r["per_layer"][k]["a_pre"]) for r in rows]) for k in l_keys])
-        y_vis = np.array([np.mean([float(r["per_layer"][k]["alpha_vis_raw"]) for r in rows]) for k in l_keys])
+        layer_vis_key = "alpha_vis_nosink" if has_all_w2b else "alpha_vis_raw"
+        y_vis = np.array([np.mean([float(r["per_layer"][k][layer_vis_key]) for r in rows]) for k in l_keys])
         gates = [
             np.mean([float(r["per_layer"][k]["gate_mean"]) for r in rows])
             if rows[0]["per_layer"][k].get("gate_mean") is not None
@@ -345,6 +362,7 @@ def make_fig1(rec_dir: Path, out_dir: Path, png_dir: Path | None = None) -> Path
             "gate": np.array(gates, dtype=np.float64),
         }
 
+    total_pages = sum(page_counts)
     fig = plt.figure(figsize=(11.0, 4.35), constrained_layout=True)
     outer = fig.add_gridspec(1, 2, width_ratios=[1.16, 1.0], wspace=0.06)
     ax1 = fig.add_subplot(outer[0, 0])
@@ -355,36 +373,53 @@ def make_fig1(rec_dir: Path, out_dir: Path, png_dir: Path | None = None) -> Path
     # --- Panel (a): 3-Point Dissociation Bar Ladder ---
     x = np.arange(len(models), dtype=np.float64)
     w = 0.26
+    vis_bar_lbl = r"Non-sink visual ($\bar{\alpha}_{\mathrm{vis}}^{\mathrm{ns}}$)" if has_all_w2b else r"Visual mass ($\bar{\alpha}_{\mathrm{vis}}$)"
     ax1.bar(x - w, apre_m, width=w, yerr=apre_se, capsize=2.0, color=C_ORANGE, edgecolor="black", linewidth=0.5, label=r"Prefix/BOS sink ($\bar{a}_{\mathrm{pre}}$)", error_kw={"lw": 0.8})
-    ax1.bar(x, avis_m, width=w, yerr=avis_se, capsize=2.0, color=C_BLUE, edgecolor="black", linewidth=0.5, label=r"Visual mass ($\bar{\alpha}_{\mathrm{vis}}$)", error_kw={"lw": 0.8})
+    ax1.bar(x, avis_m, width=w, yerr=avis_se, capsize=2.0, color=C_BLUE, edgecolor="black", linewidth=0.5, label=vis_bar_lbl, error_kw={"lw": 0.8})
     ax1.bar(x + w, top4_m, width=w, yerr=top4_se, capsize=2.0, color=C_PURPLE, edgecolor="black", linewidth=0.5, hatch="//", label=r"Top-4 visual sink ($\mathrm{top4}_{\mathrm{vis}}$)", error_kw={"lw": 0.8})
 
     # Tier dividers & labels
     ax1.axvline(2.5, color=C_GRAY, linestyle=":", linewidth=0.9, alpha=0.8)
     ax1.axvline(3.5, color=C_GRAY, linestyle=":", linewidth=0.9, alpha=0.8)
-    ax1.set_ylim(0.0, 0.65)
-    ax1.text(1.0, 0.625, "100% Full Ungated", ha="center", va="top", fontsize=7.6, fontweight="bold", color=C_ORANGE)
-    ax1.text(3.0, 0.625, "20% SWA\nUngated", ha="center", va="top", fontsize=7.1, fontweight="bold", color=C_PURPLE)
-    ax1.text(4.5, 0.625, "25% GDN +\nSigmoid Gate", ha="center", va="top", fontsize=7.6, fontweight="bold", color=C_BLUE)
+    ax1.set_ylim(0.0, 0.68)
+    ax1.text(1.0, 0.655, "100% Full Ungated", ha="center", va="top", fontsize=7.6, fontweight="bold", color=C_ORANGE)
+    ax1.text(3.0, 0.655, "20% SWA\nUngated", ha="center", va="top", fontsize=7.1, fontweight="bold", color=C_PURPLE)
+    ax1.text(4.5, 0.655, "25% GDN +\nSigmoid Gate", ha="center", va="top", fontsize=7.6, fontweight="bold", color=C_BLUE)
 
     # Same-vendor LightOnOCR-2 -> LightOnOCR-3 collapse & lift callout (computed strictly from receipts!)
     u1_pre, g2_pre = apre_m[0], apre_m[5]
     u1_vis, g2_vis = avis_m[0], avis_m[5]
     sink_ratio = u1_pre / max(g2_pre, 1e-9)
     vis_lift = g2_vis / max(u1_vis, 1e-9)
+    ung_n = sum(page_counts[i] for i in (0, 1, 2))
+    gat_n = sum(page_counts[i] for i in (4, 5))
+    ung_vis_pool = sum(page_counts[i] * avis_m[i] for i in (0, 1, 2)) / max(ung_n, 1)
+    gat_vis_pool = sum(page_counts[i] * avis_m[i] for i in (4, 5)) / max(gat_n, 1)
+    pooled_vis_lift = gat_vis_pool / max(ung_vis_pool, 1e-9)
+    callout_txt = (
+        f"U1→G2: {sink_ratio:.2f}× BOS sink drop\n"
+        f"{vis_lift:.2f}× non-sink ({pooled_vis_lift:.2f}× pooled) visual lift"
+        if has_all_w2b
+        else f"Same-vendor U1→G2:\n{sink_ratio:.1f}× BOS sink drop\n{vis_lift:.1f}× visual-mass lift"
+    )
     ax1.annotate(
-        f"Same-vendor U1→G2:\n{sink_ratio:.1f}× BOS sink drop\n{vis_lift:.1f}× visual-mass lift",
+        callout_txt,
         xy=(5.0 - w, g2_pre + 0.014),
-        xytext=(1.78, 0.455),
+        xytext=(1.70, 0.455),
         ha="center",
-        fontsize=7.0,
+        fontsize=6.8,
         bbox={"boxstyle": "round,pad=0.25", "facecolor": "#FFF9E6", "edgecolor": C_GRAY, "linewidth": 0.6},
         arrowprops={"arrowstyle": "->", "color": C_GRAY, "lw": 0.85, "connectionstyle": "arc3,rad=0.14"},
     )
 
     ax1.set_xticks(x)
     ax1.set_xticklabels([MODEL_STYLE[mk]["short"] for mk in models], rotation=18, ha="right")
-    ax1.set_ylabel("Mean Attention Mass Share (N=90 pages)")
+    ylabel_a = (
+        f"Mean Attention Mass Share ({total_pages:,} conf. pages)"
+        if has_all_w2b
+        else "Mean Attention Mass Share (N=90 pages)"
+    )
+    ax1.set_ylabel(ylabel_a)
     ax1.set_title("(a) 6-VLM Architectural Sink & Visual-Mass Dissociation")
     ax1.legend(loc="upper left", bbox_to_anchor=(0.0, 0.90), frameon=True, framealpha=0.92, edgecolor="#CCCCCC")
 
@@ -396,9 +431,14 @@ def make_fig1(rec_dir: Path, out_dir: Path, png_dir: Path | None = None) -> Path
         ax2.plot(dp["depth"], dp["a_pre"], color=st["color"], linestyle="--", linewidth=1.05, alpha=0.78)
 
     ax2.set_xlim(-0.02, 1.02)
-    ax2.set_ylim(0.0, 0.82)
+    ax2.set_ylim(0.0, 0.84)
     ax2.tick_params(labelbottom=False)
-    ax2.set_ylabel(r"Solid: $\bar{\alpha}_{\mathrm{vis}}$ | Dash: $\bar{a}_{\mathrm{pre}}$", fontsize=8.3)
+    ylabel_b = (
+        r"Solid: $\bar{\alpha}_{\mathrm{vis}}^{\mathrm{ns}}$ | Dash: $\bar{a}_{\mathrm{pre}}$"
+        if has_all_w2b
+        else r"Solid: $\bar{\alpha}_{\mathrm{vis}}$ | Dash: $\bar{a}_{\mathrm{pre}}$"
+    )
+    ax2.set_ylabel(ylabel_b, fontsize=8.3)
     ax2.set_title("(b) Depth Profile of Visual Mass, Prefix Sink, & Sigmoid Gate")
     ax2.legend(loc="upper left", ncol=3, fontsize=6.7, frameon=True, framealpha=0.92, edgecolor="#CCCCCC", columnspacing=0.7, handlelength=1.4)
 
@@ -506,7 +546,7 @@ def make_fig2(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
     y_pos_b = np.arange(len(w2b_dets), dtype=np.float64)[::-1]
     offsets_b = np.linspace(-0.26, 0.26, len(w2b_models)) if len(w2b_models) > 1 else np.array([0.0])
 
-    ax2.axvspan(0.20, 0.50, color="#F0F0F0", alpha=0.85, zorder=0)
+    ax2.axvspan(0.25, 0.50, color="#F0F0F0", alpha=0.85, zorder=0)
     ax2.axvline(0.50, color=C_LIGHT_GRAY, linestyle=":", linewidth=1.0, zorder=1)
     tpos_vals_b = [
         float(wave2b_audits[mk]["models"]["raw_token_pos"]["all_blind"]["auroc"])
@@ -555,7 +595,7 @@ def make_fig2(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
         ax2.axhline(sep, color="#DDDDDD", linewidth=0.7)
     ax2.set_yticks(y_pos_b)
     ax2.set_yticklabels([lbl for _, lbl in w2b_dets])
-    ax2.set_xlim(0.24, 0.96)
+    ax2.set_xlim(0.25, 1.00)
     ax2.set_ylim(-1.02, len(w2b_dets) - 0.3)
     ax2.set_xlabel(r"Pre-Registered Blind AUROC $\pm$ Exact DeLong 95% CI (N=120; U4 N=60)")
     ax2.set_title("(b) Pre-Registered Blind Audit (DeLong 95% CIs)")
@@ -941,7 +981,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("ERROR: --mock-wave2b refuses to write into committed figures/ directory! Pass --out-dir /private/tmp/...")
 
     emitted: list[str] = []
-    emitted.append(str(make_fig1(rec_dir, out_dir, png_dir=png_dir)))
+    emitted.append(str(make_fig1(rec_dir, out_dir, png_dir=png_dir, use_wave2b=not args.wave1b_only)))
     if not args.wave1b_only:
         w1b = json.loads((rec_dir / "wave1b_canary_summary.json").read_text(encoding="utf-8"))
         audits = _build_mock_wave2b_audits(w1b) if args.mock_wave2b else _load_wave2b_audits(rec_dir)

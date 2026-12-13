@@ -12,6 +12,7 @@ All paths below are relative to `research/08-gated-vlms-attention-hallucination/
 
 | Path | Role | Runtime Dependencies |
 | --- | --- | --- |
+| `artifact/lean4_ocr/` | Tier-0 pure-kernel Lean 4.36 (`v4.36.0` + Mathlib) formalization: `12/12` published Paper #8 theorems (`Paper8OCRSpec.lean` / `Paper8OCRProofs.lean`) aligned 1-to-1 with `main.tex` (Thm. 1, Thm. 2, Prop. 2.1) + `9/9` companion T2B-track theorems preserved in `Paper8T2BCompanionSpec.lean` / `Paper8T2BCompanionProofs.lean` (`0 sorry`, standard axioms only, `21/21` vacuity probes rejected) | Lean 4 `v4.36.0` (`lake`, run via `fast-worker --profile mem-heavy`) |
 | `artifact/verify_stdlib.py` | Tier-1 zero-float AST-audited exact rational (`fractions.Fraction`) & 60-digit string-initialized `decimal.Decimal` verifier for Theorem 1, Theorem 2 Split-CRC, tightened `SCRC-I-DKW`, and exact Sun & Xu DeLong parity + `se==0` guard (supports `--check` / `--no-write` read-only audit) | Pure Python 3.12+ stdlib (`python3 -S -B`) |
 | `artifact/verify_all.py` | Tier-2 NumPy Monte Carlo stress suite (`15,000` softmax TV trials + `2,000` gated output trials; supports `--check` / `--no-write` read-only audit) | Python 3.12+ + `numpy` |
 | `artifact/test_wave2b_pipeline_cpu.py` | End-to-end & adversarial CPU test suite (`7/7` tests: manifest `doc_group_id` isolation, DeLong + `se==0` guard, P0-1 lossless tie test, P0-2 `2,000`-trial adversarial SCRC counterexamples at $n\in\{120, 500\}$, canonical error labels, sign-consistent BH-FDR, unconditional firewall, `33`-model `10,000`-resample speed check, committed `bundle_v2` `strict_hash=True` + tamper checks) | Python 3.12+ + `numpy`, `pyarrow` |
@@ -34,6 +35,11 @@ All paths below are relative to `research/08-gated-vlms-attention-hallucination/
 Run all formal mathematical proofs, adversarial statistical tests, Wave 1B replay, and hygiene audits strictly on CPU:
 
 ```bash
+# 0. Tier-0 pure-kernel Lean 4.36 build & vacuity audit (via fast-worker mem-heavy lane)
+.venv/bin/fast-worker run --profile mem-heavy --label "lean-p8-replay" \
+  -e PATH="$HOME/.elan/bin:/usr/bin:/bin:/usr/local/bin" -- \
+  bash -c "cd research/08-gated-vlms-attention-hallucination/artifact/lean4_ocr && lake exe cache get && lake build Paper8OCRProofs Paper8T2BCompanionProofs"
+
 # 1. Tier-1 zero-float exact rational & 60-digit Decimal math verification (read-only --check)
 python3 -S -B artifact/verify_stdlib.py --check
 

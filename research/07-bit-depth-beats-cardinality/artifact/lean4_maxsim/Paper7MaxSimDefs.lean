@@ -3,7 +3,7 @@
   =====================
   Self-contained definitions for Paper #7
   (`research/07-bit-depth-beats-cardinality/artifact/verify_stdlib.py` and
-   `scratch/thm_t2a_mvee/THEOREM_T2A.md` incl. patched Theorem 4.2(3)):
+   companion T2A ellipsoid/DC-MaxSim suite incl. patched Theorem 4.2(3)):
     - E1 Thms. 1 & 2: Exact spherical-cap MaxSim upper bound, zero-sqrt predicate,
       and universal Euclidean-ball dominance
     - T2A Thms. 1, 1.3, 1.4, Prop. 1.1: Enclosing ellipsoid support bound, naive box

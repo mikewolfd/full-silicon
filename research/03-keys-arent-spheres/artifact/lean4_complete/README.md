@@ -2,6 +2,6 @@
 
 Self-contained Lean 4 (`leanprover/lean4:v4.36.0`, Mathlib `v4.36.0`) formalization of **19 frozen theorems** for Paper #3 (*Keys Aren't Spheres*), complementing the 9 Wave-1A theorems in `../lean/`.
 
-- **Status:** `19/19` bit-for-bit spec-to-proof kernel match, `0 sorry`, `0 native_decide`, standard axioms `[propext, Classical.choice, Quot.sound]` only, `leanchecker-paranoid` + Rust `nanoda_bin` **PASS**, Blind Referee **PASS**.
+- **Status:** `19/19` bit-for-bit spec-to-proof kernel match, `0 sorry`, `0 native_decide`, standard axioms `[propext, Classical.choice, Quot.sound]` only, `leanchecker-paranoid` + Rust `nanoda_bin` **PASS**, Blind Referee **`PASS WITH SCOPE NOTES`** (see 3-tier Scope Card in `../../main.tex` Appendix D: `8/19` full self-contained formalizations, `11/19` algebraic/finite-sample cores).
 - **Shared Audit Receipts:** `research/04-where-optimal-lattices-break/artifact/lean4_bi2s_shared/{verify_bi2s_all5_receipt.json,WAVE2B_REFEREE_REPORT.md}`.
 - **Replay:** `lake exe cache get && lake build Paper3CompleteProofs && lake env leanchecker-paranoid Paper3CompleteProofs`.

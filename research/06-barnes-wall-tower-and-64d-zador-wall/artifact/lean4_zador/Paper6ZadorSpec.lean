@@ -10,7 +10,7 @@
     - Group 2 (Theorem 3): Sound 128-bit outward-rounded integer interval engine,
       Bernstein/Prékopa–Leindler calculus, unconditional probability-space Dawson–Sankoff /
       Chung–Erdős / 2-variable Boros–Prékopa bounds, and zero-MC lower bounds for
-      BW_64 (>= 0.062240544 > 0.0621605935 > G_CS(64)), BW_128 (unconditional monotone
+      BW_64 (>= 0.062240544 > 0.0617619195 > G_Liu(64)), BW_128 (unconditional monotone
       >= 0.060495 > 0.0604521865 > G_Liu(128) > 0.0604154013 > G(B_128), Prékopa–Leindler
       >= 0.060579, plus volume-scaling lemma), unbundled 64D sub-Poisson all-shell E_1 < 1
       bounds, N_64^(2) (>= 0.061763 > 0.0617619195 > G_Liu(64)), and Ne_64 (>= 0.061689 >

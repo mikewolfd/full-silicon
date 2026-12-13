@@ -2,21 +2,21 @@
 
 This directory is the standalone, CPU-only reproducibility package accompanying `main.tex`. Every verification script resolves paths relative to this directory (`Path(__file__).resolve().parent`).
 
-## Quickest Independent Verification — ALL FOUR THEOREMS (Zero Third-Party Dependencies, ~15 s)
+## Quickest Independent Verification — ALL FOUR THEOREMS (Zero Third-Party Dependencies, ~34 s)
 
-To verify **100% of Theorems 1, 2, 3, and 4** ($E_8$ local crystallization, Universal Multi-Shell Curvature identity, 24D Leech $\Lambda_{24}$ Bonferroni cap bound, and 16D $BW_{16}$ exhaustive Voronoi-1908 + Proposition 4.1 irreducibility) in a single command with **zero third-party packages** and **zero floating-point arithmetic**:
+To verify Theorems 1, 2, 3, and 4 ($E_8$ local crystallization, Universal Multi-Shell Curvature identity, 24D Leech $\Lambda_{24}$ Bonferroni cap bound, and 16D $BW_{16}$ exhaustive Voronoi-1908 + Proposition 4.1 irreducibility + curvature check, taking Pook-Kolb–Agrell–Allen's exact $G(BW_{16})$ as an external numerical input) in a single command with **zero third-party packages** and **zero floating-point arithmetic**:
 
 ```bash
 python3 -S verify_all_stdlib.py
 ```
 
-Running with `-S` disables `site-packages` completely, proving that only Python standard-library modules (`fractions`, `itertools`, `json`, `multiprocessing`, `os`, `pathlib`, `time`) are used. On 12 CPU cores (`14.51 s` total in the archived receipt `verify_all_stdlib_receipt.json`), `verify_all_stdlib.py` runs:
-- **Theorem 1 (`h1_e8_verify_stdlib.py`, `11.66 s`):** all 8 stages below (`7.33 s` symbolic + `0.42 s` vertex + `3.67 s` leaf LDL^T across 46,809 128-bit outward-rounded dyadic checks + $v_8$ negative control).
-- **Theorem 2 (`0.000 s`):** exact rational Frobenius-projector curvature identity for $n \in \{2, 8, 16, 24, 32\}$ + $A_2$/$E_8$ checks.
-- **Theorem 3 (`0.256 s`):** exact $2^{24}$ Leech coset exhaustion (`16,969,680` facets) + 256-bit (~77-digit) cancellation-free positive-series Bonferroni cap integral certifying $G(\Lambda_{24}) \le 0.067794065493623 < 24/325$ (matching 50-dps `mpmath.iv` to `< 5e-16`), plus negative control rejecting `0.0677`.
-- **Theorem 4 (`2.589 s`):** pure-integer HNF basis ($\det = 4096$), exhaustive bit-parallel Voronoi-1908 scan of all `65,535` nonzero cosets (`0.327 s`: `4,320` norm-8 + `61,440` norm-12 = `65,760` facets, `0` norm $\ge 16$), pure-`Fraction` Proposition 4.1(a)–(c) irreducibility proofs (`2.262 s`, including `exact_stab_v12_stdlib.py` in `2.217 s`, proving BOTH $S_{v_8}$ and $S_{v_{12}}$ strictly isotropic), and 256-bit curvature certification, plus negative control rejecting `0.074`.
+Running with `-S` disables `site-packages` completely, proving that only Python standard-library modules (`fractions`, `itertools`, `json`, `multiprocessing`, `os`, `pathlib`, `time`) are used. On 12 CPU cores (`34.149 s` total in the archived receipt `verify_all_stdlib_receipt.json`), `verify_all_stdlib.py` runs:
+- **Theorem 1 (`h1_e8_verify_stdlib.py`, `29.191 s`):** all 8 stages below (`17.723 s` symbolic + `1.295 s` vertex + `9.644 s` leaf LDL^T across 46,809 128-bit outward-rounded dyadic checks + $v_8$ negative control).
+- **Theorem 2 (`0.0002 s`):** exact rational Frobenius-projector curvature identity for $n \in \{2, 8, 16, 24, 32\}$ + $A_2$/$E_8$ checks.
+- **Theorem 3 (`0.408 s`):** exact $2^{24}$ Leech coset exhaustion (`16,969,680` facets) + 256-bit (~77-digit) cancellation-free positive-series Bonferroni cap integral certifying $G(\Lambda_{24}) \le 0.067794065493623 < 24/325$ (matching 50-dps `mpmath.iv` to `< 5e-16`), plus negative control rejecting `0.0677`.
+- **Theorem 4 (`4.541 s`):** pure-integer HNF basis ($\det = 4096$), exhaustive bit-parallel Voronoi-1908 scan of all `65,535` nonzero cosets (`0.517 s`: `4,320` norm-8 + `61,440` norm-12 = `65,760` facets, `0` norm $\ge 16$), pure-`Fraction` Proposition 4.1(a)–(c) irreducibility proofs (`4.023 s`, combining `0.069 s` for $\operatorname{Aut}(BW_{16})/\operatorname{Stab}(v_8)$ and `3.954 s` for `exact_stab_v12_stdlib.py`, proving BOTH $S_{v_8}$ and $S_{v_{12}}$ strictly isotropic), and 256-bit curvature certification (importing exact $G(BW_{16})$ from Pook-Kolb–Agrell–Allen 2023), plus negative control rejecting `0.074`.
 
-To run **Theorem 1 alone** (`11.66 s` in archived receipt):
+To run **Theorem 1 alone** (`29.191 s` in archived receipt):
 
 ```bash
 python3 -S h1_e8_verify_stdlib.py
@@ -54,7 +54,7 @@ All 9 theorems in `E8LocalOptimality.lean` match `E8LocalOptimalitySpec.lean` ve
 
 | File | Role | Dependencies |
 | :--- | :--- | :--- |
-| `verify_all_stdlib.py` | **Unified primary** zero-dependency, zero-float verifier for **ALL FOUR THEOREMS (1–4) + Prop. 4.1(c)** (`14.51 s`, negative controls on Thms 1, 3, 4) | **Python stdlib only (`-S`)** |
+| `verify_all_stdlib.py` | **Unified primary** zero-dependency, zero-float verifier for Theorems 1–4 + Prop. 4.1(c) (`34.149 s`, negative controls on Thms 1, 3, 4; imports exact $G(BW_{16})$ from Pook-Kolb–Agrell–Allen 2023) | **Python stdlib only (`-S`)** |
 | `exact_stab_v12_stdlib.py` | Zero-dependency, zero-float proof of Proposition 4.1(c) ($\operatorname{Stab}(v_{12}) \cong \operatorname{Sp}_6(\mathbb{F}_2)$ irreducible on $v_{12}^\perp$, exact $\mathbb{Q}$-rank `135/136`, proving $S_{v_{12}}$ strictly isotropic) | **Python stdlib only (`-S`)** |
 | `stab_v12_4gens.json` | Four exact integer matrices ($4 S_k \in \mathbb{Z}^{16\times 16}$) generating $\operatorname{Stab}_{\operatorname{Aut}(BW_{16})}(v_{12})$ irreducibility | Data artifact |
 | `verify_all_stdlib_receipt.json` | Execution receipt emitted by `python3 -S verify_all_stdlib.py` | Generated receipt |
@@ -70,7 +70,7 @@ All 9 theorems in `E8LocalOptimality.lean` match `E8LocalOptimalitySpec.lean` ve
 | `E8LocalOptimalitySpec.lean` | Frozen `sorry`-stubbed challenge specification matching `E8LocalOptimality.lean` verbatim | Lean `4.36.0` + Mathlib `v4.36.0` |
 | `comparator_challenge.json` | `leanprover/comparator` challenge manifest listing all 9 theorems and permitted axioms | `leanprover/comparator` |
 | `lean-toolchain` | Pinned Lean toolchain (`leanprover/lean4:v4.36.0`) | Lean 4 / Lake |
-| `lakefile.toml` | Pinned Lake manifest targeting Mathlib `v4.36.0` (`E8LocalOptimality` + `E8LocalOptimalitySpec` + `E8WeylReduction` + `E8UnconditionalCert`) | Lean 4 / Lake |
+| `lakefile.toml` | Pinned Lake manifest targeting Mathlib `v4.36.0` (`E8LocalOptimality` + `E8LocalOptimalitySpec` + `E8WeylReduction` + `E8UnconditionalCert` + `E8UnconditionalSpec`) | Lean 4 / Lake |
 | `lake-manifest.json` | Pinned Lake dependency lockfile for reproducible Mathlib `v4.36.0` builds | Lean 4 / Lake |
 | `h2_bw16_leech_optimality.py` | 50-dps outward-rounded Bonferroni cap proof for $\Lambda_{24}$ (Theorem 3), exhaustive Voronoi-1908 classification of $BW_{16}$ (Theorem 4), antithetic strain MC, and 16D periodic probe | `mpmath`, `sympy`, `numpy` |
 | `h2_bw16_exact_irred.py` | Exact zero-float symbolic verification of Proposition 4.1 ($\operatorname{Aut}(BW_{16})$ on $\operatorname{Sym}^2_0(\mathbb{R}^{16})$ and $\operatorname{Stab}(v_8)$ on $v_8^\perp$) | `sympy` |
@@ -84,7 +84,7 @@ All 9 theorems in `E8LocalOptimality.lean` match `E8LocalOptimalitySpec.lean` ve
 ## Reproducing All Theorems & Empirical Cross-Checks
 
 ```bash
-# 1. Primary zero-dependency end-to-end verifier for ALL FOUR THEOREMS (14.51 s, zero 3rd-party packages):
+# 1. Primary zero-dependency end-to-end verifier for Theorems 1-4 (34.149 s, zero 3rd-party packages):
 python3 -S verify_all_stdlib.py
 
 # 2. Independent SymPy cross-check + index-2 periodic D_8 MC sanity check (§3.5, ~18 s):

@@ -7,7 +7,7 @@ This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean
 - **Axioms:** strictly `[propext, Classical.choice, Quot.sound]` across all 20 Paper #2 theorems (`0 sorry`, `0 admit`, `0 native_decide`, `0 Lean.ofReduceBool`, `0` custom axioms).
 - **Spec-to-Proof Match:** 100% alpha-equivalent raw Lean kernel `Expr` + identical `levelParams` between frozen `Thm4D1Spec.lean` and `Thm4D1Proofs.lean`.
 - **Independent Kernel Verification:** `lake env leanchecker Thm4D1Proofs` **PASS** and `lake env leanchecker-paranoid Thm4D1Proofs` **PASS**.
-- **Vacuity & Blind-Referee Audits:** `29/29` opaque-conclusion vacuity probes **PASS**; fresh-context comment-stripped blind referee verdict **ACCEPT** (`0 P0`, `0 P1`). See `verify/AUDIT_4LAYER_RECEIPT.md` and `verify/BLIND_REFEREE_REPORT.md`.
+- **Vacuity & Blind-Referee Audits:** `29/29` opaque-conclusion vacuity probes **PASS**; fresh-context comment-stripped blind referee verdict **`PASS WITH SCOPE NOTES`** (`0 P0`, `0 P1`; `SC-1`–`SC-4` documented in [`SCOPE.md`](SCOPE.md)). See `verify/AUDIT_4LAYER_RECEIPT.md` and `verify/BLIND_REFEREE_REPORT.md`.
 
 ## Paper #2 Theorem Inventory (20 Frozen Theorems)
 
@@ -21,13 +21,13 @@ This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean
 7. `chordLength_sq_le_two_chordEnergy`
 8. `fisher_rao_chord_bound`
 
-### Group 2 — Lemma 1 & Theorem 2 (Discrete-Routing 3 dB/bit Scaling Law, 4 theorems)
+### Group 2 — Lemma 2 & Theorem 2 (Discrete-Routing 3 dB/bit Scaling Law, 4 theorems)
 9. `vocab_free_softmax_kl_perturbation`
 10. `moe_layer_cake_integral_cap`
 11. `moe_single_swap_kl_lower_bound`
 12. `moe_router_flip_two_sided_scaling`
 
-### Group 3 — Theorem 3 & Lemma 2 (CoT Phase Transition & Rényi-2 Trace, 8 theorems)
+### Group 3 — Theorem 3 & Lemma 3 (CoT Phase Transition & Rényi-2 Trace, 8 theorems)
 13. `qCrit_mem_Ioc`
 14. `cot_subcritical_iff_positive_drift`
 15. `cot_inflation_exact_solution`
@@ -70,5 +70,6 @@ EOF
 - `Thm4D1Spec.lean`: Frozen challenge signatures matching `Thm4D1Proofs.lean` declaration-for-declaration.
 - `Thm4D1Proofs.lean`: Complete pure-kernel proofs (`0 sorry`, `0 native_decide`).
 - `lean-toolchain`, `lakefile.toml`, `lake-manifest.json`: Pinned Lean `v4.36.0` + Mathlib `v4.36.0` build configuration.
+- `SCOPE.md`: Explicit Formalization Scope Card documenting `SC-1`–`SC-4` (Paper #2 boundaries) and cross-referencing `SC-5`–`SC-6` (shared Paper #3 declarations).
 - `verify/AUDIT_4LAYER_RECEIPT.md`: 4-layer mechanical soundness receipt (static scan, raw kernel `Expr` diff, `#print axioms`, `leanchecker-paranoid`, vacuity audit, randomized falsification).
 - `verify/BLIND_REFEREE_REPORT.md`: Fresh-context comment-stripped back-translation referee report.

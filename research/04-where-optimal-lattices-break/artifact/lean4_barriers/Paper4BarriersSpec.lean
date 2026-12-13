@@ -2,7 +2,7 @@
   Paper4BarriersSpec.lean
   =======================
   Frozen challenge signatures for Paper #4 32D Algebraic Barriers
-  (`scratch/thm_4a_32d_zador/PROOF_THEOREM_4A.md`):
+  (`artifact/thm_4a/PROOF_THEOREM_4A.md` & `main.tex` Appendix B):
     - Theorem 4A.1 (two-half duality, w=3/4/5 flip cost lemmas, pure w ≤ 4 bound ≤ 28,
       pure-ℚ sharpened w₃ + w₅ certificate for L_5 and L_5^(x^5))
     - Theorem 4A.3(1) (proper-sublattice sphere-bound floor)

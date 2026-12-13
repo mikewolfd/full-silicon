@@ -65,7 +65,7 @@ We prove two sharp geometric impossibility walls governing these regimes and val
 Because every distinct unit vector on $S^{d-1}$ is an exposed extreme point (Fact~\ref{fact:zero}), exact convex-hull deletion removes $0\%$ of vectors.
 Spherical $k$-means incurs two-sided distortion (Theorem~\ref{thm:kmeans-twosided}), while pure vertex selection suffers a high-dimensional $\sqrt{2}$ covering penalty inflating convex-hull Hausdorff distance $\dH$ by $+19.5\%\text{--}+29.7\%$ at $k{=}4$ across multi-topic suites ($+11.7\%\text{--}+34.0\%$ over $k \in \{2, 3, 4, 6\}$).
 Our main spectral lower bound (Theorem~\ref{thm:popoviciu}) proves that \emph{every} unconstrained $k$-vector coreset $S_k \subset \R^d$ satisfies $\sup_{q \in S^{d-1}} |h_{\cD}(q) - h_{S_k}(q)| \ge \sigma_k(R)/\sqrt{n_d}$, yielding a 2D $(\reff/k,\,\text{bits/dim})$ phase transition: thinning succeeds only when $\reff \lesssim k$, whereas full-cardinality bit-depth quantization stays strictly inside $\reff/n_d \ll 1$.
-Across all four encoders on \texttt{NanoBEIR-13} (649 queries), $2$-bit $E_8$ lattice quantization (\texttt{e8\_2b}, $7.1\text{--}7.9{\times}$ vs.\ FP16) lands within $-0.34$ to $+0.16\,\mathrm{pp}$ of full FP32 \texttt{MaxSim} (\texttt{ColBERTv2} $+0.16$, \texttt{ModernColBERT} $-0.32$, \texttt{EmbGemma-2} $-0.10$, \texttt{FastPplx} $-0.34\,\mathrm{pp}$), decisively beating iso-byte spherical $k$-means, Ward/Average hierarchical pooling, extreme-support coresets, and both raw and zero-extra-byte cone-normalized \texttt{MUVERA}.
+Across all four encoders on \texttt{NanoBEIR-13} (649 queries), $2$-bit $E_8$ lattice quantization (\texttt{e8\_2b}, $7.1\text{--}7.9{\times}$ vs.\ FP16) lands within $-0.34$ to $+0.16\,\mathrm{pp}$ of full FP32 \texttt{MaxSim} (\texttt{ColBERTv2} $+0.16$, \texttt{ModernColBERT} $-0.32$, \texttt{EmbGemma-2} $-0.10$, \texttt{FastPplx} $-0.34\,\mathrm{pp}$), decisively beating iso-byte spherical $k$-means, Ward/Average hierarchical pooling, extreme-support coresets, and cone-normalized \texttt{MUVERA} on $3$ of $4$ encoders (\texttt{ColBERTv2}, \texttt{ModernColBERT}, \texttt{FastPplx}), whereas on non-contextual \texttt{EmbGemma-2} ($0.5881$, faithfully tracking Full $0.5891$) isolated-snippet inversion allows $k{=}2$ $k$-means ($0.6103$) and Ward ($0.6091$) to exceed both \texttt{e8\_2b} and Full \texttt{MaxSim}.
 
 \textbf{Part II (Exact Pruning \& Hardware Walls).}
 We disprove the naive chord-cap upper bound ($223{,}437/10^6$ violations in \texttt{verify\_all.py}, exact theoretical deficit up to $2$, Theorem~\ref{thm:naive-disproof}), derive a cancellation-free zero-\texttt{sqrt} chord predicate ($0/10^6$ violations, Theorem~\ref{thm:nosqrt-cap}) that universally dominates every Euclidean ball bound (Theorem~\ref{thm:ball-dominance}), and prove a \emph{$37.07^\circ$ Shannon deterministic 1-bit wall} ($\arccos\sqrt{2/\pi} = 37.0714^\circ$, Theorem~\ref{thm:mesc-shannon}) that locks exact 1-bit \texttt{z\_msb} pruning to $0.00\%\text{--}0.51\%$ across 11 real regimes.
@@ -127,7 +127,7 @@ Token Pooling~\citep{clavie2024pooling,yan2026prunemerge,cha2026reinpool} & Thin
 \end{table*}
 
 \paragraph{Contributions.}
-We deliver four tightly coupled advances, with every algebraic theorem mechanically certified by a zero-float pure-stdlib verifier (\texttt{python3 -S -B verify\_stdlib.py}, $8/8$ checks, $\approx 0.2\,\mathrm{s}$) and a Tier-2 symbolic/interval/FISTA verifier (\texttt{verify\_all.py}, $20/20$ SymPy identities, $7{,}500$ $50$-dps \texttt{mpmath.iv} cells, $0/10^6$ false prunes):
+We deliver four tightly coupled advances, with every algebraic theorem mechanically certified by a zero-float pure-stdlib verifier (\texttt{python3 -S -B verify\_stdlib.py -{}-check}, $8/8$ checks, $\approx 0.2\,\mathrm{s}$), a Tier-2 symbolic/interval/FISTA verifier (\texttt{verify\_all.py}, $20/20$ SymPy identities, $7{,}500$ $50$-dps \texttt{mpmath.iv} cells, $0/10^6$ false prunes), and a pure-kernel Lean~4.36 formalization suite (\texttt{artifact/lean4\_maxsim/}, $19/19$ frozen declarations split into $8$ Paper~\#7 core lemmas and $11$ companion T2A theorems; Appendix~\ref{app:vpack}):
 \begin{enumerate}[leftmargin=*,nosep]
   \item \textbf{Part I --- Spectral \& Convex-Hull Cardinality Wall (\S\ref{sec:part1}):} Fact~\ref{fact:zero} and Theorems~\ref{thm:kmeans-twosided}--\ref{thm:submodular} characterize exact hull rigidity, two-sided spherical $k$-means distortion, the $\sqrt{2}$ high-dimensional vertex covering paradox, exact radial support parity, and the Universal Spectral--Popoviciu Lower Bound $\sigma_k(R)/\sqrt{n_d}$.
   \item \textbf{Part II --- Exact Spherical-Cap \& Hardware Walls (\S\ref{sec:part2}):} Theorems~\ref{thm:naive-disproof}--\ref{thm:phase-q4} disprove the naive chord-cap formula, establish a cancellation-free zero-\texttt{sqrt} chord predicate that universally dominates all Euclidean balls, derive the $37.07^\circ$ Shannon deterministic 1-bit barrier, and quantify the $Q{=}4$ SIMD coupon-collector survival wall $1 - p^4$.
@@ -302,8 +302,8 @@ establishing $\Delta \ge \sigma_k(R)/\sqrt{n_d}$, and Theorem~\ref{thm:hormander
 
 \paragraph{Tightness Witness and Consequence: The 2D $(\reff/k,\,\text{bits/dim})$ Phase Transition.}
 The constant $1/\sqrt{n_d}$ in Theorem~\ref{thm:popoviciu} is exact and unimprovable.
-Consider the $2m$-point symmetric cross-polytope shell $\cD = \{(\cos\theta)\,e_0 \pm (\sin\theta)\,e_r : 1 \le r \le m\} \subset S^{m}$ (verified in exact rational arithmetic in \texttt{verify\_stdlib.py} on $S^4$ with $\cos\theta = 3/5, \sin\theta = 4/5$).
-Its residual matrix has $\sigma_1(R) = \dots = \sigma_m(R) = \sqrt{2}\,\sin\theta$ and $n_d = 2m$, so $\sigma_k(R)/\sqrt{n_d} = \sin\theta / \sqrt{m}$ for every $k \le m$; yet for $k{=}1$ with $m{=}1$, $R$ has two rows $\pm(\sin\theta)\,e_1$, $\sigma_1(R)/\sqrt{2} = \sin\theta$, and the optimal 1-point surrogate $S_1 = \{(\cos\theta)\,e_0\}$ achieves exact Hausdorff distance $\dH = \sin\theta = \sigma_1(R)/\sqrt{n_d}$.
+Specifically, for $m{=}1$ on $S^1$ with $k{=}1$ and any even $n_d = 2r$ points split equally between $(\cos\theta)\,e_0 \pm (\sin\theta)\,e_1$ (verified in exact rational arithmetic in \texttt{verify\_stdlib.py} at $r{=}1$ with $\cos\theta = 3/5, \sin\theta = 4/5$), the residual matrix has $\sigma_1(R) = \sqrt{n_d}\,\sin\theta$, and the optimal $1$-point surrogate $S_1 = \{(\cos\theta)\,e_0\}$ achieves \emph{exact equality} $\dH(\conv(\cD), S_1) = \sin\theta = \sigma_1(R)/\sqrt{n_d}$.
+By contrast, on a $2m$-point symmetric cross-polytope shell $\cD = \{(\cos\theta)\,e_0 \pm (\sin\theta)\,e_r : 1 \le r \le m\} \subset S^m$ with $m \ge 2$ (checked in \texttt{verify\_stdlib.py} on $S^4$, $m{=}4$, $n_d{=}8$), $\sigma_1(R) = \dots = \sigma_m(R) = \sqrt{2}\,\sin\theta$ gives the strict spectral lower bound $\sigma_k(R)/\sqrt{n_d} = \sin\theta/\sqrt{m}$ ($2/5$ at $m{=}4$), illustrating the expected $\sqrt{m}$ Popoviciu slack below the true gap $\dH = \sin\theta$ ($4/5$) whenever coordinate projections are sparse ($0$ on $2m - 2$ points).
 More generally, whenever a document spans $\reff(R) > k$ orthogonal semantic directions, the $k$-th singular value $\sigma_k(R)$ remains bounded away from zero, locking \emph{every} $k$-vector coreset---even an oracle optimizing arbitrary unconstrained coordinates in $\R^d$---above an irreducible worst-case support distortion $\sigma_k(R)/\sqrt{n_d}$.
 By contrast, quantizing all $n_d$ vectors to $b \in \{1, 2, 2.75\}$ bits/dim keeps cardinality fixed at $k = n_d$ ($\reff/n_d \ll 1$, $\sigma_{n_d}(R) = 0$) and replaces rank truncation with isotropic, zero-mean quantization noise scaling only as $O(2^{-b}/\sqrt{d})$.
 
@@ -322,11 +322,12 @@ Then $\varepsilon_t := \vdH(\conv(\cD), \conv(S_t))$ is non-increasing, terminat
 \label{thm:submodular}
 For any $p \ge 1$ and $S \subseteq \setD$, define the self-support shortfall $L_p(S) := \sum_{j=1}^{n_d} (1 - h_S(d_j))^p$ and shifted utility $F_p(S) := n_d 2^p - L_p(S)$ (with $F_p(\emptyset) := 0$).
 Then: (a) $F_p$ is normalized, monotone non-decreasing, and submodular on $2^{\setD}$; (b) $p{=}1$ is spherical $k$-medoids while $L_p(S)^{1/p} \to \max_j (1 - h_S(d_j)) = \frac{1}{2}\varepsilon_{\mathrm{cover}}^2(S)$ (where $\varepsilon_{\mathrm{cover}}(S) := \max_j \min_{s \in S} \|d_j - s\|_2$ is Gonzalez's discrete $k$-center radius~\citep{gonzalez1985kcenter}) as $p \to \infty$; and (c) greedy maximization achieves $F_p(S_k^{\mathrm{gr}}) \ge (1 - 1/e) F_p(S_k^\star)$~\citep{nemhauser1978submodular}, i.e., $L_p(S_k^{\mathrm{gr}}) \le \frac{1}{e}n_d 2^p + (1 - \frac{1}{e}) L_p(S_k^\star)$.
+\emph{Vacuity note on~(c):} because the worst-case antipodal shift is $2^p$, on any hemisphere-contained corpus ($\langle d_i, d_j\rangle \ge 0$, where $L_p(S) \le n_d$ trivially) the converted raw-loss inequality is vacuous for $p \ge 2$ since $\frac{2^p}{e} \ge \frac{4}{e} > 1$; whenever $\min_{i,j}\langle d_i, d_j\rangle \ge c_{\min}$, replacing $2^p$ by $(1 - c_{\min})^p$ preserves submodularity and tightens the additive term to $\frac{1}{e}n_d(1 - c_{\min})^p$.
 \end{theorem}
 
 \paragraph{Mechanical Certification.}
-\texttt{verify\_stdlib.py} certifies Fact~\ref{fact:zero}, Theorem~\ref{thm:kmeans-twosided}, Theorem~\ref{thm:hormander}, Theorem~\ref{thm:radial-parity} ($\gamma{=}8/5$, $\tilde{s}_r{=}(4/5, 3/5)$), Theorem~\ref{thm:popoviciu} (including the exact rational $S^4$ and $S^1$ cross-polytope tightness witnesses), and Theorem~\ref{thm:submodular} ($632$ exact submodularity checks over $p \in \{1,2,3,4\}$) in exact \texttt{fractions.Fraction} arithmetic with AST-audited zero floats.
-\texttt{verify\_all.py} further confirms all algebraic identities in SymPy and verifies $1{,}000$-iteration FISTA convergence across all six long-context sub-chunk suites (worst mean \texttt{max\_over} $= 7.14\times 10^{-5} < 2\times 10^{-4}$; max headline $\dH$ shift vs.\ $100$ iterations $= 1.12\times 10^{-9}$).
+\texttt{verify\_stdlib.py} certifies Fact~\ref{fact:zero}, Theorem~\ref{thm:kmeans-twosided}, Theorem~\ref{thm:hormander}, Theorem~\ref{thm:radial-parity} ($\gamma{=}8/5$, $\tilde{s}_r{=}(4/5, 3/5)$), Theorem~\ref{thm:popoviciu} (including the exact rational $S^1$ sharp equality and $S^4$ spectral-gap cross-polytope witnesses), and Theorem~\ref{thm:submodular} ($632$ exact submodularity checks over $p \in \{1,2,3,4\}$) in exact \texttt{fractions.Fraction} arithmetic with AST-audited zero floats.
+\texttt{verify\_all.py} further confirms all algebraic identities in SymPy and verifies $1{,}000$-iteration FISTA convergence across all six long-context sub-chunk suites (worst mean \texttt{max\_over} $= 7.14\times 10^{-5} < 2\times 10^{-4}$; max headline $\dH$ shift vs.\ $100$ iterations $= 1.12\times 10^{-9}$), while \texttt{artifact/lean4\_maxsim/} machine-checks $8$ Paper~\#7 core lemmas (covering Theorems~\ref{thm:kmeans-twosided}, \ref{thm:popoviciu}, \ref{thm:submodular}, \ref{thm:nosqrt-cap}, and~\ref{thm:ball-dominance}) alongside $11$ companion T2A theorems in pure-kernel Lean~4.36 (scoped in Appendix~\ref{app:vpack}).
 
 % ============================================================================
 \section{Part II: Exact Spherical-Cap Pruning and Deterministic Hardware Walls}
@@ -344,7 +345,7 @@ We prove this formula is \emph{unsound} (violates the true maximum $\cos(\theta 
 
 \begin{theorem}[Exact Disproof of Naive Chord-Cap Formula]
 \label{thm:naive-disproof}
-For all $\theta \in [0, \pi]$ and $\alpha_{\cD} \in (0, \pi]$, the exact difference between $U_{\mathrm{naive}}(\theta, \alpha_{\cD}) = \cos\theta + 2\sin(\alpha_{\cD}/2)\sin\theta$ and the exact spherical-cap maximum $\cos(\theta - \alpha_{\cD})$ (for $\theta \ge \alpha_{\cD}$) satisfies
+For all $\theta \in [0, \pi]$ and $\alpha_{\cD} \in (0, \pi]$, the exact difference between $U_{\mathrm{naive}}(\theta, \alpha_{\cD}) = \cos\theta + 2\sin(\alpha_{\cD}/2)\sin\theta$ and $\cos(\theta - \alpha_{\cD})$ satisfies
 \begin{equation}
   \label{eq:naive-identity}
   \begin{aligned}
@@ -352,7 +353,7 @@ For all $\theta \in [0, \pi]$ and $\alpha_{\cD} \in (0, \pi]$, the exact differe
     &\quad \equiv 4\sin\!\left(\tfrac{\alpha_{\cD}}{2}\right)\sin\!\left(\tfrac{\alpha_{\cD}}{4}\right)\cos\!\left(\theta - \tfrac{\alpha_{\cD}}{4}\right).
   \end{aligned}
 \end{equation}
-Hence $U_{\mathrm{naive}} < \cos(\theta - \alpha_{\cD})$ strictly whenever $\theta \in (\pi/2 + \alpha_{\cD}/4, \pi]$ (with worst-case deficit approaching $2$ as $\theta, \alpha_{\cD} \to \pi$, and also failing below $1$ for $\theta < \alpha_{\cD}$), producing $223{,}437/10^6$ ($22.34\%$) violations on mixed random+adversarial pairs in \texttt{verify\_all.py}.
+Consequently: (i) $U_{\mathrm{naive}} < \cos(\theta - \alpha_{\cD}) \le U_{\mathrm{cap}}$ strictly whenever $\theta \in (\pi/2 + \alpha_{\cD}/4, \pi]$, attaining exact worst-case deficit $2$ at $\theta = \alpha_{\cD} = \pi$; and (ii) on the interior regime $\theta \in (0, \alpha_{\cD})$ where $U_{\mathrm{cap}} = 1$, $U_{\mathrm{naive}} < 1$ strictly iff $\tan(\theta/2) > 2\sin(\alpha_{\cD}/2)$ (which occurs whenever $\alpha_{\cD} > 2\pi/3$ and $\theta \in (2\arctan(2\sin(\alpha_{\cD}/2)), \alpha_{\cD})$). Together these produce $223{,}437/10^6$ ($22.34\%$) violations on mixed random+adversarial pairs in \texttt{verify\_all.py}.
 \end{theorem}
 
 Replacing $r_{\cD}$ with exact half-angle trigonometry yields a sharp, cancellation-free, zero-\texttt{sqrt} pruning predicate:
@@ -400,8 +401,8 @@ For all $\theta \in [\alpha_{\cD}, \pi]$ and all $\rho \ge 0$, the exact algebra
     &\quad \equiv \bigl(\rho\sin\theta - \sin(\theta - \alpha_{\cD})\bigr)^2 \ge 0
   \end{aligned}
 \end{equation}
-holds identically, proving $U_{\mathrm{cap}}(s, r_{\cD}) = \inf_{\rho \ge 0} U_{\mathrm{ball}}(\rho; s, r_{\cD})$ (attained at finite $\rho^\star = \sin(\theta - \alpha_{\cD})/\sin\theta$ for $\theta \in [\alpha_{\cD}, \pi)$, and approached as $\rho \to \infty$ at $\theta = \pi$).
-In particular, against the unclamped unit-center Euclidean ball bound $s + r_{\cD}$ ($\rho{=}1$), $U_{\mathrm{cap}}$ tightens the bound by exactly $2\sin(\alpha_{\cD}/2)[1 - \sin(\theta - \alpha_{\cD}/2)] \ge 0$.
+holds identically, proving $U_{\mathrm{cap}}(s, r_{\cD}) = \inf_{\rho \ge 0} U_{\mathrm{ball}}(\rho; s, r_{\cD})$ for all $\theta, \alpha_{\cD} \in [0, \pi]$ (with $U_{\mathrm{cap}} = U_{\mathrm{ball}}(\rho) = 1$ for every $\rho \ge 0$ when $\theta \in [0, \alpha_{\cD}]$; attained at finite $\rho^\star = \sin(\theta - \alpha_{\cD})/\sin\theta > 0$ for $\theta \in (\alpha_{\cD}, \pi)$; and at $\theta = \pi$, attained at $\rho \ge 1$ when $\alpha_{\cD} = 0$, at all $\rho \ge 0$ when $\alpha_{\cD} = \pi$, and approached as $\rho \to \infty$ for $\alpha_{\cD} \in (0, \pi)$).
+In particular, against the unclamped unit-center Euclidean ball bound $s + r_{\cD}$ ($\rho{=}1$), $U_{\mathrm{cap}}$ tightens the bound by exactly $2\sin(\alpha_{\cD}/2)[1 - \sin(\theta - \alpha_{\cD}/2)] \ge 0$ for $\theta \in [\alpha_{\cD}, \pi]$ (and by $\cos\theta + 2\sin(\alpha_{\cD}/2) - 1 \ge 0$ for $\theta < \alpha_{\cD}$).
 \end{theorem}
 
 Theorem~\ref{thm:ball-dominance} is certified across $7{,}500/7{,}500$ $50$-dps \texttt{mpmath.iv} interval cells and $360$ exact rational $(\rho, \theta, \alpha)$ triples with $0$ violations.
@@ -436,7 +437,7 @@ Theorem~\ref{thm:ball-dominance} is certified across $7{,}500/7{,}500$ $50$-dps 
 In practice, the MESC minimum-norm polytope problem in Theorem~\ref{thm:mesc-shannon}(a) converges to $10^{-9}$ in $\le 100$ Away-Step Frank--Wolfe iterations~\citep{lacostejulien2015afw}.
 
 \paragraph{Probabilistic \texttt{RaBitQ}/\texttt{SiftMax} Escape and Jensen's Inequality Upward Bias.}
-Using the exact centered identity $\langle q_i, d_j\rangle = q_{\mathrm{const},i} + d_{\mathrm{bias},j} + \langle \tilde{q}_i, x_j\rangle$ with $\tilde{q}_i := \mathcal{R}(q_i - \mu_{\mathrm{corp}})$, $q_{\mathrm{const},i} := \tfrac{1}{2}(\|q_i\|_2^2 + 1 - \|\tilde{q}_i\|_2^2)$, and $d_{\mathrm{bias},j} := \tfrac{1}{2}(\|d_j\|_2^2 - 1 - \|x_j\|_2^2)$, a random orthogonal rotation $\mathcal{R}$ places $\bar{b}_j$ uniformly on the $(d{-}2)$-sphere of angle $\phi_j = \arccos\gamma_j$ around $\hat{x}_j$ inside $\hat{x}_j^\perp$.
+Using the exact centered identity $\langle q_i, d_j\rangle = q_{\mathrm{const},i} + d_{\mathrm{bias},j} + \langle \tilde{q}_i, x_j\rangle$ with $\tilde{q}_i := \mathcal{R}(q_i - \mu_{\mathrm{corp}})$, $q_{\mathrm{const},i} := \tfrac{1}{2}(\|q_i\|_2^2 + 1 - \|\tilde{q}_i\|_2^2)$, and $d_{\mathrm{bias},j} := \tfrac{1}{2}(\|d_j\|_2^2 - 1 - \|x_j\|_2^2)$, a Haar-random orthogonal rotation $\mathcal{R}$ (approximated in practice by \texttt{FWHT128x2}) places the orthogonal component $\bar{b}_j - \gamma_j\hat{x}_j$ uniformly on the $(d{-}2)$-sphere of radius $\sqrt{1-\gamma_j^2}$ inside $\hat{x}_j^\perp$.
 Consequently, the \texttt{RaBitQ} estimator $\hat{s}_{i,j} := q_{\mathrm{const},i} + d_{\mathrm{bias},j} + \frac{\|x_j\|_2}{\gamma_j}\langle \tilde{q}_i, \bar{b}_j\rangle$ is unbiased for $\langle q_i, d_j\rangle$ with conditional standard deviation
 \begin{equation}
   \label{eq:rabitq-sigma}
@@ -467,12 +468,19 @@ This explains why \texttt{ColBERTv2} and \texttt{ModernColBERT} achieve empirica
 \label{thm:phase-q4}
 \leavevmode
 \begin{enumerate}[label=(\alph*),leftmargin=*,nosep]
-  \item \textbf{Angular Phase Transition:} For $n_q{=}1$ and top-$k$ threshold $\tau_k(q) = \cos\theta_k(q)$, exact 1-cap pruning succeeds on document $\cD$ if and only if
+  \item \textbf{Angular Phase Transition \& Multi-Token Bounded-Margin Collapse:} For $n_q{=}1$ and top-$k$ threshold $\tau_k(q) = \cos\theta_k(q)$, exact 1-cap pruning succeeds on document $\cD$ if and only if
   \begin{equation}
     \label{eq:angle-budget}
     \alpha_{\cD} < \theta(q, \hat{c}_{\cD}) - \theta_k(q).
   \end{equation}
-  Achieving $\ge 60\%$ exact pruning therefore requires $\alpha_{\cD} < \theta_{p40} - \theta_k$; for multi-token queries ($n_q > 1$), per-token slacks sum linearly across all $n_q$ terms, collapsing the document margin unless $\alpha_{\cD}$ shrinks by $O(1/n_q)$.
+  For uniform cap radius $\alpha$, achieving $\ge 60\%$ exact pruning therefore requires $\alpha < \theta_{p40}(q) - \theta_k(q)$, where $\theta_{p40}(q)$ denotes the $40$th percentile of $\theta(q, \hat{c}_{\cD})$ across documents.
+  For multi-token queries $\cQ = (q_1,\dots,q_{n_q})$ ($n_q > 1$) with angles $\theta_i := \arccos\langle q_i, \hat{c}_{\cD}\rangle \in [0, \pi]$ and total centroid-to-threshold margin $\Delta_{\mathrm{tot}}(\cQ, \cD) := \tau_k(\cQ) - \sum_{i=1}^{n_q}\langle q_i, \hat{c}_{\cD}\rangle$, if at least $m \ge 1$ tokens satisfy $\theta_i \ge \alpha_{\cD}$ and $\sin(\theta_i - \alpha_{\cD}/2) \ge s_0 > 0$, then exact 1-cap pruning $\sum_{i=1}^{n_q} U_{\mathrm{cap}}(\cos\theta_i, r_{\cD}) < \tau_k(\cQ)$ forces
+  \begin{equation}
+    \label{eq:multitok-budget}
+    \alpha_{\cD} < \frac{\pi\,\Delta_{\mathrm{tot}}(\cQ, \cD)}{2\,m\,s_0}.
+  \end{equation}
+  In the \emph{bounded-total-margin regime} ($\Delta_{\mathrm{tot}}(\cQ, \cD) = O(1)$ with $m = \Omega(n_q)$ non-degenerate tokens), exact pruning therefore requires $\alpha_{\cD} = O(1/n_q)$.
+  Conversely, the bounded-total-margin hypothesis is essential: duplicating a single query $q$ $n_q$ times scales both $\sum_i U_{\mathrm{cap}}$ and $\tau_k(\cQ)$ (hence $\Delta_{\mathrm{tot}} = \Theta(n_q)$) by $n_q$, leaving the pruning condition invariant.
   \item \textbf{$Q$-Tiled SIMD Coupon-Collector Wall:} Production CPU kernels tile $Q{=}4$ queries simultaneously against each streamed document vector to amortize DRAM reads.
   Under independent per-query prune rate $p \in [0, 1]$, a $Q$-query tile can skip loading $\cD$'s sub-vectors only when \emph{all} $Q$ queries prune $\cD$, yielding tile execution (survival) probability
   \begin{equation}
@@ -779,7 +787,7 @@ Tables~\ref{tab:neon-abba}--\ref{tab:siftmax-abba} and Figure~\ref{fig:neon-sift
 Following strict falsification discipline, we document six explicit scope boundaries and negative refutations:
 \begin{enumerate}[leftmargin=*,nosep]
   \item \textbf{Narrow Conditional Escape for Exact Spherical-Cap Pruning (\texttt{KILL} on Default Batched \texttt{T=8}):} Exact spherical-cap pruning is \emph{rejected} as a default batched CPU acceleration (regressing to $0.75\text{--}0.86{\times}$ on \texttt{NanoSciFact} and \texttt{LB2\_2K\_1cap} under \texttt{Batch T=8}), rejected on non-contextual encoders ($0.1\%\text{--}0.6\%$ prune), rejected on multi-token queries ($3\%\text{--}25\%$), and rejected for strict $+4\,\mathrm{B/doc}$ medoids ($4.0\%\text{--}59.3\%$).
-  Its sole surviving escape is interactive \texttt{Q=1, T=1} contextual retrieval behind our fail-closed gate \texttt{e1v3\_should\_use\_cap\_pruning} ($n_q{=}1$, $\bar{n}_d \ge 4.0$, $\alpha_{\mathrm{MESC}} \le 16^\circ \vee \alpha_{\mathrm{MESC}} \le 0.85\,\text{budget}$), explicitly paying $+13\%\text{--}24\%$ RAM.
+  Its sole surviving escape is interactive \texttt{Q=1, T=1} contextual retrieval behind the fail-closed conjunctive auto-gate in Appendix~\ref{app:vpack} ($Q{=}1 \wedge T{=}1 \wedge n_q{=}1 \wedge \bar{n}_d \ge 4.0 \wedge \alpha_{\mathrm{MESC}} \le 16^\circ \wedge \alpha_{\mathrm{MESC}} \le 0.85\,\text{budget}$), explicitly paying $+13\%\text{--}24\%$ RAM.
   \item \textbf{\texttt{NanoSciFact} Short-Abstract Crossover:} On single-paragraph scientific abstracts ($N_q{=}50$, \texttt{FastPplx} 128c $\bar{n}_d{=}12.0$, \texttt{Mean} only $-2.22\,\mathrm{pp}$), $k{=}3$ ($4.0{\times}$) Hier-Ward ($+0.12\,\mathrm{pp}$) and $k$-means ($-0.14\,\mathrm{pp}$) match or slightly edge \texttt{e8\_2b} ($-0.75\,\mathrm{pp}$ at $7.86{\times}$, half the bytes) and \texttt{l5\_r4} ($-0.92\,\mathrm{pp}$ at $5.75{\times}$), while iso-byte $k{=}2$ ($5.99{\times}$) is statistically tied ($p > 0.25$). Low topic multiplicity softens iso-byte separation on short single-topic abstracts.
   \item \textbf{\texttt{EmbGemma-2} \texttt{LB-1K} Isolated-Snippet Inversion:} Without document context, $256$-char legal snippets lose cross-clause referents, causing \texttt{Mean} ($0.2926$) to outperform full \texttt{MaxSim} ($0.2326$, $+6.00\,\mathrm{pp}$); \texttt{EmbGemma-2} \texttt{NanoBEIR-13} exhibits a milder version (\texttt{Mean} $0.6054$ vs.\ Full $0.5891$, $+1.63\,\mathrm{pp}$).
   Crucially, \texttt{.vpack} \texttt{e8\_2b} tracks Full faithfully to $-0.20\,\mathrm{pp}$ on \texttt{LB-1K} and $-0.10\,\mathrm{pp}$ on \texttt{NanoBEIR-13}, proving non-contextual micro-chunking---not quantization---causes the inversion (cf.\ contextual \texttt{FastPplx} \texttt{LB-4K} $0.8383$).
@@ -858,6 +866,7 @@ Because $\phi(u) := 2^p - u^p$ is non-increasing and concave on $[0, 2]$ for $p 
 Summing over $j$ preserves monotonicity and submodularity of $F_p(S) = \sum_j f_j(S)$.
 For $p{=}1$, $L_1(S) = \sum_j (1 - h_S(d_j))$ is spherical $k$-medoids; as $p \to \infty$, $L_p(S)^{1/p} \to \max_j (1 - h_S(d_j)) = \frac{1}{2}\max_j\min_{s \in S}\|d_j - s\|_2^2$.
 The $(1 - 1/e)$ bound is Nemhauser--Wolsey--Fisher~\citep{nemhauser1978submodular}.
+If $\min_{i,j}\langle d_i, d_j\rangle \ge c_{\min}$, then $g_j(S) \in [0, 1 - c_{\min}]$ for every nonempty $S \subseteq \setD$, so replacing $2^p$ with $(1 - c_{\min})^p$ keeps $\phi(u) = (1 - c_{\min})^p - u^p$ nonnegative, non-increasing, and concave on $[0, 1 - c_{\min}]$, yielding $L_p(S_k^{\mathrm{gr}}) \le \frac{1}{e}n_d(1 - c_{\min})^p + (1 - \frac{1}{e})L_p(S_k^\star)$; for the unshifted worst-case $c_{\min} = -1$ on a hemisphere ($L_p \le n_d$), $\frac{2^p}{e} > 1$ for $p \ge 2$ makes the converted raw-loss inequality vacuous.
 \end{proof}
 
 \subsection{Proofs of Theorems~\ref{thm:naive-disproof}--\ref{thm:phase-q4} (Part II)}
@@ -868,7 +877,8 @@ Using $\cos(\theta - \alpha) - \cos\theta = 2\sin(\alpha/2)\sin(\theta - \alpha/
   &\quad = 2\sin(\tfrac{\alpha}{2})\bigl[\sin\theta - \sin(\theta - \tfrac{\alpha}{2})\bigr] \notag \\
   &\quad = 4\sin(\tfrac{\alpha}{2})\sin(\tfrac{\alpha}{4})\cos(\theta - \tfrac{\alpha}{4}).
 \end{align}
-For $\alpha \in (0, \pi]$, $\sin(\alpha/2) > 0$ and $\sin(\alpha/4) > 0$, so the difference is strictly negative iff $\theta - \alpha/4 \in (\pi/2, \pi]$, i.e., $\theta > \pi/2 + \alpha/4$.
+For $\alpha \in (0, \pi]$, $\sin(\alpha/2) > 0$ and $\sin(\alpha/4) > 0$, so the difference is strictly negative iff $\theta - \alpha/4 \in (\pi/2, \pi]$, i.e., $\theta \in (\pi/2 + \alpha/4, \pi]$ (with $\cos(\theta - \alpha) \le U_{\mathrm{cap}}$ always, and exact deficit $1 - (-1) = 2$ attained at $\theta = \alpha = \pi$).
+On the interior regime $\theta \in (0, \alpha)$ where $U_{\mathrm{cap}} = 1$, rewriting $1 - \cos\theta = 2\sin^2(\theta/2)$ and $\sin\theta = 2\sin(\theta/2)\cos(\theta/2)$ gives $U_{\mathrm{naive}} < 1 \iff 2\sin(\alpha/2)\cos(\theta/2) < \sin(\theta/2) \iff \tan(\theta/2) > 2\sin(\alpha/2)$; since $\tan(\theta/2)$ increases strictly on $(0, \alpha)$, such $\theta \in (0, \alpha)$ exist iff $\tan(\alpha/2) > 2\sin(\alpha/2) \iff \cos(\alpha/2) < 1/2 \iff \alpha > 2\pi/3$.
 \end{proof}
 
 \begin{proof}[Proof of Theorem~\ref{thm:nosqrt-cap}]
@@ -880,8 +890,9 @@ Because the left-hand side is nonnegative, this holds iff both $\tau - s\,c_\alp
 \end{proof}
 
 \begin{proof}[Proof of Theorem~\ref{thm:ball-dominance}]
-For any $x \in \cC(\hat{c}_{\cD}, \alpha_{\cD})$, $\|x - \rho\hat{c}_{\cD}\|_2^2 = 1 + \rho^2 - 2\rho\langle x, \hat{c}_{\cD}\rangle \le 1 + \rho^2 - 2\rho\cos\alpha_{\cD} =: R(\rho)^2$, with equality on the cap boundary.
+For any $x \in \cC(\hat{c}_{\cD}, \alpha_{\cD})$ and $\rho \ge 0$, $\|x - \rho\hat{c}_{\cD}\|_2^2 = 1 + \rho^2 - 2\rho\langle x, \hat{c}_{\cD}\rangle \le 1 + \rho^2 - 2\rho\cos\alpha_{\cD} =: R(\rho)^2$, with equality on the cap boundary.
 Cauchy--Schwarz gives $\langle q, x\rangle = \rho\langle q, \hat{c}_{\cD}\rangle + \langle q, x - \rho\hat{c}_{\cD}\rangle \le \rho s + R(\rho)$.
+If $\theta \in [0, \alpha_{\cD}]$, then $q \in \cC(\hat{c}_{\cD}, \alpha_{\cD})$, so $1 = \langle q, q\rangle \le \rho s + R(\rho)$ and hence $U_{\mathrm{ball}}(\rho) = 1 = U_{\mathrm{cap}}$ for every $\rho \ge 0$.
 To prove universal dominance $U_{\mathrm{cap}} \le U_{\mathrm{ball}}(\rho)$ for $\theta \in [\alpha_{\cD}, \pi]$, expand
 \begin{align}
   &(\rho\cos\theta - \cos(\theta - \alpha))^2 + (\rho\sin\theta - \sin(\theta - \alpha))^2 \notag \\
@@ -889,20 +900,41 @@ To prove universal dominance $U_{\mathrm{cap}} \le U_{\mathrm{ball}}(\rho)$ for 
   &\quad = 1 + \rho^2 - 2\rho\cos\alpha = R(\rho)^2,
 \end{align}
 which immediately gives~\eqref{eq:rho-identity}.
-Thus $|\rho\cos\theta - \cos(\theta-\alpha)| \le R(\rho)$, hence $\cos(\theta-\alpha) \le \rho\cos\theta + R(\rho)$, with equality at $\rho^\star = \sin(\theta-\alpha)/\sin\theta$ ($\theta \in [\alpha, \pi)$).
-At $\rho{=}1$, $R(1) = 2\sin(\alpha/2)$ and the unclamped unit-ball excess is $(s + R(1)) - U_{\mathrm{cap}} = 2\sin(\alpha/2) - 2\sin(\alpha/2)\sin(\theta - \alpha/2) = 2\sin(\alpha/2)[1 - \sin(\theta - \alpha/2)] \ge 0$.
+Thus $|\rho\cos\theta - \cos(\theta-\alpha)| \le R(\rho)$, hence $\cos(\theta-\alpha) \le \rho\cos\theta + R(\rho)$.
+For $\theta \in (\alpha, \pi)$, $\rho^\star = \sin(\theta - \alpha)/\sin\theta > 0$ makes the right-hand side of~\eqref{eq:rho-identity} vanish and satisfies $\cos(\theta - \alpha) - \rho^\star\cos\theta = \sin\alpha/\sin\theta \ge 0$, so $R(\rho^\star) = \cos(\theta - \alpha) - \rho^\star\cos\theta$ and $U_{\mathrm{ball}}(\rho^\star) = \cos(\theta - \alpha) = U_{\mathrm{cap}}$.
+At $\theta = \pi$, $U_{\mathrm{cap}} = -\cos\alpha$: if $\alpha = 0$ then $-\rho + |1 - \rho| = -1$ for all $\rho \ge 1$; if $\alpha = \pi$ then $-\rho + (1 + \rho) = 1$ for all $\rho \ge 0$; and for $\alpha \in (0, \pi)$, $\sqrt{\rho^2 - 2\rho\cos\alpha + 1} - \rho = \frac{-2\rho\cos\alpha + 1}{\sqrt{\rho^2 - 2\rho\cos\alpha + 1} + \rho} \to -\cos\alpha$ strictly from above as $\rho \to \infty$.
+At $\rho{=}1$, $R(1) = 2\sin(\alpha/2)$, so for $\theta \in [\alpha, \pi]$ the unclamped unit-ball excess is $(s + R(1)) - U_{\mathrm{cap}} = 2\sin(\alpha/2) - 2\sin(\alpha/2)\sin(\theta - \alpha/2) = 2\sin(\alpha/2)[1 - \sin(\theta - \alpha/2)] \ge 0$ (and for $\theta < \alpha$, $s + R(1) - 1 \ge 0$ since $q \in \cC$).
 \end{proof}
 
 \begin{proof}[Proof of Theorem~\ref{thm:mesc-shannon}]
-(a) Since $B_2^d$ and $\Delta_{n_d-1}$ are compact convex sets and $(c, \lambda) \mapsto \sum_j \lambda_j\langle c, d_j\rangle$ is bilinear, Sion's minimax theorem~\citep{sion1958minimax} yields $\max_{\|c\|_2 \le 1}\min_{\lambda \in \Delta}\langle c, \sum_j \lambda_j d_j\rangle = \min_{z \in \conv(\cD)}\max_{\|c\|_2 \le 1}\langle c, z\rangle = \min_{z \in \conv(\cD)}\|z\|_2$, attained at $c = z^\star/\|z^\star\|_2$ when $z^\star \neq 0$.
+(a) Since $B_2^d$ and $\Delta_{n_d-1}$ are compact convex sets and $(c, \lambda) \mapsto \sum_j \lambda_j\langle c, d_j\rangle$ is bilinear, Sion's minimax theorem~\citep{sion1958minimax} yields $\max_{\|c\|_2 \le 1}\min_{\lambda \in \Delta}\langle c, \sum_j \lambda_j d_j\rangle = \min_{z \in \conv(\cD)}\max_{\|c\|_2 \le 1}\langle c, z\rangle = \min_{z \in \conv(\cD)}\|z\|_2 = \|z^\star\|_2 > 0$.
+By first-order projection optimality of $z^\star = \arg\min_{z \in \conv(\cD)}\|z\|_2^2$, $\langle z^\star, d_j - z^\star\rangle \ge 0$ for every $d_j \in \cD$, so $c^\star := z^\star/\|z^\star\|_2$ satisfies $\min_j \langle c^\star, d_j\rangle \ge \|z^\star\|_2$ and uniquely attains the minimax optimum (as $\langle c, z^\star\rangle < \|z^\star\|_2$ for all $\|c\|_2 \le 1$ with $c \neq c^\star$).
 
 (b) Decompose $x_j = \langle x_j, \bar{b}_j\rangle \bar{b}_j + x_{j,\perp}$ with $\langle x_j, \bar{b}_j\rangle = \|x_j\|_2\gamma_j$ and $\|x_{j,\perp}\|_2 = \|x_j\|_2\sqrt{1-\gamma_j^2}$; Cauchy--Schwarz on $\langle \tilde{q}_\perp, x_{j,\perp}\rangle$ yields~\eqref{eq:zmsb-exact}.
 
-(c) For an isotropic unit vector $\hat{x} \sim \mathrm{Unif}(S^{d-1})$ (approximated by $g/\|g\|_2$, $g \sim \mathcal{N}(0, I_d)$), $\gamma = \frac{1}{\sqrt{d}}\sum_{i=1}^d |g_i|/\|g\|_2 \to \E[|Z|] = \sqrt{2/\pi}$ a.s.\ as $d \to \infty$, giving $\phi_{1\mathrm{b}} = \arccos\sqrt{2/\pi} = 37.07143502\ldots^\circ$.
+(c) For an isotropic unit vector $\hat{x} \sim \mathrm{Unif}(S^{d-1})$ (realized exactly by $g/\|g\|_2$ for $g \sim \mathcal{N}(0, I_d)$ by rotational invariance), the strong law of large numbers gives $\gamma = \frac{\frac{1}{d}\sum_{i=1}^d |g_i|}{\sqrt{\frac{1}{d}\sum_{i=1}^d g_i^2}} \to \frac{\E[|Z|]}{\sqrt{\E[Z^2]}} = \sqrt{2/\pi}$ a.s.\ as $d \to \infty$ (and $\E[\gamma] \to \sqrt{2/\pi}$ by bounded convergence since $0 \le \gamma \le 1$), giving $\phi_{1\mathrm{b}} = \arccos\sqrt{2/\pi} = 37.07143502\ldots^\circ$.
 \end{proof}
 
 \begin{proof}[Proof of Theorem~\ref{thm:phase-q4}]
-(a) For $\theta \in [\alpha_{\cD}, \pi]$ and $\theta_k \in [0, \pi]$, $\cos$ is strictly decreasing on $[0, \pi]$, so $U_{\mathrm{cap}}(\cos\theta, r_{\cD}) = \cos(\theta - \alpha_{\cD}) < \cos\theta_k \iff \theta - \alpha_{\cD} > \theta_k \iff \alpha_{\cD} < \theta - \theta_k$.
+(a) For $n_q{=}1$, $\theta \in [\alpha_{\cD}, \pi]$, and $\theta_k \in [0, \pi]$, $\cos$ is strictly decreasing on $[0, \pi]$, so $U_{\mathrm{cap}}(\cos\theta, r_{\cD}) = \cos(\theta - \alpha_{\cD}) < \cos\theta_k \iff \theta - \alpha_{\cD} > \theta_k \iff \alpha_{\cD} < \theta - \theta_k$ (and for $\theta < \alpha_{\cD}$, $U_{\mathrm{cap}} = 1 \ge \cos\theta_k$, so pruning fails while $\theta - \theta_k < \alpha_{\cD}$ also fails~\eqref{eq:angle-budget}).
+For $n_q > 1$, the exact 1-cap pruning condition $\sum_{i=1}^{n_q} U_{\mathrm{cap}}(\cos\theta_i, r_{\cD}) < \tau_k(\cQ)$ rearranges to
+\[\begin{aligned}
+  &\sum_{i=1}^{n_q}\bigl(U_{\mathrm{cap}}(\cos\theta_i, r_{\cD}) - \cos\theta_i\bigr) \\
+  &\qquad < \tau_k(\cQ) - \sum_{i=1}^{n_q}\cos\theta_i = \Delta_{\mathrm{tot}}(\cQ, \cD).
+\end{aligned}\]
+Every summand is nonnegative because $\hat{c}_{\cD} \in \cC(\hat{c}_{\cD}, \alpha_{\cD})$ gives $U_{\mathrm{cap}}(\cos\theta_i, r_{\cD}) \ge \cos\theta_i$.
+On each of the $m$ tokens with $\theta_i \ge \alpha_{\cD}$ and $\sin(\theta_i - \alpha_{\cD}/2) \ge s_0 > 0$,
+\[\begin{aligned}
+  U_{\mathrm{cap}}(\cos\theta_i, r_{\cD}) - \cos\theta_i
+  &= 2\sin\!\left(\tfrac{\alpha_{\cD}}{2}\right)\sin\!\left(\theta_i - \tfrac{\alpha_{\cD}}{2}\right) \\
+  &\ge 2 s_0 \sin\!\left(\tfrac{\alpha_{\cD}}{2}\right)
+  \ge \frac{2 s_0}{\pi}\,\alpha_{\cD},
+\end{aligned}\]
+using $\sin x \ge \frac{2}{\pi}x$ on $x = \alpha_{\cD}/2 \in [0, \pi/2]$.
+Summing over those $m$ tokens yields $\frac{2 m s_0}{\pi}\alpha_{\cD} < \Delta_{\mathrm{tot}}(\cQ, \cD)$, proving~\eqref{eq:multitok-budget}.
+If $m \ge c\,n_q$ and $\Delta_{\mathrm{tot}}(\cQ, \cD) \le B = O(1)$, then $\alpha_{\cD} < \frac{\pi B}{2 c s_0 n_q} = O(1/n_q)$.
+Conversely, duplicating a single query $q$ $n_q$ times produces $\sum_{i=1}^{n_q} U_{\mathrm{cap}}(\cos\theta, r_{\cD}) = n_q U_{\mathrm{cap}}(\cos\theta, r_{\cD})$ and $\tau_k(\cQ) = n_q \tau_k(q)$, so $\Delta_{\mathrm{tot}}(\cQ, \cD) = n_q(\tau_k(q) - \cos\theta)$ scales linearly with $n_q$ and the pruning condition reduces identically to the $n_q{=}1$ inequality.
+
 (b) A $Q$-query SIMD tile skips document $\cD$ iff all $Q$ queries prune $\cD$ simultaneously; under independent prune probability $p$, skipping occurs with probability $p^Q$, so execution probability is $1 - p^Q$.
 Setting $1 - p^4 \le 0.40$ gives $p \ge 0.60^{1/4} = 0.8801117\ldots$.
 \end{proof}
@@ -1058,24 +1090,36 @@ Serialized \texttt{RFVP0001} files add a 64-byte-aligned JSON header and section
 
 \newpage
 \paragraph{Fail-Closed Exact-Cap Auto-Gate.}
-In \texttt{maxsim\_cap\_neon\_v3.cpp}, exact spherical-cap pruning is permitted if and only if
+For production deployment, exact spherical-cap pruning should be enabled if and only if
 \begin{equation}
+  \label{eq:auto-gate}
   \begin{aligned}
-    &(n_q = 1) \;\wedge\; (\bar{n}_d \ge 4.0) \\
-    &\;\wedge\; \bigl(\alpha_{\mathrm{MESC}} \le 16.0^\circ \;\vee\; \alpha_{\mathrm{MESC}} \le 0.85\,\text{budget}\bigr),
+    &(Q = 1) \;\wedge\; (T = 1) \;\wedge\; (n_q = 1) \;\wedge\; (\bar{n}_d \ge 4.0) \\
+    &\;\wedge\; (\alpha_{\mathrm{MESC}} \le 16.0^\circ) \;\wedge\; (\alpha_{\mathrm{MESC}} \le 0.85\,\text{budget}),
   \end{aligned}
 \end{equation}
-and is bypassed directly to unpruned register-tiled INT8/FP16 scans otherwise.
+and bypassed directly to unpruned register-tiled INT8/FP16 scans otherwise.
+(The archived C++ corpus helper \texttt{e1v3\_should\_use\_cap\_pruning} in \texttt{maxsim\_cap\_neon\_v3.cpp} leaves \texttt{Q=1, T=1} to the caller and uses a disjunctive angular test $\alpha_{\mathrm{MESC}} \le 16.0^\circ \vee \alpha_{\mathrm{MESC}} \le 0.85\,\text{budget}$, which admitted \texttt{SciFact\_adaptK4} at $1.213{\times}$ in Table~\ref{tab:neon-abba}; tightening to~\eqref{eq:auto-gate} prevents low-budget false triggers and batched regressions, admitting strictly the $2.32\text{--}2.46{\times}$ \texttt{LB2\_2K} escape.)
+
+\paragraph{Pure-Kernel Lean~4.36 Formalization Scope Card (\texttt{artifact/lean4\_maxsim/}).}
+Our standalone Lean~4.36 + Mathlib suite (\texttt{Paper7MaxSimDefs.lean}, \texttt{Paper7MaxSimSpec.lean}, \texttt{Paper7MaxSimProofs.lean}; $0$ \texttt{sorry}/\texttt{native\_decide}, standard axioms only, \texttt{leanchecker-paranoid} + Rust \texttt{nanoda\_bin} PASS, Blind Referee \texttt{PASS WITH SCOPE NOTES}; full scope card in \texttt{artifact/lean4\_maxsim/SCOPE.md}) formalizes $19$ frozen theorems cleanly partitioned into two groups:
+{\raggedright
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{$8$ Paper~\#7 core lemmas:} \texttt{spherical\_\allowbreak cap\_\allowbreak chord\_\allowbreak identities}, \texttt{spherical\_\allowbreak cap\_\allowbreak maxsim\_\allowbreak upper\_\allowbreak bound}, \texttt{spherical\_\allowbreak cap\_\allowbreak zero\_\allowbreak sqrt\_\allowbreak predicate\_\allowbreak iff} (Theorem~\ref{thm:nosqrt-cap}); \texttt{spherical\_\allowbreak cap\_\allowbreak dominates\_\allowbreak all\_\allowbreak euclidean\_\allowbreak balls} (Theorem~\ref{thm:ball-dominance}); \texttt{bhatia\_\allowbreak davis\_\allowbreak variance\_\allowbreak inequality} and \texttt{popoviciu\_\allowbreak spectral\_\allowbreak coreset\_\allowbreak wall} (algebraic core of Theorem~\ref{thm:popoviciu}; Grassmann/Courant--Fischer remain in \S\ref{sec:popoviciu} and \texttt{verify\_\allowbreak stdlib.py}); \texttt{spherical\_\allowbreak centroid\_\allowbreak norm\_\allowbreak variance\_\allowbreak and\_\allowbreak shortfall} (Theorem~\ref{thm:kmeans-twosided}); and \texttt{shifted\_\allowbreak lp\_\allowbreak self\_\allowbreak support\_\allowbreak monotone\_\allowbreak submodular} (Theorem~\ref{thm:submodular}(a)).
+  \item \textbf{$11$ companion T2A theorems:} enclosing-ellipsoid bounds, naive-box counterexample, min-trace ellipsoid duality/KKT, peeled-subspace dominance, quantized-frame re-enclosure, DC-MaxSim envelopes/separation, Bhatia--Davis centered enclosure, and $Q{=}4$ coupon-collector/roofline identities (\texttt{coupon\_\allowbreak collector\_\allowbreak q4\_\allowbreak jensen\_\allowbreak and\_\allowbreak breakeven}, also backing Theorem~\ref{thm:phase-q4}(b)).
+  \item \textbf{Explicit scope notes:} (i) \texttt{min\_\allowbreak trace\_\allowbreak ellipsoid\_\allowbreak duality\_\allowbreak and\_\allowbreak kkt} certifies weak duality and KKT objective equality without proving primal feasibility or Slater strong duality; (ii) \texttt{bhatiaDavisInlierLB} relies on Lean's total-division convention $0/0 = 0$ at the zero-variance boundary; and (iii) Fact~\ref{fact:zero}, Theorems~\ref{thm:hormander}, \ref{thm:radial-parity}, \ref{thm:chfps}, \ref{thm:naive-disproof}, \ref{thm:mesc-shannon}, and~\ref{thm:phase-q4}(a) are certified in \texttt{main.tex} and \texttt{verify\_\allowbreak stdlib.py}/\texttt{verify\_\allowbreak all.py}.
+\end{itemize}
+}
 
 \paragraph{Independent Artifact Replay.}
 All proofs, benchmarks, figures, and manuscript checks replay cleanly from \texttt{research/07-bit-depth-beats-cardinality/}:
 {\raggedright
 \begin{itemize}[leftmargin=*,nosep]
-  \item \textbf{Tier-1 Zero-Float Stdlib Proofs ($\approx 0.2\,\mathrm{s}$):} \texttt{python3 -S -B artifact/verify\_stdlib.py}
+  \item \textbf{Tier-1 Zero-Float Stdlib Proofs ($\approx 0.2\,\mathrm{s}$):} \texttt{python3 -S -B artifact/verify\_stdlib.py -{}-check}
   \item \textbf{Tier-2 SymPy, 50-dps Interval \& $10^6$-Pair Audit ($\approx 15\text{--}30\,\mathrm{s}$; add \texttt{-{}-e2-dir <path>} for FISTA-1000):} \texttt{python3 artifact/verify\_all.py -{}-no-write}
   \item \textbf{C++ NEON \texttt{v3} + \texttt{SiftMax} Unit \& Edge-Case Tests:} \texttt{.venv/bin/python artifact/bench\_neon\_v3\_abba.py -{}-self-test-only}
   \item \textbf{Vector Figures (Receipt-Driven):} \texttt{python3 figures/generate\_figures.py}
-  \item \textbf{Strict LaTeX, BibTeX (46/46), \& Leak Linter:} \texttt{python3 lint\_latex.py -{}-strict main.tex references.bib}
+  \item \textbf{Strict LaTeX, BibTeX (46/46), \& Leak Linter (incl.\ \texttt{.lean}):} \texttt{python3 lint\_latex.py -{}-strict main.tex references.bib}
 \end{itemize}
 }
 

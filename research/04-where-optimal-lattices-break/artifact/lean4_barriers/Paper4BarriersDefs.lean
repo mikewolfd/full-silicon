@@ -2,7 +2,7 @@
   Paper4BarriersDefs.lean
   =======================
   Self-contained definitions for Paper #4 32D Algebraic Barriers
-  (`scratch/thm_4a_32d_zador/PROOF_THEOREM_4A.md`):
+  (`artifact/thm_4a/PROOF_THEOREM_4A.md` & `main.tex` Appendix B):
     - Theorem 4A.1: Two-half duality (`Z^{(0)} + Z^{(1)} = 1`), coordinate flip
       cost lemmas (`w = 3, 4, 5`), elementary pure `w ≤ 4` covering-radius bound
       `R_cov,int² ≤ 28`, and pure-ℚ two-case sharpened certificate for `L_5` and `L_5^(x^5)`

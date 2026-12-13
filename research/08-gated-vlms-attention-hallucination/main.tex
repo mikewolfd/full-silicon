@@ -6,7 +6,6 @@
 \usepackage{microtype}
 \usepackage{amsmath,amssymb,amsthm,mathtools}
 \usepackage{booktabs}
-\usepackage{multirow}
 \usepackage{graphicx}
 \usepackage{enumitem}
 \usepackage{xcolor}
@@ -66,7 +65,7 @@ Dense Document OCR---converting scanned academic papers, multi-column PDFs, fina
 
 A prominent literature proposes detecting VLM hallucinations directly from decoder cross-attention maps: penalizing over-trusted summary columns (\texttt{OPERA}~\citep{huang2024opera}), comparing context-to-generated attention ratios (\texttt{Lookback Lens}~\citep{chuang2024lookback,cho2026lookbacklvlm}), measuring visual-to-sink attention ratios (\texttt{VAR}~\citep{kang2025var}), isolating specialized OCR heads~\citep{baek2025ocrheads}, recycling visual attention~\citep{yao2026par}, scoring visual-evidence reliance (\texttt{VisER}~\citep{hasanebrahimi2026viser}), aggregating FlashAttention summary statistics~\citep{volodichev2026flashstats}, or shaping visual-grounding rewards via attention probes~\citep{shapland2026ftgrpo}. Virtually all of these methods rest on an implicit architectural assumption: standard softmax attention suffers from severe attention sinks~\citep{xiao2024streamingllm,fesser2026unifying,zhang2026borrowed}, so hallucinations manifest as a measurable drop in visual attention mass ($\avis$) or collapse onto non-visual sink columns.
 
-Simultaneously, however, frontier model architectures have begun eliminating attention sinks by design. \citet{qiu2025gated} showed that multiplying scaled dot-product attention outputs by a query-dependent sigmoid gate (\texttt{attn\_output\_gate}) suppresses spectral sink spikes~\citep{kim2026spectral} and drives prefix sink mass near zero. Production Document OCR checkpoints such as \texttt{OvisOCR3} and \texttt{LightOnOCR-3-4B} combine post-SDPA sigmoid gating with $3{:}1$ hybrid Gated DeltaNet (\texttt{GDN})~\citep{yang2025gateddeltanet} layers, leaving only $25\%$ of layers with global softmax attention.
+Simultaneously, however, frontier model architectures have begun eliminating attention sinks by design. \citet{qiu2025gated} showed that multiplying scaled dot-product attention outputs by a query-dependent sigmoid gate (\texttt{attn\_output\_gate}) suppresses spectral sink spikes~\citep{kim2026spectral} and drives prefix sink mass near zero. Production Document OCR checkpoints such as \texttt{OvisOCR3}~\citep{athmaas2026ovisocr3} and \texttt{LightOnOCR-3-4B}~\citep{lighton2026lightonocr3} combine post-SDPA sigmoid gating with $3{:}1$ hybrid Gated DeltaNet (\texttt{GDN})~\citep{yang2025gateddeltanet} layers, leaving only $25\%$ of layers with global softmax attention.
 
 This convergence creates a sharp empirical fork:
 \begin{itemize}[leftmargin=*,itemsep=2pt,topsep=2pt]
@@ -80,7 +79,7 @@ Single-model or post-hoc studies cannot resolve this fork for three reasons: (i)
 We resolve the fork conclusively in favor of \textbf{Outcome~B} across six production VLMs spanning a controlled three-tier architectural ladder ($3{,}030$ scored pages across pilot and confirmatory panels, $0$ attention-buffer overflows, $100\%$ bit-exact hook parity, and zero host memory swap):
 \begin{enumerate}[leftmargin=*,itemsep=2pt,topsep=2pt]
   \item \textbf{Six-VLM Architectural Sink Dissociation Ladder (\S\ref{sec:results_sink}, Fig.~\ref{fig:sink_ladder}):} Across $2{,}490$ confirmatory pages, prefix/BOS sink mass $\apre$ collapses monotonically from $100\%$ full-softmax ungated VLMs ($0.3600$) through $20\%$-global sliding-window ungated \texttt{Gemma-4-E2B} ($0.1759$) to $25\%$-global sigmoid-gated hybrids ($0.0583$; $6.18{\times}$ drop, $p < 10^{-300}$; $10.24{\times}$ same-vendor drop from \texttt{LightOnOCR-2} to \texttt{LightOnOCR-3}), while non-sink visual mass $\avis$ rises $2.92{\times}$ ($0.1478 \to 0.4313$). Dedicated OCR VLMs also avoid visual-patch sinks ($\mathrm{top4}_{\mathrm{vis}} \le 2.52\%$) relative to general-purpose ungated \texttt{Qwen3-VL-4B} ($9.87\%$, $4.31{\times}$ gated).
-  \item \textbf{Formal Theory with Zero-Float Machine Certification (\S\ref{sec:theory}, App.~\ref{app:proofs}):} Theorem~\ref{thm:tv_envelope} derives the exact sharp softmax total-variation perturbation envelope $\Phi(\alpha,\Delta_z)$ and gated output bound, showing via Corollary~\ref{cor:nonsufficiency} why high $\avis$ is structurally insufficient for Document OCR fidelity. Theorem~\ref{thm:crc} proves exact tie-safe lossless-float64 Split-Conformal Risk Control (Split-CRC)~\citep{angelopoulos2024crc}, derives tightened \texttt{SCRC-I-DKW} and distribution-free $(1{-}\delta)$-PAC \texttt{SCRC-PAC} controllers~\citep{xu2025scrc,massart1990tight}, and proves an oracle impossibility bound (Proposition~\ref{prop:oracle_impossibility}) explaining high-error safe abstention. Every algebraic identity is certified by a pure-stdlib verifier (\texttt{verify\_stdlib.py}) passing a zero-float AST audit ($0$ float literals, $0$ \texttt{float()} calls, $0$ \texttt{math} imports).
+  \item \textbf{Formal Theory with Pure-Kernel Lean~4 \& Zero-Float Certification (\S\ref{sec:theory}, App.~\ref{app:proofs}):} Theorem~\ref{thm:tv_envelope} derives the exact sharp softmax total-variation perturbation envelope $\Phi(\alpha,\Delta_z)$ and gated output bound, showing via Corollary~\ref{cor:nonsufficiency} why high $\avis$ is structurally insufficient for Document OCR fidelity. Theorem~\ref{thm:crc} proves exact tie-safe lossless-float64 Split-Conformal Risk Control (Split-CRC)~\citep{angelopoulos2024crc}, derives tightened \texttt{SCRC-I-DKW} and distribution-free $(1{-}\delta)$-PAC \texttt{SCRC-PAC} controllers~\citep{xu2025scrc,massart1990tight}, and proves an oracle impossibility bound (Proposition~\ref{prop:oracle_impossibility}) explaining high-error safe abstention. All $12$ finite-sample, algebraic, and event-level claims are machine-checked in pure-kernel Lean~4.36 (\texttt{Paper8OCRProofs.lean}; $0$ \texttt{sorry}, standard axioms only, $12/12$ vacuity probes rejected) and independently audited by a zero-float stdlib verifier (\texttt{verify\_stdlib.py}: $0$ float literals, $0$ \texttt{float()} calls, $0$ \texttt{math} imports).
   \item \textbf{Pre-Registered Single-Shot Blind Falsification \& Mechanism (\S\ref{sec:results_falsification}--\S\ref{sec:results_mechanism}, Figs.~\ref{fig:falsification}--\ref{fig:causal_winners}):} Under a git-timestamped, SHA-256-sealed pre-registration firewall (\texttt{Fit}/\texttt{Cal}/\texttt{Blind} with document-group isolation), \emph{zero} of six VLMs have any raw attention detector beat zero-cost logprob confidence (\texttt{-mwm}, blind AUROC $0.705\text{--}0.892$; \texttt{-min\_window\_logprob}, $0.729\text{--}0.865$), and $47/48$ pre-registered \texttt{mwm+attention} models add no significant lift. Paired clean-to-real degradation ($N{=}40$/model) drops \texttt{mwm} in $6/6$ models ($p \le 0.017$) while leaving $\avis$ flat; a mutually exclusive 4-way taxonomy reveals $73.1\%\text{--}88.6\%$ of confident errors are truncation/repetition loops, format/structure mismatches, or omissions rather than ink misreads.
   \item \textbf{Methodology Audits \& Zero-Cost Conformal Routing (\S\ref{sec:results_prereg}--\S\ref{sec:results_crc}, Fig.~\ref{fig:crc_taxonomy}):} We quantify Benjamini--Hochberg FDR~\citep{benjamini1995controlling} winner's-curse attrition ($92.5\%$ collapse on \texttt{OvisOCR3} high-confidence errors), expose $+5.9\text{--}12.0\,\mathrm{pp}$ Simpson's-paradox inflation when pooling \texttt{CORD-v2} receipts~\citep{park2019cord}, and demonstrate zero-shot blind Split-CRC vs.\ honest $0/19{,}008$ SCRC safe abstention.
 \end{enumerate}
@@ -158,6 +157,11 @@ with $\Phi(0, \Delta_z) = \Phi(\alpha, 0) = 0$ and $\Phi(1, \Delta_z) = \tanh(\D
 \noindent\textbf{Proof sketch (full proof in App.~\ref{app:proof_thm1}).}
 For fixed partition mass $\alpha$, $Z' = (1-\alpha) + \sum_{j \in \cV'_{\mathrm{img}}} p_j e^{\delta_j}$ depends linearly on the perturbed exponential weights. By convexity of $\TV(p',p)$ in the weights $(e^{\delta_j}) \in [b, a]^{|\cV'_{\mathrm{img}}|}$ at fixed $Z'$, the maximum is attained at extreme points $\delta_j \in \{+\Delta_z, -\Delta_z\}$, collapsing the high-dimensional simplex problem to a single scalar mass $x \in [0, \alpha]$ assigned $+\Delta_z$. Splitting into $Z' \ge 1$ (where only $+\Delta_z$ coordinates grow, giving concave objective $f(x)$) and $Z' \le 1$ (where only $-\Delta_z$ coordinates shrink, giving concave objective $g(y)$ with $y = \alpha - x$) yields exact interior stationary points $x_1^\star, y_2^\star$. Applying the triangle inequality and $\sup_{\|v_j\|_2 \le M_V}\|\sum_j (p'_j - p_j)v_j\|_2 = 2M_V\TV(p',p)$ gives~\eqref{eq:gated_output_bound}. \hfill$\square$
 
+\begin{remark}[Single-Branch Dominance \& Rapid Saturation]
+\label{rem:single_branch}
+Everywhere on $(0, 1) \times (0, \infty)$, Branch~1 strictly dominates Branch~2 ($f(x_1^\star) > g(y_2^\star)$, with equality at $\alpha = 1$, formally verified in \texttt{phi\_envelope\_two\_point\_attainment}), so $\Phi(\alpha, \Delta_z) = f(x_1^\star)$, and the envelope saturates rapidly toward $\tanh(\Delta_z/2)$ once $\alpha e^{\Delta_z} \gtrsim 1$.
+\end{remark}
+
 \begin{corollary}[Structural Non-Sufficiency of High $\avis$ in Dense OCR]
 \label{cor:nonsufficiency}
 Theorem~\ref{thm:tv_envelope} proves that visual attention mass $\alpha$ acts only as a \emph{necessary} upper envelope on visual sensitivity ($\alpha \to 0 \implies \Phi(\alpha,\Delta_z) \to 0$), never a \emph{sufficient} condition for transcription correctness. In dense Document OCR, four structural mechanisms break any monotonic mapping from high $\avis$ to low error risk:
@@ -210,9 +214,10 @@ R_{\mathrm{sel}}^{\mathrm{oracle}}(\xi) &= \frac{\max(0,\, \xi - (1 - p_{\mathrm
 Consequently, whenever $p_{\mathrm{err}} > 1 - (1-\alpha)\xi$, \emph{no} valid conditional selective risk controller can certify $R_{\mathrm{sel}} \le \alpha$ at coverage $\ge \xi$ without violating soundness (with probability at least $1 - \delta$ for PAC controllers); honest safe-abstention ($\hat{\lambda} = -\infty$) is mathematically mandatory.
 \end{proposition}
 
-\paragraph{Zero-Float Machine Verification.}
-We audit Theorems~\ref{thm:tv_envelope}--\ref{thm:crc} and our Sun--Xu DeLong~\citep{sun2014fast} variance implementation in two independent tiers (Table~\ref{tab:verify_receipts}, Appendix~\ref{app:verification}):
+\paragraph{Three-Tier Machine Verification \& Formalization Scope Card.}
+We audit Theorems~\ref{thm:tv_envelope}--\ref{thm:crc}, Proposition~\ref{prop:oracle_impossibility}, and our Sun--Xu DeLong~\citep{sun2014fast} variance implementation across three independent tiers (Table~\ref{tab:verify_receipts}, Appendix~\ref{app:verification}):
 \begin{itemize}[leftmargin=*,itemsep=1pt,topsep=2pt]
+  \item \textbf{Tier~0 (Pure-Kernel Lean~4.36 Proofs):} \texttt{artifact/lean4\_ocr/\allowbreak Paper8OCRProofs.lean} matches its frozen specification \texttt{Paper8OCRSpec.lean} declaration-for-declaration across all \textbf{12 formal claims} of Theorems~\ref{thm:tv_envelope}--\ref{thm:crc} and Proposition~\ref{prop:oracle_impossibility}: Theorem~\ref{thm:tv_envelope} boundary/monotonicity, softmax TV envelope, exact 2-point attainment with strict $f(x_1^\star) > g(y_2^\star)$, global small-$\alpha$ $O(\alpha^2)$ sandwich plus $\alpha \to 0^+$ limit, fixed-gate and gate-drift output bounds; Theorem~\ref{thm:crc} exact finite-sample exchangeable Split-CRC with both negative controls, finite-event \texttt{SCRC-I-DKW} reduction, event/union-bound \texttt{SCRC-PAC-RCPS} reduction without monotonicity, and $M$-slice layer-cake plus ratio reduction for \texttt{SCRC-PAC-DKW}; and Proposition~\ref{prop:oracle_impossibility} oracle selective-risk floor. Auditing via \texttt{audit\_lean\_proof.py {-}{-}run-lean {-}{-}vacuity-check} confirms \textbf{$0$ \texttt{sorry}}, $0$ \texttt{native\_decide}, standard axioms \texttt{[propext, Classical.choice, Quot.sound]} only, and $12/12$ opaque-conclusion vacuity probes rejected. \emph{Scope boundary:} measure-theoretic i.i.d.\ concentration primitives (Massart--DKW uniform CDF tails~\citep{massart1990tight} and exact Clopper--Pearson / Hoeffding--Chernoff KL conditional tail bounds) enter Theorem~\ref{thm:crc}(2)--(3) as event hypotheses in Lean and are tested numerically in Tier~2; nine companion T2B-track theorems outside this manuscript are isolated in \texttt{Paper8T2BCompanionProofs.lean}.
   \item \textbf{Tier~1 (Zero-Float Stdlib Verifier):} Running \texttt{python3 -S -B artifact/\allowbreak verify\_stdlib.py {-}{-}check} passes an internal AST audit proving \textbf{0 float literals, 0 \texttt{float()} calls, and 0 \texttt{math} imports}. Using exact \texttt{fractions.Fraction} arithmetic, it certifies $300/300$ Jensen/concavity checks, $342/342$ rational stationary points, $250/250$ gated output checks, $0/1{,}000$ Split-CRC violations (including $250/250$ all-tied multisets, worst excess $0$), contrasted against \textbf{482/1,000 violations} ($204/250$ all-tied, worst excess $67/24$) when using non-strict \texttt{<=} and \textbf{243/1,000 violations} (worst excess $5/7$) when omitting $+B/(n{+}1)$; $0/500$ tightened \texttt{SCRC-I-DKW} violations vs.\ $500/500$ omitting $-B\delta$; $0/200$ rational coverage-gate violations; and $0/100$ exact rational DeLong variance mismatches ($25/25$ perfect-separation $\mathrm{se}{=}0$ exact Mann--Whitney $p$-value checks). String-initialized 60-digit \texttt{decimal.Decimal} verifies Theorem~\ref{thm:tv_envelope} across $500$ grid points ($\text{max tightness gap} = 1.0 \times 10^{-59}$) and $2{,}000$ interior perturbations.
   \item \textbf{Tier~2 (NumPy Monte Carlo \& Pipeline Tests):} Running \texttt{artifact/\allowbreak verify\_all.py {-}{-}check} and \texttt{artifact/\allowbreak test\_wave2b\_pipeline\_cpu.py} confirms $15{,}000$ NumPy TV trials ($\text{max violation} = 3.33\times 10^{-16}$) and $2{,}000$ gated trials, alongside $2{,}000$-trial adversarial counterexamples at $n \in \{120, 500\}$ ($p{=}0.155 > \alpha{=}0.15, \xi{=}0.60, \delta{=}0.10$) achieving empirical PAC violation rates $\le 0.0135 \ll 0.10$ for \texttt{SCRC-PAC-RCPS} and $0.0000$ for \texttt{SCRC-PAC-DKW}, and $0.0000$ tie risk under lossless IEEE-754 JSON serialization.
 \end{itemize}
@@ -225,11 +230,11 @@ We audit Theorems~\ref{thm:tv_envelope}--\ref{thm:crc} and our Sun--Xu DeLong~\c
 \subsection{Six-VLM Three-Tier Architectural Ladder}
 \label{sec:model_ladder}
 
-To separate post-SDPA output gating from sparse global-attention ratio, we audit six open-weights VLMs (plus a seventh gated checkpoint \texttt{Xiaomi-OCR-0} in our parity gate) spanning three architectural tiers (Table~\ref{tab:model_ladder}):
+To separate post-SDPA output gating from sparse global-attention ratio, we audit six open-weights VLMs (plus a seventh gated checkpoint \texttt{Xiaomi-OCR-0}~\citep{xiaomi2026ocr0} in our parity gate) spanning three architectural tiers (Table~\ref{tab:model_ladder}):
 \begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=2pt]
   \item \textbf{Tier 1 — $100\%$ Full-Softmax Ungated ($3$ models):} Dedicated OCR models \texttt{U1 LightOnOCR-2-1B}~\citep{taghadouini2026lightonocr} (\texttt{BF16}, $28/28$ global \texttt{Qwen3} layers) and \texttt{U2 GLM-OCR}~\citep{duan2026glmocr} (\texttt{BF16}, $16/16$ global layers), plus matched-scale general-purpose control \texttt{U4 Qwen3-VL-4B-Instruct}~\citep{bai2025qwen3vl} (4-bit, $36/36$ global layers; config-verified \texttt{attn\_output\_gate} absent and $1{\times}H{\times}D$ \texttt{q\_proj}).
   \item \textbf{Tier 2 — $20\%$-Global Sliding-Window Ungated ($1$ model):} \texttt{U3 Gemma-4-E2B-it-qat}~\citep{gemma4team2026} (4-bit, $7/35 = 20\%$ global softmax + $28$ local sliding-window layers, ungated), bracketing the sparse global-layer ratio without sigmoid output gating.
-  \item \textbf{Tier 3 — $25\%$-Global Gated Hybrid ($2$ core models):} \texttt{G1 OvisOCR3} (\texttt{x4v} 4-bit + \texttt{BF16} quantization control, $6/24 = 25\%$ gated softmax + $18$ \texttt{GDN} layers) and \texttt{G2 LightOnOCR-3-4B} (4-bit, $8/32 = 25\%$ gated softmax + $24$ \texttt{GDN} layers, direct same-vendor gated successor to \texttt{U1}; both config-verified \texttt{attn\_output\_gate=true} and doubled $2{\times}H{\times}D$ \texttt{q\_proj}).
+  \item \textbf{Tier 3 — $25\%$-Global Gated Hybrid ($2$ core models):} \texttt{G1 OvisOCR3}~\citep{athmaas2026ovisocr3} (\texttt{x4v} 4-bit + \texttt{BF16} quantization control, $6/24 = 25\%$ gated softmax + $18$ \texttt{GDN} layers) and \texttt{G2 LightOnOCR-3-4B}~\citep{lighton2026lightonocr3} (4-bit, $8/32 = 25\%$ gated softmax + $24$ \texttt{GDN} layers, direct same-vendor gated successor to \texttt{U1}; both config-verified \texttt{attn\_output\_gate=true} and doubled $2{\times}H{\times}D$ \texttt{q\_proj}).
 \end{enumerate}
 
 \begin{table*}[t]
@@ -248,8 +253,8 @@ To separate post-SDPA output gating from sparse global-attention ratio, we audit
 \midrule
 \texttt{U3} & \texttt{Gemma-4-E2B-it-qat}~\citep{gemma4team2026} & 20\% SWA Ungated (\texttt{gemma4}) & 4-bit & 7 / 35 (20\%) & No & Exact ($0.0$) & 450 & 23.97 & 9.59 \\
 \midrule
-\texttt{G1} & \texttt{OvisOCR3} (\texttt{x4v} + BF16 ctrl) & 25\% Gated GDN (\texttt{qwen3\_5}) & 4-bit & 6 / 24 (25\%) & Yes & Exact ($0.0$) & 450 & 9.83 & 5.50 \\
-\texttt{G2} & \texttt{LightOnOCR-3-4B} & 25\% Gated GDN (\texttt{qwen3\_5}) & 4-bit & 8 / 32 (25\%) & Yes & Exact ($0.0$) & 450 & 32.06 & 8.14 \\
+\texttt{G1} & \texttt{OvisOCR3}~\citep{athmaas2026ovisocr3} (\texttt{x4v} + BF16 ctrl) & 25\% Gated GDN (\texttt{qwen3\_5}) & 4-bit & 6 / 24 (25\%) & Yes & Exact ($0.0$) & 450 & 9.83 & 5.50 \\
+\texttt{G2} & \texttt{LightOnOCR-3-4B}~\citep{lighton2026lightonocr3} & 25\% Gated GDN (\texttt{qwen3\_5}) & 4-bit & 8 / 32 (25\%) & Yes & Exact ($0.0$) & 450 & 32.06 & 8.14 \\
 \bottomrule
 \end{tabular}}
 \end{table*}
@@ -264,7 +269,7 @@ Before collecting experimental data, all $8$ checkpoints (\texttt{U1}--\texttt{U
 \subsection{Human-GT Suites, Document-Group Isolation \& Firewall}
 \label{sec:firewall}
 
-We restrict evaluation strictly to human-annotated or source-traceable ground-truth OCR suites (banning pseudo-GT corpora): \texttt{PureDocBench-EN}~\citep{li2026puredocbench} (matched \texttt{clean} renders and \texttt{real} degraded captures), \texttt{olmOCR-bench}~\citep{poznanski2025olmocr} (stratified across \texttt{arxiv\_math}, \texttt{old\_scans}, \texttt{multi\_column}, \texttt{table\_tests}, \texttt{long\_tiny\_text}, \texttt{headers\_footers}), \texttt{OmniDocBench-EN}~\citep{ouyang2025omnidocbench}, \texttt{FinTabNet-OTSL}~\citep{zheng2021fintabnet} (with table-structure TEDS-S), and quarantined \texttt{CORD-v2} receipts~\citep{park2019cord}. Scoring runs decoupled on CPU with canonical valid-aware error labeling: $y_{\mathrm{bin}} = \I[\mathrm{score} < 0.85 \lor \neg\mathrm{valid}]$ and continuous loss $y_{\mathrm{cont}} = 1.0$ if $\neg\mathrm{valid}$ else $\mathrm{clip}(1 - \mathrm{score}, 0, 1)$, reporting raw \texttt{primary\_score} and \texttt{invalid} counts alongside.
+We restrict evaluation strictly to human-annotated or source-traceable ground-truth OCR suites (banning pseudo-GT corpora): \texttt{PureDocBench-EN}~\citep{li2026puredocbench} (matched \texttt{clean} renders and \texttt{real} degraded captures), \texttt{olmOCR-bench}~\citep{poznanski2025olmocr} (stratified across $7$ categories: \texttt{arxiv\_math}, \texttt{old\_scans}, \texttt{old\_scans\_math}, \texttt{multi\_column}, \texttt{table\_tests}, \texttt{long\_tiny\_text}, \texttt{headers\_footers}), \texttt{OmniDocBench-EN}~\citep{ouyang2025omnidocbench}, \texttt{FinTabNet-OTSL}~\citep{zheng2021fintabnet} (with table-structure TEDS-S), and quarantined \texttt{CORD-v2} receipts~\citep{park2019cord}. Scoring runs decoupled on CPU with canonical valid-aware error labeling: $y_{\mathrm{bin}} = \I[\mathrm{score} < 0.85 \lor \neg\mathrm{valid}]$ and continuous loss $y_{\mathrm{cont}} = 1.0$ if $\neg\mathrm{valid}$ else $\mathrm{clip}(1 - \mathrm{score}, 0, 1)$, reporting raw \texttt{primary\_score} and \texttt{invalid} counts alongside.
 
 \paragraph{Two-Stage Disjoint Design.}
 \begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=2pt]
@@ -290,19 +295,19 @@ Our pipeline pre-registers \textbf{33 detectors} per model oriented so higher sc
 \toprule
 \textbf{Family} & \textbf{Pre-Registered Signal} & \textbf{Exact Per-Page Formula} & \textbf{Source / Cost} \\
 \midrule
-\multirow{3}{*}{Logprob (Zero-Cost)} & \texttt{base\_neg\_mwm} & $-\min_{t} \frac{1}{16}\sum_{u=t}^{t+15} (z^{(1)}_u - z^{(2)}_u)$ (top-2 logit margin) & Zero hook overhead \\
+Logprob (Zero-Cost) & \texttt{base\_neg\_mwm} & $-\min_{t} \frac{1}{16}\sum_{u=t}^{t+15} (z^{(1)}_u - z^{(2)}_u)$ (top-2 logit margin) & Zero hook overhead \\
  & \texttt{-min\_window\_logprob} & $-\min_{t} \frac{1}{16}\sum_{u=t}^{t+15} \log p(y_u \mid y_{<u}, I)$ & Zero hook overhead \\
  & \texttt{-min\_token\_prob} & $-\min_{t} p(y_t \mid y_{<t}, I)$ & \citep{srivastava2026wrong}; zero overhead \\
 \midrule
 Length Baseline & \texttt{+token\_pos} & $T_{\mathrm{gen}}$ (total generated tokens, capped at $2{,}048$) & \citep{chen2026robustness}; zero overhead \\
 \midrule
-\multirow{5}{*}{Attention Mass \& Sinks} & \texttt{-alpha\_vis\_nosink} & $-\frac{1}{T_{\mathrm{gen}}}\sum_t \sum_{j \in \cV'_{\mathrm{img}}} p_{t,j}$ (excluding causal top-4 visual sinks) & Streaming SDPA hook \\
+Attention Mass \& Sinks & \texttt{-alpha\_vis\_nosink} & $-\frac{1}{T_{\mathrm{gen}}}\sum_t \sum_{j \in \cV'_{\mathrm{img}}} p_{t,j}$ (excluding causal top-4 visual sinks) & Streaming SDPA hook \\
  & \texttt{-Lookback\_sum} & $-\frac{1}{T_{\mathrm{gen}}}\sum_t \frac{\avis(t)}{\avis(t) + a_{\mathrm{gen}}(t)}$ (unnormalized mass ratio) & Streaming SDPA hook \\
  & \texttt{-Lookback\_Chuang\_vis/ctx} & $-\frac{1}{T_{\mathrm{gen}}}\sum_{t \ge 1} \frac{\bar{a}_{\mathrm{src}}(t)}{\bar{a}_{\mathrm{src}}(t) + a_{\mathrm{gen}}(t)/t}$, $\bar{a}_{\mathrm{src}} = \frac{a_{\mathrm{vis}}}{n_{\mathrm{vis}}}$ or $\frac{a_{\mathrm{ctx}}}{n_{\mathrm{ctx}}}$ & \citep{chuang2024lookback} exact $1/N, 1/t$ \\
  & \texttt{+OPERA\_renorm} & $\max_{t \ge 2}\max_{c \in W_{50}(t)} \sum_{i \in W_{50}(t),\, i > c} \log\max(\sigma\tilde{p}_{i,c}, 10^{-6})$ ($\sigma{=}50$) & \citep{huang2024opera} exact off-diag \\
  & \texttt{-VAR\_vis\_to\_sink} & $-\frac{1}{T_{\mathrm{gen}}}\sum_t \frac{\avis^{\mathrm{raw}}(t)}{\avis^{\mathrm{raw}}(t) + \apre(t)}$ & \citep{kang2025var}; streaming hook \\
 \midrule
-\multirow{2}{*}{Spatial Focus} & \texttt{+H\_vis\_nosink} & $+\frac{1}{T_{\mathrm{gen}}}\sum_t \frac{-\sum_{j \in \cV'_{\mathrm{img}}} \hat{p}_{t,j}\log \hat{p}_{t,j}}{\log|\cV'_{\mathrm{img}}|}$ (normalized spatial entropy) & Streaming SDPA hook \\
+Spatial Focus & \texttt{+H\_vis\_nosink} & $+\frac{1}{T_{\mathrm{gen}}}\sum_t \frac{-\sum_{j \in \cV'_{\mathrm{img}}} \hat{p}_{t,j}\log \hat{p}_{t,j}}{\log|\cV'_{\mathrm{img}}|}$ (normalized spatial entropy) & Streaming SDPA hook \\
  & \texttt{-vis\_max\_nosink} & $-\frac{1}{T_{\mathrm{gen}}}\sum_t \max_{j \in \cV'_{\mathrm{img}}} p_{t,j}$ (peak non-sink visual patch weight) & Streaming SDPA hook \\
 \bottomrule
 \end{tabular}}
@@ -319,7 +324,7 @@ Length Baseline & \texttt{+token\_pos} & $T_{\mathrm{gen}}$ (total generated tok
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{figures/fig1_sink_anatomy_ladder.pdf}
-\caption{\textbf{Architectural Sink Dissociation Ladder.} \textbf{(a)} Mean prefix/BOS sink mass ($\apre$), visual attention mass ($\avis$), and top-4 visual-patch sink mass ($\mathrm{top4}_{\mathrm{vis}}$) across the 6-VLM ladder (exploratory pilot $N{=}90$/model; confirmatory $N{=}450$/model, \texttt{U4} $N{=}240$, agrees within $\le 0.022$ across all metrics and preserves exact tier ordering, Table~\ref{tab:sink_ladder}). Same-vendor gating from \texttt{U1 LightOnOCR-2} to \texttt{G2 LightOnOCR-3} collapses $\apre$ by $11.4{\times}$ ($10.24{\times}$ confirmatory) and lifts $\avis$ by $2.6{\times}$ ($2.75{\times}$ non-sink confirmatory). \textbf{(b)} Normalized transformer depth profiles showing early/late prefix sinks in ungated VLMs vs.\ flat near-zero sinks and high mid-layer visual mass under sigmoid gating ($\bar{g}_\ell \in [0.06, 0.35]$).}
+\caption{\textbf{Architectural Sink Dissociation Ladder.} \textbf{(a)} Mean prefix/BOS sink mass ($\apre$), non-sink visual attention mass ($\avis^{\mathrm{ns}}$), and top-4 visual-patch sink mass ($\mathrm{top4}_{\mathrm{vis}}$) across the 6-VLM ladder on all $2{,}490$ confirmatory pages ($N{=}450$/model; \texttt{U4} $N{=}240$, Table~\ref{tab:sink_ladder}; the $N{=}90$/model exploratory pilot agrees within $\le 0.022$ across all metrics and preserves exact tier ordering). Same-vendor gating from \texttt{U1 LightOnOCR-2} to \texttt{G2 LightOnOCR-3} collapses $\apre$ by $10.24{\times}$ and lifts $\avis^{\mathrm{ns}}$ by $2.75{\times}$ ($2.92{\times}$ pooled gated vs.\ full-softmax ungated). \textbf{(b)} Confirmatory normalized transformer depth profiles showing early/late prefix sinks in ungated VLMs vs.\ flat near-zero sinks and high mid-layer visual mass under sigmoid gating ($\bar{g}_\ell \in [0.06, 0.35]$).}
 \label{fig:sink_ladder}
 \end{figure*}
 
@@ -493,7 +498,7 @@ Why have prior OCR head and attention-probe studies~\citep{baek2025ocrheads,volo
 
 Figure~\ref{fig:crc_taxonomy} and Table~\ref{tab:crc_blind} evaluate conformal risk control calibrated strictly on independent \texttt{Cal} and frozen in Commit~A prior to Blind unsealing:
 \begin{itemize}[leftmargin=*,itemsep=2pt,topsep=2pt]
-  \item \textbf{Theorem~\ref{thm:crc} Split-CRC cleanly trades coverage for marginal risk:} Averaged across the $6$ VLMs on \texttt{-mwm}, empirical binary blind marginal risk is \textbf{$0.0375$} at $\alpha{=}0.05$ ($5/6$ models $\le 0.05$, mean coverage $12.2\%$, error recall $87.0\%\text{--}100.0\%$), \textbf{$0.1000$} at $\alpha{=}0.10$ (mean coverage $26.5\%$, recall $78.3\%\text{--}96.9\%$), $0.1708$ at $\alpha{=}0.15$ (cov.\ $37.4\%$), and $0.2347$ at $\alpha{=}0.20$ (cov.\ $46.5\%$). For continuous loss ($1 - \mathrm{score}$), 6-model mean blind risk is \textbf{$0.0418$}, \textbf{$0.0948$}, $0.1679$, and $0.2091$ at coverage $14.9\%\text{--}55.4\%$. Individual models fluctuate around $\alpha$ within the expected single-draw standard error ($\mathrm{SE} \approx \sqrt{\alpha(1-\alpha)/120} \approx 0.033\text{--}0.037$, plus shared-document correlation across the $6$ VLMs on the same $120$ Blind pages; e.g., \texttt{U3} has $\text{Cal err } 87.5\% > \text{Blind } 81.7\%$ and satisfies $4/4$ levels, whereas \texttt{G2} has $\text{Cal } 67.5\% < \text{Blind } 71.7\%$).
+  \item \textbf{Theorem~\ref{thm:crc} Split-CRC cleanly trades coverage for marginal risk:} Averaged across the $6$ VLMs on \texttt{-mwm}, empirical binary blind marginal risk is \textbf{$0.0375$} at $\alpha{=}0.05$ ($5/6$ models $\le 0.05$, mean coverage $12.2\%$, error recall $87.0\%\text{--}100.0\%$), \textbf{$0.1000$} at $\alpha{=}0.10$ (mean coverage $26.5\%$, recall $78.3\%\text{--}96.9\%$), $0.1708$ at $\alpha{=}0.15$ (cov.\ $37.4\%$), and $0.2347$ at $\alpha{=}0.20$ (cov.\ $46.5\%$). For continuous loss ($1 - \mathrm{score}$), 6-model mean blind risk is \textbf{$0.0418$}, \textbf{$0.0948$}, $0.1679$, and $0.2091$ at coverage $14.9\%\text{--}55.4\%$. Individual models fluctuate around $\alpha$ within the expected two-sample Split-CRC calibration-plus-test standard error ($\mathrm{SE} \approx \sqrt{2\alpha(1-\alpha)/120} \approx 0.028\text{--}0.052$ across $\alpha \in [0.05, 0.20]$; $\sqrt{2\alpha(1-\alpha)/60} \approx 0.040\text{--}0.073$ on \texttt{U4}, plus shared-document correlation across the $6$ VLMs on the same $120$ Blind pages; e.g., \texttt{U3} has $\text{Cal err } 87.5\% > \text{Blind } 81.7\%$ and satisfies $4/4$ levels, whereas \texttt{G2} has $\text{Cal } 67.5\% < \text{Blind } 71.7\%$).
   \item \textbf{All three sound conditional SCRC controllers honestly safe-abstain ($0/19{,}008$ false certifications):} Across all $6$ VLMs $\times$ $33$ detectors $\times$ $3$ controllers (\texttt{SCRC-I-DKW}, \texttt{SCRC-PAC-RCPS}, \texttt{SCRC-PAC-DKW}) $\times$ $16$ $(\alpha, \xi)$ pairs $\times$ $2$ losses ($19{,}008$ cells), \textbf{zero cells} output a finite threshold (empirical selective risk $= 0.0000$, $100\%$ controlled). Proposition~\ref{prop:oracle_impossibility} explains this exact result: even for the strongest checkpoint (\texttt{G1}, \texttt{Cal} error $p_{\mathrm{err}} = 0.550$), any rule accepting $\ge 60\%$ of pages incurs oracle binary conditional risk $\ge (0.550 - 0.40)/0.60 = 0.250 > 0.20 = \alpha_{\max}$. Thus, honest safe abstention is a direct verification of mathematical soundness, whereas Split-CRC remains operationally usable by letting coverage fall below $60\%$.
   \item \textbf{Zero-cost AUARC parity \& clean-page false-positive rates:} Mean blind binary AUARC across $6$ VLMs is $0.488$ for \texttt{-mwm} and $0.491$ for \texttt{-min\_window\_logprob}, statistically indistinguishable from \texttt{Joint\_all} ($0.493$) and far above \texttt{+token\_pos} ($0.386$), \texttt{+OPERA\_renorm} ($0.313$), and \texttt{-LB\_Chuang} ($0.268$). On clean \texttt{PureDocBench} siblings (\texttt{blind\_clean}), Split-CRC ok-page false-positive rates drop smoothly with $\alpha$ (e.g., \texttt{G1}: $83.3\% \to 41.7\% \to 33.3\% \to 8.3\%$ across $\alpha = 0.05 \to 0.20$; \texttt{U1}: $60.0\% \to 40.0\% \to 20.0\% \to 20.0\%$).
 \end{itemize}
@@ -611,10 +616,11 @@ Because $\ell_\lambda(Z_{n+1}) \le B$, every $\lambda$ feasible in~\eqref{eq:spl
 \]
 Taking expectation over $E$ yields $\E[\ell_{\hat{\lambda}_{\mathrm{CRC}}}(Z_{n+1})] \le \alpha$.
 
-\textbf{Part (2) — Tightened \texttt{SCRC-I-DKW} (i.i.d.):} Let $\hat{F}_n(\lambda^-) = \frac{1}{n}\sum_{i=1}^n \I[S_i < \lambda]$ and $F(\lambda^-) = \P(S < \lambda)$. Under i.i.d.\ draws, Massart's tight DKW inequality~\citep{massart1990tight} implies that the event $\mathcal{G} = \{\sup_{\lambda \in \R} (\hat{F}_n(\lambda^-) - F(\lambda^-)) \le \varepsilon_{n,\delta}\}$ satisfies $\P(\mathcal{G}^c) \le \delta$ (using the conservative two-sided constant $\varepsilon_{n,\delta} = \sqrt{\ln(2/\delta)/(2n)}$). On the acceptance event $A = \{\hat{\lambda} > -\infty\}$, the exact rational coverage gate ensures $\hat{F}_n(\hat{\lambda}^-) \ge \xi$, so on $A \cap \mathcal{G}$, $F(\hat{\lambda}^-) \ge \xi - \varepsilon_{n,\delta} = \xi_{\mathrm{LCB}} > 0$. Thus,
+\textbf{Part (2) — Tightened \texttt{SCRC-I-DKW} (i.i.d.):} Let $\hat{F}_n(\lambda^-) = \frac{1}{n}\sum_{i=1}^n \I[S_i < \lambda]$ and $F(\lambda^-) = \P(S < \lambda)$. Under i.i.d.\ draws, Massart's tight DKW inequality~\citep{massart1990tight} implies that the event $\mathcal{G} = \{\sup_{\lambda \in \R} (\hat{F}_n(\lambda^-) - F(\lambda^-)) \le \varepsilon_{n,\delta}\}$ satisfies $\P(\mathcal{G}^c) \le \delta$ (using the conservative two-sided constant $\varepsilon_{n,\delta} = \sqrt{\ln(2/\delta)/(2n)}$). On the acceptance event $A = \{\hat{\lambda} > -\infty\}$, $\hat{\lambda} = \hat{\lambda}_{\mathrm{CRC}}$ and the exact rational coverage gate ensures $\hat{F}_n(\hat{\lambda}^-) \ge \xi$, so on $A \cap \mathcal{G}$, $F(\hat{\lambda}^-) \ge \xi - \varepsilon_{n,\delta} = \xi_{\mathrm{LCB}} > 0$ and $\I_{A \cap \mathcal{G}}\ell_{\hat{\lambda}}(Z_{n+1}) \le \ell_{\hat{\lambda}_{\mathrm{CRC}}}(Z_{n+1})$. Thus,
 \[
 \E\!\left[\I_A \cdot \frac{\E[\ell_{\hat{\lambda}}(Z_{n+1}) \mid \cD_n]}{F(\hat{\lambda}^-)}\right]
 \;\le\; \E\!\left[\I_{A \cap \mathcal{G}} \cdot \frac{\E[\ell_{\hat{\lambda}}(Z_{n+1}) \mid \cD_n]}{\xi_{\mathrm{LCB}}}\right] + B\,\P(\mathcal{G}^c)
+\;\le\; \frac{\E[\ell_{\hat{\lambda}_{\mathrm{CRC}}}(Z_{n+1})]}{\xi_{\mathrm{LCB}}} + B\delta
 \;\le\; \frac{\alpha_{\mathrm{eff}}}{\xi_{\mathrm{LCB}}} + B\delta
 \;=\; \alpha.
 \]
@@ -631,11 +637,11 @@ For any measurable acceptance indicator $A(X) \in \{0, 1\}$ with coverage $c = \
 \subsection{Machine Verification Certificate Summary}
 \label{app:verification}
 
-Table~\ref{tab:verify_receipts} summarizes all Tier-1 zero-float rational/60-digit \texttt{Decimal} certificates and Tier-2 NumPy/adversarial statistical tests archived in \texttt{artifact/receipts/verify\_stdlib\_receipt.json} and \texttt{verify\_all\_receipt.json}.
+Table~\ref{tab:verify_receipts} summarizes all Tier-0 pure-kernel Lean~4.36 formal proofs (\texttt{artifact/lean4\_ocr/Paper8OCRProofs.lean}), Tier-1 zero-float rational/60-digit \texttt{Decimal} certificates, and Tier-2 NumPy/adversarial statistical tests archived in \texttt{artifact/receipts/verify\_stdlib\_receipt.json} and \texttt{verify\_all\_receipt.json}.
 
 \begin{table}[htbp]
 \centering
-\caption{Summary of zero-float Tier-1 (\texttt{verify\_stdlib.py {-}{-}check}) and Tier-2 (\texttt{verify\_all.py {-}{-}check} + \texttt{test\_wave2b\_pipeline\_cpu.py}) mathematical verification receipts.}
+\caption{Summary of Tier-0 pure-kernel Lean~4.36 (\texttt{Paper8OCRProofs.lean}), Tier-1 zero-float (\texttt{verify\_stdlib.py {-}{-}check}), and Tier-2 (\texttt{verify\_all.py {-}{-}check} + \texttt{test\_wave2b\_pipeline\_cpu.py}) mathematical verification receipts.}
 \label{tab:verify_receipts}
 \scriptsize
 \setlength{\tabcolsep}{5pt}
@@ -643,6 +649,7 @@ Table~\ref{tab:verify_receipts} summarizes all Tier-1 zero-float rational/60-dig
 \toprule
 \textbf{Check Module} & \textbf{Arithmetic / Harness} & \textbf{Scope} & \textbf{Observed Receipt Result} \\
 \midrule
+Tier-0 Lean~4.36 Suite & Pure kernel (\texttt{v4.36.0} + Mathlib) & 12/12 claims (Thm.~\ref{thm:tv_envelope}--\ref{thm:crc}, Prop.~\ref{prop:oracle_impossibility}) & \textbf{0} \texttt{sorry}, std.\ axioms only, \textbf{12/12} vacuity rejected \\
 AST Zero-Float Self-Audit & Pure Python AST (\texttt{python3 -S -B}) & Full \texttt{verify\_stdlib.py} source & \textbf{0} float literals, \textbf{0} \texttt{float()} calls, \textbf{0} \texttt{math} imports \\
 Theorem~\ref{thm:tv_envelope} Rational & \texttt{fractions.Fraction} (exact) & 300 Jensen/conc., 342 stat., 250 gated & \textbf{0} violations across all 892 checks \\
 Theorem~\ref{thm:tv_envelope} Transcendental & 60-digit string \texttt{Decimal} & 500 grid pts + 2{,}000 interior checks & $\text{max tightness gap} = 1.0 \times 10^{-59}$ \\
@@ -715,32 +722,32 @@ Tables~\ref{tab:pilot_full}--\ref{tab:suite_and_clean_fpr} report the full explo
 \toprule
 \textbf{Model} & \textbf{Detector} & \textbf{AUROC} & \textbf{AUPRC} & \textbf{FPR@95} & \textbf{eR80 / eR90} & \textbf{AUARC} & $\rho(1{-}s)$ & \textbf{wSU} \\
 \midrule
-\multirow{4}{*}{\texttt{U1 LightOn-2}} & \texttt{base\_neg\_mwm} & 0.7804 & 0.898 & 0.694 & .708 / .808 & 0.479 & $+0.520$ & 0.799 \\
+\texttt{U1 LightOn-2} & \texttt{base\_neg\_mwm} & 0.7804 & 0.898 & 0.694 & .708 / .808 & 0.479 & $+0.520$ & 0.799 \\
  & \texttt{joint\_mwm+prereg\_all} & 0.7956 & 0.907 & 0.722 & .692 / .808 & 0.508 & $+0.583$ & 0.819 \\
  & \texttt{-Lookback\_Chuang\_vis} & 0.3955 & 0.664 & 1.000 & .850 / .933 & 0.206 & $-0.261$ & 0.435 \\
  & \texttt{+OPERA\_renorm} & 0.6038 & 0.781 & 0.833 & .767 / .883 & 0.394 & $+0.225$ & 0.514 \\
 \midrule
-\multirow{4}{*}{\texttt{U2 GLM-OCR}} & \texttt{base\_neg\_mwm} & 0.7047 & 0.849 & 0.838 & .708 / .883 & 0.449 & $+0.308$ & 0.723 \\
+\texttt{U2 GLM-OCR} & \texttt{base\_neg\_mwm} & 0.7047 & 0.849 & 0.838 & .708 / .883 & 0.449 & $+0.308$ & 0.723 \\
  & \texttt{joint\_mwm+prereg\_all} & 0.7375 & 0.870 & 0.811 & .717 / .833 & 0.479 & $+0.553$ & 0.649 \\
  & \texttt{-Lookback\_Chuang\_vis} & 0.4204 & 0.686 & 1.000 & .850 / .933 & 0.222 & $-0.266$ & 0.542 \\
  & \texttt{+OPERA\_renorm} & 0.4751 & 0.675 & 0.973 & .817 / .908 & 0.283 & $-0.137$ & 0.472 \\
 \midrule
-\multirow{4}{*}{\texttt{U4 Qwen3-VL}} & \texttt{base\_neg\_mwm} & 0.8479 & 0.935 & 0.611 & .650 / .783 & 0.533 & $+0.656$ & 0.864 \\
+\texttt{U4 Qwen3-VL} & \texttt{base\_neg\_mwm} & 0.8479 & 0.935 & 0.611 & .650 / .783 & 0.533 & $+0.656$ & 0.864 \\
  & \texttt{joint\_mwm+prereg\_all} & 0.7632 & 0.900 & 0.833 & .717 / .883 & 0.451 & $+0.692$ & 0.755 \\
  & \texttt{-Lookback\_Chuang\_vis} & 0.4418 & 0.700 & 1.000 & .833 / .917 & 0.237 & $-0.193$ & 0.404 \\
  & \texttt{+OPERA\_renorm} & 0.4431 & 0.674 & 0.944 & .833 / .900 & 0.262 & $-0.174$ & 0.446 \\
 \midrule
-\multirow{4}{*}{\texttt{U3 Gemma-4}} & \texttt{base\_neg\_mwm} & 0.8915 & 0.972 & 0.455 & .708 / .808 & 0.421 & $+0.527$ & 0.908 \\
+\texttt{U3 Gemma-4} & \texttt{base\_neg\_mwm} & 0.8915 & 0.972 & 0.455 & .708 / .808 & 0.421 & $+0.527$ & 0.908 \\
  & \texttt{joint\_mwm+prereg\_all} & 0.8896 & 0.974 & 0.500 & .708 / .808 & 0.399 & $+0.579$ & 0.889 \\
  & \texttt{-Lookback\_Chuang\_vis} & 0.5035 & 0.833 & 1.000 & .792 / .925 & 0.164 & $+0.174$ & 0.611 \\
  & \texttt{+OPERA\_renorm} & 0.5431 & 0.860 & 0.955 & .800 / .892 & 0.198 & $+0.068$ & 0.546 \\
 \midrule
-\multirow{4}{*}{\texttt{G1 OvisOCR3}} & \texttt{base\_neg\_mwm} & 0.7798 & 0.857 & 0.902 & .658 / .858 & 0.603 & $+0.495$ & 0.678 \\
+\texttt{G1 OvisOCR3} & \texttt{base\_neg\_mwm} & 0.7798 & 0.857 & 0.902 & .658 / .858 & 0.603 & $+0.495$ & 0.678 \\
  & \texttt{joint\_mwm+prereg\_all} & 0.8375 & 0.886 & 0.647 & .642 / .725 & 0.674 & $+0.656$ & 0.849 \\
  & \texttt{-Lookback\_Chuang\_vis} & 0.6749 & 0.759 & 0.961 & .708 / .917 & 0.507 & $+0.385$ & 0.619 \\
  & \texttt{+OPERA\_renorm} & 0.5712 & 0.621 & 0.863 & .742 / .892 & 0.497 & $+0.114$ & 0.516 \\
 \midrule
-\multirow{4}{*}{\texttt{G2 LightOn-3}} & \texttt{base\_neg\_mwm} & 0.7555 & 0.875 & 0.706 & .692 / .800 & 0.443 & $+0.434$ & 0.792 \\
+\texttt{G2 LightOn-3} & \texttt{base\_neg\_mwm} & 0.7555 & 0.875 & 0.706 & .692 / .800 & 0.443 & $+0.434$ & 0.792 \\
  & \texttt{joint\_mwm+prereg\_all} & 0.7620 & 0.905 & 0.853 & .717 / .842 & 0.443 & $+0.572$ & 0.756 \\
  & \texttt{-Lookback\_Chuang\_vis} & 0.4891 & 0.746 & 0.941 & .825 / .917 & 0.275 & $-0.010$ & 0.654 \\
  & \texttt{+OPERA\_renorm} & 0.4313 & 0.661 & 0.971 & .800 / .917 & 0.243 & $-0.075$ & 0.513 \\
@@ -779,7 +786,7 @@ Tables~\ref{tab:smoke_parity}--\ref{tab:hw_provenance} document the mandatory $8
 
 \begin{table}[htbp]
 \centering
-\caption{Mandatory 2-page bit-exact hook parity smoke gate across all 8 checkpoints (\texttt{artifact/receipts/wave1b0\_smoke\_parity.json}), including \texttt{G1 BF16} quantization control ($|\Delta\mathrm{score}| \le 0.000532$ vs.\ \texttt{x4v}) and \texttt{G3 Xiaomi-OCR-0}.}
+\caption{Mandatory 2-page bit-exact hook parity smoke gate across all 8 checkpoints (\texttt{artifact/receipts/wave1b0\_smoke\_parity.json}), including \texttt{G1 BF16} quantization control ($|\Delta\mathrm{score}| \le 0.000532$ vs.\ \texttt{x4v}) and \texttt{G3 Xiaomi-OCR-0}~\citep{xiaomi2026ocr0}.}
 \label{tab:smoke_parity}
 \scriptsize
 \setlength{\tabcolsep}{4.5pt}
@@ -822,12 +829,13 @@ Tables~\ref{tab:smoke_parity}--\ref{tab:hw_provenance} document the mandatory $8
 \paragraph{Cryptographic Audit Trail \& One-Line CPU Replay.}
 Every result in this paper can be independently verified on CPU in under two minutes without GPU hardware from \texttt{research/08-gated-vlms-attention-hallucination/}:
 \begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=2pt]
+  \item \textbf{Tier-0 Pure-Kernel Lean~4.36 Proofs (12/12 Paper~\#8 + 9/9 Companion T2B):} \texttt{cd artifact/lean4\_ocr \&\& lake build Paper8OCRProofs Paper8T2BCompanionProofs} (plus \texttt{audit\_lean\_proof.py {-}{-}run-lean {-}{-}vacuity-check})
   \item \textbf{Tier-1 Zero-Float Theorem Certificate:} \texttt{python3 -S -B artifact/verify\_stdlib.py {-}{-}check}
   \item \textbf{Tier-2 NumPy Monte Carlo Certificate:} \texttt{python3 artifact/verify\_all.py {-}{-}check}
   \item \textbf{Full Adversarial \& Bundle Tamper Self-Tests (7/7):} \texttt{python3 artifact/test\_wave2b\_pipeline\_cpu.py}
   \item \textbf{Immutable Commit A (\texttt{bab4ebb}) \& Commit B (\texttt{3a677d6}) End-to-End Replay ($0$ mismatches):} \texttt{python3 artifact/run\_wave2b\_bundle.py {-}{-}check}
   \item \textbf{Figure Regeneration (all 4 vector PDFs):} \texttt{python3 figures/generate\_figures.py {-}{-}receipts-dir artifact/receipts {-}{-}out-dir figures}
-  \item \textbf{Strict LaTeX, BibTeX ($42/42$), Leak, and Receipt Gate:} \texttt{python3 lint\_latex.py {-}{-}strict {-}{-}tex main.tex {-}{-}bib references.bib}
+  \item \textbf{Strict LaTeX, BibTeX ($45/45$), Leak, and Receipt Gate:} \texttt{python3 lint\_latex.py {-}{-}strict {-}{-}tex main.tex {-}{-}bib references.bib}
 \end{enumerate}
 
 \end{document}

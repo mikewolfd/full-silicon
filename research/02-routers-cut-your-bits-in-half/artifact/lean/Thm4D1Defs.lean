@@ -3,8 +3,8 @@
   ===============
   Shared pure-mathematical definitions for Deliverable 2 (`4D-1`):
     - Paper #2 Theorem 1 (Sason–Verdú Fisher–Rao chord bound)
-    - Paper #2 Lemma 1 & Theorem 2 (Discrete-routing MoE 3 dB/bit scaling law)
-    - Paper #2 Theorem 3 & Lemma 2 (CoT backtracking phase transition & Rényi-2 trace)
+    - Paper #2 Lemma 2 & Theorem 2 (Discrete-routing MoE 3 dB/bit scaling law)
+    - Paper #2 Theorem 3 & Lemma 3 (CoT backtracking phase transition & Rényi-2 trace)
     - Paper #3 Theorem 1 (Rank-1 multiplicative cone blow-up identity & NSR invariance)
     - Paper #3 Theorem 5 (Exact block-g Hadamard gate commutator identity & contraction)
 
@@ -30,7 +30,11 @@ def IsProbDist {V : ℕ} (p : Fin V → ℝ) : Prop :=
   (∀ y : Fin V, 0 ≤ p y) ∧ (∑ y : Fin V, p y = 1)
 
 /-- Kullback–Leibler divergence `D_KL(p ‖ q) = ∑ y, p y * log (p y / q y)`
-(with the standard `0 * log 0 = 0` convention automatically satisfied by `Real.log 0 = 0`). -/
+(with the standard `0 * log 0 = 0` convention automatically satisfied by `Real.log 0 = 0`).
+TOTAL-LOGIC WARNING (`SC-1` in `SCOPE.md`): In Lean's real arithmetic, `p y / 0 = 0` and
+`Real.log 0 = 0`, so `klDiv p q` silently contributes `0` (not `+∞`) on any coordinate
+with `p y > 0` and `q y = 0`. Callers MUST enforce absolute continuity `p ≪ q`
+(all 5 callers in `Thm4D1Spec` do so via `p y ≤ Real.exp ω * q y` or `q = softmax _ > 0`). -/
 noncomputable def klDiv {V : ℕ} (p q : Fin V → ℝ) : ℝ :=
   ∑ y : Fin V, p y * Real.log (p y / q y)
 

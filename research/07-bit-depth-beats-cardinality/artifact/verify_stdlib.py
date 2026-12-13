@@ -21,6 +21,7 @@ Emits artifact/receipts/verify_stdlib_receipt.json with strictly relative paths.
 
 from __future__ import annotations
 
+import argparse
 import ast
 from decimal import Decimal, getcontext
 from fractions import Fraction
@@ -1025,7 +1026,39 @@ def verify_decimal_50dps_shannon_and_coupon() -> dict[str, object]:
     }
 
 
+def _strip_timing_fields(payload: dict[str, object]) -> dict[str, object]:
+    """Return a deterministic copy of receipt fields (excluding elapsed timings and python patch)."""
+    out = dict(payload)
+    out.pop("total_ms", None)
+    out.pop("python", None)
+    raw_results = out.get("results")
+    if isinstance(raw_results, dict):
+        clean_res: dict[str, object] = {}
+        for k, v in raw_results.items():
+            if isinstance(v, dict):
+                cv = dict(v)
+                cv.pop("elapsed_ms", None)
+                clean_res[k] = cv
+            else:
+                clean_res[k] = v
+        out["results"] = clean_res
+    return out
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Pure-stdlib zero-float verifier for Paper #7.")
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="Run all zero-float checks without rewriting artifact/receipts/verify_stdlib_receipt.json.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Run all checks without writing and verify deterministic parity against the archived receipt.",
+    )
+    args = parser.parse_args()
+
     t0_ns = time.perf_counter_ns()
     self_path = Path(__file__).resolve()
     ast_info = audit_zero_floats_ast(self_path)
@@ -1069,8 +1102,32 @@ def main() -> int:
         "total_ms": total_ms,
         "results": results,
     }
-    RECEIPTS.mkdir(parents=True, exist_ok=True)
     out_path = RECEIPTS / "verify_stdlib_receipt.json"
+    if args.check:
+        if not out_path.exists():
+            print(f"\n[FAIL] Missing archived receipt: artifact/receipts/{out_path.name}", flush=True)
+            return 1
+        archived = json.loads(out_path.read_text(encoding="utf-8"))
+        if _strip_timing_fields(archived) != _strip_timing_fields(summary):
+            print(
+                f"\n[FAIL] Deterministic mismatch against archived artifact/receipts/{out_path.name}",
+                flush=True,
+            )
+            return 1
+        print(
+            f"\nALL {len(checks)}/{len(checks)} ZERO-FLOAT PURE-STDLIB CHECKS PASSED in {total_ms} ms! "
+            f"(Read-only --check matched archived artifact/receipts/{out_path.name})",
+            flush=True,
+        )
+        return 0
+    if args.no_write:
+        print(
+            f"\nALL {len(checks)}/{len(checks)} ZERO-FLOAT PURE-STDLIB CHECKS PASSED in {total_ms} ms! "
+            f"(--no-write: archived receipt left untouched)",
+            flush=True,
+        )
+        return 0
+    RECEIPTS.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(
         f"\nALL {len(checks)}/{len(checks)} ZERO-FLOAT PURE-STDLIB CHECKS PASSED in {total_ms} ms! "
