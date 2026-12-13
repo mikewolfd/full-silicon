@@ -109,7 +109,10 @@ def _identity(state: dict) -> dict:
 
 
 def destination_digest(executor: FastWorkerBatchExecutor) -> str:
-    return _digest(executor.destination())
+    destination = executor.destination()
+    if executor.approved_node:
+        return _digest([destination, executor.approved_node])
+    return _digest(destination)
 
 
 def _execution_digest(spec: Any, *, identity_only: bool = False) -> str:
@@ -118,7 +121,7 @@ def _execution_digest(spec: Any, *, identity_only: bool = False) -> str:
     fields = spec.to_dict()
     for key in ("priority", "est_sec", "max_wait_sec", "max_strict_wait_sec", "max_jumps", "queue"):
         fields.pop(key, None)
-    if identity_only:
+    if identity_only and not fields.get("protected_node_id"):
         # An operator can change policy on a queued job. We still need to
         # recognize the original job to cancel it, even after a lost reply.
         for key in ("require", "prefer", "core_tier", "quiesce", "workload_class",
@@ -134,7 +137,15 @@ def _prepare(
 ) -> Any:
     require = dict(target.require or {})
     if remote:
+        if "_batch_cache" in payload:
+            raise ValueError("Batch cache is local only")
         executor._check_portable(client)
+        if executor.approved_node:
+            node = executor.approved_node
+            if (payload.get("_placement", {}).get("node") != node or require.get("node_id", node) != node
+                    or not recovery.destination_sha256):
+                raise ValueError("Missing approved worker binding")
+            require["node_id"] = node
         if recovery.destination_sha256 and destination_digest(executor) != recovery.destination_sha256:
             raise RuntimeError("unapproved remote batch worker placement")
     elif not executor._pin_local_node(client, require):
@@ -150,12 +161,23 @@ def _prepare(
             input=str(work_dir.absolute() / f"fw_chunk_in_{tag}.json"),
             output=str(work_dir.absolute() / f"fw_chunk_out_{tag}.json"),
             job_id=None, deduplicated=None, node_id=None, lease_token=0,
+            **({"approved_node": executor.approved_node} if executor.approved_node else {}),
+            **({"cache_node": require["node_id"]} if "_batch_cache" in payload else {}),
         )
+    if "_batch_cache" in payload and require["node_id"] != state.get("cache_node"):
+        raise ValueError("Local cache node changed")
     tag = state["tag"]
     payload["_worker"] = _identity(state)
     work_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     bundle_id = None
     if remote:
+        if executor.approved_node:
+            from .batch_placement import preflight
+            preflight(client, executor.approved_node, target, payload, recovery, cancel)
+            if recovery.shutdown.is_set():
+                raise RecoveryPending("Stopped before upload")
+            if cancel.is_set() or time.time() >= recovery.deadline:
+                raise RuntimeError("Batch stopped before upload")
         archive, digest = executor._build_chunk_bundle_bytes(payload)
         bundle_id = client.upload_bundle(archive, sha256=digest)["bundle_id"]
         if bundle_id != digest:
@@ -166,7 +188,9 @@ def _prepare(
         _write(Path(state["input"]), json.dumps(payload, ensure_ascii=False).encode())
     spec = executor._chunk_spec(
         batch_id, model_id, target, require, bundle_id, Path(state["input"]), Path(state["output"]),
-        grouped="chunk_sizes" in payload, verified=True, resident_stamp=payload["_model_stamp"],
+        grouped="chunk_sizes" in payload, verified=True,
+        resident_stamp=None if "_batch_cache" in payload else payload["_model_stamp"],
+        cache_node=require["node_id"] if "_batch_cache" in payload else None,
         tags=["full-silicon-batch", tag], dedupe_key=tag, retries=0,
         retry_on_lease_loss=False, rerun_on_contention=0, preemptible=False,
     )
@@ -182,6 +206,7 @@ def _prepare(
 
 def _verify(state: dict, job: Any) -> None:
     if (not job.job_id or state["job_id"] not in (None, job.job_id)
+            or (state.get("approved_node") and job.node_id not in (None, state["approved_node"]))
             or job.fencing_token < state["lease_token"]
             or (job.fencing_token == state["lease_token"] and job.node_id != state["node_id"])
             or _execution_digest(job.spec, identity_only=True) != state["identity_sha256"]):
@@ -289,7 +314,11 @@ def _poll(
         path = Path(state["output"])
         try:
             if state["remote"]:
-                data = download_chunk(client, job)
+                if state.get("approved_node"):
+                    from .batch_placement import verified_artifact
+                    data = verified_artifact(client, job, state["approved_node"])
+                else:
+                    data = download_chunk(client, job)
                 _write(path, data)
             else:
                 data = path.read_bytes()

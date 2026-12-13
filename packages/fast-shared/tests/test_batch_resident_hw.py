@@ -63,20 +63,21 @@ def local_agent(root: Path, *, idle_sec=5.0, lease_sec=30.0):
 
 
 @contextmanager
-def gateway(root: Path, lab, *, resident=True, crash=False, width=32, slots=1, chunks=1):
+def gateway(root: Path, lab, *, resident=True, crash=False, width=32, slots=1, chunks=1, extra=(), launcher=__file__):
     """Exercise the installed CLI with the scheduled test's local-only HTTP audit."""
     root.mkdir(parents=True, exist_ok=True)
     cli = scheduled.ROOT / ".venv" / "bin" / "full-silicon"
     assert cli.is_file() and Path(sys.executable).parent == cli.parent
     log = root / "gateway.log"
     cmd = [
-        sys.executable, __file__, lab.worker.base_url, lab.node_id, str(cli), "serve",
+        sys.executable, launcher, lab.worker.base_url, lab.node_id, str(cli), "serve",
         "--models", "gemma4", "--port", "0", "--batch-storage-dir", str(root.resolve() / "batch"),
         "--batch-job-views", "--batch-chunk-size", str(width), "--batch-chunks-per-job", str(chunks),
         "--batch-concurrency", str(slots), "--batch-executor", "fast-worker",
         "--fast-worker-url", lab.worker.base_url, "--fast-worker-state-dir", str(lab.state),
         "--fast-worker-token-file", str(lab.token),
     ]
+    cmd.extend(extra)
     if resident:
         cmd.append("--batch-resident")
     with log.open("w") as output:

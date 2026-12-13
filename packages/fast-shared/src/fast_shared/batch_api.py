@@ -483,6 +483,15 @@ class _RotateBatch(RecoveryPending):
     """Resume after restoring a saved group or cancelling a direct call."""
 
 
+def _permits_storage(value):
+    if isinstance(value, list):
+        return all(_permits_storage(item) for item in value)
+    if isinstance(value, Mapping):
+        return (value.get("store", True) is True and not value.get("no_store")
+                and "cache_control" not in value and all(_permits_storage(v) for v in value.values()))
+    return True
+
+
 class BatchManager:
     """Asynchronous local batch executor backing OpenAI `/v1/batches` and Anthropic `/v1/messages/batches`."""
 
@@ -556,17 +565,29 @@ class BatchManager:
 
         self._shutdown = threading.Event()
         self.journal = None
+        self.cache = None
+        configured = fast_worker_executor if isinstance(fast_worker_executor, FastWorkerBatchExecutor) else None
+        self.cache_scope = configured.cache_scope if configured else None
+        self.approved_node = configured.approved_node if configured else None
         if storage_dir is not None:
             self.journal = BatchJournal(storage_dir, max_files=max_files, max_batches=max_batches,
                                         max_file_bytes=max_file_bytes)
             self.file_store.journal = self.journal
             self.file_store.before_upload = self._expire_terminal
             try:
+                from .batch_cache import BatchCache
+                directory = Path(storage_dir).expanduser().resolve()
+                if self.cache_scope:
+                    self.cache = BatchCache(directory, self.cache_scope)
+                else:
+                    BatchCache.purge(directory)
                 self._restore()
             except BaseException:
                 self.journal.close()
                 raise
 
+        if self.cache:
+            self._ensure_worker_started_locked()
         self_ref = weakref.ref(self)
 
         def _cleanup() -> None:
@@ -582,10 +603,30 @@ class BatchManager:
 
         atexit.register(_cleanup)
 
+    def cache_allowed(self, headers, body):
+        from .batch_cache import authorized
+        return bool(self.cache and headers and authorized(headers, self.cache_scope)
+                    and _permits_storage(body))
+
+    def evict_batch_cache(self, mid, headers):
+        from .batch_resident import GEMMA
+        target = self.model_batch_targets.get(mid)
+        if target and target.factory == GEMMA and self.cache_allowed(headers, {}):
+            self.invalidate_cache()
+            return True
+        return False
+
+    def invalidate_cache(self):
+        if self.cache:
+            self.cache.invalidate()
+
     def _retire(self, batch_id):
+        self.invalidate_cache()
         self.journal.delete_batch(batch_id, retire_files=True)
 
     def _expire_terminal(self):
+        if self.cache:
+            self.cache.sweep()
         cutoff = time.time() - 86400
         with self._lock:
             for jobs in (self._openai_batches, self._anthropic_batches):
@@ -599,14 +640,22 @@ class BatchManager:
                         self._retire(bid)
                         del jobs[bid]
 
-    def _admit(self, job, now, items, input_id, identity):
+    def _admit(self, job, now, items, input_id, identity, headers, request):
         self._expire_terminal()
         opts = {}
+        node = self.approved_node
+        if node:
+            from .batch_placement import runtime_digest
+            opts["placement"] = {"node": node, "runtime": runtime_digest()}
         endpoint = getattr(job, "endpoint", None)
         if endpoint:
             opts.update(endpoint=endpoint, metadata=job.metadata)
             if endpoint == "/v1/responses":
                 opts["previous"] = snapshot_previous(items, self.response_store)
+        if (endpoint in (None, "/v1/chat/completions", "/v1/completions")
+                and self.cache_allowed(headers, request) and _permits_storage(items)
+                and (not endpoint or self.journal.permits_cache(input_id, self.cache_scope))):
+            opts["batch_cache"] = self.cache.ticket(self.cache.generation(), now + 86400)
         self.journal.create_batch(
             job.batch_id, protocol="openai" if endpoint else "messages", input_file_id=input_id,
             custom_ids=[item["custom_id"] for item in items], options=opts,
@@ -782,6 +831,8 @@ class BatchManager:
             if job.progress.state.get("phase") != "terminal":
                 # Cancellation may have landed between _restart and grouping.
                 raise RecoveryPending("Reconciling outstanding worker before publication")
+        if status in ("failed", "cancelled", "expired") or job.cancel_event.is_set():
+            self.invalidate_cache()
         rec = self.journal.finish(job.batch_id, status, output=output, errors=errors)
         if isinstance(job, OpenAIBatchJob):
             job.output_file_id, job.error_file_id = rec.output_file_id, rec.error_file_id
@@ -989,13 +1040,18 @@ class BatchManager:
             if resumed and target is None:
                 raise RecoveryPending("Cannot resume without the original target")
             if (resumed or client is not None) and target is not None:
+                from .batch_resident import GEMMA
                 model = self._verified_model(job, model_id)
+                options = job.progress.record.options if job.progress else {}
+                ticket = options.get("batch_cache")
                 raw_out = self.fast_worker_executor.run_chunk(
                     batch_id=job.batch_id,
                     model_id=model_id,
                     target=target,
                     chunk_payload={
                         **({"chunk_sizes": sizes} if len(sizes) > 1 else {}),
+                        **({"_placement": options["placement"]} if "placement" in options else {}),
+                        **({"_batch_cache": ticket} if ticket and target.factory == GEMMA else {}),
                         "kind": kind,
                         "factory": target.factory,
                         **(model.worker_fields() if model else {}),
@@ -1111,7 +1167,7 @@ class BatchManager:
 
         return items
 
-    def create_openai_batch(self, req: Mapping[str, Any]) -> OpenAIBatchJob:
+    def create_openai_batch(self, req: Mapping[str, Any], *, headers=None) -> OpenAIBatchJob:
         input_file_id = str(req.get("input_file_id") or "").strip()
         if not input_file_id:
             raise ValueError("`input_file_id` is required")
@@ -1149,7 +1205,7 @@ class BatchManager:
         with self._lock:
             self._ensure_worker_started_locked()
             if self.journal:
-                self._admit(job, now, items, input_file_id, identity)
+                self._admit(job, now, items, input_file_id, identity, headers, req)
             self._openai_batches[batch_id] = job
             self._openai_batches.move_to_end(batch_id)
             while not self.journal and len(self._openai_batches) > self.max_batches:
@@ -1179,6 +1235,7 @@ class BatchManager:
                 return None
             if job.status in ("validating", "in_progress", "finalizing"):
                 if self.journal:
+                    self.invalidate_cache()
                     self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.status = "cancelling"
@@ -1192,6 +1249,7 @@ class BatchManager:
                 return None
             if job.status in ("validating", "in_progress", "finalizing"):
                 if self.journal:
+                    self.invalidate_cache()
                     self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.status = "cancelling"
@@ -1202,7 +1260,7 @@ class BatchManager:
     # Anthropic Message Batches API management
     # ------------------------------------------------------------------
 
-    def create_anthropic_batch(self, req: Mapping[str, Any]) -> AnthropicBatchJob:
+    def create_anthropic_batch(self, req: Mapping[str, Any], *, headers=None) -> AnthropicBatchJob:
         raw_reqs = req.get("requests")
         if not isinstance(raw_reqs, list) or not raw_reqs:
             raise AnthropicAPIError(400, "`requests` must be a non-empty list")
@@ -1246,7 +1304,7 @@ class BatchManager:
                 data = json.dumps(parsed, ensure_ascii=False).encode()
                 source = self.journal.create_file(data, filename="messages.json", purpose=PRIVATE_INPUT)
                 try:
-                    self._admit(job, int(now_epoch), parsed, source.file_id, identity)
+                    self._admit(job, int(now_epoch), parsed, source.file_id, identity, headers, req)
                 except Exception:
                     self.journal.delete_file(source.file_id)
                     raise
@@ -1279,6 +1337,7 @@ class BatchManager:
                 return None
             if job.processing_status == "in_progress":
                 if self.journal:
+                    self.invalidate_cache()
                     self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.processing_status = "canceling"
@@ -1292,6 +1351,7 @@ class BatchManager:
                 return None
             if job.processing_status == "in_progress":
                 if self.journal:
+                    self.invalidate_cache()
                     self.journal.request_cancel(batch_id)
                 job.cancel_event.set()
                 job.processing_status = "canceling"
@@ -1384,7 +1444,14 @@ class BatchManager:
         try:
             retry = None
             while not self._shutdown.is_set():
-                item = retry or self._queue.get()
+                try:
+                    item = retry or self._queue.get(timeout=30 if self.cache else None)
+                except queue.Empty:
+                    try:
+                        self.cache.sweep()
+                    except (OSError, JournalError):
+                        logging.getLogger(__name__).warning("Batch cache sweep failed, retrying on next idle interval")
+                    continue
                 retry = None
                 if item is None:
                     return
@@ -2579,7 +2646,10 @@ def attach_batch_routes(
                     fid = unquote(clean_path[len(fprefix) :]).strip("/")
                     if "/" not in fid:
                         try:
-                            deleted = mgr.file_store.delete_file(fid)
+                            with mgr._lock:
+                                if mgr.file_store.get_file(fid):
+                                    mgr.invalidate_cache()
+                                deleted = mgr.file_store.delete_file(fid)
                         except JournalError as exc:
                             self._send_error(409, str(exc))
                             return
@@ -2652,6 +2722,9 @@ def attach_batch_routes(
                             raise ValueError("JSON file upload requires string `content`")
                         file_bytes = content_str.encode("utf-8")
                     rec = mgr.file_store.create_file(file_bytes, filename=filename, purpose=purpose)
+                    policy = fields if "multipart/form-data" in ctype.lower() else obj
+                    if purpose == "batch" and mgr.cache_allowed(self.headers, policy):
+                        mgr.journal.grant_cache(rec.file_id, mgr.cache_scope)
                     self._send_json(200, rec.to_openai_dict())
                 except JournalFull as exc:
                     self._send_error(429, str(exc))
@@ -2668,7 +2741,7 @@ def attach_batch_routes(
                 if req is None:
                     return
                 try:
-                    job = mgr.create_openai_batch(req)
+                    job = mgr.create_openai_batch(req, headers=self.headers)
                     snap = mgr.get_openai_batch_dict(job.batch_id) or job.to_openai_dict()
                     self._send_json(200, snap)
                 except JournalFull as exc:
@@ -2699,7 +2772,7 @@ def attach_batch_routes(
                 if req is None:
                     return
                 try:
-                    job = mgr.create_anthropic_batch(req)
+                    job = mgr.create_anthropic_batch(req, headers=self.headers)
                     base = _request_base_url(self)
                     snap = mgr.get_anthropic_batch_dict(job.batch_id, base_url=base) or job.to_anthropic_dict(base_url=base)
                     send_anthropic_json(

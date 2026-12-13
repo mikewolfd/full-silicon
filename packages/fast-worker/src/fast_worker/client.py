@@ -271,6 +271,12 @@ class _ResilientHTTPSConnection(_ResilientSendMixin, http.client.HTTPSConnection
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Coordinator requests carry a bearer credential and may contain private inputs.
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 class _ResilientHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req: urllib.request.Request) -> Any:
         return self.do_open(_ResilientHTTPConnection, req)
@@ -320,6 +326,7 @@ class HttpCoordinatorClient:
         handlers: list[urllib.request.BaseHandler] = [
             _ResilientHTTPHandler(),
             _ResilientHTTPSHandler(),
+            _NoRedirect(),
         ]
         if self._is_loopback:
             # Bypass ambient HTTP_PROXY / ALL_PROXY env vars for loopback connections.
@@ -329,6 +336,12 @@ class HttpCoordinatorClient:
     @property
     def base_url(self) -> str:
         return self._base_url
+
+    @property
+    def protected_transport(self) -> bool:
+        """Require a literal loopback endpoint or certificate-verified TLS."""
+        endpoint = urlsplit(self._base_url)
+        return endpoint.scheme == "https" or (self._is_loopback and endpoint.hostname != "localhost")
 
     def _request_raw(
         self,
@@ -650,6 +663,7 @@ class HttpCoordinatorClient:
         *,
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
         telemetry: NodeTelemetry | None = None,
+        protected_fingerprint: str | None = None,
     ) -> ClaimResult:
         """POST /v1/jobs/claim."""
         body: dict[str, Any] = {
@@ -657,6 +671,8 @@ class HttpCoordinatorClient:
             "lease_ttl_sec": float(lease_ttl_sec),
             "telemetry": telemetry.to_dict() if telemetry is not None else None,
         }
+        if protected_fingerprint and self.protected_transport:
+            body["protected_fingerprint"] = protected_fingerprint
         data = self._request_json("POST", ROUTE_JOBS_CLAIM, json_body=body)
         return ClaimResult.from_dict(data)
 

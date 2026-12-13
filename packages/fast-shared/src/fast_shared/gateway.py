@@ -709,6 +709,9 @@ class UnifiedModelGateway:
         enable_ollama: bool = True,
         batch_executor: BatchExecutorMode = "auto",
         batch_resident: bool = False,
+        batch_cache_token_file: str | None = None,
+        batch_approved_node: str | None = None,
+        batch_trust_coordinator: bool = False,
         fast_worker_url: str | None = None,
         fast_worker_token_file: str | Path | None = None,
         fast_worker_state_dir: str | Path | None = None,
@@ -726,6 +729,18 @@ class UnifiedModelGateway:
             raise ValueError("UnifiedModelGateway requires at least one ModelSpec")
 
         self.specs: list[ModelSpec] = list(specs)
+        if isinstance(fast_worker_executor, FastWorkerBatchExecutor) and (
+                fast_worker_executor.approved_node or fast_worker_executor.cache_scope):
+            raise ValueError("Configure private batch options on the gateway")
+        status_reader = None
+        if batch_approved_node:
+            from .batch_placement import connect, validate_origin
+            validate_origin(fast_worker_url or "")
+
+            def status_reader():
+                client = connect(fast_worker_url.rstrip("/"), fast_worker_token_file, fast_worker_state_dir)
+                return client.status().to_dict()
+
         self.quiescence_guard = (
             quiescence_guard
             if quiescence_guard is not None
@@ -736,6 +751,7 @@ class UnifiedModelGateway:
                 state_dir=fast_worker_state_dir,
                 block_on_any_gpu_job=block_on_any_gpu_job,
                 yield_idle_resident=batch_resident,
+                status_reader=status_reader,
             )
         )
         self.coordinator = UmaBudgetCoordinator(
@@ -749,12 +765,33 @@ class UnifiedModelGateway:
             raise ValueError("--batch-resident requires a private loopback gateway")
         if batch_resident and (not batch_storage_dir or batch_executor != "fast-worker"):
             raise ValueError("--batch-resident requires --batch-storage-dir and --batch-executor fast-worker")
+        if bool(batch_approved_node) != batch_trust_coordinator:
+            raise ValueError("Placement requires both --batch-approved-node and --batch-trust-coordinator")
+        if batch_cache_token_file or batch_approved_node:
+            if (batch_resident or not respect_fast_worker_quiescence or not batch_storage_dir
+                    or batch_executor != "fast-worker" or fast_worker_executor is not None
+                    or host not in ("127.0.0.1", "::1", "localhost")):
+                raise ValueError("Private batch options require a guarded loopback gateway, durable "
+                                 "storage and fresh fast-worker jobs")
+            if batch_approved_node and (batch_cache_token_file or allow_downloads
+                                        or batch_chunks_per_job != 1 or batch_concurrency != 1):
+                raise ValueError("Placement requires one offline, uncached chunk at a time")
+            if batch_cache_token_file and any(spec.factory_kwargs.get("prefix_disk_dir") is not None for spec in self.specs):
+                raise ValueError("Batch cache requires gateway-managed disk settings")
+            if batch_cache_token_file and prefix_disk_dir:
+                disk = Path(prefix_disk_dir).expanduser().resolve()
+                storage = Path(batch_storage_dir).expanduser().resolve()
+                if storage.is_relative_to(disk) or disk.is_relative_to(storage):
+                    raise ValueError("Interactive and batch storage must be disjoint")
         self.fast_worker_executor = (
             fast_worker_executor
             if fast_worker_executor is not None
             else FastWorkerBatchExecutor(
                 mode=batch_executor,
                 resident=batch_resident,
+                cache_token_file=batch_cache_token_file,
+                approved_node=batch_approved_node,
+                trust_coordinator=batch_trust_coordinator,
                 allow_resident=self.coordinator.allow_batch_residency,
                 coordinator_url=fast_worker_url,
                 token_file=fast_worker_token_file,
@@ -1068,6 +1105,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         enable_ollama=(not args.no_ollama),
         batch_executor=args.batch_executor,
         batch_resident=getattr(args, "batch_resident", False),
+        batch_cache_token_file=getattr(args, "batch_cache_token_file", None),
+        batch_approved_node=getattr(args, "batch_approved_node", None),
+        batch_trust_coordinator=getattr(args, "batch_trust_coordinator", False),
         fast_worker_url=args.fast_worker_url,
         fast_worker_token_file=args.fast_worker_token_file,
         fast_worker_state_dir=args.fast_worker_state_dir,
@@ -1141,6 +1181,10 @@ def _add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--allow-downloads", action="store_true", help="Allow lazy workers to fetch missing HF weights")
     p.add_argument("--prefix-disk-dir", default=None, help="Optional L2 PrefixDiskStore root directory")
     p.add_argument("--prefix-disk-budget-mb", type=int, default=2048, help="Per-model PrefixDiskStore budget in MiB")
+    p.add_argument("--batch-cache-token-file", help="Enable private Gemma batch prefix reuse with a bearer token")
+    p.add_argument("--batch-approved-node", help="Pin durable Gemma batches to this installed, verified node")
+    p.add_argument("--batch-trust-coordinator", action="store_true",
+                   help="Authorize prompt transfer to the coordinator and trust all its bearer holders")
     p.add_argument("--batch-resident", action="store_true",
                    help="Allow an opted-in local fast-worker agent to reuse Gemma 4 between durable jobs")
     p.add_argument("--batch-job-views", action="store_true", help="Enable private loopback batch job pages")
@@ -1296,6 +1340,12 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
     prog_args.extend(["--batch-executor", str(args.batch_executor)])
     if getattr(args, "batch_resident", False):
         prog_args.append("--batch-resident")
+    if getattr(args, "batch_cache_token_file", None):
+        prog_args.extend(["--batch-cache-token-file", str(Path(args.batch_cache_token_file).expanduser().absolute())])
+    if getattr(args, "batch_approved_node", None):
+        prog_args.extend(["--batch-approved-node", args.batch_approved_node])
+    if getattr(args, "batch_trust_coordinator", False):
+        prog_args.append("--batch-trust-coordinator")
     if getattr(args, "fast_worker_url", None):
         prog_args.extend(["--fast-worker-url", str(args.fast_worker_url)])
     if getattr(args, "fast_worker_token_file", None):

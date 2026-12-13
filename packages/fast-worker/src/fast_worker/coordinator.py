@@ -1139,6 +1139,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             payload["code_fingerprint"] = coord.code_fingerprint
         if authenticated:
             payload["authenticated"] = True
+            payload["protected_placement"] = 1
             payload["pid"] = os.getpid()
             payload["instance_id"] = coord.instance_id
             payload["code_fingerprint"] = coord.code_fingerprint
@@ -1398,6 +1399,9 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             lease_ttl_sec=lease_ttl_sec,
             policy=coord._policy,
             telemetry=telemetry,
+            protected_fingerprint=(
+                coord.code_fingerprint if body.get("protected_fingerprint") == coord.code_fingerprint else None
+            ),
         )
         self._send_json(200, result.to_dict())
 

@@ -38,6 +38,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Literal
@@ -1251,6 +1252,9 @@ class WorkerAgent:
             self._hw,
             self._caps.gpu_cores,
         )
+        self._protected_lock = resolved_lock
+        if resolved_lock and getattr(client, "protected_transport", False) is True:
+            self._caps.protected_placement = 1
         self._node_config: NodeConfig = NodeConfig(
             max_uma_fraction=config.max_uma_fraction,
             legacy_gpu_lock_path=resolved_lock,
@@ -2507,10 +2511,12 @@ class WorkerAgent:
                 continue
 
             try:
+                claim_started = time.monotonic()
                 claim: ClaimResult = self._client.claim_job(
                     self._node_id,
                     lease_ttl_sec=self._config.lease_ttl_sec,
                     telemetry=telemetry,
+                    **({"protected_fingerprint": self._code_fingerprint} if self._caps.protected_placement else {}),
                 )
                 transient_backoff = self._config.claim_poll_sec
             except NotFoundError:
@@ -2546,7 +2552,7 @@ class WorkerAgent:
                     self._release_unspawned_job(claim.job, reason="agent_shutdown")
                     break
                 try:
-                    self._spawn_job(claim.job, skip_strict_precheck=False)
+                    self._spawn_job(claim.job, skip_strict_precheck=False, claim_started=claim_started)
                 except Exception:
                     logger.debug(
                         "WorkerAgent(%s) spawn_job(%s) failed",
@@ -3619,7 +3625,7 @@ class WorkerAgent:
             if res.abort:
                 self._trigger_job_abort(entry, fencing=True)
                 break
-            if self._resident and getattr(res, "lease_expires_at", None):
+            if (self._resident or entry.job.spec.protected_node_id) and getattr(res, "lease_expires_at", None):
                 # A blocked or delayed renewal cannot revive an expired claim.
                 now = time.monotonic()
                 if now < entry.lease_until:
@@ -3643,6 +3649,7 @@ class WorkerAgent:
         quiesce_degraded: bool = False,
         quiesce_degraded_wait_sec: float | None = None,
         initial_degraded_assessment: BurdenAssessment | None = None,
+        claim_started: float | None = None,
     ) -> _ActiveJob | None:
         entry = _ActiveJob(
             job=job,
@@ -3652,7 +3659,13 @@ class WorkerAgent:
             quiesce_degraded=bool(quiesce_degraded),
             quiesce_degraded_wait_sec=quiesce_degraded_wait_sec,
         )
-        if self._resident and job.lease_expires_at:
+        if job.spec.protected_node_id:
+            # Count request latency against the lease even if clocks differ.
+            if claim_started is not None and job.lease_expires_at and job.started_at:
+                entry.lease_until = claim_started + min(
+                    self._config.lease_ttl_sec, job.lease_expires_at - job.started_at
+                )
+        elif self._resident and job.lease_expires_at:
             entry.lease_until = time.monotonic() + min(
                 self._config.lease_ttl_sec, job.lease_expires_at - time.time()
             )
@@ -3954,6 +3967,19 @@ class WorkerAgent:
         )
         self._safe_release_job(entry, reason="strict_quiescence_contended")
 
+    def _check_protected_claim(self, entry: _ActiveJob) -> None:
+        job = entry.job
+        job.spec.validate()
+        if (job.spec.protected_node_id != self._node_id or job.node_id != self._node_id
+                or job.attempts != 1 or job.fencing_token != 1 or entry.fencing_token != 1
+                or job.preempted_by or job.cancel_requested or job.preempt_requested
+                or self._caps.protected_placement != 1 or not self._protected_lock
+                or self._node_config.legacy_gpu_lock_path != self._protected_lock
+                or compute_code_fingerprint() != self._code_fingerprint):
+            raise ValidationError("protected claim does not match the installed worker")
+        if entry.abort_event.is_set() or time.monotonic() >= entry.lease_until:
+            raise ValidationError("expired protected claim")
+
     def _run_job(self, entry: _ActiveJob, *, skip_strict_precheck: bool = False) -> None:
         job = entry.job
         hb_stop = threading.Event()
@@ -3971,16 +3997,24 @@ class WorkerAgent:
         retain_workdir_for_rsync = False
         local_log = self._agent_logs_dir / f"{job.job_id}_{entry.fencing_token}.log"
         resident_run = None
+        protected = job.spec.protected_node_id is not None or job.spec.protected_command
+        probe_dir = None
         log_shipper: _LocalLogShipper | None = None
         pre_sample: HostBurdenSample | None = None
         pre_contenders = 0
 
         try:
+            if protected:
+                try:
+                    self._check_protected_claim(entry)
+                except ValidationError:
+                    self._safe_release_job(entry, reason="invalid_protected_claim")
+                    return
             use_resident = False
             if self._resident and (job.workload_class in GPU_WORKLOAD_CLASSES or _is_strict_job(job)):
                 from .resident import eligible
 
-                use_resident = eligible(job, self._node_id) and not _is_strict_job(job)
+                use_resident = not protected and eligible(job, self._node_id) and not _is_strict_job(job)
                 if not use_resident:
                     # Materialization and preflight can consume the job's memory budget.
                     self._resident.retire()
@@ -4212,7 +4246,13 @@ class WorkerAgent:
             # 2. Workspace materialization (lazy syncer for bundle; inline fast path for none).
             if not materialized:
                 try:
-                    syncer, workdir = self._materialize_workdir(job)
+                    if protected:
+                        self._check_protected_claim(entry)
+                    if protected and job.sync_mode == "none":
+                        probe_dir = tempfile.TemporaryDirectory(dir=self._work_root)
+                        syncer, workdir = self._resolve_syncer(job), Path(probe_dir.name)
+                    else:
+                        syncer, workdir = self._materialize_workdir(job)
                     materialized = True
                 except FencingAbortError:
                     self._trigger_job_abort(entry, fencing=True)
@@ -4404,12 +4444,12 @@ class WorkerAgent:
             exec_spec_fields = {f.name for f in dataclasses.fields(ExecutionSpec)}
             exec_spec_kwargs: dict[str, Any] = {
                 "job_id": job.job_id,
-                "cmd": list(job.cmd),
+                "cmd": [sys.executable, *job.cmd[1:]] if protected else list(job.cmd),
                 "cwd": str(workdir) if workdir is not None else None,
                 "env": exec_env,
                 "placement": placement_req,
                 "timeout_sec": effective_wall_timeout_sec(job),
-                "kill_grace_sec": job.kill_grace_sec,
+                "kill_grace_sec": 0.0 if protected else job.kill_grace_sec,
                 "mem_limit_gb": job.mem_limit_gb,
                 "legacy_lock_path": legacy_lock_path,
                 "log_path": str(local_log),
@@ -4433,7 +4473,12 @@ class WorkerAgent:
                 entry.acquiring_legacy_lock = bool(legacy_lock_path)
 
             try:
-                if self._resident and job.workload_class in GPU_WORKLOAD_CLASSES:
+                if protected:
+                    from .protected import launch
+
+                    self._check_protected_claim(entry)
+                    handle = launch(self._executor, exec_spec, entry)
+                elif self._resident and job.workload_class in GPU_WORKLOAD_CLASSES:
                     if (use_resident and legacy_lock_path
                             and pre_sample.free_uma_gb is not None and pre_sample.vm_pressure == "normal"
                             and pre_sample.thermal_state != "critical" and (pre_sample.swap_delta_10s_mib or 0) <= 0):
@@ -4611,6 +4656,11 @@ class WorkerAgent:
                         if workdir is not None
                         else Path(os.path.realpath(os.getcwd()))
                     )
+                    if protected:
+                        from .sync import build_artifact_sha256_manifest
+
+                        self._check_protected_claim(entry)
+                        extra_receipt["artifact_sha256"] = build_artifact_sha256_manifest(art_root, job.artifacts)
                     if job.artifact_sync_mode == "rsync":
                         from .sync import build_artifact_sha256_manifest
 
@@ -4723,11 +4773,13 @@ class WorkerAgent:
                 local_log.unlink(missing_ok=True)
             except OSError:
                 pass
-            if syncer is not None and workdir is not None and not retain_workdir_for_rsync:
-                try:
+            try:
+                if probe_dir is not None:
+                    probe_dir.cleanup()
+                elif syncer is not None and workdir is not None and not retain_workdir_for_rsync:
                     syncer.cleanup_workdir(job, workdir)
-                except Exception:
-                    pass
+            except Exception:
+                logger.warning("Unable to clean up workspace for job %s", job.job_id, exc_info=True)
 
             with self._state_lock:
                 entry.acquiring_legacy_lock = False

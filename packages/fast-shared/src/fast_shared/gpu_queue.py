@@ -293,9 +293,9 @@ def _is_ticket_live(ticket: QueueTicket) -> bool:
         return False
 
 
-def acquire_exclusive_fd(fd: int) -> None:
-    """Take a nonblocking exclusive lock until the caller closes the descriptor."""
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+def acquire_exclusive_fd(fd: int, *, blocking: bool = False) -> None:
+    """Lock until close. Only short metadata transactions should wait for the lock."""
+    fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def is_legacy_lock_busy(path: str | Path) -> bool:
