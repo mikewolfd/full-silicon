@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>VPack search</title>
+    <style>
+      :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+      body { margin: 0; }
+      main { max-width: 46rem; margin: 0 auto; padding: clamp(1.25rem, 5vw, 4rem) 1.25rem; }
+      h1 { margin: 0; font-size: 2.25rem; letter-spacing: -0.04em; }
+      p { margin: 0.25rem 0 0; overflow-wrap: anywhere; }
+      header { margin-bottom: 1.75rem; }
+      label, caption { font-weight: 650; }
+      textarea, button { font: inherit; }
+      textarea {
+        box-sizing: border-box;
+        display: block;
+        width: 100%;
+        margin: 0.55rem 0 0.85rem;
+        padding: 0.7rem;
+        font: 0.875rem/1.5 ui-monospace, monospace;
+        resize: vertical;
+        border: 1px solid GrayText;
+        border-radius: 0.45rem;
+      }
+      button {
+        padding: 0.55rem 0.95rem;
+        color: white;
+        background: #2555ad;
+        border: 0;
+        border-radius: 0.4rem;
+        font-weight: 650;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.55; cursor: default; }
+      #status { margin-top: 0.75rem; min-height: 1.5em; }
+      table { width: 100%; border-collapse: collapse; margin-top: 1.5rem; font-variant-numeric: tabular-nums; }
+      caption { text-align: left; padding-bottom: 0.35rem; }
+      td, th { padding: 0.35rem 0.6rem; border-bottom: 1px solid GrayText; text-align: left; }
+      td:last-child, th:last-child { text-align: right; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>VPack search</h1>
+        <p id="pack"></p>
+        <p id="adapter"></p>
+      </header>
+      <form id="query-form">
+        <label for="query">Query embedding</label>
+        <p id="query-help">Paste an embedding from the same model and vector space as the pack.</p>
+        <textarea id="query" rows="5" spellcheck="false" aria-describedby="query-help" required></textarea>
+        <button id="search" disabled>Search</button>
+      </form>
+      <p id="status" role="status">Loading the index…</p>
+      <table id="results" hidden>
+        <caption>Top matches</caption>
+        <thead><tr><th scope="col">Vector row</th><th id="passage-column" scope="col" hidden>Passage</th><th scope="col">Score</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </main>
+    <script type="module">
+      import { loadSearch } from "/vpack.js";
+
+      const query = document.querySelector("#query");
+      const status = document.querySelector("#status");
+      const button = document.querySelector("#search");
+      const table = document.querySelector("#results");
+
+      try {
+        const adapterLabel = document.querySelector("#adapter");
+        const { info, search } = await loadSearch({
+          onBackend(backend, detail) {
+            adapterLabel.textContent = (backend === "cpu" ? "CPU" : "WebGPU") +
+              (detail ? " · " + detail : "");
+          }
+        });
+        if (info.labelColumn) document.querySelector("#passage-column").textContent = info.labelColumn;
+        const model = info.model && info.model !== "unknown" ? ` · ${info.model}` : "";
+        document.querySelector("#pack").textContent =
+          `${info.name} · ${info.rows.toLocaleString()} vectors · ${info.dimensions} dimensions${model} · ${info.codebook ? "PQ4D + Packed10" : "one-bit"}`;
+        const help = document.querySelector("#query-help");
+        const sampleQuery = info.sample ? JSON.stringify(info.sample.query) : "";
+        let embedQuery;
+        if (info.queryPrefix) {
+          status.textContent = "Loading BGE Small…";
+          const { loadEmbedder } = await import("/bge.js");
+          embedQuery = await loadEmbedder(info.queryPrefix);
+
+          document.querySelector("label[for='query']").textContent = "Search query";
+          help.textContent = "Enter a question or describe what you want to find.";
+          query.rows = 3;
+          query.value = info.sampleText || "";
+        } else {
+          help.textContent = info.vectorSpace
+            ? `Enter a JSON object with an embedding of ${info.dimensions} numbers and vectorSpace ${JSON.stringify(info.vectorSpace)}.`
+            : `Enter a JSON array of ${info.dimensions} numbers from the pack’s embedding model.`;
+          query.value = sampleQuery;
+        }
+        document.querySelector("#passage-column").hidden = !info.passages;
+        button.disabled = false;
+        status.textContent = info.sample || info.sampleText ? "Sample query loaded." : "Ready to search.";
+        document.querySelector("#query-form").addEventListener("submit", async event => {
+          event.preventDefault();
+          button.disabled = true;
+          table.hidden = true;
+          status.textContent = "Searching…";
+          try {
+            const text = query.value.trim();
+            if (!text) throw new Error("Enter a query to search.");
+            const input = embedQuery ? await embedQuery(text) : JSON.parse(text);
+            const matches = await search(input);
+            const rows = matches.map(({ row, score }) => {
+              const entry = document.createElement("tr");
+              entry.insertCell().textContent = row.toString();
+              if (info.passages) entry.insertCell().textContent = info.passages[row];
+              entry.insertCell().textContent = score.toFixed(6);
+              return entry;
+            });
+            table.tBodies[0].replaceChildren(...rows);
+            table.hidden = matches.length === 0;
+            status.textContent = matches.length ? "Search complete." : "The pack is empty.";
+            if (info.sample && JSON.stringify(input) === sampleQuery) {
+              const reference = info.sample.reference;
+              const agrees = matches.length === reference.length && matches.every(({ row, score }, i) =>
+                row === reference[i].row && Math.abs(score - reference[i].score) <= 2e-6);
+              status.textContent = agrees ? "Top 10 matches native VPack." : "Results differ from the native sample.";
+            }
+          } catch (error) {
+            status.textContent = error.message;
+          } finally {
+            button.disabled = false;
+          }
+        });
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    </script>
+  </body>
+</html>

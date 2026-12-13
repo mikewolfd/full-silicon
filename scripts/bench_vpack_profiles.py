@@ -361,6 +361,8 @@ def run(args, vp):
         for chip in ("M4 Pro", "M5"):
             settings = {name: asdict(vpack_profile(name, chip=chip)) for name in VPACK_PROFILES}
             settings["bulk_metal"] = asdict(vpack_profile("bulk", metal=True))
+            settings["web_search_cpu"] = asdict(vpack_profile("web_search", metal=False))
+            settings["web_search_metal"] = asdict(vpack_profile("web_search", metal=True))
             for count in (128, 10000, 50000):
                 settings[f"filtered_{count}"] = asdict(
                     vpack_profile("filtered", documents=100000, eligible=count)
