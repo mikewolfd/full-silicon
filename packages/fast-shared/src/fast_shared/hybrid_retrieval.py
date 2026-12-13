@@ -10,6 +10,7 @@ import inspect
 import math
 import re
 import threading
+import warnings
 from typing import Any, Literal, TypeVar
 
 import numpy as np
@@ -2365,6 +2366,7 @@ class HybridRetrievalPipeline:
         genrm_batch_size: int | None = None,
         query_vector_space: str | None = None,
         dense_use_metal: bool | None = None,
+        dense_metal_min_batch: int | None = None,
         dense_cpu_backend: CpuBackendMode = "auto",
         dense_max_threads: int = 0,
         dense_rerank_k: int | None = None,
@@ -2634,6 +2636,10 @@ class HybridRetrievalPipeline:
         self.dense_cpu_backend = dense_cpu_backend
         self.dense_max_threads = _validate_potas_int_arg(dense_max_threads, "dense_max_threads", min_value=0)
         self.dense_use_metal: bool | None = dense_use_metal
+        self.dense_metal_min_batch = (
+            None if dense_metal_min_batch is None
+            else _validate_positive_int(dense_metal_min_batch, "dense_metal_min_batch")
+        )
         if dense_rerank_k is not None:
             if (
                 isinstance(dense_rerank_k, (bool, np.bool_))
@@ -3175,7 +3181,12 @@ class HybridRetrievalPipeline:
                 kw_dense["rerank_top_r"] = rerank_top_r
             if query_vector_space is not None and dispatch.has_query_vector_space:
                 kw_dense["query_vector_space"] = query_vector_space
-            if use_metal is not None and dispatch.has_use_metal:
+            auto = self.dense_metal_min_batch
+            if auto is not None and dispatch.has_use_metal:
+                from ._vpack_common import metal_available
+
+                kw_dense["use_metal"] = q_arr.shape[0] >= auto and metal_available()
+            elif use_metal is not None and dispatch.has_use_metal:
                 kw_dense["use_metal"] = use_metal
             if query_bits is not None and _fn_accepts_kwarg(search_dense_fn, "query_bits"):
                 kw_dense["query_bits"] = query_bits
@@ -3188,7 +3199,17 @@ class HybridRetrievalPipeline:
                     raise TypeError(
                         f"Vector index of type {type(idx_obj).__name__!r} does not support allow_ids/allow_mask filtering"
                     )
-            ids_i32, scores_f32 = search_dense_fn(q_arr, **kw_dense)
+            try:
+                ids_i32, scores_f32 = search_dense_fn(q_arr, **kw_dense)
+            except RuntimeError as exc:
+                if auto is None or not kw_dense.get("use_metal"):
+                    raise
+                # Keep the exact request (including any eligibility mask) on retry.
+                kw_dense["use_metal"] = False
+                ids_i32, scores_f32 = search_dense_fn(q_arr, **kw_dense)
+                self.dense_use_metal = False
+                self.dense_metal_min_batch = None
+                warnings.warn(f"Metal search failed, using CPU for this pipeline: {exc}", RuntimeWarning, stacklevel=2)
             if np.ndim(ids_i32) == 1:
                 ids_i32 = np.asarray(ids_i32, dtype=np.int32)[None, :]
                 scores_f32 = np.asarray(scores_f32, dtype=np.float32)[None, :]

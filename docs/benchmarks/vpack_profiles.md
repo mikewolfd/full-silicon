@@ -84,3 +84,24 @@ Use `profiles --group list` to print resolved options. Pass `chip="M5"` for the 
 - Pass `documents` and `eligible` to `vpack_profile("filtered", ...)` for the measured 100K filter sizes. Always supply the actual `allow_ids` or `allow_mask` to search. Counts do not grant access. Other sizes use PQ FP16 R64. For repeated searches over a moderate subset, `filtered_fast` selects grouped9 R256 and requests native masked scanning. Pass the filter on every call. It can change results near ties. The existing `filtered` profile retains full refinement for the measured 10K case. Use the profile search method after loading a file because the mask and scan preference are per-request options.
 - For `hybrid`, construct `profile.pipeline(index, bm25_index)` and call its search method with text and vectors. For `vocabulary` pass `**profile.write_kwargs` to `write_vpack` with the actual resource ID mapping and open it with `CompactRetrievalSemanticIndex.from_vpack`. The v3 writer stores the profile depth. For v2, pass `rerank_top_r=profile.depth` when opening. Calibrate acceptance thresholds on real terms. Search over raw vectors returns row IDs.
 - `large` and `large_99` use 128 inverted lists on the million-passage workload. `large_low_memory` uses a grouped9 full scan at R128. Choose it when the measured IVF build peak of about 12.4 GiB is too high. Measured recall on this fixture does not guarantee recall on new data.
+
+### Web search with a downloadable index
+
+Choose `web_search` for a web service that distributes a compressed record index and combines keyword and vector search. It uses PQ4D with Packed10 refinement, reranks 384 candidates per index, then combines 100 vector and 100 BM25 keyword results with normalized score weights of 1.0 and 0.25. Keep both indexes in the same row order.
+
+```python
+from fast_shared import BM25Index, open_vpack_v3, vpack_profile, write_vpack
+
+profile = vpack_profile("web_search")
+write_vpack("records.vpack", vectors, **profile.write_kwargs)
+keywords = BM25Index(texts)
+with open_vpack_v3("records.vpack") as pack:
+    search = profile.pipeline(pack.index, keywords)
+    ids, scores = search.search(query_text, query_vector, k=10)
+```
+
+On a 1.49 million record BGE Small sample, Packed10 used 815 MB locally and 457 MB after Zstandard level 3. Grouped9 used 812 MB locally and 516 MB compressed. These figures cover the vector files and refinement data only. Apply compression separately for transport and decompress before opening. The application supplies the query encoder, keyword index and any exact identifier overrides. The [Chrome demo](../../packages/fast-shared/examples/vpack-webgpu/README.md) reads PQ4D/Packed10 and one-bit files and times CPU and WebGPU scans locally.
+
+The native pipeline uses CPU for fewer than eight queries and Metal for larger batches when available. It runs each request immediately. On the M4 Pro with 33 record shards, CPU was faster for one and two queries, four varied by run, and Metal won at eight and sixteen. The threshold is a measured default for this workload. Use `metal=False` to force CPU and `metal=True` to require Metal. Automatic mode retries a failed Metal dispatch on CPU and keeps that pipeline on CPU. Both paths read the same file. Embedding and keyword scoring are independent of this setting.
+
+Benchmark CPU first with `FAST_SILICON_CPU_ONLY=1`. Then compare the same files and queries with Metal enabled, recording actual dispatch, batch size and ranking changes.

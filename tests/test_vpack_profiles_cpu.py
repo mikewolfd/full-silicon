@@ -124,8 +124,79 @@ def test_public_presets_and_cli(capsys):
     assert presets["M4 Pro"]["bulk_metal"]["depth"] == 192
     assert presets["M5"]["bulk_metal"]["batch"] == 256
     assert presets["M5"]["filtered_10000"]["precision"] == "grouped9"
+    for chip in ("M4 Pro", "M5"):
+        web = presets[chip]["web_search"]
+        assert web["hybrid"] and web["use_metal"] == "auto"
+        assert presets[chip]["web_search_cpu"] == {**web, "use_metal": False}
+        assert (web["codec"], web["precision"], web["depth"]) == ("pq4d_c16", "packed10", 384)
+        assert presets[chip]["web_search_metal"] == {**web, "use_metal": True}
     with pytest.raises(ValueError):
         fs.vpack_profile("typo")
+
+
+def test_web_search_round_trip_and_hybrid_ranking(tmp_path, monkeypatch):
+    import fast_shared as fs
+
+    p = fs.vpack_profile("web_search")
+    docs = np.random.default_rng(17).normal(size=(512, 384)).astype("f")
+    docs /= np.linalg.norm(docs, axis=1, keepdims=True)
+    texts = [f"record item{i}" for i in range(len(docs))]
+    lexical = fs.BM25Index(texts)
+    path = tmp_path / "records.vpack"
+    fs.write_vpack(path, docs, rerank_sidecar=True, **p.write_kwargs)
+    with fs.open_vpack_v3(path) as handle:
+        index = handle.index
+        assert index.packed_refinement.precision == "packed10"
+        assert index.default_rerank_top_r == 384
+        with pytest.raises(ValueError, match="pipeline"):
+            p.search(index, docs[0])
+        pipe = fs.vpack_profile("web_search", metal=False).pipeline(index, lexical)
+        assert pipe.dense_use_metal is False
+        assert pipe.dense_rerank_top_r == 384
+        assert pipe.dense_top_k == pipe.bm25_top_k == 100
+        assert (pipe.fusion_mode, pipe.dense_weight, pipe.bm25_weight) == ("tmm_cc", 1.0, 0.25)
+        ids, scores = pipe.search(texts[:2], docs[:2], k=3)
+        np.testing.assert_array_equal(ids[:, 0], [0, 1])
+        assert np.all(np.diff(scores, axis=1) <= 0)
+        gpu = fs.vpack_profile("web_search", metal=True)
+        assert gpu.write_kwargs == p.write_kwargs
+        gpu_pipe = gpu.pipeline(index, lexical)
+        assert gpu_pipe.dense_use_metal is True
+        monkeypatch.setenv("FAST_SILICON_CPU_ONLY", "1")
+        fallback_ids, _ = p.pipeline(index, lexical).search(texts[:2], docs[:2], k=3)
+        np.testing.assert_array_equal(ids, fallback_ids)
+        with pytest.raises(RuntimeError, match="disables Metal"):
+            gpu_pipe.search(texts[0], docs[0])
+        with pytest.raises(ValueError, match="Metal"):
+            fs.vpack_profile("hybrid", metal=True)
+
+
+def test_web_search_auto_selects_by_actual_batch_and_retries_on_cpu(monkeypatch):
+    import fast_shared as fs
+
+    calls = []
+    docs = np.eye(16, dtype="f")
+    texts = [f"item{i}" for i in range(len(docs))]
+
+    class Dense:
+        num_docs = len(docs)
+
+        def search_dense(self, queries, k, *, use_metal, allow_mask=None):
+            calls.append((len(queries), use_metal))
+            if use_metal:
+                raise RuntimeError("device disconnected")
+            return np.argsort(-queries, axis=1)[:, :k], np.sort(queries, axis=1)[:, ::-1][:, :k]
+
+    pipe = fs.vpack_profile("web_search").pipeline(Dense(), fs.BM25Index(texts))
+    monkeypatch.setattr("fast_shared._vpack_common.metal_available", lambda: False)
+    pipe.search(texts, docs, k=2)
+    monkeypatch.setattr("fast_shared._vpack_common.metal_available", lambda: True)
+    pipe.search(texts[:7], docs[:7], k=2)
+    with pytest.warns(RuntimeWarning, match="device disconnected"):
+        ids, _ = pipe.search(texts[:8], docs[:8], k=2)
+    np.testing.assert_array_equal(ids[:, 0], np.arange(8))
+    pipe.search(texts, docs, k=2)
+    assert calls == [(16, False), (7, False), (8, True), (8, False), (16, False)]
 
 
 def test_v3_defaults_and_reopen(tmp_path):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from ._vpack_common import VPackV3Codec
@@ -20,7 +20,7 @@ class VPackProfile:
     codec: VPackV3Codec | Literal["binary_i8", "ivf_pq4d"] = DEFAULT_VPACK_CODEC
     precision: Literal["fp16", "int8", "packed10", "grouped9"] = "fp16"
     batch: int = 1
-    use_metal: bool = False
+    use_metal: bool | Literal["auto"] = False
     nprobe: int | None = None
     maxsim: bool = False
     hybrid: bool = False
@@ -77,7 +77,7 @@ class VPackProfile:
         return search(queries, k=k, **kwargs)
 
     def pipeline(self, index, bm25_index):
-        """Use the existing hybrid pipeline with the FiQA settings."""
+        """Combine vector and BM25 results from indexes with identical row order."""
         if not self.hybrid:
             raise ValueError("Only the hybrid profile supports pipeline()")
         from .hybrid_retrieval import HybridRetrievalPipeline
@@ -85,7 +85,9 @@ class VPackProfile:
         return HybridRetrievalPipeline(
             dense_index=index,
             bm25_index=bm25_index,
-            dense_use_metal=False,
+            dense_use_metal=None if self.use_metal == "auto" else self.use_metal,
+            # The 33-shard Packed10 run favored CPU at 1–2, varied at 4 and favored Metal at 8–16.
+            dense_metal_min_batch=8 if self.use_metal == "auto" else None,
             dense_rerank_top_r=self.depth,
             fusion_mode="tmm_cc",
             bm25_weight=0.25,
@@ -114,6 +116,8 @@ _BASE = {
     "agent_memory": VPackProfile(64, precision="packed10"),
     "vocabulary": VPackProfile(32),
     "hybrid": VPackProfile(256, hybrid=True),
+    # Packed10 minimized Zstd transfer on the BGE Small record benchmark.
+    "web_search": VPackProfile(384, precision="packed10", hybrid=True, use_metal="auto"),
     "bulk": VPackProfile(48, batch=256),
     "offline": VPackProfile(192, "binary_i8", "int8"),
     "filtered": VPackProfile(64, filtered=True),
@@ -137,16 +141,18 @@ def vpack_profile(
     name: str = "general",
     *,
     chip: str | None = None,
-    metal: bool = False,
+    metal: bool | None = None,
     eligible: int | None = None,
     documents: int | None = None,
 ) -> VPackProfile:
-    """Resolve a benchmark preset. Metal requires opt-in. Filter counts never grant access."""
+    """Web search selects CPU or Metal by batch size. Other profiles require opt-in."""
     if name not in _BASE:
         raise ValueError(f"Unknown vpack profile {name!r}")
+    if name == "web_search" and metal is not None:
+        return replace(_BASE[name], use_metal=metal)
     if metal:
         if name != "bulk":
-            raise ValueError("Only the bulk profile was calibrated with Metal")
+            raise ValueError("Metal search is available for bulk and web_search")
         return VPackProfile(192, "e8q_c4", batch=256, use_metal=True)
     if name == "filtered" and documents == 100_000:
         if eligible == 128:
