@@ -16,6 +16,7 @@ from time import perf_counter
 import numpy as np
 
 V2 = ("binary_i8", "ivf_i8", "flat_f16")
+OSQ = ("osq_2b", "osq_4b")
 PQ = "pq4d_c16"
 L5 = "l5_r4"
 FAMILIES = ("dense", "rid", "maxsim", "ivf", "ivf_maxsim", "hybrid")
@@ -78,10 +79,10 @@ def domains(args, vp):
     if args.data_dir:
         families = ["dense", "rid", "ivf"]
     if args.metal:
-        families = [f for f in families if not f.startswith("ivf")]
+        families = [f for f in families if f != "ivf_maxsim"]
     choices = dict(
         family=FAMILIES,
-        codec=(*V2, *sorted(VALID_VPACK_V3_CODECS)),
+        codec=(*V2, *OSQ, *sorted(VALID_VPACK_V3_CODECS)),
         precision=("none", "fp16", "packed10", "grouped9"),
         l5_encoder=vp.L5_ENCODERS,
         l5_compand_mode=vp.L5_COMPAND_MODES,
@@ -92,6 +93,8 @@ def domains(args, vp):
         sidecar=(False, True),
         split=(False, True),
         fused=(False, True),
+        residual_mu_c=(False, True),
+        rerank_on_cpu=("auto", False, True),
         backend=sorted(VALID_CPU_BACKEND_MODES),
         prune=("none", "siftmax"),
         negative=("none", "sum", "max", "mean"),
@@ -113,6 +116,10 @@ def domains(args, vp):
         rid_layout=["explicit"],
         split=[False],
         fused=[False],
+        soar_lambda=[0.0],
+        residual_mu_c=[False],
+        rescore_width_z=[None],
+        rerank_on_cpu=["auto"],
         nlist=[8],
         nprobe=[1, 8],
         negative=["none"],
@@ -133,6 +140,8 @@ def domains(args, vp):
             floor=[-1.0, 0.25, 0.45, 0.55],
             nlist=[8, 16],
             nprobe=[1, 4, 8],
+            soar_lambda=[0.0, 1.0],
+            rescore_width_z=[None, 2.5],
             threads=[1, 4],
         )
         for key in (
@@ -143,6 +152,8 @@ def domains(args, vp):
             "prune",
             "split",
             "fused",
+            "residual_mu_c",
+            "rerank_on_cpu",
             "backend",
         ):
             grid[key] = list(choices[key])
@@ -159,7 +170,9 @@ def domains(args, vp):
         ):
             raise ValueError(f"Expected nonempty distinct values for {key}")
         for x in vals:
-            if key in choices:
+            if key == "rerank_on_cpu":
+                ok = x == "auto" or isinstance(x, bool)
+            elif key in choices:
                 ok = (
                     x in choices[key]
                     and isinstance(x, type(choices[key][0]))
@@ -169,15 +182,25 @@ def domains(args, vp):
                 "floor",
                 "neg_weight",
                 "sigma",
+                "soar_lambda",
+                "rescore_width_z",
                 "b",
                 "k1",
                 "bm25_weight",
                 "rrf_k",
             ):
-                ok = (key == "sigma" and x is None) or (
+                ok = (key in ("sigma", "rescore_width_z") and x is None) or (
                     type(x) in (float, int)
                     and math.isfinite(x)
-                    and (-1 <= x <= 1 if key == "floor" else 0 <= x <= 1 if key == "b" else x >= 0)
+                    and (
+                        -1 <= x <= 1
+                        if key == "floor"
+                        else 0 <= x <= 1
+                        if key == "b"
+                        else x > 0
+                        if key == "rescore_width_z"
+                        else x >= 0
+                    )
                 )
             else:
                 ok = (key == "candidate_docs" and x is None) or (
@@ -207,6 +230,15 @@ def builds(grid, metal):
                 if family == "rid" and not metal and "explicit" in grid["rid_layout"]:
                     yield dict(family=family, codec=codec, rid_layout="explicit")
                 continue
+            if codec in OSQ:
+                if family != "dense" or metal:
+                    continue
+                for precision in grid["precision"]:
+                    if precision not in ("none", "fp16"):
+                        continue
+                    for opts in cross(grid, ["fwht_seed"]):
+                        yield dict(family=family, codec=codec, precision=precision, **opts)
+                continue
             if ivf and codec != PQ or family == "maxsim" and codec == "e8q_c4":
                 continue
             for precision in grid["precision"]:
@@ -227,6 +259,8 @@ def builds(grid, metal):
                         keys.append("sidecar")
                 if ivf:
                     keys.append("nlist")
+                    if family == "ivf" and not metal:
+                        keys.extend(["soar_lambda", "residual_mu_c"])
                 if family == "hybrid":
                     keys.extend(["k1", "b"])
                 for opts in cross(grid, keys):
@@ -244,6 +278,8 @@ def cases(grid, build, metal, n):
         keys.append("floor")
     if not metal and (family == "dense" or ivf):
         keys.extend(["backend", "threads"])
+    if metal and build.get("precision") == "fp16" and family in ("dense", "ivf"):
+        keys.append("rerank_on_cpu")
     if build["codec"] == "gw1b_fwht" and family in ("dense", "maxsim"):
         keys.append("query_bits")
     if ivf:
@@ -259,6 +295,8 @@ def cases(grid, build, metal, n):
     for opts in cross(grid, keys):
         if opts["filter"] == "bitset" and family != "maxsim":
             continue
+        if ivf and metal and opts["filter"] != "all":
+            continue
         if ivf and opts["nprobe"] > build["nlist"]:
             continue
         if opts.get("prune") == "siftmax" and opts["negative"] != "none":
@@ -270,6 +308,16 @@ def cases(grid, build, metal, n):
             extra.append("sigma")
         if opts.get("fusion") == "rrf":
             extra.append("rrf_k")
+        if (
+            not metal
+            and build["codec"] == PQ
+            and refined
+            and family in ("dense", "maxsim")
+            and opts.get("negative", "none") == "none"
+            and opts.get("prune", "none") == "none"
+            and opts["filter"] != "bitset"
+        ):
+            extra.append("rescore_width_z")
         if (
             metal
             and family == "dense"
@@ -409,12 +457,22 @@ def load_real(folder):
 
 
 @contextmanager
-def index_for(data, b, metal):
+def index_for(data, b, metal, *, need_sigma: bool = False):
+    from fast_shared._vpack_osq import OsqIndex
     from fast_shared.refspec_bridge import CompactRetrievalSemanticIndex, write_vpack
     from fast_shared.vpack_compressed import CompressedVPackIndex, write_vpack_v3
     from fast_shared.vpack_ivf import IVFPQ4DIndex, IVFMaxSimIndex
 
     family = b["family"]
+    if b["codec"] in OSQ:
+        idx = OsqIndex.build(
+            data.docs,
+            codec=b["codec"],
+            fwht_seed=b["fwht_seed"],
+            include_rerank_fp16=b["precision"] != "none",
+        )
+        yield idx, int(idx.total_nbytes)
+        return
     opts = {
         k: b[k]
         for k in (
@@ -433,6 +491,14 @@ def index_for(data, b, metal):
         opts["include_rerank_fp16"] = b["precision"] != "none"
     if family.startswith("ivf"):
         cls = IVFMaxSimIndex if data.multi else IVFPQ4DIndex
+        if family == "ivf":
+            if metal:
+                opts["use_metal"] = True
+            else:
+                soar_l = float(b.get("soar_lambda", 0.0))
+                opts["soar_lambda"] = soar_l
+                opts["soar_spill_frac"] = 0.25 if soar_l > 0.0 else 0.0
+                opts["residual_mu_c"] = bool(b.get("residual_mu_c", False))
         idx = cls.build(data.docs, **opts)
         try:
             yield idx, int(idx.total_nbytes)
@@ -445,6 +511,7 @@ def index_for(data, b, metal):
             use_metal=metal,
             e8_fused_encode=b.get("fused", False),
             rerank_precision=None if b["precision"] == "none" else b["precision"],
+            include_sigma_u8=bool(need_sigma and b["codec"] == PQ and b["precision"] != "none" and not metal),
         )
     if family == "rid":
         with TemporaryDirectory() as tmp:
@@ -501,8 +568,28 @@ def prepare(data, index, b, c, metal, mask):
     if "query_bits" in c:
         common["query_bits"] = c["query_bits"]
     if family == "dense":
-        return lambda s: index.search_dense(data.q[s], **common, **cpu, l5_split_r512=c.get("split", False))
+        if b["codec"] in OSQ:
+            refined = b["precision"] != "none"
+            return lambda s: index.search_dense(
+                data.q[s],
+                k=k,
+                rerank_top_r=depth if refined else None,
+                use_rerank=refined,
+                **filters,
+                **cpu,
+            )
+        extra_dense = {}
+        if c.get("rescore_width_z") is not None:
+            extra_dense["rescore_width_z"] = c["rescore_width_z"]
+        if "rerank_on_cpu" in c:
+            extra_dense["rerank_on_cpu"] = c["rerank_on_cpu"]
+        return lambda s: index.search_dense(
+            data.q[s], **common, **cpu, l5_split_r512=c.get("split", False), **extra_dense
+        )
     if family == "maxsim":
+        extra_ms = {}
+        if c.get("rescore_width_z") is not None:
+            extra_ms["rescore_width_z"] = c["rescore_width_z"]
         return lambda s: index.search_maxsim(
             data.q[s],
             **common,
@@ -513,9 +600,14 @@ def prepare(data, index, b, c, metal, mask):
                 if c["negative"] != "none"
                 else {}
             ),
+            **extra_ms,
         )
     if family.startswith("ivf"):
         extra = dict(candidate_docs=c["candidate_docs"]) if data.multi else {}
+        if not data.multi and metal:
+            extra["use_metal"] = True
+            if "rerank_on_cpu" in c:
+                extra["rerank_on_cpu"] = c["rerank_on_cpu"]
         return lambda s: index.search(
             data.q[s],
             top_k=k,
@@ -745,7 +837,8 @@ def run(args, vp):
             t = perf_counter()
             built = False
             try:
-                with index_for(data, b, args.metal) as (index, nbytes):
+                need_sigma = any(z is not None for z in grid.get("rescore_width_z", ()))
+                with index_for(data, b, args.metal, need_sigma=need_sigma) as (index, nbytes):
                     built = True
                     build_s = perf_counter() - t
                     scalar_ids = {}

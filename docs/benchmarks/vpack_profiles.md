@@ -14,13 +14,13 @@ Use `selected` to answer which run met a specific requirement. Use `tradeoffs` t
 | Local retrieval for a language model | dense | 99% | 5 ms | Lowest median time for one lookup |
 | Agent memory | memory | 99% | 1 ms | Lowest median time to append 250 rows across four appends. Require all 100 sampled new IDs to appear in self-searches |
 | Vocabulary resolution | vocabulary | 99.9% | 2 ms | Most correct first choices, zero wrong automatic choices and zero accepted random negatives. Report abstentions |
-| Hybrid keyword and semantic search | hybrid | 99% dense | 20 ms | Highest development ranking quality (nDCG@10). Report test quality separately |
-| Bulk lookup | bulk | 99% | — | Highest sustained queries per second across batches of 16, 64 and 256 |
-| Offline distribution | dense | 95% | 10 ms | Smallest serialized index including reranking data |
-| Filtered search | filtered | 99% eligible | 5 ms | Lowest median time with zero forbidden results. Separate winners for 128, 10,000 and 50,000 eligible rows |
-| Opt-in masked search | filtered | 99% eligible | 5 ms | Compare masks and ID arrays at 10,000 eligible rows separately from ordinary filtered search |
-| High precision | dense, precision | 99.9% | 50 ms | Highest recall. Separate single-vector and multi-vector (MaxSim) results |
-| Million-passage search | large_ivf, large_tune, large_scan | 95%, 99% | 20 ms | Lowest median time at each floor on one index. Compare inverted lists with a compressed full scan |
+| Hybrid keyword and semantic search | hybrid | 99% dense | 20 ms | Highest development ranking quality (nDCG@10). Report test quality separately; also evaluates `web_search` (`packed10` R384 + `MmapTextStore`) |
+| Bulk lookup | bulk | 99% | — | Highest sustained queries per second across batches of 1, 4, 8, 16, 64 and 256 (CPU + Metal, including OSQ, adaptive `z*sigma`, Chimera-UMA and Metal IVF) |
+| Offline distribution | dense | 95% | 10 ms | Smallest serialized index including reranking data (including pure-CPU `osq_2b`/`osq_4b`) |
+| Filtered search | filtered | 99% eligible | 5 ms | Lowest median time with zero forbidden results across dense, OSQ and cardinality-aware IVF/SOAR. Separate winners for 128, 10,000 and 50,000 eligible rows |
+| Opt-in masked search | filtered | 99% eligible | 5 ms | Compare masks and ID arrays at 10,000 eligible rows separately from ordinary filtered search (baseline and adaptive `z*sigma`) |
+| High precision | dense, precision | 99.9% | 50 ms | Highest recall. Separate single-vector and multi-vector (MaxSim, adaptive `z*sigma`, `WARP_SELECT` IVF MaxSim and Metal `TileMaxSim`) results |
+| Million-passage search | large_ivf, large_tune, large_scan, large_disk | 95%, 99% | 20 ms | Lowest median time (and lowest memory footprint separately) at each floor. Compares baseline IVF, SOAR + collinear `mu_c` IVF, Metal IVF + Chimera-UMA, grouped9/OSQ full scans and uncached NVMe `F_NOCACHE` disk rerank |
 
 ## Run on each machine
 
@@ -30,7 +30,7 @@ Use a checkout with the development environment installed. Set `LEGAL_NPZ` to th
 set -e
 out=$(mktemp -d)
 mkdir "$out/runs"
-for group in dense bulk memory filtered vocabulary hybrid large_ivf large_tune large_scan precision
+for group in dense bulk memory filtered vocabulary hybrid large_ivf large_tune large_scan large_disk precision
 do
   .venv/bin/fast-worker run --profile bench --cpu-cores 4 --cpu-threads 4 --quiesce headroom \
     --mem-gb 9 --workload-class cpu_compute --sync none --cwd "$PWD" \
@@ -38,10 +38,14 @@ do
     -- .venv/bin/python scripts/bench_vpack_peers.py profiles --group "$group" \
     --legal "${LEGAL_NPZ:?set LEGAL_NPZ}" --output "$out/runs/$group.json"
 done
-.venv/bin/fast-worker run --profile bench --cpu-cores 4 --cpu-threads 4 --quiesce headroom \
-  --mem-gb 5 --sync none --cwd "$PWD" \
-  -e OMP_NUM_THREADS=4 -e VECLIB_MAXIMUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 \
-  -- .venv/bin/python scripts/bench_vpack_peers.py profiles --group bulk --metal --output "$out/runs/metal.json"
+for group in bulk hybrid precision large_ivf large_scan
+do
+  .venv/bin/fast-worker run --profile bench --cpu-cores 4 --cpu-threads 4 --quiesce headroom \
+    --mem-gb 9 --sync none --cwd "$PWD" \
+    -e OMP_NUM_THREADS=4 -e VECLIB_MAXIMUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 \
+    -- .venv/bin/python scripts/bench_vpack_peers.py profiles --group "$group" --metal \
+    --legal "${LEGAL_NPZ:?set LEGAL_NPZ}" --output "$out/runs/${group}_metal.json"
+done
 
 .venv/bin/python scripts/bench_vpack_peers.py profiles --group report \
   --inputs "$out/runs"/*.json --output "$out/selected.json"
@@ -80,10 +84,11 @@ for start in range(0, len(queries), bulk.batch):
 
 Use `profiles --group list` to print resolved options. Pass `chip="M5"` for the tested base M5 overrides. With no chip the resolver uses the M4 Pro settings. The batch value is a suggestion and does not buffer requests. Explicit Metal requires availability. On CPU use `bulk` without the Metal flag. Choose general R64 for a balance of speed and recall. For `local_rag`, R128 recovered 9,991 of 10,000 reference neighbors on a separate query set. Profiles do not configure the generator.
 
-- Use `interactive`, `agent_memory`, `offline` or `high_precision` for those workloads. For `high_precision_maxsim` supply `doc_offsets` to build and a token matrix to search. No probabilistic pruning is enabled.
-- Pass `documents` and `eligible` to `vpack_profile("filtered", ...)` for the measured 100K filter sizes. Always supply the actual `allow_ids` or `allow_mask` to search. Counts do not grant access. Other sizes use PQ FP16 R64. For repeated searches over a moderate subset, `filtered_fast` selects grouped9 R256 and requests native masked scanning. Pass the filter on every call. It can change results near ties. The existing `filtered` profile retains full refinement for the measured 10K case. Use the profile search method after loading a file because the mask and scan preference are per-request options.
-- For `hybrid`, construct `profile.pipeline(index, bm25_index)` and call its search method with text and vectors. For `vocabulary` pass `**profile.write_kwargs` to `write_vpack` with the actual resource ID mapping and open it with `CompactRetrievalSemanticIndex.from_vpack`. The v3 writer stores the profile depth. For v2, pass `rerank_top_r=profile.depth` when opening. Calibrate acceptance thresholds on real terms. Search over raw vectors returns row IDs.
-- `large` and `large_99` use 128 inverted lists on the million-passage workload. `large_low_memory` uses a grouped9 full scan at R128. Choose it when the measured IVF build peak of about 12.4 GiB is too high. Measured recall on this fixture does not guarantee recall on new data.
+- Use `interactive`, `agent_memory`, `offline` (`osq_4b` zero-rerank, `51.6 MB` at 100K — 2.26× smaller than `binary_i8`) or `high_precision` for those workloads. For `high_precision_maxsim`, supply `doc_offsets` to build and a token matrix to search; Wave 1 enables calibrated adaptive `z=2.5` early-exit (`include_sigma_u8=True`), cutting M4 Pro LegalBench-RAG median latency 1.28× at exact 100.00% recall.
+- Pass `documents` and `eligible` to `vpack_profile("filtered", ...)` for the measured 100K filter sizes. On Apple M5 (`chip="M5"`), 10K-of-100K selects `osq_4b/fp16` R64 (4.3× faster at 100.00% recall). Always supply the actual `allow_ids` or `allow_mask` to search. Counts do not grant access. Other sizes use PQ FP16 R64. For repeated searches over a moderate subset, `filtered_fast` selects grouped9 R256 with native masked scanning and adaptive `z=2.5`. Pass the filter on every call. It can change results near ties.
+- For `bulk` with `metal=True`, Apple M5 (`chip="M5"`) selects `pq4d_c16/fp16` R64 (NAX MMA-escape at `B=256`, 29.2K QPS @ 99.99% recall, while preserving 99.49% at `B=1`); M4 Pro retains `e8q_c4` R192 until paired M4 Pro verification finishes.
+- For `hybrid`, construct `profile.pipeline(index, bm25_index)` and call its search method with text and vectors (Windowed L1-TAAT BM25 MaxScore activates automatically). For `vocabulary` pass `**profile.write_kwargs` to `write_vpack` with the actual resource ID mapping and open it with `CompactRetrievalSemanticIndex.from_vpack`. The v3 writer stores the profile depth. For v2, pass `rerank_top_r=profile.depth` when opening. Calibrate acceptance thresholds on real terms. Search over raw vectors returns row IDs.
+- `large` and `large_99` use 128 inverted lists on CPU (`ivf_pq4d`), and accept `metal=True` to build a streaming `MetalIVFIndex` (`metal_ivf_gw1b`, 1.45× faster at 99% recall on M5 and fitting the 16 GB 80% memory bucket). `large_low_memory` uses a grouped9 full scan at R128. For ultra-low RAM (133 MB resident for 1M 1024-D vectors at 99.91% recall), pair `pq4d_c16` codes with `AdaptiveDiskRerankStore` (`large_disk`). Measured recall on this fixture does not guarantee recall on new data.
 
 ### Web search with a downloadable index
 

@@ -502,3 +502,32 @@ def test_chimera_uma_maxsim_zero_mlx_buffer_and_bit_exact_scores(codec: str) -> 
     assert "rerank_fp16" in idx._mlx_cache
     np.testing.assert_array_equal(ids_ch, ids_gpu)
     assert float(np.max(np.abs(sc_ch - sc_gpu))) <= 1e-3
+
+
+@pytest.mark.skipif(not vp.metal_available(), reason="Apple Metal required")
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "pq4d_c16"])
+def test_metal_ivf_batch_parity_b1_b4_b16_b32_and_total_nbytes(codec: str) -> None:
+    """Verify MetalIVFIndex exposes total_nbytes/num_docs and preserves recall across B=1,4,16,32 (fs-id6i)."""
+    from fast_shared._vpack_ivf_metal import MetalIVFIndex  # noqa: PLC0415
+
+    rng = np.random.default_rng(707)
+    n_docs, dim = 4096, 256
+    # Clustered corpus so many true neighbors share lists and stress per-subwarp Top-M eviction.
+    centers = vp.l2_normalize_f32(rng.standard_normal((32, dim)).astype(np.float32))
+    assign = rng.integers(0, 32, size=n_docs)
+    docs = vp.l2_normalize_f32(centers[assign] + 0.25 * rng.standard_normal((n_docs, dim)).astype(np.float32))
+    queries = vp.l2_normalize_f32(centers[rng.integers(0, 32, size=32)] + 0.25 * rng.standard_normal((32, dim)).astype(np.float32))
+
+    idx = MetalIVFIndex.build(docs, nlist=32, codec=codec, pq_iters=6, include_rerank_fp16=True)
+    assert idx.num_docs == idx.num_vectors == n_docs
+    assert idx.total_nbytes > n_docs * dim * 2  # at least FP16 rerank bytes + codes
+
+    # Reference B=1 top-10 IDs
+    ref_ids = np.vstack([idx.search(queries[i : i + 1], top_k=10, nprobe=16, rerank_k=128)[1] for i in range(32)])
+    for b in (4, 16, 32):
+        got = np.vstack([
+            idx.search(queries[s : s + b], top_k=10, nprobe=16, rerank_k=128)[1]
+            for s in range(0, 32, b)
+        ])
+        overlap = sum(len(set(r.tolist()) & set(g.tolist())) for r, g in zip(ref_ids, got)) / (32 * 10)
+        assert overlap >= 0.995, f"{codec} B={b} diverged from B=1: overlap={overlap:.4f}"
