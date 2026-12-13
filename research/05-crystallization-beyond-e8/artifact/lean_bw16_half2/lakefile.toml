@@ -32,6 +32,9 @@ name = "BW16Half2InnerBallData"
 name = "BW16Half2Spec"
 
 [[lean_lib]]
+name = "BW16Half2CoreSpec"
+
+[[lean_lib]]
 name = "BW16Half2Shells"
 
 [[lean_lib]]
@@ -93,3 +96,42 @@ name = "BW16Half2NatSlices"
 
 [[lean_lib]]
 name = "BW16Half2CanaryVerified"
+
+[[lean_lib]]
+name = "BW16Interior"
+roots = [
+  "BW16InteriorTensorDefs",
+  "BW16InteriorFrame",
+  "BW16InteriorShellRows",
+  "BW16InteriorEnergyDefs",
+  "BW16InteriorFrameDefs",
+  "BW16InteriorWickBase",
+  "BW16InteriorWick2",
+  "BW16InteriorWick4",
+  "BW16InteriorWick6",
+  "BW16InteriorWick",
+  "BW16InteriorMomentDefs",
+  "BW16InteriorPolar",
+  "BW16InteriorDesignBridge",
+  "BW16InteriorMoves",
+  "BW16InteriorOrbits",
+  "BW16InteriorCoverDefs",
+  "BW16InteriorCover8",
+  "BW16InteriorCover12",
+  "BW16InteriorEnergyEight",
+  "BW16InteriorEnergyPairPos",
+  "BW16InteriorEnergyPairNeg",
+  "BW16InteriorEnergyTwelve",
+  "BW16InteriorFrameData",
+  "BW16InteriorDesign",
+  "BW16InteriorPolyDefs",
+  "BW16InteriorSum",
+  "BW16InteriorBound",
+  "BW16InteriorGeometry",
+  "BW16InteriorCosIntervals",
+  "BW16InteriorCos",
+  "BW16InteriorPoly",
+  "BW16InteriorReduction",
+  "BW16InteriorBall",
+  "BW16InteriorWitness",
+]

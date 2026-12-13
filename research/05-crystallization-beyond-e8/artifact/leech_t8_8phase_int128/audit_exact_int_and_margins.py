@@ -29,7 +29,7 @@ assert "mlx" not in sys.modules
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ARTIFACT_DIR = REPO_ROOT / "research" / "05-crystallization-beyond-e8" / "artifact"
-BW16_DIR = REPO_ROOT / "scratch" / "thm_5_bw16_half2"
+DATA_DIR = ARTIFACT_DIR / "data"
 OUT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ARTIFACT_DIR))
 sys.path.insert(0, str(OUT_DIR))

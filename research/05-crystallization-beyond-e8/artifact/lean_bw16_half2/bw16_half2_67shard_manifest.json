@@ -5,7 +5,7 @@
   "orbits_per_shard": 8,
   "total_shards": 67,
   "canary_module": "BW16Half2CertCanary",
-  "canary_file": "scratch/thm_5_bw16_half2/lean4/BW16Half2CertCanary.lean",
+  "canary_file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CertCanary.lean",
   "canary_bytes": 2537876,
   "canary_oids": [
     192,
@@ -32,7 +32,7 @@
   "measured_lean_kb_per_orbit": 1239.2,
   "projected_lean_mb_per_8orbit_shard": 9.68,
   "projected_total_lean_source_mb": 640.2,
-  "inner_ball_data_file": "scratch/thm_5_bw16_half2/lean4/BW16Half2InnerBallData.lean",
+  "inner_ball_data_file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2InnerBallData.lean",
   "shards": [
     {
       "module": "BW16Half2CertS00",

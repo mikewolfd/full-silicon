@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Generate exact Co_0-orbit cache for Leech Lambda_24 on T_8 = (1/8)Lambda_24 / Lambda_24
-into scratch/thm_5_leech_lean4/t8_orbits_cache.npz.
+into t8_orbits_cache.npz in this script's directory.
 
 Replays stage1_t4_t8_orbits.py with identical generator/RNG logic, parallelizing the 31
 read-only Level-3 T_4 -> T_8 fibers across 4 CPU workers (~60s wall, ~280 MiB total RSS).
-STRICTLY pure CPU, ZERO GPU, ZERO mlx, ZERO writes outside scratch/thm_5_leech_lean4/.
+STRICTLY pure CPU, ZERO GPU, ZERO mlx, writing only inside this script's directory.
 """
 import os
 os.environ["OMP_NUM_THREADS"] = "1"
