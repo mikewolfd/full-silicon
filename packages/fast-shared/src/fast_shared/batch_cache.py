@@ -1,8 +1,9 @@
-"""One private Gemma disk store for local, verified batch children.
+"""One private disk prefix store for local, verified batch children.
 
 The gateway admits a ticket into the journal. Only the worker that holds the
-writer lock can expose the store to Gemma. The much shorter metadata lock lets
-the gateway revoke tickets and unlink data even during model loading or close.
+writer lock can expose the store to a prefix-cache-capable model. The much
+shorter metadata lock lets the gateway revoke tickets and unlink data even
+during model loading or close.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from .batch_identity import digest
 from .gpu_queue import acquire_exclusive_fd
 from .batch_journal import JournalError, _private_fd, _sync_dir
 from .batch_resident import GEMMA, _runtime_files
+from .batch_templates import DEFAULT_TEMPLATE, WorkerTemplate, resolve_template, template_for_factory
 
 _ROOT = ".batch-prefix"
 _HASH = re.compile("[0-9a-f]{64}")
@@ -183,11 +185,19 @@ def _files(directory):
     return digest(versions)
 
 
-def _runtime():
+def _pinned_runtime_files(template: WorkerTemplate):
+    try:
+        return _runtime_files(template)
+    except TypeError:
+        return _runtime_files()
+
+
+def _runtime(template: WorkerTemplate | str | None = None):
+    tmpl = resolve_template(template) or DEFAULT_TEMPLATE
     return digest([sys.version, os.uname().release, os.uname().machine,
-                   {str(k): v for k, v in _runtime_files().items()},
+                   {str(k): v for k, v in _pinned_runtime_files(tmpl).items()},
                    {k: v for k, v in os.environ.items()
-                    if k.startswith(("FAST_GEMMA4_", "FAST_SILICON_", "MLX_"))}])
+                    if k.startswith(tmpl.env_prefixes)}])
 
 
 def _begin(root, payload, runtime):
@@ -221,8 +231,9 @@ def open_cache(payload: dict, storage_dir: Path):
     """Wrap model load, generation, close and final identity checks in this lock."""
     root = Path(storage_dir) / _ROOT
     ticket = payload.get("_batch_cache")
-    if (not isinstance(ticket, dict) or payload.get("factory") != GEMMA
-            or payload.get("kind") not in ("chat", "completions")
+    tmpl = template_for_factory(payload.get("factory"))
+    if (not isinstance(ticket, dict) or tmpl is None or not tmpl.supports_prefix_cache
+            or payload.get("kind") not in tmpl.allowed_kinds
             or not _HASH.fullmatch(str(payload.get("_model_sha256")))
             or not _HASH.fullmatch(str(payload.get("_model_stamp")))
             or not root.exists()):
@@ -232,7 +243,7 @@ def open_cache(payload: dict, storage_dir: Path):
     with ExitStack() as locks:
         overrides = None
         if locks.enter_context(_lock(root, writer=True)):
-            runtime = _runtime()
+            runtime = _runtime(tmpl)
             with _lock(root):
                 overrides = _begin(root, payload, runtime)
         if not overrides:
@@ -255,7 +266,7 @@ def open_cache(payload: dict, storage_dir: Path):
         token = disk_lease.set(available)
         try:
             yield overrides
-            if runtime != _runtime():
+            if runtime != _runtime(tmpl):
                 raise RuntimeError("Runtime changed during batch cache use")
             success = True
         finally:

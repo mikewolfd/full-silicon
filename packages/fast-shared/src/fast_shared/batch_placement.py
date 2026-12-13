@@ -1,4 +1,4 @@
-"""Opt-in dispatch to a fixed, trusted installed Gemma runner."""
+"""Opt-in dispatch to a fixed, trusted installed model runner."""
 
 from __future__ import annotations
 
@@ -18,9 +18,16 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .batch_identity import _file_hash, _version, digest, model_proof
-from .batch_resident import GEMMA
+from .batch_templates import (
+    DEFAULT_TEMPLATE,
+    WorkerTemplate,
+    resolve_template,
+    template_for_factory,
+    template_for_model,
+)
 
-OPTIONS = {"local_files_only": True, "warmup": False}
+GEMMA = DEFAULT_TEMPLATE.factory
+OPTIONS = DEFAULT_TEMPLATE.options
 RUNNER = ["python", "-I", "-m", "fast_shared.worker_bridge"]
 OUTPUT = "chunk_out.json"
 
@@ -92,31 +99,46 @@ def connect(url, token_file, state_dir):
     return client
 
 
-def runtime_digest():
+def runtime_digest(template: WorkerTemplate | str | None = None):
     """Compare installed sources and native code by content, independent of install paths."""
+    tmpl = resolve_template(template) or DEFAULT_TEMPLATE
     files = {}
-    for name in ("fast_shared", "fast_worker", "fast_gemma4", "mlx", "tokenizers"):
-        for location in find_spec(name).submodule_search_locations:
+    for name in tmpl.runtime_modules:
+        spec = find_spec(name)
+        if spec is None or not spec.submodule_search_locations:
+            raise ValueError(f"Missing runtime module for approved placement: {name}")
+        for location in spec.submodule_search_locations:
             for path in Path(location).rglob("*"):
                 if path.suffix in (".py", ".so", ".dylib", ".metallib"):
                     key = name + "/" + str(path.relative_to(location))
                     files[key] = _file_hash(path, _version(path.stat()))
-    packages = ("fast-shared", "fast-gemma4", "fast-worker", "mlx", "mlx-metal", "tokenizers", "numpy")
-    versions = {p: metadata.version(p) for p in packages}
+    versions = {p: metadata.version(p) for p in tmpl.runtime_packages}
     # Reservation paths identify this process on its own host. verify_lease
     # checks them directly, independently of portable inference settings.
     local = {"FAST_SILICON_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_PATH", "FAST_SILICON_GPU_LOCK_HELD_PATH"}
     policy = {k: v for k, v in os.environ.items()
-              if k not in local and k.startswith(("FAST_GEMMA4_", "FAST_SILICON_", "MLX_"))}
-    return digest([platform.machine(), sys.version, files, versions, policy, GEMMA, OPTIONS])
+              if k not in local and k.startswith(tmpl.env_prefixes)}
+    return digest([platform.machine(), sys.version, files, versions, policy, tmpl.factory, tmpl.options])
 
 
-def probe_child(node, challenge):
+def placement_for_target(placement_opt: dict, factory: str) -> dict:
+    """Resolve the chunk-level `_placement` binding from single- or multi-model journal options."""
+    node = placement_opt.get("node")
+    runtimes = placement_opt.get("runtimes")
+    if isinstance(runtimes, dict):
+        return {"node": node, "runtime": runtimes.get(digest(factory), "")}
+    return {"node": node, "runtime": placement_opt.get("runtime", "")}
+
+
+def probe_child(node, challenge, template_id: str = DEFAULT_TEMPLATE.model_id):
     from fast_worker.protected import verify_lease
 
+    tmpl = template_for_model(template_id)
+    if tmpl is None or not tmpl.supports_protected_placement:
+        raise ValueError("Unsupported approved placement model template")
     job, node, fence = verify_lease(node)
-    proof = dict(job=job, node=node, fence=fence, challenge=challenge, runtime=runtime_digest(),
-                 model=model_proof(GEMMA, OPTIONS)[0])
+    proof = dict(job=job, node=node, fence=fence, challenge=challenge, runtime=runtime_digest(tmpl),
+                 model=model_proof(tmpl.factory, tmpl.options)[0])
     verify_lease(node)
     with Path(OUTPUT).open("x", encoding="utf-8") as stream:
         json.dump(proof, stream)
@@ -155,14 +177,21 @@ def preflight(client, node, target, payload, recovery, cancel):
     from fast_worker.models import JobSpec, TERMINAL_JOB_STATES
     from .batch_worker import RecoveryPending, _execution_digest
 
-    if (target.profile != "gpu" or target.factory != GEMMA or target.factory_kwargs != OPTIONS
-            or payload.get("model_name") != "gemma4" or not payload.get("_model_sha256")
-            or payload.get("kind") not in ("chat", "completions") or "chunk_sizes" in payload):
-        raise ValueError("Only standard offline Gemma generation supports approved placement")
+    tmpl = template_for_factory(target.factory)
+    if (tmpl is None or not tmpl.supports_protected_placement
+            or target.profile != tmpl.profile or target.factory != tmpl.factory
+            or target.factory_kwargs != tmpl.options
+            or payload.get("model_name") != tmpl.model_id or not payload.get("_model_sha256")
+            or payload.get("kind") not in tmpl.allowed_kinds or "chunk_sizes" in payload):
+        raise ValueError("Only standard offline approved model templates support approved placement")
     check_install(client, node)
     challenge = uuid.uuid4().hex
+    probe_cmd = [*RUNNER, "--probe-batch-model", "--protected-node=" + node]
+    if tmpl.model_id != DEFAULT_TEMPLATE.model_id:
+        probe_cmd.append("--template=" + tmpl.model_id)
+    probe_cmd.append("--challenge=" + challenge)
     spec = JobSpec.from_profile(
-        "gpu", cmd=[*RUNNER, "--probe-batch-model", "--protected-node=" + node, "--challenge=" + challenge],
+        tmpl.profile, cmd=probe_cmd,
         protected_node_id=node, require={"node_id": node}, prefer={"node_id": node},
         quiesce="none", sync_mode="none", python_mode="none", retries=0, retry_on_lease_loss=False,
         preemptible=False, rerun_on_contention=0, timeout_sec=120, artifacts=[OUTPUT],

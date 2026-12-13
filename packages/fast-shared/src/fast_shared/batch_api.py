@@ -609,9 +609,10 @@ class BatchManager:
                     and _permits_storage(body))
 
     def evict_batch_cache(self, mid, headers):
-        from .batch_resident import GEMMA
+        from .batch_templates import template_for_factory
         target = self.model_batch_targets.get(mid)
-        if target and target.factory == GEMMA and self.cache_allowed(headers, {}):
+        tmpl = template_for_factory(target.factory) if target else None
+        if tmpl and tmpl.supports_prefix_cache and self.cache_allowed(headers, {}):
             self.invalidate_cache()
             return True
         return False
@@ -643,11 +644,34 @@ class BatchManager:
     def _admit(self, job, now, items, input_id, identity, headers, request):
         self._expire_terminal()
         opts = {}
+        endpoint = getattr(job, "endpoint", None)
         node = self.approved_node
         if node:
             from .batch_placement import runtime_digest
-            opts["placement"] = {"node": node, "runtime": runtime_digest()}
-        endpoint = getattr(job, "endpoint", None)
+            from .batch_templates import template_for_factory
+
+            resolve = self._resolve_emb_target if endpoint == "/v1/embeddings" else self._resolve_chat_target
+            seen_names: set[str | None] = set()
+            runtimes: dict[str, str] = {}
+            for item in items:
+                requested = (item.get("body") or item.get("params") or {}).get("model")
+                name = requested if isinstance(requested, str) else None
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
+                mid, obj, _ = resolve(name)
+                target = self._resolve_chunk_target(mid, obj) if obj is not None else None
+                tmpl = template_for_factory(target.factory) if target is not None else None
+                if tmpl is not None and tmpl.supports_protected_placement:
+                    fkey = digest(tmpl.factory)
+                    if fkey not in runtimes:
+                        runtimes[fkey] = runtime_digest(tmpl)
+            if len(runtimes) == 1:
+                opts["placement"] = {"node": node, "runtime": next(iter(runtimes.values()))}
+            elif len(runtimes) > 1:
+                opts["placement"] = {"node": node, "runtimes": runtimes}
+            else:
+                opts["placement"] = {"node": node, "runtime": ""}
         if endpoint:
             opts.update(endpoint=endpoint, metadata=job.metadata)
             if endpoint == "/v1/responses":
@@ -1040,18 +1064,21 @@ class BatchManager:
             if resumed and target is None:
                 raise RecoveryPending("Cannot resume without the original target")
             if (resumed or client is not None) and target is not None:
-                from .batch_resident import GEMMA
+                from .batch_placement import placement_for_target
+                from .batch_templates import template_for_factory
                 model = self._verified_model(job, model_id)
                 options = job.progress.record.options if job.progress else {}
                 ticket = options.get("batch_cache")
+                tmpl = template_for_factory(target.factory)
                 raw_out = self.fast_worker_executor.run_chunk(
                     batch_id=job.batch_id,
                     model_id=model_id,
                     target=target,
                     chunk_payload={
                         **({"chunk_sizes": sizes} if len(sizes) > 1 else {}),
-                        **({"_placement": options["placement"]} if "placement" in options else {}),
-                        **({"_batch_cache": ticket} if ticket and target.factory == GEMMA else {}),
+                        **({"_placement": placement_for_target(options["placement"], target.factory)}
+                           if "placement" in options else {}),
+                        **({"_batch_cache": ticket} if ticket and tmpl and tmpl.supports_prefix_cache else {}),
                         "kind": kind,
                         "factory": target.factory,
                         **(model.worker_fields() if model else {}),
@@ -1094,13 +1121,17 @@ class BatchManager:
             if resumed and target is None:
                 raise RecoveryPending("Cannot resume without the original target")
             if (resumed or client is not None) and target is not None:
+                from .batch_placement import placement_for_target
                 model = self._verified_model(job, model_id)
+                options = job.progress.record.options if job.progress else {}
                 raw_out = self.fast_worker_executor.run_chunk(
                     batch_id=job.batch_id,
                     model_id=model_id,
                     target=target,
                     chunk_payload={
                         **({"chunk_sizes": sizes} if len(sizes) > 1 else {}),
+                        **({"_placement": placement_for_target(options["placement"], target.factory)}
+                           if "placement" in options else {}),
                         "kind": "embeddings",
                         "factory": target.factory,
                         **(model.worker_fields() if model else {}),

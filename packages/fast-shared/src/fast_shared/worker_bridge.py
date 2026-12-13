@@ -516,12 +516,14 @@ class FastWorkerBatchExecutor:
             if cache_node:
                 from .batch_identity import digest
                 cmd.append("--cache-node=" + digest(cache_node))
-            if (resident_stamp and self.resident_scope and not remote and target.profile == "gpu"
+            if (resident_stamp and self.resident_scope and not remote
                     and isinstance(require.get("node_id"), str) and require["node_id"]):
-                from .batch_resident import GEMMA
+                from .batch_templates import template_for_factory
                 from .batch_identity import digest
 
-                if (target.factory == GEMMA and not target.factory_kwargs.get("prefix_disk_dir")
+                tmpl = template_for_factory(target.factory)
+                if (tmpl is not None and tmpl.supports_resident and target.profile == tmpl.profile
+                        and not target.factory_kwargs.get("prefix_disk_dir")
                         and (self.allow_resident is None or self.allow_resident())):
                     key = digest([self.resident_scope, resident_stamp, model_id, require])
                     cmd.append("--resident-key=" + digest(require["node_id"])[:32] + key[:32])
@@ -706,14 +708,20 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
     """Run a single chunk or a bounded group under one worker reservation."""
     if protected_node:
         from fast_worker.protected import verify_lease
-        from .batch_placement import OPTIONS, runtime_digest
+        from .batch_placement import runtime_digest
         verify_lease(protected_node)
     payload = json.loads(input_path.read_text(encoding="utf-8"))
+    from .batch_templates import template_for_factory
+
+    spec = str(payload.get("factory") or "")
+    tmpl = template_for_factory(spec)
     if protected_node or "_placement" in payload:
-        from .batch_resident import GEMMA
         if (not protected_node or not verified or resident or grouped or "_batch_cache" in payload
-                or payload["factory"] != GEMMA or payload["factory_kwargs"] != OPTIONS
-                or payload["_placement"] != {"node": protected_node, "runtime": runtime_digest()}):
+                or tmpl is None or not tmpl.supports_protected_placement
+                or payload.get("kind") not in tmpl.allowed_kinds
+                or payload.get("model_name") != tmpl.model_id
+                or payload["factory"] != tmpl.factory or payload["factory_kwargs"] != tmpl.options
+                or payload["_placement"] != {"node": protected_node, "runtime": runtime_digest(tmpl)}):
             raise ValueError("Unverified installed runner")
     if grouped != ("chunk_sizes" in payload):
         raise ValueError("Batch runner mode does not match input chunk sizes")
@@ -727,7 +735,6 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
     chunks = split_chunks(payload)
     from .batch_identity import load_engine, verify_factory
 
-    spec = str(payload.get("factory") or "")
     kwargs = dict(payload.get("factory_kwargs") or {})
     stamp = payload.get("_model_stamp")
     if protected_node:
@@ -739,9 +746,12 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
     else:
         current = verify_factory(spec, kwargs, stamp, payload.get("_model_sha256"))
     if resident is not None:
-        from .batch_resident import GEMMA, reset
-        if spec != GEMMA or not verified:
+        from .batch_resident import reset
+        if tmpl is None or not tmpl.supports_resident or not verified:
             raise ValueError("Unsupported resident factory")
+        pin_fn = getattr(resident, "pin_runtime", None)
+        if callable(pin_fn):
+            pin_fn(tmpl)
     factory = _import_factory(spec)
     if deadline is not None and time.time() >= deadline:
         raise TimeoutError("batch expired before model load")
@@ -763,7 +773,7 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
         fresh = dict(kwargs)
         fresh.pop("prefix_disk_dir", None)
         engine = (load_engine(factory, {**fresh, **overrides}, current) if resident is None
-                  else resident.acquire(factory, kwargs, current))
+                  else resident.acquire(factory, kwargs, current, template=tmpl))
         started = time.monotonic() if resident is not None else 0.0
         try:
             verify_factory(spec, kwargs, current)
@@ -782,7 +792,7 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
         finally:
             if resident is not None:
                 resident.generation_sec = time.monotonic() - started
-                reset(engine)
+                reset(engine, template=tmpl)
             close_fn = getattr(engine, "close", None)
             if resident is None and callable(close_fn):
                 try:
@@ -809,7 +819,7 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
         if deadline is not None and time.time() >= deadline:
             raise TimeoutError("batch expired before publishing results")
         if protected_node:
-            if runtime_digest() != payload["_placement"]["runtime"]:
+            if runtime_digest(tmpl) != payload["_placement"]["runtime"]:
                 raise ValueError("Runner changed during generation")
             verify_lease(protected_node)
         os.replace(tmp_path, output_path)
@@ -828,6 +838,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--probe-batch-model", action="store_true")
     parser.add_argument("--protected-node", help=argparse.SUPPRESS)
     parser.add_argument("--cache-node", help=argparse.SUPPRESS)
+    parser.add_argument("--template", default="gemma4", help=argparse.SUPPRESS)
     parser.add_argument("--challenge", help=argparse.SUPPRESS)
     parser.add_argument("--input", help="Input chunk spec JSON path")
     parser.add_argument("--output", help="Output chunk result JSON path")
@@ -840,7 +851,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .batch_placement import probe_child
         if not args.challenge or not args.protected_node or args.input or args.output or args.resident_key:
             parser.error("Expected a no-input protected model probe")
-        probe_child(args.protected_node, args.challenge)
+        probe_child(args.protected_node, args.challenge, template_id=args.template)
         return 0
     if not args.input or not args.output or (args.protected_node and args.resident_key):
         parser.error("Expected input and output for a single batch execution mode")

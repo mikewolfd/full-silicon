@@ -1,4 +1,4 @@
-"""Private, agent-owned Gemma batch runner. No public socket or prompt cache."""
+"""Private, agent-owned resident batch runner for vetted model templates."""
 from __future__ import annotations
 
 import json
@@ -10,48 +10,54 @@ import socket
 import threading
 import time
 
-GEMMA = "fast_gemma4.engine:FastGemma4Engine"
+from .batch_templates import (
+    DEFAULT_TEMPLATE,
+    WorkerTemplate,
+    disable_tokenizer_cache,
+    reset_engine,
+    resolve_template,
+)
+
+GEMMA = DEFAULT_TEMPLATE.factory
+_CORE_RUNTIME_MODULES = ("fast_worker", "fast_shared", "mlx")
 
 
-def reset(engine):
+def reset(engine, template: WorkerTemplate | str | None = None):
     """A failed reset discards the process before any further claim."""
-    if engine.prefix_disk_store is not None:
-        raise ValueError("Resident execution forbids a disk cache")
-    engine.clear_prefix_cache()
-    engine.clear_session_drafters()
-    engine._grammar_cache.clear()
-    cache = getattr(getattr(engine.model, "remapper", None), "_fallback_cache", None)
-    if cache is not None:
-        cache.clear()
-    engine._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": 0}
-    stats = engine.prefix_tree_stats()
-    if (any(stats[k] for k in ("bytes_held", "snapshot_count", "node_count", "seen_first_chunks",
-                                    "header_bytes_held", "header_entries"))
-            or engine._session_drafters or engine._ephemeral_suffix_drafter is not None
-            or engine._ane_workers or engine._ane_rings or engine._b1_slot_cache_buf is not None):
-        raise RuntimeError("Resident engine retained request state")
+    tmpl = resolve_template(template) or DEFAULT_TEMPLATE
+    reset_engine(engine, tmpl)
 
 
 class Model:
     def __init__(self):
-        self.engine = self.stamp = None
+        self.engine = self.stamp = self.template = self.factory_spec = self.kwargs = self.runtime = None
         self.load_sec = self.generation_sec = 0.0
 
-    def acquire(self, factory, kwargs, stamp):
+    def pin_runtime(self, template: WorkerTemplate | str | None = None):
+        tmpl = resolve_template(template) or DEFAULT_TEMPLATE
+        if self.runtime is None:
+            self.runtime = _runtime_files(tmpl)
+            self.template = tmpl
+        elif self.template is not None and tmpl.factory != self.template.factory:
+            raise ValueError("Resident model changed")
+        return self.runtime
+
+    def acquire(self, factory, kwargs, stamp, *, template: WorkerTemplate | str | None = None):
         from .batch_identity import load_engine
-        if not stamp or kwargs.get("prefix_disk_dir"):
+        tmpl = resolve_template(template) or DEFAULT_TEMPLATE
+        if not stamp or kwargs.get("prefix_disk_dir") or not tmpl.supports_resident:
             raise ValueError("Missing private model identity")
         if self.engine is None:
             start = time.monotonic()
             self.engine = load_engine(factory, kwargs, stamp)
-            # Tokenizers' BPE memoization also holds prompt fragments.
-            tokenizer = self.engine.tokenizer.backend.model
-            tokenizer._resize_cache(0)
-            tokenizer._clear_cache()
+            # Tokenizers' BPE/Unigram memoization can hold prompt fragments.
+            disable_tokenizer_cache(self.engine, tmpl)
+            self.template = tmpl
+            self.factory_spec = tmpl.factory
             self.kwargs = kwargs
             self.stamp = stamp
             self.load_sec = time.monotonic() - start
-        elif stamp != self.stamp:
+        elif stamp != self.stamp or tmpl.factory != self.factory_spec:
             raise ValueError("Resident model changed")
         else:
             self.load_sec = 0.0
@@ -63,13 +69,15 @@ def _version(path):
     return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
-def _runtime_files():
+def _runtime_files_for_modules(modules):
     """Pin source and native files, including packages loaded lazily."""
     from importlib.util import find_spec
 
     files = {}
-    for name in ("fast_worker", "fast_shared", "fast_gemma4", "mlx", "tokenizers"):
+    for name in modules:
         spec = find_spec(name)
+        if spec is None or not spec.submodule_search_locations:
+            raise RuntimeError(f"Missing runtime module for resident execution: {name}")
         for root in spec.submodule_search_locations:
             for path in Path(root).rglob("*"):
                 if path.suffix in (".py", ".so", ".dylib", ".metallib"):
@@ -77,8 +85,14 @@ def _runtime_files():
     return files
 
 
-def _verify_runtime(runtime):
-    if _runtime_files() != runtime:
+def _runtime_files(template: WorkerTemplate | str | None = None):
+    """Pin source and native files for one worker template."""
+    tmpl = resolve_template(template) or DEFAULT_TEMPLATE
+    return _runtime_files_for_modules(tmpl.resident_runtime_modules)
+
+
+def _verify_runtime(runtime, template: WorkerTemplate | str | None = None):
+    if _runtime_files(template) != runtime:
         raise RuntimeError("Runtime changed during resident execution")
 
 
@@ -132,7 +146,7 @@ def serve(fd, key, execute):
     threading.Thread(target=receive, daemon=True).start()
     threading.Thread(target=watch, daemon=True).start()
     model = Model()
-    runtime = _runtime_files()
+    core_runtime = _runtime_files_for_modules(_CORE_RUNTIME_MODULES)
     while True:
         task = tasks.get()
         env = task["env"]
@@ -148,8 +162,9 @@ def serve(fd, key, execute):
         reused = model.engine is not None
         if reused:
             from .batch_identity import model_proof
-            if (runtime != _runtime_files()
-                    or model_proof(GEMMA, model.kwargs, content=False)[1] != model.stamp):
+            if (core_runtime != _runtime_files_for_modules(_CORE_RUNTIME_MODULES)
+                    or model.runtime != _runtime_files(model.template)
+                    or model_proof(model.factory_spec, model.kwargs, content=False)[1] != model.stamp):
                 # No input opened or execution marker created for this claim.
                 # Even a byte-identical restore needs fresh memory mappings.
                 channel.sendall(json.dumps({"job_id": job, "fence": int(env["FAST_WORKER_FENCING_TOKEN"]),
@@ -159,7 +174,11 @@ def serve(fd, key, execute):
                 resident=model)
         reply = {"job_id": job, "fence": int(env["FAST_WORKER_FENCING_TOKEN"]), "reused": reused,
                  "load_sec": model.load_sec, "generation_sec": model.generation_sec}
-        _verify_runtime(runtime)
+        if core_runtime != _runtime_files_for_modules(_CORE_RUNTIME_MODULES):
+            raise RuntimeError("Runtime changed during resident execution")
+        if model.runtime is None or model.template is None:
+            raise RuntimeError("Missing resident runtime baseline")
+        _verify_runtime(model.runtime, model.template)
         with guard:
             if time.monotonic() >= until:
                 abort()

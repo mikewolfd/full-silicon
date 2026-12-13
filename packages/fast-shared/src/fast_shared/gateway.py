@@ -81,6 +81,11 @@ class ModelSpec:
     batch_require: dict[str, Any] | None = None
     setup_hint: str = ""
 
+    def worker_template(self) -> Any | None:
+        from .batch_templates import template_for_factory
+
+        return template_for_factory(self.factory)
+
     def all_aliases(self) -> tuple[str, ...]:
         out: list[str] = [self.model_id]
         if ":" not in self.model_id:
@@ -1181,12 +1186,14 @@ def _add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--allow-downloads", action="store_true", help="Allow lazy workers to fetch missing HF weights")
     p.add_argument("--prefix-disk-dir", default=None, help="Optional L2 PrefixDiskStore root directory")
     p.add_argument("--prefix-disk-budget-mb", type=int, default=2048, help="Per-model PrefixDiskStore budget in MiB")
-    p.add_argument("--batch-cache-token-file", help="Enable private Gemma batch prefix reuse with a bearer token")
-    p.add_argument("--batch-approved-node", help="Pin durable Gemma batches to this installed, verified node")
+    p.add_argument("--batch-cache-token-file",
+                   help="Enable private batch prefix reuse with a bearer token for prefix-cache-capable models")
+    p.add_argument("--batch-approved-node",
+                   help="Pin durable batches for built-in model templates to this installed, verified node")
     p.add_argument("--batch-trust-coordinator", action="store_true",
                    help="Authorize prompt transfer to the coordinator and trust all its bearer holders")
     p.add_argument("--batch-resident", action="store_true",
-                   help="Allow an opted-in local fast-worker agent to reuse Gemma 4 between durable jobs")
+                   help="Allow an opted-in local fast-worker agent to reuse vetted models between durable jobs")
     p.add_argument("--batch-job-views", action="store_true", help="Enable private loopback batch job pages")
     p.add_argument("--batch-concurrency", type=int, choices=(1, 2), default=1, help="Maximum active durable batches")
     p.add_argument("--batch-chunks-per-job", type=int, choices=(1, 2, 4), default=1,
