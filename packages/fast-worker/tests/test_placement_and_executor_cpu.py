@@ -2313,7 +2313,8 @@ def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
 
     monkeypatch.setattr(executor_mod.subprocess, "Popen", _spy_popen)
 
-    # Background daemon threads actively churning Python locks, allocator, JSON, and logging.
+    # Background daemon threads actively exercising Python locks, allocator, JSON, and logging
+    # (yielding briefly so Linux /proc monitor threads are not GIL-starved on small CI runners).
     stop_churn = threading.Event()
     churn_lock = threading.Lock()
 
@@ -2324,6 +2325,7 @@ def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
             json.loads(payload)
             with churn_lock:
                 n += 1
+            time.sleep(0.001)
 
     churn_threads = [
         threading.Thread(target=_churn_worker, args=(i,), daemon=True) for i in range(4)
@@ -2347,6 +2349,7 @@ def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
         results_lock = threading.Lock()
 
         def _launch_one(i: int) -> None:
+            handle: RunningProcessHandle | None = None
             try:
                 out_json = tmp_path / f"placed_{i}.json"
                 log_path = tmp_path / f"placed_{i}.log"
@@ -2371,6 +2374,13 @@ def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
             except BaseException as exc:
                 with results_lock:
                     errors.append(exc)
+            finally:
+                if handle is not None and handle.is_running:
+                    handle.cancel(reason="test_cleanup")
+                    try:
+                        handle.wait(timeout=5.0)
+                    except Exception:
+                        pass
 
         launch_threads = [threading.Thread(target=_launch_one, args=(i,)) for i in range(num_jobs)]
         for t in launch_threads:
@@ -2595,6 +2605,193 @@ def test_stalled_pre_exec_launch_cancellation_leaves_no_surviving_child_fs_badk(
     assert rec2.state == "succeeded"
     assert "recovered" in (tmp_path / f"after_cancel_{after_setsid}.log").read_text(encoding="utf-8")
     assert all(v == 0 for v in alloc.in_use_counts().values())
+
+
+def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qxd(
+    tmp_path: Path,
+) -> None:
+    """fs-1qxd: fake-clock tests separate child wall-clock failure from long/short worker timeout while paused."""
+    from fast_worker.cli import _format_job_eta_live, _format_paused_failure_warning
+
+    class _FakeClock:
+        def __init__(self, clock_file: Path, mono: float = 1000.0, wall: float = 1700000000.0) -> None:
+            self._lock = threading.Lock()
+            self._clock_file = clock_file
+            self._mono = mono
+            self._wall = wall
+            self._write_wall()
+
+        def _write_wall(self) -> None:
+            tmp = self._clock_file.with_suffix(".tmp")
+            tmp.write_text(f"{self._wall:.6f}", encoding="utf-8")
+            os.replace(tmp, self._clock_file)
+
+        def monotonic(self) -> float:
+            with self._lock:
+                return self._mono
+
+        def time(self) -> float:
+            with self._lock:
+                return self._wall
+
+        def advance(self, seconds: float) -> None:
+            with self._lock:
+                self._mono += seconds
+                self._wall += seconds
+                self._write_wall()
+
+    # 1. Child internal 240s wall-clock deadline fails after 6 scheduler pauses (840s paused + 120s exec)
+    #    well below the 2400s worker deadline.
+    clock_file = tmp_path / "wall_clock.txt"
+    ready_file = tmp_path / "child_ready.txt"
+    go_file = tmp_path / "child_go.txt"
+    clock_a = _FakeClock(clock_file)
+    exec_a = JobExecutor(monotonic_fn=clock_a.monotonic, time_fn=clock_a.time)
+    child_code = (
+        "import pathlib, sys, time\n"
+        "cf, rf, gf = map(pathlib.Path, sys.argv[1:4])\n"
+        "t0 = float(cf.read_text())\n"
+        "rf.write_text('ready')\n"
+        "while not gf.exists():\n"
+        "    time.sleep(0.01)\n"
+        "elapsed = float(cf.read_text()) - t0\n"
+        "sys.exit(1 if elapsed > 240.0 else 0)\n"
+    )
+    handle_a = exec_a.launch(
+        ExecutionSpec(
+            job_id="fs-1qxd-child-deadline",
+            cmd=[sys.executable, "-c", child_code, str(clock_file), str(ready_file), str(go_file)],
+            cwd=str(tmp_path),
+            pausable=True,
+            timeout_sec=2400.0,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "child_deadline.log"),
+        )
+    )
+    try:
+        deadline_ready = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < deadline_ready:
+            time.sleep(0.01)
+        assert ready_file.exists()
+
+        # 6 pauses totaling 840s (14m) with 120s active execution -> 960s child wall time (>240s).
+        for _ in range(6):
+            clock_a.advance(20.0)
+            assert handle_a.pause() is True
+            clock_a.advance(140.0)
+            assert handle_a.resume() is True
+
+        go_file.write_text("go", encoding="utf-8")
+        rec_a = handle_a.wait(timeout=5.0)
+    finally:
+        if handle_a.is_running:
+            handle_a.cancel()
+            handle_a.wait(timeout=5.0)
+
+    assert rec_a.state == "failed"
+    assert rec_a.exit_code == 1
+    assert rec_a.failure_reason == "exit_code_1"
+    assert rec_a.duration_s == pytest.approx(960.0, abs=0.1)
+    assert rec_a.paused_count == 6
+    assert rec_a.paused_s == pytest.approx(840.0, abs=0.1)
+    assert rec_a.exec_duration_s == pytest.approx(120.0, abs=0.1)
+    assert rec_a.paused_at_exit is False
+
+    # CLI failure view surfaces scheduler pause duration and warns about child wall clocks.
+    fake_failed_job = type(
+        "_JobView",
+        (),
+        {
+            "state": "failed",
+            "phase": None,
+            "contended_midrun": False,
+            "receipt": {
+                "duration_sec": rec_a.duration_s,
+                "exec_duration_sec": rec_a.exec_duration_s,
+                "paused_sec": rec_a.paused_s,
+                "paused_count": rec_a.paused_count,
+                "timed_out_while_paused": rec_a.paused_at_exit,
+            },
+        },
+    )()
+    warn_txt = _format_paused_failure_warning(fake_failed_job)
+    assert warn_txt is not None
+    assert "exec=120.0s" in warn_txt
+    assert "scheduler_paused=840.0s across 6 pauses" in warn_txt
+    assert "omit --pausable" in warn_txt
+    assert _format_job_eta_live(fake_failed_job, None) == warn_txt
+
+    # 2. Long worker wall-clock deadline while paused (1872.7s exec + 527.4s across 11 pauses vs 2400s).
+    clock_b = _FakeClock(tmp_path / "wall_clock_b.txt")
+    exec_b = JobExecutor(monotonic_fn=clock_b.monotonic, time_fn=clock_b.time)
+    handle_b = exec_b.launch(
+        ExecutionSpec(
+            job_id="fs-1qxd-long-worker-deadline",
+            cmd=[sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=str(tmp_path),
+            pausable=True,
+            timeout_sec=2400.0,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "long_worker_deadline.log"),
+        )
+    )
+    try:
+        for _ in range(10):
+            clock_b.advance(170.0)
+            assert handle_b.pause() is True
+            clock_b.advance(48.0)
+            assert handle_b.resume() is True
+        clock_b.advance(172.7)
+        assert handle_b.pause() is True
+        clock_b.advance(47.4)
+        rec_b = handle_b.wait(timeout=5.0)
+    finally:
+        if handle_b.is_running:
+            handle_b.cancel()
+            handle_b.wait(timeout=5.0)
+
+    assert rec_b.state == "timed_out"
+    assert rec_b.failure_reason == "timed_out"
+    assert rec_b.paused_count == 11
+    assert rec_b.paused_s == pytest.approx(527.4, abs=0.1)
+    assert rec_b.exec_duration_s == pytest.approx(1872.7, abs=0.1)
+    assert rec_b.paused_at_exit is True
+
+    # 3. Short worker wall-clock deadline while suspended (7.368s exec + 52.672s across 2 pauses vs 60s).
+    clock_c = _FakeClock(tmp_path / "wall_clock_c.txt")
+    exec_c = JobExecutor(monotonic_fn=clock_c.monotonic, time_fn=clock_c.time)
+    handle_c = exec_c.launch(
+        ExecutionSpec(
+            job_id="fs-1qxd-short-worker-deadline",
+            cmd=[sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=str(tmp_path),
+            pausable=True,
+            timeout_sec=60.0,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "short_worker_deadline.log"),
+        )
+    )
+    try:
+        clock_c.advance(4.0)
+        assert handle_c.pause() is True
+        clock_c.advance(25.0)
+        assert handle_c.resume() is True
+        clock_c.advance(3.368)
+        assert handle_c.pause() is True
+        clock_c.advance(27.672)
+        rec_c = handle_c.wait(timeout=5.0)
+    finally:
+        if handle_c.is_running:
+            handle_c.cancel()
+            handle_c.wait(timeout=5.0)
+
+    assert rec_c.state == "timed_out"
+    assert rec_c.failure_reason == "timed_out"
+    assert rec_c.paused_count == 2
+    assert rec_c.paused_s == pytest.approx(52.672, abs=0.05)
+    assert rec_c.exec_duration_s == pytest.approx(7.368, abs=0.05)
+    assert rec_c.paused_at_exit is True
+
 
 
 

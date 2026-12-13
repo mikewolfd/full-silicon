@@ -7106,6 +7106,172 @@ def test_agent_recovers_from_stalled_pre_exec_timeout_and_cancellation_fs_badk(
         agent.shutdown(grace_sec=1.0)
 
 
+def test_documented_non_pausable_cpu_job_waits_for_admission_and_never_suspends_fs_1qxd(
+    tmp_path: Path,
+) -> None:
+    """fs-1qxd: documented non-pausable CPU invocation waits on strict reservation and is never SIGSTOP-paused."""
+    from fast_worker import cli
+    from fast_worker.store import StateStore
+
+    parser = cli.build_parser()
+    # 1. Verify both explicit --no-pausable and default --profile cpu keep pausable=False.
+    args_explicit = parser.parse_args(
+        ["run", "--profile", "cpu", "--no-pausable", "--cpu-cores", "4", "--", "echo", "ok"]
+    )
+    spec_explicit = cli._build_job_spec(args_explicit, ["echo", "ok"])
+    assert spec_explicit.pausable is False
+    assert spec_explicit.cpu_cores == 4
+
+    args_default = parser.parse_args(
+        ["run", "--profile", "cpu", "--cpu-cores", "4", "--", "echo", "ok"]
+    )
+    spec_default = cli._build_job_spec(args_default, ["echo", "ok"])
+    assert spec_default.pausable is False
+    assert spec_default.cpu_cores == 4
+
+    # 2. Non-pausable CPU job waits for admission while strict reservation holds the node.
+    store = StateStore(tmp_path / "fs_1qxd_non_pausable.sqlite3")
+    try:
+        t0 = 30000.0
+        caps = NodeCapabilities(
+            os="Darwin",
+            arch="arm64",
+            chip_family="M4 Pro",
+            gpu_family="Apple9",
+            mem_gb=48.0,
+            cpu_cores=14,
+            perf_cores=10,
+            eff_cores=4,
+            gpu_cores=20,
+            ane_cores=16,
+        )
+        idle_tel = NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=36.0,
+            agx_util_pct=0.0,
+            external_contenders=0,
+            active_jobs=0,
+            active_gpu_slots=0,
+            idle_cpu_cores=14.0,
+            sampled_at=t0,
+        )
+        busy_tel = NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=30.0,
+            agx_util_pct=40.0,
+            external_contenders=0,
+            active_jobs=1,
+            active_gpu_slots=1,
+            idle_cpu_cores=12.0,
+            sampled_at=t0 + 1.0,
+        )
+        store.register_node("m4-1qxd", caps, telemetry=idle_tel, now=t0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "prior.py"], est_sec=60.0),
+            job_id="prior-gpu",
+            now=t0,
+        )
+        c_prior = store.claim_next_job("m4-1qxd", now=t0 + 1.0, telemetry=idle_tel)
+        assert c_prior.job is not None
+
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], quiesce="strict", est_sec=60.0),
+            job_id="strict-1",
+            now=t0 + 2.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                [sys.executable, "-c", "import time; time.sleep(0.2); print('clean-check')"],
+                cpu_cores=4,
+                pausable=False,
+                est_sec=30.0,
+            ),
+            job_id="cpu-non-pausable",
+            now=t0 + 3.0,
+        )
+        drain_res = store.claim_next_job("m4-1qxd", now=t0 + 4.0, telemetry=busy_tel)
+        assert drain_res.job is None
+        assert drain_res.needs_strict_drain is True
+        assert store.get_node("m4-1qxd").reserved_strict_job_id == "strict-1"
+
+        # Non-pausable CPU job stays queued behind the strict reservation and strict job.
+        store.complete_job(
+            "prior-gpu",
+            "m4-1qxd",
+            c_prior.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 5.0,
+        )
+        c_strict = store.claim_next_job("m4-1qxd", now=t0 + 6.0, telemetry=idle_tel)
+        assert c_strict.job is not None and c_strict.job.job_id == "strict-1"
+        assert store.get_job("cpu-non-pausable").state == JobState.QUEUED
+
+        # Once strict job finishes, non-pausable CPU job admits and is NEVER suspended.
+        store.complete_job(
+            "strict-1",
+            "m4-1qxd",
+            c_strict.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 10.0,
+        )
+        c_cpu = store.claim_next_job("m4-1qxd", now=t0 + 11.0, telemetry=idle_tel)
+        assert c_cpu.job is not None and c_cpu.job.job_id == "cpu-non-pausable"
+
+        # 3. Verify JobExecutor refuses pause() on non-pausable handle and completes with 0 pauses.
+        executor = JobExecutor()
+        handle = executor.launch(
+            ExecutionSpec(
+                job_id="cpu-non-pausable",
+                cmd=[sys.executable, "-c", "import time; time.sleep(0.15); print('never-paused')"],
+                cwd=str(tmp_path),
+                pausable=False,
+                log_path=str(tmp_path / "non_pausable.log"),
+            )
+        )
+        try:
+            with pytest.raises(RuntimeError, match="not pausable"):
+                handle.pause()
+            assert handle.is_paused is False
+            assert handle.paused_count == 0
+            assert handle.paused_sec == 0.0
+            rec = handle.wait(timeout=10.0)
+        finally:
+            if handle.is_running:
+                handle.cancel()
+                handle.wait(timeout=5.0)
+        assert rec.state == "succeeded"
+        assert rec.paused_count == 0
+        assert rec.paused_s == 0.0
+        assert rec.paused_at_exit is False
+
+        # Incoming strict bench while non-pausable CPU job is active triggers drain wait (does not run over it).
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict2.py"], quiesce="strict", est_sec=60.0),
+            job_id="strict-2",
+            now=t0 + 12.0,
+        )
+        cpu_busy_tel = NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=34.0,
+            agx_util_pct=0.0,
+            external_contenders=0,
+            active_jobs=1,
+            active_gpu_slots=0,
+            active_cpu_cores=4,
+            idle_cpu_cores=10.0,
+            sampled_at=t0 + 12.0,
+        )
+        drain_after = store.claim_next_job("m4-1qxd", now=t0 + 13.0, telemetry=cpu_busy_tel)
+        assert drain_after.job is None
+        assert drain_after.needs_strict_drain is True
+    finally:
+        store.close()
+
+
+
 
 
 

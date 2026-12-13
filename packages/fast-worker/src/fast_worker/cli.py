@@ -974,6 +974,17 @@ def _format_pause_timeout_detail(job: Any) -> str | None:
     return f"exec={exec_sec:.1f}s, scheduler_paused={paused_sec:.1f}s{count_part}{while_part}"
 
 
+def _format_paused_failure_warning(job: Any) -> str | None:
+    """Warn when a scheduler-paused job exited nonzero (child wall clock still ran while paused)."""
+    base = _format_pause_timeout_detail(job)
+    if base is None:
+        return None
+    return (
+        f"{base}; child wall clock still ran while paused "
+        "(omit --pausable or use --no-pausable for deadline-sensitive checks)"
+    )
+
+
 def _format_job_eta_live(
     job: Any,
     eta: dict[str, Any] | None,
@@ -1116,6 +1127,10 @@ def _format_job_eta_live(
         pause_detail = _format_pause_timeout_detail(job)
         if pause_detail is not None:
             return pause_detail
+    if state_str == "failed":
+        pause_warn = _format_paused_failure_warning(job)
+        if pause_warn is not None:
+            return pause_warn
     if midrun_reason is not None:
         return f"contended mid-run ({midrun_reason})" if ":" in midrun_reason else "contended mid-run"
     return "-"
@@ -1940,6 +1955,14 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
                 f"[fast-worker] job {final.job_id} {final.state}{node_note}{detail}\n"
             )
             sys.stderr.flush()
+        elif final.state == JobState.FAILED:
+            pause_warn = _format_paused_failure_warning(final)
+            if pause_warn is not None:
+                node_note = f" on {final.node_id}" if final.node_id else ""
+                sys.stderr.write(
+                    f"[fast-worker] warning: job {final.job_id} failed{node_note} ({pause_warn})\n"
+                )
+                sys.stderr.flush()
     return rc
 
 
@@ -2091,7 +2114,11 @@ def _cmd_wait(args: argparse.Namespace) -> int:
             pause_note = (
                 _format_pause_timeout_detail(j)
                 if str(j.state) == "timed_out"
-                else None
+                else (
+                    _format_paused_failure_warning(j)
+                    if str(j.state) == "failed"
+                    else None
+                )
             )
             display_reason = (
                 f"{reason_str} ({pause_note})"
@@ -3226,7 +3253,11 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         "--pausable",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Allow SIGSTOP/SIGCONT pausing during strict bench drains (CPU workloads only).",
+        help=(
+            "Allow SIGSTOP/SIGCONT pausing during strict bench drains (CPU workloads only). "
+            "Warning: pausing does not freeze child wall clocks or the worker wall-clock limit; "
+            "omit --pausable (or pass --no-pausable) for checks with wall-clock deadlines."
+        ),
     )
     parser.add_argument(
         "--preemptible",

@@ -108,6 +108,18 @@ For a four-thread benchmark, use `fast-worker run --profile bench --cpu-cores 4 
 
 To investigate an unusual result, repeat the benchmark with `--quiesce strict`. This reserves the node and checks for external contenders. Headroom runs record launch CPU utilization and are ineligible for a quiet-host Row-61 receipt.
 
+### Pausable vs. non-pausable CPU checks
+
+`--pausable` lets strict benchmark drains `SIGSTOP`/`SIGCONT` a running CPU job instead of waiting for it to finish, which improves throughput for untimed builds and sweeps. However, `SIGSTOP` cannot freeze wall clocks (`date +%s`, `time.time()`) inside child processes, and the worker's own wall-clock deadline (`--timeout-sec` or the default overrun cap) also continues to elapse while paused. Repeated pauses can therefore trip a child's internal timeout (reported as `state=failed`, `failure_reason=exit_code_<N>`, with `paused_sec > 0` and reduced `exec_duration_sec`) or expire a tight worker wall limit (reported as `state=timed_out`, `timed_out_while_paused=true`).
+
+For deadline-sensitive CPU checks or integration gates with internal wall-clock limits, **omit `--pausable`** (the default for `--profile cpu`) or pass `--no-pausable` explicitly:
+
+```bash
+fast-worker run --profile cpu --no-pausable --cpu-cores 4 -- <command>
+```
+
+**Waiting tradeoff:** A non-pausable CPU job waits in the queue whenever a strict benchmark holds a reservation or exclusive slot, and once admitted it is never suspended by the scheduler (incoming strict drains wait for it to finish instead of pausing it). For long pausable sweeps that need headroom for pauses, set a larger `--est-sec` / `--timeout-sec` or pass `--unbounded`.
+
 ## Active Burden Monitoring, Placement & Legacy Interop
 
 - **Sub-2ms Zero-Sudo Telemetry (`fast_worker.telemetry`):**
