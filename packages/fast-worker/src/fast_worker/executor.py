@@ -665,6 +665,17 @@ def _is_pid_live_in_expected_pgid(pid: int, expected_pgid: int) -> bool:
     return True
 
 
+def _group_gone(pgid: int) -> bool:
+    """An empty process list or an inspection error is not proof of death."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _force_kill_and_reap_pgid(
     proc: subprocess.Popen[bytes],
     pgid: int,
@@ -672,6 +683,7 @@ def _force_kill_and_reap_pgid(
     wait_sec: float = _SIGKILL_WAIT_SEC,
     extra_pgids: set[int] | None = None,
     extra_pids: dict[int, int] | None = None,
+    observed_groups: set[int] | None = None,
 ) -> None:
     """Escalate to SIGKILL across ``pgid`` and any detached descendant PGIDs/PIDs until dead."""
     self_pid = os.getpid()
@@ -706,6 +718,9 @@ def _force_kill_and_reap_pgid(
                     tpg = pgid
                 if tpg != self_pgid:
                     tracked_pids[tp] = tpg
+        if observed_groups is not None:
+            observed_groups.update(tracked_pgids)
+            observed_groups.update(pg for pg in tracked_pids.values() if pg > 1)
 
     def _live_remaining() -> list[int]:
         alive: set[int] = set()
@@ -751,6 +766,30 @@ def _force_kill_and_reap_pgid(
             proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             pass
+
+
+def _reap_protected(
+    proc: subprocess.Popen[bytes],
+    detached_pgids: set[int] | None = None,
+    detached_pids: dict[int, int] | None = None,
+) -> None:
+    """Hold placement and the GPU lock until the OS confirms every group is gone."""
+    groups = {proc.pid, *(detached_pgids or ())}
+    while True:
+        try:
+            groups = {pg for pg in groups if not _group_gone(pg)}
+            if proc.poll() is not None and not groups:
+                return
+            # A bounded kill attempt may time out. Keep newly discovered
+            # groups across retries, even after their parent is reaped.
+            _force_kill_and_reap_pgid(
+                proc, proc.pid, wait_sec=0.25, extra_pgids=groups,
+                extra_pids=detached_pids, observed_groups=groups,
+            )
+        except Exception:
+            # An inspection failure cannot authorize reusing the hardware.
+            pass
+        time.sleep(_TEARDOWN_POLL_SEC)
 
 
 _EXITED_CLD_CODES: frozenset[int] = frozenset(
@@ -868,7 +907,9 @@ class RunningProcessHandle:
         on_output_liveness: Callable[[float, str], None] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         time_fn: Callable[[], float] | None = None,
+        protected: bool = False,
     ) -> None:
+        self._protected = protected
         self._spec = spec
         self._plan = plan
         self._proc = proc
@@ -1100,7 +1141,7 @@ class RunningProcessHandle:
                     self._detached_pid_pgid.pop(old_pid, None)
             # Prune detached PGIDs that have no live processes left.
             for old_pg in list(self._detached_pgids):
-                if not list_pgid_pids(old_pg):
+                if (_group_gone(old_pg) if self._protected else not list_pgid_pids(old_pg)):
                     self._detached_pgids.discard(old_pg)
 
             for pg in tree_pgids:
@@ -1317,8 +1358,9 @@ class RunningProcessHandle:
                     peak_mib = fp_before_kill
                 if fp_before_kill > 0.0:
                     end_mib = fp_before_kill
-                self._terminate_pgid_completely(self._spec.kill_grace_sec)
-                exit_code = self._proc.poll()
+                if not self._protected:
+                    self._terminate_pgid_completely(self._spec.kill_grace_sec)
+                    exit_code = self._proc.poll()
             else:
                 # Leader exited on its own. Detect direct-child OS jetsam kill (-m -P kill) if applicable.
                 if (
@@ -1330,7 +1372,7 @@ class RunningProcessHandle:
                     failure_reason = "mem_limit_exceeded"
 
                 # Guarantee zero orphan grandchildren survive leader exit before lock release (K1 / fs-917e).
-                if self._has_live_descendants():
+                if not self._protected and self._has_live_descendants():
                     orphan_grace = (
                         self._spec.kill_grace_sec
                         if termination_trigger == "mem_limit_exceeded"
@@ -1347,7 +1389,10 @@ class RunningProcessHandle:
             # then stop caffeinate, flush log reader, release placement & legacy lock LAST.
             with self._state_lock:
                 self._terminating = True
-            if self._proc.poll() is None or self._has_live_descendants():
+            if self._protected:
+                _reap_protected(self._proc, self._detached_pgids, self._detached_pid_pgid)
+                exit_code = self._proc.poll()
+            elif self._proc.poll() is None or self._has_live_descendants():
                 try:
                     self._terminate_pgid_completely(0.0)
                 except Exception:
@@ -1462,6 +1507,7 @@ class JobExecutor:
         spec: ExecutionSpec,
         *,
         control_fd: int | None = None,
+        lease_fd: int | None = None,
         on_output_liveness: Callable[[float, str], None] | None = None,
     ) -> RunningProcessHandle:
         """Acquire optional legacy flock, plan placement, and start the job subprocess."""
@@ -1521,6 +1567,9 @@ class JobExecutor:
             )
 
             # The local agent alone can provide this private socket.
+            child_env.pop("FAST_WORKER_LEASE_FD", None)
+            if lease_fd is not None:
+                child_env["FAST_WORKER_LEASE_FD"] = str(lease_fd)
             child_env.pop("FAST_WORKER_RESIDENT_FD", None)
             if control_fd is not None:
                 child_env["FAST_WORKER_RESIDENT_FD"] = str(control_fd)
@@ -1557,7 +1606,7 @@ class JobExecutor:
                 start_new_session=True,
                 preexec_fn=preexec_fn,
                 close_fds=True,
-                pass_fds=() if control_fd is None else (control_fd,),
+                pass_fds=tuple(fd for fd in (control_fd, lease_fd) if fd is not None),
             )
             if lock_guard is not None:
                 lock_guard.bind_child_proof(child_env, proc.pid)
@@ -1584,6 +1633,7 @@ class JobExecutor:
                 proc=proc,
                 placement_backend=self._placement,
                 lock_guard=lock_guard,
+                protected=lease_fd is not None,
                 log_writer=log_writer,
                 caffeinate_proc=caffeinate_proc,
                 started_at=started_at,
@@ -1593,7 +1643,9 @@ class JobExecutor:
                 time_fn=self._time_fn,
             )
         except BaseException:
-            if proc is not None:
+            if proc is not None and lease_fd is not None:
+                _reap_protected(proc)
+            elif proc is not None:
                 try:
                     _force_kill_and_reap_pgid(proc, int(proc.pid), wait_sec=_SIGKILL_WAIT_SEC)
                 except Exception:

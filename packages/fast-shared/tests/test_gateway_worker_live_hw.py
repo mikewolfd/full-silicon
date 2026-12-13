@@ -327,12 +327,12 @@ def _committed_rows(directory, bid, count):
     return [json.loads(value) for (value,) in rows[:count]]
 
 
-def _check_pages(c, route, bid, ids):
+def _check_pages(c, route, bid, ids, *, mode="worker"):
     for n, jid in enumerate(ids):
         page = c.json("GET", route + f"/jobs?limit=1&offset={n}", id=bid)
         row, = page["data"]
         assert row["job_id"] == jid and row["group"] == n + 1
-        assert row["attempt"] == 1 and row["mode"] == "worker"
+        assert row["attempt"] == 1 and row["mode"] == mode
         assert page["has_more"] == (n + 1 < len(ids))
         assert page["next_offset"] == (n + 1 if page["has_more"] else None)
 

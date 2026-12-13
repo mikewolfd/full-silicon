@@ -558,6 +558,7 @@ class JobSpec:
     cow_overlay: bool = False
     artifact_sync_mode: str = "http"
     est_sec_auto: bool = False
+    protected_node_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.workload_class is None:
@@ -807,6 +808,22 @@ class JobSpec:
         _validate_selector_dict("require", self.require)
         _validate_selector_dict("prefer", self.prefer)
 
+        if self.protected_node_id is not None or self.protected_command:
+            node = self.protected_node_id
+            if (not isinstance(node, str) or not node.strip() or node.strip() != node
+                    or self.require.get("node_id") != node or self.prefer.get("node_id", node) != node):
+                _raise_validation("protected placement requires an exact, matching node_id")
+            if (self.workload_class not in GPU_WORKLOAD_CLASSES or self.quiesce != QuiesceMode.NONE
+                    or self.retries or self.retry_on_lease_loss or self.rerun_on_contention
+                    or self.preemptible or self.preflight_cmd or self.cow_overlay):
+                _raise_validation("protected placement requires a single fresh GPU attempt")
+            probe = "--probe-batch-model" in self.cmd
+            if (self.cmd[:4] != ["python", "-I", "-m", "fast_shared.worker_bridge"]
+                    or [s for s in self.cmd if s.startswith("--protected-node")] != [f"--protected-node={node}"]
+                    or self.cwd is not None or self.python_mode != "none" or self.artifact_sync_mode != "http"
+                    or self.sync_mode != ("none" if probe else "bundle") or (probe and self.bundle_id)):
+                _raise_validation("invalid protected worker command or workspace")
+
         if not isinstance(self.depends_on, list) or not all(
             isinstance(d, str) and d.strip() for d in self.depends_on
         ):
@@ -916,6 +933,13 @@ class JobSpec:
         if not isinstance(self.est_sec_auto, bool):
             _raise_validation("est_sec_auto must be a boolean")
 
+    @property
+    def protected_command(self) -> bool:
+        # Older coordinators may silently drop an unknown JobSpec field.
+        return "fast_shared.worker_bridge" in self.cmd and any(
+            arg.startswith("--protected-node=") for arg in self.cmd
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "cmd": list(self.cmd),
@@ -980,6 +1004,7 @@ class JobSpec:
             "cow_overlay": self.cow_overlay,
             "artifact_sync_mode": self.artifact_sync_mode,
             "est_sec_auto": self.est_sec_auto,
+            **({"protected_node_id": self.protected_node_id} if self.protected_node_id is not None else {}),
             "max_strict_wait_sec": (
                 float(self.max_strict_wait_sec)
                 if self.max_strict_wait_sec is not None
@@ -1069,6 +1094,7 @@ class JobSpec:
             cow_overlay=data.get("cow_overlay", False),
             artifact_sync_mode=data.get("artifact_sync_mode", "http"),
             est_sec_auto=data.get("est_sec_auto", False),
+            protected_node_id=data.get("protected_node_id"),
         )
 
 
@@ -1733,6 +1759,7 @@ class NodeCapabilities:
     tags: list[str] = field(default_factory=list)
     has_weights: list[str] = field(default_factory=list)
     code_fingerprint: str = ""
+    protected_placement: int = 0
 
     def __post_init__(self) -> None:
         if self.has_eff_cores is None:
@@ -1766,6 +1793,7 @@ class NodeCapabilities:
             "tags": list(self.tags),
             "has_weights": list(self.has_weights),
             "code_fingerprint": str(self.code_fingerprint),
+            **({"protected_placement": 1} if self.protected_placement == 1 else {}),
         }
 
     @classmethod
@@ -1813,6 +1841,7 @@ class NodeCapabilities:
             tags=tags,
             has_weights=has_weights,
             code_fingerprint=str(data.get("code_fingerprint") or ""),
+            protected_placement=1 if type(data.get("protected_placement")) is int and data["protected_placement"] == 1 else 0,
         )
 
 

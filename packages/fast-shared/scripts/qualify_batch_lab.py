@@ -29,6 +29,8 @@ import time
 from urllib.parse import urlencode
 import uuid
 
+from fast_shared.batch_placement import _owns_peer
+
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = Path(__file__).relative_to(ROOT)
 PACKAGES = ("fast-shared", "fast-gemma4", "fast-worker")
@@ -101,22 +103,6 @@ def _local_get(connection, route):
         verify(response.status == 200, "local coordinator request refused")
         return json.loads(response.read(1 << 20))
 
-
-def _owns_peer(sock, pid):
-    """Require the server half of this exact established TCP connection."""
-    if sys.platform != "darwin":
-        return False
-    server, client = sock.getpeername(), sock.getsockname()
-    expected = f"n{server[0]}:{server[1]}->{client[0]}:{client[1]}"
-    try:
-        rows = subprocess.check_output(
-            ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-u", str(os.geteuid()),
-             "-iTCP", "-sTCP:ESTABLISHED", "-Fpn"],
-            timeout=0.5, text=True, stderr=subprocess.DEVNULL,
-        ).splitlines()
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return [row for row in rows if row.startswith("p")] == [f"p{pid}"] and expected in rows
 
 
 @contextmanager
@@ -198,6 +184,11 @@ def plan():
     nodes = [dict(local=n.node_id == info["node_id"], chip=n.caps.chip_family,
                   agent=n.caps.code_fingerprint, online=n.status == "online") for n in records]
     verify(any(node["local"] and node["online"] for node in nodes), "local node unavailable")
+    if health.get("protected_placement") == 1 and runner.get("worker") and health.get("code_fingerprint") == runner["worker"]:
+        reasons.remove("mutable_node_requirement")
+        if records and all(n.caps.protected_placement == 1 and n.caps.code_fingerprint == runner["worker"]
+                           for n in records):
+            reasons.remove("unverified_lease_watchdog")
     report.update(coordinator=health.get("code_fingerprint"), nodes=nodes)
     return report
 

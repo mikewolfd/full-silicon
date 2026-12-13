@@ -155,7 +155,7 @@ Stage the model, any optional packs and any selected Qwen4 compact vocabulary ma
 
 Drain outstanding jobs before upgrading and run the gateway and batch runner from the same build. For a software downgrade, use a separate storage directory and preserve the newer journal. Custom in-process engines must provide a trusted, nonempty `batch_model_identity` string identifying the weights and policy actually loaded. A path or model name alone is insufficient.
 
-The gateway CLI pins worker jobs to a verified local node. A coordinator URL alone cannot authorize uploading prompts. Both temporary and durable batches refuse unverified placement before staging data. Image rows that require a multimodal adapter still run locally. A completion row with an array of prompts must fit within the configured chunk size.
+By default, the gateway CLI pins worker jobs to a verified local node. A coordinator URL alone cannot authorize uploading prompts. Both temporary and durable batches refuse unverified placement before staging data. Image rows that require a multimodal adapter still run locally. A completion row with an array of prompts must fit within the configured chunk size.
 
 Use matching gateway and worker builds for offline GPU reservation checks. Updated workers identify their own reservation even without coordinator status. An older worker cannot provide this proof. The gateway still blocks unknown locks and independent strict jobs.
 
@@ -206,6 +206,32 @@ The following checks use the installed CLI and a private scheduler inside a hard
 ```
 
 The read-only lab check verifies the installed runner and, on macOS, the local coordinator process. It never uploads prompts or runs models. A successful synthetic test on two Macs cannot establish that protected jobs will stay on their assigned machines.
+
+### Reuse Gemma prefixes across local batch jobs
+
+This experimental mode lets a fresh Gemma 4 process restore exact prompt prefixes from disk. Use it on a private loopback gateway with one trusted operator. Add `--batch-cache-token-file PATH` to the durable local worker command above. Use a private regular file (mode `0600`) with a separate random token of at least 32 printable ASCII characters without spaces. Keep the interactive disk cache outside batch storage. Leave `--batch-resident` off.
+
+Send `Authorization: Bearer <token>` on both the OpenAI file upload and batch creation, or on Messages batch creation. Missing or invalid credentials, `Cache-Control: no-store`, or a row with `store: false` bypass reuse for the entire batch. This token controls prefix reuse only. It does not protect the batch API or change retention of inputs and results. Responses, embeddings and Qwen4 do not participate.
+
+The 2 GiB disk cache has one writer. A busy cache runs the next job cold. A change in model bytes, runtime or generation settings invalidates reuse. The native prefix tree checks exact token positions and saves intermediate checkpoints so that editing a tail can still reuse earlier blocks. Check OpenAI `prompt_tokens_details.cached_tokens`, Messages `cache_read_input_tokens` and worker `prefix_disk_restored_tokens` for actual reuse.
+
+Deleting a source, cancelling a batch or reaching the earliest contributing batch deadline revokes the entire private cache. To evict it explicitly, send an authenticated `POST /v1/cache/evict` with `{"model":"gemma4","clear_disk":true}` and check `batch_cache_cleared`. Restarting with the same storage and token permits reuse. Removing the option purges the batch cache on reopen.
+
+### Pin batch jobs to an approved worker
+
+Use this experimental mode only when the operator approves sending prompts to the coordinator and trusts **every agent and bearer holder** in its domain. The coordinator can retain uploaded inputs and results. Gateway file deletion does not erase those copies. Keep the gateway on loopback and use one approved node per gateway. Configure the same installed packages, interpreter, inference settings and offline Gemma 4 assets on each machine.
+
+Add `--batch-approved-node NODE --batch-trust-coordinator --fast-worker-url URL --fast-worker-token-file PATH` to the durable worker command. Use certificate-verified HTTPS or a private local macOS coordinator at its recorded `127.0.0.1` URL with the matching `--fast-worker-state-dir`. Both the coordinator and the agent must support protected jobs. Leave batch residency, disk reuse, parallel batches and multi-chunk jobs off.
+
+Before each upload the gateway submits a no-input job to the installed interpreter. It verifies the node, runtime, model content, lease and result receipt. The actual job runs once on the same node with a fresh lease and GPU reservation. The worker stops the process group if renewal stalls. An incompatible installation fails before upload. Placement does not select another node automatically.
+
+For rollback, drain active jobs, confirm teardown and restart with the placement options removed. Preserve the journal and coordinator artifacts if a submission still needs reconciliation. To test both options independently with synthetic requests in a private local lab, run
+
+```bash
+.venv/bin/fast-worker run --profile gpu --sync none --est-sec 180 -- \
+    .venv/bin/python -m pytest -q packages/fast-shared/tests/test_batch_cache_hw.py \
+    packages/fast-shared/tests/test_batch_placement_hw.py
+```
 
 ### Inspect batch jobs
 

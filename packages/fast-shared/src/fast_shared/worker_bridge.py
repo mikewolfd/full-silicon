@@ -361,6 +361,9 @@ class FastWorkerBatchExecutor:
         *,
         mode: BatchExecutorMode = "auto",
         resident: bool = False,
+        cache_token_file: str | None = None,
+        approved_node: str | None = None,
+        trust_coordinator: bool = False,
         allow_resident: Callable[[], bool] | None = None,
         coordinator_url: str | None = None,
         token_file: str | Path | None = None,
@@ -378,6 +381,8 @@ class FastWorkerBatchExecutor:
         self.mode: BatchExecutorMode = mode
         self.resident_scope = uuid.uuid4().hex if resident else None
         self.allow_resident = allow_resident
+        self.cache_scope = None
+        self.approved_node = approved_node
         self.coordinator_url = coordinator_url
         self.token_file = token_file
         self.state_dir = state_dir
@@ -388,6 +393,19 @@ class FastWorkerBatchExecutor:
         self._client_override = client_override
         self._is_remote_override = is_remote_override
         self.before_local_submit_hook = before_local_submit_hook
+        if bool(approved_node) != trust_coordinator:
+            raise ValueError("Approved placement requires explicit coordinator trust")
+        if approved_node:
+            from .batch_placement import validate_origin
+            validate_origin(coordinator_url or "")
+            if (mode != "fast-worker" or resident or not coordinator_url or not token_file
+                    or client_override is not None or approved_node.strip() != approved_node):
+                raise ValueError("Approved placement requires explicit fast-worker URL and token file")
+        if cache_token_file:
+            from .batch_cache import read_scope
+            if resident or approved_node or mode != "fast-worker" or self.destination()[1]:
+                raise ValueError("Batch cache requires fresh local fast-worker jobs")
+            self.cache_scope = read_scope(Path(cache_token_file).expanduser())
 
     def destination(self) -> tuple[str, bool]:
         """Identify the requested coordinator without contacting it or starting a daemon."""
@@ -399,9 +417,13 @@ class FastWorkerBatchExecutor:
                 return url, bool(self._is_remote_override)
         else:
             url = (self.coordinator_url or os.environ.get("FAST_WORKER_URL") or "").strip().rstrip("/")
-        return url, bool(url and not _is_loopback_url(url))
+        return url, bool(self.approved_node or (url and not _is_loopback_url(url)))
 
     def _check_portable(self, client: Any) -> None:
+        if self.approved_node:
+            if not client.protected_transport or self.destination() != (client.base_url.rstrip("/"), True):
+                raise RuntimeError("Unapproved coordinator")
+            return
         # A coordinator URL selects a scheduler, not a trusted model host.
         # Keep portable dispatch restricted to explicitly injected transports
         # until the gateway can verify a pinned destination before upload.
@@ -411,6 +433,9 @@ class FastWorkerBatchExecutor:
 
     def resolve_client(self) -> tuple[Any | None, bool]:
         """Return `(client, is_remote)` or `(None, False)` when local execution should be used."""
+        if self.approved_node:
+            from .batch_placement import connect
+            return connect(self.destination()[0], self.token_file, self.state_dir), True
         if self.mode == "local":
             return None, False
         if self._client_override is not None:
@@ -472,7 +497,8 @@ class FastWorkerBatchExecutor:
         self, batch_id: str, model_id: str, target: BatchChunkTarget,
         require: dict[str, Any], bundle_id: str | None,
         local_in_path: Path | None, local_out_path: Path | None,
-        *, grouped: bool = False, verified: bool = False, resident_stamp: str | None = None, **options: Any,
+        *, grouped: bool = False, verified: bool = False, resident_stamp: str | None = None,
+        cache_node: str | None = None, **options: Any,
     ) -> Any:
         from fast_worker.models import JobSpec
 
@@ -487,6 +513,9 @@ class FastWorkerBatchExecutor:
         if verified:
             # An older executable must refuse before it can open the model.
             cmd.append("--verify-batch-model")
+            if cache_node:
+                from .batch_identity import digest
+                cmd.append("--cache-node=" + digest(cache_node))
             if (resident_stamp and self.resident_scope and not remote and target.profile == "gpu"
                     and isinstance(require.get("node_id"), str) and require["node_id"]):
                 from .batch_resident import GEMMA
@@ -505,6 +534,13 @@ class FastWorkerBatchExecutor:
             "artifacts": ["chunk_out.json"] if remote else [],
             "artifact_sync_mode": "http",
         }
+        if self.approved_node:
+            if not verified or not remote or grouped or target.profile != "gpu":
+                raise ValueError("Approved placement requires one durable GPU chunk")
+            cmd[:1] = ["python", "-I"]
+            cmd.append("--protected-node=" + self.approved_node)
+            overrides.update(protected_node_id=self.approved_node, python_mode="none",
+                             prefer={"node_id": self.approved_node})
         if bundle_id is not None:
             overrides["bundle_id"] = bundle_id
         if require:
@@ -534,6 +570,8 @@ class FastWorkerBatchExecutor:
                 self, recovery, batch_id, model_id, target, chunk_payload, work_dir,
                 cancel_event, on_job_submitted,
             )
+        if self.approved_node:
+            raise ValueError("Portable batch requires journal recovery")
         client, is_remote = self.resolve_client()
         if client is None:
             raise RuntimeError("fast-worker coordinator unavailable")
@@ -664,9 +702,19 @@ def _execute_chunk(engine: Any, payload: dict) -> dict:
 
 
 def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bool = False,
-                             verified: bool = False, resident=None) -> int:
+                             verified: bool = False, resident=None, protected_node=None) -> int:
     """Run a single chunk or a bounded group under one worker reservation."""
+    if protected_node:
+        from fast_worker.protected import verify_lease
+        from .batch_placement import OPTIONS, runtime_digest
+        verify_lease(protected_node)
     payload = json.loads(input_path.read_text(encoding="utf-8"))
+    if protected_node or "_placement" in payload:
+        from .batch_resident import GEMMA
+        if (not protected_node or not verified or resident or grouped or "_batch_cache" in payload
+                or payload["factory"] != GEMMA or payload["factory_kwargs"] != OPTIONS
+                or payload["_placement"] != {"node": protected_node, "runtime": runtime_digest()}):
+            raise ValueError("Unverified installed runner")
     if grouped != ("chunk_sizes" in payload):
         raise ValueError("Batch runner mode does not match input chunk sizes")
     durable = "_worker" in payload
@@ -682,7 +730,14 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
     spec = str(payload.get("factory") or "")
     kwargs = dict(payload.get("factory_kwargs") or {})
     stamp = payload.get("_model_stamp")
-    current = verify_factory(spec, kwargs, stamp, payload.get("_model_sha256"))
+    if protected_node:
+        from .batch_identity import model_proof
+        verify_lease(protected_node)
+        actual, current = model_proof(spec, kwargs)
+        if actual != payload["_model_sha256"]:
+            raise ValueError("Approved model changed")
+    else:
+        current = verify_factory(spec, kwargs, stamp, payload.get("_model_sha256"))
     if resident is not None:
         from .batch_resident import GEMMA, reset
         if spec != GEMMA or not verified:
@@ -690,32 +745,58 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
     factory = _import_factory(spec)
     if deadline is not None and time.time() >= deadline:
         raise TimeoutError("batch expired before model load")
-    engine = (load_engine(factory, kwargs, current) if resident is None
-              else resident.acquire(factory, kwargs, current))
-    started = time.monotonic() if resident is not None else 0.0
-    try:
-        verify_factory(spec, kwargs, current)
-        if len(chunks) == 1:
-            out_obj = _execute_chunk(engine, payload)
-        else:
-            out_obj = run_group(chunks, lambda chunk: _execute_chunk(engine, chunk), deadline)
-    finally:
-        if resident is not None:
-            resident.generation_sec = time.monotonic() - started
-            reset(engine)
-        close_fn = getattr(engine, "close", None)
-        if resident is None and callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
-
-    if identity is not None:
-        if durable:
-            # Lazy model components may first be mapped during generation.
+    from contextlib import nullcontext
+    cache = nullcontext({})
+    if "_batch_cache" in payload:
+        from fast_worker.legacy_lock import GPU_LOCK_HELD_PATH_ENV, verified_gpu_reservation
+        from .batch_cache import RestoreTracker, open_cache
+        if (not identity or resident is not None or input_path.name != f"fw_chunk_in_{identity['tag']}.json"
+                or verified_gpu_reservation(os.environ[GPU_LOCK_HELD_PATH_ENV])
+                != (identity["job_id"], identity["node_id"])):
+            raise ValueError("Unverified batch cache reservation")
+        cache = open_cache(payload, input_path.parent)
+    if protected_node:
+        verify_lease(protected_node)
+    with cache as overrides:
+        # Preserve the journalled factory identity but never open an interactive
+        # disk store in a batch process, including for legacy Qwen4 targets.
+        fresh = dict(kwargs)
+        fresh.pop("prefix_disk_dir", None)
+        engine = (load_engine(factory, {**fresh, **overrides}, current) if resident is None
+                  else resident.acquire(factory, kwargs, current))
+        started = time.monotonic() if resident is not None else 0.0
+        try:
             verify_factory(spec, kwargs, current)
-            identity["verified_model_stamp"] = stamp
-        out_obj["_worker"] = identity
+            tracker = RestoreTracker(engine) if overrides else None
+
+            def generate(chunk):
+                result = _execute_chunk(engine, chunk)
+                if tracker:
+                    result.setdefault("stats", {})["prefix_disk_restored_tokens"] = tracker.take()
+                return result
+
+            if len(chunks) == 1:
+                out_obj = generate(payload)
+            else:
+                out_obj = run_group(chunks, generate, deadline)
+        finally:
+            if resident is not None:
+                resident.generation_sec = time.monotonic() - started
+                reset(engine)
+            close_fn = getattr(engine, "close", None)
+            if resident is None and callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    if overrides:
+                        raise
+
+        if identity is not None:
+            if durable:
+                # Lazy model components may first be mapped during generation.
+                verify_factory(spec, kwargs, current)
+                identity["verified_model_stamp"] = stamp
+            out_obj["_worker"] = identity
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + f".{uuid.uuid4().hex[:8]}.tmp")
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -727,6 +808,10 @@ def execute_batch_chunk_file(input_path: Path, output_path: Path, *, grouped: bo
                 os.fsync(f.fileno())
         if deadline is not None and time.time() >= deadline:
             raise TimeoutError("batch expired before publishing results")
+        if protected_node:
+            if runtime_digest() != payload["_placement"]["runtime"]:
+                raise ValueError("Runner changed during generation")
+            verify_lease(protected_node)
         os.replace(tmp_path, output_path)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -740,9 +825,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--run-batch-group", action="store_true")
     parser.add_argument("--verify-batch-model", action="store_true")
     parser.add_argument("--resident-key", help=argparse.SUPPRESS)
-    parser.add_argument("--input", required=True, help="Input chunk spec JSON path")
-    parser.add_argument("--output", required=True, help="Output chunk result JSON path")
+    mode.add_argument("--probe-batch-model", action="store_true")
+    parser.add_argument("--protected-node", help=argparse.SUPPRESS)
+    parser.add_argument("--cache-node", help=argparse.SUPPRESS)
+    parser.add_argument("--challenge", help=argparse.SUPPRESS)
+    parser.add_argument("--input", help="Input chunk spec JSON path")
+    parser.add_argument("--output", help="Output chunk result JSON path")
     args = parser.parse_args(argv)
+    if args.cache_node:
+        from .batch_identity import digest
+        if args.cache_node != digest(os.environ.get("FAST_WORKER_NODE_ID")):
+            raise RuntimeError("Batch cache moved off the pinned node")
+    if args.probe_batch_model:
+        from .batch_placement import probe_child
+        if not args.challenge or not args.protected_node or args.input or args.output or args.resident_key:
+            parser.error("Expected a no-input protected model probe")
+        probe_child(args.protected_node, args.challenge)
+        return 0
+    if not args.input or not args.output or (args.protected_node and args.resident_key):
+        parser.error("Expected input and output for a single batch execution mode")
     fd = os.environ.pop("FAST_WORKER_RESIDENT_FD", None)
     if args.resident_key:
         from .batch_identity import digest
@@ -752,7 +853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .batch_resident import serve
         return serve(int(fd), args.resident_key, execute_batch_chunk_file)
     return execute_batch_chunk_file(Path(args.input), Path(args.output), grouped=args.run_batch_group,
-                                    verified=args.verify_batch_model)
+                                    verified=args.verify_batch_model, protected_node=args.protected_node)
 
 
 __all__ = [

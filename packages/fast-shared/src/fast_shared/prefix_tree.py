@@ -224,6 +224,7 @@ class PrefixMatch:
     snapshot: Any = None
     reused_tokens: int = 0
     replayed_tokens: int = 0
+    disk_tokens: int = 0
 
     @property
     def is_empty(self) -> bool:
@@ -297,6 +298,7 @@ class PrefixTree:
         self.max_header_bytes = int(max_header_bytes)
         self.min_header_tokens = max(1, int(min_header_tokens))
         self.disk_store: Any | None = disk_store
+        self.disk_checkpoint_chunks = 0  # By default, only the complete leaf is persisted.
         self.max_pinned_ratio: float = validate_max_pinned_ratio(max_pinned_ratio)
         self._now_fn: Callable[[], float] = now_fn if now_fn is not None else time.monotonic
 
@@ -330,6 +332,7 @@ class PrefixTree:
         self.hits: int = 0
         self.misses: int = 0
         self.reused_tokens: int = 0
+        self.disk_restored_tokens: int = 0
         self.matched_but_replayed_tokens: int = 0
         self.evicted_nodes: int = 0
         self.demoted_snapshots: int = 0
@@ -993,8 +996,8 @@ class PrefixTree:
         *,
         needs_snapshot: bool,
         restore_deepest_snapshot_from_disk: bool = True,
-    ) -> tuple[tuple[str, ...], tuple[Any, ...], Any] | None:
-        """Assemble full root-to-`tip_key` `(keys, chunks, snapshot)` across RAM + disk; fail-closed on any corruption."""
+    ) -> tuple[tuple[str, ...], tuple[Any, ...], Any, int] | None:
+        """Return verified keys, chunks, snapshot and number of chunks loaded from disk."""
         ds = self.disk_store
         assert ds is not None
         # Walk RAM nodes backward from tip_key
@@ -1060,7 +1063,7 @@ class PrefixTree:
                     snap_val = tip_node.snapshot
             else:
                 snap_val = None
-            return (tuple(cand_keys[:depth]), all_chunks, snap_val)
+            return (tuple(cand_keys[:depth]), all_chunks, snap_val, depth - len(ram_nodes))
 
         # Entire chain lives on disk ending at tip_key
         seg_metas = ds.collect_chain_keys(tip_key)
@@ -1096,7 +1099,7 @@ class PrefixTree:
             )
             if snap_val is None:
                 return None
-        return (tuple(cand_keys[:depth]), tuple(disk_chunks), snap_val)
+        return (tuple(cand_keys[:depth]), tuple(disk_chunks), snap_val, depth)
 
     def match(
         self,
@@ -1182,12 +1185,13 @@ class PrefixTree:
                             restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
                         )
                         if assembled is not None:
-                            u_keys, u_chunks, u_snap = assembled
+                            u_keys, u_chunks, u_snap, disk_chunks = assembled
                             return PrefixMatch(
                                 keys=u_keys,
                                 chunks=u_chunks,
                                 snapshot=u_snap,
                                 reused_tokens=d * ct,
+                                disk_tokens=disk_chunks * ct,
                                 replayed_tokens=max(0, deepest_any_depth - d) * ct,
                             )
                 meta = ds.peek(k)
@@ -1206,12 +1210,13 @@ class PrefixTree:
                             restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
                         )
                         if assembled is not None:
-                            u_keys, u_chunks, u_snap = assembled
+                            u_keys, u_chunks, u_snap, disk_chunks = assembled
                             return PrefixMatch(
                                 keys=u_keys,
                                 chunks=u_chunks,
                                 snapshot=u_snap,
                                 reused_tokens=d * ct,
+                                disk_tokens=disk_chunks * ct,
                                 replayed_tokens=max(0, deepest_any_depth - d) * ct,
                             )
 
@@ -1243,6 +1248,7 @@ class PrefixTree:
             if restored:
                 self.hits += 1
                 self.reused_tokens += match.reused_tokens
+                self.disk_restored_tokens += match.disk_tokens
                 self.matched_but_replayed_tokens += match.replayed_tokens
                 if count_for_circuit_breaker:
                     self._recent_outcomes.append(True)
@@ -1345,31 +1351,35 @@ class PrefixTree:
             if seg[-1][1].children > 1:
                 return False
 
-        start_depth = seg[0][1].depth
-        end_depth = seg[-1][1].depth
         fkey = seg[-1][1].first_chunk_key or seg[0][0]
         snap_obj = override_snapshot if override_snapshot is not None else seg[-1][1].snapshot
         snap_sz = override_snapshot_bytes if override_snapshot is not None else seg[-1][1].snapshot_bytes
-        p_bytes = sum(nd.chunk_bytes for _, nd in seg) + snap_sz
-
-        if ds.contains(target_key):
-            wrote = True
-        else:
-            wrote = ds.put(
-                chain_key=target_key,
-                parent_chain_key=parent_disk_key,
-                first_chunk_key=fkey,
-                start_depth=start_depth,
-                end_depth=end_depth,
-                chunk_tokens=self.chunk_tokens,
-                tokens=[nd.tokens for _, nd in seg],
-                chunks=[nd.chunk for _, nd in seg],
-                snapshot=snap_obj,
-                payload_bytes=p_bytes,
-                sessions=seg[-1][1].sessions,
-            )
-        if not wrote:
-            return False
+        if not ds.contains(target_key):
+            # A leaf-only file cannot match a prompt with an edited final block.
+            # Opt-in KV stores publish linked, non-overlapping segments so the
+            # unchanged prefix can be reused without duplicating its tensors.
+            stride = self.disk_checkpoint_chunks if snap_obj is None else 0
+            start = 0
+            for end, (key, node) in enumerate(seg, 1):
+                if end != len(seg) and (not stride or node.depth % stride):
+                    continue
+                part = seg[start:end] if stride else seg
+                if not ds.put(
+                    chain_key=key,
+                    parent_chain_key=parent_disk_key,
+                    first_chunk_key=fkey,
+                    start_depth=part[0][1].depth,
+                    end_depth=node.depth,
+                    chunk_tokens=self.chunk_tokens,
+                    tokens=[nd.tokens for _, nd in part],
+                    chunks=[nd.chunk for _, nd in part],
+                    snapshot=snap_obj,
+                    payload_bytes=sum(nd.chunk_bytes for _, nd in part) + snap_sz,
+                    sessions=node.sessions,
+                ):
+                    return False
+                parent_disk_key = key
+                start = end
 
         for _, nd in seg:
             nd.spilled_descendant = True

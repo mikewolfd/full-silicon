@@ -870,6 +870,7 @@ class CoordinatorClient(Protocol):
         *,
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
         telemetry: NodeTelemetry | None = None,
+        protected_fingerprint: str | None = None,
     ) -> ClaimResult:
         """POST /v1/jobs/claim."""
         ...

@@ -1211,7 +1211,13 @@ class StateStore:
                     (spec.dedupe_key, *(str(s) for s in ACTIVE_JOB_STATES)),
                 ).fetchone()
                 if dup_row is not None:
-                    return self._row_to_job(dup_row), True
+                    existing_job = self._row_to_job(dup_row)
+                    old = existing_job.spec
+                    if ((old.protected_node_id or spec.protected_node_id)
+                            and (old.protected_node_id, old.require, old.prefer, old.cmd, old.bundle_id)
+                            != (spec.protected_node_id, spec.require, spec.prefer, spec.cmd, spec.bundle_id)):
+                        raise ConflictError("dedupe key conflicts with protected placement")
+                    return existing_job, True
 
             existing = tx.execute("SELECT 1 FROM jobs WHERE job_id = ?", (jid,)).fetchone()
             if existing is not None:
@@ -1365,6 +1371,7 @@ class StateStore:
         policy: SchedulingPolicy | None = None,
         *,
         telemetry: NodeTelemetry | None = None,
+        protected_fingerprint: str | None = None,
     ) -> ClaimResult:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         ts = float(now if now is not None else time.time())
@@ -1433,7 +1440,18 @@ class StateStore:
                 """,
                 (str(JobState.QUEUED), ts),
             ).fetchall()
-            queued_jobs = [self._row_to_job(r) for r in queued_rows]
+            # Old claimants may share a node ID with a newer registration.
+            # Never disclose a protected job based on registration alone.
+            protected_ok = (protected_fingerprint and node.caps.protected_placement == 1
+                            and node.caps.code_fingerprint == protected_fingerprint
+                            and node.config.legacy_gpu_lock_path)
+            queued_jobs = []
+            for row in queued_rows:
+                candidate = self._row_to_job(row)
+                pin = candidate.spec.protected_node_id
+                if pin and (pin != node_id or not protected_ok or candidate.attempts or candidate.fencing_token):
+                    continue
+                queued_jobs.append(candidate)
 
             def _run_select() -> Any:
                 if isinstance(sched, BoPFAgedSJFPolicy):
@@ -1629,6 +1647,8 @@ class StateStore:
             raise FencingAbortError(
                 f"stale fencing_token for job {job.job_id}: expected {job.fencing_token}, got {fencing_token}"
             )
+        if job.spec.protected_node_id and (job.lease_expires_at is None or now >= job.lease_expires_at):
+            raise FencingAbortError("protected lease expired")
         if check_expiry and job.lease_expires_at is not None and now > job.lease_expires_at:
             raise FencingAbortError(
                 f"lease expired for job {job.job_id} at {job.lease_expires_at:.3f} (now={now:.3f})"
@@ -1849,8 +1869,9 @@ class StateStore:
             self._assert_fencing(job, node_id, fencing_token, ts, check_expiry=False)
 
             next_token = job.fencing_token + 1
-            if job.cancel_requested:
-                final_reason = job.failure_reason or reason or "cancelled"
+            if job.cancel_requested or job.spec.protected_node_id:
+                terminal = JobState.CANCELLED if job.cancel_requested else JobState.FAILED
+                final_reason = job.failure_reason or reason or terminal.value
                 tx.execute(
                     """
                     UPDATE jobs
@@ -1863,7 +1884,7 @@ class StateStore:
                     WHERE job_id = ?
                     """,
                     (
-                        str(JobState.CANCELLED),
+                        str(terminal),
                         ts,
                         next_token,
                         final_reason,
@@ -1874,7 +1895,7 @@ class StateStore:
                     "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
                     (job_id,),
                 )
-                self._resolve_dependents_locked(tx, job_id, JobState.CANCELLED, ts)
+                self._resolve_dependents_locked(tx, job_id, terminal, ts)
             else:
                 restored_attempts = max(0, job.attempts - 1)
                 preempt_by_val = job.preempted_by
@@ -2396,6 +2417,12 @@ class StateStore:
                     f"cannot tune job {job_id!r} in state {job.state.value!r}"
                 )
 
+            if job.spec.protected_node_id:
+                # Only the ordering fields excluded from the gateway's durable
+                # execution digest may change after submission.
+                ordering = {"priority", "est_sec", "max_wait_sec", "max_strict_wait_sec", "max_jumps", "queue"}
+                if relax_keys or not ordering.issuperset(updates):
+                    raise ConflictError("protected job execution and placement cannot be changed")
             spec_dict = job.spec.to_dict()
             for key, value in updates.items():
                 spec_dict[key] = value
@@ -2478,6 +2505,8 @@ class StateStore:
             if row is None:
                 raise NotFoundError(f"job {job_id!r} not found")
             job = self._row_to_job(row)
+            if job.spec.protected_node_id:
+                raise ConflictError("protected jobs cannot be requeued")
             if job.state != JobState.RUNNING:
                 raise ConflictError(
                     f"cannot preempt job {job_id!r} in state {job.state.value!r}; job must be running"

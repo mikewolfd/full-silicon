@@ -3792,11 +3792,13 @@ def make_unified_handler(
             if err is not None:
                 self._send_json(*err)
                 return
+            manager = getattr(self, "_batch_manager", None)
             clear = getattr(lifecycle_map.get(mid), "clear_prefix_cache", None)
             if not callable(clear):
                 self._send_error(501, "Cache eviction unavailable for this model")
                 return
             try:
+                batch = clear_disk and manager and manager.evict_batch_cache(mid, self.headers)
                 result = clear(clear_disk=clear_disk)
             except ValueError as exc:
                 self._send_error(501, str(exc))
@@ -3804,6 +3806,9 @@ def make_unified_handler(
             except (RuntimeError, TimeoutError, OSError):
                 self._send_error(503, "Model cache eviction failed")
                 return
+            if batch:
+                result = {**(result or {}), "batch_cache_cleared": True,
+                          "interactive_cache_cleared": result is not None}
             if result is None:
                 self._send_error(409, "Cache eviction requires a loaded, idle worker")
                 return
@@ -4034,6 +4039,11 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
                     prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
                     model_subdir=mid,
                 )
+        from .worker_bridge import FastWorkerBatchExecutor
+        if (isinstance(fast_worker_executor, FastWorkerBatchExecutor)
+                and (fast_worker_executor.approved_node or fast_worker_executor.cache_scope)
+                and (not batch_storage_dir or host not in ("127.0.0.1", "::1", "localhost"))):
+            raise ValueError("Private batch modes require a loopback bind and durable storage")
         if not 1 <= batch_chunk_size <= 32:
             raise ValueError("Batch chunk size must be between 1 and 32")
         # Bind before opening the batch journal. No requests are served until start().

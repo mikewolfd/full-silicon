@@ -217,6 +217,9 @@ class BatchJournal:
         ).fetchone():
             raise JournalError("Missing batch dependency")
         _sync_dir(self._dir)
+        db.execute("""CREATE TABLE IF NOT EXISTS cache_grants(
+            file_id TEXT PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+            scope TEXT NOT NULL)""")
         _sync_dir(self._dir.parent)
         for record in self.list_files():
             self._read(record)
@@ -347,6 +350,15 @@ class BatchJournal:
         with self._lock:
             file = self.get_file(file_id)
             return self._read(file) if file else None
+
+    def grant_cache(self, file_id: str, scope: str) -> None:
+        with self._lock, self._transaction("grant_cache"):
+            self._db.execute("INSERT INTO cache_grants VALUES (?,?)", (file_id, scope))
+
+    def permits_cache(self, file_id: str, scope: str) -> bool:
+        with self._lock:
+            return bool(self._db.execute("SELECT 1 FROM cache_grants WHERE file_id=? AND scope=?",
+                                         (file_id, scope)).fetchone())
 
     def delete_file(self, file_id: str) -> bool:
         with self._lock:

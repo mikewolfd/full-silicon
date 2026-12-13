@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, fields as dc_fields, is_dataclass
 import fcntl
 import json
@@ -25,8 +26,12 @@ from pathlib import Path
 import struct
 import sys
 import threading
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import zlib
+
+# A managed store belongs to the caller. It may be revoked during model load
+# or between calls. The native store must never recreate such a directory.
+disk_lease: ContextVar[Callable[[Path], bool] | None] = ContextVar("disk_lease", default=None)
 
 PAGE_ALIGN: int = 16384  # Apple Silicon arm64 OS page size (16 KiB)
 BLOB_ALIGN: int = 64
@@ -1678,7 +1683,9 @@ class PrefixDiskStore:
         eff_snap_codec = resolve_snapshot_codec(norm_snap_codec)
 
         self.root_dir: Path = Path(root_dir).expanduser().resolve()
-        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._lease = disk_lease.get()
+        if self._lease is None:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
         self.disk_byte_budget: int = int(disk_byte_budget)
         self.min_disk_tokens: int = int(min_disk_tokens)
         self.admission_min_hits: int = int(admission_min_hits)
@@ -1729,7 +1736,15 @@ class PrefixDiskStore:
         self.statetier_compressed_bytes: int = 0
         self.statetier_bytes_saved: int = 0
 
-        self._scan_existing()
+        if self._available():
+            try:
+                self._scan_existing()
+            except FileNotFoundError:
+                if self._available():
+                    raise
+
+    def _available(self) -> bool:
+        return self._lease is None or self._lease(self.root_dir)
 
     def _entry_path(self, key: str) -> Path:
         return self.root_dir / f"{_validate_key(key)}{FILE_EXT}"
@@ -2319,6 +2334,8 @@ class PrefixDiskStore:
         sessions: Sequence[str] | set[str] | None = None,
     ) -> bool:
         """Atomically spill a prefix chain segment to SSD via 16 KiB-aligned `F_NOCACHE` `pwritev`."""
+        if not self._available():
+            return False
         ckey = _validate_key(chain_key)
         pkey = "root" if not parent_chain_key or parent_chain_key == "root" else _validate_key(parent_chain_key)
         fkey = ckey if first_chunk_key is None else _validate_key(first_chunk_key)
@@ -2548,6 +2565,8 @@ class PrefixDiskStore:
         sessions: Sequence[str] | set[str] | None = None,
     ) -> bool:
         """Atomically write ONLY a node's recurrent snapshot section (`.pfxs`) via `F_NOCACHE` `pwritev`."""
+        if not self._available():
+            return False
         if snapshot is None:
             return False
         ckey = _validate_key(chain_key)
@@ -2724,6 +2743,8 @@ class PrefixDiskStore:
         expected_tokens: Sequence[int] | None = None,
     ) -> Any | None:
         """O(1) single-snapshot `F_NOCACHE` reload reading ONLY the snapshot section (zero chunk I/O)."""
+        if not self._available():
+            return None
         try:
             ckey = _validate_key(chain_key)
         except ValueError:
@@ -2837,6 +2858,8 @@ class PrefixDiskStore:
         verify_snapshot_crc: bool = False,
     ) -> DiskLoadedSegment | None:
         """Reload one segment with `F_NOCACHE` 16 KiB-aligned `preadv` + fail-closed CRC32 verification."""
+        if not self._available():
+            return None
         try:
             ckey = _validate_key(chain_key)
         except ValueError:
