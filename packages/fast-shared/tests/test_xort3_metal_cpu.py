@@ -161,7 +161,7 @@ def test_zero_mlx_eager_import_and_pure_numpy_path() -> None:
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
 
 
-def test_abi_constants_exact_128_uniform_state_occupancy_and_pal1024() -> None:
+def test_abi_constants_exact_256_uniform_state_occupancy_and_pal1024() -> None:
     assert XORT3_G128_FORMAT_VERSION == 1
     assert XORT3_G128_FORMAT_ID == "xort3_g128_v1"
     assert XORT3_CODEC_TAG == "xort3_g128"
@@ -277,7 +277,7 @@ def test_validation_fail_closed_and_empty_tensors() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_viterbi_cpu_roundtrip_and_gpu_cpu_fallback_parity() -> None:
+def test_viterbi_cpu_roundtrip_and_fallback_parity() -> None:
     import mlx.core as mx
 
     rng = np.random.default_rng(99)

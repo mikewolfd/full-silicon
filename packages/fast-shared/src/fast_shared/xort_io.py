@@ -931,17 +931,23 @@ def load_xort_linear(
         codec if codec is not None else manifest.codecs.get(key_prefix, manifest.codec)
     )
     if eff_codec == XORT_CODEC_XORT3:
-        e_dim, _, _, _ = validate_xort3_g128_tensors(packed, meta, K=k_dim)
+        e_dim, _, _, is_2d = validate_xort3_g128_tensors(packed, meta, K=k_dim)
         if e_dim != 1:
             raise ValueError(
                 f"load_xort_linear expects dense 2D or E=1 xort3_g128 tensors for {key_prefix!r}, got E={e_dim}"
             )
+        if not is_2d:
+            packed = packed[0]
+            meta = meta[0]
         return Xort3Linear(packed, meta, k_dim=k_dim, bias=bias)
-    e_dim, _, _, _ = validate_xort_g128_tensors(packed, meta, K=k_dim, L=manifest.L)
+    e_dim, _, _, is_2d = validate_xort_g128_tensors(packed, meta, K=k_dim, L=manifest.L)
     if e_dim != 1:
         raise ValueError(
             f"load_xort_linear expects dense 2D or E=1 xort_g128 tensors for {key_prefix!r}, got E={e_dim}"
         )
+    if not is_2d:
+        packed = packed[0]
+        meta = meta[0]
     return XortLinear(packed, meta, k_dim=k_dim, L=manifest.L, bias=bias, lut_mode=lut_mode)
 
 

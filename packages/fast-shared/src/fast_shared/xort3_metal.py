@@ -341,7 +341,7 @@ def pack_xort3_g128_np(
     boundary: np.ndarray,
     scales_f16: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pack ``(..., n_g128, 128)`` 3-bit codes, 9-bit boundaries & FP16 scales into ``xort3_g128``.
+    """Pack ``(..., n_g128, 128)`` 3-bit codes, 10-bit boundaries & FP16 scales into ``xort3_g128``.
 
     Supports both 2D weight prefix ``(N, n_g128, 128)`` and 3D ``(E, N, n_g128, 128)``.
     Returns contiguous ``(packed_u32, meta_u32)``.
@@ -894,7 +894,7 @@ def _get_xort3_decode_header() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 5. Zero-Spill Metal Kernels: M=1 QMV, M=2..15 R_tile=4, M>=16 Dequant, Viterbi
+# 5. Zero-Spill Metal Kernels: M=1..2 QMV, M=3..15 R_tile=4, M>=16 Dequant, Viterbi
 # ---------------------------------------------------------------------------
 
 
