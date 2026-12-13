@@ -71,7 +71,7 @@ def test_qmm_xort3_and_xort2_rtile4_gpu_parity_all_m_and_const_x(
     sc = rng.uniform(0.3 * sc_scale, sc_scale, size=(N, n_g128)).astype(np.float16)
 
     c3 = rng.integers(0, 8, size=(N, n_g128, 128), dtype=np.uint8)
-    b3 = rng.integers(0, 512, size=(N, n_g128), dtype=np.uint32)
+    b3 = rng.integers(0, 1024, size=(N, n_g128), dtype=np.uint32)
     pk3_np, mt3_np = pack_xort3_g128_np(c3, b3, sc)
     w3_ref = dequantize_xort3_g128_np(pk3_np, mt3_np, K=K)
     pk3_mx, mt3_mx = mx.array(pk3_np), mx.array(mt3_np)
@@ -87,7 +87,7 @@ def test_qmm_xort3_and_xort2_rtile4_gpu_parity_all_m_and_const_x(
     pk2_12_mx, mt2_12_mx = mx.array(pk2_12_np), mx.array(mt2_12_np)
     mx.eval(pk3_mx, mt3_mx, pk2_14_mx, mt2_14_mx, pk2_12_mx, mt2_12_mx)
 
-    for M in (1, 2, 4, 7, 8, 12, 16):
+    for M in (1, 2, 3, 4, 7, 8, 12, 15, 16):
         x_mx = mx.array((rng.standard_normal((M, K)) * 0.15).astype(np.float32), dtype=dt)
         mx.eval(x_mx)
         x_ref = np.asarray(x_mx.astype(mx.float32), dtype=np.float32)
@@ -111,7 +111,7 @@ def test_dequantize_xort3_metal_and_unaligned_k_gpu() -> None:
     for prefix, K in [((32,), 256), ((2, 17), 192), ((7,), 131)]:
         n_g128 = (K + 127) // 128
         codes = rng.integers(0, 8, size=(*prefix, n_g128, 128), dtype=np.uint8)
-        bnd = rng.integers(0, 512, size=(*prefix, n_g128), dtype=np.uint32)
+        bnd = rng.integers(0, 1024, size=(*prefix, n_g128), dtype=np.uint32)
         sc = rng.uniform(-0.2, 0.2, size=(*prefix, n_g128)).astype(np.float16)
         pk_np, mt_np = pack_xort3_g128_np(codes, bnd, sc)
         ref = dequantize_xort3_g128_np(pk_np, mt_np, K=K)
@@ -187,3 +187,89 @@ def test_viterbi_and_block_ldlq_gpu_parity_vs_cpu() -> None:
     assert abs(loss_l - loss_lc) / max(loss_lc, 1e-12) < 0.02, (
         f"GPU vs CPU Block-LDLQ loss diverged: gpu={loss_l} cpu={loss_lc}"
     )
+
+    # 3. Fail-closed GPU Viterbi input validation (non-finite w / negative omega)
+    w_bad = w_blks.copy()
+    w_bad[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        viterbi_encode_xort3_gpu(w_bad, om)
+    om_bad = om.copy()
+    om_bad[0, 0] = -1.0
+    with pytest.raises(ValueError, match="non-negative"):
+        viterbi_encode_xort3_gpu(w_blks, om_bad)
+
+
+def test_gpu_edge_shapes_inactive_klanes_l16_and_half2_widen_safety() -> None:
+    """Exercise tail N, trailing inactive K-lanes (n_g128 % 4 != 0), device x > 4 KiB, M=0/1/2/3/15/16, L=16, 1D/3D/strided x, and half2 horizontal-add widening."""
+    rng = np.random.default_rng(9001)
+
+    # 1. Tail N in {1, 17, 33} x K in {128, 640, 2560} (n_g128 = 1, 5, 20; K=2560 forces device x > 4 KiB)
+    for N, K in ((1, 128), (17, 640), (33, 2560)):
+        n_g128 = K // 128
+        sc_scale = 0.008 / float(np.sqrt(n_g128))
+        sc = rng.uniform(0.3 * sc_scale, sc_scale, size=(N, n_g128)).astype(np.float16)
+        c3 = rng.integers(0, 8, size=(N, n_g128, 128), dtype=np.uint8)
+        b3 = rng.integers(0, 1024, size=(N, n_g128), dtype=np.uint32)
+        pk3_np, mt3_np = pack_xort3_g128_np(c3, b3, sc)
+        w3_ref = dequantize_xort3_g128_np(pk3_np, mt3_np, K=K)
+        pk3_mx, mt3_mx = mx.array(pk3_np), mx.array(mt3_np)
+
+        c2 = rng.integers(0, 4, size=(N, n_g128, 128), dtype=np.uint8)
+        b2_14 = rng.integers(0, 4096, size=(N, n_g128), dtype=np.uint32)
+        b2_16 = rng.integers(0, 16384, size=(N, n_g128), dtype=np.uint32)
+        pk2_14_np, mt2_14_np = pack_xort_g128_np(c2, b2_14, sc, L=14)
+        pk2_16_np, mt2_16_np = pack_xort_g128_np(c2, b2_16, sc, L=16)
+        w2_14_ref = dequantize_xor_trellis_np(pk2_14_np, mt2_14_np, K=K, L=14)
+        w2_16_ref = dequantize_xor_trellis_np(pk2_16_np, mt2_16_np, K=K, L=16)
+        pk2_14_mx, mt2_14_mx = mx.array(pk2_14_np), mx.array(mt2_14_np)
+        pk2_16_mx, mt2_16_mx = mx.array(pk2_16_np), mx.array(mt2_16_np)
+        mx.eval(pk3_mx, mt3_mx, pk2_14_mx, mt2_14_mx, pk2_16_mx, mt2_16_mx)
+
+        for M in (0, 1, 2, 3, 7, 15, 16):
+            x_mx = mx.array((rng.standard_normal((M, K)) * 0.15).astype(np.float32), dtype=mx.bfloat16)
+            mx.eval(x_mx)
+            y3 = qmm_xort3(x_mx, pk3_mx, mt3_mx, K=K)
+            y2_14 = qmm_xor_trellis(x_mx, pk2_14_mx, mt2_14_mx, K=K, L=14, lut_mode="auto")
+            y2_16 = qmm_xor_trellis(x_mx, pk2_16_mx, mt2_16_mx, K=K, L=16, lut_mode="auto")
+            mx.eval(y3, y2_14, y2_16)
+            assert y3.shape == (M, N) and y2_14.shape == (M, N) and y2_16.shape == (M, N)
+            if M > 0:
+                x_ref = np.asarray(x_mx.astype(mx.float32), dtype=np.float32)
+                assert float(np.max(np.abs(np.asarray(y3.astype(mx.float32)) - x_ref @ w3_ref.T))) <= 2e-3
+                assert float(np.max(np.abs(np.asarray(y2_14.astype(mx.float32)) - x_ref @ w2_14_ref.T))) <= 2e-3
+                assert float(np.max(np.abs(np.asarray(y2_16.astype(mx.float32)) - x_ref @ w2_16_ref.T))) <= 2e-3
+
+        # 1D, 3D, and non-contiguous strided x
+        x_1d = mx.array((rng.standard_normal((K,)) * 0.15).astype(np.float32), dtype=mx.bfloat16)
+        x_3d = mx.array((rng.standard_normal((2, 3, K)) * 0.15).astype(np.float32), dtype=mx.float16)
+        x_wide = mx.array((rng.standard_normal((4, K * 2)) * 0.15).astype(np.float32), dtype=mx.bfloat16)
+        x_nc = x_wide[:, ::2]  # non-contiguous stride=2
+        y_1d = qmm_xort3(x_1d, pk3_mx, mt3_mx, K=K)
+        y_3d = qmm_xort3(x_3d, pk3_mx, mt3_mx, K=K)
+        y_nc = qmm_xort3(x_nc, pk3_mx, mt3_mx, K=K)
+        y2_nc = qmm_xor_trellis(x_nc, pk2_14_mx, mt2_14_mx, K=K, L=14, lut_mode="auto")
+        mx.eval(y_1d, y_3d, y_nc, y2_nc)
+        assert y_1d.shape == (N,) and y_3d.shape == (2, 3, N) and y_nc.shape == (4, N)
+        x_nc_ref = np.asarray(x_nc.astype(mx.float32), dtype=np.float32)
+        assert float(np.max(np.abs(np.asarray(y_nc.astype(mx.float32)) - x_nc_ref @ w3_ref.T))) <= 2e-3
+        assert float(np.max(np.abs(np.asarray(y2_nc.astype(mx.float32)) - x_nc_ref @ w2_14_ref.T))) <= 2e-3
+
+    # 2. Half2 horizontal-add widening check: individual dh0.x, dh0.y ~ 40,000 (< 65504) whose
+    #    sum (~80,000) would overflow half if added before widening to float!
+    #    Use a constant positive decoded pattern (codes chosen via Viterbi targeting +8.0 everywhere)
+    w_pos = np.full((2, 128), 8.0, dtype=np.float32)
+    rec_p, cod_p, bnd_p = viterbi_encode_xort3_np(w_pos, normalize_omega=False)
+    sc_tiny = np.full((2, 1), 1e-4, dtype=np.float16)
+    pk_p, mt_p = pack_xort3_g128_np(cod_p[:, None, :], bnd_p[:, None], sc_tiny)
+    w_p_ref = dequantize_xort3_g128_np(pk_p, mt_p, K=128)
+    # 16 terms per lane of dh0.x/dh0.y, each ~8 * 300 = 2400 -> dh0.x ~ 38400 (< 65504),
+    # dh0.x + dh0.y ~ 76800 (> 65504 -> would be +inf in half, finite ~76800 in float!)
+    x_big = mx.full((4, 128), 300.0, dtype=mx.bfloat16)
+    pk_p_mx, mt_p_mx = mx.array(pk_p), mx.array(mt_p)
+    for M_big in (1, 2, 4):
+        yb = qmm_xort3(x_big[:M_big], pk_p_mx, mt_p_mx, K=128)
+        mx.eval(yb)
+        yb_np = np.asarray(yb.astype(mx.float32), dtype=np.float32)
+        ref_b = np.asarray(x_big[:M_big].astype(mx.float32)) @ w_p_ref.T
+        assert np.all(np.isfinite(yb_np)), f"half2 horizontal add overflowed at M={M_big}: {yb_np}"
+        np.testing.assert_allclose(yb_np, ref_b, rtol=2e-2, atol=0.5)

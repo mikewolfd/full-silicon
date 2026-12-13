@@ -4067,7 +4067,7 @@ def _collect_fast_shared_xort3_metal(ctx: _CollectorCtx) -> None:
             f"xort3_qmv_L12_tg_{dtag}",
             x3,
             lambda dtag=dtag: x3._get_qmv_m1_kernel(mx, dtype_tag=dtag),
-            hot_path="xort3_g128 3.25bpw M=1 QMV (fs-wg5y)",
+            hot_path="xort3_g128 3.25bpw M=1..2 QMV C2_ub2_L12 (fs-wg5y)",
             t_metal=tm,
             buf_overrides=x3_ov,
         )
@@ -4075,12 +4075,12 @@ def _collect_fast_shared_xort3_metal(ctx: _CollectorCtx) -> None:
             f"xort3_rtile4_L12_tg_{dtag}",
             x3,
             lambda dtag=dtag: x3._get_rtile4_kernel(mx, dtype_tag=dtag),
-            hot_path="xort3_g128 3.25bpw R_tile=4 dense verify (fs-wg5y)",
+            hot_path="xort3_g128 3.25bpw M=3..15 R_tile=4 dense verify (fs-wg5y)",
             t_metal=tm,
             buf_overrides=x3_ov,
         )
     for k_al in (True, False):
-        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half"), ("f32", "float")):
             ctx.capture_one(
                 f"xort3_dequant_L12_al{int(k_al)}_{dtag}",
                 x3,
@@ -4095,12 +4095,13 @@ def _collect_fast_shared_xort3_metal(ctx: _CollectorCtx) -> None:
         "xort3_viterbi_L12",
         x3,
         lambda: x3._get_viterbi_kernel(mx),
-        hot_path="xort3_g128 L=12 512-state Viterbi encoder (fs-wg5y)",
+        hot_path="xort3_g128 L_c01=12 1024-state FP32 Viterbi encoder (fs-wg5y)",
         t_metal="float",
         buf_overrides={
             "w_in": "const device float*",
             "omega_in": "const device float*",
-            "decoded_states": "const device float*",
+            "ds_b0": "const device float*",
+            "ds_b1": "const device float*",
             "params": "const device uint*",
             "recon_out": "device float*",
             "codes_out": "device uchar*",

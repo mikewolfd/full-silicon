@@ -1,32 +1,42 @@
-"""Word-Parallel Bit-Sliced 3.250 bpw XOR-Trellis (`xort3_g128`, `FWHT=0`) & `Block-LDLQ(128)`.
+"""Word-Parallel Bit-Sliced 3.250 bpw XOR-Trellis (`xort3_g128`, `FWHT=0`, `C2_ub2_L12`) & `Block-LDLQ(128)`.
 
-Production Apple Silicon Metal decoder, `L=12` 512-state Viterbi encoder, and `Block-LDLQ(128)`
-Cholesky error-feedback quantizer for rotation-free (`FWHT=0`) `3.2500 bpw` `xort3_g128` weights
-(`52 B / 128w`, 16B-aligned `3 x uint4` payload + `uint32` metadata word):
+Production Apple Silicon Metal decoder, `L_c01=12` 1,024-state Ungerboeck uncoded-`b2` Viterbi
+encoder, and `Block-LDLQ(128)` Cholesky error-feedback quantizer for rotation-free (`FWHT=0`)
+`3.2500 bpw` `xort3_g128` weights (`52 B / 128w`, 16B-aligned `3 x uint4` payload + `uint32`
+metadata word):
 
   1. Versioned ``xort3_g128_v1`` wire ABI (`XORT3_G128_FORMAT_VERSION`, `xort3_g128_metadata`):
      * `8 x uint32` (`32 B`) interleaved 2-bit plane `c01` (16 weights/word) + `4 x uint32`
-       (`16 B`) 3rd bitplane `b2` (32 weights/word) = `48 B` (`3 x uint4`, 16B-aligned).
+       (`16 B`) uncoded 3rd bitplane `b2` (32 weights/word) = `48 B` (`3 x uint4`, 16B-aligned).
      * `1 x uint32` (`4 B`) metadata word:
-       ``bnd_c01[5:0] | (bnd_b2[2:0] << 6) | (fp16_scale << 16)`` (7 free bits `[15:9]`).
-     * `L=12` 512-state Mealy trellis (`4096` transitions, exact `128/128` uniform palette
-       occupancy) with unconstrained per-block 9-bit boundary state and `FP5-wide11` (`±11`,
-       dual-zero rank-mod-4 Ungerboeck set-partitioned 32-level) zero-byte palette (`PAL32_SP`).
+       ``bnd_c01[9:0] | (fp16_scale << 16)`` (6 free bits `[15:10]`).
+     * `L_c01=12` 1,024-state Mealy trellis (`4,096` `c01` transitions × uncoded parallel-transition
+       MSB `b2 in {0, 1}`, exact `256/256` uniform occupancy across all 16 `(p, bp01)` cosets and
+       all 32 palette levels) with unconstrained per-block 10-bit `bnd_c01` boundary state and
+       fixed `FP5-wide11` (`±11`, dual-zero rank-mod-4 Ungerboeck set-partitioned 32-level)
+       zero-byte palette (`PAL32_SP`).
   2. Pure-NumPy bit-exact oracle & CPU fallback (`pack_xort3_g128_np`, `unpack_xort3_g128_np`,
      `dequantize_xort3_g128_np`, `viterbi_encode_xort3_np`) with zero eager ``mlx`` import at
      module load.
   3. Zero-spill (`0 B` AGX Mach-O stack spill, `const_device_violation=False` on Apple9 & Apple10)
      Apple Silicon Metal inference kernels (`qmm_xort3`, `dequantize_xort3_metal`):
-     * `M = 1`: interleaved `rn=2` `tg_h2_1024` (`4 KiB` TG-SRAM `half2[1024]` pair-LUT) +
+     * `M in {1, 2}`: interleaved `rn=2` `tg_h2_1024` (`4 KiB` TG-SRAM `half2[1024]` pair-LUT) +
        `half2` FMA shift-register QMV (`xort3_qmv_L12_tg_{bf16,fp16}`).
-     * `M in 2..15`: register-amortized `R_tile=4` dense verify QMM
+     * `M in 3..15`: register-amortized `R_tile=4` dense verify QMM with `x_tg[4][128]` staging
        (`xort3_rtile4_L12_tg_{bf16,fp16}`).
      * `M >= 16` (or FP32 / unaligned `K`): decoupled Metal dequantize (`xort3_dequant_L12_*`)
        followed by native `mx.matmul(x, W.T)`.
-  4. `L=12` 512-state Metal GPU Viterbi (`viterbi_encode_xort3_gpu`) and `quantize_xort3_weights`
-     supporting both diagonal `h_diag` weighting and full-rank `Block-LDLQ(128)` Cholesky error
-     feedback (using `diag(L_jj L_jj^T) = diag(D_b)` branch weights, ridge damping
-     `damp_frac * mean(diag(H))`, and clean CPU fallback when `FAST_SILICON_CPU_ONLY=1`).
+     * **Activation dynamic-range envelope:** the fused BF16/FP16 QMV and `R_tile=4` kernels cast
+       `x` elements into `half` and accumulate each 64-weight half-group dot product in `half2`
+       before widening each lane to FP32 (`(float(dh0.x) + float(dh0.y)) + ...`). Inputs `x` and
+       their unscaled 64-element half-group dot products must stay within finite FP16 range
+       (`<= 65504`); callers with extreme activation magnitudes should pass FP32 or
+       `prefill_dequant_min_m=1` to route through the decoupled FP32 dequant path.
+  4. `L_c01=12` 1,024-state full-FP32 (`8 KiB` TG-SRAM) Metal GPU Viterbi with per-step min-shift
+     (`viterbi_encode_xort3_gpu`) and `quantize_xort3_weights` supporting both diagonal `h_diag`
+     weighting and full-rank `Block-LDLQ(128)` Cholesky error feedback (using
+     `diag(L_jj L_jj^T) = diag(D_b)` branch weights, ridge damping `damp_frac * mean(diag(H))`,
+     and clean CPU fallback when `FAST_SILICON_CPU_ONLY=1`).
 
 Prior-Art Attribution (Engineering Synthesis):
   This module is a production Apple Silicon engineering synthesis combining known techniques
@@ -36,6 +46,8 @@ Prior-Art Attribution (Engineering Synthesis):
     - `k=3` rotation-free (`FWHT=0`) trellis weight quantization: CurveTQ (arXiv:2610.09212).
     - `2b+1b` bit-planar split + `half2` shared-memory pair-LUT decoding: FLUTE
       (arXiv:2407.10960).
+    - Ungerboeck parallel-transition uncoded MSB (`b2`) + set-partitioned coset trellis:
+      Ungerboeck (1982).
 """
 
 from __future__ import annotations
@@ -58,12 +70,13 @@ XORT3_G128_FORMAT_ID: str = "xort3_g128_v1"
 XORT3_CODEC_TAG: str = "xort3_g128"
 XORT3_GROUP_SIZE: int = 128
 XORT3_L: int = 12
-XORT3_NUM_STATES: int = 512  # 2^(L - 3) = 512 states (9-bit boundary state)
-XORT3_NUM_TRANSITIONS: int = 4096  # 2^L = 4096 transitions (512 states x 8 branches)
+XORT3_NUM_STATES: int = 1024  # 2^(L_c01 - 2) = 1,024 states (10-bit bnd_c01)
+XORT3_NUM_TRANSITIONS: int = 4096  # 2^L_c01 = 4,096 c01 transitions (1,024 states x 4 branches)
+XORT3_BND_MASK: int = 0x3FF  # 10-bit unconstrained boundary state mask
 XORT3_G128_C01_WORDS: int = 8  # 8 x uint32 = 32 B (16 x 2-bit codes / word)
-XORT3_G128_B2_WORDS: int = 4  # 4 x uint32 = 16 B (32 x 1-bit codes / word)
+XORT3_G128_B2_WORDS: int = 4  # 4 x uint32 = 16 B (32 x 1-bit uncoded MSB codes / word)
 XORT3_G128_PACKED_WORDS: int = 12  # 12 x uint32 = 48 B = 3 x uint4 (16B-aligned)
-XORT3_G128_META_WORDS: int = 1  # 1 x uint32 = 4 B: bnd_c01[5:0] | bnd_b2[2:0]<<6 | f16_scale<<16
+XORT3_G128_META_WORDS: int = 1  # 1 x uint32 = 4 B: bnd_c01[9:0] | free[15:10] | f16_scale<<16
 XORT3_G128_BYTES_PER_GROUP: int = 52  # 48 + 4 = 52 B / 128w = 3.2500 bpw exact
 XORT3_G128_BPW: float = 3.25
 
@@ -101,30 +114,43 @@ PAL32_SP: np.ndarray = build_pal32_sp(PAL32_SORTED_FP5_WIDE11)
 PAL32_RMS: float = float(math.sqrt(float(np.mean(PAL32_SP.astype(np.float64) ** 2))))
 
 
-def xort3_scalar_idx32(s12: int) -> int:
-    """Exact scalar map from 12-bit transition ``c0 | (c1<<3) | (c2<<6) | (c3<<9)`` to 5-bit idx."""
-    v = int(s12) & 0xFFF
-    c01_0 = v & 3
-    b2_0 = (v >> 2) & 1
-    c01_1 = (v >> 3) & 3
-    b2_1 = (v >> 5) & 1
-    c01_2 = (v >> 6) & 3
-    b2_2 = (v >> 8) & 1
-    c01_3 = (v >> 9) & 3
-    b2_3 = (v >> 11) & 1
-    s_c01 = c01_0 | (c01_1 << 2) | (c01_2 << 4) | (c01_3 << 6)
-    pk = ((s_c01 >> 2) ^ (s_c01 >> 3) ^ (s_c01 >> 6)) & 3
-    bk = (c01_0 ^ (s_c01 >> 4) ^ (s_c01 >> 5)) & 3
-    b2k = b2_0 ^ b2_1 ^ b2_3
+def xort3_scalar_idx32(s12: int, b2: int = 0) -> int:
+    """Exact scalar map from 12-bit ``c01`` transition ``t`` and uncoded ``b2 in {0, 1}`` to 5-bit idx.
+
+    Zero-mask 3-tap ``L_c01 = 12`` (1,024-state) Ungerboeck polynomial:
+      ``P    = (t >> 2) ^ (t >> 7) ^ (t >> 10)``
+      ``Bp01 = t ^ (t >> 4) ^ (t >> 9)``
+      ``idx5 = (P << 3) | ((b2 & 1) << 2) | Bp01``
+    """
+    t = int(s12) & 0xFFF
+    pk = ((t >> 2) ^ (t >> 7) ^ (t >> 10)) & 3
+    bk = (t ^ (t >> 4) ^ (t >> 9)) & 3
+    b2k = int(b2) & 1
     return (pk << 3) | (b2k << 2) | bk
 
 
-XORT3_ALL_IDX32: np.ndarray = np.array(
-    [xort3_scalar_idx32(s) for s in range(XORT3_NUM_TRANSITIONS)], dtype=np.uint32
-)
-XORT3_ALL_IDX32.setflags(write=False)
+def _build_xort3_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    t = np.arange(XORT3_NUM_TRANSITIONS, dtype=np.uint32)
+    pk = ((t >> np.uint32(2)) ^ (t >> np.uint32(7)) ^ (t >> np.uint32(10))) & np.uint32(3)
+    bk = (t ^ (t >> np.uint32(4)) ^ (t >> np.uint32(9))) & np.uint32(3)
+    idx16 = (pk << np.uint32(2)) | bk
+    idx_b0 = (pk << np.uint32(3)) | bk
+    idx_b1 = idx_b0 | np.uint32(4)
+    all_idx32 = np.ascontiguousarray(np.stack([idx_b0, idx_b1], axis=0), dtype=np.uint32)
+    ds_b0 = np.ascontiguousarray(PAL32_SP[idx_b0], dtype=np.float32)
+    ds_b1 = np.ascontiguousarray(PAL32_SP[idx_b1], dtype=np.float32)
+    return idx16, all_idx32, ds_b0, ds_b1
 
-XORT3_DS4096: np.ndarray = np.ascontiguousarray(PAL32_SP[XORT3_ALL_IDX32], dtype=np.float32)
+
+XORT3_ALL_IDX16, XORT3_ALL_IDX32, XORT3_DS_B0, XORT3_DS_B1 = _build_xort3_tables()
+XORT3_ALL_IDX16.setflags(write=False)
+XORT3_ALL_IDX32.setflags(write=False)
+XORT3_DS_B0.setflags(write=False)
+XORT3_DS_B1.setflags(write=False)
+
+XORT3_DS4096: np.ndarray = np.ascontiguousarray(
+    np.stack([XORT3_DS_B0, XORT3_DS_B1], axis=0), dtype=np.float32
+)
 XORT3_DS4096.setflags(write=False)
 
 
@@ -153,7 +179,14 @@ def build_pal1024_h2_np(pal32_sp: np.ndarray = PAL32_SP) -> np.ndarray:
 
 @dataclass(frozen=True)
 class Xort3QuantStats:
-    """Summary telemetry returned by `quantize_xort3_weights(..., return_stats=True)`."""
+    """Summary telemetry returned by `quantize_xort3_weights(..., return_stats=True)`.
+
+    Notes:
+      - ``sqnr_db`` is unweighted FP64 signal-to-quantization-noise ratio over the weight tensor.
+      - ``weighted_sqnr_db`` is curvature-weighted SQNR weighted by ``diag(H_d)`` (damped Hessian
+        diagonal) when ``H`` is provided for ``Block-LDLQ(128)``, or by ``h_diag`` when diagonal
+        weights are provided.
+    """
 
     sqnr_db: float
     weighted_sqnr_db: float
@@ -222,6 +255,8 @@ def xort3_g128_metadata(
         "group_size": XORT3_GROUP_SIZE,
         "L": XORT3_L,
         "num_states": XORT3_NUM_STATES,
+        "uncoded_b2": True,
+        "bnd_bits": 10,
         "palette": "fp5_wide11_sp",
         "bpw": XORT3_G128_BPW,
         "bytes_per_group": XORT3_G128_BYTES_PER_GROUP,
@@ -347,19 +382,9 @@ def pack_xort3_g128_np(
 
     packed = np.concatenate([w_c01, w_b2], axis=-1).reshape(*prefix, n_g128 * XORT3_G128_PACKED_WORDS)
 
-    b9 = bnd_arr.astype(np.uint32) & np.uint32(0x1FF)
-    bnd_c01_6 = (
-        (b9 & np.uint32(3))
-        | (((b9 >> np.uint32(3)) & np.uint32(3)) << np.uint32(2))
-        | (((b9 >> np.uint32(6)) & np.uint32(3)) << np.uint32(4))
-    )
-    bnd_b2_3 = (
-        ((b9 >> np.uint32(2)) & np.uint32(1))
-        | (((b9 >> np.uint32(5)) & np.uint32(1)) << np.uint32(1))
-        | (((b9 >> np.uint32(8)) & np.uint32(1)) << np.uint32(2))
-    )
+    b10 = bnd_arr.astype(np.uint32) & np.uint32(XORT3_BND_MASK)
     sc_u16 = np.ascontiguousarray(sc_arr, dtype=np.float16).view(np.uint16).astype(np.uint32)
-    meta = bnd_c01_6 | (bnd_b2_3 << np.uint32(6)) | (sc_u16 << np.uint32(16))
+    meta = b10 | (sc_u16 << np.uint32(16))
     return (
         np.ascontiguousarray(packed, dtype=np.uint32),
         np.ascontiguousarray(meta, dtype=np.uint32),
@@ -396,16 +421,7 @@ def unpack_xort3_g128_np(
     b2 = ((w_b2[..., None] >> sh1) & np.uint32(1)).reshape(*prefix, n_g128, XORT3_GROUP_SIZE)
     codes = (c01 | (b2 << np.uint32(2))).astype(np.uint8)
 
-    bnd_c01 = m_np & np.uint32(0x3F)
-    bnd_b2 = (m_np >> np.uint32(6)) & np.uint32(0x7)
-    bnd = (
-        (bnd_c01 & np.uint32(3))
-        | ((bnd_b2 & np.uint32(1)) << np.uint32(2))
-        | (((bnd_c01 >> np.uint32(2)) & np.uint32(3)) << np.uint32(3))
-        | (((bnd_b2 >> np.uint32(1)) & np.uint32(1)) << np.uint32(5))
-        | (((bnd_c01 >> np.uint32(4)) & np.uint32(3)) << np.uint32(6))
-        | (((bnd_b2 >> np.uint32(2)) & np.uint32(1)) << np.uint32(8))
-    ).astype(np.uint32)
+    bnd = (m_np & np.uint32(XORT3_BND_MASK)).astype(np.uint32)
     scales_f16 = (m_np >> np.uint32(16)).astype(np.uint16).view(np.float16)
     return (
         np.ascontiguousarray(codes, dtype=np.uint8),
@@ -441,30 +457,26 @@ def dequantize_xort3_g128_np(
     p_blk = np.asarray(packed, dtype=np.uint32).reshape(n_rows, n_g128, XORT3_G128_PACKED_WORDS)
     m_blk = np.asarray(meta, dtype=np.uint32).reshape(n_rows, n_g128)
 
-    bnd_c01 = (m_blk & np.uint32(0x3F)).astype(np.uint64)
-    bnd_b2 = (m_blk >> np.uint32(6)) & np.uint32(0x7)
+    bnd_c01 = (m_blk & np.uint32(XORT3_BND_MASK)).astype(np.uint64)
     sc = (m_blk >> np.uint32(16)).astype(np.uint16).view(np.float16).astype(np.float32)
 
-    # Word-parallel 2-bit c01 stream (8 x uint32 + 6-bit boundary -> 8 x 16 weights)
+    # Word-parallel 2-bit c01 stream (8 x uint32 + 10-bit boundary -> 8 x 16 weights)
     c01_u64 = p_blk[:, :, :XORT3_G128_C01_WORDS].astype(np.uint64)
     c01_ext = np.concatenate([c01_u64, bnd_c01[:, :, None]], axis=-1)
     s_u64 = c01_ext[:, :, :-1] | (c01_ext[:, :, 1:] << np.uint64(32))
     mask32 = np.uint64(0xFFFFFFFF)
-    p_u32 = (((s_u64 >> np.uint64(2)) ^ (s_u64 >> np.uint64(3)) ^ (s_u64 >> np.uint64(6))) & mask32).astype(
+    p_u32 = (((s_u64 >> np.uint64(2)) ^ (s_u64 >> np.uint64(7)) ^ (s_u64 >> np.uint64(10))) & mask32).astype(
         np.uint32
     )
-    bp01_u32 = ((c01_ext[:, :, :-1] ^ (s_u64 >> np.uint64(4)) ^ (s_u64 >> np.uint64(5))) & mask32).astype(
+    bp01_u32 = ((c01_ext[:, :, :-1] ^ (s_u64 >> np.uint64(4)) ^ (s_u64 >> np.uint64(9))) & mask32).astype(
         np.uint32
     )
 
-    # Word-parallel 1-bit b2 stream (4 x uint32 -> 8 x uint16 + 3-bit boundary)
+    # Uncoded 1-bit b2 stream (4 x uint32 -> 8 x uint16 directly, zero XOR / zero boundary)
     b2_w = p_blk[:, :, XORT3_G128_C01_WORDS:]
-    b2_h = np.empty((n_rows, n_g128, 9), dtype=np.uint32)
-    b2_h[:, :, 0:8:2] = b2_w & np.uint32(0xFFFF)
-    b2_h[:, :, 1:8:2] = (b2_w >> np.uint32(16)) & np.uint32(0xFFFF)
-    b2_h[:, :, 8] = bnd_b2
-    b2_u32 = b2_h[:, :, :-1] | (b2_h[:, :, 1:] << np.uint32(16))
-    b2p_u32 = (b2_h[:, :, :-1] ^ (b2_u32 >> np.uint32(1)) ^ (b2_u32 >> np.uint32(3))) & np.uint32(0xFFFF)
+    b2p_u32 = np.empty((n_rows, n_g128, XORT3_G128_C01_WORDS), dtype=np.uint32)
+    b2p_u32[:, :, 0:8:2] = b2_w & np.uint32(0xFFFF)
+    b2p_u32[:, :, 1:8:2] = (b2_w >> np.uint32(16)) & np.uint32(0xFFFF)
 
     sh2 = (np.arange(16, dtype=np.uint32) * np.uint32(2))[None, None, None, :]
     sh1 = np.arange(16, dtype=np.uint32)[None, None, None, :]
@@ -507,14 +519,35 @@ def _normalize_omega_block_np(
     return om / scale
 
 
+def _resolve_ds_pair_np(
+    decoded_states: Any | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if decoded_states is None:
+        return XORT3_DS_B0, XORT3_DS_B1
+    if isinstance(decoded_states, (tuple, list)) and len(decoded_states) == 2:
+        d0 = np.ascontiguousarray(decoded_states[0], dtype=np.float32)
+        d1 = np.ascontiguousarray(decoded_states[1], dtype=np.float32)
+        if d0.shape != (XORT3_NUM_TRANSITIONS,) or d1.shape != (XORT3_NUM_TRANSITIONS,):
+            raise ValueError(
+                f"decoded_states pair must have shapes ({XORT3_NUM_TRANSITIONS},), got {d0.shape}, {d1.shape}"
+            )
+        return d0, d1
+    arr = np.asarray(decoded_states, dtype=np.float32)
+    if arr.shape != (2, XORT3_NUM_TRANSITIONS):
+        raise ValueError(
+            f"decoded_states must have shape (2, {XORT3_NUM_TRANSITIONS}) or a 2-tuple of ({XORT3_NUM_TRANSITIONS},), got {arr.shape}"
+        )
+    return np.ascontiguousarray(arr[0], dtype=np.float32), np.ascontiguousarray(arr[1], dtype=np.float32)
+
+
 def viterbi_encode_xort3_np(
     w_blocks: np.ndarray,
     omega: np.ndarray | None = None,
     *,
-    decoded_states: np.ndarray | None = None,
+    decoded_states: Any | None = None,
     normalize_omega: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact pure-NumPy FP64 `L=12` 512-state Viterbi encoder for ``(n_blocks, 128)`` weights.
+    """Exact pure-NumPy FP64 `L_c01=12` 1,024-state uncoded-`b2` Viterbi for ``(n_blocks, 128)`` weights.
 
     Returns ``(recon_f32, codes_u8, bnd_u32)`` bit-exact with `pack_xort3_g128_np` /
     `dequantize_xort3_g128_np`.
@@ -533,17 +566,11 @@ def viterbi_encode_xort3_np(
             np.zeros((0,), dtype=np.uint32),
         )
 
-    if decoded_states is None:
-        ds_f32 = XORT3_DS4096
-    else:
-        ds_f32 = np.asarray(decoded_states, dtype=np.float32)
-        if ds_f32.shape != (XORT3_NUM_TRANSITIONS,):
-            raise ValueError(
-                f"decoded_states must have shape ({XORT3_NUM_TRANSITIONS},), got {ds_f32.shape}"
-            )
-    ds_f64 = ds_f32.astype(np.float64)
-    d_min = float(np.min(ds_f64))
-    d_max = float(np.max(ds_f64))
+    ds_b0_f32, ds_b1_f32 = _resolve_ds_pair_np(decoded_states)
+    ds_b0_f64 = ds_b0_f32.astype(np.float64)
+    ds_b1_f64 = ds_b1_f32.astype(np.float64)
+    d_min = float(min(np.min(ds_b0_f64), np.min(ds_b1_f64)))
+    d_max = float(max(np.max(ds_b0_f64), np.max(ds_b1_f64)))
 
     if omega is None:
         om_2d = np.ones((n_blocks, XORT3_GROUP_SIZE), dtype=np.float64)
@@ -566,9 +593,10 @@ def viterbi_encode_xort3_np(
         if np.any(om_2d < 0.0):
             raise ValueError("omega / h_diag must be non-negative")
 
-    n_states = XORT3_NUM_STATES  # 512
-    n_q = n_states >> 3  # 64
-    ds_8p = ds_f64.reshape(8, n_states)
+    n_states = XORT3_NUM_STATES  # 1,024
+    n_q = n_states >> 2  # 256
+    ds_b0_4p = ds_b0_f64.reshape(4, n_states)
+    ds_b1_4p = ds_b1_f64.reshape(4, n_states)
     idx_s = np.arange(n_states, dtype=np.intp)
 
     recon_out = np.empty((n_blocks, XORT3_GROUP_SIZE), dtype=np.float32)
@@ -586,40 +614,57 @@ def viterbi_encode_xort3_np(
         for t in range(XORT3_GROUP_SIZE - 1, 0, -1):
             wt = float(w_b[t])
             omt = float(om_b[t])
-            # ns = (h << 6) | (s >> 3): repeat each suf in 0..63 eight times across s = 0..511
-            base = np.repeat(a_cur.reshape(8, n_q), 8, axis=1)
+            # ns = (h << 8) | (s >> 2): repeat each suf in 0..255 four times across s = 0..1023
+            base = np.repeat(a_cur.reshape(4, n_q), 4, axis=1)
             if normalize_omega:
                 w_clip = min(max(wt, d_min), d_max)
-                step_err = (ds_8p - w_clip) * (ds_8p + (w_clip - 2.0 * wt))
+                w_shf = w_clip - 2.0 * wt
+                e0 = (ds_b0_4p - w_clip) * (ds_b0_4p + w_shf)
+                e1 = (ds_b1_4p - w_clip) * (ds_b1_4p + w_shf)
             else:
-                df = ds_8p - wt
-                step_err = df * df
+                df0 = ds_b0_4p - wt
+                df1 = ds_b1_4p - wt
+                e0 = df0 * df0
+                e1 = df1 * df1
+            b2_pick = e1 < e0
+            step_err = np.where(b2_pick, e1, e0)
             cost = base + omt * step_err
             h_best = np.argmin(cost, axis=0)
+            b2_best = b2_pick[h_best, idx_s].astype(np.uint8)
             a_cur = cost[h_best, idx_s]
             a_cur -= float(np.min(a_cur))
-            bp[t] = h_best.astype(np.uint8)
+            bp[t] = ((b2_best << np.uint8(2)) | h_best.astype(np.uint8))
 
         w0 = float(w_b[0])
         om0 = float(om_b[0])
-        base0 = np.repeat(a_cur.reshape(8, n_q), 8, axis=1)
+        base0 = np.repeat(a_cur.reshape(4, n_q), 4, axis=1)
         if normalize_omega:
             w0_clip = min(max(w0, d_min), d_max)
-            step0 = (ds_8p - w0_clip) * (ds_8p + (w0_clip - 2.0 * w0))
+            w0_shf = w0_clip - 2.0 * w0
+            e0_0 = (ds_b0_4p - w0_clip) * (ds_b0_4p + w0_shf)
+            e1_0 = (ds_b1_4p - w0_clip) * (ds_b1_4p + w0_shf)
         else:
-            df0 = ds_8p - w0
-            step0 = df0 * df0
+            df0_0 = ds_b0_4p - w0
+            df1_0 = ds_b1_4p - w0
+            e0_0 = df0_0 * df0_0
+            e1_0 = df1_0 * df1_0
+        b2_pick0 = e1_0 < e0_0
+        step0 = np.where(b2_pick0, e1_0, e0_0)
         cost0 = base0 + om0 * step0
         s12 = int(np.argmin(cost0.reshape(-1)))
 
-        s = s12 & 511
-        h = s12 >> 9
+        s = s12 & XORT3_BND_MASK
+        h = s12 >> 10
+        b2w = int(b2_pick0[h, s])
         for t in range(XORT3_GROUP_SIZE):
-            recon_out[b, t] = ds_f32[(h << 9) | s]
-            codes_out[b, t] = np.uint8(s & 7)
-            s = (h << 6) | (s >> 3)
+            ti = (h << 10) | s
+            recon_out[b, t] = ds_b1_f32[ti] if b2w else ds_b0_f32[ti]
+            codes_out[b, t] = np.uint8((b2w << 2) | (s & 3))
+            s = (h << 8) | (s >> 2)
             if t + 1 < XORT3_GROUP_SIZE:
-                h = int(bp[t + 1, s])
+                bp3 = int(bp[t + 1, s])
+                h = bp3 & 3
+                b2w = (bp3 >> 2) & 1
             else:
                 bnd_out[b] = np.uint32(s)
 
@@ -635,8 +680,9 @@ _METAL_AVAILABLE: bool | None = None
 _DTYPE_TAG_MAP: dict[Any, str] | None = None
 
 _PAL1024_F16_DEV_CACHE: Any | None = None
-_DS4096_MX_CACHE: Any | None = None
+_DS_PAIR_MX_CACHE: tuple[Any, Any] | None = None
 _PARAMS_U32_CACHE: dict[tuple[int, ...], Any] = {}
+_VITERBI_PARAMS_U32_CACHE: dict[tuple[int, ...], Any] = {}
 
 _QMV_M1_KERNELS: dict[str, Any] = {}
 _RTILE4_KERNELS: dict[str, Any] = {}
@@ -722,9 +768,20 @@ def _get_u32_params(mx: Any, *vals: int) -> Any:
     arr = _PARAMS_U32_CACHE.get(key)
     if arr is None:
         arr = mx.array(list(key), dtype=mx.uint32)
-        mx.eval(arr)  # guard: allow-eval
         if len(_PARAMS_U32_CACHE) < 512:
+            mx.eval(arr)  # guard: allow-eval
             _PARAMS_U32_CACHE[key] = arr
+    return arr
+
+
+def _get_viterbi_u32_params(mx: Any, *vals: int) -> Any:
+    key = tuple(int(v) for v in vals)
+    arr = _VITERBI_PARAMS_U32_CACHE.get(key)
+    if arr is None:
+        arr = mx.array(list(key), dtype=mx.uint32)
+        if len(_VITERBI_PARAMS_U32_CACHE) < 64:
+            mx.eval(arr)  # guard: allow-eval
+            _VITERBI_PARAMS_U32_CACHE[key] = arr
     return arr
 
 
@@ -739,13 +796,14 @@ def _get_pal1024_f16_dev(mx: Any) -> Any:
     return _PAL1024_F16_DEV_CACHE
 
 
-def _get_ds4096_mx(mx: Any) -> Any:
-    global _DS4096_MX_CACHE
-    if _DS4096_MX_CACHE is None:
-        arr = mx.array(XORT3_DS4096, dtype=mx.float32)  # guard: allow-fp32
-        mx.eval(arr)  # guard: allow-eval
-        _DS4096_MX_CACHE = arr
-    return _DS4096_MX_CACHE
+def _get_ds_pair_mx(mx: Any) -> tuple[Any, Any]:
+    global _DS_PAIR_MX_CACHE
+    if _DS_PAIR_MX_CACHE is None:
+        d0 = mx.array(XORT3_DS_B0, dtype=mx.float32)  # guard: allow-fp32
+        d1 = mx.array(XORT3_DS_B1, dtype=mx.float32)  # guard: allow-fp32
+        mx.eval(d0, d1)  # guard: allow-eval
+        _DS_PAIR_MX_CACHE = (d0, d1)
+    return _DS_PAIR_MX_CACHE
 
 
 _XORT3_DECODE_HEADER: str = """
@@ -821,14 +879,12 @@ inline half2 x3_load_h2(const constant half2* p, uint idx) {
 }
 
 inline void xort3_u64_l12(
-    uint w_lo, uint w_hi, uint b2_lo16, uint b2_hi16,
-    thread uint& P, thread uint& Bp01, thread uint& B2p
+    uint w_lo, uint w_hi,
+    thread uint& P, thread uint& Bp01
 ) {
     ulong S = ulong(w_lo) | (ulong(w_hi) << 32u);
-    P    = uint(S >> 2u) ^ uint(S >> 3u) ^ uint(S >> 6u);
-    Bp01 = w_lo ^ uint(S >> 4u) ^ uint(S >> 5u);
-    uint B2 = (b2_lo16 & 0xFFFFu) | ((b2_hi16 & 0xFFFFu) << 16u);
-    B2p  = (b2_lo16 ^ (B2 >> 1u) ^ (B2 >> 3u)) & 0xFFFFu;
+    P    = uint(S >> 2u) ^ uint(S >> 7u) ^ uint(S >> 10u);
+    Bp01 = w_lo ^ uint(S >> 4u) ^ uint(S >> 9u);
 }
 """
 
@@ -843,11 +899,11 @@ def _get_xort3_decode_header() -> str:
 
 
 def _build_xort3_qmv_m1_src(*, tg_simds: int = 4) -> str:
-    """Zero-spill M=1 `tg_h2_1024 + half2 FMA` interleaved `rn=2` shift-register QMV kernel.
+    """Zero-spill M=1..2 `tg_h2_1024 + half2 FMA` interleaved `rn=2` shift-register QMV (`C2_ub2_L12`).
 
     Interleaving two rows per lane-group amortizes `x` loads & BF16->FP16 unpacks 2x and doubles
-    weight memory-level parallelism without per-block TG barriers, while the non-unrolled
-    shift-register `wi` loop keeps Mach-O stack spill strictly 0 B on Apple9 & Apple10.
+    weight memory-level parallelism without per-block TG barriers, while uncoded `b2` deletes
+    `peer_b0` shuffles and all `b2` shift/XOR ALU (`0 B` AGX stack spill on Apple9 & Apple10).
     """
     tg_threads = tg_simds * 32
     comps = ("x", "y", "z", "w")
@@ -858,16 +914,14 @@ def _build_xort3_qmv_m1_src(*, tg_simds: int = 4) -> str:
         "        uint cb0_1 = bv_1.x, cb1_1 = bv_1.y;",
         "        #pragma clang loop unroll(disable)",
         "        for (uint wi = 0u; wi < 4u; ++wi) {",
-        "            uint bl_0 = cb0_0 & 0xFFFFu;",
-        "            uint bh_0 = (wi == 3u) ? bnext_0 : ((cb0_0 >> 16u) & 0xFFFFu);",
-        "            uint P_0, Bp_0, B2p_0; xort3_u64_l12(cw0_0, cw1_0, bl_0, bh_0, P_0, Bp_0, B2p_0);",
+        "            uint P_0, Bp_0; xort3_u64_l12(cw0_0, cw1_0, P_0, Bp_0);",
+        "            uint B2p_0 = cb0_0 & 0xFFFFu;",
         "            cw0_0 = cw1_0; cw1_0 = cw2_0; cw2_0 = cw3_0; cw3_0 = wnext_0;",
         "            cb0_0 = (cb0_0 >> 16u) | (cb1_0 << 16u); cb1_0 >>= 16u;",
         "            uchar4 ie_0 = as_type<uchar4>((P_0 & 0x0F0F0F0Fu) | ((Bp_0 & 0x0F0F0F0Fu) << 4u));",
         "            uchar4 io_0 = as_type<uchar4>(((P_0 >> 4u) & 0x0F0F0F0Fu) | (Bp_0 & 0xF0F0F0F0u));",
-        "            uint bl_1 = cb0_1 & 0xFFFFu;",
-        "            uint bh_1 = (wi == 3u) ? bnext_1 : ((cb0_1 >> 16u) & 0xFFFFu);",
-        "            uint P_1, Bp_1, B2p_1; xort3_u64_l12(cw0_1, cw1_1, bl_1, bh_1, P_1, Bp_1, B2p_1);",
+        "            uint P_1, Bp_1; xort3_u64_l12(cw0_1, cw1_1, P_1, Bp_1);",
+        "            uint B2p_1 = cb0_1 & 0xFFFFu;",
         "            cw0_1 = cw1_1; cw1_1 = cw2_1; cw2_1 = cw3_1; cw3_1 = wnext_1;",
         "            cb0_1 = (cb0_1 >> 16u) | (cb1_1 << 16u); cb1_1 >>= 16u;",
         "            uchar4 ie_1 = as_type<uchar4>((P_1 & 0x0F0F0F0Fu) | ((Bp_1 & 0x0F0F0F0Fu) << 4u));",
@@ -891,7 +945,10 @@ def _build_xort3_qmv_m1_src(*, tg_simds: int = 4) -> str:
     dec_lines.append("        }")
     dec_code = "\n".join(dec_lines)
     return f"""
-    uint N = params[0], K = params[1];
+    uint N = params[0], K = params[1], M = params[2];
+    uint m_idx = threadgroup_position_in_grid.y;
+    if (m_idx >= M) return;
+
     uint tid_in_tg = thread_position_in_threadgroup.x;
     uint simd_id = tid_in_tg >> 5;
     uint lane = thread_index_in_simdgroup;
@@ -908,48 +965,51 @@ def _build_xort3_qmv_m1_src(*, tg_simds: int = 4) -> str:
     uint r0_idx = min(row0, N - 1u), r1_idx = min(row0 + 1u, N - 1u);
     uint n_g128 = (K + 127u) >> 7;
     uint sub2 = lane_k & 1u, g_in_step = lane_k >> 1;
+    auto x_ptr = x + (size_t)m_idx * K;
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint g_base = 0u; g_base < n_g128; g_base += 4u) {{
         uint g = g_base + g_in_step;
         bool gv = (g < n_g128);
         uint gc = gv ? g : 0u;
-        float gm = gv ? 1.0f : 0.0f;
-        auto x_lane = x + gc * 128u + sub2 * 64u;
+        auto x_lane = x_ptr + gc * 128u + sub2 * 64u;
 
         size_t p_0 = ((size_t)r0_idx * n_g128 + gc) * 12u;
         uint4 qv_0 = x3_load_u4(packed + p_0, sub2);
         uint2 bv_0 = x3_load_u2(packed + p_0 + 8u, sub2);
         uint mw_0 = meta[(size_t)r0_idx * n_g128 + gc];
-        uint wnext_0 = (sub2 == 0u) ? simd_shuffle_xor(qv_0.x, 1u) : (mw_0 & 0x3Fu);
-        uint bnext_0 = (sub2 == 0u) ? (simd_shuffle_xor(bv_0.x, 1u) & 0xFFFFu) : ((mw_0 >> 6u) & 0x7u);
-        float sc_0 = float(as_type<half>(ushort(mw_0 >> 16))) * gm;
+        uint peer_w0_0 = simd_shuffle_xor(qv_0.x, 1u);
+        uint wnext_0 = (sub2 == 0u) ? peer_w0_0 : (mw_0 & 0x3FFu);
+        float sc_0 = float(as_type<half>(ushort(mw_0 >> 16)));
 
         size_t p_1 = ((size_t)r1_idx * n_g128 + gc) * 12u;
         uint4 qv_1 = x3_load_u4(packed + p_1, sub2);
         uint2 bv_1 = x3_load_u2(packed + p_1 + 8u, sub2);
         uint mw_1 = meta[(size_t)r1_idx * n_g128 + gc];
-        uint wnext_1 = (sub2 == 0u) ? simd_shuffle_xor(qv_1.x, 1u) : (mw_1 & 0x3Fu);
-        uint bnext_1 = (sub2 == 0u) ? (simd_shuffle_xor(bv_1.x, 1u) & 0xFFFFu) : ((mw_1 >> 6u) & 0x7u);
-        float sc_1 = float(as_type<half>(ushort(mw_1 >> 16))) * gm;
+        uint peer_w0_1 = simd_shuffle_xor(qv_1.x, 1u);
+        uint wnext_1 = (sub2 == 0u) ? peer_w0_1 : (mw_1 & 0x3FFu);
+        float sc_1 = float(as_type<half>(ushort(mw_1 >> 16)));
 
         half2 dh0_0 = half2(0.0h), dh1_0 = half2(0.0h);
         half2 dh0_1 = half2(0.0h), dh1_1 = half2(0.0h);
 {dec_code}
-        acc0 = fma(float(dh0_0.x + dh0_0.y) + float(dh1_0.x + dh1_0.y), sc_0, acc0);
-        acc1 = fma(float(dh0_1.x + dh0_1.y) + float(dh1_1.x + dh1_1.y), sc_1, acc1);
+        if (gv) {{
+            acc0 = fma((float(dh0_0.x) + float(dh0_0.y)) + (float(dh1_0.x) + float(dh1_0.y)), sc_0, acc0);
+            acc1 = fma((float(dh0_1.x) + float(dh0_1.y)) + (float(dh1_1.x) + float(dh1_1.y)), sc_1, acc1);
+        }}
     }}
     acc0 += simd_shuffle_xor(acc0, 4); acc1 += simd_shuffle_xor(acc1, 4);
     acc0 += simd_shuffle_xor(acc0, 2); acc1 += simd_shuffle_xor(acc1, 2);
     acc0 += simd_shuffle_xor(acc0, 1); acc1 += simd_shuffle_xor(acc1, 1);
     if (lane_k == 0u && row0 < N) {{
-        out[row0] = static_cast<T>(acc0);
-        if (row0 + 1u < N) out[row0 + 1u] = static_cast<T>(acc1);
+        device T* out_ptr = out + (size_t)m_idx * N;
+        out_ptr[row0] = static_cast<T>(acc0);
+        if (row0 + 1u < N) out_ptr[row0 + 1u] = static_cast<T>(acc1);
     }}
 """
 
 
 def _build_xort3_rtile4_src(*, tg_simds: int = 4) -> str:
-    """Zero-spill M=2..15 `R_tile=4` dense verify QMM (`tg_h2_1024 + x_tg[4][128] + half2 FMA`)."""
+    """Zero-spill M=3..15 `R_tile=4` dense verify QMM (`tg_h2_1024 + x_tg[4][128] + half2 FMA`, `C2_ub2_L12`)."""
     tg_threads = tg_simds * 32
     comps = ("x", "y", "z", "w")
     # Combining `threadgroup half4 x_tg[4][128]` staging with a non-unrolled shift-register `wi`
@@ -960,9 +1020,8 @@ def _build_xort3_rtile4_src(*, tg_simds: int = 4) -> str:
         "        uint cur_b0 = b0, cur_b1 = b1;",
         "        #pragma clang loop unroll(disable)",
         "        for (uint wi = 0u; wi < 4u; ++wi) {",
-        "            uint b_lo = cur_b0 & 0xFFFFu;",
-        "            uint b_hi = (wi == 3u) ? bnext : ((cur_b0 >> 16u) & 0xFFFFu);",
-        "            uint P, Bp, B2p; xort3_u64_l12(cur_w0, cur_w1, b_lo, b_hi, P, Bp, B2p);",
+        "            uint P, Bp; xort3_u64_l12(cur_w0, cur_w1, P, Bp);",
+        "            uint B2p = cur_b0 & 0xFFFFu;",
         "            cur_w0 = cur_w1; cur_w1 = cur_w2; cur_w2 = cur_w3; cur_w3 = wnext;",
         "            cur_b0 = (cur_b0 >> 16u) | (cur_b1 << 16u);",
         "            cur_b1 >>= 16u;",
@@ -1037,7 +1096,6 @@ def _build_xort3_rtile4_src(*, tg_simds: int = 4) -> str:
         uint g = g_base + g_in_step;
         bool gv = (g < n_g128);
         uint gc = gv ? g : 0u;
-        float gm = gv ? 1.0f : 0.0f;
 
         size_t p_off = ((size_t)r_idx * n_g128 + gc) * 12u;
         uint4 qv = x3_load_u4(packed + p_off, sub2);
@@ -1045,18 +1103,20 @@ def _build_xort3_rtile4_src(*, tg_simds: int = 4) -> str:
         uint w0 = qv.x, w1 = qv.y, w2 = qv.z, w3 = qv.w;
         uint b0 = bv.x, b1 = bv.y;
         uint mw = meta[(size_t)r_idx * n_g128 + gc];
-        uint wnext = (sub2 == 0u) ? simd_shuffle_xor(w0, 1u) : (mw & 0x3Fu);
-        uint bnext = (sub2 == 0u) ? (simd_shuffle_xor(b0, 1u) & 0xFFFFu) : ((mw >> 6u) & 0x7u);
-        float sc = float(as_type<half>(ushort(mw >> 16))) * gm;
+        uint peer_w0 = simd_shuffle_xor(w0, 1u);
+        uint wnext = (sub2 == 0u) ? peer_w0 : (mw & 0x3FFu);
+        float sc = float(as_type<half>(ushort(mw >> 16)));
         half2 dh0_0 = half2(0.0h), dh1_0 = half2(0.0h);
         half2 dh0_1 = half2(0.0h), dh1_1 = half2(0.0h);
         half2 dh0_2 = half2(0.0h), dh1_2 = half2(0.0h);
         half2 dh0_3 = half2(0.0h), dh1_3 = half2(0.0h);
 {chr(10).join(dec_lines)}
-        acc0 = fma(float(dh0_0.x + dh0_0.y) + float(dh1_0.x + dh1_0.y), sc, acc0);
-        acc1 = fma(float(dh0_1.x + dh0_1.y) + float(dh1_1.x + dh1_1.y), sc, acc1);
-        acc2 = fma(float(dh0_2.x + dh0_2.y) + float(dh1_2.x + dh1_2.y), sc, acc2);
-        acc3 = fma(float(dh0_3.x + dh0_3.y) + float(dh1_3.x + dh1_3.y), sc, acc3);
+        if (gv) {{
+            acc0 = fma((float(dh0_0.x) + float(dh0_0.y)) + (float(dh1_0.x) + float(dh1_0.y)), sc, acc0);
+            acc1 = fma((float(dh0_1.x) + float(dh0_1.y)) + (float(dh1_1.x) + float(dh1_1.y)), sc, acc1);
+            acc2 = fma((float(dh0_2.x) + float(dh0_2.y)) + (float(dh1_2.x) + float(dh1_2.y)), sc, acc2);
+            acc3 = fma((float(dh0_3.x) + float(dh0_3.y)) + (float(dh1_3.x) + float(dh1_3.y)), sc, acc3);
+        }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
     acc0 += simd_shuffle_xor(acc0, 4); acc1 += simd_shuffle_xor(acc1, 4);
@@ -1130,22 +1190,14 @@ def _build_xort3_dequant_src(*, k_aligned: bool) -> str:
     size_t p_base = (size_t)grp_global * 12u;
     uint m_word = meta[grp_global];
     uint w_lo = packed[p_base + wi];
-    uint w_hi = (wi < 7u) ? packed[p_base + wi + 1u] : (m_word & 0x3Fu);
+    uint w_hi = (wi < 7u) ? packed[p_base + wi + 1u] : (m_word & 0x3FFu);
 
     uint bw = packed[p_base + 8u + (wi >> 1)];
-    uint b2_lo16 = ((wi & 1u) == 0u) ? (bw & 0xFFFFu) : (bw >> 16u);
-    uint b2_hi16;
-    if (wi < 7u) {{
-        uint wn = wi + 1u;
-        uint bw_n = packed[p_base + 8u + (wn >> 1)];
-        b2_hi16 = ((wn & 1u) == 0u) ? (bw_n & 0xFFFFu) : (bw_n >> 16u);
-    }} else {{
-        b2_hi16 = (m_word >> 6u) & 0x7u;
-    }}
+    uint B2p = ((wi & 1u) == 0u) ? (bw & 0xFFFFu) : (bw >> 16u);
     float sc = float(as_type<half>(ushort(m_word >> 16)));
 
-    uint P, Bp, B2p;
-    xort3_u64_l12(w_lo, w_hi, b2_lo16, b2_hi16, P, Bp, B2p);
+    uint P, Bp;
+    xort3_u64_l12(w_lo, w_hi, P, Bp);
     uchar4 ie = as_type<uchar4>((P & 0x0F0F0F0Fu) | ((Bp & 0x0F0F0F0Fu) << 4u));
     uchar4 io = as_type<uchar4>(((P >> 4u) & 0x0F0F0F0Fu) | (Bp & 0xF0F0F0F0u));
 
@@ -1168,10 +1220,11 @@ _XORT3_VITERBI_SRC: str = r"""
     uint simd_id = tid >> 5;
     uint lane = thread_index_in_simdgroup;
 
-    threadgroup float a_buf[2][512]; // 4 KiB ping-pong FP32 DP
+    // C2_ub2_L12: 1,024-state full-FP32 ping-pong DP (8 KiB TG-SRAM) with ping-pong min-shift
+    threadgroup float a_buf[2][1024];
     threadgroup float w_sh[128];
     threadgroup float om_sh[128];
-    threadgroup float red_c[8];
+    threadgroup float red_c[2][8];
     threadgroup float red_b[8];
     threadgroup uint red_s[8];
 
@@ -1179,8 +1232,9 @@ _XORT3_VITERBI_SRC: str = r"""
         w_sh[tid] = w_in[(size_t)blk * 128u + tid];
         om_sh[tid] = omega_per_blk ? omega_in[(size_t)blk * 128u + tid] : omega_in[tid];
     }
-    a_buf[0][tid] = 0.0f;
-    a_buf[0][tid + 256u] = 0.0f;
+    for (uint k = 0u; k < 4u; ++k) {
+        a_buf[0][tid + k * 256u] = 0.0f;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float my_om = (tid < 128u) ? max(om_sh[tid], 0.0f) : 0.0f;
@@ -1190,9 +1244,9 @@ _XORT3_VITERBI_SRC: str = r"""
     float my_sb = my_om * span * (2.0f * fabs(my_w - mid) + 0.5f * span);
     float sg_om = simd_sum(my_om);
     float sg_sb = simd_sum(my_sb);
-    if (lane == 0u) { red_c[simd_id] = sg_om; red_b[simd_id] = sg_sb; }
+    if (lane == 0u) { red_c[0][simd_id] = sg_om; red_b[simd_id] = sg_sb; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float om_sum = (red_c[0] + red_c[1]) + (red_c[2] + red_c[3]);
+    float om_sum = (red_c[0][0] + red_c[0][1]) + (red_c[0][2] + red_c[0][3]);
     float sb_sum = (red_b[0] + red_b[1]) + (red_b[2] + red_b[3]);
     if (tid < 128u) {
         if (normalize_omega != 0u) {
@@ -1209,13 +1263,10 @@ _XORT3_VITERBI_SRC: str = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pack 2 backpointers (3 bits each) per byte -> 256 bytes/step/block
-    device uchar* bp_blk = bp_out + (size_t)blk * (128u * 256u);
+    // Pack 2 backpointers (3 bits each: `(b2_win << 2) | h_win`) per byte -> 512 bytes/step/block
+    device uchar* bp_blk = bp_out + (size_t)blk * (128u * 512u);
     uint cur = 0u;
-    uint s0 = tid;
-    uint s1 = tid + 256u;
-    uint suf0 = s0 >> 3;
-    uint suf1 = s1 >> 3;
+    float prev_min = 0.0f;
 
     for (int t = 127; t >= 1; --t) {
         uint nxt = 1u - cur;
@@ -1223,79 +1274,111 @@ _XORT3_VITERBI_SRC: str = r"""
         float om = om_sh[t];
         float w_clip = (normalize_omega != 0u) ? clamp(wt, d_min, d_max) : wt;
         float w_shf = w_clip - 2.0f * wt;
+        float thr_min = INFINITY;
 
-        float best0 = 1e38f, best1 = 1e38f;
-        uint bh0 = 0u, bh1 = 0u;
-        #pragma unroll
-        for (uint h = 0u; h < 8u; ++h) {
-            uint ns0 = (h << 6) | suf0;
-            float ds0 = decoded_states[(h << 9) | s0];
-            float d0a = ds0 - w_clip;
-            float d0b = (normalize_omega != 0u) ? (ds0 + w_shf) : d0a;
-            float c0 = fma(om, d0a * d0b, a_buf[cur][ns0]);
-            if (c0 < best0) { best0 = c0; bh0 = h; }
+        #pragma clang loop unroll(disable)
+        for (uint kp = 0u; kp < 2u; ++kp) {
+            uint s0 = tid + (kp * 2u) * 256u;
+            uint s1 = tid + (kp * 2u + 1u) * 256u;
+            uint suf0 = s0 >> 2u;
+            uint suf1 = s1 >> 2u;
 
-            uint ns1 = (h << 6) | suf1;
-            float ds1 = decoded_states[(h << 9) | s1];
-            float d1a = ds1 - w_clip;
-            float d1b = (normalize_omega != 0u) ? (ds1 + w_shf) : d1a;
-            float c1 = fma(om, d1a * d1b, a_buf[cur][ns1]);
-            if (c1 < best1) { best1 = c1; bh1 = h; }
+            float best0 = INFINITY, best1 = INFINITY;
+            uint bp0 = 0u, bp1 = 0u;
+            #pragma unroll
+            for (uint h = 0u; h < 4u; ++h) {
+                uint ns0 = (h << 8u) | suf0;
+                uint ti0 = (h << 10u) | s0;
+                float d0_0 = ds_b0[ti0];
+                float d0_1 = ds_b1[ti0];
+                float e0_0 = (d0_0 - w_clip) * ((normalize_omega != 0u) ? (d0_0 + w_shf) : (d0_0 - w_clip));
+                float e0_1 = (d0_1 - w_clip) * ((normalize_omega != 0u) ? (d0_1 + w_shf) : (d0_1 - w_clip));
+                uint b2_0 = (e0_1 < e0_0) ? 1u : 0u;
+                float c0 = fma(om, min(e0_0, e0_1), a_buf[cur][ns0] - prev_min);
+                if (c0 < best0) { best0 = c0; bp0 = (b2_0 << 2u) | h; }
+
+                uint ns1 = (h << 8u) | suf1;
+                uint ti1 = (h << 10u) | s1;
+                float d1_0 = ds_b0[ti1];
+                float d1_1 = ds_b1[ti1];
+                float e1_0 = (d1_0 - w_clip) * ((normalize_omega != 0u) ? (d1_0 + w_shf) : (d1_0 - w_clip));
+                float e1_1 = (d1_1 - w_clip) * ((normalize_omega != 0u) ? (d1_1 + w_shf) : (d1_1 - w_clip));
+                uint b2_1 = (e1_1 < e1_0) ? 1u : 0u;
+                float c1 = fma(om, min(e1_0, e1_1), a_buf[cur][ns1] - prev_min);
+                if (c1 < best1) { best1 = c1; bp1 = (b2_1 << 2u) | h; }
+            }
+            a_buf[nxt][s0] = best0;
+            a_buf[nxt][s1] = best1;
+            thr_min = min(thr_min, min(best0, best1));
+            bp_blk[(size_t)t * 512u + kp * 256u + tid] = uchar(bp0 | (bp1 << 3u));
         }
-        a_buf[nxt][s0] = best0;
-        a_buf[nxt][s1] = best1;
-        bp_blk[(size_t)t * 256u + tid] = uchar(bh0 | (bh1 << 3));
+        float sg_min_t = simd_min(thr_min);
+        if (lane == 0u) red_c[nxt][simd_id] = sg_min_t;
         cur = nxt;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        float m01 = min(red_c[nxt][0], red_c[nxt][1]);
+        float m23 = min(red_c[nxt][2], red_c[nxt][3]);
+        float m45 = min(red_c[nxt][4], red_c[nxt][5]);
+        float m67 = min(red_c[nxt][6], red_c[nxt][7]);
+        float step_min = min(min(m01, m23), min(m45, m67));
+        prev_min = isfinite(step_min) ? step_min : 0.0f;
     }
 
     float w0 = w_sh[0];
     float om0 = om_sh[0];
     float w0_clip = (normalize_omega != 0u) ? clamp(w0, d_min, d_max) : w0;
     float w0_shf = w0_clip - 2.0f * w0;
-    float my_best = 1e38f;
-    uint my_s12 = 0u;
-    #pragma unroll
-    for (uint h = 0u; h < 8u; ++h) {
-        uint ns0 = (h << 6) | suf0;
-        float ds0 = decoded_states[(h << 9) | s0];
-        float d0a = ds0 - w0_clip;
-        float d0b = (normalize_omega != 0u) ? (ds0 + w0_shf) : d0a;
-        float c0 = fma(om0, d0a * d0b, a_buf[cur][ns0]);
-        if (c0 < my_best) { my_best = c0; my_s12 = (h << 9) | s0; }
-
-        uint ns1 = (h << 6) | suf1;
-        float ds1 = decoded_states[(h << 9) | s1];
-        float d1a = ds1 - w0_clip;
-        float d1b = (normalize_omega != 0u) ? (ds1 + w0_shf) : d1a;
-        float c1 = fma(om0, d1a * d1b, a_buf[cur][ns1]);
-        if (c1 < my_best) { my_best = c1; my_s12 = (h << 9) | s1; }
+    float my_best = INFINITY;
+    uint my_pack = 0u; // `(b2_0 << 12) | (h << 10) | s`
+    #pragma clang loop unroll(disable)
+    for (uint k = 0u; k < 4u; ++k) {
+        uint s = tid + k * 256u;
+        uint suf = s >> 2u;
+        #pragma unroll
+        for (uint h = 0u; h < 4u; ++h) {
+            uint ns = (h << 8u) | suf;
+            uint ti = (h << 10u) | s;
+            float d0 = ds_b0[ti];
+            float d1 = ds_b1[ti];
+            float e0 = (d0 - w0_clip) * ((normalize_omega != 0u) ? (d0 + w0_shf) : (d0 - w0_clip));
+            float e1 = (d1 - w0_clip) * ((normalize_omega != 0u) ? (d1 + w0_shf) : (d1 - w0_clip));
+            uint b2w = (e1 < e0) ? 1u : 0u;
+            float cost = fma(om0, min(e0, e1), a_buf[cur][ns] - prev_min);
+            if (cost < my_best) { my_best = cost; my_pack = (b2w << 12u) | ti; }
+        }
     }
 
     float sg_min = simd_min(my_best);
     uint win_mask = simd_or((my_best == sg_min) ? (1u << lane) : 0u);
     uint win_lane = ctz(win_mask);
-    uint sg_s12 = simd_shuffle(my_s12, win_lane);
-    if (lane == 0u) { red_c[simd_id] = sg_min; red_s[simd_id] = sg_s12; }
+    uint sg_pack = simd_shuffle(my_pack, win_lane);
+    if (lane == 0u) { red_b[simd_id] = sg_min; red_s[simd_id] = sg_pack; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        float g_best = red_c[0];
-        uint s12 = red_s[0];
+        float g_best = red_b[0];
+        uint pk_win = red_s[0];
         for (uint i = 1u; i < 8u; ++i) {
-            if (red_c[i] < g_best) { g_best = red_c[i]; s12 = red_s[i]; }
+            if (red_b[i] < g_best) { g_best = red_b[i]; pk_win = red_s[i]; }
         }
         device float* ro = recon_out + (size_t)blk * 128u;
         device uchar* co = codes_out + (size_t)blk * 128u;
-        uint s = s12 & 511u;
-        uint h = s12 >> 9;
+        uint s = pk_win & 1023u;
+        uint h = (pk_win >> 10u) & 3u;
+        uint b2w = (pk_win >> 12u) & 1u;
         for (uint t = 0u; t < 128u; ++t) {
-            ro[t] = decoded_states[(h << 9) | s];
-            co[t] = uchar(s & 7u);
-            s = (h << 6) | (s >> 3);
+            uint ti = (h << 10u) | s;
+            ro[t] = (b2w == 0u) ? ds_b0[ti] : ds_b1[ti];
+            co[t] = uchar((b2w << 2u) | (s & 3u));
+            s = (h << 8u) | (s >> 2u);
             if (t + 1u < 128u) {
-                uchar pk = bp_blk[(size_t)(t + 1u) * 256u + (s & 255u)];
-                h = (s < 256u) ? (uint(pk) & 7u) : ((uint(pk) >> 3) & 7u);
+                uint k_slot = s >> 8u;
+                uint kp = k_slot >> 1u;
+                uint odd = k_slot & 1u;
+                uchar bp_byte = bp_blk[(size_t)(t + 1u) * 512u + kp * 256u + (s & 255u)];
+                uint bp3 = (odd == 0u) ? (uint(bp_byte) & 7u) : ((uint(bp_byte) >> 3u) & 7u);
+                h = bp3 & 3u;
+                b2w = (bp3 >> 2u) & 1u;
             } else {
                 bnd_out[blk] = s;
             }
@@ -1355,7 +1438,7 @@ def _get_viterbi_kernel(mx: Any) -> Any:
     if _VITERBI_KERNEL is None:
         _VITERBI_KERNEL = mx.fast.metal_kernel(
             name="xort3_viterbi_L12",
-            input_names=["w_in", "omega_in", "decoded_states", "params"],
+            input_names=["w_in", "omega_in", "ds_b0", "ds_b1", "params"],
             output_names=["recon_out", "codes_out", "bnd_out", "bp_out"],
             source=_XORT3_VITERBI_SRC,
             header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -1476,12 +1559,19 @@ def qmm_xort3(
     """Dense quantized matmul ``x @ W_xort3^T`` for ``3.250 bpw`` ``xort3_g128`` weights.
 
     Dispatch policy on Apple Silicon Metal GPU (aligned ``K % 128 == 0``, BF16/FP16):
-      - ``M == 1``: zero-spill ``tg_h2_1024 + half2 FMA`` sequential ``rn=2`` QMV.
-      - ``2 <= M < prefill_dequant_min_m`` (default ``2..15``): zero-spill ``R_tile=4``
-        register-amortized dense verify QMM.
+      - ``M in {1, 2}``: zero-spill ``tg_h2_1024 + half2 FMA`` interleaved ``rn=2`` QMV
+        (avoids 4-wide tile waste at ``M=2``).
+      - ``3 <= M < prefill_dequant_min_m`` (default ``3..15``): zero-spill ``R_tile=4``
+        register-amortized dense verify QMM with ``x_tg[4][128]`` staging.
       - ``M >= prefill_dequant_min_m`` (default ``16``), FP32 inputs, or unaligned ``K``:
         decoupled ``dequantize_xort3_metal`` -> native ``mx.matmul(x, W.T)``.
       - CPU / ``FAST_SILICON_CPU_ONLY=1``: exact NumPy FP32 dequantize + matmul fallback.
+
+    Activation dynamic-range envelope:
+      Fused BF16/FP16 QMV and ``R_tile=4`` kernels accumulate each 64-weight half-group dot product
+      in ``half2`` before widening each lane individually to FP32. Keep activations and 64-element
+      unscaled partial sums within finite FP16 range (``<= 65504``), or pass FP32 /
+      ``prefill_dequant_min_m=1`` for unbounded FP32 dequantize + matmul.
     """
     mx = _import_mlx()
     e_dim, n_dim, _, is_2d = _fast_validate_mx_xort3_g128(mx, packed, meta, K)
@@ -1555,21 +1645,21 @@ def qmm_xort3(
         return out_2d.reshape(*out_prefix, n_dim)
 
     pal_dev = _get_pal1024_f16_dev(mx)
-    if m_rows == 1:
+    if m_rows <= 2:
         kern = _get_qmv_m1_kernel(mx, dtype_tag=dt_tag)
-        params = _get_u32_params(mx, n_dim, k_dim, 1)
+        params = _get_u32_params(mx, n_dim, k_dim, m_rows)
         n_tgs = (n_dim + 31) // 32
         (out_2d,) = kern(
             inputs=[x_2d, p_2d, m_2d, pal_dev, params],
             template=[("T", x_2d.dtype)],
-            grid=(n_tgs * 128, 1, 1),
+            grid=(n_tgs * 128, m_rows, 1),
             threadgroup=(128, 1, 1),
-            output_shapes=[(1, n_dim)],
+            output_shapes=[(m_rows, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
         return out_2d.reshape(*out_prefix, n_dim)
 
-    # 2 <= m_rows < min_m: zero-spill R_tile=4 dense verify QMM
+    # 3 <= m_rows < min_m: zero-spill R_tile=4 dense verify QMM
     kern = _get_rtile4_kernel(mx, dtype_tag=dt_tag)
     params = _get_u32_params(mx, n_dim, k_dim, m_rows)
     n_tgs_x = (n_dim + 15) // 16
@@ -1586,7 +1676,7 @@ def qmm_xort3(
 
 
 # ---------------------------------------------------------------------------
-# 7. GPU `L=12` 512-State Viterbi & `Block-LDLQ(128)` Weight Quantizer
+# 7. GPU `L_c01=12` 1,024-State FP32 Viterbi & `Block-LDLQ(128)` Weight Quantizer
 # ---------------------------------------------------------------------------
 
 
@@ -1597,8 +1687,9 @@ def viterbi_encode_xort3_gpu(
     decoded_states: Any | None = None,
     normalize_omega: bool = True,
     chunk_blocks: int = 2048,
+    _validate_inputs: bool = True,
 ) -> tuple[Any, Any, Any]:
-    """Run ``L=12`` 512-state Metal GPU Viterbi on ``(n_blocks, 128)`` FP32 blocks.
+    """Run ``L_c01=12`` 1,024-state full-FP32 Metal GPU Viterbi on ``(n_blocks, 128)`` FP32 blocks.
 
     Falls back cleanly to `viterbi_encode_xort3_np` when ``FAST_SILICON_CPU_ONLY=1`` or
     running on CPU device. Returns ``(recon_mx_f32, codes_mx_u8, bnd_mx_u32)``.
@@ -1633,23 +1724,22 @@ def viterbi_encode_xort3_gpu(
             raise ValueError(f"omega must be 1D (128,) or 2D (n_blocks, 128), got {om_mx.shape}")
 
     if decoded_states is None:
-        ds_mx = _get_ds4096_mx(mx)
-        ds_np_fallback: np.ndarray | None = None
-        d_min, d_max = float(np.min(XORT3_DS4096)), float(np.max(XORT3_DS4096))
+        ds_b0_mx, ds_b1_mx = _get_ds_pair_mx(mx)
+        ds_np_fallback: tuple[np.ndarray, np.ndarray] | None = None
+        d_min = float(min(np.min(XORT3_DS_B0), np.min(XORT3_DS_B1)))
+        d_max = float(max(np.max(XORT3_DS_B0), np.max(XORT3_DS_B1)))
     else:
-        ds_mx = (
-            decoded_states
-            if isinstance(decoded_states, mx.array)
-            else mx.array(decoded_states, dtype=mx.float32)  # guard: allow-fp32
+        d0_np, d1_np = _resolve_ds_pair_np(
+            (np.asarray(decoded_states[0]), np.asarray(decoded_states[1]))
+            if isinstance(decoded_states, (tuple, list)) and len(decoded_states) == 2
+            else np.asarray(decoded_states)
         )
-        if tuple(int(d) for d in ds_mx.shape) != (XORT3_NUM_TRANSITIONS,):
-            raise ValueError(
-                f"decoded_states must have shape ({XORT3_NUM_TRANSITIONS},), got {ds_mx.shape}"
-            )
-        ds_mx = mx.contiguous(ds_mx.astype(mx.float32))  # guard: allow-fp32
-        mx.eval(ds_mx)  # guard: allow-eval
-        ds_np_fallback = np.asarray(ds_mx, dtype=np.float32)
-        d_min, d_max = float(np.min(ds_np_fallback)), float(np.max(ds_np_fallback))
+        ds_b0_mx = mx.array(d0_np, dtype=mx.float32)  # guard: allow-fp32
+        ds_b1_mx = mx.array(d1_np, dtype=mx.float32)  # guard: allow-fp32
+        mx.eval(ds_b0_mx, ds_b1_mx)  # guard: allow-eval
+        ds_np_fallback = (d0_np, d1_np)
+        d_min = float(min(np.min(d0_np), np.min(d1_np)))
+        d_max = float(max(np.max(d0_np), np.max(d1_np)))
 
     if not _metal_active(mx):
         w_np = np.asarray(w_mx.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
@@ -1669,6 +1759,20 @@ def viterbi_encode_xort3_gpu(
             mx.array(c_np, dtype=mx.uint8),
             mx.array(b_np, dtype=mx.uint32),
         )
+
+    if _validate_inputs:
+        w_fin = mx.all(mx.isfinite(w_mx))
+        if omega is not None:
+            om_ok = mx.all(mx.isfinite(om_mx) & (om_mx >= 0.0))
+            mx.eval(w_fin, om_ok)  # guard: allow-eval
+            if not bool(w_fin.item()):
+                raise ValueError("w_blocks must contain only finite values")
+            if not bool(om_ok.item()):
+                raise ValueError("omega / h_diag must contain only finite non-negative values")
+        else:
+            mx.eval(w_fin)  # guard: allow-eval
+            if not bool(w_fin.item()):
+                raise ValueError("w_blocks must contain only finite values")
 
     om_per_blk = 1 if om_mx.ndim == 2 else 0
     kern = _get_viterbi_kernel(mx)
@@ -1690,16 +1794,16 @@ def viterbi_encode_xort3_gpu(
             if om_per_blk
             else om_1d
         )
-        params = _get_u32_params(mx, nb, om_per_blk, norm_flag, d_min_bits, d_max_bits)
+        params = _get_viterbi_u32_params(mx, nb, om_per_blk, norm_flag, d_min_bits, d_max_bits)
         r_c, c_c, b_c, _bp = kern(  # guard: allow-fp32
-            inputs=[wc, omc, ds_mx, params],
+            inputs=[wc, omc, ds_b0_mx, ds_b1_mx, params],
             grid=(nb * 256, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[
                 (nb, XORT3_GROUP_SIZE),
                 (nb, XORT3_GROUP_SIZE),
                 (nb,),
-                (nb, XORT3_GROUP_SIZE, 256),
+                (nb, XORT3_GROUP_SIZE, 512),
             ],
             output_dtypes=[mx.float32, mx.uint8, mx.uint32, mx.uint8],
         )
@@ -1821,6 +1925,7 @@ def _quantize_xort3_blocks(
                     om_v_mx,
                     normalize_omega=normalize_omega,
                     chunk_blocks=chunk_blocks,
+                    _validate_inputs=False,
                 )
                 num = mx.sum(om_p_mx * w_mx * rn, axis=-1, keepdims=True)
                 den = mx.sum(om_p_mx * rn * rn, axis=-1, keepdims=True)
@@ -1935,9 +2040,23 @@ def _cholesky_damped_f64(H_in: np.ndarray, *, damp_frac: float) -> tuple[np.ndar
             Lc = np.linalg.cholesky(H_d)
         except np.linalg.LinAlgError:
             eig_min = float(np.min(np.linalg.eigvalsh(H_d)))
-            shift = max(-eig_min, 0.0) + max(damp, 1e-6)
-            H_d[np.diag_indices(k_dim)] += shift
-            Lc = np.linalg.cholesky(H_d)
+            scale_ref = max(abs(eig_min), float(np.max(np.abs(np.diag(H_d)))), 1.0)
+            shift = max(-eig_min, 0.0) + max(damp, 1e-6 * scale_ref)
+            Lc_ok: np.ndarray | None = None
+            for _ in range(8):
+                H_try = H_d.copy()
+                H_try[np.diag_indices(k_dim)] += shift
+                try:
+                    Lc_ok = np.linalg.cholesky(H_try)
+                    H_d = H_try
+                    break
+                except np.linalg.LinAlgError:
+                    shift *= 2.0
+            if Lc_ok is None:
+                raise np.linalg.LinAlgError(
+                    "Failed to Cholesky-factor damped Hessian after bounded jitter retries"
+                )
+            Lc = Lc_ok
     return Lc, np.maximum(np.diag(H_d), 0.0)
 
 
@@ -2223,9 +2342,13 @@ __all__ = [
     "PAL32_RMS",
     "PAL32_SORTED_FP5_WIDE11",
     "PAL32_SP",
+    "XORT3_ALL_IDX16",
     "XORT3_ALL_IDX32",
+    "XORT3_BND_MASK",
     "XORT3_CODEC_TAG",
     "XORT3_DS4096",
+    "XORT3_DS_B0",
+    "XORT3_DS_B1",
     "XORT3_G128_B2_WORDS",
     "XORT3_G128_BPW",
     "XORT3_G128_BYTES_PER_GROUP",

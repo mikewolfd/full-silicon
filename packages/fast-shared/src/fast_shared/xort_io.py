@@ -40,6 +40,7 @@ from .kv_quant import (
 from .xor_trellis_metal import (
     DEFAULT_XORT_L,
     DEFAULT_XORT_PREFILL_DEQUANT_MIN_M,
+    XORT_VALID_DEPTHS,
     gather_qmm_xor_trellis,
     qmm_xor_trellis,
     quantize_xor_trellis_weights,
@@ -809,13 +810,33 @@ def discover_xort_layer_files(
     kind = str(raw.get("kind", "dense"))
     if kind not in VALID_XORT_MANIFEST_KINDS:
         raise ValueError(f"Unsupported xort manifest kind={kind!r}")
-    codec = _normalize_xort_codec(raw.get("codec", XORT_CODEC_XORT2))
-    raw_codecs = raw.get("codecs") or {}
-    if not isinstance(raw_codecs, dict):
-        raise ValueError(f"Invalid 'codecs' field in {mp}: expected JSON object")
-    codecs = {str(k): _normalize_xort_codec(v) for k, v in raw_codecs.items()}
+    if "codec" in raw:
+        if raw["codec"] is None:
+            raise ValueError(f"Invalid 'codec': null in {mp}")
+        codec = _normalize_xort_codec(raw["codec"])
+    else:
+        codec = XORT_CODEC_XORT2
+    if "codecs" in raw:
+        raw_codecs = raw["codecs"]
+        if not isinstance(raw_codecs, dict):
+            raise ValueError(f"Invalid 'codecs' field in {mp}: expected JSON object")
+        codecs: dict[str, str] = {}
+        for k, v in raw_codecs.items():
+            if v is None:
+                raise ValueError(f"Invalid null codec entry for {k!r} in {mp}")
+            codecs[str(k)] = _normalize_xort_codec(v)
+    else:
+        codecs = {}
     default_l = XORT3_L if codec == XORT_CODEC_XORT3 else DEFAULT_XORT_L
     depth = int(raw.get("L", default_l))
+    if codec == XORT_CODEC_XORT3 and depth != XORT3_L:
+        raise ValueError(
+            f"Unsupported L={depth} for codec={XORT_CODEC_XORT3!r} in {mp}; expected L={XORT3_L}"
+        )
+    if codec == XORT_CODEC_XORT2 and depth not in XORT_VALID_DEPTHS:
+        raise ValueError(
+            f"Unsupported L={depth} for codec={XORT_CODEC_XORT2!r} in {mp}; expected one of {XORT_VALID_DEPTHS}"
+        )
     raw_files = raw.get("layer_files")
     if not isinstance(raw_files, dict) or not raw_files:
         raise ValueError(f"Missing or empty 'layer_files' map in {mp}")
@@ -910,9 +931,17 @@ def load_xort_linear(
         codec if codec is not None else manifest.codecs.get(key_prefix, manifest.codec)
     )
     if eff_codec == XORT_CODEC_XORT3:
-        validate_xort3_g128_tensors(packed, meta, K=k_dim)
+        e_dim, _, _, _ = validate_xort3_g128_tensors(packed, meta, K=k_dim)
+        if e_dim != 1:
+            raise ValueError(
+                f"load_xort_linear expects dense 2D or E=1 xort3_g128 tensors for {key_prefix!r}, got E={e_dim}"
+            )
         return Xort3Linear(packed, meta, k_dim=k_dim, bias=bias)
-    validate_xort_g128_tensors(packed, meta, K=k_dim, L=manifest.L)
+    e_dim, _, _, _ = validate_xort_g128_tensors(packed, meta, K=k_dim, L=manifest.L)
+    if e_dim != 1:
+        raise ValueError(
+            f"load_xort_linear expects dense 2D or E=1 xort_g128 tensors for {key_prefix!r}, got E={e_dim}"
+        )
     return XortLinear(packed, meta, k_dim=k_dim, L=manifest.L, bias=bias, lut_mode=lut_mode)
 
 
@@ -927,14 +956,22 @@ def _build_xort_switch_glu_from_tensors(
     pfx = f"layers.{int(layer_idx)}.mlp.switch_mlp"
     gu_stem = f"{pfx}.gate_up_proj"
     dn_stem = f"{pfx}.down_proj"
-    gu_k = manifest.k_dims.get(gu_stem, int(tensors[f"{gu_stem}.meta"].shape[-1]) * 128)
-    dn_k = manifest.k_dims.get(dn_stem, int(tensors[f"{dn_stem}.meta"].shape[-1]) * 128)
-    gu = XortExpertProjection(
-        tensors[f"{gu_stem}.packed"], tensors[f"{gu_stem}.meta"], k_dim=gu_k, L=manifest.L, lut_mode=lut_mode
-    )
-    dn = XortExpertProjection(
-        tensors[f"{dn_stem}.packed"], tensors[f"{dn_stem}.meta"], k_dim=dn_k, L=manifest.L, lut_mode=lut_mode
-    )
+    for stem in (gu_stem, dn_stem):
+        eff_codec = _normalize_xort_codec(manifest.codecs.get(stem, manifest.codec))
+        if eff_codec == XORT_CODEC_XORT3:
+            raise ValueError(
+                f"xort3_g128 is not supported for MoE switch_mlp projection {stem!r}; use xort_g128"
+            )
+    gu_p = tensors[f"{gu_stem}.packed"]
+    gu_m = tensors[f"{gu_stem}.meta"]
+    dn_p = tensors[f"{dn_stem}.packed"]
+    dn_m = tensors[f"{dn_stem}.meta"]
+    gu_k = manifest.k_dims.get(gu_stem, int(gu_m.shape[-1]) * 128)
+    dn_k = manifest.k_dims.get(dn_stem, int(dn_m.shape[-1]) * 128)
+    validate_xort_g128_tensors(gu_p, gu_m, K=gu_k, L=manifest.L)
+    validate_xort_g128_tensors(dn_p, dn_m, K=dn_k, L=manifest.L)
+    gu = XortExpertProjection(gu_p, gu_m, k_dim=gu_k, L=manifest.L, lut_mode=lut_mode)
+    dn = XortExpertProjection(dn_p, dn_m, k_dim=dn_k, L=manifest.L, lut_mode=lut_mode)
     return FastXortSwitchGLUAdapter(gu, dn, act=act)
 
 
@@ -1108,6 +1145,28 @@ def save_xort_model_dir(
     for li in target_layers:
         if not (0 <= li < num_layers):
             raise ValueError(f"Layer index {li} out of range [0, {num_layers})")
+
+    # Fail-closed pre-scan before any quantization or `in_place=True` mutation when codec='xort3_g128'
+    if eff_codec == XORT_CODEC_XORT3:
+        for li in target_layers:
+            layer = model_layers[li]
+            if isinstance(layer, dict) and not isinstance(layer, nn.Module):
+                moe_ex = layer.get("moe_experts")
+                has_moe = moe_ex is not None and (
+                    isinstance(moe_ex, FastXortSwitchGLUAdapter)
+                    or (
+                        getattr(moe_ex, "gate_up_proj", None) is not None
+                        and getattr(moe_ex, "down_proj", None) is not None
+                    )
+                )
+            else:
+                mlp = getattr(layer, "mlp", None)
+                has_moe = mlp is not None and getattr(mlp, "switch_mlp", None) is not None
+            if has_moe:
+                raise ValueError(
+                    f"xort3_g128 persistence currently supports dense projections only "
+                    f"(layer {li} contains MoE experts); use codec='xort_g128' for MoE experts"
+                )
 
     layer_files: dict[int, str] = {}
     k_dims: dict[str, int] = {}

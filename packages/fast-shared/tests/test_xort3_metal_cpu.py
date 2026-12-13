@@ -30,9 +30,13 @@ from fast_shared.xort3_metal import (
     PAL32_RMS,
     PAL32_SORTED_FP5_WIDE11,
     PAL32_SP,
+    XORT3_ALL_IDX16,
     XORT3_ALL_IDX32,
+    XORT3_BND_MASK,
     XORT3_CODEC_TAG,
     XORT3_DS4096,
+    XORT3_DS_B0,
+    XORT3_DS_B1,
     XORT3_G128_BPW,
     XORT3_G128_BYTES_PER_GROUP,
     XORT3_G128_FORMAT_ID,
@@ -82,33 +86,40 @@ def _force_cpu_device(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 def _scalar_dequant_oracle(
     codes: np.ndarray,
-    bnd9: np.ndarray,
+    bnd10: np.ndarray,
     scales_f16: np.ndarray,
     *,
     K: int,
 ) -> np.ndarray:
-    """Reference scalar state-transition oracle matching `xort3_scalar_idx32`."""
+    """Reference scalar state-transition oracle matching ``C2_ub2_L12`` ``xort3_scalar_idx32``."""
     prefix = codes.shape[:-2]
     n_g128 = int(codes.shape[-2])
     c_flat = codes.reshape(-1, n_g128, 128).astype(np.uint32)
-    b_flat = bnd9.reshape(-1, n_g128).astype(np.uint32) & np.uint32(0x1FF)
+    b_flat = bnd10.reshape(-1, n_g128).astype(np.uint32) & np.uint32(XORT3_BND_MASK)
     s_flat = scales_f16.reshape(-1, n_g128).astype(np.float16)
     out = np.empty((c_flat.shape[0], n_g128 * 128), dtype=np.float32)
     for r in range(c_flat.shape[0]):
         for g in range(n_g128):
             b = int(b_flat[r, g])
-            ext = np.concatenate(
-                [c_flat[r, g], np.array([b & 7, (b >> 3) & 7, (b >> 6) & 7], dtype=np.uint32)]
+            c01 = c_flat[r, g] & np.uint32(3)
+            b2 = (c_flat[r, g] >> np.uint32(2)) & np.uint32(1)
+            c01_ext = np.concatenate(
+                [
+                    c01,
+                    np.array(
+                        [(b >> (2 * j)) & 3 for j in range(5)],
+                        dtype=np.uint32,
+                    ),
+                ]
             )
             sc = float(s_flat[r, g])
             for t in range(128):
-                s12 = (
-                    int(ext[t])
-                    | (int(ext[t + 1]) << 3)
-                    | (int(ext[t + 2]) << 6)
-                    | (int(ext[t + 3]) << 9)
+                t12 = 0
+                for j in range(6):
+                    t12 |= int(c01_ext[t + j]) << (2 * j)
+                out[r, g * 128 + t] = (
+                    float(np.float16(PAL32_SP[xort3_scalar_idx32(t12, int(b2[t]))])) * sc
                 )
-                out[r, g * 128 + t] = float(np.float16(PAL32_SP[xort3_scalar_idx32(s12)])) * sc
     return out[:, :K].reshape(*prefix, K)
 
 
@@ -128,7 +139,7 @@ def test_zero_mlx_eager_import_and_pure_numpy_path() -> None:
         "assert meta_info['format_version'] == 1 and meta_info['bpw'] == 3.25 and meta_info['L'] == 12\n"
         "rng = np.random.default_rng(7)\n"
         "codes = rng.integers(0, 8, size=(2, 1, 128), dtype=np.uint8)\n"
-        "bnd = rng.integers(0, 512, size=(2, 1), dtype=np.uint32)\n"
+        "bnd = rng.integers(0, 1024, size=(2, 1), dtype=np.uint32)\n"
         "sc = np.full((2, 1), 0.25, dtype=np.float16)\n"
         "pk, mt = m.pack_xort3_g128_np(codes, bnd, sc)\n"
         "w = m.dequantize_xort3_g128_np(pk, mt, K=128)\n"
@@ -156,8 +167,9 @@ def test_abi_constants_exact_128_uniform_state_occupancy_and_pal1024() -> None:
     assert XORT3_CODEC_TAG == "xort3_g128"
     assert XORT3_GROUP_SIZE == 128
     assert XORT3_L == 12
-    assert XORT3_NUM_STATES == 512
+    assert XORT3_NUM_STATES == 1024
     assert XORT3_NUM_TRANSITIONS == 4096
+    assert XORT3_BND_MASK == 0x3FF
     assert XORT3_G128_PACKED_WORDS == 12
     assert XORT3_G128_BYTES_PER_GROUP == 52
     assert XORT3_G128_BPW == 3.25
@@ -173,11 +185,15 @@ def test_abi_constants_exact_128_uniform_state_occupancy_and_pal1024() -> None:
     assert abs(float(np.mean(PAL32_SP))) < 1e-7
     assert PAL32_RMS > 4.0
 
-    # Exact 128/128 uniform state occupancy across all 32 palette levels
-    counts = np.bincount(XORT3_ALL_IDX32, minlength=32)
-    assert counts.shape == (32,)
-    assert int(counts.min()) == 128 and int(counts.max()) == 128
-    assert XORT3_DS4096.shape == (4096,)
+    # Exact 256/256 uniform state occupancy across all 16 (p, bp01) cosets and all 32 palette levels
+    counts16 = np.bincount(XORT3_ALL_IDX16, minlength=16)
+    assert counts16.shape == (16,)
+    assert int(counts16.min()) == 256 and int(counts16.max()) == 256
+    counts32 = np.bincount(XORT3_ALL_IDX32.ravel(), minlength=32)
+    assert counts32.shape == (32,)
+    assert int(counts32.min()) == 256 and int(counts32.max()) == 256
+    assert XORT3_DS_B0.shape == (4096,) and XORT3_DS_B1.shape == (4096,)
+    assert XORT3_DS4096.shape == (2, 4096)
     assert abs(float(np.mean(XORT3_DS4096))) < 1e-6
 
     # Verify all 1024 entries of pair-LUT match PAL32_SP identically
@@ -198,6 +214,9 @@ def test_abi_constants_exact_128_uniform_state_occupancy_and_pal1024() -> None:
     assert meta["packed_shape"] == [1, 9216, 240]
     assert meta["meta_shape"] == [1, 9216, 20]
     assert meta["hadamard_transform"] == "none"
+    assert meta["uncoded_b2"] is True
+    assert meta["num_states"] == 1024
+    assert meta["bnd_bits"] == 10
     assert meta["ldlq"] is True
 
 
@@ -228,7 +247,7 @@ def test_pack_unpack_and_dequant_zero_ulp_parity(prefix: tuple[int, ...], K: int
 
     u_codes, u_bnd, u_sc = unpack_xort3_g128_np(packed, meta, K=K)
     np.testing.assert_array_equal(u_codes, codes)
-    np.testing.assert_array_equal(u_bnd, bnd_raw & np.uint32(0x1FF))
+    np.testing.assert_array_equal(u_bnd, bnd_raw & np.uint32(XORT3_BND_MASK))
     np.testing.assert_array_equal(u_sc.view(np.uint16), scales.view(np.uint16))
 
     deq = dequantize_xort3_g128_np(packed, meta, K=K)
@@ -340,7 +359,7 @@ def test_qmm_xort3_and_xort2_cpu_fallback_all_batch_sizes(M: int) -> None:
     rng = np.random.default_rng(700 + M)
     N, K = 17, 256
     c3 = rng.integers(0, 8, size=(N, K // 128, 128), dtype=np.uint8)
-    b3 = rng.integers(0, 512, size=(N, K // 128), dtype=np.uint32)
+    b3 = rng.integers(0, 1024, size=(N, K // 128), dtype=np.uint32)
     sc = rng.uniform(0.02, 0.12, size=(N, K // 128)).astype(np.float16)
     pk3_np, mt3_np = pack_xort3_g128_np(c3, b3, sc)
     w3_ref = dequantize_xort3_g128_np(pk3_np, mt3_np, K=K)
@@ -546,8 +565,10 @@ def test_xort3_and_xort2_rtile4_macho_zero_spill_and_const_device_cpu() -> None:
         "fast_shared.xort3_metal::xort3_rtile4_L12_tg_fp16",
         "fast_shared.xort3_metal::xort3_dequant_L12_al1_bf16",
         "fast_shared.xort3_metal::xort3_dequant_L12_al1_fp16",
+        "fast_shared.xort3_metal::xort3_dequant_L12_al1_f32",
         "fast_shared.xort3_metal::xort3_dequant_L12_al0_bf16",
         "fast_shared.xort3_metal::xort3_dequant_L12_al0_fp16",
+        "fast_shared.xort3_metal::xort3_dequant_L12_al0_f32",
         "fast_shared.xort3_metal::xort3_viterbi_L12",
         "fast_shared.xor_trellis_metal::xort_rtile4_L12_tg_bf16",
         "fast_shared.xor_trellis_metal::xort_rtile4_L12_tg_fp16",
@@ -563,3 +584,199 @@ def test_xort3_and_xort2_rtile4_macho_zero_spill_and_const_device_cpu() -> None:
         assert res.const_device_violation is False, (
             f"{key}: const_device_violation={res.const_device_error}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-1 Review Edge Cases: Fail-Closed IO, Gemma-4 Dict, Mixed Buckets, Cholesky & 3D H
+# ---------------------------------------------------------------------------
+
+
+def test_xort_io_fail_closed_manifest_moe_prescan_and_mixed_buckets(tmp_path: Path) -> None:
+    import mlx.core as mx
+    import mlx.nn as nn
+    from fast_shared.xort_io import (
+        XORT_CODEC_XORT2,
+        XORT_CODEC_XORT3,
+        Xort3Linear,
+        XortLayerManifest,
+        XortLinear,
+        _build_xort_switch_glu_from_tensors,
+        build_xort_bucketed_linear_group,
+        discover_xort_layer_files,
+        install_xort_adapters_from_dir,
+        load_xort_linear,
+        save_xort_layer_safetensors,
+        save_xort_model_dir,
+    )
+
+    rng = np.random.default_rng(8888)
+    d = 128
+
+    # 1. Manifest fail-closed: "codec": null, "codecs": {"k": null}, unknown codec, bad L
+    bad_dir = tmp_path / "bad_manifest"
+    bad_dir.mkdir()
+    save_xort_layer_safetensors(
+        bad_dir,
+        0,
+        {"layers.0.mlp.down_proj.packed": mx.zeros((4, 12), dtype=mx.uint32)},
+    )
+    base_manifest: dict[str, Any] = {
+        "format_version": 1,
+        "kind": "dense",
+        "L": 12,
+        "layer_files": {"0": "layer_00.safetensors"},
+        "k_dims": {"layers.0.mlp.down_proj": d},
+    }
+    mp = bad_dir / "xort_manifest.json"
+    for bad_patch in (
+        {"codec": None},
+        {"codec": "unknown_codec"},
+        {"codec": "xort3_g128", "L": 14},
+        {"codec": "xort_g128", "L": 10},
+        {"codec": "xort_g128", "codecs": None},
+        {"codec": "xort_g128", "codecs": {"layers.0.mlp.down_proj": None}},
+    ):
+        payload = {**base_manifest, **bad_patch}
+        mp.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError):
+            discover_xort_layer_files(bad_dir)
+
+    # 2. load_xort_linear rejects E != 1 (3D MoE tensors) and _build_xort_switch_glu rejects xort3_g128
+    man_x3 = XortLayerManifest(root=bad_dir, kind="dense", L=12, codec=XORT_CODEC_XORT3)
+    man_x2 = XortLayerManifest(root=bad_dir, kind="moe", L=14, codec=XORT_CODEC_XORT2)
+    with pytest.raises(ValueError, match="E=2"):
+        load_xort_linear(
+            {
+                "p.packed": mx.zeros((2, 4, 12), dtype=mx.uint32),
+                "p.meta": mx.zeros((2, 4, 1), dtype=mx.uint32),
+            },
+            "p",
+            manifest=man_x3,
+        )
+    with pytest.raises(ValueError, match="E=2"):
+        load_xort_linear(
+            {
+                "p.packed": mx.zeros((2, 4, 8), dtype=mx.uint32),
+                "p.meta": mx.zeros((2, 4, 1), dtype=mx.uint32),
+            },
+            "p",
+            manifest=man_x2,
+        )
+    with pytest.raises(ValueError, match="xort3_g128 is not supported for MoE"):
+        _build_xort_switch_glu_from_tensors(
+            {
+                "layers.0.mlp.switch_mlp.gate_up_proj.packed": mx.zeros((2, 8, 12), dtype=mx.uint32),
+                "layers.0.mlp.switch_mlp.gate_up_proj.meta": mx.zeros((2, 8, 1), dtype=mx.uint32),
+                "layers.0.mlp.switch_mlp.down_proj.packed": mx.zeros((2, 4, 12), dtype=mx.uint32),
+                "layers.0.mlp.switch_mlp.down_proj.meta": mx.zeros((2, 4, 1), dtype=mx.uint32),
+            },
+            0,
+            manifest=man_x3,
+        )
+
+    # 3. Pre-scan prevents partial in_place=True mutation when layer 0 is dense and layer 1 has MoE
+    class _DenseLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.gate_proj = nn.Linear(d, d, bias=False)
+            self.mlp.up_proj = nn.Linear(d, d, bias=False)
+            self.mlp.down_proj = nn.Linear(d, d, bias=False)
+
+    class _MoeLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.switch_mlp = nn.Module()
+            self.mlp.switch_mlp.gate_up_proj = nn.Linear(d, d, bias=False)
+            self.mlp.switch_mlp.down_proj = nn.Linear(d, d, bias=False)
+
+    class _HybridModel:
+        def __init__(self) -> None:
+            self.layers = [_DenseLayer(), _MoeLayer()]
+
+    hm = _HybridModel()
+    orig_down0 = hm.layers[0].mlp.down_proj
+    with pytest.raises(ValueError, match="dense projections only"):
+        save_xort_model_dir(hm, tmp_path / "should_not_mutate", codec=XORT_CODEC_XORT3, in_place=True, n_alpha=1)
+    assert hm.layers[0].mlp.down_proj is orig_down0
+    assert not (tmp_path / "should_not_mutate" / "layer_00.safetensors").exists()
+
+    # 4. Mixed XortLinear + Xort3Linear in SpecBucketedLinearGroup
+    l_a = nn.Linear(d, 32, bias=False)
+    l_b = nn.Linear(d, 32, bias=False)
+    l_a.weight = mx.array((rng.standard_normal((32, d)) * 0.05).astype(np.float32))
+    l_b.weight = mx.array((rng.standard_normal((32, d)) * 0.05).astype(np.float32))
+    xl2 = XortLinear.from_linear(l_a, L=12, n_alpha=1)
+    xl3 = Xort3Linear.from_linear(l_b, n_alpha=1)
+    grp_mix = build_xort_bucketed_linear_group([("a", xl2), ("b", xl3)], enable_fusion=True)
+    x_in = mx.array((rng.standard_normal((2, d)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+    out_mix = grp_mix(x_in)
+    mx.eval(out_mix["a"], out_mix["b"])
+    np.testing.assert_allclose(np.asarray(out_mix["a"].astype(mx.float32)), np.asarray(xl2(x_in).astype(mx.float32)), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_mix["b"].astype(mx.float32)), np.asarray(xl3(x_in).astype(mx.float32)), atol=1e-5)
+
+    # 5. Gemma-4 dict-layer Xort3Linear round-trip + qkv_proj split slicing
+    qkv = nn.Linear(d, 96, bias=False)
+    o_p = nn.Linear(d, d, bias=False)
+    qkv.weight = mx.array((rng.standard_normal((96, d)) * 0.05).astype(np.float32))
+    o_p.weight = mx.array((rng.standard_normal((d, d)) * 0.05).astype(np.float32))
+    q_split_orig = nn.Linear(d, 64, bias=False)
+    kv_only_orig = nn.Linear(d, 32, bias=False)
+
+    class _GemmaDictModel:
+        def __init__(self) -> None:
+            self.layers = [
+                {
+                    "qkv_proj": qkv,
+                    "q_proj_split": q_split_orig,
+                    "kv_proj_only": kv_only_orig,
+                    "o_proj": o_p,
+                }
+            ]
+
+    gm = _GemmaDictModel()
+    g_dir = tmp_path / "gemma_x3"
+    save_xort_model_dir(gm, g_dir, codec=XORT_CODEC_XORT3, in_place=True, n_alpha=1)
+    assert isinstance(gm.layers[0]["qkv_proj"], Xort3Linear)
+    assert isinstance(gm.layers[0]["q_proj_split"], Xort3Linear) and gm.layers[0]["q_proj_split"].out_features == 64
+    assert isinstance(gm.layers[0]["kv_proj_only"], Xort3Linear) and gm.layers[0]["kv_proj_only"].out_features == 32
+    y_full = gm.layers[0]["qkv_proj"](x_in)
+    y_qs = gm.layers[0]["q_proj_split"](x_in)
+    y_kv = gm.layers[0]["kv_proj_only"](x_in)
+    mx.eval(y_full, y_qs, y_kv)
+    np.testing.assert_allclose(
+        np.asarray(mx.concatenate([y_qs, y_kv], axis=-1).astype(mx.float32)),
+        np.asarray(y_full.astype(mx.float32)),
+        atol=1e-5,
+    )
+    gm_fresh = _GemmaDictModel()
+    install_xort_adapters_from_dir(gm_fresh, g_dir)
+    assert isinstance(gm_fresh.layers[0]["qkv_proj"], Xort3Linear)
+    assert isinstance(gm_fresh.layers[0]["q_proj_split"], Xort3Linear)
+
+
+def test_cholesky_indefinite_large_scale_and_3d_block_ldlq_cpu() -> None:
+    import mlx.core as mx
+    from fast_shared.xort3_metal import _cholesky_damped_f64
+
+    rng = np.random.default_rng(1337)
+    K = 128
+    # Large-scale strongly indefinite / singular Hessian (scale ~ 1e9, negative eigenvalue ~ -1e8)
+    A = rng.standard_normal((K, 16)).astype(np.float64) * 1e4
+    H_bad = A @ A.T
+    H_bad[0, 0] -= 1e8
+    Lc, hd = _cholesky_damped_f64(H_bad, damp_frac=0.05)
+    assert np.all(np.isfinite(Lc)) and np.all(np.diag(Lc) > 0.0)
+    assert np.all(np.isfinite(hd)) and np.all(hd >= 0.0)
+
+    # 3D (E, N, K) quantize_xort3_weights with shared (K, K) and per-expert (E, K, K) H
+    W3 = (rng.standard_normal((2, 3, K)) * 0.06).astype(np.float32)
+    X = rng.standard_normal((256, K)).astype(np.float64)
+    H_shared = (X.T @ X) / 256.0
+    H_per_exp = np.stack([H_shared, H_shared * 2.0], axis=0)
+    pk_s, mt_s, st_s = quantize_xort3_weights(W3, H=H_shared, n_alpha=1, return_stats=True)
+    pk_e, mt_e = quantize_xort3_weights(W3, H=H_per_exp, n_alpha=1)
+    mx.eval(pk_s, mt_s, pk_e, mt_e)
+    assert pk_s.shape == (2, 3, 12) and mt_s.shape == (2, 3, 1) and st_s.used_ldlq is True
+    assert pk_e.shape == (2, 3, 12) and mt_e.shape == (2, 3, 1)

@@ -1240,23 +1240,25 @@ def _get_rtile4_kernel(
         uint g = g_base + g_in_step;
         bool gv = (g < n_g128);
         uint gc = gv ? g : 0u;
-        float gm = gv ? 1.0f : 0.0f;
 
         size_t p_off = ((size_t)r_idx * n_g128 + gc) * 8u;
         uint4 qv = xort_load_u4(packed + p_off + sub2 * 4u);
         uint w0 = qv.x, w1 = qv.y, w2 = qv.z, w3 = qv.w;
         uint mw = meta[(size_t)r_idx * n_g128 + gc];
-        uint wnext = (sub2 == 0u) ? simd_shuffle_xor(w0, 1u) : (mw & {bmask_hex});
-        float sc = float(as_type<half>(ushort(mw >> 16))) * gm;
+        uint peer_w0 = simd_shuffle_xor(w0, 1u);
+        uint wnext = (sub2 == 0u) ? peer_w0 : (mw & {bmask_hex});
+        float sc = float(as_type<half>(ushort(mw >> 16)));
         half2 dh0_0 = half2(0.0h), dh1_0 = half2(0.0h);
         half2 dh0_1 = half2(0.0h), dh1_1 = half2(0.0h);
         half2 dh0_2 = half2(0.0h), dh1_2 = half2(0.0h);
         half2 dh0_3 = half2(0.0h), dh1_3 = half2(0.0h);
 {chr(10).join(dec_lines)}
-        acc0 = fma(float(dh0_0.x + dh0_0.y) + float(dh1_0.x + dh1_0.y), sc, acc0);
-        acc1 = fma(float(dh0_1.x + dh0_1.y) + float(dh1_1.x + dh1_1.y), sc, acc1);
-        acc2 = fma(float(dh0_2.x + dh0_2.y) + float(dh1_2.x + dh1_2.y), sc, acc2);
-        acc3 = fma(float(dh0_3.x + dh0_3.y) + float(dh1_3.x + dh1_3.y), sc, acc3);
+        if (gv) {{
+            acc0 = fma((float(dh0_0.x) + float(dh0_0.y)) + (float(dh1_0.x) + float(dh1_0.y)), sc, acc0);
+            acc1 = fma((float(dh0_1.x) + float(dh0_1.y)) + (float(dh1_1.x) + float(dh1_1.y)), sc, acc1);
+            acc2 = fma((float(dh0_2.x) + float(dh0_2.y)) + (float(dh1_2.x) + float(dh1_2.y)), sc, acc2);
+            acc3 = fma((float(dh0_3.x) + float(dh0_3.y)) + (float(dh1_3.x) + float(dh1_3.y)), sc, acc3);
+        }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
     acc0 += simd_shuffle_xor(acc0, 4); acc1 += simd_shuffle_xor(acc1, 4);
@@ -1959,14 +1961,20 @@ def qmm_xor_trellis(
     """Dense quantized matmul ``x @ W_xort^T`` for ``xort_g128`` weights.
 
     Dispatch policy on Apple Silicon Metal GPU:
-      - ``M == 1``: ``tg_h2`` default QMV kernel (``rn=2``, overridable via
-        ``lut_mode="dev_h2"|"tg_h2"``).
-      - ``2 <= M < prefill_dequant_min_m`` (default ``2..15``) for ``L in {12, 14}`` BF16/FP16
+      - ``M in {1, 2}``: ``tg_h2`` default QMV kernel (``rn=2``, overridable via
+        ``lut_mode="dev_h2"|"tg_h2"``; avoids 4-wide tile waste at ``M=2``).
+      - ``3 <= M < prefill_dequant_min_m`` (default ``3..15``) for ``L in {12, 14}`` BF16/FP16
         aligned ``K`` with ``lut_mode in {"auto", "tg_h2"}``: zero-spill ``R_tile=4`` dense
         verify QMM amortizing weight reads 4x across tokens.
       - ``M >= prefill_dequant_min_m`` (default ``M >= 16``): decoupled
         ``dequantize_xor_trellis_metal`` -> native ``mx.matmul(x, W.T)``.
       - CPU / ``FAST_SILICON_CPU_ONLY=1``: exact NumPy FP32 dequantize + matmul fallback.
+
+    Activation dynamic-range envelope (``R_tile=4`` path):
+      The ``R_tile=4`` dense verify kernel stages ``x`` into ``half4`` and accumulates 64-element
+      half-group dot products in ``half2`` before widening each lane individually to FP32. Keep
+      activations and 64-element unscaled partial sums within finite FP16 range (``<= 65504``), or
+      pass FP32 / ``prefill_dequant_min_m=1`` for unbounded FP32 dequantize + matmul.
     """
     mx = _import_mlx()
     e_dim, n_dim, _, is_2d = _fast_validate_mx_xort_g128(mx, packed, meta, K, L)
@@ -2033,7 +2041,7 @@ def qmm_xor_trellis(
 
     eff_lut = "tg_h2" if eff_lut_req == "auto" else eff_lut_req
     if (
-        m_rows >= 2
+        m_rows >= 3
         and depth in (12, 14)
         and eff_lut == "tg_h2"
         and (k_dim % XORT_GROUP_SIZE == 0)
