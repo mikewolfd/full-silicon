@@ -43,11 +43,33 @@ from .xor_trellis_metal import (
     gather_qmm_xor_trellis,
     qmm_xor_trellis,
     quantize_xor_trellis_weights,
+    validate_xort_g128_tensors,
+)
+from .xort3_metal import (
+    DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+    DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M,
+    XORT3_CODEC_TAG,
+    XORT3_L,
+    qmm_xort3,
+    quantize_xort3_weights,
+    validate_xort3_g128_tensors,
 )
 
 XORT_MANIFEST_FILENAME: str = "xort_manifest.json"
 XORT_MANIFEST_FORMAT_VERSION: int = 1
 VALID_XORT_MANIFEST_KINDS: tuple[str, ...] = ("dense", "moe", "mixed")
+XORT_CODEC_XORT2: str = "xort_g128"
+XORT_CODEC_XORT3: str = XORT3_CODEC_TAG
+VALID_XORT_CODECS: tuple[str, ...] = (XORT_CODEC_XORT2, XORT_CODEC_XORT3)
+
+
+def _normalize_xort_codec(codec: str | None) -> str:
+    if codec is None:
+        return XORT_CODEC_XORT2
+    norm = str(codec).strip().lower()
+    if norm in VALID_XORT_CODECS:
+        return norm
+    raise ValueError(f"Unsupported XOR-Trellis codec={codec!r}; expected one of {VALID_XORT_CODECS}")
 
 
 def _normalize_xort_glu_act(act: str) -> str:
@@ -78,7 +100,7 @@ def _lookup_xort_h_diag(h_diag_map: Mapping[str, Any] | None, stem: str) -> Any 
 
 
 def _unwrap_linear(mod: Any) -> nn.Module:
-    if isinstance(mod, XortLinear):
+    if isinstance(mod, (XortLinear, Xort3Linear)):
         return mod
     return getattr(mod, "linear", mod)
 
@@ -204,20 +226,105 @@ class XortLinear(nn.Module):
         )
 
 
+class Xort3Linear(nn.Module):
+    """Drop-in dense linear projection backed by ``3.250 bpw`` ``xort3_g128`` (``FWHT=0``) weights."""
+
+    def __init__(
+        self,
+        packed: mx.array,
+        meta: mx.array,
+        *,
+        k_dim: int,
+        bias: mx.array | None = None,
+        prefill_dequant_min_m: int = DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M,
+    ) -> None:
+        super().__init__()
+        self.packed = packed
+        self.meta = meta
+        self.k_dim = int(k_dim)
+        self.L = XORT3_L
+        self.codec = XORT_CODEC_XORT3
+        self.bias = bias
+        self.prefill_dequant_min_m = int(prefill_dequant_min_m)
+
+    @property
+    def in_features(self) -> int:
+        return self.k_dim
+
+    @property
+    def out_features(self) -> int:
+        return int(self.packed.shape[-2])
+
+    def __call__(self, x: mx.array) -> mx.array:
+        y = qmm_xort3(
+            x,
+            self.packed,
+            self.meta,
+            K=self.k_dim,
+            prefill_dequant_min_m=self.prefill_dequant_min_m,
+        )
+        if self.bias is not None:
+            y = y + self.bias.astype(y.dtype)
+        return y
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Module,
+        *,
+        H: Any | None = None,
+        h_diag: Any | None = None,
+        damp_frac: float = DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+        n_alpha: int = 2,
+        alpha_grid: tuple[float, ...] | None = None,
+        prefill_dequant_min_m: int = DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M,
+    ) -> Xort3Linear:
+        w, bias = _extract_weight_and_bias(linear)
+        k_dim = int(w.shape[-1])
+        packed, meta = quantize_xort3_weights(
+            w,
+            H=H,
+            h_diag=h_diag,
+            damp_frac=damp_frac,
+            n_alpha=n_alpha,
+            alpha_grid=alpha_grid,
+            return_stats=False,
+        )
+        p_mx = packed if isinstance(packed, mx.array) else mx.array(packed, dtype=mx.uint32)
+        m_mx = meta if isinstance(meta, mx.array) else mx.array(meta, dtype=mx.uint32)
+        return cls(
+            p_mx,
+            m_mx,
+            k_dim=k_dim,
+            bias=bias,
+            prefill_dequant_min_m=prefill_dequant_min_m,
+        )
+
+
 def _xort_linear_out_features(mod: nn.Module) -> int:
-    if isinstance(mod, XortLinear):
+    if isinstance(mod, (XortLinear, Xort3Linear)):
         return int(mod.out_features)
     inner = getattr(mod, "linear", mod)
-    if isinstance(inner, XortLinear):
+    if isinstance(inner, (XortLinear, Xort3Linear)):
         return int(inner.out_features)
     return int(inner.weight.shape[0])
 
 
-def _slice_xort_linear_rows(lin: XortLinear, start: int, end: int) -> XortLinear:
-    """Slice contiguous output rows ``[start:end]`` of an ``XortLinear`` (``0.0 ULP`` exact)."""
+def _slice_xort_linear_rows(
+    lin: XortLinear | Xort3Linear, start: int, end: int
+) -> XortLinear | Xort3Linear:
+    """Slice contiguous output rows ``[start:end]`` of an ``XortLinear`` / ``Xort3Linear`` (``0.0 ULP``)."""
     p_sl = mx.contiguous(lin.packed[start:end])
     m_sl = mx.contiguous(lin.meta[start:end])
     b_sl = mx.contiguous(lin.bias[start:end]) if lin.bias is not None else None
+    if isinstance(lin, Xort3Linear):
+        return Xort3Linear(
+            p_sl,
+            m_sl,
+            k_dim=lin.k_dim,
+            bias=b_sl,
+            prefill_dequant_min_m=lin.prefill_dequant_min_m,
+        )
     return XortLinear(
         p_sl,
         m_sl,
@@ -231,7 +338,7 @@ def _slice_xort_linear_rows(lin: XortLinear, start: int, end: int) -> XortLinear
 
 def _refresh_gemma4_dict_qkv_splits_xort(
     layer: dict[str, Any],
-    qkv_xl: XortLinear,
+    qkv_xl: XortLinear | Xort3Linear,
     *,
     old_q_split: Any = None,
     old_kv_only: Any = None,
@@ -283,11 +390,11 @@ def interleave_xort_q_gate_to_q_proj(
 
 
 def split_xort_q_proj_to_q_gate(
-    lin: XortLinear,
+    lin: XortLinear | Xort3Linear,
     num_q_heads: int,
     head_dim: int,
-) -> tuple[XortLinear, XortLinear]:
-    """Split an interleaved Qwen3.5 ``XortLinear`` ``q_proj`` into ``(q_only, gate_only)`` (``0.0 ULP``)."""
+) -> tuple[XortLinear | Xort3Linear, XortLinear | Xort3Linear]:
+    """Split an interleaved Qwen3.5 ``XortLinear`` / ``Xort3Linear`` ``q_proj`` into ``(q_only, gate_only)``."""
     out_half = int(num_q_heads) * int(head_dim)
     if int(lin.out_features) != 2 * out_half:
         raise ValueError(
@@ -299,6 +406,15 @@ def split_xort_q_proj_to_q_gate(
         bq, bg = permute_q_proj_rows_to_q_gate(lin.bias, int(num_q_heads), int(head_dim))
     else:
         bq, bg = None, None
+    if isinstance(lin, Xort3Linear):
+        return (
+            Xort3Linear(
+                pq, mq, k_dim=lin.k_dim, bias=bq, prefill_dequant_min_m=lin.prefill_dequant_min_m
+            ),
+            Xort3Linear(
+                pg, mg, k_dim=lin.k_dim, bias=bg, prefill_dequant_min_m=lin.prefill_dequant_min_m
+            ),
+        )
     common = dict(
         k_dim=lin.k_dim,
         L=lin.L,
@@ -308,8 +424,16 @@ def split_xort_q_proj_to_q_gate(
     return XortLinear(pq, mq, bias=bq, **common), XortLinear(pg, mg, bias=bg, **common)
 
 
-def xort_linear_spec_key(lin: XortLinear) -> tuple[Any, ...]:
-    """Return a hashable spec key identifying axis-0 fusion compatibility for ``XortLinear``."""
+def xort_linear_spec_key(lin: XortLinear | Xort3Linear) -> tuple[Any, ...]:
+    """Return a hashable spec key identifying axis-0 fusion compatibility for ``XortLinear`` / ``Xort3Linear``."""
+    if isinstance(lin, Xort3Linear):
+        return (
+            "xort3",
+            int(lin.k_dim),
+            int(lin.L),
+            int(lin.prefill_dequant_min_m),
+            lin.bias is not None,
+        )
     return (
         "xort",
         int(lin.k_dim),
@@ -320,8 +444,10 @@ def xort_linear_spec_key(lin: XortLinear) -> tuple[Any, ...]:
     )
 
 
-def concat_compatible_xort_linears(mods: Sequence[XortLinear]) -> XortLinear:
-    """Horizontally concatenate axis-0 rows of compatible ``XortLinear`` modules (``0.0 ULP``)."""
+def concat_compatible_xort_linears(
+    mods: Sequence[XortLinear | Xort3Linear],
+) -> XortLinear | Xort3Linear:
+    """Horizontally concatenate axis-0 rows of compatible ``XortLinear`` or ``Xort3Linear`` modules."""
     if not mods:
         raise ValueError("mods must be non-empty")
     if len(mods) == 1:
@@ -330,10 +456,10 @@ def concat_compatible_xort_linears(mods: Sequence[XortLinear]) -> XortLinear:
     spec0 = xort_linear_spec_key(first)
     for m in mods[1:]:
         if xort_linear_spec_key(m) != spec0:
-            raise ValueError("Cannot concatenate XortLinear modules with mismatched specs")
+            raise ValueError("Cannot concatenate XortLinear/Xort3Linear modules with mismatched specs")
         if int(m.in_features) != int(first.in_features):
             raise ValueError(
-                f"Cannot concatenate XortLinear modules with mismatched in_features: "
+                f"Cannot concatenate XortLinear/Xort3Linear modules with mismatched in_features: "
                 f"{first.in_features} vs {m.in_features}"
             )
     p_cat = mx.contiguous(mx.concatenate([m.packed for m in mods], axis=0))
@@ -346,6 +472,14 @@ def concat_compatible_xort_linears(mods: Sequence[XortLinear]) -> XortLinear:
     else:
         b_cat = None
         mx.eval(p_cat, m_cat)  # guard: allow-eval
+    if isinstance(first, Xort3Linear):
+        return Xort3Linear(
+            p_cat,
+            m_cat,
+            k_dim=first.k_dim,
+            bias=b_cat,
+            prefill_dequant_min_m=first.prefill_dequant_min_m,
+        )
     return XortLinear(
         p_cat,
         m_cat,
@@ -362,7 +496,7 @@ def build_xort_bucketed_linear_group(
     *,
     enable_fusion: bool = True,
 ) -> SpecBucketedLinearGroup:
-    """Build a `SpecBucketedLinearGroup` supporting ``XortLinear``, ``Linear``, and ``QuantizedLinear``."""
+    """Build a `SpecBucketedLinearGroup` supporting ``XortLinear``, ``Xort3Linear``, ``Linear``, and ``QuantizedLinear``."""
     if not named_linears:
         raise ValueError("named_linears must be non-empty")
     if not enable_fusion:
@@ -370,7 +504,7 @@ def build_xort_bucketed_linear_group(
 
     grouped: OrderedDict[tuple[Any, ...], list[tuple[str, nn.Module]]] = OrderedDict()
     for nm, mod in named_linears:
-        if isinstance(mod, XortLinear):
+        if isinstance(mod, (XortLinear, Xort3Linear)):
             key: tuple[Any, ...] = xort_linear_spec_key(mod)
         else:
             key = ("std", linear_quant_spec_key(mod))
@@ -381,7 +515,7 @@ def build_xort_bucketed_linear_group(
     for key, entries in grouped.items():
         sub_names = [nm for nm, _ in entries]
         sub_mods = [m for _, m in entries]
-        if key[0] == "xort":
+        if key[0] in ("xort", "xort3"):
             fused_mod: nn.Module = concat_compatible_xort_linears(
                 sub_mods  # type: ignore[arg-type]
             )
@@ -413,14 +547,14 @@ def _split_bucket_module(
     sub_names: Sequence[str],
     stops: Sequence[int],
 ) -> dict[str, nn.Module]:
-    """Split a fused bucket (`XortLinear`, `Linear`, or `QuantizedLinear`) into named submodules."""
+    """Split a fused bucket (`XortLinear`, `Xort3Linear`, `Linear`, or `QuantizedLinear`) into named submodules."""
     m = _unwrap_linear(bucket_mod)
     if not stops or len(sub_names) == 1:
         return {sub_names[0]: m}
 
     edges = [0, *(int(s) for s in stops), _xort_linear_out_features(m)]
     out: dict[str, nn.Module] = {}
-    if isinstance(m, XortLinear):
+    if isinstance(m, (XortLinear, Xort3Linear)):
         for nm, s0, s1 in zip(sub_names, edges[:-1], edges[1:]):
             out[nm] = _slice_xort_linear_rows(m, s0, s1)
         return out
@@ -655,6 +789,8 @@ class XortLayerManifest:
     layer_files: dict[int, str] = field(default_factory=dict)
     k_dims: dict[str, int] = field(default_factory=dict)
     extra_metadata: dict[str, Any] = field(default_factory=dict)
+    codec: str = XORT_CODEC_XORT2
+    codecs: dict[str, str] = field(default_factory=dict)
 
 
 def discover_xort_layer_files(
@@ -673,7 +809,13 @@ def discover_xort_layer_files(
     kind = str(raw.get("kind", "dense"))
     if kind not in VALID_XORT_MANIFEST_KINDS:
         raise ValueError(f"Unsupported xort manifest kind={kind!r}")
-    depth = int(raw.get("L", DEFAULT_XORT_L))
+    codec = _normalize_xort_codec(raw.get("codec", XORT_CODEC_XORT2))
+    raw_codecs = raw.get("codecs") or {}
+    if not isinstance(raw_codecs, dict):
+        raise ValueError(f"Invalid 'codecs' field in {mp}: expected JSON object")
+    codecs = {str(k): _normalize_xort_codec(v) for k, v in raw_codecs.items()}
+    default_l = XORT3_L if codec == XORT_CODEC_XORT3 else DEFAULT_XORT_L
+    depth = int(raw.get("L", default_l))
     raw_files = raw.get("layer_files")
     if not isinstance(raw_files, dict) or not raw_files:
         raise ValueError(f"Missing or empty 'layer_files' map in {mp}")
@@ -697,6 +839,8 @@ def discover_xort_layer_files(
         layer_files=dict(sorted(parsed_files.items())),
         k_dims=k_dims,
         extra_metadata=dict(raw.get("extra_metadata") or {}),
+        codec=codec,
+        codecs=codecs,
     )
 
 
@@ -706,14 +850,24 @@ def save_xort_layer_safetensors(
     tensors: Mapping[str, mx.array],
     *,
     filename: str | None = None,
+    codec: str | None = None,
+    metadata: Mapping[str, str] | None = None,
 ) -> str:
     root = Path(xort_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     rel = _validate_rel_filename(filename or f"layer_{int(layer_idx):02d}.safetensors")
     target = _ensure_within_root(root, rel)
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp.safetensors")
+    meta_dict: dict[str, str] = {}
+    if metadata is not None:
+        meta_dict.update({str(k): str(v) for k, v in metadata.items()})
+    if codec is not None:
+        meta_dict["codec"] = _normalize_xort_codec(codec)
     try:
-        mx.save_safetensors(str(tmp), dict(tensors))
+        if meta_dict:
+            mx.save_safetensors(str(tmp), dict(tensors), metadata=meta_dict)
+        else:
+            mx.save_safetensors(str(tmp), dict(tensors))
         os.replace(tmp, target)
     finally:
         if tmp.exists():
@@ -742,7 +896,8 @@ def load_xort_linear(
     manifest: XortLayerManifest,
     lut_mode: str = "auto",
     fallback_bias: mx.array | None = None,
-) -> XortLinear:
+    codec: str | None = None,
+) -> XortLinear | Xort3Linear:
     p_key = f"{key_prefix}.packed"
     m_key = f"{key_prefix}.meta"
     if p_key not in tensors or m_key not in tensors:
@@ -751,6 +906,13 @@ def load_xort_linear(
     meta = tensors[m_key]
     k_dim = manifest.k_dims.get(key_prefix, int(meta.shape[-1]) * 128)
     bias = tensors.get(f"{key_prefix}.bias", fallback_bias)
+    eff_codec = _normalize_xort_codec(
+        codec if codec is not None else manifest.codecs.get(key_prefix, manifest.codec)
+    )
+    if eff_codec == XORT_CODEC_XORT3:
+        validate_xort3_g128_tensors(packed, meta, K=k_dim)
+        return Xort3Linear(packed, meta, k_dim=k_dim, bias=bias)
+    validate_xort_g128_tensors(packed, meta, K=k_dim, L=manifest.L)
     return XortLinear(packed, meta, k_dim=k_dim, L=manifest.L, bias=bias, lut_mode=lut_mode)
 
 
@@ -799,8 +961,24 @@ def _pack_xort_linear(
     L: int,
     n_alpha: int,
     alpha_grid: tuple[float, ...] | None,
-) -> XortLinear:
+    codec: str = XORT_CODEC_XORT2,
+    hessian_map: Mapping[str, Any] | None = None,
+    damp_frac: float = DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+) -> XortLinear | Xort3Linear:
     inner = _unwrap_linear(mod)
+    if codec == XORT_CODEC_XORT3:
+        if isinstance(inner, Xort3Linear):
+            return inner
+        H = _lookup_xort_h_diag(hessian_map, stem)
+        h_d = None if H is not None else _lookup_xort_h_diag(h_diag_map, stem)
+        return Xort3Linear.from_linear(
+            inner,
+            H=H,
+            h_diag=h_d,
+            damp_frac=damp_frac,
+            n_alpha=n_alpha,
+            alpha_grid=alpha_grid,
+        )
     if isinstance(inner, XortLinear):
         return inner
     return XortLinear.from_linear(
@@ -816,7 +994,7 @@ def _store_xort_linear_tensors(
     tensors: dict[str, mx.array],
     k_dims: dict[str, int],
     stem: str,
-    xl: XortLinear,
+    xl: XortLinear | Xort3Linear,
 ) -> None:
     tensors[f"{stem}.packed"] = xl.packed
     tensors[f"{stem}.meta"] = xl.meta
@@ -881,8 +1059,14 @@ def save_xort_model_dir(
     include_shared_expert: bool = False,
     in_place: bool = False,
     extra_metadata: Mapping[str, Any] | None = None,
+    codec: str = XORT_CODEC_XORT2,
+    hessian_map: Mapping[str, Any] | None = None,
+    damp_frac: float = DEFAULT_XORT3_LDLQ_DAMP_FRAC,
 ) -> XortLayerManifest:
     """Quantize dense and/or MoE decoder layers to ``xort_dir`` with flat peak RAM.
+
+    Supports ``codec="xort_g128"`` (``2.250 bpw`` dense + MoE) and ``codec="xort3_g128"``
+    (``3.250 bpw`` ``FWHT=0`` dense with optional ``Block-LDLQ(128)`` via ``hessian_map``).
 
     Supports:
       - ``FastQwen3Model`` dense decoder layers (``linear_attn.in_group``/``out_proj``,
@@ -894,6 +1078,23 @@ def save_xort_model_dir(
       - Generic ``nn.Module`` dense decoder layers (``self_attn.{q,k,v,o}_proj``,
         ``mlp.{gate,up,down}_proj``).
     """
+    eff_codec = _normalize_xort_codec(codec)
+    if eff_codec == XORT_CODEC_XORT2 and hessian_map is not None:
+        raise ValueError(
+            "Plain Block-LDLQ(128) is disabled on 2.25 bpw xort_g128; "
+            "use codec='xort3_g128' or diagonal h_diag_map"
+        )
+    eff_L = XORT3_L if eff_codec == XORT_CODEC_XORT3 else int(L)
+    pack_kw = dict(
+        h_diag_map=h_diag_map,
+        L=eff_L,
+        n_alpha=n_alpha,
+        alpha_grid=alpha_grid,
+        codec=eff_codec,
+        hessian_map=hessian_map,
+        damp_frac=damp_frac,
+    )
+
     root = Path(xort_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     model_layers = getattr(model, "layers", None)
@@ -930,16 +1131,9 @@ def save_xort_model_dir(
             ):
                 sub = layer.get(key_name)
                 if sub is not None and isinstance(
-                    _unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, XortLinear)
+                    _unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, XortLinear, Xort3Linear)
                 ):
-                    xl = _pack_xort_linear(
-                        sub,
-                        stem,
-                        h_diag_map=h_diag_map,
-                        L=L,
-                        n_alpha=n_alpha,
-                        alpha_grid=alpha_grid,
-                    )
+                    xl = _pack_xort_linear(sub, stem, **pack_kw)
                     _store_xort_linear_tensors(tensors, k_dims, stem, xl)
                     if in_place and sub is not xl:
                         old_q_split = layer.get("q_proj_split") if key_name == "qkv_proj" else None
@@ -966,11 +1160,16 @@ def save_xort_model_dir(
                     and getattr(moe_ex, "down_proj", None) is not None
                 )
             ):
+                if eff_codec == XORT_CODEC_XORT3:
+                    raise ValueError(
+                        "xort3_g128 persistence currently supports dense projections only; "
+                        "use codec='xort_g128' for MoE experts"
+                    )
                 adapter = _pack_xort_switch_glu(
                     moe_ex,
                     li,
                     h_diag_map=h_diag_map,
-                    L=L,
+                    L=eff_L,
                     n_alpha=n_alpha,
                     alpha_grid=alpha_grid,
                     act="geglu",
@@ -990,11 +1189,16 @@ def save_xort_model_dir(
             # 1. MoE routed experts (`Qwen4LanguageModel` `_SwitchGLU` or `FastXortSwitchGLUAdapter`)
             mlp = getattr(layer, "mlp", None)
             if mlp is not None and getattr(mlp, "switch_mlp", None) is not None:
+                if eff_codec == XORT_CODEC_XORT3:
+                    raise ValueError(
+                        "xort3_g128 persistence currently supports dense projections only; "
+                        "use codec='xort_g128' for MoE experts"
+                    )
                 adapter = _pack_xort_switch_glu(
                     mlp.switch_mlp,
                     li,
                     h_diag_map=h_diag_map,
-                    L=L,
+                    L=eff_L,
                     n_alpha=n_alpha,
                     alpha_grid=alpha_grid,
                     act="swiglu",
@@ -1026,14 +1230,7 @@ def save_xort_model_dir(
                 new_in_pairs: list[tuple[str, nn.Module]] = []
                 for nm, sub_m in named_in.items():
                     stem = name_to_stem[nm]
-                    xl = _pack_xort_linear(
-                        sub_m,
-                        stem,
-                        h_diag_map=h_diag_map,
-                        L=L,
-                        n_alpha=n_alpha,
-                        alpha_grid=alpha_grid,
-                    )
+                    xl = _pack_xort_linear(sub_m, stem, **pack_kw)
                     _store_xort_linear_tensors(tensors, k_dims, stem, xl)
                     new_in_pairs.append((nm, xl))
                 if in_place:
@@ -1045,14 +1242,7 @@ def save_xort_model_dir(
                 del new_in_pairs, named_in
 
                 out_stem = f"{lpx}.linear_attn.out_proj"
-                xl_out = _pack_xort_linear(
-                    lin_attn.out_proj,
-                    out_stem,
-                    h_diag_map=h_diag_map,
-                    L=L,
-                    n_alpha=n_alpha,
-                    alpha_grid=alpha_grid,
-                )
+                xl_out = _pack_xort_linear(lin_attn.out_proj, out_stem, **pack_kw)
                 _store_xort_linear_tensors(tensors, k_dims, out_stem, xl_out)
                 if in_place and lin_attn.out_proj is not xl_out:
                     old_o = lin_attn.out_proj
@@ -1069,22 +1259,8 @@ def save_xort_model_dir(
                 h_dim = int(self_attn.head_dim)
 
                 q_stem = f"{lpx}.self_attn.q_proj"
-                xl_q = _pack_xort_linear(
-                    named_qkvg["q"],
-                    q_stem,
-                    h_diag_map=h_diag_map,
-                    L=L,
-                    n_alpha=n_alpha,
-                    alpha_grid=alpha_grid,
-                )
-                xl_g = _pack_xort_linear(
-                    named_qkvg["gate"],
-                    q_stem,
-                    h_diag_map=h_diag_map,
-                    L=L,
-                    n_alpha=n_alpha,
-                    alpha_grid=alpha_grid,
-                )
+                xl_q = _pack_xort_linear(named_qkvg["q"], q_stem, **pack_kw)
+                xl_g = _pack_xort_linear(named_qkvg["gate"], q_stem, **pack_kw)
                 if xort_linear_spec_key(xl_q) != xort_linear_spec_key(xl_g):
                     raise ValueError(
                         f"Layer {li} self_attn q/gate specs diverged; cannot interleave into {q_stem}"
@@ -1103,22 +1279,8 @@ def save_xort_model_dir(
 
                 k_stem = f"{lpx}.self_attn.k_proj"
                 v_stem = f"{lpx}.self_attn.v_proj"
-                xl_k = _pack_xort_linear(
-                    named_qkvg["k"],
-                    k_stem,
-                    h_diag_map=h_diag_map,
-                    L=L,
-                    n_alpha=n_alpha,
-                    alpha_grid=alpha_grid,
-                )
-                xl_v = _pack_xort_linear(
-                    named_qkvg["v"],
-                    v_stem,
-                    h_diag_map=h_diag_map,
-                    L=L,
-                    n_alpha=n_alpha,
-                    alpha_grid=alpha_grid,
-                )
+                xl_k = _pack_xort_linear(named_qkvg["k"], k_stem, **pack_kw)
+                xl_v = _pack_xort_linear(named_qkvg["v"], v_stem, **pack_kw)
                 _store_xort_linear_tensors(tensors, k_dims, k_stem, xl_k)
                 _store_xort_linear_tensors(tensors, k_dims, v_stem, xl_v)
 
@@ -1132,14 +1294,7 @@ def save_xort_model_dir(
                 del xl_q, xl_g, xl_k, xl_v, named_qkvg
 
                 o_stem = f"{lpx}.self_attn.o_proj"
-                xl_o = _pack_xort_linear(
-                    self_attn.o_proj,
-                    o_stem,
-                    h_diag_map=h_diag_map,
-                    L=L,
-                    n_alpha=n_alpha,
-                    alpha_grid=alpha_grid,
-                )
+                xl_o = _pack_xort_linear(self_attn.o_proj, o_stem, **pack_kw)
                 _store_xort_linear_tensors(tensors, k_dims, o_stem, xl_o)
                 if in_place and self_attn.o_proj is not xl_o:
                     old_op = self_attn.o_proj
@@ -1151,17 +1306,10 @@ def save_xort_model_dir(
                 for attr in ("q_proj", "k_proj", "v_proj", "o_proj"):
                     sub = getattr(self_attn, attr, None)
                     if sub is not None and isinstance(
-                        _unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, XortLinear)
+                        _unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, XortLinear, Xort3Linear)
                     ):
                         stem = f"{lpx}.self_attn.{attr}"
-                        xl = _pack_xort_linear(
-                            sub,
-                            stem,
-                            h_diag_map=h_diag_map,
-                            L=L,
-                            n_alpha=n_alpha,
-                            alpha_grid=alpha_grid,
-                        )
+                        xl = _pack_xort_linear(sub, stem, **pack_kw)
                         _store_xort_linear_tensors(tensors, k_dims, stem, xl)
                         if in_place and sub is not xl:
                             setattr(self_attn, attr, xl)
@@ -1184,22 +1332,8 @@ def save_xort_model_dir(
                     named_gu = _unpack_group_to_named_modules(mlp_mod.gate_up)
                     g_stem = f"{mpx}.gate_proj"
                     u_stem = f"{mpx}.up_proj"
-                    xl_g = _pack_xort_linear(
-                        named_gu["gate"],
-                        g_stem,
-                        h_diag_map=h_diag_map,
-                        L=L,
-                        n_alpha=n_alpha,
-                        alpha_grid=alpha_grid,
-                    )
-                    xl_u = _pack_xort_linear(
-                        named_gu["up"],
-                        u_stem,
-                        h_diag_map=h_diag_map,
-                        L=L,
-                        n_alpha=n_alpha,
-                        alpha_grid=alpha_grid,
-                    )
+                    xl_g = _pack_xort_linear(named_gu["gate"], g_stem, **pack_kw)
+                    xl_u = _pack_xort_linear(named_gu["up"], u_stem, **pack_kw)
                     _store_xort_linear_tensors(tensors, k_dims, g_stem, xl_g)
                     _store_xort_linear_tensors(tensors, k_dims, u_stem, xl_u)
                     if in_place:
@@ -1213,30 +1347,16 @@ def save_xort_model_dir(
                     for attr in ("gate_proj", "up_proj"):
                         sub = getattr(mlp_mod, attr, None)
                         if sub is not None and isinstance(
-                            _unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, XortLinear)
+                            _unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, XortLinear, Xort3Linear)
                         ):
                             stem = f"{mpx}.{attr}"
-                            xl = _pack_xort_linear(
-                                sub,
-                                stem,
-                                h_diag_map=h_diag_map,
-                                L=L,
-                                n_alpha=n_alpha,
-                                alpha_grid=alpha_grid,
-                            )
+                            xl = _pack_xort_linear(sub, stem, **pack_kw)
                             _store_xort_linear_tensors(tensors, k_dims, stem, xl)
                             if in_place and sub is not xl:
                                 setattr(mlp_mod, attr, xl)
 
                 d_stem = f"{mpx}.down_proj"
-                xl_d = _pack_xort_linear(
-                    mlp_mod.down_proj,
-                    d_stem,
-                    h_diag_map=h_diag_map,
-                    L=L,
-                    n_alpha=n_alpha,
-                    alpha_grid=alpha_grid,
-                )
+                xl_d = _pack_xort_linear(mlp_mod.down_proj, d_stem, **pack_kw)
                 _store_xort_linear_tensors(tensors, k_dims, d_stem, xl_d)
                 if in_place and mlp_mod.down_proj is not xl_d:
                     old_dn = mlp_mod.down_proj
@@ -1247,15 +1367,16 @@ def save_xort_model_dir(
 
         if not tensors:
             raise ValueError(f"No supported XOR-Trellis projections found in model layer {li}")
-        layer_files[li] = save_xort_layer_safetensors(root, li, tensors)
+        layer_files[li] = save_xort_layer_safetensors(root, li, tensors, codec=eff_codec)
         del tensors
         mx.clear_cache()
 
     kind = "mixed" if (saw_dense and saw_moe) else ("moe" if saw_moe else "dense")
     manifest_payload = {
         "format_version": XORT_MANIFEST_FORMAT_VERSION,
+        "codec": eff_codec,
         "kind": kind,
-        "L": int(L),
+        "L": int(eff_L),
         "layer_files": {str(k): v for k, v in sorted(layer_files.items())},
         "k_dims": k_dims,
         "extra_metadata": dict(extra_metadata or {}),
@@ -1592,9 +1713,13 @@ def install_xort_adapters_from_dir(
 
 __all__ = [
     "FastXortSwitchGLUAdapter",
+    "VALID_XORT_CODECS",
     "VALID_XORT_MANIFEST_KINDS",
+    "XORT_CODEC_XORT2",
+    "XORT_CODEC_XORT3",
     "XORT_MANIFEST_FILENAME",
     "XORT_MANIFEST_FORMAT_VERSION",
+    "Xort3Linear",
     "XortExpertProjection",
     "XortLayerManifest",
     "XortLinear",
