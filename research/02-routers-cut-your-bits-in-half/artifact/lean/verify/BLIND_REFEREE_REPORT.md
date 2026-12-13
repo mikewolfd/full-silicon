@@ -1,3 +1,6 @@
+> **Paper #2 Scope Note:** In this shared multi-paper blind-referee archive, the opening `REJECT_NEEDS_PHASE_C_FIX` verdict pertained solely to Paper #5's `BW16` Farkas suite (Suite 3, `P1-1`) prior to its Phase C fix.
+> Paper #2 (Suite 1: `Thm4D1Defs`, `Thm4D1Spec`, `Thm4D1Proofs`) passed all audit layers throughout (`0 P0`, `0 P1`, **`PASS WITH SCOPE NOTES`**).
+
 # Layer D Blind Referee Audit Report (Comment-Stripped Back-Translation)
 
 **Auditor:** `4D-Ref` (Fresh-Context Adversarial Blind Referee)  

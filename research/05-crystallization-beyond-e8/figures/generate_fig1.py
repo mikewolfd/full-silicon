@@ -123,7 +123,7 @@ def main() -> None:
         color=c_verm, lw=1.6, ls="--", zorder=5,
     )
     ax_a.plot(
-        [leech_r_pack, leech_r_pack], [y_le - 0.21, y_le + 0.21],
+        [leech_r_pack, leech_r_pack], [y_le - 0.17, y_le + 0.21],
         color=c_verm, lw=1.6, ls="--", zorder=5,
     )
 
@@ -152,7 +152,7 @@ def main() -> None:
         ha="center", va="bottom", fontsize=7.4, color="#004C78",
     )
     ax_a.text(
-        1.00, y_le - 0.19,
+        1.00, y_le - 0.22,
         r"$4{,}650$ $T_8$ orbits ($\times 8$ DS verts)" + "\n" + r"$0$ uncert. (FE_UPWARD C)",
         ha="right", va="top", fontsize=7.5, color="#00664B",
     )
@@ -201,8 +201,8 @@ def main() -> None:
     l_floor_norm = lm_inf_true / lm0
     ax_b.axhline(l_floor_norm, color=c_teal, lw=1.1, ls=":", zorder=2)
     ax_b.text(
-        10200.0, l_floor_norm - 0.035,
-        r"Class A floor: $m(\infty)=+0.0381$ ($0.193$ norm.)",
+        11200.0, l_floor_norm - 0.025,
+        r"Class A floor:" + "\n" + r"$m(\infty)=+0.0381$ ($0.193$ norm.)",
         fontsize=7.2, color="#00664B", ha="right", va="top",
     )
 

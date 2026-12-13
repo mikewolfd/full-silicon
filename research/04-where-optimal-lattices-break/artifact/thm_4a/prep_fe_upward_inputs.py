@@ -19,7 +19,7 @@ for the independent C FE_UPWARD hardware-directed-rounding certifier (cert_l5_fe
       * Fine grid (G_r=141, G_h=30, ALL 13 harmonics dim=531) + complete 7-rung harmonic ladder
         (deg 0, 4, 6, 8, 10, 12, ALL13).
 
-Writes binary file: scratch/thm_4a_32d_zador/fe_upward_inputs.bin
+Writes binary file: OUT_DIR / "fe_upward_inputs.bin"
 """
 
 from collections import defaultdict

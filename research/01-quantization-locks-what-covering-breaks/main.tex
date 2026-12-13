@@ -118,7 +118,7 @@ More recently, Novaga and Song~\cite{novaga2026isoperimetric} proved that the Le
   \centering
   \includegraphics[width=\textwidth]{figures/fig1_e8_and_curvature.pdf}
   \caption{\textbf{Mean-squared quantization locks $E_8$, $BW_{16}$, and $\Lambda_{24}$ into strict local minima while single-shell locking breaks by dimension~$32$.}
-    \textbf{(a)}~$E_8$ Bloch-wave certification on the fundamental Bourbaki alcove $\calA$: inside $r_0 = 11/20$, the analytic $6$-design bound (blue, Lemma~\ref{lem:e8-ball}) certifies $\lambda_{\min}(M(k)) \ge 86{,}620.8986\,\|k\|_2^2$; outside $r_0$, a $175$-leaf pure-kernel Lean~4 ($180$ total tree leaves) and $5{,}201$-leaf Python ($5{,}510$ total) Loewner partition (green, Lemma~\ref{lem:loewner}) locks $\lambda_{\min}(M(k)) > 15{,}000$, jointly lying above the global coercivity curve $15{,}000\,\|k\|_2^2$ (dashed vermillion) and below the exact alcove-ray eigenvalues (gray curves and vertices $v_1, \dots, v_8$).
+    \textbf{(a)}~$E_8$ Bloch-wave certification on the fundamental Bourbaki alcove $\calA$: inside $r_0 = 11/20$, the analytic $6$-design bound (blue, Lemma~\ref{lem:e8-ball}) certifies $\lambda_{\min}(M(k)) \ge 86{,}620.8986\,\|k\|_2^2$; outside $r_0$, a $175$-leaf pure-kernel Lean~4 ($180$ total tree leaves) and $5{,}201$-leaf Python ($5{,}510$ total) Loewner partition (green, Lemma~\ref{lem:loewner}) locks $\lambda_{\min}(M(k)) > 15{,}000$, jointly lying above the global coercivity curve $15{,}000\,\|k\|_2^2$ (dashed vermillion) and below the exact alcove-ray eigenvalues (light slate-blue curves and vertices $v_1, \dots, v_8$).
     \textbf{(b)}~Theorem~\ref{thm:multishell}'s single-shell stability threshold $\tau_{\min}(\Lambda) = \frac{2n}{(n+1)(n+2)}\rho_{\min}^2(\Lambda)$ (blue triangles) versus $G(\Lambda)$ (black circles; open circle shows McCullough's exact $G(\Lambda_{24})$~\cite{mccullough2026leech}; $D_4$ uses exact values from~\cite{conway1982voronoi,liu2026d4}) and sphere lower bound $G(B_n)$ (dotted).
     Positive green margins lock $c(\Lambda) > 0$ through $n = 24$, whereas at $BW_{32}$ the single-shell threshold drops below both $G(B_{32})$ and $G(BW_{32})$ (vermillion).}
   \label{fig:hero}
@@ -261,7 +261,7 @@ Section~\ref{sec:leech-bw16} proves Theorems~\ref{thm:leech} and~\ref{thm:bw16},
     $A_2$ & $2$ & $6$ & $\frac{1}{6\sqrt{3}} \approx 0.0962$ & $\frac{5}{36\sqrt{3}} \approx 0.0802$ & $\frac{1}{12\sqrt{3}} \approx 0.0481$ & Global opt.~\cite{fejestoth1959representation,gruber2004optimum} \\
     \ours{$E_8$} & $8$ & $240$ & $\frac{4}{45} \approx 0.0889$ & $\frac{929}{12960} \approx 0.0717$ & $\frac{223}{40320} \approx 0.00553$ & \textbf{Local cryst.\ (Thm.~\ref{thm:e8})} \\
     \ours{$BW_{16}$} & $16$ & $65{,}760$ & $\frac{16}{153\sqrt{2}} \approx 0.0739$ & $0.068298$~\cite{pookkolb2023voronoi} & $\ge 8.00 \times 10^{-4}$ & \textbf{Lattice loc.\ opt.\ (Thm.~\ref{thm:bw16})} \\
-    \ours{$\Lambda_{24}$} & $24$ & $16{,}969{,}680$ & $\frac{24}{325} \approx 0.0738$ & $\le 0.067794$ (cert.) & $\ge 5.48 \times 10^{-4}$ & \textbf{Lattice loc.\ opt.\ (Thm.~\ref{thm:leech})} \\
+    \ours{$\Lambda_{24}$} & $24$ & $16{,}969{,}680$ & $\frac{24}{325} \approx 0.0738$ & $\le 0.0677941$ (cert.) & $\ge 5.48 \times 10^{-4}$ & \textbf{Lattice loc.\ opt.\ (Thm.~\ref{thm:leech})} \\
     \textgray{$BW_{32}$} & \textgray{$32$} & \textgray{---} & \textgray{$\frac{32}{561} \approx 0.0570$} & \textgray{$0.065545(18)$ (MC)} & \textgray{Open ($\overline{\rho^2}$ needed)} & \textgray{Above Zador $0.06545$ (\S\ref{sec:32d})} \\
     \bottomrule
   \end{tabular}

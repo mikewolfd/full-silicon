@@ -17,7 +17,7 @@ This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean
 
 - **Axioms:** strictly `[propext, Classical.choice, Quot.sound]` across all 4 frozen `BW16FarkasAll1007` theorems, all 10 shard soundness theorems, and all 4 frozen `D4LiuW2M1Proofs` theorems (`0 sorry`, `0 admit`, `0 native_decide`).
 - **Independent Kernel Verification:**
-  - `BW16FarkasAll1007`: `leanchecker` **PASS**, `leanchecker-paranoid` **PASS**, AND independent Rust kernel `nanoda_bin 0.4.17` **PASS** across all `623,383` exported NDJSON declarations (`0` errors; see `verify/bw16_all1007_verify_receipt.json`).
+  - `BW16FarkasAll1007`: `leanchecker` **PASS**, `leanchecker-paranoid` **PASS**, AND independent Rust kernel `nanoda_bin 0.4.17` **PASS** across all `623,383` exported NDJSON lines (`0` errors; see `verify/bw16_all1007_verify_receipt.json`).
   - `D4LiuW2M1Proofs`: `leanchecker` **PASS** and `leanchecker-paranoid` **PASS** (see `verify/d4_w2m1_verify_receipt.json`).
 - **Blind-Referee Audit:** Fresh-context comment-stripped back-translation verdict **`ACCEPT_WITH_SCOPE_NOTES`** (`0 P0`, `0 P1`; all 6 scope boundaries documented in `SCOPE.md` and `verify/WAVE2_REFEREE_REPORT.md`).
 

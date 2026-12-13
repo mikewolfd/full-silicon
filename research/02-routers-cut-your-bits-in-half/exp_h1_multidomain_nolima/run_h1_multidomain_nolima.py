@@ -136,7 +136,7 @@ def load_multidomain_cal_texts() -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
 
     # Domain 1: NanoSciFact encyclopedic/scientific corpus (8 docs)
-    sci_p = _find_first("~/.cache/huggingface/hub/datasets--sentence-transformers--NanoBEIR-en/snapshots/**/NanoSciFact-*.parquet")
+    sci_p = _find_first(str(Path.home() / ".cache" / "huggingface" / "hub" / "datasets--sentence-transformers--NanoBEIR-en" / "snapshots" / "**" / "NanoSciFact-*.parquet"))
     sci_tbl = pq.read_table(sci_p)
     sci_col = "text" if "text" in sci_tbl.column_names else sci_tbl.column_names[-1]
     step_s = max(1, sci_tbl.num_rows // 8)
@@ -145,7 +145,7 @@ def load_multidomain_cal_texts() -> list[dict[str, str]]:
         items.append({"domain": "science_encyclopedia", "text": f"Scientific passage:\n{txt}"})
 
     # Domain 2: RAGTruth news/QA/summarization prose (8 docs spread across task_types)
-    rag_p = _find_first("~/.cache/huggingface/hub/datasets--wandb--RAGTruth-processed/snapshots/**/test-*.parquet")
+    rag_p = _find_first(str(Path.home() / ".cache" / "huggingface" / "hub" / "datasets--wandb--RAGTruth-processed" / "snapshots" / "**" / "test-*.parquet"))
     rag_tbl = pq.read_table(rag_p)
     step_r = max(1, rag_tbl.num_rows // 8)
     for i in range(8):
@@ -156,13 +156,13 @@ def load_multidomain_cal_texts() -> list[dict[str, str]]:
         items.append({"domain": "news_qa_prose", "text": f"{q}\n\n{c}\n\nAnswer:\n{o}"})
 
     # Domain 3: IFEval general world-knowledge instructions (4) + JSONSchemaBench Github_hard (4)
-    if_p = _find_first("~/.cache/huggingface/hub/datasets--google--IFEval/snapshots/**/ifeval_input_data.jsonl")
+    if_p = _find_first(str(Path.home() / ".cache" / "huggingface" / "hub" / "datasets--google--IFEval" / "snapshots" / "**" / "ifeval_input_data.jsonl"))
     if_rows = [json.loads(ln) for ln in if_p.read_text().splitlines() if ln.strip()]
     for i in range(4):
         p = str(if_rows[i * 25]["prompt"]).strip()
         items.append({"domain": "general_instruct", "text": f"<|im_start|>user\n{p}\n<|im_end|>\n<|im_start|>assistant\n"})
 
-    js_p = _find_first("~/.cache/huggingface/hub/datasets--epfl-dlab--JSONSchemaBench/snapshots/**/test-*.parquet")
+    js_p = _find_first(str(Path.home() / ".cache" / "huggingface" / "hub" / "datasets--epfl-dlab--JSONSchemaBench" / "snapshots" / "**" / "test-*.parquet"))
     js_tbl = pq.read_table(js_p)
     js_col = "json_schema" if "json_schema" in js_tbl.column_names else js_tbl.column_names[0]
     step_j = max(1, js_tbl.num_rows // 4)

@@ -190,7 +190,7 @@ def main() -> None:
     ax1.scatter([2.0], [mu_bw32_2], s=36, color=C_VERM, marker="s", edgecolor=C_DARK, linewidths=0.6, zorder=6)
     ax1.annotate(
         r"$BW_{32}$ ($p=2$)",
-        xy=(2.0, mu_bw32_2), xytext=(3.8, -0.145),
+        xy=(2.0, mu_bw32_2), xytext=(2.1, -0.175),
         fontsize=6.9, color=C_VERM, fontweight="bold",
         arrowprops=dict(arrowstyle="->", color=C_VERM, lw=0.75, shrinkA=1, shrinkB=3),
     )

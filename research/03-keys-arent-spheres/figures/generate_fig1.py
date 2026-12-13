@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate publication-grade vector Hero Figure 1 for Paper #3 (Keys Aren't Spheres).
 
-Strictly uses archived empirical numbers from main.tex (Theorem 1, Table 3 /
-tab:real_16k_shootout, and Table 6 / tab:metal_128k_scaling) and artifact/receipt.json.
+Strictly uses archived empirical numbers from main.tex (Theorem 1, Table 7 /
+tab:real_16k_shootout, and Table 8 / tab:metal_128k_scaling) and artifact/receipt.json.
 Exports a cropped vector PDF with embedded TrueType (Type-42) fonts in Okabe-Ito colors.
 """
 from __future__ import annotations
@@ -269,20 +269,37 @@ def build_hero_figure(out_pdf: Path) -> None:
     ax_mse.spines["top"].set_visible(False)
     ax_mse.spines["right"].set_visible(False)
 
-    # Clean gain annotations positioned strictly ABOVE each blue bar
+    # Clean gain annotations positioned cleanly above the adjacent gray RaBitQ bar
+    # with subtle vertical blue ticks connecting to shorter blue bars (zero overlap).
     gains = [r"$30.9\times$", r"$13.4\times$", r"$3.1\times$", r"$2.8\times$"]
-    for rect, g in zip(b3, gains):
+    for rect, rb_h, g in zip(b3, rel_rb, gains):
         h = rect.get_height()
-        ax_mse.text(
-            rect.get_x() + rect.get_width() / 2 + 0.02,
-            h * 1.16,
-            g,
-            ha="center",
-            va="bottom",
-            fontsize=6.6,
-            fontweight="bold",
-            color=OI_BLUE,
-        )
+        cx = rect.get_x() + rect.get_width() / 2
+        if rb_h > h * 1.45:
+            y_lbl = rb_h * 1.24
+            ax_mse.annotate(
+                g,
+                xy=(cx, h * 1.07),
+                xytext=(cx, y_lbl),
+                ha="center",
+                va="bottom",
+                fontsize=6.5,
+                fontweight="bold",
+                color=OI_BLUE,
+                arrowprops=dict(arrowstyle="-", color=OI_BLUE, lw=0.65, shrinkA=1.0, shrinkB=0.5),
+            )
+        else:
+            y_lbl = max(h * 1.18, rb_h * 1.14)
+            ax_mse.text(
+                cx + 0.02,
+                y_lbl,
+                g,
+                ha="center",
+                va="bottom",
+                fontsize=6.5,
+                fontweight="bold",
+                color=OI_BLUE,
+            )
 
     ax_mse.legend(
         loc="upper right",
@@ -308,15 +325,15 @@ def build_hero_figure(out_pdf: Path) -> None:
     m4_defl240 = [1.13, 1.60, 2.21, 2.94]
 
     ax_spd.axhline(1.0, color=OI_GRAY, linestyle=":", linewidth=0.9, zorder=1)
-    ax_spd.text(3.16, 0.30, "BF16 SDPA (1.0×)", fontsize=6.3, color=OI_GRAY, ha="right", va="bottom")
+    ax_spd.text(3.16, 0.14, "BF16 SDPA (1.0×)", fontsize=6.0, color=OI_GRAY, ha="right", va="bottom")
 
     ax_spd.plot(
         xi, m5_hist11, marker="o", ms=4.4, lw=1.7, color=OI_GREEN,
-        label="Base M5 + Hist11Exact", zorder=5,
+        label="M5 + Hist11Exact", zorder=5,
     )
     ax_spd.plot(
         xi, m5_defl240, marker="s", ms=3.6, lw=1.15, ls="--", color=OI_GREEN, alpha=0.72,
-        label="Base M5 (Defl240+argp)", zorder=4,
+        label="M5 (Defl240+argp)", zorder=4,
     )
     ax_spd.plot(
         xi, m4_hist11, marker="^", ms=4.5, lw=1.7, color=OI_BLUE,
@@ -331,28 +348,37 @@ def build_hero_figure(out_pdf: Path) -> None:
         zorder=6, label="M5 64p RoPE (128K)",
     )
 
-    # Clean endpoint callouts
-    ax_spd.text(2.86, 15.85, r"$\mathbf{15.67\times}$", fontsize=7.5, color=OI_GREEN, ha="right", va="center")
-    ax_spd.text(2.87, 7.82, r"$\mathbf{8.12\times}$", fontsize=6.9, color="#A66B00", ha="right", va="top")
-    ax_spd.text(2.86, 4.92, r"$\mathbf{4.54\times}$", fontsize=7.4, color=OI_BLUE, ha="right", va="bottom")
+    # Clean endpoint callouts positioned strictly clear of all curves and markers
+    ax_spd.text(2.86, 16.05, r"$\mathbf{15.67\times}$", fontsize=7.5, color=OI_GREEN, ha="right", va="center")
+    ax_spd.annotate(
+        r"$\mathbf{8.12\times}$",
+        xy=(3.0, 7.65),
+        xytext=(3.14, 6.85),
+        fontsize=6.9,
+        color="#A66B00",
+        ha="right",
+        va="top",
+        arrowprops=dict(arrowstyle="-", color="#A66B00", lw=0.6, shrinkA=1.0, shrinkB=1.0),
+    )
+    ax_spd.text(2.74, 4.68, r"$\mathbf{4.54\times}$", fontsize=7.4, color=OI_BLUE, ha="right", va="bottom")
 
     # Zero-OOM / Retention badge in clear upper-left corner
     ax_spd.text(
-        0.03,
-        0.97,
+        0.025,
+        0.975,
         "0 OOM (+0.0 MiB swap)\n100% live retention",
         transform=ax_spd.transAxes,
-        fontsize=6.3,
+        fontsize=6.1,
         color=OI_INK,
         va="top",
         ha="left",
-        bbox=dict(boxstyle="round,pad=0.22", facecolor=OI_TINT, edgecolor=OI_BLUE, lw=0.6),
+        bbox=dict(boxstyle="round,pad=0.20", facecolor=OI_TINT, edgecolor=OI_BLUE, lw=0.6),
     )
 
     ax_spd.set_xticks(xi)
     ax_spd.set_xticklabels(ctx_labels, fontsize=7.4)
     ax_spd.set_xlim(-0.22, 3.24)
-    ax_spd.set_ylim(0.0, 17.8)
+    ax_spd.set_ylim(0.0, 19.6)
     ax_spd.set_xlabel("Context Length $L$ ($D=256$ E2E)", fontsize=8.0, color=OI_INK)
     ax_spd.set_ylabel(r"Speedup vs. BF16 SDPA ($\uparrow$)", fontsize=8.0, color=OI_INK)
     ax_spd.set_title("(c) Zero-OOM 128K Metal Scaling", fontweight="bold", color=OI_INK, pad=5)
@@ -363,15 +389,16 @@ def build_hero_figure(out_pdf: Path) -> None:
 
     ax_spd.legend(
         loc="upper left",
-        bbox_to_anchor=(0.01, 0.78),
+        bbox_to_anchor=(0.01, 0.815),
         frameon=True,
         facecolor="white",
         edgecolor=OI_GRID,
-        framealpha=0.93,
-        borderpad=0.22,
-        handlelength=1.25,
-        labelspacing=0.18,
-        fontsize=6.2,
+        framealpha=0.95,
+        borderpad=0.20,
+        handlelength=1.10,
+        handletextpad=0.42,
+        labelspacing=0.16,
+        fontsize=5.85,
     )
 
     out_pdf.parent.mkdir(parents=True, exist_ok=True)

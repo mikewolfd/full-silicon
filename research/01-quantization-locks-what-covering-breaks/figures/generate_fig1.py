@@ -122,7 +122,7 @@ def main() -> None:
     )
     ax1.annotate(
         r"$v_1\,(82.2\mathrm{k})$",
-        xy=(v_r[0], v_y[0]), xytext=(0.65, 86.0),
+        xy=(v_r[0], v_y[0]), xytext=(0.76, 86.0),
         fontsize=7.2, color=C_DARK,
         arrowprops=dict(arrowstyle="->", color=C_GRAY, lw=0.75, shrinkA=0, shrinkB=3),
     )
@@ -139,7 +139,7 @@ def main() -> None:
 
     ax1.plot(
         [0.55, 1.0], [15.0, 15.0], color=C_GREEN, linewidth=2.1, zorder=4,
-        label=r"Loewner ($\mu=15\mathrm{k}$, $175$ ext.\ leaves)",
+        label=r"Loewner ($\mu=15\mathrm{k}$, $175$ ext. leaves)",
     )
 
     r_all = np.linspace(0.0, 1.0, 200)

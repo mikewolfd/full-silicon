@@ -14,14 +14,14 @@ Aligned **1-to-1** with Section 2 and Appendix A of `research/08-gated-vlms-atte
 | 4 | `phi_envelope_small_alpha_bound` | Theorem 1(2) global bound $\Phi(\alpha,\Delta_z)\le\alpha(e^{\Delta_z}-1)$, explicit $O(\alpha^2)$ sandwich, and $\alpha\to 0^+$ limit |
 | 5 | `gated_attention_output_perturbation_bound` | Theorem 1(3) Eq. (3) fixed-gate attention output perturbation bound |
 | 6 | `gated_attention_output_perturbation_with_gate_drift` | Theorem 1(3) full softmax + widened $M_V$ + $+\Delta_g M_V$ gate-drift output bound |
-| 7 | `split_crc_finite_sample_exchangeable_bound` | Theorem 2(1) exact finite-sample exchangeable Split-CRC (`+B/(n+1)`, left-continuous strict `<`) under arbitrary ties |
-| 8 | `split_crc_negative_controls_violate` | Theorem 2(1) negative controls: omitting `+B/(n+1)` and right-continuous non-strict `<=` under ties |
-| 9 | `scrc_i_dkw_event_reduction` | Theorem 2(2) exact finite-event reduction of tightened `SCRC-I-DKW` (Appendix A.2) |
-| 10 | `scrc_pac_rcps_event_reduction` | Theorem 2(3a) exact event & union-bound PAC reduction of `SCRC-PAC-RCPS` without monotonicity |
-| 11 | `scrc_pac_dkw_layer_cake_and_ratio` | Theorem 2(3b) exact $M$-slice layer-cake upper step quantization & uniform ratio bound of `SCRC-PAC-DKW` |
-| 12 | `oracle_selective_risk_impossibility` | Proposition 2.1 exact oracle selective-risk floor $\max(0, 1-(1-p_{\mathrm{err}})/\xi)$ & impossibility threshold |
+| 7 | `split_crc_finite_sample_exchangeable_bound` | Theorem 2 exact finite-sample exchangeable Split-CRC (`+B/(n+1)`, left-continuous strict `<`) under arbitrary ties |
+| 8 | `split_crc_negative_controls_violate` | Theorem 2 negative controls: omitting `+B/(n+1)` and right-continuous non-strict `<=` under ties |
+| 9 | `scrc_i_dkw_event_reduction` | Proposition 2.1(1) exact finite-event reduction of tightened `SCRC-I-DKW` (Appendix A.2) |
+| 10 | `scrc_pac_rcps_event_reduction` | Proposition 2.1(2a) exact event & union-bound PAC reduction of `SCRC-PAC-RCPS` without monotonicity |
+| 11 | `scrc_pac_dkw_layer_cake_and_ratio` | Proposition 2.1(2b) exact $M$-slice layer-cake upper step quantization & uniform ratio bound of `SCRC-PAC-DKW` |
+| 12 | `oracle_selective_risk_impossibility` | Proposition 2.2 exact oracle selective-risk floor $\max(0, 1-(1-p_{\mathrm{err}})/\xi)$ & impossibility threshold |
 
-- **Honest Formalization Boundary:** All 12 algebraic, finite-sample exchangeable, and event-level reductions above are machine-checked directly in the Lean 4.36 kernel. Measure-theoretic i.i.d. concentration primitives (Massart–DKW uniform CDF tail bounds and Clopper–Pearson / Hoeffding–Chernoff KL conditional tail bounds) enter Theorems 9–11 as explicit event-probability hypotheses and are independently stress-tested in `artifact/test_wave2b_pipeline_cpu.py`.
+- **Honest Formalization Boundary:** All 12 algebraic, finite-sample exchangeable, and event-level reductions above are machine-checked directly in the Lean 4.36 kernel. Measure-theoretic i.i.d. concentration primitives (Massart–DKW uniform CDF tail bounds and Clopper–Pearson / Hoeffding–Chernoff KL conditional tail bounds) enter Lean theorems 9–11 (Proposition 2.1) as explicit event-probability hypotheses and are independently stress-tested in `artifact/test_wave2b_pipeline_cpu.py`.
 
 ## 2. Companion T2B Track Suite (`Paper8T2BCompanionSpec.lean` / `Paper8T2BCompanionProofs.lean`, 9/9 theorems)
 

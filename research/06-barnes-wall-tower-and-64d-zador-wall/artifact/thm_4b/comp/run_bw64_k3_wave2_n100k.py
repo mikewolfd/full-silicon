@@ -5,7 +5,7 @@ BW64_k3_cliff_iso1 (exact Clifford Cl_{3,0} 4x4 block strain, zero scipy).
 Runs strictly on <= 2 CPU cores, < 60 MiB RAM, 0 GPU, checkpointed every 10,000 samples:
   - Primary: N = 100,000 paired CRN + antithetic at eps = 0.28 (plus paired BW_64 baseline)
   - Secondary: N = 20,000 paired CRN + antithetic at eps = 0.32 (resolving headroom past 0.28)
-Reuses read-only compiled C kernels in scratch/dp_wave1_screens/.
+Auto-compiles tracked C kernels (`bw64_blk4_cvp.c`, `cvp64_nondiag.c`) from `artifact/` on demand.
 """
 
 from __future__ import annotations
@@ -17,8 +17,10 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -29,9 +31,8 @@ os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
 COMP_DIR = Path(__file__).resolve().parent
-DP_DIR = REPO_ROOT / "scratch" / "dp_wave1_screens"
+ARTIFACT_DIR = COMP_DIR.parent.parent
 sys.path.insert(0, str(COMP_DIR))
 import audit_bu8c_and_wave2_spec as ab  # noqa: E402
 
@@ -47,13 +48,27 @@ _RM15_COL = None
 _Q10_COL = None
 
 
-def _init_worker() -> None:
+def _ensure_shared_lib(c_name: str, so_name: str, tmp_dir: Path) -> str:
+    for d in (ARTIFACT_DIR, COMP_DIR):
+        cand = d / so_name
+        if cand.exists():
+            return str(cand)
+    src = ARTIFACT_DIR / c_name
+    assert src.exists(), f"Missing C source: {src}"
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "No C compiler found"
+    so_out = tmp_dir / so_name
+    subprocess.run([cc, "-O3", "-shared", "-fPIC", str(src), "-o", str(so_out), "-lm"], check=True)
+    return str(so_out)
+
+
+def _init_worker(so4_path: str, so2_path: str) -> None:
     global _LIB4, _LIB2, _RM1_MASKS, _RM15_COL, _Q10_COL
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
     _RM1_MASKS, _RM15_COL, _Q10_COL = ab.RM1_MASKS, ab.RM15_COL, ab.Q10_COL
-    _LIB4 = ctypes.CDLL(str(DP_DIR / "libbw64_blk4_cvp.so"))
+    _LIB4 = ctypes.CDLL(so4_path)
     _LIB4.decode_batch_bw64_blk4.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
@@ -62,7 +77,7 @@ def _init_worker() -> None:
         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint64),
     ]
     _LIB4.decode_batch_bw64_blk4.restype = ctypes.c_int
-    _LIB2 = ctypes.CDLL(str(DP_DIR / "libcvp64_nondiag.so"))
+    _LIB2 = ctypes.CDLL(so2_path)
     _LIB2.decode_batch_bw64_blk2.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double),
@@ -269,9 +284,13 @@ def main() -> None:
     print("=== WAVE-2 HIGH-N CERTIFICATION: BW64_k3_cliff_iso1 (2 CPU cores, 0 GPU, 0 scipy) ===", flush=True)
     S_cliff = ab.build_k3_cliff_iso1()
     t_all = time.perf_counter()
-    with mp.Pool(processes=2, initializer=_init_worker) as pool:
-        r28 = run_eps(pool, S_cliff, eps=0.28, n_total=100000, seed_base=2026120900, chunk_size=2500)
-        r32 = run_eps(pool, S_cliff, eps=0.32, n_total=20000, seed_base=2026121900, chunk_size=2000)
+    with tempfile.TemporaryDirectory(prefix="bw64_wave2_so_") as tmp_s:
+        tmp_dir = Path(tmp_s)
+        so4 = _ensure_shared_lib("bw64_blk4_cvp.c", "libbw64_blk4_cvp.so", tmp_dir)
+        so2 = _ensure_shared_lib("cvp64_nondiag.c", "libcvp64_nondiag.so", tmp_dir)
+        with mp.Pool(processes=2, initializer=_init_worker, initargs=(so4, so2)) as pool:
+            r28 = run_eps(pool, S_cliff, eps=0.28, n_total=100000, seed_base=2026120900, chunk_size=2500)
+            r32 = run_eps(pool, S_cliff, eps=0.32, n_total=20000, seed_base=2026121900, chunk_size=2000)
 
     out = {
         "deliverable": "Wave-2 High-N Exact-CVP Certification of BW64_k3_cliff_iso1 (Paper #6)",
