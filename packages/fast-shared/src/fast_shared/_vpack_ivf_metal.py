@@ -873,6 +873,30 @@ class MetalIVFIndex:
     def num_vectors(self) -> int:
         return int(self.doc_ids_i64.shape[0])
 
+    @property
+    def num_docs(self) -> int:
+        return self.num_vectors
+
+    @property
+    def total_nbytes(self) -> int:
+        total = 0
+        for arr in (
+            self.centroids_f32,
+            self.mu_f32,
+            self.list_offsets,
+            self.list_vec_idx,
+            self.doc_ids_i64,
+            self.codebook_f32,
+            self.ivf_pq_codes,
+            self.ivf_pq_sb,
+            self.ivf_gw_bits,
+            self.ivf_gw_norms,
+            self.rerank_fp16,
+        ):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
+
     @classmethod
     def build(
         cls,
@@ -1162,22 +1186,30 @@ class MetalIVFIndex:
         lanes = 8 if (n_words % 8 == 0) else 4
         vecs_per_tg = 4 * (32 // lanes)
 
-        # Adaptive P_SPLIT & M matching Stage-0 optimal schedule (saturates GPU at B=1..16, minimizes merges at B>=32)
+        # Adaptive P_SPLIT & M schedule:
+        #   - Cap P_SPLIT to ceil(avg_list / vecs_per_tg) so high-nlist / small-N indexes
+        #     do not launch empty splits that waste active subwarp slots.
+        #   - Use M >= 4 across all batch widths (M=2 suffers O(lambda^2 / 2) Poisson
+        #     per-subwarp register-TopK eviction, whereas M=4 drops to O(lambda^4 / 24)
+        #     and M=8 to O(lambda^8 / 40320)), guaranteeing >= 4x Stage-1 oversampling
+        #     and recall parity across B=1..256.
+        avg_list = max(1, n_vecs // max(1, self.nlist))
+        max_useful_p = max(1, (avg_list + vecs_per_tg - 1) // vecs_per_tg)
+        target_cand = max(stage1_k * 4, 512)
         if q_n <= 4:
-            p_split = 32 if n_vecs >= 500_000 else 16
-            m_sw = 2
-        elif q_n <= 16:
-            p_split = 4
-            m_sw = 2
-        else:
-            p_split = 1
             m_sw = 4
+            p_split = min(32 if n_vecs >= 500_000 else 16, max_useful_p)
+        elif q_n <= 16:
+            m_sw = 4
+            p_split = min(16 if n_vecs >= 500_000 else 8, max_useful_p)
+        else:
+            m_sw = 8
+            p_split = min(8 if n_vecs >= 500_000 else 4, max_useful_p)
 
-        if p_split * vecs_per_tg * m_sw < stage1_k:
-            if p_split == 1 and vecs_per_tg * 8 >= stage1_k:
-                m_sw = 8
-            else:
-                p_split = (stage1_k + vecs_per_tg * m_sw - 1) // (vecs_per_tg * m_sw)
+        if p_split * vecs_per_tg * m_sw < target_cand and m_sw < 8:
+            m_sw = 8
+        if p_split * vecs_per_tg * m_sw < target_cand:
+            p_split = (target_cand + vecs_per_tg * m_sw - 1) // (vecs_per_tg * m_sw)
 
         n_cand_raw = p_split * vecs_per_tg * m_sw
         cfg = mx.array([p_split], dtype=mx.uint32)

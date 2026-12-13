@@ -15,7 +15,7 @@ From the repository root with a synchronized development environment, run this c
 
 For Metal, remove `-e FAST_SILICON_CPU_ONLY=1`, add `--metal` after `matrix` and change the output name. A busy GPU can delay timed work. A short untimed correctness check can use the express profile with `--repeats 0`. For distributed jobs, bundle the checkout and request the JSONL file as an artifact.
 
-The quick grid uses 48 documents at 128 dimensions and four queries. It checks 1,132 CPU cases or 1,044 Metal requests. The fixture exercises compatibility and ordering. Its recall and timing ranges do not predict production behavior.
+The quick grid uses 48 documents at 128 dimensions and four queries. It checks 1,156 CPU cases (including `osq_2b`/`osq_4b`) or Metal requests (including Metal IVF and Chimera-UMA `rerank_on_cpu`). The fixture exercises compatibility and ordering. Its recall and timing ranges do not predict production behavior.
 
 ## Real embeddings
 
@@ -45,10 +45,10 @@ The full synthetic presets plan 702,600 CPU cases and 233,448 Metal requests. Th
 
 | Family | Active settings beyond k, batch and filter |
 |---|---|
-| `dense` | v3 compression, refinement, query bits for GW1B, depth, CPU backend and threads, eligible Metal L5 split |
+| `dense` | v3 compression + `osq_2b`/`osq_4b`, refinement, query bits for GW1B, depth, CPU backend and threads, adaptive `rescore_width_z`, Metal `rerank_on_cpu` and eligible Metal L5 split |
 | `rid` | Actual v2 or v3 write, digest-checked reopen, resource IDs, floor, depth, v3 layout and optional external refinement |
-| `maxsim` | Multi-vector codecs, GW1B bits, negative aggregation and weight, eligible CPU FP16 SiftMax pruning and sigma |
-| `ivf`, `ivf_maxsim` | CPU PQ4D, list count, probes, depth, backend and threads, optional MaxSim candidate budget |
+| `maxsim` | Multi-vector codecs, GW1B bits, negative aggregation and weight, eligible CPU FP16 SiftMax pruning/sigma and adaptive `rescore_width_z` |
+| `ivf`, `ivf_maxsim` | CPU PQ4D (including `soar_lambda` and collinear `residual_mu_c`), Metal IVF (`rerank_on_cpu`), list count, probes, depth, backend and threads, optional MaxSim `WARP_SELECT` candidate budget |
 | `hybrid` | Synthetic topic terms and dense search, BM25 k1 and b, weight, score fusion or rank fusion and its rank constant |
 
 - The build axes include all five v3 codecs, all twelve L5 encoder/companding/alpha choices, rotation seed, PQ training iterations and optional fused Metal E8 encoding. The three v2 modes run through CPU resource lookup. E8Q is dense-only. Packed10 requires dense PQ4D. Grouped9 requires PQ4D. The CPU preset includes IVF. Real matrix inputs cover dense, resource and dense IVF search.

@@ -122,9 +122,16 @@ def test_public_presets_and_cli(capsys):
     assert presets["M5"]["interactive"]["codec"] == "binary_i8"
     assert presets["M4 Pro"]["interactive"]["depth"] == 40
     assert presets["M4 Pro"]["bulk_metal"]["depth"] == 192
+    assert presets["M5"]["bulk_metal"]["codec"] == "pq4d_c16"
+    assert presets["M5"]["bulk_metal"]["depth"] == 64
     assert presets["M5"]["bulk_metal"]["batch"] == 256
-    assert presets["M5"]["filtered_10000"]["precision"] == "grouped9"
+    assert presets["M5"]["filtered_10000"]["codec"] == "osq_4b"
+    assert presets["M4 Pro"]["filtered_10000"]["precision"] == "grouped9"
     for chip in ("M4 Pro", "M5"):
+        assert presets[chip]["offline"]["codec"] == "osq_4b" and presets[chip]["offline"]["precision"] == "none"
+        assert presets[chip]["high_precision_maxsim"]["rescore_width_z"] == 2.5
+        assert presets[chip]["large_99_metal"]["codec"] == "metal_ivf_gw1b"
+        assert presets[chip]["large_99_metal"]["nprobe"] == 64
         web = presets[chip]["web_search"]
         assert web["hybrid"] and web["use_metal"] == "auto"
         assert presets[chip]["web_search_cpu"] == {**web, "use_metal": False}
@@ -399,6 +406,71 @@ def test_filter_sweep_exercises_the_public_masked_profile_separately(monkeypatch
     rows = []
     profiles.filtered(args, rows.append, Index(), {"precision": "grouped9"}, range(100000), q, truth)
     fast = [r for r in rows if r["profiles"] == ["filtered_fast"]]
+    fast_any = [r for r in rows if r["depth"] == 256]
     assert {r["filter"] for r in fast} == {"mask", "ids"}
-    assert len(fast) == 2 and all(r["allowed"] == 10000 for r in fast)
-    assert all(r["native_requested"] == (r in fast) for r in rows)
+    assert len(fast) == 4 and all(r["allowed"] == 10000 for r in fast)
+    assert len(fast_any) == 6  # mask/ids x (None B=1, z=2.5 B=1, z=2.5 B=16)
+    assert all(r["native_requested"] == (r in fast_any) for r in rows)
+
+
+def test_wave1_memory_buckets_and_dual_speed_memory_selection():
+    fit_8 = profiles.memory_bucket_fits(6_400_000_000, 80)
+    assert fit_8["smallest_fit_gb"] == 8 and fit_8["fitting_buckets_gb"] == [8, 16, 24, 36, 48]
+    fit_over_8 = profiles.memory_bucket_fits(6_400_000_001, 80)
+    assert fit_over_8["smallest_fit_gb"] == 16 and fit_over_8["fitting_buckets_gb"] == [16, 24, 36, 48]
+    fit_78 = profiles.memory_bucket_fits(6_300_000_000, 78)
+    assert fit_78["smallest_fit_gb"] == 16
+
+    fast_big = row("large", recall=0.992, p50_ms=0.35, p95_ms=0.45, bytes=2_200_000_000)
+    small_ok = row("large", recall=0.991, p50_ms=0.80, p95_ms=1.10, bytes=300_000_000)
+    assert profiles.select([fast_big, small_ok], "large", 0.99) == fast_big
+    assert profiles.select_memory([fast_big, small_ok], "large", 0.99) == small_ok
+    mem_sel = profiles.select_all_memory([fast_big, small_ok])
+    assert mem_sel["large"] == small_ok and mem_sel["large_99"] == small_ok
+
+
+def test_wave1_soar_native_dispatch_satisfies_require_native_ivf():
+    def ivf_soar_batch_topk_fast():
+        lib = object()
+        return lib
+
+    def rerank_dense_fp16_candidates_fast():
+        lib = object()
+        return lib
+
+    truth = np.arange(2).reshape(-1, 1)
+    mask = np.ones(2, bool)
+
+    def search(block):
+        ivf_soar_batch_topk_fast()
+        rerank_dense_fp16_candidates_fast()
+        return block, np.ones_like(block)
+
+    res = profiles.measure(search, truth, truth, mask, 1, 1, require_native_ivf=True)
+    assert res["dispatch"]["ivf_soar_batch_topk_fast:native"] == 1
+    assert res["dispatch"]["rerank_dense_fp16_candidates_fast:native"] == 1
+    assert res["requested_batch"] == res["admitted_batch"] == res["observed_active_batch"] == 1
+    assert "large_disk" in profiles.GROUPS
+    assert "web_search" in profiles.TARGETS
+
+
+def test_wave1_osq_and_metal_ivf_profiles_behavior():
+    import fast_shared as fs
+
+    off = fs.vpack_profile("offline")
+    assert off.codec == "osq_4b" and off.precision == "none"
+    with pytest.raises(ValueError, match="OsqIndex"):
+        _ = off.write_kwargs
+
+    m_large = fs.vpack_profile("large_99", metal=True)
+    assert m_large.codec == "metal_ivf_gw1b" and m_large.nprobe == 64 and m_large.depth == 256
+    with pytest.raises(ValueError, match="MetalIVFIndex"):
+        _ = m_large.write_kwargs
+
+    f10k_m5 = fs.vpack_profile("filtered", chip="M5", documents=100_000, eligible=10_000)
+    assert f10k_m5.codec == "osq_4b" and f10k_m5.precision == "fp16" and f10k_m5.depth == 64
+    docs = np.random.default_rng(91).normal(size=(256, 256)).astype("f")
+    idx = f10k_m5.build(docs, max_threads=2)
+    allowed = np.arange(0, 256, 2)
+    ids, scores = f10k_m5.search(idx, docs[0], k=5, allow_ids=allowed, max_threads=2)
+    assert ids[0] == 0 and np.isin(ids, allowed).all() and np.all(np.diff(scores) <= 0)

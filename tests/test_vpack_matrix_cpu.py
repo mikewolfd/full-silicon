@@ -23,7 +23,7 @@ def parsed(grid, *args):
 def test_default_grid_is_exhaustive_unique_and_shardable():
     _, grid, overrides = parsed({})
     jobs, counts = matrix.plan(grid, overrides, False, 48, "1/1")
-    assert sum(counts.values()) == 1132
+    assert sum(counts.values()) == 1156
     assert set(counts) == set(matrix.FAMILIES)
     assert set(b["codec"] for b, _ in jobs) == set(grid["codec"])
     assert (
@@ -260,3 +260,31 @@ def test_unavailable_backend_is_never_counted_as_measured(monkeypatch, tmp_path)
     _, cell, summary = map(json.loads, output.read_text().splitlines())
     assert summary["counts"] == {"unavailable": 1}
     assert cell["resolved_backend"] == "numpy" and "qps" not in cell
+
+
+def test_wave1_matrix_axes_osq_soar_adaptive_and_metal_ivf_plan(tmp_path):
+    # 1. OSQ-2b / OSQ-4b + SOAR + collinear mu_c + adaptive z*sigma execute cleanly on pure CPU
+    out = tmp_path / "wave1_matrix.jsonl"
+    grid = dict(
+        family=["dense", "ivf"],
+        codec=["osq_2b", "osq_4b", "pq4d_c16"],
+        precision=["none", "fp16", "packed10"],
+        depth=[16],
+        batch=[1, 4],
+        filter=["all", "mask"],
+        nprobe=[8],
+        soar_lambda=[0.0, 1.0],
+        residual_mu_c=[False, True],
+        rescore_width_z=[None, 2.5],
+    )
+    assert cli.main(["matrix", "--grid", json.dumps(grid), "--repeats", "0", "--jsonl-out", str(out)]) == 0
+    _, *rows, summary = map(json.loads, out.read_text().splitlines())
+    assert summary["counts"].get("error", 0) == 0 and summary["counts"]["measured"] == len(rows)
+    assert {"osq_2b", "osq_4b", "pq4d_c16"} <= {r["codec"] for r in rows}
+    assert any(r["family"] == "ivf" and r.get("soar_lambda") == 1.0 and r.get("residual_mu_c") is True for r in rows)
+    assert any(r["family"] == "dense" and r.get("rescore_width_z") == 2.5 for r in rows)
+
+    # 2. Metal matrix unlocks IVF + rerank_on_cpu (Chimera-UMA)
+    _, m_grid, m_ov = parsed(dict(family=["ivf"], codec=["pq4d_c16"], precision=["fp16"], rerank_on_cpu=["auto", True, False]), "--metal")
+    m_jobs, m_counts = matrix.plan(m_grid, m_ov, True, 48, "1/1")
+    assert m_counts["ivf"] > 0 and len(m_jobs) == 1

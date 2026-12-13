@@ -17,8 +17,8 @@ class VPackProfile:
     """Arguments for a matching index and search. Batch size is a throughput hint."""
 
     depth: int
-    codec: VPackV3Codec | Literal["binary_i8", "ivf_pq4d"] = DEFAULT_VPACK_CODEC
-    precision: Literal["fp16", "int8", "packed10", "grouped9"] = "fp16"
+    codec: VPackV3Codec | Literal["binary_i8", "ivf_pq4d", "osq_2b", "osq_4b", "metal_ivf_gw1b", "metal_ivf_pq4d"] = DEFAULT_VPACK_CODEC
+    precision: Literal["fp16", "int8", "packed10", "grouped9", "none"] = "fp16"
     batch: int = 1
     use_metal: bool | Literal["auto"] = False
     nprobe: int | None = None
@@ -26,9 +26,24 @@ class VPackProfile:
     hybrid: bool = False
     filtered: bool = False
     prefer_masked_scan: bool = False
+    rescore_width_z: float | None = None
+    rerank_on_cpu: bool | Literal["auto"] = "auto"
 
     def build(self, vectors, **options):
         """Build an in-memory index. IVF trains on the same prefix used by the profile sweep."""
+        if self.codec in ("osq_2b", "osq_4b"):
+            from ._vpack_osq import OsqIndex
+
+            options.setdefault("include_rerank_fp16", self.precision != "none")
+            return OsqIndex.build(vectors, codec=self.codec, **options)
+        if self.codec in ("metal_ivf_gw1b", "metal_ivf_pq4d"):
+            from ._vpack_ivf_metal import MetalIVFIndex
+
+            m_codec = "gw1b_fwht" if self.codec == "metal_ivf_gw1b" else "pq4d_c16"
+            options.setdefault("nlist", 128)
+            options.setdefault("chunk_rows", 8192)
+            options.setdefault("include_rerank_fp16", self.precision != "none")
+            return MetalIVFIndex.build(vectors, codec=m_codec, **options)
         if self.codec == "ivf_pq4d":
             from .vpack_ivf import IVFPQ4DIndex
 
@@ -53,7 +68,10 @@ class VPackProfile:
         if (options.get("doc_offsets") is not None) != self.maxsim:
             raise ValueError("Only high_precision_maxsim requires and accepts doc_offsets")
         options.setdefault("use_metal", False)
-        index = CompressedVPackIndex.build(vectors, codec=self.codec, rerank_precision=self.precision, **options)
+        if self.rescore_width_z is not None:
+            options.setdefault("include_sigma_u8", True)
+        rr_prec = None if self.precision == "none" else self.precision
+        index = CompressedVPackIndex.build(vectors, codec=self.codec, rerank_precision=rr_prec, **options)
         index._stored_depth = self.depth
         return index
 
@@ -63,6 +81,23 @@ class VPackProfile:
             raise ValueError("Filtered search requires allow_mask or allow_ids")
         if self.hybrid:
             raise ValueError("Use profile.pipeline(index, bm25_index).search with text and vectors")
+        if self.codec in ("osq_2b", "osq_4b"):
+            use_rr = self.precision != "none"
+            kwargs = {
+                "rerank_top_r": self.depth if use_rr else None,
+                "use_rerank": use_rr,
+                **options,
+            }
+            return index.search_dense(queries, k=k, **kwargs)
+        if self.codec in ("metal_ivf_gw1b", "metal_ivf_pq4d"):
+            kwargs = {
+                "nprobe": self.nprobe,
+                "rerank_k": self.depth,
+                "rerank_on_cpu": self.rerank_on_cpu,
+                **options,
+            }
+            scores, ids = index.search(queries, top_k=k, **kwargs)
+            return ids, scores
         if self.codec == "ivf_pq4d":
             kwargs = {"nprobe": self.nprobe, "rerank_k": self.depth, **options}
             scores, ids = index.search(queries, top_k=k, **kwargs)
@@ -73,6 +108,10 @@ class VPackProfile:
         kwargs.setdefault("use_metal", self.use_metal)
         if self.prefer_masked_scan:
             kwargs.setdefault("prefer_masked_scan", True)
+        if self.rescore_width_z is not None:
+            kwargs.setdefault("rescore_width_z", self.rescore_width_z)
+        if self.use_metal is True and self.rerank_on_cpu != "auto":
+            kwargs.setdefault("rerank_on_cpu", self.rerank_on_cpu)
         search = index.search_maxsim if self.maxsim else index.search_dense
         return search(queries, k=k, **kwargs)
 
@@ -96,13 +135,17 @@ class VPackProfile:
     @property
     def write_kwargs(self) -> dict[str, Any]:
         """Arguments to write_vpack. Only v3 stores a default depth."""
+        if self.codec in ("osq_2b", "osq_4b"):
+            raise ValueError("OSQ codecs build an in-memory OsqIndex; use write_vpack(..., mode='binary_i8') for .vpack v2 files")
+        if self.codec in ("metal_ivf_gw1b", "metal_ivf_pq4d"):
+            raise ValueError("MetalIVFIndex is an in-memory GPU IVF index; use save_ivf_index for CPU IVF")
         if self.codec == "ivf_pq4d":
             raise ValueError("Use save_ivf_index for an IVF index")
         if self.codec == "binary_i8":
             return {"mode": self.codec}
         return {
             "mode": self.codec,
-            "rerank_precision": self.precision,
+            "rerank_precision": None if self.precision == "none" else self.precision,
             "default_rerank_top_r": self.depth,
             "use_metal": False,
         }
@@ -119,11 +162,13 @@ _BASE = {
     # Packed10 minimized Zstd transfer on the BGE Small record benchmark.
     "web_search": VPackProfile(384, precision="packed10", hybrid=True, use_metal="auto"),
     "bulk": VPackProfile(48, batch=256),
-    "offline": VPackProfile(192, "binary_i8", "int8"),
+    # Pure-CPU zero-rerank OSQ-4b cuts 100K offline footprint 2.26x (51.6 MB vs 116.6 MB binary_i8) at >=95.5% recall.
+    "offline": VPackProfile(10, "osq_4b", "none"),
     "filtered": VPackProfile(64, filtered=True),
-    "filtered_fast": VPackProfile(256, precision="grouped9", filtered=True, prefer_masked_scan=True),
+    "filtered_fast": VPackProfile(256, precision="grouped9", filtered=True, prefer_masked_scan=True, rescore_width_z=2.5),
     "high_precision": VPackProfile(384),
-    "high_precision_maxsim": VPackProfile(DEFAULT_MAXSIM_RERANK_TOP_R, maxsim=True),
+    # Adaptive z=2.5 cut M4 Pro LegalBench-RAG MaxSim p50 from 0.663 ms -> 0.517 ms (1.28x) at exact 100.00% recall.
+    "high_precision_maxsim": VPackProfile(DEFAULT_MAXSIM_RERANK_TOP_R, maxsim=True, rescore_width_z=2.5),
     "large": VPackProfile(64, "ivf_pq4d", nprobe=28),
     "large_99": VPackProfile(128, "ivf_pq4d", nprobe=80),
     "large_low_memory": VPackProfile(128, precision="grouped9"),
@@ -131,7 +176,6 @@ _BASE = {
 _M5 = {
     "interactive": VPackProfile(256, "binary_i8", "int8"),
     "bulk": VPackProfile(48, batch=64),
-    "offline": VPackProfile(128, "binary_i8", "int8"),
     "large": VPackProfile(128, "ivf_pq4d", nprobe=24),
 }
 VPACK_PROFILES = tuple(_BASE)
@@ -148,17 +192,28 @@ def vpack_profile(
     """Web search selects CPU or Metal by batch size. Other profiles require opt-in."""
     if name not in _BASE:
         raise ValueError(f"Unknown vpack profile {name!r}")
+    is_m5 = chip in ("M5", "Apple M5")
     if name == "web_search" and metal is not None:
         return replace(_BASE[name], use_metal=metal)
     if metal:
-        if name != "bulk":
-            raise ValueError("Metal search is available for bulk and web_search")
-        return VPackProfile(192, "e8q_c4", batch=256, use_metal=True)
+        if name == "bulk":
+            if is_m5:
+                # M5 NAX MMA-escape hits 29,236 QPS @ 99.99% recall (B=256) and keeps 99.49% at B=1.
+                return VPackProfile(64, DEFAULT_VPACK_CODEC, "fp16", batch=256, use_metal=True, rerank_on_cpu=False)
+            return VPackProfile(192, "e8q_c4", batch=256, use_metal=True)
+        if name == "large":
+            return VPackProfile(64, "metal_ivf_gw1b", "fp16", batch=4, use_metal=True, nprobe=32, rerank_on_cpu=True)
+        if name == "large_99":
+            return VPackProfile(256, "metal_ivf_gw1b", "fp16", batch=1, use_metal=True, nprobe=64, rerank_on_cpu=False)
+        raise ValueError("Metal search is available for bulk, web_search, large, and large_99")
     if name == "filtered" and documents == 100_000:
         if eligible == 128:
             return VPackProfile(128, filtered=True)
         if eligible == 10_000:
+            if is_m5:
+                # M5 Wave-1 sweep: osq_4b/fp16 R64 hits 100.00% recall in 0.216 ms (4.3x faster than grouped9 R10000).
+                return VPackProfile(64, "osq_4b", "fp16", filtered=True)
             return VPackProfile(10_000, precision="grouped9", filtered=True)
-    if chip in ("M5", "Apple M5") and name in _M5:
+    if is_m5 and name in _M5:
         return _M5[name]
     return _BASE[name]
