@@ -2,11 +2,15 @@
 
 This directory contains the unified, self-contained pure-kernel Lean 4 (`leanprover/lean4:v4.36.0`, Mathlib `v4.36.0`) formalization, 67-shard manifest, 4-layer mechanical audit receipts, and Fresh-Context Blind Referee reports for **Paper #5 Half-2 ($BW_{16}$ 16D Exterior Bloch–Hessian PSD Certification, `fs-qq05`)**.
 
-## Interior and global positivity
+## Interior, Exterior, and In-Repo vs. Archival-Bundle Boundary
 
-All 529 exterior orbits passed across 67 shards. The punctured interior now has an independent Lean proof of the exact lower bound, and reciprocal-lattice periodicity joins the two results. The resulting global theorem gives strict positivity for every non-reciprocal wavevector and every nonzero direction. The detailed bridge and canary notes below record the earlier stage.
+All 529 exterior orbits passed across 67 shards (`verify/positivity/H2-4.json`). The punctured interior has an independent 34-module Lean 4.36 proof (`BW16InteriorBall.lean`, $\ge 61.689747281677\,\|k\|_2^2\|u\|_2^2$ on $0 < \|k\|_2 \le 47/100$), and the reciprocal-lattice periodicity join (`verify/positivity/BW16InteriorGlue.lean`, theorem `interior_exterior_join`) combines any interior ball proof and exterior proof into strict positivity for every non-reciprocal wavevector $k \notin BW_{16}^*$ and nonzero direction $u \neq 0$.
 
-For the interior alone, build `lake build +BW16InteriorBall:olean` with the pinned toolchain. The complete source bundle `BW16-global-positivity-source.tar.gz` also includes all 529 exterior certificates. [Interior theorem](BW16InteriorBall.lean) · [Global theorem](verify/positivity/BW16InteriorMaster.lean) · [Verification record](verify/positivity/BW16-positivity.json) · [Bundle checksum](verify/positivity/BW16-global-positivity-source.sha256)
+- **Directly buildable in this git repository (`lake build`):** `BW16Half2Proofs` (`H2-0`–`H2-3`, `cov_BW16_le_6`, `L_5` tiling/`2^{40}` Burnside checksum, and `H2-4` reduction), `BW16Half2CanaryVerified` (pure-`Nat` kernel, `Nat ↔ Int` bridge, 9-slice closure, and end-to-end exterior canaries `oid = 192, 235`), `BW16Interior` (`34`-module punctured interior ball `BW16InteriorBall` + non-vacuity `BW16InteriorWitness`), and `BW16InteriorGlue` (`interior_exterior_join`).
+- **External archival source bundle (`BW16-global-positivity-source.tar.gz`, `~607 MB`, SHA-256 archived in [`verify/positivity/BW16-global-positivity-source.sha256`](verify/positivity/BW16-global-positivity-source.sha256)):** Because the 67 generated exterior shard `.lean` files (`529` orbits) and `BW16Half2Master.lean` exceed standard git object-size budgets, they are archived outside git (a permanent public archival DOI/release mirror will be linked here upon release); the top-level join file [`verify/positivity/BW16InteriorMaster.lean`](verify/positivity/BW16InteriorMaster.lean) (which imports `BW16Half2Master`) and the verification receipts ([`H2-4.json`](verify/positivity/H2-4.json), [`BW16-positivity.json`](verify/positivity/BW16-positivity.json), [`semantic-review.md`](verify/positivity/semantic-review.md)) are checked into git. Accordingly, compiling `BW16Half2Master` and `BW16InteriorMaster` (`H2-4` and `bw16_nondual_pos`) from scratch requires unpacking that external source bundle, while independent 100% zero-MC exterior verification of Theorem 1 is directly replayable in-repo via `../verify_bw16_16d_unconditional.py` and `../bw16_cert_iv.c` (`17,765` leaves, hardware directed-rounding C Rump–Gershgorin).
+- **Independent checker scope (exact receipt boundaries):** `BW16Half2Proofs` and `BW16Half2CanaryVerified` passed `leanchecker`, `leanchecker-paranoid`, and Rust `nanoda_bin` (`verify_bridge_receipt.json`, `verify_nat_receipt.json`); `H2-4` passed `leanchecker-paranoid` on list assembly, domain witness, 529-orbit coverage, and master, with Rust `nanoda_bin` verified on each orbit certificate (`H2-4.json`); `BW16Interior` (`34` modules), `BW16InteriorGlue`, and `BW16InteriorMaster` passed `leanchecker-paranoid`, opaque-conclusion vacuity rejection, and blind semantic review (`BW16-positivity.json`, `semantic-review.md`; no separate `nanoda_bin` run is recorded in `BW16-positivity.json`).
+
+[Interior theorem](BW16InteriorBall.lean) · [Periodicity join](verify/positivity/BW16InteriorGlue.lean) · [Global theorem (requires external bundle)](verify/positivity/BW16InteriorMaster.lean) · [Verification record](verify/positivity/BW16-positivity.json) · [Bundle checksum](verify/positivity/BW16-global-positivity-source.sha256)
 
 ## Baseline verification status (`ALL_4_LAYERS_AND_BLIND_REFEREE_ACCEPTED`)
 
@@ -39,10 +43,11 @@ Prerequisites: `elan` with toolchain `leanprover/lean4:v4.36.0` (pinned in `lean
 # 1. Fetch cached Mathlib v4.36.0 oleans
 lake exe cache get
 
-# 2. Build complete Track 1 bridge + Track 2 pure-Nat verified canaries (-j1)
-lake build BW16Half2Proofs BW16Half2CanaryVerified
+# 2. Build all in-repo targets: Track 1 bridge, Track 2 pure-Nat canaries, 34-module interior ball, and periodicity glue (-j1)
+lake build BW16Half2Proofs BW16Half2CanaryVerified BW16Interior BW16InteriorGlue
 
-# 3. Replay independent kernel checkers
-lake env leanchecker BW16Half2Proofs BW16Half2CanaryVerified
-lake env leanchecker-paranoid BW16Half2Proofs BW16Half2CanaryVerified
+# 3. Replay independent kernel checkers on in-repo targets
+lake env leanchecker BW16Half2Proofs BW16Half2CanaryVerified BW16InteriorBall BW16InteriorWitness BW16InteriorGlue
+lake env leanchecker-paranoid BW16Half2Proofs BW16Half2CanaryVerified BW16InteriorBall BW16InteriorWitness BW16InteriorGlue
 ```
+*(Compiling `BW16Half2Master` and `verify/positivity/BW16InteriorMaster.lean` additionally requires unpacking `BW16-global-positivity-source.tar.gz` matching `verify/positivity/BW16-global-positivity-source.sha256`.)*

@@ -1,7 +1,7 @@
 name = "bw16_half2_lean4"
 version = "0.1.0"
 keywords = ["math"]
-defaultTargets = ["BW16Half2Proofs", "BW16Half2CanaryVerified"]
+defaultTargets = ["BW16Half2Proofs", "BW16Half2CanaryVerified", "BW16Interior", "BW16InteriorGlue"]
 moreLeanArgs = ["-j1"]
 
 [leanOptions]
@@ -135,3 +135,12 @@ roots = [
   "BW16InteriorBall",
   "BW16InteriorWitness",
 ]
+
+[[lean_lib]]
+name = "BW16InteriorGlue"
+srcDir = "verify/positivity"
+roots = ["BW16InteriorGlue"]
+# Note: verify/positivity/BW16InteriorMaster.lean imports BW16Half2Master, which
+# is distributed with the 67 exterior shard .lean files in the external ~607 MB
+# source bundle BW16-global-positivity-source.tar.gz (SHA-256 archived in
+# verify/positivity/BW16-global-positivity-source.sha256).
