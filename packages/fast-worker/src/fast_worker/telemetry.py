@@ -1246,6 +1246,8 @@ class DarwinTelemetryProbe:
         self._hw_profile: HostHardwareProfile | None = None
         self._swap_tracker = _SwapDeltaTracker(window_sec=10.0)
         self._prev_cpu_ticks: tuple[int, int] | None = None
+        self._last_cpu_util_pct: float | None = None
+        self._last_cpu_util_mono: float = 0.0
         self._closed = False
 
         # C library handles (degrade cleanly to None off-Darwin or if missing)
@@ -1907,7 +1909,20 @@ class DarwinTelemetryProbe:
                         cur_ticks[1],
                         wrap_bits=32,
                     )
-                self._prev_cpu_ticks = cur_ticks
+                if cpu_util_pct is not None:
+                    self._prev_cpu_ticks = cur_ticks
+                    self._last_cpu_util_pct = cpu_util_pct
+                    self._last_cpu_util_mono = time.monotonic()
+                elif self._prev_cpu_ticks is None:
+                    self._prev_cpu_ticks = cur_ticks
+                elif (
+                    self._last_cpu_util_pct is not None
+                    and (time.monotonic() - self._last_cpu_util_mono) <= 5.0
+                ):
+                    # Back-to-back sample_burden() calls within the same 10 ms Mach
+                    # tick observe d_total == 0; reuse the recent valid sample so
+                    # headroom checks do not flap to cpu_headroom_unknown.
+                    cpu_util_pct = self._last_cpu_util_pct
 
             # fs-pw8p: macOS AGXAccelerator.PerformanceStatistics resets its kernel
             # "Device Utilization %" delta counter on every IOKit read and returns 0%
@@ -2091,6 +2106,8 @@ class LinuxTelemetryProbe:
         self._hw_profile: HostHardwareProfile | None = None
         self._swap_tracker = _SwapDeltaTracker(window_sec=10.0)
         self._prev_stat: dict[str, int] | None = None
+        self._last_cpu_util_pct: float | None = None
+        self._last_cpu_util_mono: float = 0.0
         self._prev_proc_ticks: dict[int, tuple[float, int]] = {}
         self._page_size = self._detect_page_size()
         self._clk_tck = self._detect_clk_tck()
@@ -2363,7 +2380,17 @@ class LinuxTelemetryProbe:
                             cur_stat["total"],
                             cur_stat["idle_total"],
                         )
-                    self._prev_stat = cur_stat
+                    if cpu_util_pct is not None:
+                        self._prev_stat = cur_stat
+                        self._last_cpu_util_pct = cpu_util_pct
+                        self._last_cpu_util_mono = time.monotonic()
+                    elif self._prev_stat is None:
+                        self._prev_stat = cur_stat
+                    elif (
+                        self._last_cpu_util_pct is not None
+                        and (time.monotonic() - self._last_cpu_util_mono) <= 5.0
+                    ):
+                        cpu_util_pct = self._last_cpu_util_pct
 
             vm_pressure = self._read_vm_pressure(free_uma_gb, total_mem_gb)
             thermal_state = self._read_thermal_state()
