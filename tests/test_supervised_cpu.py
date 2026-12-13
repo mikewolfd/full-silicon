@@ -231,3 +231,177 @@ def test_timeout_keeps_buffered_diagnostic_after_reap(tmp_path, monkeypatch):
     )
     assert result["timed_out"]
     assert result["stderr_tail"] == ["last diagnostic"]
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_final_poll_timeout_preserves_exited_child_code_and_streams(tmp_path, monkeypatch, exit_code):
+    """A child exiting during a 250 ms communicate poll must not be mislabeled as timeout."""
+    from fast_shared.bench import run_isolated_json_worker, run_supervised_process
+
+    orig_communicate = subprocess.Popen.communicate
+    marker = f"__FS_Z5MP_FINAL_POLL_{exit_code}__"
+
+    def make_injector():
+        fired = False
+
+        def injected(proc, *args, **kwargs):
+            nonlocal fired
+            is_target = any(marker in str(arg) for arg in (proc.args or ()))
+            if is_target and not fired:
+                fired = True
+                # Let the child finish writing both pipes and exit before raising
+                # the simulated 250 ms poll TimeoutExpired.
+                proc.wait(timeout=5)
+                raise subprocess.TimeoutExpired(proc.args, kwargs.get("timeout", 0.25))
+            return orig_communicate(proc, *args, **kwargs)
+
+        return injected
+
+    # 1. Direct run_supervised_process preserves exit code, stdout, and stderr.
+    monkeypatch.setattr(subprocess.Popen, "communicate", make_injector())
+    code = (
+        f"import sys; _m = {marker!r}; "
+        f"sys.stdout.write('final-stdout\\n'); sys.stderr.write('final-stderr\\n'); "
+        f"sys.stdout.flush(); sys.stderr.flush(); raise SystemExit({exit_code})"
+    )
+    completed = run_supervised_process([sys.executable, "-c", code], cwd=tmp_path, timeout=30.0)
+    assert completed.returncode == exit_code
+    assert completed.stdout == "final-stdout\n"
+    assert completed.stderr == "final-stderr\n"
+
+    # 2. run_isolated_json_worker preserves ok/failed status without double-reporting timeout.
+    monkeypatch.setattr(subprocess.Popen, "communicate", make_injector())
+    json_code = (
+        f"import json, sys; _m = {marker!r}; "
+        "out_file = sys.argv[sys.argv.index('--worker-out-file') + 1]; "
+        f"open(out_file, 'w').write(json.dumps({{'exit_code': {exit_code}}})) if {exit_code} == 0 else None; "
+        "sys.stdout.write('worker-stdout\\n'); sys.stderr.write('worker-stderr\\n'); "
+        f"sys.stdout.flush(); sys.stderr.flush(); raise SystemExit({exit_code})"
+    )
+    res = run_isolated_json_worker([sys.executable, "-c", json_code], cwd=tmp_path, timeout_sec=30.0)
+    assert res["timed_out"] is False
+    assert res["returncode"] == exit_code
+    assert res["stdout"] == "worker-stdout\n"
+    assert res["stderr"] == "worker-stderr\n"
+    assert res["stderr_tail"] == ["worker-stderr"]
+    if exit_code == 0:
+        assert res["status"] == "ok"
+        assert res["payload"] == {"exit_code": 0}
+    else:
+        assert res["status"] == "failed"
+        assert res["payload"] is None
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_inherited_open_pipe_after_exit_remains_bounded_and_reaps_group(tmp_path, detached):
+    """An exited leader whose grandchild holds pipes open must still time out quickly and reap."""
+    import time
+    from fast_shared.bench import run_supervised_process
+
+    code = f"""
+import os, subprocess, sys
+from pathlib import Path
+os.write(2, b"before-exit-diag\\n")
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"],
+                      start_new_session={detached})
+Path("held.pid").write_text(str(p.pid))
+os._exit(0)
+"""
+    control = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+            run_supervised_process([sys.executable, "-c", code], cwd=tmp_path, timeout=30.0)
+        elapsed = time.monotonic() - t0
+        assert exc_info.value.timeout == 30.0
+        assert getattr(exc_info.value, "returncode", None) == 0
+        assert "before-exit-diag" in (exc_info.value.stderr or "")
+        # Must remain bounded near the two 250 ms polls, nowhere near the 30 s deadline.
+        assert elapsed < 5.0, f"inherited open pipe took {elapsed:.2f}s (expected < 5s)"
+        pid = int((tmp_path / "held.pid").read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert control.poll() is None
+    finally:
+        control.kill()
+        control.wait()
+
+
+def test_real_deadline_remains_bounded_and_reaps_child(tmp_path):
+    """A genuinely hanging child hits the configured deadline and is synchronously reaped."""
+    import time
+    from fast_shared.bench import run_supervised_process
+
+    code = """
+import os, time
+from pathlib import Path
+Path("hang.pid").write_text(str(os.getpid()))
+time.sleep(20)
+"""
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        run_supervised_process([sys.executable, "-c", code], cwd=tmp_path, timeout=0.4)
+    elapsed = time.monotonic() - t0
+    assert exc_info.value.timeout == 0.4
+    assert 0.3 <= elapsed < 4.0
+    pid = int((tmp_path / "hang.pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("persistent_ambiguity", [False, True])
+def test_teardown_recheck_handles_transient_lag_and_refuses_ambiguity(
+    tmp_path, monkeypatch, persistent_ambiguity
+):
+    """Scoped negative fixture: brief disappearance succeeds; persistent group refuses ambiguity."""
+    import fast_worker.executor as fw_exec
+    import fast_worker.placement as fw_place
+    from fast_shared.bench import run_supervised_process
+
+    real_force_kill = fw_exec._force_kill_and_reap_pgid
+    real_list_pgid = fw_place.list_pgid_pids
+    state: dict[str, object] = {"target_pgid": None, "killed": False, "recheck_calls": 0}
+
+    def wrapped_force_kill(proc, pgid, *args, **kwargs):
+        state["target_pgid"] = pgid
+        try:
+            return real_force_kill(proc, pgid, *args, **kwargs)
+        finally:
+            state["killed"] = True
+
+    def scoped_list_pgid(pgid: int) -> list[int]:
+        # Strictly scoped to the single target PGID after real teardown ran, preventing
+        # double reporting or interference with unrelated process groups.
+        if state["killed"] and pgid == state["target_pgid"]:
+            state["recheck_calls"] = int(state["recheck_calls"]) + 1
+            if persistent_ambiguity or int(state["recheck_calls"]) <= 2:
+                return [999999]
+        return real_list_pgid(pgid)
+
+    monkeypatch.setattr(fw_exec, "_force_kill_and_reap_pgid", wrapped_force_kill)
+    monkeypatch.setattr(fw_place, "list_pgid_pids", scoped_list_pgid)
+
+    code = """
+import os, time
+from pathlib import Path
+Path("target.pid").write_text(str(os.getpid()))
+time.sleep(20)
+"""
+    control = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
+    try:
+        if persistent_ambiguity:
+            with pytest.raises(RuntimeError, match="benchmark worker teardown could not be verified"):
+                run_supervised_process([sys.executable, "-c", code], cwd=tmp_path, timeout=0.35)
+        else:
+            with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+                run_supervised_process([sys.executable, "-c", code], cwd=tmp_path, timeout=0.35)
+            assert exc_info.value.timeout == 0.35
+            assert int(state["recheck_calls"]) >= 2
+
+        pid = int((tmp_path / "target.pid").read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert control.poll() is None
+    finally:
+        control.kill()
+        control.wait()

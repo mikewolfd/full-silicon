@@ -2287,15 +2287,38 @@ def run_supervised_process(
         timed_out = None
         stdout = stderr = ""
         try:
+            drained_after_exit = False
             while not cancelled:
                 try:
-                    remaining = max(0, deadline - time.monotonic())
+                    remaining = max(0.0, deadline - time.monotonic())
                     kwargs = {"input": input_text} if input_text is not None else {}
                     stdout, stderr = proc.communicate(timeout=min(remaining, 0.25), **kwargs)
                     break
                 except subprocess.TimeoutExpired as exc:
                     input_text = None  # communicate resumes the original input after timeout
-                    if time.monotonic() >= deadline or proc.poll() is not None:
+                    if cancelled:
+                        break
+                    now = time.monotonic()
+                    if now >= deadline:
+                        exc.timeout = timeout
+                        timed_out = exc
+                        raise
+                    if proc.poll() is not None:
+                        # A child can exit right at the 250 ms poll boundary before
+                        # communicate() sees pipe EOF. Perform one bounded drain so
+                        # completed exits keep their exit code and output while an
+                        # inherited open pipe still times out promptly.
+                        if not drained_after_exit:
+                            drained_after_exit = True
+                            drain_timeout = min(max(0.0, deadline - now), 0.25)
+                            if drain_timeout > 0.0:
+                                try:
+                                    stdout, stderr = proc.communicate(timeout=drain_timeout)
+                                    break
+                                except subprocess.TimeoutExpired as drain_exc:
+                                    drain_exc.timeout = timeout
+                                    timed_out = drain_exc
+                                    raise drain_exc from None
                         exc.timeout = timeout
                         timed_out = exc
                         raise
@@ -2331,8 +2354,18 @@ def run_supervised_process(
                                 owned.add(child_group)
                     if proc.returncode is None or owned or list_pgid_pids(proc.pid):
                         _force_kill_and_reap_pgid(proc, proc.pid, extra_pgids=owned, wait_sec=3)
-                        if proc.poll() is None or any(list_pgid_pids(g) for g in {*owned, proc.pid}):
-                            raise RuntimeError("benchmark worker teardown could not be verified")
+                        teardown_groups = {*owned, proc.pid}
+                        if proc.poll() is None or any(list_pgid_pids(g) for g in teardown_groups):
+                            recheck_deadline = time.monotonic() + 0.25
+                            while True:
+                                if proc.poll() is not None and not any(
+                                    list_pgid_pids(g) for g in teardown_groups
+                                ):
+                                    break
+                                remaining_recheck = recheck_deadline - time.monotonic()
+                                if remaining_recheck <= 0.0:
+                                    raise RuntimeError("benchmark worker teardown could not be verified")
+                                time.sleep(min(0.01, remaining_recheck))
                 else:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
