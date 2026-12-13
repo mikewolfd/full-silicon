@@ -1003,6 +1003,26 @@ def _format_job_eta_live(
                     parts.append(
                         f"start~? (waiting for GPU<{thresh_s}, now {util_s}) / run~{run_s}"
                     )
+            elif eta.get("external_wait"):
+                run_s = _format_compact_duration(max(0.0, done_val - start_val))
+                res_age = eta.get("strict_reservation_age_sec")
+                if eta.get("blocked_by_strict_reservation"):
+                    if res_age is not None:
+                        age_s = _format_compact_duration(max(0.0, float(res_age)))
+                        parts.append(
+                            f"start~? (strict reservation idle {age_s}, waiting on external activity) / run~{run_s}"
+                        )
+                    else:
+                        parts.append(
+                            f"start~? (strict reservation waiting on external activity) / run~{run_s}"
+                        )
+                elif res_age is not None:
+                    age_s = _format_compact_duration(max(0.0, float(res_age)))
+                    parts.append(
+                        f"start~? (waiting on external activity; reserved {age_s}) / run~{run_s}"
+                    )
+                else:
+                    parts.append(f"start~? (waiting on external activity) / run~{run_s}")
             else:
                 start_s = _format_compact_duration(start_val)
                 done_s = _format_compact_duration(done_val)
@@ -1240,6 +1260,25 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                     )
             if not parts and burden_state == "contended_external":
                 parts.append("burden_state=contended_external")
+            res_strict_jid = getattr(n, "reserved_strict_job_id", None)
+            res_strict_since = getattr(n, "reserved_strict_since", None)
+            active_jobs_cnt = int(getattr(tel, "active_jobs", 0) or 0)
+            if res_strict_jid and active_jobs_cnt == 0 and parts:
+                import time
+
+                now_ref = (
+                    float(server_time)
+                    if server_time and float(server_time) > 0.0
+                    else time.time()
+                )
+                age_detail = ""
+                if res_strict_since is not None:
+                    age_s = _format_compact_duration(max(0.0, now_ref - float(res_strict_since)))
+                    age_detail = f", age={age_s}"
+                parts.insert(
+                    0,
+                    f"strict_reservation={res_strict_jid} (idle{age_detail}, blocked_by=external, other_work_blocked=yes)",
+                )
             if parts:
                 contention_notes.append(f"  {n.node_id}: {' '.join(parts)}")
         if contention_notes:

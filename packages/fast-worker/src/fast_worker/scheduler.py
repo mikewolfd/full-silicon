@@ -1451,6 +1451,34 @@ class BoPFAgedSJFPolicy:
             else:
                 restart_pause_desc = "coordinator_draining_for_restart"
 
+        jobs_by_id: dict[str, JobRecord] = {j.job_id: j for j in jobs}
+        node_res_info: dict[str, dict[str, Any]] = {}
+        for node in nodes:
+            if node.reserved_strict_job_id is None:
+                continue
+            node_active = active_by_node.get(node.node_id, [])
+            active_cpu_cores = sum(j.cpu_cores for j in node_active)
+            res_age_sec = (
+                round(max(0.0, float(now) - float(node.reserved_strict_since)), 1)
+                if node.reserved_strict_since is not None
+                else None
+            )
+            res_ext_blocker: str | None = None
+            res_job = jobs_by_id.get(node.reserved_strict_job_id)
+            if res_job is not None:
+                res_q = queues.get(res_job.queue) or QueueConfig(name=res_job.queue)
+                res_dec = self.can_node_admit(node, res_q, res_job, node_active, now=now)
+                if not res_dec.admitted and _is_external_block_reason(
+                    res_dec.reason, active_cpu_cores=active_cpu_cores
+                ):
+                    res_ext_blocker = res_dec.reason
+            node_res_info[node.node_id] = {
+                "job_id": node.reserved_strict_job_id,
+                "age_sec": res_age_sec,
+                "idle": len(node_active) == 0,
+                "external_blocker": res_ext_blocker,
+            }
+
         scored_entries: list[tuple[tuple[int, int, float, float, str], dict[str, Any]]] = []
         for job in jobs:
             if job.state != JobState.QUEUED:
@@ -1496,13 +1524,35 @@ class BoPFAgedSJFPolicy:
                             elig_item["reason"] = decision.reason
                         eligible_nodes.append(elig_item)
                     else:
-                        blocked_nodes.append(
-                            {
-                                "node_id": node.node_id,
-                                "reason": decision.reason,
-                                "needs_strict_drain": decision.needs_strict_drain,
-                            }
-                        )
+                        active_cpu_cores = sum(j.cpu_cores for j in node_active)
+                        blocked_item: dict[str, Any] = {
+                            "node_id": node.node_id,
+                            "reason": decision.reason,
+                            "needs_strict_drain": decision.needs_strict_drain,
+                        }
+                        res_meta = node_res_info.get(node.node_id)
+                        if (
+                            res_meta is not None
+                            and res_meta["job_id"] == job.job_id
+                            and _is_external_block_reason(
+                                decision.reason, active_cpu_cores=active_cpu_cores
+                            )
+                        ):
+                            blocked_item["external_blocker"] = decision.reason
+                            blocked_item["idle_reservation"] = bool(res_meta["idle"])
+                            if res_meta["age_sec"] is not None:
+                                blocked_item["strict_reservation_age_sec"] = res_meta["age_sec"]
+                        elif (
+                            decision.reason in ("node_reserved_strict", "node_reserving_strict")
+                            and res_meta is not None
+                        ):
+                            blocked_item["strict_reservation_job_id"] = res_meta["job_id"]
+                            blocked_item["idle_reservation"] = bool(res_meta["idle"])
+                            if res_meta["age_sec"] is not None:
+                                blocked_item["strict_reservation_age_sec"] = res_meta["age_sec"]
+                            if res_meta["external_blocker"] is not None:
+                                blocked_item["external_blocker"] = res_meta["external_blocker"]
+                        blocked_nodes.append(blocked_item)
 
             eligible_nodes.sort(key=lambda item: (-item["score"], item["node_id"]))
 
@@ -1545,7 +1595,31 @@ class BoPFAgedSJFPolicy:
                 if restart_pause_desc is not None:
                     node_desc += f"; paused={restart_pause_desc}"
             elif blocked_nodes:
-                reasons = ", ".join(f"{b['node_id']}:{b['reason']}" for b in blocked_nodes)
+                formatted_blocks: list[str] = []
+                for b in blocked_nodes:
+                    if b.get("strict_reservation_job_id"):
+                        details = [f"job={b['strict_reservation_job_id']}"]
+                        if b.get("strict_reservation_age_sec") is not None:
+                            details.append(f"age={int(round(float(b['strict_reservation_age_sec'])))}s")
+                        if b.get("idle_reservation"):
+                            details.append("idle")
+                        if b.get("external_blocker"):
+                            details.append(f"blocker={b['external_blocker']}")
+                        formatted_blocks.append(
+                            f"{b['node_id']}:{b['reason']}({', '.join(details)})"
+                        )
+                    elif (
+                        b.get("external_blocker")
+                        and b.get("strict_reservation_age_sec") is not None
+                    ):
+                        idle_tag = ", idle" if b.get("idle_reservation") else ""
+                        formatted_blocks.append(
+                            f"{b['node_id']}:{b['reason']} "
+                            f"[reserved {int(round(float(b['strict_reservation_age_sec'])))}s{idle_tag}]"
+                        )
+                    else:
+                        formatted_blocks.append(f"{b['node_id']}:{b['reason']}")
+                reasons = ", ".join(formatted_blocks)
                 node_desc = f"blocked=[{reasons}]"
                 if restart_pause_desc is not None:
                     node_desc += f"; paused={restart_pause_desc}"
@@ -1676,6 +1750,21 @@ class BoPFAgedSJFPolicy:
             if restart_pause_desc is not None:
                 entry["coordinator_draining_for_restart"] = True
                 entry["dispatch_paused_reason"] = restart_pause_desc
+            if not eligible_nodes and blocked_nodes:
+                ext_blockers = [
+                    str(b["external_blocker"])
+                    for b in blocked_nodes
+                    if isinstance(b.get("external_blocker"), str) and b.get("external_blocker")
+                ]
+                res_ages = [
+                    float(b["strict_reservation_age_sec"])
+                    for b in blocked_nodes
+                    if b.get("strict_reservation_age_sec") is not None
+                ]
+                if ext_blockers:
+                    entry["external_blocker"] = ext_blockers[0]
+                if res_ages:
+                    entry["strict_reservation_age_sec"] = round(max(res_ages), 1)
             scored_entries.append((jscore.sort_key, entry))
 
         scored_entries.sort(key=lambda item: item[0])
@@ -1687,6 +1776,97 @@ _EXTERNAL_AGX_BLOCK_PREFIXES: tuple[str, ...] = (
     "strict_external_agx_busy(",
     "strict_agx_busy(",
 )
+
+_EXTERNAL_BLOCK_PREFIXES: tuple[str, ...] = (
+    *_EXTERNAL_AGX_BLOCK_PREFIXES,
+    "strict_external_contenders",
+    "strict_swap_delta(",
+    "external_flock_held",
+)
+
+
+def _is_external_block_reason(reason: str, *, active_cpu_cores: int = 0) -> bool:
+    if reason.startswith(_EXTERNAL_BLOCK_PREFIXES):
+        return True
+    if reason.startswith("cpu_headroom(") and active_cpu_cores == 0:
+        return True
+    return False
+
+
+def _external_wait_gate_for_job(
+    sched: SchedulingPolicy,
+    job: JobRecord,
+    queue: QueueConfig,
+    queues: Mapping[str, QueueConfig],
+    online_nodes: Sequence[NodeRecord],
+    active_by_node: Mapping[str, Sequence[JobRecord]],
+    jobs_by_id: Mapping[str, JobRecord],
+    now: float,
+) -> dict[str, float] | None:
+    """Return wire-safe float ETA flags when all capable online nodes block ``job``
+    on external activity (directly or via an idle strict reservation waiting on external activity).
+    """
+    capable_nodes = [
+        node for node in online_nodes if sched.matches_capabilities(node, job)[0]
+    ]
+    if not capable_nodes:
+        return None
+
+    blocked_by_res = False
+    res_ages: list[float] = []
+    for node in capable_nodes:
+        node_active = active_by_node.get(node.node_id, ())
+        active_cpu_cores = sum(j.cpu_cores for j in node_active)
+        dec = sched.can_node_admit(node, queue, job, node_active, now=now)
+        if dec.admitted:
+            return None
+        if _is_external_block_reason(dec.reason, active_cpu_cores=active_cpu_cores):
+            if (
+                node.reserved_strict_job_id == job.job_id
+                and node.reserved_strict_since is not None
+            ):
+                res_ages.append(max(0.0, float(now) - float(node.reserved_strict_since)))
+            continue
+        if (
+            dec.reason in ("node_reserved_strict", "node_reserving_strict")
+            and node.reserved_strict_job_id is not None
+        ):
+            res_job = jobs_by_id.get(node.reserved_strict_job_id)
+            res_ext_blocked = False
+            if res_job is not None:
+                res_q = queues.get(res_job.queue) or QueueConfig(name=res_job.queue)
+                res_dec = sched.can_node_admit(node, res_q, res_job, node_active, now=now)
+                res_ext_blocked = (
+                    not res_dec.admitted
+                    and _is_external_block_reason(
+                        res_dec.reason, active_cpu_cores=active_cpu_cores
+                    )
+                )
+            else:
+                tel = node.telemetry
+                ext_cnt = int(getattr(tel, "external_contenders", 0) or 0)
+                agx_u = float(tel.agx_util_pct) if tel.agx_util_pct is not None else 0.0
+                active_gpu_slots = int(getattr(tel, "active_gpu_slots", 0) or 0)
+                res_ext_blocked = (
+                    ext_cnt > 0
+                    or tel.burden_state == BurdenState.CONTENDED_EXTERNAL
+                    or bool(tel.external_flock_held)
+                    or (active_gpu_slots == 0 and agx_u >= STRICT_MAX_AGX_UTIL_PCT)
+                )
+            if not res_ext_blocked:
+                return None
+            blocked_by_res = True
+            if node.reserved_strict_since is not None:
+                res_ages.append(max(0.0, float(now) - float(node.reserved_strict_since)))
+            continue
+        return None
+
+    out: dict[str, float] = {"external_wait": 1.0}
+    if blocked_by_res:
+        out["blocked_by_strict_reservation"] = 1.0
+    if res_ages:
+        out["strict_reservation_age_sec"] = round(max(res_ages), 1)
+    return out
 
 
 def _external_gpu_gate_for_job(
@@ -1752,6 +1932,7 @@ def estimate_queue_etas(
     queued_by_queue: dict[str, list[JobRecord]] = {}
     all_queues: set[str] = set()
     active_by_node: dict[str, list[JobRecord]] = {}
+    jobs_by_id: dict[str, JobRecord] = {j.job_id: j for j in jobs}
 
     if all_active_jobs is not None:
         for aj in all_active_jobs:
@@ -1871,6 +2052,19 @@ def estimate_queue_etas(
             if ext_gpu_gate is not None:
                 eta_entry["external_agx_util_pct"] = ext_gpu_gate[0]
                 eta_entry["external_agx_threshold_pct"] = ext_gpu_gate[1]
+            else:
+                ext_wait_gate = _external_wait_gate_for_job(
+                    sched,
+                    qjob,
+                    q_cfg,
+                    queues,
+                    online_nodes,
+                    active_by_node,
+                    jobs_by_id,
+                    now_ts,
+                )
+                if ext_wait_gate is not None:
+                    eta_entry.update(ext_wait_gate)
             etas[qjob.job_id] = eta_entry
 
     return etas

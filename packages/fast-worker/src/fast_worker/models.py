@@ -2288,6 +2288,7 @@ class NodeRecord:
     registered_at: float = 0.0
     last_heartbeat_at: float = 0.0
     reserved_strict_job_id: str | None = None
+    reserved_strict_since: float | None = None
 
     @property
     def all_tags(self) -> set[str]:
@@ -2304,6 +2305,7 @@ class NodeRecord:
             "registered_at": float(self.registered_at),
             "last_heartbeat_at": float(self.last_heartbeat_at),
             "reserved_strict_job_id": self.reserved_strict_job_id,
+            "reserved_strict_since": self.reserved_strict_since,
         }
 
     @classmethod
@@ -2334,6 +2336,11 @@ class NodeRecord:
             data.get("last_heartbeat_at", 0.0), "last_heartbeat_at"
         )
         assert last_heartbeat_at is not None
+        reserved_strict_since = _parse_float(
+            data.get("reserved_strict_since"),
+            "reserved_strict_since",
+            allow_none=True,
+        )
         return cls(
             node_id=str(data["node_id"]),
             caps=caps,
@@ -2343,6 +2350,7 @@ class NodeRecord:
             registered_at=registered_at,
             last_heartbeat_at=last_heartbeat_at,
             reserved_strict_job_id=data.get("reserved_strict_job_id"),
+            reserved_strict_since=reserved_strict_since,
         )
 
 

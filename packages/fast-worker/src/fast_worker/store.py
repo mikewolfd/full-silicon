@@ -132,7 +132,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     config_json TEXT NOT NULL,
     registered_at REAL NOT NULL,
     last_heartbeat_at REAL NOT NULL,
-    reserved_strict_job_id TEXT
+    reserved_strict_job_id TEXT,
+    reserved_strict_since REAL
 );
 
 CREATE TABLE IF NOT EXISTS queues (
@@ -463,6 +464,19 @@ class StateStore:
                         except sqlite3.OperationalError as exc:
                             if "duplicate column name" not in str(exc).lower():
                                 raise
+                existing_node_cols = {
+                    str(r["name"])
+                    for r in tx.execute("PRAGMA table_info(nodes);").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("reserved_strict_since", "REAL"),
+                ):
+                    if col_name not in existing_node_cols:
+                        try:
+                            tx.execute(f"ALTER TABLE nodes ADD COLUMN {col_name} {col_ddl};")
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
                 existing_queue_cols = {
                     str(r["name"])
                     for r in tx.execute("PRAGMA table_info(queues);").fetchall()
@@ -584,6 +598,8 @@ class StateStore:
 
     @staticmethod
     def _row_to_node(row: sqlite3.Row) -> NodeRecord:
+        row_keys = set(row.keys())
+        raw_since = row["reserved_strict_since"] if "reserved_strict_since" in row_keys else None
         return NodeRecord(
             node_id=str(row["node_id"]),
             caps=NodeCapabilities.from_dict(json.loads(row["caps_json"])),
@@ -593,6 +609,7 @@ class StateStore:
             registered_at=float(row["registered_at"]),
             last_heartbeat_at=float(row["last_heartbeat_at"]),
             reserved_strict_job_id=row["reserved_strict_job_id"],
+            reserved_strict_since=(float(raw_since) if raw_since is not None else None),
         )
 
     @staticmethod
@@ -740,26 +757,30 @@ class StateStore:
                 final_tel = telemetry if telemetry is not None else existing.telemetry
                 registered_at = existing.registered_at
                 reserved_id = existing.reserved_strict_job_id
+                reserved_since = existing.reserved_strict_since
             else:
                 final_cfg = config if config is not None else NodeConfig()
                 final_cfg.validate()
                 final_tel = telemetry if telemetry is not None else NodeTelemetry()
                 registered_at = ts
                 reserved_id = None
+                reserved_since = None
 
             tx.execute(
                 """
                 INSERT INTO nodes (
                     node_id, status, caps_json, telemetry_json, config_json,
-                    registered_at, last_heartbeat_at, reserved_strict_job_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    registered_at, last_heartbeat_at, reserved_strict_job_id,
+                    reserved_strict_since
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(node_id) DO UPDATE SET
                     status = excluded.status,
                     caps_json = excluded.caps_json,
                     telemetry_json = excluded.telemetry_json,
                     config_json = excluded.config_json,
                     last_heartbeat_at = excluded.last_heartbeat_at,
-                    reserved_strict_job_id = excluded.reserved_strict_job_id
+                    reserved_strict_job_id = excluded.reserved_strict_job_id,
+                    reserved_strict_since = excluded.reserved_strict_since
                 """,
                 (
                     node_id,
@@ -770,6 +791,7 @@ class StateStore:
                     registered_at,
                     ts,
                     reserved_id,
+                    reserved_since,
                 ),
             )
             row = tx.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
@@ -1414,8 +1436,9 @@ class StateStore:
                 )
                 if is_stale:
                     node.reserved_strict_job_id = None
+                    node.reserved_strict_since = None
                     tx.execute(
-                        "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
+                        "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE node_id = ?",
                         (node_id,),
                     )
 
@@ -1485,8 +1508,9 @@ class StateStore:
                 and not selection.needs_strict_drain
             ):
                 node.reserved_strict_job_id = None
+                node.reserved_strict_since = None
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE node_id = ?",
                     (node_id,),
                 )
                 selection = _run_select()
@@ -1521,9 +1545,17 @@ class StateStore:
                     )
 
             if selection.needs_strict_drain and selection.reserved_job is not None:
+                res_since = (
+                    node.reserved_strict_since
+                    if (
+                        node.reserved_strict_job_id == selection.reserved_job.job_id
+                        and node.reserved_strict_since is not None
+                    )
+                    else ts
+                )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = ? WHERE node_id = ?",
-                    (selection.reserved_job.job_id, node_id),
+                    "UPDATE nodes SET reserved_strict_job_id = ?, reserved_strict_since = ? WHERE node_id = ?",
+                    (selection.reserved_job.job_id, res_since, node_id),
                 )
                 return ClaimResult(
                     job=None,
@@ -1585,7 +1617,7 @@ class StateStore:
             # Unconditionally clear any strict reservation referencing the claimed job
             # across all nodes (including sibling nodes).
             tx.execute(
-                "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                 (claimed.job_id,),
             )
 
@@ -1892,7 +1924,7 @@ class StateStore:
                     ),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                     (job_id,),
                 )
                 self._resolve_dependents_locked(tx, job_id, terminal, ts)
@@ -1934,7 +1966,7 @@ class StateStore:
                     ),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                     (job_id,),
                 )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -2372,7 +2404,8 @@ class StateStore:
             tx.execute(
                 """
                 UPDATE nodes
-                SET reserved_strict_job_id = NULL
+                SET reserved_strict_job_id = NULL,
+                    reserved_strict_since = NULL
                 WHERE reserved_strict_job_id IS NOT NULL
                   AND reserved_strict_job_id NOT IN (
                       SELECT job_id FROM jobs
@@ -2480,7 +2513,7 @@ class StateStore:
                 ),
             )
             tx.execute(
-                "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                 (job_id,),
             )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -2552,7 +2585,7 @@ class StateStore:
                     (str(JobState.CANCELLED), ts, reason or "cancelled", job_id),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                     (job_id,),
                 )
                 self._resolve_dependents_locked(tx, job_id, JobState.CANCELLED, ts)

@@ -5699,6 +5699,316 @@ def test_mem_heavy_respects_queue_max_concurrent_and_uma_cpu_caps_fs_b2am(
     assert dec_cores.reason == "cpu_cores_exhausted(16/14)"
 
 
+def test_strict_reservation_idle_on_external_contention_visibility_and_recovery_fs_l8gq(
+    tmp_path: Path,
+) -> None:
+    """fs-l8gq: expose external blocker, reservation age, and unknown start when external burden keeps a strict reservation idle; preserve clear, cancel, and auto-release recovery."""
+    from fast_worker.cli import _format_status_text
+    from fast_worker.protocol import ClusterStatus
+
+    store = StateStore(tmp_path / "l8gq_strict.sqlite3")
+    try:
+        t0 = 10000.0
+        idle_tel = NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=36.0,
+            agx_util_pct=0.5,
+            external_contenders=0,
+            active_jobs=0,
+            active_gpu_slots=0,
+            idle_cpu_cores=13.5,
+            sampled_at=t0,
+        )
+        busy_tel = NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=30.0,
+            agx_util_pct=50.0,
+            external_contenders=0,
+            active_jobs=1,
+            active_gpu_slots=1,
+            idle_cpu_cores=12.0,
+            sampled_at=t0 + 1.0,
+        )
+        ext_summary = "browser:Chrome(pid=42,85%), virtualization:qemu(pid=99,70%)"
+        contended_idle_tel = NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=36.0,
+            agx_util_pct=1.0,
+            external_contenders=2,
+            external_contender_summary=ext_summary,
+            active_jobs=0,
+            active_gpu_slots=0,
+            idle_cpu_cores=11.0,
+            sampled_at=t0 + 700.0,
+        )
+
+        store.register_node("m4-pro", _m4_pro_caps(), telemetry=idle_tel, now=t0)
+
+        # 1. Start a GPU job, enqueue a strict benchmark + waiting CPU probe, and reserve the node.
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "prior.py"], est_sec=60.0),
+            job_id="gpu-prior",
+            now=t0,
+        )
+        c_prior = store.claim_next_job("m4-pro", now=t0 + 1.0, telemetry=idle_tel)
+        assert c_prior.job is not None and c_prior.job.job_id == "gpu-prior"
+
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH, ["python", "bench_strict.py"], quiesce="strict", est_sec=120.0
+            ),
+            job_id="bench-strict",
+            now=t0 + 2.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "cpu_probe.py"], est_sec=30.0),
+            job_id="cpu-probe",
+            now=t0 + 3.0,
+        )
+        drain_res = store.claim_next_job("m4-pro", now=t0 + 10.0, telemetry=busy_tel)
+        assert drain_res.job is None
+        assert drain_res.needs_strict_drain is True
+        assert drain_res.reserved_job_id == "bench-strict"
+        node_res = store.get_node("m4-pro")
+        assert node_res.reserved_strict_job_id == "bench-strict"
+        assert node_res.reserved_strict_since == pytest.approx(t0 + 10.0)
+
+        # 2. Prior GPU job completes, leaving zero scheduled work while external contenders arrive.
+        store.complete_job(
+            "gpu-prior",
+            "m4-pro",
+            c_prior.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 15.0,
+        )
+        store.heartbeat_node("m4-pro", contended_idle_tel, now=t0 + 710.0)
+
+        status = store.build_cluster_status(include_why=True, now=t0 + 710.0)
+        # Verify wire-protocol round-trip preserves reserved_strict_since and float-only etas.
+        roundtrip = ClusterStatus.from_dict(status.to_dict())
+        rt_node = roundtrip.nodes[0]
+        assert rt_node.reserved_strict_job_id == "bench-strict"
+        assert rt_node.reserved_strict_since == pytest.approx(t0 + 10.0)
+
+        # Strict job and waiting CPU job BOTH expose unknown start time + 700s reservation age.
+        strict_eta = roundtrip.etas["bench-strict"]
+        assert strict_eta["external_wait"] == 1.0
+        assert strict_eta["strict_reservation_age_sec"] == pytest.approx(700.0)
+        cpu_eta = roundtrip.etas["cpu-probe"]
+        assert cpu_eta["external_wait"] == 1.0
+        assert cpu_eta["blocked_by_strict_reservation"] == 1.0
+        assert cpu_eta["strict_reservation_age_sec"] == pytest.approx(700.0)
+
+        # Rankings expose external blocker + reservation age while preserving exact node_reserved_strict reason.
+        by_jid = {r["job_id"]: r for r in roundtrip.rankings}
+        assert by_jid["bench-strict"]["external_blocker"] == f"strict_external_contenders({ext_summary})"
+        assert by_jid["bench-strict"]["strict_reservation_age_sec"] == pytest.approx(700.0)
+        assert by_jid["cpu-probe"]["blocked_nodes"][0]["reason"] == "node_reserved_strict"
+        assert by_jid["cpu-probe"]["external_blocker"] == f"strict_external_contenders({ext_summary})"
+        assert by_jid["cpu-probe"]["strict_reservation_age_sec"] == pytest.approx(700.0)
+
+        rendered = _format_status_text(roundtrip, include_why=True)
+        assert "strict_reservation=bench-strict (idle, age=12m, blocked_by=external, other_work_blocked=yes)" in rendered
+        assert f"external_contenders=2 ({ext_summary})" in rendered
+        assert "start~? (waiting on external activity; reserved 12m)" in rendered
+        assert "start~? (strict reservation idle 12m, waiting on external activity)" in rendered
+
+        # 3. When external activity clears, the strict job admits immediately (strict rules preserved).
+        clear_tel = NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=36.0,
+            agx_util_pct=0.5,
+            external_contenders=0,
+            active_jobs=0,
+            active_gpu_slots=0,
+            idle_cpu_cores=13.5,
+            sampled_at=t0 + 720.0,
+        )
+        c_strict = store.claim_next_job("m4-pro", now=t0 + 720.0, telemetry=clear_tel)
+        assert c_strict.job is not None and c_strict.job.job_id == "bench-strict"
+        assert store.get_node("m4-pro").reserved_strict_job_id is None
+        assert store.get_node("m4-pro").reserved_strict_since is None
+        store.complete_job(
+            "bench-strict",
+            "m4-pro",
+            c_strict.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 730.0,
+        )
+        # Drain cpu-probe so the next scenario starts cleanly.
+        c_cpu = store.claim_next_job("m4-pro", now=t0 + 731.0, telemetry=clear_tel)
+        assert c_cpu.job is not None and c_cpu.job.job_id == "cpu-probe"
+        store.complete_job(
+            "cpu-probe",
+            "m4-pro",
+            c_cpu.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 732.0,
+        )
+
+        # 4. Owner cancels waiting strict job -> reservation releases and waiting CPU job immediately runs.
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "prior2.py"], est_sec=30.0),
+            job_id="gpu-prior-2",
+            now=t0 + 800.0,
+        )
+        c_p2 = store.claim_next_job("m4-pro", now=t0 + 801.0, telemetry=clear_tel)
+        assert c_p2.job is not None
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH, ["python", "bench_cancel.py"], quiesce="strict", est_sec=120.0
+            ),
+            job_id="bench-cancel",
+            now=t0 + 802.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "cpu_after_cancel.py"], est_sec=20.0),
+            job_id="cpu-after-cancel",
+            now=t0 + 803.0,
+        )
+        drain_2 = store.claim_next_job("m4-pro", now=t0 + 805.0, telemetry=busy_tel)
+        assert drain_2.needs_strict_drain and drain_2.reserved_job_id == "bench-cancel"
+        store.complete_job(
+            "gpu-prior-2",
+            "m4-pro",
+            c_p2.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 806.0,
+        )
+        store.heartbeat_node("m4-pro", contended_idle_tel, now=t0 + 810.0)
+        assert store.get_node("m4-pro").reserved_strict_job_id == "bench-cancel"
+
+        store.cancel_job("bench-cancel", now=t0 + 815.0)
+        assert store.get_node("m4-pro").reserved_strict_job_id is None
+        assert store.get_node("m4-pro").reserved_strict_since is None
+        c_cpu2 = store.claim_next_job("m4-pro", now=t0 + 816.0, telemetry=contended_idle_tel)
+        assert c_cpu2.job is not None and c_cpu2.job.job_id == "cpu-after-cancel"
+        store.complete_job(
+            "cpu-after-cancel",
+            "m4-pro",
+            c_cpu2.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 820.0,
+        )
+
+        # 5. Preserve automatic reservation release when external contention persists on next claim.
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "prior3.py"], est_sec=30.0),
+            job_id="gpu-prior-3",
+            now=t0 + 900.0,
+        )
+        c_p3 = store.claim_next_job("m4-pro", now=t0 + 901.0, telemetry=clear_tel)
+        assert c_p3.job is not None
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH, ["python", "bench_autorelease.py"], quiesce="strict", est_sec=120.0
+            ),
+            job_id="bench-autorelease",
+            now=t0 + 902.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "cpu_autorelease.py"], est_sec=20.0),
+            job_id="cpu-autorelease",
+            now=t0 + 903.0,
+        )
+        drain_3 = store.claim_next_job("m4-pro", now=t0 + 905.0, telemetry=busy_tel)
+        assert drain_3.needs_strict_drain and drain_3.reserved_job_id == "bench-autorelease"
+        store.complete_job(
+            "gpu-prior-3",
+            "m4-pro",
+            c_p3.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+            now=t0 + 906.0,
+        )
+        # Claim under persistent external contention automatically releases the idle reservation
+        # and admits the eligible CPU job while leaving bench-autorelease queued (no silent downgrade).
+        c_auto = store.claim_next_job("m4-pro", now=t0 + 910.0, telemetry=contended_idle_tel)
+        assert c_auto.job is not None and c_auto.job.job_id == "cpu-autorelease"
+        assert store.get_node("m4-pro").reserved_strict_job_id is None
+        assert store.get_node("m4-pro").reserved_strict_since is None
+        assert store.get_job("bench-autorelease").state == JobState.QUEUED
+    finally:
+        store.close()
+
+
+def test_gpu_headroom_four_thread_external_agx_above_and_below_threshold_fs_l8gq(
+    tmp_path: Path,
+) -> None:
+    """fs-l8gq note: 4-thread GPU headroom job shows unknown start when external AGX>=5% and returns to normal estimate once clear."""
+    from fast_worker.cli import _format_status_text
+
+    store = StateStore(tmp_path / "l8gq_headroom_gpu.sqlite3")
+    try:
+        t0 = 20000.0
+        busy_gpu_tel = NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=34.0,
+            agx_util_pct=20.0,
+            external_contenders=0,
+            active_jobs=0,
+            active_gpu_slots=0,
+            idle_cpu_cores=12.0,
+            sampled_at=t0,
+        )
+        store.register_node("m4-pro", _m4_pro_caps(), telemetry=busy_gpu_tel, now=t0)
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "vpack_trial.py"],
+                cpu_cores=4,
+                cpu_threads=4,
+                est_sec=180.0,
+            ),
+            job_id="vpack-4t",
+            now=t0,
+        )
+
+        # Above 5% threshold: admission blocked, ETA shows unknown start (not start~+0s).
+        c_blocked = store.claim_next_job("m4-pro", now=t0 + 849.0, telemetry=busy_gpu_tel)
+        assert c_blocked.job is None
+        assert store.get_node("m4-pro").reserved_strict_job_id is None
+
+        st_blocked = store.build_cluster_status(include_why=True, now=t0 + 849.0)
+        eta_blocked = st_blocked.etas["vpack-4t"]
+        assert eta_blocked["external_agx_util_pct"] == pytest.approx(20.0)
+        assert eta_blocked["external_agx_threshold_pct"] == pytest.approx(5.0)
+        txt_blocked = _format_status_text(st_blocked, include_why=True)
+        assert "start~? (waiting for GPU<5%, now 20.0%) / run~3m" in txt_blocked
+        assert "start~+0s" not in txt_blocked
+
+        # Below 5% threshold: unknown start clears back to normal estimate and job admits cleanly.
+        clear_gpu_tel = NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=34.0,
+            agx_util_pct=3.5,
+            external_contenders=0,
+            active_jobs=0,
+            active_gpu_slots=0,
+            idle_cpu_cores=12.0,
+            sampled_at=t0 + 860.0,
+        )
+        store.heartbeat_node("m4-pro", clear_gpu_tel, now=t0 + 860.0)
+        st_clear = store.build_cluster_status(include_why=True, now=t0 + 860.0)
+        eta_clear = st_clear.etas["vpack-4t"]
+        assert "external_agx_util_pct" not in eta_clear
+        assert "external_wait" not in eta_clear
+        assert eta_clear["start_eta_sec"] == pytest.approx(0.0)
+        txt_clear = _format_status_text(st_clear, include_why=True)
+        assert "start~+0s / done~+3m" in txt_clear
+
+        c_ok = store.claim_next_job("m4-pro", now=t0 + 861.0, telemetry=clear_gpu_tel)
+        assert c_ok.job is not None and c_ok.job.job_id == "vpack-4t"
+    finally:
+        store.close()
+
+
+
 
 
 
