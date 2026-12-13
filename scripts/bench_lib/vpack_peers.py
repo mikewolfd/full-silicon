@@ -4259,7 +4259,21 @@ def _build_and_eval_rabitqlib_arms(
             sym = sym_cls(dim, max_degree=32, ef_construction=64 if preset == "smoke" else 128, metric="ip", seed=42)
             sym.add(corpus, num_threads=threads)
             b_s = time.perf_counter() - t0
-            sym_b = float((dim // 2) + 32 * 4 + 16)
+            # Measure actual serialized footprint via .save() when supported;
+            # SymqgIndex inlines 32 quantized neighbor blocks + raw FP32 vectors (~8,576 B/vec at D=1024).
+            sym_b = float(dim * 4 + 32 * (dim // 8) + 32 * 4 + 16)
+            save_fn = getattr(sym, "save", None)
+            if callable(save_fn):
+                import tempfile
+
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".symqg") as tf:
+                        save_fn(tf.name)
+                        measured_bytes = Path(tf.name).stat().st_size
+                        if measured_bytes > 0:
+                            sym_b = float(measured_bytes) / float(max(1, n_docs))
+                except Exception:
+                    pass
             for ef in (32, 64, 128) if preset == "smoke" else (16, 32, 64, 128, 256):
 
                 def _search_sym(qv: np.ndarray, _obj: Any = sym, _ef: int = ef) -> np.ndarray:

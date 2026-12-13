@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+from array import array
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass
 import heapq
 import inspect
 import math
+import mmap
+import os
+from pathlib import Path
 import re
+import stat
+import struct
+import sys
+import tempfile
 import threading
 import warnings
 from typing import Any, Literal, TypeVar
 
 import numpy as np
 
+from ._bm25_maxscore_cpp import build_bm25_maxscore_blocks, get_bm25_maxscore_lib
 from .cpu_kernels import CpuBackendMode, get_cpu_bm25_lib, resolve_cpu_backend
 from .embeddings import truncate_and_normalize
 from .potas import (
@@ -37,6 +46,7 @@ from .retrieval_index import (
     _resolve_partition_calibrators,
     _validate_potas_int_arg,
     build_engine_index,
+    pack_allow_bitset,
     score_document_windows,
     validate_vector_space,
     validate_vector_space_match,
@@ -207,6 +217,370 @@ _BM25_AGG_MODE_TO_ID: dict[str, int] = {
     "mean": 3,
 }
 
+_MMAP_TEXT_MAGIC: bytes = b"FSTXT001"
+_MMAP_TEXT_VERSION: int = 1
+_MMAP_TEXT_HEADER_STRUCT = struct.Struct("<8sIIQQQQ16s")
+_MMAP_TEXT_U64_STRUCT = struct.Struct("<Q")
+_MMAP_TEXT_PAIR_U64_STRUCT = struct.Struct("<QQ")
+_MMAP_TEXT_ALIGN: int = 64
+
+
+def _align64(offset: int) -> int:
+    return (offset + (_MMAP_TEXT_ALIGN - 1)) & ~(_MMAP_TEXT_ALIGN - 1)
+
+
+class MmapTextStore(Sequence[str]):
+    """Zero-dependency, 64-byte-aligned memory-mapped UTF-8 document text store.
+
+    Stores concatenated UTF-8 text payloads and a ``uint64[N + 1]`` byte-offset
+    table in a single binary file so retrieval pipelines can lazily hydrate only
+    the top-``k`` winners in O(1) without holding all ``N`` Python strings in RAM.
+
+    Binary layout (little-endian, 64-byte aligned):
+      - ``[0..64)``: fixed 64-byte header (magic ``FSTXT001``, version ``1``,
+        flags ``0``, ``num_docs``, ``offsets_offset``, ``data_offset``,
+        ``data_bytes``, 16 zero bytes)
+      - ``[data_offset .. data_offset + data_bytes)``: concatenated UTF-8 bytes
+      - ``[offsets_offset .. offsets_offset + (num_docs + 1) * 8)``: ``uint64``
+        byte offsets relative to ``data_offset``
+    """
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        fd: int,
+        mm: mmap.mmap,
+        num_docs: int,
+        offsets_offset: int,
+        data_offset: int,
+        data_bytes: int,
+    ) -> None:
+        self._path: Path = path
+        self._fd: int | None = fd
+        self._mm: mmap.mmap | None = mm
+        self._num_docs: int = num_docs
+        self._offsets_offset: int = offsets_offset
+        self._data_offset: int = data_offset
+        self._data_bytes: int = data_bytes
+
+    @classmethod
+    def write(cls, path: str | Path, texts: Iterable[str]) -> Path:
+        """Stream ``texts`` into a 64-byte-aligned binary file atomically."""
+        if isinstance(texts, (str, bytes, bytearray)):
+            raise TypeError(
+                f"MmapTextStore.write expects an iterable of strings, got {type(texts).__name__}"
+            )
+        raw_path = Path(path).expanduser()
+        if raw_path.is_symlink():
+            raise ValueError(f"MmapTextStore path must not be a symlink: {path}")
+        if raw_path.exists() and raw_path.is_dir():
+            raise ValueError(f"MmapTextStore path is a directory: {path}")
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=".tmp_mmap_text_",
+                suffix=".bin",
+                dir=str(raw_path.parent),
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                data_offset = _MMAP_TEXT_HEADER_STRUCT.size  # 64 bytes
+                fh.write(b"\x00" * data_offset)
+
+                offsets = array("Q", [0])
+                cur_off = 0
+                for raw_text in texts:
+                    encoded = str(raw_text).encode("utf-8")
+                    if encoded:
+                        fh.write(encoded)
+                        cur_off += len(encoded)
+                    offsets.append(cur_off)
+
+                num_docs = len(offsets) - 1
+                data_bytes = cur_off
+                data_end = data_offset + data_bytes
+                offsets_offset = _align64(data_end)
+                if offsets_offset > data_end:
+                    fh.write(b"\x00" * (offsets_offset - data_end))
+
+                if sys.byteorder != "little":
+                    offsets.byteswap()
+                fh.write(offsets.tobytes())
+
+                file_end = offsets_offset + (num_docs + 1) * 8
+                aligned_end = _align64(file_end)
+                if aligned_end > file_end:
+                    fh.write(b"\x00" * (aligned_end - file_end))
+
+                fh.seek(0)
+                fh.write(
+                    _MMAP_TEXT_HEADER_STRUCT.pack(
+                        _MMAP_TEXT_MAGIC,
+                        _MMAP_TEXT_VERSION,
+                        0,
+                        num_docs,
+                        offsets_offset,
+                        data_offset,
+                        data_bytes,
+                        b"\x00" * 16,
+                    )
+                )
+                fh.flush()
+            if raw_path.is_symlink():
+                raise ValueError(f"MmapTextStore path must not be a symlink: {path}")
+            os.replace(tmp_path, raw_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return raw_path
+
+    @classmethod
+    def open(cls, path: str | Path) -> MmapTextStore:
+        """Open a binary text store with symlink rejection and strict bounds checks."""
+        raw_path = Path(path).expanduser()
+        if raw_path.is_symlink():
+            raise ValueError(f"MmapTextStore path must not be a symlink: {path}")
+
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(raw_path), open_flags)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62):
+                raise ValueError(f"MmapTextStore path must not be a symlink: {path}") from exc
+            raise
+
+        mm: mmap.mmap | None = None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"MmapTextStore path is not a regular file: {path}")
+            file_size = int(st.st_size)
+            if file_size < _MMAP_TEXT_HEADER_STRUCT.size:
+                raise ValueError(
+                    f"MmapTextStore file is truncated ({file_size} bytes): {path}"
+                )
+
+            mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            madv_random = getattr(mmap, "MADV_RANDOM", None)
+            madvise_fn = getattr(mm, "madvise", None)
+            if madv_random is not None and callable(madvise_fn):
+                try:
+                    madvise_fn(madv_random)
+                except (OSError, ValueError):
+                    pass
+
+            mm_len = len(mm)
+            (
+                magic,
+                version,
+                flags,
+                num_docs,
+                offsets_offset,
+                data_offset,
+                data_bytes,
+                reserved,
+            ) = _MMAP_TEXT_HEADER_STRUCT.unpack_from(mm, 0)
+
+            if magic != _MMAP_TEXT_MAGIC:
+                raise ValueError(f"Invalid MmapTextStore magic header in {path}")
+            if version != _MMAP_TEXT_VERSION:
+                raise ValueError(
+                    f"Unsupported MmapTextStore version {version} (expected {_MMAP_TEXT_VERSION})"
+                )
+            if flags != 0 or reserved != b"\x00" * 16:
+                raise ValueError(f"Invalid MmapTextStore header flags/reserved bytes in {path}")
+            if offsets_offset < _MMAP_TEXT_HEADER_STRUCT.size or (offsets_offset % _MMAP_TEXT_ALIGN) != 0:
+                raise ValueError(
+                    f"MmapTextStore offsets_offset ({offsets_offset}) must be >= 64 and 64-byte aligned"
+                )
+            if data_offset < _MMAP_TEXT_HEADER_STRUCT.size or (data_offset % _MMAP_TEXT_ALIGN) != 0:
+                raise ValueError(
+                    f"MmapTextStore data_offset ({data_offset}) must be >= 64 and 64-byte aligned"
+                )
+
+            offsets_bytes = (num_docs + 1) * 8
+            if data_offset + data_bytes > mm_len:
+                raise ValueError(
+                    f"MmapTextStore payload range [{data_offset}, {data_offset + data_bytes}) "
+                    f"exceeds file size {mm_len}"
+                )
+            if offsets_offset + offsets_bytes > mm_len:
+                raise ValueError(
+                    f"MmapTextStore offset table [{offsets_offset}, {offsets_offset + offsets_bytes}) "
+                    f"exceeds file size {mm_len}"
+                )
+            if not (
+                (data_offset + data_bytes <= offsets_offset)
+                or (offsets_offset + offsets_bytes <= data_offset)
+            ):
+                raise ValueError("MmapTextStore payload and offset table sections overlap")
+
+            first_off = _MMAP_TEXT_U64_STRUCT.unpack_from(mm, offsets_offset)[0]
+            last_off = _MMAP_TEXT_U64_STRUCT.unpack_from(mm, offsets_offset + num_docs * 8)[0]
+            if first_off != 0 or last_off != data_bytes:
+                raise ValueError(
+                    f"Corrupt MmapTextStore offset sentinels (first={first_off}, last={last_off}, "
+                    f"expected 0..{data_bytes})"
+                )
+
+            return cls(
+                path=raw_path,
+                fd=fd,
+                mm=mm,
+                num_docs=int(num_docs),
+                offsets_offset=int(offsets_offset),
+                data_offset=int(data_offset),
+                data_bytes=int(data_bytes),
+            )
+        except Exception:
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def closed(self) -> bool:
+        return self._mm is None
+
+    def __len__(self) -> int:
+        return self._num_docs
+
+    def __getitem__(self, idx: int | slice) -> Any:
+        mm = self._mm
+        if mm is None:
+            raise ValueError("I/O operation on closed MmapTextStore")
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(self._num_docs))]
+        if isinstance(idx, (bool, np.bool_)) or not isinstance(idx, (int, np.integer)):
+            raise TypeError(
+                f"MmapTextStore indices must be integers or slices, got {type(idx).__name__}"
+            )
+        i = int(idx)
+        if i < 0:
+            i += self._num_docs
+        if i < 0 or i >= self._num_docs:
+            raise IndexError(
+                f"MmapTextStore index {idx} out of range for {self._num_docs} documents"
+            )
+        start, end = _MMAP_TEXT_PAIR_U64_STRUCT.unpack_from(mm, self._offsets_offset + (i << 3))
+        if end < start or end > self._data_bytes:
+            raise ValueError(
+                f"Corrupt MmapTextStore offsets for doc {i}: [{start}, {end}) "
+                f"outside [0, {self._data_bytes}]"
+            )
+        if start == end:
+            return ""
+        return mm[self._data_offset + start : self._data_offset + end].decode("utf-8")
+
+    def close(self) -> None:
+        """Close the underlying mmap and file descriptor (idempotent)."""
+        mm = self._mm
+        fd = self._fd
+        self._mm = None
+        self._fd = None
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> MmapTextStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        state = "closed" if self.closed else "open"
+        return f"MmapTextStore(path={str(self._path)!r}, num_docs={self._num_docs}, state={state!r})"
+
+
+class _DefaultDocIds(Sequence[str]):
+    """Zero-RAM lazy default ``doc_ids`` sequence yielding ``str(i)`` on demand."""
+
+    __slots__ = ("_num_docs",)
+
+    def __init__(self, num_docs: int) -> None:
+        self._num_docs = int(num_docs)
+
+    def __len__(self) -> int:
+        return self._num_docs
+
+    def __getitem__(self, idx: int | slice) -> Any:
+        if isinstance(idx, slice):
+            return tuple(str(i) for i in range(*idx.indices(self._num_docs)))
+        if isinstance(idx, (bool, np.bool_)) or not isinstance(idx, (int, np.integer)):
+            raise TypeError(f"doc_ids indices must be integers or slices, got {type(idx).__name__}")
+        i = int(idx)
+        if i < 0:
+            i += self._num_docs
+        if i < 0 or i >= self._num_docs:
+            raise IndexError(f"doc_ids index {idx} out of range for {self._num_docs} documents")
+        return str(i)
+
+
+def _resolve_bm25_allow_bitset(
+    *,
+    allow_bitset: np.ndarray | None,
+    allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None,
+    allow_mask: np.ndarray | None,
+    num_docs: int,
+) -> np.ndarray | None:
+    n_spec = sum(x is not None for x in (allow_bitset, allow_ids, allow_mask))
+    if n_spec > 1:
+        raise ValueError("Specify at most one of allow_bitset, allow_ids, or allow_mask")
+    if allow_ids is not None or allow_mask is not None:
+        words, _ = _resolve_allow_filter(allow_ids, allow_mask, num_docs)
+        return words
+    if allow_bitset is None:
+        return None
+    arr = np.asarray(allow_bitset)
+    if arr.ndim != 1 or arr.dtype != np.uint64:
+        raise ValueError(
+            f"allow_bitset must be a 1D uint64 array, got shape={arr.shape}, dtype={arr.dtype}"
+        )
+    return np.ascontiguousarray(arr, dtype=np.uint64)
+
+
+def _unpack_bm25_allow_bitset(bitset: np.ndarray, num_docs: int) -> np.ndarray:
+    if num_docs <= 0 or bitset.size == 0:
+        return np.zeros((max(0, num_docs),), dtype=np.bool_)
+    needed_words = (num_docs + 63) // 64
+    take_words = min(int(bitset.size), needed_words)
+    raw_bytes = np.ascontiguousarray(bitset[:take_words], dtype="<u8").view(np.uint8)
+    bits = np.unpackbits(raw_bytes, bitorder="little")
+    if bits.size >= num_docs:
+        return bits[:num_docs].astype(np.bool_, copy=False)
+    mask = np.zeros((num_docs,), dtype=np.bool_)
+    mask[: bits.size] = bits.astype(np.bool_, copy=False)
+    return mask
+
 
 class BM25Index:
     """Fast CSR-packed Okapi/Lucene BM25 lexical index with C++ sparse/Block-Max WAND and multi-window kernels."""
@@ -363,30 +737,50 @@ class BM25Index:
         )
         self.idf = idf
 
-        if self.doc_offsets is None and self.vocab_size > 0 and n_windows > 0:
-            eff_be, lib = get_cpu_bm25_lib(cpu_backend=self.cpu_backend)
-            self.resolved_cpu_backend = eff_be
-            if lib is not None:
-                n_blocks = int(np.sum((dfs.astype(np.int64) + self._block_size - 1) // self._block_size))
-                term_blk_offsets = np.empty((self.vocab_size + 1,), dtype=np.int64)
-                blk_max_doc = np.empty((max(1, n_blocks),), dtype=np.int32)
-                blk_max_score = np.empty((max(1, n_blocks),), dtype=np.float32)
-                term_max_score = np.empty((self.vocab_size,), dtype=np.float32)
-                lib.fast_cpu_bm25_build_blocks(
-                    self._term_offsets.ctypes.data,
-                    self._posting_doc_ids.ctypes.data,
-                    self._posting_scores.ctypes.data,
-                    int(self.vocab_size),
-                    int(self._block_size),
-                    term_blk_offsets.ctypes.data,
-                    blk_max_doc.ctypes.data,
-                    blk_max_score.ctypes.data,
-                    term_max_score.ctypes.data,
+        if self.vocab_size > 0 and n_windows > 0:
+            eff_be, ms_lib = get_bm25_maxscore_lib(cpu_backend=self.cpu_backend)
+            if ms_lib is not None:
+                self.resolved_cpu_backend = eff_be
+                (
+                    self._term_blk_offsets,
+                    self._blk_max_doc,
+                    self._blk_max_score,
+                    self._term_max_score,
+                ) = build_bm25_maxscore_blocks(
+                    ms_lib,
+                    self._term_offsets,
+                    self._posting_doc_ids,
+                    self._posting_scores,
+                    block_size=self._block_size,
                 )
-                self._term_blk_offsets = term_blk_offsets
-                self._blk_max_doc = blk_max_doc
-                self._blk_max_score = blk_max_score
-                self._term_max_score = term_max_score
+            elif self.cpu_backend != "numpy":
+                eff_be, legacy_lib = get_cpu_bm25_lib(cpu_backend=self.cpu_backend)
+                self.resolved_cpu_backend = eff_be
+                if legacy_lib is not None and self.doc_offsets is None:
+                    n_blocks = int(
+                        np.sum((dfs.astype(np.int64) + self._block_size - 1) // self._block_size)
+                    )
+                    term_blk_offsets = np.empty((self.vocab_size + 1,), dtype=np.int64)
+                    blk_max_doc = np.empty((max(1, n_blocks),), dtype=np.int32)
+                    blk_max_score = np.empty((max(1, n_blocks),), dtype=np.float32)
+                    term_max_score = np.empty((self.vocab_size,), dtype=np.float32)
+                    legacy_lib.fast_cpu_bm25_build_blocks(
+                        self._term_offsets.ctypes.data,
+                        self._posting_doc_ids.ctypes.data,
+                        self._posting_scores.ctypes.data,
+                        int(self.vocab_size),
+                        int(self._block_size),
+                        term_blk_offsets.ctypes.data,
+                        blk_max_doc.ctypes.data,
+                        blk_max_score.ctypes.data,
+                        term_max_score.ctypes.data,
+                    )
+                    self._term_blk_offsets = term_blk_offsets
+                    self._blk_max_doc = blk_max_doc
+                    self._blk_max_score = blk_max_score
+                    self._term_max_score = term_max_score
+            else:
+                self.resolved_cpu_backend = eff_be
 
     def tokenize(self, text: str) -> list[str]:
         """Tokenize a single string using the configured tokenizer and filters."""
@@ -482,6 +876,9 @@ class BM25Index:
         positive_only: bool = False,
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
+        allow_bitset: np.ndarray | None = None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string)."""
         eff_k_req = _validate_positive_int(k, "k")
@@ -492,19 +889,29 @@ class BM25Index:
         if not math.isfinite(eff_alpha):
             raise ValueError(f"hybrid_alpha must be finite, got {eff_alpha!r}")
 
+        eff_bitset = _resolve_bm25_allow_bitset(
+            allow_bitset=allow_bitset,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+            num_docs=self.num_docs,
+        )
+
         was_single = isinstance(queries, str)
         q_list = [queries] if was_single else list(queries)
         q_n = len(q_list)
 
-        if q_n == 0 or self.num_docs == 0:
+        if q_n == 0 or self.num_docs == 0 or (eff_bitset is not None and eff_bitset.size == 0):
             empty_i = np.full((q_n, eff_k_req), -1, dtype=np.int32)
             empty_s = np.full((q_n, eff_k_req), -1e30, dtype=np.float32)
             return (empty_i[0], empty_s[0]) if was_single else (empty_i, empty_s)
 
-        if self.vocab_size > 0 and self.num_windows > 0:
-            eff_be, lib = get_cpu_bm25_lib(cpu_backend=self.cpu_backend)
+        if self.vocab_size > 0 and self.num_windows > 0 and self.cpu_backend != "numpy":
+            eff_be, ms_lib = get_bm25_maxscore_lib(cpu_backend=self.cpu_backend)
+            legacy_lib = None
+            if ms_lib is None:
+                eff_be, legacy_lib = get_cpu_bm25_lib(cpu_backend=self.cpu_backend)
             self.resolved_cpu_backend = eff_be
-            if lib is not None:
+            if ms_lib is not None or legacy_lib is not None:
                 q_offsets = np.zeros((q_n + 1,), dtype=np.int64)
                 tids_list: list[int] = []
                 tfs_list: list[float] = []
@@ -533,37 +940,71 @@ class BM25Index:
                 out_idx = np.empty((q_n, eff_k_req), dtype=np.int32)
                 out_sc = np.empty((q_n, eff_k_req), dtype=np.float32)
                 has_blocks = (
-                    self.doc_offsets is None
-                    and self._term_blk_offsets is not None
+                    self._term_blk_offsets is not None
                     and self._blk_max_doc is not None
                     and self._blk_max_score is not None
                     and self._term_max_score is not None
                 )
-                lib.fast_cpu_bm25_topk(
-                    self._term_offsets.ctypes.data,
-                    self._posting_doc_ids.ctypes.data,
-                    self._posting_scores.ctypes.data,
-                    self._term_blk_offsets.ctypes.data if has_blocks else 0,
-                    self._blk_max_doc.ctypes.data if has_blocks else 0,
-                    self._blk_max_score.ctypes.data if has_blocks else 0,
-                    self._term_max_score.ctypes.data if has_blocks else 0,
-                    self.doc_offsets.ctypes.data if self.doc_offsets is not None else 0,
-                    self._window_to_doc.ctypes.data if self._window_to_doc is not None else 0,
-                    int(self.num_windows),
-                    int(self.num_docs),
-                    int(self._block_size),
-                    int(_BM25_AGG_MODE_TO_ID[eff_agg]),
-                    float(eff_alpha),
-                    1 if positive_only else 0,
-                    int(q_n),
-                    q_offsets.ctypes.data,
-                    q_tids.ctypes.data if q_tids.size else 0,
-                    q_tfs.ctypes.data if q_tfs.size else 0,
-                    int(eff_k_req),
-                    int(self.max_threads),
-                    out_idx.ctypes.data,
-                    out_sc.ctypes.data,
-                )
+                bs_ptr = eff_bitset.ctypes.data if eff_bitset is not None else 0
+                bs_words = int(eff_bitset.size) if eff_bitset is not None else 0
+                if ms_lib is not None:
+                    ms_lib.fast_cpu_bm25_maxscore_topk_filtered(
+                        self._term_offsets.ctypes.data,
+                        self._posting_doc_ids.ctypes.data,
+                        self._posting_scores.ctypes.data,
+                        self._term_blk_offsets.ctypes.data if has_blocks else 0,
+                        self._blk_max_doc.ctypes.data if has_blocks else 0,
+                        self._blk_max_score.ctypes.data if has_blocks else 0,
+                        self._term_max_score.ctypes.data if has_blocks else 0,
+                        self.doc_offsets.ctypes.data if self.doc_offsets is not None else 0,
+                        self._window_to_doc.ctypes.data if self._window_to_doc is not None else 0,
+                        int(self.num_windows),
+                        int(self.num_docs),
+                        int(self._block_size),
+                        int(_BM25_AGG_MODE_TO_ID[eff_agg]),
+                        float(eff_alpha),
+                        1 if positive_only else 0,
+                        int(q_n),
+                        q_offsets.ctypes.data,
+                        q_tids.ctypes.data if q_tids.size else 0,
+                        q_tfs.ctypes.data if q_tfs.size else 0,
+                        int(eff_k_req),
+                        int(self.max_threads),
+                        bs_ptr,
+                        bs_words,
+                        out_idx.ctypes.data,
+                        out_sc.ctypes.data,
+                    )
+                else:
+                    assert legacy_lib is not None
+                    has_flat_blocks = has_blocks and self.doc_offsets is None
+                    legacy_lib.fast_cpu_bm25_topk_filtered(
+                        self._term_offsets.ctypes.data,
+                        self._posting_doc_ids.ctypes.data,
+                        self._posting_scores.ctypes.data,
+                        self._term_blk_offsets.ctypes.data if has_flat_blocks else 0,
+                        self._blk_max_doc.ctypes.data if has_flat_blocks else 0,
+                        self._blk_max_score.ctypes.data if has_flat_blocks else 0,
+                        self._term_max_score.ctypes.data if has_flat_blocks else 0,
+                        self.doc_offsets.ctypes.data if self.doc_offsets is not None else 0,
+                        self._window_to_doc.ctypes.data if self._window_to_doc is not None else 0,
+                        int(self.num_windows),
+                        int(self.num_docs),
+                        int(self._block_size),
+                        int(_BM25_AGG_MODE_TO_ID[eff_agg]),
+                        float(eff_alpha),
+                        1 if positive_only else 0,
+                        int(q_n),
+                        q_offsets.ctypes.data,
+                        q_tids.ctypes.data if q_tids.size else 0,
+                        q_tfs.ctypes.data if q_tfs.size else 0,
+                        int(eff_k_req),
+                        int(self.max_threads),
+                        bs_ptr,
+                        bs_words,
+                        out_idx.ctypes.data,
+                        out_sc.ctypes.data,
+                    )
                 return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
 
         scores = self.score_all(q_list, agg=agg, hybrid_alpha=hybrid_alpha)
@@ -571,42 +1012,57 @@ class BM25Index:
         out_sc = np.full((q_n, eff_k_req), -1e30, dtype=np.float32)
         doc_ids = np.arange(self.num_docs, dtype=np.int32)
         eff_k = min(eff_k_req, self.num_docs)
+        allow_bool = (
+            _unpack_bm25_allow_bitset(eff_bitset, self.num_docs)
+            if eff_bitset is not None
+            else None
+        )
 
         for qi in range(q_n):
             row = scores[qi]
-            if positive_only:
-                pos_mask = row > np.float32(0.0)
-                pos_ids = doc_ids[pos_mask]
-                if pos_ids.size == 0:
+            if positive_only or allow_bool is not None:
+                mask = allow_bool.copy() if allow_bool is not None else np.ones((self.num_docs,), dtype=np.bool_)
+                if positive_only:
+                    mask &= row > np.float32(0.0)
+                cand_ids = doc_ids[mask]
+                if cand_ids.size == 0:
                     continue
-                pos_sc = row[pos_mask]
-                take = min(eff_k, int(pos_ids.size))
-                if take < int(pos_ids.size):
-                    part = np.argpartition(-pos_sc, take - 1)[:take]
-                    sub_sc = pos_sc[part]
-                    sub_id = pos_ids[part]
-                    order = np.lexsort((sub_id, -sub_sc))
-                else:
-                    sub_sc = pos_sc
-                    sub_id = pos_ids
-                    order = np.lexsort((sub_id, -sub_sc))
-                out_idx[qi, :take] = sub_id[order]
-                out_sc[qi, :take] = sub_sc[order]
+                cand_sc = row[mask]
+                take = min(eff_k, int(cand_ids.size))
+                order = np.lexsort((cand_ids, -cand_sc))[:take]
+                out_idx[qi, :take] = cand_ids[order]
+                out_sc[qi, :take] = cand_sc[order]
                 continue
 
-            if eff_k < self.num_docs:
-                part = np.argpartition(-row, eff_k - 1)[:eff_k]
-                sub_sc = row[part]
-                sub_id = doc_ids[part]
-                order = np.lexsort((sub_id, -sub_sc))
-                out_idx[qi, :eff_k] = sub_id[order]
-                out_sc[qi, :eff_k] = sub_sc[order]
-            else:
-                order = np.lexsort((doc_ids, -row))[:eff_k]
-                out_idx[qi, :eff_k] = doc_ids[order]
-                out_sc[qi, :eff_k] = row[order]
+            order = np.lexsort((doc_ids, -row))[:eff_k]
+            out_idx[qi, :eff_k] = doc_ids[order]
+            out_sc[qi, :eff_k] = row[order]
 
         return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
+
+    def search_filtered(
+        self,
+        queries: str | Sequence[str],
+        k: int = 10,
+        *,
+        allow_bitset: np.ndarray | None = None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+        positive_only: bool = False,
+        agg: WindowAgg | None = None,
+        hybrid_alpha: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Filtered top-``k`` BM25 search with bitset word-skipping."""
+        return self.search(
+            queries,
+            k=k,
+            positive_only=positive_only,
+            agg=agg,
+            hybrid_alpha=hybrid_alpha,
+            allow_bitset=allow_bitset,
+            allow_ids=allow_ids,
+            allow_mask=allow_mask,
+        )
 
 
 def rrf_fuse(
@@ -2334,7 +2790,7 @@ class HybridRetrievalPipeline:
         potas_candidate_k: int | None = None,
         potas_update_state: bool = True,
         dense_partition_query_vector_spaces: Sequence[str | None] | None = None,
-        doc_texts: Sequence[str] | None = None,
+        doc_texts: Sequence[str] | MmapTextStore | Callable[[int], str] | None = None,
         doc_ids: Sequence[str] | None = None,
         doc_titles: Sequence[str] | None = None,
         doc_headers: Sequence[str] | None = None,
@@ -2561,8 +3017,12 @@ class HybridRetrievalPipeline:
         if reranker_factory is not None and not callable(reranker_factory):
             raise TypeError("`reranker_factory` must be callable")
 
-        if doc_texts is not None and len(doc_texts) != n_docs:
-            raise ValueError(f"doc_texts length ({len(doc_texts)}) != num_docs ({n_docs})")
+        if doc_texts is not None:
+            if isinstance(doc_texts, MmapTextStore) or not callable(doc_texts):
+                if len(doc_texts) != n_docs:
+                    raise ValueError(f"doc_texts length ({len(doc_texts)}) != num_docs ({n_docs})")
+            elif isinstance(doc_texts, Sized) and len(doc_texts) != n_docs:
+                raise ValueError(f"doc_texts length ({len(doc_texts)}) != num_docs ({n_docs})")
         if doc_ids is not None and len(doc_ids) != n_docs:
             raise ValueError(f"doc_ids length ({len(doc_ids)}) != num_docs ({n_docs})")
         if doc_titles is not None and len(doc_titles) != n_docs:
@@ -2593,19 +3053,31 @@ class HybridRetrievalPipeline:
         )
         self.bm25_index: BM25Index = bm25_index
         self._num_docs: int = n_docs
-        self.doc_texts: tuple[str, ...] | None = (
-            tuple(str(t) for t in doc_texts) if doc_texts is not None else None
+        self.doc_texts: tuple[str, ...] | MmapTextStore | Callable[[int], str] | None
+        if doc_texts is None:
+            self.doc_texts = None
+        elif isinstance(doc_texts, MmapTextStore) or callable(doc_texts):
+            self.doc_texts = doc_texts
+        else:
+            self.doc_texts = tuple(str(t) for t in doc_texts)
+        self.doc_ids: Sequence[str] = (
+            doc_ids
+            if isinstance(doc_ids, MmapTextStore)
+            else (
+                tuple(str(d) for d in doc_ids)
+                if doc_ids is not None
+                else _DefaultDocIds(n_docs)
+            )
         )
-        self.doc_ids: tuple[str, ...] = (
-            tuple(str(d) for d in doc_ids)
-            if doc_ids is not None
-            else tuple(str(i) for i in range(n_docs))
+        self.doc_titles: Sequence[str] | None = (
+            doc_titles
+            if isinstance(doc_titles, MmapTextStore)
+            else (tuple(str(t) for t in doc_titles) if doc_titles is not None else None)
         )
-        self.doc_titles: tuple[str, ...] | None = (
-            tuple(str(t) for t in doc_titles) if doc_titles is not None else None
-        )
-        self.doc_headers: tuple[str, ...] | None = (
-            tuple(str(h) for h in doc_headers) if doc_headers is not None else None
+        self.doc_headers: Sequence[str] | None = (
+            doc_headers
+            if isinstance(doc_headers, MmapTextStore)
+            else (tuple(str(h) for h in doc_headers) if doc_headers is not None else None)
         )
 
         self.rrf_k: float = eff_rrf_k
@@ -2797,7 +3269,7 @@ class HybridRetrievalPipeline:
     @classmethod
     def from_corpus(
         cls,
-        doc_texts: Sequence[str],
+        doc_texts: Sequence[str] | MmapTextStore,
         *,
         vectors: np.ndarray | CompactRetrievalIndex | None = None,
         encoder: Any | None = None,
@@ -3640,6 +4112,7 @@ class HybridRetrievalPipeline:
         agg: WindowAgg | None,
         hybrid_alpha: float | None,
         allowed_docs: np.ndarray | None,
+        allow_bitset: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         if allowed_docs is None or int(allowed_docs.size) == self.num_docs:
             return self.bm25_index.search(
@@ -3650,28 +4123,24 @@ class HybridRetrievalPipeline:
                 hybrid_alpha=hybrid_alpha,
             )
         q_n = len(q_list)
-        out_idx = np.full((q_n, k), -1, dtype=np.int32)
-        out_sc = np.full((q_n, k), np.float32(-1e30), dtype=np.float32)
         if q_n == 0 or int(allowed_docs.size) == 0:
-            return out_idx, out_sc
-        scores = self.bm25_index.score_all(q_list, agg=agg, hybrid_alpha=hybrid_alpha)
-        for qi in range(q_n):
-            sub_sc = scores[qi, allowed_docs]
-            if positive_only:
-                pos = sub_sc > np.float32(0.0)
-                cand_ids = allowed_docs[pos]
-                cand_sc = sub_sc[pos]
-            else:
-                cand_ids = allowed_docs
-                cand_sc = sub_sc
-            take = min(int(k), int(cand_ids.size))
-            if take > 0:
-                top_ids, top_vals = _exact_topk_row(cand_sc, cand_ids, take)
-                n_fill = int(top_ids.size)
-                if n_fill > 0:
-                    out_idx[qi, :n_fill] = top_ids
-                    out_sc[qi, :n_fill] = top_vals
-        return out_idx, out_sc
+            return (
+                np.full((q_n, k), -1, dtype=np.int32),
+                np.full((q_n, k), np.float32(-1e30), dtype=np.float32),
+            )
+        eff_bitset = (
+            allow_bitset
+            if allow_bitset is not None
+            else pack_allow_bitset(allowed_docs, self.num_docs)
+        )
+        return self.bm25_index.search(
+            q_list,
+            k=k,
+            positive_only=positive_only,
+            agg=agg,
+            hybrid_alpha=hybrid_alpha,
+            allow_bitset=eff_bitset,
+        )
 
     def _resolve_mode(
         self, mode: RetrievalMode
@@ -3707,6 +4176,16 @@ class HybridRetrievalPipeline:
             )
         return eff
 
+    def _get_doc_text(self, doc_idx: int) -> str:
+        texts = self.doc_texts
+        assert texts is not None
+        idx = int(doc_idx)
+        if isinstance(texts, MmapTextStore):
+            return texts[idx]
+        if callable(texts):
+            return str(texts(idx))
+        return texts[idx]
+
     def _build_laya_candidates(
         self,
         doc_indices: Sequence[int],
@@ -3714,7 +4193,7 @@ class HybridRetrievalPipeline:
         deduplicate_labels: bool,
     ) -> list[dict[str, Any]]:
         assert self.doc_texts is not None
-        n_docs = len(self.doc_texts)
+        n_docs = self._num_docs
         candidates: list[dict[str, Any]] = []
         for doc_idx in doc_indices:
             doc_id = self.doc_ids[doc_idx]
@@ -3727,7 +4206,7 @@ class HybridRetrievalPipeline:
                 "id": doc_id,
                 "doc_idx": int(doc_idx),
                 "label": label,
-                "definition": self.doc_texts[doc_idx],
+                "definition": self._get_doc_text(doc_idx),
             }
             if self.doc_headers is not None:
                 card["header"] = self.doc_headers[doc_idx]
@@ -3739,7 +4218,7 @@ class HybridRetrievalPipeline:
                         else (self.doc_ids[doc_idx - 1].split("#", 1)[0] == doc_id.split("#", 1)[0])
                     )
                     if prev_same:
-                        card["prev_text"] = self.doc_texts[doc_idx - 1][-self.neighbor_context_chars :]
+                        card["prev_text"] = self._get_doc_text(doc_idx - 1)[-self.neighbor_context_chars :]
                 if doc_idx + 1 < n_docs:
                     next_same = (
                         self.doc_titles[doc_idx + 1] == self.doc_titles[doc_idx]
@@ -3747,7 +4226,7 @@ class HybridRetrievalPipeline:
                         else (self.doc_ids[doc_idx + 1].split("#", 1)[0] == doc_id.split("#", 1)[0])
                     )
                     if next_same:
-                        card["next_text"] = self.doc_texts[doc_idx + 1][: self.neighbor_context_chars]
+                        card["next_text"] = self._get_doc_text(doc_idx + 1)[: self.neighbor_context_chars]
             candidates.append(card)
         return candidates
 
@@ -4143,9 +4622,10 @@ class HybridRetrievalPipeline:
         )
 
         global_bool_mask: np.ndarray | None = None
+        allow_bitset: np.ndarray | None = None
         allowed_docs: np.ndarray | None = None
         if allow_ids is not None or allow_mask is not None:
-            _, allowed_docs = _resolve_allow_filter(allow_ids, allow_mask, self.num_docs)
+            allow_bitset, allowed_docs = _resolve_allow_filter(allow_ids, allow_mask, self.num_docs)
             assert allowed_docs is not None
             if isinstance(allow_mask, np.ndarray) and allow_mask.dtype == np.bool_:
                 global_bool_mask = np.ascontiguousarray(allow_mask, dtype=np.bool_)
@@ -4539,6 +5019,7 @@ class HybridRetrievalPipeline:
                 agg=eff_agg,
                 hybrid_alpha=eff_alpha,
                 allowed_docs=allowed_docs,
+                allow_bitset=allow_bitset,
             )
             if collect_details:
                 for qi in range(q_n):
@@ -4853,6 +5334,7 @@ class HybridRetrievalPipeline:
             agg=eff_agg,
             hybrid_alpha=eff_alpha,
             allowed_docs=allowed_docs,
+            allow_bitset=allow_bitset,
         )
 
         # Pareto margin + Dense/BM25 rank-1 consensus rerank bypass (fs-83k9):
@@ -5279,6 +5761,7 @@ __all__ = [
     "GenRMRerankFusion",
     "HybridRetrievalPipeline",
     "HybridSearchHit",
+    "MmapTextStore",
     "RetrievalMode",
     "VALID_FUSION_MODES",
     "VALID_GENRM_MODES",

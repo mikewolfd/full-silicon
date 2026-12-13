@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from typing import Any, Literal
 
 import numpy as np
@@ -43,6 +44,89 @@ def unpack_nibbles_u32(packed_u32: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(c.reshape(*w.shape[:-1], n_words * 8), dtype=np.uint8)
 
 
+def quantize_sigma_u8(sigma_f32: np.ndarray) -> tuple[np.ndarray, float]:
+    """Conservatively ceil-quantize per-vector residual norms `sigma_i` into `1 B/vec` `uint8`.
+
+    Returns `(sigma_u8, sigma_scale)` with `sigma_u8[i] * sigma_scale >= sigma_f32[i]`
+    (up to FP32 rounding) for all finite non-negative inputs. Used as the scale parameter for
+    calibrated probabilistic `z * sigma` early-exit upper bounds (NOT a deterministic worst-case
+    exactness guarantee).
+    """
+    arr = np.asarray(sigma_f32, dtype=np.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"Expected 1D sigma_f32 array, got shape {arr.shape}")
+    if arr.size == 0:
+        return np.empty((0,), dtype=np.uint8), 0.0
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("sigma_f32 contains non-finite values")
+    arr_pos = np.maximum(arr, np.float32(0.0))
+    sigma_max = float(np.max(arr_pos))
+    if sigma_max <= 0.0:
+        return np.zeros(arr_pos.shape, dtype=np.uint8), 0.0
+    scale = sigma_max / 255.0
+    q = np.clip(np.ceil(arr_pos.astype(np.float64) / scale), 0.0, 255.0).astype(np.uint8)
+    return np.ascontiguousarray(q, dtype=np.uint8), float(scale)
+
+
+def compute_pq4d_residual_sigma(
+    x_c_rot: np.ndarray,
+    codebook_f32: np.ndarray,
+    codes_u32: np.ndarray,
+    scale_bias_f16: np.ndarray | None = None,
+    *,
+    chunk_vecs: int = 4096,
+) -> np.ndarray:
+    """Compute exact per-vector PQ4D residual scale `sigma_i = ||x - s_unb * d_hat||_2 / sqrt(D - 1)`.
+
+    Inputs `x_c_rot` are centered, FWHT-rotated `[N, D]` float32 vectors matching `codes_u32`
+    (`[N, D // 32] uint32`) and `codebook_f32` (`[16, 4] float32`). When `scale_bias_f16`
+    (`[N, 2] float16`) is supplied, uses the stored FP16 `s_unb` rescaling and assigns `sigma_i = 0`
+    to zero-vector sentinel rows (`bias > 0`, where Stage-1 and Stage-2 both evaluate to `0.0`).
+    Used for calibrated probabilistic `z * sigma` early-exit bounds (NOT deterministic worst-case).
+    """
+    x_arr = np.asarray(x_c_rot, dtype=np.float32)
+    if x_arr.ndim != 2:
+        raise ValueError(f"Expected 2D x_c_rot array [N, D], got shape {x_arr.shape}")
+    n_vecs, dim = int(x_arr.shape[0]), validate_v3_dim(int(x_arr.shape[1]))
+    cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
+    if cb.shape != (16, 4):
+        raise ValueError(f"codebook_f32 must have shape (16, 4), got {cb.shape}")
+    codes = np.asarray(codes_u32, dtype=np.uint32)
+    n_words = dim // 32
+    if codes.shape != (n_vecs, n_words):
+        raise ValueError(f"codes_u32 must have shape ({n_vecs}, {n_words}), got {codes.shape}")
+    sb: np.ndarray | None = None
+    if scale_bias_f16 is not None:
+        sb = np.asarray(scale_bias_f16, dtype=np.float16)
+        if sb.shape != (n_vecs, 2):
+            raise ValueError(f"scale_bias_f16 must have shape ({n_vecs}, 2), got {sb.shape}")
+    if n_vecs == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    sigma_f32 = np.empty((n_vecs,), dtype=np.float32)
+    inv_sqrt_dm1 = 1.0 / math.sqrt(float(max(1, dim - 1)))
+    cb64 = cb.astype(np.float64)
+    max_chunk = max(256, (16 << 20) // max(dim * 8, 1))
+    step = max(256, min(n_vecs, int(chunk_vecs), max_chunk))
+    for st in range(0, n_vecs, step):
+        ed = min(st + step, n_vecs)
+        x64 = x_arr[st:ed].astype(np.float64)
+        cids = unpack_nibbles_u32(codes[st:ed])
+        d_hat64 = cb64[cids].reshape(ed - st, dim)
+        if sb is not None:
+            s_chunk = sb[st:ed, 0].astype(np.float64)
+            res = x64 - s_chunk[:, None] * d_hat64
+        else:
+            res = x64 - d_hat64
+        sig = (np.sqrt(np.maximum(np.sum(res * res, axis=-1), 0.0)) * inv_sqrt_dm1).astype(np.float32)
+        if sb is not None:
+            zero_m = sb[st:ed, 1] > np.float16(0.0)
+            if bool(np.any(zero_m)):
+                sig[zero_m] = np.float32(0.0)
+        sigma_f32[st:ed] = sig
+    return sigma_f32
+
+
 def encode_pq4d_c16_with_codebook(
     vecs: np.ndarray,
     codebook_f32: np.ndarray,
@@ -54,17 +138,25 @@ def encode_pq4d_c16_with_codebook(
     normalize: bool | None = None,
     apply_fwht: bool | None = None,
     return_scale_bias: bool = True,
+    return_sigma_u8: bool = False,
     use_metal: bool | Literal["auto"] | None = "auto",
     chunk_vecs: int = 4096,
     _metal_min_rows: int = 256,
-) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
+) -> (
+    np.ndarray
+    | tuple[np.ndarray, np.ndarray]
+    | tuple[np.ndarray, np.ndarray, float]
+    | tuple[np.ndarray, np.ndarray, np.ndarray, float]
+):
     """Encode `(N, D)` vectors against a frozen `(16, 4)` codebook (+ optional frozen `mu_f32` & FWHT).
 
     When `mu_f32` is provided, defaults to `normalize=True` and `apply_fwht=True` (accepting raw
     embedding vectors for O(1)-refit incremental ingestion). When `mu_f32 is None`, defaults to
     `normalize=False` and `apply_fwht=False` (accepting pre-centered rotated vectors).
     Returns `(packed_u32 [N, D // 32], scale_bias_f16 [N, 2])` when `return_scale_bias=True`,
-    or `packed_u32` alone when `return_scale_bias=False`.
+    or `packed_u32` alone when `return_scale_bias=False`. When `return_sigma_u8=True`, appends
+    conservatively ceil-quantized `(sigma_u8 [N], sigma_scale)` for calibrated probabilistic
+    `z * sigma` early-exit rescoring.
     """
     arr = np.asarray(vecs, dtype=np.float32)
     if arr.ndim != 2:
@@ -78,6 +170,11 @@ def encode_pq4d_c16_with_codebook(
     n_words = dim // 32
     if n_vecs == 0:
         empty_codes = np.empty((0, n_words), dtype=np.uint32)
+        if return_sigma_u8:
+            empty_sig = np.empty((0,), dtype=np.uint8)
+            if return_scale_bias:
+                return empty_codes, np.empty((0, 2), dtype=np.float16), empty_sig, 0.0
+            return empty_codes, empty_sig, 0.0
         if return_scale_bias:
             return empty_codes, np.empty((0, 2), dtype=np.float16)
         return empty_codes
@@ -107,6 +204,8 @@ def encode_pq4d_c16_with_codebook(
     step = max(256, min(n_vecs, int(chunk_vecs)))
     packed_out = np.empty((n_vecs, n_words), dtype=np.uint32)
     sb_out = np.empty((n_vecs, 2), dtype=np.float16) if return_scale_bias else None
+    sigma_f32 = np.empty((n_vecs,), dtype=np.float32) if return_sigma_u8 else None
+    inv_sqrt_dm1 = 1.0 / math.sqrt(float(max(1, dim - 1)))
 
     mx = _resolve_use_metal(use_metal)
     if mx is not None and n_vecs >= _metal_min_rows:
@@ -117,6 +216,7 @@ def encode_pq4d_c16_with_codebook(
         mu_mx = mx.array(mu, dtype=mx.float32) if mu is not None else None  # guard: allow-fp32
         r1_mx = mx.array(r1, dtype=mx.float32) if r1 is not None else None  # guard: allow-fp32
         r2_mx = mx.array(r2, dtype=mx.float32) if r2 is not None else None  # guard: allow-fp32
+        inv_s_mx = mx.array(inv_sqrt_dm1, dtype=mx.float32) if return_sigma_u8 else None  # guard: allow-fp32
         for st in range(0, n_vecs, step):
             ed = min(st + step, n_vecs)
             c_n = ed - st
@@ -143,19 +243,43 @@ def encode_pq4d_c16_with_codebook(
                     s_opt,
                 )
                 b_exact = mx.clip(-0.5 * x_n2, -65504.0, 0.0)
-                sb_mx = mx.stack([s_unb.astype(mx.float16), b_exact.astype(mx.float16)], axis=-1)
-                mx.eval(pk, sb_mx)  # guard: allow-eval
+                s_f16 = s_unb.astype(mx.float16)
+                sb_mx = mx.stack([s_f16, b_exact.astype(mx.float16)], axis=-1)
+                if sigma_f32 is not None:
+                    assert inv_s_mx is not None
+                    res_mx = x_mx - s_f16.astype(mx.float32)[:, None] * d_hat  # guard: allow-fp32
+                    sig_mx = mx.sqrt(mx.maximum(mx.sum(res_mx * res_mx, axis=-1), 0.0)) * inv_s_mx
+                    mx.eval(pk, sb_mx, sig_mx)  # guard: allow-eval
+                    packed_out[st:ed] = np.array(pk, dtype=np.uint32)
+                    sb_out[st:ed] = np.array(sb_mx, dtype=np.float16)
+                    sigma_f32[st:ed] = np.array(sig_mx, dtype=np.float32)
+                else:
+                    mx.eval(pk, sb_mx)  # guard: allow-eval
+                    packed_out[st:ed] = np.array(pk, dtype=np.uint32)
+                    sb_out[st:ed] = np.array(sb_mx, dtype=np.float16)
+            elif sigma_f32 is not None:
+                assert inv_s_mx is not None
+                d_hat = mx.take(cent_mx, cid, axis=0).reshape(c_n, dim)
+                res_mx = x_mx - d_hat
+                sig_mx = mx.sqrt(mx.maximum(mx.sum(res_mx * res_mx, axis=-1), 0.0)) * inv_s_mx
+                mx.eval(pk, sig_mx)  # guard: allow-eval
                 packed_out[st:ed] = np.array(pk, dtype=np.uint32)
-                sb_out[st:ed] = np.array(sb_mx, dtype=np.float16)
+                sigma_f32[st:ed] = np.array(sig_mx, dtype=np.float32)
             else:
                 mx.eval(pk)  # guard: allow-eval
                 packed_out[st:ed] = np.array(pk, dtype=np.uint32)
+        if sigma_f32 is not None:
+            sig_u8, sig_scale = quantize_sigma_u8(sigma_f32)
+            if sb_out is not None:
+                return packed_out, sb_out, sig_u8, sig_scale
+            return packed_out, sig_u8, sig_scale
         if sb_out is not None:
             return packed_out, sb_out
         return packed_out
 
     # Pure-NumPy CPU path (reuses block dot products for zero-copy exact unbiased RaBitQ rescaling)
-    c_n2_1d = np.sum(cb.astype(np.float64) * cb.astype(np.float64), axis=-1)
+    cb64 = cb.astype(np.float64)
+    c_n2_1d = np.sum(cb64 * cb64, axis=-1)
     c_n2_np = c_n2_1d.astype(np.float32)[None, :]
     cent_t = np.ascontiguousarray(cb.T, dtype=np.float32)
     for st in range(0, n_vecs, step):
@@ -175,8 +299,9 @@ def encode_pq4d_c16_with_codebook(
         cid_flat = np.argmin(c_n2_np - np.float32(2.0) * dots_blk, axis=-1)
         cid_2d = cid_flat.astype(np.uint8).reshape(c_n, g)
         packed_out[st:ed] = pack_nibbles_u32(cid_2d)
+        x64 = x_blk.astype(np.float64) if (sb_out is not None or sigma_f32 is not None) else None
         if sb_out is not None:
-            x64 = x_blk.astype(np.float64)
+            assert x64 is not None
             x_n2 = np.sum(x64 * x64, axis=-1)
             dot_xd = dots_blk[np.arange(cid_flat.size), cid_flat].reshape(c_n, g).sum(axis=-1, dtype=np.float64)
             dh_n2 = c_n2_1d[cid_flat].reshape(c_n, g).sum(axis=-1, dtype=np.float64)
@@ -190,6 +315,22 @@ def encode_pq4d_c16_with_codebook(
             b_exact = np.clip(-0.5 * x_n2, -65504.0, 0.0)
             sb_out[st:ed, 0] = s_unb.astype(np.float16)
             sb_out[st:ed, 1] = b_exact.astype(np.float16)
+        if sigma_f32 is not None:
+            assert x64 is not None
+            d_hat64 = cb64[cid_2d].reshape(c_n, dim)
+            if sb_out is not None:
+                s_f64 = sb_out[st:ed, 0].astype(np.float64)
+                res64 = x64 - s_f64[:, None] * d_hat64
+            else:
+                res64 = x64 - d_hat64
+            sigma_f32[st:ed] = (
+                np.sqrt(np.maximum(np.sum(res64 * res64, axis=-1), 0.0)) * inv_sqrt_dm1
+            ).astype(np.float32)
+    if sigma_f32 is not None:
+        sig_u8, sig_scale = quantize_sigma_u8(sigma_f32)
+        if sb_out is not None:
+            return packed_out, sb_out, sig_u8, sig_scale
+        return packed_out, sig_u8, sig_scale
     if sb_out is not None:
         return packed_out, sb_out
     return packed_out
@@ -259,12 +400,19 @@ def fit_and_encode_pq4d_c16(
     seed: int = DEFAULT_FWHT_SEED + 1,
     use_metal: bool | Literal["auto"] | None = "auto",
     return_scale_bias: bool = False,
-) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Fit shared 4D codebook `Q[16, 4]` float32 and encode `(N, D)` -> `(codebook, packed_u32[, scale_bias_f16])`.
+    return_sigma_u8: bool = False,
+) -> (
+    tuple[np.ndarray, np.ndarray]
+    | tuple[np.ndarray, np.ndarray, np.ndarray]
+    | tuple[np.ndarray, np.ndarray, np.ndarray, float]
+    | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]
+):
+    """Fit shared 4D codebook `Q[16, 4]` float32 and encode `(N, D)` -> `(codebook, packed_u32[, scale_bias_f16][, sigma_u8, sigma_scale])`.
 
-    Returns `(codebook_f32 [16, 4], packed_u32 [N, D // 32])` by default, or a 3-tuple appending
-    unbiased RaBitQ per-vector `scale_bias_f16 [N, 2]` (`(s_unb = ||x||^2 / <x, d_hat>, -0.5 * ||x||^2)`)
-    when `return_scale_bias=True`.
+    Returns `(codebook_f32 [16, 4], packed_u32 [N, D // 32])` by default, or appends unbiased
+    RaBitQ per-vector `scale_bias_f16 [N, 2]` (`(s_unb = ||x||^2 / <x, d_hat>, -0.5 * ||x||^2)`)
+    when `return_scale_bias=True`, and conservatively ceil-quantized `(sigma_u8 [N], sigma_scale)`
+    for calibrated probabilistic `z * sigma` early-exit rescoring when `return_sigma_u8=True`.
     """
     arr = np.asarray(d_centered_rot, dtype=np.float32)
     if arr.ndim != 2:
@@ -276,6 +424,11 @@ def fit_and_encode_pq4d_c16(
     if n_vecs == 0:
         empty_cb = np.zeros((n_centroids, 4), dtype=np.float32)
         empty_codes = np.empty((0, n_words), dtype=np.uint32)
+        if return_sigma_u8:
+            empty_sig = np.empty((0,), dtype=np.uint8)
+            if return_scale_bias:
+                return empty_cb, empty_codes, np.empty((0, 2), dtype=np.float16), empty_sig, 0.0
+            return empty_cb, empty_codes, empty_sig, 0.0
         if return_scale_bias:
             return empty_cb, empty_codes, np.empty((0, 2), dtype=np.float16)
         return empty_cb, empty_codes
@@ -301,8 +454,15 @@ def fit_and_encode_pq4d_c16(
         normalize=False,
         apply_fwht=False,
         return_scale_bias=return_scale_bias,
+        return_sigma_u8=return_sigma_u8,
         use_metal=use_metal,
     )
+    if return_sigma_u8:
+        if return_scale_bias:
+            packed_out, sb_out, sig_u8, sig_scale = enc  # type: ignore[misc]
+            return cent_np, packed_out, sb_out, sig_u8, sig_scale
+        packed_out, sig_u8, sig_scale = enc  # type: ignore[misc]
+        return cent_np, packed_out, sig_u8, sig_scale
     if return_scale_bias:
         packed_out, sb_out = enc  # type: ignore[misc]
         return cent_np, packed_out, sb_out
@@ -724,6 +884,157 @@ def pq4d_c16_dense_batch_score_metal(
         threadgroup=(128, 1, 1),
     )
     return scores
+
+
+@lru_cache(maxsize=16)
+def _build_pq4d_dequant_f16_kernel(dim: int) -> Any:
+    """Fast Metal `pq4d_c16` -> FP16 dequantizer (`128 B` codebook in TG SRAM) for `TileMaxSim` MMA escape (`fs-v1z4`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    n_words = d_valid // 32
+    src = f"""
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint DIM = {d_valid}u;
+    const uint N = uint(codes_shape[0]);
+    const uint tid = thread_position_in_threadgroup.x;
+    threadgroup half cb_sh[64];
+    if (tid < 64u) cb_sh[tid] = half(codebook[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 1 thread = 1 uint32 word = 8 nibbles = 32 halfs written coalesced
+    const uint gidx = thread_position_in_grid.x;
+    const uint row = gidx / N_WORDS;
+    const uint wi = gidx % N_WORDS;
+    if (row >= N) return;
+
+    const uint w = codes[(size_t)row * N_WORDS + wi];
+    const half s = scale_bias[(size_t)row * 2u];
+    const size_t out_base = (size_t)row * DIM + wi * 32u;
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {{
+        const uint cid = (w >> (k * 4u)) & 0xFu;
+        const uint cbase = cid * 4u;
+        const size_t ob = out_base + k * 4u;
+        out_f16[ob + 0u] = cb_sh[cbase + 0u] * s;
+        out_f16[ob + 1u] = cb_sh[cbase + 1u] * s;
+        out_f16[ob + 2u] = cb_sh[cbase + 2u] * s;
+        out_f16[ob + 3u] = cb_sh[cbase + 3u] * s;
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"vpack_v3_pq4d_dequant_f16_d{d_valid}",
+        input_names=["codes", "scale_bias", "codebook"],
+        output_names=["out_f16"],
+        header=_METAL_COMMON_HEADER,
+        source=src,
+    )
+
+
+def pq4d_c16_dequant_f16_metal(
+    codes_packed_u32: Any,
+    scale_bias_f16: Any,
+    codebook_f32: Any,
+    dim: int,
+) -> Any:
+    """Dequantize `[N, D // 32]` `pq4d_c16` codes into scaled `[N, D]` float16 on Metal GPU (`fs-v1z4`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    n_rows = int(codes_packed_u32.shape[0])
+    if n_rows == 0:
+        return mx.zeros((0, d_valid), dtype=mx.float16)
+    n_words = d_valid // 32
+    kern = _build_pq4d_dequant_f16_kernel(d_valid)
+    n_tg = (n_rows * n_words + 127) // 128
+    (out_f16,) = kern(
+        inputs=[mx.contiguous(codes_packed_u32), mx.contiguous(scale_bias_f16), mx.contiguous(codebook_f32)],
+        output_shapes=[(n_rows, d_valid)],
+        output_dtypes=[mx.float16],
+        grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+    )
+    return out_f16
+
+
+def pq4d_c16_dense_mma_topk_metal(
+    q_c_rot: Any,
+    q_const: Any,
+    codebook_f32: Any,
+    codes_packed_u32: Any,
+    scale_bias_f16: Any,
+    *,
+    k: int,
+    chunk_bytes: int = 32 * 1024 * 1024,
+) -> tuple[Any, Any]:
+    """Chunked `<= 32 MiB` `pq4d_c16 -> fp16` dequant + `mx.matmul` MMA escape returning `(ids_u32 [Q, eff_k], scores_f32 [Q, eff_k])` (`fs-v1z4`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_q = int(q_const.shape[0])
+    n_vecs = int(codes_packed_u32.shape[0])
+    eff_k = min(max(0, int(k)), n_vecs)
+    if n_q == 0 or eff_k == 0:
+        return (
+            mx.zeros((n_q, eff_k), dtype=mx.uint32),
+            mx.zeros((n_q, eff_k), dtype=mx.float32),  # guard: allow-fp32
+        )
+    dim = validate_v3_dim(int(q_c_rot.shape[-1]))
+    from .topk_metal import hist11_fp16bin_topk_f32_metal, should_use_hist11_topk_metal  # noqa: PLC0415
+
+    qr_f16 = mx.contiguous(q_c_rot.astype(mx.float16))
+    qc_f32 = mx.contiguous(q_const.astype(mx.float32))  # guard: allow-fp32
+    biases_f32 = scale_bias_f16[:, 1].astype(mx.float32)  # guard: allow-fp32
+    zero_val_mx = mx.where(
+        mx.isnan(qc_f32),
+        mx.array(float("nan"), dtype=mx.float32),  # guard: allow-fp32
+        mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+    )[:, None]
+
+    # Strictly bound dequant scratch [chunk_rows, dim] FP16 and score buffer [n_q, chunk_rows] FP32 <= chunk_bytes
+    max_rows_deq = max(256, int(chunk_bytes) // max(dim * 2, 1))
+    max_rows_sc = max(256, int(chunk_bytes) // max(n_q * 4, 1))
+    chunk_rows = min(n_vecs, 16384, max_rows_deq, max_rows_sc)
+
+    best_sc_chunks: list[Any] = []
+    best_id_chunks: list[Any] = []
+    for st in range(0, n_vecs, chunk_rows):
+        ed = min(st + chunk_rows, n_vecs)
+        cn = ed - st
+        d_hat = pq4d_c16_dequant_f16_metal(
+            codes_packed_u32[st:ed], scale_bias_f16[st:ed], codebook_f32, dim
+        )
+        dots = mx.matmul(qr_f16, d_hat.T).astype(mx.float32)  # guard: allow-fp32
+        b_blk = biases_f32[st:ed]
+        sc = dots + qc_f32[:, None] + b_blk[None, :]
+        sc = mx.where((b_blk > 0.0)[None, :], zero_val_mx, sc)
+        if cn <= eff_k:
+            loc_id = mx.broadcast_to(mx.arange(st, ed, dtype=mx.uint32)[None, :], (n_q, cn))
+            loc_sc = sc
+        else:
+            if should_use_hist11_topk_metal(n_q, cn, eff_k) or (n_q >= 16 and cn >= 2048):
+                loc = hist11_fp16bin_topk_f32_metal(
+                    sc, k=eff_k, force_metal=True, stable_ties=True
+                ).astype(mx.uint32)
+            else:
+                loc = mx.argpartition(sc, kth=-eff_k, axis=-1)[:, -eff_k:].astype(mx.uint32)
+            loc_sc = mx.take_along_axis(sc, loc, axis=-1)
+            loc_id = loc + mx.array(st, dtype=mx.uint32)
+        best_sc_chunks.append(loc_sc)
+        best_id_chunks.append(loc_id)
+
+    if len(best_sc_chunks) == 1:
+        return best_id_chunks[0], best_sc_chunks[0]
+
+    all_sc = mx.concatenate(best_sc_chunks, axis=-1)
+    all_id = mx.concatenate(best_id_chunks, axis=-1)
+    n_cand = int(all_sc.shape[-1])
+    if n_cand <= eff_k:
+        return all_id, all_sc
+    final_loc = mx.argpartition(all_sc, kth=-eff_k, axis=-1)[:, -eff_k:]
+    return (
+        mx.take_along_axis(all_id, final_loc, axis=-1),
+        mx.take_along_axis(all_sc, final_loc, axis=-1),
+    )
 
 
 @lru_cache(maxsize=32)

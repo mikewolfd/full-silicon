@@ -21,18 +21,26 @@ import math
 import mmap
 import os
 from pathlib import Path
+import sys
 import tempfile
-from typing import Any
+import threading
+from typing import Any, Literal
 
 import numpy as np
 
 from . import cpu_kernels as _cpu_kernels
+from ._vpack_ivf_native import (
+    ivf_count_allowed_per_list_fast,
+    ivf_soar_batch_topk_fast,
+    warp_select_route_batch_fast,
+)
 from .cpu_kernels import (
     CpuBackendMode,
     fp16_maxsim_rerank_candidates_fast,
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_score_maxsim_fastscan,
     pq4d_c16_topk_dense_fastscan,
+    rerank_dense_fp16_candidates_fast,
 )
 from .retrieval_index import (
     _align64,
@@ -60,6 +68,8 @@ _IVF_MAXSIM_MAGIC: bytes = b"FSIVFMS1"
 _IVF_SCHEMA_VERSION: str = "1"
 _IVF_ALIGN: int = 64
 _PAD_BIAS_F16: np.float16 = np.float16(-65504.0)
+_DIRECT_FP16_CROSSOVER_CAP: int = 2048
+_BYTE_POPCNT_LUT: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.int32)
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +216,224 @@ def _assign_to_centroids_chunked(
         ed = min(st + chunk, n_vecs)
         out[st:ed] = np.argmax(normed[st:ed] @ cent_t, axis=1).astype(np.int32)
     return out
+
+
+def _assign_and_margin_chunked(
+    normed: np.ndarray,
+    centroids_f32: np.ndarray,
+    *,
+    compute_mu_c: bool = False,
+    chunk: int = 16384,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Assign unit vectors to nearest centroids, returning `(c1, top1_minus_top2_margin, optional_mu_c)`."""
+    n_vecs, dim = int(normed.shape[0]), int(normed.shape[1])
+    nlist = int(centroids_f32.shape[0])
+    if n_vecs == 0:
+        mu_empty = np.zeros((nlist, dim), dtype=np.float32) if compute_mu_c else None
+        return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.float32), mu_empty
+    cent_t = np.ascontiguousarray(centroids_f32.T, dtype=np.float32)
+    c1 = np.empty((n_vecs,), dtype=np.int32)
+    margin = np.empty((n_vecs,), dtype=np.float32)
+    mu_sum = np.zeros((nlist, dim), dtype=np.float64) if compute_mu_c else None
+    mu_cnt = np.zeros((nlist,), dtype=np.int64) if compute_mu_c else None
+
+    for st in range(0, n_vecs, chunk):
+        ed = min(st + chunk, n_vecs)
+        x = np.ascontiguousarray(normed[st:ed], dtype=np.float32)
+        if nlist >= 2:
+            sims = x @ cent_t
+            rows = np.arange(ed - st)
+            top2 = np.argpartition(-sims, 1, axis=1)[:, :2]
+            s0 = sims[rows, top2[:, 0]]
+            s1 = sims[rows, top2[:, 1]]
+            swap = s1 > s0
+            best1 = np.where(swap, top2[:, 1], top2[:, 0]).astype(np.int32)
+            sim1 = np.where(swap, s1, s0)
+            sim2 = np.where(swap, s0, s1)
+            margin[st:ed] = (sim1 - sim2).astype(np.float32, copy=False)
+        else:
+            best1 = np.zeros((ed - st,), dtype=np.int32)
+            margin[st:ed] = np.float32(0.0)
+        c1[st:ed] = best1
+        if compute_mu_c:
+            assert mu_sum is not None and mu_cnt is not None
+            cnt_b = np.bincount(best1, minlength=nlist)
+            mu_cnt += cnt_b
+            ord_b = np.argsort(best1, kind="mergesort")
+            ne = np.flatnonzero(cnt_b > 0)
+            if ne.size > 0:
+                starts = np.zeros((ne.size,), dtype=np.int64)
+                if ne.size > 1:
+                    np.cumsum(cnt_b[ne[:-1]], out=starts[1:])
+                mu_sum[ne] += np.add.reduceat(x[ord_b].astype(np.float64), starts, axis=0)
+
+    if not compute_mu_c:
+        return c1, margin, None
+    assert mu_sum is not None and mu_cnt is not None
+    mu_c = np.zeros((nlist, dim), dtype=np.float32)
+    ne_all = mu_cnt > 0
+    mu_c[ne_all] = (mu_sum[ne_all] / mu_cnt[ne_all, None]).astype(np.float32)
+    return c1, margin, mu_c
+
+
+def _compute_list_popcnt(
+    slot_bitset: np.ndarray,
+    list_block_offsets: np.ndarray,
+) -> tuple[np.ndarray, int]:
+    """Compute `(list_pop [nlist] int32, total_active_blocks)` from a 64-bit slot bitset in O(total_blocks)."""
+    nlist = max(0, int(list_block_offsets.size) - 1)
+    if nlist == 0:
+        return np.empty((0,), dtype=np.int32), 0
+    total_blocks = int(list_block_offsets[-1])
+    if total_blocks <= 0:
+        return np.zeros((nlist,), dtype=np.int32), 0
+
+    bs_u64 = np.ascontiguousarray(slot_bitset, dtype=np.uint64)
+    if sys.byteorder == "little":
+        bs_u32 = bs_u64.view(np.uint32)[:total_blocks]
+    else:
+        n_words = int(bs_u64.size)
+        bs_u32_full = np.empty((n_words * 2,), dtype=np.uint32)
+        bs_u32_full[0::2] = (bs_u64 & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+        bs_u32_full[1::2] = (bs_u64 >> np.uint64(32)).astype(np.uint32)
+        bs_u32 = bs_u32_full[:total_blocks]
+
+    bw = getattr(np, "bitwise_count", None)
+    if bw is not None:
+        blk_pop = bw(bs_u32).astype(np.int32, copy=False)
+    else:
+        b8 = bs_u32.view(np.uint8).reshape(total_blocks, 4)
+        blk_pop = _BYTE_POPCNT_LUT[b8].sum(axis=1, dtype=np.int32)
+
+    active_blocks = int(np.count_nonzero(blk_pop))
+    csum = np.empty((total_blocks + 1,), dtype=np.int32)
+    csum[0] = 0
+    np.cumsum(blk_pop, out=csum[1:])
+    list_pop = (csum[list_block_offsets[1:]] - csum[list_block_offsets[:-1]]).astype(np.int32, copy=False)
+    return list_pop, active_blocks
+
+
+def _exact_topk_custom_ids(
+    scores_row: np.ndarray,
+    doc_ids_row: np.ndarray,
+    top_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select exact top-k sorted by `(-score, doc_id)` immune to `argpartition` tie arbitrariness."""
+    n = int(scores_row.size)
+    if n == 0 or top_k <= 0:
+        return np.empty((0,), dtype=np.float32), np.empty((0,), dtype=np.int64)
+    finite_mask = ~np.isnan(scores_row)
+    if not bool(np.all(finite_mask)):
+        scores_row = scores_row[finite_mask]
+        doc_ids_row = doc_ids_row[finite_mask]
+        n = int(scores_row.size)
+        if n == 0:
+            return np.empty((0,), dtype=np.float32), np.empty((0,), dtype=np.int64)
+    take = min(int(top_k), n)
+    if take == n or n <= 64:
+        order = np.lexsort((doc_ids_row, -scores_row))[:take]
+        return scores_row[order], doc_ids_row[order]
+    thresh = np.partition(scores_row, n - take)[n - take]
+    cand = np.flatnonzero(scores_row >= thresh)
+    c_sc = scores_row[cand]
+    c_id = doc_ids_row[cand]
+    order = np.lexsort((c_id, -c_sc))[:take]
+    return c_sc[order], c_id[order]
+
+
+def _compute_soar_assignments_chunked(
+    normed: np.ndarray,
+    centroids_f32: np.ndarray,
+    c1: np.ndarray,
+    *,
+    lam: float = 1.0,
+    chunk: int = 16384,
+) -> np.ndarray:
+    """Compute Google ScaNN SOAR secondary cluster `c2 = argmin_{c != c1} ||x-c||^2 + lam * (<r_hat, x-c>)^2`."""
+    n_vecs = int(normed.shape[0])
+    nlist = int(centroids_f32.shape[0])
+    if n_vecs == 0:
+        return np.empty((0,), dtype=np.int32)
+    if nlist <= 1:
+        return np.zeros((n_vecs,), dtype=np.int32)
+    cent_t = np.ascontiguousarray(centroids_f32.T, dtype=np.float32)
+    c2 = np.empty((n_vecs,), dtype=np.int32)
+    lam_f = np.float32(lam)
+    for st in range(0, n_vecs, chunk):
+        ed = min(st + chunk, n_vecs)
+        x = np.ascontiguousarray(normed[st:ed], dtype=np.float32)
+        c1_blk = c1[st:ed]
+        rows = np.arange(ed - st)
+        xc = x @ cent_t
+        if lam_f > np.float32(0.0):
+            r = x - centroids_f32[c1_blk]
+            r_hat = l2_normalize_f32(r)
+            rx = np.einsum("ij,ij->i", r_hat, x, dtype=np.float32)
+            rc = r_hat @ cent_t
+            proj = rx[:, None] - rc
+            obj = (np.float32(2.0) - np.float32(2.0) * xc) + lam_f * (proj * proj)
+        else:
+            obj = np.float32(2.0) - np.float32(2.0) * xc
+        obj[rows, c1_blk] = np.float32(1e30)
+        c2[st:ed] = np.argmin(obj, axis=1).astype(np.int32)
+    return c2
+
+
+def _extract_list_codes_u8(
+    packed_blocks: np.ndarray,
+    b0: int,
+    sz: int,
+    n_bytes: int,
+) -> np.ndarray:
+    """Extract raw `[sz, n_bytes]` uint8 PQ4D codes from transposed 32-doc FastScan blocks."""
+    if sz <= 0:
+        return np.empty((0, n_bytes), dtype=np.uint8)
+    n_blk = (sz + 31) // 32
+    raw = np.transpose(packed_blocks[b0 : b0 + n_blk], (0, 2, 1)).reshape(n_blk * 32, n_bytes)
+    return np.ascontiguousarray(raw[:sz], dtype=np.uint8)
+
+
+def _local_spherical_2means(
+    x: np.ndarray,
+    *,
+    iters: int = 12,
+    seed: int = 1337,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast local spherical 2-means++ on a single list `[M, D]` -> `(c_a, c_b, assign_01)`."""
+    n = int(x.shape[0])
+    rng = np.random.default_rng(int(seed))
+    i0 = int(rng.integers(0, n))
+    c0 = x[i0].copy()
+    sims0 = x @ c0
+    d2 = np.maximum(np.float32(0.0), np.float32(2.0) - np.float32(2.0) * sims0)
+    tot = float(np.sum(d2, dtype=np.float64))
+    if tot > 1e-12:
+        i1 = int(rng.choice(n, p=(d2.astype(np.float64) / tot)))
+    else:
+        i1 = (i0 + 1) % n
+    c1 = x[i1].copy()
+
+    cents = np.vstack([c0, c1]).astype(np.float32)
+    assign = np.zeros((n,), dtype=np.int32)
+    for it in range(max(1, int(iters))):
+        sims = x @ cents.T
+        new_a = (sims[:, 1] > sims[:, 0]).astype(np.int32)
+        if np.array_equal(new_a, assign) and it > 0:
+            break
+        assign = new_a
+        m0 = assign == 0
+        m1 = ~m0
+        if not bool(np.any(m0)) or not bool(np.any(m1)):
+            break
+        s0 = np.sum(x[m0], axis=0, dtype=np.float64).astype(np.float32)
+        s1 = np.sum(x[m1], axis=0, dtype=np.float64).astype(np.float32)
+        n0 = float(np.linalg.norm(s0))
+        n1 = float(np.linalg.norm(s1))
+        if n0 > 1e-12:
+            cents[0] = s0 / np.float32(n0)
+        if n1 > 1e-12:
+            cents[1] = s1 / np.float32(n1)
+    return cents[0], cents[1], assign
 
 
 def _validate_doc_ids_for_insert(
@@ -430,6 +658,16 @@ class IVFPQ4DIndex:
         default_nlist: int | None = None,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        mu_c_norms_f32: np.ndarray | None = None,
+        block_to_list: np.ndarray | None = None,
+        residual_mu_c: bool = False,
+        soar_lambda: float = 0.0,
+        soar_spill_frac: float = 0.0,
+        soar_enabled: bool = False,
+        list_slack_blocks: int = 0,
+        _rerank_backing: np.ndarray | None = None,
+        _doc_ids_backing: np.ndarray | None = None,
+        _vec_to_slot_backing: np.ndarray | None = None,
     ) -> None:
         self.dim: int = validate_v3_dim(dim)
         self.nlist: int = int(nlist)
@@ -438,6 +676,13 @@ class IVFPQ4DIndex:
         self.vector_space: str | None = validate_vector_space(vector_space, dim=self.dim)
         self.centroids_f32: np.ndarray = centroids_f32
         self.mu_f32: np.ndarray = mu_f32
+        self.mu_c_norms_f32: np.ndarray | None = mu_c_norms_f32
+        self.block_to_list: np.ndarray | None = block_to_list
+        self.residual_mu_c: bool = bool(residual_mu_c or (mu_c_norms_f32 is not None))
+        self.soar_lambda: float = float(soar_lambda)
+        self.soar_spill_frac: float = float(soar_spill_frac)
+        self._soar_enabled: bool = bool(soar_enabled)
+        self._list_slack_blocks: int = max(0, int(list_slack_blocks))
         self.codebook_f32: np.ndarray = codebook_f32
         self.packed_blocks: np.ndarray = packed_blocks
         self.list_block_offsets: np.ndarray = list_block_offsets
@@ -448,6 +693,9 @@ class IVFPQ4DIndex:
         self.vec_to_slot: np.ndarray = vec_to_slot
         self.doc_ids_i64: np.ndarray = doc_ids_i64
         self.rerank_fp16: np.ndarray | None = rerank_fp16
+        self._rerank_backing: np.ndarray | None = _rerank_backing
+        self._doc_ids_backing: np.ndarray | None = _doc_ids_backing
+        self._vec_to_slot_backing: np.ndarray | None = _vec_to_slot_backing
         self._identity_doc_ids: bool = bool(identity_doc_ids)
         self.cpu_backend: CpuBackendMode = cpu_backend
         self.max_threads: int = int(max_threads)
@@ -458,6 +706,10 @@ class IVFPQ4DIndex:
         self._mmap_file: Any | None = None
         self._rerank_mmap_handle: mmap.mmap | None = None
         self._rerank_mmap_file: Any | None = None
+
+    @property
+    def soar_enabled(self) -> bool:
+        return bool(self._soar_enabled)
 
     @property
     def num_vectors(self) -> int:
@@ -477,10 +729,12 @@ class IVFPQ4DIndex:
         for buf in (
             self.centroids_f32,
             self.mu_f32,
+            self.mu_c_norms_f32,
             self.codebook_f32,
             self.packed_blocks,
             self.list_block_offsets,
             self.list_sizes,
+            self.block_to_list,
             self.slot_doc_ids,
             self.slot_vec_idx,
             self.slot_scale_bias_f16,
@@ -507,6 +761,8 @@ class IVFPQ4DIndex:
             return
         self.centroids_f32 = None  # type: ignore[assignment]
         self.mu_f32 = None  # type: ignore[assignment]
+        self.mu_c_norms_f32 = None
+        self.block_to_list = None
         self.codebook_f32 = None  # type: ignore[assignment]
         self.packed_blocks = None  # type: ignore[assignment]
         self.list_block_offsets = None  # type: ignore[assignment]
@@ -517,6 +773,9 @@ class IVFPQ4DIndex:
         self.vec_to_slot = None  # type: ignore[assignment]
         self.doc_ids_i64 = None  # type: ignore[assignment]
         self.rerank_fp16 = None
+        self._rerank_backing = None
+        self._doc_ids_backing = None
+        self._vec_to_slot_backing = None
 
         rmm, rf = self._rerank_mmap_handle, self._rerank_mmap_file
         mm, fobj = self._mmap_handle, self._mmap_file
@@ -560,17 +819,60 @@ class IVFPQ4DIndex:
         vector_space: str | None = None,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        soar_lambda: float = 0.0,
+        soar_spill_frac: float = 0.0,
+        residual_mu_c: bool = False,
+        list_slack_blocks: int = 0,
+        rerank_capacity: int | None = None,
+        use_metal: bool | Literal["auto"] | None = False,
+        chunk_rows: int = 8192,
     ) -> IVFPQ4DIndex:
-        """Build an `IVFPQ4DIndex` on pure CPU (ZERO MLX)."""
+        """Build an `IVFPQ4DIndex` on pure CPU (ZERO MLX) or via streaming Metal when `use_metal` is enabled."""
+        if use_metal is not False:
+            from ._vpack_ivf_metal import build_ivfpq4d_metal  # noqa: PLC0415
+
+            return build_ivfpq4d_metal(
+                vecs,
+                nlist=nlist,
+                doc_ids=doc_ids,
+                fwht_seed=fwht_seed,
+                kmeans_iters=kmeans_iters,
+                pq_iters=pq_iters,
+                max_train_samples=max_train_samples,
+                chunk_rows=chunk_rows,
+                include_rerank_fp16=include_rerank_fp16,
+                vector_space=vector_space,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+                use_metal=use_metal,
+                soar_lambda=soar_lambda,
+                soar_spill_frac=soar_spill_frac,
+                residual_mu_c=residual_mu_c,
+                list_slack_blocks=list_slack_blocks,
+                rerank_capacity=rerank_capacity,
+            )
         arr = np.asarray(vecs, dtype=np.float32)
         if arr.ndim != 2:
             raise ValueError(f"vecs must be 2D [N, D], got shape {arr.shape}")
         n_vecs, dim = int(arr.shape[0]), validate_v3_dim(int(arr.shape[1]))
         if isinstance(nlist, (bool, np.bool_)) or not isinstance(nlist, (int, np.integer)) or int(nlist) <= 0:
             raise ValueError(f"nlist must be a positive integer, got {nlist!r}")
+        if not math.isfinite(float(soar_lambda)) or float(soar_lambda) < 0.0:
+            raise ValueError(f"soar_lambda must be finite and >= 0, got {soar_lambda!r}")
+        if not math.isfinite(float(soar_spill_frac)) or not (0.0 <= float(soar_spill_frac) <= 1.0):
+            raise ValueError(f"soar_spill_frac must be in [0.0, 1.0], got {soar_spill_frac!r}")
+        if isinstance(list_slack_blocks, (bool, np.bool_)) or int(list_slack_blocks) < 0:
+            raise ValueError(f"list_slack_blocks must be >= 0, got {list_slack_blocks!r}")
+        if rerank_capacity is not None and (isinstance(rerank_capacity, (bool, np.bool_)) or int(rerank_capacity) < 0):
+            raise ValueError(f"rerank_capacity must be >= 0 or None, got {rerank_capacity!r}")
+
         eff_vs = validate_vector_space(vector_space, dim=dim)
         doc_ids_i64, is_identity = _validate_doc_ids_for_insert(doc_ids, n_vecs, 0)
         n_bytes = dim // 8
+        eff_slack = int(list_slack_blocks)
+        use_mu_c = bool(residual_mu_c)
+        eff_soar_lam = float(soar_lambda)
+        eff_spill = float(soar_spill_frac)
 
         if n_vecs == 0:
             return cls(
@@ -580,6 +882,13 @@ class IVFPQ4DIndex:
                 fwht_seed=fwht_seed,
                 centroids_f32=np.empty((0, dim), dtype=np.float32),
                 mu_f32=np.zeros((dim,), dtype=np.float32),
+                mu_c_norms_f32=np.empty((0,), dtype=np.float32) if use_mu_c else None,
+                block_to_list=np.empty((0,), dtype=np.int32) if use_mu_c else None,
+                residual_mu_c=use_mu_c,
+                soar_lambda=eff_soar_lam,
+                soar_spill_frac=eff_spill,
+                soar_enabled=False,
+                list_slack_blocks=eff_slack,
                 codebook_f32=np.zeros((16, 4), dtype=np.float32),
                 packed_blocks=np.empty((0, n_bytes, 32), dtype=np.uint8),
                 list_block_offsets=np.zeros((1,), dtype=np.int32),
@@ -596,12 +905,38 @@ class IVFPQ4DIndex:
                 max_threads=max_threads,
             )
 
+        raw_norms = np.linalg.norm(arr, axis=-1)
+        zero_mask = raw_norms <= np.float32(1e-12)
         normed = l2_normalize_f32(arr)
-        rerank_f16 = (
-            np.ascontiguousarray(normed.astype(np.float16), dtype=np.float16)
-            if include_rerank_fp16
-            else None
-        )
+
+        if rerank_capacity is not None and int(rerank_capacity) > n_vecs:
+            backing_cap = int(rerank_capacity)
+        elif eff_slack > 0:
+            backing_cap = n_vecs + min(max(n_vecs // 4, 256), max(256, int(nlist) * eff_slack * 32))
+        else:
+            backing_cap = n_vecs
+
+        rr_backing: np.ndarray | None = None
+        if include_rerank_fp16:
+            if backing_cap > n_vecs:
+                rr_backing = np.empty((backing_cap, dim), dtype=np.float16)
+                rr_backing[:n_vecs] = normed.astype(np.float16)
+                rerank_f16: np.ndarray | None = rr_backing[:n_vecs]
+            else:
+                rerank_f16 = np.ascontiguousarray(normed.astype(np.float16), dtype=np.float16)
+        else:
+            rerank_f16 = None
+
+        doc_backing: np.ndarray | None = None
+        v2s_backing: np.ndarray | None = None
+        if backing_cap > n_vecs:
+            doc_backing = np.empty((backing_cap,), dtype=np.int64)
+            doc_backing[:n_vecs] = doc_ids_i64
+            doc_ids_i64 = doc_backing[:n_vecs]
+            v2s_backing = np.empty((backing_cap,), dtype=np.int32)
+            vec_to_slot = v2s_backing[:n_vecs]
+        else:
+            vec_to_slot = np.empty((n_vecs,), dtype=np.int32)
 
         # 1. Train coarse spherical k-means++ centroids on pure CPU
         centroids = _train_spherical_kmeans_pp(
@@ -612,35 +947,160 @@ class IVFPQ4DIndex:
             seed=int(fwht_seed) + 7,
         )
         eff_nlist = int(centroids.shape[0])
-        list_assign = _assign_to_centroids_chunked(normed, centroids)
-
-        # 2. Global centering + 2-pass FWHT + shared pq4d_c16 codebook (ZERO MLX!)
+        r1, r2 = _cached_fwht_signs(dim, int(fwht_seed))
         mu_f32 = np.ascontiguousarray(
             np.mean(normed, axis=0, dtype=np.float64).astype(np.float32), dtype=np.float32
         )
-        r1, r2 = _cached_fwht_signs(dim, int(fwht_seed))
-        d_c_rot = np.empty((n_vecs, dim), dtype=np.float32)
-        chunk = 16384
-        for st in range(0, n_vecs, chunk):
-            ed = min(st + chunk, n_vecs)
-            d_c_rot[st:ed] = fwht128x2(normed[st:ed] - mu_f32[None, :], r1, r2)
 
-        cb_f32, codes_u32, sb_f16 = fit_and_encode_pq4d_c16(
-            d_c_rot,
+        soar_enabled = bool(eff_spill > 0.0 and eff_nlist > 1)
+        if not use_mu_c and not soar_enabled:
+            # Legacy global-mean single-assignment path (100% bit-identical to pre-SOAR builds!)
+            list_assign = _assign_to_centroids_chunked(normed, centroids)
+            d_c_rot = np.empty((n_vecs, dim), dtype=np.float32)
+            chunk = 16384
+            for st in range(0, n_vecs, chunk):
+                ed = min(st + chunk, n_vecs)
+                d_c_rot[st:ed] = fwht128x2(normed[st:ed] - mu_f32[None, :], r1, r2)
+
+            cb_f32, codes_u32, sb_f16 = fit_and_encode_pq4d_c16(
+                d_c_rot,
+                iters=pq_iters,
+                seed=int(fwht_seed) + 1,
+                use_metal=False,
+                return_scale_bias=True,
+            )
+            if bool(np.any(zero_mask)):
+                sb_f16[zero_mask, 0] = np.float16(0.0)
+                sb_f16[zero_mask, 1] = np.float16(1.0)
+
+            order = np.argsort(list_assign, kind="stable").astype(np.int32)
+            list_sizes = np.bincount(list_assign, minlength=eff_nlist).astype(np.int32)
+            blocks_per_list = (((list_sizes + 31) // 32) + eff_slack).astype(np.int32)
+            list_block_offsets = np.zeros((eff_nlist + 1,), dtype=np.int32)
+            np.cumsum(blocks_per_list, out=list_block_offsets[1:])
+            total_blocks = int(list_block_offsets[-1])
+            total_slots = total_blocks * 32
+
+            packed_blocks = np.zeros((total_blocks, n_bytes, 32), dtype=np.uint8)
+            slot_doc_ids = np.full((total_slots,), -1, dtype=np.int64)
+            slot_vec_idx = np.full((total_slots,), -1, dtype=np.int32)
+            slot_sb = np.empty((total_slots, 2), dtype=np.float16)
+            slot_sb[:, 0] = np.float16(0.0)
+            slot_sb[:, 1] = _PAD_BIAS_F16
+
+            cursor = 0
+            for cid in range(eff_nlist):
+                sz = int(list_sizes[cid])
+                if sz == 0:
+                    continue
+                vidx_c = order[cursor : cursor + sz]
+                cursor += sz
+                b0 = int(list_block_offsets[cid])
+                used_b = (sz + 31) // 32
+                packed_blocks[b0 : b0 + used_b] = pack_pq4d_c16_fastscan_blocks(
+                    codes_u32[vidx_c], cpu_backend=cpu_backend, max_threads=max_threads
+                )
+                s0 = b0 * 32
+                s1 = s0 + sz
+                slot_doc_ids[s0:s1] = doc_ids_i64[vidx_c]
+                slot_vec_idx[s0:s1] = vidx_c
+                slot_sb[s0:s1] = sb_f16[vidx_c]
+                vec_to_slot[vidx_c] = np.arange(s0, s1, dtype=np.int32)
+
+            return cls(
+                dim=dim,
+                nlist=eff_nlist,
+                default_nlist=int(nlist),
+                fwht_seed=fwht_seed,
+                centroids_f32=centroids,
+                mu_f32=mu_f32,
+                codebook_f32=cb_f32,
+                packed_blocks=packed_blocks,
+                list_block_offsets=list_block_offsets,
+                list_sizes=list_sizes,
+                slot_doc_ids=slot_doc_ids,
+                slot_vec_idx=slot_vec_idx,
+                slot_scale_bias_f16=slot_sb,
+                vec_to_slot=vec_to_slot,
+                doc_ids_i64=doc_ids_i64,
+                rerank_fp16=rerank_f16,
+                vector_space=eff_vs,
+                identity_doc_ids=is_identity,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+                list_slack_blocks=eff_slack,
+                _rerank_backing=rr_backing,
+                _doc_ids_backing=doc_backing,
+                _vec_to_slot_backing=v2s_backing,
+            )
+
+        # Opt-in SOAR spilling and/or collinear zero-SGEMM cluster-mean residual (fs-uifq)
+        c1, margin, mu_c = _assign_and_margin_chunked(normed, centroids, compute_mu_c=use_mu_c)
+        mu_c_norms: np.ndarray | None = None
+        if use_mu_c:
+            assert mu_c is not None
+            mu_c_norms = np.linalg.norm(mu_c, axis=1).astype(np.float32)
+            valid_c = mu_c_norms > np.float32(1e-12)
+            centroids = centroids.copy()
+            # 1 free exact spherical M-step -> mu_c[c] == mu_c_norms[c] * centroids[c] identically!
+            centroids[valid_c] = mu_c[valid_c] / mu_c_norms[valid_c, None]
+            centroids = np.ascontiguousarray(centroids, dtype=np.float32)
+
+        if soar_enabled:
+            c2 = _compute_soar_assignments_chunked(normed, centroids, c1, lam=eff_soar_lam)
+            if eff_spill >= 0.999999:
+                spilled_vidx = np.arange(n_vecs, dtype=np.int32)
+            else:
+                k_spill = max(1, int(round(n_vecs * eff_spill)))
+                spilled_vidx = np.sort(np.argpartition(margin, k_spill - 1)[:k_spill]).astype(np.int32)
+            entry_vidx = np.concatenate([np.arange(n_vecs, dtype=np.int32), spilled_vidx])
+            entry_list = np.concatenate([c1, c2[spilled_vidx]])
+            entry_is_primary = np.zeros((entry_vidx.size,), dtype=np.bool_)
+            entry_is_primary[:n_vecs] = True
+        else:
+            entry_vidx = np.arange(n_vecs, dtype=np.int32)
+            entry_list = c1
+            entry_is_primary = np.ones((n_vecs,), dtype=np.bool_)
+
+        n_entries = int(entry_vidx.size)
+        rng_cb = np.random.default_rng(int(fwht_seed) + 1)
+        samp_n = min(n_entries, 32768)
+        s_idx = (
+            rng_cb.choice(n_entries, size=samp_n, replace=False)
+            if samp_n < n_entries
+            else np.arange(n_entries, dtype=np.int64)
+        )
+        s_x = normed[entry_vidx[s_idx]]
+        if use_mu_c:
+            assert mu_c is not None
+            s_res = s_x - mu_c[entry_list[s_idx]]
+        else:
+            s_res = s_x - mu_f32[None, :]
+        s_rot = fwht128x2(s_res, r1, r2)
+        cb_f32, _, _ = fit_and_encode_pq4d_c16(
+            s_rot,
             iters=pq_iters,
             seed=int(fwht_seed) + 1,
             use_metal=False,
             return_scale_bias=True,
         )
+        del s_x, s_res, s_rot
 
-        # 3. Pack each inverted list into 64-byte-aligned 32-doc FastScan blocks
-        order = np.argsort(list_assign, kind="stable").astype(np.int32)
-        list_sizes = np.bincount(list_assign, minlength=eff_nlist).astype(np.int32)
-        blocks_per_list = ((list_sizes + 31) // 32).astype(np.int32)
+        order = np.argsort(entry_list, kind="stable").astype(np.int32)
+        list_sizes = np.bincount(entry_list, minlength=eff_nlist).astype(np.int32)
+        blocks_per_list = (((list_sizes + 31) // 32) + eff_slack).astype(np.int32)
         list_block_offsets = np.zeros((eff_nlist + 1,), dtype=np.int32)
         np.cumsum(blocks_per_list, out=list_block_offsets[1:])
         total_blocks = int(list_block_offsets[-1])
         total_slots = total_blocks * 32
+
+        block_to_list: np.ndarray | None = None
+        if use_mu_c:
+            block_to_list = np.empty((total_blocks,), dtype=np.int32)
+            for cid in range(eff_nlist):
+                b0, b1 = int(list_block_offsets[cid]), int(list_block_offsets[cid + 1])
+                if b1 > b0:
+                    block_to_list[b0:b1] = cid
 
         packed_blocks = np.zeros((total_blocks, n_bytes, 32), dtype=np.uint8)
         slot_doc_ids = np.full((total_slots,), -1, dtype=np.int64)
@@ -648,26 +1108,61 @@ class IVFPQ4DIndex:
         slot_sb = np.empty((total_slots, 2), dtype=np.float16)
         slot_sb[:, 0] = np.float16(0.0)
         slot_sb[:, 1] = _PAD_BIAS_F16
-        vec_to_slot = np.empty((n_vecs,), dtype=np.int32)
 
         cursor = 0
         for cid in range(eff_nlist):
             sz = int(list_sizes[cid])
             if sz == 0:
                 continue
-            vidx_c = order[cursor : cursor + sz]
+            e_idx = order[cursor : cursor + sz]
             cursor += sz
+            vidx_c = entry_vidx[e_idx]
+            is_prim_c = entry_is_primary[e_idx]
+            x_c = normed[vidx_c]
+            zm_c = zero_mask[vidx_c]
+
+            if use_mu_c:
+                assert mu_c is not None
+                res_rot_c = fwht128x2(x_c - mu_c[cid][None, :], r1, r2)
+                codes_u32_c, sb_c = encode_pq4d_c16_with_codebook(
+                    res_rot_c,
+                    cb_f32,
+                    mu_f32=None,
+                    normalize=False,
+                    apply_fwht=False,
+                    return_scale_bias=True,
+                    use_metal=False,
+                )
+                # Pure collinear Formula 1: <q, mu_c> + s_unb * <q_rot, d_hat_r> (bias=0.0; bd>0 reserved for zero-norm)
+                sb_c[:, 1] = np.float16(0.0)
+            else:
+                res_rot_c = fwht128x2(x_c - mu_f32[None, :], r1, r2)
+                codes_u32_c, sb_c = encode_pq4d_c16_with_codebook(
+                    res_rot_c,
+                    cb_f32,
+                    mu_f32=None,
+                    normalize=False,
+                    apply_fwht=False,
+                    return_scale_bias=True,
+                    use_metal=False,
+                )
+
+            if bool(np.any(zm_c)):
+                sb_c[zm_c, 0] = np.float16(0.0)
+                sb_c[zm_c, 1] = np.float16(1.0)
+
             b0 = int(list_block_offsets[cid])
-            b1 = int(list_block_offsets[cid + 1])
-            packed_blocks[b0:b1] = pack_pq4d_c16_fastscan_blocks(
-                codes_u32[vidx_c], cpu_backend=cpu_backend, max_threads=max_threads
+            used_b = (sz + 31) // 32
+            packed_blocks[b0 : b0 + used_b] = pack_pq4d_c16_fastscan_blocks(
+                codes_u32_c, cpu_backend=cpu_backend, max_threads=max_threads
             )
             s0 = b0 * 32
             s1 = s0 + sz
             slot_doc_ids[s0:s1] = doc_ids_i64[vidx_c]
             slot_vec_idx[s0:s1] = vidx_c
-            slot_sb[s0:s1] = sb_f16[vidx_c]
-            vec_to_slot[vidx_c] = np.arange(s0, s1, dtype=np.int32)
+            slot_sb[s0:s1] = sb_c
+            prim_slots = np.arange(s0, s1, dtype=np.int32)[is_prim_c]
+            vec_to_slot[vidx_c[is_prim_c]] = prim_slots
 
         return cls(
             dim=dim,
@@ -676,6 +1171,13 @@ class IVFPQ4DIndex:
             fwht_seed=fwht_seed,
             centroids_f32=centroids,
             mu_f32=mu_f32,
+            mu_c_norms_f32=mu_c_norms,
+            block_to_list=block_to_list,
+            residual_mu_c=use_mu_c,
+            soar_lambda=eff_soar_lam,
+            soar_spill_frac=eff_spill,
+            soar_enabled=soar_enabled,
+            list_slack_blocks=eff_slack,
             codebook_f32=cb_f32,
             packed_blocks=packed_blocks,
             list_block_offsets=list_block_offsets,
@@ -690,9 +1192,51 @@ class IVFPQ4DIndex:
             identity_doc_ids=is_identity,
             cpu_backend=cpu_backend,
             max_threads=max_threads,
+            _rerank_backing=rr_backing,
+            _doc_ids_backing=doc_backing,
+            _vec_to_slot_backing=v2s_backing,
         )
 
     from_vectors = build
+
+    def _ensure_append_backings(self, old_n: int, tot_n: int) -> None:
+        """Ensure writable capacity-doubled backing buffers for `doc_ids_i64`, `vec_to_slot`, and `rerank_fp16`."""
+        if (
+            self._doc_ids_backing is None
+            or not self._doc_ids_backing.flags.writeable
+            or int(self._doc_ids_backing.shape[0]) < tot_n
+            or (old_n > 0 and not np.shares_memory(self.doc_ids_i64, self._doc_ids_backing))
+        ):
+            new_cap = max(tot_n, old_n * 2, 256)
+            doc_b = np.empty((new_cap,), dtype=np.int64)
+            if old_n > 0:
+                doc_b[:old_n] = self.doc_ids_i64
+            self._doc_ids_backing = doc_b
+
+        if (
+            self._vec_to_slot_backing is None
+            or not self._vec_to_slot_backing.flags.writeable
+            or int(self._vec_to_slot_backing.shape[0]) < tot_n
+            or (old_n > 0 and not np.shares_memory(self.vec_to_slot, self._vec_to_slot_backing))
+        ):
+            new_cap = max(tot_n, old_n * 2, 256)
+            v2s_b = np.empty((new_cap,), dtype=np.int32)
+            if old_n > 0:
+                v2s_b[:old_n] = self.vec_to_slot
+            self._vec_to_slot_backing = v2s_b
+
+        if self.rerank_fp16 is not None:
+            if (
+                self._rerank_backing is None
+                or not self._rerank_backing.flags.writeable
+                or int(self._rerank_backing.shape[0]) < tot_n
+                or (old_n > 0 and not np.shares_memory(self.rerank_fp16, self._rerank_backing))
+            ):
+                new_cap = max(tot_n, old_n * 2, 256)
+                rr_b = np.empty((new_cap, self.dim), dtype=np.float16)
+                if old_n > 0:
+                    rr_b[:old_n] = self.rerank_fp16
+                self._rerank_backing = rr_b
 
     def append(
         self,
@@ -702,7 +1246,7 @@ class IVFPQ4DIndex:
         cpu_backend: CpuBackendMode | None = None,
         max_threads: int | None = None,
     ) -> int:
-        """Incrementally append new vectors using frozen centroids & codebook (refills tail blocks cleanly)."""
+        """Incrementally append new vectors using frozen centroids & codebook (amortized O(1) capacity growth)."""
         arr = np.asarray(vecs, dtype=np.float32)
         if arr.ndim == 1:
             arr = arr[None, :]
@@ -729,10 +1273,18 @@ class IVFPQ4DIndex:
                 vector_space=self.vector_space,
                 cpu_backend=eff_be,
                 max_threads=eff_thr,
+                soar_lambda=self.soar_lambda,
+                soar_spill_frac=self.soar_spill_frac,
+                residual_mu_c=self.residual_mu_c,
+                list_slack_blocks=self._list_slack_blocks,
             )
             self.nlist = built.nlist
             self.centroids_f32 = built.centroids_f32
             self.mu_f32 = built.mu_f32
+            self.mu_c_norms_f32 = built.mu_c_norms_f32
+            self.block_to_list = built.block_to_list
+            self.residual_mu_c = built.residual_mu_c
+            self._soar_enabled = built._soar_enabled
             self.codebook_f32 = built.codebook_f32
             self.packed_blocks = built.packed_blocks
             self.list_block_offsets = built.list_block_offsets
@@ -743,39 +1295,92 @@ class IVFPQ4DIndex:
             self.vec_to_slot = built.vec_to_slot
             self.doc_ids_i64 = built.doc_ids_i64
             self.rerank_fp16 = built.rerank_fp16
+            self._rerank_backing = built._rerank_backing
+            self._doc_ids_backing = built._doc_ids_backing
+            self._vec_to_slot_backing = built._vec_to_slot_backing
             self._identity_doc_ids = built._identity_doc_ids
             return n_new
 
+        tot_n = old_n + n_new
         new_doc_ids, new_is_id = _validate_doc_ids_for_insert(doc_ids, n_new, old_n)
+        raw_norms = np.linalg.norm(arr, axis=-1)
+        zero_mask = raw_norms <= np.float32(1e-12)
         normed = l2_normalize_f32(arr)
-        new_lists = _assign_to_centroids_chunked(normed, self.centroids_f32)
+        new_vidx_all = np.arange(old_n, tot_n, dtype=np.int32)
 
-        # Encode ONLY the new vectors against frozen mu_f32 + codebook_f32 (ZERO MLX!)
-        new_codes_u32, new_sb = encode_pq4d_c16_with_codebook(
-            normed,
-            self.codebook_f32,
-            mu_f32=self.mu_f32,
-            r1_f32=self._r1_f32,
-            r2_f32=self._r2_f32,
-            normalize=False,
-            apply_fwht=True,
-            return_scale_bias=True,
-            use_metal=False,
-        )
-        new_codes_u8 = np.ascontiguousarray(new_codes_u32, dtype=np.uint32).view(np.uint8).reshape(
-            n_new, self.dim // 8
-        )
+        if self._soar_enabled and self.nlist > 1:
+            c1, margin, _ = _assign_and_margin_chunked(normed, self.centroids_f32, compute_mu_c=False)
+            c2 = _compute_soar_assignments_chunked(normed, self.centroids_f32, c1, lam=self.soar_lambda)
+            if self.soar_spill_frac >= 0.999999:
+                spilled_loc = np.arange(n_new, dtype=np.int32)
+            else:
+                k_spill = max(1, int(round(n_new * float(self.soar_spill_frac))))
+                spilled_loc = np.sort(np.argpartition(margin, k_spill - 1)[:k_spill]).astype(np.int32)
+            ent_loc = np.concatenate([np.arange(n_new, dtype=np.int32), spilled_loc])
+            ent_lists = np.concatenate([c1, c2[spilled_loc]])
+            ent_is_prim = np.zeros((ent_loc.size,), dtype=np.bool_)
+            ent_is_prim[:n_new] = True
+        else:
+            ent_loc = np.arange(n_new, dtype=np.int32)
+            ent_lists = _assign_to_centroids_chunked(normed, self.centroids_f32)
+            ent_is_prim = np.ones((n_new,), dtype=np.bool_)
 
-        # Group new vectors by inverted list
-        order = np.argsort(new_lists, kind="stable").astype(np.int32)
-        add_counts = np.bincount(new_lists, minlength=self.nlist).astype(np.int32)
+        n_ent = int(ent_loc.size)
+        n_bytes = self.dim // 8
+        if self.residual_mu_c:
+            assert self.mu_c_norms_f32 is not None
+            mu_c_full = self.centroids_f32 * self.mu_c_norms_f32[:, None]
+            res_ent = normed[ent_loc] - mu_c_full[ent_lists]
+            res_rot = fwht128x2(res_ent, self._r1_f32, self._r2_f32)
+            ent_codes_u32, ent_sb = encode_pq4d_c16_with_codebook(
+                res_rot,
+                self.codebook_f32,
+                mu_f32=None,
+                normalize=False,
+                apply_fwht=False,
+                return_scale_bias=True,
+                use_metal=False,
+            )
+            ent_sb[:, 1] = np.float16(0.0)
+            zm_ent = zero_mask[ent_loc]
+            if bool(np.any(zm_ent)):
+                ent_sb[zm_ent, 0] = np.float16(0.0)
+                ent_sb[zm_ent, 1] = np.float16(1.0)
+        else:
+            base_codes_u32, base_sb = encode_pq4d_c16_with_codebook(
+                normed,
+                self.codebook_f32,
+                mu_f32=self.mu_f32,
+                r1_f32=self._r1_f32,
+                r2_f32=self._r2_f32,
+                normalize=False,
+                apply_fwht=True,
+                return_scale_bias=True,
+                use_metal=False,
+            )
+            if bool(np.any(zero_mask)):
+                base_sb[zero_mask, 0] = np.float16(0.0)
+                base_sb[zero_mask, 1] = np.float16(1.0)
+            if n_ent == n_new:
+                ent_codes_u32, ent_sb = base_codes_u32, base_sb
+            else:
+                ent_codes_u32 = np.ascontiguousarray(base_codes_u32[ent_loc], dtype=np.uint32)
+                ent_sb = np.ascontiguousarray(base_sb[ent_loc], dtype=np.float16)
+
+        ent_codes_u8 = np.ascontiguousarray(ent_codes_u32, dtype=np.uint32).view(np.uint8).reshape(
+            n_ent, n_bytes
+        )
+        ent_doc_ids = new_doc_ids[ent_loc]
+        ent_vidx = new_vidx_all[ent_loc]
+
+        order = np.argsort(ent_lists, kind="stable").astype(np.int32)
+        add_counts = np.bincount(ent_lists, minlength=self.nlist).astype(np.int32)
         old_sizes = self.list_sizes.astype(np.int32, copy=False)
         new_sizes = old_sizes + add_counts
         old_b_offs = self.list_block_offsets
-        new_blocks_per_list = ((new_sizes + 31) // 32).astype(np.int32)
+        req_blocks_per_list = ((new_sizes + 31) // 32).astype(np.int32)
         old_blocks_per_list = np.diff(old_b_offs).astype(np.int32)
 
-        # Fast in-place tail refill when writable AND no inverted list needs extra blocks!
         is_writable = bool(
             self.packed_blocks.flags.writeable
             and self.slot_doc_ids.flags.writeable
@@ -783,12 +1388,13 @@ class IVFPQ4DIndex:
             and self.slot_scale_bias_f16.flags.writeable
             and self.list_sizes.flags.writeable
         )
-        needs_realloc = (not is_writable) or bool(np.any(new_blocks_per_list > old_blocks_per_list))
+        needs_realloc = (not is_writable) or bool(np.any(req_blocks_per_list > old_blocks_per_list))
 
-        new_vidx_all = np.arange(old_n, old_n + n_new, dtype=np.int32)
+        self._ensure_append_backings(old_n, tot_n)
+        assert self._doc_ids_backing is not None and self._vec_to_slot_backing is not None
+        self._doc_ids_backing[old_n:tot_n] = new_doc_ids
+
         if not needs_realloc:
-            new_vec_to_slot = np.empty((old_n + n_new,), dtype=np.int32)
-            new_vec_to_slot[:old_n] = self.vec_to_slot
             cursor = 0
             for cid in range(self.nlist):
                 add_n = int(add_counts[cid])
@@ -796,26 +1402,44 @@ class IVFPQ4DIndex:
                     continue
                 loc_idx = order[cursor : cursor + add_n]
                 cursor += add_n
-                old_sz = int(old_sizes[cid])
-                b1 = int(old_b_offs[cid + 1])
-                tail_blk = b1 - 1
-                lane0 = old_sz % 32
-                lane1 = lane0 + add_n
-                self.packed_blocks[tail_blk, :, lane0:lane1] = new_codes_u8[loc_idx].T
-                s0 = tail_blk * 32 + lane0
-                s1 = s0 + add_n
-                self.slot_doc_ids[s0:s1] = new_doc_ids[loc_idx]
-                self.slot_vec_idx[s0:s1] = new_vidx_all[loc_idx]
-                self.slot_scale_bias_f16[s0:s1] = new_sb[loc_idx]
-                new_vec_to_slot[new_vidx_all[loc_idx]] = np.arange(s0, s1, dtype=np.int32)
-            self.list_sizes = new_sizes
-            self.vec_to_slot = new_vec_to_slot
+                pos = int(old_sizes[cid])
+                b0 = int(old_b_offs[cid])
+                rem = add_n
+                src_off = 0
+                while rem > 0:
+                    blk_rel = pos >> 5
+                    lane0 = pos & 31
+                    take = min(rem, 32 - lane0)
+                    blk_abs = b0 + blk_rel
+                    sub_loc = loc_idx[src_off : src_off + take]
+                    self.packed_blocks[blk_abs, :, lane0 : lane0 + take] = ent_codes_u8[sub_loc].T
+                    s0 = blk_abs * 32 + lane0
+                    s1 = s0 + take
+                    self.slot_doc_ids[s0:s1] = ent_doc_ids[sub_loc]
+                    self.slot_vec_idx[s0:s1] = ent_vidx[sub_loc]
+                    self.slot_scale_bias_f16[s0:s1] = ent_sb[sub_loc]
+                    prim_m = ent_is_prim[sub_loc]
+                    if bool(np.any(prim_m)):
+                        self._vec_to_slot_backing[ent_vidx[sub_loc][prim_m]] = np.arange(s0, s1, dtype=np.int32)[
+                            prim_m
+                        ]
+                    pos += take
+                    src_off += take
+                    rem -= take
+            self.list_sizes[:] = new_sizes
         else:
+            if self._list_slack_blocks > 0:
+                new_blocks_per_list = np.where(
+                    req_blocks_per_list > old_blocks_per_list,
+                    req_blocks_per_list + np.int32(self._list_slack_blocks),
+                    np.maximum(old_blocks_per_list, req_blocks_per_list),
+                ).astype(np.int32)
+            else:
+                new_blocks_per_list = np.maximum(old_blocks_per_list, req_blocks_per_list).astype(np.int32)
             new_b_offs = np.zeros((self.nlist + 1,), dtype=np.int32)
             np.cumsum(new_blocks_per_list, out=new_b_offs[1:])
             total_blocks = int(new_b_offs[-1])
             total_slots = total_blocks * 32
-            n_bytes = self.dim // 8
 
             new_packed = np.zeros((total_blocks, n_bytes, 32), dtype=np.uint8)
             new_slot_doc_ids = np.full((total_slots,), -1, dtype=np.int64)
@@ -823,64 +1447,77 @@ class IVFPQ4DIndex:
             new_slot_sb = np.empty((total_slots, 2), dtype=np.float16)
             new_slot_sb[:, 0] = np.float16(0.0)
             new_slot_sb[:, 1] = _PAD_BIAS_F16
-            new_vec_to_slot = np.empty((old_n + n_new,), dtype=np.int32)
+            old_v2s_snapshot = self.vec_to_slot.copy() if self._soar_enabled else None
 
             cursor = 0
             for cid in range(self.nlist):
-                ob0, ob1 = int(old_b_offs[cid]), int(old_b_offs[cid + 1])
-                nb0, nb1 = int(new_b_offs[cid]), int(new_b_offs[cid + 1])
+                ob0 = int(old_b_offs[cid])
+                nb0 = int(new_b_offs[cid])
                 old_sz = int(old_sizes[cid])
-                old_nb = ob1 - ob0
+                old_used_blks = (old_sz + 31) // 32
 
-                # Copy existing packed blocks raw (zero re-encoding!)
-                if old_nb > 0:
-                    new_packed[nb0 : nb0 + old_nb] = self.packed_blocks[ob0:ob1]
+                if old_used_blks > 0:
+                    new_packed[nb0 : nb0 + old_used_blks] = self.packed_blocks[ob0 : ob0 + old_used_blks]
                     os0 = ob0 * 32
                     ns0 = nb0 * 32
-                    if old_sz > 0:
-                        new_slot_doc_ids[ns0 : ns0 + old_sz] = self.slot_doc_ids[os0 : os0 + old_sz]
-                        old_v = self.slot_vec_idx[os0 : os0 + old_sz]
-                        new_slot_vec_idx[ns0 : ns0 + old_sz] = old_v
-                        new_slot_sb[ns0 : ns0 + old_sz] = self.slot_scale_bias_f16[os0 : os0 + old_sz]
-                        new_vec_to_slot[old_v] = np.arange(ns0, ns0 + old_sz, dtype=np.int32)
+                    new_slot_doc_ids[ns0 : ns0 + old_sz] = self.slot_doc_ids[os0 : os0 + old_sz]
+                    old_v = self.slot_vec_idx[os0 : os0 + old_sz]
+                    new_slot_vec_idx[ns0 : ns0 + old_sz] = old_v
+                    new_slot_sb[ns0 : ns0 + old_sz] = self.slot_scale_bias_f16[os0 : os0 + old_sz]
+                    new_slot_range = np.arange(ns0, ns0 + old_sz, dtype=np.int32)
+                    if old_v2s_snapshot is None:
+                        self._vec_to_slot_backing[old_v] = new_slot_range
+                    else:
+                        prim_old = old_v2s_snapshot[old_v] == np.arange(os0, os0 + old_sz, dtype=np.int32)
+                        if bool(np.any(prim_old)):
+                            self._vec_to_slot_backing[old_v[prim_old]] = new_slot_range[prim_old]
 
                 add_n = int(add_counts[cid])
                 if add_n == 0:
                     continue
                 loc_idx = order[cursor : cursor + add_n]
                 cursor += add_n
+                pos = old_sz
+                src_off = 0
+                rem = add_n
 
-                # 1. Refill partial tail block if any lanes remain
-                cap_old = old_nb * 32
-                free_tail = cap_old - old_sz
-                fill_n = min(add_n, free_tail)
-                if fill_n > 0:
-                    tail_blk = nb0 + old_nb - 1
-                    lane0 = old_sz % 32
-                    lane1 = lane0 + fill_n
-                    fill_loc = loc_idx[:fill_n]
-                    new_packed[tail_blk, :, lane0:lane1] = new_codes_u8[fill_loc].T
+                lane0 = pos & 31
+                if lane0 != 0:
+                    take = min(rem, 32 - lane0)
+                    tail_blk = nb0 + (pos >> 5)
+                    sub_loc = loc_idx[:take]
+                    new_packed[tail_blk, :, lane0 : lane0 + take] = ent_codes_u8[sub_loc].T
                     s0 = tail_blk * 32 + lane0
-                    s1 = s0 + fill_n
-                    new_slot_doc_ids[s0:s1] = new_doc_ids[fill_loc]
-                    new_slot_vec_idx[s0:s1] = new_vidx_all[fill_loc]
-                    new_slot_sb[s0:s1] = new_sb[fill_loc]
-                    new_vec_to_slot[new_vidx_all[fill_loc]] = np.arange(s0, s1, dtype=np.int32)
+                    s1 = s0 + take
+                    new_slot_doc_ids[s0:s1] = ent_doc_ids[sub_loc]
+                    new_slot_vec_idx[s0:s1] = ent_vidx[sub_loc]
+                    new_slot_sb[s0:s1] = ent_sb[sub_loc]
+                    prim_m = ent_is_prim[sub_loc]
+                    if bool(np.any(prim_m)):
+                        self._vec_to_slot_backing[ent_vidx[sub_loc][prim_m]] = np.arange(s0, s1, dtype=np.int32)[
+                            prim_m
+                        ]
+                    pos += take
+                    src_off += take
+                    rem -= take
 
-                # 2. Pack overflow into fresh 32-doc FastScan blocks
-                rem_n = add_n - fill_n
-                if rem_n > 0:
-                    rem_loc = loc_idx[fill_n:]
-                    extra_start_b = nb0 + old_nb
-                    new_packed[extra_start_b:nb1] = pack_pq4d_c16_fastscan_blocks(
-                        new_codes_u32[rem_loc], cpu_backend=eff_be, max_threads=eff_thr
+                if rem > 0:
+                    rem_loc = loc_idx[src_off:]
+                    extra_b0 = nb0 + (pos >> 5)
+                    extra_nb = (rem + 31) // 32
+                    new_packed[extra_b0 : extra_b0 + extra_nb] = pack_pq4d_c16_fastscan_blocks(
+                        ent_codes_u32[rem_loc], cpu_backend=eff_be, max_threads=eff_thr
                     )
-                    s0 = extra_start_b * 32
-                    s1 = s0 + rem_n
-                    new_slot_doc_ids[s0:s1] = new_doc_ids[rem_loc]
-                    new_slot_vec_idx[s0:s1] = new_vidx_all[rem_loc]
-                    new_slot_sb[s0:s1] = new_sb[rem_loc]
-                    new_vec_to_slot[new_vidx_all[rem_loc]] = np.arange(s0, s1, dtype=np.int32)
+                    s0 = extra_b0 * 32
+                    s1 = s0 + rem
+                    new_slot_doc_ids[s0:s1] = ent_doc_ids[rem_loc]
+                    new_slot_vec_idx[s0:s1] = ent_vidx[rem_loc]
+                    new_slot_sb[s0:s1] = ent_sb[rem_loc]
+                    prim_m = ent_is_prim[rem_loc]
+                    if bool(np.any(prim_m)):
+                        self._vec_to_slot_backing[ent_vidx[rem_loc][prim_m]] = np.arange(s0, s1, dtype=np.int32)[
+                            prim_m
+                        ]
 
             self.packed_blocks = new_packed
             self.list_block_offsets = new_b_offs
@@ -888,18 +1525,677 @@ class IVFPQ4DIndex:
             self.slot_doc_ids = new_slot_doc_ids
             self.slot_vec_idx = new_slot_vec_idx
             self.slot_scale_bias_f16 = new_slot_sb
-            self.vec_to_slot = new_vec_to_slot
+            if self.residual_mu_c:
+                b2l = np.empty((total_blocks,), dtype=np.int32)
+                for cid in range(self.nlist):
+                    b0, b1 = int(new_b_offs[cid]), int(new_b_offs[cid + 1])
+                    if b1 > b0:
+                        b2l[b0:b1] = cid
+                self.block_to_list = b2l
 
-        self.doc_ids_i64 = np.ascontiguousarray(
-            np.concatenate([self.doc_ids_i64, new_doc_ids], axis=0), dtype=np.int64
-        )
+        self.doc_ids_i64 = self._doc_ids_backing[:tot_n]
+        self.vec_to_slot = self._vec_to_slot_backing[:tot_n]
         self._identity_doc_ids = bool(self._identity_doc_ids and new_is_id)
         if self.rerank_fp16 is not None:
-            new_rr = np.ascontiguousarray(normed.astype(np.float16), dtype=np.float16)
-            self.rerank_fp16 = np.ascontiguousarray(
-                np.concatenate([self.rerank_fp16, new_rr], axis=0), dtype=np.float16
-            )
+            assert self._rerank_backing is not None
+            self._rerank_backing[old_n:tot_n] = normed.astype(np.float16)
+            self.rerank_fp16 = self._rerank_backing[:tot_n]
         return n_new
+
+    def rebalance_lire(
+        self,
+        split_ratio: float = 1.75,
+        merge_ratio: float = 0.25,
+        k_neighbors: int = 16,
+        refresh_centroids: bool = True,
+        *,
+        max_list_size: int | None = None,
+        use_lire_reassign: bool = True,
+        max_splits: int = 512,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """SPFresh/LIRE local list split-merge + selective boundary reassignment + centroid refresh (in-place).
+
+        Rebalances drifted/skewed inverted lists without global k-means or global codebook refit,
+        moving existing PQ4D codes raw for global-mean indexes (zero PQ4D re-encoding!).
+        """
+        if self.num_vectors == 0 or self.nlist == 0:
+            return {
+                "orig_nlist": self.nlist,
+                "new_nlist": self.nlist,
+                "splits_done": 0,
+                "merges_done": 0,
+                "touched_lists": 0,
+                "neighbors_scanned": 0,
+                "vectors_moved_nbr": 0,
+                "max_list_size_before": 0,
+                "max_list_size_after": 0,
+                "mean_list_size_after": 0.0,
+                "std_list_size_before": 0.0,
+                "std_list_size_after": 0.0,
+            }
+        if self.rerank_fp16 is None:
+            raise ValueError("rebalance_lire requires rerank_fp16 (include_rerank_fp16=True)")
+        if split_ratio <= 1.0:
+            raise ValueError(f"split_ratio must be > 1.0, got {split_ratio!r}")
+        if merge_ratio < 0.0 or merge_ratio >= 1.0:
+            raise ValueError(f"merge_ratio must be in [0.0, 1.0), got {merge_ratio!r}")
+
+        n_vecs = self.num_vectors
+        dim = self.dim
+        n_bytes = dim // 8
+        orig_nlist = self.nlist
+        orig_sizes = self.list_sizes.astype(np.int32, copy=False)
+        total_entries = int(np.sum(orig_sizes))
+        mean_sz = total_entries / max(1, orig_nlist)
+        eff_max_sz = (
+            max(8, int(max_list_size))
+            if max_list_size is not None
+            else max(32, int(round(float(split_ratio) * mean_sz)))
+        )
+        eff_min_sz = int(round(float(merge_ratio) * mean_sz)) if merge_ratio > 0.0 else 0
+        eff_seed = (int(self.fwht_seed) + 99) if seed is None else int(seed)
+
+        centroids_list: list[np.ndarray] = [self.centroids_f32[c].copy() for c in range(orig_nlist)]
+        sizes_list: list[int] = [int(orig_sizes[c]) for c in range(orig_nlist)]
+        orig_b0_list: list[int] = [int(self.list_block_offsets[c]) for c in range(orig_nlist)]
+        active_list: list[bool] = [True] * orig_nlist
+        touched: list[dict[str, np.ndarray] | None] = [None] * orig_nlist
+        unsplittable: set[int] = set()
+
+        def ensure_unpacked(cid: int) -> dict[str, np.ndarray]:
+            entry = touched[cid]
+            if entry is not None:
+                return entry
+            b0 = orig_b0_list[cid]
+            sz = sizes_list[cid]
+            s0 = b0 * 32
+            s1 = s0 + sz
+            entry = {
+                "vidx": self.slot_vec_idx[s0:s1].copy(),
+                "doc_ids": self.slot_doc_ids[s0:s1].copy(),
+                "codes_u8": _extract_list_codes_u8(self.packed_blocks, b0, sz, n_bytes),
+                "sb": self.slot_scale_bias_f16[s0:s1].copy(),
+            }
+            touched[cid] = entry
+            return entry
+
+        def dedup_entry_if_soar(ent: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+            if not self._soar_enabled or ent["vidx"].size <= 1:
+                return ent
+            _, first_idx = np.unique(ent["vidx"], return_index=True)
+            if first_idx.size == ent["vidx"].size:
+                return ent
+            keep_idx = np.sort(first_idx)
+            return {k: v[keep_idx].copy() for k, v in ent.items()}
+
+        # Step 0: Fast centroid refresh for drifted non-empty lists
+        if refresh_centroids:
+            for cid in range(orig_nlist):
+                sz = sizes_list[cid]
+                if sz <= 0:
+                    continue
+                s0 = orig_b0_list[cid] * 32
+                v_sl = self.slot_vec_idx[s0 : s0 + sz]
+                mean_v = np.sum(self.rerank_fp16[v_sl].astype(np.float32), axis=0, dtype=np.float64).astype(
+                    np.float32
+                )
+                nm = float(np.linalg.norm(mean_v))
+                if nm > 1e-12:
+                    centroids_list[cid] = mean_v / np.float32(nm)
+
+        # Step 1: LIRE local split of oversized lists (> split_ratio * mean)
+        splits_done = 0
+        merges_done = 0
+        vectors_moved_nbr = 0
+        neighbors_scanned = 0
+
+        while splits_done < int(max_splits):
+            best_c = -1
+            best_sz = eff_max_sz
+            for cid, sz in enumerate(sizes_list):
+                if active_list[cid] and sz > best_sz and cid not in unsplittable:
+                    best_sz = sz
+                    best_c = cid
+            if best_c < 0:
+                break
+
+            c_old = centroids_list[best_c].copy()
+            ent_c = ensure_unpacked(best_c)
+            vidx_c = ent_c["vidx"]
+            x_c = self.rerank_fp16[vidx_c].astype(np.float32)
+
+            c_a, c_b, assign_2 = _local_spherical_2means(x_c, iters=12, seed=eff_seed + splits_done * 17)
+            m_a = assign_2 == 0
+            m_b = ~m_a
+            n_a = int(np.sum(m_a))
+            n_b = int(np.sum(m_b))
+            if n_a < 4 or n_b < 4:
+                unsplittable.add(best_c)
+                continue
+
+            c_new = len(centroids_list)
+            centroids_list[best_c] = c_a
+            centroids_list.append(c_b)
+            active_list.append(True)
+
+            ent_a = {k: v[m_a].copy() for k, v in ent_c.items()}
+            ent_b = {k: v[m_b].copy() for k, v in ent_c.items()}
+            touched[best_c] = ent_a
+            touched.append(ent_b)
+            sizes_list[best_c] = n_a
+            sizes_list.append(n_b)
+            orig_b0_list.append(-1)
+
+            if use_lire_reassign and int(k_neighbors) > 0:
+                act_ids = [i for i, ok in enumerate(active_list) if ok and i != best_c and i != c_new]
+                if act_ids:
+                    c_act = np.asarray([centroids_list[i] for i in act_ids], dtype=np.float32)
+                    nbr_sims = c_act @ c_old
+                    eff_kn = min(int(k_neighbors), len(act_ids))
+                    top_loc = (
+                        np.argpartition(-nbr_sims, eff_kn - 1)[:eff_kn]
+                        if eff_kn < len(act_ids)
+                        else np.arange(len(act_ids))
+                    )
+                    nbrs = np.asarray([act_ids[int(i)] for i in top_loc], dtype=np.int32)
+                    nbr_cents = c_act[top_loc]
+
+                    # Split -> Neighbor symmetric boundary check
+                    s_ab_c = x_c @ np.vstack([c_a, c_b]).T
+                    max_ab_c = np.maximum(s_ab_c[:, 0], s_ab_c[:, 1])
+                    s_nbr_c = x_c @ nbr_cents.T
+                    best_n_col = np.argmax(s_nbr_c, axis=1)
+                    best_n_sim = s_nbr_c[np.arange(x_c.shape[0]), best_n_col]
+                    move_to_nbr = best_n_sim > max_ab_c
+
+                    if bool(np.any(move_to_nbr)):
+                        stay = ~move_to_nbr
+                        stay_a = stay & m_a
+                        stay_b = stay & m_b
+                        touched[best_c] = {k: v[stay_a].copy() for k, v in ent_c.items()}
+                        touched[c_new] = {k: v[stay_b].copy() for k, v in ent_c.items()}
+                        sizes_list[best_c] = int(np.sum(stay_a))
+                        sizes_list[c_new] = int(np.sum(stay_b))
+
+                        mv_idx = np.flatnonzero(move_to_nbr)
+                        mv_dst = nbrs[best_n_col[mv_idx]]
+                        for dst_c in np.unique(mv_dst).tolist():
+                            sub = mv_idx[mv_dst == dst_c]
+                            ent_dst = ensure_unpacked(int(dst_c))
+                            for k in ("vidx", "doc_ids", "codes_u8", "sb"):
+                                ent_dst[k] = np.concatenate([ent_dst[k], ent_c[k][sub]], axis=0)
+                            ent_dst = dedup_entry_if_soar(ent_dst)
+                            touched[int(dst_c)] = ent_dst
+                            sizes_list[int(dst_c)] = int(ent_dst["vidx"].size)
+                            vectors_moved_nbr += int(sub.size)
+
+                    # Neighbor -> Split reassignment
+                    ab_t = np.ascontiguousarray(np.vstack([c_a, c_b]).T, dtype=np.float32)
+                    add_a_chunks: list[dict[str, np.ndarray]] = []
+                    add_b_chunks: list[dict[str, np.ndarray]] = []
+                    for nc_raw in nbrs.tolist():
+                        nc = int(nc_raw)
+                        sz_n = sizes_list[nc]
+                        if sz_n == 0:
+                            continue
+                        neighbors_scanned += 1
+                        if touched[nc] is not None:
+                            vidx_n = touched[nc]["vidx"]  # type: ignore[index]
+                        else:
+                            s0 = orig_b0_list[nc] * 32
+                            vidx_n = self.slot_vec_idx[s0 : s0 + sz_n]
+                        x_n = self.rerank_fp16[vidx_n].astype(np.float32)
+                        s_cur = x_n @ centroids_list[nc]
+                        s_ab = x_n @ ab_t
+                        better_a = (s_ab[:, 0] > s_cur) & (s_ab[:, 0] >= s_ab[:, 1])
+                        better_b = (s_ab[:, 1] > s_cur) & (s_ab[:, 1] > s_ab[:, 0])
+                        moved_any = better_a | better_b
+                        if not bool(np.any(moved_any)):
+                            continue
+                        ent_n = ensure_unpacked(nc)
+                        if bool(np.any(better_a)):
+                            add_a_chunks.append({k: v[better_a] for k, v in ent_n.items()})
+                            vectors_moved_nbr += int(np.sum(better_a))
+                        if bool(np.any(better_b)):
+                            add_b_chunks.append({k: v[better_b] for k, v in ent_n.items()})
+                            vectors_moved_nbr += int(np.sum(better_b))
+                        keep_n = ~moved_any
+                        touched[nc] = {k: v[keep_n].copy() for k, v in ent_n.items()}
+                        sizes_list[nc] = int(np.sum(keep_n))
+
+                    if add_a_chunks:
+                        cur_a = touched[best_c]
+                        assert cur_a is not None
+                        for k in ("vidx", "doc_ids", "codes_u8", "sb"):
+                            cur_a[k] = np.concatenate([cur_a[k], *[ch[k] for ch in add_a_chunks]], axis=0)
+                        cur_a = dedup_entry_if_soar(cur_a)
+                        touched[best_c] = cur_a
+                        sizes_list[best_c] = int(cur_a["vidx"].size)
+                    if add_b_chunks:
+                        cur_b = touched[c_new]
+                        assert cur_b is not None
+                        for k in ("vidx", "doc_ids", "codes_u8", "sb"):
+                            cur_b[k] = np.concatenate([cur_b[k], *[ch[k] for ch in add_b_chunks]], axis=0)
+                        cur_b = dedup_entry_if_soar(cur_b)
+                        touched[c_new] = cur_b
+                        sizes_list[c_new] = int(cur_b["vidx"].size)
+
+                    for upd_c in (best_c, c_new):
+                        ent_u = touched[upd_c]
+                        assert ent_u is not None
+                        if ent_u["vidx"].size > 0:
+                            mean_u = np.sum(
+                                self.rerank_fp16[ent_u["vidx"]].astype(np.float32), axis=0, dtype=np.float64
+                            ).astype(np.float32)
+                            nm = float(np.linalg.norm(mean_u))
+                            if nm > 1e-12:
+                                centroids_list[upd_c] = mean_u / np.float32(nm)
+
+            splits_done += 1
+
+        # Step 2: Merge tiny underflow lists (< merge_ratio * mean) into nearest compatible neighbor
+        if eff_min_sz > 0:
+            for cid in range(len(centroids_list)):
+                if not active_list[cid] or sizes_list[cid] >= eff_min_sz:
+                    continue
+                sz = sizes_list[cid]
+                if sz == 0:
+                    active_list[cid] = False
+                    merges_done += 1
+                    continue
+                cands = [
+                    i
+                    for i, ok in enumerate(active_list)
+                    if ok and i != cid and sizes_list[i] + sz <= eff_max_sz
+                ]
+                if not cands:
+                    continue
+                c_mat = np.asarray([centroids_list[i] for i in cands], dtype=np.float32)
+                best_nbr = cands[int(np.argmax(c_mat @ centroids_list[cid]))]
+                ent_src = ensure_unpacked(cid)
+                ent_dst = ensure_unpacked(best_nbr)
+                for k in ("vidx", "doc_ids", "codes_u8", "sb"):
+                    ent_dst[k] = np.concatenate([ent_dst[k], ent_src[k]], axis=0)
+                ent_dst = dedup_entry_if_soar(ent_dst)
+                touched[best_nbr] = ent_dst
+                sizes_list[best_nbr] = int(ent_dst["vidx"].size)
+                sizes_list[cid] = 0
+                active_list[cid] = False
+                touched[cid] = None
+                mean_d = np.sum(
+                    self.rerank_fp16[ent_dst["vidx"]].astype(np.float32), axis=0, dtype=np.float64
+                ).astype(np.float32)
+                nm = float(np.linalg.norm(mean_d))
+                if nm > 1e-12:
+                    centroids_list[best_nbr] = mean_d / np.float32(nm)
+                merges_done += 1
+
+        # Materialize contiguous blocks over active lists (preserving tail slack & residual_mu_c if enabled)
+        kept_cids = [i for i, ok in enumerate(active_list) if ok and sizes_list[i] > 0]
+        new_nlist = len(kept_cids)
+        new_sizes = np.asarray([sizes_list[i] for i in kept_cids], dtype=np.int32)
+        new_bpl = (((new_sizes + 31) // 32) + self._list_slack_blocks).astype(np.int32)
+        new_b_offs = np.zeros((new_nlist + 1,), dtype=np.int32)
+        np.cumsum(new_bpl, out=new_b_offs[1:])
+        total_blocks = int(new_b_offs[-1])
+        total_slots = total_blocks * 32
+
+        new_packed = np.zeros((total_blocks, n_bytes, 32), dtype=np.uint8)
+        new_slot_doc_ids = np.full((total_slots,), -1, dtype=np.int64)
+        new_slot_vec_idx = np.full((total_slots,), -1, dtype=np.int32)
+        new_slot_sb = np.empty((total_slots, 2), dtype=np.float16)
+        new_slot_sb[:, 0] = np.float16(0.0)
+        new_slot_sb[:, 1] = _PAD_BIAS_F16
+
+        if (
+            self._vec_to_slot_backing is not None
+            and self._vec_to_slot_backing.flags.writeable
+            and int(self._vec_to_slot_backing.shape[0]) >= n_vecs
+        ):
+            new_vec_to_slot = self._vec_to_slot_backing[:n_vecs]
+        else:
+            new_vec_to_slot = np.empty((n_vecs,), dtype=np.int32)
+            self._vec_to_slot_backing = None
+
+        new_centroids = np.empty((new_nlist, dim), dtype=np.float32)
+        new_mu_c_norms = np.zeros((new_nlist,), dtype=np.float32) if self.residual_mu_c else None
+        new_b2l = np.empty((total_blocks,), dtype=np.int32) if self.residual_mu_c else None
+
+        touched_lists_count = 0
+        for new_cid, old_cid in enumerate(kept_cids):
+            sz = int(new_sizes[new_cid])
+            nb0, nb1 = int(new_b_offs[new_cid]), int(new_b_offs[new_cid + 1])
+            used_b = (sz + 31) // 32
+            ns0 = nb0 * 32
+            if new_b2l is not None and nb1 > nb0:
+                new_b2l[nb0:nb1] = new_cid
+
+            ent = touched[old_cid]
+            if ent is None and (not self.residual_mu_c or not refresh_centroids):
+                ob0 = orig_b0_list[old_cid]
+                new_packed[nb0 : nb0 + used_b] = self.packed_blocks[ob0 : ob0 + used_b]
+                os0 = ob0 * 32
+                new_slot_doc_ids[ns0 : ns0 + sz] = self.slot_doc_ids[os0 : os0 + sz]
+                v_slice = self.slot_vec_idx[os0 : os0 + sz]
+                new_slot_vec_idx[ns0 : ns0 + sz] = v_slice
+                new_slot_sb[ns0 : ns0 + sz] = self.slot_scale_bias_f16[os0 : os0 + sz]
+                new_vec_to_slot[v_slice] = np.arange(ns0, ns0 + sz, dtype=np.int32)
+                new_centroids[new_cid] = centroids_list[old_cid]
+                if new_mu_c_norms is not None and self.mu_c_norms_f32 is not None and old_cid < orig_nlist:
+                    new_mu_c_norms[new_cid] = self.mu_c_norms_f32[old_cid]
+            else:
+                if ent is None:
+                    ent = ensure_unpacked(old_cid)
+                else:
+                    touched_lists_count += 1
+                v_slice = ent["vidx"]
+                if self.residual_mu_c:
+                    assert new_mu_c_norms is not None
+                    x_c = self.rerank_fp16[v_slice].astype(np.float32)
+                    mu_c_vec = np.mean(x_c, axis=0, dtype=np.float64).astype(np.float32)
+                    mu_nm = float(np.linalg.norm(mu_c_vec))
+                    new_mu_c_norms[new_cid] = np.float32(mu_nm)
+                    if mu_nm > 1e-12:
+                        new_centroids[new_cid] = mu_c_vec / np.float32(mu_nm)
+                    else:
+                        new_centroids[new_cid] = centroids_list[old_cid]
+                    res_rot = fwht128x2(x_c - mu_c_vec[None, :], self._r1_f32, self._r2_f32)
+                    codes_u32, sb_c = encode_pq4d_c16_with_codebook(
+                        res_rot,
+                        self.codebook_f32,
+                        mu_f32=None,
+                        normalize=False,
+                        apply_fwht=False,
+                        return_scale_bias=True,
+                        use_metal=False,
+                    )
+                    sb_c[:, 1] = np.float16(0.0)
+                    zm_c = ent["sb"][:, 1].astype(np.float32) > 0.0
+                    if bool(np.any(zm_c)):
+                        sb_c[zm_c, 0] = np.float16(0.0)
+                        sb_c[zm_c, 1] = np.float16(1.0)
+                    new_packed[nb0 : nb0 + used_b] = pack_pq4d_c16_fastscan_blocks(
+                        codes_u32, cpu_backend=self.cpu_backend, max_threads=self.max_threads
+                    )
+                    new_slot_sb[ns0 : ns0 + sz] = sb_c
+                else:
+                    new_centroids[new_cid] = centroids_list[old_cid]
+                    codes_u32 = np.ascontiguousarray(ent["codes_u8"], dtype=np.uint8).view(np.uint32).reshape(
+                        sz, dim // 32
+                    )
+                    new_packed[nb0 : nb0 + used_b] = pack_pq4d_c16_fastscan_blocks(
+                        codes_u32, cpu_backend=self.cpu_backend, max_threads=self.max_threads
+                    )
+                    new_slot_sb[ns0 : ns0 + sz] = ent["sb"]
+                new_slot_doc_ids[ns0 : ns0 + sz] = ent["doc_ids"]
+                new_slot_vec_idx[ns0 : ns0 + sz] = v_slice
+                new_vec_to_slot[v_slice] = np.arange(ns0, ns0 + sz, dtype=np.int32)
+
+        stats = {
+            "orig_nlist": orig_nlist,
+            "new_nlist": new_nlist,
+            "splits_done": splits_done,
+            "merges_done": merges_done,
+            "touched_lists": touched_lists_count,
+            "neighbors_scanned": neighbors_scanned,
+            "vectors_moved_nbr": vectors_moved_nbr,
+            "max_list_size_before": int(np.max(orig_sizes)) if orig_nlist > 0 else 0,
+            "max_list_size_after": int(np.max(new_sizes)) if new_nlist > 0 else 0,
+            "mean_list_size_after": float(np.mean(new_sizes)) if new_nlist > 0 else 0.0,
+            "std_list_size_before": float(np.std(orig_sizes)) if orig_nlist > 0 else 0.0,
+            "std_list_size_after": float(np.std(new_sizes)) if new_nlist > 0 else 0.0,
+        }
+
+        self.nlist = new_nlist
+        self.centroids_f32 = np.ascontiguousarray(new_centroids, dtype=np.float32)
+        self.mu_c_norms_f32 = new_mu_c_norms
+        self.block_to_list = new_b2l
+        self.packed_blocks = new_packed
+        self.list_block_offsets = new_b_offs
+        self.list_sizes = new_sizes
+        self.slot_doc_ids = new_slot_doc_ids
+        self.slot_vec_idx = new_slot_vec_idx
+        self.slot_scale_bias_f16 = new_slot_sb
+        self.vec_to_slot = new_vec_to_slot
+        return stats
+
+    def _score_allowed_direct_fp16(
+        self,
+        q_norm: np.ndarray,
+        allowed_vidx: np.ndarray,
+        *,
+        top_k: int,
+        cpu_backend: CpuBackendMode = "auto",
+        max_threads: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Direct native NEON/AVX2 FP16 exact scorer over `allowed_vidx` (zero copy, 100% exact recall)."""
+        assert self.rerank_fp16 is not None
+        q_n = int(q_norm.shape[0])
+        n_allowed = int(allowed_vidx.size)
+        out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
+        out_id = np.full((q_n, top_k), -1, dtype=np.int64)
+        if q_n == 0 or n_allowed == 0:
+            return out_sc, out_id
+
+        eff_k = min(int(top_k), n_allowed)
+        q_f16 = np.ascontiguousarray(q_norm.astype(np.float16).astype(np.float32), dtype=np.float32)
+        q_finite = np.all(np.isfinite(q_f16), axis=1)
+        if not bool(np.any(q_finite)):
+            return out_sc, out_id
+
+        if bool(np.all(q_finite)):
+            q_sub = q_f16
+            row_map: np.ndarray | None = None
+        else:
+            row_map = np.flatnonzero(q_finite)
+            q_sub = np.ascontiguousarray(q_f16[row_map], dtype=np.float32)
+
+        cand_i32 = np.ascontiguousarray(allowed_vidx, dtype=np.int32)
+        if self._identity_doc_ids:
+            rr_i, rr_s = rerank_dense_fp16_candidates_fast(
+                q_sub,
+                self.rerank_fp16,
+                cand_i32,
+                k=eff_k,
+                cpu_backend=cpu_backend,
+                max_threads=int(max_threads),
+            )
+            if rr_i.ndim == 1:
+                rr_i = rr_i[None, :]
+                rr_s = rr_s[None, :]
+            if row_map is None:
+                out_id[:, :eff_k] = rr_i.astype(np.int64, copy=False)
+                out_sc[:, :eff_k] = rr_s
+            else:
+                out_id[row_map, :eff_k] = rr_i.astype(np.int64, copy=False)
+                out_sc[row_map, :eff_k] = rr_s
+            return out_sc, out_id
+
+        allowed_doc_ids = self.doc_ids_i64[cand_i32]
+        cand_scores = rerank_dense_fp16_candidates_fast(
+            q_sub,
+            self.rerank_fp16,
+            cand_i32,
+            k=None,
+            cpu_backend=cpu_backend,
+            max_threads=int(max_threads),
+        )
+        if cand_scores.ndim == 1:
+            cand_scores = cand_scores[None, :]
+        for li in range(int(q_sub.shape[0])):
+            dst_qi = li if row_map is None else int(row_map[li])
+            top_sc, top_ids = _exact_topk_custom_ids(cand_scores[li], allowed_doc_ids, eff_k)
+            take = int(top_ids.size)
+            if take > 0:
+                out_sc[dst_qi, :take] = top_sc
+                out_id[dst_qi, :take] = top_ids
+        return out_sc, out_id
+
+    def _finalize_vidx_candidates_batch(
+        self,
+        q_norm: np.ndarray,
+        cand_vidx: np.ndarray,
+        cand_sc: np.ndarray,
+        out_sc: np.ndarray,
+        out_id: np.ndarray,
+        *,
+        top_k: int,
+        eff_rerank_k: int,
+        cpu_backend: CpuBackendMode,
+        max_threads: int,
+        row_indices: np.ndarray | None = None,
+    ) -> None:
+        """Finalize `[M, R]` deduplicated vector-index candidates via fused FP16 rerank + `(-score, doc_id)` tie-break."""
+        m_rows = int(cand_vidx.shape[0])
+        if m_rows == 0 or int(cand_vidx.shape[1]) == 0 or top_k <= 0:
+            return
+        valid_mask = cand_vidx >= 0
+
+        if self.rerank_fp16 is not None and eff_rerank_k > 0:
+            q_sub = q_norm if row_indices is None else q_norm[row_indices]
+            q_f16 = np.ascontiguousarray(q_sub.astype(np.float16).astype(np.float32), dtype=np.float32)
+            c_i32 = np.ascontiguousarray(cand_vidx, dtype=np.int32)
+            if self._identity_doc_ids:
+                rr_i, rr_s = rerank_dense_fp16_candidates_fast(
+                    q_f16,
+                    self.rerank_fp16,
+                    c_i32,
+                    k=int(top_k),
+                    cpu_backend=cpu_backend,
+                    max_threads=int(max_threads),
+                )
+                if rr_i.ndim == 1:
+                    rr_i = rr_i[None, :]
+                    rr_s = rr_s[None, :]
+                if row_indices is None:
+                    out_id[:, :top_k] = rr_i.astype(np.int64, copy=False)
+                    out_sc[:, :top_k] = rr_s
+                else:
+                    out_id[row_indices, :top_k] = rr_i.astype(np.int64, copy=False)
+                    out_sc[row_indices, :top_k] = rr_s
+                return
+
+            cand_scores = rerank_dense_fp16_candidates_fast(
+                q_f16,
+                self.rerank_fp16,
+                c_i32,
+                k=None,
+                cpu_backend=cpu_backend,
+                max_threads=int(max_threads),
+            )
+            if cand_scores.ndim == 1:
+                cand_scores = cand_scores[None, :]
+            for li in range(m_rows):
+                dst_qi = li if row_indices is None else int(row_indices[li])
+                vm = valid_mask[li]
+                if not bool(np.any(vm)):
+                    continue
+                v_idx = c_i32[li, vm]
+                c_ids = self.doc_ids_i64[v_idx]
+                top_sc, top_ids = _exact_topk_custom_ids(cand_scores[li, vm], c_ids, int(top_k))
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[dst_qi, :take] = top_sc
+                    out_id[dst_qi, :take] = top_ids
+            return
+
+        for li in range(m_rows):
+            dst_qi = li if row_indices is None else int(row_indices[li])
+            vm = valid_mask[li]
+            if not bool(np.any(vm)):
+                continue
+            v_idx = cand_vidx[li, vm]
+            c_ids = self.doc_ids_i64[v_idx]
+            top_sc, top_ids = _exact_topk_custom_ids(cand_sc[li, vm], c_ids, int(top_k))
+            take = int(top_ids.size)
+            if take > 0:
+                out_sc[dst_qi, :take] = top_sc
+                out_id[dst_qi, :take] = top_ids
+
+    def _search_soar_or_muc_numpy(
+        self,
+        q_norm: np.ndarray,
+        q_rot: np.ndarray,
+        q_const: np.ndarray,
+        probed_all: np.ndarray,
+        list_biases: np.ndarray | None,
+        *,
+        stage1_k: int,
+        allow_bitset: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pure-NumPy fallback for SOAR / per-list `mu_c` IVF search (exact parity with C++ kernel)."""
+        q_n = int(q_norm.shape[0])
+        out_vidx = np.full((q_n, stage1_k), -1, dtype=np.int32)
+        out_sc = np.full((q_n, stage1_k), -1e30, dtype=np.float32)
+        b_offs = self.list_block_offsets
+        n_bytes = self.dim // 8
+        n_words = self.dim // 32
+
+        for qi in range(q_n):
+            if not bool(np.all(np.isfinite(q_rot[qi]))):
+                continue
+            best_by_vidx: dict[int, float] = {}
+            plist = probed_all[qi]
+            for cid in plist.tolist():
+                if cid < 0 or cid >= self.nlist:
+                    continue
+                sz = int(self.list_sizes[cid])
+                if sz <= 0:
+                    continue
+                b0 = int(b_offs[cid])
+                s0 = b0 * 32
+                s1 = s0 + sz
+                v_c = self.slot_vec_idx[s0:s1]
+                d_c = self.slot_doc_ids[s0:s1]
+                valid = (v_c >= 0) & (d_c >= 0)
+                if allow_bitset is not None:
+                    v_u64 = np.maximum(v_c, 0).astype(np.uint64)
+                    valid = valid & (
+                        ((allow_bitset[v_u64 >> np.uint64(6)] >> (v_u64 & np.uint64(63))) & np.uint64(1)) != 0
+                    )
+                if not bool(np.any(valid)):
+                    continue
+                loc_valid = np.flatnonzero(valid)
+                codes_u8_all = _extract_list_codes_u8(self.packed_blocks, b0, sz, n_bytes)
+                codes_u32 = np.ascontiguousarray(codes_u8_all[loc_valid], dtype=np.uint8).view(np.uint32).reshape(
+                    loc_valid.size, n_words
+                )
+                sb_c = np.ascontiguousarray(self.slot_scale_bias_f16[s0 + loc_valid], dtype=np.float16)
+                lb = float(list_biases[qi, cid]) if list_biases is not None else float(q_const[qi])
+                sc_c = pq4d_c16_score_dense_cpu(
+                    q_rot[qi : qi + 1],
+                    np.asarray([lb], dtype=np.float32),
+                    self.codebook_f32,
+                    codes_u32,
+                    sb_c,
+                )[0]
+                v_sel = v_c[loc_valid]
+                for vi, sv in zip(v_sel.tolist(), sc_c.tolist()):
+                    if math.isnan(sv):
+                        continue
+                    prev = best_by_vidx.get(vi)
+                    if prev is None or sv > prev:
+                        best_by_vidx[vi] = sv
+
+            if not best_by_vidx:
+                continue
+            v_arr = np.fromiter(best_by_vidx.keys(), dtype=np.int32, count=len(best_by_vidx))
+            s_arr = np.fromiter(best_by_vidx.values(), dtype=np.float32, count=len(best_by_vidx))
+            d_arr = self.doc_ids_i64[v_arr]
+            take = min(int(stage1_k), int(v_arr.size))
+            if take == int(v_arr.size) or int(v_arr.size) <= 64:
+                ord_i = np.lexsort((d_arr, -s_arr))[:take]
+                out_vidx[qi, :take] = v_arr[ord_i]
+                out_sc[qi, :take] = s_arr[ord_i]
+            else:
+                thresh = np.partition(s_arr, int(v_arr.size) - take)[int(v_arr.size) - take]
+                cand = np.flatnonzero(s_arr >= thresh)
+                ord_i = np.lexsort((d_arr[cand], -s_arr[cand]))[:take]
+                sel = cand[ord_i]
+                out_vidx[qi, :take] = v_arr[sel]
+                out_sc[qi, :take] = s_arr[sel]
+        return out_vidx, out_sc
 
     def _score_allowed_direct(
         self,
@@ -913,8 +2209,10 @@ class IVFPQ4DIndex:
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
         polish_extra: int = 48,
+        slot_bitset: np.ndarray | None = None,
+        allow_bitset: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Exact / C++ zero-copy bitset FastScan scorer for high-selectivity filters (high recall, zero leaks)."""
+        """Exact NEON FP16 / C++ zero-copy bitset FastScan scorer for high-selectivity filters (zero leaks)."""
         q_n = int(q_norm.shape[0])
         n_allowed = int(allowed_vidx.size)
         out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
@@ -924,33 +2222,98 @@ class IVFPQ4DIndex:
         eff_k = min(int(top_k), n_allowed)
         allowed_doc_ids = self.doc_ids_i64[allowed_vidx]
 
-        # Tiny allowed sets (<= max(eff_rerank_k, 128) rows): direct FP16 scoring takes < 0.05 ms and is 100% exact.
-        direct_fp16_cap = max(int(eff_rerank_k), 128)
-        if self.rerank_fp16 is not None and (eff_rerank_k >= n_allowed or (eff_rerank_k > 0 and n_allowed <= direct_fp16_cap)):
-            sub_rr = self.rerank_fp16[allowed_vidx].astype(np.float32)
-            q_f16 = q_norm.astype(np.float16).astype(np.float32)
-            exact_sc = (q_f16 @ sub_rr.T).astype(np.float32)
-            for qi in range(q_n):
-                row = exact_sc[qi]
-                part = (
-                    np.argpartition(-row, eff_k - 1)[:eff_k]
-                    if eff_k < n_allowed
-                    else np.arange(n_allowed)
+        # Direct native NEON/AVX2 FP16 crossover (calibrated <= 2048 rows: 1.5x-4.5x faster & 100% exact!)
+        direct_fp16_cap = max(int(eff_rerank_k), _DIRECT_FP16_CROSSOVER_CAP)
+        if self.rerank_fp16 is not None and (
+            eff_rerank_k >= n_allowed or (eff_rerank_k > 0 and n_allowed <= direct_fp16_cap)
+        ):
+            return self._score_allowed_direct_fp16(
+                q_norm,
+                allowed_vidx,
+                top_k=int(top_k),
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+            )
+
+        # SOAR / per-list mu_c / non-identity custom doc_id filtered direct scan over all lists
+        # (preserves exact mu_c bias, dedup, and exact (-score, doc_id) tie-breaking!)
+        if self.residual_mu_c or self._soar_enabled or (not self._identity_doc_ids and cpu_backend != "numpy"):
+            vidx_bs = (
+                allow_bitset
+                if allow_bitset is not None
+                else pack_allow_bitset(allowed_vidx, self.num_vectors)
+            )
+            all_lists = np.ascontiguousarray(
+                np.broadcast_to(np.arange(self.nlist, dtype=np.int32)[None, :], (q_n, self.nlist)).copy(),
+                dtype=np.int32,
+            )
+            list_biases: np.ndarray | None = None
+            if self.residual_mu_c:
+                assert self.mu_c_norms_f32 is not None
+                list_biases = np.ascontiguousarray(
+                    (q_norm @ self.centroids_f32.T) * self.mu_c_norms_f32[None, :],
+                    dtype=np.float32,
                 )
-                c_ids = allowed_doc_ids[part]
-                c_sc = row[part]
-                order = np.lexsort((c_ids, -c_sc))
-                out_sc[qi, :eff_k] = c_sc[order]
-                out_id[qi, :eff_k] = c_ids[order]
+            stage1_k = (
+                min(n_allowed, max(eff_k, int(eff_rerank_k), 128))
+                if (self.rerank_fp16 is not None and eff_rerank_k > 0)
+                else eff_k
+            )
+            native_res = None
+            if cpu_backend != "numpy":
+                native_res = ivf_soar_batch_topk_fast(
+                    q_rot,
+                    q_const,
+                    self.codebook_f32,
+                    self.packed_blocks,
+                    self.slot_scale_bias_f16,
+                    all_lists,
+                    self.list_block_offsets,
+                    list_biases_f32=list_biases,
+                    block_to_list=self.block_to_list,
+                    slot_vec_idx=self.slot_vec_idx,
+                    slot_doc_ids=self.slot_doc_ids,
+                    allow_vidx_bitset=vidx_bs,
+                    top_k=max(1, stage1_k),
+                    polish_extra=max(int(polish_extra), 48),
+                    dedup_vidx=self._soar_enabled,
+                    cpu_backend=cpu_backend,
+                    max_threads=int(max_threads),
+                )
+            if native_res is not None:
+                cand_vidx, cand_sc = native_res
+            else:
+                cand_vidx, cand_sc = self._search_soar_or_muc_numpy(
+                    q_norm,
+                    q_rot,
+                    q_const,
+                    all_lists,
+                    list_biases,
+                    stage1_k=max(1, stage1_k),
+                    allow_bitset=vidx_bs,
+                )
+            self._finalize_vidx_candidates_batch(
+                q_norm,
+                cand_vidx,
+                cand_sc,
+                out_sc,
+                out_id,
+                top_k=eff_k,
+                eff_rerank_k=eff_rerank_k,
+                cpu_backend=cpu_backend,
+                max_threads=int(max_threads),
+            )
             return out_sc, out_id
 
         # Zero-copy C++ bitset FastScan across allowed slots + top-stage1_k FP16 polish
-        # (avoids copying thousands of scattered FP16 mmap rows into Python/NumPy).
         pq_filt_fn = getattr(_cpu_kernels, "pq4d_c16_search_topk_fastscan", pq4d_c16_topk_dense_fastscan)
         if cpu_backend != "numpy" and _fn_accepts_kwarg(pq_filt_fn, "allow_bitset"):
             total_slots = int(self.slot_doc_ids.shape[0])
-            allowed_slots = self.vec_to_slot[allowed_vidx]
-            slot_bitset = pack_allow_bitset(allowed_slots, total_slots)
+            eff_slot_bs = (
+                slot_bitset
+                if slot_bitset is not None
+                else pack_allow_bitset(self.vec_to_slot[allowed_vidx], total_slots)
+            )
             stage1_k = (
                 min(n_allowed, max(eff_k, int(eff_rerank_k), 128))
                 if (self.rerank_fp16 is not None and eff_rerank_k > 0)
@@ -966,7 +2329,7 @@ class IVFPQ4DIndex:
                 num_vectors=total_slots,
                 k=stage1_k,
                 polish_extra=eff_polish,
-                allow_bitset=slot_bitset,
+                allow_bitset=eff_slot_bs,
                 cpu_backend=cpu_backend,
                 max_threads=int(max_threads),
             )
@@ -1002,29 +2365,28 @@ class IVFPQ4DIndex:
         for qi in range(q_n):
             row = stage1[qi]
             if self.rerank_fp16 is not None and eff_rerank_k > 0:
-                loc_c = (
-                    np.argpartition(-row, eff_r - 1)[:eff_r]
-                    if eff_r < n_allowed
-                    else np.arange(n_allowed)
-                )
+                if eff_r < n_allowed:
+                    thresh = np.partition(row, n_allowed - eff_r)[n_allowed - eff_r]
+                    cand = np.flatnonzero(row >= thresh)
+                    ord_s1 = np.lexsort((allowed_doc_ids[cand], -row[cand]))[:eff_r]
+                    loc_c = cand[ord_s1]
+                else:
+                    loc_c = np.arange(n_allowed)
                 c_vidx = allowed_vidx[loc_c]
                 c_ids = allowed_doc_ids[loc_c]
                 q_f16 = q_norm[qi].astype(np.float16).astype(np.float32)
                 c_sc = (self.rerank_fp16[c_vidx].astype(np.float32) @ q_f16).astype(np.float32)
-                order = np.lexsort((c_ids, -c_sc))[:eff_k]
-                out_sc[qi, :eff_k] = c_sc[order]
-                out_id[qi, :eff_k] = c_ids[order]
+                top_sc, top_ids = _exact_topk_custom_ids(c_sc, c_ids, eff_k)
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[qi, :take] = top_sc
+                    out_id[qi, :take] = top_ids
             else:
-                loc_c = (
-                    np.argpartition(-row, eff_k - 1)[:eff_k]
-                    if eff_k < n_allowed
-                    else np.arange(n_allowed)
-                )
-                c_ids = allowed_doc_ids[loc_c]
-                c_sc = row[loc_c]
-                order = np.lexsort((c_ids, -c_sc))
-                out_sc[qi, :eff_k] = c_sc[order]
-                out_id[qi, :eff_k] = c_ids[order]
+                top_sc, top_ids = _exact_topk_custom_ids(row, allowed_doc_ids, eff_k)
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[qi, :take] = top_sc
+                    out_id[qi, :take] = top_ids
         return out_sc, out_id
 
     def search(
@@ -1039,8 +2401,30 @@ class IVFPQ4DIndex:
         *,
         max_threads: int | None = None,
         query_vector_space: str | None = None,
+        use_metal: bool | Literal["auto"] | None = False,
+        rerank_on_cpu: bool | Literal["auto"] = "auto",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Sublinear IVF-FastScan Dense search returning `(scores, doc_ids)`."""
+        if use_metal is not False:
+            from ._vpack_ivf_metal import search_ivfpq4d_metal  # noqa: PLC0415
+
+            metal_res = search_ivfpq4d_metal(
+                self,
+                queries,
+                top_k=top_k,
+                nprobe=nprobe,
+                rerank_k=rerank_k,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+                query_vector_space=query_vector_space,
+                force_metal=(use_metal is True),
+                rerank_on_cpu=rerank_on_cpu,
+                _fallback_cpu=False,
+            )
+            if metal_res is not None:
+                return metal_res
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -1083,36 +2467,62 @@ class IVFPQ4DIndex:
         stage1_k = max(int(top_k), eff_rerank_k)
         polish_extra = 48 if (self.rerank_fp16 is not None or rerank_k is None) else max(48, int(rerank_k))
 
-        q_norm = l2_normalize_f32(q_arr)
-        q_rot, q_const = _prepare_pq4d_queries_cpu(q_norm, self.mu_f32, self._r1_f32, self._r2_f32)
+        if not bool(np.isfinite(q_arr).all()):
+            out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
+            out_id = np.full((q_n, top_k), -1, dtype=np.int64)
+            valid_q = np.flatnonzero(np.all(np.isfinite(q_arr), axis=1))
+            if valid_q.size > 0:
+                v_sc, v_id = self.search(
+                    q_arr[valid_q],
+                    top_k=top_k,
+                    nprobe=nprobe,
+                    rerank_k=rerank_k,
+                    allow_ids=allow_ids,
+                    allow_mask=allow_mask,
+                    cpu_backend=cpu_backend,
+                    max_threads=max_threads,
+                    query_vector_space=query_vector_space,
+                )
+                out_sc[valid_q] = v_sc
+                out_id[valid_q] = v_id
+            return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
-        # Selective filter direct exact path: faster than IVF probing AND guarantees 1.00 recall at 1% selectivity!
-        if allow_bitset is not None:
+        q_norm = l2_normalize_f32(q_arr)
+
+        # Direct native NEON/AVX2 FP16 crossover for selective filters BEFORE FWHT & coarse SGEMM (fs-0ryj)!
+        if allow_bitset is not None and self.rerank_fp16 is not None and eff_rerank_k > 0:
             assert allowed_vidx is not None
             n_allowed = int(allowed_vidx.size)
-            avg_probed = (n_vecs * eff_nprobe) // max(1, self.nlist)
-            if n_allowed <= max(int(top_k) * 8, 512, avg_probed) or (
-                eff_nprobe >= self.nlist and n_allowed * 4 <= n_vecs
-            ):
-                sc_d, id_d = self._score_allowed_direct(
+            direct_fp16_cap = max(int(eff_rerank_k), _DIRECT_FP16_CROSSOVER_CAP)
+            if n_allowed <= direct_fp16_cap:
+                sc_d, id_d = self._score_allowed_direct_fp16(
                     q_norm,
-                    q_rot,
-                    q_const,
                     allowed_vidx,
                     top_k=int(top_k),
-                    eff_rerank_k=eff_rerank_k,
                     cpu_backend=cpu_backend,
                     max_threads=eff_thr_cfg,
-                    polish_extra=polish_extra,
                 )
                 return (sc_d[0], id_d[0]) if was_1d else (sc_d, id_d)
+
+        if self.residual_mu_c:
+            q_rot = np.ascontiguousarray(fwht128x2(q_norm, self._r1_f32, self._r2_f32), dtype=np.float32)
+            q_const = np.zeros((q_n,), dtype=np.float32)
+        else:
+            q_rot, q_const = _prepare_pq4d_queries_cpu(q_norm, self.mu_f32, self._r1_f32, self._r2_f32)
 
         out_sc = np.full((q_n, top_k), -1e30, dtype=np.float32)
         out_id = np.full((q_n, top_k), -1, dtype=np.int64)
         total_slots = int(self.slot_doc_ids.shape[0])
+        b_offs = self.list_block_offsets
 
-        # Full-scan zero-copy fast path when nprobe == nlist and unfiltered
-        if eff_nprobe >= self.nlist and allow_bitset is None:
+        # Full-scan zero-copy fast path when nprobe == nlist, unfiltered, identity doc_ids, and legacy global-mean non-SOAR
+        if (
+            eff_nprobe >= self.nlist
+            and allow_bitset is None
+            and self._identity_doc_ids
+            and not self.residual_mu_c
+            and not self._soar_enabled
+        ):
             k_req = min(stage1_k, total_slots)
             slot_i, slot_s = pq4d_c16_topk_dense_fastscan(
                 q_rot,
@@ -1145,9 +2555,228 @@ class IVFPQ4DIndex:
                 out_id[qi, :take] = c_ids[order]
             return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
 
-        # Coarse centroid scoring (1 batched BLAS SGEMM for all Q queries!)
-        coarse_sims = q_norm @ self.centroids_f32.T
-        b_offs = self.list_block_offsets
+        slot_bitset_shared: np.ndarray | None = None
+        list_biases: np.ndarray | None = None
+
+        if allow_bitset is not None:
+            assert allowed_vidx is not None
+            n_allowed = int(allowed_vidx.size)
+            list_blocks = np.diff(b_offs).astype(np.int32)
+
+            # Per-list bitset popcnt empty-list skipping + cardinality-aware list planner (fs-0ryj)
+            if not self._soar_enabled:
+                slot_bitset_shared = pack_allow_bitset(self.vec_to_slot[allowed_vidx], total_slots)
+                list_pop, total_active_blocks = _compute_list_popcnt(slot_bitset_shared, b_offs)
+            else:
+                cnt_res = (
+                    ivf_count_allowed_per_list_fast(
+                        allow_bitset,
+                        self.slot_vec_idx,
+                        b_offs,
+                        self.list_sizes,
+                        cpu_backend=cpu_backend,
+                    )
+                    if cpu_backend != "numpy"
+                    else None
+                )
+                if cnt_res is not None:
+                    list_pop, list_act_blks = cnt_res
+                    total_active_blocks = int(np.sum(list_act_blks))
+                else:
+                    sv_2d = self.slot_vec_idx.reshape(self.total_blocks, 32)
+                    safe_u64 = np.maximum(sv_2d, 0).astype(np.uint64)
+                    lane_ok = (sv_2d >= 0) & (
+                        ((allow_bitset[safe_u64 >> np.uint64(6)] >> (safe_u64 & np.uint64(63))) & np.uint64(1))
+                        != 0
+                    )
+                    blk_pop = np.sum(lane_ok, axis=1, dtype=np.int32)
+                    total_active_blocks = int(np.count_nonzero(blk_pop))
+                    csum = np.empty((self.total_blocks + 1,), dtype=np.int32)
+                    csum[0] = 0
+                    np.cumsum(blk_pop, out=csum[1:])
+                    list_pop = (csum[b_offs[1:]] - csum[b_offs[:-1]]).astype(np.int32, copy=False)
+
+            ne_idx = np.flatnonzero(list_pop > 0).astype(np.int32)
+            n_ne = int(ne_idx.size)
+            if n_ne == 0:
+                return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
+
+            if n_ne == self.nlist:
+                coarse_sims_ne = q_norm @ self.centroids_f32.T
+            else:
+                coarse_sims_ne = q_norm @ self.centroids_f32[ne_idx].T
+
+            ne_pop = list_pop[ne_idx]
+            total_ne_pop = int(np.sum(ne_pop))
+            ne_blks = list_blocks[ne_idx]
+            avg_probed = (n_vecs * eff_nprobe) // max(1, self.nlist)
+            target_allowed = max(avg_probed, stage1_k * 12, int(top_k) * 16)
+            eff_target = max(1, min(int(math.ceil(total_ne_pop * 0.95)), target_allowed))
+
+            ord_ne = np.argsort(-coarse_sims_ne, axis=1, kind="stable")
+            cum_pop = np.cumsum(ne_pop[ord_ne], axis=1)
+            hit_t = cum_pop >= eff_target
+            need_idx = np.where(hit_t[:, -1], np.argmax(hit_t, axis=1) + 1, n_ne)
+            cov98 = max(1, min(total_ne_pop, int(math.ceil(total_ne_pop * 0.98))))
+            hit98 = cum_pop >= cov98
+            idx98 = np.where(hit98[:, -1], np.argmax(hit98, axis=1) + 1, n_ne)
+            # When a filter concentrates into a subset of lists (n_ne < nlist), out-of-cone queries
+            # see noisier boundary centroid ranks; widen probe allowance up to 2x eff_nprobe (capped by n_ne)
+            # while still skipping 100% of empty lists.
+            skew_mult = 1.0 if n_ne == self.nlist else min(2.0, float(self.nlist) / float(max(1, n_ne)))
+            skew_min = min(n_ne, int(math.ceil(float(eff_nprobe) * skew_mult)))
+            min_lists = np.minimum(skew_min, idx98)
+            q_probe_k = np.maximum(need_idx, min_lists)
+
+            cum_blks = np.cumsum(ne_blks[ord_ne], axis=1)
+            q_blks = cum_blks[np.arange(q_n), q_probe_k - 1]
+
+            if (not self.residual_mu_c and not self._soar_enabled) and (
+                n_allowed <= max(int(top_k) * 8, 512)
+                or float(np.mean(q_blks)) >= 0.85 * float(max(1, self.total_blocks))
+            ):
+                sc_d, id_d = self._score_allowed_direct(
+                    q_norm,
+                    q_rot,
+                    q_const,
+                    allowed_vidx,
+                    top_k=int(top_k),
+                    eff_rerank_k=eff_rerank_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr_cfg,
+                    polish_extra=polish_extra,
+                    slot_bitset=slot_bitset_shared,
+                    allow_bitset=allow_bitset,
+                )
+                return (sc_d[0], id_d[0]) if was_1d else (sc_d, id_d)
+
+            max_p = int(np.max(q_probe_k))
+            probed_all = np.full((q_n, max_p), -1, dtype=np.int32)
+            top_ord = ord_ne[:, :max_p]
+            keep_p = np.arange(max_p, dtype=np.int32)[None, :] < q_probe_k[:, None]
+            probed_all[keep_p] = ne_idx[top_ord[keep_p]]
+
+            if self.residual_mu_c:
+                assert self.mu_c_norms_f32 is not None
+                if n_ne == self.nlist:
+                    list_biases = np.ascontiguousarray(
+                        coarse_sims_ne * self.mu_c_norms_f32[None, :], dtype=np.float32
+                    )
+                else:
+                    list_biases = np.zeros((q_n, self.nlist), dtype=np.float32)
+                    list_biases[:, ne_idx] = coarse_sims_ne * self.mu_c_norms_f32[ne_idx][None, :]
+        else:
+            # Unfiltered coarse centroid scoring (1 batched BLAS SGEMM for all Q queries!)
+            coarse_sims = q_norm @ self.centroids_f32.T
+            if eff_nprobe < self.nlist:
+                probed_all = np.ascontiguousarray(
+                    np.argpartition(-coarse_sims, eff_nprobe - 1, axis=1)[:, :eff_nprobe],
+                    dtype=np.int32,
+                )
+            else:
+                probed_all = np.ascontiguousarray(
+                    np.broadcast_to(np.arange(self.nlist, dtype=np.int32)[None, :], (q_n, self.nlist)).copy(),
+                    dtype=np.int32,
+                )
+            if self.residual_mu_c:
+                assert self.mu_c_norms_f32 is not None
+                # Zero-SGEMM collinear identity: <q, mu_c[c]> == ||mu_c[c]|| * <q, c_unit[c]>!
+                list_biases = np.ascontiguousarray(
+                    coarse_sims * self.mu_c_norms_f32[None, :], dtype=np.float32
+                )
+
+        # SOAR spilling, per-list collinear mu_c residual, or custom non-identity doc_id path
+        # (native C++17 with exact (-score, doc_id) heap ties + pure-NumPy fallback)
+        if self.residual_mu_c or self._soar_enabled or not self._identity_doc_ids:
+            k_req_soar = (
+                min(stage1_k, n_vecs)
+                if allow_bitset is None
+                else min(stage1_k, int(allowed_vidx.size))  # type: ignore[union-attr]
+            )
+            native_res = None
+            if cpu_backend != "numpy":
+                native_res = ivf_soar_batch_topk_fast(
+                    q_rot,
+                    q_const,
+                    self.codebook_f32,
+                    self.packed_blocks,
+                    self.slot_scale_bias_f16,
+                    probed_all,
+                    b_offs,
+                    list_biases_f32=list_biases,
+                    block_to_list=self.block_to_list,
+                    slot_vec_idx=self.slot_vec_idx,
+                    slot_doc_ids=self.slot_doc_ids,
+                    allow_vidx_bitset=allow_bitset,
+                    top_k=max(1, k_req_soar),
+                    polish_extra=polish_extra,
+                    dedup_vidx=self._soar_enabled,
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr_cfg,
+                )
+            if native_res is not None:
+                cand_vidx, cand_sc = native_res
+            else:
+                cand_vidx, cand_sc = self._search_soar_or_muc_numpy(
+                    q_norm,
+                    q_rot,
+                    q_const,
+                    probed_all,
+                    list_biases,
+                    stage1_k=max(1, k_req_soar),
+                    allow_bitset=allow_bitset,
+                )
+
+            if allow_bitset is None:
+                self._finalize_vidx_candidates_batch(
+                    q_norm,
+                    cand_vidx,
+                    cand_sc,
+                    out_sc,
+                    out_id,
+                    top_k=int(top_k),
+                    eff_rerank_k=eff_rerank_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr_cfg,
+                )
+                return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
+
+            assert allowed_vidx is not None
+            target_k = min(int(top_k), int(allowed_vidx.size))
+            valid_counts = np.sum(cand_vidx >= 0, axis=1)
+            need_fb = valid_counts < target_k
+            ok_rows = np.flatnonzero(~need_fb)
+            if ok_rows.size > 0:
+                self._finalize_vidx_candidates_batch(
+                    q_norm,
+                    cand_vidx[ok_rows],
+                    cand_sc[ok_rows],
+                    out_sc,
+                    out_id,
+                    top_k=int(top_k),
+                    eff_rerank_k=eff_rerank_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr_cfg,
+                    row_indices=ok_rows,
+                )
+            fb_rows = np.flatnonzero(need_fb)
+            if fb_rows.size > 0:
+                fb_sc, fb_id = self._score_allowed_direct(
+                    q_norm[fb_rows],
+                    q_rot[fb_rows],
+                    q_const[fb_rows],
+                    allowed_vidx,
+                    top_k=int(top_k),
+                    eff_rerank_k=eff_rerank_k,
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr_cfg,
+                    polish_extra=polish_extra,
+                    allow_bitset=allow_bitset,
+                )
+                out_sc[fb_rows] = fb_sc
+                out_id[fb_rows] = fb_id
+            return (out_sc[0], out_id[0]) if was_1d else (out_sc, out_id)
+
         slot_vidx_2d = self.slot_vec_idx.reshape(self.total_blocks, 32)
         slot_doc_2d = self.slot_doc_ids.reshape(self.total_blocks, 32)
         slot_sb_3d = self.slot_scale_bias_f16.reshape(self.total_blocks, 32, 2)
@@ -1163,28 +2792,17 @@ class IVFPQ4DIndex:
             and _fn_accepts_kwarg(pq_block_fn, "block_ids")
             and _fn_accepts_kwarg(pq_block_fn, "allow_bitset")
         )
-        slot_bitset_shared: np.ndarray | None = None
-        if has_cpp_filtered_block_ids:
+        if has_cpp_filtered_block_ids and slot_bitset_shared is None:
             assert allowed_vidx is not None
             slot_bitset_shared = pack_allow_bitset(self.vec_to_slot[allowed_vidx], total_slots)
 
-        if allow_bitset is not None:
-            assert allowed_vidx is not None
-            selectivity = float(allowed_vidx.size) / float(max(1, n_vecs))
-            probe_n = min(self.nlist, max(eff_nprobe, int(math.ceil(eff_nprobe / max(selectivity, 0.05)))))
-        else:
-            probe_n = eff_nprobe
-
         for qi in range(q_n):
-            c_row = coarse_sims[qi]
-            if probe_n < self.nlist:
-                probed_lists = np.argpartition(-c_row, probe_n - 1)[:probe_n]
-            else:
-                probed_lists = np.arange(self.nlist, dtype=np.int32)
-
+            probed_lists = probed_all[qi]
             ranges: list[tuple[int, int]] = []
             n_pb = 0
             for cid in probed_lists.tolist():
+                if cid < 0 or cid >= self.nlist:
+                    continue
                 b0 = int(b_offs[cid])
                 b1 = int(b_offs[cid + 1])
                 if b1 > b0:
@@ -1408,22 +3026,28 @@ class IVFPQ4DIndex:
         out_dir = Path(dir_path).expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
 
+        shard_items: list[tuple[str, np.ndarray]] = [
+            ("centroids_f32", self.centroids_f32),
+            ("mu_f32", self.mu_f32),
+            ("codebook_f32", self.codebook_f32),
+            ("packed_blocks", self.packed_blocks),
+            ("list_block_offsets", self.list_block_offsets),
+            ("list_sizes", self.list_sizes),
+            ("slot_doc_ids", self.slot_doc_ids),
+            ("slot_vec_idx", self.slot_vec_idx),
+            ("slot_scale_bias_f16", self.slot_scale_bias_f16),
+            ("vec_to_slot", self.vec_to_slot),
+            ("doc_ids_i64", self.doc_ids_i64),
+        ]
+        if self.mu_c_norms_f32 is not None:
+            shard_items.append(("mu_c_norms_f32", self.mu_c_norms_f32))
+        if self.block_to_list is not None:
+            shard_items.append(("block_to_list", self.block_to_list))
+
         sections, total_bytes = _write_aligned_shard(
             out_dir,
             _IVF_PQ4D_MAGIC,
-            [
-                ("centroids_f32", self.centroids_f32),
-                ("mu_f32", self.mu_f32),
-                ("codebook_f32", self.codebook_f32),
-                ("packed_blocks", self.packed_blocks),
-                ("list_block_offsets", self.list_block_offsets),
-                ("list_sizes", self.list_sizes),
-                ("slot_doc_ids", self.slot_doc_ids),
-                ("slot_vec_idx", self.slot_vec_idx),
-                ("slot_scale_bias_f16", self.slot_scale_bias_f16),
-                ("vec_to_slot", self.vec_to_slot),
-                ("doc_ids_i64", self.doc_ids_i64),
-            ],
+            shard_items,
             filename="index.bin",
         )
 
@@ -1455,6 +3079,16 @@ class IVFPQ4DIndex:
             "sections": sections,
             "rerankSections": rerank_sections,
         }
+        if self.residual_mu_c:
+            manifest["residualMuC"] = True
+        if self.soar_lambda > 0.0:
+            manifest["soarLambda"] = float(self.soar_lambda)
+        if self.soar_spill_frac > 0.0:
+            manifest["soarSpillFrac"] = float(self.soar_spill_frac)
+        if self._soar_enabled:
+            manifest["soarEnabled"] = True
+        if self._list_slack_blocks > 0:
+            manifest["listSlackBlocks"] = int(self._list_slack_blocks)
         raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
         manifest_path = out_dir / "manifest.json"
         fd, tmp_name = tempfile.mkstemp(prefix=".manifest.json.", suffix=".tmp", dir=str(out_dir))
@@ -1520,6 +3154,14 @@ class IVFPQ4DIndex:
                 )
                 rr_view = rr_views.get("rerank_fp16")
 
+            mu_c_norms_view = views.get("mu_c_norms_f32")
+            b2l_view = views.get("block_to_list")
+            res_mu_c = bool(manifest.get("residualMuC", mu_c_norms_view is not None))
+            soar_lam = float(manifest.get("soarLambda", 0.0))
+            soar_sf = float(manifest.get("soarSpillFrac", 0.0))
+            soar_en = bool(manifest.get("soarEnabled", soar_sf > 0.0 and int(manifest["nlist"]) > 1))
+            slack_blks = int(manifest.get("listSlackBlocks", 0))
+
             obj = cls(
                 dim=int(manifest["dim"]),
                 nlist=int(manifest["nlist"]),
@@ -1527,6 +3169,13 @@ class IVFPQ4DIndex:
                 fwht_seed=int(manifest["fwhtSeed"]),
                 centroids_f32=views["centroids_f32"],
                 mu_f32=views["mu_f32"],
+                mu_c_norms_f32=mu_c_norms_view,
+                block_to_list=b2l_view,
+                residual_mu_c=res_mu_c,
+                soar_lambda=soar_lam,
+                soar_spill_frac=soar_sf,
+                soar_enabled=soar_en,
+                list_slack_blocks=slack_blks,
                 codebook_f32=views["codebook_f32"],
                 packed_blocks=views["packed_blocks"],
                 list_block_offsets=views["list_block_offsets"],
@@ -2060,9 +3709,10 @@ class IVFMaxSimIndex:
             if _fn_accepts_kwarg(ms_fn, "doc_ids"):
                 packed = self._get_packed_blocks(cpu_backend=cpu_backend, max_threads=max_threads)
                 stage1_k = eff_r if (self.rerank_fp16 is not None and eff_rerank_k > 0) else eff_k
+                req_s1_k = n_cand if (not self._identity_doc_ids) else stage1_k
                 extra_kw: dict[str, Any] = {}
                 if _fn_accepts_kwarg(ms_fn, "polish_top_r"):
-                    extra_kw["polish_top_r"] = max(64, eff_r)
+                    extra_kw["polish_top_r"] = max(64, eff_r, req_s1_k)
                 c_loc_ids, c_loc_sc = ms_fn(
                     q_rot_single,
                     q_const_single,
@@ -2070,7 +3720,7 @@ class IVFMaxSimIndex:
                     packed,
                     offs,
                     self.scale_bias_f16,
-                    k=stage1_k,
+                    k=req_s1_k,
                     raw_codes=self.codes_u32,
                     doc_ids=cand_internal_docs,
                     cpu_backend=cpu_backend,
@@ -2079,8 +3729,13 @@ class IVFMaxSimIndex:
                 )
                 valid = c_loc_ids >= 0
                 sel_docs = c_loc_ids[valid].astype(np.int32)
+                sel_s1_sc = c_loc_sc[valid]
                 if sel_docs.size == 0:
                     return out_sc, out_id
+                if not self._identity_doc_ids and int(sel_docs.size) > stage1_k:
+                    ord_s1 = np.lexsort((self.doc_ids_i64[sel_docs], -sel_s1_sc))[:stage1_k]
+                    sel_docs = sel_docs[ord_s1]
+                    sel_s1_sc = sel_s1_sc[ord_s1]
                 c_ext_ids = self.doc_ids_i64[sel_docs]
                 if self.rerank_fp16 is not None and eff_rerank_k > 0:
                     q_f16 = q_norm_single.astype(np.float16).astype(np.float32)
@@ -2094,11 +3749,12 @@ class IVFMaxSimIndex:
                         max_threads=max_threads,
                     )
                 else:
-                    rr_sc = c_loc_sc[valid]
-                take = min(eff_k, int(sel_docs.size))
-                order = np.lexsort((c_ext_ids, -rr_sc))[:take]
-                out_sc[:take] = rr_sc[order]
-                out_id[:take] = c_ext_ids[order]
+                    rr_sc = sel_s1_sc
+                top_sc, top_ids = _exact_topk_custom_ids(rr_sc, c_ext_ids, eff_k)
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[:take] = top_sc
+                    out_id[:take] = top_ids
                 return out_sc, out_id
 
             starts = offs[cand_internal_docs]
@@ -2124,16 +3780,11 @@ class IVFMaxSimIndex:
                 tok_sims = (q_f16 @ rr_sub.T).astype(np.float32)
                 doc_sc = maxsim_aggregate_cpu(tok_sims, sub_offsets)
                 c_ext_ids = self.doc_ids_i64[cand_internal_docs]
-                part = (
-                    np.argpartition(-doc_sc, eff_k - 1)[:eff_k]
-                    if eff_k < n_cand
-                    else np.arange(n_cand)
-                )
-                sub_ids = c_ext_ids[part]
-                sub_vals = doc_sc[part]
-                order = np.lexsort((sub_ids, -sub_vals))
-                out_sc[:eff_k] = sub_vals[order]
-                out_id[:eff_k] = sub_ids[order]
+                top_sc, top_ids = _exact_topk_custom_ids(doc_sc, c_ext_ids, eff_k)
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[:take] = top_sc
+                    out_id[:take] = top_ids
                 return out_sc, out_id
 
             sub_codes = np.ascontiguousarray(self.codes_u32[flat_toks], dtype=np.uint32)
@@ -2162,11 +3813,22 @@ class IVFMaxSimIndex:
                 doc_sc = maxsim_aggregate_cpu(tok_sc, sub_offsets)
 
         if self.rerank_fp16 is not None and eff_rerank_k > 0:
-            loc_c = (
-                np.argpartition(-doc_sc, eff_r - 1)[:eff_r]
-                if eff_r < n_cand
-                else np.arange(n_cand)
-            )
+            if eff_r < n_cand:
+                c_ext_all = self.doc_ids_i64[cand_internal_docs]
+                finite_m = ~np.isnan(doc_sc)
+                if not bool(np.any(finite_m)):
+                    return out_sc, out_id
+                f_idx = np.flatnonzero(finite_m)
+                if int(f_idx.size) > eff_r:
+                    f_sc = doc_sc[f_idx]
+                    thresh = np.partition(f_sc, int(f_idx.size) - eff_r)[int(f_idx.size) - eff_r]
+                    cand_m = f_idx[f_sc >= thresh]
+                    ord_r = np.lexsort((c_ext_all[cand_m], -doc_sc[cand_m]))[:eff_r]
+                    loc_c = cand_m[ord_r]
+                else:
+                    loc_c = f_idx
+            else:
+                loc_c = np.arange(n_cand)
             sel_docs = cand_internal_docs[loc_c]
             sel_ext = self.doc_ids_i64[sel_docs]
             q_f16 = q_norm_single.astype(np.float16).astype(np.float32)
@@ -2179,22 +3841,117 @@ class IVFMaxSimIndex:
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
             )
-            order = np.lexsort((sel_ext, -rr_sc))[:eff_k]
-            out_sc[:eff_k] = rr_sc[order]
-            out_id[:eff_k] = sel_ext[order]
+            top_sc, top_ids = _exact_topk_custom_ids(rr_sc, sel_ext, eff_k)
+            take = int(top_ids.size)
+            if take > 0:
+                out_sc[:take] = top_sc
+                out_id[:take] = top_ids
             return out_sc, out_id
 
-        loc_c = (
-            np.argpartition(-doc_sc, eff_k - 1)[:eff_k]
-            if eff_k < n_cand
-            else np.arange(n_cand)
-        )
-        sel_ext = self.doc_ids_i64[cand_internal_docs[loc_c]]
-        sub_vals = doc_sc[loc_c]
-        order = np.lexsort((sel_ext, -sub_vals))
-        out_sc[:eff_k] = sub_vals[order]
-        out_id[:eff_k] = sel_ext[order]
+        top_sc, top_ids = _exact_topk_custom_ids(doc_sc, self.doc_ids_i64[cand_internal_docs], eff_k)
+        take = int(top_ids.size)
+        if take > 0:
+            out_sc[:take] = top_sc
+            out_id[:take] = top_ids
         return out_sc, out_id
+
+    def _warp_select_route_numpy(
+        self,
+        q_normed: np.ndarray,
+        *,
+        eff_nprobe: int,
+        eff_cand_budget: int,
+        allow_bitset: np.ndarray | None,
+        allowed_docs: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pure-NumPy `WARP_SELECT` routing with dynamic `m_i = sim[nprobe]` imputation (C++ parity fallback)."""
+        n_q, q_toks, dim = int(q_normed.shape[0]), int(q_normed.shape[1]), int(q_normed.shape[2])
+        n_docs = self.num_docs
+        out_cands = np.full((n_q, eff_cand_budget), -1, dtype=np.int32)
+        out_counts = np.zeros((n_q,), dtype=np.int32)
+        if n_q == 0 or n_docs == 0 or self.nlist == 0 or eff_cand_budget <= 0:
+            return out_cands, out_counts
+
+        c_offs = self.centroid_doc_offsets_i32
+        c_docs = self.centroid_doc_ids_i32
+        if q_toks > 0:
+            q_c_sims = (q_normed.reshape(n_q * q_toks, dim) @ self.centroids_f32.T).reshape(
+                n_q, q_toks, self.nlist
+            )
+        else:
+            q_c_sims = np.empty((n_q, 0, self.nlist), dtype=np.float32)
+
+        doc_coarse = np.zeros((n_docs,), dtype=np.float32)
+        tok_gain = np.zeros((n_docs,), dtype=np.float32)
+        touched_mask = np.zeros((n_docs,), dtype=np.bool_)
+        ext_ids = self.doc_ids_i64
+
+        for qi in range(n_q):
+            doc_coarse.fill(np.float32(0.0))
+            touched_mask.fill(False)
+            for ti in range(q_toks):
+                sim_row = q_c_sims[qi, ti]
+                safe_sim = np.where(np.isnan(sim_row), np.float32(-np.inf), sim_row)
+                order_c = np.argsort(-safe_sim, kind="stable")
+                top_c = order_c[:eff_nprobe]
+                if eff_nprobe < self.nlist:
+                    mv = float(sim_row[order_c[eff_nprobe]])
+                    m_i = -2.0 if math.isnan(mv) else mv
+                else:
+                    m_i = -2.0
+
+                tok_gain.fill(np.float32(0.0))
+                for cid in reversed(top_c.tolist()):
+                    p0, p1 = int(c_offs[cid]), int(c_offs[cid + 1])
+                    if p1 <= p0:
+                        continue
+                    sv = float(sim_row[cid])
+                    if math.isnan(sv):
+                        continue
+                    delta = sv - m_i
+                    if math.isnan(delta):
+                        continue
+                    if delta <= 0.0:
+                        delta = 1e-7
+                    docs_c = c_docs[p0:p1]
+                    tok_gain[docs_c] = np.float32(delta)
+                    touched_mask[docs_c] = True
+                doc_coarse += tok_gain
+
+            if allow_bitset is not None:
+                assert allowed_docs is not None
+                n_allowed = int(allowed_docs.size)
+                target = min(eff_cand_budget, n_allowed)
+                t_mask = touched_mask[allowed_docs]
+                hit_docs = allowed_docs[t_mask]
+                if int(hit_docs.size) < target:
+                    need = target - int(hit_docs.size)
+                    backfill = allowed_docs[~t_mask][:need]
+                    chosen = np.sort(np.concatenate([hit_docs, backfill]).astype(np.int32))
+                elif int(hit_docs.size) > target:
+                    hit_sc = doc_coarse[hit_docs]
+                    hit_ext = ext_ids[hit_docs]
+                    ord_i = np.lexsort((hit_docs, hit_ext, -hit_sc))[:target]
+                    chosen = np.sort(hit_docs[ord_i].astype(np.int32))
+                else:
+                    chosen = np.sort(hit_docs.astype(np.int32))
+            else:
+                hit_docs = np.flatnonzero(touched_mask).astype(np.int32)
+                if hit_docs.size == 0:
+                    continue
+                if int(hit_docs.size) > eff_cand_budget:
+                    hit_sc = doc_coarse[hit_docs]
+                    hit_ext = ext_ids[hit_docs]
+                    ord_i = np.lexsort((hit_docs, hit_ext, -hit_sc))[:eff_cand_budget]
+                    chosen = np.sort(hit_docs[ord_i].astype(np.int32))
+                else:
+                    chosen = hit_docs
+
+            cnt = int(chosen.size)
+            if cnt > 0:
+                out_cands[qi, :cnt] = chosen
+                out_counts[qi] = cnt
+        return out_cands, out_counts
 
     def search(
         self,
@@ -2272,103 +4029,185 @@ class IVFMaxSimIndex:
         full_unfiltered = allow_bitset is None and eff_nprobe >= self.nlist and candidate_docs is None
         all_docs_arange = np.arange(n_docs, dtype=np.int32) if full_unfiltered else None
 
-        c_offs = self.centroid_doc_offsets_i32
-        c_docs = self.centroid_doc_ids_i32
-        cent_t = np.ascontiguousarray(self.centroids_f32.T, dtype=np.float32)
-        doc_coarse = np.zeros((n_docs,), dtype=np.float32)
-        tok_gain = np.zeros((n_docs,), dtype=np.float32)
+        if allowed_docs is not None:
+            eff_cand_budget = min(eff_cand_budget, int(allowed_docs.size))
 
+        # C++17 generational-stamp WARP_SELECT routing + dynamic m_i imputation (fs-j673 Part A)
+        route_res = None
+        if cpu_backend != "numpy":
+            route_res = warp_select_route_batch_fast(
+                q_normed,
+                self.centroids_f32,
+                self.centroid_doc_offsets_i32,
+                self.centroid_doc_ids_i32,
+                num_docs=n_docs,
+                nprobe=eff_nprobe,
+                cand_budget=eff_cand_budget,
+                impute_mode=1,
+                ext_doc_ids=None if self._identity_doc_ids else self.doc_ids_i64,
+                allow_bitset=allow_bitset,
+                allowed_docs=allowed_docs,
+                cpu_backend=cpu_backend,
+                max_threads=eff_thr,
+            )
+        if route_res is not None:
+            cand_mat, cand_counts = route_res
+        else:
+            cand_mat, cand_counts = self._warp_select_route_numpy(
+                q_normed,
+                eff_nprobe=eff_nprobe,
+                eff_cand_budget=eff_cand_budget,
+                allow_bitset=allow_bitset,
+                allowed_docs=allowed_docs,
+            )
+
+        q_toks = int(q_normed.shape[1])
+        ms_fn = getattr(_cpu_kernels, "pq4d_c16_maxsim_search_topk_fastscan", None)
+        use_batched_native = (
+            cpu_backend != "numpy"
+            and q_toks > 0
+            and _fn_accepts_kwarg(ms_fn, "doc_ids")
+        )
+
+        # Direct-to-FP16 fast path when routed candidate budget already fits inside rerank_k
+        if (
+            use_batched_native
+            and self.rerank_fp16 is not None
+            and eff_rerank_k > 0
+            and eff_cand_budget <= eff_rerank_k
+        ):
+            q_f16_batch = np.ascontiguousarray(q_normed.astype(np.float16).astype(np.float32), dtype=np.float32)
+            rr_mat = fp16_maxsim_rerank_candidates_fast(
+                q_f16_batch,
+                self.rerank_fp16,
+                self.doc_offsets_i32,
+                cand_mat,
+                agg="sum",
+                cpu_backend=cpu_backend,
+                max_threads=eff_thr,
+            )
+            offs = self.doc_offsets_i32
+            for qi in range(n_q):
+                cnt = int(cand_counts[qi])
+                if cnt <= 0:
+                    continue
+                c_int = cand_mat[qi, :cnt]
+                non_empty = (offs[c_int + 1] - offs[c_int]) > 0
+                if not bool(np.any(non_empty)):
+                    continue
+                c_int = c_int[non_empty]
+                sc_row = rr_mat[qi, :cnt][non_empty]
+                c_ext = self.doc_ids_i64[c_int]
+                top_sc, top_ids = _exact_topk_custom_ids(sc_row, c_ext, int(top_k))
+                take = int(top_ids.size)
+                if take > 0:
+                    out_sc[qi, :take] = top_sc
+                    out_id[qi, :take] = top_ids
+            return (out_sc[0], out_id[0]) if was_2d else (out_sc, out_id)
+
+        if use_batched_native:
+            assert ms_fn is not None
+            packed = self._get_packed_blocks(cpu_backend=cpu_backend, max_threads=eff_thr)
+            q_rot_all, q_const_all = _prepare_pq4d_queries_cpu(
+                q_normed.reshape(n_q * q_toks, self.dim), self.mu_f32, self._r1_f32, self._r2_f32
+            )
+            q_rot_all = q_rot_all.reshape(n_q, q_toks, self.dim)
+            q_const_all = q_const_all.reshape(n_q, q_toks)
+
+            stage1_k = eff_rerank_k if (self.rerank_fp16 is not None and eff_rerank_k > 0) else int(top_k)
+            s1_ids = np.full((n_q, stage1_k), -1, dtype=np.int32)
+            s1_scs = np.full((n_q, stage1_k), -1e30, dtype=np.float32)
+            extra_kw: dict[str, Any] = {}
+            if _fn_accepts_kwarg(ms_fn, "polish_top_r"):
+                extra_kw["polish_top_r"] = max(64, stage1_k)
+
+            for qi in range(n_q):
+                cnt = int(cand_counts[qi])
+                if cnt <= 0:
+                    continue
+                c_int = cand_mat[qi, :cnt]
+                eff_s1_k = cnt if (not self._identity_doc_ids) else min(stage1_k, cnt)
+                q_extra_kw = extra_kw
+                if not self._identity_doc_ids and "polish_top_r" in extra_kw and eff_s1_k > extra_kw["polish_top_r"]:
+                    q_extra_kw = {"polish_top_r": eff_s1_k}
+                c_loc_ids, c_loc_sc = ms_fn(
+                    q_rot_all[qi],
+                    q_const_all[qi],
+                    self.codebook_f32,
+                    packed,
+                    self.doc_offsets_i32,
+                    self.scale_bias_f16,
+                    k=eff_s1_k,
+                    raw_codes=self.codes_u32,
+                    doc_ids=c_int,
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr,
+                    **q_extra_kw,
+                )
+                if not self._identity_doc_ids and int(c_loc_ids.size) > stage1_k:
+                    valid_l = c_loc_ids >= 0
+                    v_ids = c_loc_ids[valid_l]
+                    v_scs = c_loc_sc[valid_l]
+                    if v_ids.size > 0:
+                        take_s1 = min(stage1_k, int(v_ids.size))
+                        ord_s1 = np.lexsort((self.doc_ids_i64[v_ids], -v_scs))[:take_s1]
+                        s1_ids[qi, :take_s1] = v_ids[ord_s1]
+                        s1_scs[qi, :take_s1] = v_scs[ord_s1]
+                else:
+                    n_ret = min(stage1_k, int(c_loc_ids.size))
+                    s1_ids[qi, :n_ret] = c_loc_ids[:n_ret]
+                    s1_scs[qi, :n_ret] = c_loc_sc[:n_ret]
+
+            if self.rerank_fp16 is not None and eff_rerank_k > 0:
+                q_f16_batch = np.ascontiguousarray(q_normed.astype(np.float16).astype(np.float32), dtype=np.float32)
+                rr_mat = fp16_maxsim_rerank_candidates_fast(
+                    q_f16_batch,
+                    self.rerank_fp16,
+                    self.doc_offsets_i32,
+                    s1_ids,
+                    agg="sum",
+                    cpu_backend=cpu_backend,
+                    max_threads=eff_thr,
+                )
+                for qi in range(n_q):
+                    valid = s1_ids[qi] >= 0
+                    if not bool(np.any(valid)):
+                        continue
+                    sel_docs = s1_ids[qi, valid]
+                    c_ext = self.doc_ids_i64[sel_docs]
+                    top_sc, top_ids = _exact_topk_custom_ids(rr_mat[qi, valid], c_ext, int(top_k))
+                    take = int(top_ids.size)
+                    if take > 0:
+                        out_sc[qi, :take] = top_sc
+                        out_id[qi, :take] = top_ids
+            else:
+                for qi in range(n_q):
+                    valid = s1_ids[qi] >= 0
+                    if not bool(np.any(valid)):
+                        continue
+                    sel_docs = s1_ids[qi, valid]
+                    c_ext = self.doc_ids_i64[sel_docs]
+                    top_sc, top_ids = _exact_topk_custom_ids(s1_scs[qi, valid], c_ext, int(top_k))
+                    take = int(top_ids.size)
+                    if take > 0:
+                        out_sc[qi, :take] = top_sc
+                        out_id[qi, :take] = top_ids
+            return (out_sc[0], out_id[0]) if was_2d else (out_sc, out_id)
+
+        # Pure-NumPy / fallback candidate scoring path
         for qi in range(n_q):
+            cnt = int(cand_counts[qi])
+            if cnt <= 0:
+                continue
             q_mat = q_normed[qi]
             q_rot, q_const = _prepare_pq4d_queries_cpu(
                 q_mat, self.mu_f32, self._r1_f32, self._r2_f32
             )
-
-            if direct_all_allowed:
-                assert allowed_docs is not None
-                sc_q, id_q = self._score_candidate_docs_maxsim(
-                    q_mat,
-                    q_rot,
-                    q_const,
-                    allowed_docs,
-                    top_k=int(top_k),
-                    eff_rerank_k=eff_rerank_k,
-                    cpu_backend=cpu_backend,
-                    max_threads=eff_thr,
-                )
-                out_sc[qi] = sc_q
-                out_id[qi] = id_q
-                continue
-
-            if full_unfiltered:
-                assert all_docs_arange is not None
-                sc_q, id_q = self._score_candidate_docs_maxsim(
-                    q_mat,
-                    q_rot,
-                    q_const,
-                    all_docs_arange,
-                    top_k=int(top_k),
-                    eff_rerank_k=eff_rerank_k,
-                    cpu_backend=cpu_backend,
-                    max_threads=eff_thr,
-                )
-                out_sc[qi] = sc_q
-                out_id[qi] = id_q
-                continue
-
-            # PLAID-style coarse token-centroid interaction routing
-            q_c_sims = q_mat @ cent_t  # [Q_toks, nlist]
-            doc_coarse.fill(np.float32(0.0))
-            touched_any = False
-
-            for ti in range(int(q_mat.shape[0])):
-                sim_row = q_c_sims[ti]
-                if eff_nprobe < self.nlist:
-                    top_c = np.argpartition(-sim_row, eff_nprobe - 1)[:eff_nprobe]
-                else:
-                    top_c = np.arange(self.nlist, dtype=np.int32)
-                # Sort ASCENDING by centroid similarity so highest-sim centroid overwrites lower ones per doc!
-                asc = np.argsort(sim_row[top_c])
-                top_c_asc = top_c[asc]
-                floor_s = float(np.min(sim_row)) - 1e-4
-
-                tok_gain.fill(np.float32(0.0))
-                for cid in top_c_asc.tolist():
-                    p0, p1 = int(c_offs[cid]), int(c_offs[cid + 1])
-                    if p1 > p0:
-                        gain = np.float32(float(sim_row[cid]) - floor_s)
-                        tok_gain[c_docs[p0:p1]] = gain
-                        touched_any = True
-                doc_coarse += tok_gain
-
-            if allow_bitset is not None:
-                assert allowed_docs is not None
-                n_allowed = int(allowed_docs.size)
-                row_allowed = doc_coarse[allowed_docs]
-                eff_c = min(eff_cand_budget, n_allowed)
-                if eff_c < n_allowed:
-                    loc_top = np.argpartition(-row_allowed, eff_c - 1)[:eff_c]
-                    cand_int = np.sort(allowed_docs[loc_top])
-                else:
-                    cand_int = allowed_docs
-            else:
-                if not touched_any:
-                    continue
-                hit_docs = np.flatnonzero(doc_coarse > np.float32(0.0)).astype(np.int32)
-                if hit_docs.size == 0:
-                    continue
-                if hit_docs.size > eff_cand_budget:
-                    hit_scores = doc_coarse[hit_docs]
-                    loc_top = np.argpartition(-hit_scores, eff_cand_budget - 1)[:eff_cand_budget]
-                    cand_int = np.sort(hit_docs[loc_top])
-                else:
-                    cand_int = hit_docs
-
             sc_q, id_q = self._score_candidate_docs_maxsim(
                 q_mat,
                 q_rot,
                 q_const,
-                cand_int,
+                cand_mat[qi, :cnt],
                 top_k=int(top_k),
                 eff_rerank_k=eff_rerank_k,
                 cpu_backend=cpu_backend,

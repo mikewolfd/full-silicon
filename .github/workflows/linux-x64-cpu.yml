@@ -249,7 +249,11 @@ jobs:
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
-            packages/fast-shared/tests/test_hybrid_rerank_cpu.py
+            packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
+            packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
+            packages/fast-shared/tests/test_vpack_osq_cpu.py \
+            packages/fast-shared/tests/test_vpack_ivf_steal_promotions_cpu.py \
+            packages/fast-shared/tests/test_vpack_adaptive_rescore_cpu.py
 
       - name: Run pure-CPU pytest suite (clang++ + multi-ISA mode)
         env:
@@ -264,7 +268,11 @@ jobs:
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
-            packages/fast-shared/tests/test_hybrid_rerank_cpu.py
+            packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
+            packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
+            packages/fast-shared/tests/test_vpack_osq_cpu.py \
+            packages/fast-shared/tests/test_vpack_ivf_steal_promotions_cpu.py \
+            packages/fast-shared/tests/test_vpack_adaptive_rescore_cpu.py
 
       - name: Native AVX-512 tier matrix + QEMU auto-downgrade verification
         run: |

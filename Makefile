@@ -118,6 +118,10 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_fp16_fp32_topk_cpu.py \
 		packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
 		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+		packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
+		packages/fast-shared/tests/test_vpack_osq_cpu.py \
+		packages/fast-shared/tests/test_vpack_ivf_steal_promotions_cpu.py \
+		packages/fast-shared/tests/test_vpack_adaptive_rescore_cpu.py \
 		packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
 		packages/fast-shared/tests/test_gpu_queue_cpu.py \
 		packages/fast-shared/tests/test_worker_hooks_and_parity_cpu.py \
