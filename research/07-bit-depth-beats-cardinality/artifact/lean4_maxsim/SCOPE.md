@@ -9,10 +9,10 @@
 ## 1. Separation of the 8 Paper #7 Core Lemmas vs. 11 Companion T2A Theorems
 
 ### A. 8 Paper #7 Core Lemmas (Directly Backing `main.tex` Theorems 1, 4, 6, 8, 9)
-1. `spherical_cap_chord_identities` — Theorem 8 eq. (11) (`c_α = 1 - r^2/2`, `s_α^2 = r^2(1 - r^2/4)`).
-2. `spherical_cap_maxsim_upper_bound` — Theorem 8 eq. (12) (`⟨q, v⟩ ≤ U_cap(⟨q, c⟩, α)`).
-3. `spherical_cap_zero_sqrt_predicate_iff` — Theorem 8 eq. (13) (algebraic equivalence of zero-`sqrt` pruning predicate).
-4. `spherical_cap_dominates_all_euclidean_balls` — Theorem 9 eq. (14) (exact `ρ`-factorization and finite tangency `ρ* = sin(θ - α)/sin θ`).
+1. `spherical_cap_chord_identities` — Theorem 8 eq. (8) (`eq:chord-cs`: `c_α = 1 - r^2/2`, `s_α^2 = r^2(1 - r^2/4)`).
+2. `spherical_cap_maxsim_upper_bound` — Theorem 8 eq. (9) (`eq:exact-cap`: `⟨q, v⟩ ≤ U_cap(⟨q, c⟩, α)`).
+3. `spherical_cap_zero_sqrt_predicate_iff` — Theorem 8 eq. (10) (`eq:nosqrt-pred`: algebraic equivalence of zero-`sqrt` pruning predicate).
+4. `spherical_cap_dominates_all_euclidean_balls` — Theorem 9 eq. (11) (`eq:rho-identity`: exact `ρ`-factorization and finite tangency `ρ* = sin(θ - α)/sin θ`).
 5. `bhatia_davis_variance_inequality` — Finite-sample Bhatia–Davis variance inequality (used in Theorem 4's proof and reused in companion T2A Theorem 4.2(3)).
 6. `spherical_centroid_norm_variance_and_shortfall` — Theorem 1(a)–(c) (exact norm–variance identity `‖μ‖^2 = 1 - σ_C^2` and self-query shortfall bounds).
 7. `popoviciu_spectral_coreset_wall` — Theorem 4 Popoviciu variance + `±u` support-gap core (given zero-mean projections `z_j ∈ [-mNeg, mPos]`; Grassmann dimension count and Courant–Fischer remain in `main.tex` and `verify_stdlib.py`).

@@ -1,6 +1,6 @@
 # Paper #8 Scope & Epistemic Verification Contract
 
-**Title:** *Sinks Vanish, Detectors Still Fail: Architectural Sink Dissociation, Pre-Registered Blind Falsification, and Zero-Cost Conformal Risk Control in Document OCR VLMs*  
+**Title:** *Sinks Vanish, Detectors Still Fail: Falsifying Attention Hallucination Probes in OCR VLMs*  
 **Author:** Michael Deeb (TealWolf Consulting LLC, Washington, DC)  
 **AI Research Assistance:** Gemini Neon xHigh and Fable 5.2 Max (theoretical analysis, proof drafting, adversarial verification, hook engineering, and statistical pipeline scripting; human author directed and independently verified all results)  
 **Target Venue Style:** ICML / NeurIPS / MLSys (2-column `10pt`)  
