@@ -14,12 +14,15 @@ from .batch_templates import (
     DEFAULT_TEMPLATE,
     WorkerTemplate,
     disable_tokenizer_cache,
+    native_runtime_paths,
     reset_engine,
     resolve_template,
 )
 
 GEMMA = DEFAULT_TEMPLATE.factory
-_CORE_RUNTIME_MODULES = ("fast_worker", "fast_shared", "mlx")
+# `fast_shared/__init__` eagerly imports `tokenizers` before `serve()` begins,
+# so pin it at resident startup alongside core runtime packages.
+_CORE_RUNTIME_MODULES = ("fast_worker", "fast_shared", "mlx", "tokenizers")
 
 
 def reset(engine, template: WorkerTemplate | str | None = None):
@@ -47,6 +50,8 @@ class Model:
         tmpl = resolve_template(template) or DEFAULT_TEMPLATE
         if not stamp or kwargs.get("prefix_disk_dir") or not tmpl.supports_resident:
             raise ValueError("Missing private model identity")
+        if self.template is not None and tmpl.factory != self.template.factory:
+            raise ValueError("Resident model changed")
         if self.engine is None:
             start = time.monotonic()
             self.engine = load_engine(factory, kwargs, stamp)
@@ -86,9 +91,12 @@ def _runtime_files_for_modules(modules):
 
 
 def _runtime_files(template: WorkerTemplate | str | None = None):
-    """Pin source and native files for one worker template."""
+    """Pin source and native files (including native runner dylibs) for one worker template."""
     tmpl = resolve_template(template) or DEFAULT_TEMPLATE
-    return _runtime_files_for_modules(tmpl.resident_runtime_modules)
+    files = _runtime_files_for_modules(tmpl.resident_runtime_modules)
+    for _, path in native_runtime_paths(tmpl):
+        files[path] = _version(path)
+    return files
 
 
 def _verify_runtime(runtime, template: WorkerTemplate | str | None = None):

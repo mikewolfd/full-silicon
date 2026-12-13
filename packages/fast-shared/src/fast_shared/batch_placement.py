@@ -21,6 +21,7 @@ from .batch_identity import _file_hash, _version, digest, model_proof
 from .batch_templates import (
     DEFAULT_TEMPLATE,
     WorkerTemplate,
+    native_runtime_paths,
     resolve_template,
     template_for_factory,
     template_for_model,
@@ -30,6 +31,7 @@ GEMMA = DEFAULT_TEMPLATE.factory
 OPTIONS = DEFAULT_TEMPLATE.options
 RUNNER = ["python", "-I", "-m", "fast_shared.worker_bridge"]
 OUTPUT = "chunk_out.json"
+_HOST_LOCAL_ENV_SUFFIXES = ("_HOME", "_MODEL_DIR", "_PLE_PATH", "_VISION_DIR", "_OPENINFINITY_DIR")
 
 
 def _owns_peer(sock, pid):
@@ -112,12 +114,15 @@ def runtime_digest(template: WorkerTemplate | str | None = None):
                 if path.suffix in (".py", ".so", ".dylib", ".metallib"):
                     key = name + "/" + str(path.relative_to(location))
                     files[key] = _file_hash(path, _version(path.stat()))
+    for key, path in native_runtime_paths(tmpl):
+        files[key] = _file_hash(path, _version(path.stat()))
     versions = {p: metadata.version(p) for p in tmpl.runtime_packages}
-    # Reservation paths identify this process on its own host. verify_lease
-    # checks them directly, independently of portable inference settings.
+    # Reservation and local checkpoint directory paths identify this host.
+    # verify_lease checks locks and model_proof hashes weight content directly.
     local = {"FAST_SILICON_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_PATH", "FAST_SILICON_GPU_LOCK_HELD_PATH"}
     policy = {k: v for k, v in os.environ.items()
-              if k not in local and k.startswith(tmpl.env_prefixes)}
+              if k not in local and not k.endswith(_HOST_LOCAL_ENV_SUFFIXES)
+              and k.startswith(tmpl.env_prefixes)}
     return digest([platform.machine(), sys.version, files, versions, policy, tmpl.factory, tmpl.options])
 
 

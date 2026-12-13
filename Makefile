@@ -168,6 +168,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_batch_resident_cpu.py \
 		packages/fast-shared/tests/test_batch_cache_cpu.py \
 		packages/fast-shared/tests/test_batch_placement_cpu.py \
+		packages/fast-shared/tests/test_batch_templates_cpu.py \
 		packages/fast-shared/tests/test_batch_bind_cpu.py \
 		packages/fast-shared/tests/test_batch_dispatch_cancel_cpu.py \
 		packages/fast-shared/tests/test_batch_jobs_cpu.py \

@@ -291,7 +291,7 @@ class RestoreTracker:
         self.tree = engine.prefix_tree
         disk = engine.prefix_disk_store
         self.previous = self.tree.disk_restored_tokens if self.tree else 0
-        if disk is not None:
+        if disk is not None and self.tree is not None:
             ct = self.tree.chunk_tokens
             self.tree.disk_checkpoint_chunks = (disk.min_disk_tokens + ct - 1) // ct
 
