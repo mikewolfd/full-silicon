@@ -18,6 +18,20 @@ from .cpu_kernels import CpuBackendMode, gw1b_1bq_score_dense
 
 _POPCOUNT_U8: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint32)
 
+_ORD32_METAL_HELPER: str = r"""
+inline bool vpack_is_nan_bits(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+// Order-preserving bijection from IEEE-754 float to uint32 (NaN -> 0xFFFFFFFFu, -0.0 == +0.0, -inf -> 0x007FFFFFu > 0).
+inline uint vpack_float_to_ord32(float x) {
+    if (vpack_is_nan_bits(x)) return 0xFFFFFFFFu;
+    uint fb = as_type<uint>(x);
+    if (fb == 0x80000000u) fb = 0u;
+    return (fb & 0x80000000u) ? (~fb) : (fb | 0x80000000u);
+}
+"""
+
 
 def quantize_query_4bit_planes_cpu(q_rot: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Pack `[Q, D]` (or `[D]`) rotated query into 4 unsigned RaBitQ bitplanes `[Q, 4, D//32]` + `delta` `[Q]`.
@@ -49,6 +63,79 @@ def quantize_query_4bit_planes_cpu(q_rot: np.ndarray) -> tuple[np.ndarray, np.nd
     return np.ascontiguousarray(planes, dtype=np.uint32), np.ascontiguousarray(delta, dtype=np.float32)
 
 
+@lru_cache(maxsize=16)
+def _build_quantize_query_4bit_planes_kernel(dim: int) -> Any:
+    """Single-launch Metal kernel packing `[Q, D]` float32 queries into 4 RaBitQ bitplanes `[Q, 4, D//32]` + `delta` (`fs-v1z4`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    n_words = d_valid // 32
+    src = f"""
+    constexpr uint D = {d_valid}u;
+    constexpr uint N_WORDS = {n_words}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint q_idx = threadgroup_position_in_grid.y;
+    const size_t q_base = (size_t)q_idx * D;
+
+    threadgroup float sg_max[8];
+    threadgroup float sh_delta;
+
+    float local_max = 0.0f;
+    for (uint i = tid; i < D; i += 256u) {{
+        const float av = fabs(q_rot[q_base + i]);
+        local_max = (vpack_is_nan_bits(av) || vpack_is_nan_bits(local_max)) ? NAN : max(local_max, av);
+    }}
+    const bool sg_nan = simd_any(vpack_is_nan_bits(local_max));
+    const float sg_m = sg_nan ? NAN : simd_max(local_max);
+    if (lane == 0u) sg_max[sg] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        const float mv = (lane < 8u) ? sg_max[lane] : 0.0f;
+        const bool tg_nan = simd_any(vpack_is_nan_bits(mv));
+        const float tot_max = tg_nan ? NAN : simd_max(mv);
+        if (lane == 0u) {{
+            const float d_out = (tot_max >= 1e-12f) ? (tot_max / 15.0f) : 0.0f;
+            q_delta[q_idx] = d_out;
+            sh_delta = d_out;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float d_val = sh_delta;
+    const float safe_d = max(d_val, 1e-12f);
+    const uint bit = 1u << lane;
+    const size_t p_base = (size_t)q_idx * (4u * N_WORDS);
+    for (uint w = sg; w < N_WORDS; w += 8u) {{
+        const float val = q_rot[q_base + w * 32u + lane];
+        uint k = 0u;
+        if (d_val > 0.0f) {{
+            const float scaled = metal::floor((val / safe_d + 15.0f) * 0.5f + 0.5f);
+            k = isfinite(scaled) ? uint(clamp(scaled, 0.0f, 15.0f)) : 0u;
+        }}
+        const uint w0 = simd_or((k & 1u) ? bit : 0u);
+        const uint w1 = simd_or((k & 2u) ? bit : 0u);
+        const uint w2 = simd_or((k & 4u) ? bit : 0u);
+        const uint w3 = simd_or((k & 8u) ? bit : 0u);
+        if (lane == 0u) {{
+            q_planes[p_base + 0u * N_WORDS + w] = w0;
+            q_planes[p_base + 1u * N_WORDS + w] = w1;
+            q_planes[p_base + 2u * N_WORDS + w] = w2;
+            q_planes[p_base + 3u * N_WORDS + w] = w3;
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"vpack_v3_quantize_q4b_planes_d{d_valid}",
+        input_names=["q_rot"],
+        output_names=["q_planes", "q_delta"],
+        header=_METAL_COMMON_HEADER + _ORD32_METAL_HELPER,
+        source=src,
+    )
+
+
 def quantize_query_4bit_planes_mlx(q_rot: Any) -> tuple[Any, Any]:
     """MLX GPU counterpart of `quantize_query_4bit_planes_cpu` (`[Q, 4, D//32]` uint32, `[Q]` float32)."""
     mx = _resolve_use_metal(True)
@@ -61,20 +148,16 @@ def quantize_query_4bit_planes_mlx(q_rot: Any) -> tuple[Any, Any]:
             mx.zeros((0, 4, n_words), dtype=mx.uint32),
             mx.zeros((0,), dtype=mx.float32),  # guard: allow-fp32
         )
-    q_f = q.astype(mx.float32)  # guard: allow-fp32
-    q_max = mx.max(mx.abs(q_f), axis=-1)
-    delta = mx.where(q_max >= 1e-12, q_max / 15.0, 0.0).astype(mx.float32)  # guard: allow-fp32
-    safe_delta = mx.maximum(delta[:, None], 1e-12)
-    scaled = mx.floor((q_f / safe_delta + 15.0) * 0.5 + 0.5)
-    k_idx = mx.where(delta[:, None] > 0.0, mx.clip(scaled, 0.0, 15.0), 0.0).astype(mx.uint32)
-    k_blk = k_idx.reshape(n_q, n_words, 32)
-    shifts = mx.arange(32, dtype=mx.uint32)
-    one_u32 = mx.array(1, dtype=mx.uint32)
-    planes = mx.stack(
-        [mx.sum(((k_blk >> bp) & one_u32) << shifts, axis=-1) for bp in range(4)],
-        axis=1,
-    ).astype(mx.uint32)
-    return mx.contiguous(planes), mx.contiguous(delta)
+    q_f = mx.contiguous(q.astype(mx.float32))  # guard: allow-fp32
+    kern = _build_quantize_query_4bit_planes_kernel(d)
+    planes, delta = kern(  # guard: allow-fp32
+        inputs=[q_f],
+        output_shapes=[(n_q, 4, n_words), (n_q,)],
+        output_dtypes=[mx.uint32, mx.float32],
+        grid=(256, n_q, 1),
+        threadgroup=(256, 1, 1),
+    )
+    return planes, delta
 
 
 def gw1b_4bq_score_dense_cpu(
@@ -431,6 +514,225 @@ def gw1b_4bq_dense_batch_score_metal(
         threadgroup=(128, 1, 1),
     )
     return scores
+
+
+@lru_cache(maxsize=48)
+def _build_gw1b_4bq_dense_fused_topk_kernel(
+    dim: int,
+    m_per_subwarp: int = 2,
+    smaller_id_wins: bool = True,
+) -> tuple[Any, int]:
+    """Single-pass Metal `gw1b_fwht` 4bQ scan + per-subwarp register Top-M with deterministic `uint64` tie keys (`fs-v1z4`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    d_valid = validate_v3_dim(dim)
+    if m_per_subwarp not in (2, 4, 8):
+        raise ValueError(f"m_per_subwarp must be 2, 4, or 8, got {m_per_subwarp}")
+    n_words = d_valid // 32
+    lanes = 8 if (n_words % 8 == 0) else 4
+    iters_k = n_words // lanes
+    vecs_per_sg = 32 // lanes
+    vecs_per_tg = 4 * vecs_per_sg
+    scale_c = math.sqrt(math.pi / 2.0) / math.sqrt(float(d_valid))
+    tie_expr = "(0xFFFFFFFFu - pos)" if smaller_id_wins else "pos"
+    tie_tag = "minid" if smaller_id_wins else "maxid"
+
+    src = f"""
+    constexpr uint DIM = {d_valid}u;
+    constexpr uint N_WORDS = {n_words}u;
+    constexpr uint LANES = {lanes}u;
+    constexpr uint ITERS_K = {iters_k}u;
+    constexpr uint VECS_PER_SG = {vecs_per_sg}u;
+    constexpr uint VECS_PER_TG = {vecs_per_tg}u;
+    constexpr uint M = {m_per_subwarp}u;
+    constexpr float SCALE_C = {scale_c:.10e}f;
+
+    const uint N = uint(d_norms_shape[0]);
+    const uint Q_TOT = uint(q_delta_shape[0]);
+    const uint P_SPLIT = uint(cfg[0]);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sub_v = lane / LANES;
+    const uint lane_k = lane % LANES;
+    const uint sub_global = sg * VECS_PER_SG + sub_v;
+
+    const uint split_id = threadgroup_position_in_grid.x;
+    const uint qi = threadgroup_position_in_grid.y;
+    if (qi >= Q_TOT || split_id >= P_SPLIT) return;
+
+    threadgroup uint q_sh[4u * N_WORDS];
+    const size_t q_off = (size_t)qi * (4u * N_WORDS);
+    for (uint i = tid; i < 4u * N_WORDS; i += 128u) {{
+        q_sh[i] = q_planes[q_off + i];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float q_sc = q_delta[qi] * SCALE_C;
+    const float q_c = q_const[qi];
+
+    ulong top_key[M];
+    float top_sc[M];
+    uint top_id[M];
+    #pragma unroll
+    for (uint m = 0u; m < M; ++m) {{
+        top_key[m] = 0ULL;
+        top_sc[m] = -1e30f;
+        top_id[m] = 0xFFFFFFFFu;
+    }}
+    ulong min_key = 0ULL;
+    uint min_idx = 0u;
+
+    for (uint pos = split_id * VECS_PER_TG + sub_global; pos < N; pos += P_SPLIT * VECS_PER_TG) {{
+        const size_t row_off = (size_t)pos * N_WORDS;
+        uint h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+        #pragma unroll(4)
+        for (uint it = 0u; it < ITERS_K; ++it) {{
+            const uint wi = lane_k + it * LANES;
+            const uint w = d_bits[row_off + wi];
+            h0 += popcount(q_sh[0u * N_WORDS + wi] ^ w);
+            h1 += popcount(q_sh[1u * N_WORDS + wi] ^ w);
+            h2 += popcount(q_sh[2u * N_WORDS + wi] ^ w);
+            h3 += popcount(q_sh[3u * N_WORDS + wi] ^ w);
+        }}
+        h0 = subwarp_sum_u32<LANES>(h0);
+        h1 = subwarp_sum_u32<LANES>(h1);
+        h2 = subwarp_sum_u32<LANES>(h2);
+        h3 = subwarp_sum_u32<LANES>(h3);
+        if (lane_k == 0u) {{
+            const int acc = (int(DIM) - 2 * int(h0))
+                          + 2 * (int(DIM) - 2 * int(h1))
+                          + 4 * (int(DIM) - 2 * int(h2))
+                          + 8 * (int(DIM) - 2 * int(h3));
+            const float rd = float(d_norms[pos]);
+            const float sc = (rd < 0.0f)
+                ? ((isnan(q_c) || isnan(q_sc)) ? NAN : 0.0f)
+                : (q_c + fma(q_sc * rd, float(acc), -0.5f * rd * rd));
+            const ulong key = (ulong(vpack_float_to_ord32(sc)) << 32) | ulong({tie_expr});
+            if (key > min_key) {{
+                top_key[min_idx] = key;
+                top_sc[min_idx] = sc;
+                top_id[min_idx] = pos;
+                ulong new_min = top_key[0];
+                uint new_mi = 0u;
+                #pragma unroll
+                for (uint m = 1u; m < M; ++m) {{
+                    if (top_key[m] < new_min) {{
+                        new_min = top_key[m];
+                        new_mi = m;
+                    }}
+                }}
+                min_key = new_min;
+                min_idx = new_mi;
+            }}
+        }}
+    }}
+
+    if (lane_k == 0u) {{
+        const size_t base_out = ((size_t)qi * P_SPLIT + split_id) * (VECS_PER_TG * M) + sub_global * M;
+        #pragma unroll
+        for (uint m = 0u; m < M; ++m) {{
+            out_keys[base_out + m] = top_key[m];
+            out_scores[base_out + m] = top_sc[m];
+            out_ids[base_out + m] = top_id[m];
+        }}
+    }}
+    """
+    kern = mx.fast.metal_kernel(
+        name=f"vpack_v3_gw1b_4bq_fused_topk_{tie_tag}_d{d_valid}_m{m_per_subwarp}",
+        input_names=["q_planes", "q_delta", "q_const", "d_bits", "d_norms", "cfg"],
+        output_names=["out_keys", "out_scores", "out_ids"],
+        header=_METAL_COMMON_HEADER + _ORD32_METAL_HELPER,
+        source=src,
+    )
+    return kern, vecs_per_tg
+
+
+def gw1b_4bq_dense_fused_topk_metal(
+    q_planes: Any,
+    q_delta: Any,
+    q_const: Any,
+    d_bits: Any,
+    d_norms_f16: Any,
+    dim: int,
+    *,
+    k: int,
+    p_split: int | None = None,
+    m_per_subwarp: int | None = None,
+    smaller_id_wins: bool = True,
+) -> tuple[Any, Any]:
+    """Single-pass fused Metal `gw1b_fwht` 4bQ scan + per-subwarp register Top-K -> `(ids_u32 [Q, eff_k], scores_f32 [Q, eff_k])` (`fs-v1z4`)."""
+    mx = _resolve_use_metal(True)
+    assert mx is not None
+    n_q = int(q_delta.shape[0])
+    n_vecs = int(d_norms_f16.shape[0])
+    eff_k = min(max(0, int(k)), n_vecs)
+    if n_q == 0 or eff_k == 0:
+        return (
+            mx.zeros((n_q, eff_k), dtype=mx.uint32),
+            mx.zeros((n_q, eff_k), dtype=mx.float32),  # guard: allow-fp32
+        )
+    d_valid = validate_v3_dim(dim)
+    n_words = d_valid // 32
+    lanes = 8 if (n_words % 8 == 0) else 4
+    vecs_per_tg = 4 * (32 // lanes)
+
+    if p_split is None:
+        if n_q == 1:
+            if n_vecs >= 500_000:
+                eff_p = 64
+            elif n_vecs >= 65_536:
+                eff_p = 32
+            else:
+                eff_p = max(1, min(16, (n_vecs + vecs_per_tg - 1) // vecs_per_tg))
+        elif n_q <= 4:
+            eff_p = 16
+        elif n_q <= 16:
+            eff_p = 4
+        else:
+            eff_p = 1
+    else:
+        eff_p = max(1, int(p_split))
+
+    if m_per_subwarp is None:
+        if eff_p * vecs_per_tg * 2 >= max(eff_k * 2, 64):
+            eff_m = 2
+        elif eff_p * vecs_per_tg * 4 >= max(eff_k * 2, 64):
+            eff_m = 4
+        else:
+            eff_m = 8
+    else:
+        eff_m = int(m_per_subwarp)
+
+    if eff_p * vecs_per_tg * eff_m < eff_k:
+        eff_p = (eff_k + vecs_per_tg * eff_m - 1) // (vecs_per_tg * eff_m)
+
+    kern, vpt = _build_gw1b_4bq_dense_fused_topk_kernel(
+        d_valid, m_per_subwarp=eff_m, smaller_id_wins=smaller_id_wins
+    )
+    n_raw = eff_p * vpt * eff_m
+    cfg = mx.array([eff_p], dtype=mx.uint32)
+    cand_keys, cand_sc, cand_ids = kern(  # guard: allow-fp32
+        inputs=[
+            mx.contiguous(q_planes),
+            mx.contiguous(q_delta),
+            mx.contiguous(q_const),
+            d_bits,
+            d_norms_f16,
+            cfg,
+        ],
+        output_shapes=[(n_q, n_raw), (n_q, n_raw), (n_q, n_raw)],
+        output_dtypes=[mx.uint64, mx.float32, mx.uint32],
+        grid=(eff_p * 128, n_q, 1),
+        threadgroup=(128, 1, 1),
+    )
+    if n_raw > eff_k:
+        top_loc = mx.argpartition(cand_keys, kth=-eff_k, axis=-1)[:, -eff_k:]
+        return (
+            mx.take_along_axis(cand_ids, top_loc, axis=-1),
+            mx.take_along_axis(cand_sc, top_loc, axis=-1),
+        )
+    return cand_ids, cand_sc
 
 
 @lru_cache(maxsize=16)
