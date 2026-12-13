@@ -944,6 +944,7 @@
       "nanoda_stdout": "Checked 33756 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
     }
   },
+  "stripped_files_note": "Archived paths below reference the canonical unstripped source files; fresh-context blind review consumed temporary comment-stripped copies generated from these files.",
   "stripped_files": [
     "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Core.lean",
     "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Defs.lean",
