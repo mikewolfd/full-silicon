@@ -92,9 +92,39 @@ def _write_json_atomic(output: Path, payload: Mapping[str, Any]) -> None:
             temporary.unlink()
 
 
+_AUDIT_MODE_RK3_DEEP_FAITHFULNESS = "rk3_deep_faithfulness"
+_AUDIT_MODE_CHOICES = (_AUDIT_MODE_RK3_DEEP_FAITHFULNESS,)
+
+
+def _validate_cli_audit_mode(audit_mode: str | None) -> str | None:
+    if audit_mode is None:
+        return None
+    if not isinstance(audit_mode, str) or audit_mode not in _AUDIT_MODE_CHOICES:
+        raise ValueError(
+            f"Unsupported --audit-mode {audit_mode!r}; expected one of {_AUDIT_MODE_CHOICES!r}."
+        )
+    return audit_mode
+
+
 def _cmd_score(args: argparse.Namespace) -> int:
+    audit_mode = _validate_cli_audit_mode(getattr(args, "audit_mode", None))
     if args.backend is None:
-        args.backend = "genrm" if args.profile is not None or args.answer is not None else "kev-0.8b"
+        if args.profile is not None or args.answer is not None or audit_mode is not None:
+            args.backend = "genrm"
+        else:
+            raise ValueError(
+                "Pass --backend explicitly (genrm for groundedness, laya-ane/laya-gpu/laya-hetero for labels, "
+                "reward-model for preference, or kev-0.8b/kev-4b for experimental scoring), "
+                "or supply --answer/--profile/--audit-mode for GenRM groundedness."
+            )
+    if audit_mode is not None:
+        if args.backend != "genrm":
+            raise ValueError("--audit-mode is only supported for --backend genrm.")
+        if args.type != "noul":
+            raise ValueError(
+                f"--audit-mode {audit_mode!r} is only supported for binary groundedness (--type noul); "
+                f"got --type {args.type!r}."
+            )
     if args.profile and (args.backend not in ("genrm", "reward-model") or
                          (args.backend == "genrm" and args.type != "noul")):
         raise ValueError("--profile requires GenRM groundedness or the Skywork preference backend.")
@@ -172,12 +202,14 @@ def _cmd_score(args: argparse.Namespace) -> int:
         elif args.backend == "genrm":
             from .genrm import GenRMScorer, load_ragtruth_profile
 
-            fitted_options = {"batch_size": 1} if args.answer is not None else {}
+            fitted_options: dict[str, Any] = {"batch_size": 1} if args.answer is not None else {}
+            if audit_mode is not None:
+                fitted_options["audit_mode"] = audit_mode
             with GenRMScorer(model_dir=getattr(args, "qwen_model_dir", None), **fitted_options) as genrm:
                 if args.type == "noul":
                     decision = None
                     if args.answer is not None:
-                        profile = load_ragtruth_profile(_profile_path(args.profile))
+                        profile = load_ragtruth_profile(_profile_path(args.profile), audit_mode=audit_mode)
                         item = {"context": args.state, "query": args.question, "output": args.answer}
                         bd_kw = (
                             {"behaviour_digest": args.behaviour_digest}
@@ -200,6 +232,8 @@ def _cmd_score(args: argparse.Namespace) -> int:
                         "probs": probs,
                         "p_true": p_true,
                     }
+                    if audit_mode is not None:
+                        payload["audit_mode"] = audit_mode
                     if decision is not None:
                         payload.update(asdict(decision))
                 else:
@@ -249,7 +283,8 @@ def _cmd_score(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(f"backend={payload['backend']} type={args.type} probs={[round(p, 4) for p in payload['probs']]} ({payload['latency_ms']:.2f} ms)")
+        mode_suffix = f" audit_mode={payload['audit_mode']}" if payload.get("audit_mode") else ""
+        print(f"backend={payload['backend']}{mode_suffix} type={args.type} probs={[round(p, 4) for p in payload['probs']]} ({payload['latency_ms']:.2f} ms)")
         if "verdict" in payload:
             print(f"verdict={payload['verdict']}" + (f" ({payload['reason']})" if payload.get("reason") else ""))
         if recovery := payload.get("refit_command") or payload.get("setup_action"):
@@ -260,6 +295,12 @@ def _cmd_score(args: argparse.Namespace) -> int:
 def _cmd_verify(args: argparse.Namespace) -> int:
     from fast_shared.bench import check_system_quiescence
 
+    audit_mode = _validate_cli_audit_mode(getattr(args, "audit_mode", None))
+    if audit_mode is not None:
+        if args.backend is None:
+            args.backend = "genrm"
+        elif args.backend != "genrm":
+            raise ValueError("--audit-mode is only supported for --backend genrm.")
     args.backend = args.backend or ("genrm" if args.determinism else "all")
     if args.backend in ("genrm", "reward-model") or (args.determinism and args.backend == "all"):
         return _verify_fitted_profiles(args)
@@ -398,6 +439,10 @@ def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     if args.backend == "reward-model" and fixture_mode == "v2":
         raise ValueError("--fixture v2 is only supported for --backend genrm.")
 
+    audit_mode = _validate_cli_audit_mode(getattr(args, "audit_mode", None))
+    if audit_mode is not None and args.backend != "genrm":
+        raise ValueError("--audit-mode is only supported for --backend genrm.")
+
     write_profile: Path | None = getattr(args, "write_profile", None)
     if write_profile is not None:
         if not args.determinism:
@@ -413,9 +458,25 @@ def _verify_fitted_profiles(args: argparse.Namespace) -> int:
     captures: dict[str, tuple[Any, Any, Any, Any, Any, bool]] = {}
     with acquire_hw_lock("cli_verify_fitted_profiles"):
         if args.backend in ("all", "genrm"):
-            profile = load_ragtruth_profile(path)
+            profile = load_ragtruth_profile(path, audit_mode=audit_mode)
+            profile_fp = profile.fingerprint if isinstance(profile.fingerprint, Mapping) else None
+            profile_audit_mode = profile_fp.get("audit_mode") if profile_fp is not None else None
+            if profile_audit_mode is not None and (
+                not isinstance(profile_audit_mode, str) or profile_audit_mode not in _AUDIT_MODE_CHOICES
+            ):
+                raise ValueError(
+                    f"Profile fingerprint has unsupported audit_mode={profile_audit_mode!r}; "
+                    f"expected None or one of {_AUDIT_MODE_CHOICES!r}."
+                )
+            if audit_mode is not None and profile_fp is not None and profile_audit_mode != audit_mode:
+                raise ValueError(
+                    f"CLI --audit-mode {audit_mode!r} conflicts with profile fingerprint "
+                    f"audit_mode={profile_audit_mode!r}."
+                )
+            eff_audit_mode = audit_mode if audit_mode is not None else profile_audit_mode
+            scorer_kw: dict[str, Any] = {"audit_mode": eff_audit_mode} if eff_audit_mode is not None else {}
             cases, baselines = _select_genrm_fixture(profile, fixture_mode, fixture)
-            with GenRMScorer(model_dir=args.qwen_model_dir, batch_size=args.batch_size) as scorer:
+            with GenRMScorer(model_dir=args.qwen_model_dir, batch_size=args.batch_size, **scorer_kw) as scorer:
                 observe = partial(judge_observations, scorer, profile=profile)
                 out, cap = _verify_observations_with_capture(
                     profile, cases, baselines, observe,
@@ -504,6 +565,9 @@ def _cmd_refit(args: argparse.Namespace) -> int:
     from .calibration import fit_conformal_margin, fit_score_threshold
     from .genrm import GenRMScorer, load_ragtruth_profile
 
+    audit_mode = _validate_cli_audit_mode(getattr(args, "audit_mode", None))
+    if audit_mode is not None and args.backend != "genrm":
+        raise ValueError("--audit-mode is only supported for --backend genrm.")
     if args.output.exists():
         raise FileExistsError(f"Profile output already exists: {args.output}")
     explicit_band = getattr(args, "noise_band", None)
@@ -733,9 +797,12 @@ def _cmd_refit(args: argparse.Namespace) -> int:
         labels = [row["is_faithful"] for row in rows]
         if len(set(labels)) != 2 or len(set(ids)) != len(ids):
             raise ValueError("Fit needs distinct IDs and both grounded and ungrounded labels.")
-        baseline = load_ragtruth_profile()
+        baseline = load_ragtruth_profile(audit_mode=audit_mode)
         numeric = replace(baseline, fingerprint=None, verified_on=None, behaviour_digest=None)
-        with acquire_hw_lock("cli_refit_judge"), GenRMScorer(model_dir=args.qwen_model_dir, batch_size=1) as scorer:
+        scorer_kw: dict[str, Any] = {"audit_mode": audit_mode} if audit_mode is not None else {}
+        with acquire_hw_lock("cli_refit_judge"), GenRMScorer(
+            model_dir=args.qwen_model_dir, batch_size=1, **scorer_kw
+        ) as scorer:
             fit = scorer.decide_ragtruth_faithfulness(rows, profile=numeric)
             observe = partial(judge_observations, scorer, profile=numeric)
             controls = observe(JUDGE_CASES)
@@ -743,6 +810,11 @@ def _cmd_refit(args: argparse.Namespace) -> int:
         fingerprint = controls[0].fingerprint if controls else None
         if fingerprint is None or any(row.fingerprint != fingerprint for row in [*controls, *repeat]):
             raise ValueError("Control inputs must resolve to one observable prefill setup.")
+        if audit_mode is not None and fingerprint.get("audit_mode") != audit_mode:
+            raise ValueError(
+                f"Observed runtime fingerprint audit_mode={fingerprint.get('audit_mode')!r} "
+                f"does not match requested --audit-mode {audit_mode!r}."
+            )
         _check_fit_fingerprints(fit, fingerprint, allow_default_short_prefill=True)
         vectors = [row.scores for row in controls]
         digest = behaviour_digest(vectors)
@@ -765,9 +837,16 @@ def _cmd_refit(args: argparse.Namespace) -> int:
             )
         else:
             margin = confidence_margin_for_coverage(distances, coverage if coverage is not None else 0.75, noise_band=band)
+        refit_command = (
+            f"decision-models refit --backend genrm --audit-mode {audit_mode} --fit-file FIT.jsonl --output PROFILE.json"
+            if audit_mode is not None
+            else baseline.refit_command
+        )
         saved = replace(
             baseline, threshold=threshold, noise_band=band, confidence_margin=margin, fingerprint=fingerprint,
-            behaviour_digest=digest, verified_on=({key: fingerprint[key] for key in ("chip_family", "mlx_version", "macos_build")},),
+            behaviour_digest=digest,
+            verified_on=({key: fingerprint[key] for key in ("chip_family", "mlx_version", "macos_build")},),
+            refit_command=refit_command,
         )
         verdicts = [saved.decide(row.score, fingerprint=fingerprint, behaviour_digest=digest).verdict for row in fit]
         answered = sum(verdict != "uncertain" for verdict in verdicts)
@@ -781,6 +860,12 @@ def _cmd_refit(args: argparse.Namespace) -> int:
     }
     if conformal_info is not None:
         fit_record["conformal_risk"] = conformal_info
+    if audit_mode is not None:
+        fit_record["audit_mode"] = audit_mode
+        if "rk3_platt_a" in fingerprint:
+            fit_record["rk3_platt_a"] = fingerprint["rk3_platt_a"]
+        if "rk3_platt_b" in fingerprint:
+            fit_record["rk3_platt_b"] = fingerprint["rk3_platt_b"]
     saved = replace(saved, fit_record=fit_record)
     _write_json_atomic(args.output, saved.to_dict())
     print(f"Saved {answered}/{len(fit)} answered fit profile to {args.output}.")
@@ -1132,7 +1217,7 @@ def build_parser() -> argparse.ArgumentParser:
     sc = sub.add_parser("score", help="Check groundedness, choose a label, or compare candidates")
     sc.add_argument(
         "--backend", choices=("laya-ane", "laya-gpu", "laya-hetero", "kev-0.8b", "kev-4b", "genrm", "reward-model"),
-        help="GenRM for groundedness, Laya for labels, Skywork for preference, Kev experimental",
+        help="Required unless --answer, --profile, or --audit-mode implies genrm: genrm for groundedness, laya-* for labels, reward-model (Skywork) for preference, kev-* experimental",
     )
     sc.add_argument("--type", choices=("noul", "choice", "score"), default="noul")
     sc.add_argument("--question", required=True)
@@ -1146,6 +1231,12 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--profile", metavar="PATH", help="Load a fitted JSON profile or use 'builtin'")
     sc.add_argument("--behaviour-digest", help="32-case determinism fixture SHA-256 digest for runtime verification")
     sc.add_argument("--answer", help="Candidate answer to check against --state and --question")
+    sc.add_argument(
+        "--audit-mode",
+        choices=_AUDIT_MODE_CHOICES,
+        default=None,
+        help="Opt-in GenRM binary faithfulness audit mode (rk3_deep_faithfulness; requires --backend genrm and --type noul)",
+    )
     sc.add_argument("--kev-quant", choices=("auto", "w8", "w4", "bf16"), default="auto")
     sc.add_argument("--prompt-first", action="store_true", help="Opt-in shared-prefix prompt-first ordering for Kev & GenRM RAGTruth (fs-xzgh)")
     sc.add_argument("--json", action="store_true")
@@ -1164,6 +1255,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="GenRM determinism fixture version (default: auto)",
     )
+    vf.add_argument(
+        "--audit-mode",
+        choices=_AUDIT_MODE_CHOICES,
+        default=None,
+        help="Opt-in GenRM binary faithfulness audit mode (rk3_deep_faithfulness; requires --backend genrm)",
+    )
     vf.add_argument("--json", action="store_true")
     vf.add_argument("--profile", metavar="PATH", help="Profile to verify, defaulting to the shipped profile")
     vf.add_argument("--write-profile", type=Path, help="Write a certified profile after exact parity passes")
@@ -1174,6 +1271,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     rt = sub.add_parser("refit", help="Fit a groundedness, preference, or Kev two-level temperature profile on local labelled JSONL")
     rt.add_argument("--backend", choices=("genrm", "reward-model", "kev"), default="genrm")
+    rt.add_argument(
+        "--audit-mode",
+        choices=_AUDIT_MODE_CHOICES,
+        default=None,
+        help="Opt-in GenRM binary faithfulness audit mode (rk3_deep_faithfulness; requires --backend genrm)",
+    )
     rt.add_argument("--fit-file", type=Path, required=True)
     rt.add_argument("--output", type=Path, required=True)
     rt.add_argument("--qwen-model-dir", type=Path)

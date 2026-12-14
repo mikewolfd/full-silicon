@@ -76,10 +76,25 @@ def _format_prefix_disk_status(args: argparse.Namespace) -> str:
     )
 
 
+def _resolve_cli_mtp_drafter(args: argparse.Namespace) -> str | bool:
+    no_mtp = bool(getattr(args, "no_mtp_drafter", False))
+    mtp_flag = bool(getattr(args, "mtp_drafter", False))
+    mtp_path = getattr(args, "mtp_drafter_path", None)
+    if no_mtp and (mtp_flag or mtp_path):
+        raise ValueError("--no-mtp-drafter cannot be combined with --mtp-drafter or --mtp-drafter-path")
+    if no_mtp:
+        return False
+    if mtp_path:
+        return str(mtp_path)
+    if mtp_flag:
+        return True
+    return "auto"
+
+
 def _engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     ane_var = getattr(args, "ane_variant", "fp16")
     ane_ring_var = _resolve_cli_ane_ring_variant(args)
-    mtp_ref = getattr(args, "mtp_drafter_path", None) or (True if getattr(args, "mtp_drafter", False) else None)
+    mtp_ref = _resolve_cli_mtp_drafter(args)
     kw: dict[str, Any] = {
         "home": str(args.home) if args.home is not None else None,
         "model_dir": str(args.model_dir) if getattr(args, "model_dir", None) is not None else None,
@@ -740,15 +755,21 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument("--lm-head-mode", choices=("q4", "bf16_mpp"), default="q4")
     subparser.add_argument("--mlp-dtype", choices=("auto", "bfloat16", "quantized"), default="auto")
-    subparser.add_argument(
+    mtp_grp = subparser.add_mutually_exclusive_group()
+    mtp_grp.add_argument(
         "--mtp-drafter",
         action="store_true",
-        help="Opt-in Gemma-4 E2B MTP speculative drafter (google/gemma-4-E2B-it-assistant; strictly gated to B=1..4, T=0)",
+        help="Force eager Gemma-4 E2B MTP speculative drafter (google/gemma-4-E2B-it-assistant; default auto uses local cache when present, strictly gated to B=1..4, T=0)",
     )
-    subparser.add_argument(
+    mtp_grp.add_argument(
         "--mtp-drafter-path",
         default=None,
-        help="Opt-in local path or HF repo for the Gemma-4 E2B MTP drafter (strictly gated to B=1..4, T=0)",
+        help="Force eager local path or HF repo for the Gemma-4 E2B MTP drafter (strictly gated to B=1..4, T=0)",
+    )
+    mtp_grp.add_argument(
+        "--no-mtp-drafter",
+        action="store_true",
+        help="Disable automatic local-cache Gemma-4 E2B MTP speculative drafter loading",
     )
     subparser.add_argument(
         "--speculative-mode",

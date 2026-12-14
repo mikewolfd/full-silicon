@@ -30,7 +30,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 
 try:
-    from fast_shared.ane_ffn import (
+    from fast_shared.ane_hadamard import (
         ANE_FFN_INPUT_BLOCK,
         DEFAULT_HADAMARD_SEED,
         hadamard_matrix,
@@ -46,7 +46,7 @@ except ModuleNotFoundError:  # pragma: no cover - standalone / ephemeral uv invo
     _shared_src = Path(__file__).resolve().parents[2] / "fast-shared" / "src"
     if _shared_src.is_dir() and str(_shared_src) not in sys.path:
         sys.path.insert(0, str(_shared_src))
-    from fast_shared.ane_ffn import (
+    from fast_shared.ane_hadamard import (
         ANE_FFN_INPUT_BLOCK,
         DEFAULT_HADAMARD_SEED,
         hadamard_matrix,

@@ -92,6 +92,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_croq_online_group_cpu.py \
 		packages/fast-shared/tests/test_croq_selective_risk_cpu.py \
 		packages/fast-shared/tests/test_ane_ffn_cpu.py \
+		packages/fast-shared/tests/test_ane_hadamard_cpu.py \
 		packages/fast-shared/tests/test_v23_track_b_cpu.py \
 		packages/fast-shared/tests/test_rd_winners_cpu.py \
 		packages/fast-shared/tests/test_bench_memory.py \
@@ -195,6 +196,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_rolling_server_cpu.py \
 		packages/fast-shared/tests/test_self_consistency_cpu.py \
 		packages/fast-shared/tests/test_server_session_wired_cpu.py \
+		packages/fast-shared/tests/test_babp_server_gateway_parity_cpu.py \
 		packages/fast-shared/tests/test_suffix_drafter_cpu.py \
 		packages/fast-shared/tests/test_e8_l5_hot_zero_spill_cpu.py \
 		packages/fast-shared/tests/test_e8_lattice_b8_fix_cpu.py \
@@ -249,6 +251,7 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_step4_decision_wiring_cpu.py \
 		packages/fast-decision-models/tests/test_tail_triage_cpu.py \
 		packages/fast-decision-models/tests/test_decision_models_cpu.py \
+		packages/fast-decision-models/tests/test_cli_rk3_audit_and_defaults_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_scorer_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_choice_rerank_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_choice_e6tn_cpu.py \
@@ -276,6 +279,7 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_serve_rolling_sse_gpt_oss_cli_cpu.py \
 		packages/fast-gpt-oss/tests/test_tnko_moe_128e_hydragen_splitk_cpu.py \
 		packages/fast-gpt-oss/tests/test_gpt_oss_packager_cpu.py \
+		packages/fast-gpt-oss/tests/test_packager_streaming_cpu.py \
 		packages/fast-gpt-oss/tests/test_gpt_oss_120b_model_cpu.py \
 		packages/fast-gpt-oss/tests/test_gpt_oss_rolling_and_swa_chunk_cpu.py \
 		packages/fast-gpt-oss/tests/test_gpt_oss_120b_engine_cli_cpu.py \
@@ -372,6 +376,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_ocr_accuracy_cpu.py \
 		packages/fast-ocr/tests/test_ocr_3d_split_crc_cpu.py \
 		packages/fast-ocr/tests/test_conformal_escalation_cpu.py \
+		packages/fast-ocr/tests/test_babp_ovis_text_numeric_recovery_cpu.py \
 		packages/fast-ocr/tests/test_logprob_confidence_cpu.py \
 		packages/fast-ocr/tests/test_ovis_candidate_fallback_cpu.py \
 		packages/fast-ocr/tests/test_s1_ocr_guard_cpu.py \
@@ -392,6 +397,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_playbook_compiler_cpu.py \
 		packages/fast-gemma4/tests/test_mpp_int8_cpu.py \
 		packages/fast-gemma4/tests/test_mtp_drafter_cpu.py \
+		packages/fast-gemma4/tests/test_cli_mtp_default_cpu.py \
 		packages/fast-gemma4/tests/test_fast_gemma4_vision_cpu.py \
 		packages/fast-gemma4/tests/test_whitespace_guard_cpu.py \
 		packages/fast-gemma4/tests/test_remediation_regressions.py \

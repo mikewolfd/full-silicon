@@ -82,6 +82,7 @@ from fast_shared.xor_trellis_metal import (
     XORT_VALID_DEPTHS,
     dequantize_xor_trellis_np,
     pack_xort_g128_np,
+    validate_xort_g128_tensors,
     viterbi_encode_xor_trellis_np,
 )
 
@@ -99,6 +100,7 @@ DEFAULT_EDEN_MIN_COS: float = 0.5
 DEFAULT_XORT_N_ALPHA: int = 2
 DEFAULT_AFFINE_GROUP_SIZE: int = 64
 DEFAULT_AFFINE_ROW_CHUNK: int = 4096
+DEFAULT_EDEN_ROW_CHUNK: int = 1024
 DEFAULT_EXPERT_ENCODE_CHUNK: int = 4
 
 _BF16_ONE_U16 = np.uint16(0x3F80)
@@ -180,6 +182,108 @@ def _unpack_q_int_u32_np(packed_u32: np.ndarray, *, bits: int) -> np.ndarray:
     raise ValueError(f"Unsupported affine unpack bits={bits}; expected 2, 3, 4, 6, or 8")
 
 
+def _infer_affine_bits_group_size(
+    w_shape: tuple[int, ...],
+    s_shape: tuple[int, ...],
+) -> tuple[int, int]:
+    """Infer MLX affine `(bits, group_size)` directly from packed weight & scale shapes."""
+    w_cols = int(w_shape[-1])
+    s_cols = int(s_shape[-1])
+    for gs in (64, 32, 128):
+        in_f = s_cols * gs
+        for bits in (4, 8, 3, 2, 6):
+            if (in_f * bits) == (w_cols * 32):
+                return bits, gs
+    raise ValueError(
+        f"Cannot infer affine (bits, group_size) from weight={w_shape}, scales={s_shape}"
+    )
+
+
+def _raw_float_array_2d(rt: RawTensor, n_rows: int, cols: int) -> np.ndarray:
+    """Validate a float `RawTensor` and return a contiguous 2D view without upcasting the full tensor."""
+    if rt.dtype not in ("BF16", "F16", "F32", "F64"):
+        rt.to_float32()  # raises canonical TypeError
+    return np.ascontiguousarray(rt.array).reshape(n_rows, cols)
+
+
+def _raw_slice_to_f32(sl: np.ndarray, *, dtype: str) -> np.ndarray:
+    """Convert a single row-chunk slice of a float `RawTensor` to `float32`."""
+    if dtype == "BF16":
+        return bf16_u16_to_f32(sl)
+    return np.asarray(sl, dtype=np.float32)
+
+
+def _quantize_affine_chunk_into(
+    w_chunk_f32: np.ndarray,
+    packed_chunk_out: np.ndarray,
+    scales_chunk_out: np.ndarray,
+    biases_chunk_out: np.ndarray,
+    *,
+    bits: int,
+    group_size: int,
+) -> None:
+    """Quantize a contiguous `(m, in_f)` float32 chunk bit-exact into pre-allocated affine outputs."""
+    m, in_f = int(w_chunk_f32.shape[0]), int(w_chunk_f32.shape[1])
+    n_groups = in_f // group_size
+    maxq = float((1 << bits) - 1)
+    wg = w_chunk_f32.reshape(m, n_groups, group_size)
+
+    biases_u16 = f32_to_bf16_u16(wg.min(axis=-1))
+    biases_f32 = bf16_u16_to_f32(biases_u16)
+
+    span = np.maximum(wg.max(axis=-1) - biases_f32, 0.0)
+    raw_scale = np.where(span > 0.0, span / maxq, 1.0).astype(np.float32)
+    scales_u16 = f32_to_bf16_u16(raw_scale)
+    scales_f32 = bf16_u16_to_f32(scales_u16)
+    zero_mask = scales_f32 == 0.0
+    if np.any(zero_mask):
+        fallback_u16 = np.where(span <= 0.0, _BF16_ONE_U16, _BF16_MIN_POS_NORMAL_U16)
+        scales_u16 = np.where(zero_mask, fallback_u16, scales_u16).astype(np.uint16)
+        scales_f32 = bf16_u16_to_f32(scales_u16)
+
+    q_int = np.clip(
+        np.rint((wg - biases_f32[..., None]) / scales_f32[..., None]),
+        0.0,
+        maxq,
+    ).astype(np.uint32).reshape(m, in_f)
+    packed_chunk_out[:] = _pack_q_int_u32_np(q_int, bits=bits)
+    scales_chunk_out[:] = scales_u16.astype(np.dtype("<u2"), copy=False)
+    biases_chunk_out[:] = biases_u16.astype(np.dtype("<u2"), copy=False)
+
+
+def _dequantize_affine_chunk_into(
+    w_chunk: np.ndarray,
+    s_chunk_f32: np.ndarray,
+    b_chunk_f32: np.ndarray,
+    out_chunk: np.ndarray,
+    *,
+    bits: int,
+    group_size: int,
+    tmp_u32: np.ndarray | None = None,
+) -> None:
+    """Decode a contiguous `(m, w_cols)` affine chunk bit-exact into `(m, in_f)` float32 `out_chunk`."""
+    m, w_cols = int(w_chunk.shape[0]), int(w_chunk.shape[1])
+    s_cols = int(s_chunk_f32.shape[1])
+    if bits in (2, 4, 8):
+        pf = 32 // bits
+        mask = np.uint32((1 << bits) - 1)
+        tmp = (
+            tmp_u32[:m]
+            if (tmp_u32 is not None and tmp_u32.shape[0] >= m and tmp_u32.shape[1] == w_cols)
+            else np.empty((m, w_cols), dtype=np.uint32)
+        )
+        out_packed = out_chunk.reshape(m, w_cols, pf)
+        for k in range(pf):
+            np.right_shift(w_chunk, np.uint32(bits * k), out=tmp)
+            np.bitwise_and(tmp, mask, out=tmp)
+            out_packed[:, :, k] = tmp
+    else:
+        out_chunk[:] = _unpack_q_int_u32_np(w_chunk, bits=bits)
+    out_g = out_chunk.reshape(m, s_cols, group_size)
+    np.multiply(out_g, s_chunk_f32[:, :, None], out=out_g)
+    np.add(out_g, b_chunk_f32[:, :, None], out=out_g)
+
+
 def quantize_affine_u32_np(
     weight_f32: np.ndarray,
     *,
@@ -207,7 +311,6 @@ def quantize_affine_u32_np(
     n_rows = int(math.prod(prefix))
     n_groups = in_f // group_size
     packed_cols = (in_f * bits) // 32
-    maxq = float((1 << bits) - 1)
 
     w_2d = w.reshape(n_rows, in_f)
     packed_out = np.empty((n_rows, packed_cols), dtype=np.dtype("<u4"))
@@ -217,29 +320,14 @@ def quantize_affine_u32_np(
     step = int(row_chunk)
     for r0 in range(0, n_rows, step):
         r1 = min(n_rows, r0 + step)
-        wg = w_2d[r0:r1].reshape(r1 - r0, n_groups, group_size)
-
-        biases_u16 = f32_to_bf16_u16(wg.min(axis=-1))
-        biases_f32 = bf16_u16_to_f32(biases_u16)
-
-        span = np.maximum(wg.max(axis=-1) - biases_f32, 0.0)
-        raw_scale = np.where(span > 0.0, span / maxq, 1.0).astype(np.float32)
-        scales_u16 = f32_to_bf16_u16(raw_scale)
-        scales_f32 = bf16_u16_to_f32(scales_u16)
-        zero_mask = scales_f32 == 0.0
-        if np.any(zero_mask):
-            fallback_u16 = np.where(span <= 0.0, _BF16_ONE_U16, _BF16_MIN_POS_NORMAL_U16)
-            scales_u16 = np.where(zero_mask, fallback_u16, scales_u16).astype(np.uint16)
-            scales_f32 = bf16_u16_to_f32(scales_u16)
-
-        q_int = np.clip(
-            np.rint((wg - biases_f32[..., None]) / scales_f32[..., None]),
-            0.0,
-            maxq,
-        ).astype(np.uint32).reshape(r1 - r0, in_f)
-        packed_out[r0:r1] = _pack_q_int_u32_np(q_int, bits=bits)
-        scales_out[r0:r1] = scales_u16.astype(np.dtype("<u2"), copy=False)
-        biases_out[r0:r1] = biases_u16.astype(np.dtype("<u2"), copy=False)
+        _quantize_affine_chunk_into(
+            w_2d[r0:r1],
+            packed_out[r0:r1],
+            scales_out[r0:r1],
+            biases_out[r0:r1],
+            bits=bits,
+            group_size=group_size,
+        )
 
     return (
         RawTensor(dtype="U32", shape=(*prefix, packed_cols), array=packed_out.reshape(*prefix, packed_cols)),
@@ -252,32 +340,52 @@ def dequantize_affine_u32_np(
     w_rt: RawTensor,
     s_rt: RawTensor,
     b_rt: RawTensor,
+    *,
+    row_chunk: int = DEFAULT_AFFINE_ROW_CHUNK,
 ) -> np.ndarray:
-    """Pure-NumPy MLX affine dequantizer inferring `(bits, group_size)` directly from shapes."""
+    """Pure-NumPy MLX bounded-RAM affine dequantizer inferring `(bits, group_size)` directly from shapes.
+
+    Processes leading rows in bounded `row_chunk` slices (default `4096` rows -> ~14 MiB scratch
+    instead of ~9+ GiB on 20B/120B `(201088, 2880)` embeddings/LM head).
+    """
+    if int(row_chunk) <= 0:
+        raise ValueError(f"row_chunk must be positive, got {row_chunk}")
     w = np.ascontiguousarray(w_rt.array, dtype=np.uint32)
-    s = s_rt.to_float32()
-    b = b_rt.to_float32()
-    prefix = w.shape[:-1]
+    prefix = tuple(int(d) for d in w.shape[:-1])
     w_cols = int(w.shape[-1])
-    s_cols = int(s.shape[-1])
-    # Infer (bits, group_size) using standard MLX affine group sizes (32, 64, 128) and bits (2,3,4,6,8)
-    found: tuple[int, int] | None = None
-    for gs in (64, 32, 128):
-        in_f = s_cols * gs
-        for bits in (4, 8, 3, 2, 6):
-            if (in_f * bits) == (w_cols * 32):
-                found = (bits, gs)
-                break
-        if found is not None:
-            break
-    if found is None:
+    s_shape = tuple(int(d) for d in s_rt.shape)
+    b_shape = tuple(int(d) for d in b_rt.shape)
+    if s_shape[:-1] != prefix or b_shape != s_shape:
         raise ValueError(
-            f"Cannot infer affine (bits, group_size) from weight={w.shape}, scales={s.shape}"
+            f"Incompatible affine shapes: weight={w.shape}, scales={s_shape}, biases={b_shape}"
         )
-    bits, gs = found
-    q = _unpack_q_int_u32_np(w, bits=bits).astype(np.float32)
-    q = q.reshape(*prefix, s_cols, gs)
-    return np.ascontiguousarray((q * s[..., None] + b[..., None]).reshape(*prefix, s_cols * gs), dtype=np.float32)
+    s_cols = int(s_shape[-1])
+    bits, gs = _infer_affine_bits_group_size(w.shape, s_shape)
+    in_f = s_cols * gs
+    n_rows = int(math.prod(prefix))
+    s_2d = _raw_float_array_2d(s_rt, n_rows, s_cols)
+    b_2d = _raw_float_array_2d(b_rt, n_rows, s_cols)
+    if n_rows == 0:
+        return np.empty((*prefix, in_f), dtype=np.float32)
+
+    w_2d = w.reshape(n_rows, w_cols)
+    out = np.empty((n_rows, in_f), dtype=np.float32)
+    step = int(row_chunk)
+    tmp_u32 = np.empty((min(step, n_rows), w_cols), dtype=np.uint32) if bits in (2, 4, 8) else None
+    for r0 in range(0, n_rows, step):
+        r1 = min(n_rows, r0 + step)
+        s_c = _raw_slice_to_f32(s_2d[r0:r1], dtype=s_rt.dtype)
+        b_c = _raw_slice_to_f32(b_2d[r0:r1], dtype=b_rt.dtype)
+        _dequantize_affine_chunk_into(
+            w_2d[r0:r1],
+            s_c,
+            b_c,
+            out[r0:r1],
+            bits=bits,
+            group_size=gs,
+            tmp_u32=tmp_u32,
+        )
+    return out.reshape(*prefix, in_f)
 
 
 def quantize_mxfp4_np(weight_f32: np.ndarray) -> tuple[RawTensor, RawTensor]:
@@ -384,6 +492,47 @@ def _prepare_xort_om_blocks_np(
     return om_vit, om_prob
 
 
+def _build_xort_valid_row_np(k_dim: int, n_g128: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(valid_1row, valid_cnt)` of shapes `(1, n_g128, 128)` and `(1, n_g128, 1)`."""
+    k_pad = n_g128 * XORT_GROUP_SIZE
+    valid = np.ones((1, k_pad), dtype=np.float64)
+    if k_pad > k_dim:
+        valid[:, k_dim:] = 0.0
+    valid_blk = valid.reshape(1, n_g128, XORT_GROUP_SIZE)
+    valid_cnt = np.maximum(np.sum(valid_blk, axis=-1, keepdims=True), 1.0)
+    return valid_blk, valid_cnt
+
+
+def _om_prob_from_h_rows_np(
+    h_rows: np.ndarray | None,
+    *,
+    k_dim: int,
+    n_g128: int,
+    valid_1row: np.ndarray,
+    valid_cnt: np.ndarray,
+) -> np.ndarray:
+    """Compute exact per-`g128` normalized `om_prob` `(m, n_g128, 128)` (or `(1, n_g128, 128)` when `h_rows is None`)."""
+    if h_rows is None:
+        blk_sum = np.sum(valid_1row, axis=-1, keepdims=True)
+        return np.where(
+            blk_sum > 1e-24,
+            valid_1row / np.maximum(blk_sum, 1e-24),
+            valid_1row / valid_cnt,
+        )
+    m = int(h_rows.shape[0])
+    k_pad = n_g128 * XORT_GROUP_SIZE
+    om_row = np.zeros((m, k_pad), dtype=np.float64)
+    hd = np.asarray(h_rows, dtype=np.float64)
+    om_row[:, :k_dim] = np.maximum(np.nan_to_num(hd, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+    om_blk = om_row.reshape(m, n_g128, XORT_GROUP_SIZE) * valid_1row
+    blk_sum = np.sum(om_blk, axis=-1, keepdims=True)
+    return np.where(
+        blk_sum > 1e-24,
+        om_blk / np.maximum(blk_sum, 1e-24),
+        valid_1row / valid_cnt,
+    )
+
+
 def apply_eden_scale_recalibration_np(
     w_f32: np.ndarray,
     packed_u32: np.ndarray,
@@ -393,58 +542,134 @@ def apply_eden_scale_recalibration_np(
     L: int = DEFAULT_XORT_L,
     eden_beta: float = DEFAULT_EDEN_BETA,
     min_cos_h: float = DEFAULT_EDEN_MIN_COS,
+    row_chunk: int = DEFAULT_EDEN_ROW_CHUNK,
 ) -> np.ndarray:
     """Apply Phase-1A Capped-SwiGLU EDEN per-`g128` scale recalibration `s_new = s / (cos_H ** beta)`.
 
     Preserves low 16 boundary bits in `meta_u32` bit-exact and rescales only the upper-16-bit FP16
-    scale in place (returning a new `uint32` array). Degenerate/zero-norm blocks default to `cos_H=1.0`,
-    and positive `cos_H` is safely clamped to `[min_cos_h, 1.0]` so outlier/zero blocks never explode.
+    scale in place (returning a new `uint32` array). Iterates per-expert and in bounded `row_chunk`
+    slices (default `1024` rows) so peak transient float64 scratch stays `< 0.15 GiB` instead of
+    `3.80 GiB` on `(4, 5760, 2880)` chunks, while preserving 0 ULP bit-exact output parity.
     """
     beta = float(eden_beta)
     if not math.isfinite(beta) or beta < 0.0:
         raise ValueError(f"eden_beta must be finite and >= 0.0, got {eden_beta}")
+    if int(row_chunk) <= 0:
+        raise ValueError(f"row_chunk must be positive, got {row_chunk}")
     if beta == 0.0 or w_f32.size == 0:
         return np.ascontiguousarray(meta_u32, dtype=np.dtype("<u4"))
 
-    w_arr = np.ascontiguousarray(w_f32, dtype=np.float32)
+    w_arr = np.asarray(w_f32)
+    p_arr = np.asarray(packed_u32)
+    m_arr = np.asarray(meta_u32)
     orig_prefix = tuple(int(d) for d in w_arr.shape[:-1])
     k_dim = int(w_arr.shape[-1])
-    n_g128 = (k_dim + XORT_GROUP_SIZE - 1) // XORT_GROUP_SIZE
+    e_dim, n_dim, n_g128, is_2d = validate_xort_g128_tensors(p_arr, m_arr, K=k_dim, L=L)
+    exp_prefix = (n_dim,) if is_2d else (e_dim, n_dim)
+    if orig_prefix != exp_prefix:
+        raise ValueError(
+            f"w_f32 leading dims {orig_prefix} != packed/meta leading dims {exp_prefix}"
+        )
     k_pad = n_g128 * XORT_GROUP_SIZE
-    n_rows = int(math.prod(orig_prefix))
-    n_blocks = n_rows * n_g128
 
-    w_hat = dequantize_xor_trellis_np(packed_u32, meta_u32, K=k_dim, L=L).reshape(n_rows, k_dim)
-    w_2d = w_arr.reshape(n_rows, k_dim)
-    if k_pad == k_dim:
-        w_pad = w_2d
-        wh_pad = w_hat
-    else:
-        w_pad = np.zeros((n_rows, k_pad), dtype=np.float32)
-        wh_pad = np.zeros((n_rows, k_pad), dtype=np.float32)
-        w_pad[:, :k_dim] = w_2d
-        wh_pad[:, :k_dim] = w_hat
+    hd_mode = "none"
+    hd_arr: np.ndarray | None = None
+    if h_diag is not None:
+        hd_arr = np.asarray(h_diag)
+        if hd_arr.ndim == 1 and hd_arr.shape[0] == k_dim:
+            hd_mode = "shared_1d"
+        elif hd_arr.shape == (*orig_prefix, k_dim):
+            hd_mode = "per_row"
+        elif hd_arr.ndim == 2 and len(orig_prefix) == 2 and hd_arr.shape == (orig_prefix[0], k_dim):
+            hd_mode = "per_expert"
+        else:
+            raise ValueError(
+                f"Incompatible h_diag shape {hd_arr.shape} for weights {(*orig_prefix, k_dim)}"
+            )
 
-    _, om_prob = _prepare_xort_om_blocks_np(h_diag, orig_prefix=orig_prefix, k_dim=k_dim, n_g128=n_g128)
-    wg = w_pad.reshape(n_blocks, XORT_GROUP_SIZE).astype(np.float64)
-    whg = wh_pad.reshape(n_blocks, XORT_GROUP_SIZE).astype(np.float64)
+    valid_1row, valid_cnt = _build_xort_valid_row_np(k_dim, n_g128)
+    om_prob_shared: np.ndarray | None = None
+    if hd_mode == "none":
+        om_prob_shared = _om_prob_from_h_rows_np(
+            None, k_dim=k_dim, n_g128=n_g128, valid_1row=valid_1row, valid_cnt=valid_cnt
+        )
+    elif hd_mode == "shared_1d":
+        assert hd_arr is not None
+        om_prob_shared = _om_prob_from_h_rows_np(
+            hd_arr[None, :], k_dim=k_dim, n_g128=n_g128, valid_1row=valid_1row, valid_cnt=valid_cnt
+        )
 
-    num = np.sum((wg * whg) * om_prob, axis=-1)
-    w_n2 = np.sum((wg * wg) * om_prob, axis=-1)
-    wh_n2 = np.sum((whg * whg) * om_prob, axis=-1)
-    denom = np.sqrt(np.maximum(w_n2 * wh_n2, 0.0))
+    w_3d = w_arr[None, ...] if is_2d else w_arr
+    p_3d = p_arr[None, ...] if is_2d else p_arr
+    m_3d = m_arr[None, ...] if is_2d else m_arr
+    hd_3d = (hd_arr[None, ...] if is_2d else hd_arr) if (hd_mode == "per_row" and hd_arr is not None) else None
 
-    valid_cos = (w_n2 > 1e-24) & (wh_n2 > 1e-24) & (denom > 1e-24) & (num > 0.0)
-    raw_cos = np.where(valid_cos, num / np.maximum(denom, 1e-24), 1.0)
-    cos_safe = np.clip(np.where(np.isfinite(raw_cos), raw_cos, 1.0), float(min_cos_h), 1.0)
-    mult = np.power(cos_safe, -beta).astype(np.float32).reshape(*orig_prefix, n_g128)
+    meta_out = np.empty((e_dim, n_dim, n_g128), dtype=np.dtype("<u4"))
+    step = min(int(row_chunk), n_dim)
+    wg_buf = np.zeros((step, k_pad), dtype=np.float64)
+    whg_buf = np.zeros((step, k_pad), dtype=np.float64)
+    prod_buf = np.empty((step, n_g128, XORT_GROUP_SIZE), dtype=np.float64)
+    min_cos = float(min_cos_h)
 
-    m_u32 = np.ascontiguousarray(meta_u32, dtype=np.uint32)
-    bnd = m_u32 & np.uint32(0xFFFF)
-    sc_f32 = (m_u32 >> np.uint32(16)).astype(np.uint16).view(np.float16).astype(np.float32)
-    sc_new = np.clip(sc_f32 * mult, -65504.0, 65504.0).astype(np.float16)
-    sc_u32 = sc_new.view(np.uint16).astype(np.uint32)
-    return np.ascontiguousarray(bnd | (sc_u32 << np.uint32(16)), dtype=np.dtype("<u4"))
+    for e in range(e_dim):
+        if hd_mode == "per_expert":
+            assert hd_arr is not None
+            om_prob_e: np.ndarray | None = _om_prob_from_h_rows_np(
+                hd_arr[e : e + 1], k_dim=k_dim, n_g128=n_g128, valid_1row=valid_1row, valid_cnt=valid_cnt
+            )
+        else:
+            om_prob_e = om_prob_shared
+
+        for n0 in range(0, n_dim, step):
+            n1 = min(n_dim, n0 + step)
+            m = n1 - n0
+            w_slice = w_3d[e, n0:n1]
+            wg_buf[:m, :k_dim] = (
+                w_slice if w_slice.dtype == np.float32 else np.asarray(w_slice, dtype=np.float32)
+            )
+            wh_c = dequantize_xor_trellis_np(p_3d[e, n0:n1], m_3d[e, n0:n1], K=k_dim, L=L)
+            whg_buf[:m, :k_dim] = wh_c
+            del wh_c
+
+            if hd_mode == "per_row":
+                assert hd_3d is not None
+                om_c = _om_prob_from_h_rows_np(
+                    hd_3d[e, n0:n1], k_dim=k_dim, n_g128=n_g128, valid_1row=valid_1row, valid_cnt=valid_cnt
+                )
+            else:
+                assert om_prob_e is not None
+                om_c = om_prob_e
+
+            wg_v = wg_buf[:m].reshape(m, n_g128, XORT_GROUP_SIZE)
+            whg_v = whg_buf[:m].reshape(m, n_g128, XORT_GROUP_SIZE)
+            prod_v = prod_buf[:m]
+
+            np.multiply(wg_v, whg_v, out=prod_v)
+            np.multiply(prod_v, om_c, out=prod_v)
+            num = np.sum(prod_v, axis=-1)
+
+            np.multiply(wg_v, wg_v, out=prod_v)
+            np.multiply(prod_v, om_c, out=prod_v)
+            w_n2 = np.sum(prod_v, axis=-1)
+
+            np.multiply(whg_v, whg_v, out=prod_v)
+            np.multiply(prod_v, om_c, out=prod_v)
+            wh_n2 = np.sum(prod_v, axis=-1)
+
+            denom = np.sqrt(np.maximum(w_n2 * wh_n2, 0.0))
+            valid_cos = (w_n2 > 1e-24) & (wh_n2 > 1e-24) & (denom > 1e-24) & (num > 0.0)
+            raw_cos = np.where(valid_cos, num / np.maximum(denom, 1e-24), 1.0)
+            cos_safe = np.clip(np.where(np.isfinite(raw_cos), raw_cos, 1.0), min_cos, 1.0)
+            mult = np.power(cos_safe, -beta).astype(np.float32)
+
+            m_c = np.ascontiguousarray(m_3d[e, n0:n1], dtype=np.uint32)
+            bnd = m_c & np.uint32(0xFFFF)
+            sc_f32 = (m_c >> np.uint32(16)).astype(np.uint16).view(np.float16).astype(np.float32)
+            sc_new = np.clip(sc_f32 * mult, -65504.0, 65504.0).astype(np.float16)
+            sc_u32 = sc_new.view(np.uint16).astype(np.uint32)
+            meta_out[e, n0:n1] = bnd | (sc_u32 << np.uint32(16))
+
+    return meta_out[0] if is_2d else meta_out
 
 
 def _quantize_xort_chunk_np(
@@ -815,8 +1040,15 @@ def _pack_linear_matrix_mode(
     get_rt: Callable[[str], RawTensor],
     out_tensors: dict[str, tuple[str, tuple[int, ...], bytes]],
     group_size: int = DEFAULT_AFFINE_GROUP_SIZE,
+    row_chunk: int = DEFAULT_AFFINE_ROW_CHUNK,
 ) -> None:
-    """Pack a single 2D matrix (`embed_tokens`, `lm_head`, or attention projection) under `mode`."""
+    """Pack a single 2D matrix (`embed_tokens`, `lm_head`, or attention projection) under `mode`.
+
+    Streams `bf16`, `q4`, and `q8` conversions in bounded `row_chunk` slices (default `4096`)
+    so full `(201088, 2880)` Q8/Q4/BF16 matrices never materialize a full float32 intermediate.
+    """
+    if int(row_chunk) <= 0:
+        raise ValueError(f"row_chunk must be positive, got {row_chunk}")
     w_key = f"{stem}.weight"
     s_key = f"{stem}.scales"
     b_key = f"{stem}.biases"
@@ -834,39 +1066,227 @@ def _pack_linear_matrix_mode(
                 out_tensors[b_key] = _to_wire_tuple(get_rt(b_key))
         return
 
+    step = int(row_chunk)
+
     if mode == "bf16":
         if not has_quant:
-            out_tensors[w_key] = _to_bf16_wire_tuple(get_rt(w_key))
+            w_rt = get_rt(w_key)
+            if w_rt.dtype == "BF16" or len(w_rt.shape) < 2:
+                out_tensors[w_key] = _to_bf16_wire_tuple(w_rt)
+                return
+            prefix = tuple(int(d) for d in w_rt.shape[:-1])
+            in_f = int(w_rt.shape[-1])
+            n_rows = int(math.prod(prefix))
+            w_2d = _raw_float_array_2d(w_rt, n_rows, in_f)
+            w_dtype = w_rt.dtype
+            out_u16 = np.empty((n_rows, in_f), dtype=np.dtype("<u2"))
+            for r0 in range(0, n_rows, step):
+                r1 = min(n_rows, r0 + step)
+                out_u16[r0:r1] = f32_to_bf16_u16(
+                    _raw_slice_to_f32(w_2d[r0:r1], dtype=w_dtype)
+                ).astype(np.dtype("<u2"), copy=False)
+            del w_rt, w_2d
+            out_tensors[w_key] = ("BF16", (*prefix, in_f), out_u16.tobytes(order="C"))
+            del out_u16
             return
+
         w_rt = get_rt(w_key)
         s_rt = get_rt(s_key)
         if b_key in available_keys:
-            w_f32 = dequantize_affine_u32_np(w_rt, s_rt, get_rt(b_key))
-        elif s_rt.dtype == "U8":
-            w_f32 = dequantize_mxfp4_np(w_rt.array, s_rt.array)
-        else:
-            raise ValueError(f"Unsupported quantized source format for {stem}")
-        out_tensors[w_key] = ("BF16", tuple(int(d) for d in w_f32.shape), np_f32_to_bf16_bytes(w_f32))
-        return
+            b_rt = get_rt(b_key)
+            w_arr = np.ascontiguousarray(w_rt.array, dtype=np.uint32)
+            prefix = tuple(int(d) for d in w_arr.shape[:-1])
+            w_cols = int(w_arr.shape[-1])
+            s_shape = tuple(int(d) for d in s_rt.shape)
+            b_shape = tuple(int(d) for d in b_rt.shape)
+            if s_shape[:-1] != prefix or b_shape != s_shape:
+                raise ValueError(
+                    f"Incompatible affine shapes: weight={w_arr.shape}, scales={s_shape}, biases={b_shape}"
+                )
+            s_cols = int(s_shape[-1])
+            src_bits, src_gs = _infer_affine_bits_group_size(w_arr.shape, s_shape)
+            in_f = s_cols * src_gs
+            n_rows = int(math.prod(prefix))
+            w_2d = w_arr.reshape(n_rows, w_cols)
+            s_2d = _raw_float_array_2d(s_rt, n_rows, s_cols)
+            b_2d = _raw_float_array_2d(b_rt, n_rows, s_cols)
+            s_dtype, b_dtype = s_rt.dtype, b_rt.dtype
+            out_u16 = np.empty((n_rows, in_f), dtype=np.dtype("<u2"))
+            if n_rows > 0:
+                chunk_f32 = np.empty((min(step, n_rows), in_f), dtype=np.float32)
+                tmp_u32 = (
+                    np.empty((min(step, n_rows), w_cols), dtype=np.uint32)
+                    if src_bits in (2, 4, 8)
+                    else None
+                )
+                for r0 in range(0, n_rows, step):
+                    r1 = min(n_rows, r0 + step)
+                    m = r1 - r0
+                    _dequantize_affine_chunk_into(
+                        w_2d[r0:r1],
+                        _raw_slice_to_f32(s_2d[r0:r1], dtype=s_dtype),
+                        _raw_slice_to_f32(b_2d[r0:r1], dtype=b_dtype),
+                        chunk_f32[:m],
+                        bits=src_bits,
+                        group_size=src_gs,
+                        tmp_u32=tmp_u32,
+                    )
+                    out_u16[r0:r1] = f32_to_bf16_u16(chunk_f32[:m]).astype(np.dtype("<u2"), copy=False)
+                del chunk_f32, tmp_u32
+            del w_rt, s_rt, b_rt, w_arr, w_2d, s_2d, b_2d
+            out_tensors[w_key] = ("BF16", (*prefix, in_f), out_u16.tobytes(order="C"))
+            del out_u16
+            return
+
+        if s_rt.dtype == "U8":
+            w_arr = np.ascontiguousarray(w_rt.array, dtype=np.uint32)
+            s_arr = np.ascontiguousarray(s_rt.array, dtype=np.uint8)
+            if w_arr.ndim < 2 or s_arr.shape[:-1] != w_arr.shape[:-1]:
+                raise ValueError(f"Incompatible MXFP4 shapes: weight={w_arr.shape}, scales={s_arr.shape}")
+            prefix = tuple(int(d) for d in w_arr.shape[:-1])
+            w_cols = int(w_arr.shape[-1])
+            s_cols = int(s_arr.shape[-1])
+            in_f = w_cols * 8
+            n_rows = int(math.prod(prefix))
+            w_2d = w_arr.reshape(n_rows, w_cols)
+            s_2d = s_arr.reshape(n_rows, s_cols)
+            out_u16 = np.empty((n_rows, in_f), dtype=np.dtype("<u2"))
+            for r0 in range(0, n_rows, step):
+                r1 = min(n_rows, r0 + step)
+                wf_c = dequantize_mxfp4_np(w_2d[r0:r1], s_2d[r0:r1])
+                out_u16[r0:r1] = f32_to_bf16_u16(wf_c).astype(np.dtype("<u2"), copy=False)
+                del wf_c
+            del w_rt, s_rt, w_arr, s_arr, w_2d, s_2d
+            out_tensors[w_key] = ("BF16", (*prefix, in_f), out_u16.tobytes(order="C"))
+            del out_u16
+            return
+
+        raise ValueError(f"Unsupported quantized source format for {stem}")
 
     if mode in ("q4", "q8"):
         bits = 4 if mode == "q4" else 8
         w_rt = get_rt(w_key)
+        s_rt: RawTensor | None = None
+        b_rt: RawTensor | None = None
+        src_kind = "dense"
+        src_bits = 0
+        src_gs = 0
+        w_2d: np.ndarray
+        s_2d_opt: np.ndarray | None = None
+        b_2d_opt: np.ndarray | None = None
+        s_dtype = ""
+        b_dtype = ""
+        w_dtype = w_rt.dtype
+
         if has_quant:
             s_rt = get_rt(s_key)
             if b_key in available_keys:
-                w_f32 = dequantize_affine_u32_np(w_rt, s_rt, get_rt(b_key))
+                b_rt = get_rt(b_key)
+                w_arr = np.ascontiguousarray(w_rt.array, dtype=np.uint32)
+                if w_arr.ndim < 2:
+                    raise ValueError(f"Expected >=2D matrix for affine quantization, got shape {w_arr.shape}")
+                prefix = tuple(int(d) for d in w_arr.shape[:-1])
+                w_cols = int(w_arr.shape[-1])
+                s_shape = tuple(int(d) for d in s_rt.shape)
+                b_shape = tuple(int(d) for d in b_rt.shape)
+                if s_shape[:-1] != prefix or b_shape != s_shape:
+                    raise ValueError(
+                        f"Incompatible affine shapes: weight={w_arr.shape}, scales={s_shape}, biases={b_shape}"
+                    )
+                s_cols = int(s_shape[-1])
+                src_bits, src_gs = _infer_affine_bits_group_size(w_arr.shape, s_shape)
+                in_f = s_cols * src_gs
+                n_rows = int(math.prod(prefix))
+                w_2d = w_arr.reshape(n_rows, w_cols)
+                s_2d_opt = _raw_float_array_2d(s_rt, n_rows, s_cols)
+                b_2d_opt = _raw_float_array_2d(b_rt, n_rows, s_cols)
+                s_dtype, b_dtype = s_rt.dtype, b_rt.dtype
+                src_kind = "affine"
+                del w_arr
             elif s_rt.dtype == "U8":
-                w_f32 = dequantize_mxfp4_np(w_rt.array, s_rt.array)
+                w_arr = np.ascontiguousarray(w_rt.array, dtype=np.uint32)
+                s_arr = np.ascontiguousarray(s_rt.array, dtype=np.uint8)
+                if w_arr.ndim < 2 or s_arr.shape[:-1] != w_arr.shape[:-1]:
+                    raise ValueError(
+                        f"Incompatible MXFP4 shapes: weight={w_arr.shape}, scales={s_arr.shape}"
+                    )
+                prefix = tuple(int(d) for d in w_arr.shape[:-1])
+                w_cols = int(w_arr.shape[-1])
+                s_cols = int(s_arr.shape[-1])
+                in_f = w_cols * 8
+                n_rows = int(math.prod(prefix))
+                w_2d = w_arr.reshape(n_rows, w_cols)
+                s_2d_opt = s_arr.reshape(n_rows, s_cols)
+                src_kind = "mxfp4"
+                del w_arr, s_arr
             else:
                 raise ValueError(f"Unsupported quantized source format for {stem}")
         else:
-            w_f32 = w_rt.to_float32()
-        qw, qs, qb = quantize_affine_u32_np(w_f32, bits=bits, group_size=group_size)
-        del w_f32
-        out_tensors[w_key] = _to_wire_tuple(qw)
-        out_tensors[s_key] = _to_wire_tuple(qs)
-        out_tensors[b_key] = _to_wire_tuple(qb)
+            if len(w_rt.shape) < 2:
+                raise ValueError(f"Expected >=2D matrix for affine quantization, got shape {w_rt.shape}")
+            prefix = tuple(int(d) for d in w_rt.shape[:-1])
+            in_f = int(w_rt.shape[-1])
+            n_rows = int(math.prod(prefix))
+            w_2d = _raw_float_array_2d(w_rt, n_rows, in_f)
+
+        if in_f % group_size != 0 or (in_f * bits) % 32 != 0:
+            raise ValueError(f"in_f={in_f} incompatible with bits={bits}, group_size={group_size}")
+
+        n_groups = in_f // group_size
+        packed_cols = (in_f * bits) // 32
+        packed_out = np.empty((n_rows, packed_cols), dtype=np.dtype("<u4"))
+        scales_out = np.empty((n_rows, n_groups), dtype=np.dtype("<u2"))
+        biases_out = np.empty((n_rows, n_groups), dtype=np.dtype("<u2"))
+
+        if n_rows > 0:
+            chunk_f32: np.ndarray | None = (
+                np.empty((min(step, n_rows), in_f), dtype=np.float32) if src_kind == "affine" else None
+            )
+            tmp_u32: np.ndarray | None = (
+                np.empty((min(step, n_rows), int(w_2d.shape[1])), dtype=np.uint32)
+                if (src_kind == "affine" and src_bits in (2, 4, 8))
+                else None
+            )
+            for r0 in range(0, n_rows, step):
+                r1 = min(n_rows, r0 + step)
+                m = r1 - r0
+                if src_kind == "affine":
+                    assert chunk_f32 is not None and s_2d_opt is not None and b_2d_opt is not None
+                    wf_view = chunk_f32[:m]
+                    _dequantize_affine_chunk_into(
+                        w_2d[r0:r1],
+                        _raw_slice_to_f32(s_2d_opt[r0:r1], dtype=s_dtype),
+                        _raw_slice_to_f32(b_2d_opt[r0:r1], dtype=b_dtype),
+                        wf_view,
+                        bits=src_bits,
+                        group_size=src_gs,
+                        tmp_u32=tmp_u32,
+                    )
+                elif src_kind == "mxfp4":
+                    assert s_2d_opt is not None
+                    wf_view = dequantize_mxfp4_np(w_2d[r0:r1], s_2d_opt[r0:r1])
+                else:
+                    wf_view = _raw_slice_to_f32(w_2d[r0:r1], dtype=w_dtype)
+
+                _quantize_affine_chunk_into(
+                    wf_view,
+                    packed_out[r0:r1],
+                    scales_out[r0:r1],
+                    biases_out[r0:r1],
+                    bits=bits,
+                    group_size=group_size,
+                )
+                if src_kind != "affine":
+                    del wf_view
+            del chunk_f32, tmp_u32
+
+        del w_rt, s_rt, b_rt, w_2d, s_2d_opt, b_2d_opt
+        out_tensors[w_key] = ("U32", (*prefix, packed_cols), packed_out.tobytes(order="C"))
+        del packed_out
+        out_tensors[s_key] = ("BF16", (*prefix, n_groups), scales_out.tobytes(order="C"))
+        del scales_out
+        out_tensors[b_key] = ("BF16", (*prefix, n_groups), biases_out.tobytes(order="C"))
+        del biases_out
         return
 
     raise ValueError(f"Unsupported matrix quant mode={mode!r}")
@@ -1992,6 +2412,7 @@ __all__ = [
     "DEFAULT_AFFINE_ROW_CHUNK",
     "DEFAULT_EDEN_BETA",
     "DEFAULT_EDEN_MIN_COS",
+    "DEFAULT_EDEN_ROW_CHUNK",
     "DEFAULT_EXPERT_ENCODE_CHUNK",
     "DEFAULT_PRESET",
     "DEFAULT_XORT_L",

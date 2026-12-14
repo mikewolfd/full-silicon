@@ -26,6 +26,7 @@ from .paths import (
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AUDIT_MODE_RK3_DEEP_FAITHFULNESS": (".genrm", "AUDIT_MODE_RK3_DEEP_FAITHFULNESS"),
     "BEST_OF_K_GENRM_SYSTEM": (".genrm", "BEST_OF_K_GENRM_SYSTEM"),
     "BoundaryCandidate": (".packet_detector", "BoundaryCandidate"),
     "CalibrationProfile": (".calibration", "CalibrationProfile"),
@@ -135,6 +136,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "format_rerank_choice_prompt": (".genrm", "format_rerank_choice_prompt"),
     "is_printed_heading_line": (".packet_detector", "is_printed_heading_line"),
     "item_content_sha256": (".tail_triage", "item_content_sha256"),
+    "load_ragtruth_profile": (".genrm", "load_ragtruth_profile"),
+    "load_ragtruth_rk3_profile": (".genrm", "load_ragtruth_rk3_profile"),
     "locate_json_field_value_spans": (".review_queue", "locate_json_field_value_spans"),
     "mtp_bonferroni": (".calibration", "mtp_bonferroni"),
     "mtp_cyclic_fallback": (".calibration", "mtp_cyclic_fallback"),
@@ -171,6 +174,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "AUDIT_MODE_RK3_DEEP_FAITHFULNESS",
     "BEST_OF_K_GENRM_SYSTEM",
     "BoundaryCandidate",
     "CalibrationProfile",
@@ -291,6 +295,8 @@ __all__ = [
     "format_rerank_choice_prompt",
     "is_printed_heading_line",
     "item_content_sha256",
+    "load_ragtruth_profile",
+    "load_ragtruth_rk3_profile",
     "locate_json_field_value_spans",
     "mtp_bonferroni",
     "mtp_cyclic_fallback",

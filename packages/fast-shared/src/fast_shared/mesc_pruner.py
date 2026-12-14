@@ -13,7 +13,12 @@ Strict scope guardrails (fail-closed):
       4. ``mean_subvecs >= 4.0`` (multi-chunk passages)
       5. ``0.0 <= med_alpha_mesc_deg <= 16.0`` (tight contextual cap half-angle)
       6. ``corpus_bytes > l2_cache_bytes`` (exceeds L2 working set)
-  - Whenever any condition fails, ``MescPrunerIndex.search(..., enable_pruning="auto")``
+      7. Runtime low-``tau`` abort: inside the pruned kernel (both C++ NEON/portable
+         and the pure-NumPy fallback), whenever the initial seed threshold satisfies
+         ``tau_seed <= sin_med_alpha`` (or a bounded strided cap pre-probe finds
+         insufficient caps exceeding ``sin_med_alpha``), execution falls straight
+         through to the tight unpruned scan with 100.00% bit-identical results.
+  - Whenever any static gate condition fails, ``MescPrunerIndex.search(..., enable_pruning="auto")``
     bypasses directly to the matched exact unpruned C++ baseline with 100.00%
     bit-identical top-K results.
 """
@@ -127,10 +132,20 @@ def _bind_mesc_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.mesc_pruned_i8cap_int8_doc_topk.restype = None
 
+    lib.mesc_pruned_i8cap_int8_doc_topk_ex.argtypes = [
+        p, p, p, p, p, p, p, p, p, p, p, p, cf, cf, ci, ci, ci, ci, ci, ci, p, p, p,
+    ]
+    lib.mesc_pruned_i8cap_int8_doc_topk_ex.restype = None
+
     lib.mesc_pruned_i8cap_fp16_doc_topk.argtypes = [
         p, p, p, p, p, p, p, p, p, p, p, p, cf, ci, ci, ci, ci, ci, ci, p, p, p,
     ]
     lib.mesc_pruned_i8cap_fp16_doc_topk.restype = None
+
+    lib.mesc_pruned_i8cap_fp16_doc_topk_ex.argtypes = [
+        p, p, p, p, p, p, p, p, p, p, p, p, cf, cf, ci, ci, ci, ci, ci, ci, p, p, p,
+    ]
+    lib.mesc_pruned_i8cap_fp16_doc_topk_ex.restype = None
     return lib
 
 
@@ -562,6 +577,179 @@ def _numpy_exact_doc_topk(
     return out_idx, out_sc
 
 
+def _cap_pruned_nosqrt_py(
+    s_raw: float,
+    ca: float,
+    sa2: float,
+    tau_u: float,
+    s_eps: float,
+    diff_slack: float,
+) -> bool:
+    """Exact zero-sqrt 4-FLOP spherical-cap pruning predicate (pure Python mirror of C++)."""
+    if not (math.isfinite(s_raw) and math.isfinite(ca) and math.isfinite(sa2) and math.isfinite(tau_u)):
+        return False
+    if tau_u <= 0.0:
+        return False
+    s_hi = max(-1.0, s_raw + s_eps)
+    if s_hi >= ca:
+        return False
+    diff = tau_u - s_hi * ca - diff_slack
+    if diff <= 0.0:
+        return False
+    lhs = (1.0 - s_hi) * (1.0 + s_hi) * sa2
+    return lhs < diff * diff
+
+
+def _numpy_pruned_doc_topk(
+    q_mat: np.ndarray,
+    q_unit: np.ndarray,
+    q_norm: np.ndarray,
+    d_mat: np.ndarray,
+    cap_unit_mat: np.ndarray,
+    cap_cos: np.ndarray,
+    cap_sin2: np.ndarray,
+    doc_offsets: np.ndarray,
+    doc_cap_offsets: np.ndarray,
+    cap_sub_offsets: np.ndarray,
+    *,
+    ell_max: float,
+    sin_med_alpha: float,
+    top_k: int,
+    q_s_eps: np.ndarray,
+    diff_slack: float,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Pure-NumPy exact MESC spherical-cap pruner with 7th-condition runtime low-tau abort."""
+    n_q = int(q_mat.shape[0])
+    n_docs = max(0, int(doc_offsets.shape[0]) - 1)
+    out_idx = np.full((n_q, top_k), -1, dtype=np.int32)
+    out_sc = np.full((n_q, top_k), -1e30, dtype=np.float32)
+    if n_q == 0 or top_k <= 0 or n_docs == 0:
+        return out_idx, out_sc, 0, 0
+
+    eff_k = min(top_k, n_docs)
+    eff_sin = float(sin_med_alpha) if (math.isfinite(sin_med_alpha) and sin_med_alpha > 0.0) else 0.0
+    q_f32 = np.asarray(q_mat, dtype=np.float32)
+    d_f32 = np.asarray(d_mat, dtype=np.float32)
+    n_sub = int(d_f32.shape[0])
+    tot_pruned = 0
+    tot_sv = 0
+
+    cap_scores_all = (
+        q_unit.astype(np.float32) @ cap_unit_mat.astype(np.float32).T
+        if cap_unit_mat.shape[0] > 0
+        else np.zeros((n_q, 0), dtype=np.float32)
+    )
+
+    for qi in range(n_q):
+        qell = float(q_norm[qi]) * float(ell_max)
+        s_eps = float(q_s_eps[qi])
+        can_prune = math.isfinite(qell) and (qell > 1e-12) and math.isfinite(s_eps)
+        if not can_prune:
+            idx_q, sc_q = _numpy_exact_doc_topk(q_f32[qi : qi + 1], d_f32, doc_offsets, top_k)
+            out_idx[qi] = idx_q[0]
+            out_sc[qi] = sc_q[0]
+            tot_sv += n_sub
+            continue
+
+        inv_qell = 1.0 / qell
+        cs = cap_scores_all[qi]
+        seed_candidates: list[tuple[float, int]] = []
+        for doc in range(n_docs):
+            c_beg = int(doc_cap_offsets[doc])
+            c_end = int(doc_cap_offsets[doc + 1])
+            if c_beg >= c_end or int(cap_sub_offsets[c_beg]) >= int(cap_sub_offsets[c_end]):
+                continue
+            sub_c = cs[c_beg:c_end]
+            fin_c = sub_c[np.isfinite(sub_c)]
+            if fin_c.size > 0:
+                seed_candidates.append((float(np.max(fin_c)), doc))
+        seed_candidates.sort(key=lambda x: (-x[0], x[1]))
+        seed_docs = [doc for _, doc in seed_candidates[:eff_k]]
+
+        scored_items: list[tuple[float, int]] = []
+        seed_set: set[int] = set(seed_docs)
+        q_row = q_f32[qi : qi + 1]
+        for doc in seed_docs:
+            c_beg = int(doc_cap_offsets[doc])
+            c_end = int(doc_cap_offsets[doc + 1])
+            w0 = int(cap_sub_offsets[c_beg])
+            w1 = int(cap_sub_offsets[c_end])
+            if w0 >= w1:
+                continue
+            sub = (q_row @ d_f32[w0:w1].T)[0]
+            tot_sv += w1 - w0
+            fin = sub[np.isfinite(sub)]
+            if fin.size > 0:
+                scored_items.append((float(np.max(fin)), doc))
+
+        scored_items.sort(key=lambda x: (-x[0], x[1]))
+        tau_seed = scored_items[eff_k - 1][0] if len(scored_items) >= eff_k else -1e30
+        tau_u = (tau_seed - diff_slack) * inv_qell
+
+        # 7th-condition runtime low-tau abort: fall straight through to unpruned scan
+        if len(scored_items) < eff_k or tau_u <= eff_sin:
+            idx_q, sc_q = _numpy_exact_doc_topk(q_row, d_f32, doc_offsets, top_k)
+            out_idx[qi] = idx_q[0]
+            out_sc[qi] = sc_q[0]
+            tot_sv += n_sub - sum(
+                int(cap_sub_offsets[int(doc_cap_offsets[d + 1])]) - int(cap_sub_offsets[int(doc_cap_offsets[d])])
+                for d in seed_set
+                if int(doc_cap_offsets[d]) < int(doc_cap_offsets[d + 1])
+            )
+            continue
+
+        top_items = scored_items[:eff_k]
+        for doc in range(n_docs):
+            if doc in seed_set:
+                continue
+            c_beg = int(doc_cap_offsets[doc])
+            c_end = int(doc_cap_offsets[doc + 1])
+            if c_beg >= c_end or int(cap_sub_offsets[c_beg]) >= int(cap_sub_offsets[c_end]):
+                continue
+            any_live = False
+            best_sc = -1e30
+            has_finite = False
+            for ci in range(c_beg, c_end):
+                w0 = int(cap_sub_offsets[ci])
+                w1 = int(cap_sub_offsets[ci + 1])
+                if w0 >= w1:
+                    continue
+                if _cap_pruned_nosqrt_py(
+                    float(cs[ci]),
+                    float(cap_cos[ci]),
+                    float(cap_sin2[ci]),
+                    tau_u,
+                    s_eps,
+                    diff_slack,
+                ):
+                    continue
+                any_live = True
+                sub = (q_row @ d_f32[w0:w1].T)[0]
+                tot_sv += w1 - w0
+                fin = sub[np.isfinite(sub)]
+                if fin.size > 0:
+                    sc_val = float(np.max(fin))
+                    if not has_finite or sc_val > best_sc:
+                        best_sc = sc_val
+                        has_finite = True
+            if not any_live:
+                tot_pruned += 1
+            elif has_finite:
+                worst_sc, worst_id = top_items[-1]
+                if best_sc > worst_sc or (best_sc == worst_sc and doc < worst_id):
+                    top_items.append((best_sc, doc))
+                    top_items.sort(key=lambda x: (-x[0], x[1]))
+                    del top_items[eff_k:]
+                    tau_u = (top_items[-1][0] - diff_slack) * inv_qell
+
+        take = min(eff_k, len(top_items))
+        for i in range(take):
+            out_sc[qi, i] = np.float32(top_items[i][0])
+            out_idx[qi, i] = np.int32(top_items[i][1])
+
+    return out_idx, out_sc, tot_pruned, tot_sv
+
+
 def prepare_mesc_queries(queries: np.ndarray) -> dict[str, np.ndarray]:
     """Prepare L2-normalized FP32 + symmetric INT8 query buffers for MESC search."""
     arr = np.asarray(queries, dtype=np.float32)
@@ -693,6 +881,15 @@ class MescPrunerIndex:
         self._cap_sin2_f16_ptr = 0 if self.cap_sin2_f16 is None else self.cap_sin2_f16.ctypes.data
         self._ell_max_i8_c = ctypes.c_float(self.ell_max_i8)
         self._ell_max_f16_c = ctypes.c_float(self.ell_max_f16)
+        if math.isfinite(self.med_alpha_mesc_deg) and self.med_alpha_mesc_deg > 0.0:
+            self.sin_med_alpha: float = (
+                1.0
+                if self.med_alpha_mesc_deg >= 90.0
+                else math.sin(math.radians(self.med_alpha_mesc_deg))
+            )
+        else:
+            self.sin_med_alpha = 0.0
+        self._sin_med_alpha_c = ctypes.c_float(self.sin_med_alpha)
 
     @classmethod
     def build(
@@ -1072,7 +1269,7 @@ class MescPrunerIndex:
                 isa=isa,
             )
 
-        if not use_pruner or lib is None:
+        if not use_pruner:
             idx, sc = self.search_exact_baseline(
                 queries,
                 top_k=top_k,
@@ -1090,11 +1287,74 @@ class MescPrunerIndex:
                 isa=isa,
             )
 
+        if lib is None:
+            cap_unit_mat = self.cap_i8.astype(np.float32) * self.cap_sc_unit[:, None]
+            q_unit_mat = q_prep["q_i8"].astype(np.float32) * q_prep["q_sc_unit"][:, None]
+            if precision == "int8":
+                assert (
+                    self.d_i8 is not None
+                    and self.d_sc_f32 is not None
+                    and self.cap_cos_i8 is not None
+                    and self.cap_sin2_i8 is not None
+                )
+                q_deq = q_prep["q_i8"].astype(np.float32) * q_prep["q_sc_f32"][:, None]
+                d_deq = self.d_i8.astype(np.float32) * self.d_sc_f32[:, None]
+                idx, sc, n_pruned, n_sv = _numpy_pruned_doc_topk(
+                    q_deq,
+                    q_unit_mat,
+                    q_prep["q_i8_norm"],
+                    d_deq,
+                    cap_unit_mat,
+                    self.cap_cos_i8,
+                    self.cap_sin2_i8,
+                    self.doc_offsets,
+                    self.doc_cap_offsets,
+                    self.cap_sub_offsets,
+                    ell_max=self.ell_max_i8,
+                    sin_med_alpha=self.sin_med_alpha,
+                    top_k=int(top_k),
+                    q_s_eps=np.full((n_q,), 3.0e-5, dtype=np.float32),
+                    diff_slack=3.0e-6,
+                )
+            else:
+                assert (
+                    self.d_f16 is not None
+                    and self.cap_cos_f16 is not None
+                    and self.cap_sin2_f16 is not None
+                )
+                fp16_slack = max(4.0e-6, 2.0e-7 * float(max(1, self.dim)))
+                idx, sc, n_pruned, n_sv = _numpy_pruned_doc_topk(
+                    q_prep["q_f32"],
+                    q_unit_mat,
+                    q_prep["q_f32_norm"],
+                    self.d_f16.astype(np.float32),
+                    cap_unit_mat,
+                    self.cap_cos_f16,
+                    self.cap_sin2_f16,
+                    self.doc_offsets,
+                    self.doc_cap_offsets,
+                    self.cap_sub_offsets,
+                    ell_max=self.ell_max_f16,
+                    sin_med_alpha=self.sin_med_alpha,
+                    top_k=int(top_k),
+                    q_s_eps=q_prep["q_quant_err"] + np.float32(3.0e-5),
+                    diff_slack=fp16_slack,
+                )
+            return MescSearchResult(
+                indices=idx,
+                scores=sc,
+                used_pruner=True,
+                gate_decision=decision,
+                pruned_docs=n_pruned,
+                scored_subvecs=n_sv,
+                isa=isa,
+            )
+
         out_idx = np.empty((n_q, top_k), dtype=np.int32)
         out_sc = np.empty((n_q, top_k), dtype=np.float32)
         stats = np.zeros(2, dtype=np.int64)
         if precision == "int8":
-            lib.mesc_pruned_i8cap_int8_doc_topk(
+            lib.mesc_pruned_i8cap_int8_doc_topk_ex(
                 q_prep["q_i8"].ctypes.data,
                 q_prep["q_sc_f32"].ctypes.data,
                 q_prep["q_sc_unit"].ctypes.data,
@@ -1108,6 +1368,7 @@ class MescPrunerIndex:
                 self._d_i8_ptr,
                 self._d_sc_f32_ptr,
                 self._ell_max_i8_c,
+                self._sin_med_alpha_c,
                 n_q,
                 self.num_docs,
                 self.num_caps,
@@ -1119,7 +1380,7 @@ class MescPrunerIndex:
                 stats.ctypes.data,
             )
         else:
-            lib.mesc_pruned_i8cap_fp16_doc_topk(
+            lib.mesc_pruned_i8cap_fp16_doc_topk_ex(
                 q_prep["q_f32"].ctypes.data,
                 q_prep["q_i8"].ctypes.data,
                 q_prep["q_sc_unit"].ctypes.data,
@@ -1133,6 +1394,7 @@ class MescPrunerIndex:
                 self._cap_sub_offsets_ptr,
                 self._d_f16_ptr,
                 self._ell_max_f16_c,
+                self._sin_med_alpha_c,
                 n_q,
                 self.num_docs,
                 self.num_caps,

@@ -375,15 +375,15 @@ def resolve_ovis_gdn_state_mode(
 def _resolve_ovis_min_pixels(
     image_size: tuple[int, int],
     *,
-    min_pixels: int | None,
-    max_pixels: int | None,
+    min_pixels: int | None = None,
+    max_pixels: int | None = None,
     output_format: OutputFormat = "markdown",
     schema: Any = None,
 ) -> int:
-    """Resolve `min_pixels` for ViT preprocessing, auto-upscaling compact Markdown tables (<150K px) when unpinned."""
+    """Resolve `min_pixels` for ViT preprocessing, auto-upscaling compact tables (<150K px) when unpinned."""
     if min_pixels is not None:
         return max(1024, int(min_pixels))
-    if max_pixels is None and output_format == "markdown" and schema is None:
+    if max_pixels is None and output_format in ("markdown", "text") and schema is None:
         w, h = int(image_size[0]), int(image_size[1])
         area = w * h
         min_side = min(w, h)
@@ -2211,7 +2211,7 @@ class FastOvisOCREngine:
                 do_adaptive
                 and min_pixels is None
                 and max_pixels is None
-                and fmt == "markdown"
+                and fmt in ("markdown", "text")
                 and schema is None
                 and vision_res is not None
                 and vision_res.analysis is not None
@@ -3480,7 +3480,7 @@ class FastOvisOCREngine:
                     validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
         pre_rec_rendered = rendered
-        if fmt == "markdown" and schema is None and vision_res is not None and vision_res.lines:
+        if fmt in ("markdown", "text") and schema is None and vision_res is not None and vision_res.lines:
             t_tqa0 = time.perf_counter()
             rec_rot = (int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360
             rendered, table_qa_rec_meta = recover_truncated_table_amounts(
@@ -3518,7 +3518,7 @@ class FastOvisOCREngine:
                         table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
                 except Exception:
                     pass
-            if table_qa_rec_meta is not None:
+            if table_qa_rec_meta is not None and fmt == "markdown":
                 validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
             post_ms += (time.perf_counter() - t_tqa0) * 1000.0
 
@@ -3526,7 +3526,7 @@ class FastOvisOCREngine:
             int(_vertical_split_retry_depth) == 0
             and int(_continuation_depth) == 0
             and int(_loop_retry_depth) == 0
-            and fmt == "markdown"
+            and fmt in ("markdown", "text")
             and tmode in ("html", "hybrid")
             and schema is None
             and float(temperature) <= 0.0
@@ -3577,13 +3577,14 @@ class FastOvisOCREngine:
                     rt_tqa = retry_res.metadata.get("table_qa_recovery")
                     if isinstance(rt_tqa, dict) and "split_issues_before" in rt_tqa:
                         split_count_after = int(rt_tqa["split_issues_before"])
-                        tables_after = len(parse_tables_from_text(retry_res.text))
+                        tables_after = len(parse_tables_from_text(retry_res.raw_text if fmt == "text" else retry_res.text))
                     else:
-                        retry_check_text = (
-                            canonicalize_markdown(retry_res.raw_text, table_mode=tmode)
-                            if (isinstance(rt_tqa, dict) and retry_res.raw_text)
-                            else retry_res.text
-                        )
+                        if fmt == "text":
+                            retry_check_text = retry_res.raw_text
+                        elif isinstance(rt_tqa, dict) and retry_res.raw_text:
+                            retry_check_text = canonicalize_markdown(retry_res.raw_text, table_mode=tmode)
+                        else:
+                            retry_check_text = retry_res.text
                         split_count_after = len(detect_vertical_split_tables(retry_check_text))
                         tables_after = len(parse_tables_from_text(retry_check_text))
                     if retry_res.complete and split_count_after < len(split_issues_before):
@@ -4522,7 +4523,7 @@ class FastOvisOCREngine:
                 if (
                     do_adaptive
                     and _item_max_px(i) is None
-                    and fmt == "markdown"
+                    and fmt in ("markdown", "text")
                     and schema_seq[i] is None
                     and pre_seq[i] is not None
                     and pre_seq[i].analysis is not None
@@ -4929,7 +4930,7 @@ class FastOvisOCREngine:
 
             table_qa_rec_meta: dict[str, Any] | None = None
             pre_rec_rendered = rendered
-            if fmt == "markdown" and schema_seq[i] is None and vision_res is not None and vision_res.lines:
+            if fmt in ("markdown", "text") and schema_seq[i] is None and vision_res is not None and vision_res.lines:
                 rec_rot = (int(rot_cws[i]) - int(vision_res.rotation_applied_cw)) % 360
                 rendered, table_qa_rec_meta = recover_truncated_table_amounts(
                     pre_rec_rendered,
@@ -4966,11 +4967,11 @@ class FastOvisOCREngine:
                             table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
                     except Exception:
                         pass
-                if table_qa_rec_meta is not None:
+                if table_qa_rec_meta is not None and fmt == "markdown":
                     validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
             if (
-                fmt == "markdown"
+                fmt in ("markdown", "text")
                 and tmode in ("html", "hybrid")
                 and schema_seq[i] is None
                 and float(temperature) <= 0.0
@@ -5027,13 +5028,14 @@ class FastOvisOCREngine:
                     b1_tqa = b1_res.metadata.get("table_qa_recovery")
                     if isinstance(b1_tqa, dict) and "split_issues_before" in b1_tqa:
                         split_count_after = int(b1_tqa["split_issues_before"])
-                        tables_after = len(parse_tables_from_text(b1_res.text))
+                        tables_after = len(parse_tables_from_text(b1_res.raw_text if fmt == "text" else b1_res.text))
                     else:
-                        b1_check_text = (
-                            canonicalize_markdown(b1_res.raw_text, table_mode=tmode)
-                            if (isinstance(b1_tqa, dict) and b1_res.raw_text)
-                            else b1_res.text
-                        )
+                        if fmt == "text":
+                            b1_check_text = b1_res.raw_text
+                        elif isinstance(b1_tqa, dict) and b1_res.raw_text:
+                            b1_check_text = canonicalize_markdown(b1_res.raw_text, table_mode=tmode)
+                        else:
+                            b1_check_text = b1_res.text
                         split_count_after = len(detect_vertical_split_tables(b1_check_text))
                         tables_after = len(parse_tables_from_text(b1_check_text))
                     if b1_res.complete and split_count_after < len(split_issues_before):

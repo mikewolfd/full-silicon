@@ -191,7 +191,10 @@ RAGTRUTH_GENRM_RK3_PROFILE: dict[str, Any] = {
         "flips": 0,
     },
     "on_mismatch": "uncertain",
-    "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json",
+    "refit_command": (
+        "decision-models refit --backend genrm --audit-mode rk3_deep_faithfulness "
+        "--fit-file FIT.jsonl --output PROFILE.json"
+    ),
 }
 
 

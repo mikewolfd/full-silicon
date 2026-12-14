@@ -97,7 +97,7 @@ class ModelSpec:
 
     def to_ollama_metadata(self) -> dict[str, Any]:
         caps = list(self.capabilities) if self.capabilities else (
-            ["embedding"] if self.kind == "embedding" else ["completion", "tools"]
+            ["embedding"] if self.kind == "embedding" else ["completion"]
         )
         return {
             "ollama_name": self.model_id if ":" in self.model_id else f"{self.model_id}:latest",
@@ -216,7 +216,7 @@ BUILTIN_MODEL_CATALOG: tuple[ModelSpec, ...] = (
         parameter_size="2B",
         quantization_level="Q4_0",
         context_length=32768,
-        capabilities=("completion", "tools", "vision", "thinking"),
+        capabilities=("completion", "vision", "thinking"),
         owned_by="google",
         extra_key="fast_gemma4",
         default_whitespace_flexible=None,
@@ -245,7 +245,7 @@ BUILTIN_MODEL_CATALOG: tuple[ModelSpec, ...] = (
         parameter_size="4B",
         quantization_level="Q4_0",
         context_length=32768,
-        capabilities=("completion", "tools", "vision", "thinking", "insert"),
+        capabilities=("completion", "vision", "thinking", "insert"),
         owned_by="qwen",
         extra_key="fast_qwen3",
         default_whitespace_flexible=None,
@@ -302,7 +302,7 @@ BUILTIN_MODEL_CATALOG: tuple[ModelSpec, ...] = (
         parameter_size="20B",
         quantization_level="MXFP4",
         context_length=32768,
-        capabilities=("completion", "tools", "thinking"),
+        capabilities=("completion", "thinking"),
         owned_by="openai",
         extra_key="fast_gpt_oss",
         default_whitespace_flexible=True,

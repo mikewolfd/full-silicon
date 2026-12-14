@@ -736,6 +736,23 @@ def embedding_health_payload(
     return payload
 
 
+def _engine_defaults_document_prefix(engine: Any) -> bool:
+    """Return True when `engine` adds its tokenizer document prefix by default on plain texts."""
+    explicit = getattr(engine, "default_add_document_prefix", None)
+    if explicit is not None:
+        return bool(explicit)
+    enc_texts = getattr(engine, "encode_texts", None)
+    if callable(enc_texts):
+        try:
+            param = inspect.signature(enc_texts).parameters.get("add_document_prefix")
+        except (TypeError, ValueError):
+            param = None
+        if param is not None and param.default is not inspect.Parameter.empty:
+            return param.default is None or bool(param.default)
+    tok = getattr(engine, "tokenizer", None)
+    return bool(getattr(tok, "document_prefix", "") and hasattr(tok, "encode_contextual_document"))
+
+
 def run_embedding_request(
     engine: Any,
     req: dict[str, Any],
@@ -754,10 +771,10 @@ def run_embedding_request(
     inp = req.get("input")
     if isinstance(inp, str):
         texts = [inp]
-        is_single_query = bool(req.get("is_query", False))
+        is_single_query = bool(extract_request_param(req, "is_query", False))
     elif isinstance(inp, list) and all(isinstance(x, str) for x in inp):
         texts = inp
-        is_single_query = bool(req.get("is_query", False))
+        is_single_query = bool(extract_request_param(req, "is_query", False))
     else:
         return 400, {"error": {"message": "`input` must be a string or list of strings", "type": "invalid_request_error"}}
 
@@ -788,13 +805,31 @@ def run_embedding_request(
             "usage": {"prompt_tokens": 0, "total_tokens": 0},
         }
 
-    add_prefix = bool(req.get("add_query_prefix", False))
-    add_doc_prefix = bool(req.get("add_document_prefix", False))
-    prefix = req.get("prefix", None)
-    prompt_name = req.get("prompt_name", None)
-    req_mode = req.get("mode", None)
+    defaults_doc_prefix = _engine_defaults_document_prefix(engine)
+    raw_add_query = extract_request_param(req, "add_query_prefix", None)
+    raw_add_doc = extract_request_param(req, "add_document_prefix", None)
+    prefix = extract_request_param(req, "prefix", None)
+    prompt_name = extract_request_param(req, "prompt_name", None)
+    req_mode = extract_request_param(req, "mode", None)
     mode = req_mode if req_mode is not None else default_mode
 
+    add_prefix = (
+        bool(raw_add_query)
+        if raw_add_query is not None
+        else (is_single_query if defaults_doc_prefix else False)
+    )
+    if raw_add_doc is None:
+        add_doc_prefix = bool(
+            defaults_doc_prefix
+            and not is_single_query
+            and not add_prefix
+            and prefix is None
+            and prompt_name is None
+        )
+    else:
+        add_doc_prefix = bool(raw_add_doc)
+
+    eff_prefix = ""
     if hasattr(engine.tokenizer, "resolve_prefix"):
         eff_prefix = engine.tokenizer.resolve_prefix(
             prefix=prefix,
@@ -814,10 +849,19 @@ def run_embedding_request(
             max_length=max_seq_len,
         )
 
+    doc_prefix = getattr(engine.tokenizer, "document_prefix", "")
+    use_doc_span = bool(
+        eff_prefix
+        and doc_prefix
+        and eff_prefix.startswith(doc_prefix)
+        and hasattr(engine.tokenizer, "document_prefix_span")
+        and accepts_kwarg(engine.encode_corpus, "exclude_document_prefix")
+    )
+
     prompt_tokens = sum(len(x) for x in tok_lists)
     eng_lock = lock if lock is not None else get_engine_lock(engine)
     with eng_lock:
-        if len(tok_lists) == 1 and (is_single_query or len(tok_lists[0]) <= ane_query_max_len):
+        if not use_doc_span and len(tok_lists) == 1 and (is_single_query or len(tok_lists[0]) <= ane_query_max_len):
             q_kw: dict[str, Any] = {}
             if req_dims is not None and accepts_kwarg(engine.encode_query, "dimensions"):
                 q_kw["dimensions"] = target_dim
@@ -834,6 +878,8 @@ def run_embedding_request(
             c_kw: dict[str, Any] = {"mode": mode}
             if req_dims is not None and accepts_kwarg(engine.encode_corpus, "dimensions"):
                 c_kw["dimensions"] = target_dim
+            if use_doc_span:
+                c_kw["exclude_document_prefix"] = True
             vecs = engine.encode_corpus(tok_lists, **c_kw)
         clear_mlx_arena(256)
 
