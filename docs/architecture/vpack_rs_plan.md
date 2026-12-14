@@ -44,10 +44,10 @@ Standards Baseline: Microsoft Pragmatic Rust Guidelines (`2026-02-21` compliance
 
 ### Monorepo Workspace Integration (`pyproject.toml`)
 
-Root `pyproject.toml` currently declares `[tool.uv.workspace] members = ["packages/*"]`. Creating `packages/fast-search/` without updating that glob would make `uv sync` attempt to parse a bare Cargo workspace as a Python package.
+`packages/fast-search/` is already a standalone Python package (`packages/fast-search/pyproject.toml`) declared in root `pyproject.toml` via `[tool.uv.workspace] members = ["packages/*"]` and `[tool.uv.sources] fast-search = { workspace = true }`.
 
-- **Required config in Wave R0:** Add `exclude = ["packages/fast-search"]` to `[tool.uv.workspace]` while `vpack-py` is developed as an opt-in wheel (built via `maturin develop --release -m packages/fast-search/crates/vpack-py/Cargo.toml`), OR point an explicit workspace member to `packages/fast-search/crates/vpack-py` once prebuilt wheels and `pyproject.toml` (`build-backend = "maturin"`) are active in CI.
-- `fast-shared` treats `vpack_rs` as an optional native acceleration module (`importlib` lazy load) until Wave R3 cutover, preserving pure-Python + NumPy fallback on unsupported targets.
+- **Required config in Wave R0:** `packages/fast-search` **MUST stay** in root `pyproject.toml` `[tool.uv.workspace]` (never exclude it, or `uv sync` will fail to resolve `fast-search = { workspace = true }`). Isolate the Rust Cargo crates under `packages/fast-search/crates/` (with `packages/fast-search/Cargo.toml` and `packages/fast-search/rust-toolchain.toml` coexisting cleanly alongside `packages/fast-search/pyproject.toml`). Build `vpack-py` as an opt-in wheel via `maturin develop --release -m packages/fast-search/crates/vpack-py/Cargo.toml`, OR wire an explicit workspace member to `packages/fast-search/crates/vpack-py` once prebuilt wheels and `pyproject.toml` (`build-backend = "maturin"`) are active in CI.
+- `fast-search` (and `fast-shared` via its shims) treats `vpack_rs` as an optional native acceleration module (`importlib` lazy load) until Wave R3 cutover, preserving pure-Python + NumPy fallback on unsupported targets.
 
 ---
 
@@ -338,7 +338,7 @@ Every wave runs **paired ABBA benchmarks** via `.venv/bin/fast-worker run --prof
 ### Wave R0 — Workspace Foundation, Container Parity, `osq_2b`/`osq_4b` + `pq4d_c16`, and `vpack-py` Spike
 
 - **Scope:**
-  - Scaffold `packages/fast-search/` (`vpack-core`, `vpack-py`, `rust-toolchain.toml`, `[tool.uv.workspace]` exclude/config).
+  - Scaffold the Rust workspace under `packages/fast-search/` (`Cargo.toml`, `rust-toolchain.toml`, `crates/vpack-core`, `crates/vpack-py`) while keeping `packages/fast-search` in root `pyproject.toml` `[tool.uv.workspace]`.
   - Implement validated zero-copy `.vpack v3` (`RFVP0001`) + `ivf_mmap_v1` (`FSIVFPQ1`/`FSIVFMS1`) readers/writers, bit-exact NumPy-compatible `fwht128x2`, `MinTopK`, `allow_bitset`.
   - Implement `osq_2b` (4-query-tiled `vqtbl1q_u8` FastScan + FP32 polish), `osq_4b` (`vdotq_s32` SDOT), `pq4d_c16` FastScan, and FP16/`Packed10`/`Grouped9` Stage-2 rerankers across NEON, AVX2/AVX-512, and scalar.
   - Expose opt-in `vpack-py` (`cpu_backend="rust"` in Python callers).
@@ -400,7 +400,7 @@ Below are ready-to-create tickets structured for `tk` (matching repo conventions
 
 1. **`[vpack-rs][R0-a] Workspace Scaffold, Zero-Copy .vpack v3 / ivf_mmap_v1 Parser & Bit-Exact FWHT`**
    - **Deps:** Epic | **Tags:** `vpack-rs, rust, format, cpu`
-   - **Scope:** Create `packages/fast-search/` (`Cargo.toml`, `rust-toolchain.toml`, `vpack-core`), add `exclude = ["packages/fast-search"]` to root `pyproject.toml`, implement `bytemuck`-validated zero-copy `.vpack v3` (`RFVP0001`) + `ivf_mmap_v1` (`FSIVFPQ1`/`FSIVFMS1`) readers/writers, bit-exact NumPy PCG64 `fwht128x2` signs, `MinTopK`, and `allow_bitset`.
+   - **Scope:** Scaffold the Rust workspace under `packages/fast-search/` (`Cargo.toml`, `rust-toolchain.toml`, `crates/vpack-core`) while keeping `packages/fast-search` in root `pyproject.toml` `[tool.uv.workspace]`, implement `bytemuck`-validated zero-copy `.vpack v3` (`RFVP0001`) + `ivf_mmap_v1` (`FSIVFPQ1`/`FSIVFMS1`) readers/writers, bit-exact NumPy PCG64 `fwht128x2` signs, `MinTopK`, and `allow_bitset`.
    - **Acceptance Criteria:** 100% golden byte-for-byte round-trip parity with Python test fixtures; `cargo miri test -p vpack-core --no-default-features` clean; `cargo clippy -- -D warnings` clean; `cargo hack --feature-powerset check` clean; `make leak-check` clean.
 
 2. **`[vpack-rs][R0-b] Core SIMD Codecs (OSQ-2b/4b, PQ4D-C16, FP16/Packed10/Grouped9) & Opt-In vpack-py Wheel`**

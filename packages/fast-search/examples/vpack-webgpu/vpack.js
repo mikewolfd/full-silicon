@@ -38,14 +38,32 @@ function prepareQuery(input, { dimensions, mean, signs, vectorSpace, codebook })
   const inputValues = Float32Array.from(embedding);
   const inputSquared = inputValues.reduce((sum, value) => sum + f32(value * value), 0);
   const inputNorm = f32(Math.sqrt(f32(inputSquared)));
-  const firstPass = new Float32Array(dimensions);
-  let centeredSquared = 0;
   let normalizedSquared = 0;
+  let muN2 = 0;
+  let qDotMu = 0;
   for (let i = 0; i < dimensions; i++) {
     const normalized = inputNorm > 1e-12 ? f32(inputValues[i] / inputNorm) : 0;
     inputValues[i] = normalized;
-    const centered = f32(normalized - mean[i]);
     normalizedSquared += f32(normalized * normalized);
+    muN2 += mean[i] * mean[i];
+    qDotMu += normalized * mean[i];
+  }
+  // Match native zero-byte query-time orthogonal cone projection (query_cone_proj="auto").
+  let coneScale = 1;
+  let biasOverride = null;
+  if (muN2 > 1e-4 && normalizedSquared >= 1e-12) {
+    const aRaw = qDotMu / muN2;
+    if (Math.abs(aRaw - 1) > 0.05) {
+      coneScale = f32(Math.min(2, Math.max(0.15, aRaw)));
+      biasOverride = f32(qDotMu / coneScale + 0.5 * (1 - muN2));
+    }
+  }
+  const invCone = coneScale === 1 ? 1 : f32(1 / coneScale);
+  const firstPass = new Float32Array(dimensions);
+  let centeredSquared = 0;
+  for (let i = 0; i < dimensions; i++) {
+    const scaled = coneScale === 1 ? inputValues[i] : f32(inputValues[i] * invCone);
+    const centered = f32(scaled - mean[i]);
     centeredSquared += f32(centered * centered);
     firstPass[i] = centered * signs[0][i];
   }
@@ -60,7 +78,7 @@ function prepareQuery(input, { dimensions, mean, signs, vectorSpace, codebook })
   }
   hadamardBlocks(secondPass);
 
-  const bias = f32((normalizedSquared < 1e-12 ? 0.5 : 1) - 0.5 * f32(centeredSquared));
+  const bias = biasOverride ?? f32((normalizedSquared < 1e-12 ? 0.5 : 1) - 0.5 * f32(centeredSquared));
   if (codebook) {
     const lut = new Float32Array(dimensions * 4);
     for (let i = 0; i < dimensions; i += 4) {
@@ -71,14 +89,20 @@ function prepareQuery(input, { dimensions, mean, signs, vectorSpace, codebook })
         lut[i * 4 + c] = dot;
       }
     }
-    return { words: lut, norm: 0, bias, normalized: inputValues };
+    return { words: lut, norm: 0, bias, coneScale, normalized: inputValues };
   }
   const words = new Uint32Array(dimensions / 32);
   for (let i = 0; i < dimensions; i++) {
     if (secondPass[i] >= 0) words[i >>> 5] |= 1 << (i % 32);
   }
   const norm = f32(Math.sqrt(f32(centeredSquared)));
-  return { words, norm, bias };
+  return { words, norm, bias, coneScale };
+}
+
+function applyConeScale(scores, coneScale) {
+  if (coneScale === 1) return scores;
+  for (let i = 0; i < scores.length; i++) scores[i] = f32(scores[i] * coneScale);
+  return scores;
 }
 
 function selectTopRows(scores, limit = TOP_K) {
@@ -287,8 +311,8 @@ export async function loadSearch({ onBackend = () => {} } = {}) {
       embedding: Array.from({ length: dimensions }, (_, i) => Math.sin(i)),
       vectorSpace: info.vectorSpace,
     }, info);
-    const reference = cpu(query);
-    const candidate = await gpu.scan(query);
+    const reference = applyConeScale(cpu(query), query.coneScale);
+    const candidate = applyConeScale(await gpu.scan(query), query.coneScale);
     if (!candidate.every((score, i) => Math.abs(score - reference[i]) <= 2e-5)) {
       throw new Error("WebGPU failed the CPU score check");
     }
@@ -329,12 +353,12 @@ export async function loadSearch({ onBackend = () => {} } = {}) {
     if (gpu) {
       try {
         const scores = await gpu.scan(query);
-        if (gpu) return finish(scores, query);
+        if (gpu) return finish(applyConeScale(scores, query.coneScale), query);
       } catch (error) {
         useCpu(error.message);
       }
     }
-    return finish(cpu(query), query);
+    return finish(applyConeScale(cpu(query), query.coneScale), query);
   }
   return { info, get adapter() { return gpu?.adapter; }, search };
 }

@@ -17,8 +17,7 @@ import numpy as np
 import pytest
 
 from fast_search.backends import cpu as ck
-REPO_ROOT = Path(__file__).resolve().parents[3]
-FAST_SHARED_PYPROJECT = REPO_ROOT / "packages" / "fast-shared" / "pyproject.toml"
+FAST_SEARCH_PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 
 
 def _make_pq4d_fixture(
@@ -66,17 +65,22 @@ def _rosetta_available() -> bool:
 
 
 def test_pyproject_gates_mlx_and_import_stays_mlx_free() -> None:
-    meta = tomllib.loads(FAST_SHARED_PYPROJECT.read_text(encoding="utf-8"))
+    meta = tomllib.loads(FAST_SEARCH_PYPROJECT.read_text(encoding="utf-8"))
     deps = meta["project"]["dependencies"]
-    mlx_deps = [d for d in deps if d.strip().lower().startswith("mlx")]
-    assert len(mlx_deps) == 1, f"Expected 1 platform-gated mlx dependency, got {mlx_deps}"
+    assert not any(d.strip().lower().startswith("mlx") for d in deps), (
+        f"fast-search core dependencies must remain MLX-free, got {deps}"
+    )
+    assert not any(d.strip().lower().startswith("fast-shared") for d in deps), (
+        f"fast-search core dependencies must not depend on fast-shared, got {deps}"
+    )
+
+    opt_deps = meta["project"]["optional-dependencies"]
+    assert "metal" in opt_deps
+    mlx_deps = [d for d in opt_deps["metal"] if d.strip().lower().startswith("mlx")]
+    assert len(mlx_deps) == 1, f"Expected 1 platform-gated mlx optional dependency, got {mlx_deps}"
     dep = mlx_deps[0]
     assert "sys_platform == 'darwin'" in dep or 'sys_platform == "darwin"' in dep
     assert "platform_machine == 'arm64'" in dep or 'platform_machine == "arm64"' in dep
-
-    opt_deps = meta["project"]["optional-dependencies"]
-    assert "mlx" in opt_deps
-    assert any(d.strip().lower().startswith("mlx") for d in opt_deps["mlx"])
 
     proc = subprocess.run(
         [

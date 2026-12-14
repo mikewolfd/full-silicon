@@ -2711,7 +2711,7 @@ class FastPplx:
         if isinstance(corpus, np.ndarray):
             vecs = np.ascontiguousarray(corpus, dtype=np.float32)
         elif sub_chunk_chars is not None:
-            from fast_shared.hybrid_retrieval import encode_contextual_subchunks
+            from fast_search.hybrid import encode_contextual_subchunks
 
             if corpus and not isinstance(corpus[0], str):
                 raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
