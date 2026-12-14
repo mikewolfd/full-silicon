@@ -2497,8 +2497,9 @@ class WorkerAgent:
                 self._resident.retire(force=True)
             # Hard stop on DRAINING or CRITICAL pressure (running jobs remain untouched).
             # Under soft PRESSURED, defer to coordinator scheduler.py as the single policy
-            # authority (which blocks priority>=0, CPU, and strict jobs while still allowing
-            # urgent priority<0 non-strict GPU/ANE overrides consistent with `status --why`).
+            # authority (which decouples non-strict/non-HEADROOM CPU/mem_heavy from GPU-only
+            # CLTM clamping, allows urgent priority<0 non-strict GPU/ANE overrides, and blocks
+            # priority>=0 GPU/ANE, HEADROOM, and strict jobs consistent with `status --why`).
             is_critical_pressure = (
                 (telemetry.vm_pressure or "").lower() == "critical"
                 or (telemetry.thermal_state or "").lower() == "critical"

@@ -6008,6 +6008,255 @@ def test_gpu_headroom_four_thread_external_agx_above_and_below_threshold_fs_l8gq
         store.close()
 
 
+def test_cltm_only_decoupled_for_non_strict_cpu_and_mem_heavy(tmp_path: Path) -> None:
+    """GPU-only CLTM clamping must not block non-strict, non-HEADROOM CPU/mem_heavy jobs
+    when overall thermal_state, VM pressure, UMA headroom, and swap are healthy."""
+    policy = BoPFAgedSJFPolicy()
+    q_cpu_default = QueueConfig(name="cpu", max_concurrent=4, coexec_cpu_during_gpu_decode=0)
+    q_cpu_coexec = QueueConfig(name="cpu-coexec", max_concurrent=4, coexec_cpu_during_gpu_decode=1)
+    q_mem_default = QueueConfig(name="mem", max_concurrent=3, coexec_cpu_during_gpu_decode=0)
+    q_mem_coexec = QueueConfig(name="mem-coexec", max_concurrent=3, coexec_cpu_during_gpu_decode=1)
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+    q_ane = QueueConfig(name="ane", max_concurrent=1)
+
+    cpu_job = JobRecord(
+        job_id="cpu-1",
+        spec=JobSpec.from_profile(Profile.CPU, ["lake", "build"], cpu_cores=2, mem_gb=2.0),
+    )
+    cpu_io_job = JobRecord(
+        job_id="cpu-io-1",
+        spec=JobSpec.from_profile(
+            Profile.CPU,
+            ["python", "etl.py"],
+            workload_class=WorkloadClass.CPU_IO,
+            cpu_cores=1,
+            mem_gb=2.0,
+        ),
+    )
+    mem_job = JobRecord(
+        job_id="mem-1",
+        spec=JobSpec.from_profile(Profile.MEM_HEAVY, ["lake", "build", "W3"], cpu_cores=2, mem_gb=6.0),
+    )
+    cpu_headroom = JobRecord(
+        job_id="cpu-headroom",
+        spec=JobSpec.from_profile(
+            Profile.CPU, ["pytest", "bench.py"], quiesce=QuiesceMode.HEADROOM, cpu_cores=2, mem_gb=2.0
+        ),
+    )
+    mem_headroom = JobRecord(
+        job_id="mem-headroom",
+        spec=JobSpec.from_profile(
+            Profile.MEM_HEAVY, ["python", "bench.py"], quiesce=QuiesceMode.HEADROOM, cpu_cores=2, mem_gb=6.0
+        ),
+    )
+    cpu_strict = JobRecord(
+        job_id="cpu-strict",
+        spec=JobSpec.from_profile(
+            Profile.CPU, ["python", "strict.py"], quiesce=QuiesceMode.STRICT, cpu_cores=2, mem_gb=2.0
+        ),
+    )
+    gpu_job = JobRecord(
+        job_id="gpu-1",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "decode.py"], mem_gb=6.0),
+    )
+    ane_job = JobRecord(
+        job_id="ane-1",
+        spec=JobSpec.from_profile(Profile.ANE, ["python", "ane.py"], mem_gb=1.0),
+    )
+    active_gpu_decode = JobRecord(
+        job_id="gpu-running",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "probe.py"], mem_gb=6.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    active_gpu_prefill = JobRecord(
+        job_id="gpu-prefill",
+        spec=JobSpec.from_profile(
+            Profile.GPU,
+            ["python", "prefill.py"],
+            workload_class=WorkloadClass.GPU_PREFILL,
+            mem_gb=6.0,
+        ),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+
+    cltm_only_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=24.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=3072.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="fair",
+            gpu_cltm_frac=1.0,
+            idle_cpu_cores=10.0,
+        ),
+    )
+
+    # 1. Idle node under pure GPU CLTM clamp admits non-strict/non-HEADROOM CPU & mem_heavy.
+    assert policy.can_node_admit(cltm_only_node, q_cpu_default, cpu_job, []).admitted is True
+    assert policy.can_node_admit(cltm_only_node, q_cpu_default, cpu_io_job, []).admitted is True
+    assert policy.can_node_admit(cltm_only_node, q_mem_default, mem_job, []).admitted is True
+
+    # 2. During active gpu_prefill (pre=2), CPU is admitted under GPU-only CLTM clamp.
+    assert policy.can_node_admit(
+        cltm_only_node, q_cpu_default, cpu_job, [active_gpu_prefill]
+    ).admitted is True
+
+    # 3. During active gpu_decode: default dec=0 hits PhaseGate (not misleading cltm_clamped),
+    #    while opt-in dec=1 queues admit CPU & mem_heavy when UMA/cores allow.
+    dec_cpu_pg = policy.can_node_admit(cltm_only_node, q_cpu_default, cpu_job, [active_gpu_decode])
+    assert dec_cpu_pg.admitted is False
+    assert dec_cpu_pg.reason == "phasegate_cpu_during_gpu_decode(0/0)"
+    dec_mem_pg = policy.can_node_admit(cltm_only_node, q_mem_default, mem_job, [active_gpu_decode])
+    assert dec_mem_pg.admitted is False
+    assert dec_mem_pg.reason == "phasegate_mem_heavy_during_gpu_decode(0/0)"
+    assert policy.can_node_admit(
+        cltm_only_node, q_cpu_coexec, cpu_job, [active_gpu_decode]
+    ).admitted is True
+    assert policy.can_node_admit(
+        cltm_only_node, q_mem_coexec, mem_job, [active_gpu_decode]
+    ).admitted is True
+
+    # 4. GPU, ANE, HEADROOM, and STRICT jobs remain blocked by GPU CLTM clamp.
+    for q_cfg, j_rec in (
+        (q_gpu, gpu_job),
+        (q_ane, ane_job),
+        (q_cpu_default, cpu_headroom),
+        (q_mem_default, mem_headroom),
+        (q_cpu_default, cpu_strict),
+    ):
+        dec = policy.can_node_admit(cltm_only_node, q_cfg, j_rec, [])
+        assert dec.admitted is False
+        assert dec.reason == "pressured_backpressure:cltm_clamped(1.00>0.15)"
+
+    # 5. Any non-CLTM pressure alongside CLTM clamp MUST still block CPU & mem_heavy.
+    blocking_cases = [
+        ({"thermal_state": "serious"}, "pressured_backpressure:thermal_backpressure(serious)"),
+        ({"thermal_state": "critical"}, "critical_pressure:thermal_critical"),
+        ({"vm_pressure": "warn"}, "pressured_backpressure:vm_pressure_warn"),
+        ({"vm_pressure": "critical"}, "critical_pressure:vm_pressure_critical"),
+        ({"free_uma_gb": 5.0}, "pressured_backpressure:uma_over_cap(0.90>0.78)"),
+        (
+            {"swap_total_mib": 4096.0, "swap_free_mib": 256.0},
+            "pressured_backpressure:low_free_swap(256.0<1024.0)",
+        ),
+        ({"swap_delta_10s_mib": 128.0}, "pressured_backpressure:swap_delta(128.0>64.0)"),
+        ({"gpu_cltm_frac": 0.0}, "pressured_backpressure:burden_pressured"),
+    ]
+    for tel_overrides, expected_reason in blocking_cases:
+        tel_kwargs: dict[str, Any] = {
+            "burden_state": BurdenState.PRESSURED,
+            "free_uma_gb": 24.0,
+            "swap_total_mib": 4096.0,
+            "swap_free_mib": 3072.0,
+            "swap_delta_10s_mib": 0.0,
+            "vm_pressure": "normal",
+            "thermal_state": "fair",
+            "gpu_cltm_frac": 1.0,
+        }
+        tel_kwargs.update(tel_overrides)
+        bad_node = NodeRecord(
+            node_id="m4-pro",
+            caps=_m4_pro_caps(),
+            telemetry=NodeTelemetry(**tel_kwargs),
+        )
+        for q_cfg, j_rec in ((q_cpu_coexec, cpu_job), (q_mem_coexec, mem_job)):
+            dec_idle = policy.can_node_admit(bad_node, q_cfg, j_rec, [])
+            assert dec_idle.admitted is False
+            assert dec_idle.reason == expected_reason
+            # Even with an active managed job, uma_over_cap/non-CLTM pressure MUST block.
+            dec_active = policy.can_node_admit(bad_node, q_cfg, j_rec, [active_gpu_decode])
+            assert dec_active.admitted is False
+            assert dec_active.reason == expected_reason
+
+    # 6. End-to-end StateStore:
+    #    (a) Post-GPU CLTM cooldown claims CPU/mem_heavy while GPU waits for CLTM to clear.
+    #    (b) Active strict-bench reservation blocks CPU/mem_heavy with node_reserved_strict.
+    #    (c) Starvation-promoted strict bench settling on CLTM blocks equal-priority CPU leapfrog.
+    store = StateStore(tmp_path / "cltm_cpu_policy.db")
+    try:
+        cltm_tel = NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=24.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=3072.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="fair",
+            gpu_cltm_frac=1.0,
+        )
+        store.register_node("m4-pro", _m4_pro_caps(), telemetry=cltm_tel, now=10.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "next_gpu.py"], est_sec=60.0),
+            job_id="gpu-wait",
+            now=11.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["lake", "build"], est_sec=120.0),
+            job_id="cpu-run",
+            now=12.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.MEM_HEAVY, ["lake", "build", "W3"], est_sec=180.0),
+            job_id="mem-run",
+            now=13.0,
+        )
+
+        # (a) CPU and mem_heavy claim immediately during CLTM cooldown; GPU waits.
+        c1 = store.claim_next_job("m4-pro", telemetry=cltm_tel, now=15.0)
+        assert c1.job is not None and c1.job.job_id == "cpu-run"
+        c2 = store.claim_next_job("m4-pro", telemetry=cltm_tel, now=16.0)
+        assert c2.job is not None and c2.job.job_id == "mem-run"
+        c3 = store.claim_next_job("m4-pro", telemetry=cltm_tel, now=17.0)
+        assert c3.job is None
+        assert store.get_job("gpu-wait").state == JobState.QUEUED
+
+        # Complete CPU & mem jobs so node is idle again.
+        store.complete_job("cpu-run", "m4-pro", c1.job.fencing_token, JobState.SUCCEEDED, 0, now=20.0)
+        store.complete_job("mem-run", "m4-pro", c2.job.fencing_token, JobState.SUCCEEDED, 0, now=21.0)
+
+        # (c) Starvation-promoted strict bench waiting on CLTM settle pauses equal-priority CPU.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "strict_bench.py"],
+                quiesce="strict",
+                est_sec=120.0,
+                max_wait_sec=10.0,
+            ),
+            job_id="bench-promoted",
+            now=22.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["lake", "build", "later"], est_sec=60.0),
+            job_id="cpu-after-bench",
+            now=40.0,
+        )
+        c_settle = store.claim_next_job("m4-pro", telemetry=cltm_tel, now=41.0)
+        assert c_settle.job is None
+        assert c_settle.reason.startswith("strict_settling:pressured_backpressure:cltm_clamped(")
+        assert store.get_job("cpu-after-bench").state == JobState.QUEUED
+
+        # (b) Explicit strict reservation blocks CPU with node_reserved_strict.
+        node_res = NodeRecord(
+            node_id="m4-pro",
+            caps=_m4_pro_caps(),
+            telemetry=cltm_tel,
+            reserved_strict_job_id="bench-promoted",
+        )
+        dec_res = policy.can_node_admit(node_res, q_cpu_default, cpu_job, [])
+        assert dec_res.admitted is False
+        assert dec_res.reason == "node_reserved_strict"
+    finally:
+        store.close()
+
+
+
 
 
 

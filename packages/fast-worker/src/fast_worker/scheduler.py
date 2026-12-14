@@ -512,11 +512,29 @@ class BoPFAgedSJFPolicy:
                 job.workload_class in GPU_WORKLOAD_CLASSES
                 or job.workload_class in ANE_WORKLOAD_CLASSES
             ) and not is_strict
+            is_non_strict_cpu_or_mem = (
+                job.workload_class in CPU_WORKLOAD_CLASSES
+                or job.workload_class in MEM_WORKLOAD_CLASSES
+            ) and not is_strict
             if is_swap_delta_only and is_non_strict_accel:
                 # Normal non-strict GPU/ANE workloads are decoupled from transient 10s
                 # swap-delta spikes as long as VM pressure, thermal/CLTM, UMA
                 # headroom, and the free-swap floor remain healthy.
                 pass
+            elif is_cltm_only and is_non_strict_cpu_or_mem:
+                # GPU CLTM (Closed-Loop Thermal Management) tracks GPU clock clamping.
+                # Decouple non-strict, non-HEADROOM CPU and mem_heavy workloads from
+                # GPU-only CLTM clamping as long as overall thermal_state (< backpressure
+                # level), VM pressure, UMA headroom, free swap, and swap_delta remain
+                # healthy. PhaseGate (coexec_cpu_during_gpu_decode/prefill) and UMA/swap
+                # budgets still govern admission below.
+                has_other_p, other_p_reason = self._has_non_cltm_pressure(
+                    node, has_active_managed=False
+                )
+                if has_other_p:
+                    return AdmissionDecision(
+                        False, f"pressured_backpressure:{other_p_reason}"
+                    )
             elif (
                 is_strict
                 and is_cltm_only
