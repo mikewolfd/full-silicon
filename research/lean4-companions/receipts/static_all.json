@@ -19,6 +19,7 @@
    "weyl_bise",
    "ldlq_rotations",
    "quant_geometry",
+   "e8_compact_cert",
    "xor_trellis",
    "so3_3dgs",
    "entropy_bf16",
@@ -27,6 +28,7 @@
    "exact_prelude",
    "numeric_kernels",
    "runtime_guardrails",
+   "h64_range_guard",
    "serving_control",
    "hetero_compiler",
    "apple_hijack",
@@ -52,13 +54,13 @@
   "paranoid": false,
   "jobs": 1
  },
- "started_unix": 1797272667,
- "wall_sec": 4.4,
- "swap_used_mib_before": 9303.94,
- "swap_used_mib_after": 9303.94,
+ "started_unix": 1797279626,
+ "wall_sec": 4.3,
+ "swap_used_mib_before": 4350.56,
+ "swap_used_mib_after": 4350.56,
  "summary": {
-  "suites": 33,
-  "passed": 33,
+  "suites": 35,
+  "passed": 35,
   "failed": 0
  },
  "results": [
@@ -216,6 +218,23 @@
    "sec": 0.1
   },
   {
+   "id": "e8_compact_cert",
+   "path": "research/lean4-companions/lean4_e8_compact_cert",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 1,
+     "spec_files": 0,
+     "loc": 6055
+    }
+   },
+   "ok": true,
+   "sec": 0.1
+  },
+  {
    "id": "xor_trellis",
    "path": "research/lean4-companions/lean4_xor_trellis",
    "tier": "fast",
@@ -346,6 +365,23 @@
      "files": 3,
      "spec_files": 1,
      "loc": 3214
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "h64_range_guard",
+   "path": "research/lean4-companions/lean4_h64_range_guard",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 6,
+     "spec_files": 3,
+     "loc": 251
     }
    },
    "ok": true,
@@ -536,7 +572,7 @@
     }
    },
    "ok": true,
-   "sec": 2.4
+   "sec": 2.3
   },
   {
    "id": "paper5_leech_t8",

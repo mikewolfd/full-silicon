@@ -217,6 +217,28 @@
    "note": ""
   },
   {
+   "id": "e8_compact_cert",
+   "path": "research/lean4-companions/lean4_e8_compact_cert",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "heavy",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 1,
+   "loc": 6055,
+   "frozen_spec_theorems": 0,
+   "exported_proof_theorems": 173,
+   "spec_pairs": 0,
+   "build_targets": [
+    "E8CompactCertProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-oi9i"
+   ],
+   "summary": "Ultra-compact E8 alcove coercivity certificate at mu = 1000: 25 leaves (2 ball + 23 Loewner, 207 matrices), discharged in the pure kernel against Paper 1's frozen E8LocalOptimality.",
+   "note": "Weaker coercivity constant than Paper 1's frozen mu = 15000 certificate (E8UnconditionalCert); requires Paper 1's artifact as a path dependency (about 5 GiB RSS)."
+  },
+  {
    "id": "xor_trellis",
    "path": "research/lean4-companions/lean4_xor_trellis",
    "kind": "companion",
@@ -410,6 +432,29 @@
    ],
    "summary": "Rate-1/1 trellis, Sylvester/Hadamard spike contraction, sink trichotomy, GDN mixed-rate contamination, weak-judge/PPI, pessimistic-min.",
    "note": ""
+  },
+  {
+   "id": "h64_range_guard",
+   "path": "research/lean4-companions/lean4_h64_range_guard",
+   "kind": "companion",
+   "group": "Numerics & Kernels",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 6,
+   "loc": 251,
+   "frozen_spec_theorems": 3,
+   "exported_proof_theorems": 9,
+   "spec_pairs": 3,
+   "build_targets": [
+    "H64RangeGuard"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-yyqg",
+    "fs-botd"
+   ],
+   "summary": "BW16 applied-path FP16 range guard: binary32/BF16 product and sum enclosures bound every H64 output by 4192 (< 65504, the FP16 maximum), with normalization and an explicit tail_reject.",
+   "note": "Recovered from a Codex BW16 campaign session (2026-12-12); the applied BW16 path is closed, so this certifies a retired guard."
   },
   {
    "id": "serving_control",

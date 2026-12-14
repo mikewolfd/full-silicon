@@ -10,7 +10,8 @@
 #   group       display group in the catalog
 #   tier        "fast" (pure Init) | "standard" (cached Mathlib) | "heavy" (multi-GB / long replay)
 #   targets     lake build targets; defaults to lakefile.toml `defaultTargets`
-#   audits      [{proof, spec}] pairs (suite-relative); `spec` optional
+#   audits      [{proof, spec, vacuity_theorems}] pairs (suite-relative); `spec` optional; without a frozen
+#               spec, `vacuity_theorems` names the headline theorems to probe
 #   verifiers   shell-free argv lists run from the suite dir (stdlib exact-Q / numeric replays)
 #   after       suite ids that must build first (shared path dependencies)
 #   tickets     backing tickets / papers (informational)
@@ -139,6 +140,21 @@ tickets = ["fs-qj6e", "fs-04oq"]
 summary = "Paper #9 core: BW16/L5/phi(D8) finite boxes, three-scale trichotomy, router alignment, reverse-Cholesky Block-Schur, Ruiz, PROUD Woodbury."
 
 [[suite]]
+id = "e8_compact_cert"
+path = "research/lean4-companions/lean4_e8_compact_cert"
+kind = "companion"
+group = "Quantization Geometry"
+tier = "heavy"
+after = ["paper1_e8"]
+audits = [{ proof = "E8CompactCertProofs.lean", vacuity_theorems = [
+  "E8Unconditional.e8_alcove_coercivity_unconditional_mu1000",
+  "E8Unconditional.e8_alcove_strict_pd_unconditional_mu1000",
+] }]
+tickets = ["fs-oi9i"]
+summary = "Ultra-compact E8 alcove coercivity certificate at mu = 1000: 25 leaves (2 ball + 23 Loewner, 207 matrices), discharged in the pure kernel against Paper 1's frozen E8LocalOptimality."
+note = "Weaker coercivity constant than Paper 1's frozen mu = 15000 certificate (E8UnconditionalCert); requires Paper 1's artifact as a path dependency (about 5 GiB RSS)."
+
+[[suite]]
 id = "xor_trellis"
 path = "research/lean4-companions/lean4_xor_trellis"
 kind = "companion"
@@ -237,6 +253,21 @@ after = ["exact_prelude"]
 audits = [{ proof = "RuntimeGuardrailsProofs.lean", spec = "RuntimeGuardrailsSpec.lean" }]
 tickets = ["fs-qj6e"]
 summary = "Rate-1/1 trellis, Sylvester/Hadamard spike contraction, sink trichotomy, GDN mixed-rate contamination, weak-judge/PPI, pessimistic-min."
+
+[[suite]]
+id = "h64_range_guard"
+path = "research/lean4-companions/lean4_h64_range_guard"
+kind = "companion"
+group = "Numerics & Kernels"
+tier = "fast"
+audits = [
+  { proof = "H64RangeEntry.lean", spec = "H64RangeEntrySpec.lean" },
+  { proof = "H64RangeNorm.lean", spec = "H64RangeNormSpec.lean" },
+  { proof = "H64RangeGuard.lean", spec = "H64RangeGuardSpec.lean" },
+]
+tickets = ["fs-yyqg", "fs-botd"]
+summary = "BW16 applied-path FP16 range guard: binary32/BF16 product and sum enclosures bound every H64 output by 4192 (< 65504, the FP16 maximum), with normalization and an explicit tail_reject."
+note = "Recovered from a Codex BW16 campaign session (2026-12-12); the applied BW16 path is closed, so this certifies a retired guard."
 
 [[suite]]
 id = "serving_control"

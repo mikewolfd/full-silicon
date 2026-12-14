@@ -355,7 +355,9 @@ def stage_audit(s: Suite, env: dict, vacuity: bool, timeout: int, sample: int = 
         if a.get("spec"):
             cmd += ["--spec", a["spec"]]
         if vacuity:
-            names = theorem_names(s.path / (a.get("spec") or a["proof"]), public_only=True)
+            # explicit headline list (suites.toml `vacuity_theorems`) for proof files without a frozen spec,
+            # otherwise every public theorem of the spec (or proof) file
+            names = a.get("vacuity_theorems") or theorem_names(s.path / (a.get("spec") or a["proof"]), public_only=True)
             if sample:
                 names = names[:sample]
             n_thm += len(names)
