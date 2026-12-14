@@ -234,6 +234,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_gdn_cache_unified_cpu.py \
 		packages/fast-shared/tests/test_ae3e_memory_lifecycle_cpu.py \
 		packages/fast-shared/tests/test_ahy3_vlm_escalation_cpu.py \
+		packages/fast-shared/tests/test_ahy3_doc_hygiene_and_confidence_cpu.py \
 		packages/fast-shared/tests/test_rf66_eden_scale_cpu.py \
 		packages/fast-shared/tests/test_kv_sinks_and_mmap_embed_cpu.py \
 		packages/fast-shared/tests/test_1pnn_grammar_mtp_unification_cpu.py \

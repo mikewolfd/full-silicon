@@ -23,6 +23,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .confidence import _min_sliding_window_mean as _exact_min_sliding_window_mean
+
 CalibrationMethod = Literal["logistic", "isotonic", "logistic_isotonic", "heuristic"]
 VALID_CALIBRATION_METHODS: tuple[CalibrationMethod, ...] = (
     "logistic",
@@ -1070,17 +1072,9 @@ def locate_json_value_spans(
 
 
 def _min_sliding_window_mean(values: Sequence[float], window: int) -> float:
-    n = len(values)
-    if n == 0:
+    if len(values) == 0:
         return _NEUTRAL_MARGIN
-    w = max(1, min(int(window), n))
-    cur = sum(values[:w])
-    best = cur
-    for i in range(w, n):
-        cur += values[i] - values[i - w]
-        if cur < best:
-            best = cur
-    return float(best / float(w))
+    return float(_exact_min_sliding_window_mean(values, window))
 
 
 def _extract_step_margin_and_entropy_arrays(
