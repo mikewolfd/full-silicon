@@ -1379,6 +1379,12 @@ def _format_receipt_text(receipt: dict[str, Any]) -> str:
         if key in receipt:
             seen.add(key)
             lines.append(f"{key}: {receipt[key]}")
+    raw_extra = receipt.get("extra")
+    if isinstance(raw_extra, dict):
+        if "timing_grade" in raw_extra and "timing_grade" not in seen:
+            lines.append(f"timing_grade: {raw_extra['timing_grade']}")
+        if "paired_valid" in raw_extra and "paired_valid" not in seen:
+            lines.append(f"paired_valid: {raw_extra['paired_valid']}")
     for key in sorted(receipt.keys()):
         if key not in seen:
             lines.append(f"{key}: {receipt[key]}")
@@ -3235,12 +3241,14 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--quiesce",
-        choices=("none", "soft", "headroom", "strict"),
+        choices=("none", "soft", "headroom", "paired", "abba", "strict"),
         default=None,
         help=(
-            "Bench defaults to headroom (gpu_decode). It starts when measured idle CPU "
-            "capacity covers the requested cores and threads. Use strict to debug "
-            "unusual results on a quiet machine."
+            "Host quiescence tier: none/soft for untimed work, headroom (bench default) "
+            "for timed runs when idle CPU/GPU headroom fits, paired/abba for paired ABBA "
+            "benchmarks (requires cool CLTM, idle GPU, zero swap growth, and idle managed "
+            "slots while tolerating steady background desktop noise), or strict for "
+            "Row-61 exclusive benchmarks."
         ),
     )
     parser.add_argument(
@@ -3697,7 +3705,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_queues_set.add_argument("--bopf-max-jumps", type=int, default=None)
     p_queues_set.add_argument(
         "--default-quiesce",
-        choices=("none", "soft", "headroom", "strict"),
+        choices=("none", "soft", "headroom", "paired", "abba", "strict"),
         default=None,
     )
     p_queues_set.add_argument(
@@ -3792,7 +3800,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--max-strict-wait-sec", type=float, default=None)
     p_tune.add_argument("--max-jumps", type=int, default=None)
     p_tune.add_argument("-q", "--queue", default=None)
-    p_tune.add_argument("--quiesce", choices=("none", "soft", "headroom", "strict"), default=None)
+    p_tune.add_argument(
+        "--quiesce",
+        choices=("none", "soft", "headroom", "paired", "abba", "strict"),
+        default=None,
+    )
     p_tune.add_argument(
         "--core-tier",
         choices=("auto", "perf", "utility", "eff", "bg"),

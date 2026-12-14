@@ -503,7 +503,7 @@ class BoPFAgedSJFPolicy:
         if critical:
             return AdmissionDecision(False, f"critical_pressure:{pressure_reason}")
         cltm_cooldown_reason: str | None = None
-        if pressured and job.quiesce == QuiesceMode.HEADROOM:
+        if pressured and job.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED):
             return AdmissionDecision(False, f"pressured_backpressure:{pressure_reason}")
         if pressured:
             is_swap_delta_only = pressure_reason.startswith("swap_delta(")
@@ -512,26 +512,36 @@ class BoPFAgedSJFPolicy:
                 job.workload_class in GPU_WORKLOAD_CLASSES
                 or job.workload_class in ANE_WORKLOAD_CLASSES
             ) and not is_strict
-            is_non_strict_cpu_or_mem = (
-                job.workload_class in CPU_WORKLOAD_CLASSES
-                or job.workload_class in MEM_WORKLOAD_CLASSES
-            ) and not is_strict
+            is_untimed = (
+                job.quiesce in (QuiesceMode.NONE, QuiesceMode.SOFT)
+                and not is_strict
+            )
             if is_swap_delta_only and is_non_strict_accel:
                 # Normal non-strict GPU/ANE workloads are decoupled from transient 10s
                 # swap-delta spikes as long as VM pressure, thermal/CLTM, UMA
                 # headroom, and the free-swap floor remain healthy.
                 pass
-            elif is_cltm_only and is_non_strict_cpu_or_mem:
-                # GPU CLTM (Closed-Loop Thermal Management) tracks GPU clock clamping.
-                # Decouple non-strict, non-HEADROOM CPU and mem_heavy workloads from
-                # GPU-only CLTM clamping as long as overall thermal_state (< backpressure
-                # level), VM pressure, UMA headroom, free swap, and swap_delta remain
-                # healthy. PhaseGate (coexec_cpu_during_gpu_decode/prefill) and UMA/swap
-                # budgets still govern admission below.
+            elif is_cltm_only and is_untimed:
+                # GPU CLTM (Closed-Loop Thermal Management) tracks mild GPU clock
+                # trimming at nominal/fair thermals. Decouple untimed (none/soft)
+                # workloads from GPU-only CLTM clamping as long as overall thermal_state
+                # (< backpressure level), VM pressure, UMA headroom, free swap, and
+                # (for CPU/mem_heavy) swap_delta remain healthy. Timed (headroom/paired/
+                # strict) workloads remain gated on CLTM, and score_node_for_job still
+                # steers untimed jobs to cooler Macs first.
                 has_other_p, other_p_reason = self._has_non_cltm_pressure(
                     node, has_active_managed=False
                 )
-                if has_other_p:
+                if has_other_p and not (
+                    is_non_strict_accel and other_p_reason.startswith("swap_delta(")
+                ):
+                    if job.workload_class in GPU_WORKLOAD_CLASSES and bool(
+                        tel.external_flock_held
+                    ):
+                        return AdmissionDecision(
+                            False,
+                            f"external_flock_held+pressured_backpressure:{other_p_reason}",
+                        )
                     return AdmissionDecision(
                         False, f"pressured_backpressure:{other_p_reason}"
                     )
@@ -625,6 +635,9 @@ class BoPFAgedSJFPolicy:
         ]
         if active_bench:
             return AdmissionDecision(False, "active_exclusive_bench")
+        active_paired = [j for j in active_jobs if j.quiesce == QuiesceMode.PAIRED]
+        if active_paired:
+            return AdmissionDecision(False, "active_paired_bench")
 
         active_gpu = [j for j in active_jobs if j.workload_class in GPU_WORKLOAD_CLASSES]
         active_gpu_decode_or_train = [
@@ -650,7 +663,7 @@ class BoPFAgedSJFPolicy:
         agx_util = float(tel.agx_util_pct) if tel.agx_util_pct is not None else 0.0
         swap_delta = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
 
-        if job.quiesce == QuiesceMode.HEADROOM:
+        if job.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED):
             if tel.idle_cpu_cores is None:
                 return AdmissionDecision(False, "cpu_headroom_unknown")
             # A claim made since the sample may consume cores that still appear idle.
@@ -668,7 +681,7 @@ class BoPFAgedSJFPolicy:
             if available < job.cpu_cores:
                 return AdmissionDecision(False, f"cpu_headroom({max(0.0, available):.2f}<{job.cpu_cores})")
             if (
-                job.workload_class in GPU_WORKLOAD_CLASSES
+                (job.workload_class in GPU_WORKLOAD_CLASSES or job.quiesce == QuiesceMode.PAIRED)
                 and not active_gpu
                 and agx_util >= STRICT_MAX_AGX_UTIL_PCT
             ):
@@ -676,6 +689,13 @@ class BoPFAgedSJFPolicy:
                     False,
                     f"external_agx_busy({agx_util:.1f}%>={STRICT_MAX_AGX_UTIL_PCT:.1f}%)",
                 )
+            if job.quiesce == QuiesceMode.PAIRED:
+                if swap_delta > 0.0:
+                    return AdmissionDecision(
+                        False, f"paired_swap_delta({swap_delta:.1f}MiB)"
+                    )
+                if active_jobs:
+                    return AdmissionDecision(False, "paired_active_managed_jobs")
 
         if is_strict:
             eff_max_strict_wait = (
@@ -817,6 +837,28 @@ class BoPFAgedSJFPolicy:
                     f"cpu_cores_exhausted({active_cpu_cores + job.cpu_cores}/{total_cores})",
                 )
 
+            # Adaptive soft concurrency throttle under heavy external user/system CPU load:
+            # always allow the 1st untimed CPU job (zero starvation; agent softly demotes it),
+            # but avoid piling on additional CPU jobs when live idle cores cannot cover them.
+            if (
+                job.quiesce in (QuiesceMode.NONE, QuiesceMode.SOFT)
+                and job.priority >= 0
+                and len(active_cpu) >= 1
+                and tel.idle_cpu_cores is not None
+            ):
+                new_claim_cores = sum(
+                    j.cpu_cores
+                    for j in active_jobs
+                    if j.started_at is None or j.started_at >= tel.sampled_at
+                )
+                new_claim_cores = max(new_claim_cores, active_cpu_cores - tel.active_cpu_cores)
+                live_idle = max(0.0, float(tel.idle_cpu_cores) - new_claim_cores)
+                if live_idle + 1e-6 < float(job.cpu_cores):
+                    return AdmissionDecision(
+                        False,
+                        f"cpu_external_load_throttle(idle={live_idle:.1f}<{job.cpu_cores},active_cpu={len(active_cpu)})",
+                    )
+
             if job.require.get("uses_sme2") or job.prefer.get("uses_sme2"):
                 sme2_cap = node.caps.sme2_units if node.caps.sme2_units > 0 else 2
                 active_sme2 = sum(
@@ -881,6 +923,28 @@ class BoPFAgedSJFPolicy:
                     False,
                     f"cpu_cores_exhausted({active_cpu_cores + job.cpu_cores}/{total_cores})",
                 )
+
+            # Adaptive soft concurrency throttle under heavy external user/system CPU load:
+            # always allow the 1st untimed CPU job (zero starvation; agent softly demotes it),
+            # but avoid piling on additional CPU jobs when live idle cores cannot cover them.
+            if (
+                job.quiesce in (QuiesceMode.NONE, QuiesceMode.SOFT)
+                and job.priority >= 0
+                and len(active_cpu) >= 1
+                and tel.idle_cpu_cores is not None
+            ):
+                new_claim_cores = sum(
+                    j.cpu_cores
+                    for j in active_jobs
+                    if j.started_at is None or j.started_at >= tel.sampled_at
+                )
+                new_claim_cores = max(new_claim_cores, active_cpu_cores - tel.active_cpu_cores)
+                live_idle = max(0.0, float(tel.idle_cpu_cores) - new_claim_cores)
+                if live_idle + 1e-6 < float(job.cpu_cores):
+                    return AdmissionDecision(
+                        False,
+                        f"cpu_external_load_throttle(idle={live_idle:.1f}<{job.cpu_cores},active_cpu={len(active_cpu)})",
+                    )
             return AdmissionDecision(True, "admitted_mem_heavy")
 
         return AdmissionDecision(True, "admitted")

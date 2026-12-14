@@ -46,6 +46,7 @@ class QuiesceMode(StrEnum):
     NONE = "none"
     SOFT = "soft"
     HEADROOM = "headroom"
+    PAIRED = "paired"
     STRICT = "strict"
 
 
@@ -365,6 +366,13 @@ def _coerce_enum_soft[E: StrEnum](enum_cls: type[E], value: Any) -> Any:
     return value
 
 
+def _coerce_quiesce_soft(value: Any) -> Any:
+    """Convert quiesce strings (including the ``abba`` alias for ``paired``) to ``QuiesceMode``."""
+    if isinstance(value, str) and value.strip().lower() == "abba":
+        return QuiesceMode.PAIRED
+    return _coerce_enum_soft(QuiesceMode, value)
+
+
 def _infer_workload_class_from_queue(queue: str) -> WorkloadClass:
     q = queue.strip().lower()
     if q == "cpu" or q.startswith("cpu"):
@@ -582,7 +590,7 @@ class JobSpec:
                 else QuiesceMode.NONE
             )
         else:
-            self.quiesce = _coerce_enum_soft(QuiesceMode, self.quiesce)
+            self.quiesce = _coerce_quiesce_soft(self.quiesce)
 
         self.core_tier = _coerce_enum_soft(CoreTier, self.core_tier)
 
@@ -594,7 +602,7 @@ class JobSpec:
 
         # Account for the actual thread budget even if only --cpu-threads was supplied.
         if (
-            self.quiesce == QuiesceMode.HEADROOM
+            self.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED)
             and _is_real_int(self.cpu_cores)
             and self.cpu_cores >= 0
             and _is_real_int(self.cpu_threads)
@@ -784,10 +792,12 @@ class JobSpec:
         if not isinstance(self.preemptible, bool):
             _raise_validation("preemptible must be a boolean")
         if (
-            self.quiesce == QuiesceMode.HEADROOM
+            self.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED)
             and self.workload_class == WorkloadClass.EXCLUSIVE_BENCH
         ):
-            _raise_validation("exclusive_bench requires strict admission; omit --class with --quiesce headroom")
+            _raise_validation(
+                f"exclusive_bench requires strict admission; omit --class with --quiesce {self.quiesce.value}"
+            )
         if self.preemptible and (
             self.workload_class == WorkloadClass.EXCLUSIVE_BENCH
             or self.quiesce == QuiesceMode.STRICT
@@ -1519,7 +1529,7 @@ class QueueConfig:
     updated_at: float = 0.0
 
     def __post_init__(self) -> None:
-        self.default_quiesce = _coerce_enum_soft(QuiesceMode, self.default_quiesce)
+        self.default_quiesce = _coerce_quiesce_soft(self.default_quiesce)
         self.default_core_tier = _coerce_enum_soft(CoreTier, self.default_core_tier)
 
     def validate(self) -> None:
@@ -2817,7 +2827,7 @@ def compute_valid_row61(
     if not isinstance(data, Mapping):
         return False
 
-    if data.get("quiesce_mode") == QuiesceMode.HEADROOM:
+    if data.get("quiesce_mode") in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED):
         return False
 
     raw_extra = data.get("extra")
@@ -2907,3 +2917,237 @@ def compute_valid_row61(
                 return False
 
     return True
+
+
+def assess_launch_and_timing(
+    receipt: JobReceipt | Mapping[str, Any],
+    *,
+    cltm_clamp_threshold: float = 0.15,
+    max_agx_util_pre_pct: float = 5.0,
+    swap_delta_halt_mib: float = 64.0,
+    min_midrun_consec_samples: int = 2,
+    max_midrun_duty_cycle: float = 0.05,
+) -> dict[str, Any]:
+    """Compute graduated launch & timing confidence assessment for a JobReceipt.
+
+    Classifies execution hygiene along a 4-level scale (``clean``, ``mild_noise``,
+    ``throttled``, ``contended``) and evaluates suitability separately for untimed,
+    single-run ``headroom``, paired ``abba``/``paired``, and ``strict`` Row-61 use.
+    """
+    data: Mapping[str, Any] = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
+    if not isinstance(data, Mapping):
+        return {
+            "timing_grade": "contended",
+            "paired_valid": False,
+            "reasons": ["invalid_receipt"],
+            "suitable_for": {
+                "untimed": False,
+                "headroom": False,
+                "paired": False,
+                "strict_row61": False,
+            },
+        }
+
+    raw_extra = data.get("extra")
+    extra: Mapping[str, Any] = raw_extra if isinstance(raw_extra, Mapping) else {}
+
+    exit_code = data.get("exit_code")
+    state = str(data.get("state") or "").strip().lower()
+    succeeded = (
+        _is_real_int(exit_code)
+        and int(exit_code) == 0
+        and (not state or state == str(JobState.SUCCEEDED))
+    )
+    quiesce_mode = str(data.get("quiesce_mode") or "none").strip().lower()
+
+    reasons: list[str] = []
+    throttled = False
+    contended = False
+    mild_noise = False
+
+    # 1. Thermal state & GPU CLTM throttling / drift.
+    therm_start = str(data.get("thermal_state_start") or "").strip().lower()
+    therm_end = str(data.get("thermal_state_end") or "").strip().lower()
+    if therm_start in ("serious", "critical") or therm_end in ("serious", "critical"):
+        throttled = True
+        reasons.append(f"thermal_elevated({therm_start or 'unknown'}->{therm_end or 'unknown'})")
+
+    pre_cltm = extra.get("pre_cltm_frac")
+    post_cltm = extra.get("post_cltm_frac")
+    max_during_cltm = extra.get("max_during_cltm_frac")
+    raw_cltm = data.get("gpu_cltm_frac")
+    cltm_vals = [
+        float(v)
+        for v in (pre_cltm, post_cltm, max_during_cltm, raw_cltm)
+        if _is_real_number(v) and math.isfinite(float(v))
+    ]
+    peak_cltm = max(cltm_vals) if cltm_vals else None
+    cltm_drift: float | None = None
+    if _is_real_number(pre_cltm) and math.isfinite(float(pre_cltm)):
+        end_candidates = [
+            float(v)
+            for v in (post_cltm, max_during_cltm)
+            if _is_real_number(v) and math.isfinite(float(v))
+        ]
+        if end_candidates:
+            cltm_drift = round(max(0.0, max(end_candidates) - float(pre_cltm)), 4)
+
+    cltm_clamped_flag = (
+        data.get("cltm_clamped") is True
+        or extra.get("cltm_clamped") is True
+        or (peak_cltm is not None and peak_cltm > float(cltm_clamp_threshold))
+    )
+    if cltm_clamped_flag:
+        throttled = True
+        if peak_cltm is not None:
+            reasons.append(f"gpu_cltm_clamped({peak_cltm:.2f}>{float(cltm_clamp_threshold):.2f})")
+        else:
+            reasons.append("gpu_cltm_clamped")
+    if cltm_drift is not None and cltm_drift > float(cltm_clamp_threshold):
+        throttled = True
+        reasons.append(f"gpu_cltm_drift(+{cltm_drift:.2f}>{float(cltm_clamp_threshold):.2f})")
+
+    # 2. Swap growth & AGX GPU recoveries.
+    raw_swap_delta = data.get("swap_delta_mib")
+    swap_delta_val = (
+        float(raw_swap_delta)
+        if _is_real_number(raw_swap_delta) and math.isfinite(float(raw_swap_delta))
+        else None
+    )
+    if swap_delta_val is not None and swap_delta_val > 0.0:
+        if swap_delta_val > float(swap_delta_halt_mib) or quiesce_mode in (
+            "headroom",
+            "paired",
+            "strict",
+        ):
+            throttled = True
+            reasons.append(f"swap_growth(+{swap_delta_val:.1f}MiB)")
+        else:
+            mild_noise = True
+            reasons.append(f"minor_swap_growth(+{swap_delta_val:.1f}MiB)")
+
+    for rec_val in (
+        data.get("recovery_count_delta"),
+        extra.get("recovery_count_delta"),
+        extra.get("agx_recovery_count_delta"),
+    ):
+        if _is_real_int(rec_val) and int(rec_val) != 0:
+            throttled = True
+            reasons.append(f"agx_recovery_delta({int(rec_val)})")
+            break
+
+    # 3. External AGX GPU contention & quiesce degradation.
+    agx_pre_val: float | None = None
+    for val in (
+        data.get("agx_util_start_pct"),
+        data.get("agx_util_pre_pct"),
+        extra.get("agx_util_pre_pct"),
+    ):
+        if _is_real_number(val) and math.isfinite(float(val)):
+            agx_pre_val = float(val)
+            break
+    agx_pre_busy = agx_pre_val is not None and agx_pre_val >= float(max_agx_util_pre_pct)
+    if agx_pre_busy:
+        contended = True
+        reasons.append(f"external_agx_start({agx_pre_val:.1f}%>={float(max_agx_util_pre_pct):.1f}%)")
+
+    raw_ext_agx_ticks = extra.get("during_external_agx_ticks")
+    ext_agx_ticks = int(raw_ext_agx_ticks) if _is_real_int(raw_ext_agx_ticks) else 0
+    if ext_agx_ticks > 0:
+        contended = True
+        reasons.append(f"midrun_external_agx({ext_agx_ticks}t)")
+
+    if data.get("quiesce_degraded") is True or extra.get("quiesce_degraded") is True:
+        contended = True
+        reasons.append("quiesce_degraded")
+    if data.get("quiescence_passed") is False or extra.get("quiescence_passed") is False:
+        contended = True
+        reasons.append("quiescence_scan_failed")
+
+    # 4. External CPU contenders (distinguish steady background load from abrupt mid-run surge).
+    raw_pre_cnt = data.get("quiescence_contenders_start")
+    pre_contenders = int(raw_pre_cnt) if _is_real_int(raw_pre_cnt) and int(raw_pre_cnt) >= 0 else 0
+    raw_max_during_cnt = extra.get("max_during_contender_count")
+    max_during_cnt = (
+        int(raw_max_during_cnt)
+        if _is_real_int(raw_max_during_cnt) and int(raw_max_during_cnt) >= 0
+        else None
+    )
+    contender_delta: int | None = (
+        max(0, max_during_cnt - pre_contenders) if max_during_cnt is not None else None
+    )
+    midrun_invalid, midrun_reason = evaluate_midrun_contention(
+        data,
+        min_consec_samples=min_midrun_consec_samples,
+        max_duty_cycle=max_midrun_duty_cycle,
+    )
+    midrun_contended_flag = midrun_invalid or (
+        data.get("midrun_contended") is True or extra.get("midrun_contended") is True
+    )
+    contender_surge = contender_delta is not None and contender_delta >= 2
+    if contender_surge:
+        contended = True
+        reasons.append(f"contender_surge(+{contender_delta})")
+    elif midrun_contended_flag:
+        if quiesce_mode == "paired" and pre_contenders > 0 and ext_agx_ticks == 0 and not contender_surge:
+            # Steady background desktop CPU load already present at launch cancels in ABBA.
+            mild_noise = True
+            reasons.append(f"steady_background_contenders({pre_contenders})")
+        else:
+            contended = True
+            reasons.append(midrun_reason or "midrun_contention")
+    elif pre_contenders > 0:
+        mild_noise = True
+        reasons.append(f"background_contenders_start({pre_contenders})")
+
+    if contended:
+        timing_grade = "contended"
+    elif throttled:
+        timing_grade = "throttled"
+    elif mild_noise:
+        timing_grade = "mild_noise"
+    else:
+        timing_grade = "clean"
+
+    row61_ok = compute_valid_row61(
+        data,
+        cltm_clamp_threshold=cltm_clamp_threshold,
+        max_agx_util_pre_pct=max_agx_util_pre_pct,
+        min_midrun_consec_samples=min_midrun_consec_samples,
+        max_midrun_duty_cycle=max_midrun_duty_cycle,
+    )
+    # Paired ABBA validity: succeeded, no thermal/CLTM throttle or drift, no swap growth,
+    # no GPU recoveries, no external AGX GPU contention, and no abrupt contender surge.
+    paired_ok = (
+        succeeded
+        and not throttled
+        and not agx_pre_busy
+        and ext_agx_ticks == 0
+        and not contender_surge
+        and data.get("quiesce_degraded") is not True
+        and extra.get("quiesce_degraded") is not True
+        and data.get("quiescence_passed") is not False
+        and extra.get("quiescence_passed") is not False
+        and not (
+            midrun_contended_flag
+            and pre_contenders == 0
+        )
+    )
+    headroom_ok = succeeded and not throttled and not agx_pre_busy and ext_agx_ticks == 0
+
+    result: dict[str, Any] = {
+        "timing_grade": timing_grade,
+        "paired_valid": paired_ok,
+        "reasons": reasons,
+        "suitable_for": {
+            "untimed": succeeded,
+            "headroom": headroom_ok,
+            "paired": paired_ok,
+            "strict_row61": row61_ok,
+        },
+    }
+    if cltm_drift is not None:
+        result["cltm_drift"] = cltm_drift
+    if contender_delta is not None:
+        result["contender_delta"] = contender_delta
+    return result

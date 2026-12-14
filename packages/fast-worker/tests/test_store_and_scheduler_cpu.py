@@ -6122,10 +6122,21 @@ def test_cltm_only_decoupled_for_non_strict_cpu_and_mem_heavy(tmp_path: Path) ->
         cltm_only_node, q_mem_coexec, mem_job, [active_gpu_decode]
     ).admitted is True
 
-    # 4. GPU, ANE, HEADROOM, and STRICT jobs remain blocked by GPU CLTM clamp.
+    # 4. Untimed GPU (soft) and ANE (none) also bypass GPU-only CLTM clamp at nominal/fair
+    #    thermals, while ALL timed modes (HEADROOM, PAIRED, STRICT) remain hard-blocked!
+    assert policy.can_node_admit(cltm_only_node, q_gpu, gpu_job, []).admitted is True
+    assert policy.can_node_admit(cltm_only_node, q_ane, ane_job, []).admitted is True
+    gpu_paired = JobRecord(
+        job_id="gpu-paired",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], quiesce="paired", mem_gb=6.0),
+    )
+    gpu_headroom = JobRecord(
+        job_id="gpu-headroom",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="headroom", mem_gb=6.0),
+    )
     for q_cfg, j_rec in (
-        (q_gpu, gpu_job),
-        (q_ane, ane_job),
+        (q_gpu, gpu_headroom),
+        (q_gpu, gpu_paired),
         (q_cpu_default, cpu_headroom),
         (q_mem_default, mem_headroom),
         (q_cpu_default, cpu_strict),
@@ -6175,7 +6186,7 @@ def test_cltm_only_decoupled_for_non_strict_cpu_and_mem_heavy(tmp_path: Path) ->
             assert dec_active.reason == expected_reason
 
     # 6. End-to-end StateStore:
-    #    (a) Post-GPU CLTM cooldown claims CPU/mem_heavy while GPU waits for CLTM to clear.
+    #    (a) Post-GPU CLTM cooldown claims untimed CPU/mem_heavy/soft-GPU while timed HEADROOM waits.
     #    (b) Active strict-bench reservation blocks CPU/mem_heavy with node_reserved_strict.
     #    (c) Starvation-promoted strict bench settling on CLTM blocks equal-priority CPU leapfrog.
     store = StateStore(tmp_path / "cltm_cpu_policy.db")
@@ -6189,11 +6200,12 @@ def test_cltm_only_decoupled_for_non_strict_cpu_and_mem_heavy(tmp_path: Path) ->
             vm_pressure="normal",
             thermal_state="fair",
             gpu_cltm_frac=1.0,
+            idle_cpu_cores=10.0,
         )
         store.register_node("m4-pro", _m4_pro_caps(), telemetry=cltm_tel, now=10.0)
         store.submit_job(
-            JobSpec.from_profile(Profile.GPU, ["python", "next_gpu.py"], est_sec=60.0),
-            job_id="gpu-wait",
+            JobSpec.from_profile(Profile.BENCH, ["python", "timed_bench.py"], est_sec=60.0),
+            job_id="bench-headroom-wait",
             now=11.0,
         )
         store.submit_job(
@@ -6207,18 +6219,19 @@ def test_cltm_only_decoupled_for_non_strict_cpu_and_mem_heavy(tmp_path: Path) ->
             now=13.0,
         )
 
-        # (a) CPU and mem_heavy claim immediately during CLTM cooldown; GPU waits.
+        # (a) CPU and mem_heavy claim immediately during CLTM cooldown; timed HEADROOM bench waits.
         c1 = store.claim_next_job("m4-pro", telemetry=cltm_tel, now=15.0)
         assert c1.job is not None and c1.job.job_id == "cpu-run"
         c2 = store.claim_next_job("m4-pro", telemetry=cltm_tel, now=16.0)
         assert c2.job is not None and c2.job.job_id == "mem-run"
         c3 = store.claim_next_job("m4-pro", telemetry=cltm_tel, now=17.0)
         assert c3.job is None
-        assert store.get_job("gpu-wait").state == JobState.QUEUED
+        assert store.get_job("bench-headroom-wait").state == JobState.QUEUED
 
         # Complete CPU & mem jobs so node is idle again.
         store.complete_job("cpu-run", "m4-pro", c1.job.fencing_token, JobState.SUCCEEDED, 0, now=20.0)
         store.complete_job("mem-run", "m4-pro", c2.job.fencing_token, JobState.SUCCEEDED, 0, now=21.0)
+        store.cancel_job("bench-headroom-wait", now=21.5)
 
         # (c) Starvation-promoted strict bench waiting on CLTM settle pauses equal-priority CPU.
         store.submit_job(
@@ -6325,6 +6338,260 @@ def test_phasegate_protects_headroom_gpu_bench_and_enforces_mem_heavy_coexec_cap
     # 3. Once untimed GPU finishes, mem_heavy can use full max_concurrent=3.
     dec_mem_idle = policy.can_node_admit(node, q_mem_coexec, incoming_mem, [active_mem_1])
     assert dec_mem_idle.admitted is True
+
+
+def test_paired_abba_quiesce_adaptive_cpu_throttle_and_timing_assessment(
+    tmp_path: Path,
+) -> None:
+    """Graduated pre-launch assessment:
+    1. QuiesceMode.PAIRED (and 'abba' alias) tolerates steady desktop background load while
+       gating on cool CLTM, idle AGX (<5%), zero swap growth, CPU headroom, and idle managed slots.
+    2. Adaptive soft CPU throttling never starves the 1st CPU job, throttles extra CPU jobs
+       under external saturation, and allows urgent priority<0 overrides.
+    3. assess_launch_and_timing() grades receipts cleanly across untimed/headroom/paired/strict."""
+    from fast_worker.models import assess_launch_and_timing, compute_valid_row61
+
+    # 1. 'abba' alias normalizes to QuiesceMode.PAIRED across JobSpec, QueueConfig, and tune_job.
+    abba_spec = JobSpec.from_profile(
+        Profile.BENCH, ["python", "abba.py"], quiesce="abba", cpu_threads=4
+    )
+    abba_spec.validate()
+    assert abba_spec.quiesce == QuiesceMode.PAIRED
+    assert abba_spec.cpu_cores == 4
+    q_abba = QueueConfig(name="abba-q", default_quiesce="abba")
+    q_abba.validate()
+    assert q_abba.default_quiesce == QuiesceMode.PAIRED
+
+    policy = BoPFAgedSJFPolicy()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+    q_cpu = QueueConfig(name="cpu", max_concurrent=4, coexec_cpu_during_gpu_decode=2)
+
+    paired_gpu = JobRecord(
+        job_id="paired-1",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], quiesce="paired", cpu_cores=2, mem_gb=6.0),
+    )
+    active_cpu_1 = JobRecord(
+        job_id="cpu-active-1",
+        spec=JobSpec.from_profile(Profile.CPU, ["lake", "build"], cpu_cores=2, mem_gb=2.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+        started_at=9.0,
+    )
+    incoming_cpu = JobRecord(
+        job_id="cpu-in",
+        spec=JobSpec.from_profile(Profile.CPU, ["lake", "build", "2"], cpu_cores=2, mem_gb=2.0),
+    )
+    urgent_cpu = JobRecord(
+        job_id="cpu-urg",
+        spec=JobSpec.from_profile(Profile.CPU, ["lake", "build", "u"], priority=-5, cpu_cores=2, mem_gb=2.0),
+    )
+
+    # Steady external desktop background load (1 contender, 10 idle cores, AGX 0%, swap 0, CLTM 0)
+    # admits PAIRED (unlike STRICT), while active managed jobs or active PAIRED block overlap!
+    steady_desktop = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=32.0,
+            agx_util_pct=0.0,
+            external_contenders=1,
+            idle_cpu_cores=10.0,
+            swap_delta_10s_mib=0.0,
+            gpu_cltm_frac=0.0,
+            thermal_state="nominal",
+            vm_pressure="normal",
+            sampled_at=10.0,
+        ),
+    )
+    assert policy.can_node_admit(steady_desktop, q_gpu, paired_gpu, []).admitted is True
+
+    # Active managed CPU job blocks incoming PAIRED (no managed start/stop mid-ABBA).
+    dec_managed = policy.can_node_admit(steady_desktop, q_gpu, paired_gpu, [active_cpu_1])
+    assert dec_managed.admitted is False
+    assert dec_managed.reason == "paired_active_managed_jobs"
+
+    # Active PAIRED bench blocks any incoming managed CPU job.
+    active_paired = JobRecord(
+        job_id="paired-run",
+        spec=paired_gpu.spec,
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    dec_over_paired = policy.can_node_admit(steady_desktop, q_cpu, incoming_cpu, [active_paired])
+    assert dec_over_paired.admitted is False
+    assert dec_over_paired.reason == "active_paired_bench"
+
+    # Positive swap_delta or external AGX >= 5% blocks PAIRED.
+    swap_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=32.0,
+            idle_cpu_cores=10.0,
+            swap_delta_10s_mib=4.0,
+            sampled_at=10.0,
+        ),
+    )
+    dec_swap = policy.can_node_admit(swap_node, q_gpu, paired_gpu, [])
+    assert dec_swap.admitted is False
+    assert dec_swap.reason == "paired_swap_delta(4.0MiB)"
+
+    agx_busy_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=32.0,
+            agx_util_pct=12.0,
+            idle_cpu_cores=10.0,
+            sampled_at=10.0,
+        ),
+    )
+    paired_cpu = JobRecord(
+        job_id="paired-cpu",
+        spec=JobSpec.from_profile(Profile.CPU, ["python", "abba_cpu.py"], quiesce="paired", cpu_cores=2),
+    )
+    dec_agx = policy.can_node_admit(agx_busy_node, q_cpu, paired_cpu, [])
+    assert dec_agx.admitted is False
+    assert dec_agx.reason == "external_agx_busy(12.0%>=5.0%)"
+
+    # 2. Adaptive soft CPU throttling under heavy external load:
+    #    - 0 active CPU jobs -> 1st untimed CPU job STILL admitted even with 0.5 idle cores (no deadlock).
+    #    - 1 active CPU job + 0.8 idle cores -> 2nd prio=0 CPU job throttled; prio=-5 urgent allowed.
+    #    - Once idle cores recover to 4.0 -> 2nd CPU job admitted.
+    saturated_cpu = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=30.0,
+            external_contenders=2,
+            active_cpu_cores=2,
+            idle_cpu_cores=0.8,
+            sampled_at=10.0,
+        ),
+    )
+    assert policy.can_node_admit(saturated_cpu, q_cpu, incoming_cpu, []).admitted is True
+    dec_thr = policy.can_node_admit(saturated_cpu, q_cpu, incoming_cpu, [active_cpu_1])
+    assert dec_thr.admitted is False
+    assert dec_thr.reason.startswith("cpu_external_load_throttle(")
+    assert policy.can_node_admit(saturated_cpu, q_cpu, urgent_cpu, [active_cpu_1]).admitted is True
+
+    recovered_cpu = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=30.0,
+            active_cpu_cores=2,
+            idle_cpu_cores=6.0,
+            sampled_at=10.0,
+        ),
+    )
+    assert policy.can_node_admit(recovered_cpu, q_cpu, incoming_cpu, [active_cpu_1]).admitted is True
+
+    # 3. tune_job downgrades exclusive_bench -> gpu_decode when tuned to --quiesce paired/abba.
+    store = StateStore(tmp_path / "paired_tune.db")
+    try:
+        store.register_node("m4-pro", _m4_pro_caps(), telemetry=steady_desktop.telemetry, now=10.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], quiesce="strict"),
+            job_id="bench-abba",
+            now=10.0,
+        )
+        tuned = store.tune_job("bench-abba", {"quiesce": "abba"}, now=11.0)
+        assert tuned.quiesce == QuiesceMode.PAIRED
+        assert tuned.workload_class == WorkloadClass.GPU_DECODE
+        claimed = store.claim_next_job("m4-pro", now=12.0, telemetry=steady_desktop.telemetry)
+        assert claimed.job is not None and claimed.job.job_id == "bench-abba"
+    finally:
+        store.close()
+
+    # 4. assess_launch_and_timing grades clean, steady paired mild_noise, throttled, and contended.
+    clean_rec = JobReceipt(
+        job_id="r-clean",
+        state="succeeded",
+        exit_code=0,
+        quiesce_mode="strict",
+        swap_delta_mib=0.0,
+        gpu_cltm_frac=0.0,
+        thermal_state_start="nominal",
+        thermal_state_end="nominal",
+        agx_util_start_pct=0.5,
+        quiescence_contenders_start=0,
+    )
+    a_clean = assess_launch_and_timing(clean_rec)
+    assert a_clean["timing_grade"] == "clean"
+    assert a_clean["paired_valid"] is True
+    assert a_clean["suitable_for"]["strict_row61"] is True
+
+    # Paired ABBA with 1 steady background contender from start through end -> mild_noise, paired_valid=True!
+    paired_steady_rec = JobReceipt(
+        job_id="r-paired-ok",
+        state="succeeded",
+        exit_code=0,
+        quiesce_mode="paired",
+        swap_delta_mib=0.0,
+        gpu_cltm_frac=0.05,
+        thermal_state_start="nominal",
+        thermal_state_end="fair",
+        agx_util_start_pct=0.0,
+        quiescence_contenders_start=1,
+        extra={
+            "pre_cltm_frac": 0.0,
+            "post_cltm_frac": 0.05,
+            "max_during_contender_count": 1,
+            "during_total_ticks": 10,
+            "during_contended_ticks": 10,
+            "during_max_consec_contended": 10,
+        },
+    )
+    a_paired_ok = assess_launch_and_timing(paired_steady_rec)
+    assert a_paired_ok["timing_grade"] == "mild_noise"
+    assert a_paired_ok["paired_valid"] is True
+    assert a_paired_ok["suitable_for"]["strict_row61"] is False
+    assert compute_valid_row61(paired_steady_rec) is False
+
+    # Paired ABBA with CLTM throttling drift (0.0 -> 0.60) -> throttled, paired_valid=False!
+    paired_drift_rec = JobReceipt(
+        job_id="r-paired-drift",
+        state="succeeded",
+        exit_code=0,
+        quiesce_mode="paired",
+        swap_delta_mib=0.0,
+        gpu_cltm_frac=0.60,
+        thermal_state_start="nominal",
+        thermal_state_end="fair",
+        agx_util_start_pct=0.0,
+        quiescence_contenders_start=0,
+        extra={"pre_cltm_frac": 0.0, "post_cltm_frac": 0.60},
+    )
+    a_drift = assess_launch_and_timing(paired_drift_rec)
+    assert a_drift["timing_grade"] == "throttled"
+    assert a_drift["paired_valid"] is False
+    assert a_drift["cltm_drift"] == pytest.approx(0.60)
+
+    # Paired ABBA with sudden mid-run contender surge (+3 new contenders) -> contended, paired_valid=False!
+    paired_surge_rec = JobReceipt(
+        job_id="r-paired-surge",
+        state="succeeded",
+        exit_code=0,
+        quiesce_mode="paired",
+        swap_delta_mib=0.0,
+        gpu_cltm_frac=0.0,
+        thermal_state_start="nominal",
+        thermal_state_end="nominal",
+        agx_util_start_pct=0.0,
+        quiescence_contenders_start=1,
+        extra={"max_during_contender_count": 4},
+    )
+    a_surge = assess_launch_and_timing(paired_surge_rec)
+    assert a_surge["timing_grade"] == "contended"
+    assert a_surge["paired_valid"] is False
+    assert a_surge["contender_delta"] == 3
+
 
 
 

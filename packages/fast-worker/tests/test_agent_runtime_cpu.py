@@ -7271,6 +7271,268 @@ def test_documented_non_pausable_cpu_job_waits_for_admission_and_never_suspends_
         store.close()
 
 
+def test_agent_prespawn_timed_assessment_external_demotion_and_receipt_grade(
+    tmp_path: Path,
+) -> None:
+    """WorkerAgent dynamic pre-spawn check for HEADROOM/PAIRED, automatic external-load
+    soft demotion for untimed CPU jobs, and structured receipt timing_grade/paired_valid."""
+    store = StateStore(tmp_path / "graduated_agent.db")
+    released_reasons: list[str] = []
+
+    class _StoreClient:
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            **kwargs: Any,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(
+                job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec, **kwargs
+            )
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            released_reasons.append(reason)
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    probe = FakeProbe()
+    probe.update_sample(
+        free_uma_gb=32.0,
+        total_mem_gb=64.0,
+        swap_used_mib=100.0,
+        swap_total_mib=4096.0,
+        swap_free_mib=3996.0,
+        swap_delta_10s_mib=0.0,
+        vm_pressure="normal",
+        thermal_state="nominal",
+        agx_device_util_pct=0.0,
+        gpu_cltm_clamped_frac=0.0,
+        cpu_util_pct=10.0,
+    )
+    mock_exec = MockExecutor()
+    agent = WorkerAgent(
+        _StoreClient(),  # type: ignore[arg-type]
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m4-grad",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.08,
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+
+    # 1. Verify _assess_prespawn_timed_blocker catches CLTM, AGX, swap_delta, and low CPU headroom.
+    paired_rec = _make_job(
+        "p-check", profile=Profile.BENCH, quiesce=QuiesceMode.PAIRED, cpu_cores=4
+    )
+    snap_idle = {"active_gpu": 0, "active_cpu_cores": 0}
+    assert agent._assess_prespawn_timed_blocker(paired_rec, probe.sample_burden(), None, snap_idle) is None
+    probe.update_sample(gpu_cltm_clamped_frac=0.55)
+    assert (
+        agent._assess_prespawn_timed_blocker(paired_rec, probe.sample_burden(), None, snap_idle)
+        == "cltm_clamped(0.55>0.15)"
+    )
+    probe.update_sample(gpu_cltm_clamped_frac=0.0, swap_delta_10s_mib=8.0)
+    assert (
+        agent._assess_prespawn_timed_blocker(paired_rec, probe.sample_burden(), None, snap_idle)
+        == "paired_swap_delta(8.0MiB)"
+    )
+    probe.update_sample(swap_delta_10s_mib=0.0, cpu_util_pct=90.0)  # 1.6 idle < 4 cores
+    blk_cpu = agent._assess_prespawn_timed_blocker(paired_rec, probe.sample_burden(), None, snap_idle)
+    assert blk_cpu is not None and blk_cpu.startswith("cpu_headroom(")
+
+    # Restore clean probe before starting agent.
+    probe.update_sample(
+        gpu_cltm_clamped_frac=0.0,
+        swap_delta_10s_mib=0.0,
+        cpu_util_pct=10.0,
+        agx_device_util_pct=0.0,
+    )
+
+    agent.start()
+    try:
+        _wait_until(lambda: store.get_node("m4-grad") is not None, timeout=3.0)
+
+        # 2. Run a paired ABBA job with 1 steady external desktop contender -> executes & stamps
+        #    receipt.extra['timing_grade'] == 'mild_noise' and paired_valid == True!
+        probe.set_processes(
+            [
+                ProcessInfo(
+                    pid=77777,
+                    ppid=1,
+                    pgid=77777,
+                    cpu_pct=25.0,
+                    rss_mib=256.0,
+                    phys_footprint_mib=256.0,
+                    command="Google Chrome Helper",
+                )
+            ]
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "abba_run.py"],
+                quiesce="abba",
+                cpu_cores=2,
+                mem_gb=4.0,
+            ),
+            job_id="abba-job-1",
+        )
+        _wait_until(lambda: "abba-job-1" in mock_exec.handles, timeout=3.0)
+        assert mock_exec.handles["abba-job-1"].spec.env.get("FAST_WORKER_QUIESCE_MODE") == "paired"
+        time.sleep(0.12)
+        mock_exec.handles["abba-job-1"].finish()
+        _wait_until(
+            lambda: store.get_job("abba-job-1").state == JobState.SUCCEEDED, timeout=3.0
+        )
+        rec = store.get_job("abba-job-1").receipt
+        assert rec is not None
+        assert rec["quiesce_mode"] == "paired"
+        assert rec["valid_row61"] is False
+        assert rec["extra"]["timing_grade"] == "mild_noise"
+        assert rec["extra"]["paired_valid"] is True
+        assert rec["extra"]["launch_assessment"]["suitable_for"]["paired"] is True
+
+        # 3. Untimed demotable CPU job is automatically demoted under heavy external CPU load
+        #    and re-promoted once external load clears!
+        probe.set_processes([])
+        probe.update_sample(cpu_util_pct=10.0)
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "build.py"], cpu_cores=2, mem_gb=2.0, demotable=True
+            ),
+            job_id="cpu-demote-ext",
+        )
+        _wait_until(lambda: "cpu-demote-ext" in mock_exec.handles, timeout=3.0)
+        h_cpu = mock_exec.handles["cpu-demote-ext"]
+        assert h_cpu.is_demoted is False
+
+        # Spike external user/system CPU load (>80% CPU util + external contender) -> auto-demotes!
+        probe.set_processes(
+            [
+                ProcessInfo(
+                    pid=88888,
+                    ppid=1,
+                    pgid=88888,
+                    cpu_pct=500.0,
+                    rss_mib=512.0,
+                    phys_footprint_mib=512.0,
+                    command="python heavy_external.py",
+                )
+            ]
+        )
+        probe.update_sample(cpu_util_pct=92.0)
+        _wait_until(lambda: h_cpu.is_demoted is True, timeout=3.0)
+
+        # Clear external CPU load -> auto-promotes back!
+        probe.set_processes([])
+        probe.update_sample(cpu_util_pct=10.0)
+        _wait_until(lambda: h_cpu.is_demoted is False, timeout=3.0)
+        h_cpu.finish()
+        _wait_until(
+            lambda: store.get_job("cpu-demote-ext").state == JobState.SUCCEEDED, timeout=3.0
+        )
+        cpu_rec = store.get_job("cpu-demote-ext").receipt
+        assert cpu_rec is not None
+        assert cpu_rec["extra"]["timing_grade"] == "clean"
+        assert cpu_rec["extra"]["launch_assessment"]["suitable_for"]["untimed"] is True
+
+        # 4. Pre-spawn dynamic check: if CLTM spikes between claim and spawn for a HEADROOM job,
+        #    agent settles briefly and cleanly releases (requeues with 0 attempt burn).
+        orig_materialize = agent._materialize_workdir
+
+        def _spike_cltm_on_materialize(job: JobRecord) -> tuple[Any, Path]:
+            res = orig_materialize(job)
+            if job.job_id == "headroom-prespawn-spike":
+                probe.update_sample(gpu_cltm_clamped_frac=0.90, thermal_state="fair")
+            return res
+
+        agent._materialize_workdir = _spike_cltm_on_materialize  # type: ignore[method-assign]
+        probe.update_sample(gpu_cltm_clamped_frac=0.0, thermal_state="nominal", cpu_util_pct=10.0)
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH, ["python", "bench_spike.py"], quiesce="headroom", cpu_cores=2
+            ),
+            job_id="headroom-prespawn-spike",
+        )
+        _wait_until(
+            lambda: any(r.startswith("prespawn_cltm_clamped(") for r in released_reasons),
+            timeout=3.0,
+            message="expected headroom job to release cleanly on pre-spawn CLTM spike",
+        )
+        assert "headroom-prespawn-spike" not in mock_exec.handles
+        assert store.get_job("headroom-prespawn-spike").state == JobState.QUEUED
+        assert store.get_job("headroom-prespawn-spike").attempts == 0
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+
 
 
 

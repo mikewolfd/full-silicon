@@ -86,6 +86,7 @@ from .models import (
     NodeTelemetry,
     QuiesceMode,
     WorkloadClass,
+    assess_launch_and_timing,
     compute_code_fingerprint,
     compute_valid_row61,
     effective_wall_timeout_sec,
@@ -132,6 +133,7 @@ _EXTERNAL_FLOCK_COOLDOWN_SEC = 5.0
 _STRICT_CONTENDED_COOLDOWN_SEC = 5.0
 _LOG_SHIP_CHUNK_BYTES = 256 * 1024
 _FREE_UMA_RECLAIM_WAIT_SEC = 3.0
+_PRESPAWN_TIMED_SETTLE_WAIT_SEC = 5.0
 _MAX_NODE_ID_LEN = 128
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _PREFLIGHT_MAX_TIMEOUT_SEC = 30.0
@@ -724,6 +726,13 @@ def _is_strict_job(job: JobRecord) -> bool:
     )
 
 
+def _is_timed_non_strict_job(job: JobRecord) -> bool:
+    return (
+        job.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED)
+        and not _is_strict_job(job)
+    )
+
+
 def _job_requires_soft_demotion(job: JobRecord) -> bool:
     return (
         job.quiesce == QuiesceMode.SOFT
@@ -1056,6 +1065,12 @@ class _ActiveJob:
     during_max_consec_contended: int = 0
     midrun_contender_categories: set[str] = field(default_factory=set)
     contended_midrun: bool = False
+    pre_cltm_frac: float | None = None
+    max_during_cltm_frac: float | None = None
+    pre_contender_count: int = 0
+    max_during_contender_count: int = 0
+    during_external_agx_ticks: int = 0
+    during_cltm_clamped_ticks: int = 0
 
     def child_env(self, node_id: str) -> dict[str, str]:
         """The current claim supplies worker identity even if the caller sets these keys."""
@@ -2147,14 +2162,28 @@ class WorkerAgent:
             for entry in self._active_jobs.values()
         )
 
+    def _needs_external_cpu_demotion_locked(self) -> bool:
+        """True when active external contenders leave < 25% (min 2 cores on >=8C) CPU idle."""
+        tel = self._latest_telemetry
+        if tel is None or int(tel.external_contenders or 0) <= 0:
+            return False
+        if tel.idle_cpu_cores is None or self._hw.cpu_cores <= 0:
+            return False
+        if self._hw.cpu_cores >= 8:
+            low_idle_floor = max(2.0, float(self._hw.cpu_cores) * 0.25)
+        else:
+            low_idle_floor = min(2.0, float(self._hw.cpu_cores) * 0.25)
+        return float(tel.idle_cpu_cores) < low_idle_floor
+
     def _sync_soft_demotion(self, *, reapply_for_stragglers: bool = False) -> None:
-        """Apply PGID soft demotion while any soft/GPU job is active; promote when count hits 0."""
+        """Apply PGID soft demotion while a soft/GPU job runs or external CPU contention is heavy."""
         with self._demotion_lock:
             with self._state_lock:
-                needs_demotion = self._needs_soft_demotion_locked()
+                needs_gpu_demotion = self._needs_soft_demotion_locked()
+                needs_ext_demotion = self._needs_external_cpu_demotion_locked()
                 entries = list(self._active_jobs.values())
 
-            if needs_demotion:
+            if needs_gpu_demotion or needs_ext_demotion:
                 for entry in entries:
                     handle = entry.handle
                     if (
@@ -2164,6 +2193,17 @@ class WorkerAgent:
                         or not handle.is_running
                         or handle.is_paused
                     ):
+                        continue
+                    # Never demote timed benchmarks (headroom / paired / strict) on external load.
+                    if not needs_gpu_demotion and entry.job.quiesce not in (
+                        QuiesceMode.NONE,
+                        QuiesceMode.SOFT,
+                    ):
+                        if handle.is_demoted:
+                            try:
+                                handle.promote()
+                            except (RuntimeError, OSError):
+                                pass
                         continue
                     if not handle.is_demoted or reapply_for_stragglers:
                         try:
@@ -2296,33 +2336,55 @@ class WorkerAgent:
                     allow_flock_holder_probe=True,
                 )
                 with self._state_lock:
-                    strict_running = [
+                    monitored_running = [
                         e
                         for e in self._active_jobs.values()
-                        if e.phase == "running" and (_is_strict_job(e.job) or e.quiesce_degraded)
+                        if e.phase == "running"
+                        and (
+                            _is_strict_job(e.job)
+                            or _is_timed_non_strict_job(e.job)
+                            or e.quiesce_degraded
+                        )
                     ]
+                    cltm_thresh_now = float(self._node_config.cltm_clamp_threshold)
                 newly_contended_entries: list[_ActiveJob] = []
-                for s_entry in strict_running:
+                for s_entry in monitored_running:
                     is_gpu_job = s_entry.job.workload_class in GPU_WORKLOAD_CLASSES
+                    is_strict_entry = _is_strict_job(s_entry.job) or s_entry.quiesce_degraded
                     # fs-k8ad: Never fire mid-run contender sampling on total device AGX util
                     # driven by a managed GPU job itself; only trigger on external process
                     # contenders (contender_count > 0) or external AGX util when zero managed
-                    # GPU jobs are active (e.g. a timed strict CPU benchmark).
+                    # GPU jobs are active (e.g. a timed strict/paired CPU benchmark).
                     external_agx_during = (
                         not is_gpu_job
                         and int(telemetry.active_gpu_slots) == 0
                         and assessment.telemetry.agx_device_util_pct is not None
                         and float(assessment.telemetry.agx_device_util_pct) >= 5.0
                     )
-                    is_contended_tick = (
-                        int(assessment.quiescence.contender_count) > 0
-                        or external_agx_during
+                    cur_contender_cnt = int(assessment.quiescence.contender_count)
+                    cur_cltm = (
+                        float(assessment.telemetry.gpu_cltm_clamped_frac)
+                        if assessment.telemetry.gpu_cltm_clamped_frac is not None
+                        else None
                     )
+                    is_contended_tick = cur_contender_cnt > 0 or external_agx_during
                     became_contended = False
                     tick_idx = 0
                     with self._state_lock:
                         s_entry.during_total_ticks += 1
                         tick_idx = s_entry.during_total_ticks
+                        if cur_contender_cnt > s_entry.max_during_contender_count:
+                            s_entry.max_during_contender_count = cur_contender_cnt
+                        if cur_cltm is not None:
+                            if (
+                                s_entry.max_during_cltm_frac is None
+                                or cur_cltm > s_entry.max_during_cltm_frac
+                            ):
+                                s_entry.max_during_cltm_frac = cur_cltm
+                            if cur_cltm > cltm_thresh_now:
+                                s_entry.during_cltm_clamped_ticks += 1
+                        if external_agx_during:
+                            s_entry.during_external_agx_ticks += 1
                         if is_contended_tick:
                             s_entry.during_contended_ticks += 1
                             s_entry.during_consec_contended += 1
@@ -2335,7 +2397,7 @@ class WorkerAgent:
                                         s_entry.midrun_contender_categories.add(cat.strip())
                             if external_agx_during:
                                 s_entry.midrun_contender_categories.add("external_agx")
-                            if not s_entry.contended_midrun and (
+                            if is_strict_entry and not s_entry.contended_midrun and (
                                 s_entry.during_max_consec_contended >= 2
                                 or (
                                     s_entry.during_contended_ticks >= 2
@@ -3813,14 +3875,18 @@ class WorkerAgent:
         )
         pre_cltm = pre_sample.gpu_cltm_clamped_frac if pre_sample is not None else None
         post_cltm = post_sample.gpu_cltm_clamped_frac if post_sample is not None else None
-        if pre_cltm is not None and post_cltm is not None:
-            cltm: float | None = max(float(pre_cltm), float(post_cltm))
-        elif post_cltm is not None:
-            cltm = float(post_cltm)
-        elif pre_cltm is not None:
-            cltm = float(pre_cltm)
-        else:
-            cltm = None
+        with self._state_lock:
+            during_cltm = entry.max_during_cltm_frac
+            rec_max_during_cnt = entry.max_during_contender_count
+            rec_ext_agx_ticks = entry.during_external_agx_ticks
+            rec_cltm_ticks = entry.during_cltm_clamped_ticks
+            rec_during_ticks_all = entry.during_total_ticks
+        cltm_candidates = [
+            float(v)
+            for v in (pre_cltm, post_cltm, during_cltm)
+            if v is not None
+        ]
+        cltm: float | None = max(cltm_candidates) if cltm_candidates else None
 
         paused_sec = (
             round(min(duration_sec, max(0.0, float(exec_receipt.paused_s))), 3)
@@ -3864,9 +3930,21 @@ class WorkerAgent:
             merged_extra["agx_recovery_count_delta"] = int(post_sample.agx_recovery_count) - int(
                 pre_sample.agx_recovery_count
             )
-        if job.quiesce == QuiesceMode.HEADROOM and pre_sample is not None:
+        if job.quiesce in (QuiesceMode.HEADROOM, QuiesceMode.PAIRED) and pre_sample is not None:
             merged_extra["cpu_util_start_pct"] = pre_sample.cpu_util_pct
             merged_extra["requested_cpu_cores"] = job.cpu_cores
+        if pre_cltm is not None:
+            merged_extra["pre_cltm_frac"] = round(float(pre_cltm), 4)
+        if post_cltm is not None:
+            merged_extra["post_cltm_frac"] = round(float(post_cltm), 4)
+        if during_cltm is not None:
+            merged_extra["max_during_cltm_frac"] = round(float(during_cltm), 4)
+        if rec_during_ticks_all > 0:
+            merged_extra["max_during_contender_count"] = int(rec_max_during_cnt)
+            if rec_ext_agx_ticks > 0:
+                merged_extra["during_external_agx_ticks"] = int(rec_ext_agx_ticks)
+            if rec_cltm_ticks > 0:
+                merged_extra["during_cltm_clamped_ticks"] = int(rec_cltm_ticks)
         if entry.git_dirty is True:
             merged_extra["git_dirty_note"] = "working tree had uncommitted tracked changes at launch"
         if extra:
@@ -3874,6 +3952,7 @@ class WorkerAgent:
 
         with self._state_lock:
             cltm_threshold = float(self._node_config.cltm_clamp_threshold)
+            swap_halt_mib = float(self._node_config.swap_delta_halt_mib)
 
         receipt = JobReceipt(
             schema_version=RECEIPT_SCHEMA_VERSION,
@@ -3925,7 +4004,84 @@ class WorkerAgent:
             receipt,
             cltm_clamp_threshold=cltm_threshold,
         )
+        launch_assessment = assess_launch_and_timing(
+            receipt,
+            cltm_clamp_threshold=cltm_threshold,
+            swap_delta_halt_mib=swap_halt_mib,
+        )
+        receipt.extra["timing_grade"] = launch_assessment["timing_grade"]
+        receipt.extra["launch_assessment"] = launch_assessment
+        if job.quiesce == QuiesceMode.PAIRED:
+            receipt.extra["paired_valid"] = bool(launch_assessment["paired_valid"])
         return receipt
+
+    def _assess_prespawn_timed_blocker(
+        self,
+        job: JobRecord,
+        sample: HostBurdenSample,
+        q_report: QuiescenceReport | None,
+        snap: dict[str, Any],
+    ) -> str | None:
+        """Dynamic pre-spawn throttle/contention check for timed HEADROOM & PAIRED jobs."""
+        with self._state_lock:
+            cfg = self._node_config
+        vm_p = str(sample.vm_pressure or "normal").strip().lower()
+        if vm_p not in ("normal", "unknown"):
+            return f"vm_pressure_{vm_p}"
+        therm = _normalize_thermal_state(sample.thermal_state)
+        therm_order = {"nominal": 0, "fair": 1, "serious": 2, "critical": 3}
+        back_lvl = _normalize_thermal_state(cfg.thermal_backpressure_level)
+        if (
+            therm in therm_order
+            and back_lvl in therm_order
+            and therm_order[therm] >= therm_order[back_lvl]
+        ):
+            return f"thermal_backpressure({therm})"
+        if (
+            sample.gpu_cltm_clamped_frac is not None
+            and float(sample.gpu_cltm_clamped_frac) > float(cfg.cltm_clamp_threshold)
+        ):
+            return (
+                f"cltm_clamped({float(sample.gpu_cltm_clamped_frac):.2f}"
+                f">{float(cfg.cltm_clamp_threshold):.2f})"
+            )
+        agx_util = (
+            float(sample.agx_device_util_pct)
+            if sample.agx_device_util_pct is not None
+            else (
+                float(q_report.agx_util_pct)
+                if (q_report is not None and q_report.agx_util_pct is not None)
+                else None
+            )
+        )
+        if (
+            (job.workload_class in GPU_WORKLOAD_CLASSES or job.quiesce == QuiesceMode.PAIRED)
+            and int(snap.get("active_gpu", 0)) == 0
+            and agx_util is not None
+            and agx_util >= 5.0
+        ):
+            return f"external_agx_busy({agx_util:.1f}%)"
+        if (
+            job.quiesce == QuiesceMode.PAIRED
+            and sample.swap_delta_10s_mib is not None
+            and float(sample.swap_delta_10s_mib) > 0.0
+        ):
+            return f"paired_swap_delta({float(sample.swap_delta_10s_mib):.1f}MiB)"
+        if (
+            sample.cpu_util_pct is not None
+            and 0.0 <= float(sample.cpu_util_pct) <= 100.0
+            and self._hw.cpu_cores > 0
+            and job.cpu_cores > 0
+        ):
+            idle_cores = self._hw.cpu_cores * (100.0 - float(sample.cpu_util_pct)) / 100.0
+            if self._hw.cgroup_cpu_limit is not None:
+                quota_left = max(
+                    0.0, self._hw.cgroup_cpu_limit - int(snap.get("active_cpu_cores", 0))
+                )
+                idle_cores = min(idle_cores, quota_left)
+            if idle_cores + 1e-6 < float(job.cpu_cores):
+                return f"cpu_headroom({idle_cores:.2f}<{job.cpu_cores})"
+        return None
 
     def _handle_strict_precheck_failure(self, entry: _ActiveJob) -> None:
         if entry.fencing_aborted:
@@ -4345,8 +4501,10 @@ class WorkerAgent:
                     self._safe_release_job(entry, reason="low_free_uma")
                     return
 
-            # Capture pre-launch external contender count for receipt.
+            # Capture pre-launch external contender count and run dynamic pre-spawn
+            # throttle/contention assessment for timed HEADROOM & PAIRED jobs.
             pre_quiescence_error = False
+            pre_q: QuiescenceReport | None = None
             snap_pre = self._snapshot_managed_state(exclude_job_id=job.job_id)
             try:
                 pre_q = self._run_quiescence_scan(
@@ -4359,16 +4517,98 @@ class WorkerAgent:
                     external_flock=False,
                 )
                 pre_contenders = int(pre_q.contender_count)
-                if _is_strict_job(job) or entry.quiesce_degraded or pre_contenders > 0:
-                    self._record_contender_sample(
-                        entry,
-                        sample=pre_sample,
-                        q_report=pre_q,
-                        phase_label="start",
-                    )
             except Exception:
                 pre_contenders = 0
                 pre_quiescence_error = True
+
+            if _is_timed_non_strict_job(job):
+                prespawn_blocker = self._assess_prespawn_timed_blocker(
+                    job, pre_sample, pre_q, snap_pre
+                )
+                if prespawn_blocker is not None:
+                    settle_wait = min(
+                        _PRESPAWN_TIMED_SETTLE_WAIT_SEC,
+                        max(0.05, self._config.strict_quiesce_wait_sec),
+                    )
+                    settle_deadline = time.monotonic() + settle_wait
+                    while prespawn_blocker is not None and time.monotonic() < settle_deadline:
+                        if (
+                            entry.abort_event.is_set()
+                            or entry.fencing_aborted
+                            or entry.cancel_requested
+                            or self._stop_event.is_set()
+                            or self._shutdown_requested
+                            or self._drain_event.is_set()
+                        ):
+                            break
+                        entry.abort_event.wait(
+                            timeout=min(0.25, max(0.01, settle_deadline - time.monotonic()))
+                        )
+                        pre_sample = self._probe.sample_burden()
+                        snap_pre = self._snapshot_managed_state(exclude_job_id=job.job_id)
+                        try:
+                            pre_q = self._run_quiescence_scan(
+                                sample=pre_sample,
+                                managed_pgids=snap_pre["managed_pgids"],
+                                managed_pids=snap_pre["managed_pids"],
+                                active_gpu_jobs=snap_pre["active_gpu"],
+                                lock_path=snap_pre["lock_path"],
+                                self_holds_lock=snap_pre["self_holds_lock"],
+                                external_flock=False,
+                            )
+                            pre_contenders = int(pre_q.contender_count)
+                            pre_quiescence_error = False
+                        except Exception:
+                            pre_q = None
+                            pre_contenders = 0
+                            pre_quiescence_error = True
+                        prespawn_blocker = self._assess_prespawn_timed_blocker(
+                            job, pre_sample, pre_q, snap_pre
+                        )
+
+                    if (
+                        prespawn_blocker is not None
+                        and not entry.fencing_aborted
+                        and not entry.cancel_requested
+                        and not self._shutdown_requested
+                        and not self._drain_event.is_set()
+                    ):
+                        with self._state_lock:
+                            self._heartbeat_epoch += 1
+                        override_st = (
+                            BurdenState.PRESSURED
+                            if (
+                                prespawn_blocker.startswith("cltm_clamped")
+                                or prespawn_blocker.startswith("thermal_")
+                                or prespawn_blocker.startswith("vm_pressure")
+                            )
+                            else BurdenState.CONTENDED_EXTERNAL
+                        )
+                        self._push_status_heartbeat(
+                            override_state=override_st,
+                            exclude_job_id=job.job_id,
+                        )
+                        self._safe_release_job(entry, reason=f"prespawn_{prespawn_blocker}")
+                        return
+
+            with self._state_lock:
+                entry.pre_cltm_frac = (
+                    float(pre_sample.gpu_cltm_clamped_frac)
+                    if pre_sample.gpu_cltm_clamped_frac is not None
+                    else None
+                )
+                entry.pre_contender_count = int(pre_contenders)
+                entry.max_during_contender_count = int(pre_contenders)
+            if (
+                pre_q is not None
+                and (_is_strict_job(job) or _is_timed_non_strict_job(job) or entry.quiesce_degraded or pre_contenders > 0)
+            ):
+                self._record_contender_sample(
+                    entry,
+                    sample=pre_sample,
+                    q_report=pre_q,
+                    phase_label="start",
+                )
 
             # Pre-launch shutdown / abort gate.
             if entry.fencing_aborted:
@@ -4433,6 +4673,7 @@ class WorkerAgent:
             )
             exec_env = entry.child_env(self._node_id)
             exec_env["FAST_WORKER_PREEMPT_EXIT_CODE"] = str(PREEMPT_REQUEUE_EXIT_CODE)
+            exec_env["FAST_WORKER_QUIESCE_MODE"] = str(job.quiesce)
             if job.preemptible:
                 exec_env["FAST_WORKER_PREEMPTIBLE"] = "1"
             if job.owner:
@@ -4645,7 +4886,7 @@ class WorkerAgent:
 
             # 6. Post-run telemetry, artifacts, receipt assembly, and complete_job.
             post_sample = self._probe.sample_burden()
-            if _is_strict_job(job) or entry.quiesce_degraded:
+            if _is_strict_job(job) or _is_timed_non_strict_job(job) or entry.quiesce_degraded:
                 try:
                     snap_post = self._snapshot_managed_state(exclude_job_id=job.job_id)
                     post_q = self._run_quiescence_scan(
