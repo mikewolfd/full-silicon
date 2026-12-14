@@ -4059,6 +4059,79 @@ def _collect_fast_shared_xor_trellis_metal(ctx: _CollectorCtx) -> None:
                         "params": "const device uint*",
                     },
                 )
+    for L in (12, 14):
+        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+            ctx.capture_one(
+                f"xort_rtile4_L{L}_tg_{dtag}",
+                xt,
+                lambda L=L, dtag=dtag: xt._get_rtile4_kernel(mx, L=L, dtype_tag=dtag),
+                hot_path="XOR-Trellis 2.25bpw R_tile=4 dense verify (fs-wg5y)",
+                t_metal=tm,
+                buf_overrides={
+                    "packed": "const device uint*",
+                    "meta": "const device uint*",
+                    "params": "const device uint*",
+                },
+            )
+
+
+def _collect_fast_shared_xort3_metal(ctx: _CollectorCtx) -> None:
+    import mlx.core as mx  # noqa: PLC0415
+    from fast_shared import xort3_metal as x3
+
+    x3_ov = {
+        "packed": "const device uint*",
+        "meta": "const device uint*",
+        "pal_dev": "const device half*",
+        "params": "const device uint*",
+    }
+    for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+        ctx.capture_one(
+            f"xort3_qmv_L12_tg_{dtag}",
+            x3,
+            lambda dtag=dtag: x3._get_qmv_m1_kernel(mx, dtype_tag=dtag),
+            hot_path="xort3_g128 3.25bpw M=1..2 QMV C2_ub2_L12 (fs-wg5y)",
+            t_metal=tm,
+            buf_overrides=x3_ov,
+        )
+        ctx.capture_one(
+            f"xort3_rtile4_L12_tg_{dtag}",
+            x3,
+            lambda dtag=dtag: x3._get_rtile4_kernel(mx, dtype_tag=dtag),
+            hot_path="xort3_g128 3.25bpw M=3..15 R_tile=4 dense verify (fs-wg5y)",
+            t_metal=tm,
+            buf_overrides=x3_ov,
+        )
+    for k_al in (True, False):
+        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half"), ("f32", "float")):
+            ctx.capture_one(
+                f"xort3_dequant_L12_al{int(k_al)}_{dtag}",
+                x3,
+                lambda k_al=k_al, dtag=dtag: x3._get_dequant_kernel(
+                    mx, k_aligned=k_al, dtype_tag=dtag
+                ),
+                hot_path="xort3_g128 3.25bpw M>=16 decoupled dequant (fs-wg5y)",
+                t_metal=tm,
+                buf_overrides=x3_ov,
+            )
+    ctx.capture_one(
+        "xort3_viterbi_L12",
+        x3,
+        lambda: x3._get_viterbi_kernel(mx),
+        hot_path="xort3_g128 L_c01=12 1024-state FP32 Viterbi encoder (fs-wg5y)",
+        t_metal="float",
+        buf_overrides={
+            "w_in": "const device float*",
+            "omega_in": "const device float*",
+            "ds_b0": "const device float*",
+            "ds_b1": "const device float*",
+            "params": "const device uint*",
+            "recon_out": "device float*",
+            "codes_out": "device uchar*",
+            "bnd_out": "device uint*",
+            "bp_out": "device uchar*",
+        },
+    )
 
 
 def _collect_fast_gemma4_kernels(ctx: _CollectorCtx) -> None:
@@ -5012,6 +5085,7 @@ MODULE_COLLECTORS: dict[str, tuple[str, ModuleCollector]] = {
     "fast_shared.vpack_compressed": ("fast-shared", _collect_fast_shared_vpack_compressed),
     "fast_shared.weighted_cvp": ("fast-shared", _collect_fast_shared_weighted_cvp),
     "fast_shared.xor_trellis_metal": ("fast-shared", _collect_fast_shared_xor_trellis_metal),
+    "fast_shared.xort3_metal": ("fast-shared", _collect_fast_shared_xort3_metal),
 }
 
 REGISTERED_MODULES: frozenset[str] = frozenset(MODULE_COLLECTORS.keys())

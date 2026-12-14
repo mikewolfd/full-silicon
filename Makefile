@@ -107,6 +107,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_e8_wxgd_nax_cpu.py \
 		packages/fast-shared/tests/test_weighted_cvp_cpu.py \
 		packages/fast-shared/tests/test_xor_trellis_cpu.py \
+		packages/fast-shared/tests/test_xort3_metal_cpu.py \
 		packages/fast-shared/tests/test_l5_lattice_cpu.py \
 		packages/fast-shared/tests/test_l5_wxgd_nax_cpu.py \
 		packages/fast-shared/tests/test_l5_esam_dual_grid_cpu.py \

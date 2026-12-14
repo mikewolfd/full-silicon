@@ -699,6 +699,7 @@ _DS_MX_CACHE: dict[tuple[int, bool], Any] = {}
 _PAL16_MX_CACHE: dict[bool, Any] = {}
 
 _QMV_KERNELS: dict[tuple[Any, ...], Any] = {}
+_RTILE4_KERNELS: dict[tuple[int, str], Any] = {}
 _DEQUANT_KERNELS: dict[tuple[Any, ...], Any] = {}
 _DEQUANT_ACTIVE_KERNELS: dict[tuple[Any, ...], Any] = {}
 _VITERBI_KERNELS: dict[int, Any] = {}
@@ -752,6 +753,42 @@ inline float4 load_x4(const device float* p) {{
 
 inline float4 load_x4(const constant float* p) {{
     return *(const constant float4*)p;
+}}
+
+inline half4 xort_load_h4(const device half* p) {{
+    return *(const device half4*)p;
+}}
+
+inline half4 xort_load_h4(const constant half* p) {{
+    return *(const constant half4*)p;
+}}
+
+inline half4 xort_load_h4(const device bfloat16_t* p) {{
+    uint2 raw = *(const device uint2*)p;
+    return half4(
+        half(as_type<float>(raw.x << 16)),
+        half(as_type<float>(raw.x & 0xFFFF0000u)),
+        half(as_type<float>(raw.y << 16)),
+        half(as_type<float>(raw.y & 0xFFFF0000u))
+    );
+}}
+
+inline half4 xort_load_h4(const constant bfloat16_t* p) {{
+    uint2 raw = *(const constant uint2*)p;
+    return half4(
+        half(as_type<float>(raw.x << 16)),
+        half(as_type<float>(raw.x & 0xFFFF0000u)),
+        half(as_type<float>(raw.y << 16)),
+        half(as_type<float>(raw.y & 0xFFFF0000u))
+    );
+}}
+
+inline half4 xort_load_h4(const device float* p) {{
+    return half4(*(const device float4*)p);
+}}
+
+inline half4 xort_load_h4(const constant float* p) {{
+    return half4(*(const constant float4*)p);
 }}
 
 inline uint4 xort_load_u4(const device uint* p) {{
@@ -1107,6 +1144,175 @@ def _get_qmv_kernel(
     )
     _QMV_KERNELS[key] = kern
     return kern
+
+
+def _get_rtile4_kernel(
+    mx: Any,
+    *,
+    L: int,
+    dtype_tag: str,
+) -> Any:
+    """Zero-spill ``R_tile=4`` dense verify QMM kernel for ``xort_g128`` (``L in {12, 14}``)."""
+    if L not in (12, 14):
+        raise ValueError(f"xort R_tile=4 kernel only supports L in (12, 14), got L={L}")
+    key = (int(L), dtype_tag)
+    kern = _RTILE4_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    tg_simds = 4
+    tg_threads = tg_simds * 32
+    wfn = f"xort_u64_l{L}"
+    bmask_hex = {14: "0xFFFu", 12: "0x3FFu"}[L]
+    comps = ("x", "y", "z", "w")
+
+    # Combine `threadgroup half4 x_tg[4][128]` staging (eliminates 4x BF16->FP16 unpacks and
+    # 16 pointer GPRs) with a non-unrolled shift-register `wi` loop for strictly 0 B Mach-O
+    # stack spill on Apple9 & Apple10.
+    dec_lines: list[str] = [
+        "        uint cw0 = w0, cw1 = w1, cw2 = w2, cw3 = w3;",
+        "        #pragma clang loop unroll(disable)",
+        "        for (uint wi = 0u; wi < 4u; ++wi) {",
+        f"            uint P, Bp; {wfn}(cw0, cw1, P, Bp);",
+        "            cw0 = cw1; cw1 = cw2; cw2 = cw3; cw3 = wnext;",
+        "            uchar4 ie = as_type<uchar4>((P & 0x0F0F0F0Fu) | ((Bp & 0x0F0F0F0Fu) << 4u));",
+        "            uchar4 io = as_type<uchar4>(((P >> 4u) & 0x0F0F0F0Fu) | (Bp & 0xF0F0F0F0u));",
+        "            uint v_base = x_idx_base + (wi << 2);",
+    ]
+    for ci in range(4):
+        cc = comps[ci]
+        dec_lines.append("            {")
+        dec_lines.append(f"                half2 a = pal_tg[ie.{cc}]; half2 b = pal_tg[io.{cc}];")
+        for m in range(4):
+            dec_lines.append(
+                f"                {{ half4 xh = x_tg[{m}][v_base + {ci}u];"
+                f" dh0_{m} = fma(a, xh.xy, dh0_{m}); dh1_{m} = fma(b, xh.zw, dh1_{m}); }}"
+            )
+        dec_lines.append("            }")
+    dec_lines.append("        }")
+
+    src = f"""
+    uint N = params[0], K = params[1], M = params[2];
+    uint m_base = threadgroup_position_in_grid.y * 4u;
+    if (m_base >= M) return;
+
+    uint tid_in_tg = thread_position_in_threadgroup.x;
+    uint simd_id = tid_in_tg >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint lane_k = lane & 7u;
+    uint sub_in_simd = lane >> 3u;
+
+    threadgroup half2 pal_tg[256];
+    threadgroup half4 x_tg[4][128];
+    for (uint i = tid_in_tg; i < 256u; i += {tg_threads}u) {{
+        pal_tg[i] = PAL256_H2[i];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * 4u + sub_in_simd;
+    uint r_idx = min(row0, N - 1u);
+    uint n_g128 = (K + 127u) >> 7;
+    uint sub2 = lane_k & 1u, g_in_step = lane_k >> 1;
+    uint x_idx_base = lane_k << 4;
+    uint g_ld_off = tid_in_tg >> 5;
+    uint col_in_g = (tid_in_tg & 31u) * 4u;
+
+    uint m0 = min(m_base + 0u, M - 1u);
+    uint m1 = min(m_base + 1u, M - 1u);
+    uint m2 = min(m_base + 2u, M - 1u);
+    uint m3 = min(m_base + 3u, M - 1u);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint g_base = 0u; g_base < n_g128; g_base += 4u) {{
+        uint g_ld = g_base + g_ld_off;
+        if (g_ld < n_g128) {{
+            uint col_ld = g_ld * 128u + col_in_g;
+            x_tg[0][tid_in_tg] = xort_load_h4(x + (size_t)m0 * K + col_ld);
+            x_tg[1][tid_in_tg] = xort_load_h4(x + (size_t)m1 * K + col_ld);
+            x_tg[2][tid_in_tg] = xort_load_h4(x + (size_t)m2 * K + col_ld);
+            x_tg[3][tid_in_tg] = xort_load_h4(x + (size_t)m3 * K + col_ld);
+        }} else {{
+            x_tg[0][tid_in_tg] = half4(0.0h);
+            x_tg[1][tid_in_tg] = half4(0.0h);
+            x_tg[2][tid_in_tg] = half4(0.0h);
+            x_tg[3][tid_in_tg] = half4(0.0h);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint g = g_base + g_in_step;
+        bool gv = (g < n_g128);
+        uint gc = gv ? g : 0u;
+
+        size_t p_off = ((size_t)r_idx * n_g128 + gc) * 8u;
+        uint4 qv = xort_load_u4(packed + p_off + sub2 * 4u);
+        uint w0 = qv.x, w1 = qv.y, w2 = qv.z, w3 = qv.w;
+        uint mw = meta[(size_t)r_idx * n_g128 + gc];
+        uint peer_w0 = simd_shuffle_xor(w0, 1u);
+        uint wnext = (sub2 == 0u) ? peer_w0 : (mw & {bmask_hex});
+        float sc = float(as_type<half>(ushort(mw >> 16)));
+        half2 dh0_0 = half2(0.0h), dh1_0 = half2(0.0h);
+        half2 dh0_1 = half2(0.0h), dh1_1 = half2(0.0h);
+        half2 dh0_2 = half2(0.0h), dh1_2 = half2(0.0h);
+        half2 dh0_3 = half2(0.0h), dh1_3 = half2(0.0h);
+{chr(10).join(dec_lines)}
+        if (gv) {{
+            acc0 = fma((float(dh0_0.x) + float(dh0_0.y)) + (float(dh1_0.x) + float(dh1_0.y)), sc, acc0);
+            acc1 = fma((float(dh0_1.x) + float(dh0_1.y)) + (float(dh1_1.x) + float(dh1_1.y)), sc, acc1);
+            acc2 = fma((float(dh0_2.x) + float(dh0_2.y)) + (float(dh1_2.x) + float(dh1_2.y)), sc, acc2);
+            acc3 = fma((float(dh0_3.x) + float(dh0_3.y)) + (float(dh1_3.x) + float(dh1_3.y)), sc, acc3);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    acc0 += simd_shuffle_xor(acc0, 4); acc1 += simd_shuffle_xor(acc1, 4);
+    acc2 += simd_shuffle_xor(acc2, 4); acc3 += simd_shuffle_xor(acc3, 4);
+    acc0 += simd_shuffle_xor(acc0, 2); acc1 += simd_shuffle_xor(acc1, 2);
+    acc2 += simd_shuffle_xor(acc2, 2); acc3 += simd_shuffle_xor(acc3, 2);
+    acc0 += simd_shuffle_xor(acc0, 1); acc1 += simd_shuffle_xor(acc1, 1);
+    acc2 += simd_shuffle_xor(acc2, 1); acc3 += simd_shuffle_xor(acc3, 1);
+    if (lane_k == 0u && row0 < N) {{
+        out[(size_t)(m_base + 0u) * N + row0] = static_cast<T>(acc0);
+        if (m_base + 1u < M) out[(size_t)(m_base + 1u) * N + row0] = static_cast<T>(acc1);
+        if (m_base + 2u < M) out[(size_t)(m_base + 2u) * N + row0] = static_cast<T>(acc2);
+        if (m_base + 3u < M) out[(size_t)(m_base + 3u) * N + row0] = static_cast<T>(acc3);
+    }}
+"""
+    kern = mx.fast.metal_kernel(
+        name=f"xort_rtile4_L{L}_tg_{dtype_tag}",
+        input_names=["x", "packed", "meta", "params"],
+        output_names=["out"],
+        source=src,
+        header=_get_decode_header(),
+        ensure_row_contiguous=True,
+    )
+    _RTILE4_KERNELS[key] = kern
+    return kern
+
+
+def _launch_rtile4_metal(
+    mx: Any,
+    x_2d: Any,
+    packed_2d: Any,
+    meta_2d: Any,
+    *,
+    n_dim: int,
+    k_dim: int,
+    m_rows: int,
+    depth: int,
+) -> Any:
+    dtag = "fp16" if x_2d.dtype == mx.float16 else _dtype_tag(mx, x_2d.dtype)
+    kern = _get_rtile4_kernel(mx, L=depth, dtype_tag=dtag)
+    params = _get_u32_params(mx, n_dim, k_dim, m_rows)
+    n_tgs_x = (n_dim + 15) // 16
+    n_tgs_y = (m_rows + 3) // 4
+    (out_2d,) = kern(
+        inputs=[x_2d, packed_2d, meta_2d, params],
+        template=[("T", x_2d.dtype)],
+        grid=(n_tgs_x * 128, n_tgs_y, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m_rows, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_2d
 
 
 # ---------------------------------------------------------------------------
@@ -1760,11 +1966,20 @@ def qmm_xor_trellis(
     """Dense quantized matmul ``x @ W_xort^T`` for ``xort_g128`` weights.
 
     Dispatch policy on Apple Silicon Metal GPU:
-      - ``M < prefill_dequant_min_m`` (default ``M < 16``): ``tg_h2`` default QMV kernel
-        (overridable via ``lut_mode="dev_h2"|"tg_h2"``).
+      - ``M in {1, 2}``: ``tg_h2`` default QMV kernel (``rn=2``, overridable via
+        ``lut_mode="dev_h2"|"tg_h2"``; avoids 4-wide tile waste at ``M=2``).
+      - ``3 <= M < prefill_dequant_min_m`` (default ``3..15``) for ``L in {12, 14}`` BF16/FP16
+        aligned ``K`` with ``lut_mode in {"auto", "tg_h2"}``: zero-spill ``R_tile=4`` dense
+        verify QMM amortizing weight reads 4x across tokens.
       - ``M >= prefill_dequant_min_m`` (default ``M >= 16``): decoupled
         ``dequantize_xor_trellis_metal`` -> native ``mx.matmul(x, W.T)``.
       - CPU / ``FAST_SILICON_CPU_ONLY=1``: exact NumPy FP32 dequantize + matmul fallback.
+
+    Activation dynamic-range envelope (``R_tile=4`` path):
+      The ``R_tile=4`` dense verify kernel stages ``x`` into ``half4`` and accumulates 64-element
+      half-group dot products in ``half2`` before widening each lane individually to FP32. Keep
+      activations and 64-element unscaled partial sums within finite FP16 range (``<= 65504``), or
+      pass FP32 / ``prefill_dequant_min_m=1`` for unbounded FP32 dequantize + matmul.
     """
     mx = _import_mlx()
     e_dim, n_dim, _, is_2d = _fast_validate_mx_xort_g128(mx, packed, meta, K, L)
@@ -1830,6 +2045,25 @@ def qmm_xor_trellis(
         return out_2d.reshape(*out_prefix, n_dim)
 
     eff_lut = "tg_h2" if eff_lut_req == "auto" else eff_lut_req
+    if (
+        m_rows >= 3
+        and depth in (12, 14)
+        and eff_lut == "tg_h2"
+        and (k_dim % XORT_GROUP_SIZE == 0)
+        and x_2d.dtype in (mx.bfloat16, mx.float16)
+    ):
+        out_2d = _launch_rtile4_metal(
+            mx,
+            x_2d,
+            p_2d,
+            m_2d,
+            n_dim=n_dim,
+            k_dim=k_dim,
+            m_rows=m_rows,
+            depth=depth,
+        )
+        return out_2d.reshape(*out_prefix, n_dim)
+
     rhs0 = _get_dummy_u32(mx) if m_rows == 1 else mx.zeros((m_rows,), dtype=mx.uint32)
     lhs0 = _get_dummy_u32(mx) if m_rows == 1 else _get_lhs_repeat(mx, m_rows, 1)
     # Pass 2D buffers directly (`exp=0` in Metal), avoiding expand_dims & duplicate validation overhead.
