@@ -633,6 +633,215 @@ class SparseRerankFusion:
         )
 
 
+class HybridSparsePipeline:
+    """Pure-NumPy 2-way (Dense + Sparse) or 3-way (Dense + BM25 + Sparse) hybrid search pipeline.
+
+    Combines any dense vpack/compact index (``search_dense`` or ``search``), an optional
+    ``BM25Index``, and a ``SparseInvertedIndex`` (e.g. SPARSEUP-v2 ``.fssp``) using ``tmm_cc``
+    (min-max score normalization, default M5 FiQA winner: dense=1.0, bm25=0.25, sparse=0.5)
+    or ``rrf``. Accepts either precomputed sparse query terms or a live ``sparse_encoder``.
+    """
+
+    def __init__(
+        self,
+        dense_index: Any,
+        sparse_index: SparseInvertedIndex,
+        *,
+        bm25_index: Any | None = None,
+        sparse_encoder: Any | None = None,
+        fusion_mode: str = "tmm_cc",
+        dense_weight: float = 1.0,
+        bm25_weight: float = 0.25,
+        sparse_weight: float = 0.5,
+        rrf_k: int = 60,
+        dense_top_k: int = 100,
+        bm25_top_k: int = 100,
+        sparse_top_k: int = 100,
+        dense_rerank_top_r: int | None = 384,
+        dense_use_metal: bool | None = False,
+        dense_metal_min_batch: int | None = None,
+        dense_max_threads: int = 0,
+        max_terms_per_query: int = 64,
+        sparse_backend: str = "auto",
+    ) -> None:
+        if fusion_mode not in ("tmm_cc", "rrf"):
+            raise ValueError(f"Unsupported fusion_mode={fusion_mode!r}; expected 'tmm_cc' or 'rrf'")
+        self.dense_index = dense_index
+        self.sparse_index = sparse_index
+        self.bm25_index = bm25_index
+        self.sparse_encoder = sparse_encoder
+        self.fusion_mode = fusion_mode
+        self.dense_weight = float(dense_weight)
+        self.bm25_weight = float(bm25_weight)
+        self.sparse_weight = float(sparse_weight)
+        self.rrf_k = int(rrf_k)
+        self.dense_top_k = int(dense_top_k)
+        self.bm25_top_k = int(bm25_top_k)
+        self.sparse_top_k = int(sparse_top_k)
+        self.dense_rerank_top_r = dense_rerank_top_r
+        self.dense_use_metal = dense_use_metal
+        self.dense_metal_min_batch = dense_metal_min_batch
+        self.dense_max_threads = int(dense_max_threads)
+        self.max_terms_per_query = int(max_terms_per_query)
+        self.sparse_backend = sparse_backend
+
+    def _encode_sparse_queries(
+        self, texts: Sequence[str]
+    ) -> list[Sequence[tuple[int, float]] | Mapping[int, float]]:
+        if self.sparse_encoder is None:
+            raise ValueError(
+                "Pass sparse_terms explicitly or construct HybridSparsePipeline with sparse_encoder"
+            )
+        if hasattr(self.sparse_encoder, "encode_queries"):
+            return self.sparse_encoder.encode_queries(texts, max_terms=self.max_terms_per_query)
+        if hasattr(self.sparse_encoder, "encode_sparse"):
+            return self.sparse_encoder.encode_sparse(
+                texts, kind="query", max_terms=self.max_terms_per_query
+            )
+        if callable(self.sparse_encoder):
+            return self.sparse_encoder(list(texts))
+        raise TypeError("sparse_encoder must expose encode_queries, encode_sparse, or be callable")
+
+    def _dense_search(
+        self, q_2d: np.ndarray, *, top_k: int, allow_ids: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        use_metal = self.dense_use_metal
+        if use_metal is None:
+            min_b = self.dense_metal_min_batch or 8
+            use_metal = q_2d.shape[0] >= min_b
+            if use_metal:
+                try:
+                    from fast_search.vpack import metal_available
+
+                    use_metal = bool(metal_available())
+                except Exception:
+                    use_metal = False
+        kw: dict[str, Any] = {}
+        if self.dense_rerank_top_r is not None:
+            kw["rerank_top_r"] = int(self.dense_rerank_top_r)
+        if allow_ids is not None:
+            kw["allow_ids"] = allow_ids
+        if hasattr(self.dense_index, "search_dense"):
+            if self.dense_max_threads > 0:
+                kw["max_threads"] = self.dense_max_threads
+            ids, scs = self.dense_index.search_dense(q_2d, k=top_k, use_metal=bool(use_metal), **kw)
+        else:
+            ids, scs = self.dense_index.search(q_2d, k=top_k, **kw)
+        return np.atleast_2d(ids), np.atleast_2d(scs)
+
+    def _fuse_one(
+        self,
+        channels: list[tuple[np.ndarray, np.ndarray, float]],
+        *,
+        k: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        totals: dict[int, float] = {}
+        for ids, scs, weight in channels:
+            if weight <= 0.0:
+                continue
+            ids_a = np.asarray(ids, dtype=np.int64).ravel()
+            scs_a = np.asarray(scs, dtype=np.float64).ravel()
+            valid = ids_a >= 0
+            ids_a = ids_a[valid]
+            scs_a = scs_a[valid]
+            if ids_a.size == 0:
+                continue
+            if self.fusion_mode == "rrf":
+                for rank, did in enumerate(ids_a.tolist()):
+                    totals[did] = totals.get(did, 0.0) + weight / float(self.rrf_k + rank + 1)
+            else:
+                s_min = float(np.min(scs_a))
+                s_max = float(np.max(scs_a))
+                denom = s_max - s_min
+                for did, val in zip(ids_a.tolist(), scs_a.tolist(), strict=True):
+                    norm = (val - s_min) / denom if denom > 1e-12 else 1.0
+                    totals[did] = totals.get(did, 0.0) + weight * norm
+        ordered = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+        out_ids = np.full((k,), -1, dtype=np.int32)
+        out_scs = np.full((k,), -np.inf, dtype=np.float32)
+        for pos, (did, val) in enumerate(ordered):
+            out_ids[pos] = int(did)
+            out_scs[pos] = np.float32(val)
+        return out_ids, out_scs
+
+    def search(
+        self,
+        queries: str | Sequence[str] | None,
+        query_vecs: np.ndarray | Sequence[np.ndarray],
+        *,
+        k: int = 10,
+        sparse_terms: Sequence[tuple[int, float]]
+        | Mapping[int, float]
+        | Sequence[Sequence[tuple[int, float]] | Mapping[int, float]]
+        | None = None,
+        allow_ids: Sequence[int] | np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Search 1 query (returns 1D ``(ids, scores)``) or a batch (returns 2D ``(ids, scores)``)."""
+        q_arr = np.asarray(query_vecs, dtype=np.float32)
+        single = q_arr.ndim == 1
+        q_2d = q_arr[None, :] if single else q_arr
+        n_q = int(q_2d.shape[0])
+
+        texts: list[str] | None = None
+        if queries is not None:
+            texts = [queries] if isinstance(queries, str) else list(queries)
+            if len(texts) != n_q:
+                raise ValueError(f"Expected {n_q} query texts matching query_vecs, got {len(texts)}")
+
+        if sparse_terms is None:
+            if texts is None:
+                raise ValueError("Provide either query texts (with sparse_encoder) or precomputed sparse_terms")
+            q_sparse_list = self._encode_sparse_queries(texts)
+        elif single and (isinstance(sparse_terms, Mapping) or (len(sparse_terms) == 0) or isinstance(sparse_terms[0], tuple)):  # type: ignore[index]
+            q_sparse_list = [sparse_terms]  # type: ignore[list-item]
+        else:
+            q_sparse_list = list(sparse_terms)  # type: ignore[arg-type]
+            if len(q_sparse_list) != n_q:
+                raise ValueError(f"Expected {n_q} sparse_terms entries, got {len(q_sparse_list)}")
+
+        cand_arr = (
+            np.asarray(allow_ids, dtype=np.int32).ravel() if allow_ids is not None else None
+        )
+        n_docs = int(self.sparse_index.num_docs)
+        eff_dense_k = min(max(self.dense_top_k, k), n_docs)
+        eff_sparse_k = min(max(self.sparse_top_k, k), n_docs)
+        d_ids_all, d_scs_all = self._dense_search(q_2d, top_k=eff_dense_k, allow_ids=cand_arr)
+
+        b_ids_all = b_scs_all = None
+        if self.bm25_index is not None and texts is not None and self.bm25_weight > 0.0:
+            eff_bm25_k = min(max(self.bm25_top_k, k), n_docs)
+            bm25_kw: dict[str, Any] = {}
+            if cand_arr is not None:
+                bm25_kw["allow_ids"] = cand_arr
+            b_ids_raw, b_scs_raw = self.bm25_index.search(texts, k=eff_bm25_k, **bm25_kw)
+            b_ids_all = np.atleast_2d(b_ids_raw)
+            b_scs_all = np.atleast_2d(b_scs_raw)
+
+        cand_batch = [cand_arr] * n_q if cand_arr is not None else None
+        sp_results = self.sparse_index.score_batch(
+            q_sparse_list,
+            top_k=eff_sparse_k,
+            candidate_ids_batch=cand_batch,
+            max_terms_per_query=self.max_terms_per_query,
+            max_threads=max(1, self.dense_max_threads) if self.dense_max_threads > 0 else 4,
+            backend=self.sparse_backend,
+        )
+
+        out_ids = np.empty((n_q, k), dtype=np.int32)
+        out_scs = np.empty((n_q, k), dtype=np.float32)
+        for qi in range(n_q):
+            ch: list[tuple[np.ndarray, np.ndarray, float]] = [
+                (d_ids_all[qi], d_scs_all[qi], self.dense_weight),
+                (sp_results[qi][0], sp_results[qi][1], self.sparse_weight),
+            ]
+            if b_ids_all is not None and b_scs_all is not None:
+                ch.append((b_ids_all[qi], b_scs_all[qi], self.bm25_weight))
+            out_ids[qi], out_scs[qi] = self._fuse_one(ch, k=k)
+        if single:
+            return out_ids[0], out_scs[0]
+        return out_ids, out_scs
+
+
 def build_sparse_index(
     doc_terms: Sequence[Sequence[tuple[int, float]] | Mapping[int, float]],
     *,
@@ -651,6 +860,7 @@ def open_sparse_index(path: str | Path, *, mmap: bool = True) -> SparseInvertedI
 
 
 __all__ = [
+    "HybridSparsePipeline",
     "SparseInvertedIndex",
     "SparseRerankFusion",
     "build_sparse_index",

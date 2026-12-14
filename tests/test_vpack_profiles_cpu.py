@@ -128,6 +128,12 @@ def test_public_presets_and_cli(capsys):
     assert presets["M5"]["filtered_10000"]["codec"] == "osq_4b"
     assert presets["M4 Pro"]["filtered_10000"]["precision"] == "grouped9"
     for chip in ("M4 Pro", "M5"):
+        assert presets[chip]["sparse"]["codec"] == "sparse_fssp"
+        assert presets[chip]["sparse"]["sparseup_profile"] == "e8_3b"
+        hs = presets[chip]["hybrid_sparseup"]
+        assert hs["hybrid"] and hs["sparse"] and hs["sparse_weight"] == 0.5 and hs["depth"] == 384
+        assert presets[chip]["hybrid_sparseup_cpu"] == {**hs, "use_metal": False}
+        assert presets[chip]["hybrid_sparseup_metal"] == {**hs, "use_metal": True}
         assert presets[chip]["offline"]["codec"] == "osq_4b" and presets[chip]["offline"]["precision"] == "none"
         assert presets[chip]["high_precision_maxsim"]["rescore_width_z"] == 2.5
         assert presets[chip]["large_99_metal"]["codec"] == "metal_ivf_gw1b"

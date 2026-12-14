@@ -718,6 +718,14 @@ class _SparseUpMlxBackend:
 
         return [sorted(sorted(d.items(), key=lambda item: (-item[1], item[0]))[:max_terms]) for d in rows]
 
+    def close(self) -> None:
+        """Release Metal weight tensors and flush the MLX allocator cache."""
+        self.dense.clear()
+        self.e8.clear()
+        clear_fn = getattr(self._mx, "clear_cache", None)
+        if callable(clear_fn):
+            clear_fn()
+
     def encode_sparse(
         self,
         texts: Sequence[str],
@@ -726,6 +734,7 @@ class _SparseUpMlxBackend:
         batch_size: int = 32,
         max_terms: int | None = None,
         max_length: int | None = None,
+        cache_clear_every: int = 16,
     ) -> list[list[tuple[int, float]]]:
         mx = self._mx
         n_texts = len(texts)
@@ -734,8 +743,10 @@ class _SparseUpMlxBackend:
         cap = int(max_terms) if max_terms is not None else (64 if kind == "query" else 256)
         order = sorted(range(n_texts), key=lambda i: len(texts[i]))
         out_by_idx: list[list[tuple[int, float]] | None] = [None] * n_texts
+        clear_fn = getattr(mx, "clear_cache", None)
+        clear_step = max(0, int(cache_clear_every))
 
-        for start in range(0, n_texts, batch_size):
+        for batch_idx, start in enumerate(range(0, n_texts, batch_size), start=1):
             idxs = order[start : start + batch_size]
             batch = [texts[i] for i in idxs]
             ids_np, attn_np, pool_np = self.tokenize(batch, kind=kind, max_length=max_length)
@@ -750,8 +761,14 @@ class _SparseUpMlxBackend:
             sparse_batch = self._decode_sparse_gpu_chunked(
                 h_valid, valid_b, len(batch), max_terms=cap
             )
+            del h_trunk, h_flat, h_valid
             for orig_i, terms in zip(idxs, sparse_batch):
                 out_by_idx[orig_i] = terms
+            if clear_step > 0 and (batch_idx % clear_step == 0) and callable(clear_fn):
+                clear_fn()
+
+        if clear_step > 0 and n_texts > batch_size and callable(clear_fn):
+            clear_fn()
 
         return [x if x is not None else [] for x in out_by_idx]
 
@@ -928,9 +945,10 @@ def collect_sparseup_hessians(
     )
     h_sum: dict[str, np.ndarray] = {}
     n_tok: dict[str, int] = {}
+    clear_fn = getattr(mx, "clear_cache", None)
 
     def _run(texts: Sequence[str], kind: str, bs: int, max_len: int | None) -> None:
-        for start in range(0, len(texts), bs):
+        for batch_idx, start in enumerate(range(0, len(texts), bs), start=1):
             batch = texts[start : start + bs]
             ids_np, attn_np, _ = backend.tokenize(batch, kind=kind, max_length=max_len)
             valid = attn_np.ravel().astype(bool)
@@ -956,11 +974,17 @@ def collect_sparseup_hessians(
                 else:
                     h_sum[key] += gram
                     n_tok[key] += int(x_rot.shape[0])
+            del h_trunk, h_head, captured
+            if batch_idx % 8 == 0 and callable(clear_fn):
+                clear_fn()
 
-    if calibration_queries:
-        _run(calibration_queries, "query", query_batch_size, 128)
-    if calibration_documents:
-        _run(calibration_documents, "document", doc_batch_size, doc_max_length)
+    try:
+        if calibration_queries:
+            _run(calibration_queries, "query", query_batch_size, 128)
+        if calibration_documents:
+            _run(calibration_documents, "document", doc_batch_size, doc_max_length)
+    finally:
+        backend.close()
 
     out: dict[str, np.ndarray] = {}
     for k, g in h_sum.items():

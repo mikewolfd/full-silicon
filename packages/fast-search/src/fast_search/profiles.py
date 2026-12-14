@@ -18,13 +18,16 @@ class VPackProfile:
     """Arguments for a matching index and search. Batch size is a throughput hint."""
 
     depth: int
-    codec: VPackV3Codec | Literal["binary_i8", "ivf_pq4d", "osq_2b", "osq_4b", "metal_ivf_gw1b", "metal_ivf_pq4d"] = DEFAULT_VPACK_CODEC
+    codec: VPackV3Codec | Literal["binary_i8", "ivf_pq4d", "osq_2b", "osq_4b", "metal_ivf_gw1b", "metal_ivf_pq4d", "sparse_fssp"] = DEFAULT_VPACK_CODEC
     precision: Literal["fp16", "int8", "packed10", "grouped9", "none"] = "fp16"
     batch: int = 1
     use_metal: bool | Literal["auto"] = False
     nprobe: int | None = None
     maxsim: bool = False
     hybrid: bool = False
+    sparse: bool = False
+    sparse_weight: float | None = None
+    sparseup_profile: Literal["e8_3b", "e8_hetero", "e8_2b", "bf16", "fp32"] | None = None
     filtered: bool = False
     prefer_masked_scan: bool = False
     rescore_width_z: float | None = None
@@ -35,6 +38,11 @@ class VPackProfile:
 
     def build(self, vectors, **options):
         """Build an in-memory index. IVF trains on the same prefix used by the profile sweep."""
+        if self.codec == "sparse_fssp":
+            from fast_search.sparse import SparseInvertedIndex
+
+            options.setdefault("max_terms_per_doc", self.depth)
+            return SparseInvertedIndex.build(vectors, **options)
         if self.codec in ("osq_2b", "osq_4b"):
             from fast_search.codecs.osq import OsqIndex
 
@@ -105,6 +113,15 @@ class VPackProfile:
                 return pipe.search(texts, queries, k=k, **options)
         if self.hybrid:
             raise ValueError("Use profile.pipeline(index, bm25_index).search with text and vectors")
+        if self.codec == "sparse_fssp":
+            allow_ids = options.pop("allow_ids", None)
+            if allow_ids is not None and "candidate_ids" not in options:
+                options["candidate_ids"] = allow_ids
+            if isinstance(queries, dict) or (
+                isinstance(queries, (list, tuple)) and (len(queries) == 0 or isinstance(queries[0], tuple))
+            ):
+                return index.score(queries, top_k=k, **options)
+            return index.score_batch(queries, top_k=k, **options)
         if self.codec in ("osq_2b", "osq_4b"):
             use_rr = self.precision != "none"
             kwargs = {
@@ -169,10 +186,42 @@ class VPackProfile:
             for row in rows
         ]
 
-    def pipeline(self, index, bm25_index, *, max_threads: int = 0):
+    def pipeline(
+        self,
+        index,
+        bm25_index=None,
+        *,
+        sparse_index=None,
+        sparse_encoder=None,
+        max_threads: int = 0,
+    ):
         """Build once for repeated text + vector requests with identical row ordering."""
         if not (self.hybrid or self.answer):
-            raise ValueError("Only the hybrid and answer profiles support pipeline()")
+            raise ValueError("Only the hybrid, hybrid_sparseup, and answer profiles support pipeline()")
+        if sparse_index is not None:
+            from fast_search.sparse import HybridSparsePipeline
+
+            return HybridSparsePipeline(
+                dense_index=index,
+                sparse_index=sparse_index,
+                bm25_index=bm25_index,
+                sparse_encoder=sparse_encoder,
+                fusion_mode="tmm_cc",
+                dense_weight=1.0,
+                bm25_weight=0.25 if bm25_index is not None else 0.0,
+                sparse_weight=0.5 if self.sparse_weight is None else float(self.sparse_weight),
+                dense_use_metal=None if self.use_metal == "auto" else self.use_metal,
+                dense_metal_min_batch=8 if self.use_metal == "auto" else None,
+                dense_rerank_top_r=self.depth,
+                dense_max_threads=max_threads,
+            )
+        if self.sparse:
+            raise ValueError(
+                "hybrid_sparseup.pipeline() requires sparse_index (a SparseInvertedIndex .fssp); "
+                "use vpack_profile('web_search') for BM25-only hybrid search"
+            )
+        if bm25_index is None:
+            raise ValueError("pipeline() requires bm25_index (or sparse_index for hybrid_sparseup)")
         from fast_search.hybrid import HybridRetrievalPipeline
 
         return HybridRetrievalPipeline(
@@ -191,6 +240,8 @@ class VPackProfile:
     @property
     def write_kwargs(self) -> dict[str, Any]:
         """Arguments to write_vpack. Only v3 stores a default depth."""
+        if self.codec == "sparse_fssp":
+            raise ValueError("Use SparseInvertedIndex.save(path) / open_sparse_index(path) for .fssp sparse indexes")
         if self.codec in ("osq_2b", "osq_4b"):
             raise ValueError("OSQ codecs build an in-memory OsqIndex; use write_vpack(..., mode='binary_i8') for .vpack v2 files")
         if self.codec in ("metal_ivf_gw1b", "metal_ivf_pq4d"):
@@ -217,6 +268,19 @@ _BASE = {
     "agent_memory": VPackProfile(64, precision="packed10"),
     "vocabulary": VPackProfile(32),
     "hybrid": VPackProfile(256, hybrid=True),
+    # Learned-sparse SPARSEUP-v2 (E8-3b 62.3 MB + FSSP0001 mmap): 0.66 ms warm / 8.7 ms M5 GPU E2E / 0.4709 FiQA test nDCG.
+    "sparse": VPackProfile(256, "sparse_fssp", "none", sparse=True, sparseup_profile="e8_3b"),
+    # Official M5 FiQA winner: PQ4D+Packed10 R384 + BM25 (0.25) + SPARSEUP-v2 E8-3b (0.5) via tmm_cc (0.3868 dev / 0.5368 test nDCG, 1.29 ms warm).
+    "hybrid_sparseup": VPackProfile(
+        384,
+        DEFAULT_VPACK_CODEC,
+        "packed10",
+        hybrid=True,
+        sparse=True,
+        sparse_weight=0.5,
+        sparseup_profile="e8_3b",
+        use_metal="auto",
+    ),
     # Packed10 minimized Zstd transfer on the BGE Small record benchmark.
     "web_search": VPackProfile(384, precision="packed10", hybrid=True, use_metal="auto"),
     "bulk": VPackProfile(48, batch=256),
@@ -267,7 +331,7 @@ def vpack_profile(
     if name not in _BASE:
         raise ValueError(f"Unknown vpack profile {name!r}")
     is_m5 = chip in ("M5", "Apple M5")
-    if name == "web_search" and metal is not None:
+    if name in ("web_search", "hybrid_sparseup") and metal is not None:
         return replace(_BASE[name], use_metal=metal)
     if metal:
         if name == "bulk":

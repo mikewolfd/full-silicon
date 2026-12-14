@@ -50,6 +50,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "MetalIVFIndex": ("fast_search.backends.ivf_metal", "MetalIVFIndex"),
     # Lexical, Sparse, Hybrid & PoTAS
     "BM25Index": ("fast_search.hybrid", "BM25Index"),
+    "HybridSparsePipeline": ("fast_search.sparse", "HybridSparsePipeline"),
     "SparseInvertedIndex": ("fast_search.sparse", "SparseInvertedIndex"),
     "SparseRerankFusion": ("fast_search.sparse", "SparseRerankFusion"),
     "build_sparse_index": ("fast_search.sparse", "build_sparse_index"),

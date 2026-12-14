@@ -749,6 +749,8 @@ def run(args, vp):
             settings["large_99_metal"] = asdict(vpack_profile("large_99", chip=chip, metal=True))
             settings["web_search_cpu"] = asdict(vpack_profile("web_search", metal=False))
             settings["web_search_metal"] = asdict(vpack_profile("web_search", metal=True))
+            settings["hybrid_sparseup_cpu"] = asdict(vpack_profile("hybrid_sparseup", metal=False))
+            settings["hybrid_sparseup_metal"] = asdict(vpack_profile("hybrid_sparseup", metal=True))
             for count in (128, 10000, 50000):
                 settings[f"filtered_{count}"] = asdict(
                     vpack_profile("filtered", chip=chip, documents=100000, eligible=count)
@@ -2296,6 +2298,9 @@ def sparse(args, add):
                     )
         finally:
             eng.close()
+            import gc
+
+            gc.collect()
 
 
 def precision(args, add):

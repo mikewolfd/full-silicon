@@ -407,6 +407,39 @@ def test_sparseup_default_profile_and_serving_modes(tmp_path: Path):
         eng_conc.close()
 
 
+def test_sparseup_mlx_backend_close_and_cache_clear_hygiene():
+    """Verify `_SparseUpMlxBackend.close()` and periodic `mx.clear_cache()` without importing MLX."""
+    from types import SimpleNamespace
+    from fast_shared.sparseup import _SparseUpMlxBackend
+
+    cleared = []
+    fake_mx = SimpleNamespace(
+        clear_cache=lambda: cleared.append(1),
+        take=lambda arr, idx, axis=0: arr,
+        array=lambda x: x,
+    )
+    be = object.__new__(_SparseUpMlxBackend)
+    be._mx = fake_mx
+    be.dense = {"k": object()}
+    be.e8 = {"e": object()}
+    be.hidden_size = 4
+    be.tokenize = lambda batch, kind, max_length: (
+        np.ones((len(batch), 2), dtype=np.int32),
+        np.ones((len(batch), 2), dtype=np.int32),
+        np.ones((len(batch), 2), dtype=np.int32),
+    )
+    be.forward_trunk = lambda ids, attn: np.zeros((ids.shape[0], ids.shape[1], 4), dtype=np.float32)
+    be._decode_sparse_gpu_chunked = lambda hv, vb, bs, max_terms: [[(1, 1.0)] for _ in range(bs)]
+
+    out = be.encode_sparse([f"doc {i}" for i in range(6)], kind="document", batch_size=2, cache_clear_every=2)
+    assert len(out) == 6
+    # Cleared at batch 2 + final multi-batch flush
+    assert len(cleared) >= 2
+
+    be.close()
+    assert be.dense == {} and be.e8 == {} and len(cleared) >= 3
+
+
 def test_sparseup_modules_import_without_mlx_or_torch():
     code = (
         "import sys; import fast_shared.sparseup, fast_shared.sparseup_cpu; "
