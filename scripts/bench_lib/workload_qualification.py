@@ -15,6 +15,7 @@ from threading import Event, Thread
 import numpy as np
 
 from fast_shared.bench import sample_host_swap_used_mib
+from fast_shared.outcome_eval.evidence import validity_matches
 from fast_shared.outcome_eval.metrics import evaluate_memory_gate, evaluate_promotion_gates
 from fast_shared.runtime_lessons import sample_host_memory
 
@@ -263,13 +264,11 @@ def assess_slice(report, *, calibration=False):
             if valid is None:
                 unknown.append(f"{tag} missing item validity")
             elif (
-                len(valid) != n
-                or any(not isinstance(v, bool) for v in valid)
-                or sum(valid) != r["n_valid"]
+                "n_valid" not in r or not validity_matches(r, n)
                 or any(not v and x != 0 for v, x in zip(valid, scores))
             ):
                 failed.append(f"{tag} inconsistent validity or credit")
-            if valid is not None and not all(valid):
+            if isinstance(valid, list) and not all(valid):
                 failed.append(f"{tag} invalid observation")
             complete = diag.get("per_item_complete")
             if complete is not None:
@@ -379,7 +378,7 @@ def _observed_change(leg, changed, requested):
 
 def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, deterministic=None, parse_flags=None):
     """Combine measured evidence for one slice. Never change a product default."""
-    from .workloads import ID_FIELDS, REQUIRED_BASELINES, coverage_errors, validate_manifest
+    from .workloads import ID_FIELDS, REQUIRED_BASELINES, coverage_errors, observed_cases, validate_manifest
 
     validate_manifest(manifest)
     expected = manifest["expected"]
@@ -478,7 +477,8 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
                         calibrated_passes.add(case)
                     elif name != "calibration" and case in calibrated_passes and score != 1:
                         lost.add(case)
-                observed.extend({**leg, "case": item} for item in ids)
+                identity = {k: leg.get(k) for k in (*ID_FIELDS, "status", "gate_verdict")}
+                observed.extend({**identity, **item} for item in observed_cases(leg, ids))
         failures.extend(f"{name} lost calibrated case {case!r}" for case in sorted(lost))
         failures.extend(coverage_errors(expected, observed))
         for (arm, cycle, repeat), applied in observations.items():

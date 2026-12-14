@@ -7,6 +7,7 @@ from collections import Counter
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import shlex
 from typing import Mapping
@@ -44,6 +45,24 @@ def pack_identity(codec, directory, *, verify=False):
                     raise ValueError(f"{codec} pack checksum failed at layer {key}")
         files[key] = (rel, digest, info.st_size, info.st_mtime_ns, info.st_ino)
     return fingerprint([body, files, receipt["revision"]])
+
+
+def calibration_hash(directory=None):
+    """The original Q4 screen uses weight-only conversion without calibration data."""
+    if directory is None:
+        return fingerprint({"calibration": "none"})
+    receipt = json.loads((worker_model(directory).parent / "receipt.json").read_text())
+    if "calibration_sha256" not in receipt:
+        # The archived paired conversion predates this field. Only its exact
+        # source and complete layer hashes establish the weight-only recipe.
+        archived = json.loads((REPO_ROOT / "docs/benchmarks/codec-screen/packs.json").read_text())
+        if all(receipt.get(key) == archived[key] for key in ("revision", "layers", "sha256")):
+            return calibration_hash()
+        raise ValueError("pack receipt lacks calibration identity")
+    digest = receipt["calibration_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid calibration identity")
+    return digest
 
 
 def check_qwen4_slots(capacity_bytes: int, requested: int | None) -> None:
@@ -178,6 +197,10 @@ class Run:
                                                 "allow_contended", "dry_run", "compare", "rebuild_manifest")):
             raise ValueError("qualification requires live paired runs with all scores, guards and gates enabled")
         self.manifest = manifest_for(args)
+        if "policy" in self.manifest and not all(
+            key in self.manifest for key in ("scenario", "calibration_sha256", "case_sha256", "required_fields", "case_references")
+        ):
+            raise ValueError("freeze current Qwen4 case and calibration evidence before launching")
         self.path = Path(args.json_out).expanduser()
         if self.path.resolve() == args.qualification_manifest.resolve():
             raise ValueError("qualification manifest cannot be the output path")
@@ -351,6 +374,58 @@ def _check_extras(manifest: dict, doc: dict, fail: list, block: list) -> None:
                 block.append(f"{name} missing acceptance for {key}")
 
 
+def case_references(extraction, tools):
+    """Keep only the fields needed for offline rescoring, without documents or prompts."""
+    if any(not item.get("ground_truth") and not item.get("is_irrelevance", item.get("split") == "irrelevance")
+           for item in tools):
+        raise ValueError("missing reference for a relevant tool case")
+    return [
+        [{k: item[k] for k in ("id", "schema", "extraction", "extraction_json") if k in item}
+         for item in extraction],
+        [{k: item[k] for k in ("id", "split", "is_irrelevance", "functions", "ground_truth") if k in item}
+         for item in tools],
+    ]
+
+
+def _replay_answers(manifest, rows):
+    """Derive critical cases, validity and task scores independently of worker totals."""
+    from fast_shared.outcome_eval.structured import evaluate_bfcl_v3, evaluate_structured_extraction
+    from .observations import critical_cases
+
+    refs = manifest.get("case_references")
+    if (not isinstance(refs, list) or len(refs) != 2
+            or not all(isinstance(group, list) and group for group in refs)):
+        return "missing frozen answer references"
+    extraction, tools = refs
+    expected = fingerprint(case_references(extraction, tools))
+    names = ["liquidai_extraction"] * len(extraction) + ["bfcl_v3"] * len(tools)
+    ids = [str(case["id"]).strip() for group in refs for case in group]
+    # Cache identical outputs only within this comparison, after checking the raw hash.
+    seen = {}
+    for row in rows:
+        diag = row["diagnostics"]
+        if (diag.get("reference_sha256") != expected or row["item_ids"] != ids
+                or diag["slice_ids"] != names):
+            return "missing or changed frozen answer references"
+        digest = diag["output_hash"]
+        if digest not in seen:
+            outputs = diag["case_outputs"]
+            fields, calls = outputs[:len(extraction)], outputs[len(extraction):]
+            critical = critical_cases(extraction, fields, tools, calls)
+            scores = []
+            for result in (evaluate_structured_extraction(extraction, fields), evaluate_bfcl_v3(tools, calls)):
+                if not all(result["per_item_valid"]):
+                    return "invalid answer on replay"
+                scores.extend(round(float(score), 6) for score in result["per_item_scores"])
+            seen[digest] = critical, scores
+        critical, scores = seen[digest]
+        if critical != diag["critical_case_ids"]:
+            return "critical cases disagree with replay"
+        if scores != row["per_item_effective_scores"]:
+            return "case scores disagree with replay"
+    return None
+
+
 def check(manifest: dict, doc: dict) -> dict:
     """Single live and replay decision on raw repeats after lock release."""
     from fast_shared.outcome_eval.evidence import validate_evidence
@@ -462,6 +537,13 @@ def check(manifest: dict, doc: dict) -> dict:
         if item.get("expected") != expected or not any(all(row.get(k) == v for k, v in s.items()) for s in expected):
             block.append(f"launch {item['launch_id']} suite mismatch")
     _check_extras(manifest, doc, fail, block)
+    if "policy" in manifest and not fail and not block and verdict["status"] == "PASS":
+        try:
+            issue = _replay_answers(manifest, rows)
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RecursionError):
+            issue = "invalid frozen answer references or results"
+        if issue:
+            block.append(issue)
     if fail or (block and verdict["status"] != "FAIL"):
         verdict["status"] = "FAIL" if fail else "BLOCKED"
     verdict["reasons"].extend(dict.fromkeys(fail + block))
@@ -471,6 +553,7 @@ def check(manifest: dict, doc: dict) -> dict:
         from fast_shared.outcome_eval.qualification import rank_pair
 
         ranking = rank_pair(manifest, rows, lock_swap_delta_mib=swap)
+        ranking["execution_version"] = 5
         ranking["execution_host"] = {k: host.get(k) for k in ("chip", "macos_ver", "mlx_ver", "machine")}
         ranking["manifest_hash"] = fingerprint(manifest)
         ranking["snapshot_fingerprint"] = manifest["snapshot_fingerprint"]

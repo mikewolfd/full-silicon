@@ -10,7 +10,9 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
+import hashlib
 import json
+import re
 from typing import Any
 
 from fast_shared.outcome_eval import evaluate_bfcl_v3, evaluate_multiclass_choice, evaluate_structured_extraction
@@ -69,6 +71,45 @@ def _ids(rows: Iterable[Row], kind: str, errors: list[str]) -> Counter:
     return counts
 
 
+def _case_hashes(rows, errors):
+    """A digest-bearing schedule must bind every observation to its own case."""
+    hashes = {}
+    common = {}
+    if any(isinstance(row, Mapping) and "case_sha256" in row for row in rows):
+        for i, row in enumerate(rows):
+            try:
+                key = _identity(row)
+            except ValueError:
+                continue  # _ids reports malformed identities.
+            digest = row.get("case_sha256")
+            if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+                errors.append(f"expected[{i}] missing or invalid case_sha256")
+            else:
+                hashes[key] = digest
+                # The same case on the same route must survive both arms and all repeats.
+                scope = tuple(row[k] for k in ID_FIELDS if k not in ("arm", "cycle", "repeat"))
+                if common.setdefault(scope, digest) != digest:
+                    errors.append(f"expected[{i}] conflicting case_sha256 for {row['case']!r}")
+    return hashes
+
+
+def observed_cases(row, ids):
+    """Expand child observations without substituting hashes from the schedule."""
+    diag = row.get("diagnostics") or {}
+    hashes = diag.get("case_sha256")
+    if "case_sha256" in row:
+        singleton = [row["case_sha256"]]
+        if len(ids) != 1 or ("case_sha256" in diag and hashes != singleton):
+            hashes = None  # Contradictory sources cannot establish identity.
+        else:
+            hashes = singleton
+    for i, item in enumerate(ids):
+        if isinstance(hashes, list) and len(hashes) == len(ids):
+            yield {"case": item, "case_sha256": hashes[i]}
+        else:
+            yield {"case": item}
+
+
 def validate_manifest(manifest: Row) -> None:
     """Reject malformed or asymmetric schedules before any model is invoked."""
     if (
@@ -79,6 +120,29 @@ def validate_manifest(manifest: Row) -> None:
         raise ValueError("manifest requires a nonempty expected list")
     errors: list[str] = []
     ids = _ids(manifest["expected"], "expected", errors)
+    hashes = _case_hashes(manifest["expected"], errors)
+    if "cases" in manifest:
+        if not hashes or not isinstance(manifest["cases"], list) or not manifest["cases"]:
+            raise ValueError("frozen cases require a complete case_sha256 schedule")
+        catalog = {}
+        for case in manifest["cases"]:
+            if not isinstance(case, Mapping) or not all(
+                isinstance(case.get(k), str) and case[k].strip() for k in ("scenario", "subtask", "case")
+            ):
+                raise ValueError("invalid frozen case identity")
+            key = (case["scenario"], case["subtask"], case["case"])
+            if key in catalog:
+                raise ValueError(f"duplicate frozen case {key}")
+            payload = json.dumps(case, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+            catalog[key] = hashlib.sha256(payload.encode()).hexdigest()
+        for row in manifest["expected"]:
+            if not isinstance(row, Mapping) or not all(
+                isinstance(row.get(k), str) for k in ("scenario", "subtask", "case")
+            ):
+                continue
+            key = tuple(row[k] for k in ("scenario", "subtask", "case"))
+            if catalog.get(key) != row.get("case_sha256"):
+                errors.append(f"case_sha256 differs from frozen case {key}")
     pairs = defaultdict(Counter)
     for key in ids:
         row = dict(zip(ID_FIELDS, key))
@@ -110,9 +174,17 @@ def coverage_errors(expected: Sequence[Row], observed: Sequence[Row]) -> list[st
     for reason, keys in (("missing", wanted.keys() - actual.keys()), ("extra", actual.keys() - wanted.keys())):
         for key in sorted(keys):
             errors.append(f"{reason} {_describe(dict(zip(ID_FIELDS, key)))}")
-    for row in observed:
+    hashes = _case_hashes(expected, errors)
+    for i, row in enumerate(observed):
         if not isinstance(row, Mapping):
             continue
+        if hashes:
+            try:
+                key = _identity(row)
+            except ValueError:
+                continue
+            if key in hashes and row.get("case_sha256") != hashes[key]:
+                errors.append(f"observed[{i}] missing or mismatched case_sha256")
         if row.get("status") != "ok" or row.get("gate_verdict") != "PASS":
             errors.append(
                 f"{_describe(row)} status={row.get('status')} gate={row.get('gate_verdict')} "

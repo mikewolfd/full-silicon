@@ -30,10 +30,16 @@ def case_identity(
             source = next(
                 (row[k] for k in ("source_id", "document_id", "template_id")
                  if row.get(k) is not None),
-                item,
+                None,
             )
-            if row.get("document") and source == item:
-                source = hashlib.sha256(str(row["document"]).encode()).hexdigest()
+            if source is None:
+                if dataset == "bfcl_v3":
+                    # Different tool menus can reuse the same underlying request.
+                    source = fingerprint(row["question"]) if row.get("question") else ""
+                elif row.get("document"):
+                    source = hashlib.sha256(str(row["document"]).encode()).hexdigest()
+                else:
+                    source = item
             items.append(item)
             sources.append(f"{dataset}/{source}" if str(source).strip() else "")
             slices.append(dataset)
@@ -92,7 +98,27 @@ def load_checked_qwen4(engine_cls, options):
 TOOL_CHECK = "exact-json-arguments-v1"
 
 
-def tool_response(raw):
+def qwen4_cases(extraction, tools, request_digests):
+    """Bind each input and reference to its position in the actual tokenized request."""
+    from fast_shared.outcome_eval.qualification import QWEN4_EXTRACTION_CHECK, QWEN4_SOURCE_GROUPING
+
+    required = {}
+    hashes = []
+    for name, rows, request in zip(("liquidai_extraction", "bfcl_v3"), (extraction, tools),
+                                   request_digests, strict=True):
+        for index, item in enumerate(rows):
+            hashes.append(fingerprint([name, item, index, request]))
+            if name == "liquidai_extraction":
+                schema = item["schema"]
+                if isinstance(schema, str):
+                    schema = json.loads(schema)
+                if schema.get("required"):
+                    required[str(item["id"]).strip()] = schema["required"]
+    return dict(scenario="cat4-offline", case_sha256=hashes, required_fields=required,
+                source_grouping=QWEN4_SOURCE_GROUPING, extraction_check=QWEN4_EXTRACTION_CHECK)
+
+
+def _exact_json(raw):
     """Preserve amounts exactly and reject ambiguity in constrained JSON responses."""
     def unique(pairs):
         obj = dict(pairs)
@@ -105,7 +131,11 @@ def tool_response(raw):
 
     if not isinstance(raw, str):
         raise ValueError("expected JSON text")
-    obj = json.loads(raw, object_pairs_hook=unique, parse_float=Decimal, parse_constant=invalid)
+    return json.loads(raw, object_pairs_hook=unique, parse_float=Decimal, parse_constant=invalid)
+
+
+def tool_response(raw):
+    obj = _exact_json(raw)
     if not isinstance(obj, dict) or list(obj) != ["tool_calls"] or not isinstance(obj["tool_calls"], list):
         raise ValueError("invalid tool response")
     return obj["tool_calls"]
@@ -139,21 +169,25 @@ def critical_cases(examples, outputs, tool_items, tool_outputs):
 
     def changed(pred, gold):
         if pred is None:
-            return False
+            return gold is not None
         if isinstance(pred, dict) and isinstance(gold, dict):
             return any(changed(value, gold.get(key)) for key, value in pred.items())
         if isinstance(pred, list) and isinstance(gold, list):
             return any(changed(v, gold[i] if i < len(gold) else None) for i, v in enumerate(pred))
+        # The dataset loader has already decoded numeric reference fields.
+        if isinstance(gold, float):
+            gold = Decimal(str(gold))
         return isinstance(pred, bool) != isinstance(gold, bool) or pred != gold
 
     failed = {"liquidai_extraction": [], "bfcl_v3": []}
     for row, raw in zip(examples, outputs, strict=True):
-        gold = row["extraction"]
+        gold = row.get("extraction_json", row["extraction"])
         try:
-            pred = json.loads(_strip_json_fences(raw))
-        except ValueError:
-            continue  # invalid outputs already receive zero task credit
-        if changed(pred, json.loads(gold) if isinstance(gold, str) else gold):
+            pred = _exact_json(_strip_json_fences(raw))
+        except (ValueError, RecursionError, InvalidOperation):
+            failed["liquidai_extraction"].append(str(row["id"]))
+            continue
+        if changed(pred, _exact_json(gold) if isinstance(gold, str) else gold):
             failed["liquidai_extraction"].append(str(row["id"]))
     for row, raw in zip(tool_items, tool_outputs, strict=True):
         if not _safe_arguments(row, raw):
@@ -184,6 +218,86 @@ def record_peaks(records, lifetime_bytes):
     if all(_integer(v) and v > 0 for v in peaks):
         for row in records:
             row.update(peak_bytes=max(peaks), close_lifetime_bytes=lifetime_bytes)
+
+
+def _hash(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
+
+
+def _case_issue(manifest, diag, ids, names, outputs):
+    if manifest.get("scenario") != "cat4-offline" or diag.get("scenario") != manifest["scenario"]:
+        return "missing or changed scenario"
+    if not _hash(manifest.get("calibration_sha256")) or diag.get("calibration_sha256") != manifest["calibration_sha256"]:
+        return "missing or changed calibration"
+    hashes = manifest.get("case_sha256")
+    if (not isinstance(hashes, list) or len(hashes) != len(ids) or not all(map(_hash, hashes))
+            or len(set(hashes)) != len(hashes) or diag.get("case_sha256") != hashes
+            or diag.get("item_ids") != ids):
+        return "missing or changed ordered case digests"
+    required = manifest.get("required_fields")
+    if not isinstance(required, dict) or required != diag.get("required_fields"):
+        return "missing or changed required fields"
+    extraction = {item: raw for item, name, raw in zip(ids, names, outputs, strict=True)
+                  if name == "liquidai_extraction"}
+    for item, fields in required.items():
+        if (item not in extraction or not isinstance(fields, list) or not fields
+                or not all(isinstance(key, str) and key for key in fields)):
+            return "invalid required field specification"
+        try:
+            obj = _exact_json(extraction[item])
+        except (ValueError, RecursionError, InvalidOperation):
+            return f"invalid required output for {item}"
+        for field in fields:
+            if not isinstance(obj, dict) or field not in obj:
+                return f"missing required field for {item}: {field}"
+    return None
+
+
+def _step_issue(trace, slots, count, capacity):
+    """Replay half-open intervals against unpadded model forwards, in linear time."""
+    from fast_qwen4._slots import maximum_slots
+
+    ceiling = trace.get("slot_ceiling")
+    if (not _integer(slots) or not _integer(ceiling)
+            or not 0 < slots <= ceiling <= maximum_slots(capacity / 2**30, compact=True)):
+        return "unsupported Qwen4 batch size"
+    widths, steps, windows = (trace.get(k) for k in ("step_widths", "step_cases", "case_windows"))
+    if (not all(isinstance(v, list) and v for v in (widths, steps, windows))
+            or len(widths) != len(steps) or len(windows) != count
+            or any(not _integer(w) or not 1 <= w <= slots for w in widths)
+            or max(widths) != slots):
+        return "missing or inconsistent step widths"
+    active_delta = [0] * (len(steps) + 1)
+    intervals = {}
+    for window in windows:
+        if not isinstance(window, list) or len(window) != 3 or not all(map(_integer, window)):
+            return "invalid request window"
+        case, start, end = window
+        if case in intervals or not 0 <= case < count or not 0 <= start <= end <= len(steps):
+            return "inconsistent request window"
+        intervals[case] = (start, end)
+        active_delta[start] += 1
+        active_delta[end] -= 1
+    active = 0
+    forwards = {"prefill": 0, "decode": 0}
+    for i, step in enumerate(steps):
+        active += active_delta[i]
+        if not isinstance(step, list) or len(step) != 2 or step[0] not in ("prefill", "decode", "drain"):
+            return "invalid step phase"
+        phase, cases = step
+        if (not isinstance(cases, list) or len(cases) != widths[i] or active > slots
+                or any(not _integer(c) or c not in intervals or not intervals[c][0] <= i < intervals[c][1]
+                       for c in cases) or len(set(cases)) != widths[i]):
+            return "step does not match active requests"
+        # Chunked prefill and forced-token drains can operate on subsets.
+        if phase == "decode" and widths[i] != active:
+            return "silent decode clamp"
+        forwards["prefill" if phase == "prefill" else "decode"] += 1
+    admissions = trace.get("admissions")
+    if (not isinstance(admissions, list) or len(admissions) != 1 or not isinstance(admissions[0], dict)
+            or admissions[0].get("forwards") != forwards or not all(forwards.values())):
+        return "incomplete forward counts"
+    return None
 
 
 def execution_issue(row, manifest):
@@ -218,6 +332,16 @@ def execution_issue(row, manifest):
             or not all(isinstance(text, str) for text in outputs)
             or fingerprint(outputs) != diag["output_hash"]):
         return "missing or changed case outputs"
+    issue = _case_issue(manifest, diag, ids, names, outputs)
+    if issue:
+        return issue
+    from fast_shared.outcome_eval.evidence import validity_matches
+
+    if (not validity_matches(row, len(ids)) or not all(row["per_item_valid"])
+            or not _integer(diag.get("finish_length_count")) or diag["finish_length_count"] != 0
+            or not _integer(diag.get("repeat_loop_count")) or diag["repeat_loop_count"] != 0
+            or type(diag.get("valid_schema_rate")) not in (int, float) or diag["valid_schema_rate"] != 1):
+        return "missing or inconsistent validity, schema or completion evidence"
     if (cases.keys() != set(names) or any(len(set(flagged)) != len(flagged)
             or not set(flagged) <= {item for item, capability in zip(ids, names) if capability == name}
             for name, flagged in cases.items())):
@@ -251,9 +375,13 @@ def execution_issue(row, manifest):
         return "missing generation trace"
     digests = manifest.get("request_digests")
     if (not isinstance(digests, list) or len(digests) != len(traces)
-            or not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in digests)):
+            or not all(map(_hash, digests))):
         return "missing frozen generation inputs"
-    for trace, digest in zip(traces, digests, strict=True):
+    capabilities = list(dict.fromkeys(names))
+    if (capabilities != ["liquidai_extraction", "bfcl_v3"]
+            or names != [name for name in capabilities for _ in range(names.count(name))]):
+        return "interleaved generation inputs"
+    for trace, digest, name in zip(traces, digests, capabilities, strict=True):
         if not isinstance(trace, dict) or trace.get("errors") != [] or trace.get("fallbacks") != []:
             return "execution error or fallback"
         if trace.get("request_digest") != digest:
@@ -266,9 +394,12 @@ def execution_issue(row, manifest):
             return "offload settings changed"
         if not trace.get("admissions") or not trace.get("dispatch"):
             return "missing admission or dispatch"
+        slots = config.get("batch_size")
+        issue = _step_issue(trace, slots, names.count(name), manifest["capacity_bytes"])
+        if issue:
+            return issue
         for event in trace["admissions"]:
-            slots = config.get("batch_size")
-            if not _integer(slots) or slots <= 0 or any(
+            if any(
                 not _integer(event.get(k)) or event[k] != slots
                 for k in ("requested_slots", "configured_slots", "post_governor_slots", "active_slots")
             ):
@@ -287,10 +418,15 @@ def execution_issue(row, manifest):
                     or event["backend"] not in expected.get("backends", [])
                     or not _integer(event.get("calls")) or event["calls"] <= 0 or not event.get("path")):
                 return "unverified codec or backend dispatch"
-            seen.setdefault((phase, layer), set()).add(event.get("projection"))
-        if len(seen) != layers * 2 or any(
-            "switch" not in projections and projections != {"gate_up_proj", "down_proj"}
-            for projections in seen.values()
-        ):
+            projection = event.get("projection")
+            if projection not in ("switch", "gate_up_proj", "down_proj"):
+                return "unverified projection"
+            calls = seen.setdefault((phase, layer), {})
+            calls[projection] = calls.get(projection, 0) + event["calls"]
+        if len(seen) != layers * 2:
             return "incomplete layer dispatch"
+        for (phase, _), calls in seen.items():
+            expected_calls = trace["admissions"][0]["forwards"][phase] - calls.get("switch", 0)
+            if any(calls.get(key, 0) != expected_calls for key in ("gate_up_proj", "down_proj")):
+                return "dispatch count disagrees with step count"
     return None

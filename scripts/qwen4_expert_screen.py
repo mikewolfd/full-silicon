@@ -173,7 +173,10 @@ def build(output, layers, resume):
     if (discover_e8_layer_files(output / "e8").layer_files != e8
             or discover_l5_layer_files(output / "l5").layer_files != l5):
         raise ValueError("saved coverage mismatch")
-    receipt = dict(revision=REVISION, layers=layers, sha256=digests, peak_mlx_bytes=mx.get_peak_memory())
+    from bench_lib.strict import calibration_hash
+
+    receipt = dict(revision=REVISION, layers=layers, sha256=digests, peak_mlx_bytes=mx.get_peak_memory(),
+                   calibration_sha256=calibration_hash())
     (output / "receipt.json").write_text(json.dumps(receipt, indent=2))
     return receipt
 

@@ -9,7 +9,7 @@ import shlex
 
 import benchmark_outcomes as bench
 from bench_lib import strict
-from bench_lib.observations import TOOL_CHECK, case_identity
+from bench_lib.observations import TOOL_CHECK, case_identity, qwen4_cases
 from fast_shared.outcome_eval.qualification import policy_hash, qwen4_policy
 
 
@@ -80,6 +80,7 @@ def freeze(model_dir, *, profile="medium-2m", batch=1, candidate_batch=None, lim
     )
     layers = config["text_config"]["num_hidden_layers"]
     execution = {}
+    calibrations = set()
     arms = []
     for name, slots in ((baseline, batch), (candidate, candidate_batch or batch)):
         arm_flags = ["--batch-size", str(slots)]
@@ -95,15 +96,22 @@ def freeze(model_dir, *, profile="medium-2m", batch=1, candidate_batch=None, lim
             spec["overlays"] = {name: list(range(layers))}
             spec["backends"].append("nax" if "M5" in host["chip"] else "simdgroup")
             arm_flags.extend([f"--{name}-dir", str(directory)])
+        calibrations.add(strict.calibration_hash(directory if spec["overlays"] else None))
         execution[name] = spec
         arms.append((name, shlex.join(arm_flags)))
     merged = bench._paired_flags(flags, arms, [])
     workload = argparse.Namespace(tier="tier1", slice=profile, max_items=None)
     from fast_qwen4.tokenizer import Qwen4Tokenizer
 
+    if len(calibrations) != 1:
+        raise ValueError("different calibrations across arms")
+    requests = request_digests(Qwen4Tokenizer(root), extraction, tools)
     manifest = {
+        **qwen4_cases(extraction, tools, requests),
+        "case_references": strict.case_references(extraction, tools),
+        "calibration_sha256": calibrations.pop(),
         "tool_check": TOOL_CHECK,
-        "request_digests": request_digests(Qwen4Tokenizer(root), extraction, tools),
+        "request_digests": requests,
         "version": 1, "baseline": arms[0][0], "repeats": 2, "suites": [suite],
         "arms": {k: strict.config_hash(bench._parse_extra_flags(shlex.split(v), qualify=True))
                  for k, v in merged.items()},
