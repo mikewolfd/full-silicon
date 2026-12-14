@@ -1211,6 +1211,26 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "PoTASCalibrator",
         "PoTASConfig",
     ),
+    ".sparseup": (
+        "DEFAULT_SPARSEUP_PROFILE",
+        "DEFAULT_SPARSEUP_REPO_ID",
+        "SPARSEUP_E8_PROFILES",
+        "FastSparseUpEngine",
+        "SparseUpProfile",
+        "collect_sparseup_hessians",
+        "export_sparseup_e8_checkpoint",
+        "pack_e8_block8_ldlq",
+        "resolve_sparseup_tensor_bits",
+    ),
+    ".sparseup_cpu": (
+        "DEFAULT_SPARSEUP_CPU_SERVING_MODE",
+        "SparseUpCpuEngine",
+        "SparseUpServingMode",
+        "build_sparseup_cpu_shared_lib",
+        "default_sparseup_cpu_threads",
+        "get_sparseup_cpu_lib",
+        "resolve_sparseup_weights_path",
+    ),
 }
 _LAZY_MLX_SYMBOL_MAP: dict[str, str] = {
     sym: mod_name for mod_name, syms in _LAZY_MLX_MODULES.items() for sym in syms
@@ -2561,6 +2581,22 @@ __all__ = [
     "should_enable_mesc_pruner",
     "PoTASCalibrator",
     "PoTASConfig",
+    "DEFAULT_SPARSEUP_CPU_SERVING_MODE",
+    "DEFAULT_SPARSEUP_PROFILE",
+    "DEFAULT_SPARSEUP_REPO_ID",
+    "SPARSEUP_E8_PROFILES",
+    "FastSparseUpEngine",
+    "SparseUpCpuEngine",
+    "SparseUpProfile",
+    "SparseUpServingMode",
+    "build_sparseup_cpu_shared_lib",
+    "collect_sparseup_hessians",
+    "default_sparseup_cpu_threads",
+    "export_sparseup_e8_checkpoint",
+    "get_sparseup_cpu_lib",
+    "pack_e8_block8_ldlq",
+    "resolve_sparseup_tensor_bits",
+    "resolve_sparseup_weights_path",
 ]
 
 

@@ -9,7 +9,9 @@ SHARED_NO_MLX_TESTS := packages/fast-shared/tests/test_reapo_suites_cpu.py \
 	packages/fast-search/tests/test_potas_retrieval_wiring_cpu.py \
 	packages/fast-search/tests/test_ey7s_ux5e_retrieval_cpu.py \
 	packages/fast-search/tests/test_fast_search_isolation_cpu.py \
-	packages/fast-shared/tests/test_fs_r3b0_y64s_cpu.py
+	packages/fast-search/tests/test_sparse_inverted_index_cpu.py \
+	packages/fast-shared/tests/test_fs_r3b0_y64s_cpu.py \
+	packages/fast-shared/tests/test_sparseup_cpu.py
 
 .PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw test-gateway-worker bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
 

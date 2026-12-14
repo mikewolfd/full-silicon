@@ -111,7 +111,7 @@ jobs:
           PY
           fast-search isa >/dev/null
           fast-search profiles web_search >/dev/null
-          pytest -v packages/fast-search/tests/test_fast_search_isolation_cpu.py packages/fast-search/tests/test_vpack_osq_cpu.py
+          pytest -v packages/fast-search/tests/test_fast_search_isolation_cpu.py packages/fast-search/tests/test_vpack_osq_cpu.py packages/fast-search/tests/test_sparse_inverted_index_cpu.py
 
       - name: Install fast-shared without MLX and verify MLX-free import
         run: |
@@ -295,7 +295,9 @@ jobs:
             packages/fast-search/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
             packages/fast-search/tests/test_vpack_osq_cpu.py \
             packages/fast-search/tests/test_vpack_ivf_steal_promotions_cpu.py \
-            packages/fast-search/tests/test_vpack_adaptive_rescore_cpu.py
+            packages/fast-search/tests/test_vpack_adaptive_rescore_cpu.py \
+            packages/fast-search/tests/test_sparse_inverted_index_cpu.py \
+            packages/fast-shared/tests/test_sparseup_cpu.py
 
       - name: Run pure-CPU pytest suite (clang++ + multi-ISA mode)
         env:
@@ -315,7 +317,9 @@ jobs:
             packages/fast-search/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
             packages/fast-search/tests/test_vpack_osq_cpu.py \
             packages/fast-search/tests/test_vpack_ivf_steal_promotions_cpu.py \
-            packages/fast-search/tests/test_vpack_adaptive_rescore_cpu.py
+            packages/fast-search/tests/test_vpack_adaptive_rescore_cpu.py \
+            packages/fast-search/tests/test_sparse_inverted_index_cpu.py \
+            packages/fast-shared/tests/test_sparseup_cpu.py
 
       - name: Native AVX-512 tier matrix + QEMU auto-downgrade verification
         run: |

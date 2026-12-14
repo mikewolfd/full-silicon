@@ -48,8 +48,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "IVFPQ4DIndex": ("fast_search.ivf", "IVFPQ4DIndex"),
     "IVFMaxSimIndex": ("fast_search.ivf", "IVFMaxSimIndex"),
     "MetalIVFIndex": ("fast_search.backends.ivf_metal", "MetalIVFIndex"),
-    # Lexical, Hybrid & PoTAS
+    # Lexical, Sparse, Hybrid & PoTAS
     "BM25Index": ("fast_search.hybrid", "BM25Index"),
+    "SparseInvertedIndex": ("fast_search.sparse", "SparseInvertedIndex"),
+    "SparseRerankFusion": ("fast_search.sparse", "SparseRerankFusion"),
+    "build_sparse_index": ("fast_search.sparse", "build_sparse_index"),
+    "open_sparse_index": ("fast_search.sparse", "open_sparse_index"),
     "MmapTextStore": ("fast_search.hybrid", "MmapTextStore"),
     "HybridRetrievalPipeline": ("fast_search.hybrid", "HybridRetrievalPipeline"),
     "GenRMRerankFusion": ("fast_search.hybrid", "GenRMRerankFusion"),
@@ -64,7 +68,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"backends", "cli", "codecs", "hybrid", "index", "ivf", "potas", "profiles", "rerank", "vpack"}
+    {"backends", "cli", "codecs", "hybrid", "index", "ivf", "potas", "profiles", "rerank", "sparse", "vpack"}
 )
 
 __all__ = ["__version__", *sorted(_LAZY_EXPORTS.keys())]
