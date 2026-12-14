@@ -1,0 +1,282 @@
+{
+  "status": "PASS",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "scope": "4-layer independent verification addendum covering newly added LeechT8EnvelopesProof.lean (L8), tightened L6, and envelope-free corollary L7' (leech_t8_orbit_cert_sound_uncond) alongside LeechT8Proofs.lean; complements verify_leech_t8_receipt.json (which covers LeechT8CertCanary).",
+  "source_sha256": {
+    "LeechT8Core.lean": "9fa7db4a7dbcc1e2476cedbae9ade6b38aec8e62002e82b1957ed7cc8c8bc324",
+    "LeechT8BurnsideData.lean": "a89e4b4913b119606c6367bf03f8e563dbb75ab9851d3b5cf157a3633511aeb3",
+    "LeechT8InnerBallData.lean": "de0db4d88482a2701b47efb6da93a6f3f171ee5135f82942b3663bc506bf69dd",
+    "LeechT8Defs.lean": "9b6bf778b43270adfb4a70904db3c1076190a44347576ea820722867f251e92d",
+    "LeechT8EnvelopesProof.lean": "ac56dd44a33f4c1d020fc1c34cb95ab63f827e60e14d958cbde8e7c358bcee63",
+    "LeechT8CertKernel.lean": "7133bcb76956f94bd9721f5b016f1d2fb063bce931130526b2eead62e3e2b52c",
+    "LeechT8Proofs.lean": "cf66fe038d85daa6022320e9f69bc919037d51127af2add105d39674a155f5c8",
+    "LeechT8Spec.lean": "89202461f519bc7002040d7363a9a7d3baab5e3648911e9cf88bc506dec81188",
+    "LeechT8CertCanary.lean": "ce3648aad224a822d1360a18706cf8fa3557fa47eeef6e30eb4bd5eefada376d"
+  },
+  "builds": {
+    "LeechT8Core": {
+      "wall_s": 1.35,
+      "max_rss_gib": 0.659,
+      "polled_rss_gib": 0.665,
+      "proc_swaps": 0
+    },
+    "LeechT8BurnsideData": {
+      "wall_s": 1.12,
+      "max_rss_gib": 0.66,
+      "polled_rss_gib": 0.661,
+      "proc_swaps": 0
+    },
+    "LeechT8InnerBallData": {
+      "wall_s": 1.08,
+      "max_rss_gib": 0.661,
+      "polled_rss_gib": 0.66,
+      "proc_swaps": 0
+    },
+    "LeechT8Defs": {
+      "wall_s": 1.36,
+      "max_rss_gib": 0.7,
+      "polled_rss_gib": 0.687,
+      "proc_swaps": 0
+    },
+    "LeechT8EnvelopesProof": {
+      "wall_s": 1.34,
+      "max_rss_gib": 0.702,
+      "polled_rss_gib": 0.686,
+      "proc_swaps": 0
+    },
+    "LeechT8CertKernel": {
+      "wall_s": 1.08,
+      "max_rss_gib": 0.66,
+      "polled_rss_gib": 0.662,
+      "proc_swaps": 0
+    },
+    "LeechT8Proofs": {
+      "wall_s": 1.37,
+      "max_rss_gib": 0.704,
+      "polled_rss_gib": 0.69,
+      "proc_swaps": 0
+    }
+  },
+  "static_audit": {
+    "LeechT8Core": "PASS",
+    "LeechT8BurnsideData": "PASS",
+    "LeechT8InnerBallData": "PASS",
+    "LeechT8Defs": "PASS",
+    "LeechT8EnvelopesProof": "PASS",
+    "LeechT8CertKernel": "PASS",
+    "LeechT8Proofs": "PASS"
+  },
+  "axioms": {
+    "LeechT8Proofs.leech_t8_phase8_collapse": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.leech_t8_voronoi_directional_caps": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.leech_t8_burnside_checksum": [
+      "propext"
+    ],
+    "LeechT8Proofs.leech_t8_inner_ball_301_orbits": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.leech_t8_zero_mc_3box_dominance": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.leech_t8_r4_half_shell_exact": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.leech_t8_orbit_cert_sound": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.leech_t8_universal_envelopes_sound": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.leech_t8_orbit_cert_sound_uncond": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8.leech_t8_universal_envelopes_sound": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "LeechT8Proofs.checkGersh600Nat_sound": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "vacuity_probes": {
+    "LeechT8EnvelopesProof.lean:leech_t8_universal_envelopes_sound": {
+      "rejected": true,
+      "rc": 1,
+      "wall_s": 17.37
+    },
+    "LeechT8Proofs.lean:leech_t8_r4_half_shell_exact": {
+      "rejected": true,
+      "rc": 1,
+      "wall_s": 11.36
+    },
+    "LeechT8Proofs.lean:leech_t8_universal_envelopes_sound": {
+      "rejected": true,
+      "rc": 1,
+      "wall_s": 11.37
+    },
+    "LeechT8Proofs.lean:leech_t8_orbit_cert_sound_uncond": {
+      "rejected": true,
+      "rc": 1,
+      "wall_s": 11.42
+    }
+  },
+  "leanchecker": {
+    "LeechT8EnvelopesProof": {
+      "wall_s": 17.1,
+      "max_rss_gib": 2.131,
+      "proc_swaps": 0
+    },
+    "LeechT8Proofs": {
+      "wall_s": 9.79,
+      "max_rss_gib": 2.023,
+      "proc_swaps": 0
+    }
+  },
+  "leanchecker_paranoid": {
+    "LeechT8EnvelopesProof": {
+      "wall_s": 20.12,
+      "max_rss_gib": 2.122,
+      "proc_swaps": 0
+    },
+    "LeechT8Proofs": {
+      "wall_s": 10.32,
+      "max_rss_gib": 1.951,
+      "proc_swaps": 0
+    }
+  },
+  "nanoda_bin": {
+    "LeechT8.leech_t8_universal_envelopes_sound": {
+      "module": "LeechT8EnvelopesProof",
+      "ndjson_lines": 3083060,
+      "declarations_checked": 28469,
+      "export_wall_s": 6.81,
+      "export_rss_gib": 2.615,
+      "nanoda_wall_s": 15.71,
+      "nanoda_rss_gib": 1.84,
+      "nanoda_polled_rss_gib": 2.497,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_phase8_collapse": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 1368022,
+      "declarations_checked": 16855,
+      "export_wall_s": 5.47,
+      "export_rss_gib": 2.52,
+      "nanoda_wall_s": 3.81,
+      "nanoda_rss_gib": 0.659,
+      "nanoda_polled_rss_gib": 0.822,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_voronoi_directional_caps": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 923961,
+      "declarations_checked": 11764,
+      "export_wall_s": 3.8,
+      "export_rss_gib": 2.494,
+      "nanoda_wall_s": 3.28,
+      "nanoda_rss_gib": 0.659,
+      "nanoda_polled_rss_gib": 0.751,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_burnside_checksum": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 20955,
+      "declarations_checked": 529,
+      "export_wall_s": 2.43,
+      "export_rss_gib": 2.449,
+      "nanoda_wall_s": 1.35,
+      "nanoda_rss_gib": 0.659,
+      "nanoda_polled_rss_gib": 0.666,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_inner_ball_301_orbits": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 913209,
+      "declarations_checked": 11913,
+      "export_wall_s": 3.84,
+      "export_rss_gib": 2.498,
+      "nanoda_wall_s": 9.52,
+      "nanoda_rss_gib": 2.547,
+      "nanoda_polled_rss_gib": 3.204,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_zero_mc_3box_dominance": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 539247,
+      "declarations_checked": 7603,
+      "export_wall_s": 3.25,
+      "export_rss_gib": 2.47,
+      "nanoda_wall_s": 2.45,
+      "nanoda_rss_gib": 0.658,
+      "nanoda_polled_rss_gib": 0.735,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_r4_half_shell_exact": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 730960,
+      "declarations_checked": 8454,
+      "export_wall_s": 3.54,
+      "export_rss_gib": 2.485,
+      "nanoda_wall_s": 11.67,
+      "nanoda_rss_gib": 4.119,
+      "nanoda_polled_rss_gib": 4.708,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_orbit_cert_sound": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 2045858,
+      "declarations_checked": 18265,
+      "export_wall_s": 4.88,
+      "export_rss_gib": 2.545,
+      "nanoda_wall_s": 14.91,
+      "nanoda_rss_gib": 4.341,
+      "nanoda_polled_rss_gib": 4.987,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_universal_envelopes_sound": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 3083064,
+      "declarations_checked": 28470,
+      "export_wall_s": 6.26,
+      "export_rss_gib": 2.622,
+      "nanoda_wall_s": 15.65,
+      "nanoda_rss_gib": 1.84,
+      "nanoda_polled_rss_gib": 2.455,
+      "swaps": 0
+    },
+    "LeechT8Proofs.leech_t8_orbit_cert_sound_uncond": {
+      "module": "LeechT8Proofs",
+      "ndjson_lines": 3822018,
+      "declarations_checked": 29772,
+      "export_wall_s": 7.33,
+      "export_rss_gib": 2.667,
+      "nanoda_wall_s": 31.1,
+      "nanoda_rss_gib": 5.804,
+      "nanoda_polled_rss_gib": 6.43,
+      "swaps": 0
+    }
+  }
+}

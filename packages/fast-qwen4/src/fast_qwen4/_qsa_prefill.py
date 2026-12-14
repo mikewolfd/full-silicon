@@ -925,14 +925,12 @@ def _mma_stride_decls(bits: int) -> str:
         return """
         const int kv_heads = kw_shape[2];
         const size_t w_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 64u;
-        const size_t s_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 4u;
         auto kw_u8 = _mma_as_u8(kw + w_slot_base);
         auto vw_u8_2 = _mma_as_u8x2(vw + w_slot_base);
         """
     return """
         const int kv_heads = kw_shape[2];
         const size_t w_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 32u;
-        const size_t s_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 4u;
         """
 
 
@@ -947,6 +945,7 @@ def _mma_qk_half(
     is_dense: bool,
     dense_base: str,
     all_valid: bool,
+    has_bf16_window: bool = False,
 ) -> str:
     lines: list[str] = ["        {"]
     if not is_dense:
@@ -980,6 +979,68 @@ def _mma_qk_half(
             else:
                 lines.append(f"            km.thread_elements()[0] = {v0_c} ? half(k[kb0 + {off}u]) : half(0.0f); km.thread_elements()[1] = {v1_c} ? half(k[kb1 + {off}u]) : half(0.0f);")
             lines.append(f"            simdgroup_multiply_accumulate({acc_name}, q_{k}, km, {acc_name});")
+    elif has_bf16_window:
+        # Stage key0 into private per-lane TG buffer `WinK[sg][k][lane]` (0 extra barriers!)
+        # so `_o0/_o1` and `ksc0/ksc1` are never live simultaneously -> 0 B spill on Apple9 & Apple10.
+        lines.append("            const int _sl = int(tg_w[0]); const int _se = start + _sl;")
+        lines.append("            const int _hs = int(tg_w[1]); const int _he = int(tg_w[2]);")
+        lines.append("            const uint _slot_u = tg_w[3];")
+        lines.append("            const uint _kvh_u = uint(kv_heads);")
+        lines.append(f"            const size_t _d_off = size_t(sg * {d_sg} + my_row);")
+        s_base = "(w_slot_base >> 4)" if bits == 8 else "((size_t(tg_w[4]) | (size_t(tg_w[5]) << 32)) >> 3)"
+        # Pass 0: key0 -> WinK[sg][k][lane]
+        lines.append("            {")
+        lines.append(f"                const bool _s0 = ({v0_c}) && (_sl > 0) && (key0 >= start) && (key0 < _se);")
+        lines.append(f"                const bool _h0 = ({v0_c}) && (!_s0) && (_he > _hs) && (key0 >= _hs) && (key0 < _he);")
+        lines.append(f"                const uint _m0 = !({v0_c}) ? 0u : (_s0 ? 1u : (_h0 ? 2u : 3u));")
+        lines.append("                const uint _ti0 = uint(key0) * _kvh_u + uint(kh);")
+        if bits == 8:
+            lines.append("                const size_t _o0 = (_m0 == 1u) ? (size_t(_slot_u * uint(ksink_shape[1]) + uint(key0 - start)) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : ((_m0 == 2u) ? (size_t(_slot_u * uint(khot_shape[1]) + uint(key0 % khot_shape[1])) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : (size_t(_ti0) * 256u + _d_off));")
+        else:
+            lines.append("                const size_t _wsb_w = size_t(tg_w[4]) | (size_t(tg_w[5]) << 32);")
+            lines.append(f"                const size_t _o0 = (_m0 == 1u) ? (size_t(_slot_u * uint(ksink_shape[1]) + uint(key0 - start)) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : ((_m0 == 2u) ? (size_t(_slot_u * uint(khot_shape[1]) + uint(key0 % khot_shape[1])) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : (_wsb_w + size_t(_ti0) * 32u + size_t(sg * {d_sg // 8})));")
+        for g in range(n_groups):
+            g_off = f"size_t(sg * {n_groups} + {g})"
+            lines.append(f"                const half ksc0 = (_m0 == 3u) ? half(ks[{s_base} + size_t(_ti0) * 4u + {g_off}]) : half(0.0f), kbi0 = (_m0 == 3u) ? half(kb[{s_base} + size_t(_ti0) * 4u + {g_off}]) : half(0.0f);")
+            lines.append("                #pragma clang loop unroll(disable)")
+            lines.append(f"                for (uint _ki = {g * 8}u; _ki < {g * 8 + 8}u; ++_ki) {{")
+            lines.append("                    half e0 = half(0.0f);")
+            lines.append("                    if (_m0 == 1u) e0 = half(ksink[_o0 + _ki * 8u]);")
+            lines.append("                    else if (_m0 == 2u) e0 = half(khot[_o0 + _ki * 8u]);")
+            if bits == 8:
+                lines.append("                    else if (_m0 == 3u) e0 = metal::fma(half(kw_u8[_o0 + _ki * 8u]), ksc0, kbi0);")
+            else:
+                lines.append("                    else if (_m0 == 3u) e0 = metal::fma(half((kw[_o0 + _ki] >> (uint(my_row) << 2)) & 0xFu), ksc0, kbi0);")
+            lines.append("                    WinK[sg][_ki][lane] = e0;")
+            lines.append("                }")
+        lines.append("            }")
+        # Pass 1: key1 + MMA reading WinK[sg][k][lane]
+        lines.append("            {")
+        lines.append(f"                const bool _s1 = ({v1_c}) && (_sl > 0) && (key1 >= start) && (key1 < _se);")
+        lines.append(f"                const bool _h1 = ({v1_c}) && (!_s1) && (_he > _hs) && (key1 >= _hs) && (key1 < _he);")
+        lines.append(f"                const uint _m1 = !({v1_c}) ? 0u : (_s1 ? 1u : (_h1 ? 2u : 3u));")
+        lines.append("                const uint _ti1 = uint(key1) * _kvh_u + uint(kh);")
+        if bits == 8:
+            lines.append("                const size_t _o1 = (_m1 == 1u) ? (size_t(_slot_u * uint(ksink_shape[1]) + uint(key1 - start)) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : ((_m1 == 2u) ? (size_t(_slot_u * uint(khot_shape[1]) + uint(key1 % khot_shape[1])) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : (size_t(_ti1) * 256u + _d_off));")
+        else:
+            lines.append("                const size_t _wsb_w = size_t(tg_w[4]) | (size_t(tg_w[5]) << 32);")
+            lines.append(f"                const size_t _o1 = (_m1 == 1u) ? (size_t(_slot_u * uint(ksink_shape[1]) + uint(key1 - start)) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : ((_m1 == 2u) ? (size_t(_slot_u * uint(khot_shape[1]) + uint(key1 % khot_shape[1])) * size_t(_kvh_u) + size_t(kh)) * 256u + _d_off : (_wsb_w + size_t(_ti1) * 32u + size_t(sg * {d_sg // 8})));")
+        lines.append("                simdgroup_half8x8 km;")
+        for g in range(n_groups):
+            g_off = f"size_t(sg * {n_groups} + {g})"
+            lines.append(f"                const half ksc1 = (_m1 == 3u) ? half(ks[{s_base} + size_t(_ti1) * 4u + {g_off}]) : half(0.0f), kbi1 = (_m1 == 3u) ? half(kb[{s_base} + size_t(_ti1) * 4u + {g_off}]) : half(0.0f);")
+            for k in range(g * 8, g * 8 + 8):
+                off = k * 8
+                if bits == 8:
+                    dq1 = f"metal::fma(half(kw_u8[_o1 + {off}u]), ksc1, kbi1)"
+                else:
+                    dq1 = f"metal::fma(half((kw[_o1 + {k}u] >> (uint(my_row) << 2)) & 0xFu), ksc1, kbi1)"
+                lines.append(
+                    f"                {{ half e1 = half(0.0f); "
+                    f"if (_m1 == 1u) e1 = half(ksink[_o1 + {off}u]); else if (_m1 == 2u) e1 = half(khot[_o1 + {off}u]); else if (_m1 == 3u) e1 = {dq1}; "
+                    f"km.thread_elements()[0] = WinK[sg][{k}][lane]; km.thread_elements()[1] = e1; simdgroup_multiply_accumulate({acc_name}, q_{k}, km, {acc_name}); }}"
+                )
+        lines.append("            }")
     elif bits == 8:
         lines.append("            const size_t ti0 = size_t(key0) * size_t(kv_heads) + size_t(kh); const size_t ti1 = size_t(key1) * size_t(kv_heads) + size_t(kh);")
         lines.append(f"            const size_t wb0 = ti0 * 256u + size_t(sg * {d_sg} + my_row);")
@@ -989,11 +1050,11 @@ def _mma_qk_half(
             g_off = f"size_t(sg * {n_groups} + {g})"
             lines.append("            {")
             if all_valid:
-                lines.append(f"                const half ksc0 = half(ks[s_slot_base + ti0 * 4u + {g_off}]), kbi0 = half(kb[s_slot_base + ti0 * 4u + {g_off}]);")
-                lines.append(f"                const half ksc1 = half(ks[s_slot_base + ti1 * 4u + {g_off}]), kbi1 = half(kb[s_slot_base + ti1 * 4u + {g_off}]);")
+                lines.append(f"                const half ksc0 = half(ks[(w_slot_base >> 4) + ti0 * 4u + {g_off}]), kbi0 = half(kb[(w_slot_base >> 4) + ti0 * 4u + {g_off}]);")
+                lines.append(f"                const half ksc1 = half(ks[(w_slot_base >> 4) + ti1 * 4u + {g_off}]), kbi1 = half(kb[(w_slot_base >> 4) + ti1 * 4u + {g_off}]);")
             else:
-                lines.append(f"                const half ksc0 = {v0_c} ? half(ks[s_slot_base + ti0 * 4u + {g_off}]) : half(0.0f), kbi0 = {v0_c} ? half(kb[s_slot_base + ti0 * 4u + {g_off}]) : half(0.0f);")
-                lines.append(f"                const half ksc1 = {v1_c} ? half(ks[s_slot_base + ti1 * 4u + {g_off}]) : half(0.0f), kbi1 = {v1_c} ? half(kb[s_slot_base + ti1 * 4u + {g_off}]) : half(0.0f);")
+                lines.append(f"                const half ksc0 = {v0_c} ? half(ks[(w_slot_base >> 4) + ti0 * 4u + {g_off}]) : half(0.0f), kbi0 = {v0_c} ? half(kb[(w_slot_base >> 4) + ti0 * 4u + {g_off}]) : half(0.0f);")
+                lines.append(f"                const half ksc1 = {v1_c} ? half(ks[(w_slot_base >> 4) + ti1 * 4u + {g_off}]) : half(0.0f), kbi1 = {v1_c} ? half(kb[(w_slot_base >> 4) + ti1 * 4u + {g_off}]) : half(0.0f);")
             for k in range(g * 8, g * 8 + 8):
                 off = k * 8
                 if all_valid:
@@ -1011,11 +1072,11 @@ def _mma_qk_half(
             g_off = f"size_t(sg * {n_groups} + {g})"
             lines.append("            {")
             if all_valid:
-                lines.append(f"                const half ksc0 = half(ks[s_slot_base + ti0 * 4u + {g_off}]), kbi0 = half(kb[s_slot_base + ti0 * 4u + {g_off}]);")
-                lines.append(f"                const half ksc1 = half(ks[s_slot_base + ti1 * 4u + {g_off}]), kbi1 = half(kb[s_slot_base + ti1 * 4u + {g_off}]);")
+                lines.append(f"                const half ksc0 = half(ks[(w_slot_base >> 3) + ti0 * 4u + {g_off}]), kbi0 = half(kb[(w_slot_base >> 3) + ti0 * 4u + {g_off}]);")
+                lines.append(f"                const half ksc1 = half(ks[(w_slot_base >> 3) + ti1 * 4u + {g_off}]), kbi1 = half(kb[(w_slot_base >> 3) + ti1 * 4u + {g_off}]);")
             else:
-                lines.append(f"                const half ksc0 = {v0_c} ? half(ks[s_slot_base + ti0 * 4u + {g_off}]) : half(0.0f), kbi0 = {v0_c} ? half(kb[s_slot_base + ti0 * 4u + {g_off}]) : half(0.0f);")
-                lines.append(f"                const half ksc1 = {v1_c} ? half(ks[s_slot_base + ti1 * 4u + {g_off}]) : half(0.0f), kbi1 = {v1_c} ? half(kb[s_slot_base + ti1 * 4u + {g_off}]) : half(0.0f);")
+                lines.append(f"                const half ksc0 = {v0_c} ? half(ks[(w_slot_base >> 3) + ti0 * 4u + {g_off}]) : half(0.0f), kbi0 = {v0_c} ? half(kb[(w_slot_base >> 3) + ti0 * 4u + {g_off}]) : half(0.0f);")
+                lines.append(f"                const half ksc1 = {v1_c} ? half(ks[(w_slot_base >> 3) + ti1 * 4u + {g_off}]) : half(0.0f), kbi1 = {v1_c} ? half(kb[(w_slot_base >> 3) + ti1 * 4u + {g_off}]) : half(0.0f);")
             for k in range(g * 8, g * 8 + 8):
                 if all_valid:
                     lines.append(f"                {{ const uint w0 = kw[wb0 + {k}u], w1 = kw[wb1 + {k}u]; km.thread_elements()[0] = metal::fma(half((w0 >> nsh) & 0xFu), ksc0, kbi0); km.thread_elements()[1] = metal::fma(half((w1 >> nsh) & 0xFu), ksc1, kbi1); simdgroup_multiply_accumulate({acc_name}, q_{k}, km, {acc_name}); }}")
@@ -1664,32 +1725,43 @@ def _mma_qk_ilp2_fast(bits: int, n_tiles: int, d_sg: int, *, is_dense: bool) -> 
             lines.append(f"            const size_t ti0_{h} = size_t(k0_{h}) * size_t(kv_heads) + size_t(kh), ti1_{h} = size_t(k1_{h}) * size_t(kv_heads) + size_t(kh);")
             lines.append(f"            const size_t wb0_{h} = ti0_{h} * 256u + size_t(sg * {d_sg} + my_row);")
             lines.append(f"            const size_t wb1_{h} = ti1_{h} * 256u + size_t(sg * {d_sg} + my_row);")
-            lines.append(f"            const half ksc0_{h} = half(ks[s_slot_base + ti0_{h} * 4u + size_t(sg)]), kbi0_{h} = half(kb[s_slot_base + ti0_{h} * 4u + size_t(sg)]);")
-            lines.append(f"            const half ksc1_{h} = half(ks[s_slot_base + ti1_{h} * 4u + size_t(sg)]), kbi1_{h} = half(kb[s_slot_base + ti1_{h} * 4u + size_t(sg)]);")
+            lines.append(f"            const half ksc0_{h} = half(ks[(w_slot_base >> 4) + ti0_{h} * 4u + size_t(sg)]), kbi0_{h} = half(kb[(w_slot_base >> 4) + ti0_{h} * 4u + size_t(sg)]);")
+            lines.append(f"            const half ksc1_{h} = half(ks[(w_slot_base >> 4) + ti1_{h} * 4u + size_t(sg)]), kbi1_{h} = half(kb[(w_slot_base >> 4) + ti1_{h} * 4u + size_t(sg)]);")
         lines.append("            simdgroup_half8x8 km;")
         for k in range(n_tiles):
             off = k * 8
             lines.append(f"            km.thread_elements()[0] = metal::fma(half(kw_u8[wb0_0 + {off}u]), ksc0_0, kbi0_0); km.thread_elements()[1] = metal::fma(half(kw_u8[wb1_0 + {off}u]), ksc1_0, kbi1_0); simdgroup_multiply_accumulate(s_acc_0, q_{k}, km, s_acc_0);")
             lines.append(f"            km.thread_elements()[0] = metal::fma(half(kw_u8[wb0_1 + {off}u]), ksc0_1, kbi0_1); km.thread_elements()[1] = metal::fma(half(kw_u8[wb1_1 + {off}u]), ksc1_1, kbi1_1); simdgroup_multiply_accumulate(s_acc_1, q_{k}, km, s_acc_1);")
     else:
+        # Part C (`fs-1wj2`): 2x `uint4` interleaved 4-bit K loads (`0 B` spill on Apple9 & Apple10).
         lines.append("            const uint nsh = uint(my_row) * 4u;")
+        lines.append("            auto kw4 = _mma_as_u32x4(kw);")
         for h in (0, 1):
             lines.append(f"            const size_t ti0_{h} = size_t(k0_{h}) * size_t(kv_heads) + size_t(kh), ti1_{h} = size_t(k1_{h}) * size_t(kv_heads) + size_t(kh);")
-            lines.append(f"            const size_t wb0_{h} = w_slot_base + ti0_{h} * 32u + size_t(sg * {d_sg // 8});")
-            lines.append(f"            const size_t wb1_{h} = w_slot_base + ti1_{h} * 32u + size_t(sg * {d_sg // 8});")
-            lines.append(f"            const half ksc0_{h} = half(ks[s_slot_base + ti0_{h} * 4u + size_t(sg)]), kbi0_{h} = half(kb[s_slot_base + ti0_{h} * 4u + size_t(sg)]);")
-            lines.append(f"            const half ksc1_{h} = half(ks[s_slot_base + ti1_{h} * 4u + size_t(sg)]), kbi1_{h} = half(kb[s_slot_base + ti1_{h} * 4u + size_t(sg)]);")
+            lines.append(f"            const size_t wb0_{h} = (w_slot_base >> 2) + ti0_{h} * 8u + size_t(sg * {d_sg // 32});")
+            lines.append(f"            const size_t wb1_{h} = (w_slot_base >> 2) + ti1_{h} * 8u + size_t(sg * {d_sg // 32});")
+            lines.append(f"            const half ksc0_{h} = half(ks[(w_slot_base >> 3) + ti0_{h} * 4u + size_t(sg)]), kbi0_{h} = half(kb[(w_slot_base >> 3) + ti0_{h} * 4u + size_t(sg)]);")
+            lines.append(f"            const half ksc1_{h} = half(ks[(w_slot_base >> 3) + ti1_{h} * 4u + size_t(sg)]), kbi1_{h} = half(kb[(w_slot_base >> 3) + ti1_{h} * 4u + size_t(sg)]);")
         lines.append("            simdgroup_half8x8 km;")
-        for k in range(n_tiles):
-            lines.append(
-                f"            {{ const uint w00 = kw[wb0_0 + {k}u], w10 = kw[wb1_0 + {k}u], w01 = kw[wb0_1 + {k}u], w11 = kw[wb1_1 + {k}u]; "
-                f"km.thread_elements()[0] = metal::fma(half((w00 >> nsh) & 0xFu), ksc0_0, kbi0_0); "
-                f"km.thread_elements()[1] = metal::fma(half((w10 >> nsh) & 0xFu), ksc1_0, kbi1_0); "
-                f"simdgroup_multiply_accumulate(s_acc_0, q_{k}, km, s_acc_0); "
-                f"km.thread_elements()[0] = metal::fma(half((w01 >> nsh) & 0xFu), ksc0_1, kbi0_1); "
-                f"km.thread_elements()[1] = metal::fma(half((w11 >> nsh) & 0xFu), ksc1_1, kbi1_1); "
-                f"simdgroup_multiply_accumulate(s_acc_1, q_{k}, km, s_acc_1); }}"
-            )
+        for j in range(n_tiles // 4):
+            lines.append(f"            {{ const uint4 w00 = kw4[wb0_0 + {j}u], w10 = kw4[wb1_0 + {j}u];")
+            for ci, comp in enumerate(("x", "y", "z", "w")):
+                k = j * 4 + ci
+                lines.append(
+                    f"              km.thread_elements()[0] = metal::fma(half((w00.{comp} >> nsh) & 0xFu), ksc0_0, kbi0_0); "
+                    f"km.thread_elements()[1] = metal::fma(half((w10.{comp} >> nsh) & 0xFu), ksc1_0, kbi1_0); "
+                    f"simdgroup_multiply_accumulate(s_acc_0, q_{k}, km, s_acc_0);"
+                )
+            lines.append("            }")
+            lines.append(f"            {{ const uint4 w01 = kw4[wb0_1 + {j}u], w11 = kw4[wb1_1 + {j}u];")
+            for ci, comp in enumerate(("x", "y", "z", "w")):
+                k = j * 4 + ci
+                lines.append(
+                    f"              km.thread_elements()[0] = metal::fma(half((w01.{comp} >> nsh) & 0xFu), ksc0_1, kbi0_1); "
+                    f"km.thread_elements()[1] = metal::fma(half((w11.{comp} >> nsh) & 0xFu), ksc1_1, kbi1_1); "
+                    f"simdgroup_multiply_accumulate(s_acc_1, q_{k}, km, s_acc_1);"
+                )
+            lines.append("            }")
     lines.append("        }")
     return "\n".join(lines)
 
@@ -1705,6 +1777,7 @@ def _mma_pv_half(
     is_dense: bool,
     dense_base: str,
     all_valid: bool,
+    has_bf16_window: bool = False,
 ) -> str:
     lines: list[str] = ["        {"]
     if not is_dense:
@@ -1735,6 +1808,47 @@ def _mma_pv_half(
             else:
                 lines.append(f"            vm.thread_elements()[0] = {v_c} ? half(v[vb_off + {off}u]) : half(0.0f); vm.thread_elements()[1] = {v_c} ? half(v[vb_off + {off + 1}u]) : half(0.0f);")
             lines.append(f"            simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k});")
+    elif has_bf16_window:
+        lines.append("            const int _sl = int(tg_w[0]); const int _se = start + _sl;")
+        lines.append("            const int _hs = int(tg_w[1]); const int _he = int(tg_w[2]);")
+        lines.append(f"            const bool _sv = ({v_c}) && (_sl > 0) && (kv >= start) && (kv < _se);")
+        lines.append(f"            const bool _hv = ({v_c}) && (!_sv) && (_he > _hs) && (kv >= _hs) && (kv < _he);")
+        lines.append(f"            const uint _mv = !({v_c}) ? 0u : (_sv ? 1u : (_hv ? 2u : 3u));")
+        lines.append("            const uint _slot_u = tg_w[3];")
+        lines.append("            const uint _kvh_u = uint(kv_heads);")
+        lines.append("            const uint _ti = uint(kv) * _kvh_u + uint(kh);")
+        lines.append(f"            const size_t _dc = size_t(sg * {d_sg} + my_col);")
+        if bits == 8:
+            lines.append(f"            const size_t _ov = (_mv == 1u) ? (size_t(_slot_u * uint(vsink_shape[1]) + uint(kv - start)) * size_t(_kvh_u) + size_t(kh)) * 256u + _dc : ((_mv == 2u) ? (size_t(_slot_u * uint(vhot_shape[1]) + uint(kv % vhot_shape[1])) * size_t(_kvh_u) + size_t(kh)) * 256u + _dc : (size_t(_ti) * 128u + size_t(sg * {d_sg // 2} + (my_col >> 1))));")
+        else:
+            lines.append("            const size_t _wsb_w = size_t(tg_w[4]) | (size_t(tg_w[5]) << 32);")
+            lines.append(f"            const size_t _ov = (_mv == 1u) ? (size_t(_slot_u * uint(vsink_shape[1]) + uint(kv - start)) * size_t(_kvh_u) + size_t(kh)) * 256u + _dc : ((_mv == 2u) ? (size_t(_slot_u * uint(vhot_shape[1]) + uint(kv % vhot_shape[1])) * size_t(_kvh_u) + size_t(kh)) * 256u + _dc : (_wsb_w + size_t(_ti) * 32u + size_t(sg * {d_sg // 8})));")
+        lines.append("            simdgroup_half8x8 vm;")
+        for g in range(n_groups):
+            g_off = f"size_t(sg * {n_groups} + {g})"
+            s_base = "(w_slot_base >> 4)" if bits == 8 else "(_wsb_w >> 3)"
+            lines.append("            {")
+            lines.append(f"                const half vsc = (_mv == 3u) ? half(vs[{s_base} + size_t(_ti) * 4u + {g_off}]) : half(0.0f), vbi = (_mv == 3u) ? half(vb[{s_base} + size_t(_ti) * 4u + {g_off}]) : half(0.0f);")
+            for k in range(g * 8, g * 8 + 8):
+                off = k * 8
+                if bits == 8:
+                    off2 = k * 4
+                    lines.append(
+                        f"                {{ half e0 = half(0.0f), e1 = half(0.0f); "
+                        f"if (_mv == 1u) {{ e0 = half(vsink[_ov + {off}u]); e1 = half(vsink[_ov + {off + 1}u]); }} "
+                        f"else if (_mv == 2u) {{ e0 = half(vhot[_ov + {off}u]); e1 = half(vhot[_ov + {off + 1}u]); }} "
+                        f"else if (_mv == 3u) {{ const uchar2 v2 = vw_u8_2[_ov + {off2}u]; e0 = metal::fma(half(v2.x), vsc, vbi); e1 = metal::fma(half(v2.y), vsc, vbi); }} "
+                        f"vm.thread_elements()[0] = e0; vm.thread_elements()[1] = e1; simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}"
+                    )
+                else:
+                    lines.append(
+                        f"                {{ half e0 = half(0.0f), e1 = half(0.0f); "
+                        f"if (_mv == 1u) {{ e0 = half(vsink[_ov + {off}u]); e1 = half(vsink[_ov + {off + 1}u]); }} "
+                        f"else if (_mv == 2u) {{ e0 = half(vhot[_ov + {off}u]); e1 = half(vhot[_ov + {off + 1}u]); }} "
+                        f"else if (_mv == 3u) {{ const uint sh = vw[_ov + {k}u] >> (uint(my_col) << 2); e0 = metal::fma(half(sh & 0xFu), vsc, vbi); e1 = metal::fma(half((sh >> 4) & 0xFu), vsc, vbi); }} "
+                        f"vm.thread_elements()[0] = e0; vm.thread_elements()[1] = e1; simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}"
+                    )
+            lines.append("            }")
     elif bits == 8:
         lines.append("            const size_t ti = size_t(kv) * size_t(kv_heads) + size_t(kh);")
         lines.append(f"            const size_t wb = ti * 128u + size_t(sg * {d_sg // 2} + (my_col >> 1));")
@@ -1743,9 +1857,9 @@ def _mma_pv_half(
             g_off = f"size_t(sg * {n_groups} + {g})"
             lines.append("            {")
             if all_valid:
-                lines.append(f"                const half vsc = half(vs[s_slot_base + ti * 4u + {g_off}]), vbi = half(vb[s_slot_base + ti * 4u + {g_off}]);")
+                lines.append(f"                const half vsc = half(vs[(w_slot_base >> 4) + ti * 4u + {g_off}]), vbi = half(vb[(w_slot_base >> 4) + ti * 4u + {g_off}]);")
             else:
-                lines.append(f"                const half vsc = {v_c} ? half(vs[s_slot_base + ti * 4u + {g_off}]) : half(0.0f), vbi = {v_c} ? half(vb[s_slot_base + ti * 4u + {g_off}]) : half(0.0f);")
+                lines.append(f"                const half vsc = {v_c} ? half(vs[(w_slot_base >> 4) + ti * 4u + {g_off}]) : half(0.0f), vbi = {v_c} ? half(vb[(w_slot_base >> 4) + ti * 4u + {g_off}]) : half(0.0f);")
             for k in range(g * 8, g * 8 + 8):
                 off2 = k * 4
                 if all_valid:
@@ -1754,22 +1868,31 @@ def _mma_pv_half(
                     lines.append(f"                {{ const uchar2 v2 = {v_c} ? vw_u8_2[wb + {off2}u] : uchar2(0); vm.thread_elements()[0] = {v_c} ? metal::fma(half(v2.x), vsc, vbi) : half(0.0f); vm.thread_elements()[1] = {v_c} ? metal::fma(half(v2.y), vsc, vbi) : half(0.0f); simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}")
             lines.append("            }")
     else:
+        # Part C (`fs-1wj2`): 128-bit `uint4` vectorized 4-bit V loads (4x fewer load instructions).
         lines.append("            const size_t ti = size_t(kv) * size_t(kv_heads) + size_t(kh);")
-        lines.append(f"            const size_t wb = w_slot_base + ti * 32u + size_t(sg * {d_sg // 8});")
+        lines.append(f"            const size_t wb4 = (w_slot_base >> 2) + ti * 8u + size_t(sg * {d_sg // 32});")
         lines.append("            const uint nsh0 = uint(my_col) * 4u;")
+        lines.append("            auto vw4 = _mma_as_u32x4(vw);")
         lines.append("            simdgroup_half8x8 vm;")
         for g in range(n_groups):
             g_off = f"size_t(sg * {n_groups} + {g})"
             lines.append("            {")
             if all_valid:
-                lines.append(f"                const half vsc = half(vs[s_slot_base + ti * 4u + {g_off}]), vbi = half(vb[s_slot_base + ti * 4u + {g_off}]);")
+                lines.append(f"                const half vsc = half(vs[(w_slot_base >> 3) + ti * 4u + {g_off}]), vbi = half(vb[(w_slot_base >> 3) + ti * 4u + {g_off}]);")
             else:
-                lines.append(f"                const half vsc = {v_c} ? half(vs[s_slot_base + ti * 4u + {g_off}]) : half(0.0f), vbi = {v_c} ? half(vb[s_slot_base + ti * 4u + {g_off}]) : half(0.0f);")
-            for k in range(g * 8, g * 8 + 8):
+                lines.append(f"                const half vsc = {v_c} ? half(vs[(w_slot_base >> 3) + ti * 4u + {g_off}]) : half(0.0f), vbi = {v_c} ? half(vb[(w_slot_base >> 3) + ti * 4u + {g_off}]) : half(0.0f);")
+            for j in range(2):
                 if all_valid:
-                    lines.append(f"                {{ const uint sh = vw[wb + {k}u] >> nsh0; vm.thread_elements()[0] = metal::fma(half(sh & 0xFu), vsc, vbi); vm.thread_elements()[1] = metal::fma(half((sh >> 4) & 0xFu), vsc, vbi); simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}")
+                    lines.append(f"                {{ const uint4 v4 = vw4[wb4 + {g * 2 + j}u];")
                 else:
-                    lines.append(f"                {{ const uint sh = ({v_c} ? vw[wb + {k}u] : 0u) >> nsh0; vm.thread_elements()[0] = {v_c} ? metal::fma(half(sh & 0xFu), vsc, vbi) : half(0.0f); vm.thread_elements()[1] = {v_c} ? metal::fma(half((sh >> 4) & 0xFu), vsc, vbi) : half(0.0f); simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}")
+                    lines.append(f"                {{ const uint4 v4 = {v_c} ? vw4[wb4 + {g * 2 + j}u] : uint4(0u);")
+                for ci, comp in enumerate(("x", "y", "z", "w")):
+                    k = g * 8 + j * 4 + ci
+                    if all_valid:
+                        lines.append(f"                  {{ const uint sh = v4.{comp} >> nsh0; vm.thread_elements()[0] = metal::fma(half(sh & 0xFu), vsc, vbi); vm.thread_elements()[1] = metal::fma(half((sh >> 4) & 0xFu), vsc, vbi); simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}")
+                    else:
+                        lines.append(f"                  {{ const uint sh = v4.{comp} >> nsh0; vm.thread_elements()[0] = {v_c} ? metal::fma(half(sh & 0xFu), vsc, vbi) : half(0.0f); vm.thread_elements()[1] = {v_c} ? metal::fma(half((sh >> 4) & 0xFu), vsc, vbi) : half(0.0f); simdgroup_multiply_accumulate(o_{k}, {p_name}, vm, o_{k}); }}")
+                lines.append("                }")
             lines.append("            }")
     lines.append("        }")
     return "\n".join(lines)
@@ -1785,13 +1908,14 @@ def _mma_tile_step(
     blk_a_name: str = "blk0",
     blk_b_name: str = "blk1",
     dense_var: str = "k0",
+    has_bf16_window: bool = False,
 ) -> str:
     d_sg = 256 // n_sg
     n_tiles = d_sg // 8
     n_halves = 1 if single_half else 2
     lines: list[str] = []
 
-    if n_sg == 4 and all_valid and n_halves == 2:
+    if n_sg == 4 and all_valid and n_halves == 2 and not has_bf16_window:
         lines.append("        simdgroup_float8x8 s_acc_0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")
         lines.append("        simdgroup_float8x8 s_acc_1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")
         lines.append(_mma_qk_ilp2_fast(bits, n_tiles, d_sg, is_dense=is_dense))
@@ -1806,7 +1930,20 @@ def _mma_tile_step(
             ba = blk_a_name if single_half else f"blk{h * 2}"
             bb = blk_b_name if single_half else f"blk{h * 2 + 1}"
             db = dense_var if h == 0 else f"({dense_var} + {h * 8})"
-            lines.append(_mma_qk_half(bits, n_tiles, d_sg, f"s_acc_{h}", ba, bb, is_dense=is_dense, dense_base=db, all_valid=all_valid))
+            lines.append(
+                _mma_qk_half(
+                    bits,
+                    n_tiles,
+                    d_sg,
+                    f"s_acc_{h}",
+                    ba,
+                    bb,
+                    is_dense=is_dense,
+                    dense_base=db,
+                    all_valid=all_valid,
+                    has_bf16_window=has_bf16_window,
+                )
+            )
         for h in range(n_halves):
             lines.append(
                 f"        Sw[buf][sg][{h * 2}][lane] = s_acc_{h}.thread_elements()[0]; "
@@ -1861,22 +1998,40 @@ def _mma_tile_step(
             f"p_mat_{h}.thread_elements()[0] = half(pv_{h * 2}); "
             f"p_mat_{h}.thread_elements()[1] = half(pv_{h * 2 + 1});"
         )
-        lines.append(_mma_pv_half(bits, n_tiles, d_sg, f"p_mat_{h}", ba, bb, is_dense=is_dense, dense_base=db, all_valid=all_valid))
+        lines.append(
+            _mma_pv_half(
+                bits,
+                n_tiles,
+                d_sg,
+                f"p_mat_{h}",
+                ba,
+                bb,
+                is_dense=is_dense,
+                dense_base=db,
+                all_valid=all_valid,
+                has_bf16_window=has_bf16_window,
+            )
+        )
     return "\n".join(lines)
 
 
-def _gqa8_mma_source(bits: int, n_sg: int) -> tuple[str, list[str]]:
-    """Build MSL source and input list for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) kernel (`fs-nje0`)."""
+def _gqa8_mma_source(bits: int, n_sg: int, has_bf16_window: bool = False) -> tuple[str, list[str]]:
+    """Build MSL source and input list for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) kernel (`fs-nje0`, `fs-1wj2`)."""
     if bits not in (16, 8, 4):
         raise ValueError(f"GQA-8 MMA kernel requires bits in (16, 8, 4), got {bits}")
     if n_sg not in (2, 4):
         raise ValueError(f"GQA-8 MMA kernel requires n_sg in (2, 4), got {n_sg}")
+    use_win = bool(has_bf16_window and bits in (4, 8))
+    if use_win and n_sg != 4:
+        raise ValueError("GQA-8 MMA BF16 window overlay requires n_sg=4")
 
     in_names = (
         ["q", "k", "v", "slots", "ends", "padding", "blocks", "scale"]
         if bits == 16
         else ["q", "kw", "ks", "kb", "vw", "vs", "vb", "slots", "ends", "padding", "blocks", "scale"]
     )
+    if use_win:
+        in_names = in_names + ["ksink", "vsink", "khot", "vhot", "sink_lens", "hot_starts", "hot_ends"]
     if n_sg == 2:
         return _gqa8_mma_sg2_source(bits), in_names
 
@@ -1904,9 +2059,75 @@ def _gqa8_mma_source(bits: int, n_sg: int) -> tuple[str, list[str]]:
         ]
     )
     sparse_fast = _mma_tile_step(bits, n_sg, is_dense=False, all_valid=True)
-    sparse_masked = _mma_tile_step(bits, n_sg, is_dense=False, all_valid=False, single_half=True, blk_a_name="mblk_a", blk_b_name="mblk_b")
+    sparse_masked = _mma_tile_step(
+        bits,
+        n_sg,
+        is_dense=False,
+        all_valid=False,
+        single_half=True,
+        blk_a_name="mblk_a",
+        blk_b_name="mblk_b",
+        has_bf16_window=use_win,
+    )
     dense_fast = _mma_tile_step(bits, n_sg, is_dense=True, all_valid=True)
-    dense_tail = _mma_tile_step(bits, n_sg, is_dense=True, all_valid=False, single_half=True, dense_var="kt")
+    dense_tail = _mma_tile_step(
+        bits,
+        n_sg,
+        is_dense=True,
+        all_valid=False,
+        single_half=True,
+        dense_var="kt",
+        has_bf16_window=use_win,
+    )
+
+    if use_win:
+        win_decls = """
+        threadgroup uint tg_w[6];
+        threadgroup half WinK[4][8][32];
+        if (sg == 0 && lane == 0) {
+            tg_w[0] = uint(sink_lens[b]);
+            tg_w[1] = uint(hot_starts[b]);
+            tg_w[2] = uint(hot_ends[b]);
+            tg_w[3] = uint(slots[b]);
+            tg_w[4] = uint(w_slot_base & 0xFFFFFFFFu);
+            tg_w[5] = uint(w_slot_base >> 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+        sparse_fast_cond = """                const bool all_pos = (blk0 >= 0 && blk1 >= 0 && blk2 >= 0 && blk3 >= 0);
+                const int _sl_c = int(tg_w[0]); const int _se_c = start + _sl_c;
+                const int _hs_c = int(tg_w[1]); const int _he_c = int(tg_w[2]);
+                const bool win_tile = all_pos && (
+                    ((_sl_c > 0) && (
+                        (start + blk0 * 4) < _se_c
+                        || (start + blk1 * 4) < _se_c
+                        || (start + blk2 * 4) < _se_c
+                        || (start + blk3 * 4) < _se_c
+                    ))
+                    || ((_he_c > _hs_c) && (
+                        ((start + blk0 * 4 + 4) > _hs_c && (start + blk0 * 4) < _he_c)
+                        || ((start + blk1 * 4 + 4) > _hs_c && (start + blk1 * 4) < _he_c)
+                        || ((start + blk2 * 4 + 4) > _hs_c && (start + blk2 * 4) < _he_c)
+                        || ((start + blk3 * 4 + 4) > _hs_c && (start + blk3 * 4) < _he_c)
+                    ))
+                );
+                if (all_pos && !win_tile)"""
+        dense_loop_body = f"""                const int _sl_c = int(tg_w[0]); const int _se_c = start + _sl_c;
+                const int _hs_c = int(tg_w[1]); const int _he_c = int(tg_w[2]);
+                const bool win_tile =
+                    ((_sl_c > 0) && ((start + k0) < _se_c))
+                    || ((_he_c > _hs_c) && ((start + k0 + 16) > _hs_c) && ((start + k0) < _he_c));
+                if (!win_tile) {{
+{dense_fast}
+                }} else {{
+                    for (int kt = k0; kt < k0 + 16; kt += 8) {{
+{dense_tail}
+                    }}
+                }}"""
+    else:
+        win_decls = ""
+        sparse_fast_cond = "                if (blk0 >= 0 && blk1 >= 0 && blk2 >= 0 && blk3 >= 0)"
+        dense_loop_body = dense_fast
 
     source = f"""
         constexpr float LOG2E = 1.44269504088896340736f;
@@ -1924,6 +2145,7 @@ def _gqa8_mma_source(bits: int, n_sg: int) -> tuple[str, list[str]]:
         const int n_valid = max(0, ends[qt] - start);
         const int complete = n_valid / 4;
         const float sc_log2 = scale[0] * LOG2E;
+{win_decls}
 
         const int qid = lane >> 2;
         const int my_row = (qid & 4) + ((lane >> 1) & 3);
@@ -1945,7 +2167,7 @@ def _gqa8_mma_source(bits: int, n_sg: int) -> tuple[str, list[str]]:
                 const int blk2 = (bi + 2 < TOPK) ? blocks[blk_row + size_t(bi + 2)] : -1;
                 const int blk3 = (bi + 3 < TOPK) ? blocks[blk_row + size_t(bi + 3)] : -1;
                 if (blk0 < 0 && blk1 < 0 && blk2 < 0 && blk3 < 0) continue;
-                if (blk0 >= 0 && blk1 >= 0 && blk2 >= 0 && blk3 >= 0) {{
+{sparse_fast_cond} {{
 {sparse_fast}
                 }} else {{
                     for (int bj = 0; bj < 4; bj += 2) {{
@@ -1960,7 +2182,7 @@ def _gqa8_mma_source(bits: int, n_sg: int) -> tuple[str, list[str]]:
         }} else {{
             int k0 = 0;
             for (; k0 + 16 <= n_valid; k0 += 16) {{
-{dense_fast}
+{dense_loop_body}
             }}
             tail_start = k0;
         }}
@@ -1974,17 +2196,55 @@ def _gqa8_mma_source(bits: int, n_sg: int) -> tuple[str, list[str]]:
     return source, in_names
 
 
-@lru_cache(maxsize=8)
-def _gqa8_mma_kernel(bits: int, n_sg: int):
-    """Cached Metal kernel for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) sparse prefill (`fs-nje0`)."""
-    source, in_names = _gqa8_mma_source(bits, n_sg)
+@lru_cache(maxsize=16)
+def _gqa8_mma_kernel(bits: int, n_sg: int, has_bf16_window: bool = False):
+    """Cached Metal kernel for `Q_TILE=1` GQA-8 `simdgroup_half8x8` (`TILE_K=16`) sparse prefill (`fs-nje0`, `fs-1wj2`)."""
+    use_win = bool(has_bf16_window and bits in (4, 8))
+    source, in_names = _gqa8_mma_source(bits, n_sg, has_bf16_window=use_win)
+    win_tag = "_win" if use_win else ""
     return mx.fast.metal_kernel(
-        name=f"qwen4_indexed_prefill_gqa8_mma_b{bits}_sg{n_sg}",
+        name=f"qwen4_indexed_prefill_gqa8_mma_b{bits}_sg{n_sg}{win_tag}",
         input_names=in_names,
         output_names=["out"],
         header=_GQA8_MMA_HEADER,
         source=source,
     )
+
+
+def _pack_bf16_window_inputs(
+    b: int,
+    h_kv: int,
+    q_dtype,
+    k_sink_bf16,
+    v_sink_bf16,
+    k_hot_bf16,
+    v_hot_bf16,
+    sink_lens,
+    hot_starts,
+    hot_ends,
+) -> list:
+    dummy_w = mx.zeros((1, 1, h_kv, 256), dtype=q_dtype)
+    zero_b = mx.zeros((b,), dtype=mx.int32)
+    ks_w = mx.contiguous(k_sink_bf16) if (k_sink_bf16 is not None and int(k_sink_bf16.shape[1]) > 0) else dummy_w
+    vs_w = mx.contiguous(v_sink_bf16) if (v_sink_bf16 is not None and int(v_sink_bf16.shape[1]) > 0) else dummy_w
+    kh_w = mx.contiguous(k_hot_bf16) if (k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0) else dummy_w
+    vh_w = mx.contiguous(v_hot_bf16) if (v_hot_bf16 is not None and int(v_hot_bf16.shape[1]) > 0) else dummy_w
+    sl_i = (
+        mx.array(sink_lens, dtype=mx.int32)
+        if (sink_lens is not None and k_sink_bf16 is not None and int(k_sink_bf16.shape[1]) > 0)
+        else zero_b
+    )
+    hs_i = (
+        mx.array(hot_starts, dtype=mx.int32)
+        if (hot_starts is not None and k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0)
+        else zero_b
+    )
+    he_i = (
+        mx.array(hot_ends, dtype=mx.int32)
+        if (hot_ends is not None and k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0)
+        else zero_b
+    )
+    return [ks_w, vs_w, kh_w, vh_w, sl_i, hs_i, he_i]
 
 
 def indexed_prefill(
@@ -2029,14 +2289,14 @@ def indexed_prefill(
             )
         )
     )
-    can_gqa8 = (
-        not use_win
-        and d == 256
+    can_gqa8_shape = (
+        d == 256
         and h_kv > 0
         and h % h_kv == 0
         and (h // h_kv) == 8
         and (selection is None or ratio == 4)
     )
+    can_gqa8 = not use_win and can_gqa8_shape
 
     bt = b * t
     blocks = mx.array([0], dtype=mx.int32)
@@ -2048,12 +2308,14 @@ def indexed_prefill(
         blocks = mx.contiguous(mx.sort(raw_blocks, axis=-1) if do_sort else raw_blocks)
         topk = int(blocks.shape[-1])
 
-    if can_gqa8:
-        eff_splits = 16 if bt <= 8 else (4 if bt <= 16 else 1)
-        if selection is not None and topk < eff_splits:
-            eff_splits = 1
-        use_splitk = eff_splits > 1
+    can_gqa8_mma = (
+        can_gqa8_shape
+        and bt >= _GQA8_MMA_MIN_BT
+        and q.dtype in (mx.bfloat16, mx.float16)
+        and (selection is None or topk > 0)
+    )
 
+    if can_gqa8 or can_gqa8_mma:
         eff_bits = (
             (4 if int(k[0].shape[3]) == 32 else 8) if bits is None else int(bits)
         ) if is_quant else 16
@@ -2070,13 +2332,16 @@ def indexed_prefill(
             else [q_c, k, v, slots_mx, ends_mx, pad_mx, blocks, scale_mx]
         )
 
-        if (
-            bt >= _GQA8_MMA_MIN_BT
-            and q.dtype in (mx.bfloat16, mx.float16)
-            and (selection is None or topk > 0)
-        ):
-            n_sg = _GQA8_MMA_NSG_BY_BITS[eff_bits]
-            out = _gqa8_mma_kernel(eff_bits, n_sg)(
+        if can_gqa8_mma:
+            n_sg = 4 if use_win else _GQA8_MMA_NSG_BY_BITS[eff_bits]
+            if use_win:
+                inputs.extend(
+                    _pack_bf16_window_inputs(
+                        b, h_kv, q.dtype, k_sink_bf16, v_sink_bf16, k_hot_bf16, v_hot_bf16, sink_lens, hot_starts, hot_ends
+                    )
+                )
+            mma_kern = _gqa8_mma_kernel(eff_bits, n_sg, has_bf16_window=True) if use_win else _gqa8_mma_kernel(eff_bits, n_sg)
+            out = mma_kern(
                 inputs=inputs,
                 template=[
                     ("T", q.dtype),
@@ -2092,6 +2357,11 @@ def indexed_prefill(
             if is_quant and use_quarot:
                 out = get_hadamard_bank(256).transform(out.reshape(b, t, h, d), inverse=True).reshape(b, t, h * d)
             return out
+
+        eff_splits = 16 if bt <= 8 else (4 if bt <= 16 else 1)
+        if selection is not None and topk < eff_splits:
+            eff_splits = 1
+        use_splitk = eff_splits > 1
 
         kern = _gqa8_quant_kernel(eff_bits, use_splitk) if is_quant else _gqa8_bf16_kernel(use_splitk)
         tmpl = [
@@ -2157,16 +2427,11 @@ def indexed_prefill(
         ]
         if use_win:
             h_kv = int(k[0].shape[2])
-            dummy_w = mx.zeros((1, 1, h_kv, 256), dtype=q.dtype)
-            zero_b = mx.zeros((b,), dtype=mx.int32)
-            ks_w = mx.contiguous(k_sink_bf16) if (k_sink_bf16 is not None and int(k_sink_bf16.shape[1]) > 0) else dummy_w
-            vs_w = mx.contiguous(v_sink_bf16) if (v_sink_bf16 is not None and int(v_sink_bf16.shape[1]) > 0) else dummy_w
-            kh_w = mx.contiguous(k_hot_bf16) if (k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0) else dummy_w
-            vh_w = mx.contiguous(v_hot_bf16) if (v_hot_bf16 is not None and int(v_hot_bf16.shape[1]) > 0) else dummy_w
-            sl_i = sink_lens.astype(mx.int32) if (sink_lens is not None and k_sink_bf16 is not None and int(k_sink_bf16.shape[1]) > 0) else zero_b
-            hs_i = hot_starts.astype(mx.int32) if (hot_starts is not None and k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0) else zero_b
-            he_i = hot_ends.astype(mx.int32) if (hot_ends is not None and k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0) else zero_b
-            inputs.extend([ks_w, vs_w, kh_w, vh_w, sl_i, hs_i, he_i])
+            inputs.extend(
+                _pack_bf16_window_inputs(
+                    b, h_kv, q.dtype, k_sink_bf16, v_sink_bf16, k_hot_bf16, v_hot_bf16, sink_lens, hot_starts, hot_ends
+                )
+            )
         out = _quant_kernel(eff_bits, has_bf16_window=use_win)(
             inputs=inputs,
             template=[

@@ -2,6 +2,8 @@
 
 Ground-truth, code-verified catalog of shipped architectural designs, custom Metal / NAX / C++17 SIMD / ANE kernels, quantization & cache codecs, CLI surfaces, environment variables, and hardware auto-triggers across all 11 packages in `Full Silicon` (`full-silicon`).
 
+For the 15 workload scenarios and the feature settings available to individual Gemma and OCR requests, see the [workload scenario inventory](WORKLOAD_SCENARIOS.md).
+
 ## Monorepo Package, CLI & Skill Index
 
 | Package | Role | CLI Entrypoints (`pyproject.toml`) | Platform Scope |
@@ -66,7 +68,7 @@ Ground-truth, code-verified catalog of shipped architectural designs, custom Met
 | `e8_fwht64_*`, `e8_quantize_3b_g64`, `e8_gather_qmm_b*`, `e8_gather_qmm_cl1152_*`, `e8_sorted_tiles_*`, `e8_nax_mpp_*`, `e8_naxtile_*`, `e8_grp_mma_*`, `e8_grp_reg_*`, `e8_fused_swiglu_fwht64_*` | `e8_lattice.py` | Apple9 (`simdgroup`) + **Apple10 NAX** (`e8_nax_mpp_*`, `e8_naxtile_*`) | Algebraic `E_8` lattice quantization, zero-spill decode QMV & CL1152 companding (`0 B` across `bf16`/`fp16`/`fp32`), fused SwiGLU+FWHT64, unified `RN=2` binary16 `half4` decode-once zero-spill sparse grouped MoE (`24/24` M4 Pro & `26/26` Base M5 `0 B` spill, `ConstDev: ok`), and grouped MMA/NAX prefill. |
 | `e8_weighted_cvp_*`, `e8_2b_wc1_c_weighted_cvp_g64`, `l5_r4_weighted_cvp_*`, `l5_r*_wcvp_dg*` | `weighted_cvp.py` | Apple9 & Apple10 | Diagonal-`H_ii` weighted CVP GPU quantizers for `E_8` and `L_5` (dual-grid / subgain support; paired with vectorized L0-ordered CPU CVP). |
 | `xort_g128_qmv_l{12,14,16}_*`, `xort_g128_dequant_l{12,14,16}_*`, `xort_viterbi_g128_l{12,14,16}` | `xor_trellis_metal.py` | Apple9 & Apple10 | Bit-sliced `2.250 bpw` XOR-Trellis (`xort_g128`) QMV decode, BF16 prefill dequant, and GPU Viterbi encoder (`L in {12, 14, 16}`). |
-| `vpack_v3_l5_r4_*`, `vpack_v3_q_fwht_pack_*`, `vpack_v3_gw1b_{4bq,1bq}_*`, `vpack_v3_pq4d_c16_*`, `vpack_v3_e8_2b_*`, `vpack_l5_r4_f4_sk*`, `vpack_v3_fp16_{maxsim,dense}_rerank_*` | `vpack_compressed.py` | Apple9 & Apple10 | `.vpack v3` GPU compressed-domain encoders, dense & MaxSim scorers (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`), and FP16 rerankers. |
+| `vpack_v3_l5_r4_*`, `vpack_v3_q_fwht_pack_*`, `vpack_v3_gw1b_{4bq,1bq}_*`, `vpack_v3_pq4d_c16_*`, `vpack_v3_e8_2b_*`, `vpack_l5_r4_f4_sk*`, `vpack_v3_fp16_{maxsim,dense}_rerank_*` | `_vpack_gw1b.py`, `_vpack_pq4d.py`, `_vpack_e8.py`, `_vpack_l5.py`, `vpack_compressed.py` | Apple9 & Apple10 | `.vpack v3` GPU compressed-domain encoders, dense & MaxSim scorers (`gw1b_fwht`, `pq4d_c16`, `e8_2b`, `l5_r4`), and FP16 rerankers. |
 | `fs_probe_stream_read_u4`, `fs_probe_stream_copy_u4`, `fs_probe_mpp_64x64_*` | `roofline.py` | Apple9 & Apple10 (MPP on Metal 4) | Empirical DRAM bandwidth (with SLC rotation) and GEMM ceiling roofline probes. |
 
 #### Cross-Platform C++17 SIMD & Native ANE

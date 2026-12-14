@@ -34,9 +34,14 @@ import numpy as np
 from . import cpu_kernels as _ck
 from ._vpack_common import (
     DEFAULT_FWHT_SEED,
+    QueryConeProjMode,
+    VALID_QUERY_CONE_PROJ_MODES,
     _cached_fwht_signs,
+    apply_query_cone_scale_cpu,
+    compute_query_cone_proj_cpu,
     fwht128x2,
     l2_normalize_f32,
+    validate_query_cone_proj,
     validate_v3_dim,
 )
 from .cpu_kernels import CpuBackendMode, rerank_dense_fp16_candidates_fast
@@ -1988,8 +1993,12 @@ def _prepare_osq_queries_cpu(
     mu_f32: np.ndarray,
     r1_f32: np.ndarray,
     r2_f32: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    """L2-normalize, center, 2-pass FWHT rotate, and compute sphere constants on pure CPU."""
+    *,
+    query_cone_proj: QueryConeProjMode = "auto",
+    mu_n2: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, np.ndarray, bool]:
+    """L2-normalize, center (with optional `alpha*(q)` cone projection), FWHT-rotate, and compute sphere constants."""
+    mode = validate_query_cone_proj(query_cone_proj)
     raw = np.asarray(queries, dtype=np.float32)
     was_1d = raw.ndim == 1
     if was_1d:
@@ -2005,28 +2014,49 @@ def _prepare_osq_queries_cpu(
             np.empty((0, d), dtype=np.float32),
             np.empty((0,), dtype=np.float32),
             was_1d,
+            np.empty((0,), dtype=np.float32),
+            False,
         )
 
     # Preserve non-finite queries so NaN propagates cleanly instead of being masked by l2_normalize_f32.
     q_bad = ~np.all(np.isfinite(raw), axis=-1)
-    q_safe = np.where(q_bad[:, None], np.float32(0.0), raw)
-    q_norm = l2_normalize_f32(q_safe)
-    q_c = q_norm - mu_f32[None, :]
-    q_rot = fwht128x2(q_c, r1_f32, r2_f32)
-    q_sq = np.einsum("ij,ij->i", q_c, q_c, dtype=np.float32)
-    q_raw_sq = np.einsum("ij,ij->i", q_norm, q_norm, dtype=np.float32)
-    offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
-    q_const = (offset - np.float32(0.5) * q_sq).astype(np.float32)
-    if bool(np.any(q_bad)):
+    has_bad = bool(q_bad.any())
+    q_safe = np.where(q_bad[:, None], np.float32(0.0), raw) if has_bad else raw
+    q_norm_safe = l2_normalize_f32(q_safe)
+    if has_bad:
+        q_norm = q_norm_safe.copy()
         q_norm[q_bad, :] = np.float32(np.nan)
+    else:
+        q_norm = q_norm_safe
+
+    q_scaled, q_const_ovr, a_safe, active, any_active = compute_query_cone_proj_cpu(
+        q_norm, mu_f32, query_cone_proj=mode, mu_n2=mu_n2
+    )
+    if not any_active:
+        q_c = q_norm_safe - mu_f32[None, :]
+        q_rot = fwht128x2(q_c, r1_f32, r2_f32)
+        q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32)
+        q_raw_sq = (q_norm_safe * q_norm_safe).sum(axis=-1, dtype=np.float32)
+        offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
+        q_const = (offset - np.float32(0.5) * q_sq).astype(np.float32)
+    else:
+        assert q_const_ovr is not None
+        q_in = np.where(q_bad[:, None], np.float32(0.0), q_scaled) if has_bad else q_scaled
+        q_c = q_in - mu_f32[None, :]
+        q_rot = fwht128x2(q_c, r1_f32, r2_f32)
+        if bool(active.all()):
+            q_const = q_const_ovr
+        else:
+            q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32)
+            q_raw_sq = (q_norm_safe * q_norm_safe).sum(axis=-1, dtype=np.float32)
+            offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
+            q_const_stock = (offset - np.float32(0.5) * q_sq).astype(np.float32)
+            q_const = np.where(active, q_const_ovr, q_const_stock).astype(np.float32)
+
+    if has_bad:
         q_rot[q_bad, :] = np.float32(np.nan)
         q_const[q_bad] = np.float32(np.nan)
-    return (
-        np.ascontiguousarray(q_norm, dtype=np.float32),
-        np.ascontiguousarray(q_rot, dtype=np.float32),
-        np.ascontiguousarray(q_const, dtype=np.float32),
-        was_1d,
-    )
+    return q_norm, q_rot, q_const, was_1d, a_safe, any_active
 
 
 @dataclass
@@ -2057,6 +2087,16 @@ class OsqIndex:
         self.dim = validate_v3_dim(self.dim)
         self.clip_sigma = _validate_clip_sigma(self.clip_sigma)
         self._r1_f32, self._r2_f32 = _cached_fwht_signs(self.dim, int(self.fwht_seed))
+        self._mu_n2_key: tuple[int, int, int] | None = None
+        self._mu_n2_f64: float = 0.0
+
+    def _mu_n2(self) -> float:
+        mu = self.mu_f32
+        key = (id(mu), int(mu.ctypes.data), int(mu.size))
+        if self._mu_n2_key != key:
+            self._mu_n2_f64 = float(np.dot(mu.astype(np.float64), mu.astype(np.float64)))
+            self._mu_n2_key = key
+        return self._mu_n2_f64
 
     @property
     def bytes_per_vec(self) -> int:
@@ -2203,10 +2243,12 @@ class OsqIndex:
         quantize_query_i8: bool = True,
         cpu_backend: CpuBackendMode | None = None,
         max_threads: int | None = None,
+        query_cone_proj: QueryConeProjMode = "auto",
     ) -> np.ndarray:
         """Compute full `[Q, N]` (or `[N]`) Stage-1 OSQ scores for `queries`."""
-        _, q_rot, q_const, was_1d = _prepare_osq_queries_cpu(
-            queries, self.mu_f32, self._r1_f32, self._r2_f32
+        mode = validate_query_cone_proj(query_cone_proj)
+        _, q_rot, q_const, was_1d, a_safe, any_active = _prepare_osq_queries_cpu(
+            queries, self.mu_f32, self._r1_f32, self._r2_f32, query_cone_proj=mode, mu_n2=self._mu_n2()
         )
         bs = self._resolve_filter_bitset(allow_ids, allow_mask, allow_bitset)
         backend = self.cpu_backend if cpu_backend is None else cpu_backend
@@ -2233,6 +2275,7 @@ class OsqIndex:
                 cpu_backend=backend,
                 max_threads=threads,
             )
+        sc = apply_query_cone_scale_cpu(sc, a_safe, any_active)
         return sc[0] if was_1d else sc
 
     def search_dense(
@@ -2249,8 +2292,10 @@ class OsqIndex:
         quantize_query_i8: bool = True,
         cpu_backend: CpuBackendMode | None = None,
         max_threads: int | None = None,
+        query_cone_proj: QueryConeProjMode = "auto",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search dense OSQ index returning `(indices, scores)` sorted by descending score then ascending ID."""
+        mode = validate_query_cone_proj(query_cone_proj)
         if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or int(k) <= 0:
             raise ValueError(f"k must be a positive integer, got {k!r}")
         eff_k = int(k)
@@ -2262,8 +2307,8 @@ class OsqIndex:
             ):
                 raise ValueError(f"rerank_top_r must be a non-negative integer or None, got {rerank_top_r!r}")
 
-        q_norm, q_rot, q_const, was_1d = _prepare_osq_queries_cpu(
-            queries, self.mu_f32, self._r1_f32, self._r2_f32
+        q_norm, q_rot, q_const, was_1d, a_safe, any_active = _prepare_osq_queries_cpu(
+            queries, self.mu_f32, self._r1_f32, self._r2_f32, query_cone_proj=mode, mu_n2=self._mu_n2()
         )
         bs = self._resolve_filter_bitset(allow_ids, allow_mask, allow_bitset)
         backend = self.cpu_backend if cpu_backend is None else cpu_backend
@@ -2320,7 +2365,7 @@ class OsqIndex:
                 max_threads=threads,
             )
         else:
-            top_ids, top_scores = cand_ids, cand_scores
+            top_ids, top_scores = cand_ids, apply_query_cone_scale_cpu(cand_scores, a_safe, any_active)
 
         return (top_ids[0], top_scores[0]) if was_1d else (top_ids, top_scores)
 
@@ -2332,7 +2377,9 @@ __all__ = [
     "OSQ_4B_DEFAULT_CLIP_SIGMA",
     "OsqCodec",
     "OsqIndex",
+    "QueryConeProjMode",
     "VALID_OSQ_CODECS",
+    "VALID_QUERY_CONE_PROJ_MODES",
     "encode_osq_2b",
     "encode_osq_4b",
     "pack_osq_2b_fastscan_blocks",
@@ -2344,4 +2391,5 @@ __all__ = [
     "topk_osq_4b_fast",
     "unpack_osq_2b_fastscan_blocks",
     "unpack_osq_4b_sdot_codes",
+    "validate_query_cone_proj",
 ]

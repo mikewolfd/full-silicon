@@ -12,6 +12,21 @@ import numpy as np
 VPackV3Codec = Literal["gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4", "e8q_c4"]
 VALID_VPACK_V3_CODECS: frozenset[str] = frozenset(get_args(VPackV3Codec))
 DCNegAgg = Literal["sum", "mean", "max"]
+QueryConeProjMode = Literal["auto", "off"]
+VALID_QUERY_CONE_PROJ_MODES: frozenset[str] = frozenset(get_args(QueryConeProjMode))
+
+QUERY_CONE_PROJ_MU_N2_MIN: float = 1e-4
+QUERY_CONE_PROJ_DEADBAND: float = 0.05
+QUERY_CONE_PROJ_ALPHA_MIN: float = 0.15
+QUERY_CONE_PROJ_ALPHA_MAX: float = 2.0
+
+_CONE_SENTINEL_GUARD_F32 = np.float32(-1e29)
+_CONE_ONES_1_F32 = np.ones((1,), dtype=np.float32)
+_CONE_ONES_1_F32.setflags(write=False)
+_CONE_FALSE_1_BOOL = np.zeros((1,), dtype=np.bool_)
+_CONE_FALSE_1_BOOL.setflags(write=False)
+_CONE_TRUE_1_BOOL = np.ones((1,), dtype=np.bool_)
+_CONE_TRUE_1_BOOL.setflags(write=False)
 
 DEFAULT_FWHT_SEED: int = 2026
 _MAXSIM_METAL_SCRATCH_CAP_BYTES: int = 64 * 1024 * 1024  # 64 MiB hard cap (fs-pr2h H3 / fs-ux5e)
@@ -107,6 +122,122 @@ def l2_normalize_f32(vecs: np.ndarray) -> np.ndarray:
         np.where(norms > 1e-12, f32 / np.maximum(norms, 1e-12), np.float32(0.0)),
         dtype=np.float32,
     )
+
+
+def validate_query_cone_proj(query_cone_proj: str) -> QueryConeProjMode:
+    """Validate dense query-time orthogonal cone projection mode (`'auto'` or `'off'`)."""
+    if type(query_cone_proj) is not str or query_cone_proj not in VALID_QUERY_CONE_PROJ_MODES:
+        raise ValueError(
+            f"Unsupported query_cone_proj {query_cone_proj!r}; expected one of {sorted(VALID_QUERY_CONE_PROJ_MODES)}"
+        )
+    return query_cone_proj  # type: ignore[return-value]
+
+
+def compute_query_cone_proj_cpu(
+    q_norm: np.ndarray,
+    mu_f32: np.ndarray,
+    *,
+    query_cone_proj: QueryConeProjMode = "auto",
+    mu_n2: float | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, bool]:
+    """Compute zero-byte query-time orthogonal cone projection parameters (`fs-1e93`).
+
+    For unit queries `||q|| = 1` and corpus mean `mu` (`||mu||^2 > 1e-4`), applies:
+        a_raw = (q @ mu) / ||mu||^2
+        active = (||mu||^2 > 1e-4) & finite(q) & (||q||^2 >= 1e-12) & (|a_raw - 1.0| > 0.05)
+        a_safe = clip(a_raw, 0.15, 2.0) when active else 1.0
+        q_scaled = q / a_safe when active else q
+        q_const_override = (q @ mu) / a_safe + 0.5 * (1.0 - ||mu||^2) when active
+
+    Returns `(q_scaled, q_const_override_or_None, a_safe, active, any_active)`.
+    When `any_active` is False, callers run the bit-identical stock formula with zero overhead.
+    """
+    mode = validate_query_cone_proj(query_cone_proj)
+    q_n = int(q_norm.shape[0])
+    if mode == "off" or q_n == 0:
+        if q_n == 1:
+            return q_norm, None, _CONE_ONES_1_F32, _CONE_FALSE_1_BOOL, False
+        return q_norm, None, np.ones((q_n,), dtype=np.float32), np.zeros((q_n,), dtype=np.bool_), False
+    eff_mu_n2 = (
+        float(np.dot(mu_f32.astype(np.float64), mu_f32.astype(np.float64)))
+        if mu_n2 is None
+        else float(mu_n2)
+    )
+    if not math.isfinite(eff_mu_n2) or eff_mu_n2 <= QUERY_CONE_PROJ_MU_N2_MIN:
+        if q_n == 1:
+            return q_norm, None, _CONE_ONES_1_F32, _CONE_FALSE_1_BOOL, False
+        return q_norm, None, np.ones((q_n,), dtype=np.float32), np.zeros((q_n,), dtype=np.bool_), False
+
+    # Fast scalar path for B=1 avoids NumPy array-dispatch overhead (~10 us -> ~1 us).
+    if q_n == 1:
+        q0 = q_norm[0]
+        q_raw_sq_s = float(np.dot(q0, q0))
+        if not math.isfinite(q_raw_sq_s) or q_raw_sq_s < 1e-12:
+            return q_norm, None, _CONE_ONES_1_F32, _CONE_FALSE_1_BOOL, False
+        q_dot_mu_s = float(np.dot(q0, mu_f32))
+        a_raw_s = q_dot_mu_s / eff_mu_n2
+        if abs(a_raw_s - 1.0) <= QUERY_CONE_PROJ_DEADBAND:
+            return q_norm, None, _CONE_ONES_1_F32, _CONE_FALSE_1_BOOL, False
+        if a_raw_s < QUERY_CONE_PROJ_ALPHA_MIN:
+            a_val = QUERY_CONE_PROJ_ALPHA_MIN
+        elif a_raw_s > QUERY_CONE_PROJ_ALPHA_MAX:
+            a_val = QUERY_CONE_PROJ_ALPHA_MAX
+        else:
+            a_val = a_raw_s
+        a_f32 = float(np.float32(a_val))
+        q_scaled = q_norm * np.float32(1.0 / a_f32)
+        q_const_val = q_dot_mu_s / a_f32 + 0.5 * (1.0 - eff_mu_n2)
+        return (
+            q_scaled,
+            np.array([q_const_val], dtype=np.float32),
+            np.array([a_f32], dtype=np.float32),
+            _CONE_TRUE_1_BOOL,
+            True,
+        )
+
+    q_raw_sq = (q_norm * q_norm).sum(axis=-1, dtype=np.float32)
+    q_bad = ~np.isfinite(q_raw_sq)
+    q_safe = np.where(q_bad[:, None], np.float32(0.0), q_norm) if bool(q_bad.any()) else q_norm
+    q_dot_mu = np.matmul(q_safe, mu_f32).astype(np.float64)
+    a_raw = q_dot_mu / eff_mu_n2
+    active = (
+        (~q_bad)
+        & (q_raw_sq >= np.float32(1e-12))
+        & (np.abs(a_raw - 1.0) > QUERY_CONE_PROJ_DEADBAND)
+    )
+    if not bool(active.any()):
+        return q_norm, None, np.ones((q_n,), dtype=np.float32), active, False
+
+    a_clipped = np.clip(a_raw, QUERY_CONE_PROJ_ALPHA_MIN, QUERY_CONE_PROJ_ALPHA_MAX)
+    a_safe = np.where(active, a_clipped, 1.0).astype(np.float32)
+    half_rem = 0.5 * (1.0 - eff_mu_n2)
+    if bool(active.all()):
+        inv_a = (np.float32(1.0) / a_safe)[:, None]
+        q_scaled = q_safe * inv_a
+        q_const_override = (q_dot_mu / a_safe.astype(np.float64) + half_rem).astype(np.float32)
+    else:
+        q_scaled = np.ascontiguousarray(q_norm, dtype=np.float32).copy()
+        q_scaled[active] = q_safe[active] * (np.float32(1.0) / a_safe[active])[:, None]
+        q_const_override = np.zeros((q_n,), dtype=np.float32)
+        q_const_override[active] = (
+            q_dot_mu[active] / a_safe[active].astype(np.float64) + half_rem
+        ).astype(np.float32)
+    return q_scaled, q_const_override, a_safe, active, True
+
+
+def apply_query_cone_scale_cpu(
+    scores: np.ndarray,
+    a_safe: np.ndarray,
+    any_active: bool,
+) -> np.ndarray:
+    """Multiply finite unmasked Stage-1 scores by `a_safe > 0`, preserving `-1e30` sentinels, `0.0`, and `NaN`."""
+    if not any_active or scores.size == 0:
+        return scores
+    if a_safe.size == 1:
+        a0 = a_safe[0]
+        return np.where(scores <= _CONE_SENTINEL_GUARD_F32, scores, scores * a0)
+    a_b = a_safe[:, None] if scores.ndim == 2 else a_safe
+    return np.where(scores <= _CONE_SENTINEL_GUARD_F32, scores, scores * a_b)
 
 
 # ---------------------------------------------------------------------------

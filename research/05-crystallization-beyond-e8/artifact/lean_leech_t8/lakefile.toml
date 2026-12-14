@@ -20,6 +20,9 @@ name = "LeechT8Core"
 name = "LeechT8Defs"
 
 [[lean_lib]]
+name = "LeechT8EnvelopesProof"
+
+[[lean_lib]]
 name = "LeechT8BurnsideData"
 
 [[lean_lib]]

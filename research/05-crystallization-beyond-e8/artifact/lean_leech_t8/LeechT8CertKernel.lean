@@ -4,15 +4,14 @@
   Pure-`Init` (ZERO Mathlib imports!) exact-integer & pure-`Nat` GMP-accelerated verifier
   for Paper #5 Leech Lattice `Λ₂₄` `T₈` exterior orbit certificates (`600 × 600` SOS matrices):
     1. Flat O(1)-access containers `Vec24`, `Vec25` and pure-`Nat` signed pairs `P2`.
-    2. Balanced binary tree `BTree α d` and pure-`Nat` 6-channel SWAR Walsh-Hadamard transform
-       `fwhtTreeP2` (40-bit channels, zero carries, O(d) recursion depth for `d = 6` octads
-       and `d = 11` half-Golay codewords).
-    3. Exact Golay-FWHT base tensor assembler (`assembleLeechBaseFWHT`) covering all 98,280
-       vectors of `R₄⁺` (`552` Shape-1 + `759 × 64` Shape-2 + `2048 × 24` Shape-3), with
-       compositional slice splitting for bounded kernel RSS.
-    4. Exact pure-`Nat` block-Kronecker `Nat.mul` Cholesky-Gershgorin verifier for `600 × 600`
+    2. Balanced binary tree `BTree α d` and verified standalone pure-`Nat` 6-channel SWAR
+       Walsh-Hadamard transform helper `fwhtTreeP2` (`fwhtTreeP2_get_toInt`, 40-bit channels,
+       zero carries, O(d) recursion depth); note that `checkLeechOrbitNat` consumes a
+       precomputed `PackedBase` verified against `BaseMomentsExact` rather than running
+       FWHT inside the kernel.
+    3. Exact pure-`Nat` block-Kronecker `Nat.mul` Cholesky-Gershgorin verifier for `600 × 600`
        exact-integer matrices `H600` (closed-form `A`, `(sNum, gNum, alNum)`, `DSBox`,
-       15-bit packed upper-triangular `R`, 40-bit Kronecker lanes, zero `Int`s inside the
+       15-bit packed upper-triangular `R`, 42-bit Kronecker lanes, zero `Int`s inside the
        `600 × 600` hot loop!), plus zero-axiom compositional row-band closure theorems.
 
   ZERO `Array.set!`, ZERO `Nat.xor`, ZERO `WellFounded.fix`, ZERO `native_decide`, ZERO `unsafe`.

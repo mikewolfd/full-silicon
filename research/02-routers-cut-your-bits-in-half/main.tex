@@ -9,12 +9,50 @@
 \usepackage{graphicx}
 \usepackage{enumitem}
 \usepackage{xcolor}
-\usepackage{pgfplots}
-\pgfplotsset{compat=1.18}
-\usepgfplotslibrary{groupplots,fillbetween}
-\usetikzlibrary{arrows.meta,plotmarks}
 \usepackage[numbers,sort&compress]{natbib}
 \usepackage[colorlinks=true,citecolor=blue!60!black,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+% --- Okabe-Ito Palette & Semantic Macros (from fs_macros.tex) ---
+\definecolor{fsBlue}{HTML}{0072B2}
+\definecolor{fsVermillion}{HTML}{D55E00}
+\definecolor{fsGreen}{HTML}{009E73}
+\definecolor{fsAmber}{HTML}{E69F00}
+\definecolor{fsGray}{HTML}{6E6E6E}
+\definecolor{fsComment}{HTML}{1B5E8A}
+\newcommand{\textgray}[1]{\textcolor{fsGray}{#1}}
+\newcommand{\ours}[1]{\textcolor{fsBlue}{\textbf{#1}}}
+\newcommand{\best}[1]{\textbf{#1}}
+\newcommand{\second}[1]{\underline{#1}}
+\newcommand{\algcomment}[1]{\hfill{\footnotesize\ttfamily\textcolor{fsComment}{// #1}}}
+\newcommand{\algkw}[1]{\textbf{#1}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+
+\newenvironment{proofsketch}{%
+  \par\noindent\textit{Proof sketch.}\ \ignorespaces
+}{%
+  \hfill$\square$\par\medskip
+}
+
+\newcounter{fsalg}
+\newenvironment{fsalgorithm}[1]{%
+  \refstepcounter{fsalg}%
+  \begin{figure}[t!]%
+  \centering
+  \noindent\rule{\linewidth}{0.9pt}\par\vspace{2pt}%
+  \noindent\textbf{Algorithm~\thefsalg:} #1\par\vspace{2pt}%
+  \noindent\rule{\linewidth}{0.4pt}\par\vspace{2pt}%
+  \begin{minipage}{\linewidth}%
+}{%
+  \end{minipage}\par\vspace{2pt}%
+  \noindent\rule{\linewidth}{0.9pt}%
+  \end{figure}%
+}
+
+% Pre-compiled cropped vector PGFPlots figure paths (avoids raw underscore in document body)
+\newcommand{\FigOnePath}{figures/fig1_moe_flip_and_depth.pdf}
+\newcommand{\FigTwoPath}{figures/fig2_zipf_metal_pareto.pdf}
+\newcommand{\FigThreePath}{figures/fig3_qwen35_math500_cot.pdf}
+\newcommand{\FigFourPath}{figures/fig4_bf16_awq_qwen4_n50.pdf}
 
 \newtheorem{theorem}{Theorem}
 \newtheorem{lemma}{Lemma}
@@ -47,7 +85,7 @@
 \newcommand{\cS}{\mathcal{S}}
 \newcommand{\fitwidth}[1]{\resizebox{\linewidth}{!}{#1}}
 
-\title{\textbf{Routers Cut Your Bits in Half:\\Non-Regular 3\,dB/bit Quantization and Forking-Token Calibration for Reasoning MoEs}}
+\title{\textbf{Routers Cut Your Bits in Half:\\$3\,\mathrm{dB/bit}$ Quantization and Forking-Token Calibration for MoEs}}
 
 \author{
   Michael Deeb\thanks{\raggedright TealWolf Consulting LLC, Washington, DC. Email: \texttt{Michael.deeb@tealwolf.consulting} \,$\cdot$\, GitHub: \href{https://github.com/mikewolfd}{\texttt{github.com/mikewolfd}} \,$\cdot$\, LinkedIn: \href{https://www.linkedin.com/in/michael-deeb}{\texttt{linkedin.com/in/michael-deeb}}. Code, Metal kernels, and receipts: \href{https://github.com/mikewolfd/fast-silicon/tree/main/research/02-routers-cut-your-bits-in-half}{\texttt{github.com/\allowbreak mikewolfd/\allowbreak fast-silicon/\allowbreak tree/\allowbreak main/\allowbreak research/\allowbreak 02-routers-cut-your-bits-in-half}}. Research conducted with AI assistance from Gemini Neon xHigh and Fable 5.2 Max; see Acknowledgments and AI-Assistance Disclosure.}
@@ -58,16 +96,15 @@
 \maketitle
 
 \begin{abstract}
-Shrinking modern reasoning and Mixture-of-Experts (MoE) language models to 3 bits cuts memory dramatically, but silently breaks accuracy because tiny rounding errors flip expert routing decisions twice as fast as classical quantization theory predicts.
-We prove the exact mathematical cause and deliver a $6\text{--}12$\,s calibration pass plus a zero-sync mixed-precision GPU kernel that preserves 4-bit reasoning quality at near-3-bit memory and full decoding speed---stacking directly on top of AWQ and GPTQ.
-
-Across \texttt{Qwen4-35B-A3B} (40L, 256E, Top-8), \texttt{Qwen3.5-4B} (32L), and true unquantized \texttt{BF16} Google \texttt{Gemma-4-E2B} (35L, 262K vocab):
-(1) Composing the sharp Hellinger--KL constant of Sason and Verd\'u with Fisher--Rao chord energy $E_F$ replaces vacuous smooth $C^2$ bounds ($\ge 10^{13}$\,nats under RMSNorm singularities) with a \emph{singularity-free chord bound} ($2.09\times$ exact KL at 3 bits; $1.24\times$ via exact \texttt{mx.jvp} on true-\texttt{BF16} \texttt{Gemma-4} at 6 bits), paired with Hilbert Efron--Stein additivity and exact discrete KKT allocation.
-(2) We prove a \emph{tight two-sided $\Theta(2^{-R})$ ($3\,\mathrm{dB/bit}$) MoE router-flip law}, explaining measured $6.09$ vs.\ $3.18\,\mathrm{dB/bit}$ slopes, the $29.65\%$ \texttt{BF16} tie cliff, and $0.062\times$ sub-additive flip saturation.
-(3) We prove a \emph{forking-token CoT inflation cliff} at $q_{\mathrm{crit}} = 1-(2p_{\mathrm{detect}})^{-1}$, operationalized into a $6\text{--}12$\,s $O(V)$ Hutchinson KKT calibrator and storage-constrained Per-Expert Zipf KKT.
-On \texttt{Qwen4-35B-A3B}, zero-sync mixed-bit Metal \texttt{gather\_qmm} ($0.993\times$ $B{=}1$, $0.768\times$ $B{=}8$ Zipf vs.\ MLX \texttt{Q3}) decodes \texttt{oQ3.2e} ($16.57$\,GiB) at $62.51$\,tok/s zero-swap ($62.80$ mirror) with $2.73\times$ lower KL and $74.0\%$ balanced \texttt{MATH-500}; fused \texttt{FP32} routing ($0\%$ ties) runs at $60.06$\,tok/s zero-swap (within $1.0\%$ of \texttt{oQ4e} $60.64$) with $2.94\times$ tie-invariant KL reduction and $66.7\%$ 45-prompt verbatim match.
-On \texttt{Qwen3.5-4B}, Hutchinson KKT matches 4-bit \texttt{MATH-500} Pass@1 ($84\%$ vs.\ $74\%$).
-On true-\texttt{BF16} \texttt{Gemma-4-E2B}, our $6.2$\,s probe tracks the $L_{5\text{--}14}$ KV-sharing bottleneck ($\mathrm{Spearman}=+0.958$), and KKT stacks multiplicatively on AWQ and GPTQ ($1.85\times$ on \texttt{Gemma-4} GPTQ, $1.65\times$ on \texttt{Qwen3.5} GPTQ; $2.68\text{--}3.62\times$ total cut vs.\ RTN 3-bit). We also falsify symmetric boundary heuristics, kurtosis proxies, and late-layer eigenbasis shaping. Finally, we machine-check $20$ core theorems spanning Theorems~\ref{thm:singularity_free_rd}--\ref{thm:cot_inflation} and Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2} in pure-kernel Lean~4.36 (\texttt{artifact/lean/}, zero \texttt{sorry}, zero \texttt{native\_decide}, \texttt{leanchecker-paranoid} and blind-referee verified).
+Compressing reasoning and Mixture-of-Experts (MoE) language models to 3 bits cuts memory sharply, yet accuracy drops far faster than classical $C^2$ quantization theory predicts.
+Uniform-ball Taylor remainders blow up at RMSNorm singularities.
+Meanwhile, discrete Top-$k$ routing turns $O(2^{-R})$ weight errors across continuous margins into $\Theta(2^{-R})$ ($3\,\mathrm{dB/bit}$) expert swaps instead of smooth $6\,\mathrm{dB/bit}$ decay.
+We resolve both failures with a \emph{singularity-free Fisher--Rao chord bound}, a tight two-sided $3\,\mathrm{dB/bit}$ router-flip law (separating intrinsic flips from \texttt{BF16} tie cliffs and multi-layer saturation), and a forking-token CoT inflation cliff at $q_{\mathrm{crit}} = 1-(2p_{\mathrm{detect}})^{-1}$.
+This theory yields a $6\text{--}12$\,s $O(V)$ output-hook Hutchinson KKT calibrator (\texttt{FP32} logit seed and outer-product accumulation over \texttt{BF16} hooks), Per-Expert Zipf KKT, and zero-sync mixed-bit Metal kernels.
+Our chord bound collapses synthetic PreNorm vacuity from $\ge 1.84\times 10^{13}$\,nats to $2.09\times$ exact KL, and certifies $1.24\times$ exact KL at 6 bits on true-\texttt{BF16} Google \texttt{Gemma-4-E2B}.
+On \texttt{Qwen4-35B-A3B}, \texttt{oQ3.2e} ($16.6$\,GiB) cuts KL $2.73\text{--}2.94\times$ and preserves $74.0\%$ \texttt{MATH-500} at $62.8$\,tok/s ($60.1$\,tok/s with fused \texttt{FP32} routing).
+On \texttt{Qwen3.5-4B} and \texttt{Gemma-4-E2B}, KKT matches 4-bit \texttt{MATH-500} ($84\%$) and compounds with AWQ and GPTQ ($2.68\text{--}3.62\times$ KL cut vs.\ 3-bit RTN).
+Twenty finite-context and deterministic algebraic declarations are verified in pure-kernel Lean~4 alongside four honest negative results.
 \end{abstract}
 
 % ============================================================================
@@ -75,29 +112,52 @@ On true-\texttt{BF16} \texttt{Gemma-4-E2B}, our $6.2$\,s probe tracks the $L_{5\
 \label{sec:intro}
 % ============================================================================
 
-Compressing reasoning LLMs and sparse Mixture-of-Experts (MoE) checkpoints to 3--4 bits~\citep{frantar2023gptq,lin2024awq,dettmers2024spqr,ashkboos2024quarot,tseng2024quipsharp,frantar2024qmoe} still relies on local $C^2$ Taylor theory~\citep{gray1998quantization}, which predicts smooth $O(2^{-2R})$ ($6.02\,\mathrm{dB/bit}$) KL decay with an $O(\|\Delta\theta\|_2^3)$ uniform-ball remainder. On modern checkpoints, this breaks in three ways:
-(i) \textbf{RMSNorm singularities} sit $12\times$ inside realistic 3-bit balls ($\|\Delta W_{\mathrm{adv}}\|_F=1.655\ll 20.59=\|\Delta\theta_{3\mathrm{b}}\|_2$), exploding uniform-ball remainders past $10^{13}$\,nats;
-(ii) \textbf{discrete Top-$k$ MoE routing} converts $O(2^{-R})$ perturbations across positive margin density $f_{\mathrm{gap}}(0^+)>0$ into $\Omega(1)$ expert swaps with probability $\Theta(2^{-R})$ ($3\,\mathrm{dB/bit}$), compounded on \texttt{Qwen4-35B-A3B} by a universal 1-ULP \texttt{BF16} tie cliff ($29.65\%$ exact ties) and $0.062\times$ sub-additive flip saturation; and
-(iii) \textbf{forking-token CoT dynamics} reconcile minimal W4A16 bloat~\citep{liu2025quantizationhurts} with severe 3-bit hesitation~\citep{lotfi2026overthink,lian2026inflates} via an exact backtracking phase transition driven by high-entropy forks~\citep{wang2025beyond8020}.
+Post-training quantization (PTQ) of reasoning LLMs and sparse Mixture-of-Experts (MoE) models to 3--4 bits~\citep{frantar2023gptq,lin2024awq,dettmers2024spqr,ashkboos2024quarot,tseng2024quipsharp,frantar2024qmoe} still relies on local $C^2$ Taylor theory~\citep{gray1998quantization}.
+Classical theory predicts smooth $O(2^{-2R})$ ($6.02\,\mathrm{dB/bit}$) KL decay with an $O(\|\Delta\theta\|_2^3)$ uniform-ball remainder.
+In modern transformers, this picture breaks in three structural ways.
+
+First, \textbf{RMSNorm singularities} sit $12\times$ inside realistic 3-bit parameter balls on a synthetic 40-layer PreNorm testbed ($\|\Delta W_{\mathrm{adv}}\|_F=1.655\ll 20.59=\|\Delta\theta_{3\mathrm{b}}\|_2$), blowing up uniform-ball remainders past $1.84\times 10^{13}$\,nats.
+Our chord bound collapses this blow-up to $2.09\times$ exact KL and certifies finite bounds on real checkpoints: $17.3\times$ on true-\texttt{BF16} \texttt{Gemma-4-E2B} and $98.0\times$ on \texttt{Qwen3.5-4B} at 3 bits, tightening to $1.24\times$ at 6 bits on \texttt{Gemma-4-E2B}.
+Second, \textbf{discrete Top-$k$ MoE routing} converts $O(2^{-R})$ perturbations across continuous tie-free margins ($f_{\mathrm{gap}}(0^+)>0$) into $\Omega(1)$ expert swaps with probability $\Theta(2^{-R})$ ($3\,\mathrm{dB/bit}$; Figure~\ref{fig:moe_flip_depth}a).
+Real \texttt{Qwen4-35B-A3B} checkpoints add two effects outside continuous no-tie hypothesis (A1): a 1-ULP \texttt{BF16} exact-tie cliff ($29.65\%$ exact ties, removed by \texttt{FP32} routing) and $0.062\times$ sub-additive joint-flip saturation across 40 coupled layers (Figure~\ref{fig:moe_flip_depth}b).
+Third, \textbf{forking-token CoT dynamics} reconcile mild W4A16 bloat~\citep{liu2025quantizationhurts} with severe 3-bit hesitation~\citep{lotfi2026overthink,lian2026inflates} through an exact backtracking phase transition driven by high-entropy forks~\citep{wang2025beyond8020}.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{\FigOnePath}
+\caption{\textbf{MoE routers cut bit-rate decay in half and invert single-layer depth profiles on \texttt{Qwen4-35B-A3B}.}
+\textbf{Left (a):} On $L_{36\text{--}39}$ ($R\in\{2,3,4,6\}$), teacher-forced $\KL_{\mathrm{frozen}}$ decays at $-2.024$ ($6.09\,\mathrm{dB/bit}$) while flip excess $\KL_{\mathrm{flip}}$ decays at $-1.055$ ($3.18\,\mathrm{dB/bit}$), matching Theorem~\ref{thm:moe_two_sided} and lifting flip share from $4.7\%$ to $45.7\%$.
+\textbf{Right (b):} Single-layer 3-bit RTN $\KL_{\mathrm{free}}$ peaks at $L_1$ via cascading tie-cliff flips, anti-correlating ($\rho=-0.399$) with additive $\KL_{\mathrm{frozen}}$ (peaking at $L_{19\text{--}31}$) because joint flips saturate at $0.062\times$ their single-layer sum.}
+\label{fig:moe_flip_depth}
+\end{figure*}
 
 \paragraph{Contributions.}
-\begin{itemize}[leftmargin=*,itemsep=0.5pt]
-  \item \textbf{Singularity-Free Functional RD (Thm.~\ref{thm:singularity_free_rd}, \S\ref{sec:singularity_free_rd}):} Fisher--Rao chord bound via \citet[Thm.~9]{sason2016fdivergence}, Hilbert Efron--Stein additivity, discrete KKT optimality, and PreNorm depth pullback theory.
-  \item \textbf{Tight Two-Sided $3\,\mathrm{dB/bit}$ MoE Flip Law (Thm.~\ref{thm:moe_two_sided}, \S\ref{sec:moe_router_flips}):} Matching non-asymptotic $\Omega(2^{-R})$/$O(2^{-R})$ bounds and exact limit constant $C_{\mathrm{asymp}}$.
-  \item \textbf{CoT Inflation Phase Transition \& Fast Calibrators (Thm.~\ref{thm:cot_inflation}, \S\ref{sec:cot_and_algs}):} Exact backtracking cliff $q_{\mathrm{crit}}=1-(2p_{\mathrm{detect}})^{-1}$, $6\text{--}12$\,s $O(V)$ \texttt{FP32}-hook Hutchinson KKT, and storage-constrained Per-Expert Zipf KKT.
-  \item \textbf{Cross-Architecture Validation \& Zero-Sync Metal Dispatch (\S\ref{sec:experiments}):} End-to-end validation on \texttt{Qwen4-35B-A3B}, \texttt{Qwen3.5-4B}, and true-\texttt{BF16} Google \texttt{Gemma-4-E2B} (including AWQ/GPTQ orthogonality, fused \texttt{FP32} routing, and four honest negative results).
-  \item \textbf{Pure-Kernel Lean~4.36 Formalization (Appendix~\ref{app:lean4_verification}):} $20/20$ frozen core theorems across Theorems~\ref{thm:singularity_free_rd}--\ref{thm:cot_inflation} and Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2} verified in \texttt{artifact/lean/Thm4D1Proofs.lean} (\texttt{leanprover/lean4:v4.36.0}, zero \texttt{sorry}/\texttt{native\_decide}/custom axioms, \texttt{leanchecker-paranoid} PASS, $20/20$ opaque-conclusion vacuity PASS, and comment-stripped blind-referee ACCEPT with $0$ P0 / $0$ P1 findings).
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Singularity-Free Functional RD (Thm.~\ref{thm:singularity_free_rd}, \S\ref{sec:singularity_free_rd}):} We prove a Fisher--Rao chord bound via \citet[Thm.~9]{sason2016fdivergence}, Hilbert Efron--Stein additivity, discrete KKT optimality, and PreNorm depth pullback laws.
+  \item \textbf{Tight Two-Sided $3\,\mathrm{dB/bit}$ MoE Flip Law (Thm.~\ref{thm:moe_two_sided}, \S\ref{sec:moe_router_flips}):} We derive matching non-asymptotic $\Omega(2^{-R})$ and $O(2^{-R})$ bounds with exact limit constant $C_{\mathrm{asymp}}$ under continuous no-tie margins.
+  \item \textbf{CoT Inflation Cliff \& Fast Calibrators (Thm.~\ref{thm:cot_inflation}, Alg.~\ref{alg:hutch_zipf}, \S\ref{sec:cot_and_algs}):} We prove the backtracking cliff $q_{\mathrm{crit}}=1-(2p_{\mathrm{detect}})^{-1}$, design a $6\text{--}12$\,s $O(V)$ output-hook Hutchinson KKT calibrator (\texttt{FP32} logit VJP seed and outer-product accumulation over \texttt{BF16} transformer hooks), and introduce forward-only Per-Expert Zipf KKT.
+  \item \textbf{Cross-Architecture Validation \& Zero-Sync Metal Dispatch (\S\ref{sec:experiments}):} We evaluate \texttt{Qwen4-35B-A3B}, \texttt{Qwen3.5-4B}, and true-\texttt{BF16} Google \texttt{Gemma-4-E2B}, including AWQ/GPTQ synergy, fused \texttt{FP32} routing, and four negative results.
+  \item \textbf{Pure-Kernel Lean~4.36 Formalization (Appendix~\ref{app:lean4_verification}):} We machine-check $20$ frozen core declarations with zero \texttt{sorry} and standard axioms only. They cover finite-context $C^1$ chord bounds (Theorem~\ref{thm:singularity_free_rd}(1)--(2)), Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2}(1), and deterministic algebraic cores of Theorems~\ref{thm:moe_two_sided} and~\ref{thm:cot_inflation}(2); measure-theoretic and Markov proofs appear in Appendix~\ref{app:proofs}.
 \end{itemize}
 
 \paragraph{What This Means in Practice.}
-For anyone compressing or serving language models under tight memory budgets, these results give four concrete takeaways:
-\textbf{(1) 4-bit reasoning quality at near-3-bit memory and full speed:} upgrading only the busiest $20\%$ of experts (selected by a $15\text{--}30$\,s forward pass) keeps a 35B MoE $3.0$\,GiB smaller than 4-bit, matches 4-bit decoding speed ($60\text{--}63$\,tok/s) and math accuracy, and cuts output distortion nearly $3\times$ (calibrate on a mix of web, code, JSON, and math prompts for general-purpose serving).
-\textbf{(2) Stop guessing which layers to keep at higher precision:} every model family hides its fragile layers in a different spot---early layers in \texttt{Qwen3.5}, late-middle layers in \texttt{Qwen4}, and the key-value sharing boundary in \texttt{Gemma-4}. Rules of thumb like ``protect the first and last layers'' can actually score worse than plain 3-bit, whereas a $6\text{--}12$\,s automated pass locates the true bottleneck on any model.
-\textbf{(3) Stack on top of existing quantizers for free:} because our allocator decides \emph{where} to spend bits rather than how to round one matrix, pairing it with AWQ or GPTQ cuts output error an extra $1.45\text{--}1.85\times$ ($2.7\text{--}3.6\times$ better than standard 3-bit rounding) at zero inference cost.
-\textbf{(4) Fix silent MoE routing ties without losing speed:} keeping the tiny $40$\,MiB routing weights in 32-bit float inside a fused kernel removes $100\%$ of 16-bit rounding ties and stays within $1\%$ of 4-bit decoding speed.
+Four rules of thumb guide tight unified-memory deployment:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Upgrade hot experts, not whole layers:} Promoting the busiest $20\%$ of MoE experts cuts $3.0$\,GiB versus 4-bit while preserving speed and accuracy; calibrate across domains for general serving.
+  \item \textbf{Measure sensitivity instead of assuming U-shapes:} Fragile layers shift across families (early in \texttt{Qwen3.5}, late-middle in \texttt{Qwen4}, KV-sharing boundary in \texttt{Gemma-4}). Automated profiling ($6\text{--}12$\,s Hutchinson backprop on dense models; forward-only frozen-routing plus a $9$\,s traffic pass on MoEs) finds them without priors.
+  \item \textbf{Stack KKT on AWQ and GPTQ:} Choosing \emph{where} to spend bits compounds with local quantizers at zero inference cost.
+  \item \textbf{Fuse MoE routers in \texttt{FP32}:} Keeping $40$\,MiB routing weights in fused \texttt{FP32} eliminates every 16-bit tie within $1\%$ of 4-bit decode speed.
+\end{itemize}
 
 \paragraph{Related Work.}
-Standard PTQ~\citep{frantar2023gptq,lin2024awq,dettmers2022llmint8,dettmers2024spqr,ashkboos2024quarot,tseng2024quipsharp} minimizes local layer error or applies incoherence rotations; we compose super-additively with GPTQ, resolving the non-RTN mixed-precision interaction left open by \citet[\S6]{kennedy2026ram} beyond the assumed orthogonality of \citet[\S5]{hill2026saturq} and complementing \citet{jokar2026greatinversion} on why crest factor rather than kurtosis governs RTN error. For MoEs, QMoE~\citep{frantar2024qmoe} and MoEQuant~\citep{hu2025moequant} target extreme compression and calibration balance, DuoRate~\citep{guo2026duorate} separates storage-constrained from prefix-read budgets, \citet{liu2026taskphase} shows routing statistics alone fail without distortion sensitivity, concurrent studies flag calibration-domain overfitting across experts~\citep{chu2025dynaexq,yang2026alphaq,shin2026collaq,chen2026proquant}, and RTAQ~\citep{choi2026rtaq} isolates termination-critical experts. Empirically, \citet{gu2026routeflip}, \citet{lu2026linearresponse}, and \citet{zhang2026beyondflips} document route-mediated damage, non-quadratic MoE KL scaling, \texttt{BF16} backward Fisher errors, and widespread \texttt{BF16} flips without proving singularity-free chord bounds or a $\Theta(2^{-R})$ law. Information-theoretically~\citep{polyanskiy2025information,boucheron2013concentration,wong1995probability,bretagnolle1979estimation,sason2016fdivergence,birge1998minimum,haussler1997mutual}, Theorem~\ref{thm:singularity_free_rd} lifts \citet[Theorem~9]{sason2016fdivergence} onto Fisher--Rao chords, while Theorem~\ref{thm:cot_inflation} formalizes high-entropy CoT misalignment~\citep{lotfi2026overthink,lian2026inflates,zheng2026rightonq}. Optimal-transport~\citep{merigot2020stability,wang2026onethird} and log-concave entropy~\citep{bobkov2011entropy} contrasts appear in Appendix~\ref{app:extended_related}.
+Standard PTQ~\citep{frantar2023gptq,lin2024awq,dettmers2022llmint8,dettmers2024spqr,ashkboos2024quarot,tseng2024quipsharp} minimizes local layer error or applies incoherence rotations.
+Our KKT allocator composes super-additively with GPTQ, resolving the non-RTN mixed-precision interaction left open by \citet[\S6]{kennedy2026ram}.
+This goes beyond the assumed orthogonality of \citet[\S5]{hill2026saturq} and complements \citet{jokar2026greatinversion} on why crest factor rather than kurtosis governs RTN error.
+For MoEs, QMoE~\citep{frantar2024qmoe} and MoEQuant~\citep{hu2025moequant} target extreme compression and calibration balance, while DuoRate~\citep{guo2026duorate} separates storage-constrained from prefix-read budgets.
+Recent work shows routing counts alone fail without distortion sensitivity~\citep{liu2026taskphase}, flags expert calibration overfitting~\citep{chu2025dynaexq,yang2026alphaq,shin2026collaq,chen2026proquant}, and isolates termination-critical experts~\citep{choi2026rtaq}.
+Empirically, \citet{gu2026routeflip}, \citet{lu2026linearresponse}, and \citet{zhang2026beyondflips} report route-mediated damage, non-quadratic MoE KL scaling, \texttt{BF16} backward Fisher errors, and widespread \texttt{BF16} flips, without proving singularity-free chord bounds or a $\Theta(2^{-R})$ law.
+Information-theoretically~\citep{polyanskiy2025information,boucheron2013concentration,wong1995probability,bretagnolle1979estimation,sason2016fdivergence,birge1998minimum,haussler1997mutual}, Theorem~\ref{thm:singularity_free_rd} lifts \citet[Theorem~9]{sason2016fdivergence} onto Fisher--Rao chords, while Theorem~\ref{thm:cot_inflation} formalizes high-entropy CoT misalignment~\citep{lotfi2026overthink,lian2026inflates,zheng2026rightonq}.
+Optimal-transport~\citep{merigot2020stability,wang2026onethird} and log-concave entropy~\citep{bobkov2011entropy} contrasts appear in Appendix~\ref{app:extended_related}.
 
 % ============================================================================
 \section{Singularity-Free Functional Rate-Distortion}
@@ -106,9 +166,32 @@ Standard PTQ~\citep{frantar2023gptq,lin2024awq,dettmers2022llmint8,dettmers2024s
 
 \subsection{Setup, Softmax Smoothness, and the RMSNorm Singularity Trap}
 
-Let $\cV = \{1,\dots,V\}$ ($V\ge 2$) be a finite vocabulary, $\Delta^{V-1}$ the probability simplex, and $(\cX,\mathcal{F}_{\cX},\cD)$ a context distribution. Parameters $\theta = (\theta_1,\dots,\theta_L)\in\R^P$ partition into $L$ disjoint blocks $\theta_\ell \in \R^{n_\ell}$ ($\sum_\ell n_\ell = P$). For context $x\in\cX$, let $z(\cdot;x):\R^P\to\R^V$ be the logit map, $\psi(z):=\ln\sum_{y=1}^V e^{z_y}$, $p(z):=\nabla\psi(z)$, $p_\theta(\cdot|x):=p(z(\theta;x))$, $H_z(p):=\diag(p)-pp^\top$ the logit Fisher matrix, $\overline{D}_{\KL}(\theta\|\phi):=\E_{x\sim\cD}[\DKL(p_\theta(\cdot|x)\|p_\phi(\cdot|x))]$, $F(\theta):=\E_{x}[J_z(\theta;x)^\top H_z(z(\theta;x)) J_z(\theta;x)]$ with blocks $F_{\ell m}(\theta)$, and $\osc(v):=\max_y v_y - \min_y v_y$.
+Table~\ref{tab:notation} summarizes our notation for parameters, logits, Fisher curvature, and MoE routing across Sections~\ref{sec:singularity_free_rd}--\ref{sec:cot_and_algs}.
 
-At the logit layer, softmax obeys dimension-free smoothness and an exact two-sided Fisher sandwich (proved in Appendix~\ref{app:soft_lemmas}):
+\begin{table}[t]
+\centering
+\caption{\textbf{Summary of notation.} Core parameter, logit-Fisher, and routing symbols used throughout Sections~\ref{sec:singularity_free_rd}--\ref{sec:cot_and_algs}.}
+\label{tab:notation}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lp{0.66\linewidth}@{}}
+\toprule
+\textbf{Symbol} & \textbf{Definition} \\
+\midrule
+$\theta=(\theta_1,\dots,\theta_L)$ & Parameter vector in $\R^P$, partitioned into $L$ disjoint blocks $\theta_\ell\in\R^{n_\ell}$ ($\sum_\ell n_\ell=P$). \\
+$z(\theta;x)\in\R^V$ & Next-token logits over vocabulary $\cV=\{1,\dots,V\}$ ($V\ge 2$) for context $x\sim\cD$. \\
+$\psi(z),\,p(z)$ & Log-partition $\ln\sum_{y=1}^V e^{z_y}$ and softmax $p(z):=\nabla\psi(z)\in\Delta^{V-1}$; $p_\theta(\cdot|x):=p(z(\theta;x))$. \\
+$H_z(p),\,\osc(v)$ & Logit Fisher $H_z(p):=\diag(p)-pp^\top$ and oscillation $\osc(v):=\max_y v_y - \min_y v_y$. \\
+$\overline{D}_{\KL}(\theta\|\phi)$ & Expected KL $\E_{x\sim\cD}[\DKL(p_\theta(\cdot|x)\|p_\phi(\cdot|x))]$. \\
+$F(\theta),\,F_{\ell m}(\theta)$ & Parameter Fisher $\E_x[J_z(\theta;x)^\top H_z(z(\theta;x))J_z(\theta;x)]$ with block $(\ell,m)$. \\
+$\Delta_r(x),\,\Delta_2(x)$ & Top-$k$ MoE routing gap $g_{(k)}-g_{(k+1)}$ and second gap $\min\{g_{(k-1)}-g_{(k)}, g_{(k+1)}-g_{(k+2)}\}$. \\
+$\KL_{\mathrm{free}},\KL_{\mathrm{frz}},\KL_{\mathrm{flip}}$ & Live-routing KL, teacher-forced-routing KL, and flip excess $\KL_{\mathrm{free}}-\KL_{\mathrm{frz}}$. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Before bounding errors through deep weights, we analyze how perturbations at the final logit layer map to output KL divergence.
+Because softmax is shift-invariant and has bounded curvature, its smoothness does not depend on vocabulary size $V$, and its KL divergence sits inside a two-sided Fisher sandwich controlled purely by logit oscillation (proved in Appendix~\ref{app:soft_lemmas}):
 
 \begin{lemma}[Universal Softmax Smoothness \& Logit Fisher Sandwich]
 \label{lem:softmax_sandwich}
@@ -124,9 +207,10 @@ For every $V\ge 2$, $p\in\Delta^{V-1}$, and $z, z_0, z_1, \Delta z \in \R^V$ wit
     &\le \varphi(+\omega)\,\Delta z^\top H_z(z)\Delta z,
   \end{aligned}
   \end{equation}
-  where $\varphi(+\omega)$ is sharp as $p_2\to 0^+$ on $V=2$ (verified to $0.9999999825$ across $15{,}000$ 60-digit draws with zero violations).
+  where $\varphi(+\omega)$ is sharp as $p_2\to 0^+$ on $V=2$.
 \end{enumerate}
 \end{lemma}
+\noindent Across $15{,}000$ 60-digit numerical draws, \eqref{eq:logit_sandwich} holds with zero violations and reaches $0.9999999825$ of the upper constant.
 
 \paragraph{Why Classical Uniform-Ball $C^2$ Bounds Fail.}
 If $z(\cdot;x)\in C^2$ on $\overline{\cB}(\theta,\rho_0)$ with uniform bounds $\|J_z\|_{\mathrm{op}}\le G_z(x)$ and Lipschitz constant $L_J(x)$, Lemma~\ref{lem:softmax_sandwich}(1) gives $M_H = \E_x[(1+\frac{1}{\sqrt{2}})G_z L_J + \frac{1}{\sqrt{2}}G_z^3]$ and
@@ -134,18 +218,32 @@ If $z(\cdot;x)\in C^2$ on $\overline{\cB}(\theta,\rho_0)$ with uniform bounds $\
 \label{eq:c2_remainder}
   \left|\overline{D}_{\KL}(\theta\|\theta+\Delta\theta) - \frac{1}{2}\Delta\theta^\top F(\theta)\Delta\theta\right| \;\le\; \frac{M_H}{6}\|\Delta\theta\|_2^3.
 \end{equation}
-Yet~\eqref{eq:c2_remainder} is \emph{quantitatively vacuous at 3--4 bits}. On a 40-layer GELU PreNorm network ($d=64,m=96,V=48$, $\RN(h)=h/\sqrt{\|h\|_2^2/d+\varepsilon}$ with $\varepsilon=10^{-6}$), 3-bit quantization has radius $\|\Delta\theta_{3\mathrm{b}}\|_2 = 20.59$ (dithered, $\overline{D}_{\KL}=0.0754$) and $20.32$ (RTN, $\overline{D}_{\KL}=0.0630$). However, the rank-1 layer-0 perturbation $\Delta W_{2,0} = -h_1(\theta)a_0^\top/\|a_0\|_2^2$ has norm $\|\Delta W_{2,0}\|_F = 1.655 \ll 20.59$ (more than $12\times$ inside the 3-bit ball) and zeroes the residual state ($\|h_1(\theta+\Delta W_{2,0})\|_2 = 1.69\times 10^{-15}$), forcing $G_z \ge 2.05\times 10^6$, $L_J \ge 1.69\times 10^6$, and blowing up~\eqref{eq:c2_remainder} to $\ge 1.84\times 10^{13}$\,nats (direct anchored Hessian variation; $\ge 1.38\times 10^{20}$\,nats via operator bounds).
+Yet~\eqref{eq:c2_remainder} is \emph{quantitatively vacuous at 3--4 bits}.
+On a 40-layer GELU PreNorm testbed ($d=64,m=96,V=48$, $\RN(h)=h/\sqrt{\|h\|_2^2/d+\varepsilon}$ with $\varepsilon=10^{-6}$), 3-bit quantization has radius $\|\Delta\theta_{3\mathrm{b}}\|_2 = 20.59$ under dither ($\overline{D}_{\KL}=0.0754$) and $20.32$ under RTN ($\overline{D}_{\KL}=0.0630$).
+However, the rank-1 layer-0 perturbation $\Delta W_{2,0} = -h_1(\theta)a_0^\top/\|a_0\|_2^2$ has norm $\|\Delta W_{2,0}\|_F = 1.655 \ll 20.59$---over $12\times$ inside the 3-bit ball---yet zeroes the residual state ($\|h_1(\theta+\Delta W_{2,0})\|_2 = 1.69\times 10^{-15}$).
+This near-singularity forces $G_z \ge 2.05\times 10^6$ and $L_J \ge 1.69\times 10^6$, blowing up~\eqref{eq:c2_remainder} to $\ge 1.84\times 10^{13}$\,nats (direct anchored Hessian variation; $\ge 1.38\times 10^{20}$\,nats via operator bounds).
 
 \subsection{Theorem 1: Singularity-Free Chord Bound, Efron--Stein Additivity, and Exact KKT}
 
-We work in the Hellinger Hilbert space $\Phi(\phi) := 2\sqrt{p_\phi} \in L^2(\cD \times \cV)$ where the Fisher--Rao metric is flat, with $H^2(p,q):=\sum_{y=1}^V(\sqrt{p_y}-\sqrt{q_y})^2$. Let $\Gamma(\theta,\theta+\Delta)$ be the set of absolutely continuous (AC) curves $\tilde{\gamma}:[0,1]\to\R^P$ from $\theta$ to $\theta+\Delta$ for which $t\mapsto z(\tilde{\gamma}(t);x)$ is AC for $\cD$-a.e.\ $x$, with velocity $\dot{z}_t(\tilde{\gamma};x)$ and Fisher speed $v_F(\tilde{\gamma};t):=\big(\E_x[\dot{z}_t^\top H_z(z(\tilde{\gamma}(t);x))\dot{z}_t]\big)^{1/2}$ (equaling $\sqrt{\dot{\tilde{\gamma}}(t)^\top F(\tilde{\gamma}(t))\dot{\tilde{\gamma}}(t)}$ a.e.\ at differentiable points). Set geodesic distance $d_F(\theta,\theta+\Delta):=\inf_{\tilde{\gamma}\in\Gamma}\int_0^1 v_F(\tilde{\gamma};t)\,dt$ and straight-chord energy $E_F(\theta,\Delta):=\frac{1}{2}\int_0^1 v_F(\gamma;t)^2\,dt$ along $\gamma(t)=\theta+t\Delta$.
+Uniform-ball Taylor bounds fail because they pay for worst-case singularities far off the quantization path.
+Embedding model outputs into the flat Hellinger Hilbert space lets us instead integrate Fisher speed strictly along the straight chord from $\theta$ to $\theta+\Delta$.
+
+\begin{definition}[Hellinger--KL Constant, Chord Energy, \& Sensitivity Means]
+\label{def:chord_energy}
+Set $\Phi(\phi) := 2\sqrt{p_\phi} \in L^2(\cD\times\cV)$ and $H^2(p,q):=\sum_{y=1}^V(\sqrt{p_y}-\sqrt{q_y})^2$.
+Define $c_H:[0,\infty)\to[1,\infty)$ by $c_H(0):=1$ and $c_H(t):=\frac{1}{2}\kappa_{1/2}(e^t)=\frac{e^t(t-1)+1}{2(e^{t/2}-1)^2}$ for $t>0$, where $\kappa_{1/2}(M)=\frac{M\ln M - M + 1}{(\sqrt{M}-1)^2}$~\citep[Thm.~9]{sason2016fdivergence}.
+Let $\Gamma(\theta,\theta+\Delta)$ denote the set of absolutely continuous (AC) curves $\tilde{\gamma}:[0,1]\to\R^P$ from $\theta$ to $\theta+\Delta$ with $t\mapsto z(\tilde{\gamma}(t);x)$ AC for $\cD$-a.e.\ $x$, velocity $\dot{z}_t(\tilde{\gamma};x)$, Fisher speed $v_F(\tilde{\gamma};t):=(\E_x[\dot{z}_t^\top H_z(z(\tilde{\gamma}(t);x))\dot{z}_t])^{1/2}$, geodesic distance $d_F(\theta,\theta+\Delta):=\inf_{\tilde{\gamma}\in\Gamma}\int_0^1 v_F(\tilde{\gamma};t)\,dt$, and straight-chord energy $E_F(\theta,\Delta):=\frac{1}{2}\int_0^1 v_F(\gamma;t)^2\,dt$ along $\gamma(t)=\theta+t\Delta$.
+For positive block sensitivities $\Lambda_\ell:=\frac{1}{2}\Tr(F_{\ell\ell}(\theta)D_\ell)$ and densities $\lambda_\ell:=\Lambda_\ell/n_\ell$, write $\bar{\lambda}_{\mathrm{arith}}:=\frac{1}{P}\sum_\ell n_\ell\lambda_\ell$ and $\tilde{\lambda}_{\mathrm{geom}}:=\prod_\ell \lambda_\ell^{n_\ell/P}$.
+\end{definition}
+
+Theorem~\ref{thm:singularity_free_rd} converts this straight-chord geometry into four linked guarantees: a vocabulary-free Hellinger--KL bridge, a singularity-free chord KL bound, an additive Efron--Stein decomposition across blocks, and an exact KKT bit allocator.
 
 \begin{theorem}[Singularity-Free Functional RD, Efron--Stein Additivity, \& KKT Optimality]
 \label{thm:singularity_free_rd}
-Define $c_H:[0,\infty)\to[1,\infty)$ by $c_H(0):=1$ and $c_H(t) := \frac{1}{2}\kappa_{1/2}(e^t) = \frac{e^t(t - 1) + 1}{2(e^{t/2} - 1)^2}$ for $t>0$, where $\kappa_{1/2}(M)=\frac{M\ln M - M + 1}{(\sqrt{M}-1)^2}$ is the sharp likelihood-ratio constant of \citet[Theorem~9]{sason2016fdivergence}.
+Under Definition~\ref{def:chord_energy}:
 \begin{enumerate}[leftmargin=*,itemsep=2pt]
-  \item \textbf{(Sharp Pointwise Hellinger--KL \& Softmax Oscillation).} $c_H$ is strictly increasing with $c_H(t) = 1 + \frac{t}{6} + O(t^2) < 1 + \frac{t}{2}$ ($t>0$). For any $p\ll q\in\Delta^{V-1}$ with $M:=\max_{y:p_y>0} p_y/q_y$, $\DKL(p\|q) \le 2c_H(\ln M)H^2(p,q) \le (2+\ln M)H^2(p,q)$~\citep{sason2016fdivergence,birge1998minimum,haussler1997mutual}. For softmax $p=p(z)$, $q=p(z+\Delta z)$, $\ln M \le \omega:=\osc(\Delta z)$ uniformly in $V$, giving $\DKL(p\|q)\le 2c_H(\omega)H^2(p,q)$.
-  \item \textbf{(Singularity-Free Chord / Geodesic Bound).} If $\gamma(t)=\theta+t\Delta\in\Gamma(\theta,\theta+\Delta)$ with $\omega_{\max}:=\esssup_{x}\osc(z(\theta+\Delta;x)-z(\theta;x)) < \infty$ and $\int_0^1 v_F(\gamma;t)\,dt < \infty$, then with \emph{zero} uniform-ball $C^2$ assumption or remainder:
+  \item \textbf{(Hellinger--KL \& Softmax Oscillation).} $c_H$ is strictly increasing with $c_H(t) = 1 + \frac{t}{6} + O(t^2) < 1 + \frac{t}{2}$ ($t>0$). For any $p\ll q\in\Delta^{V-1}$ with $M:=\max_{y:p_y>0} p_y/q_y$, $\DKL(p\|q) \le 2c_H(\ln M)H^2(p,q) \le (2+\ln M)H^2(p,q)$~\citep{sason2016fdivergence,birge1998minimum,haussler1997mutual}. For softmax $p=p(z)$, $q=p(z+\Delta z)$, $\ln M \le \omega:=\osc(\Delta z)$ uniformly in $V$, giving $\DKL(p\|q)\le 2c_H(\omega)H^2(p,q)$.
+  \item \textbf{(Singularity-Free Chord Bound).} If $\gamma\in\Gamma(\theta,\theta+\Delta)$ with $\omega_{\max}:=\esssup_{x}\osc(z(\theta+\Delta;x)-z(\theta;x)) < \infty$ and $\int_0^1 v_F(\gamma;t)\,dt < \infty$, then without any uniform-ball $C^2$ assumption:
   \begin{equation}
   \label{eq:chord_bound}
   \begin{aligned}
@@ -155,7 +253,7 @@ Define $c_H:[0,\infty)\to[1,\infty)$ by $c_H(0):=1$ and $c_H(t) := \frac{1}{2}\k
     &\le \big(1 + \tfrac{1}{2}\omega_{\max}\big) E_F(\theta,\Delta).
   \end{aligned}
   \end{equation}
-  \item \textbf{(Smoothness-Free Hilbert Efron--Stein Additivity).} For any measurable network (including discontinuous MoEs) and independent block perturbations $\Delta=(\Delta_1,\dots,\Delta_L)$ with independent copy $\Delta^{(\ell)}$ replacing only $\Delta_\ell$,
+  \item \textbf{(Hilbert Efron--Stein Additivity).} For any measurable network and independent block perturbations $\Delta=(\Delta_1,\dots,\Delta_L)$ with independent copy $\Delta^{(\ell)}$ replacing $\Delta_\ell$,
   \begin{equation}
   \label{eq:efron_stein}
   \begin{aligned}
@@ -164,27 +262,41 @@ Define $c_H:[0,\infty)\to[1,\infty)$ by $c_H(0):=1$ and $c_H(t) := \frac{1}{2}\k
     &\qquad + \big\|\E_\Delta[\Phi(\theta+\Delta)] - \Phi(\theta)\big\|_{L^2}^2.
   \end{aligned}
   \end{equation}
-  \item \textbf{(Closed-Form Box-Constrained \& Discrete KKT Allocation).} Given $\E[\Delta\theta_\ell\Delta\theta_\ell^\top]\preceq D_\ell 2^{-2R_\ell}$, sensitivities $\Lambda_\ell := \frac{1}{2}\Tr(F_{\ell\ell}(\theta)D_\ell)>0$, densities $\lambda_\ell:=\Lambda_\ell/n_\ell$, and feasible budget $P R_{\min}\le B_{\mathrm{bit}}\le P R_{\max}$ (mean rate $\bar{R}:=B_{\mathrm{bit}}/P$), minimizing $\mathcal{J}(R):=\sum_\ell \Lambda_\ell 2^{-2R_\ell}$ subject to $\sum_\ell n_\ell R_\ell \le B_{\mathrm{bit}}$ and $R_\ell\in[R_{\min},R_{\max}]$ has the unique global minimizer
+  \item \textbf{(Box-Constrained \& Discrete KKT).} Given $\E[\Delta\theta_\ell\Delta\theta_\ell^\top]\preceq D_\ell 2^{-2R_\ell}$ and budget $P R_{\min}\le B_{\mathrm{bit}}\le P R_{\max}$ ($\bar{R}:=B_{\mathrm{bit}}/P$), minimizing $\mathcal{J}(R):=\sum_\ell \Lambda_\ell 2^{-2R_\ell}$ subject to $\sum_\ell n_\ell R_\ell \le B_{\mathrm{bit}}$ and $R_\ell\in[R_{\min},R_{\max}]$ has unique minimizer
   \begin{equation}
   \label{eq:kkt_waterfill}
     R_\ell^* \;=\; \clip_{[R_{\min},R_{\max}]}\!\left(\frac{1}{2}\log_2 \lambda_\ell + \tau^*\right),
   \end{equation}
-  with unconstrained AM-GM gain $\mathcal{J}(\bar{R}\mathbf{1})/\mathcal{J}(R^*)=\bar{\lambda}_{\mathrm{arith}}/\tilde{\lambda}_{\mathrm{geom}}$ for $n_\ell$-weighted means $\bar{\lambda}_{\mathrm{arith}}:=\frac{1}{P}\sum_\ell n_\ell\lambda_\ell$ and $\tilde{\lambda}_{\mathrm{geom}}:=\prod_\ell \lambda_\ell^{n_\ell/P}$. For equal sizes $n_\ell=n$ and integer $R_\ell\in\{R_{\min},\dots,R_{\max}\}$ with $B_{\mathrm{bit}}=n(R_{\min}L+K_{\mathrm{bit}})$ ($0\le K_{\mathrm{bit}}\le L(R_{\max}-R_{\min})$), $K_{\mathrm{bit}}$ greedy increments maximizing $\frac{3}{4}\Lambda_\ell 2^{-2R_\ell}$ are globally optimal (for $\{3,4\}$-bit, protecting the top-$K_{\mathrm{bit}}$ blocks by $\Lambda_\ell$).
+  with unconstrained AM-GM gain $\mathcal{J}(\bar{R}\mathbf{1})/\mathcal{J}(R^*)=\bar{\lambda}_{\mathrm{arith}}/\tilde{\lambda}_{\mathrm{geom}}$. For equal $n_\ell=n$ and integer $R_\ell\in\{R_{\min},\dots,R_{\max}\}$ ($B_{\mathrm{bit}}=n(R_{\min}L+K_{\mathrm{bit}})$), $K_{\mathrm{bit}}$ greedy increments maximizing $\frac{3}{4}\Lambda_\ell 2^{-2R_\ell}$ are globally optimal.
 \end{enumerate}
 \end{theorem}
 
-\noindent\emph{Proof sketch (full proof in Appendix~\ref{app:thm1_proof}).}
-Part~(1) checks strict monotonicity of $g(u)=(2u^2\ln u-u^2+1)/(u-1)^2$ ($u=\sqrt{p_y/q_y}$) and $p_y/q_y=\sum_{y'}p_{y'}e^{\Delta z_{y'}-\Delta z_y}\le e^{\osc(\Delta z)}$. Part~(2) applies the AC Fundamental Theorem of Calculus and Minkowski's integral inequality in $L^2(\cD\times\cV)$ to $2\sqrt{p_t}$, followed by Cauchy--Schwarz and Part~(1). Part~(3) combines $L^2$ bias--variance orthogonality with the scalar Efron--Stein inequality~\citep{efron1981jackknife,steele1986efronstein} integrated via Tonelli. Part~(4) uses strict convexity, Slater's condition, and prefix-indicator relaxation for the discrete greedy optimum. \hfill$\square$
+\begin{proofsketch}
+Part~(1) checks strict monotonicity of $g(u)=(2u^2\ln u-u^2+1)/(u-1)^2$ ($u=\sqrt{p_y/q_y}$) and $p_y/q_y=\sum_{y'}p_{y'}e^{\Delta z_{y'}-\Delta z_y}\le e^{\osc(\Delta z)}$. Part~(2) applies the AC Fundamental Theorem of Calculus and Minkowski's integral inequality in $L^2(\cD\times\cV)$ to $2\sqrt{p_t}$, followed by Cauchy--Schwarz and Part~(1). Part~(3) combines $L^2$ bias--variance orthogonality with the scalar Efron--Stein inequality~\citep{efron1981jackknife,steele1986efronstein} integrated via Tonelli. Part~(4) uses strict convexity, Slater's condition, and prefix-indicator relaxation for the discrete greedy optimum (for $\{3,4\}$-bit, protecting the top-$K_{\mathrm{bit}}$ blocks by $\Lambda_\ell$). Full proof in Appendix~\ref{app:thm1_proof}.
+\end{proofsketch}
 
 \paragraph{Vacuity Collapse \& Architectural Depth Profiles.}
-On the 40-layer PreNorm network where~\eqref{eq:c2_remainder} exceeds $1.84\times 10^{13}$\,nats at 3 bits (RTN $\overline{D}_{\KL}=0.0630$), Theorem~\ref{thm:singularity_free_rd}(2) drops fourteen orders of magnitude to $c_H(\omega_{\max})E_F=0.1320$\,nats ($2.09\times$ exact KL, vs.\ $3.07\times$ linear), tightening to $1.17\times$ at 5 bits and $1.02\times$ at 8 bits (Table~\ref{tab:app_chord_collapse}, Appendix~\ref{app:tables}; Efron--Stein holds at $1.39\times$, $0.1435\le 0.1994$). Moreover, exact PreNorm Jacobian pullback analysis (Proposition~\ref{prop:prenorm_pullback}, Appendix~\ref{app:prenorm_proof}) proves why depth sensitivity is \emph{not} universally U-shaped: zero-drift residual layers with norm growth $r_k=\sqrt{c_0+\beta k}$~\citep{sun2025curse} enforce $s_k=K_{k-1}/K_k = 1+\sigma_Z^2(1-1/d)/(c_0+\beta k)>1$ (strictly L-shaped); a late U-arm requires either tangential contraction $-\mu I_d$ past crossover $r^*=(\mu^2+\sigma_Z^2)/(2\mu)$ or alignment with a low-rank logit subspace $\cS_U$; and modern residual normalizers---\texttt{CompleteP}~\citep{dey2025completep}, doubly-stochastic \texttt{mHC}~\citep{xie2025mhc}, and depth-wise \texttt{AttnRes}~\citep{kimi2026attnres}---break boundary fragility altogether.
+On the 40-layer PreNorm testbed where~\eqref{eq:c2_remainder} exceeds $1.84\times 10^{13}$\,nats at 3 bits (RTN $\overline{D}_{\KL}=0.0630$), Theorem~\ref{thm:singularity_free_rd}(2) drops fourteen orders of magnitude to $c_H(\omega_{\max})E_F=0.1320$\,nats ($2.09\times$ exact KL vs.\ $3.07\times$ linear).
+The bound tightens to $1.17\times$ at 5 bits and $1.02\times$ at 8 bits (Table~\ref{tab:app_chord_collapse}, Appendix~\ref{app:tables}), while Efron--Stein additivity holds at $1.39\times$ ($0.1435\le 0.1994$).
+
+Exact PreNorm Jacobian pullback analysis (Proposition~\ref{prop:prenorm_pullback}, Appendix~\ref{app:prenorm_proof}) also proves why depth sensitivity is \emph{not} universally U-shaped.
+Zero-drift residual layers with norm growth $r_k=\sqrt{c_0+\beta k}$~\citep{sun2025curse} enforce $s_k=K_{k-1}/K_k = 1+\sigma_Z^2(1-1/d)/(c_0+\beta k)>1$, producing a strictly L-shaped profile.
+A late U-arm requires either tangential contraction $-\mu I_d$ past crossover $r^*=(\mu^2+\sigma_Z^2)/(2\mu)$ or alignment with a low-rank logit subspace $\cS_U$.
+Finally, modern residual normalizers---\texttt{CompleteP}~\citep{dey2025completep}, doubly-stochastic \texttt{mHC}~\citep{xie2025mhc}, and depth-wise \texttt{AttnRes}~\citep{kimi2026attnres}---suppress boundary amplification altogether.
 
 % ============================================================================
 \section{Non-Regular \texorpdfstring{3\,dB/bit}{3 dB/bit} MoE Router-Flip Law}
 \label{sec:moe_router_flips}
 % ============================================================================
 
-Consider a Top-$k$ softmax-renormalized sparse MoE with $E>k\ge 1$ experts, routing logits $g(\theta;x)\in\R^E$, active set $S_k(\theta;x)$, routing gap $\Delta_r(x):=g_{(k)}(\theta;x)-g_{(k+1)}(\theta;x)\ge 0$, and second gap $\Delta_2(x):=\min\{g_{(k-1)}-g_{(k)},\,g_{(k+1)}-g_{(k+2)}\}$ ($g_{(0)}=+\infty, g_{(E+1)}=-\infty$). Let $e_{\mathrm{in}}(x), e_{\mathrm{out}}(x)$ be the boundary experts and $p_\theta^{\mathrm{swap}}(\cdot|x)$ the output after swapping $e_{\mathrm{in}}\leftrightarrow e_{\mathrm{out}}$ at $\theta$. Under rate-$R$ perturbation $\Delta\theta_R$, let $\eta_R(x):=g(\theta+\Delta\theta_R;x)-g(\theta;x)$ and $\zeta_R(x):=\eta_{R,e_{\mathrm{out}}}-\eta_{R,e_{\mathrm{in}}}$. Throughout, denote full live-routing KL by $\KL_{\mathrm{free}}(R):=\overline{D}_{\KL}(\theta\|\theta+\Delta\theta_R)$, teacher-forced-routing KL (holding $S_k(\theta;x)$ fixed) by $\KL_{\mathrm{frozen}}(R):=\overline{D}_{\KL}^{\mathrm{frozen}}(R)$ (abbreviated $\KL_{\mathrm{frz}}$ in tables), and routing-flip excess by $\KL_{\mathrm{flip}}(R):=\KL_{\mathrm{free}}(R)-\KL_{\mathrm{frozen}}(R)$.
+Consider a Top-$k$ softmax-renormalized sparse MoE with $E>k\ge 1$ experts, routing logits $g(\theta;x)\in\R^E$, and active expert set $S_k(\theta;x)$.
+Write the boundary routing gap as $\Delta_r(x):=g_{(k)}(\theta;x)-g_{(k+1)}(\theta;x)\ge 0$ and the second gap as $\Delta_2(x):=\min\{g_{(k-1)}-g_{(k)},\,g_{(k+1)}-g_{(k+2)}\}$ ($g_{(0)}=+\infty, g_{(E+1)}=-\infty$).
+Let $e_{\mathrm{in}}(x)$ and $e_{\mathrm{out}}(x)$ denote the boundary experts and $p_\theta^{\mathrm{swap}}(\cdot|x)$ the output distribution after swapping $e_{\mathrm{in}}\leftrightarrow e_{\mathrm{out}}$ at $\theta$.
+Under a rate-$R$ perturbation $\Delta\theta_R$, set $\eta_R(x):=g(\theta+\Delta\theta_R;x)-g(\theta;x)$ and $\zeta_R(x):=\eta_{R,e_{\mathrm{out}}}-\eta_{R,e_{\mathrm{in}}}$.
+Throughout, let $\KL_{\mathrm{free}}(R):=\overline{D}_{\KL}(\theta\|\theta+\Delta\theta_R)$ denote live-routing KL, $\KL_{\mathrm{frozen}}(R):=\overline{D}_{\KL}^{\mathrm{frozen}}(R)$ (abbreviated $\KL_{\mathrm{frz}}$ in tables) denote teacher-forced-routing KL holding $S_k(\theta;x)$ fixed, and $\KL_{\mathrm{flip}}(R):=\KL_{\mathrm{free}}(R)-\KL_{\mathrm{frozen}}(R)$ denote the flip excess.
+
+We first isolate how continuous weight noise perturbs KL after a discrete expert swap.
+Because the entropy term cancels in the Bregman form of KL, shifting logits changes KL by at most their oscillation range, independent of vocabulary size $V$.
 
 \begin{lemma}[Vocabulary-Free Softmax KL Perturbation]
 \label{lem:vocab_free_kl}
@@ -199,11 +311,14 @@ For every $V\ge 2$, $p\in\Delta^{V-1}$, and $z_0,\Delta z\in\R^V$,
 \end{lemma}
 \noindent\emph{Proof sketch (Appendix~\ref{app:moe_proof}):} Expanding the Bregman form cancels $\sum p_y\ln p_y$, leaving $(\psi(z_0+\Delta z)-\psi(z_0))-\langle p,\Delta z\rangle$, the difference of two numbers inside $[\min\Delta z,\max\Delta z]$. \hfill$\square$
 
+Geometrically, a Top-$k$ router partitions hidden space along hyperplanes where the $k$-th and $(k+1)$-th expert logits tie.
+When margins have positive density near zero, an $O(2^{-R})$ perturbation flips routing across a strip of width $\Theta(2^{-R})$, and each flip triggers an $\Omega(1)$ jump in output distribution---cutting expected KL decay from $6\,\mathrm{dB/bit}$ in half to $3\,\mathrm{dB/bit}$.
+
 \begin{theorem}[Tight Two-Sided $\Theta(2^{-R})$ MoE Router-Flip Law]
 \label{thm:moe_two_sided}
 Suppose $\|\Delta\theta_R\|_2\le C_\theta 2^{-R}$, $\|\eta_R(x)\|_\infty \le B_\eta 2^{-R}$ a.s., and $\E[\|\eta_R(x)\|_\infty\mid x]\le \bar{\sigma}2^{-R}$ ($0<\bar{\sigma}\le B_\eta$). Let $\cB(\epsilon):=\{\Delta_r(x)\in(0,\epsilon],\,\Delta_2(x)\ge \tau_2\}$ ($\tau_2,\epsilon_0>0$), and assume:
 \begin{enumerate}[label=(A\arabic*),leftmargin=*,itemsep=1pt]
-  \item $\P(\cB(t)) \ge f_{\min} t$ on $(0,\epsilon_0]$ ($f_{\min}>0$) and $\P(\Delta_r\le t)\le f_{\max}t$ ($t>0$).
+  \item $\P(\cB(t)) \ge f_{\min} t$ on $(0,\epsilon_0]$ ($f_{\min}>0$) and $\P(\Delta_r\le t)\le f_{\max}t$ ($t>0$; in particular $\P(\Delta_r=0)=0$, ruling out exact routing ties).
   \item On $\cB(\epsilon_0)$, $\DKL(p_\theta\|p_\theta^{\mathrm{swap}})\ge \delta_{\mathrm{exp}}>0$; globally, KL on any flip or swap is $\le D_{\max}$.
   \item On single swaps inside $\cB(\epsilon_0)$, $\|z(\theta+\Delta\theta_R)-z^{\mathrm{swap}}(\theta)\|_2 \le L_z\|\Delta\theta_R\|_2$, and $\E[\KL_{\mathrm{frozen}}(R)] \le C_{\mathrm{frz}} 2^{-2R}$.
   \item On $\cB(\epsilon_0)$, $\P(\zeta_R(x)\ge a_0 2^{-R}\mid x)\ge q_0 > 0$ (unconditionally verified for subtractive-dither linear routing at any unit $\|h\|_2=1$ with $a_0=s_r/\sqrt{12}$, $q_0=1/24$).
@@ -227,11 +342,21 @@ so $\E[\KL_{\mathrm{flip}}(R)]/\E[\KL_{\mathrm{free}}(R)] \to 1$. Under continuo
 \end{equation}
 \end{theorem}
 
-\noindent\emph{Proof sketch (full proof in Appendix~\ref{app:moe_proof}).}
-On $\cB(a_0 2^{-R}-\delta)\cap\{\zeta_R\ge a_0 2^{-R}\}$, $\Delta_2\ge\tau_2>2\|\eta_R\|_\infty$ isolates a pure single swap whose KL is $\ge \frac{1}{2}\delta_{\mathrm{exp}}$ by Lemma~\ref{lem:vocab_free_kl}; Paley--Zygmund on $\tilde{\zeta}^2$ verifies $q_0=1/24$ unconditionally. For the upper bound, any flip forces $\Delta_r\le 2\|\eta_R\|_\infty$; conditional Markov plus a Tonelli layer-cake integral yields $C_{\mathrm{UB}}2^{-R}$. Changing variables $u=2^R\Delta_r$ with Dominated Convergence gives~\eqref{eq:moe_asymp}. \hfill$\square$
+\begin{proofsketch}
+On $\cB(a_0 2^{-R}-\delta)\cap\{\zeta_R\ge a_0 2^{-R}\}$, $\Delta_2\ge\tau_2>2\|\eta_R\|_\infty$ isolates a pure single swap whose KL is $\ge \frac{1}{2}\delta_{\mathrm{exp}}$ by Lemma~\ref{lem:vocab_free_kl}; Paley--Zygmund on $\tilde{\zeta}^2$ verifies $q_0=1/24$ unconditionally. For the upper bound, any flip forces $\Delta_r\le 2\|\eta_R\|_\infty$; conditional Markov plus a Tonelli layer-cake integral yields $C_{\mathrm{UB}}2^{-R}$. Changing variables $u=2^R\Delta_r$ with Dominated Convergence gives~\eqref{eq:moe_asymp}. Full proof in Appendix~\ref{app:moe_proof}.
+\end{proofsketch}
 
-\paragraph{Numerical Certification \& Sub-Additive Joint-Flip Saturation.}
-On a synthetic $E{=}8$, Top-2 MoE ($N=100{,}000$, $R=4\dots 12$; Table~\ref{tab:app_moe_sandwich}, Appendix~\ref{app:tables}), Lemma~\ref{lem:vocab_free_kl} passed $8{,}000/8{,}000$ tests, all $9/9$ bitrates obeyed~\eqref{eq:moe_two_sided}, fitted $\log_2$ slopes were $\mathbf{-2.0014}$ ($\KL_{\mathrm{frozen}}$) vs.\ $\mathbf{-0.9822}$ ($\KL_{\mathrm{flip}}$), and $2^R\KL_{\mathrm{flip}}\in[0.100,0.109]$ matched $C_{\mathrm{asymp}}=0.098910$. Critically, under \emph{joint} multi-layer quantization, a narrow router margin ($\Delta_r\approx 0$) flips as soon as \emph{any} upstream layer perturbs the residual stream: $\KL_{\mathrm{flip}}$ therefore saturates sub-additively ($0.062\times$ of the single-layer sum on \texttt{Qwen4-35B-A3B}, Figure~\ref{fig:moe_flip_depth}), explaining both non-quadratic MoE KL scaling~\citep{lu2026linearresponse} and why single-layer $\KL_{\mathrm{free}}$ rankings fail (\S\ref{sec:exp_qwen4}).
+\paragraph{Numerical Certification \& Scope on Real Checkpoints.}
+We first verify Theorem~\ref{thm:moe_two_sided} on a synthetic $E{=}8$, Top-2 MoE ($N=100{,}000$, $R=4\dots 12$; Table~\ref{tab:app_moe_sandwich}, Appendix~\ref{app:tables}).
+Lemma~\ref{lem:vocab_free_kl} passes $8{,}000/8{,}000$ tests, and all $9/9$ bitrates obey~\eqref{eq:moe_two_sided}.
+Fitted $\log_2$ slopes match the $6$ vs.\ $3\,\mathrm{dB/bit}$ prediction ($\mathbf{-2.0014}$ for $\KL_{\mathrm{frozen}}$ vs.\ $\mathbf{-0.9822}$ for $\KL_{\mathrm{flip}}$), and $2^R\KL_{\mathrm{flip}}\in[0.100,0.109]$ tracks $C_{\mathrm{asymp}}=0.098910$.
+
+On real checkpoints, an important scope distinction separates intrinsic geometry from hardware and depth effects.
+Theorem~\ref{thm:moe_two_sided} governs \emph{continuous, tie-free} margins in a single perturbation block ((A1) enforces $\P(\Delta_r=0)=0$), predicting the intrinsic $3\,\mathrm{dB/bit}$ flip floor that persists even under \texttt{FP32} routing (\S\ref{sec:exp_w3ie}).
+Two empirical phenomena on \texttt{Qwen4-35B-A3B} sit \emph{outside} its hypotheses.
+First, finite-precision 1-ULP \texttt{BF16} rounding creates an exact-tie cliff ($29.65\%$ exact $\Delta_r=0$ ties) that violates (A1) and vanishes under \texttt{FP32} routers.
+Second, \emph{multi-layer} perturbations exhibit sub-additive joint-flip saturation: a narrow downstream margin ($\Delta_r\approx 0$) flips once \emph{any} upstream layer perturbs the residual stream.
+This saturation compresses joint $\KL_{\mathrm{flip}}$ to $0.062\times$ of the single-layer sum (Figure~\ref{fig:moe_flip_depth}), explaining both non-quadratic MoE KL scaling~\citep{lu2026linearresponse} and why single-layer $\KL_{\mathrm{free}}$ rankings fail (\S\ref{sec:exp_qwen4}).
 
 % ============================================================================
 \section{Forking-Token CoT Dynamics and Fast KKT Calibrators}
@@ -240,7 +365,10 @@ On a synthetic $E{=}8$, Top-2 MoE ($N=100{,}000$, $R=4\dots 12$; Table~\ref{tab:
 
 \subsection{R\'enyi-2 Curvature Concentration and CoT Inflation Phase Transition}
 
-For autoregressive distributions $P(y_{1:T}|x)$ and $Q(y_{1:T}|x)$ and any next-token distribution $p\in\Delta^{V-1}$ with top-2 tokens $y^{(1)},y^{(2)}$, define residual probability $q_{\mathrm{res}}:=1-p_{y^{(1)}}$, top-2 margin $m:=z_{y^{(1)}}-z_{y^{(2)}}\ge 0$, Shannon entropy $H(p)$, and R\'enyi-2 entropy $H_2(p):=-\ln\sum_y p_y^2$.
+During autoregressive reasoning, most tokens are nearly deterministic and absorb quantization noise harmlessly, whereas a small minority of high-entropy ``forking'' tokens decide which reasoning path unfolds.
+To formalize this split for autoregressive distributions $P(y_{1:T}|x)$ and $Q(y_{1:T}|x)$, consider any next-token distribution $p\in\Delta^{V-1}$ with top-2 tokens $y^{(1)},y^{(2)}$.
+Define its residual probability $q_{\mathrm{res}}:=1-p_{y^{(1)}}$, top-2 margin $m:=z_{y^{(1)}}-z_{y^{(2)}}\ge 0$, Shannon entropy $H(p)$, and R\'enyi-2 entropy $H_2(p):=-\ln\sum_y p_y^2$.
+Lemma~\ref{lem:renyi2} ties a token's Fisher curvature directly to $H_2(p)$ and $q_{\mathrm{res}}$, explaining why quantization errors concentrate on forks.
 
 \begin{lemma}[R\'enyi-2 Fisher Trace \& Forking Separation]
 \label{lem:renyi2}
@@ -252,17 +380,27 @@ For every $p\in\Delta^{V-1}$ (proof in Appendix~\ref{app:renyi_proof}):
 \end{enumerate}
 \end{lemma}
 
+\begin{definition}[Forking Survival \& Backtracking CoT Excursion Model]
+\label{def:cot_model}
+Let $\delta_t := \E_{y_{<t}\sim P}[\DKL(p_\theta(\cdot|x,y_{<t})\|p_{\tilde{\theta}}(\cdot|x,y_{<t}))]$.
+Across $K=\lfloor\rho T\rfloor$ greedy forks $t_1<\dots<t_K$, define survival events $E_0:=\Omega$, $E_j:=\{\hat{y}_{t_1}=y_{t_1}^*,\dots,\hat{y}_{t_j}=y_{t_j}^*\}$, Gaussian perturbations $\Delta z_{t_j}\mid E_{j-1}\sim\mathcal{N}(0,\sigma_z^2 I_V)$, reference forking distribution $p_F$ with $H_2(p_F)>0$, reference KL $\delta_{\KL}^{\mathrm{fork}}:=\frac{\sigma_z^2}{2}(1-e^{-H_2(p_F)})$, margin threshold $m_F>0$, and distractor tail $\delta_{\mathrm{tail}} := \max_{1\le j\le K}\sum_{y\notin\{y_j^{(1)},y_j^{(2)}\}} \Phi_{\mathcal{N}}(-(z_{t_j,y_j^{(1)}}-z_{t_j,y})/(\sqrt{2}\sigma_z))$.
+For backtracking CoT inflation of baseline length $T_0=K\ell_{\mathrm{seg}}$ ($K$ milestones), each milestone at depth $d=0$ advances (costing $\ell_{\mathrm{seg}}$) with probability $1-q_F$, or enters depth $d=1$ with probability $q_F$ at zero extra entry cost (counting the misstep as the first excursion segment). From $d\ge 1$, each $\ell_{\mathrm{seg}}$-token step backtracks ($d\to d-1$) with probability $p_b:=(1-q_F)p_{\mathrm{det}}$ ($p_{\mathrm{det}}:=p_{\mathrm{detect}}\in(\frac{1}{2},1]$) or compounds ($d\to d+1$) with probability $1-p_b$.
+\end{definition}
+
+Over a long chain of thought, surviving $K$ decision forks requires per-fork logit variance to shrink logarithmically in $K$.
+When the model self-corrects via backtracking, trace length stays finite only while recovery outpaces compounding missteps; once the flip rate $q_F$ crosses a sharp critical threshold, excursions diverge.
+
 \begin{theorem}[Greedy Critical KL \& Exact CoT Inflation Phase Transition]
 \label{thm:cot_inflation}
-\leavevmode
+Under Definition~\ref{def:cot_model}:
 \begin{enumerate}[leftmargin=*,itemsep=2pt]
-  \item \textbf{(Horizon Compounding \& Greedy Survival).} With $\delta_t := \E_{y_{<t}\sim P}[\DKL(p_\theta(\cdot|x,y_{<t})\|p_{\tilde{\theta}}(\cdot|x,y_{<t}))]$, $\DKL(P_{1:T}\|Q_{1:T})=\sum_{t=1}^T\delta_t$ and $\TV(P_{1:T},Q_{1:T})\le \min\{\sqrt{\frac{1}{2}\sum\delta_t},\sqrt{1-e^{-\sum\delta_t}}\}$~\citep{bretagnolle1979estimation}. Across $K=\lfloor\rho T\rfloor$ greedy forks $t_1<\dots<t_K$ with prefix survival events $E_0:=\Omega$, $E_j:=\{\hat{y}_{t_1}=y_{t_1}^*,\dots,\hat{y}_{t_j}=y_{t_j}^*\}$, $\Delta z_{t_j}\mid E_{j-1}\sim\mathcal{N}(0,\sigma_z^2 I_V)$, reference forking KL $\delta_{\KL}^{\mathrm{fork}}:=\frac{\sigma_z^2}{2}(1-e^{-H_2(p_F)})$, $m_F>0$, and $K/\varepsilon\ge 14$ ($\varepsilon\in(0,\frac{1}{2})$): survival $\P(E_K)\ge 1-\varepsilon$ under $m_j\le m_F$ \emph{necessitates} $\sigma_z^2 < \frac{3m_F^2}{8\ln(K/(4\sqrt{2\pi}\varepsilon))}$ and asymptotically $\delta_{\KL}^{\mathrm{fork}}\le(1+o(1))\frac{m_F^2(1-e^{-H_2(p_F)})}{8\ln(K/\varepsilon)}$; conversely, on binary forks with $m_j\ge m_F$, $\delta_{\KL}^{\mathrm{fork}}\le\frac{m_F^2(1-e^{-H_2(p_F)})}{8\ln(K/(2\varepsilon))}$ is \emph{sufficient} (subtracting at most $K\delta_{\mathrm{tail}}$ for non-top-2 distractors on $V$-way forks).
-  \item \textbf{(Exact Backtracking CoT Inflation Law).} Model a CoT trace of baseline length $T_0=K\ell_{\mathrm{seg}}$ ($K$ milestones). At error depth $d=0$, a milestone advances with probability $1-q_F$ or detours to $d=1$ with probability $q_F$. From depth $d\ge 1$, each $\ell_{\mathrm{seg}}$-token detour backtracks ($d\to d-1$) with probability $p_b:=(1-q_F)p_{\mathrm{detect}}$ ($p_{\mathrm{detect}}\in(\frac{1}{2},1]$) or compounds ($d\to d+1$) with probability $1-p_b$. Setting
+  \item \textbf{(Horizon Compounding \& Greedy Survival).} $\DKL(P_{1:T}\|Q_{1:T})=\sum_{t=1}^T\delta_t$ and $\TV(P_{1:T},Q_{1:T})\le \min\{\sqrt{\frac{1}{2}\sum\delta_t},\sqrt{1-e^{-\sum\delta_t}}\}$~\citep{bretagnolle1979estimation}. For $\varepsilon\in(0,\frac{1}{2})$ with $K/\varepsilon\ge 14$: survival $\P(E_K)\ge 1-\varepsilon$ under $m_j\le m_F$ \emph{necessitates} $\sigma_z^2 < \frac{3m_F^2}{8\ln(K/(4\sqrt{2\pi}\varepsilon))}$ and asymptotically $\delta_{\KL}^{\mathrm{fork}}\le(1+o(1))\frac{m_F^2(1-e^{-H_2(p_F)})}{8\ln(K/\varepsilon)}$. Conversely, under $m_j\ge m_F$, $\delta_{\KL}^{\mathrm{fork}}\le\frac{m_F^2(1-e^{-H_2(p_F)})}{8\ln(K/(2\varepsilon))}$ guarantees $\P(E_K)\ge 1-\varepsilon$ on binary forks ($V=2$) and $\P(E_K)\ge 1-\varepsilon - K\delta_{\mathrm{tail}}$ on general $V$-way forks.
+  \item \textbf{(Exact Backtracking CoT Inflation Law).} Setting
   \begin{equation}
   \label{eq:q_crit}
-    q_{\mathrm{crit}} \;:=\; 1 - \frac{1}{2 p_{\mathrm{detect}}} \;\in\; \left(0,\frac{1}{2}\right],
+    q_{\mathrm{crit}} \;:=\; 1 - \frac{1}{2 p_{\mathrm{det}}} \;\in\; \left(0,\frac{1}{2}\right],
   \end{equation}
-  the exact expected token inflation ratio is
+  the expected token inflation ratio is
   \begin{equation}
   \label{eq:cot_inflation_exact}
   \begin{aligned}
@@ -273,39 +411,77 @@ For every $p\in\Delta^{V-1}$ (proof in Appendix~\ref{app:renyi_proof}):
     \end{cases}
   \end{aligned}
   \end{equation}
-  where $p_{\mathrm{det}}:=p_{\mathrm{detect}}$, with null-recurrence at $q_F=q_{\mathrm{crit}}$ and permanent derailment probability $\frac{1-2p_b}{1-p_b}>0$ per excursion for $q_F>q_{\mathrm{crit}}$.
+  with null-recurrence at $q_F=q_{\mathrm{crit}}$ and permanent derailment probability $\frac{1-2p_b}{1-p_b}>0$ per excursion for $q_F>q_{\mathrm{crit}}$.
 \end{enumerate}
 \end{theorem}
 
-\noindent\emph{Proof sketch (full proof in Appendix~\ref{app:thm3_proof}).}
-Part~(1) pairs Mill's ratio bounds from Lemma~\ref{lem:renyi2}(3) with the chain rule and union bound. Part~(2) applies Optional Stopping to the bounded martingales $r^{D_{n\wedge\tau_N}}$ ($r=p_b/(1-p_b)$) and $D_{n\wedge\tau_N}+(2p_b-1)(n\wedge\tau_N)$, followed by Monotone Convergence and Wald's identity across $K$ milestones. \hfill$\square$
+\begin{remark}[Explicit Entry-Cost Convention]
+\label{rem:entry_cost}
+Charging an explicit extra $\ell_{\mathrm{seg}}$ entry segment upon transitioning $d=0\to 1$ simply adds $+q_F/(1-q_F)$ to the subcritical branch of~\eqref{eq:cot_inflation_exact} without changing the critical threshold $q_{\mathrm{crit}}$.
+\end{remark}
+
+\begin{proofsketch}
+Part~(1) pairs Mill's ratio bounds from Lemma~\ref{lem:renyi2}(3) with the chain rule and union bound (adding the union bound over $V-2$ distractors for $\delta_{\mathrm{tail}}$). Part~(2) applies Optional Stopping to the bounded martingales $r^{D_{n\wedge\tau_N}}$ ($r=p_b/(1-p_b)$) and $D_{n\wedge\tau_N}+(2p_b-1)(n\wedge\tau_N)$, followed by Monotone Convergence and Wald's identity across $K$ milestones. Full proof in Appendix~\ref{app:thm3_proof}.
+\end{proofsketch}
 
 Theorem~\ref{thm:cot_inflation} reconciles the literature: well-calibrated W4A16/W8A8 stays deep in $q_F \ll q_{\mathrm{crit}}$~\citep{liu2025quantizationhurts}, whereas aggressive 3-bit PTQ pushes $q_F$ toward $q_{\mathrm{crit}}$, triggering hesitation inflation and context-cap derailments~\citep{lotfi2026overthink,lian2026inflates,zheng2026rightonq}.
 
 \subsection{Fast Calibration: \texorpdfstring{$O(V)$}{O(V)} Forking-Token Hutchinson \& Per-Expert Zipf KKT}
 \label{sec:fast_calibrators}
 
-\paragraph{Algorithm 1: Unbiased $O(V)$ Forking-Token Hutchinson KKT.}
-Rather than materializing $H_z\in\R^{V\times V}$ over $V\approx 250\text{K}$, we restrict each calibration sequence $x$ to high-entropy forks $\cM(x):=\{t:H(p_t)\ge 0.3\text{ nats}\}$ ($>95\%$ of curvature by Lemma~\ref{lem:renyi2}), draw independent per-token Rademacher probes $\varepsilon_{t,k}\in\{\pm 1\}^V$~\citep{hutchinson1989stochastic}, and seed
+Algorithm~\ref{alg:hutch_zipf} separates our two calibration paths: $O(V)$ output-hook Hutchinson backprop for dense checkpoints ($6\text{--}12$\,s on M4 Pro) and forward-only Per-Expert Zipf KKT for sparse MoEs ($184.5$\,s offline 40-layer frozen-routing profile plus a $9.0$\,s routing-frequency pass).
+
+\begin{fsalgorithm}{Dense Output-Hook Hutchinson KKT \& MoE Per-Expert Zipf Allocation}\label{alg:hutch_zipf}
+\scriptsize
+\noindent\algkw{Input:} Weights $\{W_\ell\}$, calibration $\cD_{\mathrm{cal}}$ ($N_{\mathrm{cal}}$ seqs $x$, len.\ $T$), probes $K_{\mathrm{probe}}$ (dense), Top-$k$ count $k$ (MoE), bit budget $B_{\mathrm{bit}}$.\\
+\algkw{Output:} Mixed-precision $\{R_\ell^*\}$ (dense) or $\{R_{\ell,e}^*\}$ + hot/cold permutation (MoE).\\
+\algkw{Cost:} Dense: $6\text{--}12$\,s M4 Pro (\texttt{FP32} seed/accum., \texttt{BF16} hooks). MoE: $184.5$\,s offline $\KL_{\mathrm{frz}}$ profile + $9.0$\,s traffic pass.
+\begin{enumerate}[label=\arabic*:,leftmargin=1.5em,itemsep=0.5pt,topsep=1.5pt]
+  \item \algkw{if} dense model \algkw{then} \algcomment{Hutchinson backprop ($6\text{--}12$\,s)}
+  \item \quad \algkw{for} each sequence $x \in \cD_{\mathrm{cal}}$ \algkw{do}
+  \item \quad\quad Forward pass (\texttt{FP32} $p_t=\mathrm{softmax}(z_t)$); set $\cM(x)=\{t:H(p_t)\ge 0.3\}$, else top-$\max(1,\lfloor T/5\rfloor)$ ($20\%$) entropy tokens if $|\cM(x)|=0$.
+  \item \quad\quad \algkw{for} $j = 1, \dots, K_{\mathrm{probe}}$ \algkw{do}
+  \item \quad\quad\quad Draw $\varepsilon_{t,j}\sim\mathrm{Unif}(\{\pm 1\}^V)$ ($t\in\cM(x)$); form \texttt{FP32} $v_{t,j}$~\eqref{eq:hutch_seed} and \texttt{FP32} logit-head VJP seed $g_h$. \algcomment{$O(V)$ exact $H_z$}
+  \item \quad\quad\quad Backprop $\phi_j(x)=|\cM(x)|^{-1/2}\sum_{t\in\cM(x)}\langle v_{t,j}, z_t\rangle$ via \texttt{BF16} activations/hooks; cast $(g_{y_\ell},a_\ell)$ to \texttt{FP32} for $g_{W_\ell}=g_{y_\ell}^\top a_\ell$.
+  \item \quad\quad\quad Accumulate $\widehat{\Lambda}_\ell$~\eqref{eq:hutch_lambda} with scalar group-64 range factors $d_{\ell,g}$ (diagonal of covariance matrix $D_\ell$).
+  \item \quad\quad \algkw{end for}
+  \item \quad \algkw{end for}
+  \item \quad Solve discrete KKT / 0-1 knapsack on $\widehat{\Lambda}_\ell/n_\ell$~\eqref{eq:kkt_waterfill}. \algcomment{$<1$\,ms}
+  \item \algkw{else} \algcomment{Sparse MoE forward-only Zipf KKT}
+  \item \quad Measure offline single-layer 3-bit frozen-routing KL profile $\KL_{\mathrm{frozen}}(\ell)$ across $L$ layers ($184.5$\,s for $L{=}40$, one-time).
+  \item \quad Run forward-only traffic pass ($9.0$\,s) on $\cD_{\mathrm{cal}}$ for routing fractions $\hat{\pi}_{\ell,e}$ ($\sum_e \hat{\pi}_{\ell,e}=k$; optional median imputation if $\hat{\pi}_{\ell,e}=0$).
+  \item \quad Compute scalar expert range sum $d_{\ell,e}=\sum_{g} d_{\ell,e,g}$ (layer-mean norm.\ $\bar{d}_{\ell,e}$), score $\widehat{\Lambda}_{\ell,e}=(\hat{\pi}_{\ell,e}/k)\bar{d}_{\ell,e}\KL_{\mathrm{frozen}}(\ell)$ (or layer-norm.\ $\hat{\pi}_{\ell,e}d_{\ell,e}$ when imputed), and assign $R_{\ell,e}^*$~\eqref{eq:zipf_kkt} under $B_{\mathrm{bit}}$.
+  \item \quad Permute hot \texttt{Q4} experts to $[0,n_{\mathrm{hot},\ell})$ and \texttt{mlp.gate} rows identically. \algcomment{Zero-sync Metal}
+  \item \algkw{end if}
+  \item \algkw{return} Bit assignment $\{R^*\}$ (and offline permutation for MoE).
+\end{enumerate}
+\end{fsalgorithm}
+
+\paragraph{Unbiased $O(V)$ Forking-Token Hutchinson KKT.}
+Rather than materializing $H_z\in\R^{V\times V}$ over $V\approx 250\text{K}$, we restrict each length-$T$ calibration sequence $x$ to high-entropy forks $\cM(x):=\{t:H(p_t)\ge 0.3\text{ nats}\}$, which capture $>95\%$ of curvature by Lemma~\ref{lem:renyi2}.
+If $|\cM(x)|=0$, we fall back to the top $\max(1,\lfloor T/5\rfloor)$ highest-entropy positions.
+On each masked token, we draw independent Rademacher probes $\varepsilon_{t,j}\in\{\pm 1\}^V$ ($j=1,\dots,K_{\mathrm{probe}}$)~\citep{hutchinson1989stochastic} and form the $O(V)$ seed
 \begin{equation}
 \label{eq:hutch_seed}
 \begin{aligned}
-  v_{t,k} &:= \operatorname{stop\_grad}\!\big(\sqrt{p_t}\odot\varepsilon_{t,k} \\
-  &\qquad\qquad - p_t(\sqrt{p_t}^\top\varepsilon_{t,k})\big), \\
-  \E[v_{t,k} v_{s,k}^\top] &= \delta_{ts}H_z(p_t).
+  v_{t,j} &:= \operatorname{stop\_grad}\!\big(\sqrt{p_t}\odot\varepsilon_{t,j} \\
+  &\qquad\qquad - p_t(\sqrt{p_t}^\top\varepsilon_{t,j})\big), \\
+  \E[v_{t,j} v_{s,j}^\top] &= \delta_{ts}H_z(p_t).
 \end{aligned}
 \end{equation}
-One sequence backward pass on $\phi_k(x):=|\cM(x)|^{-1/2}\sum_{t\in\cM(x)}\langle v_{t,k},z_t\rangle$ across $K_{\mathrm{probe}}$ probes yields unbiased group-64 affine sensitivities with zero cross-token bias:
+One sequence backward pass on $\phi_j(x):=|\cM(x)|^{-1/2}\sum_{t\in\cM(x)}\langle v_{t,j},z_t\rangle$ across $K_{\mathrm{probe}}$ probes yields unbiased group-64 affine sensitivities with zero cross-token bias, where $d_{\ell,g}:=(\max W_{\ell,g}-\min W_{\ell,g})^2/12$ are the scalar diagonal range factors of $D_\ell$:
 \begin{equation}
 \label{eq:hutch_lambda}
 \begin{aligned}
-  \widehat{\Lambda}_\ell &= \frac{1}{2 N_{\mathrm{cal}} K_{\mathrm{probe}}}\sum_{x,k}\sum_{g\in\mathrm{groups}(\ell)} \\
-  &\qquad \frac{(\max W_{\ell,g}-\min W_{\ell,g})^2}{12}\,\big\|\nabla_{W_{\ell,g}}\phi_k(x)\big\|_2^2.
+  \widehat{\Lambda}_\ell &= \frac{1}{2 N_{\mathrm{cal}} K_{\mathrm{probe}}}\sum_{x,j}\sum_{g\in\mathrm{groups}(\ell)} \\
+  &\qquad d_{\ell,g}\,\big\|\nabla_{W_{\ell,g}}\phi_j(x)\big\|_2^2.
 \end{aligned}
 \end{equation}
-Evaluated via \texttt{FP32} output hooks ($\nabla_W\phi=(\nabla_y\phi)^\top x$, $0.0$ max error vs.\ direct autograd, avoiding \texttt{BF16} backward Fisher errors~\citep{lu2026linearresponse}), all 32 layers of \texttt{Qwen3.5-4B} calibrate in $12.3\text{--}14.4$\,s on Apple M4 Pro ($1.19\times$ faster than unmasked tokens).
+In implementation, the logit-head VJP seed and per-layer outer-product accumulation ($g_{W_\ell} = g_{y_\ell}^\top a_\ell$, with layer input $a_\ell$ and output gradient $g_{y_\ell}=\nabla_{y_\ell}\phi_j$) run in \texttt{FP32}.
+Transformer backward propagation itself uses native \texttt{BF16} activations and output-hook perturbations, while \texttt{FP32} seeding and accumulation mitigate \texttt{BF16} Fisher-accumulation drift~\citep{lu2026linearresponse}.
+A 1-layer \texttt{FP32} algebraic outer-product unit test confirms $0.0$ max error against direct autograd, and all 32 layers of \texttt{Qwen3.5-4B} calibrate in $12.3\text{--}14.4$\,s on Apple M4 Pro ($1.19\times$ faster than unmasked tokens).
 
-\paragraph{Algorithm 2: Storage-Constrained Per-Expert Zipf KKT.}
+\paragraph{Storage-Constrained Per-Expert Zipf KKT.}
 In a sparse MoE with $E$ experts/layer, expert $(\ell,e)$ activates on a fraction $\pi_{\ell,e}:=\P(e\in S_k(\theta;x))$ of tokens ($\sum_e \pi_{\ell,e}=k$). Conditioned on fixed routing, its expected Fisher contribution factorizes as $\Lambda_{\ell,e}=\pi_{\ell,e}\tilde{\Lambda}_{\ell,e}$ (density $\tilde{\lambda}_{\ell,e}=\tilde{\Lambda}_{\ell,e}/n_{\ell,e}$). Under a storage-rate budget $\sum_{\ell,e}n_{\ell,e}R_{\ell,e}\le B_{\mathrm{bit}}$ (governing $24$\,GiB unified-memory devices~\citep{guo2026duorate}), Theorem~\ref{thm:singularity_free_rd}(4) yields
 \begin{equation}
 \label{eq:zipf_kkt}
@@ -318,158 +494,223 @@ where both $\pi_{\ell,e}$ and $\tilde{\lambda}_{\ell,e}$ are indispensable~\cite
 \label{sec:experiments}
 % ============================================================================
 
-All experiments run on Apple M4 Pro ($48$\,GiB unified memory, $273\,\mathrm{GB/s}$, \texttt{MLX 0.32.4}) without modifying disk checkpoints, evaluated on strictly held-out \texttt{MATH-500}~\citep{hendrycks2021math,lightman2024verify} ($0\%$ calibration/eval overlap) across three architectures:
-(i) \texttt{Qwen4-35B-A3B-oQ4e-mtp} (40L: 30 GDN + 10 attention, $E{=}256$, Top-8, 4-stream HC, $19.57$\,GiB text weights with $16.875$\,GiB \texttt{Q4\_g64} routed experts and $40$\,MiB \texttt{BF16} routers);
-(ii) \texttt{Qwen3.5-4B-MLX-4bit} (32L: 24 GDN + 8 attention, $248\text{K}$ vocab, $2.205$\,GiB \texttt{Q4\_g64}); and
-(iii) true unquantized \texttt{BF16} Google \texttt{Gemma-4-E2B} (\texttt{gemma-4-e2b-it-bf16}, 35L, $262\text{K}$ vocab, $9.40$\,GiB, sandwich RMSNorm, 20 KV-shared double-wide MLP layers $L_{15\text{--}34}$, logit softcap $30.0$). All KL/Hellinger/oscillation metrics are computed in fused \texttt{FP32} against each checkpoint's native reference logits.
+All experiments run on Apple M4 Pro ($48$\,GiB unified memory, $273\,\mathrm{GB/s}$, \texttt{MLX 0.32.4}) without modifying disk checkpoints, evaluated on strictly held-out \texttt{MATH-500}~\citep{hendrycks2021math,lightman2024verify} ($0\%$ calibration/evaluation overlap).
+We evaluate three architectures.
+First, \texttt{Qwen4-35B-A3B-oQ4e-mtp} has 40 layers (30 GDN + 10 attention), $E{=}256$, Top-8, 4-stream HC, and $19.57$\,GiB text weights ($16.875$\,GiB \texttt{Q4\_g64} routed experts, $40$\,MiB \texttt{BF16} routers).
+Second, \texttt{Qwen3.5-4B-MLX-4bit} has 32 layers (24 GDN + 8 attention), $248\text{K}$ vocab, and $2.205$\,GiB \texttt{Q4\_g64} weights.
+Third, true unquantized \texttt{BF16} Google \texttt{Gemma-4-E2B} (\texttt{gemma-4-e2b-it-bf16}) has 35 layers, $262\text{K}$ vocab, $9.40$\,GiB weights, sandwich RMSNorm, 20 KV-shared double-wide MLP layers ($L_{15\text{--}34}$), and logit softcap $30.0$.
+All KL, Hellinger, and oscillation metrics run in fused \texttt{FP32} against each checkpoint's native reference logits.
 
 \subsection{\texttt{Qwen4-35B-A3B}: Tie Cliff, \texorpdfstring{3\,dB/bit}{3 dB/bit} Flips, and Zipf KKT}
 \label{sec:exp_qwen4}
 
-\begin{figure*}[t]
-\centering
-\input{figures/fig1_moe_flip_and_depth.tex}
-\caption{\textbf{\texttt{Qwen4-35B-A3B} Non-Regular $3\,\mathrm{dB/bit}$ Flip Law and 40-Layer Depth Profile.} (a) On $L_{36\text{--}39}$ ($R\in\{2,3,4,6\}$), teacher-forced $\KL_{\mathrm{frozen}}$ decays at $-2.024$ ($6.09\,\mathrm{dB/bit}$) while flip excess $\KL_{\mathrm{flip}}$ decays at $-1.055$ ($3.18\,\mathrm{dB/bit}$), matching Theorem~\ref{thm:moe_two_sided} and driving flip share from $4.7\%\to 45.7\%$. (b) Single-layer 3-bit RTN $\KL_{\mathrm{free}}$ peaks at $L_1$ via cascading tie-cliff flips, anti-correlating ($\rho=-0.399$) with additive $\KL_{\mathrm{frozen}}$ (peaking at $L_{19\text{--}31}$) because joint flips saturate at $0.062\times$ their single-layer sum.}
-\label{fig:moe_flip_depth}
-\end{figure*}
-
-On \texttt{Qwen4-35B-A3B} ($16\times 128$ cal, $1{,}024$ held-out tokens), four signatures emerge (Figure~\ref{fig:moe_flip_depth}):
-\textbf{(1) 1-ULP \texttt{BF16} tie cliff:} Across all 40 layers, $\mathrm{median}(\text{top-8}-\text{top-9}) = 0.03125$, $p_{10}=0.0$, and $29.65\%$ of token-layers are exact $0.0$ ties ($65.20\%\le 1$\,ULP), explaining prior \texttt{BF16} flip observations~\citep{lu2026linearresponse,zhang2026beyondflips}.
-\textbf{(2) 4-stream HC growth:} Residual radius expands $396.4\times$ ($0.0059\to 2.3388$), shifting additive $\KL_{\mathrm{frozen}}$ to $L_{19\text{--}31}$ ($\rho=+0.7670$, peaking at $L_{24}=0.0197$).
-\textbf{(3) Forking curvature \& Zipf transfer:} Forks ($H\ge 0.3$, $45.2\%$ of tokens) carry $95.69\%$ of R\'enyi-2 curvature ($196.8\times$ vs.\ $H<0.05$); routing has $\mathrm{Gini}=0.7492$ (top-20\% absorb $78.32\%$, cal$\to$eval $\rho=0.8958$).
-\textbf{(4) $6$ vs.\ $3\,\mathrm{dB/bit}$ slopes \& router guard:} On $L_{36\text{--}39}$, $\log_2\KL_{\mathrm{frozen}}$ decays at $\mathbf{-2.024}$ ($6.09\,\mathrm{dB/bit}$) vs.\ $\mathbf{-1.055}$ ($3.18\,\mathrm{dB/bit}$) for $\KL_{\mathrm{flip}}$; quantizing the $40$\,MiB routers to 3 bits inflates joint KL $1.314\times$ ($0.19775\to 0.25977$).
+Profiling \texttt{Qwen4-35B-A3B} ($16\times 128$ cal, $1{,}024$ held-out tokens) reveals four empirical signatures (Figure~\ref{fig:moe_flip_depth}):
+\begin{enumerate}[label=\textbf{(\arabic*)},leftmargin=*,nosep]
+  \item \textbf{1-ULP \texttt{BF16} tie cliff:} Across all 40 layers, $\mathrm{median}(\text{top-8}-\text{top-9}) = 0.03125$, $p_{10}=0.0$, and $29.65\%$ of token-layers are exact $0.0$ ties ($65.20\%\le 1$\,ULP), explaining prior \texttt{BF16} flip reports~\citep{lu2026linearresponse,zhang2026beyondflips}.
+  \item \textbf{4-stream HC growth:} Residual radius expands $396.4\times$ ($0.0059\to 2.3388$), shifting additive $\KL_{\mathrm{frozen}}$ to late-middle layers $L_{19\text{--}31}$ ($\rho=+0.7670$, peaking at $L_{24}=0.0197$).
+  \item \textbf{Forking curvature \& Zipf transfer:} Forks ($H\ge 0.3$, $45.2\%$ of tokens) carry $95.69\%$ of R\'enyi-2 curvature ($196.8\times$ vs.\ $H<0.05$). Routing is strongly skewed ($\mathrm{Gini}=0.7492$): the top $20\%$ of experts absorb $78.32\%$ of tokens with strong calibration-to-eval transfer ($\rho=0.8958$).
+  \item \textbf{$6$ vs.\ $3\,\mathrm{dB/bit}$ slopes \& router guard:} On $L_{36\text{--}39}$, $\log_2\KL_{\mathrm{frozen}}$ decays at $\mathbf{-2.024}$ ($6.09\,\mathrm{dB/bit}$) versus $\mathbf{-1.055}$ ($3.18\,\mathrm{dB/bit}$) for $\KL_{\mathrm{flip}}$. Quantizing the $40$\,MiB routers to 3 bits inflates joint KL $1.314\times$ ($0.19775\to 0.25977$).
+\end{enumerate}
 
 \begin{table*}[t]
 \centering
-\caption{Held-out \texttt{MATH-500} ($1{,}024$ tokens) all-layer quantization on \texttt{Qwen4-35B-A3B} at matched $3.20$\,bpw ($+0.750$\,GiB: $16.57$\,GiB vs.\ $15.82$\,GiB U3). Sub-additive $0.062\times$ tie-cliff saturation defeats single-layer $\KL_{\mathrm{free}}$ KKT; Per-Expert Zipf KKT cuts $\KL_{\mathrm{free}}$ by $2.881\times$ and $\KL_{\mathrm{frozen}}$ by $5.07\times$.}
+\caption{\textbf{Per-Expert Zipf KKT cuts \texttt{Qwen4-35B-A3B} $\KL_{\mathrm{free}}$ $2.881\times$ and $\KL_{\mathrm{frozen}}$ $5.07\times$ at $3.20$\,bpw.}
+Held-out \texttt{MATH-500} ($1{,}024$ tokens, $+0.750$\,GiB: $16.57$\,GiB vs.\ $15.82$\,GiB U3). Sub-additive $0.062\times$ tie-cliff saturation defeats single-layer $\KL_{\mathrm{free}}$ KKT; \ours{blue} highlights our method.}
 \label{tab:qwen4_alloc}
 \small
 \setlength{\tabcolsep}{5pt}
 \fitwidth{\begin{tabular}{@{}lccccccc@{}}
 \toprule
-\textbf{Allocation Policy (\texttt{Qwen4-35B-A3B})} & \textbf{Avg bpw} & $\mathbf{\KL_{\mathrm{free}}}$ & $\mathbf{\KL_{\mathrm{frz}}}$ & $\mathbf{\KL_{\mathrm{flip}}}$ & \textbf{Flip Share} & \textbf{Top-1 Flip} & \textbf{Gain vs.\ U3} \\
+\textbf{Allocation Policy (\texttt{Qwen4-35B-A3B})} & \textbf{Avg bpw} & $\mathbf{\KL_{\mathrm{free}}}$ ($\downarrow$) & $\mathbf{\KL_{\mathrm{frz}}}$ ($\downarrow$) & $\mathbf{\KL_{\mathrm{flip}}}$ ($\downarrow$) & \textbf{Flip Share} & \textbf{Top-1 Flip} ($\downarrow$) & \textbf{Gain vs.\ U3} ($\uparrow$) \\
 \midrule
 Uniform 3-bit + 3-bit Routers & 3.00 & 0.25977 & 0.16583 & 0.09394 & 36.2\% & 16.70\% & 0.761$\times$ \\
 Uniform 3-bit + \texttt{BF16} Routers (U3) & 3.00 & 0.19775 & 0.15517 & 0.04258 & 21.5\% & 13.96\% & 1.000$\times$ \\
 \midrule
 Layer-KKT ($\KL_{\mathrm{free}}$, single-layer) & 3.20 & 0.17275 & 0.13032 & 0.04243 & 24.6\% & 13.48\% & 1.145$\times$ \\
 Layer-KKT (Mixed-Exp, single-layer) & 3.20 & 0.17454 & 0.12622 & 0.04832 & 27.7\% & 12.60\% & 1.133$\times$ \\
-Blind Boundary ($L_{0\text{--}3}, L_{36\text{--}39}$) & 3.20 & 0.16276 & 0.12668 & 0.03608 & 22.2\% & 13.28\% & 1.215$\times$ \\
+Blind Boundary ($L_{0\text{--}3}, L_{36\text{--}39}$) & 3.20 & 0.16276 & 0.12668 & \best{0.03608} & 22.2\% & 13.28\% & 1.215$\times$ \\
 Inverted Middle ($L_{16\text{--}23}$) & 3.20 & 0.16080 & 0.11978 & 0.04103 & 25.5\% & 12.60\% & 1.230$\times$ \\
-Layer-KKT ($\KL_{\mathrm{frz}}$: $L_{19,21,24,25,27,28,30,31}$) & 3.20 & 0.13475 & 0.09441 & 0.04034 & 29.9\% & 11.72\% & 1.468$\times$ \\
-\textbf{Per-Expert Zipf KKT ($2{,}048$ Q4 + $8{,}192$ Q3)} & \textbf{3.20} & \textbf{0.06864} & \textbf{0.03058} & \textbf{0.03805} & \textbf{55.4\%} & \textbf{8.89\%} & \textbf{2.881$\times$} \\
+Layer-KKT ($\KL_{\mathrm{frz}}$: $L_{19,21,24,25,27,28,30,31}$) & 3.20 & \second{0.13475} & \second{0.09441} & 0.04034 & 29.9\% & \second{11.72\%} & \second{1.468$\times$} \\
+\ours{Per-Expert Zipf KKT ($2{,}048$ Q4 + $8{,}192$ Q3)} & \ours{3.20} & \ours{0.06864} & \ours{0.03058} & \second{0.03805} & \ours{55.4\%} & \ours{8.89\%} & \ours{2.881$\times$} \\
 \bottomrule
 \end{tabular}}
 \end{table*}
 
-In Table~\ref{tab:qwen4_alloc} ($3.20$\,bpw, $+0.750$\,GiB), $\sum_\ell\KL_{\mathrm{flip}}(\ell)=0.68857$ saturates jointly to $0.04258$ ($0.062\times$), making single-layer $\KL_{\mathrm{free}}$ anti-correlated with additive error ($\rho=-0.3987$) and worse than Blind Boundary ($0.17275$ vs.\ $0.16276$), whereas additive $\KL_{\mathrm{frozen}}$ Layer-KKT protects $L_{19\text{--}31}$ ($0.13475$, $1.468\times$). Allocating the same $2{,}048$ 4-bit slots globally by $\pi_{\ell,e}\tilde{\lambda}_{\ell,e}$ (Eq.~\ref{eq:zipf_kkt}) cuts $\KL_{\mathrm{frozen}}$ $\mathbf{5.07\times}$ and $\KL_{\mathrm{free}}$ $\mathbf{2.881\times}$ ($0.06864$, $-5.08$\,pp top-1 flips), leaving the flip floor as $55.4\%$ of residual error.
+Table~\ref{tab:qwen4_alloc} compares allocation policies at $3.20$\,bpw ($+0.750$\,GiB).
+Because the single-layer flip sum ($\sum_\ell\KL_{\mathrm{flip}}(\ell)=0.68857$) saturates jointly to $0.04258$ ($0.062\times$), single-layer $\KL_{\mathrm{free}}$ anti-correlates with additive error ($\rho=-0.3987$) and underperforms Blind Boundary ($0.17275$ vs.\ $0.16276$).
+By contrast, additive $\KL_{\mathrm{frozen}}$ Layer-KKT protects $L_{19\text{--}31}$ and reaches $0.13475$ ($1.468\times$).
+Allocating the same $2{,}048$ 4-bit slots globally by $\pi_{\ell,e}\tilde{\lambda}_{\ell,e}$ (Eq.~\ref{eq:zipf_kkt}) cuts $\KL_{\mathrm{frozen}}$ $\mathbf{5.07\times}$ and $\KL_{\mathrm{free}}$ $\mathbf{2.881\times}$ ($0.06864$, $-5.08$\,pp top-1 flips), leaving the flip floor as $55.4\%$ of residual error.
 
 \subsection{Zero-Sync Mixed-Bit Metal Dispatch and \texttt{FP32} Router Ablation}
 \label{sec:exp_w3ie}
 
 \begin{figure*}[t]
 \centering
-\input{figures/fig2_zipf_metal_pareto.tex}
-\caption{\textbf{Memory--Fidelity Pareto and Zero-Sync Mixed-Bit Metal v2 Acceleration on \texttt{Qwen4-35B-A3B}.} (a) Per-Expert Zipf KKT ($16.57\text{--}16.61$\,GiB in-place) cuts $\KL_{\mathrm{free}}$ $2.73\text{--}2.77\times$ while fitting cleanly under a $24$\,GB ($22.35$\,GiB) unified-memory ceiling. (b) Top: paired \textsc{ABBA} \texttt{SwitchGLU} ratios show Metal v2 beats MLX \texttt{Q3} across $B\in\{1,8\}$ ($0.993\times$ $B{=}1$ Zipf, $0.768\times$ $B{=}8$ Zipf) while Dual-Call MLX stalls at $1.86\text{--}2.32\times$. Bottom: matched 4-arm mirror-paired E2E $B{=}1$ decode reaches $62.8$\,tok/s (\texttt{BF16}r) and $60.1$\,tok/s zero-swap (\texttt{Fused FP32}r, within $1.0\%$ of \texttt{oQ4e} $60.6$\,tok/s at $0\%$ ties).}
+\includegraphics[width=\textwidth]{\FigTwoPath}
+\caption{\textbf{Zero-sync mixed-bit Metal dispatch preserves 4-bit fidelity at $16.6$\,GiB and $60.1\text{--}62.8$\,tok/s.}
+\textbf{Left (a):} Per-Expert Zipf KKT ($16.57\text{--}16.61$\,GiB in-place) cuts $\KL_{\mathrm{free}}$ $2.73\text{--}2.77\times$ while fitting cleanly under a $24$\,GB ($22.35$\,GiB) unified-memory ceiling.
+\textbf{Right (b):} Top: paired \textsc{ABBA} \texttt{SwitchGLU} ratios show Metal v2 beats MLX \texttt{Q3} across $B\in\{1,8\}$ ($0.993\times$ at $B{=}1$ Zipf, $0.768\times$ at $B{=}8$ Zipf), whereas Dual-Call MLX stalls at $1.86\text{--}2.32\times$. Bottom: matched 4-arm mirror-paired E2E $B{=}1$ decode reaches $62.8$\,tok/s (\texttt{BF16}r) and $60.1$\,tok/s zero-swap (\texttt{Fused FP32}r, within $1.0\%$ of \texttt{oQ4e}'s $60.6$\,tok/s at $0\%$ ties).}
 \label{fig:zipf_metal_pareto}
 \end{figure*}
 
-Naive 2-bucket Python scatter incurs 40 GPU$\to$CPU syncs per step ($3.02\times$ mean / $1.36\times$ warm prefill slowdown). Offline per-layer expert permutation places hot \texttt{Q4} experts contiguously in $[0,n_{\mathrm{hot},\ell})$ and cold \texttt{Q3} experts in $[n_{\mathrm{hot},\ell},256)$ (permuting \texttt{mlp.gate} rows identically; bit-exact $\max|\Delta|=0.0$ on tie-free Gaussian activations), enabling zero-sync GPU dispatch via the single integer threshold $n_{\mathrm{hot},\ell}$.
+Naive 2-bucket Python scatter incurs 40 GPU$\to$CPU synchronizations per step ($3.02\times$ mean / $1.36\times$ warm prefill slowdown).
+We eliminate this barrier by permuting experts offline per layer so hot \texttt{Q4} experts occupy $[0,n_{\mathrm{hot},\ell})$ and cold \texttt{Q3} experts occupy $[n_{\mathrm{hot},\ell},256)$, permuting \texttt{mlp.gate} rows identically.
+This layout is bit-exact ($\max|\Delta|=0.0$) on tie-free Gaussian activations and enables zero-sync GPU dispatch using only the integer threshold $n_{\mathrm{hot},\ell}$.
 
 \paragraph{Pre-Cast \texttt{FP32} Router Ablation.}
-Pre-casting the $40$\,MiB routers once at load ($+40$\,MiB, $+6.82\,\mu\mathrm{s/L} = +0.273\,\mathrm{ms/tok}$ at $B{=}1$, vs.\ $+3.504$\,ms on the fly; full Table~\ref{tab:qwen4_fp32_router}, Appendix~\ref{app:tables}) eliminates $100\%$ of exact \texttt{BF16} ties ($29.65\%\to 0.00\%$), revealing the true continuous margin ($p_{10}=0.00430$, median $0.02937$). Against each router's matched 4-bit reference (which differ by $\KL=0.03381$), Uniform 3-bit $\KL_{\mathrm{flip}}$ persists ($0.04258\to 0.04480$), proving the $3\,\mathrm{dB/bit}$ floor is intrinsic geometry (Theorem~\ref{thm:moe_two_sided}), while offline $[\text{hot Q4}\mid\text{cold Q3}]$ permutation becomes $100\%$ tie-invariant: $\KL_{\mathrm{free}}=0.06630$ ($\mathbf{2.94\times}$ below U3 \texttt{FP32} $0.19472$), $\KL_{\mathrm{frozen}}=0.02619$ ($\mathbf{5.72\times}$), and $8.50\%$ top-1 flips ($-1.56$\,pp vs.\ permuted \texttt{BF16} $0.08019$).
-As a structural gauge remark, because $\mathrm{softmax}(g + c\mathbf{1}) = \mathrm{softmax}(g)$ for every scalar shift $c$, replacing a linear router weight $W_r \in \R^{E\times d}$ by its row-mean-projected gauge $W_r^\perp := (I_E - \frac{1}{E}\mathbf{1}\mathbf{1}^\top)W_r$ preserves every pairwise margin $\Delta_r(x)$ and Top-$k$ probability identically in exact arithmetic while removing common-mode weight energy that affects only quantized routers; keeping the $40$\,MiB routers unquantized in fused \texttt{FP32} over raw \texttt{BF16} leaves the exact gauge untouched and already eliminates $100\%$ of ties.
+Pre-casting the $40$\,MiB routers once at load eliminates $100\%$ of exact \texttt{BF16} ties ($29.65\%\to 0.00\%$; Table~\ref{tab:qwen4_fp32_router}, Appendix~\ref{app:tables}).
+This costs only $+40$\,MiB and $+6.82\,\mu\mathrm{s/L}$ ($+0.273\,\mathrm{ms/tok}$ at $B{=}1$, vs.\ $+3.504$\,ms on the fly) and exposes the true continuous margin ($p_{10}=0.00430$, median $0.02937$).
+Against each router's matched 4-bit reference (which differ by $\KL=0.03381$), Uniform 3-bit $\KL_{\mathrm{flip}}$ persists ($0.04258\to 0.04480$), confirming that the $3\,\mathrm{dB/bit}$ floor is intrinsic geometry (Theorem~\ref{thm:moe_two_sided}).
+Meanwhile, offline $[\text{hot Q4}\mid\text{cold Q3}]$ permutation becomes $100\%$ tie-invariant: $\KL_{\mathrm{free}}$ drops to $0.06630$ ($\mathbf{2.94\times}$ below U3 \texttt{FP32} $0.19472$), $\KL_{\mathrm{frozen}}$ drops to $0.02619$ ($\mathbf{5.72\times}$), and top-1 flips fall to $8.50\%$ ($-1.56$\,pp vs.\ permuted \texttt{BF16} $0.08019$).
+
+As a structural gauge remark, shift invariance $\mathrm{softmax}(g + c\mathbf{1}) = \mathrm{softmax}(g)$ implies that replacing a linear router weight $W_r \in \R^{E\times d}$ by its row-mean-projected gauge $W_r^\perp := (I_E - \frac{1}{E}\mathbf{1}\mathbf{1}^\top)W_r$ preserves every pairwise margin $\Delta_r(x)$ and Top-$k$ probability identically in exact arithmetic.
+Because row-mean projection removes only common-mode energy that harms quantized routers, keeping the $40$\,MiB routers unquantized in fused \texttt{FP32} over raw \texttt{BF16} leaves the exact gauge untouched while eliminating every tie.
 
 \paragraph{Zero-Sync Metal v2 Kernel \& End-to-End Generation.}
-Our custom zero-sync Metal v2 \texttt{gather\_qmm} ($0$\,B threadgroup SRAM, $\mathrm{VPT}=16$, shift-free prescaled \texttt{Q4}+\texttt{Q3} unpacking, threadgroup-uniform \texttt{eid < n\_hot} branch with $0\%$ SIMD divergence, plus fused \texttt{gate\_up\_swiglu}) verifies $\le 1.0\times 10^{-7}$ \texttt{FP32} parity ($\cos\ge 0.99999994$) across all edge cases ($n_{\mathrm{hot}}\in\{0,1,51,103,256\}$). In paired \textsc{ABBA} \texttt{SwitchGLU} micro-benchmarks ($\text{chain\_ops}=32$, Figure~\ref{fig:zipf_metal_pareto}b and Table~\ref{tab:metal_mixed_gather_qmm}, Appendix~\ref{app:tables}), Metal v2 beats native MLX uniform \texttt{Q3} \emph{and} \texttt{Q4} in every $B\in\{1,8\}$ regime ($\mathbf{0.993\times}$ \texttt{Q3} at $B{=}1$ Zipf, $\mathbf{0.768\times}$ at $B{=}8$ Zipf), whereas clamped Dual-Call MLX runs $1.86\text{--}2.32\times$ slower and serves only as a hybrid $M>512$ prefill fallback. Production \texttt{fast-silicon} integration (\texttt{moe\_qmv\_mixed\_switch\_glu} + \texttt{fast-qwen4 pack-mixed}) replicates $B{=}8$ Zipf gains on both M4 Pro ($0.780\times$ vs.\ \texttt{Q3}, $1.28\times$ faster) and $24$\,GB M5 ($0.868\times$ vs.\ \texttt{Q3} / $0.762\times$ vs.\ \texttt{Q4}; $\cos\ge 0.999994$).
+Our custom zero-sync Metal v2 \texttt{gather\_qmm} uses $0$\,B threadgroup SRAM, $\mathrm{VPT}=16$, shift-free prescaled \texttt{Q4}+\texttt{Q3} unpacking, a threadgroup-uniform \texttt{eid < n\_hot} branch with $0\%$ SIMD divergence, and fused \texttt{gate\_up\_swiglu}.
+Across all edge cases ($n_{\mathrm{hot}}\in\{0,1,51,103,256\}$), it verifies $\le 1.0\times 10^{-7}$ \texttt{FP32} parity ($\cos\ge 0.99999994$).
+In paired \textsc{ABBA} \texttt{SwitchGLU} micro-benchmarks ($\text{chain\_ops}=32$, Figure~\ref{fig:zipf_metal_pareto}b and Table~\ref{tab:metal_mixed_gather_qmm}, Appendix~\ref{app:tables}), Metal v2 beats native MLX uniform \texttt{Q3} \emph{and} \texttt{Q4} in every $B\in\{1,8\}$ regime ($\mathbf{0.993\times}$ \texttt{Q3} at $B{=}1$ Zipf, $\mathbf{0.768\times}$ at $B{=}8$ Zipf).
+By contrast, clamped Dual-Call MLX runs $1.86\text{--}2.32\times$ slower and serves only as a hybrid $M>512$ prefill fallback.
+Production \texttt{fast-silicon} integration (\texttt{moe\_qmv\_mixed\_switch\_glu} + \texttt{fast-qwen4 pack-mixed}) replicates $B{=}8$ Zipf gains on both M4 Pro ($0.780\times$ vs.\ \texttt{Q3}, $1.28\times$ faster) and $24$\,GB M5 ($0.868\times$ vs.\ \texttt{Q3} / $0.762\times$ vs.\ \texttt{Q4}; $\cos\ge 0.999994$).
 
 \begin{table*}[t]
 \centering
-\caption{Isolated fresh-subprocess E2E \texttt{Qwen4-35B-A3B} evaluation on Apple M4 Pro ($\le 21.67$\,GiB OS peak RAM; $+0.0$\,MiB swap across all accuracy runs, clean-ABBA speed runs, and mirror \texttt{Fused FP32}r): $1{,}024$-tok KL vs.\ stock \texttt{oQ4e}, 45-prompt agentic/JSON suite (verbatim vs.\ \texttt{oQ4e}), balanced $N{=}50$ \texttt{MATH-500} ($10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}1024$; matched greedy harness---a subsequent LaTeX/table loop-breaker fix lifted \texttt{oQ4e} $36/50\to 47/50{=}94.0\%$) + $8\text{K}$ \texttt{NoLiMa}/\texttt{MQAR}, and matched 4-arm mirror-paired E2E decode/prefill throughput ($^*$Layer-KKT speed from companion zero-swap clean-ABBA sweep where \texttt{Zipf-KKT} $=62.51$, \texttt{oQ3e} $=60.48$, \texttt{oQ4e} $=57.09$\,tok/s; $^\dagger$in-place \texttt{FP32} routers cost $+40$\,MiB $= 16.61$\,GiB in production, vs.\ $16.65$\,GiB in the initial prototype).}
+\caption{\textbf{End-to-end \texttt{Qwen4-35B-A3B} Zipf-KKT matches 4-bit \texttt{MATH-500} at $16.6$\,GiB and $60.1\text{--}62.8$\,tok/s.}
+Isolated fresh-subprocess evaluation on Apple M4 Pro ($\le 21.67$\,GiB OS peak RAM; $+0.0$\,MiB swap across accuracy, clean-ABBA speed, and mirror \texttt{Fused FP32}r).
+Metrics cover $1{,}024$-tok KL vs.\ stock \texttt{oQ4e}, 45-prompt agentic/JSON verbatim match, balanced $N{=}50$ \texttt{MATH-500} ($10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}1024$; matched greedy harness---a subsequent LaTeX/table loop-breaker fix lifted \texttt{oQ4e} $36/50\to 47/50{=}94.0\%$), $8\text{K}$ \texttt{NoLiMa}/\texttt{MQAR}, and 4-arm mirror decode/prefill throughput.
+Notes: $^*$clean-ABBA sweep where \texttt{Zipf-KKT} $=62.51$, \texttt{oQ3e} $=60.48$, and \texttt{oQ4e} $=57.09$\,tok/s; $^\dagger$in-place \texttt{FP32} routers cost $+40$\,MiB ($16.61$\,GiB in production vs.\ $16.65$\,GiB prototype); \textgray{gray} marks the 4-bit reference.}
 \label{tab:qwen4_e2e_oq32e}
 \footnotesize
 \setlength{\tabcolsep}{3.0pt}
 \begin{tabular}{@{}lcccccccccc@{}}
 \toprule
 \textbf{Method} & \textbf{Weights} & $\mathbf{\KL_{\mathrm{free}}}$ & $\mathbf{\KL_{\mathrm{frz}}}$ & \textbf{Top-1} & \textbf{Cat-4} & \textbf{Verb.} & \textbf{MATH} & \textbf{8K NL/} & \textbf{Decode} & \textbf{Prefill} \\
- & (GiB) & ($\downarrow$) & ($\downarrow$) & \textbf{Agree} & (JSON) & (45p) & ($N{=}50$) & \textbf{MQAR} & (tok/s) & (tok/s) \\
+ & (GiB) & ($\downarrow$) & ($\downarrow$) & \textbf{Agree} ($\uparrow$) & (JSON) & (45p, $\uparrow$) & ($N{=}50$, $\uparrow$) & \textbf{MQAR} & (tok/s, $\uparrow$) & (tok/s, $\uparrow$) \\
 \midrule
-\texttt{oQ3e} (Uniform 3b) & 15.82 & 0.1977 & 0.1552 & 86.04\% & 0.9829 & 53.3\% & 68.0\% & 50/100\% & 60.91 & 752.0 \\
+\texttt{oQ3e} (Uniform 3b) & 15.82 & 0.1977 & 0.1552 & 86.04\% & 0.9829 & 53.3\% & 68.0\% & 50/100\% & \second{60.91} & 752.0 \\
 Layer-KKT (Top-8L 4b) & 16.57 & 0.1348 & 0.0944 & 88.28\% & 0.9829 & 55.6\% & 66.0\% & 83/100\% & 60.35$^*$ & 760.9$^*$ \\
-\textbf{Zipf-KKT Metal (\texttt{oQ3.2e})} & 16.57 & 0.0725 & 0.0301 & 90.62\% & 0.9829 & 57.8\% & \textbf{74.0\%} & 67/100\% & \textbf{62.80} & 613.3 \\
-\textbf{Zipf-KKT + Fused \texttt{FP32}r} & 16.61$^\dagger$ & \textbf{0.0714} & \textbf{0.0299} & \textbf{91.02\%} & 0.9829 & \textbf{66.7\%} & \textbf{74.0\%} & 50/100\% & \textbf{60.06} & 613.2 \\
+\ours{Zipf-KKT Metal (\texttt{oQ3.2e})} & 16.57 & \second{0.0725} & \second{0.0301} & \second{90.62\%} & 0.9829 & \second{57.8\%} & \ours{74.0\%} & 67/100\% & \ours{62.80} & 613.3 \\
+\ours{Zipf-KKT + Fused \texttt{FP32}r} & 16.61$^\dagger$ & \ours{0.0714} & \ours{0.0299} & \ours{91.02\%} & 0.9829 & \ours{66.7\%} & \ours{74.0\%} & 50/100\% & 60.06 & 613.2 \\
 \midrule
-\texttt{oQ4e} (Reference 4b) & 19.57 & 0.0000 & 0.0000 & 100.00\% & 0.9829 & 100.0\% & 72.0\% & 83/100\% & 60.64 & 773.8 \\
+\textgray{\texttt{oQ4e} (Reference 4b)} & \textgray{19.57} & \textgray{0.0000} & \textgray{0.0000} & \textgray{100.00\%} & \textgray{0.9829} & \textgray{100.0\%} & \textgray{72.0\%} & \textgray{83/100\%} & \textgray{60.64} & \textgray{773.8} \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
-Across isolated subprocesses (Table~\ref{tab:qwen4_e2e_oq32e}; $\le 21.67$\,GiB OS peak), \texttt{oQ3.2e} (\texttt{BF16}r, $16.57$\,GiB) decodes at $\mathbf{62.51\,\mathrm{tok/s}}$ in clean \textsc{ABBA} ($+0.0$\,MiB swap) and $\mathbf{62.80\,\mathrm{tok/s}}$ in the 4-arm mirror (faster than both \texttt{oQ3e} $60.91$ and \texttt{oQ4e} $60.64$; mirror Run~1 saw a $+121.2$\,MiB transient OS swap spike while Run~2 held $62.60$\,tok/s at $+0.0$\,MiB). It cuts $\KL_{\mathrm{free}}$ $2.73\times$ ($5.15\times$ $\KL_{\mathrm{frozen}}$) and raises 45-prompt verbatim match from $53.3\%\to 57.8\%$ (\texttt{BFCL} $11/15\to 15/15$). Replacing the unfused \texttt{fp32\_router} path---which lagged \texttt{BF16}r by $-10.9\%$ in our 10-prompt \texttt{MATH-500} wall-time sweep ($49.62$ vs.\ $55.67$\,tok/s)---with our fused \texttt{moe\_route\_b1\_fp32} Metal kernel ($64/64$ bit-exact Top-8 parity) holds \texttt{Zipf-KKT + Fused FP32r} at $\mathbf{60.06\,\mathrm{tok/s}}$ zero-swap mirror decode ($1.014\times$ latency vs.\ \texttt{oQ3e}, $1.010\times$ vs.\ \texttt{oQ4e}---within $1.4\%$ of both, and only $-4.4\%$ vs.\ \texttt{BF16}r). It lowers KL to $0.0714$ vs.\ stock \texttt{oQ4e} ($0.0663$ matched-router, Table~\ref{tab:qwen4_fp32_router}) and lifts 45-prompt verbatim match to $\mathbf{66.7\%}$ ($30/45$).
+Across isolated subprocesses (Table~\ref{tab:qwen4_e2e_oq32e}; $\le 21.67$\,GiB OS peak), \texttt{oQ3.2e} (\texttt{BF16}r, $16.57$\,GiB) decodes at $\mathbf{62.51\,\mathrm{tok/s}}$ in clean \textsc{ABBA} ($+0.0$\,MiB swap) and $\mathbf{62.80\,\mathrm{tok/s}}$ in the 4-arm mirror, beating both \texttt{oQ3e} ($60.91$) and \texttt{oQ4e} ($60.64$).
+Mirror Run~1 saw a $+121.2$\,MiB transient OS swap spike, while Run~2 held $62.60$\,tok/s at $+0.0$\,MiB.
+At the same time, \texttt{oQ3.2e} cuts $\KL_{\mathrm{free}}$ $2.73\times$ ($5.15\times$ $\KL_{\mathrm{frozen}}$) and raises 45-prompt verbatim match from $53.3\%$ to $57.8\%$ (\texttt{BFCL} $11/15\to 15/15$).
 
-On disjoint balanced $N{=}50$ \texttt{MATH-500} ($10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}1024$; Table~\ref{tab:qwen4_n50_detail}), both \texttt{Zipf-KKT} arms hit $\mathbf{74.0\%}$ ($37/50$, $+6.0$\,pp over \texttt{oQ3e} $68\%$, $+8.0$\,pp over Layer-KKT $66\%$, exceeding \texttt{oQ4e} $72\%$; McNemar $7$--$4$, $p=0.549$), with \texttt{Fused FP32r} uniquely achieving $0/50$ truncations ($0.987\times$ length; $L_5$: $2/10\to 4/10$). Two caveats apply: (i) hybrid $T{=}256$ prefill runs at $613$\,tok/s ($1.248\times$ latency vs.\ \texttt{oQ3e}); (ii) \texttt{MQAR 8K} holds $100\%$ ($4/4$) across all 5 arms, while $N{=}6$ \texttt{NoLiMa 8K}~\citep{modarressi2025nolima} exposes both a cold-expert domain trade-off and an evaluation pitfall (official \texttt{contains}: $83.3\%$ \texttt{oQ4e}/Layer-KKT vs.\ $66.7\%$ \texttt{oQ3.2e}, $50.0\%$ \texttt{oQ3e}/\texttt{Fused FP32r}). Forensic completion auditing shows that \texttt{NoLiMa}'s official substring rule~\citep[\S4.3]{modarressi2025nolima} grants false-positive credit on item~5 when Layer-KKT (\emph{Muriel}) and \texttt{oQ3.2e} (\emph{Anda}) name the wrong character while quoting the needle, yielding true primary-entity accuracy of $5/6$ (\texttt{oQ4e}), $4/6$ (Layer-KKT), and $3/6$ (\texttt{oQ3e}, \texttt{oQ3.2e}, \texttt{Fused FP32r}). Both genuine misses below \texttt{oQ4e}'s $5/6$ are zero-overlap geography trivia hops (\emph{Kiasma $\to$ Helsinki}, \emph{Witbank $\to$ South Africa}) because math-only calibration of $\pi_{\ell,e}$ left $12.71\%$ ($1{,}301/10{,}240$) of experts unvisited and demoted rare encyclopedic experts kept at 4-bit by Layer-KKT---aligning with concurrent MoE domain-shift observations~\citep{chu2025dynaexq,yang2026alphaq,shin2026collaq,chen2026proquant,guo2026duorate} while isolating their impact on non-literal factual recall. Testing this directly on \texttt{Qwen4-35B-A3B} (Table~\ref{tab:qwen4_n50_detail}), a $9.0$\,s 5-domain calibration ($32$ prompts / $4{,}096$ tokens spanning science, news/QA prose, instruction, JSON, and math) cuts unvisited experts $4.5\times$ ($12.71\%\to 2.82\%$; Gini $0.739\to 0.531$), lifting strict \texttt{NoLiMa 8K} from $3/6\to 4/6$ at the same $3.20$\,bpw ($0$\,fp under $\pi^{0.5}$ damping at $58.2$\,tok/s); adding a 4-bit floor on the two peak-curvature layers $L_{24\text{--}25}$ ($3.25$\,bpw, $+0.19$\,GiB $=16.84$\,GiB active) recovers full $\mathbf{5/6}$ strict \texttt{NoLiMa 8K} parity with \texttt{oQ4e} ($0$\,fp, $100\%$ \texttt{MQAR}) while holding $\mathbf{74.0\%}$ ($37/50$, $L_5{=}5/10$, $259$ mean tok) on \texttt{MATH-500} (matched-router $\KL_{\mathrm{free}}{=}0.0801$, $57.0$\,tok/s zero-swap screen).
+In our 10-prompt \texttt{MATH-500} wall-time sweep, the unfused \texttt{fp32\_router} path lagged \texttt{BF16}r by $-10.9\%$ ($49.62$ vs.\ $55.67$\,tok/s).
+Replacing it with our fused \texttt{moe\_route\_b1\_fp32} Metal kernel ($64/64$ bit-exact Top-8 parity) holds \texttt{Zipf-KKT + Fused FP32r} at $\mathbf{60.06\,\mathrm{tok/s}}$ zero-swap mirror decode ($1.014\times$ latency vs.\ \texttt{oQ3e}, $1.010\times$ vs.\ \texttt{oQ4e}---within $1.4\%$ of both and only $-4.4\%$ vs.\ \texttt{BF16}r).
+This lowers KL to $0.0714$ against stock \texttt{oQ4e} ($0.0663$ matched-router, Table~\ref{tab:qwen4_fp32_router}) and lifts 45-prompt verbatim match to $\mathbf{66.7\%}$ ($30/45$).
+
+On disjoint balanced $N{=}50$ \texttt{MATH-500} ($10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}1024$; Table~\ref{tab:qwen4_n50_detail}), both \texttt{Zipf-KKT} arms reach $\mathbf{74.0\%}$ ($37/50$).
+This beats \texttt{oQ3e} by $+6.0$\,pp ($68\%$), beats Layer-KKT by $+8.0$\,pp ($66\%$), and exceeds \texttt{oQ4e} ($72\%$; McNemar $7$--$4$, $p=0.549$).
+Moreover, \texttt{Fused FP32r} uniquely achieves $0/50$ truncations ($0.987\times$ length; $L_5$: $2/10\to 4/10$).
+
+Two practical caveats qualify these gains.
+First, hybrid $T{=}256$ prefill runs at $613$\,tok/s ($1.248\times$ latency vs.\ \texttt{oQ3e}).
+Second, while \texttt{MQAR 8K} holds $100\%$ ($4/4$) across all five arms, $N{=}6$ \texttt{NoLiMa 8K}~\citep{modarressi2025nolima} exposes both a scoring pitfall and a cold-expert domain trade-off (official \texttt{contains}: $83.3\%$ for \texttt{oQ4e}/Layer-KKT vs.\ $66.7\%$ for \texttt{oQ3.2e} and $50.0\%$ for \texttt{oQ3e}/\texttt{Fused FP32r}).
+Forensic auditing shows that \texttt{NoLiMa}'s official substring rule~\citep[\S4.3]{modarressi2025nolima} gives false-positive credit on item~5 when Layer-KKT (\emph{Muriel}) and \texttt{oQ3.2e} (\emph{Anda}) name the wrong character while quoting the needle.
+True primary-entity accuracy is $5/6$ (\texttt{oQ4e}), $4/6$ (Layer-KKT), and $3/6$ (\texttt{oQ3e}, \texttt{oQ3.2e}, \texttt{Fused FP32r}).
+Both genuine misses below \texttt{oQ4e} are zero-overlap geography trivia hops (\emph{Kiasma $\to$ Helsinki}, \emph{Witbank $\to$ South Africa}).
+Math-only calibration of $\pi_{\ell,e}$ left $12.71\%$ ($1{,}301/10{,}240$) of experts unvisited and demoted rare encyclopedic experts kept at 4-bit by Layer-KKT, aligning with concurrent MoE domain-shift reports~\citep{chu2025dynaexq,yang2026alphaq,shin2026collaq,chen2026proquant,guo2026duorate} while isolating their effect on non-literal factual recall.
+
+We test this domain-shift diagnosis directly on \texttt{Qwen4-35B-A3B} (Table~\ref{tab:qwen4_n50_detail}).
+A $9.0$\,s 5-domain calibration ($32$ prompts / $4{,}096$ tokens spanning science, news/QA prose, instruction, JSON, and math) cuts unvisited experts $4.5\times$ ($12.71\%\to 2.82\%$; Gini $0.739\to 0.531$).
+At the same $3.20$\,bpw, this lifts strict \texttt{NoLiMa 8K} from $3/6$ to $4/6$ ($0$\,fp under $\pi^{0.5}$ damping at $58.2$\,tok/s).
+Adding a 4-bit floor on the two peak-curvature layers $L_{24\text{--}25}$ ($3.25$\,bpw, $+0.19$\,GiB $=16.84$\,GiB active) recovers full $\mathbf{5/6}$ strict \texttt{NoLiMa 8K} parity with \texttt{oQ4e} ($0$\,fp, $100\%$ \texttt{MQAR}).
+It simultaneously preserves $\mathbf{74.0\%}$ ($37/50$, $L_5{=}5/10$, $259$ mean tok) on \texttt{MATH-500}, with matched-router $\KL_{\mathrm{free}}{=}0.0801$ and $57.0$\,tok/s in zero-swap screening.
 
 \subsection{\texttt{Qwen3.5-4B}: Fast Hutchinson KKT, Chord Certificate, and \texttt{MATH-500} CoT}
 \label{sec:exp_qwen35}
 
 \begin{figure*}[t]
 \centering
-\input{figures/fig3_qwen35_math500_cot.tex}
-\caption{\textbf{\texttt{Qwen3.5-4B} Full-Length \texttt{MATH-500} CoT ($N{=}50$, $\mathrm{max\_tokens}{=}2048$) and Theorem~\ref{thm:singularity_free_rd}(2) Chord Verification.} (a) Forking-Token Hutchinson KKT ($12.3$\,s calibration) matches the 4-bit Pass@1 ($84\%$ vs.\ $74\%$ for both Uniform 3-bit and Blind Boundary), cuts excess 2048-token cap hits in half, and confirms $87.3\%$ ($131/150$) of first divergences occur at forks ($H\ge 0.3$). (b) On the full $248\text{K}$ vocabulary, $c_H(\omega_{\max})E_F$ strictly verifies $5/5$ bit rates and tightens up to $-32\%$ over the linear factor (vs.\ vacuous $\ge 10^{13}$ classical $C^2$ ball bounds).}
+\includegraphics[width=\textwidth]{\FigThreePath}
+\caption{\textbf{Hutchinson KKT matches 4-bit \texttt{Qwen3.5-4B} \texttt{MATH-500} Pass@1 ($84\%$) and verifies Theorem~\ref{thm:singularity_free_rd}(2) on $248\text{K}$ vocab.}
+\textbf{Left (a):} Balanced $N{=}50$ CoT ($\mathrm{max\_tokens}{=}2048$): $12.3$\,s Forking-Token Hutchinson KKT matches 4-bit Pass@1 ($84\%$ vs.\ $74\%$ for Uniform 3-bit and Blind Boundary), halves excess cap hits, and confirms $87.3\%$ ($131/150$) of first divergences occur at forks ($H\ge 0.3$).
+\textbf{Right (b):} On $248\text{K}$ vocabulary, $c_H(\omega_{\max})E_F$ strictly verifies $5/5$ bit rates and tightens up to $-32\%$ over the linear factor.}
 \label{fig:qwen35_math500}
 \end{figure*}
 
-On \texttt{Qwen3.5-4B} ($2{,}048$ held-out tokens), forks ($H\ge 0.3$, $64.5\%$) hold $97.60\%$ of R\'enyi-2 curvature ($143.8\times$ vs.\ $H<0.05$). Our $O(V)$ Hutchinson KKT calibrator runs in $\mathbf{12.28\,\mathrm{s}}$ standalone ($14.35$\,s paired, $1.19\times$ faster than unmasked; $0.0$ hook error), hits $\mathrm{Spearman}=0.7804$ (vs.\ $-0.4267$ kurtosis, $-0.5048$ variance), selects $L_{0\text{--}7}$, and at $3.25$\,bpw cuts KL $\mathbf{1.630\times}$ over U3 ($0.23983\to 0.14711$, neutral $0.983\times$ latency; Table~\ref{tab:qwen35_kl}). Theorem~\ref{thm:singularity_free_rd}(2) verifies strictly across $\mathbf{5/5}$ bit rates on the $248\text{K}$ vocabulary (Figure~\ref{fig:qwen35_math500}b; Table~\ref{tab:app_qwen35_prop91}).
+On \texttt{Qwen3.5-4B} ($2{,}048$ held-out tokens), forks ($H\ge 0.3$, $64.5\%$ of tokens) hold $97.60\%$ of R\'enyi-2 curvature ($143.8\times$ vs.\ $H<0.05$).
+Our $O(V)$ Hutchinson KKT calibrator runs in $\mathbf{12.28\,\mathrm{s}}$ standalone ($14.35$\,s paired, $1.19\times$ faster than unmasked) and passes the $0.0$ 1-layer \texttt{FP32} outer-product parity check.
+It achieves $\mathrm{Spearman}=0.7804$ (vs.\ $-0.4267$ kurtosis and $-0.5048$ variance), selects $L_{0\text{--}7}$, and at $3.25$\,bpw cuts KL $\mathbf{1.630\times}$ over U3 ($0.23983\to 0.14711$) at neutral $0.983\times$ latency (Table~\ref{tab:qwen35_kl}).
+Theorem~\ref{thm:singularity_free_rd}(2) verifies strictly across $\mathbf{5/5}$ bit rates on the $248\text{K}$ vocabulary (Figure~\ref{fig:qwen35_math500}b; Table~\ref{tab:app_qwen35_prop91}).
 
 \begin{table}[t]
 \centering
-\caption{Balanced held-out \texttt{MATH-500} CoT ($N{=}50$, $10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}2048$, greedy) on \texttt{Qwen3.5-4B}. Hutchinson KKT matches 4-bit Pass@1 ($+10.0$\,pp; McNemar $p=0.125$ vs.\ U3, $p=0.180$ vs.\ Boundary) and halves excess cap hits.}
+\caption{\textbf{Hutchinson KKT recovers 4-bit \texttt{MATH-500} CoT Pass@1 ($+10.0$\,pp) and halves excess cap hits on \texttt{Qwen3.5-4B}.}
+Balanced held-out $N{=}50$ ($10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}2048$, greedy; McNemar $p=0.125$ vs.\ U3, $p=0.180$ vs.\ Boundary; \textgray{gray} marks the 4-bit reference).}
 \label{tab:qwen35_math500}
 \footnotesize
-\setlength{\tabcolsep}{2.4pt}
-\begin{tabular}{@{}lccccc@{}}
+\setlength{\tabcolsep}{2.2pt}
+\fitwidth{\begin{tabular}{@{}lccccc@{}}
 \toprule
-\textbf{Policy} & \textbf{Pass@1} & \textbf{Tok} & \textbf{Infl.} & \textbf{Cap} & \textbf{Fork Div.} \\
+\textbf{Policy} & \textbf{Pass@1$\uparrow$} & \textbf{Tok} & \textbf{Infl.$\downarrow$} & \textbf{Cap$\downarrow$} & \textbf{Fork Div.} \\
 \midrule
-4b Ref ($4.00$b) & \textbf{84\%} (42) & 826 & $1.00\times$ & 12\% & --- \\
+\textgray{4b Ref ($4.00$b)} & \textgray{84\% (42)} & \textgray{826} & \textgray{$1.00\times$} & \textgray{12\%} & \textgray{---} \\
 Unif.\ 3b ($3.00$b) & 74\% (37) & 971 & $1.18\times$ & 20\% & 88\% (44) \\
 Blind Bnd ($3.25$b) & 74\% (37) & 970 & $1.17\times$ & 22\% & 88\% (44) \\
-\textbf{Hutch.\ KKT} & \textbf{84\% (42)} & \textbf{947} & \textbf{1.15$\times$} & \textbf{16\%} & \textbf{86\%} (43) \\
+\ours{Hutch.\ KKT} & \ours{84\% (42)} & \ours{947} & \ours{1.15$\times$} & \ours{16\%} & \ours{86\%} (43) \\
 \bottomrule
-\end{tabular}
+\end{tabular}}
 \end{table}
 
-On balanced $N{=}50$ \texttt{MATH-500} CoT ($\mathrm{max\_tokens}{=}2048$, \texttt{enable\_thinking=False} after a pilot showed \texttt{enable\_thinking=True} truncated $80\%$ of 4-bit traces; audited SymPy \verb|\boxed{}| grading; Figure~\ref{fig:qwen35_math500}a, Table~\ref{tab:qwen35_math500}): Uniform 3-bit drops Pass@1 $-10.0$\,pp ($84\%\to 74\%$), inflates length $+17.7\%$, and lifts cap hits $12\%\to 20\%$; Blind Boundary recovers $0$\,pp ($74\%$, $22\%$ cap). Hutchinson KKT ($12.3$\,s) matches 4-bit Pass@1 at $\mathbf{84.0\%}$ ($42/50$; $6$--$1$ wins vs.\ U3, $p=0.125$; $7$--$2$ vs.\ Boundary, $p=0.180$), halves excess cap hits ($16\%$), and cuts inflation to $1.147\times$. Across 150 quantized rollouts, $\mathbf{87.3\%}$ ($131/150$) of first divergences occur at forks $H\ge 0.3$ ($>1{,}600\times$ median entropy, $8.1\text{--}10.9\times$ tighter margins), verifying Lemma~\ref{lem:renyi2} and Theorem~\ref{thm:cot_inflation}.
+We evaluate balanced $N{=}50$ \texttt{MATH-500} CoT ($\mathrm{max\_tokens}{=}2048$, audited SymPy \verb|\boxed{}| grading; Figure~\ref{fig:qwen35_math500}a, Table~\ref{tab:qwen35_math500}), setting \texttt{enable\_thinking=False} because a pilot showed \texttt{enable\_thinking=True} truncated $80\%$ of 4-bit traces.
+Uniform 3-bit drops Pass@1 by $-10.0$\,pp ($84\%\to 74\%$), inflates trace length $+17.7\%$, and raises cap hits from $12\%$ to $20\%$; Blind Boundary recovers $0$\,pp ($74\%$, $22\%$ cap).
+Hutchinson KKT ($12.3$\,s) matches 4-bit Pass@1 at $\mathbf{84.0\%}$ ($42/50$; $6$--$1$ wins vs.\ U3, $p=0.125$; $7$--$2$ vs.\ Boundary, $p=0.180$), halves excess cap hits ($16\%$), and cuts inflation to $1.147\times$.
+Across 150 quantized rollouts, $\mathbf{87.3\%}$ ($131/150$) of first divergences occur at forks $H\ge 0.3$ ($>1{,}600\times$ median entropy, $8.1\text{--}10.9\times$ tighter margins), confirming Lemma~\ref{lem:renyi2} and Theorem~\ref{thm:cot_inflation}.
 
 \subsection{True-\texttt{BF16} Google \texttt{Gemma-4-E2B} Validation and AWQ/GPTQ Orthogonality}
 \label{sec:exp_gemma4_awq_gptq}
 
 \begin{figure*}[t]
 \centering
-\input{figures/fig4_bf16_awq_qwen4_n50.tex}
-\caption{\textbf{True-\texttt{BF16} Google \texttt{Gemma-4-E2B} KV-Sharing Bottleneck and Multiplicative Orthogonality to AWQ \& GPTQ.} (a) Across all 35 true-\texttt{BF16} layers, per-parameter 3-bit KL peaks sharply at $L_{5\text{--}14}$ (right before the 20 KV-shared double-wide layers $L_{15\text{--}34}$); our $6.19$\,s Forking-Token Hutchinson KKT probe tracks ground truth at $\mathrm{Spearman}=+0.9583$ ($10/12$ exact knapsack layers) while Blind Boundary wastes bits on $L_{31\text{--}34}$. (b) Held-out KL across RTN, AWQ, and bit-exact GPTQ ($g{=}64$) on both true-\texttt{BF16} \texttt{Gemma-4-E2B} ($3.255$\,bpw) and \texttt{Qwen3.5-4B} ($3.250$\,bpw): KKT gains persist across every quantizer and \emph{widen} on top of GPTQ ($1.85\times$ and $1.65\times$, reaching $2.68\text{--}3.62\times$ total reduction vs.\ RTN U3).}
+\includegraphics[width=\textwidth]{\FigFourPath}
+\caption{\textbf{Hutchinson KKT locates true-\texttt{BF16} \texttt{Gemma-4-E2B}'s KV-sharing bottleneck and compounds multiplicatively with AWQ and GPTQ.}
+\textbf{Left (a):} Across all 35 true-\texttt{BF16} layers, per-parameter 3-bit KL peaks sharply at $L_{5\text{--}14}$ (before the 20 KV-shared double-wide layers $L_{15\text{--}34}$); our $6.19$\,s probe tracks ground truth at $\mathrm{Spearman}=+0.9583$ ($10/12$ exact knapsack layers) while Blind Boundary wastes bits on $L_{31\text{--}34}$.
+\textbf{Right (b):} Held-out KL across RTN, AWQ, and bit-exact GPTQ ($g{=}64$) on \texttt{Gemma-4-E2B} ($3.255$\,bpw) and \texttt{Qwen3.5-4B} ($3.250$\,bpw): KKT gains persist across every quantizer and widen on GPTQ ($1.85\times$ and $1.65\times$, reaching $2.68\text{--}3.62\times$ total cut vs.\ RTN U3).}
 \label{fig:bf16_gemma4_awq_gptq}
 \end{figure*}
 
-To test whether our theory generalizes beyond Qwen checkpoints and 4-bit starting baselines---and whether KKT bit allocation composes orthogonally with activation-aware and Hessian-compensated quantizers---we evaluate true unquantized \texttt{BF16} Google \texttt{Gemma-4-E2B} ($35$ layers, $262\text{K}$ vocab, sandwich RMSNorm, $20$ KV-shared double-wide MLP layers $L_{15\text{--}34}$ costing $2$ parameter units each vs.\ $1$ unit in $L_{0\text{--}14}$, $55$ units total) alongside \texttt{Qwen3.5-4B} under exact RTN, AWQ~\citep{lin2024awq} (11-point salient-channel grid search minimizing calibration MSE), and block-64 Cholesky GPTQ~\citep{frantar2023gptq} (bit-exact \texttt{uint32} packing with $0.00$ repack error, cutting layer MSE $7\text{--}50\times$).
+We next test whether our theory generalizes beyond Qwen checkpoints and 4-bit baselines, and whether KKT bit allocation composes with activation-aware and Hessian-compensated quantizers.
+We evaluate true unquantized \texttt{BF16} Google \texttt{Gemma-4-E2B} ($35$ layers, $262\text{K}$ vocab, sandwich RMSNorm) alongside \texttt{Qwen3.5-4B}; \texttt{Gemma-4}'s $20$ KV-shared double-wide MLP layers $L_{15\text{--}34}$ cost $2$ parameter units each versus $1$ unit in $L_{0\text{--}14}$ ($55$ units total).
+Both models run under exact RTN, AWQ~\citep{lin2024awq} (11-point salient-channel grid search minimizing calibration MSE), and block-64 Cholesky GPTQ~\citep{frantar2023gptq} (bit-exact \texttt{uint32} packing with $0.00$ repack error, cutting layer MSE $7\text{--}50\times$).
 
 \paragraph{True-\texttt{BF16} Exact \texttt{mx.jvp} Chord Bound \& Third Depth Regime.}
-Using analytical forward-mode AD (\texttt{mx.jvp}, eliminating the \texttt{FP16} finite-difference floor), Theorem~\ref{thm:singularity_free_rd}(2) holds strictly from true \texttt{BF16} across all $5/5$ bit rates $R\in\{2,\dots,6\}$ on \texttt{Gemma-4-E2B}'s $262\text{K}$ vocabulary (Table~\ref{tab:app_gemma4_jvp}, Appendix~\ref{app:tables}), tightening smoothly to $\mathbf{1.24\times}$ exact KL at 6 bits ($0.00853$ vs.\ $0.00690$; $17.3\times$ vs.\ $1.18\times 10^{11}\times$ for the naive likelihood-ratio bound $e^{\omega_{\max}}E_F$ at 3 bits). Crucially, \texttt{Gemma-4-E2B} reveals a \emph{third} distinct depth sensitivity shape driven by \emph{KV-sharing broadcast amplification} (Figure~\ref{fig:bf16_gemma4_awq_gptq}a): sensitivity concentrates sharply in $L_{5\text{--}14}$---the last KV-owning layers whose projections broadcast coherently into all $m=20$ KV-shared layers $L_{15\text{--}34}$---rendering Blind Boundary ($L_{0\text{--}5}, L_{31\text{--}34}$) harmful (an architectural weight-quantization bottleneck unexamined in prior cross-layer KV-sharing studies~\citep{wu2024kvsharing,gemma4team2026}). Without any architectural prior, our $\mathbf{6.19\,\mathrm{s}}$ Forking-Token Hutchinson KKT probe ($\text{grad parity}=0.00$) achieves $\mathrm{Spearman}=\mathbf{+0.9583}$ on per-parameter density ($\Lambda_\ell/n_\ell$) and, via exact 0-1 knapsack at $14/55$ units ($3.2545$\,bpw), selects $10/12$ exact oracle layers ($100\%$ of $L_{5\text{--}14}$).
+To eliminate the \texttt{FP16} finite-difference floor, we evaluate $E_F$ using analytical forward-mode AD (\texttt{mx.jvp}) via 3-point Gauss--Legendre quadrature along group-64 uniformly dithered \texttt{down\_proj} chords promoted to \texttt{FP32} (with inter-layer \texttt{BF16} activation casts).
+From true \texttt{BF16}, Theorem~\ref{thm:singularity_free_rd}(2) holds strictly across all $5/5$ bit rates $R\in\{2,\dots,6\}$ on \texttt{Gemma-4-E2B}'s $262\text{K}$ vocabulary (Table~\ref{tab:app_gemma4_jvp}, Appendix~\ref{app:tables}).
+The bound tightens smoothly from $17.3\times$ at 3 bits (vs.\ $1.18\times 10^{11}\times$ for $e^{\omega_{\max}}E_F$) to $\mathbf{1.24\times}$ exact KL at 6 bits ($0.00853$ vs.\ $0.00690$).
+
+Crucially, \texttt{Gemma-4-E2B} exposes a \emph{third} depth-sensitivity regime driven by \emph{KV-sharing broadcast amplification} (Figure~\ref{fig:bf16_gemma4_awq_gptq}a).
+Sensitivity peaks sharply in $L_{5\text{--}14}$---the final KV-owning layers whose projections broadcast coherently into all $m=20$ KV-shared layers $L_{15\text{--}34}$---making Blind Boundary ($L_{0\text{--}5}, L_{31\text{--}34}$) harmful.
+Prior cross-layer KV-sharing studies left this weight-quantization bottleneck unexamined~\citep{wu2024kvsharing,gemma4team2026}.
+Without architectural priors, our $\mathbf{6.19\,\mathrm{s}}$ Forking-Token Hutchinson KKT probe ($0.0$ 1-layer \texttt{FP32} outer-product parity check) reaches $\mathrm{Spearman}=\mathbf{+0.9583}$ on per-parameter density ($\Lambda_\ell/n_\ell$).
+An exact 0-1 knapsack at $14/55$ units ($3.2545$\,bpw) selects $10/12$ oracle layers, including $100\%$ of $L_{5\text{--}14}$.
 
 \paragraph{Super-Additive Synergy Across RTN, AWQ, and GPTQ.}
-Figure~\ref{fig:bf16_gemma4_awq_gptq}b (full numbers in Table~\ref{tab:app_awq_gptq_orthog}, Appendix~\ref{app:tables}) shows that Forking-Token Hutchinson KKT stacks multiplicatively with AWQ and \emph{super-additively} with GPTQ on both models ($+0.0$\,MiB swap).
-On true-\texttt{BF16} \texttt{Gemma-4-E2B} ($3.255$\,bpw), Fork-KKT cuts KL $\mathbf{1.71\times}$ under RTN ($0.6466\to 0.3771$) and $\mathbf{1.67\times}$ under AWQ ($0.4566\to 0.2731$), beating the RTN-selected oracle under AWQ ($0.2766$) while Blind Boundary \emph{worsens} top-1 below U3. Under GPTQ, Fork-KKT delivers an even larger $\mathbf{1.85\times}$ gain ($0.4465\to 0.2410$, within $2.2\%$ of the $0.2358$ GPTQ oracle), cutting KL $\mathbf{2.68\times}$ below RTN U3 and lifting top-1 agreement $+10.64$\,pp ($77.54\%\to 88.18\%$).
-On \texttt{Qwen3.5-4B} ($3.250$\,bpw, $1{,}024$ held-out tokens), Fork-KKT cuts KL $\mathbf{1.44\times}$ under RTN (highest top-1 $89.45\%$; all-MLP kurtosis catches outlier layers $L_{18},L_{31}$ for $0.1036$ vs.\ $0.1210$ KL) and $\mathbf{1.45\times}$ under AWQ ($0.1335\to 0.0920$). Under GPTQ, Fork-KKT widens to $\mathbf{1.65\times}$ ($0.0793\to \mathbf{0.0480}$), beating both Blind Boundary ($0.0615$) and Kurtosis ($0.0582$) for a $\mathbf{3.62\times}$ total cut vs.\ RTN U3.
-KKT's relative gain widens under GPTQ on both models---going beyond assumed quantizer--allocator orthogonality~\citep[\S5]{hill2026saturq} and resolving the open non-RTN mixed-precision question of \citet[\S6]{kennedy2026ram}---because GPTQ cancels local weight-space outlier/crest-factor errors~\citep{jokar2026greatinversion}, leaving downstream Fisher curvature (Theorem~\ref{thm:singularity_free_rd}(4)) as the dominant error term.
+Figure~\ref{fig:bf16_gemma4_awq_gptq}b (full results in Table~\ref{tab:app_awq_gptq_orthog}, Appendix~\ref{app:tables}) shows that Forking-Token Hutchinson KKT stacks multiplicatively with AWQ and \emph{super-additively} with GPTQ on both models ($+0.0$\,MiB swap).
+On true-\texttt{BF16} \texttt{Gemma-4-E2B} ($3.255$\,bpw), Fork-KKT cuts KL $\mathbf{1.71\times}$ under RTN ($0.6466\to 0.3771$) and $\mathbf{1.67\times}$ under AWQ ($0.4566\to 0.2731$).
+Under AWQ it beats even the RTN-selected oracle ($0.2766$), while Blind Boundary \emph{worsens} top-1 below U3.
+Under GPTQ, Fork-KKT delivers an even larger $\mathbf{1.85\times}$ gain ($0.4465\to 0.2410$, within $2.2\%$ of the $0.2358$ GPTQ oracle), cutting KL $\mathbf{2.68\times}$ below RTN U3 and lifting top-1 agreement $+10.64$\,pp ($77.54\%\to 88.18\%$).
+
+On \texttt{Qwen3.5-4B} ($3.250$\,bpw, $1{,}024$ held-out tokens), Fork-KKT cuts KL $\mathbf{1.44\times}$ under RTN (highest top-1 at $89.45\%$) and $\mathbf{1.45\times}$ under AWQ ($0.1335\to 0.0920$).
+Under RTN, all-MLP kurtosis catches outlier layers $L_{18},L_{31}$ for lower KL ($0.1036$ vs.\ $0.1210$), yet under GPTQ Fork-KKT widens to $\mathbf{1.65\times}$ ($0.0793\to \mathbf{0.0480}$), beating both Blind Boundary ($0.0615$) and Kurtosis ($0.0582$) for a $\mathbf{3.62\times}$ total cut vs.\ RTN U3.
+KKT's relative gain widens under GPTQ on both models because GPTQ cancels local weight-space outlier and crest-factor errors~\citep{jokar2026greatinversion}, leaving downstream Fisher curvature (Theorem~\ref{thm:singularity_free_rd}(4)) dominant.
+This goes beyond assumed quantizer--allocator orthogonality~\citep[\S5]{hill2026saturq} and resolves the open non-RTN mixed-precision question of \citet[\S6]{kennedy2026ram}.
 
 \subsection{Honest Negative Results on Real Trained Weights}
 \label{sec:negative_results}
 
 Four attractive heuristics fail across our three real architectures:
-\begin{enumerate}[leftmargin=*,itemsep=0pt,topsep=2pt]
-  \item \textbf{Blind Symmetric U-Shape Fails Across All Three Families:} \texttt{Qwen3.5-4B} is L-shaped plus $L_{31}$ ($\text{Early/Mid}=1.285\times$), \texttt{Qwen4-35B-A3B} peaks at late-middle $L_{19\text{--}31}$ ($\text{Early/Mid}=0.309\times$), and true-\texttt{BF16} \texttt{Gemma-4-E2B} peaks at the $L_{5\text{--}14}$ KV-sharing boundary; blind boundary loses to inverted middle layers on both Qwen models and \emph{worsens} top-1 below uniform 3-bit on \texttt{Gemma-4} AWQ/GPTQ.
-  \item \textbf{Static Weight Kurtosis \& Variance Are Unreliable Proxies:} Kurtosis anti-correlates globally on \texttt{Qwen3.5-4B} ($\mathrm{Spearman}=-0.4267$, variance $-0.5048$) and is near-zero on \texttt{Qwen4-35B-A3B} ($+0.088$); even where kurtosis partly tracks \texttt{Gemma-4}'s non-uniform width ($+0.792$), it still trails Fork-KKT under RTN, AWQ, and GPTQ (and loses decisively under GPTQ on both models once local outlier errors are compensated).
-  \item \textbf{Late-Layer Logit-Fisher Eigenbasis Shaping Regresses:} Despite beating White 4-bit by $1.29\text{--}1.45\times$ on synthetic PreNorm and despite heavy-tailed real $G_L$ spectra ($\kappa_{10\%}=80.5\text{--}84.2$, $\text{AM-GM}=36.6\text{--}36.7\times$), multi-layer eigenbasis shaping at $3.00$\,bpw regresses severely on held-out \texttt{MATH-500} (Table~\ref{tab:negative_shaping}, Appendix~\ref{app:tables}): $0.531\times$ vs.\ White 3-bit on \texttt{Qwen3.5-4B} ($0.675\times$ RTN) and $0.559\times$ on \texttt{Qwen4-35B-A3B} ($L_{39}$-only reaches just $1.138\times$ while breaking group-64 SIMD packing) because $Q_L$ misaligns across nonlinear blocks and drifts out-of-sample.
-  \item \textbf{Post-Hoc Closed-Form Router Alignment Overfits Out-of-Domain:} Closed-form \texttt{float64} ridge/QEP alignment of the $40$\,MiB \texttt{mlp.gate} routers on \texttt{Qwen4-35B-A3B-oQ3e} (\texttt{FP32}r, $11$ open-loop/cascaded $(\lambda,\alpha)$ settings, $7.5$\,s CPU) cuts in-sample MSE $42.5\text{--}82.4\%$, yet $0/11$ arms pass across four disjoint held-out domains (\texttt{MATH-500}, code, \texttt{LiquidAI} JSON, multilingual OOD): the validation-best cascade moves macro $\KL_{\mathrm{free}}$ only $+0.64\%$ ($0.1855\to 0.1843$; $\KL_{\mathrm{flip}}$ $+2.04\%$) while regressing \texttt{MATH-500} ($-4.53\%$) and worsening OOD router logit MSE ($+2.73\%$ JSON, $+5.64\%$ multilingual). High-rank domain-specific activation drift ($26.7\text{--}32.6\%$) requires cutting distortion at hot experts (\texttt{oQ3.25e}), not post-hoc router patching.
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Blind Symmetric U-Shape Fails Across All Three Families:} Sensitivity peaks early in \texttt{Qwen3.5-4B} (L-shaped plus $L_{31}$, $\text{Early/Mid}=1.285\times$), late-middle in \texttt{Qwen4-35B-A3B} ($L_{19\text{--}31}$, $\text{Early/Mid}=0.309\times$), and at the $L_{5\text{--}14}$ KV-sharing boundary in true-\texttt{BF16} \texttt{Gemma-4-E2B}. Consequently, blind boundary protection loses to inverted middle layers on both Qwen models and \emph{worsens} top-1 below uniform 3-bit on \texttt{Gemma-4} AWQ and GPTQ.
+  \item \textbf{Static Weight Kurtosis \& Variance Are Unreliable Proxies:} Kurtosis anti-correlates globally on \texttt{Qwen3.5-4B} ($\mathrm{Spearman}=-0.4267$, variance $-0.5048$). On \texttt{Qwen4-35B-A3B}, correlation is near-zero against $\KL_{\mathrm{frozen}}$ (\texttt{down\_proj}: $+0.088$, $p=0.59$; \texttt{gate\_up\_proj}: $+0.153$) and negative against $\KL_{\mathrm{free}}$ ($-0.224$ / $-0.180$). Even where kurtosis partly tracks \texttt{Gemma-4}'s non-uniform width ($+0.792$), it still trails Fork-KKT under RTN, AWQ, and GPTQ, losing decisively once GPTQ compensates local outliers.
+  \item \textbf{Late-Layer Logit-Fisher Eigenbasis Shaping Regresses:} Eigenbasis shaping at $3.00$\,bpw beats White 4-bit by $1.29\text{--}1.45\times$ on synthetic PreNorm, and real $G_L$ spectra are heavy-tailed ($\kappa_{10\%}=80.5\text{--}84.2$, $\text{AM-GM}=36.6\text{--}36.7\times$). Yet multi-layer shaping regresses severely on held-out \texttt{MATH-500} (Table~\ref{tab:negative_shaping}, Appendix~\ref{app:tables}): $0.531\times$ vs.\ White 3-bit on \texttt{Qwen3.5-4B} ($0.675\times$ RTN) and $0.559\times$ on \texttt{Qwen4-35B-A3B}. Even $L_{39}$-only shaping reaches just $1.138\times$ while breaking group-64 SIMD packing, because $Q_L$ misaligns across nonlinear blocks and drifts out of sample.
+  \item \textbf{Post-Hoc Closed-Form Router Alignment Overfits Out-of-Domain:} Closed-form \texttt{float64} ridge/QEP alignment of the $40$\,MiB \texttt{mlp.gate} routers on \texttt{Qwen4-35B-A3B-oQ3e} (\texttt{FP32}r, $11$ open-loop and cascaded $(\lambda,\alpha)$ settings, $7.5$\,s CPU) cuts in-sample MSE by $42.5\text{--}82.4\%$. Yet $0/11$ arms pass across four disjoint held-out domains (\texttt{MATH-500}, code, \texttt{LiquidAI} JSON, multilingual OOD). The validation-best cascade moves macro $\KL_{\mathrm{free}}$ by only $+0.64\%$ ($0.1855\to 0.1843$; $\KL_{\mathrm{flip}}$ $+2.04\%$), while regressing \texttt{MATH-500} ($-4.53\%$) and worsening OOD router logit MSE ($+2.73\%$ JSON, $+5.64\%$ multilingual). High-rank domain-specific activation drift ($26.7\text{--}32.6\%$) requires reducing distortion at hot experts (\texttt{oQ3.25e}), not post-hoc router patching.
 \end{enumerate}
 
 % ============================================================================
@@ -477,17 +718,20 @@ Four attractive heuristics fail across our three real architectures:
 \label{sec:conclusion}
 % ============================================================================
 
-Replacing classical $C^2$ assumptions with singularity-free Fisher--Rao chord bounds, a tight $\Theta(2^{-R})$ MoE router-flip law, and forking-token CoT phase-transition dynamics yields four principles validated across three architectures (including true-\texttt{BF16} \texttt{Gemma-4-E2B}).
+Replacing classical $C^2$ theory with Fisher--Rao chord bounds, a tight $\Theta(2^{-R})$ MoE router-flip law, and forking-token CoT dynamics yields four verified principles across three architectures (including true-\texttt{BF16} \texttt{Gemma-4-E2B}).
 First, fuse the $40$\,MiB MoE routers in \texttt{FP32} to remove $29.65\%$ exact \texttt{BF16} ties at $60.06$\,tok/s zero-swap decode (within $1.0\%$ of \texttt{oQ4e}).
-Second, replace blind depth heuristics with $6\text{--}12$\,s $O(V)$ \texttt{FP32}-hook Hutchinson KKT calibration, automatically discovering front-loaded, late-middle, and KV-sharing bottlenecks.
-Third, stack KKT allocation on top of AWQ and GPTQ ($2.68\text{--}3.62\times$ KL cut vs.\ RTN 3-bit).
-Fourth, allocate MoE storage at per-expert Zipf granularity via zero-sync offline-permuted Metal dispatch, reaching $60.1\text{--}62.8$\,tok/s decode, $2.73\text{--}2.94\times$ lower KL, and $74.0\%$ \texttt{MATH-500} Pass@1 in $16.6$\,GiB (and $5/6$ strict \texttt{NoLiMa 8K} parity in $16.84$\,GiB with $9$\,s 5-domain calibration plus $L_{24\text{--}25}$).
-To anchor the mathematical foundations independently of pen-and-paper checking, $20$ core theorems across Theorems~\ref{thm:singularity_free_rd}--\ref{thm:cot_inflation} and Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2} are archived as a pure-kernel Lean~4.36 formalization (\texttt{artifact/lean/}, Appendix~\ref{app:lean4_verification}).
+Second, replace blind depth priors with $6\text{--}12$\,s $O(V)$ output-hook Hutchinson KKT (\texttt{FP32} logit VJP seed and outer-product accumulation over \texttt{BF16} transformer hooks) on dense models, and forward-only frozen-routing profiling on MoEs, locating front-loaded, late-middle, and KV-sharing bottlenecks automatically.
+Third, stack KKT allocation on AWQ and GPTQ to cut KL $2.68\text{--}3.62\times$ below RTN 3-bit.
+Fourth, allocate MoE bits at per-expert Zipf granularity via zero-sync Metal dispatch, hitting $60.1\text{--}62.8$\,tok/s decode, $2.73\text{--}2.94\times$ lower KL, and $74.0\%$ \texttt{MATH-500} in $16.6$\,GiB (or $5/6$ strict \texttt{NoLiMa 8K} parity in $16.84$\,GiB with $9$\,s 5-domain calibration plus $L_{24\text{--}25}$).
+Finally, $20$ algebraic, finite-context, and fixed-point theorems covering the deterministic cores of Theorems~\ref{thm:singularity_free_rd}--\ref{thm:cot_inflation} and Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2} are mechanically verified in pure-kernel Lean~4.36 (Appendix~\ref{app:lean4_verification}).
 
 \section*{Acknowledgments and AI-Assistance Disclosure}
 This work was directed, verified, and authored by Michael Deeb, who takes full scholarly responsibility for all theorems, proofs, Metal kernels, and experimental receipts.
 Large language models---specifically \textbf{Gemini Neon xHigh} and \textbf{Fable 5.2 Max}---provided substantial AI research assistance across conjecture exploration, proof drafting, adversarial refereeing, Metal kernel prototyping, evaluation scripting, and manuscript editing.
-In accordance with arXiv and conference authorship policies, AI systems are not listed as coauthors; every mathematical claim, kernel parity check, and checkpoint evaluation reported herein was independently executed and verified on local Apple Silicon hardware with archived JSON receipts.
+In accordance with arXiv and conference authorship policies, AI systems are not listed as coauthors; every mathematical proof, kernel parity check, and experiment reported herein was independently executed and verified on local Apple Silicon hardware.
+All primary real-checkpoint and M4 Pro Metal kernel evaluations (Tables~\ref{tab:qwen4_alloc}--\ref{tab:qwen35_math500} and~\ref{tab:app_qwen35_prop91}--\ref{tab:qwen4_n50_detail}) are backed by raw JSON receipts archived in this package's \texttt{exp\_*} directories alongside the Lean~4.36 audit bundle (\texttt{artifact/lean/}).
+By contrast, the synthetic verification tables (Tables~\ref{tab:app_chord_collapse}--\ref{tab:app_moe_sandwich} and the synthetic row of Table~\ref{tab:negative_shaping}) and the negative post-hoc router-alignment pilot (\S\ref{sec:negative_results}, item~4) come from local runs without standalone JSON files archived in \texttt{exp\_*}.
+The same applies to the companion production-kernel Base M5 and decoder loop-breaker checks.
 
 \bibliographystyle{plainnat}
 \bibliography{references}
@@ -559,22 +803,24 @@ Applying the scalar Efron--Stein inequality~\citep{efron1981jackknife,steele1986
 \subsection{PreNorm Pullback Proposition and Architectural Breakage Proofs}
 \label{app:prenorm_proof}
 
+The proposition below makes precise how PreNorm residual radius growth and Jacobian drift govern whether layer sensitivity is strictly L-shaped, U-shaped, or flattened by modern residual normalizers.
+
 \begin{proposition}[PreNorm Pullback Recursion, L-Shape Obstruction, U-Shape Mechanisms, and Breakage]
 \label{prop:prenorm_pullback}
-Consider $h_{\ell+1}=h_\ell + f_\ell(u_\ell)$ with $u_\ell:=\RN(h_\ell)$ ($d\ge 2$, $r_\ell:=\|h_\ell\|_2/\sqrt{d}>0$, $z=W_U\RN(h_L)$), $\hat{h}_\ell:=h_\ell/\|h_\ell\|_2$, $P_{\perp h_\ell}:=I_d-\hat{h}_\ell\hat{h}_\ell^\top$, $A_\ell:=J_{f_\ell}(u_\ell)P_{\perp h_\ell}$, $M_k:=I_d+\frac{1}{r_k}A_k$, $G_L:=\frac{1}{r_L^2}P_{\perp h_L}W_U^\top H_z(z)W_U P_{\perp h_L}$, and $G_\ell := (M_{L-1}\cdots M_{\ell+1})^\top G_L(M_{L-1}\cdots M_{\ell+1})$.
+Consider $h_{\ell+1}=h_\ell + f_\ell(u_\ell)$ with exact zero-stabilizer RMSNorm ($\varepsilon=0$) $u_\ell:=\RN(h_\ell):=h_\ell/r_\ell$ ($d\ge 2$, $r_\ell:=\|h_\ell\|_2/\sqrt{d}>0$, $z=W_U\RN(h_L)$), $\hat{h}_\ell:=h_\ell/\|h_\ell\|_2$, $P_{\perp h_\ell}:=I_d-\hat{h}_\ell\hat{h}_\ell^\top$, $A_\ell:=J_{f_\ell}(u_\ell)P_{\perp h_\ell}$, $M_k:=I_d+\frac{1}{r_k}A_k$, $G_L:=\frac{1}{r_L^2}P_{\perp h_L}W_U^\top H_z(z)W_U P_{\perp h_L}$, and $G_\ell := (M_{L-1}\cdots M_{\ell+1})^\top G_L(M_{L-1}\cdots M_{\ell+1})$.
 \begin{enumerate}[leftmargin=*,itemsep=2pt]
   \item \emph{(Exact Recursion)} For every $k\in\{1,\dots,L-1\}$, $\Tr(G_{k-1})=\Tr(G_k)+\frac{2}{r_k}\Tr(G_k A_k)+\frac{1}{r_k^2}\Tr(A_k^\top G_k A_k)$.
-  \item \emph{(Independent-Tangent Mean-Field Pullback)} Suppose $c_0,\beta,\sigma_Z,K_{L-1}>0$, $r_k=\sqrt{c_0+\beta k}$, $J_{f_k}(u_k)=-\mu I_d + Z_k$ with $Z_k\perp(G_k,h_k)$, $\E[Z_k]=0$, $\E[Z_k^\top G Z_k]=\frac{\sigma_Z^2}{d}\Tr(G)I_d$, $K_\ell:=\E[\Tr(G_\ell)]$, and $\bar{\rho}_k:=\E[\hat{h}_k^\top G_k\hat{h}_k]/K_k\in[0,1]$ ($\bar{\rho}_k<1$ when $\mu>0$). Then $K_k>0$ and
+  \item \emph{(Independent-Tangent Mean-Field Pullback)} Suppose $c_0,\beta,\sigma_Z,K_{L-1}>0$, $\mu\ge 0$, $r_k=\sqrt{c_0+\beta k}$, $J_{f_k}(u_k)=-\mu I_d + Z_k$ with $Z_k\perp(G_k,h_k)$, $\E[Z_k]=0$, $\E[Z_k^\top G Z_k]=\frac{\sigma_Z^2}{d}\Tr(G)I_d$, $K_\ell:=\E[\Tr(G_\ell)]$, and $\bar{\rho}_k:=\E[\hat{h}_k^\top G_k\hat{h}_k]/K_k\in[0,1]$ ($\bar{\rho}_k<1$ when $\mu>0$). Then $K_k>0$ and
   \begin{equation*}
     s_k := \frac{K_{k-1}}{K_k} = 1 - \frac{2\mu(1-\bar{\rho}_k)}{r_k} + \frac{\mu^2(1-\bar{\rho}_k)+\sigma_Z^2(1-\frac{1}{d})}{r_k^2} > 0.
   \end{equation*}
   When $\mu=0$, $s_k = 1 + \frac{\sigma_Z^2(1-1/d)}{c_0+\beta k} > 1$ (strictly L-shaped). Let $U(\ell):=\ln K_\ell$ and define $\ell_{\min}^* := ((r_{\min}^*)^2 - c_0)/\beta$ and $\ell_{\max}^* := ((r_{\max}^*)^2 - c_0)/\beta$. When $\mu>0$ and $r_1 < r_{\min}^* \le r_k^* \le r_{\max}^* < r_{L-1}$ for $r_k^*:=\frac{\mu}{2}+\frac{\sigma_Z^2(1-1/d)}{2\mu(1-\bar{\rho}_k)}$, $K_\ell$ strictly decreases for $k<\ell_{\min}^*$ and strictly increases for $k>\ell_{\max}^*$, forming a flat-basin U-shape with continuous isotropic ($\bar{\rho}_k\equiv 1/d$) basin curvature $U''(\ell^*)=\frac{\mu(1-1/d)\beta}{(r^*)^3}$ at $r^*=(\mu^2+\sigma_Z^2)/(2\mu)$.
-  \item \emph{(Breakage under \texttt{CompleteP}, \texttt{mHC}, and \texttt{AttnRes})} Under \texttt{CompleteP} ($A_k\mapsto L^{-1}A_k$, bounded $r_k$) or doubly-stochastic \texttt{mHC} (mixing matrix $C_\ell$ with $C_\ell^\top\mathbf{1}=\mathbf{1}$, $\|C_\ell\|_{\mathrm{op}}\le 1$, step scale $\tilde{\gamma}_L=O(L^{-1})$, and mean stream $\bar{h}_{\ell+1}=\bar{h}_\ell+\tilde{\gamma}_L f_\ell(\RN(\bar{h}_\ell))$), quadratic early amplification shrinks to $1+O(L^{-1})$. Under \texttt{AttnRes} ($h_\ell=\sum_{j=0}^\ell\alpha_{\ell,j}v_j$, $\alpha_{L,j}=\mathrm{softmax}_j(s_{L,j})$ with $s_{L,m}$ independent of $v_L$ for $m<L$, and $\|v_j\|_2\le C_v\sqrt{d}$), $\|h_\ell\|_2\le C_v\sqrt{d}$ unconditionally and $\frac{\partial h_L}{\partial v_L} = \alpha_{L,L}[I_d + (v_L-h_L)(\nabla_{v_L} s_{L,L})^\top]=O(\alpha_{L,L})$.
+  \item \emph{(Breakage under \texttt{CompleteP}, \texttt{mHC}, and \texttt{AttnRes})} Under \texttt{CompleteP} ($A_k\mapsto L^{-1}A_k$, bounded $r_k$) or doubly-stochastic \texttt{mHC} (mixing matrix $C_\ell$ with $C_\ell^\top\mathbf{1}=\mathbf{1}$, $\|C_\ell\|_{\mathrm{op}}\le 1$, step scale $\tilde{\gamma}_L=O(L^{-1})$, and mean stream $\bar{h}_{\ell+1}=\bar{h}_\ell+\tilde{\gamma}_L f_\ell(\RN(\bar{h}_\ell))$), in the zero-drift ($\mu=0$) regime each layer contributes $s_k = 1 + O(L^{-2})$, shrinking cumulative $L$-layer early amplification $\prod_{k=1}^{L-1} s_k$ to $1+O(L^{-1})$ (for nonzero drift $\mu\ne 0$, the $O(L^{-1})$ linear term accumulates to a bounded $\Theta(1)$ factor rather than $1+O(L^{-1})$). Under \texttt{AttnRes} ($h_\ell=\sum_{j=0}^\ell\alpha_{\ell,j}v_j$, $\alpha_{L,j}=\mathrm{softmax}_j(s_{L,j})$ with $s_{L,m}$ independent of $v_L$ for $m<L$, and $\|v_j\|_2\le C_v\sqrt{d}$), $\|h_\ell\|_2\le C_v\sqrt{d}$ unconditionally and $\frac{\partial h_L}{\partial v_L} = \alpha_{L,L}[I_d + (v_L-h_L)(\nabla_{v_L} s_{L,L})^\top]=O(\alpha_{L,L})$.
 \end{enumerate}
 \end{proposition}
 
 \begin{proof}
-Part~(1) follows from $J_{\RN}(h)=\frac{1}{r}P_{\perp h}$ and expanding $G_{k-1}=M_k^\top G_k M_k$. Conditioning Part~(1) on $(G_k,h_k)$, using $Z_k\perp(G_k,h_k)$, $P_{\perp h_k}^2=P_{\perp h_k}$, $\Tr(P_{\perp h_k})=d-1$, and completing the square in $1/r_k$ gives $s_k = \bar{\rho}_k + (1-\bar{\rho}_k)(1-\mu/r_k)^2 + \sigma_Z^2(1-1/d)/r_k^2 > 0$, proving $K_k>0$ and Part~(2) by backward induction; writing $s_k-1=\frac{2\mu(1-\bar{\rho}_k)}{r_k^2}(r_k^*-r_k)$ gives the monotone arms, and differentiating $U'(\ell)\approx -(s(r(\ell))-1)$ at $r(\ell^*)=r^*$ with $r'(\ell^*)=\frac{\beta}{2r^*}$ gives $U''(\ell^*)$. Part~(3) substitutes $A_k\mapsto L^{-1}A_k$ (\texttt{CompleteP}), left-multiplies the \texttt{mHC} state update by $\frac{1}{n}\mathbf{1}^\top$ using $C_\ell^\top\mathbf{1}=\mathbf{1}$, and differentiates $h_L=\sum_m\alpha_{L,m}v_m$ totally via $\partial\alpha_{L,m}/\partial s_{L,L}=\alpha_{L,L}(\delta_{m,L}-\alpha_{L,m})$.
+Part~(1) follows from $J_{\RN}(h)=\frac{1}{r}P_{\perp h}$ (exact under $\varepsilon=0$) and expanding $G_{k-1}=M_k^\top G_k M_k$. Conditioning Part~(1) on $(G_k,h_k)$, using $Z_k\perp(G_k,h_k)$, $P_{\perp h_k}^2=P_{\perp h_k}$, $\Tr(P_{\perp h_k})=d-1$, and completing the square in $1/r_k$ gives $s_k = \bar{\rho}_k + (1-\bar{\rho}_k)(1-\mu/r_k)^2 + \sigma_Z^2(1-1/d)/r_k^2 > 0$, proving $K_k>0$ and Part~(2) by backward induction; writing $s_k-1=\frac{2\mu(1-\bar{\rho}_k)}{r_k^2}(r_k^*-r_k)$ gives the monotone arms, and differentiating $U'(\ell)\approx -(s(r(\ell))-1)$ at $r(\ell^*)=r^*$ with $r'(\ell^*)=\frac{\beta}{2r^*}$ gives $U''(\ell^*)$. Part~(3) substitutes $A_k\mapsto L^{-1}A_k$ (\texttt{CompleteP}), left-multiplies the \texttt{mHC} state update by $\frac{1}{n}\mathbf{1}^\top$ using $C_\ell^\top\mathbf{1}=\mathbf{1}$, and differentiates $h_L=\sum_m\alpha_{L,m}v_m$ totally via $\partial\alpha_{L,m}/\partial s_{L,L}=\alpha_{L,L}(\delta_{m,L}-\alpha_{L,m})$.
 \end{proof}
 
 \subsection{Proofs of Lemma~\ref{lem:vocab_free_kl} and Theorem~\ref{thm:moe_two_sided} (MoE Router-Flip Law)}
@@ -620,10 +866,10 @@ Direct summation gives $\Tr(H_z(p))=\sum_y(p_y-p_y^2)=1-e^{-H_2(p)}$. Since $p_y
 \end{proof}
 
 \begin{proof}[Proof of Theorem~\ref{thm:cot_inflation}]
-\textbf{Part (1).} The KL chain rule follows by tower expectation, and Bretagnolle--Huber from $\sum\sqrt{p_iq_i}\le\sqrt{1-\TV^2}$ with Jensen on $-\ln$. If $m_j\le m_F$, Lemma~\ref{lem:renyi2}(3) gives $\P(E_j^c\mid E_{j-1})\ge\Phi_{\mathcal{N}}(-x_0)$ ($x_0:=m_F/(\sqrt{2}\sigma_z)$), so $\P(E_K)\ge 1-\varepsilon$ forces $\Phi_{\mathcal{N}}(-x_0)\le 1-(1-\varepsilon)^{1/K}\le \frac{2\varepsilon}{K}\le\frac{1}{7}<\Phi_{\mathcal{N}}(-1)$, hence $x_0>1$. Using $\frac{x_0}{x_0^2+1}>\frac{1}{2x_0}$ in Mill's lower bound gives $\frac{e^{-x_0^2/2}}{2\sqrt{2\pi}x_0}<\frac{2\varepsilon}{K}$. Substituting $1/x_0>e^{-x_0^2/4}$ yields $\sigma_z^2<\frac{3m_F^2}{8\ln(K/(4\sqrt{2\pi}\varepsilon))}$, while taking logs directly as $K/\varepsilon\to\infty$ gives $x_0^2\ge(2-o(1))\ln(K/\varepsilon)$ and $\delta_{\KL}^{\mathrm{fork}}\le(1+o(1))\frac{m_F^2(1-e^{-H_2(p_F)})}{8\ln(K/\varepsilon)}$. Conversely, the disjoint first-flip union bound with $\Phi_{\mathcal{N}}(-x_0)\le\frac{1}{2}e^{-x_0^2/2}$ gives the sufficient threshold.
+\textbf{Part (1).} The KL chain rule follows by tower expectation, and Bretagnolle--Huber from $\sum\sqrt{p_iq_i}\le\sqrt{1-\TV^2}$ with Jensen on $-\ln$. If $m_j\le m_F$, Lemma~\ref{lem:renyi2}(3) gives $\P(E_j^c\mid E_{j-1})\ge\Phi_{\mathcal{N}}(-x_0)$ ($x_0:=m_F/(\sqrt{2}\sigma_z)$), so $\P(E_K)\ge 1-\varepsilon$ forces $\Phi_{\mathcal{N}}(-x_0)\le 1-(1-\varepsilon)^{1/K}\le \frac{2\varepsilon}{K}\le\frac{1}{7}<\Phi_{\mathcal{N}}(-1)$, hence $x_0>1$. Using $\frac{x_0}{x_0^2+1}>\frac{1}{2x_0}$ in Mill's lower bound gives $\frac{e^{-x_0^2/2}}{2\sqrt{2\pi}x_0}<\frac{2\varepsilon}{K}$. Substituting $1/x_0>e^{-x_0^2/4}$ yields $\sigma_z^2<\frac{3m_F^2}{8\ln(K/(4\sqrt{2\pi}\varepsilon))}$, while taking logs directly as $K/\varepsilon\to\infty$ gives $x_0^2\ge(2-o(1))\ln(K/\varepsilon)$ and $\delta_{\KL}^{\mathrm{fork}}\le(1+o(1))\frac{m_F^2(1-e^{-H_2(p_F)})}{8\ln(K/\varepsilon)}$. Conversely, the disjoint first-flip union bound with $\Phi_{\mathcal{N}}(-x_0)\le\frac{1}{2}e^{-x_0^2/2}$ bounds the top-2 flip probability across all $K$ forks by $\varepsilon$ (giving $\P(E_K)\ge 1-\varepsilon$ on binary forks); on general $V$-way forks, adding the union bound over the remaining $V-2$ distractors at each fork subtracts at most $K\delta_{\mathrm{tail}}$ from the survival probability, where $\delta_{\mathrm{tail}} := \max_{1\le j\le K}\sum_{y\notin\{y_j^{(1)},y_j^{(2)}\}} \Phi_{\mathcal{N}}\bigl(-(z_{t_j,y_j^{(1)}}-z_{t_j,y})/(\sqrt{2}\sigma_z)\bigr)$.
 
 \textbf{Part (2).} Let $D_0=1$, $D_{n+1}=D_n+\xi_{n+1}$ with $\P(\xi_i=-1)=p_b$, $\P(\xi_i=+1)=1-p_b$, $\tau_{1\to 0}:=\inf\{n\ge 0:D_n=0\}$, and $\tau_N:=\inf\{n\ge 0:D_n\in\{0,N\}\}$ ($N\ge 2$). Note $q_F<q_{\mathrm{crit}}\iff p_b>\frac{1}{2}$.
-\emph{Subcritical ($p_b>\frac{1}{2}$):} For $p_b=1$, $\E[\tau_{1\to 0}]=1$. For $p_b\in(\frac{1}{2},1)$ with $r:=p_b/(1-p_b)>1$, Optional Stopping on $r^{D_{n\wedge\tau_N}}$ gives $\P(D_{\tau_N}=N)=\frac{r-1}{r^N-1}\to 0$, and on $D_{n\wedge\tau_N}+(2p_b-1)(n\wedge\tau_N)$ gives $\E[\tau_N]=\frac{1}{2p_b-1}(1-\frac{N(r-1)}{r^N-1})\uparrow\frac{1}{2p_b-1}=\E[\tau_{1\to 0}]$ by Monotone Convergence. Since milestone $j$ fails $N_j$ times with $\E[N_j]=\frac{q_F}{1-q_F}$, Wald's identity yields $\E[S_j]=\ell_{\mathrm{seg}}(1+\frac{q_F}{(1-q_F)(2p_b-1)})$; summing over $K$ milestones proves~\eqref{eq:cot_inflation_exact}.
+\emph{Subcritical ($p_b>\frac{1}{2}$):} For $p_b=1$, $\E[\tau_{1\to 0}]=1$. For $p_b\in(\frac{1}{2},1)$ with $r:=p_b/(1-p_b)>1$, Optional Stopping on $r^{D_{n\wedge\tau_N}}$ gives $\P(D_{\tau_N}=N)=\frac{r-1}{r^N-1}\to 0$, and on $D_{n\wedge\tau_N}+(2p_b-1)(n\wedge\tau_N)$ gives $\E[\tau_N]=\frac{1}{2p_b-1}(1-\frac{N(r-1)}{r^N-1})\uparrow\frac{1}{2p_b-1}=\E[\tau_{1\to 0}]$ by Monotone Convergence. Under zero-cost entry into $d=1$ (the misstep is counted as the first segment of the excursion, so the per-milestone mean segment count $M=\E[S_j]/\ell_{\mathrm{seg}}$ satisfies $M=(1-q_F)\cdot 1 + q_F(E_1 + M)$), milestone $j$ fails $N_j$ times with $\E[N_j]=\frac{q_F}{1-q_F}$, and Wald's identity yields $\E[S_j]=\ell_{\mathrm{seg}}(1+\frac{q_F}{(1-q_F)(2p_b-1)})$; summing over $K$ milestones proves~\eqref{eq:cot_inflation_exact}.
 \emph{Critical ($p_b=\frac{1}{2}$):} Optional Stopping on $D_{n\wedge\tau_N}$ and $D_{n\wedge\tau_N}^2-(n\wedge\tau_N)$ gives $\E[\tau_N]=N-1\to+\infty$.
 \emph{Supercritical ($p_b<\frac{1}{2}$):} If $p_b=0$, $\tau_{1\to 0}=\infty$ a.s.; for $p_b\in(0,\frac{1}{2})$, Optional Stopping on $r^{D_{n\wedge\tau_N}}$ gives $\P(\tau_{1\to 0}=\infty)=\lim_{N\to\infty}\frac{1-r}{1-r^N}=\frac{1-2p_b}{1-p_b}>0$ and $\E[T_{\mathrm{quant}}]=+\infty$.
 \end{proof}
@@ -633,14 +879,20 @@ Direct summation gives $\Tr(H_z(p))=\sum_y(p_y-p_y^2)=1-e^{-H_2(p)}$. Since $p_y
 \label{app:tables}
 % ============================================================================
 
-Tables~\ref{tab:app_chord_collapse}--\ref{tab:qwen4_n50_detail} provide complete bitrate-by-bitrate numerical certificates, \texttt{FP32} router ablations, Metal v2 micro-benchmarks, \texttt{Qwen3.5-4B} KL baselines, negative-result receipts, true-\texttt{BF16} \texttt{Gemma-4-E2B} \texttt{mx.jvp} certificates, AWQ/GPTQ orthogonality tables, and \texttt{Qwen4-35B-A3B} $N{=}50$ details referenced in \S\ref{sec:singularity_free_rd}--\S\ref{sec:experiments}.
+Tables~\ref{tab:app_chord_collapse}--\ref{tab:qwen4_n50_detail} report bitrate-by-bitrate numerical certificates, \texttt{FP32} router ablations, Metal v2 micro-benchmarks, \texttt{Qwen3.5-4B} KL baselines, and negative-result measurements.
+They also cover true-\texttt{BF16} \texttt{Gemma-4-E2B} \texttt{mx.jvp} certificates, AWQ/GPTQ orthogonality, and \texttt{Qwen4-35B-A3B} $N{=}50$ details referenced in \S\ref{sec:singularity_free_rd}--\S\ref{sec:experiments}.
 
 \paragraph{Kernel Tie-Break Clarification (Table~\ref{tab:qwen4_e2e_oq32e} vs.\ Table~\ref{tab:qwen4_fp32_router}).}
-In Table~\ref{tab:qwen4_e2e_oq32e}, \texttt{oQ3.2e} (\texttt{BF16} router) scores $\KL_{\mathrm{free}}=0.07253$ vs.\ $0.08019$ for Permuted Zipf-KKT (\texttt{BF16}) in Table~\ref{tab:qwen4_fp32_router}: teacher-forced $\KL_{\mathrm{frozen}}$ agrees within $1.8\%$ ($0.03014$ vs.\ $0.02961$), and the entire $0.00766$ gap sits in $\KL_{\mathrm{flip}}$ ($0.04238$ vs.\ $0.05058$) because Table~\ref{tab:qwen4_e2e_oq32e} executes our \texttt{FP32}-accumulating Metal v2 kernel inside \texttt{fast\_qwen4} whereas Table~\ref{tab:qwen4_fp32_router} runs dual-call MLX \texttt{gather\_qmm}, shifting 1-ULP tie-breaks across the $29.65\%$ tie cliff. Similarly, \texttt{oQ3.2e + FP32r} scores $0.07138$ in Table~\ref{tab:qwen4_e2e_oq32e} (against the stock \texttt{BF16}-router \texttt{oQ4e} reference) vs.\ $0.06630$ in Table~\ref{tab:qwen4_fp32_router} (against the matched \texttt{FP32}-router \texttt{oQ4e} reference).
+In Table~\ref{tab:qwen4_e2e_oq32e}, \texttt{oQ3.2e} (\texttt{BF16} router) scores $\KL_{\mathrm{free}}=0.07253$, compared with $0.08019$ for Permuted Zipf-KKT (\texttt{BF16}) in Table~\ref{tab:qwen4_fp32_router}.
+Teacher-forced $\KL_{\mathrm{frozen}}$ agrees within $1.8\%$ ($0.03014$ vs.\ $0.02961$), so the entire $0.00766$ gap sits in $\KL_{\mathrm{flip}}$ ($0.04238$ vs.\ $0.05058$).
+This shift occurs because Table~\ref{tab:qwen4_e2e_oq32e} runs our \texttt{FP32}-accumulating Metal v2 kernel inside \texttt{fast\_qwen4}, whereas Table~\ref{tab:qwen4_fp32_router} runs dual-call MLX \texttt{gather\_qmm}, moving 1-ULP tie-breaks across the $29.65\%$ tie cliff.
+Similarly, \texttt{oQ3.2e + FP32r} scores $0.07138$ in Table~\ref{tab:qwen4_e2e_oq32e} (against the stock \texttt{BF16}-router \texttt{oQ4e} reference) versus $0.06630$ in Table~\ref{tab:qwen4_fp32_router} (against the matched \texttt{FP32}-router \texttt{oQ4e} reference).
 
 \begin{table}[htbp]
 \centering
-\caption{Collapse of the uniform-ball $C^2$ vacuity gap on the $L=40$ nonlinear PreNorm network (\texttt{prenorm\_u}, deterministic RTN chords) via Theorem~\ref{thm:singularity_free_rd}(2). An explicit rank-1 RMSNorm singularity ($\|\Delta W_{2,0}\|_F = 1.655 \ll 20.32\text{--}20.59$) blows up~\eqref{eq:c2_remainder} to $\ge 1.84\times 10^{13}$\,nats, whereas $c_H(\omega_{\max})E_F$ tracks exact KL within $2.09\times$ at 3 bits and $1.02\times$ at 8 bits.}
+\caption{\textbf{Theorem~\ref{thm:singularity_free_rd}(2) collapses synthetic $C^2$ vacuity by 14 orders of magnitude, tracking exact KL within $2.09\times$ at 3 bits and $1.02\times$ at 8 bits.}
+Results on the $L=40$ nonlinear PreNorm network (\texttt{prenorm\_u}, deterministic RTN chords).
+An explicit rank-1 RMSNorm singularity ($\|\Delta W_{2,0}\|_F = 1.655 \ll 20.32\text{--}20.59$) blows up~\eqref{eq:c2_remainder} to $\ge 1.84\times 10^{13}$\,nats, while $c_H(\omega_{\max})E_F$ remains tight across all bit rates.}
 \label{tab:app_chord_collapse}
 \small
 \setlength{\tabcolsep}{4.5pt}
@@ -660,7 +912,9 @@ $R$ & \textbf{Exact $\overline{D}_{\KL}$} & \textbf{Chord Energy $E_F$} & $\omeg
 
 \begin{table}[htbp]
 \centering
-\caption{Verification of Theorem~\ref{thm:moe_two_sided} on an $E=8$, Top-2 softmax-renormalized MoE ($N=100{,}000$, subtractive dither and deterministic RTN). All $9/9$ bitrates satisfy~\eqref{eq:moe_two_sided} ($C_{\mathrm{LB}}=7.41\times 10^{-4} \le 2^R\overline{D}_{\KL}\in[0.1008,0.1193] \le 13.70 + 2^{-R}C_{\mathrm{frz}}$), while $2^R\KL_{\mathrm{flip}}$ converges to $C_{\mathrm{asymp}}=0.098910$. Fitted $\log_2$ slopes ($R=6\dots 12$): $\KL_{\mathrm{frozen}}=-2.0014$, $\KL_{\mathrm{flip}}=-0.9822$.}
+\caption{\textbf{Synthetic Top-2 MoE sweeps satisfy Theorem~\ref{thm:moe_two_sided} on all 9/9 bitrates and confirm $6$ vs.\ $3\,\mathrm{dB/bit}$ decay.}
+Evaluation on an $E=8$, Top-2 softmax-renormalized MoE ($N=100{,}000$, subtractive dither and deterministic RTN).
+Every bitrate satisfies~\eqref{eq:moe_two_sided} ($C_{\mathrm{LB}}=7.41\times 10^{-4} \le 2^R\overline{D}_{\KL}\in[0.1008,0.1193] \le 13.70 + 2^{-R}C_{\mathrm{frz}}$), while $2^R\KL_{\mathrm{flip}}$ converges to $C_{\mathrm{asymp}}=0.098910$ with fitted $\log_2$ slopes ($R=6\dots 12$) of $-2.0014$ ($\KL_{\mathrm{frozen}}$) and $-0.9822$ ($\KL_{\mathrm{flip}}$).}
 \label{tab:app_moe_sandwich}
 \small
 \setlength{\tabcolsep}{4.5pt}
@@ -683,7 +937,9 @@ $R$ & $\KL_{\mathrm{frozen}}$ (dith) & $\KL_{\mathrm{flip}}$ (dith) & \textbf{Fl
 
 \begin{table}[htbp]
 \centering
-\caption{Theorem~\ref{thm:singularity_free_rd}(2) on real $248{,}320$-vocabulary \texttt{Qwen3.5-4B} across all 32 \texttt{down\_proj} matrices ($B=4$, $512$ held-out \texttt{MATH-500} tokens; \texttt{exp\_track2\_qwen\_calib/qwen35\_4b\_results.json}, independently replicated $5/5$ PASS on a second held-out prompt batch in \texttt{exp\_2994\_math500/calibration\_receipt.json}). Both $\overline{D}_{\KL}\le c_H(\omega_{\max})E_F$ and $\overline{H}^2\le\frac{1}{2}E_F$ hold strictly on $5/5$ bitrates. Here $E_F$ uses 3-point Gauss--Legendre central finite differences ($\varepsilon_t=0.02$) on \texttt{FP16}-cast \texttt{down\_proj} weights, whose \texttt{FP16} rounding divided by $0.04$ induces a conservative $\approx 0.38$ floor at $R\ge 4$.}
+\caption{\textbf{Theorem~\ref{thm:singularity_free_rd}(2) holds strictly on all 5/5 bitrates on $248{,}320$-vocabulary \texttt{Qwen3.5-4B}.}
+Evaluated across all 32 \texttt{down\_proj} matrices ($B=4$, $512$ held-out \texttt{MATH-500} tokens; \texttt{exp\_track2\_qwen\_calib/qwen35\_4b\_results.json}), and replicated $5/5$ PASS on the calibration prompt batch (\texttt{cal\_items[0:4]}) in \texttt{exp\_2994\_math500/calibration\_receipt.json} ($51.1\times$ at $R{=}2$, $93.5\times$ at $R{=}3$).
+Both $\overline{D}_{\KL}\le c_H(\omega_{\max})E_F$ and $\overline{H}^2\le\frac{1}{2}E_F$ pass across all five rates; 3-point Gauss--Legendre central finite differences ($\varepsilon_t=0.02$) on \texttt{FP16}-cast weights (whose \texttt{FP16} rounding divided by $0.04$ limits sensitivity) induce a conservative $\approx 0.38$ floor at $R\ge 4$.}
 \label{tab:app_qwen35_prop91}
 \small
 \setlength{\tabcolsep}{4.5pt}
@@ -702,7 +958,9 @@ $R$ & $\|\Delta\theta\|_2$ & \textbf{Exact $\overline{D}_{\KL}$} & $\omega_{\max
 
 \begin{table}[htbp]
 \centering
-\caption{Router matmul precision ablation on \texttt{Qwen4-35B-A3B} (40 layers, Top-8, $1{,}024$ held-out \texttt{MATH-500} tokens), evaluated against each policy's matched-router 4-bit reference (\texttt{oQ4e} \texttt{BF16} vs.\ \texttt{FP32} differ by $\KL=0.03381$). Pre-cast \texttt{FP32} routers ($+40$\,MiB, $+0.273$\,ms/tok at $B{=}1$) eliminate $100\%$ of exact ties ($29.65\%\to 0.00\%$), confirm the geometric flip floor ($\KL_{\mathrm{flip}}=0.0448$), and make offline permutation tie-invariant ($2.94\times$ $\KL_{\mathrm{free}}$ / $5.72\times$ $\KL_{\mathrm{frozen}}$).}
+\caption{\textbf{Pre-cast \texttt{FP32} routers eliminate 100\% of \texttt{BF16} exact ties while preserving the intrinsic $3\,\mathrm{dB/bit}$ flip floor on \texttt{Qwen4-35B-A3B}.}
+Router precision ablation across 40 layers (Top-8, $1{,}024$ held-out \texttt{MATH-500} tokens), evaluated against each policy's matched-router 4-bit reference (\texttt{oQ4e} \texttt{BF16} vs.\ \texttt{FP32} differ by $\KL=0.03381$).
+Pre-casting ($+40$\,MiB, $+0.273$\,ms/tok at $B{=}1$) drives exact ties from $29.65\%$ to $0.00\%$, confirms the geometric flip floor ($\KL_{\mathrm{flip}}=0.0448$), and makes offline permutation tie-invariant ($2.94\times$ $\KL_{\mathrm{free}}$ / $5.72\times$ $\KL_{\mathrm{frozen}}$).}
 \label{tab:qwen4_fp32_router}
 \small
 \setlength{\tabcolsep}{4.5pt}
@@ -724,7 +982,10 @@ Permuted Zipf-KKT 3.20b (\texttt{BF16}) & 29.65\% & 0.03125 & 0.08019 & 0.02961 
 
 \begin{table}[htbp]
 \centering
-\caption{Paired \textsc{ABBA} micro-benchmark ($\text{chain\_ops}=32$, Apple M4 Pro, $E{=}256$, $K{=}2048$, $I{=}512$, $n_{\mathrm{hot}}{=}51$) of our zero-sync mixed-bit Metal v2 \texttt{SwitchGLU} (\texttt{FP32} parity $\le 1.0\times 10^{-7}$, $\cos\ge 0.99999994$) vs.\ native MLX uniform \texttt{gather\_qmm} and clamped Dual-Call MLX. Ratios are medians of interleaved pairwise \textsc{ABBA} trials (Dual MLX vs.\ \texttt{Q3} is $1.86\text{--}2.32\times$; at $B{=}1$ both ratios use Metal Fused, while at $B{=}8$ ``vs.\ \texttt{Q3}'' uses Metal Unfused and ``vs.\ \texttt{Q4}'' uses Metal Fused). In the merged production kernel (\texttt{fast-silicon}, $\cos\ge 0.999994$, zero swap), $B{=}8$ Zipf similarly reaches $391.9\,\mu$s ($0.780\times$ vs.\ MLX \texttt{Q3}) on M4 Pro and $518.8\,\mu$s ($0.868\times$ vs.\ \texttt{Q3} / $0.762\times$ vs.\ \texttt{Q4}) on $24$\,GB Apple M5 ($B{=}1$ Zipf: $114.8\,\mu$s $= 0.939\times$ vs.\ \texttt{Q4} on M5).}
+\caption{\textbf{Zero-sync mixed-bit Metal v2 beats native MLX \texttt{Q3} and \texttt{Q4} across $B\in\{1,8\}$ while Dual-Call MLX stalls $1.86\text{--}2.32\times$ slower.}
+Paired \textsc{ABBA} \texttt{SwitchGLU} micro-benchmark ($\text{chain\_ops}=32$, Apple M4 Pro, $E{=}256$, $K{=}2048$, $I{=}512$, $n_{\mathrm{hot}}{=}51$; \texttt{FP32} parity $\le 1.0\times 10^{-7}$, $\cos\ge 0.99999994$).
+Ratios are medians of interleaved pairwise trials (at $B{=}1$ both ratios use Metal Fused; at $B{=}8$, ``vs.\ \texttt{Q3}'' uses Metal Unfused and ``vs.\ \texttt{Q4}'' uses Metal Fused).
+In the merged production kernel (\texttt{fast-silicon}, $\cos\ge 0.999994$, zero swap), $B{=}8$ Zipf reaches $391.9\,\mu$s ($0.780\times$ vs.\ MLX \texttt{Q3}) on M4 Pro and $518.8\,\mu$s ($0.868\times$ vs.\ \texttt{Q3} / $0.762\times$ vs.\ \texttt{Q4}) on $24$\,GB Apple M5 ($B{=}1$ Zipf: $114.8\,\mu$s $= 1.208\times$ vs.\ \texttt{Q3} / $0.939\times$ vs.\ \texttt{Q4} on M5).}
 \label{tab:metal_mixed_gather_qmm}
 \small
 \setlength{\tabcolsep}{4pt}
@@ -742,7 +1003,9 @@ $B{=}8$ ($M{=}64$), Zipf ($G{=}0.75$) & 387.1\,$\mu$s & 370.2\,$\mu$s & 746.0\,$
 
 \begin{table}[htbp]
 \centering
-\caption{Held-out \texttt{MATH-500} ($2{,}048$ tokens) teacher-forced KL on \texttt{Qwen3.5-4B} (32 layers, $248\text{K}$ vocab) at matched $3.25$\,bpw MLP precision. Forking-Token Hutchinson KKT ($12.3\text{--}14.4$\,s calibration) beats all heuristic and random baselines with neutral \textsc{ABBA} latency ($0.983\times$).}
+\caption{\textbf{Forking-Token Hutchinson KKT beats every heuristic and random baseline at $3.25$\,bpw on \texttt{Qwen3.5-4B} with neutral latency.}
+Held-out \texttt{MATH-500} ($2{,}048$ tokens) teacher-forced KL across 32 layers ($248\text{K}$ vocab) at matched $3.25$\,bpw MLP precision.
+Calibration runs in $12.3\text{--}14.4$\,s with neutral \textsc{ABBA} decode latency ($0.983\times$).}
 \label{tab:qwen35_kl}
 \small
 \fitwidth{\begin{tabular}{@{}lccccc@{}}
@@ -763,7 +1026,8 @@ Oracle Ground-Truth KKT & 3.25 & $\{2\text{--}6,12,18,31\}$ & 0.11167 & 9.62\% &
 
 \begin{table}[htbp]
 \centering
-\caption{Honest negative result: late-layer logit-Fisher eigenbasis shaping ($3.00$\,bpw) beats White 4-bit on synthetic PreNorm (\texttt{prenorm\_u}), yet regresses severely against White 3-bit on both real trained checkpoints despite heavy-tailed $G_L$ spectra ($\kappa_{10\%}=80.5\text{--}84.2$).}
+\caption{\textbf{Honest negative result: late-layer logit-Fisher eigenbasis shaping wins on synthetic PreNorm but regresses severely on real checkpoints.}
+Comparison at $3.00$\,bpw against White 3-bit and 4-bit baselines on synthetic PreNorm (\texttt{prenorm\_u}) and both Qwen models, despite heavy-tailed real $G_L$ spectra ($\kappa_{10\%}=80.5\text{--}84.2$).}
 \label{tab:negative_shaping}
 \small
 \setlength{\tabcolsep}{4.5pt}
@@ -784,7 +1048,9 @@ Synthetic $L=40$ ($L_{36\text{--}39}$) & $126.4$ / $26.4\times$ & $9.34\times 10
 
 \begin{table}[htbp]
 \centering
-\caption{Exact analytical \texttt{mx.jvp} verification of Theorem~\ref{thm:singularity_free_rd}(2) from true unquantized \texttt{BF16} on Google \texttt{Gemma-4-E2B} ($35$ \texttt{down\_proj} layers, $262{,}144$ vocab, $512$ held-out \texttt{MATH-500} tokens). Analytical \texttt{mx.jvp} eliminates the \texttt{FP16} finite-difference floor seen in Table~\ref{tab:app_qwen35_prop91}, tightening to $1.24\times$ exact KL at 6 bits while staying $10^{9}\text{--}10^{15}\times$ tighter than the naive likelihood-ratio bound $e^{\omega_{\max}}E_F$ at 2--3 bits.}
+\caption{\textbf{Analytical \texttt{mx.jvp} tightens Theorem~\ref{thm:singularity_free_rd}(2) from $17.3\times$ at 3 bits to $1.24\times$ exact KL at 6 bits on true-\texttt{BF16} \texttt{Gemma-4-E2B}.}
+Evaluated on all $35$ \texttt{down\_proj} layers ($262{,}144$ vocab, $512$ held-out \texttt{MATH-500} tokens; \texttt{verify\_gemma4\_chord\_jvp.py}), staying $10^{9}\text{--}10^{15}\times$ tighter than $e^{\omega_{\max}}E_F$ at 2--3 bits and eliminating the \texttt{FP16} finite-difference floor in Table~\ref{tab:app_qwen35_prop91}.
+\emph{Protocol disclosure:} Group-64 uniform dither applies strictly to \texttt{down\_proj} weights promoted to \texttt{FP32} along $W_\ell(t)=W_\ell(0)+t\Delta W_\ell$, \texttt{CastLinear} casts inter-layer activations back to \texttt{BF16}, and $E_F$ uses 3-point Gauss--Legendre quadrature of the analytical \texttt{mx.jvp} integrand on $t\in[0,1]$.}
 \label{tab:app_gemma4_jvp}
 \small
 \setlength{\tabcolsep}{4.5pt}
@@ -803,7 +1069,8 @@ $R$ & \textbf{Exact $\overline{D}_{\KL}$} & \textbf{Chord Energy $E_F$} & $\omeg
 
 \begin{table}[htbp]
 \centering
-\caption{Orthogonality of Forking-Token Hutchinson KKT to RTN, AWQ, and bit-exact block-64 GPTQ ($g{=}64$, held-out $1{,}024$-tok \texttt{MATH-500}) on true-\texttt{BF16} Google \texttt{Gemma-4-E2B} ($3.2545$\,bpw $= 14/55$ MLP units, $+0.0$\,MiB swap) and \texttt{Qwen3.5-4B} ($3.2500$\,bpw $= 8/32$ layers, $+0.0$\,MiB swap). KKT gains persist across every quantizer and peak on top of GPTQ ($1.85\times$ and $1.65\times$).}
+\caption{\textbf{Forking-Token Hutchinson KKT compounds with RTN, AWQ, and GPTQ on both models, peaking on GPTQ ($1.85\times$ and $1.65\times$).}
+Held-out $1{,}024$-tok \texttt{MATH-500} KL ($g{=}64$, $+0.0$\,MiB swap) on true-\texttt{BF16} Google \texttt{Gemma-4-E2B} ($3.2545$\,bpw $= 14/55$ MLP units) and \texttt{Qwen3.5-4B} ($3.2500$\,bpw $= 8/32$ layers) under RTN, AWQ, and bit-exact block-64 GPTQ.}
 \label{tab:app_awq_gptq_orthog}
 \small
 \setlength{\tabcolsep}{3.5pt}
@@ -824,7 +1091,9 @@ $1{,}024$ tok) & GPTQ & 0.07925 & 0.06147 & 0.05815 & \textbf{0.04804} & $90.92\
 
 \begin{table}[htbp]
 \centering
-\caption{Powered \texttt{Qwen4-35B-A3B} balanced $N{=}50$ \texttt{MATH-500} ($10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}1024$, greedy) + $8\text{K}$ retrieval ($6$ \texttt{NoLiMa} official \texttt{contains} [strict primary-entity: $5/6$, $3/6$, $4/6$, $3/6$, $3/6$, $\mathbf{5/6}$] + $4$ \texttt{MQAR}) and matched 4-arm mirror-paired E2E decode speed across isolated fresh subprocesses (all 5 base accuracy arms $\le 21.66$\,GiB OS peak, $+0.0$\,MiB swap; $^*$standalone zero-swap clean-speed passes outside the 4-arm mirror; $^\ddagger$5-domain $9.0$\,s calibration + full 4-bit $L_{24\text{--}25}$ floor + fused \texttt{FP32}r at $16.84$\,GiB active: $+0.0$\,MiB swap in screen [$56.96$\,tok/s, $21.68$\,GiB peak], and $49.06$\,tok/s / $21.73$\,GiB peak during host-contended Stage-3 confirmation [$-486.6$\,MiB swap change during active execution after a $+3.03$\,GiB pre-lock host spike]).}
+\caption{\textbf{Zipf-KKT matches 4-bit \texttt{MATH-500} ($74.0\%$) across $N{=}50$ problems, while 5-domain calibration plus $L_{24\text{--}25}$ restores $5/6$ strict \texttt{NoLiMa 8K} parity.}
+Powered \texttt{Qwen4-35B-A3B} balanced $N{=}50$ \texttt{MATH-500} ($10$/level $L_1\text{--}L_5$, $\mathrm{max\_tokens}{=}1024$, greedy), $8\text{K}$ retrieval ($6$ \texttt{NoLiMa} official \texttt{contains} [strict primary-entity: $5/6$, $3/6$, $4/6$, $3/6$, $3/6$, $\mathbf{5/6}$] + $4$ \texttt{MQAR}), and 4-arm mirror E2E decode in isolated subprocesses (all 5 base arms $\le 21.66$\,GiB peak, $+0.0$\,MiB swap).
+Notes: $^*$standalone zero-swap clean-speed passes outside the 4-arm mirror; $^\ddagger$5-domain $9.0$\,s calibration + full 4-bit $L_{24\text{--}25}$ floor + fused \texttt{FP32}r at $16.84$\,GiB active: $+0.0$\,MiB swap in screen ($56.96$\,tok/s, $21.68$\,GiB peak), and $49.06$\,tok/s / $21.73$\,GiB peak during host-contended Stage-3 confirmation ($-486.6$\,MiB swap change during active execution after a $+3.03$\,GiB pre-lock host spike).}
 \label{tab:qwen4_n50_detail}
 \small
 \setlength{\tabcolsep}{3.5pt}
@@ -842,27 +1111,31 @@ Layer-KKT ($3.20$b) & 66.0\% (33/50) & 10/6/7/6/4 & 258 & 1/50 & 83.3 / 100\% & 
 \end{tabular}}
 \end{table}
 
+\clearpage
 % ============================================================================
 \section{Extended Theoretical Positioning}
 \label{app:extended_related}
 % ============================================================================
 
 Two mathematical contrasts from recent literature further illuminate our theory:
-\begin{enumerate}[leftmargin=*,itemsep=2pt]
-  \item \emph{Unconstrained Top-$k$ MoE routing vs.\ Optimal-Transport / Brenier load-balanced routing:} Quantitative stability of quadratic optimal-transport (Brenier) maps~\citep{merigot2020stability} obeys a sharp $1/3$-H\"older exponent $\|T_\mu - T_\nu\|_{L^2} \lesssim W_2(\mu,\nu)^{1/3}$ with a three-atom obstruction~\citep{wang2026onethird}. By contrast, unconstrained Top-$k$ argmax routing suffers $\Theta(2^{-R})$ KL distortion ($\Theta(\sigma^{1/2})$ in $L^2$); imposing hard optimal-transport mass-balancing across Zipf-skewed MoE experts ($\mathrm{Gini}=0.75$) would incur even harsher $1/3$-stability jumps under router perturbations rather than removing boundary non-regularity.
-  \item \emph{Log-concave rotated blocks vs.\ heavy-tailed structural skews:} By the entropy constraints of \citet{bobkov2011entropy}, the differential entropy per coordinate of any log-concave random vector differs from a variance-matched Gaussian by at most a small constant involving the isotropic constant $L_n$ (with the sharp one-dimensional and product-distribution ceiling $\frac{1}{2}\log_2(2\pi/e)\approx 0.604$\,bits/dim attained by $\mathrm{Exp}(1)$). Thus rotation-smoothed log-concave weight blocks~\citep{ashkboos2024quarot,tseng2024quipsharp} cannot dramatically beat Gaussian rate-distortion water-filling on their own, whereas genuinely non-log-concave structural skews---above all Zipf expert traffic skew across MoE experts---unlock multi-fold functional KL reductions.
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=2pt]
+  \item \emph{Unconstrained Top-$k$ MoE routing vs.\ Optimal-Transport / Brenier load-balanced routing:} Quantitative stability of quadratic optimal-transport (Brenier) maps~\citep{merigot2020stability} obeys a sharp $1/3$-H\"older exponent $\|T_\mu - T_\nu\|_{L^2} \lesssim W_2(\mu,\nu)^{1/3}$ with a three-atom obstruction~\citep{wang2026onethird}. By contrast, unconstrained Top-$k$ argmax routing suffers $\Theta(2^{-R})$ KL distortion ($\Theta(\sigma^{1/2})$ in $L^2$). Imposing hard optimal-transport mass-balancing across Zipf-skewed MoE experts ($\mathrm{Gini}=0.75$) would incur even harsher $1/3$-stability jumps under router noise rather than removing boundary non-regularity.
+  \item \emph{Log-concave rotated blocks vs.\ heavy-tailed structural skews:} By \citet{bobkov2011entropy}, the per-coordinate differential entropy of any log-concave random vector stays within a small constant of a variance-matched Gaussian (controlled by the isotropic constant $L_n$, with sharp 1D and product ceiling $\frac{1}{2}\log_2(2\pi/e)\approx 0.604$\,bits/dim attained by $\mathrm{Exp}(1)$). Rotation-smoothed log-concave weight blocks~\citep{ashkboos2024quarot,tseng2024quipsharp} therefore cannot far beat Gaussian water-filling alone, whereas non-log-concave structural skews---especially Zipf MoE traffic---unlock multi-fold functional KL cuts.
 \end{enumerate}
 
+\vspace{-4pt}
 % ============================================================================
 \section{Pure-Kernel Lean~4.36 Formalization and Audit Receipts}
 \label{app:lean4_verification}
 % ============================================================================
 
-The directory \texttt{artifact/lean/} archives a self-contained pure-kernel Lean~4 formalization (\texttt{leanprover/lean4:v4.36.0}, cached Mathlib \texttt{v4.36.0}) covering $20/20$ frozen theorems supporting Paper~\#2 inside the shared 29-theorem \texttt{Thm4D1} module (\texttt{Thm4D1Defs.lean}, frozen \texttt{Thm4D1Spec.lean}, and \texttt{Thm4D1Proofs.lean}; the remaining $9$ theorems formalize companion results in Paper~\#3).
+The directory \texttt{artifact/lean/} archives a self-contained pure-kernel Lean~4 formalization (\texttt{leanprover/lean4:v4.36.0}, cached Mathlib \texttt{v4.36.0}) covering $20/20$ frozen theorems for Paper~\#2 inside the shared 29-theorem \texttt{Thm4D1} module (\texttt{Thm4D1Defs.lean}, frozen \texttt{Thm4D1Spec.lean}, and \texttt{Thm4D1Proofs.lean}; the other $9$ theorems formalize companion results in Paper~\#3).
 
 \begin{table}[htbp]
 \centering
-\caption{Pure-kernel Lean~4.36 theorem inventory (\texttt{artifact/lean/Thm4D1Proofs.lean}) and 4-layer audit summary (\texttt{artifact/lean/verify/AUDIT\_4LAYER\_RECEIPT.md}, \texttt{BLIND\_REFEREE\_REPORT.md}). All $20/20$ theorems use strictly standard axioms \texttt{[propext, Classical.choice, Quot.sound]} with zero \texttt{sorry}, zero \texttt{admit}, and zero \texttt{native\_decide}.}
+\vspace{-4pt}
+\caption{\textbf{Pure-kernel Lean~4.36 formalizes 20/20 Paper~\#2 declarations with zero \texttt{sorry} and standard axioms only.}
+Theorem inventory (\texttt{artifact/lean/Thm4D1Proofs.lean}) and 4-layer audit (\texttt{artifact/lean/verify/AUDIT\_4LAYER\_RECEIPT.md}, \texttt{BLIND\_REFEREE\_REPORT.md}); all declarations depend strictly on \texttt{[propext, Classical.choice, Quot.sound]} with zero \texttt{admit} and zero \texttt{native\_decide}.}
 \label{tab:lean4_paper2}
 \small
 \setlength{\tabcolsep}{4pt}
@@ -880,14 +1153,18 @@ Thm.~\ref{thm:cot_inflation}(2) \& Lem.~\ref{lem:renyi2}(1) & 8 & \texttt{qCrit\
  & & \texttt{cot\_supercritical\_derailment\_prob}, \texttt{renyi2\_fisher\_trace\_bounds}, \texttt{renyi2\_fisher\_quad\_bound} \\
 \bottomrule
 \end{tabular}}
+\vspace{-4pt}
 \end{table}
 
 \paragraph{Mechanical Verification \& Scope Disclosure.}
-Across all $20/20$ Paper~\#2 declarations (and all $29/29$ declarations in \texttt{Thm4D1Proofs.lean}), the archived audit (\texttt{artifact/lean/verify/AUDIT\_4LAYER\_RECEIPT.md}) certifies:
-(i) \emph{Static \& Kernel \texttt{Expr} Equivalence:} zero forbidden constructs (\texttt{sorry}, \texttt{admit}, \texttt{native\_decide}, \texttt{Lean.ofReduceBool}, \texttt{Lean.trustCompiler}, custom axioms), $100\%$ alpha-equivalent raw Lean kernel \texttt{ConstantInfo.type} expressions and identical \texttt{levelParams} against frozen \texttt{Thm4D1Spec.lean}, and \texttt{\#print axioms} strictly within \texttt{[propext, Classical.choice, Quot.sound]};
-(ii) \emph{Independent Kernel Checkers:} both \texttt{lake env leanchecker Thm4D1Proofs} ($2.222$\,GiB max RSS) and \texttt{lake env leanchecker-paranoid Thm4D1Proofs} ($2.149$\,GiB max RSS, $+0.00$\,MiB swap delta) exit $0$ (note: the separate two-process \texttt{leanexport | nanoda\_bin} pipe exceeded the $4$\,GiB host RAM guardrail at $4.003$\,GiB on \texttt{Thm4D1Proofs} and is not claimed here);
-(iii) \emph{Exhaustive Vacuity \& Numerical Checks:} $20/20$ ($29/29$ shared) isolated opaque-conclusion vacuity probes fail cleanly inside their tactic blocks (zero contradictory hypotheses), and randomized boundary/property checks pass with $0$ failures; and
-(iv) \emph{Blind Referee:} fresh-context comment-stripped back-translation (\texttt{BLIND\_REFEREE\_REPORT.md}) returns \textbf{ACCEPT} ($0$ P0, $0$ P1).
-Explicitly respecting scope boundaries, the Lean suite formalizes finite discrete context spaces and $C^1$ logit paths for Theorem~\ref{thm:singularity_free_rd}(1)--(2), the deterministic post-expectation $\Theta(2^{-R})$ scaling sandwich together with the layer-cake integral and single-swap KL lemmas for Theorem~\ref{thm:moe_two_sided}, and the deterministic fixed-point equations and root structure for Theorem~\ref{thm:cot_inflation}(2) (while measure-theoretic probability spaces, Optional Stopping, Efron--Stein additivity, KKT water-filling, and Theorem~\ref{thm:cot_inflation}(1) remain proved in Appendix~\ref{app:proofs}).
+Across all $20/20$ Paper~\#2 declarations (and all $29/29$ declarations in \texttt{Thm4D1Proofs.lean}), the archived audit (\texttt{artifact/lean/verify/AUDIT\_4LAYER\_RECEIPT.md}) certifies four layers.
+(i) \emph{Static \& Kernel \texttt{Expr} Equivalence:} Zero forbidden constructs (\texttt{sorry}, \texttt{admit}, \texttt{native\_decide}, \texttt{Lean.ofReduceBool}, \texttt{Lean.trustCompiler}, custom axioms), $100\%$ alpha-equivalent raw kernel \texttt{ConstantInfo.type} expressions and identical \texttt{levelParams} against frozen \texttt{Thm4D1Spec.lean}, and \texttt{\#print axioms} strictly in \texttt{[propext, Classical.choice, Quot.sound]}.
+(ii) \emph{Independent Kernel Checkers:} Both \texttt{lake env leanchecker Thm4D1Proofs} ($2.222$\,GiB max RSS) and \texttt{lake env leanchecker-paranoid Thm4D1Proofs} ($2.149$\,GiB max RSS, $+0.00$\,MiB swap delta) exit $0$ (the separate \texttt{leanexport | nanoda\_bin} pipe exceeded the $4$\,GiB host RAM guardrail at $4.003$\,GiB and is not claimed here).
+(iii) \emph{Vacuity \& Numerical Checks:} All $20/20$ ($29/29$ shared) isolated opaque-conclusion vacuity probes fail cleanly inside their tactic blocks, and randomized property checks pass with $0$ failures.
+(iv) \emph{Blind Referee:} Fresh-context comment-stripped back-translation (\texttt{BLIND\_REFEREE\_REPORT.md}) returns \textbf{\texttt{PASS WITH SCOPE NOTES}} ($0$ P0, $0$ P1; full \texttt{SC-1}--\texttt{SC-4} disclosure in \texttt{artifact/lean/SCOPE.md}).
+
+Explicitly respecting scope boundaries, the Lean suite formalizes finite discrete context spaces and $C^1$ logit paths for Theorem~\ref{thm:singularity_free_rd}(1)--(2), Lemma~\ref{lem:vocab_free_kl}, and Lemma~\ref{lem:renyi2}(1).
+It likewise formalizes the deterministic post-expectation $\Theta(2^{-R})$ sandwich, layer-cake integral, and single-swap KL lemmas for Theorem~\ref{thm:moe_two_sided}, plus the deterministic fixed-point equations and root structure for Theorem~\ref{thm:cot_inflation}(2).
+Measure-theoretic probability spaces, Markov-chain Optional Stopping, Efron--Stein additivity, KKT water-filling, and Theorem~\ref{thm:cot_inflation}(1) remain proved in Appendix~\ref{app:proofs}.
 
 \end{document}

@@ -1,0 +1,69 @@
+{
+  "inputs_sha256": {
+    "docs": "ac081fd9f79d62b6414fbccfcc33a0f72b301d47dc3f563e0b944f69c9be98bd",
+    "queries": "bcfa4f59ec65730288b46d2156cc4db1e7ba3082963638f0127cd491ecd2a9fd",
+    "chunk4k": "8b8759305269984814d3a6ae07376f44853f37823363c1be5a45083d057e1262",
+    "query_offsets": "15170ea2fdde9427c39ee69591fbe79f618f7b708bffdc2f20a853e477cf328d"
+  },
+  "corpus_vectors": 11938,
+  "passages": 735,
+  "questions": 568,
+  "reference_neighbors": 5680,
+  "nlist": 32,
+  "results": [
+    {
+      "nprobe": 8,
+      "candidate_docs": 256,
+      "rerank_k": 64,
+      "hits": 5626
+    },
+    {
+      "nprobe": 8,
+      "candidate_docs": 256,
+      "rerank_k": 128,
+      "hits": 5626
+    },
+    {
+      "nprobe": 8,
+      "candidate_docs": 512,
+      "rerank_k": 64,
+      "hits": 5668
+    },
+    {
+      "nprobe": 8,
+      "candidate_docs": 512,
+      "rerank_k": 128,
+      "hits": 5668
+    },
+    {
+      "nprobe": 16,
+      "candidate_docs": 256,
+      "rerank_k": 64,
+      "hits": 5623
+    },
+    {
+      "nprobe": 16,
+      "candidate_docs": 256,
+      "rerank_k": 128,
+      "hits": 5623
+    },
+    {
+      "nprobe": 16,
+      "candidate_docs": 512,
+      "rerank_k": 64,
+      "hits": 5673
+    },
+    {
+      "nprobe": 16,
+      "candidate_docs": 512,
+      "rerank_k": 128,
+      "hits": 5675
+    },
+    {
+      "nprobe": 32,
+      "candidate_docs": null,
+      "rerank_k": 64,
+      "hits": 5678
+    }
+  ]
+}

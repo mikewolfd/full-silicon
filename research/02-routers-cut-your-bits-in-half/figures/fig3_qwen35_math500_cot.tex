@@ -14,6 +14,7 @@
 \definecolor{oiGrid}{HTML}{E4E7EC}%
 \begin{tikzpicture}
 \begin{groupplot}[
+  set layers,
   group style={group size=2 by 1, horizontal sep=1.55cm},
   width=0.47\textwidth,
   height=0.35\textwidth,
@@ -32,22 +33,23 @@
   xlabel={Difficulty Level ($n{=}10$/level) \& Overall},
   ylabel={Verified Pass@1 (\%)},
   xmin=0.4, xmax=7.0,
-  ymin=0, ymax=116,
+  ymin=0, ymax=134,
   xtick={1,2,3,4,5,6.35},
   xticklabels={$L_1$,$L_2$,$L_3$,$L_4$,$L_5$,\textbf{All}},
   ytick={0,20,40,60,80,100},
   ymajorgrids=true,
   xmajorgrids=false,
   legend style={
-    at={(0.50,0.98)}, anchor=north,
+    at={(0.50,0.985)}, anchor=north,
     legend columns=2, font=\tiny, draw=oiGrid, fill=white, fill opacity=0.95,
-    inner sep=1.8pt, column sep=4pt, row sep=0.2pt
+    inner sep=1.6pt, column sep=4pt, row sep=0.2pt
   },
 ]
-\addplot[draw=none, fill=oiGrid, fill opacity=0.35, forget plot]
-  coordinates {(5.72,0) (7.0,0) (7.0,116) (5.72,116)} \closedcycle;
-\draw[oiMuted, dashed, line width=0.6pt] (axis cs:5.68,0) -- (axis cs:5.68,116);
-\draw[oiBlue, dashed, line width=0.6pt, opacity=0.6] (axis cs:5.72,84) -- (axis cs:7.0,84);
+\begin{pgfonlayer}{axis background}
+  \fill[oiGrid, fill opacity=0.35] (axis cs:5.68,0) rectangle (axis cs:7.0,134);
+\end{pgfonlayer}
+\draw[oiMuted, dashed, line width=0.6pt] (axis cs:5.68,0) -- (axis cs:5.68,104);
+\draw[oiBlue, dashed, line width=0.6pt, opacity=0.6] (axis cs:5.68,84) -- (axis cs:7.0,84);
 
 \addplot[fill=oiBlue, draw=oiBlue, fill opacity=0.90] coordinates {(1.00,100.0) (2.00,90.0) (3.00,80.0) (4.00,90.0) (5.00,60.0) (6.35,84.0)};
 \addlegendentry{4b Ref (84\%)}
@@ -98,7 +100,7 @@
 \addplot[oiPurple, fill opacity=0.14, forget plot] fill between[of=fable and sharp];
 \addplot[oiGreen, fill opacity=0.07, forget plot] fill between[of=sharp and exactkl];
 
-\node[draw=oiGreen, fill=white, fill opacity=0.94, rounded corners=2pt, inner sep=2pt, font=\tiny, align=left, anchor=south west]
-  at (axis cs:1.80,0.00050) {\textcolor{oiGreen}{\textbf{5/5 rates verified}}\\ vs.\ $C^2$ ball $\ge 10^{13}$};
+\node[draw=oiGreen, fill=white, fill opacity=0.94, rounded corners=2pt, inner sep=1.8pt, font=\tiny, align=left, anchor=south west]
+  at (axis cs:1.80,0.00048) {\textcolor{oiGreen}{\textbf{5/5 verified (eval \& cal.)}}\\ 3b: $98\times$ / $93.5\times$; $-32\%$ vs.\ lin.};
 \end{groupplot}
 \end{tikzpicture}

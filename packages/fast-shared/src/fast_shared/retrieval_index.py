@@ -136,6 +136,9 @@ def _write_aligned_shard(
                 del contig
             total_bytes = _align64(cursor)
             fh.write(bytes(total_bytes - cursor))
+            # Finish pending writes before readers map the newly published shard.
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, out_dir / filename)
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)

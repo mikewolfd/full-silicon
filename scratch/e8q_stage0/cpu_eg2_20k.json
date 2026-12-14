@@ -1,0 +1,116 @@
+{
+  "dataset": "fiqa_eg2",
+  "documents": 20000,
+  "queries": 128,
+  "dimensions": 512,
+  "code_and_metadata_bytes_per_vector": {
+    "e8q": 36,
+    "pq4d": 68
+  },
+  "shared_rerank_bytes_per_vector": 1024,
+  "target": 0.99,
+  "calibration": {
+    "e8q": [
+      [
+        10,
+        0.53671875
+      ],
+      [
+        16,
+        0.66015625
+      ],
+      [
+        32,
+        0.81953125
+      ],
+      [
+        64,
+        0.92109375
+      ],
+      [
+        128,
+        0.96796875
+      ],
+      [
+        256,
+        0.99140625
+      ]
+    ],
+    "pq4d": [
+      [
+        10,
+        0.68203125
+      ],
+      [
+        16,
+        0.83125
+      ],
+      [
+        32,
+        0.94375
+      ],
+      [
+        64,
+        0.98984375
+      ],
+      [
+        128,
+        0.99765625
+      ]
+    ]
+  },
+  "rounds": {
+    "1": [
+      {
+        "e8q_ms_per_query": 0.5335696562553949,
+        "pq4d_ms_per_query": 0.20509797657553008,
+        "e8q_throughput_over_pq4d": 0.38438838148127236
+      },
+      {
+        "e8q_ms_per_query": 0.38351725000040915,
+        "pq4d_ms_per_query": 0.1838652343622016,
+        "e8q_throughput_over_pq4d": 0.47941842084549113
+      },
+      {
+        "e8q_ms_per_query": 0.3145299531155388,
+        "pq4d_ms_per_query": 0.18420246875905377,
+        "e8q_throughput_over_pq4d": 0.5856436467638719
+      }
+    ],
+    "4": [
+      {
+        "e8q_ms_per_query": 0.2825667343557825,
+        "pq4d_ms_per_query": 0.24085676561469427,
+        "e8q_throughput_over_pq4d": 0.85238896278367
+      },
+      {
+        "e8q_ms_per_query": 0.24709667968636495,
+        "pq4d_ms_per_query": 0.15285839842249516,
+        "e8q_throughput_over_pq4d": 0.6186177759106896
+      },
+      {
+        "e8q_ms_per_query": 0.1975488281118487,
+        "pq4d_ms_per_query": 0.1291106796799113,
+        "e8q_throughput_over_pq4d": 0.6535633793120306
+      }
+    ],
+    "16": [
+      {
+        "e8q_ms_per_query": 0.16845703123635758,
+        "pq4d_ms_per_query": 0.03744465625743487,
+        "e8q_throughput_over_pq4d": 0.22228016238097698
+      },
+      {
+        "e8q_ms_per_query": 0.1911129531322331,
+        "pq4d_ms_per_query": 0.06973957812306253,
+        "e8q_throughput_over_pq4d": 0.36491287994911037
+      },
+      {
+        "e8q_ms_per_query": 0.18385579686253095,
+        "pq4d_ms_per_query": 0.07714680468495771,
+        "e8q_throughput_over_pq4d": 0.4196049621576001
+      }
+    ]
+  },
+  "max_abs_float_lut_error": 0.0006992220878601074
+}

@@ -25,7 +25,7 @@ assert "mlx" not in sys.modules
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ARTIFACT_DIR = REPO_ROOT / "research" / "05-crystallization-beyond-e8" / "artifact"
-BW16_DIR = REPO_ROOT / "scratch" / "thm_5_bw16_half2"
+DATA_DIR = ARTIFACT_DIR / "data"
 OUT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ARTIFACT_DIR))
 
@@ -76,7 +76,7 @@ def init_fwht_lib():
 
 
 def load_bw16_r8_envelopes():
-    env = json.loads((BW16_DIR / "universal_envelopes_50dps.json").read_text())["R8"]
+    env = json.loads((DATA_DIR / "universal_envelopes_50dps.json").read_text())["R8"]
     d0_m = np.array([env[str(r)]["min_num"][0] for r in range(8)], dtype=np.int64)
     d1_m = np.array([env[str(r)]["min_num"][1] for r in range(8)], dtype=np.int64)
     d2_m = np.array([env[str(r)]["min_num"][2] for r in range(8)], dtype=np.int64)

@@ -71,12 +71,16 @@ from fast_shared.server import (
     _fn_has_explicit_kwarg,
     _completion_kwargs,
     _gen_kwargs,
+    _preflight_generation,
+    _prepare_openai_chat_request,
+    _requested_options,
     _resolve_route_target,
     build_chat_completion,
     build_text_completion,
     clear_mlx_arena,
     dispatch_chat_completion,
     dispatch_completion,
+    extract_request_param,
     get_engine_lock,
     parse_openai_multimodal_messages,
     run_embedding_request,
@@ -112,19 +116,17 @@ def _safe_filename(raw: str | None, fallback: str = "upload.jsonl") -> str:
     return name or fallback
 
 
+def _batch_kwargs(fn: Any, req: Mapping[str, Any], kw: dict[str, Any]) -> dict[str, Any]:
+    # A remote chunk may load a different concrete engine. Preserve explicit
+    # requirements for its own check without promoting defaults into demands.
+    out = _filter_supported_kwargs(fn, kw)
+    out.setdefault("_requested_options", _requested_options(req, kw))
+    return out
+
+
 def _kwarg_signature(kw: Mapping[str, Any]) -> str:
     """Deterministic grouping key for batchable `generate_batch` kwargs."""
     return json.dumps(kw, sort_keys=True, ensure_ascii=False, default=str)
-
-
-def _fn_accepts_kwarg(fn: Any, key: str) -> bool:
-    return _fn_has_explicit_kwarg(fn, key)
-
-
-def _filter_generate_batch_kwargs(fn: Any, kw: Mapping[str, Any]) -> dict[str, Any]:
-    if fn is None:
-        return dict(kw)
-    return _filter_supported_kwargs(fn, kw)
 
 
 def _has_image_parts(messages: Sequence[Mapping[str, Any]]) -> bool:
@@ -135,15 +137,6 @@ def _has_image_parts(messages: Sequence[Mapping[str, Any]]) -> bool:
                 if isinstance(p, Mapping) and str(p.get("type") or "") in ("image_url", "image", "input_image"):
                     return True
     return False
-
-
-def _inject_tools_system(messages: list[dict[str, Any]], tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    tool_block = "Available tools (JSON schema):\n" + json.dumps(list(tools), ensure_ascii=False, sort_keys=True)
-    msgs = [dict(m) for m in messages]
-    if msgs and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
-        msgs[0]["content"] = (msgs[0]["content"] + "\n\n" + tool_block).strip()
-        return msgs
-    return [{"role": "system", "content": tool_block}, *msgs]
 
 
 def parse_multipart_form_data(
@@ -1098,6 +1091,8 @@ class BatchManager:
             raise RuntimeError("Grouped generation requires a worker")
         engine = getattr(obj, "engine", obj)
         lock = self.chat_locks[model_id]
+        if not getattr(engine, "_delegates_generation", False):
+            kw = {k: v for k, v in kw.items() if k != "_requested_options"}
         with self._direct_slot(job, model_id, obj), self._model_lock(job, lock, model_id):
             res = engine.generate_batch(prompts, **kw)
             clear_mlx_arena(256)
@@ -1825,9 +1820,8 @@ class BatchManager:
             try:
                 default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                 kw = _gen_kwargs(body, default_whitespace_flexible=default_ws)
-                kw.pop("batch_size", None)
                 kw.pop("max_soft_tokens", None)
-                kw["use_chat_template"] = bool(body.get("use_chat_template", True))
+                kw["use_chat_template"] = bool(extract_request_param(body, "use_chat_template", True))
                 norm_msgs, images = parse_openai_multimodal_messages(
                     msgs,
                     allow_local_image_files=bool(getattr(obj, "allow_local_image_files", False)),
@@ -1836,14 +1830,8 @@ class BatchManager:
                 if images:
                     fallback_items.append((idx, cid, mid, obj, body))
                     continue
-                raw_tools = body.get("tools")
-                eff_msgs = [dict(m) for m in norm_msgs]
-                if isinstance(raw_tools, list) and raw_tools:
-                    if _fn_accepts_kwarg(gen_batch_fn, "tools"):
-                        kw["tools"] = raw_tools
-                    else:
-                        eff_msgs = _inject_tools_system(eff_msgs, raw_tools)
-                eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
+                eff_msgs, kw, _ = _prepare_openai_chat_request(engine, body, norm_msgs, kw, is_stream=False)
+                eff_kw = _batch_kwargs(gen_batch_fn, body, kw)
                 sig = _kwarg_signature(eff_kw)
             except (RecoveryPending, JournalError, sqlite3.Error):
                 raise
@@ -1894,8 +1882,8 @@ class BatchManager:
                             results_by_idx,
                             it_idx,
                             it_cid,
-                            status_code=500,
-                            body={"error": {"message": str(exc), "type": "server_error"}},
+                            status_code=400 if isinstance(exc, ValueError) else getattr(exc, "status_code", 500),
+                            body={"error": {"message": str(exc), "type": "invalid_request_error" if isinstance(exc, ValueError) else "server_error"}},
                         )
 
         for idx, cid, mid, obj, body in fallback_items:
@@ -1975,7 +1963,8 @@ class BatchManager:
                     default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                     # The saved payload digest includes the original batch_size.
                     kw = _completion_kwargs(body, engine, default_ws)
-                    eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
+                    kw = _preflight_generation(gen_batch_fn, body, kw)
+                    eff_kw = _batch_kwargs(gen_batch_fn, body, kw)
                     sig = _kwarg_signature(eff_kw)
                 except (RecoveryPending, JournalError, sqlite3.Error):
                     raise
@@ -2029,8 +2018,8 @@ class BatchManager:
                             results_by_idx,
                             it_idx,
                             it_cid,
-                            status_code=500,
-                            body={"error": {"message": str(exc), "type": "server_error"}},
+                            status_code=400 if isinstance(exc, ValueError) else getattr(exc, "status_code", 500),
+                            body={"error": {"message": str(exc), "type": "invalid_request_error" if isinstance(exc, ValueError) else "server_error"}},
                         )
 
         for idx, cid, mid, obj, body in fallback_items:
@@ -2113,17 +2102,12 @@ class BatchManager:
             try:
                 default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                 kw = _gen_kwargs(translated.openai_req, default_whitespace_flexible=default_ws)
-                kw.pop("batch_size", None)
                 kw.pop("max_soft_tokens", None)
                 kw["use_chat_template"] = True
-                eff_msgs = [dict(m) for m in msgs]
-                raw_tools = translated.openai_req.get("tools")
-                if isinstance(raw_tools, list) and raw_tools:
-                    if _fn_accepts_kwarg(gen_batch_fn, "tools"):
-                        kw["tools"] = raw_tools
-                    else:
-                        eff_msgs = _inject_tools_system(eff_msgs, raw_tools)
-                eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
+                eff_msgs, kw, _ = _prepare_openai_chat_request(
+                    engine, translated.openai_req, msgs, kw, is_stream=False
+                )
+                eff_kw = _batch_kwargs(gen_batch_fn, translated.openai_req, kw)
                 sig = _kwarg_signature(eff_kw)
             except (RecoveryPending, JournalError, sqlite3.Error):
                 raise
@@ -2181,8 +2165,8 @@ class BatchManager:
                             results_by_idx,
                             it_idx,
                             it_cid,
-                            status_code=500,
-                            body={"error": {"message": str(exc), "type": "server_error"}},
+                            status_code=400 if isinstance(exc, ValueError) else getattr(exc, "status_code", 500),
+                            body={"error": {"message": str(exc), "type": "invalid_request_error" if isinstance(exc, ValueError) else "server_error"}},
                         )
 
         for idx, cid, mid, obj, body in fallback_items:
@@ -2287,20 +2271,14 @@ class BatchManager:
                 default_ws = getattr(obj, "default_whitespace_flexible", _UNSET)
                 oai_req = translated.to_openai_request()
                 kw = _gen_kwargs(oai_req, default_whitespace_flexible=default_ws)
-                kw.pop("batch_size", None)
                 kw.pop("max_soft_tokens", None)
                 kw["use_chat_template"] = True
-                if translated.top_k is not None:
-                    kw["top_k"] = translated.top_k
-                if translated.stop_sequences:
-                    kw["stop"] = list(translated.stop_sequences)
-                eff_msgs = [dict(m) for m in translated.messages]
-                if translated.tools:
-                    if _fn_accepts_kwarg(gen_batch_fn, "tools"):
-                        kw["tools"] = translated.tools
-                    else:
-                        eff_msgs = _inject_tools_system(eff_msgs, translated.tools)
-                eff_kw = _filter_generate_batch_kwargs(gen_batch_fn, kw)
+                # Anthropic stop sequences are applied to the final message
+                # by build_anthropic_message, as on the synchronous route.
+                eff_msgs, kw, _ = _prepare_openai_chat_request(
+                    engine, oai_req, translated.messages, kw, is_stream=False
+                )
+                eff_kw = _batch_kwargs(gen_batch_fn, oai_req, kw)
                 sig = _kwarg_signature(eff_kw)
             except (RecoveryPending, JournalError, sqlite3.Error):
                 raise

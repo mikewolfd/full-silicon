@@ -611,6 +611,13 @@ def test_ovis_engine_step2_table_qa_recovery_wiring(tmp_path: Path, monkeypatch:
     r0 = results[0]
     assert r0.metadata.get("table_qa_recovery", {}).get("applied") is True
     assert r0.metadata["table_qa_recovery"]["recovered_rows"] == 3
+    assert r0.initial_raw_text == r0.raw_text == truncated_html
+    assert "150.00" in r0.text and "150.00" not in r0.raw_text
+    repair = r0.metadata["table_qa_recovery"]["repairs"][1]
+    assert (repair["table_index"], repair["row_index"], repair["column_index"]) == (0, 5, 7)
+    assert repair["before"] is None and repair["after"] == "150.00"
+    assert repair["vision_text"] == "150 00"
+    assert repair["vision_box"] == pytest.approx([0.89, 0.44, 0.94, 0.454])
     assert r0.metadata["table_qa_recovery"]["qa_ok_after"] is True
     assert r0.markdown_validation is not None and r0.markdown_validation.valid is True
     assert audit_table_alignment(r0.text).ok is True
@@ -688,6 +695,8 @@ def test_ovis_engine_step2_table_qa_recovery_wiring(tmp_path: Path, monkeypatch:
     r_rot = rot_results[0]
     assert r_rot.metadata.get("table_qa_recovery", {}).get("applied") is True
     assert r_rot.metadata["table_qa_recovery"].get("upright_vision_fallback") is True
+    assert r_rot.attempts[0]["action"] == "upright_vision" and r_rot.attempts[0]["selected"]
+    assert r_rot.metadata["table_qa_recovery"]["repairs"][1]["vision_text"] == "150,00"
     assert r_rot.metadata["table_qa_recovery"]["recovered_rows"] == 3
     assert r_rot.metadata["table_qa_recovery"]["qa_ok_after"] is True
     assert audit_table_alignment(r_rot.text).ok is True

@@ -1,0 +1,99 @@
+{
+  "fixture": {
+    "model": "pplx",
+    "dataset": "BeIR/fiqa",
+    "revision": "12dc171a9d06c5d67745ad2bdc96a38b0910682a",
+    "max_tokens": 96,
+    "seed": 64,
+    "dimensions": 1024,
+    "splits": {
+      "queries": {
+        "count": 512,
+        "sha256": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551",
+        "ids_sha256": "4c9706fc12075bf479b4a3c551e27665956361bf8019d7ba5a29a680ce06ac92"
+      },
+      "corpus": {
+        "count": 50000,
+        "sha256": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+        "ids_sha256": "615511cbe3e314b3167ee54642d80279cc0b82d37c1c37d963afcfc889f01edb"
+      }
+    }
+  },
+  "setting": "l5_r4/B2_4x2/none/1a; z_msb 4-bit query",
+  "held_out_queries": 384,
+  "split_seed": 1729,
+  "calibration_queries": 128,
+  "cutoff_slack": 0.05624300241470337,
+  "calibration_order_statistic": 128,
+  "zero_sentinel_rows": 35,
+  "sign_flips": 2774975,
+  "coordinates": 51164160,
+  "sign_flip_rate": 0.05423669615605924,
+  "full_raw_recall": 0.9192708333333334,
+  "full_rerank50_recall": 1.0,
+  "rows": {
+    "128": {
+      "raw": 0.9192708333333334,
+      "rerank50": 1.0,
+      "raw_drop_pp": 0.0,
+      "rerank50_retention": 1.0,
+      "full_top10_retention": 1.0,
+      "full_top50_retention": 0.9759895833333333,
+      "mean_candidates": 128.0,
+      "max_candidates": 128
+    },
+    "256": {
+      "raw": 0.9192708333333334,
+      "rerank50": 1.0,
+      "raw_drop_pp": 0.0,
+      "rerank50_retention": 1.0,
+      "full_top10_retention": 1.0,
+      "full_top50_retention": 0.99765625,
+      "mean_candidates": 256.0,
+      "max_candidates": 256
+    },
+    "512": {
+      "raw": 0.9192708333333334,
+      "rerank50": 1.0,
+      "raw_drop_pp": 0.0,
+      "rerank50_retention": 1.0,
+      "full_top10_retention": 1.0,
+      "full_top50_retention": 0.9998958333333333,
+      "mean_candidates": 512.0,
+      "max_candidates": 512
+    },
+    "calibrated": {
+      "raw": 0.9192708333333334,
+      "rerank50": 1.0,
+      "raw_drop_pp": 0.0,
+      "rerank50_retention": 1.0,
+      "full_top10_retention": 1.0,
+      "full_top50_retention": 0.9997395833333332,
+      "mean_candidates": 345.3958333333333,
+      "max_candidates": 1281
+    },
+    "calibrated_capped_512": {
+      "raw": 0.9192708333333334,
+      "rerank50": 1.0,
+      "raw_drop_pp": 0.0,
+      "rerank50_retention": 1.0,
+      "full_top10_retention": 1.0,
+      "full_top50_retention": 0.9996354166666667,
+      "mean_candidates": 328.6197916666667,
+      "max_candidates": 512
+    }
+  },
+  "worker": {
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "exit_code": 0,
+    "duration_sec": 6.940471541998704,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "job": "job-60a4c7bd32a4",
+    "chip": "M4 Pro",
+    "cores": 4,
+    "threads": 4,
+    "driver_sha256": "66b393a02d4b6a71fe03aefb2a5d72581eeb30d1c50a08948f403d8979625169"
+  }
+}

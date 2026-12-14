@@ -1,0 +1,180 @@
+{
+  "dataset": "Cohere MS MARCO, one 1,000,000 x 1,024 passage index, 1,000 dev queries and exact top ten",
+  "method": "Five paired rounds alternate full and split arm order. Q=1 search_dense on uniform B2_4x2 L5 with the native FP16 Metal reranker. Depth is calibrated to 9,951/10,000 hits on the timed queries using a fixed seed-64 prefix for adjacent depths. Each round uses identical randomized query order across arms. Timings include public query normalization, scoring, candidate selection, native refinement, host ordering and return. Build and calibration are outside timing.",
+  "source_sha256": "f325ed6839c81ff9d045cfd3bdc377ebc67fe43d21dce3108921cc1432f6e0fd",
+  "driver_sha256": "2f5924cb1727390b90eabf96010fee974aaf667d9bb558c5f89f93cda19c94a2",
+  "results": {
+    "M4 Pro": {
+      "calibration": {
+        "full": {
+          "low_depth": 15,
+          "high_depth": 16,
+          "high_queries": 886
+        },
+        "split": {
+          "low_depth": 15,
+          "high_depth": 16,
+          "high_queries": 886
+        }
+      },
+      "rounds": [
+        {
+          "full": {
+            "hits": 9951,
+            "p50_ms": 3.895562,
+            "p99_ms": 5.51077033
+          },
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.371896,
+            "p99_ms": 4.379632589999999
+          }
+        },
+        {
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.2644374999999997,
+            "p99_ms": 4.08319
+          },
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.045958,
+            "p99_ms": 7.076164
+          }
+        },
+        {
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.096500000000001,
+            "p99_ms": 6.365710749999999
+          },
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.588521,
+            "p99_ms": 5.16803925
+          }
+        },
+        {
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.4621459999999997,
+            "p99_ms": 5.227684409999999
+          },
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.203208500000001,
+            "p99_ms": 7.358229
+          }
+        },
+        {
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.2064995,
+            "p99_ms": 6.7598122599999995
+          },
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.435187,
+            "p99_ms": 5.057250919999998
+          }
+        }
+      ],
+      "summary": {
+        "full": 4.096500000000001,
+        "split": 2.435187,
+        "median_paired_speedup": 1.707132111580711
+      },
+      "job": "job-3e82a6ce6fe4",
+      "bundle": "be121e043167885067e869ed417662ed37783020c39da80350398d4531987655",
+      "cpu_threads": 4,
+      "quiesce_mode": "headroom",
+      "swap_delta_mib": 0.0
+    },
+    "M5": {
+      "calibration": {
+        "full": {
+          "low_depth": 15,
+          "high_depth": 16,
+          "high_queries": 886
+        },
+        "split": {
+          "low_depth": 15,
+          "high_depth": 16,
+          "high_queries": 886
+        }
+      },
+      "rounds": [
+        {
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.431792,
+            "p99_ms": 4.56639541
+          },
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.5935625,
+            "p99_ms": 2.79298908
+          }
+        },
+        {
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.5887495,
+            "p99_ms": 2.7930435
+          },
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.417625,
+            "p99_ms": 4.747365
+          }
+        },
+        {
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.4236455,
+            "p99_ms": 4.611222
+          },
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.5991875,
+            "p99_ms": 2.8064667500000002
+          }
+        },
+        {
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.5910830000000002,
+            "p99_ms": 2.78914676
+          },
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.4379165,
+            "p99_ms": 4.8356095
+          }
+        },
+        {
+          "full": {
+            "hits": 9951,
+            "p50_ms": 4.494875,
+            "p99_ms": 5.029938329999999
+          },
+          "split": {
+            "hits": 9951,
+            "p50_ms": 2.6599795000000004,
+            "p99_ms": 2.87876733
+          }
+        }
+      ],
+      "summary": {
+        "full": 4.431792,
+        "split": 2.5935625,
+        "median_paired_speedup": 1.7064706337944247
+      },
+      "job": "job-e433ece3375f",
+      "bundle": "be121e043167885067e869ed417662ed37783020c39da80350398d4531987655",
+      "cpu_threads": 4,
+      "quiesce_mode": "headroom",
+      "swap_delta_mib": 0.0
+    }
+  }
+}

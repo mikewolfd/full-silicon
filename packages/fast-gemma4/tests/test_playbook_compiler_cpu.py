@@ -998,6 +998,7 @@ def test_acquire_hw_lock_chip_aware_m4_m5_env_restore_and_exception_cleanup_cpu(
     assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
     assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
     assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
 
     # 3. Exception cleanup restores previous env cleanly
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)

@@ -10,6 +10,11 @@ import warnings
 
 import numpy as np
 
+from fast_shared.ane_plans import (
+    ThreadLocalStatsStore,
+    emit_ane_fallback_warning,
+    inspect_ane_plans as _shared_inspect_ane_plans,
+)
 from fast_shared.bench import apply_safe_wired_limit, clear_mlx_arena, restore_wired_limit
 from fast_shared.cpu_kernels import CpuBackendMode
 from fast_shared.embeddings import set_mlx_cache_limit, truncate_and_normalize
@@ -22,6 +27,7 @@ from fast_shared.retrieval_index import (
     _attach_compressed_metadata,
     _normalize_and_validate_doc_metadata,
     _resolve_compressed_target_dim,
+    as_ivf_query_batch,
     build_compressed_index as _build_compressed_index,
     build_ivf_index as _build_ivf_index,
     search_engine_compressed_vectors,
@@ -247,12 +253,16 @@ class FastBgeSmall:
         self._bucket_fn_names: dict[int, str | None] = {}
         self.ane_plan_stats: dict[int, dict[str, int]] = {}
         self.ane_available = False
+        self.ane_fallback_reason: str | None = None
+        self._ane_fallback_warned = False
+        self._requested_default_mode = default_mode
+        self._ane_explicitly_disabled = enable_ane is False
         self._wt0_f16: np.ndarray | None = None
         self._pos_f16: np.ndarray | None = None
         self._q_buf = np.empty(384, dtype=np.float32)
         self._query_lock = threading.Lock()
         self._corpus_lock = threading.Lock()
-        self.last_stats: dict[str, int] | None = None
+        self._stats_store = ThreadLocalStatsStore()
         self.cpu_sme_available = self.cpu_available
 
         norm_default = "hetero" if default_mode == "hetero2" else default_mode
@@ -264,14 +274,47 @@ class FastBgeSmall:
         eff_enable_ane = (norm_default not in ("gpu", "cpu")) if enable_ane is None else bool(enable_ane)
         self._ane_enabled = eff_enable_ane
 
-        if eff_enable_ane and self.paths.ane_dylib.exists() and self.paths.ane_models_dir.exists():
-            self._init_ane(verify_plan=verify_ane_plan)
+        if eff_enable_ane:
+            missing_ane_parts: list[str] = []
+            if not self.paths.ane_dylib.exists():
+                missing_ane_parts.append(f"missing {self.paths.ane_dylib.name}")
+            if not self.paths.ane_models_dir.exists():
+                missing_ane_parts.append("missing artifacts/ane_models")
+            if not missing_ane_parts:
+                self._init_ane(verify_plan=verify_ane_plan)
+                if not self.ane_available and not self.ane_fallback_reason:
+                    detail = _ane_err_detail(self.ane)
+                    self.ane_fallback_reason = (
+                        f"no loadable Core ML ANE bundles under {self.paths.ane_models_dir}"
+                        + (f" ({detail})" if detail else "")
+                    )
+            else:
+                self.ane_fallback_reason = f"{', '.join(missing_ane_parts)} under {self.paths.home}"
+
+            if not self.ane_available and norm_default in ("gpu", "cpu") and enable_ane is True:
+                warnings.warn(
+                    f"FastBgeSmall: enable_ane=True requested with default_mode={default_mode!r} "
+                    f"but ANE failed to initialize ({self.ane_fallback_reason}); ANE remains unavailable.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        elif self._ane_explicitly_disabled:
+            self.ane_fallback_reason = "ANE explicitly disabled (enable_ane=False)"
 
         if norm_default == "hetero" and not self.ane_available:
             if FastBgeSmallGPU is None and _get_mx() is None and self.cpu_available:
                 self.default_mode = "cpu"
             else:
                 self.default_mode = "gpu"
+                if not self._ane_explicitly_disabled and not self._ane_fallback_warned:
+                    self._ane_fallback_warned = True
+                    emit_ane_fallback_warning(
+                        "FastBgeSmall",
+                        requested_mode=default_mode,
+                        reason=self.ane_fallback_reason
+                        or f"ANE bundles or native dylib unavailable under {self.paths.home}",
+                        stacklevel=2,
+                    )
         elif norm_default == "ane" and not self.ane_available:
             if not eff_enable_ane:
                 raise RuntimeError("ANE requested (default_mode='ane') but enable_ane=False")
@@ -287,6 +330,31 @@ class FastBgeSmall:
 
         if warmup:
             self.warmup()
+
+    @property
+    def last_stats(self) -> dict[str, int] | None:
+        """Thread-safe snapshot of the calling thread's most recent dispatch stats."""
+        store = getattr(self, "_stats_store", None)
+        if store is None:
+            return None
+        return store.get()
+
+    @last_stats.setter
+    def last_stats(self, value: dict[str, int] | None) -> None:
+        store = getattr(self, "_stats_store", None)
+        if store is None:
+            store = ThreadLocalStatsStore()
+            self._stats_store = store
+        store.set(value)
+
+    @property
+    def effective_encode_mode(self) -> str:
+        """Truthful encode mode label for telemetry/receipts (flags silent hetero->GPU fallback)."""
+        req = getattr(self, "_requested_default_mode", getattr(self, "default_mode", "hetero"))
+        cur = str(getattr(self, "default_mode", "gpu"))
+        if req in ("hetero", "hetero2") and cur == "gpu" and not getattr(self, "ane_available", False):
+            return "gpu_fallback_no_ane"
+        return cur
 
     def _ensure_memory_hygiene(self) -> None:
         if self._memory_hygiene_applied:
@@ -523,55 +591,29 @@ class FastBgeSmall:
             if verify_plan:
                 self.inspect_ane_plans(warn_on_cpu_fallback=True)
         else:
+            detail = _ane_err_detail(ane)
+            if detail:
+                self.ane_fallback_reason = (
+                    f"no loadable Core ML ANE bundles under {self.paths.ane_models_dir} ({detail})"
+                )
             if hasattr(ane, "bge_ane_clear_borrowed_tables") and self._wt0_f16 is not None:
                 ane.bge_ane_clear_borrowed_tables(self._wt0_f16.ctypes.data)
 
     def inspect_ane_plans(self, *, warn_on_cpu_fallback: bool = True) -> dict[int, dict[str, int]]:
         """Inspect MLComputePlan placement for loaded ANE buckets; warn if cpu_ops > 0 or ane_ops == 0."""
-        plans: dict[int, dict[str, int]] = {}
-        if not self.ane_available or self.ane is None or not hasattr(self.ane, "bge_ane_get_plan_counts"):
-            return plans
-        has_fn_plan = hasattr(self.ane, "bge_ane_get_plan_counts_fn")
-        for cap in sorted(self._bucket_paths):
-            model_path = self._bucket_paths[cap]
-            fn_name = self._bucket_fn_names.get(cap)
-            ane_c = ctypes.c_int(0)
-            gpu_c = ctypes.c_int(0)
-            cpu_c = ctypes.c_int(0)
-            if fn_name and has_fn_plan:
-                rc = self.ane.bge_ane_get_plan_counts_fn(
-                    str(model_path).encode("utf-8"),
-                    fn_name.encode("utf-8"),
-                    1,
-                    ctypes.byref(ane_c),
-                    ctypes.byref(gpu_c),
-                    ctypes.byref(cpu_c),
-                )
-            else:
-                rc = self.ane.bge_ane_get_plan_counts(
-                    str(model_path).encode("utf-8"),
-                    1,
-                    ctypes.byref(ane_c),
-                    ctypes.byref(gpu_c),
-                    ctypes.byref(cpu_c),
-                )
-            if rc != 0:
-                if warn_on_cpu_fallback:
-                    warnings.warn(
-                        f"MLComputePlan inspection failed for {model_path.name} (rc={rc}: {_ane_err_detail(self.ane)})",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                continue
-            entry = {"ane_ops": int(ane_c.value), "gpu_ops": int(gpu_c.value), "cpu_ops": int(cpu_c.value)}
-            plans[cap] = entry
-            if warn_on_cpu_fallback and (entry["ane_ops"] == 0 or entry["cpu_ops"] > 0):
-                warnings.warn(
-                    f"CoreML ANE plan for {model_path.name} has ANE={entry['ane_ops']} GPU={entry['gpu_ops']} "
-                    f"CPU={entry['cpu_ops']} (expected ane_ops > 0 and cpu_ops == 0).",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+        if not self.ane_available or self.ane is None:
+            return {}
+        plans = _shared_inspect_ane_plans(
+            self.ane,
+            self._bucket_paths,
+            get_counts_symbol="bge_ane_get_plan_counts",
+            get_counts_fn_symbol="bge_ane_get_plan_counts_fn",
+            last_error_symbol="bge_ane_last_error",
+            bucket_fn_names=self._bucket_fn_names,
+            compute_mode=1,
+            warn_on_cpu_fallback=warn_on_cpu_fallback,
+            stacklevel=3,
+        )
         self.ane_plan_stats = plans
         return plans
 
@@ -769,6 +811,19 @@ class FastBgeSmall:
             if FastBgeSmallGPU is None and _get_mx() is None and self.cpu_available:
                 eff_mode = "cpu"
             else:
+                if not getattr(self, "_ane_explicitly_disabled", False) and not getattr(self, "_ane_fallback_warned", False):
+                    self._ane_fallback_warned = True
+                    reason = getattr(self, "ane_fallback_reason", None) or (
+                        "ANE was not initialized (default_mode='gpu')"
+                        if not getattr(self, "_ane_enabled", True)
+                        else f"ANE bundles or native dylib unavailable under {self.paths.home}"
+                    )
+                    emit_ane_fallback_warning(
+                        "FastBgeSmall",
+                        requested_mode=mode or self.default_mode,
+                        reason=reason,
+                        stacklevel=2,
+                    )
                 eff_mode = "gpu"
 
         if eff_mode == "cpu":
@@ -1228,6 +1283,7 @@ class FastBgeSmall:
         else:
             q_list = [queries] if was_single else list(queries)
             q_vecs = self.encode_texts(q_list, is_query=True, add_query_prefix=add_query_prefix, mode=encode_mode)
+            q_vecs = as_ivf_query_batch(index, q_vecs)
         top_s, top_i = index.search(
             q_vecs,
             top_k=k,

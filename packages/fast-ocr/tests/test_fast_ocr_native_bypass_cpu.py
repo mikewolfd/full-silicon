@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Sequence
 
 import pytest
 
+from fast_ocr import cli
 from fast_ocr.pipeline import AutoOCRPipeline, FastOCR
 from fast_ocr.preprocess import (
     _inspect_pdf_page_images,
@@ -189,6 +191,42 @@ class _SpyOvisEngine:
         ]
 
 
+def test_numbered_page_titles_stay_separate_from_body_in_cli_json(tmp_path, capsys) -> None:
+    path = tmp_path / "bulletin.pdf"
+    header = "Quarterly policy bulletin"
+    districts = ["Orchard", "River", "Mountain"]
+    pages = []
+    for number, word in enumerate(districts, 164):
+        lines = [
+            f"{word} district applicants must supply a signed statement.",
+            f"Eligible projects in the {word} district receive a separate review.",
+            f"Contact the {word} office to check the status of your application.",
+            f"Keep the {word} receipt with your other records.",
+        ]
+        ops = f"BT /F1 9 Tf 90 680 Td ({number}) Tj 180 0 Td ({header}) Tj ET\n"
+        pages.append({"ops": ops + _make_text_ops(lines).replace("50 740 Td", "90 646 Td")})
+    _write_synthetic_pdf(path, pages)
+
+    for extra in ([], ["--scenario", "layout-conversion", "--no-strip-headers-footers"],
+                  ["--scenario", "verbatim-transcription"]):
+        assert cli.main(["run", str(path), "--json", *extra]) == 0
+        results = json.loads(capsys.readouterr().out)["results"]
+        assert len(results) == 3
+        for i, (record, district) in enumerate(zip(results, districts, strict=True)):
+            title = f"{164 + i} {header}"
+            assert record["input"] == str(path) and record["page_index"] == i
+            assert record["backend_used"] == "native" and record["complete"]
+            assert title in record["initial_raw_text"].splitlines()
+            lines = [line for line in record["text"].splitlines() if line]
+            if extra:
+                assert lines.pop(0) == title
+                assert "stripped_furniture" not in record["metadata"]
+            else:
+                assert record["metadata"]["stripped_furniture"] == [title]
+            assert header not in "\n".join(lines)
+            assert lines[0].startswith(f"{district} district applicants")
+
+
 def test_full_page_scan_with_hidden_ocr_routes_to_visual_ocr(tmp_path: Path) -> None:
     """(a) Full-page raster scan + ~1,500 chars hidden 3 Tr scanner OCR must bypass Tier-0."""
     pdf_path = tmp_path / "full_page_scan_hidden_ocr.pdf"
@@ -211,6 +249,9 @@ def test_full_page_scan_with_hidden_ocr_routes_to_visual_ocr(tmp_path: Path) -> 
 
     assert len(results) == 1
     assert results[0].backend_used == "ovis:mock"
+    first_read = cli._serialize_result(pdf_path, results[0])["attempts"][0]
+    assert first_read["action"] == "vision_prepass" and not first_read["selected"]
+    assert first_read["raw_text"] == "Visual OCR output page 0"
     assert vision.called_pages == [0]
     assert ovis.seen_page_indices == [0]
     # Untrusted hidden scanner OCR must not leak into raster_native_hints for VLM PLD.

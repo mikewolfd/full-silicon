@@ -168,10 +168,18 @@ def test_e8_wxgd_grouped_plan_and_tile_mode_routing() -> None:
     p128 = _select_e8_nax_grouped_plan(128)
     assert (p128.bm, p128.bn, p128.num_sgs, p128.wm, p128.wn) == (128, 64, 4, 4, 1)
 
-    # Automatic grouped thresholds
-    assert _select_e8_grouped_tile_mode(avg_per_exp=1.5, b_tile=None, eff_backend="nax") == (
+    # Automatic grouped thresholds (`fs-l55r`: NAXTile BM=16 starts at avg >= 0.75)
+    assert _select_e8_grouped_tile_mode(avg_per_exp=0.5, b_tile=None, eff_backend="nax") == (
         "sparse",
-        4,
+        2,
+    )
+    assert _select_e8_grouped_tile_mode(avg_per_exp=0.75, b_tile=None, eff_backend="nax") == (
+        "mma",
+        16,
+    )
+    assert _select_e8_grouped_tile_mode(avg_per_exp=1.5, b_tile=None, eff_backend="nax") == (
+        "mma",
+        16,
     )
     assert _select_e8_grouped_tile_mode(avg_per_exp=2.0, b_tile=None, eff_backend="nax") == (
         "mma",
@@ -258,10 +266,11 @@ def test_e8_wxgd_generated_msl_invariants(
         assert "tg_x" not in src, f"Arm 1 {kname} must not allocate tg_x"
         assert "const device half* sc_exp" not in src, f"Arm 1 {kname} must tolerate MLX constant small-buffer binding"
         assert "Ws[BN * 72]" in src
-        assert "array<int, 2>{1, 72}" in src
-        assert "tX_dev.slice<64, BM>" in src
-        assert "auto tX_k = tX_dev.slice<64, BM>" in src
-        assert "mm.run(tX_k, tW, cF)" in src
+        assert "array<int, 2>{1, BK_PAD}" in _NAX_HEADER
+        assert "tX_dev.template slice<64, BM>" in _NAX_HEADER
+        assert "mm.run(tX_k, tW, cF)" in _NAX_HEADER
+        assert "e8_mpp_make_dest<" in src and ", BM, BN, 72>" in src
+        assert "e8_mpp_run_k_step<" in src
         assert "BM, BN, 64, false, true, true," in src  # relaxed=true
         assert inputs == (["x", "cl_fused", "params"] if cl1152 else ["x", "codes", "scales", "params"])
         if compand_mode == "wc1_c":

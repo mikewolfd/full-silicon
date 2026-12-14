@@ -37,7 +37,7 @@ def test_c4_roundtrip_append_and_filtered_search(tmp_path, rerank, sidecar):
     np.testing.assert_array_equal(idx.codes_u32[:45], prefix)
     assert idx.codes_u32.shape == (len(docs), dim // 64)
     assert idx.score_dense(qs[:0], use_metal=False).shape == (0, len(docs))
-    scores = idx.score_dense(qs, use_metal=False)
+    scores = idx.score_dense(qs, use_metal=False, query_cone_proj="off")
     assert np.all(scores[:, 7] == 0)
     assert np.all(idx.reconstruct_vector(7) == 0)
     # Decode the fixed roots and evaluate the stage-1 dot product directly.
@@ -48,6 +48,8 @@ def test_c4_roundtrip_append_and_filtered_search(tmp_path, rerank, sidecar):
     expected = (qr @ decoded.T) * scale + bias + qc[:, None]
     expected[:, 7] = 0
     np.testing.assert_allclose(scores, expected, atol=1e-6)
+    scores_auto = idx.score_dense(qs, use_metal=False)
+    assert np.all(scores_auto[:, 7] == 0)
     ids, _ = idx.search_dense(qs, k=3, rerank_top_r=20, use_metal=False)
     allowed = np.array([2, 3, 5, 6, 7, 32, 65, 70])
     filtered, _ = idx.search_dense(
@@ -63,7 +65,7 @@ def test_c4_roundtrip_append_and_filtered_search(tmp_path, rerank, sidecar):
     with vp.open_vpack_v3(path, trusted_sidecar_digest=digest) as opened:
         assert opened.header["codec"] == "e8q_c4" and opened.index.codec == "e8q_c4"
         np.testing.assert_array_equal(opened.index.codes_u32, idx.codes_u32)
-        np.testing.assert_array_equal(opened.score_dense(qs, use_metal=False), scores)
+        np.testing.assert_array_equal(opened.score_dense(qs, use_metal=False), scores_auto)
         out, _ = opened.search_dense(qs, k=3, rerank_top_r=20, use_metal=False)
         np.testing.assert_array_equal(out, ids)
         with pytest.raises(ValueError, match="dense"):

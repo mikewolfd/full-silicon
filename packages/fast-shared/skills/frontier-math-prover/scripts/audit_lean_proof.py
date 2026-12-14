@@ -137,10 +137,15 @@ def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code_no_comments)
         chunk = code_no_comments[start:end]
 
-        # Locate top-level `:=` or `where` delimiter outside (), [], {}
+        # Locate top-level `:=` or `where` delimiter outside (), [], {},
+        # skipping `:=` belonging to local `let`/`letI`/`have`/`haveI` bindings
+        # inside the return type (after the declaration's top-level `:`).
         sig_end = None
         depth = 0
+        seen_top_colon = False
+        pending_local_assign = 0
         j = m.end() - start
+        ident_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'")
         while j < len(chunk):
             c = chunk[j]
             if c in "([{":
@@ -149,11 +154,35 @@ def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
                 depth = max(0, depth - 1)
             elif depth == 0:
                 if chunk[j:j + 2] == ":=":
+                    if pending_local_assign > 0:
+                        pending_local_assign -= 1
+                        j += 2
+                        continue
                     sig_end = j
                     break
+                if c == ":" and (j + 1 >= len(chunk) or chunk[j + 1] != "="):
+                    seen_top_colon = True
+                if seen_top_colon and (j == 0 or chunk[j - 1] not in ident_chars):
+                    for kw in ("letI", "let", "haveI", "have"):
+                        kw_len = len(kw)
+                        if chunk[j:j + kw_len] == kw and (
+                            j + kw_len == len(chunk) or chunk[j + kw_len] not in ident_chars
+                        ):
+                            pending_local_assign += 1
+                            j += kw_len
+                            break
+                    else:
+                        if chunk[j:j + 5] == "where" and (j == 0 or chunk[j - 1].isspace()) and (
+                            j + 5 == len(chunk) or chunk[j + 5].isspace()
+                        ) and pending_local_assign == 0:
+                            sig_end = j
+                            break
+                        j += 1
+                        continue
+                    continue
                 if chunk[j:j + 5] == "where" and (j == 0 or chunk[j - 1].isspace()) and (
                     j + 5 == len(chunk) or chunk[j + 5].isspace()
-                ):
+                ) and pending_local_assign == 0:
                     sig_end = j
                     break
             j += 1

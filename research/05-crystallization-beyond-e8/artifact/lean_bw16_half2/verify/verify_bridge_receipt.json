@@ -3,7 +3,8 @@
   "track": "Track 1 (BW16-Half2-Bridge-Prover)",
   "title": "Paper #5 Half-2 BW16 Exterior Bloch-Hessian PSD \u2014 Complete Bridge H2-0..H2-4",
   "toolchain": "leanprover/lean4:v4.36.0",
-  "workspace_dir": "scratch/thm_5_bw16_half2_bridge",
+  "workspace_dir": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2",
+  "archived_provenance_note": "Originally built and audited in an isolated pre-archival build workspace before archival into research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/; all build, RSS, and kernel verification metrics below are preserved verbatim.",
   "modules": [
     "BW16Half2Core",
     "BW16Half2Defs",
@@ -943,20 +944,21 @@
       "nanoda_stdout": "Checked 33756 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
     }
   },
+  "stripped_files_note": "Archived paths below reference the canonical unstripped source files; fresh-context blind review consumed temporary comment-stripped copies generated from these files.",
   "stripped_files": [
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Core.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Defs.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Envelopes.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2InnerBallData.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2CertKernel.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Shells.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2EnvelopesProof.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2CoveringRadius.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2TilingData.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Tiling.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Bridge.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Proofs.stripped.lean",
-    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Spec.stripped.lean"
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Core.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Defs.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Envelopes.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2InnerBallData.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CertKernel.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Shells.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2EnvelopesProof.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CoveringRadius.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2TilingData.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Tiling.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Bridge.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Proofs.lean",
+    "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Spec.lean"
   ],
   "track2_interface": {
     "module": "BW16Half2Proofs",

@@ -2,7 +2,7 @@
   Paper6AlgDefs.lean
   ==================
   Self-contained definitions for Paper #6 (`research/06-barnes-wall-tower-and-64d-zador-wall/main.tex`
-  and `scratch/thm_4b_64d_wall/PROOF_THEOREM_4B.md`):
+  and `research/06-barnes-wall-tower-and-64d-zador-wall/artifact/thm_4b/PROOF_THEOREM_4B.md`):
     - Exact Clifford Cl_{3,0} symmetric anticommuting 4×4 matrices A₁, A₂, A₃,
       block strain matrices S_q (q ∈ Fin 16), closed-form matrix exponential
       A_q(ε) = cosh(ε) I₄ + sinh(ε) S_q, unimodularity det(A_q(ε)) = 1,

@@ -1,0 +1,9 @@
+namespace BW16Half2
+theorem bw16_interior_pos (k u : Fin 16 → ℝ)
+    (hk : 0 < normSqR k) (hr : normSqR k ≤ ((47 : ℝ) / 100)^2)
+    (hu : 0 < normSqR u) :
+    0 < blochHessianQuad bw16R8Half bw16R12Half k u
+theorem bw16_nondual_pos (k u : Fin 16 → ℝ)
+    (hk : ¬ InBW16Dual k) (hu : 0 < normSqR u) :
+    0 < blochHessianQuad bw16R8Half bw16R12Half k u
+end BW16Half2

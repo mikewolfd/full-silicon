@@ -47,6 +47,8 @@ def _peak_bytes():
 class MeasuredEngine:
     """Worker factory. Record actual rows entering slot prefill and engine lifetime."""
 
+    _delegates_generation = True
+
     def __init__(self, proof, model_dir, **cache):
         start = perf_counter()
         from fast_gemma4.engine import FastGemma4Engine
@@ -98,6 +100,9 @@ class MeasuredEngine:
         self.disk.get, tree.record = read, accepted
 
     def generate_batch(self, prompts, **kwargs):
+        from fast_shared.serving_options import checked_kwargs
+
+        kwargs = checked_kwargs(self.engine.generate_batch, kwargs)
         self.proof["prefills"].append([])
         call = dict(restored_tokens=0, disk_hit_delta=0)
         self.proof["calls"].append(call)

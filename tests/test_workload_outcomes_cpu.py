@@ -8,7 +8,8 @@ import sys
 
 import pytest
 
-from fast_decision_models.genrm import GenRMScorer
+from fast_decision_models.calibration import CalibrationProfile
+from fast_decision_models.genrm import GenRMScorer, format_ragtruth_prompt
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -27,6 +28,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "workloads"
 DATA = json.loads((FIXTURES / "controls.json").read_text())
 INVOICE = DATA["invoice"]
 CASES = DATA["cases"]
+PROFILE = CalibrationProfile("toy", "ragtruth", "platt", threshold=0.0)
 
 
 def test_all_scenarios_have_both_controls():
@@ -320,6 +322,112 @@ def test_abba_failure_cannot_be_overwritten(harness, mistake):
         assert "wrong answer" in str(report["results"])
 
 
+def _source(n):
+    return "FIRST" + "x" * n + "UNIQUE-MIDDLE" + "z" * n + "LAST"
+
+
+class _TokenJudge:
+    """Observe the exact token sequence arriving at the existing scorer hook."""
+
+    def __init__(self):
+        self.tokenizer = self
+        self.seen = []
+        self.omit = False
+
+    def encode_chat(self, text, system_prompt, **kwargs):
+        if self.omit:
+            text = text.replace("UNIQUE-MIDDLE", "")
+        return list(map(ord, system_prompt + text))
+
+    def encode(self, text, **kwargs):
+        return list(map(ord, text)) if text.startswith("Faithful") else [ord(text.strip()[0])]
+
+    def decode(self, ids, **kwargs):
+        return "".join(map(chr, ids))
+
+    def score_next_token_logprobs(self, sequences, groups, **kwargs):
+        self.seen.extend(map(self.decode, sequences))
+        return [[0.9, 0.1] for _ in sequences]
+
+
+@pytest.mark.parametrize("order", ["context_first", "prompt_first"])
+def test_genrm_evidence_after_formatter_and_token_limits(order):
+    engine = _TokenJudge()
+    scorer = GenRMScorer(engine)
+    for n in (2000, 6000):
+        context = _source(n)
+        assert len(context) == 2 * n + 22
+        a = context.index("UNIQUE-MIDDLE")
+        span = (a, a + 13)
+        item = {"context": context, "output": "The middle marker exists."}
+        prompt = format_ragtruth_prompt(item, prompt_order=order)
+        assert ("UNIQUE-MIDDLE" in prompt) == (n == 2000)
+        opts = {"profile": PROFILE, "required_ranges": [span], "prompt_order": order}
+        audit = scorer.audit_ragtruth_claim(item, **opts)
+        (first,) = audit.attempts
+        if n == 2000:
+            assert audit.verdict == "SUPPORTED"
+            assert first.source_ranges == ((0, 4022),) and not first.truncated
+            assert all(word in engine.seen[0] for word in ("FIRST", "UNIQUE-MIDDLE", "LAST"))
+            limited = scorer.audit_ragtruth_claim(item, **opts, max_prompt_tokens=first.token_count - 1)
+            assert limited.verdict == "UNVERIFIED" and not limited.repair_allowed
+            assert (
+                limited.attempts[0].source_ranges == () and limited.attempts[0].reason == "prompt token limit"
+            )
+        else:
+            assert audit.verdict == "UNVERIFIED" and not audit.repair_allowed
+            assert first.truncated and first.formatted_ranges == ((0, 5200), (9237, 12022))
+            assert not first.source_ranges and len(engine.seen) == 1
+            retry = scorer.audit_ragtruth_claim(item, **opts, retry_range=span)
+            assert retry.verdict == "SUPPORTED" and retry.attempts[0] == first
+            assert retry.attempts[1].source_ranges == (span,) and "UNIQUE-MIDDLE" in engine.seen[-1]
+            engine.omit = True
+            dropped = scorer.audit_ragtruth_claim(item, **opts, retry_range=span)
+            assert dropped.verdict == "UNVERIFIED" and not dropped.repair_allowed
+            assert len(engine.seen) == 2
+
+
+def test_genrm_retry_defaults_to_passage_without_losing_global_literal_check():
+    source = _source(6000)
+    start = source.index("UNIQUE-MIDDLE")
+    span = (start, start + 13)
+    item = {"context": source, "output": "UNIQUE-MIDDLE"}
+    opts = {"profile": PROFILE, "literal_field": True, "retry_range": span}
+    audit = GenRMScorer(_TokenJudge()).audit_ragtruth_claim(item, **opts)
+    first, retry = audit.attempts
+    assert audit.verdict == "SUPPORTED" and first.truncated and not first.source_ranges
+    assert retry.source_ranges == (span,) and not retry.truncated
+    negative = GenRMScorer(logit_scorer=lambda *_: [[0.1, 0.9]])
+    for claim, expected in (("NOT-IN-DOCUMENT", "ABSENT"), ("FIRST", "UNVERIFIED")):
+        result = negative.audit_ragtruth_claim({**item, "output": claim}, **opts)
+        assert result.verdict == expected and not result.repair_allowed
+    excluded = negative.audit_ragtruth_claim(item, **opts, required_ranges=[(0, 5), span])
+    assert excluded.verdict == "UNVERIFIED" and not excluded.attempts[-1].source_ranges
+
+
+def test_genrm_requires_verified_counterevidence_and_distinguishes_empty():
+    rows = []
+
+    def scores(prompts, *_):
+        rows.extend(prompts)
+        return [[0.95, 0.05] if "[Candidate Response]\n0007\n" in p else [0.1, 0.9] for p in prompts]
+
+    scorer = GenRMScorer(logit_scorer=scores)
+    opts = {"profile": PROFILE, "literal_field": True}
+    item = {"context": "Invoice 0007", "output": "0008"}
+    absent = scorer.audit_ragtruth_claim(item, **opts)
+    assert absent.verdict == "ABSENT" and not absent.repair_allowed
+    contradicted = scorer.audit_ragtruth_claim(item, **opts, replacement_range=(8, 12))
+    assert contradicted.verdict == "CONTRADICTED" and contradicted.repair_allowed
+    assert [a.verdict for a in contradicted.attempts] == ["no", "yes"]
+    rejected = scorer.audit_ragtruth_claim(item, **opts, replacement_range=(8, 11))
+    assert rejected.verdict == "UNVERIFIED" and not rejected.repair_allowed
+    empty = scorer.audit_ragtruth_claim({**item, "output": ""}, **opts, empty_is_valid=True)
+    assert empty.verdict == "VALID_EMPTY" and not empty.repair_allowed
+    with pytest.raises(ValueError, match="must be strings"):
+        scorer.audit_ragtruth_claim({"context": "Invoice"}, **opts, empty_is_valid=True)
+
+
 def test_ocr_manifest_matches_pinned_pages_and_rejects_duplicate_ids():
     plan = json.loads((FIXTURES / "manifest.json").read_text())
     validate_manifest(plan)
@@ -380,6 +488,54 @@ def test_abba_explicit_grammar_change_and_keyed_join_preserve_legitimate_compari
     assert all(a["benchmark"] == b["benchmark"] for a, b in pairs)
 
 
+def test_incomplete_source_cannot_trigger_repair_even_for_always_negative_judge():
+    source = _source(6000)
+    start = source.index("UNIQUE-MIDDLE")
+    scorer = GenRMScorer(logit_scorer=lambda *args: pytest.fail("incomplete prompt was scored"))
+    audit = scorer.audit_ragtruth_claim(
+        {"context": source, "output": "bad"},
+        profile=PROFILE,
+        literal_field=True,
+        replacement_range=(start, start + 13),
+        required_ranges=[(0, 5)],
+        retry_range=(start, start + 13),
+    )
+    assert audit.verdict == "UNVERIFIED" and not audit.repair_allowed
+    assert len(audit.attempts) == 2 and all(a.source_ranges == () for a in audit.attempts)
+
+
+def test_genrm_partial_source_records_ranges_delivered_to_judge():
+    engine = _TokenJudge()
+    source = _source(6000)
+    opts = {"profile": PROFILE, "required_ranges": [(0, 5), (12018, 12022)]}
+    item = {"context": source, "output": "FIRST and LAST"}
+    scorer = GenRMScorer(engine)
+    audit = scorer.audit_ragtruth_claim(item, **opts)
+    assert audit.verdict == "SUPPORTED" and audit.attempts[0].truncated
+    assert audit.attempts[0].source_ranges == ((0, 5200), (9237, 12022))
+    engine.model_max_length = 32
+    blocked = scorer.audit_ragtruth_claim(item, **opts)
+    assert blocked.verdict == "UNVERIFIED" and len(engine.seen) == 1
+
+
+@pytest.mark.parametrize(
+    "output,allow_empty,expected",
+    [
+        ("", True, "VALID_EMPTY"),
+        ("", False, "UNVERIFIED"),
+        ("0007", True, "UNVERIFIED"),
+    ],
+)
+def test_genrm_no_source(output, allow_empty, expected):
+    scorer = GenRMScorer(logit_scorer=lambda *args: pytest.fail("nothing to judge"))
+    audit = scorer.audit_ragtruth_claim(
+        {"context": "", "output": output},
+        profile=PROFILE,
+        empty_is_valid=allow_empty,
+    )
+    assert audit.verdict == expected and not audit.repair_allowed
+
+
 def test_pairwise_preference_rejects_position_bias():
     pair = ("Which matches the invoice ID?", "0007", "7")
     for reverse, expected in (([0.1, 0.9], 0), ([0.9, 0.1], 0.8)):
@@ -435,6 +591,36 @@ def test_native_ocr_ids_reach_run_receipt(monkeypatch, tmp_path):
     assert result["diagnostics"]["per_item_backend"] == ["vision", "ovis"]
     assert result["diagnostics"]["per_item_elapsed_sec"] == [0.1, 0.2]
     assert result["model"] == "x4v" and result["route"] == "PureDocBench-EN(2)"
+
+
+@pytest.mark.parametrize("scores", [[float("nan")] * 2, [float("inf"), 0.5], [0.0, 0.0]])
+def test_invalid_replacement_scores_never_authorize_repair(scores):
+    rows = [[0.1, 0.9], scores]
+    scorer = GenRMScorer(logit_scorer=lambda *args: [rows.pop(0)])
+    audit = scorer.audit_ragtruth_claim(
+        {"context": "Invoice 0007", "output": "0008"},
+        profile=PROFILE,
+        literal_field=True,
+        replacement_range=(8, 12),
+    )
+    assert audit.verdict == "UNVERIFIED" and not audit.repair_allowed
+    first, second = audit.attempts
+    assert first.verdict == "no"
+    assert second.replacement and second.verdict == "UNVERIFIED"
+    assert second.source_ranges == first.source_ranges and "score" in second.reason
+
+
+def test_invalid_engine_scores_preserve_delivered_evidence_and_stop_retry():
+    engine = _TokenJudge()
+    engine.score_next_token_logprobs = lambda *args, **kw: [[float("nan")] * 2]
+    audit = GenRMScorer(engine).audit_ragtruth_claim(
+        {"context": "Invoice 0007", "output": "0007"},
+        profile=PROFILE,
+        retry_range=(0, 12),
+    )
+    assert audit.verdict == "UNVERIFIED" and not audit.repair_allowed
+    (attempt,) = audit.attempts
+    assert attempt.source_ranges == ((0, 12),) and attempt.token_count > 0
 
 
 @pytest.mark.parametrize("reverse", [True, False])

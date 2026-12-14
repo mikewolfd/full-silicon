@@ -1,0 +1,2612 @@
+{
+  "baseline": "5cab665e",
+  "method": "Both arms share the same index planes. The isolated scorer uses a 4,096-passage MS MARCO prefix, seeded candidate IDs, invalid-ID sentinels and four ABBA/BAAB rounds. Peak Python bytes from tracemalloc include the returned score matrix and exclude the resident corpus and compiled kernels. The public benchmark uses 100,000 passages and 96 identical seeded queries and checks every top-ten ID and FP32 score bit. Timings include CPU preparation, scan, selection, refinement and ordering.",
+  "expected_comparisons": [
+    "M4 Pro scoring",
+    "M5 scoring",
+    "M4 Pro public search",
+    "M5 public search"
+  ],
+  "results": {
+    "M4 Pro scoring": {
+      "job": "job-1c1ee895659c",
+      "bundle": "075f4a54b406a7b88e461ec7fba03bb07292dd39cdf9604e13791473f300b2ca",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 42.251,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "precision": "Packed10",
+          "queries": 1,
+          "depth": 64,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 22869.7890625
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 19979.1640625
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 19662.4375
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 22465.5
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 19595.703125
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 23062.828125
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 21828.453125
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 18785.8046875
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 21403.96875
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 19605.796875
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 19619.4609375
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 22606.4453125
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 19276.6875
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 22342.125
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 22457.03125
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 20052.734375
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 4192,
+            "direct": 1748
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Packed10",
+          "queries": 16,
+          "depth": 256,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 267635.375
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 274057.375
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 267338.5
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 263541.625
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 251333.375
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 256703.125
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 254953.125
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 250062.5
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 254781.25
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 250026.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 248505.125
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 292203.125
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 253906.25
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 259698.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 256270.875
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 248994.75
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 64672,
+            "direct": 17620
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Packed10",
+          "queries": 16,
+          "depth": 4096,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 3842125.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 3637709.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 3625042.0
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 3741958.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 3623125.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 3716417.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 3709125.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 4173791.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 3849000.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 3653042.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 3636917.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 3728791.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 3621625.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 3706292.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 3705083.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 4282375.0
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 853588,
+            "direct": 263460
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Grouped9",
+          "queries": 1,
+          "depth": 64,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 18139.96875
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 14569.6640625
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 14600.2578125
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 16811.5234375
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 14655.6015625
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 16718.421875
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 16509.4375
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 14333.3359375
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 16240.5625
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 14125.9765625
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 14534.828125
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 17022.7890625
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 14078.4453125
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 15955.078125
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 15915.3671875
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 13853.1953125
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 2068,
+            "direct": 1748
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Grouped9",
+          "queries": 16,
+          "depth": 256,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 191010.375
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 167520.875
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 167744.875
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 166947.875
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 162651.125
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 169734.375
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 176099.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 168447.875
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 172593.75
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 167963.5
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 166093.75
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 166937.5
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 162656.25
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 172031.25
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 197364.5
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 184203.125
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 38356,
+            "direct": 17668
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Grouped9",
+          "queries": 16,
+          "depth": 4096,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 2408292.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 2356750.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 2365875.0
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 2408584.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 2767084.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 3445459.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 3019542.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 2691875.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 2939333.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 2754417.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 2525250.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 2625166.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 2579834.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 2606209.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 2543959.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 2408334.0
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 591348,
+            "direct": 263460
+          },
+          "score_bits_matched": true
+        }
+      ]
+    },
+    "M5 scoring": {
+      "job": "job-d17625a65e33",
+      "bundle": "075f4a54b406a7b88e461ec7fba03bb07292dd39cdf9604e13791473f300b2ca",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 313.908,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "precision": "Packed10",
+          "queries": 1,
+          "depth": 64,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 26089.1953125
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 22511.71875
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 22358.7265625
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 25696.9453125
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 22457.359375
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 25609.375
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 25612.625
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 22387.0390625
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 25652.6640625
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 22425.78125
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 22306.640625
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 25639.6484375
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 22419.2734375
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 25586.9140625
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 25462.2421875
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 22354.1640625
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 4192,
+            "direct": 1748
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Packed10",
+          "queries": 16,
+          "depth": 256,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 364802.125
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 340984.375
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 342598.875
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 355718.75
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 380375.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 396458.25
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 391541.625
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 357401.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 368031.25
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 341333.375
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 340974.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 356557.25
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 341354.25
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 355604.125
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 354286.375
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 340875.0
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 64672,
+            "direct": 17572
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Packed10",
+          "queries": 16,
+          "depth": 4096,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 5421708.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 5351000.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 5160917.0
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 5272584.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 5296041.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 5358833.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 5430792.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 5145417.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 5378000.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 5428041.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 5403833.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 5567958.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 5480000.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 5287417.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 5464542.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 5508125.0
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 853540,
+            "direct": 263364
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Grouped9",
+          "queries": 1,
+          "depth": 64,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 20412.7578125
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 17741.5390625
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 17724.9375
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 20137.3671875
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 17699.21875
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 20070.3125
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 20053.3828125
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 17671.2265625
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 20061.8515625
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 17639.3203125
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 17633.7890625
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 20096.6796875
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 17671.875
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 20063.1484375
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 20079.1015625
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 17798.1796875
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 2212,
+            "direct": 1508
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Grouped9",
+          "queries": 16,
+          "depth": 256,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 335890.625
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 328281.25
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 326625.0
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 334796.875
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 326802.125
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 334791.625
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 333942.75
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 328494.875
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 333270.75
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 325687.5
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 326651.125
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 335171.875
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 328479.25
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 333708.25
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 332593.75
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 327395.875
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 38404,
+            "direct": 17572
+          },
+          "score_bits_matched": true
+        },
+        {
+          "precision": "Grouped9",
+          "queries": 16,
+          "depth": 4096,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 4687000.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 4658583.0
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 4590334.0
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 4643917.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 4587292.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 4659791.0
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 4631250.0
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 4699459.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 4643084.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 4628250.0
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 4562833.0
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 4628417.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 4607875.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 4644917.0
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 5323208.0
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 5139084.0
+            }
+          ],
+          "peak_python_bytes": {
+            "stock": 591300,
+            "direct": 263364
+          },
+          "score_bits_matched": true
+        }
+      ]
+    },
+    "M4 Pro public search": {
+      "job": "job-6b304690161b",
+      "bundle": "d16a11d591c0075527f9f10c03f1aefc872fe1ed2a3a0f6e5d612f4d785c32df",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 835.594,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "precision": "packed10",
+          "batch": 1,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 30953080
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 26478251
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 25103963
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 25550118
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 25558169
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 25456675
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 25881875
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 24513042
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 26011837
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 25950336
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 25314957
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 25514958
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 24809842
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 25553586
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 25370795
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 24555454
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "packed10",
+          "batch": 1,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 38921246
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 36328004
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 36787500
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 37694376
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 35651372
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 36515250
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 36308957
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 36656292
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 36067880
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 36940540
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 36128587
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 36746669
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 36494456
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 37899371
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 37244166
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 36652747
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "packed10",
+          "batch": 16,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 10527792
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 10499333
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 11684750
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 11435959
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 10704085
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 10804123
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 10373041
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 10194748
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 10356374
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 10477374
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 10175583
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 10228624
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 10156332
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 11686166
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 10551291
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 10588040
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "packed10",
+          "batch": 16,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 15637500
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 16369207
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 15843625
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 26175917
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 24296166
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 28012375
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 17577416
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 17868960
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 18515584
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 25221333
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 20254374
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 17426500
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 16873457
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 17015790
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 16579291
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 17829167
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 1,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 26436869
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 24695706
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 23823125
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 27840086
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 23789216
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 24207459
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 23923248
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 23516417
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 25130088
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 24674753
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 23752574
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 23856917
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 23678754
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 23812710
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 23809119
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 23832297
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 1,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 35446624
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 34743250
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 34545503
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 37486874
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 36204425
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 35969121
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 36184005
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 35672167
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 35471832
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 34891423
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 34928250
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 35347001
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 35304839
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 35346370
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 46168958
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 35468038
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 16,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 10257834
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 9950875
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 9878415
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 10270333
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 10334540
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 10088750
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 9996001
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 9976001
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 9877542
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 10154126
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 10034166
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 10134501
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 9984499
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 10080332
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 10034249
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 9869126
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 16,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 15506334
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 15039041
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 15507833
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 14939959
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 15120416
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 15045293
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 15054457
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 15452874
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 14906583
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 15376749
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 14895833
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 14709498
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 14973875
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 18826208
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 15527457
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 15052625
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        }
+      ]
+    },
+    "M5 public search": {
+      "job": "job-2f390db76623",
+      "bundle": "d16a11d591c0075527f9f10c03f1aefc872fe1ed2a3a0f6e5d612f4d785c32df",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 827.234,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "precision": "packed10",
+          "batch": 1,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 40037918
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 35193376
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 38294002
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 36041664
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 35381463
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 35576032
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 42117751
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 34761665
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 38694079
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 34968463
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 34984750
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 35525253
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 35255172
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 35428628
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 36637377
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 34796170
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "packed10",
+          "batch": 1,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 51980879
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 50239545
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 51040959
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 49277210
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 48997506
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 50280169
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 49694880
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 50925163
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 50488915
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 49302248
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 51056459
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 50716752
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 50801422
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 49351087
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 48830125
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 50768667
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "packed10",
+          "batch": 16,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 16401333
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 16229416
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 16080958
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 16110042
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 15956292
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 15999334
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 16003167
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 16665875
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 16392583
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 16012542
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 15918375
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 16003250
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 15922166
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 15953708
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 15928873
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 15824793
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "packed10",
+          "batch": 16,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 22846709
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 23188875
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 23129041
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 23376626
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 23576667
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 23268042
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 23486918
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 24212502
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 23330583
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 23283207
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 23844624
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 23457499
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 23103333
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 23314625
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 23209916
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 23107501
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 1,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 42080711
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 37745296
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 37009873
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 38096128
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 41103374
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 37511499
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 34498798
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 34401873
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 37666919
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 38698831
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 35510581
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 34873495
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 34478498
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 35850126
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 36833920
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 34156503
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 1,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 50463423
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 50172674
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 47093750
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 48590252
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 49776039
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 48868924
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 51954503
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 48879625
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 48633837
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 48033707
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 49933376
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 47988801
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 48157337
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 47926077
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 48271289
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 50608667
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 16,
+          "depth": 64,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 16399874
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 16005792
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 16039377
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 16154541
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 18166751
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 17061751
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 16605708
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 16412249
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 16459709
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 16302209
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 16223417
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 16237542
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 16191958
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 16123374
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 16102334
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 16090584
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        },
+        {
+          "precision": "grouped9",
+          "batch": 16,
+          "depth": 256,
+          "queries": 96,
+          "rows": 100000,
+          "passes": [
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 23755667
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 23442292
+            },
+            {
+              "round": 0,
+              "arm": "direct",
+              "ns": 23227877
+            },
+            {
+              "round": 0,
+              "arm": "stock",
+              "ns": 23286668
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 23954875
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 23163209
+            },
+            {
+              "round": 1,
+              "arm": "stock",
+              "ns": 23115541
+            },
+            {
+              "round": 1,
+              "arm": "direct",
+              "ns": 23154041
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 23501918
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 23225792
+            },
+            {
+              "round": 2,
+              "arm": "direct",
+              "ns": 23291542
+            },
+            {
+              "round": 2,
+              "arm": "stock",
+              "ns": 23170999
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 23105834
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 22982417
+            },
+            {
+              "round": 3,
+              "arm": "stock",
+              "ns": 22944377
+            },
+            {
+              "round": 3,
+              "arm": "direct",
+              "ns": 22980085
+            }
+          ],
+          "ids_and_score_bits_matched": true
+        }
+      ]
+    }
+  }
+}

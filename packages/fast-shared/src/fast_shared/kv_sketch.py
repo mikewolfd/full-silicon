@@ -2567,7 +2567,9 @@ def _build_defl240_hist11_stage1_kernel(
     preload = f"""
     constexpr uint GQA = {gqa_ratio}u;
     const uint tid = thread_position_in_threadgroup.x;
-    const uint kv_h = thread_position_in_grid.y;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint n_tg_x = threadgroups_per_grid.x;
+    const uint kv_h = threadgroup_position_in_grid.y;
     const uint L_stride = keys_u64_shape[1];
     const uint start_idx = uint(slice_cfg[0]);
     const uint pos_offset = uint(slice_cfg[1]);
@@ -2585,12 +2587,12 @@ def _build_defl240_hist11_stage1_kernel(
     }}
     """
 
-    epilogue = """
-    float kv_s = -INFINITY;
+    epilogue_item = """
     if (valid) {
         const ulong k3 = k.w & MASK48;
         const float a_j = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
         const float w   = float(UFP8_E4M4_LUT[k.w >> 56]);
+        float kv_s = -INFINITY;
         #pragma unroll
         for (uint g = 0; g < GQA; ++g) {
             const uint qb = g * 16u;
@@ -2614,13 +2616,14 @@ def _build_defl240_hist11_stage1_kernel(
         kv_ord16[size_t(kv_h) * out_len + t] = ord16;
         atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
     }
+    """
+    hist_flush = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(kv_h) * 2048u);
+    device uint* g_hist = hist + (size_t(kv_h) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
     #pragma unroll
     for (uint i = 0; i < 8u; ++i) {
         uint b = i * 256u + tid;
-        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
-        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+        g_hist[b] = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
     }
     """
 
@@ -2699,40 +2702,44 @@ def _build_defl240_hist11_stage1_kernel(
 {sram_load}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint t = thread_position_in_grid.x;
     const uint lane = thread_index_in_simdgroup;
-    const uint sg_base_t = t - lane;
-    const bool valid = (t < out_len);
-    ulong4 k = ulong4(0ULL);
-    if (valid) {{
-        k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
-    }}
-
-    const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
-    int ph_i = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
-    float c_base_mine;
-    float s_base_mine = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_base_mine);
     const float dl = (float(lane) - 15.5f) * float(POS_STRIDE);
     const bool is_lo = (lane >= P_SPLIT);
     const float w_l = is_lo ? ROPE_INV_FREQ[lane] : 0.0f;
     const float w2_l = -0.5f * w_l * w_l;
     const float w3_l = (-1.0f / 6.0f) * w_l * w_l * w_l;
 
-    float {car_var}[GQA];
-    #pragma unroll
-    for (uint g = 0; g < GQA; ++g) {{
-        auto q_ab_g = _as_f32x2(q_ab + size_t(kv_h * GQA + g) * 64u);
-        float2 ab = is_lo ? q_ab_g[lane] : float2(0.0f);
-        float t0 = is_lo ? metal::fma(ab.x, c_base_mine,  ab.y * s_base_mine) : 0.0f;
-        float t1 = is_lo ? metal::fma(ab.y, c_base_mine, -ab.x * s_base_mine) : 0.0f;
-        float c0 = simd_sum(t0);
-        float c1 = simd_sum(w_l * t1);
-        float c2 = simd_sum(w2_l * t0);
-        float c3 = simd_sum(w3_l * t1);
-        {car_var}[g] = qm_sh[g * 4u + 3u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
-    }}
+    for (uint tg_base_t = tg_id * 256u; tg_base_t < out_len; tg_base_t += n_tg_x * 256u) {{
+        const uint t = tg_base_t + tid;
+        const uint sg_base_t = t - lane;
+        const bool valid = (t < out_len);
+        ulong4 k = ulong4(0ULL);
+        if (valid) {{
+            k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
+        }}
+
+        const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
+        int ph_i = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
+        float c_base_mine;
+        float s_base_mine = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_base_mine);
+
+        float {car_var}[GQA];
+        #pragma unroll
+        for (uint g = 0; g < GQA; ++g) {{
+            auto q_ab_g = _as_f32x2(q_ab + size_t(kv_h * GQA + g) * 64u);
+            float2 ab = is_lo ? q_ab_g[lane] : float2(0.0f);
+            float t0 = is_lo ? metal::fma(ab.x, c_base_mine,  ab.y * s_base_mine) : 0.0f;
+            float t1 = is_lo ? metal::fma(ab.y, c_base_mine, -ab.x * s_base_mine) : 0.0f;
+            float c0 = simd_sum(t0);
+            float c1 = simd_sum(w_l * t1);
+            float c2 = simd_sum(w2_l * t0);
+            float c3 = simd_sum(w3_l * t1);
+            {car_var}[g] = qm_sh[g * 4u + 3u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
+        }}
 {hi_loop}
-    {epilogue}
+        {epilogue_item}
+    }}
+    {hist_flush}
         """
         in_names = ["q_planes", "q_meta", "q_ab", "keys_u64", "slice_cfg"]
     else:
@@ -2742,27 +2749,30 @@ def _build_defl240_hist11_stage1_kernel(
     for (uint i = tid; i < GQA * 32u; i += 256u) q_ab_sh[i] = q_ab_v2[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint t = thread_position_in_grid.x;
-    const bool valid = (t < out_len);
-    ulong4 k = ulong4(0ULL);
-    float car_fin[GQA];
-    #pragma unroll
-    for (uint g = 0; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
-    if (valid) {{
-        k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
-        const ulong pos_u = ulong(positions[t]);
-        for (uint p = 0; p < 32u; ++p) {{
-            int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
-            float c_p;
-            float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
-            #pragma unroll
-            for (uint g = 0; g < GQA; ++g) {{
-                float2 ab = q_ab_sh[g * 32u + p];
-                car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+    for (uint tg_base_t = tg_id * 256u; tg_base_t < out_len; tg_base_t += n_tg_x * 256u) {{
+        const uint t = tg_base_t + tid;
+        const bool valid = (t < out_len);
+        ulong4 k = ulong4(0ULL);
+        float car_fin[GQA];
+        #pragma unroll
+        for (uint g = 0; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
+        if (valid) {{
+            k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
+            const ulong pos_u = ulong(positions[t]);
+            for (uint p = 0; p < 32u; ++p) {{
+                int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
+                float c_p;
+                float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+                #pragma unroll
+                for (uint g = 0; g < GQA; ++g) {{
+                    float2 ab = q_ab_sh[g * 32u + p];
+                    car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+                }}
             }}
         }}
+        {epilogue_item}
     }}
-    {epilogue}
+    {hist_flush}
         """
         in_names = ["q_planes", "q_meta", "q_ab", "keys_u64", "slice_cfg", "positions"]
 
@@ -2773,6 +2783,15 @@ def _build_defl240_hist11_stage1_kernel(
         header=header,
         source=preload + body,
     )
+
+
+def _choose_hist11_stage1_parts(bh: int, n_raw_tg: int) -> int:
+    """Choose bounded persistent TG count `1 <= n_parts <= n_raw_tg` for zero-`init_value`, zero-atomic Stage-1 `hist`."""
+    if n_raw_tg <= 1:
+        return 1
+    eff_bh = max(1, int(bh))
+    target = max(1, min(32, (64 + eff_bh - 1) // eff_bh))
+    return max(1, min(int(n_raw_tg), target))
 
 
 def _choose_hist11_compact_splits(bh: int, mid_len: int, strict_cap: int, bnd_cap: int) -> int:
@@ -2820,11 +2839,19 @@ def _build_hist11_compact_split_kernel():
         return;
     }}
 
-    auto h_row = hist + size_t(kv_h) * 2048u;
+    const uint n_hparts = (hist_ndim >= 3) ? uint(hist_shape[1]) : 1u;
+    auto h_base = hist + size_t(kv_h) * size_t(n_hparts) * 2048u;
+    uint bin_cnt[8];
     uint my_sum = 0u;
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {{
-        my_sum += h_row[2047u - (tid * 8u + j)];
+        uint b = 2047u - (tid * 8u + j);
+        uint acc = 0u;
+        for (uint p = 0u; p < n_hparts; ++p) {{
+            acc += h_base[size_t(p) * 2048u + b];
+        }}
+        bin_cnt[j] = acc;
+        my_sum += acc;
     }}
     uint sg_excl = simd_prefix_exclusive_sum(my_sum);
     uint sg_tot = simd_sum(my_sum);
@@ -2847,9 +2874,10 @@ def _build_hist11_compact_split_kernel():
     }}
     uint run = tg_off + sg_excl;
     if (k_mid > 0u && run < k_mid && (run + my_sum) >= k_mid) {{
+        #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {{
             uint b = 2047u - (tid * 8u + j);
-            uint v = h_row[b];
+            uint v = bin_cnt[j];
             uint nxt = run + v;
             if (run < k_mid && nxt >= k_mid) {{
                 sh_bthresh = b;
@@ -3192,14 +3220,13 @@ def hist11_exact_shortlist_defl240(
     s1_in = [q_planes, q_meta, q_ab, keys_u64, slice_cfg]
     if pos_u32 is not None:
         s1_in.append(pos_u32)
-    n_tg1 = (mid_len + 255) // 256
+    n_parts1 = _choose_hist11_stage1_parts(h_kv, max(1, (mid_len + 255) // 256))
     kv_ord16, hist = s1_k(
         inputs=s1_in,
-        output_shapes=[(h_kv, mid_len), (h_kv, 2048)],
+        output_shapes=[(h_kv, mid_len), (h_kv, n_parts1, 2048)],
         output_dtypes=[mx.uint16, mx.uint32],
-        grid=(n_tg1 * 256, h_kv, 1),
+        grid=(n_parts1 * 256, h_kv, 1),
         threadgroup=(256, 1, 1),
-        init_value=0,
     )
 
     s2_k = _build_hist11_compact_split_kernel()
@@ -5058,6 +5085,8 @@ def _build_defl240_hist11_stage1_batched_kernel(
     preload = f"""
     constexpr uint GQA = {gqa_ratio}u;
     const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint n_tg_x = threadgroups_per_grid.x;
     const uint bh = threadgroup_position_in_grid.y;
     const uint H_KV = uint(keys_u64_shape[1]);
     const size_t L_CAP = size_t(keys_u64_shape[2]);
@@ -5069,8 +5098,12 @@ def _build_defl240_hist11_stage1_batched_kernel(
     const uint max_out = uint(cfg[0]);
     const uint max_cap = (size_t(start_idx) < L_CAP) ? uint(min(L_CAP - size_t(start_idx), size_t(0xFFFFFFFFu))) : 0u;
     const uint valid_len = min(uint(valid_lens[bi]), min(max_out, max_cap));
-    const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
-    if (tg_base_t >= valid_len) return;
+    if (tg_id * 256u >= valid_len) {{
+        device uint* g_hist_z = hist + (size_t(bh) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) g_hist_z[i * 256u + tid] = 0u;
+        return;
+    }}
 
     threadgroup ulong q_sh[GQA * 16u];
     threadgroup float qm_sh[GQA * 4u];
@@ -5083,7 +5116,7 @@ def _build_defl240_hist11_stage1_batched_kernel(
         atomic_store_explicit(&tg_hist[i * 256u + tid], 0u, memory_order_relaxed);
     }}
     """
-    epilogue = """
+    epilogue_item = """
     if (valid) {
         const ulong k3 = k.w & MASK48;
         const float a_j = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
@@ -5112,13 +5145,14 @@ def _build_defl240_hist11_stage1_batched_kernel(
         kv_ord16[size_t(bh) * max_out + t] = ord16;
         atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
     }
+    """
+    hist_flush = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
+    device uint* g_hist = hist + (size_t(bh) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         uint b = i * 256u + tid;
-        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
-        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+        g_hist[b] = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
     }
     """
     if variant == "spectral_split":
@@ -5196,42 +5230,46 @@ def _build_defl240_hist11_stage1_batched_kernel(
 {sram_load}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint t = tg_base_t + tid;
     const uint lane = thread_index_in_simdgroup;
-    const uint sg_base_t = t - lane;
     const uint eff_valid_len = valid_len;
-    const bool valid = (t < eff_valid_len);
-    ulong4 k = ulong4(0ULL);
-    if (valid) {{
-        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
-        k = *_as_u64x4(keys_u64 + k_off);
-    }}
-
-    const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
-    int ph_i = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
-    float c_base_mine;
-    float s_base_mine = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_base_mine);
     const float dl = (float(lane) - 15.5f) * float(POS_STRIDE);
     const bool is_lo = (lane >= P_SPLIT);
     const float w_l = is_lo ? ROPE_INV_FREQ[lane] : 0.0f;
     const float w2_l = -0.5f * w_l * w_l;
     const float w3_l = (-1.0f / 6.0f) * w_l * w_l * w_l;
 
-    float {car_var}[GQA];
-    #pragma unroll
-    for (uint g = 0u; g < GQA; ++g) {{
-        auto q_ab_g = _as_f32x2(q_ab + (size_t(bh) * GQA + g) * 64u);
-        float2 ab = is_lo ? q_ab_g[lane] : float2(0.0f);
-        float t0 = is_lo ? metal::fma(ab.x, c_base_mine,  ab.y * s_base_mine) : 0.0f;
-        float t1 = is_lo ? metal::fma(ab.y, c_base_mine, -ab.x * s_base_mine) : 0.0f;
-        float c0 = simd_sum(t0);
-        float c1 = simd_sum(w_l * t1);
-        float c2 = simd_sum(w2_l * t0);
-        float c3 = simd_sum(w3_l * t1);
-        {car_var}[g] = qm_sh[g * 4u + 3u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
-    }}
+    for (uint tg_base_t = tg_id * 256u; tg_base_t < eff_valid_len; tg_base_t += n_tg_x * 256u) {{
+        const uint t = tg_base_t + tid;
+        const uint sg_base_t = t - lane;
+        const bool valid = (t < eff_valid_len);
+        ulong4 k = ulong4(0ULL);
+        if (valid) {{
+            const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+            k = *_as_u64x4(keys_u64 + k_off);
+        }}
+
+        const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
+        int ph_i = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
+        float c_base_mine;
+        float s_base_mine = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_base_mine);
+
+        float {car_var}[GQA];
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {{
+            auto q_ab_g = _as_f32x2(q_ab + (size_t(bh) * GQA + g) * 64u);
+            float2 ab = is_lo ? q_ab_g[lane] : float2(0.0f);
+            float t0 = is_lo ? metal::fma(ab.x, c_base_mine,  ab.y * s_base_mine) : 0.0f;
+            float t1 = is_lo ? metal::fma(ab.y, c_base_mine, -ab.x * s_base_mine) : 0.0f;
+            float c0 = simd_sum(t0);
+            float c1 = simd_sum(w_l * t1);
+            float c2 = simd_sum(w2_l * t0);
+            float c3 = simd_sum(w3_l * t1);
+            {car_var}[g] = qm_sh[g * 4u + 3u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
+        }}
 {hi_loop}
-{epilogue}
+{epilogue_item}
+    }}
+{hist_flush}
         """
         in_names = ["q_planes", "q_meta", "q_ab", "keys_u64", "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg"]
     else:
@@ -5241,30 +5279,33 @@ def _build_defl240_hist11_stage1_batched_kernel(
     for (uint i = tid; i < GQA * 32u; i += 256u) q_ab_sh[i] = q_ab_v2[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint t = tg_base_t + tid;
     const uint pos_lim = min(valid_len, uint(positions_shape[1]));
-    const bool valid = (t < pos_lim);
-    ulong4 k = ulong4(0ULL);
-    float car_fin[GQA];
-    #pragma unroll
-    for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
-    if (valid) {{
-        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
-        k = *_as_u64x4(keys_u64 + k_off);
-        const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
-        const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
-        for (uint p = 0u; p < 32u; ++p) {{
-            int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
-            float c_p;
-            float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
-            #pragma unroll
-            for (uint g = 0u; g < GQA; ++g) {{
-                float2 ab = q_ab_sh[g * 32u + p];
-                car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+    for (uint tg_base_t = tg_id * 256u; tg_base_t < pos_lim; tg_base_t += n_tg_x * 256u) {{
+        const uint t = tg_base_t + tid;
+        const bool valid = (t < pos_lim);
+        ulong4 k = ulong4(0ULL);
+        float car_fin[GQA];
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
+        if (valid) {{
+            const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+            k = *_as_u64x4(keys_u64 + k_off);
+            const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
+            const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
+            for (uint p = 0u; p < 32u; ++p) {{
+                int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
+                float c_p;
+                float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+                #pragma unroll
+                for (uint g = 0u; g < GQA; ++g) {{
+                    float2 ab = q_ab_sh[g * 32u + p];
+                    car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+                }}
             }}
         }}
+{epilogue_item}
     }}
-{epilogue}
+{hist_flush}
         """
         in_names = [
             "q_planes", "q_meta", "q_ab", "keys_u64",
@@ -5302,6 +5343,8 @@ def _build_defl128_hist11_stage1_batched_kernel(
     constexpr uint N_PAIRS = {n_pairs}u;
     constexpr uint ROT_DIMS = {rot_dims}u;
     const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint n_tg_x = threadgroups_per_grid.x;
     const uint bh = threadgroup_position_in_grid.y;
     const uint H_KV = uint(keys_u64_shape[1]);
     const size_t L_CAP = size_t(keys_u64_shape[2]);
@@ -5313,8 +5356,12 @@ def _build_defl128_hist11_stage1_batched_kernel(
     const uint max_out = uint(cfg[0]);
     const uint max_cap = (size_t(start_idx) < L_CAP) ? uint(min(L_CAP - size_t(start_idx), size_t(0xFFFFFFFFu))) : 0u;
     const uint valid_len = min(uint(valid_lens[bi]), min(max_out, max_cap));
-    const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
-    if (tg_base_t >= valid_len) return;
+    if (tg_id * 256u >= valid_len) {{
+        device uint* g_hist_z = hist + (size_t(bh) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) g_hist_z[i * 256u + tid] = 0u;
+        return;
+    }}
 
     threadgroup ulong q_sh[GQA * 12u];
     threadgroup float qm_sh[GQA * 4u];
@@ -5327,13 +5374,15 @@ def _build_defl128_hist11_stage1_batched_kernel(
         atomic_store_explicit(&tg_hist[i * 256u + tid], 0u, memory_order_relaxed);
     }}
     """
-    epilogue = """
+    epilogue_item = """
     if (valid) {
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        const ulong4 k = *_as_u64x4(keys_u64 + k_off);
         const ulong k3 = k.w & MASK48;
         const float a_j = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
         const float w   = float(UFP8_E4M4_LUT[k.w >> 56]);
         float kv_s = -INFINITY;
-        #pragma unroll
+        #pragma clang loop unroll(disable)
         for (uint g = 0u; g < GQA; ++g) {
             const uint qb = g * 12u;
             int acc0 = 0;
@@ -5358,13 +5407,14 @@ def _build_defl128_hist11_stage1_batched_kernel(
         kv_ord16[size_t(bh) * max_out + t] = ord16;
         atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
     }
+    """
+    hist_flush = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
+    device uint* g_hist = hist + (size_t(bh) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         uint b = i * 256u + tid;
-        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
-        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+        g_hist[b] = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
     }
     """
     if variant == "spectral_split":
@@ -5380,7 +5430,7 @@ def _build_defl128_hist11_stage1_batched_kernel(
             else ""
         )
         hi_loop = (
-            """    #pragma unroll
+            """    #pragma clang loop unroll(disable)
     for (uint p = 0u; p < P_SPLIT; ++p) {
         float cb = simd_broadcast(cm0, ushort(p));
         float sb = simd_broadcast(sm0, ushort(p));
@@ -5405,7 +5455,7 @@ def _build_defl128_hist11_stage1_batched_kernel(
     const float w1_2 = -0.5f * w1 * w1;
     const float w1_3 = (-1.0f / 6.0f) * w1 * w1 * w1;
     float car_fin[GQA];
-    #pragma unroll
+    #pragma clang loop unroll(disable)
     for (uint g = 0u; g < GQA; ++g) {
         auto q_ab_g = _as_f32x2(q_ab + (size_t(bh) * GQA + g) * 128u);
         float2 ab0 = is_lo ? q_ab_g[lane] : float2(0.0f);
@@ -5444,29 +5494,28 @@ def _build_defl128_hist11_stage1_batched_kernel(
 {hi_sram_load}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint t = tg_base_t + tid;
     const uint lane = thread_index_in_simdgroup;
-    const uint sg_base_t = t - lane;
     const uint eff_valid_len = valid_len;
-    const bool valid = (t < eff_valid_len);
-    ulong4 k = ulong4(0ULL);
-    if (valid) {{
-        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
-        k = *_as_u64x4(keys_u64 + k_off);
-    }}
-
-    const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
-    int ph0 = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
-    float cm0;
-    float sm0 = metal::fast::sincos(float(ph0) * TWO_PI_OVER_2P32, cm0);
     const float dl = (float(lane) - 15.5f) * float(POS_STRIDE);
     const bool is_lo = (lane >= P_SPLIT);
     const float w0 = is_lo ? ROPE_INV_FREQ[lane] : 0.0f;
     const float w0_2 = -0.5f * w0 * w0;
     const float w0_3 = (-1.0f / 6.0f) * w0 * w0 * w0;
+
+    for (uint tg_base_t = tg_id * 256u; tg_base_t < eff_valid_len; tg_base_t += n_tg_x * 256u) {{
+        const uint t = tg_base_t + tid;
+        const uint sg_base_t = t - lane;
+        const bool valid = (t < eff_valid_len);
+
+        const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
+        int ph0 = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
+        float cm0;
+        float sm0 = metal::fast::sincos(float(ph0) * TWO_PI_OVER_2P32, cm0);
 {lo_block}
 {hi_loop}
-{epilogue}
+{epilogue_item}
+    }}
+{hist_flush}
         """
         in_names = ["q_planes", "q_meta", "q_ab", "keys_u64", "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg"]
     else:
@@ -5476,30 +5525,30 @@ def _build_defl128_hist11_stage1_batched_kernel(
     for (uint i = tid; i < GQA * N_PAIRS; i += 256u) q_ab_sh[i] = q_ab_v2[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint t = tg_base_t + tid;
     const uint pos_lim = min(valid_len, uint(positions_shape[1]));
-    const bool valid = (t < pos_lim);
-    ulong4 k = ulong4(0ULL);
-    float car_fin[GQA];
-    #pragma unroll
-    for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
-    if (valid) {{
-        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
-        k = *_as_u64x4(keys_u64 + k_off);
-        const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
-        const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
-        for (uint p = 0u; p < N_PAIRS; ++p) {{
-            int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
-            float c_p;
-            float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
-            #pragma unroll
-            for (uint g = 0u; g < GQA; ++g) {{
-                float2 ab = q_ab_sh[g * N_PAIRS + p];
-                car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+    for (uint tg_base_t = tg_id * 256u; tg_base_t < pos_lim; tg_base_t += n_tg_x * 256u) {{
+        const uint t = tg_base_t + tid;
+        const bool valid = (t < pos_lim);
+        float car_fin[GQA];
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
+        if (valid) {{
+            const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
+            const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
+            for (uint p = 0u; p < N_PAIRS; ++p) {{
+                int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
+                float c_p;
+                float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+                #pragma unroll
+                for (uint g = 0u; g < GQA; ++g) {{
+                    float2 ab = q_ab_sh[g * N_PAIRS + p];
+                    car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+                }}
             }}
         }}
+{epilogue_item}
     }}
-{epilogue}
+{hist_flush}
         """
         in_names = [
             "q_planes", "q_meta", "q_ab", "keys_u64",
@@ -5521,6 +5570,8 @@ def _build_fp16_prefix_ord16_hist_kernel(gqa_ratio: int):
     source = f"""
     constexpr uint GQA = {gqa_ratio}u;
     const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint n_tg_x = threadgroups_per_grid.x;
     const uint bh = threadgroup_position_in_grid.y;
     const uint H_KV = uint(cfg[0]);
     const uint B_ACT = uint(cfg[1]);
@@ -5528,8 +5579,12 @@ def _build_fp16_prefix_ord16_hist_kernel(gqa_ratio: int):
     const uint bi = bh / H_KV;
     const uint kv_h = bh % H_KV;
     const uint valid_len = min(uint(pre_valid_lens[bi]), pre_mid);
-    const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
-    if (tg_base_t >= valid_len) return;
+    device uint* g_hist = hist + (size_t(bh) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
+    if (tg_id * 256u >= valid_len) {{
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) g_hist[i * 256u + tid] = 0u;
+        return;
+    }}
 
     threadgroup atomic_uint tg_hist[2048];
     #pragma unroll
@@ -5538,28 +5593,28 @@ def _build_fp16_prefix_ord16_hist_kernel(gqa_ratio: int):
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint t = tg_base_t + tid;
-    if (t < valid_len) {{
-        const size_t sc_base = (size_t(kv_h) * size_t(B_ACT) * GQA + size_t(bi) * GQA) * pre_mid + t;
-        float kv_s = -INFINITY;
-        #pragma unroll
-        for (uint g = 0u; g < GQA; ++g) {{
-            kv_s = metal::max(kv_s, float(pre_scores[sc_base + size_t(g) * pre_mid]));
+    for (uint tg_base_t = tg_id * 256u; tg_base_t < valid_len; tg_base_t += n_tg_x * 256u) {{
+        const uint t = tg_base_t + tid;
+        if (t < valid_len) {{
+            const size_t sc_base = (size_t(kv_h) * size_t(B_ACT) * GQA + size_t(bi) * GQA) * pre_mid + t;
+            float kv_s = -INFINITY;
+            #pragma unroll
+            for (uint g = 0u; g < GQA; ++g) {{
+                kv_s = metal::max(kv_s, float(pre_scores[sc_base + size_t(g) * pre_mid]));
+            }}
+            half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
+            ushort hb = as_type<ushort>(hv);
+            if (hb == 0x8000u) hb = 0x0000u;
+            ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
+            kv_ord16[size_t(bh) * pre_mid + t] = ord16;
+            atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
         }}
-        half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
-        ushort hb = as_type<ushort>(hv);
-        if (hb == 0x8000u) hb = 0x0000u;
-        ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
-        kv_ord16[size_t(bh) * pre_mid + t] = ord16;
-        atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {{
         uint b = i * 256u + tid;
-        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
-        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+        g_hist[b] = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
     }}
     """
     return mx.fast.metal_kernel(
@@ -5577,16 +5632,23 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
         in_names = ["ord16_pre", "hist_pre", "ord16_suf", "hist_suf", "slot_lengths", "cfg"]
         h_kv_expr = "uint(hist_pre_shape[1])"
         hist_sum_code = """
-    auto hp_row = hist_pre + size_t(bh) * 2048u;
-    auto hs_row = hist_suf + size_t(bh) * 2048u;
+    const uint n_pparts = (hist_pre_ndim >= 4) ? uint(hist_pre_shape[2]) : 1u;
+    const uint n_sparts = (hist_suf_ndim >= 4) ? uint(hist_suf_shape[2]) : 1u;
+    auto hp_base = hist_pre + size_t(bh) * size_t(n_pparts) * 2048u;
+    auto hs_base = hist_suf + size_t(bh) * size_t(n_sparts) * 2048u;
+    uint bin_cnt[8];
     uint my_sum = 0u;
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
         uint b = 2047u - (tid * 8u + j);
-        my_sum += hp_row[b] + hs_row[b];
+        uint acc = 0u;
+        for (uint p = 0u; p < n_pparts; ++p) acc += hp_base[size_t(p) * 2048u + b];
+        for (uint p = 0u; p < n_sparts; ++p) acc += hs_base[size_t(p) * 2048u + b];
+        bin_cnt[j] = acc;
+        my_sum += acc;
     }
         """
-        hist_bin_expr = "(hp_row[b] + hs_row[b])"
+        hist_bin_expr = "bin_cnt[j]"
         ord_setup = """
     const uint pre_stride = uint(ord16_pre_shape[2]);
     const uint suf_stride = uint(ord16_suf_shape[2]);
@@ -5603,14 +5665,20 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
         in_names = ["kv_ord16", "hist", "slot_lengths", "cfg"]
         h_kv_expr = "uint(hist_shape[1])"
         hist_sum_code = """
-    auto h_row = hist + size_t(bh) * 2048u;
+    const uint n_hparts = (hist_ndim >= 4) ? uint(hist_shape[2]) : 1u;
+    auto h_base = hist + size_t(bh) * size_t(n_hparts) * 2048u;
+    uint bin_cnt[8];
     uint my_sum = 0u;
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
-        my_sum += h_row[2047u - (tid * 8u + j)];
+        uint b = 2047u - (tid * 8u + j);
+        uint acc = 0u;
+        for (uint p = 0u; p < n_hparts; ++p) acc += h_base[size_t(p) * 2048u + b];
+        bin_cnt[j] = acc;
+        my_sum += acc;
     }
         """
-        hist_bin_expr = "h_row[b]"
+        hist_bin_expr = "bin_cnt[j]"
         ord_setup = """
     const uint ord_stride = uint(kv_ord16_shape[2]);
     const uint max_ord_mid = ord_stride;
@@ -5699,6 +5767,7 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
     }}
     uint run = tg_off + sg_excl;
     if (k_mid > 0u && run < k_mid && (run + my_sum) >= k_mid) {{
+        #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {{
             uint b = 2047u - (tid * 8u + j);
             uint v = {hist_bin_expr};
@@ -5916,15 +5985,14 @@ def _score_fp16_shared_prefix_hist11(
     sc_dt = k_mid.dtype if k_mid.dtype in (mx.float16, mx.bfloat16) else mx.float32  # guard: allow-fp32
     pre_scores = mx.contiguous(mx.matmul(q_h_bg_d.astype(sc_dt), mx.swapaxes(k_mid.astype(sc_dt), -1, -2)))
     cfg = mx.array([h_kv, b_act, pre_mid], dtype=mx.uint32)
-    n_tg = max(1, (pre_mid + 255) // 256)
+    n_parts = _choose_hist11_stage1_parts(b_act * h_kv, max(1, (pre_mid + 255) // 256))
     kern = _build_fp16_prefix_ord16_hist_kernel(gqa)
     ord16_pre, hist_pre = kern(
         inputs=[pre_scores, pre_valid_lens_u32, cfg],
-        output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+        output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, n_parts, 2048)],
         output_dtypes=[mx.uint16, mx.uint32],
-        grid=(n_tg * 256, b_act * h_kv, 1),
+        grid=(n_parts * 256, b_act * h_kv, 1),
         threadgroup=(256, 1, 1),
-        init_value=0,
     )
     return ord16_pre, hist_pre
 
@@ -6038,7 +6106,7 @@ def hist11_exact_shortlist_defl240_batched(
                 ref_mu_f32=ref_mu,
             )
             s1_pre = _build_defl240_hist11_stage1_batched_kernel(gqa, profile, variant="spectral_split")
-            n_tg_pre = max(1, (pre_mid + 255) // 256)
+            n_parts_pre = _choose_hist11_stage1_parts(b_act * h_kv, max(1, (pre_mid + 255) // 256))
             ord16_pre, hist_pre = s1_pre(
                 inputs=[
                     qp_pre, qm_pre, qab_pre, shared_prefix_u64,
@@ -6048,11 +6116,10 @@ def hist11_exact_shortlist_defl240_batched(
                     pre_valid_u32,
                     mx.array([pre_mid], dtype=mx.uint32),
                 ],
-                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, n_parts_pre, 2048)],
                 output_dtypes=[mx.uint16, mx.uint32],
-                grid=(n_tg_pre * 256, b_act * h_kv, 1),
+                grid=(n_parts_pre * 256, b_act * h_kv, 1),
                 threadgroup=(256, 1, 1),
-                init_value=0,
             )
     else:
         ord16_pre, hist_pre = None, None
@@ -6075,18 +6142,17 @@ def hist11_exact_shortlist_defl240_batched(
         ]
         if positions is not None:
             s1_in.append(_prepare_positions_2d_u32(positions, b_act, max_suf_len))
-        n_tg_suf = max(1, (max_suf_len + 255) // 256)
+        n_parts_suf = _choose_hist11_stage1_parts(b_act * h_kv, max(1, (max_suf_len + 255) // 256))
         ord16_suf, hist_suf = s1_k(
             inputs=s1_in,
-            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, 2048)],
+            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, n_parts_suf, 2048)],
             output_dtypes=[mx.uint16, mx.uint32],
-            grid=(n_tg_suf * 256, b_act * h_kv, 1),
+            grid=(n_parts_suf * 256, b_act * h_kv, 1),
             threadgroup=(256, 1, 1),
-            init_value=0,
         )
     else:
         ord16_suf = mx.zeros((b_act, h_kv, 1), dtype=mx.uint16)
-        hist_suf = mx.zeros((b_act, h_kv, 2048), dtype=mx.uint32)
+        hist_suf = mx.zeros((b_act, h_kv, 1, 2048), dtype=mx.uint32)
 
     return _run_hist11_batched_finalize(
         b_act, h_kv, out_k, max_mid_len, lens_u32,
@@ -6206,7 +6272,7 @@ def hist11_exact_shortlist_defl128_batched(
                 ref_mu_f32=ref_mu,
             )
             s1_pre = _build_defl128_hist11_stage1_batched_kernel(gqa, profile, variant="spectral_split")
-            n_tg_pre = max(1, (pre_mid + 255) // 256)
+            n_parts_pre = _choose_hist11_stage1_parts(b_act * h_kv, max(1, (pre_mid + 255) // 256))
             ord16_pre, hist_pre = s1_pre(
                 inputs=[
                     qp_pre, qm_pre, qab_pre, shared_prefix_u64,
@@ -6216,11 +6282,10 @@ def hist11_exact_shortlist_defl128_batched(
                     pre_valid_u32,
                     mx.array([pre_mid], dtype=mx.uint32),
                 ],
-                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, n_parts_pre, 2048)],
                 output_dtypes=[mx.uint16, mx.uint32],
-                grid=(n_tg_pre * 256, b_act * h_kv, 1),
+                grid=(n_parts_pre * 256, b_act * h_kv, 1),
                 threadgroup=(256, 1, 1),
-                init_value=0,
             )
     else:
         ord16_pre, hist_pre = None, None
@@ -6243,18 +6308,17 @@ def hist11_exact_shortlist_defl128_batched(
         ]
         if positions is not None:
             s1_in.append(_prepare_positions_2d_u32(positions, b_act, max_suf_len))
-        n_tg_suf = max(1, (max_suf_len + 255) // 256)
+        n_parts_suf = _choose_hist11_stage1_parts(b_act * h_kv, max(1, (max_suf_len + 255) // 256))
         ord16_suf, hist_suf = s1_k(
             inputs=s1_in,
-            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, 2048)],
+            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, n_parts_suf, 2048)],
             output_dtypes=[mx.uint16, mx.uint32],
-            grid=(n_tg_suf * 256, b_act * h_kv, 1),
+            grid=(n_parts_suf * 256, b_act * h_kv, 1),
             threadgroup=(256, 1, 1),
-            init_value=0,
         )
     else:
         ord16_suf = mx.zeros((b_act, h_kv, 1), dtype=mx.uint16)
-        hist_suf = mx.zeros((b_act, h_kv, 2048), dtype=mx.uint32)
+        hist_suf = mx.zeros((b_act, h_kv, 1, 2048), dtype=mx.uint32)
 
     return _run_hist11_batched_finalize(
         b_act, h_kv, out_k, max_mid_len, lens_u32,
@@ -8793,6 +8857,8 @@ def _build_defl496_notrig_hist11_stage1_kernel(gqa_ratio: int, q_bits: int = 4, 
     constexpr uint KPT = {keys_per_thread}u;
 
     const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint n_tg_x = threadgroups_per_grid.x;
     const uint kv_h = threadgroup_position_in_grid.y;
     const uint L_stride = keys_u32_shape[1];
     const uint start_idx = uint(slice_cfg[0]);
@@ -8811,67 +8877,67 @@ def _build_defl496_notrig_hist11_stage1_kernel(gqa_ratio: int, q_bits: int = 4, 
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint tg_t0 = threadgroup_position_in_grid.x * (256u * KPT);
     const size_t kv_row_base = size_t(kv_h) * L_stride;
     const size_t ord_row_base = size_t(kv_h) * out_len;
 
-    for (uint rep = 0; rep < KPT; ++rep) {{
-        const uint t = tg_t0 + rep * 256u + tid;
-        if (t >= out_len) break;
-        auto kp = _as_u32x4(keys_u32 + (kv_row_base + (start_idx + t)) * 16u);
-        const uint4 k0 = kp[0];
-        const uint4 k1 = kp[1];
-        const uint4 k2 = kp[2];
-        const uint4 k3 = kp[3];
-        const uint k15 = k3.w & 0xFFFFu;
-        const float a_j = float(FP8_E4M3_LUT[(k3.w >> 16) & 0xFFu]);
-        const float w_j = float(UFP8_E4M4_LUT[k3.w >> 24]);
+    for (uint tg_t0 = tg_id * (256u * KPT); tg_t0 < out_len; tg_t0 += n_tg_x * (256u * KPT)) {{
+        for (uint rep = 0; rep < KPT; ++rep) {{
+            const uint t = tg_t0 + rep * 256u + tid;
+            if (t >= out_len) break;
+            auto kp = _as_u32x4(keys_u32 + (kv_row_base + (start_idx + t)) * 16u);
+            const uint4 k0 = kp[0];
+            const uint4 k1 = kp[1];
+            const uint4 k2 = kp[2];
+            const uint4 k3 = kp[3];
+            const uint k15 = k3.w & 0xFFFFu;
+            const float a_j = float(FP8_E4M3_LUT[(k3.w >> 16) & 0xFFu]);
+            const float w_j = float(UFP8_E4M4_LUT[k3.w >> 24]);
 
-        float kv_s = -INFINITY;
-        #pragma unroll
-        for (uint g = 0; g < GQA; ++g) {{
-            const uint qb = g * N_WORDS_Q;
-            int acc = 0;
+            float kv_s = -INFINITY;
             #pragma unroll
-            for (uint b = 0; b < Q_BITS; ++b) {{
-                const uint bb = qb + b * 16u;
-                int p = int(metal::popcount(q_sh[bb +  0u] ^ k0.x))
-                      + int(metal::popcount(q_sh[bb +  1u] ^ k0.y))
-                      + int(metal::popcount(q_sh[bb +  2u] ^ k0.z))
-                      + int(metal::popcount(q_sh[bb +  3u] ^ k0.w))
-                      + int(metal::popcount(q_sh[bb +  4u] ^ k1.x))
-                      + int(metal::popcount(q_sh[bb +  5u] ^ k1.y))
-                      + int(metal::popcount(q_sh[bb +  6u] ^ k1.z))
-                      + int(metal::popcount(q_sh[bb +  7u] ^ k1.w))
-                      + int(metal::popcount(q_sh[bb +  8u] ^ k2.x))
-                      + int(metal::popcount(q_sh[bb +  9u] ^ k2.y))
-                      + int(metal::popcount(q_sh[bb + 10u] ^ k2.z))
-                      + int(metal::popcount(q_sh[bb + 11u] ^ k2.w))
-                      + int(metal::popcount(q_sh[bb + 12u] ^ k3.x))
-                      + int(metal::popcount(q_sh[bb + 13u] ^ k3.y))
-                      + int(metal::popcount(q_sh[bb + 14u] ^ k3.z))
-                      + int(metal::popcount(q_sh[bb + 15u] ^ k15));
-                acc += (1 << b) * (496 - 2 * p);
+            for (uint g = 0; g < GQA; ++g) {{
+                const uint qb = g * N_WORDS_Q;
+                int acc = 0;
+                #pragma unroll
+                for (uint b = 0; b < Q_BITS; ++b) {{
+                    const uint bb = qb + b * 16u;
+                    int p = int(metal::popcount(q_sh[bb +  0u] ^ k0.x))
+                          + int(metal::popcount(q_sh[bb +  1u] ^ k0.y))
+                          + int(metal::popcount(q_sh[bb +  2u] ^ k0.z))
+                          + int(metal::popcount(q_sh[bb +  3u] ^ k0.w))
+                          + int(metal::popcount(q_sh[bb +  4u] ^ k1.x))
+                          + int(metal::popcount(q_sh[bb +  5u] ^ k1.y))
+                          + int(metal::popcount(q_sh[bb +  6u] ^ k1.z))
+                          + int(metal::popcount(q_sh[bb +  7u] ^ k1.w))
+                          + int(metal::popcount(q_sh[bb +  8u] ^ k2.x))
+                          + int(metal::popcount(q_sh[bb +  9u] ^ k2.y))
+                          + int(metal::popcount(q_sh[bb + 10u] ^ k2.z))
+                          + int(metal::popcount(q_sh[bb + 11u] ^ k2.w))
+                          + int(metal::popcount(q_sh[bb + 12u] ^ k3.x))
+                          + int(metal::popcount(q_sh[bb + 13u] ^ k3.y))
+                          + int(metal::popcount(q_sh[bb + 14u] ^ k3.z))
+                          + int(metal::popcount(q_sh[bb + 15u] ^ k15));
+                    acc += (1 << b) * (496 - 2 * p);
+                }}
+                float s_g = metal::fma(qm_sh[g * 2u + 0u], a_j, qm_sh[g * 2u + 1u] * w_j * float(acc));
+                kv_s = metal::max(kv_s, s_g);
             }}
-            float s_g = metal::fma(qm_sh[g * 2u + 0u], a_j, qm_sh[g * 2u + 1u] * w_j * float(acc));
-            kv_s = metal::max(kv_s, s_g);
-        }}
 
-        half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
-        ushort hb = as_type<ushort>(hv);
-        if (hb == 0x8000u) hb = 0x0000u;
-        ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
-        kv_ord16[ord_row_base + t] = ord16;
-        atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+            half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
+            ushort hb = as_type<ushort>(hv);
+            if (hb == 0x8000u) hb = 0x0000u;
+            ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
+            kv_ord16[ord_row_base + t] = ord16;
+            atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+        }}
     }}
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(kv_h) * 2048u);
+    device uint* g_hist = hist + (size_t(kv_h) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
     #pragma unroll
     for (uint i = 0; i < 8u; ++i) {{
         uint b = i * 256u + tid;
-        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
-        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+        g_hist[b] = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
     }}
     """
     return mx.fast.metal_kernel(
@@ -8925,14 +8991,13 @@ def hist11_exact_shortlist_defl496_notrig(
     s1_k = _build_defl496_notrig_hist11_stage1_kernel(gqa, q_bits, keys_per_thread)
     slice_cfg = mx.array([eff_ns, mid_len], dtype=mx.uint32)
     stride_tg = 256 * keys_per_thread
-    n_tg1 = (mid_len + stride_tg - 1) // stride_tg
+    n_parts1 = _choose_hist11_stage1_parts(h_kv, max(1, (mid_len + stride_tg - 1) // stride_tg))
     kv_ord16, hist = s1_k(
         inputs=[q_planes, q_meta, keys_u32, slice_cfg],
-        output_shapes=[(h_kv, mid_len), (h_kv, 2048)],
+        output_shapes=[(h_kv, mid_len), (h_kv, n_parts1, 2048)],
         output_dtypes=[mx.uint16, mx.uint32],
-        grid=(n_tg1 * 256, h_kv, 1),
+        grid=(n_parts1 * 256, h_kv, 1),
         threadgroup=(256, 1, 1),
-        init_value=0,
     )
 
     s2_k = _build_hist11_compact_split_kernel()
@@ -9001,13 +9066,24 @@ def _build_sparse_gather_sdpa_4d_d512_bf16_kernel(
         float inv_l = (l_all > 1e-12f) ? (1.0f / l_all) : 0.0f;
         const size_t o_base = size_t(q_h) * 512u + d0;
         #pragma unroll
-        for (uint i = 0; i < 16u; ++i) {
-            float acc = 0.0f;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint base_d = d0 + r * 4u;
+            float a0 = o_reg[r].x * w_sg[0];
+            float a1 = o_reg[r].y * w_sg[0];
+            float a2 = o_reg[r].z * w_sg[0];
+            float a3 = o_reg[r].w * w_sg[0];
             #pragma unroll
-            for (uint s = 0; s < N_SG; ++s) {
-                acc = metal::fma(sh_o[s * 512u + d0 + i], w_sg[s], acc);
+            for (uint s = 1u; s < N_SG; ++s) {
+                const uint off = (s - 1u) * 512u + base_d;
+                a0 = metal::fma(sh_o[off + 0u], w_sg[s], a0);
+                a1 = metal::fma(sh_o[off + 1u], w_sg[s], a1);
+                a2 = metal::fma(sh_o[off + 2u], w_sg[s], a2);
+                a3 = metal::fma(sh_o[off + 3u], w_sg[s], a3);
             }
-            out[o_base + i] = bfloat(acc * inv_l);
+            out[o_base + r * 4u + 0u] = bfloat(a0 * inv_l);
+            out[o_base + r * 4u + 1u] = bfloat(a1 * inv_l);
+            out[o_base + r * 4u + 2u] = bfloat(a2 * inv_l);
+            out[o_base + r * 4u + 3u] = bfloat(a3 * inv_l);
         }
         """
     else:
@@ -9020,13 +9096,24 @@ def _build_sparse_gather_sdpa_4d_d512_bf16_kernel(
         }
         const size_t o_base = size_t(out_slot) * 512u + d0;
         #pragma unroll
-        for (uint i = 0; i < 16u; ++i) {
-            float acc = 0.0f;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint base_d = d0 + r * 4u;
+            float a0 = o_reg[r].x * w_sg[0];
+            float a1 = o_reg[r].y * w_sg[0];
+            float a2 = o_reg[r].z * w_sg[0];
+            float a3 = o_reg[r].w * w_sg[0];
             #pragma unroll
-            for (uint s = 0; s < N_SG; ++s) {
-                acc = metal::fma(sh_o[s * 512u + d0 + i], w_sg[s], acc);
+            for (uint s = 1u; s < N_SG; ++s) {
+                const uint off = (s - 1u) * 512u + base_d;
+                a0 = metal::fma(sh_o[off + 0u], w_sg[s], a0);
+                a1 = metal::fma(sh_o[off + 1u], w_sg[s], a1);
+                a2 = metal::fma(sh_o[off + 2u], w_sg[s], a2);
+                a3 = metal::fma(sh_o[off + 3u], w_sg[s], a3);
             }
-            o_out[o_base + i] = acc;
+            o_out[o_base + r * 4u + 0u] = a0;
+            o_out[o_base + r * 4u + 1u] = a1;
+            o_out[o_base + r * 4u + 2u] = a2;
+            o_out[o_base + r * 4u + 3u] = a3;
         }
         """
 
@@ -9098,17 +9185,20 @@ def _build_sparse_gather_sdpa_4d_d512_bf16_kernel(
 
     threadgroup float sh_m[N_SG];
     threadgroup float sh_l[N_SG];
-    threadgroup float sh_o[N_SG * 512u];
+    threadgroup float sh_o[(N_SG - 1u) * 512u];
     if (lane == 0u) {{
         sh_m[sg] = m_val;
         sh_l[sg] = l_val;
     }}
-    #pragma unroll
-    for (uint r = 0; r < 4u; ++r) {{
-        sh_o[sg * 512u + d0 + r * 4u + 0u] = o_reg[r].x;
-        sh_o[sg * 512u + d0 + r * 4u + 1u] = o_reg[r].y;
-        sh_o[sg * 512u + d0 + r * 4u + 2u] = o_reg[r].z;
-        sh_o[sg * 512u + d0 + r * 4u + 3u] = o_reg[r].w;
+    if (sg > 0u) {{
+        const uint dst_sg = (sg - 1u) * 512u + d0;
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {{
+            sh_o[dst_sg + r * 4u + 0u] = o_reg[r].x;
+            sh_o[dst_sg + r * 4u + 1u] = o_reg[r].y;
+            sh_o[dst_sg + r * 4u + 2u] = o_reg[r].z;
+            sh_o[dst_sg + r * 4u + 3u] = o_reg[r].w;
+        }}
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -9226,14 +9316,17 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         """
         sh_decl = """
     threadgroup float sh_m0[N_SG], sh_l0[N_SG];
-    threadgroup float sh_o0[N_SG * 512u];
+    threadgroup float sh_o0[(N_SG - 1u) * 512u];
     if (lane == 0u) { sh_m0[sg] = m0; sh_l0[sg] = l0; }
-    #pragma unroll
-    for (uint r = 0; r < 4u; ++r) {
-        sh_o0[sg * 512u + d0 + r * 4u + 0u] = o0[r].x;
-        sh_o0[sg * 512u + d0 + r * 4u + 1u] = o0[r].y;
-        sh_o0[sg * 512u + d0 + r * 4u + 2u] = o0[r].z;
-        sh_o0[sg * 512u + d0 + r * 4u + 3u] = o0[r].w;
+    if (sg > 0u) {
+        const uint dst0 = (sg - 1u) * 512u + d0;
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {
+            sh_o0[dst0 + r * 4u + 0u] = o0[r].x;
+            sh_o0[dst0 + r * 4u + 1u] = o0[r].y;
+            sh_o0[dst0 + r * 4u + 2u] = o0[r].z;
+            sh_o0[dst0 + r * 4u + 3u] = o0[r].w;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
         """
@@ -9253,11 +9346,24 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         float il = (la > 1e-12f) ? (1.0f / la) : 0.0f;
         const size_t ob = size_t(q_h0) * 512u + d0;
         #pragma unroll
-        for (uint i = 0; i < 16u; ++i) {
-            float acc = 0.0f;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint base_d = d0 + r * 4u;
+            float a0 = o0[r].x * w[0];
+            float a1 = o0[r].y * w[0];
+            float a2 = o0[r].z * w[0];
+            float a3 = o0[r].w * w[0];
             #pragma unroll
-            for (uint s = 0; s < N_SG; ++s) acc = metal::fma(sh_o0[s * 512u + d0 + i], w[s], acc);
-            out[ob + i] = bfloat(acc * il);
+            for (uint s = 1u; s < N_SG; ++s) {
+                const uint off = (s - 1u) * 512u + base_d;
+                a0 = metal::fma(sh_o0[off + 0u], w[s], a0);
+                a1 = metal::fma(sh_o0[off + 1u], w[s], a1);
+                a2 = metal::fma(sh_o0[off + 2u], w[s], a2);
+                a3 = metal::fma(sh_o0[off + 3u], w[s], a3);
+            }
+            out[ob + r * 4u + 0u] = bfloat(a0 * il);
+            out[ob + r * 4u + 1u] = bfloat(a1 * il);
+            out[ob + r * 4u + 2u] = bfloat(a2 * il);
+            out[ob + r * 4u + 3u] = bfloat(a3 * il);
         }
     }
             """
@@ -9278,25 +9384,37 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         if (lane == 0u) { m_out[os] = ma; l_out[os] = la; }
         const size_t ob = size_t(os) * 512u + d0;
         #pragma unroll
-        for (uint i = 0; i < 16u; ++i) {
-            float acc = 0.0f;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint base_d = d0 + r * 4u;
+            float a0 = o0[r].x * w[0];
+            float a1 = o0[r].y * w[0];
+            float a2 = o0[r].z * w[0];
+            float a3 = o0[r].w * w[0];
             #pragma unroll
-            for (uint s = 0; s < N_SG; ++s) acc = metal::fma(sh_o0[s * 512u + d0 + i], w[s], acc);
-            o_out[ob + i] = acc;
+            for (uint s = 1u; s < N_SG; ++s) {
+                const uint off = (s - 1u) * 512u + base_d;
+                a0 = metal::fma(sh_o0[off + 0u], w[s], a0);
+                a1 = metal::fma(sh_o0[off + 1u], w[s], a1);
+                a2 = metal::fma(sh_o0[off + 2u], w[s], a2);
+                a3 = metal::fma(sh_o0[off + 3u], w[s], a3);
+            }
+            o_out[ob + r * 4u + 0u] = a0;
+            o_out[ob + r * 4u + 1u] = a1;
+            o_out[ob + r * 4u + 2u] = a2;
+            o_out[ob + r * 4u + 3u] = a3;
         }
     }
             """
     else:
         assert n_sg == 4, "qh_per_tg=2 requires n_sg=4 to fit 16 KB TG SRAM"
         q_load = """
-    float4 q0[4], q1[4];
+    bfloat4 q0[4], q1[4];
     auto qp0 = _as_bf4(Q + size_t(q_h0) * 512u + d0);
     auto qp1 = _as_bf4(Q + size_t(q_h0 + 1u) * 512u + d0);
     #pragma unroll
     for (uint r = 0; r < 4u; ++r) {
-        bfloat4 v0 = qp0[r], v1 = qp1[r];
-        q0[r] = float4(float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]));
-        q1[r] = float4(float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]));
+        q0[r] = qp0[r];
+        q1[r] = qp1[r];
     }
     float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
     float4 o0[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
@@ -9304,15 +9422,16 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         """
         loop_body = """
         float4 p0 = float4(0.0f), p1 = float4(0.0f);
-        float4 vv[4];
+        vec<int8_t, 4> vr[4];
         #pragma unroll
         for (uint r = 0; r < 4u; ++r) {
             vec<int8_t, 4> kv = kp[r];
-            vec<int8_t, 4> vr = vp[r];
+            vr[r] = vp[r];
             float4 kf = float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3]));
-            vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
-            p0 = metal::fma(q0[r], kf, p0);
-            p1 = metal::fma(q1[r], kf, p1);
+            float4 qf0 = float4(float(q0[r][0]), float(q0[r][1]), float(q0[r][2]), float(q0[r][3]));
+            float4 qf1 = float4(float(q1[r][0]), float(q1[r][1]), float(q1[r][2]), float(q1[r][3]));
+            p0 = metal::fma(qf0, kf, p0);
+            p1 = metal::fma(qf1, kf, p1);
         }
         float sc0 = simd_sum(p0.x + p0.y + p0.z + p0.w) * ksc * SCALE;
         float sc1 = simd_sum(p1.x + p1.y + p1.z + p1.w) * ksc * SCALE;
@@ -9325,28 +9444,42 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         float pv0 = e0 * vsc, pv1 = e1 * vsc;
         #pragma unroll
         for (uint r = 0; r < 4u; ++r) {
-            o0[r] = metal::fma(o0[r], a0, pv0 * vv[r]);
-            o1[r] = metal::fma(o1[r], a1, pv1 * vv[r]);
+            float4 vrf = float4(float(vr[r][0]), float(vr[r][1]), float(vr[r][2]), float(vr[r][3]));
+            o0[r] = metal::fma(o0[r], a0, pv0 * vrf);
+            o1[r] = metal::fma(o1[r], a1, pv1 * vrf);
         }
         """
         sh_decl = """
     threadgroup float sh_m[2][N_SG], sh_l[2][N_SG];
-    threadgroup float sh_o[2][N_SG * 512u];
+    threadgroup float sh_o[2][(N_SG - 1u) * 512u];
     if (lane == 0u) {
         sh_m[0][sg] = m0; sh_l[0][sg] = l0;
         sh_m[1][sg] = m1; sh_l[1][sg] = l1;
     }
-    #pragma unroll
-    for (uint r = 0; r < 4u; ++r) {
-        sh_o[0][sg * 512u + d0 + r * 4u + 0u] = o0[r].x;
-        sh_o[0][sg * 512u + d0 + r * 4u + 1u] = o0[r].y;
-        sh_o[0][sg * 512u + d0 + r * 4u + 2u] = o0[r].z;
-        sh_o[0][sg * 512u + d0 + r * 4u + 3u] = o0[r].w;
-        sh_o[1][sg * 512u + d0 + r * 4u + 0u] = o1[r].x;
-        sh_o[1][sg * 512u + d0 + r * 4u + 1u] = o1[r].y;
-        sh_o[1][sg * 512u + d0 + r * 4u + 2u] = o1[r].z;
-        sh_o[1][sg * 512u + d0 + r * 4u + 3u] = o1[r].w;
+    if (sg != 0u) {
+        const uint dst0 = (sg - 1u) * 512u + d0;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            sh_o[0][dst0 + r * 4u + 0u] = o0[r].x;
+            sh_o[0][dst0 + r * 4u + 1u] = o0[r].y;
+            sh_o[0][dst0 + r * 4u + 2u] = o0[r].z;
+            sh_o[0][dst0 + r * 4u + 3u] = o0[r].w;
+        }
     }
+    if (sg != 1u) {
+        const uint dst1 = ((sg == 0u) ? 0u : (sg - 1u)) * 512u + d0;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            sh_o[1][dst1 + r * 4u + 0u] = o1[r].x;
+            sh_o[1][dst1 + r * 4u + 1u] = o1[r].y;
+            sh_o[1][dst1 + r * 4u + 2u] = o1[r].z;
+            sh_o[1][dst1 + r * 4u + 3u] = o1[r].w;
+        }
+    }
+    float4 o_keep0 = (sg == 0u) ? o0[0] : o1[0];
+    float4 o_keep1 = (sg == 0u) ? o0[1] : o1[1];
+    float4 o_keep2 = (sg == 0u) ? o0[2] : o1[2];
+    float4 o_keep3 = (sg == 0u) ? o0[3] : o1[3];
     threadgroup_barrier(mem_flags::mem_threadgroup);
         """
         if single_pass:
@@ -9357,20 +9490,30 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         float ma = -1e30f;
         #pragma unroll
         for (uint s = 0; s < N_SG; ++s) if (sh_l[hh][s] > 0.0f) ma = metal::max(ma, sh_m[hh][s]);
-        float la = 0.0f, w[N_SG];
-        #pragma unroll
-        for (uint s = 0; s < N_SG; ++s) {
-            float ws = (sh_l[hh][s] > 0.0f) ? metal::exp(sh_m[hh][s] - ma) : 0.0f;
-            w[s] = ws; la += sh_l[hh][s] * ws;
-        }
+        float w0 = (sh_l[hh][0] > 0.0f) ? metal::exp(sh_m[hh][0] - ma) : 0.0f;
+        float w1 = (sh_l[hh][1] > 0.0f) ? metal::exp(sh_m[hh][1] - ma) : 0.0f;
+        float w2 = (sh_l[hh][2] > 0.0f) ? metal::exp(sh_m[hh][2] - ma) : 0.0f;
+        float w3 = (sh_l[hh][3] > 0.0f) ? metal::exp(sh_m[hh][3] - ma) : 0.0f;
+        float la = sh_l[hh][0] * w0 + sh_l[hh][1] * w1 + sh_l[hh][2] * w2 + sh_l[hh][3] * w3;
+        const float w_self = (hh == 0u) ? w0 : w1;
+        const float w_s0   = (hh == 0u) ? w1 : w0;
+        const float w_s1   = w2;
+        const float w_s2   = w3;
         float il = (la > 1e-12f) ? (1.0f / la) : 0.0f;
         const size_t ob = size_t(q_h0 + hh) * 512u + d0;
+        const float4 ok[4] = {o_keep0, o_keep1, o_keep2, o_keep3};
         #pragma unroll
-        for (uint i = 0; i < 16u; ++i) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (uint s = 0; s < N_SG; ++s) acc = metal::fma(sh_o[hh][s * 512u + d0 + i], w[s], acc);
-            out[ob + i] = bfloat(acc * il);
+        for (uint r = 0u; r < 4u; ++r) {
+            const float4 own = ok[r];
+            const uint base_d = d0 + r * 4u;
+            float a0 = metal::fma(sh_o[hh][2u * 512u + base_d + 0u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 0u], w_s1, metal::fma(sh_o[hh][base_d + 0u], w_s0, own.x * w_self)));
+            float a1 = metal::fma(sh_o[hh][2u * 512u + base_d + 1u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 1u], w_s1, metal::fma(sh_o[hh][base_d + 1u], w_s0, own.y * w_self)));
+            float a2 = metal::fma(sh_o[hh][2u * 512u + base_d + 2u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 2u], w_s1, metal::fma(sh_o[hh][base_d + 2u], w_s0, own.z * w_self)));
+            float a3 = metal::fma(sh_o[hh][2u * 512u + base_d + 3u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 3u], w_s1, metal::fma(sh_o[hh][base_d + 3u], w_s0, own.w * w_self)));
+            out[ob + r * 4u + 0u] = bfloat(a0 * il);
+            out[ob + r * 4u + 1u] = bfloat(a1 * il);
+            out[ob + r * 4u + 2u] = bfloat(a2 * il);
+            out[ob + r * 4u + 3u] = bfloat(a3 * il);
         }
     }
             """
@@ -9382,21 +9525,27 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         float ma = -1e30f;
         #pragma unroll
         for (uint s = 0; s < N_SG; ++s) if (sh_l[hh][s] > 0.0f) ma = metal::max(ma, sh_m[hh][s]);
-        float la = 0.0f, w[N_SG];
-        #pragma unroll
-        for (uint s = 0; s < N_SG; ++s) {
-            float ws = (sh_l[hh][s] > 0.0f) ? metal::exp(sh_m[hh][s] - ma) : 0.0f;
-            w[s] = ws; la += sh_l[hh][s] * ws;
-        }
+        float w0 = (sh_l[hh][0] > 0.0f) ? metal::exp(sh_m[hh][0] - ma) : 0.0f;
+        float w1 = (sh_l[hh][1] > 0.0f) ? metal::exp(sh_m[hh][1] - ma) : 0.0f;
+        float w2 = (sh_l[hh][2] > 0.0f) ? metal::exp(sh_m[hh][2] - ma) : 0.0f;
+        float w3 = (sh_l[hh][3] > 0.0f) ? metal::exp(sh_m[hh][3] - ma) : 0.0f;
+        float la = sh_l[hh][0] * w0 + sh_l[hh][1] * w1 + sh_l[hh][2] * w2 + sh_l[hh][3] * w3;
+        const float w_self = (hh == 0u) ? w0 : w1;
+        const float w_s0   = (hh == 0u) ? w1 : w0;
+        const float w_s1   = w2;
+        const float w_s2   = w3;
         const uint os = (q_h0 + hh) * NUM_SPLITS + split_id;
         if (lane == 0u) { m_out[os] = ma; l_out[os] = la; }
         const size_t ob = size_t(os) * 512u + d0;
+        const float4 ok[4] = {o_keep0, o_keep1, o_keep2, o_keep3};
         #pragma unroll
-        for (uint i = 0; i < 16u; ++i) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (uint s = 0; s < N_SG; ++s) acc = metal::fma(sh_o[hh][s * 512u + d0 + i], w[s], acc);
-            o_out[ob + i] = acc;
+        for (uint r = 0u; r < 4u; ++r) {
+            const float4 own = ok[r];
+            const uint base_d = d0 + r * 4u;
+            o_out[ob + r * 4u + 0u] = metal::fma(sh_o[hh][2u * 512u + base_d + 0u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 0u], w_s1, metal::fma(sh_o[hh][base_d + 0u], w_s0, own.x * w_self)));
+            o_out[ob + r * 4u + 1u] = metal::fma(sh_o[hh][2u * 512u + base_d + 1u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 1u], w_s1, metal::fma(sh_o[hh][base_d + 1u], w_s0, own.y * w_self)));
+            o_out[ob + r * 4u + 2u] = metal::fma(sh_o[hh][2u * 512u + base_d + 2u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 2u], w_s1, metal::fma(sh_o[hh][base_d + 2u], w_s0, own.z * w_self)));
+            o_out[ob + r * 4u + 3u] = metal::fma(sh_o[hh][2u * 512u + base_d + 3u], w_s2, metal::fma(sh_o[hh][1u * 512u + base_d + 3u], w_s1, metal::fma(sh_o[hh][base_d + 3u], w_s0, own.w * w_self)));
         }
     }
             """
@@ -9891,6 +10040,8 @@ def _build_defl496_notrig_hist11_stage1_batched_kernel(
     constexpr uint KPT = {keys_per_thread}u;
 
     const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint n_tg_x = threadgroups_per_grid.x;
     const uint bh = threadgroup_position_in_grid.y;
     const uint H_KV = uint(keys_u32_shape[1]);
     const size_t L_CAP = size_t(keys_u32_shape[2]);
@@ -9901,8 +10052,12 @@ def _build_defl496_notrig_hist11_stage1_batched_kernel(
     const uint max_out = uint(cfg[0]);
     const uint max_cap = (size_t(start_idx) < L_CAP) ? uint(min(L_CAP - size_t(start_idx), size_t(0xFFFFFFFFu))) : 0u;
     const uint valid_len = min(uint(valid_lens[bi]), min(max_out, max_cap));
-    const uint tg_t0 = threadgroup_position_in_grid.x * (256u * KPT);
-    if (tg_t0 >= valid_len) return;
+    device uint* g_hist = hist + (size_t(bh) * size_t(n_tg_x) + size_t(tg_id)) * 2048u;
+    if (tg_id * (256u * KPT) >= valid_len) {{
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) g_hist[i * 256u + tid] = 0u;
+        return;
+    }}
 
     threadgroup uint q_sh[GQA * N_WORDS_Q];
     threadgroup float qm_sh[GQA * 3u];
@@ -9920,63 +10075,63 @@ def _build_defl496_notrig_hist11_stage1_batched_kernel(
     const size_t kv_row_base = (size_t(slot) * H_KV + kv_h) * L_CAP;
     const size_t ord_row_base = size_t(bh) * max_out;
 
-    for (uint rep = 0u; rep < KPT; ++rep) {{
-        const uint t = tg_t0 + rep * 256u + tid;
-        if (t >= valid_len) break;
-        auto kp = _as_u32x4(keys_u32 + (kv_row_base + size_t(start_idx + t)) * 16u);
-        const uint4 k0 = kp[0];
-        const uint4 k1 = kp[1];
-        const uint4 k2 = kp[2];
-        const uint4 k3 = kp[3];
-        const uint k15 = k3.w & 0xFFFFu;
-        const float a_j = float(FP8_E4M3_LUT[(k3.w >> 16) & 0xFFu]);
-        const float w_j = float(UFP8_E4M4_LUT[k3.w >> 24]);
+    for (uint tg_t0 = tg_id * (256u * KPT); tg_t0 < valid_len; tg_t0 += n_tg_x * (256u * KPT)) {{
+        for (uint rep = 0u; rep < KPT; ++rep) {{
+            const uint t = tg_t0 + rep * 256u + tid;
+            if (t >= valid_len) break;
+            auto kp = _as_u32x4(keys_u32 + (kv_row_base + size_t(start_idx + t)) * 16u);
+            const uint4 k0 = kp[0];
+            const uint4 k1 = kp[1];
+            const uint4 k2 = kp[2];
+            const uint4 k3 = kp[3];
+            const uint k15 = k3.w & 0xFFFFu;
+            const float a_j = float(FP8_E4M3_LUT[(k3.w >> 16) & 0xFFu]);
+            const float w_j = float(UFP8_E4M4_LUT[k3.w >> 24]);
 
-        float kv_s = -INFINITY;
-        #pragma unroll
-        for (uint g = 0u; g < GQA; ++g) {{
-            const uint qb = g * N_WORDS_Q;
-            int acc = 0;
+            float kv_s = -INFINITY;
             #pragma unroll
-            for (uint b = 0u; b < Q_BITS; ++b) {{
-                const uint bb = qb + b * 16u;
-                int p = int(metal::popcount(q_sh[bb +  0u] ^ k0.x))
-                      + int(metal::popcount(q_sh[bb +  1u] ^ k0.y))
-                      + int(metal::popcount(q_sh[bb +  2u] ^ k0.z))
-                      + int(metal::popcount(q_sh[bb +  3u] ^ k0.w))
-                      + int(metal::popcount(q_sh[bb +  4u] ^ k1.x))
-                      + int(metal::popcount(q_sh[bb +  5u] ^ k1.y))
-                      + int(metal::popcount(q_sh[bb +  6u] ^ k1.z))
-                      + int(metal::popcount(q_sh[bb +  7u] ^ k1.w))
-                      + int(metal::popcount(q_sh[bb +  8u] ^ k2.x))
-                      + int(metal::popcount(q_sh[bb +  9u] ^ k2.y))
-                      + int(metal::popcount(q_sh[bb + 10u] ^ k2.z))
-                      + int(metal::popcount(q_sh[bb + 11u] ^ k2.w))
-                      + int(metal::popcount(q_sh[bb + 12u] ^ k3.x))
-                      + int(metal::popcount(q_sh[bb + 13u] ^ k3.y))
-                      + int(metal::popcount(q_sh[bb + 14u] ^ k3.z))
-                      + int(metal::popcount(q_sh[bb + 15u] ^ k15));
-                acc += (1 << b) * (496 - 2 * p);
+            for (uint g = 0u; g < GQA; ++g) {{
+                const uint qb = g * N_WORDS_Q;
+                int acc = 0;
+                #pragma unroll
+                for (uint b = 0u; b < Q_BITS; ++b) {{
+                    const uint bb = qb + b * 16u;
+                    int p = int(metal::popcount(q_sh[bb +  0u] ^ k0.x))
+                          + int(metal::popcount(q_sh[bb +  1u] ^ k0.y))
+                          + int(metal::popcount(q_sh[bb +  2u] ^ k0.z))
+                          + int(metal::popcount(q_sh[bb +  3u] ^ k0.w))
+                          + int(metal::popcount(q_sh[bb +  4u] ^ k1.x))
+                          + int(metal::popcount(q_sh[bb +  5u] ^ k1.y))
+                          + int(metal::popcount(q_sh[bb +  6u] ^ k1.z))
+                          + int(metal::popcount(q_sh[bb +  7u] ^ k1.w))
+                          + int(metal::popcount(q_sh[bb +  8u] ^ k2.x))
+                          + int(metal::popcount(q_sh[bb +  9u] ^ k2.y))
+                          + int(metal::popcount(q_sh[bb + 10u] ^ k2.z))
+                          + int(metal::popcount(q_sh[bb + 11u] ^ k2.w))
+                          + int(metal::popcount(q_sh[bb + 12u] ^ k3.x))
+                          + int(metal::popcount(q_sh[bb + 13u] ^ k3.y))
+                          + int(metal::popcount(q_sh[bb + 14u] ^ k3.z))
+                          + int(metal::popcount(q_sh[bb + 15u] ^ k15));
+                    acc += (1 << b) * (496 - 2 * p);
+                }}
+                float s_g = qm_sh[g * 3u + 2u] + metal::fma(qm_sh[g * 3u + 0u], a_j, qm_sh[g * 3u + 1u] * w_j * float(acc));
+                kv_s = metal::max(kv_s, s_g);
             }}
-            float s_g = qm_sh[g * 3u + 2u] + metal::fma(qm_sh[g * 3u + 0u], a_j, qm_sh[g * 3u + 1u] * w_j * float(acc));
-            kv_s = metal::max(kv_s, s_g);
-        }}
 
-        half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
-        ushort hb = as_type<ushort>(hv);
-        if (hb == 0x8000u) hb = 0x0000u;
-        ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
-        kv_ord16[ord_row_base + t] = ord16;
-        atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+            half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
+            ushort hb = as_type<ushort>(hv);
+            if (hb == 0x8000u) hb = 0x0000u;
+            ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
+            kv_ord16[ord_row_base + t] = ord16;
+            atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+        }}
     }}
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {{
         uint b = i * 256u + tid;
-        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
-        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+        g_hist[b] = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
     }}
     """
     return mx.fast.metal_kernel(
@@ -10093,7 +10248,7 @@ def hist11_exact_shortlist_defl496_notrig_batched(
             )
             s1_pre = _build_defl496_notrig_hist11_stage1_batched_kernel(gqa, q_bits, keys_per_thread)
             stride_tg = 256 * keys_per_thread
-            n_tg_pre = max(1, (pre_mid + stride_tg - 1) // stride_tg)
+            n_parts_pre = _choose_hist11_stage1_parts(b_act * h_kv, max(1, (pre_mid + stride_tg - 1) // stride_tg))
             ord16_pre, hist_pre = s1_pre(
                 inputs=[
                     qp_pre, qm_pre, shared_prefix_u32,
@@ -10102,11 +10257,10 @@ def hist11_exact_shortlist_defl496_notrig_batched(
                     pre_valid_u32,
                     mx.array([pre_mid], dtype=mx.uint32),
                 ],
-                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, n_parts_pre, 2048)],
                 output_dtypes=[mx.uint16, mx.uint32],
-                grid=(n_tg_pre * 256, b_act * h_kv, 1),
+                grid=(n_parts_pre * 256, b_act * h_kv, 1),
                 threadgroup=(256, 1, 1),
-                init_value=0,
             )
     else:
         ord16_pre, hist_pre = None, None
@@ -10119,7 +10273,7 @@ def hist11_exact_shortlist_defl496_notrig_batched(
         )
         s1_k = _build_defl496_notrig_hist11_stage1_batched_kernel(gqa, q_bits, keys_per_thread)
         stride_tg = 256 * keys_per_thread
-        n_tg_suf = max(1, (max_suf_len + stride_tg - 1) // stride_tg)
+        n_parts_suf = _choose_hist11_stage1_parts(b_act * h_kv, max(1, (max_suf_len + stride_tg - 1) // stride_tg))
         ord16_suf, hist_suf = s1_k(
             inputs=[
                 qp_suf, qm_suf, keys_u32_4d,
@@ -10128,15 +10282,14 @@ def hist11_exact_shortlist_defl496_notrig_batched(
                 mx.array(suf_valid_np, dtype=mx.uint32),
                 mx.array([max_suf_len], dtype=mx.uint32),
             ],
-            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, 2048)],
+            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, n_parts_suf, 2048)],
             output_dtypes=[mx.uint16, mx.uint32],
-            grid=(n_tg_suf * 256, b_act * h_kv, 1),
+            grid=(n_parts_suf * 256, b_act * h_kv, 1),
             threadgroup=(256, 1, 1),
-            init_value=0,
         )
     else:
         ord16_suf = mx.zeros((b_act, h_kv, 1), dtype=mx.uint16)
-        hist_suf = mx.zeros((b_act, h_kv, 2048), dtype=mx.uint32)
+        hist_suf = mx.zeros((b_act, h_kv, 1, 2048), dtype=mx.uint32)
 
     return _run_hist11_batched_finalize(
         b_act, h_kv, out_k, max_mid_len, lens_u32,
@@ -10176,8 +10329,9 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
                 bfloat4 kv = kp[r];
                 bfloat4 vr = vp[r];
                 float4 kf = float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3]));
+                float4 qf = float4(float(q0[r][0]), float(q0[r][1]), float(q0[r][2]), float(q0[r][3]));
                 vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
-                p0 = metal::fma(q0[r], kf, p0);
+                p0 = metal::fma(qf, kf, p0);
             }
         } else {
             const uint suf_t = tok_u - uint(L_PRE);
@@ -10193,8 +10347,9 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
                 vec<int8_t, 4> kv = kp[r];
                 vec<int8_t, 4> vr = vp[r];
                 float4 kf = float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3]));
+                float4 qf = float4(float(q0[r][0]), float(q0[r][1]), float(q0[r][2]), float(q0[r][3]));
                 vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
-                p0 = metal::fma(q0[r], kf, p0);
+                p0 = metal::fma(qf, kf, p0);
             }
         }
         """
@@ -10216,8 +10371,9 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
             vec<int8_t, 4> kv = kp[r];
             vec<int8_t, 4> vr = vp[r];
             float4 kf = float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3]));
+            float4 qf = float4(float(q0[r][0]), float(q0[r][1]), float(q0[r][2]), float(q0[r][3]));
             vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
-            p0 = metal::fma(q0[r], kf, p0);
+            p0 = metal::fma(qf, kf, p0);
         }
         """
 
@@ -10246,12 +10402,11 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
     const size_t slot_tok_base = size_t(slot_id) * L_CAP * H_KV;
     {pre_decl}
 
-    float4 q0[4];
+    bfloat4 q0[4];
     auto qp0 = _as_bf4(Q + size_t(bh) * 512u + d0);
     #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {{
-        bfloat4 qv = qp0[r];
-        q0[r] = float4(float(qv[0]), float(qv[1]), float(qv[2]), float(qv[3]));
+        q0[r] = qp0[r];
     }}
 
     const uint chunk = (top_k + NUM_SPLITS - 1u) / NUM_SPLITS;
@@ -10278,14 +10433,17 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
     }}
 
     threadgroup float sh_m[N_SG], sh_l[N_SG];
-    threadgroup float sh_o[N_SG * 512u];
+    threadgroup float sh_o[(N_SG - 1u) * 512u];
     if (lane == 0u) {{ sh_m[sg] = m0; sh_l[sg] = l0; }}
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {{
-        sh_o[sg * 512u + d0 + r * 4u + 0u] = o0[r].x;
-        sh_o[sg * 512u + d0 + r * 4u + 1u] = o0[r].y;
-        sh_o[sg * 512u + d0 + r * 4u + 2u] = o0[r].z;
-        sh_o[sg * 512u + d0 + r * 4u + 3u] = o0[r].w;
+    if (sg > 0u) {{
+        const uint dst0 = (sg - 1u) * 512u + d0;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {{
+            sh_o[dst0 + r * 4u + 0u] = o0[r].x;
+            sh_o[dst0 + r * 4u + 1u] = o0[r].y;
+            sh_o[dst0 + r * 4u + 2u] = o0[r].z;
+            sh_o[dst0 + r * 4u + 3u] = o0[r].w;
+        }}
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -10293,21 +10451,38 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
         float ma = -1e30f;
         #pragma unroll
         for (uint s = 0u; s < N_SG; ++s) if (sh_l[s] > 0.0f) ma = metal::max(ma, sh_m[s]);
-        float la = 0.0f, w[N_SG];
+        float la = 0.0f;
         #pragma unroll
         for (uint s = 0u; s < N_SG; ++s) {{
             float ws = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - ma) : 0.0f;
-            w[s] = ws; la += sh_l[s] * ws;
+            if (lane == 0u) sh_m[s] = ws;
+            la += sh_l[s] * ws;
         }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         const size_t os = size_t(bh) * NUM_SPLITS + split_id;
         if (lane == 0u) {{ m_out[os] = ma; l_out[os] = la; }}
         const size_t ob = os * 512u + d0;
+        const float w0 = sh_m[0];
         #pragma unroll
-        for (uint i = 0u; i < 16u; ++i) {{
-            float acc = 0.0f;
+        for (uint r = 0u; r < 4u; ++r) {{
+            const uint base_d = d0 + r * 4u;
+            float a0 = o0[r].x * w0;
+            float a1 = o0[r].y * w0;
+            float a2 = o0[r].z * w0;
+            float a3 = o0[r].w * w0;
             #pragma unroll
-            for (uint s = 0u; s < N_SG; ++s) acc = metal::fma(sh_o[s * 512u + d0 + i], w[s], acc);
-            o_out[ob + i] = acc;
+            for (uint s = 1u; s < N_SG; ++s) {{
+                const float ws = sh_m[s];
+                const uint off = (s - 1u) * 512u + base_d;
+                a0 = metal::fma(sh_o[off + 0u], ws, a0);
+                a1 = metal::fma(sh_o[off + 1u], ws, a1);
+                a2 = metal::fma(sh_o[off + 2u], ws, a2);
+                a3 = metal::fma(sh_o[off + 3u], ws, a3);
+            }}
+            o_out[ob + r * 4u + 0u] = a0;
+            o_out[ob + r * 4u + 1u] = a1;
+            o_out[ob + r * 4u + 2u] = a2;
+            o_out[ob + r * 4u + 3u] = a3;
         }}
     }}
     """
@@ -10476,13 +10651,9 @@ def _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
     {pre_decl}
 
     float4 freq4 = float4(0.0f);
-    float4 w0_rot = float4(1.0f);
-    float4 w2_rot = float4(1.0f);
     if (is_rot_lane) {{
         const uint lo = lane * 4u;
         freq4 = float4(float(inv_freq[lo]), float(inv_freq[lo + 1u]), float(inv_freq[lo + 2u]), float(inv_freq[lo + 3u]));
-        w0_rot = float4(float(w_kn[lo]), float(w_kn[lo + 1u]), float(w_kn[lo + 2u]), float(w_kn[lo + 3u]));
-        w2_rot = float4(float(w_kn[256u + lo]), float(w_kn[256u + lo + 1u]), float(w_kn[256u + lo + 2u]), float(w_kn[256u + lo + 3u]));
     }}
 
     float4 q_reg[4];
@@ -10490,7 +10661,8 @@ def _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
     #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {{
         const uint wo = r * 128u + lane * 4u;
-        float4 wr = float4(float(w_kn[wo]), float(w_kn[wo + 1u]), float(w_kn[wo + 2u]), float(w_kn[wo + 3u]));
+        bfloat4 wrb = *_as_bf4(w_kn + wo);
+        float4 wr = float4(float(wrb[0]), float(wrb[1]), float(wrb[2]), float(wrb[3]));
         float4 wf = (is_rot_lane && (r == 0u || r == 2u)) ? float4(1.0f) : wr;
         bfloat4 qv = *_as_bf4(Q + q_base + r * 128u);
         q_reg[r] = float4(float(qv[0]), float(qv[1]), float(qv[2]), float(qv[3])) * wf;
@@ -10511,11 +10683,14 @@ def _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
         float4 k0 = vv[0];
         float4 k2 = vv[2];
         if (is_rot_lane) {{
+            const uint lo = lane * 4u;
+            bfloat4 w0_rot = *_as_bf4(w_kn + lo);
+            bfloat4 w2_rot = *_as_bf4(w_kn + 256u + lo);
             float4 ang = float(tok_i) * freq4;
             float4 c = metal::cos(ang);
             float4 s = metal::sin(ang);
-            float4 a0 = vv[0] * w0_rot;
-            float4 a2 = vv[2] * w2_rot;
+            float4 a0 = vv[0] * float4(float(w0_rot[0]), float(w0_rot[1]), float(w0_rot[2]), float(w0_rot[3]));
+            float4 a2 = vv[2] * float4(float(w2_rot[0]), float(w2_rot[1]), float(w2_rot[2]), float(w2_rot[3]));
             k0 = a0 * c - a2 * s;
             k2 = a2 * c + a0 * s;
         }}
@@ -10534,15 +10709,18 @@ def _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
     }}
 
     threadgroup float sh_m[N_SG], sh_l[N_SG];
-    threadgroup float sh_o[N_SG * 512u];
+    threadgroup float sh_o[(N_SG - 1u) * 512u];
     if (lane == 0u) {{ sh_m[sg] = m0; sh_l[sg] = l0; }}
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {{
-        const uint dst = sg * 512u + r * 128u + lane * 4u;
-        sh_o[dst + 0u] = o0[r].x;
-        sh_o[dst + 1u] = o0[r].y;
-        sh_o[dst + 2u] = o0[r].z;
-        sh_o[dst + 3u] = o0[r].w;
+    if (sg > 0u) {{
+        const uint sg_base = (sg - 1u) * 512u + lane * 4u;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {{
+            const uint dst = sg_base + r * 128u;
+            sh_o[dst + 0u] = o0[r].x;
+            sh_o[dst + 1u] = o0[r].y;
+            sh_o[dst + 2u] = o0[r].z;
+            sh_o[dst + 3u] = o0[r].w;
+        }}
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -10550,25 +10728,38 @@ def _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
         float ma = -1e30f;
         #pragma unroll
         for (uint s = 0u; s < N_SG; ++s) if (sh_l[s] > 0.0f) ma = metal::max(ma, sh_m[s]);
-        float la = 0.0f, w[N_SG];
+        float la = 0.0f;
         #pragma unroll
         for (uint s = 0u; s < N_SG; ++s) {{
             float ws = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - ma) : 0.0f;
-            w[s] = ws; la += sh_l[s] * ws;
+            if (lane == 0u) sh_m[s] = ws;
+            la += sh_l[s] * ws;
         }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         const size_t os = size_t(bh) * NUM_SPLITS + split_id;
         if (lane == 0u) {{ m_out[os] = ma; l_out[os] = la; }}
         const size_t ob = os * 512u;
+        const float w0 = sh_m[0];
         #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {{
             const uint base_d = r * 128u + lane * 4u;
+            float a0 = o0[r].x * w0;
+            float a1 = o0[r].y * w0;
+            float a2 = o0[r].z * w0;
+            float a3 = o0[r].w * w0;
             #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) {{
-                float acc = 0.0f;
-                #pragma unroll
-                for (uint s = 0u; s < N_SG; ++s) acc = metal::fma(sh_o[s * 512u + base_d + c], w[s], acc);
-                o_out[ob + base_d + c] = acc;
+            for (uint s = 1u; s < N_SG; ++s) {{
+                const float ws = sh_m[s];
+                const uint off = (s - 1u) * 512u + base_d;
+                a0 = metal::fma(sh_o[off + 0u], ws, a0);
+                a1 = metal::fma(sh_o[off + 1u], ws, a1);
+                a2 = metal::fma(sh_o[off + 2u], ws, a2);
+                a3 = metal::fma(sh_o[off + 3u], ws, a3);
             }}
+            o_out[ob + base_d + 0u] = a0;
+            o_out[ob + base_d + 1u] = a1;
+            o_out[ob + base_d + 2u] = a2;
+            o_out[ob + base_d + 3u] = a3;
         }}
     }}
     """

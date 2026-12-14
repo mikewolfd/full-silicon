@@ -8,6 +8,7 @@ on:
       - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
+      - "scripts/check_pq4d_x86_spills.py"
       - ".github/workflows/linux-x64-cpu.yml"
   pull_request:
     paths:
@@ -15,6 +16,7 @@ on:
       - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
+      - "scripts/check_pq4d_x86_spills.py"
       - ".github/workflows/linux-x64-cpu.yml"
   workflow_dispatch:
 
@@ -234,6 +236,14 @@ jobs:
                           assert "vpopcntq" not in dis, f"vpopcntq leaked into {cxx_name} {mode}"
                       if mode == "avx2_vnni":
                           assert "zmm" not in dis, f"zmm leaked into {cxx_name} {mode}"
+                  subprocess.run(
+                      [sys.executable, "scripts/check_pq4d_x86_spills.py", "--backend", "sse42", "--library", str(tdp / "ret_sse42.so")],
+                      check=True,
+                  )
+                  subprocess.run(
+                      [sys.executable, "scripts/check_pq4d_x86_spills.py", "--library", str(tdp / "ret_avx2.so"), "--include-selection"],
+                      check=True,
+                  )
                   print(f"  PASS {cxx_name} disassembly checks")
           PY
 
@@ -249,6 +259,7 @@ jobs:
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_vpack_grouped9.py::test_bounded_grouped_rows_and_rejections \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
             packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
             packages/fast-shared/tests/test_vpack_osq_cpu.py \
@@ -268,6 +279,7 @@ jobs:
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
+            packages/fast-shared/tests/test_vpack_grouped9.py::test_bounded_grouped_rows_and_rejections \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
             packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
             packages/fast-shared/tests/test_vpack_osq_cpu.py \

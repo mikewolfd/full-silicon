@@ -20,13 +20,13 @@ def _cpu_device():
 
 
 def test_batched_indexer_32b_validation_cpu() -> None:
-    """Reject invalid b_slots, composed_jensen_32b with b_slots>=2, and bad slot IDs."""
+    """Reject invalid b_slots and bad slot IDs; accept multi-slot `composed_jensen_32b` (`fs-q28x`)."""
     with pytest.raises(ValueError, match="b_slots must be a positive integer"):
         qi.QSAIndexer32BCache(mode="rb2_112_32b", b_slots=0)
     with pytest.raises(ValueError, match="b_slots must be a positive integer"):
         qi.QSAIndexer32BCache(mode="rb2_112_32b", b_slots=True)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="only supports mode='rb2_112_32b'"):
-        qi.QSAIndexer32BCache(mode="composed_jensen_32b", b_slots=4)
+    c_comp = qi.QSAIndexer32BCache(mode="composed_jensen_32b", b_slots=4, cal_blocks=16)
+    assert c_comp.b_slots == 4 and c_comp.mode == "composed_jensen_32b"
 
     cache = qi.QSAIndexer32BCache(mode="rb2_112_32b", b_slots=4, cal_blocks=16)
     with pytest.raises(ValueError, match="out of range"):

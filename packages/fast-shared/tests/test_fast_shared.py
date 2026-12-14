@@ -484,6 +484,7 @@ class _DummyGenResult:
 
 
 class _DummyChatEngine:
+    supported_generation_options = {"json_schema"}
     model_name = "dummy-gemma4"
     ane_available = False
     default_mode = "gpu"
@@ -712,6 +713,7 @@ def test_promoted_llm_server_pipeline_and_grammar_cpu(tmp_path: Path) -> None:
     assert slice_first_pages_utf8(p1 + p2, [0, len(p1.encode()), len((p1 + p2).encode())], 1) == p1
 
     class _CoalesceEngine:
+        supported_generation_options = {"json_schema", "reasoning_effort"}
         model_name = "dummy-llm"
         default_mode = "auto"
         ane_available = False
@@ -1985,6 +1987,7 @@ def test_server_locking_coalescing_chunked_and_mode_forwarding_cpu() -> None:
 
     # 2. ChatMicroBatcher partitions heterogeneous max_tokens buckets, coalesces identical max_tokens, AND handles /v1/completions
     class _MaxTokEngine:
+        supported_generation_options = {"temperature", "top_p", "seed"}
         model_name = "dummy-llm"
         default_mode = "gpu"
         ane_available = False
@@ -2788,6 +2791,7 @@ def test_server_schema_key_batcher_whitespace_compact_and_raw_dispatch_cpu() -> 
     # 3. ChatMicroBatcher does NOT coalesce across whitespace_flexible in (None, False, True),
     #    while coalescing identical whitespace_flexible=None requests.
     class _RecordingEngine:
+        supported_generation_options = {"temperature", "top_p", "seed", "json_schema", "whitespace_flexible", "compact"}
         model_name = "rec-llm"
         ane_available = False
         default_mode = "gpu"
@@ -3694,6 +3698,10 @@ def test_server_bounded_thinking_params_and_reasoning_response_cpu() -> None:
     seen_calls: list[dict[str, Any]] = []
 
     class _FakeThinkEngine:
+        supported_generation_options = {
+            "temperature", "top_p", "seed", "enable_thinking", "thinking_budget_tokens", "answer_max_tokens",
+        }
+
         def generate_batch(self, prompts, **kwargs):
             seen_calls.append({"n": len(prompts), **kwargs})
             return SimpleNamespace(

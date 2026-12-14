@@ -67,6 +67,8 @@ def test_every_builtin_gateway_model_has_exact_worker_template():
 
 
 def test_runtime_digest_scoping_path_exclusions_and_dylib_pinning(tmp_path, monkeypatch):
+    # Isolate env-var scoping from host-built native dylibs under FAST_*_HOME; dylib pinning is tested below.
+    monkeypatch.setattr(placement, "native_runtime_paths", lambda _t: [])
     assert placement.runtime_digest() == placement.runtime_digest("gemma4")
     assert placement.runtime_digest() == placement.runtime_digest(bt.DEFAULT_TEMPLATE)
 

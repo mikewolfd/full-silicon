@@ -1,0 +1,53 @@
+{
+  "system": "Linux",
+  "architecture": "aarch64",
+  "dataset": "CohereLabs/beir-embed-english-v3",
+  "revision": "f018922a46a51388348a307ec2fef28019a33026",
+  "model": "embed-english-v3.0",
+  "rows": 4096,
+  "queries": 128,
+  "k": 10,
+  "query_bits": 1,
+  "rerank_top_r": 64,
+  "max_threads": 4,
+  "old_auto": "numpy",
+  "new_auto": "neon",
+  "round_p50_us": {
+    "numpy": [
+      488.7255,
+      489.5385,
+      487.51700000000005,
+      492.3105,
+      489.62249999999995,
+      484.454,
+      486.99649999999997,
+      475.24199999999996
+    ],
+    "auto": [
+      169.12599999999998,
+      166.52100000000002,
+      180.818,
+      172.94,
+      171.3355,
+      174.6285,
+      171.7735,
+      169.397
+    ]
+  },
+  "matched_ids": 1280,
+  "max_score_delta": 1.1920928955078125e-07,
+  "topk_ids_sha256": "1d2e89773bda079ad37f1b896f640170ee233fd0b4853fccbecdaca9e0f72ee0",
+  "worker": {
+    "job_id": "job-bd75033560cf",
+    "profile": "bench",
+    "hardware": "M4 Pro",
+    "execution": "Linux ARM64 virtual machine on native ARM hardware",
+    "requested_cpu_cores": 4,
+    "state": "succeeded",
+    "quiesce_mode": "headroom",
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "swap_delta_mib": 0.0
+  },
+  "compiler": "GNU C++ 12.2.0"
+}

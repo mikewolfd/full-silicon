@@ -9,7 +9,9 @@ Strict compliance:
 - Every determinant, inverse, isometry, closure law, and Sylvester PD check uses 100% exact
   integer / rational / finite-field arithmetic (sympy ZZ/QQ/GF, Python int). Zero float claims.
 """
+import argparse
 import ctypes
+from fractions import Fraction
 import json
 import math
 import os
@@ -25,25 +27,15 @@ from sympy.polys.matrices import DomainMatrix
 
 ALG_DIR = Path(__file__).resolve().parent
 COMP_DIR = ALG_DIR.parent / "comp"
-CQ64B_PATH = Path(__file__).resolve().parents[4] / "scratch" / "dp_wave1_screens" / "CQ64b.html"
+NE64_GRAM_JSON = ALG_DIR.parent.parent / "ne64_gram.json"
 VAR_CVP_V2_SO = COMP_DIR / "libvar_cvp64_v2.so"
 
 
-def parse_cq64b_gram(path: Path) -> list[list[int]]:
-    text = path.read_text(encoding="utf-8")
-    m = re.search(r'<a NAME="GRAM">.*?64 0.*?<br>(.*?)<p><li>', text, re.S)
-    if not m:
-        raise ValueError("Could not locate GRAM block in CQ64b.html")
-    lines = [ln.strip() for ln in m.group(1).split("<br>") if ln.strip()]
-    assert len(lines) == 64, f"Expected 64 lines, got {len(lines)}"
-    G = [[0] * 64 for _ in range(64)]
-    for i, ln in enumerate(lines):
-        vals = [int(tok) for tok in ln.split()]
-        assert len(vals) == i + 1, f"Row {i} expected {i+1} entries, got {len(vals)}"
-        for j, v in enumerate(vals):
-            G[i][j] = v
-            G[j][i] = v
-    return G
+def load_ne64_gram(path: Path = NE64_GRAM_JSON) -> list[list[int]]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    G = payload["gram_matrix"]
+    assert len(G) == 64 and all(len(row) == 64 for row in G)
+    return [[int(x) for x in row] for row in G]
 
 
 def exact_sylvester_pd(G: list[list[int]]) -> tuple[bool, list[str]]:
@@ -234,9 +226,156 @@ def subspace_rref_signature_mod_p(cols_64x32: np.ndarray, p: int = 1000003) -> t
     return tuple(tuple(row) for row in M)
 
 
+def compute_orthogonal_frame_obstruction(G: list[list[int]]) -> dict:
+    """Exact-rational balanced orthogonal-frame coset-index lower bounds and
+    explicit unbalanced 1 + 63 index-12 split witness on Ne_64.
+
+    1. Unbalanced split disclosure: on `ne64_gram.json`, e_0^T G e_0 = 12 and
+       gcd(row_0(G)) = 1 (with explicit unit entry G[0][38] = -1), so
+       Z e_0 oplus e_0^perp has exact coset index [Ne_64 : Z e_0 oplus e_0^perp] = 12.
+    2. Balanced orthogonal splits (and any split with max_i d_i <= 32):
+       Using strictly proved, cited Hermite constant bounds:
+         - d = 32: Blichfeldt (1929) universal bound gamma_32 <= (2/pi) * (17!)^{1/16} < 5.1680
+         - d = 16: Blichfeldt (1929) universal bound gamma_16 <= (2/pi) * (9!)^{1/8}  < 3.1540
+         - d = 8 : exact gamma_8 = 2 (Blichfeldt 1935; Viazovska 2017)
+         - d = 2 : exact gamma_2 = 2 / sqrt(3) (Lagrange 1773)
+       Every lower bound is certified in exact rational arithmetic (`fractions.Fraction`)
+       using the Machin lower bound pi_lo = 314159265358979323846 / 10^20 < pi.
+    """
+    # 1. Explicit unbalanced 1 + 63 orthogonal split Z e_0 oplus e_0^perp
+    row0 = G[0]
+    e0_norm = int(row0[0])
+    row0_gcd = math.gcd(*row0)
+    assert e0_norm == 12 and row0_gcd == 1, f"Unexpected row0 norm={e0_norm}, gcd={row0_gcd}"
+    unit_idx = next(j for j, val in enumerate(row0) if abs(val) == 1)
+    unit_val = int(row0[unit_idx])
+    # Exact Z-basis of Z e_0 oplus e_0^perp: col 0 = e_0, cols 1..63 = e_j - (row0[j]*unit_val)*e_{unit_idx}
+    cols = [[1 if r == 0 else 0 for r in range(64)]]
+    for j in range(64):
+        if j == unit_idx:
+            continue
+        col = [0] * 64
+        col[j] = 1
+        col[unit_idx] = -int(row0[j]) * unit_val
+        assert sum(row0[r] * col[r] for r in range(64)) == 0
+        cols.append(col)
+    M_split = [[cols[c][r] for c in range(64)] for r in range(64)]
+    unbalanced_index = abs(int(exact_dm(M_split).det()))
+    assert unbalanced_index == 12, f"Expected 1+63 index 12, got {unbalanced_index}"
+
+    # 2. Balanced splits via Blichfeldt (1929) and exact gamma_8, gamma_2
+    # Machin lower bound: 314159265358979323846 / 10^20 < pi < 314159265358979323847 / 10^20
+    pi_lo = Fraction(314159265358979323846, 10**20)
+    pi_hi = Fraction(314159265358979323847, 10**20)
+    assert pi_lo < Fraction(math.floor(math.pi * 10**15) + 1, 10**15)
+
+    # For even d = 2k, Blichfeldt's bound is gamma_{2k} <= (2/pi) * ((k+1)!)^{1/k}.
+    # Raising (12 / (sqrt(3) * gamma_{2k}))^{32} gives exact 12^{16} * pi^{32} / ((k+1)!)^{32/k}.
+    # Using pi_lo < pi gives a strictly sound rational lower bound; pi_hi checks the same integer ceil.
+    lb_32x2_lo = Fraction(12**16) * (pi_lo**32) / Fraction(math.factorial(17) ** 2)
+    lb_32x2_hi = Fraction(12**16) * (pi_hi**32) / Fraction(math.factorial(17) ** 2)
+    ceil_32x2 = math.ceil(lb_32x2_lo)
+    assert ceil_32x2 == math.ceil(lb_32x2_hi) == 11846
+
+    lb_16x4_lo = Fraction(12**16) * (pi_lo**32) / Fraction(math.factorial(9) ** 4)
+    lb_16x4_hi = Fraction(12**16) * (pi_hi**32) / Fraction(math.factorial(9) ** 4)
+    ceil_16x4 = math.ceil(lb_16x4_lo)
+    assert ceil_16x4 == math.ceil(lb_16x4_hi) == 86425864316
+
+    # Rational upper-bound checks on gamma_Blich(32) and gamma_Blich(16):
+    # gamma_Blich(32)^16 = (2/pi)^16 * 17! < (5.1680)^16
+    # gamma_Blich(16)^8  = (2/pi)^8  * 9!  < (3.1540)^8
+    assert (Fraction(2) / pi_lo) ** 16 * math.factorial(17) < Fraction(5168, 1000) ** 16
+    assert (Fraction(2) / pi_lo) ** 8 * math.factorial(9) < Fraction(3154, 1000) ** 8
+
+    gamma_32_blich = (2.0 / math.pi) * (math.factorial(17) ** (1.0 / 16.0))
+    gamma_16_blich = (2.0 / math.pi) * (math.factorial(9) ** (1.0 / 8.0))
+
+    return {
+        "scope": "Restricted to balanced orthogonal decompositions (and any orthogonal split with max_i d_i <= 32). Unbalanced splits with a large block (e.g., 1 + 63) evade this obstruction.",
+        "formula": "index >= prod_i (12 / (sqrt(3) * gamma_{d_i}))^{d_i / 2}",
+        "unbalanced_1_plus_63_direct_split": {
+            "blocks": "1 + 63 (Z e_0 oplus e_0^perp)",
+            "e0_norm": e0_norm,
+            "gcd_row0": row0_gcd,
+            "unit_entry_index": unit_idx,
+            "unit_entry_value": unit_val,
+            "exact_coset_index": unbalanced_index,
+            "note": "Explicit witness showing unbalanced orthogonal splits achieve coset index 12 (leaving a 63D subproblem).",
+        },
+        "blocks_32_plus_32_blichfeldt": {
+            "blocks": "32 + 32 (two 32D blocks; also universal bound for any split with max_i d_i <= 32)",
+            "d": 32,
+            "count": 2,
+            "bound_source": "Blichfeldt (1929): gamma_d <= (2/pi) * Gamma(2 + d/2)^{2/d}",
+            "gamma_ub_formula": "(2/pi) * (17!)^{1/16}",
+            "gamma_ub_approx": round(gamma_32_blich, 12),
+            "gamma_ub_rational_verified": "5168/1000",
+            "index_lower_bound_approx": float(lb_32x2_lo),
+            "index_lower_bound_ceil_int": ceil_32x2,
+            "exact_unimodular_achieved_L0_oplus_L1": 3**16,
+            "tractable_exact_coset_enum": False,
+        },
+        "blocks_16x4_blichfeldt": {
+            "blocks": "16 x 4 (four 16D blocks)",
+            "d": 16,
+            "count": 4,
+            "bound_source": "Blichfeldt (1929): gamma_d <= (2/pi) * Gamma(2 + d/2)^{2/d}",
+            "gamma_ub_formula": "(2/pi) * (9!)^{1/8}",
+            "gamma_ub_approx": round(gamma_16_blich, 12),
+            "gamma_ub_rational_verified": "3154/1000",
+            "index_lower_bound_approx": float(lb_16x4_lo),
+            "index_lower_bound_ceil_int": ceil_16x4,
+            "tractable_exact_coset_enum": False,
+        },
+        "blocks_8x8_exact_gamma_8_eq_2": {
+            "blocks": "8 x 8 (eight 8D blocks)",
+            "d": 8,
+            "count": 8,
+            "bound_source": "Exact gamma_8 = 2 (Blichfeldt 1935; Viazovska 2017)",
+            "gamma_exact": 2.0,
+            "index_lower_bound_exact_int": (2**32) * (3**16),
+            "tractable_exact_coset_enum": False,
+        },
+        "blocks_32x2_exact_gamma_2_eq_2_over_sqrt3": {
+            "blocks": "32 x 2 (thirty-two 2D blocks)",
+            "d": 2,
+            "count": 32,
+            "bound_source": "Exact gamma_2 = 2/sqrt(3) (Lagrange 1773)",
+            "gamma_exact_formula": "2/sqrt(3)",
+            "gamma_exact": 2.0 / math.sqrt(3.0),
+            "index_lower_bound_exact_int": 6**32,
+            "tractable_exact_coset_enum": False,
+        },
+    }
+
+
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--update-obstruction-only",
+        action="store_true",
+        help="Recompute and verify only orthogonal_decoding_frame_obstruction in ne64_algebraic_receipt.json from ne64_gram.json.",
+    )
+    args = ap.parse_args()
+
     t0 = time.time()
-    G = parse_cq64b_gram(CQ64B_PATH)
+    G = load_ne64_gram(NE64_GRAM_JSON)
+    if args.update_obstruction_only:
+        obstruction = compute_orthogonal_frame_obstruction(G)
+        rec_path = ALG_DIR / "ne64_algebraic_receipt.json"
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        rec["orthogonal_decoding_frame_obstruction"] = obstruction
+        rec_path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"Updated orthogonal_decoding_frame_obstruction in {rec_path.name}: "
+            f"1+63={obstruction['unbalanced_1_plus_63_direct_split']['exact_coset_index']}, "
+            f"32+32>={obstruction['blocks_32_plus_32_blichfeldt']['index_lower_bound_ceil_int']}, "
+            f"16x4>={obstruction['blocks_16x4_blichfeldt']['index_lower_bound_ceil_int']}, "
+            f"8x8>={obstruction['blocks_8x8_exact_gamma_8_eq_2']['index_lower_bound_exact_int']}, "
+            f"32x2>={obstruction['blocks_32x2_exact_gamma_2_eq_2_over_sqrt3']['index_lower_bound_exact_int']}"
+        )
+        return
     G_np = np.array(G, dtype=np.int64)
 
     # 1. Core exact Gram invariants
@@ -501,41 +640,12 @@ def main():
             break
         add_curated(f"central_prod_mix_{idx}", prod)
 
-    # 4. Orthogonal-frame coset-index obstruction theorem bounds
-    # For any orthogonal decomposition Lambda_1 + ... + Lambda_m subset Ne_64 with min(Lambda_i) >= 12:
-    # det(Lambda_i) >= (12 / gamma_{d_i})^{d_i}, so index = sqrt(prod det(Lambda_i) / 3^32) >= prod (12 / (sqrt(3)*gamma_{d_i}))^{d_i/2}.
-    lb_32x2 = (12.0 / (math.sqrt(3.0) * 4.13)) ** 32
-    lb_16x4 = (12.0 / (math.sqrt(3.0) * 2.95)) ** 32
-    obstruction = {
-        "formula": "index >= prod_i (12 / (sqrt(3) * gamma_{d_i}))^{d_i / 2}",
-        "blocks_32x2_cohn_elkies_gamma_32_le_4.13": {
-            "d": 32, "gamma_ub": 4.13,
-            "index_lower_bound": lb_32x2,
-            "index_lower_bound_floor_int": math.floor(lb_32x2),
-            "exact_unimodular_achieved_L0_oplus_L1": 3**16,
-            "tractable_exact_coset_enum": False,
-        },
-        "blocks_16x4_cohn_elkies_gamma_16_le_2.95": {
-            "d": 16, "gamma_ub": 2.95,
-            "index_lower_bound": lb_16x4,
-            "index_lower_bound_floor_int": math.floor(lb_16x4),
-            "tractable_exact_coset_enum": False,
-        },
-        "blocks_8x8_exact_gamma_8_eq_2": {
-            "d": 8, "gamma_exact": 2.0,
-            "index_lower_bound_exact_int": (2**32) * (3**16),
-            "tractable_exact_coset_enum": False,
-        },
-        "blocks_2x32_exact_gamma_2_eq_2_over_sqrt3": {
-            "d": 2, "gamma_exact": 2.0 / math.sqrt(3.0),
-            "index_lower_bound_exact_int": 6**32,
-            "tractable_exact_coset_enum": False,
-        },
-    }
+    # 4. Balanced orthogonal-frame coset-index obstruction & unbalanced 1 + 63 disclosure
+    obstruction = compute_orthogonal_frame_obstruction(G)
 
     aut_payload = {
         "lattice": "Ne_64",
-        "source": str(CQ64B_PATH),
+        "source": str(NE64_GRAM_JSON.name),
         "verified_subgroup_structure": "SL_2(17) o SL_2(9) (= SL_2(17) o 2.A_6)",
         "verified_subgroup_order": central_prod_order,
         "sl2_17_order": cl_sl2_17["order"],

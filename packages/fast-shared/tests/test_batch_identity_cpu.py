@@ -245,11 +245,13 @@ def test_verified_adapter_cannot_join_interactive_leader(monkeypatch):
     run = engine.generate_batch
     stamps = []
 
-    def record(*args, **kwargs):
+    import types
+
+    def record(self, *args, **kwargs):
         stamps.append(expected_stamp.get())
         return run(*args, **kwargs)
 
-    monkeypatch.setattr(engine, "generate_batch", record)
+    monkeypatch.setattr(engine, "generate_batch", types.MethodType(record, engine))
     token = expected_stamp.set("expected")
     try:
         batcher.submit(CHAT["messages"], json_schema=None, max_tokens=4, temperature=0, top_p=1, seed=0)

@@ -457,45 +457,24 @@ int gemma4_px_inspect_plan_ex(
         MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
         cfg.computeUnits = fast_shared::resolve_compute_units(static_cast<fast_shared::ComputeMode>(compute_mode));
 
-        __block int ane_ops = 0;
-        __block int cpu_rt_ops = 0;
-        __block int cpu_ce_ops = 0;
-        __block int gpu_ops = 0;
-        __block int failed = 0;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [MLComputePlan loadContentsOfURL:url configuration:cfg completionHandler:^(MLComputePlan* plan, NSError* err) {
-            if (err || !plan || !plan.modelStructure.program) {
-                failed = 1;
-            } else {
-                MLModelStructureProgramFunction* fn = plan.modelStructure.program.functions[@"main"];
-                for (MLModelStructureProgramOperation* op in fn.block.operations) {
-                    NSString* opName = op.operatorName;
-                    if ([opName isEqualToString:@"const"]) continue;
-                    id dev = [plan computeDeviceUsageForMLProgramOperation:op].preferredComputeDevice;
-                    if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
-                        ane_ops++;
-                    } else if ([dev isKindOfClass:[MLGPUComputeDevice class]]) {
-                        gpu_ops++;
-                    } else {
-                        if ([opName containsString:@"constexpr_"]) cpu_ce_ops++;
-                        else cpu_rt_ops++;
-                    }
-                }
-            }
-            dispatch_semaphore_signal(sem);
-        }];
-        // 30-second timeout guard prevents unhandled E5RT _ANECompiler C++ STL exceptions from hanging MLComputePlan under contention.
-        long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
-        if (timed_out != 0) {
-            fprintf(stderr, "[MLComputePlan] TIMEOUT (>30s) inspecting %s\n", mlmodelc_path);
-            failed = 1;
+        fast_shared::ComputePlanOptions opts{};
+        opts.function_name = @"main";
+        opts.skip_const_ops = true;
+        opts.require_program = true;
+        opts.timeout_sec = 30;
+        opts.retry_tag = "fast_gemma4_e5plan";
+
+        fast_shared::ComputePlanCounts counts{};
+        std::string plan_err;
+        const bool ok = fast_shared::inspect_compute_plan(url, cfg, counts, plan_err, opts);
+        if (counts.timed_out) {
+            fprintf(stderr, "[MLComputePlan] TIMEOUT (>%ds) inspecting %s\n", opts.timeout_sec, mlmodelc_path);
         }
-        if (out_ane) *out_ane = ane_ops;
-        if (out_cpu_runtime) *out_cpu_runtime = cpu_rt_ops;
-        if (out_cpu_constexpr) *out_cpu_constexpr = cpu_ce_ops;
-        if (out_gpu) *out_gpu = gpu_ops;
-        if (failed) return -1;
-        return ane_ops;
+        if (out_ane) *out_ane = ok ? counts.ane_ops : 0;
+        if (out_cpu_runtime) *out_cpu_runtime = ok ? (counts.cpu_runtime_ops + counts.other_runtime_ops) : 0;
+        if (out_cpu_constexpr) *out_cpu_constexpr = ok ? (counts.cpu_constexpr_ops + counts.other_constexpr_ops) : 0;
+        if (out_gpu) *out_gpu = ok ? counts.gpu_ops : 0;
+        return ok ? counts.ane_ops : -1;
     }
 }
 

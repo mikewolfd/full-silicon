@@ -13,8 +13,10 @@ import struct
 import threading
 import time
 from typing import Any, Literal, Sequence
+import warnings
 
 import numpy as np
+from fast_shared.ane_plans import emit_ane_fallback_warning
 from fast_shared.cpu_kernels import CpuBackendMode
 from fast_shared.embeddings import accepts_kwarg, resolve_embedding_dim, truncate_and_normalize
 from fast_shared.retrieval_index import (
@@ -28,6 +30,7 @@ from fast_shared.retrieval_index import (
     _normalize_and_validate_doc_metadata,
     _resolve_compressed_target_dim,
     _unwrap_compressed_index,
+    as_ivf_query_batch,
     build_compressed_index as _build_compressed_index,
     search_engine_compressed_vectors,
 )
@@ -1108,19 +1111,37 @@ class FastPplx:
         # 2. Optional ANE staged runner
         self.ane: Any = _ane_backend
         self._ane_init_error: str | None = None
+        self.ane_fallback_reason: str | None = None
+        self._ane_fallback_warned: bool = False
+        self._ane_enabled: bool = eff_enable_ane
+        self._ane_explicitly_disabled: bool = enable_ane is False
         want_ane = eff_enable_ane and (not self.deterministic or mode in ("ane", "hetero")) and mode in (
             "auto",
             "ane",
             "hetero",
             "hetero2",
         )
-        if want_ane and self.ane is None:
+        if (want_ane or (mode == "gpu" and enable_ane is True)) and self.ane is None:
             self.ane = self._try_init_ane(pipe_depth=self.pipe_depth, compute_units=compute_units)
             if self.ane is None and mode == "ane":
                 raise FileNotFoundError(
                     self._ane_init_error
                     or f"ANE mode requested but CoreML runner/bundles missing under {self.paths.ane_models_dir}"
                 )
+            if self.ane is None:
+                self.ane_fallback_reason = (
+                    self._ane_init_error
+                    or f"ANE bundles or native dylibs unavailable under {self.paths.home}"
+                )
+                if mode == "gpu" and enable_ane is True:
+                    warnings.warn(
+                        f"FastPplx: enable_ane=True requested with mode='gpu' "
+                        f"but ANE failed to initialize ({self.ane_fallback_reason}); ANE remains unavailable.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+        elif self._ane_explicitly_disabled:
+            self.ane_fallback_reason = "ANE explicitly disabled (enable_ane=False)"
 
         if mode in ("auto", "gpu") and self.gpu is None and self.ane is None:
             raise RuntimeError("Neither GPU nor ANE backend is available.")
@@ -1156,6 +1177,30 @@ class FastPplx:
             self.default_mode = "hetero" if self.ane_available else "gpu"
         else:
             self.default_mode = "gpu"
+
+        if (
+            self.effective_encode_mode == "gpu_fallback_no_ane"
+            and not self._ane_explicitly_disabled
+            and not self._ane_fallback_warned
+        ):
+            self._ane_fallback_warned = True
+            emit_ane_fallback_warning(
+                "FastPplx",
+                requested_mode=mode,
+                reason=self.ane_fallback_reason or f"ANE bundles or native dylibs unavailable under {self.paths.home}",
+                stacklevel=2,
+            )
+
+    @property
+    def effective_encode_mode(self) -> str:
+        """Truthful encode mode label for telemetry/receipts (flags silent hetero->GPU fallback)."""
+        req = getattr(self, "_requested_mode", getattr(self, "default_mode", "auto"))
+        cur = str(getattr(self, "default_mode", "gpu"))
+        det = bool(getattr(self, "deterministic", False))
+        if cur == "gpu" and not getattr(self, "ane_available", False):
+            if req == "hetero" or (req in ("auto", "hetero2") and not det):
+                return "gpu_fallback_no_ane"
+        return cur
 
     @property
     def last_stats(self) -> dict[str, Any]:
@@ -1285,6 +1330,23 @@ class FastPplx:
             return "gpu"
         if eff in ("hetero", "hetero2") and not self.ane_available:
             if self.gpu is not None:
+                if not getattr(self, "_ane_explicitly_disabled", False) and not getattr(self, "_ane_fallback_warned", False):
+                    self._ane_fallback_warned = True
+                    reason = (
+                        getattr(self, "ane_fallback_reason", None)
+                        or getattr(self, "_ane_init_error", None)
+                        or (
+                            "ANE was not initialized (mode='gpu')"
+                            if not getattr(self, "_ane_enabled", True)
+                            else f"ANE bundles or native dylibs unavailable under {self.paths.home}"
+                        )
+                    )
+                    emit_ane_fallback_warning(
+                        "FastPplx",
+                        requested_mode=eff,
+                        reason=reason,
+                        stacklevel=2,
+                    )
                 return "gpu"
             raise RuntimeError("No GPU or ANE backend available")
         if eff == "ane" and not self.ane_available:
@@ -2648,12 +2710,16 @@ class FastPplx:
         tdim = int(mrl_dim) if mrl_dim is not None else int(getattr(self, "max_dim", 1024))
         if isinstance(corpus, np.ndarray):
             vecs = np.ascontiguousarray(corpus, dtype=np.float32)
-        elif sub_chunk_chars is not None and corpus:
-            vecs, eff_offsets = self.encode_documents_multivector(
-                corpus,  # type: ignore[arg-type]
-                dimensions=tdim,
-                mode=encode_mode,
+        elif sub_chunk_chars is not None:
+            from fast_shared.hybrid_retrieval import encode_contextual_subchunks
+
+            if corpus and not isinstance(corpus[0], str):
+                raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
+            vecs, chunk_offsets = encode_contextual_subchunks(
+                self, corpus, sub_chunk_chars=sub_chunk_chars, dimensions=tdim, encode_mode=encode_mode
             )
+            if corpus or doc_offsets is None:
+                eff_offsets = chunk_offsets
         elif not corpus:
             vecs = np.empty((0, tdim), dtype=np.float32)
         else:
@@ -2695,6 +2761,7 @@ class FastPplx:
                 normalize=True,
                 mode=encode_mode,
             )
+            q_vecs = as_ivf_query_batch(index, q_vecs)
         top_s, top_i = index.search(
             q_vecs,
             top_k=k,

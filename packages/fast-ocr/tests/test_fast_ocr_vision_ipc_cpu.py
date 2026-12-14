@@ -511,6 +511,11 @@ def test_recognize_rgb_buffer_zero_copy_parity_and_buffer_release_cpu() -> None:
             assert got.raw_text == exp.raw_text
             assert got.lines == exp.lines
             assert got.rotation_applied_cw == exp.rotation_applied_cw == rot_cw
+            assert got.attempts == exp.attempts
+            if rot_cw:
+                assert got.attempts[0]["action"] == "retry_rotated"
+                assert got.attempts[0]["raw_text"] == got.initial_raw_text
+                assert got.attempts[0]["page_index"] == 7
             assert got.analysis is not None and exp.analysis is not None
             assert got.analysis.inferred_rotation_cw == exp.analysis.inferred_rotation_cw
             assert got.analysis.ink_crop_box_px == exp.analysis.ink_crop_box_px

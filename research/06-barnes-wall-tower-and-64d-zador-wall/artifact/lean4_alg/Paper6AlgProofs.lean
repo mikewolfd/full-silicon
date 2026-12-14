@@ -1,7 +1,7 @@
 /-
   Paper6AlgProofs.lean
   ====================
-  Pure-kernel Lean 4.36 machine-checked proofs for all 14 frozen theorems in
+  Pure-kernel Lean 4.36 machine-checked proofs for all 15 frozen theorems in
   `Paper6AlgSpec.lean` (Paper #6 64D Algebraic Core).
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.

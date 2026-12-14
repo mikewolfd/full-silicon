@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "theorem": "BW16Half2.bw16_half2_master_exterior_psd",
+  "orbit_count": 529,
+  "shard_count": 67,
+  "frozen_spec_sha256": "09741834cee1dc31e6c46bd52eb7ad7de16168f52bdfb49cc043c724f698d419",
+  "master_sha256": "e4fb3ec638e3e9c7682aca5d0a91403d2e8e0ac5bc62b9b4c246a4d21ae4dfca",
+  "elaborated_type_sha256": "56072d329eb8e50e3491f0770a8b9215bb4dbad11faeeb8ea49bb909c669aad6",
+  "coverage_sha256": "da12333005a38210e9ad0aa37d97381720928b244944d648dfe03fc5b4d983b8",
+  "axioms_output": "'BW16Half2.bw16_half2_master_exterior_psd' depends on axioms: [propext, Classical.choice, Quot.sound]\n'BW16Half2.exterior_domain_witness' depends on axioms: [propext, Classical.choice, Quot.sound]",
+  "domain_witness": "BW16Half2.exterior_domain_witness",
+  "verifier": "Lean 4.36 build and leanchecker-paranoid on list assembly, domain witness, 529-orbit coverage and master",
+  "independent_rust_scope": "Each orbit certificate",
+  "opaque_negative": "rejected with type mismatch"
+}

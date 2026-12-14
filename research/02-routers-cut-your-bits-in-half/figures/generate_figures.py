@@ -1816,15 +1816,14 @@ def build_fig3(receipts: dict) -> tuple[str, str]:
         svg.text(lgb_x + 34, ry + 3.6, lbl, size=9.8, fill=OI["ink"], raw_tspan=True)
 
     # Bottom verified badge inside Panel (b) lower-left
-    svg.rect(mx2(1.80), my2(0.0028), 184, 34, fill=OI["good_tint"], stroke=OI["green"], stroke_width=1.0, rx=4)
-    svg.text(mx2(1.80) + 8, my2(0.0028) + 14, "✓ 5/5 bit rates strictly verified", size=10.0, weight="bold", fill=OI["green"])
+    svg.rect(mx2(1.80), my2(0.0028), 192, 34, fill=OI["good_tint"], stroke=OI["green"], stroke_width=1.0, rx=4)
+    svg.text(mx2(1.80) + 8, my2(0.0028) + 14, "✓ 5/5 bit rates verified (eval & cal.)", size=9.8, weight="bold", fill=OI["green"])
     svg.text(
         mx2(1.80) + 8,
         my2(0.0028) + 27.5,
-        f"vs. Classical C{sup('2', 7.2)} ball UB ≥ 10{sup('13', 7.2)} (vacuous)",
-        size=9.2,
+        "3b: 98.0× eval / 93.5× cal. (−32% vs. lin.)",
+        size=9.1,
         fill=OI["muted"],
-        raw_tspan=True,
     )
 
     svg.line(ax2_x0, ax2_y0, ax2_x0, ax2_y1, stroke=OI["spine"], stroke_width=1.5)
@@ -1869,6 +1868,7 @@ def build_fig3(receipts: dict) -> tuple[str, str]:
         + PGF_COLOR_DEFS
         + r"""\begin{tikzpicture}
 \begin{groupplot}[
+  set layers,
   group style={group size=2 by 1, horizontal sep=1.55cm},
   width=0.47\textwidth,
   height=0.35\textwidth,
@@ -1887,22 +1887,23 @@ def build_fig3(receipts: dict) -> tuple[str, str]:
   xlabel={Difficulty Level ($n{=}10$/level) \& Overall},
   ylabel={Verified Pass@1 (\%)},
   xmin=0.4, xmax=7.0,
-  ymin=0, ymax=116,
+  ymin=0, ymax=134,
   xtick={1,2,3,4,5,6.35},
   xticklabels={$L_1$,$L_2$,$L_3$,$L_4$,$L_5$,\textbf{All}},
   ytick={0,20,40,60,80,100},
   ymajorgrids=true,
   xmajorgrids=false,
   legend style={
-    at={(0.50,0.98)}, anchor=north,
+    at={(0.50,0.985)}, anchor=north,
     legend columns=2, font=\tiny, draw=oiGrid, fill=white, fill opacity=0.95,
-    inner sep=1.8pt, column sep=4pt, row sep=0.2pt
+    inner sep=1.6pt, column sep=4pt, row sep=0.2pt
   },
 ]
-\addplot[draw=none, fill=oiGrid, fill opacity=0.35, forget plot]
-  coordinates {(5.72,0) (7.0,0) (7.0,116) (5.72,116)} \closedcycle;
-\draw[oiMuted, dashed, line width=0.6pt] (axis cs:5.68,0) -- (axis cs:5.68,116);
-\draw[oiBlue, dashed, line width=0.6pt, opacity=0.6] (axis cs:5.72,84) -- (axis cs:7.0,84);
+\begin{pgfonlayer}{axis background}
+  \fill[oiGrid, fill opacity=0.35] (axis cs:5.68,0) rectangle (axis cs:7.0,134);
+\end{pgfonlayer}
+\draw[oiMuted, dashed, line width=0.6pt] (axis cs:5.68,0) -- (axis cs:5.68,104);
+\draw[oiBlue, dashed, line width=0.6pt, opacity=0.6] (axis cs:5.68,84) -- (axis cs:7.0,84);
 
 """
         + "\n".join(bar_plots)
@@ -1957,8 +1958,8 @@ def build_fig3(receipts: dict) -> tuple[str, str]:
 \addplot[oiPurple, fill opacity=0.14, forget plot] fill between[of=fable and sharp];
 \addplot[oiGreen, fill opacity=0.07, forget plot] fill between[of=sharp and exactkl];
 
-\node[draw=oiGreen, fill=white, fill opacity=0.94, rounded corners=2pt, inner sep=2pt, font=\tiny, align=left, anchor=south west]
-  at (axis cs:1.80,0.00050) {\textcolor{oiGreen}{\textbf{5/5 rates verified}}\\ vs.\ $C^2$ ball $\ge 10^{13}$};
+\node[draw=oiGreen, fill=white, fill opacity=0.94, rounded corners=2pt, inner sep=1.8pt, font=\tiny, align=left, anchor=south west]
+  at (axis cs:1.80,0.00048) {\textcolor{oiGreen}{\textbf{5/5 verified (eval \& cal.)}}\\ 3b: $98\times$ / $93.5\times$; $-32\%$ vs.\ lin.};
 \end{groupplot}
 \end{tikzpicture}
 """
@@ -2341,6 +2342,7 @@ def build_fig4(receipts: dict) -> tuple[str, str]:
         + PGF_COLOR_DEFS
         + r"""\begin{tikzpicture}
 \begin{groupplot}[
+  set layers,
   group style={group size=2 by 1, horizontal sep=1.55cm},
   width=0.47\textwidth,
   height=0.36\textwidth,
@@ -2415,22 +2417,23 @@ def build_fig4(receipts: dict) -> tuple[str, str]:
   title={(b) Orthogonality: RTN, AWQ, \& GPTQ ($3.25$b)},
   xlabel={\texttt{Gemma-4-E2B} (True \texttt{BF16}) \quad $|$ \quad \texttt{Qwen3.5-4B}},
   ylabel={Held-Out KL (nats, $\downarrow$)},
-  xmin=0.35, xmax=7.0,
-  ymin=0, ymax=0.80,
+  xmin=0.35, xmax=7.30,
+  ymin=0, ymax=0.94,
   xtick={1,2,3,4.35,5.35,6.35},
   xticklabels={RTN,AWQ,GPTQ,RTN,AWQ,GPTQ},
   ytick={0,0.1,0.2,0.3,0.4,0.5,0.6,0.7},
   ymajorgrids=true,
   xmajorgrids=false,
   legend style={
-    at={(0.50,0.98)}, anchor=north,
+    at={(0.50,0.985)}, anchor=north,
     legend columns=4, font=\tiny, draw=oiGrid, fill=white, fill opacity=0.96,
-    inner sep=1.6pt, column sep=3pt
+    inner sep=1.2pt, column sep=1.5pt
   },
 ]
-\addplot[draw=none, fill=oiGrid, fill opacity=0.32, forget plot]
-  coordinates {(3.68,0) (7.0,0) (7.0,0.80) (3.68,0.80)} \closedcycle;
-\draw[oiMuted, dashed, line width=0.6pt] (axis cs:3.68,0) -- (axis cs:3.68,0.69);
+\begin{pgfonlayer}{axis background}
+  \fill[oiGrid, fill opacity=0.32] (axis cs:3.68,0) rectangle (axis cs:7.30,0.94);
+\end{pgfonlayer}
+\draw[oiMuted, dashed, line width=0.6pt] (axis cs:3.68,0) -- (axis cs:3.68,0.75);
 
 """
         + "\n".join(bar_plots_4)

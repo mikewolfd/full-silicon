@@ -1,0 +1,272 @@
+{
+  "job": "job-a32a0e849ea0",
+  "chip": "M5",
+  "bundle_sha256": "e378d3aa54d91836310ae571b7c5284ac40406b5f9904c5c4523bb329d70c626",
+  "command_sha256": "fec94c4ca210e7ea43f3deff1ec4de168a1e3d1bfbca416de811a6bee21dba40",
+  "threads": 4,
+  "worker": {
+    "quiesce_mode": "headroom",
+    "duration_sec": 8.25146154203685,
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "peak_phys_footprint_mib": 3068.644
+  },
+  "result": [
+    {
+      "model": "msmarco",
+      "hashes": {
+        "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+        "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+      },
+      "slots": 10000,
+      "size_bytes": {
+        "fp16_pack_plus_sidecar": 219205504,
+        "compressed_pack": 14405440,
+        "prototype_int8_pack_plus_npz": 117005948
+      },
+      "backends": {
+        "cpu": {
+          "plans": [
+            {
+              "target": 0.95,
+              "predicted_hits": 9555,
+              "depth": {
+                "fp16": 26,
+                "int8": 27
+              },
+              "measured_hits": {
+                "fp16": 9555,
+                "int8": 9555
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.31502734375,
+                      0.3083229375,
+                      0.308944,
+                      0.307834625
+                    ],
+                    "int8": [
+                      0.32866928125,
+                      0.3250885625,
+                      0.3273203125,
+                      0.3267435
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.30863346875,
+                    "int8": 0.32703190625
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      2.423625,
+                      2.3940415,
+                      2.380208,
+                      2.386396
+                    ],
+                    "int8": [
+                      2.705,
+                      2.6863125,
+                      2.673229,
+                      2.7038125
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 2.39021875,
+                    "int8": 2.6950625
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.98,
+              "predicted_hits": 9879,
+              "depth": {
+                "fp16": 46,
+                "int8": 56
+              },
+              "measured_hits": {
+                "fp16": 9879,
+                "int8": 9879
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.32913021875,
+                      0.32288671875,
+                      0.32605340625,
+                      0.3202265625
+                    ],
+                    "int8": [
+                      0.36974090625,
+                      0.36712371875,
+                      0.36988671875,
+                      0.36824478125
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.3244700625,
+                    "int8": 0.36899284374999997
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      2.506125,
+                      2.5048955,
+                      2.474604,
+                      2.4658335
+                    ],
+                    "int8": [
+                      3.1777085,
+                      3.152833,
+                      3.1500415,
+                      3.229875
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 2.4897497499999997,
+                    "int8": 3.1652707500000004
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.9951,
+              "status": "unattained in sweep"
+            }
+          ],
+          "max_hits_at_depth_le_512": {
+            "fp16": 9999,
+            "int8": 9949
+          }
+        },
+        "metal": {
+          "plans": [
+            {
+              "target": 0.95,
+              "predicted_hits": 9555,
+              "depth": {
+                "fp16": 26,
+                "int8": 27
+              },
+              "measured_hits": {
+                "fp16": 9555,
+                "int8": 9555
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.52379946875,
+                      0.51787890625,
+                      0.5192578125,
+                      0.51961065625
+                    ],
+                    "int8": [
+                      0.525987,
+                      0.5311484375,
+                      0.51807290625,
+                      0.53375390625
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.519434234375,
+                    "int8": 0.52856771875
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      1.8021045,
+                      1.7670625,
+                      1.8144585,
+                      1.758125
+                    ],
+                    "int8": [
+                      1.803354,
+                      1.7582915,
+                      1.819854,
+                      1.8015625
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 1.7845835,
+                    "int8": 1.80245825
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.98,
+              "predicted_hits": 9879,
+              "depth": {
+                "fp16": 46,
+                "int8": 56
+              },
+              "measured_hits": {
+                "fp16": 9879,
+                "int8": 9879
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.5156301875,
+                      0.5275859375,
+                      0.53669271875,
+                      0.52455859375
+                    ],
+                    "int8": [
+                      0.51895571875,
+                      0.52542578125,
+                      0.52889584375,
+                      0.52937240625
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.5260722656250001,
+                    "int8": 0.5271608125
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      1.797396,
+                      1.7770625,
+                      1.7858955,
+                      1.777104
+                    ],
+                    "int8": [
+                      1.8677295,
+                      1.8556665,
+                      1.8338335,
+                      1.8455205
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 1.78149975,
+                    "int8": 1.8505935
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.9951,
+              "status": "unattained in sweep"
+            }
+          ],
+          "max_hits_at_depth_le_512": {
+            "fp16": 9999,
+            "int8": 9949
+          }
+        }
+      }
+    }
+  ]
+}

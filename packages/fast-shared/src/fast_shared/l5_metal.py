@@ -80,7 +80,7 @@ VALID_RHT_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 DEFAULT_L5_BOX_BITS: int = 4
 DEFAULT_L5_DENSE_TILED_MIN_TOKENS: int = 2
 DEFAULT_L5_GROUPED_MIN_TOKENS: int = 8
-DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS: int = 256
+DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS: int = 128
 DEFAULT_L5_DIRECT_BYPASS_MAX_AVG: float = 2.0
 DEFAULT_L5_LUT_DIRECT_BYPASS_MAX_AVG: float = 0.5
 DEFAULT_L5_SIMDGROUP_MMA_MIN_AVG: float = 5.0
@@ -519,7 +519,7 @@ def _get_rht_kernel(
     if (blk_id >= n_blk) return;
     uint l = thread_position_in_threadgroup.x;
     uint lane = thread_index_in_simdgroup;
-    const device {in_t}* xp = x_in + (size_t)blk_id * {block_size}u;
+    auto xp = x_in + (size_t)blk_id * {block_size}u;
     device {out_t}* op = x_out + (size_t)blk_id * {block_size}u;
 {load_code}
 {top_fwht}
@@ -559,7 +559,7 @@ def _get_rht_kernel(
     uint l = thread_position_in_threadgroup.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
-    const device {in_t}* xp = x_in + (size_t)blk_id * {block_size}u;
+    auto xp = x_in + (size_t)blk_id * {block_size}u;
     device {out_t}* op = x_out + (size_t)blk_id * {block_size}u;
 {load_code}
 {top_fwht}
@@ -3949,6 +3949,37 @@ inline void l5_nax_frag_store_dev_safe(
     }}
 }}
 
+template <typename OutT>
+inline void l5_nax_frag_store_dev_scattered(
+    const thread metal::vec<float, 8>& src,
+    device OutT* dst_base,
+    int ld,
+    const threadgroup uint* out_rows_sg,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r,
+    short lim_c
+) {{
+    const short c0 = sc.x + off_c;
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {{
+        device OutT* p0 = dst_base + (size_t)out_rows_sg[r0] * ld + c0;
+        L5_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {{
+            if (c0 + j < lim_c) p0[j] = static_cast<OutT>(src[j]);
+        }}
+    }}
+    if (r1 < lim_r) {{
+        device OutT* p1 = dst_base + (size_t)out_rows_sg[r1] * ld + c0;
+        L5_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {{
+            if (c0 + j < lim_c) p1[j] = static_cast<OutT>(src[4 + j]);
+        }}
+    }}
+}}
+
 template <typename AType, typename BType, bool RELAXED = true>
 inline void l5_nax_mma_16x32x16(
     thread metal::vec<float, 8>& Cn0,
@@ -3988,6 +4019,104 @@ inline void l5_nax_mma_16x32x16(
         Cn0[i] = ct_c[i];
         Cn1[i] = ct_c[8 + i];
     }}
+}}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT>
+inline auto l5_mpp_make_dest(
+    const device OpT* x,
+    threadgroup OpT* /*Xs_unused*/,
+    threadgroup OpT* Ws,
+    int K,
+    int M,
+    uint t_start,
+    thread MMT& mm
+) {{
+    auto tX_dev = tensor<device OpT, dextents<int, 2>, tensor_inline>(
+        const_cast<device OpT*>(x), dextents<int, 2>{{K, M}}, array<int, 2>{{1, K}}
+    );
+    auto tX_s = tX_dev.template slice<64, BM>(0, int(t_start));
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, BK_PAD}}
+    );
+    return mm.template get_destination_cooperative_tensor<decltype(tX_s), decltype(tW), float>();
+}}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT>
+inline auto l5_mpp_make_dest(
+    const constant OpT* /*x*/,
+    threadgroup OpT* Xs,
+    threadgroup OpT* Ws,
+    int /*K*/,
+    int /*M*/,
+    uint /*t_start*/,
+    thread MMT& mm
+) {{
+    auto tX_tg = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Xs, dextents<int, 2>{{64, BM}}, array<int, 2>{{1, 64}}
+    );
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, BK_PAD}}
+    );
+    return mm.template get_destination_cooperative_tensor<decltype(tX_tg), decltype(tW), float>();
+}}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT, typename CoopT>
+inline void l5_mpp_run_k_step(
+    const device OpT* x,
+    threadgroup OpT* /*Xs_unused*/,
+    threadgroup OpT* Ws,
+    int K,
+    int M,
+    uint k_off,
+    uint t_start,
+    uint t_len,
+    uint tid,
+    uint threads,
+    thread MMT& mm,
+    thread CoopT& cF
+) {{
+    (void)t_len;
+    (void)tid;
+    (void)threads;
+    auto tX_dev = tensor<device OpT, dextents<int, 2>, tensor_inline>(
+        const_cast<device OpT*>(x), dextents<int, 2>{{K, M}}, array<int, 2>{{1, K}}
+    );
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, BK_PAD}}
+    );
+    auto tX_k = tX_dev.template slice<64, BM>(int(k_off), int(t_start));
+    mm.run(tX_k, tW, cF);
+}}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT, typename CoopT>
+inline void l5_mpp_run_k_step(
+    const constant OpT* x,
+    threadgroup OpT* Xs,
+    threadgroup OpT* Ws,
+    int K,
+    int M,
+    uint k_off,
+    uint t_start,
+    uint t_len,
+    uint tid,
+    uint threads,
+    thread MMT& mm,
+    thread CoopT& cF
+) {{
+    (void)M;
+    for (uint idx = tid; idx < uint(BM * 64); idx += threads) {{
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        Xs[idx] = (r < t_len) ? x[(size_t)(t_start + r) * uint(K) + k_off + c] : OpT(0);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tX_tg = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Xs, dextents<int, 2>{{64, BM}}, array<int, 2>{{1, 64}}
+    );
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, BK_PAD}}
+    );
+    mm.run(tX_tg, tW, cF);
 }}
 """
     return _NAX_HEADER_CACHE
@@ -4126,7 +4255,7 @@ def _select_l5_grouped_tile_mode(
         if avg_per_exp < 28.0:
             return "mma", 16
         return "mma", 32
-    if avg_per_exp < 2.0:
+    if avg_per_exp < 1.0:
         return "sparse", 4
     if avg_per_exp < 28.0:
         return "mma", 16
@@ -4403,21 +4532,16 @@ def _build_l5_nax_mpp_source(
     uint num_groups = K >> 6;
 {w_ptr_decl}
     threadgroup {op_t} Ws[BN * {bk_padded}];
+    threadgroup {op_t} Xs[BM * 64];
 
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, 64, false, true, {rel_str}, matmul2d_descriptor::mode::multiply_accumulate
     );
     matmul2d<desc, execution_simdgroups<{num_sgs}>> mm;
 
-    auto tX_dev = tensor<device {op_t}, dextents<int, 2>, tensor_inline>(
-        const_cast<device {op_t}*>(x), dextents<int, 2>{{int(K), int(M)}}, array<int, 2>{{1, int(K)}}
+    auto cF = l5_mpp_make_dest<{op_t}, BM, BN, {bk_padded}>(
+        x, Xs, Ws, int(K), int(M), t_start, mm
     );
-    auto tX_sample = tX_dev.slice<64, BM>(0, int(t_start));
-    auto tW = tensor<threadgroup {op_t}, dextents<int, 2>, tensor_inline>(
-        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, {bk_padded}}}
-    );
-
-    auto cF = mm.get_destination_cooperative_tensor<decltype(tX_sample), decltype(tW), float>();
     const uint16_t CAP = cF.get_capacity();
     L5_NAX_UNROLL
     for (uint16_t i = 0; i < CAP; ++i) {{
@@ -4425,11 +4549,12 @@ def _build_l5_nax_mpp_source(
     }}
 {w_setup}
     for (uint g = 0u; g < num_groups; ++g) {{
-        int k_off = int(g << 6);
+        uint k_off = g << 6;
 {w_body}
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tX_k = tX_dev.slice<64, BM>(k_off, int(t_start));
-        mm.run(tX_k, tW, cF);
+        l5_mpp_run_k_step<{op_t}, BM, BN, {bk_padded}>(
+            x, Xs, Ws, int(K), int(M), k_off, t_start, t_len, tid, {threads}u, mm, cF
+        );
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
 
@@ -4517,12 +4642,15 @@ def _build_l5_naxtile_source(
     relaxed: bool = True,
     bk_padded: int = L5_NAX_BK_PADDED,
     dual_grid: bool = False,
+    use_out_scatter: bool = False,
 ) -> tuple[str, list[str], str]:
     """Build Arm 2 zero-``tg_x`` scalar-register unrolled ``NAXTile`` MSL source for L5."""
     r = _validate_box_bits(box_bits)
     dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
     if mode_kind not in ("dense", "grouped"):
         raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'dense' or 'grouped'")
+    if mode_kind == "dense" and use_out_scatter:
+        raise ValueError("use_out_scatter=True is only valid for mode_kind='grouped'")
     if bm % (wm * 16) != 0 or bn % (wn * 16) != 0:
         raise ValueError(f"Invalid NAXTile ({bm}, {bn}) for WM={wm}, WN={wn}")
     if sk not in (16, 32):
@@ -4577,7 +4705,11 @@ def _build_l5_naxtile_source(
         else:
             tok_decl = ""
             use_gather = False
-        extra_inputs = ["lhs_indices", "tile_meta", "tile_count"]
+        extra_inputs = (
+            ["lhs_indices", "tile_meta", "tile_count", "inds"]
+            if use_out_scatter
+            else ["lhs_indices", "tile_meta", "tile_count"]
+        )
         use_exp_offset = True
 
     w_ptr_decl, w_setup, w_body = _emit_l5_nax_weight_loader(
@@ -4591,9 +4723,10 @@ def _build_l5_naxtile_source(
     )
     input_names = ["x", "fused", *extra_inputs, "params"]
     dtag = _dtype_tag(dtype)
+    scat_suffix = "_scat" if use_out_scatter else ""
     kname = (
         f"l5_{mode_kind}_nt_bm{bm}_bn{bn}_w{wm}x{wn}_sk{sk}_r{r}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_dg{int(dg)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}_lhs{int(use_explicit_lhs)}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}_lhs{int(use_explicit_lhs)}{scat_suffix}"
     )
 
     # Python-unrolled named scalar registers (ZERO C-array Dtile[] stack spills!).
@@ -4744,16 +4877,41 @@ def _build_l5_naxtile_source(
     }}
 """
 
-    store_aligned = "\n".join(
-        f"            l5_nax_frag_store_dev_aligned<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}));"
-        for mm in range(tm)
-        for nn in range(tn)
-    )
-    store_safe = "\n".join(
-        f"            l5_nax_frag_store_dev_safe<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}), sgp_sm, sgp_sn);"
-        for mm in range(tm)
-        for nn in range(tn)
-    )
+    if use_out_scatter:
+        store_scattered = "\n".join(
+            f"        l5_nax_frag_store_dev_scattered<OutT>(d_{mm}_{nn}, y_col_sg, int(N), tg_out_rows + tm, sc_coord, short({mm * 16}), short({nn * 16}), sgp_sm, sgp_sn);"
+            for mm in range(tm)
+            for nn in range(tn)
+        )
+        epilogue_code = f"""    threadgroup uint tg_out_rows[BM];
+    for (uint ti_o = tid; ti_o < (uint)BM; ti_o += {threads}u) {{
+        tg_out_rows[ti_o] = (ti_o < t_len) ? inds[t_start + ti_o] : 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_active) {{
+        device OutT* y_col_sg = out + (n_base + uint(tn));
+{store_scattered}
+    }}"""
+    else:
+        store_aligned = "\n".join(
+            f"            l5_nax_frag_store_dev_aligned<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}));"
+            for mm in range(tm)
+            for nn in range(tn)
+        )
+        store_safe = "\n".join(
+            f"            l5_nax_frag_store_dev_safe<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}), sgp_sm, sgp_sn);"
+            for mm in range(tm)
+            for nn in range(tn)
+        )
+        epilogue_code = f"""    if (sg_active) {{
+        device OutT* y_sg = out + (size_t)(t_start + uint(tm)) * N + (n_base + uint(tn));
+        if (sg_aligned_m && sg_aligned_n) {{
+{store_aligned}
+        }} else {{
+{store_safe}
+        }}
+    }}"""
 
     src = f"""
     constexpr int BM = {bm};
@@ -4785,6 +4943,8 @@ def _build_l5_naxtile_source(
     const bool sg_aligned_m = (sgp_sm == SM);
     const bool sg_aligned_n = (sgp_sn == SN);
     const short2 sc_coord = l5_nax_get_coord(simd_lid);
+    (void)sg_aligned_m;
+    (void)sg_aligned_n;
 
     auto x_sg = x + (size_t)(t_start + uint(tm)) * K;
     (void)x_sg;
@@ -4793,14 +4953,7 @@ def _build_l5_naxtile_source(
 {w_setup}
 {k_loop_dispatch}
 
-    if (sg_active) {{
-        device OutT* y_sg = out + (size_t)(t_start + uint(tm)) * N + (n_base + uint(tn));
-        if (sg_aligned_m && sg_aligned_n) {{
-{store_aligned}
-        }} else {{
-{store_safe}
-        }}
-    }}
+{epilogue_code}
 """
     return src, input_names, kname
 
@@ -4821,6 +4974,7 @@ def _get_l5_naxtile_kernel(
     relaxed: bool = True,
     bk_padded: int = L5_NAX_BK_PADDED,
     dual_grid: bool = False,
+    use_out_scatter: bool = False,
 ) -> Any:
     key = (
         mode_kind,
@@ -4837,6 +4991,7 @@ def _get_l5_naxtile_kernel(
         bool(use_explicit_lhs),
         bool(relaxed),
         int(bk_padded),
+        bool(use_out_scatter),
     )
     kern = _NAX_TILE_KERNELS.get(key)
     if kern is not None:
@@ -4856,6 +5011,7 @@ def _get_l5_naxtile_kernel(
         relaxed=relaxed,
         bk_padded=bk_padded,
         dual_grid=dual_grid,
+        use_out_scatter=use_out_scatter,
     )
     kern = mx.fast.metal_kernel(
         name=kname,
@@ -5021,6 +5177,71 @@ inline void decode_l5_16d_r5_dg_f32(
         dst[i] = v * sc;
     }}
 }}
+
+inline void l5_mma_load_x8_to_tg(const device half* xp, threadgroup float* dx) {{
+    uint4 raw = *reinterpret_cast<const device uint4*>(xp);
+    const thread half* vx = reinterpret_cast<const thread half*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+    dx[4] = float(vx[4]); dx[5] = float(vx[5]); dx[6] = float(vx[6]); dx[7] = float(vx[7]);
+}}
+
+inline void l5_mma_load_x8_to_tg(const constant half* xp, threadgroup float* dx) {{
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+    dx[4] = float(xp[4]); dx[5] = float(xp[5]); dx[6] = float(xp[6]); dx[7] = float(xp[7]);
+}}
+
+inline void l5_mma_load_x8_to_tg(const device bfloat16_t* xp, threadgroup float* dx) {{
+    uint4 raw = *reinterpret_cast<const device uint4*>(xp);
+    const thread bfloat16_t* vx = reinterpret_cast<const thread bfloat16_t*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+    dx[4] = float(vx[4]); dx[5] = float(vx[5]); dx[6] = float(vx[6]); dx[7] = float(vx[7]);
+}}
+
+inline void l5_mma_load_x8_to_tg(const constant bfloat16_t* xp, threadgroup float* dx) {{
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+    dx[4] = float(xp[4]); dx[5] = float(xp[5]); dx[6] = float(xp[6]); dx[7] = float(xp[7]);
+}}
+
+inline void l5_mma_load_x8_to_tg(const device float* xp, threadgroup float* dx) {{
+    const device float4* xq = reinterpret_cast<const device float4*>(xp);
+    float4 v0 = xq[0], v1 = xq[1];
+    dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
+    dx[4] = v1.x; dx[5] = v1.y; dx[6] = v1.z; dx[7] = v1.w;
+}}
+
+inline void l5_mma_load_x8_to_tg(const constant float* xp, threadgroup float* dx) {{
+    dx[0] = xp[0]; dx[1] = xp[1]; dx[2] = xp[2]; dx[3] = xp[3];
+    dx[4] = xp[4]; dx[5] = xp[5]; dx[6] = xp[6]; dx[7] = xp[7];
+}}
+
+inline void l5_mma_load_x4_to_tg(const device half* xp, threadgroup float* dx) {{
+    uint2 raw = *reinterpret_cast<const device uint2*>(xp);
+    const thread half* vx = reinterpret_cast<const thread half*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+}}
+
+inline void l5_mma_load_x4_to_tg(const constant half* xp, threadgroup float* dx) {{
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+}}
+
+inline void l5_mma_load_x4_to_tg(const device bfloat16_t* xp, threadgroup float* dx) {{
+    uint2 raw = *reinterpret_cast<const device uint2*>(xp);
+    const thread bfloat16_t* vx = reinterpret_cast<const thread bfloat16_t*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+}}
+
+inline void l5_mma_load_x4_to_tg(const constant bfloat16_t* xp, threadgroup float* dx) {{
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+}}
+
+inline void l5_mma_load_x4_to_tg(const device float* xp, threadgroup float* dx) {{
+    float4 v0 = *reinterpret_cast<const device float4*>(xp);
+    dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
+}}
+
+inline void l5_mma_load_x4_to_tg(const constant float* xp, threadgroup float* dx) {{
+    dx[0] = xp[0]; dx[1] = xp[1]; dx[2] = xp[2]; dx[3] = xp[3];
+}}
 """
     return _MMA_HEADER_CACHE
 
@@ -5035,10 +5256,24 @@ def _get_l5_mma_kernel(
     dtype: mx.Dtype,
     use_explicit_lhs: bool,
     dual_grid: bool = False,
+    use_out_scatter: bool = False,
 ) -> Any:
     dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
+    if mode_kind == "dense" and use_out_scatter:
+        raise ValueError("use_out_scatter=True is only valid for mode_kind='grouped'")
     dtag = _dtype_tag(dtype)
-    key = (mode_kind, bm, bn, box_bits, symmetric, use_subgain, dtag, use_explicit_lhs, dg)
+    key = (
+        mode_kind,
+        bm,
+        bn,
+        box_bits,
+        symmetric,
+        use_subgain,
+        dtag,
+        use_explicit_lhs,
+        dg,
+        bool(use_out_scatter),
+    )
     kern = _MMA_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -5079,42 +5314,16 @@ def _get_l5_mma_kernel(
     uint t_len = tile_meta[ti + 2u];
 """
         tok_load_expr = "lhs_indices[t_start + tid]" if use_explicit_lhs else "(t_start + tid)"
-        input_names = ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        input_names = (
+            ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "inds", "params"]
+            if use_out_scatter
+            else ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        )
 
-    if dtype in (mx.float16, mx.bfloat16):
-        if x_chunk == 8:
-            x_load_body = f"""
-                const device uint4* xq = reinterpret_cast<const device uint4*>(xp);
-                uint4 raw = xq[0];
-                const thread {t_metal}* vx = reinterpret_cast<const thread {t_metal}*>(&raw);
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
-                dx[4] = float(vx[4]); dx[5] = float(vx[5]); dx[6] = float(vx[6]); dx[7] = float(vx[7]);
-"""
-        else:
-            x_load_body = f"""
-                const device uint2* xq = reinterpret_cast<const device uint2*>(xp);
-                uint2 raw = xq[0];
-                const thread {t_metal}* vx = reinterpret_cast<const thread {t_metal}*>(&raw);
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
-"""
+    if x_chunk == 8:
+        x_load_body = "                    l5_mma_load_x8_to_tg(xp, &sh.mat.x[m][x_col0]);"
     else:
-        if x_chunk == 8:
-            x_load_body = """
-                const device float4* xq = reinterpret_cast<const device float4*>(xp);
-                float4 v0 = xq[0], v1 = xq[1];
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
-                dx[4] = v1.x; dx[5] = v1.y; dx[6] = v1.z; dx[7] = v1.w;
-"""
-        else:
-            x_load_body = """
-                const device float4* xq = reinterpret_cast<const device float4*>(xp);
-                float4 v0 = xq[0];
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
-"""
+        x_load_body = "                    l5_mma_load_x4_to_tg(xp, &sh.mat.x[m][x_col0]);"
 
     sub_stmt = "if (half_idx != 0u) sc *= SUBGAIN_LUT[w3 >> 26];" if use_subgain else ""
     if box_bits == 3:
@@ -5185,6 +5394,16 @@ def _get_l5_mma_kernel(
 {r5_mma}
 """
 
+    out_row_reload = (
+        """    if (tid < BM) {
+        tg_toks[tid] = (tid < t_len) ? inds[t_start + tid] : 0u;
+    }
+"""
+        if use_out_scatter
+        else ""
+    )
+    out_row_expr = "tg_toks[m]" if use_out_scatter else "(t_start + m)"
+
     src = f"""
     constexpr uint BM = {bm}u;
     constexpr uint BN = {bn}u;
@@ -5246,7 +5465,7 @@ def _get_l5_mma_kernel(
             uint k_off = (g << 6) + (half_idx << 5);
             for (uint m = x_row0; m < BM; m += {x_rows_per_pass}u) {{
                 if (m < t_len) {{
-                    const device {t_metal}* xp = x + (size_t)tg_toks[m] * K + k_off + x_col0;
+                    auto xp = x + (size_t)tg_toks[m] * K + k_off + x_col0;
 {x_load_body}
                 }} else {{
                     #pragma unroll
@@ -5291,7 +5510,7 @@ def _get_l5_mma_kernel(
         }}
     }}
 
-    #pragma unroll
+{out_row_reload}    #pragma unroll
     for (uint im = 0u; im < SG_MT; ++im) {{
         uint rm = sg_m * (SG_MT * 8u) + im * 8u;
         #pragma unroll
@@ -5307,13 +5526,14 @@ def _get_l5_mma_kernel(
         uint col_in_tg = idx - m * BN;
         uint col = n_base + col_in_tg;
         if (col < N) {{
-            out[(size_t)(t_start + m) * N + col] = {t_metal}(sh.out[m][col_in_tg]);
+            out[(size_t){out_row_expr} * N + col] = {t_metal}(sh.out[m][col_in_tg]);
         }}
     }}
 """
+    scat_suffix = "_scat" if use_out_scatter else ""
     tag = (
         f"l5_{mode_kind}_mma_bm{bm}_bn{bn}_r{box_bits}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_dg{int(dg)}_{dtag}_lhs{int(use_explicit_lhs)}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_{dtag}_lhs{int(use_explicit_lhs)}{scat_suffix}"
     )
     kern = mx.fast.metal_kernel(
         name=tag,
@@ -5355,6 +5575,7 @@ def _emit_l5_sparse_scalar_mt_block(
     use_explicit_lhs: bool,
     dg: bool,
     exact_len: bool,
+    use_out_scatter: bool = False,
 ) -> str:
     """Emit zero-spill scalar-register MSL for `t_len >= 2` (zero C-array locals, zero ch-unroll)."""
     wpg = L5_FUSED_WORDS_PER_G64[box_bits]
@@ -5475,10 +5696,11 @@ def _emit_l5_sparse_scalar_mt_block(
     epi_blocks: list[str] = []
     for m in range(b_count):
         copy_line = " ".join(f"float acc{r} = acc_{r}_{m};" for r in range(rn))
+        y_row_expr = f"inds[t_start + {m}u]" if use_out_scatter else f"(t_start + {m}u)"
         body = f"""        {copy_line}
 {reduce_code}
         if (lane_k == 0u) {{
-            device T* y_ptr = out + (size_t)(t_start + {m}u) * N;
+            device T* y_ptr = out + (size_t){y_row_expr} * N;
 {store_m1}
         }}"""
         if exact_len or m < 2:
@@ -5506,6 +5728,7 @@ def _build_l5_sparse_grouped_source(
     use_subgain: bool,
     use_explicit_lhs: bool,
     dual_grid: bool = False,
+    use_out_scatter: bool = False,
 ) -> tuple[str, list[str], str, str]:
     """Build zero-spill scalar-register MSL for sparse grouped L5 (`b_tile in 1..4`)."""
     if b_tile not in (1, 2, 3, 4):
@@ -5518,6 +5741,7 @@ def _build_l5_sparse_grouped_source(
     shift_consts = _dual_grid_metal_consts(box_bits, dg, symmetric)
 
     tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
+    y_m1_expr = "inds[t_start]" if use_out_scatter else "t_start"
     row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
     acc_decls = "        float " + ", ".join(f"acc{r} = 0.0f" for r in range(rn)) + ";"
     load_lines = "\n".join(
@@ -5547,6 +5771,7 @@ def _build_l5_sparse_grouped_source(
             use_explicit_lhs=use_explicit_lhs,
             dg=dg,
             exact_len=True,
+            use_out_scatter=use_out_scatter,
         )
     else:
         b2_fast = _emit_l5_sparse_scalar_mt_block(
@@ -5558,6 +5783,7 @@ def _build_l5_sparse_grouped_source(
             use_explicit_lhs=use_explicit_lhs,
             dg=dg,
             exact_len=True,
+            use_out_scatter=use_out_scatter,
         )
         bn_full = _emit_l5_sparse_scalar_mt_block(
             b_tile,
@@ -5568,8 +5794,11 @@ def _build_l5_sparse_grouped_source(
             use_explicit_lhs=use_explicit_lhs,
             dg=dg,
             exact_len=False,
+            use_out_scatter=use_out_scatter,
         )
         multi_section = f"    if (t_len == 2u) {{\n{b2_fast}\n        return;\n    }}\n{bn_full}"
+
+    y_m1_expr = "inds[t_start]" if use_out_scatter else "t_start"
 
     src = f"""
     constexpr uint K_LANES = {k_lanes}u;
@@ -5615,18 +5844,23 @@ def _build_l5_sparse_grouped_source(
         }}
 {reduce_code}
         if (lane_k == 0u) {{
-            device T* y_ptr = out + (size_t)t_start * N;
+            device T* y_ptr = out + (size_t){y_m1_expr} * N;
 {store_m1}
         }}
         return;
     }}
 {multi_section}
 """
+    scat_suffix = "_scat" if use_out_scatter else ""
     tag = (
         f"l5_grp_reg_bt{b_tile}_r{box_bits}_kl{k_lanes}_rn{rn}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_dg{int(dg)}_lhs{int(use_explicit_lhs)}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_lhs{int(use_explicit_lhs)}{scat_suffix}"
     )
-    input_names = ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+    input_names = (
+        ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "inds", "params"]
+        if use_out_scatter
+        else ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+    )
     return src, input_names, _build_decode_header(), tag
 
 
@@ -5639,9 +5873,20 @@ def _get_l5_sparse_grouped_kernel(
     use_subgain: bool,
     use_explicit_lhs: bool,
     dual_grid: bool = False,
+    use_out_scatter: bool = False,
 ) -> Any:
     dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
-    key = (b_tile, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs, dg)
+    key = (
+        b_tile,
+        box_bits,
+        k_lanes,
+        rn,
+        symmetric,
+        use_subgain,
+        use_explicit_lhs,
+        dg,
+        bool(use_out_scatter),
+    )
     kern = _SPARSE_GRP_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -5655,6 +5900,7 @@ def _get_l5_sparse_grouped_kernel(
         use_subgain,
         use_explicit_lhs,
         dual_grid=dg,
+        use_out_scatter=use_out_scatter,
     )
     kern = mx.fast.metal_kernel(
         name=tag,
@@ -5675,6 +5921,7 @@ def _build_l5_sparse_grouped_lut_source(
     use_subgain: bool,
     use_explicit_lhs: bool,
     dual_grid: bool = False,
+    use_out_scatter: bool = False,
 ) -> tuple[str, list[str], str, str]:
     """Build zero-spill 4.25-8.5 KiB 15-bit integer MT-LUT MSL for sparse grouped L5 (`b_tile in 1..4`).
 
@@ -5840,6 +6087,7 @@ def _build_l5_sparse_grouped_lut_source(
         )
 
     tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
+    y_m1_expr = "inds[t_start]" if use_out_scatter else "t_start"
     acc1_decls = "        float " + ", ".join(f"acc{r} = 0.0f" for r in range(rn)) + ";"
     red1_lines = "\n".join(
         f"        acc{r} += simd_shuffle_xor(acc{r}, {step});"
@@ -5919,7 +6167,7 @@ def _build_l5_sparse_grouped_lut_source(
         }}
 {red1_lines}
         if (row_active && lane_k == 0u) {{
-            device T* y_ptr = out + (size_t)t_start * N;
+            device T* y_ptr = out + (size_t){y_m1_expr} * N;
 {store1_lines}
         }}
         return;
@@ -5931,7 +6179,8 @@ def _build_l5_sparse_grouped_lut_source(
         acc2_decls = "        float2 " + ", ".join(f"acc{r} = float2(0.0f)" for r in range(rn)) + ";"
         store2_lines: list[str] = []
         for m, comp in ((0, "x"), (1, "y")):
-            store2_lines.append(f"            {{ device T* y_ptr = out + (size_t)(t_start + {m}u) * N;")
+            y2_row = f"inds[t_start + {m}u]" if use_out_scatter else f"(t_start + {m}u)"
+            store2_lines.append(f"            {{ device T* y_ptr = out + (size_t){y2_row} * N;")
             for r in range(rn):
                 store2_lines.append(
                     f"              if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc{r}.{comp});"
@@ -6064,10 +6313,11 @@ def _build_l5_sparse_grouped_lut_source(
         comps = ("x", "y", "z", "w")[:b_tile]
         store4_lines: list[str] = []
         for m, comp in enumerate(comps):
+            y4_row = f"inds[t_start + {m}u]" if use_out_scatter else f"(t_start + {m}u)"
             if m < 3:
-                store4_lines.append(f"            {{ device T* y_ptr = out + (size_t)(t_start + {m}u) * N;")
+                store4_lines.append(f"            {{ device T* y_ptr = out + (size_t){y4_row} * N;")
             else:
-                store4_lines.append(f"            if (3u < t_len) {{ device T* y_ptr = out + (size_t)(t_start + 3u) * N;")
+                store4_lines.append(f"            if (3u < t_len) {{ device T* y_ptr = out + (size_t){y4_row} * N;")
             for r in range(rn):
                 store4_lines.append(
                     f"              if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc{r}.{comp});"
@@ -6165,11 +6415,16 @@ def _build_l5_sparse_grouped_lut_source(
 
 {m1_branch}{m2_branch}{m4_branch}
 """
+    scat_suffix = "_scat" if use_out_scatter else ""
     tag = (
         f"l5_grp_lut_bt{b_tile}_r{r_bits}_rn{rn}_sym{int(symmetric)}"
-        f"_sub{int(use_subgain)}_dg{int(dg)}_lhs{int(use_explicit_lhs)}"
+        f"_sub{int(use_subgain)}_dg{int(dg)}_lhs{int(use_explicit_lhs)}{scat_suffix}"
     )
-    input_names = ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+    input_names = (
+        ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "inds", "params"]
+        if use_out_scatter
+        else ["x", "fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+    )
     return src, input_names, _build_decode_header(), tag
 
 
@@ -6180,9 +6435,18 @@ def _get_l5_sparse_grouped_lut_kernel(
     use_subgain: bool,
     use_explicit_lhs: bool,
     dual_grid: bool = False,
+    use_out_scatter: bool = False,
 ) -> Any:
     dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
-    key = (b_tile, box_bits, symmetric, use_subgain, use_explicit_lhs, dg)
+    key = (
+        b_tile,
+        box_bits,
+        symmetric,
+        use_subgain,
+        use_explicit_lhs,
+        dg,
+        bool(use_out_scatter),
+    )
     kern = _SPARSE_GRP_LUT_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -6194,6 +6458,7 @@ def _get_l5_sparse_grouped_lut_kernel(
         use_subgain,
         use_explicit_lhs,
         dual_grid=dg,
+        use_out_scatter=use_out_scatter,
     )
     kern = mx.fast.metal_kernel(
         name=tag,
@@ -6225,6 +6490,8 @@ def gather_qmm_l5_grouped(
     sorted_indices: bool = True,
     b_tile: int | None = None,
     backend: str = "auto",
+    precomputed_tiles: tuple[mx.array, mx.array, int, int] | None = None,
+    out_order: mx.array | None = None,
 ) -> mx.array:
     """Grouped-expert tiled fused-g64 ``L_5`` quantized matmul (zero host sync).
 
@@ -6276,6 +6543,8 @@ def gather_qmm_l5_grouped(
         if backend not in VALID_L5_BACKENDS:
             raise ValueError(f"Unsupported backend={backend!r}; expected one of {VALID_L5_BACKENDS}")
         trace_dispatch(fused, "l5", "cpu", "gather")
+        if out_order is not None and not sorted_indices:
+            raise ValueError("out_order requires sorted_indices=True")
         out_flat = _gather_qmm_l5_cpu(
             x_2d,
             fused_3d,
@@ -6286,11 +6555,22 @@ def gather_qmm_l5_grouped(
             use_subgain=use_subgain,
             dual_grid=dg,
         )
+        if out_order is not None:
+            if int(out_order.size) != m_tasks:
+                raise ValueError(f"out_order size {int(out_order.size)} != m_tasks={m_tasks}")
+            ord_flat = out_order.reshape(-1).astype(mx.uint32)
+            out_flat = out_flat[mx.argsort(ord_flat)]
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
     eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
 
-    if e_dim == 1 and lhs_flat is None and b_tile is None and eff_backend == "nax":
+    if (
+        e_dim == 1
+        and lhs_flat is None
+        and b_tile is None
+        and out_order is None
+        and eff_backend == "nax"
+    ):
         # Direct dense bypass: skips argsorts and `e8_build_sorted_tiles`, passing `fused` directly.
         if m_tasks == 1:
             out_flat = gather_qmm_l5(
@@ -6321,6 +6601,7 @@ def gather_qmm_l5_grouped(
         e_dim == 1
         and lhs_flat is None
         and b_tile is None
+        and out_order is None
         and _should_use_bsep_mt_lut(
             m_tasks,
             box_bits,
@@ -6343,7 +6624,7 @@ def gather_qmm_l5_grouped(
         )
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
-    if _should_l5_direct_bypass(
+    if out_order is None and _should_l5_direct_bypass(
         e_dim=e_dim,
         m_tasks=m_tasks,
         b_tile=b_tile,
@@ -6365,15 +6646,25 @@ def gather_qmm_l5_grouped(
         )
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
-    inv_order: mx.array | None = None
-    if not sorted_indices:
-        order = mx.argsort(rhs_flat)
+    scatter_inds: mx.array | None = None
+    if out_order is not None:
+        if not sorted_indices:
+            raise ValueError("out_order requires sorted_indices=True")
+        if int(out_order.size) != m_tasks:
+            raise ValueError(f"out_order size {int(out_order.size)} != m_tasks={m_tasks}")
+        scatter_inds = (
+            out_order
+            if (out_order.ndim == 1 and out_order.dtype == mx.uint32)
+            else out_order.reshape(-1).astype(mx.uint32)
+        )
+    elif not sorted_indices:
+        order = mx.argsort(rhs_flat).astype(mx.uint32)
         rhs_flat = rhs_flat[order].astype(mx.uint32)
         if lhs_flat is None:
-            lhs_flat = order.astype(mx.uint32)
+            lhs_flat = order
         else:
             lhs_flat = lhs_flat[order].astype(mx.uint32)
-        inv_order = mx.argsort(order).astype(mx.uint32)
+        scatter_inds = order
 
     use_explicit_lhs = lhs_flat is not None
     lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
@@ -6387,10 +6678,23 @@ def gather_qmm_l5_grouped(
         use_sparse_lut=use_sparse_lut,
     )
 
-    tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
-        rhs_flat, num_experts=e_dim, b_tile=eff_bt
-    )
+    if (
+        sorted_indices
+        and precomputed_tiles is not None
+        and int(precomputed_tiles[3]) == eff_bt
+    ):
+        tile_meta, tile_count, max_tiles, _ = precomputed_tiles
+    else:
+        tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
+            rhs_flat, num_experts=e_dim, b_tile=eff_bt
+        )
     params = _get_u32_params(n_dim, k_dim, m_tasks)
+    use_out_scatter = scatter_inds is not None
+    kern_inputs = (
+        [x_2d, fused_3d, lhs_in, tile_meta, tile_count, scatter_inds, params]
+        if use_out_scatter
+        else [x_2d, fused_3d, lhs_in, tile_meta, tile_count, params]
+    )
 
     if mode == "sparse":
         trace_dispatch(fused, "l5", "metal", "sparse")
@@ -6399,7 +6703,13 @@ def gather_qmm_l5_grouped(
             rows_per_tg = 4 * 8 * rn
             n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
             kern = _get_l5_sparse_grouped_lut_kernel(
-                eff_bt, box_bits, symmetric, use_subgain, use_explicit_lhs, dual_grid=dg
+                eff_bt,
+                box_bits,
+                symmetric,
+                use_subgain,
+                use_explicit_lhs,
+                dual_grid=dg,
+                use_out_scatter=use_out_scatter,
             )
         else:
             k_lanes, rn, _ = _bsep_config(box_bits, k_dim)
@@ -6407,10 +6717,18 @@ def gather_qmm_l5_grouped(
             rows_per_tg = 4 * subs_per_simd * rn
             n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
             kern = _get_l5_sparse_grouped_kernel(
-                eff_bt, box_bits, k_lanes, rn, symmetric, use_subgain, use_explicit_lhs, dual_grid=dg
+                eff_bt,
+                box_bits,
+                k_lanes,
+                rn,
+                symmetric,
+                use_subgain,
+                use_explicit_lhs,
+                dual_grid=dg,
+                use_out_scatter=use_out_scatter,
             )
         (out_flat,) = kern(
-            inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             template=[("T", x_2d.dtype)],
             grid=(n_tgs * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
@@ -6437,9 +6755,10 @@ def gather_qmm_l5_grouped(
             relaxed=plan.relaxed,
             bk_padded=plan.bk_padded,
             dual_grid=dg,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             grid=(n_tgs * threads, max_tiles, 1),
             threadgroup=(threads, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
@@ -6450,18 +6769,25 @@ def gather_qmm_l5_grouped(
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_l5_mma_kernel(
-            "grouped", eff_bt, bn, box_bits, symmetric, use_subgain, x_2d.dtype, use_explicit_lhs, dual_grid=dg
+            "grouped",
+            eff_bt,
+            bn,
+            box_bits,
+            symmetric,
+            use_subgain,
+            x_2d.dtype,
+            use_explicit_lhs,
+            dual_grid=dg,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, fused_3d, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             grid=(n_tgs * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
 
-    if inv_order is not None:
-        out_flat = out_flat[inv_order]
     return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
 
@@ -6908,6 +7234,8 @@ class L5ExpertProjection(nn.Module):
         *,
         sorted_indices: bool = True,
         backend: str | None = None,
+        precomputed_tiles: tuple[mx.array, mx.array, int, int] | None = None,
+        out_order: mx.array | None = None,
     ) -> mx.array:
         """Execute grouped-expert tiled `gather_qmm_l5_grouped` (Apple10 NAX or simdgroup)."""
         return gather_qmm_l5_grouped(
@@ -6921,6 +7249,8 @@ class L5ExpertProjection(nn.Module):
             dual_grid=self.dual_grid,
             sorted_indices=sorted_indices,
             backend=self.backend if backend is None else backend,
+            precomputed_tiles=precomputed_tiles,
+            out_order=out_order,
         )
 
     def __call__(
@@ -7101,6 +7431,55 @@ class FastL5SwitchGLUAdapter(nn.Module):
             return False
         return True
 
+    def _forward_grouped_unsorted(
+        self, x_rot: mx.array, experts: mx.array, m_tasks: int, top_k: int
+    ) -> mx.array:
+        """Execute grouped gate_up -> act -> down with single hoisted tile_meta & epilogue scatter."""
+        flat_exp = experts.reshape(-1)
+        order = mx.argsort(flat_exp).astype(mx.uint32)
+        rhs = flat_exp[order].astype(mx.uint32)
+        lhs = (order // top_k).astype(mx.uint32)
+
+        e_gu = int(getattr(self.gate_up_proj, "num_experts", 0))
+        e_dn = int(getattr(self.down_proj, "num_experts", 0))
+        shared_tiles: tuple[mx.array, mx.array, int, int] | None = None
+        if e_gu > 0:
+            eff_be = resolve_l5_grouped_backend(self.backend, x_rot.dtype)
+            avg_per_exp = float(m_tasks) / float(max(e_gu, 1))
+            use_sparse_lut = _should_use_l5_sparse_grouped_lut(
+                int(self.gate_up_proj.box_bits), x_rot.dtype
+            )
+            _mode, eff_bt = _select_l5_grouped_tile_mode(
+                b_tile=None,
+                avg_per_exp=avg_per_exp,
+                eff_backend=eff_be,
+                use_sparse_lut=use_sparse_lut,
+            )
+            t_meta, t_cnt, max_t = e8_build_sorted_tiles(
+                rhs, num_experts=e_gu, b_tile=eff_bt
+            )
+            shared_tiles = (t_meta, t_cnt, max_t, eff_bt)
+
+        gu = self.gate_up_proj.forward_rotated_grouped(
+            x_rot,
+            lhs,
+            rhs,
+            sorted_indices=True,
+            backend=self.backend,
+            precomputed_tiles=shared_tiles,
+        )
+        h_rot = self._swiglu_rot(gu)
+        down_2d = self.down_proj.forward_rotated_grouped(
+            h_rot,
+            None,
+            rhs,
+            sorted_indices=True,
+            backend=self.backend,
+            precomputed_tiles=shared_tiles if e_dn == e_gu else None,
+            out_order=order,
+        )
+        return down_2d
+
     def forward_sorted(
         self, x: mx.array, experts: mx.array
     ) -> tuple[mx.array, mx.array]:
@@ -7129,18 +7508,8 @@ class FastL5SwitchGLUAdapter(nn.Module):
             inv_order = _get_lhs_repeat(m_tasks, 1)
             return down_2d[:, None, :], inv_order
 
-        flat_exp = experts.reshape(-1)
-        order = mx.argsort(flat_exp)
-        rhs = flat_exp[order].astype(mx.uint32)
-        lhs = (order // top_k).astype(mx.uint32)
-        gu = self.gate_up_proj.forward_rotated_grouped(
-            x_rot, lhs, rhs, sorted_indices=True, backend=self.backend
-        )
-        h_rot = self._swiglu_rot(gu)
-        down_2d = self.down_proj.forward_rotated_grouped(
-            h_rot, None, rhs, sorted_indices=True, backend=self.backend
-        )
-        inv_order = mx.argsort(order).astype(mx.uint32)
+        down_2d = self._forward_grouped_unsorted(x_rot, experts, m_tasks, top_k)
+        inv_order = _get_lhs_repeat(m_tasks, 1)
         return down_2d[:, None, :], inv_order
 
     def __call__(
@@ -7184,8 +7553,9 @@ class FastL5SwitchGLUAdapter(nn.Module):
                 down_2d = self.down_proj.forward_rotated(h_rot_2d, None, rhs_1d)
                 y = down_2d.reshape(*experts.shape, self.down_proj.out_dim)
             else:
-                down, inv_order = self.forward_sorted(x_2d, exp_2d)
-                y = down[inv_order].reshape(*experts.shape, self.down_proj.out_dim)
+                x_rot = self._transform_gu_input(x_2d)
+                down_2d = self._forward_grouped_unsorted(x_rot, exp_2d, m_tasks, k_top)
+                y = down_2d.reshape(*experts.shape, self.down_proj.out_dim)
 
         if top_k_weights is not None:
             return (

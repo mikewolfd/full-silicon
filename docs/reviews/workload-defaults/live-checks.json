@@ -1,0 +1,1120 @@
+{
+  "as_of": "2026-12-12",
+  "scope": "Untimed functional probes on M4 Pro 48 GB, macOS 26.6, Python 3.13.14, MLX and mlx-metal 0.32.4, llguidance 1.9.1. Fresh process per group. One problem per route. A status code describes the response. A successful job can contain HTTP errors.",
+  "git_head_with_local_changes": "958b6d52c25b",
+  "input_snapshot_sha256": "1f0d23cb222cf9adac799e6c7b6d5eeaca5118cbc8d3a9b18eba1c027e64fb6f",
+  "frozen_primary": {
+    "primary_saved_utc": "2026-12-12T13:11:33.810805+00:00",
+    "files": {
+      "checks.json": "e7a20be4616b6534a457b8772c4266bd2ef5a5bc50a0eeb3ead0050d2b4206d2",
+      "primary.md": "63521b5e6238599bf5c755c9aa0053d55b4fa72803657e127c4188221124e998",
+      "scenario-model-matrix.csv": "ea3a59cf2c55fbe6d0a4a9ef87dfc98e9192108a65a7611918cf1ab2adb2689f"
+    }
+  },
+  "protocol": {
+    "http": "Start UnifiedModelGateway on an ephemeral loopback port with one built-in spec and enable_batches=False. POST /v1/chat/completions, one user message, no history, max_tokens=32, temperature=0.0. Read the entire response including SSE events. Capture only presence of reasoning fields. A choice run uses plain and constrained non-stream, plain and constrained stream, then plain with speculative=false. Warmup override replaces only the Qwen3 spec's factory_kwargs.warmup with true. Plain-suffix runs change request order and add stop=['NANA'].",
+    "prompt": "Reply with exactly the uppercase word BANANA. No other words or punctuation.",
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "out",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "ok",
+                "blue"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "control": "Groups lacking 'choice' in their name fix the enum to just ['ok']. Such a schema can force the complete response. The tool case supplied an inert lookup_color(code: integer) definition. No tool was executed.",
+    "direct": "Instantiate the same catalog factory in one process. Submit the same messages, optional two-choice schema and generation controls to generate_batch on the loading thread and a newly created thread in sequence. Cold means the first generation uses the new thread. Warm means fresh load with main-thread generation first, followed by the real rolling adapter using two slots. The Qwen4 cold rolling attempt followed earlier failures. Its location label names the attempted step, and only the warm group had a successful warmup.",
+    "edit": "Correct the typo brigt to bright. Return only the corrected sentence: The brigt lantern stands by the lighthouse above the rocky shore.",
+    "edit_settings": "One item, max_tokens=32. Gemma uses CLI parser + _make_engine with the requested flags or the gateway constructor settings, then generate_batch. Qwen3 uses the catalog constructor. This fixed input checks dispatch, including a writing-preset negative control. It does not test writing quality.",
+    "embeddings": "POST /v1/embeddings with the single string 'When is the next lighthouse inspection?'. Compare no prefix, add_query_prefix=true and, for PPLX, add_document_prefix=true. Also try EmbeddingGemma with dimensions=512. Cosines describe a single input.",
+    "ocr": "Run fast-ocr run through cli.main with --json, --max-tokens 384, requested backend, named scenario and default 300 dpi. One 318 by 205 point PDF bearing a ruled 3-column ledger. Rows are Glass lens / 0007 / 12, Wick / 0012 / 6 and Brass cap / 0100 / 3. Test for exact code retention and table markup.",
+    "routing": "Reconciliation CPU checks on the frozen tree. Use _prepare_openai_chat_request for a single lookup_color tool and optional sampling/session fields. Use _filter_supported_kwargs to distinguish named parameters from pass-through. Pass the OCR stub through the forced Ovis path. Give format_ragtruth_prompt the text FIRST, 6000 x characters, UNIQUE-MIDDLE, 6000 y characters and LAST."
+  },
+  "routing_probes": {
+    "gpt_oss_cli": {
+      "default": {
+        "suffix_speculative": null,
+        "vocab_out": 131072
+      },
+      "--suffix-speculative": {
+        "suffix_speculative": true,
+        "vocab_out": 131072
+      },
+      "--no-suffix-speculative": {
+        "suffix_speculative": false,
+        "vocab_out": 131072
+      },
+      "--vocab-out 0": {
+        "suffix_speculative": null,
+        "vocab_out": null
+      }
+    },
+    "gpt_oss_python_vocab_out": null,
+    "chat_preparation": {
+      "subprocess_manager": {
+        "tool_in_system_message": true,
+        "explicitly_declared": [
+          "session_id"
+        ],
+        "after_keyword_filter": [
+          "top_k",
+          "stop",
+          "repetition_penalty",
+          "session_id"
+        ]
+      },
+      "gemma4": {
+        "tool_in_system_message": true,
+        "explicitly_declared": [
+          "session_id"
+        ],
+        "after_keyword_filter": [
+          "session_id"
+        ]
+      },
+      "qwen3": {
+        "tool_in_system_message": true,
+        "explicitly_declared": [
+          "session_id"
+        ],
+        "after_keyword_filter": [
+          "top_k",
+          "stop",
+          "repetition_penalty",
+          "session_id"
+        ]
+      },
+      "qwen4": {
+        "tool_in_system_message": false,
+        "explicitly_declared": [
+          "tools"
+        ],
+        "after_keyword_filter": [
+          "tools"
+        ]
+      },
+      "gpt-oss": {
+        "tool_in_system_message": true,
+        "explicitly_declared": [],
+        "after_keyword_filter": []
+      }
+    },
+    "grounding_context_survives": {
+      "FIRST": true,
+      "UNIQUE-MIDDLE": false,
+      "LAST": true,
+      "[...truncated...]": true
+    },
+    "ocr_ovis_stub": {
+      "format": "text",
+      "prompt_requests_markdown": true,
+      "text": "<table><tr><td>004</td></tr></table>"
+    }
+  },
+  "cases": {
+    "gemma": {
+      "worker_job": "job-2e10678ce3ba",
+      "observations": [
+        {
+          "case": "cli_constructor",
+          "finish": "stop",
+          "learned_drafter_loaded": false,
+          "model": "google/gemma-4-E2B-it",
+          "output": "The bright lantern stands by the lighthouse above the rocky shore.",
+          "stats": {
+            "spec_verify_calls": 2,
+            "speculative": true,
+            "speculative_backend": "session_suffix_linear"
+          }
+        },
+        {
+          "case": "--scenario editing-revision",
+          "finish": "stop",
+          "learned_drafter_loaded": false,
+          "model": "google/gemma-4-E2B-it",
+          "output": "The bright lantern stands by the lighthouse above the rocky shore.",
+          "stats": {
+            "spec_verify_calls": 2,
+            "speculative": true,
+            "speculative_backend": "session_suffix_linear"
+          }
+        },
+        {
+          "case": "--scenario original-writing",
+          "finish": "stop",
+          "learned_drafter_loaded": false,
+          "model": "google/gemma-4-E2B-it",
+          "output": "The bright lantern stands by the lighthouse above the rocky shore.",
+          "stats": {
+            "speculative": false
+          }
+        },
+        {
+          "case": "gateway_constructor",
+          "finish": "stop",
+          "learned_drafter_loaded": true,
+          "model": "google/gemma-4-E2B-it",
+          "output": "The bright lantern stands by the lighthouse above the rocky shore.",
+          "stats": {
+            "speculative": true,
+            "speculative_backend": "mtp"
+          }
+        }
+      ]
+    },
+    "qwen3": {
+      "worker_job": "job-c4bad484e897",
+      "observations": [
+        {
+          "case": "default",
+          "finish": "stop",
+          "learned_drafter_loaded": false,
+          "model": "4d4b423e71999777417dd587f429c9ad06e15dc0",
+          "output": "The bright lantern stands by the lighthouse above the rocky shore.",
+          "stats": {
+            "decode_path": "sequential",
+            "spec_verify_calls": 2,
+            "speculative": true,
+            "speculative_backend": "session_suffix_linear",
+            "total_draft_accepted": 8,
+            "total_draft_proposed": 8
+          }
+        },
+        {
+          "step": "construct local rolling adapter after successful edit",
+          "error": "FastQwen3Engine did not expose the rolling slot primitives required by build_rolling_slot_backend",
+          "exit_code": 1
+        }
+      ]
+    },
+    "http-gemma4_choice": {
+      "worker_job": "job-18106634aeeb",
+      "observations": [
+        {
+          "model": "gemma4",
+          "case": "plain",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "gemma4",
+          "case": "schema",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "gemma4",
+          "case": "plain",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 2,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "gemma4",
+          "case": "schema",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 1,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "gemma4",
+          "case": "plain_no_draft",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        }
+      ]
+    },
+    "http-qwen3_choice": {
+      "worker_job": "job-6702bd5011c5",
+      "observations": [
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "plain_no_draft",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        }
+      ]
+    },
+    "http-qwen4_choice": {
+      "worker_job": "job-f87c71ed135a",
+      "observations": [
+        {
+          "model": "qwen4",
+          "case": "plain",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        },
+        {
+          "model": "qwen4",
+          "case": "schema",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        },
+        {
+          "model": "qwen4",
+          "case": "plain",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        },
+        {
+          "model": "qwen4",
+          "case": "schema",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(gpu, 2) in current thread."
+        },
+        {
+          "model": "qwen4",
+          "case": "plain_no_draft",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        }
+      ]
+    },
+    "http-gpt-oss_choice": {
+      "worker_job": "job-57c469c53beb",
+      "observations": [
+        {
+          "model": "gpt-oss",
+          "case": "plain",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": true,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "gpt-oss",
+          "case": "schema",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{ \"code\":\"blue\"}",
+          "valid": true
+        },
+        {
+          "model": "gpt-oss",
+          "case": "plain",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 2,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "gpt-oss",
+          "case": "schema",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 5,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{ \"code\":\"blue\"}",
+          "valid": true
+        },
+        {
+          "model": "gpt-oss",
+          "case": "plain_no_draft",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": true,
+          "finish": "stop",
+          "output": "BANANA"
+        }
+      ]
+    },
+    "http-qwen3": {
+      "worker_job": "job-e075b49255c9",
+      "observations": [
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 1,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "stop",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        }
+      ]
+    },
+    "http-qwen3_plain": {
+      "worker_job": "job-8ac95b1da061",
+      "observations": [
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "stop",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        },
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(cpu, 0) in current thread."
+        }
+      ]
+    },
+    "http-qwen4": {
+      "worker_job": "job-f437b6bb96bd",
+      "observations": [
+        {
+          "model": "qwen4",
+          "case": "schema",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "case": "schema",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        },
+        {
+          "model": "qwen4",
+          "case": "plain",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        },
+        {
+          "model": "qwen4",
+          "case": "plain",
+          "stream": true,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        },
+        {
+          "model": "qwen4",
+          "case": "tool",
+          "stream": false,
+          "status": 500,
+          "error": "There is no Stream(gpu, 0) in current thread."
+        }
+      ]
+    },
+    "qwen3_direct": {
+      "worker_job": "job-dd6e6b072443",
+      "observations": [
+        {
+          "model": "qwen3",
+          "supports_rolling": false,
+          "callable_head": false,
+          "model_ref": "4d4b423e71999777417dd587f429c9ad06e15dc0"
+        },
+        {
+          "model": "qwen3",
+          "location": "main",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "other",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "main",
+          "schema": true,
+          "output": "{\"code\": \"ok\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "other",
+          "schema": true,
+          "output": "{\"code\": \"ok\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "main_recheck",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        }
+      ]
+    },
+    "qwen3_cold": {
+      "worker_job": "job-68c89a65847d",
+      "observations": [
+        {
+          "model": "qwen3",
+          "supports_rolling": false,
+          "callable_head": false,
+          "model_ref": "4d4b423e71999777417dd587f429c9ad06e15dc0"
+        },
+        {
+          "model": "qwen3",
+          "location": "other_first",
+          "schema": false,
+          "error": "There is no Stream(cpu, 0) in current thread.",
+          "trace": [
+            "engine.py:4223:generate_batch",
+            "engine.py:3474:_decode_single",
+            "engine.py:2346:_iter_decode_single",
+            "engine.py:1712:_select_tokens_from_hidden",
+            "engine.py:1524:_project_needed_rows"
+          ]
+        },
+        {
+          "model": "qwen3",
+          "location": "main",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "other",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "main",
+          "schema": true,
+          "output": "{\"code\": \"ok\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "other",
+          "schema": true,
+          "output": "{\"code\": \"ok\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "location": "main_recheck",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        }
+      ]
+    },
+    "qwen4_direct": {
+      "worker_job": "job-1514a63317c6",
+      "observations": [
+        {
+          "model": "qwen4",
+          "supports_rolling": true,
+          "callable_head": true,
+          "model_ref": "1818a053e7a73515b84be7661dd628c4db7e375f"
+        },
+        {
+          "model": "qwen4",
+          "location": "main",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "other",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "main",
+          "schema": true,
+          "output": "{\"code\": \"blue\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "other",
+          "schema": true,
+          "output": "{\"code\": \"blue\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "main_recheck",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        }
+      ]
+    },
+    "qwen4_cold": {
+      "worker_job": "job-3e520e550f13",
+      "observations": [
+        {
+          "model": "qwen4",
+          "supports_rolling": true,
+          "callable_head": true,
+          "model_ref": "1818a053e7a73515b84be7661dd628c4db7e375f"
+        },
+        {
+          "model": "qwen4",
+          "location": "other_first",
+          "schema": false,
+          "error": "There is no Stream(gpu, 0) in current thread.",
+          "trace": [
+            "engine.py:3015:generate_batch",
+            "rolling.py:2499:generate_batch",
+            "rolling.py:1902:_run_pass",
+            "rolling.py:1315:_prefill_window",
+            "model.py:3131:forward_streams"
+          ]
+        },
+        {
+          "model": "qwen4",
+          "location": "main",
+          "schema": false,
+          "error": "There is no Stream(gpu, 2) in current thread.",
+          "trace": [
+            "engine.py:3015:generate_batch",
+            "rolling.py:2499:generate_batch",
+            "rolling.py:1902:_run_pass",
+            "rolling.py:1315:_prefill_window",
+            "model.py:3131:forward_streams"
+          ]
+        },
+        {
+          "model": "qwen4",
+          "location": "other",
+          "schema": false,
+          "error": "There is no Stream(gpu, 2) in current thread.",
+          "trace": [
+            "engine.py:3015:generate_batch",
+            "rolling.py:2499:generate_batch",
+            "rolling.py:1902:_run_pass",
+            "rolling.py:1315:_prefill_window",
+            "model.py:3131:forward_streams"
+          ]
+        },
+        {
+          "model": "qwen4",
+          "location": "main",
+          "schema": true,
+          "error": "There is no Stream(gpu, 2) in current thread.",
+          "trace": [
+            "engine.py:3015:generate_batch",
+            "rolling.py:2499:generate_batch",
+            "rolling.py:1902:_run_pass",
+            "rolling.py:1315:_prefill_window",
+            "model.py:3131:forward_streams"
+          ]
+        },
+        {
+          "model": "qwen4",
+          "location": "other",
+          "schema": true,
+          "error": "There is no Stream(gpu, 2) in current thread.",
+          "trace": [
+            "engine.py:3015:generate_batch",
+            "rolling.py:2499:generate_batch",
+            "rolling.py:1902:_run_pass",
+            "rolling.py:1315:_prefill_window",
+            "model.py:3131:forward_streams"
+          ]
+        },
+        {
+          "model": "qwen4",
+          "location": "main_recheck",
+          "schema": false,
+          "error": "There is no Stream(gpu, 2) in current thread.",
+          "trace": [
+            "engine.py:3015:generate_batch",
+            "rolling.py:2499:generate_batch",
+            "rolling.py:1902:_run_pass",
+            "rolling.py:1315:_prefill_window",
+            "model.py:3131:forward_streams"
+          ]
+        },
+        {
+          "model": "qwen4",
+          "location": "warmed_rolling",
+          "error": "There is no Stream(gpu, 2) in current thread."
+        }
+      ]
+    },
+    "qwen4_warm": {
+      "worker_job": "job-b1a3efbcdfff",
+      "observations": [
+        {
+          "model": "qwen4",
+          "supports_rolling": true,
+          "callable_head": true,
+          "model_ref": "1818a053e7a73515b84be7661dd628c4db7e375f"
+        },
+        {
+          "model": "qwen4",
+          "location": "main",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "other",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "main",
+          "schema": true,
+          "output": "{\"code\": \"blue\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "other",
+          "schema": true,
+          "output": "{\"code\": \"blue\"}",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "main_recheck",
+          "schema": false,
+          "output": "BANANA",
+          "finish": "stop",
+          "valid": true
+        },
+        {
+          "model": "qwen4",
+          "location": "warmed_rolling",
+          "error": "[quantized_matmul] Last dimension of first input with shape (..., 8192) does not match the expanded quantized matrix (2048, 248080) computed"
+        }
+      ]
+    },
+    "http-qwen3_warmup_choice": {
+      "worker_job": "job-b7e12f2499f3",
+      "observations": [
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 1,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 1,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "case": "plain_no_draft",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        }
+      ]
+    },
+    "http-qwen3_warmup_plain": {
+      "worker_job": "job-38f3ab0d058b",
+      "observations": [
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": true,
+          "status": 200,
+          "content_chunks": 1,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "qwen3",
+          "case": "stop",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        },
+        {
+          "model": "qwen3",
+          "case": "schema",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "{\"code\": \"ok\"}",
+          "valid": true
+        },
+        {
+          "model": "qwen3",
+          "case": "plain",
+          "stream": false,
+          "status": 200,
+          "reasoning_visible": false,
+          "finish": "stop",
+          "output": "BANANA"
+        }
+      ]
+    },
+    "bge-small": {
+      "worker_job": "job-2a0a007382b1",
+      "observations": [
+        {
+          "model": "bge-small",
+          "case": "default",
+          "status": 200,
+          "dim": 384,
+          "norm": 1,
+          "prompt_tokens": 9,
+          "cosine_to_default": 1
+        },
+        {
+          "model": "bge-small",
+          "case": "query_prefix",
+          "status": 200,
+          "dim": 384,
+          "norm": 1,
+          "prompt_tokens": 17,
+          "cosine_to_default": 0.97193
+        }
+      ]
+    },
+    "embeddinggemma-2": {
+      "worker_job": "job-88a8eddfc151",
+      "observations": [
+        {
+          "model": "embeddinggemma-2",
+          "case": "default",
+          "status": 200,
+          "dim": 768,
+          "norm": 1,
+          "prompt_tokens": 9,
+          "cosine_to_default": 1
+        },
+        {
+          "model": "embeddinggemma-2",
+          "case": "query_prefix",
+          "status": 200,
+          "dim": 768,
+          "norm": 1,
+          "prompt_tokens": 16,
+          "cosine_to_default": 0.923311
+        },
+        {
+          "model": "embeddinggemma-2",
+          "case": "reduced",
+          "status": 200,
+          "dim": 512,
+          "norm": 1,
+          "prompt_tokens": 9
+        }
+      ]
+    },
+    "pplx": {
+      "worker_job": "job-94431efc65be",
+      "observations": [
+        {
+          "model": "pplx",
+          "case": "default",
+          "status": 200,
+          "dim": 1024,
+          "norm": 1,
+          "prompt_tokens": 8,
+          "cosine_to_default": 1
+        },
+        {
+          "model": "pplx",
+          "case": "query_prefix",
+          "status": 200,
+          "dim": 1024,
+          "norm": 1,
+          "prompt_tokens": 9,
+          "cosine_to_default": 0.828525
+        },
+        {
+          "model": "pplx",
+          "case": "document_prefix",
+          "status": 200,
+          "dim": 1024,
+          "norm": 1,
+          "prompt_tokens": 10,
+          "cosine_to_default": 0.604197
+        }
+      ]
+    },
+    "ovis": {
+      "worker_job": "job-7e20f445e3e4",
+      "observations": [
+        {
+          "requested": "ovis",
+          "scenario": "verbatim-transcription",
+          "backend": "ovis:ovisocr3_x4v",
+          "format": "text",
+          "finish": "stop",
+          "text": "Lamp supply ledger\n\n<table border=\"1\"><tr><td>Description</td><td>Code</td><td>Quantity</td></tr><tr><td>Glass lens</td><td>0007</td><td>12</td></tr><tr><td>Wick</td><td>0012</td><td>6</td></tr><tr><td>Brass cap</td><td>0100</td><td>3</td></tr></table>",
+          "html": true,
+          "literal_codes": [
+            true,
+            true,
+            true
+          ]
+        },
+        {
+          "requested": "ovis",
+          "scenario": "layout-conversion",
+          "backend": "ovis:ovisocr3_x4v",
+          "format": "markdown",
+          "finish": "stop",
+          "text": "Lamp supply ledger\n\n| Description | Code | Quantity |\n| --- | --- | ---: |\n| Glass lens | 0007 | 12 |\n| Wick | 0012 | 6 |\n| Brass cap | 0100 | 3 |",
+          "html": false,
+          "literal_codes": [
+            true,
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    "apple-vision": {
+      "worker_job": "job-88c81f6ff470",
+      "observations": [
+        {
+          "requested": "apple-vision",
+          "scenario": "verbatim-transcription",
+          "backend": "apple-vision:accurate:b1",
+          "format": "text",
+          "finish": "stop",
+          "text": "Lamp supply ledger\nDescription\nGlass lens\nWick\nBrass cap\nCode\n0007\n0012\n0100\nQuantity\n12\n6\n3",
+          "html": false,
+          "literal_codes": [
+            true,
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    "auto": {
+      "worker_job": "job-f9b9b554a221",
+      "observations": [
+        {
+          "requested": "auto",
+          "scenario": "verbatim-transcription",
+          "backend": "ovis:ovisocr3_x4v",
+          "format": "text",
+          "finish": "stop",
+          "text": "Lamp supply ledger\n\n<table border=\"1\"><tr><td>Description</td><td>Code</td><td>Quantity</td></tr><tr><td>Glass lens</td><td>0007</td><td>12</td></tr><tr><td>Wick</td><td>0012</td><td>6</td></tr><tr><td>Brass cap</td><td>0100</td><td>3</td></tr></table>",
+          "html": true,
+          "literal_codes": [
+            true,
+            true,
+            true
+          ]
+        },
+        {
+          "requested": "auto",
+          "scenario": "layout-conversion",
+          "backend": "ovis:ovisocr3_x4v",
+          "format": "markdown",
+          "finish": "stop",
+          "text": "Lamp supply ledger\n\n| Description | Code | Quantity |\n| --- | --- | ---: |\n| Glass lens | 0007 | 12 |\n| Wick | 0012 | 6 |\n| Brass cap | 0100 | 3 |",
+          "html": false,
+          "literal_codes": [
+            true,
+            true,
+            true
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,128 @@
+{
+  "dataset": "fiqa_eg2",
+  "documents": 20000,
+  "queries": 128,
+  "dimensions": 512,
+  "code_and_metadata_bytes_per_vector": {
+    "e8q": 36,
+    "binary_int8": 578
+  },
+  "shared_rerank_bytes_per_vector": 1024,
+  "target": 0.99,
+  "calibration": {
+    "e8q": [
+      [
+        10,
+        0.53671875
+      ],
+      [
+        16,
+        0.66015625
+      ],
+      [
+        32,
+        0.81953125
+      ],
+      [
+        64,
+        0.92109375
+      ],
+      [
+        128,
+        0.96796875
+      ],
+      [
+        256,
+        0.99140625
+      ]
+    ],
+    "binary_int8": [
+      [
+        10,
+        0.45625
+      ],
+      [
+        16,
+        0.57109375
+      ],
+      [
+        32,
+        0.70703125
+      ],
+      [
+        64,
+        0.840625
+      ],
+      [
+        128,
+        0.9171875
+      ],
+      [
+        256,
+        0.9640625
+      ],
+      [
+        512,
+        0.9828125
+      ],
+      [
+        1024,
+        0.99296875
+      ]
+    ]
+  },
+  "rounds": {
+    "1": [
+      {
+        "e8q_ms_per_query": 0.31804264062884613,
+        "binary_int8_ms_per_query": 0.16573860936830442,
+        "e8q_throughput_over_binary_int8": 0.521120718406185
+      },
+      {
+        "e8q_ms_per_query": 0.2996975859446138,
+        "binary_int8_ms_per_query": 0.1592477187557506,
+        "e8q_throughput_over_binary_int8": 0.5313613663380682
+      },
+      {
+        "e8q_ms_per_query": 0.2982057343672295,
+        "binary_int8_ms_per_query": 0.15065722656970593,
+        "e8q_throughput_over_binary_int8": 0.5052123725567833
+      }
+    ],
+    "4": [
+      {
+        "e8q_ms_per_query": 0.2180071562492003,
+        "binary_int8_ms_per_query": 0.06980663280842236,
+        "e8q_throughput_over_binary_int8": 0.32020340070225756
+      },
+      {
+        "e8q_ms_per_query": 0.19546354687349776,
+        "binary_int8_ms_per_query": 0.055702476558394665,
+        "e8q_throughput_over_binary_int8": 0.28497629071698366
+      },
+      {
+        "e8q_ms_per_query": 0.20215103906195964,
+        "binary_int8_ms_per_query": 0.06672363282689275,
+        "e8q_throughput_over_binary_int8": 0.33006821600576514
+      }
+    ],
+    "16": [
+      {
+        "e8q_ms_per_query": 0.1730891875126872,
+        "binary_int8_ms_per_query": 0.032159179681912065,
+        "e8q_throughput_over_binary_int8": 0.1857954280336248
+      },
+      {
+        "e8q_ms_per_query": 0.16939225781698042,
+        "binary_int8_ms_per_query": 0.03368132030345805,
+        "e8q_throughput_over_binary_int8": 0.19883624397904287
+      },
+      {
+        "e8q_ms_per_query": 0.1735039062538135,
+        "binary_int8_ms_per_query": 0.031181640622435225,
+        "e8q_throughput_over_binary_int8": 0.17971722536794396
+      }
+    ]
+  },
+  "max_abs_float_lut_error": 0.0006992220878601074
+}

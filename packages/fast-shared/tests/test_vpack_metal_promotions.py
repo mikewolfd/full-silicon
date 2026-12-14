@@ -407,7 +407,13 @@ def test_chimera_uma_dense_zero_mlx_buffer_and_bit_exact_scores(
     # Exercise B=1, B=16, and B=132 (triggers 2-microbatch GPU/CPU pipelining!)
     for q_sub in (queries[0], queries[:16], queries):
         ids_ch, sc_ch = idx.search_dense(
-            q_sub, k=10, rerank_top_r=64, use_metal=True, rerank_on_cpu=True, mma_escape=False
+            q_sub,
+            k=10,
+            rerank_top_r=64,
+            use_metal=True,
+            rerank_on_cpu=True,
+            mma_escape=False,
+            query_cone_proj="off",
         )
         assert "rerank_fp16" not in idx._mlx_cache, f"rerank_fp16 leaked into _mlx_cache for {codec}"
 

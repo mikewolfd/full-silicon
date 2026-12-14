@@ -7,7 +7,7 @@ This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean
 - **Axioms:** strictly `[propext, Classical.choice, Quot.sound]` across all 9 Paper #3 theorems (`0 sorry`, `0 admit`, `0 native_decide`, `0 Lean.ofReduceBool`, `0` custom axioms).
 - **Spec-to-Proof Match:** 100% alpha-equivalent raw Lean kernel `Expr` + identical `levelParams` between frozen `Thm4D1Spec.lean` and `Thm4D1Proofs.lean`.
 - **Independent Kernel Verification:** `lake env leanchecker Thm4D1Proofs` **PASS** and `lake env leanchecker-paranoid Thm4D1Proofs` **PASS**.
-- **Vacuity & Blind-Referee Audits:** `29/29` opaque-conclusion vacuity probes **PASS**; fresh-context comment-stripped blind referee verdict **ACCEPT** (`0 P0`, `0 P1`). See `verify/AUDIT_4LAYER_RECEIPT.md` and `verify/BLIND_REFEREE_REPORT.md`.
+- **Vacuity & Blind-Referee Audits:** `29/29` opaque-conclusion vacuity probes **PASS**; fresh-context comment-stripped blind referee verdict **`PASS WITH SCOPE NOTES`** (`0 P0`, `0 P1`; see `verify/AUDIT_4LAYER_RECEIPT.md`, `verify/BLIND_REFEREE_REPORT.md`, and the 3-tier Scope Card in `../../main.tex` Appendix D).
 
 ## Paper #3 Theorem Inventory (9 Frozen Theorems)
 

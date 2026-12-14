@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 LEAN_DIR = Path(__file__).resolve().parent
-_REPO_AUDIT = LEAN_DIR.parent.parent / "packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py"
+_REPO_AUDIT = LEAN_DIR.parent.parent.parent.parent / "packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py"
 AUDIT = _REPO_AUDIT if _REPO_AUDIT.exists() else Path.home() / ".agents/skills/frontier-math-prover/scripts/audit_lean_proof.py"
 STRIP_DIR = LEAN_DIR / "stripped"
 OUT_JSON = LEAN_DIR / "verify_paper6_zador_receipt.json"
@@ -132,45 +132,56 @@ def build_batched_vacuity_file(proofs_path: Path, thms: list[str]) -> tuple[str,
     inserts: list[tuple[int, str, str]] = []
     for t in thms:
         info = decls[t]
-        chunk = clean[int(info["start"]) : int(info["end"])]
+        sig_end_abs = info["sig_end_abs"]
+        if sig_end_abs is None:
+            raise ValueError(f"Could not locate `:=` for `{t}`")
+        start = int(info["start"])
+        end = int(info["end"])
+        sig = clean[start:int(sig_end_abs)]
+        body = clean[int(sig_end_abs):end]
+
+        # Locate the top-level `:` separating binders from the return type
         depth = 0
         colon_pos = None
         i = 0
-        while i < len(chunk):
-            c = chunk[i]
+        while i < len(sig):
+            c = sig[i]
             if c in "([{":
                 depth += 1
             elif c in ")]}":
                 depth = max(0, depth - 1)
-            elif depth == 0 and c == ":" and (i + 1 >= len(chunk) or chunk[i + 1] != "="):
+            elif depth == 0 and c == ":" and (i + 1 >= len(sig) or sig[i + 1] != "="):
                 colon_pos = i
                 break
             i += 1
         if colon_pos is None:
-            raise ValueError(f"Could not find `:` in {t}")
-        m_by = re.search(r":=\s*by\b", chunk[colon_pos + 1 :])
-        if m_by:
-            assign_pos = colon_pos + 1 + m_by.start()
-        else:
-            depth = 0
-            assign_pos = None
-            j = colon_pos + 1
-            while j < len(chunk):
-                c = chunk[j]
-                if c in "([{":
-                    depth += 1
-                elif c in ")]}":
-                    depth = max(0, depth - 1)
-                elif depth == 0 and chunk[j : j + 2] == ":=":
-                    assign_pos = j
-                    break
-                j += 1
-            if assign_pos is None:
-                raise ValueError(f"Could not find `:=` in {t}")
-        header = re.sub(rf"\btheorem\s+{re.escape(t)}\b", f"theorem _vac_{t}", chunk[: colon_pos + 1], count=1)
-        body = chunk[assign_pos:]
-        vac_decl = f"\n{header} _AuditVacQ {body}\n"
-        inserts.append((int(info["end"]), t, vac_decl))
+            raise ValueError(f"Could not locate top-level return-type `:` for `{t}`")
+
+        # Preserve outer top-level `∀ ...,` and `H →` prefixes before substituting `_AuditVacQ`
+        # (matching `audit_lean_proof.py:build_vacuity_probe`).
+        ret_type = sig[colon_pos + 1 :]
+        replace_offset = 0
+        depth = 0
+        k = 0
+        while k < len(ret_type):
+            c = ret_type[k]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if c == "→":
+                    replace_offset = k + 1
+                elif ret_type[k : k + 2] == "->":
+                    replace_offset = k + 2
+                    k += 1
+                elif c == "," and re.search(r"(?:∀|\bforall\b)", ret_type[replace_offset:k]):
+                    replace_offset = k + 1
+            k += 1
+
+        header = re.sub(rf"\btheorem\s+{re.escape(t)}\b", f"theorem _vac_{t}", sig[: colon_pos + 1], count=1)
+        vac_decl = f"\n{header}{ret_type[:replace_offset]} _AuditVacQ {body}\n"
+        inserts.append((end, t, vac_decl))
 
     inserts.sort(key=lambda x: x[0])
     out_parts: list[str] = []

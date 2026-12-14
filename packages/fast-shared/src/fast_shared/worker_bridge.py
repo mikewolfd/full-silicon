@@ -677,29 +677,15 @@ def _execute_chunk(engine: Any, payload: dict) -> dict:
     if kind not in ("chat", "completions"):
         raise ValueError(f"Unsupported batch chunk kind: {kind!r}")
 
-    from fast_shared.server import _filter_supported_kwargs, _fn_has_explicit_kwarg
+    from fast_shared.server import _prepare_generation_batch
+    from fast_shared.serving_options import check_requirements
 
     prompts = list(payload.get("prompts") or [])
     gen_kwargs = dict(payload.get("gen_kwargs") or {})
+    check_requirements(gen_kwargs)
     gb_fn = getattr(engine, "generate_batch", None)
-    raw_tools = gen_kwargs.get("tools")
-    if isinstance(raw_tools, list) and raw_tools and not _fn_has_explicit_kwarg(gb_fn, "tools"):
-        tool_block = "Available tools (JSON schema):\n" + json.dumps(raw_tools, ensure_ascii=False, sort_keys=True)
-        injected: list[Any] = []
-        for p in prompts:
-            if isinstance(p, list):
-                msgs = [dict(m) if isinstance(m, Mapping) else m for m in p]
-                if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
-                    msgs[0]["content"] = (msgs[0]["content"] + "\n\n" + tool_block).strip()
-                else:
-                    msgs.insert(0, {"role": "system", "content": tool_block})
-                injected.append(msgs)
-            else:
-                injected.append(p)
-        prompts = injected
-        gen_kwargs.pop("tools", None)
     if gb_fn is not None:
-        gen_kwargs = _filter_supported_kwargs(gb_fn, gen_kwargs)
+        prompts, gen_kwargs = _prepare_generation_batch(gb_fn, prompts, gen_kwargs)
     return {"kind": kind, **_serialize_batch_result(engine.generate_batch(prompts, **gen_kwargs))}
 
 

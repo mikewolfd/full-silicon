@@ -387,6 +387,18 @@ def test_model_packing_config_rope_and_kernel_specs_cpu() -> None:
     assert int(o2n[55]) == 2 and int(o2n[1]) == -1 and int(n2o[2]) == 55
 
 
+def test_explicit_reasoning_budget_overrides_default_skip():
+    from fast_gpt_oss.engine import FastGptOssEngine
+
+    engine = FastGptOssEngine.__new__(FastGptOssEngine)
+    engine.default_reasoning_effort = "skip"
+    assert engine.resolve_serving_reasoning({}) == ("skip", 0)
+    assert engine.resolve_serving_reasoning({"reasoning_budget": 32}) == ("low", 32)
+    assert engine.resolve_serving_reasoning({"thinking_budget_tokens": 16}) == ("low", 16)
+    with pytest.raises(ValueError, match="Conflicting"):
+        engine.resolve_serving_reasoning({"reasoning_effort": "skip", "reasoning_budget": 32})
+
+
 def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
     assert split_lcp_ids([[1, 2, 3]]) == ([], [[1, 2, 3]])
     assert split_lcp_ids([[1, 2, 3, 4], [1, 2, 3]]) == ([1, 2], [[3, 4], [3]])
@@ -403,6 +415,14 @@ def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
 
     # CLI parser smoke check
     parser = build_parser()
+    assert parser.parse_args(["generate"]).enable_thinking is None
+    assert parser.parse_args(["generate", "--enable-thinking"]).enable_thinking is True
+    assert parser.parse_args(["generate", "--disable-thinking"]).enable_thinking is False
+    from fast_gpt_oss.cli import main
+
+    with pytest.raises(SystemExit) as conflict:
+        main(["generate", "--disable-thinking", "--reasoning-budget", "8"])
+    assert conflict.value.code == 2
     ns = parser.parse_args(["serve", "--port", "9091", "--coalesce-ms", "5", "--reasoning-effort", "skip"])
     assert ns.cmd == "serve" and ns.port == 9091 and ns.reasoning_effort == "skip"
 
@@ -411,6 +431,7 @@ def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
     batch_sizes: list[int] = []
 
     class _MockGptOssEngine:
+        supported_generation_options = {"reasoning_effort"}
         model_name = "openai/gpt-oss-20b"
         default_mode = "auto"
         default_reasoning_effort = "low"
@@ -770,6 +791,8 @@ def test_http_adapter_whitespace_flexible_and_compact_contract_cpu(tmp_path: Pat
     spaced_ids = tok.encode('{"ok": true}')
     compact_ids = tok.encode('{"ok":true}')
 
+    from functools import wraps
+
     class _SpyGptOssEngine(FastGptOssEngine):
         model_name = "openai/gpt-oss-20b"
 
@@ -788,6 +811,7 @@ def test_http_adapter_whitespace_flexible_and_compact_contract_cpu(tmp_path: Pat
             self.received_kwargs: list[dict[str, object]] = []
             self.observed_eff_ws: list[tuple[bool, bool | None]] = []
 
+        @wraps(FastGptOssEngine.generate_batch)
         def generate_batch(self, prompts, **kwargs):
             self.received_kwargs.append(dict(kwargs))
             return super().generate_batch(prompts, **kwargs)
@@ -1008,42 +1032,47 @@ def test_metal4_kernels_and_batch_parity_gpu(tmp_path: Path) -> None:
         assert float(mx.max(mx.abs(qr[0, :, 0, :].astype(mx.float32) - q_got[bi].astype(mx.float32)))) < 5e-3
         assert float(mx.max(mx.abs(kr[0].astype(mx.float32) - k_got[bi].astype(mx.float32)))) < 5e-3
 
-    # 2. Hybrid Metal 4 MPP + Cold QMV MoE vs MLX gather_qmm reference at B=32 (hits BOTH hot >=9 and cold <=8!)
+    # 2. Hybrid Metal 4 MPP + Cold QMV MoE vs MLX gather_qmm reference at B=16 (64 assigns / 16 experts hits BOTH hot >=5 and cold <=4!)
     ld0 = m.layers[0]
-    b_moe = 32
+    b_moe = 16
     h_in = (mx.random.normal((b_moe, m.H)) * 4.0).astype(mx.bfloat16)
     pn = m.rms_f16(h_in, ld0["pa_ln"])
     rl = m._linear(
         pn, ld0["r_w"], ld0["r_s"], ld0["r_b"], is_quant=True, bits=ld0["r_bits"], group_size=ld0["r_gs"], bias=ld0["r_bias"]
     )
     inds, scores = m._route_c(rl)
+    from fast_gpt_oss.kernels import max_cold_tiles, max_hot_tiles, max_total_moe_tiles
+
     n_assign = b_moe * 4
-    max_hot = max(1, (n_assign // 9) + 1)
+    max_hot = max_hot_tiles(n_assign, m.num_local_experts, m._moe_hot_threshold)
+    max_cold = max_cold_tiles(n_assign, m.num_local_experts)
+    grid_y = max_total_moe_tiles(n_assign, m.num_local_experts, 32)
     tok_idx, slot_idx, rweights, hot_meta, cold_meta, meta_counts = m.kernels["moe_build_tiles"](  # guard: allow-fp32
         inputs=[inds.astype(mx.uint32), scores.astype(mx.float32), mx.array([b_moe], dtype=mx.uint32)],
-        grid=(32, 1, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(n_assign,), (n_assign,), (n_assign,), (max_hot * 3,), (32 * 3,), (2,)],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(n_assign,), (n_assign,), (n_assign,), (max(1, max_hot) * 3,), (max(1, max_cold) * 3,), (2,)],
         output_dtypes=[mx.uint32, mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32],
     )
     mid = m.kernels["moe_batch_gu_unified"](
         inputs=[pn, tok_idx, ld0["gu_w"], ld0["gu_s"], ld0["gu_bias"], hot_meta, cold_meta, meta_counts],
-        grid=((m.d_ff // 8) * 128, max_hot + m.num_local_experts, 1),
+        grid=((m.d_ff // 8) * 128, grid_y, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(n_assign, m.d_ff)],
         output_dtypes=[mx.float16],
     )[0]
     ys = m.kernels["moe_batch_dn_unified"](  # guard: allow-fp32
         inputs=[mid, slot_idx, rweights, ld0["dn_w"], ld0["dn_s"], ld0["dn_bias"], hot_meta, cold_meta, meta_counts],
-        grid=((m.H // 16) * 128, max_hot + m.num_local_experts, 1),
+        grid=((m.H // 16) * 128, grid_y, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(b_moe, 4, m.H)],
         output_dtypes=[mx.float32],
     )[0]
+    red_gx = (((m.H // 4) + 31) // 32) * 32
     h_got = m.kernels["moe_reduce4_resid_bf16"](
         inputs=[ys, h_in],
-        grid=(m.H // 4, b_moe, 1),
-        threadgroup=(16, 1, 1),
+        grid=(red_gx, b_moe, 1),
+        threadgroup=(32, 1, 1),
         output_shapes=[(b_moe, m.H)],
         output_dtypes=[mx.bfloat16],
     )[0]
@@ -2518,7 +2547,14 @@ def test_unconstrained_two_phase_reasoning_budget_and_seam_polish_cpu(
                 collect_valid_lse=True,
             )
             assert hasattr(one_item, "telemetry")
-            assert one_item.telemetry is None
+            assert isinstance(one_item.telemetry, dict)
+            assert one_item.telemetry["n_steps"] == 2
+            assert np.isfinite(float(one_item.telemetry["min_window_margin"]))
+            assert np.isfinite(float(one_item.telemetry["mean_entropy"]))
+            assert len(one_item.telemetry["step_valid_lse"]) == 2
+            assert all(np.isfinite(float(v)) for v in one_item.telemetry["step_valid_lse"])
+            no_tel_item = eng_real.generate("hello", max_tokens=2, reasoning_effort="skip")
+            assert no_tel_item.telemetry is None
         assert cache_calls[-1] == sentinel_prev
 
         # 3. Unconstrained `json_schema=None, reasoning_effort="low", reasoning_budget=16` across 3 Phase-1 trajectories.

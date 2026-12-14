@@ -1900,7 +1900,7 @@ theorem cholesky_residual_dd_nonneg (A R : Fin 8 → Fin 8 → Int)
     simp only [Δ, Int.cast_sub]; ring
   linarith
 
-/-! ### Part 5B: Lemma 3.4 — Soundness of Outward-Rounded Dyadic `LDL^T` (Arbitrary Dimension `n`) -/
+/-! ### Part 5B: Lemma 3.5 — Soundness of Outward-Rounded Dyadic `LDL^T` (Arbitrary Dimension `n`) -/
 
 /-- Outward-rounded dyadic interval `[lo / scale, hi / scale]`. -/
 structure DyadIv where
@@ -2102,7 +2102,7 @@ def ldltSchurCheck (scaleN : Nat) : ∀ {n : Nat}, (Fin n → Fin n → DyadIv) 
         let w_j := B j.succ 0
         dyadSub (B i.succ j.succ) (dyadMul scaleN l_i w_j))
 
-/-- Lemma 3.4 (Kernel-Verified Soundness of Outward-Rounded Dyadic `LDL^T` for ANY dimension `n`):
+/-- Lemma 3.5 (Kernel-Verified Soundness of Outward-Rounded Dyadic `LDL^T` for ANY dimension `n`):
     If all Schur pivots satisfy `D_i.lo > 0`, then EVERY real symmetric matrix `B` in `B_iv` is strictly PD! -/
 theorem ldlt_outward_sound (scaleN : Nat) (hsN : 0 < scaleN) :
     ∀ {n : Nat} (B_iv : Fin n → Fin n → DyadIv) (B : Fin n → Fin n → ℝ),

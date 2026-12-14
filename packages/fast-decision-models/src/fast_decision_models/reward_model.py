@@ -309,6 +309,7 @@ class RewardModelScorer:
         self._score_one = None
         self._fingerprint: dict[str, object] | None = None
         self._owns_hw = False
+        self._memory_lifecycle: Any | None = None
         if self.profile.lead_noise_band is not None:
             lead_width = self.profile.lead_noise_band + (self.profile.confidence_margin or 0.0)
             if lead_width < 0.15:
@@ -330,12 +331,23 @@ class RewardModelScorer:
         else:
             pinned = all((model_dir / name).is_file() and compute_file_sha256(model_dir / name) == digest
                          for name, (_, digest) in _FILES.items())
-        if self.backbone_dtype == "auto" and not self.reuse_prompt_cache:
-            score_one, template, head_dtype = _load_pointwise(model_dir)
-        else:
-            score_one, template, head_dtype = _load_pointwise(
-                model_dir, backbone_dtype=self.backbone_dtype, reuse_prompt_cache=self.reuse_prompt_cache,
-            )
+        from fast_shared.runtime_lessons import EngineMemoryLifecycle
+
+        lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=256 << 20,
+            apply_wired_limit=True,
+        ).enter()
+        try:
+            if self.backbone_dtype == "auto" and not self.reuse_prompt_cache:
+                score_one, template, head_dtype = _load_pointwise(model_dir)
+            else:
+                score_one, template, head_dtype = _load_pointwise(
+                    model_dir, backbone_dtype=self.backbone_dtype, reuse_prompt_cache=self.reuse_prompt_cache,
+                )
+        except Exception:
+            lifecycle.close(clear_cache=True)
+            raise
+        self._memory_lifecycle = lifecycle
         extra_fp: dict[str, object] = {}
         if self.backbone_dtype != "auto":
             extra_fp["backbone_dtype"] = self.backbone_dtype
@@ -375,11 +387,22 @@ class RewardModelScorer:
         results = []
         lock_ctx = acquire_hw_lock("reward_model_score") if self._owns_hw else nullcontext()
         with lock_ctx:
+            lifecycle = getattr(self, "_memory_lifecycle", None)
             for prompt, candidates in cases:
+                if lifecycle is not None:
+                    try:
+                        lifecycle.adapt(1, apply_mlx=True)
+                    except Exception:
+                        pass
                 if callable(score_candidates):
                     scored_pairs = score_candidates(prompt, candidates)
                 else:
                     scored_pairs = [self._score_one(prompt, candidate) for candidate in candidates]
+                if lifecycle is not None:
+                    try:
+                        lifecycle.reclaim_wave(batch_w=1, n_docs=len(cases))
+                    except Exception:
+                        pass
                 scores, lengths = zip(*scored_pairs, strict=True)
                 raw_scores = tuple(float(s) for s in scores)
                 passing_indices: tuple[int, ...] | None = None
@@ -441,6 +464,11 @@ class RewardModelScorer:
         self._score_one = None
         self._fingerprint = None
         self._owns_hw = False
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        self._memory_lifecycle = None
+        if lifecycle is not None:
+            lifecycle.close(clear_cache=True)
+            return
         mx_mod = sys.modules.get("mlx.core")
         clear_fn = getattr(mx_mod, "clear_cache", None) if mx_mod is not None else None
         if callable(clear_fn):

@@ -18115,30 +18115,57 @@
     "automorphisms_file": "scratch/thm_4b_64d_wall/alg/ne64_automorphisms.json"
   },
   "orthogonal_decoding_frame_obstruction": {
+    "scope": "Restricted to balanced orthogonal decompositions (and any orthogonal split with max_i d_i <= 32). Unbalanced splits with a large block (e.g., 1 + 63) evade this obstruction.",
     "formula": "index >= prod_i (12 / (sqrt(3) * gamma_{d_i}))^{d_i / 2}",
-    "blocks_32x2_cohn_elkies_gamma_32_le_4.13": {
+    "unbalanced_1_plus_63_direct_split": {
+      "blocks": "1 + 63 (Z e_0 oplus e_0^perp)",
+      "e0_norm": 12,
+      "gcd_row0": 1,
+      "unit_entry_index": 38,
+      "unit_entry_value": -1,
+      "exact_coset_index": 12,
+      "note": "Explicit witness showing unbalanced orthogonal splits achieve coset index 12 (leaving a 63D subproblem)."
+    },
+    "blocks_32_plus_32_blichfeldt": {
+      "blocks": "32 + 32 (two 32D blocks; also universal bound for any split with max_i d_i <= 32)",
       "d": 32,
-      "gamma_ub": 4.13,
-      "index_lower_bound": 15468854.161636697,
-      "index_lower_bound_floor_int": 15468854,
+      "count": 2,
+      "bound_source": "Blichfeldt (1929): gamma_d <= (2/pi) * Gamma(2 + d/2)^{2/d}",
+      "gamma_ub_formula": "(2/pi) * (17!)^{1/16}",
+      "gamma_ub_approx": 5.167992862293,
+      "gamma_ub_rational_verified": "5168/1000",
+      "index_lower_bound_approx": 11845.648258131254,
+      "index_lower_bound_ceil_int": 11846,
       "exact_unimodular_achieved_L0_oplus_L1": 43046721,
       "tractable_exact_coset_enum": false
     },
-    "blocks_16x4_cohn_elkies_gamma_16_le_2.95": {
+    "blocks_16x4_blichfeldt": {
+      "blocks": "16 x 4 (four 16D blocks)",
       "d": 16,
-      "gamma_ub": 2.95,
-      "index_lower_bound": 733762118115.0286,
-      "index_lower_bound_floor_int": 733762118115,
+      "count": 4,
+      "bound_source": "Blichfeldt (1929): gamma_d <= (2/pi) * Gamma(2 + d/2)^{2/d}",
+      "gamma_ub_formula": "(2/pi) * (9!)^{1/8}",
+      "gamma_ub_approx": 3.153918757728,
+      "gamma_ub_rational_verified": "3154/1000",
+      "index_lower_bound_approx": 86425864315.58275,
+      "index_lower_bound_ceil_int": 86425864316,
       "tractable_exact_coset_enum": false
     },
     "blocks_8x8_exact_gamma_8_eq_2": {
+      "blocks": "8 x 8 (eight 8D blocks)",
       "d": 8,
+      "count": 8,
+      "bound_source": "Exact gamma_8 = 2 (Blichfeldt 1935; Viazovska 2017)",
       "gamma_exact": 2.0,
       "index_lower_bound_exact_int": 184884258895036416,
       "tractable_exact_coset_enum": false
     },
-    "blocks_2x32_exact_gamma_2_eq_2_over_sqrt3": {
+    "blocks_32x2_exact_gamma_2_eq_2_over_sqrt3": {
+      "blocks": "32 x 2 (thirty-two 2D blocks)",
       "d": 2,
+      "count": 32,
+      "bound_source": "Exact gamma_2 = 2/sqrt(3) (Lagrange 1773)",
+      "gamma_exact_formula": "2/sqrt(3)",
       "gamma_exact": 1.1547005383792517,
       "index_lower_bound_exact_int": 7958661109946400884391936,
       "tractable_exact_coset_enum": false

@@ -1,0 +1,24 @@
+[
+  {
+    "chip": "M4 Pro",
+    "job_id": "job-056582574d1a",
+    "before": "5ec3c416",
+    "after": "82aaa6de",
+    "target": "NEON C++ retrieval library",
+    "assembly_sha256": {
+      "prior": "f5c5c5838318e905a06cd08b16b3efc61510a169c4bcdd824a4eef531e20774c",
+      "current": "f5c5c5838318e905a06cd08b16b3efc61510a169c4bcdd824a4eef531e20774c"
+    }
+  },
+  {
+    "chip": "M5",
+    "job_id": "job-8c4f2de7cf0a",
+    "before": "5ec3c416",
+    "after": "82aaa6de",
+    "target": "NEON C++ retrieval library",
+    "assembly_sha256": {
+      "prior": "ace4e199c25dbf5b76990e3806511ec5178ef9a06a4c5aa76fc94536d918dc22",
+      "current": "ace4e199c25dbf5b76990e3806511ec5178ef9a06a4c5aa76fc94536d918dc22"
+    }
+  }
+]

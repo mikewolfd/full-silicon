@@ -128,12 +128,18 @@ def test_vpack_select_topk_row58_bypass_and_gate_routing_cpu(
     for b, n, k, eligible in (
         (1, 100000, 128, True), (7, 100000, 128, True), (8, 65535, 128, True),
         (8, 65536, 128, True), (15, 131072, 128, True), (15, 131073, 128, True),
-        (8, 100000, 64, True), (8, 100000, 128, False),
+        (8, 100000, 64, True), (8, 100000, 128, False), (8, 100000, 513, False),
     ):
         vc._select_topk_indices_2d_metal(
             mx, mx.zeros((b, n)), k, out_dtype=mx.uint32, grouped9_pq4d_1024=eligible
         )
-    assert calls == [((8, 65536), 128), ((15, 131072), 128)]
+    # Wave-1 large_small_b routes 1 <= B < 16 with N >= 65536 and k <= 512 through Hist11Exact;
+    # N < 65536 and k > 512 stay on argpartition.
+    assert calls == [
+        ((1, 100000), 128), ((7, 100000), 128), ((8, 65536), 128),
+        ((15, 131072), 128), ((15, 131073), 128), ((8, 100000), 64),
+        ((8, 100000), 128),
+    ]
 
     # FAST_SILICON_CPU_ONLY=1 MUST strictly bypass Hist11Exact even on qualifying shapes
     calls.clear()

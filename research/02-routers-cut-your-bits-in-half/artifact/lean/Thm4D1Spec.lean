@@ -47,7 +47,7 @@ theorem fisher_rao_chord_bound {X V : ℕ} [NeZero V]
     cH ω_max * chordEnergy w z dz ≤
       (1 + ω_max / 2) * chordEnergy w z dz := by sorry
 
-/-! ### Group 2: Paper #2 Lemma 1 & Theorem 2 (Discrete-Routing 3 dB/bit Scaling Law) -/
+/-! ### Group 2: Paper #2 Lemma 2 & Theorem 2 (Discrete-Routing 3 dB/bit Scaling Law) -/
 
 theorem vocab_free_softmax_kl_perturbation {V : ℕ} [NeZero V]
     (p : Fin V → ℝ) (z₀ Δz : Fin V → ℝ) (hp : IsProbDist p) :
@@ -91,7 +91,7 @@ theorem moe_router_flip_two_sided_scaling
       KL_free R ≤ C_UB * (2 : ℝ) ^ (-R) + C_frz * (2 : ℝ) ^ (-2 * R)) ∧
     Filter.Tendsto (fun R : ℝ => (KL_free R - KL_frz R) / KL_free R) Filter.atTop (nhds 1) := by sorry
 
-/-! ### Group 3: Paper #2 Theorem 3 & Lemma 2 (CoT Phase Transition & Rényi-2 Trace) -/
+/-! ### Group 3: Paper #2 Theorem 3 & Lemma 3 (CoT Phase Transition & Rényi-2 Trace) -/
 
 theorem qCrit_mem_Ioc (p_det : ℝ) (hp_gt : 1 / 2 < p_det) (hp_le : p_det ≤ 1) :
     0 < qCrit p_det ∧ qCrit p_det ≤ 1 / 2 := by sorry

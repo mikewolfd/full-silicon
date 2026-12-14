@@ -19567,8 +19567,10 @@ static inline void topk_push(std::vector<Hit>& heap, int eff_k, float score, int
     }
 }
 
-static inline float reduce_windows(
+static inline float reduce_windows_stamped(
     const float* __restrict__ acc,
+    const uint32_t* __restrict__ stamp,
+    uint32_t gen,
     int w0,
     int w1,
     int agg_mode,
@@ -19576,32 +19578,37 @@ static inline float reduce_windows(
 ) {
     const int nw = w1 - w0;
     if (nw <= 0) return -1e30f;
+    auto val_at = [&](int wi) -> float {
+        return (stamp[wi] == gen) ? acc[wi] : 0.0f;
+    };
     if (agg_mode == 0) {
-        float mx = acc[w0];
+        float mx = val_at(w0);
         for (int wi = w0 + 1; wi < w1; ++wi) {
-            if (acc[wi] > mx) mx = acc[wi];
+            const float v = val_at(wi);
+            if (v > mx) mx = v;
         }
         return mx;
     }
     if (agg_mode == 3) {
         float sum = 0.0f;
-        for (int wi = w0; wi < w1; ++wi) sum += acc[wi];
+        for (int wi = w0; wi < w1; ++wi) sum += val_at(wi);
         return sum / static_cast<float>(nw);
     }
     if (agg_mode == 1) {
-        float mx = acc[w0], sum = acc[w0];
+        const float v0 = val_at(w0);
+        float mx = v0, sum = v0;
         for (int wi = w0 + 1; wi < w1; ++wi) {
-            float v = acc[wi];
+            const float v = val_at(wi);
             if (v > mx) mx = v;
             sum += v;
         }
         return hybrid_alpha * mx + (1.0f - hybrid_alpha) * (sum / static_cast<float>(nw));
     }
-    if (nw == 1) return acc[w0];
-    float m1 = acc[w0], m2 = acc[w0 + 1];
+    if (nw == 1) return val_at(w0);
+    float m1 = val_at(w0), m2 = val_at(w0 + 1);
     if (m2 > m1) std::swap(m1, m2);
     for (int wi = w0 + 2; wi < w1; ++wi) {
-        float v = acc[wi];
+        const float v = val_at(wi);
         if (v > m1) { m2 = m1; m1 = v; }
         else if (v > m2) { m2 = v; }
     }
@@ -19644,10 +19651,84 @@ struct PostingCursor {
 static inline void cursor_advance_to(PostingCursor& c, int32_t target, int32_t sentinel_doc) {
     const int32_t* p = c.docs + c.pos;
     const int32_t* e = c.docs + c.end;
-    if (c.end - c.pos > 16) p = std::lower_bound(p, e, target);
-    else while (p < e && *p < target) ++p;
+    if (p >= e) {
+        c.cur_doc = sentinel_doc;
+        return;
+    }
+    if (*p >= target) {
+        c.cur_doc = *p;
+        return;
+    }
+    // Exponential galloping stays L1-local on block-sized skips (O(log(jump)) vs O(log(rem)))
+    const int64_t rem = e - p;
+    int64_t step = 1;
+    while (step < rem && p[step] < target) {
+        step <<= 1;
+    }
+    const int32_t* lo = p + (step >> 1);
+    const int32_t* hi = (step < rem) ? (p + step + 1) : e;
+    p = std::lower_bound(lo, hi, target);
     c.pos = static_cast<int64_t>(p - c.docs);
     c.cur_doc = (c.pos < c.end) ? c.docs[c.pos] : sentinel_doc;
+}
+
+struct Bm25TlsScratch {
+    std::vector<float> acc;
+    std::vector<uint32_t> stamp;
+    uint32_t gen = 0u;
+    std::vector<uint32_t> doc_stamp;
+    uint32_t doc_gen = 0u;
+    std::vector<int32_t> touched;
+    std::vector<int32_t> cand_docs;
+    std::vector<Hit> heap;
+    std::vector<PostingCursor> cursors;
+    std::vector<int> order;
+
+    inline uint32_t next_win_gen(size_t n_win) {
+        if (stamp.size() < n_win) {
+            acc.resize(n_win);
+            stamp.assign(n_win, 0u);
+            gen = 1u;
+            return gen;
+        }
+        if (gen == UINT32_MAX) {
+            std::fill(stamp.begin(), stamp.end(), 0u);
+            gen = 1u;
+            return gen;
+        }
+        return ++gen;
+    }
+
+    inline uint32_t next_doc_gen(size_t n_docs) {
+        if (doc_stamp.size() < n_docs) {
+            doc_stamp.assign(n_docs, 0u);
+            doc_gen = 1u;
+            return doc_gen;
+        }
+        if (doc_gen == UINT32_MAX) {
+            std::fill(doc_stamp.begin(), doc_stamp.end(), 0u);
+            doc_gen = 1u;
+            return doc_gen;
+        }
+        return ++doc_gen;
+    }
+
+    inline void trim_if_huge() {
+        if (stamp.size() > 2000000u) {
+            std::vector<float>().swap(acc);
+            std::vector<uint32_t>().swap(stamp);
+            gen = 0u;
+        }
+        if (doc_stamp.size() > 2000000u) {
+            std::vector<uint32_t>().swap(doc_stamp);
+            doc_gen = 0u;
+        }
+    }
+};
+
+static inline Bm25TlsScratch& get_bm25_tls_scratch() {
+    thread_local Bm25TlsScratch scratch;
+    return scratch;
 }
 
 } // namespace
@@ -19737,17 +19818,14 @@ void fast_cpu_bm25_topk_filtered(
     );
     const int workers = detect_worker_threads(max_threads);
 
-    auto solve_one_query = [&](
-        int qi,
-        std::vector<float>& acc,
-        std::vector<uint8_t>& seen,
-        std::vector<int32_t>& touched,
-        std::vector<Hit>& heap,
-        std::vector<PostingCursor>& cursors
-    ) {
+    auto solve_one_query = [&](int qi, Bm25TlsScratch& sc) {
         const int64_t qt0 = q_offsets[qi], qt1 = q_offsets[qi + 1];
         const int n_terms = static_cast<int>(qt1 - qt0);
+        auto& heap = sc.heap;
+        auto& cursors = sc.cursors;
+        auto& order = sc.order;
         heap.clear();
+        if (static_cast<int>(heap.capacity()) < eff_k) heap.reserve(static_cast<size_t>(eff_k));
 
         if (n_terms == 0) {
             int filled = 0;
@@ -19817,32 +19895,50 @@ void fast_cpu_bm25_topk_filtered(
                 return;
             }
             const int m = static_cast<int>(cursors.size());
-            std::vector<int> order(static_cast<size_t>(m));
+            order.resize(static_cast<size_t>(m));
             for (int i = 0; i < m; ++i) order[i] = i;
+            for (int i = 1; i < m; ++i) {
+                const int key = order[i];
+                const int32_t key_doc = cursors[key].cur_doc;
+                int j = i - 1;
+                while (j >= 0 && cursors[order[j]].cur_doc > key_doc) {
+                    order[j + 1] = order[j];
+                    --j;
+                }
+                order[j + 1] = key;
+            }
+            auto sift_order_right = [&](int idx) {
+                const int key = order[idx];
+                const int32_t key_doc = cursors[key].cur_doc;
+                int j = idx;
+                while (j + 1 < m && cursors[order[j + 1]].cur_doc < key_doc) {
+                    order[j] = order[j + 1];
+                    ++j;
+                }
+                order[j] = key;
+            };
 
             while (true) {
-                std::sort(order.begin(), order.end(), [&](int a, int b) {
-                    return cursors[a].cur_doc < cursors[b].cur_doc;
-                });
                 if (cursors[order[0]].cur_doc >= sentinel) break;
 
                 const float threshold = (static_cast<int>(heap.size()) == eff_k && heap[0].score > 0.0f) ? heap[0].score : 0.0f;
                 double upper = 0.0;
                 int pivot_idx = -1;
                 int32_t pivot_doc = sentinel;
-                for (int i = 0; i < m; ++i) {
-                    const auto& c = cursors[order[i]];
-                    if (c.cur_doc >= sentinel) break;
-                    upper += static_cast<double>(c.max_term_score);
-                    if (upper + 1e-5 >= static_cast<double>(threshold) && threshold > 0.0f) {
-                        pivot_idx = i;
-                        pivot_doc = c.cur_doc;
-                        break;
-                    }
-                }
                 if (threshold == 0.0f) {
                     pivot_idx = 0;
                     pivot_doc = cursors[order[0]].cur_doc;
+                } else {
+                    for (int i = 0; i < m; ++i) {
+                        const auto& c = cursors[order[i]];
+                        if (c.cur_doc >= sentinel) break;
+                        upper += static_cast<double>(c.max_term_score);
+                        if (upper + 1e-5 >= static_cast<double>(threshold)) {
+                            pivot_idx = i;
+                            pivot_doc = c.cur_doc;
+                            break;
+                        }
+                    }
                 }
                 if (pivot_idx < 0 || pivot_doc >= sentinel) break;
                 while (pivot_idx + 1 < m && cursors[order[pivot_idx + 1]].cur_doc == pivot_doc) ++pivot_idx;
@@ -19864,21 +19960,24 @@ void fast_cpu_bm25_topk_filtered(
                             if (pivot_idx + 1 < m && cursors[order[pivot_idx + 1]].cur_doc < next_blk_jump) next_blk_jump = cursors[order[pivot_idx + 1]].cur_doc;
                             if (next_blk_jump <= pivot_doc) next_blk_jump = pivot_doc + 1;
                             cursor_advance_to(cursors[order[0]], next_blk_jump, sentinel);
+                            sift_order_right(0);
                             continue;
                         }
                     }
                     float exact_sc = 0.0f;
-                    for (int i = 0; i < m; ++i) {
-                        PostingCursor& c = cursors[i];
-                        if (c.cur_doc == pivot_doc) {
-                            exact_sc += c.tf_weight * c.scores[c.pos];
-                            ++c.pos;
-                            c.cur_doc = (c.pos < c.end) ? c.docs[c.pos] : sentinel;
-                        }
+                    for (int i = 0; i <= pivot_idx; ++i) {
+                        PostingCursor& c = cursors[order[i]];
+                        exact_sc += c.tf_weight * c.scores[c.pos];
+                        ++c.pos;
+                        c.cur_doc = (c.pos < c.end) ? c.docs[c.pos] : sentinel;
+                    }
+                    for (int i = pivot_idx; i >= 0; --i) {
+                        sift_order_right(i);
                     }
                     if (!positive_only || exact_sc > 0.0f) topk_push(heap, eff_k, exact_sc, pivot_doc);
                 } else {
                     cursor_advance_to(cursors[order[0]], pivot_doc, sentinel);
+                    sift_order_right(0);
                 }
             }
 
@@ -19901,6 +20000,11 @@ void fast_cpu_bm25_topk_filtered(
             return;
         }
 
+        // Lazy generational stamp accumulator (O(1) clear; never allocated on BMW queries!)
+        const uint32_t gen = sc.next_win_gen(static_cast<size_t>(num_windows));
+        float* const acc_ptr = sc.acc.data();
+        uint32_t* const stamp_ptr = sc.stamp.data();
+        auto& touched = sc.touched;
         touched.clear();
         for (int64_t p = qt0; p < qt1; ++p) {
             const int32_t tid = q_tids[p];
@@ -19909,12 +20013,12 @@ void fast_cpu_bm25_topk_filtered(
             for (int64_t idx = s0; idx < s1; ++idx) {
                 const int32_t wid = posting_doc_ids[idx];
                 if (allow_bitset != nullptr && doc_offsets == nullptr && !bm25_bitset_allows_doc(allow_bitset, bitset_words, wid)) continue;
-                if (!seen[wid]) {
-                    seen[wid] = 1u;
+                if (stamp_ptr[wid] != gen) {
+                    stamp_ptr[wid] = gen;
                     touched.push_back(wid);
-                    acc[wid] = w * posting_scores[idx];
+                    acc_ptr[wid] = w * posting_scores[idx];
                 } else {
-                    acc[wid] += w * posting_scores[idx];
+                    acc_ptr[wid] += w * posting_scores[idx];
                 }
             }
         }
@@ -19922,58 +20026,53 @@ void fast_cpu_bm25_topk_filtered(
         if (doc_offsets == nullptr) {
             if (positive_only || static_cast<int>(touched.size()) >= eff_k) {
                 for (int32_t doc : touched) {
-                    float sc = acc[doc];
-                    if (!positive_only || sc > 0.0f) topk_push(heap, eff_k, sc, doc);
+                    const float score = acc_ptr[doc];
+                    if (!positive_only || score > 0.0f) topk_push(heap, eff_k, score, doc);
                 }
             }
             if (!positive_only && static_cast<int>(heap.size()) < eff_k) {
                 if (heap.empty()) {
-                    for (int32_t doc : touched) topk_push(heap, eff_k, acc[doc], doc);
+                    for (int32_t doc : touched) topk_push(heap, eff_k, acc_ptr[doc], doc);
                 }
                 for (int32_t doc = 0; doc < num_docs && static_cast<int>(heap.size()) < eff_k; ++doc) {
-                    if (!seen[doc] && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc)) topk_push(heap, eff_k, 0.0f, doc);
+                    if (stamp_ptr[doc] != gen && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc)) topk_push(heap, eff_k, 0.0f, doc);
                 }
             }
-            for (int32_t wid : touched) { seen[wid] = 0u; acc[wid] = 0.0f; }
             finalize_topk(heap, eff_k, top_k, out_indices + static_cast<size_t>(qi) * top_k, out_scores + static_cast<size_t>(qi) * top_k);
             return;
         }
 
-        std::vector<int32_t> cand_docs;
-        std::vector<uint8_t> doc_seen(static_cast<size_t>(num_docs), 0u);
-        cand_docs.reserve(touched.size());
+        const uint32_t dgen = sc.next_doc_gen(static_cast<size_t>(num_docs));
+        uint32_t* const doc_stamp_ptr = sc.doc_stamp.data();
+        auto& cand_docs = sc.cand_docs;
+        cand_docs.clear();
+        if (cand_docs.capacity() < touched.size()) cand_docs.reserve(touched.size());
         for (int32_t wid : touched) {
-            int32_t doc = window_to_doc[wid];
-            if (doc >= 0 && doc < num_docs && !doc_seen[doc] && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc)) {
-                doc_seen[doc] = 1u;
+            const int32_t doc = window_to_doc[wid];
+            if (doc >= 0 && doc < num_docs && doc_stamp_ptr[doc] != dgen && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc)) {
+                doc_stamp_ptr[doc] = dgen;
                 cand_docs.push_back(doc);
             }
         }
         for (int32_t doc : cand_docs) {
-            float sc = reduce_windows(acc.data(), doc_offsets[doc], doc_offsets[doc + 1], agg_mode, hybrid_alpha);
-            if (!positive_only || sc > 0.0f) topk_push(heap, eff_k, sc, doc);
+            const float score = reduce_windows_stamped(acc_ptr, stamp_ptr, gen, doc_offsets[doc], doc_offsets[doc + 1], agg_mode, hybrid_alpha);
+            if (!positive_only || score > 0.0f) topk_push(heap, eff_k, score, doc);
         }
         if (!positive_only && static_cast<int>(heap.size()) < eff_k) {
             for (int32_t doc = 0; doc < num_docs && static_cast<int>(heap.size()) < eff_k; ++doc) {
-                if (!doc_seen[doc] && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc) && (doc_offsets[doc + 1] > doc_offsets[doc])) topk_push(heap, eff_k, 0.0f, doc);
+                if (doc_stamp_ptr[doc] != dgen && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc) && (doc_offsets[doc + 1] > doc_offsets[doc])) topk_push(heap, eff_k, 0.0f, doc);
             }
             for (int32_t doc = 0; doc < num_docs && static_cast<int>(heap.size()) < eff_k; ++doc) {
-                if (!doc_seen[doc] && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc) && (doc_offsets[doc + 1] <= doc_offsets[doc])) topk_push(heap, eff_k, -1e30f, doc);
+                if (doc_stamp_ptr[doc] != dgen && bm25_bitset_allows_doc(allow_bitset, bitset_words, doc) && (doc_offsets[doc + 1] <= doc_offsets[doc])) topk_push(heap, eff_k, -1e30f, doc);
             }
         }
-        for (int32_t wid : touched) { seen[wid] = 0u; acc[wid] = 0.0f; }
         finalize_topk(heap, eff_k, top_k, out_indices + static_cast<size_t>(qi) * top_k, out_scores + static_cast<size_t>(qi) * top_k);
     };
 
     if (workers <= 1 || Q < 2 || num_windows < 2048) {
-        std::vector<float> acc(static_cast<size_t>(num_windows), 0.0f);
-        std::vector<uint8_t> seen(static_cast<size_t>(num_windows), 0u);
-        std::vector<int32_t> touched;
-        std::vector<Hit> heap;
-        std::vector<PostingCursor> cursors;
-        touched.reserve(static_cast<size_t>(std::min(num_windows, 4096)));
-        heap.reserve(static_cast<size_t>(eff_k));
-        for (int qi = 0; qi < Q; ++qi) solve_one_query(qi, acc, seen, touched, heap, cursors);
+        Bm25TlsScratch& sc = get_bm25_tls_scratch();
+        for (int qi = 0; qi < Q; ++qi) solve_one_query(qi, sc);
+        sc.trim_if_huge();
         return;
     }
 
@@ -19981,14 +20080,9 @@ void fast_cpu_bm25_topk_filtered(
     parallel_for_chunks(n_tasks, [&](int tid) {
         const int q0 = (tid * Q) / n_tasks;
         const int q1 = ((tid + 1) * Q) / n_tasks;
-        std::vector<float> acc(static_cast<size_t>(num_windows), 0.0f);
-        std::vector<uint8_t> seen(static_cast<size_t>(num_windows), 0u);
-        std::vector<int32_t> touched;
-        std::vector<Hit> heap;
-        std::vector<PostingCursor> cursors;
-        touched.reserve(static_cast<size_t>(std::min(num_windows, 4096)));
-        heap.reserve(static_cast<size_t>(eff_k));
-        for (int qi = q0; qi < q1; ++qi) solve_one_query(qi, acc, seen, touched, heap, cursors);
+        Bm25TlsScratch& sc = get_bm25_tls_scratch();
+        for (int qi = q0; qi < q1; ++qi) solve_one_query(qi, sc);
+        sc.trim_if_huge();
     });
 }
 

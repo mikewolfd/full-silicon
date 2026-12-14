@@ -39,6 +39,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -62,9 +63,13 @@ _DEFAULT_SHUTDOWN_TIMEOUT_SEC: float = 5.0
 class WorkerCrashError(RuntimeError):
     """Raised when the isolated engine worker subprocess terminates unexpectedly."""
 
+    status_code = 503
+
 
 class WorkerStartupError(RuntimeError):
     """Raised when the isolated engine worker subprocess fails to start or load its factory."""
+
+    status_code = 503
 
 
 class CapacityExhaustedError(RuntimeError):
@@ -224,6 +229,8 @@ def _reconstruct_worker_error(ev: Mapping[str, Any]) -> Exception:
         return KeyError(msg)
     if err_type == "WorkerCrashError":
         return WorkerCrashError(msg)
+    if err_type == "StreamAdmissionRejectedError":
+        return CapacityExhaustedError(msg, retry_after_sec=int(ev.get("retry_after_sec", 2)))
     if err_type == "WorkerStartupError":
         return WorkerStartupError(msg)
     return RuntimeError(f"[{err_type}] {msg}" if err_type != "RuntimeError" else msg)
@@ -467,6 +474,7 @@ class _WorkerHandle:
     stderr_thread: threading.Thread | None = None
     intentional_stop: threading.Event = field(default_factory=threading.Event)
     dead: threading.Event = field(default_factory=threading.Event)
+    unavailable: bool = False
 
 
 class SubprocessIdleEngineManager:
@@ -489,6 +497,8 @@ class SubprocessIdleEngineManager:
       in-flight waiters with ``WorkerCrashError``, reaps the dead PID, and resets state to
       ``UNLOADED`` so the next request transparently respawns a healthy worker.
     """
+
+    _delegates_generation = True
 
     def __init__(
         self,
@@ -591,6 +601,7 @@ class SubprocessIdleEngineManager:
         self._cv = threading.Condition(self._lock)
         self._state: LifecycleState = "UNLOADED"
         self._worker: _WorkerHandle | None = None
+        self._reaping_pid: int | None = None
         self._generation: int = 0
         self._active_requests: int = 0
         self._clearing_prefix_cache = False
@@ -725,6 +736,8 @@ class SubprocessIdleEngineManager:
             worker = self._worker
             live_pid = int(worker.pid) if (worker is not None and worker.proc.poll() is None) else None
             worker_mem = dict(worker.worker_mem) if worker is not None else None
+            if self._state == "EVICTING" or self._reaping_pid is not None:
+                worker_mem = dict(self._last_worker_mem or {})
             loaded = bool(self._state == "READY" and live_pid is not None)
             expires_at_epoch: float | None = None
             if loaded and self._idle_unload_sec is not None:
@@ -736,6 +749,7 @@ class SubprocessIdleEngineManager:
                 "loaded": loaded,
                 "model_name": self.model_name,
                 "worker_pid": live_pid,
+                "reaping_pid": self._reaping_pid,
                 "generation": self._generation,
                 "active_requests": self._active_requests,
                 "idle_unload_sec": self._idle_unload_sec,
@@ -979,6 +993,8 @@ class SubprocessIdleEngineManager:
                     ev = json.loads(line[len(_IPC_MARKER) :])
                 except json.JSONDecodeError:
                     continue
+                if ev.get("error_type") == "WorkerCrashError":
+                    handle.unavailable = True
                 if isinstance(ev.get("mem"), dict):
                     handle.worker_mem = dict(ev["mem"])
                 if ev.get("event") == "bye" and ev.get("flushed_segments") is not None:
@@ -998,27 +1014,40 @@ class SubprocessIdleEngineManager:
             if not handle.intentional_stop.is_set():
                 self._handle_unexpected_worker_exit(handle)
 
+    def _detach_worker_locked(self) -> _WorkerHandle:
+        """Retain the last measured footprint through shutdown and delayed reap."""
+        handle = self._worker
+        assert handle is not None
+        self._last_worker_mem = dict(handle.worker_mem)
+        self._state = "EVICTING"
+        self._worker = None
+        return handle
+
     def _handle_unexpected_worker_exit(self, handle: _WorkerHandle) -> None:
         """Wake all in-flight waiters with ``WorkerCrashError``, reap PID, and reset to ``UNLOADED``."""
+        with self._cv:
+            # The reader may see EOF immediately after the startup handshake.
+            while self._state == "STARTING" and not self._closed:
+                self._cv.wait()
+            if self._worker is not handle:
+                return  # An intentional eviction already owns teardown.
+            self._detach_worker_locked()
+            self._crash_count += 1
+            self._cv.notify_all()
         try:
             handle.proc.wait(timeout=1.0)
-        except Exception:
-            self._hard_reap_proc(handle.proc)
+        except subprocess.TimeoutExpired:
+            pass
+        self._hard_reap_proc(handle.proc)
         rc = handle.proc.returncode
         tail_txt = "\n".join(list(handle.stderr_tail)[-10:])
         crash_msg = f"Worker subprocess pid={handle.pid} exited unexpectedly (rc={rc})"
         if tail_txt:
             crash_msg += f"; stderr tail:\n{tail_txt}"
 
-        self._close_pipes_safe(handle.proc)
-
         with self._cv:
-            if self._worker is handle:
-                self._worker = None
-                self._crash_count += 1
-                if not self._closed and self._state == "READY":
-                    self._state = "UNLOADED"
-                self._cv.notify_all()
+            self._state = "CLOSED" if self._closed else "UNLOADED"
+            self._cv.notify_all()
 
         with handle.pending_lock:
             pending_qs = list(handle.pending.values())
@@ -1038,25 +1067,37 @@ class SubprocessIdleEngineManager:
     def _hard_reap_proc(self, proc: subprocess.Popen[str]) -> None:
         if proc.poll() is None:
             try:
-                proc.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
             except OSError:
                 pass
             try:
                 proc.wait(timeout=min(2.0, self._shutdown_timeout_sec))
             except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        else:
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
                 pass
+        # start_new_session makes the worker the group leader. Its helpers can
+        # survive the leader, holding a pipe or device allocation open.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            # A late exit must neither strand EVICTING waiters nor let a
+            # second model allocate memory while the old process still owns it.
+            with self._cv:
+                self._reaping_pid = proc.pid
+                self._cv.notify_all()
+
+            def finish_reap() -> None:
+                proc.wait()
+                self._close_pipes_safe(proc)
+                with self._cv:
+                    self._reaping_pid = None
+                    self._cv.notify_all()
+
+            threading.Thread(target=finish_reap, name="idle-evict-reap", daemon=True).start()
+            return
         self._close_pipes_safe(proc)
 
     def _terminate_worker(self, handle: _WorkerHandle, *, graceful: bool = True) -> None:
@@ -1090,14 +1131,7 @@ class SubprocessIdleEngineManager:
             except subprocess.TimeoutExpired:
                 pass
 
-        if proc.poll() is None:
-            self._hard_reap_proc(proc)
-        else:
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
-            self._close_pipes_safe(proc)
+        self._hard_reap_proc(proc)
 
         if handle.reader_thread is not None and handle.reader_thread is not threading.current_thread():
             handle.reader_thread.join(timeout=2.0)
@@ -1124,19 +1158,22 @@ class SubprocessIdleEngineManager:
             with self._cv:
                 if self._closed:
                     raise RuntimeError("SubprocessIdleEngineManager is closed")
+                if self._reaping_pid is not None:
+                    raise WorkerCrashError(f"Waiting to reap previous worker pid={self._reaping_pid}")
 
                 if self._clearing_prefix_cache:
                     self._cv.wait()
                     continue
                 if self._state == "READY" and self._worker is not None:
+                    if self._worker.unavailable:
+                        raise WorkerCrashError("Worker unavailable after an inference failure")
                     if self._worker.proc.poll() is None and not self._worker.dead.is_set():
                         self._active_requests += 1
                         self._last_activity_mono = self._clock()
                         self._last_activity_epoch = time.time()
                         return self._worker
-                    # Worker died between reader wakeup and this caller; reset to UNLOADED.
-                    self._worker = None
-                    self._state = "UNLOADED"
+                    # Only the IPC reader can release a crashed worker's reservation.
+                    raise WorkerCrashError("Worker exited and is awaiting cleanup")
 
                 if self._state == "EVICTING":
                     self._cv.wait()
@@ -1155,6 +1192,7 @@ class SubprocessIdleEngineManager:
 
                 if self._state == "UNLOADED":
                     self._state = "STARTING"
+                    self._last_worker_mem = None
                     self._attempt_seq += 1
                     next_gen = self._generation + 1
                     attempt = _SpawnAttempt(attempt_id=self._attempt_seq)
@@ -1250,14 +1288,14 @@ class SubprocessIdleEngineManager:
                     self._cv.wait()
                     continue
                 if self._state == "READY" and self._worker is not None:
+                    if self._worker.unavailable:
+                        raise WorkerCrashError("Worker unavailable after an inference failure")
                     if self._worker.proc.poll() is None and not self._worker.dead.is_set():
                         self._active_requests += 1
                         if touch_activity:
                             self._last_activity_mono = self._clock()
                             self._last_activity_epoch = time.time()
                         return self._worker
-                    self._worker = None
-                    self._state = "UNLOADED"
                     return None
                 if self._state == "STARTING":
                     attempt = self._inflight_spawn
@@ -1276,22 +1314,22 @@ class SubprocessIdleEngineManager:
                 self._last_activity_mono = self._clock()
                 self._last_activity_epoch = time.time()
             if (
-                self._closed
+                (self._closed or handle.unavailable)
                 and self._active_requests == 0
                 and self._worker is handle
                 and self._state != "EVICTING"
             ):
-                self._state = "EVICTING"
-                evict_after_close = self._worker
-                self._worker = None
+                evict_after_close = self._detach_worker_locked()
             self._cv.notify_all()
 
         if evict_after_close is not None:
-            self._terminate_worker(evict_after_close, graceful=True)
-            with self._cv:
-                self._evict_count += 1
-                self._state = "CLOSED"
-                self._cv.notify_all()
+            try:
+                self._terminate_worker(evict_after_close, graceful=True)
+            finally:
+                with self._cv:
+                    self._evict_count += 1
+                    self._state = "CLOSED" if self._closed else "UNLOADED"
+                    self._cv.notify_all()
 
     def _register_request(self, handle: _WorkerHandle) -> tuple[int, queue.SimpleQueue[dict[str, Any]]]:
         with self._lock:
@@ -1660,6 +1698,7 @@ class SubprocessIdleEngineManager:
             try:
                 ev = q.get(timeout=self._request_timeout_sec)
             except queue.Empty as exc:
+                self._send_cancel_best_effort(handle, req_id)
                 raise TimeoutError(
                     f"Subprocess worker pid={handle.pid} timed out after {self._request_timeout_sec}s"
                 ) from exc
@@ -1689,7 +1728,12 @@ class SubprocessIdleEngineManager:
         """
         handle = self._acquire_worker_lease()
         req_id: int | None = None
-        finished_normally = False
+        from fast_shared.serving_options import receive_chunk
+
+        awaiting_terminal = False
+        stats = kwargs.pop("_serving_stats", None)
+        route = None
+        started = time.monotonic()
         try:
             eff_kwargs = dict(kwargs)
             if session_id is not None:
@@ -1704,34 +1748,59 @@ class SubprocessIdleEngineManager:
                     "kwargs": _json_safe(eff_kwargs),
                 },
             )
+            awaiting_terminal = True
             while True:
                 try:
-                    ev = q.get(timeout=self._request_timeout_sec)
+                    ev = receive_chunk(q, self._request_timeout_sec)
                 except queue.Empty as exc:
                     raise TimeoutError(
                         f"Subprocess worker pid={handle.pid} stream timed out after {self._request_timeout_sec}s"
                     ) from exc
 
                 ev_type = ev.get("event")
-                if ev_type == "chunk":
+                if ev_type == "route":
+                    route = ev["serving"]["route"]
+                    if stats is not None:
+                        stats.update(ev["serving"])
+                elif ev_type == "chunk":
                     chunk = ev.get("chunk")
                     if isinstance(chunk, dict):
                         yield chunk
                     elif isinstance(chunk, str):
                         yield {"content": chunk}
                 elif ev_type == "stream_end":
-                    finished_normally = True
+                    if stats is not None:
+                        stats.update(ev.get("serving") or {})
+                    awaiting_terminal = False
                     break
                 elif ev_type == "error":
-                    finished_normally = True
+                    awaiting_terminal = False
                     raise _reconstruct_worker_error(ev)
                 else:
                     raise RuntimeError(f"Unexpected IPC stream event {ev_type!r}")
         finally:
             if req_id is not None:
-                self._unregister_request(handle, req_id)
-                if not finished_normally:
+                if awaiting_terminal:
                     self._send_cancel_best_effort(handle, req_id)
+                    # Wait for generator cleanup (or a racing normal finish)
+                    # before advertising this worker as idle and evictable.
+                    cancel_deadline = time.monotonic() + self._shutdown_timeout_sec
+                    request_deadline = None if self._request_timeout_sec is None else started + self._request_timeout_sec
+                    try:
+                        while True:
+                            # The owner thread cannot interrupt a queued or
+                            # buffered batch. Let it drain under its normal
+                            # request limit, even if the route frame raced us.
+                            deadline = request_deadline if route in (None, "generate_batch") else cancel_deadline
+                            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                            event = q.get(timeout=remaining)
+                            if event["event"] == "route":
+                                route = event["serving"]["route"]
+                            elif event["event"] != "chunk":
+                                break
+                    except queue.Empty:
+                        handle.unavailable = True
+                self._unregister_request(handle, req_id)
             self._release_worker_lease(handle)
 
     def stream_generate(
@@ -1886,9 +1955,7 @@ class SubprocessIdleEngineManager:
                 if self._state != "READY" or self._worker is None:
                     return False
                 if self._active_requests == 0:
-                    self._state = "EVICTING"
-                    handle_to_evict = self._worker
-                    self._worker = None
+                    handle_to_evict = self._detach_worker_locked()
                     break
                 if not wait_if_busy:
                     return False
@@ -1909,10 +1976,9 @@ class SubprocessIdleEngineManager:
             self._evict_count += 1
             self._last_evict_sec = evict_sec
             self._last_evict_parent_mem = parent_mem
-            if not self._closed:
-                self._state = "UNLOADED"
+            self._state = "CLOSED" if self._closed else "UNLOADED"
             self._cv.notify_all()
-        return True
+            return self._reaping_pid is None
 
     def _watchdog_loop(self) -> None:
         while True:
@@ -1931,9 +1997,7 @@ class SubprocessIdleEngineManager:
                     self._cv.wait(timeout=max(self._watchdog_min_sleep_sec, rem))
                     continue
 
-                self._state = "EVICTING"
-                handle_to_evict = self._worker
-                self._worker = None
+                handle_to_evict = self._detach_worker_locked()
 
             if handle_to_evict is not None:
                 t0 = time.perf_counter()
@@ -1944,8 +2008,7 @@ class SubprocessIdleEngineManager:
                     self._evict_count += 1
                     self._last_evict_sec = evict_sec
                     self._last_evict_parent_mem = parent_mem
-                    if not self._closed:
-                        self._state = "UNLOADED"
+                    self._state = "CLOSED" if self._closed else "UNLOADED"
                     self._cv.notify_all()
 
     def close(self, *, timeout: float = 5.0) -> None:
@@ -1964,9 +2027,7 @@ class SubprocessIdleEngineManager:
                 return
             self._closed = True
             if self._worker is not None and self._state != "EVICTING":
-                self._state = "EVICTING"
-                handle_to_stop = self._worker
-                self._worker = None
+                handle_to_stop = self._detach_worker_locked()
             self._cv.notify_all()
 
         if handle_to_stop is not None:
@@ -2066,7 +2127,12 @@ def _run_worker_main(
     if use_rolling:
         from fast_shared.rolling_server import ContinuousStreamingDispatcher, supports_rolling_slot_backend
 
-        if supports_rolling_slot_backend(engine):
+        # A Qwen4 native stream owns the model's mixer, grammar and tool parser.
+        # It must execute on the loading thread under the same lock as batch calls.
+        native_qwen = callable(getattr(engine, "generate_chat_stream", None)) and callable(
+            getattr(getattr(engine, "model", None), "forward_streams", None)
+        )
+        if not native_qwen and supports_rolling_slot_backend(engine):
             rolling_dispatcher = ContinuousStreamingDispatcher(
                 engine,
                 max_concurrent_streams=max_concurrent_streams,
@@ -2123,8 +2189,7 @@ def _run_worker_main(
 
     cancel_lock = threading.Lock()
     cancel_events: dict[int, threading.Event] = {}
-    worker_threads: list[threading.Thread] = []
-    threads_lock = threading.Lock()
+    unavailable = threading.Event()
     flush_lock = threading.Lock()
     flushed_once = [False]
 
@@ -2145,219 +2210,179 @@ def _run_worker_main(
         with cancel_lock:
             cancel_events.pop(req_id, None)
 
-    def _filter_session_kw(fn: Any, req_kwargs: dict[str, Any]) -> dict[str, Any]:
-        if "session_id" in req_kwargs and not _callable_accepts_kwarg(fn, "session_id"):
-            out = dict(req_kwargs)
-            out.pop("session_id", None)
-            return out
-        return req_kwargs
+    resolve_reasoning = getattr(engine, "resolve_serving_reasoning", None)
 
-    def _prepare_concrete_batch_call(
-        fn: Any,
-        prompts: list[Any],
-        req_kwargs: dict[str, Any],
-    ) -> tuple[list[Any], dict[str, Any]]:
-        """Filter kwargs and inject `tools` into system prompts when the concrete engine lacks native `tools`."""
-        from fast_shared.server import _filter_supported_kwargs, _fn_has_explicit_kwarg
-
-        eff_prompts = list(prompts)
-        call_kw = _filter_session_kw(fn, dict(req_kwargs))
-        if "fim_suffix" in call_kw and not _fn_has_explicit_kwarg(fn, "fim_suffix"):
-            raise ValueError("This model does not support fill-in-the-middle completion")
-        raw_tools = call_kw.get("tools")
-        if isinstance(raw_tools, list) and raw_tools and not _fn_has_explicit_kwarg(fn, "tools"):
-            tool_block = "Available tools (JSON schema):\n" + json.dumps(raw_tools, ensure_ascii=False, sort_keys=True)
-            injected: list[Any] = []
-            for p in eff_prompts:
-                if isinstance(p, list):
-                    msgs = [dict(m) if isinstance(m, Mapping) else m for m in p]
-                    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
-                        msgs[0]["content"] = (msgs[0]["content"] + "\n\n" + tool_block).strip()
-                    else:
-                        msgs.insert(0, {"role": "system", "content": tool_block})
-                    injected.append(msgs)
-                else:
-                    injected.append(p)
-            eff_prompts = injected
-            call_kw.pop("tools", None)
-        if fn is not None:
-            call_kw = _filter_supported_kwargs(fn, call_kw)
-        return eff_prompts, call_kw
-
-    def _handle_batch(req_id: int, prompts: list[Any], req_kwargs: dict[str, Any]) -> None:
+    def _can_use_slots(req: dict[str, Any]) -> bool:
+        if req["cmd"] != "stream" or rolling_dispatcher is None:
+            return False
+        if not callable(resolve_reasoning):
+            return True
         try:
-            eff_prompts, call_kw = _prepare_concrete_batch_call(
-                getattr(engine, "generate_batch", None),
-                prompts,
-                req_kwargs,
-            )
-            with engine_lock:
-                res = engine.generate_batch(eff_prompts, **call_kw)
-            _emit(
-                {
-                    "event": "batch_result",
-                    "id": req_id,
-                    "result": _serialize_batch_result(res),
-                    "mem": _snapshot_mem_mb(),
-                }
-            )
-        except BaseException as exc:
-            _emit(
-                {
-                    "event": "error",
-                    "id": req_id,
-                    "error_type": type(exc).__name__,
-                    "error": str(exc),
-                }
-            )
+            # A two-pass budget or automatic answer reserve needs the native
+            # generator on the loading thread, even when the client wants SSE.
+            return resolve_reasoning(req["kwargs"])[1] == 0
+        except (TypeError, ValueError):
+            return False  # Surface validation through the normal error frame.
 
-    def _handle_multimodal_batch(
-        req_id: int,
-        prompts: list[Any],
-        images_b64_batch: list[list[str]],
-        req_kwargs: dict[str, Any],
-    ) -> None:
-        import base64
-        import io
+    def _run_inference(req: dict[str, Any], cancel: threading.Event, queued: float, use_slots: bool = False) -> None:
+        from fast_shared.server import (
+            _dispatch_multimodal_engine_batch, _inject_openai_tools_into_messages, _multimodal_target,
+            _prepare_generation_batch,
+        )
+        from fast_shared.serving_options import UnsupportedGenerationOption, buffered_chunk, check_requirements, settings
 
-        try:
-            from PIL import Image
-            from fast_shared.server import _dispatch_multimodal_engine_batch
-
-            decoded_batch: list[list[Any]] = []
-            for row in images_b64_batch:
-                imgs: list[Any] = []
-                for b64_s in row:
-                    raw_b = base64.b64decode(b64_s.encode("ascii"))
-                    with Image.open(io.BytesIO(raw_b)) as im:
-                        imgs.append(im.convert("RGB"))
-                decoded_batch.append(imgs)
-            eff_prompts, call_kw = _prepare_concrete_batch_call(
-                getattr(engine, "generate_multimodal_batch", None) or getattr(engine, "generate_batch", None),
-                prompts,
-                req_kwargs,
-            )
-            with engine_lock:
-                res = _dispatch_multimodal_engine_batch(engine, eff_prompts, decoded_batch, call_kw)
-            _emit(
-                {
-                    "event": "batch_result",
-                    "id": req_id,
-                    "result": _serialize_batch_result(res),
-                    "mem": _snapshot_mem_mb(),
-                }
-            )
-        except BaseException as exc:
-            _emit(
-                {
-                    "event": "error",
-                    "id": req_id,
-                    "error_type": type(exc).__name__,
-                    "error": str(exc),
-                }
-            )
-
-    def _handle_stream(req_id: int, messages: Any, req_kwargs: dict[str, Any]) -> None:
         from fast_shared.cache_usage import READ_FIELDS, WRITE_FIELDS, cache_count
 
-        cancel_ev = _register_cancel(req_id)
+        req_id = req["id"]
+        stream = req["cmd"] == "stream"
+        started = time.perf_counter()
+        queued_ms = (started - queued) * 1000
         try:
-            if rolling_dispatcher is not None:
-                gen = rolling_dispatcher.stream_chat(messages, **req_kwargs)
-                try:
-                    for chunk in gen:
-                        if cancel_ev.is_set():
-                            break
-                        _emit({"event": "chunk", "id": req_id, "chunk": _json_safe(chunk)})
-                finally:
-                    close_fn = getattr(gen, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-            elif callable(getattr(engine, "generate_chat_stream", None)):
-                eff_msgs_list, call_kw = _prepare_concrete_batch_call(
-                    getattr(engine, "generate_chat_stream", None),
-                    [messages],
-                    req_kwargs,
-                )
-                eff_messages = eff_msgs_list[0]
-                with engine_lock:
-                    gen = engine.generate_chat_stream(eff_messages, **call_kw)
-                    try:
-                        for chunk in gen:
-                            if cancel_ev.is_set():
-                                break
-                            if isinstance(chunk, str):
-                                payload_chunk: Any = {"content": chunk}
-                            elif isinstance(chunk, Mapping):
-                                payload_chunk = _json_safe(dict(chunk))
-                            else:
-                                payload_chunk = _json_safe(
-                                    {
-                                        k: getattr(chunk, k)
-                                        for k in (
-                                            "content",
-                                            "delta",
-                                            "text",
-                                            "reasoning",
-                                            "tool_calls",
-                                            "prompt_tokens",
-                                            *READ_FIELDS,
-                                            *WRITE_FIELDS,
-                                            "completion_tokens",
-                                            "finish_reason",
-                                        )
-                                        if getattr(chunk, k, None) is not None
-                                    }
-                                )
-                            _emit({"event": "chunk", "id": req_id, "chunk": payload_chunk})
-                    finally:
-                        close_fn = getattr(gen, "close", None)
-                        if callable(close_fn):
-                            close_fn()
+            if cancel.is_set():
+                return
+            if unavailable.is_set():
+                raise WorkerCrashError("Worker unavailable after an inference failure")
+            raw_kw = dict(req.get("kwargs") or {})
+            requested = raw_kw.pop("_requested_options", list(raw_kw))
+            check_requirements({k: raw_kw.get(k) for k in requested})
+            mm = req["cmd"] == "multimodal_batch"
+            policy = resolve_reasoning(raw_kw) if callable(resolve_reasoning) else None
+            native_stream = stream and callable(getattr(engine, "generate_chat_stream", None))
+            prompts = [req.get("messages")] if stream else list(req.get("prompts") or [])
+            if use_slots:
+                route = "rolling"
+                call_kw = dict(raw_kw)
+                if call_kw.get("tools"):
+                    if not isinstance(prompts[0], list):
+                        raise ValueError("Tool definitions require chat messages")
+                    prompts[0] = _inject_openai_tools_into_messages(prompts[0], call_kw.pop("tools"))
             else:
-                eff_prompts, call_kw = _prepare_concrete_batch_call(
-                    getattr(engine, "generate_batch", None),
-                    [messages],
-                    req_kwargs,
-                )
-                with engine_lock:
-                    res = engine.generate_batch(eff_prompts, **call_kw)
-                item = res.items[0]
-                if not cancel_ev.is_set():
-                    chunk_out: dict[str, Any] = {
-                        "content": str(getattr(item, "text", "") or ""),
-                        "prompt_tokens": int(getattr(item, "prompt_tokens", 0) or 0),
-                        "completion_tokens": int(getattr(item, "completion_tokens", 0) or 0),
-                        "finish_reason": str(getattr(item, "finish_reason", "stop") or "stop"),
-                    }
-                    for fields in (READ_FIELDS, WRITE_FIELDS):
-                        count = cache_count(item, fields)
-                        if count is None:
-                            count = cache_count(getattr(res, "stats", None), fields)
-                        if count is not None:
-                            chunk_out[fields[0]] = count
-                    reasoning = getattr(item, "reasoning", None)
-                    if reasoning:
-                        chunk_out["reasoning"] = str(reasoning)
-                    tool_calls = getattr(item, "tool_calls", None)
-                    if isinstance(tool_calls, list) and tool_calls:
-                        chunk_out["tool_calls"] = _json_safe(tool_calls)
-                    _emit({"event": "chunk", "id": req_id, "chunk": chunk_out})
+                route = "generate_chat_stream" if native_stream else "generate_batch"
+                fn = _multimodal_target(engine) if mm else getattr(engine, route, None)
+                if mm:
+                    route = fn.__name__
+                prompts, call_kw = _prepare_generation_batch(fn, prompts, raw_kw, requested)
+            receipt = {
+                "worker_pid": os.getpid(),
+                "queue_ms": round(queued_ms, 3),
+                "route": route,
+                "requested": settings({k: raw_kw.get(k) for k in requested}),
+                "effective": settings(call_kw),
+                "fallback_reason": None,
+            }
+            if policy is not None:
+                effort, budget = policy
+                receipt["effective"].update(enable_thinking=effort not in ("skip", "none"),
+                                            reasoning_effort=effort, reasoning_budget=budget)
+                if stream and budget:
+                    receipt["fallback_reason"] = "native reasoning budget or answer reserve"
 
-            if not cancel_ev.is_set():
-                _emit({"event": "stream_end", "id": req_id, "mem": _snapshot_mem_mb()})
+            def record_rate(tokens: int) -> None:
+                # Worker service time includes prefill, decode and stream relay.
+                elapsed = time.perf_counter() - started
+                receipt["service_ms"] = round(elapsed * 1000, 3)
+                if tokens > 0 and elapsed > 0:
+                    receipt["completion_tokens_per_sec"] = round(tokens / elapsed, 3)
+
+            if raw_kw.get("tools") and not call_kw.get("tools"):
+                receipt["fallback_reason"] = "tools supplied as prompt text"
+            if stream:
+                _emit({"event": "route", "id": req_id, "serving": receipt})
+            if use_slots:
+                gen = rolling_dispatcher.stream_chat(prompts[0], _cancel_event=cancel, **call_kw)
+                record_rate(_relay_stream(req_id, gen, cancel))
+            elif native_stream:
+                with engine_lock:
+                    if cancel.is_set():
+                        return
+                    gen = engine.generate_chat_stream(prompts[0], **call_kw)
+                    record_rate(_relay_stream(req_id, gen, cancel))
+            else:
+                with engine_lock:
+                    if cancel.is_set():
+                        return
+                    if mm:
+                        import base64
+                        import io
+
+                        from PIL import Image
+
+                        images = []
+                        for row in req["images_b64_batch"]:
+                            decoded = []
+                            for img in row:
+                                with Image.open(io.BytesIO(base64.b64decode(img))) as im:
+                                    decoded.append(im.convert("RGB"))
+                            images.append(decoded)
+                        res = _dispatch_multimodal_engine_batch(engine, prompts, images, call_kw)
+                    else:
+                        res = engine.generate_batch(prompts, **call_kw)
+                if cancel.is_set():
+                    return
+                record_rate(sum(int(getattr(it, "completion_tokens", 0) or 0) for it in res.items))
+                if not stream:
+                    result = _serialize_batch_result(res)
+                    receipt["delivery"] = "batch"
+                    receipt["finish_reason"] = [it["finish_reason"] for it in result["items"]]
+                    result["stats"]["serving"] = receipt
+                    _emit({"event": "batch_result", "id": req_id, "result": result, "mem": _snapshot_mem_mb()})
+                    return
+                item = res.items[0]
+                receipt["fallback_reason"] = receipt["fallback_reason"] or "no compatible incremental stream"
+                chunk_out = buffered_chunk(item)
+                for fields in (READ_FIELDS, WRITE_FIELDS):
+                    count = cache_count(item, fields)
+                    if count is None:
+                        count = cache_count(getattr(res, "stats", None), fields)
+                    if count is not None:
+                        chunk_out[fields[0]] = count
+                _emit({"event": "chunk", "id": req_id, "chunk": _json_safe(chunk_out)})
+            if not cancel.is_set():
+                _emit({"event": "stream_end", "id": req_id, "mem": _snapshot_mem_mb(), "serving": receipt})
         except BaseException as exc:
-            if not cancel_ev.is_set():
-                _emit(
-                    {
-                        "event": "error",
-                        "id": req_id,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    }
-                )
+            if not cancel.is_set():
+                kind = type(exc).__name__
+                if isinstance(exc, UnsupportedGenerationOption):
+                    kind = "ValueError"
+                elif isinstance(exc, RuntimeError) and getattr(exc, "status_code", None) != 429:
+                    # A failed device stream can poison subsequent calls. Never
+                    # replay the failed request or run more work on this engine.
+                    unavailable.set()
+                    kind = "WorkerCrashError"
+                _emit({"event": "error", "id": req_id, "error_type": kind, "error": str(exc),
+                       "retry_after_sec": getattr(exc, "retry_after_sec", 2)})
         finally:
             _clear_cancel(req_id)
+            if cancel.is_set():
+                _emit({"event": "cancelled", "id": req_id})
+
+    def _relay_stream(req_id: int, gen: Any, cancel: threading.Event) -> int:
+        from fast_shared.cache_usage import READ_FIELDS, WRITE_FIELDS
+
+        tokens = 0
+        try:
+            for chunk in gen:
+                if cancel.is_set():
+                    break
+                if isinstance(chunk, str):
+                    chunk = {"content": chunk}
+                elif not isinstance(chunk, Mapping):
+                    chunk = {
+                        key: getattr(chunk, key)
+                        for key in ("content", "delta", "text", "reasoning", "tool_calls",
+                                    "prompt_tokens", *READ_FIELDS, *WRITE_FIELDS,
+                                    "completion_tokens", "finish_reason")
+                        if getattr(chunk, key, None) is not None
+                    }
+                tokens = int(chunk.get("completion_tokens") or tokens)
+                _emit({"event": "chunk", "id": req_id, "chunk": _json_safe(chunk)})
+                if cancel.is_set():
+                    break
+            return tokens
+        finally:
+            close_fn = getattr(gen, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def _handle_rpc(req_id: int, cmd: str, req: Mapping[str, Any]) -> None:
         try:
@@ -2608,88 +2633,54 @@ def _run_worker_main(
                 }
             )
 
-    def _spawn_req_thread(target: Callable[..., None], args: tuple[Any, ...]) -> None:
-        t = threading.Thread(target=target, args=args, daemon=True)
-        with threads_lock:
-            worker_threads[:] = [wt for wt in worker_threads if wt.is_alive()]
-            worker_threads.append(t)
-        t.start()
+    # Keep stdin responsive while the engine's loading thread executes native
+    # calls. Register cancellation *before* enqueue so an immediate close cannot
+    # race the start of a queued request. Only rolling relays can overlap.
+    commands: queue.SimpleQueue[Any] = queue.SimpleQueue()
 
-    try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            cmd = req.get("cmd")
-            req_id = int(req.get("id", 0))
-
-            if cmd == "shutdown":
-                with cancel_lock:
-                    for ev in cancel_events.values():
-                        ev.set()
-                if rolling_dispatcher is not None:
-                    try:
-                        rolling_dispatcher.close()
-                    except Exception:
-                        pass
-                    rolling_dispatcher = None
-                flushed = _flush_prefix_trees_once()
-                _emit({"event": "bye", "id": req_id, "pid": os.getpid(), "flushed_segments": flushed})
-                return 0
-            if cmd == "ping":
-                _emit({"event": "pong", "id": req_id, "pid": os.getpid(), "mem": _snapshot_mem_mb()})
-            elif cmd == "cancel":
-                with cancel_lock:
-                    ev = cancel_events.get(req_id)
-                if ev is not None:
+    def _read_commands() -> None:
+        try:
+            for raw in sys.stdin:
+                try:
+                    req = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                cmd = req.get("cmd")
+                req_id = int(req.get("id", 0))
+                if cmd == "shutdown":
+                    break
+                if cmd == "cancel":
+                    with cancel_lock:
+                        ev = cancel_events.get(req_id)
+                        if ev is not None:
+                            ev.set()
+                    continue
+                if cmd == "ping":
+                    _emit({"event": "pong", "id": req_id, "pid": os.getpid(), "mem": _snapshot_mem_mb()})
+                    continue
+                ev = _register_cancel(req_id) if cmd in ("generate_batch", "multimodal_batch", "stream") else None
+                commands.put((req, ev, time.perf_counter()))
+        finally:
+            with cancel_lock:
+                for ev in cancel_events.values():
                     ev.set()
-            elif cmd == "generate_batch":
-                _spawn_req_thread(
-                    _handle_batch,
-                    (req_id, list(req.get("prompts") or []), dict(req.get("kwargs") or {})),
-                )
-            elif cmd == "multimodal_batch":
-                _spawn_req_thread(
-                    _handle_multimodal_batch,
-                    (
-                        req_id,
-                        list(req.get("prompts") or []),
-                        list(req.get("images_b64_batch") or []),
-                        dict(req.get("kwargs") or {}),
-                    ),
-                )
-            elif cmd == "stream":
-                _spawn_req_thread(
-                    _handle_stream,
-                    (req_id, req.get("messages"), dict(req.get("kwargs") or {})),
-                )
-            elif cmd in (
-                "embed_request",
-                "encode_texts",
-                "encode_prompts",
-                "pin_tokens",
-                "pin_session",
-                "release_session",
-                "clear_session_drafters",
-                "flush_to_disk",
-                "configure_prefix_disk",
-                "prefix_tree_stats",
-                "clear_prefix_cache",
-            ):
-                _spawn_req_thread(_handle_rpc, (req_id, str(cmd), req))
+            commands.put(None)
+
+    threading.Thread(target=_read_commands, name="worker-commands", daemon=True).start()
+    try:
+        while (entry := commands.get()) is not None:
+            req, cancel, queued = entry
+            if cancel is None:
+                _handle_rpc(int(req["id"]), str(req["cmd"]), req)
+            elif _can_use_slots(req):
+                threading.Thread(target=_run_inference, args=(*entry, True), daemon=True).start()
             else:
-                _emit(
-                    {
-                        "event": "error",
-                        "id": req_id,
-                        "error_type": "ValueError",
-                        "error": f"Unknown worker command: {cmd!r}",
-                    }
-                )
+                _run_inference(*entry)
+        if rolling_dispatcher is not None:
+            rolling_dispatcher.close()
+            rolling_dispatcher = None
+        flushed = _flush_prefix_trees_once()
+        _emit({"event": "bye", "id": 0, "pid": os.getpid(), "flushed_segments": flushed})
         return 0
     finally:
         with cancel_lock:

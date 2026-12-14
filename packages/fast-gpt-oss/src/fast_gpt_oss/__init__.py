@@ -1,4 +1,4 @@
-"""Hardware-limit Apple Silicon `openai/gpt-oss-20b` inference engine."""
+"""Hardware-limit Apple Silicon `gpt-oss` (`20B` & `120B`) inference engine."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import importlib
 from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_120B_HF_REPO": (".paths", "DEFAULT_120B_HF_REPO"),
     "DEFAULT_HF_REPO": (".paths", "DEFAULT_HF_REPO"),
     "FALLBACK_HF_REPO": (".paths", "FALLBACK_HF_REPO"),
     "FastGptOssEngine": (".engine", "FastGptOssEngine"),
@@ -20,6 +21,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GrammarHelper": (".grammar", "GrammarHelper"),
     "KernelSpec": (".kernels", "KernelSpec"),
     "O200kVocabRemapper": (".tokenizer", "O200kVocabRemapper"),
+    "PackGptOssReport": (".packager", "PackGptOssReport"),
     "ParquetExtractSummary": (".pipeline", "ParquetExtractSummary"),
     "WhitespaceGuard": (".grammar", "WhitespaceGuard"),
     "WhitespaceGuardedMatcher": (".grammar", "WhitespaceGuardedMatcher"),
@@ -29,6 +31,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "extract_parquet": (".pipeline", "extract_parquet"),
     "format_harmony_chat": (".tokenizer", "format_harmony_chat"),
     "make_gpt_oss_handler": (".server", "make_gpt_oss_handler"),
+    "pack_gpt_oss_checkpoint": (".packager", "pack_gpt_oss_checkpoint"),
     "parse_harmony_output": (".tokenizer", "parse_harmony_output"),
     "resolve_paths": (".paths", "resolve_paths"),
 }

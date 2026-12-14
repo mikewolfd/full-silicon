@@ -15,6 +15,7 @@
   ZERO `sorry`, ZERO `admit`, ZERO `native_decide`, ZERO custom axioms.
 -/
 import LeechT8Defs
+import LeechT8EnvelopesProof
 import LeechT8BurnsideData
 import LeechT8InnerBallData
 import LeechT8CertKernel
@@ -94,6 +95,8 @@ private theorem octadsAllValid_mem :
 
 theorem leech_t8_r4_half_shell_exact :
     276 * 2 + 759 * 64 + 2048 * 24 = N_R4 ∧
+    leechOctads.length = 759 ∧
+    octadsStrictlySortedAux 0 leechOctads = true ∧
     (∀ (a b : Fin 24) (hab : a.val < b.val) (posB : Bool),
       InLeechInt (shape1Vec a.val b.val posB) ∧
       dot24 (shape1Vec a.val b.val posB) (shape1Vec a.val b.val posB) = 32) ∧
@@ -104,6 +107,8 @@ theorem leech_t8_r4_half_shell_exact :
       InLeechInt (shape3Vec h.val p.val) ∧
       dot24 (shape3Vec h.val p.val) (shape3Vec h.val p.val) = 32) :=
   ⟨r4Half_cardinality,
+   leechOctads_len,
+   leechOctads_sorted,
    shape1Vec_inLeech_norm32,
    fun o ho s => shape2Vec_inLeech_norm32 (octadsAllValid_mem leechOctads leechOctads_all_valid o ho) s,
    shape3Vec_inLeech_norm32⟩
@@ -2173,7 +2178,7 @@ private theorem sumR4R_le (f g : Vec24I → ℝ)
     (h : ∀ v, InLeechInt v → dot24 v v = 32 → f v ≤ g v) :
     sumR4R f ≤ sumR4R g := by
   unfold sumR4R
-  rcases leech_t8_r4_half_shell_exact with ⟨_, h1v, h2v, h3v⟩
+  rcases leech_t8_r4_half_shell_exact with ⟨_, _, _, h1v, h2v, h3v⟩
   have s1 : sumFin 24 (fun a => sumFin 24 (fun b =>
       if a.val < b.val then f (shape1Vec a.val b.val false) + f (shape1Vec a.val b.val true) else 0)) ≤
     sumFin 24 (fun a => sumFin 24 (fun b =>
@@ -2848,5 +2853,22 @@ theorem leech_t8_orbit_cert_sound
     linarith
   have hfac_pos : (0 : ℝ) < ((2 : ℝ) ^ 39) * (N_R4 : ℝ) := by unfold N_R4; norm_num
   exact (mul_pos_iff_of_pos_left hfac_pos).mp hscaled_pos
+
+theorem leech_t8_universal_envelopes_sound : UniversalEnvelopesSound :=
+  LeechT8.leech_t8_universal_envelopes_sound
+
+theorem leech_t8_orbit_cert_sound_uncond
+    (cert : LeechOrbitCert)
+    (hbase : BaseMomentsExact cert.k0Num cert.base)
+    (hchk : checkLeechOrbitNat cert = true)
+    (Wvv4 WI4 Δ6 : ℝ)
+    (hbox : InDSBox cert.box Wvv4 WI4 Δ6) :
+    ∀ (δ u : Fin 24 → ℝ),
+      InVoronoiT8 δ →
+      normSq24R δ ≤ (1 : ℝ) / 32 →
+      ((115 : ℝ) / 100) ^ 2 ≤ normSq24R (fun i => t8Point cert.k0Num i + δ i) →
+      0 < normSq24R u →
+      0 < blochHessianQuad_Leech Wvv4 WI4 Δ6 (fun i => t8Point cert.k0Num i + δ i) u :=
+  leech_t8_orbit_cert_sound leech_t8_universal_envelopes_sound cert hbase hchk Wvv4 WI4 Δ6 hbox
 
 end LeechT8Proofs

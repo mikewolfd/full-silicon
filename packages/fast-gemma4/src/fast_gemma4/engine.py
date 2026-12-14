@@ -15,7 +15,7 @@ import warnings
 import mlx.core as mx
 import numpy as np
 
-from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
+from fast_shared.bench import restore_wired_limit
 from fast_shared.grammar import detect_catastrophic_token_loop
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
@@ -25,6 +25,8 @@ from fast_shared.prefix_tree import (
     chain_key,
     recommended_prefix_budget_bytes,
 )
+from fast_shared.runtime_lessons import EngineMemoryLifecycle, WaveMemoryReclaimer
+from fast_shared.serving_options import UnsupportedGenerationOption
 from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .ane_pipeline import (
@@ -77,6 +79,7 @@ class GenerationItem:
     finish_reason: str
     telemetry: list[dict[str, float]] | None = None
     reasoning: str | None = None
+    generation_settings: dict[str, Any] | None = None
 
 
 def _decode_answer_and_reasoning(tokenizer: Any, full_out_ids: Sequence[int]) -> tuple[str, str | None, list[int]]:
@@ -595,17 +598,20 @@ class FastGemma4Engine:
         self.default_max_b_slots = int(max_b_slots) if max_b_slots is not None else (128 if self._is_low_ram else 256)
         eff_prefix_cache = (2 if self._is_low_ram else 8) if max_prefix_cache is None else int(max_prefix_cache)
 
-        # Bound MLX buffer allocator cache to 256 MB (`16.9 GB -> ~5.5 GB` RSS hygiene; restored in close()).
-        self._prev_cache_limit: int | None = None
-        set_cl = getattr(mx, "set_cache_limit", None)
-        if callable(set_cl):
-            try:
-                self._prev_cache_limit = int(set_cl(self.DEFAULT_CACHE_LIMIT_BYTES))
-            except Exception:
-                self._prev_cache_limit = None
-
-        # Pin Metal wired working set cleanly (restored in close()) to eliminate macOS swap/page-fault jitter.
-        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(mx_mod=mx)
+        # Bound MLX buffer allocator cache to 256 MB (`16.9 GB -> ~5.5 GB` RSS hygiene) and pin
+        # safe Metal wired limit via unified `EngineMemoryLifecycle` (restored in close()).
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=self.DEFAULT_CACHE_LIMIT_BYTES,
+            apply_wired_limit=True,
+            host_bytes=(int(self._host_ram_gib * (1 << 30)) if self._host_ram_gib > 0.0 else None),
+            mx_mod=mx,
+        ).enter()
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._wave_reclaimer.is_low_ram = self._is_low_ram
+        self._prev_cache_limit: int | None = self._memory_lifecycle.prev_cache_limit_bytes
+        self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
         try:
             self.paths: Gemma4Paths = resolve_paths(home)
@@ -966,6 +972,19 @@ class FastGemma4Engine:
             out["prefix_disk"] = pds.stats()
         return out
 
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient prefix/grammar/drafter buffers under Mach VM memory pressure (`fs-ae3e`)."""
+        self._b1_slot_cache_buf = None
+        if hasattr(self, "_grammar_cache"):
+            self._grammar_cache.clear()
+        self.clear_session_drafters()
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is not None and callable(getattr(ptree, "clear", None)):
+            try:
+                ptree.clear()
+            except Exception:
+                pass
+
     def close(self) -> None:
         self.mtp_drafter = None
         self._mtp_drafter_auto_attempted = False
@@ -990,6 +1009,12 @@ class FastGemma4Engine:
                 model._ple_mmap_i8 = None  # type: ignore[attr-defined]
             if getattr(model, "_ple_mmap_scales", None) is not None:
                 model._ple_mmap_scales = None  # type: ignore[attr-defined]
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close(clear_cache=True)
+            self._prev_cache_limit = None
+            self._prev_wired_limit = None
+            return
         prev_cl = getattr(self, "_prev_cache_limit", None)
         if prev_cl is not None:
             set_cl = getattr(mx, "set_cache_limit", None)
@@ -1008,7 +1033,7 @@ class FastGemma4Engine:
 
     def _ensure_ane_ready(self) -> tuple[AnePrefixRunner, np.ndarray, np.ndarray]:
         if not self.ane_available or self._ane_bundle is None:
-            raise RuntimeError("ANE Early14 bundle or libgemma4_ane_prefix.dylib is unavailable.")
+            raise UnsupportedGenerationOption("ANE Early14 bundle or libgemma4_ane_prefix.dylib is unavailable.")
         if self._ane_runner is None:
             self._ane_runner = AnePrefixRunner(self.paths.lib_ane_prefix, self._ane_bundle)
         if self._w_emb is None or self._w_pli14 is None:
@@ -1079,11 +1104,10 @@ class FastGemma4Engine:
     def _b1_gc_watermark_bytes(self) -> int:
         """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
         host_gib = float(getattr(self, "_host_ram_gib", 0.0) or 0.0)
-        is_low_ram = bool(getattr(self, "_is_low_ram", False))
-        if host_gib > 0.0:
-            cap = (1 << 30) if is_low_ram else (2 << 30)
-            return max(512 << 20, min(int(host_gib * 0.10 * (1 << 30)), cap))
-        return (512 << 20) if is_low_ram else (2 << 30)
+        return WaveMemoryReclaimer.compute_gc_watermark_bytes(
+            int(host_gib * (1 << 30)) if host_gib > 0.0 else 0,
+            is_low_ram=bool(getattr(self, "_is_low_ram", False)),
+        )
 
     def _acquire_b1_slot_cache(
         self,
@@ -1205,79 +1229,27 @@ class FastGemma4Engine:
         prompt_tokens: int = 0,
         clear_mlx_on_small_batch: bool = True,
     ) -> bool:
-        """Decouple fast `<0.2 ms` `mx.clear_cache()` from stop-the-world `gc.collect()` on `B=1` turns."""
-        gate_enabled = bool(getattr(self, "_gate_b1_wave_gc", True))
-        cache_bytes = 0
-        get_cm = getattr(mx, "get_cache_memory", None)
-        if callable(get_cm):
-            try:
-                cache_bytes = int(get_cm())
-            except Exception:
-                cache_bytes = 0
-        is_low_ram = bool(getattr(self, "_is_low_ram", False))
-        # Set explicit flush watermark strictly above MLX's 256 MiB cache limit (`DEFAULT_CACHE_LIMIT_BYTES`)
-        # so MLX manages steady-state B=1 buffer reuse organically without +2.5 ms full-pool `tlbi` flushes.
-        metal_watermark = (192 << 20) if is_low_ram else (384 << 20)
-        if not gate_enabled:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            if callable(getattr(mx, "clear_cache", None)):
-                mx.clear_cache()
-            return True
-
-        large_wave = (
-            int(batch_w) > 1
-            or int(n_docs) > 1
-            or int(cap_full) >= 2048
-            or int(prompt_tokens) >= 4096
-        )
-        gc_watermark = self._b1_gc_watermark_bytes()
-        active_bytes = 0
-        get_am = getattr(mx, "get_active_memory", None)
-        if callable(get_am):
-            try:
-                active_bytes = int(get_am())
-            except Exception:
-                active_bytes = 0
+        """Decouple fast `<0.2 ms` `mx.clear_cache()` from stop-the-world `gc.collect()` via `WaveMemoryReclaimer`."""
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is None:
+            reclaimer = WaveMemoryReclaimer()
+            self._wave_reclaimer = reclaimer
         host_gib = float(getattr(self, "_host_ram_gib", 0.0) or 0.0)
-        uma_pressure = host_gib > 0.0 and (active_bytes + cache_bytes) > int(host_gib * 0.72 * (1 << 30))
-        severe_gc_pressure = cache_bytes > gc_watermark or uma_pressure
-
-        period = int(getattr(self, "_b1_gc_period", 64))
-        periodic_due = False
-        if not large_wave and not severe_gc_pressure and period > 0:
-            skip_cnt = int(getattr(self, "_b1_gc_skip_count", 0)) + 1
-            if skip_cnt >= period:
-                periodic_due = True
-                self._b1_gc_skip_count = 0
-            else:
-                self._b1_gc_skip_count = skip_cnt
-
-        did_gc = False
-        if large_wave or severe_gc_pressure or periodic_due:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            did_gc = True
-            if not clear_mlx_on_small_batch and callable(get_cm):
-                try:
-                    cache_bytes = int(get_cm())
-                except Exception:
-                    pass
-
-        did_clear = False
-        should_clear_mlx = (
-            cache_bytes > metal_watermark
-            or uma_pressure
-            or int(n_docs) >= 8
-            or int(cap_full) >= 2048
-            or int(prompt_tokens) >= 4096
-            or (did_gc and clear_mlx_on_small_batch)
+        reclaimer.skip_count = int(getattr(self, "_b1_gc_skip_count", 0))
+        reclaimed = reclaimer.reclaim(
+            batch_w=batch_w,
+            n_docs=n_docs,
+            cap_full=cap_full,
+            prompt_tokens=prompt_tokens,
+            clear_mlx_on_small_batch=clear_mlx_on_small_batch,
+            host_memory_bytes=int(host_gib * (1 << 30)) if host_gib > 0.0 else 0,
+            is_low_ram=bool(getattr(self, "_is_low_ram", False)),
+            gate_enabled=bool(getattr(self, "_gate_b1_wave_gc", True)),
+            b1_gc_period=int(getattr(self, "_b1_gc_period", 64)),
+            mx_mod=mx,
         )
-        if should_clear_mlx and callable(getattr(mx, "clear_cache", None)):
-            mx.clear_cache()
-            did_clear = True
-
-        return did_gc or did_clear
+        self._b1_gc_skip_count = reclaimer.skip_count
+        return reclaimed
 
     def _can_use_prefix_tree(self) -> bool:
         ptree = getattr(self, "prefix_tree", None)
@@ -1702,7 +1674,7 @@ class FastGemma4Engine:
             self._ane_ring_checked = True
         if self._ane_ring_bundle is None:
             if require:
-                raise RuntimeError(
+                raise UnsupportedGenerationOption(
                     f"No valid {variant} ANE ring bundle (`0` CPU runtime ops) available for {self.model.model_dir}."
                 )
             return None
@@ -2088,6 +2060,7 @@ class FastGemma4Engine:
         max_whitespace_run: int | None = None,
         canon_bpe_tier_a: bool | None = None,
         max_soft_tokens: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         eff_thinking = bool(enable_thinking)
         if not eff_thinking and json_schema is None:
@@ -2147,16 +2120,22 @@ class FastGemma4Engine:
                     speculative=speculative,
                     has_grammar=(grammar is not None),
                 )
+                eff_ignore_eos = bool(ignore_eos and grammar is None)
+                eff_stop_ids = frozenset() if eff_ignore_eos else self.tokenizer.stop_token_ids
                 decode_fn = self._loop_decode_fn() if grammar is None else None
                 # Never abort schema-constrained JSON mid-object; valid long lists repeat keys legitimately.
-                guarded_model = self.model if grammar is not None else _MultimodalLoopGuardModel(self.model, decode_fn=decode_fn)
+                guarded_model = (
+                    self.model
+                    if (grammar is not None or eff_ignore_eos)
+                    else _MultimodalLoopGuardModel(self.model, decode_fn=decode_fn)
+                )
                 t_dec_guard0 = time.perf_counter()
                 try:
                     if mtp_drafter is not None and cache.get("_last_x_in") is not None:
                         dec_res = run_decode_mtp(
                             guarded_model,
                             mtp_drafter,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             grammar,
                             lg0,
                             ob0,
@@ -2173,7 +2152,7 @@ class FastGemma4Engine:
                     else:
                         dec_res = run_decode_batch(
                             guarded_model,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             grammar,
                             lg0,
                             ob0,
@@ -2246,6 +2225,10 @@ class FastGemma4Engine:
                 self.last_multimodal_stats["loop_period"] = int(dec_res.get("loop_period", 0))
                 self.last_multimodal_stats["loop_repeats"] = int(dec_res.get("loop_repeats", 0))
             return GenerationItem(
+                generation_settings={
+                    "speculative": self.last_multimodal_stats["used_speculative"],
+                    "speculative_backend": self.last_multimodal_stats["speculative_backend"],
+                },
                 text=txt,
                 parsed=parsed,
                 token_ids=full_out_ids,
@@ -2283,6 +2266,7 @@ class FastGemma4Engine:
         kv_i8: bool | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
         """Execute batched continuous multimodal rolling (`n >= 2`) or `B=1` MTP (`n == 1` / `batch_size == 1`)."""
         if len(images_list) != len(prompts):
@@ -2347,6 +2331,7 @@ class FastGemma4Engine:
                         max_whitespace_run=max_whitespace_run,
                         canon_bpe_tier_a=canon_bpe_tier_a,
                         max_soft_tokens=max_soft_tokens,
+                        ignore_eos=ignore_eos,
                     )
                     st = self.last_multimodal_stats
                     tot_vis += float(st.get("vision_sec", 0.0))
@@ -2369,6 +2354,7 @@ class FastGemma4Engine:
                         whitespace_flexible=whitespace_flexible,
                         max_whitespace_run=max_whitespace_run,
                         canon_bpe_tier_a=canon_bpe_tier_a,
+                        ignore_eos=ignore_eos,
                     )
                 items.append(it)
                 tot_prompt += int(it.prompt_tokens)
@@ -2679,12 +2665,45 @@ class FastGemma4Engine:
             if collect_telemetry or collect_valid_lse:
                 roll_extra_kw["collect_telemetry"] = bool(collect_telemetry)
                 roll_extra_kw["collect_valid_lse"] = bool(collect_valid_lse)
+            has_mm_schema = bool(
+                grammar is not None
+                or (resolved_grammars is not None and any(g is not None for g in resolved_grammars))
+            )
+            mm_spec_mode = normalize_speculative_mode(getattr(self, "speculative_mode", "auto"))
+            if (
+                (not bool(getattr(self.model, "enable_moe", False)))
+                and speculative is not False
+                and (not collect_telemetry)
+                and (not collect_valid_lse)
+            ):
+                mm_mtp_dr = None if mm_spec_mode == "suffix" else getattr(self, "mtp_drafter", None)
+                mm_mtp_fn = (
+                    None
+                    if (mm_spec_mode == "suffix" or mm_mtp_dr is not None)
+                    else (
+                        lambda: self._maybe_ensure_mtp_drafter(
+                            use_ane=False,
+                            batch_w=1,
+                            temperature=0.0,
+                            speculative=speculative,
+                            has_grammar=has_mm_schema,
+                        )
+                    )
+                )
+                mm_suf_dr = None if mm_spec_mode == "mtp" else self._resolve_session_suffix_drafter()[0]
+                roll_extra_kw["mtp_drafter"] = mm_mtp_dr
+                roll_extra_kw["mtp_drafter_fn"] = mm_mtp_fn
+                roll_extra_kw["suffix_drafter"] = mm_suf_dr
+                roll_extra_kw["b1_mtp_handoff"] = True
+            else:
+                roll_extra_kw["b1_mtp_handoff"] = False
 
             self.model.prefill_slots_lazy_lg = _mm_prefill_slots  # type: ignore[method-assign]
+            mm_stop_ids = frozenset() if (ignore_eos and not has_mm_schema) else self.tokenizer.stop_token_ids
             try:
                 roll_res = run_decode_rolling(
                     self.model,
-                    self.tokenizer.stop_token_ids,
+                    mm_stop_ids,
                     grammar,
                     pkv,
                     tagged_sufs,
@@ -2829,6 +2848,7 @@ class FastGemma4Engine:
         session_id: str | None = None,
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         if images:
             return self._generate_multimodal(
@@ -2849,6 +2869,7 @@ class FastGemma4Engine:
                 max_whitespace_run=max_whitespace_run,
                 canon_bpe_tier_a=canon_bpe_tier_a,
                 max_soft_tokens=max_soft_tokens,
+                ignore_eos=ignore_eos,
             )
         res = self.generate_batch(
             [prompt],
@@ -2880,8 +2901,14 @@ class FastGemma4Engine:
             session_id=session_id,
             speculative_mode=speculative_mode,
             cascade_hysteresis_k0=cascade_hysteresis_k0,
+            ignore_eos=ignore_eos,
         )
-        return res.items[0]
+        item = res.items[0]
+        item.generation_settings = {
+            k: res.stats[k] for k in ("mode_used", "speculative", "speculative_backend",
+                                      "two_pass_thinking", "auto_answer_reserve", "drafting_by_pass") if k in res.stats
+        }
+        return item
 
     def extract_kie(
         self,
@@ -3062,6 +3089,56 @@ class FastGemma4Engine:
             if collect_telemetry or collect_valid_lse:
                 extra_kw["collect_telemetry"] = bool(collect_telemetry)
                 extra_kw["collect_valid_lse"] = bool(collect_valid_lse)
+            req_handoff = bool(_compat_kwargs.get("b1_mtp_handoff", True))
+            req_spec = _compat_kwargs.get("speculative", None)
+            r_spec_mode = normalize_speculative_mode(
+                _compat_kwargs.get("speculative_mode", getattr(self, "speculative_mode", "auto"))
+            )
+            if (
+                req_handoff
+                and req_spec is not False
+                and float(temperature) <= 0.0
+                and (not collect_telemetry)
+                and (not collect_valid_lse)
+                and (not bool(getattr(self.model, "enable_moe", False)))
+            ):
+                if "mtp_drafter" in _compat_kwargs:
+                    r_mtp_dr = _compat_kwargs["mtp_drafter"]
+                    r_mtp_fn = _compat_kwargs.get("mtp_drafter_fn")
+                elif r_spec_mode == "suffix":
+                    r_mtp_dr = None
+                    r_mtp_fn = None
+                else:
+                    r_mtp_dr = getattr(self, "mtp_drafter", None)
+                    r_mtp_fn = (
+                        _compat_kwargs["mtp_drafter_fn"]
+                        if "mtp_drafter_fn" in _compat_kwargs
+                        else (
+                            None
+                            if r_mtp_dr is not None
+                            else (
+                                lambda: self._maybe_ensure_mtp_drafter(
+                                    use_ane=False,
+                                    batch_w=1,
+                                    temperature=float(temperature),
+                                    speculative=req_spec,
+                                    has_grammar=has_schema,
+                                )
+                            )
+                        )
+                    )
+                if "suffix_drafter" in _compat_kwargs:
+                    r_suf_dr = _compat_kwargs["suffix_drafter"]
+                elif r_spec_mode == "mtp":
+                    r_suf_dr = None
+                else:
+                    r_suf_dr = self._resolve_session_suffix_drafter()[0]
+                extra_kw["mtp_drafter"] = r_mtp_dr
+                extra_kw["mtp_drafter_fn"] = r_mtp_fn
+                extra_kw["suffix_drafter"] = r_suf_dr
+                extra_kw["b1_mtp_handoff"] = True
+            else:
+                extra_kw["b1_mtp_handoff"] = False
             return run_decode_rolling(
                 self.model,
                 self.tokenizer.stop_token_ids,
@@ -3111,6 +3188,8 @@ class FastGemma4Engine:
         kv_i8: bool | str | None,
         profile: str | None,
         auto_answer_reserve_applied: bool = False,
+        speculative_mode: str = "auto",
+        cascade_hysteresis_k0: int = 1,
     ) -> GenerationBatchResult:
         """Run rolling Pass-1 thinking up to `thinking_budget`, then close unclosed `<|channel>` and decode `answer_budget`."""
         t0 = time.perf_counter()
@@ -3133,6 +3212,8 @@ class FastGemma4Engine:
             seed=seed,
             mode=mode,
             speculative=speculative,
+            speculative_mode=speculative_mode,
+            cascade_hysteresis_k0=cascade_hysteresis_k0,
             batch_size=batch_size,
             compact=compact,
             use_chat_template=use_chat_template,
@@ -3196,6 +3277,7 @@ class FastGemma4Engine:
         pass2_pre_sec = 0.0
         pass2_out_tok = 0
         pass2_ane = False
+        drafting = {"thinking": {k: res1.stats.get(k) for k in ("speculative", "speculative_backend")}}
         if pass2_indices and int(answer_budget) > 0:
             if callable(getattr(mx, "clear_cache", None)):
                 mx.clear_cache()
@@ -3215,7 +3297,15 @@ class FastGemma4Engine:
                 enable_ff_jump=enable_ff_jump,
                 mode=mode,
                 cache_prefix=(len(pass2_indices) > 1),
+                speculative=speculative,
+                speculative_mode=speculative_mode,
             )
+            backends = [name for key, name in (("b1_suffix_handoffs", "session_suffix_linear"),
+                                                 ("b1_mtp_handoffs", "mtp")) if roll2.get(key)]
+            drafting["answer"] = {
+                "speculative": roll2.get("used_speculative"),
+                "speculative_backend": "+".join(backends) or None,
+            }
             pass2_pre_sec = float(roll2.get("prefill_sec", 0.0) or 0.0)
             pass2_dec_sec = float(roll2.get("decode_sec", 0.0) or 0.0)
             pass2_out_tok = int(roll2.get("tot_out_tok", 0) or 0)
@@ -3260,6 +3350,12 @@ class FastGemma4Engine:
             else "gpu"
         )
         stats = dict(res1.stats)
+        if "answer" in drafting:
+            used = [step["speculative"] for step in drafting.values()]
+            stats["speculative"] = True if any(used) else (None if None in used else False)
+            names = {step["speculative_backend"] for step in drafting.values() if step["speculative"]}
+            stats["speculative_backend"] = next(iter(names)) if len(names) == 1 else None
+        stats["drafting_by_pass"] = drafting
         stats.update(
             {
                 "mode_used": mode_used,
@@ -3326,6 +3422,7 @@ class FastGemma4Engine:
         session_id: str | None = None,
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
         if not prompts:
             return GenerationBatchResult(items=[], stats={"docs_per_sec": 0.0, "decode_tok_s": 0.0})
@@ -3372,6 +3469,7 @@ class FastGemma4Engine:
                 session_id=session_id,
                 speculative_mode=speculative_mode,
                 cascade_hysteresis_k0=cascade_hysteresis_k0,
+                ignore_eos=ignore_eos,
             )
         finally:
             self._exit_batch_adapters(pb_gate, pr_rt)
@@ -3414,6 +3512,7 @@ class FastGemma4Engine:
         session_id: str | None = None,
         speculative_mode: str | None = None,
         cascade_hysteresis_k0: int | None = None,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
 
         if images_list is not None:
@@ -3447,6 +3546,7 @@ class FastGemma4Engine:
                     kv_i8=kv_i8 if isinstance(kv_i8, bool) else None,
                     collect_telemetry=collect_telemetry,
                     collect_valid_lse=collect_valid_lse,
+                    ignore_eos=ignore_eos,
                 )
 
         if per_doc_grammars is not None and len(per_doc_grammars) != len(prompts):
@@ -3510,6 +3610,7 @@ class FastGemma4Engine:
             and eff_two_pass_budget is not None
             and json_schema is None
             and per_doc_grammars is None
+            and not ignore_eos
             and not collect_telemetry
             and not collect_valid_lse
         ):
@@ -3539,6 +3640,8 @@ class FastGemma4Engine:
                 kv_i8=kv_i8,
                 profile=profile,
                 auto_answer_reserve_applied=auto_reserve_used,
+                speculative_mode=eff_spec_mode,
+                cascade_hysteresis_k0=eff_hysteresis_k0,
             )
 
         with self._gpu_lock:
@@ -3580,6 +3683,20 @@ class FastGemma4Engine:
 
             has_schema = (grammar is not None) or (
                 resolved_grammars is not None and any(g is not None for g in resolved_grammars)
+            )
+            eff_ignore_eos = bool(ignore_eos and not has_schema)
+            any_unconstrained = (
+                (grammar is None)
+                if resolved_grammars is None
+                else any(g is None for g in resolved_grammars)
+            )
+            # Grammar-constrained docs terminate via matcher.is_stopped(), so empty stop_ids
+            # honors ignore_eos=True per unconstrained doc (including mixed-schema batches)
+            # while leaving all-schema batches untouched.
+            eff_stop_ids = (
+                frozenset()
+                if (ignore_eos and any_unconstrained)
+                else self.tokenizer.stop_token_ids
             )
             _, req_ane_batch = _parse_use_ane_ring(use_ane_ring)
             eff_kv_i8 = self.resolve_call_kv_i8(
@@ -3656,6 +3773,21 @@ class FastGemma4Engine:
             )
             if ring_for_batch is not None:
                 use_ane = False
+            gov = getattr(self, "_memory_governor", None)
+            if gov is not None and wave_bs >= 1:
+                try:
+                    wave_bs = max(
+                        1,
+                        int(
+                            gov.adapt(
+                                wave_bs,
+                                base_cache_limit_mb=max(1, self.DEFAULT_CACHE_LIMIT_BYTES >> 20),
+                                apply_mlx=True,
+                            ).b_slots
+                        ),
+                    )
+                except Exception:
+                    pass
             waves = [list(range(i0, min(n_docs, i0 + wave_bs))) for i0 in range(0, n_docs, wave_bs)]
 
             all_gen_toks: list[list[int]] = [[] for _ in range(n_docs)]
@@ -3686,7 +3818,7 @@ class FastGemma4Engine:
                     return run_decode_mtp(
                         self.model,
                         mtp_drafter,
-                        self.tokenizer.stop_token_ids,
+                        eff_stop_ids,
                         grammar,
                         lg0,
                         ob0,
@@ -3710,7 +3842,7 @@ class FastGemma4Engine:
                     w_prompts = [full_prompts[idx] for idx in w_indices]
                     return run_decode_prompt_lookup(
                         self.model,
-                        self.tokenizer.stop_token_ids,
+                        eff_stop_ids,
                         grammar,
                         lg0,
                         ob0,
@@ -3723,7 +3855,7 @@ class FastGemma4Engine:
                     )
                 dec_res = run_decode_batch(
                     self.model,
-                    self.tokenizer.stop_token_ids,
+                    eff_stop_ids,
                     grammar,
                     lg0,
                     ob0,
@@ -3910,7 +4042,7 @@ class FastGemma4Engine:
                         doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
                         dec_res = run_decode_suffix_mtp_cascade_b1(
                             self.model,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             doc_g,
                             x0,
                             am0,
@@ -3967,7 +4099,7 @@ class FastGemma4Engine:
                         dec_res = run_decode_mtp(
                             self.model,
                             mtp_drafter_w,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             grammar,
                             x_or_lg0,
                             ob0,
@@ -4026,7 +4158,7 @@ class FastGemma4Engine:
                         doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
                         dec_res = run_decode_session_suffix_b1(
                             self.model,
-                            self.tokenizer.stop_token_ids,
+                            eff_stop_ids,
                             doc_g,
                             x0,
                             ob0,
@@ -4180,9 +4312,41 @@ class FastGemma4Engine:
                 if getattr(self, "kv_sketch_k", None) is not None:
                     roll_extra_kw["kv_sketch_k"] = getattr(self, "kv_sketch_k", None)
                     roll_extra_kw["kv_sketch_min_seq_len"] = getattr(self, "kv_sketch_min_seq_len", None)
+                has_roll_schema = bool(
+                    grammar is not None
+                    or (resolved_grammars is not None and any(g is not None for g in resolved_grammars))
+                )
+                if (
+                    (not bool(getattr(self.model, "enable_moe", False)))
+                    and eff_spec is not False
+                    and float(temperature) <= 0.0
+                    and (not collect_telemetry)
+                    and (not collect_valid_lse)
+                ):
+                    g_mtp_dr = None if eff_spec_mode == "suffix" else getattr(self, "mtp_drafter", None)
+                    g_mtp_fn = (
+                        None
+                        if (eff_spec_mode == "suffix" or g_mtp_dr is not None)
+                        else (
+                            lambda: self._maybe_ensure_mtp_drafter(
+                                use_ane=False,
+                                batch_w=1,
+                                temperature=float(temperature),
+                                speculative=eff_spec,
+                                has_grammar=has_roll_schema,
+                            )
+                        )
+                    )
+                    g_suf_dr = None if eff_spec_mode == "mtp" else self._resolve_session_suffix_drafter()[0]
+                    roll_extra_kw["mtp_drafter"] = g_mtp_dr
+                    roll_extra_kw["mtp_drafter_fn"] = g_mtp_fn
+                    roll_extra_kw["suffix_drafter"] = g_suf_dr
+                    roll_extra_kw["b1_mtp_handoff"] = True
+                else:
+                    roll_extra_kw["b1_mtp_handoff"] = False
                 roll_res = run_decode_rolling(
                     self.model,
-                    self.tokenizer.stop_token_ids,
+                    eff_stop_ids,
                     grammar,
                     pkv,
                     suf_all,
@@ -4224,6 +4388,8 @@ class FastGemma4Engine:
                     "ane_busy_sec": float(roll_res.get("ane_busy_sec", 0.0)),
                     "ane_nan_fallbacks": int(roll_res.get("ane_nan_fallbacks", 0)),
                     "gpu_boot_cohorts": int(roll_res.get("gpu_boot_cohorts", 0)),
+                    "b1_handoffs": int(roll_res.get("b1_handoffs", 0)),
+                    "b1_mtp_handoffs": int(roll_res.get("b1_mtp_handoffs", 0)),
                 }
                 if roll_res.get("used_speculative"):
                     any_spec_used = True

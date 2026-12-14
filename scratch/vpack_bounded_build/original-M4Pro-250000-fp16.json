@@ -1,0 +1,35 @@
+{
+  "job": "job-9c72480b1c33",
+  "chip": "M4 Pro",
+  "bundle_sha256": "e378d3aa54d91836310ae571b7c5284ac40406b5f9904c5c4523bb329d70c626",
+  "command_sha256": "ad6a9c1cd9f15c6d2b67266b8d0f41473295301c29c41b88c253e804d834faa2",
+  "threads": 4,
+  "worker": {
+    "quiesce_mode": "headroom",
+    "duration_sec": 2.2954945000019507,
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "peak_phys_footprint_mib": 3326.801
+  },
+  "result": {
+    "n": 250000,
+    "dim": 1024,
+    "precision": "fp16",
+    "elapsed_s": 1.3350396669993643,
+    "process_high_water_rss_mib": 4109.84375,
+    "mlx_peak_mib": 384.07421875,
+    "index_payload_bytes": 545004352,
+    "sha256": {
+      "mu": "2b31869b7dbd0a96782f3357cf3a2b1b14859cb92ccd56d4b27d82d79d72a27a",
+      "codebook": "f5ff1b23c7336781f88d349e0f154d87c18313767ade95b69b5419023f2d61a5",
+      "codes": "b933afb3a816813afa46334fa9ac18689cf5313c2c264d0972ccbf766e0e9e34",
+      "scale_bias": "9dc2fa1721c3af97148a1a4a6bdd8fb78ad237bcd01ecd83606d75bc8545a629",
+      "refine_fp16": "9fe7377dcc392cdc00fc8de501255432eef6313b6f9b969ccb6c3aed8c20aaac"
+    },
+    "source": {
+      "corpus.npy": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+      "gt_ids.npy": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4"
+    }
+  }
+}

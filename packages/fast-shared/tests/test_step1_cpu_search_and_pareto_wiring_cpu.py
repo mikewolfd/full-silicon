@@ -40,6 +40,54 @@ from fast_shared.retrieval_index import (
 from fast_shared.vpack_compressed import EMB2_Q512_QR_VECTOR_SPACE, l2_normalize_f32
 
 
+@pytest.mark.parametrize("engine_type", [FastBgeSmall, FastEmbeddingGemma2, FastPplx])
+def test_ivf_text_batch_searches_each_query_separately(engine_type, monkeypatch) -> None:
+    engine = engine_type.__new__(engine_type)
+    vecs = np.eye(2, 128, dtype=np.float32)
+
+    def encode(texts, **kwargs):
+        return vecs[[int(text) for text in texts]]
+
+    monkeypatch.setattr(engine, "encode_queries" if engine_type is FastPplx else "encode_texts", encode)
+    with build_ivf_index(vecs, doc_offsets=[0, 1, 2], nlist=1, max_threads=1) as index:
+        kw = dict(k=1, nprobe=1, rerank_k=2)
+        ids, scores = engine.search_ivf(index, ["1", "0"], **kw)
+        np.testing.assert_array_equal(ids, [[1], [0]])
+        np.testing.assert_allclose(scores, [[1], [1]])
+        single, _ = engine.search_ivf(index, "1", **kw)
+        np.testing.assert_array_equal(single, [1])
+        empty, _ = engine.search_ivf(index, [], **kw)
+        assert empty.shape == (0, 1)
+        phrases, _ = engine.search_ivf(index, vecs, **kw)
+        assert phrases.shape == (1,)
+
+
+def test_ivf_maxsim_batched_pipeline_and_cli(tmp_path, capsys, monkeypatch) -> None:
+    docs = ["alpha", "beta"]
+    queries = ["beta", "alpha"]
+    vectors = np.eye(2, 128, dtype=np.float32)
+    directory = tmp_path / "index"
+    with build_ivf_index(vectors, doc_offsets=[0, 1, 2], nlist=1, max_threads=1) as index:
+        save_ivf_index(directory, index, doc_ids=docs)
+        pipeline = HybridRetrievalPipeline(dense_index=index, bm25_index=BM25Index(docs))
+        try:
+            for batch in (vectors[::-1], vectors[::-1, None, :]):
+                ids, _ = pipeline.search(queries, batch, k=1, mode="dense")
+                np.testing.assert_array_equal(ids, [[1], [0]])
+        finally:
+            pipeline.close()
+
+    engine = FastBgeSmall.__new__(FastBgeSmall)
+    monkeypatch.setattr(engine, "encode_texts", lambda texts, **kwargs: vectors[[docs.index(t) for t in texts]])
+    monkeypatch.setattr(engine, "close", lambda: None)
+    args = build_bge_parser().parse_args([
+        "search", "--index", str(directory), "--retrieval-mode", "maxsim", "--top-k", "1", "--json", *queries
+    ])
+    assert run_search_command(args, lambda _: engine) == 0
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert [(row["query"], row["hits"][0]["doc_id"]) for row in results] == [(q, q) for q in queries]
+
+
 class _FakePointwiseGenRM:
     """Counts batched score_yes_no_logprob calls to verify single-pass batching & Pareto bypass."""
 

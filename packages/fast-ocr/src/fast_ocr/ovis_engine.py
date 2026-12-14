@@ -49,6 +49,7 @@ from fast_shared.pld_drafter import (
 )
 from fast_shared.suffix_drafter import SessionSuffixTree
 from fast_shared.kv_quant import KVMode, normalize_kv_mode
+from fast_shared.runtime_lessons import EngineMemoryLifecycle, WaveMemoryReclaimer
 from fast_qwen3.kernels import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
 from fast_qwen3.model import DeltaSlotCache, FastQwen3Model, GrowingKVCache, Qwen3Config
 from fast_qwen3.mtp_drafter import verify_draft_sequence_b1
@@ -61,7 +62,7 @@ from fast_qwen3.multimodal_batch import (
 )
 from fast_qwen3.tokenizer import ENDOFTEXT, IM_END, IM_START, THINK_CLOSE, THINK_OPEN, FastQwen3Tokenizer, QwenVocabRemapper
 
-from .apple_vision import AppleVisionOCR, deskew_document_image, normalize_deskew_mode
+from .apple_vision import AppleVisionOCR, _empty_scan_status, deskew_document_image, normalize_deskew_mode
 from .markdown_struct import (
     DynamicTableRowGrammar,
     canonicalize_markdown,
@@ -104,6 +105,7 @@ from .table_qa import (
     detect_vertical_split_tables,
     parse_tables_from_text,
     recover_truncated_table_amounts,
+    render_plain_tables,
 )
 from .region_router import (
     REGION_CROP_MIN_PIXELS,
@@ -249,6 +251,24 @@ def _render_postprocessed_markdown(
         )
     validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
     return rendered, figure_boxes, validation
+
+
+def _previous_decode(
+    text: str, *, model: Path, page: int, rotation: int, crop: tuple[int, int, int, int] | None,
+    reason: str, initial: str | None = None, rendered: str | None = None,
+    continuation: dict[str, Any] | None = None, zoom: dict[str, Any] | None = None,
+    recovery: dict[str, Any] | None = None,
+    attempts: Sequence[dict[str, Any]] = (),
+) -> OCRResult:
+    """Capture the attempt that a loop or table retry would otherwise discard."""
+    return OCRResult(
+        text=rendered if rendered is not None else text, raw_text=text, initial_raw_text=initial,
+        backend_used=f"ovis:{model.name}", page_index=page, rotation_applied_cw=rotation,
+        cropped_box_px=crop, finish_reason=reason, attempts=tuple(attempts),
+        metadata={k: v for k, v in (
+            ("truncation_continuation", continuation), ("zoom_recovery", zoom), ("table_qa_recovery", recovery),
+        ) if v is not None},
+    )
 
 
 def _languages_use_latin_only(languages: Sequence[str] | None) -> bool:
@@ -1679,6 +1699,7 @@ class FastOvisOCREngine:
     ) -> None:
         self._prev_mlx_memory_limit: int | None = None
         self._prev_mlx_cache_limit: int | None = None
+        self._prev_mlx_wired_limit: int | None = None
         self._mlx_budget: Any | None = None
         if apply_memory_limits:
             mem_bytes, cache_bytes, budget = resolve_ocr_mlx_limits(
@@ -1686,140 +1707,157 @@ class FastOvisOCREngine:
                 cache_limit_gb=cache_limit_gb,
             )
             self._mlx_budget = budget
-            if mem_bytes is not None and callable(getattr(mx, "set_memory_limit", None)):
-                self._prev_mlx_memory_limit = int(mx.set_memory_limit(mem_bytes))
-            if cache_bytes is not None and callable(getattr(mx, "set_cache_limit", None)):
-                self._prev_mlx_cache_limit = int(mx.set_cache_limit(cache_bytes))
-
-        if not isinstance(kv_i8, bool) and str(kv_i8).strip().lower() != "auto":
-            _ = normalize_kv_mode(kv_i8)
-
-        self.model_dir = resolve_ocr_model_dir(model_path)
-        self.raw_config: dict[str, Any] = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
-        self.output_format: OutputFormat = output_format
-        self.table_mode: MarkdownTableMode = table_mode
-        self.strict_markdown_grammar: bool = bool(strict_markdown_grammar)
-        self.zoom_recover: ZoomRecoverMode = coerce_zoom_recover_setting(zoom_recover)
-        self.crop_margins: bool = bool(crop_margins)
-        self.crop_pad_px: int = max(0, int(crop_pad_px))
-        self.auto_orient: bool = bool(auto_orient)
-        self.adaptive_resolution: bool = bool(adaptive_resolution)
-        self.deskew: str = normalize_deskew_mode(deskew)
-        self.speculative: SpeculativeMode = speculative
-        self.draft_k: int = max(1, int(draft_k))
-        self.cross_page_suffix: bool = bool(cross_page_suffix)
-        self.session_suffix_max_bytes: int = min(
-            _DEFAULT_PDF_SUFFIX_MAX_BYTES,
-            max(65_536, int(session_suffix_max_bytes)),
-        )
-        self._doc_suffix_tree: SessionSuffixTree | None = None
-        self._doc_suffix_active: bool = False
-        self.vit_quant_bits: int | None = vit_quant_bits
-        self.prefill_chunk_size: int = max(0, int(prefill_chunk_size))
-        self.max_tokens: int = max(1, int(max_tokens))
-        self.loop_breaker: bool = bool(loop_breaker)
-        self.auto_loop_recover: bool = bool(auto_loop_recover)
-        self.strip_headers_footers: bool = bool(strip_headers_footers)
-        self.normalize_faded_scans: bool = bool(normalize_faded_scans)
-        self.continue_on_truncation: bool = bool(continue_on_truncation)
-        self.kv_i8: KVMode | bool | str = kv_i8
-        self.gdn_state_mode: str = str(gdn_state_mode)
-        self.prompt_first: bool = bool(prompt_first)
-        self.drop_white_patches: bool = bool(drop_white_patches)
-        # Full output head by default: an owner decision of 2026-11-28, measured on OvisOCR3.
-        # - CJK pages: 13W/0L, mean 0.21 -> 0.70.
-        # - Latin pages: text near-identical (byte-identical on FinTabNet 30/30 and 148/148, 22/23 OmniDoc, 38/42 olmOCR,
-        #   each changed page within +-0.004); wall 1.045-1.096x; MLX peak slightly lower (no separate subset head).
-        # The same switch governs the OvisOCR2 fallback, which shows the same trade: FinTabNet(30) 30/30 byte-identical,
-        # wall 1.075x, MLX peak 1.97 -> 1.82 GB; CJK 0.10 -> 0.55 (11W/0L/2T); cap-length pages 4 -> 2.
-        # The 140K Latin subset stays opt-in (latin_only=True) for known Latin-only corpora. A pruned vocab_size implies it.
-        self.latin_only: bool = _resolve_latin_only(latin_only, vocab_size)
-        self.script_head_routing: bool = bool(script_head_routing)
-        self.low_confidence_escape: bool = bool(low_confidence_escape)
-        self.languages: tuple[str, ...] | None = tuple(languages) if languages is not None else None
-        self.collect_logprob_confidence: str = _normalize_confidence_mode(collect_logprob_confidence)
-        self._confidence_worker: _StepConfidenceWorker | None = None
-
-        self.image_token_id: int = int(self.raw_config.get("image_token_id", 248056))
-        self.vision_start_token_id: int = int(self.raw_config.get("vision_start_token_id", 248053))
-        self.vision_end_token_id: int = int(self.raw_config.get("vision_end_token_id", 248054))
-        self.video_token_id: int = int(self.raw_config.get("video_token_id", 248057))
-
-        lm_cfg = Qwen3Config.from_dict(self.raw_config)
-        self.tokenizer = FastQwen3Tokenizer(self.model_dir, full_vocab_size=lm_cfg.vocab_size)
-        specials = (
-            self.image_token_id,
-            self.vision_start_token_id,
-            self.vision_end_token_id,
-            self.video_token_id,
-        )
-        self.vocab_remap: QwenVocabRemapper | None = build_ocr_vocab_subset(
-            self.tokenizer,
-            full_vocab_size=lm_cfg.vocab_size,
-            special_ids=specials,
-            target_size=vocab_size,
-            latin_only=self.latin_only,
-            languages=self.languages,
-        )
-        if self.vocab_remap is not None and self.vocab_remap.vocab_size >= lm_cfg.vocab_size:
-            self.vocab_remap = None
-
-        self.vision_model = FastQwen35VisionModel.from_pretrained(
-            self.model_dir,
-            quantize_bits=vit_quant_bits,
-        )
-        self.lm, _ = FastQwen3Model.from_pretrained(
-            self.model_dir,
-            vocab_remap=self.vocab_remap,
-            enable_fusion=enable_fusion,
-            load_mtp_tensors=False,
-        )
-        self._new_to_old: np.ndarray = (
-            self.vocab_remap.new_to_old
-            if self.vocab_remap is not None
-            else np.arange(self.lm.cfg.vocab_size, dtype=np.int32)
-        )
-        self._new_to_old_mx: mx.array | None = (
-            mx.array(self.vocab_remap.new_to_old, dtype=mx.int32)
-            if self.vocab_remap is not None
-            else None
-        )
-        self._old_to_new: np.ndarray | None = (
-            self.vocab_remap.old_to_new if self.vocab_remap is not None else None
-        )
-        self._script_head_k: int | None = None
-        self._script_byte_fallback_ids: frozenset[int] = frozenset()
-        if (
-            self.script_head_routing
-            and self.vocab_remap is None
-            and self.lm.cfg.tie_word_embeddings
-            and getattr(self.lm, "lm_head", None) is None
-            and hasattr(self.lm, "install_leading_vocab_permutation")
-            and _languages_use_latin_only(self.languages)
-        ):
-            lead_perm = compute_latin_leading_permutation(
-                self.tokenizer,
-                int(lm_cfg.vocab_size),
-                specials,
+            self._memory_lifecycle = EngineMemoryLifecycle(
+                memory_limit_bytes=mem_bytes,
+                cache_limit_bytes=cache_bytes,
+                apply_wired_limit=True,
+                mx_mod=mx,
+            ).enter()
+            self._prev_mlx_memory_limit = self._memory_lifecycle.prev_memory_limit_bytes
+            self._prev_mlx_cache_limit = self._memory_lifecycle.prev_cache_limit_bytes
+            self._prev_mlx_wired_limit = self._memory_lifecycle.prev_wired_limit_bytes
+        else:
+            self._memory_lifecycle = EngineMemoryLifecycle(
+                apply_wired_limit=False,
+                mx_mod=mx,
             )
-            if lead_perm is not None:
-                perm_to_old, k_latin = lead_perm
-                self.lm.install_leading_vocab_permutation(perm_to_old, k_latin)
-                attach_script_head_lead_sidecar(self.lm, self.model_dir, perm_to_old, k_latin)
-                old_to_perm = np.empty(int(lm_cfg.vocab_size), dtype=np.int32)
-                old_to_perm[perm_to_old] = np.arange(int(lm_cfg.vocab_size), dtype=np.int32)
-                self._new_to_old = perm_to_old
-                self._new_to_old_mx = mx.array(perm_to_old, dtype=mx.int32)
-                self._old_to_new = old_to_perm
-                self._script_head_k = k_latin
-                self._script_byte_fallback_ids = _collect_raw_non_ascii_byte_indices(
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
+
+        try:
+            if not isinstance(kv_i8, bool) and str(kv_i8).strip().lower() != "auto":
+                _ = normalize_kv_mode(kv_i8)
+
+            self.model_dir = resolve_ocr_model_dir(model_path)
+            self.raw_config: dict[str, Any] = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+            self.output_format: OutputFormat = output_format
+            self.table_mode: MarkdownTableMode = table_mode
+            self.strict_markdown_grammar: bool = bool(strict_markdown_grammar)
+            self.zoom_recover: ZoomRecoverMode = coerce_zoom_recover_setting(zoom_recover)
+            self.crop_margins: bool = bool(crop_margins)
+            self.crop_pad_px: int = max(0, int(crop_pad_px))
+            self.auto_orient: bool = bool(auto_orient)
+            self.adaptive_resolution: bool = bool(adaptive_resolution)
+            self.deskew: str = normalize_deskew_mode(deskew)
+            self.speculative: SpeculativeMode = speculative
+            self.draft_k: int = max(1, int(draft_k))
+            self.cross_page_suffix: bool = bool(cross_page_suffix)
+            self.session_suffix_max_bytes: int = min(
+                _DEFAULT_PDF_SUFFIX_MAX_BYTES,
+                max(65_536, int(session_suffix_max_bytes)),
+            )
+            self._doc_suffix_tree: SessionSuffixTree | None = None
+            self._doc_suffix_active: bool = False
+            self.vit_quant_bits: int | None = vit_quant_bits
+            self.prefill_chunk_size: int = max(0, int(prefill_chunk_size))
+            self.max_tokens: int = max(1, int(max_tokens))
+            self.loop_breaker: bool = bool(loop_breaker)
+            self.auto_loop_recover: bool = bool(auto_loop_recover)
+            self.strip_headers_footers: bool = bool(strip_headers_footers)
+            self.normalize_faded_scans: bool = bool(normalize_faded_scans)
+            self.continue_on_truncation: bool = bool(continue_on_truncation)
+            self.kv_i8: KVMode | bool | str = kv_i8
+            self.gdn_state_mode: str = str(gdn_state_mode)
+            self.prompt_first: bool = bool(prompt_first)
+            self.drop_white_patches: bool = bool(drop_white_patches)
+            # Full output head by default: an owner decision of 2026-11-28, measured on OvisOCR3.
+            # - CJK pages: 13W/0L, mean 0.21 -> 0.70.
+            # - Latin pages: text near-identical (byte-identical on FinTabNet 30/30 and 148/148, 22/23 OmniDoc, 38/42 olmOCR,
+            #   each changed page within +-0.004); wall 1.045-1.096x; MLX peak slightly lower (no separate subset head).
+            # The same switch governs the OvisOCR2 fallback, which shows the same trade: FinTabNet(30) 30/30 byte-identical,
+            # wall 1.075x, MLX peak 1.97 -> 1.82 GB; CJK 0.10 -> 0.55 (11W/0L/2T); cap-length pages 4 -> 2.
+            # The 140K Latin subset stays opt-in (latin_only=True) for known Latin-only corpora. A pruned vocab_size implies it.
+            self.latin_only: bool = _resolve_latin_only(latin_only, vocab_size)
+            self.script_head_routing: bool = bool(script_head_routing)
+            self.low_confidence_escape: bool = bool(low_confidence_escape)
+            self.languages: tuple[str, ...] | None = tuple(languages) if languages is not None else None
+            self.collect_logprob_confidence: str = _normalize_confidence_mode(collect_logprob_confidence)
+            self._confidence_worker: _StepConfidenceWorker | None = None
+
+            self.image_token_id: int = int(self.raw_config.get("image_token_id", 248056))
+            self.vision_start_token_id: int = int(self.raw_config.get("vision_start_token_id", 248053))
+            self.vision_end_token_id: int = int(self.raw_config.get("vision_end_token_id", 248054))
+            self.video_token_id: int = int(self.raw_config.get("video_token_id", 248057))
+
+            lm_cfg = Qwen3Config.from_dict(self.raw_config)
+            self.tokenizer = FastQwen3Tokenizer(self.model_dir, full_vocab_size=lm_cfg.vocab_size)
+            specials = (
+                self.image_token_id,
+                self.vision_start_token_id,
+                self.vision_end_token_id,
+                self.video_token_id,
+            )
+            self.vocab_remap: QwenVocabRemapper | None = build_ocr_vocab_subset(
+                self.tokenizer,
+                full_vocab_size=lm_cfg.vocab_size,
+                special_ids=specials,
+                target_size=vocab_size,
+                latin_only=self.latin_only,
+                languages=self.languages,
+            )
+            if self.vocab_remap is not None and self.vocab_remap.vocab_size >= lm_cfg.vocab_size:
+                self.vocab_remap = None
+
+            self.vision_model = FastQwen35VisionModel.from_pretrained(
+                self.model_dir,
+                quantize_bits=vit_quant_bits,
+            )
+            self.lm, _ = FastQwen3Model.from_pretrained(
+                self.model_dir,
+                vocab_remap=self.vocab_remap,
+                enable_fusion=enable_fusion,
+                load_mtp_tensors=False,
+            )
+            self._new_to_old: np.ndarray = (
+                self.vocab_remap.new_to_old
+                if self.vocab_remap is not None
+                else np.arange(self.lm.cfg.vocab_size, dtype=np.int32)
+            )
+            self._new_to_old_mx: mx.array | None = (
+                mx.array(self.vocab_remap.new_to_old, dtype=mx.int32)
+                if self.vocab_remap is not None
+                else None
+            )
+            self._old_to_new: np.ndarray | None = (
+                self.vocab_remap.old_to_new if self.vocab_remap is not None else None
+            )
+            self._script_head_k: int | None = None
+            self._script_byte_fallback_ids: frozenset[int] = frozenset()
+            if (
+                self.script_head_routing
+                and self.vocab_remap is None
+                and self.lm.cfg.tie_word_embeddings
+                and getattr(self.lm, "lm_head", None) is None
+                and hasattr(self.lm, "install_leading_vocab_permutation")
+                and _languages_use_latin_only(self.languages)
+            ):
+                lead_perm = compute_latin_leading_permutation(
                     self.tokenizer,
-                    perm_to_old,
-                    k_latin,
+                    int(lm_cfg.vocab_size),
+                    specials,
                 )
-        self._vision_prepass: AppleVisionOCR | None = None
-        if warmup:
-            self._warmup()
+                if lead_perm is not None:
+                    perm_to_old, k_latin = lead_perm
+                    self.lm.install_leading_vocab_permutation(perm_to_old, k_latin)
+                    attach_script_head_lead_sidecar(self.lm, self.model_dir, perm_to_old, k_latin)
+                    old_to_perm = np.empty(int(lm_cfg.vocab_size), dtype=np.int32)
+                    old_to_perm[perm_to_old] = np.arange(int(lm_cfg.vocab_size), dtype=np.int32)
+                    self._new_to_old = perm_to_old
+                    self._new_to_old_mx = mx.array(perm_to_old, dtype=mx.int32)
+                    self._old_to_new = old_to_perm
+                    self._script_head_k = k_latin
+                    self._script_byte_fallback_ids = _collect_raw_non_ascii_byte_indices(
+                        self.tokenizer,
+                        perm_to_old,
+                        k_latin,
+                    )
+            self._vision_prepass: AppleVisionOCR | None = None
+            if warmup:
+                self._warmup()
+        except BaseException:
+            self.close()
+            raise
 
     def _get_confidence_worker(self) -> _StepConfidenceWorker:
         worker = getattr(self, "_confidence_worker", None)
@@ -2068,7 +2106,23 @@ class FastOvisOCREngine:
 
         instruction = str(prompt) if prompt is not None else _default_instruction(strict_md, tmode)
 
-        mx.clear_cache()
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            try:
+                base_cache_mb = (
+                    max(1, self._memory_lifecycle.cache_limit_bytes >> 20)
+                    if getattr(self, "_memory_lifecycle", None) is not None
+                    and self._memory_lifecycle.cache_limit_bytes is not None
+                    else 256
+                )
+                gov.adapt(1, base_cache_limit_mb=base_cache_mb, apply_mlx=True)
+            except Exception:
+                pass
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is not None:
+            reclaimer.reclaim(batch_w=1, n_docs=1, mx_mod=mx)
+        else:
+            mx.clear_cache()
         if hasattr(getattr(self, "lm", None), "set_leading_vocab_slice"):
             self.lm.set_leading_vocab_slice(False)
         t_total0 = time.perf_counter()
@@ -3187,6 +3241,10 @@ class FastOvisOCREngine:
             post_cap_abort = True
 
         n_decoded = len(gen_ids)
+        initial_raw = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+        attempts: list[dict[str, Any]] = []
+        if vision_res is not None and vision_res is not pre_analysis:
+            attempts.append(vision_res.attempt("vision_prepass", selected=False, page_index=page_index))
         loop_trim: dict[str, Any] | None = None
         if guard_last_retry and loop_run is not None and (
             stopped_on_loop
@@ -3204,6 +3262,9 @@ class FastOvisOCREngine:
                 "detected_repeats": int(run_repeats),
             }
             del gen_ids[keep:]
+            attempts.append(_previous_decode(
+                initial_raw, model=self.model_dir, page=page_index, rotation=rot_cw, crop=crop_box, reason="loop",
+            ).attempt("trim_last_retry", selected=False))
             hit_length = False
 
         if aborted_loop is not None and can_loop_recover:
@@ -3211,7 +3272,11 @@ class FastOvisOCREngine:
                 conf_session.finish()
             aborted_tokens = len(gen_ids)
             del cache
-            mx.clear_cache()
+            reclaimer = getattr(self, "_wave_reclaimer", None)
+            if reclaimer is not None:
+                reclaimer.reclaim(batch_w=2, n_docs=2, mx_mod=mx)
+            else:
+                mx.clear_cache()
             if crop_box is not None and int(_loop_retry_depth) == 0:
                 retry_action = "retry_uncropped"
                 retry_crop = False
@@ -3301,18 +3366,20 @@ class FastOvisOCREngine:
                 "detected_repeats": int(aborted_loop[1]),
                 "prior_crop_box": list(crop_box) if crop_box is not None else None,
             }
-            return replace(
-                retry_res,
-                rotation_applied_cw=rot_cw,
-                timings=merged_timings,
-                metadata=merged_meta,
+            previous = _previous_decode(
+                initial_raw, model=self.model_dir, page=page_index, rotation=rot_cw, crop=crop_box,
+                reason="length" if post_cap_abort else "loop", attempts=attempts,
+            )
+            return previous.replaced_by(
+                replace(retry_res, rotation_applied_cw=rot_cw, timings=merged_timings, metadata=merged_meta),
+                retry_action,
             )
 
         total_gen = n_decoded + (1 if hit_eos else 0)
         decode_tps = (total_gen / (decode_ms / 1000.0)) if decode_ms > 0.0 else 0.0
 
         t_post0 = time.perf_counter()
-        raw_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+        raw_text = initial_raw if loop_trim is None else self.tokenizer.decode(gen_ids, skip_special_tokens=True)
         validation = None
         table_qa_rec_meta: dict[str, Any] | None = None
         figure_boxes: list[dict[str, Any]] = []
@@ -3371,7 +3438,8 @@ class FastOvisOCREngine:
                 peak_gb = max(peak_gb, float(c_res.timings.peak_memory_gb))
                 if decode_ms > 0.0:
                     decode_tps = total_gen / (decode_ms / 1000.0)
-                if c_res.finish_reason == "stop":
+                # A closing table or fence can be valid only after stitching.
+                if c_res.finish_reason == "stop" and not c_res.metadata.get("loop_trim"):
                     hit_eos = True
                 validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
@@ -3440,10 +3508,12 @@ class FastOvisOCREngine:
                         upright_vis.lines,
                         line_rotation_cw=0,
                     )
-                    if up_meta is not None and (
+                    adopted = up_meta is not None and (
                         table_qa_rec_meta is None
                         or int(up_meta["issues_after"]) < int(table_qa_rec_meta["issues_after"])
-                    ):
+                    )
+                    attempts.append(upright_vis.attempt("upright_vision", selected=adopted, page_index=page_index))
+                    if adopted:
                         rendered = up_rendered
                         table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
                 except Exception:
@@ -3516,7 +3586,7 @@ class FastOvisOCREngine:
                         )
                         split_count_after = len(detect_vertical_split_tables(retry_check_text))
                         tables_after = len(parse_tables_from_text(retry_check_text))
-                    if split_count_after < len(split_issues_before):
+                    if retry_res.complete and split_count_after < len(split_issues_before):
                         rt = retry_res.timings
                         merged_dec = decode_ms + float(rt.decode_ms)
                         merged_gen = int(rt.generated_tokens)
@@ -3551,11 +3621,15 @@ class FastOvisOCREngine:
                             "split_issues_after": split_count_after,
                             "retry_variant": retry_variant,
                         }
-                        return replace(
-                            retry_res,
-                            timings=merged_timings,
-                            metadata=merged_meta,
+                        previous = _previous_decode(
+                            raw_text, model=self.model_dir, page=page_index, rotation=rot_cw, crop=crop_box,
+                            reason="stop" if hit_eos else "length", initial=initial_raw, rendered=rendered,
+                            continuation=cont_meta, zoom=zoom_meta, recovery=table_qa_rec_meta, attempts=attempts,
                         )
+                        return previous.replaced_by(
+                            replace(retry_res, timings=merged_timings, metadata=merged_meta), retry_variant,
+                        )
+                    attempts.append(retry_res.attempt(retry_variant, selected=False))
 
         total_ms = (time.perf_counter() - t_total0) * 1000.0
         metadata: dict[str, Any] = {
@@ -3627,9 +3701,15 @@ class FastOvisOCREngine:
             if (hit_eos or loop_trim is not None or (json_matcher is not None and json_matcher.is_stopped()))
             else "length"
         )
-        return OCRResult(
+        if schema is None and finish_reason == "stop" and loop_trim is None and not raw_text.strip():
+            metadata["empty_read"] = _empty_scan_status(oriented_img)
+            if metadata["empty_read"] == "ink_detected":
+                finish_reason = "unreadable"
+        result = OCRResult(
             text=rendered,
             raw_text=raw_text,
+            initial_raw_text=initial_raw,
+            attempts=tuple(attempts),
             backend_used=f"ovis:{self.model_dir.name}",
             page_index=int(page_index),
             output_format=fmt,
@@ -3659,6 +3739,7 @@ class FastOvisOCREngine:
             finish_reason=finish_reason,
             metadata=metadata,
         )
+        return render_plain_tables(result) if schema is None else result
 
     @staticmethod
     def _stitch_continuation_markdown(
@@ -3724,7 +3805,11 @@ class FastOvisOCREngine:
         temperature: float,
     ) -> tuple[str, str, OCRResult | None, dict[str, Any]]:
         """Run one bounded continuation pass after a non-looping `finish_reason='length'` truncation."""
-        tail_anchor = rendered[-320:].strip()
+        # Formatting a partial table can close it early or convert it to GFM.
+        # Keep its original syntax until the continuation supplies the end tag.
+        lower = raw_text.lower()
+        open_table = lower.rfind("<table") > lower.rfind("</table>")
+        tail_anchor = (raw_text if open_table else rendered)[-320:].strip()
         cont_prompt = (
             "Continue transcribing ONLY the remaining untranscribed content from the image starting "
             "immediately after the excerpt below. Do not repeat rows or lines already present in the excerpt. "
@@ -3754,7 +3839,12 @@ class FastOvisOCREngine:
             auto_loop_recover=True,
             _continuation_depth=1,
         )
-        merged = self._stitch_continuation_markdown(rendered, c_res.text, table_mode=table_mode)
+        suffix = c_res.raw_text.lower()
+        if open_table and "</table>" in suffix and "<table" not in suffix.partition("</table>")[0]:
+            merged = self._stitch_continuation_markdown(raw_text, c_res.raw_text, table_mode=table_mode)
+            merged, _ = extract_and_strip_bbox_img_tags(merged)
+        else:
+            merged = self._stitch_continuation_markdown(rendered, c_res.text, table_mode=table_mode)
         cont_furniture: list[str] = []
         if do_strip_hf:
             hf_rot = ((int(rot_cw) - int(vision_res.rotation_applied_cw)) % 360) if vision_res is not None else 0
@@ -3769,6 +3859,7 @@ class FastOvisOCREngine:
             "applied": True,
             "continuation_tokens": int(c_res.timings.generated_tokens),
             "continuation_finish_reason": str(c_res.finish_reason),
+            "attempt": c_res.attempt("continue", selected=True, page_index=page_index),
         }
         if cont_furniture:
             meta["stripped_furniture"] = cont_furniture
@@ -3862,7 +3953,10 @@ class FastOvisOCREngine:
             crop_recovered = find_recovered_numbers(remaining_missing, z_res.text)
             crop_appended = False
             skip_reason: str | None = None
-            if crop_recovered and crop_text:
+            if not z_res.complete:
+                skip_reason = "incomplete_crop"
+                skip_reasons.append(skip_reason)
+            elif crop_recovered and crop_text:
                 for rec in crop_recovered:
                     if rec not in all_recovered:
                         all_recovered.append(rec)
@@ -3886,9 +3980,9 @@ class FastOvisOCREngine:
 
             crop_records.append(
                 {
+                    **z_res.attempt("zoom", selected=crop_appended, page_index=page_index),
                     "crop_box_px": list(zoom_box),
                     "text": crop_text,
-                    "raw_text": crop_raw,
                     "recovered_numbers": list(crop_recovered),
                     "appended": crop_appended,
                     "skipped_append_reason": skip_reason,
@@ -4193,6 +4287,10 @@ class FastOvisOCREngine:
                             ff_splice=ff_splice,
                         )
                     )
+                    if cur_pre is not None and pre_seq[pos] is None:
+                        prepass = cur_pre.attempt("vision_prepass", selected=False, page_index=indices[pos])
+                        chosen = results_b1[-1]
+                        results_b1[-1] = replace(chosen, attempts=(prepass, *chosen.attempts))
                     if nxt_fut is not None:
                         cur_pre = nxt_fut.result()
                     elif pos + 1 < n_sources:
@@ -4200,8 +4298,24 @@ class FastOvisOCREngine:
             return results_b1
 
         # Batched `B >= 2` path: parallel ANE prepass + shared `batched_multimodal_generate` + per-page recovery
-        mx.clear_cache()
         n_items = len(sources)
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            try:
+                base_cache_mb = (
+                    max(1, self._memory_lifecycle.cache_limit_bytes >> 20)
+                    if getattr(self, "_memory_lifecycle", None) is not None
+                    and self._memory_lifecycle.cache_limit_bytes is not None
+                    else 256
+                )
+                gov.adapt(max(1, n_items), base_cache_limit_mb=base_cache_mb, apply_mlx=True)
+            except Exception:
+                pass
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is not None:
+            reclaimer.reclaim(batch_w=max(1, n_items), n_docs=n_items, mx_mod=mx)
+        else:
+            mx.clear_cache()
 
         t_load0 = time.perf_counter()
         raw_imgs = [load_image(src) for src in sources]
@@ -4571,8 +4685,12 @@ class FastOvisOCREngine:
         decode_fn = lambda tids: self.tokenizer.decode(tids, skip_special_tokens=True)
 
         results: list[OCRResult] = []
+        if len(mm_results) != len(indices):
+            raise ValueError(f"Expected {len(indices)} OCR pages, received {len(mm_results)}")
         for i, mm_res in enumerate(mm_results):
             gen_ids = mm_res.generated_ids
+            initial_raw = decode_fn(gen_ids)
+            attempts = []
             can_loop_recover = can_loop_recover_per_item[i]
             evicted_loop = getattr(mm_res, "evicted_loop", None)
             mm_finish_reason = getattr(mm_res, "finish_reason", None)
@@ -4601,6 +4719,8 @@ class FastOvisOCREngine:
                     post_cap_abort = True
 
             vision_res = pre_seq[i]
+            if vision_res is not None and (pre_analyses is None or pre_analyses[i] is not vision_res):
+                attempts.append(vision_res.attempt("vision_prepass", selected=False, page_index=indices[i]))
             if aborted_loop is not None and can_loop_recover:
                 retry_rot_reset = rot_cws[i] != 0
                 retry_src = raw_imgs[i] if retry_rot_reset else oriented_imgs[i]
@@ -4667,18 +4787,19 @@ class FastOvisOCREngine:
                     "prior_crop_box": list(crop_boxes[i]) if crop_boxes[i] is not None else None,
                     "prior_rotation_cw": int(rot_cws[i]),
                 }
-                results.append(
-                    replace(
-                        retry_res,
-                        rotation_applied_cw=(0 if retry_rot_reset else rot_cws[i]),
-                        timings=merged_timings,
-                        metadata=merged_meta,
-                    )
+                previous = _previous_decode(
+                    initial_raw, model=self.model_dir, page=indices[i], rotation=rot_cws[i], crop=crop_boxes[i],
+                    reason="length" if post_cap_abort else "loop", attempts=attempts,
                 )
+                selected = replace(
+                    retry_res, rotation_applied_cw=(0 if retry_rot_reset else rot_cws[i]),
+                    timings=merged_timings, metadata=merged_meta,
+                )
+                results.append(previous.replaced_by(selected, retry_action))
                 continue
 
             t_post0 = time.perf_counter()
-            raw_text = decode_fn(gen_ids)
+            raw_text = initial_raw
             validation = None
             figure_boxes_i: list[dict[str, Any]] = []
             stripped_furniture_i: list[str] = []
@@ -4708,7 +4829,7 @@ class FastOvisOCREngine:
             eff_finish_reason = (
                 "loop"
                 if (evicted_loop is not None or mm_finish_reason == "loop")
-                else ("length" if mm_res.hit_max_tokens else "stop")
+                else ("length" if hit_length else (mm_finish_reason or "stop"))
             )
 
             cont_meta: dict[str, Any] | None = None
@@ -4754,7 +4875,7 @@ class FastOvisOCREngine:
                         peak_gb = max(peak_gb, float(c_res.timings.peak_memory_gb))
                         if dec_ms > 0.0:
                             decode_tps = total_gen / (dec_ms / 1000.0)
-                        if c_res.finish_reason == "stop":
+                        if c_res.finish_reason == "stop" and not c_res.metadata.get("loop_trim"):
                             eff_finish_reason = "stop"
                         validation = validate_markdown(rendered, allow_html_tables=(tmode in ("html", "hybrid")))
 
@@ -4835,10 +4956,12 @@ class FastOvisOCREngine:
                             upright_vis.lines,
                             line_rotation_cw=0,
                         )
-                        if up_meta is not None and (
+                        adopted = up_meta is not None and (
                             table_qa_rec_meta is None
                             or int(up_meta["issues_after"]) < int(table_qa_rec_meta["issues_after"])
-                        ):
+                        )
+                        attempts.append(upright_vis.attempt("upright_vision", selected=adopted, page_index=indices[i]))
+                        if adopted:
                             rendered = up_rendered
                             table_qa_rec_meta = dict(up_meta, upright_vision_fallback=True)
                     except Exception:
@@ -4913,7 +5036,7 @@ class FastOvisOCREngine:
                         )
                         split_count_after = len(detect_vertical_split_tables(b1_check_text))
                         tables_after = len(parse_tables_from_text(b1_check_text))
-                    if split_count_after < len(split_issues_before):
+                    if b1_res.complete and split_count_after < len(split_issues_before):
                         bt = b1_res.timings
                         merged_dec = dec_ms + float(bt.decode_ms)
                         merged_gen = int(bt.generated_tokens)
@@ -4955,14 +5078,16 @@ class FastOvisOCREngine:
                             "split_issues_after": split_count_after,
                             "retry_variant": retry_variant,
                         }
-                        results.append(
-                            replace(
-                                b1_res,
-                                timings=merged_timings,
-                                metadata=merged_meta,
-                            )
+                        previous = _previous_decode(
+                            raw_text, model=self.model_dir, page=indices[i], rotation=rot_cws[i], crop=crop_boxes[i],
+                            reason=eff_finish_reason, initial=initial_raw, rendered=rendered,
+                            continuation=cont_meta, zoom=zoom_meta, recovery=table_qa_rec_meta, attempts=attempts,
                         )
+                        results.append(previous.replaced_by(
+                            replace(b1_res, timings=merged_timings, metadata=merged_meta), retry_variant,
+                        ))
                         continue
+                    attempts.append(b1_res.attempt(retry_variant, selected=False))
 
             grid_thw = list(mm_res.image_grids[0]) if mm_res.image_grids else [1, 0, 0]
             full_vis_toks = (grid_thw[0] * grid_thw[1] * grid_thw[2]) // 4 if len(grid_thw) == 3 else 0
@@ -5015,10 +5140,16 @@ class FastOvisOCREngine:
                 metadata["speculative_session_suffix"] = batch_drafters[i].summary()
 
             item_total_ms = prep_ms + vision_ms_arr[i] + vit_ms + prefill_ms + dec_ms + post_ms
+            if schema_seq[i] is None and eff_finish_reason == "stop" and not raw_text.strip():
+                metadata["empty_read"] = _empty_scan_status(oriented_imgs[i])
+                if metadata["empty_read"] == "ink_detected":
+                    eff_finish_reason = "unreadable"
             results.append(
                 OCRResult(
                     text=rendered,
                     raw_text=raw_text,
+                    initial_raw_text=initial_raw,
+                    attempts=tuple(attempts),
                     backend_used=f"ovis:{self.model_dir.name}",
                     page_index=int(indices[i]),
                     output_format=fmt,
@@ -5049,6 +5180,9 @@ class FastOvisOCREngine:
                     metadata=metadata,
                 )
             )
+        if fmt == "text":
+            return [render_plain_tables(res) if schema is None else res
+                    for res, schema in zip(results, schema_seq, strict=True)]
         return results
 
     def ocr_pdf(
@@ -5093,13 +5227,25 @@ class FastOvisOCREngine:
                 native_pdf_texts=nat_hints if any(nat_hints) else None,
             )
 
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient cross-page suffix state under Mach VM memory pressure (`fs-ae3e`)."""
+        if not getattr(self, "_doc_suffix_active", False):
+            self.reset_document_suffix_tree()
+
     def close(self) -> None:
-        """Clear MLX caches and restore any host memory/cache limits applied at init."""
+        """Clear MLX caches and restore any host memory/cache/wired limits applied at init."""
         self.reset_document_suffix_tree()
         worker = getattr(self, "_confidence_worker", None)
         if worker is not None:
             worker.close()
             self._confidence_worker = None
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close(clear_cache=True)
+            self._prev_mlx_memory_limit = None
+            self._prev_mlx_cache_limit = None
+            self._prev_mlx_wired_limit = None
+            return
         prev_mem = getattr(self, "_prev_mlx_memory_limit", None)
         if prev_mem is not None and callable(getattr(mx, "set_memory_limit", None)):
             mx.set_memory_limit(int(prev_mem))

@@ -102,17 +102,23 @@ def test_forced_worker_does_not_fall_back_when_target_exists(tmp_path):
 
 @pytest.mark.parametrize("following_size", [2, 1])
 def test_restart_preserves_submitted_scalar_group_and_batch_size(tmp_path, following_size):
+    from fast_shared.batch_api import _batch_kwargs
     from fast_shared.batch_identity import binding
     from fast_shared.batch_worker import _digest
-    from fast_shared.server import _UNSET, _completion_kwargs
+    from fast_shared.server import _UNSET, _completion_kwargs, _preflight_generation
 
     engine = _RecordingChatEngine()
     first = {**TEXT, "prompt": "first", "batch_size": 1}
     second = {**TEXT, "prompt": "second", "batch_size": following_size}
+    gen_kw = _batch_kwargs(
+        engine.generate_batch,
+        first,
+        _preflight_generation(engine.generate_batch, first, _completion_kwargs(first, engine, _UNSET)),
+    )
     original = {
         "kind": "completions", "factory": _TARGET.factory, "factory_kwargs": {},
         **binding(engine, _TARGET).worker_fields(),
-        "model_name": "gemma4", "prompts": ["first"], "gen_kwargs": _completion_kwargs(first, engine, _UNSET),
+        "model_name": "gemma4", "prompts": ["first"], "gen_kwargs": gen_kw,
     }
     worker = Echo(lambda *_: None)
     opts = dict(fast_worker_executor=worker, model_batch_targets={"gemma4": _TARGET}, chat_batch_chunk_size=2)

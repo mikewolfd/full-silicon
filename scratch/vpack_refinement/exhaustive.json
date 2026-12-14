@@ -1,0 +1,88 @@
+{
+  "job_id": "job-2010008fbd18",
+  "chip": "M4 Pro",
+  "threads": 2,
+  "quiesce": "headroom",
+  "result": [
+    {
+      "model": "bge",
+      "hashes": {
+        "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+        "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+      },
+      "n": 20000,
+      "d": 384,
+      "q": 512,
+      "exact_metric": "cosine fp32",
+      "slots": 5120,
+      "matched_hits": {
+        "fp16": 5116,
+        "int8": 4962
+      },
+      "recall_at_10": {
+        "fp16": 0.99921875,
+        "int8": 0.969140625
+      }
+    },
+    {
+      "model": "eg2",
+      "hashes": {
+        "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+        "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+      },
+      "n": 50000,
+      "d": 512,
+      "q": 512,
+      "exact_metric": "cosine fp32",
+      "slots": 5120,
+      "matched_hits": {
+        "fp16": 5116,
+        "int8": 4987
+      },
+      "recall_at_10": {
+        "fp16": 0.99921875,
+        "int8": 0.9740234375
+      }
+    },
+    {
+      "model": "pplx",
+      "hashes": {
+        "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+        "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+      },
+      "n": 50000,
+      "d": 1024,
+      "q": 512,
+      "exact_metric": "cosine fp32",
+      "slots": 5120,
+      "matched_hits": {
+        "fp16": 5119,
+        "int8": 5097
+      },
+      "recall_at_10": {
+        "fp16": 0.9998046875,
+        "int8": 0.9955078125
+      }
+    },
+    {
+      "model": "msmarco",
+      "hashes": {
+        "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+        "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+      },
+      "n": 100000,
+      "d": 1024,
+      "q": 1000,
+      "exact_metric": "published normalized inner product with fp64 accumulation",
+      "slots": 10000,
+      "matched_hits": {
+        "fp16": 9999,
+        "int8": 9949
+      },
+      "recall_at_10": {
+        "fp16": 0.9999,
+        "int8": 0.9949
+      }
+    }
+  ]
+}

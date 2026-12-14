@@ -799,7 +799,7 @@ def _complete(
     l5_manifest=None,
     l5_layer_set=None,
     l5_backend="auto",
-    l5_fused_swiglu_min_rows=256,
+    l5_fused_swiglu_min_rows=128,
 ):
     c = model.config
     if component == "embed_tokens":
@@ -946,7 +946,7 @@ def load_qwen4_model(
     e8_fused_swiglu_min_rows=256,
     l5_dir=None,
     l5_backend="auto",
-    l5_fused_swiglu_min_rows=256,
+    l5_fused_swiglu_min_rows=128,
 ):
     if e8_backend not in ("auto", "nax", "simdgroup"):
         raise ValueError(

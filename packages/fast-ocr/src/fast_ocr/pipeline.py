@@ -80,6 +80,7 @@ from .region_router import (
     extract_escalation_regions,
     merge_region_markdown,
 )
+from .table_qa import render_plain_tables
 from .types import (
     DEFAULT_TABLE_MODE,
     MarkdownTableMode,
@@ -117,34 +118,16 @@ _ALLOWED_DIGITAL_SPLICE_REASONS = frozenset(
 )
 _DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s+){4,}")
 
-DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN: float = 2.5
-DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS: int = 10
-_DEFAULT_QWEN4_OCR_PROMPT: str = (
-    "Transcribe all visible text, tables, and mathematical equations from this document page into clean Markdown. "
-    "If the image shows a two-page spread or multiple columns, transcribe strictly left page first, then right page, "
-    "in natural top-to-bottom reading order. "
-    "Use HTML <table> tags for tables with merged cells (colspan/rowspan) and LaTeX ($...$ / $$...$$) for math. "
-    "Preserve exact numbers, dates, names, and spellings. "
-    "Output ONLY the raw transcription with no introductory remarks, no explanations, and no wrapping markdown code fences."
+from fast_shared.runtime_lessons import LiveMemoryGovernor, WaveMemoryReclaimer
+from fast_shared.vlm_escalation import (
+    DEFAULT_OCR_MIN_VISION_WORDS as DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS,
+    DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD as DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
+    DEFAULT_QWEN4_FACTORY_SPEC,
+    DEFAULT_VLM_OCR_PROMPT as _DEFAULT_QWEN4_OCR_PROMPT,
+    compute_ocr_word_disagreement as _compute_vision_ovis_word_disagreement,
+    escalate_flagged_vlm_pages,
+    execute_vlm_escalation_wave,
 )
-
-
-def _compute_vision_ovis_word_disagreement(
-    vision_text: str | None,
-    ovis_text: str | None,
-    *,
-    min_vision_words: int = DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS,
-) -> float | None:
-    if not vision_text:
-        return None
-    av_words = {w.lower() for w in _ESCALATION_WORD_RE.findall(vision_text)}
-    if len(av_words) < max(1, int(min_vision_words)):
-        return None
-    ov_words = {w.lower() for w in _ESCALATION_WORD_RE.findall(ovis_text or "")}
-    union = av_words | ov_words
-    if not union:
-        return 0.0
-    return 1.0 - (len(av_words & ov_words) / float(len(union)))
 
 
 def _filter_accepted_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
@@ -788,7 +771,9 @@ def _is_likely_native_heading(line: str, *, prev_blank: bool, next_blank: bool) 
     return False
 
 
-def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE) -> str:
+def _format_native_pdf_markdown(
+    raw_text: str, *, table_mode: MarkdownTableMode = DEFAULT_TABLE_MODE, retained_edges: Sequence[str] = (),
+) -> str:
     """Apply lightweight heading, list, de-hyphenation, and paragraph preservation to native PDF text."""
     text = strip_invisible(raw_text).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
@@ -823,7 +808,10 @@ def _format_native_pdf_markdown(raw_text: str, *, table_mode: MarkdownTableMode 
         prev_blank = idx == 0 or not raw_lines[idx - 1].strip()
         next_blank = idx + 1 == n or not raw_lines[idx + 1].strip()
 
-        if _NATIVE_ATX_RE.match(stripped):
+        if raw_ln.strip() in retained_edges:
+            _flush_para()
+            blocks.append([raw_ln.strip()])
+        elif _NATIVE_ATX_RE.match(stripped):
             _flush_para()
             blocks.append([stripped])
             heading_count += 1
@@ -986,10 +974,13 @@ def _is_clean_two_column_native_prose(
     return (left_prose / float(len(left))) >= 0.65 and (right_prose / float(len(right))) >= 0.65
 
 
-def _merge_vision_prepass_timing(result: OCRResult, vision_result: OCRResult | None) -> OCRResult:
-    """Fold ANE Vision pre-analysis latency into an escalated VLM `OCRResult` if not already counted."""
+def _finish_ovis_result(result: OCRResult, vision_result: OCRResult | None) -> OCRResult:
+    """Render injected engines consistently and retain the Vision prepass with its timing."""
+    result = render_plain_tables(result)
     if vision_result is None:
         return result
+    prepass = vision_result.attempt("vision_prepass", selected=False, page_index=result.page_index)
+    result = replace(result, attempts=(prepass, *result.attempts))
     vis_ms = float(vision_result.timings.apple_vision_ms)
     if vis_ms <= 0.0 or result.timings.apple_vision_ms > 0.0:
         return result
@@ -999,6 +990,33 @@ def _merge_vision_prepass_timing(result: OCRResult, vision_result: OCRResult | N
         total_ms=float(result.timings.total_ms) + vis_ms,
     )
     return replace(result, timings=updated_timings)
+
+
+def _region_attempts(
+    segments: Sequence[PageSegment], crops: Sequence[OCRResult], page_index: int,
+) -> tuple[dict[str, Any], ...]:
+    regions = (seg for seg in segments if seg.kind != "prose" and seg.crop_box_px is not None)
+    return tuple(
+        crop.attempt("region", selected=True, page_index=page_index, region=seg.kind, crop_box_px=seg.crop_box_px)
+        for seg, crop in zip(regions, crops, strict=True)
+    )
+
+
+def _crop_finish(crops: Sequence[OCRResult]) -> str:
+    return next((reason for r in crops if (reason := r.incomplete_reason)), "stop")
+
+
+def _keep_escalated_pages(previous: list[OCRResult], merged: list[OCRResult]) -> list[OCRResult]:
+    """The shared escalation helper replaces both text fields and carries forward the old metadata."""
+    for i, (original, new) in enumerate(zip(previous, merged, strict=True)):
+        if new.backend_used != original.backend_used and "qwen4_vlm_escalation" in new.metadata:
+            metadata = dict(new.metadata)
+            for key in ("loop_trim", "plain_text", "zoom_recovery", "table_qa_recovery", "truncation_continuation",
+                        "selected_initial_raw_text", "empty_read", "stripped_furniture"):
+                metadata.pop(key, None)
+            chosen = replace(new, attempts=(), initial_raw_text=new.raw_text, metadata=metadata)
+            merged[i] = original.replaced_by(render_plain_tables(chosen), "qwen4_vlm_escalation")
+    return merged
 
 
 class AutoOCRPipeline:
@@ -1053,6 +1071,7 @@ class AutoOCRPipeline:
         qwen4_min_window_margin_threshold: float | None = DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
         qwen4_word_disagree_threshold: float | None = None,
         qwen4_engine_factory: Any | None = None,
+        qwen4_subprocess_isolate: bool | None = None,
         target_unescalated_risk: float | None = None,
         conformal_calibration_path: str | Path | None = None,
         conformal_guarantee: ConformalGuaranteeType = DEFAULT_CONFORMAL_GUARANTEE_TYPE,
@@ -1142,6 +1161,7 @@ class AutoOCRPipeline:
             else None
         )
         self._qwen4_engine_factory: Any | None = qwen4_engine_factory
+        self.qwen4_subprocess_isolate: bool | None = qwen4_subprocess_isolate
         eff_conformal_guarantee = validate_conformal_guarantee_type(conformal_guarantee)
         eff_conformal_delta = validate_conformal_delta(conformal_delta)
         eff_conformal_grid_size = validate_conformal_grid_size(conformal_grid_size)
@@ -1271,15 +1291,6 @@ class AutoOCRPipeline:
             self.last_qwen4_escalation_summary = dict(summary)
             return annotated
 
-        self._release_ovis_engine()
-        self._maybe_clear_mlx_cache()
-
-        engine_factory = self._qwen4_engine_factory
-        if engine_factory is None:
-            from fast_qwen4.engine import FastQwen4Engine
-
-            engine_factory = FastQwen4Engine
-
         if self._qwen4_engine_factory is None or "fast_qwen4.vision" in sys.modules:
             try:
                 from fast_qwen4.vision import QWEN4_OCR_PROMPT
@@ -1290,104 +1301,32 @@ class AutoOCRPipeline:
         else:
             prompt = _DEFAULT_QWEN4_OCR_PROMPT
 
-        eff_batch = 4
-        max_tokens = min(self.max_tokens, 4096)
-        max_pixels = 2_097_152
-        merged = list(annotated)
-        owned_imgs: list[Image.Image] = []
-        try:
-            with engine_factory(self.qwen4_model_dir, load_vision=True, load_mtp=False) as q4_eng:
-                flagged_imgs: list[Image.Image] = []
-                flagged_rots: list[int] = []
-                for idx, _ in flagged:
-                    src = sources[idx]
-                    if isinstance(src, np.ndarray):
-                        pil_img = Image.fromarray(src).convert("RGB")
-                        owned_imgs.append(pil_img)
-                    elif isinstance(src, Image.Image):
-                        pil_img = src
-                    else:
-                        with Image.open(src) as opened:
-                            pil_img = opened.convert("RGB")
-                        owned_imgs.append(pil_img)
-                    rot_cw = int(getattr(merged[idx], "rotation_applied_cw", 0) or 0) % 360
-                    if rot_cw in (90, 180, 270):
-                        pil_img = rotate_image_cw(pil_img, rot_cw)
-                        owned_imgs.append(pil_img)
-                    flagged_imgs.append(pil_img)
-                    flagged_rots.append(rot_cw)
+        from .types import MarkdownValidation as _OCRMarkdownValidation
 
-                batch_fn = getattr(q4_eng, "ocr_images_batch", None)
-                use_batched = len(flagged) > 1 and eff_batch > 1 and callable(batch_fn)
-                summary["batched"] = bool(use_batched)
-                summary["batch_size"] = min(eff_batch, len(flagged)) if use_batched else 1
-                summary["shared_prompt"] = str(prompt)
-
-                if use_batched:
-                    gens = list(
-                        batch_fn(
-                            flagged_imgs,
-                            prompt=prompt,
-                            max_tokens=max_tokens,
-                            max_pixels=max_pixels,
-                            speculative=False,
-                            loop_abort=False,
-                            batch_size=eff_batch,
-                            prompt_first=True,
-                        )
-                    )
-                else:
-                    gens = [
-                        q4_eng.ocr_image(
-                            pil_img,
-                            prompt=prompt,
-                            max_tokens=max_tokens,
-                            max_pixels=max_pixels,
-                            speculative=False,
-                            loop_abort=False,
-                        )
-                        for pil_img in flagged_imgs
-                    ]
-
-                for (idx, reason), rot_cw, gen in zip(flagged, flagged_rots, gens):
-                    orig = merged[idx]
-                    new_meta = dict(orig.metadata)
-                    new_meta["qwen4_vlm_escalation"] = {
-                        "escalated": True,
-                        "batched": bool(use_batched),
-                        "reason": reason,
-                        "rotation_applied_cw": int(rot_cw),
-                        "model": getattr(q4_eng, "model_name", "fast-qwen4"),
-                        "prompt_tokens": int(getattr(gen, "prompt_tokens", 0)),
-                        "completion_tokens": int(getattr(gen, "completion_tokens", 0)),
-                        "finish_reason": getattr(gen, "finish_reason", "stop"),
-                        "mtp_stats": getattr(q4_eng, "last_mtp_stats", None),
-                    }
-                    replace_kw: dict[str, Any] = {
-                        "text": gen.text,
-                        "raw_text": gen.text,
-                        "backend_used": f"qwen4_vlm:{getattr(q4_eng, 'model_name', 'fast-qwen4')}",
-                        "finish_reason": getattr(gen, "finish_reason", "stop"),
-                        "metadata": new_meta,
-                    }
-                    if orig.output_format == "markdown":
-                        replace_kw["markdown_validation"] = validate_markdown(
-                            gen.text,
-                            allow_html_tables=(orig.table_mode in ("html", "hybrid")),
-                        )
-                    else:
-                        replace_kw["markdown_validation"] = None
-                    merged[idx] = replace(orig, **replace_kw)
-        finally:
-            for im in owned_imgs:
-                try:
-                    im.close()
-                except Exception:
-                    pass
-            self._maybe_clear_mlx_cache()
+        merged, wave_summary = execute_vlm_escalation_wave(
+            annotated,
+            sources,
+            flagged,
+            model_dir=self.qwen4_model_dir,
+            release_ovis_fn=self._release_ovis_engine,
+            engine_factory=self._qwen4_engine_factory,
+            factory_spec=DEFAULT_QWEN4_FACTORY_SPEC,
+            subprocess_isolate=self.qwen4_subprocess_isolate,
+            max_tokens=min(self.max_tokens, 4096),
+            max_pixels=2_097_152,
+            speculative=False,
+            loop_abort=False,
+            prompt=prompt,
+            batch_size=4,
+            prompt_first=True,
+            validation_cls=_OCRMarkdownValidation,
+        )
+        for k, v in wave_summary.items():
+            if k not in summary:
+                summary[k] = v
 
         self.last_qwen4_escalation_summary = dict(summary)
-        return merged
+        return _keep_escalated_pages(annotated, merged)
 
     def _maybe_escalate_qwen4_pages(
         self,
@@ -1396,7 +1335,7 @@ class AutoOCRPipeline:
         *,
         vision_texts: Sequence[str | None] | None = None,
     ) -> list[OCRResult]:
-        """Opt-in sequential hard-page escalation via `fast_qwen4.vision.escalate_flagged_ocr_pages` (`fs-xtav`)."""
+        """Opt-in sequential hard-page escalation via `fast_shared.vlm_escalation` (`fs-xtav` / `fs-ahy3`)."""
         if not results:
             return results
         if self.conformal_escalation_rule is not None:
@@ -1407,27 +1346,27 @@ class AutoOCRPipeline:
             )
         if not self.escalate_qwen4:
             return results
-        from fast_qwen4.vision import escalate_flagged_ocr_pages
 
-        pil_or_paths: list[Any] = [
-            (Image.fromarray(s).convert("RGB") if isinstance(s, np.ndarray) else s)
-            for s in sources
-        ]
-        merged, summary = escalate_flagged_ocr_pages(
+        from .types import MarkdownValidation as _OCRMarkdownValidation
+
+        merged, summary = escalate_flagged_vlm_pages(
             results,
-            pil_or_paths,
+            sources,
             model_dir=self.qwen4_model_dir,
             release_ovis_fn=self._release_ovis_engine,
             engine_factory=self._qwen4_engine_factory,
+            factory_spec=DEFAULT_QWEN4_FACTORY_SPEC,
+            subprocess_isolate=self.qwen4_subprocess_isolate,
             low_conf_threshold=self.qwen4_low_conf_threshold,
             mean_margin_threshold=self.qwen4_mean_margin_threshold,
             min_window_margin_threshold=self.qwen4_min_window_margin_threshold,
             vision_texts=vision_texts,
             word_disagree_threshold=self.qwen4_word_disagree_threshold,
             max_tokens=min(self.max_tokens, 4096),
+            validation_cls=_OCRMarkdownValidation,
         )
         self.last_qwen4_escalation_summary = summary
-        return merged
+        return _keep_escalated_pages(results, merged)
 
     def _get_vision_ocr(self) -> Any:
         if self._vision is None:
@@ -1632,7 +1571,7 @@ class AutoOCRPipeline:
             candidates["native_pdf_text"] = native_pdf_text
         kw = _filter_accepted_kwargs(fn, candidates)
         res = fn(source, **kw)
-        return _merge_vision_prepass_timing(res, pre_analysis)
+        return _finish_ovis_result(res, pre_analysis)
 
     def _run_vision_batch(
         self,
@@ -1738,9 +1677,8 @@ class AutoOCRPipeline:
                 candidates["native_pdf_texts"] = list(native_pdf_texts)
             kw = _filter_accepted_kwargs(batch_fn, candidates)
             results = list(batch_fn(list(sources), **kw))
-            if pre_analyses is not None:
-                results = [_merge_vision_prepass_timing(r, p) for r, p in zip(results, pre_analyses)]
-            return results
+            pre = pre_analyses if pre_analyses is not None else [None] * len(sources)
+            return [_finish_ovis_result(r, p) for r, p in zip(results, pre, strict=True)]
 
         out: list[OCRResult] = []
         pre_seq: Sequence[OCRResult | None] = pre_analyses if pre_analyses is not None else [None] * len(sources)
@@ -1766,6 +1704,7 @@ class AutoOCRPipeline:
         all_crops: Sequence[Image.Image],
         all_prompts: Sequence[str | None],
         *,
+        page_indices: Sequence[int],
         table_mode: MarkdownTableMode,
         batch_size: int | None = None,
     ) -> list[OCRResult]:
@@ -1780,6 +1719,7 @@ class AutoOCRPipeline:
                 batch_fn,
                 {
                     "prompts": list(all_prompts),
+                    "page_indices": list(page_indices),
                     "output_format": "raw",
                     "table_mode": table_mode,
                     "strict_markdown_grammar": False,
@@ -1799,16 +1739,20 @@ class AutoOCRPipeline:
                     ),
                 },
             )
-            return list(batch_fn(list(all_crops), **batch_kw))
+            results = list(batch_fn(list(all_crops), **batch_kw))
+            if len(results) != len(all_crops):
+                raise ValueError(f"Expected {len(all_crops)} OCR regions, received {len(results)}")
+            return results
         img_fn = getattr(ovis, "ocr_image", None) or getattr(ovis, "recognize_image", None)
         if img_fn is None:
             return []
         crop_results: list[OCRResult] = []
-        for crop_im, crop_pr in zip(all_crops, all_prompts):
+        for crop_im, crop_pr, idx in zip(all_crops, all_prompts, page_indices, strict=True):
             kw = _filter_accepted_kwargs(
                 img_fn,
                 {
                     "prompt": crop_pr,
+                    "page_index": idx,
                     "output_format": "raw",
                     "table_mode": table_mode,
                     "strict_markdown_grammar": False,
@@ -1880,6 +1824,7 @@ class AutoOCRPipeline:
         crop_results = self._run_ovis_region_crops(
             all_crops,
             all_prompts,
+            page_indices=[idx for _, idx, _, _, _, start, end in page_plans for _ in range(start, end)],
             table_mode=table_mode,
             batch_size=batch_size,
         )
@@ -1910,6 +1855,8 @@ class AutoOCRPipeline:
             routed[pos] = OCRResult(
                 text=merged,
                 raw_text=merged,
+                initial_raw_text=v_res.initial_raw_text,
+                attempts=(*v_res.attempts, *_region_attempts(segs, sub, page_idx)),
                 backend_used=f"{sub[0].backend_used}+ane-regions",
                 page_index=page_idx,
                 output_format=output_format,
@@ -1932,7 +1879,7 @@ class AutoOCRPipeline:
                     generated_tokens=gen_toks,
                     peak_memory_gb=max((float(r.timings.peak_memory_gb) for r in sub), default=0.0),
                 ),
-                finish_reason="stop",
+                finish_reason=_crop_finish(sub),
                 metadata=meta,
             )
         return routed
@@ -2010,6 +1957,7 @@ class AutoOCRPipeline:
         crop_results = self._run_ovis_region_crops(
             all_crops,
             all_prompts,
+            page_indices=[page.page_index for page, _, _, start, end in page_plans for _ in range(start, end)],
             table_mode=table_mode,
             batch_size=batch_size,
         )
@@ -2057,6 +2005,8 @@ class AutoOCRPipeline:
             spliced[page.page_index] = OCRResult(
                 text=merged,
                 raw_text=merged,
+                initial_raw_text=page.native_text,
+                attempts=_region_attempts(segs, sub, page.page_index),
                 backend_used=f"{sub[0].backend_used}+native-splice",
                 page_index=page.page_index,
                 output_format=output_format,
@@ -2077,7 +2027,7 @@ class AutoOCRPipeline:
                     generated_tokens=gen_toks,
                     peak_memory_gb=max((float(r.timings.peak_memory_gb) for r in sub), default=0.0),
                 ),
-                finish_reason="stop",
+                finish_reason=_crop_finish(sub),
                 metadata=meta,
             )
         return spliced
@@ -2411,14 +2361,17 @@ class AutoOCRPipeline:
         native_furniture: list[str] = []
         if output_format == "markdown":
             text_for_md = raw_text
-            if self.strip_headers_footers and len([ln for ln in text_for_md.splitlines() if ln.strip()]) >= 2:
-                text_for_md = strip_running_headers_footers(
+            retained_edges: list[str] = []
+            if len([ln for ln in text_for_md.splitlines() if ln.strip()]) >= 2:
+                body = strip_running_headers_footers(
                     text_for_md,
                     vision_lines=ordered_lines,
-                    dropped=native_furniture,
+                    dropped=native_furniture if self.strip_headers_footers else retained_edges,
                     pre_reflow=True,
                 )
-            rendered = _format_native_pdf_markdown(text_for_md, table_mode=table_mode)
+                if self.strip_headers_footers:
+                    text_for_md = body
+            rendered = _format_native_pdf_markdown(text_for_md, table_mode=table_mode, retained_edges=retained_edges)
             validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
         else:
             rendered = raw_text
@@ -2449,6 +2402,7 @@ class AutoOCRPipeline:
         return OCRResult(
             text=rendered,
             raw_text=raw_text,
+            initial_raw_text=page.native_text,
             backend_used="native",
             page_index=page.page_index,
             output_format=output_format,
@@ -2683,7 +2637,7 @@ class AutoOCRPipeline:
                     "threshold_mean_logprob": thresh,
                     **prior_info[pos],
                 }
-            out[pos] = replace(new_r, timings=merged_timings, metadata=meta)
+            out[pos] = prev_r.replaced_by(replace(new_r, timings=merged_timings, metadata=meta), "confidence_escalation")
         return out
 
     def _prepare_auto_images(
@@ -2754,7 +2708,7 @@ class AutoOCRPipeline:
             )
             out_imgs[pos] = hi_im
             if refreshed:
-                out_vis[pos] = refreshed[0]
+                out_vis[pos] = v_res.replaced_by(refreshed[0], "adaptive_upscale")
             upscale_dpis[int(idx)] = int(up_dpi)
             extra_ms_by_idx[int(idx)] = float(up_ren_ms)
         return out_imgs, out_vis, upscale_dpis, extra_ms_by_idx
@@ -2960,7 +2914,7 @@ class AutoOCRPipeline:
                     output_format=output_format,
                 )
                 for p_e, hi_r in zip(refresh_pos, refreshed):
-                    esc_vis[p_e] = hi_r
+                    esc_vis[p_e] = esc_vis[p_e].replaced_by(hi_r, "triage_refresh")
             hi_imgs, esc_vis, upscale_dpis, extra_hi_ms = self._apply_adaptive_pdf_upscale(
                 pdf_path,
                 hi_imgs,
@@ -3462,15 +3416,33 @@ class AutoOCRPipeline:
                     return rel
             return p
 
-        def _format_image_outcome(res: OCRResult) -> tuple[str, str, bool, float, dict[str, Any]]:
+        def _page_evidence(res: OCRResult) -> dict[str, Any]:
+            # The row already contains the joined text. Record boundaries and only distinct raw reads.
+            record = {
+                "page_index": res.page_index, "backend_used": res.backend_used, "text_length": len(res.text),
+                "complete": res.complete, "finish_reason": res.finish_reason, "attempts": res.attempts,
+                "incomplete_reason": res.incomplete_reason,
+                "rotation_applied_cw": res.rotation_applied_cw, "cropped_box_px": res.cropped_box_px,
+            }
+            if res.raw_text != res.text:
+                record["raw_text"] = res.raw_text
+            if res.initial_raw_text != res.raw_text:
+                record["initial_raw_text"] = res.initial_raw_text
+            return record
+
+        def _valid_page(res: OCRResult) -> bool:
+            if not res.complete:
+                return False
             if schema is not None:
-                is_valid = _is_valid_json_text(res.text)
-            elif res.markdown_validation is not None:
-                is_valid = bool(res.markdown_validation.valid)
-            else:
-                is_valid = bool(res.text.strip())
+                return _is_valid_json_text(res.text)
+            if res.metadata.get("empty_read") == "blank":
+                return True
+            return res.markdown_validation.valid if res.markdown_validation is not None else bool(res.text.strip())
+
+        def _format_image_outcome(res: OCRResult) -> tuple[str, str, bool, float, dict[str, Any]]:
             meta = {
                 "page_count": 1,
+                "page_evidence": [_page_evidence(res)],
                 "page_index": int(res.page_index),
                 "output_format": res.output_format,
                 "table_mode": res.table_mode,
@@ -3480,7 +3452,7 @@ class AutoOCRPipeline:
                 "decode_tps": float(res.timings.decode_tps),
                 "metadata": res.metadata,
             }
-            return res.text, res.backend_used, is_valid, float(res.timings.total_ms), meta
+            return res.text, res.backend_used, _valid_page(res), float(res.timings.total_ms), meta
 
         def _ocr_pdf_row(
             pdf_p: Path,
@@ -3526,16 +3498,11 @@ class AutoOCRPipeline:
                 )
             ocr_txt = "\n\n".join(r.text for r in pages)
             backends = ",".join(dict.fromkeys(r.backend_used for r in pages)) if pages else self.backend
-            if schema is not None:
-                is_valid = bool(pages) and all(_is_valid_json_text(r.text) for r in pages)
-            else:
-                is_valid = bool(pages) and all(
-                    (r.markdown_validation.valid if r.markdown_validation is not None else bool(r.text.strip()))
-                    for r in pages
-                )
+            is_valid = bool(pages) and all(_valid_page(r) for r in pages)
             row_ms = sum(float(r.timings.total_ms) for r in pages)
             meta = {
                 "page_count": len(pages),
+                "page_evidence": [_page_evidence(r) for r in pages],
                 "page_indices": [int(r.page_index) for r in pages],
                 "output_format": pages[0].output_format if pages else fmt,
                 "table_mode": pages[0].table_mode if pages else tmode,
@@ -3544,6 +3511,9 @@ class AutoOCRPipeline:
                 "metadata": pages[0].metadata if len(pages) == 1 else [r.metadata for r in pages],
             }
             return ocr_txt, backends, is_valid, row_ms, meta
+
+        parquet_governor = LiveMemoryGovernor(min_b_slots=1)
+        parquet_reclaimer = WaveMemoryReclaimer()
 
         def _process_shard_table(
             slice_table: pa.Table,
@@ -3602,8 +3572,23 @@ class AutoOCRPipeline:
                         {"error": f"{type(exc).__name__}: {exc}"},
                     )
 
-            for c0 in range(0, len(pending_image_rows), eff_bs):
-                chunk = pending_image_rows[c0 : c0 + eff_bs]
+            has_mlx_loaded = "mlx.core" in sys.modules
+            shard_bs = eff_bs
+            try:
+                shard_bs = max(
+                    1,
+                    int(
+                        parquet_governor.adapt(
+                            eff_bs,
+                            apply_mlx=has_mlx_loaded,
+                        ).b_slots
+                    ),
+                )
+            except Exception:
+                shard_bs = eff_bs
+
+            for c0 in range(0, len(pending_image_rows), shard_bs):
+                chunk = pending_image_rows[c0 : c0 + shard_bs]
                 opened_images: list[Image.Image] = []
                 batch_items: list[tuple[int, Image.Image | Path]] = []
                 try:
@@ -3654,7 +3639,7 @@ class AutoOCRPipeline:
                                             "schema": schema,
                                             "output_format": fmt,
                                             "table_mode": tmode,
-                                            "batch_size": eff_bs,
+                                            "batch_size": shard_bs,
                                         },
                                     )
                                     batch_res = list(ovis_batch_fn(batch_srcs, **kw))
@@ -3674,7 +3659,7 @@ class AutoOCRPipeline:
                                     batch_srcs,
                                     output_format=fmt,
                                     table_mode=tmode,
-                                    batch_size=eff_bs,
+                                    batch_size=shard_bs,
                                 )
                             if len(batch_res) != len(batch_items):
                                 raise RuntimeError(
@@ -3778,6 +3763,9 @@ class AutoOCRPipeline:
             total_rows += shard_len
             valid_rows += shard_valid
             total_ms += shard_ms
+            loaded_mx = sys.modules.get("mlx.core")
+            if loaded_mx is not None:
+                parquet_reclaimer.reclaim(batch_w=shard_bs, n_docs=shard_len, mx_mod=loaded_mx)
 
         for file_idx, src_file in enumerate(files):
             pf = pq.ParquetFile(src_file)

@@ -1,0 +1,120 @@
+{
+  "dataset": "cohere_msmarco",
+  "documents": 250000,
+  "queries": 128,
+  "dimensions": 1024,
+  "code_and_metadata_bytes_per_vector": {
+    "e8q": 68,
+    "binary_int8": 1154
+  },
+  "shared_rerank_bytes_per_vector": 2048,
+  "target": 0.99,
+  "calibration": {
+    "e8q": [
+      [
+        10,
+        0.6296875
+      ],
+      [
+        16,
+        0.76015625
+      ],
+      [
+        32,
+        0.890625
+      ],
+      [
+        64,
+        0.95078125
+      ],
+      [
+        128,
+        0.9796875
+      ],
+      [
+        256,
+        0.99296875
+      ]
+    ],
+    "binary_int8": [
+      [
+        10,
+        0.61484375
+      ],
+      [
+        16,
+        0.74296875
+      ],
+      [
+        32,
+        0.875
+      ],
+      [
+        64,
+        0.94453125
+      ],
+      [
+        128,
+        0.97890625
+      ],
+      [
+        256,
+        0.99375
+      ]
+    ]
+  },
+  "rounds": {
+    "1": [
+      {
+        "e8q_ms_per_query": 2.3213694609296454,
+        "binary_int8_ms_per_query": 0.4996243437602743,
+        "e8q_throughput_over_binary_int8": 0.21522827458934018
+      },
+      {
+        "e8q_ms_per_query": 2.2333388671995635,
+        "binary_int8_ms_per_query": 0.485134117184316,
+        "e8q_throughput_over_binary_int8": 0.2172236933272187
+      },
+      {
+        "e8q_ms_per_query": 2.2402083281320984,
+        "binary_int8_ms_per_query": 0.4735803984345921,
+        "e8q_throughput_over_binary_int8": 0.21140015974740475
+      }
+    ],
+    "4": [
+      {
+        "e8q_ms_per_query": 2.1249733046886377,
+        "binary_int8_ms_per_query": 0.2124238281169255,
+        "e8q_throughput_over_binary_int8": 0.09996541022337736
+      },
+      {
+        "e8q_ms_per_query": 2.1869710312500956,
+        "binary_int8_ms_per_query": 0.2205833359312237,
+        "e8q_throughput_over_binary_int8": 0.10086248641580586
+      },
+      {
+        "e8q_ms_per_query": 2.0173662109357338,
+        "binary_int8_ms_per_query": 0.23820930468332335,
+        "e8q_throughput_over_binary_int8": 0.1180793568327054
+      }
+    ],
+    "16": [
+      {
+        "e8q_ms_per_query": 1.94344239062616,
+        "binary_int8_ms_per_query": 0.1861435546999246,
+        "e8q_throughput_over_binary_int8": 0.09578033061219314
+      },
+      {
+        "e8q_ms_per_query": 1.874355796871896,
+        "binary_int8_ms_per_query": 0.17529004686878125,
+        "e8q_throughput_over_binary_int8": 0.09352015618449924
+      },
+      {
+        "e8q_ms_per_query": 1.8697871093849017,
+        "binary_int8_ms_per_query": 0.20047819531043842,
+        "e8q_throughput_over_binary_int8": 0.10721979753961891
+      }
+    ]
+  },
+  "max_abs_float_lut_error": 0.0013670921325683594
+}

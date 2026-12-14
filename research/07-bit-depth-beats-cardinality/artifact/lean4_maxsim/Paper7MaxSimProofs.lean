@@ -1,7 +1,7 @@
 /-
   Paper7MaxSimProofs.lean
   =======================
-  Pure-kernel Lean 4.36 machine-checked proofs for all 18 frozen theorems in
+  Pure-kernel Lean 4.36 machine-checked proofs for all 19 frozen theorems in
   `Paper7MaxSimSpec.lean` (Paper #7 `MaxSim`, `.vpack`, Min-Trace Ellipsoids,
   INT8 Quantized-Frame Re-Enclosure, Patched Thm. 4.2(3), `DC-MaxSim`, and
   Q=4 Coupon-Collector / Bit-Depth Core).

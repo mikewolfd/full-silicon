@@ -909,27 +909,36 @@ def _make_rms_norm_kernel():
     source = r"""
         #pragma clang fp reassociate(off)
         uint row = thread_position_in_grid.y;
-        uint tid = thread_position_in_grid.x;
-        constexpr int kStep = 32;
+        uint tid = thread_position_in_threadgroup.x;
+        constexpr int kStep = ((D >= 256) && ((D % 256) == 0)) ? 256 : 32;
         constexpr int kVec = D / kStep;
-        uint base = row * D;
+        size_t base = size_t(row) * size_t(D);
         float xr[kVec];
         float sq = 0.0f;
         #pragma unroll
         for (int i = 0; i < kVec; ++i) {
           uint d = uint(i) * uint(kStep) + tid;
-          float v = static_cast<float>(x[base + d]);
+          float v = static_cast<float>(x[base + size_t(d)]);
           xr[i] = v;
           sq += v * v;
         }
         float tot = simd_sum(sq);
+        threadgroup float sg_sq[8];
+        if (kStep > 32) {
+          uint sg = simdgroup_index_in_threadgroup;
+          uint lane = thread_index_in_simdgroup;
+          if (lane == 0u) sg_sq[sg] = tot;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          tot = (((sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3]))
+               + ((sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7])));
+        }
         uint bits = as_type<uint>(tot);
         bool fin = (bits & 0x7f800000u) < 0x7f800000u;
         float inv = fin ? rsqrt(tot * (1.0f / float(D)) + float(eps_arr[0])) : as_type<float>(0x7fc00000u);
         #pragma unroll
         for (int i = 0; i < kVec; ++i) {
           uint d = uint(i) * uint(kStep) + tid;
-          out[base + d] = static_cast<T>((xr[i] * inv) * static_cast<float>(w[d]));
+          out[base + size_t(d)] = static_cast<T>((xr[i] * inv) * static_cast<float>(w[d]));
         }
     """
     return mx.fast.metal_kernel(
@@ -1553,6 +1562,7 @@ class PplxRMSNorm(nn.Module):
             and mx.metal.is_available()
         ):
             rows = int(x.size // D)
+            tg = 256 if (D >= 256 and D % 256 == 0) else 32
             return _RMS_NORM_KERNEL(
                 inputs=[
                     x.reshape(rows, D),
@@ -1560,8 +1570,8 @@ class PplxRMSNorm(nn.Module):
                     mx.array([float(self.eps)], dtype=mx.float32),
                 ],
                 template=[("T", x.dtype), ("WgtT", self.weight.dtype), ("D", D)],
-                grid=(32, rows, 1),
-                threadgroup=(32, 1, 1),
+                grid=(tg, rows, 1),
+                threadgroup=(tg, 1, 1),
                 output_shapes=[x.shape],
                 output_dtypes=[x.dtype],
             )[0]
@@ -1670,10 +1680,10 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
     uint c_row = ((uint)C_shape[0] == 1u) ? l : row;
 
     uint src_off = (sg < 8u) ? (sg * 512u) : (4096u + (sg - 8u) * 256u);
-    const device T* sp = QKV + (size_t)row * 5120u + src_off;
+    auto sp = QKV + (size_t)row * 5120u + src_off;
 
-    float4 x_lo = float4(*(const device vec<T, 4>*)(sp + lane * 4u));
-    float4 x_hi = float4(*(const device vec<T, 4>*)(sp + 128u + lane * 4u));
+    float4 x_lo = float4(_fs_ld_v4(sp + lane * 4u));
+    float4 x_hi = float4(_fs_ld_v4(sp + 128u + lane * 4u));
 
     if (sg >= 10u) {
         uint vh = sg - 10u;
@@ -1684,19 +1694,18 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
     }
 
     if (sg < 8u) {
-        const device T* gp_in = sp + 256u;
+        auto gp_in = sp + 256u;
         device T* gp_out = Gate + (size_t)row * 2048u + sg * 256u;
-        *(device vec<T, 4>*)(gp_out + lane * 4u)       = *(const device vec<T, 4>*)(gp_in + lane * 4u);
-        *(device vec<T, 4>*)(gp_out + 128u + lane * 4u) = *(const device vec<T, 4>*)(gp_in + 128u + lane * 4u);
+        *(device vec<T, 4>*)(gp_out + lane * 4u)       = _fs_ld_v4(gp_in + lane * 4u);
+        *(device vec<T, 4>*)(gp_out + 128u + lane * 4u) = _fs_ld_v4(gp_in + 128u + lane * 4u);
     }
 
     float sq = dot(x_lo, x_lo) + dot(x_hi, x_hi);
     float tot = simd_sum(sq);
     float inv = rsqrt(tot * (1.0f / 256.0f) + float(Eps[0]));
 
-    const device float* wp = (sg < 8u) ? Wq : Wk;
-    float4 w_lo = *(const device float4*)(wp + lane * 4u);
-    float4 w_hi = *(const device float4*)(wp + 128u + lane * 4u);
+    float4 w_lo = (sg < 8u) ? _fs_ld_f4(Wq + lane * 4u)       : _fs_ld_f4(Wk + lane * 4u);
+    float4 w_hi = (sg < 8u) ? _fs_ld_f4(Wq + 128u + lane * 4u) : _fs_ld_f4(Wk + 128u + lane * 4u);
 
     float4 n_lo = (x_lo * inv) * w_lo;
     float4 n_hi = (x_hi * inv) * w_hi;
@@ -1708,8 +1717,8 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
 
     if (lane < 16u) {
         uint c_idx = (lane & 7u) * 4u;
-        float4 c4 = float4(*(const device vec<T, 4>*)(C + (size_t)c_row * 32u + c_idx));
-        float4 s4 = float4(*(const device vec<T, 4>*)(S_sin + (size_t)c_row * 32u + c_idx));
+        float4 c4 = float4(_fs_ld_v4(C + (size_t)c_row * 32u + c_idx));
+        float4 s4 = float4(_fs_ld_v4(S_sin + (size_t)c_row * 32u + c_idx));
         float4 mate4 = float4(mate0, mate1, mate2, mate3);
         if (lane < 8u) {
             n_lo = n_lo * c4 - mate4 * s4;

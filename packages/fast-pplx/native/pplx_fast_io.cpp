@@ -30,80 +30,19 @@ thread_local std::vector<float> tl_pooled_f32;
 thread_local std::vector<float> tl_tok_norm_f32;
 
 // Fast NEON 8x8 FP16 matrix transpose from row-major src[seq_len, hidden_dim]
-// into channel-major dst[hidden_dim, seq_len]. Mirrors emb2_fast_io NEON kernel.
+// into channel-major dst[hidden_dim, seq_len], delegated to fast_shared_apple.hpp.
 void neon_transpose_seq_hidden_f16(
     const uint16_t* __restrict__ src,
     uint16_t* __restrict__ dst,
     int seq_len,
     int hidden_dim) {
-    if ((seq_len & 7) == 0 && (hidden_dim & 7) == 0) {
-        for (int s = 0; s < seq_len; s += 8) {
-            const uint16_t* s0 = src + static_cast<size_t>(s + 0) * hidden_dim;
-            const uint16_t* s1 = src + static_cast<size_t>(s + 1) * hidden_dim;
-            const uint16_t* s2 = src + static_cast<size_t>(s + 2) * hidden_dim;
-            const uint16_t* s3 = src + static_cast<size_t>(s + 3) * hidden_dim;
-            const uint16_t* s4 = src + static_cast<size_t>(s + 4) * hidden_dim;
-            const uint16_t* s5 = src + static_cast<size_t>(s + 5) * hidden_dim;
-            const uint16_t* s6 = src + static_cast<size_t>(s + 6) * hidden_dim;
-            const uint16_t* s7 = src + static_cast<size_t>(s + 7) * hidden_dim;
-
-            for (int c = 0; c < hidden_dim; c += 8) {
-                uint16x8_t r0 = vld1q_u16(s0 + c);
-                uint16x8_t r1 = vld1q_u16(s1 + c);
-                uint16x8_t r2 = vld1q_u16(s2 + c);
-                uint16x8_t r3 = vld1q_u16(s3 + c);
-                uint16x8_t r4 = vld1q_u16(s4 + c);
-                uint16x8_t r5 = vld1q_u16(s5 + c);
-                uint16x8_t r6 = vld1q_u16(s6 + c);
-                uint16x8_t r7 = vld1q_u16(s7 + c);
-
-                uint16x8_t a0 = vtrn1q_u16(r0, r1);
-                uint16x8_t a1 = vtrn2q_u16(r0, r1);
-                uint16x8_t a2 = vtrn1q_u16(r2, r3);
-                uint16x8_t a3 = vtrn2q_u16(r2, r3);
-                uint16x8_t a4 = vtrn1q_u16(r4, r5);
-                uint16x8_t a5 = vtrn2q_u16(r4, r5);
-                uint16x8_t a6 = vtrn1q_u16(r6, r7);
-                uint16x8_t a7 = vtrn2q_u16(r6, r7);
-
-                uint32x4_t b0 = vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
-                uint32x4_t b1 = vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
-                uint32x4_t b2 = vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
-                uint32x4_t b3 = vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
-                uint32x4_t b4 = vtrn1q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
-                uint32x4_t b5 = vtrn1q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
-                uint32x4_t b6 = vtrn2q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
-                uint32x4_t b7 = vtrn2q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
-
-                uint64x2_t c0 = vtrn1q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4));
-                uint64x2_t c4 = vtrn2q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4));
-                uint64x2_t c1 = vtrn1q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5));
-                uint64x2_t c5 = vtrn2q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5));
-                uint64x2_t c2 = vtrn1q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6));
-                uint64x2_t c6 = vtrn2q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6));
-                uint64x2_t c3 = vtrn1q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7));
-                uint64x2_t c7 = vtrn2q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7));
-
-                uint16_t* dc = dst + static_cast<size_t>(c) * seq_len + s;
-                vst1q_u16(dc + 0 * seq_len, vreinterpretq_u16_u64(c0));
-                vst1q_u16(dc + 1 * seq_len, vreinterpretq_u16_u64(c1));
-                vst1q_u16(dc + 2 * seq_len, vreinterpretq_u16_u64(c2));
-                vst1q_u16(dc + 3 * seq_len, vreinterpretq_u16_u64(c3));
-                vst1q_u16(dc + 4 * seq_len, vreinterpretq_u16_u64(c4));
-                vst1q_u16(dc + 5 * seq_len, vreinterpretq_u16_u64(c5));
-                vst1q_u16(dc + 6 * seq_len, vreinterpretq_u16_u64(c6));
-                vst1q_u16(dc + 7 * seq_len, vreinterpretq_u16_u64(c7));
-            }
-        }
-        return;
-    }
-
-    for (int c = 0; c < hidden_dim; ++c) {
-        uint16_t* dc = dst + static_cast<size_t>(c) * seq_len;
-        for (int s = 0; s < seq_len; ++s) {
-            dc[s] = src[static_cast<size_t>(s) * hidden_dim + c];
-        }
-    }
+    fast_shared::transpose_u16_2d(
+        src,
+        static_cast<size_t>(hidden_dim),
+        dst,
+        static_cast<size_t>(seq_len),
+        seq_len,
+        hidden_dim);
 }
 
 }  // namespace

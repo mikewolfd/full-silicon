@@ -23,3 +23,6 @@ name = "E8WeylReduction"
 
 [[lean_lib]]
 name = "E8UnconditionalCert"
+
+[[lean_lib]]
+name = "E8UnconditionalSpec"

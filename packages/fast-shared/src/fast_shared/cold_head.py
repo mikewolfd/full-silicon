@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 import fcntl
@@ -896,10 +897,19 @@ class ColdLMHead:
 
     wired_bytes = 0
 
-    def __init__(self, sources, active_vocab_size: int, *, spec=None, fp8_block_size=None):
+    def __init__(
+        self,
+        sources,
+        active_vocab_size: int,
+        *,
+        spec=None,
+        fp8_block_size=None,
+        nocache: bool = False,
+    ):
         self.size = active_vocab_size
         self.spec = spec
         self.fp8_block_size = fp8_block_size
+        self.nocache = bool(nocache)
         self._files = ExitStack()
         files: dict[Path, SafeTensorMMap] = {}
         self._tensors: dict[str, SafeTensorRange] = {}
@@ -907,7 +917,7 @@ class ColdLMHead:
             for field, (path, key) in sources.items():
                 p = Path(path)
                 if p not in files:
-                    files[p] = self._files.enter_context(SafeTensorMMap(p))
+                    files[p] = self._files.enter_context(SafeTensorMMap(p, nocache=self.nocache))
                 self._tensors[field] = files[p].tensor(key)
         except BaseException:
             self.close()
@@ -971,14 +981,440 @@ class ColdLMHead:
         self.close()
 
 
+def _read_runs_into_np(t: SafeTensorRange, runs: Sequence[np.ndarray]) -> np.ndarray:
+    """Gather sorted contiguous row runs from a `SafeTensorRange` without holding persistent mmap views."""
+    dt = np.dtype(SAFETENSORS_DTYPES[t.kind])
+    total = sum(int(len(r)) for r in runs)
+    out = np.empty((total, *t.shape[1:]), dtype=dt)
+    if total == 0:
+        return out
+    mm = t.file._map
+    row_elems = int(math.prod(t.shape[1:]))
+    row_bytes = t.row_bytes
+    cursor = 0
+    if mm is not None:
+        for run in runs:
+            cnt = int(len(run))
+            if cnt == 0:
+                continue
+            r0 = int(run[0])
+            view = np.frombuffer(
+                mm,
+                dtype=dt,
+                count=cnt * row_elems,
+                offset=t.offset + r0 * row_bytes,
+            ).reshape((cnt, *t.shape[1:]))
+            out[cursor : cursor + cnt] = view
+            del view
+            cursor += cnt
+        return out
+    for run in runs:
+        cnt = int(len(run))
+        if cnt == 0:
+            continue
+        raw = t.read(int(run[0]), cnt)
+        out[cursor : cursor + cnt] = np.frombuffer(raw, dtype=dt).reshape((cnt, *t.shape[1:]))
+        cursor += cnt
+    return out
+
+
+class MMapEmbeddingTable:
+    """Zero-wired-VRAM disk-backed embedding table with bounded decoded-row LRU and contiguous-run gather.
+
+    Supports both dense (`BF16`/`F16`/`F32`) and MLX affine quantized (`q4`/`q8` `g64` with `scales`/`biases`)
+    safetensors embedding tables, keeping `wired_bytes = 0` and Darwin `F_NOCACHE` enabled by default so
+    120B-scale vocabularies (`201088 x 2880`) never inflate Metal wired memory or page-cache UMA.
+    """
+
+    wired_bytes = 0
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        weight_key: str = "model.embed_tokens.weight",
+        scales_key: str | None = None,
+        biases_key: str | None = None,
+        scales_path: str | Path | None = None,
+        biases_path: str | Path | None = None,
+        group_size: int | None = None,
+        bits: int | None = None,
+        hidden_size: int | None = None,
+        nocache: bool = True,
+        use_mmap: bool = True,
+        cache_max_bytes: int = 8 * 1024 * 1024,
+        out_dtype: mx.Dtype = mx.bfloat16,
+    ) -> None:
+        if out_dtype not in (mx.bfloat16, mx.float16, mx.float32):
+            raise ValueError(f"Unsupported MMapEmbeddingTable out_dtype={out_dtype!r}")
+        if int(cache_max_bytes) < 0:
+            raise ValueError(f"cache_max_bytes must be >= 0, got {cache_max_bytes!r}")
+
+        self.path = Path(path)
+        self.weight_key = str(weight_key)
+        self.nocache = bool(nocache)
+        self.use_mmap = bool(use_mmap)
+        self.out_dtype = out_dtype
+        self._out_np_dtype = (
+            np.dtype("<u2")
+            if out_dtype == mx.bfloat16
+            else (np.dtype("<f2") if out_dtype == mx.float16 else np.dtype("<f4"))
+        )
+        self._files = ExitStack()
+        self._closed = False
+        self._lru: OrderedDict[int, np.ndarray] = OrderedDict()
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+        files: dict[Path, SafeTensorMMap] = {}
+        try:
+            p_w = self.path.resolve()
+            wf = self._files.enter_context(SafeTensorMMap(p_w, use_mmap=self.use_mmap, nocache=self.nocache))
+            files[p_w] = wf
+            self._weight_range = wf.tensor(self.weight_key)
+            if len(self._weight_range.shape) != 2:
+                raise ValueError(
+                    f"Embedding weight {self.weight_key!r} must be 2D, got shape {self._weight_range.shape}"
+                )
+
+            stem = self.weight_key[:-7] if self.weight_key.endswith(".weight") else self.weight_key
+            eff_s_key = scales_key if scales_key is not None else f"{stem}.scales"
+            eff_b_key = biases_key if biases_key is not None else f"{stem}.biases"
+
+            self._scales_range: SafeTensorRange | None = None
+            self._biases_range: SafeTensorRange | None = None
+
+            s_file_p = Path(scales_path).resolve() if scales_path is not None else p_w
+            if s_file_p not in files:
+                files[s_file_p] = self._files.enter_context(
+                    SafeTensorMMap(s_file_p, use_mmap=self.use_mmap, nocache=self.nocache)
+                )
+            if eff_s_key in files[s_file_p].tensors:
+                self._scales_range = files[s_file_p].tensor(eff_s_key)
+
+            b_file_p = Path(biases_path).resolve() if biases_path is not None else s_file_p
+            if b_file_p not in files:
+                files[b_file_p] = self._files.enter_context(
+                    SafeTensorMMap(b_file_p, use_mmap=self.use_mmap, nocache=self.nocache)
+                )
+            if eff_b_key in files[b_file_p].tensors:
+                self._biases_range = files[b_file_p].tensor(eff_b_key)
+
+            self.vocab_size = int(self._weight_range.shape[0])
+            if self._scales_range is not None:
+                if self._weight_range.kind != "U32":
+                    raise ValueError(
+                        f"Quantized embedding weight must have dtype U32, got {self._weight_range.kind}"
+                    )
+                if self._biases_range is None:
+                    raise ValueError(
+                        f"Quantized affine embedding {self.weight_key!r} is missing biases tensor {eff_b_key!r}"
+                    )
+                if (
+                    len(self._scales_range.shape) != 2
+                    or self._scales_range.shape != self._biases_range.shape
+                    or int(self._scales_range.shape[0]) != self.vocab_size
+                ):
+                    raise ValueError(
+                        f"Incompatible quantized embedding shapes: weight={self._weight_range.shape}, "
+                        f"scales={self._scales_range.shape}, biases={self._biases_range.shape}"
+                    )
+                w_cols = int(self._weight_range.shape[1])
+                s_cols = int(self._scales_range.shape[1])
+                if hidden_size is not None:
+                    hidden = int(hidden_size)
+                    if hidden <= 0:
+                        raise ValueError(f"hidden_size must be positive, got {hidden}")
+                    if hidden % s_cols != 0:
+                        raise ValueError(
+                            f"hidden_size={hidden} not divisible by scales_cols={s_cols}"
+                        )
+                    if (w_cols * 32) % hidden != 0:
+                        raise ValueError(
+                            f"weight_cols={w_cols} incompatible with hidden_size={hidden}"
+                        )
+                    gs_i = hidden // s_cols
+                    b_i = (w_cols * 32) // hidden
+                    if b_i not in (4, 8):
+                        raise ValueError(
+                            f"Unsupported affine bits={b_i} for hidden_size={hidden}, weight={self._weight_range.shape}"
+                        )
+                    if bits is not None and int(bits) != b_i:
+                        raise ValueError(
+                            f"Conflicting bits={bits} vs inferred bits={b_i} for hidden_size={hidden}"
+                        )
+                    if group_size is not None and int(group_size) != gs_i:
+                        raise ValueError(
+                            f"Conflicting group_size={group_size} vs inferred group_size={gs_i} for hidden_size={hidden}"
+                        )
+                elif group_size is not None and bits is not None:
+                    gs_i = int(group_size)
+                    b_i = int(bits)
+                    hidden = s_cols * gs_i
+                    if b_i not in (4, 8) or gs_i <= 0 or (hidden * b_i) != (w_cols * 32):
+                        raise ValueError(
+                            f"Incompatible explicit bits={b_i}, group_size={gs_i} for "
+                            f"weight={self._weight_range.shape}, scales={self._scales_range.shape}"
+                        )
+                elif bits is not None:
+                    b_i = int(bits)
+                    if b_i not in (4, 8) or (w_cols * 32) % b_i != 0:
+                        raise ValueError(f"Unsupported quantized embedding bits={b_i}")
+                    hidden = (w_cols * 32) // b_i
+                    if hidden % s_cols != 0:
+                        raise ValueError(f"hidden={hidden} not divisible by scales_cols={s_cols}")
+                    gs_i = hidden // s_cols
+                elif group_size is not None:
+                    gs_i = int(group_size)
+                    if gs_i <= 0:
+                        raise ValueError(f"group_size must be positive, got {gs_i}")
+                    hidden = s_cols * gs_i
+                    if (w_cols * 32) % hidden != 0:
+                        raise ValueError(f"Cannot infer bits for hidden={hidden}, weight_cols={w_cols}")
+                    b_i = (w_cols * 32) // hidden
+                    if b_i not in (4, 8):
+                        raise ValueError(f"Unsupported inferred affine bits={b_i}; expected 4 or 8")
+                else:
+                    matches: list[tuple[int, int, int]] = []
+                    for cand_gs in (32, 64, 128):
+                        cand_h = s_cols * cand_gs
+                        if (w_cols * 32) % cand_h == 0:
+                            cand_b = (w_cols * 32) // cand_h
+                            if cand_b in (4, 8):
+                                matches.append((cand_b, cand_gs, cand_h))
+                    if not matches:
+                        raise ValueError(
+                            f"Cannot infer affine (bits, group_size) for weight={self._weight_range.shape}, "
+                            f"scales={self._scales_range.shape}"
+                        )
+                    if len(matches) > 1:
+                        raise ValueError(
+                            f"Ambiguous quantized embedding spec for weight={self._weight_range.shape}, "
+                            f"scales={self._scales_range.shape}: candidates={matches}; "
+                            "pass explicit bits=, group_size=, or hidden_size=."
+                        )
+                    b_i, gs_i, hidden = matches[0]
+
+                self.is_quantized = True
+                self.bits = b_i
+                self.group_size = gs_i
+                self.hidden_size = hidden
+            else:
+                if self._weight_range.kind not in ("BF16", "F16", "F32"):
+                    raise ValueError(
+                        f"Unsupported dense embedding dtype {self._weight_range.kind}; expected BF16, F16, or F32"
+                    )
+                self.is_quantized = False
+                self.bits = 16 if self._weight_range.kind in ("BF16", "F16") else 32
+                self.group_size = 0
+                self.hidden_size = int(self._weight_range.shape[1])
+
+            self.cache_max_bytes = int(cache_max_bytes)
+            self._row_cache_bytes = self.hidden_size * self._out_np_dtype.itemsize
+            self._max_cache_rows = (
+                self.cache_max_bytes // self._row_cache_bytes
+                if self._row_cache_bytes > 0 and self.cache_max_bytes > 0
+                else 0
+            )
+            self._mx_files = files
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def cache_bytes(self) -> int:
+        return len(self._lru) * self._row_cache_bytes
+
+    @property
+    def cache_rows(self) -> int:
+        return len(self._lru)
+
+    def _np_to_mx_out(self, arr_np: np.ndarray, shape: tuple[int, ...]) -> mx.array:
+        res = mx.array(arr_np)
+        if self.out_dtype == mx.bfloat16:
+            res = res.view(mx.bfloat16)
+        return res.reshape(shape)
+
+    def _mx_out_to_np(self, arr_mx: mx.array) -> np.ndarray:
+        xc = mx.contiguous(arr_mx if arr_mx.dtype == self.out_dtype else arr_mx.astype(self.out_dtype))
+        mx.eval(xc)  # guard: allow-eval
+        return np.frombuffer(memoryview(xc), dtype=self._out_np_dtype).reshape(xc.shape).copy()
+
+    def _decode_runs_to_out_np(self, runs: Sequence[np.ndarray]) -> np.ndarray:
+        w_np = _read_runs_into_np(self._weight_range, runs)
+        if not self.is_quantized:
+            kind = self._weight_range.kind
+            if kind == "BF16" and self.out_dtype == mx.bfloat16:
+                return w_np
+            if kind == "F16" and self.out_dtype == mx.float16:
+                return w_np
+            if kind == "F32" and self.out_dtype == mx.float32:
+                return w_np
+            w_mx = mx.array(w_np).view(mx.bfloat16) if kind == "BF16" else mx.array(w_np)
+            return self._mx_out_to_np(w_mx.astype(self.out_dtype))
+
+        assert self._scales_range is not None and self._biases_range is not None
+        s_np = _read_runs_into_np(self._scales_range, runs)
+        b_np = _read_runs_into_np(self._biases_range, runs)
+        w_mx = mx.array(w_np)
+        s_mx = mx.array(s_np).view(mx.bfloat16) if self._scales_range.kind == "BF16" else mx.array(s_np)
+        b_mx = mx.array(b_np).view(mx.bfloat16) if self._biases_range.kind == "BF16" else mx.array(b_np)
+        dq = mx.dequantize(
+            w_mx,
+            s_mx,
+            b_mx,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode="affine",
+            dtype=self.out_dtype,
+        )
+        return self._mx_out_to_np(dq)
+
+    def _lru_put(self, tid: int, row_np: np.ndarray) -> None:
+        if self._max_cache_rows <= 0:
+            return
+        if tid in self._lru:
+            self._lru.move_to_end(tid)
+            return
+        if len(self._lru) >= self._max_cache_rows:
+            self._lru.popitem(last=False)
+        self._lru[tid] = row_np
+
+    def lookup(self, tokens: mx.array | np.ndarray | Sequence[int] | int) -> mx.array:
+        """Gather embeddings for arbitrary leading shape `(...) -> (*shape, hidden_size)`."""
+        if self._closed:
+            raise ValueError("MMapEmbeddingTable is closed")
+        if isinstance(tokens, (int, np.integer)):
+            lead_shape: tuple[int, ...] = ()
+            ids_flat = np.array([int(tokens)], dtype=np.int64)
+        elif isinstance(tokens, mx.array):
+            lead_shape = tuple(int(d) for d in tokens.shape)
+            ids_flat = np.asarray(tokens, dtype=np.int64).reshape(-1)
+        else:
+            arr = np.asarray(tokens, dtype=np.int64)
+            lead_shape = tuple(int(d) for d in arr.shape)
+            ids_flat = arr.reshape(-1)
+
+        out_shape = (*lead_shape, self.hidden_size)
+        n_tok = int(ids_flat.size)
+        if n_tok == 0:
+            return mx.zeros(out_shape, dtype=self.out_dtype)
+
+        # Ultra-fast B=1 single-token decode hot path (< 0.1 ms on LRU hit)
+        if n_tok == 1:
+            tid = int(ids_flat[0])
+            if tid < 0 or tid >= self.vocab_size:
+                raise IndexError(f"Token ID {tid} outside embedding vocab [0, {self.vocab_size})")
+            cached = self._lru.get(tid)
+            if cached is not None:
+                self._lru.move_to_end(tid)
+                self.cache_hits += 1
+                return self._np_to_mx_out(cached, out_shape)
+            self.cache_misses += 1
+            decoded = self._decode_runs_to_out_np([np.array([tid], dtype=np.int64)])[0]
+            self._lru_put(tid, decoded)
+            return self._np_to_mx_out(decoded, out_shape)
+
+        uniq_ids, inverse = np.unique(ids_flat, return_inverse=True)
+        if int(uniq_ids[0]) < 0 or int(uniq_ids[-1]) >= self.vocab_size:
+            raise IndexError(
+                f"Token ID outside embedding vocab [0, {self.vocab_size}): "
+                f"min={int(uniq_ids[0])}, max={int(uniq_ids[-1])}"
+            )
+
+        n_uniq = int(uniq_ids.size)
+        out_uniq = np.empty((n_uniq, self.hidden_size), dtype=self._out_np_dtype)
+
+        if not self._lru:
+            miss_pos = np.arange(n_uniq, dtype=np.int64)
+            miss_ids = uniq_ids
+            self.cache_misses += n_uniq
+        else:
+            lru = self._lru
+            miss_pos_list: list[int] = []
+            for idx_u, raw_tid in enumerate(uniq_ids.tolist()):
+                row = lru.get(raw_tid)
+                if row is not None:
+                    out_uniq[idx_u] = row
+                    lru.move_to_end(raw_tid)
+                    self.cache_hits += 1
+                else:
+                    miss_pos_list.append(idx_u)
+            self.cache_misses += len(miss_pos_list)
+            miss_pos = np.asarray(miss_pos_list, dtype=np.int64)
+            miss_ids = uniq_ids[miss_pos] if miss_pos.size > 0 else np.empty(0, dtype=np.int64)
+
+        if miss_ids.size > 0:
+            splits = np.flatnonzero(np.diff(miss_ids) != 1) + 1
+            runs = np.split(miss_ids, splits)
+            decoded_miss = self._decode_runs_to_out_np(runs)
+            out_uniq[miss_pos] = decoded_miss
+            if self._max_cache_rows > 0:
+                n_miss = int(miss_ids.size)
+                if n_miss >= self._max_cache_rows:
+                    self._lru.clear()
+                    tail_start = n_miss - self._max_cache_rows
+                    for tid_i, row_v in zip(miss_ids[tail_start:].tolist(), decoded_miss[tail_start:]):
+                        self._lru[int(tid_i)] = row_v.copy()
+                else:
+                    for tid_i, row_v in zip(miss_ids.tolist(), decoded_miss):
+                        self._lru_put(int(tid_i), row_v.copy())
+
+        gathered = out_uniq if np.array_equal(uniq_ids, ids_flat) else out_uniq[inverse]
+        return self._np_to_mx_out(gathered, out_shape)
+
+    def __call__(self, tokens: mx.array | np.ndarray | Sequence[int] | int) -> mx.array:
+        return self.lookup(tokens)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._lru.clear()
+            self._files.close()
+
+    def __enter__(self) -> "MMapEmbeddingTable":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def logit_tile_stats(y: mx.array, start: int, telemetry: bool, valid_mask: mx.array | None):
+    """Compute exact per-tile argmax/max and optional `(best, second, lse, entropy, valid_lse)` summary."""
+    best_idx = mx.argmax(y)
+    best = mx.max(y)
+    win = mx.where(mx.any(mx.isnan(y)), -1, best_idx.astype(mx.int32) + start)
+    if not telemetry:
+        return win, best.reshape(1)
+    f = y.astype(mx.float32)  # guard: allow-fp32
+    second = mx.max(mx.where(mx.arange(y.size) == best_idx, -mx.inf, f))
+    lse = mx.logsumexp(f)
+    center = mx.where(mx.isfinite(best), best, 0)
+    shift = f - center
+    p = mx.exp(f - lse)
+    entropy = lse - center - mx.sum(p * mx.where(mx.isfinite(shift), shift, 0))
+    valid = (
+        lse if valid_mask is None else mx.logsumexp(mx.where(valid_mask, f, -mx.inf))
+    )
+    return win, mx.stack((best.astype(mx.float32), second, lse, entropy, valid))  # guard: allow-fp32
+
+
 __all__ = [
     "ColdLMHead",
     "HeadRows",
+    "MMapEmbeddingTable",
     "SAFETENSORS_DTYPES",
     "SafeTensorMMap",
     "SafeTensorRange",
     "UMA_CANDIDATE_MAX_K",
     "UmaCandidateHeadView",
+    "logit_tile_stats",
     "restore_fp8",
     "score_candidate_rows_1d",
 ]

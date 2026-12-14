@@ -1,7 +1,7 @@
 name = "paper8_ocr"
 version = "0.1.0"
 keywords = ["math"]
-defaultTargets = ["Paper8OCRProofs"]
+defaultTargets = ["Paper8OCRProofs", "Paper8T2BCompanionProofs"]
 moreLeanArgs = ["-j1"]
 
 [leanOptions]
@@ -21,3 +21,9 @@ name = "Paper8OCRSpec"
 
 [[lean_lib]]
 name = "Paper8OCRProofs"
+
+[[lean_lib]]
+name = "Paper8T2BCompanionSpec"
+
+[[lean_lib]]
+name = "Paper8T2BCompanionProofs"

@@ -49,13 +49,26 @@ from fast_shared.moe_router_preprocess import (
     center_softmax_moe_router_weights,
     resolve_router_activation,
 )
+from fast_shared.safetensors_stream import (
+    DEFAULT_MAX_SHARD_BYTES,
+    SAFETENSORS_DTYPE_ITEMSIZE as _DTYPE_ITEMSIZE,
+    SAFETENSORS_FLOAT_DTYPES as _FLOAT_DTYPES,
+    SAFETENSORS_NP_DTYPES as _NP_DTYPES,
+    StreamingSafetensorsWriter as _StreamingSafetensorsWriter,
+    TensorLocation as _TensorLocation,
+    mx_to_wire as _mx_to_wire,
+    np_f32_to_bf16_bytes as _np_f32_to_bf16_bytes,
+    read_raw_tensor_bytes as _read_raw_bytes,
+    read_safetensors_header as _read_safetensors_header,
+    read_tensor_mx as _read_tensor_mx,
+    scan_checkpoint_tensors as _scan_checkpoint_tensors,
+)
 
 if TYPE_CHECKING:
     from .model import Qwen4Config
 
 DEFAULT_TARGET_AVG_BITS: float = 3.25
 DEFAULT_GROUP_SIZE: int = 64
-DEFAULT_MAX_SHARD_BYTES: int = 4 * 1024 * 1024 * 1024
 DEFAULT_FACTUAL_FLOOR_LAYERS: tuple[int, ...] = (24, 25)
 DEFAULT_PI_GAMMA: float = 0.5
 DEFAULT_RTAQ_RESERVE_FRAC: float = 0.02
@@ -101,57 +114,6 @@ DEFAULT_MULTIDOMAIN_CALIBRATION_PROMPTS: tuple[str, ...] = (
 
 _LAYER_KEY_RE = re.compile(r"^(?P<prefix>(?:language_model\.)?(?:model\.)?)layers\.(?P<layer>\d+)\.(?P<field>.+)$")
 _PER_EXPERT_RE = re.compile(r"^mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(.+)$")
-_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
-
-_DTYPE_ITEMSIZE: dict[str, int] = {
-    "BOOL": 1,
-    "U8": 1,
-    "I8": 1,
-    "F8_E4M3": 1,
-    "F8_E5M2": 1,
-    "U16": 2,
-    "I16": 2,
-    "F16": 2,
-    "BF16": 2,
-    "U32": 4,
-    "I32": 4,
-    "F32": 4,
-    "U64": 8,
-    "I64": 8,
-    "F64": 8,
-}
-
-_NP_DTYPES: dict[str, np.dtype[Any]] = {
-    "BOOL": np.dtype(np.bool_),
-    "U8": np.dtype("<u1"),
-    "I8": np.dtype("<i1"),
-    "F8_E4M3": np.dtype("<u1"),
-    "F8_E5M2": np.dtype("<u1"),
-    "U16": np.dtype("<u2"),
-    "I16": np.dtype("<i2"),
-    "BF16": np.dtype("<u2"),
-    "F16": np.dtype("<f2"),
-    "U32": np.dtype("<u4"),
-    "I32": np.dtype("<i4"),
-    "F32": np.dtype("<f4"),
-    "U64": np.dtype("<u8"),
-    "I64": np.dtype("<i8"),
-    "F64": np.dtype("<f8"),
-}
-
-
-@dataclass(frozen=True)
-class _TensorLocation:
-    shard: Path
-    key: str
-    dtype: str
-    shape: tuple[int, ...]
-    data_start: int
-    data_end: int
-
-    @property
-    def nbytes(self) -> int:
-        return int(self.data_end - self.data_start)
 
 
 @dataclass(frozen=True)
@@ -374,124 +336,8 @@ class PackMixedReport:
 
 
 # ---------------------------------------------------------------------------
-# Raw safetensors streaming reader & writer (zero full-shard RAM copies)
+# Raw safetensors streaming reader & writer (lifted to fast_shared.safetensors_stream)
 # ---------------------------------------------------------------------------
-
-
-def _read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
-    with path.open("rb") as fp:
-        raw_len = fp.read(8)
-        if len(raw_len) != 8:
-            raise ValueError(f"Truncated safetensors header length in {path}")
-        hdr_len = struct.unpack("<Q", raw_len)[0]
-        hdr_bytes = fp.read(hdr_len)
-        if len(hdr_bytes) != hdr_len:
-            raise ValueError(f"Truncated safetensors header in {path}")
-        hdr = json.loads(hdr_bytes.decode("utf-8"))
-    return hdr, 8 + int(hdr_len)
-
-
-def _scan_checkpoint_tensors(
-    source_dir: Path,
-) -> tuple[dict[str, _TensorLocation], dict[str, str]]:
-    """Index all source tensor byte offsets without reading tensor payloads."""
-    index_path = source_dir / "model.safetensors.index.json"
-    if index_path.is_file():
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
-        weight_map = idx.get("weight_map") or {}
-        if not weight_map:
-            raise ValueError(f"Empty weight_map in {index_path}")
-        seen_shards: dict[str, None] = {}
-        for name in weight_map.values():
-            p = Path(str(name))
-            if p.is_absolute() or ".." in p.parts or p.suffix != ".safetensors":
-                raise ValueError(f"Invalid shard name in index: {name!r}")
-            seen_shards.setdefault(str(name), None)
-        shard_paths = [source_dir / s for s in seen_shards]
-    else:
-        shard_paths = sorted(source_dir.glob("*.safetensors"))
-        if not shard_paths:
-            raise FileNotFoundError(f"No .safetensors files found in {source_dir}")
-
-    locations: dict[str, _TensorLocation] = {}
-    metadata: dict[str, str] = {}
-    for sp in shard_paths:
-        hdr, base = _read_safetensors_header(sp)
-        raw_meta = hdr.get("__metadata__")
-        if isinstance(raw_meta, Mapping):
-            for mk, mv in raw_meta.items():
-                metadata[str(mk)] = str(mv)
-        for k, info in hdr.items():
-            if k == "__metadata__":
-                continue
-            dt = str(info["dtype"])
-            if dt not in _DTYPE_ITEMSIZE:
-                raise ValueError(f"Unsupported safetensors dtype {dt!r} for {k!r} in {sp}")
-            shape = tuple(int(d) for d in info["shape"])
-            b0, b1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-            expected = int(math.prod(shape)) * _DTYPE_ITEMSIZE[dt]
-            if (b1 - b0) != expected:
-                raise ValueError(
-                    f"Byte size mismatch for {k!r} in {sp}: {b1 - b0} != {expected}"
-                )
-            if k in locations:
-                raise ValueError(f"Duplicate tensor key {k!r} across shards in {source_dir}")
-            locations[k] = _TensorLocation(
-                shard=sp,
-                key=k,
-                dtype=dt,
-                shape=shape,
-                data_start=base + b0,
-                data_end=base + b1,
-            )
-    return locations, metadata
-
-
-def _read_raw_bytes(loc: _TensorLocation, fp_cache: dict[Path, Any] | None = None) -> bytes:
-    if fp_cache is not None and loc.shard in fp_cache:
-        fp = fp_cache[loc.shard]
-        fp.seek(loc.data_start)
-        buf = fp.read(loc.nbytes)
-    else:
-        with loc.shard.open("rb") as fp:
-            fp.seek(loc.data_start)
-            buf = fp.read(loc.nbytes)
-    if len(buf) != loc.nbytes:
-        raise ValueError(f"Truncated tensor payload for {loc.key!r} in {loc.shard}")
-    return buf
-
-
-def _read_tensor_mx(loc: _TensorLocation, fp_cache: dict[Path, Any] | None = None):
-    import mlx.core as mx
-
-    buf = _read_raw_bytes(loc, fp_cache)
-    np_dt = _NP_DTYPES[loc.dtype]
-    arr = np.frombuffer(buf, dtype=np_dt).reshape(loc.shape).copy()
-    if loc.dtype == "BF16":
-        return mx.array(arr, dtype=mx.uint16).view(mx.bfloat16)
-    if loc.dtype == "F16":
-        return mx.array(arr, dtype=mx.float16)
-    if loc.dtype == "F32":
-        return mx.array(arr, dtype=mx.float32)  # guard: allow-fp32
-    if loc.dtype == "U32":
-        return mx.array(arr, dtype=mx.uint32)
-    if loc.dtype == "I32":
-        return mx.array(arr, dtype=mx.int32)
-    if loc.dtype == "U16":
-        return mx.array(arr, dtype=mx.uint16)
-    if loc.dtype == "I16":
-        return mx.array(arr, dtype=mx.int16)
-    if loc.dtype in ("U8", "F8_E4M3", "F8_E5M2"):
-        return mx.array(arr, dtype=mx.uint8)
-    if loc.dtype == "I8":
-        return mx.array(arr, dtype=mx.int8)
-    if loc.dtype == "U64":
-        return mx.array(arr, dtype=mx.uint64)
-    if loc.dtype == "I64":
-        return mx.array(arr, dtype=mx.int64)
-    if loc.dtype == "BOOL":
-        return mx.array(arr, dtype=mx.bool_)
-    raise ValueError(f"Unsupported MLX decode dtype {loc.dtype!r} for {loc.key!r}")
 
 
 def _mx_float_to_np_f32(arr, *, wire_dtype: str | None = None) -> np.ndarray:
@@ -507,164 +353,6 @@ def _mx_float_to_np_f32(arr, *, wire_dtype: str | None = None) -> np.ndarray:
     if not np.issubdtype(raw_np.dtype, np.floating):
         raise TypeError(f"Expected floating-point router tensor, got dtype={arr.dtype}")
     return np.asarray(raw_np, dtype=np.float32).copy()
-
-
-def _np_f32_to_bf16_bytes(arr_f32: np.ndarray) -> bytes:
-    """IEEE-754 round-to-nearest-even `float32` NumPy array -> little-endian `BF16` wire bytes."""
-    a = np.ascontiguousarray(arr_f32, dtype=np.float32)
-    u32 = a.view(np.uint32)
-    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
-    bias = np.uint32(0x7FFF) + lsb
-    is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
-    rounded = np.where(is_nan, u32 | np.uint32(0x00400000), u32 + bias)
-    return (rounded >> np.uint32(16)).astype(np.dtype("<u2")).tobytes(order="C")
-
-
-def _mx_to_wire(arr) -> tuple[str, tuple[int, ...], bytes]:
-    import mlx.core as mx
-
-    mx.eval(arr)  # guard: allow-eval
-    shape = tuple(int(d) for d in arr.shape)
-    dt = arr.dtype
-    if dt == mx.bfloat16:
-        raw = np.ascontiguousarray(np.asarray(arr.view(mx.uint16)), dtype=np.dtype("<u2")).tobytes(order="C")
-        return "BF16", shape, raw
-    if dt == mx.float16:
-        raw = np.ascontiguousarray(np.asarray(arr), dtype=np.dtype("<f2")).tobytes(order="C")
-        return "F16", shape, raw
-    if dt == mx.float32:
-        raw = np.ascontiguousarray(np.asarray(arr), dtype=np.dtype("<f4")).tobytes(order="C")
-        return "F32", shape, raw
-    if dt == mx.uint32:
-        raw = np.ascontiguousarray(np.asarray(arr), dtype=np.dtype("<u4")).tobytes(order="C")
-        return "U32", shape, raw
-    if dt == mx.int32:
-        raw = np.ascontiguousarray(np.asarray(arr), dtype=np.dtype("<i4")).tobytes(order="C")
-        return "I32", shape, raw
-    if dt == mx.uint16:
-        raw = np.ascontiguousarray(np.asarray(arr), dtype=np.dtype("<u2")).tobytes(order="C")
-        return "U16", shape, raw
-    if dt == mx.uint8:
-        raw = np.ascontiguousarray(np.asarray(arr), dtype=np.dtype("<u1")).tobytes(order="C")
-        return "U8", shape, raw
-    if dt == mx.int8:
-        raw = np.ascontiguousarray(np.asarray(arr), dtype=np.dtype("<i1")).tobytes(order="C")
-        return "I8", shape, raw
-    raise ValueError(f"Unsupported MLX wire dtype {dt!r}")
-
-
-class _StreamingSafetensorsWriter:
-    """Bounded-RAM multi-shard `.safetensors` writer emitting `model.safetensors.index.json`."""
-
-    def __init__(
-        self,
-        output_dir: Path,
-        *,
-        max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
-        metadata: Mapping[str, str] | None = None,
-    ) -> None:
-        if int(max_shard_bytes) <= 0:
-            raise ValueError(f"max_shard_bytes must be positive, got {max_shard_bytes}")
-        self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.max_shard_bytes = int(max_shard_bytes)
-        self.metadata = {str(k): str(v) for k, v in (metadata or {}).items()}
-        self._buf: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
-        self._buf_bytes: int = 0
-        self._temp_shards: list[tuple[Path, list[str]]] = []
-        self.total_bytes: int = 0
-        self._seen_keys: set[str] = set()
-
-    def add_raw(self, key: str, dtype: str, shape: tuple[int, ...], data: bytes) -> None:
-        if key in self._seen_keys:
-            raise ValueError(f"Duplicate output tensor key {key!r}")
-        expected = int(math.prod(shape)) * _DTYPE_ITEMSIZE[dtype]
-        if len(data) != expected:
-            raise ValueError(f"Tensor {key!r} payload length {len(data)} != expected {expected}")
-        if self._buf and (self._buf_bytes + len(data)) > self.max_shard_bytes:
-            self._flush_shard()
-        self._seen_keys.add(key)
-        self._buf[key] = (dtype, tuple(int(d) for d in shape), data)
-        self._buf_bytes += len(data)
-        self.total_bytes += len(data)
-
-    def add_mx(self, key: str, arr) -> None:
-        dtype, shape, raw = _mx_to_wire(arr)
-        self.add_raw(key, dtype, shape, raw)
-
-    def _flush_shard(self) -> None:
-        if not self._buf:
-            return
-        idx = len(self._temp_shards) + 1
-        tmp_path = self.output_dir / f".shard-{idx:05d}.tmp.safetensors"
-        header: dict[str, Any] = {}
-        if self.metadata:
-            header["__metadata__"] = dict(self.metadata)
-        keys = sorted(self._buf.keys())
-        offset = 0
-        chunks: list[bytes] = []
-        for k in keys:
-            dt, shape, raw = self._buf[k]
-            n = len(raw)
-            header[k] = {
-                "dtype": dt,
-                "shape": list(shape),
-                "data_offsets": [offset, offset + n],
-            }
-            chunks.append(raw)
-            offset += n
-        hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        pad = (8 - (len(hdr_bytes) % 8)) % 8
-        if pad:
-            hdr_bytes += b" " * pad
-        with tmp_path.open("wb") as fp:
-            fp.write(struct.pack("<Q", len(hdr_bytes)))
-            fp.write(hdr_bytes)
-            for chunk in chunks:
-                fp.write(chunk)
-        self._temp_shards.append((tmp_path, keys))
-        self._buf.clear()
-        self._buf_bytes = 0
-
-    def cleanup(self) -> None:
-        """Remove any uncommitted temporary shard files after an aborted write."""
-        for tmp_path, _ in self._temp_shards:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        self._temp_shards.clear()
-        self._buf.clear()
-        self._buf_bytes = 0
-
-    def finalize(self) -> tuple[list[str], dict[str, str], int]:
-        self._flush_shard()
-        n_shards = len(self._temp_shards)
-        if n_shards == 0:
-            raise ValueError("Cannot finalize an empty checkpoint with zero tensors")
-
-        shard_names: list[str] = []
-        weight_map: dict[str, str] = {}
-        for i, (tmp_path, keys) in enumerate(self._temp_shards, start=1):
-            fname = (
-                "model.safetensors"
-                if n_shards == 1
-                else f"model-{i:05d}-of-{n_shards:05d}.safetensors"
-            )
-            dst = self.output_dir / fname
-            tmp_path.replace(dst)
-            shard_names.append(fname)
-            for k in keys:
-                weight_map[k] = fname
-
-        index_obj = {
-            "metadata": {"total_size": int(self.total_bytes)},
-            "weight_map": {k: weight_map[k] for k in sorted(weight_map)},
-        }
-        (self.output_dir / "model.safetensors.index.json").write_text(
-            json.dumps(index_obj, indent=2) + "\n", encoding="utf-8"
-        )
-        return shard_names, weight_map, int(self.total_bytes)
 
 
 # ---------------------------------------------------------------------------

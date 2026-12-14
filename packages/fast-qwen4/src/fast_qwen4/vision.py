@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import json
-import math
 from pathlib import Path
 import re
 from typing import Any, Callable, Mapping, Sequence
@@ -13,32 +11,31 @@ import mlx.core as mx
 import numpy as np
 from PIL import Image
 
+from fast_shared.markdown_struct import validate_markdown
 from fast_shared.qwen35_vision import (
     FastQwen35VisionModel,
     build_qwen_vision_inputs,
     compute_mrope_positions,
     rotate_image_cw,
 )
+from fast_shared.vlm_escalation import (
+    DEFAULT_OCR_MIN_VISION_WORDS,
+    DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD,
+    DEFAULT_QWEN4_FACTORY_SPEC,
+    DEFAULT_VLM_OCR_PROMPT,
+    compute_ocr_word_disagreement,
+    escalate_flagged_vlm_pages,
+    should_escalate_ocr_result,
+)
 
 QWEN4_VISION_START_ID: int = 248053
 QWEN4_VISION_END_ID: int = 248054
 QWEN4_IMAGE_TOKEN_ID: int = 248056
 
-QWEN4_OCR_PROMPT: str = (
-    "Transcribe all visible text, tables, and mathematical equations from this document page into clean Markdown. "
-    "If the image shows a two-page spread or multiple columns, transcribe strictly left page first, then right page, "
-    "in natural top-to-bottom reading order. "
-    "Use HTML <table> tags for tables with merged cells (colspan/rowspan) and LaTeX ($...$ / $$...$$) for math. "
-    "Preserve exact numbers, dates, names, and spellings. "
-    "Output ONLY the raw transcription with no introductory remarks, no explanations, and no wrapping markdown code fences."
-)
+QWEN4_OCR_PROMPT: str = DEFAULT_VLM_OCR_PROMPT
 
 _LEADING_FENCE_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*\n")
 _TRAILING_FENCE_RE = re.compile(r"\n\s*```\s*$")
-_OCR_WORD_RE = re.compile(r"[A-Za-z0-9]+")
-
-DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD: float = 2.5
-DEFAULT_OCR_MIN_VISION_WORDS: int = 10
 
 
 class VisionWeightsMissingError(ValueError):
@@ -307,100 +304,14 @@ def qwen4_multimodal_prefill(
     return last_mixed
 
 
-def _extract_vision_text(ocr_result: Any, vision_text: str | None) -> str | None:
-    if vision_text is not None:
-        return str(vision_text)
-    lines = getattr(ocr_result, "lines", None)
-    if not lines:
-        return None
-    parts = [str(getattr(ln, "text", "")) for ln in lines]
-    joined = "\n".join(p for p in parts if p)
-    return joined or None
-
-
-def compute_ocr_word_disagreement(
-    vision_text: str | None,
-    ovis_text: str | None,
-    *,
-    min_vision_words: int = DEFAULT_OCR_MIN_VISION_WORDS,
-) -> float | None:
-    """Compute `1 - Jaccard(vision_words, ovis_words)` (`<= 0.25 ms` CPU) or `None` when Vision text is sparse."""
-    if not vision_text:
-        return None
-    av_words = {w.lower() for w in _OCR_WORD_RE.findall(vision_text)}
-    if len(av_words) < max(1, int(min_vision_words)):
-        return None
-    ov_words = {w.lower() for w in _OCR_WORD_RE.findall(ovis_text or "")}
-    union = av_words | ov_words
-    if not union:
-        return 0.0
-    return 1.0 - (len(av_words & ov_words) / float(len(union)))
-
-
-def should_escalate_ocr_result(
-    ocr_result: Any,
-    *,
-    low_conf_threshold: float = 0.08,
-    mean_margin_threshold: float = 7.0,
-    min_window_margin_threshold: float | None = DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD,
-    vision_text: str | None = None,
-    word_disagree_threshold: float | None = None,
-    min_vision_words: int = DEFAULT_OCR_MIN_VISION_WORDS,
-) -> tuple[bool, str]:
-    """Return `(should_escalate, reason)` from zero-overhead `logprob_confidence` + opt-in Vision disagreement.
-
-    Disjoint Stage-0 validation (`fs-iz0d`, `N=68` unseen pages across clean digital, dense tables,
-    degraded smartphone photos, and handwriting/archival scans) promoted `0.00 ms`
-    `min_window_margin < 2.5` (`+18.2 pp` all-error recall, `+50.0 pp` confident-error recall at
-    `2.5%` clean FPR, `0/40` new clean FPs, `+0.00 MiB` swap). Unconditional `word_disagree` stays
-    strictly opt-in (`word_disagree_threshold=None`) because Tier-1 AppleVision garbles hard
-    photocopies/math where OvisOCR3 succeeds (Weak-Judge Paradox: `15.0%` clean FPR on `N=68`).
-    """
-    finish_reason = str(getattr(ocr_result, "finish_reason", "") or "").strip().lower()
-    if finish_reason in ("length", "loop"):
-        return True, f"finish_reason={finish_reason}"
-    meta = getattr(ocr_result, "metadata", None) or {}
-    conf = meta.get("logprob_confidence") if isinstance(meta, Mapping) else None
-    if not isinstance(conf, Mapping):
-        return False, "no_confidence_metadata"
-    if "n_tokens" in conf and int(conf.get("n_tokens") or 0) <= 0:
-        return False, "empty_confidence_metadata"
-    lcf = conf.get("low_conf_frac")
-    if lcf is not None:
-        lcf_f = float(lcf)
-        if math.isfinite(lcf_f) and lcf_f > float(low_conf_threshold):
-            return True, f"low_conf_frac={lcf_f:.4f}>{float(low_conf_threshold):.2f}"
-    margin = conf.get("mean_margin")
-    if margin is not None:
-        margin_f = float(margin)
-        if math.isfinite(margin_f) and margin_f < float(mean_margin_threshold):
-            return True, f"mean_margin={margin_f:.2f}<{float(mean_margin_threshold):.1f}"
-    if min_window_margin_threshold is not None:
-        min_wm = conf.get("min_window_margin")
-        if min_wm is not None:
-            min_wm_f = float(min_wm)
-            if math.isfinite(min_wm_f) and min_wm_f < float(min_window_margin_threshold):
-                return True, f"min_window_margin={min_wm_f:.2f}<{float(min_window_margin_threshold):.2f}"
-    if word_disagree_threshold is not None:
-        eff_vision = _extract_vision_text(ocr_result, vision_text)
-        ovis_text = getattr(ocr_result, "text", None)
-        wd = compute_ocr_word_disagreement(
-            eff_vision,
-            str(ovis_text) if ovis_text is not None else "",
-            min_vision_words=min_vision_words,
-        )
-        if wd is not None and math.isfinite(wd) and wd > float(word_disagree_threshold):
-            return True, f"word_disagree={wd:.4f}>{float(word_disagree_threshold):.2f}"
-    return False, "below_threshold"
-
-
 def escalate_flagged_ocr_pages(
     ovis_results: Sequence[Any],
     images: Sequence[Image.Image | str | Path],
     *,
     model_dir: str | Path | None = None,
     release_ovis_fn: Callable[[], None] | None = None,
-    engine_factory: Callable[..., Any] | None = None,
+    engine_factory: Callable[..., Any] | str | None = None,
+    subprocess_isolate: bool | None = None,
     low_conf_threshold: float = 0.08,
     mean_margin_threshold: float = 7.0,
     min_window_margin_threshold: float | None = DEFAULT_OCR_MIN_WINDOW_MARGIN_THRESHOLD,
@@ -416,145 +327,35 @@ def escalate_flagged_ocr_pages(
     prompt_first: bool = True,
     **engine_kwargs: Any,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Two-phase sequential-handoff OCR escalation to `Qwen4-35B-A3B` 27L VLM + native Lightning MTP.
+    """Two-phase sequential-handoff OCR escalation to `Qwen4-35B-A3B` 27L VLM via `fast_shared.vlm_escalation`.
 
-    1. Scans `ovis_results` using `should_escalate_ocr_result(...)`.
-    2. If zero pages are flagged, returns immediately with 0 ms overhead and never loads Qwen4.
-    3. Otherwise calls `release_ovis_fn()` + `mx.clear_cache()` BEFORE loading `FastQwen4Engine`
-       with `load_vision=True` so OvisOCR3 and Qwen4-35B never overlap in unified RAM (24 GB M5 safe).
+    Delegates to ``fast_shared.vlm_escalation.escalate_flagged_vlm_pages`` with ephemeral
+    subprocess isolation (Row 25/148/175) when ``engine_factory`` is ``None`` or a factory spec,
+    and uses ``fast_shared.markdown_struct.validate_markdown`` (zero ``fast_ocr`` imports).
     """
-    if len(ovis_results) != len(images):
-        raise ValueError(
-            f"ovis_results ({len(ovis_results)}) and images ({len(images)}) must have the same length"
-        )
-    if vision_texts is not None and len(vision_texts) != len(ovis_results):
-        raise ValueError(
-            f"vision_texts ({len(vision_texts)}) and ovis_results ({len(ovis_results)}) must have the same length"
-        )
-    merged = list(ovis_results)
-    flagged: list[tuple[int, str]] = []
-    for idx, res in enumerate(ovis_results):
-        flag, reason = should_escalate_ocr_result(
-            res,
-            low_conf_threshold=low_conf_threshold,
-            mean_margin_threshold=mean_margin_threshold,
-            min_window_margin_threshold=min_window_margin_threshold,
-            vision_text=(vision_texts[idx] if vision_texts is not None else None),
-            word_disagree_threshold=word_disagree_threshold,
-            min_vision_words=min_vision_words,
-        )
-        if flag:
-            flagged.append((idx, reason))
-
-    summary: dict[str, Any] = {
-        "total_pages": len(ovis_results),
-        "escalated_count": len(flagged),
-        "escalated_indices": [i for i, _ in flagged],
-        "reasons": {i: r for i, r in flagged},
-    }
-    if not flagged:
-        return merged, summary
-
-    if release_ovis_fn is not None:
-        release_ovis_fn()
-    mx.clear_cache()
-
-    if engine_factory is None:
-        from .engine import FastQwen4Engine
-
-        engine_factory = FastQwen4Engine
-
-    eff_kwargs = dict(engine_kwargs)
-    if speculative is False:
-        eff_kwargs.setdefault("load_mtp", False)
-    eff_batch = max(1, int(batch_size))
-    with engine_factory(model_dir, load_vision=True, **eff_kwargs) as q4_eng:
-        flagged_imgs: list[Image.Image] = []
-        flagged_rots: list[int] = []
-        for idx, _ in flagged:
-            src = images[idx]
-            pil_img = src if isinstance(src, Image.Image) else Image.open(src).convert("RGB")
-            rot_cw = int(getattr(merged[idx], "rotation_applied_cw", 0) or 0) % 360
-            if rot_cw in (90, 180, 270):
-                pil_img = rotate_image_cw(pil_img, rot_cw)
-            flagged_imgs.append(pil_img)
-            flagged_rots.append(rot_cw)
-
-        batch_fn = getattr(q4_eng, "ocr_images_batch", None)
-        use_batched = len(flagged) > 1 and eff_batch > 1 and callable(batch_fn)
-        summary["batched"] = bool(use_batched)
-        summary["batch_size"] = min(eff_batch, len(flagged)) if use_batched else 1
-        summary["shared_prompt"] = str(prompt)
-
-        if use_batched:
-            gens = list(
-                batch_fn(
-                    flagged_imgs,
-                    prompt=prompt,
-                    max_tokens=max_tokens,
-                    max_pixels=max_pixels,
-                    speculative=speculative,
-                    loop_abort=loop_abort,
-                    batch_size=eff_batch,
-                    prompt_first=prompt_first,
-                )
-            )
-        else:
-            gens = [
-                q4_eng.ocr_image(
-                    pil_img,
-                    prompt=prompt,
-                    max_tokens=max_tokens,
-                    max_pixels=max_pixels,
-                    speculative=speculative,
-                    loop_abort=loop_abort,
-                )
-                for pil_img in flagged_imgs
-            ]
-
-        for (idx, reason), rot_cw, gen in zip(flagged, flagged_rots, gens):
-            orig = merged[idx]
-            new_meta = dict(getattr(orig, "metadata", None) or {})
-            new_meta["qwen4_vlm_escalation"] = {
-                "escalated": True,
-                "batched": bool(use_batched),
-                "reason": reason,
-                "rotation_applied_cw": int(rot_cw),
-                "model": getattr(q4_eng, "model_name", "fast-qwen4"),
-                "prompt_tokens": int(getattr(gen, "prompt_tokens", 0)),
-                "completion_tokens": int(getattr(gen, "completion_tokens", 0)),
-                "finish_reason": getattr(gen, "finish_reason", "stop"),
-                "mtp_stats": getattr(q4_eng, "last_mtp_stats", None),
-            }
-            if hasattr(orig, "__dataclass_fields__"):
-                replace_kw: dict[str, Any] = {
-                    "text": gen.text,
-                    "raw_text": gen.text,
-                    "backend_used": f"qwen4_vlm:{getattr(q4_eng, 'model_name', 'fast-qwen4')}",
-                    "finish_reason": getattr(gen, "finish_reason", "stop"),
-                    "metadata": new_meta,
-                }
-                if "markdown_validation" in orig.__dataclass_fields__:
-                    out_fmt = getattr(orig, "output_format", "markdown")
-                    if out_fmt == "markdown":
-                        tmode = getattr(orig, "table_mode", "hybrid")
-                        try:
-                            from fast_ocr.markdown_struct import validate_markdown
-
-                            replace_kw["markdown_validation"] = validate_markdown(
-                                gen.text,
-                                allow_html_tables=(tmode in ("html", "hybrid")),
-                            )
-                        except ImportError:
-                            pass
-                    else:
-                        replace_kw["markdown_validation"] = None
-                merged[idx] = replace(orig, **replace_kw)
-            else:
-                merged[idx] = gen
-
-    mx.clear_cache()
-    return merged, summary
+    return escalate_flagged_vlm_pages(
+        ovis_results,
+        images,
+        model_dir=model_dir,
+        release_ovis_fn=release_ovis_fn,
+        engine_factory=engine_factory,
+        factory_spec=DEFAULT_QWEN4_FACTORY_SPEC,
+        subprocess_isolate=subprocess_isolate,
+        low_conf_threshold=low_conf_threshold,
+        mean_margin_threshold=mean_margin_threshold,
+        min_window_margin_threshold=min_window_margin_threshold,
+        vision_texts=vision_texts,
+        word_disagree_threshold=word_disagree_threshold,
+        min_vision_words=min_vision_words,
+        max_tokens=max_tokens,
+        max_pixels=max_pixels,
+        speculative=speculative,
+        loop_abort=loop_abort,
+        prompt=prompt,
+        batch_size=batch_size,
+        prompt_first=prompt_first,
+        **engine_kwargs,
+    )
 
 
 __all__ = [

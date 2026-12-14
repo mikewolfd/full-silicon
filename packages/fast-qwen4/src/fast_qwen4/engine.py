@@ -13,8 +13,16 @@ import mlx.core as mx
 import numpy as np
 
 from fast_shared._codec_trace import CodecTrace, current_trace, engine_trace, request_digest
+from fast_shared.cold_head import (
+    HeadRows,
+    UmaCandidateHeadView,
+    score_candidate_rows_1d,
+)
 from fast_shared.grammar import (
+    DEFAULT_GRAMMAR_CACHE_ENTRIES,
     DEFAULT_MAX_WHITESPACE_RUN,
+    GrammarHelper,
+    GrammarHelperCache,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
     gather_topk_stats_mlx,
@@ -26,7 +34,13 @@ from fast_shared.grammar import (
     validate_json_against_schema,
 )
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
-from fast_shared.runtime_lessons import LiveMemoryGovernor, resolve_safe_wired_limit_bytes
+from fast_shared.runtime_lessons import (
+    EngineMemoryLifecycle,
+    LiveMemoryGovernor,
+    WaveMemoryReclaimer,
+    resolve_safe_wired_limit_bytes,
+)
+from fast_shared.serving_options import UnsupportedGenerationOption
 from fast_shared.suffix_drafter import MOE_SUFFIX_MIN_MATCH_LEN, SessionSuffixTree
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
@@ -54,42 +68,27 @@ from .vocab import Qwen4VocabRemapper
 _CACHE_LIMIT = 256 << 20
 _LIMIT_LOCK = RLock()
 _LIMIT_USERS = 0
-_LIMIT_RESTORE = []
-_WIRED_LIMIT = None
+_WIRED_LIMIT: int | None = None
+_SHARED_LIFECYCLE: EngineMemoryLifecycle | None = None
 
 
 def _metal_active():
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
-def _set_cap(name, limit, *, zero_is_unset=False):
-    setter = getattr(mx, name, None)
-    if not callable(setter) or limit <= 0:
-        return
-    try:
-        old = setter(limit)
-        if (old != 0 or not zero_is_unset) and old <= limit:
-            setter(old)
-            return old
-        _LIMIT_RESTORE.append((setter, old))
-        return limit
-    except (RuntimeError, ValueError, NotImplementedError):
-        pass
-
-
 class Qwen4MemoryLimits:
-    """Share process-wide MLX memory caps and restore them after the last user."""
+    """Share process-wide MLX memory caps via `EngineMemoryLifecycle` and restore them after the last user."""
 
     def __init__(self):
         self._active = False
 
     def __enter__(self):
-        global _LIMIT_USERS, _WIRED_LIMIT
+        global _LIMIT_USERS, _SHARED_LIFECYCLE, _WIRED_LIMIT
         with _LIMIT_LOCK:
             if self._active or not _metal_active():
                 return self
             if _LIMIT_USERS == 0:
-                _set_cap("set_cache_limit", _CACHE_LIMIT)
+                wired_cap: int | None = None
                 try:
                     dev = mx.device_info()
                     rec = (
@@ -105,12 +104,6 @@ class Qwen4MemoryLimits:
                         rec_max_bytes=rec,
                         respect_env=True,
                     )
-                    if wired_cap is not None and wired_cap > 0:
-                        _WIRED_LIMIT = _set_cap(
-                            "set_wired_limit",
-                            wired_cap,
-                            zero_is_unset=True,
-                        )
                 except (
                     AttributeError,
                     OSError,
@@ -118,25 +111,36 @@ class Qwen4MemoryLimits:
                     ValueError,
                     NotImplementedError,
                 ):
-                    pass
+                    wired_cap = None
+                lifecycle = EngineMemoryLifecycle(
+                    cache_limit_bytes=_CACHE_LIMIT,
+                    apply_wired_limit=True,
+                    wired_limit_bytes=wired_cap,
+                    respect_env=True,
+                    never_raise_existing=True,
+                    metal_active_fn=_metal_active,
+                    host_memory_bytes_fn=host_phys_memory_bytes,
+                    mx_mod=mx,
+                )
+                lifecycle.enter()
+                _SHARED_LIFECYCLE = lifecycle
+                _WIRED_LIMIT = lifecycle.effective_wired_limit_bytes
             _LIMIT_USERS += 1
             self._active = True
         return self
 
     def __exit__(self, *_):
-        global _LIMIT_USERS, _WIRED_LIMIT
+        global _LIMIT_USERS, _SHARED_LIFECYCLE, _WIRED_LIMIT
         with _LIMIT_LOCK:
             if self._active:
                 self._active = False
                 _LIMIT_USERS -= 1
                 if _LIMIT_USERS == 0:
                     _WIRED_LIMIT = None
-                    while _LIMIT_RESTORE:
-                        setter, limit = _LIMIT_RESTORE.pop()
-                        try:
-                            setter(limit)
-                        except (RuntimeError, ValueError, NotImplementedError):
-                            pass
+                    if _SHARED_LIFECYCLE is not None:
+                        lifecycle = _SHARED_LIFECYCLE
+                        _SHARED_LIFECYCLE = None
+                        lifecycle.close()
 
 
 @dataclass
@@ -485,7 +489,7 @@ class FastQwen4Engine:
         e8_backend: str = "auto",
         l5_dir: str | Path | None = None,
         l5_backend: str = "auto",
-        l5_fused_swiglu_min_rows: int = 256,
+        l5_fused_swiglu_min_rows: int = 128,
         xort_dir: str | Path | None = None,
         proud_basis: str | Path | None = None,
         prefix_cache_mb: int | str | None = "auto",
@@ -603,7 +607,15 @@ class FastQwen4Engine:
             )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
-        self._memory_governor = LiveMemoryGovernor()
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=_CACHE_LIMIT,
+            apply_wired_limit=False,
+            host_bytes=host_phys_memory_bytes(default=0) or None,
+            mx_mod=mx,
+        )
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
         self._closed = False
         self.model = None
         self.vision_model = vision_model
@@ -701,6 +713,9 @@ class FastQwen4Engine:
                     tokenizer.endoftext_id,
                     model.config.eos_id,
                 )
+            )
+            self._grammar_cache = GrammarHelperCache(
+                max_entries=DEFAULT_GRAMMAR_CACHE_ENTRIES
             )
             if self._load_vision_opt and self.vision_model is None:
                 self.ensure_vision_loaded()
@@ -964,11 +979,56 @@ class FastQwen4Engine:
                 self._ephemeral_suffix_drafter.reset_session()
             return self._ephemeral_suffix_drafter, False
 
+    def _get_grammar_cache(self) -> GrammarHelperCache:
+        cache = getattr(self, "_grammar_cache", None)
+        if not isinstance(cache, GrammarHelperCache):
+            cache = GrammarHelperCache(max_entries=DEFAULT_GRAMMAR_CACHE_ENTRIES)
+            self._grammar_cache = cache
+        return cache
+
+    def _get_grammar_helper(
+        self,
+        schema: str | dict[str, Any],
+        *,
+        whitespace_flexible: bool | None = None,
+        max_whitespace_run: int | None = DEFAULT_MAX_WHITESPACE_RUN,
+    ) -> Qwen4GrammarHelper:
+        return self._get_grammar_cache().get_or_compile(
+            self.tokenizer,
+            schema,
+            self.new_to_old,
+            helper_cls=Qwen4GrammarHelper,
+            whitespace_flexible=whitespace_flexible,
+            max_whitespace_run=max_whitespace_run,
+        )  # type: ignore[return-value]
+
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient caches under Mach VM memory pressure (`fs-ae3e`)."""
+        with self._lock:
+            g_cache = getattr(self, "_grammar_cache", None)
+            if g_cache is not None and callable(getattr(g_cache, "clear", None)):
+                g_cache.clear()
+            if not getattr(self, "_active_stream", False):
+                sessions = getattr(self, "_session_drafters", None)
+                if sessions is not None:
+                    sessions.clear()
+                self._ephemeral_suffix_drafter = None
+            for rolling_obj in list(getattr(self, "_rolling_cache", {}).values()):
+                ptree = getattr(rolling_obj, "prefix_tree", None)
+                if ptree is not None and callable(getattr(ptree, "clear", None)):
+                    try:
+                        ptree.clear()
+                    except Exception:
+                        pass
+
     def close(self):
         with self._lock:
             self._check_no_active_stream("close")
             if not self._closed:
                 self._closed = True
+                lifecycle = getattr(self, "_memory_lifecycle", None)
+                if lifecycle is not None:
+                    lifecycle.close()
                 for rolling_obj in list(self._rolling_cache.values()):
                     ptree = getattr(rolling_obj, "prefix_tree", None)
                     if ptree is not None and getattr(ptree, "disk_store", None) is not None:
@@ -998,7 +1058,7 @@ class FastQwen4Engine:
                 raise RuntimeError("Qwen4 engine is closed")
             if self._load_mtp_policy is False:
                 if required:
-                    raise RuntimeError("MTP loading is prohibited (load_mtp=False)")
+                    raise UnsupportedGenerationOption("MTP loading is prohibited (load_mtp=False)")
                 return False
             if self.model.mtp is not None:
                 return True
@@ -1622,7 +1682,16 @@ class FastQwen4Engine:
                     )
                     del cache
                 del wave_vis, prefix_snap
-                mx.clear_cache()
+                reclaimer = getattr(self, "_wave_reclaimer", None)
+                if reclaimer is not None:
+                    reclaimer.reclaim(
+                        batch_w=max(1, len(wave)),
+                        n_docs=len(imgs),
+                        max_tokens=int(max_tokens),
+                        mx_mod=mx,
+                    )
+                else:
+                    mx.clear_cache()
         return results
 
     def _resolve_mtp_draft_k(
@@ -1637,7 +1706,7 @@ class FastQwen4Engine:
             return 0
         if self._load_mtp_policy is False:
             if speculative is True:
-                raise RuntimeError("speculative=True conflicts with load_mtp=False")
+                raise UnsupportedGenerationOption("speculative=True conflicts with load_mtp=False")
             return 0
         from .mtp import recommended_mtp_draft_k
 
@@ -1800,6 +1869,33 @@ class FastQwen4Engine:
         tokens = np.asarray([[token_id]], dtype=np.int32)
         return self._forward(tokens, cache)
 
+    def _get_active_uma_head_view(self) -> UmaCandidateHeadView | None:
+        head = getattr(self.model, "lm_head", None)
+        if head is None:
+            return None
+        sig = (
+            id(head),
+            getattr(head, "weight", None),
+            getattr(head, "scales", None),
+            getattr(head, "biases", None),
+        )
+        cached = getattr(self, "_active_uma_head_view", None)
+        cached_sig = getattr(self, "_active_uma_head_sig", None)
+        if (
+            cached is not None
+            and cached.mod is head
+            and cached_sig is not None
+            and cached_sig[0] == sig[0]
+            and cached_sig[1] is sig[1]
+            and cached_sig[2] is sig[2]
+            and cached_sig[3] is sig[3]
+        ):
+            return cached if cached.supported else None
+        view = UmaCandidateHeadView(head)
+        self._active_uma_head_view = view
+        self._active_uma_head_sig = sig
+        return view if view.supported else None
+
     def _choose(
         self,
         hidden,
@@ -1815,6 +1911,7 @@ class FastQwen4Engine:
         scored_logits=None,
         scored_argmax=None,
         scored_stats=None,
+        scored_topk=None,
     ):
         row = hidden.reshape(-1)
         logits = None if scored_logits is None else scored_logits.reshape(-1)
@@ -1850,7 +1947,7 @@ class FastQwen4Engine:
                     best_idx = mx.argmax(logits).astype(mx.int32)
                     idx = mx.where(mx.any(mx.isnan(logits)), -1, best_idx)
                     mx.async_eval(idx)
-            else:
+            elif scored_topk is None:
                 mx.async_eval(logits)
         elif scored_argmax is not None and temperature == 0 and not telemetry:
             precomputed_argmax = int(scored_argmax)
@@ -1925,6 +2022,13 @@ class FastQwen4Engine:
                 raw = np.asarray(
                     self.model.compute_full_logits_1d(row).astype(mx.float32)
                 )
+                if penalties:
+                    raw = np.array(raw, copy=True)
+                    for old_tid, pen_v in penalties.items():
+                        if 0 <= int(old_tid) < raw.size:
+                            raw[int(old_tid)] = np.float32(
+                                float(raw[int(old_tid)]) - float(pen_v)
+                            )
                 pad = max(0, helper.ltok.vocab_size - raw.size)
                 return np.pad(raw, (0, pad), constant_values=-np.inf) if pad else raw
 
@@ -1945,42 +2049,175 @@ class FastQwen4Engine:
                 )
                 mx.eval(raw)  # guard: allow-eval (rare cold-vocab grammar fallback)
                 scored = np.asarray(raw.reshape(-1).astype(mx.float32))
+                if penalties:
+                    scored = np.array(scored, copy=True)
+                    for idx_c, old_tid in enumerate(ids_in):
+                        pen_v = penalties.get(int(old_tid))
+                        if pen_v is not None:
+                            scored[idx_c] = np.float32(float(scored[idx_c]) - float(pen_v))
                 if bool(np.all(in_bounds)):
                     return scored
                 out = np.full(cids.size, -np.inf, dtype=np.float32)
                 out[in_bounds] = scored
                 return out
 
-            picked, was_masked = helper.pick_valid_token(
-                matcher,
-                adjusted_logits,
-                argmax,
-                temperature=temperature,
-                top_p=top_p,
-                rng=rng,
-                fallback_to_full_vocab=can_full_fallback,
-                full_logits_1d=full_logits if can_full_fallback else None,
-                full_candidate_logits_fn=full_candidate_logits if can_full_fallback else None,
+            head_obj = getattr(self.model, "lm_head", None)
+            uma_view = (
+                self._get_active_uma_head_view()
+                if (logits is None and work is None and head_obj is not None)
+                else None
             )
+            can_active_cand = bool(
+                logits is None
+                and work is None
+                and head_obj is not None
+                and (type(head_obj) is HeadRows or (uma_view is not None and uma_view.supported))
+            )
+            if can_active_cand:
+                row_is_bf16 = getattr(row, "dtype", None) == mx.bfloat16
+                if type(head_obj) is HeadRows:
+                    if head_obj.spec is not None:
+                        round_bf16 = bool(
+                            row_is_bf16
+                            and head_obj.scales is not None
+                            and head_obj.scales.dtype == mx.bfloat16
+                        )
+                    else:
+                        round_bf16 = bool(
+                            row_is_bf16
+                            and head_obj.weight is not None
+                            and head_obj.weight.dtype == mx.bfloat16
+                        )
+                elif uma_view is not None and uma_view.supported:
+                    round_bf16 = bool(
+                        row_is_bf16
+                        and (
+                            uma_view.s_is_bf16
+                            if uma_view.is_quant
+                            else (uma_view.w_dtype == mx.bfloat16)
+                        )
+                    )
+                else:
+                    round_bf16 = row_is_bf16
+
+                def active_candidate_logits(
+                    allowed_active_indices: np.ndarray,
+                ) -> np.ndarray | None:
+                    cand = score_candidate_rows_1d(
+                        head_obj,
+                        row,
+                        allowed_active_indices,
+                        uma_view=uma_view,
+                        round_to_bf16=round_bf16,
+                    )
+                    if cand is None:
+                        return None
+                    if penalties:
+                        cand = np.array(cand, copy=True)
+                        cand_orig = self.new_to_old[allowed_active_indices]
+                        for idx_c, old_tid in enumerate(cand_orig):
+                            pen_v = penalties.get(int(old_tid))
+                            if pen_v is not None:
+                                cand[idx_c] = np.float32(
+                                    float(cand[idx_c]) - float(pen_v)
+                                )
+                    return cand
+
+                active_cand_cb: Any = active_candidate_logits
+            else:
+                active_cand_cb = None
+
+            picked_topk_g: tuple[int, bool] | None = None
+            if (
+                temperature > 0.0
+                and 0.0 < float(top_p) < 1.0
+                and work is None
+                and not penalties
+            ):
+                if scored_topk is not None:
+                    ti_g, tv_g, lse_g = scored_topk
+                    picked_topk_g = try_sample_topk_row(
+                        ti_g,
+                        tv_g,
+                        float(lse_g),
+                        self.new_to_old,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=rng,
+                        grammar=helper,
+                        matcher=matcher,
+                        vocab_size=len(self.new_to_old),
+                        return_was_masked=True,
+                    )
+                elif logits is not None:
+                    gathered_g = gather_topk_stats_mlx(
+                        logits[None], temperature=temperature, top_k=128
+                    )
+                    if gathered_g is not None:
+                        ti_g, tv_g, lse_g = gathered_g
+                        picked_topk_g = try_sample_topk_row(
+                            ti_g[0],
+                            tv_g[0],
+                            float(lse_g[0]),
+                            self.new_to_old,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                            grammar=helper,
+                            matcher=matcher,
+                            vocab_size=len(self.new_to_old),
+                            return_was_masked=True,
+                        )
+            if picked_topk_g is not None and picked_topk_g[0] >= 0:
+                picked, was_masked = int(picked_topk_g[0]), bool(picked_topk_g[1])
+            else:
+                pick_kw: dict[str, Any] = {
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "rng": rng,
+                    "fallback_to_full_vocab": can_full_fallback,
+                    "full_logits_1d": full_logits if can_full_fallback else None,
+                    "full_candidate_logits_fn": full_candidate_logits if can_full_fallback else None,
+                }
+                if active_cand_cb is not None and isinstance(helper, GrammarHelper):
+                    pick_kw["active_candidate_logits_fn"] = active_cand_cb
+                picked, was_masked = helper.pick_valid_token(
+                    matcher,
+                    adjusted_logits,
+                    argmax,
+                    **pick_kw,
+                )
         elif temperature == 0:
             picked = int(self.new_to_old[argmax]) if argmax >= 0 else -1
         else:
             picked = None
             if work is None and top_p < 1:
-                gathered = gather_topk_stats_mlx(
-                    logits[None], temperature=temperature, top_k=128
-                )
-                if gathered is not None:
-                    top_idx, top_vals, lse = gathered
+                if scored_topk is not None:
+                    ti_r, tv_r, lse_r = scored_topk
                     picked = try_sample_topk_row(
-                        top_idx[0],
-                        top_vals[0],
-                        lse[0],
+                        ti_r,
+                        tv_r,
+                        float(lse_r),
                         self.new_to_old,
                         temperature=temperature,
                         top_p=top_p,
                         rng=rng,
                     )
+                else:
+                    gathered = gather_topk_stats_mlx(
+                        logits[None], temperature=temperature, top_k=128
+                    )
+                    if gathered is not None:
+                        top_idx, top_vals, lse = gathered
+                        picked = try_sample_topk_row(
+                            top_idx[0],
+                            top_vals[0],
+                            lse[0],
+                            self.new_to_old,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                        )
             if picked is None:
                 work = active_logits() if work is None else work
                 picked = sample_unconstrained(
@@ -2021,6 +2258,7 @@ class FastQwen4Engine:
         session_drafter=None,
         enable_thinking=False,
         use_proud_adapter=True,
+        ignore_eos: bool = False,
     ):
         """Generate from raw text or original token IDs. Chat applies the chat template."""
         if (
@@ -2049,10 +2287,8 @@ class FastQwen4Engine:
             helper = matcher = None
             output = []
             if json_schema is not None:
-                helper = Qwen4GrammarHelper(
-                    self.tokenizer,
+                helper = self._get_grammar_helper(
                     json_schema,
-                    self.new_to_old,
                     whitespace_flexible=whitespace_flexible,
                 )
                 matcher = helper.new_matcher()
@@ -2093,6 +2329,7 @@ class FastQwen4Engine:
                         last_streams = self._prefill_with_streams(
                             prompt_in, cache, mtp_tracker
                         )
+                        eff_ignore_eos = bool(ignore_eos and helper is None)
                         b1_state = Qwen4B1State(
                             doc_index=0,
                             phase="answer",
@@ -2108,11 +2345,15 @@ class FastQwen4Engine:
                             temperature=0.0,
                             top_p=float(top_p),
                             stop_ids=(
-                                self.stop_ids
-                                if helper is None
-                                else frozenset((helper.eos_token_id,))
+                                frozenset()
+                                if eff_ignore_eos
+                                else (
+                                    self.stop_ids
+                                    if helper is None
+                                    else frozenset((helper.eos_token_id,))
+                                )
                             ),
-                            loop_abort=bool(loop_abort),
+                            loop_abort=bool(loop_abort and not eff_ignore_eos),
                             telemetry=None,
                         )
                         eff_suffix_drafter, preserve_sess = (
@@ -2140,11 +2381,17 @@ class FastQwen4Engine:
                 cache = self._make_b1_cache(cap)
                 hidden = self._prefill(tokens + output, cache)
                 rng = np.random.default_rng(seed)
+                eff_ignore_eos_ar = bool(ignore_eos and matcher is None)
                 ar_stop_ids = (
-                    self.stop_ids
-                    if matcher is None
-                    else frozenset((helper.eos_token_id,))
+                    frozenset()
+                    if eff_ignore_eos_ar
+                    else (
+                        self.stop_ids
+                        if matcher is None
+                        else frozenset((helper.eos_token_id,))
+                    )
                 )
+                eff_loop_abort_ar = bool(loop_abort and not eff_ignore_eos_ar)
                 eff_ff_splice = (
                     matcher is not None
                     and float(temperature) <= 0.0
@@ -2224,7 +2471,7 @@ class FastQwen4Engine:
                     output.append(picked)
                     if stats is not None and step is not None:
                         stats.append(step)
-                    if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
+                    if eff_loop_abort_ar and _is_repeat_abort(output, matcher, self.tokenizer):
                         reason = "loop"
                         break
                     if matcher is not None and matcher.is_stopped():
@@ -2307,6 +2554,7 @@ class FastQwen4Engine:
         loop_abort: bool,
         tools: Sequence[dict] | None,
         effort: str,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         """Run bounded two-pass thinking + answer on one live B=1 cache."""
         think_close_ids = list(self.tokenizer.encode(THINK_C, allow_special=True))
@@ -2322,7 +2570,13 @@ class FastQwen4Engine:
         cache = self._make_b1_cache(cap)
         hidden = self._prefill(prompt_ids, cache)
         rng_think = np.random.default_rng(None if seed is None else int(seed) ^ 0x51A7)
-        think_stops = self.stop_ids | frozenset((think_close_id,))
+        eff_ignore_eos = bool(ignore_eos and json_schema is None)
+        eff_loop_abort = bool(loop_abort and not eff_ignore_eos)
+        think_stops = (
+            frozenset((think_close_id,))
+            if eff_ignore_eos
+            else (self.stop_ids | frozenset((think_close_id,)))
+        )
         think_ids: list[int] = []
         think_reason = "length"
         while len(think_ids) < think_budget:
@@ -2335,7 +2589,7 @@ class FastQwen4Engine:
                 top_p=top_p,
                 rng=rng_think,
                 telemetry=False,
-                loop_abort=loop_abort,
+                loop_abort=eff_loop_abort,
             )
             if picked < 0:
                 think_reason = "invalid_logits"
@@ -2344,7 +2598,7 @@ class FastQwen4Engine:
                 think_reason = "think_close" if picked == think_close_id else "stop"
                 break
             think_ids.append(picked)
-            if loop_abort and _is_repeat_abort(think_ids, None, self.tokenizer):
+            if eff_loop_abort and _is_repeat_abort(think_ids, None, self.tokenizer):
                 think_reason = "loop"
                 break
             if len(think_ids) < think_budget:
@@ -2393,10 +2647,8 @@ class FastQwen4Engine:
         helper = matcher = None
         output: list[int] = []
         if json_schema is not None:
-            helper = Qwen4GrammarHelper(
-                self.tokenizer,
+            helper = self._get_grammar_helper(
                 json_schema,
-                self.new_to_old,
                 whitespace_flexible=whitespace_flexible,
                 max_whitespace_run=max_whitespace_run,
             )
@@ -2414,7 +2666,9 @@ class FastQwen4Engine:
             hidden = self._forward(np.asarray([bridge], dtype=np.int32), cache)
             rng_ans = np.random.default_rng(seed)
             ans_stops = (
-                self.stop_ids if matcher is None else frozenset((helper.eos_token_id,))
+                frozenset()
+                if eff_ignore_eos
+                else (self.stop_ids if matcher is None else frozenset((helper.eos_token_id,)))
             )
             while len(output) < answer_max:
                 if matcher is not None and matcher.is_stopped():
@@ -2429,7 +2683,7 @@ class FastQwen4Engine:
                     top_p=top_p,
                     rng=rng_ans,
                     telemetry=collect_telemetry,
-                    loop_abort=loop_abort,
+                    loop_abort=eff_loop_abort,
                 )
                 if picked < 0:
                     reason = "invalid_logits"
@@ -2445,7 +2699,7 @@ class FastQwen4Engine:
                 output.append(picked)
                 if stats is not None and step is not None:
                     stats.append(step)
-                if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
+                if eff_loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
                     reason = "loop"
                     break
                 if matcher is not None and matcher.is_stopped():
@@ -2517,6 +2771,7 @@ class FastQwen4Engine:
         session_id=None,
         session_drafter=None,
         use_proud_adapter=True,
+        ignore_eos: bool = False,
     ):
         eff_enable, effort, eff_think_budget, eff_ans_max = resolve_thinking_controls(
             enable_thinking=enable_thinking,
@@ -2568,6 +2823,7 @@ class FastQwen4Engine:
                     loop_abort=bool(loop_abort),
                     tools=tools,
                     effort=effort,
+                    ignore_eos=bool(ignore_eos),
                 )
 
         result = self.generate(
@@ -2586,6 +2842,7 @@ class FastQwen4Engine:
             session_drafter=session_drafter,
             enable_thinking=False,
             use_proud_adapter=bool(use_proud_adapter),
+            ignore_eos=bool(ignore_eos),
         )
         if json_schema is None:
             _apply_assistant_parsing(
@@ -2695,6 +2952,7 @@ class FastQwen4Engine:
         compact: bool | None = None,
         use_proud_adapter: bool = True,
         resident_weight_gib: float | None = None,
+        ignore_eos: bool = False,
     ):
         """Generate a batch of text prompts or chat message lists via the rolling scheduler."""
         from .rolling import (
@@ -2843,6 +3101,7 @@ class FastQwen4Engine:
                 preserve_thinking=preserve_thinking,
                 collect_telemetry=bool(collect_telemetry),
                 loop_abort=bool(loop_abort),
+                ignore_eos=bool(ignore_eos),
             )
 
             for idx, (item, spec) in enumerate(zip(res.items, resolved_schemas)):
@@ -2989,10 +3248,8 @@ class FastQwen4Engine:
             helper = matcher = None
             upfront: list[int] = []
             if json_schema is not None:
-                helper = Qwen4GrammarHelper(
-                    self.tokenizer,
+                helper = self._get_grammar_helper(
                     json_schema,
-                    self.new_to_old,
                     whitespace_flexible=eff_ws,
                     max_whitespace_run=eff_max_ws,
                 )
@@ -3366,10 +3623,17 @@ class FastQwen4Engine:
                     full = raw[:v_full]
                 out_rows.append(full)
                 del cache
-                if ((idx + 1) % eff_bs == 0 or (idx + 1) == n_total) and callable(
-                    getattr(mx, "clear_cache", None)
-                ):
-                    mx.clear_cache()
+                if (idx + 1) % eff_bs == 0 or (idx + 1) == n_total:
+                    reclaimer = getattr(self, "_wave_reclaimer", None)
+                    if reclaimer is not None:
+                        reclaimer.reclaim(
+                            batch_w=eff_bs,
+                            n_docs=n_total,
+                            prompt_tokens=len(ids),
+                            mx_mod=mx,
+                        )
+                    elif callable(getattr(mx, "clear_cache", None)):
+                        mx.clear_cache()
 
             return np.ascontiguousarray(np.stack(out_rows, axis=0), dtype=np.float32)
 

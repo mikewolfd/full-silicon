@@ -127,10 +127,18 @@ def test_l5_direct_bypass_and_tile_mode_thresholds() -> None:
         32,
     )
 
-    # Apple10 NAX thresholds remain intact
-    assert _select_l5_grouped_tile_mode(avg_per_exp=1.5, b_tile=None, eff_backend="nax") == (
+    # Apple10 NAX thresholds: sparse bt4 for <1.0, NAXTile BM=16 for [1.0, 28.0), BM=32 for >=28.0 (`fs-l55r`)
+    assert _select_l5_grouped_tile_mode(avg_per_exp=0.75, b_tile=None, eff_backend="nax") == (
         "sparse",
         4,
+    )
+    assert _select_l5_grouped_tile_mode(avg_per_exp=1.0, b_tile=None, eff_backend="nax") == (
+        "mma",
+        16,
+    )
+    assert _select_l5_grouped_tile_mode(avg_per_exp=1.5, b_tile=None, eff_backend="nax") == (
+        "mma",
+        16,
     )
     assert _select_l5_grouped_tile_mode(avg_per_exp=2.0, b_tile=None, eff_backend="nax") == (
         "mma",
@@ -478,37 +486,37 @@ def test_l5_sorted_path_sorts_and_dispatches_lut_vs_scalar_and_mma(
     monkeypatch.setattr(l5_mod, "_get_l5_mma_kernel", _make_dummy("mma"))
 
     f4 = mx.zeros((128, 64, 6), dtype=mx.uint32)
-    # 1. avg=1.0 BF16 -> 2 argsorts, b_tile=2, sparse_lut
+    # 1. avg=1.0 BF16 -> 1 argsort (epilogue scatter), b_tile=2, sparse_lut
     rhs16 = mx.zeros((16, 8), dtype=mx.uint32)
     y_bf16 = gather_qmm_l5_grouped(mx.zeros((16, 64), dtype=mx.bfloat16), f4, None, rhs16, box_bits=4, sorted_indices=False)
     assert y_bf16.shape == (16, 8, 64)
-    assert argsort_calls == [128, 128]
+    assert argsort_calls == [128]
     assert tile_calls[-1] == 2
     assert dispatched[-1] == "sparse_lut"
 
-    # 2. avg=2.0 BF16 -> 2 argsorts, b_tile=4, sparse_lut
+    # 2. avg=2.0 BF16 -> 1 argsort (epilogue scatter), b_tile=4, sparse_lut
     argsort_calls.clear()
     rhs32 = mx.zeros((32, 8), dtype=mx.uint32)
     y_bf32 = gather_qmm_l5_grouped(mx.zeros((32, 64), dtype=mx.bfloat16), f4, None, rhs32, box_bits=4, sorted_indices=False)
     assert y_bf32.shape == (32, 8, 64)
-    assert argsort_calls == [256, 256]
+    assert argsort_calls == [256]
     assert tile_calls[-1] == 4
     assert dispatched[-1] == "sparse_lut"
 
-    # 3. avg=2.0 FP32 -> 2 argsorts, b_tile=2, exact sparse_reg (never 15-bit LUT)
+    # 3. avg=2.0 FP32 -> 1 argsort (epilogue scatter), b_tile=2, exact sparse_reg (never 15-bit LUT)
     argsort_calls.clear()
     y_f32 = gather_qmm_l5_grouped(mx.zeros((32, 64), dtype=mx.float32), f4, None, rhs32, box_bits=4, sorted_indices=False)  # guard: allow-fp32
     assert y_f32.shape == (32, 8, 64)
-    assert argsort_calls == [256, 256]
+    assert argsort_calls == [256]
     assert tile_calls[-1] == 2
     assert dispatched[-1] == "sparse_reg"
 
-    # 4. avg=5.0 BF16 -> b_tile=16, mma
+    # 4. avg=5.0 BF16 -> 1 argsort (epilogue scatter), b_tile=16, mma
     argsort_calls.clear()
     rhs80 = mx.zeros((80, 8), dtype=mx.uint32)
     y_mma = gather_qmm_l5_grouped(mx.zeros((80, 64), dtype=mx.bfloat16), f4, None, rhs80, box_bits=4, sorted_indices=False)
     assert y_mma.shape == (80, 8, 64)
-    assert argsort_calls == [640, 640]
+    assert argsort_calls == [640]
     assert tile_calls[-1] == 16
     assert dispatched[-1] == "mma"
 

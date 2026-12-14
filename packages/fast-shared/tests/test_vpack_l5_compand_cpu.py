@@ -635,7 +635,9 @@ def test_vpack_v3_l5_r4_default_dg_55_75_and_legacy_none_compat_cpu(
     assert raw_cidx.l5_compand_mode == "none"
     q_rot_raw, _, _, q_const_raw = prepare_queries_cpu(queries_384, mu_raw, r1_raw, r2_raw)
     ref_raw_sc = l5_r4_score_dense_cpu(q_rot_raw, q_const_raw, raw_codes, raw_sb, compand_mode="none")
-    np.testing.assert_allclose(raw_cidx.score_dense(queries_384, use_metal=False), ref_raw_sc, atol=1e-5)
+    np.testing.assert_allclose(
+        raw_cidx.score_dense(queries_384, use_metal=False, query_cone_proj="off"), ref_raw_sc, atol=1e-5
+    )
 
     # 2. Non-l5_r4 codecs cleanly default to "none" when l5_compand_mode is omitted, but reject explicit non-"none"
     for other_codec in ("gw1b_fwht", "pq4d_c16", "e8_2b"):

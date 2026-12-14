@@ -41,7 +41,7 @@
   },
   "voronoi_and_8phase_envelopes": {
     "voronoi_directional_bound": "|v . delta| <= ||v||_2^2 / 16 (R_4: <= 1/4 => |2*pi*v.delta| <= pi/2; R_6: <= 3/8 => |2*pi*v.delta| <= 3*pi/4)",
-    "envelope_source": "scratch/thm_5_bw16_half2/universal_envelopes_50dps.json (VERBATIM R8 table, b=1/4, D_env=16384, w_m=0.42, w_p=0.30, 50-dps mpmath.iv certified)",
+    "envelope_source": "research/05-crystallization-beyond-e8/artifact/data/universal_envelopes_50dps.json (VERBATIM R8 table, b=1/4, D_env=16384, w_m=0.42, w_p=0.30, 50-dps mpmath.iv certified)",
     "zero_per_orbit_trigonometry": true,
     "r6_shell_treatment": "Global zero-MC Dawson-Sankoff bound -Delta_6*I_24 (Delta_6 <= 43/2875), identical to Paper #5; all 8 zero-MC polytope vertices certified",
     "integer_coordinate_change": "delta_int = sqrt(8)*delta (||delta_int||^2 <= 1/4, |v_int.delta_int| <= 2) => 100% exact Q/Z assembly with ZERO sqrt(8), ZERO pi, ZERO cos/sin",

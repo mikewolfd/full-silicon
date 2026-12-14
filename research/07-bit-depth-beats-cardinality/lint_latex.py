@@ -124,6 +124,7 @@ def _build_leak_patterns() -> list[tuple[str, re.Pattern[str]]]:
         "approp" + "riations",
         "fused_" + "v4",
         "rosters_" + "lookup",
+        "scr" + "atch/",
     ]
     home_pat = "~" + "/"
     local_host_pat = r"\.lo" + r"cal([^a-zA-Z0-9_]|$)"
@@ -399,11 +400,12 @@ def check_includegraphics(clean_text: str, tex_dir: Path) -> tuple[list[str], in
     return errors, len(targets)
 
 
-def run_leak_scan(root_dir: Path) -> tuple[list[str], int]:
-    """Scan all non-binary files under root_dir against repo leak patterns + local hostname guard."""
+def run_leak_scan(root_dir: Path) -> tuple[list[str], int, int]:
+    """Scan all non-binary files (including .lean files) under root_dir against repo leak patterns + local hostname guard."""
     patterns = _build_leak_patterns()
     errors: list[str] = []
     scanned = 0
+    lean_scanned = 0
 
     for p in sorted(root_dir.rglob("*")):
         if not p.is_file():
@@ -417,6 +419,8 @@ def run_leak_scan(root_dir: Path) -> tuple[list[str], int]:
         except UnicodeDecodeError:
             continue
         scanned += 1
+        if p.suffix.lower() == ".lean":
+            lean_scanned += 1
         rel = p.relative_to(root_dir)
         for lineno, line in enumerate(text.splitlines(), 1):
             for pat_name, rx in patterns:
@@ -450,7 +454,7 @@ def run_leak_scan(root_dir: Path) -> tuple[list[str], int]:
             detail = (res.stdout + "\n" + res.stderr).strip()
             errors.append(f"scripts/leak_check.py failed (rc={res.returncode}): {detail[:300]}")
 
-    return errors, scanned
+    return errors, scanned, lean_scanned
 
 
 def lint_paper(
@@ -467,12 +471,15 @@ def lint_paper(
     bib_keys, bib_errs = parse_and_check_bib(bib_path)
     errors.extend(bib_errs)
 
-    leak_errs, n_scanned = run_leak_scan(scan_dir)
+    leak_errs, n_scanned, n_lean = run_leak_scan(scan_dir)
     errors.extend(leak_errs)
 
     if bib_only:
         print(f"=== BibTeX + Leak Lint Report ({bib_path.name}) ===")
-        print(f"  BibTeX keys: {len(bib_keys)} | Leak-scanned files: {n_scanned} | Leak hits: {len(leak_errs)}")
+        print(
+            f"  BibTeX keys: {len(bib_keys)} | Leak-scanned files: {n_scanned} (.lean: {n_lean}) "
+            f"| Leak hits: {len(leak_errs)}"
+        )
         for e in errors:
             print(f"  [ERROR] {e}")
         if errors:
@@ -625,7 +632,7 @@ def lint_paper(
     print(
         f"  Lines: {len(lines)} | Labels: {len(seen_labels)} | Refs: {len(refs)} "
         f"| Cited: {len(used_keys)}/{len(bib_keys)} | Figures: {n_figs} "
-        f"| Leak-scanned: {n_scanned} ({len(leak_errs)} hits)"
+        f"| Leak-scanned: {n_scanned} (.lean: {n_lean}, {len(leak_errs)} hits)"
     )
     for w in warnings:
         print(f"  [WARN]  {w}")

@@ -717,6 +717,10 @@ def test_pdf_raster_dpi_retry_precedes_conformal_and_qwen4_escalation_cpu(
     assert outs_a[1].metadata["conformal_escalation"]["should_escalate"] is False
     assert outs_a[1].metadata["conformal_escalation"]["min_window_margin"] == pytest.approx(10.5)
     assert outs_a[2].text == "QWEN4_P2" and outs_a[2].backend_used == "qwen4_vlm:Qwen4-35B-A3B-test"
+    assert outs_a[2].initial_raw_text == "ovis180_p2"
+    superseded = outs_a[2].attempts[0]
+    assert superseded["raw_text"] == "ovis300_p2"
+    assert superseded["attempts"][0]["raw_text"] == "ovis180_p2"
     assert pipe_a.last_qwen4_escalation_summary is not None
     assert pipe_a.last_qwen4_escalation_summary["escalated_indices"] == [2]
 

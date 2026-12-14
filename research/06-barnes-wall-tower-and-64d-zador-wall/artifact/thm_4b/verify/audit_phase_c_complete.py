@@ -14,6 +14,7 @@ Zero helper imports from `alg/` or `comp/`. Runs single-threaded (`<= 1` CPU cor
 from __future__ import annotations
 
 import ast
+import atexit
 import ctypes
 from fractions import Fraction
 import importlib.util
@@ -25,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -40,13 +42,27 @@ sys.modules["scipy.linalg"] = None  # type: ignore[assignment]
 import mpmath as mp
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
 THM_DIR = Path(__file__).resolve().parent.parent
 ALG_DIR = THM_DIR / "alg"
 COMP_DIR = THM_DIR / "comp"
 VERIFY_DIR = THM_DIR / "verify"
-DP_DIR = REPO_ROOT / "scratch" / "dp_wave1_screens"
-RES_DIR = REPO_ROOT / "research" / "06-barnes-wall-tower-and-64d-zador-wall" / "artifact"
+RES_DIR = THM_DIR.parent
+
+
+def _ensure_shared_lib(c_name: str, so_name: str) -> Path:
+    for d in (RES_DIR, COMP_DIR):
+        cand = d / so_name
+        if cand.exists():
+            return cand
+    src = RES_DIR / c_name
+    assert src.exists(), f"Missing C source: {src}"
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "No C compiler found"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="phase_c_so_"))
+    atexit.register(shutil.rmtree, tmp_dir, True)
+    so_out = tmp_dir / so_name
+    subprocess.run([cc, "-O3", "-shared", "-fPIC", str(src), "-o", str(so_out), "-lm"], check=True)
+    return so_out
 
 
 def get_swap_mb() -> float:
@@ -136,20 +152,11 @@ def exact_quad_frac(u_row: np.ndarray, z_row: np.ndarray, G0: list[list[int]]) -
     return tot
 
 
-def parse_cq64b_html() -> list[list[int]]:
-    text = (DP_DIR / "CQ64b.html").read_text(encoding="utf-8")
-    m = re.search(r'<a NAME="GRAM">.*?</a><br>\s*64\s+0\s*<br>(.*?)<p><li>', text, re.S)
-    assert m is not None
-    lines = [ln.strip() for ln in re.split(r"<br>\s*", m.group(1)) if ln.strip()]
-    assert len(lines) == 64
-    G = [[0] * 64 for _ in range(64)]
-    for i, ln in enumerate(lines):
-        nums = [int(x) for x in ln.split()]
-        assert len(nums) == i + 1
-        for j, v in enumerate(nums):
-            G[i][j] = v
-            G[j][i] = v
-    return G
+def load_ne64_gram() -> list[list[int]]:
+    payload = json.loads((RES_DIR / "ne64_gram.json").read_text(encoding="utf-8"))
+    raw = payload["gram_matrix"]
+    assert len(raw) == 64 and all(len(row) == 64 for row in raw)
+    return [[int(x) for x in row] for row in raw]
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +329,7 @@ def audit_part_a_wave2() -> dict:
             if row[p]:
                 q10_ok[p] |= (1 << b_idx)
 
-    lib4 = ctypes.CDLL(str(DP_DIR / "libbw64_blk4_cvp.so"))
+    lib4 = ctypes.CDLL(str(_ensure_shared_lib("bw64_blk4_cvp.c", "libbw64_blk4_cvp.so")))
     lib4.decode_batch_bw64_blk4.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
@@ -331,7 +338,7 @@ def audit_part_a_wave2() -> dict:
         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint64),
     ]
     lib4.decode_batch_bw64_blk4.restype = ctypes.c_int
-    lib2 = ctypes.CDLL(str(DP_DIR / "libcvp64_nondiag.so"))
+    lib2 = ctypes.CDLL(str(_ensure_shared_lib("cvp64_nondiag.c", "libcvp64_nondiag.so")))
     lib2.decode_batch_bw64_blk2.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double),
@@ -464,7 +471,7 @@ def audit_part_b_min12_zero_float() -> dict:
                 if node.name == "exact_zero_float_enum32" and isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div):
                     raise AssertionError("True division in exact_zero_float_enum32")
 
-    G0 = parse_cq64b_html()
+    G0 = load_ne64_gram()
     assert bareiss_det_int(G0) == 3 ** 32
     G_inv_q = invert_int_mat_q(G0)
     G_star = [[(3 * G_inv_q[i][j]).numerator for j in range(64)] for i in range(64)]
@@ -555,7 +562,7 @@ def audit_part_b_min12_zero_float() -> dict:
 
 def audit_part_c_algebraic() -> dict:
     t0 = time.perf_counter()
-    G0 = parse_cq64b_html()
+    G0 = load_ne64_gram()
     G_inv_q = invert_int_mat_q(G0)
     G_star = [[(3 * G_inv_q[i][j]).numerator for j in range(64)] for i in range(64)]
 
@@ -641,7 +648,7 @@ def audit_part_c_algebraic() -> dict:
 def audit_part_d_samples() -> dict:
     t0 = time.perf_counter()
     mp.mp.dps = 50
-    G0_ne = parse_cq64b_html()
+    G0_ne = load_ne64_gram()
     scale_ne = float(mp.mpf(64) * mp.sqrt(3))
 
     ne_rec = json.loads((COMP_DIR / "ne64_var_2k_receipt.json").read_text(encoding="utf-8"))

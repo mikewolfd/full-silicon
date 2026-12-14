@@ -325,7 +325,9 @@ def calibrate_split_crc(
     l = np.asarray(cal_losses, dtype=np.float64)
     n = int(s.size)
     denom = float(n + 1)
-    rhs = float(alpha) * denom + 1e-12
+    # Conservative exact threshold comparison (zero liberal +1e-12 slack; verified 0/1,584 flips
+    # against immutable Commit A where the closest Split-CRC margin is 1.09e-4 at n=120).
+    rhs = float(alpha) * denom
 
     total_l = float(np.sum(l))
     if total_l + bound_b <= rhs:
@@ -655,7 +657,8 @@ def calibrate_scrc_pac(
             else:
                 mu_unit = float(np.mean(l[acc])) / b_val
                 ucb = hoeffding_kl_ucb(mu_unit, k_acc, delta_per) * b_val
-            if ucb <= float(alpha) + 1e-12:
+            # Conservative exact comparison (zero liberal +1e-12 slack; 0 flips on Commit A).
+            if ucb <= float(alpha):
                 return {
                     **encode_threshold(kind, u_val),
                     **base_meta,
@@ -734,7 +737,8 @@ def calibrate_scrc_pac(
             break
         m_n_upper = float(np.sum(l_upper[acc])) / float(n)
         ucb = (m_n_upper + b_val * eps_l) / c_lcb
-        if ucb <= float(alpha) + 1e-12:
+        # Conservative exact comparison (zero liberal +1e-12 slack; 0 flips on Commit A).
+        if ucb <= float(alpha):
             return {
                 **encode_threshold(kind, u_val),
                 **base_meta_dkw,

@@ -81,12 +81,12 @@ _EMBED_LN_SRC = """
     int pid_tok = pos_ids[row];
     if (pid_tok < 0) pid_tok = 0;
     else if (pid_tok >= (int)W_pos_shape[0]) pid_tok = (int)W_pos_shape[0] - 1;
-    const device half* wt = W_wt0 + (size_t)tid_tok * 384;
-    const device half* wp = W_pos + (size_t)pid_tok * 384;
+    auto wt = W_wt0 + (size_t)tid_tok * 384;
+    auto wp = W_pos + (size_t)pid_tok * 384;
 
-    float4 f0 = float4(*(const device half4*)(wt + lane * 4))       + float4(*(const device half4*)(wp + lane * 4));
-    float4 f1 = float4(*(const device half4*)(wt + 128 + lane * 4)) + float4(*(const device half4*)(wp + 128 + lane * 4));
-    float4 f2 = float4(*(const device half4*)(wt + 256 + lane * 4)) + float4(*(const device half4*)(wp + 256 + lane * 4));
+    float4 f0 = _fs_ld_h4_f32(wt + lane * 4)       + _fs_ld_h4_f32(wp + lane * 4);
+    float4 f1 = _fs_ld_h4_f32(wt + 128 + lane * 4) + _fs_ld_h4_f32(wp + 128 + lane * 4);
+    float4 f2 = _fs_ld_h4_f32(wt + 256 + lane * 4) + _fs_ld_h4_f32(wp + 256 + lane * 4);
 
     float psum = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w) + (f2.x + f2.y + f2.z + f2.w);
     float mean = simd_sum(psum) * (1.0f / 384.0f);
@@ -94,12 +94,12 @@ _EMBED_LN_SRC = """
     float pvar = dot(f0, f0) + dot(f1, f1) + dot(f2, f2);
     float inv_std = rsqrt(simd_sum(pvar) * (1.0f / 384.0f) + 1e-12f);
 
-    float4 w0 = float4(*(const device half4*)(W_ln + lane * 4));
-    float4 w1 = float4(*(const device half4*)(W_ln + 128 + lane * 4));
-    float4 w2 = float4(*(const device half4*)(W_ln + 256 + lane * 4));
-    float4 b0 = float4(*(const device half4*)(B_ln + lane * 4));
-    float4 b1 = float4(*(const device half4*)(B_ln + 128 + lane * 4));
-    float4 b2 = float4(*(const device half4*)(B_ln + 256 + lane * 4));
+    float4 w0 = _fs_ld_h4_f32(W_ln + lane * 4);
+    float4 w1 = _fs_ld_h4_f32(W_ln + 128 + lane * 4);
+    float4 w2 = _fs_ld_h4_f32(W_ln + 256 + lane * 4);
+    float4 b0 = _fs_ld_h4_f32(B_ln + lane * 4);
+    float4 b1 = _fs_ld_h4_f32(B_ln + 128 + lane * 4);
+    float4 b2 = _fs_ld_h4_f32(B_ln + 256 + lane * 4);
 
     device half* yp = Y + row * 384;
     *(device half4*)(yp + lane * 4)       = half4(f0 * inv_std * w0 + b0);
@@ -122,10 +122,10 @@ _LN_SRC = """
     uint lane = thread_position_in_threadgroup.x & 31;
     uint row = threadgroup_position_in_grid.x * 8 + sg;
     if (row >= (uint)X_shape[0]) return;
-    const device half* xp = X + row * 384;
-    float4 f0 = float4(*(const device half4*)(xp + lane * 4));
-    float4 f1 = float4(*(const device half4*)(xp + 128 + lane * 4));
-    float4 f2 = float4(*(const device half4*)(xp + 256 + lane * 4));
+    auto xp = X + row * 384;
+    float4 f0 = _fs_ld_h4_f32(xp + lane * 4);
+    float4 f1 = _fs_ld_h4_f32(xp + 128 + lane * 4);
+    float4 f2 = _fs_ld_h4_f32(xp + 256 + lane * 4);
 
     float psum = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w) + (f2.x + f2.y + f2.z + f2.w);
     float mean = simd_sum(psum) * (1.0f / 384.0f);
@@ -133,12 +133,12 @@ _LN_SRC = """
     float pvar = dot(f0, f0) + dot(f1, f1) + dot(f2, f2);
     float inv_std = rsqrt(simd_sum(pvar) * (1.0f / 384.0f) + 1e-12f);
 
-    float4 w0 = float4(*(const device half4*)(W + lane * 4));
-    float4 w1 = float4(*(const device half4*)(W + 128 + lane * 4));
-    float4 w2 = float4(*(const device half4*)(W + 256 + lane * 4));
-    float4 b0 = float4(*(const device half4*)(B + lane * 4));
-    float4 b1 = float4(*(const device half4*)(B + 128 + lane * 4));
-    float4 b2 = float4(*(const device half4*)(B + 256 + lane * 4));
+    float4 w0 = _fs_ld_h4_f32(W + lane * 4);
+    float4 w1 = _fs_ld_h4_f32(W + 128 + lane * 4);
+    float4 w2 = _fs_ld_h4_f32(W + 256 + lane * 4);
+    float4 b0 = _fs_ld_h4_f32(B + lane * 4);
+    float4 b1 = _fs_ld_h4_f32(B + 128 + lane * 4);
+    float4 b2 = _fs_ld_h4_f32(B + 256 + lane * 4);
 
     device half* yp = Y + row * 384;
     *(device half4*)(yp + lane * 4)       = half4(f0 * inv_std * w0 + b0);
@@ -159,10 +159,10 @@ _LN_KERNEL = mx.fast.metal_kernel(
 _FINAL_LN_L2_SRC = """
     uint row = threadgroup_position_in_grid.x;
     uint lane = thread_position_in_threadgroup.x; // 0..31
-    const device half* xp = X + row * 384;
-    float4 f0 = float4(*(const device half4*)(xp + lane * 4));
-    float4 f1 = float4(*(const device half4*)(xp + 128 + lane * 4));
-    float4 f2 = float4(*(const device half4*)(xp + 256 + lane * 4));
+    auto xp = X + row * 384;
+    float4 f0 = _fs_ld_h4_f32(xp + lane * 4);
+    float4 f1 = _fs_ld_h4_f32(xp + 128 + lane * 4);
+    float4 f2 = _fs_ld_h4_f32(xp + 256 + lane * 4);
 
     float psum = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w) + (f2.x + f2.y + f2.z + f2.w);
     float mean = simd_sum(psum) * (1.0f / 384.0f);
@@ -170,12 +170,12 @@ _FINAL_LN_L2_SRC = """
     float pvar = dot(f0, f0) + dot(f1, f1) + dot(f2, f2);
     float inv_std = rsqrt(simd_sum(pvar) * (1.0f / 384.0f) + 1e-12f);
 
-    float4 w0 = float4(*(const device half4*)(W + lane * 4));
-    float4 w1 = float4(*(const device half4*)(W + 128 + lane * 4));
-    float4 w2 = float4(*(const device half4*)(W + 256 + lane * 4));
-    float4 b0 = float4(*(const device half4*)(B + lane * 4));
-    float4 b1 = float4(*(const device half4*)(B + 128 + lane * 4));
-    float4 b2 = float4(*(const device half4*)(B + 256 + lane * 4));
+    float4 w0 = _fs_ld_h4_f32(W + lane * 4);
+    float4 w1 = _fs_ld_h4_f32(W + 128 + lane * 4);
+    float4 w2 = _fs_ld_h4_f32(W + 256 + lane * 4);
+    float4 b0 = _fs_ld_h4_f32(B + lane * 4);
+    float4 b1 = _fs_ld_h4_f32(B + 128 + lane * 4);
+    float4 b2 = _fs_ld_h4_f32(B + 256 + lane * 4);
 
     float4 y0 = f0 * inv_std * w0 + b0;
     float4 y1 = f1 * inv_std * w1 + b1;
@@ -226,9 +226,9 @@ _FA32_SRC = """
     uint lr = tid >> 2;             // 0..31
     uint lc = (tid & 3) * 8;        // 0, 8, 16, 24
     if (lr < q_cnt) {
-        const device half* qp = QKV + (q_start + lr) * 1152 + h_off + lc;
-        *(threadgroup half4*)(QP_smem + lr * 36 + lc) = *(const device half4*)(qp);
-        *(threadgroup half4*)(QP_smem + lr * 36 + lc + 4) = *(const device half4*)(qp + 4);
+        auto qp = QKV + (q_start + lr) * 1152 + h_off + lc;
+        *(threadgroup half4*)(QP_smem + lr * 36 + lc) = _fs_ld_h4(qp);
+        *(threadgroup half4*)(QP_smem + lr * 36 + lc + 4) = _fs_ld_h4(qp + 4);
     } else {
         *(threadgroup half4*)(QP_smem + lr * 36 + lc) = half4(0.0h);
         *(threadgroup half4*)(QP_smem + lr * 36 + lc + 4) = half4(0.0h);
@@ -257,12 +257,12 @@ _FA32_SRC = """
     for (uint kb = kv_start; kb < kv_end; kb += 32) {
         uint k_row = kb + lr;
         if (k_row < kv_end) {
-            const device half* kp = QKV + k_row * 1152 + 384 + h_off + lc;
-            const device half* vp = QKV + k_row * 1152 + 768 + h_off + lc;
-            *(threadgroup half4*)(K_smem + lr * 36 + lc) = *(const device half4*)(kp);
-            *(threadgroup half4*)(K_smem + lr * 36 + lc + 4) = *(const device half4*)(kp + 4);
-            *(threadgroup half4*)(V_smem + lr * 36 + lc) = *(const device half4*)(vp);
-            *(threadgroup half4*)(V_smem + lr * 36 + lc + 4) = *(const device half4*)(vp + 4);
+            auto kp = QKV + k_row * 1152 + 384 + h_off + lc;
+            auto vp = QKV + k_row * 1152 + 768 + h_off + lc;
+            *(threadgroup half4*)(K_smem + lr * 36 + lc) = _fs_ld_h4(kp);
+            *(threadgroup half4*)(K_smem + lr * 36 + lc + 4) = _fs_ld_h4(kp + 4);
+            *(threadgroup half4*)(V_smem + lr * 36 + lc) = _fs_ld_h4(vp);
+            *(threadgroup half4*)(V_smem + lr * 36 + lc + 4) = _fs_ld_h4(vp + 4);
         } else {
             *(threadgroup half4*)(K_smem + lr * 36 + lc) = half4(0.0h);
             *(threadgroup half4*)(K_smem + lr * 36 + lc + 4) = half4(0.0h);
@@ -356,9 +356,8 @@ _FA32_MPP_32x64_SRC = """
     uint q_cnt = q_end - q_start;
 
     threadgroup half Qs[32 * 32];
-    threadgroup half Ks[64 * 32];
+    threadgroup half KP_smem[64 * 32]; // Ks[64x32] aliased with Ps[32x64] (4 KiB saved)
     threadgroup half Vs[64 * 32];
-    threadgroup half Ps[32 * 64];
     threadgroup float S_smem[32 * 64];
     threadgroup float alpha_tg[32];
     threadgroup float l_tg[32];
@@ -367,9 +366,9 @@ _FA32_MPP_32x64_SRC = """
     uint lr = tid >> 2;             // 0..31
     uint lc = (tid & 3) * 8;        // 0, 8, 16, 24
     if (lr < q_cnt) {
-        const device half* qp = QKV + (q_start + lr) * 1152 + h_off + lc;
-        *(threadgroup half4*)(Qs + lr * 32 + lc) = *(const device half4*)(qp);
-        *(threadgroup half4*)(Qs + lr * 32 + lc + 4) = *(const device half4*)(qp + 4);
+        auto qp = QKV + (size_t)(q_start + lr) * 1152u + h_off + lc;
+        *(threadgroup half4*)(Qs + lr * 32 + lc) = _fs_ld_h4(qp);
+        *(threadgroup half4*)(Qs + lr * 32 + lc + 4) = _fs_ld_h4(qp + 4);
     } else {
         *(threadgroup half4*)(Qs + lr * 32 + lc) = half4(0.0h);
         *(threadgroup half4*)(Qs + lr * 32 + lc + 4) = half4(0.0h);
@@ -381,20 +380,18 @@ _FA32_MPP_32x64_SRC = """
         matmul2d_descriptor::mode::multiply);
     constexpr auto desc_pv = matmul2d_descriptor(
         32, 32, 64, false, false, false,
-        matmul2d_descriptor::mode::multiply);
+        matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
     matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
 
     auto tQ = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>(Qs, extents<int32_t, 32, 32>());
-    auto tK = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>(Ks, extents<int32_t, 32, 64>());
-    auto tP = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(Ps, extents<int32_t, 64, 32>());
+    auto tK = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>(KP_smem, extents<int32_t, 32, 64>());
+    auto tP = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(KP_smem, extents<int32_t, 64, 32>());
     auto tV = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>(Vs, extents<int32_t, 32, 64>());
     auto tS = tensor<threadgroup float, extents<int32_t, 64, 32>, tensor_inline>(S_smem, extents<int32_t, 64, 32>());
     auto tO = tensor<threadgroup float, extents<int32_t, 32, 32>, tensor_inline>(S_smem, extents<int32_t, 32, 32>());
 
-    auto cS = op_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
     auto cO = op_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
-    auto bO = op_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
     #pragma unroll
     for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
         if (cO.is_valid_element(i)) cO[i] = 0.0f;
@@ -416,23 +413,22 @@ _FA32_MPP_32x64_SRC = """
             uint row_loc = half_i * 32 + lr;
             uint k_row = kb + row_loc;
             if (k_row < kv_end) {
-                const device half* kp = QKV + k_row * 1152 + 384 + h_off + lc;
-                const device half* vp = QKV + k_row * 1152 + 768 + h_off + lc;
-                *(threadgroup half4*)(Ks + row_loc * 32 + lc) = *(const device half4*)(kp);
-                *(threadgroup half4*)(Ks + row_loc * 32 + lc + 4) = *(const device half4*)(kp + 4);
-                *(threadgroup half4*)(Vs + row_loc * 32 + lc) = *(const device half4*)(vp);
-                *(threadgroup half4*)(Vs + row_loc * 32 + lc + 4) = *(const device half4*)(vp + 4);
+                auto kp = QKV + (size_t)k_row * 1152u + 384u + h_off + lc;
+                auto vp = QKV + (size_t)k_row * 1152u + 768u + h_off + lc;
+                *(threadgroup half4*)(KP_smem + row_loc * 32 + lc) = _fs_ld_h4(kp);
+                *(threadgroup half4*)(KP_smem + row_loc * 32 + lc + 4) = _fs_ld_h4(kp + 4);
+                *(threadgroup half4*)(Vs + row_loc * 32 + lc) = _fs_ld_h4(vp);
+                *(threadgroup half4*)(Vs + row_loc * 32 + lc + 4) = _fs_ld_h4(vp + 4);
             } else {
-                *(threadgroup half4*)(Ks + row_loc * 32 + lc) = half4(0.0h);
-                *(threadgroup half4*)(Ks + row_loc * 32 + lc + 4) = half4(0.0h);
+                *(threadgroup half4*)(KP_smem + row_loc * 32 + lc) = half4(0.0h);
+                *(threadgroup half4*)(KP_smem + row_loc * 32 + lc + 4) = half4(0.0h);
                 *(threadgroup half4*)(Vs + row_loc * 32 + lc) = half4(0.0h);
                 *(threadgroup half4*)(Vs + row_loc * 32 + lc + 4) = half4(0.0h);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        op_qk.run(tQ, tK, cS);
-        cS.store(tS);
+        op_qk.run(tQ, tK, tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         bool k0_valid = (kb + lane) < kv_end;
@@ -454,19 +450,19 @@ _FA32_MPP_32x64_SRC = """
                 alpha_tg[qr] = alpha;
                 l_tg[qr] = l_reg[rr];
             }
-            Ps[qr * 64 + lane] = (half)p0;
-            Ps[qr * 64 + 32 + lane] = (half)p1;
+            KP_smem[qr * 64 + lane] = (half)p0;
+            KP_smem[qr * 64 + 32 + lane] = (half)p1;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        op_pv.run(tP, tV, bO);
         #pragma unroll
         for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
             if (cO.is_valid_element(i)) {
                 uint r = uint(cO.get_multidimensional_index(i)[1]);
-                cO[i] = cO[i] * alpha_tg[r] + bO[i];
+                cO[i] = cO[i] * alpha_tg[r];
             }
         }
+        op_pv.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -505,7 +501,7 @@ _CLS_ATTN_SRC = """
     float o_loc = 0.0f;
 
     for (uint k = ds + sg; k < de; k += 4) {
-        const device half* kvp = KV + k * 768 + h_off + lane;
+        auto kvp = KV + k * 768 + h_off + lane;
         float k_val = (float)kvp[0];
         float v_val = (float)kvp[384];
         float score = simd_sum(q_val * k_val);

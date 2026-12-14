@@ -2649,6 +2649,40 @@ def test_pplx_mpp_min_m_and_wrap_quantized_linears(monkeypatch: pytest.MonkeyPat
         mx.set_default_device(prev_dev)
 
 
+def test_ivf_subchunk_width_controls_vectors_and_preserves_parent_ids() -> None:
+    from fast_pplx.engine import FastPplx
+    from fast_shared.vpack_ivf import IVFMaxSimIndex
+
+    engine = FastPplx.__new__(FastPplx)
+    engine.max_dim = 256
+    docs = ["a" * 64, "b" * 40]
+    basis = np.eye(2, 128, dtype=np.float32)
+
+    def pack_window(chunks, **kwargs):
+        return [SimpleNamespace(chunks=chunks, emit_start=0, spans=[(0, 1)] * len(chunks))]
+
+    def encode_chunks(windows, **kwargs):
+        assert kwargs["dimensions"] == 128
+        assert kwargs["mode"] == "gpu"
+        return [np.stack([basis[int(chunk.startswith("b"))] for chunk in window]) for window in windows]
+
+    engine.tokenizer = SimpleNamespace(_pack_context_windows=pack_window)
+    engine.encode_contextual_chunks = encode_chunks
+    for width, offsets in ((32, [0, 2, 4]), (64, [0, 1, 2])):
+        with engine.build_ivf_index(
+            docs, sub_chunk_chars=width, mrl_dim=128, encode_mode="gpu", nlist=1, max_threads=1
+        ) as index:
+            assert isinstance(index, IVFMaxSimIndex)
+            np.testing.assert_array_equal(index.doc_offsets_i32, offsets)
+            ids, scores = engine.search_ivf(index, basis[1:], k=1, nprobe=1, rerank_k=2)
+            assert ids.item() == 1
+            assert scores.item() == pytest.approx(1.0)
+
+    with engine.build_ivf_index([], sub_chunk_chars=32, mrl_dim=128) as empty:
+        assert isinstance(empty, IVFMaxSimIndex)
+        np.testing.assert_array_equal(empty.doc_offsets_i32, [0])
+
+
 def test_fast_pplx_build_index_sub_chunk_chars_delegation_cpu() -> None:
     from fast_pplx.engine import FastPplx
     from fast_shared.retrieval_index import CompactRetrievalIndex

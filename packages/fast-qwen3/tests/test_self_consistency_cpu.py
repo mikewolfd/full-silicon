@@ -399,7 +399,8 @@ def test_select_tokens_from_hidden_mixed_grammar_slices_host_copy_b32_cpu(
 
         monkeypatch.setattr(fq_eng.np, "asarray", _spy_asarray)
 
-        # 1. Temperature > 0.0 mixed batch: ONLY [2, vocab] copied to host (NEVER [32, vocab]!)
+        # 1a. Temperature > 0.0, top_p=0.95 mixed batch: fs-yoiv Part C certifies the exact
+        #     grammar-masked nucleus from top-128 with ZERO full-vocab host copies!
         picked, tel, fb = eng._select_tokens_from_hidden(
             h,
             list(range(b_sz)),
@@ -413,8 +414,8 @@ def test_select_tokens_from_hidden_mixed_grammar_slices_host_copy_b32_cpu(
             repeat_penalty=True,
             collect_telemetry=False,
         )
-        assert full_vocab_copy_shapes == [(2, vocab)], (
-            f"Expected strictly 1 host copy of shape (2, {vocab}), got {full_vocab_copy_shapes}"
+        assert full_vocab_copy_shapes == [], (
+            f"Expected 0 full-vocab host copies under top-K grammar certification, got {full_vocab_copy_shapes}"
         )
         assert fb == 2
         assert all(tel[r] is None for r in range(b_sz))
@@ -438,6 +439,42 @@ def test_select_tokens_from_hidden_mixed_grammar_slices_host_copy_b32_cpu(
             else:
                 ref_tok = _naive_ref_row(mat[r], eng._new_to_old, 0.6, 0.95, 100 + r)
                 assert picked[r] == ref_tok, f"Unconstrained row {r} mismatch: {picked[r]} != {ref_tok}"
+
+        # 1b. Temperature > 0.0, top_p=1.0 mixed batch (top-K grammar path bypassed):
+        #     ONLY [2, vocab] constrained fallback rows copied to host (NEVER [32, vocab]!)
+        full_vocab_copy_shapes.clear()
+        picked_fb, tel_fb, fb_count = eng._select_tokens_from_hidden(
+            h,
+            list(range(b_sz)),
+            b_sz,
+            matchers=matchers,
+            grammars=grammars,
+            recent_tokens_by_row=[[] for _ in range(b_sz)],
+            rngs=[np.random.default_rng(100 + r) for r in range(b_sz)],
+            temperature=0.6,
+            top_p=1.0,
+            repeat_penalty=True,
+            collect_telemetry=False,
+        )
+        assert full_vocab_copy_shapes == [(2, vocab)], (
+            f"Expected strictly 1 host copy of shape (2, {vocab}) on fallback, got {full_vocab_copy_shapes}"
+        )
+        assert fb_count == 2
+        assert all(tel_fb[r] is None for r in range(b_sz))
+        for r in constrained_rows:
+            ref_tok, _, _ = eng._select_next_token_with_meta(
+                mat[r],
+                full_hidden_1d=None,
+                matcher=matchers[r],
+                gram=grammars[r],
+                recent_tokens=[],
+                temperature=0.6,
+                top_p=1.0,
+                rng=np.random.default_rng(100 + r),
+                repeat_penalty=True,
+                collect_telemetry=False,
+            )
+            assert picked_fb[r] == ref_tok, f"Fallback constrained row {r} mismatch: {picked_fb[r]} != {ref_tok}"
 
         # 2. Temperature == 0.0 mixed batch where row 3 argmax is valid and row 19 argmax is rejected:
         #    ONLY row 19 (shape (1, vocab)) should copy to host!

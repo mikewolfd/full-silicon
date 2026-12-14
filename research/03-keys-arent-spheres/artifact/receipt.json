@@ -153,7 +153,7 @@
       "integration_blueprint": {
         "target_files": [
           "packages/fast-shared/src/fast_shared/kv_sketch_deflated.py:KeySketchDeflated32B",
-          "scratch/moonshot_prep/gw_1bit_kv_attn.py:score_defl128_metal"
+          "artifact/h1_fs4ihr_deflated.py:score_defl128_metal"
         ],
         "required_guards": [
           "Dispatch strictly for head_dim == 128 and seq_len >= 4096; fallback cleanly to BF16 SDPA for short contexts or non-128 head dims",
@@ -208,15 +208,15 @@
         "hardcoded_assumptions": ["D=256, GQA=8 templated", "R_eff FP16 matrix is 122.9 KB/KV head (245.8 KB total for H_kv=2)"],
         "fallback_verified": true,
         "tier_or_os_risks": ["On M4 Pro (211 GB/s, 24-32 MB SLC), 16x uint64 popcounts add ~24 us vs symmetric GW (0.94x E2E at 64K); on Base M5 (123.4 GB/s DRAM wall) and L>=128K, DRAM dominates and 32 B/key Defl240 converges to >=1.00x vs 34 B/key GW", "Gate shared_kv=True because per-Q argpartition on 16x65536 costs 623 us"],
-        "shared_package_owner": "scratch/moonshot_prep/gw_1bit_kv_attn.py -> packages/fast-shared",
+        "shared_package_owner": "packages/fast-shared/src/fast_shared/kv_sketch.py (promoted from archived artifact/h1_fs4ihr_deflated.py)",
         "greybeard_escalation_needed": true
       },
       "verdict": "PROMOTE",
       "verdict_reason": "Upgrades gw_1bit_kv_attn.py directly with bit-exact parity (5.96e-8), cutting II-B 64K MSE 9.37x (Defl240-32B) to 10.96x (Defl255-34B), lifting Needle@64 68.75% -> 100.0% (+31.25 pp) and Rec@64 15.53% -> 45.90% (2.96x) while delivering 2.19x E2E speedup vs BF16 SDPA at 64K (only +32 us E2E vs symmetric GW on M4 Pro, and 2 B/key smaller at exact 32.0 B/key = 16x K compression).",
       "integration_blueprint": {
         "target_files": [
-          "scratch/moonshot_prep/gw_1bit_kv_attn.py:score_defl256_metal",
-          "scratch/moonshot_prep/gw_1bit_kv_attn.py:q_defl256_prep_metal"
+          "artifact/h1_fs4ihr_deflated.py:score_defl256_metal",
+          "artifact/h1_fs4ihr_deflated.py:q_defl256_prep_metal"
         ],
         "required_guards": [
           "Default to Defl240-Q4-32B (exact 32 B/key single ulong4 load); expose Defl255-Q4-34B for max isotropic accuracy",

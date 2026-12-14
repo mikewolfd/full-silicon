@@ -878,7 +878,7 @@ def test_e8_and_l5_d1024_high_dim_maxsim_parity() -> None:
             l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
         )
         got = idx.score_maxsim(q, use_metal=False)
-        dense = idx.score_dense(q, use_metal=False)
+        dense = idx.score_dense(q, use_metal=False, query_cone_proj="off")
         ref = _ref_maxsim_agg(dense, offs, agg="sum")
         assert float(np.max(np.abs(got[[0, 1, 3, 4]] - ref[[0, 1, 3, 4]]))) <= 2e-5
         assert got[2] == np.float32(-1e30)
@@ -918,9 +918,9 @@ def test_dc_maxsim_end_to_end_fused_wiring_and_filters(
         pq_iters=6, l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
     )
 
-    # Dense reference via score_dense (fastscan=False)
-    s_pos_tok = idx.score_dense(q_pos, use_metal=False, query_bits=qbits or (1 if codec == "gw1b_fwht" else 4), fastscan=False)
-    s_neg_tok = idx.score_dense(q_neg, use_metal=False, query_bits=qbits or (1 if codec == "gw1b_fwht" else 4), fastscan=False)
+    # Dense reference via score_dense (fastscan=False, stock alpha=1 baseline)
+    s_pos_tok = idx.score_dense(q_pos, use_metal=False, query_bits=qbits or (1 if codec == "gw1b_fwht" else 4), fastscan=False, query_cone_proj="off")
+    s_neg_tok = idx.score_dense(q_neg, use_metal=False, query_bits=qbits or (1 if codec == "gw1b_fwht" else 4), fastscan=False, query_cone_proj="off")
     ref_pos = _ref_maxsim_agg(s_pos_tok, offs, agg="sum")
     ref_neg = _ref_maxsim_agg(s_neg_tok, offs, agg=neg_agg)
     nonempty = np.diff(offs) > 0

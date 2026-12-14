@@ -1,0 +1,142 @@
+{
+  "campaign": "vpack_rid_batch",
+  "git_base": "958b6d52",
+  "integration_commit": "97fc8d67",
+  "domain_skill": "frontier-ml-architect + mad-scientist",
+  "environment": {
+    "threads": 4,
+    "quiesce": "headroom",
+    "source": "MS MARCO Cohere 1024D",
+    "score_threshold": -1,
+    "top_k": 10,
+    "rerank_top_r": 128
+  },
+  "phase2_baseline": {
+    "M5 CPU": {
+      "20000": {
+        "ms": 21.553569333333332,
+        "shares": {
+          "search_dense": 0.9738680560070576,
+          "expand": 0.012437878038700102
+        }
+      },
+      "100000": {
+        "ms": 36.72061133333333,
+        "shares": {
+          "search_dense": 0.9842492092134196,
+          "expand": 0.0073002960353764626
+        }
+      }
+    },
+    "M4 Pro CPU": {
+      "20000": {
+        "ms": 26.948916666666666,
+        "shares": {
+          "search_dense": 0.9731915877880063,
+          "expand": 0.012023241503214415
+        }
+      },
+      "100000": {
+        "ms": 40.484291666666664,
+        "shares": {
+          "search_dense": 0.9805342195481169,
+          "expand": 0.008496702939308765
+        }
+      }
+    },
+    "M5 Metal": {
+      "20000": {
+        "ms": 41.12295833333334,
+        "shares": {
+          "search_dense": 0.9858527930971244,
+          "expand": 0.006781783492797515
+        }
+      },
+      "100000": {
+        "ms": 62.80618066666667,
+        "shares": {
+          "search_dense": 0.9909819703413266,
+          "expand": 0.004381813972427406
+        }
+      }
+    },
+    "M4 Pro Metal": {
+      "20000": {
+        "ms": 60.532375,
+        "shares": {
+          "search_dense": 0.9868169664029648,
+          "expand": 0.005925523325327976
+        }
+      },
+      "100000": {
+        "ms": 69.925111,
+        "shares": {
+          "search_dense": 0.9896603620216873,
+          "expand": 0.004617296924991653
+        }
+      }
+    },
+    "Linux first": {
+      "20000": {
+        "ms": 392.873517,
+        "shares": {
+          "search_dense": 0.9643009177429488,
+          "expand": 0.013030474470320007
+        }
+      },
+      "100000": {
+        "ms": 396.923859,
+        "shares": {
+          "search_dense": 0.9661174059078167,
+          "expand": 0.012091224948678802
+        }
+      }
+    },
+    "Linux x86-64": {
+      "20000": {
+        "ms": 283.918725,
+        "shares": {
+          "search_dense": 0.9551065596912168,
+          "expand": 0.015937524609081936
+        }
+      },
+      "100000": {
+        "ms": 439.5974293333333,
+        "shares": {
+          "search_dense": 0.968686472937579,
+          "expand": 0.011317042976217344
+        }
+      }
+    }
+  },
+  "hypotheses": [
+    {
+      "name": "Remove expansion overhead",
+      "verdict": "KILL",
+      "reason": "Dense search consumes more than 90% of serial search time. Wrapper-only changes cannot reach 1.25x."
+    },
+    {
+      "name": "Batch existing queries on open handles",
+      "verdict": "Integrated for refined dense PQ4D only",
+      "min_speedup": 1.25,
+      "required_id_parity": true,
+      "max_allowed_score_error": 1e-05,
+      "raw": "result.json",
+      "quality": "threshold.json",
+      "scope": "Embeddings through resource ID lookup. No claim about queue latency or embedding generation. Job peaks cover both arms."
+    },
+    {
+      "name": "Reopen per request group",
+      "verdict": "KILL",
+      "reason": "Below 1.25x on Mac CPUs for 100K passages"
+    },
+    {
+      "name": "Change the default cosine threshold",
+      "verdict": "KILL",
+      "reason": "Development cutoffs did not generalize across models.",
+      "raw": "cutoff.json"
+    }
+  ],
+  "compatibility_commit": "efffd96c",
+  "repeat": "compatibility.json"
+}

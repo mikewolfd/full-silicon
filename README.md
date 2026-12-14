@@ -283,17 +283,12 @@ Start the server with `--prefix-disk-dir "$HOME/.cache/full-silicon/prefix" --pr
 # Single-machine zero-config (auto-starts a local loopback daemon; local --sync none auto-pins to this Mac)
 .venv/bin/fast-worker run --profile bench --label "medium-2m" -- make bench-medium-2m
 .venv/bin/fast-worker run --profile cpu --pausable -- .venv/bin/pytest -q packages/fast-worker/tests
-.venv/bin/fast-worker submit --profile gpu --tag sweep-1 --dedupe-key sweep-1 -- .venv/bin/python scripts/stage0_probe.py
-.venv/bin/fast-worker wait --tag sweep-1 --json
+.venv/bin/fast-worker submit --profile express --tag hw-check --dedupe-key hw-check-1 -- make hw-check
+.venv/bin/fast-worker wait --tag hw-check --json
 .venv/bin/fast-worker status --why
-
-# Two-Mac LAN / Tailscale mode (pull-only HTTP agent; zero inbound SSH needed on remote Macs)
-.venv/bin/fast-worker up --bind 0.0.0.0 --port 7842 --token-file "$HOME/.config/fast-worker/token" --base-repo-dir "$PWD"
-.venv/bin/fast-worker agent --coordinator http://<coord-host>:7842 --token-file "$HOME/.config/fast-worker/token" --base-repo-dir "$PWD"
-.venv/bin/fast-worker run --profile gpu --require has_nax=true --sync bundle --cow-overlay -- .venv/bin/python scripts/stage0_probe.py
 ```
 
-See [packages/fast-worker/README.md](packages/fast-worker/README.md) for profiles (`bench`, `gpu`, `express`, `cpu`, `mem-heavy`, `ane`), live knobs, `fast-worker gc`, Row-61 receipts, and macOS/Linux service setup.
+For a LAN or Tailscale deployment, follow the [multi-machine setup and bundle example](packages/fast-worker/README.md#multi-machine-lab-mode). The worker guide also covers profiles, live tuning, and Row-61 receipts.
 
 ## Agent guides & skills
 

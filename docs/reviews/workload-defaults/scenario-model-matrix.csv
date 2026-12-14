@@ -1,0 +1,16 @@
+scenario,Gemma E2B,Gemma E4B 12B 31B,Gemma 26B-A4B,Qwen3.5 0.8B,Qwen3.5 2B,Qwen3.5 4B OptiQ,Qwen3.5 9B,Qwen3.5 27B,Qwen3.5 or 3.6 35B-A3B,Qwen4 35B-A3B,GPT-OSS 20B,GPT-OSS 120B,PDF native,Apple Vision,OvisOCR3 x4v,OvisOCR3 8bit,OvisOCR2 8bit,OvisOCR2 GFM,NuExtract3,BGE-small,EmbeddingGemma-2,PPLX,Laya 421M,Kev 0.8B,Kev 4B,GenRM,Skywork 1.7B,Zaya 1.5
+question-answering,D,E,E,P,E,D,E,E,E,E,E,P,A,A,A,A,A,-,-,A,A,A,-,-,-,A,-,R
+original-writing,D,E,E,P,E,D,E,E,E,E,E,P,-,-,-,-,-,-,-,-,-,-,-,-,-,-,A,R
+verbatim-transcription,P,P,P,P,P,P,P,P,P,E,-,-,D,D,D,E,E,P,P,-,-,-,-,-,-,-,-,-
+layout-conversion,P,P,P,P,P,P,P,P,P,E,-,-,D,A,D,E,E,E,P,-,-,-,-,-,-,-,-,-
+structured-extraction,D,E,E,P,E,D,E,E,E,E,P,P,A,A,A,A,A,A,P,A,A,A,A,P,P,A,-,R
+template-completion,A,A,A,P,A,A,A,A,A,A,A,P,A,A,A,A,A,-,P,-,-,-,-,-,-,A,-,R
+editing-revision,D,E,E,P,E,D,E,E,E,E,E,P,-,-,-,-,-,-,-,-,-,-,-,-,-,-,A,R
+summarization-rewriting-translation,D,E,E,P,E,D,E,E,E,E,E,P,A,A,A,A,A,A,-,A,A,A,-,-,-,A,A,R
+comparison-reconciliation,A,A,A,P,A,A,A,A,A,A,A,P,A,A,A,A,A,A,P,A,A,A,A,P,P,A,-,R
+classification-search-ranking,E,E,E,P,E,E,E,P,P,P,P,P,A,A,A,A,A,-,-,D,D,D,D,P,P,A,D,-
+calculation-reasoning,E,E,E,P,P,E,E,E,E,E,E,P,A,A,A,A,A,-,P,-,-,-,-,-,-,-,-,R
+visual-interpretation,E,P,P,P,P,E,P,P,P,E,-,-,A,A,A,A,A,A,P,-,A,A,-,-,-,-,-,-
+code-queries-tool-calls,D,E,E,P,E,D,E,E,E,E,P,P,-,-,-,-,-,-,-,A,A,A,A,P,P,-,-,R
+verification-repair,A,A,A,P,A,A,A,A,A,A,A,P,A,A,A,A,A,A,P,A,A,A,-,P,P,D,A,R
+multi-turn,D,E,E,P,E,D,E,E,E,E,E,P,A,A,A,A,A,-,-,A,A,A,A,P,P,A,-,R

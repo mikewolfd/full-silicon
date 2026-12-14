@@ -52,6 +52,7 @@ from fast_shared.grammar import (
 )
 from fast_shared.hw_check import host_phys_memory_gib
 from fast_shared.prefix_tree import ROOT_KEY, chain_key
+from fast_shared.serving_options import buffered_chunk, check_requirements, checked_kwargs, receive_chunk
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
@@ -487,6 +488,42 @@ class RollingSlotBackend(Protocol):
         ...
 
 
+def _rolling_matcher(grammar: Any, limit: int) -> tuple[Any, list[int]]:
+    upfront = [int(t) for t in (getattr(grammar, "upfront_ff", ()) or ())]
+    if len(upfront) <= limit:
+        return grammar.new_matcher(), upfront
+    # The default matcher has already consumed the entire forced prefix.
+    matcher = grammar.new_matcher(consume_upfront=False)
+    if limit > 0:
+        matcher.consume_tokens(upfront[:limit])
+    return matcher, upfront
+
+
+def _upfront_finish(req: PreparedStreamRequest) -> str | None:
+    if req.max_tokens <= 0 or len(req.upfront_tokens) > req.max_tokens:
+        return "length"
+    if req.matcher is not None and req.matcher.is_stopped():
+        return "stop" if getattr(req.matcher, "is_accepting", lambda: True)() else "length"
+    return "length" if len(req.upfront_tokens) == req.max_tokens else None
+
+
+def _consume_forced(matcher: Any, remaining: int, stops: frozenset[int] = frozenset()) -> tuple[list[int], str | None]:
+    """Advance the grammar only over the suffix that can actually be returned."""
+    forced = (matcher.compute_ff_tokens() or ()) if remaining > 0 else ()
+    taken: list[int] = []
+    for token in forced[:remaining]:
+        if token in stops:
+            break
+        taken.append(int(token))
+    if taken:
+        matcher.consume_tokens(taken)
+    if len(taken) < len(forced):
+        return taken, "stop" if forced[len(taken)] in stops else "length"
+    if matcher.is_stopped() and getattr(matcher, "is_accepting", lambda: True)():
+        return taken, "stop"
+    return taken, "length" if len(taken) == remaining else None
+
+
 @dataclass
 class _Gemma4SlotState:
     req: PreparedStreamRequest
@@ -683,8 +720,7 @@ class Gemma4RollingSlotBackend:
                     whitespace_flexible=whitespace_flexible,
                     max_whitespace_run=max_whitespace_run,
                 )
-                matcher = grammar.new_matcher()
-                upfront = list(getattr(grammar, "upfront_ff", ()))
+                matcher, upfront = _rolling_matcher(grammar, max_tokens)
 
         raw_prompt = [int(t) for t in encoded]
         if not raw_prompt and not upfront:
@@ -745,20 +781,12 @@ class Gemma4RollingSlotBackend:
                 st.done = True
                 st.finish_reason = "stop"
             else:
-                st.pending_input.append(orig_id)
-                ff = m.compute_ff_tokens()
-                if ff:
-                    m.consume_tokens(ff)
-                    st.gen_toks.extend(ff)
-                    emitted_ids.extend(int(t) for t in ff)
-                    if m.is_stopped() and m.is_accepting():
-                        st.done = True
-                        st.finish_reason = "stop"
-                    else:
-                        st.pending_input.extend(int(t) for t in ff)
-                if not st.done and len(st.gen_toks) >= st.req.max_tokens:
-                    st.done = True
-                    st.finish_reason = "stop" if (m.is_stopped() and m.is_accepting()) else "length"
+                ff, st.finish_reason = _consume_forced(m, st.req.max_tokens - len(st.gen_toks))
+                st.gen_toks.extend(ff)
+                emitted_ids.extend(ff)
+                st.done = st.finish_reason is not None
+                if not st.done:
+                    st.pending_input.extend(emitted_ids)
 
         delta_txt, st.emitted_chars = flush_utf8_delta(
             self._decode_ids,
@@ -819,41 +847,50 @@ class Gemma4RollingSlotBackend:
 
         if need_logits_rows:
             import mlx.core as mx
-            from fast_gemma4.grammar import sample_unconstrained
-            from fast_gemma4.speculative import _pick_valid_token_safe
+            from .grammar import pick_valid_token_safe as _pick_valid_token_safe, sample_unconstrained
             fb_rows = mx.array([x[0] for x in need_logits_rows], dtype=mx.int32)
             x_fb = x_in[fb_rows]
             lg_fb = self.model._apply_lm_head(x_fb, apply_softcap=True)
 
-            # Fast top-k MLX sampling path for unconstrained temperature > 0 without repeat penalties.
-            all_unconstrained_sampled = all(
-                st.req.grammar is None and st.req.temperature > 0.0 and not pen
+            # Fast exact top-K MLX sampling path for temperature > 0 (unconstrained + grammar-masked) without repeat penalties.
+            all_sampled_no_pen = all(
+                st.req.temperature > 0.0
+                and not pen
+                and (st.req.grammar is None or (0.0 < float(st.req.top_p) < 1.0))
                 for _, _, st, _, pen in need_logits_rows
             )
-            if all_unconstrained_sampled and len({st.req.temperature for _, _, st, _, _ in need_logits_rows}) == 1:
+            if all_sampled_no_pen and len({st.req.temperature for _, _, st, _, _ in need_logits_rows}) == 1:
                 temp_shared = need_logits_rows[0][2].req.temperature
                 lg_2d = lg_fb[:, 0, :]
-                ti_arr, tv_arr, lse_arr = gather_topk_stats_mlx(lg_2d, temperature=temp_shared, top_k=128)
-                fallback_sub: list[int] = []
-                for k_i, (_, sid, st, _am_j, _pen) in enumerate(need_logits_rows):
-                    picked = try_sample_topk_row(
-                        ti_arr[k_i],
-                        tv_arr[k_i],
-                        float(lse_arr[k_i]),
-                        self._new_to_old,
-                        temperature=st.req.temperature,
-                        top_p=st.req.top_p,
-                        rng=st.rng,
-                    )
-                    if picked is not None and picked >= 0:
-                        out[sid] = self._consume_token(st, int(picked))
-                    else:
-                        fallback_sub.append(k_i)
-                if not fallback_sub:
-                    return out
-                need_logits_rows = [need_logits_rows[k_i] for k_i in fallback_sub]
-                lg_fb = lg_fb[mx.array(fallback_sub, dtype=mx.int32)]
-                x_fb = x_fb[mx.array(fallback_sub, dtype=mx.int32)]
+                gathered_srv = gather_topk_stats_mlx(lg_2d, temperature=temp_shared, top_k=128)
+                if gathered_srv is not None:
+                    ti_arr, tv_arr, lse_arr = gathered_srv
+                    v_dim_srv = int(lg_2d.shape[-1])
+                    fallback_sub: list[int] = []
+                    for k_i, (_, sid, st, _am_j, _pen) in enumerate(need_logits_rows):
+                        picked = try_sample_topk_row(
+                            ti_arr[k_i],
+                            tv_arr[k_i],
+                            float(lse_arr[k_i]),
+                            self._new_to_old,
+                            temperature=st.req.temperature,
+                            top_p=st.req.top_p,
+                            rng=st.rng,
+                            grammar=st.req.grammar,
+                            matcher=st.req.matcher,
+                            vocab_size=v_dim_srv,
+                        )
+                        if picked is not None and picked >= 0:
+                            if st.req.grammar is not None and st.req.matcher is not None:
+                                st.req.matcher.consume_token(int(picked))
+                            out[sid] = self._consume_token(st, int(picked))
+                        else:
+                            fallback_sub.append(k_i)
+                    if not fallback_sub:
+                        return out
+                    need_logits_rows = [need_logits_rows[k_i] for k_i in fallback_sub]
+                    lg_fb = lg_fb[mx.array(fallback_sub, dtype=mx.int32)]
+                    x_fb = x_fb[mx.array(fallback_sub, dtype=mx.int32)]
 
             mx.eval(lg_fb)
             lg_np = np.asarray(lg_fb[:, 0, :].astype(mx.float32))
@@ -1199,11 +1236,9 @@ class Gemma4RollingSlotBackend:
                 rng=np.random.default_rng(req.seed),
             )
             self._slots[sid] = st
-            if req.max_tokens <= 0 or len(st.gen_toks) >= req.max_tokens:
+            if reason := _upfront_finish(req):
                 st.done = True
-                st.finish_reason = "length" if req.max_tokens <= 0 else (
-                    "stop" if (req.matcher is not None and req.matcher.is_stopped() and req.matcher.is_accepting()) else "length"
-                )
+                st.finish_reason = reason
                 delta_txt, st.emitted_chars = flush_utf8_delta(
                     self._decode_ids, st.gen_toks, st.emitted_chars, final=True
                 )
@@ -1285,6 +1320,8 @@ class Gemma4RollingSlotBackend:
 
         step_out = self._sample_outputs(target_slots, x_in, am_mx)
         for sid, s_out in step_out.items():
+            if self._slots[sid].req.upfront_tokens:
+                s_out.token_ids = tuple(self._slots[sid].req.upfront_tokens) + s_out.token_ids
             s_out.reused_tokens = int(reused_by_slot.get(sid, 0))
         out.update(step_out)
         return out
@@ -1980,18 +2017,20 @@ class Qwen4RollingSlotBackend:
                 r_fn(list(slot_ids))
 
     def _sample_from_streams(self, slot_ids: Sequence[int], last_streams: Any) -> dict[int, SlotStepOutput]:
+        # forward_streams returns unmixed hidden states. The real Qwen4
+        # lm_head_argmax is single-row and returns (hidden, index).
+        mixer = getattr(self.model, "hyper_connection_mixer", None)
+        if callable(mixer):
+            last_streams = mixer(last_streams)
         all_greedy = all(self._slots[sid].req.temperature <= 0.0 for sid in slot_ids)
         argmax_fn = getattr(self.model, "lm_head_argmax", None)
-        if all_greedy and callable(argmax_fn):
+        if all_greedy and callable(argmax_fn) and len(slot_ids) == 1:
             am = argmax_fn(last_streams)
             if isinstance(am, tuple):
-                am = am[0]
-            if not isinstance(am, np.ndarray):
-                import mlx.core as mx
-
-                mx.eval(am)  # guard: allow-eval (Qwen4 greedy rolling argmax)
-            picked = [int(v) for v in am.tolist()]
-            return {sid: self._consume_token(self._slots[sid], tid) for sid, tid in zip(slot_ids, picked)}
+                am = am[1]
+            sid = slot_ids[0]
+            tid = int(am.item()) if hasattr(am, "item") else int(am)
+            return {sid: self._consume_token(self._slots[sid], tid)}
 
         slice_fn = getattr(self.model, "lm_head_slice", None)
         if callable(slice_fn):
@@ -2019,6 +2058,9 @@ class Qwen4RollingSlotBackend:
         return out
 
     def _consume_token(self, st: _GenericSlotState, tid: int) -> SlotStepOutput:
+        remap = getattr(self.engine, "new_to_old", None)
+        if remap is not None:
+            tid = int(remap[tid])
         emitted: tuple[int, ...] = ()
         if tid in self._stop_token_ids:
             st.done = True
@@ -2170,10 +2212,27 @@ class Qwen4RollingSlotBackend:
 class GptOssRollingSlotBackend:
     """Continuous-rolling slot backend for ``FastGptOssEngine`` / ``FastGptOssModel``.
 
-    Allocates one isolated ``make_b1_cache`` bank per active slot (zero cross-client KV
-    corruption, instant disconnect cleanup, <=1% B=1 overhead via native ``forward_b1``)
-    and interleaves active streaming slots token-by-token under SALT 2-4 stream MoE caps.
+    Supports:
+      - 2D ``mx.array`` prompt/token wrapping with duck-typed mock fallback,
+      - ``new_to_old`` / ``old_to_new`` vocab remapping on pruned ``vocab_out=131072`` models,
+      - Harmony multi-channel stop tracking (``final_channel_seq`` + ``end_token_id`` +
+        ``analysis_stop_token_ids``), ``json_schema`` ``GrammarHelper`` + upfront/inline FF +
+        cold-head fallback, and 4-gram loop-breaker penalties/abort,
+      - ``PrefixTree`` restore/publish via ``engine._prepare_b1_cache_with_tree`` +
+        ``radixflow_prefix_key`` metadata, and
+      - Batched ``B=2..4`` ``decode_step_batch`` packing active FP16 slot caches with
+        Hydragen v2 shared-LCP prefix, ``refill_min >= max(2, max_slots // 4)`` hysteresis,
+        and clean fallback to ``forward_b1`` at ``B == 1`` or on ``q4_quarot`` caches.
     """
+
+    @dataclass
+    class _SlotState(_GenericSlotState):
+        pending_input: list[int] = field(default_factory=list)
+        in_final_channel: bool = False
+        prompt_ids_full: list[int] = field(default_factory=list)
+        upfront_emitted: bool = False
+        analysis_end: int | None = None
+        answer_start: int | None = None
 
     def __init__(
         self,
@@ -2188,12 +2247,38 @@ class GptOssRollingSlotBackend:
         self.max_slots = max(1, int(max_slots))
         self._cap = max(256, int(doc_cap_full))
         self._tok_lock = threading.Lock()
-        self._slots: dict[int, _GenericSlotState] = {}
+        self._slots: dict[int, GptOssRollingSlotBackend._SlotState] = {}
+
+        raw_final_stops = getattr(self.tokenizer, "final_stop_token_ids", None)
         raw_stops = getattr(self.tokenizer, "stop_token_ids", None)
-        self._stop_token_ids: frozenset[int] = (
-            frozenset(int(t) for t in raw_stops) if raw_stops else frozenset((200002, 199999))
+        if raw_final_stops:
+            self._final_stop_token_ids: frozenset[int] = frozenset(int(t) for t in raw_final_stops)
+        elif raw_stops:
+            self._final_stop_token_ids = frozenset(int(t) for t in raw_stops)
+        else:
+            self._final_stop_token_ids = frozenset((200002, 199999))
+        raw_ana_stops = getattr(self.tokenizer, "analysis_stop_token_ids", None)
+        self._analysis_stop_token_ids: frozenset[int] = (
+            frozenset(int(t) for t in raw_ana_stops) if raw_ana_stops else self._final_stop_token_ids
         )
+        raw_end = getattr(self.tokenizer, "end_token_id", None)
+        self._end_token_id: int | None = int(raw_end) if raw_end is not None else None
+        raw_fseq = getattr(engine, "_final_channel_seq", None) or getattr(
+            self.tokenizer, "final_channel_seq", None
+        )
+        self._final_channel_seq: tuple[int, ...] = tuple(int(t) for t in (raw_fseq or ()))
+        self._has_harmony_channels: bool = bool(self._final_channel_seq) and (self._end_token_id is not None)
+        self._stop_token_ids: frozenset[int] = self._final_stop_token_ids
         self._bos_id: int = int(getattr(self.tokenizer, "bos_token_id", 199998) or 199998)
+        self._repeat_4gram_breaker: bool = bool(getattr(engine, "repeat_4gram_breaker", True))
+
+        # Batched Hydragen v2 decode state (`B >= refill_min`, clean fallback at `B == 1` or `q4_quarot`).
+        self._refill_min: int = max(2, self.max_slots // 4)
+        self._batch_cache: dict[str, Any] | None = None
+        self._batch_slot_ids: list[int] = []
+        self._batch_disable: bool = False
+        self.batch_decode_steps_total: int = 0
+        self.b1_decode_steps_total: int = 0
 
     @property
     def prefix_tree(self) -> Any | None:
@@ -2204,6 +2289,10 @@ class GptOssRollingSlotBackend:
             "backend": "gpt_oss",
             "max_slots": self.max_slots,
             "active_slots": len(self._slots),
+            "batched_slots": len(self._batch_slot_ids),
+            "refill_min": self._refill_min,
+            "batch_decode_steps_total": self.batch_decode_steps_total,
+            "b1_decode_steps_total": self.b1_decode_steps_total,
         }
 
     def _decode_ids(self, ids: Sequence[int]) -> str:
@@ -2215,52 +2304,517 @@ class GptOssRollingSlotBackend:
             except TypeError:
                 return str(self.tokenizer.decode(list(ids)))
 
-    def _sample_single(self, st: _GenericSlotState, logits: Any) -> SlotStepOutput:
-        if isinstance(logits, np.ndarray):
-            row = logits.reshape(-1)
-            tid = _sample_next_token_np(row, temperature=st.req.temperature, top_p=st.req.top_p, rng=st.rng)
-        else:
+    def _remap_pruned_to_orig(self, pruned_id: int) -> int:
+        n2o = getattr(self.model, "new_to_old", None)
+        if n2o is not None and 0 <= pruned_id < len(n2o):
+            return int(n2o[pruned_id])
+        return int(pruned_id)
+
+    def _map_penalties_to_row(self, penalties: dict[int, float], row_len: int) -> dict[int, float]:
+        if not penalties:
+            return {}
+        o2n = getattr(self.model, "old_to_new", None)
+        if o2n is not None and row_len < len(o2n):
+            mapped: dict[int, float] = {}
+            for orig_id, pen in penalties.items():
+                if 0 <= orig_id < len(o2n):
+                    new_id = int(o2n[orig_id])
+                    if 0 <= new_id < row_len:
+                        mapped[new_id] = pen
+            return mapped
+        return penalties
+
+    def _repeat_penalties(self, st: "GptOssRollingSlotBackend._SlotState") -> dict[int, float]:
+        if not self._repeat_4gram_breaker or len(st.gen_toks) < 8:
+            return {}
+        min_hits = (
+            _REPEAT_4GRAM_MIN_HITS_CONSTRAINED
+            if st.req.grammar is not None
+            else _REPEAT_4GRAM_MIN_HITS
+        )
+        return compute_loop_breaker_penalties(
+            st.gen_toks,
+            min_prior_hits=min_hits,
+            stop_token_ids=self._final_stop_token_ids,
+            decode_fn=self._decode_ids,
+        )
+
+    def _is_catastrophic_loop(self, tok_ids: list[int]) -> bool:
+        fn = getattr(self.engine, "_is_catastrophic_loop", None)
+        if callable(fn):
+            try:
+                return bool(fn(tok_ids))
+            except Exception:
+                return False
+        return False
+
+    def _call_forward_b1(self, ids: Sequence[int], cache: Any) -> Any:
+        use_2d_mx = (
+            isinstance(cache, list)
+            or hasattr(self.model, "layers")
+            or hasattr(self.model, "num_layers")
+            or hasattr(self.model, "new_to_old")
+        )
+        if use_2d_mx:
             import mlx.core as mx
 
-            row_mx = logits.reshape(-1)
-            if st.req.temperature <= 0.0:
-                am = mx.argmax(row_mx)
-                mx.eval(am)  # guard: allow-eval (GPT-OSS greedy rolling step)
-                tid = int(am.item())
-            else:
-                mx.eval(row_mx)  # guard: allow-eval (GPT-OSS sampled rolling step)
-                tid = _sample_next_token_np(
-                    np.asarray(row_mx.astype(mx.float32)),
-                    temperature=st.req.temperature,
-                    top_p=st.req.top_p,
-                    rng=st.rng,
+            return self.model.forward_b1(mx.array([list(ids)], dtype=mx.int32), cache, last_only=True)
+        try:
+            return self.model.forward_b1(list(ids), cache, last_only=True)
+        except AttributeError:
+            import mlx.core as mx
+
+            return self.model.forward_b1(mx.array([list(ids)], dtype=mx.int32), cache, last_only=True)
+
+    def _is_qcache(self, cache: Any) -> bool:
+        return isinstance(cache, list) and any(
+            isinstance(lc, dict) and lc.get("qcache") is not None for lc in cache
+        )
+
+    def _batching_enabled(self) -> bool:
+        import os
+
+        if self._batch_disable or os.environ.get("FAST_GPT_OSS_ROLLING_DISABLE_BATCH", "0") == "1":
+            return False
+        return (
+            callable(getattr(self.model, "decode_step_batch", None))
+            and callable(getattr(self.model, "compact_batch_cache", None))
+            and callable(getattr(self.model, "extract_b1_cache", None))
+            and hasattr(self.model, "layer_types")
+            and hasattr(self.model, "swa")
+            and hasattr(self.model, "n_kv")
+            and hasattr(self.model, "hd")
+        )
+
+    def _can_batch_slots(self, sids: Sequence[int]) -> bool:
+        if not self._batching_enabled() or len(sids) < 2:
+            return False
+        for sid in sids:
+            st = self._slots.get(int(sid))
+            if st is None or st.done or st.private_cache is None:
+                return False
+            if not isinstance(st.private_cache, list) or self._is_qcache(st.private_cache):
+                return False
+            if len(st.pending_input) > 1:
+                return False
+        return True
+
+    def _pack_slots_into_batch_cache(self, sids: Sequence[int]) -> bool:
+        if not self._can_batch_slots(sids):
+            return False
+        import mlx.core as mx
+
+        b_sids = [int(s) for s in sids]
+        b_sz = len(b_sids)
+        slots = [self._slots[sid] for sid in b_sids]
+        c1_list = [st.private_cache for st in slots]
+        swa = int(self.model.swa)
+        n_kv = int(self.model.n_kv)
+        hd = int(self.model.hd)
+
+        pos_list = [int(c1[0]["pos"]) for c1 in c1_list]
+        min_pos = min(pos_list)
+
+        # Compute exact token-level LCP across packed prompts for zero-copy Hydragen v2 Phase-1 sharing.
+        lcp = min_pos
+        ref_prompt = slots[0].prompt_ids_full
+        for st in slots:
+            lcp = min(lcp, len(st.prompt_ids_full))
+        if lcp > 0:
+            shared = 0
+            while shared < lcp:
+                tok0 = ref_prompt[shared]
+                if all(st.prompt_ids_full[shared] == tok0 for st in slots[1:]):
+                    shared += 1
+                else:
+                    break
+            lcp = shared
+        # Skip Hydragen P1 split launch for tiny < 64-tok overlaps.
+        l_sys = lcp if lcp >= 64 else 0
+
+        suf_lens = [p - l_sys for p in pos_list]
+        suf_max = max(suf_lens) if suf_lens else 0
+        max_rem = max(max(1, st.req.max_tokens - len(st.gen_toks)) for st in slots)
+        cap_full = max(1, suf_max + max_rem + 16)
+
+        layers: list[dict[str, Any]] = []
+        to_eval: list[Any] = []
+        for li, lt in enumerate(self.model.layer_types):
+            is_full = lt == "full_attention"
+            if is_full:
+                if l_sys > 0:
+                    k_sys = mx.contiguous(c1_list[0][li]["k"][0, :, :l_sys, :])
+                    v_sys = mx.contiguous(c1_list[0][li]["v"][0, :, :l_sys, :])
+                    to_eval.extend((k_sys, v_sys))
+                else:
+                    k_sys, v_sys = None, None
+                k_suf = mx.zeros((b_sz, n_kv, cap_full, hd), dtype=mx.float16)
+                v_suf = mx.zeros((b_sz, n_kv, cap_full, hd), dtype=mx.float16)
+                for b_i, c1_b in enumerate(c1_list):
+                    sl = suf_lens[b_i]
+                    if sl > 0:
+                        k_suf[b_i : b_i + 1, :, :sl, :] = c1_b[li]["k"][:, :, l_sys : l_sys + sl, :]
+                        v_suf[b_i : b_i + 1, :, :sl, :] = c1_b[li]["v"][:, :, l_sys : l_sys + sl, :]
+                layers.append(
+                    {
+                        "is_full": True,
+                        "k_sys": k_sys,
+                        "v_sys": v_sys,
+                        "k_suf": k_suf,
+                        "v_suf": v_suf,
+                    }
                 )
-        emitted: tuple[int, ...] = ()
-        if tid in self._stop_token_ids:
-            st.done = True
-            st.finish_reason = "stop"
+                to_eval.extend((k_suf, v_suf))
+            else:
+                k_swa = mx.zeros((b_sz, n_kv, swa, hd), dtype=mx.float16)
+                v_swa = mx.zeros((b_sz, n_kv, swa, hd), dtype=mx.float16)
+                for b_i, c1_b in enumerate(c1_list):
+                    lc = c1_b[li]
+                    valid = min(int(lc["pos"]), swa)
+                    if valid > 0:
+                        ring_idx = mx.arange(lc["idx"] - valid, lc["idx"], dtype=mx.int32) % lc["cap"]
+                        k_swa[b_i : b_i + 1, :, swa - valid : swa, :] = mx.take(lc["k"], ring_idx, axis=2)
+                        v_swa[b_i : b_i + 1, :, swa - valid : swa, :] = mx.take(lc["v"], ring_idx, axis=2)
+                layers.append(
+                    {
+                        "is_full": False,
+                        "k_swa": k_swa,
+                        "v_swa": v_swa,
+                        "swa_sys_len": 0,
+                    }
+                )
+                to_eval.extend((k_swa, v_swa))
+
+        suf_lens_arr = mx.array(suf_lens, dtype=mx.uint32)
+        swa_init_lens_arr = mx.array([min(swa, p) for p in pos_list], dtype=mx.uint32)
+        rope_pos_arr = mx.array(pos_list, dtype=mx.int32)
+        to_eval.extend((suf_lens_arr, swa_init_lens_arr, rope_pos_arr))
+        mx.eval(*to_eval)  # guard: allow-eval
+
+        self._batch_cache = {
+            "B": b_sz,
+            "L_sys": l_sys,
+            "suf_max": suf_max,
+            "cap_full": cap_full,
+            "dec_cnt": 0,
+            "swa_write": 0,
+            "layers": layers,
+            "suf_lens_arr": suf_lens_arr,
+            "swa_init_lens_arr": swa_init_lens_arr,
+            "rope_pos_arr": rope_pos_arr,
+        }
+        self._batch_slot_ids = b_sids
+        for st in slots:
+            st.private_cache = None
+        return True
+
+    def _unpack_batch_cache_to_private(self, *, drop_sids: set[int] | None = None) -> None:
+        bc = self._batch_cache
+        if bc is None:
+            self._batch_slot_ids = []
+            return
+        drops = drop_sids or set()
+        for local_i, sid in enumerate(self._batch_slot_ids):
+            if sid in drops:
+                continue
+            st = self._slots.get(sid)
+            if st is None or st.done:
+                continue
+            max_rem = max(1, st.req.max_tokens - len(st.gen_toks))
+            st.private_cache = self.model.extract_b1_cache(bc, local_i, max_rem)
+        self._batch_cache = None
+        self._batch_slot_ids = []
+
+    def _reconcile_batch_after_step(self) -> None:
+        bc = self._batch_cache
+        if bc is None:
+            return
+        keep_pairs: list[tuple[int, int]] = []
+        extract_pairs: list[tuple[int, int]] = []
+        for local_i, sid in enumerate(self._batch_slot_ids):
+            st = self._slots.get(sid)
+            if st is None or st.done:
+                continue
+            if len(st.pending_input) > 1:
+                extract_pairs.append((local_i, sid))
+            else:
+                keep_pairs.append((local_i, sid))
+
+        for local_i, sid in extract_pairs:
+            st = self._slots[sid]
+            max_rem = max(1, st.req.max_tokens - len(st.gen_toks))
+            st.private_cache = self.model.extract_b1_cache(bc, local_i, max_rem)
+
+        if len(keep_pairs) == 0:
+            self._batch_cache = None
+            self._batch_slot_ids = []
+        elif len(keep_pairs) == 1:
+            local_i, sid = keep_pairs[0]
+            st = self._slots[sid]
+            max_rem = max(1, st.req.max_tokens - len(st.gen_toks))
+            st.private_cache = self.model.extract_b1_cache(bc, local_i, max_rem)
+            self._batch_cache = None
+            self._batch_slot_ids = []
+        elif len(keep_pairs) < len(self._batch_slot_ids):
+            keep_local = [li for li, _ in keep_pairs]
+            self.model.compact_batch_cache(bc, keep_local)
+            self._batch_slot_ids = [sid for _, sid in keep_pairs]
+
+    def _pick_token_from_row(
+        self,
+        st: "GptOssRollingSlotBackend._SlotState",
+        row_obj: Any,
+        *,
+        row_idx: int = 0,
+        precomputed_argmax: int | None = None,
+    ) -> int:
+        penalties = self._repeat_penalties(st)
+        grammar = st.req.grammar
+        matcher = st.req.matcher
+        is_np = isinstance(row_obj, np.ndarray)
+
+        raw_holder: list[np.ndarray | None] = [None]
+        pen_holder: list[np.ndarray | None] = [None]
+
+        def _raw_f32_row() -> np.ndarray:
+            if raw_holder[0] is None:
+                if is_np:
+                    raw_holder[0] = np.asarray(row_obj, dtype=np.float32).reshape(-1)
+                else:
+                    import mlx.core as mx
+
+                    r_f32 = row_obj.reshape(-1).astype(mx.float32)  # guard: allow-fp32
+                    mx.eval(r_f32)  # guard: allow-eval
+                    raw_holder[0] = np.asarray(r_f32, dtype=np.float32)
+            return raw_holder[0]
+
+        def _lazy_f32_row() -> np.ndarray:
+            if pen_holder[0] is None:
+                arr = _raw_f32_row()
+                if penalties:
+                    arr, _ = apply_loop_breaker_penalties_1d(
+                        arr, self._map_penalties_to_row(penalties, len(arr))
+                    )
+                pen_holder[0] = arr
+            return pen_holder[0]
+
+        if grammar is None:
+            if st.req.temperature <= 0.0 and not penalties:
+                if precomputed_argmax is not None:
+                    return self._remap_pruned_to_orig(int(precomputed_argmax))
+                if is_np:
+                    raw_id = int(np.argmax(row_obj.reshape(-1)))
+                else:
+                    import mlx.core as mx
+
+                    am = mx.argmax(row_obj.reshape(-1))
+                    mx.eval(am)  # guard: allow-eval
+                    raw_id = int(am.item())
+                return self._remap_pruned_to_orig(raw_id)
+            row_np = _lazy_f32_row()
+            raw_id = _sample_next_token_np(
+                row_np, temperature=st.req.temperature, top_p=st.req.top_p, rng=st.rng
+            )
+            return self._remap_pruned_to_orig(raw_id)
+
+        # Grammar-constrained selection with cold-head fallback when vocab is pruned.
+        if penalties:
+            row_cached = _lazy_f32_row()
+            top1_new = int(np.argmax(row_cached))
+            row_getter: Any = lambda: row_cached
         else:
-            st.gen_toks.append(int(tid))
-            st.last_tok = int(tid)
-            emitted = (int(tid),)
-            if len(st.gen_toks) >= st.req.max_tokens:
+            if precomputed_argmax is not None:
+                top1_new = int(precomputed_argmax)
+            elif is_np:
+                top1_new = int(np.argmax(row_obj.reshape(-1)))
+            else:
+                import mlx.core as mx
+
+                am = mx.argmax(row_obj.reshape(-1))
+                mx.eval(am)  # guard: allow-eval
+                top1_new = int(am.item())
+            row_getter = _lazy_f32_row
+
+        hf_2d = getattr(self.model, "_last_hf_2d", None)
+        comp_full = getattr(self.model, "compute_full_logits_1d", None)
+        comp_cand = getattr(self.model, "compute_candidate_logits_1d", None)
+        has_cold = getattr(self.model, "_cold_lm_head", None) is not None
+
+        def _full_logits_cb() -> np.ndarray | None:
+            if not (has_cold and callable(comp_full)):
+                return None
+            # Pass unpenalized raw pruned logits so hot tokens are penalized exactly once.
+            full = comp_full(_raw_f32_row(), row_idx=row_idx, hf_2d=hf_2d)
+            if full is not None and penalties:
+                full, _ = apply_loop_breaker_penalties_1d(full, penalties)
+            return full
+
+        def _full_cand_cb(cids: np.ndarray) -> np.ndarray | None:
+            if not (has_cold and callable(comp_cand)):
+                return None
+            # Pass unpenalized raw pruned logits so hot tokens are penalized exactly once.
+            out_c = comp_cand(cids, _raw_f32_row(), row_idx=row_idx, hf_2d=hf_2d)
+            if out_c is not None and penalties:
+                out_c = np.array(out_c, copy=True)
+                for idx_c, cid in enumerate(cids):
+                    p_val = penalties.get(int(cid))
+                    if p_val is not None:
+                        out_c[idx_c] -= float(p_val)
+            return out_c
+
+        picked_orig, _ = grammar.pick_valid_token(
+            matcher,
+            row_getter,
+            top1_new,
+            temperature=st.req.temperature,
+            top_p=st.req.top_p,
+            rng=st.rng,
+            fallback_to_full_vocab=has_cold,
+            full_logits_1d=_full_logits_cb if has_cold else None,
+            full_candidate_logits_fn=_full_cand_cb if has_cold else None,
+        )
+        return int(picked_orig)
+
+    def _advance_channel_and_check_stop(
+        self,
+        st: "GptOssRollingSlotBackend._SlotState",
+        orig_id: int,
+    ) -> bool:
+        if not self._has_harmony_channels:
+            return orig_id in self._final_stop_token_ids
+        if not st.in_final_channel:
+            fseq = self._final_channel_seq
+            n_f = len(fseq)
+            if n_f > 0 and orig_id == fseq[-1] and len(st.gen_toks) >= n_f:
+                if tuple(st.gen_toks[-n_f:]) == fseq:
+                    st.in_final_channel = True
+        if orig_id in self._analysis_stop_token_ids:
+            return True
+        if st.in_final_channel and orig_id == self._end_token_id:
+            return True
+        return False
+
+    def _consume_token(
+        self,
+        st: "GptOssRollingSlotBackend._SlotState",
+        orig_id: int,
+        *,
+        is_first_step: bool = False,
+    ) -> SlotStepOutput:
+        emitted: list[int] = []
+        if is_first_step and st.req.upfront_tokens and not st.upfront_emitted:
+            emitted.extend(int(t) for t in st.req.upfront_tokens)
+            st.upfront_emitted = True
+
+        g = st.req.grammar
+        m = st.req.matcher
+
+        if g is None:
+            if self._has_harmony_channels:
+                st.gen_toks.append(int(orig_id))
+                should_stop = self._advance_channel_and_check_stop(st, int(orig_id))
+                if should_stop:
+                    st.gen_toks.pop()
+                    st.done = True
+                    st.finish_reason = "stop"
+                else:
+                    st.last_tok = int(orig_id)
+                    st.pending_input.append(int(orig_id))
+                    emitted.append(int(orig_id))
+                    if self._is_catastrophic_loop(st.gen_toks):
+                        st.done = True
+                        st.finish_reason = "length"
+                    elif len(st.gen_toks) >= st.req.max_tokens:
+                        st.done = True
+                        st.finish_reason = "length"
+            else:
+                if int(orig_id) in self._final_stop_token_ids:
+                    st.done = True
+                    st.finish_reason = "stop"
+                else:
+                    st.gen_toks.append(int(orig_id))
+                    st.last_tok = int(orig_id)
+                    st.pending_input.append(int(orig_id))
+                    emitted.append(int(orig_id))
+                    if self._is_catastrophic_loop(st.gen_toks):
+                        st.done = True
+                        st.finish_reason = "length"
+                    elif len(st.gen_toks) >= st.req.max_tokens:
+                        st.done = True
+                        st.finish_reason = "length"
+        else:
+            ok = bool(m.consume_token(int(orig_id)))
+            if not ok:
                 st.done = True
-                st.finish_reason = "length"
+                st.finish_reason = "stop"
+            else:
+                if int(orig_id) in self._final_stop_token_ids:
+                    st.done = True
+                    st.finish_reason = "stop"
+                else:
+                    st.gen_toks.append(int(orig_id))
+                    st.last_tok = int(orig_id)
+                    emitted.append(int(orig_id))
+                    if m.is_stopped():
+                        st.done = True
+                        st.finish_reason = "stop"
+                    elif self._is_catastrophic_loop(st.gen_toks):
+                        st.done = True
+                        st.finish_reason = "length"
+                    elif len(st.gen_toks) >= st.req.max_tokens:
+                        st.done = True
+                        st.finish_reason = "length"
+                    else:
+                        ff, st.finish_reason = _consume_forced(
+                            m, st.req.max_tokens - len(st.gen_toks), self._final_stop_token_ids
+                        )
+                        st.gen_toks.extend(ff)
+                        emitted.extend(ff)
+                        st.last_tok = st.gen_toks[-1]
+                        st.done = st.finish_reason is not None
+                        if not st.done:
+                            st.pending_input.append(int(orig_id))
+                            st.pending_input.extend(ff)
+
+        # Harmony starts inside analysis. Hide the transition tokens and
+        # restart UTF-8 delta tracking when the final answer actually begins.
+        ids = st.gen_toks
+        reasoning = False
+        if self._has_harmony_channels and not st.req.extra.get("started_in_final"):
+            if st.in_final_channel:
+                if st.answer_start is None:
+                    st.answer_start = len(ids)
+                    st.emitted_chars = 0
+                ids = ids[st.answer_start:]
+            else:
+                reasoning = True
+                if st.analysis_end is None and orig_id in (self._end_token_id, self._final_channel_seq[0]):
+                    st.analysis_end = max(0, len(ids) - 1)
+                ids = ids[:st.analysis_end]
         delta_txt, st.emitted_chars = flush_utf8_delta(
-            self._decode_ids,
-            st.gen_toks,
-            st.emitted_chars,
-            final=st.done,
+            self._decode_ids, ids, st.emitted_chars, final=st.done or (reasoning and st.analysis_end is not None),
         )
         return SlotStepOutput(
-            delta_text=delta_txt,
-            token_ids=emitted,
+            delta_text="" if reasoning else delta_txt,
+            reasoning_text=delta_txt if reasoning else "",
+            token_ids=tuple(emitted),
             done=st.done,
             finish_reason=st.finish_reason,
             prompt_tokens=st.req.prompt_tokens,
             completion_tokens=len(st.gen_toks),
-            reused_tokens=st.reused_tokens if len(st.gen_toks) <= 1 else 0,
+            reused_tokens=st.reused_tokens if is_first_step else 0,
         )
+
+    def _sample_single(
+        self,
+        st: "GptOssRollingSlotBackend._SlotState",
+        logits: Any,
+        *,
+        row_idx: int = 0,
+        is_first_step: bool = False,
+    ) -> SlotStepOutput:
+        orig_id = self._pick_token_from_row(st, logits, row_idx=row_idx)
+        return self._consume_token(st, orig_id, is_first_step=is_first_step)
 
     def prepare_request(
         self,
@@ -2274,20 +2828,86 @@ class GptOssRollingSlotBackend:
     ) -> PreparedStreamRequest:
         if int(max_tokens) < 0:
             raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
-        prompt_ids = _encode_messages_for_rolling(self.engine, messages, kwargs=kwargs, tok_lock=self._tok_lock)
+        if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
+            raise ValueError(f"Invalid temperature={temperature!r}")
+        if not math.isfinite(float(top_p)) or not (0.0 < float(top_p) <= 1.0):
+            raise ValueError(f"Invalid top_p={top_p!r}")
+
+        system_prompt = kwargs.get("system_prompt")
+        use_chat_template = bool(kwargs.get("use_chat_template", True))
+        json_schema = kwargs.get("json_schema")
+        whitespace_flexible = kwargs.get("whitespace_flexible")
+        max_whitespace_run = kwargs.get("max_whitespace_run")
+
+        raw_effort = kwargs.get("reasoning_effort")
+        if raw_effort is not None:
+            reasoning_effort = str(raw_effort).strip().lower()
+        elif json_schema is not None:
+            reasoning_effort = "skip"
+        elif kwargs.get("enable_thinking") is False:
+            reasoning_effort = "skip"
+        else:
+            reasoning_effort = "low"
+
+        prompt_ids: list[int] | None = None
+        enc_prompts = getattr(self.engine, "encode_prompts", None)
+        if callable(enc_prompts):
+            with self._tok_lock:
+                try:
+                    batch = enc_prompts(
+                        [messages],
+                        system_prompt=system_prompt,
+                        use_chat_template=use_chat_template,
+                        reasoning_effort=reasoning_effort,
+                    )
+                    if batch:
+                        prompt_ids = [int(t) for t in batch[0]]
+                except TypeError:
+                    prompt_ids = None
+        if prompt_ids is None:
+            prompt_ids = _encode_messages_for_rolling(
+                self.engine, messages, kwargs=kwargs, tok_lock=self._tok_lock
+            )
         if not prompt_ids:
             prompt_ids = [self._bos_id]
-        extra: dict[str, Any] = {}
+
+        grammar = None
+        matcher = None
+        upfront: list[int] = []
+        if json_schema is not None and callable(getattr(self.engine, "get_grammar", None)):
+            with self._tok_lock:
+                grammar = self.engine.get_grammar(
+                    json_schema,
+                    whitespace_flexible=whitespace_flexible,
+                    max_whitespace_run=max_whitespace_run,
+                )
+                matcher, upfront = _rolling_matcher(grammar, max_tokens)
+
+        raw_prompt_len = len(prompt_ids)
+        full_prompt = prompt_ids + upfront
+        started_in_final = bool(
+            (not use_chat_template and isinstance(messages, str))
+            or reasoning_effort in ("skip", "none")
+            or json_schema is not None
+        )
+        extra: dict[str, Any] = {"started_in_final": started_in_final}
         raw_sid = kwargs.get("session_id")
         if isinstance(raw_sid, str) and raw_sid.strip():
             extra["session_id"] = raw_sid.strip()
+        rf_key = _extract_radixflow_prefix_key(full_prompt, self.engine, extra=kwargs)
+        if rf_key:
+            extra["radixflow_prefix_key"] = rf_key
+
         return PreparedStreamRequest(
-            prompt_ids=prompt_ids,
+            prompt_ids=full_prompt,
             max_tokens=int(max_tokens),
             temperature=float(temperature),
             top_p=float(top_p),
             seed=int(seed),
-            prompt_tokens=len(prompt_ids),
+            prompt_tokens=raw_prompt_len,
+            grammar=grammar,
+            matcher=matcher,
+            upfront_tokens=upfront,
             extra=extra,
         )
 
@@ -2295,39 +2915,203 @@ class GptOssRollingSlotBackend:
         self,
         slot_requests: Sequence[tuple[int, PreparedStreamRequest]],
     ) -> dict[int, SlotStepOutput]:
+        if not slot_requests:
+            return {}
+        if self._batch_cache is not None:
+            self._unpack_batch_cache_to_private()
+
         out: dict[int, SlotStepOutput] = {}
+        can_use_tree = (
+            callable(getattr(self.engine, "_prepare_b1_cache_with_tree", None))
+            and callable(getattr(self.engine, "_can_use_prefix_tree", None))
+            and bool(self.engine._can_use_prefix_tree())
+        )
         for sid, req in slot_requests:
-            st = _GenericSlotState(req=req, rng=np.random.default_rng(req.seed))
-            self._slots[sid] = st
-            if req.max_tokens <= 0:
+            sid_i = int(sid)
+            init_toks = list(req.upfront_tokens[: req.max_tokens]) if (req.max_tokens > 0 and req.upfront_tokens) else []
+            st = GptOssRollingSlotBackend._SlotState(
+                req=req,
+                gen_toks=init_toks,
+                rng=np.random.default_rng(req.seed),
+                in_final_channel=bool(req.extra.get("started_in_final", False)),
+                prompt_ids_full=list(req.prompt_ids),
+            )
+            self._slots[sid_i] = st
+            if reason := _upfront_finish(req):
                 st.done = True
-                st.finish_reason = "length"
-                out[sid] = SlotStepOutput(done=True, finish_reason="length", prompt_tokens=req.prompt_tokens)
+                st.finish_reason = reason
+                delta_txt, st.emitted_chars = flush_utf8_delta(
+                    self._decode_ids, st.gen_toks, st.emitted_chars, final=True
+                )
+                out[sid_i] = SlotStepOutput(
+                    delta_text=delta_txt,
+                    token_ids=tuple(st.gen_toks),
+                    done=True,
+                    finish_reason=st.finish_reason,
+                    prompt_tokens=req.prompt_tokens,
+                    completion_tokens=len(st.gen_toks),
+                )
                 continue
+
             need_len = max(self._cap, len(req.prompt_ids) + req.max_tokens + 16)
-            st.private_cache = self.model.make_b1_cache(need_len)
-            logits = self.model.forward_b1(req.prompt_ids, st.private_cache, last_only=True)
+            if can_use_tree:
+                c1, prefix_len, hit = self.engine._prepare_b1_cache_with_tree(
+                    req.prompt_ids,
+                    max_full_len=need_len,
+                    sightings=1,
+                )
+                st.private_cache = c1
+                st.reused_tokens = int(prefix_len) if hit else 0
+                suf = list(req.prompt_ids[prefix_len:])
+            else:
+                st.private_cache = self.model.make_b1_cache(need_len)
+                suf = list(req.prompt_ids)
+
+            logits = self._call_forward_b1(suf, st.private_cache)
             st.offset = len(req.prompt_ids)
-            out[sid] = self._sample_single(st, logits)
+            out[sid_i] = self._sample_single(st, logits, row_idx=0, is_first_step=True)
         return out
 
     def decode_step_slots(self, active_slot_ids: Sequence[int]) -> dict[int, SlotStepOutput]:
+        live_sids = [
+            int(sid)
+            for sid in active_slot_ids
+            if int(sid) in self._slots and not self._slots[int(sid)].done
+        ]
+        if not live_sids:
+            return {}
+        live_set = set(live_sids)
+
+        # Reconcile any existing batch cache against current live slots & capacity.
+        if self._batch_cache is not None:
+            bc = self._batch_cache
+            need_repack = (
+                int(bc["suf_max"]) + int(bc["dec_cnt"]) + 1 > int(bc["cap_full"])
+                or any(
+                    sid not in self._batch_slot_ids
+                    and len(self._slots[sid].pending_input) <= 1
+                    and self._slots[sid].private_cache is not None
+                    and not self._is_qcache(self._slots[sid].private_cache)
+                    for sid in live_sids
+                )
+            )
+            if need_repack:
+                self._unpack_batch_cache_to_private(
+                    drop_sids={sid for sid in self._batch_slot_ids if sid not in live_set}
+                )
+            else:
+                keep_pairs = [
+                    (i, sid)
+                    for i, sid in enumerate(self._batch_slot_ids)
+                    if sid in live_set and len(self._slots[sid].pending_input) <= 1
+                ]
+                if len(keep_pairs) <= 1:
+                    self._unpack_batch_cache_to_private(
+                        drop_sids={sid for sid in self._batch_slot_ids if sid not in live_set}
+                    )
+                else:
+                    for i, sid in enumerate(self._batch_slot_ids):
+                        if sid in live_set and len(self._slots[sid].pending_input) > 1:
+                            st = self._slots[sid]
+                            max_rem = max(1, st.req.max_tokens - len(st.gen_toks))
+                            st.private_cache = self.model.extract_b1_cache(bc, i, max_rem)
+                    if len(keep_pairs) < len(self._batch_slot_ids):
+                        self.model.compact_batch_cache(bc, [i for i, _ in keep_pairs])
+                        self._batch_slot_ids = [sid for _, sid in keep_pairs]
+
+        # Admit into Hydragen v2 batched decode when >= max(2, max_slots // 4) eligible FP16 slots are active.
+        if self._batch_cache is None and self._batching_enabled():
+            batchable = [
+                sid
+                for sid in live_sids
+                if self._slots[sid].private_cache is not None
+                and isinstance(self._slots[sid].private_cache, list)
+                and not self._is_qcache(self._slots[sid].private_cache)
+                and len(self._slots[sid].pending_input) <= 1
+            ]
+            if len(batchable) >= max(2, self._refill_min):
+                self._pack_slots_into_batch_cache(batchable)
+
         out: dict[int, SlotStepOutput] = {}
-        for sid in active_slot_ids:
-            st = self._slots.get(int(sid))
+        stepped_batched: set[int] = set()
+
+        if self._batch_cache is not None and self._batch_slot_ids:
+            import mlx.core as mx
+
+            b_sids = list(self._batch_slot_ids)
+            toks_list: list[int] = []
+            for sid in b_sids:
+                st = self._slots[sid]
+                if st.pending_input:
+                    toks_list.append(int(st.pending_input.pop(0)))
+                else:
+                    toks_list.append(int(st.last_tok))
+            logits_2d = self.model.decode_step_batch(
+                mx.array(toks_list, dtype=mx.int32), self._batch_cache
+            )
+            self.batch_decode_steps_total += 1
+
+            # Single GPU sync for argmax across all B slots when greedy / grammar fast-check applies.
+            can_batch_am = not isinstance(logits_2d, np.ndarray)
+            am_list: list[int] | None = None
+            if can_batch_am:
+                am_mx = mx.argmax(logits_2d, axis=-1)
+                mx.eval(am_mx)  # guard: allow-eval
+                am_list = [int(v) for v in am_mx.tolist()]
+
+            for r, sid in enumerate(b_sids):
+                st = self._slots[sid]
+                st.offset += 1
+                pre_am = am_list[r] if am_list is not None else None
+                orig_id = self._pick_token_from_row(st, logits_2d[r], row_idx=r, precomputed_argmax=pre_am)
+                out[sid] = self._consume_token(st, orig_id, is_first_step=False)
+                stepped_batched.add(sid)
+            self._reconcile_batch_after_step()
+
+        # Fallback B=1 / q4_quarot / multi-token FF queue / mock slots via forward_b1.
+        for sid in live_sids:
+            if sid in stepped_batched:
+                continue
+            st = self._slots.get(sid)
             if st is None or st.done or st.private_cache is None:
                 continue
-            logits = self.model.forward_b1([st.last_tok], st.private_cache, last_only=True)
-            st.offset += 1
-            out[int(sid)] = self._sample_single(st, logits)
+            if st.pending_input:
+                feed = list(st.pending_input)
+                st.pending_input.clear()
+            else:
+                feed = [int(st.last_tok)]
+            logits = self._call_forward_b1(feed, st.private_cache)
+            st.offset += len(feed)
+            self.b1_decode_steps_total += 1
+            out[sid] = self._sample_single(st, logits, row_idx=0, is_first_step=False)
         return out
 
     def release_slot(self, slot_id: int) -> None:
-        st = self._slots.pop(int(slot_id), None)
+        sid = int(slot_id)
+        if self._batch_cache is not None and sid in self._batch_slot_ids:
+            bc = self._batch_cache
+            keep_pairs = [(i, s) for i, s in enumerate(self._batch_slot_ids) if s != sid]
+            if len(keep_pairs) == 0:
+                self._batch_cache = None
+                self._batch_slot_ids = []
+            elif len(keep_pairs) == 1:
+                local_i, rem_sid = keep_pairs[0]
+                rem_st = self._slots.get(rem_sid)
+                if rem_st is not None and not rem_st.done:
+                    max_rem = max(1, rem_st.req.max_tokens - len(rem_st.gen_toks))
+                    rem_st.private_cache = self.model.extract_b1_cache(bc, local_i, max_rem)
+                self._batch_cache = None
+                self._batch_slot_ids = []
+            else:
+                self.model.compact_batch_cache(bc, [i for i, _ in keep_pairs])
+                self._batch_slot_ids = [s for _, s in keep_pairs]
+        st = self._slots.pop(sid, None)
         if st is not None:
             st.private_cache = None
 
     def reset_cache(self) -> None:
+        self._batch_cache = None
+        self._batch_slot_ids = []
         for st in self._slots.values():
             st.private_cache = None
         self._slots.clear()
@@ -2360,14 +3144,9 @@ class StreamingGeneratorSlotBackend:
         kwargs: Mapping[str, Any],
     ) -> PreparedStreamRequest:
         call_kw = dict(kwargs)
-        call_kw.update(
-            {
-                "max_tokens": int(max_tokens),
-                "temperature": float(temperature),
-                "top_p": float(top_p),
-                "seed": int(seed),
-            }
-        )
+        call_kw.setdefault("_requested_options", list(kwargs))
+        call_kw.update(max_tokens=int(max_tokens), temperature=float(temperature), top_p=float(top_p), seed=int(seed))
+        call_kw = checked_kwargs(self.engine.generate_chat_stream, call_kw)
         raw_len = len(messages) if isinstance(messages, str) else sum(len(str(m.get("content", ""))) for m in messages)
         return PreparedStreamRequest(
             prompt_ids=[0] * max(1, min(raw_len, 16)),
@@ -2882,6 +3661,54 @@ class ContinuousStreamingDispatcher:
             if self._closed:
                 raise RuntimeError("ContinuousStreamingDispatcher is closed")
 
+        cancel = kwargs.pop("_cancel_event", None)
+        check_requirements(kwargs)
+        backend = self.backend
+        resolve = getattr(self.engine, "resolve_serving_reasoning", None)
+        if isinstance(backend, GptOssRollingSlotBackend) and callable(resolve):
+            opts = dict(kwargs, max_tokens=max_tokens, temperature=temperature, top_p=top_p, seed=seed)
+            effort, budget = resolve(opts)
+            if budget:
+                # In-process adapters need the same native two-pass policy as workers.
+                call_kw = checked_kwargs(self.engine.generate_batch, opts)
+                ticket = self.admission.try_admit(label="buffered_reasoning")
+                try:
+                    with self._engine_lock:
+                        result = self.engine.generate_batch([messages], **call_kw)
+                    return iter((buffered_chunk(result.items[0]),))
+                finally:
+                    ticket.release()
+            kwargs["reasoning_effort"] = effort
+            kwargs.pop("thinking_budget_tokens", None)
+            kwargs.pop("reasoning_budget", None)
+        if not isinstance(backend, StreamingGeneratorSlotBackend):
+            kwargs.pop("_requested_options", None)
+        if isinstance(backend, (Gemma4RollingSlotBackend, GptOssRollingSlotBackend,
+                                Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
+            for key in ("stop", "top_k", "repetition_penalty", "reasoning_budget", "thinking_budget_tokens",
+                        "answer_max_tokens", "preserve_thinking", "batch_size", "tools"):
+                if kwargs.get(key) is not None:
+                    raise ValueError(f"{type(backend).__name__} does not support {key}")
+            if kwargs.get("speculative") or kwargs.get("mode") not in (None, "auto", "gpu"):
+                raise ValueError("Rolling streams require a compatible GPU mode and no speculative drafting")
+            if isinstance(backend, Gemma4RollingSlotBackend) and kwargs.get("enable_thinking"):
+                raise ValueError("Gemma rolling streams cannot separate thinking from the answer. Use stream=false.")
+            if isinstance(backend, (Qwen3RollingSlotBackend, Qwen4RollingSlotBackend)):
+                if kwargs.get("json_schema") is not None or kwargs.get("enable_thinking"):
+                    raise ValueError("Qwen slot streaming does not support json_schema or thinking")
+            if kwargs.get("reasoning_effort") is not None and not isinstance(backend, GptOssRollingSlotBackend):
+                raise ValueError("Rolling stream does not support reasoning_effort")
+            if isinstance(backend, GptOssRollingSlotBackend) and kwargs.get("reasoning_effort") not in (
+                None, "skip", "none", "low", "medium", "high"
+            ):
+                raise ValueError("Unsupported GPT-OSS rolling reasoning_effort")
+            if isinstance(backend, GptOssRollingSlotBackend) and kwargs.get("json_schema") is not None and (
+                kwargs.get("enable_thinking") or kwargs.get("reasoning_effort") not in (None, "none", "skip")
+            ):
+                raise ValueError("GPT-OSS rolling streams cannot combine thinking with json_schema")
+            if kwargs.get("compact") is True:
+                kwargs["whitespace_flexible"] = False
+
         ticket = self.admission.try_admit(label="rolling_sse_stream")
         try:
             prepared = self.backend.prepare_request(
@@ -2892,6 +3719,10 @@ class ContinuousStreamingDispatcher:
                 seed=int(seed),
                 kwargs=kwargs,
             )
+            if kwargs.get("json_schema") is not None and isinstance(
+                backend, (Gemma4RollingSlotBackend, GptOssRollingSlotBackend)
+            ) and (prepared.grammar is None or prepared.matcher is None):
+                raise ValueError("Rolling stream failed to attach json_schema grammar")
         except BaseException:
             ticket.release()
             raise
@@ -2912,16 +3743,20 @@ class ContinuousStreamingDispatcher:
                 prepared=prepared,
                 ticket=ticket,
                 prefix_key=rf_key,
+                cancelled=cancel if cancel is not None else threading.Event(),
             )
             self._pending.append(req)
             self._cv.notify_all()
 
-        return self._iter_request_chunks(req)
+        it = self._iter_request_chunks(req)
+        next(it)  # Enter the cleanup scope even if the caller closes before reading.
+        return it
 
     def _iter_request_chunks(self, req: _StreamRequest) -> Iterator[dict[str, Any]]:
         try:
+            yield {}
             while True:
-                item = req.out_queue.get()
+                item = receive_chunk(req.out_queue, cancel=req.cancelled)
                 if item is _STREAM_EOF:
                     break
                 if isinstance(item, BaseException):
@@ -2942,8 +3777,20 @@ class ContinuousStreamingDispatcher:
                 removed_from_pending = True
             self._cv.notify_all()
         if removed_from_pending:
-            req.slot_released.set()
-            req.ticket.release()
+            self._release_slot(None, req)
+        elif threading.current_thread() is not self._worker:
+            # The IPC worker must not acknowledge cancellation while a GPU step
+            # still owns the slot. The parent enforces its usual teardown timeout.
+            req.slot_released.wait()
+
+    def _release_slot(self, sid: int | None, req: _StreamRequest) -> None:
+        if sid is not None:
+            try:
+                self.backend.release_slot(sid)
+            except Exception:
+                pass
+        req.ticket.release()
+        req.slot_released.set()
 
     def _finish_slot_locked(
         self,
@@ -2966,7 +3813,6 @@ class ContinuousStreamingDispatcher:
         if error is not None:
             req.out_queue.put(error)
         req.out_queue.put(_STREAM_EOF)
-        req.slot_released.set()
 
     def _reap_cancelled_slots(self) -> list[tuple[int, _StreamRequest]]:
         reaped: list[tuple[int, _StreamRequest]] = []
@@ -2990,14 +3836,7 @@ class ContinuousStreamingDispatcher:
                 reaped.append((sid, req))
 
         for sid, req in reaped:
-            if sid >= 0:
-                try:
-                    self.backend.release_slot(sid)
-                except Exception:
-                    pass
-            else:
-                req.slot_released.set()
-            req.ticket.release()
+            self._release_slot(sid if sid >= 0 else None, req)
         return reaped
 
     def _emit_step_outputs(
@@ -3054,11 +3893,7 @@ class ContinuousStreamingDispatcher:
                         self._finish_slot_locked(sid, req, cancelled=was_cancelled)
                 self._cv.notify_all()
             for sid, req, _ in completed:
-                try:
-                    self.backend.release_slot(sid)
-                except Exception:
-                    pass
-                req.ticket.release()
+                self._release_slot(sid, req)
 
     def _worker_loop(self) -> None:
         was_busy = False
@@ -3084,12 +3919,15 @@ class ContinuousStreamingDispatcher:
                 # (with RadixFlow state-ready traversal when enabled or explicit prefix keys present).
                 waiting_for_external_producer = False
                 if self._pending and self._free_slots and not self._closed:
-                    live_pending = [r for r in self._pending if not r.cancelled.is_set()]
-                    dead_pending = [r for r in self._pending if r.cancelled.is_set()]
-                    for dead in dead_pending:
-                        dead.finished = True
-                        self._cancelled_total += 1
-                        dead.slot_released.set()
+                    live_pending = []
+                    for req in self._pending:
+                        # External cancellation can race this partition.
+                        if req.cancelled.is_set():
+                            req.finished = True
+                            self._cancelled_total += 1
+                            dead_pending.append(req)
+                        else:
+                            live_pending.append(req)
 
                     ext_inflight: set[str] = set()
                     ext_fn = getattr(self.backend, "inflight_prefix_keys", None)
@@ -3161,11 +3999,10 @@ class ContinuousStreamingDispatcher:
                     active_pairs = sorted(self._active.items(), key=lambda kv: kv[0])
                 elif waiting_for_external_producer and not admit_pairs and not self._active and not self._closed:
                     self._cv.wait(timeout=0.005)
-                    continue
 
             # Release SALT tickets for dropped pending requests outside `self._cv` to preserve lock ordering.
             for dead in dead_pending:
-                dead.ticket.release()
+                self._release_slot(None, dead)
 
             # Step A: Prefill newly admitted length-compatible group (emits token 0 immediately).
             if admit_pairs:
@@ -3230,16 +4067,12 @@ class ContinuousStreamingDispatcher:
 
     def _fail_slots(self, pairs: Sequence[tuple[int, _StreamRequest]], exc: BaseException) -> None:
         with self._cv:
-            for sid, req in pairs:
-                if self._active.get(sid) is req:
-                    self._finish_slot_locked(sid, req, cancelled=False, error=exc)
+            active = [(sid, req) for sid, req in pairs if self._active.get(sid) is req]
+            for sid, req in active:
+                self._finish_slot_locked(sid, req, cancelled=False, error=exc)
             self._cv.notify_all()
-        for sid, req in pairs:
-            try:
-                self.backend.release_slot(sid)
-            except Exception:
-                pass
-            req.ticket.release()
+        for sid, req in active:
+            self._release_slot(sid, req)
 
     def reset_backend_cache(self) -> None:
         """Release backend KV cache buffers when idle (used by ``IdleEvictionManager``)."""
@@ -3260,14 +4093,13 @@ class ContinuousStreamingDispatcher:
                 req.finished = True
                 req.out_queue.put(RuntimeError("ContinuousStreamingDispatcher closed"))
                 req.out_queue.put(_STREAM_EOF)
-                req.slot_released.set()
             for sid, req in list(self._active.items()):
                 req.cancelled.set()
                 active_drop.append((sid, req))
             self._cv.notify_all()
 
         for req in pending_drop:
-            req.ticket.release()
+            self._release_slot(None, req)
 
         self._worker.join(timeout=timeout)
         with self._engine_lock:
@@ -3348,8 +4180,10 @@ class _SubprocessStreamDispatcher:
 
         def _iter_guarded() -> Iterator[dict[str, Any]]:
             completed = False
-            inner = self.engine.generate_chat_stream(messages, **kwargs)
+            inner = None
             try:
+                yield {}
+                inner = self.engine.generate_chat_stream(messages, **kwargs)
                 yield from inner
                 completed = True
             finally:
@@ -3366,7 +4200,9 @@ class _SubprocessStreamDispatcher:
                         self._cancelled_total += 1
                 ticket.release()
 
-        return _iter_guarded()
+        it = _iter_guarded()
+        next(it)  # Ensure close() before first output releases the ticket.
+        return it
 
     def stats(self) -> dict[str, Any]:
         in_flight = self.admission.in_flight
@@ -3390,6 +4226,9 @@ class _SubprocessStreamDispatcher:
             self._closed = True
 
 
+_DEFAULT_MEMORY_GUARD: Any = object()
+
+
 class RollingOpenAIChatAdapter(OpenAIChatAdapter):
     """``OpenAIChatAdapter`` wired to ``ContinuousStreamingDispatcher`` + SALT 429 admission.
 
@@ -3411,7 +4250,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
         per_stream_mem_gib: float = 0.0,
         retry_after_sec: int = DEFAULT_RETRY_AFTER_SEC,
         free_mem_reader: Callable[[], float | None] | None = None,
-        memory_guard: DeviceMemoryGuard | None = None,
+        memory_guard: DeviceMemoryGuard | None = _DEFAULT_MEMORY_GUARD,
         model_name: str | None = None,
         owned_by: str = "local",
         extra_key: str = "fast_chat",
@@ -3439,14 +4278,26 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
             prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
             include_agx_telemetry=include_agx_telemetry,
         )
-        if dispatcher is not None:
-            self.dispatcher: Any = dispatcher
-        elif (
+        use_subproc_dispatcher = (
             backend is None
             and _has_lifecycle_api(engine)
             and not _has_inprocess_slot_model(engine)
             and callable(getattr(engine, "generate_chat_stream", None))
-        ):
+        )
+        if memory_guard is _DEFAULT_MEMORY_GUARD:
+            if use_subproc_dispatcher or dispatcher is not None:
+                eff_memory_guard: DeviceMemoryGuard | None = None
+            else:
+                eff_memory_guard = DeviceMemoryGuard()
+                try:
+                    eff_memory_guard.arm()
+                except Exception:
+                    pass
+        else:
+            eff_memory_guard = memory_guard
+        if dispatcher is not None:
+            self.dispatcher: Any = dispatcher
+        elif use_subproc_dispatcher:
             self.dispatcher = _SubprocessStreamDispatcher(
                 engine,
                 max_concurrent_streams=max_concurrent_streams,
@@ -3454,7 +4305,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
                 per_stream_mem_gib=per_stream_mem_gib,
                 retry_after_sec=retry_after_sec,
                 free_mem_reader=free_mem_reader,
-                memory_guard=memory_guard,
+                memory_guard=eff_memory_guard,
             )
         else:
             self.dispatcher = ContinuousStreamingDispatcher(
@@ -3465,7 +4316,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
                 per_stream_mem_gib=per_stream_mem_gib,
                 retry_after_sec=retry_after_sec,
                 free_mem_reader=free_mem_reader,
-                memory_guard=memory_guard,
+                memory_guard=eff_memory_guard,
                 engine_lock=self.batcher._engine_lock,
             )
         if prefix_disk_dir is not None:
@@ -3629,7 +4480,7 @@ def make_rolling_chat_handler(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
-            self._send_error(500, str(exc), err_type="server_error")
+            self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
         dispatch_delete_session_http(self, adapter=adapter)

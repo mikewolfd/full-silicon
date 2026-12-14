@@ -1578,14 +1578,15 @@ def test_vpack_v3_unbiased_rabitq_pq4d_and_e8_compat_calibration_and_parity(tmp_
         f"Expected >= 2.5x RMSE cut on unbiased pq4d_c16, got {rmse_pq_leg:.5f} -> {rmse_pq_unb:.5f}"
     )
 
-    # Exact mathematical identity: unbiased score == q_const + b_d + s_d * <q_rot, d_hat>
+    # Exact mathematical identity: unbiased stock (alpha=1) score == q_const + b_d + s_d * <q_rot, d_hat>
+    sc_pq_unb_stock = idx_pq.score_dense(queries, use_metal=False, query_cone_proj="off")
     d_hat_pq = idx_pq.codebook_f32[unpack_nibbles_u32(idx_pq.codes_u32)].reshape(512, dim)
     ref_pq_unb = (
         q_const[:, None]
         + idx_pq.scale_bias_f16[:, 1].astype(np.float32)[None, :]
         + (q_rot @ d_hat_pq.T) * idx_pq.scale_bias_f16[:, 0].astype(np.float32)[None, :]
     ).astype(np.float32)
-    assert float(np.max(np.abs(sc_pq_unb - ref_pq_unb))) <= 1e-5
+    assert float(np.max(np.abs(sc_pq_unb_stock - ref_pq_unb))) <= 1e-5
 
     # 3. Strict backward compatibility: legacy `.vpack v3` `pq4d_c16` file WITHOUT `scale_bias_f16`
     pq_vp = tmp_path / "pq4d_unbiased.vpack"
@@ -1602,7 +1603,7 @@ def test_vpack_v3_unbiased_rabitq_pq4d_and_e8_compat_calibration_and_parity(tmp_
     with open_vpack_v3(legacy_pq_vp) as h_leg:
         assert "scale_bias_f16" not in h_leg.header["sections"]
         assert h_leg.index.scale_bias_f16 is None
-        sc_leg_cpu = h_leg.index.score_dense(queries, use_metal=False)
+        sc_leg_cpu = h_leg.index.score_dense(queries, use_metal=False, query_cone_proj="off")
         np.testing.assert_allclose(sc_leg_cpu, sc_pq_leg, atol=1e-6)
         if metal_available():
             # Verify BOTH Q=1 and Q-tiled Metal paths preserve legacy unscaled scoring

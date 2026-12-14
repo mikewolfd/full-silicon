@@ -15,6 +15,7 @@ import numpy as np
 
 from fast_shared._codec_trace import engine_trace
 from fast_shared.gdn_kernels import normalize_gdn_state_mode
+from fast_shared.grammar import gather_topk_stats_mlx
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
 from fast_shared.prefix_tree import (
     ROOT_KEY,
@@ -106,6 +107,17 @@ class _ActivePass:
     top_p: float
     loop_abort: bool
     collect_telemetry: bool
+
+
+def _slot_loop_abort(slot: _SlotState, base_loop_abort: bool) -> bool:
+    """Disable loop-abort per unconstrained `ignore_eos=True` slot (even in mixed-schema batches)."""
+    if not base_loop_abort:
+        return False
+    if slot.helper is not None:
+        return True
+    if slot.think_close_id is not None:
+        return slot.stop_ids != frozenset((slot.think_close_id,))
+    return bool(slot.stop_ids)
 
 
 def _default_b_slots(host_gib: float) -> int:
@@ -781,7 +793,7 @@ class FastQwen4RollingEngine:
             temperature=run.temperature,
             top_p=run.top_p,
             stop_ids=slot.stop_ids,
-            loop_abort=run.loop_abort,
+            loop_abort=_slot_loop_abort(slot, run.loop_abort),
             telemetry=(
                 tuple(
                     dict(row) if isinstance(row, Mapping) else tuple(row)
@@ -1557,6 +1569,20 @@ class FastQwen4RollingEngine:
                     trace.error("invalid_governor_slots")
             except Exception as exc:
                 trace.error(f"governor_failed:{type(exc).__name__}")
+        elif gov is not None and eff_b_slots >= 1:
+            try:
+                eff_b_slots = max(
+                    1,
+                    int(
+                        gov.adapt(
+                            eff_b_slots,
+                            base_cache_limit_mb=256,
+                            apply_mlx=True,
+                        ).b_slots
+                    ),
+                )
+            except Exception:
+                pass
         resolve_idx = getattr(self.engine, "resolve_indexer_mode", None)
         if callable(resolve_idx):
             eff_idx_mode = resolve_idx(pass_capacity, b_slots=eff_b_slots)
@@ -1758,12 +1784,18 @@ class FastQwen4RollingEngine:
 
             doc_idx = sole.doc_index
             b1_state = self.extract_b1_state(sole.slot_id)
+            resolve_cascade = getattr(self.engine, "_resolve_cascade_drafter", None)
+            eff_suffix_drafter, preserve_sess = (
+                resolve_cascade() if callable(resolve_cascade) else (None, False)
+            )
             results[doc_idx] = run_decode_mtp(
                 self.engine,
                 b1_state,
                 draft_k=draft_k,
                 adaptive_circuit_breaker=(self.speculative in (None, "auto")),
                 ple_packed_caches=self.ple_packed_caches,
+                suffix_drafter=eff_suffix_drafter,
+                preserve_session=preserve_sess,
             )
             stats["b1_handoffs"] += 1
             stats["b1_mtp_handoffs"] += 1
@@ -2039,6 +2071,7 @@ class FastQwen4RollingEngine:
                     mixed = model.hyper_connection_mixer(
                         slot.last_streams.reshape(1, 1, -1)
                     )[:, 0, :]
+                    slot_la = _slot_loop_abort(slot, loop_abort)
                     picked, step_tel = self.engine._choose(
                         mixed[0],
                         slot.output_ids,
@@ -2048,12 +2081,12 @@ class FastQwen4RollingEngine:
                         top_p=top_p,
                         rng=slot.rng,
                         telemetry=collect_telemetry,
-                        loop_abort=loop_abort,
+                        loop_abort=slot_la,
                     )
                     stats["head_calls"] += 1
                     stats["sampled_tokens"] += 1
                     self._apply_sampled_token(
-                        slot, picked, step_tel, loop_abort=loop_abort
+                        slot, picked, step_tel, loop_abort=slot_la
                     )
                 else:
                     streams = mx.concatenate(
@@ -2066,6 +2099,7 @@ class FastQwen4RollingEngine:
                     stats["sampled_tokens"] += m_samp
                     batch_argmax_host: list[int] | None = None
                     batch_stats_host: list[list[float]] | None = None
+                    batch_topk_stats: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
                     if collect_telemetry:
                         tile_idxs = []
                         tile_stats = []
@@ -2105,31 +2139,52 @@ class FastQwen4RollingEngine:
                         )
                         mx.eval(batch_argmax_mx)  # guard: allow-eval
                         batch_argmax_host = [int(v) for v in batch_argmax_mx.tolist()]
+                    elif top_p < 1.0:
+                        batch_topk_stats = gather_topk_stats_mlx(
+                            batch_logits,
+                            temperature=temperature,
+                            top_k=128,
+                        )
                     for r, slot in enumerate(sample_slots):
+                        row_topk = (
+                            None
+                            if batch_topk_stats is None
+                            else (
+                                batch_topk_stats[0][r],
+                                batch_topk_stats[1][r],
+                                float(batch_topk_stats[2][r]),
+                            )
+                        )
+                        slot_la = _slot_loop_abort(slot, loop_abort)
+                        choose_kw: dict[str, Any] = {
+                            "temperature": temperature,
+                            "top_p": top_p,
+                            "rng": slot.rng,
+                            "telemetry": collect_telemetry,
+                            "loop_abort": slot_la,
+                            "scored_logits": batch_logits[r],
+                            "scored_argmax": (
+                                None
+                                if batch_argmax_host is None
+                                else batch_argmax_host[r]
+                            ),
+                            "scored_stats": (
+                                None
+                                if batch_stats_host is None
+                                else batch_stats_host[r]
+                            ),
+                        }
+                        if row_topk is not None:
+                            choose_kw["scored_topk"] = row_topk
                         picked, step_tel = self.engine._choose(
                             mixed[r],
                             slot.output_ids,
                             slot.helper,
                             slot.matcher,
-                            temperature=temperature,
-                            top_p=top_p,
-                            rng=slot.rng,
-                            telemetry=collect_telemetry,
-                            loop_abort=loop_abort,
-                            scored_logits=batch_logits[r],
-                            scored_argmax=(
-                                None
-                                if batch_argmax_host is None
-                                else batch_argmax_host[r]
-                            ),
-                            scored_stats=(
-                                None
-                                if batch_stats_host is None
-                                else batch_stats_host[r]
-                            ),
+                            **choose_kw,
                         )
                         self._apply_sampled_token(
-                            slot, picked, step_tel, loop_abort=loop_abort
+                            slot, picked, step_tel, loop_abort=slot_la
                         )
 
                 for slot in sample_slots:
@@ -2220,6 +2275,14 @@ class FastQwen4RollingEngine:
                     self._after_wave_hook(self)
         finally:
             self._active_pass = None
+            reclaimer = getattr(self.engine, "_wave_reclaimer", None)
+            if reclaimer is not None:
+                reclaimer.reclaim(
+                    batch_w=1,
+                    n_docs=1,
+                    clear_mlx_on_small_batch=False,
+                    mx_mod=mx,
+                )
 
         return [item for item in results if item is not None]
 
@@ -2292,6 +2355,7 @@ class FastQwen4RollingEngine:
         preserve_thinking: bool | None = True,
         collect_telemetry: bool = False,
         loop_abort: bool = True,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
         """Generate a finite batch of prompts with continuous slot refill, in input order."""
         max_tok = _validate_nonneg_int(max_tokens, "max_tokens")
@@ -2435,6 +2499,9 @@ class FastQwen4RollingEngine:
                 }
                 if max_whitespace_run is not None:
                     grammar_kw["max_whitespace_run"] = int(max_whitespace_run)
+                get_gcache = getattr(self.engine, "_get_grammar_cache", None)
+                if callable(get_gcache):
+                    grammar_kw["grammar_cache"] = get_gcache()
                 per_doc_grammar = (
                     PerDocGrammarHelper.from_schemas(
                         tok,
@@ -2452,10 +2519,11 @@ class FastQwen4RollingEngine:
                             per_doc_grammar is not None
                             and per_doc_grammar.helper_for_doc(i) is not None
                         )
-                        else self.engine.stop_ids
+                        else (frozenset() if ignore_eos else self.engine.stop_ids)
                     )
                     for i in range(n_docs)
                 ]
+                eff_loop_abort = bool(loop_abort and not (ignore_eos and not has_any_schema))
                 pass_cap = max(
                     max(len(p) + max_tok for p in encoded_prompts),
                     1,
@@ -2471,7 +2539,7 @@ class FastQwen4RollingEngine:
                     top_p=eff_top_p,
                     seed=seed,
                     collect_telemetry=collect_telemetry,
-                    loop_abort=loop_abort,
+                    loop_abort=eff_loop_abort,
                     pass_capacity=pass_cap,
                     stats=stats,
                 )
@@ -2511,7 +2579,14 @@ class FastQwen4RollingEngine:
             stats["thinking_passes"] = 1
             think_doc_indices = [i for i, flag in enumerate(think_enabled) if flag]
             p1_prompts = [encoded_prompts[i] for i in think_doc_indices]
-            p1_stop = self.engine.stop_ids | frozenset((think_close_id,))
+            p1_stops = [
+                (
+                    frozenset((think_close_id,))
+                    if (ignore_eos and resolved_schemas[i] is None)
+                    else (self.engine.stop_ids | frozenset((think_close_id,)))
+                )
+                for i in think_doc_indices
+            ]
             p1_cap = max(
                 max(len(p) + think_budget + len(think_close_ids) for p in p1_prompts),
                 1,
@@ -2521,7 +2596,7 @@ class FastQwen4RollingEngine:
                 [think_budget] * len(think_doc_indices),
                 phase="think",
                 per_doc_grammar=None,
-                stop_ids_per_doc=[p1_stop] * len(think_doc_indices),
+                stop_ids_per_doc=p1_stops,
                 think_close_id=think_close_id,
                 temperature=eff_temp,
                 top_p=eff_top_p,
@@ -2534,8 +2609,19 @@ class FastQwen4RollingEngine:
                 rng_doc_indices=think_doc_indices,
             )
 
-            # Release Pass 1 resources and clear MLX cache once before Pass 2.
-            mx.clear_cache()
+            # Release Pass 1 resources via WaveMemoryReclaimer before Pass 2.
+            reclaimer = getattr(self.engine, "_wave_reclaimer", None)
+            if reclaimer is not None:
+                reclaimer.reclaim(
+                    batch_w=max(1, min(self.b_slots, len(p1_prompts))),
+                    n_docs=len(p1_prompts),
+                    cap_full=p1_cap,
+                    prompt_tokens=sum(len(p) for p in p1_prompts),
+                    force_metal_clear=True,
+                    mx_mod=mx,
+                )
+            else:
+                mx.clear_cache()
 
             final_items: list[GenerationItem | None] = [None] * n_docs
             p2_doc_indices: list[int] = []
@@ -2621,6 +2707,9 @@ class FastQwen4RollingEngine:
                 }
                 if max_whitespace_run is not None:
                     p2_grammar_kw["max_whitespace_run"] = int(max_whitespace_run)
+                get_p2_gcache = getattr(self.engine, "_get_grammar_cache", None)
+                if callable(get_p2_gcache):
+                    p2_grammar_kw["grammar_cache"] = get_p2_gcache()
                 p2_grammar = (
                     PerDocGrammarHelper.from_schemas(
                         tok,
@@ -2638,10 +2727,11 @@ class FastQwen4RollingEngine:
                             p2_grammar is not None
                             and p2_grammar.helper_for_doc(j) is not None
                         )
-                        else self.engine.stop_ids
+                        else (frozenset() if ignore_eos else self.engine.stop_ids)
                     )
                     for j in range(len(p2_doc_indices))
                 ]
+                eff_p2_loop_abort = bool(loop_abort and not (ignore_eos and not has_p2_schema))
                 p2_cap = max(
                     max(len(p) + b for p, b in zip(p2_prompts, p2_budgets)),
                     1,
@@ -2657,7 +2747,7 @@ class FastQwen4RollingEngine:
                     top_p=eff_top_p,
                     seed=seed,
                     collect_telemetry=collect_telemetry,
-                    loop_abort=loop_abort,
+                    loop_abort=eff_p2_loop_abort,
                     pass_capacity=p2_cap,
                     stats=stats,
                     prefix_eligible_lens=p2_prefix_lens,

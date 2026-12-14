@@ -535,16 +535,13 @@ def _get_pos_qkv_kernel(head_dim: int, n_q: int, n_kv: int, k_eq_v: bool = False
     int l = (int)(b_l % (uint)L_q);
 
     uint src_slot = (K_EQ_V != 0 && slot >= (uint)(N_Q + N_KV)) ? (slot - (uint)N_KV) : slot;
-    const device bfloat* src = qkv + ((size_t)b_l * N_IN + src_slot) * D;
+    auto src = qkv + ((size_t)b_l * N_IN + src_slot) * D;
     device bfloat* dst;
-    const device bfloat* wn = nullptr;
     bool do_rope = true;
     if (slot < (uint)N_Q) {{
         dst = q_out + ((size_t)b_l * N_Q + slot) * D;
-        wn = wq;
     }} else if (slot < (uint)(N_Q + N_KV)) {{
         dst = k_out + ((size_t)b_l * N_KV + (slot - (uint)N_Q)) * D;
-        wn = wk;
     }} else {{
         dst = v_out + ((size_t)b_l * N_KV + (slot - (uint)(N_Q + N_KV))) * D;
         do_rope = false;
@@ -562,9 +559,12 @@ def _get_pos_qkv_kernel(head_dim: int, n_q: int, n_kv: int, k_eq_v: bool = False
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_rms = sg[0];
 
-    if (wn != nullptr) {{
-        x0 = x0 * inv_rms * float(wn[tid]);
-        x1 = x1 * inv_rms * float(wn[tid + HD]);
+    if (slot < (uint)N_Q) {{
+        x0 = x0 * inv_rms * float(wq[tid]);
+        x1 = x1 * inv_rms * float(wq[tid + HD]);
+    }} else if (slot < (uint)(N_Q + N_KV)) {{
+        x0 = x0 * inv_rms * float(wk[tid]);
+        x1 = x1 * inv_rms * float(wk[tid + HD]);
     }} else {{
         x0 = x0 * inv_rms;
         x1 = x1 * inv_rms;
@@ -616,7 +616,7 @@ def _get_pos_q_kernel(head_dim: int, n_q: int) -> tuple[Any, int]:
     uint lid = tid & 31;
     int l = (int)(b_l % (uint)L_q);
 
-    const device bfloat* src = q_in + ((size_t)b_l * N_Q + slot) * D;
+    auto src = q_in + ((size_t)b_l * N_Q + slot) * D;
     device bfloat* dst = q_out + ((size_t)b_l * N_Q + slot) * D;
 
     float x0 = float(src[tid]);
@@ -683,7 +683,7 @@ def _get_pos_kv_only_kernel(head_dim: int, n_kv: int, k_eq_v: bool = False) -> t
     int l = (int)(b_l % (uint)L_q);
 
     uint src_slot = (K_EQ_V != 0 && slot >= (uint)N_KV) ? (slot - (uint)N_KV) : slot;
-    const device bfloat* src = kv + ((size_t)b_l * N_IN + src_slot) * D;
+    auto src = kv + ((size_t)b_l * N_IN + src_slot) * D;
     device bfloat* dst;
     bool is_k = (slot < (uint)N_KV);
     if (is_k) {{

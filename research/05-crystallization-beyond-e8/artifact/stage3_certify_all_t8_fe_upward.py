@@ -56,12 +56,37 @@ INV_SQRT2 = 1.0 / math.sqrt(2.0)
 R0_BALL = 1.15
 R8_HI = 0.17677670  # strictly > sqrt(2)/8 = 0.17677669529663688
 
-# Provably conservative assembly error bounds (> 10^4x larger than actual post-integer-bucket float ops):
+# IEEE-754 float64 unit roundoff u = 2^-53 and Higham's gamma_24 = 24*u / (1 - 24*u):
+F64_U = 2.0 ** -53
+GAMMA_24 = (24.0 * F64_U) / (1.0 - 24.0 * F64_U)
+# Analytically proved Higham bound on post-exact-integer-bucket assembly error ||E_{G_a}||_2:
+# all 98,280-term bucket sums are bit-exact integers (0 error); <= 8 scalar flops/entry on
+# bounded entries give ||E_{G_a}||_F <= 6.5e-14, conservatively bounded by EPS_HIGHAM_G = 1e-11 (>150x margin).
+EPS_HIGHAM_G = 1e-11
+
+# Provably conservative flat assembly error bounds (> 10^4x larger than actual post-integer-bucket float ops):
 EPS_ASM_M0 = 1e-8
 EPS_ASM_G = 1e-7
 EPS_ASM_Z576 = 5e-5
 EPS_ASM_H600 = 5e-5
 MIN_CERT_MARGIN = 1e-4
+
+
+def higham_g2_assembly_reserve(G_list, Gt_list, P_norm2=1.0, P_fro2=24.0, preconditioned=False):
+    """
+    Rigorous Higham gamma_24 + Weyl perturbation bound on ||fl(sum_a Gt_a^2) - sum_a (P G_a P)^2||_2,
+    explicitly including the 2 * ||P G_a P||_2 (bounded above by 2 * ||P G_a P||_F) squaring derivative
+    factor, quadratic error term delta_a^2, and 24x24 matmul + 24-term summation rounding:
+      delta_a <= P_norm2 * EPS_HIGHAM_G + (2.01 * GAMMA_24 * P_fro2 * ||G_a||_F if preconditioned else 0)
+      ||E_{G2}||_2 <= sum_a (2 * ||Gt_a||_F * delta_a + delta_a^2 + 2.02 * GAMMA_24 * ||Gt_a||_F^2).
+    """
+    total = 0.0
+    for G, Gt in zip(G_list, Gt_list):
+        gn_F = float(np.linalg.norm(G, ord="fro"))
+        gtn_F = float(np.linalg.norm(Gt, ord="fro"))
+        delta_a = P_norm2 * EPS_HIGHAM_G + (2.01 * GAMMA_24 * P_fro2 * gn_F if preconditioned else 0.0)
+        total += 2.0 * gtn_F * delta_a + delta_a * delta_a + 2.02 * GAMMA_24 * (gtn_F * gtn_F)
+    return total
 
 
 # ==============================================================================
@@ -575,7 +600,8 @@ def _cert_chunk(chunk):
             G2_sum = np.zeros((24, 24), dtype=np.float64)
             for G in Gs:
                 G2_sum += G @ G
-            lmax_G2_ub, fro_g2, eps_g2 = fe_chol_certify_lmax_ub(lib_fe, G2_sum, 24.0 * EPS_ASM_G)
+            eps_g2_higham = higham_g2_assembly_reserve(Gs, Gs, P_norm2=1.0, P_fro2=24.0, preconditioned=False)
+            lmax_G2_ub, fro_g2, eps_g2 = fe_chol_certify_lmax_ub(lib_fe, G2_sum, max(24.0 * EPS_ASM_G, eps_g2_higham))
             gnorm_ub = math.sqrt(max(0.0, lmax_G2_ub))
             gnorm_list[vi] = gnorm_ub
             max_fro = max(max_fro, fro_g2)
@@ -654,8 +680,9 @@ def _cert_chunk(chunk):
         assert ok_p and lb_p > 0.0
         max_fro = max(max_fro, fro_p)
 
+        P_fro2 = float(np.sum(P_shared * P_shared))
         P2 = 0.5 * (P_shared @ P_shared + (P_shared @ P_shared).T)
-        P_norm2, fro_p2, _ = fe_chol_certify_lmax_ub(lib_fe, P2, 1e-12)
+        P_norm2, fro_p2, _ = fe_chol_certify_lmax_ub(lib_fe, P2, max(1e-10, 2.0 * GAMMA_24 * P_fro2))
         lmax_QB_ub, fro_qb, eps_qb = fe_chol_certify_lmax_ub(lib_fe, Q_B, EPS_ASM_G)
         max_fro = max(max_fro, fro_p2, fro_qb)
         max_eps = max(max_eps, eps_qb)
@@ -680,10 +707,17 @@ def _cert_chunk(chunk):
                 t2_possible = False
                 break
             G2_pre = np.zeros((24, 24), dtype=np.float64)
+            Gts_pre = []
             for G in Gs_list[vi]:
                 Gt = P_shared @ G @ P_shared
+                Gts_pre.append(Gt)
                 G2_pre += Gt @ Gt
-            lmax_G2p, fro_g2p, eps_g2p = fe_chol_certify_lmax_ub(lib_fe, G2_pre, 24.0 * P_norm2 * EPS_ASM_G)
+            eps_g2p_higham = higham_g2_assembly_reserve(
+                Gs_list[vi], Gts_pre, P_norm2=P_norm2, P_fro2=P_fro2, preconditioned=True
+            )
+            lmax_G2p, fro_g2p, eps_g2p = fe_chol_certify_lmax_ub(
+                lib_fe, G2_pre, max(24.0 * P_norm2 * EPS_ASM_G, eps_g2p_higham)
+            )
             cs_ub = math.sqrt(max(0.0, lmax_G2p))
             max_fro = max(max_fro, fro_g2p)
             max_eps = max(max_eps, eps_g2p)

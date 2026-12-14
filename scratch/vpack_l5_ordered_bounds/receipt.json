@@ -1,0 +1,381 @@
+{
+  "experiment": "fs-iy1g",
+  "production_source_commit": "921162e0",
+  "jobs": [
+    {
+      "job": "job-d431e905f499",
+      "chip": "M5",
+      "bundle_sha256": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "command_sha256": "401a9bf43c9b52db12e88c6b2f831f20b4a9487cd2ca3f6a0129525581a8096a",
+      "threads": 4,
+      "worker": {
+        "quiesce_mode": "headroom",
+        "duration_sec": 2.602620499994373,
+        "swap_delta_mib": 0.0,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "peak_phys_footprint_mib": 265.783
+      },
+      "result": [
+        {
+          "variant": "vpack_narrow",
+          "bits": 4,
+          "compiler": {
+            "key": "vpack_narrow",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "vpack_narrow",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 0,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 11480,
+            "const_device_violation": false
+          },
+          "different_words": 0,
+          "rounds_s": [
+            {
+              "original": [
+                0.02147312497254461,
+                0.020427790994290262
+              ],
+              "candidate": [
+                0.06708758397144265,
+                0.06699262501206249
+              ]
+            },
+            {
+              "original": [
+                0.02045199999702163,
+                0.020434125006431714
+              ],
+              "candidate": [
+                0.06697341697872616,
+                0.06692783400649205
+              ]
+            },
+            {
+              "original": [
+                0.020390583988046274,
+                0.020372333005070686
+              ],
+              "candidate": [
+                0.06701924998196773,
+                0.0669359170133248
+              ]
+            }
+          ],
+          "speedup": 0.3053453548986402
+        },
+        {
+          "variant": "weight_narrow",
+          "bits": 4,
+          "compiler": {
+            "key": "weight_narrow",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "weight_narrow",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 48,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 23486,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "vpack_stream",
+          "bits": 4,
+          "compiler": {
+            "key": "vpack_stream_r4",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "vpack_stream_r4",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 32,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 17184,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "weight_stream",
+          "bits": 4,
+          "compiler": {
+            "key": "weight_stream_r4",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "weight_stream_r4",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 160,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 18694,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "weight_stream",
+          "bits": 5,
+          "compiler": {
+            "key": "weight_stream_r5",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "weight_stream_r5",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 160,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 18692,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "baseline_fast",
+          "bits": 4,
+          "compiler": {
+            "key": "l5_enc_fast_r4_fwht1_sub1_sg4_ga0_dg0",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "l5_enc_fast_r4_fwht1_sub1_sg4_ga0_dg0",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 208,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 14114,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "baseline_fast",
+          "bits": 5,
+          "compiler": {
+            "key": "l5_enc_fast_r5_fwht1_sub1_sg4_ga0_dg0",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "l5_enc_fast_r5_fwht1_sub1_sg4_ga0_dg0",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 208,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 14140,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "baseline_accurate",
+          "bits": 4,
+          "compiler": {
+            "key": "l5_enc_accurate_r4_fwht1_sub1_sg4_ga0_dg0",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "l5_enc_accurate_r4_fwht1_sub1_sg4_ga0_dg0",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 1440,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 46328,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "baseline_accurate",
+          "bits": 5,
+          "compiler": {
+            "key": "l5_enc_accurate_r5_fwht1_sub1_sg4_ga0_dg0",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "l5_enc_accurate_r5_fwht1_sub1_sg4_ga0_dg0",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 1440,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 46370,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "compact",
+          "bits": 4,
+          "compiler": {
+            "key": "compact_compact_r4",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "compact_compact_r4",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 160,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 23774,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "compact",
+          "bits": 5,
+          "compiler": {
+            "key": "compact_compact_r5",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "compact_compact_r5",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 176,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 23812,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "vpack",
+          "bits": 4,
+          "compiler": {
+            "key": "compact_vpack_r4",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "compact_vpack_r4",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 48,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 22416,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "bounds",
+          "bits": 4,
+          "compiler": {
+            "key": "candidate_bounds_r4",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "candidate_bounds_r4",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 272,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 15194,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "bounds",
+          "bits": 5,
+          "compiler": {
+            "key": "candidate_bounds_r5",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "candidate_bounds_r5",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 272,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 15188,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "two_stage",
+          "bits": 4,
+          "compiler": {
+            "key": "candidate_two_stage_r4",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "candidate_two_stage_r4",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 304,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 15716,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "two_stage",
+          "bits": 5,
+          "compiler": {
+            "key": "candidate_two_stage_r5",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "candidate_two_stage_r5",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 304,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 15676,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "exact_bounds",
+          "bits": 4,
+          "compiler": {
+            "key": "candidate_exact_bounds_r4",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "candidate_exact_bounds_r4",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 608,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 36466,
+            "const_device_violation": false
+          }
+        },
+        {
+          "variant": "exact_bounds",
+          "bits": 5,
+          "compiler": {
+            "key": "candidate_exact_bounds_r5",
+            "package": "fast-shared",
+            "module": "l5_metal",
+            "label": "candidate_exact_bounds_r5",
+            "status": "ok",
+            "compile_ok": true,
+            "spill_bytes": 608,
+            "tg_sram_bytes": 2560,
+            "max_threads": 1024,
+            "thread_execution_width": 32,
+            "text_bytes": 36508,
+            "const_device_violation": false
+          }
+        }
+      ]
+    }
+  ]
+}

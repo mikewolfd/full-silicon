@@ -22,6 +22,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import os
 import sys
 import time
 
@@ -30,6 +31,8 @@ import pytest
 
 from fast_shared.retrieval_index import (
     CompactRetrievalIndex,
+    _resolve_allow_filter,
+    _write_aligned_shard,
     pack_allow_bitset,
     search_compressed_dense,
     search_compressed_maxsim,
@@ -458,6 +461,56 @@ def test_ivfpq4d_incremental_append_tail_refill_custom_ids_and_empty() -> None:
     assert int(ei2[0]) == 5
 
 
+@pytest.mark.parametrize("backend", ["auto", "numpy"])
+def test_ivfmaxsim_filtered_fp16_skips_packing_and_respects_external_id_ties(backend) -> None:
+    values = np.eye(2, 128, dtype=np.float32)
+    # External IDs 90 and 10 have identical passage vectors.
+    with IVFMaxSimIndex.build(
+        values[[0, 0, 1]], [0, 1, 2, 3], doc_ids=[90, 10, 30], nlist=2, max_threads=4
+    ) as index:
+        queries = values[:, None, :]
+        scores, ids = index.search(queries, top_k=3, allow_ids=[90, 10], rerank_k=2, cpu_backend=backend)
+        np.testing.assert_array_equal(ids, [[10, 90, -1], [10, 90, -1]])
+        np.testing.assert_array_equal(scores[:, :2], [[1, 1], [0, 0]])
+        assert np.all(scores[:, 2] == np.float32(-1e30))
+        assert index._packed_blocks is None
+
+        scores, ids = index.search(queries[0], top_k=1, nprobe=2, rerank_k=3, cpu_backend=backend)
+        np.testing.assert_array_equal(ids, [10])
+        np.testing.assert_array_equal(scores, [1])
+        assert index._packed_blocks is None
+
+        index.search(queries[0], top_k=1, allow_ids=[90, 10], rerank_k=1, cpu_backend=backend)
+        assert index._packed_blocks is not None
+
+
+def test_ivfmaxsim_small_fp16_pool_has_identical_batched_and_individual_scores() -> None:
+    rng = np.random.default_rng(17)
+    docs = rng.normal(size=(26, 128)).astype(np.float32)
+    queries = rng.normal(size=(16, 8, 128)).astype(np.float32)
+    with IVFMaxSimIndex.build(docs, [0, 4, 11, 24, 26], nlist=2, max_threads=4) as index:
+        options = dict(top_k=3, allow_ids=[0, 1, 2], rerank_k=3)
+        scores, ids = index.search(queries, **options)
+        individual = [index.search(query, **options) for query in queries]
+        np.testing.assert_array_equal(ids, np.stack([row[1] for row in individual]))
+        np.testing.assert_array_equal(scores.view(np.uint32), np.stack([row[0] for row in individual]).view(np.uint32))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Accelerate arithmetic")
+def test_ivfmaxsim_partial_apple_phrase_group_keeps_compressed_candidate_order() -> None:
+    rng = np.random.default_rng(43)
+    docs = rng.standard_normal((96, 128), dtype=np.float32)
+    queries = rng.standard_normal((2, 9, 128), dtype=np.float32)
+    with IVFMaxSimIndex.build(docs, [0, 32, 64, 96], nlist=2, max_threads=4) as index:
+        options = dict(top_k=2, allow_ids=[0, 1], rerank_k=2)
+        scores, ids = index.search(queries, **options)
+        assert index._packed_blocks is not None
+        for qi, query in enumerate(queries):
+            single_scores, single_ids = index.search(query, **options)
+            np.testing.assert_array_equal(ids[qi], single_ids)
+            np.testing.assert_array_equal(scores[qi].view(np.uint32), single_scores.view(np.uint32))
+
+
 def test_ivfmaxsim_nprobe_eq_nlist_and_append_parity() -> None:
     """IVFMaxSimIndex with nprobe == nlist matches full-scan MaxSim and supports incremental append."""
     dim = 128
@@ -507,6 +560,28 @@ def test_ivfmaxsim_nprobe_eq_nlist_and_append_parity() -> None:
 # ---------------------------------------------------------------------------
 # 3. 64-Byte Aligned Zero-Copy `save_mmap` / `load_mmap` Round-Trips
 # ---------------------------------------------------------------------------
+
+
+def test_streamed_shard_layout_and_failed_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    values = np.arange(20, dtype=">i2").reshape(4, 5)[:, ::-2]
+    empty = np.empty((0, 3), dtype=np.float16)
+    sections, size = _write_aligned_shard(tmp_path, b"test", [("strided", values), ("empty", empty), ("absent", None)])
+    path = tmp_path / "index.bin"
+    expected = b"test".ljust(64, b"\x00") + values.tobytes().ljust(64, b"\x00")
+    assert path.read_bytes() == expected and size == 128
+    assert sections == {
+        "strided": {"offset": 64, "nbytes": 24, "dtype": ">i2", "shape": [4, 3]},
+        "empty": {"offset": 128, "nbytes": 0, "dtype": empty.dtype.str, "shape": [0, 3]},
+    }
+
+    def fail_replace(source, target):
+        raise OSError("injected replacement failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="injected replacement failure"):
+        _write_aligned_shard(tmp_path, b"test", [("new", np.zeros(7, np.int32))])
+    assert path.read_bytes() == expected
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_save_load_mmap_64b_aligned_zero_copy_bit_identical(tmp_path: Path) -> None:
@@ -657,6 +732,22 @@ def test_pack_allow_bitset_contract_and_edge_cases() -> None:
         for i in range(n_docs):
             bit = int((bs_list[i >> 6] >> np.uint64(i & 63)) & np.uint64(1))
             assert bit == int(mask[i])
+
+
+@pytest.mark.parametrize("count", [0, 4, 127])
+def test_resolve_id_filter_once(count):
+    n_docs = 193
+    ids = list(reversed(range(count))) * 2 + [-1, n_docs, n_docs + 10]
+    expected = np.arange(count, dtype=np.int32)
+    bits, resolved = _resolve_allow_filter(iter(ids), None, n_docs)
+    np.testing.assert_array_equal(bits, pack_allow_bitset(expected, n_docs))
+    np.testing.assert_array_equal(resolved, expected)
+    optional_bits, sparse_ids = _resolve_allow_filter(ids, None, n_docs, skip_sparse_words=True)
+    np.testing.assert_array_equal(sparse_ids, expected)
+    if count < 10:
+        assert optional_bits is None
+    else:
+        np.testing.assert_array_equal(optional_bits, bits)
 
 
 def test_adversarial_1pct_selectivity_dense_filters() -> None:
@@ -908,3 +999,30 @@ def test_ivfpq4d_50k_384d_sublinear_speedup_recall_and_fast_mmap(tmp_path: Path)
         f"Expected >= 3.0x speedup vs linear brute-force, got {speedup:.2f}x "
         f"(brute={brute_ms_per_q:.3f} ms/q, ivf={ivf_ms_per_q:.3f} ms/q)"
     )
+
+
+def test_ivfpq4d_python_query_pool_honors_worker_limit(monkeypatch):
+    from fast_shared import vpack_ivf as ivf
+
+    rng = np.random.default_rng(87)
+    docs = rng.normal(size=(160, 128)).astype("f4")
+    index = ivf.IVFPQ4DIndex.build(docs, nlist=8, kmeans_iters=2, pq_iters=2)
+    monkeypatch.setattr(ivf, "detect_cpu_isa", lambda: {"p_cores": 12})
+    requested = []
+    get_pool = ivf._get_ivf_thread_pool
+
+    def pool(workers):
+        requested.append(workers)
+        return get_pool(workers)
+
+    monkeypatch.setattr(ivf, "_get_ivf_thread_pool", pool)
+    options = dict(top_k=3, nprobe=3, rerank_k=12, cpu_backend="numpy")
+    expected = index.search(docs[:16], max_threads=1, **options)
+    for setting, hint, workers in (("4", 0, 4), ("2,1", 0, 2), ("1", 6, 6), ("invalid", 0, 12)):
+        monkeypatch.setenv("OMP_NUM_THREADS", setting)
+        result = index.search(docs[:16], max_threads=hint, **options)
+        assert requested.pop() == workers
+        np.testing.assert_equal(result, expected)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    np.testing.assert_equal(index.search(docs[:16], max_threads=0, **options), expected)
+    assert not requested

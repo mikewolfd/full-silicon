@@ -1,0 +1,37 @@
+{
+  "job": "job-4a410671ef2d",
+  "chip": "M5",
+  "bundle_sha256": "e378d3aa54d91836310ae571b7c5284ac40406b5f9904c5c4523bb329d70c626",
+  "command_sha256": "596266bf7af90e5cd0b05a18cd27583d1fbaa8c4272c6ee4fd9743afe6f0d1df",
+  "threads": 4,
+  "worker": {
+    "quiesce_mode": "headroom",
+    "duration_sec": 4.788520875037648,
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "peak_phys_footprint_mib": 748.581
+  },
+  "result": {
+    "n": 250000,
+    "dim": 1024,
+    "precision": "packed10",
+    "elapsed_s": 3.1314097499707714,
+    "process_high_water_rss_mib": 1640.34375,
+    "mlx_peak_mib": 168.66470336914062,
+    "index_payload_bytes": 353504352,
+    "sha256": {
+      "mu": "2b31869b7dbd0a96782f3357cf3a2b1b14859cb92ccd56d4b27d82d79d72a27a",
+      "codebook": "0fe13bf5dc7d1f12b98251e9897f94e3205d261a582ea7050e5b3db752429b5d",
+      "codes": "47455ebbe34931b71b6dd8c1e59a1919c43236833bc27f890e4424ccf959fbb7",
+      "scale_bias": "42d1e4e2493f46745ec7daaea67249e3b5a19107b001b809f2dfbaf883787331",
+      "high": "ecd638af41373048b9655f07383b89652228f7fe78f532d2bc7f7c676736057e",
+      "low": "2aa71dd7bd3b688a73dbbf7ce67c6092d4b9fff7f3bf71f9753a2d131931dba8",
+      "scales": "39d4c6084f36ddeb347ec99d7e336a9c08f8e3cca4a8564f3cabf9d4f2db3726"
+    },
+    "source": {
+      "corpus.npy": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+      "gt_ids.npy": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4"
+    }
+  }
+}

@@ -21,22 +21,13 @@
 #include <string>
 #include <vector>
 
-#if __has_include("fast_shared_apple.hpp")
 #include "fast_shared_apple.hpp"
-#define FAST_DECISION_HAS_SHARED_APPLE 1
-#else
-#define FAST_DECISION_HAS_SHARED_APPLE 0
-#endif
+#include "fast_shared_coreml.hpp"
 
 namespace {
 
 inline double now_sec() {
-#if FAST_DECISION_HAS_SHARED_APPLE
     return fast_shared::now_sec();
-#else
-    using clk = std::chrono::steady_clock;
-    return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
-#endif
 }
 
 enum LayaGraphKind {
@@ -145,48 +136,8 @@ inline void transpose_emb_to_mla(
         const size_t row_stride = static_cast<size_t>((strides.count >= 2) ? strides[1].integerValue : S);
         const size_t col_stride = static_cast<size_t>((strides.count >= 4) ? strides[3].integerValue : 1);
 
-        if (col_stride == 1 && (S % 8 == 0) && (H % 8 == 0)) {
-            for (int s = 0; s < S; s += 8) {
-                for (int c = 0; c < H; c += 8) {
-                    const uint16_t* sp = scratch + static_cast<size_t>(s) * H + c;
-                    uint16x8_t r0 = vld1q_u16(sp + 0 * H);
-                    uint16x8_t r1 = vld1q_u16(sp + 1 * H);
-                    uint16x8_t r2 = vld1q_u16(sp + 2 * H);
-                    uint16x8_t r3 = vld1q_u16(sp + 3 * H);
-                    uint16x8_t r4 = vld1q_u16(sp + 4 * H);
-                    uint16x8_t r5 = vld1q_u16(sp + 5 * H);
-                    uint16x8_t r6 = vld1q_u16(sp + 6 * H);
-                    uint16x8_t r7 = vld1q_u16(sp + 7 * H);
-
-                    uint16x8_t t0 = vtrn1q_u16(r0, r1);
-                    uint16x8_t t1 = vtrn2q_u16(r0, r1);
-                    uint16x8_t t2 = vtrn1q_u16(r2, r3);
-                    uint16x8_t t3 = vtrn2q_u16(r2, r3);
-                    uint16x8_t t4 = vtrn1q_u16(r4, r5);
-                    uint16x8_t t5 = vtrn2q_u16(r4, r5);
-                    uint16x8_t t6 = vtrn1q_u16(r6, r7);
-                    uint16x8_t t7 = vtrn2q_u16(r6, r7);
-
-                    uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-                    uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-                    uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-                    uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-                    uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-                    uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-                    uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-                    uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-
-                    uint16_t* dp = dst_emb + static_cast<size_t>(c) * row_stride + s;
-                    vst1q_u16(dp + 0 * row_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
-                    vst1q_u16(dp + 4 * row_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
-                    vst1q_u16(dp + 1 * row_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
-                    vst1q_u16(dp + 5 * row_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
-                    vst1q_u16(dp + 2 * row_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
-                    vst1q_u16(dp + 6 * row_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
-                    vst1q_u16(dp + 3 * row_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
-                    vst1q_u16(dp + 7 * row_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
-                }
-            }
+        if (col_stride == 1) {
+            fast_shared::transpose_u16_2d(scratch, static_cast<size_t>(H), dst_emb, row_stride, S, H);
         } else {
             for (int c = 0; c < H; ++c) {
                 uint16_t* dp = dst_emb + static_cast<size_t>(c) * row_stride;
@@ -383,19 +334,7 @@ inline void copy_out_to_f32(MLMultiArray* arr, float* dst, int count) {
 }
 
 MLComputeUnits resolve_units(int mode) {
-#if FAST_DECISION_HAS_SHARED_APPLE
     return fast_shared::resolve_compute_units(static_cast<fast_shared::ComputeMode>(mode));
-#else
-    switch (mode) {
-        case LAYA_COMPUTE_CPU_AND_ANE:
-            return MLComputeUnitsCPUAndNeuralEngine;
-        case LAYA_COMPUTE_CPU_ONLY:
-            return MLComputeUnitsCPUOnly;
-        case LAYA_COMPUTE_ALL:
-        default:
-            return MLComputeUnitsAll;
-    }
-#endif
 }
 
 inline void record_error(LayaAneHandle* h, const char* ctx, NSError* err) {
@@ -457,29 +396,20 @@ void laya_ane_inspect_plan_fn(const char* mlmodelc_path, const char* fn_name, in
                 cfg.functionName = target_fn;
             }
         }
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block int ane_ops = 0, gpu_ops = 0, cpu_ops = 0;
-        [MLComputePlan loadContentsOfURL:url configuration:cfg completionHandler:^(MLComputePlan* plan, NSError* err) {
-            if (err) {
-                fprintf(stderr, "laya_ane_inspect_plan failed (%s, fn=%s): %s\n",
-                        mlmodelc_path, target_fn.UTF8String, err.localizedDescription.UTF8String);
-            } else if (plan && plan.modelStructure.program) {
-                auto* fn = plan.modelStructure.program.functions[target_fn];
-                if (!fn) fn = plan.modelStructure.program.functions[@"main"];
-                for (MLModelStructureProgramOperation* op in fn.block.operations) {
-                    id pref = [plan computeDeviceUsageForMLProgramOperation:op].preferredComputeDevice;
-                    if ([pref isKindOfClass:[MLNeuralEngineComputeDevice class]]) ane_ops++;
-                    else if ([pref isKindOfClass:[MLGPUComputeDevice class]]) gpu_ops++;
-                    else if ([pref isKindOfClass:[MLCPUComputeDevice class]]) cpu_ops++;
-                }
-            }
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        fast_shared::ComputePlanOptions opts{};
+        opts.function_name = target_fn;
+        opts.retry_tag = "fast_laya_e5plan";
+
+        fast_shared::ComputePlanCounts counts{};
+        std::string plan_err;
+        if (!fast_shared::inspect_compute_plan(url, cfg, counts, plan_err, opts)) {
+            fprintf(stderr, "laya_ane_inspect_plan failed (%s, fn=%s): %s\n",
+                    mlmodelc_path, target_fn.UTF8String, plan_err.c_str());
+        }
         if (out_counts3) {
-            out_counts3[0] = ane_ops;
-            out_counts3[1] = gpu_ops;
-            out_counts3[2] = cpu_ops;
+            out_counts3[0] = counts.ane_ops;
+            out_counts3[1] = counts.gpu_ops;
+            out_counts3[2] = counts.cpu_ops;
         }
     }
 }

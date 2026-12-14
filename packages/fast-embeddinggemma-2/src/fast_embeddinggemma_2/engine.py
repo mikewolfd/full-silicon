@@ -17,6 +17,11 @@ try:
 except ImportError:  # pragma: no cover - pure-CPU Linux x86_64 environments
     mx = None  # type: ignore[assignment]
 import numpy as np
+from fast_shared.ane_plans import (
+    ThreadLocalStatsStore,
+    emit_ane_fallback_warning,
+    inspect_ane_plans as _shared_inspect_ane_plans,
+)
 from fast_shared.bench import apply_safe_wired_limit, clear_mlx_arena, restore_wired_limit
 from fast_shared.cpu_kernels import CpuBackendMode
 from fast_shared.embeddings import resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
@@ -32,6 +37,7 @@ from fast_shared.retrieval_index import (
     _normalize_and_validate_doc_metadata,
     _resolve_compressed_target_dim,
     _unwrap_compressed_index,
+    as_ivf_query_batch,
     build_compressed_index as _build_compressed_index,
     build_ivf_index as _build_ivf_index,
     search_engine_compressed_vectors,
@@ -564,7 +570,7 @@ class FastEmbeddingGemma2:
         self._cpu_scratch: CoreMLScratch | None = None
         self._gpu_lock = threading.Lock()
         self._corpus_lock = threading.Lock()
-        self.last_stats: dict[str, int] | None = None
+        self._stats_store = ThreadLocalStatsStore()
 
         if default_mode not in ("gpu", "ane", "cpu", "hetero", "hetero2", "hetero3"):
             raise ValueError(f"Unsupported mode: {default_mode!r}")
@@ -830,6 +836,22 @@ class FastEmbeddingGemma2:
         return resolve_embedding_dim(dimensions, max_dim=EMBED_DIM, default_dim=self.dim)
 
     @property
+    def last_stats(self) -> dict[str, int] | None:
+        """Thread-safe snapshot of the calling thread's most recent dispatch stats."""
+        store = getattr(self, "_stats_store", None)
+        if store is None:
+            return None
+        return store.get()
+
+    @last_stats.setter
+    def last_stats(self, value: dict[str, int] | None) -> None:
+        store = getattr(self, "_stats_store", None)
+        if store is None:
+            store = ThreadLocalStatsStore()
+            self._stats_store = store
+        store.set(value)
+
+    @property
     def effective_encode_mode(self) -> str:
         """Truthful encode mode label for telemetry/receipts (flags silent hetero->GPU fallback)."""
         req = getattr(self, "_requested_default_mode", getattr(self, "default_mode", "hetero"))
@@ -855,10 +877,10 @@ class FastEmbeddingGemma2:
                     if not getattr(self, "_ane_enabled", True)
                     else f"ANE bundles or Core ML runner dylibs unavailable under {home_hint}"
                 )
-                warnings.warn(
-                    f"FastEmbeddingGemma2: mode={mode!r} requested GPU+ANE hetero execution, but ANE is unavailable "
-                    f"({reason}); degrading to GPU-only execution (encode_mode='gpu_fallback_no_ane').",
-                    RuntimeWarning,
+                emit_ane_fallback_warning(
+                    "FastEmbeddingGemma2",
+                    requested_mode=mode,
+                    reason=reason,
                     stacklevel=2,
                 )
             return "gpu"
@@ -1020,50 +1042,19 @@ class FastEmbeddingGemma2:
 
     def inspect_ane_plans(self, *, warn_on_cpu_fallback: bool = True) -> dict[int, dict[str, int]]:
         """Inspect MLComputePlan placement for loaded ANE bundles; warn if cpu_ops > 0 or ane_ops == 0."""
-        plans: dict[int, dict[str, int]] = {}
-        if not self.ane_available or self._coreml is None or not hasattr(self._coreml, "emb2_get_plan_counts"):
-            return plans
-        has_fn = hasattr(self._coreml, "emb2_get_plan_counts_fn")
-        for seq_len in sorted(self._ane_bundle_paths):
-            model_path = self._ane_bundle_paths[seq_len]
-            fn_name = self._ane_bundle_fns.get(seq_len)
-            ane_c = ctypes.c_int(0)
-            gpu_c = ctypes.c_int(0)
-            cpu_c = ctypes.c_int(0)
-            if fn_name and has_fn:
-                rc = self._coreml.emb2_get_plan_counts_fn(
-                    str(model_path).encode("utf-8"),
-                    fn_name.encode("utf-8"),
-                    0,
-                    ctypes.byref(ane_c),
-                    ctypes.byref(gpu_c),
-                    ctypes.byref(cpu_c),
-                )
-            else:
-                rc = self._coreml.emb2_get_plan_counts(
-                    str(model_path).encode("utf-8"),
-                    0,
-                    ctypes.byref(ane_c),
-                    ctypes.byref(gpu_c),
-                    ctypes.byref(cpu_c),
-                )
-            if rc != 0:
-                if warn_on_cpu_fallback:
-                    warnings.warn(
-                        f"MLComputePlan inspection failed for {model_path.name} (rc={rc}: {_coreml_err_detail(self._coreml)})",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                continue
-            entry = {"ane_ops": int(ane_c.value), "gpu_ops": int(gpu_c.value), "cpu_ops": int(cpu_c.value)}
-            plans[seq_len] = entry
-            if warn_on_cpu_fallback and (entry["ane_ops"] == 0 or entry["cpu_ops"] > 0):
-                warnings.warn(
-                    f"CoreML ANE plan for {model_path.name} has ANE={entry['ane_ops']} GPU={entry['gpu_ops']} "
-                    f"CPU={entry['cpu_ops']} (expected ane_ops > 0 and cpu_ops == 0).",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+        if not self.ane_available or self._coreml is None:
+            return {}
+        plans = _shared_inspect_ane_plans(
+            self._coreml,
+            self._ane_bundle_paths,
+            get_counts_symbol="emb2_get_plan_counts",
+            get_counts_fn_symbol="emb2_get_plan_counts_fn",
+            last_error_symbol="emb2_last_error",
+            bucket_fn_names=self._ane_bundle_fns,
+            compute_mode=0,
+            warn_on_cpu_fallback=warn_on_cpu_fallback,
+            stacklevel=3,
+        )
         self.ane_plan_stats = plans
         return plans
 
@@ -2635,6 +2626,7 @@ class FastEmbeddingGemma2:
                     vector_space="mrl",
                 )
                 eff_q_vs = None
+            q_vecs = as_ivf_query_batch(index, q_vecs)
         top_s, top_i = index.search(
             q_vecs,
             top_k=k,

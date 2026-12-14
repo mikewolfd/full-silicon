@@ -462,6 +462,7 @@ def test_http_server_coalescing_sse_and_unified_cpu() -> None:
         lm_head_mode = "q4"
 
     class _MockEngine:
+        supported_generation_options = {"json_schema", "temperature", "seed", "whitespace_flexible", "enable_thinking"}
         model_name = "google/gemma-4-E2B-it"
         default_mode = "auto"
         ane_available = True

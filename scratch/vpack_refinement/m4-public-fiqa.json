@@ -1,0 +1,410 @@
+{
+  "job": "job-2985173fcd1f",
+  "chip": "M4 Pro",
+  "bundle_sha256": "e378d3aa54d91836310ae571b7c5284ac40406b5f9904c5c4523bb329d70c626",
+  "command_sha256": "740ef38f41257ac73eb5318bbe45ece579771af097d6085c9c53a393a865b845",
+  "threads": 4,
+  "worker": {
+    "quiesce_mode": "headroom",
+    "duration_sec": 19.017130582997197,
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "fair",
+    "thermal_state_end": "fair",
+    "peak_phys_footprint_mib": 2716.956
+  },
+  "result": [
+    {
+      "model": "bge",
+      "hashes": {
+        "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+        "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+      },
+      "slots": 5120,
+      "bytes": {
+        "fp16": 16642944,
+        "packed10": 10923072
+      },
+      "backends": {
+        "cpu": {
+          "schedules": {
+            "fp16": {
+              "low": 133,
+              "high": 133,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            },
+            "packed10": {
+              "status": "target unavailable at R512",
+              "hits_at_r512": 5077
+            }
+          },
+          "measured_hits": {
+            "fp16": 5095
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 128,
+                "high": 128,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2543,
+              "unseen_slots": 2560
+            }
+          },
+          "timing": {}
+        },
+        "metal": {
+          "schedules": {
+            "fp16": {
+              "low": 133,
+              "high": 133,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            },
+            "packed10": {
+              "status": "target unavailable at R512",
+              "hits_at_r512": 5077
+            }
+          },
+          "measured_hits": {
+            "fp16": 5095
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 128,
+                "high": 128,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2543,
+              "unseen_slots": 2560
+            }
+          },
+          "timing": {}
+        }
+      },
+      "compiler": {
+        "status": "ok",
+        "spill_bytes": 0,
+        "const_device_violation": false
+      }
+    },
+    {
+      "model": "eg2",
+      "hashes": {
+        "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+        "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+      },
+      "slots": 5120,
+      "bytes": {
+        "fp16": 55203456,
+        "packed10": 36103584
+      },
+      "backends": {
+        "cpu": {
+          "schedules": {
+            "fp16": {
+              "low": 87,
+              "high": 87,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            },
+            "packed10": {
+              "status": "target unavailable at R512",
+              "hits_at_r512": 5090
+            }
+          },
+          "measured_hits": {
+            "fp16": 5095
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 87,
+                "high": 87,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2547,
+              "unseen_slots": 2560
+            }
+          },
+          "timing": {}
+        },
+        "metal": {
+          "schedules": {
+            "fp16": {
+              "low": 87,
+              "high": 87,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            },
+            "packed10": {
+              "status": "target unavailable at R512",
+              "hits_at_r512": 5090
+            }
+          },
+          "measured_hits": {
+            "fp16": 5095
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 87,
+                "high": 87,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2547,
+              "unseen_slots": 2560
+            }
+          },
+          "timing": {}
+        }
+      },
+      "compiler": {
+        "status": "ok",
+        "spill_bytes": 0,
+        "const_device_violation": false
+      }
+    },
+    {
+      "model": "pplx",
+      "hashes": {
+        "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+        "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+      },
+      "slots": 5120,
+      "bytes": {
+        "fp16": 109605504,
+        "packed10": 71305632
+      },
+      "backends": {
+        "cpu": {
+          "schedules": {
+            "fp16": {
+              "low": 44,
+              "high": 52,
+              "high_batches": 27,
+              "hits": 5095,
+              "batches": 32
+            },
+            "packed10": {
+              "low": 52,
+              "high": 52,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            }
+          },
+          "measured_hits": {
+            "fp16": 5095,
+            "packed10": 5095
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 55,
+                "high": 55,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2555,
+              "unseen_slots": 2560
+            },
+            "packed10": {
+              "calibration": {
+                "low": 58,
+                "high": 58,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2554,
+              "unseen_slots": 2560
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.1837825859375,
+                  0.18602375781249997,
+                  0.17426884375000007,
+                  0.17958951562499995
+                ],
+                "packed10": [
+                  0.21157455468749983,
+                  0.20886124218750007,
+                  0.22328777343749995,
+                  0.21563935156249991
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.18168605078124997,
+                "packed10": 0.2136069531249999
+              },
+              "p50_ms": {
+                "fp16": 0.17575000000000002,
+                "packed10": 0.2059585
+              },
+              "p95_ms": {
+                "fp16": 0.21698544999999994,
+                "packed10": 0.26248735
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  1.037708375,
+                  1.037599,
+                  1.017687625,
+                  0.9613124999999999
+                ],
+                "packed10": [
+                  1.2881458749999999,
+                  1.36418225,
+                  1.3735728749999998,
+                  1.2911305
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 1.0276433125,
+                "packed10": 1.327656375
+              },
+              "p50_ms": {
+                "fp16": 0.996521,
+                "packed10": 1.3118545
+              },
+              "p95_ms": {
+                "fp16": 1.1204733999999998,
+                "packed10": 1.4429979499999999
+              }
+            }
+          }
+        },
+        "metal": {
+          "schedules": {
+            "fp16": {
+              "low": 44,
+              "high": 52,
+              "high_batches": 27,
+              "hits": 5095,
+              "batches": 32
+            },
+            "packed10": {
+              "low": 52,
+              "high": 52,
+              "high_batches": 0,
+              "hits": 5095,
+              "batches": 32
+            }
+          },
+          "measured_hits": {
+            "fp16": 5095,
+            "packed10": 5095
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 55,
+                "high": 55,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2555,
+              "unseen_slots": 2560
+            },
+            "packed10": {
+              "calibration": {
+                "low": 58,
+                "high": 58,
+                "high_batches": 0,
+                "hits": 2548,
+                "batches": 16
+              },
+              "unseen_hits": 2554,
+              "unseen_slots": 2560
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.5366068046874999,
+                  0.8339094765624999,
+                  0.8304153203125,
+                  0.8318883749999998
+                ],
+                "packed10": [
+                  0.6504449843750001,
+                  0.8712568359374997,
+                  0.8553812031249997,
+                  0.873765625
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.8311518476562498,
+                "packed10": 0.8633190195312497
+              },
+              "p50_ms": {
+                "fp16": 0.812604,
+                "packed10": 0.8395005
+              },
+              "p95_ms": {
+                "fp16": 0.9016628,
+                "packed10": 0.94497745
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  2.367224125,
+                  1.4016351249999999,
+                  1.426755375,
+                  1.376426875
+                ],
+                "packed10": [
+                  1.3637344999999998,
+                  1.385713375,
+                  1.33428675,
+                  1.3467448749999997
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 1.41419525,
+                "packed10": 1.3552396874999997
+              },
+              "p50_ms": {
+                "fp16": 1.4395414999999998,
+                "packed10": 1.383146
+              },
+              "p95_ms": {
+                "fp16": 3.27803575,
+                "packed10": 1.44961035
+              }
+            }
+          }
+        }
+      },
+      "compiler": {
+        "status": "ok",
+        "spill_bytes": 0,
+        "const_device_violation": false
+      }
+    }
+  ]
+}

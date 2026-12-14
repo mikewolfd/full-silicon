@@ -26,6 +26,8 @@ def test_real_bridge_group_size_and_observed_prefill(bench, monkeypatch, group, 
     events = []
 
     class Engine:
+        supported_generation_options = {"batch_size", "mode", "seed", "speculative", "temperature"}
+
         def __init__(self, **options):
             assert options["prefix_cache_mb"] == 0 and options["local_files_only"]
             self.model = SimpleNamespace(prefill_slots_lazy_lg=lambda *a: None)

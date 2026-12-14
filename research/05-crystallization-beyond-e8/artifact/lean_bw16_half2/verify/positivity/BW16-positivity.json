@@ -1,0 +1,198 @@
+{
+  "status": "PASS",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "declarations": [
+    "BW16Half2.bw16_interior_coercive",
+    "BW16Half2.bw16_interior_pos",
+    "BW16Half2.bw16_nondual_pos",
+    "BW16Half2.bw16_interior_domain_witness"
+  ],
+  "interior_coefficient": "61689747281677/1000000000000",
+  "client_checks": [
+    "published rational coefficient",
+    "global theorem applied to a non-reciprocal witness"
+  ],
+  "frozen_statement_sha256": "da731806f4ecc592ea0aeb43783e3b1b01b66e21d44bcc573578ee2380e63d40",
+  "frozen_elaborated_types": {
+    "bw16_interior_pos": "bebafaacaa9bc96607355f246c28b5319ca691fbc63c1e96f39e981619e9d38a",
+    "bw16_nondual_pos": "148a3198357e02f5ac8bebd12c0818bae5d070db9e866987538e06ce5bc8b7b8"
+  },
+  "opaque_controls_rejected": [
+    "bw16_interior_pos",
+    "bw16_nondual_pos"
+  ],
+  "axioms": [
+    "'BW16Half2.bw16_interior_coercive' depends on axioms: [propext, Classical.choice, Quot.sound]",
+    "'BW16Half2.bw16_interior_pos' depends on axioms: [propext, Classical.choice, Quot.sound]",
+    "'BW16Half2.bw16_nondual_pos' depends on axioms: [propext, Classical.choice, Quot.sound]",
+    "'BW16Half2.bw16_interior_domain_witness' depends on axioms: [propext, Classical.choice, Quot.sound]"
+  ],
+  "checked_modules": {
+    "BW16InteriorTensorDefs": {
+      "source_sha256": "8bf2f3b587cf56d572623896a45e2fcedd8f46d3e94e589a607704ee993c2632",
+      "olean_sha256": "7f285583da5f0230de9dbf1f2405be424188cdd011d2a4533cd9cedb544bb5c5"
+    },
+    "BW16InteriorFrame": {
+      "source_sha256": "e93d84ceccade343f7940eb03084488ec3332fb7946669a2d54930406572925d",
+      "olean_sha256": "627805dcda988052f97be175cd3adc0aadf24919319901d81fa28a67bdf74054"
+    },
+    "BW16InteriorShellRows": {
+      "source_sha256": "9782b018451abe8cb069ad9a30bd321bf69598df50ba2310f745e1459a58f789",
+      "olean_sha256": "4492cbfae81f6da16bac50a1ba48169826ab861e7e1a222158371410c22f9903"
+    },
+    "BW16InteriorEnergyDefs": {
+      "source_sha256": "534fcb2d7ccd98dcab66bfa795c07a5b0ad39154ded07035ef5b3030961e6be2",
+      "olean_sha256": "bf82272251900a6c932123f9e172efe9b8761a973f909171effd3ced66926023"
+    },
+    "BW16InteriorFrameDefs": {
+      "source_sha256": "bb862aa5c9f4e33c54fb45782b08d6f593dc270e3c9375354fc655d90233f7f8",
+      "olean_sha256": "b9670d43fb56c2c6f4c7b1657acd50b22e9c3fe5d74ae5820301ba8112f21171"
+    },
+    "BW16InteriorWickBase": {
+      "source_sha256": "8ed815008bb22cdc807d64a78692041bc1064ea87b3540d47cddc96b7f57885c",
+      "olean_sha256": "5ba447f1efbf09080bb19198acb01fba4259433cab2f72c3aaa927222723a3c5"
+    },
+    "BW16InteriorWick2": {
+      "source_sha256": "507af6083d782c7c95bfb903b53caacceab12748e1113b26eb4aed55aa29d6fd",
+      "olean_sha256": "893a8f9b6b9241e4e0676fa58e190ab447fe4cd04b1402d9e959c97572d0049e"
+    },
+    "BW16InteriorWick4": {
+      "source_sha256": "6578a63e6f2f9d58b4de5ced59a6cbd059c0836d94efe6ee2c7241a6ed6daa2f",
+      "olean_sha256": "15cec48518cc21b3228155b16f73020a4624fff20835ccf039df570748c61b6f"
+    },
+    "BW16InteriorWick6": {
+      "source_sha256": "2d8153e121f274630d0905628a0c608b4449ad6b8f7a5650344b3d074dabb603",
+      "olean_sha256": "bcdb869c7c2b804463c6345a7fe259b83f36d9368d06fc0c705ae996fbd307f8"
+    },
+    "BW16InteriorWick": {
+      "source_sha256": "32902a649f2bfcd5e5482df1faa00dc31ba7276a818c4c0a1da6457cb188a0c1",
+      "olean_sha256": "4fe2c16bf6feb0aed13fea5ce75551f15ff89a9d99787d87e62a7d3619026ac5"
+    },
+    "BW16InteriorMomentDefs": {
+      "source_sha256": "3de4f474481e9d472abe41ab48c73ce2af9b9747d3a73a5b709e84d5eee4e94a",
+      "olean_sha256": "0dc2c4c07c8a87d8fe6fb997eb57ddd969cbb74ea11fd6317ca0b7f12c9cfa61"
+    },
+    "BW16InteriorPolar": {
+      "source_sha256": "fdf1fb36bbdb362bcac52715e3e85954977389f5dc1aa5b7c8834f3439fcf12a",
+      "olean_sha256": "4cb73650f944d5c55178d1a84679713eefdc1efacd6d4c66bc88151a6edc3dc3"
+    },
+    "BW16InteriorDesignBridge": {
+      "source_sha256": "eb9b6fe23dd072d916754603e06e619deedda92abcd519f9a74c64050d32010d",
+      "olean_sha256": "9f5a75e414bf4e1b2762d3c9043ad15cf058e62ca2984e2a5801f7a4fb70b4e4"
+    },
+    "BW16InteriorMoves": {
+      "source_sha256": "37d5981da52745886b0853f24e283aac885df3a47d9a06fd1990e4cc7ab0ba4d",
+      "olean_sha256": "20031b40902dee2886c65a8aab32299f62e8a77dbec77480a932e4e974533e59"
+    },
+    "BW16InteriorOrbits": {
+      "source_sha256": "f714c166fd748f880e44dc7915e20149d6fb0fcc84b7083cdd22d3d64ea554a6",
+      "olean_sha256": "7282bb340c9a4fe4ab86849939898ce75e342e4eb20a8fb01ede4b86e9339ff8"
+    },
+    "BW16InteriorCoverDefs": {
+      "source_sha256": "49e522969992bbb328b3d286ad9dbc7ee272dadd425d1bb485c2b221bc8ffd9d",
+      "olean_sha256": "790e2a19cdfb982502ea03a940d5e7393c1ae5596144bdfbb2d6be8e3d4bbc03"
+    },
+    "BW16InteriorCover8": {
+      "source_sha256": "0ea9053544cf0306c0a6692b1819d33bf9e3a672b749484a33b26becbbbf5378",
+      "olean_sha256": "5c01fd8c3e371ab100a3bb8c6eab852a98420ad3e585bfbbf08be6fb81051d19"
+    },
+    "BW16InteriorCover12": {
+      "source_sha256": "3fdd7afb6a03948d7ea4ccfd902cbde688a67f59f33f4c5c2c55fe5ed01ada6e",
+      "olean_sha256": "d918f894e08a43ff67a38206cb472b8da8ad6d699f030f48ca8853946de86216"
+    },
+    "BW16InteriorEnergyEight": {
+      "source_sha256": "15744b859c6f33c341852376d4d43d90a87110957d60db659bac73c8e9aa88b8",
+      "olean_sha256": "b17c052a7bbf578de40654497208617008ee139a3e14a5b061f7372ec5863b5b"
+    },
+    "BW16InteriorEnergyPairPos": {
+      "source_sha256": "4ca4fc0390754eb120dc3cf490c3525efe0e21275a2aa1c9c40a8faab9415a6b",
+      "olean_sha256": "e892646a2994101124468158afb24a6ce36150e2c256c93a879b55d8edc5df9b"
+    },
+    "BW16InteriorEnergyPairNeg": {
+      "source_sha256": "300f533d359d0c733e8d5cf19d3bbad47f0d7deebb29ec0ce270ee522e626863",
+      "olean_sha256": "ade146c18e4c3155bdd9aea590423d559e27815d180412bb86d94e5a645471cd"
+    },
+    "BW16InteriorEnergyTwelve": {
+      "source_sha256": "a2b5dc159226a3bc6976d6658bb702b9127c2cd7cd70590ae80070791a4cd04e",
+      "olean_sha256": "e300e251447e74e3c0b96d735b625c4f58ca94bf24b1c2cb9e886e81fb2c519e"
+    },
+    "BW16InteriorFrameData": {
+      "source_sha256": "b8869572e1e4d961caacccd0be9db5b09cce1ff330398bb47e450428bb5c878b",
+      "olean_sha256": "82ca9b7f184d34b6eed12e8fe1ffdfb3a33ffd345431f03801ccbc8b0ca77ebb"
+    },
+    "BW16InteriorDesign": {
+      "source_sha256": "1db573a9e5506173a1cf126ca8e1763ad371fa7cabf142b7b2911138d64fde6a",
+      "olean_sha256": "55a3dfe83f81d66d11b0278af80b0e9ef0e0625243c223227f24766f740e6bcd"
+    },
+    "BW16InteriorPolyDefs": {
+      "source_sha256": "8d2c813cf8d4930369894683fb51d8c7c60a8c3c4c77e1b5745b75f076b95ae8",
+      "olean_sha256": "0de9907f5c6cd8837242b1a11af5bf49803fbfbb32abfa8034123bf2e25a5fc5"
+    },
+    "BW16InteriorSum": {
+      "source_sha256": "7c346f50a2c011c169e34a78eecc769111ac7752c1f86428a39c92bf9b885244",
+      "olean_sha256": "d5eae7cd643bd3f29da264ac55435ebcbe43bf03a7d695815322c410feff5a04"
+    },
+    "BW16InteriorBound": {
+      "source_sha256": "1a716b997d8aa1ce8e06a22256a75e620da2e31b634fb333b2aade76a04d8086",
+      "olean_sha256": "99d4dae1e3eb2cb06f8e8ec46b2a9ed9557f5b55777de767e4b13c1d0507e93c"
+    },
+    "BW16InteriorGeometry": {
+      "source_sha256": "75e951551fe0e44da97d239ab9fa8c2a8c184059ac321b69fedf3a62ff77541d",
+      "olean_sha256": "4872b1d2262bf0f291ae06d09493651691d77fb3f697bf3f96b26ec0c5ceae5b"
+    },
+    "BW16InteriorCosIntervals": {
+      "source_sha256": "56f2d0f52ec52dc88372ed21ac4f3e5520944dde4514b9dc831b9424a6127f50",
+      "olean_sha256": "78fd7e2fb7f014b16a5530813c51c1ae944c72c5a8b0af4ec79293935531483d"
+    },
+    "BW16InteriorCos": {
+      "source_sha256": "527b1e36e5e8bbc96f3c0ba0f8f496756e0dd8d8fa55e6ac06f11648b5abe270",
+      "olean_sha256": "2668b3995cefe004ec5124e4bd7ca4ead6970466b6e137e81aa7fef938f0d252"
+    },
+    "BW16InteriorPoly": {
+      "source_sha256": "d327b15f7be40b81200c15cd8c2a1907478205029510a4599e3f8ae65b03aebf",
+      "olean_sha256": "9ff16be7bef7eb99e30e40894e6d21bc5bcf900fe4377e36fbf5c035911f236b"
+    },
+    "BW16InteriorReduction": {
+      "source_sha256": "138947f7d9194b58b04bf0a222f4dfe3bdc753f7a33c43ef2af6f4c916642d89",
+      "olean_sha256": "f4ea9f96e258673145761051a34ac44ba2741dd2c093abeb75bc1ce5dca7fa34"
+    },
+    "BW16InteriorBall": {
+      "source_sha256": "6dc7ce1c8fcb9796567a99f3d214231f5c9a83958f2251b246a1062cae5bb2bf",
+      "olean_sha256": "90b1b64218f8a598b92eb3139dcc5f2a6dbb454343c4af99554ce180278feeb6"
+    },
+    "BW16InteriorGlue": {
+      "source_sha256": "95da1afdb330ad82a540c58751413cd7938f38c18a07890efa77a383e930ffd3",
+      "olean_sha256": "eea1ab1f1ed8c8dbbd0a73bebd74fb578336fa018ce6925666a3fda394baf485"
+    },
+    "BW16InteriorMaster": {
+      "source_sha256": "97f94b7a0c4366900de775c367e7cc11bf2c1c7d3ee7fc0c6314c6cb0a97652e",
+      "olean_sha256": "94880ae0fab4525ac77a6f13492e051394fb82211f6695774aa121318ca0cae3"
+    },
+    "BW16InteriorWitness": {
+      "source_sha256": "070dd45e832b48fcedd273bfcc0ab2407cb03d4b72cffa45c26a38c29a820010",
+      "olean_sha256": "ab4be253857ebb08ad04d6496b645679f3436da4c70b7c2dc3f4eb4ceb731213"
+    }
+  },
+  "independent_checker": "leanchecker-paranoid on every new proof module",
+  "exterior": {
+    "orbits": 529,
+    "shards": 67,
+    "receipt_sha256": "bad3459edcd2f33772869e3d425dd6e64cceb2e5b757e26919a1ebeb4e9f0d71"
+  },
+  "mathematical_status": "Complete for the canonical two-shell quadratic form",
+  "lake_source_replay": {
+    "status": "PASS",
+    "new_interior_modules": 34,
+    "roots": [
+      "BW16InteriorBall",
+      "BW16InteriorWitness"
+    ],
+    "reused": "Pinned mathlib and the five existing foundation module caches"
+  },
+  "numerical_cross_checks": {
+    "scalar_cases": 100004,
+    "direct_half_shell_evaluations": 36,
+    "sampled_minimum": 61.68974728167916,
+    "random_seed": 529
+  }
+}

@@ -6,7 +6,10 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 
+from fast_shared.paths import resolve_home_dir
+
 _PKG_NAME = "fast-pplx"
+_HOME_ENV_VAR = "FAST_PPLX_HOME"
 _ARTIFACT_SUBDIRS = ("weights", "tokenizer", "ane_models")
 DEFAULT_PREBUILT_HF_REPO = "mikewolfd/pplx-embed-v2-context-0.6b-coreml-ane"
 
@@ -19,70 +22,31 @@ def resolve_home(
     home: str | Path | None = None,
     *,
     _anchor_file: str | Path | None = None,
+    anchor_file: str | Path | None = None,
 ) -> Path:
-    """Resolve `fast-pplx` home directory requiring `artifacts/` before accepting a checkout.
+    """Resolve `fast-pplx` home directory via shared worktree-aware completeness discovery.
 
     Precedence:
       1. Explicit `home` argument.
       2. `FAST_PPLX_HOME` environment variable.
-      3. Package checkout (`packages/fast-pplx`) ONLY if `<checkout>/artifacts` exists.
-      4. `FAST_ARTIFACTS_ROOT` (`<root>/fast-pplx` or `<root>`) if it contains `artifacts/`
-         or direct artifact subdirectories (`weights/`, `tokenizer/`, `ane_models/`).
-      5. Sibling checkout (`../fast-pplx` alongside monorepo root or packages dir) if `artifacts/` exists.
-      6. `~/.cache/fast-pplx` if `artifacts/` exists.
-      7. Fallback: `$FAST_ARTIFACTS_ROOT/fast-pplx` when set, else `~/.cache/fast-pplx`.
+      3. `FAST_ARTIFACTS_ROOT` (compared against editable checkout when staged; higher
+         artifact completeness wins, ties favor checkout).
+      4. Completeness-scored discovery across package checkout (`artifacts/`), direct siblings,
+         linked git worktree primary-repo package/siblings, and `$HOME/.cache/fast-pplx`
+         (`weights + ane_models` strictly beats partial `weights`-only caches).
+      5. Fallback: `$FAST_ARTIFACTS_ROOT/fast-pplx` when set, else `$HOME/.cache/fast-pplx`.
     """
-    if home is not None:
-        return Path(home).expanduser().resolve()
-
-    env_home = os.environ.get("FAST_PPLX_HOME")
-    if env_home:
-        return Path(env_home).expanduser().resolve()
-
-    anchor = Path(_anchor_file if _anchor_file is not None else __file__).resolve()
-    pkg_root = anchor.parents[2] if len(anchor.parents) >= 3 else anchor.parent
-
-    # 3. Package checkout only if `artifacts/` actually exists there (do not stop on `native/`/`pyproject.toml`).
-    if (pkg_root / "artifacts").is_dir():
-        return pkg_root
-
-    # 4. Shared FAST_ARTIFACTS_ROOT override.
-    env_art_root = os.environ.get("FAST_ARTIFACTS_ROOT")
-    if env_art_root:
-        art_root = Path(env_art_root).expanduser().resolve()
-        pkg_art_home = art_root / _PKG_NAME
-        if (pkg_art_home / "artifacts").is_dir() or _has_direct_artifact_subdirs(pkg_art_home):
-            return pkg_art_home
-        if (art_root / "artifacts").is_dir():
-            return art_root
-
-    # 5. Sibling checkout (e.g., `<work>/fast-pplx` next to `<work>/fast-silicon/packages/fast-pplx`).
-    sibling_candidates: list[Path] = []
-    if len(pkg_root.parents) >= 2:
-        sibling_candidates.append(pkg_root.parents[1] / _PKG_NAME)
-    if len(pkg_root.parents) >= 3:
-        sibling_candidates.append(pkg_root.parents[2] / _PKG_NAME)
-    if pkg_root.parent != pkg_root:
-        sibling_candidates.append(pkg_root.parent / _PKG_NAME)
-
-    seen: set[Path] = {pkg_root}
-    for sib in sibling_candidates:
-        sib_res = sib.resolve()
-        if sib_res in seen:
-            continue
-        seen.add(sib_res)
-        if (sib_res / "artifacts").is_dir():
-            return sib_res
-
-    # 6. Cache directory if populated.
-    cache_home = (Path("~/.cache") / _PKG_NAME).expanduser().resolve()
-    if (cache_home / "artifacts").is_dir():
-        return cache_home
-
-    # 7. Default unpopulated target (prefer FAST_ARTIFACTS_ROOT if configured, else ~/.cache/fast-pplx).
-    if env_art_root:
-        return (Path(env_art_root).expanduser().resolve() / _PKG_NAME).resolve()
-    return cache_home
+    eff_anchor = anchor_file if anchor_file is not None else (_anchor_file if _anchor_file is not None else __file__)
+    resolved_anchor = Path(eff_anchor).resolve()
+    depth_up = 3 if len(resolved_anchor.parents) >= 3 else 1
+    return resolve_home_dir(
+        resolved_anchor,
+        env_var=_HOME_ENV_VAR,
+        cache_name=_PKG_NAME,
+        home=home,
+        depth_up=depth_up,
+        marker_dirs=("artifacts",),
+    )
 
 
 @dataclass(frozen=True)

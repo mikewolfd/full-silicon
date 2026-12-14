@@ -17,42 +17,9 @@ make setup SETUP_ARGS="--packages bge-small,pplx"
 
 ## Verification and test targets
 
-Hardware suites touch the GPU and Apple Neural Engine and self-serialize on a host lockfile (`/tmp/m4_gpu_validation.lock`) so concurrent processes do not contend on accelerators.
+Use the [verification commands](AGENTS.md#verification-and-hygiene) from the repository root. `make test-cpu-pausable` schedules the CPU regression suite. For a native C++ or Objective-C++ rebuild, run `.venv/bin/fast-worker run --profile cpu --pausable -- make native`.
 
-For queued hardware jobs, use the Shortest-Job-First priority wrapper (`fast-gpu-queue` / `scripts/gpu_queue.py`) so quick 2-minute Stage-0 screens run ahead of multi-hour sweeps while remaining mutually exclusive with legacy `flock` jobs; keep pure-CPU tests (`make test-cpu`) off the GPU lock, and screen candidates with `make bench-medium-2m` before running full multi-hour suites:
-
-```bash
-.venv/bin/python scripts/gpu_queue.py run --est-sec 120 --label "medium-2m" -- make bench-medium-2m
-.venv/bin/python scripts/gpu_queue.py status
-```
-
-For multi-job or multi-machine scheduling across GPU, CPU, and ANE workloads (with BoPF anti-starvation aging, Row-61 strict quiescence, PGID memory/signal teardown, and automatic legacy `flock` interop), use `fast-worker`:
-
-```bash
-# Single-machine zero-config (auto-starts a local loopback daemon on first run/submit)
-fast-worker run --profile bench --cpu-cores 4 --est-sec 120 --label "medium-2m" -- make bench-medium-2m
-fast-worker run --profile gpu   --est-sec 300 -- .venv/bin/python scripts/bench_suite.py
-fast-worker run --profile cpu   --cpu-cores 2 -- .venv/bin/python -m pytest -q packages/fast-worker/tests
-fast-worker status --why        # Strictly read-only (never auto-starts a daemon)
-fast-worker tune <job_id> --priority -5
-
-# Multi-machine lab mode (fail-closed bearer auth via --token-file; never pass secrets on argv)
-fast-worker up --bind <lan-or-tailscale-ip>:7842 --token-file "$HOME/.config/fast-worker/token"
-fast-worker agent --coordinator http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token"
-fast-worker run --url http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token" --sync bundle -- <cmd>
-```
-
-The bench profile checks measured CPU headroom for the requested cores. Add `--quiesce strict` when collecting a quiet-host Row-61 receipt. The benchmark guide includes the W1 command and stock environment. [Benchmark guide](docs/BENCHMARKS.md#8-reproducible-cli-invocations)
-
-`fast-gpu-queue` CLI callers delegate to `fast-worker` by default (`FAST_WORKER_DELEGATE=0` opts out to standalone `fast_shared.gpu_queue`, and falls back automatically if `fast-worker` is unavailable).
-
-```bash
-make test-cpu      # Fast CPU-only regression tests across all packages
-make test-hw       # Full per-package test suites (GPU / ANE serialized)
-make worker-status # Read-only fast-worker cluster & queue status
-make guard         # Static dtype, boolean-mask, and Core ML placement lints
-make native        # Rebuild native C++/Objective-C++ ANE & NEON libraries
-```
+For a quick hardware check or a standard timed run, use the [worker profiles and examples](AGENTS.md#running-jobs). The [multi-machine guide](packages/fast-worker/README.md#multi-machine-lab-mode) covers coordinator setup, remote workers, and workspace bundles.
 
 ## Monorepo layout and sibling synchronization
 

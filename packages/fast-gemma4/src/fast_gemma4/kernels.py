@@ -19,6 +19,15 @@ from fast_shared.metal_mpp_bf16 import (
 
 MAX_KV_SPLITS = 32
 
+_G4_ADDR_HELPERS_HEADER = """
+inline const device bfloat4* _g4_as_bf4(const device bfloat* p) { return (const device bfloat4*)p; }
+inline const constant bfloat4* _g4_as_bf4(const constant bfloat* p) { return (const constant bfloat4*)p; }
+inline const device vec<int8_t, 4>* _g4_as_i8x4(const device int8_t* p) { return (const device vec<int8_t, 4>*)p; }
+inline const constant vec<int8_t, 4>* _g4_as_i8x4(const constant int8_t* p) { return (const constant vec<int8_t, 4>*)p; }
+inline const device float4* _g4_as_f4(const device float* p) { return (const device float4*)p; }
+inline const constant float4* _g4_as_f4(const constant float* p) { return (const constant float4*)p; }
+"""
+
 __all__ = [
     "MAX_KV_SPLITS",
     "dequant_kv_pair_i8_bf16",
@@ -61,6 +70,8 @@ _RAGGED_KV_ONLY_KERNELS: dict[tuple[int, int, bool], object] = {}
 _PLE_GEGLU_IDX_KERNELS: dict[int, tuple[object, int]] = {}
 _SOFTCAP_ARGMAX_KERNELS: dict[tuple[int, int, float], object] = {}
 _SOFTCAP_ARGMAX_TELEM_KERNELS: dict[tuple[int, int, float, bool], object] = {}
+_SOFTCAP_ARGMAX_SPLITV_S1_KERNELS: dict[tuple[int, int, float, bool, bool], object] = {}
+_SOFTCAP_ARGMAX_SPLITV_S2_KERNELS: dict[tuple[bool, bool], object] = {}
 _QKV_I8_KERNELS: dict[int, object] = {}
 _QV_ONLY_I8_KERNELS: dict[int, object] = {}
 _DEQ_KV_PAIR_KERNELS: dict[tuple[int, int], object] = {}
@@ -68,7 +79,7 @@ _GATHER_DEQ_KV_PAIR_KERNELS: dict[tuple[int, int], object] = {}
 _GATHER_DEQ_V_ONLY_KERNELS: dict[tuple[int, int], object] = {}
 _PREFIX_RAGGED_SDPA_KERNELS: dict[tuple[int, int, int, bool], tuple[object, int]] = {}
 _PREFIX_SLOT_KERNELS: dict[tuple[int, int, int, bool, bool], tuple[object, int]] = {}
-_KEQV_V_ONLY_SLOT_KERNELS: dict[tuple[int, int, int, int, bool, bool], tuple[object, int]] = {}
+_KEQV_V_ONLY_SLOT_KERNELS: dict[tuple[int, int, int, int, bool, bool, int], tuple[object, int]] = {}
 _VEC4_REDUCE_KERNELS: dict[tuple[int, int], tuple[object, int]] = {}
 _PREFIX_RAGGED_REDUCE_KERNELS: dict[int, object] = {}
 
@@ -263,16 +274,13 @@ def fused_qkv_packed_norm_rope(
                 uint lid = tid & 31;
 
                 uint src_slot = (K_EQ_V != 0 && slot >= N_Q + N_KV) ? (slot - N_KV) : slot;
-                const device T* src = qkv_raw + ((size_t)b_l * N_IN + src_slot) * D;
+                auto src = qkv_raw + ((size_t)b_l * N_IN + src_slot) * D;
                 device T* dst;
-                const device T* wn = nullptr;
                 bool do_rope = true;
                 if (slot < N_Q) {{
                     dst = q_out + ((size_t)b_l * N_Q + slot) * D;
-                    wn = w_qn;
                 }} else if (slot < N_Q + N_KV) {{
                     dst = k_out + ((size_t)b_l * N_KV + (slot - N_Q)) * D;
-                    wn = w_kn;
                 }} else {{
                     dst = v_out + ((size_t)b_l * N_KV + (slot - N_Q - N_KV)) * D;
                     do_rope = false;
@@ -290,9 +298,12 @@ def fused_qkv_packed_norm_rope(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float inv_rms = sg[0];
 
-                if (wn != nullptr) {{
-                    x0 = x0 * inv_rms * float(wn[tid]);
-                    x1 = x1 * inv_rms * float(wn[tid + HD]);
+                if (slot < N_Q) {{
+                    x0 = x0 * inv_rms * float(w_qn[tid]);
+                    x1 = x1 * inv_rms * float(w_qn[tid + HD]);
+                }} else if (slot < N_Q + N_KV) {{
+                    x0 = x0 * inv_rms * float(w_kn[tid]);
+                    x1 = x1 * inv_rms * float(w_kn[tid + HD]);
                 }} else {{
                     x0 = x0 * inv_rms;
                     x1 = x1 * inv_rms;
@@ -363,7 +374,7 @@ def _get_ragged_qkv_kernel(head_dim: int, n_q: int, n_kv: int, k_eq_v: bool = Fa
     threadgroup float tg_y[D];
 
     int src_h = (K_EQ_V != 0 && h >= N_Q + N_KV) ? (h - N_KV) : h;
-    const device bfloat* in_ptr = qkv + ((size_t)row * N_IN + src_h) * D;
+    auto in_ptr = qkv + ((size_t)row * N_IN + src_h) * D;
     float x0 = (float)in_ptr[tid];
     float x1 = (D > TPT) ? (float)in_ptr[tid + TPT] : 0.0f;
     float ss = x0 * x0 + ((D > TPT) ? (x1 * x1) : 0.0f);
@@ -386,9 +397,12 @@ def _get_ragged_qkv_kernel(head_dim: int, n_q: int, n_kv: int, k_eq_v: bool = Fa
         return;
     }}
 
-    const device bfloat* nw = (h < N_Q) ? wq : wk;
-    tg_y[tid] = x0 * inv_rms * (float)nw[tid];
-    if (D > TPT) tg_y[tid + TPT] = x1 * inv_rms * (float)nw[tid + TPT];
+    float nw0 = (h < N_Q) ? (float)wq[tid] : (float)wk[tid];
+    tg_y[tid] = x0 * inv_rms * nw0;
+    if (D > TPT) {{
+        float nw1 = (h < N_Q) ? (float)wq[tid + TPT] : (float)wk[tid + TPT];
+        tg_y[tid + TPT] = x1 * inv_rms * nw1;
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < HALF_D) {{
@@ -446,7 +460,7 @@ def _get_ragged_q_kernel(head_dim: int, n_q: int):
     threadgroup float tg_w[NSG];
     threadgroup float tg_y[D];
 
-    const device bfloat* in_ptr = q_in + ((size_t)row * N_Q + h) * D;
+    auto in_ptr = q_in + ((size_t)row * N_Q + h) * D;
     float x0 = (float)in_ptr[tid];
     float x1 = (D > TPT) ? (float)in_ptr[tid + TPT] : 0.0f;
     float ss = x0 * x0 + ((D > TPT) ? (x1 * x1) : 0.0f);
@@ -605,7 +619,7 @@ def _get_ragged_kv_only_kernel(head_dim: int, n_kv: int, k_eq_v: bool = False):
     threadgroup float tg_y[D];
 
     int src_h = (K_EQ_V != 0 && h >= N_KV) ? (h - N_KV) : h;
-    const device bfloat* in_ptr = kv + ((size_t)row * N_IN + src_h) * D;
+    auto in_ptr = kv + ((size_t)row * N_IN + src_h) * D;
     float x0 = (float)in_ptr[tid];
     float x1 = (D > TPT) ? (float)in_ptr[tid + TPT] : 0.0f;
     float ss = x0 * x0 + ((D > TPT) ? (x1 * x1) : 0.0f);
@@ -788,8 +802,8 @@ def fused_ple_geglu_indexed(gate: mx.array, pli: mx.array, layer_idx_mx: mx.arra
     int l_idx = layer_idx[0];
     uint row = threadgroup_position_in_grid.y;
     uint tid = thread_position_in_threadgroup.x;
-    const device bfloat4* gp = (const device bfloat4*)(gate + (size_t)row * PD + tid * 4);
-    const device bfloat4* pp = (const device bfloat4*)(pli + ((size_t)row * N_L + l_idx) * PD + tid * 4);
+    auto gp = _g4_as_bf4(gate + (size_t)row * PD + tid * 4);
+    auto pp = _g4_as_bf4(pli + ((size_t)row * N_L + l_idx) * PD + tid * 4);
     device bfloat4* op = (device bfloat4*)(out + (size_t)row * PD + tid * 4);
     bfloat4 gv = *gp;
     bfloat4 pv = *pp;
@@ -803,6 +817,7 @@ def fused_ple_geglu_indexed(gate: mx.array, pli: mx.array, layer_idx_mx: mx.arra
             name=f"g4_fused_ple_geglu_idx_d{ple_d}",
             input_names=["gate", "pli", "layer_idx"],
             output_names=["out"],
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         entry = (kern, tg)
@@ -826,22 +841,76 @@ def fused_ple_geglu_indexed(gate: mx.array, pli: mx.array, layer_idx_mx: mx.arra
 mpp_fused_geglu_bf16_v4 = mpp_fused_geglu_bf16
 
 
-def _get_softcap_argmax_telem_kernel(stride: int, v_lim: int, softcap: float, has_mask: bool):
-    key = (stride, v_lim, float(softcap), bool(has_mask))
-    kern = _SOFTCAP_ARGMAX_TELEM_KERNELS.get(key)
-    if kern is not None:
-        return kern
+def _select_softcap_splitv_parts(rows: int, v_lim: int) -> int:
+    """Choose 2-stage Split-V partition count `P in [1, 64]` for `fused_softcap_argmax_bf16`.
+
+    Engages Split-V when `rows < 32` and `v_lim >= 8192` so small-batch (`B=1..31`) large-vocab
+    (`V=262K`) softcap argmax + telemetry saturates all Apple Silicon GPU cores instead of 1 core.
+    """
+    if rows <= 0 or rows >= 32 or v_lim < 8192:
+        return 1
+    p_by_rows = (64 + rows - 1) // rows
+    p_by_v = max(1, v_lim // 1024)
+    p = min(64, p_by_rows, p_by_v)
+    return p if p >= 2 else 1
+
+
+def _build_softcap_argmax_scan_source(
+    *,
+    stride: int,
+    v_lim: int,
+    softcap: float,
+    want_telem: bool,
+    has_mask: bool,
+    split_v: bool,
+) -> str:
+    """Build single-stage or Split-V Stage-1 softcap argmax (+ optional telemetry) MSL source."""
     out_cols = 4 if has_mask else 3
-    mask_flag = 1 if has_mask else 0
-    mask_ptr_decl = (
-        "int mask_words = (int)valid_mask_shape[1];\n    const device uint* mp = valid_mask + (size_t)row * mask_words;"
-        if has_mask
-        else ""
-    )
-    mask_loop_code = (
+    part_cols = 7 if has_mask else 5
+    use_vec4 = (stride % 4) == 0
+    monotone_skip = (not want_telem) and (softcap > 0.0)
+
+    if split_v:
+        part_bounds = """
+    uint part = threadgroup_position_in_grid.y;
+    uint P = threadgroups_per_grid.y;
+    uint chunk = (((uint)V + P - 1u) / P + 3u) & ~3u;
+    uint p_start = part * chunk;
+    uint p_end = min((uint)V, p_start + chunk);
         """
+    else:
+        part_bounds = """
+    uint p_start = 0u;
+    uint p_end = (uint)V;
+        """
+
+    if want_telem:
+        mask_ptr_decl = (
+            "int mask_words = (int)valid_mask_shape[1];\n    auto mp = valid_mask + (ulong)row * (ulong)mask_words;"
+            if has_mask
+            else ""
+        )
+        elem_body_mask_vec = (
+            """
+            if (((mword >> (mshift + k)) & 1u) != 0u) {
+                if (s_val == 0.0f) {
+                    m_val = v;
+                    s_val = 1.0f;
+                } else if (v > m_val) {
+                    s_val = s_val * metal::precise::exp(m_val - v) + 1.0f;
+                    m_val = v;
+                } else {
+                    s_val += metal::precise::exp(v - m_val);
+                }
+            }
+            """
+            if has_mask
+            else ""
+        )
+        elem_body_mask_scalar = (
+            """
         uint mword = mp[j >> 5];
-        if (((mword >> (j & 31)) & 1u) != 0u) {
+        if (((mword >> (j & 31u)) & 1u) != 0u) {
             if (s_val == 0.0f) {
                 m_val = v;
                 s_val = 1.0f;
@@ -852,98 +921,47 @@ def _get_softcap_argmax_telem_kernel(stride: int, v_lim: int, softcap: float, ha
                 s_val += metal::precise::exp(v - m_val);
             }
         }
+            """
+            if has_mask
+            else ""
+        )
+        telem_update_vec = f"""
+            float raw_f = (float)bk;
+            float v = metal::precise::tanh(raw_f * INV_SC_F) * SC_F;
+            if (best_i < 0 || v > best_v) {{
+                second_v = best_v;
+                best_v = v;
+                best_i = (int)(j + k);
+            }} else if (v > second_v) {{
+                second_v = v;
+            }}
+            if (s_all == 0.0f) {{
+                m_all = v;
+                s_all = 1.0f;
+                w_all = 0.0f;
+            }} else if (v > m_all) {{
+                float alpha = metal::precise::exp(m_all - v);
+                w_all = (w_all + (v - m_all) * s_all) * alpha;
+                s_all = s_all * alpha + 1.0f;
+                m_all = v;
+            }} else {{
+                float d = m_all - v;
+                float ev = metal::precise::exp(-d);
+                s_all += ev;
+                w_all += d * ev;
+            }}
+            {elem_body_mask_vec}
         """
-        if has_mask
-        else ""
-    )
-    mask_simd_code = (
-        """
-        float omv = simd_shuffle_down(m_val, offset);
-        float osv = simd_shuffle_down(s_val, offset);
-        if (osv > 0.0f) {
-            if (s_val == 0.0f) {
-                m_val = omv;
-                s_val = osv;
-            } else {
-                float nmv = max(m_val, omv);
-                s_val = s_val * metal::precise::exp(m_val - nmv) + osv * metal::precise::exp(omv - nmv);
-                m_val = nmv;
-            }
-        }
-        """
-        if has_mask
-        else ""
-    )
-    mask_tg_decl = "threadgroup float tg_mv[8];\n    threadgroup float tg_sv[8];" if has_mask else ""
-    mask_tg_store = "tg_mv[sid] = m_val;\n        tg_sv[sid] = s_val;" if has_mask else ""
-    mask_final_load = (
-        "float fmv = (lid < 8) ? tg_mv[lid] : -INFINITY;\n        float fsv = (lid < 8) ? tg_sv[lid] : 0.0f;"
-        if has_mask
-        else ""
-    )
-    mask_final_simd = (
-        """
-            float omv = simd_shuffle_down(fmv, offset);
-            float osv = simd_shuffle_down(fsv, offset);
-            if (osv > 0.0f) {
-                if (fsv == 0.0f) {
-                    fmv = omv;
-                    fsv = osv;
-                } else {
-                    float nmv = max(fmv, omv);
-                    fsv = fsv * metal::precise::exp(fmv - nmv) + osv * metal::precise::exp(omv - nmv);
-                    fmv = nmv;
-                }
-            }
-        """
-        if has_mask
-        else ""
-    )
-    mask_epilogue = (
-        "stats[tbase + 3] = (fsv > 0.0f) ? (fmv + metal::precise::log(fsv)) : -INFINITY;"
-        if has_mask
-        else ""
-    )
-    src = f"""
-    constexpr int STRIDE = {stride};
-    constexpr int V = {v_lim};
-    constexpr int OUT_COLS = {out_cols};
-    constexpr float SC_F = {softcap:.8e}f;
-    constexpr float INV_SC_F = 1.0f / SC_F;
-
-    uint row = threadgroup_position_in_grid.x;
-    uint tid = thread_index_in_threadgroup;
-    uint sid = tid >> 5;
-    uint lid = tid & 31;
-
-    const device bfloat* rp = raw_lg + (size_t)row * STRIDE;
-    {mask_ptr_decl}
-    float best_v = -INFINITY;
-    int best_i = -1;
-    float second_v = -INFINITY;
-    float m_all = -INFINITY;
-    float s_all = 0.0f;
-    float w_all = 0.0f;
-    float m_val = -INFINITY;
-    float s_val = 0.0f;
-    bool saw_nan = false;
-
-    for (int j = (int)tid; j < V; j += 256) {{
-        if ((as_type<ushort>(rp[j]) & 0x7f80u) == 0x7f80u) {{
-            saw_nan = true;
-            continue;
-        }}
-        float raw_f = (float)rp[j];
+        telem_update_scalar = f"""
+        float raw_f = (float)bk;
         float v = metal::precise::tanh(raw_f * INV_SC_F) * SC_F;
-
         if (best_i < 0 || v > best_v) {{
             second_v = best_v;
             best_v = v;
-            best_i = j;
+            best_i = (int)j;
         }} else if (v > second_v) {{
             second_v = v;
         }}
-
         if (s_all == 0.0f) {{
             m_all = v;
             s_all = 1.0f;
@@ -959,9 +977,163 @@ def _get_softcap_argmax_telem_kernel(stride: int, v_lim: int, softcap: float, ha
             s_all += ev;
             w_all += d * ev;
         }}
-        {mask_loop_code}
+        {elem_body_mask_scalar}
+        """
+        if use_vec4:
+            mword_load = "uint mword = mp[j >> 5];\n        uint mshift = j & 31u;" if has_mask else ""
+            scan_loop = f"""
+    if (p_start < p_end) {{
+        uint p_end4 = p_end & ~3u;
+        for (uint j = p_start + tid * 4u; j < p_end4; j += 1024u) {{
+            bfloat4 bv = *_g4_as_bf4(rp + j);
+            {mword_load}
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {{
+                bfloat bk = bv[k];
+                if ((as_type<ushort>(bk) & 0x7f80u) == 0x7f80u) {{
+                    saw_nan = true;
+                    continue;
+                }}
+                {telem_update_vec}
+            }}
+        }}
+        uint jt = p_end4 + tid;
+        if (jt < p_end) {{
+            uint j = jt;
+            bfloat bk = rp[j];
+            if ((as_type<ushort>(bk) & 0x7f80u) == 0x7f80u) {{
+                saw_nan = true;
+            }} else {{
+                {telem_update_scalar}
+            }}
+        }}
     }}
+            """
+        else:
+            scan_loop = f"""
+    for (uint j = p_start + tid; j < p_end; j += 256u) {{
+        bfloat bk = rp[j];
+        if ((as_type<ushort>(bk) & 0x7f80u) == 0x7f80u) {{
+            saw_nan = true;
+            continue;
+        }}
+        {telem_update_scalar}
+    }}
+            """
 
+        mask_simd_code = (
+            """
+        float omv = simd_shuffle_down(m_val, offset);
+        float osv = simd_shuffle_down(s_val, offset);
+        if (osv > 0.0f) {
+            if (s_val == 0.0f) {
+                m_val = omv;
+                s_val = osv;
+            } else {
+                float nmv = max(m_val, omv);
+                s_val = s_val * metal::precise::exp(m_val - nmv) + osv * metal::precise::exp(omv - nmv);
+                m_val = nmv;
+            }
+        }
+            """
+            if has_mask
+            else ""
+        )
+        mask_tg_decl = "threadgroup float tg_mv[8];\n    threadgroup float tg_sv[8];" if has_mask else ""
+        mask_tg_store = "tg_mv[sid] = m_val;\n        tg_sv[sid] = s_val;" if has_mask else ""
+        mask_final_load = (
+            "float fmv = (lid < 8) ? tg_mv[lid] : -INFINITY;\n        float fsv = (lid < 8) ? tg_sv[lid] : 0.0f;"
+            if has_mask
+            else ""
+        )
+        mask_final_simd = (
+            """
+            float omv = simd_shuffle_down(fmv, offset);
+            float osv = simd_shuffle_down(fsv, offset);
+            if (osv > 0.0f) {
+                if (fsv == 0.0f) {
+                    fmv = omv;
+                    fsv = osv;
+                } else {
+                    float nmv = max(fmv, omv);
+                    fsv = fsv * metal::precise::exp(fmv - nmv) + osv * metal::precise::exp(omv - nmv);
+                    fmv = nmv;
+                }
+            }
+            """
+            if has_mask
+            else ""
+        )
+        if split_v:
+            mask_part_store = (
+                "part_stats[ob + 5] = fmv;\n                part_stats[ob + 6] = fsv;"
+                if has_mask
+                else ""
+            )
+            epilogue = f"""
+        if (lid == 0) {{
+            size_t pi = (size_t)row * (size_t)P + (size_t)part;
+            size_t ob = pi * (size_t){part_cols};
+            part_idx[pi] = fnan ? -2 : fi;
+            part_stats[ob + 0] = fv;
+            part_stats[ob + 1] = fs2;
+            part_stats[ob + 2] = fm;
+            part_stats[ob + 3] = fs;
+            part_stats[ob + 4] = fw;
+            {mask_part_store}
+        }}
+            """
+        else:
+            mask_epilogue = (
+                "stats[tbase + 3] = (fsv > 0.0f) ? (fmv + metal::precise::log(fsv)) : -INFINITY;"
+                if has_mask
+                else ""
+            )
+            epilogue = f"""
+        if (lid == 0) {{
+            size_t tbase = (size_t)row * (size_t){out_cols};
+            if (fnan || fi < 0) {{
+                out_idx[row] = -1;
+                #pragma unroll
+                for (int c = 0; c < {out_cols}; ++c) {{
+                    stats[tbase + c] = NAN;
+                }}
+            }} else {{
+                out_idx[row] = fi;
+                float log_s = (fs > 0.0f) ? metal::precise::log(fs) : 0.0f;
+                float lse_all = fm + log_s;
+                float h_pre = (fs > 0.0f) ? max(0.0f, (fw / fs) + log_s) : 0.0f;
+                float margin = (fs2 > -INFINITY) ? max(0.0f, fv - fs2) : 0.0f;
+                stats[tbase + 0] = lse_all;
+                stats[tbase + 1] = h_pre;
+                stats[tbase + 2] = margin;
+                {mask_epilogue}
+            }}
+        }}
+            """
+        return f"""
+    constexpr int STRIDE = {stride};
+    constexpr int V = {v_lim};
+    constexpr float SC_F = {softcap:.8e}f;
+    constexpr float INV_SC_F = 1.0f / SC_F;
+
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint sid = tid >> 5;
+    uint lid = tid & 31;
+{part_bounds}
+    auto rp = raw_lg + (ulong)row * (ulong)STRIDE;
+    {mask_ptr_decl}
+    float best_v = -INFINITY;
+    int best_i = -1;
+    float second_v = -INFINITY;
+    float m_all = -INFINITY;
+    float s_all = 0.0f;
+    float w_all = 0.0f;
+    float m_val = -INFINITY;
+    float s_val = 0.0f;
+    bool saw_nan = false;
+{scan_loop}
     saw_nan = simd_any(saw_nan);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {{
@@ -1070,92 +1242,95 @@ def _get_softcap_argmax_telem_kernel(stride: int, v_lim: int, softcap: float, ha
             }}
             {mask_final_simd}
         }}
-        if (lid == 0) {{
-            size_t tbase = (size_t)row * OUT_COLS;
-            if (fnan || fi < 0) {{
-                out_idx[row] = -1;
-                #pragma unroll
-                for (int c = 0; c < OUT_COLS; ++c) {{
-                    stats[tbase + c] = NAN;
+{epilogue}
+    }}
+        """
+
+    # Plain mode (no telemetry): monotone raw_f skip preserves exact softcap saturation ties!
+    if monotone_skip:
+        plain_init_raw = "    float best_raw = -INFINITY;\n"
+        plain_step = """
+            float raw_f = (float)bk;
+            if (best_i < 0 || raw_f > best_raw) {
+                float v = metal::precise::tanh(raw_f * INV_SC_F) * SC_F;
+                if (best_i < 0 || v > best_v) {
+                    best_v = v;
+                    best_raw = raw_f;
+                    best_i = (int)idx_cur;
+                } else if (v == best_v) {
+                    best_raw = raw_f;
+                }
+            }
+        """
+    else:
+        plain_init_raw = ""
+        plain_step = """
+            float raw_f = (float)bk;
+            float v = metal::precise::tanh(raw_f * INV_SC_F) * SC_F;
+            if (best_i < 0 || v > best_v) {
+                best_v = v;
+                best_i = (int)idx_cur;
+            }
+        """
+
+    if use_vec4:
+        scan_loop = f"""
+    if (p_start < p_end) {{
+        uint p_end4 = p_end & ~3u;
+        for (uint j = p_start + tid * 4u; j < p_end4; j += 1024u) {{
+            bfloat4 bv = *_g4_as_bf4(rp + j);
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {{
+                bfloat bk = bv[k];
+                if ((as_type<ushort>(bk) & 0x7f80u) == 0x7f80u) {{
+                    saw_nan = true;
+                    continue;
                 }}
+                uint idx_cur = j + k;
+                {plain_step}
+            }}
+        }}
+        uint jt = p_end4 + tid;
+        if (jt < p_end) {{
+            bfloat bk = rp[jt];
+            if ((as_type<ushort>(bk) & 0x7f80u) == 0x7f80u) {{
+                saw_nan = true;
             }} else {{
-                out_idx[row] = fi;
-                float log_s = (fs > 0.0f) ? metal::precise::log(fs) : 0.0f;
-                float lse_all = fm + log_s;
-                float h_pre = (fs > 0.0f) ? max(0.0f, (fw / fs) + log_s) : 0.0f;
-                float margin = (fs2 > -INFINITY) ? max(0.0f, fv - fs2) : 0.0f;
-                stats[tbase + 0] = lse_all;
-                stats[tbase + 1] = h_pre;
-                stats[tbase + 2] = margin;
-                {mask_epilogue}
+                uint idx_cur = jt;
+                {plain_step}
             }}
         }}
     }}
-    """
-    in_names = ["raw_lg", "valid_mask"] if has_mask else ["raw_lg"]
-    kern = mx.fast.metal_kernel(
-        name=f"g4_fused_softcap_argmax_telem_s{stride}_v{v_lim}_m{mask_flag}",
-        input_names=in_names,
-        output_names=["out_idx", "stats"],
-        source=src,
-    )
-    _SOFTCAP_ARGMAX_TELEM_KERNELS[key] = kern
-    return kern
+        """
+    else:
+        scan_loop = f"""
+    for (uint j = p_start + tid; j < p_end; j += 256u) {{
+        bfloat bk = rp[j];
+        if ((as_type<ushort>(bk) & 0x7f80u) == 0x7f80u) {{
+            saw_nan = true;
+            continue;
+        }}
+        uint idx_cur = j;
+        {plain_step}
+    }}
+        """
 
+    if split_v:
+        epilogue = """
+        if (lid == 0) {
+            size_t pi = (size_t)row * (size_t)P + (size_t)part;
+            part_idx[pi] = fnan ? -2 : fi;
+            part_val[pi] = fv;
+        }
+        """
+    else:
+        epilogue = """
+        if (lid == 0) {
+            out_idx[row] = (fnan || fi < 0) ? -1 : fi;
+        }
+        """
 
-def fused_softcap_argmax_bf16(
-    raw_lg: mx.array,
-    softcap: float = 30.0,
-    vocab_limit: int | None = None,
-    *,
-    collect_telemetry: bool = False,
-    valid_mask_u32: mx.array | None = None,
-) -> mx.array | tuple[mx.array, mx.array]:
-    """Single-pass BF16 softcap + argmax (+ optional zero-copy GPU telemetry) without extra `[B, V]` reads.
-
-    Returns `-1` on any row containing `NaN` (including all-NaN rows) instead of silently emitting `0`.
-    When `collect_telemetry=True` (or `valid_mask_u32` is provided), returns `(out_idx, telemetry)` where
-    `telemetry` is `float32 [B, 3]` (`[lse_all, H_pre, top2_margin]`) or `[B, 4]` (`[..., lse_valid]`).
-    """
-    stride = int(raw_lg.shape[-1])
-    v_lim = int(vocab_limit) if vocab_limit is not None else stride
-    if stride <= 0 or v_lim <= 0 or v_lim > stride:
-        raise ValueError(f"Invalid vocab_limit={v_lim} for stride={stride}")
-    B = int(raw_lg.size) // stride
-    want_telem = bool(collect_telemetry or valid_mask_u32 is not None)
-    has_mask = valid_mask_u32 is not None
-    out_cols = 4 if has_mask else 3
-    if B == 0:
-        empty_idx = mx.zeros((0,), dtype=mx.int32)
-        if want_telem:
-            return empty_idx, mx.zeros((0, out_cols), dtype=mx.float32)
-        return empty_idx
-    raw_lg = mx.contiguous(raw_lg)
-    if want_telem:
-        inputs = [raw_lg]
-        if valid_mask_u32 is not None:
-            if valid_mask_u32.dtype != mx.uint32:
-                valid_mask_u32 = valid_mask_u32.astype(mx.uint32)
-            mask_2d = mx.contiguous(valid_mask_u32.reshape(B, -1))
-            if int(mask_2d.shape[1]) * 32 < v_lim:
-                raise ValueError(
-                    f"valid_mask_u32 has {int(mask_2d.shape[1]) * 32} bits per row < vocab_limit={v_lim}"
-                )
-            inputs.append(mask_2d)
-        tkern = _get_softcap_argmax_telem_kernel(stride, v_lim, float(softcap), has_mask=has_mask)
-        out_idx, stats = tkern(
-            inputs=inputs,
-            output_shapes=[(B,), (B, out_cols)],
-            output_dtypes=[mx.int32, mx.float32],
-            grid=(B * 256, 1, 1),
-            threadgroup=(256, 1, 1),
-        )
-        return out_idx, stats
-
-    key = (stride, v_lim, float(softcap))
-    kern = _SOFTCAP_ARGMAX_KERNELS.get(key)
-    if kern is None:
-        src = f"""
+    return f"""
     constexpr int STRIDE = {stride};
     constexpr int V = {v_lim};
     constexpr float SC_F = {softcap:.8e}f;
@@ -1165,25 +1340,12 @@ def fused_softcap_argmax_bf16(
     uint tid = thread_index_in_threadgroup;
     uint sid = tid >> 5;
     uint lid = tid & 31;
-
-    const device bfloat* rp = raw_lg + (size_t)row * STRIDE;
+{part_bounds}
+    auto rp = raw_lg + (ulong)row * (ulong)STRIDE;
     float best_v = -INFINITY;
-    int best_i = -1;
+{plain_init_raw}    int best_i = -1;
     bool saw_nan = false;
-
-    for (int j = (int)tid; j < V; j += 256) {{
-        if ((as_type<ushort>(rp[j]) & 0x7f80u) == 0x7f80u) {{
-            saw_nan = true;
-            continue;
-        }}
-        float raw_f = (float)rp[j];
-        float v = metal::precise::tanh(raw_f * INV_SC_F) * SC_F;
-        if (v > best_v) {{
-            best_v = v;
-            best_i = j;
-        }}
-    }}
-
+{scan_loop}
     saw_nan = simd_any(saw_nan);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {{
@@ -1219,18 +1381,411 @@ def fused_softcap_argmax_bf16(
                 fi = oi;
             }}
         }}
-        if (lid == 0) {{
-            out_idx[row] = (fnan || fi < 0) ? -1 : fi;
+{epilogue}
+    }}
+    """
+
+
+def _get_softcap_argmax_telem_kernel(stride: int, v_lim: int, softcap: float, has_mask: bool):
+    key = (stride, v_lim, float(softcap), bool(has_mask))
+    kern = _SOFTCAP_ARGMAX_TELEM_KERNELS.get(key)
+    if kern is not None:
+        return kern
+    mask_flag = 1 if has_mask else 0
+    src = _build_softcap_argmax_scan_source(
+        stride=stride,
+        v_lim=v_lim,
+        softcap=float(softcap),
+        want_telem=True,
+        has_mask=bool(has_mask),
+        split_v=False,
+    )
+    in_names = ["raw_lg", "valid_mask"] if has_mask else ["raw_lg"]
+    kern = mx.fast.metal_kernel(
+        name=f"g4_fused_softcap_argmax_telem_s{stride}_v{v_lim}_m{mask_flag}",
+        input_names=in_names,
+        output_names=["out_idx", "stats"],
+        header=_G4_ADDR_HELPERS_HEADER,
+        source=src,
+    )
+    _SOFTCAP_ARGMAX_TELEM_KERNELS[key] = kern
+    return kern
+
+
+def _get_softcap_argmax_plain_kernel(stride: int, v_lim: int, softcap: float):
+    key = (stride, v_lim, float(softcap))
+    kern = _SOFTCAP_ARGMAX_KERNELS.get(key)
+    if kern is not None:
+        return kern
+    src = _build_softcap_argmax_scan_source(
+        stride=stride,
+        v_lim=v_lim,
+        softcap=float(softcap),
+        want_telem=False,
+        has_mask=False,
+        split_v=False,
+    )
+    kern = mx.fast.metal_kernel(
+        name=f"g4_fused_softcap_argmax_s{stride}_v{v_lim}",
+        input_names=["raw_lg"],
+        output_names=["out_idx"],
+        header=_G4_ADDR_HELPERS_HEADER,
+        source=src,
+    )
+    _SOFTCAP_ARGMAX_KERNELS[key] = kern
+    return kern
+
+
+def _get_softcap_argmax_splitv_stage1_kernel(
+    stride: int, v_lim: int, softcap: float, *, want_telem: bool, has_mask: bool
+):
+    key = (stride, v_lim, float(softcap), bool(want_telem), bool(has_mask))
+    kern = _SOFTCAP_ARGMAX_SPLITV_S1_KERNELS.get(key)
+    if kern is not None:
+        return kern
+    src = _build_softcap_argmax_scan_source(
+        stride=stride,
+        v_lim=v_lim,
+        softcap=float(softcap),
+        want_telem=bool(want_telem),
+        has_mask=bool(has_mask),
+        split_v=True,
+    )
+    if want_telem:
+        in_names = ["raw_lg", "valid_mask"] if has_mask else ["raw_lg"]
+        out_names = ["part_idx", "part_stats"]
+        tag = f"telem_m{1 if has_mask else 0}"
+    else:
+        in_names = ["raw_lg"]
+        out_names = ["part_idx", "part_val"]
+        tag = "plain"
+    kern = mx.fast.metal_kernel(
+        name=f"g4_softcap_argmax_sv1_{tag}_s{stride}_v{v_lim}",
+        input_names=in_names,
+        output_names=out_names,
+        header=_G4_ADDR_HELPERS_HEADER,
+        source=src,
+    )
+    _SOFTCAP_ARGMAX_SPLITV_S1_KERNELS[key] = kern
+    return kern
+
+
+def _get_softcap_argmax_splitv_stage2_kernel(*, want_telem: bool, has_mask: bool):
+    key = (bool(want_telem), bool(has_mask))
+    kern = _SOFTCAP_ARGMAX_SPLITV_S2_KERNELS.get(key)
+    if kern is not None:
+        return kern
+    if not want_telem:
+        src = """
+    uint row = threadgroup_position_in_grid.x;
+    uint lid = thread_index_in_threadgroup;
+    uint P = (uint)part_idx_shape[1];
+    size_t rbase = (size_t)row * (size_t)P;
+
+    float fv = -INFINITY;
+    int fi = -1;
+    bool fnan = false;
+    for (uint p = lid; p < P; p += 32u) {
+        int oi = part_idx[rbase + p];
+        if (oi == -2) {
+            fnan = true;
+        } else if (oi >= 0) {
+            float ov = part_val[rbase + p];
+            if (fi < 0 || ov > fv || (ov == fv && oi < fi)) {
+                fv = ov;
+                fi = oi;
+            }
+        }
+    }
+    fnan = simd_any(fnan);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = simd_shuffle_down(fv, offset);
+        int oi = simd_shuffle_down(fi, offset);
+        if (oi >= 0 && (fi < 0 || ov > fv || (ov == fv && oi < fi))) {
+            fv = ov;
+            fi = oi;
+        }
+    }
+    if (lid == 0) {
+        out_idx[row] = (fnan || fi < 0) ? -1 : fi;
+    }
+        """
+        kern = mx.fast.metal_kernel(
+            name="g4_softcap_argmax_sv2_plain",
+            input_names=["part_idx", "part_val"],
+            output_names=["out_idx"],
+            source=src,
+        )
+    else:
+        part_cols = 7 if has_mask else 5
+        out_cols = 4 if has_mask else 3
+        mask_merge_loop = (
+            """
+            float omv = part_stats[ps_off + 5];
+            float osv = part_stats[ps_off + 6];
+            if (osv > 0.0f) {
+                if (fsv == 0.0f) {
+                    fmv = omv;
+                    fsv = osv;
+                } else {
+                    float nmv = max(fmv, omv);
+                    fsv = fsv * metal::precise::exp(fmv - nmv) + osv * metal::precise::exp(omv - nmv);
+                    fmv = nmv;
+                }
+            }
+            """
+            if has_mask
+            else ""
+        )
+        mask_merge_simd = (
+            """
+        float omv = simd_shuffle_down(fmv, offset);
+        float osv = simd_shuffle_down(fsv, offset);
+        if (osv > 0.0f) {
+            if (fsv == 0.0f) {
+                fmv = omv;
+                fsv = osv;
+            } else {
+                float nmv = max(fmv, omv);
+                fsv = fsv * metal::precise::exp(fmv - nmv) + osv * metal::precise::exp(omv - nmv);
+                fmv = nmv;
+            }
+        }
+            """
+            if has_mask
+            else ""
+        )
+        mask_epilogue = (
+            "stats[tbase + 3] = (fsv > 0.0f) ? (fmv + metal::precise::log(fsv)) : -INFINITY;"
+            if has_mask
+            else ""
+        )
+        src = f"""
+    constexpr int PART_COLS = {part_cols};
+    constexpr int OUT_COLS = {out_cols};
+    uint row = threadgroup_position_in_grid.x;
+    uint lid = thread_index_in_threadgroup;
+    uint P = (uint)part_idx_shape[1];
+    size_t rbase = (size_t)row * (size_t)P;
+
+    float fv = -INFINITY;
+    int fi = -1;
+    float fs2 = -INFINITY;
+    bool fnan = false;
+    float fm = -INFINITY;
+    float fs = 0.0f;
+    float fw = 0.0f;
+    float fmv = -INFINITY;
+    float fsv = 0.0f;
+
+    for (uint p = lid; p < P; p += 32u) {{
+        size_t pi_off = rbase + p;
+        int oi = part_idx[pi_off];
+        if (oi == -2) {{
+            fnan = true;
+            continue;
+        }}
+        if (oi >= 0) {{
+            size_t ps_off = pi_off * (size_t)PART_COLS;
+            float ov = part_stats[ps_off + 0];
+            float os2 = part_stats[ps_off + 1];
+            float om = part_stats[ps_off + 2];
+            float os = part_stats[ps_off + 3];
+            float ow = part_stats[ps_off + 4];
+            if (fi < 0) {{
+                fv = ov;
+                fi = oi;
+                fs2 = os2;
+            }} else if (ov > fv || (ov == fv && oi < fi)) {{
+                fs2 = max(fv, os2);
+                fv = ov;
+                fi = oi;
+            }} else {{
+                fs2 = max(fs2, ov);
+            }}
+            if (os > 0.0f) {{
+                if (fs == 0.0f) {{
+                    fm = om;
+                    fs = os;
+                    fw = ow;
+                }} else {{
+                    float nm = max(fm, om);
+                    float aa = metal::precise::exp(fm - nm);
+                    float ab = metal::precise::exp(om - nm);
+                    fw = (fw + (nm - fm) * fs) * aa + (ow + (nm - om) * os) * ab;
+                    fs = fs * aa + os * ab;
+                    fm = nm;
+                }}
+            }}
+            {mask_merge_loop}
+        }}
+    }}
+
+    fnan = simd_any(fnan);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        float ov = simd_shuffle_down(fv, offset);
+        int oi = simd_shuffle_down(fi, offset);
+        float os2 = simd_shuffle_down(fs2, offset);
+        if (oi >= 0) {{
+            if (fi < 0) {{
+                fv = ov;
+                fi = oi;
+                fs2 = os2;
+            }} else if (ov > fv || (ov == fv && oi < fi)) {{
+                fs2 = max(fv, os2);
+                fv = ov;
+                fi = oi;
+            }} else {{
+                fs2 = max(fs2, ov);
+            }}
+        }}
+        float om = simd_shuffle_down(fm, offset);
+        float os = simd_shuffle_down(fs, offset);
+        float ow = simd_shuffle_down(fw, offset);
+        if (os > 0.0f) {{
+            if (fs == 0.0f) {{
+                fm = om;
+                fs = os;
+                fw = ow;
+            }} else {{
+                float nm = max(fm, om);
+                float aa = metal::precise::exp(fm - nm);
+                float ab = metal::precise::exp(om - nm);
+                fw = (fw + (nm - fm) * fs) * aa + (ow + (nm - om) * os) * ab;
+                fs = fs * aa + os * ab;
+                fm = nm;
+            }}
+        }}
+        {mask_merge_simd}
+    }}
+
+    if (lid == 0) {{
+        size_t tbase = (size_t)row * (size_t)OUT_COLS;
+        if (fnan || fi < 0) {{
+            out_idx[row] = -1;
+            #pragma unroll
+            for (int c = 0; c < OUT_COLS; ++c) {{
+                stats[tbase + c] = NAN;
+            }}
+        }} else {{
+            out_idx[row] = fi;
+            float log_s = (fs > 0.0f) ? metal::precise::log(fs) : 0.0f;
+            float lse_all = fm + log_s;
+            float h_pre = (fs > 0.0f) ? max(0.0f, (fw / fs) + log_s) : 0.0f;
+            float margin = (fs2 > -INFINITY) ? max(0.0f, fv - fs2) : 0.0f;
+            stats[tbase + 0] = lse_all;
+            stats[tbase + 1] = h_pre;
+            stats[tbase + 2] = margin;
+            {mask_epilogue}
         }}
     }}
         """
         kern = mx.fast.metal_kernel(
-            name=f"g4_fused_softcap_argmax_s{stride}_v{v_lim}",
-            input_names=["raw_lg"],
-            output_names=["out_idx"],
+            name=f"g4_softcap_argmax_sv2_telem_m{1 if has_mask else 0}",
+            input_names=["part_idx", "part_stats"],
+            output_names=["out_idx", "stats"],
             source=src,
         )
-        _SOFTCAP_ARGMAX_KERNELS[key] = kern
+    _SOFTCAP_ARGMAX_SPLITV_S2_KERNELS[key] = kern
+    return kern
+
+
+def fused_softcap_argmax_bf16(
+    raw_lg: mx.array,
+    softcap: float = 30.0,
+    vocab_limit: int | None = None,
+    *,
+    collect_telemetry: bool = False,
+    valid_mask_u32: mx.array | None = None,
+) -> mx.array | tuple[mx.array, mx.array]:
+    """Single-pass (or 2-stage Split-V for `B < 32, V >= 8192`) BF16 softcap + argmax (+ optional telemetry).
+
+    Returns `-1` on any row containing `NaN` (including all-NaN rows) instead of silently emitting `0`.
+    When `collect_telemetry=True` (or `valid_mask_u32` is provided), returns `(out_idx, telemetry)` where
+    `telemetry` is `float32 [B, 3]` (`[lse_all, H_pre, top2_margin]`) or `[B, 4]` (`[..., lse_valid]`).
+    """
+    stride = int(raw_lg.shape[-1])
+    v_lim = int(vocab_limit) if vocab_limit is not None else stride
+    if stride <= 0 or v_lim <= 0 or v_lim > stride:
+        raise ValueError(f"Invalid vocab_limit={v_lim} for stride={stride}")
+    B = int(raw_lg.size) // stride
+    want_telem = bool(collect_telemetry or valid_mask_u32 is not None)
+    has_mask = valid_mask_u32 is not None
+    out_cols = 4 if has_mask else 3
+    if B == 0:
+        empty_idx = mx.zeros((0,), dtype=mx.int32)
+        if want_telem:
+            return empty_idx, mx.zeros((0, out_cols), dtype=mx.float32)  # guard: allow-fp32
+        return empty_idx
+    raw_lg = mx.contiguous(raw_lg)
+    n_parts = _select_softcap_splitv_parts(B, v_lim)
+
+    if want_telem:
+        inputs = [raw_lg]
+        if valid_mask_u32 is not None:
+            if valid_mask_u32.dtype != mx.uint32:
+                valid_mask_u32 = valid_mask_u32.astype(mx.uint32)
+            mask_2d = mx.contiguous(valid_mask_u32.reshape(B, -1))
+            if int(mask_2d.shape[1]) * 32 < v_lim:
+                raise ValueError(
+                    f"valid_mask_u32 has {int(mask_2d.shape[1]) * 32} bits per row < vocab_limit={v_lim}"
+                )
+            inputs.append(mask_2d)
+        if n_parts > 1:
+            part_cols = 7 if has_mask else 5
+            s1 = _get_softcap_argmax_splitv_stage1_kernel(
+                stride, v_lim, float(softcap), want_telem=True, has_mask=has_mask
+            )
+            part_idx, part_stats = s1(  # guard: allow-fp32
+                inputs=inputs,
+                output_shapes=[(B, n_parts), (B, n_parts, part_cols)],
+                output_dtypes=[mx.int32, mx.float32],
+                grid=(B * 256, n_parts, 1),
+                threadgroup=(256, 1, 1),
+            )
+            s2 = _get_softcap_argmax_splitv_stage2_kernel(want_telem=True, has_mask=has_mask)
+            out_idx, stats = s2(  # guard: allow-fp32
+                inputs=[part_idx, part_stats],
+                output_shapes=[(B,), (B, out_cols)],
+                output_dtypes=[mx.int32, mx.float32],
+                grid=(B * 32, 1, 1),
+                threadgroup=(32, 1, 1),
+            )
+            return out_idx, stats
+
+        tkern = _get_softcap_argmax_telem_kernel(stride, v_lim, float(softcap), has_mask=has_mask)
+        out_idx, stats = tkern(
+            inputs=inputs,
+            output_shapes=[(B,), (B, out_cols)],
+            output_dtypes=[mx.int32, mx.float32],
+            grid=(B * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+        )
+        return out_idx, stats
+
+    if n_parts > 1:
+        s1 = _get_softcap_argmax_splitv_stage1_kernel(
+            stride, v_lim, float(softcap), want_telem=False, has_mask=False
+        )
+        part_idx, part_val = s1(  # guard: allow-fp32
+            inputs=[raw_lg],
+            output_shapes=[(B, n_parts), (B, n_parts)],
+            output_dtypes=[mx.int32, mx.float32],
+            grid=(B * 256, n_parts, 1),
+            threadgroup=(256, 1, 1),
+        )
+        s2 = _get_softcap_argmax_splitv_stage2_kernel(want_telem=False, has_mask=False)
+        return s2(
+            inputs=[part_idx, part_val],
+            output_shapes=[(B,)],
+            output_dtypes=[mx.int32],
+            grid=(B * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+        )[0]
+
+    kern = _get_softcap_argmax_plain_kernel(stride, v_lim, float(softcap))
     return kern(
         inputs=[raw_lg],
         output_shapes=[(B,)],
@@ -1320,7 +1875,7 @@ def _build_gqa_sdpa_source(
     load_q_lines = []
     for k in range(qh_per_sg):
         load_q_lines.append(
-            f"        bfloat4 v{k} = *(const device bfloat4*)(qb + (h0 + {k}) * D + 128 * r);\n"
+            f"        bfloat4 v{k} = *_g4_as_bf4(qb + (h0 + {k}) * D + 128 * r);\n"
             f"        q{k}[r] = float4((float)v{k}[0], (float)v{k}[1], (float)v{k}[2], (float)v{k}[3]);\n"
             f"        acc{k}[r] = float4(0.0f);"
         )
@@ -1362,10 +1917,10 @@ def _build_gqa_sdpa_source(
         doc_block = f"""
     int doc_lo = max(s0, L_sys);
     if (doc_lo < s1) {{
-        const device int8_t* kd_b = k_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
-        const device int8_t* vd_b = v_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
-        const device half* ks_d = k_s_doc + (size_t)slot_row * T_cap * N_KV + kv_h;
-        const device half* vs_d = v_s_doc + (size_t)slot_row * T_cap * N_KV + kv_h;
+        auto kd_b = k_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
+        auto vd_b = v_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
+        auto ks_d = k_s_doc + (size_t)slot_row * T_cap * N_KV + kv_h;
+        auto vs_d = v_s_doc + (size_t)slot_row * T_cap * N_KV + kv_h;
         for (int t = doc_lo; t < s1; ++t) {{
             int priv = t - L_sys;
             int slot = (ring_mask >= 0) ? (priv & ring_mask) : (ring ? (priv % T_cap) : priv);
@@ -1376,8 +1931,8 @@ def _build_gqa_sdpa_source(
             float4 vv_r[DV];
             #pragma unroll
             for (int r = 0; r < DV; ++r) {{
-                vec<int8_t, 4> kv = *(const device vec<int8_t, 4>*)(kd_b + off + 128 * r);
-                vec<int8_t, 4> vv = *(const device vec<int8_t, 4>*)(vd_b + off + 128 * r);
+                vec<int8_t, 4> kv = *_g4_as_i8x4(kd_b + off + 128 * r);
+                vec<int8_t, 4> vv = *_g4_as_i8x4(vd_b + off + 128 * r);
                 float4 kr = float4((float)kv[0], (float)kv[1], (float)kv[2], (float)kv[3]);
                 vv_r[r] = float4((float)vv[0], (float)vv[1], (float)vv[2], (float)vv[3]);
                 {p_acc}
@@ -1391,8 +1946,8 @@ def _build_gqa_sdpa_source(
         doc_block = f"""
     int doc_lo = max(s0, L_sys);
     if (doc_lo < s1) {{
-        const device bfloat* kd_b = k_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
-        const device bfloat* vd_b = v_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
+        auto kd_b = k_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
+        auto vd_b = v_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;
         for (int t = doc_lo; t < s1; ++t) {{
             int priv = t - L_sys;
             int slot = (ring_mask >= 0) ? (priv & ring_mask) : (ring ? (priv % T_cap) : priv);
@@ -1401,8 +1956,8 @@ def _build_gqa_sdpa_source(
             float4 vv_r[DV];
             #pragma unroll
             for (int r = 0; r < DV; ++r) {{
-                bfloat4 kv = *(const device bfloat4*)(kd_b + off + 128 * r);
-                bfloat4 vv = *(const device bfloat4*)(vd_b + off + 128 * r);
+                bfloat4 kv = *_g4_as_bf4(kd_b + off + 128 * r);
+                bfloat4 vv = *_g4_as_bf4(vd_b + off + 128 * r);
                 float4 kr = float4((float)kv[0], (float)kv[1], (float)kv[2], (float)kv[3]);
                 vv_r[r] = float4((float)vv[0], (float)vv[1], (float)vv[2], (float)vv[3]);
                 {p_acc}
@@ -1477,7 +2032,7 @@ def _build_gqa_sdpa_source(
     int kv_h = h0 / GQA;
     float4 {q_decls};
     float4 {acc_decls};
-    const device bfloat* qb = q + (size_t)row * N_Q * D + lane * 4;
+    auto qb = q + (size_t)row * N_Q * D + lane * 4;
     #pragma unroll
     for (int r = 0; r < DV; ++r) {{
 {load_q_code}
@@ -1487,16 +2042,16 @@ def _build_gqa_sdpa_source(
 
     int sys_end = min(s1, L_sys);
     if (s0 < sys_end) {{
-        const device bfloat* ks_base = k_sys + (size_t)kv_h * D + lane * 4;
-        const device bfloat* vs_base = v_sys + (size_t)kv_h * D + lane * 4;
+        auto ks_base = k_sys + (size_t)kv_h * D + lane * 4;
+        auto vs_base = v_sys + (size_t)kv_h * D + lane * 4;
         for (int t = s0; t < sys_end; ++t) {{
             size_t off = (size_t)t * (N_KV * D);
             float4 {p_init};
             float4 vv_r[DV];
             #pragma unroll
             for (int r = 0; r < DV; ++r) {{
-                bfloat4 kv = *(const device bfloat4*)(ks_base + off + 128 * r);
-                bfloat4 vv = *(const device bfloat4*)(vs_base + off + 128 * r);
+                bfloat4 kv = *_g4_as_bf4(ks_base + off + 128 * r);
+                bfloat4 vv = *_g4_as_bf4(vs_base + off + 128 * r);
                 float4 kr = float4((float)kv[0], (float)kv[1], (float)kv[2], (float)kv[3]);
                 vv_r[r] = float4((float)vv[0], (float)vv[1], (float)vv[2], (float)vv[3]);
                 {p_acc}
@@ -1530,6 +2085,7 @@ def _get_prefix_ragged_part_kernel(head_dim: int, n_q: int, n_kv: int, single_pa
             name=f"g4_gqa_prefix_{mode_tag}_d{head_dim}_q{n_q}_kv{n_kv}",
             input_names=["q", "k_sys", "v_sys", "k_doc", "v_doc", "off_b", "meta"],
             output_names=out_names,
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         k = (kern, tg_y)
@@ -1537,10 +2093,7 @@ def _get_prefix_ragged_part_kernel(head_dim: int, n_q: int, n_kv: int, single_pa
     return k
 
 
-_G4_REDUCE_BF4_HEADER = """
-inline const device bfloat4* _g4_as_bf4(const device bfloat* p) { return (const device bfloat4*)p; }
-inline const constant bfloat4* _g4_as_bf4(const constant bfloat* p) { return (const constant bfloat4*)p; }
-"""
+_G4_REDUCE_BF4_HEADER = _G4_ADDR_HELPERS_HEADER
 
 
 def _g4_tg_split_weights_src(tg_threads: int, *, per_sg: bool = False) -> str:
@@ -1745,6 +2298,7 @@ def mqa8_sdpa_prefix_ragged(
     n_splits = _validate_n_splits(n_splits)
     if meta is None:
         meta = mx.array([L_sys, T_cap, window_size, ring, n_splits, ring_mask], dtype=mx.int32)
+
     single_pass = n_splits == 1
     part_k, tg_y = _get_prefix_ragged_part_kernel(D, n_q, n_kv, single_pass=single_pass)
     if single_pass:
@@ -1776,14 +2330,14 @@ def _get_quantize_kv_pair_kernel(head_dim: int):
     constexpr int NV = {nv};
     int row = (int)threadgroup_position_in_grid.x;
     int lane = (int)thread_position_in_threadgroup.x;
-    const device bfloat* kp = k_in + (size_t)row * D + lane * 4;
-    const device bfloat* vp = v_in + (size_t)row * D + lane * 4;
+    auto kp = k_in + (size_t)row * D + lane * 4;
+    auto vp = v_in + (size_t)row * D + lane * 4;
     float4 kv[NV], vv[NV];
     float kamax = 0.0f, vamax = 0.0f;
     #pragma unroll
     for (int r = 0; r < NV; ++r) {{
-        bfloat4 kb = *(const device bfloat4*)(kp + 128 * r);
-        bfloat4 vb = *(const device bfloat4*)(vp + 128 * r);
+        bfloat4 kb = *_g4_as_bf4(kp + 128 * r);
+        bfloat4 vb = *_g4_as_bf4(vp + 128 * r);
         kv[r] = float4((float)kb[0], (float)kb[1], (float)kb[2], (float)kb[3]);
         vv[r] = float4((float)vb[0], (float)vb[1], (float)vb[2], (float)vb[3]);
         float4 ka = abs(kv[r]);
@@ -1815,6 +2369,7 @@ def _get_quantize_kv_pair_kernel(head_dim: int):
             name=f"g4_quantize_kv_pair_i8_d{head_dim}",
             input_names=["k_in", "v_in"],
             output_names=["k_q", "k_s", "v_q", "v_s"],
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         _QKV_I8_KERNELS[head_dim] = k
@@ -1862,8 +2417,8 @@ def dequant_kv_pair_i8_bf16(kq: mx.array, ks: mx.array, vq: mx.array, vs: mx.arr
     size_t dst_base = (size_t)row * D + tid * 4;
     float sk = (float)ks[src_idx];
     float sv = (float)vs[src_idx];
-    char4 kv = *((const device char4*)(kq + src_base));
-    char4 vv = *((const device char4*)(vq + src_base));
+    vec<int8_t, 4> kv = *_g4_as_i8x4(kq + src_base);
+    vec<int8_t, 4> vv = *_g4_as_i8x4(vq + src_base);
     *((device bfloat4*)(kd + dst_base)) = bfloat4(
         (bfloat)((float)kv[0] * sk), (bfloat)((float)kv[1] * sk),
         (bfloat)((float)kv[2] * sk), (bfloat)((float)kv[3] * sk)
@@ -1877,6 +2432,7 @@ def dequant_kv_pair_i8_bf16(kq: mx.array, ks: mx.array, vq: mx.array, vs: mx.arr
             name=f"g4_dequant_kv_pair_i8_d{D}_kv{n_kv}",
             input_names=["kq", "ks", "vq", "vs"],
             output_names=["kd", "vd"],
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         _DEQ_KV_PAIR_KERNELS[key] = kern
@@ -1927,8 +2483,8 @@ def gather_dequant_kv_pair_i8_bf16(
     size_t dst_base = (size_t)row * D + tid * 4;
     float sk = (float)ks_c[st_idx];
     float sv = (float)vs_c[st_idx];
-    char4 kv = *((const device char4*)(k_c + src_base));
-    char4 vv = *((const device char4*)(v_c + src_base));
+    vec<int8_t, 4> kv = *_g4_as_i8x4(k_c + src_base);
+    vec<int8_t, 4> vv = *_g4_as_i8x4(v_c + src_base);
     *((device bfloat4*)(kd + dst_base)) = bfloat4(
         (bfloat)((float)kv[0] * sk), (bfloat)((float)kv[1] * sk),
         (bfloat)((float)kv[2] * sk), (bfloat)((float)kv[3] * sk)
@@ -1942,6 +2498,7 @@ def gather_dequant_kv_pair_i8_bf16(
             name=f"g4_gather_dequant_kv_pair_i8_d{D}_kv{n_kv}",
             input_names=["k_c", "ks_c", "v_c", "vs_c", "b_idx", "p_slots"],
             output_names=["kd", "vd"],
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         _GATHER_DEQ_KV_PAIR_KERNELS[key] = kern
@@ -2112,6 +2669,7 @@ def _get_prefix_slot_part_kernel(head_dim: int, n_q: int, n_kv: int, kv_i8: bool
         name=f"g4_gqa_prefix_slot_{'i8' if kv_i8 else 'bf16'}_{mode_tag}_d{head_dim}_q{n_q}_kv{n_kv}",
         input_names=in_names,
         output_names=out_names,
+        header=_G4_ADDR_HELPERS_HEADER,
         source=src,
     )
     k = (kern, tg_y)
@@ -2139,6 +2697,7 @@ def mqa8_sdpa_prefix_ragged_slot(
     n_kv = int(k_doc.shape[2]) if k_doc.ndim == 4 else 1
     rows = B * L_q
     kv_i8 = k_s_doc is not None
+
     single_pass = n_splits == 1
     part_k, tg_y = _get_prefix_slot_part_kernel(D, n_q, n_kv, kv_i8=kv_i8, single_pass=single_pass)
     inputs = [q, k_sys, v_sys, k_doc, v_doc]
@@ -2184,12 +2743,12 @@ def quantize_v_only_i8(v_new: mx.array) -> tuple[mx.array, mx.array]:
     constexpr int NV = {nv};
     int row = (int)threadgroup_position_in_grid.x;
     int lane = (int)thread_position_in_threadgroup.x;
-    const device bfloat* vp = v_in + (size_t)row * D + lane * 4;
+    auto vp = v_in + (size_t)row * D + lane * 4;
     float4 vv[NV];
     float vamax = 0.0f;
     #pragma unroll
     for (int r = 0; r < NV; ++r) {{
-        bfloat4 vb = *(const device bfloat4*)(vp + 128 * r);
+        bfloat4 vb = *_g4_as_bf4(vp + 128 * r);
         vv[r] = float4((float)vb[0], (float)vb[1], (float)vb[2], (float)vb[3]);
         float4 va = abs(vv[r]);
         vamax = max(vamax, max(max(va.x, va.y), max(va.z, va.w)));
@@ -2211,6 +2770,7 @@ def quantize_v_only_i8(v_new: mx.array) -> tuple[mx.array, mx.array]:
             name=f"g4_quantize_v_only_i8_d{D}",
             input_names=["v_in"],
             output_names=["v_q", "v_s"],
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         _QV_ONLY_I8_KERNELS[D] = kern
@@ -2258,7 +2818,7 @@ def gather_dequant_v_only_i8_bf16(
     size_t src_base = st_idx * D + tid * 4;
     size_t dst_base = (size_t)row * D + tid * 4;
     float sv = (float)vs_c[st_idx];
-    char4 vv = *((const device char4*)(v_c + src_base));
+    vec<int8_t, 4> vv = *_g4_as_i8x4(v_c + src_base);
     *((device bfloat4*)(vd + dst_base)) = bfloat4(
         (bfloat)((float)vv[0] * sv), (bfloat)((float)vv[1] * sv),
         (bfloat)((float)vv[2] * sv), (bfloat)((float)vv[3] * sv)
@@ -2268,6 +2828,7 @@ def gather_dequant_v_only_i8_bf16(
             name=f"g4_gather_dequant_v_only_i8_d{D}_kv{n_kv}",
             input_names=["v_c", "vs_c", "b_idx", "p_slots"],
             output_names=["vd"],
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         _GATHER_DEQ_V_ONLY_KERNELS[key] = kern
@@ -2400,7 +2961,6 @@ def _build_keqv_v_only_v3c_source(
     gqa = 8
     rot_lanes = 16
     tile_t = 8
-    doc_ty = "int8_t" if kv_i8 else "bfloat"
     tg_ty = "half4" if kv_i8 else "bfloat4"
     ns_decl = f"    constexpr int n_splits = {int(override_n_splits)};" if override_n_splits > 0 else "    int n_splits = meta[4];"
     split_bounds = (
@@ -2453,9 +3013,9 @@ def _build_keqv_v_only_v3c_source(
         + ("\n    threadgroup float tg_vs[TILE_T];" if kv_i8 else "")
     )
     doc_ptrs = (
-        f"        const device {doc_ty}* vd_b = v_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;"
+        "        auto vd_b = v_doc + ((size_t)slot_row * T_cap * N_KV + kv_h) * D + lane * 4;"
         + (
-            "\n        const device half* vs_d = v_s_doc + (size_t)slot_row * T_cap * N_KV + kv_h;"
+            "\n        auto vs_d = v_s_doc + (size_t)slot_row * T_cap * N_KV + kv_h;"
             if kv_i8
             else ""
         )
@@ -2464,10 +3024,10 @@ def _build_keqv_v_only_v3c_source(
         load_sys_one = """
                 int t = t0 + sg;
                 size_t off_v = (size_t)t * (N_KV * D);
-                bfloat4 v0 = *(const device bfloat4*)(vs_base + off_v);
-                bfloat4 v1 = *(const device bfloat4*)(vs_base + off_v + 128);
-                bfloat4 v2 = *(const device bfloat4*)(vs_base + off_v + 256);
-                bfloat4 v3 = *(const device bfloat4*)(vs_base + off_v + 384);
+                bfloat4 v0 = *_g4_as_bf4(vs_base + off_v);
+                bfloat4 v1 = *_g4_as_bf4(vs_base + off_v + 128);
+                bfloat4 v2 = *_g4_as_bf4(vs_base + off_v + 256);
+                bfloat4 v3 = *_g4_as_bf4(vs_base + off_v + 384);
                 float4 fv0 = float4((float)v0[0], (float)v0[1], (float)v0[2], (float)v0[3]);
                 float4 fv1 = float4((float)v1[0], (float)v1[1], (float)v1[2], (float)v1[3]);
                 float4 fv2 = float4((float)v2[0], (float)v2[1], (float)v2[2], (float)v2[3]);
@@ -2491,10 +3051,10 @@ def _build_keqv_v_only_v3c_source(
                 int priv = t - L_sys;
                 int slot = (ring == 0) ? priv : ((ring_mask >= 0) ? (priv & ring_mask) : (priv % T_cap));
                 size_t off_v = (size_t)slot * (N_KV * D);
-                vec<int8_t, 4> c0 = *(const device vec<int8_t, 4>*)(vd_b + off_v);
-                vec<int8_t, 4> c1 = *(const device vec<int8_t, 4>*)(vd_b + off_v + 128);
-                vec<int8_t, 4> c2 = *(const device vec<int8_t, 4>*)(vd_b + off_v + 256);
-                vec<int8_t, 4> c3 = *(const device vec<int8_t, 4>*)(vd_b + off_v + 384);
+                vec<int8_t, 4> c0 = *_g4_as_i8x4(vd_b + off_v);
+                vec<int8_t, 4> c1 = *_g4_as_i8x4(vd_b + off_v + 128);
+                vec<int8_t, 4> c2 = *_g4_as_i8x4(vd_b + off_v + 256);
+                vec<int8_t, 4> c3 = *_g4_as_i8x4(vd_b + off_v + 384);
                 half4 h0 = half4((half)c0[0], (half)c0[1], (half)c0[2], (half)c0[3]);
                 half4 h1 = half4((half)c1[0], (half)c1[1], (half)c1[2], (half)c1[3]);
                 half4 h2 = half4((half)c2[0], (half)c2[1], (half)c2[2], (half)c2[3]);
@@ -2518,10 +3078,10 @@ def _build_keqv_v_only_v3c_source(
         load_sys_one = """
                 int t = t0 + sg;
                 size_t off_v = (size_t)t * (N_KV * D);
-                bfloat4 v0 = *(const device bfloat4*)(vs_base + off_v);
-                bfloat4 v1 = *(const device bfloat4*)(vs_base + off_v + 128);
-                bfloat4 v2 = *(const device bfloat4*)(vs_base + off_v + 256);
-                bfloat4 v3 = *(const device bfloat4*)(vs_base + off_v + 384);
+                bfloat4 v0 = *_g4_as_bf4(vs_base + off_v);
+                bfloat4 v1 = *_g4_as_bf4(vs_base + off_v + 128);
+                bfloat4 v2 = *_g4_as_bf4(vs_base + off_v + 256);
+                bfloat4 v3 = *_g4_as_bf4(vs_base + off_v + 384);
                 tg_v[sg][0][lane] = v0;
                 tg_v[sg][1][lane] = v1;
                 tg_v[sg][2][lane] = v2;
@@ -2544,10 +3104,10 @@ def _build_keqv_v_only_v3c_source(
                 int priv = t - L_sys;
                 int slot = (ring == 0) ? priv : ((ring_mask >= 0) ? (priv & ring_mask) : (priv % T_cap));
                 size_t off_v = (size_t)slot * (N_KV * D);
-                bfloat4 v0 = *(const device bfloat4*)(vd_b + off_v);
-                bfloat4 v1 = *(const device bfloat4*)(vd_b + off_v + 128);
-                bfloat4 v2 = *(const device bfloat4*)(vd_b + off_v + 256);
-                bfloat4 v3 = *(const device bfloat4*)(vd_b + off_v + 384);
+                bfloat4 v0 = *_g4_as_bf4(vd_b + off_v);
+                bfloat4 v1 = *_g4_as_bf4(vd_b + off_v + 128);
+                bfloat4 v2 = *_g4_as_bf4(vd_b + off_v + 256);
+                bfloat4 v3 = *_g4_as_bf4(vd_b + off_v + 384);
                 tg_v[sg][0][lane] = v0;
                 tg_v[sg][1][lane] = v1;
                 tg_v[sg][2][lane] = v2;
@@ -2618,22 +3178,22 @@ def _build_keqv_v_only_v3c_source(
     float4 w0_rot = float4(1.0f);
     float4 w2_rot = float4(1.0f);
     if (is_rot_lane) {{
-        freq4 = *(const device float4*)(inv_freq + lane * 4);
-        bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
-        bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
+        freq4 = *_g4_as_f4(inv_freq + lane * 4);
+        bfloat4 wb0 = *_g4_as_bf4(w_kn + lane * 4);
+        bfloat4 wb2 = *_g4_as_bf4(w_kn + lane * 4 + 256);
         w0_rot = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
         w2_rot = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
     }}
 
     float4 q[DV];
     float4 acc[DV];
-    const device bfloat* qb = q_in + ((size_t)row * N_Q + h) * D + lane * 4;
+    auto qb = q_in + ((size_t)row * N_Q + h) * D + lane * 4;
     #pragma unroll
     for (int r = 0; r < DV; ++r) {{
-        bfloat4 wb = *(const device bfloat4*)(w_kn + lane * 4 + 128 * r);
+        bfloat4 wb = *_g4_as_bf4(w_kn + lane * 4 + 128 * r);
         float4 wr = float4((float)wb[0], (float)wb[1], (float)wb[2], (float)wb[3]);
         float4 wf = (is_rot_lane && (r == 0 || r == 2)) ? float4(1.0f) : wr;
-        bfloat4 vq = *(const device bfloat4*)(qb + 128 * r);
+        bfloat4 vq = *_g4_as_bf4(qb + 128 * r);
         q[r] = float4((float)vq[0], (float)vq[1], (float)vq[2], (float)vq[3]) * wf;
         acc[r] = float4(0.0f);
     }}
@@ -2642,7 +3202,7 @@ def _build_keqv_v_only_v3c_source(
 
     int sys_end = min(s1, L_sys);
     if (s0 < sys_end) {{
-        const device bfloat* vs_base = v_sys + (size_t)kv_h * D + lane * 4;
+        auto vs_base = v_sys + (size_t)kv_h * D + lane * 4;
         int t0 = s0;
         for (; t0 + TILE_T <= sys_end; t0 += TILE_T) {{
 {load_sys_one}
@@ -2807,9 +3367,10 @@ def mqa_sdpa_keqv_v_only_slot(
     n_kv = int(v_doc.shape[2]) if v_doc.ndim == 4 else 1
     rows = B * L_q
     req_splits = _validate_n_splits(n_splits)
+    kv_i8 = v_s_doc is not None
+
     eff_splits = _resolve_keqv_v_only_splits(req_splits, rows, n_kv)
     override_ns = eff_splits if eff_splits != req_splits else 0
-    kv_i8 = v_s_doc is not None
     single_pass = eff_splits == 1
     key = (D, n_q, n_kv, int(rotary_dims), kv_i8, single_pass, override_ns)
     entry = _KEQV_V_ONLY_SLOT_KERNELS.get(key)
@@ -2837,6 +3398,7 @@ def mqa_sdpa_keqv_v_only_slot(
             name=f"g4_keqv_v_only_v3c_{dt_t}_{mode_tag}_d{D}_q{n_q}_kv{n_kv}",
             input_names=in_names,
             output_names=out_names,
+            header=_G4_ADDR_HELPERS_HEADER,
             source=src,
         )
         entry = (kern, gqa)
