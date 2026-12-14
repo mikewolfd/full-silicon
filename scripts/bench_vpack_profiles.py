@@ -48,6 +48,7 @@ GROUPS = (
     "memory",
     "vocabulary",
     "hybrid",
+    "sparse",
     "precision",
 )
 
@@ -81,6 +82,30 @@ def arguments(p):
     p.add_argument("--inputs", nargs="+", type=Path, help="Group JSON files to combine with --group report")
     p.add_argument("--labels", type=Path, default=Path(__file__).with_name("bench_vpack_fiqa.json"))
     p.add_argument("--legal", type=Path)
+    p.add_argument(
+        "--sparseup-model",
+        type=Path,
+        default=None,
+        help="SPARSEUP-v2 model directory (config.json, tokenizer.json, model.safetensors); auto-discovers HF cache if omitted",
+    )
+    p.add_argument(
+        "--sparseup-weights",
+        type=Path,
+        default=None,
+        help="Optional explicit SPARSEUP-v2 checkpoint (.safetensors) override",
+    )
+    p.add_argument(
+        "--sparseup-profiles",
+        type=str,
+        default=None,
+        help="Comma-separated SPARSEUP-v2 profiles for --group sparse (default: e8_3b,bf16 on --metal; e8_3b,fp32 on CPU)",
+    )
+    p.add_argument(
+        "--sparseup-max-docs",
+        type=int,
+        default=0,
+        help="Optional cap on FiQA passages for quick --group sparse smoke runs (0 = full 50,000 corpus)",
+    )
 
 
 def fingerprint(arr):
@@ -130,16 +155,25 @@ def assess(ids, scores, truth, mask):
 
 def source_digest():
     """Bundle jobs may lack Git metadata. Hash the actual Python and embedded kernel sources."""
+    import fast_search
     import fast_shared
 
-    root = Path(fast_shared.__file__).parent
+    shared_root = Path(fast_shared.__file__).parent
+    search_root = Path(fast_search.__file__).parent
     digest = hashlib.sha256()
-    for path in [
+    paths = [
         Path(__file__),
         Path(__file__).with_name("bench_vpack_matrix.py"),
-        *sorted(root.rglob("*.py")),
-    ]:
-        name = path.relative_to(root) if path.is_relative_to(root) else path.name
+        *sorted(search_root.rglob("*.py")),
+        *sorted(shared_root.rglob("*.py")),
+    ]
+    for path in paths:
+        if path.is_relative_to(shared_root):
+            name = Path("fast_shared") / path.relative_to(shared_root)
+        elif path.is_relative_to(search_root):
+            name = Path("fast_search") / path.relative_to(search_root)
+        else:
+            name = Path(path.name)
         digest.update(str(name).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
@@ -154,6 +188,7 @@ _NATIVE_LIB_CHECKED = {
     "warp_select_route_batch_fast",
     "topk_osq_2b_fastscan",
     "topk_osq_4b_fast",
+    "_score_native",
 }
 _TRACKED = {
     *_NATIVE_LIB_CHECKED,
@@ -734,8 +769,8 @@ def run(args, vp):
         raise ValueError("Use positive repeats and set all thread limits to four: " + ", ".join(caps))
     if args.require_native_ivf and args.group not in ("large_ivf", "large_tune"):
         raise ValueError("--require-native-ivf requires large_ivf or large_tune")
-    if args.metal and args.group not in ("bulk", "selector", "large_ivf", "large_scan", "precision", "hybrid"):
-        raise ValueError("Use --metal with bulk, selector, large_ivf, large_scan, precision, or hybrid")
+    if args.metal and args.group not in ("bulk", "selector", "large_ivf", "large_scan", "precision", "hybrid", "sparse"):
+        raise ValueError("Use --metal with bulk, selector, large_ivf, large_scan, precision, hybrid, or sparse")
     if args.metal:
         from fast_search.vpack import metal_available
 
@@ -788,6 +823,8 @@ def run(args, vp):
 def workloads(args, add):
     if args.group == "hybrid":
         return hybrid(args, add)
+    if args.group == "sparse":
+        return sparse(args, add)
     if args.group == "precision":
         return precision(args, add)
     docs, q, truth = cohere(args.root)
@@ -1522,6 +1559,743 @@ def hybrid(args, add):
                 )
             )
         ws_index = None
+
+
+def _fiqa_dcg(grades):
+    return sum((2**g - 1) / np.log2(j + 2) for j, g in enumerate(grades))
+
+
+def _fiqa_ndcg_from_ranked(ranked_lists, query_indices, judgments):
+    vals = []
+    for q_idx, found in zip(query_indices, ranked_lists, strict=True):
+        judg = judgments[str(q_idx)]
+        denom = _fiqa_dcg(sorted(judg.values(), reverse=True)[:10])
+        if denom <= 0:
+            continue
+        vals.append(_fiqa_dcg([judg.get(str(int(x)), 0) for x in found[:10]]) / denom)
+    return float(np.mean(vals)) if vals else 0.0
+
+
+def _fuse_ranked_lists(
+    lists_with_weights: list[tuple[np.ndarray, np.ndarray, float]],
+    *,
+    fusion: str,
+    k: int = 10,
+    rrf_k: int = 60,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Combine 2+ ranked `(doc_ids, scores, weight)` channels via `rrf` or `tmm_cc`."""
+    totals: dict[int, float] = {}
+    for ids, scs, weight in lists_with_weights:
+        ids_a = np.asarray(ids, dtype=np.int64).ravel()
+        scs_a = np.asarray(scs, dtype=np.float64).ravel()
+        valid = ids_a >= 0
+        ids_a = ids_a[valid]
+        scs_a = scs_a[valid]
+        if ids_a.size == 0 or weight <= 0.0:
+            continue
+        if fusion == "rrf":
+            for rank, did in enumerate(ids_a.tolist()):
+                totals[did] = totals.get(did, 0.0) + float(weight) / float(rrf_k + rank + 1)
+        elif fusion == "tmm_cc":
+            s_min = float(np.min(scs_a))
+            s_max = float(np.max(scs_a))
+            denom = s_max - s_min
+            for did, val in zip(ids_a.tolist(), scs_a.tolist(), strict=True):
+                norm = (val - s_min) / denom if denom > 1e-12 else 1.0
+                totals[did] = totals.get(did, 0.0) + float(weight) * norm
+        else:
+            raise ValueError(f"Unsupported fusion={fusion!r}")
+    ordered = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+    out_ids = np.full((k,), -1, dtype=np.int32)
+    out_scs = np.full((k,), -np.inf, dtype=np.float32)
+    for pos, (did, val) in enumerate(ordered):
+        out_ids[pos] = int(did)
+        out_scs[pos] = np.float32(val)
+    return out_ids, out_scs
+
+
+def _resolve_sparseup_model_dir(args) -> Path:
+    if getattr(args, "sparseup_model", None) is not None:
+        p = Path(args.sparseup_model)
+        if not (p / "config.json").exists() or not (p / "tokenizer.json").exists():
+            raise FileNotFoundError(f"SPARSEUP-v2 model dir missing config.json/tokenizer.json: {p}")
+        return p
+    cands: list[Path] = [args.root / "sparseup"]
+    hf_snaps = (
+        Path.home()
+        / ".cache/huggingface/hub/models--Linkup-Platform--linkup-sparseup-embed-v2/snapshots"
+    )
+    if hf_snaps.is_dir():
+        cands.extend(sorted(hf_snaps.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True))
+    for cand in cands:
+        if (cand / "config.json").exists() and (cand / "tokenizer.json").exists():
+            return cand
+    raise FileNotFoundError(
+        "SPARSEUP-v2 model directory not found; pass --sparseup-model or cache Linkup-Platform/linkup-sparseup-embed-v2"
+    )
+
+
+def _load_fiqa_split_for_sparse(args):
+    import pyarrow.parquet as pq
+
+    root = args.root / "vpack_fiqa"
+    mapping = json.loads(args.labels.read_text())
+    cap = int(getattr(args, "sparseup_max_docs", 0) or 0)
+    models_data = {}
+    passages_ref = None
+    questions_ref = None
+    max_tokens = 96
+
+    for model in ("eg2", "pplx"):
+        spec = mapping["models"][model]
+        meta = spec["dataset"]
+        max_tokens = int(meta.get("max_tokens", 96))
+
+        def _read_kind(kind):
+            split = meta["splits"][kind]
+            path = root / model / (kind + ".npy")
+            with path.open("rb") as src:
+                if hashlib.file_digest(src, "sha256").hexdigest() != split["sha256"]:
+                    raise ValueError(f"Wrong FiQA {model} {kind} vectors")
+            table = pq.read_table(root / (kind + ".parquet"), columns=["_id", "text"], use_threads=False)
+            order = np.sort(
+                np.random.default_rng(meta["seed"]).choice(len(table), split["count"], replace=False)
+            )
+            rows = table.take(order)
+            if (
+                hashlib.sha256("\n".join(map(str, rows["_id"].to_pylist())).encode()).hexdigest()
+                != split["ids_sha256"]
+            ):
+                raise ValueError(f"Wrong FiQA {model} {kind} labels")
+            return np.load(path, mmap_mode="r"), rows["text"].to_pylist()
+
+        docs, passages = _read_kind("corpus")
+        q, questions = _read_kind("queries")
+        if cap > 0 and cap < len(passages):
+            docs = np.array(docs[:cap], copy=True)
+            passages = passages[:cap]
+            judg_splits = {}
+            for sname in ("dev", "test"):
+                judg_splits[sname] = {
+                    qid: {did: g for did, g in rels.items() if int(did) < cap}
+                    for qid, rels in spec["splits"][sname].items()
+                }
+                judg_splits[sname] = {qid: rels for qid, rels in judg_splits[sname].items() if rels}
+        else:
+            judg_splits = spec["splits"]
+
+        dev_ids = [int(i) for i, j in judg_splits["dev"].items() if j]
+        test_ids = [int(i) for i, j in judg_splits["test"].items() if j]
+        if set(dev_ids) & set(test_ids):
+            raise ValueError("Overlapping FiQA labels")
+
+        vecs = np.asarray(docs, dtype=np.float64)
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        if not np.isfinite(norms).all():
+            raise ValueError("Non-finite corpus")
+        vecs /= np.where(norms > 0, norms, 1)
+        both = dev_ids + test_ids
+        actual = np.argsort(-(unit(q[both]) @ vecs.T), kind="stable")[:, :10] if both else np.zeros((0, 10), dtype=np.int64)
+        models_data[model] = dict(
+            docs=docs,
+            q=q,
+            dev_ids=dev_ids,
+            test_ids=test_ids,
+            judg_splits=judg_splits,
+            actual=actual,
+            zero_docs=int(np.count_nonzero(norms == 0)),
+        )
+        if passages_ref is None:
+            passages_ref = passages
+            questions_ref = questions
+    assert passages_ref is not None and questions_ref is not None
+    return passages_ref, questions_ref, max_tokens, models_data
+
+
+def sparse(args, add):
+    """Benchmark SPARSEUP-v2 learned-sparse search (index + E2E encode + VPack hybrid fusion) on FiQA."""
+    from fast_search.hybrid import BM25Index
+    from fast_search.sparse import SparseInvertedIndex, SparseRerankFusion, open_sparse_index
+    from fast_search.vpack import CompressedVPackIndex
+    from fast_shared.sparseup import (
+        FastSparseUpEngine,
+        collect_sparseup_hessians,
+        export_sparseup_e8_checkpoint,
+    )
+
+    model_dir = _resolve_sparseup_model_dir(args)
+    passages, questions, max_tokens, models_data = _load_fiqa_split_for_sparse(args)
+    n_docs = len(passages)
+    corpus_sha = hashlib.sha256("\n".join(passages).encode("utf-8")).hexdigest()[:16]
+
+    ref_model = models_data["eg2"]
+    dev_ids = ref_model["dev_ids"]
+    test_ids = ref_model["test_ids"]
+    dev_judg = ref_model["judg_splits"]["dev"]
+    test_judg = ref_model["judg_splits"]["test"]
+    all_judged_q = set(dev_ids) | set(test_ids)
+    judged_doc_ids = {
+        int(did)
+        for sp in (dev_judg, test_judg)
+        for rels in sp.values()
+        for did in rels
+    }
+
+    cache_dir = args.root / "vpack_fiqa" / "sparseup"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_profiles = getattr(args, "sparseup_profiles", None)
+    if raw_profiles:
+        prof_list = [p.strip() for p in raw_profiles.split(",") if p.strip()]
+    else:
+        prof_list = ["e8_3b", "bf16"] if args.metal else ["e8_3b", "fp32"]
+
+    cached_hessians = None
+
+    def _resolve_weights(prof: str) -> Path:
+        nonlocal cached_hessians
+        if prof in ("bf16", "fp32"):
+            return model_dir / "model.safetensors"
+        explicit = getattr(args, "sparseup_weights", None)
+        if explicit is not None and (len(prof_list) == 1 or prof in Path(explicit).name):
+            return Path(explicit)
+        for cand in (
+            model_dir / f"sparseup_{prof}.safetensors",
+            model_dir / f"sparseup_{prof}_ldlq.safetensors",
+            cache_dir / f"sparseup_{prof}_ldlq.safetensors",
+            cache_dir / f"sparseup_{prof}.safetensors",
+        ):
+            if cand.exists():
+                return cand
+        # Export on demand using strictly disjoint unjudged FiQA calibration texts (zero leakage!)
+        if args.metal:
+            if cached_hessians is None:
+                cal_q = [questions[i] for i in range(len(questions)) if i not in all_judged_q][:256]
+                cal_d = [passages[i] for i in range(n_docs) if i not in judged_doc_ids][:128]
+                print(
+                    f"[sparseup] collecting disjoint FiQA Hessians (q={len(cal_q)}, d={len(cal_d)})...",
+                    flush=True,
+                )
+                cached_hessians = collect_sparseup_hessians(
+                    model_dir,
+                    calibration_queries=cal_q,
+                    calibration_documents=cal_d,
+                    doc_max_length=max_tokens,
+                )
+            out_p = cache_dir / f"sparseup_{prof}_ldlq.safetensors"
+            print(f"[sparseup] exporting LDLQ checkpoint {prof} -> {out_p.name}", flush=True)
+            return export_sparseup_e8_checkpoint(
+                model_dir, out_p, profile=prof, hessians=cached_hessians  # type: ignore[arg-type]
+            )
+        out_p = cache_dir / f"sparseup_{prof}_rtn.safetensors"
+        print(f"[sparseup] exporting zero-MLX RTN checkpoint {prof} -> {out_p.name}", flush=True)
+        return export_sparseup_e8_checkpoint(model_dir, out_p, profile=prof, hessians=None)  # type: ignore[arg-type]
+
+    # Build shared dense vpack web_search indexes (eg2 + pplx) & BM25 once for hybrid comparison
+    lexical = BM25Index(passages, max_threads=4)
+    ws_depth = min(384, n_docs)
+    cand_k = min(100, n_docs)
+    dense_ws = {}
+    for m_name, m_data in models_data.items():
+        ws_idx = CompressedVPackIndex.build(
+            m_data["docs"],
+            codec=PQ,
+            rerank_precision="packed10",
+            include_sigma_u8=not args.metal,
+            use_metal=False,
+        )
+        both_q = m_data["dev_ids"] + m_data["test_ids"]
+        ws_ids, ws_sc = ws_idx.search_dense(
+            m_data["q"][both_q], k=10, rerank_top_r=ws_depth, use_metal=args.metal, max_threads=4
+        )
+        ws_metrics = assess(
+            ws_ids[len(m_data["dev_ids"]) :],
+            ws_sc[len(m_data["dev_ids"]) :],
+            m_data["actual"][len(m_data["dev_ids"]) :],
+            np.ones(n_docs, bool),
+        )
+        dense_ws[m_name] = (ws_idx, ws_metrics)
+
+    ref_top10_by_q: dict[int, set[int]] | None = None
+    # Process dense reference (bf16/fp32) first if present so quantized profiles can measure top-10 overlap
+    ordered_profs = sorted(prof_list, key=lambda p: 0 if p in ("bf16", "fp32") else 1)
+
+    for prof in ordered_profs:
+        weights_path = _resolve_weights(prof)
+        with weights_path.open("rb") as wf:
+            w_sha12 = hashlib.file_digest(wf, "sha256").hexdigest()[:12]
+        ckpt_bytes = int(weights_path.stat().st_size)
+        dev_str = "gpu" if args.metal else "cpu"
+        dtype_str = "bf16" if prof == "bf16" else "fp32"
+        eng = FastSparseUpEngine(
+            model_dir,
+            weights_path=weights_path,
+            device=dev_str,
+            dtype=dtype_str,
+            num_threads=4,
+            serving_mode="latency",
+        )
+        try:
+            fssp_path = cache_dir / f"fiqa{n_docs}_{prof}_{w_sha12}_ml{max_tokens}.fssp"
+            meta_path = fssp_path.with_suffix(".meta.json")
+            index_cached = False
+            build_s = 0.0
+            if fssp_path.exists() and meta_path.exists():
+                meta_obj = json.loads(meta_path.read_text())
+                if meta_obj.get("corpus_sha") == corpus_sha and meta_obj.get("weights_sha12") == w_sha12:
+                    index_cached = True
+                    build_s = float(meta_obj.get("build_s", 0.0))
+
+            if not index_cached:
+                t_b0 = perf_counter_ns()
+                all_doc_terms: list[list[tuple[int, float]]] = []
+                chunk = 2048 if args.metal else 256
+                bs = 64 if args.metal else 16
+                for start in range(0, n_docs, chunk):
+                    end = min(n_docs, start + chunk)
+                    part = eng.encode_sparse(
+                        passages[start:end],
+                        kind="document",
+                        batch_size=bs,
+                        max_terms=256,
+                        max_length=max_tokens,
+                    )
+                    all_doc_terms.extend(part)
+                    if end % 10000 < chunk or end == n_docs:
+                        el = max((perf_counter_ns() - t_b0) / 1e9, 1e-6)
+                        print(
+                            f"[sparseup:{prof}] indexed {end}/{n_docs} docs ({end / el:.0f} docs/s)",
+                            flush=True,
+                        )
+                built_idx = SparseInvertedIndex.build(
+                    all_doc_terms, vocab_size=eng.vocab_size, max_terms_per_doc=256
+                )
+                built_idx.save(fssp_path)
+                build_s = (perf_counter_ns() - t_b0) / 1e9
+                meta_path.write_text(
+                    json.dumps(
+                        dict(
+                            profile=prof,
+                            corpus_sha=corpus_sha,
+                            weights_sha12=w_sha12,
+                            n_docs=n_docs,
+                            max_tokens=max_tokens,
+                            build_s=round(build_s, 3),
+                            docs_per_s=round(n_docs / max(build_s, 1e-6), 2),
+                        ),
+                        indent=2,
+                    )
+                )
+
+            t_open = perf_counter_ns()
+            sidx = open_sparse_index(fssp_path, mmap=True)
+            open_ms = (perf_counter_ns() - t_open) / 1e6
+            idx_bytes = int(fssp_path.stat().st_size)
+
+            # Encode all dev & test queries once for warm index evaluation & oracle parity check
+            dev_texts = [questions[i] for i in dev_ids]
+            test_texts = [questions[i] for i in test_ids]
+            dev_q_terms = eng.encode_queries(dev_texts, batch_size=16, max_terms=64)
+            test_q_terms = eng.encode_queries(test_texts, batch_size=16, max_terms=64)
+
+            # Native vs exact NumPy oracle verification on every judged query
+            max_oracle_diff = 0.0
+            oracle_exact = True
+            dev_ranked: list[np.ndarray] = []
+            test_ranked: list[np.ndarray] = []
+            for bucket, q_terms_list in ((dev_ranked, dev_q_terms), (test_ranked, test_q_terms)):
+                for qt in q_terms_list:
+                    nat_ids, nat_sc = sidx.score(qt, top_k=10, backend="auto")
+                    np_ids, np_sc = sidx.score(qt, top_k=10, backend="numpy")
+                    if not np.array_equal(nat_ids, np_ids):
+                        oracle_exact = False
+                    if nat_sc.size and np_sc.size:
+                        max_oracle_diff = max(max_oracle_diff, float(np.max(np.abs(nat_sc - np_sc))))
+                    bucket.append(nat_ids)
+
+            dev_ndcg = _fiqa_ndcg_from_ranked(dev_ranked, dev_ids, dev_judg)
+            test_ndcg = _fiqa_ndcg_from_ranked(test_ranked, test_ids, test_judg)
+
+            if prof in ("bf16", "fp32") or ref_top10_by_q is None:
+                ref_top10_by_q = {
+                    qid: set(int(x) for x in r.tolist() if int(x) >= 0)
+                    for qid, r in zip(test_ids, test_ranked, strict=True)
+                }
+                rel_recall = 1.0
+            else:
+                hits_rel = sum(
+                    len(set(int(x) for x in r.tolist() if int(x) >= 0) & ref_top10_by_q[qid])
+                    for qid, r in zip(test_ids, test_ranked, strict=True)
+                )
+                denom_rel = sum(len(ref_top10_by_q[qid]) for qid in test_ids)
+                rel_recall = float(hits_rel / max(denom_rel, 1))
+
+            # (1) Warm SparseInvertedIndex timing across B = 1, 2, 4, 8, 16
+            for width in (1, 2, 4, 8, 16):
+                if len(test_q_terms) < width:
+                    continue
+                if width == 1:
+                    _, dispatch = trace_dispatch(lambda _: sidx.score(test_q_terms[0], top_k=10), None)
+                    times = []
+                    for _ in range(max(args.repeats, 3)):
+                        for qt in test_q_terms:
+                            t0 = perf_counter_ns()
+                            sidx.score(qt, top_k=10)
+                            times.append((perf_counter_ns() - t0) / 1e6)
+                else:
+                    blocks = [
+                        test_q_terms[j : j + width]
+                        for j in range(0, len(test_q_terms) - width + 1, width)
+                    ]
+                    _, dispatch = trace_dispatch(
+                        lambda _: sidx.score_batch(blocks[0], top_k=10, max_threads=4), None
+                    )
+                    times = []
+                    for _ in range(max(args.repeats, 3)):
+                        for blk in blocks:
+                            t0 = perf_counter_ns()
+                            sidx.score_batch(blk, top_k=10, max_threads=4)
+                            times.append((perf_counter_ns() - t0) / 1e6)
+                add(
+                    dict(
+                        codec="sparseup_index",
+                        precision=prof,
+                        profiles=[],
+                        docs=n_docs,
+                        nnz=int(sidx.nnz),
+                        bytes=idx_bytes,
+                        index_bytes=idx_bytes,
+                        ckpt_bytes=ckpt_bytes,
+                        build_s=round(build_s, 3),
+                        index_cached=index_cached,
+                        verified_open_ms=round(open_ms, 3),
+                        batch=width,
+                        requested_batch=width,
+                        admitted_batch=width,
+                        observed_active_batch=width,
+                        recall=1.0 if oracle_exact else 0.0,
+                        ref_top10_overlap=round(rel_recall, 4),
+                        dev_ndcg=dev_ndcg,
+                        ndcg=test_ndcg,
+                        oracle_max_diff=round(max_oracle_diff, 6),
+                        checks=bool(oracle_exact and max_oracle_diff < 1e-4),
+                        dispatch=dispatch,
+                        **timing(times, width),
+                    )
+                )
+
+            # (1b) Filtered SparseInvertedIndex (candidate_ids at 128 and 10,000 eligible docs)
+            rng_f = np.random.default_rng(19)
+            for allow_n in (128, 10000):
+                if allow_n >= n_docs:
+                    continue
+                allow_ids = np.sort(rng_f.choice(n_docs, allow_n, replace=False)).astype(np.int32)
+                allow_set = set(allow_ids.tolist())
+                leaked = 0
+                f_times = []
+                for _ in range(max(args.repeats, 3)):
+                    for qt in test_q_terms:
+                        t0 = perf_counter_ns()
+                        fids, _ = sidx.score(qt, top_k=10, candidate_ids=allow_ids)
+                        f_times.append((perf_counter_ns() - t0) / 1e6)
+                        leaked += sum(1 for x in fids.tolist() if int(x) >= 0 and int(x) not in allow_set)
+                add(
+                    dict(
+                        codec="sparseup_index",
+                        precision=prof,
+                        profiles=[],
+                        filter="candidate_ids",
+                        allowed=allow_n,
+                        docs=n_docs,
+                        bytes=idx_bytes,
+                        batch=1,
+                        requested_batch=1,
+                        admitted_batch=1,
+                        observed_active_batch=1,
+                        recall=1.0 if leaked == 0 else 0.0,
+                        leaked_disallowed=leaked,
+                        checks=(leaked == 0),
+                        **timing(f_times, 1),
+                    )
+                )
+
+            # (2) End-to-end live SPARSEUP-v2 query encode + inverted-index search across B = 1, 2, 4, 8, 16
+            e2e_b1_p50_ms = 0.0
+            e2e_b1_p95_ms = 0.0
+            eval_texts = test_texts[:32] if len(test_texts) >= 32 else test_texts
+            # Warmup encoder once before timing
+            _ = eng.encode_queries(eval_texts[: min(4, len(eval_texts))], batch_size=4, max_terms=64)
+            for width in (1, 2, 4, 8, 16):
+                if len(eval_texts) < width:
+                    continue
+                blocks = [
+                    eval_texts[j : j + width]
+                    for j in range(0, len(eval_texts) - width + 1, width)
+                ]
+                enc_times = []
+                srch_times = []
+                tot_times = []
+                reps = args.repeats if (args.metal or width >= 4) else max(1, min(args.repeats, 2))
+                for _ in range(reps):
+                    for blk in blocks:
+                        t0 = perf_counter_ns()
+                        q_terms = eng.encode_queries(blk, batch_size=width, max_terms=64)
+                        t1 = perf_counter_ns()
+                        if width == 1:
+                            sidx.score(q_terms[0], top_k=10)
+                        else:
+                            sidx.score_batch(q_terms, top_k=10, max_threads=4)
+                        t2 = perf_counter_ns()
+                        enc_times.append((t1 - t0) / 1e6)
+                        srch_times.append((t2 - t1) / 1e6)
+                        tot_times.append((t2 - t0) / 1e6)
+                t_tot = timing(tot_times, width)
+                if width == 1:
+                    e2e_b1_p50_ms = t_tot["p50_ms"]
+                    e2e_b1_p95_ms = t_tot["p95_ms"]
+                add(
+                    dict(
+                        codec=f"sparseup_{prof}",
+                        precision=prof,
+                        profiles=[],
+                        docs=n_docs,
+                        bytes=ckpt_bytes + idx_bytes,
+                        ckpt_bytes=ckpt_bytes,
+                        index_bytes=idx_bytes,
+                        isa=eng.isa_name,
+                        blas=eng.blas_name,
+                        num_threads=eng.num_threads,
+                        serving_mode=eng.serving_mode,
+                        batch=width,
+                        requested_batch=width,
+                        admitted_batch=width,
+                        observed_active_batch=width,
+                        encode_p50_ms=float(np.median(enc_times)),
+                        search_p50_ms=float(np.median(srch_times)),
+                        recall=round(rel_recall, 4),
+                        dev_ndcg=dev_ndcg,
+                        ndcg=test_ndcg,
+                        checks=bool(oracle_exact),
+                        **t_tot,
+                    )
+                )
+
+            # (2b) On CPU, also benchmark serving_mode="concurrent" (4 workers x 1 thread each) on B=4, 8, 16
+            if not args.metal:
+                eng_conc = FastSparseUpEngine(
+                    model_dir,
+                    weights_path=weights_path,
+                    device="cpu",
+                    serving_mode="concurrent",
+                )
+                try:
+                    _ = eng_conc.encode_queries(eval_texts[:4], max_terms=64, max_workers=4)
+                    for width in (4, 8, 16):
+                        if len(eval_texts) < width:
+                            continue
+                        blocks = [
+                            eval_texts[j : j + width]
+                            for j in range(0, len(eval_texts) - width + 1, width)
+                        ]
+                        tot_times = []
+                        enc_times = []
+                        srch_times = []
+                        for blk in blocks:
+                            t0 = perf_counter_ns()
+                            q_terms = eng_conc.encode_queries(blk, max_terms=64, max_workers=4)
+                            t1 = perf_counter_ns()
+                            sidx.score_batch(q_terms, top_k=10, max_threads=4)
+                            t2 = perf_counter_ns()
+                            enc_times.append((t1 - t0) / 1e6)
+                            srch_times.append((t2 - t1) / 1e6)
+                            tot_times.append((t2 - t0) / 1e6)
+                        add(
+                            dict(
+                                codec=f"sparseup_{prof}_concurrent",
+                                precision=prof,
+                                profiles=[],
+                                docs=n_docs,
+                                bytes=ckpt_bytes + idx_bytes,
+                                ckpt_bytes=ckpt_bytes,
+                                index_bytes=idx_bytes,
+                                isa=eng_conc.isa_name,
+                                blas=eng_conc.blas_name,
+                                num_threads=eng_conc.num_threads,
+                                serving_mode="concurrent",
+                                workers=4,
+                                batch=width,
+                                requested_batch=width,
+                                admitted_batch=width,
+                                observed_active_batch=width,
+                                encode_p50_ms=float(np.median(enc_times)),
+                                search_p50_ms=float(np.median(srch_times)),
+                                recall=round(rel_recall, 4),
+                                dev_ndcg=dev_ndcg,
+                                ndcg=test_ndcg,
+                                checks=bool(oracle_exact),
+                                **timing(tot_times, width),
+                            )
+                        )
+                finally:
+                    eng_conc.close()
+
+            # (3) Hybrid VPack Dense (PQ4D + Packed10 R384) + SPARSEUP-v2 Reranking & Fusion on FiQA (eg2 & pplx)
+            for m_name, m_data in models_data.items():
+                ws_idx, ws_metrics = dense_ws[m_name]
+                q_mat = m_data["q"]
+                d_ids_dev = m_data["dev_ids"]
+                d_ids_test = m_data["test_ids"]
+                d_judg_dev = m_data["judg_splits"]["dev"]
+                d_judg_test = m_data["judg_splits"]["test"]
+                dev_q_map = dict(zip(dev_ids, dev_q_terms, strict=True))
+                test_q_map = dict(zip(test_ids, test_q_terms, strict=True))
+
+                # (3a) SparseRerankFusion: dense top-100 reranked by SPARSEUP-v2
+                def _rerank_one(q_idx: int, q_terms):
+                    cids, _ = ws_idx.search_dense(
+                        q_mat[q_idx], k=cand_k, rerank_top_r=ws_depth, use_metal=args.metal, max_threads=4
+                    )
+                    cand = np.asarray(cids, dtype=np.int32).ravel()
+                    return sidx.score(q_terms, top_k=10, candidate_ids=cand, fallback_ids=cand)
+
+                rr_dev = [_rerank_one(i, dev_q_map[i])[0] for i in d_ids_dev]
+                rr_test = [_rerank_one(i, test_q_map[i])[0] for i in d_ids_test]
+                rr_times = []
+                for _ in range(args.repeats):
+                    for i in d_ids_test:
+                        t0 = perf_counter_ns()
+                        _rerank_one(i, test_q_map[i])
+                        rr_times.append((perf_counter_ns() - t0) / 1e6)
+                rr_t = timing(rr_times, 1)
+                add(
+                    dict(
+                        codec=f"pq4d_c16+sparseup_{prof}_rerank",
+                        precision="packed10",
+                        sparseup_profile=prof,
+                        depth=384,
+                        profiles=["hybrid", "web_search"],
+                        model=m_name,
+                        docs=n_docs,
+                        fusion="sparse_rerank",
+                        batch=1,
+                        requested_batch=1,
+                        admitted_batch=1,
+                        observed_active_batch=1,
+                        dev_ndcg=_fiqa_ndcg_from_ranked(rr_dev, d_ids_dev, d_judg_dev),
+                        ndcg=_fiqa_ndcg_from_ranked(rr_test, d_ids_test, d_judg_test),
+                        test_queries=len(d_ids_test),
+                        bytes=int(ws_idx.total_nbytes) + idx_bytes,
+                        dense_bytes=int(ws_idx.total_nbytes),
+                        index_bytes=idx_bytes,
+                        ckpt_bytes=ckpt_bytes,
+                        e2e_p50_ms=round(rr_t["p50_ms"] + e2e_b1_p50_ms, 3),
+                        e2e_p95_ms=round(rr_t["p95_ms"] + e2e_b1_p95_ms, 3),
+                        **ws_metrics,
+                        **rr_t,
+                    )
+                )
+
+                # (3b) 2-way (Dense + SPARSEUP) and 3-way (Dense + BM25 + SPARSEUP) fusion
+                for fusion_mode in ("rrf", "tmm_cc"):
+                    for sp_weight in (0.25, 0.5, 1.0):
+                        def _fuse2_one(q_idx: int, q_terms, _fm=fusion_mode, _sw=sp_weight):
+                            d_ids, d_sc = ws_idx.search_dense(
+                                q_mat[q_idx], k=cand_k, rerank_top_r=ws_depth, use_metal=args.metal, max_threads=4
+                            )
+                            s_ids, s_sc = sidx.score(q_terms, top_k=cand_k)
+                            return _fuse_ranked_lists([(d_ids, d_sc, 1.0), (s_ids, s_sc, _sw)], fusion=_fm, k=10)
+
+                        f2_dev = [_fuse2_one(i, dev_q_map[i])[0] for i in d_ids_dev]
+                        f2_test = [_fuse2_one(i, test_q_map[i])[0] for i in d_ids_test]
+                        f2_times = []
+                        for _ in range(args.repeats):
+                            for i in d_ids_test:
+                                t0 = perf_counter_ns()
+                                _fuse2_one(i, test_q_map[i])
+                                f2_times.append((perf_counter_ns() - t0) / 1e6)
+                        f2_t = timing(f2_times, 1)
+                        add(
+                            dict(
+                                codec=f"pq4d_c16+sparseup_{prof}",
+                                precision="packed10",
+                                sparseup_profile=prof,
+                                depth=384,
+                                profiles=["hybrid", "web_search"],
+                                model=m_name,
+                                docs=n_docs,
+                                fusion=fusion_mode,
+                                sparse_weight=sp_weight,
+                                batch=1,
+                                requested_batch=1,
+                                admitted_batch=1,
+                                observed_active_batch=1,
+                                dev_ndcg=_fiqa_ndcg_from_ranked(f2_dev, d_ids_dev, d_judg_dev),
+                                ndcg=_fiqa_ndcg_from_ranked(f2_test, d_ids_test, d_judg_test),
+                                test_queries=len(d_ids_test),
+                                bytes=int(ws_idx.total_nbytes) + idx_bytes,
+                                dense_bytes=int(ws_idx.total_nbytes),
+                                index_bytes=idx_bytes,
+                                ckpt_bytes=ckpt_bytes,
+                                e2e_p50_ms=round(f2_t["p50_ms"] + e2e_b1_p50_ms, 3),
+                                e2e_p95_ms=round(f2_t["p95_ms"] + e2e_b1_p95_ms, 3),
+                                **ws_metrics,
+                                **f2_t,
+                            )
+                        )
+
+                    # 3-way fusion: Dense (1.0) + BM25 (0.25) + SPARSEUP (0.5)
+                    def _fuse3_one(q_idx: int, q_terms, _fm=fusion_mode):
+                        d_ids, d_sc = ws_idx.search_dense(
+                            q_mat[q_idx], k=cand_k, rerank_top_r=ws_depth, use_metal=args.metal, max_threads=4
+                        )
+                        b_ids, b_sc = lexical.search(questions[q_idx], k=cand_k)
+                        s_ids, s_sc = sidx.score(q_terms, top_k=cand_k)
+                        return _fuse_ranked_lists(
+                            [(d_ids, d_sc, 1.0), (b_ids, b_sc, 0.25), (s_ids, s_sc, 0.5)],
+                            fusion=_fm,
+                            k=10,
+                        )
+
+                    f3_dev = [_fuse3_one(i, dev_q_map[i])[0] for i in d_ids_dev]
+                    f3_test = [_fuse3_one(i, test_q_map[i])[0] for i in d_ids_test]
+                    f3_times = []
+                    for _ in range(args.repeats):
+                        for i in d_ids_test:
+                            t0 = perf_counter_ns()
+                            _fuse3_one(i, test_q_map[i])
+                            f3_times.append((perf_counter_ns() - t0) / 1e6)
+                    f3_t = timing(f3_times, 1)
+                    add(
+                        dict(
+                            codec=f"pq4d_c16+bm25+sparseup_{prof}",
+                            precision="packed10",
+                            sparseup_profile=prof,
+                            depth=384,
+                            profiles=["hybrid", "web_search"],
+                            model=m_name,
+                            docs=n_docs,
+                            fusion=fusion_mode,
+                            bm25_weight=0.25,
+                            sparse_weight=0.5,
+                            batch=1,
+                            requested_batch=1,
+                            admitted_batch=1,
+                            observed_active_batch=1,
+                            dev_ndcg=_fiqa_ndcg_from_ranked(f3_dev, d_ids_dev, d_judg_dev),
+                            ndcg=_fiqa_ndcg_from_ranked(f3_test, d_ids_test, d_judg_test),
+                            test_queries=len(d_ids_test),
+                            bytes=int(ws_idx.total_nbytes) + idx_bytes,
+                            dense_bytes=int(ws_idx.total_nbytes),
+                            index_bytes=idx_bytes,
+                            ckpt_bytes=ckpt_bytes,
+                            e2e_p50_ms=round(f3_t["p50_ms"] + e2e_b1_p50_ms, 3),
+                            e2e_p95_ms=round(f3_t["p95_ms"] + e2e_b1_p95_ms, 3),
+                            **ws_metrics,
+                            **f3_t,
+                        )
+                    )
+        finally:
+            eng.close()
 
 
 def precision(args, add):

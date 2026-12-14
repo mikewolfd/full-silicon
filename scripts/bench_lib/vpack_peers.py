@@ -2456,6 +2456,58 @@ def run_quick_settings_validator(
                 )
             )
 
+    # ------------------------------------------------------------------
+    # Group 10: Learned-Sparse Inverted Index (FSSP0001 mmap + native parity + SparseRerankFusion)
+    # ------------------------------------------------------------------
+    t0 = time.perf_counter()
+    try:
+        import tempfile
+        from fast_search.sparse import SparseInvertedIndex, SparseRerankFusion, open_sparse_index
+
+        rng_sp = np.random.default_rng(202614)
+        sp_vocab = 256
+        sp_docs = [
+            [(int(t), float(w)) for t, w in zip(rng_sp.choice(sp_vocab, 12, replace=False), rng_sp.uniform(0.1, 3.0, 12))]
+            for _ in range(n_docs)
+        ]
+        sp_idx = SparseInvertedIndex.build(sp_docs, vocab_size=sp_vocab, max_terms_per_doc=32)
+        with tempfile.TemporaryDirectory(prefix="vpack_sparse_val_") as sp_tmp:
+            fssp_p = Path(sp_tmp) / "val.fssp"
+            sp_idx.save(fssp_p)
+            reopened = open_sparse_index(fssp_p, mmap=True)
+            sp_q = [(int(t), float(w)) for t, w in zip(rng_sp.choice(sp_vocab, 8, replace=False), rng_sp.uniform(0.2, 2.5, 8))]
+            nat_ids, nat_sc = reopened.score(sp_q, top_k=k, backend="auto")
+            ref_ids, ref_sc = reopened.score(sp_q, top_k=k, backend="numpy")
+            exact_p = bool(np.array_equal(nat_ids, ref_ids) and np.allclose(nat_sc, ref_sc, atol=1e-5))
+            cand_ids = np.arange(0, n_docs, 2, dtype=np.int32)
+            f_ids, f_sc = reopened.score(sp_q, top_k=k, candidate_ids=cand_ids, fallback_ids=cand_ids)
+            sp_leaked = int(sum(1 for x in f_ids.tolist() if int(x) >= 0 and (int(x) % 2) != 0))
+            reranker = SparseRerankFusion(reopened, lambda qs: [sp_q for _ in qs])
+            rr_ids, rr_sc = reranker.rerank("probe", cand_ids[:20], top_k=min(k, 20))
+            ok_rr = bool(rr_ids.shape[0] == min(k, 20) and np.all(np.isfinite(rr_sc)))
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        add_cell(
+            ValidationCell(
+                group="sparse_index",
+                name="sparse_inverted_index/fssp_mmap_native_rerank",
+                status="PASS" if (exact_p and sp_leaked == 0 and ok_rr) else "FAIL",
+                recall_at_10=1.0 if exact_p else 0.0,
+                elapsed_ms=round(dt_ms, 2),
+                leaked_disallowed=sp_leaked,
+                detail=f"nnz={sp_idx.nnz} exact_native_parity={exact_p} leaked={sp_leaked} rerank_ok={ok_rr}",
+            )
+        )
+    except Exception as exc:
+        add_cell(
+            ValidationCell(
+                group="sparse_index",
+                name="sparse_inverted_index/fssp_mmap_native_rerank",
+                status="FAIL",
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        )
+
     assert_zero_mlx(allow_metal=use_metal)
     elapsed_s = round(time.perf_counter() - t_total_start, 3)
 

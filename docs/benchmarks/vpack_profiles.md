@@ -14,7 +14,7 @@ Use `selected` to answer which run met a specific requirement. Use `tradeoffs` t
 | Local retrieval for a language model | dense | 99% | 5 ms | Lowest median time for one lookup |
 | Agent memory | memory | 99% | 1 ms | Lowest median time to append 250 rows across four appends. Require all 100 sampled new IDs to appear in self-searches |
 | Vocabulary resolution | vocabulary | 99.9% | 2 ms | Most correct first choices, zero wrong automatic choices and zero accepted random negatives. Report abstentions |
-| Hybrid keyword and semantic search | hybrid | 99% dense | 20 ms | Highest development ranking quality (nDCG@10). Report test quality separately; also evaluates `web_search` (`packed10` R384 + `MmapTextStore`) |
+| Hybrid keyword and semantic search | hybrid, sparse | 99% dense | 20 ms | Highest development ranking quality (nDCG@10). Report test quality separately; evaluates `web_search` (`packed10` R384 + `MmapTextStore`), standalone `SPARSEUP-v2` (`SparseInvertedIndex` `FSSP0001` + `E8-3b` / `BF16` / `FP32` live query encode across `B=1,2,4,8,16`), `SparseRerankFusion`, and 2-way/3-way dense+BM25+SPARSEUP fusion |
 | Bulk lookup | bulk | 99% | — | Highest sustained queries per second across batches of 1, 4, 8, 16, 64 and 256 (CPU + Metal, including OSQ, adaptive `z*sigma`, Chimera-UMA and Metal IVF) |
 | Offline distribution | dense | 95% | 10 ms | Smallest serialized index including reranking data (including pure-CPU `osq_2b`/`osq_4b`) |
 | Filtered search | filtered | 99% eligible | 5 ms | Lowest median time with zero forbidden results across dense, OSQ and cardinality-aware IVF/SOAR. Separate winners for 128, 10,000 and 50,000 eligible rows |
@@ -30,7 +30,7 @@ Use a checkout with the development environment installed. Set `LEGAL_NPZ` to th
 set -e
 out=$(mktemp -d)
 mkdir "$out/runs"
-for group in dense bulk memory filtered vocabulary hybrid large_ivf large_tune large_scan large_disk precision
+for group in dense bulk memory filtered vocabulary hybrid sparse large_ivf large_tune large_scan large_disk precision
 do
   .venv/bin/fast-worker run --profile bench --cpu-cores 4 --cpu-threads 4 --quiesce headroom \
     --mem-gb 9 --workload-class cpu_compute --sync none --cwd "$PWD" \
@@ -38,7 +38,7 @@ do
     -- .venv/bin/python scripts/bench_vpack_peers.py profiles --group "$group" \
     --legal "${LEGAL_NPZ:?set LEGAL_NPZ}" --output "$out/runs/$group.json"
 done
-for group in bulk hybrid precision large_ivf large_scan
+for group in bulk hybrid sparse precision large_ivf large_scan
 do
   .venv/bin/fast-worker run --profile bench --cpu-cores 4 --cpu-threads 4 --quiesce headroom \
     --mem-gb 9 --sync none --cwd "$PWD" \

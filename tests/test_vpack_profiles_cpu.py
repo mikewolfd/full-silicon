@@ -474,3 +474,106 @@ def test_wave1_osq_and_metal_ivf_profiles_behavior():
     allowed = np.arange(0, 256, 2)
     ids, scores = f10k_m5.search(idx, docs[0], k=5, allow_ids=allowed, max_threads=2)
     assert ids[0] == 0 and np.isin(ids, allowed).all() and np.all(np.diff(scores) <= 0)
+
+
+def test_sparse_group_e2e_cpu_and_hybrid_fusion(tmp_path: Path, monkeypatch):
+    """End-to-end pure-CPU check of `--group sparse` using synthetic FiQA + tiny SPARSEUP fixture."""
+    import hashlib
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    sys.path.insert(0, str(ROOT / "packages/fast-shared/tests"))
+    from test_sparseup_cpu import _build_tiny_modernbert_fixture  # noqa: E402
+
+    assert "sparse" in profiles.GROUPS
+    model_dir, _, _ = _build_tiny_modernbert_fixture(tmp_path, seed=77)
+
+    # Synthetic FiQA layout under tmp_path / "vpack_fiqa"
+    n_docs, n_q, dim = 64, 16, 128
+    rng = np.random.default_rng(77)
+    fiqa_dir = tmp_path / "vpack_fiqa"
+    vocab_words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa"]
+    passages = [
+        f"{vocab_words[i % len(vocab_words)]} {vocab_words[(i * 3 + 1) % len(vocab_words)]} passage {i}"
+        for i in range(n_docs)
+    ]
+    questions = [
+        f"{vocab_words[i % len(vocab_words)]} {vocab_words[(i * 2 + 1) % len(vocab_words)]}"
+        for i in range(n_q)
+    ]
+    fiqa_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"_id": [str(i) for i in range(n_docs)], "text": passages}), fiqa_dir / "corpus.parquet")
+    pq.write_table(pa.table({"_id": [str(i) for i in range(n_q)], "text": questions}), fiqa_dir / "queries.parquet")
+
+    docs_sha_ids = hashlib.sha256("\n".join(str(i) for i in range(n_docs)).encode()).hexdigest()
+    q_sha_ids = hashlib.sha256("\n".join(str(i) for i in range(n_q)).encode()).hexdigest()
+    labels_models = {}
+    for m_name in ("eg2", "pplx"):
+        mdir = fiqa_dir / m_name
+        mdir.mkdir(parents=True, exist_ok=True)
+        dvec = rng.standard_normal((n_docs, dim)).astype(np.float32)
+        dvec /= np.linalg.norm(dvec, axis=1, keepdims=True)
+        qvec = dvec[:n_q].copy()
+        np.save(mdir / "corpus.npy", dvec)
+        np.save(mdir / "queries.npy", qvec)
+        with (mdir / "corpus.npy").open("rb") as f:
+            c_sha = hashlib.file_digest(f, "sha256").hexdigest()
+        with (mdir / "queries.npy").open("rb") as f:
+            q_sha = hashlib.file_digest(f, "sha256").hexdigest()
+        labels_models[m_name] = dict(
+            dataset=dict(
+                model=m_name,
+                seed=64,
+                max_tokens=32,
+                splits=dict(
+                    corpus=dict(count=n_docs, sha256=c_sha, ids_sha256=docs_sha_ids),
+                    queries=dict(count=n_q, sha256=q_sha, ids_sha256=q_sha_ids),
+                ),
+            ),
+            splits=dict(
+                dev={str(i): {str(i): 2, str((i + 1) % n_docs): 1} for i in range(4)},
+                test={str(i): {str(i): 2, str((i + 1) % n_docs): 1} for i in range(4, 12)},
+            ),
+        )
+    labels_path = tmp_path / "fiqa_labels.json"
+    labels_path.write_text(json.dumps(dict(models=labels_models)))
+
+    for env_k in ("OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(env_k, "4")
+    out_json = tmp_path / "sparse_out.json"
+    args = cli.build_parser().parse_args(
+        [
+            "profiles",
+            "--group",
+            "sparse",
+            "--root",
+            str(tmp_path),
+            "--labels",
+            str(labels_path),
+            "--sparseup-model",
+            str(model_dir),
+            "--sparseup-profiles",
+            "e8_3b",
+            "--repeats",
+            "1",
+            "--output",
+            str(out_json),
+        ]
+    )
+    assert args.func(args) == 0
+    report = json.loads(out_json.read_text())
+    rows = report["rows"]
+    codecs = {r["codec"] for r in rows}
+    assert "sparseup_index" in codecs
+    assert "sparseup_e8_3b" in codecs
+    assert "sparseup_e8_3b_concurrent" in codecs
+    assert "pq4d_c16+sparseup_e8_3b_rerank" in codecs
+    assert "pq4d_c16+sparseup_e8_3b" in codecs
+    assert "pq4d_c16+bm25+sparseup_e8_3b" in codecs
+    assert all(r.get("checks", True) for r in rows)
+    # Verify native sparse C++ kernel fired and hybrid/web_search selection works
+    idx_b1 = [r for r in rows if r["codec"] == "sparseup_index" and r["batch"] == 1 and "filter" not in r][0]
+    assert idx_b1["dispatch"].get("_score_native:native", 0) >= 1
+    assert report["selected"]["hybrid"] is not None
+    assert report["selected"]["web_search"] is not None
+    assert "mlx" not in sys.modules or sys.modules["mlx"] is None
