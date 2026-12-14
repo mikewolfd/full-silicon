@@ -72,6 +72,7 @@ class KernelSpec:
     swiglu_limit: float = 7.0
     swiglu_alpha: float = 1.702
     moe_hot_threshold: int = 4
+    uniform_xort_l12: bool = False
 
     def validate(self) -> None:
         if self.hidden_size % 64 != 0 or self.hidden_size <= 0:
@@ -2232,6 +2233,50 @@ def _render_moe_build_nax_tiles_source(num_experts: int) -> str:
 """
 
 
+def _nax_pal_tg_prologue(threads: int, *, xort: bool) -> str:
+    """Stage `PAL256_H2` into TG-SRAM (`+1 KiB`) before `Ws`/`tg_toks` for Apple10 `xort_l12`."""
+    if not xort:
+        return ""
+    # Separate prologue barrier before `tg_toks`/`Ws` avoids an Apple10 AGX schedule
+    # regression (~2% slower on bm64 GU) seen when merging `pal_tg` and `tg_toks` loads.
+    return (
+        "\n    threadgroup half2 pal_tg[256];\n"
+        f"    for (uint pi = tid; pi < 256u; pi += {threads}u) {{\n"
+        "        pal_tg[pi] = PAL256_H2[pi];\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);"
+    )
+
+
+def _nax_weight_stage(projection: str, *, xort: bool) -> str:
+    """Decode one 32-weight block straight into the threadgroup matrix tile."""
+    if xort:
+        return f"""
+            const size_t group = w_row_base + (gk >> 1);
+            const uint first_word = ((gk & 1u) << 2) + (half_idx << 1);
+            const uint meta = S{projection}[group];
+            const float scale = float(as_type<half>(ushort(meta >> 16)));
+            auto codes = W{projection} + group * 8u;
+            for (uint i = 0; i < 2; ++i) {{
+                const uint word = first_word + i;
+                const uint next = word < 7u ? codes[word + 1u] : (meta & 0x3ffu);
+                uint p, b;
+                xort_u64_l12(codes[word], next, p, b);
+                const uint even = (p & 0x0f0f0f0fu) | ((b & 0x0f0f0f0fu) << 4);
+                const uint odd = ((p >> 4) & 0x0f0f0f0fu) | (b & 0xf0f0f0f0u);
+                for (uint j = 0; j < 4; ++j) {{
+                    half2 a = pal_tg[(even >> (j * 8u)) & 255u];
+                    half2 z = pal_tg[(odd >> (j * 8u)) & 255u];
+                    auto dst = reinterpret_cast<threadgroup half4*>(dst_w);
+                    dst[4u * i + j] = half4(float4(float2(a), float2(z)) * scale);
+                }}
+            }}"""
+    return f"""
+            const size_t gidx = w_row_base + (gk << 1) + half_idx;
+            const uint4 w4 = mx_nax_load_mxfp4_block(W{projection}, gidx);
+            mxfp4_decode_32_bf16_tg(w4, S{projection}[gidx], dst_w);"""
+
+
 def _render_moe_gu_swiglu_naxtile_source(
     spec: KernelSpec,
     *,
@@ -2239,27 +2284,37 @@ def _render_moe_gu_swiglu_naxtile_source(
     bn_eff: int,
     wm: int,
     relaxed: bool = True,
+    xort: bool = False,
 ) -> str:
-    """Render zero-`tg_x` exact-`bfloat` `BK=64` fused Gate+Up+Bias+SwiGLU `NAXTile` kernel (`<= 9.0 KiB` `Ws`)."""
+    """Render the Apple10 gate, up and SwiGLU kernel with 64-wide weight tiles."""
     h_dim = spec.hidden_size
     d_ff = spec.intermediate_size
     ws_rows = 2 * bn_eff
     ws_bytes = ws_rows * NAX_BK_PAD * 2
     if ws_bytes > 9216:
         raise ValueError(f"Ws bytes {ws_bytes} exceeds 9.0 KiB (9216 B)")
+    tg_total_bytes = ws_bytes + bm * 4 + (1024 if xort else 0)
+    if tg_total_bytes > 10600:
+        raise ValueError(f"Total TG-SRAM bytes {tg_total_bytes} exceeds 10600 B (3 TGs/core budget)")
     threads = wm * 32
     if threads != ws_rows * 2:
         raise ValueError(f"Expected 2 threads/row (threads={threads}, ws_rows={ws_rows})")
+    pal_tg_block = _nax_pal_tg_prologue(threads, xort=xort)
 
     sm = bm // wm
     tm = sm // 16
     tn_half = bn_eff // 16
-    ng_h = h_dim // 32
+    scalar = "half" if xort else "bfloat"
+    stage_weights = _nax_weight_stage("gu", xort=xort)
+    ng_h = (h_dim + 127) // 128 if xort else h_dim // 32
     nk64 = h_dim // 64
     d_ff_2 = 2 * d_ff
     rel_str = "true" if relaxed else "false"
     lim_s = f"{float(spec.swiglu_limit):.6f}f"
     alp_s = f"{float(spec.swiglu_alpha):.6f}f"
+
+    def biased(value: str, bias: str) -> str:
+        return f"float(half({value}) + half({bias}))" if xort else f"{value} + {bias}"
 
     d_decls_lines: list[str] = []
     for mm in range(tm):
@@ -2275,41 +2330,41 @@ def _render_moe_gu_swiglu_naxtile_source(
         mma_lines.append("            for (int kk1 = 0; kk1 < 64; kk1 += 32) {")
         for mm in range(tm):
             for kk in range(2):
-                mma_lines.append(f"                metal::vec<bfloat, 8> a_{mm}_{kk};")
+                mma_lines.append(f"                metal::vec<{scalar}, 8> a_{mm}_{kk};")
                 mma_lines.append(
-                    f"                mx_nax_frag_load_dev_gathered<bfloat>("
+                    f"                mx_nax_frag_load_dev_gathered<{scalar}>("
                     f"a_{mm}_{kk}, X + (size_t)(k_off + uint(kk1)), {h_dim}, tg_toks + tm, "
                     f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
                 )
         for kk in range(2):
-            mma_lines.append(f"                metal::vec<bfloat, 8> bg0_{kk}, bg1_{kk}, bu0_{kk}, bu1_{kk};")
-            mma_lines.append(f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>(bg0_{kk}, Ws + kk1, sc_coord, short(0), short({kk * 16}));")
-            mma_lines.append(f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>(bg1_{kk}, Ws + kk1, sc_coord, short(16), short({kk * 16}));")
-            mma_lines.append(f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>(bu0_{kk}, Ws + {32 * NAX_BK_PAD} + kk1, sc_coord, short(0), short({kk * 16}));")
-            mma_lines.append(f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>(bu1_{kk}, Ws + {32 * NAX_BK_PAD} + kk1, sc_coord, short(16), short({kk * 16}));")
+            mma_lines.append(f"                metal::vec<{scalar}, 8> bg0_{kk}, bg1_{kk}, bu0_{kk}, bu1_{kk};")
+            mma_lines.append(f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>(bg0_{kk}, Ws + kk1, sc_coord, short(0), short({kk * 16}));")
+            mma_lines.append(f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>(bg1_{kk}, Ws + kk1, sc_coord, short(16), short({kk * 16}));")
+            mma_lines.append(f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>(bu0_{kk}, Ws + {32 * NAX_BK_PAD} + kk1, sc_coord, short(0), short({kk * 16}));")
+            mma_lines.append(f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>(bu1_{kk}, Ws + {32 * NAX_BK_PAD} + kk1, sc_coord, short(16), short({kk * 16}));")
         for mm in range(tm):
             for kk in range(2):
-                mma_lines.append(f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>(g_{mm}_0, g_{mm}_1, a_{mm}_{kk}, bg0_{kk}, bg1_{kk});")
-                mma_lines.append(f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>(u_{mm}_0, u_{mm}_1, a_{mm}_{kk}, bu0_{kk}, bu1_{kk});")
+                mma_lines.append(f"                mx_nax_mma_16x32x16<{scalar}, {scalar}, {rel_str}>(g_{mm}_0, g_{mm}_1, a_{mm}_{kk}, bg0_{kk}, bg1_{kk});")
+                mma_lines.append(f"                mx_nax_mma_16x32x16<{scalar}, {scalar}, {rel_str}>(u_{mm}_0, u_{mm}_1, a_{mm}_{kk}, bu0_{kk}, bu1_{kk});")
         mma_lines.append("            }")
     else:
         for ks in (0, 32):
             mma_lines.append("            {")
             for mm in range(tm):
                 for kk in range(2):
-                    mma_lines.append(f"                metal::vec<bfloat, 8> a_{mm}_{kk};")
+                    mma_lines.append(f"                metal::vec<{scalar}, 8> a_{mm}_{kk};")
                     mma_lines.append(
-                        f"                mx_nax_frag_load_dev_gathered<bfloat>("
+                        f"                mx_nax_frag_load_dev_gathered<{scalar}>("
                         f"a_{mm}_{kk}, X + (size_t)(k_off + {ks}u), {h_dim}, tg_toks + tm, "
                         f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
                     )
             for kk in range(2):
-                mma_lines.append(f"                metal::vec<bfloat, 8> bg_{kk}, bu_{kk};")
-                mma_lines.append(f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>(bg_{kk}, Ws + {ks}, sc_coord, short(0), short({kk * 16}));")
-                mma_lines.append(f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>(bu_{kk}, Ws + {16 * NAX_BK_PAD + ks}, sc_coord, short(0), short({kk * 16}));")
+                mma_lines.append(f"                metal::vec<{scalar}, 8> bg_{kk}, bu_{kk};")
+                mma_lines.append(f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>(bg_{kk}, Ws + {ks}, sc_coord, short(0), short({kk * 16}));")
+                mma_lines.append(f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>(bu_{kk}, Ws + {16 * NAX_BK_PAD + ks}, sc_coord, short(0), short({kk * 16}));")
             for mm in range(tm):
                 for kk in range(2):
-                    mma_lines.append(f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>(g_{mm}_0, u_{mm}_0, a_{mm}_{kk}, bg_{kk}, bu_{kk});")
+                    mma_lines.append(f"                mx_nax_mma_16x32x16<{scalar}, {scalar}, {rel_str}>(g_{mm}_0, u_{mm}_0, a_{mm}_{kk}, bg_{kk}, bu_{kk});")
             mma_lines.append("            }")
     mma_body = "\n".join(mma_lines)
 
@@ -2333,24 +2388,24 @@ def _render_moe_gu_swiglu_naxtile_source(
             epi_lines.append(f"                const short r0 = sc_coord.y + short({mm * 16});")
             epi_lines.append("                const short r1 = r0 + 8;")
             epi_lines.append("                if (r0 < sgp_sm) {")
-            epi_lines.append(f"                    device bfloat* op0 = MidOut + (size_t)(m_start + uint(tm + r0)) * {d_ff}u + c0;")
+            epi_lines.append(f"                    device {scalar}* op0 = MidOut + (size_t)(m_start + uint(tm + r0)) * {d_ff}u + c0;")
             epi_lines.append("                    MX_NAX_UNROLL")
             epi_lines.append("                    for (uint j = 0u; j < 4u; ++j) {")
             epi_lines.append(f"                        if (c0 + j < {d_ff}u) {{")
-            epi_lines.append(f"                            float gv = min(g_{mm}_{nn}[j] + bg_v[j], {lim_s});")
-            epi_lines.append(f"                            float uv = clamp(u_{mm}_{nn}[j] + bu_v[j], -{lim_s}, {lim_s});")
-            epi_lines.append(f"                            op0[j] = bfloat((uv + 1.0f) * (gv / (1.0f + metal::exp(-gv * {alp_s}))));")
+            epi_lines.append(f"                            float gv = min({biased(f'g_{mm}_{nn}[j]', 'bg_v[j]')}, {lim_s});")
+            epi_lines.append(f"                            float uv = clamp({biased(f'u_{mm}_{nn}[j]', 'bu_v[j]')}, -{lim_s}, {lim_s});")
+            epi_lines.append(f"                            op0[j] = {scalar}((uv + 1.0f) * (gv / (1.0f + metal::exp(-gv * {alp_s}))));")
             epi_lines.append("                        }")
             epi_lines.append("                    }")
             epi_lines.append("                }")
             epi_lines.append("                if (r1 < sgp_sm) {")
-            epi_lines.append(f"                    device bfloat* op1 = MidOut + (size_t)(m_start + uint(tm + r1)) * {d_ff}u + c0;")
+            epi_lines.append(f"                    device {scalar}* op1 = MidOut + (size_t)(m_start + uint(tm + r1)) * {d_ff}u + c0;")
             epi_lines.append("                    MX_NAX_UNROLL")
             epi_lines.append("                    for (uint j = 0u; j < 4u; ++j) {")
             epi_lines.append(f"                        if (c0 + j < {d_ff}u) {{")
-            epi_lines.append(f"                            float gv = min(g_{mm}_{nn}[4u + j] + bg_v[j], {lim_s});")
-            epi_lines.append(f"                            float uv = clamp(u_{mm}_{nn}[4u + j] + bu_v[j], -{lim_s}, {lim_s});")
-            epi_lines.append(f"                            op1[j] = bfloat((uv + 1.0f) * (gv / (1.0f + metal::exp(-gv * {alp_s}))));")
+            epi_lines.append(f"                            float gv = min({biased(f'g_{mm}_{nn}[4u + j]', 'bg_v[j]')}, {lim_s});")
+            epi_lines.append(f"                            float uv = clamp({biased(f'u_{mm}_{nn}[4u + j]', 'bu_v[j]')}, -{lim_s}, {lim_s});")
+            epi_lines.append(f"                            op1[j] = {scalar}((uv + 1.0f) * (gv / (1.0f + metal::exp(-gv * {alp_s}))));")
             epi_lines.append("                        }")
             epi_lines.append("                    }")
             epi_lines.append("                }")
@@ -2371,11 +2426,11 @@ def _render_moe_gu_swiglu_naxtile_source(
     const uint m_start = TileMeta[ti + 1u];
     const uint m_cnt   = TileMeta[ti + 2u];
 
-    const uint tid = thread_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;{pal_tg_block}
     const ushort simd_lid = thread_index_in_simdgroup;
     const uint simd_gid = simdgroup_index_in_threadgroup;
 
-    threadgroup bfloat Ws[{ws_rows} * {NAX_BK_PAD}];
+    threadgroup {scalar} Ws[{ws_rows} * {NAX_BK_PAD}];
     threadgroup uint tg_toks[BM];
     for (uint i = tid; i < (uint)BM; i += {threads}u) {{
         tg_toks[i] = (i < m_cnt) ? TokIdx[m_start + i] : 0u;
@@ -2396,15 +2451,13 @@ def _render_moe_gu_swiglu_naxtile_source(
     const bool col_valid = (col_g < {d_ff}u);
     const uint row_gu = (is_up ? {d_ff}u : 0u) + (col_valid ? col_g : 0u);
     const size_t w_row_base = ((size_t)exp_id * {d_ff_2}u + row_gu) * {ng_h}u;
-    threadgroup bfloat* dst_w = Ws + wr * {NAX_BK_PAD}u + half_idx * 32u;
+    threadgroup {scalar}* dst_w = Ws + wr * {NAX_BK_PAD}u + half_idx * 32u;
 
     MX_NAX_NO_UNROLL
     for (uint gk = 0u; gk < {nk64}u; ++gk) {{
         const uint k_off = gk << 6;
         if (col_valid) {{
-            const size_t gidx = w_row_base + (gk << 1) + half_idx;
-            const uint4 w4 = mx_nax_load_mxfp4_block(Wgu, gidx);
-            mxfp4_decode_32_bf16_tg(w4, Sgu[gidx], dst_w);
+            {stage_weights}
         }} else {{
             threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
             wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
@@ -2431,15 +2484,28 @@ def _render_moe_dn_naxtile_source(
     wm: int = 2,
     wn: int = 2,
     relaxed: bool = True,
+    xort: bool = False,
 ) -> str:
-    """Render zero-`tg_x` exact-`bfloat` `BK=64` fused Down+Bias+Weighted-Scatter `NAXTile` kernel (`9.0 KiB` `Ws`)."""
+    """Render the Apple10 down-projection kernel with bias and weighted scatter."""
     h_dim = spec.hidden_size
     d_ff = spec.intermediate_size
+    ws_bytes = bn * NAX_BK_PAD * 2
+    if ws_bytes > 9216:
+        raise ValueError(f"Ws bytes {ws_bytes} exceeds 9.0 KiB (9216 B)")
+    tg_total_bytes = ws_bytes + (1024 if xort else 0)
+    if tg_total_bytes > 10600:
+        raise ValueError(f"Total TG-SRAM bytes {tg_total_bytes} exceeds 10600 B (3 TGs/core budget)")
+    threads = wm * wn * 32
+    if threads != bn * 2:
+        raise ValueError(f"Expected 2 threads/row (threads={threads}, bn={bn})")
+    pal_tg_block = _nax_pal_tg_prologue(threads, xort=xort)
     sm = bm // wm
     sn = bn // wn
     tm = sm // 16
     tn = sn // 16
-    ng_d = d_ff // 32
+    scalar = "half" if xort else "bfloat"
+    stage_weights = _nax_weight_stage("dn", xort=xort)
+    ng_d = (d_ff + 127) // 128 if xort else d_ff // 32
     nk64 = d_ff // 64
     rel_str = "true" if relaxed else "false"
 
@@ -2457,24 +2523,24 @@ def _render_moe_dn_naxtile_source(
             lines.append("            for (int kk1 = 0; kk1 < 64; kk1 += 32) {")
             for mm in range(tm):
                 for kk in range(2):
-                    lines.append(f"                metal::vec<bfloat, 8> a_{mm}_{kk};")
+                    lines.append(f"                metal::vec<{scalar}, 8> a_{mm}_{kk};")
                     if aligned_x:
                         lines.append(
-                            f"                mx_nax_frag_load_dev_aligned<bfloat>("
+                            f"                mx_nax_frag_load_dev_aligned<{scalar}>("
                             f"a_{mm}_{kk}, x_sg + (size_t)(k_off + uint(kk1)), {d_ff}, "
                             f"sc_coord, short({mm * 16}), short({kk * 16}));"
                         )
                     else:
                         lines.append(
-                            f"                mx_nax_frag_load_dev_rows<bfloat>("
+                            f"                mx_nax_frag_load_dev_rows<{scalar}>("
                             f"a_{mm}_{kk}, x_sg + (size_t)(k_off + uint(kk1)), {d_ff}, "
                             f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
                         )
             for nn in range(tn):
                 for kk in range(2):
-                    lines.append(f"                metal::vec<bfloat, 8> b_{nn}_{kk};")
+                    lines.append(f"                metal::vec<{scalar}, 8> b_{nn}_{kk};")
                     lines.append(
-                        f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>("
+                        f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>("
                         f"b_{nn}_{kk}, Ws + (int(tn_off) * {NAX_BK_PAD}) + kk1, "
                         f"sc_coord, short({nn * 16}), short({kk * 16}));"
                     )
@@ -2482,7 +2548,7 @@ def _render_moe_dn_naxtile_source(
                 for nn in range(0, tn, 2):
                     for kk in range(2):
                         lines.append(
-                            f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>("
+                            f"                mx_nax_mma_16x32x16<{scalar}, {scalar}, {rel_str}>("
                             f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
                         )
             lines.append("            }")
@@ -2492,24 +2558,24 @@ def _render_moe_dn_naxtile_source(
             lines.append("            {")
             for mm in range(tm):
                 for kk in range(2):
-                    lines.append(f"                metal::vec<bfloat, 8> a_{mm}_{kk};")
+                    lines.append(f"                metal::vec<{scalar}, 8> a_{mm}_{kk};")
                     if aligned_x:
                         lines.append(
-                            f"                mx_nax_frag_load_dev_aligned<bfloat>("
+                            f"                mx_nax_frag_load_dev_aligned<{scalar}>("
                             f"a_{mm}_{kk}, x_sg + (size_t)(k_off + {ks}u), {d_ff}, "
                             f"sc_coord, short({mm * 16}), short({kk * 16}));"
                         )
                     else:
                         lines.append(
-                            f"                mx_nax_frag_load_dev_rows<bfloat>("
+                            f"                mx_nax_frag_load_dev_rows<{scalar}>("
                             f"a_{mm}_{kk}, x_sg + (size_t)(k_off + {ks}u), {d_ff}, "
                             f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
                         )
             for nn in range(tn):
                 for kk in range(2):
-                    lines.append(f"                metal::vec<bfloat, 8> b_{nn}_{kk};")
+                    lines.append(f"                metal::vec<{scalar}, 8> b_{nn}_{kk};")
                     lines.append(
-                        f"                mx_nax_frag_load_tg<bfloat, {NAX_BK_PAD}>("
+                        f"                mx_nax_frag_load_tg<{scalar}, {NAX_BK_PAD}>("
                         f"b_{nn}_{kk}, Ws + (int(tn_off) * {NAX_BK_PAD}) + {ks}, "
                         f"sc_coord, short({nn * 16}), short({kk * 16}));"
                     )
@@ -2517,7 +2583,7 @@ def _render_moe_dn_naxtile_source(
                 for nn in range(0, tn, 2):
                     for kk in range(2):
                         lines.append(
-                            f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>("
+                            f"                mx_nax_mma_16x32x16<{scalar}, {scalar}, {rel_str}>("
                             f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
                         )
             lines.append("            }")
@@ -2525,6 +2591,9 @@ def _render_moe_dn_naxtile_source(
 
     mma_aligned = _emit_mma(aligned_x=True)
     mma_tail = _emit_mma(aligned_x=False)
+
+    def projection(value: str) -> str:
+        return f"float(half({value}))" if xort else value
 
     epi_lines: list[str] = []
     for nn in range(tn):
@@ -2546,7 +2615,7 @@ def _render_moe_dn_naxtile_source(
             epi_lines.append(f"                    device float* op0 = YSlots + (size_t)slot * {h_dim}u + c0;")
             epi_lines.append("                    MX_NAX_UNROLL")
             epi_lines.append("                    for (uint j = 0u; j < 4u; ++j) {")
-            epi_lines.append(f"                        if (c0 + j < {h_dim}u) op0[j] = (d_{mm}_{nn}[j] + bd_v[j]) * rw;")
+            epi_lines.append(f"                        if (c0 + j < {h_dim}u) op0[j] = ({projection(f'd_{mm}_{nn}[j]')} + bd_v[j]) * rw;")
             epi_lines.append("                    }")
             epi_lines.append("                }")
             epi_lines.append("                if (r1 < sgp_sm) {")
@@ -2556,7 +2625,7 @@ def _render_moe_dn_naxtile_source(
             epi_lines.append(f"                    device float* op1 = YSlots + (size_t)slot * {h_dim}u + c0;")
             epi_lines.append("                    MX_NAX_UNROLL")
             epi_lines.append("                    for (uint j = 0u; j < 4u; ++j) {")
-            epi_lines.append(f"                        if (c0 + j < {h_dim}u) op1[j] = (d_{mm}_{nn}[4u + j] + bd_v[j]) * rw;")
+            epi_lines.append(f"                        if (c0 + j < {h_dim}u) op1[j] = ({projection(f'd_{mm}_{nn}[4u + j]')} + bd_v[j]) * rw;")
             epi_lines.append("                    }")
             epi_lines.append("                }")
             epi_lines.append("            }")
@@ -2579,11 +2648,11 @@ def _render_moe_dn_naxtile_source(
     const uint m_start = TileMeta[ti + 1u];
     const uint m_cnt   = TileMeta[ti + 2u];
 
-    const uint tid = thread_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;{pal_tg_block}
     const ushort simd_lid = thread_index_in_simdgroup;
     const uint simd_gid = simdgroup_index_in_threadgroup;
 
-    threadgroup bfloat Ws[BN * {NAX_BK_PAD}];
+    threadgroup {scalar} Ws[BN * {NAX_BK_PAD}];
 
     const short tm = SM * short(simd_gid / {wn}u);
     const short tn_off = SN * short(simd_gid % {wn}u);
@@ -2599,7 +2668,7 @@ def _render_moe_dn_naxtile_source(
     const uint col_g = col0 + wr;
     const bool col_valid = (col_g < {h_dim}u);
     const size_t w_row_base = ((size_t)exp_id * {h_dim}u + (col_valid ? col_g : 0u)) * {ng_d}u;
-    threadgroup bfloat* dst_w = Ws + wr * {NAX_BK_PAD}u + half_idx * 32u;
+    threadgroup {scalar}* dst_w = Ws + wr * {NAX_BK_PAD}u + half_idx * 32u;
 
     const bool tgp_aligned = (m_cnt == (uint)BM) && (col0 + (uint)BN <= {h_dim}u);
     if (tgp_aligned) {{
@@ -2607,9 +2676,7 @@ def _render_moe_dn_naxtile_source(
         for (uint gk = 0u; gk < {nk64}u; ++gk) {{
             const uint k_off = gk << 6;
             if (col_valid) {{
-                const size_t gidx = w_row_base + (gk << 1) + half_idx;
-                const uint4 w4 = mx_nax_load_mxfp4_block(Wdn, gidx);
-                mxfp4_decode_32_bf16_tg(w4, Sdn[gidx], dst_w);
+                {stage_weights}
             }} else {{
                 threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
                 wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
@@ -2623,9 +2690,7 @@ def _render_moe_dn_naxtile_source(
         for (uint gk = 0u; gk < {nk64}u; ++gk) {{
             const uint k_off = gk << 6;
             if (col_valid) {{
-                const size_t gidx = w_row_base + (gk << 1) + half_idx;
-                const uint4 w4 = mx_nax_load_mxfp4_block(Wdn, gidx);
-                mxfp4_decode_32_bf16_tg(w4, Sdn[gidx], dst_w);
+                {stage_weights}
             }} else {{
                 threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
                 wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
@@ -2944,32 +3009,39 @@ def render_apple10_nax_kernel_sources(spec: KernelSpec) -> dict[str, dict[str, A
             "source": _render_moe_build_nax_tiles_source(spec.num_local_experts),
             "ensure_row_contiguous": True,
         }
-        out["moe_gu_swiglu_nax_bm32_bn16"] = {
+        xort = spec.uniform_xort_l12
+        projection_header = nax_hdr
+        if xort:
+            from fast_shared.xor_trellis_metal import _get_decode_header
+
+            projection_header += _get_decode_header()
+        suffix = "_xort_l12" if xort else ""
+        out["moe_gu_swiglu_nax_bm32_bn16" + suffix] = {
             "input_names": ["X", "TokIdx", "Wgu", "Sgu", "Bgu", "TileMeta", "TileCount"],
             "output_names": ["MidOut"],
-            "header": nax_hdr,
-            "source": _render_moe_gu_swiglu_naxtile_source(spec, bm=32, bn_eff=16, wm=2, relaxed=True),
+            "header": projection_header,
+            "source": _render_moe_gu_swiglu_naxtile_source(spec, bm=32, bn_eff=16, wm=2, relaxed=True, xort=xort),
             "ensure_row_contiguous": True,
         }
-        out["moe_dn_nax_bm32"] = {
+        out["moe_dn_nax_bm32" + suffix] = {
             "input_names": ["MidOut", "SlotIdx", "RWeights", "Wdn", "Sdn", "Bdn", "TileMeta", "TileCount"],
             "output_names": ["YSlots"],
-            "header": nax_hdr,
-            "source": _render_moe_dn_naxtile_source(spec, bm=32, bn=64, wm=2, wn=2, relaxed=True),
+            "header": projection_header,
+            "source": _render_moe_dn_naxtile_source(spec, bm=32, bn=64, wm=2, wn=2, relaxed=True, xort=xort),
             "ensure_row_contiguous": True,
         }
-        out["moe_gu_swiglu_nax_bm64_bn32"] = {
+        out["moe_gu_swiglu_nax_bm64_bn32" + suffix] = {
             "input_names": ["X", "TokIdx", "Wgu", "Sgu", "Bgu", "TileMeta", "TileCount"],
             "output_names": ["MidOut"],
-            "header": nax_hdr,
-            "source": _render_moe_gu_swiglu_naxtile_source(spec, bm=64, bn_eff=32, wm=4, relaxed=True),
+            "header": projection_header,
+            "source": _render_moe_gu_swiglu_naxtile_source(spec, bm=64, bn_eff=32, wm=4, relaxed=True, xort=xort),
             "ensure_row_contiguous": True,
         }
-        out["moe_dn_nax_bm64"] = {
+        out["moe_dn_nax_bm64" + suffix] = {
             "input_names": ["MidOut", "SlotIdx", "RWeights", "Wdn", "Sdn", "Bdn", "TileMeta", "TileCount"],
             "output_names": ["YSlots"],
-            "header": nax_hdr,
-            "source": _render_moe_dn_naxtile_source(spec, bm=64, bn=64, wm=2, wn=2, relaxed=True),
+            "header": projection_header,
+            "source": _render_moe_dn_naxtile_source(spec, bm=64, bn=64, wm=2, wn=2, relaxed=True, xort=xort),
             "ensure_row_contiguous": True,
         }
     return out

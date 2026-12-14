@@ -191,6 +191,78 @@ def test_apple10_nax_msl_static_invariants_cpu() -> None:
     assert "simd_shuffle_xor(" in srcs["hydragen_p1_nax"]["source"]
 
 
+def _static_tg_sram_bytes(src: str) -> int:
+    """Compute exact static threadgroup array byte footprint from MSL declarations."""
+    type_sizes = {"half": 2, "bfloat": 2, "ushort": 2, "uint": 4, "int": 4, "float": 4, "half2": 4, "half4": 8}
+    consts: dict[str, int] = {}
+    for name, val in re.findall(r"constexpr\s+(?:int|uint)\s+(\w+)\s*=\s*(\d+)u?\s*;", src):
+        consts[name] = int(val)
+    total = 0
+    for ty, _arr, expr in re.findall(r"\bthreadgroup\s+(\w+)\s+(\w+)\s*\[\s*([^\]]+)\s*\]\s*;", src):
+        assert ty in type_sizes, f"Unsupported threadgroup element type {ty!r}"
+        parts = [p.strip() for p in expr.split("*")]
+        elems = 1
+        for p in parts:
+            elems *= consts[p] if p in consts else int(p)
+        total += elems * type_sizes[ty]
+    return total
+
+
+def test_apple10_nax_xort_l12_pal_tg_and_tgsram_budget_cpu() -> None:
+    """`fs-6h8e` Part B1: `xort_l12` NAXTile stages `PAL256_H2` in `pal_tg[256]` (`<= 10.67 KiB`), keeping MXFP4 untouched."""
+    tg_3_per_core_cap = 32768 // 3  # 10,922 B (10.67 KiB)
+
+    srcs_mxfp4 = render_apple10_nax_kernel_sources(KernelSpec(uniform_xort_l12=False))
+    for name, cfg in srcs_mxfp4.items():
+        assert "pal_tg" not in cfg["source"], f"MXFP4 kernel {name} must remain free of pal_tg"
+        assert "PAL256_H2" not in cfg["source"], f"MXFP4 kernel {name} must remain free of PAL256_H2"
+        assert "PAL256_H2" not in cfg["header"], f"MXFP4 header {name} must not pull in XORT palette"
+    assert _static_tg_sram_bytes(srcs_mxfp4["moe_gu_swiglu_nax_bm32_bn16"]["source"]) == 4736
+    assert _static_tg_sram_bytes(srcs_mxfp4["moe_gu_swiglu_nax_bm64_bn32"]["source"]) == 9472
+    assert _static_tg_sram_bytes(srcs_mxfp4["moe_dn_nax_bm32"]["source"]) == 9216
+    assert _static_tg_sram_bytes(srcs_mxfp4["moe_dn_nax_bm64"]["source"]) == 9216
+
+    srcs_xort = render_apple10_nax_kernel_sources(KernelSpec(uniform_xort_l12=True))
+    expected_specs = [
+        ("moe_gu_swiglu_nax_bm32_bn16_xort_l12", 64, 5760, "gu"),
+        ("moe_gu_swiglu_nax_bm64_bn32_xort_l12", 128, 10496, "gu"),
+        ("moe_dn_nax_bm32_xort_l12", 128, 10240, "dn"),
+        ("moe_dn_nax_bm64_xort_l12", 128, 10240, "dn"),
+    ]
+    for name, threads, exp_tg_bytes, kind in expected_specs:
+        assert name in srcs_xort, f"Missing {name}"
+        src = srcs_xort[name]["source"]
+        assert src.count("{") == src.count("}"), f"Unbalanced braces in {name}"
+        assert src.count("(") == src.count(")"), f"Unbalanced parens in {name}"
+        assert "threadgroup half2 pal_tg[256];" in src, f"{name} missing pal_tg declaration"
+        assert f"for (uint pi = tid; pi < 256u; pi += {threads}u)" in src, f"{name} missing cooperative pal_tg load"
+        assert "pal_tg[pi] = PAL256_H2[pi];" in src, f"{name} missing PAL256_H2 -> pal_tg copy"
+
+        gk_idx = src.find("for (uint gk = 0u;")
+        assert gk_idx > 0, f"{name} missing gk loop"
+        prologue = src[:gk_idx]
+        decode_loop = src[gk_idx:]
+
+        pal_load_idx = prologue.find("pal_tg[pi] = PAL256_H2[pi];")
+        pal_bar_idx = prologue.find("threadgroup_barrier(mem_flags::mem_threadgroup);", pal_load_idx)
+        assert pal_load_idx >= 0 and pal_bar_idx > pal_load_idx, f"{name} must barrier after pal_tg load before gk loop"
+        if kind == "gu":
+            tok_load_idx = prologue.find("tg_toks[i] =")
+            tok_bar_idx = prologue.find("threadgroup_barrier(mem_flags::mem_threadgroup);", tok_load_idx)
+            assert 0 <= pal_load_idx < pal_bar_idx < tok_load_idx < tok_bar_idx, (
+                f"{name} must stage and fence pal_tg before tg_toks (avoids bm64 Apple10 schedule regression)"
+            )
+
+        assert "pal_tg[" in decode_loop, f"{name} must index pal_tg[] in decode loop"
+        assert "PAL256_H2[" not in decode_loop, f"{name} must not index constant PAL256_H2[] in decode loop"
+
+        tg_bytes = _static_tg_sram_bytes(src)
+        assert tg_bytes == exp_tg_bytes, f"{name} TG-SRAM {tg_bytes} B != expected {exp_tg_bytes} B"
+        assert tg_bytes <= 10600 and tg_bytes <= tg_3_per_core_cap, (
+            f"{name} TG-SRAM {tg_bytes} B exceeds 3-TG/core budget ({tg_3_per_core_cap} B)"
+        )
+
+
 def test_max_nax_tiles_tight_bound_cpu() -> None:
     """Verify `max_nax_tiles` upper-bounds exact tile counts across uniform, Zipf, and single-expert skew."""
     rng = np.random.default_rng(42)

@@ -3209,6 +3209,29 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
         "params": "const device uint*",
         "out": "device bfloat16_t*",
     }
+    ctx.capture_one(
+        "omx_xort_prefill_4x4", omx, lambda: omx._get_four_token_prefill_kernel(mx),
+        hot_path="GPT-OSS 20B M4 Pro dense expert prefill", min_gpu_generation="apple9",
+        t_metal="half",
+        buf_overrides={"x": "const device half*", "weights": "const device half*",
+                       "lhs": "const device uint*", "groups": "const device uint*",
+                       "params": "const device uint*", "out": "device half*"},
+    )
+    ctx.capture_one(
+        "omx_xort_decode_routes", omx, lambda: omx._get_decode_routes_kernel(mx),
+        hot_path="GPT-OSS 20B grouped decode", min_gpu_generation="apple10",
+        buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
+                       "routes": "device uint*"},
+    )
+    for has_bias, fused in ((False, False), (True, False), (True, True)):
+        ctx.capture_one(
+            f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}", omx,
+            lambda has_bias=has_bias, fused=fused: omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused),
+            hot_path="GPT-OSS 20B grouped decode", min_gpu_generation="apple10",
+            t_metal="half", template_defs={"T": "half"},
+            buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
+                           "routes": "const device uint*", "bias": "const device bfloat16_t*"},
+        )
     for depth in (12, 14):
         for hf in ("none", "mxfp4", "affine_q4_g64"):
             ov = dict(base_ov)
@@ -4783,15 +4806,24 @@ def _collect_fast_gpt_oss_kernels(ctx: _CollectorCtx) -> None:
     saved_nax = _snapshot_and_clear_module_caches(gok)
     try:
         all_nax = _capture_kernels(lambda: gok.build_kernels(include_apple10_nax=True))
+        packed = _capture_kernels(lambda: gok.build_kernels(gok.KernelSpec(uniform_xort_l12=True), include_apple10_nax=True))
+        all_nax.extend(rec for rec in packed if rec["name"].endswith("_xort_l12"))
     finally:
         _restore_and_scrub_module(gok, saved_nax)
     base_names = {s.label for s in ctx.specs}
     for rec in all_nax:
         nm = str(rec["name"])
         if nm not in base_names:
-            extra = nax_per_ov.get(nm, {})
+            extra = nax_per_ov.get(nm.removesuffix("_xort_l12"), {})
             eff_ov = dict(nax_common_ov)
             eff_ov.update(extra.get("buf_overrides", {}))
+            if nm.endswith("_xort_l12"):
+                eff_ov.update({
+                    "X": "const device half*",
+                    "Sgu": "const device uint*", "Sdn": "const device uint*",
+                    "Bgu": "const device bfloat*", "Bdn": "const device bfloat*",
+                    "MidOut": "device half*" if nm.startswith("moe_gu") else "const device half*",
+                })
             ctx.add_captured(
                 nm,
                 rec,

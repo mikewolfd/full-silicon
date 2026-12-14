@@ -323,7 +323,7 @@ class GptOssConfig:
             layer_types=tuple(raw.get("layer_types") or default_types),
         )
 
-    def to_kernel_spec(self, *, moe_hot_threshold: int = 4) -> KernelSpec:
+    def to_kernel_spec(self, *, moe_hot_threshold: int = 4, uniform_xort_l12: bool = False) -> KernelSpec:
         return KernelSpec(
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size,
@@ -335,6 +335,7 @@ class GptOssConfig:
             swiglu_limit=self.swiglu_limit,
             swiglu_alpha=self.swiglu_alpha,
             moe_hot_threshold=int(moe_hot_threshold),
+            uniform_xort_l12=uniform_xort_l12,
         )
 
 
@@ -1071,6 +1072,23 @@ class FastGptOssModel:
         self._b1_moe_combine_c = _get_compiled_b1_moe_combine()
         self._nax_moe_combine_c = _get_compiled_nax_moe_combine()
         self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
+        # Only select the tested uniform 20B layout. Mixed and larger packs use
+        # the bounded general implementation.
+        uniform_xort_20b = (
+            self.num_local_experts == 32
+            and self.num_experts_per_tok == 4 and self.H % 64 == 0 and self.d_ff % 64 == 0
+        ) and all(
+            (moe := layer.get("omx_moe")) is not None
+            and moe.n_hot == 0 and moe.L == 12 and moe.gu_layout == "split"
+            and moe.act == "clamped_swiglu" and moe.gu_bias is not None and moe.dn_bias is not None
+            for layer in self.layers
+        )
+        self._use_xort_nax = self._is_m5_nax_moe and uniform_xort_20b
+        self._use_xort_windowed_prefill = False
+        if uniform_xort_20b and self.H == self.d_ff == 2880 and not self._use_xort_nax:
+            from fast_shared.moe_xort_mixed_metal import supports_windowed_xort_prefill
+
+            self._use_xort_windowed_prefill = supports_windowed_xort_prefill(mx)
         self._moe_hot_threshold = 4
         self._moe_tile_chunk_tokens = 2048
         self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
@@ -1596,7 +1614,10 @@ class FastGptOssModel:
     def _ensure_kernels(self) -> dict[str, Any]:
         if self._kernels is None:
             self._kernels = build_kernels(
-                self.config.to_kernel_spec(moe_hot_threshold=self._moe_hot_threshold),
+                self.config.to_kernel_spec(
+                    moe_hot_threshold=self._moe_hot_threshold,
+                    uniform_xort_l12=getattr(self, "_use_xort_nax", False),
+                ),
                 include_apple10_nax=bool(self._is_m5_nax_moe),
             )
             self._kernels_are_metal = True
@@ -2146,7 +2167,7 @@ class FastGptOssModel:
         scores_2d: Any,
         ld: dict[str, Any],
     ) -> Any:
-        """Apple10 exact-`bfloat` zero-`tg_x` padded-`Ws` `BK=64` `NAXTile` MXFP4 MoE residual update."""
+        """Apply four routed experts using Apple10 matrix tiles for MXFP4 or uniform L12 weights."""
         import mlx.core as mx
 
         n_tok = int(pn_2d.shape[0])
@@ -2156,12 +2177,23 @@ class FastGptOssModel:
         bm = 64 if use_bm64 else 32
         gu_key = "moe_gu_swiglu_nax_bm64_bn32" if use_bm64 else "moe_gu_swiglu_nax_bm32_bn16"
         dn_key = "moe_dn_nax_bm64" if use_bm64 else "moe_dn_nax_bm32"
+        moe = ld.get("omx_moe")
+        if moe is None:
+            gu_w, gu_s = ld["gu_w"], ld["gu_s"]
+            dn_w, dn_s = ld["dn_w"], ld["dn_s"]
+            dtype = mx.bfloat16
+        else:
+            gu_key += "_xort_l12"
+            dn_key += "_xort_l12"
+            gu_w, gu_s = moe.gu_xort_packed, moe.gu_xort_meta
+            dn_w, dn_s = moe.dn_xort_packed, moe.dn_xort_meta
+            dtype = mx.float16
         gu_bn_eff = 32 if use_bm64 else 16
         gu_threads = 128 if use_bm64 else 64
         max_t = max_nax_tiles(n_assign, self.num_local_experts, bm)
         params = self._nax_params_u32(n_tok, bm)
 
-        x_bf16 = pn_2d if pn_2d.dtype == mx.bfloat16 else pn_2d.astype(mx.bfloat16)
+        x = pn_2d.astype(dtype)
         h_bf16 = h_2d if h_2d.dtype == mx.bfloat16 else h_2d.astype(mx.bfloat16)
         inds_u32 = inds_2d if inds_2d.dtype == mx.uint32 else inds_2d.astype(mx.uint32)
         scores_f32 = scores_2d if scores_2d.dtype == mx.float32 else scores_2d.astype(mx.float32)
@@ -2175,14 +2207,14 @@ class FastGptOssModel:
             output_dtypes=[mx.uint32, mx.uint32, mx.float32, mx.uint32, mx.uint32],
         )
         mid = kernels[gu_key](
-            inputs=[x_bf16, tok_idx, ld["gu_w"], ld["gu_s"], ld["gu_bias"], tile_meta, tile_cnt],
+            inputs=[x, tok_idx, gu_w, gu_s, ld["gu_bias"], tile_meta, tile_cnt],
             grid=(((self.d_ff + gu_bn_eff - 1) // gu_bn_eff) * gu_threads, max_t, 1),
             threadgroup=(gu_threads, 1, 1),
             output_shapes=[(n_assign, self.d_ff)],
-            output_dtypes=[mx.bfloat16],
+            output_dtypes=[dtype],
         )[0]
         y_slots = kernels[dn_key](  # guard: allow-fp32
-            inputs=[mid, slot_idx, rweights, ld["dn_w"], ld["dn_s"], ld["dn_bias"], tile_meta, tile_cnt],
+            inputs=[mid, slot_idx, rweights, dn_w, dn_s, ld["dn_bias"], tile_meta, tile_cnt],
             grid=(((self.H + 63) // 64) * 128, max_t, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(n_tok, 4, self.H)],
@@ -2205,13 +2237,36 @@ class FastGptOssModel:
         scores_2d: Any,
         ld: dict[str, Any],
     ) -> Any:
-        """Unified multi-token MoE residual update: `oMX-XORT` (chunked <= 128 tok), Apple10 `NAXTile` (`M>=24`), or Apple9 `Hot-MPP/Cold-QMV`."""
+        """Apply the packed expert, Apple10 matrix tile, or Apple9 hot/cold expert path."""
         import mlx.core as mx
 
         n_tok = int(pn_2d.shape[0])
         omx_moe = ld.get("omx_moe")
         if omx_moe is not None:
+            if getattr(self, "_use_xort_nax", False) and self._kernels is not None and n_tok >= MOE_NAX_MIN_TOKENS:
+                # Limit routed intermediates on very long prompts.
+                outputs = [
+                    self._moe_nax_tile(pn_2d[i:i + 1024], h_2d[i:i + 1024],
+                                       inds_2d[i:i + 1024], scores_2d[i:i + 1024], ld)
+                    for i in range(0, n_tok, 1024)
+                ]
+                return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
             omx_chunk = 128
+            if n_tok > omx_chunk and getattr(self, "_use_xort_windowed_prefill", False):
+                from fast_shared.moe_xort_mixed_metal import DEFAULT_PREFILL_DEQUANT_MIN_M
+
+                # Very short trailing windows use the decode kernels in the reference.
+                tail = n_tok % omx_chunk
+                wide_end = n_tok - tail if 0 < tail < DEFAULT_PREFILL_DEQUANT_MIN_M else n_tok
+                outputs = []
+                for start in range(0, wide_end, 1024):
+                    span = slice(start, min(start + 1024, wide_end))
+                    outputs.append(omx_moe(pn_2d[span], inds_2d[span], scores_2d[span],
+                                           residual=h_2d[span], prefill_routing_window=omx_chunk))
+                if wide_end < n_tok:
+                    outputs.append(omx_moe(pn_2d[wide_end:], inds_2d[wide_end:],
+                                           scores_2d[wide_end:], residual=h_2d[wide_end:]))
+                return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
             if n_tok <= omx_chunk:
                 return omx_moe(pn_2d, inds_2d, scores_2d, residual=h_2d)
             outs_omx: list[Any] = []
@@ -3575,6 +3630,7 @@ class FastGptOssModel:
         n_heads_tot = self.n_q + self.n_kv
         last_layer_idx = self.num_layers - 1
 
+        group_decode_tasks = getattr(self, "_use_xort_nax", False) and 2 <= b_sz <= 8
         for li, ld in enumerate(self.layers):
             bc_l = batch_cache["layers"][li]
             xn = self.rms_f16(h, ld["in_ln"])
@@ -3657,7 +3713,10 @@ class FastGptOssModel:
             h = self._add_resid_bf16_c(h, o_out)
 
             pn, inds, scores = self._route_f32(h, ld)
-            h = self._moe_forward(pn, h, inds, scores, ld)
+            if group_decode_tasks:
+                h = ld["omx_moe"](pn, inds, scores, residual=h, group_decode_tasks=True)
+            else:
+                h = self._moe_forward(pn, h, inds, scores, ld)
 
         batch_cache["dec_cnt"] = dec_cnt + 1
         batch_cache["swa_write"] = swa_write + 1
