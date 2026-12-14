@@ -1,0 +1,240 @@
+{
+  "suite": "wave2_lean4_suite1_kv_memory",
+  "ticket": "fs-ohy7",
+  "revision": "round2_post_referee1",
+  "clusters": [
+    "4B: Half-Bit KV Distractor-Floor Impossibility & Linear/KL/MGF Salience Thresholds",
+    "4A-det: Exact Deterministic Softmax 1/Z + psi(delta) Identity & chi^2 Box-Duality",
+    "4C-2: Causal-Markov Hybrid Memory Counting/Fano Converse (Deterministic & Randomized) & Streaming Query-First Counterexample",
+    "5A-alg: Ward-RAHT Lance-Williams Monotonicity, Full Basis Orthonormality / Parseval / Centered Synthesis, Greedy Finset-RAHT 0-Pre-Echo Equivalence, & Ky Fan KL Effective-Rank Wall"
+  ],
+  "toolchain": {
+    "lean_version": "leanprover/lean4:v4.36.0",
+    "mathlib_rev": "v4.36.0",
+    "mathlib_rebuilds": 0,
+    "more_lean_args": ["-j1"],
+    "worker_profile": "mem-heavy",
+    "worker_node": "m4pro-48g-94c33d"
+  },
+  "files": {
+    "KVMemoryDefs.lean": {
+      "loc": 249,
+      "bytes": 12861
+    },
+    "KVMemorySpec.lean": {
+      "loc": 365,
+      "bytes": 18971
+    },
+    "KVMemoryProofs.lean": {
+      "loc": 2893,
+      "bytes": 157044
+    },
+    "total_loc": 3507
+  },
+  "build_metrics": {
+    "kv_memory_proofs_build_wall_sec": 20.70,
+    "kv_memory_proofs_elaboration_sec": 19,
+    "kv_memory_proofs_peak_rss_bytes": 2910322688,
+    "kv_memory_proofs_peak_rss_gib": 2.710,
+    "kv_memory_proofs_peak_footprint_mib": 170.5,
+    "kv_memory_proofs_swaps": 0
+  },
+  "leanchecker": {
+    "command": "lake env leanchecker KVMemoryProofs",
+    "exit_code": 0,
+    "wall_sec": 9.12,
+    "peak_rss_bytes": 2085502976,
+    "peak_rss_gib": 1.942,
+    "peak_footprint_mib": 122.8,
+    "swaps": 0
+  },
+  "audit_lean_proof": {
+    "command": "python3 packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py KVMemoryProofs.lean --spec KVMemorySpec.lean --run-lean --lake-dir .",
+    "status": "PASSED",
+    "errors": 0,
+    "warnings": 0,
+    "sorry_count": 0,
+    "admit_count": 0,
+    "native_decide_count": 0,
+    "custom_axiom_count": 0
+  },
+  "vacuity_probes": {
+    "thm_4b_half_bit_variance_impossibility": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4a_softmax_tilt_bridge": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4a_chi2_box_duality": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4c2_causal_fano_converse": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_4c2_causal_fano_randomized_converse": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_greedy_ward_sequence_monotone": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_raht_tree_orthonormal_parseval_synthesis": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_ward_raht_zero_preecho": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_clusterMean_union_and_greedy_ward_raht": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    },
+    "thm_5a_orthogonal_kyfan_kl_wall": {
+      "opaque_conclusion_compile_exit_code": 1,
+      "non_vacuous_verified": true
+    }
+  },
+  "scope_card": {
+    "formally_verified_in_lean4": [
+      "4B: Half-bit pairwise variance dominance (weak, strict, boundary equality, and pairwise SNR degradation), 2-tier rate specialization, exact closed-form integer-tier corollaries (6,3,3.75), (8,3,4.0), (5,3,3.5) + sub-half-bit escape (6,3.75,3.975), and exact linear-value/KL/MGF thresholds (0 < rho < r_KL^* < r_MGF^* < 1).",
+      "4A-det: Softmax logit-tilt bridge, exact all-orders 1/Z + psi(delta) centered-value identity, Jensen Z >= exp(sum a_hat_i delta_i), exact attention-output decomposition, weighted spectral-chi^2 bound (squared & sqrt), exact chi^2 box-duality bound <= lam^2 / (-Phi(lam)) - 1, and uniform Kantorovich sinh^2(eta) bound + exact 2-point attainment.",
+      "4C-2: Causal pre-query zero-error counting converse (m*b <= B_kv + B_rec), sharp & linear finite-alphabet Fano converses (both deterministic and arbitrary finite randomized mixtures), and constructive streaming-fold query-first counterexample achieving exact 0 average error for all m >= 1 with B_kv = 0, B_rec = b.",
+      "5A-alg: Exact Euclidean Lance-Williams Ward identity & 1-step/multi-step greedy monotonicity, single-merge RAHT AC unit norm / zero sum / exact Ward energy / exact support, pairwise laminar orthogonality, full (n-1)-row AC basis orthonormality, exact centered RAHT synthesis & 2-tier 1-bit reconstruction error = raht1BitLeakage, exact Parseval total energy conservation sum E_t = ||R||_F^2, centroid merge consistency + greedy Ward Finset-to-RAHT monotonicity & bidirectional 0-pre-echo leakage iff, discrete Ky Fan maximum principle, Shannon entropy / binaryKL effective-rank wall, orthogonal Ky Fan + KL barrier, and 2-tier f_crit = (c_lo - c_bar)/(c_lo - c_hi) (with 48/63 high-rate check)."
+    ],
+    "outside_formal_artifact": [
+      "4B: Gaussian extreme-value floor and Birnbaum-Komatsu Mill's-ratio tail brackets (numerically verified in math_probe_4_kv_qoi).",
+      "4A-prob: Probabilistic HKZ / Pinelis-Bernstein high-probability bounds (Proposition 4A.5).",
+      "4C-2: Continuous Gaussian Berger reverse water-filling asymptotics.",
+      "5A-alg: Spectral-theorem diagonalization of raw centered Gram matrix R R^T into orthonormal eigenpairs (v, lam) and Marchenko-Pastur empirical constant."
+    ]
+  },
+  "proved_theorems_count": 24,
+  "proved_theorems": [
+    {
+      "name": "thm_4b_half_bit_variance_impossibility",
+      "cluster": "4B",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4b_two_tier_rate_impossibility",
+      "cluster": "4B",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4b_integer_tier_corollaries",
+      "cluster": "4B",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4b_linear_kl_escape_threshold",
+      "cluster": "4B",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4a_softmax_tilt_bridge",
+      "cluster": "4A-det",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4a_softmax_psi_identity_and_jensen",
+      "cluster": "4A-det",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4a_output_decomp_and_spectral_chi2",
+      "cluster": "4A-det",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4a_chi2_box_duality",
+      "cluster": "4A-det",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4a_chi2_uniform_kantorovich",
+      "cluster": "4A-det",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4c2_causal_zero_error_converse",
+      "cluster": "4C-2",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4c2_causal_fano_converse",
+      "cluster": "4C-2",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4c2_causal_fano_randomized_converse",
+      "cluster": "4C-2",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_4c2_query_first_counterexample",
+      "cluster": "4C-2",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_lance_williams_ward_monotone",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_greedy_ward_sequence_monotone",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_raht_ac_energy_and_support",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_raht_ac_pairwise_orthogonal",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_raht_tree_orthonormal_parseval_synthesis",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_ward_raht_zero_preecho",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_clusterMean_union_and_greedy_ward_raht",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_kyfan_max_principle",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_entropy_kl_effective_rank_wall",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_orthogonal_kyfan_kl_wall",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "thm_5a_two_tier_distortion_fcrit",
+      "cluster": "5A-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    }
+  ]
+}

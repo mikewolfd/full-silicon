@@ -1,0 +1,796 @@
+{
+ "suites": [
+  {
+   "id": "leaky_ef",
+   "path": "research/lean4-companions/lean4_leaky_ef",
+   "kind": "companion",
+   "group": "KV Cache & Recurrent State",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 1,
+   "loc": 1410,
+   "frozen_spec_theorems": 0,
+   "exported_proof_theorems": 61,
+   "spec_pairs": 0,
+   "build_targets": [
+    "LeakyEFProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-ea3o"
+   ],
+   "summary": "GDN Model-I (`1.00/15`) vs Model-II Sigma-Delta Loewner dominance, exact Lyapunov gamma*, qRoundEven deadband parity.",
+   "note": ""
+  },
+  {
+   "id": "cone_deflation",
+   "path": "research/lean4-companions/lean4_cone_deflation",
+   "kind": "companion",
+   "group": "KV Cache & Recurrent State",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 2,
+   "loc": 1211,
+   "frozen_spec_theorems": 11,
+   "exported_proof_theorems": 15,
+   "spec_pairs": 1,
+   "build_targets": [
+    "ConeDeflationProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-1e93",
+    "fs-vpsl"
+   ],
+   "summary": "Online 3-bit KV subspace-deflation crossover, optimal query-cone projection alpha*(q), gain matching.",
+   "note": ""
+  },
+  {
+   "id": "kv_memory",
+   "path": "research/lean4-companions/lean4_kv_memory",
+   "kind": "companion",
+   "group": "KV Cache & Recurrent State",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 3510,
+   "frozen_spec_theorems": 24,
+   "exported_proof_theorems": 24,
+   "spec_pairs": 1,
+   "build_targets": [
+    "KVMemoryProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-ohy7"
+   ],
+   "summary": "Half-bit KV distractor impossibility, softmax chi^2 box duality, causal-Fano Wyner-Ziv converse, Ward-RAHT Ky Fan KL walls.",
+   "note": ""
+  },
+  {
+   "id": "kv_bellows",
+   "path": "research/lean4-companions/lean4_kv_bellows",
+   "kind": "companion",
+   "group": "KV Cache & Recurrent State",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 4,
+   "loc": 1702,
+   "frozen_spec_theorems": 27,
+   "exported_proof_theorems": 27,
+   "spec_pairs": 2,
+   "build_targets": [
+    "CarrierKVOpusProofs",
+    "BellowsKVProofs"
+   ],
+   "verifiers": [
+    "python3 -S -B verify_kv_exact_q.py",
+    "python3 -S -B verify_bellows_exact_q.py"
+   ],
+   "tickets": [
+    "fs-xt2u",
+    "fs-bnu8"
+   ],
+   "summary": "Pre-RoPE CarrierKV NoPE cancellation, V-epilogue, Opus ratios; BellowsKV Apple Silicon compute wall and xKV separation.",
+   "note": ""
+  },
+  {
+   "id": "flat_orth",
+   "path": "research/lean4-companions/lean4_flat_orth",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 4,
+   "loc": 2383,
+   "frozen_spec_theorems": 17,
+   "exported_proof_theorems": 17,
+   "spec_pairs": 2,
+   "build_targets": [
+    "FlatOrthO3Proofs",
+    "FlatOrthOddRProofs"
+   ],
+   "verifiers": [
+    "python3 exact_algebra_r579.py"
+   ],
+   "tickets": [
+    "fs-tae7",
+    "fs-8ah3"
+   ],
+   "summary": "Zero-matrix odd-r orthogonal rotations (Q3, Q5, Q7, Q9) and Paley H12 coherence bounds.",
+   "note": ""
+  },
+  {
+   "id": "nested_lattice",
+   "path": "research/lean4-companions/lean4_nested_lattice",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 1,
+   "loc": 4909,
+   "frozen_spec_theorems": 0,
+   "exported_proof_theorems": 75,
+   "spec_pairs": 0,
+   "build_targets": [
+    "NestedLatticeProofs"
+   ],
+   "verifiers": [
+    "python3 -S -B verify_theorem3_stdlib.py"
+   ],
+   "tickets": [
+    "fs-iu9u"
+   ],
+   "summary": "Voronoi non-rep-tile obstruction for D4/E8 under sqrt(2)-similarities, sharp discrete variance floors, L5 31/31 similarity.",
+   "note": ""
+  },
+  {
+   "id": "weyl_bise",
+   "path": "research/lean4-companions/lean4_weyl_bise",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 4,
+   "loc": 6187,
+   "frozen_spec_theorems": 18,
+   "exported_proof_theorems": 59,
+   "spec_pairs": 1,
+   "build_targets": [
+    "WeylBISEProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-ohy7",
+    "fs-2tsy"
+   ],
+   "summary": "Affine Weyl alcove global optimality (2D4/4D4/2E8, 39 decide +kernel certificates), Construction-A / ASTC BISE minimality, 16D HiDM.",
+   "note": ""
+  },
+  {
+   "id": "ldlq_rotations",
+   "path": "research/lean4-companions/lean4_ldlq_rotations",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 5049,
+   "frozen_spec_theorems": 23,
+   "exported_proof_theorems": 82,
+   "spec_pairs": 1,
+   "build_targets": [
+    "LDLQRotProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-ohy7",
+    "fs-29j6"
+   ],
+   "summary": "Block-LDLQ scale-Schur swap law, unconditional Cholesky-Kantorovich VR-FD, MP Fourier I(gamma)=gamma/2, Bruhat/RHT/Hunt-Stein.",
+   "note": ""
+  },
+  {
+   "id": "quant_geometry",
+   "path": "research/lean4-companions/lean4_quant_geometry",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 10,
+   "loc": 8737,
+   "frozen_spec_theorems": 24,
+   "exported_proof_theorems": 24,
+   "spec_pairs": 3,
+   "build_targets": [
+    "QuantGeometryCoreProofs",
+    "QuantGeometryMatrixProofs",
+    "QuantGeometryConvexProofs",
+    "QuantGeometry"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-qj6e",
+    "fs-04oq"
+   ],
+   "summary": "Paper #9 core: BW16/L5/phi(D8) finite boxes, three-scale trichotomy, router alignment, reverse-Cholesky Block-Schur, Ruiz, PROUD Woodbury.",
+   "note": ""
+  },
+  {
+   "id": "xor_trellis",
+   "path": "research/lean4-companions/lean4_xor_trellis",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 3,
+   "loc": 1422,
+   "frozen_spec_theorems": 12,
+   "exported_proof_theorems": 12,
+   "spec_pairs": 1,
+   "build_targets": [
+    "XORTrellisProofs"
+   ],
+   "verifiers": [
+    "python3 -S -B verify_xor_trellis_exact_q.py"
+   ],
+   "tickets": [
+    "fs-nf8i"
+   ],
+   "summary": "Causal rate-1/1 F2^N bijectivity and 8x state waste, cyclic obstructions, xort3_g128 occupancy, Apple Silicon roofline, FP16+UFP8_E4M4 scales.",
+   "note": ""
+  },
+  {
+   "id": "so3_3dgs",
+   "path": "research/lean4-companions/lean4_so3_3dgs",
+   "kind": "companion",
+   "group": "Quantization Geometry",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 2,
+   "loc": 4708,
+   "frozen_spec_theorems": 53,
+   "exported_proof_theorems": 113,
+   "spec_pairs": 1,
+   "build_targets": [
+    "SO3DesignQuantProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-alr2",
+    "fs-04oq"
+   ],
+   "summary": "SO(3) spherical-harmonic 3DGS quantization: D4/E8/BW16 automorphism discharge, USQ separation, SH addition theorem l<=3.",
+   "note": ""
+  },
+  {
+   "id": "entropy_bf16",
+   "path": "research/lean4-companions/lean4_entropy_bf16",
+   "kind": "companion",
+   "group": "Compression & Retrieval",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 4,
+   "loc": 3059,
+   "frozen_spec_theorems": 26,
+   "exported_proof_theorems": 26,
+   "spec_pairs": 2,
+   "build_targets": [
+    "ECE8Proofs",
+    "BF16RooflineProofs"
+   ],
+   "verifiers": [
+    "python3 -S -B verify_ec_e8_exact_q.py",
+    "python3 -S -B verify_bf16_exact_q.py"
+   ],
+   "tickets": [
+    "fs-ihlv",
+    "fs-ppfk",
+    "fs-8mfo",
+    "fs-7dpm"
+   ],
+   "summary": "EC-E8 / Pair-tANS rate-distortion kill; BF16 lossless roofline (GAAC zero cliff, SplitZip vs LoomKV, NVMe pipelining).",
+   "note": ""
+  },
+  {
+   "id": "bm25_ntq",
+   "path": "research/lean4-companions/lean4_bm25_ntq",
+   "kind": "companion",
+   "group": "Compression & Retrieval",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 4,
+   "loc": 1280,
+   "frozen_spec_theorems": 16,
+   "exported_proof_theorems": 16,
+   "spec_pairs": 2,
+   "build_targets": [
+    "BM25DominanceProofs",
+    "NTQConeLUTProofs"
+   ],
+   "verifiers": [
+    "python3 -S -B verify_bm25_exact_q.py",
+    "python3 -S -B verify_ntq_exact_q.py"
+   ],
+   "tickets": [
+    "fs-u9va",
+    "fs-sh6e"
+   ],
+   "summary": "BM25 per-list VByte dominance (FiQA short-list waste); unbiased NTQ-4b, LUT vs Horner, zero_mask necessity.",
+   "note": ""
+  },
+  {
+   "id": "sparsity_bpe",
+   "path": "research/lean4-companions/lean4_sparsity_bpe",
+   "kind": "companion",
+   "group": "Compression & Retrieval",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 2521,
+   "frozen_spec_theorems": 14,
+   "exported_proof_theorems": 14,
+   "spec_pairs": 1,
+   "build_targets": [
+    "SparsityBPEProofs"
+   ],
+   "verifiers": [
+    "python3 verify_suite2.py"
+   ],
+   "tickets": [
+    "fs-ohy7",
+    "fs-l7rs"
+   ],
+   "summary": "Universal B>8 dense sparsity ceiling, Fibonacci BPE Omega(log N) Psi-run blowup, concave batch-union screening.",
+   "note": ""
+  },
+  {
+   "id": "exact_prelude",
+   "path": "research/lean4-companions/lean4_exact_prelude",
+   "kind": "companion",
+   "group": "Numerics & Kernels",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 6,
+   "loc": 589,
+   "frozen_spec_theorems": 0,
+   "exported_proof_theorems": 52,
+   "spec_pairs": 0,
+   "build_targets": [
+    "ExactPrelude"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-qj6e"
+   ],
+   "summary": "Shared pure-Init prelude: BitVecOrder, DiscreteSimplex, FinVec, RatCore, TransitionBisim.",
+   "note": ""
+  },
+  {
+   "id": "numeric_kernels",
+   "path": "research/lean4-companions/lean4_numeric_kernels",
+   "kind": "companion",
+   "group": "Numerics & Kernels",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 5,
+   "loc": 4505,
+   "frozen_spec_theorems": 22,
+   "exported_proof_theorems": 22,
+   "spec_pairs": 2,
+   "build_targets": [
+    "NumericKernelsProofs",
+    "NumericKernelsExpProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-qj6e"
+   ],
+   "summary": "ceil_f16 soundness, binade freeze escape, Hist11 order iso, FP4/SWAR, ANE FTZ, ZeroClone GaaD bisimulation, SWA scatter collision.",
+   "note": ""
+  },
+  {
+   "id": "runtime_guardrails",
+   "path": "research/lean4-companions/lean4_runtime_guardrails",
+   "kind": "companion",
+   "group": "Numerics & Kernels",
+   "tier": "fast",
+   "backend": "Pure Init",
+   "lean_files": 3,
+   "loc": 3214,
+   "frozen_spec_theorems": 32,
+   "exported_proof_theorems": 32,
+   "spec_pairs": 1,
+   "build_targets": [
+    "RuntimeGuardrailsProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-qj6e"
+   ],
+   "summary": "Rate-1/1 trellis, Sylvester/Hadamard spike contraction, sink trichotomy, GDN mixed-rate contamination, weak-judge/PPI, pessimistic-min.",
+   "note": ""
+  },
+  {
+   "id": "serving_control",
+   "path": "research/lean4-companions/lean4_serving_control",
+   "kind": "companion",
+   "group": "Serving & Statistics",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 6,
+   "loc": 3880,
+   "frozen_spec_theorems": 29,
+   "exported_proof_theorems": 29,
+   "spec_pairs": 2,
+   "build_targets": [
+    "ServingControlCoreProofs",
+    "ServingControlAnalyticProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-qj6e"
+   ],
+   "summary": "Ville anytime-valid e-values, Pareto-LTT-FST FWER, Dinkelbach stopping, two-cap UMA governor safety, Zipf/LRU eviction.",
+   "note": ""
+  },
+  {
+   "id": "hetero_compiler",
+   "path": "research/lean4-companions/lean4_hetero_compiler",
+   "kind": "companion",
+   "group": "MoE Compilation",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 9,
+   "loc": 2010,
+   "frozen_spec_theorems": 12,
+   "exported_proof_theorems": 12,
+   "spec_pairs": 3,
+   "build_targets": [
+    "HeteroCascadeProofs",
+    "HeteroMoESLCProofs",
+    "HeteroSafetyProofs"
+   ],
+   "verifiers": [
+    "python3 verify_hetero_compiler_1e5.py"
+   ],
+   "tickets": [
+    "fs-yyqg"
+   ],
+   "summary": "Cascaded Q4->xort2 bound and EvoPress coupling, MoE Rushton / SLC crossover, Pinsker EAR survival, anti-lobotomy anchor law.",
+   "note": ""
+  },
+  {
+   "id": "apple_hijack",
+   "path": "research/lean4-companions/lean4_apple_hijack",
+   "kind": "companion",
+   "group": "Apple Silicon",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 12,
+   "loc": 4786,
+   "frozen_spec_theorems": 28,
+   "exported_proof_theorems": 28,
+   "spec_pairs": 3,
+   "build_targets": [
+    "AppleHijackProofs",
+    "AppleHijackExtProofs",
+    "AppleHijackGroupIProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-t2z1",
+    "fs-82ts",
+    "fs-ig7q",
+    "fs-rmzy",
+    "fs-z8il",
+    "fs-en0f",
+    "fs-6z3k"
+   ],
+   "summary": "Groups A-I: texture RoPE LUT, sink hijack, RT inflated-AABB straddle, NEON despeckle/CC4, ANE 2-delta shortlist, BMMS soundness, MoE coupon wall.",
+   "note": ""
+  },
+  {
+   "id": "paper1_e8",
+   "path": "research/01-quantization-locks-what-covering-breaks/artifact",
+   "kind": "paper",
+   "group": "Paper 1",
+   "tier": "heavy",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 5,
+   "loc": 10709,
+   "frozen_spec_theorems": 13,
+   "exported_proof_theorems": 252,
+   "spec_pairs": 2,
+   "build_targets": [
+    "E8LocalOptimality",
+    "E8UnconditionalCert"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-zcz8",
+    "fs-oi9i",
+    "fs-wg0q"
+   ],
+   "summary": "E8 local crystallization and unconditional full-R^8 Bloch-Hessian certificate (Weyl reduction).",
+   "note": ""
+  },
+  {
+   "id": "paper2_thm4d1",
+   "path": "research/02-routers-cut-your-bits-in-half/artifact/lean",
+   "kind": "paper",
+   "group": "Paper 2",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 2448,
+   "frozen_spec_theorems": 29,
+   "exported_proof_theorems": 29,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Thm4D1Proofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-4ojy"
+   ],
+   "summary": "Router/Fisher-Rao chord bounds (Theorem 4D.1).",
+   "note": ""
+  },
+  {
+   "id": "paper3_thm4d1",
+   "path": "research/03-keys-arent-spheres/artifact/lean",
+   "kind": "paper",
+   "group": "Paper 3",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 2444,
+   "frozen_spec_theorems": 29,
+   "exported_proof_theorems": 29,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Thm4D1Proofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-4ojy"
+   ],
+   "summary": "Theorem 4D.1 companion for Paper 3.",
+   "note": ""
+  },
+  {
+   "id": "paper3_complete",
+   "path": "research/03-keys-arent-spheres/artifact/lean4_complete",
+   "kind": "paper",
+   "group": "Paper 3",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 2366,
+   "frozen_spec_theorems": 19,
+   "exported_proof_theorems": 19,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Paper3CompleteProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-bi2s"
+   ],
+   "summary": "Paper 3 complete pack: partial-RoPE deflation, quantized-KV composition.",
+   "note": ""
+  },
+  {
+   "id": "paper4_leech4c",
+   "path": "research/04-where-optimal-lattices-break/artifact/lean4_4c",
+   "kind": "paper",
+   "group": "Paper 4",
+   "tier": "heavy",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 13,
+   "loc": 10160,
+   "frozen_spec_theorems": 12,
+   "exported_proof_theorems": 144,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Leech4CProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-25va",
+    "fs-41r9"
+   ],
+   "summary": "Leech Lambda24 L^p closure (4C): Golay/Leech census groups I-V.",
+   "note": ""
+  },
+  {
+   "id": "paper4_barriers",
+   "path": "research/04-where-optimal-lattices-break/artifact/lean4_barriers",
+   "kind": "paper",
+   "group": "Paper 4",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 650,
+   "frozen_spec_theorems": 10,
+   "exported_proof_theorems": 10,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Paper4BarriersProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-bi2s"
+   ],
+   "summary": "Markov-Krein odd-moment collapse and 32D Zador complexity barriers.",
+   "note": ""
+  },
+  {
+   "id": "paper5_bw16",
+   "path": "research/05-crystallization-beyond-e8/artifact/lean_bw16",
+   "kind": "paper",
+   "group": "Paper 5",
+   "tier": "heavy",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 27,
+   "loc": 8743,
+   "frozen_spec_theorems": 23,
+   "exported_proof_theorems": 131,
+   "spec_pairs": 3,
+   "build_targets": [
+    "BW16FarkasAll1007",
+    "D4LiuW2M1Proofs",
+    "D4LiuW2M2Proofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-4ojy",
+    "fs-5kj7",
+    "fs-xmhb"
+   ],
+   "summary": "BW16 1,007-shard Farkas certificate; D4 Liu-Minkowski / Ajjanagadde / Theorem B closures.",
+   "note": "`D4LiuSpec.lean` keeps 1/8 open stub (Liu Theorem A, tracked in fs-xmhb Part C)."
+  },
+  {
+   "id": "paper5_bw16_half2",
+   "path": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2",
+   "kind": "paper",
+   "group": "Paper 5",
+   "tier": "heavy",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 64,
+   "loc": 46915,
+   "frozen_spec_theorems": 9,
+   "exported_proof_theorems": 466,
+   "spec_pairs": 1,
+   "build_targets": [
+    "BW16Half2Proofs",
+    "BW16Half2CanaryVerified",
+    "BW16Interior",
+    "BW16InteriorGlue"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-qq05",
+    "fs-nn5f"
+   ],
+   "summary": "BW16 Half-2 exterior PSD (H2-0..H2-3, L5 tiling, H2-4 reduction), pure-Nat canaries, 34-module punctured interior ball, periodicity join.",
+   "note": "`BW16Half2Master` / `BW16InteriorMaster` (H2-4 529-orbit discharge) need the external ~607 MB source bundle (fs-nn5f); not built here."
+  },
+  {
+   "id": "paper5_leech_t8",
+   "path": "research/05-crystallization-beyond-e8/artifact/lean_leech_t8",
+   "kind": "paper",
+   "group": "Paper 5",
+   "tier": "heavy",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 9,
+   "loc": 13366,
+   "frozen_spec_theorems": 9,
+   "exported_proof_theorems": 111,
+   "spec_pairs": 1,
+   "build_targets": [
+    "LeechT8Proofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-55ym",
+    "fs-xmhb"
+   ],
+   "summary": "Leech T_8 soundness bridge L1-L8 + L7', unconditional envelope soundness.",
+   "note": "Canary `LeechT8CertCanary` (oid=1329, ~4 GiB RSS) is not in defaultTargets; dsBox1/dsBox2 tracked in fs-xmhb Part B."
+  },
+  {
+   "id": "paper6_zador",
+   "path": "research/06-barnes-wall-tower-and-64d-zador-wall/artifact/lean4_zador",
+   "kind": "paper",
+   "group": "Paper 6",
+   "tier": "heavy",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 4,
+   "loc": 10899,
+   "frozen_spec_theorems": 17,
+   "exported_proof_theorems": 99,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Paper6ZadorProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-s5jq",
+    "fs-xmhb"
+   ],
+   "summary": "Zero-MC 64D/128D Zador bounds: BW64/BW128 7-design pair spectrum, Ne64/N64^(2), 192-bit integer intervals.",
+   "note": "All 4 zero-MC theorems remain conditional on `PrekopaLogConcave` (hLC); discharge tracked in fs-xmhb Part A."
+  },
+  {
+   "id": "paper6_alg",
+   "path": "research/06-barnes-wall-tower-and-64d-zador-wall/artifact/lean4_alg",
+   "kind": "paper",
+   "group": "Paper 6",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 896,
+   "frozen_spec_theorems": 15,
+   "exported_proof_theorems": 15,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Paper6AlgProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-bi2s"
+   ],
+   "summary": "Paper 6 algebraic core: Clifford unimodularity, Barnes-Wall irreducibility lemmas.",
+   "note": ""
+  },
+  {
+   "id": "paper7_maxsim",
+   "path": "research/07-bit-depth-beats-cardinality/artifact/lean4_maxsim",
+   "kind": "paper",
+   "group": "Paper 7",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 3,
+   "loc": 1580,
+   "frozen_spec_theorems": 19,
+   "exported_proof_theorems": 19,
+   "spec_pairs": 1,
+   "build_targets": [
+    "Paper7MaxSimProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-bi2s",
+    "fs-w29t"
+   ],
+   "summary": "MaxSim spectral/spherical limits, Bhatia-Davis enclosure, DC negation.",
+   "note": ""
+  },
+  {
+   "id": "paper8_ocr",
+   "path": "research/08-gated-vlms-attention-hallucination/artifact/lean4_ocr",
+   "kind": "paper",
+   "group": "Paper 8",
+   "tier": "standard",
+   "backend": "Mathlib v4.36.0",
+   "lean_files": 5,
+   "loc": 2525,
+   "frozen_spec_theorems": 21,
+   "exported_proof_theorems": 21,
+   "spec_pairs": 2,
+   "build_targets": [
+    "Paper8OCRProofs",
+    "Paper8T2BCompanionProofs"
+   ],
+   "verifiers": [],
+   "tickets": [
+    "fs-bi2s"
+   ],
+   "summary": "Emitted-token blindness, single-head softmax TV perturbation, Split-CRC +B/(n+1), async ANE overlap roofline.",
+   "note": ""
+  }
+ ]
+}

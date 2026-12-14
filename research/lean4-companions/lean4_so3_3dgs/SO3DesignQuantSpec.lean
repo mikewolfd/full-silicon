@@ -1,4 +1,4 @@
--- Frozen specification signatures for SO3DesignQuant.lean (53 exported theorems)
+-- Frozen specification signatures for SO3DesignQuantProofs.lean (53 exported theorems)
 
 theorem moment2_of_even_trans {d : Nat} (hd : 0 < d) (T : Fin d → Fin d → K)
     (he : EvenMult2 T) (ht : Trans1On2 T) (u : Fin d → K) :

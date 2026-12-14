@@ -1,0 +1,192 @@
+"""Pure-CPU unit tests for frontier-math-prover/scripts/audit_lean_proof.py (fs-2w9u)."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+
+def _load_audit_module():
+    script_path = (
+        Path(__file__).resolve().parents[1]
+        / "skills"
+        / "frontier-math-prover"
+        / "scripts"
+        / "audit_lean_proof.py"
+    )
+    spec = importlib.util.spec_from_file_location("audit_lean_proof", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["audit_lean_proof"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+audit = _load_audit_module()
+
+
+def test_find_decl_spans_top_level_single_and_nested_namespaces() -> None:
+    src = """
+theorem top_thm : 1 + 1 = 2 := rfl
+
+namespace Alpha
+section HelperSec
+private lemma helper_₀ : 2 + 2 = 4 := rfl
+theorem in_alpha : 2 + 2 = 4 := helper_₀
+end HelperSec
+
+namespace Beta.Gamma
+theorem deep_thm' : 3 + 3 = 6 := rfl
+end Gamma
+
+theorem in_beta : 4 + 4 = 8 := rfl
+end Beta
+end Alpha
+
+theorem after_all : 5 + 5 = 10 := rfl
+"""
+    decls = audit.find_decl_spans(audit.strip_lean_comments(src))
+    assert list(decls.keys()) == [
+        "top_thm",
+        "Alpha.helper_₀",
+        "Alpha.in_alpha",
+        "Alpha.Beta.Gamma.deep_thm'",
+        "Alpha.Beta.in_beta",
+        "after_all",
+    ]
+    assert decls["Alpha.helper_₀"]["short_name"] == "helper_₀"
+    assert decls["Alpha.helper_₀"]["is_private"] is True
+    assert decls["Alpha.in_alpha"]["namespace"] == "Alpha"
+    assert decls["Alpha.Beta.Gamma.deep_thm'"]["namespace"] == "Alpha.Beta.Gamma"
+    assert decls["after_all"]["namespace"] == ""
+
+
+def test_resolve_decl_name_short_qualified_root_and_ambiguous() -> None:
+    src = """
+namespace One
+theorem shared : True := trivial
+theorem unique_a : True := trivial
+end One
+
+namespace Two
+theorem shared : True := trivial
+namespace Sub
+theorem deep_b : True := trivial
+end Sub
+end Two
+"""
+    decls = audit.find_decl_spans(audit.strip_lean_comments(src))
+    assert audit.resolve_decl_name(decls, "unique_a") == "One.unique_a"
+    assert audit.resolve_decl_name(decls, "One.unique_a") == "One.unique_a"
+    assert audit.resolve_decl_name(decls, "_root_.One.unique_a") == "One.unique_a"
+    assert audit.resolve_decl_name(decls, "Sub.deep_b") == "Two.Sub.deep_b"
+    assert audit.resolve_decl_name(decls, "One.shared") == "One.shared"
+    assert audit.resolve_decl_name(decls, "Two.shared") == "Two.shared"
+
+    with pytest.raises(ValueError, match="Ambiguous"):
+        audit.resolve_decl_name(decls, "shared")
+
+    with pytest.raises(KeyError):
+        audit.resolve_decl_name(decls, "does_not_exist")
+
+
+def test_unicode_identifiers_in_decls_and_vacuity_probe() -> None:
+    src = """
+namespace UnicodeNS
+private lemma setIntegral_biUnion_finset_₀ (n : Nat) : n = n := rfl
+@[simp]
+theorem α_bound_₁ (x : Nat) (h : x = x) : x + 0 = x := by
+  exact Nat.add_zero x
+end UnicodeNS
+"""
+    decls = audit.find_decl_spans(audit.strip_lean_comments(src))
+    assert "UnicodeNS.setIntegral_biUnion_finset_₀" in decls
+    assert "UnicodeNS.α_bound_₁" in decls
+
+    probe_short = audit.build_vacuity_probe(src, "α_bound_₁")
+    probe_qual = audit.build_vacuity_probe(src, "UnicodeNS.α_bound_₁")
+    assert probe_short == probe_qual
+    assert "opaque _AuditVacQ : Prop\n@[simp]\ntheorem α_bound_₁" in probe_short
+    assert "_AuditVacQ" in probe_short
+
+
+def test_compare_signatures_accepts_short_and_qualified_and_catches_namespace_drift() -> None:
+    spec = """
+namespace Foo
+theorem target (n : Nat) : n + 0 = n := by sorry
+end Foo
+"""
+    good_cand = """
+namespace Foo
+theorem target (n : Nat) : n + 0 = n := Nat.add_zero n
+end Foo
+"""
+    drifted_ns_cand = """
+namespace Bar
+theorem target (n : Nat) : n + 0 = n := Nat.add_zero n
+end Bar
+"""
+    assert audit.compare_signatures(spec, good_cand, None) == []
+    assert audit.compare_signatures(spec, good_cand, ["target"]) == []
+    assert audit.compare_signatures(spec, good_cand, ["Foo.target"]) == []
+
+    errs_all = audit.compare_signatures(spec, drifted_ns_cand, None)
+    assert any("missing_decl" in e or "namespace_drift" in e for e in errs_all)
+
+    errs_short = audit.compare_signatures(spec, drifted_ns_cand, ["target"])
+    assert any("namespace_drift" in e for e in errs_short)
+
+    bare_spec = "theorem target (n : Nat) : n + 0 = n := by sorry\n"
+    assert audit.compare_signatures(bare_spec, good_cand, None) == []
+    assert audit.compare_signatures(bare_spec, good_cand, ["target"]) == []
+    assert audit.compare_signatures(bare_spec, good_cand, ["Foo.target"]) == []
+
+
+def test_unclosed_namespace_and_root_prefix_decl() -> None:
+    src = """
+namespace Outer
+theorem _root_.global_thm : True := trivial
+theorem inner_thm : True := trivial
+"""
+    decls = audit.find_decl_spans(audit.strip_lean_comments(src))
+    assert list(decls.keys()) == ["global_thm", "Outer.inner_thm"]
+
+
+def test_live_lean_namespaced_and_unicode_if_available(tmp_path: Path) -> None:
+    if audit._find_lean_tool("lean") is None:
+        pytest.skip("lean binary not installed in this environment")
+
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    spec = tmp_path / "Spec.lean"
+    cand = tmp_path / "Cand.lean"
+    spec.write_text(
+        """
+namespace NsTest.Inner
+theorem main_₁ (n : Nat) : n + 0 = n := by sorry
+end NsTest.Inner
+""",
+        encoding="utf-8",
+    )
+    cand.write_text(
+        """
+namespace NsTest.Inner
+private theorem aux_₀ (n : Nat) : n + 0 = n := Nat.add_zero n
+theorem main_₁ (n : Nat) : n + 0 = n := aux_₀ n
+end NsTest.Inner
+""",
+        encoding="utf-8",
+    )
+
+    assert audit.compare_signatures(spec.read_text(), cand.read_text(), ["main_₁"]) == []
+    assert audit.compare_signatures(spec.read_text(), cand.read_text(), ["NsTest.Inner.main_₁"]) == []
+    assert audit.run_axiom_check(cand, [], None) == []
+    assert audit.run_axiom_check(cand, ["main_₁"], None) == []
+    assert audit.run_axiom_check(cand, ["NsTest.Inner.main_₁"], None) == []
+
+    probe = tmp_path / "Probe.lean"
+    probe.write_text(audit.build_vacuity_probe(cand.read_text(), "NsTest.Inner.main_₁"), encoding="utf-8")
+    rc, _ = audit.run_lean_file(probe, None)
+    assert rc != 0

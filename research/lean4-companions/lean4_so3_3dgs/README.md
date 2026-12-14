@@ -4,7 +4,7 @@ Standalone pure-`Init` Lean 4.36 companion formalization validating Papers #1, #
 
 ## Contents
 
-- [`SO3DesignQuant.lean`](SO3DesignQuant.lean) — Pure-`Init` Lean 4.36 (+ built-in `Lean.Grind`) formalization (**53 exported theorems**, zero Mathlib dependencies, zero `sorry`, zero `native_decide`, zero custom axioms; all 53 theorem axioms strictly within `[propext, Classical.choice, Quot.sound]`).
+- [`SO3DesignQuantProofs.lean`](SO3DesignQuantProofs.lean) — Pure-`Init` Lean 4.36 (+ built-in `Lean.Grind`) formalization (**53 exported theorems**, zero Mathlib dependencies, zero `sorry`, zero `native_decide`, zero custom axioms; all 53 theorem axioms strictly within `[propext, Classical.choice, Quot.sound]`).
 - [`SO3DesignQuantSpec.lean`](SO3DesignQuantSpec.lean) — Frozen specification signatures for all 53 exported theorems.
 - [`lean-toolchain`](lean-toolchain) — Pinned toolchain (`leanprover/lean4:v4.36.0`).
 
@@ -14,12 +14,12 @@ Requires only Lean 4.36 (`$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin
 
 ```bash
 PATH="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin:$PATH" \
-  lean research/so3-3dgs-companion/SO3DesignQuant.lean
+  lean research/lean4-companions/lean4_so3_3dgs/SO3DesignQuantProofs.lean
 
 PATH="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin:$PATH" \
   python3 packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py \
-    research/so3-3dgs-companion/SO3DesignQuant.lean \
-    --spec research/so3-3dgs-companion/SO3DesignQuantSpec.lean \
+    research/lean4-companions/lean4_so3_3dgs/SO3DesignQuantProofs.lean \
+    --spec research/lean4-companions/lean4_so3_3dgs/SO3DesignQuantSpec.lean \
     --run-lean
 ```
 

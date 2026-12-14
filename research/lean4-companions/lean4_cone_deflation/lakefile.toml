@@ -1,0 +1,14 @@
+name = "cone_deflation"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["ConeDeflationProofs"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+
+[[lean_lib]]
+name = "ConeDeflationSpec"
+
+[[lean_lib]]
+name = "ConeDeflationProofs"

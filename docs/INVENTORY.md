@@ -24,7 +24,11 @@ For the 15 workload scenarios and the feature settings available to individual G
 **Canonical In-Repo Agent Skills (`packages/fast-shared/skills/`, exposed via `.agents/skills/` and bundled in `.claude-plugin/plugin.json` & `.codex-plugin/plugin.json`):**
 - `apple-silicon-ml-optimizer`: M4 (`Apple9`) & M5+ (`Apple10`/NAX) hardware rooflines, Metal 4 MPP, MLX/ANE/Core AI/CPU-SME optimization, OCR/VLM playbooks, `fast-worker` scheduling, `fast-spill-guard` shrink-only ratchets, and empirical `dead-ends-registry.md`.
 - `frontier-ml-architect`: First-principles ML architecture analysis, sequence mixers, quantization geometry, RLVR/test-time scaling, and `assumption-inversions-and-dead-ends.md`.
-- `frontier-math-prover`: Formal Lean 4 theorem proving, `sorry` completion, soundness/vacuity audits, computer-assisted zero-float certificates, and publication-grade manuscript workflows.
+- `frontier-math-prover`: Formal Lean 4 theorem proving, `sorry` completion, soundness/vacuity audits (`scripts/audit_lean_proof.py`), computer-assisted zero-float certificates, and publication-grade manuscript workflows.
+
+**Tracked Research & Formal Verification Companions (`research/`):**
+- `research/01..08/`: 8 publication-ready manuscripts (`28/21/29/50/28/37/21/21` pp.), zero-float stdlib verifiers, and Paper #1 (`E8`) / Paper #5 (`D4LiuSpec` 4/5 closures) Lean `v4.36.0` proofs; unified ledger in [`research/README.md`](../research/README.md) & [`research/MATH_SYNTHESIS.md`](../research/MATH_SYNTHESIS.md).
+- `research/lean4-companions/`: master Lean 4 catalog and single home for every Lean `v4.36.0` theorem in the repo: 20 blind-audited flat `lean4_<topic>/` companion suites grouped by subject: KV cache & recurrent state (`lean4_{leaky_ef,cone_deflation,kv_memory,kv_bellows}`), quantization geometry (`lean4_{flat_orth,nested_lattice,weyl_bise,ldlq_rotations,quant_geometry,xor_trellis,so3_3dgs}`), compression & retrieval (`lean4_{entropy_bf16,bm25_ntq,sparsity_bpe}`), numerics & kernels (`lean4_{exact_prelude,numeric_kernels,runtime_guardrails}`), serving & statistics (`lean4_serving_control`), MoE compilation (`lean4_hetero_compiler`), and Apple Silicon (`lean4_apple_hijack`) plus an index of the 13 Paper 1–8 Lean artifacts; registry `suites.toml`, unified runner `verify_all_lean.py` (static scan, `lake build`, `leanchecker`, spec/axiom/vacuity audit, exact-$\mathbb{Q}$ verifiers), and generated catalog (`research/lean4-companions/README.md`).
 
 ---
 

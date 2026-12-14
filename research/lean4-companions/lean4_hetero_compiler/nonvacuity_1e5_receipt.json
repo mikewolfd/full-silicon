@@ -1,0 +1,56 @@
+{
+  "ticket": "fs-yyqg",
+  "theorems_covered": 12,
+  "trials_per_cluster": 100000,
+  "cluster_b": {
+    "trials": 100000,
+    "max_id_err": 2.842170943040401e-14,
+    "t1_cs_envelope_violations": 0,
+    "t2_orth_kl_gate_violations": 0,
+    "t3_evopress_2layer_violations": 0,
+    "t4_early_trunk_violations": 0,
+    "qwen4_uncorr_rel_excess": 0.00390625,
+    "qwen4_corr_worst_rel_excess": 0.12890625,
+    "corr_negctrl_verified": true
+  },
+  "cluster_c": {
+    "trials": 100000,
+    "t5_dense_collinearity_violations": 0,
+    "t6_moe_myelination_violations": 0,
+    "t7_batch_max_violations": 0,
+    "t8_dilution_weak_violations": 0,
+    "t8_dilution_strict_b_ge_2_violations": 0,
+    "t9_slc_monotonicity_crossover_violations": 0,
+    "b1_zero_dilution_err": 8.881784197001252e-16,
+    "qwen4_single_layer_w_trunk_bytes": 0,
+    "qwen4_per_expert_xort2_bytes": 884736,
+    "qwen4_per_expert_xort2_mib": 0.84375,
+    "qwen4_n_act_exact_mass_8": {
+      "1": 8.0,
+      "2": 13.804,
+      "3": 18.926,
+      "4": 23.596,
+      "5": 27.931,
+      "8": 39.507,
+      "16": 64.117,
+      "32": 99.532
+    },
+    "qwen4_slc_b_star_m5_16MiB": 3,
+    "qwen4_slc_b_star_m4pro_24MiB": 5,
+    "gptoss20b_b1_single_layer_mib": 27.29,
+    "gptoss20b_slc_regime": "immediate_spill_B1_gt_24MiB",
+    "qwen4_moe_rushton_speedup_b1": 1.4219
+  },
+  "cluster_a": {
+    "trials": 100000,
+    "t10_ear_tv_pinsker_rtaq_violations": 0,
+    "t11_anchor_violations": 0,
+    "t11_nonvacuous_trigger_count": 29658,
+    "t12_kkt_waterfill_violations": 0,
+    "t12_gm_concavity_violations": 0,
+    "t12_proportional_eq_violations": 0,
+    "t12_sym2_bridge_violations": 0,
+    "qwen_operating_alpha_star": 0.2,
+    "symmetric_2domain_eta_crit_5pct": 0.3049
+  }
+}

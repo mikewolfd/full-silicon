@@ -452,6 +452,7 @@ test-cpu: hw-check
 		tests/test_dev_loop_cpu.py \
 		tests/test_bench_ocr9_tier2_cpu.py \
 		tests/test_leak_check_cpu.py \
+		tests/test_lean_registry_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1b=$$?; \
 	echo "==> [test-cpu 2/7] prefix_tree CPU"; \

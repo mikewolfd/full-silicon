@@ -1,4 +1,4 @@
-# Paper #5 Pure-Kernel Lean 4.36 Formalization (`BW16FarkasAll1007` & `D4LiuW2M1Proofs`)
+# Paper #5 Pure-Kernel Lean 4.36 Formalization (`BW16FarkasAll1007`, `D4LiuW2M1Proofs`, & `D4LiuW2M2Proofs`)
 
 This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean4:v4.36.0`, Mathlib `v4.36.0`) formalization and 4-layer audit receipts for two Wave-2 certified theorem suites supporting **Paper #5 (*Crystallization Beyond $E_8$*)**:
 
@@ -11,7 +11,8 @@ This directory contains the self-contained, pure-kernel Lean 4 (`leanprover/lean
    - `d4_nsm_exact`: genuine 4D Lebesgue integration over the 24-cell Voronoi region via Core + 4-Cap decomposition and 16-orthant symmetry proving $G(D_4) = \frac{13}{120\sqrt{2}}$.
    - `liu_theorem_B_recovers_hexagon_2d`: non-circular evaluation recovering $G(A_2) = \frac{5}{36\sqrt{3}}$.
    - `minkowski_voronoi_facet_upper_bound`: genuine finite-cardinality proof that every full-rank $d$-dimensional lattice has at most $2(2^d - 1)$ Voronoi-relevant vectors.
-   - *(Remaining open Wave-2/3 challenge stubs live explicitly separated in `D4LiuSpec.lean`.)*
+3. **Suite C — `D4LiuW2M2Proofs` (4 Frozen `D4LiuSpec.lean` Closures — `4/5` Complete):**
+   - `D4LiuMinkowski.lean`, `D4LiuAjjanagadde.lean`, `D4LiuThmB.lean`, `D4LiuW2M2Spec.lean`, `D4LiuW2M2Proofs.lean` discharge `minkowski_voronoi_facet_bound`, `ajjanagadde_circular_cone_concavity`, `liu_theorem_B_facet_lower_bound`, and `liu_theorem_B_universal_lower_bound` directly against untouched `D4LiuSpec.lean` (axioms strictly `[propext, Classical.choice, Quot.sound]`, `4/4` vacuity checks PASS, `leanchecker` exit `0`), leaving only Liu's external SOS Theorem A open in `D4LiuSpec.lean`.
 
 ## Verification Status
 

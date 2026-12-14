@@ -1,5 +1,5 @@
 /-
-  SO3DesignQuant.lean
+  SO3DesignQuantProofs.lean
   ===================
   Pure-Init Lean 4.36 Algebraic Formalization for Theorem #4:
   Spherical-t-Design Tensor Isotropy, Concrete Lattice Automorphisms (D_4, E_8, BW_16),

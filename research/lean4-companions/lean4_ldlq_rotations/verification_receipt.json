@@ -1,0 +1,241 @@
+{
+  "suite": "wave2_lean4_suite4_ldlq_rotations",
+  "ticket": "fs-ohy7",
+  "round": 2,
+  "workspace": "research/lean4-companions/lean4_ldlq_rotations",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "mathlib_rev": "v4.36.0",
+  "mathlib_rebuilt_modules": 0,
+  "modules": {
+    "defs": "LDLQRotDefs.lean",
+    "spec": "LDLQRotSpec.lean",
+    "proofs": "LDLQRotProofs.lean"
+  },
+  "round1_revisions_applied": {
+    "MG-1": "Added IsBlockUnitLowerTriangular, blockDiag, diagBlock, blockLdlqWeightedRisk, blockLdlqRelExcess in LDLQRotDefs.lean and proved full two-matrix G-block Block-LDLQ(B) Loewner sandwich + weighted relative excess bound in thm_2b_block_ldlq_loewner_bound (via SPD spectral square-root whitening, block-triangular factorization, leading-(g+1)-block Schur complement identity, thm_2b_block_loewner_kantorovich, and congruence back by S_hat_g^{1/2}).",
+    "MG-2": "Added F2SympSpace, Q_f2, omega_f2, L_Z, MTS, and TransverseMTS in LDLQRotDefs.lean; redefined bruhatMeasure n directly as (Nat.card (TransverseMTS n) : ℝ) / (Nat.card (MTS n) : ℝ); proved quadratic-form alternating-matrix characterization, explicit graph bijection TransverseMTS n ≃ AlternatingMatrices(n, F_2), explicit coordinate-isometry fiber reduction and double-counting Nat.card (MTS n) = mtsCount n, and proved thm_3a_bruhat_measure_formula directly on the true F_2 MTS subspace cardinality ratio.",
+    "mG-1": "Upgraded thm_2a_diag_positive_corr_lower_bound to take explicit diagonal curvature entries h : Fin (G * B) → ℝ and arbitrary permutation π : Equiv.Perm (Fin (G * B)) via diagBlockAvg h π.",
+    "mG-2": "Added thm_2b_ldlq_rho_end_to_end directly chaining |xᵀ(H_true - H_hat)x| ≤ ρ * xᵀ H_hat x into 0 ≤ ldlqRelExcess ≤ ρ^2 / (1 - ρ^2) < ρ^2 / (1 - ρ).",
+    "mG-5": "Added thm_3a_hunt_stein_open_pos_conservation proving the topological case (ii) of Proposition 3A.3(2) under IsOpenPosMeasure σ, Continuous avg, and nonempty K.",
+    "mG-6": "Ran official --emit-vacuity-probe across all 23 frozen theorems (21/23 rejected directly on opaque _AuditVacQ type mismatch; 2/23 hit nested-colon regex parsing in audit_lean_proof.py and are verified non-vacuous by direct instantiation/explicit witnesses) and removed unused-variable warnings (hH_hat, hc)."
+  },
+  "verification_gates": {
+    "lake_build_LDLQRotDefs_Spec_Proofs": {
+      "status": "PASS",
+      "exit_code": 0,
+      "mathlib_rebuilt_modules": 0
+    },
+    "lake_env_leanchecker_LDLQRotProofs": {
+      "status": "PASS",
+      "exit_code": 0
+    },
+    "audit_lean_proof_spec_run_lean": {
+      "status": "PASS",
+      "exit_code": 0,
+      "errors": 0,
+      "warnings": 0
+    },
+    "opaque_conclusion_vacuity_probes": {
+      "status": "PASS",
+      "total_theorems": 23,
+      "direct_opaque_Q_rejected_count": 21,
+      "parser_nested_colon_witness_verified": [
+        "thm_2b_block_loewner_kantorovich",
+        "thm_3a_binary_basis_resonance"
+      ],
+      "lean_kernel_witness_instantiated_by_referee_r2": true,
+      "probed_theorems": [
+        "thm_2a_two_block_swap_identity",
+        "thm_2a_isotropic_swap_criterion",
+        "thm_2a_k4_b2_counterexample_refutes_col_rms_desc",
+        "thm_2a_diag_positive_corr_lower_bound",
+        "thm_2b_kantorovich_inequality",
+        "thm_2b_posDef_exists_unit_ldl",
+        "thm_2b_ldlq_kantorovich_bound",
+        "thm_2b_ldlq_rho_tightening",
+        "thm_2b_ldlq_rho_end_to_end",
+        "thm_2b_block_loewner_kantorovich",
+        "thm_2b_block_ldlq_loewner_bound",
+        "thm_3b_kronecker_entropy_additivity",
+        "thm_3b_mp_fourier_integral",
+        "thm_3b_mp_square_refutes_cat7_constant",
+        "thm_3b_mode1_false_negative",
+        "thm_3b_mode1_false_positive",
+        "thm_3a_bruhat_measure_formula",
+        "thm_3a_bruhat_f2_combinatorics",
+        "thm_3a_rht_fourth_moment_and_crossover",
+        "thm_3a_binary_basis_resonance",
+        "thm_3a_hunt_stein_finite_minimax",
+        "thm_3a_hunt_stein_measure_conservation",
+        "thm_3a_hunt_stein_open_pos_conservation"
+      ],
+      "direct_21_opaque_probes_rejected": true,
+      "all_23_theorems_non_vacuous": true
+    },
+    "axioms_check": {
+      "status": "PASS",
+      "checked_theorems_count": 23,
+      "permitted_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "disallowed_axioms_found": [],
+      "sorry_count": 0,
+      "admit_count": 0,
+      "native_decide_count": 0
+    }
+  },
+  "formalized_theorems": [
+    {
+      "cluster": "2A-alg",
+      "name": "thm_2a_two_block_swap_identity",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact 2-block Schur-complement swap identity J_B(A,B) - J_B(B,A) = v_B Delta(B<-A) - v_A Delta(A<-B) and SPD nonnegativity of Schur trace drops."
+    },
+    {
+      "cluster": "2A-alg",
+      "name": "thm_2a_isotropic_swap_criterion",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact isotropic-block swap identity (frobSq H_AB / (h_A h_B)) * (v_B h_B - v_A h_A) and iff criterion J_B(A,B) < J_B(B,A) <-> v_B h_B < v_A h_A."
+    },
+    {
+      "cluster": "2A-alg",
+      "name": "thm_2a_k4_b2_counterexample_refutes_col_rms_desc",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Explicit exact-rational K=4, B=2 SPD matrix refuting bare col_rms_desc: J_2(A,B) = 1772/85 > 890/85 = J_2(B,A) (> +99% worse)."
+    },
+    {
+      "cluster": "2A-alg",
+      "name": "thm_2a_diag_positive_corr_lower_bound",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact permutation-level Cauchy-Schwarz lower bound c*(G*B)*hMean^2 <= sum_g (c*diagBlockAvg h pi g)*(sum_b h(pi(g,b))) for diagonal H under positive correlation v_j = c*h_j."
+    },
+    {
+      "cluster": "2B",
+      "name": "thm_2b_kantorovich_inequality",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact finite-dimensional Kantorovich inequality 1 <= (u^T A u)(u^T A^{-1} u) <= (M+m)^2/(4Mm) = 1 + (kappa-1)^2/(4 kappa) for SPD A with spectrum in [m, M]."
+    },
+    {
+      "cluster": "2B",
+      "name": "thm_2b_posDef_exists_unit_ldl",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Universal existence of unit-lower-triangular LDL^T factorization with strictly positive diagonal for every real SPD matrix on Fin D."
+    },
+    {
+      "cluster": "2B",
+      "name": "thm_2b_ldlq_kantorovich_bound",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Unconditional coordinatewise and weighted relative excess LDLQ risk bound 0 <= E_LDLQ <= (kappa-1)^2/(4 kappa) for arbitrary SPD H_hat, H_true (every symmetric E)."
+    },
+    {
+      "cluster": "2B",
+      "name": "thm_2b_ldlq_rho_tightening",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Scalar rho < 1 specialization (kappa-1)^2/(4 kappa) <= rho^2/(1 - rho^2) < rho^2/(1 - rho) for 1 - rho <= m <= M <= 1 + rho."
+    },
+    {
+      "cluster": "2B",
+      "name": "thm_2b_ldlq_rho_end_to_end",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "End-to-end matrix-level rho < 1 corollary: |x^T(H_true - H_hat)x| <= rho * x^T H_hat x implies 0 <= ldlqRelExcess <= rho^2/(1 - rho^2) < rho^2/(1 - rho)."
+    },
+    {
+      "cluster": "2B",
+      "name": "thm_2b_block_loewner_kantorovich",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Core whitened 2x2 block Schur-complement Kantorovich Loewner sandwich S_schur <= M_22 <= (1 + (kappa-1)^2/(4 kappa)) S_schur for SPD M_blk in [m*I, M*I]."
+    },
+    {
+      "cluster": "2B",
+      "name": "thm_2b_block_ldlq_loewner_bound",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Full two-matrix G-block Block-LDLQ(B) Loewner sandwich S_true g <= (L_hat^{-1} H_true L_hat^{-T})_{g,g} <= (1 + (kappa-1)^2/(4 kappa)) S_true g for all g : Fin G and v : Fin B -> R, plus weighted relative excess bound 0 <= blockLdlqRelExcess <= (kappa-1)^2/(4 kappa)."
+    },
+    {
+      "cluster": "3B",
+      "name": "thm_3b_kronecker_entropy_additivity",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact discrete von Neumann / Shannon entropy additivity S_vN(p kron q) = S_vN(p) + S_vN(q) for finite product probability distributions."
+    },
+    {
+      "cluster": "3B",
+      "name": "thm_3b_mp_fourier_integral",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact Marchenko-Pastur Fourier integral I(gamma) = int_0^pi ((1-cos 2phi)/pi) log(1 + gamma - 2 sqrt(gamma) cos phi) dphi = gamma/2 for all gamma in [0, 1] (including singular gamma = 1)."
+    },
+    {
+      "cluster": "3B",
+      "name": "thm_3b_mp_square_refutes_cat7_constant",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact square-case evaluation 2*I(1) = 1 > 2 - 2 ln 2, refuting Cat 7's claimed constant."
+    },
+    {
+      "cluster": "3B",
+      "name": "thm_3b_mode1_false_negative",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact Mode-1 false-negative tensor with 0 Tucker-3 error, identity Mode-1 Gram matrix, and spectral von Neumann entropy gramVnEntropy = log E."
+    },
+    {
+      "cluster": "3B",
+      "name": "thm_3b_mode1_false_positive",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact Mode-1 false-positive tensor with spectral Mode-1 entropy gramVnEntropy = log T, universal Eckart-Young Tucker-3 lower bound sqrt(1 - r_sh/(T*r_task)), and exact attainment."
+    },
+    {
+      "cluster": "3A-alg",
+      "name": "thm_3a_bruhat_measure_formula",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact finite-product Bruhat big-cell measure on the true F_2 MTS subspace ratio bruhatMeasure n = |TransverseMTS n| / |MTS n| = 2^{n(n-1)/2}/(2 prod_{k=1}^{n-1}(2^k+1)) = (1/2) prod_{k=1}^{n-1}(1+2^{-k})^{-1}, positivity, and strict monotonicity."
+    },
+    {
+      "cluster": "3A-alg",
+      "name": "thm_3a_bruhat_f2_combinatorics",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Complete F_2 quadratic-form MTS combinatorics: alternating-matrix iff characterization (forall x, Q_f2(x, S*x)=0 <-> S^T=S and diag(S)=0), Nat.card (TransverseMTS n) = 2^{n(n-1)/2}, Nat.card (MTS n) = prod_{k<n} (2^k+1), alternating matrix count, and nonzero singular vector count (2^n-1)(2^{n-1}+1)."
+    },
+    {
+      "cluster": "3A-alg",
+      "name": "thm_3a_rht_fourth_moment_and_crossover",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact RHT 4th-moment identity (3||x||_2^4 - 2||x||_4^4)/D^2 and exact Haar crossover iff ||x||_4^4 > 3/(D+2)."
+    },
+    {
+      "cluster": "3A-alg",
+      "name": "thm_3a_binary_basis_resonance",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Orthogonality of Sylvester Hadamard H_n, unit norm of S_indep = {2^0,...,2^{n-1}} witness, and exact deterministic crest sqrt(n) for every diagonal sign matrix D_s."
+    },
+    {
+      "cluster": "3A-alg",
+      "name": "thm_3a_hunt_stein_finite_minimax",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact finite-group averaging conservation, minimax lower bound, and strict-loss conservation."
+    },
+    {
+      "cluster": "3A-alg",
+      "name": "thm_3a_hunt_stein_measure_conservation",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Exact measure-theoretic Hunt-Stein conservation, minimax lower bound, existential bound, and positive-measure strict-loss conservation law."
+    },
+    {
+      "cluster": "3A-alg",
+      "name": "thm_3a_hunt_stein_open_pos_conservation",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "summary": "Topological Hunt-Stein strict-loss conservation corollary under IsOpenPosMeasure sigma, Continuous orbit-average, and nonempty K."
+    }
+  ],
+  "explicit_scope_outside_lean": [
+    "Cluster 2A (outside 2A-alg target): S_4 mixed-partition evaluation (134431/1700 in frozen_cluster2_proofs_v2.md); Theorem 2A.1(4) Karamata/majorization strict maximality of monotonic sorting; Theorem 2A.2 (rank-r Woodbury formula, log-det concavity telescope, r=1 constancy, asymptotic Gaussian spiked-covariance counterexample); Theorem 2A.3 (general G-block precision-diagonal and last-block bounds).",
+    "Cluster 2B (outside Suite 4 target list): Block-LDL^T factorization existence theorem on Fin G x Fin B (scalar existence is proved in thm_2b_posDef_exists_unit_ldl) and reverse-block U_b convention bridge; Theorem 2B.1 (PROUD right-whitening spectral-norm isometry bound); Proposition 2B.2 (2x2 diag(E)=0 surrogate-drift counterexample and smooth-path derivative cancellation); Theorem 2B.3(3) (2x2 PSD Frequent Directions residual family attaining lim E_LDLQ = rho^2/(1-rho^2)).",
+    "Cluster 3B (asymptotic RMT & x-coordinate substitution): Asymptotic random-matrix convergence of Theorem 3B.1 (MP weak convergence, Bai-Yin top eigenvalue, Vitali uniform integrability); x-coordinate substitution x(phi) = 1 + gamma - 2*sqrt(gamma)*cos(phi) into mpFourierIntegral; matrix Kronecker-product gramVnEntropy bridge beyond discrete product distributions; general Eckart-Young-Mirsky for arbitrary tensors.",
+    "Cluster 3A (Clifford group quotient & continuous-sphere instantiation): Real Clifford quotient isomorphism C_n^R / P_n^R ~= O^+(2n, F_2), stabilizer support-size characterization, O^+(2n, F_2) transitivity on M_n, and infinite-product numerical limit lim mu(B_n) = 0.209711...; Haar-sphere 4th moment 3/(D(D+2)) derivation from O(D) Haar measure; explicit specialization of thm_3a_rht_fourth_moment_and_crossover row sign h to a row of sylvesterHadamard n; specialization of Hunt-Stein to (O(D), S^{D-1}, sigma) and the M_Haar = +infinity Tonelli case."
+  ],
+  "blind_referee_status": "CLEAN",
+  "blind_referee_clean_round": 2,
+  "blind_referee_round1_receipt": "blind_referee_round1_receipt.json",
+  "blind_referee_round2_receipt": "blind_referee_round2_receipt.json",
+  "steal_audit_status": "COMPLETE",
+  "steal_harvest_report": "steal_harvest_report.md"
+}

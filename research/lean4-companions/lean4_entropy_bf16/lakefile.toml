@@ -1,0 +1,20 @@
+name = "entropy_bf16"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["ECE8Proofs", "BF16RooflineProofs"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+
+[[lean_lib]]
+name = "ECE8Spec"
+
+[[lean_lib]]
+name = "ECE8Proofs"
+
+[[lean_lib]]
+name = "BF16RooflineSpec"
+
+[[lean_lib]]
+name = "BF16RooflineProofs"
