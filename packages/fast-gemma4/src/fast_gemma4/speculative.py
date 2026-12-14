@@ -39,7 +39,7 @@ from fast_shared.suffix_drafter import (
     resolve_mtp_ff_splice,
 )
 
-from .grammar import GrammarHelper, sample_unconstrained
+from .grammar import GrammarHelper, new_doc_matcher, sample_unconstrained
 from .model import FastGemma4Model, safe_argmax_with_nan_guard
 from .per_doc_grammar import compute_rolling_doc_order
 
@@ -1151,7 +1151,7 @@ def run_decode_session_suffix_b1(
     drafter.begin_request(doc_prompt)
     synced_len = len(doc_prompt)
 
-    matcher = grammar.new_matcher() if grammar is not None else None
+    matcher, json_layout = new_doc_matcher(grammar)
     gen_toks: list[int] = []
     ctx: list[int] = [int(t) for t in doc_prompt]
     queue: collections.deque[int] = collections.deque()
@@ -1518,6 +1518,7 @@ def run_decode_session_suffix_b1(
         "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
         "used_speculative": True,
         "speculative_backend": "session_suffix_linear",
+        "per_item_json_layout": [json_layout],
         "k0_steps": k0_steps,
         "spec_verify_calls": spec_verify_calls,
         "total_draft_proposed": total_draft_proposed,
@@ -1644,7 +1645,17 @@ def run_decode_suffix_mtp_cascade_b1(
         _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
     )
 
-    matcher = initial_matcher if initial_matcher is not None else (grammar.new_matcher() if grammar is not None else None)
+    if initial_matcher is not None:
+        matcher = initial_matcher
+        json_layout = (
+            "fixed"
+            if type(grammar) is GrammarHelper and grammar.separators == (",", ": ") and grammar.whitespace_flexible is False
+            else ("flexible" if grammar.whitespace_flexible else "compact")
+            if type(grammar) is GrammarHelper and grammar.separators == (",", ":") and type(grammar.whitespace_flexible) is bool
+            else None
+        )
+    else:
+        matcher, json_layout = new_doc_matcher(grammar)
     slot_idx = mx.array([eff_slot_id], dtype=mx.int32)
     off_cur = init_off.reshape(1).astype(mx.int32)
 
@@ -2408,6 +2419,7 @@ def run_decode_suffix_mtp_cascade_b1(
         "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
         "used_speculative": bool(suffix_drafter is not None or mtp_drafter is not None),
         "speculative_backend": backend_name,
+        "per_item_json_layout": [json_layout],
         "k0_steps": router.k0_steps,
         "hysteresis_suppressed_steps": router.hysteresis_suppressed_steps,
         "suffix_verify_calls": router.suffix_verify_calls,
@@ -2514,13 +2526,11 @@ def run_decode_rolling(
             return len(up_fn(d))
         return len(getattr(g, "upfront_ff", ()))
 
+    layouts: list[str | None] = [None] * N
+
     def _new_doc_matcher(d: int, g: Any) -> Any:
-        if g is None:
-            return None
-        by_doc = getattr(g, "new_matcher_for_doc", None)
-        if callable(by_doc):
-            return by_doc(d)
-        return g.new_matcher()
+        matcher, layouts[d] = new_doc_matcher(g, d)
+        return matcher
 
     if N == 0:
         empty_res: dict[str, Any] = {
@@ -2641,6 +2651,7 @@ def run_decode_rolling(
     slot_off = [0] * B_slots
     slot_last_x: list[mx.array | None] = [None] * B_slots
     free_slots = list(range(B_slots))
+    peak_active_slots = 0
 
     in_toks_np = np.empty((B_slots, 1), dtype=np.int32)
     offs_np = np.empty(B_slots, dtype=np.int32)
@@ -2663,6 +2674,7 @@ def run_decode_rolling(
     ane_cohorts = 0
     ane_busy_sec = 0.0
     ane_nan_fallbacks = 0
+    ane_covered_tokens = 0
     gpu_boot_cohorts = 0
     b1_handoffs = 0
     b1_mtp_handoffs = 0
@@ -2969,7 +2981,8 @@ def run_decode_rolling(
                     slot_last_x[s_x] = None
 
     def _admit_batch(doc_indices: list[int], target_slots: list[int]) -> None:
-        nonlocal prefill_sec, decode_sec, llm_steps
+        nonlocal prefill_sec, decode_sec, llm_steps, peak_active_slots
+        peak_active_slots = max(peak_active_slots, B_slots - len(free_slots))
         tp0 = time.perf_counter()
         sub_sufs = [suf_list[d] for d in doc_indices]
         if want_telem:
@@ -3027,7 +3040,9 @@ def run_decode_rolling(
                 mx.clear_cache()
 
     def _admit_ane_cohort(item: dict[str, Any], target_slots: list[int]) -> None:
-        nonlocal prefill_sec, decode_sec, llm_steps, ane_cohorts, ane_busy_sec, ane_nan_fallbacks
+        nonlocal ane_covered_tokens
+        nonlocal prefill_sec, decode_sec, llm_steps, ane_cohorts, ane_busy_sec, ane_nan_fallbacks, peak_active_slots
+        peak_active_slots = max(peak_active_slots, B_slots - len(free_slots))
         tp0 = time.perf_counter()
         doc_indices = item["doc_ids"]
         sub_sufs = item["sufs"]
@@ -3051,6 +3066,7 @@ def run_decode_rolling(
             )
             ane_nan_fallbacks += 1
             covered = [0] * K
+        ane_covered_tokens += sum(int(n) for n in covered)
 
         l_sys_i = int(cache["l_sys"])
         # Finish on the GPU whatever suffix the ANE chunks did not cover.
@@ -3283,19 +3299,10 @@ def run_decode_rolling(
                     if not samp_slots and not ff_slots:
                         continue
                 elif next_doc < N:
-                    k = min(len(free_slots), N - next_doc)
-                    r_slots = free_slots[:k]
-                    del free_slots[:k]
-                    _admit_batch(doc_order[next_doc : next_doc + k], r_slots)
-                    next_doc += k
-                    for s in range(B_slots):
-                        if slot_doc[s] >= 0:
-                            if len(slot_queue[s]) == 1:
-                                samp_slots.append(s)
-                            else:
-                                ff_slots.append(s)
-                    if not samp_slots and not ff_slots:
-                        break
+                    # Every slot finished during prefill. The normal refill above
+                    # must still admit the remaining documents, even if they all
+                    # stop on their first token too.
+                    continue
                 else:
                     break
 
@@ -3508,6 +3515,10 @@ def run_decode_rolling(
         tot_up = sum(_doc_upfront_len(d) for d in range(N))
         tot_gen = sum(len(g) for g in gen_toks) + tot_up
         roll_out: dict[str, Any] = {
+            "per_item_json_layout": layouts,
+            "slot_kv_i8": cache.get("kv_i8"),
+            "b_slots": B_slots,
+            "peak_active_slots": peak_active_slots,
             "prefill_sec": prefill_sec,
             "decode_sec": decode_sec,
             "swa_ring_cap": int(cache.get("swa_cap", eff_swa_ring_cap)),
@@ -3526,6 +3537,7 @@ def run_decode_rolling(
             "b1_mtp_handoffs": b1_mtp_handoffs,
             "b1_suffix_handoffs": b1_suffix_handoffs,
             "used_ane_ring": active_ane_ring is not None,
+            "ane_covered_tokens": ane_covered_tokens,
             "ane_cohorts": ane_cohorts,
             "ane_busy_sec": ane_busy_sec,
             "ane_nan_fallbacks": ane_nan_fallbacks,

@@ -219,3 +219,63 @@ def test_queued_cancellations_finish_without_releasing_unresolved_slot(tmp_path,
         assert calls[-1] == queued and set(calls) == {first, queued}
     finally:
         mgr.close()
+
+
+@pytest.mark.parametrize("mode", ["durable_solo", "shared_leader", "durable_concurrent"])
+def test_cancel_image_batch_while_waiting_for_adapter_lock(tmp_path, mode):
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    from fast_shared.server import OpenAIChatAdapter
+    from test_unified_gateway_and_protocols_cpu import _make_tiny_png_bytes
+
+    engine, waiting = _RecordingChatEngine(), threading.Event()
+    adapter = OpenAIChatAdapter(engine, model_name="gemma4")
+    lock = adapter.batcher._engine_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    adapter.batcher._engine_lock = ObservedLock()
+    url = "data:image/png;base64," + base64.b64encode(_make_tiny_png_bytes()).decode()
+    image = {"type": "image_url", "image_url": {"url": url}}
+    req = {"model": "gemma4", "messages": [{"role": "user", "content": [image]}]}
+    # Durable verified batches intentionally isolate from interactive leaders
+    # (expected_stamp); non-durable batches coalesce onto the shared leader.
+    storage = None if mode == "shared_leader" else tmp_path
+    with closing(manager(storage, adapter)) as mgr, ThreadPoolExecutor(max_workers=1) as pool:
+        with lock:
+            if mode == "shared_leader":
+                # Queue the two compatible requests before the leader chooses
+                # which ones to run together. Only the batch will be cancelled.
+                leader = threading.Event()
+                batcher = adapter.batcher
+                drain = batcher._drain_loop
+
+                def wait_for_batch(*, wait_initial):
+                    leader.set()
+                    with batcher._cv:
+                        assert batcher._cv.wait_for(lambda: len(batcher._pending) == 2, timeout=5)
+                    drain(wait_initial=wait_initial)
+
+                batcher._drain_loop = wait_for_batch
+                interactive = pool.submit(adapter.handle_chat_completion, req)
+                assert leader.wait(5)
+            elif mode == "durable_concurrent":
+                interactive = pool.submit(adapter.handle_chat_completion, req)
+                assert waiting.wait(5)
+                waiting.clear()
+            job = upload(mgr, [req])
+            assert waiting.wait(5)
+            mgr.cancel_openai_batch(job.batch_id)
+        assert terminal(mgr, job.batch_id)["status"] == "cancelled"
+        if mode != "durable_solo":
+            assert interactive.result(timeout=5)[0] == 200
+        else:
+            assert not engine.multimodal_calls
+            assert adapter.handle_chat_completion(req)[0] == 200
+        assert engine.multimodal_calls == [{"n_prompts": 1, "n_images": [1]}]

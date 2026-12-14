@@ -507,20 +507,17 @@ class BatchJournal:
                 raise JournalError("Batch cannot accept these results")
             if dispatch is None and self.dispatches(batch_id, active_only=True):
                 raise JournalError("Cannot commit outside the active dispatch")
-            if dispatch is not None:
-                if dispatch.get("phase") != "terminal" or not self._db.execute(
-                    "UPDATE dispatch SET committed=1 WHERE batch_id=? AND ordinals=? AND state=? AND committed=0",
-                    (batch_id, json.dumps([r.ordinal for r in results]), _encode(dispatch)),
-                ).rowcount:
-                    raise JournalError("Stale or incomplete worker result")
+            terminal = dispatch
             if local_status is not None:
-                if dispatch or local_status not in ("succeeded", "failed"):
+                if dispatch != {"phase": "running", "local": True} or local_status not in ("succeeded", "failed"):
                     raise JournalError("Invalid local group")
-                self._db.execute(
-                    "INSERT INTO dispatch(batch_id,ordinals,state,committed) VALUES(?,?,?,1)",
-                    (batch_id, json.dumps([r.ordinal for r in results]),
-                     _encode(dict(phase="terminal", status=local_status, local=True))),
-                )
+                terminal = dict(phase="terminal", status=local_status, local=True)
+            if dispatch is not None:
+                if terminal.get("phase") != "terminal" or not self._db.execute(
+                    "UPDATE dispatch SET committed=1,state=? WHERE batch_id=? AND ordinals=? AND state=? AND committed=0",
+                    (_encode(terminal), batch_id, json.dumps([r.ordinal for r in results]), _encode(dispatch)),
+                ).rowcount:
+                    raise JournalError("Stale or incomplete dispatch result")
             size = 0
             for row in results:
                 result = _encode(row.result)

@@ -1,0 +1,86 @@
+{
+  "codec": "pq4d_c16",
+  "depth": 128,
+  "encoder": "fast-bge-small",
+  "filter": null,
+  "fixture_sha256": "4b2edb7bc350f5b9ed3808aed1ae827788ad1b662edf97b8cb03ba1b877b601b",
+  "index": "one per case, all pages in case order",
+  "precision": "fp16",
+  "prefix": "Represent this sentence for searching relevant passages: ",
+  "profile": "local_rag",
+  "rankings": {
+    "absent": [
+      "A-03",
+      "C-09",
+      "B-41",
+      "E-18"
+    ],
+    "across": [
+      "R-09",
+      "R-10",
+      "R-08"
+    ],
+    "atlas-fields": [
+      "D-15",
+      "D-150",
+      "D-14",
+      "D-16"
+    ],
+    "conflict": [
+      "R-10",
+      "R-09",
+      "R-08"
+    ],
+    "fields": [
+      "A-07",
+      "A-03",
+      "A-09",
+      "A-08",
+      "C-09",
+      "B-41",
+      "E-18"
+    ],
+    "first": [
+      "A-07",
+      "A-03",
+      "C-09",
+      "B-41",
+      "E-18"
+    ],
+    "last": [
+      "A-07",
+      "A-03",
+      "C-09",
+      "B-41",
+      "E-18"
+    ],
+    "middle": [
+      "A-07",
+      "A-03",
+      "C-09",
+      "B-41",
+      "E-18"
+    ],
+    "near-id": [
+      "D-15",
+      "D-150",
+      "D-14",
+      "D-16"
+    ],
+    "no-hit": [
+      "C-09",
+      "A-03",
+      "B-41",
+      "E-18"
+    ],
+    "saffron-fields": [
+      "R-08",
+      "R-10",
+      "R-12",
+      "R-11"
+    ]
+  },
+  "source_revision": "ed0ec92e1de6960fc268d876396e0d01da6a2e64",
+  "tokenizer_sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+  "weights_sha256": "a599ea0dcdf5445701a2f4bf2224341b1b35d54e434ccf08893242de17a40b11"
+}

@@ -11,8 +11,12 @@ import sys
 # A preset may select features. Input documents, schemas and sessions belong to the request.
 _OPTIONS = {
     "gemma4 generate": {
-        "switches": {"--speculative", "--no-speculative"},
-        "valued": {"--speculative-mode"},
+        "switches": {
+            "--speculative", "--no-speculative",
+            "--kv-i8", "--no-kv-i8",
+            "--compact-json", "--whitespace-flexible",
+        },
+        "valued": {"--speculative-mode", "--mode"},
     },
     "fast-ocr run": {
         "switches": {
@@ -50,6 +54,8 @@ def scenario_settings(args: argparse.Namespace) -> dict:
             "speculative": True if args.speculative else False if args.no_speculative else None,
             "speculative_mode": args.speculative_mode,
             "mode": args.mode,
+            "kv_i8": False if args.no_kv_i8 else args.kv_i8,
+            "whitespace_flexible": args.whitespace_flexible,
         }
     else:
         options = {
@@ -102,6 +108,8 @@ def _preset_flags(name: str, command: str, path: Path | None) -> list[str]:
                 f"invalid feature option {flag!r} for {command} in {name!r}"
             )
         feature = option.removeprefix("--").removeprefix("no-")
+        if feature == "compact-json":
+            feature = "whitespace-flexible"
         if feature in seen:
             raise ValueError(f"duplicate feature {feature!r} for {command} in {name!r}")
         seen.add(feature)
@@ -144,15 +152,17 @@ class ScenarioArgumentParser(argparse.ArgumentParser):
             )
         except (OSError, ValueError) as exc:
             self.error(str(exc))
-        if self.scenario_command == "gemma4 generate" and (
-            explicit.speculative or explicit.no_speculative
-        ):
-            # Gemma stores the positive and negative spellings in separate destinations.
-            flags = [
-                flag
-                for flag in flags
-                if flag not in ("--speculative", "--no-speculative")
-            ]
+        if self.scenario_command == "gemma4 generate":
+            # Native argparse groups reject both spellings in one parse. Drop the
+            # preset spelling only when the caller selected that feature.
+            overridden = set()
+            if explicit.speculative or explicit.no_speculative:
+                overridden.update(("--speculative", "--no-speculative"))
+            if explicit.kv_i8 is True or explicit.no_kv_i8:
+                overridden.update(("--kv-i8", "--no-kv-i8"))
+            if explicit.whitespace_flexible is not None:
+                overridden.update(("--compact-json", "--whitespace-flexible"))
+            flags = [flag for flag in flags if flag not in overridden]
         if not flags:
             return explicit, remaining
         # Native argument parsing validates each configured choice. Replaying explicit

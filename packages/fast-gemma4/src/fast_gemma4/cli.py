@@ -200,6 +200,8 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 [prompt],
                 k=sc_k,
                 adaptive=bool(getattr(args, "self_consistency_adaptive", False)),
+                mode=args.mode,
+                whitespace_flexible=args.whitespace_flexible,
                 speculative=spec,
                 speculative_mode=getattr(args, "speculative_mode", None),
                 temperature=float(args.temperature) if float(args.temperature) > 0.0 else 0.6,

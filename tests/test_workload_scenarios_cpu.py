@@ -53,6 +53,55 @@ def test_inventory_names_and_inherited_defaults():
         assert vars(parser.parse_args(arguments)) == baseline
 
 
+@pytest.mark.parametrize("sample_count", [1, 3])
+def test_gemma_device_cache_and_layout_are_independent(tmp_path, monkeypatch, capsys, sample_count):
+    from fast_shared import self_consistency
+
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"fields": {"gemma4 generate": [
+        "--mode=gpu", "--kv-i8", "--compact-json", "--no-speculative",
+    ]}}))
+    schema = tmp_path / "schema.json"
+    schema.write_text('{"type":"object"}')
+    engine = Mock()
+    engine.generate.return_value = SimpleNamespace(text="{}")
+    vote = Mock(return_value=SimpleNamespace(items=[engine.generate.return_value]))
+    monkeypatch.setattr(self_consistency, "generate_self_consistent", vote)
+    monkeypatch.setattr(gemma, "_make_engine", lambda args: engine)
+    parser = gemma.build_parser()
+    for overrides, expected in (
+        ([], ("gpu", True, False)),
+        (["--no-kv-i8", "--mode=auto"], ("auto", False, False)),
+        (["--whitespace-flexible"], ("gpu", True, True)),
+    ):
+        argv = ["generate", "Q", *overrides, "--scenario", "fields", "--scenario-config", str(config),
+                "--schema", str(schema), "--self-consistency-samples", str(sample_count)]
+        preview = parser.parse_args([*argv, "--show-settings"])
+        assert preview.func(preview) == 0
+        settings = json.loads(capsys.readouterr().out)["requested"]
+        assert (settings["mode"], settings["kv_i8"], settings["whitespace_flexible"]) == expected
+        assert settings["speculative"] is False
+        args = parser.parse_args(argv)
+        assert gemma._engine_kwargs(args)["kv_i8"] == expected[1]
+        assert args.func(args) == 0
+        call = (vote if sample_count > 1 else engine.generate).call_args.kwargs
+        assert (call["mode"], call["whitespace_flexible"]) == (expected[0], expected[2])
+        assert call["speculative"] is False and call["json_schema"] == schema.read_text()
+        capsys.readouterr()
+
+
+@pytest.mark.parametrize("flags", [
+    ["--kv-i8", "--no-kv-i8"], ["--compact-json", "--whitespace-flexible"],
+    ["--mode=invalid"], ["--session-id=shared"], ["--schema=local"], ["--temperature=1"],
+])
+def test_gemma_catalog_rejects_conflicts_and_request_inputs(tmp_path, flags):
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"bad": {"gemma4 generate": flags}}))
+    with pytest.raises(SystemExit) as exc:
+        gemma.build_parser().parse_args(["generate", "--scenario", "bad", "--scenario-config", str(config)])
+    assert exc.value.code == 2
+
+
 def test_gemma_passes_overrides_to_engine(tmp_path, monkeypatch):
     config = tmp_path / "features.json"
     config.write_text(

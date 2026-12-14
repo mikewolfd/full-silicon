@@ -33,6 +33,7 @@ from .engine import (
     FastQwen4Engine,
     GenerationItem,
     _is_repeat_abort,
+    _normalize_speculative,
     _populate_json_validity,
 )
 from .grammar import PerDocGrammarHelper, Qwen4GrammarHelper, compute_rolling_doc_order
@@ -458,12 +459,7 @@ class FastQwen4RollingEngine:
     ) -> None:
         if engine is None or getattr(engine, "model", None) is None:
             raise ValueError("FastQwen4RollingEngine requires a live FastQwen4Engine")
-        if speculative == "auto":
-            speculative = None
-        if speculative is not None and not isinstance(speculative, bool):
-            raise ValueError(
-                f"speculative must be None, 'auto', False, or True; got {speculative!r}"
-            )
+        speculative = _normalize_speculative(speculative, engine=engine)
         norm_gdn = normalize_gdn_state_mode(gdn_state_mode)
         if norm_gdn not in _ALLOWED_GDN_MODES:
             raise ValueError(

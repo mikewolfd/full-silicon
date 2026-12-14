@@ -590,8 +590,8 @@ def test_generation_finish_status_survives_protocol_translation(reason):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("reason", ["error", "cancelled"])
-def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: str) -> None:
+@pytest.mark.parametrize("reason", ["error", "cancelled", "failed", "unknown", None])
+def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: str | None) -> None:
     from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
 
     store = ResponseStore()
@@ -610,6 +610,50 @@ def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: 
             {"previous_response_id": "resp_error", "input": "continue"}, resolved_model="q", store=store
         )
     assert caught.value.status == 400 and caught.value.param == "previous_response_id"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("chunks,stop,expected,text", [
+    ([], None, "failed", ""),
+    ([{"content": "partial"}], None, "failed", "partial"),
+    (["partial"], ".END", "failed", "partial"),
+    (["answer.", "END trailing"], ".END", "completed", "answer"),
+    ([{"content": "partial.END", "finish_reason": "error"}], ".END", "failed", "partial"),
+    (["answer", {"finish_reason": "stop"}], None, "completed", "answer"),
+])
+def test_responses_raw_stream_requires_a_terminal_reason(wrapped, chunks, stop, expected, text):
+    from fast_shared.responses_api import dispatch_responses_request
+    from fast_shared.server import dispatch_chat_completion
+
+    class Engine:
+        def generate_chat_stream(self, messages, **kwargs):
+            yield from chunks
+
+    engine = Engine()
+    target = OpenAIChatAdapter(engine, model_name="test") if wrapped else engine
+    store = ResponseStore()
+    request = {"input": "hello", "stream": True, "stop": stop}
+    status, events, streaming, _ = dispatch_responses_request(target, request, model_name="test", store=store)
+    assert status == 200 and streaming
+    event, payload = list(events)[-1]
+    assert event == f"response.{expected}"
+    rid = payload["response"]["id"]
+    saved = store.get(rid).response
+    assert saved["status"] == expected and saved["output_text"] == text
+    follow_up = {**request, "previous_response_id": rid}
+    if expected == "failed":
+        with pytest.raises(ResponsesAPIError) as caught:
+            dispatch_responses_request(target, follow_up, model_name="test", store=store)
+        assert caught.value.status == 400 and caught.value.param == "previous_response_id"
+    else:
+        _, continuation, _, _ = dispatch_responses_request(target, follow_up, model_name="test", store=store)
+        assert list(continuation)[-1][0] == "response.completed"
+
+    # Chat accepts legacy generators that finish by exhausting the iterator.
+    if not stop and expected == "failed":
+        chat = {"messages": [{"role": "user", "content": "hello"}], "stream": True}
+        _, chat_events, _ = dispatch_chat_completion(target, chat, model_name="test")
+        assert list(chat_events)[-1]["choices"][0]["finish_reason"] == "stop"
 
 
 def test_openai_responses_api_streaming_tools_schema_and_previous_response_id() -> None:

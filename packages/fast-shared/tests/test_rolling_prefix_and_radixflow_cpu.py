@@ -887,7 +887,10 @@ class _MockGptOssEngine:
     (["blue"], 0), (["blue"], 11), (["blue"], 15), (["blue"], 20),
 ])
 def test_rolling_grammar_only_consumes_emitted_tokens(factory, choices, limit):
-    from fast_shared.grammar import GrammarHelper
+    if factory is _PureNumpyGemma4Engine:
+        from fast_gemma4.grammar import GrammarHelper
+    else:
+        from fast_gpt_oss.grammar import GrammarHelper
     from test_grammar_deepcopy_cpu import _ByteLevelTokenizerWrapper
 
     tok = _ByteLevelTokenizerWrapper()

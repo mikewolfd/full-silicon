@@ -2,6 +2,14 @@
 
 Keep the current model settings until the candidate passes on every intended workload and its unaffected controls. [The evidence report](WORKLOAD_ACCEPTANCE.md) records what has been checked so far. A `PASS` from `run` or `compare` describes a benchmark comparison. Only `qualify` checks the evidence for a predeclared decision. It never changes a product setting.
 
+## Qualify external structured answers on Gemma
+
+Freeze the JSONL records before running Category 7. Give each record a unique `id` and use that exact ID as `case` in the schedule. Include `case_sha256` in every expected entry. Compute it over the original record with `json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)`, a final newline and UTF-8 encoding. A schedule of IDs alone still works for descriptive comparisons. It leaves qualification unverified.
+
+The grammar can force a different sequence when property order changes. Store `schema_sha256(record["schema"])` from [workloads.py](../scripts/bench_lib/workloads.py) in each expected entry **before** sorting keys for storage. Otherwise the checker uses the embedded schema when available or checks consistency against the first observation. This last case detects differences between runs but cannot verify the original field order.
+
+Read `diagnostics.effective_options` for observed changes. The configured batch size can exceed actual concurrency. Inspect `observed_batch_size` and the per-call slot counts in `buffered_requests`. A buffered call counts as one request. Its usable items become available together, after the call returns. A missing or incomplete result cannot provide a first usable output time. A requested width never reached by the decoder cannot qualify.
+
 ## Freeze one question
 
 Choose the [scenario](WORKLOAD_SCENARIOS.md), subtask, model checkpoint, interface, route, chip, sampling settings and batch width. Split short and long inputs and outputs, cold and warm sessions, and interactive and batch use. Count a source document once for exactness. Keep the same case order in both arms and all repeats. For subjective tasks, freeze the grading rubric and independent evaluators before collecting the trial.

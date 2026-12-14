@@ -148,11 +148,28 @@ def test_restart_preserves_submitted_scalar_group_and_batch_size(tmp_path, follo
         assert not engine.batch_calls
 
 
+def test_generation_recovery_only_matches_the_original_payload():
+    from fast_shared.batch_worker import _digest, generation_payload
+
+    old = {"prompts": ["one"], "gen_kwargs": {"batch_size": 1}}
+    new = {"prompts": ["one"], "gen_kwargs": {"batch_size": 1, "_requested_options": ["batch_size"]}}
+    saved = {"payload_sha256": _digest(old)}
+    assert generation_payload(new, saved) == old
+    assert generation_payload(new, None) is new
+    assert generation_payload(new, {"payload_sha256": _digest(new)}) is new
+    for changed in ({"prompts": ["two"]}, {"chunk_sizes": [1]},
+                    {"gen_kwargs": {**new["gen_kwargs"], "batch_size": 2}}):
+        candidate = {**new, **changed}
+        assert generation_payload(candidate, saved) is candidate
+        assert _digest(candidate) != saved["payload_sha256"]
+    assert new["gen_kwargs"]["_requested_options"] == ["batch_size"]
+
+
 def test_temporary_response_followup_uses_forced_worker():
     from fast_shared.responses_api import ResponseStore
 
     store = ResponseStore()
-    store.put("resp_prior", response={}, model="gemma4",
+    store.put("resp_prior", response={"status": "completed"}, model="gemma4",
               conversation_messages=[{"role": "user", "content": "prior"}])
     engine = _RecordingChatEngine()
     worker = FastWorkerBatchExecutor(mode="fast-worker")

@@ -2,7 +2,7 @@
 
 **Keep the current defaults.** Selecting a preset can change how a model produces an answer. It cannot establish that the answer is correct. On one synthetic invoice, Gemma returned a complete object matching the schema. Two of five fields matched the reference. The invoice ID, blank purchase order and calculated balance were wrong.
 
-This review covers the isolated implementation based on `eafd5646` with the existing inventory and local presets preserved in `2e756c83`. The [15 scenarios](WORKLOAD_SCENARIOS.md) and four bundled overrides are unchanged. No checkpoint, index, kernel or released configuration changed. No result here establishes a new speed or lossless drafting guarantee. Adoption remains a separate decision.
+The measurements below are historical. They cover the isolated implementation based on `eafd5646` with the existing inventory and local presets preserved in `2e756c83`. The [15 scenarios](WORKLOAD_SCENARIOS.md) and four bundled overrides are unchanged. Recheck each execution path before applying these measurements to a different build. No result here establishes a new speed or lossless drafting guarantee.
 
 ## What the checks establish
 

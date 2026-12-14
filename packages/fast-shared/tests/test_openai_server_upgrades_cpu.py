@@ -530,3 +530,12 @@ def test_unified_openai_server_lifecycle_routes_and_telemetry() -> None:
         assert st_no_lc == 404
         st_no_ev, _, _ = _http_req(srv_plain.host, srv_plain.port, "POST", "/v1/lifecycle/evict", empty_body=True)
         assert st_no_ev == 404
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_matching_stop_keeps_terminal_generation_error(incremental):
+    item = SimpleNamespace(text="part.END", finish_reason="error", prompt_tokens=1, completion_tokens=2)
+    source = iter([{"content": item.text, "finish_reason": item.finish_reason}]) if incremental else item
+    chunks = list(iter_chat_sse_events("model", source, stop_sequences=[".END"]))
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks) == "part"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "error"

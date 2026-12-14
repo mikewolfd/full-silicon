@@ -35,6 +35,22 @@ Read the [evidence by scenario](WORKLOAD_ACCEPTANCE.md) for tested behavior and 
 
 For example, an invoice returned as JSON can contain a schema-defined field name, a verbatim vendor name, a date normalized to `2026-04-03`, a computed balance, and a missing purchase-order number represented by `null`. One setting cannot verify all five. Measure completed, correct tasks per wall second at the actual batch size and sampling settings. For an interactive call, also measure time to the first usable output.
 
+## Which settings change the result?
+
+Choose the workload first. Keep the model weights fixed while comparing the following settings. The controls live at different stages, and each engine supports a different subset.
+
+| Stage | What to vary | Where to decide | What could go wrong |
+| --- | --- | --- | --- |
+| Source selection | Full document, page filter, passage count, reranking, overlap | Application and retrieval index | An answer quotes the wrong page or omits a line needed for a total. Check supporting pages and missing answers. |
+| Document reading | Embedded text, recognition backend, deskew, tables, header removal and cross-page reuse | OCR command or preset | A clean page loses a footnote, repeated header, column or leading zero. Compare the original and final page. |
+| Generation | Output length, sampling, thinking and answer budgets, stopping, number of attempts | Request | A short answer gets cut off, or extra attempts change which result wins. Count all attempts. |
+| Output constraints | Schema, tool definitions, JSON spacing, Markdown grammar | Caller supplies the schema and tools. Presets can choose spacing or Markdown grammar. | Valid syntax can hide wrong fields. Compare exact values, omissions and normalized values separately. |
+| Reuse and drafting | Shared prompt prefix, session reuse, suffix matches, model-assisted drafts | Engine, session and Gemma preset | A repeated prompt differs from a fresh one, or reuse crosses a session boundary. Compare cold and repeated requests. |
+| Execution | Device choice, attention cache compression, batch width, wait time and concurrency | Gemma preset for device and cache, server for batching | Quality changes with compression or a large batch delays the first answer. Record the actual execution path. |
+| Verification | Arithmetic, citations, executable checks, judge, retry and abstention | Application and evaluation | A retry hides an initial failure or a judge misses omitted evidence. Retain every attempt and check the final result independently. |
+
+Start with the variable that could change the answer. For a page-specific question, check the page ID before accepting an answer. For an invoice, compare the copied fields to the page and recompute the balance from the items. For writing, compare short and long output separately. For code and queries, distinguish the required syntax from the result of running them in isolation.
+
 ## Selecting and overriding features
 
 `gemma4 generate` and `fast-ocr run` accept `--scenario NAME`. Selection is explicit. With no scenario they use their ordinary defaults. An explicit command-line switch takes precedence over the selected preset, regardless of where it appears. An empty entry records a scenario that inherits all native defaults. The four bundled entries below set options. [Bundled configuration](../packages/fast-shared/src/fast_shared/workload_scenarios.json)
@@ -66,6 +82,10 @@ The preview lists the request. A value of `null` for Gemma drafting delegates th
 
 For Gemma E2B, test greedy suffix lookup on one edit and compare it with drafting disabled. The same scenario on a different checkpoint, a sampled request or a batch may follow a different path. For Apple Vision and Ovis, check table cells as well as literal values. A photo of a ledger and its native PDF can follow different routes.
 
+If a bounded thinking request enters the rolling answer pass, inspect `drafting_by_pass.answer` as well as `thinking`. A true overall value means at least one pass drafted. On single-pass requests, `kv_i8` records the resolved policy. Check `slot_kv_i8` for the allocated cache and `json_layout` for the grammar the decoder opened. Missing observations cannot confirm that a request took effect.
+
+Use the [source and settings comparison](../tests/fixtures/workloads/README.md#compare-sources-fields-and-settings) to inspect original answers, supported fields, and the cases a setting gained or lost. See the [rollback procedure](WORKLOAD_ROLLBACK.md) before moving a gateway with saved jobs between versions.
+
 ### Local catalogs
 
 Use `--scenario-config FILE` to read a catalog you control. The file replaces the bundled catalog for that invocation. A catalog can contain one scenario, and each scenario can configure either or both commands. Each list contains native switches or `--option=value` strings. Unknown scenarios, duplicate catalog keys, unsupported feature names and invalid option values for the selected command produce a CLI error. Catalogs cannot set input paths or supply prompts, credentials or tools. The HTTP server does not load client-supplied catalog files.
@@ -74,6 +94,9 @@ Use `--scenario-config FILE` to read a catalog you control. The file replaces th
 {
   "layout-conversion": {
     "fast-ocr run": ["--format=markdown", "--strict-markdown-grammar", "--no-cross-page-suffix"]
+  },
+  "structured-extraction": {
+    "gemma4 generate": ["--mode=gpu", "--no-kv-i8", "--whitespace-flexible"]
   },
   "editing-revision": {
     "gemma4 generate": ["--speculative", "--speculative-mode=suffix"]
@@ -85,7 +108,9 @@ For example, `fast-ocr run report.pdf --scenario layout-conversion --scenario-co
 
 | Command | Features configurable in a scenario |
 | --- | --- |
-| `gemma4 generate` | Turn drafting on or off with `--speculative` / `--no-speculative`. Set `--speculative-mode` to `auto`, `suffix`, `mtp`, or `cascade`. |
+| `gemma4 generate` | Set `--mode` to `auto`, `gpu`, or `hetero` for device selection. Use `--kv-i8` / `--no-kv-i8` for attention cache compression and `--compact-json` / `--whitespace-flexible` for a supplied schema. Use `--speculative` / `--no-speculative` for drafting and set `--speculative-mode` to `auto`, `suffix`, `mtp`, or `cascade`. |
 | `fast-ocr run` | `--backend`, `--format`, `--table-mode`, `--deskew`, `--speculative`, and the positive or negative switches for `--strict-markdown-grammar`, `--cross-page-suffix`, and `--strip-headers-footers`. |
 
-The caller still supplies the prompt, document, required schema, session ID, and sampling settings. A preset selects among shipped features subject to the engine’s model, hardware, and request checks. Gemma’s shipped single-request suffix path uses greedy decoding. The sampled Gemma prototype and Zaya’s diffusion verifier remain research results. The settings select behavior available in the installed runtime. [Gemma dispatch](../packages/fast-gemma4/src/fast_gemma4/engine.py) · [OCR pipeline](../packages/fast-ocr/src/fast_ocr/pipeline.py)
+The example illustrates the available controls. To compare one change at a time, start with an empty list and add a single option. Run `gemma4 generate --scenario structured-extraction --scenario-config team.json --kv-i8 --show-settings` to inspect an override. Compact JSON constrains which tokens the model can generate. It can change values as well as formatting.
+
+The caller still supplies the prompt, document, required schema, session ID, and sampling settings. A preset selects among shipped features subject to the engine’s model, hardware, and request checks. Gemma’s shipped single-request suffix path uses greedy decoding. The sampled Gemma prototype and Zaya’s diffusion verifier remain research results. [Gemma dispatch](../packages/fast-gemma4/src/fast_gemma4/engine.py) · [OCR pipeline](../packages/fast-ocr/src/fast_ocr/pipeline.py)

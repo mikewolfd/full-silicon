@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from itertools import zip_longest
 import math
+import re
 import shlex
 from threading import Event, Thread
 
@@ -376,12 +377,35 @@ def _observed_change(leg, changed, requested):
     return values
 
 
+def _frozen_gemma_schemas(manifest):
+    """Use the explicit digest when serializing a plan may have reordered schema properties."""
+    from .workloads import schema_sha256
+
+    expected = manifest["expected"]
+    hashes = {}
+    for row in expected:
+        if "schema_sha256" in row:
+            case, digest = row["case"], row["schema_sha256"]
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError(f"invalid schema_sha256 for {case!r}")
+            if hashes.setdefault(case, digest) != digest:
+                raise ValueError(f"conflicting schema_sha256 for {case!r}")
+    for row in manifest.get("cases", []):
+        if any(row[k] != expected[0][k] for k in ("scenario", "subtask")):
+            continue
+        if row["case"] not in hashes and isinstance(row.get("schema"), dict):
+            hashes[row["case"]] = schema_sha256(row["schema"])
+    return hashes
+
+
 def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, deterministic=None, parse_flags=None):
     """Combine measured evidence for one slice. Never change a product default."""
     from .workloads import ID_FIELDS, REQUIRED_BASELINES, coverage_errors, observed_cases, validate_manifest
 
     validate_manifest(manifest)
     expected = manifest["expected"]
+    # validate_manifest requires a complete digest schedule if any row has a hash.
+    frozen_cases = "case_sha256" in expected[0]
     spec = manifest["qualification"]
     if len({tuple(row[k] for k in ID_FIELDS[:7]) for row in expected}) != 1:
         raise ValueError("native qualification requires one model, route, chip and option pair")
@@ -410,6 +434,7 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
     fixed_width = None
     fixed_backends = {}
     fixed_order = None
+    gemma_schemas = None
     calibrated_passes = set()
     planned_order = list("ABBA") * len({row["cycle"] for row in expected})
     for name, run in reports.items():
@@ -444,6 +469,21 @@ def qualify(manifest, calibration, trial, *, confirmation=None, parity=None, det
             for leg in parent["child_records"]:
                 diag = leg["diagnostics"]
                 ids = diag["item_ids"]
+                # The shared dataset lock does not cover a user-supplied JSONL file.
+                if leg.get("package") == "fast-gemma4" and leg.get("category") == 7:
+                    if not frozen_cases:
+                        gaps.append("Gemma Category 7 requires a frozen case_sha256 for each external input")
+                    if gemma_schemas is None:
+                        gemma_schemas = _frozen_gemma_schemas(manifest)
+                    digests = diag.get("schema_sha256")
+                    if not isinstance(digests, list) or len(digests) != len(ids):
+                        gaps.append(f"{name} missing per-case schema_sha256")
+                    else:
+                        for case, digest in zip(ids, digests, strict=True):
+                            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                                gaps.append(f"{name} missing or invalid schema_sha256 for {case!r}")
+                            elif gemma_schemas.setdefault(case, digest) != digest:
+                                failures.append(f"{name} schema_sha256 changed for {case!r}")
                 if fixed_order is not None and fixed_order != ids:
                     raise ValueError("case order changed across runs")
                 fixed_order = ids

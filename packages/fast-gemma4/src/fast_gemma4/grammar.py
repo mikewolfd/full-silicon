@@ -78,6 +78,24 @@ class GrammarHelper(_BaseGrammarHelper):
         )
 
 
+def new_doc_matcher(helper: Any, index: int | None = None) -> tuple[Any, str | None]:
+    """Open a matcher and identify the JSON layout from its compiler settings."""
+    if helper is None:
+        return None, None
+    by_doc = getattr(helper, "new_matcher_for_doc", None)
+    if index is not None and callable(by_doc):
+        # A custom dispatcher may substitute a different grammar for this document.
+        return by_doc(index), None
+    matcher = helper.new_matcher()
+    if type(helper) is not GrammarHelper or matcher is None:
+        return matcher, None
+    if helper.separators == (",", ": ") and helper.whitespace_flexible is False:
+        return matcher, "fixed"
+    if helper.separators == (",", ":") and type(helper.whitespace_flexible) is bool:
+        return matcher, "flexible" if helper.whitespace_flexible else "compact"
+    return matcher, None
+
+
 __all__ = [
     "CanonBPEGuard",
     "CanonBPEGuardedMatcher",
