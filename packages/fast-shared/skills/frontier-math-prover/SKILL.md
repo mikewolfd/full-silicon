@@ -343,7 +343,7 @@ Load only the reference file matching your active task:
   Signature Contracts (`ProofLoom`), paper/code formalization, and `audit_lean_proof.py` usage.
 - **Post-Training, RLVR, Self-Play, Dead-Ends Registry & Verified Literature Index:** Read
   [references/training-rl-and-dead-ends-registry.md](references/training-rl-and-dead-ends-registry.md)
-  when designing or auditing math/prover training pipelines, checking the 28
+  when designing or auditing math/prover training pipelines, checking the 50
   refuted dead ends, or looking up primary arXiv/OpenAlex citations.
 - **Manuscript Style Guide, LaTeX Templates & Worked Examples:** Read
   [references/manuscript-style-and-templates.md](references/manuscript-style-and-templates.md)
@@ -364,6 +364,10 @@ Load only the reference file matching your active task:
   paper rewrites and compiled template PDFs.
 
 ---
+
+## Profiling ML-assisted proof search
+
+For ML design or performance claims, follow the [profiling guide](../apple-silicon-ml-optimizer/references/profiling.md). Analyze B=1 and multiple batches including B>8. Validate feasible sizes and document limits. Keep proof validity mandatory. Compare verified solutions per second and peak memory independently across the 8, 16, 24, 36 and 48 GB buckets. Distinguish concurrent problems from repeated attempts at one problem.
 
 ## Stacking Contract With Sibling Skills
 
