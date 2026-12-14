@@ -5,7 +5,7 @@ Run from the repository root after installing the workspace packages. This local
 ## Text search
 
 ```sh
-.venv/bin/python packages/fast-shared/examples/vpack-webgpu/serve.py --web-search --bge
+.venv/bin/python packages/fast-search/examples/vpack-webgpu/serve.py --web-search --bge
 ```
 
 Open the printed loopback URL and select **Search**. Chrome embeds the text with BGE Small on WebAssembly. The first launch caches the pinned browser weights and runtime. The sample uses native BGE Small document embeddings. If needed, install them with `.venv/bin/bge-small setup-weights --skip-ane`.
@@ -30,7 +30,9 @@ Install Chrome and make the Playwright Node package available. Run from the repo
 
 ```sh
 .venv/bin/fast-worker run --profile bench --cpu-cores 4 -- \
-  node packages/fast-shared/examples/vpack-webgpu/benchmark.mjs .venv/bin/python
+  node packages/fast-search/examples/vpack-webgpu/benchmark.mjs .venv/bin/python
 ```
 
 For a measured comparison, append a PQ4D/Packed10 pack path and a JSON file containing `vec` (query vectors) and `ids` (corresponding native top-ten row arrays). The script runs Chrome with GPU disabled first, then checks automatic fallback, preferred WebGPU and automatic selection. It compares returned row order across backends and checks CPU recovery after failed GPU readback. Check the reported backend before interpreting a WebGPU timing.
+
+`serve.py` also supports RFC 9110 single-Range HTTP `206 Partial Content` requests (`Accept-Ranges: bytes`, `Content-Range`, `Content-Length`, `ETag`, `416` on invalid ranges, ignoring multi-range per S3/R2 semantics) and `--no-isolate` to serve `--bge` without COOP/COEP cross-origin isolation headers. Use `measure_baseline.mjs` to capture paired Dual-COOP Chrome baseline metrics (Pass A 1-thread with `--no-isolate`, Pass B multi-thread with COOP/COEP and `measureUserAgentSpecificMemory()`).
