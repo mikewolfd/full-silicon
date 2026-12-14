@@ -9,6 +9,7 @@
 6. [Annotated Exemplar Excerpts & Before-to-After Rewrites](#6-annotated-exemplar-excerpts--before-to-after-rewrites)
 7. [Copy-Paste LaTeX Pattern Cookbook & Bundled Templates](#7-copy-paste-latex-pattern-cookbook--bundled-templates)
 8. [Using `scripts/check_manuscript_style.py`](#8-using-scriptscheck_manuscript_stylepy)
+9. [Zero-Regression Prose & Readability Editorial Pass](#9-zero-regression-prose--readability-editorial-pass)
 
 ---
 
@@ -199,3 +200,18 @@ Checks performed deterministically (zero third-party dependencies):
 3. **Theorem Purity (`WARN`/`FAIL`):** Audits every `\begin{theorem}` for bloat (`> 140` words) or embedded solver/verification receipts (`FE_UPWARD`, `mpmath`, `float64`, `NDJSON`, `nanoda_bin`, `python3`, `GiB`).
 4. **Visual & Algorithmic Density:** Checks Page 1–2 Hero `Figure 1` presence in Section 1 (mandatory for Track B), total figures (`>= 1`), formal `\begin{definition}` or Notation Table presence, and `algorithm`/`fsalgorithm` presence on Track B.
 5. **Main-Body vs. Appendix Discipline & Prose Rhythm:** Reports main-body vs. Appendix word split, Track B full `\begin{proof}` count in main text, and flags prose sentences exceeding `65` words in Abstract/Introduction.
+
+---
+
+## 9. Zero-Regression Prose & Readability Editorial Pass
+
+Passing `check_manuscript_style.py --strict` guarantees structural compliance, not crisp publication prose. Run a dedicated **Prose & Readability Editorial Pass** *after* mathematical/blind-referee sign-off (editing `main.tex` only—never `.lean`, `.py`, `.json`, `.bib`, or figure data) using these five rules:
+
+1. **Strunk Active-Voice Rhythm:** Target `18–26` words/sentence in narrative prose (splitting `> 42`-word multi-clause chains), lead each paragraph with a concrete topic sentence, omit needless filler, and eliminate duplicate number dumps across Abstract, Contributions, and *What This Means in Practice*.
+2. **Intuition Before Formalism:** Place `1–2` plain-English geometric or systems intuition sentences immediately before every major `\begin{theorem}`, `\begin{proposition}`, and `\begin{corollary}` while keeping `\begin{theorem}` statements verbatim and timeless.
+3. **100% Bold Takeaway-First Captions:** Upgrade every figure and table caption—including appendices—to `\textbf{Sharp takeaway sentence.}` followed by concise setup details, ensuring every claim in the bold lead-in matches exact table/figure cells (e.g., use *"near or below 0.50"* rather than *"at or below 0.50"* if one cell is `0.504`).
+4. **Narrative File-Clutter Separation:** Replace inline `.py`, `.json`, `.lean`, `.c`, `"receipt"`, and internal `Paper #N` / `Phase-` / `Wave-` interruptions in main narrative sections with clean `(Table~\ref{...})` / `(Section~\ref{...})` pointers, keeping every exact script path, SHA-256, and provenance footnote intact inside the Verification section, Audit Tables, and Appendices.
+5. **Mandatory Automated Zero-Regression Diff Gate:** Before committing the editorial pass, verify programmatically against `HEAD`:
+   - `100%` `\label{...}` and `100%` BibTeX citation preservation;
+   - Verbatim preservation of `\begin{theorem}` / `tabular` bodies and zero dropped/altered numerical bounds, outward-rounding directions, or explicit scope caveats;
+   - Clean 4-pass offline PDF build (`pdflatex` + `bibtex` + `pdflatex` ×2, or `tectonic -C`) with `0` errors, `0` undefined refs, `0` overfull hboxes `> 10pt`, balanced trailing pages (no `1–3` line orphan final page), `check_manuscript_style.py --strict` `[PASS]`, local LaTeX linter `PASS` (avoid packages rejected by static column parsers such as `\usepackage{array}` / `>{...}`), and `make leak-check` `0` leaks.
