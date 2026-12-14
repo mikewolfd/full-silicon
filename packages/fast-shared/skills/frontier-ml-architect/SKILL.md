@@ -115,6 +115,16 @@ Delete all branding and rewrite the mechanism into six canonical fields:
 5. **Optimization & Precision Geometry:** Coordinate-wise (`AdamW`) vs spectral/orthogonal (`Muon`/`Scion`/`Dion3`), parameterization (`SP` vs `muP` vs `CompleteP`), and forward/backward rounding bias (`SR` vs `MS-EDEN`).
 6. **Objective & Verification Signal:** Next-token CE, multi-token prediction (`MTP`), latent JEPA + `SIGReg`, token-level vs sequence-level RL (`GRPO`/`DAPO`/`GSPO`/`CISPO`), and verifier soundness (extensional vs isomorphic).
 
+**Diff, don't recall:** when the stripped mechanism or claim resembles a
+canonical result (a named scaling law, famous architecture, classic ablation),
+write the canonical version from memory and diff it field-by-field against what
+is actually stated — every difference is its own verification obligation, and
+the conclusion must be re-derived from the stated variant in writing, never
+recalled. Substituting the remembered classic is the measured default failure:
+on premise-changed classics models answer below chance, the pull grows with
+scale, and writing only partly cures it
+([2612.10152](https://arxiv.org/abs/2612.10152)).
+
 ### Step 2: Expose Implicit Baseline Assumptions & Pin the Physics Wall
 First verify whether the baseline already saturates a hard physical ceiling
 (`Bytes / DRAM BW`, SRAM capacity, OS page cache, or sequential step latency);

@@ -148,6 +148,16 @@ Execute these six phases in order whenever solving a math problem, completing
      boundary numerical falsification trials** first (`fs-2s62` caught a `39.61%`
      bound violation rate in seconds before writing any proof or kernel). Catching
      a false conjecture or sign typo in 10 seconds beats 30 minutes of futile proving.
+   - **Classic-resemblance diff (also when reviewing):** When the target — or a
+     proof/paper under audit — resembles a named classic, write the classic
+     statement from memory, diff it against the target, and make every
+     difference (hypothesis, sign, domain, constant) an explicit proof
+     obligation; in verification, flag **memorized-classic substitution**
+     (establishing the familiar variant instead of the stated one). The pull
+     toward the memorized answer is below-chance strong on premise-changed
+     classics, grows with model size, and writing only partly cures it
+     ([2612.10152](https://arxiv.org/abs/2612.10152); frontier-scale
+     persistence: [PHANTOM RECALL](https://arxiv.org/abs/2510.11812)).
 3. **Select regime & compute tier:** Route using the Regime Routing Matrix above
    (start Light; escalate to Medium/Blueprint or Heavy/Conjecture Pool only on
    observed stalls).
