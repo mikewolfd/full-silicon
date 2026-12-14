@@ -318,7 +318,7 @@ def select_memory(rows, profile, minimum=None):
 def _write_normalized_fp16_chunks(path: Path, docs: np.ndarray, *, chunk_rows: int = 100_000) -> int:
     """Stream L2-normalized FP16 vectors to disk without materializing a full 1M FP16 matrix in RAM."""
     import fcntl
-    from fast_search.vpack import l2_normalize_f32
+    from fast_shared.vpack_compressed import l2_normalize_f32
 
     n_rows = int(docs.shape[0])
     total = 0
@@ -339,11 +339,11 @@ def _write_normalized_fp16_chunks(path: Path, docs: np.ndarray, *, chunk_rows: i
 
 def large(args, add):
     import gc
-    from fast_search.backends import cpu as ck
-    from fast_search.codecs.adaptive_rescore import AdaptiveDiskRerankStore, DEFAULT_ADAPTIVE_RESCORE_Z
-    from fast_search.codecs.osq import OsqIndex
-    from fast_search.vpack import CompressedVPackIndex, _rotate_query_cpu
-    from fast_search.ivf import IVFPQ4DIndex
+    from fast_shared import cpu_kernels as ck
+    from fast_shared._vpack_adaptive_rescore import AdaptiveDiskRerankStore, DEFAULT_ADAPTIVE_RESCORE_Z
+    from fast_shared._vpack_osq import OsqIndex
+    from fast_shared.vpack_compressed import CompressedVPackIndex, _rotate_query_cpu
+    from fast_shared.vpack_ivf import IVFPQ4DIndex
 
     docs, q, truth = cohere(args.root, True)
     mask = np.ones(len(docs), bool)
@@ -428,7 +428,7 @@ def large(args, add):
 
     if args.group in ("large_ivf", "large_tune"):
         if args.metal:
-            from fast_search.backends.ivf_metal import MetalIVFIndex
+            from fast_shared._vpack_ivf_metal import MetalIVFIndex
 
             for m_codec in ("pq4d_c16", "gw1b_fwht"):
                 start = perf_counter_ns()
@@ -704,7 +704,7 @@ def compare(paths):
 def run(args, vp):
     if args.group == "list":
         from dataclasses import asdict
-        from fast_search.profiles import VPACK_PROFILES, vpack_profile
+        from fast_shared.vpack_profiles import VPACK_PROFILES, vpack_profile
 
         presets = {}
         for chip in ("M4 Pro", "M5"):
@@ -737,7 +737,7 @@ def run(args, vp):
     if args.metal and args.group not in ("bulk", "selector", "large_ivf", "large_scan", "precision", "hybrid"):
         raise ValueError("Use --metal with bulk, selector, large_ivf, large_scan, precision, or hybrid")
     if args.metal:
-        from fast_search.vpack import metal_available
+        from fast_shared.vpack_compressed import metal_available
 
         if not metal_available():
             raise RuntimeError("Metal unavailable")
@@ -795,7 +795,7 @@ def workloads(args, add):
         return vocabulary(args, add, docs)
     if args.group == "dense":
         return dense(args, add, docs, q, truth)
-    from fast_search.vpack import CompressedVPackIndex
+    from fast_shared.vpack_compressed import CompressedVPackIndex
 
     mask = np.ones(len(docs), bool)
     if args.group == "selector":
@@ -890,7 +890,7 @@ def workloads(args, add):
 
     # Wave-1 pure-CPU OSQ-2b / OSQ-4b + IVF-SOAR / LIRE / Metal-IVF competitors
     if args.group == "bulk" and not args.metal:
-        from fast_search.codecs.osq import OsqIndex
+        from fast_shared._vpack_osq import OsqIndex
 
         for osq_codec, rr_flag, depths in [
             ("osq_2b", True, [64, 128]),
@@ -922,7 +922,7 @@ def workloads(args, add):
             oidx = None
 
     if args.group == "bulk" and args.metal:
-        from fast_search.backends.ivf_metal import MetalIVFIndex
+        from fast_shared._vpack_ivf_metal import MetalIVFIndex
 
         for m_codec in ("pq4d_c16", "gw1b_fwht"):
             start = perf_counter_ns()
@@ -954,7 +954,7 @@ def workloads(args, add):
             m_idx = None
 
     if args.group == "memory":
-        from fast_search.ivf import IVFPQ4DIndex
+        from fast_shared.vpack_ivf import IVFPQ4DIndex
 
         start = perf_counter_ns()
         ivf_mem = IVFPQ4DIndex.build(
@@ -1013,8 +1013,8 @@ def workloads(args, add):
         ivf_mem.close()
 
     if args.group == "filtered":
-        from fast_search.codecs.osq import OsqIndex
-        from fast_search.ivf import IVFPQ4DIndex
+        from fast_shared._vpack_osq import OsqIndex
+        from fast_shared.vpack_ivf import IVFPQ4DIndex
 
         for tag, bkw in (
             ("ivf_pq4d", dict(soar_lambda=0.0, soar_spill_frac=0.0, residual_mu_c=False)),
@@ -1049,9 +1049,9 @@ def workloads(args, add):
 
 
 def dense(args, add, docs, q, truth):
-    from fast_search.codecs.osq import OsqIndex
+    from fast_shared._vpack_osq import OsqIndex
     from fast_shared.refspec_bridge import CompactRetrievalSemanticIndex, write_vpack
-    from fast_search.vpack import CompressedVPackIndex
+    from fast_shared.vpack_compressed import CompressedVPackIndex
 
     mask = np.ones(len(docs), bool)
     grid = [
@@ -1348,8 +1348,8 @@ def vocabulary(args, add, docs):
 
 def hybrid(args, add):
     import pyarrow.parquet as pq
-    from fast_search.hybrid import BM25Index, HybridRetrievalPipeline, MmapTextStore
-    from fast_search.vpack import CompressedVPackIndex
+    from fast_shared.hybrid_retrieval import BM25Index, HybridRetrievalPipeline, MmapTextStore
+    from fast_shared.vpack_compressed import CompressedVPackIndex
 
     root = args.root / "vpack_fiqa"
     mapping = json.loads(args.labels.read_text())
@@ -1526,8 +1526,8 @@ def hybrid(args, add):
 
 def precision(args, add):
     """Additional MaxSim check on LegalBench-RAG, distinct from the dense target."""
-    from fast_search.vpack import CompressedVPackIndex
-    from fast_search.ivf import IVFMaxSimIndex
+    from fast_shared.vpack_compressed import CompressedVPackIndex
+    from fast_shared.vpack_ivf import IVFMaxSimIndex
 
     with np.load(args.legal, allow_pickle=False) as archive:
         docs = archive["lb2_sub_vecs"].astype(np.float32)

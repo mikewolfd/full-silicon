@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
     paths:
-      - "packages/fast-search/**"
       - "packages/fast-shared/**"
       - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
@@ -12,7 +11,6 @@ on:
       - ".github/workflows/linux-x64-cpu.yml"
   pull_request:
     paths:
-      - "packages/fast-search/**"
       - "packages/fast-shared/**"
       - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
@@ -81,35 +79,6 @@ jobs:
           if command -v qemu-x86_64 >/dev/null 2>&1; then
             qemu-x86_64 --version
           fi
-
-      - name: Install fast-search standalone (numpy-only, zero fast-shared/MLX) and run isolation tests
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e "packages/fast-search[dev]"
-          python - <<'PY'
-          import importlib.util
-          import sys
-          import time
-
-          for forbidden in ("mlx", "fast_shared", "pyarrow", "tokenizers", "huggingface_hub"):
-              assert importlib.util.find_spec(forbidden) is None, (
-                  f"{forbidden} must NOT be installed before fast-search isolation test"
-              )
-          t0 = time.perf_counter()
-          import fast_search
-          from fast_search.backends import cpu as ck
-
-          bare_ms = (time.perf_counter() - t0) * 1000.0
-          for forbidden in ("mlx", "fast_shared"):
-              assert forbidden not in sys.modules
-          isa = ck.detect_cpu_isa(refresh=True)
-          print(f"fast_search {fast_search.__version__} bare import: {bare_ms:.2f} ms | ISA: {isa['recommended_backend']}")
-          assert isa["machine"] in ("x86_64", "amd64")
-          assert isa["has_cxx"] is True
-          PY
-          fast-search isa >/dev/null
-          fast-search profiles web_search >/dev/null
-          pytest -v packages/fast-search/tests/test_fast_search_isolation_cpu.py packages/fast-search/tests/test_vpack_osq_cpu.py
 
       - name: Install fast-shared without MLX and verify MLX-free import
         run: |
@@ -273,18 +242,18 @@ jobs:
           FAST_SILICON_CXX: g++
         run: |
           pytest -v \
-            packages/fast-search/tests/test_linux_x64_multi_isa_cpu.py \
-            packages/fast-search/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
             packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
             packages/fast-shared/tests/test_gpu_queue_cpu.py \
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
-            packages/fast-search/tests/test_cpu_vqtbl_vpack_cpu.py \
+            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
-            packages/fast-search/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
-            packages/fast-search/tests/test_vpack_osq_cpu.py \
-            packages/fast-search/tests/test_vpack_ivf_steal_promotions_cpu.py \
-            packages/fast-search/tests/test_vpack_adaptive_rescore_cpu.py
+            packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
+            packages/fast-shared/tests/test_vpack_osq_cpu.py \
+            packages/fast-shared/tests/test_vpack_ivf_steal_promotions_cpu.py \
+            packages/fast-shared/tests/test_vpack_adaptive_rescore_cpu.py
 
       - name: Run pure-CPU pytest suite (clang++ + multi-ISA mode)
         env:
@@ -292,18 +261,18 @@ jobs:
           FAST_SILICON_MULTI_ISA: "1"
         run: |
           pytest -v \
-            packages/fast-search/tests/test_linux_x64_multi_isa_cpu.py \
-            packages/fast-search/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+            packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+            packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
             packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
             packages/fast-shared/tests/test_gpu_queue_cpu.py \
             packages/fast-shared/tests/test_embedding_rank_cpu.py \
-            packages/fast-search/tests/test_cpu_vqtbl_vpack_cpu.py \
+            packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
-            packages/fast-search/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
-            packages/fast-search/tests/test_vpack_osq_cpu.py \
-            packages/fast-search/tests/test_vpack_ivf_steal_promotions_cpu.py \
-            packages/fast-search/tests/test_vpack_adaptive_rescore_cpu.py
+            packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
+            packages/fast-shared/tests/test_vpack_osq_cpu.py \
+            packages/fast-shared/tests/test_vpack_ivf_steal_promotions_cpu.py \
+            packages/fast-shared/tests/test_vpack_adaptive_rescore_cpu.py
 
       - name: Native AVX-512 tier matrix + QEMU auto-downgrade verification
         run: |

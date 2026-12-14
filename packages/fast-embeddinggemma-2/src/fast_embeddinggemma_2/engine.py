@@ -18,9 +18,9 @@ except ImportError:  # pragma: no cover - pure-CPU Linux x86_64 environments
     mx = None  # type: ignore[assignment]
 import numpy as np
 from fast_shared.bench import apply_safe_wired_limit, clear_mlx_arena, restore_wired_limit
-from fast_search.backends.cpu import CpuBackendMode
+from fast_shared.cpu_kernels import CpuBackendMode
 from fast_shared.embeddings import resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
-from fast_search.index import (
+from fast_shared.retrieval_index import (
     EMB2_Q512_QR_VECTOR_SPACE,
     CompactRetrievalIndex,
     CompressedCodec,
@@ -2058,7 +2058,7 @@ class FastEmbeddingGemma2:
             if sub_chunk_chars is not None and not isinstance(corpus, np.ndarray) and corpus:
                 if not isinstance(corpus[0], str):
                     raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
-                from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+                from fast_shared.hybrid_retrieval import encode_contextual_subchunks  # noqa: PLC0415
 
                 vecs_768, eff_offsets = encode_contextual_subchunks(
                     self,
@@ -2121,7 +2121,7 @@ class FastEmbeddingGemma2:
         if sub_chunk_chars is not None and not isinstance(corpus, np.ndarray) and corpus:
             if not isinstance(corpus[0], str):
                 raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
-            from fast_search.hybrid import build_contextual_subchunk_index
+            from fast_shared.hybrid_retrieval import build_contextual_subchunk_index
 
             return build_contextual_subchunk_index(
                 self,
@@ -2188,7 +2188,7 @@ class FastEmbeddingGemma2:
         vector_space: Emb2VectorSpace = "auto",
     ) -> Any:
         """Build a `.vpack v3` `CompressedVPackIndex` (defaults to lossless `emb2_q512_qr_v1` at 512d + `l5_r4` `dg_55_75`; `fs-pr2h`, `fs-8sy6`, `fs-rpto`, `fs-mlla`)."""
-        from fast_search.vpack import (  # noqa: PLC0415
+        from fast_shared.vpack_compressed import (  # noqa: PLC0415
             _resolve_l5_compand_mode_for_codec,
             validate_v3_codec,
         )
@@ -2227,7 +2227,7 @@ class FastEmbeddingGemma2:
                     raise ValueError(
                         f"build_compressed_index(..., vector_space='q512_qr') with ndarray input requires "
                         f"768D EmbeddingGemma-2 vectors, got shape {corpus.shape}. Pass raw texts, 768D "
-                        f"embeddings, or call fast_search.index.build_compressed_index("
+                        f"embeddings, or call fast_shared.retrieval_index.build_compressed_index("
                         f"vecs_512, vector_space={EMB2_Q512_QR_VECTOR_SPACE!r}) for pre-projected Q_512 vectors."
                     )
                 vecs = qr.project_768_to_512(corpus)
@@ -2261,7 +2261,7 @@ class FastEmbeddingGemma2:
             if sub_chunk_chars is not None and corpus:
                 if not isinstance(corpus[0], str):
                     raise TypeError("sub_chunk_chars requires a sequence of raw document strings")
-                from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+                from fast_shared.hybrid_retrieval import encode_contextual_subchunks  # noqa: PLC0415
 
                 raw_vecs, eff_offsets = encode_contextual_subchunks(
                     self,
@@ -2522,7 +2522,7 @@ class FastEmbeddingGemma2:
                 tdim = _resolve_compressed_target_dim(int(corpus.shape[1]), is_mrl_trained=bool(self.is_mrl_trained), mrl_dim=mrl_dim)
                 vecs = truncate_and_normalize(corpus.astype(np.float32, copy=False), tdim) if tdim < corpus.shape[1] else np.ascontiguousarray(corpus, dtype=np.float32)
         elif sub_chunk_chars is not None and corpus:
-            from fast_search.hybrid import encode_contextual_subchunks  # noqa: PLC0415
+            from fast_shared.hybrid_retrieval import encode_contextual_subchunks  # noqa: PLC0415
 
             enc_dim = EMBED_DIM if qr is not None else inferred_target_dim
             raw_vecs, eff_offsets = encode_contextual_subchunks(

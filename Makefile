@@ -5,9 +5,8 @@ NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-em
 
 GATEWAY_WORKER_TEST := packages/fast-shared/tests/test_gateway_worker_live_hw.py
 SHARED_NO_MLX_TESTS := packages/fast-shared/tests/test_reapo_suites_cpu.py \
-	packages/fast-search/tests/test_retrieval_fp16_rerank_cpu.py \
-	packages/fast-search/tests/test_potas_retrieval_wiring_cpu.py \
-	packages/fast-search/tests/test_fast_search_isolation_cpu.py
+	packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py \
+	packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py
 
 .PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw test-gateway-worker bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
 
@@ -43,7 +42,6 @@ FAST_IR_GUARD ?= $(shell if [ -x .venv/bin/fast-ir-guard ]; then echo .venv/bin/
 
 guard:
 	$(FAST_IR_GUARD) --strict-bool-mask --coreml \
-		packages/fast-search/src packages/fast-search/tests \
 		packages/fast-shared/src packages/fast-shared/tests \
 		packages/fast-shared/skills/apple-silicon-ml-optimizer/scripts \
 		packages/fast-bge-small/src packages/fast-bge-small/tests packages/fast-bge-small/scripts \
@@ -114,16 +112,16 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_proud_oas_cpu.py \
 		packages/fast-decision-models/tests/test_oas_woodbury_router_cpu.py \
 		packages/fast-shared/tests/test_vpack_l5_compand_cpu.py \
-		packages/fast-search/tests/test_vpack_l5_qtiled_cpu.py \
+		packages/fast-shared/tests/test_vpack_l5_qtiled_cpu.py \
 		packages/fast-shared/tests/test_fs_fecx_cpu.py \
-		packages/fast-search/tests/test_cpu_vqtbl_vpack_cpu.py \
-		packages/fast-search/tests/test_fp16_fp32_topk_cpu.py \
-		packages/fast-search/tests/test_linux_x64_multi_isa_cpu.py \
-		packages/fast-search/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
-		packages/fast-search/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
-		packages/fast-search/tests/test_vpack_osq_cpu.py \
-		packages/fast-search/tests/test_vpack_ivf_steal_promotions_cpu.py \
-		packages/fast-search/tests/test_vpack_adaptive_rescore_cpu.py \
+		packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
+		packages/fast-shared/tests/test_fp16_fp32_topk_cpu.py \
+		packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
+		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
+		packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
+		packages/fast-shared/tests/test_vpack_osq_cpu.py \
+		packages/fast-shared/tests/test_vpack_ivf_steal_promotions_cpu.py \
+		packages/fast-shared/tests/test_vpack_adaptive_rescore_cpu.py \
 		packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
 		packages/fast-shared/tests/test_gpu_queue_cpu.py \
 		packages/fast-shared/tests/test_worker_hooks_and_parity_cpu.py \
@@ -153,7 +151,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_vpack_engine_wiring_cpu.py \
 		packages/fast-shared/tests/test_vpack_dc_maxsim_cpu.py \
 		packages/fast-shared/tests/test_vpack_v3_cpu.py \
-		packages/fast-search/tests/test_maxsim_fastscan_codecs_cpu.py \
+		packages/fast-shared/tests/test_maxsim_fastscan_codecs_cpu.py \
 		packages/fast-shared/tests/test_fs_76s4_maxsim_4bq_fp16_siftmax_cpu.py \
 		packages/fast-shared/tests/test_wave4_moe_qmv_mixed_cpu.py \
 		packages/fast-shared/tests/test_wave5_gptq_fp16_scales_cpu.py \
@@ -208,7 +206,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_mesc_pruner_cpu.py \
 		packages/fast-shared/tests/test_mol_rms_norm_bf16_cpu.py \
 		packages/fast-shared/tests/test_multimodal_server_and_pipeline_cpu.py \
-		packages/fast-search/tests/test_potas_cpu.py \
+		packages/fast-shared/tests/test_potas_cpu.py \
 		packages/fast-shared/tests/test_rht128_state_codec_cpu.py \
 		packages/fast-shared/tests/test_spill_guard_cpu.py \
 		packages/fast-shared/tests/test_statetier_pfxs_cpu.py \
@@ -450,7 +448,7 @@ test-gateway-worker:
 test-hw: hw-check
 	$(PYTHON) -m pytest -v $(SHARED_NO_MLX_TESTS)
 	$(PYTHON) -m pytest -v packages/fast-shared/tests $(addprefix --ignore=,$(SHARED_NO_MLX_TESTS) $(GATEWAY_WORKER_TEST))
-	@for pkg in fast-search fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
+	@for pkg in fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
 		echo "==> Running full pytest suite for packages/$$pkg"; \
 		$(PYTHON) -m pytest -v packages/$$pkg/tests || exit 1; \
 	done

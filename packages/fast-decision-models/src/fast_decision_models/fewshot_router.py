@@ -7,7 +7,7 @@ Scope separation:
     1. Tier-0 OCR/encoding hygiene pre-filter (``check_text_hygiene``) rejecting empty/tiny stubs,
        replacement-character spikes, non-printable/PUA/control bytes, mojibake, extreme symbol soup,
        and fragmented vertical OCR as ``unusable_ocr`` BEFORE embedding or prototype construction.
-    2. 512d Matryoshka-truncated symmetric INT8 class centroids (via ``fast_search.index``)
+    2. 512d Matryoshka-truncated symmetric INT8 class centroids (via ``fast_shared.retrieval_index``)
        with pooled shrunk diagonal/full covariance Mahalanobis precision.
     3. Multi-signal out-of-scope detector combining ``max_cosine``, ``top1 - top2`` ``margin``,
        ``T * logsumexp(logits / T)`` ``energy``, and ``mahalanobis_dist`` in a balanced, prior-shift
@@ -43,7 +43,7 @@ from fast_shared.croq import (
     raw_lac_to_smooth_q,
     smooth_lac_to_raw_q,
 )
-from fast_search.index import (
+from fast_shared.retrieval_index import (
     _int8_dot_scores,
     dequantize_int8_symmetric,
     quantize_int8_symmetric,

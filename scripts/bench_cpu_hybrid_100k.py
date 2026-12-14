@@ -45,7 +45,7 @@ from fast_shared import (  # noqa: E402
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_score_maxsim_fastscan,
 )
-from fast_search.vpack import maxsim_aggregate_cpu, prepare_queries_cpu  # noqa: E402
+from fast_shared.vpack_compressed import maxsim_aggregate_cpu, prepare_queries_cpu  # noqa: E402
 
 SCHEMA_VERSION = 1
 VALID_CPU_BACKENDS: tuple[str, ...] = ("portable_cpp", "auto", "neon", "avx2", "avx512", "all")

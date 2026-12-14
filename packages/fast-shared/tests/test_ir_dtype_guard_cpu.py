@@ -273,7 +273,6 @@ def test_clean_pass_on_fast_repos() -> None:
             "float16",
         ),
         ("fast-pplx", WORK_ROOT / "fast-pplx" / "src" / "fast_pplx", None),
-        ("fast-search", WORK_ROOT / "fast-search" / "src" / "fast_search", None),
     )
     for label, src_dir, act_dtype in sibling_targets:
         if not src_dir.exists():

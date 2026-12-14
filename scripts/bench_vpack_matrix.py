@@ -72,8 +72,8 @@ def arguments(parser):
 
 
 def domains(args, vp):
-    from fast_search.backends.cpu import VALID_CPU_BACKEND_MODES
-    from fast_search.vpack import VALID_VPACK_V3_CODECS
+    from fast_shared.cpu_kernels import VALID_CPU_BACKEND_MODES
+    from fast_shared.vpack_compressed import VALID_VPACK_V3_CODECS
 
     families = list(FAMILIES)
     if args.data_dir:
@@ -458,10 +458,10 @@ def load_real(folder):
 
 @contextmanager
 def index_for(data, b, metal, *, need_sigma: bool = False):
-    from fast_search.codecs.osq import OsqIndex
+    from fast_shared._vpack_osq import OsqIndex
     from fast_shared.refspec_bridge import CompactRetrievalSemanticIndex, write_vpack
-    from fast_search.vpack import CompressedVPackIndex, write_vpack_v3
-    from fast_search.ivf import IVFPQ4DIndex, IVFMaxSimIndex
+    from fast_shared.vpack_compressed import CompressedVPackIndex, write_vpack_v3
+    from fast_shared.vpack_ivf import IVFPQ4DIndex, IVFMaxSimIndex
 
     family = b["family"]
     if b["codec"] in OSQ:
@@ -536,7 +536,7 @@ def index_for(data, b, metal, *, need_sigma: bool = False):
         return
     idx = CompressedVPackIndex.build(data.docs, **opts)
     if family == "hybrid":
-        from fast_search.hybrid import BM25Index
+        from fast_shared.hybrid_retrieval import BM25Index
 
         text = BM25Index(
             [f"topic{v} document{i}" for i, v in enumerate(data.labels)],
@@ -549,7 +549,7 @@ def index_for(data, b, metal, *, need_sigma: bool = False):
 
 
 def prepare(data, index, b, c, metal, mask):
-    from fast_search.index import pack_allow_bitset
+    from fast_shared.retrieval_index import pack_allow_bitset
 
     family = b["family"]
     k = c["k"]
@@ -618,7 +618,7 @@ def prepare(data, index, b, c, metal, mask):
             **extra,
         )[::-1]
     if family == "hybrid":
-        from fast_search.hybrid import HybridRetrievalPipeline
+        from fast_shared.hybrid_retrieval import HybridRetrievalPipeline
 
         pipeline = HybridRetrievalPipeline(
             dense_index=index[0],
@@ -734,8 +734,8 @@ def measure(data, index, b, c, metal, repeats):
 
 
 def run(args, vp):
-    from fast_search.backends import cpu as cpu_kernels
-    from fast_search.vpack import metal_available
+    from fast_shared import cpu_kernels
+    from fast_shared.vpack_compressed import metal_available
 
     start = perf_counter()
     grid, overrides = domains(args, vp)

@@ -43,7 +43,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
-from fast_search.backends.cpu import (
+from fast_shared.cpu_kernels import (
     _compiler_fingerprint,
     _default_cache_dir,
     _find_cxx_compiler,
