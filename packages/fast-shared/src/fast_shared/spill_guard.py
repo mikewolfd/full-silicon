@@ -1461,11 +1461,12 @@ def check_registry_coverage(
     reg = set(MODULE_COLLECTORS.keys() if registered_modules is None else registered_modules)
     # These private codec builders are captured by the public vpack collector.
     # List them explicitly so newly added modules still require registration.
-    if "fast_shared.vpack_compressed" in reg:
+    if "fast_search.vpack" in reg:
         reg.update(
-            f"fast_shared._vpack_{codec}"
-            for codec in ("e8", "e8_encode_metal", "grouped9", "gw1b", "l5", "packed10", "pq4d")
+            f"fast_search.codecs.{codec}"
+            for codec in ("e8", "e8_metal", "grouped9", "gw1b", "l5", "packed10", "pq4d")
         )
+        reg.add("fast_search.backends.ivf_metal")
     return sorted(m for m in discovered if m not in reg)
 
 
@@ -2818,8 +2819,8 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
     )
 
 
-def _collect_fast_shared_topk_metal(ctx: _CollectorCtx) -> None:
-    from fast_shared import topk_metal as tm
+def _collect_fast_search_metal_topk(ctx: _CollectorCtx) -> None:
+    from fast_search.backends import metal_topk as tm
 
     for stable in (False, True):
         ctx.capture_one(
@@ -3310,8 +3311,8 @@ def _collect_fast_shared_roofline(ctx: _CollectorCtx) -> None:
     )
 
 
-def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
-    from fast_shared import vpack_compressed as vp
+def _collect_fast_search_vpack(ctx: _CollectorCtx) -> None:
+    from fast_search import vpack as vp
 
     vp_ov = {
         "q": "const device float*",
@@ -3416,8 +3417,8 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
             "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
         },
     )
-    from fast_shared import _vpack_e8_encode_metal as fused_e8
-    from fast_shared import _vpack_grouped9 as grouped9
+    from fast_search.codecs import e8_metal as fused_e8
+    from fast_search.codecs import grouped9
 
     for exact in (False, True):
         inputs = {"exponent": "const device float*"} if exact else {
@@ -4582,8 +4583,8 @@ MODULE_COLLECTORS: dict[str, tuple[str, ModuleCollector]] = {
     "fast_shared.qsa_indexer_32b": ("fast-shared", _collect_fast_shared_qsa_indexer_32b),
     "fast_shared.roofline": ("fast-shared", _collect_fast_shared_roofline),
     "fast_shared.subspace_adapter": ("fast-shared", _collect_fast_shared_subspace_adapter),
-    "fast_shared.topk_metal": ("fast-shared", _collect_fast_shared_topk_metal),
-    "fast_shared.vpack_compressed": ("fast-shared", _collect_fast_shared_vpack_compressed),
+    "fast_search.backends.metal_topk": ("fast-search", _collect_fast_search_metal_topk),
+    "fast_search.vpack": ("fast-search", _collect_fast_search_vpack),
     "fast_shared.weighted_cvp": ("fast-shared", _collect_fast_shared_weighted_cvp),
     "fast_shared.xor_trellis_metal": ("fast-shared", _collect_fast_shared_xor_trellis_metal),
 }

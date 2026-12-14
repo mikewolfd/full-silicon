@@ -111,9 +111,9 @@ def _import_loomkv_codec() -> Any | None:
     """Lazily import `fast_shared.cpu_kernels` without introducing top-level MLX/NumPy imports."""
     try:
         if __package__:
-            from . import cpu_kernels as ck
+            from . import _llm_cpu_kernels as ck
         else:
-            import fast_shared.cpu_kernels as ck
+            import fast_shared._llm_cpu_kernels as ck
     except Exception:
         return None
     return ck

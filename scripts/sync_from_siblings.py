@@ -19,7 +19,7 @@ PACKAGES: tuple[str, ...] = (
     "fast-gemma4",
     "fast-decision-models",
 )
-MONOREPO_ONLY_PACKAGES: tuple[str, ...] = ("fast-pplx", "fast-qwen3", "fast-ocr", "fast-worker")
+MONOREPO_ONLY_PACKAGES: tuple[str, ...] = ("fast-pplx", "fast-qwen3", "fast-ocr", "fast-search", "fast-worker")
 
 # These validators and profiling instructions belong to the monorepo. A sibling
 # checkout may lack them entirely or contain an older, incompatible version.

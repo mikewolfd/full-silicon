@@ -1099,12 +1099,12 @@ def run_quick_settings_validator(
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import retrieval_index as ri  # noqa: PLC0415
     from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
-    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+    from fast_search.vpack import (  # noqa: PLC0415
         CompressedVPackIndex,
         prepare_queries_cpu,
         quantize_query_4bit_planes_cpu,
     )
-    from fast_shared.vpack_ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
+    from fast_search.ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
 
     host = detect_host_metadata()
     isa = ck.detect_cpu_isa(refresh=False)
@@ -2705,8 +2705,8 @@ def run_vpack_benchmarks(
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import retrieval_index as ri  # noqa: PLC0415
     from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
-    from fast_shared.vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
-    from fast_shared.vpack_ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
+    from fast_search.vpack import CompressedVPackIndex  # noqa: PLC0415
+    from fast_search.ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
 
     host = detect_host_metadata()
     eff_threads = int(threads) if int(threads) > 0 else default_matched_threads(host)
@@ -5064,8 +5064,8 @@ def build_local_vpack_arm(
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import retrieval_index as ri  # noqa: PLC0415
     from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
-    from fast_shared.vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
-    from fast_shared.vpack_ivf import IVFPQ4DIndex  # noqa: PLC0415
+    from fast_search.vpack import CompressedVPackIndex  # noqa: PLC0415
+    from fast_search.ivf import IVFPQ4DIndex  # noqa: PLC0415
 
     eff_threads = int(threads) if int(threads) > 0 else default_matched_threads()
     eff_be = ck.resolve_cpu_backend(parsed["backend"])  # type: ignore[arg-type]

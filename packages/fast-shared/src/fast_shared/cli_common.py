@@ -542,7 +542,7 @@ def add_search_arguments(
 
 def run_index_command(args: argparse.Namespace, make_engine: Callable[[argparse.Namespace], Any]) -> int:
     from pathlib import Path
-    from .retrieval_index import save_compressed_index, save_ivf_index
+    from fast_search.index import save_compressed_index, save_ivf_index
 
     texts, doc_ids, titles = _load_corpus_input(
         args.input,
@@ -579,7 +579,7 @@ def run_index_command(args: argparse.Namespace, make_engine: Callable[[argparse.
                 "elapsed_s": round(time.perf_counter() - t0, 3),
             }
         else:
-            from .retrieval_index import L5_R4_DEFAULT_COMPAND_MODE  # noqa: PLC0415
+            from fast_search.index import L5_R4_DEFAULT_COMPAND_MODE  # noqa: PLC0415
 
             raw_l5_cm = getattr(args, "l5_compand_mode", None)
             if raw_l5_cm is None:
@@ -653,8 +653,8 @@ def run_search_command(
     reranker: Any | None = None,
 ) -> int:
     from pathlib import Path
-    from .hybrid_retrieval import BM25Index, GenRMRerankFusion, HybridRetrievalPipeline
-    from .retrieval_index import open_compressed_index, open_ivf_index
+    from fast_search.hybrid import BM25Index, GenRMRerankFusion, HybridRetrievalPipeline
+    from fast_search.index import open_compressed_index, open_ivf_index
 
     queries = list(args.queries)
     if args.stdin:
@@ -669,7 +669,7 @@ def run_search_command(
     neg_agg = str(getattr(args, "neg_agg", "sum") or "sum")
     has_dc_cli = bool(neg_queries) or (type(neg_weight) not in (int, float) or neg_weight != 1.0) or (neg_agg != "sum")
     if has_dc_cli:
-        from .vpack_compressed import _validate_neg_weight, validate_dc_neg_agg  # noqa: PLC0415
+        from fast_search.vpack import _validate_neg_weight, validate_dc_neg_agg  # noqa: PLC0415
 
         neg_weight = _validate_neg_weight(neg_weight)
         neg_agg = validate_dc_neg_agg(neg_agg)

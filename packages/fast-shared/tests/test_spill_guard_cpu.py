@@ -992,7 +992,7 @@ def test_live_scan_core_zero_spill_modules_and_cli_baseline(tmp_path: Path) -> N
         "fast_shared.gdn_kernels",
         "fast_shared.l5_d8",
         "fast_shared.moe_router_metal",
-        "fast_shared.topk_metal",
+        "fast_search.backends.metal_topk",
     ]
     specs = sg.collect_repo_kernels(REPO_ROOT, modules=core_zero_modules)
     assert len(specs) >= 15
