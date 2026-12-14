@@ -35,6 +35,9 @@ class VPackProfile:
     answer: bool = False
     min_cosine: float | None = None
     min_lead: float | None = None
+    pca_dim: int | None = None
+    rot_mode: int | None = None
+    quant_mode: int = 0
 
     def build(self, vectors, **options):
         """Build an in-memory index. IVF trains on the same prefix used by the profile sweep."""
@@ -47,6 +50,12 @@ class VPackProfile:
             from fast_search.codecs.osq import OsqIndex
 
             options.setdefault("include_rerank_fp16", self.precision != "none")
+            if self.pca_dim is not None:
+                options.setdefault("pca_dim", self.pca_dim)
+            if self.rot_mode is not None:
+                options.setdefault("rot_mode", self.rot_mode)
+            if self.quant_mode != 0:
+                options.setdefault("quant_mode", self.quant_mode)
             return OsqIndex.build(vectors, codec=self.codec, **options)
         if self.codec in ("metal_ivf_gw1b", "metal_ivf_pq4d"):
             from fast_search.backends.ivf_metal import MetalIVFIndex
@@ -243,7 +252,21 @@ class VPackProfile:
         if self.codec == "sparse_fssp":
             raise ValueError("Use SparseInvertedIndex.save(path) / open_sparse_index(path) for .fssp sparse indexes")
         if self.codec in ("osq_2b", "osq_4b"):
-            raise ValueError("OSQ codecs build an in-memory OsqIndex; use write_vpack(..., mode='binary_i8') for .vpack v2 files")
+            kw: dict[str, Any] = {
+                "mode": self.codec,
+                "include_rerank_fp16": self.precision != "none",
+                "default_rerank_top_r": self.depth,
+                "use_metal": False,
+            }
+            if self.precision != "none":
+                kw["rerank_precision"] = self.precision
+            if self.pca_dim is not None:
+                kw["pca_dim"] = self.pca_dim
+            if self.rot_mode is not None:
+                kw["rot_mode"] = self.rot_mode
+            if self.quant_mode != 0:
+                kw["quant_mode"] = self.quant_mode
+            return kw
         if self.codec in ("metal_ivf_gw1b", "metal_ivf_pq4d"):
             raise ValueError("MetalIVFIndex is an in-memory GPU IVF index; use save_ivf_index for CPU IVF")
         if self.codec == "ivf_pq4d":
@@ -283,6 +306,16 @@ _BASE = {
     ),
     # Packed10 minimized Zstd transfer on the BGE Small record benchmark.
     "web_search": VPackProfile(384, precision="packed10", hybrid=True, use_metal="auto"),
+    # Fused global PCA-192 + Paley H_12 + wire-aligned 2-nibble OSQ-4b (`fs-mkbo`): 4.3x smaller wire & 5.2x less RAM vs Packed10.
+    "web_search_v2": VPackProfile(
+        10,
+        "osq_4b",
+        "none",
+        hybrid=True,
+        pca_dim=192,
+        rot_mode=4,
+        quant_mode=0,
+    ),
     "bulk": VPackProfile(48, batch=256),
     # Pure-CPU zero-rerank OSQ-4b cuts 100K offline footprint 2.26x (51.6 MB vs 116.6 MB binary_i8) at >=95.5% recall.
     "offline": VPackProfile(10, "osq_4b", "none"),

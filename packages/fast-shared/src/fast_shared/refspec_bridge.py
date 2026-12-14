@@ -44,8 +44,8 @@ from urllib.parse import quote
 import numpy as np
 
 from .embeddings import accepts_kwarg, truncate_and_normalize
+from fast_search.codecs.common import VALID_VPACK_V3_CODECS as _VPACK_V3_CODECS
 from fast_search.index import (
-    VALID_COMPRESSED_CODECS as _VPACK_V3_CODECS,
     VALID_INDEX_MODES,
     VALID_WINDOW_AGGS,
     CompactRetrievalIndex,
@@ -2428,6 +2428,11 @@ def write_vpack(
     pq_iters: int = 12,
     e8_fused_encode: bool = False,
     use_metal: bool | None = None,
+    pca_dim: int | None = None,
+    rot_mode: int | None = None,
+    quant_mode: int | None = None,
+    clip_sigma: float | None = None,
+    unbiased: bool | None = None,
 ) -> str:
     """Write a `.vpack` binary sidecar (`schemaVersion="2"` for v2 modes, `"3"` for v3 codecs).
 
@@ -2455,6 +2460,11 @@ def write_vpack(
             pack_id=pack_id,
             use_metal=use_metal,
             e8_fused_encode=e8_fused_encode,
+            pca_dim=pca_dim,
+            rot_mode=rot_mode,
+            quant_mode=quant_mode,
+            clip_sigma=clip_sigma,
+            unbiased=unbiased,
         )
 
     if mode not in _VPACK_V2_MODES:
@@ -2472,6 +2482,8 @@ def write_vpack(
         raise ValueError("e8_fused_encode requires mode=e8_2b")
     if doc_offsets is not None:
         raise ValueError("vpack v2 modes do not support ragged doc_offsets; use a v3 codec")
+    if any(v is not None for v in (pca_dim, rot_mode, quant_mode, clip_sigma, unbiased)):
+        raise ValueError("pca_dim, rot_mode, quant_mode, clip_sigma, and unbiased require a v3 OSQ codec")
 
     target = Path(out_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
