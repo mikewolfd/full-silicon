@@ -793,12 +793,12 @@ def test_l5_r4_and_e8_2b_vpack_v3_end_to_end_mmap_q32_and_guards(tmp_path: Path)
                     q_rot, q_const, idx.codes_u32, idx.scale_bias_f16, compand_mode=cm, use_fastscan=False
                 )
 
-            sc = idx.score_dense(qs, use_metal=False)
+            sc = idx.score_dense(qs, use_metal=False, query_cone_proj="off")
             assert sc.shape == (32, n_vecs)
             assert float(np.max(np.abs(sc - ref))) <= 2e-5
 
             # Unfiltered Top-K search_dense (takes fused C++ FastScan Top-K path)
-            ti, ts = idx.search_dense(qs, k=10, use_metal=False)
+            ti, ts = idx.search_dense(qs, k=10, use_metal=False, query_cone_proj="off")
             for qi in range(32):
                 exp = np.lexsort((np.arange(n_vecs, dtype=np.int32), -ref[qi]))[:10]
                 assert float(np.max(np.abs(ts[qi] - ref[qi, exp]))) <= 2e-5
@@ -808,7 +808,7 @@ def test_l5_r4_and_e8_2b_vpack_v3_end_to_end_mmap_q32_and_guards(tmp_path: Path)
             dense_mask[::2] = True
             dense_mask[1::3] = True
             allowed_ids = np.flatnonzero(dense_mask).astype(np.int32)
-            ti_f, ts_f = idx.search_dense(qs, k=8, allow_mask=dense_mask, use_metal=False)
+            ti_f, ts_f = idx.search_dense(qs, k=8, allow_mask=dense_mask, use_metal=False, query_cone_proj="off")
             for qi in range(32):
                 assert set(ti_f[qi].tolist()).issubset(set(allowed_ids.tolist()))
                 exp_f = allowed_ids[np.lexsort((allowed_ids, -ref[qi, allowed_ids]))[:8]]
@@ -909,7 +909,9 @@ def test_vpack_filtered_dense_in_scan_bitset_over_2048_with_and_without_rerank(
                 return _orig(*args, **kwargs)
 
             monkeypatch.setattr(vc, fn_name, _spy)
-            ti, ts = idx.search_dense(qs, k=12, rerank_top_r=48, allow_mask=allow_mask, use_metal=False)
+            ti, ts = idx.search_dense(
+                qs, k=12, rerank_top_r=48, allow_mask=allow_mask, use_metal=False, query_cone_proj="off"
+            )
             monkeypatch.setattr(vc, fn_name, orig_fn)
 
             assert calls == [True], f"Expected C++ in-scan allow_bitset path for {codec} rr={include_rr}"

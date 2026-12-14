@@ -112,6 +112,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
 		packages/fast-shared/tests/test_bm25_maxscore_and_mmap_text_cpu.py \
 		packages/fast-shared/tests/test_vpack_osq_cpu.py \
+		packages/fast-shared/tests/test_vpack_query_cone_proj_cpu.py \
 		packages/fast-shared/tests/test_vpack_ivf_steal_promotions_cpu.py \
 		packages/fast-shared/tests/test_vpack_adaptive_rescore_cpu.py \
 		packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \

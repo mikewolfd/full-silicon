@@ -92,6 +92,8 @@ from .retrieval_index import (
 from ._vpack_common import (  # noqa: F401
     DCNegAgg,
     DEFAULT_FWHT_SEED,
+    QueryConeProjMode,
+    VALID_QUERY_CONE_PROJ_MODES,
     VPackV3Codec,
     VALID_VPACK_V3_CODECS,
     _MAXSIM_METAL_SCRATCH_CAP_BYTES,
@@ -112,6 +114,8 @@ from ._vpack_common import (  # noqa: F401
     _pad_q32_mx,
     _resolve_use_metal,
     _try_import_mlx,
+    apply_query_cone_scale_cpu,
+    compute_query_cone_proj_cpu,
     fwht128x2,
     fwht128x2_inverse,
     fwht128x2_mlx,
@@ -121,6 +125,7 @@ from ._vpack_common import (  # noqa: F401
     pack_sign_bits_u32,
     pack_sign_bits_u32_mlx,
     unpack_sign_bits_u32,
+    validate_query_cone_proj,
     validate_v3_dim,
 )
 from ._vpack_e8 import (  # noqa: F401
@@ -620,23 +625,61 @@ def _mk_tmp_path(directory: Path, prefix: str, suffix: str = ".tmp") -> Path:
     return Path(raw_name)
 
 
+def _rotate_query_cone_cpu(
+    q_f32: np.ndarray,
+    mu_f32: np.ndarray,
+    r1_f32: np.ndarray,
+    r2_f32: np.ndarray,
+    *,
+    query_cone_proj: QueryConeProjMode = "auto",
+    mu_n2: float | None = None,
+    need_q_sq: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Rotate normalized queries with optional zero-byte `alpha*(q)` orthogonal cone projection (`fs-1e93`)."""
+    mode = validate_query_cone_proj(query_cone_proj)
+    q2 = np.asarray(q_f32, dtype=np.float32)
+    if q2.ndim == 1:
+        q2 = q2[None, :]
+    q_scaled, q_const_ovr, a_safe, active, any_active = compute_query_cone_proj_cpu(
+        q2, mu_f32, query_cone_proj=mode, mu_n2=mu_n2
+    )
+    if not any_active:
+        q_c = q2 - mu_f32[None, :]
+        q_rot = fwht128x2(q_c, r1_f32, r2_f32)
+        q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32)
+        q_raw_sq = (q2 * q2).sum(axis=-1, dtype=np.float32)
+        # Select the offset before subtracting, avoiding a second copy of
+        # the same float32 norm calculation for zero and nonzero queries.
+        offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
+        q_const = (offset - np.float32(0.5) * q_sq).astype(np.float32)
+        return q_rot, q_sq, q_const, a_safe, False
+
+    assert q_const_ovr is not None
+    q_c = q_scaled - mu_f32[None, :]
+    q_rot = fwht128x2(q_c, r1_f32, r2_f32)
+    if bool(active.all()):
+        q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32) if need_q_sq else np.empty((0,), dtype=np.float32)
+        q_const = q_const_ovr
+    else:
+        q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32)
+        q_raw_sq = (q2 * q2).sum(axis=-1, dtype=np.float32)
+        offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
+        q_const_stock = (offset - np.float32(0.5) * q_sq).astype(np.float32)
+        q_const = np.where(active, q_const_ovr, q_const_stock).astype(np.float32)
+    return q_rot, q_sq, q_const, a_safe, True
+
+
 def _rotate_query_cpu(
     q_f32: np.ndarray,
     mu_f32: np.ndarray,
     r1_f32: np.ndarray,
     r2_f32: np.ndarray,
+    *,
+    query_cone_proj: QueryConeProjMode = "off",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    q2 = np.asarray(q_f32, dtype=np.float32)
-    if q2.ndim == 1:
-        q2 = q2[None, :]
-    q_c = q2 - mu_f32[None, :]
-    q_rot = fwht128x2(q_c, r1_f32, r2_f32)
-    q_sq = (q_c * q_c).sum(axis=-1, dtype=np.float32)
-    q_raw_sq = (q2 * q2).sum(axis=-1, dtype=np.float32)
-    # Select the offset before subtracting, avoiding a second copy of
-    # the same float32 norm calculation for zero and nonzero queries.
-    offset = np.where(q_raw_sq < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
-    q_const = offset - np.float32(0.5) * q_sq
+    q_rot, q_sq, q_const, _, _ = _rotate_query_cone_cpu(
+        q_f32, mu_f32, r1_f32, r2_f32, query_cone_proj=query_cone_proj
+    )
     return q_rot, q_sq, q_const
 
 
@@ -645,10 +688,27 @@ def prepare_queries_cpu(
     mu_f32: np.ndarray,
     r1_f32: np.ndarray,
     r2_f32: np.ndarray,
+    *,
+    query_cone_proj: QueryConeProjMode = "off",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Center, 2-pass FWHT rotate, sign-pack, and compute sphere constants on CPU."""
-    q_rot, q_sq, q_const = _rotate_query_cpu(q_f32, mu_f32, r1_f32, r2_f32)
+    q_rot, q_sq, q_const = _rotate_query_cpu(
+        q_f32, mu_f32, r1_f32, r2_f32, query_cone_proj=query_cone_proj
+    )
     return q_rot, pack_sign_bits_u32(q_rot), np.sqrt(q_sq), q_const
+
+
+def _override_q_const_metal(
+    mx: Any,
+    q_const: Any,
+    q_const_override: Any | None,
+    cone_active_mx: Any | None,
+) -> Any:
+    if q_const_override is None:
+        return q_const
+    if cone_active_mx is None:
+        return q_const_override
+    return mx.where(cone_active_mx, q_const_override, q_const)
 
 
 def _build_siftmax_tables_cpu(
@@ -2746,6 +2806,7 @@ class CompressedVPackIndex:
         self.rerank_grouped9 = None
         self.sigma_u8 = None
         self.sigma_scale = 0.0
+        self._mu_n2_key = None
 
     @classmethod
     def build(
@@ -3352,6 +3413,7 @@ class CompressedVPackIndex:
         self._maxsim_sigma_cache = None
         self.sigma_u8 = None
         self.sigma_scale = 0.0
+        self._mu_n2_key = None
         self._mlx_cache.clear()
         return n_new
 
@@ -3397,9 +3459,54 @@ class CompressedVPackIndex:
             q = q[None, :]
         if q.ndim != 2 or int(q.shape[1]) != self.dim:
             raise ValueError(f"Expected query shape [Q, {self.dim}] or [{self.dim}], got {q.shape}")
+        if int(q.shape[0]) == 0:
+            return np.empty((0, self.dim), dtype=np.float32), was_1d
+        q_bad = ~np.all(np.isfinite(q), axis=-1)
+        if bool(np.any(q_bad)):
+            q_safe = np.where(q_bad[:, None], np.float32(0.0), q)
+            q_norm = l2_normalize_f32(q_safe)
+            q_norm[q_bad, :] = np.float32(np.nan)
+            return q_norm, was_1d
         return l2_normalize_f32(q), was_1d
 
-    def _score_l5_split_r512_metal(self, mx: Any, bufs: dict[str, Any], q_mx: Any) -> tuple[Any, Any]:
+    def _mu_n2(self) -> float:
+        mu = self.mu_f32
+        key = (id(mu), int(mu.ctypes.data), int(mu.size))
+        if getattr(self, "_mu_n2_key", None) != key:
+            self._mu_n2_f64 = float(np.dot(mu.astype(np.float64), mu.astype(np.float64)))
+            self._mu_n2_key = key
+        return self._mu_n2_f64
+
+    def _prepare_dense_cone_metal(
+        self,
+        mx: Any,
+        q2: np.ndarray,
+        *,
+        query_cone_proj: QueryConeProjMode,
+        q_orig_mx: Any | None = None,
+    ) -> tuple[Any, Any | None, Any | None, np.ndarray, bool]:
+        """Prepare Metal dense query inputs with optional `alpha*(q)` cone projection (`fs-1e93`)."""
+        q_scaled, q_const_ovr, a_safe, active, any_active = compute_query_cone_proj_cpu(
+            q2, self.mu_f32, query_cone_proj=query_cone_proj, mu_n2=self._mu_n2()
+        )
+        if not any_active:
+            q_in_mx = q_orig_mx if q_orig_mx is not None else mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
+            return q_in_mx, None, None, a_safe, False
+        assert q_const_ovr is not None
+        q_in_mx = mx.array(q_scaled, dtype=mx.float32)  # guard: allow-fp32
+        qc_ovr_mx = mx.array(q_const_ovr, dtype=mx.float32)  # guard: allow-fp32
+        act_mx = None if bool(active.all()) else mx.array(active, dtype=mx.bool_)
+        return q_in_mx, qc_ovr_mx, act_mx, a_safe, True
+
+    def _score_l5_split_r512_metal(
+        self,
+        mx: Any,
+        bufs: dict[str, Any],
+        q_mx: Any,
+        *,
+        q_const_override: Any | None = None,
+        cone_active_mx: Any | None = None,
+    ) -> tuple[Any, Any]:
         """Return global row IDs and full L5 scores for the single-query sign shortlist."""
         if "l5_sign_scan" not in bufs:
             words = self.dim // 32
@@ -3411,49 +3518,70 @@ class CompressedVPackIndex:
             bufs["l5_sign_scan"] = (signs, norms)
         signs, norms = bufs["l5_sign_scan"]
         rot, const = _q_center_fwht_rotate_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+        const = _override_q_const_metal(mx, const, q_const_override, cone_active_mx)
         planes, delta = quantize_query_4bit_planes_mlx(rot)
         coarse = gw1b_4bq_dense_batch_score_metal(planes, delta, const, signs, norms, self.dim)
         rows = _select_topk_indices_2d_metal(mx, coarse, 512, out_dtype=mx.uint32)
         scores = l5_r4_dense_batch_score_metal(rot, const, bufs["codes"][rows[0]], bufs["scale_bias"][rows[0]])
         return rows, scores
 
-    def _score_dense_stage1_metal(self, mx: Any, bufs: dict[str, Any], q_mx: Any, *, query_bits: int) -> Any:
+    def _score_dense_stage1_metal(
+        self,
+        mx: Any,
+        bufs: dict[str, Any],
+        q_mx: Any,
+        *,
+        query_bits: int,
+        q_const_override: Any | None = None,
+        cone_active_mx: Any | None = None,
+        cone_scale_mx: Any | None = None,
+    ) -> Any:
         """Single-graph Metal Stage-1 Dense scorer `[Q, N]` across all `.vpack v3` codecs (`fs-bxwc`, `fs-7v2y`, `fs-v1z4`)."""
         if self.codec == "gw1b_fwht":
             if query_bits == 1:
                 q_bits, q_norm, q_const = _q_center_fwht_signs_metal(
                     q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
                 )
-                return gw1b_dense_batch_score_metal(
+                q_const = _override_q_const_metal(mx, q_const, q_const_override, cone_active_mx)
+                sc = gw1b_dense_batch_score_metal(
                     q_bits, q_norm, q_const, bufs["codes"], bufs["norms"], self.dim
                 )
-            q_planes, q_delta, q_const = _q_center_fwht_4bq_metal(
-                q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
-            )
-            return gw1b_4bq_dense_batch_score_metal(
-                q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
-            )
-        q_rot, q_const = _q_center_fwht_rotate_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
-        if self.codec == "pq4d_c16":
-            return pq4d_c16_dense_batch_score_metal(
-                q_rot,
-                q_const,
-                bufs["codebook"],
-                bufs["cb_half_n2"],
-                bufs["codes"],
-                bufs.get("scale_bias"),
-            )
-        if self.codec == "l5_r4":
-            return l5_r4_dense_batch_score_metal(
-                q_rot,
-                q_const,
-                bufs["codes"],
-                bufs["scale_bias"],
-                compand_mode=self.l5_compand_mode,
-            )
-        if self.codec == "e8q_c4":
-            return e8q_c4_score_metal(mx, q_rot, q_const, bufs["codes"], bufs["scale_bias"], bufs["c4_roots"])
-        return e8_2b_dense_batch_score_metal(q_rot, q_const, bufs["codes"], bufs["scale_bias"])
+            else:
+                q_planes, q_delta, q_const = _q_center_fwht_4bq_metal(
+                    q_mx, bufs["mu"], bufs["r1"], bufs["r2"]
+                )
+                q_const = _override_q_const_metal(mx, q_const, q_const_override, cone_active_mx)
+                sc = gw1b_4bq_dense_batch_score_metal(
+                    q_planes, q_delta, q_const, bufs["codes"], bufs["norms"], self.dim
+                )
+        else:
+            q_rot, q_const = _q_center_fwht_rotate_metal(q_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+            q_const = _override_q_const_metal(mx, q_const, q_const_override, cone_active_mx)
+            if self.codec == "pq4d_c16":
+                sc = pq4d_c16_dense_batch_score_metal(
+                    q_rot,
+                    q_const,
+                    bufs["codebook"],
+                    bufs["cb_half_n2"],
+                    bufs["codes"],
+                    bufs.get("scale_bias"),
+                )
+            elif self.codec == "l5_r4":
+                sc = l5_r4_dense_batch_score_metal(
+                    q_rot,
+                    q_const,
+                    bufs["codes"],
+                    bufs["scale_bias"],
+                    compand_mode=self.l5_compand_mode,
+                )
+            elif self.codec == "e8q_c4":
+                sc = e8q_c4_score_metal(mx, q_rot, q_const, bufs["codes"], bufs["scale_bias"], bufs["c4_roots"])
+            else:
+                sc = e8_2b_dense_batch_score_metal(q_rot, q_const, bufs["codes"], bufs["scale_bias"])
+        if cone_scale_mx is not None:
+            guard_mx = mx.array(-1e29, dtype=mx.float32)  # guard: allow-fp32
+            sc = mx.where(sc <= guard_mx, sc, sc * cone_scale_mx[:, None])
+        return sc
 
     def score_dense(
         self,
@@ -3463,13 +3591,17 @@ class CompressedVPackIndex:
         query_bits: int = 4,
         query_vector_space: str | None = None,
         fastscan: bool = True,
+        query_cone_proj: QueryConeProjMode = "auto",
     ) -> np.ndarray:
         """Compute Stage-1 compressed Dense similarity scores `[Q, N]` (`[N]` if 1D query).
 
         For `gw1b_fwht`, `query_bits=4` (default, `fs-moi3`) applies zero-rebuild 4-bit RaBitQ
         asymmetric query scoring over existing on-disk 1-bit `d_bits` (`2x-5.3x` smaller rerank
         budget at `~1.00x` Stage-1 time), while `query_bits=1` selects the legacy 1-bit symmetric scorer.
+        With `query_cone_proj="auto"` (default, `fs-1e93`), applies zero-byte query-time orthogonal
+        cone projection `alpha*(q)` on non-zero-mean unit-sphere corpora.
         """
+        cone_mode = validate_query_cone_proj(query_cone_proj)
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
@@ -3486,14 +3618,32 @@ class CompressedVPackIndex:
         mx = _resolve_use_metal(use_metal)
         if mx is not None and self.dim <= 2048:
             bufs = self._get_mlx_buffers(mx)
-            q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
-            sc_all = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
+            q_in_mx, qc_ovr_mx, act_mx, a_safe, any_active = self._prepare_dense_cone_metal(
+                mx, q2, query_cone_proj=cone_mode
+            )
+            a_mx = mx.array(a_safe, dtype=mx.float32) if any_active else None  # guard: allow-fp32
+            sc_all = self._score_dense_stage1_metal(
+                mx,
+                bufs,
+                q_in_mx,
+                query_bits=query_bits,
+                q_const_override=qc_ovr_mx,
+                cone_active_mx=act_mx,
+                cone_scale_mx=a_mx,
+            )
             mx.eval(sc_all)  # guard: allow-eval
             out = np.array(sc_all, dtype=np.float32)
             return out[0] if was_1d else out
 
-        q_rot, q_sq, q_const = _rotate_query_cpu(
-            q2, self.mu_f32, self._r1_f32, self._r2_f32
+        need_q_sq = self.codec == "gw1b_fwht" and query_bits == 1
+        q_rot, q_sq, q_const, a_safe, any_active = _rotate_query_cone_cpu(
+            q2,
+            self.mu_f32,
+            self._r1_f32,
+            self._r2_f32,
+            query_cone_proj=cone_mode,
+            mu_n2=self._mu_n2(),
+            need_q_sq=need_q_sq,
         )
         if self.codec == "gw1b_fwht":
             assert self.norms_f16 is not None
@@ -3542,6 +3692,7 @@ class CompressedVPackIndex:
             out = e8_2b_score_dense_cpu(
                 q_rot, q_const, self.codes_u32, self.scale_bias_f16, use_fastscan=fastscan
             )
+        out = apply_query_cone_scale_cpu(out, a_safe, any_active)
         return out[0] if was_1d else out
 
     def _score_maxsim_stage1_metal(
@@ -3728,6 +3879,7 @@ class CompressedVPackIndex:
                     query_bits=eff_qbits,
                     query_vector_space=query_vector_space,
                     fastscan=fastscan,
+                    query_cone_proj="off",
                 )
                 out[qi] = _maxsim_aggregate_with_mode_cpu(tok_scores, offs, agg=agg)
 
@@ -4264,6 +4416,7 @@ class CompressedVPackIndex:
                 query_bits=1 if self.codec == "gw1b_fwht" else 4,
                 query_vector_space=query_vector_space,
                 fastscan=fastscan,
+                query_cone_proj="off",
             )
             out[qi] = maxsim_aggregate_cpu(tok_scores, offs)
         return out[0] if was_2d else out
@@ -4279,6 +4432,8 @@ class CompressedVPackIndex:
         fastscan: bool = True,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        cone_scale: np.ndarray | None = None,
+        cone_any_active: bool = False,
     ) -> np.ndarray:
         """Score `[Q, M]` strictly over the indexed `subset_ids` without touching disallowed rows."""
         sub_codes = np.ascontiguousarray(self.codes_u32[subset_ids], dtype=np.uint32)
@@ -4287,39 +4442,45 @@ class CompressedVPackIndex:
             sub_norms = np.ascontiguousarray(self.norms_f16[subset_ids], dtype=np.float16)
             if query_bits == 4:
                 q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
-                return gw1b_4bq_score_dense_fast(
+                out = gw1b_4bq_score_dense_fast(
                     q_planes, q_delta, q_const, sub_codes, sub_norms, self.dim,
                     cpu_backend=cpu_backend, max_threads=max_threads,
                 )
-            q_bits = pack_sign_bits_u32(q_rot)
-            q_norm = np.sqrt(q_sq)
-            return gw1b_score_dense_cpu(
-                q_bits, q_norm, q_const, sub_codes, sub_norms, self.dim, use_fastscan=fastscan,
-                cpu_backend=cpu_backend, max_threads=max_threads,
-            )
-        if self.codec == "pq4d_c16":
+            else:
+                q_bits = pack_sign_bits_u32(q_rot)
+                q_norm = np.sqrt(q_sq)
+                out = gw1b_score_dense_cpu(
+                    q_bits, q_norm, q_const, sub_codes, sub_norms, self.dim, use_fastscan=fastscan,
+                    cpu_backend=cpu_backend, max_threads=max_threads,
+                )
+        elif self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
             sub_sb = (
                 np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
                 if self.scale_bias_f16 is not None
                 else None
             )
-            return pq4d_c16_score_dense_cpu(q_rot, q_const, self.codebook_f32, sub_codes, sub_sb)
-        if self.codec == "l5_r4":
+            out = pq4d_c16_score_dense_cpu(q_rot, q_const, self.codebook_f32, sub_codes, sub_sb)
+        elif self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
-            return l5_r4_score_dense_cpu(
+            out = l5_r4_score_dense_cpu(
                 q_rot, q_const, sub_codes, sub_sb, compand_mode=self.l5_compand_mode, use_fastscan=fastscan,
                 cpu_backend=cpu_backend, max_threads=max_threads,
             )
-        assert self.scale_bias_f16 is not None
-        sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
-        if self.codec == "e8q_c4":
-            return e8q_c4_score_cpu(q_rot, q_const, sub_codes, sub_sb)
-        return e8_2b_score_dense_cpu(
-            q_rot, q_const, sub_codes, sub_sb, use_fastscan=fastscan,
-            cpu_backend=cpu_backend, max_threads=max_threads,
-        )
+        else:
+            assert self.scale_bias_f16 is not None
+            sub_sb = np.ascontiguousarray(self.scale_bias_f16[subset_ids], dtype=np.float16)
+            if self.codec == "e8q_c4":
+                out = e8q_c4_score_cpu(q_rot, q_const, sub_codes, sub_sb)
+            else:
+                out = e8_2b_score_dense_cpu(
+                    q_rot, q_const, sub_codes, sub_sb, use_fastscan=fastscan,
+                    cpu_backend=cpu_backend, max_threads=max_threads,
+                )
+        if cone_any_active and cone_scale is not None:
+            out = apply_query_cone_scale_cpu(out, cone_scale, True)
+        return out
 
     def _search_dense_filtered(
         self,
@@ -4336,8 +4497,10 @@ class CompressedVPackIndex:
         prefer_masked_scan: bool = False,
         cpu_backend: CpuBackendMode = "auto",
         max_threads: int = 0,
+        query_cone_proj: QueryConeProjMode = "auto",
     ) -> tuple[np.ndarray, np.ndarray]:
         """In-scan filtered Dense Top-K (never post-filters Top-K; 0 leaked disallowed IDs)."""
+        cone_mode = validate_query_cone_proj(query_cone_proj)
         q_n = int(q2.shape[0])
         n_vecs = self.num_vectors
         n_allowed = int(allowed_ids.size)
@@ -4380,12 +4543,20 @@ class CompressedVPackIndex:
             and _cpu_kernels.get_cpu_retrieval_lib(cpu_backend=cpu_backend)[1] is not None
         )
         if sparse and not masked:
-            q_rot, q_sq, q_const = _rotate_query_cpu(
-                q2, self.mu_f32, self._r1_f32, self._r2_f32
+            q_rot, q_sq, q_const, a_safe, any_active = _rotate_query_cone_cpu(
+                q2,
+                self.mu_f32,
+                self._r1_f32,
+                self._r2_f32,
+                query_cone_proj=cone_mode,
+                mu_n2=self._mu_n2(),
+                need_q_sq=(self.codec == "gw1b_fwht" and query_bits == 1),
             )
             sub_stage1 = self._score_dense_subset_cpu(
                 q_rot, q_sq, q_const, allowed_ids, query_bits=query_bits,
                 cpu_backend=cpu_backend, max_threads=max_threads,
+                cone_scale=a_safe if rr_store is None else None,
+                cone_any_active=any_active and rr_store is None,
             )
             for qi in range(q_n):
                 row = sub_stage1[qi]
@@ -4422,8 +4593,14 @@ class CompressedVPackIndex:
                 pq_fn = pq4d_c16_topk_dense_fastscan
             if _fn_accepts_kwarg(pq_fn, "allow_bitset"):
                 assert self.codebook_f32 is not None
-                q_rot, _, q_const = _rotate_query_cpu(
-                    q2, self.mu_f32, self._r1_f32, self._r2_f32
+                q_rot, _, q_const, a_safe, any_active = _rotate_query_cone_cpu(
+                    q2,
+                    self.mu_f32,
+                    self._r1_f32,
+                    self._r2_f32,
+                    query_cone_proj=cone_mode,
+                    mu_n2=self._mu_n2(),
+                    need_q_sq=False,
                 )
                 cand_ids_all, cand_sc_all = pq_fn(
                     q_rot,
@@ -4439,6 +4616,7 @@ class CompressedVPackIndex:
                     allow_bitset=allow_bitset,
                 )
                 if rr_store is None:
+                    cand_sc_all = apply_query_cone_scale_cpu(cand_sc_all, a_safe, any_active)
                     out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
                     out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
                     return out_idx, out_sc
@@ -4459,8 +4637,14 @@ class CompressedVPackIndex:
             gw1b_4bq_topk_dense_fast, "allow_bitset"
         ):
             assert self.norms_f16 is not None
-            q_rot, _, q_const = _rotate_query_cpu(
-                q2, self.mu_f32, self._r1_f32, self._r2_f32
+            q_rot, _, q_const, a_safe, any_active = _rotate_query_cone_cpu(
+                q2,
+                self.mu_f32,
+                self._r1_f32,
+                self._r2_f32,
+                query_cone_proj=cone_mode,
+                mu_n2=self._mu_n2(),
+                need_q_sq=False,
             )
             q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
             cand_ids_all, cand_sc_all = gw1b_4bq_topk_dense_fast(
@@ -4476,6 +4660,7 @@ class CompressedVPackIndex:
                 allow_bitset=allow_bitset,
             )
             if rr_store is None:
+                cand_sc_all = apply_query_cone_scale_cpu(cand_sc_all, a_safe, any_active)
                 out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
                 out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
                 return out_idx, out_sc
@@ -4494,9 +4679,17 @@ class CompressedVPackIndex:
 
         if mx is None and self.codec == "gw1b_fwht" and query_bits == 1:
             assert self.norms_f16 is not None
-            _, q_bits, q_norm, q_const = prepare_queries_cpu(
-                q2, self.mu_f32, self._r1_f32, self._r2_f32
+            q_rot, q_sq, q_const, a_safe, any_active = _rotate_query_cone_cpu(
+                q2,
+                self.mu_f32,
+                self._r1_f32,
+                self._r2_f32,
+                query_cone_proj=cone_mode,
+                mu_n2=self._mu_n2(),
+                need_q_sq=True,
             )
+            q_bits = pack_sign_bits_u32(q_rot)
+            q_norm = np.sqrt(q_sq)
             cand_ids_all, cand_sc_all = gw1b_1bq_topk_dense(
                 q_bits,
                 q_norm,
@@ -4510,6 +4703,7 @@ class CompressedVPackIndex:
                 allow_bitset=allow_bitset,
             )
             if rr_store is None:
+                cand_sc_all = apply_query_cone_scale_cpu(cand_sc_all, a_safe, any_active)
                 out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
                 out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
                 return out_idx, out_sc
@@ -4528,8 +4722,14 @@ class CompressedVPackIndex:
 
         if mx is None and self.codec in ("l5_r4", "e8_2b"):
             assert self.scale_bias_f16 is not None
-            q_rot, _, q_const = _rotate_query_cpu(
-                q2, self.mu_f32, self._r1_f32, self._r2_f32
+            q_rot, _, q_const, a_safe, any_active = _rotate_query_cone_cpu(
+                q2,
+                self.mu_f32,
+                self._r1_f32,
+                self._r2_f32,
+                query_cone_proj=cone_mode,
+                mu_n2=self._mu_n2(),
+                need_q_sq=False,
             )
             if self.codec == "l5_r4":
                 cand_ids_all, cand_sc_all = l5_r4_topk_dense_fastscan(
@@ -4555,6 +4755,7 @@ class CompressedVPackIndex:
                     allow_bitset=allow_bitset,
                 )
             if rr_store is None:
+                cand_sc_all = apply_query_cone_scale_cpu(cand_sc_all, a_safe, any_active)
                 out_idx[:, :eff_k] = cand_ids_all[:, :eff_k]
                 out_sc[:, :eff_k] = cand_sc_all[:, :eff_k]
                 return out_idx, out_sc
@@ -4578,6 +4779,7 @@ class CompressedVPackIndex:
             query_bits=query_bits,
             query_vector_space=query_vector_space,
             fastscan=True,
+            query_cone_proj=cone_mode,
         )
         for qi in range(q_n):
             row_allowed = stage1[qi, allowed_ids]
@@ -4626,6 +4828,7 @@ class CompressedVPackIndex:
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
         rescore_width_z: float | None = None,
+        query_cone_proj: QueryConeProjMode = "auto",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return top-k row indices and scores.
 
@@ -4649,7 +4852,11 @@ class CompressedVPackIndex:
         early-exit rescoring (NOT a deterministic worst-case exactness guarantee).
         When `rescore_width_z is None` (default) or outside the promoted scope,
         exact deterministic fixed-`R` reranking runs unchanged.
+
+        With `query_cone_proj="auto"` (default, `fs-1e93`), applies zero-byte
+        query-time orthogonal cone projection `alpha*(q)` on non-zero-mean corpora.
         """
+        cone_mode = validate_query_cone_proj(query_cone_proj)
         if mma_escape not in (True, False, "auto"):
             raise ValueError(f"mma_escape must be True, False, or 'auto', got {mma_escape!r}")
         z_opt = validate_rescore_width_z(rescore_width_z)
@@ -4693,6 +4900,7 @@ class CompressedVPackIndex:
                         allow_bitset=allow_bitset, allowed_ids=allowed_ids,
                         prefer_masked_scan=prefer_masked_scan,
                         cpu_backend=cpu_backend, max_threads=max_threads,
+                        query_cone_proj=cone_mode,
                     )
                 mx_filt = _resolve_use_metal(use_metal)
                 if (
@@ -4709,23 +4917,35 @@ class CompressedVPackIndex:
                     )
                 ):
                     sig_u8, sig_scale = self.ensure_sigma_u8()
-                    q_c = q2 - self.mu_f32[None, :]
-                    q_sq_f = (q_c * q_c).sum(axis=-1, dtype=np.float32)
-                    q_raw_sq_f = (q2 * q2).sum(axis=-1, dtype=np.float32)
-                    offset_f = np.where(q_raw_sq_f < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
-                    q_const_f = (offset_f - np.float32(0.5) * q_sq_f).astype(np.float32)
-                    q_norm_f = np.sqrt(q_sq_f).astype(np.float32)
+                    _, _, a_safe_f, _, any_active_f = compute_query_cone_proj_cpu(
+                        q2, self.mu_f32, query_cone_proj=cone_mode, mu_n2=self._mu_n2()
+                    )
+                    if any_active_f:
+                        q_c_proj = q2 - a_safe_f[:, None] * self.mu_f32[None, :]
+                        q_norm_f = np.sqrt((q_c_proj * q_c_proj).sum(axis=-1, dtype=np.float32)).astype(np.float32)
+                        q_const_f = None
+                        use_q_perp_f = False
+                    else:
+                        q_c = q2 - self.mu_f32[None, :]
+                        q_sq_f = (q_c * q_c).sum(axis=-1, dtype=np.float32)
+                        q_raw_sq_f = (q2 * q2).sum(axis=-1, dtype=np.float32)
+                        offset_f = np.where(q_raw_sq_f < np.float32(1e-12), np.float32(0.5), np.float32(1.0))
+                        q_const_f = (offset_f - np.float32(0.5) * q_sq_f).astype(np.float32)
+                        q_norm_f = np.sqrt(q_sq_f).astype(np.float32)
+                        use_q_perp_f = True
                     if isinstance(packed, Grouped9):
                         f_idx, f_sc = adaptive_grouped9_rerank_fast(
                             q2, ids, est, packed, sig_u8, sig_scale,
                             q_norm=q_norm_f, q_const=q_const_f, scale_bias_f16=self.scale_bias_f16,
-                            k=k, z=z_opt, codec=self.codec, cpu_backend=cpu_backend, max_threads=max_threads,
+                            k=k, z=z_opt, use_q_perp=use_q_perp_f, codec=self.codec,
+                            cpu_backend=cpu_backend, max_threads=max_threads,
                         )
                     else:
                         f_idx, f_sc = adaptive_packed10_rerank_fast(
                             q2, ids, est, packed, sig_u8, sig_scale,
                             q_norm=q_norm_f, q_const=q_const_f, scale_bias_f16=self.scale_bias_f16,
-                            k=k, z=z_opt, codec=self.codec, cpu_backend=cpu_backend, max_threads=max_threads,
+                            k=k, z=z_opt, use_q_perp=use_q_perp_f, codec=self.codec,
+                            cpu_backend=cpu_backend, max_threads=max_threads,
                         )
                     return (f_idx[0], f_sc[0]) if was_1d else (f_idx, f_sc)
                 f_idx, f_sc = packed.topk(
@@ -4744,6 +4964,7 @@ class CompressedVPackIndex:
                 allowed_ids=allowed_ids,
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
+                query_cone_proj=cone_mode,
             )
             return (f_idx[0], f_sc[0]) if was_1d else (f_idx, f_sc)
 
@@ -4805,7 +5026,13 @@ class CompressedVPackIndex:
                         out_sc[q0 + li, :eff_k] = rsc_np[li, order]
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
-            def _run_stage1_topk_metal(q_sub_mx: Any, depth_req: int) -> tuple[Any, Any | None]:
+            def _run_stage1_topk_metal(
+                q_sub_mx: Any,
+                depth_req: int,
+                *,
+                q_const_override: Any | None = None,
+                cone_active_mx: Any | None = None,
+            ) -> tuple[Any, Any | None]:
                 cb = int(q_sub_mx.shape[0])
                 # fs-v1z4 Part A: single-pass fused per-subwarp register-TopK on 1M B=1 gw1b 4bQ
                 if (
@@ -4817,6 +5044,7 @@ class CompressedVPackIndex:
                     and depth_req < n_vecs
                 ):
                     qp, qd, qc = _q_center_fwht_4bq_metal(q_sub_mx, bufs["mu"], bufs["r1"], bufs["r2"])
+                    qc = _override_q_const_metal(mx, qc, q_const_override, cone_active_mx)
                     c_ids_mx, c_sc_mx = gw1b_4bq_dense_fused_topk_metal(
                         qp, qd, qc, bufs["codes"], bufs["norms"], self.dim, k=depth_req
                     )
@@ -4844,6 +5072,7 @@ class CompressedVPackIndex:
                     q_rot_sub, q_const_sub = _q_center_fwht_rotate_metal(
                         q_sub_mx, bufs["mu"], bufs["r1"], bufs["r2"]
                     )
+                    q_const_sub = _override_q_const_metal(mx, q_const_sub, q_const_override, cone_active_mx)
                     c_ids_mx, c_sc_mx = pq4d_c16_dense_mma_topk_metal(
                         q_rot_sub,
                         q_const_sub,
@@ -4861,9 +5090,22 @@ class CompressedVPackIndex:
                     and cb == 1
                     and depth_req <= 512 < n_vecs
                 ):
-                    shortlist, s1_mx = self._score_l5_split_r512_metal(mx, bufs, q_sub_mx)
+                    shortlist, s1_mx = self._score_l5_split_r512_metal(
+                        mx,
+                        bufs,
+                        q_sub_mx,
+                        q_const_override=q_const_override,
+                        cone_active_mx=cone_active_mx,
+                    )
                 else:
-                    s1_mx = self._score_dense_stage1_metal(mx, bufs, q_sub_mx, query_bits=query_bits)
+                    s1_mx = self._score_dense_stage1_metal(
+                        mx,
+                        bufs,
+                        q_sub_mx,
+                        query_bits=query_bits,
+                        q_const_override=q_const_override,
+                        cone_active_mx=cone_active_mx,
+                    )
                 loc_ids = _select_topk_indices_2d_metal(
                     mx,
                     s1_mx,
@@ -4899,8 +5141,12 @@ class CompressedVPackIndex:
                 )
                 if q_n >= pipe_min_b:
                     mid = q_n // 2
-                    q0_mx = mx.array(q2[:mid], dtype=mx.float32)  # guard: allow-fp32
-                    c0_mx, _ = _run_stage1_topk_metal(q0_mx, eff_r)
+                    q0_in_mx, qc0_ovr_mx, act0_mx, _, _ = self._prepare_dense_cone_metal(
+                        mx, q2[:mid], query_cone_proj=cone_mode
+                    )
+                    c0_mx, _ = _run_stage1_topk_metal(
+                        q0_in_mx, eff_r, q_const_override=qc0_ovr_mx, cone_active_mx=act0_mx
+                    )
                     mx.eval(c0_mx)  # guard: allow-eval
                     c0_np = np.array(c0_mx, dtype=np.int32)
                     fut0 = _get_chimera_rerank_pool().submit(
@@ -4912,8 +5158,12 @@ class CompressedVPackIndex:
                         cpu_backend=cpu_backend,
                         max_threads=max_threads,
                     )
-                    q1_mx = mx.array(q2[mid:], dtype=mx.float32)  # guard: allow-fp32
-                    c1_mx, _ = _run_stage1_topk_metal(q1_mx, eff_r)
+                    q1_in_mx, qc1_ovr_mx, act1_mx, _, _ = self._prepare_dense_cone_metal(
+                        mx, q2[mid:], query_cone_proj=cone_mode
+                    )
+                    c1_mx, _ = _run_stage1_topk_metal(
+                        q1_in_mx, eff_r, q_const_override=qc1_ovr_mx, cone_active_mx=act1_mx
+                    )
                     mx.eval(c1_mx)  # guard: allow-eval
                     c1_np = np.array(c1_mx, dtype=np.int32)
                     r0_i, r0_s = fut0.result()
@@ -4928,8 +5178,12 @@ class CompressedVPackIndex:
                     rr_i = np.concatenate([r0_i, r1_i], axis=0)
                     rr_s = np.concatenate([r0_s, r1_s], axis=0)
                     return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
-                q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
-                cand_mx, _ = _run_stage1_topk_metal(q_mx, eff_r)
+                q_in_mx, qc_ovr_mx, act_mx, _, _ = self._prepare_dense_cone_metal(
+                    mx, q2, query_cone_proj=cone_mode
+                )
+                cand_mx, _ = _run_stage1_topk_metal(
+                    q_in_mx, eff_r, q_const_override=qc_ovr_mx, cone_active_mx=act_mx
+                )
                 mx.eval(cand_mx)  # guard: allow-eval
                 cand_ids = np.array(cand_mx, dtype=np.int32)
                 rr_i, rr_s = rerank_dense_fp16_candidates_fast(
@@ -4942,8 +5196,12 @@ class CompressedVPackIndex:
                 )
                 return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
 
-            q_mx = mx.array(q2, dtype=mx.float32)  # guard: allow-fp32
-            if (rr_mx is not None or packed is not None) and eff_r >= n_vecs:
+            need_orig_q_mx = rr_mx is not None or packed is not None
+            q_mx = mx.array(q2, dtype=mx.float32) if need_orig_q_mx else None  # guard: allow-fp32
+            a_safe_metal: np.ndarray | None = None
+            any_active_metal = False
+            if need_orig_q_mx and eff_r >= n_vecs:
+                assert q_mx is not None
                 all_ids_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.uint32)[None, :], (q_n, n_vecs))
                 all_sc = (packed.metal_scores(mx, q_mx, all_ids_mx) if packed is not None else
                           rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, all_ids_mx, self.dim))
@@ -4954,11 +5212,18 @@ class CompressedVPackIndex:
                     cand_mx = all_ids_mx.astype(mx.int32)
                     cand_sc_mx = all_sc
             else:
-                depth = eff_r if rr_mx is not None or packed is not None else eff_k
-                cand_mx, s1_cand_sc_mx = _run_stage1_topk_metal(q_mx, depth)
+                depth = eff_r if need_orig_q_mx else eff_k
+                q_in_mx, qc_ovr_mx, act_mx, a_safe_metal, any_active_metal = self._prepare_dense_cone_metal(
+                    mx, q2, query_cone_proj=cone_mode, q_orig_mx=q_mx
+                )
+                cand_mx, s1_cand_sc_mx = _run_stage1_topk_metal(
+                    q_in_mx, depth, q_const_override=qc_ovr_mx, cone_active_mx=act_mx
+                )
                 if packed is not None:
+                    assert q_mx is not None
                     cand_sc_mx = packed.metal_scores(mx, q_mx, cand_mx)
                 elif rr_mx is not None:
+                    assert q_mx is not None
                     cand_sc_mx = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, cand_mx, self.dim)
                 else:
                     assert s1_cand_sc_mx is not None
@@ -4966,6 +5231,8 @@ class CompressedVPackIndex:
             mx.eval(cand_mx, cand_sc_mx)  # guard: allow-eval
             cand_ids = np.array(cand_mx, dtype=np.int32)
             cand_sc = np.array(cand_sc_mx, dtype=np.float32)
+            if not need_orig_q_mx and any_active_metal and a_safe_metal is not None:
+                cand_sc = apply_query_cone_scale_cpu(cand_sc, a_safe_metal, True)
             if packed is not None:
                 out_idx, out_sc = _vpack_packed10.sorted_topk(cand_ids, cand_sc, k, n_vecs)
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
@@ -4977,7 +5244,16 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = cand_sc[qi, order]
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
-        q_rot, q_sq, q_const = _rotate_query_cpu(q2, self.mu_f32, self._r1_f32, self._r2_f32)
+        need_q_sq_s = (self.codec == "gw1b_fwht" and query_bits == 1) or (z_opt is not None)
+        q_rot, q_sq, q_const, a_safe, any_active = _rotate_query_cone_cpu(
+            q2,
+            self.mu_f32,
+            self._r1_f32,
+            self._r2_f32,
+            query_cone_proj=cone_mode,
+            mu_n2=self._mu_n2(),
+            need_q_sq=need_q_sq_s,
+        )
         stage1_k = eff_r if rr_store is not None or packed is not None else eff_k
         if self.codec == "pq4d_c16":
             assert self.codebook_f32 is not None
@@ -5035,6 +5311,7 @@ class CompressedVPackIndex:
                 pack_sign_bits_u32(q_rot), np.sqrt(q_sq), q_const, self.codes_u32, self.norms_f16, self.dim,
                 k=stage1_k, cpu_backend=cpu_backend, max_threads=max_threads,
             )
+        cand_sc_all = apply_query_cone_scale_cpu(cand_sc_all, a_safe, any_active)
         if packed is not None:
             if z_opt is not None and is_adaptive_rescore_eligible(
                 regime="grouped9" if isinstance(packed, Grouped9) else "packed10",
@@ -5045,18 +5322,22 @@ class CompressedVPackIndex:
                 dim=self.dim,
             ):
                 sig_u8, sig_scale = self.ensure_sigma_u8()
-                q_norm_f = np.ascontiguousarray(np.sqrt(q_sq), dtype=np.float32)
+                q_norm_f = np.ascontiguousarray(a_safe * np.sqrt(q_sq), dtype=np.float32)
+                q_const_f = None if any_active else q_const
+                use_q_perp_f = not any_active
                 if isinstance(packed, Grouped9):
                     rr_i, rr_s = adaptive_grouped9_rerank_fast(
                         q2, cand_ids_all, cand_sc_all, packed, sig_u8, sig_scale,
-                        q_norm=q_norm_f, q_const=q_const, scale_bias_f16=self.scale_bias_f16,
-                        k=k, z=z_opt, codec=self.codec, cpu_backend=cpu_backend, max_threads=max_threads,
+                        q_norm=q_norm_f, q_const=q_const_f, scale_bias_f16=self.scale_bias_f16,
+                        k=k, z=z_opt, use_q_perp=use_q_perp_f, codec=self.codec,
+                        cpu_backend=cpu_backend, max_threads=max_threads,
                     )
                 else:
                     rr_i, rr_s = adaptive_packed10_rerank_fast(
                         q2, cand_ids_all, cand_sc_all, packed, sig_u8, sig_scale,
-                        q_norm=q_norm_f, q_const=q_const, scale_bias_f16=self.scale_bias_f16,
-                        k=k, z=z_opt, codec=self.codec, cpu_backend=cpu_backend, max_threads=max_threads,
+                        q_norm=q_norm_f, q_const=q_const_f, scale_bias_f16=self.scale_bias_f16,
+                        k=k, z=z_opt, use_q_perp=use_q_perp_f, codec=self.codec,
+                        cpu_backend=cpu_backend, max_threads=max_threads,
                     )
                 return (rr_i[0], rr_s[0]) if was_1d else (rr_i, rr_s)
             rr_i, rr_s = packed.topk(q2, cand_ids_all, k, mx=None, backend=cpu_backend, max_threads=max_threads)
@@ -5092,11 +5373,12 @@ class CompressedVPackIndex:
                 rr_store,
                 self.sigma_u8,
                 self.sigma_scale,
-                q_norm=np.ascontiguousarray(np.sqrt(q_sq), dtype=np.float32),
-                q_const=q_const,
+                q_norm=np.ascontiguousarray(a_safe * np.sqrt(q_sq), dtype=np.float32),
+                q_const=None if any_active else q_const,
                 scale_bias_f16=self.scale_bias_f16,
                 k=int(k),
                 z=z_opt,
+                use_q_perp=not any_active,
                 codec=self.codec,
                 use_madvise=True,
                 cpu_backend=cpu_backend,
@@ -7414,6 +7696,7 @@ __all__ = [
     "VALID_DC_NEG_AGGS",
     "VALID_L5_R4_ALPHA_MODES",
     "VALID_L5_R4_COMPAND_MODES",
+    "VALID_QUERY_CONE_PROJ_MODES",
     "VALID_VECTOR_SPACES",
     "VALID_VPACK_PRUNE_MODES",
     "VALID_VPACK_V3_CODECS",
@@ -7427,6 +7710,7 @@ __all__ = [
     "L5R4AlphaMode",
     "L5R4CompandMode",
     "L5R4CompandSpec",
+    "QueryConeProjMode",
     "VPackPruneMode",
     "VPackV3Codec",
     "VPackV3Index",
@@ -7504,6 +7788,7 @@ __all__ = [
     "validate_l5_r4_alpha_mode",
     "validate_l5_r4_compand_mode",
     "validate_prune_mode",
+    "validate_query_cone_proj",
     "validate_v3_codec",
     "validate_v3_dim",
     "validate_vector_space",
