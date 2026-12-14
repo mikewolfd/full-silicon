@@ -632,6 +632,9 @@ class BoPFAgedSJFPolicy:
             for j in active_jobs
             if j.workload_class in (WorkloadClass.GPU_DECODE, WorkloadClass.GPU_TRAIN)
         ]
+        active_headroom_gpu = [
+            j for j in active_gpu_decode_or_train if j.quiesce == QuiesceMode.HEADROOM
+        ]
         active_gpu_prefill = [
             j for j in active_jobs if j.workload_class == WorkloadClass.GPU_PREFILL
         ]
@@ -785,6 +788,11 @@ class BoPFAgedSJFPolicy:
 
         # CPU workloads (cpu_compute / cpu_io).
         if job.workload_class in CPU_WORKLOAD_CLASSES:
+            if active_headroom_gpu:
+                return AdmissionDecision(
+                    False,
+                    "phasegate_cpu_during_headroom_bench",
+                )
             if active_gpu_decode_or_train:
                 if len(active_cpu) >= queue.coexec_cpu_during_gpu_decode:
                     return AdmissionDecision(
@@ -850,7 +858,15 @@ class BoPFAgedSJFPolicy:
                     False,
                     f"mem_heavy_max_concurrent({len(active_mem)}/{queue.max_concurrent})",
                 )
-            if active_gpu_decode_or_train and queue.coexec_cpu_during_gpu_decode == 0:
+            if active_headroom_gpu:
+                return AdmissionDecision(
+                    False,
+                    "phasegate_mem_heavy_during_headroom_bench",
+                )
+            if (
+                active_gpu_decode_or_train
+                and len(active_mem) >= queue.coexec_cpu_during_gpu_decode
+            ):
                 return AdmissionDecision(
                     False,
                     f"phasegate_mem_heavy_during_gpu_decode({len(active_mem)}/{queue.coexec_cpu_during_gpu_decode})",

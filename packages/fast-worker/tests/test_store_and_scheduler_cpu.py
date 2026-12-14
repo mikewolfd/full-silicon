@@ -6256,6 +6256,78 @@ def test_cltm_only_decoupled_for_non_strict_cpu_and_mem_heavy(tmp_path: Path) ->
         store.close()
 
 
+def test_phasegate_protects_headroom_gpu_bench_and_enforces_mem_heavy_coexec_cap() -> None:
+    """Timed HEADROOM GPU benchmarks block new CPU/mem_heavy co-execution even when dec>0,
+    while untimed GPU jobs enforce the exact numeric coexec_cpu_during_gpu_decode cap on mem_heavy."""
+    policy = BoPFAgedSJFPolicy()
+    node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=34.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=3072.0,
+            thermal_state="nominal",
+            vm_pressure="normal",
+        ),
+    )
+    q_cpu_coexec = QueueConfig(name="cpu", max_concurrent=4, coexec_cpu_during_gpu_decode=2)
+    q_mem_coexec = QueueConfig(name="mem", max_concurrent=3, coexec_cpu_during_gpu_decode=1)
+
+    active_headroom_bench = JobRecord(
+        job_id="bench-headroom",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    assert active_headroom_bench.quiesce == QuiesceMode.HEADROOM
+    assert active_headroom_bench.workload_class == WorkloadClass.GPU_DECODE
+
+    active_untimed_gpu = JobRecord(
+        job_id="gpu-soft",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "validate.py"], mem_gb=6.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    active_mem_1 = JobRecord(
+        job_id="mem-running-1",
+        spec=JobSpec.from_profile(Profile.MEM_HEAVY, ["lake", "build", "A"], mem_gb=6.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    incoming_cpu = JobRecord(
+        job_id="cpu-in",
+        spec=JobSpec.from_profile(Profile.CPU, ["lake", "build", "B"], mem_gb=2.0),
+    )
+    incoming_mem = JobRecord(
+        job_id="mem-in",
+        spec=JobSpec.from_profile(Profile.MEM_HEAVY, ["lake", "build", "C"], mem_gb=6.0),
+    )
+
+    # 1. Timed HEADROOM GPU benchmark blocks CPU and mem_heavy even with coexec dec>0.
+    dec_cpu_hr = policy.can_node_admit(node, q_cpu_coexec, incoming_cpu, [active_headroom_bench])
+    assert dec_cpu_hr.admitted is False
+    assert dec_cpu_hr.reason == "phasegate_cpu_during_headroom_bench"
+    dec_mem_hr = policy.can_node_admit(node, q_mem_coexec, incoming_mem, [active_headroom_bench])
+    assert dec_mem_hr.admitted is False
+    assert dec_mem_hr.reason == "phasegate_mem_heavy_during_headroom_bench"
+
+    # 2. Untimed GPU validation admits 1st mem_heavy (0 < 1), blocks 2nd (1 >= 1) even though max_concurrent=3.
+    dec_mem_1 = policy.can_node_admit(node, q_mem_coexec, incoming_mem, [active_untimed_gpu])
+    assert dec_mem_1.admitted is True
+    dec_mem_2 = policy.can_node_admit(
+        node, q_mem_coexec, incoming_mem, [active_untimed_gpu, active_mem_1]
+    )
+    assert dec_mem_2.admitted is False
+    assert dec_mem_2.reason == "phasegate_mem_heavy_during_gpu_decode(1/1)"
+
+    # 3. Once untimed GPU finishes, mem_heavy can use full max_concurrent=3.
+    dec_mem_idle = policy.can_node_admit(node, q_mem_coexec, incoming_mem, [active_mem_1])
+    assert dec_mem_idle.admitted is True
+
+
+
 
 
 
