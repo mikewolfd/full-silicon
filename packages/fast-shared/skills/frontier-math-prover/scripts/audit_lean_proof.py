@@ -49,10 +49,15 @@ WARNING_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
 
 LEAN_IDENT_RE = r"(?:«[^»]+»|[^\s()\[\]{}⟨⟩,:;=@#\"«»])+"
 
+# Same-line attribute blocks (`@[simp] theorem foo ...`) precede the declaration; they are
+# matched but excluded from the `decl` group so signatures compare without attributes.
+ATTR_PREFIX_RE = r"(?:@\[[^\]\n]*\][ \t]*)*"
+
 DECL_START_RE = re.compile(
-    r"(?m)^[ \t]*(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*"
-    r"(theorem|lemma|def|abbrev|structure|class|inductive)\s+"
-    rf"({LEAN_IDENT_RE})"
+    rf"(?m)^[ \t]*{ATTR_PREFIX_RE}"
+    r"(?P<decl>(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*"
+    r"(?P<kind>theorem|lemma|def|abbrev|structure|class|inductive)\s+"
+    rf"(?P<name>{LEAN_IDENT_RE}))"
 )
 
 SCOPE_CMD_RE = re.compile(
@@ -230,17 +235,17 @@ def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
     scope_idx = 0
 
     for idx, m in enumerate(matches):
-        start = m.start()
+        start = m.start("decl")
         while scope_idx < len(scope_cmds) and scope_cmds[scope_idx].start() < start:
             sc = scope_cmds[scope_idx]
             _apply_scope_cmd(scope_stack, sc.group(1), sc.group(2))
             scope_idx += 1
 
-        kind = m.group(1)
-        short_name = m.group(2)
+        kind = m.group("kind")
+        short_name = m.group("name")
         active_ns = _active_namespace(scope_stack)
         qualified_name = _qualify_name(active_ns, short_name)
-        header_prefix = code_no_comments[start : m.start(1)]
+        header_prefix = code_no_comments[start : m.start("kind")]
         is_private = bool(re.search(r"\bprivate\b", header_prefix))
 
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code_no_comments)
@@ -305,6 +310,7 @@ def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
             "namespace": active_ns,
             "is_private": is_private,
             "start": start,
+            "line_start": m.start(),
             "end": end,
             "sig_end_abs": start + sig_end if sig_end is not None else None,
             "raw_sig": raw_sig,
@@ -476,14 +482,18 @@ def build_vacuity_probe(src: str, theorem_name: str) -> str:
         k += 1
 
     new_sig = sig[: colon_pos + 1] + ret_type[:replace_offset] + " _AuditVacQ "
-    insert_at = _attr_block_start(clean, start)
+    # insert the opaque before any same-line (`@[simp] theorem`) or preceding-line attributes
+    insert_at = _attr_block_start(clean, int(info["line_start"]))
     probe_header = "opaque _AuditVacQ : Prop\n"
+    # Truncate after the target declaration: later declarations that use the target would
+    # otherwise fail to elaborate against the opaque conclusion, and that unrelated failure
+    # would be misread as "probe rejected" (a false non-vacuity pass).
     rewritten = (
         clean[:insert_at]
         + probe_header
         + clean[insert_at:start]
         + new_sig
-        + clean[int(sig_end_abs):]
+        + clean[int(sig_end_abs) : int(info["end"])]
     )
     return rewritten
 

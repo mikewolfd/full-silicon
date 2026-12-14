@@ -1,0 +1,627 @@
+{
+ "tool": "research/lean4-companions/verify_all_lean.py",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+ "host": {
+  "machine": "arm64",
+  "system": "Darwin",
+  "release": "25.6.0"
+ },
+ "options": {
+  "tier": "all",
+  "suites": [
+   "leaky_ef",
+   "cone_deflation",
+   "kv_memory",
+   "kv_bellows",
+   "flat_orth",
+   "nested_lattice",
+   "weyl_bise",
+   "ldlq_rotations",
+   "quant_geometry",
+   "xor_trellis",
+   "so3_3dgs",
+   "entropy_bf16",
+   "bm25_ntq",
+   "sparsity_bpe",
+   "exact_prelude",
+   "numeric_kernels",
+   "runtime_guardrails",
+   "serving_control",
+   "hetero_compiler",
+   "apple_hijack",
+   "paper1_e8",
+   "paper2_thm4d1",
+   "paper3_thm4d1",
+   "paper3_complete",
+   "paper4_leech4c",
+   "paper4_barriers",
+   "paper5_bw16",
+   "paper5_bw16_half2",
+   "paper5_leech_t8",
+   "paper6_zador",
+   "paper6_alg",
+   "paper7_maxsim",
+   "paper8_ocr"
+  ],
+  "stages": [
+   "static"
+  ],
+  "vacuity": false,
+  "vacuity_sample": 0,
+  "paranoid": false,
+  "jobs": 1
+ },
+ "started_unix": 1797272667,
+ "wall_sec": 4.4,
+ "swap_used_mib_before": 9303.94,
+ "swap_used_mib_after": 9303.94,
+ "summary": {
+  "suites": 33,
+  "passed": 33,
+  "failed": 0
+ },
+ "results": [
+  {
+   "id": "leaky_ef",
+   "path": "research/lean4-companions/lean4_leaky_ef",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 1,
+     "spec_files": 0,
+     "loc": 1410
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "cone_deflation",
+   "path": "research/lean4-companions/lean4_cone_deflation",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 2,
+     "spec_files": 1,
+     "loc": 1211
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "kv_memory",
+   "path": "research/lean4-companions/lean4_kv_memory",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 3510
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "kv_bellows",
+   "path": "research/lean4-companions/lean4_kv_bellows",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 1702
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "flat_orth",
+   "path": "research/lean4-companions/lean4_flat_orth",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 2383
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "nested_lattice",
+   "path": "research/lean4-companions/lean4_nested_lattice",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 1,
+     "spec_files": 0,
+     "loc": 4909
+    }
+   },
+   "ok": true,
+   "sec": 0.1
+  },
+  {
+   "id": "weyl_bise",
+   "path": "research/lean4-companions/lean4_weyl_bise",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 1,
+     "loc": 6187
+    }
+   },
+   "ok": true,
+   "sec": 0.1
+  },
+  {
+   "id": "ldlq_rotations",
+   "path": "research/lean4-companions/lean4_ldlq_rotations",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 5049
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "quant_geometry",
+   "path": "research/lean4-companions/lean4_quant_geometry",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 10,
+     "spec_files": 3,
+     "loc": 8737
+    }
+   },
+   "ok": true,
+   "sec": 0.1
+  },
+  {
+   "id": "xor_trellis",
+   "path": "research/lean4-companions/lean4_xor_trellis",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 1422
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "so3_3dgs",
+   "path": "research/lean4-companions/lean4_so3_3dgs",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 2,
+     "spec_files": 1,
+     "loc": 4708
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "entropy_bf16",
+   "path": "research/lean4-companions/lean4_entropy_bf16",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 3059
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "bm25_ntq",
+   "path": "research/lean4-companions/lean4_bm25_ntq",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 1280
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "sparsity_bpe",
+   "path": "research/lean4-companions/lean4_sparsity_bpe",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2521
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "exact_prelude",
+   "path": "research/lean4-companions/lean4_exact_prelude",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 6,
+     "spec_files": 0,
+     "loc": 589
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "numeric_kernels",
+   "path": "research/lean4-companions/lean4_numeric_kernels",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 5,
+     "spec_files": 2,
+     "loc": 4505
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "runtime_guardrails",
+   "path": "research/lean4-companions/lean4_runtime_guardrails",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 3214
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "serving_control",
+   "path": "research/lean4-companions/lean4_serving_control",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 6,
+     "spec_files": 2,
+     "loc": 3880
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "hetero_compiler",
+   "path": "research/lean4-companions/lean4_hetero_compiler",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 9,
+     "spec_files": 3,
+     "loc": 2010
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "apple_hijack",
+   "path": "research/lean4-companions/lean4_apple_hijack",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 12,
+     "spec_files": 3,
+     "loc": 4786
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "paper1_e8",
+   "path": "research/01-quantization-locks-what-covering-breaks/artifact",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 5,
+     "spec_files": 2,
+     "loc": 10709
+    }
+   },
+   "ok": true,
+   "sec": 0.3
+  },
+  {
+   "id": "paper2_thm4d1",
+   "path": "research/02-routers-cut-your-bits-in-half/artifact/lean",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2448
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "paper3_thm4d1",
+   "path": "research/03-keys-arent-spheres/artifact/lean",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2444
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "paper3_complete",
+   "path": "research/03-keys-arent-spheres/artifact/lean4_complete",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2366
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "paper4_leech4c",
+   "path": "research/04-where-optimal-lattices-break/artifact/lean4_4c",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 13,
+     "spec_files": 1,
+     "loc": 10160
+    }
+   },
+   "ok": true,
+   "sec": 0.1
+  },
+  {
+   "id": "paper4_barriers",
+   "path": "research/04-where-optimal-lattices-break/artifact/lean4_barriers",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 650
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "paper5_bw16",
+   "path": "research/05-crystallization-beyond-e8/artifact/lean_bw16",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 27,
+     "spec_files": 5,
+     "loc": 8743
+    }
+   },
+   "ok": true,
+   "sec": 0.1
+  },
+  {
+   "id": "paper5_bw16_half2",
+   "path": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 64,
+     "spec_files": 2,
+     "loc": 46915
+    }
+   },
+   "ok": true,
+   "sec": 2.4
+  },
+  {
+   "id": "paper5_leech_t8",
+   "path": "research/05-crystallization-beyond-e8/artifact/lean_leech_t8",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 9,
+     "spec_files": 1,
+     "loc": 13366
+    }
+   },
+   "ok": true,
+   "sec": 0.5
+  },
+  {
+   "id": "paper6_zador",
+   "path": "research/06-barnes-wall-tower-and-64d-zador-wall/artifact/lean4_zador",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 1,
+     "loc": 10899
+    }
+   },
+   "ok": true,
+   "sec": 0.1
+  },
+  {
+   "id": "paper6_alg",
+   "path": "research/06-barnes-wall-tower-and-64d-zador-wall/artifact/lean4_alg",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 896
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "paper7_maxsim",
+   "path": "research/07-bit-depth-beats-cardinality/artifact/lean4_maxsim",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 1580
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  },
+  {
+   "id": "paper8_ocr",
+   "path": "research/08-gated-vlms-attention-hallucination/artifact/lean4_ocr",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 5,
+     "spec_files": 2,
+     "loc": 2525
+    }
+   },
+   "ok": true,
+   "sec": 0.0
+  }
+ ]
+}

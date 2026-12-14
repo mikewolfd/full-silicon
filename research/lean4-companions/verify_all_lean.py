@@ -348,14 +348,16 @@ def stage_leanchecker(s: Suite, env: dict, paranoid: bool, timeout: int) -> dict
     return {"ok": ok, "runs": runs}
 
 
-def stage_audit(s: Suite, env: dict, vacuity: bool, timeout: int) -> dict:
+def stage_audit(s: Suite, env: dict, vacuity: bool, timeout: int, sample: int = 0) -> dict:
     runs, ok, n_thm = [], True, 0
     for a in s.audits:
         cmd = [sys.executable, str(AUDIT), a["proof"], "--run-lean", "--lake-dir", "."]
         if a.get("spec"):
             cmd += ["--spec", a["spec"]]
         if vacuity:
-            names = theorem_names(s.path / (a.get("spec") or a["proof"]))
+            names = theorem_names(s.path / (a.get("spec") or a["proof"]), public_only=True)
+            if sample:
+                names = names[:sample]
             n_thm += len(names)
             cmd += ["--vacuity-check"] + [x for t in names for x in ("--theorem", t)]
         r = run(cmd, s.path, env, timeout)
@@ -389,7 +391,7 @@ def verify_suite(s: Suite, opts, env: dict, store: Path | None, rev: str | None)
         elif st == "leanchecker":
             r = stage_leanchecker(s, env, opts.paranoid, opts.timeout)
         elif st == "audit":
-            r = stage_audit(s, env, opts.vacuity, opts.timeout) if s.audits else {"ok": True, "runs": []}
+            r = stage_audit(s, env, opts.vacuity, opts.timeout, opts.vacuity_sample) if s.audits else {"ok": True, "runs": []}
         else:
             r = stage_verifiers(s, env, opts.timeout)
         res["stages"][st] = r
@@ -410,6 +412,8 @@ def main() -> int:
     ap.add_argument("--kind", choices=["companion", "paper", "all"], default="all")
     ap.add_argument("--stages", default=",".join(STAGES), help=f"comma list of {STAGES}")
     ap.add_argument("--vacuity", action="store_true", help="opaque-conclusion probe for every spec theorem")
+    ap.add_argument("--vacuity-sample", type=int, default=0, metavar="N",
+                    help="with --vacuity, probe only the first N theorems per audit pair (smoke test)")
     ap.add_argument("--paranoid", action="store_true", help="also run leanchecker-paranoid")
     ap.add_argument("--jobs", type=int, default=1, help="suites in parallel (each Lean process uses -j1)")
     ap.add_argument("--timeout", type=int, default=4 * 3600, help="per-command timeout seconds")
@@ -479,7 +483,7 @@ def main() -> int:
         "mathlib_rev": rev,
         "host": {"machine": platform.machine(), "system": platform.system(), "release": platform.release()},
         "options": {"tier": opts.tier, "suites": [s.id for s in chosen], "stages": opts.stages,
-                    "vacuity": opts.vacuity, "paranoid": opts.paranoid, "jobs": opts.jobs},
+                    "vacuity": opts.vacuity, "vacuity_sample": opts.vacuity_sample, "paranoid": opts.paranoid, "jobs": opts.jobs},
         "started_unix": round(t0), "wall_sec": round(time.time() - t0, 1),
         "swap_used_mib_before": swap0, "swap_used_mib_after": swap1,
         "summary": {"suites": len(ordered), "passed": n_ok, "failed": len(ordered) - n_ok},

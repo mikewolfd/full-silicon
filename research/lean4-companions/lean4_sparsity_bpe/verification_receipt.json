@@ -1,0 +1,228 @@
+{
+  "ticket": "fs-ohy7",
+  "suite": "sparsity_bpe",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "modules": [
+    "SparsityBPEDefs",
+    "SparsityBPESpec",
+    "SparsityBPEProofs"
+  ],
+  "theorem_count": 14,
+  "theorems": [
+    "thm_6a_amdahl_requirement",
+    "thm_6a_gemma4_qwen35_amdahl_gates",
+    "thm_6a_dram_subadditivity_wall",
+    "thm_6a_balanced_cluster_roofline_hierarchy",
+    "thm_6a_mixed_topic_threshold_and_m5_max_impossibility",
+    "thm_6a_pigeonhole_topic_capacity",
+    "thm_5b_sentinel_unique_suffix_array",
+    "thm_5b_r_psi_eq_r_bwt",
+    "thm_5b_alternating_chain_lower_bound",
+    "thm_5b_fibonacci_bpe_omega_m_growth",
+    "thm_5b_fibonacci_bpe_exact_witnesses",
+    "thm_5c_batch_union_monotonicity_and_bounds",
+    "thm_5c_batch_union_convexity_and_exp_lower_bound",
+    "thm_5c_batch16_collapse_and_ivf_floor"
+  ],
+  "gates": {
+    "static_defs_audit": {
+      "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py SparsityBPEDefs.lean",
+      "rc": 0,
+      "wall_s": 0.035,
+      "stdout": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "stderr": ""
+    },
+    "official_audit_run_lean": {
+      "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py SparsityBPEProofs.lean --spec SparsityBPESpec.lean --run-lean --lake-dir .",
+      "rc": 0,
+      "wall_s": 4.718,
+      "stdout": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "stderr": ""
+    },
+    "print_axioms": {
+      "rc": 0,
+      "wall_s": 9.21,
+      "checked_count": 14,
+      "all_standard": true,
+      "disallowed": {},
+      "axioms_by_theorem": {
+        "thm_6a_amdahl_requirement": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_6a_gemma4_qwen35_amdahl_gates": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_6a_dram_subadditivity_wall": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_6a_balanced_cluster_roofline_hierarchy": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_6a_mixed_topic_threshold_and_m5_max_impossibility": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_6a_pigeonhole_topic_capacity": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5b_sentinel_unique_suffix_array": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5b_r_psi_eq_r_bwt": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5b_alternating_chain_lower_bound": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5b_fibonacci_bpe_omega_m_growth": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5b_fibonacci_bpe_exact_witnesses": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5c_batch_union_monotonicity_and_bounds": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5c_batch_union_convexity_and_exp_lower_bound": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ],
+        "thm_5c_batch16_collapse_and_ivf_floor": [
+          "Classical.choice",
+          "Quot.sound",
+          "propext"
+        ]
+      }
+    },
+    "exhaustive_vacuity_probe": {
+      "checked": 14,
+      "rejected_count": 14,
+      "all_rejected": true,
+      "per_theorem": {
+        "thm_6a_amdahl_requirement": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.106,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_6a_gemma4_qwen35_amdahl_gates": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 8.87,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_6a_dram_subadditivity_wall": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 8.543,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_6a_balanced_cluster_roofline_hierarchy": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 8.588,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_6a_mixed_topic_threshold_and_m5_max_impossibility": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 8.818,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_6a_pigeonhole_topic_capacity": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.009,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5b_sentinel_unique_suffix_array": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 8.957,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5b_r_psi_eq_r_bwt": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.186,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5b_alternating_chain_lower_bound": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 11.116,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5b_fibonacci_bpe_omega_m_growth": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.861,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5b_fibonacci_bpe_exact_witnesses": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.383,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5c_batch_union_monotonicity_and_bounds": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.261,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5c_batch_union_convexity_and_exp_lower_bound": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.67,
+          "rejected_opaque_conclusion": true
+        },
+        "thm_5c_batch16_collapse_and_ivf_floor": {
+          "emit_rc": 0,
+          "compile_rc": 1,
+          "wall_s": 9.522,
+          "rejected_opaque_conclusion": true
+        }
+      }
+    },
+    "leanchecker": {
+      "cmd": "lake env leanchecker SparsityBPEProofs",
+      "rc": 0,
+      "wall_s": 6.495,
+      "stdout": "",
+      "stderr": ""
+    },
+    "leanchecker_paranoid": {
+      "cmd": "lake env leanchecker-paranoid SparsityBPEProofs",
+      "rc": 0,
+      "wall_s": 7.007,
+      "stdout": "",
+      "stderr": ""
+    }
+  },
+  "status": "PASS"
+}

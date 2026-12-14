@@ -28,7 +28,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_all_lean import REPO, HERE, THM, Suite, is_spec, load_manifest, mask_lean, suite_lean_files  # noqa: E402
+from verify_all_lean import REPO, HERE, THM, TMP_PROBE, Suite, is_spec, load_manifest, mask_lean, suite_lean_files  # noqa: E402
 
 SKIP_DIRS = {".lake", ".venv", ".git", "node_modules", "__pycache__"}
 PRIVATE = re.compile(r"[ \t]*(?:@\[[^\]]*\][ \t]*)?private\b")
@@ -130,7 +130,7 @@ def walk_lean() -> list[Path]:
     out = []
     for dp, dns, fns in os.walk(REPO):
         dns[:] = [d for d in dns if d not in SKIP_DIRS]
-        out += [Path(dp) / f for f in fns if f.endswith(".lean")]
+        out += [Path(dp) / f for f in fns if f.endswith(".lean") and not TMP_PROBE.match(f)]
     return sorted(out)
 
 

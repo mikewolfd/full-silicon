@@ -11,7 +11,7 @@ Single home and master index for **every Lean 4 theorem in this repository**: gi
 | [`suites.toml`](suites.toml) | Canonical registry: path, tier, build targets, Proof/Spec audit pairs, replay verifiers, backing tickets. |
 | [`verify_all_lean.py`](verify_all_lean.py) | Unified pure-stdlib runner: static scan, `lake build`, `leanchecker` (optionally `leanchecker-paranoid`), `audit_lean_proof.py` spec/axiom/vacuity audit, exact-$\mathbb{Q}$ verifiers. Writes a JSON receipt. |
 | [`lean_catalog.py`](lean_catalog.py) | Regenerates the catalog table below and [`catalog.json`](catalog.json); `--inventory` classifies every `.lean` file in the repo. |
-| [`receipts/`](receipts/) | Latest full-verification receipts produced by `verify_all_lean.py`. |
+| [`receipts/`](receipts/) | Verification receipts from `verify_all_lean.py` for the current layout: `standard.json` (all 27 standard-tier suites built, `leanchecker`-replayed, spec/axiom-audited, verifiers run; the one failure, a `sparsity_bpe` verifier path, is fixed and re-run in `sparsity_bpe.json`), `static_all.json` (soundness scan of all 33 suites, including heavy paper artifacts), and `smoke_vacuity.json` (one opaque-conclusion probe per Proof/Spec pair across all 20 companions). |
 
 ---
 

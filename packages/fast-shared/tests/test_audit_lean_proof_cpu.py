@@ -113,6 +113,43 @@ end UnicodeNS
     assert "_AuditVacQ" in probe_short
 
 
+def test_same_line_attribute_decls_are_found_and_probed() -> None:
+    # e.g. research/lean4-companions/lean4_nested_lattice: `@[simp] theorem tuple4_0 ... := rfl`
+    src = """
+def tuple2 {α} (a0 a1 : α) : Fin 2 → α := fun i => if i = 0 then a0 else a1
+@[simp] theorem tuple2_0 {α} (a0 a1 : α) : tuple2 a0 a1 0 = a0 := rfl
+@[simp, grind =] private theorem tuple2_1 {α} (a0 a1 : α) : tuple2 a0 a1 1 = a1 := rfl
+theorem plain (n : Nat) : n = n := rfl
+"""
+    decls = audit.find_decl_spans(audit.strip_lean_comments(src))
+    assert list(decls) == ["tuple2", "tuple2_0", "tuple2_1", "plain"]
+    # attributes are matched but excluded from the compared signature
+    assert decls["tuple2_0"]["norm_sig"].startswith("theorem tuple2_0")
+    assert decls["tuple2_1"]["is_private"] is True
+    # spec without the attribute still matches a proof that carries it
+    spec = "theorem tuple2_0 {α} (a0 a1 : α) : tuple2 a0 a1 0 = a0 := by sorry\n"
+    assert audit.compare_signatures(spec, src, ["tuple2_0"]) == []
+
+    probe = audit.build_vacuity_probe(src, "tuple2_0")
+    # the opaque is inserted before the attribute, never between `@[simp]` and `theorem`
+    assert "opaque _AuditVacQ : Prop\n@[simp] theorem tuple2_0 {α} (a0 a1 : α) : _AuditVacQ" in probe
+    assert "@[simp] opaque" not in probe
+
+
+def test_vacuity_probe_drops_later_dependents() -> None:
+    # A later proof using the target must not make the probe fail for an unrelated reason.
+    src = """
+theorem helper (n : Nat) : n + 0 = n := Nat.add_zero n
+theorem uses_helper (n : Nat) : n + 0 + 0 = n := by rw [helper, helper]
+"""
+    probe = audit.build_vacuity_probe(src, "helper")
+    assert "helper (n : Nat) : _AuditVacQ" in probe
+    assert "uses_helper" not in probe
+    # probing the last declaration keeps everything before it
+    probe_last = audit.build_vacuity_probe(src, "uses_helper")
+    assert "theorem helper (n : Nat) : n + 0 = n" in probe_last
+
+
 def test_compare_signatures_accepts_short_and_qualified_and_catches_namespace_drift() -> None:
     spec = """
 namespace Foo
