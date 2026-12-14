@@ -906,13 +906,20 @@ class BM25Index:
             empty_s = np.full((q_n, eff_k_req), -1e30, dtype=np.float32)
             return (empty_i[0], empty_s[0]) if was_single else (empty_i, empty_s)
 
-        if self.vocab_size > 0 and self.num_windows > 0 and self.cpu_backend != "numpy":
+        if (
+            self.vocab_size > 0
+            and self.num_windows > 0
+            and self.cpu_backend != "numpy"
+            and type(self).score_all is BM25Index.score_all
+        ):
             eff_be, ms_lib = get_bm25_maxscore_lib(cpu_backend=self.cpu_backend)
-            legacy_lib = None
-            if ms_lib is None:
+            ms_fn = getattr(ms_lib, "fast_cpu_bm25_maxscore_topk_filtered", None)
+            legacy_fn = None
+            if ms_fn is None:
                 eff_be, legacy_lib = get_cpu_bm25_lib(cpu_backend=self.cpu_backend)
+                legacy_fn = getattr(legacy_lib, "fast_cpu_bm25_topk_filtered", None)
             self.resolved_cpu_backend = eff_be
-            if ms_lib is not None or legacy_lib is not None:
+            if ms_fn is not None or legacy_fn is not None:
                 q_offsets = np.zeros((q_n + 1,), dtype=np.int64)
                 tids_list: list[int] = []
                 tfs_list: list[float] = []
@@ -948,8 +955,8 @@ class BM25Index:
                 )
                 bs_ptr = eff_bitset.ctypes.data if eff_bitset is not None else 0
                 bs_words = int(eff_bitset.size) if eff_bitset is not None else 0
-                if ms_lib is not None:
-                    ms_lib.fast_cpu_bm25_maxscore_topk_filtered(
+                if ms_fn is not None:
+                    ms_fn(
                         self._term_offsets.ctypes.data,
                         self._posting_doc_ids.ctypes.data,
                         self._posting_scores.ctypes.data,
@@ -977,9 +984,9 @@ class BM25Index:
                         out_sc.ctypes.data,
                     )
                 else:
-                    assert legacy_lib is not None
+                    assert legacy_fn is not None
                     has_flat_blocks = has_blocks and self.doc_offsets is None
-                    legacy_lib.fast_cpu_bm25_topk_filtered(
+                    legacy_fn(
                         self._term_offsets.ctypes.data,
                         self._posting_doc_ids.ctypes.data,
                         self._posting_scores.ctypes.data,
@@ -4201,11 +4208,36 @@ class HybridRetrievalPipeline:
         doc_indices: Sequence[int],
         *,
         deduplicate_labels: bool,
+        global_bool_mask: np.ndarray | None,
     ) -> list[dict[str, Any]]:
         assert self.doc_texts is not None
         n_docs = self._num_docs
+
+        def can_attach(target: int, neighbor: int) -> bool:
+            if global_bool_mask is None:
+                if self.doc_titles is not None:
+                    return self.doc_titles[neighbor] == self.doc_titles[target]
+                return self.doc_ids[neighbor].partition("#")[0] == self.doc_ids[target].partition("#")[0]
+
+            if not global_bool_mask[neighbor]:
+                return False
+            if self.doc_titles is not None and self.doc_titles[neighbor] != self.doc_titles[target]:
+                return False
+            # Only strip a final numeric chunk number. Keep versions such as report#v2.
+            doc_id = self.doc_ids[target]
+            other_id = self.doc_ids[neighbor]
+            if doc_id == other_id:
+                return bool(doc_id.strip())
+            source, _, chunk = doc_id.rpartition("#")
+            other_source, _, other_chunk = other_id.rpartition("#")
+            return (
+                bool(source.strip()) and source == other_source
+                and chunk.isdecimal() and other_chunk.isdecimal()
+            )
         candidates: list[dict[str, Any]] = []
         for doc_idx in doc_indices:
+            if global_bool_mask is not None and not global_bool_mask[doc_idx]:
+                raise ValueError("Rerank candidate outside the allowed document set")
             doc_id = self.doc_ids[doc_idx]
             title = self.doc_titles[doc_idx] if self.doc_titles is not None else doc_id
             if deduplicate_labels:
@@ -4221,22 +4253,10 @@ class HybridRetrievalPipeline:
             if self.doc_headers is not None:
                 card["header"] = self.doc_headers[doc_idx]
             if self.neighbor_context_chars > 0:
-                if doc_idx > 0:
-                    prev_same = (
-                        self.doc_titles[doc_idx - 1] == self.doc_titles[doc_idx]
-                        if self.doc_titles is not None
-                        else (self.doc_ids[doc_idx - 1].split("#", 1)[0] == doc_id.split("#", 1)[0])
-                    )
-                    if prev_same:
-                        card["prev_text"] = self._get_doc_text(doc_idx - 1)[-self.neighbor_context_chars :]
-                if doc_idx + 1 < n_docs:
-                    next_same = (
-                        self.doc_titles[doc_idx + 1] == self.doc_titles[doc_idx]
-                        if self.doc_titles is not None
-                        else (self.doc_ids[doc_idx + 1].split("#", 1)[0] == doc_id.split("#", 1)[0])
-                    )
-                    if next_same:
-                        card["next_text"] = self._get_doc_text(doc_idx + 1)[: self.neighbor_context_chars]
+                if doc_idx > 0 and can_attach(doc_idx, doc_idx - 1):
+                    card["prev_text"] = self._get_doc_text(doc_idx - 1)[-self.neighbor_context_chars :]
+                if doc_idx + 1 < n_docs and can_attach(doc_idx, doc_idx + 1):
+                    card["next_text"] = self._get_doc_text(doc_idx + 1)[: self.neighbor_context_chars]
             candidates.append(card)
         return candidates
 
@@ -4244,6 +4264,7 @@ class HybridRetrievalPipeline:
         self,
         *,
         reranked_cards: Sequence[Mapping[str, Any]],
+        restricted: bool,
         pool_scores: Sequence[tuple[int, float]],
         eff_k: int,
         eff_rr_k: int,
@@ -4284,6 +4305,8 @@ class HybridRetrievalPipeline:
 
         for card in reranked_cards:
             di = int(card["doc_idx"])
+            if restricted and di not in pos_by_doc:
+                raise ValueError("Reranker returned an ID outside the rerank candidate pool")
             if di in seen_docs:
                 continue
             seen_docs.add(di)
@@ -4363,6 +4386,7 @@ class HybridRetrievalPipeline:
         eff_rr_k: int,
         reranker: Any,
         dedup_labels: bool,
+        global_bool_mask: np.ndarray | None,
         w_laya: float,
         w_prior: float,
         d_rank_map: Mapping[int, tuple[int, float]],
@@ -4370,7 +4394,9 @@ class HybridRetrievalPipeline:
         collect_details: bool,
     ) -> tuple[list[int], list[float], list[HybridSearchHit]]:
         rerank_pool = [int(di) for di, _ in pool_scores[:eff_rr_k]]
-        cands = self._build_laya_candidates(rerank_pool, deduplicate_labels=dedup_labels)
+        cands = self._build_laya_candidates(
+            rerank_pool, deduplicate_labels=dedup_labels, global_bool_mask=global_bool_mask
+        )
         reranked_cards = reranker.rerank(
             query=query_text,
             candidates=cands,
@@ -4378,6 +4404,7 @@ class HybridRetrievalPipeline:
         )
         return self._finalize_reranked_cards(
             reranked_cards=reranked_cards,
+            restricted=global_bool_mask is not None,
             pool_scores=pool_scores,
             eff_k=eff_k,
             eff_rr_k=eff_rr_k,
@@ -5227,7 +5254,9 @@ class HybridRetrievalPipeline:
                     continue
                 if use_batch_genrm:
                     rerank_pool = [int(di) for di, _ in pool_scores[:eff_rr_k]]
-                    cands = self._build_laya_candidates(rerank_pool, deduplicate_labels=dedup_labels)
+                    cands = self._build_laya_candidates(
+                        rerank_pool, deduplicate_labels=dedup_labels, global_bool_mask=global_bool_mask
+                    )
                     batch_choice_jobs.append((qi, pool_scores, d_rank_map, cands))
                     continue
                 r_ids, r_scs, r_hits = self._rerank_candidates(
@@ -5237,6 +5266,7 @@ class HybridRetrievalPipeline:
                     eff_rr_k=eff_rr_k,
                     reranker=reranker,
                     dedup_labels=dedup_labels,
+                    global_bool_mask=global_bool_mask,
                     w_laya=w_laya,
                     w_prior=w_prior,
                     d_rank_map=d_rank_map,
@@ -5259,6 +5289,7 @@ class HybridRetrievalPipeline:
                 ):
                     r_ids, r_scs, r_hits = self._finalize_reranked_cards(
                         reranked_cards=reranked_cards,
+                        restricted=global_bool_mask is not None,
                         pool_scores=pool_scores,
                         eff_k=eff_k,
                         eff_rr_k=eff_rr_k,
@@ -5486,7 +5517,9 @@ class HybridRetrievalPipeline:
 
             if use_batch_hybrid_genrm:
                 rerank_pool = [int(di) for di, _ in fused[:eff_rr_k]]
-                cands = self._build_laya_candidates(rerank_pool, deduplicate_labels=dedup_labels)
+                cands = self._build_laya_candidates(
+                    rerank_pool, deduplicate_labels=dedup_labels, global_bool_mask=global_bool_mask
+                )
                 hybrid_batch_jobs.append((qi, fused, d_rank_map, b_rank_map, cands))
                 continue
 
@@ -5497,6 +5530,7 @@ class HybridRetrievalPipeline:
                 eff_rr_k=eff_rr_k,
                 reranker=reranker,
                 dedup_labels=dedup_labels,
+                global_bool_mask=global_bool_mask,
                 w_laya=w_laya,
                 w_prior=w_prior,
                 d_rank_map=d_rank_map,
@@ -5545,6 +5579,7 @@ class HybridRetrievalPipeline:
             ):
                 r_ids, r_scs, r_hits = self._finalize_reranked_cards(
                     reranked_cards=reranked_cards,
+                    restricted=global_bool_mask is not None,
                     pool_scores=fused,
                     eff_k=eff_k,
                     eff_rr_k=eff_rr_k,

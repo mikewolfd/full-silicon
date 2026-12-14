@@ -110,3 +110,37 @@ On a 1.49 million record BGE Small sample, Packed10 used 815 MB locally and 457 
 The native pipeline uses CPU for fewer than eight queries and Metal for larger batches when available. It runs each request immediately. On the M4 Pro with 33 record shards, CPU was faster for one and two queries, four varied by run, and Metal won at eight and sixteen. The threshold is a measured default for this workload. Use `metal=False` to force CPU and `metal=True` to require Metal. Automatic mode retries a failed Metal dispatch on CPU and keeps that pipeline on CPU. Both paths read the same file. Embedding and keyword scoring are independent of this setting.
 
 Benchmark CPU first with `FAST_SILICON_CPU_ONLY=1`. Then compare the same files and queries with Metal enabled, recording actual dispatch, batch size and ranking changes.
+
+## Choose a scenario before building the index
+
+Use these four names with `vpack_profile`. The existing lower-level names and the general CPU default remain available. Supply the workload and available hardware explicitly. These choices never inspect the machine, move work to another device during search, or change an existing index.
+
+| Scenario | Choice |
+| --- | --- |
+| `search` | CPU PQ R64. With `documents=1_000_000` or more, use IVF P80 R128 unless the caller specifies M5 and `batch_size` of at least four. That case keeps PQ R64. |
+| `answer` | CPU PQ R128. Supply aligned text and a BM25 index to combine normalized scores with equal weights and 50 candidates per side. Without the lexical index the vector search remains available. |
+| `match` | Resolve distinct resource IDs with R32. Use grouped9 on M5 and FP16 otherwise. A low score or close runner-up defers the choice. |
+| `batch` | CPU PQ R48 unless the caller offers Metal and a full batch of 256 or more, then Metal (`pq4d_c16/fp16` R64 on M5; `e8q_c4` R192 on M4). With no size specified, `metal=True` assumes the suggested full batch. |
+
+These are choices from development workloads. The million-row and batch cutoffs extrapolate from measured sizes. Recheck other shapes on the target corpus. The measured IVF build used about 12.4 GiB. Keep `large_low_memory` for tighter budgets.
+
+```python
+from fast_shared import BM25Index, vpack_profile
+
+profile = vpack_profile("answer")
+index = profile.build(passage_vectors)
+lexical = BM25Index(passages, max_threads=4)
+pipeline = profile.pipeline(index, lexical, max_threads=4)
+hits = pipeline.search_detailed(questions, query_vectors, k=3, allow_mask=allowed)
+```
+
+Build both indexes from the same ordered passages. Reuse the pipeline across requests to avoid rebuilding row identifiers. Use one permission scope for the whole request. Split requests with different permissions. Supply `texts=questions, bm25_index=lexical` to `profile.search(index, query_vectors, k=3, ...)` for an individual invocation. The existing `hybrid` preset retains its separately calibrated keyword weight of 0.25. The Answer preset returns evidence. The caller must still verify that the answer and citations are supported.
+
+For vocabulary lookup, write a resource-ID mapping with `**matcher.write_kwargs`, open the verified file using `CompactRetrievalSemanticIndex.from_vpack(path, trusted_sidecar_digest=pin, use_metal=matcher.use_metal)` and call the resolver.
+
+```python
+matcher = vpack_profile("match", chip="M5")
+decisions = matcher.match_batch(semantic_index, query_vectors, allowed_rids=allowed_terms)
+```
+
+Each accepted result preserves its resource ID and raw cosine. A deferred result is `None`. The starting floor is 0.65 and the required lead over the next distinct resource is 0.005. The resolver includes close runners-up just below the floor when deciding the lead. Calibrate `min_cosine` and `min_lead` on your vocabulary. Use the original resource search to show alternatives. No semantic threshold replaces an authoritative identifier match.

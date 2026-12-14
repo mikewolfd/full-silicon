@@ -20017,6 +20017,10 @@ void fast_cpu_bm25_topk_filtered(
                     stamp_ptr[wid] = gen;
                     touched.push_back(wid);
                     acc_ptr[wid] = w * posting_scores[idx];
+                } else if (allow_bitset && !doc_offsets && w != 1.0f) {
+                    // Match score_all's float32 multiply then add, even on FMA-capable CPUs.
+                    const volatile float weighted = w * posting_scores[idx];
+                    acc_ptr[wid] += weighted;
                 } else {
                     acc_ptr[wid] += w * posting_scores[idx];
                 }
