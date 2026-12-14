@@ -2,7 +2,7 @@
 
 Use a scenario to describe the requested result and, when useful, select feature settings for one command. A hundred-page report might produce a one-word answer, a two-page summary, or a hundred pages of Markdown. The same source calls for different work in each case.
 
-Read the [evidence by scenario](WORKLOAD_ACCEPTANCE.md) for tested behavior and limits. Use the [qualification guide](WORKLOAD_QUALIFICATION.md) to compare a proposed change with the native settings.
+Read the [evidence by scenario](WORKLOAD_ACCEPTANCE.md) for tested behavior and limits. Use the [qualification guide](WORKLOAD_QUALIFICATION.md) to compare a proposed change with the native settings. See the [workload-defaults review](reviews/workload-defaults/README.md) for the December 2026 gateway and default-setting audit.
 
 ## Scenario inventory
 

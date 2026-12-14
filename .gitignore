@@ -17,4 +17,5 @@ tmp_*/
 *.npz
 !packages/*/tests/fixtures/*.npz
 .claude/
+.licenses/
 .DS_Store
