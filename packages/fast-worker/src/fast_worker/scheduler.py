@@ -313,6 +313,10 @@ class BoPFAgedSJFPolicy:
         if "has_eff_cores" in req and req["has_eff_cores"] is not None:
             if bool(caps.has_eff_cores) != bool(req["has_eff_cores"]):
                 return False, f"require_has_eff_cores({req['has_eff_cores']!r})"
+        if "dual_ane" in req and req["dual_ane"] is not None:
+            node_dual_ane = bool(getattr(caps, "dual_ane", False) or caps.ane_cores >= 32)
+            if node_dual_ane != bool(req["dual_ane"]):
+                return False, f"require_dual_ane({req['dual_ane']!r})"
         if req.get("uses_sme2") and caps.sme2_units <= 0:
             return False, "node_has_no_sme2"
         if "tags" in req and req["tags"] is not None:
@@ -1019,6 +1023,10 @@ class BoPFAgedSJFPolicy:
         if "has_eff_cores" in pref and pref["has_eff_cores"] is not None:
             if bool(caps.has_eff_cores) == bool(pref["has_eff_cores"]):
                 locality += 10.0
+        if "dual_ane" in pref and pref["dual_ane"] is not None:
+            node_dual_ane = bool(getattr(caps, "dual_ane", False) or caps.ane_cores >= 32)
+            if node_dual_ane == bool(pref["dual_ane"]):
+                locality += 15.0
         if pref.get("uses_sme2") and caps.sme2_units > 0:
             locality += 10.0
         if "min_mem_gb" in pref and pref["min_mem_gb"] is not None:

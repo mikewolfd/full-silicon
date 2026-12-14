@@ -1,4 +1,4 @@
-"""Host MacBook / Apple Silicon detection, 6-chip M4/M5 capability matrix, and preflight checks."""
+"""Host MacBook / Apple Silicon detection, M4/M5/M6 capability matrix, and preflight checks."""
 
 from __future__ import annotations
 
@@ -33,8 +33,9 @@ TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
     "ane_cores": 16,
 }
 
-# Validated 6-chip M4 (Apple9) & M5 (Apple10 / NAX) capability matrix.
-# Sources: references/m4-m5-capability-matrix.md & references/m4-vs-m5-architecture.md.
+# Validated M4 (Apple9), M5 (Apple10 / NAX), & M6 (Apple11) capability matrix.
+# Sources: references/m4-m5-capability-matrix.md, references/m4-vs-m5-architecture.md,
+# and Xcode 27.2 SDK Metal/Clang headers.
 SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
     "Apple M4": {
         "chip_family": "M4",
@@ -120,6 +121,34 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_dram_gbs": 490.0,
         "has_eff_cores": False,
     },
+    "Apple M5 Ultra": {
+        "chip_family": "M5 Ultra",
+        "gpu_family": "Apple10",
+        "has_nax": True,
+        "cpu_cores": (30, 32, 36),
+        "gpu_cores": (64, 80),
+        "ane_cores": 32,
+        "mem_gb": (96, 128, 192, 256, 512),
+        "thunderbolt": "TB5",
+        "nominal_bw_gbs": 1228.0,
+        "empirical_gpu_tf": 93.2,
+        "empirical_dram_gbs": 980.0,
+        "has_eff_cores": False,
+    },
+    "Apple M6": {
+        "chip_family": "M6",
+        "gpu_family": "Apple11",
+        "has_nax": True,
+        "cpu_cores": (10, 12),
+        "gpu_cores": (8, 10, 12),
+        "ane_cores": 32,
+        "mem_gb": (16, 24, 32, 48),
+        "thunderbolt": "TB5",
+        "nominal_bw_gbs": 180.0,
+        "empirical_gpu_tf": 16.0,
+        "empirical_dram_gbs": 144.0,
+        "has_eff_cores": True,
+    },
 }
 
 _ARM_OPTIONAL_FEATURE_KEYS: tuple[str, ...] = (
@@ -137,6 +166,12 @@ _ARM_OPTIONAL_FEATURE_KEYS: tuple[str, ...] = (
     "FEAT_SPECRES",
     "FEAT_SPECRES2",
     "FEAT_FP8",
+    "FEAT_FPMR",
+    "FEAT_LUT",
+    "FEAT_FAMINMAX",
+    "FEAT_CPA",
+    "FEAT_CPA2",
+    "FEAT_PAuth_LR",
     "FEAT_SME_F8F16",
     "FEAT_SME_F8F32",
     "FEAT_SME_LUTv2",
@@ -145,6 +180,7 @@ _ARM_OPTIONAL_FEATURE_KEYS: tuple[str, ...] = (
 # Metal GPU family constants (MTLDevice.h).
 _MTL_GPU_FAMILY_APPLE9 = 1009
 _MTL_GPU_FAMILY_APPLE10 = 1010
+_MTL_GPU_FAMILY_APPLE11 = 1011
 _MTL_GPU_FAMILY_METAL4 = 5002
 
 _WARNED = False
@@ -270,6 +306,7 @@ def _probe_metal_device_caps() -> dict[str, bool | None]:
     out: dict[str, bool | None] = {
         "supports_apple9": None,
         "supports_apple10": None,
+        "supports_apple11": None,
         "supports_metal4": None,
         "supports_placement_sparse": None,
     }
@@ -303,6 +340,7 @@ def _probe_metal_device_caps() -> dict[str, bool | None]:
             if msg_bool_p(dev, sel_resp, sel_sf):
                 out["supports_apple9"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_APPLE9))
                 out["supports_apple10"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_APPLE10))
+                out["supports_apple11"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_APPLE11))
                 out["supports_metal4"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_METAL4))
             if msg_bool_p(dev, sel_resp, sel_ps):
                 out["supports_placement_sparse"] = bool(msg_bool(dev, sel_ps))
@@ -380,11 +418,128 @@ def _probe_mlx_runtime() -> dict[str, Any]:
 def _identify_chip_profile(brand: str) -> dict[str, Any] | None:
     if brand in SUPPORTED_APPLE_SILICON_PROFILES:
         return SUPPORTED_APPLE_SILICON_PROFILES[brand]
-    low = brand.lower()
-    for name in ("Apple M5 Max", "Apple M5 Pro", "Apple M5", "Apple M4 Max", "Apple M4 Pro", "Apple M4"):
-        if name.lower() in low:
+    low = brand.strip().lower()
+    if not low:
+        return None
+    for name in sorted(SUPPORTED_APPLE_SILICON_PROFILES, key=len, reverse=True):
+        pat = rf"(?<![a-z0-9]){re.escape(name.lower())}(?![a-z0-9])(?!\s+(?:pro|max|ultra|extreme)\b)"
+        if re.search(pat, low):
             return SUPPORTED_APPLE_SILICON_PROFILES[name]
     return None
+
+
+def _parse_apple_gpu_family_num(value: str | None) -> int | None:
+    """Parse Metal/AGX GPU family generation number (e.g. 'Apple11' -> 11, 'applegpu_g18' -> 11)."""
+    if not value:
+        return None
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    m_apple = re.search(r"apple(?:_?gpu)?_?(\d+)", s)
+    if m_apple is not None:
+        return int(m_apple.group(1))
+    m_g = re.search(r"(?:^|_|agx(?:metal)?)g(\d+)(?:[a-z]?)(?:$|[^a-z0-9])", s)
+    if m_g is not None:
+        g_num = int(m_g.group(1))
+        if g_num >= 17:
+            return g_num - 7  # G17 -> Apple10, G18 -> Apple11, G19 -> Apple12
+        if g_num in (15, 16):
+            return 9  # G15 (M3) & G16 (M4) -> Apple9
+        if g_num == 14:
+            return 8  # G14 (M2) -> Apple8
+        if g_num == 13:
+            return 7  # G13 (M1) -> Apple7
+    return None
+
+
+def _parse_apple_chip_gen(brand: str | None) -> int | None:
+    """Parse Apple M-series generation number (e.g. 'Apple M6' -> 6, 'Apple M5 Ultra' -> 5)."""
+    if not brand:
+        return None
+    m = re.search(r"(?:^|[^a-z0-9])m(\d+)(?:$|[^a-z0-9])", str(brand).strip().lower())
+    return int(m.group(1)) if m is not None else None
+
+
+def _resolve_perflevel_topology(
+    *,
+    perflevel0_cores: int | None,
+    perflevel1_cores: int | None,
+    perflevel2_cores: int | None,
+    perflevel0_name: str | None,
+    perflevel1_name: str | None,
+    perflevel2_name: str | None,
+    nperflevels: int | None = None,
+    profile_has_eff_cores: bool | None = None,
+) -> tuple[int | None, int | None, bool | None, int, tuple[int, ...], tuple[str, ...]]:
+    """Resolve `(perf_cores, eff_cores, has_eff_cores, nperflevels, level_cores, level_names)`.
+
+    Handles 2-level P+E (M4 / Base M5), 2-level E-coreless Super+Performance
+    (M5 Pro / M5 Max / M5 Ultra), and 3-level tri-cluster Super+Performance+Efficiency (M6).
+    """
+    raw_levels: list[tuple[int, int, str | None]] = [
+        (0, perflevel0_cores, perflevel0_name),
+        (1, perflevel1_cores, perflevel1_name),
+        (2, perflevel2_cores, perflevel2_name),
+    ]
+    present = [(idx, cnt, name) for idx, cnt, name in raw_levels if cnt is not None and cnt > 0]
+    if not present:
+        inferred_n = int(nperflevels) if nperflevels is not None and nperflevels > 0 else 0
+        if perflevel0_cores is None and perflevel1_cores is None and perflevel2_cores is None:
+            return None, None, None, inferred_n, (), ()
+        p_val = perflevel0_cores if perflevel0_cores is not None else 0
+        e_val = perflevel1_cores if perflevel1_cores is not None else 0
+        if profile_has_eff_cores is False and e_val == 0:
+            return p_val, 0, False, inferred_n, (), ()
+        return p_val, e_val, (e_val > 0), inferred_n, (), ()
+
+    has_level2 = (perflevel2_cores is not None and perflevel2_cores > 0) or (
+        nperflevels is not None and nperflevels >= 3
+    )
+    eff_nlevels = max(
+        int(nperflevels or 0),
+        max(idx for idx, _, _ in present) + 1,
+    )
+
+    p_total = 0
+    e_total = 0
+    level_cores: list[int] = []
+    level_names: list[str] = []
+    for idx, cnt, raw_name in present:
+        clean_name = (raw_name or "").strip()
+        low_name = clean_name.lower()
+        if idx == 0:
+            is_eff = "eff" in low_name
+            default_label = "Super" if has_level2 else "P"
+        elif idx == 2:
+            if low_name and ("perf" in low_name or "super" in low_name) and "eff" not in low_name:
+                is_eff = False
+            else:
+                is_eff = True
+            default_label = "Efficiency"
+        else:
+            # idx == 1: on tri-cluster chips level 1 is Performance unless explicitly Efficiency;
+            # on 2-level chips level 1 is Efficiency unless named non-Efficiency or known 0-E chip.
+            if has_level2:
+                is_eff = "eff" in low_name
+                default_label = "Performance"
+            elif low_name:
+                is_eff = "eff" in low_name
+                default_label = "E"
+            elif profile_has_eff_cores is False:
+                is_eff = False
+                default_label = "Performance"
+            else:
+                is_eff = True
+                default_label = "E"
+
+        if is_eff:
+            e_total += cnt
+        else:
+            p_total += cnt
+        level_cores.append(int(cnt))
+        level_names.append(clean_name or default_label)
+
+    return p_total, e_total, (e_total > 0), eff_nlevels, tuple(level_cores), tuple(level_names)
 
 
 def _format_cpu_topology(
@@ -392,11 +547,32 @@ def _format_cpu_topology(
     eff_cores: int | None,
     perflevel0_name: str | None,
     perflevel1_name: str | None,
+    perflevel2_cores: int | None = None,
+    perflevel2_name: str | None = None,
+    *,
+    perflevel0_cores: int | None = None,
+    perflevel1_cores: int | None = None,
 ) -> str:
-    if perf_cores is None and eff_cores is None:
-        return "unknown P/E"
     l0 = (perflevel0_name or "").strip()
     l1 = (perflevel1_name or "").strip()
+    l2 = (perflevel2_name or "").strip()
+
+    if perflevel2_cores is not None and perflevel2_cores > 0:
+        c0 = perflevel0_cores if perflevel0_cores is not None else perf_cores
+        c1 = perflevel1_cores
+        parts: list[str] = []
+        if c0 is not None and c0 > 0:
+            parts.append(f"{c0} {l0 or 'Super'}")
+        if c1 is not None and c1 > 0:
+            parts.append(f"{c1} {l1 or 'Performance'}")
+        parts.append(f"{perflevel2_cores} {l2 or 'Efficiency'}")
+        return " + ".join(parts)
+
+    if perflevel0_cores is not None and perflevel1_cores is not None and perflevel1_cores > 0 and (l0 or l1):
+        return f"{perflevel0_cores} {l0 or 'P'} + {perflevel1_cores} {l1 or 'E'}"
+
+    if perf_cores is None and eff_cores is None:
+        return "unknown P/E"
     if l0 or l1:
         parts = []
         if perf_cores is not None:
@@ -416,12 +592,16 @@ def probe_host_hardware() -> dict[str, Any]:
     mem_bytes = _probe_mem_bytes()
     mem_gb = int(round(mem_bytes / (1024**3))) if mem_bytes > 0 else 0
     cpu_cores = _sysctl_int("hw.ncpu") or (os.cpu_count() or 0)
-    perf_cores = _sysctl_int("hw.perflevel0.physicalcpu")
-    eff_cores = _sysctl_int("hw.perflevel1.physicalcpu")
+    nperflevels_raw = _sysctl_int("hw.nperflevels")
+    perflevel0_cores = _sysctl_int("hw.perflevel0.physicalcpu")
+    perflevel1_cores = _sysctl_int("hw.perflevel1.physicalcpu")
+    perflevel2_cores = _sysctl_int("hw.perflevel2.physicalcpu")
     perflevel0_name = _sysctl("hw.perflevel0.name") or None
     perflevel1_name = _sysctl("hw.perflevel1.name") or None
+    perflevel2_name = _sysctl("hw.perflevel2.name") or None
     perflevel0_l2_bytes = _sysctl_int("hw.perflevel0.l2cachesize")
     perflevel1_l2_bytes = _sysctl_int("hw.perflevel1.l2cachesize")
+    perflevel2_l2_bytes = _sysctl_int("hw.perflevel2.l2cachesize")
 
     agx = _ioreg_first_plist("AGXAccelerator")
     gpu_raw = agx.get("gpu-core-count")
@@ -468,15 +648,52 @@ def probe_host_hardware() -> dict[str, Any]:
     chip_family = profile["chip_family"] if profile else None
     thunderbolt = profile["thunderbolt"] if profile else None
 
+    (
+        perf_cores,
+        eff_cores,
+        has_eff_cores,
+        nperflevels,
+        perflevel_cores,
+        perflevel_names,
+    ) = _resolve_perflevel_topology(
+        perflevel0_cores=perflevel0_cores,
+        perflevel1_cores=perflevel1_cores,
+        perflevel2_cores=perflevel2_cores,
+        perflevel0_name=perflevel0_name,
+        perflevel1_name=perflevel1_name,
+        perflevel2_name=perflevel2_name,
+        nperflevels=nperflevels_raw,
+        profile_has_eff_cores=profile.get("has_eff_cores") if profile is not None else None,
+    )
+
     gpu_family: str | None = None
-    if metal_caps["supports_apple10"] is True:
+    if metal_caps["supports_apple11"] is True:
+        gpu_family = "Apple11"
+    elif metal_caps["supports_apple10"] is True:
         gpu_family = "Apple10"
     elif metal_caps["supports_apple9"] is True:
         gpu_family = "Apple9"
-    elif profile is not None:
-        gpu_family = str(profile["gpu_family"])
+    else:
+        parsed_fam = _parse_apple_gpu_family_num(mlx_info["mlx_architecture"]) or _parse_apple_gpu_family_num(
+            metal_plugin_name
+        )
+        if parsed_fam is not None:
+            gpu_family = f"Apple{parsed_fam}"
+        elif profile is not None:
+            gpu_family = str(profile["gpu_family"])
 
-    cpu_topology = _format_cpu_topology(perf_cores, eff_cores, perflevel0_name, perflevel1_name)
+    dual_ane: bool | None = None if ane_cores is None else (ane_cores >= 32)
+
+    cpu_topology = _format_cpu_topology(
+        perf_cores,
+        eff_cores,
+        perflevel0_name,
+        perflevel1_name,
+        perflevel2_cores=perflevel2_cores,
+        perflevel2_name=perflevel2_name,
+        perflevel0_cores=perflevel0_cores,
+        perflevel1_cores=perflevel1_cores,
+    )
 
     hw_out: dict[str, Any] = {
         "system": sys_name,
@@ -489,10 +706,19 @@ def probe_host_hardware() -> dict[str, Any]:
         "cpu_cores": cpu_cores,
         "perf_cores": perf_cores,
         "eff_cores": eff_cores,
+        "has_eff_cores": has_eff_cores,
+        "nperflevels": nperflevels,
+        "perflevel0_cores": perflevel0_cores,
+        "perflevel1_cores": perflevel1_cores,
+        "perflevel2_cores": perflevel2_cores,
         "perflevel0_name": perflevel0_name,
         "perflevel1_name": perflevel1_name,
+        "perflevel2_name": perflevel2_name,
         "perflevel0_l2_bytes": perflevel0_l2_bytes,
         "perflevel1_l2_bytes": perflevel1_l2_bytes,
+        "perflevel2_l2_bytes": perflevel2_l2_bytes,
+        "perflevel_cores": list(perflevel_cores),
+        "perflevel_names": list(perflevel_names),
         "cpu_topology": cpu_topology,
         "gpu_cores": gpu_cores,
         "gpu_family": gpu_family,
@@ -505,9 +731,11 @@ def probe_host_hardware() -> dict[str, Any]:
         "gpu_pstate_count": gpu_pstate_count,
         "supports_apple9": metal_caps["supports_apple9"],
         "supports_apple10": metal_caps["supports_apple10"],
+        "supports_apple11": metal_caps["supports_apple11"],
         "supports_metal4": metal_caps["supports_metal4"],
         "supports_placement_sparse": metal_caps["supports_placement_sparse"],
         "ane_cores": ane_cores,
+        "dual_ane": dual_ane,
         "ane_arch": str(ane_arch) if ane_arch else None,
         "thunderbolt": thunderbolt,
         "macos_version": macos_version or None,
@@ -679,25 +907,53 @@ def coreai_specialization_cache_key_parts(
 
 
 def supports_apple10_nax(hw: dict[str, Any] | None = None) -> bool:
-    """Return True if the host supports Apple10 (M5+) GPU Neural Accelerators (NAX) in MLX/Metal."""
+    """Return True if the host supports Apple10+ (M5/M6+) GPU Neural Accelerators (NAX) in MLX/Metal."""
     info = hw if hw is not None else probe_host_hardware()
     if info.get("system") != "Darwin" or info.get("machine") != "arm64":
         return False
     if info.get("mlx_metal_no_nax"):
         return False
+    a11 = info.get("supports_apple11")
     a10 = info.get("supports_apple10")
-    if a10 is False:
+    if a11 is True or a10 is True:
+        has_nax_hw = True
+    elif a10 is False and a11 is not True:
         return False
-    if a10 is None:
-        gpu_fam = str(info.get("gpu_family") or "")
-        brand = str(info.get("brand") or "")
-        arch = str(info.get("mlx_architecture") or "")
-        if gpu_fam != "Apple10" and "M5" not in brand and not arch.startswith("applegpu_g17"):
-            return False
+    else:
+        fam_num = (
+            _parse_apple_gpu_family_num(info.get("gpu_family"))
+            or _parse_apple_gpu_family_num(info.get("mlx_architecture"))
+            or _parse_apple_gpu_family_num(info.get("metal_plugin_name"))
+        )
+        chip_gen = _parse_apple_chip_gen(info.get("brand")) or _parse_apple_chip_gen(info.get("chip_family"))
+        has_nax_hw = bool((fam_num is not None and fam_num >= 10) or (chip_gen is not None and chip_gen >= 5))
+    if not has_nax_hw:
+        return False
     os_ver = parse_version_tuple(info.get("macos_version"))
     if os_ver and not _version_ge(os_ver, (26, 2)):
         return False
     return True
+
+
+def supports_apple11(hw: dict[str, Any] | None = None) -> bool:
+    """Return True if the host supports Apple11+ (M6+) GPU family capabilities."""
+    info = hw if hw is not None else probe_host_hardware()
+    if info.get("system") != "Darwin" or info.get("machine") != "arm64":
+        return False
+    a11 = info.get("supports_apple11")
+    if a11 is True:
+        return True
+    if a11 is False:
+        return False
+    fam_num = (
+        _parse_apple_gpu_family_num(info.get("gpu_family"))
+        or _parse_apple_gpu_family_num(info.get("mlx_architecture"))
+        or _parse_apple_gpu_family_num(info.get("metal_plugin_name"))
+    )
+    if fam_num is not None:
+        return fam_num >= 11
+    chip_gen = _parse_apple_chip_gen(info.get("brand")) or _parse_apple_chip_gen(info.get("chip_family"))
+    return bool(chip_gen is not None and chip_gen >= 6)
 
 
 def _probe_sdpa_force_fused() -> bool:
@@ -744,14 +1000,26 @@ def detect_apple10_d256_force_fused(
         info = {
             "device_name": hw.get("brand", ""),
             "architecture": hw.get("mlx_architecture", ""),
+            "gpu_family": hw.get("gpu_family", ""),
+            "metal_plugin_name": hw.get("metal_plugin_name", ""),
             "supports_apple10": hw.get("supports_apple10"),
+            "supports_apple11": hw.get("supports_apple11"),
         }
-    if info.get("supports_apple10") is True:
+    if info.get("supports_apple11") is True or info.get("supports_apple10") is True:
         is_m5_plus = True
+    elif info.get("supports_apple10") is False and info.get("supports_apple11") is not True:
+        is_m5_plus = False
     else:
-        dev_name = str(info.get("device_name", "")).lower()
-        arch = str(info.get("architecture", "")).lower()
-        is_m5_plus = ("m5" in dev_name) or ("m6" in dev_name) or ("apple10" in arch) or ("g17" in arch)
+        candidates = (
+            info.get("gpu_family"),
+            info.get("architecture"),
+            info.get("mlx_architecture"),
+            info.get("metal_plugin_name"),
+            info.get("device_name"),
+            info.get("brand"),
+            info.get("chip_family"),
+        )
+        is_m5_plus = any(_is_apple10_device_gen(str(cand)) for cand in candidates if cand)
     if not is_m5_plus:
         return False
     mac_ver = parse_version_tuple(platform.mac_ver()[0] if macos_version is None else macos_version)
@@ -839,7 +1107,7 @@ def should_force_fused_d256_sdpa(
 
 
 def supports_metal4_fp16(hw: dict[str, Any] | None = None) -> bool:
-    """Return True if host supports Metal 4 MPP FP16 tensor operations (macOS >= 26.0, Apple9/Apple10)."""
+    """Return True if host supports Metal 4 MPP FP16 tensor operations (macOS >= 26.0, Apple9+)."""
     info = hw if hw is not None else probe_host_hardware()
     if info.get("system") != "Darwin" or info.get("machine") != "arm64":
         return False
@@ -850,11 +1118,27 @@ def supports_metal4_fp16(hw: dict[str, Any] | None = None) -> bool:
         return False
     if info.get("supports_metal4") is True:
         return True
-    return info.get("gpu_family") in ("Apple9", "Apple10") or _identify_chip_profile(str(info.get("brand") or "")) is not None
+    if (
+        info.get("supports_apple11") is True
+        or info.get("supports_apple10") is True
+        or info.get("supports_apple9") is True
+    ):
+        return True
+    fam_num = (
+        _parse_apple_gpu_family_num(info.get("gpu_family"))
+        or _parse_apple_gpu_family_num(info.get("mlx_architecture"))
+        or _parse_apple_gpu_family_num(info.get("metal_plugin_name"))
+    )
+    if fam_num is not None:
+        return fam_num >= 9
+    chip_gen = _parse_apple_chip_gen(info.get("brand")) or _parse_apple_chip_gen(info.get("chip_family"))
+    if chip_gen is not None:
+        return chip_gen >= 3
+    return _identify_chip_profile(str(info.get("brand") or "")) is not None
 
 
 def supports_metal4_bf16(hw: dict[str, Any] | None = None) -> bool:
-    """Return True if host supports Metal 4 MPP BF16 tensor operands (macOS >= 26.1, Apple9/Apple10)."""
+    """Return True if host supports Metal 4 MPP BF16 tensor operands (macOS >= 26.1, Apple9+)."""
     info = hw if hw is not None else probe_host_hardware()
     if not supports_metal4_fp16(info):
         return False
@@ -862,6 +1146,10 @@ def supports_metal4_bf16(hw: dict[str, Any] | None = None) -> bool:
     if os_ver and not _version_ge(os_ver, (26, 1)):
         return False
     return True
+
+
+supports_metal4_mpp_fp16 = supports_metal4_fp16
+supports_metal4_mpp_bf16 = supports_metal4_bf16
 
 
 def default_roofline_ceilings(hw: dict[str, Any] | None = None) -> tuple[float, float]:
@@ -875,6 +1163,8 @@ def default_roofline_ceilings(hw: dict[str, Any] | None = None) -> tuple[float, 
         if profile["chip_family"] in ("M4 Max", "M5 Max") and info.get("gpu_cores") == 32:
             gpu_tf = round(gpu_tf * 0.8, 2)
             dram_gbs = round(dram_gbs * 0.75, 1)
+        elif profile["chip_family"] == "M5 Ultra" and info.get("gpu_cores") == 64:
+            gpu_tf = round(gpu_tf * 0.8, 2)
         return gpu_tf, dram_gbs
     return 7.4, 200.0
 
@@ -957,6 +1247,7 @@ def preflight_silicon_env(
         (errors if strict else warnings).append(msg)
 
     a10_nax = supports_apple10_nax(hw_info)
+    a11_gpu = supports_apple11(hw_info)
     m4_fp16 = supports_metal4_fp16(hw_info)
     m4_bf16 = supports_metal4_bf16(hw_info)
 
@@ -1013,6 +1304,7 @@ def preflight_silicon_env(
         "require_mlx_min": require_mlx_min,
         "mlx_meets_min": mlx_meets_min,
         "supports_apple10_nax": a10_nax,
+        "supports_apple11": a11_gpu,
         "supports_metal4_fp16": m4_fp16,
         "supports_metal4_bf16": m4_bf16,
         "tf32_enabled": tf32_enabled,
@@ -1033,6 +1325,10 @@ def format_hardware_summary(hw: dict[str, Any]) -> str:
         hw.get("eff_cores"),
         hw.get("perflevel0_name"),
         hw.get("perflevel1_name"),
+        perflevel2_cores=hw.get("perflevel2_cores"),
+        perflevel2_name=hw.get("perflevel2_name"),
+        perflevel0_cores=hw.get("perflevel0_cores"),
+        perflevel1_cores=hw.get("perflevel1_cores"),
     )
     gpu_s = f"{hw['gpu_cores']} GPU cores" if hw.get("gpu_cores") is not None else "GPU cores unknown"
     if hw.get("gpu_family"):
@@ -1272,6 +1568,7 @@ def main(argv: list[str] | None = None) -> int:
                     "tested_reference": TESTED_REFERENCE_HARDWARE,
                     "supported_profiles": list(SUPPORTED_APPLE_SILICON_PROFILES.keys()),
                     "supports_apple10_nax": supports_apple10_nax(hw),
+                    "supports_apple11": supports_apple11(hw),
                     "supports_metal4_fp16": supports_metal4_fp16(hw),
                     "supports_metal4_bf16": supports_metal4_bf16(hw),
                     "core_ai": hw.get("core_ai") or probe_core_ai_support(hw),
@@ -1306,8 +1603,11 @@ __all__ = [
     "should_force_fused_d256_sdpa",
     "summarize_accelerator_placement",
     "supports_apple10_nax",
+    "supports_apple11",
     "supports_metal4_bf16",
     "supports_metal4_fp16",
+    "supports_metal4_mpp_bf16",
+    "supports_metal4_mpp_fp16",
     "warn_if_untested_hardware",
 ]
 

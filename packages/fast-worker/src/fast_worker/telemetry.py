@@ -75,28 +75,32 @@ _DARWIN_THERMAL_STATE_MAP: dict[int, str] = {
 }
 
 # Known Apple Silicon families (ordered longest-first for substring match)
-_APPLE_CHIP_SPECS: tuple[tuple[str, str, bool, bool], ...] = (
-    # (brand_substring, chip_family, has_nax, default_has_eff_cores)
-    ("Apple M5 Ultra", "M5 Ultra", True, False),
-    ("Apple M5 Max", "M5 Max", True, False),
-    ("Apple M5 Pro", "M5 Pro", True, False),
-    ("Apple M5", "M5", True, True),
-    ("Apple M4 Ultra", "M4 Ultra", False, True),
-    ("Apple M4 Max", "M4 Max", False, True),
-    ("Apple M4 Pro", "M4 Pro", False, True),
-    ("Apple M4", "M4", False, True),
-    ("Apple M3 Ultra", "M3 Ultra", False, True),
-    ("Apple M3 Max", "M3 Max", False, True),
-    ("Apple M3 Pro", "M3 Pro", False, True),
-    ("Apple M3", "M3", False, True),
-    ("Apple M2 Ultra", "M2 Ultra", False, True),
-    ("Apple M2 Max", "M2 Max", False, True),
-    ("Apple M2 Pro", "M2 Pro", False, True),
-    ("Apple M2", "M2", False, True),
-    ("Apple M1 Ultra", "M1 Ultra", False, True),
-    ("Apple M1 Max", "M1 Max", False, True),
-    ("Apple M1 Pro", "M1 Pro", False, True),
-    ("Apple M1", "M1", False, True),
+_APPLE_CHIP_SPECS: tuple[tuple[str, str, bool, bool, str, int], ...] = (
+    # (brand_substring, chip_family, has_nax, default_has_eff_cores, gpu_family, default_ane_cores)
+    ("Apple M6 Ultra", "M6 Ultra", True, True, "Apple11", 32),
+    ("Apple M6 Max", "M6 Max", True, True, "Apple11", 32),
+    ("Apple M6 Pro", "M6 Pro", True, True, "Apple11", 32),
+    ("Apple M6", "M6", True, True, "Apple11", 32),
+    ("Apple M5 Ultra", "M5 Ultra", True, False, "Apple10", 32),
+    ("Apple M5 Max", "M5 Max", True, False, "Apple10", 16),
+    ("Apple M5 Pro", "M5 Pro", True, False, "Apple10", 16),
+    ("Apple M5", "M5", True, True, "Apple10", 16),
+    ("Apple M4 Ultra", "M4 Ultra", False, True, "Apple9", 32),
+    ("Apple M4 Max", "M4 Max", False, True, "Apple9", 16),
+    ("Apple M4 Pro", "M4 Pro", False, True, "Apple9", 16),
+    ("Apple M4", "M4", False, True, "Apple9", 16),
+    ("Apple M3 Ultra", "M3 Ultra", False, True, "Apple9", 32),
+    ("Apple M3 Max", "M3 Max", False, True, "Apple9", 16),
+    ("Apple M3 Pro", "M3 Pro", False, True, "Apple9", 16),
+    ("Apple M3", "M3", False, True, "Apple9", 16),
+    ("Apple M2 Ultra", "M2 Ultra", False, True, "Apple8", 32),
+    ("Apple M2 Max", "M2 Max", False, True, "Apple8", 16),
+    ("Apple M2 Pro", "M2 Pro", False, True, "Apple8", 16),
+    ("Apple M2", "M2", False, True, "Apple8", 16),
+    ("Apple M1 Ultra", "M1 Ultra", False, True, "Apple7", 32),
+    ("Apple M1 Max", "M1 Max", False, True, "Apple7", 16),
+    ("Apple M1 Pro", "M1 Pro", False, True, "Apple7", 16),
+    ("Apple M1", "M1", False, True, "Apple7", 16),
 )
 
 _APPLE_GEN_RE = re.compile(r"\bApple\s+M(\d+)(?:\s+(Pro|Max|Ultra))?\b", re.IGNORECASE)
@@ -133,6 +137,23 @@ class HostHardwareProfile:
     os_version: str
     cgroup_cpu_limit: float | None = None
     has_weights: list[str] = field(default_factory=list)
+    gpu_family: str | None = None
+    dual_ane: bool | None = None
+    nperflevels: int = 0
+    perflevel_cores: tuple[int, ...] = ()
+    perflevel_names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.dual_ane is None:
+            object.__setattr__(
+                self,
+                "dual_ane",
+                bool(self.ane_cores is not None and self.ane_cores >= 32),
+            )
+        if not isinstance(self.perflevel_cores, tuple):
+            object.__setattr__(self, "perflevel_cores", tuple(int(c) for c in self.perflevel_cores))
+        if not isinstance(self.perflevel_names, tuple):
+            object.__setattr__(self, "perflevel_names", tuple(str(n) for n in self.perflevel_names))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +163,7 @@ class HostHardwareProfile:
             "node_id": self.node_id,
             "brand": self.brand,
             "chip_family": self.chip_family,
+            "gpu_family": self.gpu_family,
             "hw_model": self.hw_model,
             "mem_gb": self.mem_gb,
             "cpu_cores": self.cpu_cores,
@@ -151,6 +173,10 @@ class HostHardwareProfile:
             "gpu_cores": self.gpu_cores,
             "has_nax": self.has_nax,
             "ane_cores": self.ane_cores,
+            "dual_ane": bool(self.dual_ane),
+            "nperflevels": int(self.nperflevels),
+            "perflevel_cores": list(self.perflevel_cores),
+            "perflevel_names": list(self.perflevel_names),
             "os_version": self.os_version,
             "cgroup_cpu_limit": self.cgroup_cpu_limit,
             "has_weights": list(self.has_weights),
@@ -163,8 +189,18 @@ class HostHardwareProfile:
         has_eff_cores = (eff_cores > 0) if raw_has_eff is None else bool(raw_has_eff)
         gpu_raw = data.get("gpu_cores")
         ane_raw = data.get("ane_cores")
+        ane_val = None if ane_raw is None else int(ane_raw)
+        raw_dual_ane = data.get("dual_ane")
+        dual_ane = (
+            bool(ane_val is not None and ane_val >= 32)
+            if raw_dual_ane is None
+            else bool(raw_dual_ane)
+        )
         cg_raw = data.get("cgroup_cpu_limit")
         weights_raw = data.get("has_weights") or []
+        gpu_fam_raw = data.get("gpu_family")
+        pl_cores_raw = data.get("perflevel_cores") or ()
+        pl_names_raw = data.get("perflevel_names") or ()
         return cls(
             os=str(data.get("os", "")),
             arch=str(data.get("arch", "")),
@@ -172,6 +208,7 @@ class HostHardwareProfile:
             node_id=str(data.get("node_id", "")),
             brand=str(data.get("brand", "")),
             chip_family=None if data.get("chip_family") is None else str(data["chip_family"]),
+            gpu_family=None if gpu_fam_raw is None else str(gpu_fam_raw),
             hw_model=str(data.get("hw_model", "unknown")),
             mem_gb=float(data.get("mem_gb", 0.0)),
             cpu_cores=int(data.get("cpu_cores", 0)),
@@ -180,7 +217,11 @@ class HostHardwareProfile:
             has_eff_cores=has_eff_cores,
             gpu_cores=None if gpu_raw is None else int(gpu_raw),
             has_nax=bool(data.get("has_nax", False)),
-            ane_cores=None if ane_raw is None else int(ane_raw),
+            ane_cores=ane_val,
+            dual_ane=dual_ane,
+            nperflevels=int(data.get("nperflevels", 0)),
+            perflevel_cores=tuple(int(c) for c in pl_cores_raw),
+            perflevel_names=tuple(str(n) for n in pl_names_raw),
             os_version=str(data.get("os_version", "")),
             cgroup_cpu_limit=None if cg_raw is None else float(cg_raw),
             has_weights=[str(w) for w in weights_raw],
@@ -351,21 +392,45 @@ def sanitize_node_id(hostname: str) -> str:
     return cleaned or "node"
 
 
+def _gpu_family_from_agx_plugin(agx_metal_plugin: str | None) -> str | None:
+    if not agx_metal_plugin:
+        return None
+    m_agx = _AGX_GEN_RE.search(agx_metal_plugin)
+    if not m_agx:
+        return None
+    g_num = int(m_agx.group(1))
+    if g_num >= 17:
+        return f"Apple{g_num - 7}"  # G17 -> Apple10, G18 -> Apple11, G19 -> Apple12
+    if g_num in (15, 16):
+        return "Apple9"
+    if g_num == 14:
+        return "Apple8"
+    if g_num == 13:
+        return "Apple7"
+    return None
+
+
 def detect_apple_silicon_profile(
     brand: str,
     *,
     hw_model: str = "",
     perflevel0_cpu: int | None = None,
     perflevel1_cpu: int | None = None,
+    perflevel2_cpu: int | None = None,
+    perflevel0_name: str | None = None,
     perflevel1_name: str | None = None,
+    perflevel2_name: str | None = None,
+    nperflevels: int | None = None,
     total_cores: int = 0,
     agx_metal_plugin: str | None = None,
+    ane_cores: int | None = None,
 ) -> dict[str, Any]:
-    """Classify Apple Silicon chip family, Apple10/NAX support, and P/E topology.
+    """Classify Apple Silicon chip family, GPU family, NAX, Dual-ANE, and 2/3-level topology.
 
-    Handles E-coreless chips (e.g. M5 Pro / M5 Max with 0 Efficiency cores or
-    with ``perflevel1`` reported as ``"Performance"`` rather than
-    ``"Efficiency"``) without importing MLX or allocating a Metal device.
+    Handles E-coreless chips (e.g. M5 Pro / M5 Max / M5 Ultra with 0 Efficiency cores
+    or ``perflevel1`` reported as ``"Performance"``) and tri-cluster chips (e.g. M6
+    with 2 Super + 4 Performance + 6 Efficiency cores via ``hw.perflevel2``) without
+    importing MLX or allocating a Metal device.
     """
     brand_str = (brand or "").strip()
     brand_low = brand_str.lower()
@@ -373,12 +438,16 @@ def detect_apple_silicon_profile(
     chip_family: str | None = None
     has_nax = False
     spec_has_eff: bool | None = None
+    gpu_family: str | None = None
+    spec_ane_cores: int | None = None
 
-    for substr, family, nax, default_eff in _APPLE_CHIP_SPECS:
+    for substr, family, nax, default_eff, default_gpu_fam, default_ane in _APPLE_CHIP_SPECS:
         if substr.lower() in brand_low:
             chip_family = family
             has_nax = nax
             spec_has_eff = default_eff
+            gpu_family = default_gpu_fam
+            spec_ane_cores = default_ane
             break
 
     if chip_family is None:
@@ -388,53 +457,121 @@ def detect_apple_silicon_profile(
             tier = m_gen.group(2)
             chip_family = f"M{gen_num}" + (f" {tier.title()}" if tier else "")
             has_nax = gen_num >= 5
+            if gen_num >= 6:
+                gpu_family = f"Apple{gen_num + 5}"
+                spec_ane_cores = 32
+            elif gen_num == 5:
+                gpu_family = "Apple10"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
+            elif gen_num in (3, 4):
+                gpu_family = "Apple9"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
+            elif gen_num == 2:
+                gpu_family = "Apple8"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
+            elif gen_num == 1:
+                gpu_family = "Apple7"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
 
-    # Secondary Apple10/NAX detection from IOKit MetalPluginName (e.g. AGXG17*)
-    if not has_nax and agx_metal_plugin:
-        m_agx = _AGX_GEN_RE.search(agx_metal_plugin)
-        if m_agx and int(m_agx.group(1)) >= 17:
-            has_nax = True
+    # Secondary Apple10/Apple11/NAX detection from IOKit MetalPluginName (e.g. AGXG17*, AGXG18*)
+    plugin_gpu_fam = _gpu_family_from_agx_plugin(agx_metal_plugin)
+    if plugin_gpu_fam is not None:
+        if gpu_family is None:
+            gpu_family = plugin_gpu_fam
+        if not has_nax:
+            m_agx = _AGX_GEN_RE.search(agx_metal_plugin or "")
+            if m_agx and int(m_agx.group(1)) >= 17:
+                has_nax = True
 
     # Fallback Apple10 detection from hw_model only when brand gave no M-gen
     if not has_nax and chip_family is None and hw_model:
         m_hw = _MAC_MODEL_RE.match(hw_model.strip())
         if m_hw and int(m_hw.group(1)) >= 17:
             has_nax = True
+            if gpu_family is None:
+                gpu_family = "Apple10"
 
-    # Resolve P-core / E-core counts cleanly
+    # Resolve P-core / E-core counts cleanly across 2-level and 3-level (tri-cluster) topologies.
     l0 = perflevel0_cpu if (perflevel0_cpu is not None and perflevel0_cpu > 0) else 0
     l1 = perflevel1_cpu if (perflevel1_cpu is not None and perflevel1_cpu > 0) else 0
-    l1_name = (perflevel1_name or "").strip().lower()
+    l2 = perflevel2_cpu if (perflevel2_cpu is not None and perflevel2_cpu > 0) else 0
+    l0_name = (perflevel0_name or "").strip()
+    l1_name = (perflevel1_name or "").strip()
+    l2_name = (perflevel2_name or "").strip()
 
-    # If perflevel1 is explicitly non-efficiency (e.g. M5 Pro/Max "Super" + "Performance"),
-    # or the known chip profile has no E-cores and perflevel1 is not explicitly "Efficiency",
-    # fold l1 into perf_cores and set eff_cores = 0.
-    l1_is_efficiency = True
-    if l1 <= 0:
-        l1_is_efficiency = False
-    elif l1_name and "eff" not in l1_name:
-        l1_is_efficiency = False
-    elif not l1_name and spec_has_eff is False:
-        l1_is_efficiency = False
+    has_tri_cluster = l2 > 0 or (nperflevels is not None and nperflevels >= 3)
+    raw_levels: list[tuple[int, int, str]] = [
+        (0, l0, l0_name),
+        (1, l1, l1_name),
+        (2, l2, l2_name),
+    ]
+    present_levels = [(idx, cnt, name) for idx, cnt, name in raw_levels if cnt > 0]
 
-    if l1_is_efficiency:
-        perf_cores = l0 if l0 > 0 else max(0, total_cores - l1)
-        eff_cores = l1
+    perflevel_cores: list[int] = []
+    perflevel_names: list[str] = []
+    if present_levels:
+        p_total = 0
+        e_total = 0
+        for idx, cnt, raw_name in present_levels:
+            low_name = raw_name.lower()
+            if idx == 0:
+                is_eff = "eff" in low_name
+                default_lbl = "Super" if has_tri_cluster else "Performance"
+            elif idx == 2:
+                if low_name and ("perf" in low_name or "super" in low_name) and "eff" not in low_name:
+                    is_eff = False
+                else:
+                    is_eff = True
+                default_lbl = "Efficiency"
+            else:
+                if has_tri_cluster:
+                    is_eff = "eff" in low_name
+                    default_lbl = "Performance"
+                elif low_name:
+                    is_eff = "eff" in low_name
+                    default_lbl = "Efficiency"
+                elif spec_has_eff is False:
+                    is_eff = False
+                    default_lbl = "Performance"
+                else:
+                    is_eff = True
+                    default_lbl = "Efficiency"
+
+            if is_eff:
+                e_total += cnt
+            else:
+                p_total += cnt
+            perflevel_cores.append(int(cnt))
+            perflevel_names.append(raw_name or default_lbl)
+
+        perf_cores = p_total if p_total > 0 else max(0, total_cores - e_total)
+        eff_cores = e_total
+        eff_nperflevels = max(int(nperflevels or 0), max(idx for idx, _, _ in present_levels) + 1)
     else:
-        perf_cores = (l0 + l1) if (l0 + l1) > 0 else max(0, total_cores)
+        perf_cores = max(0, total_cores)
         eff_cores = 0
+        eff_nperflevels = int(nperflevels) if (nperflevels is not None and nperflevels > 0) else 0
 
     cpu_cores = total_cores if total_cores > 0 else (perf_cores + eff_cores)
     if perf_cores == 0 and cpu_cores > 0 and eff_cores == 0:
         perf_cores = cpu_cores
 
+    resolved_ane = ane_cores if ane_cores is not None else spec_ane_cores
+    dual_ane = bool(resolved_ane is not None and resolved_ane >= 32)
+
     return {
         "chip_family": chip_family,
+        "gpu_family": gpu_family,
         "has_nax": has_nax,
         "cpu_cores": int(cpu_cores),
         "perf_cores": int(perf_cores),
         "eff_cores": int(eff_cores),
         "has_eff_cores": eff_cores > 0,
+        "ane_cores": resolved_ane,
+        "dual_ane": dual_ane,
+        "nperflevels": int(eff_nperflevels),
+        "perflevel_cores": tuple(perflevel_cores),
+        "perflevel_names": tuple(perflevel_names),
     }
 
 
@@ -1811,9 +1948,13 @@ class DarwinTelemetryProbe:
             self._total_mem_gb = mem_gb if mem_gb > 0 else self._total_mem_gb
 
             ncpu = self._sysctl_int(b"hw.ncpu") or (os.cpu_count() or 1)
+            nperflevels = self._sysctl_int(b"hw.nperflevels")
             l0_cpu = self._sysctl_int(b"hw.perflevel0.physicalcpu")
             l1_cpu = self._sysctl_int(b"hw.perflevel1.physicalcpu")
+            l2_cpu = self._sysctl_int(b"hw.perflevel2.physicalcpu")
+            l0_name = self._sysctl_str(b"hw.perflevel0.name") or None
             l1_name = self._sysctl_str(b"hw.perflevel1.name") or None
+            l2_name = self._sysctl_str(b"hw.perflevel2.name") or None
 
             gpu_cores = self._cf_prop_int(self._agx_svc, "gpu-core-count") if self._agx_svc else None
             agx_plugin = (
@@ -1829,9 +1970,14 @@ class DarwinTelemetryProbe:
                 hw_model=hw_model,
                 perflevel0_cpu=l0_cpu,
                 perflevel1_cpu=l1_cpu,
+                perflevel2_cpu=l2_cpu,
+                perflevel0_name=l0_name,
                 perflevel1_name=l1_name,
+                perflevel2_name=l2_name,
+                nperflevels=nperflevels,
                 total_cores=ncpu,
                 agx_metal_plugin=agx_plugin,
+                ane_cores=ane_cores,
             )
 
             os_ver = self._sysctl_str(b"kern.osproductversion") or platform.mac_ver()[0] or platform.release()
@@ -1839,6 +1985,7 @@ class DarwinTelemetryProbe:
             if os_build:
                 os_ver = f"{os_ver} ({os_build})"
 
+            resolved_ane = ane_cores if ane_cores is not None else chip["ane_cores"]
             profile = HostHardwareProfile(
                 os=platform.system(),
                 arch=platform.machine(),
@@ -1846,6 +1993,7 @@ class DarwinTelemetryProbe:
                 node_id=sanitize_node_id(hostname),
                 brand=brand,
                 chip_family=chip["chip_family"],
+                gpu_family=chip["gpu_family"],
                 hw_model=hw_model,
                 mem_gb=mem_gb,
                 cpu_cores=chip["cpu_cores"],
@@ -1854,7 +2002,11 @@ class DarwinTelemetryProbe:
                 has_eff_cores=chip["has_eff_cores"],
                 gpu_cores=gpu_cores,
                 has_nax=chip["has_nax"],
-                ane_cores=ane_cores,
+                ane_cores=resolved_ane,
+                dual_ane=bool(resolved_ane is not None and resolved_ane >= 32),
+                nperflevels=chip["nperflevels"],
+                perflevel_cores=chip["perflevel_cores"],
+                perflevel_names=chip["perflevel_names"],
                 os_version=os_ver,
                 cgroup_cpu_limit=None,
                 has_weights=scan_weight_dirs(self._weights_dirs),

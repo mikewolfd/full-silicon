@@ -11,6 +11,7 @@ from enum import StrEnum
 import hashlib
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 
@@ -261,6 +262,7 @@ _BOOL_SELECTOR_KEYS: frozenset[str] = frozenset(
     {
         "has_nax",
         "has_eff_cores",
+        "dual_ane",
         "uses_sme2",
     }
 )
@@ -1716,6 +1718,9 @@ def compute_code_fingerprint(package_dir: Path | str | None = None) -> str:
     return f"{__version__}+{h.hexdigest()[:12]}"
 
 
+_APPLE_M_GEN_RE = re.compile(r"(?:^|[^a-z0-9])m(\d+)(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
 def infer_gpu_family(
     *,
     chip_family: str = "",
@@ -1723,16 +1728,23 @@ def infer_gpu_family(
     os_name: str = "darwin",
     gpu_cores: int = 0,
 ) -> str:
-    """Infer Apple Silicon GPU architecture family (e.g. Apple9 for M3/M4, Apple10 for M5)."""
+    """Infer Apple Silicon GPU architecture family (Apple9=M3/M4, Apple10=M5, Apple11=M6)."""
     chip = (chip_family or "").strip().lower()
-    if chip.startswith("m5") or has_nax:
+    m_gen = _APPLE_M_GEN_RE.search(chip)
+    if m_gen is not None:
+        gen = int(m_gen.group(1))
+        if gen >= 6:
+            return f"Apple{gen + 5}"
+        if gen == 5:
+            return "Apple10"
+        if gen in (3, 4):
+            return "Apple9"
+        if gen == 2:
+            return "Apple8"
+        if gen == 1:
+            return "Apple7"
+    if has_nax:
         return "Apple10"
-    if chip.startswith("m4") or chip.startswith("m3"):
-        return "Apple9"
-    if chip.startswith("m2"):
-        return "Apple8"
-    if chip.startswith("m1"):
-        return "Apple7"
     if (os_name or "").strip().lower() == "darwin" and gpu_cores > 0 and chip.startswith("m"):
         return chip.upper()
     return ""
@@ -1755,6 +1767,10 @@ class NodeCapabilities:
     gpu_cores: int = 0
     has_nax: bool = False
     ane_cores: int = 0
+    dual_ane: bool | None = None
+    nperflevels: int = 0
+    perflevel_cores: list[int] = field(default_factory=list)
+    perflevel_names: list[str] = field(default_factory=list)
     sme2_units: int = 0
     tags: list[str] = field(default_factory=list)
     has_weights: list[str] = field(default_factory=list)
@@ -1764,6 +1780,8 @@ class NodeCapabilities:
     def __post_init__(self) -> None:
         if self.has_eff_cores is None:
             self.has_eff_cores = self.eff_cores > 0
+        if self.dual_ane is None:
+            self.dual_ane = self.ane_cores >= 32
         if self.cpu_cores <= 0 and (self.perf_cores > 0 or self.eff_cores > 0):
             self.cpu_cores = self.perf_cores + self.eff_cores
         if not self.gpu_family:
@@ -1789,6 +1807,10 @@ class NodeCapabilities:
             "gpu_cores": int(self.gpu_cores),
             "has_nax": bool(self.has_nax),
             "ane_cores": int(self.ane_cores),
+            "dual_ane": bool(self.dual_ane),
+            "nperflevels": int(self.nperflevels),
+            "perflevel_cores": [int(c) for c in self.perflevel_cores],
+            "perflevel_names": [str(n) for n in self.perflevel_names],
             "sme2_units": int(self.sme2_units),
             "tags": list(self.tags),
             "has_weights": list(self.has_weights),
@@ -1819,6 +1841,20 @@ class NodeCapabilities:
         has_nax = _parse_strict_bool(data.get("has_nax", False), "has_nax")
         ane_cores = _parse_int(data.get("ane_cores", 0), "ane_cores")
         assert ane_cores is not None
+        raw_dual_ane = data.get("dual_ane")
+        dual_ane = (
+            _parse_strict_bool(raw_dual_ane, "dual_ane")
+            if raw_dual_ane is not None
+            else None
+        )
+        nperflevels = _parse_int(data.get("nperflevels", 0), "nperflevels")
+        assert nperflevels is not None
+        perflevel_cores = [
+            int(c) for c in _parse_list(data.get("perflevel_cores", []), "perflevel_cores")
+        ]
+        perflevel_names = [
+            str(n) for n in _parse_list(data.get("perflevel_names", []), "perflevel_names")
+        ]
         sme2_units = _parse_int(data.get("sme2_units", 0), "sme2_units")
         assert sme2_units is not None
         tags = _parse_list(data.get("tags", []), "tags")
@@ -1837,6 +1873,10 @@ class NodeCapabilities:
             gpu_cores=gpu_cores,
             has_nax=has_nax,
             ane_cores=ane_cores,
+            dual_ane=dual_ane,
+            nperflevels=nperflevels,
+            perflevel_cores=perflevel_cores,
+            perflevel_names=perflevel_names,
             sme2_units=sme2_units,
             tags=tags,
             has_weights=has_weights,
