@@ -1306,6 +1306,7 @@ def _get_decode_routes_kernel(mx: Any) -> Any:
                 }
                 routes[i] = route;
             """,
+            ensure_row_contiguous=True,
         )
     return _OMX_QMV_KERNELS[key]
 
@@ -1621,6 +1622,7 @@ def _get_four_token_prefill_kernel(mx: Any) -> Any:
                     }
                 }
             """,
+            ensure_row_contiguous=True,
         )
     return _OMX_QMV_KERNELS[key]
 

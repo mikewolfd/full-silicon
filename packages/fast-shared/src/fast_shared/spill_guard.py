@@ -3223,7 +3223,7 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
         buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
                        "routes": "device uint*"},
     )
-    for has_bias, fused in ((False, False), (True, False), (True, True)):
+    for has_bias, fused in ((False, False), (False, True), (True, False), (True, True)):
         ctx.capture_one(
             f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}", omx,
             lambda has_bias=has_bias, fused=fused: omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused),
@@ -3912,6 +3912,47 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
             "doc_scores": "device float*",
         },
     )
+    from fast_shared import _vpack_ivf_metal as ivf_metal
+
+    ivf_common_ov = {
+        "q_const": "const device float*",
+        "probed_lists": "const device uint*",
+        "list_offsets": "const device int*",
+        "vec_ids": "const device uint*",
+        "cfg": "const device uint*",
+        "out_keys": "device ulong*",
+        "out_scores": "device float*",
+        "out_ids": "device uint*",
+    }
+    for dim in (512, 1024):
+        for m_sw in (4, 8):
+            ctx.capture_one(
+                f"vpack_v3_ivf_gw1b_4bq_fused_d{dim}_m{m_sw}",
+                ivf_metal,
+                lambda dim=dim, m_sw=m_sw: ivf_metal._build_ivf_gw1b_4bq_fused_topk_kernel(dim, m_per_subwarp=m_sw),
+                hot_path="vpack Metal IVF-GW1B fused register-TopK (fs-id6i)",
+                t_metal="float",
+                buf_overrides={
+                    **ivf_common_ov,
+                    "q_planes": "const device uint*",
+                    "q_delta": "const device float*",
+                    "d_bits": "const device uint*",
+                    "d_norms": "const device half*",
+                },
+            )
+            ctx.capture_one(
+                f"vpack_v3_ivf_pq4d_fused_d{dim}_m{m_sw}",
+                ivf_metal,
+                lambda dim=dim, m_sw=m_sw: ivf_metal._build_ivf_pq4d_fused_topk_kernel(dim, m_per_subwarp=m_sw),
+                hot_path="vpack Metal IVF-PQ4D fused register-TopK (fs-id6i)",
+                t_metal="float",
+                buf_overrides={
+                    **ivf_common_ov,
+                    "T": "const device float*",
+                    "codes": "const device uint*",
+                    "scale_bias": "const device half*",
+                },
+            )
 
 
 def _collect_fast_shared_weighted_cvp(ctx: _CollectorCtx) -> None:

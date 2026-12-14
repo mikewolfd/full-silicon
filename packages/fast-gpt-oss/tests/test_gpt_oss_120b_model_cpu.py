@@ -293,6 +293,8 @@ def test_120b_synthetic_2l_128e_pack_zero_spike_load_forward_and_q4_rewind(
         assert model.is_omx_xort is True
         assert model.allow_quantized_router is False
         assert model._fast_all_quant is False
+        assert model._use_xort_nax is False
+        assert model._use_xort_windowed_prefill is False
         assert model._mmap_embed is not None and model._mmap_embed.wired_bytes == 0
         assert model.d_ff == 32 and model.num_local_experts == 128
         assert model.vocab_n == 256 and model.full_vocab_size == 512
@@ -638,3 +640,48 @@ def test_separate_lm_head_shard_skipped_missing_interm_inferred_and_cpu_decode_g
         assert lg_cpu2.shape == (2, model.vocab_n)
     finally:
         model.close()
+
+
+def test_uniform_xort_20b_nax_and_windowed_prefill_gating_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify _use_xort_nax & _use_xort_windowed_prefill stay strictly gated to uniform 20B L=12."""
+    import fast_gpt_oss.model as gmod
+    from fast_shared import moe_xort_mixed_metal as omx
+
+    src_dir = _build_synthetic_128e_source_checkpoint(
+        tmp_path / "src_32e", num_experts=32, hidden=64, interm=64, num_layers=1
+    )
+    out_dir = tmp_path / "packed_32e_uniform"
+    pack_gpt_oss_checkpoint(
+        source=src_dir,
+        output_dir=out_dir,
+        preset="uniform-xort",
+        xort_L=12,
+        n_alpha=1,
+        hot_format="none",
+        n_hot=0,
+        embed_quant="bf16",
+        lm_head_quant="q4",
+        attn_quant="bf16",
+        force_cpu=True,
+    )
+
+    # 1. On M5 NAX hardware, uniform 32E L=12 enables _use_xort_nax and disables windowed prefill.
+    monkeypatch.setattr(gmod, "_detect_m5_nax_moe", lambda _mx: True)
+    monkeypatch.setattr(omx, "supports_windowed_xort_prefill", lambda _mx: True)
+    m_m5 = FastGptOssModel(out_dir, compile_kernels=False)
+    try:
+        assert m_m5._use_xort_nax is True
+        assert m_m5._use_xort_windowed_prefill is False
+    finally:
+        m_m5.close()
+
+    # 2. On non-NAX hardware, H=d_ff=64 != 2880 keeps _use_xort_windowed_prefill False.
+    monkeypatch.setattr(gmod, "_detect_m5_nax_moe", lambda _mx: False)
+    m_small = FastGptOssModel(out_dir, compile_kernels=False)
+    try:
+        assert m_small._use_xort_nax is False
+        assert m_small._use_xort_windowed_prefill is False
+    finally:
+        m_small.close()

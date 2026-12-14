@@ -8,10 +8,10 @@
         "macos_version": "26.6",
         "supports_metal4": true,
         "supports_apple10_nax": false,
-        "total_audited": 426,
-        "zero_spill_count": 410,
+        "total_audited": 575,
+        "zero_spill_count": 559,
         "spilling_count": 16,
-        "skipped_count": 18,
+        "skipped_count": 27,
         "const_device_violation_count": 8
       },
       "kernels": {
@@ -20,18 +20,6 @@
         },
         "fast_shared.l5_metal::l5_enc_accurate_r5_dg1": {
           "spill_bytes": 1552
-        },
-        "fast_bge_small.gpu::bge_mpp_bias_gelu": {
-          "spill_bytes": 736,
-          "const_device_violation": true
-        },
-        "fast_bge_small.gpu::bge_mpp_bias": {
-          "spill_bytes": 720,
-          "const_device_violation": true
-        },
-        "fast_bge_small.gpu::bge_mpp_bias_res": {
-          "spill_bytes": 704,
-          "const_device_violation": true
         },
         "fast_shared.weighted_cvp::l5_r4_stacked_wcvp_dg1": {
           "spill_bytes": 416
@@ -51,6 +39,18 @@
         },
         "fast_shared.xor_trellis_metal::xort_viterbi_L14": {
           "spill_bytes": 240
+        },
+        "fast_bge_small.gpu::bge_mpp_bias": {
+          "spill_bytes": 208,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_mpp_bias_gelu": {
+          "spill_bytes": 208,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_mpp_bias_res": {
+          "spill_bytes": 208,
+          "const_device_violation": true
         },
         "fast_embeddinggemma_2.gpu::emb2_pg64": {
           "spill_bytes": 208,

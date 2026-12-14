@@ -99,6 +99,214 @@ def test_omx_xort_validation_and_normalization_cpu() -> None:
     with pytest.raises(ValueError, match="Unsupported hot_format"):
         omx.normalize_hot_format("fp8")
 
+
+def test_supports_windowed_xort_prefill_gating_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeMx:
+        def __init__(self, device_name: str | None) -> None:
+            self._info = {} if device_name is None else {"device_name": device_name}
+
+        def device_info(self) -> dict[str, Any]:
+            return dict(self._info)
+
+    monkeypatch.setattr(omx, "_metal_active", lambda _mx: False)
+    assert omx.supports_windowed_xort_prefill(_FakeMx("Apple M4 Pro")) is False
+
+    monkeypatch.setattr(omx, "_metal_active", lambda _mx: True)
+    assert omx.supports_windowed_xort_prefill(_FakeMx("Apple M4 Pro")) is True
+    assert omx.supports_windowed_xort_prefill(_FakeMx("Apple M5")) is False
+    assert omx.supports_windowed_xort_prefill(_FakeMx("Apple M4 Max")) is False
+    assert omx.supports_windowed_xort_prefill(_FakeMx(None)) is False
+
+
+def test_xort_48196f48_kernels_enforce_row_contiguous_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, dict[str, Any]] = {}
+
+    class _FakeFast:
+        @staticmethod
+        def metal_kernel(**kwargs: Any) -> dict[str, Any]:
+            captured[str(kwargs["name"])] = kwargs
+            return kwargs
+
+    class _FakeMx:
+        fast = _FakeFast()
+
+    monkeypatch.setattr(omx, "_OMX_QMV_KERNELS", {})
+    omx._get_decode_routes_kernel(_FakeMx())
+    omx._get_four_token_prefill_kernel(_FakeMx())
+    omx._get_grouped_decode_qmv_kernel(_FakeMx(), has_bias=False, fused=True)
+
+    assert captured["omx_xort_decode_routes"].get("ensure_row_contiguous") is True
+    assert captured["omx_xort_prefill_4x4"].get("ensure_row_contiguous") is True
+    assert captured["omx_xort_grouped_decode_bias0_act1"].get("ensure_row_contiguous") is True
+
+
+def test_four_token_prefill_partial_group_tile_math_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    call_log: dict[str, Any] = {}
+
+    class _FakeArray:
+        def __init__(self, arr: np.ndarray, dtype: Any = None) -> None:
+            self.arr = np.asarray(arr)
+            self.dtype = dtype
+            self.shape = self.arr.shape
+            self.size = int(self.arr.size)
+
+    class _FakeMx:
+        uint32 = np.uint32
+        float16 = np.float16
+
+        @staticmethod
+        def array(data: Any, dtype: Any = None) -> _FakeArray:
+            return _FakeArray(np.asarray(data, dtype=dtype), dtype=dtype)
+
+    def _fake_kernel(**kwargs: Any) -> list[str]:
+        call_log.update(kwargs)
+        return ["ok"]
+
+    monkeypatch.setattr(omx, "_get_four_token_prefill_kernel", lambda _mx: _fake_kernel)
+    monkeypatch.setattr(omx, "_get_u32_params", lambda _mx, *vals: tuple(vals))
+
+    counts = np.array([0, 1, 4, 5, 9], dtype=np.int64)
+    w = _FakeArray(np.empty((5, 2880, 2880), dtype=np.float16), dtype=np.float16)
+    lhs = _FakeArray(np.arange(int(counts.sum()), dtype=np.uint32), dtype=np.uint32)
+    x = _FakeArray(np.empty((4, 2880), dtype=np.float16), dtype=np.float16)
+
+    out = omx._four_token_prefill(_FakeMx(), x, w, lhs, counts)
+    assert out == "ok"
+    groups_np = call_log["inputs"][3].arr
+    expected_groups = np.array(
+        [
+            [0, 1, 1],
+            [1, 5, 2],
+            [5, 10, 3],
+            [9, 10, 3],
+            [10, 19, 4],
+            [14, 19, 4],
+            [18, 19, 4],
+        ],
+        dtype=np.uint32,
+    )
+    np.testing.assert_array_equal(groups_np, expected_groups)
+    assert call_log["grid"] == (2880 // 4 * 32, 7, 1)
+    assert call_log["threadgroup"] == (128, 1, 1)
+    assert call_log["output_shapes"] == [(19, 2880)]
+    assert call_log["output_dtypes"] == [np.float16]
+
+
+def test_prefill_routing_window_validation_and_cpu_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mlx.core as mx
+
+    monkeypatch.setattr(omx, "_metal_active", lambda _mx=None: False)
+    rng = np.random.default_rng(224)
+    width = 128
+    gu_p, gu_m = _make_random_xort_tensors(rng, 4, 2 * width, width, L=12)
+    dn_p, dn_m = _make_random_xort_tensors(rng, 4, width, width, L=12)
+    x = mx.array(rng.standard_normal((12, width)), dtype=mx.float16)
+    experts = mx.array([[0, 1]] * 6 + [[2, 3]] * 6, dtype=mx.uint32)
+    weights = {
+        "k_dim": width,
+        "interm_dim": width,
+        "L": 12,
+        "gu_xort_packed": mx.array(gu_p),
+        "gu_xort_meta": mx.array(gu_m),
+        "dn_xort_packed": mx.array(dn_p),
+        "dn_xort_meta": mx.array(dn_m),
+        "prefill_dequant_min_m": 4,
+    }
+
+    for bad_window in (0, -1, -32):
+        with pytest.raises(ValueError, match="prefill_routing_window must be positive"):
+            omx.moe_xort_mixed_switch_glu(x, experts, prefill_routing_window=bad_window, **weights)
+
+    ref = omx.moe_xort_mixed_switch_glu(x, experts, prefill_routing_window=None, **weights)
+    win = omx.moe_xort_mixed_switch_glu(x, experts, prefill_routing_window=4, **weights)
+    mx.eval(ref, win)
+    np.testing.assert_array_equal(np.asarray(win), np.asarray(ref))
+
+
+@pytest.mark.parametrize(
+    ("m_tokens", "e_cold", "group_decode_tasks", "expect_grouped"),
+    [
+        (4, 32, True, True),
+        (2, 32, True, True),
+        (8, 32, True, True),
+        (1, 32, True, False),
+        (9, 32, True, False),
+        (4, 128, True, False),
+        (4, 32, False, False),
+    ],
+)
+def test_grouped_decode_dispatch_gating_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    m_tokens: int,
+    e_cold: int,
+    group_decode_tasks: bool,
+    expect_grouped: bool,
+) -> None:
+    import mlx.core as mx
+
+    dim = 2880
+    top_k = 4
+    calls: dict[str, int] = {"routes": 0, "grouped_gu": 0, "fused_gu": 0, "qmv_dn_routes": 0}
+
+    def _fake_validate(packed: Any, meta: Any, *, K: int, L: int) -> tuple[int, int, int, bool]:
+        return (int(packed.shape[0]), int(packed.shape[1]), (K + 127) // 128, False)
+
+    def _fake_routes_kern(_mx: Any) -> Any:
+        def _run(**kwargs: Any) -> list[Any]:
+            calls["routes"] += 1
+            return [mx.zeros(kwargs["output_shapes"][0], dtype=mx.uint32)]
+
+        return _run
+
+    def _fake_grouped_decode(*args: Any, **kwargs: Any) -> Any:
+        calls["grouped_gu"] += 1
+        return mx.zeros((m_tokens * top_k, dim), dtype=mx.float16)
+
+    def _fake_fused_gu(*args: Any, **kwargs: Any) -> Any:
+        calls["fused_gu"] += 1
+        return mx.zeros((m_tokens * top_k, dim), dtype=mx.float16)
+
+    def _fake_qmv(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("decode_routes") is not None:
+            calls["qmv_dn_routes"] += 1
+        return mx.zeros((m_tokens * top_k, int(kwargs["n_dim"])), dtype=mx.float16)
+
+    monkeypatch.setattr(omx, "_metal_active", lambda _mx=None: True)
+    monkeypatch.setattr(omx, "validate_xort_g128_tensors", _fake_validate)
+    monkeypatch.setattr(omx, "_get_decode_routes_kernel", _fake_routes_kern)
+    monkeypatch.setattr(omx, "_launch_grouped_decode", _fake_grouped_decode)
+    monkeypatch.setattr(omx, "_launch_omx_fused_gu_act_metal", _fake_fused_gu)
+    monkeypatch.setattr(omx, "_launch_omx_qmv_metal", _fake_qmv)
+
+    # Lightweight stub tensors (shapes only, never read by the stubbed kernels)
+    x = mx.zeros((m_tokens, dim), dtype=mx.float16)
+    experts = mx.zeros((m_tokens, top_k), dtype=mx.uint32)
+    gu_p = mx.broadcast_to(mx.zeros((1, 1, 1), dtype=mx.uint32), (e_cold, 2 * dim, 1))
+    gu_m = mx.broadcast_to(mx.zeros((1, 1, 1), dtype=mx.uint32), (e_cold, 2 * dim, 1))
+    dn_p = mx.broadcast_to(mx.zeros((1, 1, 1), dtype=mx.uint32), (e_cold, dim, 1))
+    dn_m = mx.broadcast_to(mx.zeros((1, 1, 1), dtype=mx.uint32), (e_cold, dim, 1))
+
+    out = omx.moe_xort_mixed_switch_glu(
+        x,
+        experts,
+        k_dim=dim,
+        interm_dim=dim,
+        n_hot=0,
+        L=12,
+        gu_xort_packed=gu_p,
+        gu_xort_meta=gu_m,
+        dn_xort_packed=dn_p,
+        dn_xort_meta=dn_m,
+        prefill_dequant_min_m=16,
+        fused_gu_max_m=64,
+        group_decode_tasks=group_decode_tasks,
+    )
+    assert out.shape == (m_tokens, top_k, dim)
+    if expect_grouped:
+        assert calls == {"routes": 1, "grouped_gu": 1, "fused_gu": 0, "qmv_dn_routes": 1}
+    else:
+        assert calls == {"routes": 0, "grouped_gu": 0, "fused_gu": 1, "qmv_dn_routes": 0}
+
     assert omx.normalize_moe_act("clamped_swiglu") == "clamped_swiglu"
     assert omx.normalize_moe_act("silu") == "swiglu"
     assert omx.normalize_moe_act("gelu_approx") == "geglu"
