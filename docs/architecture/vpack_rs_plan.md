@@ -1,22 +1,22 @@
 # `vpack-rs` Architecture & Migration Plan: One Shared Rust Retrieval Core
 
 Status: Proposed (Implementation-Ready Architecture Plan)
-Target Workspace: `packages/vpack-rs/`
-Minimum Supported Rust Version (MSRV): Rust `1.85` (Edition `2024`, pinned via `packages/vpack-rs/rust-toolchain.toml`)
+Target Workspace: `packages/fast-search/`
+Minimum Supported Rust Version (MSRV): Rust `1.85` (Edition `2024`, pinned via `packages/fast-search/rust-toolchain.toml`)
 Standards Baseline: Microsoft Pragmatic Rust Guidelines (`2026-02-21` compliance)
 
 ---
 
 ## 1. Executive Summary & Problem Statement
 
-`packages/fast-shared/src/fast_shared/cpu_kernels.py` has grown to **26,362 lines** of Python-embedded C++17 source strings compiled on-the-fly via `subprocess` + `ctypes`. Meanwhile, retrieval logic is duplicated across four incompatible surfaces:
+`packages/fast-search/src/fast_search/backends/cpu.py` has grown to **26,362 lines** of Python-embedded C++17 source strings compiled on-the-fly via `subprocess` + `ctypes`. Meanwhile, retrieval logic is duplicated across four incompatible surfaces:
 
 1. **Python + embedded C++17 (`cpu_kernels.py`, `_vpack_*.py`, `vpack_ivf.py`, `hybrid_retrieval.py`)**: runtime C++ compiler dependency, slow multi-ISA x86 build orchestration (`build_multi_isa_x86_shared_lib`), and high Python/ctypes wrapper latency per query (`+63 us` live search tax that caused Part A of `fs-1wz7` segmented IVF delta search to miss its `<= 1.05x` gate at `1.067x–1.29x`, plus `O(Q_toks * N_docs)` Python scatter overhead in `fs-j673` `IVFMaxSimIndex`).
-2. **Browser JavaScript (`packages/fast-shared/examples/vpack-webgpu/vpack.js`)**: 340 lines of hand-maintained scalar JS with manual FP16 decoding, no SIMD128 FastScan, no `BM25`, and a separate `index.json` + sidecar loader that drifts from `.vpack v3`.
+2. **Browser JavaScript (`packages/fast-search/examples/vpack-webgpu/vpack.js`)**: 340 lines of hand-maintained scalar JS with manual FP16 decoding, no SIMD128 FastScan, no `BM25`, and a separate `index.json` + sidecar loader that drifts from `.vpack v3`.
 3. **Native C++ Consumers (SereneDB and native apps)**: cannot embed `fast-shared` without dragging in a Python interpreter and NumPy runtime.
 4. **Low-RAM Archive Serving (1.49M-record legislative/document archives)**: Python object heap overhead and GC pressure inflate idle RSS even when vectors and text (`MmapTextStore`, `fs-xa2r`) live in read-only `mmap` files.
 
-**Goal:** Build a single pure-Rust retrieval workspace under `packages/vpack-rs/` that guarantees **100% byte-for-byte binary compatibility** with existing `.vpack v3` (`RFVP0001`) and `ivf_mmap_v1` (`FSIVFPQ1` / `FSIVFMS1`) files, matches or beats existing C++17 ARM NEON throughput (`>= 0.98x` paired ABBA across `B=1..64`), slashes `B=1` Python wrapper overhead below `3 us`, and powers four targets from one verified core:
+**Goal:** Build a single pure-Rust retrieval workspace under `packages/fast-search/` that guarantees **100% byte-for-byte binary compatibility** with existing `.vpack v3` (`RFVP0001`) and `ivf_mmap_v1` (`FSIVFPQ1` / `FSIVFMS1`) files, matches or beats existing C++17 ARM NEON throughput (`>= 0.98x` paired ABBA across `B=1..64`), slashes `B=1` Python wrapper overhead below `3 us`, and powers four targets from one verified core:
 
 | Target Artifact | Crate | Consumer | Key Unlock |
 | --- | --- | --- | --- |
@@ -44,9 +44,9 @@ Standards Baseline: Microsoft Pragmatic Rust Guidelines (`2026-02-21` compliance
 
 ### Monorepo Workspace Integration (`pyproject.toml`)
 
-Root `pyproject.toml` currently declares `[tool.uv.workspace] members = ["packages/*"]`. Creating `packages/vpack-rs/` without updating that glob would make `uv sync` attempt to parse a bare Cargo workspace as a Python package.
+Root `pyproject.toml` currently declares `[tool.uv.workspace] members = ["packages/*"]`. Creating `packages/fast-search/` without updating that glob would make `uv sync` attempt to parse a bare Cargo workspace as a Python package.
 
-- **Required config in Wave R0:** Add `exclude = ["packages/vpack-rs"]` to `[tool.uv.workspace]` while `vpack-py` is developed as an opt-in wheel (built via `maturin develop --release -m packages/vpack-rs/crates/vpack-py/Cargo.toml`), OR point an explicit workspace member to `packages/vpack-rs/crates/vpack-py` once prebuilt wheels and `pyproject.toml` (`build-backend = "maturin"`) are active in CI.
+- **Required config in Wave R0:** Add `exclude = ["packages/fast-search"]` to `[tool.uv.workspace]` while `vpack-py` is developed as an opt-in wheel (built via `maturin develop --release -m packages/fast-search/crates/vpack-py/Cargo.toml`), OR point an explicit workspace member to `packages/fast-search/crates/vpack-py` once prebuilt wheels and `pyproject.toml` (`build-backend = "maturin"`) are active in CI.
 - `fast-shared` treats `vpack_rs` as an optional native acceleration module (`importlib` lazy load) until Wave R3 cutover, preserving pure-Python + NumPy fallback on unsupported targets.
 
 ---
@@ -57,7 +57,7 @@ Root `pyproject.toml` currently declares `[tool.uv.workspace] members = ["packag
 
 ### 3.1 `.vpack v3` Container (`RFVP0001`, `schemaVersion = "3"`)
 
-Reference: `packages/fast-shared/src/fast_shared/vpack_compressed.py` (`write_vpack_v3`, `open_vpack_v3_mmap`).
+Reference: `packages/fast-search/src/fast_search/vpack.py` (`write_vpack_v3`, `open_vpack_v3_mmap`).
 
 ```text
 Offset 0..8:                   Magic ASCII bytes b"RFVP0001"
@@ -84,7 +84,7 @@ Mandatory reader validation invariants (fail-closed before creating any typed sl
 
 ### 3.2 `ivf_pq4d_mmap_v1` (`FSIVFPQ1`) & `ivf_maxsim_mmap_v1` (`FSIVFMS1`)
 
-Reference: `packages/fast-shared/src/fast_shared/vpack_ivf.py` (`save_mmap`, `load_mmap`).
+Reference: `packages/fast-search/src/fast_search/ivf.py` (`save_mmap`, `load_mmap`).
 
 - Directory containing `manifest.json` (`schemaVersion = "1"`, `format = "ivf_pq4d_mmap_v1"` or `"ivf_maxsim_mmap_v1"`, `alignment = 64`), `index.bin`, and optional `rerank.f16`.
 - Every shard begins with a 64-byte zero-padded magic header (`b"FSIVFPQ1"` or `b"FSIVFMS1"`), followed by 64-byte-aligned sections described by `{offset, nbytes, dtype, shape}` in `manifest.json`.
@@ -108,12 +108,12 @@ Every Rust kernel MUST satisfy these exact parity contracts against the Python/C
 
 ---
 
-## 4. Crate & Workspace Architecture (`packages/vpack-rs/`)
+## 4. Crate & Workspace Architecture (`packages/fast-search/`)
 
 Following Microsoft Pragmatic Rust Guidelines (`M-SMALLER-CRATES`, `M-FEATURES-ADDITIVE`, `M-OOBE`, `M-AVOID-STATICS`, `M-TYPES-SEND`, `M-DONT-LEAK-TYPES`), the workspace is split into focused crates with clean dependency direction:
 
 ```text
-packages/vpack-rs/
+packages/fast-search/
 ├── Cargo.toml                       # Virtual workspace + shared [workspace.lints] & release profiles
 ├── rust-toolchain.toml              # Pins Rust 1.85+ with rustfmt, clippy, wasm32-unknown-unknown
 ├── crates/
@@ -214,7 +214,7 @@ packages/vpack-rs/
 
 ### 4.4 `vpack-wasm`: Replacing `examples/vpack-webgpu/vpack.js`
 
-Current `packages/fast-shared/examples/vpack-webgpu/vpack.js` (340 lines) manually re-implements `hadamardBlocks`, `prepareQuery`, `halfValues`, `Packed10` refinement, `countBits`, and scalar JS scans for `gw1b_fwht` and `pq4d_c16` only.
+Current `packages/fast-search/examples/vpack-webgpu/vpack.js` (340 lines) manually re-implements `hadamardBlocks`, `prepareQuery`, `halfValues`, `Packed10` refinement, `countBits`, and scalar JS scans for `gw1b_fwht` and `pq4d_c16` only.
 
 `vpack-wasm` compiles `vpack-core` with `--no-default-features` (zero `std`, zero `mmap`, zero threads required in single-threaded browser workers) for `wasm32-unknown-unknown` with `-C target-feature=+simd128` (plus a feature-detected scalar fallback for legacy browsers without SIMD128):
 
@@ -228,7 +228,7 @@ Current `packages/fast-shared/examples/vpack-webgpu/vpack.js` (340 lines) manual
 Strictly enforces `M-ISOLATE-DLL-STATE` (portable `#[repr(C)]` types only; zero cross-DLL `static`, `TypeId`, `Vec`, or `String` sharing) and zero-unwind panic safety:
 
 ```c
-/* Generated by cbindgen into packages/vpack-rs/crates/vpack-ffi/include/vpack.h */
+/* Generated by cbindgen into packages/fast-search/crates/vpack-ffi/include/vpack.h */
 typedef struct VpackIndex VpackIndex;
 typedef struct VpackIvfIndex VpackIvfIndex;
 typedef struct VpackBm25Index VpackBm25Index;
@@ -278,7 +278,7 @@ void vpack_index_free(VpackIndex* index);
 
 ### 4.6 `vpack-server`: Thin Low-RAM Archive Daemon
 
-- Optional binary crate (`packages/vpack-rs/crates/vpack-server`) using `axum` + `tokio` + `mimalloc` (`M-MIMALLOC-APPS`) + structured `tracing` events (`M-LOG-STRUCTURED`, zero raw PII/path leaks).
+- Optional binary crate (`packages/fast-search/crates/vpack-server`) using `axum` + `tokio` + `mimalloc` (`M-MIMALLOC-APPS`) + structured `tracing` events (`M-LOG-STRUCTURED`, zero raw PII/path leaks).
 - Loads read-only `mmap` shards (`IVFPQ4D` + `BM25` + `MmapTextStore`) for 1.49M-record public archives and executes CPU search on a dedicated bounded `rayon` pool via `tokio::task::spawn_blocking` (keeping async I/O workers non-blocking per `M-YIELD-POINTS`).
 - Endpoints: `GET /healthz`, `POST /v1/search/dense`, `POST /v1/search/bm25`, `POST /v1/search/hybrid` (RRF / TMM-CC fusion + top-`k` late text hydration from `MmapTextStore`).
 - Memory target: **`< 20 MB` process RSS overhead** above OS page-cache-backed `mmap` pages, fitting 8/16/24/36/48 GB buckets cleanly with `swap_delta_mib <= 0`.
@@ -287,7 +287,7 @@ void vpack_index_free(VpackIndex* index);
 
 ## 5. Static Verification, Safety & Lint Discipline (`ms-rust`)
 
-`packages/vpack-rs/Cargo.toml` configures workspace-wide lints directly from Microsoft Pragmatic Rust Guidelines (`M-STATIC-VERIFICATION`, `M-LINT-OVERRIDE-EXPECT`, `M-CANONICAL-DOCS`):
+`packages/fast-search/Cargo.toml` configures workspace-wide lints directly from Microsoft Pragmatic Rust Guidelines (`M-STATIC-VERIFICATION`, `M-LINT-OVERRIDE-EXPECT`, `M-CANONICAL-DOCS`):
 
 ```toml
 [workspace.lints.rust]
@@ -320,7 +320,7 @@ unnecessary_safety_doc = "warn"
 unused_result_ok = "warn"
 ```
 
-Mandatory CI check-in gates for `packages/vpack-rs/`:
+Mandatory CI check-in gates for `packages/fast-search/`:
 1. `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
 2. `cargo test --workspace` (unit, golden binary round-trip against Python fixtures, edge-case `NaN`/zero-norm/tie/bitset tests).
 3. `cargo miri test -p vpack-core --no-default-features` (verifies zero UB across `format/view.rs`, `fwht.rs`, `topk.rs`, and `simd/scalar.rs`).
@@ -338,7 +338,7 @@ Every wave runs **paired ABBA benchmarks** via `.venv/bin/fast-worker run --prof
 ### Wave R0 — Workspace Foundation, Container Parity, `osq_2b`/`osq_4b` + `pq4d_c16`, and `vpack-py` Spike
 
 - **Scope:**
-  - Scaffold `packages/vpack-rs/` (`vpack-core`, `vpack-py`, `rust-toolchain.toml`, `[tool.uv.workspace]` exclude/config).
+  - Scaffold `packages/fast-search/` (`vpack-core`, `vpack-py`, `rust-toolchain.toml`, `[tool.uv.workspace]` exclude/config).
   - Implement validated zero-copy `.vpack v3` (`RFVP0001`) + `ivf_mmap_v1` (`FSIVFPQ1`/`FSIVFMS1`) readers/writers, bit-exact NumPy-compatible `fwht128x2`, `MinTopK`, `allow_bitset`.
   - Implement `osq_2b` (4-query-tiled `vqtbl1q_u8` FastScan + FP32 polish), `osq_4b` (`vdotq_s32` SDOT), `pq4d_c16` FastScan, and FP16/`Packed10`/`Grouped9` Stage-2 rerankers across NEON, AVX2/AVX-512, and scalar.
   - Expose opt-in `vpack-py` (`cpu_backend="rust"` in Python callers).
@@ -368,7 +368,7 @@ Every wave runs **paired ABBA benchmarks** via `.venv/bin/fast-worker run --prof
 ### Wave R2 — Browser `vpack-wasm`, SereneDB `vpack-ffi` C ABI, and `vpack-server` Daemon
 
 - **Scope:**
-  - Build `vpack-wasm` (`wasm32-unknown-unknown` + `simd128` + scalar fallback) and swap `packages/fast-shared/examples/vpack-webgpu/vpack.js` CPU scan + query prep + `Packed10` rerank + `BM25` onto `vpack-wasm` while preserving `pq4d.wgsl`/`scan.wgsl` WebGPU acceleration.
+  - Build `vpack-wasm` (`wasm32-unknown-unknown` + `simd128` + scalar fallback) and swap `packages/fast-search/examples/vpack-webgpu/vpack.js` CPU scan + query prep + `Packed10` rerank + `BM25` onto `vpack-wasm` while preserving `pq4d.wgsl`/`scan.wgsl` WebGPU acceleration.
   - Build `vpack-ffi` (`libvpack.{a,dylib,so}` + `include/vpack.h`), plus a C++17 integration harness verifying zero-Python SereneDB-style open/search/filter/close under ASan/UBSan (`-fsanitize=address,undefined`).
   - Build `vpack-server` binary targeting 1.49M-record archives (`MmapTextStore` + hybrid `IVFPQ4D` + `BM25`).
 - **Acceptance & Parity Gates:**
@@ -400,7 +400,7 @@ Below are ready-to-create tickets structured for `tk` (matching repo conventions
 
 1. **`[vpack-rs][R0-a] Workspace Scaffold, Zero-Copy .vpack v3 / ivf_mmap_v1 Parser & Bit-Exact FWHT`**
    - **Deps:** Epic | **Tags:** `vpack-rs, rust, format, cpu`
-   - **Scope:** Create `packages/vpack-rs/` (`Cargo.toml`, `rust-toolchain.toml`, `vpack-core`), add `exclude = ["packages/vpack-rs"]` to root `pyproject.toml`, implement `bytemuck`-validated zero-copy `.vpack v3` (`RFVP0001`) + `ivf_mmap_v1` (`FSIVFPQ1`/`FSIVFMS1`) readers/writers, bit-exact NumPy PCG64 `fwht128x2` signs, `MinTopK`, and `allow_bitset`.
+   - **Scope:** Create `packages/fast-search/` (`Cargo.toml`, `rust-toolchain.toml`, `vpack-core`), add `exclude = ["packages/fast-search"]` to root `pyproject.toml`, implement `bytemuck`-validated zero-copy `.vpack v3` (`RFVP0001`) + `ivf_mmap_v1` (`FSIVFPQ1`/`FSIVFMS1`) readers/writers, bit-exact NumPy PCG64 `fwht128x2` signs, `MinTopK`, and `allow_bitset`.
    - **Acceptance Criteria:** 100% golden byte-for-byte round-trip parity with Python test fixtures; `cargo miri test -p vpack-core --no-default-features` clean; `cargo clippy -- -D warnings` clean; `cargo hack --feature-powerset check` clean; `make leak-check` clean.
 
 2. **`[vpack-rs][R0-b] Core SIMD Codecs (OSQ-2b/4b, PQ4D-C16, FP16/Packed10/Grouped9) & Opt-In vpack-py Wheel`**

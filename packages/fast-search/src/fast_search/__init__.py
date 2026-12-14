@@ -1,0 +1,88 @@
+"""`fast-search`: Cross-platform compressed vector, IVF, MaxSim, BM25, PoTAS, and hybrid search.
+
+Imports lazily so bare ``import fast_search`` completes in < 30 ms without loading MLX or compiling C++ kernels.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+__version__ = "0.1.0"
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # Math & ISA
+    "truncate_and_normalize": ("fast_search._math", "truncate_and_normalize"),
+    "CpuBackendMode": ("fast_search.backends.isa", "CpuBackendMode"),
+    "VALID_CPU_BACKEND_MODES": ("fast_search.backends.isa", "VALID_CPU_BACKEND_MODES"),
+    "detect_cpu_isa": ("fast_search.backends.isa", "detect_cpu_isa"),
+    "resolve_cpu_backend": ("fast_search.backends.isa", "resolve_cpu_backend"),
+    # Profiles
+    "DEFAULT_VPACK_CODEC": ("fast_search.profiles", "DEFAULT_VPACK_CODEC"),
+    "VPACK_PROFILES": ("fast_search.profiles", "VPACK_PROFILES"),
+    "VPackProfile": ("fast_search.profiles", "VPackProfile"),
+    "vpack_profile": ("fast_search.profiles", "vpack_profile"),
+    # Codecs & .vpack v3
+    "OsqIndex": ("fast_search.codecs.osq", "OsqIndex"),
+    "OsqCodec": ("fast_search.codecs.osq", "OsqCodec"),
+    "VALID_OSQ_CODECS": ("fast_search.codecs.osq", "VALID_OSQ_CODECS"),
+    "VPackV3MmapHandle": ("fast_search.vpack", "VPackV3MmapHandle"),
+    "open_vpack_v3": ("fast_search.vpack", "open_vpack_v3"),
+    "write_vpack_v3": ("fast_search.vpack", "write_vpack_v3"),
+    "make_fwht_signs": ("fast_search.codecs.common", "make_fwht_signs"),
+    "fwht128x2": ("fast_search.codecs.common", "fwht128x2"),
+    # Retrieval Index & IVF
+    "CompactRetrievalIndex": ("fast_search.index", "CompactRetrievalIndex"),
+    "CompressedCodec": ("fast_search.index", "CompressedCodec"),
+    "IndexMode": ("fast_search.index", "IndexMode"),
+    "L5EncoderMode": ("fast_search.index", "L5EncoderMode"),
+    "WindowAgg": ("fast_search.index", "WindowAgg"),
+    "VALID_COMPRESSED_CODECS": ("fast_search.index", "VALID_COMPRESSED_CODECS"),
+    "VALID_INDEX_MODES": ("fast_search.index", "VALID_INDEX_MODES"),
+    "build_compressed_index": ("fast_search.index", "build_compressed_index"),
+    "open_compressed_index": ("fast_search.index", "open_compressed_index"),
+    "save_compressed_index": ("fast_search.index", "save_compressed_index"),
+    "build_ivf_index": ("fast_search.index", "build_ivf_index"),
+    "open_ivf_index": ("fast_search.index", "open_ivf_index"),
+    "save_ivf_index": ("fast_search.index", "save_ivf_index"),
+    "IVFPQ4DIndex": ("fast_search.ivf", "IVFPQ4DIndex"),
+    "IVFMaxSimIndex": ("fast_search.ivf", "IVFMaxSimIndex"),
+    "MetalIVFIndex": ("fast_search.backends.ivf_metal", "MetalIVFIndex"),
+    # Lexical, Hybrid & PoTAS
+    "BM25Index": ("fast_search.hybrid", "BM25Index"),
+    "MmapTextStore": ("fast_search.hybrid", "MmapTextStore"),
+    "HybridRetrievalPipeline": ("fast_search.hybrid", "HybridRetrievalPipeline"),
+    "GenRMRerankFusion": ("fast_search.hybrid", "GenRMRerankFusion"),
+    "LayaRerankFusion": ("fast_search.rerank", "LayaRerankFusion"),
+    "build_contextual_subchunk_index": ("fast_search.hybrid", "build_contextual_subchunk_index"),
+    "encode_contextual_subchunks": ("fast_search.hybrid", "encode_contextual_subchunks"),
+    "PoTASCalibrator": ("fast_search.potas", "PoTASCalibrator"),
+    "PoTASConfig": ("fast_search.potas", "PoTASConfig"),
+    "fit_potas_tail_calibration": ("fast_search.potas", "fit_potas_tail_calibration"),
+    "potas_align_and_merge": ("fast_search.potas", "potas_align_and_merge"),
+    "potas_align_and_merge_multi": ("fast_search.potas", "potas_align_and_merge_multi"),
+}
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {"backends", "cli", "codecs", "hybrid", "index", "ivf", "potas", "profiles", "rerank", "vpack"}
+)
+
+__all__ = ["__version__", *sorted(_LAZY_EXPORTS.keys())]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        mod_name, attr = _LAZY_EXPORTS[name]
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr)
+        globals()[name] = val
+        return val
+    if name in _LAZY_SUBMODULES:
+        mod = importlib.import_module(f"fast_search.{name}")
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module 'fast_search' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__) | set(_LAZY_SUBMODULES))

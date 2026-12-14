@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
+    "fast-search>=0.1.0",
     "fast-shared",
     "fast-qwen3>=0.1.0",
     "huggingface-hub>=0.25",
@@ -38,5 +39,6 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.uv.sources]
+fast-search = { workspace = true }
 fast-shared = { workspace = true }
 fast-qwen3 = { workspace = true }

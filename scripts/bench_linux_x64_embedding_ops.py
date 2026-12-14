@@ -34,7 +34,7 @@ from fast_shared import (
     pq4d_c16_score_maxsim_fastscan,
     pq4d_c16_topk_dense_fastscan,
 )
-from fast_shared.vpack_compressed import prepare_queries_cpu, quantize_query_4bit_planes_cpu
+from fast_search.vpack import prepare_queries_cpu, quantize_query_4bit_planes_cpu
 
 
 def _cpu_model_name() -> str:

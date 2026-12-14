@@ -8,7 +8,8 @@ Operating rules, verification targets, hardware scheduling workflow, and in-repo
 
 | Package | Role | Platform Scope |
 | --- | --- | --- |
-| `packages/fast-shared` | Shared MLX/Metal 4/Core ML/ANE runtime, cross-platform C++17 SIMD retrieval (`cpu_kernels`), `hw_check`, `agx_telemetry`, `idle_evict`, `bench`, and repo skills | macOS Apple Silicon (CPU retrieval also Linux `x86_64`/`ARM64`) |
+| `packages/fast-search` | Standalone compressed vector, IVF, MaxSim, BM25, PoTAS, and hybrid search (`.vpack v3`, `OSQ`, `PQ4D`, `E8`, `L5`, C++17 SIMD, WebGPU demo, planned `crates/` Rust/WASM core) | macOS Apple Silicon + Linux `x86_64`/`ARM64` (**numpy-only core; optional Metal/MLX**) |
+| `packages/fast-shared` | Shared MLX/Metal 4/Core ML/ANE runtime, `hw_check`, `agx_telemetry`, `idle_evict`, `bench`, backward-compat `fast_search` shims, and repo skills | macOS Apple Silicon (LLM CPU codecs & shims also Linux `x86_64`/`ARM64`) |
 | `packages/fast-worker` | Hardware-aware job scheduler with CPU, GPU, ANE, and memory-heavy queues | macOS Apple Silicon + Linux `x86_64`/`ARM64` (**zero MLX/numpy/third-party deps**) |
 | `packages/fast-bge-small`, `fast-embeddinggemma-2`, `fast-pplx` | Dense & contextual embedding engines (GPU + 16-core ANE `hetero`/`hetero2`) | macOS Apple Silicon |
 | `packages/fast-gemma4`, `fast-qwen3`, `fast-qwen4`, `fast-gpt-oss` | Batched LLM/VLM/MoE inference, grammar-constrained JSON, rolling decode, QLoRA/GRPO | macOS Apple Silicon |

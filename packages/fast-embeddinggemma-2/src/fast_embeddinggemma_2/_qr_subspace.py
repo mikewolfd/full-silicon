@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 
-from fast_shared.retrieval_index import EMB2_Q512_QR_VECTOR_SPACE
+from fast_search.index import EMB2_Q512_QR_VECTOR_SPACE
 
 EMB2_SOURCE_DIM: int = 768
 EMB2_SUBSPACE_DIM: int = 512

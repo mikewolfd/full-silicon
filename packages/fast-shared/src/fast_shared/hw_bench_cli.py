@@ -63,8 +63,8 @@ from fast_shared.hw_check import (
     supports_metal4_bf16,
     supports_metal4_fp16,
 )
-from fast_shared.hybrid_retrieval import BM25Index, HybridRetrievalPipeline
-from fast_shared.retrieval_index import CompactRetrievalIndex
+from fast_search.hybrid import BM25Index, HybridRetrievalPipeline
+from fast_search.index import CompactRetrievalIndex
 from fast_shared.roofline import (
     build_engine_rooflines,
     compute_model_roofline,

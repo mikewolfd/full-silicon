@@ -8,6 +8,7 @@ requires-python = ">=3.12"
 urls = { Homepage = "https://github.com/mikewolfd/full-silicon", Repository = "https://github.com/mikewolfd/full-silicon", Issues = "https://github.com/mikewolfd/full-silicon/issues" }
 dependencies = [
     "mlx>=0.32.4",
+    "fast-search",
     "fast-shared",
     "fast-bge-small",
     "fast-embeddinggemma-2",
@@ -47,6 +48,7 @@ extract = [
 members = ["packages/*"]
 
 [tool.uv.sources]
+fast-search = { workspace = true }
 fast-shared = { workspace = true }
 fast-bge-small = { workspace = true }
 fast-embeddinggemma-2 = { workspace = true }

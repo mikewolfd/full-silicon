@@ -28,7 +28,7 @@ from fast_shared.cold_head import (
     SafeTensorMMap,
     SafeTensorRange as _TensorRange,
 )
-from fast_shared.cpu_kernels import (
+from fast_shared._llm_cpu_kernels import (
     ple_cache_insert_cpu,
     ple_cache_probe_cpu,
     ple_q4_g32_to_bf16_cpu,

@@ -90,7 +90,7 @@ def main():
         parser.error("--include-selection requires the AVX2/FMA scorer")
     binary = args.library
     if binary is None:
-        from fast_shared.cpu_kernels import get_cpu_retrieval_lib
+        from fast_search.backends.cpu import get_cpu_retrieval_lib
 
         active, library = get_cpu_retrieval_lib(args.backend)
         if active != args.backend or library is None:
