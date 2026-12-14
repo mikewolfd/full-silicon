@@ -68,7 +68,7 @@ _FORBIDDEN_TOKEN_MSG = (
     "Use --token-file <path>, FAST_WORKER_TOKEN_FILE, or FAST_WORKER_TOKEN instead."
 )
 
-_BOOL_SELECTOR_KEYS: frozenset[str] = frozenset({"has_nax", "has_eff_cores", "uses_sme2"})
+_BOOL_SELECTOR_KEYS: frozenset[str] = frozenset({"has_nax", "has_eff_cores", "dual_ane", "uses_sme2"})
 _FLOAT_SELECTOR_KEYS: frozenset[str] = frozenset({"min_mem_gb"})
 _INT_SELECTOR_KEYS: frozenset[str] = frozenset(
     {

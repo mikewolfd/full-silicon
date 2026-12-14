@@ -99,6 +99,8 @@ _CHIP_L2_SLC_BYTES: dict[str, int] = {
     "M5": 16 * 1024 * 1024,
     "M5 Pro": 24 * 1024 * 1024,
     "M5 Max": 48 * 1024 * 1024,
+    "M5 Ultra": 96 * 1024 * 1024,
+    "M6": 16 * 1024 * 1024,
 }
 _LOW_BIN_MAX_ROOFLINE: dict[str, tuple[float, int]] = {
     "M4 Max": (410.0, 36 * 1024 * 1024),
@@ -122,13 +124,8 @@ _ROOFLINE_BW_METRIC_KEYS: tuple[str, ...] = (
     "cand_gbps",
 )
 _HOST_DRAM_ROOFLINE_CACHE: tuple[float | None, int | None] | None = None
-_APPLE_SILICON_MATCH_ORDER: tuple[str, ...] = (
-    "Apple M5 Max",
-    "Apple M5 Pro",
-    "Apple M5",
-    "Apple M4 Max",
-    "Apple M4 Pro",
-    "Apple M4",
+_APPLE_SILICON_MATCH_ORDER: tuple[str, ...] = tuple(
+    sorted(SUPPORTED_APPLE_SILICON_PROFILES, key=len, reverse=True)
 )
 _APPLE_SILICON_BRAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (

@@ -366,8 +366,11 @@ from .hw_check import (
     probe_host_hardware,
     summarize_accelerator_placement,
     supports_apple10_nax,
+    supports_apple11,
     supports_metal4_bf16,
     supports_metal4_fp16,
+    supports_metal4_mpp_bf16,
+    supports_metal4_mpp_fp16,
     warn_if_untested_hardware,
 )
 from .ir_dtype_guard import (
@@ -1874,8 +1877,11 @@ __all__ = [
     "summarize_accelerator_placement",
     "summarize_cold_warm_latencies",
     "supports_apple10_nax",
+    "supports_apple11",
     "supports_metal4_bf16",
     "supports_metal4_fp16",
+    "supports_metal4_mpp_bf16",
+    "supports_metal4_mpp_fp16",
     "tile_aligned_slices",
     "tokenize_lexical",
     "truncate_and_normalize",

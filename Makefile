@@ -100,6 +100,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_v23_track_b_cpu.py \
 		packages/fast-shared/tests/test_rd_winners_cpu.py \
 		packages/fast-shared/tests/test_bench_memory.py \
+		packages/fast-shared/tests/test_hw_check_apple11_cpu.py \
 		packages/fast-shared/tests/test_bench_substrate_w10_cpu.py \
 		packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
 		packages/fast-search/tests/test_hybrid_native_bm25_cpu.py \

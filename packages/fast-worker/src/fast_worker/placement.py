@@ -361,6 +361,15 @@ class HostPlacementCaps:
     has_ionice: bool
     has_systemd_run: bool
     mem_gb: float | None = None
+    nperflevels: int = 0
+    perflevel_cores: tuple[int, ...] = ()
+    perflevel_names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.perflevel_cores, tuple):
+            object.__setattr__(self, "perflevel_cores", tuple(int(c) for c in self.perflevel_cores))
+        if not isinstance(self.perflevel_names, tuple):
+            object.__setattr__(self, "perflevel_names", tuple(str(n) for n in self.perflevel_names))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -374,11 +383,16 @@ class HostPlacementCaps:
             "has_ionice": self.has_ionice,
             "has_systemd_run": self.has_systemd_run,
             "mem_gb": self.mem_gb,
+            "nperflevels": int(self.nperflevels),
+            "perflevel_cores": list(self.perflevel_cores),
+            "perflevel_names": list(self.perflevel_names),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HostPlacementCaps:
         mem_raw = data.get("mem_gb")
+        pl_cores_raw = data.get("perflevel_cores") or ()
+        pl_names_raw = data.get("perflevel_names") or ()
         return cls(
             system=str(data["system"]),
             cpu_cores=int(data["cpu_cores"]),
@@ -390,6 +404,9 @@ class HostPlacementCaps:
             has_ionice=bool(data["has_ionice"]),
             has_systemd_run=bool(data["has_systemd_run"]),
             mem_gb=(float(mem_raw) if mem_raw is not None else None),
+            nperflevels=int(data.get("nperflevels", 0)),
+            perflevel_cores=tuple(int(c) for c in pl_cores_raw),
+            perflevel_names=tuple(str(n) for n in pl_names_raw),
         )
 
 
@@ -444,6 +461,9 @@ def detect_host_placement_caps() -> HostPlacementCaps:
     perf_cores = cpu_cores
     eff_cores = 0
     mem_gb: float | None = None
+    nperflevels = 0
+    perflevel_cores: list[int] = []
+    perflevel_names: list[str] = []
 
     if system == "Darwin":
         n_levels = _darwin_sysctl_int("hw.nperflevels")
@@ -454,20 +474,64 @@ def detect_host_placement_caps() -> HostPlacementCaps:
                 count = _darwin_sysctl_int(f"hw.perflevel{idx}.physicalcpu")
                 if count is None or count <= 0:
                     continue
-                name = (_darwin_sysctl_str(f"hw.perflevel{idx}.name") or "").lower()
-                if "efficiency" in name or (not name and idx >= 1):
+                raw_name = (_darwin_sysctl_str(f"hw.perflevel{idx}.name") or "").strip()
+                name = raw_name.lower()
+                is_eff = "eff" in name or (
+                    not name and idx == n_levels - 1 and n_levels >= 2
+                )
+                if is_eff:
                     e_total += count
                 else:
                     p_total += count
+                perflevel_cores.append(int(count))
+                if raw_name:
+                    perflevel_names.append(raw_name)
+                elif is_eff:
+                    perflevel_names.append("Efficiency")
+                elif n_levels >= 3 and idx == 0:
+                    perflevel_names.append("Super")
+                else:
+                    perflevel_names.append("Performance")
             if p_total + e_total > 0:
                 perf_cores = p_total
                 eff_cores = e_total
+                nperflevels = int(n_levels)
         else:
             p0 = _darwin_sysctl_int("hw.perflevel0.physicalcpu")
             p1 = _darwin_sysctl_int("hw.perflevel1.physicalcpu")
-            if p0 is not None and p0 > 0:
-                perf_cores = p0
-                eff_cores = max(0, p1 or 0)
+            p2 = _darwin_sysctl_int("hw.perflevel2.physicalcpu")
+            if p2 is not None and p2 > 0:
+                p_total = max(0, p0 or 0) + max(0, p1 or 0)
+                perf_cores = p_total if p_total > 0 else max(0, cpu_cores - p2)
+                eff_cores = p2
+                nperflevels = 3
+                for idx, cnt, default_lbl in (
+                    (0, p0, "Super"),
+                    (1, p1, "Performance"),
+                    (2, p2, "Efficiency"),
+                ):
+                    if cnt is not None and cnt > 0:
+                        perflevel_cores.append(int(cnt))
+                        lbl = (_darwin_sysctl_str(f"hw.perflevel{idx}.name") or "").strip()
+                        perflevel_names.append(lbl or default_lbl)
+            elif p0 is not None and p0 > 0:
+                l1_name = (_darwin_sysctl_str("hw.perflevel1.name") or "").strip().lower()
+                if p1 is not None and p1 > 0 and l1_name and "eff" not in l1_name:
+                    perf_cores = p0 + p1
+                    eff_cores = 0
+                else:
+                    perf_cores = p0
+                    eff_cores = max(0, p1 or 0)
+                nperflevels = 2 if (p1 is not None and p1 > 0) else 1
+                perflevel_cores.append(int(p0))
+                perflevel_names.append(
+                    (_darwin_sysctl_str("hw.perflevel0.name") or "").strip() or "Performance"
+                )
+                if p1 is not None and p1 > 0:
+                    perflevel_cores.append(int(p1))
+                    perflevel_names.append(
+                        (_darwin_sysctl_str("hw.perflevel1.name") or "").strip() or "Efficiency"
+                    )
         mem_bytes = _darwin_sysctl_int("hw.memsize")
         if mem_bytes is not None and mem_bytes > 0:
             mem_gb = float(mem_bytes) / _GIB
@@ -492,6 +556,9 @@ def detect_host_placement_caps() -> HostPlacementCaps:
         has_ionice=shutil.which("ionice") is not None,
         has_systemd_run=shutil.which("systemd-run") is not None,
         mem_gb=mem_gb,
+        nperflevels=nperflevels,
+        perflevel_cores=tuple(perflevel_cores),
+        perflevel_names=tuple(perflevel_names),
     )
 
 
