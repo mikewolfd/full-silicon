@@ -2,6 +2,8 @@
 
 Ground-truth, code-verified catalog of shipped architectural designs, custom Metal / NAX / C++17 SIMD / ANE kernels, quantization & cache codecs, CLI surfaces, environment variables, and hardware auto-triggers across all 11 packages in `Full Silicon` (`full-silicon`).
 
+For the 15 workload scenarios and the feature settings available to individual Gemma and OCR requests, see the [workload scenario inventory](WORKLOAD_SCENARIOS.md).
+
 ## Monorepo Package, CLI & Skill Index
 
 | Package | Role | CLI Entrypoints (`pyproject.toml`) | Platform Scope |

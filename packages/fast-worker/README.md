@@ -20,12 +20,13 @@ On a single Mac or Linux host, `fast-worker run` and `fast-worker submit` automa
 pip install -e packages/fast-worker
 # Or inside the full-silicon workspace:
 uv sync --extra dev
+source .venv/bin/activate
 
 # Strict Row-61 benchmark (drains/pauses CPU jobs, verifies 0 external contenders & AGX < 5%)
 fast-worker run --profile bench --est-sec 120 --label "medium-2m" -- make bench-medium-2m
 
-# Standard GPU job (coexec_cpu_during_gpu_decode=0 by default; non-blocking legacy flock interop)
-fast-worker run --profile gpu --est-sec 300 -- .venv/bin/python scripts/bench_suite.py
+# Untimed Metal parity tests (Full Silicon checkout on an Apple Silicon Mac)
+fast-worker run --profile gpu -- .venv/bin/python -m pytest -q packages/fast-shared/tests/test_gdn_chunkwise_wy_hw.py
 
 # Core- and UMA-budgeted CPU job (never waits on the GPU lock; auto-injects OMP/OPENBLAS/MKL thread caps)
 fast-worker run --profile cpu --cpu-cores 2 --pausable -- .venv/bin/python -m pytest -q packages/fast-worker/tests
@@ -36,47 +37,39 @@ fast-worker nodes
 fast-worker queues
 
 # Multi-agent async workflows (idempotent submit, attach/wait, receipts, and state GC)
-fast-worker submit --profile gpu --tag sweep-1 --dedupe-key m4-sweep-1 -- .venv/bin/python scripts/stage0_probe.py
-fast-worker wait --tag sweep-1 --json   # Attach to queued/running jobs, return exit code + Row-61 receipts
-fast-worker gc --older-than 7d          # Prune old terminal jobs, logs, and orphaned bundles
+fast-worker submit --profile express --tag hw-check --dedupe-key hw-check-1 -- make hw-check
+fast-worker wait --tag hw-check --json  # Return the job result
+fast-worker gc --older-than 7d --dry-run  # Preview eligible jobs, logs, and bundles
 
 # Live knob tuning without restarting daemons
-fast-worker tune <job_id> --priority -5 --est-sec 30
+fast-worker tune "${JOB_ID:?set JOB_ID}" --priority -5 --est-sec 30
 fast-worker queues set cpu --max-concurrent 4 --coexec-cpu-during-gpu-prefill 2
-fast-worker nodes set <node_id> --drain --min-free-swap-mb 1024
+fast-worker nodes set "${NODE_ID:?set NODE_ID}" --drain --min-free-swap-mb 1024
 ```
 
-### Multi-machine lab mode (M4 Pro + Base M5 + Linux)
+### Multi-machine lab mode
 
-Non-loopback binds are fail-closed and require a bearer token via `--token-file` or `FAST_WORKER_TOKEN` (CLI rejects `--token` on argv before `--` so `ps aux` never leaks secrets):
+Run the following commands in separate terminals, from a Full Silicon checkout on each machine with its virtual environment activated. Set `COORD_HOST` to the coordinator's LAN or Tailscale IP on each host. Each host needs the same bearer token in `$HOME/.config/fast-worker/token`. Pass the file path with `--token-file` to keep the token out of process listings.
 
 ```bash
-# Primary host: coordinator + embedded local worker agent
-fast-worker up \
-  --bind <lan-or-tailscale-ip>:7842 \
-  --token-file "$HOME/.config/fast-worker/token" \
-  --evict-server http://127.0.0.1:8080
+# Coordinator
+fast-worker up --bind "${COORD_HOST:?set COORD_HOST}" --port 7842 \
+  --token-file "$HOME/.config/fast-worker/token" --base-repo-dir "$PWD"
 
-# Remote worker (e.g., Base M5 or Linux x86_64): pull-only agent survives sleep & Wi-Fi changes
-fast-worker agent \
-  --coordinator http://<coord-ip>:7842 \
-  --token-file "$HOME/.config/fast-worker/token" \
-  --base-repo-dir "$HOME/Work/full-silicon" \
-  --tag m5-base
+# Remote worker
+fast-worker agent --coordinator "http://${COORD_HOST:?set COORD_HOST}:7842" \
+  --token-file "$HOME/.config/fast-worker/token" --base-repo-dir "$PWD"
 
-# Submit to a specific remote hardware tier with preflight check, bundle sync (+ APFS CoW overlay & --include for scratch/), & artifacts
-fast-worker run \
-  --url http://<coord-ip>:7842 \
-  --token-file "$HOME/.config/fast-worker/token" \
-  --profile gpu --require has_nax=true --sync bundle --cow-overlay \
-  --include scratch/my_probe \
-  --preflight "test -f scratch/my_probe/run.py" \
-  --artifact "out/*.json" --artifact-out ./remote_out \
-  -- .venv/bin/python scratch/my_probe/run.py
-
-# Generate OS service units (macOS launchd with ProcessType=Interactive, or rootless systemd --user)
-fast-worker install-service --role agent --print --coordinator http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token"
+# Submit a hardware report to a NAX-capable worker using the bundled source
+fast-worker run --url "http://${COORD_HOST:?set COORD_HOST}:7842" \
+  --token-file "$HOME/.config/fast-worker/token" --profile express --require has_nax=true \
+  --sync bundle --cwd packages/fast-shared/src --bundle-include 'fast_shared/*.py' \
+  -- .venv/bin/python -m fast_shared.hw_check --json
 ```
+
+To preview a launchd or systemd agent configuration, run `fast-worker install-service --role agent --print` with the same coordinator URL and token-file options.
+
+The bundle carries the Python source. The worker resolves `.venv/bin/python` from its configured base checkout. For probes under `scratch/`, use `--include` for the needed files. To retrieve generated output, use `--artifact` and `--artifact-out`.
 
 > **macOS 15+ Local Network Privacy note:** User `LaunchAgents` running raw Python binaries can be blocked by macOS Local Network Privacy (`Errno 65: No route to host`) when targeting RFC1918/LAN `.local` coordinators. For unattended remote Macs, connect over **Tailscale** (recommended), install as a system `/Library/LaunchDaemons/` unit (`UserName` set to your user), or run `fast-worker agent` inside an attributed Terminal/`tmux` session.
 
@@ -96,7 +89,9 @@ All per-job, per-queue, and per-node knobs are persisted in SQLite WAL and adjus
 - **Scheduling (`BoPFAgedSJFPolicy`):** Non-clamping hyperbolic aging `max(1.0, est_sec) / (1 + waited / aging_half_life_sec)` prevents the FIFO collapse caused by `max(0, est - α·wait)`. Persisted per-job `jumps_suffered` (incremented strictly for same-queue, eligible waiters on the claiming node) guarantees anti-starvation promotion at `max_jumps` (default `4`) or `max_wait_sec`—including cross-priority promotion from `priority >= 1` into `0` while keeping urgent `priority < 0` able to preempt. Omitted `--est-sec` auto-calibrates from rolling median `(label, chip_family)` history in SQLite, and default wall-clock overrun caps (`max(3*est_sec, est_sec+600)`, opt-out via `--unbounded`) plus optional `--stall-timeout-sec` catch runaway or hung jobs early.
 - **DAG chaining, preflight & retries:** Chain stages natively with `--depends-on <job_id>` and `--on-dep-fail cancel|run`, fail fast outside GPU/ANE locks via `--preflight "<cmd>"`, deduplicate retries with `--dedupe-key`, and auto-discover cached Hugging Face / local weights on boot for `--prefer has_weights=...`. Default `node_id` uses an opaque leak-safe chip slug (`m4pro-48g-<short-hash>`) unless `--node-id` is set explicitly. Leases use monotonic `fencing_token`s (`409 FencingAbortError` immediately kills stale woken process groups), and `retry_on_lease_loss` defaults to `False`.
 
-For a four-thread benchmark, use `fast-worker run --profile bench --cpu-cores 4 -- COMMAND`. A background process using one core can coexist with the benchmark when four cores of capacity are available. For CPU-only work that can share the machine with other CPU jobs, use `--profile cpu --quiesce headroom --cpu-cores 4`. The worker accounts for outstanding claims and checks pressure and co-execution limits. See `status --why` for the reason a job is waiting.
+When a job is blocked, start with `fast-worker status --why`. Use `fast-worker nodes why <node_id>` to identify an external lock holder. If a job can run on another matching node, `fast-worker tune <job_id> --relax-node-pin` releases its hard pin. Use `queues set` or `nodes set` to adjust live limits and `restart --when-idle` to pick up new daemon code.
+
+Strict benchmarks evict registered servers using `POST /v1/lifecycle/evict` and check that `lifecycle.state` reaches `UNLOADED`. Register each server with `--evict-server` on its worker. For a four-thread benchmark, use `fast-worker run --profile bench --cpu-cores 4 -- COMMAND`. A background process using one core can coexist with the benchmark when four cores of capacity are available. For CPU-only work that can share the machine with other CPU jobs, use `--profile cpu --quiesce headroom --cpu-cores 4`. The worker accounts for outstanding claims and checks pressure and co-execution limits. See `status --why` for the reason a job is waiting.
 
 To investigate an unusual result, repeat the benchmark with `--quiesce strict`. This reserves the node and checks for external contenders. Headroom runs record launch CPU utilization and are ineligible for a quiet-host Row-61 receipt.
 
@@ -118,7 +113,7 @@ Five small `typing.Protocol` interfaces make `fast-worker` straightforward to ex
 
 ```bash
 # Run the full pure-stdlib CPU test suite (zero MLX required)
-.venv/bin/pytest -v packages/fast-worker/tests
+fast-worker run --profile cpu --pausable -- .venv/bin/python -m pytest -v packages/fast-worker/tests
 ```
 
 ## License
