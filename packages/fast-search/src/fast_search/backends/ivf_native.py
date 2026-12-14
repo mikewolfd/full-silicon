@@ -604,6 +604,71 @@ static inline float pq4d_finalize_u16buf_to_f32_max(
     return q_bad ? std::nanf("") : mx;
 }
 
+template <bool AssumeFinite>
+static inline float pq4d_finalize_u16buf_to_f32_max_delta_rad(
+    const uint16_t* __restrict__ sums16, int valid,
+    float lut_scale, float lut_bias, float list_bias, float q_dot_c,
+    const uint16_t* __restrict__ sb_u16, int d_base, float* __restrict__ out_f32
+) {
+    int j = 0;
+    float mx = -1e30f;
+    const bool q_bad = AssumeFinite
+        ? false
+        : (std::isnan(lut_scale) || !std::isfinite(list_bias) || !std::isfinite(q_dot_c));
+    if constexpr (!AssumeFinite) {
+        if (q_bad) {
+            const float qnan = std::nanf("");
+            for (int k = 0; k < valid; ++k) out_f32[k] = qnan;
+            return qnan;
+        }
+    }
+    const float z_val = 0.0f;
+#if FS_IVF_ARM64 && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    const float32x4_t v_sc = vdupq_n_f32(lut_scale);
+    const float32x4_t v_bi = vdupq_n_f32(lut_bias);
+    const float32x4_t v_qc = vdupq_n_f32(list_bias);
+    const float32x4_t v_qdc = vdupq_n_f32(q_dot_c);
+    const float32x4_t v_z = vdupq_n_f32(4.0f);
+    const float32x4_t v_pad = vdupq_n_f32(-4.0f);
+    const float32x4_t v_pad_out = vdupq_n_f32(-1e30f);
+    float32x4_t vmx = vdupq_n_f32(-1e30f);
+    for (; j + 8 <= valid; j += 8) {
+        uint16x8_t a = vld1q_u16(sums16 + j);
+        float32x4_t r0 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(a))), v_sc);
+        float32x4_t r1 = vmlaq_f32(v_bi, vcvtq_f32_u32(vmovl_high_u16(a)), v_sc);
+        float16x4x2_t sb0 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j) * 2));
+        float16x4x2_t sb1 = vld2_f16(reinterpret_cast<const __fp16*>(sb_u16 + static_cast<size_t>(d_base + j + 4) * 2));
+        float32x4_t b0 = vcvt_f32_f16(sb0.val[1]);
+        float32x4_t b1 = vcvt_f32_f16(sb1.val[1]);
+        float32x4_t raw0 = vmlaq_f32(vmlaq_f32(v_qc, b0, v_qdc), r0, vcvt_f32_f16(sb0.val[0]));
+        float32x4_t raw1 = vmlaq_f32(vmlaq_f32(v_qc, b1, v_qdc), r1, vcvt_f32_f16(sb1.val[0]));
+        float32x4_t s0 = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(raw0), vcgeq_f32(b0, v_z)));
+        float32x4_t s1 = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(raw1), vcgeq_f32(b1, v_z)));
+        s0 = vbslq_f32(vcltq_f32(b0, v_pad), v_pad_out, s0);
+        s1 = vbslq_f32(vcltq_f32(b1, v_pad), v_pad_out, s1);
+        vst1q_f32(out_f32 + j, s0);
+        vst1q_f32(out_f32 + j + 4, s1);
+        vmx = vmaxq_f32(vmx, vmaxq_f32(s0, s1));
+    }
+    if (j > 0) mx = vmaxvq_f32(vmx);
+#endif
+    for (; j < valid; ++j) {
+        const float bd = fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base + j) * 2 + 1]);
+        float s;
+        if (bd < -4.0f) {
+            s = -1e30f;
+        } else if (bd >= 4.0f) {
+            s = z_val;
+        } else {
+            float raw = lut_bias + static_cast<float>(sums16[j]) * lut_scale;
+            s = (list_bias + bd * q_dot_c) + raw * fp16_bits_to_f32(sb_u16[static_cast<size_t>(d_base + j) * 2 + 0]);
+        }
+        out_f32[j] = s;
+        if (std::isnan(s) || s > mx) mx = s;
+    }
+    return mx;
+}
+
 static __attribute__((noinline)) void pq4d_push_f32_to_heap(
     const float* __restrict__ sc,
     int valid,
@@ -652,12 +717,32 @@ static inline void pq4d_push_u16buf_topk(
     }
 }
 
-static inline float pq4d_exact_doc_score_f32(
+static inline void pq4d_push_u16buf_topk_delta_rad(
+    const uint16_t* __restrict__ sums16, int valid,
+    float lut_scale, float lut_bias, float list_bias, float q_dot_c,
+    uint32_t lane_mask,
+    const uint16_t* __restrict__ sb_u16,
+    const int64_t* __restrict__ slot_doc_ids,
+    int d_base, FlatTopK& heap
+) {
+    if (lane_mask == 0u) return;
+    alignas(32) float sc[32];
+    const float bmax = pq4d_finalize_u16buf_to_f32_max_delta_rad<true>(
+        sums16, valid, lut_scale, lut_bias, list_bias, q_dot_c, sb_u16, d_base, sc
+    );
+    if (heap.size < heap.cap || bmax >= heap.thresh) {
+        pq4d_push_f32_to_heap(sc, valid, d_base, lane_mask, slot_doc_ids, heap);
+    }
+}
+
+template <bool UseDeltaRad>
+static __attribute__((always_inline)) inline float pq4d_exact_doc_score_f32_t(
     const uint8_t* __restrict__ packed_blocks,
     int slot_id,
     int n_bytes,
     const float* __restrict__ f32_lut_q,
     float list_bias,
+    float q_dot_c,
     const uint16_t* __restrict__ sb_u16
 ) {
     const int blk = slot_id >> 5;
@@ -683,10 +768,22 @@ static inline float pq4d_exact_doc_score_f32(
     }
     const float sum = (s0 + s1) + (s2 + s3);
     const float bd = fp16_bits_to_f32(sb_u16[static_cast<size_t>(slot_id) * 2 + 1]);
-    if (bd > 0.0f) {
-        return (std::isnan(list_bias) || std::isnan(sum)) ? std::nanf("") : 0.0f;
+    if constexpr (UseDeltaRad) {
+        if (bd < -4.0f) {
+            return (!std::isfinite(list_bias) || !std::isfinite(q_dot_c) || std::isnan(sum)) ? std::nanf("") : -1e30f;
+        }
+        if (bd >= 4.0f) {
+            return (!std::isfinite(list_bias) || !std::isfinite(q_dot_c) || std::isnan(sum)) ? std::nanf("") : 0.0f;
+        }
+        if (!std::isfinite(list_bias) || !std::isfinite(q_dot_c)) return std::nanf("");
+        return (list_bias + bd * q_dot_c) + sum * fp16_bits_to_f32(sb_u16[static_cast<size_t>(slot_id) * 2 + 0]);
+    } else {
+        (void)q_dot_c;
+        if (bd > 0.0f) {
+            return (std::isnan(list_bias) || std::isnan(sum)) ? std::nanf("") : 0.0f;
+        }
+        return (list_bias + bd) + sum * fp16_bits_to_f32(sb_u16[static_cast<size_t>(slot_id) * 2 + 0]);
     }
-    return (list_bias + bd) + sum * fp16_bits_to_f32(sb_u16[static_cast<size_t>(slot_id) * 2 + 0]);
 }
 
 static void scan_blocks_slice(
@@ -732,6 +829,65 @@ static void scan_blocks_slice(
     }
 }
 
+struct BlockBias {
+    float lb;
+    float qdc;
+};
+
+template <bool HasValids>
+static void scan_blocks_slice_delta_rad_t(
+    const uint8_t* __restrict__ packed_blocks,
+    const uint16_t* __restrict__ sb_u16,
+    const int64_t* __restrict__ slot_doc_ids,
+    const uint8_t* __restrict__ lut_q,
+    float l_sc, float l_bi,
+    const int32_t* __restrict__ blks,
+    const BlockBias* __restrict__ bbs,
+    const uint8_t* __restrict__ valids,
+    const uint32_t* __restrict__ masks,
+    int bi0, int bi1,
+    int N_slots, int n_bytes,
+    FlatTopK& heap
+) {
+    const size_t blk_stride = static_cast<size_t>(n_bytes) * 32;
+    alignas(32) uint16_t sums64[64];
+    int bi = bi0;
+    for (; bi + 2 <= bi1; bi += 2) {
+        const int blk0 = blks[bi];
+        const int blk1 = blks[bi + 1];
+        pq4d_blk64_1q_lut6_2u_kernel(
+            packed_blocks + static_cast<size_t>(blk0) * blk_stride,
+            packed_blocks + static_cast<size_t>(blk1) * blk_stride,
+            lut_q, n_bytes, sums64
+        );
+        const int d0 = blk0 * 32;
+        const int d1 = blk1 * 32;
+        const int v0 = HasValids ? static_cast<int>(valids[bi]) : ivf_min(32, N_slots - d0);
+        const int v1 = HasValids ? static_cast<int>(valids[bi + 1]) : ivf_min(32, N_slots - d1);
+        const uint32_t m0 = masks ? masks[bi] : 0xFFFFFFFFu;
+        const uint32_t m1 = masks ? masks[bi + 1] : 0xFFFFFFFFu;
+        pq4d_push_u16buf_topk_delta_rad(
+            sums64, v0, l_sc, l_bi, bbs[bi].lb, bbs[bi].qdc, m0, sb_u16, slot_doc_ids, d0, heap
+        );
+        pq4d_push_u16buf_topk_delta_rad(
+            sums64 + 32, v1, l_sc, l_bi, bbs[bi + 1].lb, bbs[bi + 1].qdc, m1, sb_u16, slot_doc_ids, d1, heap
+        );
+    }
+    for (; bi < bi1; ++bi) {
+        const int blk = blks[bi];
+        pq4d_blk32_1q_lut6_kernel(
+            packed_blocks + static_cast<size_t>(blk) * blk_stride,
+            lut_q, n_bytes, sums64
+        );
+        const int d0 = blk * 32;
+        const int v0 = HasValids ? static_cast<int>(valids[bi]) : ivf_min(32, N_slots - d0);
+        const uint32_t m0 = masks ? masks[bi] : 0xFFFFFFFFu;
+        pq4d_push_u16buf_topk_delta_rad(
+            sums64, v0, l_sc, l_bi, bbs[bi].lb, bbs[bi].qdc, m0, sb_u16, slot_doc_ids, d0, heap
+        );
+    }
+}
+
 struct DocScoreHit {
     float score;
     int64_t doc_id;
@@ -745,12 +901,15 @@ static inline bool doc_hit_better(const DocScoreHit& a, const DocScoreHit& b) {
     return a.slot < b.slot;
 }
 
-static void finalize_query_candidates(
+template <bool UseDeltaRad>
+static void finalize_query_candidates_t(
     std::vector<ScoreSlot>& merged,
     const uint8_t* __restrict__ packed_blocks,
     const uint16_t* __restrict__ sb_u16,
     const float* __restrict__ f32_lut_q,
     const float* __restrict__ lb_row,
+    const float* __restrict__ qdc_row,
+    const float* __restrict__ mu_c_norms,
     float qc_default,
     const int32_t* __restrict__ block_to_list,
     const int32_t* __restrict__ slot_vec_idx,
@@ -771,6 +930,23 @@ static void finalize_query_candidates(
         std::nth_element(merged.begin(), merged.begin() + eff_over, merged.end(), HitBetterFirst{});
         merged.resize(static_cast<size_t>(eff_over));
     }
+
+    auto resolve_lb_qdc = [&](int32_t s, float& out_lb, float& out_qdc) {
+        const int cid = block_to_list ? block_to_list[s >> 5] : -1;
+        if constexpr (UseDeltaRad) {
+            out_qdc = (qdc_row && cid >= 0) ? qdc_row[cid] : 1.0f;
+            if (mu_c_norms && qdc_row && cid >= 0) {
+                out_lb = out_qdc * mu_c_norms[cid];
+            } else if (lb_row && cid >= 0) {
+                out_lb = lb_row[cid];
+            } else {
+                out_lb = qc_default;
+            }
+        } else {
+            out_qdc = 1.0f;
+            out_lb = (lb_row && cid >= 0) ? lb_row[cid] : qc_default;
+        }
+    };
 
     if (dedup_vidx && slot_vec_idx != nullptr) {
         std::sort(merged.begin(), merged.end(), HitBetterFirst{});
@@ -808,8 +984,11 @@ static void finalize_query_candidates(
             ht[pos] = v;
             float sc_final = it.score;
             if (polish_extra > 0 && f32_lut_q != nullptr) {
-                const float lb = (lb_row && block_to_list) ? lb_row[block_to_list[s >> 5]] : qc_default;
-                sc_final = pq4d_exact_doc_score_f32(packed_blocks, s, n_bytes, f32_lut_q, lb, sb_u16);
+                float lb, qdc;
+                resolve_lb_qdc(s, lb, qdc);
+                sc_final = pq4d_exact_doc_score_f32_t<UseDeltaRad>(
+                    packed_blocks, s, n_bytes, f32_lut_q, lb, qdc, sb_u16
+                );
                 if (std::isnan(sc_final)) continue;
             }
             uniq.push_back(DocScoreHit{sc_final, did, s, v});
@@ -829,8 +1008,11 @@ static void finalize_query_candidates(
 
     if (polish_extra > 0 && f32_lut_q != nullptr) {
         for (auto& item : merged) {
-            const float lb = (lb_row && block_to_list) ? lb_row[block_to_list[item.slot >> 5]] : qc_default;
-            item.score = pq4d_exact_doc_score_f32(packed_blocks, item.slot, n_bytes, f32_lut_q, lb, sb_u16);
+            float lb, qdc;
+            resolve_lb_qdc(item.slot, lb, qdc);
+            item.score = pq4d_exact_doc_score_f32_t<UseDeltaRad>(
+                packed_blocks, item.slot, n_bytes, f32_lut_q, lb, qdc, sb_u16
+            );
         }
     }
 
@@ -1074,10 +1256,10 @@ void ivf_soar_batch_topk(
                 local_blks.data(), local_lb.data(), masks_ptr, 0, n_pb, N_slots, n_bytes, heap
             );
             buf.resize(static_cast<size_t>(heap.size));
-            finalize_query_candidates(
+            finalize_query_candidates_t<false>(
                 buf, packed_blocks, scale_bias_u16,
                 polish_extra > 0 ? lut_f32.data() : nullptr,
-                lb_row, qc_default, block_to_list, slot_vec_idx, slot_doc_ids,
+                lb_row, nullptr, nullptr, qc_default, block_to_list, slot_vec_idx, slot_doc_ids,
                 n_bytes, top_k, eff_over, polish_extra, dedup_vidx, oi, os
             );
         } else {
@@ -1102,10 +1284,247 @@ void ivf_soar_batch_topk(
                 const ScoreSlot* src = flat_heaps.data() + static_cast<size_t>(tid) * eff_over;
                 merged.insert(merged.end(), src, src + h_sizes[tid]);
             }
-            finalize_query_candidates(
+            finalize_query_candidates_t<false>(
                 merged, packed_blocks, scale_bias_u16,
                 polish_extra > 0 ? lut_f32.data() : nullptr,
-                lb_row, qc_default, block_to_list, slot_vec_idx, slot_doc_ids,
+                lb_row, nullptr, nullptr, qc_default, block_to_list, slot_vec_idx, slot_doc_ids,
+                n_bytes, top_k, eff_over, polish_extra, dedup_vidx, oi, os
+            );
+        }
+    };
+
+    if (Q == 1 || workers <= 1) {
+        const int iw = (Q == 1) ? workers : 1;
+        for (int qi = 0; qi < Q; ++qi) run_single_query(qi, iw);
+        return;
+    }
+
+    const int n_tasks = ivf_min(workers, Q);
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int q0 = (tid * Q) / n_tasks;
+        const int q1 = ((tid + 1) * Q) / n_tasks;
+        for (int qi = q0; qi < q1; ++qi) run_single_query(qi, 1);
+    });
+}
+
+void ivf_soar_batch_topk_delta_rad(
+    const float* __restrict__ q_c_rot,
+    const float* __restrict__ q_const,
+    const float* __restrict__ list_biases_f32,
+    const float* __restrict__ q_dot_c_f32,
+    const float* __restrict__ mu_c_norms_f32,
+    const float* __restrict__ codebook_f32,
+    const uint8_t* __restrict__ packed_blocks,
+    const uint16_t* __restrict__ scale_bias_u16,
+    const int32_t* __restrict__ probed_lists,
+    const int32_t* __restrict__ list_block_offsets,
+    const int32_t* __restrict__ list_sizes,
+    const int32_t* __restrict__ block_to_list,
+    const int32_t* __restrict__ slot_vec_idx,
+    const int64_t* __restrict__ slot_doc_ids,
+    const uint64_t* __restrict__ allow_vidx_bitset,
+    int vidx_bs_words,
+    int Q, int N_slots, int D, int nlist, int nprobe,
+    int top_k,
+    int polish_extra,
+    int dedup_vidx,
+    int max_threads,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    auto fill_empty_row = [&](int qi) {
+        int32_t* oi = out_indices + static_cast<size_t>(qi) * top_k;
+        float* os = out_scores + static_cast<size_t>(qi) * top_k;
+        for (int k = 0; k < top_k; ++k) { oi[k] = -1; os[k] = -1e30f; }
+    };
+    if (N_slots <= 0 || D <= 0 || (D % 8) != 0 || nlist <= 0 || nprobe <= 0) {
+        for (int qi = 0; qi < Q; ++qi) fill_empty_row(qi);
+        return;
+    }
+
+    const int G = D / 4;
+    const int n_bytes = D / 8;
+    const size_t lut_stride = static_cast<size_t>(G) * 16;
+    const int workers = detect_workers(max_threads);
+    const bool has_filter = (allow_vidx_bitset != nullptr && slot_vec_idx != nullptr);
+    const bool has_lsz = (list_sizes != nullptr);
+
+    auto run_single_query = [&](int qi, int inner_workers) {
+        const int32_t* plist = probed_lists + static_cast<size_t>(qi) * nprobe;
+        const float qc_default = q_const[qi];
+        const float* lb_row = list_biases_f32 ? (list_biases_f32 + static_cast<size_t>(qi) * nlist) : nullptr;
+        const float* qdc_row = q_dot_c_f32 ? (q_dot_c_f32 + static_cast<size_t>(qi) * nlist) : nullptr;
+
+        int cap_blks = 0;
+        for (int pi = 0; pi < nprobe; ++pi) {
+            const int cid = plist[pi];
+            if (cid < 0 || cid >= nlist) continue;
+            const int b0 = list_block_offsets[cid];
+            const int b1 = list_block_offsets[cid + 1];
+            const int b_end = has_lsz ? ivf_min(b1, b0 + ((list_sizes[cid] + 31) >> 5)) : b1;
+            if (b_end > b0) cap_blks += (b_end - b0);
+        }
+        if (cap_blks <= 0) {
+            fill_empty_row(qi);
+            return;
+        }
+
+        constexpr int kStackBlks = 512;
+        int32_t stack_blks[kStackBlks];
+        BlockBias stack_bb[kStackBlks];
+        std::vector<int32_t> heap_blks;
+        std::vector<BlockBias> heap_bb;
+        int32_t* blks_ptr = stack_blks;
+        BlockBias* bb_ptr = stack_bb;
+        if (cap_blks > kStackBlks) {
+            heap_blks.resize(static_cast<size_t>(cap_blks));
+            heap_bb.resize(static_cast<size_t>(cap_blks));
+            blks_ptr = heap_blks.data();
+            bb_ptr = heap_bb.data();
+        }
+        std::vector<uint8_t> local_valids;
+        std::vector<uint32_t> local_masks;
+        if (has_lsz) local_valids.reserve(static_cast<size_t>(cap_blks));
+        if (has_filter) local_masks.reserve(static_cast<size_t>(cap_blks));
+
+        int n_pb = 0;
+        for (int pi = 0; pi < nprobe; ++pi) {
+            const int cid = plist[pi];
+            if (cid < 0 || cid >= nlist) continue;
+            const float qdc = qdc_row ? qdc_row[cid] : 1.0f;
+            const float lb = (mu_c_norms_f32 && qdc_row)
+                ? (qdc * mu_c_norms_f32[cid])
+                : (lb_row ? lb_row[cid] : qc_default);
+            if (!std::isfinite(lb) || !std::isfinite(qdc)) continue;
+            const int b0 = list_block_offsets[cid];
+            const int b1 = list_block_offsets[cid + 1];
+            const int lsz = has_lsz ? list_sizes[cid] : -1;
+            const int b_end = has_lsz ? ivf_min(b1, b0 + ((lsz + 31) >> 5)) : b1;
+            const BlockBias bb{lb, qdc};
+            if (!has_filter) {
+                if (!has_lsz) {
+                    for (int b = b0; b < b_end; ++b) {
+                        blks_ptr[n_pb] = b;
+                        bb_ptr[n_pb] = bb;
+                        ++n_pb;
+                    }
+                } else {
+                    for (int b = b0; b < b_end; ++b) {
+                        const int d0 = b * 32;
+                        const int rem = ivf_min(N_slots - d0, lsz - ((b - b0) << 5));
+                        if (rem <= 0) continue;
+                        blks_ptr[n_pb] = b;
+                        bb_ptr[n_pb] = bb;
+                        local_valids.push_back(static_cast<uint8_t>(ivf_min(32, rem)));
+                        ++n_pb;
+                    }
+                }
+            } else {
+                for (int b = b0; b < b_end; ++b) {
+                    const int d0 = b * 32;
+                    const int valid = has_lsz
+                        ? ivf_min(32, ivf_min(N_slots - d0, lsz - ((b - b0) << 5)))
+                        : ivf_min(32, N_slots - d0);
+                    if (valid <= 0) continue;
+                    uint32_t m = 0u;
+                    const int32_t* sv = slot_vec_idx + d0;
+                    for (int j = 0; j < valid; ++j) {
+                        const int32_t v = sv[j];
+                        if (v >= 0 && bitset_allows(allow_vidx_bitset, vidx_bs_words, v)) {
+                            m |= (1u << j);
+                        }
+                    }
+                    if (m != 0u) {
+                        blks_ptr[n_pb] = b;
+                        bb_ptr[n_pb] = bb;
+                        if (has_lsz) local_valids.push_back(static_cast<uint8_t>(valid));
+                        local_masks.push_back(m);
+                        ++n_pb;
+                    }
+                }
+            }
+        }
+        if (n_pb <= 0) {
+            fill_empty_row(qi);
+            return;
+        }
+
+        const int sub_slots = n_pb * 32;
+        const int eff_k = ivf_min(top_k, sub_slots);
+        const int base_over = dedup_vidx ? (2 * (eff_k + polish_extra)) : (eff_k + polish_extra);
+        const int eff_over = ivf_min(sub_slots, ivf_max(eff_k, base_over));
+
+        std::vector<uint8_t> lut_u8(lut_stride);
+        std::vector<float> lut_f32;
+        if (polish_extra > 0) lut_f32.resize(lut_stride);
+        float l_sc = 0.0f, l_bi = 0.0f;
+        build_pq4d_luts_u8_single(
+            q_c_rot + static_cast<size_t>(qi) * D,
+            codebook_f32, D, 1, 63,
+            lut_u8.data(), &l_sc, &l_bi,
+            polish_extra > 0 ? lut_f32.data() : nullptr
+        );
+
+        int32_t* oi = out_indices + static_cast<size_t>(qi) * top_k;
+        float* os = out_scores + static_cast<size_t>(qi) * top_k;
+        if (std::isnan(l_sc)) {
+            fill_empty_row(qi);
+            return;
+        }
+
+        const uint8_t* valids_ptr = has_lsz ? local_valids.data() : nullptr;
+        const uint32_t* masks_ptr = has_filter ? local_masks.data() : nullptr;
+        const int n_inner = (inner_workers <= 1 || n_pb < 32) ? 1 : ivf_min(inner_workers, ivf_max(1, n_pb / 16));
+        auto dispatch_scan = [&](int bi0, int bi1, FlatTopK& heap) {
+            if (has_lsz) {
+                scan_blocks_slice_delta_rad_t<true>(
+                    packed_blocks, scale_bias_u16, slot_doc_ids, lut_u8.data(), l_sc, l_bi,
+                    blks_ptr, bb_ptr, valids_ptr, masks_ptr, bi0, bi1, N_slots, n_bytes, heap
+                );
+            } else {
+                scan_blocks_slice_delta_rad_t<false>(
+                    packed_blocks, scale_bias_u16, slot_doc_ids, lut_u8.data(), l_sc, l_bi,
+                    blks_ptr, bb_ptr, nullptr, masks_ptr, bi0, bi1, N_slots, n_bytes, heap
+                );
+            }
+        };
+
+        if (n_inner == 1) {
+            std::vector<ScoreSlot> buf(static_cast<size_t>(eff_over));
+            FlatTopK heap;
+            heap.init(buf.data(), eff_over);
+            dispatch_scan(0, n_pb, heap);
+            buf.resize(static_cast<size_t>(heap.size));
+            finalize_query_candidates_t<true>(
+                buf, packed_blocks, scale_bias_u16,
+                polish_extra > 0 ? lut_f32.data() : nullptr,
+                lb_row, qdc_row, mu_c_norms_f32, qc_default, block_to_list, slot_vec_idx, slot_doc_ids,
+                n_bytes, top_k, eff_over, polish_extra, dedup_vidx, oi, os
+            );
+        } else {
+            std::vector<ScoreSlot> flat_heaps(static_cast<size_t>(n_inner) * eff_over);
+            std::vector<int> h_sizes(static_cast<size_t>(n_inner), 0);
+            parallel_for_chunks(n_inner, [&](int tid) {
+                const int bi0 = (tid * n_pb) / n_inner;
+                const int bi1 = ((tid + 1) * n_pb) / n_inner;
+                FlatTopK heap;
+                heap.init(flat_heaps.data() + static_cast<size_t>(tid) * eff_over, eff_over);
+                if (bi0 < bi1) {
+                    dispatch_scan(bi0, bi1, heap);
+                }
+                h_sizes[tid] = heap.size;
+            });
+            std::vector<ScoreSlot> merged;
+            merged.reserve(static_cast<size_t>(n_inner) * eff_over);
+            for (int tid = 0; tid < n_inner; ++tid) {
+                const ScoreSlot* src = flat_heaps.data() + static_cast<size_t>(tid) * eff_over;
+                merged.insert(merged.end(), src, src + h_sizes[tid]);
+            }
+            finalize_query_candidates_t<true>(
+                merged, packed_blocks, scale_bias_u16,
+                polish_extra > 0 ? lut_f32.data() : nullptr,
+                lb_row, qdc_row, mu_c_norms_f32, qc_default, block_to_list, slot_vec_idx, slot_doc_ids,
                 n_bytes, top_k, eff_over, polish_extra, dedup_vidx, oi, os
             );
         }
@@ -1140,7 +1559,36 @@ float ivf_soar_score_slot_exact_f32(
     std::vector<float> lut_f32(static_cast<size_t>(G) * 16);
     float l_sc = 0.0f, l_bi = 0.0f;
     build_pq4d_luts_u8_single(q_c_rot, codebook_f32, D, 1, 63, dummy_u8.data(), &l_sc, &l_bi, lut_f32.data());
-    return pq4d_exact_doc_score_f32(packed_blocks, slot_id, n_bytes, lut_f32.data(), list_bias, scale_bias_u16);
+    return pq4d_exact_doc_score_f32_t<false>(packed_blocks, slot_id, n_bytes, lut_f32.data(), list_bias, 1.0f, scale_bias_u16);
+}
+
+float ivf_soar_score_slot_exact_f32_delta_rad(
+    const float* __restrict__ q_c_rot,
+    float list_bias,
+    float q_dot_c,
+    const float* __restrict__ codebook_f32,
+    const uint8_t* __restrict__ packed_blocks,
+    const uint16_t* __restrict__ scale_bias_u16,
+    int D,
+    int slot_id
+) {
+    const int G = D / 4;
+    const int n_bytes = D / 8;
+    std::vector<uint8_t> dummy_u8(static_cast<size_t>(G) * 16);
+    std::vector<float> lut_f32(static_cast<size_t>(G) * 16);
+    float l_sc = 0.0f, l_bi = 0.0f;
+    build_pq4d_luts_u8_single(q_c_rot, codebook_f32, D, 1, 63, dummy_u8.data(), &l_sc, &l_bi, lut_f32.data());
+    return pq4d_exact_doc_score_f32_t<true>(packed_blocks, slot_id, n_bytes, lut_f32.data(), list_bias, q_dot_c, scale_bias_u16);
+}
+
+float ivf_pq4d_finalize_delta_rad_f32(
+    const uint16_t* __restrict__ sums16, int valid,
+    float lut_scale, float lut_bias, float list_bias, float q_dot_c,
+    const uint16_t* __restrict__ sb_u16, int d_base, float* __restrict__ out_f32
+) {
+    return pq4d_finalize_u16buf_to_f32_max_delta_rad<false>(
+        sums16, valid, lut_scale, lut_bias, list_bias, q_dot_c, sb_u16, d_base, out_f32
+    );
 }
 
 void ivf_count_allowed_per_list(
@@ -1381,6 +1829,37 @@ def _configure_ivf_native_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.ivf_soar_batch_topk.restype = None
 
+    lib.ivf_soar_batch_topk_delta_rad.argtypes = [
+        vp,   # q_c_rot
+        vp,   # q_const
+        vp,   # list_biases_f32 (or 0 when mu_c_norms_f32 is given)
+        vp,   # q_dot_c_f32 (or 0)
+        vp,   # mu_c_norms_f32 (or 0)
+        vp,   # codebook_f32
+        vp,   # packed_blocks
+        vp,   # scale_bias_u16
+        vp,   # probed_lists
+        vp,   # list_block_offsets
+        vp,   # list_sizes (or 0)
+        vp,   # block_to_list (or 0)
+        vp,   # slot_vec_idx (or 0)
+        vp,   # slot_doc_ids (or 0)
+        vp,   # allow_vidx_bitset (or 0)
+        i32,  # vidx_bs_words
+        i32,  # Q
+        i32,  # N_slots
+        i32,  # D
+        i32,  # nlist
+        i32,  # nprobe
+        i32,  # top_k
+        i32,  # polish_extra
+        i32,  # dedup_vidx
+        i32,  # max_threads
+        vp,   # out_indices
+        vp,   # out_scores
+    ]
+    lib.ivf_soar_batch_topk_delta_rad.restype = None
+
     lib.ivf_soar_score_slot_exact_f32.argtypes = [
         vp,   # q_c_rot
         f32,  # list_bias
@@ -1391,6 +1870,31 @@ def _configure_ivf_native_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         i32,  # slot_id
     ]
     lib.ivf_soar_score_slot_exact_f32.restype = f32
+
+    lib.ivf_soar_score_slot_exact_f32_delta_rad.argtypes = [
+        vp,   # q_c_rot
+        f32,  # list_bias
+        f32,  # q_dot_c
+        vp,   # codebook_f32
+        vp,   # packed_blocks
+        vp,   # scale_bias_u16
+        i32,  # D
+        i32,  # slot_id
+    ]
+    lib.ivf_soar_score_slot_exact_f32_delta_rad.restype = f32
+
+    lib.ivf_pq4d_finalize_delta_rad_f32.argtypes = [
+        vp,   # sums16
+        i32,  # valid
+        f32,  # lut_scale
+        f32,  # lut_bias
+        f32,  # list_bias
+        f32,  # q_dot_c
+        vp,   # sb_u16
+        i32,  # d_base
+        vp,   # out_f32
+    ]
+    lib.ivf_pq4d_finalize_delta_rad_f32.restype = f32
 
     lib.ivf_count_allowed_per_list.argtypes = [
         vp,   # allow_vidx_bitset
@@ -1520,6 +2024,10 @@ def ivf_soar_batch_topk_fast(
     list_block_offsets: "np.ndarray",
     *,
     list_biases_f32: "np.ndarray | None" = None,
+    q_dot_c_f32: "np.ndarray | None" = None,
+    mu_c_norms_f32: "np.ndarray | None" = None,
+    list_sizes: "np.ndarray | None" = None,
+    radial_comp: bool = False,
     block_to_list: "np.ndarray | None" = None,
     slot_vec_idx: "np.ndarray | None" = None,
     slot_doc_ids: "np.ndarray | None" = None,
@@ -1530,7 +2038,13 @@ def ivf_soar_batch_topk_fast(
     cpu_backend: CpuBackendMode = "auto",
     max_threads: int = 0,
 ) -> tuple["np.ndarray", "np.ndarray"] | None:
-    """Run native C++17 SOAR / per-list `mu_c` IVF-PQ4D FastScan Top-K (`None` if C++ unavailable)."""
+    """Run native C++17 SOAR / per-list `mu_c` IVF-PQ4D FastScan Top-K (`None` if C++ unavailable).
+
+    When `radial_comp=True` (`fs-uwa1`), adds the zero-byte radial error compensation term
+    `(q @ c_hat) * delta_rad` stored in FP16 `scale_bias_f16[:, 1]` with zero-norm sentinel
+    `sb[:, 0] == 0.0, sb[:, 1] >= 4.0`, and computes `list_bias = q_dot_c * mu_c_norms[cid]`
+    inline over only the probed lists when `mu_c_norms_f32` and `q_dot_c_f32` are supplied.
+    """
     import numpy as np
 
     _, lib = get_ivf_native_lib(cpu_backend=cpu_backend)
@@ -1556,6 +2070,9 @@ def ivf_soar_batch_topk_fast(
     nprobe = int(pl.shape[1])
 
     lb_arr = np.ascontiguousarray(list_biases_f32, dtype=np.float32) if list_biases_f32 is not None else None
+    qdc_arr = np.ascontiguousarray(q_dot_c_f32, dtype=np.float32) if q_dot_c_f32 is not None else None
+    muc_arr = np.ascontiguousarray(mu_c_norms_f32, dtype=np.float32) if mu_c_norms_f32 is not None else None
+    lsz_arr = np.ascontiguousarray(list_sizes, dtype=np.int32) if list_sizes is not None else None
     b2l_arr = np.ascontiguousarray(block_to_list, dtype=np.int32) if block_to_list is not None else None
     sv_arr = np.ascontiguousarray(slot_vec_idx, dtype=np.int32) if slot_vec_idx is not None else None
     sd_arr = np.ascontiguousarray(slot_doc_ids, dtype=np.int64) if slot_doc_ids is not None else None
@@ -1563,33 +2080,64 @@ def ivf_soar_batch_topk_fast(
 
     out_i = np.empty((q_n, int(top_k)), dtype=np.int32)
     out_s = np.empty((q_n, int(top_k)), dtype=np.float32)
-    lib.ivf_soar_batch_topk(
-        qr.ctypes.data,
-        qc.ctypes.data,
-        int(lb_arr.ctypes.data) if lb_arr is not None else 0,
-        cb.ctypes.data,
-        pb.ctypes.data,
-        sb_u16.ctypes.data,
-        pl.ctypes.data,
-        lbo.ctypes.data,
-        int(b2l_arr.ctypes.data) if b2l_arr is not None else 0,
-        int(sv_arr.ctypes.data) if sv_arr is not None else 0,
-        int(sd_arr.ctypes.data) if sd_arr is not None else 0,
-        int(bs_arr.ctypes.data) if bs_arr is not None else 0,
-        int(bs_arr.size) if bs_arr is not None else 0,
-        q_n,
-        n_slots,
-        dim,
-        nlist,
-        nprobe,
-        int(top_k),
-        int(polish_extra),
-        1 if dedup_vidx else 0,
-        int(max_threads),
-        out_i.ctypes.data,
-        out_s.ctypes.data,
-    )
-    _keep = (sb_u16, lb_arr, b2l_arr, sv_arr, sd_arr, bs_arr)
+    if radial_comp:
+        lib.ivf_soar_batch_topk_delta_rad(
+            qr.ctypes.data,
+            qc.ctypes.data,
+            int(lb_arr.ctypes.data) if lb_arr is not None else 0,
+            int(qdc_arr.ctypes.data) if qdc_arr is not None else 0,
+            int(muc_arr.ctypes.data) if muc_arr is not None else 0,
+            cb.ctypes.data,
+            pb.ctypes.data,
+            sb_u16.ctypes.data,
+            pl.ctypes.data,
+            lbo.ctypes.data,
+            int(lsz_arr.ctypes.data) if lsz_arr is not None else 0,
+            int(b2l_arr.ctypes.data) if b2l_arr is not None else 0,
+            int(sv_arr.ctypes.data) if sv_arr is not None else 0,
+            int(sd_arr.ctypes.data) if sd_arr is not None else 0,
+            int(bs_arr.ctypes.data) if bs_arr is not None else 0,
+            int(bs_arr.size) if bs_arr is not None else 0,
+            q_n,
+            n_slots,
+            dim,
+            nlist,
+            nprobe,
+            int(top_k),
+            int(polish_extra),
+            1 if dedup_vidx else 0,
+            int(max_threads),
+            out_i.ctypes.data,
+            out_s.ctypes.data,
+        )
+    else:
+        lib.ivf_soar_batch_topk(
+            qr.ctypes.data,
+            qc.ctypes.data,
+            int(lb_arr.ctypes.data) if lb_arr is not None else 0,
+            cb.ctypes.data,
+            pb.ctypes.data,
+            sb_u16.ctypes.data,
+            pl.ctypes.data,
+            lbo.ctypes.data,
+            int(b2l_arr.ctypes.data) if b2l_arr is not None else 0,
+            int(sv_arr.ctypes.data) if sv_arr is not None else 0,
+            int(sd_arr.ctypes.data) if sd_arr is not None else 0,
+            int(bs_arr.ctypes.data) if bs_arr is not None else 0,
+            int(bs_arr.size) if bs_arr is not None else 0,
+            q_n,
+            n_slots,
+            dim,
+            nlist,
+            nprobe,
+            int(top_k),
+            int(polish_extra),
+            1 if dedup_vidx else 0,
+            int(max_threads),
+            out_i.ctypes.data,
+            out_s.ctypes.data,
+        )
+    _keep = (sb_u16, lb_arr, qdc_arr, muc_arr, lsz_arr, b2l_arr, sv_arr, sd_arr, bs_arr)
     del _keep
     return out_i, out_s
 
@@ -1602,6 +2150,8 @@ def ivf_soar_score_slot_exact_f32_fast(
     scale_bias_f16: "np.ndarray",
     slot_id: int,
     *,
+    q_dot_c: float | None = None,
+    radial_comp: bool = False,
     cpu_backend: CpuBackendMode = "auto",
 ) -> float | None:
     """Exact single-slot FP32 PQ4D score verification helper (`None` if C++ unavailable)."""
@@ -1614,17 +2164,32 @@ def ivf_soar_score_slot_exact_f32_fast(
     cb = np.ascontiguousarray(codebook_f32, dtype=np.float32)
     pb = np.ascontiguousarray(packed_blocks, dtype=np.uint8)
     sb_u16 = np.ascontiguousarray(scale_bias_f16, dtype=np.float16).view(np.uint16)
-    res = float(
-        lib.ivf_soar_score_slot_exact_f32(
-            qr.ctypes.data,
-            ctypes.c_float(float(list_bias)),
-            cb.ctypes.data,
-            pb.ctypes.data,
-            sb_u16.ctypes.data,
-            int(qr.size),
-            int(slot_id),
+    if radial_comp or q_dot_c is not None:
+        eff_qdc = 1.0 if q_dot_c is None else float(q_dot_c)
+        res = float(
+            lib.ivf_soar_score_slot_exact_f32_delta_rad(
+                qr.ctypes.data,
+                ctypes.c_float(float(list_bias)),
+                ctypes.c_float(eff_qdc),
+                cb.ctypes.data,
+                pb.ctypes.data,
+                sb_u16.ctypes.data,
+                int(qr.size),
+                int(slot_id),
+            )
         )
-    )
+    else:
+        res = float(
+            lib.ivf_soar_score_slot_exact_f32(
+                qr.ctypes.data,
+                ctypes.c_float(float(list_bias)),
+                cb.ctypes.data,
+                pb.ctypes.data,
+                sb_u16.ctypes.data,
+                int(qr.size),
+                int(slot_id),
+            )
+        )
     del sb_u16
     return res
 
