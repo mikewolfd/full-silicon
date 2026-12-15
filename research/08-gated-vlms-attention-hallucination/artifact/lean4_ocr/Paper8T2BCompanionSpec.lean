@@ -1,11 +1,12 @@
 /-
   Paper8T2BCompanionSpec.lean
   ===========================
-  Frozen challenge signatures for the 9 companion T2B-track theorems
+  Frozen challenge signatures for the 11 companion T2B-track theorems
   (Emitted-Token Blindness, Disjoint 2-Subset Softmax TV Perturbation,
-  Async ANE Overlap Latency Roofline, and Raw Multiset / Catalan-Dyck Spatial Conservation).
+  Async ANE Overlap Latency Roofline, Raw Multiset / Catalan-Dyck Spatial Conservation,
+  and SCoRE-SDR Batch Risk Control via e-BH).
 
-  NOTE: These 9 theorems belong to the companion T2B track and lie OUTSIDE
+  NOTE: These 11 theorems belong to the companion T2B track and lie OUTSIDE
   Paper #8's published `main.tex` (whose 12 formal claims live in `Paper8OCRSpec.lean`
   and `Paper8OCRProofs.lean`). They are preserved here cleanly with zero deleted proofs.
 
@@ -90,3 +91,24 @@ theorem catalan_dyck_subcritical_bound (L p₀ : ℝ) (k Δ : ℕ)
       (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k ≤
       (L * (Δ : ℝ) / (4 * (k : ℝ) ^ 2 * ((Δ : ℝ) - 1) ^ 2)) *
         (4 * ((Δ : ℝ) - 1) * p₀) ^ k := by sorry
+
+/-! ### Companion Group 4: SCoRE-SDR Batch Risk Control via e-BH (Bai & Jin 2026) -/
+
+theorem ebh_finite_sum_sdr_bound {Ω m : ℕ} (hm : 0 < m)
+    (P : Fin Ω → ℝ) (L e : Fin Ω → Fin m → ℝ)
+    (S : Fin Ω → Finset (Fin m)) (α : ℝ)
+    (hP : p8IsProbDist P) (hα : 0 < α)
+    (hL : ∀ ω j, 0 ≤ L ω j) (he : ∀ ω j, 0 ≤ e ω j)
+    (h_ebh : ∀ ω, ∀ j ∈ S ω, (m : ℝ) / (α * ((S ω).card : ℝ)) ≤ e ω j)
+    (h_valid : (∑ j : Fin m, ∑ ω : Fin Ω, P ω * L ω j * e ω j) ≤ (m : ℝ)) :
+    (∑ ω : Fin Ω, P ω * (if (S ω).Nonempty then
+        (∑ j ∈ S ω, L ω j) / ((S ω).card : ℝ) else 0)) ≤ α := by sorry
+
+theorem score_sdr_loo_conformal_evalue_valid {n : ℕ}
+    (l : Fin (n + 1) → ℝ) (accept : Fin (n + 1) → Prop) [DecidablePred accept]
+    (B : ℝ) (hB : 0 < B) (hl0 : ∀ i, 0 ≤ l i) (hlB : ∀ i, l i ≤ B) :
+    let e : Fin (n + 1) → ℝ := fun i =>
+      (((n + 1 : ℕ) : ℝ) * (if accept i then 1 else 0)) /
+        (B + ∑ k ∈ Finset.univ.erase i, if accept k then l k else 0)
+    (∀ i : Fin (n + 1), 0 ≤ e i) ∧
+    (1 / ((n + 1 : ℕ) : ℝ)) * (∑ i : Fin (n + 1), l i * e i) ≤ 1 := by sorry
