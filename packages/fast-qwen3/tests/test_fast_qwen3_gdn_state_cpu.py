@@ -596,15 +596,21 @@ def test_int8_ef4_codec_bytes_residual_bound_and_nan_guard() -> None:
         # Every element of a finite non-zero block gets a real nibble (1..15); 0 means "no residual".
         assert np.all(nib[1, 0] >= 1) and np.all(nib[1, 0] <= 15)
 
-        # |x - deq| <= (1/28 + 0.05 * 7/14) * scale, versus 0.5 * scale for int8 alone.
+        # Centered odd 1.00/15 grid: |x - deq| <= (1/30) * scale, versus 0.5 * scale for int8 alone.
         deq = np.asarray(dequantize_gdn_state_ef4(codes, scales, ef))
         deq8 = np.asarray(dequantize_gdn_state((c8, s8)))
         sc_el = np.repeat(np.asarray(scales.astype(mx.float32)), 32, axis=-1)
         fin = np.isfinite(sc_el) & np.isfinite(x_np)
         err = np.abs(deq - x_np)[fin]
-        assert np.all(err <= (1.0 / 28.0 + 0.025) * sc_el[fin] + 1e-7)
-        assert float(np.linalg.norm(err)) < 0.15 * float(np.linalg.norm(np.abs(deq8 - x_np)[fin]))
-        # Dequantize maps a zero residual buffer to plain int8 and a 3-tuple through the EF path.
+        assert np.all(err <= (1.0 / 30.0) * sc_el[fin] + 1e-6)
+        assert float(np.linalg.norm(err)) < 0.08 * float(np.linalg.norm(np.abs(deq8 - x_np)[fin]))
+        # Exact zero inside a non-zero finite block preserves exact 0.0 (zero bias).
+        x_zero_np = x_np.copy()
+        x_zero_np[1, 0, :, 0] = 0.0
+        cz, sz, efz = quantize_gdn_state_ef4(mx.array(x_zero_np))
+        deqz = np.asarray(dequantize_gdn_state_ef4(cz, sz, efz))
+        assert np.all(deqz[1, 0, :, 0] == 0.0)
+        # Dequantize maps a zero residual buffer (nib == 0 sentinel) to plain int8 and a 3-tuple through the EF path.
         assert np.array_equal(
             np.asarray(dequantize_gdn_state((codes, scales, mx.zeros_like(ef)))),
             np.asarray(dequantize_gdn_state((c8, s8))),
