@@ -825,10 +825,28 @@ def test_darwin_power_assertion_off_darwin_and_live(
     assert any(cmd and os.path.basename(cmd[0]) == "caffeinate" for cmd in spawned_cmds)
 
 
+def _is_darwin_background_qos() -> bool:
+    """True when this pytest process is currently running under PRIO_DARWIN_BG (pri < 20)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "pri=", "-p", str(os.getpid())],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        return int(out) < 20
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def test_executor_kqueue_instant_exit_and_trigger_watchdog_now(tmp_path: Path) -> None:
     executor = JobExecutor(placement_backend=NoopPlacement())
 
-    # 1. Short child exits promptly via kqueue KQ_NOTE_EXIT (< 200 ms after child prints).
+    # 1. Short child exits promptly via kqueue KQ_NOTE_EXIT (< 200 ms at normal QoS;
+    #    1000 ms if the parent runner was demoted to PRIO_DARWIN_BG by fast-worker,
+    #    still 30x below the 30s watchdog_interval_sec).
+    fast_bg = _is_darwin_background_qos()
     t0 = time.monotonic()
     handle_fast = executor.launch(
         ExecutionSpec(
@@ -840,8 +858,9 @@ def test_executor_kqueue_instant_exit_and_trigger_watchdog_now(tmp_path: Path) -
     )
     rec_fast = handle_fast.wait(timeout=5.0)
     elapsed_ms = (time.monotonic() - t0) * 1000.0
+    fast_budget_ms = 1000.0 if (fast_bg or _is_darwin_background_qos()) else 200.0
     assert rec_fast.state == "succeeded"
-    assert elapsed_ms < 200.0, f"Expected < 200 ms exit detection, took {elapsed_ms:.1f} ms"
+    assert elapsed_ms < fast_budget_ms, f"Expected < {fast_budget_ms:.0f} ms exit detection, took {elapsed_ms:.1f} ms"
 
     # 2. trigger_watchdog_now() wakes a sleeping monitor immediately even with 30s watchdog_interval_sec.
     handle_wd = executor.launch(
@@ -861,14 +880,16 @@ def test_executor_kqueue_instant_exit_and_trigger_watchdog_now(tmp_path: Path) -
         before_runs = handle_wd.watchdog_runs
         assert before_runs >= 1
 
+        wake_bg = _is_darwin_background_qos()
         t_trig = time.monotonic()
         handle_wd.trigger_watchdog_now()
-        trig_deadline = time.monotonic() + 1.0
+        trig_deadline = time.monotonic() + (2.0 if wake_bg else 1.5)
         while handle_wd.watchdog_runs <= before_runs and time.monotonic() < trig_deadline:
             time.sleep(0.005)
         wake_ms = (time.monotonic() - t_trig) * 1000.0
+        wake_budget_ms = 1000.0 if (wake_bg or _is_darwin_background_qos()) else 200.0
         assert handle_wd.watchdog_runs > before_runs
-        assert wake_ms < 200.0, f"trigger_watchdog_now took {wake_ms:.1f} ms"
+        assert wake_ms < wake_budget_ms, f"trigger_watchdog_now took {wake_ms:.1f} ms (budget {wake_budget_ms:.0f} ms)"
     finally:
         handle_wd.cancel()
         handle_wd.wait(timeout=5.0)

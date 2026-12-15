@@ -790,11 +790,26 @@ def test_pause_and_demote_rejected_when_disabled(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only live taskpolicy PGID PRI test")
 def test_darwin_live_pgid_demote_and_promote_parent_and_child(tmp_path: Path) -> None:
+    parent_pri_before = _read_darwin_pri(os.getpid())
+    cmd = ["sh", "-c", "sleep 15 & wait"]
+    if parent_pri_before < 20:
+        # Clear any inherited internal PRIO_DARWIN_BG (e.g. `taskpolicy -b pytest`) inside
+        # the isolated child session before execing sh; external PRIO_DARWIN_BG is cleared
+        # via promote_process_group below once both processes exist.
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import ctypes, os; "
+                "ctypes.CDLL('/usr/lib/libSystem.B.dylib').setpriority(4, 0, 0); "
+                "os.execvp('sh', ['sh', '-c', 'sleep 15 & wait'])"
+            ),
+        ]
     executor = JobExecutor()
     handle = executor.launch(
         ExecutionSpec(
             job_id="darwin-pgid-demote",
-            cmd=["sh", "-c", "sleep 15 & wait"],
+            cmd=cmd,
             log_path=str(tmp_path / "demote.log"),
             demotable=True,
         )
@@ -812,6 +827,16 @@ def test_darwin_live_pgid_demote_and_promote_parent_and_child(tmp_path: Path) ->
         assert handle.pid in pids
 
         initial_pris = {pid: _read_darwin_pri(pid) for pid in pids}
+        parent_was_bg = min(parent_pri_before, _read_darwin_pri(os.getpid())) < 20
+        if parent_was_bg and any(pri < 20 for pri in initial_pris.values()):
+            # When pytest runs inside `fast-worker run --profile cpu` alongside a GPU job,
+            # the daemon demotes the pytest PGID to PRIO_DARWIN_BG (pri=4), which newly
+            # spawned children inherit. Lift only the isolated child PGID (start_new_session)
+            # back to normal priority so the full >=20 -> <10 -> >=20 cycle is still verified.
+            from fast_worker.placement import promote_process_group
+
+            promote_process_group(handle.pgid)
+            initial_pris = {pid: _read_darwin_pri(pid) for pid in pids}
         assert all(pri >= 20 for pri in initial_pris.values()), f"Unexpected initial PRIs: {initial_pris}"
 
         demoted = handle.demote()
