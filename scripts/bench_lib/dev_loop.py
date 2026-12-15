@@ -736,6 +736,23 @@ def evaluate_layer_a_kl_gate(
                 f"top1={top1:.4f} >= {thr.min_top1:.4f}"
             ]
 
+    mean_ear = float(metrics["mean_ear"])
+    p05_ear = float(metrics["p05_ear"])
+    forking_ear_top20 = float(metrics["forking_ear_top20"])
+    forking_kl_top20 = float(metrics["forking_kl_top20"])
+    forking_top1_top20 = float(metrics["forking_top1_top20"])
+    forking_ear_divergence = bool(
+        mean_ear >= 0.94
+        and (forking_ear_top20 < mean_ear - 0.05 or forking_top1_top20 < top1 - 0.10)
+    )
+    forking_ear_warning: str | None = (
+        f"Boilerplate-masked forking-entropy divergence: mean_ear={mean_ear:.6f} >= 0.94 "
+        f"with forking_ear_top20={forking_ear_top20:.6f} (top1={top1:.4f}, "
+        f"forking_top1_top20={forking_top1_top20:.4f}); run --suite ptq-freerun verification."
+        if forking_ear_divergence
+        else None
+    )
+
     return {
         "layer": "A",
         "mode": "first_token_logits_kl",
@@ -743,6 +760,13 @@ def evaluate_layer_a_kl_gate(
         "track": thr.track,
         "thresholds": thr.to_dict(),
         "metrics": metrics,
+        "mean_ear": mean_ear,
+        "p05_ear": p05_ear,
+        "forking_ear_top20": forking_ear_top20,
+        "forking_kl_top20": forking_kl_top20,
+        "forking_top1_top20": forking_top1_top20,
+        "forking_ear_divergence": forking_ear_divergence,
+        "forking_ear_warning": forking_ear_warning,
         "parity_gate_v2": parity_gate_v2,
         "shared_prefix_exclusion": excl_meta,
         "reasons": reasons,
