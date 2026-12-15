@@ -416,7 +416,7 @@ def test_scoped_zero_mib_does_not_poison_governor_and_enter_mlx_limits_np_int_cp
     try:
         gov = LiveMemoryGovernor(poll_interval_sec=0.0, clean_polls_to_relax=1)
         healthy = _snap(uma_frac=0.25, pressure="normal")
-        warn = _snap(uma_frac=0.76, avail_gib=2.0, healthy_gib=1.2, pressure="warning")
+        warn = _snap(uma_frac=0.70, avail_gib=2.0, healthy_gib=1.2, pressure="warning")
 
         gov.adapt(4, base_cache_limit_mb=256, apply_mlx=True, snapshot=healthy)
         assert gov.active_cache_limit_mb == 256
@@ -468,7 +468,7 @@ def test_preserved_external_cap_survives_relax_steps_and_lifecycle_close_cpu(
     state, _, fake_core = _install_fake_mlx(monkeypatch, initial_cache_bytes=1 << 30)
     monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda _mb=0: None)
     healthy = _snap(uma_frac=0.25, pressure="normal")
-    warn = _snap(uma_frac=0.76, avail_gib=2.0, healthy_gib=1.2, pressure="warning")
+    warn = _snap(uma_frac=0.70, avail_gib=2.0, healthy_gib=1.2, pressure="warning")
     crit = _snap(uma_frac=0.92, avail_gib=0.4, healthy_gib=0.3, pressure="critical")
     try:
         # (a) Still inside `_enter_mlx_limits(0)` during `warn -> none`: stays 0, then restores 256 on exit.

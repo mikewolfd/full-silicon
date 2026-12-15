@@ -133,15 +133,16 @@ def test_gate2_peak_memory_probe_and_isolated_worker_ipc(tmp_path: Path, monkeyp
     )
     probe = FourBucketMemoryProbe(daemon_reader=lambda names: ([], []), evict_baseline=False)
     snap = probe.snapshot()
-    # Peak = max(4 + 0.5 + 6.0 = 10.5GB, 24.5 + 2.5 = 27.0GB) -> 27.0GB (model_bytes 6.0GB NOT double-counted on 24.5GB).
+    # Peak = max(4 + 0.5 + 6.0 = 10.5GB, 24.5 + 0.5 = 25.0GB) -> 25.0GB (neither model_bytes 6.0GB
+    # nor rusage_v6 ri_lifetime_max_neural_footprint 2.5GB is double-counted on 24.5GB; fs-mwb1).
     assert snap["combined_with_model_mapped_gb"] == pytest.approx(10.5, abs=1e-4)
-    assert snap["peak_combined_with_model_mapped_gb"] == pytest.approx(27.0, abs=1e-4)
+    assert snap["peak_combined_with_model_mapped_gb"] == pytest.approx(25.0, abs=1e-4)
 
     # evaluate_memory_gate uses max(combined_with_model_mapped_gb, peak_footprint_gb, peak_combined_with_model_mapped_gb)
-    ok_peak, ceil_gb, eff_gb, reasons = evaluate_memory_gate(snap, host_mem_gb=32.0, max_host_fraction=0.80)
+    ok_peak, ceil_gb, eff_gb, reasons = evaluate_memory_gate(snap, host_mem_gb=30.0, max_host_fraction=0.80)
     assert ok_peak is False
-    assert ceil_gb == pytest.approx(25.6)
-    assert eff_gb == pytest.approx(27.0)
+    assert ceil_gb == pytest.approx(24.0)
+    assert eff_gb == pytest.approx(25.0)
     assert reasons
 
     ok_low, _, eff_low, _ = evaluate_memory_gate(

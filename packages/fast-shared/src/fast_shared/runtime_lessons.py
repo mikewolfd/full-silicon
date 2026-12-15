@@ -59,6 +59,8 @@ MemoryPressureLevel = Literal["normal", "warning", "critical", "unknown"]
 ThrottleTier = Literal["none", "mild", "warn", "critical"]
 
 WIRED_MEMORY_CEILING_FRACTION: float = 0.80
+_DECIMAL_GB: int = 1_000_000_000
+_BINARY_GIB: int = 1 << 30
 MIN_SHARED_PREFIX_TOKENS: int = 32
 MASK_NEG_VAL_FP16: float = -65504.0
 DEFAULT_MLX_CACHE_LIMIT_MB: int = 256
@@ -2386,6 +2388,48 @@ class MemoryAdaptation:
     reason: str
 
 
+def _validate_optional_target_bucket_gb(target_bucket_gb: int | float | None) -> float | None:
+    """Validate an optional decimal GB bucket target (e.g. ``8``, ``16``, ``24``, ``36``, ``48``)."""
+    if target_bucket_gb is None:
+        return None
+    if isinstance(target_bucket_gb, (bool, np.bool_)) or not isinstance(
+        target_bucket_gb, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
+    val = float(target_bucket_gb)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
+    scaled = val * _DECIMAL_GB
+    if not math.isfinite(scaled) or round(scaled) < 1:
+        raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
+    return val
+
+
+def _decimal_bucket_bytes(host_mem_bytes: int) -> int:
+    """Map binary-GiB ``hw.memsize`` values (e.g. ``16 << 30``) to conservative decimal GB bytes (``16e9``).
+
+    Already-decimal synthetic byte counts (e.g. ``16_000_000_000``) are preserved verbatim.
+    """
+    hb = max(0, int(host_mem_bytes))
+    if hb <= 0:
+        return 0
+    nearest_gib = round(hb / float(_BINARY_GIB))
+    if nearest_gib >= 1 and abs(hb - nearest_gib * _BINARY_GIB) < (_BINARY_GIB // 100):
+        return int(nearest_gib) * _DECIMAL_GB
+    return hb
+
+
+def _resolve_decimal_cap_basis_bytes(host_mem_bytes: int, target_bucket_gb: float | None) -> int:
+    """Return the decimal-GB basis in bytes bounded by both host RAM and optional ``target_bucket_gb``."""
+    host_dec = _decimal_bucket_bytes(host_mem_bytes)
+    if target_bucket_gb is None:
+        return host_dec
+    target_dec = int(round(float(target_bucket_gb) * _DECIMAL_GB))
+    if target_dec <= 0:
+        return host_dec
+    return min(host_dec, target_dec) if host_dec > 0 else target_dec
+
+
 def estimate_host_memory_bytes(
     *,
     free_pages: int,
@@ -2396,9 +2440,15 @@ def estimate_host_memory_bytes(
     compressor_pages: int,
     compressed_pages: int,
     page_size_bytes: int,
+    incompressible_pages: int = 0,
     enable_compression_credit: bool = True,
 ) -> tuple[int, int, int]:
-    """Compute `(available_bytes, healthy_bytes, compression_credit_bytes)` from Mach VM page counts."""
+    """Compute `(available_bytes, healthy_bytes, compression_credit_bytes)` from Mach VM page counts.
+
+    Never fabricates a 50% compression credit when ``compressor_pages == 0`` (no observed
+    compressor savings) and excludes ``incompressible_pages`` (e.g. resident quantized MLX weights)
+    from anonymous-page compression credit.
+    """
     ps = int(page_size_bytes)
     free_p = max(0, int(free_pages))
     spec_p = max(0, int(speculative_pages))
@@ -2408,13 +2458,13 @@ def estimate_host_memory_bytes(
     reclaimable_pages = (free_p - spec_p) + max(0, int(external_pages)) + max(0, int(purgeable_pages))
     credit_pages = 0
     if enable_compression_credit:
-        anon_p = max(0, int(internal_pages))
+        anon_p = max(0, int(internal_pages) - max(0, int(incompressible_pages)))
         comp_occ = max(0, int(compressor_pages))
         comp_stored = max(0, int(compressed_pages))
-        if comp_occ == 0 or (comp_stored // 2) >= comp_occ:
-            credit_pages = anon_p // 2
-        elif comp_stored <= comp_occ:
+        if anon_p <= 0 or comp_occ == 0 or comp_stored <= comp_occ:
             credit_pages = 0
+        elif (comp_stored // 2) >= comp_occ:
+            credit_pages = anon_p // 2
         else:
             credit_pages = max(0, anon_p - (anon_p * comp_occ) // comp_stored)
 
@@ -2531,6 +2581,7 @@ def sample_host_memory() -> HostMemorySnapshot:
     else:
         pressure_level = "unknown"
 
+    incompressible_p = (phys_footprint_bytes + page_size - 1) // page_size if phys_footprint_bytes > 0 else 0
     available_bytes, healthy_bytes, credit_bytes = estimate_host_memory_bytes(
         free_pages=free_p,
         speculative_pages=speculative_p,
@@ -2540,6 +2591,7 @@ def sample_host_memory() -> HostMemorySnapshot:
         compressor_pages=compressor_p,
         compressed_pages=compressed_p,
         page_size_bytes=page_size,
+        incompressible_pages=incompressible_p,
         enable_compression_credit=(pressure_level != "critical"),
     )
     uma_frac = (
@@ -2588,16 +2640,24 @@ def compute_memory_adaptation(
     base_cache_limit_mb: int = DEFAULT_MLX_CACHE_LIMIT_MB,
     min_b_slots: int = 1,
     uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
+    target_bucket_gb: int | float | None = None,
     snapshot: HostMemorySnapshot | None = None,
 ) -> MemoryAdaptation:
-    """Compute stepped slot/cache limits from live or injected host memory pressure."""
+    """Compute stepped slot/cache limits from live or injected host memory pressure.
+
+    Evaluates ``phys_footprint_bytes`` against conservative decimal-GB bucket thresholds
+    (``bucket_gb * 1_000_000_000``) rather than binary GiB ``hw.memsize`` so 16/24/36/48 GB
+    caps do not overshoot by +7.37%.
+    """
     b0 = max(1, int(base_b_slots))
     min_b = max(1, min(b0, int(min_b_slots)))
     c0 = max(0, int(base_cache_limit_mb))
     ceil_frac = max(0.25, min(0.95, float(uma_ceiling_fraction)))
+    eff_target_gb = _validate_optional_target_bucket_gb(target_bucket_gb)
     snap = snapshot if snapshot is not None else sample_host_memory()
+    cap_basis_bytes = _resolve_decimal_cap_basis_bytes(snap.host_mem_bytes, eff_target_gb)
 
-    if snap.host_mem_bytes <= 0 and snap.pressure_level == "unknown":
+    if cap_basis_bytes <= 0 and snap.pressure_level == "unknown":
         return MemoryAdaptation(
             b_slots=b0,
             cache_limit_mb=c0,
@@ -2609,14 +2669,39 @@ def compute_memory_adaptation(
             reason="unavailable_fallback",
         )
 
+    eff_uma_frac = float(snap.uma_fraction)
+    phys_b = max(0, int(snap.phys_footprint_bytes))
+    if cap_basis_bytes > 0 and phys_b > 0:
+        eff_uma_frac = max(eff_uma_frac, float(phys_b) / float(cap_basis_bytes))
+
     uma_warn = max(0.60, ceil_frac - 0.08)
     uma_mild = max(0.50, ceil_frac - 0.15)
-    crit_headroom_bytes = max(512 << 20, min(2 << 30, int(0.06 * snap.host_mem_bytes))) if snap.host_mem_bytes > 0 else (512 << 20)
-    warn_headroom_bytes = max(1536 << 20, min(3 << 30, int(0.10 * snap.host_mem_bytes))) if snap.host_mem_bytes > 0 else (1536 << 20)
+    ceil_bps = round(ceil_frac * 10_000)
+    warn_bps = round(uma_warn * 10_000)
+    mild_bps = round(uma_mild * 10_000)
+    at_ceil = eff_uma_frac >= ceil_frac or (
+        cap_basis_bytes > 0 and phys_b >= (cap_basis_bytes * ceil_bps) // 10_000
+    )
+    at_warn = eff_uma_frac >= uma_warn or (
+        cap_basis_bytes > 0 and phys_b >= (cap_basis_bytes * warn_bps) // 10_000
+    )
+    at_mild = eff_uma_frac >= uma_mild or (
+        cap_basis_bytes > 0 and phys_b >= (cap_basis_bytes * mild_bps) // 10_000
+    )
+    crit_headroom_bytes = (
+        max(512 << 20, min(2 * _DECIMAL_GB, int(0.06 * cap_basis_bytes)))
+        if cap_basis_bytes > 0
+        else (512 << 20)
+    )
+    warn_headroom_bytes = (
+        max(1536 << 20, min(3 * _DECIMAL_GB, int(0.10 * cap_basis_bytes)))
+        if cap_basis_bytes > 0
+        else (1536 << 20)
+    )
 
     if (
         snap.pressure_level == "critical"
-        or snap.uma_fraction >= ceil_frac
+        or at_ceil
         or (snap.host_mem_bytes > 0 and snap.available_bytes < crit_headroom_bytes)
     ):
         return MemoryAdaptation(
@@ -2624,23 +2709,23 @@ def compute_memory_adaptation(
             cache_limit_mb=min(c0, 64),
             should_clear_cache=True,
             throttle_tier="critical",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="critical_pressure_or_uma_ceiling",
         )
 
     if (
-        snap.uma_fraction >= uma_warn
+        at_warn
         or (snap.host_mem_bytes > 0 and snap.healthy_bytes < warn_headroom_bytes)
-        or (snap.pressure_level == "warning" and snap.uma_fraction >= 0.25)
+        or (snap.pressure_level == "warning" and eff_uma_frac >= 0.25)
     ):
         return MemoryAdaptation(
             b_slots=max(min_b, min(b0, max(1, b0 // 2))),
             cache_limit_mb=min(c0, 128),
             should_clear_cache=True,
             throttle_tier="warn",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="warning_pressure_or_low_healthy_headroom",
@@ -2652,7 +2737,7 @@ def compute_memory_adaptation(
             cache_limit_mb=min(c0, 128),
             should_clear_cache=True,
             throttle_tier="mild",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="os_warning_trim_cache_preserve_slots",
@@ -2663,13 +2748,13 @@ def compute_memory_adaptation(
         and snap.file_backed_bytes <= int(snap.file_cache_minimum_bytes * 1.10)
         and snap.host_headroom_fraction < 0.25
     )
-    if snap.uma_fraction >= uma_mild or filecache_tight:
+    if at_mild or filecache_tight:
         return MemoryAdaptation(
             b_slots=max(min_b, min(b0, max(1, (b0 * 3) // 4))),
             cache_limit_mb=min(c0, max(128, c0 // 2)) if c0 > 0 else 0,
             should_clear_cache=False,
             throttle_tier="mild",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="approaching_uma_or_filecache_min",
@@ -2680,7 +2765,7 @@ def compute_memory_adaptation(
         cache_limit_mb=c0,
         should_clear_cache=False,
         throttle_tier="none",
-        uma_fraction=float(snap.uma_fraction),
+        uma_fraction=eff_uma_frac,
         headroom_fraction=float(snap.host_headroom_fraction),
         pressure_level=snap.pressure_level,
         reason="healthy",
@@ -2827,6 +2912,7 @@ class LiveMemoryGovernor:
         self,
         *,
         uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
+        target_bucket_gb: int | float | None = None,
         min_b_slots: int = 1,
         poll_interval_sec: float = 0.25,
         clean_polls_to_relax: int = 2,
@@ -2834,6 +2920,7 @@ class LiveMemoryGovernor:
         shed_callbacks: Sequence[Any] = (),
     ) -> None:
         self.uma_ceiling_fraction = float(uma_ceiling_fraction)
+        self.target_bucket_gb: float | None = _validate_optional_target_bucket_gb(target_bucket_gb)
         self.min_b_slots = max(1, int(min_b_slots))
         self.poll_interval_sec = max(0.0, float(poll_interval_sec))
         self.clean_polls_to_relax = max(1, int(clean_polls_to_relax))
@@ -2841,6 +2928,7 @@ class LiveMemoryGovernor:
         self._lock = threading.Lock()
         self._last_poll_mono: float = -1e9
         self._last_snapshot: HostMemorySnapshot | None = None
+        self._last_target_bucket_gb: float | None = self.target_bucket_gb
         self._active_tier: ThrottleTier = "none"
         self._last_adaptation: MemoryAdaptation | None = None
         self._clean_streak: int = 0
@@ -3027,12 +3115,18 @@ class LiveMemoryGovernor:
         base_cache_limit_mb: int = DEFAULT_MLX_CACHE_LIMIT_MB,
         *,
         min_b_slots: int | None = None,
+        target_bucket_gb: int | float | None = None,
         force_poll: bool = False,
         apply_mlx: bool = False,
         never_raise_existing: bool | None = None,
         snapshot: HostMemorySnapshot | None = None,
     ) -> MemoryAdaptation:
         eff_min_b = self.min_b_slots if min_b_slots is None else max(1, int(min_b_slots))
+        eff_bucket = (
+            self.target_bucket_gb
+            if target_bucket_gb is None
+            else _validate_optional_target_bucket_gb(target_bucket_gb)
+        )
         now = time.monotonic()
         with self._lock:
             eff_base_cache_mb = max(0, int(base_cache_limit_mb))
@@ -3041,7 +3135,12 @@ class LiveMemoryGovernor:
             if snapshot is not None:
                 snap = snapshot
                 did_poll = True
-            elif not force_poll and self._last_snapshot is not None and (now - self._last_poll_mono) < self.poll_interval_sec:
+            elif (
+                not force_poll
+                and self._last_snapshot is not None
+                and self._last_target_bucket_gb == eff_bucket
+                and (now - self._last_poll_mono) < self.poll_interval_sec
+            ):
                 assert self._last_adaptation is not None
                 cached = self._last_adaptation
                 b_scaled = compute_memory_adaptation(
@@ -3049,6 +3148,7 @@ class LiveMemoryGovernor:
                     base_cache_limit_mb=eff_base_cache_mb,
                     min_b_slots=eff_min_b,
                     uma_ceiling_fraction=self.uma_ceiling_fraction,
+                    target_bucket_gb=eff_bucket,
                     snapshot=self._last_snapshot,
                 )
                 return MemoryAdaptation(
@@ -3075,11 +3175,13 @@ class LiveMemoryGovernor:
                 ):
                     self.min_available_bytes = int(snap.available_bytes)
 
+            self._last_target_bucket_gb = eff_bucket
             raw = compute_memory_adaptation(
                 base_b_slots=base_b_slots,
                 base_cache_limit_mb=eff_base_cache_mb,
                 min_b_slots=eff_min_b,
                 uma_ceiling_fraction=self.uma_ceiling_fraction,
+                target_bucket_gb=eff_bucket,
                 snapshot=snap,
             )
 
@@ -3150,10 +3252,11 @@ class LiveMemoryGovernor:
                 "active_cache_limit_mb": self._last_applied_cache_mb,
                 "pressure_events": self.pressure_events,
                 "active_tier": self._active_tier,
+                "target_bucket_gb": self.target_bucket_gb,
                 "min_b_slots_observed": self.min_b_slots_observed,
-                "peak_phys_footprint_gb": round(self.peak_phys_footprint_bytes / float(1 << 30), 4),
+                "peak_phys_footprint_gb": round(self.peak_phys_footprint_bytes / float(_DECIMAL_GB), 4),
                 "min_available_gb": (
-                    round(self.min_available_bytes / float(1 << 30), 4)
+                    round(self.min_available_bytes / float(_DECIMAL_GB), 4)
                     if self.min_available_bytes is not None
                     else None
                 ),
@@ -3168,10 +3271,11 @@ class WaveMemoryReclaimer:
       - Steady-state ``B=1`` turns under low cache pressure (``<= 384 MiB`` on ``>=32 GiB`` hosts,
         ``<= 192 MiB`` on low-RAM hosts) skip both ``gc.collect()`` and full-pool Metal flushes.
       - Moderate Metal cache growth above the Metal watermark triggers only fast ``mx.clear_cache()``.
-      - Large waves (``batch_w > 1``, ``n_docs > 1``, ``cap_full >= 2048``, ``prompt_tokens >= 4096``,
+      - Large-sequence waves (``cap_full >= 2048``, ``prompt_tokens >= 4096``,
         ``max_tokens >= 2048``), severe cache/UMA pressure (``> min(10% host RAM, 1/2 GiB)`` or
         ``active + cache > 72% host RAM``), or periodic cadence (default every ``64`` steady-state
-        ``B=1`` turns) run ``gc.collect()`` + ``mx.clear_cache()``.
+        waves, including ``B > 1`` so multi-stream batches skip per-wave stop-the-world GC) run
+        ``gc.collect()`` + ``mx.clear_cache()``.
     """
 
     def __init__(
@@ -3284,10 +3388,10 @@ class WaveMemoryReclaimer:
                 self.cache_clears += 1
             return True
 
+        # Keep steady-state B > 1 waves off stop-the-world per-wave gc.collect() unless
+        # sequence dimensions, cache/UMA pressure, or the periodic GC cadence require it.
         large_wave = (
-            int(batch_w) > 1
-            or int(n_docs) > 1
-            or int(cap_full) >= 2048
+            int(cap_full) >= 2048
             or int(prompt_tokens) >= 4096
             or int(max_tokens) >= 2048
         )
@@ -3329,6 +3433,7 @@ class WaveMemoryReclaimer:
             bool(force_metal_clear)
             or cache_bytes > metal_watermark
             or uma_pressure
+            or int(batch_w) > 1
             or int(n_docs) >= 8
             or int(cap_full) >= 2048
             or int(prompt_tokens) >= 4096
@@ -3381,6 +3486,7 @@ class EngineMemoryLifecycle:
         env: Mapping[str, str] | None = None,
         mx_mod: Any | None = None,
         uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
+        target_bucket_gb: int | float | None = None,
         min_b_slots: int = 1,
         poll_interval_sec: float = 0.25,
         shed_cooldown_sec: float = DEFAULT_SHED_COOLDOWN_SEC,
@@ -3419,6 +3525,7 @@ class EngineMemoryLifecycle:
             if governor is not None
             else LiveMemoryGovernor(
                 uma_ceiling_fraction=uma_ceiling_fraction,
+                target_bucket_gb=target_bucket_gb,
                 min_b_slots=min_b_slots,
                 poll_interval_sec=poll_interval_sec,
                 shed_cooldown_sec=shed_cooldown_sec,
@@ -4014,12 +4121,24 @@ def resolve_prefill_chunk_size(
     low_ram_chunk: int = 1024,
     high_ram_chunk: int = 2048,
     tight_uma_bytes: int = 6 << 30,
+    host_ram_gb: float | None = None,
+    host_memory_bytes: int | None = None,
+    has_nax: bool | None = None,
+    low_bucket_chunk: int = 256,
 ) -> int:
-    """Select adaptive `B=1` prefill chunk width (`1024` Apple9/low-RAM/MoE/tight-UMA, `2048` high-RAM Apple10 dense).
+    """Select adaptive prefill chunk width across Apple Silicon RAM/chipset tiers.
 
-    Matches `fast-qwen3/engine.py` empirically validated chunking: `1024` on Apple9, low-RAM hosts,
-    MoE models (including SWA-128 mask cap `<= 4.5 MiB`), large hidden sizes (`>= 4096`), or tight
-    UMA headroom (`< tight_uma_bytes`); `2048` on high-RAM Apple10 dense models. Pure Python only.
+    Tier policy:
+      - ``env_var`` (when set to a positive integer) always overrides.
+      - ``<= 16 GB`` decimal host bucket (when ``host_ram_gb`` or ``host_memory_bytes`` is
+        provided): ``min(low_ram_chunk, low_bucket_chunk)`` (default ``256``, per ``fs-tvon`` /
+        Row 295 residency; pass ``low_bucket_chunk=512`` when opting out for ``q4_quarot``
+        per Row 215).
+      - ``Apple10+`` with NAX (``has_nax`` not ``False``), dense (``is_moe=False``),
+        ``hidden_size < 4096``, ``>= 48 GB`` when host RAM is provided (or ``is_low_ram=False``
+        for legacy callers), and sufficient UMA headroom: ``high_ram_chunk`` (default ``2048``).
+      - Otherwise (Apple9, ``24/36 GB``, ``is_low_ram=True``, ``is_moe=True``,
+        ``hidden_size >= 4096``, ``has_nax=False``, or tight UMA): ``low_ram_chunk`` (default ``1024``).
     """
     if env_var is not None and str(env_var).strip():
         env_raw = os.environ.get(str(env_var).strip(), "").strip()
@@ -4031,13 +4150,48 @@ def resolve_prefill_chunk_size(
             except ValueError:
                 pass
     _ = total_tokens
+    if (
+        isinstance(low_bucket_chunk, (bool, np.bool_))
+        or not isinstance(low_bucket_chunk, (int, np.integer))
+        or int(low_bucket_chunk) < 1
+    ):
+        raise ValueError(f"low_bucket_chunk must be a positive integer, got {low_bucket_chunk!r}")
     low_c = max(1, int(low_ram_chunk))
     high_c = max(1, int(high_ram_chunk))
+    low_bucket_c = int(low_bucket_chunk)
+
+    eff_host_gb: float | None = None
+    if host_ram_gb is not None:
+        if isinstance(host_ram_gb, (bool, np.bool_)) or not isinstance(
+            host_ram_gb, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(f"host_ram_gb must be a finite positive number or None, got {host_ram_gb!r}")
+        raw_gb = float(host_ram_gb)
+        if not math.isfinite(raw_gb) or raw_gb <= 0.0:
+            raise ValueError(f"host_ram_gb must be a finite positive number or None, got {host_ram_gb!r}")
+        eff_host_gb = raw_gb
+    if eff_host_gb is None and host_memory_bytes is not None:
+        if (
+            isinstance(host_memory_bytes, (bool, np.bool_))
+            or not isinstance(host_memory_bytes, (int, np.integer))
+            or int(host_memory_bytes) <= 0
+        ):
+            raise ValueError(
+                f"host_memory_bytes must be a positive integer or None, got {host_memory_bytes!r}"
+            )
+        eff_host_gb = _decimal_bucket_bytes(int(host_memory_bytes)) / float(_DECIMAL_GB)
+
+    if eff_host_gb is not None and eff_host_gb <= 16.0:
+        return min(low_c, low_bucket_c)
+
+    eff_has_nax = True if has_nax is None else bool(has_nax)
     if (
         (not bool(is_apple10))
+        or (not eff_has_nax)
         or bool(is_low_ram)
         or bool(is_moe)
         or int(hidden_size) >= 4096
+        or (eff_host_gb is not None and eff_host_gb < 48.0)
     ):
         return low_c
     if uma_headroom_bytes is not None and int(uma_headroom_bytes) < int(tight_uma_bytes):

@@ -65,6 +65,7 @@ _TVMI_PHYS_FOOTPRINT_OFFSET = 144
 _TVMI_NEURAL_FOOTPRINT_OFFSET = 304
 _TVMI_NEURAL_NOFOOTPRINT_OFFSET = 320
 _TVMI_NEURAL_NOFOOTPRINT_TOTAL_OFFSET = 356
+_TVMI_NEURAL_NOFOOTPRINT_PEAK_OFFSET = 364
 
 _VM_REGION_SUBMAP_INFO_COUNT_64 = 21
 _VRS_PAGES_RESIDENT_OFFSET = 24
@@ -199,10 +200,26 @@ def get_unified_memory_footprint(pid: int | None = None) -> dict[str, float | in
     ``probe_four_bucket_memory()`` or ``FourBucketMemoryProbe`` when full 4-bucket accounting
     is needed. Falls back cleanly to ``ru_maxrss`` on non-Darwin platforms.
     """
-    ru_self = resource.getrusage(resource.RUSAGE_SELF)
-    is_darwin = platform.system() == "Darwin"
-    rss_bytes = int(ru_self.ru_maxrss) if is_darwin else int(ru_self.ru_maxrss) * 1024
+    sys_name = platform.system()
+    is_darwin = sys_name == "Darwin"
+    self_pid = os.getpid()
+    if pid is None:
+        target_pid = self_pid
+    elif isinstance(pid, (bool, np.bool_)) or not isinstance(pid, (int, np.integer)):
+        raise ValueError(f"pid must be a positive integer or None, got {pid!r}")
+    else:
+        target_pid = int(pid)
+        if target_pid <= 0 or target_pid > 0x7FFFFFFF:
+            raise ValueError(f"pid must be a positive 32-bit integer or None, got {pid!r}")
+
     if not is_darwin:
+        if target_pid != self_pid:
+            raise NotImplementedError(
+                f"get_unified_memory_footprint(pid={target_pid}) only supports the current "
+                f"process ({self_pid}) on {sys_name}"
+            )
+        ru_self = resource.getrusage(resource.RUSAGE_SELF)
+        rss_bytes = int(ru_self.ru_maxrss) * 1024
         return {
             "phys_footprint_bytes": rss_bytes,
             "lifetime_max_phys_footprint_bytes": rss_bytes,
@@ -212,11 +229,11 @@ def get_unified_memory_footprint(pid: int | None = None) -> dict[str, float | in
         }
 
     buf = ctypes.create_string_buffer(512)
-    target_pid = os.getpid() if pid is None else int(pid)
     rc = _load_libproc().proc_pid_rusage(target_pid, _RUSAGE_INFO_V4, ctypes.byref(buf))
     if rc != 0:
         raise OSError(f"proc_pid_rusage failed for pid={target_pid} (rc={rc})")
 
+    rss_bytes = int.from_bytes(buf.raw[_RESIDENT_SIZE_OFFSET : _RESIDENT_SIZE_OFFSET + 8], "little")
     phys_now = int.from_bytes(buf.raw[_PHYS_FOOTPRINT_OFFSET : _PHYS_FOOTPRINT_OFFSET + 8], "little")
     phys_peak = int.from_bytes(
         buf.raw[_LIFETIME_MAX_FOOTPRINT_OFFSET : _LIFETIME_MAX_FOOTPRINT_OFFSET + 8], "little"
@@ -425,6 +442,7 @@ def probe_task_vm_info() -> dict[str, int | bool]:
             "ledger_tag_neural_footprint_bytes": 0,
             "ledger_tag_neural_nofootprint_bytes": 0,
             "ledger_tag_neural_nofootprint_total_bytes": 0,
+            "ledger_tag_neural_nofootprint_peak_bytes": 0,
         }
 
     lib, task_self = _load_libsystem()
@@ -455,6 +473,7 @@ def probe_task_vm_info() -> dict[str, int | bool]:
         "ledger_tag_neural_footprint_bytes": _i64(_TVMI_NEURAL_FOOTPRINT_OFFSET),
         "ledger_tag_neural_nofootprint_bytes": _i64(_TVMI_NEURAL_NOFOOTPRINT_OFFSET),
         "ledger_tag_neural_nofootprint_total_bytes": _i64(_TVMI_NEURAL_NOFOOTPRINT_TOTAL_OFFSET),
+        "ledger_tag_neural_nofootprint_peak_bytes": _i64(_TVMI_NEURAL_NOFOOTPRINT_PEAK_OFFSET),
     }
 
 
@@ -782,16 +801,19 @@ class FourBucketMemoryProbe:
             int(fp.get("lifetime_max_phys_footprint_bytes", phys_b)),
             int(rusage_v6["lifetime_max_phys_footprint_bytes"]) if rusage_v6 is not None else 0,
         )
-        peak_neural_b = max(
+        # Do NOT add rusage_v6.ri_lifetime_max_neural_footprint onto peak_phys_b: it overlaps
+        # ri_phys_footprint (ledger_tag_neural_footprint). Only ledger_tag_neural_nofootprint
+        # (and its rev7 peak) is excluded from phys_footprint.
+        peak_neural_nf_b = max(
             neural_nf_b,
-            int(rusage_v6["lifetime_max_neural_footprint_bytes"]) if rusage_v6 is not None else 0,
+            max(0, int(vm.get("ledger_tag_neural_nofootprint_peak_bytes") or 0)),
         )
 
         combined_model_b = phys_b + neural_nf_b + model_map_b + daemon_delta_b
         combined_all_b = phys_b + neural_nf_b + all_map_b + daemon_delta_b
         # Lifetime-max phys_footprint already captures mapped pages when they were resident at peak,
         # so do not double-count current clean mapped_files onto lifetime_max_phys_footprint_bytes.
-        peak_combined_model_b = max(combined_model_b, peak_phys_b + peak_neural_b)
+        peak_combined_model_b = max(combined_model_b, peak_phys_b + peak_neural_nf_b)
 
         return {
             "phys_footprint": fp,
@@ -2254,7 +2276,10 @@ def collect_daemon_four_bucket_metrics(
     daemon_fp_delta_bytes = int(daemon_info.get("total_footprint_delta_bytes", 0))
     daemon_rss_delta_bytes = int(daemon_info.get("total_rss_delta_bytes", 0))
     combined_model_bytes = phys_bytes + neural_nf_bytes + mapped_model_bytes + daemon_fp_delta_bytes
-    peak_neural_bytes = max(neural_nf_bytes, max_neural_rusage_bytes)
+    neural_nf_peak_bytes = (
+        max(0, int(vm_info.get("ledger_tag_neural_nofootprint_peak_bytes") or 0)) if in_process else 0
+    )
+    peak_neural_bytes = max(neural_nf_bytes, neural_nf_peak_bytes)
     peak_combined_model_bytes = max(combined_model_bytes, max_phys_bytes + peak_neural_bytes)
 
     return {
