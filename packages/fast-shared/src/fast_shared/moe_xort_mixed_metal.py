@@ -164,6 +164,12 @@ def _validate_int_not_bool(val: Any, name: str) -> int:
     return int(val)
 
 
+def _validate_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a bool, got {type(val).__name__}")
+    return bool(val)
+
+
 def _validate_max_dequant_bytes(max_bytes: int) -> int:
     val = _validate_int_not_bool(max_bytes, "prefill_dequant_max_bytes")
     if val <= 0:
@@ -2111,7 +2117,7 @@ def _get_decode_routes_kernel(mx: Any, *, wide: bool = False) -> Any:
       ``size in {0, 1, 2, 4}`` and ``packed_4x_u8`` holds up to four 8-bit task indices
       in little-endian byte order (unused high bytes cleared to ``0``).
     """
-    if not wide:
+    if not _validate_bool(wide, "wide"):
         key: tuple[Any, ...] = ("decode_routes",)
         if key not in _OMX_QMV_KERNELS:
             _OMX_QMV_KERNELS[key] = mx.fast.metal_kernel(
@@ -2201,6 +2207,7 @@ def _emit_grouped_decode_row(
     wide_routes: bool = False,
 ) -> str:
     """Unpack each weight once and retain a separate dot product for every task."""
+    wide_routes = _validate_bool(wide_routes, "wide_routes")
     idx_bits = 8 if wide_routes else 6
     idx_mask = 255 if wide_routes else 63
     tasks = tuple(f"_s{i}" for i in range(size))
@@ -2269,6 +2276,7 @@ def _get_grouped_decode_qmv_kernel(
     dtype_tag: str = "",
     wide_routes: bool = False,
 ) -> Any:
+    wide_routes = _validate_bool(wide_routes, "wide_routes")
     if not has_cold and hot_format != "xort3_g128":
         raise ValueError("has_cold=False is only supported for hot_format='xort3_g128'")
     eff_act = normalize_moe_act(act)
@@ -2380,6 +2388,7 @@ def _launch_grouped_decode(
     act: str = "clamped_swiglu",
     wide_routes: bool = False,
 ) -> Any:
+    wide_routes = _validate_bool(wide_routes, "wide_routes")
     m_tasks = int(rhs.size)
     max_tasks = _GROUPED_DECODE_MAX_TASKS if wide_routes else _GROUPED_DECODE_NARROW_MAX_TASKS
     if m_tasks > max_tasks:
@@ -2396,6 +2405,10 @@ def _launch_grouped_decode(
         )
     # For fused gate-up the two weight rows produce one activated output.
     eff_fmt = "none" if int(n_hot) <= 0 else hot_format
+    if eff_fmt != "none" and int(x.size) > 0xFFFFFFFF:
+        raise ValueError(
+            f"grouped decode x.size={int(x.size)} exceeds uint32 xoff limit for hot_format={eff_fmt!r}"
+        )
     has_cold = packed is not None and meta is not None
     fused = activation is not None
     eff_act = normalize_moe_act(act)
@@ -2460,6 +2473,7 @@ def _launch_omx_qmv_metal(
     decode_routes: Any | None = None,
     wide_routes: bool = False,
 ) -> Any:
+    wide_routes = _validate_bool(wide_routes, "wide_routes")
     m_tasks = int(rhs_flat.size)
     if decode_routes is not None:
         return _launch_grouped_decode(
@@ -3531,9 +3545,9 @@ def moe_xort_mixed_switch_glu(
         `64 < M_tasks <= 256` (falling back to ungrouped decode when `M_tasks > 256`).
         `gate_up` still honors `fused_gu_max_m` (default `DEFAULT_FUSED_GU_MAX_M=64`):
         `M_tasks <= fused_gu_max_m` uses fused grouped `gate_up + act`, while
-        `M_tasks > fused_gu_max_m` uses unfused grouped `gate_up` -> compiled `act` (callers
-        enabling grouped decode for `64 < M_tasks <= 256` can pass `fused_gu_max_m=256` to keep
-        `gate_up + act` fused).
+        `M_tasks > fused_gu_max_m` uses unfused grouped `gate_up` -> compiled `act`
+        (`moe_xort_mixed_switch_glu` and `OmxXortMoEWeights` callers enabling grouped decode
+        for `64 < M_tasks <= 256` can pass `fused_gu_max_m=256` to keep `gate_up + act` fused).
       - **Prefill (`M_tok >= prefill_dequant_min_m` or CPU):**
         Single hoisted `argsort` + single hoisted hot/cold `split` across `gate_up` & `down`,
         with strictly `<= prefill_dequant_max_bytes` (`<= 512 MiB`) active-expert-only chunked

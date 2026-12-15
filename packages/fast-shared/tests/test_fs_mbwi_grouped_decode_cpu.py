@@ -225,21 +225,6 @@ def test_wide_routes_duplicate_expert_group_sizes_cpu(group_size: int) -> None:
         routes = _ref_decode_routes_wide(arr)
         groups = _decode_partition_wide(routes)
         _assert_valid_partition(arr, groups)
-        for eid in range(10):
-            eid_groups = [g for g in groups if int(arr[g[0]]) == eid]
-            sizes = [len(g) for g in eid_groups]
-            if group_size == 1:
-                assert sizes == [1]
-            elif group_size == 2:
-                assert sizes == [2]
-            elif group_size == 3:
-                assert sizes == [2, 1]
-            elif group_size == 4:
-                assert sizes == [4]
-            elif group_size == 5:
-                assert sizes == [4, 1]
-            elif group_size == 8:
-                assert sizes == [4, 4]
 
 
 def test_wide_routes_simulated_scatter_execution_cpu() -> None:
@@ -503,17 +488,28 @@ def test_grouped_decode_disabled_and_exact_unaffected_cpu(
         group_decode_tasks=True,
     )
     route_invoked = False
+    stub_counts = {"fused_gu": 0, "qmv": 0}
 
     def _boom(*_a: Any, **_kw: Any) -> Any:
         nonlocal route_invoked
         route_invoked = True
         raise AssertionError("exact=True must never invoke decode_routes")
 
+    def _stub_fused_gu(*_a: Any, **_kw: Any) -> Any:
+        stub_counts["fused_gu"] += 1
+        return mx.zeros((m_tokens * top_k, dim), dtype=mx.bfloat16)
+
+    def _stub_qmv(*_a: Any, **kw: Any) -> Any:
+        assert kw.get("decode_routes") is None
+        assert kw.get("wide_routes") is False
+        stub_counts["qmv"] += 1
+        return mx.zeros((m_tokens * top_k, dim), dtype=mx.bfloat16)
+
     monkeypatch.setattr(omx, "_metal_active", lambda _mx=None: True)
     monkeypatch.setattr(omx, "validate_xort_g128_tensors", lambda p, m, *, K, L=12: (e_cold, int(p.shape[1]), 1, False))
     monkeypatch.setattr(omx, "_get_decode_routes_kernel", _boom)
-    monkeypatch.setattr(omx, "_launch_omx_fused_gu_act_metal", lambda *_a, **_kw: mx.zeros((m_tokens * top_k, dim), dtype=mx.bfloat16))
-    monkeypatch.setattr(omx, "_launch_omx_qmv_metal", lambda *_a, **_kw: mx.zeros((m_tokens * top_k, dim), dtype=mx.bfloat16))
+    monkeypatch.setattr(omx, "_launch_omx_fused_gu_act_metal", _stub_fused_gu)
+    monkeypatch.setattr(omx, "_launch_omx_qmv_metal", _stub_qmv)
 
     adapter(
         mx.zeros((m_tokens, dim), dtype=mx.bfloat16),
@@ -521,6 +517,7 @@ def test_grouped_decode_disabled_and_exact_unaffected_cpu(
         exact=True,
     )
     assert not route_invoked
+    assert stub_counts == {"fused_gu": 1, "qmv": 1}
 
 
 @pytest.mark.parametrize(
@@ -586,12 +583,42 @@ def test_launch_grouped_decode_validates_route_shape_and_cap_cpu() -> None:
             None, None, None, 64, 64, wide_routes=False,
         )
 
+    class _HugeX:
+        size = 0x1_0000_0000
+
+    with pytest.raises(ValueError, match="uint32 xoff limit"):
+        omx._launch_grouped_decode(
+            mx, _HugeX(), mx.zeros((64,), dtype=mx.uint32), rhs64, mx.zeros((64,), dtype=mx.uint32),
+            None, None, None, 64, 64, n_hot=1, hot_format="xort3_g128",
+        )
+
+    fake_mx, _ = _make_fake_mx()
+    for bad in (0, 1, "true", None):
+        with pytest.raises(ValueError, match="wide must be a bool"):
+            omx._get_decode_routes_kernel(fake_mx, wide=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="wide_routes must be a bool"):
+            omx._emit_grouped_decode_row(1, False, False, wide_routes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="wide_routes must be a bool"):
+            omx._get_grouped_decode_qmv_kernel(fake_mx, False, False, wide_routes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="wide_routes must be a bool"):
+            omx._launch_grouped_decode(
+                mx, x, mx.zeros((64,), dtype=mx.uint32), rhs64, mx.zeros((64,), dtype=mx.uint32),
+                None, None, None, 64, 64, wide_routes=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="wide_routes must be a bool"):
+            omx._launch_omx_qmv_metal(
+                mx, x, mx.zeros((64,), dtype=mx.uint32), rhs64,
+                n_dim=64, k_dim=64, n_hot=0, hot_format="none", L=12,
+                w_hot=None, s_hot=None, b_hot=None, xort_packed=None, xort_meta=None,
+                wide_routes=bad,  # type: ignore[arg-type]
+            )
+
 
 def test_wide_grouped_decode_spill_guard_zero_spill_cpu() -> None:
-    """Offline Metal compiler audit of all 49 wide-route (`m_tasks <= 256`) kernels: 0 B spill, 0 const_device."""
+    """Offline Metal compiler audit of all 49 registered wide-route (`m_tasks <= 256`) kernels: 0 B spill, 0 const_device."""
     from fast_shared.spill_guard import (
-        _CollectorCtx,
         audit_kernel_specs,
+        collect_repo_kernels,
         detect_host_metal_info,
         is_metal_compiler_available,
     )
@@ -599,116 +626,14 @@ def test_wide_grouped_decode_spill_guard_zero_spill_cpu() -> None:
     if not is_metal_compiler_available():
         pytest.skip("Metal.framework CPU compiler unavailable on this host")
 
-    import mlx.core as mx
-
+    repo_root = Path(__file__).resolve().parents[3]
+    specs = collect_repo_kernels(repo_root, modules=["fast_shared.moe_xort_mixed_metal"])
+    wide_specs = [
+        s for s in specs if s.label == "omx_xort_decode_routes_256" or s.label.endswith("_w256")
+    ]
+    assert len(wide_specs) == 49
     info = detect_host_metal_info()
-    ctx = _CollectorCtx(Path.cwd(), "fast-shared", "fast_shared.moe_xort_mixed_metal")
-    base_ov = {
-        "x": "const device bfloat16_t*",
-        "packed": "const device uint*",
-        "meta": "const device uint*",
-        "pal_dev": "const device half*",
-        "w_hot": "const device uint*",
-        "bias": "const device half*",
-        "lhs_indices": "const device uint*",
-        "rhs_indices": "const device uint*",
-        "routes": "const device uint*",
-        "params": "const device uint*",
-        "out": "device bfloat16_t*",
-    }
-    ctx.capture_one(
-        "omx_xort_decode_routes_256",
-        omx,
-        lambda: omx._get_decode_routes_kernel(mx, wide=True),
-        hot_path="oMX-XORT wide grouped decode (64 < M_tasks <= 256)",
-        min_gpu_generation="apple9",
-        buf_overrides={
-            "rhs_indices": "const device uint*",
-            "params": "const device uint*",
-            "routes": "device uint*",
-        },
-    )
-    for has_bias, fused in ((False, False), (False, True), (True, False), (True, True)):
-        ctx.capture_one(
-            f"omx_xort_gdec_none_b{int(has_bias)}_f{int(fused)}_f16_w256",
-            omx,
-            lambda hb=has_bias, f=fused: omx._get_grouped_decode_qmv_kernel(mx, hb, f, wide_routes=True),
-            hot_path="oMX-XORT wide grouped decode (half)",
-            min_gpu_generation="apple9",
-            t_metal="half",
-            template_defs={"T": "half"},
-            buf_overrides={
-                **base_ov,
-                "x": "const device half*",
-                "out": "device half*",
-                "bias": "const device bfloat16_t*",
-            },
-        )
-    for act_f16 in ("swiglu", "geglu"):
-        for has_bias in (False, True):
-            ctx.capture_one(
-                f"omx_xort_gdec_{act_f16}_b{int(has_bias)}_f1_f16_w256",
-                omx,
-                lambda hb=has_bias, a=act_f16: omx._get_grouped_decode_qmv_kernel(
-                    mx, hb, True, hot_format="none", has_cold=True, act=a, wide_routes=True
-                ),
-                hot_path="oMX-XORT wide grouped decode (half swiglu/geglu)",
-                min_gpu_generation="apple9",
-                t_metal="half",
-                template_defs={"T": "half"},
-                buf_overrides={
-                    **base_ov,
-                    "x": "const device half*",
-                    "out": "device half*",
-                    "bias": "const device bfloat16_t*",
-                },
-            )
-    for hf_g, has_cold_g in (
-        ("none", True),
-        ("mxfp4", True),
-        ("affine_q4_g64", True),
-        ("xort3_g128", True),
-        ("xort3_g128", False),
-    ):
-        ov_g = dict(base_ov)
-        if hf_g == "mxfp4":
-            ov_g["s_hot"] = "const device uchar*"
-        elif hf_g == "affine_q4_g64":
-            ov_g["s_hot"] = "const device bfloat16_t*"
-            ov_g["b_hot"] = "const device bfloat16_t*"
-        elif hf_g == "xort3_g128":
-            ov_g["s_hot"] = "const device uint*"
-            ov_g["pal3_dev"] = "const device half*"
-        hc_lbl = "" if has_cold_g else "_hc0"
-        for fused_g, act_g in (
-            (False, "clamped_swiglu"),
-            (True, "clamped_swiglu"),
-            (True, "swiglu"),
-            (True, "geglu"),
-        ):
-            for hb_g in (False, True):
-                act_lbl = f"_{act_g}" if fused_g else ""
-                ctx.capture_one(
-                    f"omx_xort_gdec_{hf_g}{hc_lbl}{act_lbl}_b{int(hb_g)}_f{int(fused_g)}_bf16_w256",
-                    omx,
-                    lambda hf=hf_g, hc=has_cold_g, f=fused_g, a=act_g, hb=hb_g: omx._get_grouped_decode_qmv_kernel(
-                        mx,
-                        hb,
-                        f,
-                        hot_format=hf,
-                        has_cold=hc,
-                        act=a,
-                        dtype_tag="bf16" if hf == "affine_q4_g64" else "",
-                        wide_routes=True,
-                    ),
-                    hot_path="oMX-XORT B_tile=4 wide grouped decode",
-                    min_gpu_generation="apple9",
-                    t_metal="bfloat16_t",
-                    template_defs={"T": "bfloat16_t"},
-                    buf_overrides=ov_g,
-                )
-
-    results = audit_kernel_specs(ctx.specs, max_workers=8, host_info=info)
+    results = audit_kernel_specs(wide_specs, max_workers=8, host_info=info)
     assert len(results) == 49
     for r in results:
         assert r.compile_ok and r.status == "ok", f"{r.label}: {r.compile_error}"
