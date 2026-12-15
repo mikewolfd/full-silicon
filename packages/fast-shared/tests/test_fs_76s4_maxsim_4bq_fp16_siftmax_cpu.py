@@ -1244,3 +1244,354 @@ def test_p1_1_p1_4_p2_11_cache_invalidation_validation_and_dense_query_bits(tmp_
     idx.release_views()
     with pytest.raises(ValueError, match="released"):
         idx.search_maxsim(q, k=5, use_metal=False)
+
+
+# ============================================================================
+# fs-r82a: MARS §4.2 Multi-Query Block-Reuse NEON & §6.1 Lemma 6.1 Variance
+# ============================================================================
+
+
+def _build_direct_siftmax_inputs(
+    vecs: np.ndarray,
+    q_f16: np.ndarray,
+    offs: np.ndarray,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], np.ndarray]:
+    """Build direct Stage-1 RaBitQ/SiftMax tables for arbitrary dim % 32 == 0 (incl. D=64)."""
+    dim = int(vecs.shape[1])
+    rr = vecs.astype(np.float16)
+    d_f32 = rr.astype(np.float32)
+    mu = np.mean(d_f32, axis=0, dtype=np.float64).astype(np.float32)
+    xc = d_f32 - mu[None, :]
+    x_norm = np.linalg.norm(xc.astype(np.float64), axis=1)
+    safe_n = np.maximum(x_norm, 1e-12)
+    gamma = np.clip(np.sum(np.abs(xc.astype(np.float64)), axis=1) / (safe_n * math.sqrt(dim)), 1e-6, 1.0)
+    sin_phi = np.sqrt(np.maximum(0.0, 1.0 - gamma * gamma))
+    bits_01 = (xc >= 0.0).astype(np.uint8)
+    d_bits = np.ascontiguousarray(np.packbits(bits_01, axis=1, bitorder="little"), dtype=np.uint8)
+    d_pop_sign = (2.0 * np.sum(bits_01, axis=1) - float(dim)).astype(np.float32)
+    d_orig_n2 = np.sum(d_f32.astype(np.float64) ** 2, axis=1)
+    zero_m = d_orig_n2 < 1e-12
+    d_bias = (0.5 * (d_orig_n2 - 1.0) - 0.5 * (x_norm**2)).astype(np.float32)
+    d_scale = (x_norm / (gamma * math.sqrt(dim))).astype(np.float32)
+    d_sigma = (x_norm * sin_phi / (gamma * math.sqrt(dim - 1))).astype(np.float32)
+    d_det_scale = (gamma * x_norm / math.sqrt(dim)).astype(np.float32)
+    d_det_eta = (x_norm * sin_phi).astype(np.float32)
+    d_norm = np.where(zero_m, -1.0, x_norm).astype(np.float32)
+    if bool(np.any(zero_m)):
+        d_bits = d_bits.copy()
+        d_bits[zero_m] = np.uint8(0)
+        d_pop_sign[zero_m] = np.float32(0.0)
+        d_bias[zero_m] = np.float32(0.0)
+        d_scale[zero_m] = np.float32(0.0)
+        d_sigma[zero_m] = np.float32(0.0)
+        d_det_scale[zero_m] = np.float32(0.0)
+        d_det_eta[zero_m] = np.float32(0.0)
+
+    n_q, q_toks, _ = q_f16.shape
+    q_flat = np.ascontiguousarray(q_f16.reshape(n_q * q_toks, dim), dtype=np.float32)
+    qc = q_flat - mu[None, :]
+    q_n2 = np.sum(qc.astype(np.float64) ** 2, axis=1)
+    q_norm = np.sqrt(np.maximum(0.0, q_n2)).astype(np.float32)
+    q_const = (0.5 * (np.sum(q_flat.astype(np.float64) ** 2, axis=1) + 1.0) - 0.5 * q_n2).astype(np.float32)
+    q_min = np.min(qc, axis=1).astype(np.float32)
+    q_delta = np.maximum(np.float32(1e-12), (np.max(qc, axis=1) - q_min) / np.float32(15.0)).astype(np.float32)
+    u4 = np.clip(np.rint((qc - q_min[:, None]) / q_delta[:, None]), 0.0, 15.0).astype(np.uint8)
+    q_4b_err = np.linalg.norm((qc - (q_min[:, None] + q_delta[:, None] * u4)).astype(np.float64), axis=1).astype(np.float32)
+    q_sum_u = np.sum(u4, axis=1, dtype=np.float32)
+    q_planes = np.ascontiguousarray(
+        np.stack([np.packbits(((u4 >> b) & 1).astype(np.uint8), axis=1, bitorder="little") for b in range(4)], axis=1),
+        dtype=np.uint8,
+    )
+    tbl = {
+        "d_bits": d_bits,
+        "d_pop_sign": d_pop_sign,
+        "d_bias": d_bias,
+        "d_scale": d_scale,
+        "d_sigma": d_sigma,
+        "d_det_scale": d_det_scale,
+        "d_det_eta": d_det_eta,
+        "d_norm": d_norm,
+    }
+    qb = {
+        "q_planes": q_planes,
+        "q_min": q_min,
+        "q_delta": q_delta,
+        "q_sum_u": q_sum_u,
+        "q_norm": q_norm,
+        "q_const": q_const,
+        "q_4b_err": q_4b_err,
+    }
+    return tbl, qb, rr
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("q_toks", [1, 2, 3, 4, 7, 16, 32])
+@pytest.mark.parametrize("t_sigma", [0.0, 1.5, float("inf")])
+def test_fs_r82a_three_way_parity_dims_qtoks_t_sigma_and_tails(
+    dim: int, q_toks: int, t_sigma: float
+) -> None:
+    """Verify exact 3-way (auto, portable_cpp, numpy) parity across dims, query counts, t_sigma, ragged tails, zero-norm docs, and filters."""
+    rng = np.random.default_rng(8201 + dim * 31 + q_toks * 13 + (0 if math.isinf(t_sigma) else int(t_sigma * 10)))
+    # Explicit doc lengths hitting empty, <4 tail, 4..15 UDOT+tail, and >=16 QTBL+UDOT+tail!
+    lens = np.array(
+        [0, 1, 2, 3, 4, 5, 7, 11, 15, 16, 17, 19, 23, 31, 32, 33, 48, 20, 18, 9, 6, 13, 21, 25],
+        dtype=np.int32,
+    )
+    n_docs = int(lens.size)
+    offs = np.zeros((n_docs + 1,), dtype=np.int32)
+    np.cumsum(lens, out=offs[1:])
+    vecs = _l2_norm(rng.standard_normal((int(offs[-1]), dim)))
+    # Doc 4 (len=4): all-zero doc; Doc 11 (len=19): mixed zero + non-zero tokens (doc_has_zero=True)
+    vecs[int(offs[4]) : int(offs[5])] = 0.0
+    vecs[int(offs[11]) + 2] = 0.0
+    vecs[int(offs[11]) + 17] = 0.0
+
+    n_q = 2
+    q = _l2_norm(rng.standard_normal((n_q, q_toks, dim)))
+    q_f16 = q.astype(np.float16).astype(np.float32)
+    q_flat = np.ascontiguousarray(q_f16.reshape(n_q * q_toks, dim), dtype=np.float32)
+    q_offs = np.array([0, q_toks, 2 * q_toks], dtype=np.int32)
+
+    if dim % 128 == 0:
+        idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", doc_offsets=offs, include_rerank_fp16=True)
+        rr = idx.rerank_fp16
+        assert rr is not None
+        tbl = idx._get_siftmax_tables(rr)
+        qb = _prepare_siftmax_queries_cpu(q_flat, idx.mu_f32, idx._r1_f32, idx._r2_f32)
+    else:
+        tbl, qb, rr = _build_direct_siftmax_inputs(vecs, q_f16, offs)
+
+    allowed = np.array([18, 0, 11, 4, 23, 1, 9, 15, 16, 17, 6, 2, 12, 20, 22], dtype=np.int32)
+    bs = pack_allow_bitset(allowed, n_docs)
+
+    filter_cases: list[tuple[np.ndarray | None, np.ndarray | None]] = [(None, None)]
+    if q_toks in (3, 7, 16):
+        filter_cases.extend([(bs, None), (None, allowed)])
+
+    for f_bs, f_ids in filter_cases:
+        ref_i, ref_s = rabitq_siftmax_maxsim_topk_fast(
+            q_flat, qb["q_planes"], qb["q_min"], qb["q_delta"],
+            qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+            tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+            tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+            rr, offs, k=8, t_sigma=t_sigma, allow_bitset=f_bs, doc_ids=f_ids, cpu_backend="numpy",
+        )
+        for bk in ("auto", "portable_cpp"):
+            got_i, got_s = rabitq_siftmax_maxsim_topk_fast(
+                q_flat, qb["q_planes"], qb["q_min"], qb["q_delta"],
+                qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+                tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+                tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+                rr, offs, k=8, t_sigma=t_sigma, allow_bitset=f_bs, doc_ids=f_ids, cpu_backend=bk,
+            )
+            assert np.array_equal(got_i, ref_i), f"ID mismatch ({bk} vs numpy) dim={dim} q={q_toks} ts={t_sigma}"
+            assert float(np.max(np.abs(got_s - ref_s))) < 1e-4
+
+
+def test_fs_r82a_tie_breaking_nan_q_tile_gt64_and_parallel_docs() -> None:
+    """Verify exact smallest-wi tie-breaking, NaN fail-closed across QTBL/UDOT/tail, Q_TILE>64, and parallel-over-docs shared-winner variance."""
+    rng = np.random.default_rng(8205)
+    dim = 128
+
+    # 1. Exact equal-score doc-token tie-breaking under shared-winner variance (t_sigma=1.5):
+    #    Duplicate doc tokens get IDENTICAL bits/bias/scale/pop_sign (exact tied est) but WILDLY
+    #    different d_sigma so picking the wrong tied lane (e.g., wi=4 instead of wi=1) diverges immediately!
+    lens = np.array([19, 9, 21, 17, 7, 16, 18, 22, 11, 20, 15, 24], dtype=np.int32)
+    n_docs = int(lens.size)
+    offs = np.zeros((n_docs + 1,), dtype=np.int32)
+    np.cumsum(lens, out=offs[1:])
+    vecs = _l2_norm(rng.standard_normal((int(offs[-1]), dim)))
+    idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", doc_offsets=offs, include_rerank_fp16=True)
+    rr = idx.rerank_fp16
+    assert rr is not None
+    tbl = {k: v.copy() for k, v in idx._get_siftmax_tables(rr).items()}
+
+    # Force ties across SIMD lanes & blocks: copy token 1 onto tokens 4, 8, 17 (within doc 0, len=19)
+    # and copy token 2 onto tokens 4, 5, 8 (within doc 1, len=9), with hugely distinct d_sigma!
+    for doc_id, src_off, dst_offs in ((0, 1, (4, 8, 17)), (1, 2, (4, 5, 8)), (2, 3, (4, 16, 20))):
+        base = int(offs[doc_id])
+        for fld in ("d_bits", "d_pop_sign", "d_bias", "d_scale"):
+            for doff in dst_offs:
+                tbl[fld][base + doff] = tbl[fld][base + src_off]
+        tbl["d_sigma"][base + src_off] = np.float32(0.02)
+        for idx_d, doff in enumerate(dst_offs):
+            tbl["d_sigma"][base + doff] = np.float32(5.0 + 3.0 * idx_d)
+
+    for q_toks in (7, 16, 70):  # 70 exercises multi-Q_TILE (> 64) in NEON 4x16 QTBL!
+        q = _l2_norm(rng.standard_normal((1, q_toks, dim))).astype(np.float16).astype(np.float32)
+        q_flat = q.reshape(q_toks, dim)
+        q_offs = np.array([0, q_toks], dtype=np.int32)
+        qb = _prepare_siftmax_queries_cpu(q_flat, idx.mu_f32, idx._r1_f32, idx._r2_f32)
+        for ts in (0.0, 1.5):
+            ref_i, ref_s, ref_st = rabitq_siftmax_maxsim_topk_fast(
+                q_flat, qb["q_planes"], qb["q_min"], qb["q_delta"],
+                qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+                tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+                tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+                rr, offs, k=5, t_sigma=ts, return_stats=True, cpu_backend="numpy",
+            )
+            for bk in ("auto", "portable_cpp"):
+                got_i, got_s, got_st = rabitq_siftmax_maxsim_topk_fast(
+                    q_flat, qb["q_planes"], qb["q_min"], qb["q_delta"],
+                    qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+                    tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+                    tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+                    rr, offs, k=5, t_sigma=ts, return_stats=True, cpu_backend=bk,
+                )
+                assert np.array_equal(got_i, ref_i), f"Tie-break/Q_TILE mismatch ({bk}) q={q_toks} ts={ts}"
+                assert float(np.max(np.abs(got_s - ref_s))) < 1e-4
+                assert got_st["docs_pruned"] == ref_st["docs_pruned"]
+
+    # 2. NaN fail-closed at QTBL lane (offset 0), UDOT lane (offset 16), and scalar tail (offset 20) in doc 2 (len=21)
+    q16 = _l2_norm(rng.standard_normal((16, dim))).astype(np.float16).astype(np.float32)
+    qb16 = _prepare_siftmax_queries_cpu(q16, idx.mu_f32, idx._r1_f32, idx._r2_f32)
+    q_offs16 = np.array([0, 16], dtype=np.int32)
+    for bad_off in (0, 16, 20):
+        for fld in ("d_bias", "d_norm", "d_sigma"):
+            t_bad = {k: v.copy() for k, v in tbl.items()}
+            t_bad[fld][int(offs[2]) + bad_off] = np.float32(np.nan)
+            for ts in (0.0, 1.5):
+                ref_i, ref_s = rabitq_siftmax_maxsim_topk_fast(
+                    q16, qb16["q_planes"], qb16["q_min"], qb16["q_delta"],
+                    qb16["q_sum_u"], qb16["q_norm"], qb16["q_const"], qb16["q_4b_err"], q_offs16,
+                    t_bad["d_bits"], t_bad["d_pop_sign"], t_bad["d_bias"], t_bad["d_scale"],
+                    t_bad["d_sigma"], t_bad["d_det_scale"], t_bad["d_det_eta"], t_bad["d_norm"],
+                    rr, offs, k=6, t_sigma=ts, cpu_backend="numpy",
+                )
+                if fld != "d_sigma":
+                    assert 2 not in ref_i[0].tolist()
+                for bk in ("auto", "portable_cpp"):
+                    gi, gs = rabitq_siftmax_maxsim_topk_fast(
+                        q16, qb16["q_planes"], qb16["q_min"], qb16["q_delta"],
+                        qb16["q_sum_u"], qb16["q_norm"], qb16["q_const"], qb16["q_4b_err"], q_offs16,
+                        t_bad["d_bits"], t_bad["d_pop_sign"], t_bad["d_bias"], t_bad["d_scale"],
+                        t_bad["d_sigma"], t_bad["d_det_scale"], t_bad["d_det_eta"], t_bad["d_norm"],
+                        rr, offs, k=6, t_sigma=ts, cpu_backend=bk,
+                    )
+                    assert np.array_equal(gi, ref_i)
+                    assert float(np.max(np.abs(gs - ref_s))) < 1e-4
+
+    # 3. Parallel-over-docs branch (Q=1, n_docs=300 >= 256, max_threads=4) with t_sigma=1.5 (shared-winner Gram + LUTs!)
+    n_docs_p = 300
+    offs_p = _make_ragged_offsets(rng, n_docs_p, min_len=3, max_len=24).astype(np.int32)
+    vecs_p = _l2_norm(rng.standard_normal((int(offs_p[-1]), dim)))
+    idx_p = CompressedVPackIndex.build(vecs_p, codec="gw1b_fwht", doc_offsets=offs_p, include_rerank_fp16=True)
+    rr_p = idx_p.rerank_fp16
+    assert rr_p is not None
+    tbl_p = idx_p._get_siftmax_tables(rr_p)
+    for q_toks in (7, 16):
+        qp = _l2_norm(rng.standard_normal((q_toks, dim))).astype(np.float16).astype(np.float32)
+        qbp = _prepare_siftmax_queries_cpu(qp, idx_p.mu_f32, idx_p._r1_f32, idx_p._r2_f32)
+        q_offsp = np.array([0, q_toks], dtype=np.int32)
+        ref_i, ref_s = rabitq_siftmax_maxsim_topk_fast(
+            qp, qbp["q_planes"], qbp["q_min"], qbp["q_delta"],
+            qbp["q_sum_u"], qbp["q_norm"], qbp["q_const"], qbp["q_4b_err"], q_offsp,
+            tbl_p["d_bits"], tbl_p["d_pop_sign"], tbl_p["d_bias"], tbl_p["d_scale"],
+            tbl_p["d_sigma"], tbl_p["d_det_scale"], tbl_p["d_det_eta"], tbl_p["d_norm"],
+            rr_p, offs_p, k=10, t_sigma=1.5, cpu_backend="numpy",
+        )
+        for bk, mt in (("auto", 1), ("auto", 4), ("portable_cpp", 4)):
+            gi, gs = rabitq_siftmax_maxsim_topk_fast(
+                qp, qbp["q_planes"], qbp["q_min"], qbp["q_delta"],
+                qbp["q_sum_u"], qbp["q_norm"], qbp["q_const"], qbp["q_4b_err"], q_offsp,
+                tbl_p["d_bits"], tbl_p["d_pop_sign"], tbl_p["d_bias"], tbl_p["d_scale"],
+                tbl_p["d_sigma"], tbl_p["d_det_scale"], tbl_p["d_det_eta"], tbl_p["d_norm"],
+                rr_p, offs_p, k=10, t_sigma=1.5, cpu_backend=bk, max_threads=mt,
+            )
+            assert np.array_equal(gi, ref_i), f"Parallel-over-docs mismatch ({bk}, T={mt}) q={q_toks}"
+            assert float(np.max(np.abs(gs - ref_s))) < 1e-4
+
+
+def test_fs_r82a_shared_winner_variance_duplicated_mask_queries() -> None:
+    """Prove MARS §6.1 Lemma 6.1 shared-winner variance widens ub by sqrt(n_q) on duplicated [MASK]-like queries (never under-covering vs independent 1/sqrt(n_q))."""
+    rng = np.random.default_rng(8210)
+    dim = 128
+    n_q = 16
+    t_sigma = 1.0
+    # 16 IDENTICAL [MASK]-like query tokens (all share the exact same winner and have G_c[i,j] == q_norm^2):
+    #   - Old independent 1/sqrt(n_q) margin = t_sigma * sqrt(16) * d_sigma * q_norm = 4.0 * s
+    #   - Exact MARS Lemma 6.1 shared margin = t_sigma * 16       * d_sigma * q_norm = 16.0 * s (4x wider!)
+    q_dir = _l2_norm(rng.standard_normal((1, dim)))[0].astype(np.float16).astype(np.float32)
+    q_dup = np.repeat(q_dir[None, :], n_q, axis=0)
+    q_offs = np.array([0, n_q], dtype=np.int32)
+
+    # 3 docs of length 20 each (exercises NEON 4x16 QTBL + UDOT!):
+    #   Doc 0 (seed): high Stage-1 est (~16.0), true exact score = 12.0 (so tau = 12.0 after seeding k=1!)
+    #   Doc 1 (target): Stage-1 est = 12.0 - 8.0 * s (8.0 * s BELOW tau — would be PRUNED by independent 4.0 * s,
+    #                   MUST SURVIVE under shared-winner 16.0 * s!), true exact score = 16.0 (true top-1!)
+    #   Doc 2 (far):    Stage-1 est = 12.0 - 20.0 * s (20.0 * s BELOW tau — exceeds even shared-winner 16.0 * s,
+    #                   MUST BE PRUNED!), true exact score = 15.0
+    n_docs, doc_len = 3, 20
+    offs = np.arange(0, (n_docs + 1) * doc_len, doc_len, dtype=np.int32)
+    orth = _l2_norm(rng.standard_normal((1, dim)))[0]
+    orth = orth - float(np.dot(orth, q_dir)) * q_dir
+    orth = (orth / np.linalg.norm(orth)).astype(np.float32)
+
+    # Exact FP16 tokens for Stage-2:
+    #   Doc 0: 0.75 * q_dir -> exact MaxSim = 16 * 0.75 = 12.0
+    #   Doc 1: 1.00 * q_dir -> exact MaxSim = 16 * 1.00 = 16.0 (true top-1!)
+    #   Doc 2: 0.90 * q_dir -> exact MaxSim = 16 * 0.90 = 14.4
+    rr = np.zeros((n_docs * doc_len, dim), dtype=np.float16)
+    rr[0:doc_len] = (0.75 * q_dir + 0.66 * orth)[None, :].astype(np.float16)
+    rr[doc_len : 2 * doc_len] = q_dir[None, :].astype(np.float16)
+    rr[2 * doc_len : 3 * doc_len] = (0.90 * q_dir + 0.43 * orth)[None, :].astype(np.float16)
+
+    # Construct clean Stage-1 tables where q_norm == 1.0, d_scale == 0.0 (so est == q_const + d_bias directly!),
+    # and d_sigma == 0.25 -> s = d_sigma * q_norm = 0.25:
+    #   - Independent margin = 1.0 * 4 * 0.25 = 1.0
+    #   - Shared-winner margin = 1.0 * 16 * 0.25 = 4.0
+    s_tok = 0.25
+    n_toks = n_docs * doc_len
+    d_bits = np.zeros((n_toks, dim // 8), dtype=np.uint8)
+    d_pop_sign = np.zeros((n_toks,), dtype=np.float32)
+    d_scale = np.zeros((n_toks,), dtype=np.float32)
+    d_sigma = np.full((n_toks,), np.float32(s_tok), dtype=np.float32)
+    d_det_scale = np.zeros((n_toks,), dtype=np.float32)
+    d_det_eta = np.zeros((n_toks,), dtype=np.float32)
+    d_norm = np.ones((n_toks,), dtype=np.float32)
+
+    # Per-token est = d_bias (with q_const = 0.0), so doc Stage-1 est = 16 * d_bias:
+    #   Doc 0: est = 16 * 1.00   = 16.0 (highest Stage-1 est -> seeded first -> tau = exact(Doc 0) = 12.0)
+    #   Doc 1: est = 16 * 0.625  = 10.0 -> gap = 2.0: independent ub = 11.0 < 12.0 (PRUNED!), shared ub = 14.0 >= 12.0 (KEPT!)
+    #   Doc 2: est = 16 * 0.4375 =  7.0 -> gap = 5.0: shared ub = 11.0 < 12.0 (PRUNED!)
+    d_bias = np.empty((n_toks,), dtype=np.float32)
+    d_bias[0:doc_len] = np.float32(1.00)
+    d_bias[doc_len : 2 * doc_len] = np.float32(0.625)
+    d_bias[2 * doc_len : 3 * doc_len] = np.float32(0.4375)
+
+    q_planes = np.zeros((n_q, 4, dim // 8), dtype=np.uint8)
+    q_min = np.zeros((n_q,), dtype=np.float32)
+    q_delta = np.ones((n_q,), dtype=np.float32)
+    q_sum_u = np.zeros((n_q,), dtype=np.float32)
+    q_norm = np.ones((n_q,), dtype=np.float32)
+    q_const = np.zeros((n_q,), dtype=np.float32)
+    q_4b_err = np.zeros((n_q,), dtype=np.float32)
+
+    for bk in ("auto", "portable_cpp", "numpy"):
+        gi, gs, st = rabitq_siftmax_maxsim_topk_fast(
+            q_dup, q_planes, q_min, q_delta, q_sum_u, q_norm, q_const, q_4b_err, q_offs,
+            d_bits, d_pop_sign, d_bias, d_scale, d_sigma, d_det_scale, d_det_eta, d_norm,
+            rr, offs, k=1, t_sigma=t_sigma, return_stats=True, cpu_backend=bk,
+        )
+        # Doc 1 MUST survive (proving ub >= 12.0, strictly wider than old independent 11.0) and win top-1!
+        assert int(gi[0, 0]) == 1, f"Shared-winner variance failed to retain Doc 1 on {bk} (got {gi[0, 0]})"
+        assert abs(float(gs[0, 0]) - 16.0) < 0.05
+        # Doc 2 MUST be pruned (proving ub == 11.0 < 12.0, not trivially unpruned)!
+        assert st["docs_pruned"] == 1, f"Expected exactly 1 pruned doc (Doc 2) on {bk}, got {st}"
+
+    # Verify exact cancellation when half the query tokens are +q_dir and half are -q_dir sharing the same winner:
+    #   G_c = [[+1, -1], [-1, +1]] block matrix -> sum_{i,j} G_c[i,j] = 0 -> V_D == 0 -> ub == est == 10.0 < 12.0 -> Doc 1 & Doc 2 BOTH pruned!
+    q_cancel = np.concatenate([np.repeat(q_dir[None, :], n_q // 2, axis=0), np.repeat((-q_dir)[None, :], n_q // 2, axis=0)], axis=0)
+    # Give Doc 0 exact score = 12.0 under q_cancel by setting half its tokens to +0.75*q_dir and half to -0.75*q_dir
+    rr_c = rr.copy()
+    rr_c[0 : doc_len // 2] = (0.75 * q_dir + 0.66 * orth)[None, :].astype(np.float16)
+    rr_c[doc_len // 2 : doc_len] = (-0.75 * q_dir + 0.66 * orth)[None, :].astype(np.float16)
+    for bk in ("auto", "portable_cpp", "numpy"):
+        gi_c, _, st_c = rabitq_siftmax_maxsim_topk_fast(
+            q_cancel, q_planes, q_min, q_delta, q_sum_u, q_norm, q_const, q_4b_err, q_offs,
+            d_bits, d_pop_sign, d_bias, d_scale, d_sigma, d_det_scale, d_det_eta, d_norm,
+            rr_c, offs, k=1, t_sigma=t_sigma, return_stats=True, cpu_backend=bk,
+        )
+        assert int(gi_c[0, 0]) == 0
+        assert st_c["docs_pruned"] == 2, f"Expected exact centered-Gram variance cancellation on {bk}, got {st_c}"
+
