@@ -2259,6 +2259,13 @@ def test_upstream_alignment_doc_prefix_spans_tanh_and_ctx_overlap_cpu(
         assert v_txt_nopfx.shape == (1, 4) and v_ctx.shape == (2, 4)
 
         # Verify embed_parquet defaults to [D] + span exclusion (matching encode_documents) and opts out cleanly
+        from fast_pplx.parquet_pipeline import _DocPrefixSpanEngineProxy
+        from fast_shared.embeddings import accepts_kwarg
+
+        proxy = _DocPrefixSpanEngineProxy(eng)
+        assert accepts_kwarg(proxy.encode_corpus, "exclude_document_prefix")
+        assert not accepts_kwarg(proxy.encode_corpus, "vector_space")
+
         in_pq = tmp_path / "u.parquet"
         pq.write_table(pa.table({"id": [0], "text": ["alpha beta"]}), in_pq)
         out_def_f32 = tmp_path / "u_def_f32.parquet"

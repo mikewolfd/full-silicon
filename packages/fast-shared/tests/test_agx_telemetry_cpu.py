@@ -226,6 +226,7 @@ def test_hw_check_expanded_agx_and_sgx_fields_cpu(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(hw_check, "_probe_metal_device_caps", lambda: {
         "supports_apple9": True,
         "supports_apple10": False,
+        "supports_apple11": False,
         "supports_metal4": True,
         "supports_placement_sparse": False,
     })
