@@ -51,22 +51,56 @@ def _hc_read(up, normed, streams, hidden_size):
     return mx.mean(mx.sigmoid(up).reshape(shape) * normed.reshape(shape), axis=-2)
 
 
+def _is_standard_linear(linear) -> bool:
+    """True for plain MLX `nn.Linear` / `nn.QuantizedLinear` exposing `.weight`."""
+    return type(linear) in (nn.Linear, nn.QuantizedLinear) and hasattr(linear, "weight")
+
+
 def _pack_projections(projections):
-    """Use the shared affine packer without merging unlike precision or modes."""
+    """Use the shared spec-bucketing packer without merging unlike precision or modes."""
     from collections import defaultdict
 
     groups = defaultdict(list)
     for name, linear in projections:
-        quantized = isinstance(linear, nn.QuantizedLinear)
-        if quantized and linear.mode != "affine":
-            # The shared packer builds affine modules.
-            groups[name].append((name, linear))
+        if _is_standard_linear(linear):
+            if isinstance(linear, nn.QuantizedLinear) and linear.mode != "affine":
+                # The shared packer builds affine modules.
+                groups[("non_affine_q", name)].append((name, linear))
+            else:
+                params = linear.parameters()
+                groups[
+                    ("std", tuple((k, v.dtype) for k, v in sorted(params.items())))
+                ].append((name, linear))
+        elif isinstance(linear, (nn.Linear, nn.QuantizedLinear)):
+            # Preserve custom subclass `__call__` overrides without merging into a plain layer.
+            groups[("unfused", name)].append((name, linear))
         else:
-            params = linear.parameters()
-            groups[tuple((k, v.dtype) for k, v in sorted(params.items()))].append(
-                (name, linear)
+            # Group non-affine modules (e.g. XortLinear, Xort3Linear, L5Linear,
+            # L5D8Linear, BucketableLinear) by concrete type and bias dtype so
+            # SpecBucketedLinearGroup fuses compatible stems without promoting
+            # mixed-dtype biases (e.g. bf16 + fp16) to fp32.
+            bias_dtype = getattr(getattr(linear, "bias", None), "dtype", None)
+            groups[("custom", (type(linear), bias_dtype))].append((name, linear))
+
+    packed = []
+    for (kind, _), group in groups.items():
+        if kind == "unfused":
+            packed.extend(
+                SpecBucketedLinearGroup([item], enable_fusion=False) for item in group
             )
-    return tuple(SpecBucketedLinearGroup(group) for group in groups.values())
+        elif kind == "custom":
+            try:
+                packed.append(SpecBucketedLinearGroup(group))
+            except TypeError as exc:
+                if "Unsupported linear module for spec-bucketing" not in str(exc):
+                    raise
+                packed.extend(
+                    SpecBucketedLinearGroup([item], enable_fusion=False)
+                    for item in group
+                )
+        else:
+            packed.append(SpecBucketedLinearGroup(group))
+    return tuple(packed)
 
 
 def _pack_into(module, projections, *, release_sources, sources):
@@ -78,6 +112,14 @@ def _pack_into(module, projections, *, release_sources, sources):
 
 
 def _linear_rows(linear, x, rows=slice(None)):
+    if not _is_standard_linear(linear):
+        out_features = getattr(linear, "out_features", None)
+        all_rows = isinstance(rows, slice) and (
+            rows == slice(None)
+            or (out_features is not None and rows == slice(0, int(out_features)))
+        )
+        result = linear(x)
+        return result if all_rows else result[..., rows]
     all_rows = rows == slice(None) or rows == slice(0, linear.weight.shape[0])
     if all_rows:
         return linear(x)
@@ -102,6 +144,17 @@ def _exact_linear(linear, x, rows=slice(None)):
     in_dim = int(orig_shape[-1])
     if x.size == in_dim:
         return _linear_rows(linear, x, rows)
+    if not _is_standard_linear(linear):
+        flat = x.reshape(-1, in_dim)
+        if int(flat.shape[0]) == 0:
+            return _linear_rows(linear, x, rows)
+        pieces = [
+            _linear_rows(linear, flat[j : j + 1], rows)
+            for j in range(int(flat.shape[0]))
+        ]
+        return mx.concatenate(pieces, axis=0).reshape(
+            *orig_shape[:-1], int(pieces[0].shape[-1])
+        )
     x_3d = x.reshape(1, -1, in_dim) if x.ndim != 3 else x
     all_rows = rows == slice(None) or rows == slice(0, linear.weight.shape[0])
     weight = linear.weight if all_rows else linear.weight[rows]
@@ -153,6 +206,13 @@ def _project(x, projections, packed, *, exact=False):
     out = {}
     for group in packed:
         for bucket, (names, stops) in zip(group.buckets, group._bucket_meta):
+            if not _is_standard_linear(bucket):
+                y = bucket(x)
+                if not stops:
+                    out[names[0]] = y
+                else:
+                    out.update(zip(names, mx.split(y, stops, axis=-1)))
+                continue
             bounds = (0, *stops, bucket.weight.shape[0])
             out.update(
                 (name, _linear_rows(bucket, x, slice(lo, hi)))
