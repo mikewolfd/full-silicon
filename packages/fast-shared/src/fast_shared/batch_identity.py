@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from contextvars import ContextVar
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 from functools import lru_cache
 import hashlib
 import importlib.util
@@ -64,10 +68,20 @@ def _file_hash(path, version):
     # Cache only within this process. Reopening in another process always reads
     # actual bytes, including HF links and packs with a purported checksum.
     with path.open("rb") as stream:
-        if _version(os.fstat(stream.fileno())) != version:
+        fd = stream.fileno()
+        if _version(os.fstat(fd)) != version:
             raise ValueError("Model changed before verification")
+        if sys.platform == "darwin" and fcntl is not None:
+            f_nocache = getattr(fcntl, "F_NOCACHE", None)
+            if f_nocache is not None:
+                try:
+                    # Row 247: avoid flooding the unified buffer cache when hashing multi-GB
+                    # shards; apply F_NOCACHE alone without stacking F_RDADVISE or F_RDAHEAD=0.
+                    fcntl.fcntl(fd, f_nocache, 1)
+                except (OSError, ValueError):
+                    pass
         result = hashlib.file_digest(stream, "sha256").hexdigest()
-        if _version(os.fstat(stream.fileno())) != version:
+        if _version(os.fstat(fd)) != version:
             raise ValueError("Model changed during verification")
         return result
 
