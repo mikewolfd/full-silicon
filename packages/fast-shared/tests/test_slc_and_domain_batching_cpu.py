@@ -445,7 +445,8 @@ def test_rolling_slc_b_star_resident_bytes_and_e2e_hooks() -> None:
         assert len(res_think.items) == 4
         assert res_think.stats["homogeneous_domain_batching"] is True
 
-        # argmax_batch fast path IS skipped when any slot has a grammar helper (via _run_pass stub).
+        # Speculative top-1 argmax_batch fast path runs under greedy grammar when all winners are allowed (fs-unjm),
+        # while still skipping for temperature > 0 and collect_telemetry=True.
         class _DummyMatcher:
             def is_stopped(self) -> bool:
                 return False
@@ -519,8 +520,28 @@ def test_rolling_slc_b_star_resident_bytes_and_e2e_hooks() -> None:
             pass_capacity=32,
             stats=dict(empty_res.stats, admission_order=[]),
         )
-        assert model.lm_head.argmax_batch_count == 0
-        assert model.lm_head.call_count > 0
+        assert model.lm_head.argmax_batch_count > 0
+        assert model.lm_head.call_count == 0
+        for extra_kw in ({"temperature": 0.7, "seed": 1}, {"collect_telemetry": True}):
+            model.lm_head.call_count = 0
+            model.lm_head.argmax_batch_count = 0
+            roll._run_pass(
+                prompts[:2],
+                [2, 2],
+                phase="answer",
+                per_doc_grammar=_DummyPerDoc(),  # type: ignore[arg-type]
+                stop_ids_per_doc=[frozenset((eos_id,)), frozenset((eos_id,))],
+                think_close_id=None,
+                temperature=float(extra_kw.get("temperature", 0.0)),
+                top_p=1.0,
+                seed=extra_kw.get("seed"),
+                collect_telemetry=bool(extra_kw.get("collect_telemetry", False)),
+                loop_abort=False,
+                pass_capacity=32,
+                stats=dict(empty_res.stats, admission_order=[]),
+            )
+            assert model.lm_head.argmax_batch_count == 0
+            assert model.lm_head.call_count > 0
 
 
 

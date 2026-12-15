@@ -42,6 +42,16 @@ SAFETENSORS_DTYPES: dict[str, str] = {
     "U8": "u1",
     "F8_E4M3": "u1",
 }
+_SAFETENSORS_MX_DTYPES: dict[str, mx.Dtype] = {
+    "U32": mx.uint32,
+    "I32": mx.int32,
+    "BF16": mx.uint16,
+    "F16": mx.float16,
+    "F32": mx.float32,  # guard: allow-fp32
+    "I8": mx.int8,
+    "U8": mx.uint8,
+    "F8_E4M3": mx.uint8,
+}
 _TILE_ROWS = 4096
 UMA_CANDIDATE_MAX_K = 64
 _DARWIN_F_RDAHEAD = 45
@@ -55,6 +65,9 @@ _DARWIN_NOCACHE_ALIGNED_BUF_CHUNK = 12 << 20
 BITWOVEN_DEFAULT_UNION_GATE_MAX_FRAC = 0.35
 BITWOVEN_FP32_DOT_MARGIN = 1e-3
 BITWOVEN_DEFAULT_PAGE_AMP_MAX_FRAC = 0.65
+_BITWOVEN_DIRECT_LOAD_CHUNK_ROWS = 16384
+_BITWOVEN_DIRECT_LOAD_CHUNK_BYTES = _DARWIN_NOCACHE_ALIGNED_BUF_CHUNK  # 12 MiB; avoids 16 -> 12+4 split
+_BITWOVEN_SEQ_KEPT_MAX_BYTES = 32 << 20
 _ORIG_OS_PREAD = os.pread
 
 def _io_worker_qos() -> None:
@@ -973,7 +986,15 @@ class SafeTensorMMap:
         if size == 0:
             return
         if self._map is not None:
-            dst_mv[:] = self._map[offset : offset + size]
+            mm_mv = memoryview(self._map)
+            try:
+                src_mv = mm_mv[offset : offset + size]
+                try:
+                    dst_mv[:] = src_mv
+                finally:
+                    src_mv.release()
+            finally:
+                mm_mv.release()
             return
         assert self._fd is not None
         if self.nocache or self._nocache_requested:
@@ -2128,10 +2149,90 @@ class BitWovenQ8ColdLMHead:
             t.file.read_into(t.offset + start * t.row_bytes, nbytes, memoryview(buf).cast("B"))
         return buf
 
+    @staticmethod
+    def _raw_np_view(arr_mx: mx.array, kind: str) -> tuple[np.ndarray, mx.array]:
+        """Return a zero-copy raw-storage NumPy view over `arr_mx` plus its owning alias."""
+        raw_mx = arr_mx.view(mx.uint16) if kind == "BF16" else arr_mx
+        mx.eval(raw_mx)  # guard: allow-eval
+        dt = np.dtype(SAFETENSORS_DTYPES[kind]).newbyteorder("=")
+        view = np.frombuffer(memoryview(raw_mx), dtype=dt).reshape(
+            tuple(int(d) for d in raw_mx.shape)
+        )
+        return view, raw_mx
+
     @classmethod
     def _read_range_mx(cls, t: SafeTensorRange, start: int, count: int) -> mx.array:
-        buf = cls._read_range_np(t, start, count)
-        arr = mx.array(buf)
+        if count < 0 or start < 0 or start + count > (t.shape[0] if t.shape else 1):
+            raise ValueError("row range outside safetensors tensor")
+        row_bytes = t.row_bytes
+        nbytes = count * row_bytes
+        base_off = t.offset + start * row_bytes
+        if base_off + nbytes > t.file.size:
+            raise ValueError("safetensors byte range outside file")
+        shape = (count, *t.shape[1:])
+        mx_dt = _SAFETENSORS_MX_DTYPES.get(t.kind) if sys.byteorder == "little" else None
+        if mx_dt is None:
+            buf = cls._read_range_np(t, start, count)
+            arr = mx.array(buf)
+            return arr.view(mx.bfloat16) if t.kind == "BF16" else arr
+        if count == 0:
+            dst_empty = mx.zeros(shape, dtype=mx_dt)
+            return dst_empty.view(mx.bfloat16) if t.kind == "BF16" else dst_empty
+
+        step_rows = max(
+            1,
+            min(
+                count,
+                int(_BITWOVEN_DIRECT_LOAD_CHUNK_ROWS),
+                int(_BITWOVEN_DIRECT_LOAD_CHUNK_BYTES) // max(1, row_bytes),
+            ),
+        )
+        dst = mx.zeros(shape, dtype=mx_dt, stream=mx.cpu)
+        mx.eval(dst)  # guard: allow-eval
+        raw_mv: memoryview | None = None
+        dst_mv: memoryview | None = None
+        direct_ok = False
+        try:
+            raw_mv = memoryview(dst)
+            if (
+                not raw_mv.readonly
+                and raw_mv.c_contiguous
+                and (raw_mv.nbytes == 0 or all(s > 0 for s in raw_mv.strides))
+            ):
+                dst_mv = raw_mv.cast("B")
+                if not dst_mv.readonly and len(dst_mv) == nbytes:
+                    direct_ok = True
+                    for r0 in range(0, count, step_rows):
+                        take = min(step_rows, count - r0)
+                        b0 = r0 * row_bytes
+                        bn = take * row_bytes
+                        sub_mv = dst_mv[b0 : b0 + bn]
+                        try:
+                            t.file.read_into(base_off + b0, bn, sub_mv)
+                        finally:
+                            sub_mv.release()
+        except (TypeError, BufferError):
+            if direct_ok:
+                raise
+            direct_ok = False
+        finally:
+            if dst_mv is not None:
+                dst_mv.release()
+            if raw_mv is not None:
+                raw_mv.release()
+        if direct_ok:
+            return dst.view(mx.bfloat16) if t.kind == "BF16" else dst
+        del dst
+        # Bounded chunked fallback if MLX exports a read-only or non-contiguous buffer.
+        chunks: list[mx.array] = []
+        for r0 in range(0, count, step_rows):
+            take = min(step_rows, count - r0)
+            chunk_np = cls._read_range_np(t, start + r0, take)
+            chunk_mx = mx.array(chunk_np)
+            del chunk_np
+            mx.eval(chunk_mx)  # guard: allow-eval
+            chunks.append(chunk_mx)
+        arr = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
         return arr.view(mx.bfloat16) if t.kind == "BF16" else arr
 
     def _read_spans_np(
@@ -2457,6 +2558,11 @@ class BitWovenQ8ColdLMHead:
         kept_w_lo_list: list[np.ndarray] = []
         kept_b_raw_list: list[np.ndarray] = []
         kept_s_raw_list: list[np.ndarray] = []
+        kept_w_lo_bytes = 0
+        dropped_cached_weights = False
+        prev_tau_np: np.ndarray | None = None
+        max_kept_bytes = max(1, int(_BITWOVEN_SEQ_KEPT_MAX_BYTES))
+        prune_thresh = min(max_kept_bytes, max(1, self.tile_rows * self._t_w_lo4.row_bytes))
 
         for ti, start in enumerate(range(0, self._table_rows, self.tile_rows)):
             cnt = min(self.tile_rows, self._table_rows - start)
@@ -2468,11 +2574,9 @@ class BitWovenQ8ColdLMHead:
             act_cnt = cnt if act_np is None else int(np.count_nonzero(act_np))
             if act_cnt == 0:
                 continue
-            w_lo_np = self._read_range_np(self._t_w_lo4, start, cnt)
-            b_np = self._read_range_np(self._t_biases, start, cnt)
-            w_lo_t = mx.array(w_lo_np)
-            b_t = mx.array(b_np).view(mx.bfloat16) if self._t_biases.kind == "BF16" else mx.array(b_np)
-            s_np: np.ndarray | None = None
+            w_lo_t = self._read_range_mx(self._t_w_lo4, start, cnt)
+            b_t = self._read_range_mx(self._t_biases, start, cnt)
+            s_t_from_disk = False
             if self.hi4_resident:
                 assert (
                     self._s_hi4_mx is not None
@@ -2484,8 +2588,8 @@ class BitWovenQ8ColdLMHead:
                 y_hi_t = y_hi_f32_full[:, start : start + cnt]
             else:
                 assert y_hi_tiles_f32 is not None
-                s_np = self._read_range_np(self._t_scales, start, cnt)
-                s_t = mx.array(s_np).view(mx.bfloat16) if self._t_scales.kind == "BF16" else mx.array(s_np)
+                s_t = self._read_range_mx(self._t_scales, start, cnt)
+                s_t_from_disk = True
                 b_hi_t = self._read_range_mx(self._t_b_hi4, start, cnt)
                 y_hi_t = y_hi_tiles_f32[ti]
 
@@ -2523,7 +2627,9 @@ class BitWovenQ8ColdLMHead:
                     hi_ap_keep_np = np.asarray(hi_ap_t, dtype=np.float32).copy()
                 else:
                     keep_local = np.flatnonzero(act_np)
-                    hi_ap_keep_np = np.asarray(hi_ap_t, dtype=np.float32)[:, keep_local].copy()
+                    hi_ap_keep_np = np.ascontiguousarray(
+                        np.asarray(hi_ap_t, dtype=np.float32)[:, keep_local]
+                    )
             else:
                 non_fin = mx.isnan(y_ap_t) | mx.isinf(y_ap_t) | mx.isnan(sl_t) | mx.isinf(sl_t)
                 keep_mask = mx.any((hi_ap_t >= tau_running) | non_fin, axis=0)
@@ -2532,7 +2638,7 @@ class BitWovenQ8ColdLMHead:
                 mx.eval(keep_mask, hi_ap_t, tau_running)  # guard: allow-eval
                 keep_local = np.flatnonzero(np.asarray(keep_mask, dtype=np.bool_))
                 hi_ap_keep_np = (
-                    np.asarray(hi_ap_t, dtype=np.float32)[:, keep_local].copy()
+                    np.ascontiguousarray(np.asarray(hi_ap_t, dtype=np.float32)[:, keep_local])
                     if keep_local.size > 0
                     else np.empty((int(hi_ap_t.shape[0]), 0), dtype=np.float32)
                 )
@@ -2540,28 +2646,149 @@ class BitWovenQ8ColdLMHead:
             if keep_local.size > 0:
                 kept_ids_list.append(keep_local + start)
                 kept_hi_ap_list.append(hi_ap_keep_np)
-                kept_w_lo_list.append(w_lo_np[keep_local].copy())
-                kept_b_raw_list.append(b_np[keep_local].copy())
-                if s_np is not None:
-                    kept_s_raw_list.append(s_np[keep_local].copy())
+                if not dropped_cached_weights:
+                    w_lo_np, w_lo_alias = self._raw_np_view(w_lo_t, self._t_w_lo4.kind)
+                    b_np, b_alias = self._raw_np_view(b_t, self._t_biases.kind)
+                    w_keep = w_lo_np[keep_local]
+                    b_keep = b_np[keep_local]
+                    del w_lo_np, w_lo_alias, b_np, b_alias
+                    kept_w_lo_list.append(w_keep)
+                    kept_b_raw_list.append(b_keep)
+                    kept_w_lo_bytes += int(w_keep.nbytes) + int(b_keep.nbytes)
+                    if s_t_from_disk:
+                        s_np, s_alias = self._raw_np_view(s_t, self._t_scales.kind)
+                        s_keep = s_np[keep_local]
+                        del s_np, s_alias
+                        kept_s_raw_list.append(s_keep)
+                        kept_w_lo_bytes += int(s_keep.nbytes)
 
-        kept_ids = np.concatenate(kept_ids_list, axis=0)
-        kept_hi_ap = np.concatenate(kept_hi_ap_list, axis=1)
-        kept_w_lo = np.concatenate(kept_w_lo_list, axis=0)
-        kept_b_raw = np.concatenate(kept_b_raw_list, axis=0)
-        kept_s_raw = np.concatenate(kept_s_raw_list, axis=0) if kept_s_raw_list else None
+            del w_lo_t, b_t
+            if s_t_from_disk:
+                del s_t, b_hi_t
+
+            if (
+                tau_running is not None
+                and not dropped_cached_weights
+                and kept_w_lo_bytes > prune_thresh
+            ):
+                tau_cur_np = np.asarray(tau_running, dtype=np.float32)
+                if (
+                    prev_tau_np is None
+                    or bool(np.any(tau_cur_np > prev_tau_np))
+                    or kept_w_lo_bytes > max_kept_bytes
+                ):
+                    chunk_pos = [
+                        np.flatnonzero(
+                            np.any((hi_c >= tau_cur_np) | ~np.isfinite(hi_c), axis=0)
+                        )
+                        for hi_c in kept_hi_ap_list
+                    ]
+                    if any(p.size > 0 for p in chunk_pos):
+                        new_ids: list[np.ndarray] = []
+                        new_hi: list[np.ndarray] = []
+                        new_w: list[np.ndarray] = []
+                        new_b: list[np.ndarray] = []
+                        new_s: list[np.ndarray] = []
+                        new_bytes = 0
+                        has_s = bool(kept_s_raw_list)
+                        for ci, p in enumerate(chunk_pos):
+                            ids_c = kept_ids_list[ci]
+                            hi_c = kept_hi_ap_list[ci]
+                            w_c_old = kept_w_lo_list[ci]
+                            b_c_old = kept_b_raw_list[ci]
+                            s_c_old = kept_s_raw_list[ci] if has_s else None
+                            kept_ids_list[ci] = np.empty(0, dtype=ids_c.dtype)
+                            kept_hi_ap_list[ci] = np.empty(0, dtype=hi_c.dtype)
+                            kept_w_lo_list[ci] = np.empty(0, dtype=w_c_old.dtype)
+                            kept_b_raw_list[ci] = np.empty(0, dtype=b_c_old.dtype)
+                            if s_c_old is not None:
+                                kept_s_raw_list[ci] = np.empty(0, dtype=s_c_old.dtype)
+                            if p.size == 0:
+                                del ids_c, hi_c, w_c_old, b_c_old, s_c_old
+                                continue
+                            full_c = p.size == ids_c.shape[0]
+                            new_ids.append(ids_c if full_c else ids_c[p])
+                            new_hi.append(hi_c if full_c else hi_c[:, p])
+                            w_c = w_c_old if full_c else w_c_old[p]
+                            b_c = b_c_old if full_c else b_c_old[p]
+                            del ids_c, hi_c, w_c_old, b_c_old
+                            new_w.append(w_c)
+                            new_b.append(b_c)
+                            new_bytes += int(w_c.nbytes) + int(b_c.nbytes)
+                            if s_c_old is not None:
+                                s_c = s_c_old if full_c else s_c_old[p]
+                                del s_c_old
+                                new_s.append(s_c)
+                                new_bytes += int(s_c.nbytes)
+                        kept_ids_list = new_ids
+                        kept_hi_ap_list = new_hi
+                        kept_w_lo_list = new_w
+                        kept_b_raw_list = new_b
+                        kept_s_raw_list = new_s
+                        kept_w_lo_bytes = new_bytes
+                    prev_tau_np = tau_cur_np.copy()
+                if kept_w_lo_bytes > max_kept_bytes:
+                    kept_w_lo_list.clear()
+                    kept_b_raw_list.clear()
+                    kept_s_raw_list.clear()
+                    kept_w_lo_bytes = 0
+                    dropped_cached_weights = True
 
         assert tau_running is not None
+        mx.eval(tau_running)  # guard: allow-eval
         tau_global_np = np.asarray(tau_running, dtype=np.float32)
-        final_pos = np.flatnonzero(
-            np.any((kept_hi_ap >= tau_global_np) | ~np.isfinite(kept_hi_ap), axis=0)
-        )
-        if final_pos.size == 0:
-            final_pos = np.arange(kept_ids.size, dtype=np.int64)
+        per_chunk_pos = [
+            np.flatnonzero(np.any((hi_c >= tau_global_np) | ~np.isfinite(hi_c), axis=0))
+            for hi_c in kept_hi_ap_list
+        ]
+        if not any(p.size > 0 for p in per_chunk_pos):
+            per_chunk_pos = [np.arange(int(c.size), dtype=np.int64) for c in kept_ids_list]
 
-        band_ids = kept_ids[final_pos]
-        w_lo_b_np = kept_w_lo[final_pos]
-        b_b_np = kept_b_raw[final_pos]
+        def _gather_filtered(chunks: list[np.ndarray]) -> np.ndarray:
+            parts: list[np.ndarray] = []
+            for ci, p in enumerate(per_chunk_pos):
+                arr_c = chunks[ci]
+                if p.size > 0:
+                    parts.append(arr_c if p.size == arr_c.shape[0] else arr_c[p])
+                chunks[ci] = np.empty(0, dtype=arr_c.dtype)
+            chunks.clear()
+            return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+        kept_hi_ap_list.clear()
+        band_ids = _gather_filtered(kept_ids_list)
+
+        if dropped_cached_weights:
+            bsz = int(x_use.shape[0])
+            best_ids_list: list[np.ndarray] = []
+            best_vals_list: list[np.ndarray] = []
+            for p0 in range(0, int(band_ids.size), self.tile_rows):
+                sub_ids = band_ids[p0 : p0 + self.tile_rows]
+                hr = self._read_stored_rows(sub_ids)
+                assert hr.scales is not None and hr.biases is not None
+                y_c = self._qmm(x_use, hr.weight, hr.scales, hr.biases, bits=8, use_fp32=use_fp32)
+                y_c_f32 = y_c if use_fp32 else y_c.astype(mx.float32)  # guard: allow-fp32
+                mx.eval(y_c_f32)  # guard: allow-eval
+                c_ids, c_vals = self._select_topk_from_scores(
+                    np.asarray(y_c_f32, dtype=np.float32), self._to_orig_ids(sub_ids), k_req
+                )
+                best_ids_list.append(c_ids)
+                best_vals_list.append(c_vals)
+            cat_ids = np.concatenate(best_ids_list, axis=1)
+            cat_vals = np.concatenate(best_vals_list, axis=1)
+            k_out = min(k_req, int(cat_ids.shape[1]))
+            top_ids_np = np.empty((bsz, k_out), dtype=np.int32)
+            top_vals_np = np.empty((bsz, k_out), dtype=np.float32)
+            for b in range(bsz):
+                sv = cat_vals[b]
+                nan_f = np.isnan(sv)
+                sv_sort = np.where(nan_f, -np.inf, sv)
+                order = np.lexsort((cat_ids[b], -sv_sort, nan_f))[:k_out]
+                top_ids_np[b] = cat_ids[b, order]
+                top_vals_np[b] = sv[order]
+            return top_ids_np, top_vals_np
+
+        w_lo_b_np = _gather_filtered(kept_w_lo_list)
+        b_b_np = _gather_filtered(kept_b_raw_list)
         b_b = mx.array(b_b_np).view(mx.bfloat16) if self._t_biases.kind == "BF16" else mx.array(b_b_np)
 
         if self.hi4_resident:
@@ -2569,10 +2796,9 @@ class BitWovenQ8ColdLMHead:
             w_hi_b_np = self._w_hi4_np[band_ids]
             s_b = self._resolve_resident_scales(band_ids)
         else:
-            assert kept_s_raw is not None
             sp_lo_b, _, _ = _coalesce_row_spans(band_ids, row_bytes=self._t_w_hi4.row_bytes)
             w_hi_b_np = self._read_spans_np(self._t_w_hi4, sp_lo_b, int(band_ids.size))
-            s_b_np = kept_s_raw[final_pos]
+            s_b_np = _gather_filtered(kept_s_raw_list)
             s_b = mx.array(s_b_np).view(mx.bfloat16) if self._t_scales.kind == "BF16" else mx.array(s_b_np)
 
         w_q8_b = mx.array(reweave_hi4_lo4_to_q8_np(w_hi_b_np, w_lo_b_np))
