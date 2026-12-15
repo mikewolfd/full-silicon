@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tracemalloc
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 import pytest
 
 from fast_shared.safetensors_stream import (
     MAX_BF16_SCAN_CHUNK_BYTES,
+    MAX_SAFETENSORS_HEADER_BYTES,
     RawTensor,
     SplitRule,
+    TensorLocation,
     array_to_raw_tensor,
     bf16_u16_to_f32,
     default_family_split_hook,
@@ -590,8 +593,32 @@ def test_stream_bf16_max_abs_exact_0ulp_specials_and_mem_cap_cpu(tmp_path: Path)
         tracemalloc.stop()
     assert res_big["max_abs"] == 16.0
     assert res_big["n_elements"] == n_elems
-    assert MAX_BF16_SCAN_CHUNK_BYTES == 8 * 1024 * 1024
+    assert MAX_BF16_SCAN_CHUNK_BYTES == 4 * 1024 * 1024
     assert peak_bytes <= 16 * 1024 * 1024, f"peak traced bytes {peak_bytes} exceeded 16 MiB"
+
+    # P1-1: peak buffer stays <= 16 MiB even when EVERY chunk contains Inf/NaN!
+    p_big_sp = tmp_path / "big32_nan_inf.safetensors"
+    chunk_u16 = np.full(512 * 1024, 0x4000, dtype=np.dtype("<u2"))  # 2.0
+    chunk_u16[0] = 0x7FC0  # NaN
+    chunk_u16[1] = 0xFF80  # -Inf
+    chunk_u16[2] = 0xC100  # -8.0
+    chunk_bytes_sp = chunk_u16.tobytes()
+    with p_big_sp.open("wb") as fp:
+        fp.write(struct.pack("<Q", len(hdr)))
+        fp.write(hdr)
+        for _ in range(32):
+            fp.write(chunk_bytes_sp)
+    del chunk_u16, chunk_bytes_sp
+    tracemalloc.start()
+    try:
+        res_big_sp = stream_bf16_max_abs(p_big_sp, chunk_bytes=64 * 1024 * 1024)
+        _, peak_sp = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert np.isnan(res_big_sp["max_abs"])
+    assert res_big_sp["max_finite_abs"] == 8.0
+    assert res_big_sp["n_nan"] == 32 and res_big_sp["n_inf"] == 32
+    assert peak_sp <= 16 * 1024 * 1024, f"Inf/NaN peak traced bytes {peak_sp} exceeded 16 MiB"
 
     # Error paths
     p_f32 = tmp_path / "f32.safetensors"
@@ -600,3 +627,134 @@ def test_stream_bf16_max_abs_exact_0ulp_specials_and_mem_cap_cpu(tmp_path: Path)
         stream_bf16_max_abs(p_f32)
     with pytest.raises(ValueError, match="chunk_bytes"):
         stream_bf16_max_abs(p_fin, chunk_bytes=1)
+    bad_loc_neg = TensorLocation(shard=p_fin, key="w", dtype="BF16", shape=(2,), data_start=-2, data_end=2)
+    with pytest.raises(ValueError, match="Invalid BF16 tensor span"):
+        stream_bf16_max_abs(bad_loc_neg)
+    bad_loc_len = TensorLocation(shard=p_fin, key="w", dtype="BF16", shape=(10,), data_start=0, data_end=4)
+    with pytest.raises(ValueError, match="Invalid BF16 tensor span"):
+        stream_bf16_max_abs(bad_loc_len)
+
+
+def test_review_p1_and_p2_bijection_and_mmap_regressions_cpu(tmp_path: Path) -> None:
+    """Regression tests for P1-2 (dup JSON keys + header cap), P1-3 (mmap), P1-4 (huge ID), and P2s."""
+    # P1-2: Duplicate JSON keys in shard header, standalone index JSON, and directory index JSON
+    dup_hdr = b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    p_duph = tmp_path / "dup_hdr.safetensors"
+    p_duph.write_bytes(struct.pack("<Q", len(dup_hdr)) + dup_hdr + b"\x00" * 4)
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        verify_safetensors_module_bijection(p_duph, {"a": None}, verify_hashes=False)
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        stream_bf16_max_abs(p_duph, key="a")
+
+    dup_idx = '{"weight_map":{"a":"s.safetensors","a":"t.safetensors"}}'
+    p_dupi = tmp_path / "dup.index.json"
+    p_dupi.write_text(dup_idx, encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        verify_safetensors_module_bijection(p_dupi, {"a": None}, verify_hashes=False)
+
+    d_dupi = tmp_path / "dup_dir"
+    d_dupi.mkdir()
+    (d_dupi / "model.safetensors.index.json").write_text(dup_idx, encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        verify_safetensors_module_bijection(d_dupi, {"a": None}, verify_hashes=False)
+
+    # P2: Header length cap > MAX_SAFETENSORS_HEADER_BYTES (100 MiB)
+    p_huge_hdr = tmp_path / "huge_hdr.safetensors"
+    p_huge_hdr.write_bytes(struct.pack("<Q", MAX_SAFETENSORS_HEADER_BYTES + 8) + b"{}")
+    with pytest.raises(ValueError, match="exceeds max"):
+        verify_safetensors_module_bijection(p_huge_hdr, {})
+
+    # P2: Zero-length tensor strictly inside an enclosing non-empty tensor interval is rejected
+    p_z_in = _write_raw_st(
+        tmp_path / "zero_inside.safetensors",
+        {
+            "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "z": {"dtype": "F32", "shape": [0], "data_offsets": [4, 4]},
+        },
+        b"\x00" * 8,
+    )
+    with pytest.raises(ValueError, match="Zero-length tensor.*strictly inside"):
+        verify_safetensors_module_bijection(p_z_in, {"a": None, "z": None}, verify_hashes=False)
+
+    # P1-4: Huge sparse expert ID fails immediately without OOM
+    huge_src = {
+        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": None,
+        "model.language_model.layers.0.mlp.experts.9999999999.gate_proj.weight": None,
+    }
+    with pytest.raises(ValueError, match=r"missing \[1, 2, 3, 4, 5, 6, 7, 8\]"):
+        verify_safetensors_module_bijection(
+            huge_src,
+            {"layers.0.mlp.switch_mlp.gate_proj.weight": None},
+            family="qwen4",
+            verify_hashes=False,
+        )
+
+    # P2: Dtype mismatch caught even when verify_hashes=False (single-source and expert stack)
+    with pytest.raises(ValueError, match="dtype_mismatches"):
+        verify_safetensors_module_bijection(
+            {"a": {"shape": [4], "dtype": "BF16"}},
+            {"a": {"shape": [4], "dtype": "F32"}},
+            verify_hashes=False,
+        )
+
+    # P1-3: Writable mode="r+" np.memmap, slice, mmap.mmap, and RawTensor MUST NEVER mutate backing file!
+    mm_path = tmp_path / "weights.bin"
+    orig_vals = np.array([1.5, -2.5, 3.5, 4.5], dtype=np.float32)
+    orig_bytes = orig_vals.tobytes()
+    mm_path.write_bytes(orig_bytes)
+
+    mm = np.memmap(mm_path, dtype=np.float32, mode="r+", shape=(4,))
+    mm_view = mm[1:3]
+    mm_mod = SimpleNamespace(weight=mm_view)
+    rt_ro_arr = orig_vals.copy()
+    rt_ro_arr.setflags(write=False)
+    rt_ro = RawTensor("F32", (4,), rt_ro_arr)
+    mods: dict[str, object] = {"mm": mm, "mm_mod": mm_mod, "rt": rt_ro}
+    observed_file_bytes: list[bytes] = []
+
+    def _fwd_check_disk() -> np.ndarray:
+        observed_file_bytes.append(mm_path.read_bytes())
+        return np.array([
+            float(np.sum(mods["mm"])),  # type: ignore[arg-type]
+            float(np.sum(mm_mod.weight)),
+            float(np.sum(rt_ro.to_float32())),
+        ])
+
+    rep = run_reversible_zero_probe(_fwd_check_disk, mods, check_swap=False)
+    assert rep["all_restored"] is True and rep["all_changed"] is True
+    assert all(b == orig_bytes for b in observed_file_bytes), "Backing memmap file was mutated on disk!"
+    assert mm_path.read_bytes() == orig_bytes
+    assert rt_ro.array is rt_ro_arr and not rt_ro.array.flags.writeable
+
+    # Immutable mapping holding mmap-backed array raises TypeError rather than mutating in place
+    with pytest.raises(TypeError, match="mmap-backed"):
+        run_reversible_zero_probe(lambda: np.array([1.0]), MappingProxyType({"mm": mm}), check_swap=False)
+
+    # Raw mmap.mmap-backed ndarray also never mutates backing file
+    with mm_path.open("r+b") as fp:
+        raw_mm = mmap.mmap(fp.fileno(), 0)
+        try:
+            buf_arr = np.frombuffer(raw_mm, dtype=np.float32)
+            raw_mods: dict[str, object] = {"b": buf_arr}
+            disk_seen: list[bytes] = []
+
+            def _fwd_raw() -> np.ndarray:
+                disk_seen.append(mm_path.read_bytes())
+                return np.array([float(np.sum(raw_mods["b"]))])  # type: ignore[arg-type]
+
+            run_reversible_zero_probe(_fwd_raw, raw_mods, check_swap=False)
+            assert all(b == orig_bytes for b in disk_seen)
+            del buf_arr, raw_mods
+        finally:
+            raw_mm.close()
+    del mm, mm_view, mm_mod
+
+    # P2: Equal Inf in baseline and probe output does NOT produce NaN mean_abs_delta
+    w = np.array([2.0], dtype=np.float32)
+    rep_inf = run_reversible_zero_probe(
+        lambda: np.array([np.inf, float(w[0])], dtype=np.float64),
+        {"w": w},
+        check_swap=False,
+    )
+    assert rep_inf["results"][0]["max_abs_delta"] == 2.0
+    assert rep_inf["results"][0]["mean_abs_delta"] == 1.0

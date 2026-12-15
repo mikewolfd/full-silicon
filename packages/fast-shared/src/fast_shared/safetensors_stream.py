@@ -18,6 +18,7 @@ Pure Python stdlib + NumPy at import time (zero eager ``mlx`` import):
 from __future__ import annotations
 
 import atexit
+import bisect
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import re
@@ -1234,7 +1236,8 @@ def load_and_validate_pack_manifest_for_resume(
 # ---------------------------------------------------------------------------
 
 DEFAULT_BF16_SCAN_CHUNK_BYTES: int = 4 * 1024 * 1024
-MAX_BF16_SCAN_CHUNK_BYTES: int = 8 * 1024 * 1024  # keeps total working buffer <= 16 MiB
+MAX_BF16_SCAN_CHUNK_BYTES: int = 4 * 1024 * 1024  # keeps peak scratch + mask <= 16 MiB (even on NaN/Inf)
+MAX_SAFETENSORS_HEADER_BYTES: int = 100 * 1024 * 1024
 
 _LAYER_INDEX_RE = re.compile(r"^(?:(?:model\.language_model|language_model\.model|language_model|model)\.)?layers\.(\d+)\.")
 _MTP_LAYER_INDEX_RE = re.compile(r"^(?:(?:model|language_model)\.)?mtp\.layers\.(\d+)\.")
@@ -1713,6 +1716,16 @@ def _is_mlx_obj(obj: Any) -> bool:
     return type(obj).__module__.startswith("mlx.")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`json.loads` `object_pairs_hook` rejecting duplicate keys in headers/manifests."""
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"Duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
 def _scan_safetensors_file_strict(path: Path) -> dict[str, TensorLocation]:
     """Scan one `.safetensors` shard, rejecting malformed JSON, bounds, or overlapping ranges."""
     if not path.is_file():
@@ -1724,6 +1737,11 @@ def _scan_safetensors_file_strict(path: Path) -> dict[str, TensorLocation]:
         with path.open("rb") as fp:
             raw_len = fp.read(8)
             hdr_len = struct.unpack("<Q", raw_len)[0]
+            if hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+                raise ValueError(
+                    f"Malformed safetensors header length {hdr_len} exceeds "
+                    f"max {MAX_SAFETENSORS_HEADER_BYTES} B in {path}"
+                )
             if hdr_len == 0 or (8 + hdr_len) > file_size:
                 raise ValueError(
                     f"Malformed safetensors header length {hdr_len} for {file_size} B file {path}"
@@ -1731,7 +1749,10 @@ def _scan_safetensors_file_strict(path: Path) -> dict[str, TensorLocation]:
             hdr_bytes = fp.read(hdr_len)
             if len(hdr_bytes) != hdr_len:
                 raise ValueError(f"Truncated safetensors header in {path}")
-            hdr = json.loads(hdr_bytes.decode("utf-8"))
+            hdr = json.loads(
+                hdr_bytes.decode("utf-8"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
     except (json.JSONDecodeError, UnicodeDecodeError, struct.error, OSError) as exc:
         raise ValueError(f"Malformed safetensors header in {path}: {exc}") from exc
     except ValueError:
@@ -1743,6 +1764,7 @@ def _scan_safetensors_file_strict(path: Path) -> dict[str, TensorLocation]:
     payload_size = file_size - base
     locations: dict[str, TensorLocation] = {}
     intervals: list[tuple[int, int, str]] = []
+    zero_offsets: list[tuple[int, str]] = []
     for k, info in hdr.items():
         if k == "__metadata__":
             if info is not None and not isinstance(info, Mapping):
@@ -1779,6 +1801,8 @@ def _scan_safetensors_file_strict(path: Path) -> dict[str, TensorLocation]:
             raise ValueError(f"Byte size mismatch for {k!r} in {path}: {b1 - b0} != {expected}")
         if b1 > b0:
             intervals.append((b0, b1, k))
+        else:
+            zero_offsets.append((b0, k))
         locations[k] = TensorLocation(
             shard=path,
             key=k,
@@ -1797,6 +1821,17 @@ def _scan_safetensors_file_strict(path: Path) -> dict[str, TensorLocation]:
                 f"Overlapping data_offsets in {path}: {prev_k!r} [{prev_b0},{prev_b1}] "
                 f"vs {cur_k!r} [{cur_b0},{cur_b1}]"
             )
+    if zero_offsets and intervals:
+        starts = [iv[0] for iv in intervals]
+        for zoff, zk in zero_offsets:
+            pos = bisect.bisect_right(starts, zoff) - 1
+            if pos >= 0:
+                eb0, eb1, ek = intervals[pos]
+                if eb0 < zoff < eb1:
+                    raise ValueError(
+                        f"Zero-length tensor {zk!r} offset [{zoff},{zoff}] lies strictly inside "
+                        f"{ek!r} [{eb0},{eb1}] in {path}"
+                    )
     if not locations:
         raise ValueError(f"Malformed safetensors shard {path}: contains zero tensors")
     return locations
@@ -1813,7 +1848,10 @@ def _load_bijection_sources(
         if p.is_file():
             if p.suffix == ".json":
                 try:
-                    raw_idx = json.loads(p.read_text(encoding="utf-8"))
+                    raw_idx = json.loads(
+                        p.read_text(encoding="utf-8"),
+                        object_pairs_hook=_reject_duplicate_json_keys,
+                    )
                 except Exception as exc:
                     raise ValueError(f"Malformed index JSON {p}: {exc}") from exc
                 if not isinstance(raw_idx, Mapping) or not isinstance(raw_idx.get("weight_map"), Mapping):
@@ -1833,7 +1871,10 @@ def _load_bijection_sources(
         index_path = p / "model.safetensors.index.json"
         if index_path.exists():
             try:
-                raw_idx = json.loads(index_path.read_text(encoding="utf-8"))
+                raw_idx = json.loads(
+                    index_path.read_text(encoding="utf-8"),
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
             except Exception as exc:
                 raise ValueError(f"Malformed index JSON {index_path}: {exc}") from exc
             if not isinstance(raw_idx, Mapping) or not isinstance(raw_idx.get("weight_map"), Mapping):
@@ -2233,6 +2274,9 @@ def verify_safetensors_module_bijection(
             if exp_shape is not None and rt_shape is not None and exp_shape != rt_shape:
                 shape_mismatches.append(f"{tk}: expected {exp_shape} from {sk}, got {rt_shape}")
                 continue
+            if not _dtypes_compatible(src_dtype, rt_dtype):
+                dtype_mismatches.append(f"{tk}: source {src_dtype} != runtime {rt_dtype}")
+                continue
             verified_sha: str | None = None
             if verify_hashes:
                 if src_payload is None or src_shape is None:
@@ -2271,10 +2315,16 @@ def verify_safetensors_module_bijection(
             eids = sorted(grp.keys())
             n_exp = len(eids)
             if eids != list(range(n_exp)):
-                max_e = max(eids)
-                missing_e = sorted(set(range(max_e + 1)) - set(eids))
+                max_e = eids[-1]
+                eid_set = set(eids)
+                missing_e: list[int] = []
+                for cand in range(max_e + 1):
+                    if cand not in eid_set:
+                        missing_e.append(cand)
+                        if len(missing_e) == 8:
+                            break
                 sparse_experts.append(
-                    f"{tk}: non-contiguous expert IDs (got {n_exp} IDs in [{eids[0]}..{max_e}], missing {missing_e[:8]})"
+                    f"{tk}: non-contiguous expert IDs (got {n_exp} IDs in [{eids[0]}..{max_e}], missing {missing_e})"
                 )
                 continue
             if tk not in runtime_modules:
@@ -2298,6 +2348,9 @@ def verify_safetensors_module_bijection(
                 continue
             if exp_shape is None and rt_shape is not None and len(rt_shape) >= 1 and rt_shape[0] != n_exp:
                 shape_mismatches.append(f"{tk}: expected {n_exp} experts, runtime leading dim {rt_shape[0]}")
+                continue
+            if not _dtypes_compatible(first_dtype, rt_dtype):
+                dtype_mismatches.append(f"{tk}: source {first_dtype} != runtime {rt_dtype}")
                 continue
             verified_sha = None
             if verify_hashes:
@@ -2394,6 +2447,19 @@ def _probe_output_to_f64(out: Any) -> np.ndarray:
     return np.array(out, dtype=np.float64, copy=True)
 
 
+def _is_mmap_backed(arr: np.ndarray) -> bool:
+    """Return True if ``arr`` or any ancestor in its ``.base``/``.obj`` chain is mmap-backed."""
+    seen: set[int] = set()
+    cur: Any = arr
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (np.memmap, mmap.mmap)):
+            return True
+        nxt = getattr(cur, "base", None)
+        cur = nxt if nxt is not None else getattr(cur, "obj", None)
+    return False
+
+
 def _snapshot_and_zero_target(
     name: str,
     modules: Mapping[str, Any],
@@ -2408,7 +2474,7 @@ def _snapshot_and_zero_target(
         sha_before = hashlib.sha256(orig_bytes).hexdigest()
         dt = weight_obj.dtype
         sh = weight_obj.shape
-        if weight_obj.flags.writeable:
+        if weight_obj.flags.writeable and not _is_mmap_backed(weight_obj):
             weight_obj.fill(0)
 
             def _restore_np_inplace() -> str:
@@ -2436,21 +2502,20 @@ def _snapshot_and_zero_target(
                 return hashlib.sha256(np.ascontiguousarray(modules[name]).tobytes(order="C")).hexdigest()
 
             return sha_before, _restore_np_map
-        raise TypeError(f"Read-only ndarray target {name!r} inside immutable mapping cannot be zeroed")
+        raise TypeError(
+            f"Read-only or mmap-backed ndarray target {name!r} inside immutable mapping cannot be zeroed"
+        )
 
     if isinstance(weight_obj, RawTensor):
+        orig_arr = weight_obj.array
         orig_bytes = weight_obj.to_bytes()
         sha_before = hashlib.sha256(orig_bytes).hexdigest()
-        dt = weight_obj.array.dtype
-        sh = weight_obj.shape
-        np_le = np.dtype("<u2") if weight_obj.dtype == "BF16" else SAFETENSORS_NP_DTYPES[weight_obj.dtype]
-        if not weight_obj.array.flags.writeable:
-            weight_obj.array = weight_obj.array.copy()
-        weight_obj.array.fill(0)
+        # Swap with a fresh RAM zero array so mmap-backed or read-only backing storage,
+        # writeable flag, dtype, and exact raw bytes are never mutated in place.
+        weight_obj.array = np.zeros(orig_arr.shape, dtype=orig_arr.dtype)
 
         def _restore_rt() -> str:
-            restored = np.frombuffer(orig_bytes, dtype=np_le).reshape(sh).astype(dt, copy=False)
-            weight_obj.array[...] = restored
+            weight_obj.array = orig_arr
             return hashlib.sha256(weight_obj.to_bytes()).hexdigest()
 
         return sha_before, _restore_rt
@@ -2548,7 +2613,8 @@ def run_reversible_zero_probe(
                 f"Zero-probe forward_fn changed output shape for {name!r}: "
                 f"{probe_out.shape} != {base_out.shape}"
             )
-        diff = np.abs(probe_out - base_out)
+        with np.errstate(invalid="ignore"):
+            diff = np.abs(probe_out - base_out)
         both_nan = np.isnan(probe_out) & np.isnan(base_out)
         changed_mask = (probe_out != base_out) & (~both_nan)
         n_changed = int(np.count_nonzero(changed_mask))
@@ -2558,7 +2624,7 @@ def run_reversible_zero_probe(
         else:
             changed_diff = diff[changed_mask]
             max_abs_delta = float(np.max(changed_diff)) if not np.any(np.isnan(changed_diff)) else float("nan")
-            mean_abs_delta = float(np.mean(np.where(both_nan, 0.0, diff)))
+            mean_abs_delta = float(np.mean(np.where(changed_mask, diff, 0.0)))
         results.append(
             {
                 "name": name,
@@ -2623,9 +2689,9 @@ def stream_bf16_max_abs(
     """Stream exact ``0.0``-ULP ``max(|W|)`` of a ``BF16`` tensor with ``<= 16 MiB`` buffer.
 
     Reads directly from disk into a single reusable ``bytearray`` (rounded down to an even
-    number of bytes and clamped to ``MAX_BF16_SCAN_CHUNK_BYTES = 8 MiB``) and uses IEEE-754
+    number of bytes and clamped to ``MAX_BF16_SCAN_CHUNK_BYTES = 4 MiB``) and uses IEEE-754
     BF16 unsigned magnitude ordering ``mag = u16 & 0x7FFF`` in-place without allocating any
-    full FP32 tensor.
+    full FP32 tensor or retaining multiple boolean masks.
     """
     if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes < 2:
         raise ValueError(f"chunk_bytes must be an int >= 2, got {chunk_bytes!r}")
@@ -2637,10 +2703,10 @@ def stream_bf16_max_abs(
         loc = source
     else:
         p = Path(source)
-        if p.is_dir():
-            locs, _ = scan_checkpoint_tensors(p)
-        else:
-            locs, _ = scan_safetensors_file(p)
+        if p.is_file() and p.suffix == ".json":
+            raise ValueError(f"stream_bf16_max_abs requires a .safetensors file or checkpoint dir, got {p}")
+        raw_sources = _load_bijection_sources(p)
+        locs = {k: payload for k, (_sh, _dt, payload) in raw_sources.items() if isinstance(payload, TensorLocation)}
         if key is None:
             if len(locs) != 1:
                 raise ValueError(f"key is required when {p} contains {len(locs)} tensors")
@@ -2652,9 +2718,22 @@ def stream_bf16_max_abs(
 
     if loc.dtype != "BF16":
         raise ValueError(f"stream_bf16_max_abs requires dtype 'BF16', got {loc.dtype!r} for {loc.key!r}")
+    if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in loc.shape):
+        raise ValueError(f"Invalid BF16 tensor shape {loc.shape!r} for {loc.key!r}")
     total_bytes = int(loc.nbytes)
-    if total_bytes < 0 or (total_bytes % 2) != 0:
-        raise ValueError(f"Invalid BF16 byte length {total_bytes} for {loc.key!r}")
+    expected_bytes = int(math.prod(loc.shape)) * SAFETENSORS_DTYPE_ITEMSIZE["BF16"]
+    if loc.data_start < 0 or loc.data_end < loc.data_start or total_bytes != expected_bytes or (total_bytes % 2) != 0:
+        raise ValueError(
+            f"Invalid BF16 tensor span [{loc.data_start}, {loc.data_end}] "
+            f"(nbytes={total_bytes}, expected={expected_bytes}) for {loc.key!r}"
+        )
+    if not loc.shard.is_file():
+        raise ValueError(f"Missing safetensors shard file: {loc.shard}")
+    if loc.data_end > int(loc.shard.stat().st_size):
+        raise ValueError(
+            f"Truncated BF16 payload for {loc.key!r} in {loc.shard}: "
+            f"data_end={loc.data_end} > file_size={loc.shard.stat().st_size}"
+        )
 
     n_elements = total_bytes // 2
     if n_elements == 0:
@@ -2700,19 +2779,16 @@ def stream_bf16_max_abs(
                 if chunk_max > max_finite_u16:
                     max_finite_u16 = chunk_max
             else:
-                nan_mask = u16 > np.uint16(0x7F80)
-                c_nan = int(np.count_nonzero(nan_mask))
-                if c_nan > 0:
-                    n_nan += c_nan
-                    cn_max = int(u16[nan_mask].max())
-                    if cn_max > max_nan_u16:
-                        max_nan_u16 = cn_max
+                if chunk_max > 0x7F80:
+                    if chunk_max > max_nan_u16:
+                        max_nan_u16 = chunk_max
+                    n_nan += int(np.count_nonzero(u16 > np.uint16(0x7F80)))
                 n_inf += int(np.count_nonzero(u16 == np.uint16(0x7F80)))
-                fin_mask = u16 <= np.uint16(0x7F7F)
-                if np.any(fin_mask):
-                    cf_max = int(u16[fin_mask].max())
-                    if cf_max > max_finite_u16:
-                        max_finite_u16 = cf_max
+                # Zero non-finite lanes in place so no filtered value copy is allocated.
+                u16[u16 >= np.uint16(0x7F80)] = 0
+                cf_max = int(u16.max())
+                if cf_max > max_finite_u16:
+                    max_finite_u16 = cf_max
 
     max_finite_abs = _bf16_mag_u16_to_float(max_finite_u16)
     if n_nan > 0:
@@ -2746,6 +2822,7 @@ __all__ = [
     "DirectHttpShardStreamer",
     "FamilySplitHook",
     "MAX_BF16_SCAN_CHUNK_BYTES",
+    "MAX_SAFETENSORS_HEADER_BYTES",
     "PACK_MANIFEST_FILENAME",
     "PACK_MANIFEST_SCHEMA_VERSION",
     "PackManifest",

@@ -113,7 +113,7 @@ def _read_process_rss_bytes() -> int:
         val = int(info.get("phys_footprint_bytes", info.get("rss_bytes", 0)))
         if val > 0:
             return val
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
         pass
     ru_max = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     return ru_max if platform.system() == "Darwin" else ru_max * 1024
@@ -341,23 +341,23 @@ class StreamingDomainHessianAccumulator:
         *,
         is_mlx: bool,
     ) -> int:
+        wc = weight_chunk
         if mask_chunk is not None:
             if not np.any(mask_chunk):
                 return 0
-        if weight_chunk is not None:
-            if not np.all(np.isfinite(weight_chunk)):
+            if wc is not None:
+                wc = wc[mask_chunk]
+        if wc is not None:
+            if not np.all(np.isfinite(wc)):
                 raise ValueError("token_weights must contain only finite values")
-            if np.any(weight_chunk < 0.0):
+            if np.any(wc < 0.0):
                 raise ValueError(
-                    f"token_weights must be non-negative, got min={float(np.min(weight_chunk))!r}"
+                    f"token_weights must be non-negative, got min={float(np.min(wc))!r}"
                 )
 
         xc = _chunk_to_numpy(raw_chunk, self.np_dtype, is_mlx=is_mlx)
-        wc = weight_chunk
         if mask_chunk is not None:
             xc = xc[mask_chunk]
-            if wc is not None:
-                wc = wc[mask_chunk]
         m = int(xc.shape[0])
         if m == 0:
             return 0
@@ -477,9 +477,12 @@ class StreamingDomainHessianAccumulator:
                 stacklevel=2,
             )
 
-        h = 0.5 * (self._grams[dom] + self._grams[dom].T)
+        g = self._grams[dom]
+        h = g.copy()
+        h += g.T
+        h *= 0.5
         if not normalized:
-            return np.array(h, dtype=self.np_dtype, copy=True)
+            return h
 
         diag = np.diag(h)
         tr = float(np.sum(np.where(diag > DEFAULT_DEAD_CHANNEL_EPS, diag, 0.0), dtype=np.float64))
@@ -488,8 +491,12 @@ class StreamingDomainHessianAccumulator:
             raise ValueError(
                 f"Cannot trace-normalize domain {dom!r}: non-positive/dead trace ({tr!r})"
             )
-        h_f64 = np.asarray(h, dtype=np.float64) / mean_diag
-        return np.array(h_f64, dtype=self.np_dtype, copy=False)
+        if h.dtype == np.float64:
+            h /= mean_diag
+            return h
+        h_f64 = h.astype(np.float64)
+        h_f64 /= mean_diag
+        return h_f64.astype(self.np_dtype, copy=False)
 
     def domain_stats(self, domain: str) -> dict[str, Any]:
         """Return token-count, ``N_eff``, trace, and dead-channel stats for one domain."""
@@ -628,10 +635,12 @@ def mix_trace_normalized_hessians(
                 raw_w[d] = wv
             else:
                 raw_w[d] = 0.0
-    total_w = float(sum(raw_w.values()))
-    if total_w <= 0.0:
+    max_w = float(max(raw_w.values()))
+    if max_w <= 0.0:
         raise ValueError("domain_weights must have positive total weight")
-    w_norm = {d: raw_w[d] / total_w for d in dom_keys}
+    scaled_w = {d: raw_w[d] / max_w for d in dom_keys}
+    total_w = float(sum(scaled_w.values()))
+    w_norm = {d: scaled_w[d] / total_w for d in dom_keys}
 
     gen_set = {str(g).strip().lower() for g in general_domains if str(g).strip()}
     matched_gen = sorted(d for d in dom_keys if str(d).strip().lower() in gen_set)
@@ -647,6 +656,7 @@ def mix_trace_normalized_hessians(
 
     k_dim: int | None = None
     h_mix: np.ndarray | None = None
+    all_dead: np.ndarray | None = None
     domain_mean_diag: dict[str, float] = {}
     domain_trace: dict[str, float] = {}
     domain_dead: dict[str, int] = {}
@@ -658,6 +668,7 @@ def mix_trace_normalized_hessians(
         if k_dim is None:
             k_dim = int(arr.shape[0])
             h_mix = np.zeros((k_dim, k_dim), dtype=np.float64)
+            all_dead = np.ones(k_dim, dtype=np.bool_)
         elif arr.shape[0] != k_dim:
             raise ValueError(
                 f"Domain {d!r} Hessian shape {arr.shape} mismatches expected ({k_dim}, {k_dim})"
@@ -665,7 +676,9 @@ def mix_trace_normalized_hessians(
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Domain {d!r} Hessian contains non-finite values")
 
-        h_sym = 0.5 * (arr + arr.T)
+        h_sym = arr.copy()
+        h_sym += arr.T
+        h_sym *= 0.5
         diag = np.diag(h_sym)
         max_abs_diag = float(np.max(np.abs(diag)))
         min_diag = float(np.min(diag))
@@ -676,8 +689,12 @@ def mix_trace_normalized_hessians(
 
         dead_m = diag <= DEFAULT_DEAD_CHANNEL_EPS
         n_dead_m = int(np.count_nonzero(dead_m))
-        diag_clean = np.where(dead_m, 0.0, diag)
-        tr_m = float(np.sum(diag_clean, dtype=np.float64))
+        # Decouple dead channels before trace-normalizing so low-scale domains cannot
+        # amplify noisy sub-threshold off-diagonals into an indefinite mixture.
+        if n_dead_m > 0:
+            h_sym[dead_m, :] = 0.0
+            h_sym[:, dead_m] = 0.0
+        tr_m = float(np.sum(np.diag(h_sym), dtype=np.float64))
         md_m = tr_m / float(k_dim)
         domain_trace[d] = tr_m
         domain_mean_diag[d] = md_m
@@ -688,24 +705,37 @@ def mix_trace_normalized_hessians(
                 raise ValueError(
                     f"Domain {d!r} has zero/dead trace ({tr_m!r}) with positive weight {w_norm[d]:.4f}"
                 )
-            assert h_mix is not None
-            h_mix += w_norm[d] * (h_sym / md_m)
+            assert h_mix is not None and all_dead is not None
+            all_dead &= dead_m
+            h_sym *= w_norm[d] / md_m
+            h_mix += h_sym
 
-    assert k_dim is not None and h_mix is not None
-    h_mix = 0.5 * (h_mix + h_mix.T)
-    global_mean_diag = float(sum(w_norm[d] * domain_mean_diag[d] for d in dom_keys))
-    if rescale_to_global_mean_diag:
-        h_mix *= global_mean_diag
+    assert k_dim is not None and h_mix is not None and all_dead is not None
+    h_mix_sym = h_mix.copy()
+    h_mix_sym += h_mix.T
+    h_mix_sym *= 0.5
+    h_mix = h_mix_sym
 
-    mix_diag = np.diag(h_mix)
-    dead_mask = mix_diag <= DEFAULT_DEAD_CHANNEL_EPS
+    # Evaluate combined dead mask on the unit-mean-diag mixture (plus channels dead in every
+    # positive-weight domain) BEFORE rescaling by global_mean_diag so doubly-dead channels
+    # cannot be resurrected and small-scale alive disjoint channels are never wiped.
+    dead_mask = (np.diag(h_mix) <= DEFAULT_DEAD_CHANNEL_EPS) | all_dead
     n_dead = int(np.count_nonzero(dead_mask))
     dead_indices = [int(i) for i in np.flatnonzero(dead_mask)]
     if n_dead > 0:
         h_mix[dead_mask, :] = 0.0
         h_mix[:, dead_mask] = 0.0
 
+    global_mean_diag = float(sum(w_norm[d] * domain_mean_diag[d] for d in dom_keys))
+    if rescale_to_global_mean_diag:
+        h_mix *= global_mean_diag
+
     pre_damp_mean_diag = float(np.mean(np.diag(h_mix), dtype=np.float64))
+    if (not math.isfinite(pre_damp_mean_diag)) or pre_damp_mean_diag <= 0.0:
+        raise ValueError(
+            f"Mixed Hessian has non-positive/non-finite mean diagonal ({pre_damp_mean_diag!r}) "
+            "after dead-channel decoupling"
+        )
     ridge_lambda = float(damp * pre_damp_mean_diag) if damp > 0.0 else 0.0
     if ridge_lambda > 0.0:
         idx = np.arange(k_dim)
@@ -987,9 +1017,13 @@ def build_balanced_4domain_corpus(
             stacklevel=2,
         )
 
+    n_score_ge_widened = sum(
+        1 for r in cal_score_internal if r["est_tokens"] >= DEFAULT_CAL_SCORE_SEQ_LEN
+    )
     meets_widened = bool(
         len(cal_score) >= DEFAULT_CAL_SCORE_MIN_SEQS
         and score_seq_len >= DEFAULT_CAL_SCORE_SEQ_LEN
+        and min_score_toks >= DEFAULT_CAL_SCORE_SEQ_LEN
     )
     return {
         "domains": list(active_domains),
@@ -1013,6 +1047,7 @@ def build_balanced_4domain_corpus(
         "meets_target_tokens": meets_target,
         "meets_2k": bool(k_val is None or fit_tokens >= 2 * k_val),
         "meets_widened_cal_score": meets_widened,
+        "n_score_seqs_meeting_widened_len": n_score_ge_widened,
         "score_meets_seq_len": bool(len(cal_score) > 0 and min_score_toks >= score_seq_len),
         "dropped": {
             "empty": dropped_empty,
@@ -1044,6 +1079,12 @@ def leave_one_domain_out_folds(
         raise ValueError("leave_one_domain_out_folds requires at least 2 domains")
 
     raw_weights = mix_kwargs.get("domain_weights")
+    if raw_weights is not None:
+        if not isinstance(raw_weights, Mapping):
+            raise TypeError(f"domain_weights must be a Mapping, got {type(raw_weights).__name__}")
+        unknown_w = sorted(set(raw_weights.keys()) - set(domain_hessians.keys()))
+        if unknown_w:
+            raise ValueError(f"domain_weights contains unknown domains: {unknown_w}")
     base_kwargs = {k: v for k, v in mix_kwargs.items() if k != "domain_weights"}
     folds: dict[str, tuple[np.ndarray, dict[str, Any]]] = {}
     for held_out in domain_hessians:
@@ -1088,6 +1129,19 @@ def split_half_hessian_folds(
         raise ValueError("domain_batches must be a non-empty mapping")
 
     domains = list(domain_batches.keys())
+    if token_weights is not None:
+        if not isinstance(token_weights, Mapping):
+            raise TypeError(f"token_weights must be a Mapping, got {type(token_weights).__name__}")
+        unknown_tw = sorted(set(token_weights.keys()) - set(domains))
+        if unknown_tw:
+            raise ValueError(f"token_weights contains unknown domains: {unknown_tw}")
+    mix_dw = mix_kwargs.get("domain_weights")
+    if mix_dw is not None:
+        if not isinstance(mix_dw, Mapping):
+            raise TypeError(f"domain_weights must be a Mapping, got {type(mix_dw).__name__}")
+        unknown_dw = sorted(set(mix_dw.keys()) - set(domains))
+        if unknown_dw:
+            raise ValueError(f"domain_weights contains unknown domains: {unknown_dw}")
     inferred_k: int | None = _require_pos_int(k_dim, "k_dim") if k_dim is not None else None
     shapes: dict[str, tuple[int, ...]] = {}
     for d in domains:

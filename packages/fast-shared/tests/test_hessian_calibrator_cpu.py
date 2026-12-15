@@ -379,7 +379,9 @@ def test_build_balanced_4domain_corpus_disjoint_and_deterministic_cpu() -> None:
     assert c1["cal_fit"] == c2["cal_fit"]
     assert c1["cal_score"] == c2["cal_score"]
     assert c1["n_score_seqs"] == 32
-    assert c1["meets_widened_cal_score"] is True
+    # Docs are only 40 words (< 256), so widened 32x256 gate MUST be False!
+    assert c1["meets_widened_cal_score"] is False
+    assert c1["n_score_seqs_meeting_widened_len"] == 0
     assert c1["meets_2k"] is True
     assert c1["disjoint_verified"] is True
     assert DEFAULT_CAL_SCORE_MIN_SEQS == 32 and DEFAULT_CAL_SCORE_SEQ_LEN == 256
@@ -418,6 +420,19 @@ def test_build_balanced_4domain_corpus_disjoint_and_deterministic_cpu() -> None:
     assert c_short["meets_target_tokens"] is False
     with pytest.raises(ValueError, match="missing required core domains"):
         build_balanced_4domain_corpus({"web": ["a"], "code": ["b"], "math": ["c"]})
+
+    # Widened cal_score requires actual >= 256-token docs (not just cal_score_seq_len=256 arg)
+    long_sources = {
+        dom: [_unique_doc(f"long{dom}", i, n_words=260) for i in range(12)]
+        for dom in DEFAULT_HMIX_DOMAINS
+    }
+    c_long = build_balanced_4domain_corpus(
+        long_sources, n_cal_tokens=1000, cal_score_seqs=32, cal_score_seq_len=256, seed=11
+    )
+    assert c_long["n_score_seqs"] == 32
+    assert c_long["min_score_est_tokens"] >= 256
+    assert c_long["n_score_seqs_meeting_widened_len"] == 32
+    assert c_long["meets_widened_cal_score"] is True
 
 
 def test_lodo_and_split_half_folds_cpu() -> None:
@@ -463,3 +478,68 @@ def test_lodo_and_split_half_folds_cpu() -> None:
 
     # Frozen contract signature check
     assert "k_dim" in inspect.signature(compute_qwer_token_weights).parameters
+
+
+def test_dead_channel_decoupling_resurrection_wipe_and_p2_guards_cpu() -> None:
+    """Regression tests for P1-5 (dead-channel edge cases) and P2 calibrator guards."""
+    # 1. Low-scale noisy off-diagonal on a dead channel is decoupled BEFORE trace-norm -> stays PSD!
+    h_low = np.array([[0.0, 1e-7], [1e-7, 1e-10]], dtype=np.float64)
+    h_hi = np.eye(2, dtype=np.float64)
+    h_psd, meta_psd = mix_trace_normalized_hessians(
+        {"web": h_low, "code": h_hi}, damp_ratio=0.0, rescale_to_global_mean_diag=False
+    )
+    eigs = np.linalg.eigvalsh(h_psd)
+    assert np.all(eigs >= 0.0), f"Expected PSD after decoupling, got eigs={eigs}"
+    assert meta_psd["n_dead_channels"] == 0
+    assert h_psd[0, 1] == 0.0 and h_psd[1, 0] == 0.0
+
+    # 2. Doubly-dead channel stays dead even with a 1e6 sibling (no resurrection after rescaling!)
+    h_d1 = np.diag([1e-13, 2e-12]).astype(np.float64)
+    h_d2 = np.diag([1e-13, 1e6]).astype(np.float64)
+    h_dd, meta_dd = mix_trace_normalized_hessians(
+        {"web": h_d1, "code": h_d2}, damp_ratio=0.0, rescale_to_global_mean_diag=True
+    )
+    assert meta_dd["n_dead_channels"] == 1
+    assert meta_dd["dead_channel_indices"] == [0]
+    assert h_dd[0, 0] == 0.0 and h_dd[1, 1] > 0.0
+
+    # 3. Disjoint 2e-12 alive domains are NOT wiped to zero when rescaled by global_mean_diag!
+    h_a = np.diag([2e-12, 0.0]).astype(np.float64)
+    h_b = np.diag([0.0, 2e-12]).astype(np.float64)
+    h_disj, meta_disj = mix_trace_normalized_hessians(
+        {"web": h_a, "code": h_b}, damp_ratio=0.0, rescale_to_global_mean_diag=True
+    )
+    assert meta_disj["n_dead_channels"] == 0
+    np.testing.assert_allclose(np.diag(h_disj), [1e-12, 1e-12], rtol=1e-12)
+
+    # 4. P2: masked-out NaN/negative token_weights are ignored; active invalid weights still raise
+    acc = StreamingDomainHessianAccumulator(4, ("web",), chunk_size=4)
+    x = np.ones((4, 4), dtype=np.float64)
+    mask = np.array([True, False, True, False])
+    tw = np.array([1.0, np.nan, 2.0, -5.0], dtype=np.float64)
+    assert acc.update("web", x, token_weights=tw, keep_mask=mask) == 2
+    with pytest.raises(ValueError, match="finite"):
+        acc.update("web", x, token_weights=np.array([np.nan, 1.0, 1.0, 1.0]), keep_mask=mask)
+
+    # 5. P2: huge 1e308 domain_weights do not overflow sum to inf
+    h_bigw, meta_bigw = mix_trace_normalized_hessians(
+        {"web": np.eye(2), "code": np.eye(2)},
+        {"web": 1e308, "code": 1e308},
+        damp_ratio=0.0,
+    )
+    assert np.isclose(meta_bigw["domain_weights"]["web"], 0.5)
+    assert np.isclose(meta_bigw["domain_weights"]["code"], 0.5)
+    assert np.all(np.isfinite(h_bigw))
+
+    # 6. P2: unknown domain keys rejected in LODO domain_weights and split_half token_weights/domain_weights
+    with pytest.raises(ValueError, match="unknown domains"):
+        leave_one_domain_out_folds(
+            {"web": np.eye(2), "code": np.eye(2)},
+            domain_weights={"web": 0.5, "code": 0.5, "typo": 0.1},
+            allow_unanchored_ablation=True,
+        )
+    batches = {"web": np.ones((4, 2)), "code": np.ones((4, 2))}
+    with pytest.raises(ValueError, match="unknown domains"):
+        split_half_hessian_folds(batches, token_weights={"typo": np.ones(4)})
+    with pytest.raises(ValueError, match="unknown domains"):
+        split_half_hessian_folds(batches, domain_weights={"web": 0.5, "typo": 0.5})
