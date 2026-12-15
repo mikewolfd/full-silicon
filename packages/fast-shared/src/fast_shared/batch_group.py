@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import json
 import time
 from typing import Any
@@ -118,3 +118,170 @@ def run_group(
         return {"kind": kind, "status": 200, "chunk_usage": usage,
                 "payload": {**body, "data": data, "usage": totals}}
     return {"kind": kind, "items": items, "stats": {}, "chunk_stats": stats}
+
+
+_DEFAULT_DOMAIN_LABEL: str = "__default__"
+
+
+def _normalize_domain_label(label: str | None) -> str:
+    return _DEFAULT_DOMAIN_LABEL if label is None else str(label)
+
+
+def _group_domain_buckets(
+    domains: Sequence[str | None],
+    *,
+    lengths: Sequence[int] | None,
+    sort_by_length: bool,
+) -> tuple[dict[str, list[int]], dict[str, int]]:
+    if isinstance(domains, (str, bytes)):
+        raise ValueError("domains must be a sequence of domain labels, not a bare string/bytes")
+    n = len(domains)
+    if lengths is not None and len(lengths) != n:
+        raise ValueError(f"lengths ({len(lengths)}) must match domains ({n})")
+    buckets: dict[str, list[int]] = {}
+    first_seen: dict[str, int] = {}
+    for idx, raw_label in enumerate(domains):
+        key = _normalize_domain_label(raw_label)
+        if key not in buckets:
+            buckets[key] = []
+            first_seen[key] = idx
+        buckets[key].append(idx)
+    if lengths is not None and sort_by_length:
+        for idxs in buckets.values():
+            idxs.sort(key=lambda i: (-int(lengths[i]), i))
+    return buckets, first_seen
+
+
+def partition_homogeneous_domain_chunks(
+    domains: Sequence[str | None],
+    *,
+    max_micro_batch: int,
+    lengths: Sequence[int] | None = None,
+    sort_by_length: bool = True,
+) -> list[list[int]]:
+    """Partition `range(len(domains))` into lossless, homogeneous-domain micro-batch chunks.
+
+    Each returned chunk contains indices sharing one domain label (`None` -> `"__default__"`),
+    with `1 <= len(chunk) <= max_micro_batch`. Domains are ordered largest-group-first
+    (ties broken by first-seen order) so full homogeneous micro-batches fill first, and
+    indices within each domain are sorted longest-first when `lengths` is provided.
+    Never modifies routing or drops/duplicates requests (RIND).
+    """
+    if not _integer(max_micro_batch) or int(max_micro_batch) < 1:
+        raise ValueError(f"max_micro_batch must be a positive integer, got {max_micro_batch!r}")
+    buckets, first_seen = _group_domain_buckets(
+        domains, lengths=lengths, sort_by_length=sort_by_length
+    )
+    if not buckets:
+        return []
+    ordered_keys = sorted(buckets, key=lambda k: (-len(buckets[k]), first_seen[k]))
+    step = int(max_micro_batch)
+    chunks: list[list[int]] = []
+    for key in ordered_keys:
+        idxs = buckets[key]
+        for start in range(0, len(idxs), step):
+            chunks.append(idxs[start : start + step])
+    return chunks
+
+
+def group_homogeneous_domain_indices(
+    domains: Sequence[str | None],
+    *,
+    max_micro_batch: int | None = None,
+    lengths: Sequence[int] | None = None,
+    sort_by_length: bool = True,
+) -> list[int]:
+    """Return a lossless permutation of `range(len(domains))` grouped by domain label.
+
+    Preserves deterministic first-seen domain order when `max_micro_batch` is `None`, or
+    largest-group-first chunked ordering when `max_micro_batch` is specified so full
+    homogeneous micro-batches fill first. Never drops, duplicates, or re-routes requests.
+    """
+    if max_micro_batch is not None:
+        return [
+            idx
+            for chunk in partition_homogeneous_domain_chunks(
+                domains,
+                max_micro_batch=max_micro_batch,
+                lengths=lengths,
+                sort_by_length=sort_by_length,
+            )
+            for idx in chunk
+        ]
+    buckets, first_seen = _group_domain_buckets(
+        domains, lengths=lengths, sort_by_length=sort_by_length
+    )
+    if not buckets:
+        return []
+    out: list[int] = []
+    for key in sorted(buckets, key=lambda k: first_seen[k]):
+        out.extend(buckets[key])
+    return out
+
+
+def pick_homogeneous_refill_docs(
+    pending: list[int],
+    *,
+    active_domains: Sequence[str | None],
+    doc_domains: Sequence[str | None],
+    take_n: int,
+    slc_b_star: int | None = None,
+) -> list[int]:
+    """Select up to `take_n` doc indices from `pending` (without mutating it) preferring active domains.
+
+    Prefers pending docs matching the dominant active domain (ties broken by first-seen active
+    order). When `slc_b_star` is set, caps `len(active_domains) + len(chosen) <= slc_b_star`
+    per wave without starving empty waves (`len(active_domains) == 0` admits up to
+    `min(take_n, slc_b_star)`). Whenever fewer same-domain docs remain in `pending`, fills the
+    remaining budget from the front of `pending` in FIFO/longest-first order.
+    """
+    if not _integer(take_n):
+        raise ValueError(f"take_n must be an integer, got {take_n!r}")
+    if int(take_n) <= 0 or not pending:
+        return []
+    if slc_b_star is not None and (not _integer(slc_b_star) or int(slc_b_star) < 1):
+        raise ValueError(f"slc_b_star must be a positive integer or None, got {slc_b_star!r}")
+
+    eff_limit = min(int(take_n), len(pending))
+    if slc_b_star is not None:
+        n_active = len(active_domains)
+        if n_active == 0:
+            eff_limit = min(eff_limit, int(slc_b_star))
+        else:
+            headroom = int(slc_b_star) - n_active
+            if headroom <= 0:
+                return []
+            eff_limit = min(eff_limit, headroom)
+
+    if eff_limit <= 0:
+        return []
+
+    counts: dict[str, int] = {}
+    first_seen: dict[str, int] = {}
+    for pos, raw_dom in enumerate(active_domains):
+        key = _normalize_domain_label(raw_dom)
+        if key not in counts:
+            counts[key] = 0
+            first_seen[key] = pos
+        counts[key] += 1
+    ranked_active = sorted(counts, key=lambda k: (-counts[k], first_seen[k]))
+
+    chosen: list[int] = []
+    chosen_set: set[int] = set()
+    for dom in ranked_active:
+        for doc_idx in pending:
+            if len(chosen) >= eff_limit:
+                return chosen
+            if doc_idx in chosen_set:
+                continue
+            if _normalize_domain_label(doc_domains[doc_idx]) == dom:
+                chosen.append(doc_idx)
+                chosen_set.add(doc_idx)
+
+    for doc_idx in pending:
+        if len(chosen) >= eff_limit:
+            break
+        if doc_idx not in chosen_set:
+            chosen.append(doc_idx)
+            chosen_set.add(doc_idx)
+    return chosen

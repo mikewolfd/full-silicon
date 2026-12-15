@@ -12,6 +12,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import mmap
 import os
 import platform
@@ -28,6 +29,9 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
+# SKU-invariant logic-cycles-per-weight ceiling (`243 / 50 = 4.86`, `XORTrellisSpec.lean:160`).
+DEFAULT_ELL_MAX_LC_PER_W: float = 243.0 / 50.0
+
 TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
     "system": "Darwin",
     "machine": "arm64",
@@ -40,6 +44,8 @@ TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
     "eff_cores": 4,
     "gpu_cores": 20,
     "ane_cores": 16,
+    "slc_mib": 24,
+    "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
 }
 
 # Validated M4 (Apple9), M5 (Apple10 / NAX), & M6 (Apple11) capability matrix.
@@ -59,6 +65,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 3.7,
         "empirical_dram_gbs": 95.0,
         "has_eff_cores": True,
+        "slc_mib": 8,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M4 Pro": {
         "chip_family": "M4 Pro",
@@ -73,6 +81,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 7.4,
         "empirical_dram_gbs": 200.0,
         "has_eff_cores": True,
+        "slc_mib": 24,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M4 Max": {
         "chip_family": "M4 Max",
@@ -87,6 +97,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 14.8,
         "empirical_dram_gbs": 420.0,
         "has_eff_cores": True,
+        "slc_mib": 48,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5": {
         "chip_family": "M5",
@@ -101,6 +113,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 11.66,
         "empirical_dram_gbs": 123.4,
         "has_eff_cores": True,
+        "slc_mib": 16,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Pro": {
         "chip_family": "M5 Pro",
@@ -115,6 +129,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 23.3,
         "empirical_dram_gbs": 245.0,
         "has_eff_cores": False,
+        "slc_mib": 24,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Max": {
         "chip_family": "M5 Max",
@@ -129,6 +145,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 46.6,
         "empirical_dram_gbs": 490.0,
         "has_eff_cores": False,
+        "slc_mib": 48,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Ultra": {
         "chip_family": "M5 Ultra",
@@ -143,6 +161,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 93.2,
         "empirical_dram_gbs": 980.0,
         "has_eff_cores": False,
+        "slc_mib": 96,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M6": {
         "chip_family": "M6",
@@ -157,6 +177,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 16.0,
         "empirical_dram_gbs": 144.0,
         "has_eff_cores": True,
+        "slc_mib": 16,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
 }
 
@@ -435,6 +457,34 @@ def _identify_chip_profile(brand: str) -> dict[str, Any] | None:
         if re.search(pat, low):
             return SUPPORTED_APPLE_SILICON_PROFILES[name]
     return None
+
+
+def resolve_chip_slc_mib(
+    hw: Mapping[str, Any] | None = None,
+    *,
+    brand: str | None = None,
+) -> int | None:
+    """Resolve System Level Cache size in MiB without importing or touching Metal/MLX."""
+    if hw is not None:
+        raw_slc = hw.get("slc_mib")
+        if (
+            raw_slc is not None
+            and not isinstance(raw_slc, bool)
+            and isinstance(raw_slc, (int, float))
+            and math.isfinite(float(raw_slc))
+        ):
+            slc_f = float(raw_slc)
+            if slc_f > 0.0 and slc_f.is_integer():
+                return int(slc_f)
+    eff_brand = brand if brand is not None else (str(hw.get("brand") or "") if hw is not None else "")
+    if brand is None and hw is None:
+        eff_brand = _sysctl("machdep.cpu.brand_string")
+    if not eff_brand:
+        return None
+    profile = _identify_chip_profile(str(eff_brand))
+    if profile is None or profile.get("slc_mib") is None:
+        return None
+    return int(profile["slc_mib"])
 
 
 def _parse_apple_gpu_family_num(value: str | None) -> int | None:
@@ -747,6 +797,8 @@ def probe_host_hardware() -> dict[str, Any]:
         "dual_ane": dual_ane,
         "ane_arch": str(ane_arch) if ane_arch else None,
         "thunderbolt": thunderbolt,
+        "slc_mib": profile["slc_mib"] if profile else None,
+        "ell_max_lc_per_w": profile["ell_max_lc_per_w"] if profile else None,
         "macos_version": macos_version or None,
         "macos_version_tuple": list(parse_version_tuple(macos_version)),
         "macos_build": macos_build or None,
@@ -2257,6 +2309,7 @@ __all__ = [
     "preflight_silicon_env",
     "probe_core_ai_support",
     "probe_host_hardware",
+    "resolve_chip_slc_mib",
     "should_force_fused_d256_sdpa",
     "summarize_accelerator_placement",
     "supports_apple10_nax",
