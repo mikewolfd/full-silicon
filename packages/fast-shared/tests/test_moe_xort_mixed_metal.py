@@ -852,13 +852,21 @@ def test_omx_xort_prefill_e128_m256_bounded_chunk_dequant_never_full_e(
     observed_e_chunks: list[int] = []
     orig_deq = omx.dequantize_xor_trellis_metal
 
-    def _spy_deq(packed: Any, meta: Any, *, K: int, L: int = 14, dtype: Any | None = None) -> Any:
-        e_sub = int(packed.shape[0])
+    def _spy_deq(
+        packed: Any,
+        meta: Any,
+        *,
+        K: int,
+        L: int = 14,
+        dtype: Any | None = None,
+        active_experts: Any | None = None,
+    ) -> Any:
+        e_sub = int(packed.shape[0]) if active_experts is None else int(active_experts.size)
         n_sub = int(packed.shape[1])
         eb = 4 if dtype == mx.float32 else 2
         observed_e_chunks.append(e_sub)
         observed_deq_bytes.append(e_sub * n_sub * int(K) * eb)
-        return orig_deq(packed, meta, K=K, L=L, dtype=dtype)
+        return orig_deq(packed, meta, K=K, L=L, dtype=dtype, active_experts=active_experts)
 
     monkeypatch.setattr(omx, "dequantize_xor_trellis_metal", _spy_deq)
 
