@@ -58,14 +58,50 @@ class ResidentPool:
         self.lock = threading.RLock()
         self.process = self.channel = self.timer = self.current = self.key = None
         self.memory = 0.0
+        self.footprint_gb: float | None = None
         self.closed = False
         self.reuse_until = 0.0
+
+    @staticmethod
+    def make_key(cmd, cwd, placement, legacy_lock_path, owner, mem_gb, mem_limit_gb):
+        return (cmd[0], cmd[-1], cwd, placement, legacy_lock_path, owner, mem_gb, mem_limit_gb)
 
     def snapshot(self):
         with self.lock:
             if self.process is None:
                 return None, 0.0
             return self.process.pid, self.memory if self.current is None else 0.0
+
+    def snapshot_footprint_gb(self):
+        """Return measured idle resident footprint capped by declared ``self.memory``, or ``None``."""
+        with self.lock:
+            if self.process is None or self.current is not None or not self.process.is_running:
+                return None
+            fp_mib = read_pgid_footprint_mib(self.process.pgid)
+            if fp_mib > 0.0:
+                capped = round(min(float(self.memory), float(fp_mib) / 1024.0), 4)
+                self.footprint_gb = capped
+                return capped
+            if self.footprint_gb is not None:
+                return round(min(float(self.memory), float(self.footprint_gb)), 4)
+            return None
+
+    def check_or_retire_for_key(self, key):
+        """Return reusable resident credit (GiB) if idle and matching ``key``; else retire and return 0."""
+        with self.lock:
+            if self.process is None or self.current is not None:
+                return 0.0
+            if (not self.closed and self.key == key and self.process.is_running
+                    and time.monotonic() < self.reuse_until and not self._waiting()):
+                fp_mib = read_pgid_footprint_mib(self.process.pgid)
+                if fp_mib > 0.0:
+                    self.footprint_gb = min(float(self.memory), float(fp_mib) / 1024.0)
+                    return self.footprint_gb
+                if self.footprint_gb is not None:
+                    return min(float(self.memory), float(self.footprint_gb))
+                return float(self.memory)
+            self._stop()
+            return 0.0
 
     def _remove_marker(self):
         if self.marker:
@@ -89,6 +125,7 @@ class ResidentPool:
             self.process.cancel("resident_retired")
             self.process.wait()
             self.process = self.channel = self.key = None
+        self.footprint_gb = None
 
     def retire(self, *, close=False, force=False, timer=None):
         with self.lock:
@@ -106,8 +143,10 @@ class ResidentPool:
 
     def launch(self, spec, entry):
         start = time.monotonic()
-        key = (spec.cmd[0], spec.cmd[-1], spec.cwd, spec.placement, spec.legacy_lock_path,
-               entry.job.owner, entry.job.mem_gb, spec.mem_limit_gb)
+        key = self.make_key(
+            spec.cmd, spec.cwd, spec.placement, spec.legacy_lock_path,
+            entry.job.owner, entry.job.mem_gb, spec.mem_limit_gb,
+        )
         with self.lock:
             if self.closed or self.current is not None:
                 raise RuntimeError("resident unavailable")
@@ -128,7 +167,8 @@ class ResidentPool:
                     # A physical stream outlives the first job. Never upload
                     # later model output under that first job's log path.
                     lifetime = replace(spec, log_path=os.devnull, timeout_sec=None, kill_grace_sec=0.2,
-                                       on_output_liveness=None, stall_timeout_sec=None)
+                                       on_output_liveness=None, on_before_log_flush=None,
+                                       stall_timeout_sec=None)
                     self.process = self.executor.launch(lifetime, control_fd=child.fileno())
                 except BaseException:
                     parent.close()
@@ -136,6 +176,7 @@ class ResidentPool:
                 finally:
                     child.close()
                 self.channel, self.key = parent, key
+                self.footprint_gb = None
                 self.channel.settimeout(0.5)
             self.current = ResidentRun(self, entry, spec, start, reused)
             self.memory = entry.job.mem_gb
@@ -153,7 +194,7 @@ class ResidentPool:
             run.plan, run.reused = fresh.plan, False
             self.current = run
 
-    def finish(self, run, success):
+    def finish(self, run, success, *, footprint_mib=None):
         with self.lock:
             if self.current is not run:
                 return
@@ -162,6 +203,8 @@ class ResidentPool:
                     or run.entry.abort_event.is_set() or run.reason):
                 self._stop()
                 return
+            if footprint_mib is not None and footprint_mib > 0.0:
+                self.footprint_gb = min(float(self.memory), float(footprint_mib) / 1024.0)
             try:
                 self.process.unbind_resident_lease()
                 if self.marker:
@@ -261,7 +304,17 @@ class ResidentRun:
             self.reason = self.reason or (str(exc) if isinstance(exc, TimeoutError) else "resident_failed")
         finally:
             self.is_running = False
-            self.pool.finish(self, success and 0 < end <= self.entry.job.mem_gb * 1024)
+            self.pool.finish(
+                self,
+                success and 0 < end <= self.entry.job.mem_gb * 1024,
+                footprint_mib=end if end > 0 else None,
+            )
+        before_flush = getattr(self.spec, "on_before_log_flush", None)
+        if callable(before_flush):
+            try:
+                before_flush()
+            except Exception:
+                pass
         # Give each job its own bounded status line without model output.
         try:
             with open(self.spec.log_path, "x", encoding="utf-8") as log:

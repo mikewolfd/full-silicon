@@ -26,33 +26,53 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field, replace
+import errno
 import json
 import math
 import os
 from pathlib import Path
+import re
+import select
 import selectors
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, BinaryIO, Callable, Mapping
 
-from fast_worker.legacy_lock import GPU_PROOF_ENV, LegacyFlockGuard, M4_LOCK_HELD_ENV, canonical_lock_path
+from fast_worker.legacy_lock import (
+    GPU_PROOF_ENV,
+    LegacyFlockGuard,
+    LegacyLockBusyError,
+    M4_LOCK_HELD_ENV,
+    canonical_lock_path,
+)
 from fast_worker.models import VALID_PYTHON_MODES, VALID_SYNC_MODES, sanitize_log_line
 from fast_worker.placement import (
+    NoopPlacement,
     PlacementBackend,
     PlacementPlan,
     PlacementRequest,
+    _snapshot_procfs_pid_tree,
+    apply_darwin_io_policy,
     build_child_env,
     create_placement_backend,
     list_descendant_tree,
     list_pgid_pids,
     read_pgid_footprint_mib,
     read_pid_footprint_mib,
+    read_pid_footprint_sample,
     read_pid_lifetime_max_footprint_mib,
 )
+
+_ORIG_READ_PGID_FOOTPRINT_MIB = read_pgid_footprint_mib
+_ORIG_READ_PID_FOOTPRINT_MIB = read_pid_footprint_mib
+_ORIG_READ_PID_LIFETIME_MAX_MIB = read_pid_lifetime_max_footprint_mib
+_ORIG_LIST_PGID_PIDS = list_pgid_pids
+_ORIG_LIST_DESCENDANT_TREE = list_descendant_tree
 
 RECEIPT_SCHEMA_VERSION = "fast-worker.receipt.v1"
 VALID_RECEIPT_STATES: tuple[str, ...] = (
@@ -63,15 +83,190 @@ VALID_RECEIPT_STATES: tuple[str, ...] = (
     "mem_limit_exceeded",
 )
 DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024
-DEFAULT_WATCHDOG_INTERVAL_SEC = 2.0
+DEFAULT_WATCHDOG_INTERVAL_SEC = 0.25
 DEFAULT_LIVENESS_THROTTLE_SEC = 0.5
 DEFAULT_LAUNCH_TIMEOUT_SEC = 15.0
 _MAX_PARTIAL_LINE_BYTES = 4096
+_MAX_PAUSE_FIFO_BUF_BYTES = 65536
 _POLL_SLICE_SEC = 0.05
 _LAUNCH_POLL_SLICE_SEC = 0.05
 _TEARDOWN_POLL_SEC = 0.02
 _SIGKILL_WAIT_SEC = 5.0
 _LAUNCH_ERR_PREFIX = b"__FW_LAUNCH_ERR__:"
+_SAFE_FIFO_SLUG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+kIOPMAssertionTypePreventUserIdleSystemSleep: bytes = b"PreventUserIdleSystemSleep"
+kIOPMAssertionLevelOn: int = 255
+_CF_STRING_ENCODING_UTF8: int = 0x08000100
+
+_DARWIN_POWER_LIBS_LOCK = threading.Lock()
+_DARWIN_POWER_LIBS_LOADED = False
+_DARWIN_CF_LIB: ctypes.CDLL | None = None
+_DARWIN_IOKIT_LIB: ctypes.CDLL | None = None
+
+
+def _get_darwin_power_libs() -> tuple[ctypes.CDLL, ctypes.CDLL] | None:
+    """Lazy-load Darwin CoreFoundation & IOKit frameworks for IOKit power assertions."""
+    global _DARWIN_POWER_LIBS_LOADED, _DARWIN_CF_LIB, _DARWIN_IOKIT_LIB
+    if sys.platform != "darwin":
+        return None
+    if _DARWIN_POWER_LIBS_LOADED:
+        if _DARWIN_CF_LIB is not None and _DARWIN_IOKIT_LIB is not None:
+            return _DARWIN_CF_LIB, _DARWIN_IOKIT_LIB
+        return None
+    with _DARWIN_POWER_LIBS_LOCK:
+        if not _DARWIN_POWER_LIBS_LOADED:
+            try:
+                cf = ctypes.CDLL(
+                    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+                )
+                cf.CFStringCreateWithCString.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_uint32,
+                ]
+                cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+                cf.CFRelease.argtypes = [ctypes.c_void_p]
+                cf.CFRelease.restype = None
+
+                iokit = ctypes.CDLL(
+                    "/System/Library/Frameworks/IOKit.framework/IOKit"
+                )
+                iokit.IOPMAssertionCreateWithName.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint32),
+                ]
+                iokit.IOPMAssertionCreateWithName.restype = ctypes.c_int32
+                iokit.IOPMAssertionRelease.argtypes = [ctypes.c_uint32]
+                iokit.IOPMAssertionRelease.restype = ctypes.c_int32
+
+                _DARWIN_CF_LIB = cf
+                _DARWIN_IOKIT_LIB = iokit
+            except (OSError, AttributeError):
+                _DARWIN_CF_LIB = None
+                _DARWIN_IOKIT_LIB = None
+            _DARWIN_POWER_LIBS_LOADED = True
+    if _DARWIN_CF_LIB is not None and _DARWIN_IOKIT_LIB is not None:
+        return _DARWIN_CF_LIB, _DARWIN_IOKIT_LIB
+    return None
+
+
+class DarwinPowerAssertion:
+    """Native macOS IOKit idle-sleep prevention assertion (zero ``caffeinate`` subprocesses).
+
+    Uses lazy ``ctypes`` bindings to ``IOPMAssertionCreateWithName`` and
+    ``IOPMAssertionRelease``. Off-Darwin (Linux), ``acquire()`` cleanly returns ``False``
+    and ``release()`` is a no-op.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._assertion_id: int | None = None
+        self._released: bool = False
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._assertion_id is not None
+
+    @property
+    def assertion_id(self) -> int | None:
+        with self._lock:
+            return self._assertion_id
+
+    def poll(self) -> int | None:
+        """Process-like status probe: ``None`` while active, ``0`` when inactive or released."""
+        with self._lock:
+            return None if self._assertion_id is not None else 0
+
+    def acquire(self, reason: str = "fast-worker job") -> bool:
+        """Acquire a ``PreventUserIdleSystemSleep`` IOKit power assertion."""
+        with self._lock:
+            if self._assertion_id is not None:
+                return True
+            if sys.platform != "darwin":
+                return False
+            libs = _get_darwin_power_libs()
+            if libs is None:
+                return False
+            cf, iokit = libs
+            clean_reason = (str(reason).strip() if reason else "fast-worker job")[:128]
+            reason_bytes = clean_reason.encode("utf-8", errors="replace") or b"fast-worker job"
+            cf_type: int | None = None
+            cf_reason: int | None = None
+            try:
+                cf_type = cf.CFStringCreateWithCString(
+                    None,
+                    kIOPMAssertionTypePreventUserIdleSystemSleep,
+                    _CF_STRING_ENCODING_UTF8,
+                )
+                cf_reason = cf.CFStringCreateWithCString(
+                    None,
+                    reason_bytes,
+                    _CF_STRING_ENCODING_UTF8,
+                )
+                if not cf_type or not cf_reason:
+                    return False
+                aid = ctypes.c_uint32(0)
+                rc = int(
+                    iokit.IOPMAssertionCreateWithName(
+                        cf_type,
+                        kIOPMAssertionLevelOn,
+                        cf_reason,
+                        ctypes.byref(aid),
+                    )
+                )
+                if rc == 0:
+                    self._assertion_id = int(aid.value)
+                    self._released = False
+                    return True
+                return False
+            except Exception:
+                return False
+            finally:
+                if cf_reason:
+                    try:
+                        cf.CFRelease(cf_reason)
+                    except Exception:
+                        pass
+                if cf_type:
+                    try:
+                        cf.CFRelease(cf_type)
+                    except Exception:
+                        pass
+
+    def release(self) -> None:
+        """Idempotently release the IOKit power assertion if currently held."""
+        with self._lock:
+            aid = self._assertion_id
+            if aid is None:
+                self._released = True
+                return
+            self._assertion_id = None
+            self._released = True
+        libs = _get_darwin_power_libs()
+        if libs is None:
+            return
+        _cf, iokit = libs
+        try:
+            iokit.IOPMAssertionRelease(ctypes.c_uint32(aid))
+        except Exception:
+            pass
+
+    def __enter__(self) -> DarwinPowerAssertion:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
 
 
 class LaunchTimeoutError(TimeoutError):
@@ -98,6 +293,7 @@ class ExecutionSpec:
     log_path: str = ""
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES
     pausable: bool = False
+    gpu_pausable: bool = False
     demotable: bool = True
     watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC
     legacy_lock_retry_sec: float = 0.2
@@ -113,6 +309,11 @@ class ExecutionSpec:
         compare=False,
     )
     on_output_liveness: Callable[[float, str], None] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    on_before_log_flush: Callable[[], None] | None = field(
         default=None,
         repr=False,
         compare=False,
@@ -151,6 +352,12 @@ class ExecutionSpec:
             object.__setattr__(self, "mem_limit_gb", float(self.mem_limit_gb))
         if not isinstance(self.max_log_bytes, int) or isinstance(self.max_log_bytes, bool) or self.max_log_bytes < 0:
             raise ValueError(f"max_log_bytes must be an integer >= 0, got {self.max_log_bytes!r}")
+        if not isinstance(self.pausable, bool):
+            raise ValueError(f"pausable must be a boolean, got {self.pausable!r}")
+        if not isinstance(self.gpu_pausable, bool):
+            raise ValueError(f"gpu_pausable must be a boolean, got {self.gpu_pausable!r}")
+        if self.pausable and self.gpu_pausable:
+            raise ValueError("pausable and gpu_pausable cannot both be True")
         if (
             isinstance(self.watchdog_interval_sec, bool)
             or not isinstance(self.watchdog_interval_sec, (int, float))
@@ -202,6 +409,8 @@ class ExecutionSpec:
         object.__setattr__(self, "launch_timeout_sec", float(self.launch_timeout_sec))
         if self.on_output_liveness is not None and not callable(self.on_output_liveness):
             raise ValueError("on_output_liveness must be callable or None")
+        if self.on_before_log_flush is not None and not callable(self.on_before_log_flush):
+            raise ValueError("on_before_log_flush must be callable or None")
 
     def effective_mem_limit_gb(self) -> float | None:
         if self.mem_limit_gb is not None:
@@ -222,6 +431,7 @@ class ExecutionSpec:
             "log_path": self.log_path,
             "max_log_bytes": self.max_log_bytes,
             "pausable": self.pausable,
+            "gpu_pausable": self.gpu_pausable,
             "demotable": self.demotable,
             "watchdog_interval_sec": self.watchdog_interval_sec,
             "legacy_lock_retry_sec": self.legacy_lock_retry_sec,
@@ -258,6 +468,7 @@ class ExecutionSpec:
             log_path=str(data.get("log_path", "")),
             max_log_bytes=int(data.get("max_log_bytes", DEFAULT_MAX_LOG_BYTES)),
             pausable=bool(data.get("pausable", False)),
+            gpu_pausable=bool(data.get("gpu_pausable", False)),
             demotable=bool(data.get("demotable", True)),
             watchdog_interval_sec=float(data.get("watchdog_interval_sec", DEFAULT_WATCHDOG_INTERVAL_SEC)),
             legacy_lock_retry_sec=float(data.get("legacy_lock_retry_sec", 0.2)),
@@ -285,6 +496,8 @@ class ExecutionReceipt:
     duration_s: float = 0.0
     peak_pgrp_footprint_mib: float = 0.0
     end_pgrp_footprint_mib: float = 0.0
+    peak_inst_pgrp_footprint_mib: float | None = None
+    max_proc_lifetime_max_footprint_mib: float | None = None
     placement_tier: str = "auto"
     placement_warnings: list[str] = field(default_factory=list)
     legacy_lock_path: str | None = None
@@ -316,6 +529,8 @@ class ExecutionReceipt:
             "duration_s": self.duration_s,
             "peak_pgrp_footprint_mib": self.peak_pgrp_footprint_mib,
             "end_pgrp_footprint_mib": self.end_pgrp_footprint_mib,
+            "peak_inst_pgrp_footprint_mib": self.peak_inst_pgrp_footprint_mib,
+            "max_proc_lifetime_max_footprint_mib": self.max_proc_lifetime_max_footprint_mib,
             "placement_tier": self.placement_tier,
             "placement_warnings": list(self.placement_warnings),
             "legacy_lock_path": self.legacy_lock_path,
@@ -348,6 +563,16 @@ class ExecutionReceipt:
             duration_s=float(data.get("duration_s", 0.0)),
             peak_pgrp_footprint_mib=float(data.get("peak_pgrp_footprint_mib", 0.0)),
             end_pgrp_footprint_mib=float(data.get("end_pgrp_footprint_mib", 0.0)),
+            peak_inst_pgrp_footprint_mib=(
+                float(data["peak_inst_pgrp_footprint_mib"])
+                if data.get("peak_inst_pgrp_footprint_mib") is not None
+                else None
+            ),
+            max_proc_lifetime_max_footprint_mib=(
+                float(data["max_proc_lifetime_max_footprint_mib"])
+                if data.get("max_proc_lifetime_max_footprint_mib") is not None
+                else None
+            ),
             placement_tier=str(data.get("placement_tier", "auto")),
             placement_warnings=[str(w) for w in data.get("placement_warnings", [])],
             legacy_lock_path=(
@@ -621,8 +846,9 @@ class CappedLogWriter:
 def _apply_preexec(
     preexec_affinity: list[int] | None,
     preexec_nice: int | None,
+    io_class: str | None = None,
 ) -> None:
-    """Apply Linux CPU affinity and/or POSIX nice value in the child process."""
+    """Apply Linux CPU affinity, POSIX nice value, and/or Darwin idle I/O policy in the child."""
     if preexec_affinity is not None and hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, set(preexec_affinity))
     if preexec_nice is not None:
@@ -630,16 +856,23 @@ def _apply_preexec(
             os.setpriority(os.PRIO_PROCESS, 0, int(preexec_nice))
         except PermissionError:
             pass
+    if io_class == "idle" and sys.platform == "darwin":
+        apply_darwin_io_policy("idle")
 
 
-def _make_preexec_fn(plan: PlacementPlan) -> Callable[[], None] | None:
-    if plan.preexec_affinity is None and plan.preexec_nice is None:
+def _make_preexec_fn(
+    plan: PlacementPlan,
+    io_class: str | None = None,
+) -> Callable[[], None] | None:
+    effective_io = io_class if io_class is not None else getattr(plan, "io_class", None)
+    needs_darwin_io = effective_io == "idle" and sys.platform == "darwin"
+    if plan.preexec_affinity is None and plan.preexec_nice is None and not needs_darwin_io:
         return None
     affinity = list(plan.preexec_affinity) if plan.preexec_affinity is not None else None
     nice = plan.preexec_nice
 
     def _preexec() -> None:
-        _apply_preexec(affinity, nice)
+        _apply_preexec(affinity, nice, effective_io)
 
     return _preexec
 
@@ -666,6 +899,14 @@ _POSIX_SPAWN_BOOTSTRAP_SCRIPT = (
     " if nice is not None:\n"
     "  try:os.setpriority(os.PRIO_PROCESS,0,int(nice))\n"
     "  except PermissionError:pass\n"
+    " if cfg.get('io_class')=='idle' and sys.platform=='darwin':\n"
+    "  try:\n"
+    "   import ctypes as _ct\n"
+    "   _lb=_ct.CDLL('/usr/lib/libSystem.B.dylib')\n"
+    "   _lb.setiopolicy_np.argtypes=[_ct.c_int,_ct.c_int,_ct.c_int]\n"
+    "   _lb.setiopolicy_np.restype=_ct.c_int\n"
+    "   _lb.setiopolicy_np(0,0,3)\n"
+    "  except Exception:pass\n"
     " _keep={sync_fd}|set(cfg.get('keep_fds') or ())\n"
     " _fd_dir='/proc/self/fd' if os.path.isdir('/proc/self/fd') else "
     "('/dev/fd' if os.path.isdir('/dev/fd') else None)\n"
@@ -702,10 +943,11 @@ def _build_bootstrap_argv(
     cwd: str | Path | None,
     affinity: list[int] | None,
     nice: int | None,
+    io_class: str | None = None,
     keep_fds: tuple[int, ...] = (),
     script: str | None = None,
 ) -> list[str]:
-    """Build a lock-free ``posix_spawn`` bootstrap argv that applies setsid/cwd/affinity/nice
+    """Build a lock-free ``posix_spawn`` bootstrap argv that applies setsid/cwd/affinity/nice/iopolicy
     in a single-threaded freshly exec'd process before replacing itself via ``os.execvp``.
     """
     cfg: dict[str, Any] = {
@@ -713,6 +955,8 @@ def _build_bootstrap_argv(
         "affinity": list(affinity) if affinity is not None else None,
         "nice": int(nice) if nice is not None else None,
     }
+    if io_class == "idle":
+        cfg["io_class"] = "idle"
     if keep_fds:
         cfg["keep_fds"] = [int(fd) for fd in keep_fds]
     py_exe = os.path.abspath(sys.executable)
@@ -864,6 +1108,9 @@ def _is_pid_live_in_expected_pgid(pid: int, expected_pgid: int) -> bool:
         except OSError:
             return False
     return True
+
+
+_ORIG_IS_PID_LIVE_IN_EXPECTED_PGID = _is_pid_live_in_expected_pgid
 
 
 def _group_gone(pgid: int) -> bool:
@@ -1104,7 +1351,7 @@ class RunningProcessHandle:
         placement_backend: PlacementBackend,
         lock_guard: LegacyFlockGuard | None,
         log_writer: CappedLogWriter,
-        caffeinate_proc: subprocess.Popen[bytes] | None,
+        caffeinate_proc: subprocess.Popen[bytes] | DarwinPowerAssertion | None,
         started_at: float,
         started_mono: float,
         effective_mem_limit_gb: float | None,
@@ -1112,6 +1359,11 @@ class RunningProcessHandle:
         monotonic_fn: Callable[[], float] | None = None,
         time_fn: Callable[[], float] | None = None,
         protected: bool = False,
+        power_assertion: DarwinPowerAssertion | None = None,
+        pause_fifo_path: str | None = None,
+        pause_fifo_dir: str | None = None,
+        pause_fifo_r_fd: int = -1,
+        pause_fifo_w_fd: int = -1,
     ) -> None:
         self._protected = protected
         self._spec = spec
@@ -1124,7 +1376,12 @@ class RunningProcessHandle:
         self._log_writer = log_writer
         if on_output_liveness is not None:
             self._log_writer.set_output_liveness_callback(on_output_liveness)
-        self._caffeinate_proc = caffeinate_proc
+        if power_assertion is None and isinstance(caffeinate_proc, DarwinPowerAssertion):
+            power_assertion = caffeinate_proc
+        self._power_assertion = power_assertion
+        self._caffeinate_proc: subprocess.Popen[bytes] | DarwinPowerAssertion | None = (
+            caffeinate_proc if caffeinate_proc is not None else power_assertion
+        )
         self._started_at = started_at
         self._started_mono = started_mono
         self._effective_mem_limit_gb = effective_mem_limit_gb
@@ -1133,7 +1390,10 @@ class RunningProcessHandle:
 
         self._state_lock = threading.Lock()
         self._policy_lock = threading.Lock()
+        self._wake_pipe_lock = threading.Lock()
+        self._pause_fifo_lock = threading.Lock()
         self._cancel_event = threading.Event()
+        self._watchdog_now_event = threading.Event()
         self._done_event = threading.Event()
         self._cancel_reason: str | None = None
         self._terminating = False
@@ -1142,22 +1402,55 @@ class RunningProcessHandle:
         self._pause_started_mono: float | None = None
         self._pause_started_at: float | None = None
         self._paused_total_sec: float = 0.0
+        self._paused_gpu_uma_mib: float = 0.0
         self._paused_at_exit = False
+        self._timeout_deadline: float | None = (
+            started_mono + spec.timeout_sec if spec.timeout_sec is not None else None
+        )
         self._stall_last_output_mono: float = started_mono
         self._stall_anchor_mono: float = started_mono
         self._demoted = False
         self._demoted_count = 0
         self._paused_count = 0
+        self._watchdog_runs = 0
         self._detached_pid_pgid: dict[int, int] = {}
+        self._detached_pid_start: dict[int, int] = {}
         self._detached_pgids: set[int] = set()
+        self._proc_lifetime_max_mib: dict[tuple[int, int], float] = {}
+        self._max_proc_lifetime_max_mib: float = 0.0
         self._receipt: ExecutionReceipt | None = None
+
+        self._pause_fifo_dir: str | None = pause_fifo_dir
+        self._pause_fifo_path: str | None = pause_fifo_path
+        self._pause_fifo_r_fd: int = int(pause_fifo_r_fd)
+        self._pause_fifo_w_fd: int = int(pause_fifo_w_fd)
+        self._pause_fifo_buf = bytearray()
+        self._pause_armed_pid: int | None = None
+        self._pause_armed_pids: list[int] = []
+        self._paused_target_pid: int | None = None
+
+        self._wake_r: int = -1
+        self._wake_w: int = -1
+        try:
+            rfd, wfd = os.pipe()
+            os.set_blocking(rfd, False)
+            os.set_blocking(wfd, False)
+            self._wake_r = rfd
+            self._wake_w = wfd
+        except OSError:
+            self._wake_r = -1
+            self._wake_w = -1
 
         self._monitor_thread = threading.Thread(
             target=self._monitor_and_teardown,
             name=f"fw-exec-{spec.job_id}",
             daemon=True,
         )
-        self._monitor_thread.start()
+        try:
+            self._monitor_thread.start()
+        except BaseException:
+            self._close_wake_pipe()
+            raise
 
     @property
     def job_id(self) -> str:
@@ -1202,6 +1495,24 @@ class RunningProcessHandle:
             return self._paused_count
 
     @property
+    def gpu_pausable(self) -> bool:
+        return bool(self._spec.gpu_pausable)
+
+    @property
+    def paused_gpu_uma_mib(self) -> float:
+        with self._state_lock:
+            return float(self._paused_gpu_uma_mib)
+
+    @property
+    def power_assertion(self) -> DarwinPowerAssertion | None:
+        return self._power_assertion
+
+    @property
+    def watchdog_runs(self) -> int:
+        with self._state_lock:
+            return int(self._watchdog_runs)
+
+    @property
     def paused_sec(self) -> float:
         now_m = self._monotonic()
         with self._state_lock:
@@ -1209,6 +1520,241 @@ class RunningProcessHandle:
             if self._paused and self._pause_started_mono is not None:
                 total += max(0.0, now_m - self._pause_started_mono)
             return round(max(0.0, total), 3)
+
+    def _wake_monitor(self) -> None:
+        with self._wake_pipe_lock:
+            wfd = self._wake_w
+            if wfd >= 0:
+                try:
+                    os.write(wfd, b"\x01")
+                except OSError:
+                    pass
+
+    def _drain_wake_pipe(self) -> None:
+        with self._wake_pipe_lock:
+            rfd = self._wake_r
+            if rfd < 0:
+                return
+            while True:
+                try:
+                    chunk = os.read(rfd, 4096)
+                    if not chunk:
+                        break
+                except InterruptedError:
+                    continue
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+
+    def _close_wake_pipe(self) -> None:
+        with self._wake_pipe_lock:
+            rfd, wfd = self._wake_r, self._wake_w
+            self._wake_r = -1
+            self._wake_w = -1
+        for fd in (rfd, wfd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _append_pause_fifo_bytes_locked(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self._pause_fifo_buf.extend(chunk)
+        if len(self._pause_fifo_buf) > _MAX_PAUSE_FIFO_BUF_BYTES:
+            excess = len(self._pause_fifo_buf) - _MAX_PAUSE_FIFO_BUF_BYTES
+            nl_idx = self._pause_fifo_buf.find(b"\n", excess)
+            if nl_idx != -1:
+                del self._pause_fifo_buf[: nl_idx + 1]
+            else:
+                del self._pause_fifo_buf[:excess]
+
+    def _pop_pause_fifo_event_locked(
+        self,
+        expected_event: str | None,
+    ) -> dict[str, Any] | None:
+        while b"\n" in self._pause_fifo_buf:
+            idx = self._pause_fifo_buf.index(b"\n")
+            raw_line = bytes(self._pause_fifo_buf[:idx])
+            del self._pause_fifo_buf[: idx + 1]
+            if not raw_line:
+                continue
+            try:
+                parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            ev_name = parsed.get("event")
+            if ev_name == "ready":
+                raw_pid = parsed.get("pid")
+                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1:
+                    if raw_pid in self._pause_armed_pids:
+                        self._pause_armed_pids.remove(raw_pid)
+                    self._pause_armed_pids.append(raw_pid)
+                    if len(self._pause_armed_pids) > 64:
+                        del self._pause_armed_pids[:-64]
+                    if self._pause_armed_pid is None or raw_pid == self._pid:
+                        self._pause_armed_pid = raw_pid
+            if expected_event is not None and ev_name == expected_event:
+                return parsed
+        return None
+
+    def _is_validated_armed_pid(self, target_pid: int | None) -> bool:
+        if target_pid is None or target_pid <= 1 or target_pid == os.getpid():
+            return False
+        if _is_pid_live_in_expected_pgid(target_pid, self._pgid):
+            return True
+        try:
+            os.kill(target_pid, 0)
+        except OSError:
+            return False
+        tree_pids, _ = list_descendant_tree(self._pid, self._pgid)
+        return target_pid in tree_pids
+
+    def _select_live_armed_pid(self) -> int | None:
+        with self._pause_fifo_lock:
+            candidates = list(self._pause_armed_pids)
+        live: list[int] = []
+        for pid in candidates:
+            if self._is_validated_armed_pid(pid):
+                live.append(pid)
+        chosen: int | None = None
+        if self._pid in live:
+            chosen = self._pid
+        elif live:
+            chosen = live[-1]
+        with self._pause_fifo_lock:
+            for pid in self._pause_armed_pids:
+                if pid not in candidates and pid not in live:
+                    live.append(pid)
+            self._pause_armed_pids = live[-64:]
+            self._pause_armed_pid = chosen
+        return chosen
+
+    def _drain_pause_fifo(self) -> None:
+        with self._pause_fifo_lock:
+            rfd = self._pause_fifo_r_fd
+            if rfd >= 0:
+                for _ in range(64):
+                    try:
+                        chunk = os.read(rfd, 4096)
+                        if not chunk:
+                            break
+                        self._append_pause_fifo_bytes_locked(chunk)
+                    except InterruptedError:
+                        continue
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+            self._pop_pause_fifo_event_locked(None)
+
+    def _ensure_pause_armed(self, wait_timeout_sec: float) -> int | None:
+        self._drain_pause_fifo()
+        chosen = self._select_live_armed_pid()
+        if chosen is not None:
+            return chosen
+        if wait_timeout_sec <= 0.0:
+            return None
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_sec))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return None
+            ev = self._read_pause_fifo_event("ready", remaining)
+            if ev is None:
+                return None
+            chosen = self._select_live_armed_pid()
+            if chosen is not None:
+                return chosen
+
+    def _read_pause_fifo_event(
+        self,
+        expected_event: str,
+        timeout_sec: float,
+    ) -> dict[str, Any] | None:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        while True:
+            # Check any already buffered complete JSON lines first under lock.
+            with self._pause_fifo_lock:
+                matched = self._pop_pause_fifo_event_locked(expected_event)
+                rfd = self._pause_fifo_r_fd
+            if matched is not None:
+                return matched
+
+            with self._state_lock:
+                if self._done or self._terminating:
+                    return None
+            if _peek_child_exited(self._proc):
+                return None
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return None
+            if rfd < 0:
+                return None
+
+            wait_slice = min(0.02, remaining)
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(rfd, selectors.EVENT_READ)
+                    events = sel.select(timeout=wait_slice)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                return None
+            if not events:
+                continue
+            with self._pause_fifo_lock:
+                if self._pause_fifo_r_fd != rfd or rfd < 0:
+                    return None
+                try:
+                    chunk = os.read(rfd, 4096)
+                except InterruptedError:
+                    continue
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return None
+                if not chunk:
+                    return None
+                self._append_pause_fifo_bytes_locked(chunk)
+
+    def _close_pause_fifo(self) -> None:
+        with self._pause_fifo_lock:
+            rfd = self._pause_fifo_r_fd
+            wfd = self._pause_fifo_w_fd
+            fifo_path = self._pause_fifo_path
+            fifo_dir = self._pause_fifo_dir
+            self._pause_fifo_r_fd = -1
+            self._pause_fifo_w_fd = -1
+            self._pause_fifo_path = None
+            self._pause_fifo_dir = None
+            self._pause_fifo_buf.clear()
+        for fd in (rfd, wfd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if fifo_path:
+            try:
+                os.unlink(fifo_path)
+            except OSError:
+                pass
+        if fifo_dir:
+            try:
+                os.rmdir(fifo_dir)
+            except OSError:
+                pass
+
+    def trigger_watchdog_now(self) -> None:
+        """Wake the monitor thread immediately to run a PGID memory watchdog sweep."""
+        self._watchdog_now_event.set()
+        self._wake_monitor()
 
     def _close_active_pause_locked(
         self,
@@ -1224,6 +1770,7 @@ class RunningProcessHandle:
             self._paused_total_sec += max(0.0, now_mono - self._pause_started_mono)
             self._pause_started_mono = None
         self._pause_started_at = None
+        self._paused_gpu_uma_mib = 0.0
         self._paused = False
 
     @property
@@ -1264,11 +1811,73 @@ class RunningProcessHandle:
                     self._demoted = False
             return pids
 
-    def pause(self) -> bool:
-        if not self._spec.pausable:
+    def pause(self, ack_timeout_sec: float = 5.0) -> bool:
+        if not self._spec.pausable and not self._spec.gpu_pausable:
             raise RuntimeError(
-                f"Job {self._spec.job_id!r} is not pausable (SIGSTOP is only allowed for pausable=True CPU jobs)"
+                f"Job {self._spec.job_id!r} is not pausable "
+                "(requires pausable=True for CPU jobs or gpu_pausable=True for GPU jobs)"
             )
+        if self._spec.gpu_pausable:
+            with self._policy_lock:
+                with self._state_lock:
+                    if self._done or self._terminating:
+                        return False
+                    if self._paused:
+                        return True
+                ready_wait = min(max(0.0, float(ack_timeout_sec)), 0.5)
+                target_pid = self._ensure_pause_armed(ready_wait)
+                if target_pid is None:
+                    return False
+                self._drain_pause_fifo()
+                sigusr1 = getattr(signal, "SIGUSR1", None)
+                sigusr2 = getattr(signal, "SIGUSR2", None)
+                if sigusr1 is None:
+                    return False
+                with self._state_lock:
+                    if self._done or self._terminating or _peek_child_exited(self._proc):
+                        return False
+                    if not self._is_validated_armed_pid(target_pid):
+                        return False
+                    sent_usr1 = _safe_kill_pid(target_pid, sigusr1)
+                if not sent_usr1:
+                    return False
+                ack = self._read_pause_fifo_event("paused", ack_timeout_sec)
+                if ack is None:
+                    with self._state_lock:
+                        if (
+                            sigusr2 is not None
+                            and not self._done
+                            and not self._terminating
+                            and not _peek_child_exited(self._proc)
+                            and self._is_validated_armed_pid(target_pid)
+                        ):
+                            _safe_kill_pid(target_pid, sigusr2)
+                    return False
+                raw_uma = ack.get("active_after_mib", 0.0)
+                try:
+                    uma_mib = float(raw_uma)
+                    if not math.isfinite(uma_mib) or uma_mib < 0.0:
+                        uma_mib = 0.0
+                except (TypeError, ValueError):
+                    uma_mib = 0.0
+                with self._state_lock:
+                    if self._done or self._terminating:
+                        return False
+                    if self._lock_guard is not None:
+                        self._lock_guard.release_keeping_proof()
+                    cur_out_mono = self._log_writer.last_output_mono
+                    if cur_out_mono > self._stall_last_output_mono:
+                        self._stall_last_output_mono = cur_out_mono
+                        self._stall_anchor_mono = cur_out_mono
+                    self._pause_started_mono = self._monotonic()
+                    self._pause_started_at = self._now()
+                    self._paused_count += 1
+                    self._paused_gpu_uma_mib = uma_mib
+                    self._paused_target_pid = target_pid
+                    self._paused = True
+                self._wake_monitor()
+                return True
+
         with self._state_lock:
             if self._done or self._terminating:
                 return False
@@ -1283,9 +1892,88 @@ class RunningProcessHandle:
                     self._pause_started_at = self._now()
                     self._paused_count += 1
                 self._paused = True
-            return sent
+        if sent:
+            self._wake_monitor()
+        return sent
 
-    def resume(self) -> bool:
+    def resume(self, ack_timeout_sec: float = 5.0) -> bool:
+        if self._spec.gpu_pausable:
+            with self._policy_lock:
+                with self._state_lock:
+                    if self._done or self._terminating:
+                        return False
+                    if not self._paused:
+                        return True
+                    target_pid = self._paused_target_pid
+                if target_pid is None:
+                    target_pid = self._select_live_armed_pid()
+                if target_pid is None:
+                    return False
+                reacquired_lock = False
+                if (
+                    self._spec.legacy_lock_path
+                    and self._lock_guard is not None
+                    and not self._lock_guard.held
+                ):
+                    if not self._lock_guard.reacquire_and_rebind(self._pgid, retry_sec=0.5):
+                        return False
+                    reacquired_lock = True
+
+                resumed_ok = False
+                try:
+                    self._drain_pause_fifo()
+                    sigusr2 = getattr(signal, "SIGUSR2", None)
+                    if sigusr2 is None:
+                        return False
+                    with self._state_lock:
+                        if self._done or self._terminating or _peek_child_exited(self._proc):
+                            return False
+                        if not self._is_validated_armed_pid(target_pid):
+                            return False
+                        sent_usr2 = _safe_kill_pid(target_pid, sigusr2)
+                    if not sent_usr2:
+                        return False
+                    self._read_pause_fifo_event(
+                        "resumed", min(max(0.0, float(ack_timeout_sec)), 2.0)
+                    )
+                    with self._state_lock:
+                        if self._done or self._terminating:
+                            return False
+                        now_m = self._monotonic()
+                        paused_delta = (
+                            max(0.0, now_m - self._pause_started_mono)
+                            if self._pause_started_mono is not None
+                            else 0.0
+                        )
+                        cur_out_mono = self._log_writer.last_output_mono
+                        if cur_out_mono > self._stall_last_output_mono:
+                            self._stall_last_output_mono = cur_out_mono
+                            self._stall_anchor_mono = now_m
+                        elif self._pause_started_mono is not None:
+                            self._stall_anchor_mono += paused_delta
+                        if (
+                            self._timeout_deadline is not None
+                            and self._pause_started_mono is not None
+                        ):
+                            self._timeout_deadline += paused_delta
+                        self._paused_total_sec += paused_delta
+                        self._pause_started_mono = None
+                        self._pause_started_at = None
+                        self._paused_gpu_uma_mib = 0.0
+                        self._paused_target_pid = None
+                        self._paused = False
+                        resumed_ok = True
+                    self._wake_monitor()
+                    return True
+                finally:
+                    if reacquired_lock and not resumed_ok and self._lock_guard is not None:
+                        with self._state_lock:
+                            still_terminating = self._done or self._terminating
+                        if still_terminating:
+                            self._lock_guard.release()
+                        else:
+                            self._lock_guard.release_keeping_proof()
+
         with self._state_lock:
             if self._done or self._terminating:
                 return False
@@ -1303,7 +1991,8 @@ class RunningProcessHandle:
                 self._pause_started_mono = None
                 self._pause_started_at = None
             self._paused = False
-            return sent
+        self._wake_monitor()
+        return sent
 
     def cancel(self, reason: str = "cancelled") -> None:
         with self._state_lock:
@@ -1312,6 +2001,7 @@ class RunningProcessHandle:
             if self._cancel_reason is None:
                 self._cancel_reason = str(reason) if reason else "cancelled"
         self._cancel_event.set()
+        self._wake_monitor()
 
     def wait(self, timeout: float | None = None) -> ExecutionReceipt:
         finished = self._done_event.wait(timeout=timeout)
@@ -1329,23 +2019,61 @@ class RunningProcessHandle:
         if self._lock_guard is not None:
             self._lock_guard.revoke_child_proof()
 
-    def _refresh_detached_descendants(self) -> tuple[dict[int, int], set[int]]:
-        """Discover any ``start_new_session=True`` descendant PIDs/PGIDs and prune dead ones."""
+    def _refresh_detached_descendants_full(
+        self,
+        *,
+        procfs_snapshot: tuple[dict[int, list[int]], dict[int, list[int]], dict[int, int]] | None = None,
+    ) -> tuple[dict[int, int], set[int], list[int]]:
+        """Discover any ``start_new_session=True`` descendant PIDs/PGIDs, returning raw ``tree_pids``."""
         self_pid = os.getpid()
         try:
             self_pgid = os.getpgrp()
         except OSError:
             self_pgid = 0
 
-        tree_pids, tree_pgids = list_descendant_tree(self._pid, self._pgid)
+        if procfs_snapshot is not None and list_descendant_tree is _ORIG_LIST_DESCENDANT_TREE:
+            tree_pids, tree_pgids = list_descendant_tree(
+                self._pid, self._pgid, procfs_snapshot=procfs_snapshot
+            )
+        else:
+            tree_pids, tree_pgids = list_descendant_tree(self._pid, self._pgid)
+        pids_by_pgid = procfs_snapshot[1] if procfs_snapshot is not None else None
+        pgid_by_pid = procfs_snapshot[2] if procfs_snapshot is not None else None
+        use_snap_live = (
+            pgid_by_pid is not None
+            and _is_pid_live_in_expected_pgid is _ORIG_IS_PID_LIVE_IN_EXPECTED_PGID
+        )
+        use_snap_pgid = pids_by_pgid is not None and list_pgid_pids is _ORIG_LIST_PGID_PIDS
+
         with self._state_lock:
             # Prune previously tracked detached PIDs that have exited or changed PGID.
             for old_pid, old_pg in list(self._detached_pid_pgid.items()):
-                if not _is_pid_live_in_expected_pgid(old_pid, old_pg):
+                if use_snap_live:
+                    assert pgid_by_pid is not None
+                    is_live = (
+                        old_pid > 1
+                        and old_pid != self_pid
+                        and (
+                            pgid_by_pid.get(old_pid) == old_pg
+                            if old_pg > 1
+                            else old_pid in pgid_by_pid
+                        )
+                    )
+                else:
+                    is_live = _is_pid_live_in_expected_pgid(old_pid, old_pg)
+                if not is_live:
                     self._detached_pid_pgid.pop(old_pid, None)
+                    self._detached_pid_start.pop(old_pid, None)
             # Prune detached PGIDs that have no live processes left.
             for old_pg in list(self._detached_pgids):
-                if (_group_gone(old_pg) if self._protected else not list_pgid_pids(old_pg)):
+                if self._protected:
+                    gone = _group_gone(old_pg)
+                elif use_snap_pgid:
+                    assert pids_by_pgid is not None
+                    gone = not pids_by_pgid.get(old_pg)
+                else:
+                    gone = not list_pgid_pids(old_pg)
+                if gone:
                     self._detached_pgids.discard(old_pg)
 
             for pg in tree_pgids:
@@ -1354,29 +2082,171 @@ class RunningProcessHandle:
             for p in tree_pids:
                 if p <= 1 or p == self_pid:
                     continue
-                try:
-                    p_pg = os.getpgid(p)
-                except OSError:
-                    continue
+                if pgid_by_pid is not None:
+                    p_pg = pgid_by_pid.get(p, 0)
+                else:
+                    try:
+                        p_pg = os.getpgid(p)
+                    except OSError:
+                        continue
                 if p_pg > 1 and p_pg != self._pgid and p_pg != self_pgid:
                     self._detached_pid_pgid[p] = p_pg
                     self._detached_pgids.add(p_pg)
 
-            return dict(self._detached_pid_pgid), set(self._detached_pgids)
+            return dict(self._detached_pid_pgid), set(self._detached_pgids), list(tree_pids)
+
+    def _refresh_detached_descendants(self) -> tuple[dict[int, int], set[int]]:
+        """Discover any ``start_new_session=True`` descendant PIDs/PGIDs and prune dead ones."""
+        detached_pids, detached_pgids, _tree_pids = self._refresh_detached_descendants_full()
+        return detached_pids, detached_pgids
+
+    def _sample_tree_footprint_mib(
+        self, *, include_leader: bool = True
+    ) -> tuple[float, float, float]:
+        """Sample ``(inst_sum_mib, live_lmax_sum_mib, max_proc_lmax_mib)`` across the full tree.
+
+        Covers ``self._pgid``, recursive ``ppid`` descendants (including detached
+        ``setsid`` child PGIDs), and unreaped zombie PIDs whose ``(pid, start_abstime)``
+        identity still matches a tracked descendant. Per-process lifetime peaks are
+        keyed by ``(pid, start_abstime)`` to avoid PID-reuse aliasing; ``live_lmax_sum``
+        sums only currently-live/active tree processes so sequential exited children are
+        never double-counted.
+        """
+        self_pid = os.getpid()
+        if (
+            read_pgid_footprint_mib is not _ORIG_READ_PGID_FOOTPRINT_MIB
+            or read_pid_footprint_mib is not _ORIG_READ_PID_FOOTPRINT_MIB
+            or read_pid_lifetime_max_footprint_mib is not _ORIG_READ_PID_LIFETIME_MAX_MIB
+        ):
+            pgid_pids = set(list_pgid_pids(self._pgid))
+            total = read_pgid_footprint_mib(self._pgid)
+            detached_pids, detached_pgids = self._refresh_detached_descendants()
+            extra_pids: set[int] = set(detached_pids.keys())
+            for dpg in detached_pgids:
+                extra_pids.update(list_pgid_pids(dpg))
+            for pid in extra_pids - pgid_pids:
+                fp = read_pid_footprint_mib(pid)
+                if fp is not None and fp > 0.0:
+                    total += fp
+            all_pids = pgid_pids | extra_pids
+            if include_leader and self._pid > 1:
+                all_pids.add(self._pid)
+            live_lmax_sum = 0.0
+            local_max = 0.0
+            for pid in sorted(all_pids):
+                if pid <= 1 or pid == self_pid:
+                    continue
+                lmax = read_pid_lifetime_max_footprint_mib(pid)
+                if lmax is not None and lmax > 0.0:
+                    live_lmax_sum += lmax
+                    if lmax > local_max:
+                        local_max = lmax
+            with self._state_lock:
+                if local_max > self._max_proc_lifetime_max_mib:
+                    self._max_proc_lifetime_max_mib = local_max
+                max_proc_out = self._max_proc_lifetime_max_mib
+            return total, max(total, live_lmax_sum), max_proc_out
+
+        with self._state_lock:
+            prev_detached_pids = dict(self._detached_pid_pgid)
+            prev_detached_starts = dict(self._detached_pid_start)
+
+        if (
+            sys.platform.startswith("linux")
+            and list_pgid_pids is _ORIG_LIST_PGID_PIDS
+            and list_descendant_tree is _ORIG_LIST_DESCENDANT_TREE
+        ):
+            linux_snap = _snapshot_procfs_pid_tree()
+            pgid_pids = set(linux_snap[1].get(self._pgid, ()))
+            detached_pids, detached_pgids, tree_pids = self._refresh_detached_descendants_full(
+                procfs_snapshot=linux_snap
+            )
+            tree_pid_set = set(tree_pids)
+            live_pids: set[int] = set(pgid_pids) | tree_pid_set | set(detached_pids.keys())
+            for dpg in detached_pgids:
+                live_pids.update(linux_snap[1].get(dpg, ()))
+        else:
+            pgid_pids = set(list_pgid_pids(self._pgid))
+            detached_pids, detached_pgids, tree_pids = self._refresh_detached_descendants_full()
+            tree_pid_set = set(tree_pids)
+            live_pids = set(pgid_pids) | tree_pid_set | set(detached_pids.keys())
+            for dpg in detached_pgids:
+                live_pids.update(list_pgid_pids(dpg))
+        if include_leader and self._pid > 1:
+            live_pids.add(self._pid)
+
+        prev_only_pids = {
+            pid
+            for pid in prev_detached_pids
+            if pid not in live_pids and prev_detached_starts.get(pid, 0) > 0
+        }
+
+        probed: list[tuple[int, int, float, float]] = []
+        recycled_pids: set[int] = set()
+        new_detached_starts: dict[int, int] = {}
+
+        for pid in sorted(live_pids | prev_only_pids):
+            if pid <= 1 or pid == self_pid:
+                continue
+            sample = read_pid_footprint_sample(pid)
+            if sample is None:
+                continue
+            start_key, cur_mib, lmax_mib = sample
+            prev_start = prev_detached_starts.get(pid, 0)
+            if pid in prev_only_pids:
+                if prev_start <= 0 or start_key != prev_start:
+                    continue
+            elif (
+                prev_start > 0
+                and start_key > 0
+                and start_key != prev_start
+                and pid not in tree_pid_set
+                and pid not in pgid_pids
+            ):
+                # PID was recycled after the tracked detached process exited (e.g. unrelated setsid()).
+                recycled_pids.add(pid)
+                continue
+
+            if pid in detached_pids and start_key > 0:
+                new_detached_starts[pid] = start_key
+            probed.append((pid, start_key, cur_mib, lmax_mib))
+
+        inst_sum = 0.0
+        live_lmax_sum = 0.0
+        active_keys: set[tuple[int, int]] = set()
+        with self._state_lock:
+            for pid in recycled_pids:
+                old_pg = self._detached_pid_pgid.pop(pid, None)
+                self._detached_pid_start.pop(pid, None)
+                if old_pg is not None and (
+                    old_pg == pid or old_pg not in self._detached_pid_pgid.values()
+                ):
+                    self._detached_pgids.discard(old_pg)
+            for pid, start_key, cur_mib, lmax_mib in probed:
+                key = (pid, start_key)
+                eff_lmax = max(self._proc_lifetime_max_mib.get(key, 0.0), lmax_mib, cur_mib)
+                self._proc_lifetime_max_mib[key] = eff_lmax
+                if eff_lmax > self._max_proc_lifetime_max_mib:
+                    self._max_proc_lifetime_max_mib = eff_lmax
+                if pid in live_pids:
+                    active_keys.add(key)
+                    inst_sum += cur_mib
+                    live_lmax_sum += eff_lmax
+            for pid, st in new_detached_starts.items():
+                if pid in self._detached_pid_pgid:
+                    self._detached_pid_start[pid] = st
+            if len(self._proc_lifetime_max_mib) > 4096:
+                self._proc_lifetime_max_mib = {
+                    k: v for k, v in self._proc_lifetime_max_mib.items() if k in active_keys
+                }
+            max_proc_out = self._max_proc_lifetime_max_mib
+
+        return inst_sum, max(inst_sum, live_lmax_sum), max_proc_out
 
     def _read_tree_footprint_mib(self) -> float:
-        """Sum physical footprint across ``self._pgid`` plus any live detached descendants."""
-        pgid_pids = set(list_pgid_pids(self._pgid))
-        total = read_pgid_footprint_mib(self._pgid)
-        detached_pids, detached_pgids = self._refresh_detached_descendants()
-        extra_pids: set[int] = set(detached_pids.keys())
-        for dpg in detached_pgids:
-            extra_pids.update(list_pgid_pids(dpg))
-        for pid in extra_pids - pgid_pids:
-            fp = read_pid_footprint_mib(pid)
-            if fp is not None and fp > 0.0:
-                total += fp
-        return total
+        """Sum instantaneous physical footprint across ``self._pgid`` plus live detached descendants."""
+        inst_mib, _live_lmax_mib, _max_proc_mib = self._sample_tree_footprint_mib()
+        return inst_mib
 
     def _has_live_descendants(self) -> bool:
         if list_pgid_pids(self._pgid):
@@ -1386,6 +2256,10 @@ class RunningProcessHandle:
 
     def _terminate_pgid_completely(self, grace_sec: float) -> None:
         """Send SIGCONT+SIGTERM -> grace -> SIGKILL across ``self._pgid`` AND detached descendants."""
+        # Never send SIGUSR2 before SIGTERM to a GPU-paused child: waking it into
+        # sitecustomize.py's finally: block would restore wired limits or touch the GPU
+        # while another job holds the GPU flock. SIGTERM terminates it directly.
+
         # Snapshot full descendant tree BEFORE signaling parent so start_new_session grandchildren
         # cannot escape via reparenting to PID 1.
         detached_pids, detached_pgids = self._refresh_detached_descendants()
@@ -1432,8 +2306,14 @@ class RunningProcessHandle:
         )
 
     def _stop_caffeinate(self) -> None:
+        assertion = self._power_assertion
+        if assertion is not None:
+            try:
+                assertion.release()
+            except Exception:
+                pass
         caff = self._caffeinate_proc
-        if caff is None:
+        if caff is None or isinstance(caff, DarwinPowerAssertion):
             return
         try:
             if caff.poll() is None:
@@ -1455,31 +2335,91 @@ class RunningProcessHandle:
             if self._effective_mem_limit_gb is not None
             else None
         )
-        timeout_deadline = (
-            self._started_mono + self._spec.timeout_sec
-            if self._spec.timeout_sec is not None
-            else None
-        )
         next_watchdog_mono = self._started_mono + min(0.05, self._spec.watchdog_interval_sec)
 
         peak_mib = 0.0
+        peak_inst_mib = 0.0
+        max_proc_lmax_mib = 0.0
         end_mib = 0.0
         termination_trigger: str | None = None
         failure_reason: str | None = None
         exit_code: int | None = None
 
+        def _record_tree_sample(*, include_leader: bool = True) -> float:
+            nonlocal peak_mib, peak_inst_mib, max_proc_lmax_mib
+            inst_mib, live_lmax_mib, max_proc_mib = self._sample_tree_footprint_mib(
+                include_leader=include_leader
+            )
+            if inst_mib > peak_inst_mib:
+                peak_inst_mib = inst_mib
+            if max_proc_mib > max_proc_lmax_mib:
+                max_proc_lmax_mib = max_proc_mib
+            candidate = max(inst_mib, live_lmax_mib, max_proc_mib)
+            if candidate > peak_mib:
+                peak_mib = candidate
+            return inst_mib
+
+        kq: Any = None
+        proc_exit_pending = False
+        if (
+            sys.platform == "darwin"
+            and hasattr(select, "kqueue")
+            and hasattr(select, "KQ_FILTER_PROC")
+            and hasattr(select, "KQ_NOTE_EXIT")
+        ):
+            try:
+                kq = select.kqueue()
+                changes: list[Any] = []
+                with self._wake_pipe_lock:
+                    wake_r_fd = self._wake_r
+                if wake_r_fd >= 0:
+                    changes.append(
+                        select.kevent(
+                            wake_r_fd,
+                            filter=select.KQ_FILTER_READ,
+                            flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                        )
+                    )
+                proc_ev = select.kevent(
+                    self._pid,
+                    filter=select.KQ_FILTER_PROC,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_ONESHOT,
+                    fflags=select.KQ_NOTE_EXIT,
+                )
+                try:
+                    kq.control([*changes, proc_ev], 0, 0)
+                except OSError as exc:
+                    if exc.errno == errno.ESRCH:
+                        # Child already exited before registration; cap poll slice until SZOMB
+                        # and keep wake pipe registered if available.
+                        proc_exit_pending = True
+                        if changes:
+                            try:
+                                kq.control(changes, 0, 0)
+                            except OSError:
+                                kq.close()
+                                kq = None
+                        else:
+                            kq.close()
+                            kq = None
+                    else:
+                        kq.close()
+                        kq = None
+            except Exception:
+                if kq is not None:
+                    try:
+                        kq.close()
+                    except Exception:
+                        pass
+                kq = None
+
         try:
             # 1. Monitor loop: child exit, cancellation, wall timeout, and PGID memory watchdog.
             while True:
                 if _peek_child_exited(self._proc):
-                    # Capture pre-reap lifetime max footprint on Darwin zombie before poll() reaps it.
-                    z_max = read_pid_lifetime_max_footprint_mib(self._pid)
-                    if z_max is not None and z_max > peak_mib:
-                        peak_mib = z_max
-                    fp_mib = read_pgid_footprint_mib(self._pgid)
-                    end_mib = fp_mib
-                    if fp_mib > peak_mib:
-                        peak_mib = fp_mib
+                    # Capture pre-reap lifetime max across the entire tracked tree (leader zombie,
+                    # PGID peers, and surviving/exiting detached descendants) before poll() reaps it.
+                    end_mib = _record_tree_sample(include_leader=True)
                     with self._state_lock:
                         self._terminating = True
                     polled = self._proc.poll()
@@ -1504,12 +2444,19 @@ class RunningProcessHandle:
                     break
 
                 now_mono = self._monotonic()
-                if timeout_deadline is not None and now_mono >= timeout_deadline:
-                    with self._state_lock:
+                with self._state_lock:
+                    timeout_deadline = self._timeout_deadline
+                    is_gpu_paused_now = bool(self._spec.gpu_pausable and self._paused)
+                    if (
+                        timeout_deadline is not None
+                        and not is_gpu_paused_now
+                        and now_mono >= timeout_deadline
+                    ):
                         self._terminating = True
                         self._close_active_pause_locked(now_mono, mark_paused_at_exit=True)
-                    termination_trigger = "timed_out"
-                    failure_reason = "timed_out"
+                        termination_trigger = "timed_out"
+                        failure_reason = "timed_out"
+                if termination_trigger == "timed_out":
                     break
 
                 stall_deadline: float | None = None
@@ -1530,11 +2477,14 @@ class RunningProcessHandle:
                     if termination_trigger == "stall_timeout":
                         break
 
-                if now_mono >= next_watchdog_mono:
-                    fp_mib = self._read_tree_footprint_mib()
+                force_watchdog = self._watchdog_now_event.is_set()
+                if force_watchdog:
+                    self._watchdog_now_event.clear()
+                if force_watchdog or now_mono >= next_watchdog_mono:
+                    fp_mib = _record_tree_sample(include_leader=True)
+                    with self._state_lock:
+                        self._watchdog_runs += 1
                     end_mib = fp_mib
-                    if fp_mib > peak_mib:
-                        peak_mib = fp_mib
                     next_watchdog_mono = now_mono + self._spec.watchdog_interval_sec
                     if mem_limit_mib is not None and fp_mib > mem_limit_mib:
                         with self._state_lock:
@@ -1544,12 +2494,56 @@ class RunningProcessHandle:
                         failure_reason = "mem_limit_exceeded"
                         break
 
-                sleep_s = min(_POLL_SLICE_SEC, max(0.005, next_watchdog_mono - self._monotonic()))
-                if timeout_deadline is not None:
-                    sleep_s = min(sleep_s, max(0.0, timeout_deadline - self._monotonic()))
+                if self._cancel_event.is_set() or self._watchdog_now_event.is_set():
+                    continue
+
+                now_after = self._monotonic()
+                if kq is not None and self._monotonic_fn is None:
+                    sleep_s = max(0.0, next_watchdog_mono - now_after)
+                else:
+                    sleep_s = min(_POLL_SLICE_SEC, max(0.005, next_watchdog_mono - now_after))
+                if proc_exit_pending:
+                    sleep_s = min(sleep_s, _TEARDOWN_POLL_SEC)
+                if timeout_deadline is not None and not is_gpu_paused_now:
+                    sleep_s = min(sleep_s, max(0.0, timeout_deadline - now_after))
                 if stall_deadline is not None:
-                    sleep_s = min(sleep_s, max(0.0, stall_deadline - self._monotonic()))
-                self._cancel_event.wait(timeout=sleep_s)
+                    sleep_s = min(sleep_s, max(0.0, stall_deadline - now_after))
+                if sleep_s <= 0.0:
+                    continue
+
+                if kq is not None:
+                    try:
+                        events = kq.control(None, 4, sleep_s)
+                    except InterruptedError:
+                        events = []
+                    except OSError:
+                        try:
+                            kq.close()
+                        except Exception:
+                            pass
+                        kq = None
+                        events = []
+                    for ev in events:
+                        if ev.filter == select.KQ_FILTER_READ:
+                            self._drain_wake_pipe()
+                        elif ev.filter == select.KQ_FILTER_PROC:
+                            proc_exit_pending = True
+                else:
+                    with self._wake_pipe_lock:
+                        w_rfd = self._wake_r
+                    if w_rfd >= 0:
+                        try:
+                            with selectors.DefaultSelector() as sel:
+                                sel.register(w_rfd, selectors.EVENT_READ)
+                                ready = sel.select(timeout=sleep_s)
+                            if ready:
+                                self._drain_wake_pipe()
+                        except InterruptedError:
+                            pass
+                        except (OSError, ValueError):
+                            self._cancel_event.wait(timeout=sleep_s)
+                    else:
+                        self._cancel_event.wait(timeout=sleep_s)
 
             # Lock out concurrent pause/resume/demote/promote before teardown or lock release.
             with self._state_lock:
@@ -1557,9 +2551,7 @@ class RunningProcessHandle:
 
             # 2. Teardown: kill full PGID and detached descendants before releasing locks.
             if termination_trigger is not None:
-                fp_before_kill = self._read_tree_footprint_mib()
-                if fp_before_kill > peak_mib:
-                    peak_mib = fp_before_kill
+                fp_before_kill = _record_tree_sample(include_leader=True)
                 if fp_before_kill > 0.0:
                     end_mib = fp_before_kill
                 if not self._protected:
@@ -1577,6 +2569,7 @@ class RunningProcessHandle:
 
                 # Guarantee zero orphan grandchildren survive leader exit before lock release (K1 / fs-917e).
                 if not self._protected and self._has_live_descendants():
+                    _record_tree_sample(include_leader=False)
                     orphan_grace = (
                         self._spec.kill_grace_sec
                         if termination_trigger == "mem_limit_exceeded"
@@ -1604,13 +2597,31 @@ class RunningProcessHandle:
                 if exit_code is None:
                     exit_code = self._proc.poll()
             self._stop_caffeinate()
+            if kq is not None:
+                try:
+                    kq.close()
+                except Exception:
+                    pass
+                kq = None
+            self._close_wake_pipe()
+            self._close_pause_fifo()
+            before_flush = getattr(self._spec, "on_before_log_flush", None)
+            if callable(before_flush):
+                try:
+                    before_flush()
+                except Exception:
+                    pass
             self._log_writer.join(timeout=5.0)
             try:
                 self._placement.release_plan(self._plan)
             except Exception:
                 pass
             if self._lock_guard is not None:
-                self._lock_guard.release()
+                if self._spec.gpu_pausable:
+                    with self._policy_lock:
+                        self._lock_guard.release()
+                else:
+                    self._lock_guard.release()
 
             finished_at = self._now()
             finish_mono = self._monotonic()
@@ -1661,6 +2672,8 @@ class RunningProcessHandle:
                     duration_s=duration_s,
                     peak_pgrp_footprint_mib=round(peak_mib, 3),
                     end_pgrp_footprint_mib=round(end_mib, 3),
+                    peak_inst_pgrp_footprint_mib=round(peak_inst_mib, 3),
+                    max_proc_lifetime_max_footprint_mib=round(max_proc_lmax_mib, 3),
                     placement_tier=self._plan.effective_tier,
                     placement_warnings=list(self._plan.warnings),
                     legacy_lock_path=(
@@ -1753,6 +2766,11 @@ class JobExecutor:
         log_writer: CappedLogWriter | None = None
         log_started = False
         caffeinate_proc: subprocess.Popen[bytes] | None = None
+        power_assertion: DarwinPowerAssertion | None = None
+        pause_fifo_dir: str | None = None
+        pause_fifo_path: str | None = None
+        pause_fifo_r_fd: int = -1
+        pause_fifo_w_fd: int = -1
         try:
             # 2. Plan OS placement (core tier / Linux disjoint core set / thread env vars).
             plan = self._placement.plan(placement_req)
@@ -1764,6 +2782,7 @@ class JobExecutor:
             if spec.sync_mode == "bundle" and spec.python_mode != "none" and spec.cwd:
                 from fast_worker.sync import resolve_bundle_execution
 
+                bundle_warnings: list[str] = []
                 resolved_cmd, resolved_spec_env = resolve_bundle_execution(
                     resolved_cmd,
                     resolved_spec_env,
@@ -1772,7 +2791,10 @@ class JobExecutor:
                     python_mode=spec.python_mode,
                     base_repo_dir=spec.base_repo_dir,
                     base_env=base_env_for_child,
+                    warnings_out=bundle_warnings,
                 )
+                if bundle_warnings:
+                    plan.warnings.extend(bundle_warnings)
 
             child_env = build_child_env(
                 placement_req,
@@ -1796,15 +2818,61 @@ class JobExecutor:
             if lock_guard is not None:
                 lock_guard.prepare_child_proof(child_env, spec.job_id)
 
+            # Cooperative MLX GPU pause FIFO & sitecustomize hook injection.
+            if spec.gpu_pausable:
+                from fast_worker._mlx_pause_hook import get_mlx_pause_hook_dir
+
+                raw_tmp = os.environ.get("TMPDIR") or (
+                    "/private/tmp" if sys.platform == "darwin" else tempfile.gettempdir()
+                )
+                fifo_parent = raw_tmp if os.path.isdir(raw_tmp) else tempfile.gettempdir()
+                safe_jid = _SAFE_FIFO_SLUG_RE.sub("_", spec.job_id).strip("_")[:48] or "job"
+                pause_fifo_dir = tempfile.mkdtemp(
+                    prefix=f"fw_gpupause_{safe_jid}_",
+                    dir=fifo_parent,
+                )
+                os.chmod(pause_fifo_dir, 0o700)
+                pause_fifo_path = os.path.join(pause_fifo_dir, "ctrl.fifo")
+                os.mkfifo(pause_fifo_path, 0o600)
+                cloexec = getattr(os, "O_CLOEXEC", 0)
+                # Open read end BEFORE spawn so child's O_WRONLY|O_NONBLOCK open always succeeds;
+                # keep a parent-side non-blocking write FD open (O_CLOEXEC) so repeated child
+                # open/write/close cycles never trigger sticky EOF on the reader FD.
+                pause_fifo_r_fd = os.open(pause_fifo_path, os.O_RDONLY | os.O_NONBLOCK | cloexec)
+                pause_fifo_w_fd = os.open(pause_fifo_path, os.O_WRONLY | os.O_NONBLOCK | cloexec)
+
+                hook_dir = str(get_mlx_pause_hook_dir())
+                hook_dir_real = os.path.realpath(hook_dir)
+                child_env["FAST_WORKER_MLX_PAUSE"] = "1"
+                child_env["FAST_WORKER_PAUSE_FIFO"] = pause_fifo_path
+                existing_pp = child_env.get("PYTHONPATH", "")
+                if existing_pp:
+                    pp_parts = [
+                        p
+                        for p in existing_pp.split(os.pathsep)
+                        if p and p != hook_dir and os.path.realpath(p) != hook_dir_real
+                    ]
+                    child_env["PYTHONPATH"] = os.pathsep.join([hook_dir, *pp_parts])
+                else:
+                    child_env["PYTHONPATH"] = hook_dir
+            else:
+                if "FAST_WORKER_MLX_PAUSE" not in resolved_spec_env:
+                    child_env.pop("FAST_WORKER_MLX_PAUSE", None)
+                if "FAST_WORKER_PAUSE_FIFO" not in resolved_spec_env:
+                    child_env.pop("FAST_WORKER_PAUSE_FIFO", None)
+
             full_cmd = [*plan.argv_prefix, *resolved_cmd]
             keep_fds = tuple(fd for fd in (control_fd, lease_fd) if fd is not None)
-            bootstrap_argv = _build_bootstrap_argv(
-                full_cmd,
-                cwd=spec.cwd,
-                affinity=plan.preexec_affinity,
-                nice=plan.preexec_nice,
-                keep_fds=keep_fds,
-            )
+            effective_io_class = getattr(plan, "io_class", None) or placement_req.io_class
+            bootstrap_kwargs: dict[str, Any] = {
+                "cwd": spec.cwd,
+                "affinity": plan.preexec_affinity,
+                "nice": plan.preexec_nice,
+                "keep_fds": keep_fds,
+            }
+            if effective_io_class == "idle" and sys.platform == "darwin":
+                bootstrap_kwargs["io_class"] = "idle"
+            bootstrap_argv = _build_bootstrap_argv(full_cmd, **bootstrap_kwargs)
             effective_launch_timeout = (
                 self._default_launch_timeout_sec
                 if self._default_launch_timeout_sec is not None
@@ -1857,19 +2925,29 @@ class JobExecutor:
             log_writer.start(proc.stdout)
             log_started = True
 
-            if plan.prevent_sleep and sys.platform == "darwin":
-                caff_bin = shutil.which("caffeinate")
-                if caff_bin:
-                    try:
-                        caffeinate_proc = subprocess.Popen(
-                            [caff_bin, "-i", "-w", str(proc.pid)],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            close_fds=True,
-                        )
-                    except OSError:
-                        caffeinate_proc = None
+            want_prevent_sleep = (
+                sys.platform == "darwin"
+                and not isinstance(self._placement, NoopPlacement)
+                and (plan.prevent_sleep or spec.placement.prevent_sleep)
+            )
+            if want_prevent_sleep:
+                if os.environ.get("FAST_WORKER_USE_CAFFEINATE") != "1":
+                    cand_assertion = DarwinPowerAssertion()
+                    if cand_assertion.acquire(f"fast-worker:{spec.job_id}"):
+                        power_assertion = cand_assertion
+                if power_assertion is None:
+                    caff_bin = shutil.which("caffeinate")
+                    if caff_bin:
+                        try:
+                            caffeinate_proc = subprocess.Popen(
+                                [caff_bin, "-i", "-w", str(proc.pid)],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                close_fds=True,
+                            )
+                        except OSError:
+                            caffeinate_proc = None
 
             return RunningProcessHandle(
                 spec=spec,
@@ -1880,6 +2958,11 @@ class JobExecutor:
                 protected=lease_fd is not None,
                 log_writer=log_writer,
                 caffeinate_proc=caffeinate_proc,
+                power_assertion=power_assertion,
+                pause_fifo_path=pause_fifo_path,
+                pause_fifo_dir=pause_fifo_dir,
+                pause_fifo_r_fd=pause_fifo_r_fd,
+                pause_fifo_w_fd=pause_fifo_w_fd,
                 started_at=started_at,
                 started_mono=started_mono,
                 effective_mem_limit_gb=effective_mem_limit_gb,
@@ -1899,11 +2982,32 @@ class JobExecutor:
                     _force_kill_and_reap_pgid(proc, int(proc.pid), wait_sec=_SIGKILL_WAIT_SEC)
                 except Exception:
                     pass
+            if power_assertion is not None:
+                try:
+                    power_assertion.release()
+                except Exception:
+                    pass
             if caffeinate_proc is not None:
                 try:
                     caffeinate_proc.kill()
                     caffeinate_proc.wait(timeout=1.0)
                 except Exception:
+                    pass
+            for _fd in (pause_fifo_r_fd, pause_fifo_w_fd):
+                if _fd >= 0:
+                    try:
+                        os.close(_fd)
+                    except OSError:
+                        pass
+            if pause_fifo_path:
+                try:
+                    os.unlink(pause_fifo_path)
+                except OSError:
+                    pass
+            if pause_fifo_dir:
+                try:
+                    os.rmdir(pause_fifo_dir)
+                except OSError:
                     pass
             if log_started and log_writer is not None:
                 try:
@@ -1980,6 +3084,7 @@ __all__ = [
     "DEFAULT_LIVENESS_THROTTLE_SEC",
     "DEFAULT_MAX_LOG_BYTES",
     "DEFAULT_WATCHDOG_INTERVAL_SEC",
+    "DarwinPowerAssertion",
     "ExecutionReceipt",
     "ExecutionSpec",
     "JobExecutor",
@@ -1987,6 +3092,8 @@ __all__ = [
     "RunningProcessHandle",
     "VALID_RECEIPT_STATES",
     "execute_job",
+    "kIOPMAssertionLevelOn",
+    "kIOPMAssertionTypePreventUserIdleSystemSleep",
     "launch_job",
     "read_pgid_footprint_mib",
 ]

@@ -51,6 +51,7 @@ from fast_shared.bench import (
     get_unified_memory_footprint,
     read_process_rusage_v6,
 )
+from fast_shared.io_hygiene import DarwinMemoryPressureWatcher
 
 LifecycleState = Literal["UNLOADED", "STARTING", "READY", "EVICTING", "CLOSED"]
 
@@ -529,6 +530,7 @@ class SubprocessIdleEngineManager:
         before_spawn_hook: Callable[[SubprocessIdleEngineManager], None] | None = None,
         after_spawn_hook: Callable[[SubprocessIdleEngineManager, bool], None] | None = None,
         supports_multimodal: bool = False,
+        evict_on_memory_pressure: bool = True,
     ) -> None:
         if not isinstance(factory, str) or ":" not in factory.strip():
             raise ValueError(f"factory must be a 'module.path:qualname' string, got {factory!r}")
@@ -586,6 +588,7 @@ class SubprocessIdleEngineManager:
         self._before_spawn_hook: Callable[[SubprocessIdleEngineManager], None] | None = before_spawn_hook
         self._after_spawn_hook: Callable[[SubprocessIdleEngineManager, bool], None] | None = after_spawn_hook
         self.supports_multimodal: bool = bool(supports_multimodal)
+        self._evict_on_memory_pressure: bool = bool(evict_on_memory_pressure)
 
         self.ane_available: bool = False
         self.default_mode: str = "gpu"
@@ -612,6 +615,8 @@ class SubprocessIdleEngineManager:
         self._last_activity_epoch: float = time.time()
         self._spawn_count: int = 0
         self._evict_count: int = 0
+        self._pressure_evictions: int = 0
+        self._last_pressure_level: str | None = None
         self._crash_count: int = 0
         self._single_flight_waiters_total: int = 0
         self._last_spawn_sec: float | None = None
@@ -619,6 +624,8 @@ class SubprocessIdleEngineManager:
         self._last_worker_mem: dict[str, float] | None = None
         self._last_evict_parent_mem: dict[str, float] | None = None
         self._closed: bool = False
+        self._pressure_watcher: DarwinMemoryPressureWatcher | None = None
+        self._pressure_watcher_finalizer: weakref.finalize | None = None
 
         self._atexit_cb: Callable[[], None] | None = None
         if register_atexit:
@@ -647,6 +654,25 @@ class SubprocessIdleEngineManager:
         if preload:
             handle = self._acquire_worker_lease()
             self._release_worker_lease(handle)
+
+        if self._evict_on_memory_pressure and sys.platform == "darwin":
+            mgr_ref = weakref.ref(self)
+            watcher_box: list[DarwinMemoryPressureWatcher | None] = [None]
+
+            def _weak_on_pressure(level: str) -> None:
+                mgr = mgr_ref()
+                if mgr is None:
+                    w = watcher_box[0]
+                    if w is not None:
+                        w.stop()
+                    return
+                mgr._handle_memory_pressure(level)
+
+            watcher = DarwinMemoryPressureWatcher(_weak_on_pressure)
+            watcher_box[0] = watcher
+            if watcher.start():
+                self._pressure_watcher = watcher
+                self._pressure_watcher_finalizer = weakref.finalize(self, watcher.stop)
 
     @property
     def model_name(self) -> str:
@@ -699,6 +725,16 @@ class SubprocessIdleEngineManager:
     def evict_count(self) -> int:
         with self._lock:
             return self._evict_count
+
+    @property
+    def pressure_evictions(self) -> int:
+        with self._lock:
+            return self._pressure_evictions
+
+    @property
+    def last_pressure_level(self) -> str | None:
+        with self._lock:
+            return self._last_pressure_level
 
     @property
     def crash_count(self) -> int:
@@ -758,6 +794,12 @@ class SubprocessIdleEngineManager:
                 "expires_at_epoch": expires_at_epoch,
                 "spawn_count": self._spawn_count,
                 "evict_count": self._evict_count,
+                "pressure_evictions": self._pressure_evictions,
+                "last_pressure_level": self._last_pressure_level,
+                "evict_on_memory_pressure": self._evict_on_memory_pressure,
+                "memory_pressure_watcher_active": bool(
+                    self._pressure_watcher is not None and self._pressure_watcher.is_running
+                ),
                 "crash_count": self._crash_count,
                 "single_flight_waiters_total": self._single_flight_waiters_total,
                 "last_spawn_sec": self._last_spawn_sec,
@@ -1945,6 +1987,49 @@ class SubprocessIdleEngineManager:
     # Idle eviction & shutdown
     # ------------------------------------------------------------------
 
+    def _finish_idle_eviction(self, handle: _WorkerHandle, *, pressure_eviction: bool = False) -> bool:
+        t0 = time.perf_counter()
+        try:
+            self._terminate_worker(handle, graceful=True)
+        finally:
+            evict_sec = round(time.perf_counter() - t0, 4)
+            try:
+                parent_mem: dict[str, float] | None = _snapshot_mem_mb()
+            except Exception:
+                parent_mem = None
+            with self._cv:
+                self._evict_count += 1
+                if pressure_eviction:
+                    self._pressure_evictions += 1
+                self._last_evict_sec = evict_sec
+                self._last_evict_parent_mem = parent_mem
+                self._state = "CLOSED" if self._closed else "UNLOADED"
+                self._cv.notify_all()
+                reaped_cleanly = self._reaping_pid is None
+        return reaped_cleanly
+
+    def _handle_memory_pressure(self, level: str) -> bool:
+        """Immediately evict an idle READY worker on OS memory pressure without disrupting in-flight work."""
+        norm_level = str(level or "").strip().lower()
+        if norm_level not in ("warning", "critical"):
+            return False
+        handle_to_evict: _WorkerHandle | None = None
+        with self._cv:
+            if self._closed:
+                return False
+            self._last_pressure_level = norm_level
+            if (
+                self._state != "READY"
+                or self._worker is None
+                or self._active_requests > 0
+                or self._clearing_prefix_cache
+            ):
+                return False
+            handle_to_evict = self._detach_worker_locked()
+            self._cv.notify_all()
+
+        return self._finish_idle_eviction(handle_to_evict, pressure_eviction=True)
+
     def evict_now(self, *, wait_if_busy: bool = False, timeout: float | None = None) -> bool:
         """Evict the live worker subprocess immediately when idle (or after active requests drain)."""
         deadline = (self._clock() + float(timeout)) if timeout is not None else None
@@ -1967,18 +2052,7 @@ class SubprocessIdleEngineManager:
                 else:
                     self._cv.wait()
 
-        t0 = time.perf_counter()
-        self._terminate_worker(handle_to_evict, graceful=True)
-        evict_sec = round(time.perf_counter() - t0, 4)
-        parent_mem = _snapshot_mem_mb()
-
-        with self._cv:
-            self._evict_count += 1
-            self._last_evict_sec = evict_sec
-            self._last_evict_parent_mem = parent_mem
-            self._state = "CLOSED" if self._closed else "UNLOADED"
-            self._cv.notify_all()
-            return self._reaping_pid is None
+        return self._finish_idle_eviction(handle_to_evict, pressure_eviction=False)
 
     def _watchdog_loop(self) -> None:
         while True:
@@ -2000,19 +2074,10 @@ class SubprocessIdleEngineManager:
                 handle_to_evict = self._detach_worker_locked()
 
             if handle_to_evict is not None:
-                t0 = time.perf_counter()
-                self._terminate_worker(handle_to_evict, graceful=True)
-                evict_sec = round(time.perf_counter() - t0, 4)
-                parent_mem = _snapshot_mem_mb()
-                with self._cv:
-                    self._evict_count += 1
-                    self._last_evict_sec = evict_sec
-                    self._last_evict_parent_mem = parent_mem
-                    self._state = "CLOSED" if self._closed else "UNLOADED"
-                    self._cv.notify_all()
+                self._finish_idle_eviction(handle_to_evict, pressure_eviction=False)
 
     def close(self, *, timeout: float = 5.0) -> None:
-        """Stop the watchdog and cleanly terminate/reap any live worker subprocess (idempotent)."""
+        """Stop the watchdog, pressure watcher, and cleanly terminate/reap any live worker subprocess (idempotent)."""
         cb = self._atexit_cb
         self._atexit_cb = None
         if cb is not None:
@@ -2022,13 +2087,29 @@ class SubprocessIdleEngineManager:
                 pass
 
         handle_to_stop: _WorkerHandle | None = None
+        watcher_to_stop: DarwinMemoryPressureWatcher | None = None
+        finalizer_to_detach: weakref.finalize | None = None
         with self._cv:
+            watcher_to_stop = self._pressure_watcher
+            self._pressure_watcher = None
+            finalizer_to_detach = self._pressure_watcher_finalizer
+            self._pressure_watcher_finalizer = None
             if self._closed:
-                return
-            self._closed = True
-            if self._worker is not None and self._state != "EVICTING":
-                handle_to_stop = self._detach_worker_locked()
-            self._cv.notify_all()
+                already_closed = True
+            else:
+                already_closed = False
+                self._closed = True
+                if self._worker is not None and self._state != "EVICTING":
+                    handle_to_stop = self._detach_worker_locked()
+                self._cv.notify_all()
+
+        if finalizer_to_detach is not None:
+            finalizer_to_detach.detach()
+
+        if already_closed:
+            if watcher_to_stop is not None:
+                watcher_to_stop.stop(timeout=timeout)
+            return
 
         if handle_to_stop is not None:
             self._terminate_worker(handle_to_stop, graceful=(self._active_requests == 0))
@@ -2041,6 +2122,9 @@ class SubprocessIdleEngineManager:
                 if self._state != "EVICTING":
                     self._state = "CLOSED"
                 self._cv.notify_all()
+
+        if watcher_to_stop is not None:
+            watcher_to_stop.stop(timeout=timeout)
 
         if self._watchdog_thread is not None:
             self._watchdog_thread.join(timeout=timeout)

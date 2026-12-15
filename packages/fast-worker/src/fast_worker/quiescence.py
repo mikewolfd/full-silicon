@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import math
 import os
 import re
-from collections.abc import Collection, Sequence
+import time
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -83,7 +85,6 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
         "metal",
         "metallib",
         "mtlcompilerservice",
-        "anecompilerservice",
         "ld",
         "rustc",
         "cc1",
@@ -92,6 +93,7 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
 )
 
 _METAL_XPC_COMPILER_BINS = frozenset({"mtlcompilerservice"})
+_ANE_XPC_COMPILER_BINS = frozenset({"anecompilerservice"})
 
 _HEAVY_PYTHON_ML_RSS_MIB: float = 1024.0  # 1 GiB
 _HEAVY_PYTHON_ML_TOKENS: tuple[str, ...] = (
@@ -115,6 +117,15 @@ def _is_metal_xpc_compiler_process(low: str, cmd_base: str) -> bool:
     )
 
 
+def _is_ane_compiler_process(low: str, cmd_base: str) -> bool:
+    """Return True for macOS Apple Neural Engine XPC compiler daemons (case-insensitive)."""
+    return (
+        cmd_base in _ANE_XPC_COMPILER_BINS
+        or "/anecompilerservice.xpc/" in low
+        or cmd_base.startswith("anecompilerservice")
+    )
+
+
 _ELECTRON_IDE_BINS = frozenset(
     {
         "code",
@@ -124,6 +135,102 @@ _ELECTRON_IDE_BINS = frozenset(
         "electron",
     }
 )
+
+
+_LANG_SERVER_INTERPRETERS = frozenset(
+    {
+        "python",
+        "python3",
+        "node",
+        "nodejs",
+        "deno",
+        "bun",
+        "ruby",
+        "java",
+        "perl",
+        "sh",
+        "bash",
+        "zsh",
+    }
+)
+_LANG_SERVER_VALUE_FLAGS = frozenset(
+    {
+        "-W",
+        "-X",
+        "-r",
+        "--require",
+        "-cp",
+        "-classpath",
+        "--class-path",
+        "--loader",
+        "--import",
+        "--module-path",
+        "--conditions",
+    }
+)
+
+
+def _has_language_server_token(text: str) -> bool:
+    low = text.lower()
+    return "language_server" in low or "language-server" in low
+
+
+def _is_language_server_process(cmd: str, cmd_base: str) -> bool:
+    """Return True when ``cmd_base`` or the first script/module token is a language server.
+
+    Avoids matching arbitrary CLI arguments such as ``python3 train.py --workdir /repo/language-server``.
+    """
+    if _has_language_server_token(cmd_base):
+        return True
+    tokens = cmd.split()
+    if not tokens:
+        return False
+    idx = 0
+    base = os.path.basename(tokens[0]).lower()
+    while base == "env" and idx + 1 < len(tokens):
+        idx += 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok == "-u":
+                idx += 2
+                continue
+            if tok.startswith("-") or ("=" in tok and not tok.startswith("/")):
+                idx += 1
+                continue
+            break
+        if idx >= len(tokens):
+            return False
+        base = os.path.basename(tokens[idx]).lower()
+    if _has_language_server_token(base):
+        return True
+    if base not in _LANG_SERVER_INTERPRETERS and not base.startswith(("python3.", "python2.")):
+        return False
+    idx += 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("-c", "-e", "--eval", "--print"):
+            return False
+        if tok in ("-m", "-jar"):
+            if idx + 1 < len(tokens):
+                return _has_language_server_token(os.path.basename(tokens[idx + 1]))
+            return False
+        if tok.startswith("-m") and len(tok) > 2:
+            return _has_language_server_token(tok[2:])
+        if tok in _LANG_SERVER_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok == "--":
+            if idx + 1 < len(tokens):
+                return _has_language_server_token(os.path.basename(tokens[idx + 1]))
+            return False
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return _has_language_server_token(os.path.basename(tok))
+    return False
 
 
 def _is_ide_helper_process(low: str, cmd_base: str) -> bool:
@@ -189,6 +296,7 @@ class QuiescenceReport:
     external_flock_held: bool
     reason: str
     advisory_contenders: list[ContenderProcess] = field(default_factory=list)
+    agx_spike_unconfirmed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -200,6 +308,7 @@ class QuiescenceReport:
             "agx_util_pct": self.agx_util_pct,
             "external_flock_held": self.external_flock_held,
             "reason": self.reason,
+            "agx_spike_unconfirmed": bool(self.agx_spike_unconfirmed),
         }
 
     @classmethod
@@ -222,6 +331,7 @@ class QuiescenceReport:
             agx_util_pct=None if agx_raw is None else float(agx_raw),
             external_flock_held=bool(data.get("external_flock_held", False)),
             reason=str(data.get("reason", "")),
+            agx_spike_unconfirmed=bool(data.get("agx_spike_unconfirmed", False)),
         )
 
 
@@ -439,6 +549,8 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
 
     low = cmd.lower()
     cmd_base = _extract_cmd_base(cmd)
+    if _is_ane_compiler_process(low, cmd_base):
+        return None
     cpu = float(proc.cpu_pct)
 
     # 1. Browsers (Chromium GPU/Helper >= 0.5% or active main >= 10.0%, Firefox/Safari >= 15.0%)
@@ -479,8 +591,8 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
 
     # 5. Compute / ML / test runners (>= 10.0%, or >= 1 GiB ML Python workers >= 0.5%)
     # Exempt IDE language_server / language-server LSP backends from compute_worker
-    # (they remain governed by the >= 40% high_cpu_process rule below).
-    is_language_server = "language_server" in low or "language-server" in low
+    # so they are governed by the ide_helper rule below (advisory <= ide_helper_block_cpu_pct, default 60%).
+    is_language_server = _is_language_server_process(cmd, cmd_base)
     is_python_bin = (
         cmd_base in ("python", "python3")
         or cmd_base.startswith("python3.")
@@ -507,8 +619,8 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     if (is_compute_runner and cpu >= 10.0) or is_heavy_python_ml:
         return "compute_worker"
 
-    # 6. Electron / IDE UI helpers (>= 10.0%; advisory when <= ide_helper_block_cpu_pct and AGX idle)
-    if _is_ide_helper_process(low, cmd_base) and cpu >= 10.0:
+    # 6. Electron / IDE UI helpers & LSP language servers (>= 10.0%; advisory when <= ide_helper_block_cpu_pct)
+    if (_is_ide_helper_process(low, cmd_base) or is_language_server) and cpu >= 10.0:
         return "ide_helper"
 
     # 7. Any other high-CPU process (>= 40.0%)
@@ -569,6 +681,11 @@ def scan_quiescence(
     agx_device_util_pct: float | None = None,
     active_gpu_jobs: int = 0,
     agx_external_util_threshold_pct: float = 5.0,
+    agx_confirm_reads: int = 2,
+    agx_confirm_delay_sec: float | None = None,
+    agx_util_reader: Callable[[], float | None] | None = None,
+    cpu_sample_interval_sec: float | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
     window_server_block_cpu_pct: float = 80.0,
     browser_block_cpu_pct: float = 15.0,
     ide_helper_block_cpu_pct: float = 60.0,
@@ -577,112 +694,193 @@ def scan_quiescence(
     external_flock_held: bool | None = None,
 ) -> QuiescenceReport:
     """Evaluate host quiescence while excluding ``fast-worker``-managed PGID/PID trees."""
-    if processes is None:
-        owned_probe = probe is None
-        active_probe = (
-            probe if probe is not None else create_telemetry_probe(enable_ioreport=False)
-        )
+    owned_probe = False
+    active_probe: TelemetryProbe | None = probe
+    initial_agx_val: float | None = None
+    if agx_device_util_pct is not None and not isinstance(agx_device_util_pct, bool):
         try:
+            _parsed_agx = float(agx_device_util_pct)
+            if not math.isnan(_parsed_agx):
+                initial_agx_val = _parsed_agx
+        except (TypeError, ValueError):
+            initial_agx_val = None
+    need_agx_confirm = (
+        active_gpu_jobs == 0
+        and initial_agx_val is not None
+        and initial_agx_val >= float(agx_external_util_threshold_pct)
+        and max(1, int(agx_confirm_reads)) >= 2
+        and agx_util_reader is None
+    )
+    try:
+        if processes is None:
+            owned_probe = probe is None
+            active_probe = (
+                probe if probe is not None else create_telemetry_probe(enable_ioreport=False)
+            )
             list_fn = getattr(active_probe, "list_processes", None)
-            proc_list: Sequence[ProcessInfo] = list_fn() if callable(list_fn) else ()
-        finally:
-            if owned_probe:
+            if callable(list_fn):
+                if cpu_sample_interval_sec is not None:
+                    try:
+                        proc_list: Sequence[ProcessInfo] = list_fn(
+                            sample_interval_sec=cpu_sample_interval_sec,
+                            sleep_fn=sleep_fn,
+                        )
+                    except TypeError:
+                        proc_list = list_fn()
+                else:
+                    proc_list = list_fn()
+            else:
+                proc_list = ()
+            if owned_probe and not need_agx_confirm and active_probe is not None:
                 close_fn = getattr(active_probe, "close", None)
                 if callable(close_fn):
                     close_fn()
-    else:
-        proc_list = processes
+                active_probe = None
+                owned_probe = False
+        else:
+            proc_list = processes
 
-    m_pids = {int(p) for p in managed_pids if int(p) > 0}
-    m_pgids = {int(g) for g in managed_pgids if int(g) > 0}
-    direct_ignore = {int(p) for p in ignore_pids if int(p) > 0}
+        m_pids = {int(p) for p in managed_pids if int(p) > 0}
+        m_pgids = {int(g) for g in managed_pgids if int(g) > 0}
+        direct_ignore = {int(p) for p in ignore_pids if int(p) > 0}
 
-    ppid_by_pid: dict[int, int] = {}
-    pgid_by_pid: dict[int, int] = {}
-    for proc in proc_list:
-        ppid_by_pid[proc.pid] = proc.ppid
-        pgid_by_pid[proc.pid] = proc.pgid
+        ppid_by_pid: dict[int, int] = {}
+        pgid_by_pid: dict[int, int] = {}
+        for proc in proc_list:
+            ppid_by_pid[proc.pid] = proc.ppid
+            pgid_by_pid[proc.pid] = proc.pgid
 
-    if exclude_self:
-        spid = os.getpid() if self_pid is None else int(self_pid)
-        direct_ignore.update(_collect_self_ancestors(spid, ppid_by_pid))
-        if self_pid is None:
-            ppid = os.getppid()
-            if ppid > 1:
-                direct_ignore.add(ppid)
+        if exclude_self:
+            spid = os.getpid() if self_pid is None else int(self_pid)
+            direct_ignore.update(_collect_self_ancestors(spid, ppid_by_pid))
+            if self_pid is None:
+                ppid = os.getppid()
+                if ppid > 1:
+                    direct_ignore.add(ppid)
 
-    contenders: list[ContenderProcess] = []
-    advisory_contenders: list[ContenderProcess] = []
-    for proc in proc_list:
-        if proc.pid in direct_ignore:
-            continue
-        if proc.pid in m_pids or (proc.pgid > 0 and proc.pgid in m_pgids):
-            continue
-        if (m_pids or m_pgids) and _is_descendant_of_managed(
-            proc.pid, ppid_by_pid, pgid_by_pid, m_pids, m_pgids
-        ):
-            continue
-        category = classify_contender_process(proc)
-        if category is not None:
-            entry = ContenderProcess(
-                pid=proc.pid,
-                ppid=proc.ppid,
-                pgid=proc.pgid,
-                cpu_pct=round(float(proc.cpu_pct), 2),
-                category=category,
-                command=proc.command[:120],
-                basename=sanitize_contender_basename(proc.command),
-            )
-            low_cmd = (proc.command or "").strip().lower()
-            cmd_base = _extract_cmd_base(proc.command or "")
-            # Routine desktop WindowServer (< window_server_block_cpu_pct), idle background
-            # browser helpers (< browser_block_cpu_pct), idle Electron/IDE UI helpers
-            # (<= ide_helper_block_cpu_pct) while AGX GPU util stays < 5%, and macOS
-            # MTLCompilerService XPC shader compilers triggered by an active managed GPU
-            # job (active_gpu_jobs > 0, ppid=1 outside job PGID; fs-65t4) are recorded as
-            # advisory rather than falsely blocking or invalidating strict GPU benchmarks.
-            # When active_gpu_jobs == 0, MTLCompilerService remains a blocking contender.
-            if (
-                (
-                    category == "window_server"
-                    and float(proc.cpu_pct) < float(window_server_block_cpu_pct)
-                )
-                or (
-                    category == "browser"
-                    and float(proc.cpu_pct) < float(browser_block_cpu_pct)
-                )
-                or (
-                    category == "ide_helper"
-                    and float(ide_helper_block_cpu_pct) > 0.0
-                    and float(proc.cpu_pct) <= float(ide_helper_block_cpu_pct)
-                )
-                or (
-                    int(active_gpu_jobs) > 0
-                    and _is_metal_xpc_compiler_process(low_cmd, cmd_base)
-                )
+        contenders: list[ContenderProcess] = []
+        advisory_contenders: list[ContenderProcess] = []
+        for proc in proc_list:
+            if proc.pid in direct_ignore:
+                continue
+            if proc.pid in m_pids or (proc.pgid > 0 and proc.pgid in m_pgids):
+                continue
+            if (m_pids or m_pgids) and _is_descendant_of_managed(
+                proc.pid, ppid_by_pid, pgid_by_pid, m_pids, m_pgids
             ):
-                advisory_contenders.append(entry)
-            else:
-                contenders.append(entry)
+                continue
+            category = classify_contender_process(proc)
+            if category is not None:
+                entry = ContenderProcess(
+                    pid=proc.pid,
+                    ppid=proc.ppid,
+                    pgid=proc.pgid,
+                    cpu_pct=round(float(proc.cpu_pct), 2),
+                    category=category,
+                    command=proc.command[:120],
+                    basename=sanitize_contender_basename(proc.command),
+                )
+                low_cmd = (proc.command or "").strip().lower()
+                cmd_base = _extract_cmd_base(proc.command or "")
+                # Routine desktop WindowServer (< window_server_block_cpu_pct), idle background
+                # browser helpers (< browser_block_cpu_pct), idle Electron/IDE UI helpers
+                # (<= ide_helper_block_cpu_pct) while AGX GPU util stays < 5%, and macOS
+                # MTLCompilerService XPC shader compilers triggered by an active managed GPU
+                # job (active_gpu_jobs > 0, ppid=1 outside job PGID; fs-65t4) are recorded as
+                # advisory rather than falsely blocking or invalidating strict GPU benchmarks.
+                # When active_gpu_jobs == 0, MTLCompilerService remains a blocking contender.
+                if (
+                    (
+                        category == "window_server"
+                        and float(proc.cpu_pct) < float(window_server_block_cpu_pct)
+                    )
+                    or (
+                        category == "browser"
+                        and float(proc.cpu_pct) < float(browser_block_cpu_pct)
+                    )
+                    or (
+                        category == "ide_helper"
+                        and float(ide_helper_block_cpu_pct) > 0.0
+                        and float(proc.cpu_pct) <= float(ide_helper_block_cpu_pct)
+                    )
+                    or (
+                        int(active_gpu_jobs) > 0
+                        and _is_metal_xpc_compiler_process(low_cmd, cmd_base)
+                    )
+                ):
+                    advisory_contenders.append(entry)
+                else:
+                    contenders.append(entry)
 
-    ext_flock = (
-        bool(external_flock_held)
-        if external_flock_held is not None
-        else check_external_flock(legacy_lock_path, held_by_self=legacy_lock_held_by_self)
-    )
+        ext_flock = (
+            bool(external_flock_held)
+            if external_flock_held is not None
+            else check_external_flock(legacy_lock_path, held_by_self=legacy_lock_held_by_self)
+        )
 
-    external_agx_busy = (
-        active_gpu_jobs == 0
-        and agx_device_util_pct is not None
-        and float(agx_device_util_pct) >= float(agx_external_util_threshold_pct)
-    )
+        reported_agx_util = initial_agx_val
+        agx_spike_unconfirmed = False
+        external_agx_busy = (
+            active_gpu_jobs == 0
+            and initial_agx_val is not None
+            and initial_agx_val >= float(agx_external_util_threshold_pct)
+        )
+
+        # Require consecutive confirmation reads when a probe/reader is available so
+        # a single transient AGX utilization frame spike does not falsely trip contention.
+        confirm_count = max(1, int(agx_confirm_reads))
+        if external_agx_busy and confirm_count >= 2:
+            reader = agx_util_reader
+            if reader is None and active_probe is not None:
+                read_agx_fn = getattr(active_probe, "read_agx_device_util_pct", None)
+                sample_fn = getattr(active_probe, "sample_burden", None)
+                sample_overridden = "sample_burden" in getattr(active_probe, "__dict__", {})
+                if callable(read_agx_fn) and not sample_overridden:
+                    reader = read_agx_fn
+                elif callable(sample_fn):
+                    def _read_from_probe() -> float | None:
+                        s = sample_fn()
+                        return getattr(s, "agx_device_util_pct", None)
+                    reader = _read_from_probe
+            if reader is not None:
+                if agx_confirm_delay_sec is None:
+                    probe_iv = float(getattr(active_probe, "agx_perf_min_interval_sec", 0.0) or 0.0)
+                    delay = (probe_iv + 0.02) if probe_iv > 0.0 else 0.0
+                else:
+                    delay = max(0.0, float(agx_confirm_delay_sec))
+                sleeper = sleep_fn if sleep_fn is not None else time.sleep
+                for _ in range(confirm_count - 1):
+                    if delay > 0.0 and sleeper(delay) is True:
+                        break
+                    try:
+                        next_util = reader()
+                    except Exception:
+                        break
+                    if next_util is None:
+                        break
+                    try:
+                        next_val = float(next_util)
+                    except (TypeError, ValueError):
+                        break
+                    if not math.isfinite(next_val):
+                        break
+                    reported_agx_util = next_val
+                    if reported_agx_util < float(agx_external_util_threshold_pct):
+                        external_agx_busy = False
+                        agx_spike_unconfirmed = True
+                        break
+    finally:
+        if owned_probe and active_probe is not None:
+            close_fn = getattr(active_probe, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     categories = sorted({c.category for c in contenders})
     reasons: list[str] = []
     if ext_flock:
         reasons.append("external_flock_held")
-    if external_agx_busy and agx_device_util_pct is not None:
-        reasons.append(f"external_agx_util:{agx_device_util_pct:.1f}%")
+    if external_agx_busy and reported_agx_util is not None:
+        reasons.append(f"external_agx_util:{reported_agx_util:.1f}%")
     if contenders:
         reasons.append(f"external_contenders:{','.join(categories)}")
 
@@ -693,10 +891,11 @@ def scan_quiescence(
         contender_count=len(contenders),
         categories=categories,
         contenders=contenders,
-        agx_util_pct=agx_device_util_pct,
+        agx_util_pct=reported_agx_util,
         external_flock_held=ext_flock,
         reason=reason,
         advisory_contenders=advisory_contenders,
+        agx_spike_unconfirmed=agx_spike_unconfirmed,
     )
 
 
@@ -867,9 +1066,13 @@ def assess_host_burden(
         and telemetry.swap_delta_10s_mib > cfg.strict_max_swap_delta_mib
     )
     effective_agx_util = (
-        telemetry.agx_device_util_pct
-        if telemetry.agx_device_util_pct is not None
-        else quiescence.agx_util_pct
+        quiescence.agx_util_pct
+        if (quiescence.agx_spike_unconfirmed and quiescence.agx_util_pct is not None)
+        else (
+            telemetry.agx_device_util_pct
+            if telemetry.agx_device_util_pct is not None
+            else quiescence.agx_util_pct
+        )
     )
     external_agx_busy = (
         active_gpu_jobs == 0

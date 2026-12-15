@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+import errno
 import fnmatch
 import gzip
 import hashlib
@@ -162,8 +163,115 @@ _SAFE_REMOTE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _SAFE_REMOTE_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
 _RSYNC_SSH_KEEPALIVE_CMD = "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes"
 _SHA256_CHUNK_BYTES = 1024 * 1024
+_MAX_WORKSPACE_PYPROJECT_BYTES = 1024 * 1024
+_PEP503_NAME_RE = re.compile(r"[-_.]+")
+_PEP508_REQ_NAME_RE = re.compile(
+    r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:$|[<>=!~;@(\[])"
+)
+_SHELL_WRAPPER_NAMES: frozenset[str] = frozenset({"sh", "bash", "zsh"})
+_SHELL_REL_VENV_BIN_RE = re.compile(
+    r"""(?:^|[\s;&|(`'"=])((?:\./)*\.venv/bin/[^\s;&|)`'"<>]*)"""
+)
+_NOCACHE_MIN_BYTES = 16 * 1024 * 1024
+_DARWIN_F_NOCACHE = 48
+_DARWIN_CLONE_NOFOLLOW = 0x0001
+_LAST_CLONEFILE_ERRNO = threading.local()
 _RSYNC_PROBE_LOCK = threading.Lock()
 _RSYNC_PROTECT_ARGS_CACHE: dict[str, bool] = {}
+
+_DARWIN_LIBSYSTEM_LOCK = threading.Lock()
+_DARWIN_LIBSYSTEM_LOADED = False
+_DARWIN_LIBSYSTEM: Any = None
+
+
+def _get_darwin_libsystem() -> Any:
+    """Lazy-load Darwin ``libSystem.B.dylib`` with ``clonefile(2)`` configured."""
+    global _DARWIN_LIBSYSTEM_LOADED, _DARWIN_LIBSYSTEM
+    if sys.platform != "darwin":
+        return None
+    if _DARWIN_LIBSYSTEM_LOADED:
+        return _DARWIN_LIBSYSTEM
+    with _DARWIN_LIBSYSTEM_LOCK:
+        if not _DARWIN_LIBSYSTEM_LOADED:
+            try:
+                import ctypes
+
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+                if hasattr(lib, "clonefile"):
+                    lib.clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                    lib.clonefile.restype = ctypes.c_int
+                _DARWIN_LIBSYSTEM = lib
+            except OSError:
+                _DARWIN_LIBSYSTEM = None
+            _DARWIN_LIBSYSTEM_LOADED = True
+    return _DARWIN_LIBSYSTEM
+
+
+def clonefile_darwin(src: Path | str, dst: Path | str) -> bool:
+    """Copy-on-write clone ``src`` to non-existent ``dst`` via Darwin ``clonefile(2)``."""
+    _LAST_CLONEFILE_ERRNO.value = 0
+    if sys.platform != "darwin":
+        return False
+    lib = _get_darwin_libsystem()
+    if lib is None or not hasattr(lib, "clonefile"):
+        return False
+    try:
+        import ctypes
+
+        ctypes.set_errno(0)
+        rc = int(lib.clonefile(os.fsencode(src), os.fsencode(dst), _DARWIN_CLONE_NOFOLLOW))
+        if rc == 0:
+            return True
+        _LAST_CLONEFILE_ERRNO.value = int(ctypes.get_errno())
+        return False
+    except Exception:
+        return False
+
+
+def set_fd_nocache(fd: int, enabled: bool = True) -> bool:
+    """Hint the OS page cache to bypass/drop pages for one-shot bulk reads on ``fd``.
+
+    On Darwin uses ``fcntl(fd, F_NOCACHE=48, 1|0)``.
+    On Linux uses ``os.posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)`` when ``enabled`` is True.
+    Degrades gracefully to ``False`` on unsupported platforms or OS errors.
+    """
+    if isinstance(fd, bool) or not isinstance(fd, int) or fd < 0:
+        return False
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1 if enabled else 0)
+            return True
+        except (OSError, AttributeError, ImportError):
+            return False
+    if sys.platform.startswith("linux"):
+        if not enabled:
+            return False
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            return True
+        except (OSError, AttributeError):
+            return False
+    return False
+
+
+def _read_file_bytes_nocache(path: Path | str) -> bytes:
+    """Read a file's bytes, bypassing/evicting OS page cache when >= 16 MiB."""
+    with open(path, "rb") as fh:
+        fd = fh.fileno()
+        is_large = False
+        try:
+            is_large = os.fstat(fd).st_size >= _NOCACHE_MIN_BYTES
+        except OSError:
+            is_large = False
+        if is_large and not sys.platform.startswith("linux"):
+            set_fd_nocache(fd, True)
+        try:
+            return fh.read()
+        finally:
+            if is_large and sys.platform.startswith("linux"):
+                set_fd_nocache(fd, True)
 
 
 class BundleTooLargeError(ValidationError):
@@ -922,6 +1030,242 @@ def _normalize_extra_include_path(raw_path: str) -> str:
     return "/".join(clean_parts)
 
 
+def _normalize_pep503_name(name: str) -> str:
+    return _PEP503_NAME_RE.sub("-", name.strip()).lower()
+
+
+def _parse_pep508_dep_name(raw_req: str) -> str | None:
+    match = _PEP508_REQ_NAME_RE.match(raw_req)
+    if match is None:
+        return None
+    return _normalize_pep503_name(match.group(1))
+
+
+def _resolve_workspace_sibling_dirs(
+    root: Path,
+    seed_pkg_dirs: set[str],
+) -> tuple[str, ...]:
+    """Return sorted sibling dir names under ``packages/`` required transitively by ``seed_pkg_dirs``.
+
+    Reads ``packages/*/pyproject.toml`` lazily via stdlib ``tomllib`` (normalizing PEP 503 names),
+    follows ``[project.dependencies]`` only (ignoring ``optional-dependencies``), skips symlinks
+    and malformed/missing manifests safely, and handles dependency cycles deterministically.
+    """
+    if not seed_pkg_dirs:
+        return ()
+    packages_dir = root / "packages"
+    try:
+        pkg_root_st = os.lstat(packages_dir)
+    except OSError:
+        return ()
+    if not stat.S_ISDIR(pkg_root_st.st_mode) or not _is_within(os.path.realpath(packages_dir), root):
+        return ()
+    try:
+        children = sorted(packages_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return ()
+
+    import tomllib
+
+    name_to_dir: dict[str, str] = {}
+    dir_to_deps: dict[str, tuple[str, ...]] = {}
+    for pkg_dir in children:
+        try:
+            dir_st = os.lstat(pkg_dir)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(dir_st.st_mode) or not _is_within(os.path.realpath(pkg_dir), root):
+            continue
+        pyproject = pkg_dir / "pyproject.toml"
+        try:
+            py_st = os.lstat(pyproject)
+        except OSError:
+            continue
+        if not stat.S_ISREG(py_st.st_mode) or py_st.st_size > _MAX_WORKSPACE_PYPROJECT_BYTES:
+            continue
+        if not _is_within(os.path.realpath(pyproject), root):
+            continue
+        try:
+            with open(pyproject, "rb") as fh:
+                raw = fh.read(_MAX_WORKSPACE_PYPROJECT_BYTES + 1)
+            if len(raw) > _MAX_WORKSPACE_PYPROJECT_BYTES:
+                continue
+            parsed = tomllib.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        project = parsed.get("project")
+        if not isinstance(project, dict):
+            continue
+        raw_name = project.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        norm_name = _normalize_pep503_name(raw_name)
+        if not norm_name:
+            continue
+        name_to_dir.setdefault(norm_name, pkg_dir.name)
+        raw_deps = project.get("dependencies")
+        if isinstance(raw_deps, list):
+            deps: list[str] = []
+            for item in raw_deps:
+                if not isinstance(item, str):
+                    continue
+                dep_norm = _parse_pep508_dep_name(item)
+                if dep_norm:
+                    deps.append(dep_norm)
+            if deps:
+                dir_to_deps[pkg_dir.name] = tuple(deps)
+
+    visited: set[str] = set(seed_pkg_dirs)
+    queue: deque[str] = deque(sorted(seed_pkg_dirs))
+    while queue:
+        cur_dir = queue.popleft()
+        for dep_norm in dir_to_deps.get(cur_dir, ()):
+            sib_dir = name_to_dir.get(dep_norm)
+            if sib_dir is not None and sib_dir not in visited:
+                visited.add(sib_dir)
+                queue.append(sib_dir)
+    return tuple(sorted(visited - seed_pkg_dirs))
+
+
+def _collect_workspace_siblings(
+    root: Path,
+    sibling_dirs: Sequence[str],
+    *,
+    user_excludes: Sequence[str],
+    default_exc: Sequence[str],
+    gi_stack: _GitignoreStack,
+    add_entry: Callable[[str, str, Path, int, str, int], None],
+) -> None:
+    """Collect ``src/**`` and ``pyproject.toml`` for required workspace siblings under normal excludes."""
+    if user_excludes and _matches_any_pattern("packages", "packages", user_excludes):
+        return
+    if _matches_any_pattern("packages", "packages", default_exc):
+        return
+    pkg_root_gi, _ = gi_stack.evaluate("packages", "packages", is_dir=True)
+    if pkg_root_gi and not gi_stack.has_negation_under("packages"):
+        return
+
+    for sib_name in sibling_dirs:
+        rel_pkg = f"packages/{sib_name}"
+        if user_excludes and _matches_any_pattern(rel_pkg, sib_name, user_excludes):
+            continue
+        if _matches_any_pattern(rel_pkg, sib_name, default_exc):
+            continue
+        sib_gi, _ = gi_stack.evaluate(rel_pkg, sib_name, is_dir=True)
+        if sib_gi and not gi_stack.has_negation_under(rel_pkg):
+            continue
+        full_pkg = root / "packages" / sib_name
+        try:
+            pkg_st = os.lstat(full_pkg)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(pkg_st.st_mode) or not _is_within(os.path.realpath(full_pkg), root):
+            continue
+
+        # Include sibling pyproject.toml when present and not excluded.
+        rel_py = f"{rel_pkg}/pyproject.toml"
+        full_py = full_pkg / "pyproject.toml"
+        if not (user_excludes and _matches_any_pattern(rel_py, "pyproject.toml", user_excludes)):
+            py_def_exc = _matches_any_pattern(rel_py, "pyproject.toml", default_exc)
+            py_gi_exc, py_gi_unign = gi_stack.evaluate(rel_py, "pyproject.toml", is_dir=False)
+            if py_gi_unign and not py_gi_exc and py_def_exc:
+                if _matches_self_pattern(rel_py, "pyproject.toml", default_exc):
+                    py_def_exc = False
+            if not py_def_exc and not py_gi_exc:
+                try:
+                    py_st = os.lstat(full_py)
+                except OSError:
+                    py_st = None
+                if (
+                    py_st is not None
+                    and stat.S_ISREG(py_st.st_mode)
+                    and _is_within(os.path.realpath(full_py), root)
+                ):
+                    add_entry(
+                        rel_py,
+                        "file",
+                        full_py,
+                        stat.S_IMODE(py_st.st_mode),
+                        "",
+                        py_st.st_size,
+                    )
+
+        # Include sibling src/** while strictly respecting excludes, .gitignore, and symlink containment.
+        rel_src = f"{rel_pkg}/src"
+        full_src = full_pkg / "src"
+        if user_excludes and _matches_any_pattern(rel_src, "src", user_excludes):
+            continue
+        if _matches_any_pattern(rel_src, "src", default_exc):
+            continue
+        src_gi, _ = gi_stack.evaluate(rel_src, "src", is_dir=True)
+        if src_gi and not gi_stack.has_negation_under(rel_src):
+            continue
+        try:
+            src_st = os.lstat(full_src)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(src_st.st_mode) or not _is_within(os.path.realpath(full_src), root):
+            continue
+
+        for dirpath, dirnames, filenames in os.walk(full_src, topdown=True, followlinks=False):
+            cur_dir = Path(dirpath)
+            rel_dir_posix = cur_dir.relative_to(root).as_posix()
+            if gi_stack.enabled and rel_dir_posix:
+                gi_stack.rules_for_dir(rel_dir_posix)
+
+            dirnames.sort()
+            filenames.sort()
+
+            kept_dirs: list[str] = []
+            for dname in dirnames:
+                rel_d = f"{rel_dir_posix}/{dname}"
+                full_d = cur_dir / dname
+                if user_excludes and _matches_any_pattern(rel_d, dname, user_excludes):
+                    continue
+                if _matches_any_pattern(rel_d, dname, default_exc):
+                    continue
+                d_gi, _ = gi_stack.evaluate(rel_d, dname, is_dir=True)
+                if d_gi and not gi_stack.has_negation_under(rel_d):
+                    continue
+                if full_d.is_symlink():
+                    ok, ltarget = _is_safe_in_tree_symlink(full_d, rel_dir_posix, root)
+                    if ok:
+                        add_entry(rel_d, "symlink", full_d, 0o777, ltarget, 0)
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                rel_f = f"{rel_dir_posix}/{fname}"
+                if user_excludes and _matches_any_pattern(rel_f, fname, user_excludes):
+                    continue
+                f_def_exc = _matches_any_pattern(rel_f, fname, default_exc)
+                f_gi_exc, f_gi_unign = gi_stack.evaluate(rel_f, fname, is_dir=False)
+                if f_gi_unign and not f_gi_exc and f_def_exc:
+                    if _matches_self_pattern(rel_f, fname, default_exc):
+                        f_def_exc = False
+                if f_def_exc or f_gi_exc:
+                    continue
+                full_f = cur_dir / fname
+                try:
+                    fst = os.lstat(full_f)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(fst.st_mode):
+                    ok, ltarget = _is_safe_in_tree_symlink(full_f, rel_dir_posix, root)
+                    if ok:
+                        add_entry(rel_f, "symlink", full_f, 0o777, ltarget, 0)
+                elif stat.S_ISREG(fst.st_mode):
+                    add_entry(
+                        rel_f,
+                        "file",
+                        full_f,
+                        stat.S_IMODE(fst.st_mode),
+                        "",
+                        fst.st_size,
+                    )
+
+
 def pack_bundle(
     source_dir: str | Path,
     *,
@@ -939,6 +1283,9 @@ def pack_bundle(
     Respects root ``.gitignore`` and ``default_excludes`` (including ``artifacts/``,
     ``.pytest_cache/``, ``.mypy_cache/``, ``scratch/``) unless explicitly overridden
     by ``include_globs`` (``--bundle-include``) or ``extra_includes`` (``--include``).
+    When ``include_globs`` narrows the bundle to files under ``packages/<pkg>/src/``,
+    also includes transitive workspace sibling ``src/**`` and ``pyproject.toml`` declared
+    in ``packages/*/pyproject.toml`` (subject to normal excludes and symlink checks).
 
     Returns ``(archive_bytes, sha256_hex)``.
     Raises ``BundleTooLargeError`` (with top-3 offending directories/files and a
@@ -1229,6 +1576,28 @@ def pack_bundle(
         else:
             raise ValidationError(f"--include path is not a regular file or directory: {raw_inc!r}")
 
+    # When include_globs narrow the bundle to files inside ``packages/<pkg>/src/``,
+    # auto-include transitive workspace sibling ``src/**`` and ``pyproject.toml`` declared
+    # in ``packages/*/pyproject.toml`` (still obeying all excludes and symlink checks).
+    if includes:
+        seed_pkg_dirs = {
+            parts[1]
+            for rel_posix in seen_rel
+            if len((parts := rel_posix.split("/"))) >= 3
+            and parts[0] == "packages"
+            and parts[2] == "src"
+        }
+        required_siblings = _resolve_workspace_sibling_dirs(root, seed_pkg_dirs)
+        if required_siblings:
+            _collect_workspace_siblings(
+                root,
+                required_siblings,
+                user_excludes=user_excludes,
+                default_exc=default_exc,
+                gi_stack=gi_stack,
+                add_entry=_add_entry,
+            )
+
     if total_uncompressed > max_uncompressed_bytes:
         diag = _format_oversize_diagnostics(bucket_bytes)
         raise BundleTooLargeError(
@@ -1253,7 +1622,7 @@ def pack_bundle(
                     )
                     tf.addfile(ti)
                 else:
-                    file_bytes = full_path.read_bytes()
+                    file_bytes = _read_file_bytes_nocache(full_path)
                     ti = _make_deterministic_tarinfo(
                         rel_posix,
                         size=len(file_bytes),
@@ -1665,7 +2034,7 @@ def _pack_artifact_entries(
     with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for rel_posix, full_path in entries:
-                file_bytes = full_path.read_bytes()
+                file_bytes = _read_file_bytes_nocache(full_path)
                 mode = stat.S_IMODE(os.stat(full_path).st_mode)
                 ti = _make_deterministic_tarinfo(
                     rel_posix,
@@ -1896,7 +2265,18 @@ def _clone_dir_cow(
     *,
     runner: Callable[..., Any] | None = None,
 ) -> None:
-    """Clone ``src_dir`` to non-existent ``dst_dir`` via APFS ``cp -cR`` with safe fallback."""
+    """Clone ``src_dir`` to non-existent ``dst_dir`` via Darwin ``clonefile(2)`` / ``cp -cR`` with safe fallback."""
+    if dst_dir.exists() or dst_dir.is_symlink():
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst_dir))
+
+    if sys.platform == "darwin" and runner is None:
+        _LAST_CLONEFILE_ERRNO.value = 0
+        if clonefile_darwin(src_dir, dst_dir):
+            return
+        if getattr(_LAST_CLONEFILE_ERRNO, "value", 0) == errno.EEXIST:
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst_dir))
+        _remove_partial_dst(dst_dir)
+
     run_fn = runner if runner is not None else subprocess.run
 
     def _run_cp(cmd: list[str]) -> bool:
@@ -2017,6 +2397,9 @@ def overlay_cow_artifacts(
                         f"CoW overlay destination escapes target_dir after clone: {dst_dir}"
                     )
                 _audit_tree_within_boundary(real_dst, target_root)
+            except FileExistsError:
+                # Target already existed (including concurrent creation); never delete it.
+                continue
             except Exception:
                 _remove_partial_dst(dst_dir)
                 raise
@@ -2030,11 +2413,23 @@ def compute_file_sha256(path: Path | str, *, chunk_size: int = _SHA256_CHUNK_BYT
     h = hashlib.sha256()
     step = max(4096, int(chunk_size))
     with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(step)
-            if not chunk:
-                break
-            h.update(chunk)
+        fd = fh.fileno()
+        is_large = False
+        try:
+            is_large = os.fstat(fd).st_size >= _NOCACHE_MIN_BYTES
+        except OSError:
+            is_large = False
+        if is_large and not sys.platform.startswith("linux"):
+            set_fd_nocache(fd, True)
+        try:
+            while True:
+                chunk = fh.read(step)
+                if not chunk:
+                    break
+                h.update(chunk)
+        finally:
+            if is_large and sys.platform.startswith("linux"):
+                set_fd_nocache(fd, True)
     return h.hexdigest()
 
 
@@ -3002,6 +3397,58 @@ def discover_bundle_pythonpaths(workdir: Path) -> list[str]:
     return src_dirs
 
 
+def _resolve_venv_bin_dir(base_repo: Path | None) -> str | None:
+    if base_repo is None:
+        return None
+    # Keep the un-dereferenced venv path so invoked tools find pyvenv.cfg & site-packages.
+    for venv_name in (".venv", "venv"):
+        cand = base_repo / venv_name / "bin"
+        try:
+            if cand.is_dir():
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _extract_shell_c_script(cmd: Sequence[str]) -> str | None:
+    """Return the script string passed to ``sh``/``bash``/``zsh`` ``-c`` (scanning flags safely)."""
+    if len(cmd) < 3:
+        return None
+    raw0 = cmd[0]
+    if not isinstance(raw0, str) or not raw0:
+        return None
+    exe_base = os.path.basename(raw0.replace("\\", "/")).lower()
+    if exe_base not in _SHELL_WRAPPER_NAMES:
+        return None
+    idx = 1
+    while idx < len(cmd):
+        arg = cmd[idx]
+        if not isinstance(arg, str):
+            return None
+        if arg == "--":
+            return None
+        if arg.startswith("--"):
+            idx += 2 if arg in ("--rcfile", "--init-file") else 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            flags = arg[1:]
+            o_pos = flags.find("o")
+            c_pos = flags.find("c")
+            if c_pos != -1 and (o_pos == -1 or c_pos < o_pos):
+                script_idx = idx + 2 if flags.endswith("o") else idx + 1
+                if script_idx < len(cmd) and isinstance(cmd[script_idx], str):
+                    return cmd[script_idx]
+                return None
+            idx += 2 if flags.endswith("o") else 1
+            continue
+        if arg.startswith("+") and len(arg) > 1:
+            idx += 2 if arg[1:].endswith("o") else 1
+            continue
+        return None
+    return None
+
+
 def _resolve_venv_bin_tool(base_repo: Path | None, tool: str) -> str | None:
     if base_repo is None:
         return None
@@ -3036,6 +3483,7 @@ def resolve_bundle_execution(
     base_repo_dir: Path | str | None = None,
     base_env: Mapping[str, str] | None = None,
     current_python: str | None = None,
+    warnings_out: list[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Resolve Python argv, ``PYTHONPATH``, and ``FAST_ARTIFACTS_ROOT`` for ``--sync bundle``.
 
@@ -3047,6 +3495,10 @@ def resolve_bundle_execution(
     - Prepends materialized ``workdir/packages/*/src`` (and ``workdir/src``)
       ahead of existing ``PYTHONPATH`` so bundled edits shadow remote editable
       ``.pth`` installs.
+    - Under ``python_mode == "auto"``, for ``sh``/``bash``/``zsh`` ``-c`` wrappers,
+      prepends base-repo ``.venv/bin`` to an existing ``PATH`` and warns (without
+      rewriting the shell string) if the script references a missing relative
+      ``.venv/bin/`` path.
     - Defaults unset ``FAST_ARTIFACTS_ROOT`` to ``base_repo_dir/artifacts`` when
       that directory exists.
     """
@@ -3111,6 +3563,60 @@ def resolve_bundle_execution(
         if chosen_prefix is not None:
             resolved_cmd = [*chosen_prefix, *resolved_cmd[1:]]
 
+    # 1b. For shell ``-c`` wrappers under ``auto``, safely prepend base-repo ``.venv/bin`` to
+    #     an existing ``PATH`` (for bare ``python``/``pytest``) and warn if the script invokes a
+    #     relative ``.venv/bin/`` path that cannot be resolved via ``PATH`` (never rewrite the
+    #     shell string itself).
+    if python_mode == "auto":
+        shell_script = _extract_shell_c_script(resolved_cmd)
+        if shell_script is not None:
+            prepended_venv_bin = False
+            base_venv_bin = _resolve_venv_bin_dir(eff_base_repo)
+            if base_venv_bin is not None:
+                existing_path_raw = resolved_env.get("PATH")
+                if existing_path_raw is None:
+                    existing_path_raw = eff_base_env.get("PATH")
+                if existing_path_raw is not None and str(existing_path_raw).strip():
+                    path_parts = [p for p in str(existing_path_raw).split(os.pathsep) if p]
+                    merged_path: list[str] = []
+                    seen_path_entries: set[str] = set()
+                    for entry in (base_venv_bin, *path_parts):
+                        if entry not in seen_path_entries:
+                            seen_path_entries.add(entry)
+                            merged_path.append(entry)
+                    resolved_env["PATH"] = os.pathsep.join(merged_path)
+                    prepended_venv_bin = True
+
+            if not (wd_path / ".venv" / "bin").exists():
+                rel_match = _SHELL_REL_VENV_BIN_RE.search(shell_script)
+                if rel_match is not None:
+                    matched_rel = rel_match.group(1)[:120]
+                    shell_label = (
+                        os.path.basename(resolved_cmd[0].replace("\\", "/")) or resolved_cmd[0]
+                    )
+                    if prepended_venv_bin:
+                        hint = (
+                            f"Invoke {matched_rel!r} directly without '{shell_label} -c' so cmd[0] "
+                            "is rewritten, use the bare tool name (e.g. 'python'; base-repo "
+                            ".venv/bin was prepended to PATH), or pass an absolute interpreter path."
+                        )
+                    else:
+                        hint = (
+                            f"Invoke {matched_rel!r} directly without '{shell_label} -c' so cmd[0] "
+                            "is rewritten, or pass an absolute interpreter path (or configure "
+                            "--base-repo-dir and PATH and use the bare tool name)."
+                        )
+                    warning_msg = (
+                        f"[fast-worker] bundle execution warning: python_mode='auto' only rewrites "
+                        f"cmd[0] and does not rewrite relative {matched_rel!r} inside "
+                        f"'{shell_label} -c' (bundles exclude .venv/). {hint}"
+                    )
+                    if warnings_out is not None:
+                        warnings_out.append(warning_msg)
+                    import logging
+
+                    logging.getLogger(__name__).warning("%s", warning_msg)
+
     # 2. Prepend materialized workdir/packages/*/src (and workdir/src) to PYTHONPATH.
     bundle_srcs = discover_bundle_pythonpaths(wd_path)
     if bundle_srcs:
@@ -3168,12 +3674,14 @@ __all__ = [
     "RsyncArtifactSyncer",
     "WorkspaceSyncer",
     "build_artifact_sha256_manifest",
+    "clonefile_darwin",
     "compute_file_sha256",
     "discover_bundle_pythonpaths",
     "overlay_cow_artifacts",
     "pack_bundle",
     "pull_artifacts_rsync",
     "resolve_bundle_execution",
+    "set_fd_nocache",
     "syncer_for_mode",
     "unpack_bundle",
     "verify_sha256_manifest",

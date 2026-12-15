@@ -77,7 +77,7 @@ fast-worker run --url "http://${COORD_HOST:?set COORD_HOST}:7842" \
 
 To preview a launchd or systemd agent configuration, run `fast-worker install-service --role agent --print` with the same coordinator URL and token-file options.
 
-The bundle carries the Python source. The worker resolves `.venv/bin/python` from its configured base checkout. For probes under `scratch/`, use `--include` for the needed files. To retrieve generated output, use `--artifact` and `--artifact-out`.
+The bundle carries the Python source; when `--bundle-include` selects files under `packages/<pkg>/src/`, transitive sibling workspace dependencies declared in `packages/*/pyproject.toml` have their `src/` and `pyproject.toml` auto-included under normal excludes. Under `--python-mode auto`, the worker rewrites `cmd[0]` (such as `.venv/bin/python`) from its configured base checkout and prepends base-repo `.venv/bin` to `PATH` for shell `-c` wrappers, warning if a shell `-c` script calls a relative `.venv/bin/` path instead of invoking it directly or using the bare tool name. For probes under `scratch/`, use `--include` for the needed files. To retrieve generated output, use `--artifact` and `--artifact-out`.
 
 > **macOS 15+ Local Network Privacy note:** User `LaunchAgents` running raw Python binaries can be blocked by macOS Local Network Privacy (`Errno 65: No route to host`) when targeting RFC1918/LAN `.local` coordinators. For unattended remote Macs, connect over **Tailscale** (recommended), install as a system `/Library/LaunchDaemons/` unit (`UserName` set to your user), or run `fast-worker agent` inside an attributed Terminal/`tmux` session.
 
@@ -87,7 +87,7 @@ All per-job, per-queue, and per-node knobs are persisted in SQLite WAL and adjus
 
 | Profile | Queue | `workload_class` | `quiesce` | `core_tier` | `mem_gb` / `min_free_mem_gb` | Default Behavior |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`bench`** | `gpu` | `gpu_decode` | `headroom` | `perf` | `8.0` / `6.0` | Reserves the GPU slot and checks measured idle CPU capacity against the requested cores and threads. Enables DVFS prewarm. |
+| **`bench`** | `gpu` | `gpu_decode` | `headroom` | `perf` | `5.5` / `5.5` | Reserves the GPU slot and checks measured idle CPU capacity against the requested cores and threads (fits 8 GB Two-Cap: `5.5 GiB = 5.91 GB <= 6.18 GB` wired / `6.24 GB` decimal 78%). Enables DVFS prewarm. |
 | **`gpu`** | `gpu` | `gpu_decode` | `soft` | `perf` | `6.0` / `4.0` | Exclusive GPU slot + non-blocking legacy `flock`; blocks new CPU/mem-heavy admissions during `gpu_decode`/`gpu_train` (`coexec_cpu_during_gpu_decode=0`), allows bounded `demotable` CPU overlap during `gpu_prefill` (demoted PGID-wide via `taskpolicy -b/-B -p`). |
 | **`express`** | `gpu` | `gpu_decode` | `none` | `perf` | `4.0` / `2.0` | Short GPU unit tests (`est_sec=20s`, hard `60s` wall timeout) that jump ahead via SJF without camping on the GPU. |
 | **`cpu`** | `cpu` | `cpu_compute` | `none` | `auto` | `2.0` / `2.0` | Concurrent core- & UMA-budgeted pool (zero GPU lock); auto-injects `OMP`/`OPENBLAS`/`VECLIB`/`MKL`/`NUMEXPR_NUM_THREADS`; `demotable=True` by default, opt-in `--pausable`. |
@@ -101,7 +101,7 @@ When a job is blocked, start with `fast-worker status --why`. Use `fast-worker n
 
 Strict benchmarks evict registered servers using `POST /v1/lifecycle/evict` and check that `lifecycle.state` reaches `UNLOADED`. Register each server with `--evict-server` on its worker. For a four-thread benchmark, use `fast-worker run --profile bench --cpu-cores 4 -- COMMAND`. A background process using one core can coexist with the benchmark when four cores of capacity are available. For CPU-only work that can share the machine with other CPU jobs, use `--profile cpu --quiesce headroom --cpu-cores 4`. The worker accounts for outstanding claims and checks pressure and co-execution limits. See `status --why` for the reason a job is waiting.
 
-To investigate an unusual result, repeat the benchmark with `--quiesce strict`. This reserves the node and checks for external contenders. Headroom runs record launch CPU utilization and are ineligible for a quiet-host Row-61 receipt.
+To investigate an unusual result, repeat the benchmark with `--quiesce strict`. This reserves the node and checks for external contenders. For paired ABBA comparisons on an active workstation, use `--quiesce paired` (alias `--quiesce abba`), which requires idle managed slots, cool GPU CLTM, idle external AGX (`< 5%`), zero swap growth, and CPU headroom while tolerating steady background desktop noise. Both `headroom` and `paired` re-check throttling and headroom right before spawn (yielding cleanly on spikes), and every receipt records a graduated `timing_grade` (`clean`, `mild_noise`, `throttled`, `contended`) and `launch_assessment` (plus `paired_valid` for `paired` runs); `headroom` and `paired` runs remain ineligible for a quiet-host Row-61 receipt.
 
 ### Pausable vs. non-pausable CPU checks
 
@@ -115,14 +115,37 @@ fast-worker run --profile cpu --no-pausable --cpu-cores 4 -- <command>
 
 **Waiting tradeoff:** A non-pausable CPU job waits in the queue whenever a strict benchmark holds a reservation or exclusive slot, and once admitted it is never suspended by the scheduler (incoming strict drains wait for it to finish instead of pausing it). For long pausable sweeps that need headroom for pauses, set a larger `--est-sec` / `--timeout-sec` or pass `--unbounded`.
 
+### Cooperative MLX GPU pausing (`--gpu-pausable`)
+
+For long, untimed MLX GPU training or validation jobs (never timed `bench` / `headroom` / `paired` / `strict` jobs), pass `--gpu-pausable` so `fast-worker` can transparently pause and resume the job without modifying user scripts and without unsafe `SIGSTOP`:
+
+```bash
+fast-worker submit --profile gpu --gpu-pausable -- .venv/bin/python train.py
+fast-worker pause <job_id>
+fast-worker resume <job_id>
+```
+
+When paused (manually or automatically when a higher-priority/express GPU job arrives), a pure-stdlib `sitecustomize` hook drains Metal (`mx.synchronize()`), frees dead allocator cache (`mx.clear_cache()`), drops `mx.set_wired_limit(0)`, demotes to `PRIO_DARWIN_BG`, and marks unwired `VM_MEMORY_IOACCELERATOR` regions `MADV_DONTNEED` (`Inactive` on macOS — lossless) so XNU compresses/pages live tensors only if another job needs the RAM. `fast-worker` releases the GPU slot and legacy `flock` (keeping `FAST_WORKER_GPU_PROOF` intact), freezes the job's timeout clock while paused, lets the interrupting GPU job run, and seamlessly resumes once the GPU is free.
+
+### Native Bonjour LAN discovery (`_fast-worker._tcp`)
+
+On macOS, a coordinator bound to a LAN interface advertises `_fast-worker._tcp` automatically via `mDNSResponder` (toggle with `--bonjour` / `--no-bonjour`; TXT records carry only `node_id`, `ver`, `proto` — never tokens):
+
+```bash
+fast-worker discover
+fast-worker agent --coordinator bonjour://<coordinator-node-id> --token-file ...
+```
+
+Static LAN URLs keep automatic failover off by default; opt in with `--bonjour-fallback` (requires a pinned `node_id`, a single unambiguous responder, and forbids `https://` → `http://` downgrades).
+
 ## Active Burden Monitoring, Placement & Legacy Interop
 
-- **Sub-2ms Zero-Sudo Telemetry (`fast_worker.telemetry`):**
-  - **macOS:** `ctypes` `sysctlbyname("vm.swapusage")` (`~0.025 ms`), Mach `host_statistics64`, `libproc.proc_listpgrppids` & `proc_pid_rusage(RUSAGE_INFO_V4)`, `NSProcessInfo.thermalState`, IOKit `AGXAccelerator.PerformanceStatistics`, and driver-filtered `libIOReport` (`GPUPH`, `GPU_CLTM`, `GPU Energy`).
+- **Sub-2ms Zero-Sudo Telemetry & Kernel Push (`fast_worker.telemetry`):**
+  - **macOS:** `ctypes` `sysctlbyname("vm.swapusage")` (`~0.025 ms`), Mach `host_statistics64`, `libproc.proc_listpgrppids` & `proc_pid_rusage(RUSAGE_INFO_V6)`, `NSProcessInfo.thermalState`, IOKit `AGXAccelerator.PerformanceStatistics`, driver-filtered `libIOReport` (`GPUPH`, `GPU_CLTM`, `GPU Energy`), plus event-driven `kqueue` `EVFILT_MEMORYSTATUS` and `notify_register_file_descriptor("com.apple.system.thermalpressurelevel")` push notifications for `< 1 ms` reaction to memory/thermal pressure.
   - **Linux:** Pure `/proc/meminfo`, `/proc/stat`, `/proc/<pid>/status`, cgroup v2/v1 CPU quota detection, and optional `nvidia-smi`.
   - **6-state burden machine:** `idle`, `busy_managed`, `reserving_strict`, `contended_external`, `pressured` (soft backpressure blocks `priority >= 0`, CPU, and strict jobs while allowing explicit urgent `priority < 0` GPU/ANE overrides; critical VM/thermal pressure blocks all claims), and `draining`.
-- **Verified OS Core-Tier Placement & Memory Watchdog (`placement.py`, `executor.py`):**
-  - **macOS:** `core_tier=perf` (default QoS, omitting `-c`), `utility` (`taskpolicy -c utility`, avoiding `IOPOL_THROTTLE` disk stalls), `eff` (`taskpolicy -c background` strictly gated on `eff_cores > 0`; falls back cleanly to `-c utility` + `nice +10` on E-coreless M5 Pro/Max), `bg` (`taskpolicy -b`), live PGID-wide demotion/re-promotion (`taskpolicy -b/-B -p` across every PID from `proc_listpgrppids`), optional `caffeinate -i -w`, and a 2s PGID `phys_footprint` watchdog that catches grandchildren missed by `taskpolicy -m -P kill` (exiting `137` / `mem_limit_exceeded`).
+- **Verified OS Core-Tier Placement & Memory Watchdog (`placement.py`, `executor.py`, `sync.py`):**
+  - **macOS:** `core_tier=perf` (default QoS, omitting `-c`), `utility` (`taskpolicy -c utility`, avoiding `IOPOL_THROTTLE` disk stalls), `eff` (`taskpolicy -c background` strictly gated on `eff_cores > 0`; falls back cleanly to `-c utility` + `nice +10` on E-coreless M5 Pro/Max), `bg` (`taskpolicy -b`), zero-subprocess live PGID demotion/re-promotion (`setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG/0)` with `taskpolicy` fallback), `setiopolicy_np` disk throttling, in-process `IOPMAssertionCreateWithName` sleep assertions (with `caffeinate` fallback), `kqueue` `KQ_FILTER_PROC`/`KQ_NOTE_EXIT` instant exit detection, direct APFS `clonefile(2)` + `F_NOCACHE` for large artifact reads, and a PGID `phys_footprint` watchdog that catches grandchildren missed by `taskpolicy -m -P kill` (exiting `137` / `mem_limit_exceeded`).
   - **Linux:** Disjoint logical core slices via `CoreSetAllocator` + `os.sched_setaffinity`, `os.nice`, optional `ionice`, and optional `systemd-run --user --scope`.
   - **Clean teardown:** Every job runs in its own session (`start_new_session=True`), shuts down via `SIGCONT` + `SIGTERM` -> grace -> `SIGKILL` across the entire PGID (`os.killpg`) until fully reaped, and releases `LegacyFlockGuard` strictly *after* all grandchildren exit.
 - **Legacy `fast-gpu-queue` compatibility:** `fast-worker` acquires `/tmp/m4_gpu_validation.lock` (or `/tmp/m5_gpu_validation.lock` on M5) via non-blocking `flock` (reporting external holder PID/command in `status --why` and releasing the lease cleanly without burning retries if an external script holds it) and exports `FAST_SILICON_GPU_LOCK_HELD_PATH`, `FAST_SILICON_GPU_LOCK_HELD=1`, `TMPDIR=/private/tmp`, `NO_PROXY=127.0.0.1,localhost`, `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`, and M4-scoped `M4_GPU_LOCK_HELD=1`. `fast-gpu-queue` CLI callers now delegate to `fast-worker` **by default** (`FAST_WORKER_DELEGATE=0` opts out, with automatic fail-soft fallback if `fast-worker` is unavailable).

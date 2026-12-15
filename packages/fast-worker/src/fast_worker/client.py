@@ -65,6 +65,7 @@ from .protocol import (
     LeaseHeartbeatResult,
     LogChunk,
     SubmitJobResult,
+    ValidationError,
     bundle_path,
     error_from_http,
     job_artifact_path,
@@ -74,8 +75,10 @@ from .protocol import (
     job_heartbeat_path,
     job_logs_path,
     job_path,
+    job_pause_path,
     job_preempt_path,
     job_release_path,
+    job_resume_path,
     node_heartbeat_path,
     node_path,
     owner_path,
@@ -129,8 +132,8 @@ class PayloadTooLargeError(FastWorkerError):
     error_code: str = "payload_too_large"
 
 
-class CoordinatorUnreachableError(FastWorkerError):
-    """Coordinator endpoint could not be reached or timed out."""
+class CoordinatorUnreachableError(FastWorkerError, ConnectionError):
+    """Coordinator endpoint could not be reached, discovered, or timed out."""
 
     status_code: int = 503
     error_code: str = "coordinator_unreachable"
@@ -288,6 +291,50 @@ class _ResilientHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_ResilientHTTPSConnection, req, context=self._context)
 
 
+def resolve_coordinator_url(raw_url: str, *, timeout_sec: float = 2.0) -> str:
+    """Resolve ``bonjour`` / ``bonjour://[<node_id>]`` coordinator URLs via macOS Bonjour.
+
+    Non-Bonjour URLs are returned stripped unchanged. Raises ``CoordinatorUnreachableError``
+    (a ``ConnectionError`` subclass) when no matching coordinator is discovered or when
+    multiple coordinators match ambiguously (requiring an explicit ``bonjour://<node_id>``).
+    """
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ClientConfigError("Coordinator URL must be a non-empty string")
+    cleaned = raw_url.strip()
+    low = cleaned.lower()
+    if low == "bonjour" or low.startswith("bonjour://"):
+        target_node_id: str | None = None
+        if low.startswith("bonjour://"):
+            suffix = cleaned[len("bonjour://") :].strip().strip("/")
+            if suffix:
+                target_node_id = suffix
+        from .discovery import discover_coordinators
+
+        found = discover_coordinators(timeout_sec=float(timeout_sec), node_id=target_node_id)
+        if not found:
+            filter_note = f" matching node_id={target_node_id!r}" if target_node_id else ""
+            raise CoordinatorUnreachableError(
+                f"No fast-worker coordinator discovered via Bonjour{filter_note} "
+                f"within {float(timeout_sec):.1f}s"
+            )
+        if len(found) > 1:
+            if target_node_id is None:
+                choices = ", ".join(
+                    sorted({c.node_id or c.name or c.url for c in found})
+                )
+                raise CoordinatorUnreachableError(
+                    f"Multiple fast-worker coordinators discovered via Bonjour ({choices}); "
+                    "specify bonjour://<node_id> to select one unambiguously"
+                )
+            endpoints = ", ".join(c.url for c in found)
+            raise CoordinatorUnreachableError(
+                f"Multiple fast-worker coordinators matched Bonjour node_id={target_node_id!r} "
+                f"({endpoints}); refusing ambiguous advertisement"
+            )
+        return found[0].url
+    return cleaned
+
+
 def _validate_base_url(base_url: str) -> tuple[str, str]:
     if not isinstance(base_url, str) or not base_url.strip():
         raise ClientConfigError("base_url must be a non-empty HTTP/HTTPS URL")
@@ -323,26 +370,57 @@ class HttpCoordinatorClient:
         self._token: str = token.strip()
         self._timeout_sec: float = float(timeout_sec)
         self._is_loopback: bool = _is_loopback_host(hostname)
+        self._endpoint_lock = threading.Lock()
+        self._opener = self._build_opener(self._is_loopback)
+        self._initial_health_verified: bool = False
+        self._resolved_from_url: str | None = None
+        self._initial_coordinator_node_id: str | None = None
 
+    @staticmethod
+    def _build_opener(is_loopback: bool) -> urllib.request.OpenerDirector:
         handlers: list[urllib.request.BaseHandler] = [
             _ResilientHTTPHandler(),
             _ResilientHTTPSHandler(),
             _NoRedirect(),
         ]
-        if self._is_loopback:
+        if is_loopback:
             # Bypass ambient HTTP_PROXY / ALL_PROXY env vars for loopback connections.
             handlers.insert(0, urllib.request.ProxyHandler({}))
-        self._opener = urllib.request.build_opener(*handlers)
+        return urllib.request.build_opener(*handlers)
 
     @property
     def base_url(self) -> str:
-        return self._base_url
+        with self._endpoint_lock:
+            return self._base_url
+
+    def set_base_url(self, new_base_url: str) -> str:
+        """Atomically re-bind this client to a new validated coordinator URL (e.g. DHCP failover).
+
+        Refuses scheme downgrades from ``https://`` to ``http://`` with ``ValidationError``.
+        """
+        cleaned_url, hostname = _validate_base_url(new_base_url)
+        new_scheme = urlsplit(cleaned_url).scheme.lower()
+        is_loopback = _is_loopback_host(hostname)
+        opener = self._build_opener(is_loopback)
+        with self._endpoint_lock:
+            cur_scheme = urlsplit(self._base_url).scheme.lower()
+            if cur_scheme == "https" and new_scheme != "https":
+                raise ValidationError(
+                    f"Refusing to downgrade coordinator URL scheme from {cur_scheme!r} to {new_scheme!r}"
+                )
+            self._base_url = cleaned_url
+            self._is_loopback = is_loopback
+            self._opener = opener
+        return cleaned_url
 
     @property
     def protected_transport(self) -> bool:
         """Require a literal loopback endpoint or certificate-verified TLS."""
-        endpoint = urlsplit(self._base_url)
-        return endpoint.scheme == "https" or (self._is_loopback and endpoint.hostname != "localhost")
+        with self._endpoint_lock:
+            base = self._base_url
+            is_lb = self._is_loopback
+        endpoint = urlsplit(base)
+        return endpoint.scheme == "https" or (is_lb and endpoint.hostname != "localhost")
 
     def _request_raw(
         self,
@@ -354,7 +432,10 @@ class HttpCoordinatorClient:
         headers: Mapping[str, str] | None = None,
         timeout_sec: float | None = None,
     ) -> tuple[int, bytes]:
-        url = f"{self._base_url}{path}"
+        with self._endpoint_lock:
+            base_url = self._base_url
+            opener = self._opener
+        url = f"{base_url}{path}"
         if query:
             url = f"{url}?{urlencode(query)}"
 
@@ -370,7 +451,7 @@ class HttpCoordinatorClient:
         req = urllib.request.Request(url=url, data=body, headers=req_headers, method=method)
         effective_timeout = self._timeout_sec if timeout_sec is None else float(timeout_sec)
         try:
-            with self._opener.open(req, timeout=effective_timeout) as resp:
+            with opener.open(req, timeout=effective_timeout) as resp:
                 return int(resp.status), resp.read()
         except urllib.error.HTTPError as exc:
             status_code = int(exc.code)
@@ -410,7 +491,7 @@ class HttpCoordinatorClient:
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise CoordinatorUnreachableError(
-                f"Cannot reach coordinator at {self._base_url}: {exc}"
+                f"Cannot reach coordinator at {base_url}: {exc}"
             ) from exc
 
     def _request_json(
@@ -591,6 +672,16 @@ class HttpCoordinatorClient:
         data = self._request_json("POST", job_preempt_path(job_id), json_body=body)
         return JobRecord.from_dict(data)
 
+    def pause_job(self, job_id: str) -> JobRecord:
+        """POST /v1/jobs/{job_id}/pause."""
+        data = self._request_json("POST", job_pause_path(job_id), json_body={})
+        return JobRecord.from_dict(data)
+
+    def resume_job(self, job_id: str) -> JobRecord:
+        """POST /v1/jobs/{job_id}/resume."""
+        data = self._request_json("POST", job_resume_path(job_id), json_body={})
+        return JobRecord.from_dict(data)
+
     def submit_job(self, spec: JobSpec) -> JobRecord:
         """POST /v1/jobs."""
         return self.submit_job_result(spec).job
@@ -691,6 +782,8 @@ class HttpCoordinatorClient:
         paused_since: float | None = None,
         paused_sec: float | None = None,
         paused_count: int | None = None,
+        paused: bool | None = None,
+        paused_gpu_uma_mib: float | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
         payload = JobHeartbeatPayload(
@@ -704,6 +797,8 @@ class HttpCoordinatorClient:
             paused_since=paused_since,
             paused_sec=paused_sec,
             paused_count=paused_count,
+            paused=paused,
+            paused_gpu_uma_mib=paused_gpu_uma_mib,
         )
         data = self._request_json(
             "POST", job_heartbeat_path(job_id), json_body=payload.to_dict()
@@ -805,14 +900,17 @@ class HttpCoordinatorClient:
         Returns the stored byte length (or ``-1`` if Content-Length is omitted) on HTTP 200,
         or ``None`` on HTTP 404 (not found), 405 (legacy coordinator), or 501.
         """
-        url = f"{self._base_url}{bundle_path(bundle_id)}"
+        with self._endpoint_lock:
+            base_url = self._base_url
+            opener = self._opener
+        url = f"{base_url}{bundle_path(bundle_id)}"
         req_headers: dict[str, str] = {
             HEADER_AUTHORIZATION: f"Bearer {self._token}",
             "User-Agent": _USER_AGENT,
         }
         req = urllib.request.Request(url=url, data=None, headers=req_headers, method="HEAD")
         try:
-            with self._opener.open(req, timeout=self._timeout_sec) as resp:
+            with opener.open(req, timeout=self._timeout_sec) as resp:
                 if int(resp.status) != 200:
                     return None
                 raw_cl = resp.headers.get("Content-Length")
@@ -853,7 +951,7 @@ class HttpCoordinatorClient:
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise CoordinatorUnreachableError(
-                f"Cannot reach coordinator at {self._base_url}: {exc}"
+                f"Cannot reach coordinator at {base_url}: {exc}"
             ) from exc
 
     def bundle_exists(self, bundle_id: str) -> bool:
@@ -1026,7 +1124,12 @@ def _try_connect_from_daemon_json(
     if not _is_valid_authenticated_health(resp, expected_instance_id=expected_inst):
         return None, info, "health_mismatch"
 
-    return HttpCoordinatorClient(daemon_url, token), info, "ok"
+    client = HttpCoordinatorClient(daemon_url, token)
+    client._initial_health_verified = True
+    raw_nid = resp.get("node_id")
+    if isinstance(raw_nid, str) and raw_nid.strip():
+        client._initial_coordinator_node_id = raw_nid.strip()
+    return client, info, "ok"
 
 
 def _read_log_tail(log_path: Path, start_offset: int, max_bytes: int = 4096) -> str:
@@ -1084,9 +1187,10 @@ def connect_or_autostart(
     """
     explicit_url = (url or os.environ.get("FAST_WORKER_URL") or "").strip()
 
-    # 1. Explicit URL mode (remote or explicit local): NEVER auto-starts.
+    # 1. Explicit URL mode (remote, Bonjour, or explicit local): NEVER auto-starts.
     if explicit_url:
-        cleaned_url, hostname = _validate_base_url(explicit_url)
+        resolved_explicit = resolve_coordinator_url(explicit_url)
+        cleaned_url, hostname = _validate_base_url(resolved_explicit)
         token, _ = load_token(token_file=token_file)
         if token is None and _is_loopback_host(hostname):
             local_dir = resolve_state_dir(state_dir)
@@ -1104,7 +1208,13 @@ def connect_or_autostart(
             raise CoordinatorUnreachableError(
                 f"Coordinator at {cleaned_url} returned unexpected health payload"
             )
-        return HttpCoordinatorClient(cleaned_url, token)
+        client = HttpCoordinatorClient(cleaned_url, token)
+        client._initial_health_verified = True
+        client._resolved_from_url = explicit_url
+        raw_nid = resp.get("node_id")
+        if isinstance(raw_nid, str) and raw_nid.strip():
+            client._initial_coordinator_node_id = raw_nid.strip()
+        return client
 
     # 2. Local zero-config mode: lock-free Fast Path first.
     resolved_dir = resolve_state_dir(state_dir)
@@ -1277,5 +1387,6 @@ __all__ = [
     "connect_or_autostart",
     "load_token",
     "read_daemon_info",
+    "resolve_coordinator_url",
     "resolve_state_dir",
 ]

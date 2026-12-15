@@ -5081,6 +5081,420 @@ def test_fs_lucn_default_excludes_lean_lake_nested_gitignore_and_live_repo(
         )
 
 
+def test_fs_besp_bundle_workspace_sibling_deps_and_safety(tmp_path: Path) -> None:
+    """fs-besp: auto-include transitive workspace sibling src/** & pyproject.toml safely."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+    (outside / "escape_dir").mkdir()
+    (outside / "escape_dir" / "leak.py").write_text("LEAK = 1\n", encoding="utf-8")
+    (outside / "outside.toml").write_text("[project]\nname = 'evil'\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname = 'root-ws'\n", encoding="utf-8")
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "run.py").write_text("print('run')\n", encoding="utf-8")
+
+    def _mk_pkg(dir_name: str, toml_text: str, mod_name: str) -> Path:
+        p = repo / "packages" / dir_name
+        (p / "src" / mod_name).mkdir(parents=True)
+        (p / "pyproject.toml").write_text(toml_text, encoding="utf-8")
+        (p / "src" / mod_name / "__init__.py").write_text(f"MOD = {mod_name!r}\n", encoding="utf-8")
+        (p / "README.md").write_text(f"# {dir_name}\n", encoding="utf-8")
+        (p / "tests").mkdir()
+        (p / "tests" / f"test_{mod_name}.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+        return p
+
+    # fast-app -> fast-shared -> fast_search (via mismatched dir 'core_search' + PEP 503 name)
+    _mk_pkg(
+        "fast-app",
+        "[project]\nname = 'fast-app'\ndependencies = ['fast_shared>=0.1.0', 'numpy>=1.26']\n"
+        "[project.optional-dependencies]\nextra = ['opt-only']\n",
+        "fast_app",
+    )
+    shared = _mk_pkg(
+        "fast-shared",
+        "[project]\nname = 'Fast.Shared'\n"
+        "dependencies = [\"Fast.Search[simd]>=0.1.0; python_version>='3.12'\"]\n",
+        "fast_shared",
+    )
+    (shared / "src" / "fast_shared" / "embeddings.py").write_text("EMB = 1\n", encoding="utf-8")
+
+    search = _mk_pkg(
+        "core_search",
+        "[project]\nname = 'fast-search'\ndependencies = []\n",
+        "fast_search",
+    )
+    (search / "src" / "fast_search" / "_math.py").write_text("MATH = 1\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "link_math.py").symlink_to("_math.py")
+    (search / "src" / "fast_search" / "escape.py").symlink_to(outside / "secret.py")
+    (search / "src" / "fast_search" / "escape_rel.py").symlink_to("../../../../../outside/secret.py")
+    (search / "src" / "fast_search" / "escape_dir").symlink_to(outside / "escape_dir")
+    (search / "src" / "fast_search" / "__pycache__").mkdir()
+    (search / "src" / "fast_search" / "__pycache__" / "_math.cpython-312.pyc").write_bytes(b"PYC")
+    (search / "src" / "fast_search" / "native.so").write_bytes(b"ELF")
+    (search / "src" / "fast_search" / "native.dylib").write_bytes(b"MACHO")
+    (search / "src" / "fast_search" / ".env").write_text("KEY=1\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "cert.pem").write_text("PEM\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "weights.safetensors").write_bytes(b"WT")
+    (search / "src" / "fast_search" / "artifacts").mkdir()
+    (search / "src" / "fast_search" / "artifacts" / "dump.json").write_text("{}\n", encoding="utf-8")
+    (search / "src" / ".gitignore").write_text("*.gen.py\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "auto.gen.py").write_text("GEN = 1\n", encoding="utf-8")
+    (search / "artifacts").mkdir()
+    (search / "artifacts" / "big.bin").write_bytes(b"BIN")
+
+    # Optional-only, unrelated, and reverse-dependency siblings must NOT be pulled in.
+    _mk_pkg("opt-only", "[project]\nname = 'opt-only'\ndependencies = []\n", "opt_only")
+    _mk_pkg("unrelated", "[project]\nname = 'unrelated'\ndependencies = []\n", "unrelated")
+    _mk_pkg("consumer", "[project]\nname = 'consumer'\ndependencies = ['fast-app']\n", "consumer")
+
+    # Cycle (including self-dep) and symlinked-src / malformed siblings.
+    cyc_a = _mk_pkg(
+        "cyc-a",
+        "[project]\nname = 'cyc-a'\ndependencies = ['cyc-a', 'cyc-b']\n",
+        "cyc_a",
+    )
+    (cyc_a / "src" / "cyc_a" / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+    _mk_pkg("cyc-b", "[project]\nname = 'cyc-b'\ndependencies = ['cyc-a']\n", "cyc_b")
+
+    bad_toml = repo / "packages" / "bad-toml"
+    (bad_toml / "src" / "bad_toml").mkdir(parents=True)
+    (bad_toml / "pyproject.toml").write_text("[project\nbroken =", encoding="utf-8")
+    (bad_toml / "src" / "bad_toml" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+
+    bad_utf8 = repo / "packages" / "bad-utf8"
+    (bad_utf8 / "src" / "bad_utf8").mkdir(parents=True)
+    (bad_utf8 / "pyproject.toml").write_bytes(b"\xff\xfe\x00\x01")
+    (bad_utf8 / "src" / "bad_utf8" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+
+    bad_deps = _mk_pkg(
+        "bad-deps",
+        "[project]\nname = 'bad-deps'\ndependencies = ['fast-search', 123]\n",
+        "bad_deps",
+    )
+    assert bad_deps.is_dir()
+
+    sym_src_pkg = repo / "packages" / "sym-src"
+    sym_src_pkg.mkdir(parents=True)
+    (sym_src_pkg / "pyproject.toml").write_text(
+        "[project]\nname = 'sym-src'\ndependencies = []\n", encoding="utf-8"
+    )
+    (sym_src_pkg / "src").symlink_to(outside / "escape_dir")
+    _mk_pkg("uses-sym", "[project]\nname = 'uses-sym'\ndependencies = ['sym-src']\n", "uses_sym")
+
+    def _members(data: bytes) -> set[str]:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            return set(tf.getnames())
+
+    # 1. Transitive inclusion + strict exclusions + determinism.
+    d1, sha1 = pack_bundle(repo, include_globs=("packages/fast-app/src/**",))
+    os.utime(search / "src" / "fast_search" / "_math.py", (1_200_000, 1_200_000))
+    d2, sha2 = pack_bundle(repo, include_globs=("packages/fast-app/src/**",))
+    assert sha1 == sha2 and d1 == d2
+    names = _members(d1)
+    assert "packages/fast-app/src/fast_app/__init__.py" in names
+    assert "packages/fast-shared/src/fast_shared/__init__.py" in names
+    assert "packages/fast-shared/src/fast_shared/embeddings.py" in names
+    assert "packages/fast-shared/pyproject.toml" in names
+    assert "packages/core_search/src/fast_search/_math.py" in names
+    assert "packages/core_search/src/fast_search/link_math.py" in names
+    assert "packages/core_search/pyproject.toml" in names
+    for forbidden in (
+        "packages/opt-only",
+        "packages/unrelated",
+        "packages/consumer",
+        "packages/core_search/tests",
+        "packages/core_search/artifacts",
+        "__pycache__",
+        ".pyc",
+        ".so",
+        ".dylib",
+        ".env",
+        ".pem",
+        ".safetensors",
+        "auto.gen.py",
+        "escape.py",
+        "escape_rel.py",
+        "escape_dir",
+        "packages/core_search/src/fast_search/artifacts",
+    ):
+        assert not any(forbidden in n for n in names), f"unexpected member matching {forbidden!r}: {names}"
+
+    # 2. Single file inside src/ and extra_includes both trigger sibling inclusion.
+    names_single = _members(
+        pack_bundle(repo, include_globs=("packages/fast-shared/src/fast_shared/embeddings.py",))[0]
+    )
+    assert "packages/fast-shared/src/fast_shared/embeddings.py" in names_single
+    assert "packages/core_search/src/fast_search/_math.py" in names_single
+    assert "packages/fast-shared/src/fast_shared/__init__.py" not in names_single
+    assert not any(n.startswith("packages/fast-app/") for n in names_single)
+
+    names_extra = _members(
+        pack_bundle(
+            repo,
+            include_globs=("scripts/run.py",),
+            extra_includes=("packages/fast-shared/src",),
+        )[0]
+    )
+    assert "scripts/run.py" in names_extra
+    assert "packages/core_search/src/fast_search/_math.py" in names_extra
+
+    # 3. Explicit --bundle-exclude wins over auto-included sibling.
+    names_exc = _members(
+        pack_bundle(
+            repo,
+            include_globs=("packages/fast-shared/src/**",),
+            exclude_globs=("packages/core_search/**",),
+        )[0]
+    )
+    assert "packages/fast-shared/src/fast_shared/embeddings.py" in names_exc
+    assert not any(n.startswith("packages/core_search/") for n in names_exc)
+
+    # 4. Unrelated includes (or non-src package files) do NOT pull siblings.
+    for globs, expected in (
+        (("scripts/run.py",), {"scripts/run.py"}),
+        (("packages/fast-shared/README.md",), {"packages/fast-shared/README.md"}),
+    ):
+        got = _members(pack_bundle(repo, include_globs=globs)[0])
+        assert got == expected, f"globs={globs} bloated bundle: {got}"
+    # Bare 'pyproject.toml' matches by basename across packages/*, and must pull zero src/** files.
+    got_toml = _members(pack_bundle(repo, include_globs=("pyproject.toml",))[0])
+    assert "pyproject.toml" in got_toml
+    assert all(n.endswith("pyproject.toml") and "/src/" not in n for n in got_toml), got_toml
+
+    # 5. Cycles terminate cleanly and preserve explicit single-file selection in seed package.
+    names_cyc = _members(pack_bundle(repo, include_globs=("packages/cyc-a/src/cyc_a/__init__.py",))[0])
+    assert "packages/cyc-a/src/cyc_a/__init__.py" in names_cyc
+    assert "packages/cyc-a/src/cyc_a/other.py" not in names_cyc
+    assert "packages/cyc-b/src/cyc_b/__init__.py" in names_cyc
+    assert "packages/cyc-b/pyproject.toml" in names_cyc
+
+    # 6. Malformed / non-UTF-8 / mixed-type pyproject.toml and escaping symlinked src degrade safely.
+    assert _members(pack_bundle(repo, include_globs=("packages/bad-toml/src/**",))[0]) == {
+        "packages/bad-toml/src/bad_toml/__init__.py"
+    }
+    assert _members(pack_bundle(repo, include_globs=("packages/bad-utf8/src/**",))[0]) == {
+        "packages/bad-utf8/src/bad_utf8/__init__.py"
+    }
+    names_bad_deps = _members(pack_bundle(repo, include_globs=("packages/bad-deps/src/**",))[0])
+    assert "packages/core_search/src/fast_search/_math.py" in names_bad_deps
+    names_sym = _members(pack_bundle(repo, include_globs=("packages/uses-sym/src/**",))[0])
+    assert not any("leak.py" in n or n.startswith("packages/sym-src/src") for n in names_sym)
+
+    # 7. Symlinked pyproject.toml is skipped safely (not read or bundled).
+    sym_py_pkg = repo / "packages" / "sym-py"
+    (sym_py_pkg / "src" / "sym_py").mkdir(parents=True)
+    (sym_py_pkg / "pyproject.toml").symlink_to(outside / "outside.toml")
+    (sym_py_pkg / "src" / "sym_py" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    _mk_pkg("uses-sym-py", "[project]\nname = 'uses-sym-py'\ndependencies = ['evil']\n", "uses_sym_py")
+    names_sym_py = _members(pack_bundle(repo, include_globs=("packages/uses-sym-py/src/**",))[0])
+    assert not any(n.startswith("packages/sym-py/") for n in names_sym_py)
+
+    # 8. Live monorepo smoke check: fast-shared auto-includes fast-search well under 20 MiB.
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "packages" / "fast-shared" / "pyproject.toml").is_file() and (
+        repo_root / "packages" / "fast-search" / "pyproject.toml"
+    ).is_file():
+        live_shared, _ = pack_bundle(repo_root, include_globs=("packages/fast-shared/src/**",))
+        assert len(live_shared) < MAX_BUNDLE_BYTES
+        live_names = _members(live_shared)
+        assert "packages/fast-search/src/fast_search/_math.py" in live_names
+        assert "packages/fast-search/pyproject.toml" in live_names
+        assert not any(n.startswith("packages/fast-worker/") for n in live_names)
+        assert not any(n.startswith("packages/fast-search/tests/") for n in live_names)
+
+    # 9. tomllib / ctypes / logging remain lazy when sync is imported without workspace resolution.
+    pkg_src = str(Path(__file__).resolve().parents[1] / "src")
+    probe = (
+        "import sys; "
+        f"sys.path.insert(0, {pkg_src!r}); "
+        "import fast_worker; "
+        "bad = [m for m in ('ctypes', 'tomllib', 'logging', 'mlx', 'numpy', 'fast_shared') if m in sys.modules]; "
+        "assert not bad, bad; "
+        "from fast_worker.sync import pack_bundle; "
+        f"pack_bundle({str(repo)!r}, include_globs=('scripts/run.py',)); "
+        "bad2 = [m for m in ('ctypes', 'tomllib', 'logging') if m in sys.modules]; "
+        "assert not bad2, bad2"
+    )
+    subprocess.run([sys.executable, "-IB", "-c", probe], check=True)
+
+
+def test_fs_besp_resolve_bundle_execution_shell_wrapper_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """fs-besp: warn on shell -c relative .venv/bin/ paths under auto without rewriting cmd."""
+    import logging
+
+    from fast_worker.sync import resolve_bundle_execution
+
+    base_repo = tmp_path / "base_repo"
+    venv_bin = base_repo / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_py = venv_bin / "python"
+    venv_py.symlink_to(sys.executable)
+    real_base_repo = Path(os.path.realpath(base_repo))
+    real_venv_bin = real_base_repo / ".venv" / "bin"
+    real_venv_py = real_venv_bin / "python"
+
+    workdir = tmp_path / "bundle_wd"
+    workdir.mkdir()
+
+    # Positive cases: sh/bash/zsh -c variants and delimiters emit a warning and keep cmd untouched.
+    warn_cmds = [
+        ["sh", "-c", ".venv/bin/python -m pytest"],
+        ["/bin/sh", "-ec", "./.venv/bin/pytest -q"],
+        ["/bin/bash", "-lc", "echo hi && .venv/bin/python run.py"],
+        ["bash", "-euo", "pipefail", "-c", ".venv/bin/python3 -V"],
+        ["bash", "--noprofile", "--rcfile", "myrc", "-c", "'.venv/bin/python' a.py"],
+        ["bash", "-co", "pipefail", '".venv/bin/python" a.py'],
+        ["zsh", "-c", "echo $(.venv/bin/python -V)"],
+        ["/bin/zsh", "-f", "-c", "PY=.venv/bin/python; $PY -V"],
+        ["sh", "-c", "true;.venv/bin/python -V"],
+        ["sh", "-c", "echo hi|.venv/bin/python -"],
+        ["sh", "-c", "echo `.venv/bin/python -V`"],
+    ]
+    for raw_cmd in warn_cmds:
+        caplog.clear()
+        collected: list[str] = []
+        with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+            out_cmd, out_env = resolve_bundle_execution(
+                raw_cmd,
+                {},
+                workdir=workdir,
+                sync_mode="bundle",
+                python_mode="auto",
+                base_repo_dir=base_repo,
+                base_env={"PATH": f"/usr/bin{os.pathsep}/bin"},
+                warnings_out=collected,
+            )
+        assert out_cmd == raw_cmd, f"shell cmd must never be rewritten: {raw_cmd} -> {out_cmd}"
+        assert len(collected) == 1, f"expected 1 warning for {raw_cmd}, got {collected}"
+        assert ".venv/bin/" in collected[0]
+        assert "PATH" in collected[0]
+        assert any(collected[0] in rec.getMessage() for rec in caplog.records)
+        assert out_env["PATH"].split(os.pathsep) == [str(real_venv_bin), "/usr/bin", "/bin"]
+
+    # Deduplicates base-repo .venv/bin if already present later in PATH (moving it to front).
+    _, dedup_env = resolve_bundle_execution(
+        ["sh", "-c", "python -V"],
+        {},
+        workdir=workdir,
+        sync_mode="bundle",
+        python_mode="auto",
+        base_repo_dir=base_repo,
+        base_env={"PATH": os.pathsep.join(["/usr/bin", str(real_venv_bin), "/bin"])},
+    )
+    assert dedup_env["PATH"].split(os.pathsep) == [str(real_venv_bin), "/usr/bin", "/bin"]
+
+    # Without an existing PATH, do not inject a truncated PATH (still warn without claiming PATH edit).
+    no_path_warnings: list[str] = []
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+        _, no_path_env = resolve_bundle_execution(
+            ["sh", "-c", ".venv/bin/python run.py"],
+            {},
+            workdir=workdir,
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=base_repo,
+            base_env=None,
+            warnings_out=no_path_warnings,
+        )
+    assert "PATH" not in no_path_env
+    assert len(no_path_warnings) == 1
+    assert "prepended to PATH" not in no_path_warnings[0]
+
+    # Negative cases under auto: must NOT emit a warning.
+    quiet_cmds = [
+        ["sh", "-c", "/abs/path/.venv/bin/python run.py"],
+        ["sh", "-c", "/abs/./.venv/bin/python run.py"],
+        ["sh", "-c", "foo/.venv/bin/python run.py"],
+        ["sh", "-c", "foo.venv/bin/python run.py"],
+        ["sh", "-c", "../.venv/bin/python run.py"],
+        ["sh", "-c", "python -m pytest"],
+        ["sh", "-c", "echo ok"],
+        ["sh", "script.sh", "-c", ".venv/bin/python run.py"],
+        ["sh", "--", "-c", ".venv/bin/python run.py"],
+        ["bash", "-o", "-c", "script.sh"],
+        ["bash", "--rcfile", "-c", "script.sh"],
+        ["python", "-c", "print('.venv/bin/python')"],
+    ]
+    for raw_cmd in quiet_cmds:
+        caplog.clear()
+        collected = []
+        with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+            resolve_bundle_execution(
+                raw_cmd,
+                {},
+                workdir=workdir,
+                sync_mode="bundle",
+                python_mode="auto",
+                base_repo_dir=base_repo,
+                base_env={"PATH": "/usr/bin"},
+                warnings_out=collected,
+            )
+        assert collected == [], f"unexpected warning for {raw_cmd}: {collected}"
+        assert caplog.records == []
+
+    # python_mode='none' and sync_mode='none' stay silent and leave cmd/env untouched.
+    shell_cmd = ["/bin/bash", "-lc", ".venv/bin/python run.py"]
+    for smode, pmode in (("bundle", "none"), ("none", "auto")):
+        caplog.clear()
+        collected = []
+        with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+            res = resolve_bundle_execution(
+                shell_cmd,
+                {"KEEP": "1"},
+                workdir=workdir,
+                sync_mode=smode,
+                python_mode=pmode,
+                base_repo_dir=base_repo,
+                base_env={"PATH": "/usr/bin"},
+                warnings_out=collected,
+            )
+        assert res == (shell_cmd, {"KEEP": "1"})
+        assert collected == []
+        assert caplog.records == []
+
+    # When workdir/.venv/bin actually exists, do not warn.
+    wd_with_venv = tmp_path / "wd_with_venv"
+    (wd_with_venv / ".venv" / "bin").mkdir(parents=True)
+    collected = []
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+        resolve_bundle_execution(
+            ["sh", "-c", ".venv/bin/python run.py"],
+            {},
+            workdir=wd_with_venv,
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=base_repo,
+            warnings_out=collected,
+        )
+    assert collected == []
+
+    # Normal cmd[0] rewriting stays intact with zero warnings and no PATH mutation.
+    collected = []
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+        direct_cmd, direct_env = resolve_bundle_execution(
+            [".venv/bin/python", "-m", "pytest"],
+            {},
+            workdir=workdir,
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=base_repo,
+            base_env={"PATH": "/usr/bin"},
+            warnings_out=collected,
+        )
+    assert direct_cmd == [str(real_venv_py), "-m", "pytest"]
+    assert "PATH" not in direct_env
+    assert collected == []
+
+
+
 
 
 

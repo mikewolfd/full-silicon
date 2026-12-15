@@ -135,6 +135,8 @@ class LegacyFlockGuard:
         self._canonical_path = canonical_lock_path(lock_path)
         self._fd: int | None = None
         self._proof = None
+        self._proof_job_id: str | None = None
+        self._proof_node_id: str | None = None
         self._lock = threading.Lock()
 
     @property
@@ -211,14 +213,20 @@ class LegacyFlockGuard:
             except OSError:
                 # Proof is optional. Keep running with the GPU flock held.
                 return
+            self._proof_job_id = str(job_id)
+            self._proof_node_id = str(env["FAST_WORKER_NODE_ID"])
             env[GPU_PROOF_ENV] = self._proof.name
 
     def bind_child_proof(self, env: dict[str, str], pgid: int) -> None:
         with self._lock:
             if self._proof is not None and self._fd is not None:
                 try:
+                    job_id = env["FAST_WORKER_JOB_ID"]
+                    node_id = env["FAST_WORKER_NODE_ID"]
+                    self._proof_job_id = str(job_id)
+                    self._proof_node_id = str(node_id)
                     offset = _reservation_offset(
-                        env["FAST_WORKER_JOB_ID"], env["FAST_WORKER_NODE_ID"], pgid, os.fstat(self._fd),
+                        job_id, node_id, pgid, os.fstat(self._fd),
                     )
                     fcntl.lockf(self._proof, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
                 except OSError:
@@ -242,14 +250,63 @@ class LegacyFlockGuard:
                 pass
             self._proof = None
 
+    def release_keeping_proof(self) -> None:
+        """Unlock and close the flock FD while keeping the proof file alive for resume."""
+        with self._lock:
+            if self._proof is not None:
+                try:
+                    fcntl.lockf(self._proof, fcntl.LOCK_UN, 0, 0)
+                except OSError:
+                    self._close_proof_locked()
+            fd = self._fd
+            self._fd = None
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def reacquire_and_rebind(self, pgid: int, *, retry_sec: float = 0.5) -> bool:
+        """Non-blockingly reacquire the flock and re-bind any existing child proof record lock."""
+        try:
+            self.acquire_nonblocking(retry_sec=retry_sec)
+        except LegacyLockBusyError:
+            return False
+        with self._lock:
+            if (
+                self._proof is not None
+                and self._fd is not None
+                and self._proof_job_id is not None
+                and self._proof_node_id is not None
+            ):
+                try:
+                    offset = _reservation_offset(
+                        self._proof_job_id,
+                        self._proof_node_id,
+                        pgid,
+                        os.fstat(self._fd),
+                    )
+                    fcntl.lockf(self._proof, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+                except OSError:
+                    self._close_proof_locked()
+        return True
+
     def release(self) -> None:
-        """Idempotently unlock and close the lock file descriptor."""
+        """Idempotently unlock and close the lock file descriptor and proof file."""
         with self._lock:
             fd = self._fd
-            if fd is None:
-                return
             self._fd = None
             self._close_proof_locked()
+            self._proof_job_id = None
+            self._proof_node_id = None
+        if fd is None:
+            return
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
