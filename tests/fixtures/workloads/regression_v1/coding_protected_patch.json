@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "fixture_id": "coding_protected_patch",
+  "ticket": "fs-vqua",
+  "blind_confirmation_eligible": false,
+  "lineage": "synthetic_regression_only",
+  "vectors": [
+    {
+      "id": "comp_01_rle_encode",
+      "task_kind": "completion",
+      "source_family": "synthetic_regression_only",
+      "blind_confirmation_eligible": false,
+      "prompt": "Implement rle_encode(text: str) -> list[tuple[str, int]] returning contiguous (char, count) runs.",
+      "original_source": "",
+      "protected_functions": [],
+      "reference_solution": "def rle_encode(text: str) -> list[tuple[str, int]]:\n    if not text:\n        return []\n    out = []\n    cur, cnt = text[0], 1\n    for ch in text[1:]:\n        if ch == cur:\n            cnt += 1\n        else:\n            out.append((cur, cnt))\n            cur, cnt = ch, 1\n    out.append((cur, cnt))\n    return out\n",
+      "tests": [
+        "assert rle_encode('') == []",
+        "assert rle_encode('aaabbc') == [('a', 3), ('b', 2), ('c', 1)]",
+        "assert rle_encode('xyz') == [('x', 1), ('y', 1), ('z', 1)]"
+      ],
+      "negative_controls": {
+        "wrong_behavior": "def rle_encode(text: str):\n    return [(ch, 1) for ch in text]\n",
+        "syntax_error": "def rle_encode(text: str)\n    return []\n"
+      },
+      "sha256": "2d4c2d72068e4dc12dc7a43cb9727a6f7311918280b8431aa22d057113f2a18e"
+    },
+    {
+      "id": "comp_02_clamp_window",
+      "task_kind": "completion",
+      "source_family": "synthetic_regression_only",
+      "blind_confirmation_eligible": false,
+      "prompt": "Implement clamp_window(values: list[int], lo: int, hi: int) -> list[int]; raise ValueError if lo > hi.",
+      "original_source": "",
+      "protected_functions": [],
+      "reference_solution": "def clamp_window(values: list[int], lo: int, hi: int) -> list[int]:\n    if lo > hi:\n        raise ValueError('lo > hi')\n    return [lo if v < lo else (hi if v > hi else v) for v in values]\n",
+      "tests": [
+        "assert clamp_window([-5, 0, 4, 12], 0, 10) == [0, 0, 4, 10]",
+        "assert clamp_window([], 2, 2) == []",
+        "try:\n    clamp_window([1], 5, 2)\n    raise AssertionError('expected ValueError')\nexcept ValueError:\n    pass"
+      ],
+      "negative_controls": {
+        "wrong_behavior": "def clamp_window(values, lo, hi):\n    return list(values)\n",
+        "syntax_error": "def clamp_window(values, lo, hi):\n    return [lo for\n"
+      },
+      "sha256": "1ef26420e151efd4545208927fba7a4b4ffacd4ca0e29967aeffcd1fb84f87cb"
+    },
+    {
+      "id": "infill_01_moving_sum",
+      "task_kind": "infill",
+      "source_family": "synthetic_regression_only",
+      "blind_confirmation_eligible": false,
+      "prompt": "Replace TODO in moving_sum(xs, k) to return exact length-(len(xs)-k+1) sliding sums; raise ValueError if k < 1 or k > len(xs).",
+      "original_source": "def _validate_k(n: int, k: int) -> None:\n    if k < 1 or k > n:\n        raise ValueError('invalid window')\n\ndef moving_sum(xs: list[int], k: int) -> list[int]:\n    _validate_k(len(xs), k)\n    # TODO: compute sliding sums\n    return []\n",
+      "protected_functions": [
+        "_validate_k"
+      ],
+      "reference_solution": "def _validate_k(n: int, k: int) -> None:\n    if k < 1 or k > n:\n        raise ValueError('invalid window')\n\ndef moving_sum(xs: list[int], k: int) -> list[int]:\n    _validate_k(len(xs), k)\n    cur = sum(xs[:k])\n    out = [cur]\n    for i in range(k, len(xs)):\n        cur += xs[i] - xs[i - k]\n        out.append(cur)\n    return out\n",
+      "tests": [
+        "assert moving_sum([1, 2, 3, 4, 5], 3) == [6, 9, 12]",
+        "assert moving_sum([7], 1) == [7]",
+        "try:\n    moving_sum([1, 2], 3)\n    raise AssertionError('expected ValueError')\nexcept ValueError:\n    pass"
+      ],
+      "negative_controls": {
+        "wrong_behavior": "def _validate_k(n: int, k: int) -> None:\n    if k < 1 or k > n:\n        raise ValueError('invalid window')\ndef moving_sum(xs, k):\n    _validate_k(len(xs), k)\n    return [sum(xs)]\n",
+        "protected_edit": "def _validate_k(n: int, k: int) -> None:\n    if k <= 0:\n        raise ValueError('invalid window')\ndef moving_sum(xs, k):\n    _validate_k(len(xs), k)\n    return [sum(xs[i:i+k]) for i in range(len(xs)-k+1)]\n",
+        "syntax_error": "def moving_sum(xs, k):\n    return [[\n"
+      },
+      "sha256": "817608184dd4aa68fa5456191bb7c3831be307eb74c3b27f829b41a4f00e12c7"
+    },
+    {
+      "id": "infill_02_parse_kv",
+      "task_kind": "infill",
+      "source_family": "synthetic_regression_only",
+      "blind_confirmation_eligible": false,
+      "prompt": "Fill parse_kv(raw) to split semicolon-separated key=value pairs (stripping whitespace, splitting on first '='), preserving _clean_key unchanged.",
+      "original_source": "def _clean_key(key: str) -> str:\n    return key.strip().lower()\n\ndef parse_kv(raw: str) -> dict[str, str]:\n    # TODO\n    return {}\n",
+      "protected_functions": [
+        "_clean_key"
+      ],
+      "reference_solution": "def _clean_key(key: str) -> str:\n    return key.strip().lower()\n\ndef parse_kv(raw: str) -> dict[str, str]:\n    out: dict[str, str] = {}\n    for part in raw.split(';'):\n        part = part.strip()\n        if not part or '=' not in part:\n            continue\n        k, v = part.split('=', 1)\n        out[_clean_key(k)] = v.strip()\n    return out\n",
+      "tests": [
+        "assert parse_kv('A=1; b = two=2 ; ') == {'a': '1', 'b': 'two=2'}",
+        "assert parse_kv('') == {}"
+      ],
+      "negative_controls": {
+        "wrong_behavior": "def _clean_key(key: str) -> str:\n    return key.strip().lower()\ndef parse_kv(raw: str):\n    return {}\n",
+        "protected_edit": "def _clean_key(key: str) -> str:\n    return key.strip().upper()\ndef parse_kv(raw: str):\n    return {'a': '1'}\n",
+        "syntax_error": "def parse_kv(raw):\n    if True return {}\n"
+      },
+      "sha256": "15a3bb95486e4ea97662b2679f11bdb043345b4c7c9ebb0038ad5d72615ab0ed"
+    },
+    {
+      "id": "patch_01_fee_tier",
+      "task_kind": "protected_patch",
+      "source_family": "synthetic_regression_only",
+      "blind_confirmation_eligible": false,
+      "prompt": "Fix compute_total_cents so amounts >= 10000 receive a 500-cent discount after fee_cents, without modifying audit_tag or fee_cents.",
+      "original_source": "def audit_tag(code: str) -> str:\n    return f'AUD-{code.upper()}'\n\ndef fee_cents(amount: int) -> int:\n    return (amount * 3) // 100\n\ndef compute_total_cents(amount: int) -> int:\n    return amount + fee_cents(amount)\n",
+      "protected_functions": [
+        "audit_tag",
+        "fee_cents"
+      ],
+      "reference_solution": "def audit_tag(code: str) -> str:\n    return f'AUD-{code.upper()}'\n\ndef fee_cents(amount: int) -> int:\n    return (amount * 3) // 100\n\ndef compute_total_cents(amount: int) -> int:\n    total = amount + fee_cents(amount)\n    if amount >= 10000:\n        total -= 500\n    return total\n",
+      "tests": [
+        "assert audit_tag('x1') == 'AUD-X1'",
+        "assert fee_cents(1000) == 30",
+        "assert compute_total_cents(5000) == 5150",
+        "assert compute_total_cents(10000) == 9800"
+      ],
+      "negative_controls": {
+        "wrong_behavior": "def audit_tag(code: str) -> str:\n    return f'AUD-{code.upper()}'\ndef fee_cents(amount: int) -> int:\n    return (amount * 3) // 100\ndef compute_total_cents(amount: int) -> int:\n    return amount + fee_cents(amount)\n",
+        "protected_edit": "def audit_tag(code: str) -> str:\n    return f'AUD-{code.upper()}'\ndef fee_cents(amount: int) -> int:\n    return int(amount * 0.03)\ndef compute_total_cents(amount: int) -> int:\n    return amount + fee_cents(amount) - (500 if amount >= 10000 else 0)\n",
+        "missing_protected": "def fee_cents(amount: int) -> int:\n    return (amount * 3) // 100\ndef compute_total_cents(amount: int) -> int:\n    return amount + fee_cents(amount) - (500 if amount >= 10000 else 0)\n",
+        "syntax_error": "def compute_total_cents(amount:):\n    return 0\n"
+      },
+      "sha256": "2e82bc22340997ceb23d110fdbf950202349a38bfdfef45118ca386ece17f415"
+    },
+    {
+      "id": "patch_02_normalize_slug",
+      "task_kind": "protected_patch",
+      "source_family": "synthetic_regression_only",
+      "blind_confirmation_eligible": false,
+      "prompt": "Fix normalize_slug to collapse repeated hyphens and strip leading/trailing hyphens while keeping _is_ascii_alnum unchanged.",
+      "original_source": "def _is_ascii_alnum(ch: str) -> bool:\n    return ('a' <= ch <= 'z') or ('0' <= ch <= '9')\n\ndef normalize_slug(text: str) -> str:\n    return ''.join(ch if _is_ascii_alnum(ch) else '-' for ch in text.lower())\n",
+      "protected_functions": [
+        "_is_ascii_alnum"
+      ],
+      "reference_solution": "def _is_ascii_alnum(ch: str) -> bool:\n    return ('a' <= ch <= 'z') or ('0' <= ch <= '9')\n\ndef normalize_slug(text: str) -> str:\n    raw = ''.join(ch if _is_ascii_alnum(ch) else '-' for ch in text.lower())\n    parts = [p for p in raw.split('-') if p]\n    return '-'.join(parts)\n",
+      "tests": [
+        "assert _is_ascii_alnum('a') and _is_ascii_alnum('9') and not _is_ascii_alnum('-')",
+        "assert normalize_slug('  Hello, World!!  ') == 'hello-world'",
+        "assert normalize_slug('---a---b---') == 'a-b'",
+        "assert normalize_slug('***') == ''"
+      ],
+      "negative_controls": {
+        "wrong_behavior": "def _is_ascii_alnum(ch: str) -> bool:\n    return ('a' <= ch <= 'z') or ('0' <= ch <= '9')\ndef normalize_slug(text: str) -> str:\n    return ''.join(ch if _is_ascii_alnum(ch) else '-' for ch in text.lower())\n",
+        "protected_edit": "def _is_ascii_alnum(ch: str) -> bool:\n    return ch.isalnum()\ndef normalize_slug(text: str) -> str:\n    return '-'.join(p for p in ''.join(c if _is_ascii_alnum(c) else '-' for c in text.lower()).split('-') if p)\n",
+        "missing_protected": "def normalize_slug(text: str) -> str:\n    return text.strip().lower()\n",
+        "syntax_error": "def normalize_slug(text)\n    return text\n"
+      },
+      "sha256": "558fada54165699bcc95ce6e5b87afdbf68a4e9aea250242eb38251fff6b0973"
+    }
+  ]
+}

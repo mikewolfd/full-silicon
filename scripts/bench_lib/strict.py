@@ -599,12 +599,18 @@ def replay(args: argparse.Namespace, paths: list[str]) -> int:
 
 def host_metadata() -> dict:
     """Use CPU-only probes before the coordinator acquires the lock."""
-    from fast_shared.hw_check import host_phys_memory_bytes
+    from fast_shared.hw_check import fingerprint_mlx_runtime_no_mlx, host_phys_memory_bytes
     from .showcase import probe_host_metadata_no_mlx
 
     meta = probe_host_metadata_no_mlx()
-    return {**meta, "brand": meta["chip"], "macos_version": meta["macos_ver"],
-            "mlx_version": meta["mlx_ver"], "capacity_bytes": host_phys_memory_bytes(default=0)}
+    return {
+        **meta,
+        "brand": meta["chip"],
+        "macos_version": meta["macos_ver"],
+        "mlx_version": meta["mlx_ver"],
+        "capacity_bytes": host_phys_memory_bytes(default=0),
+        "mlx_runtime_fingerprint": fingerprint_mlx_runtime_no_mlx(mode="fast", include_timing=False),
+    }
 
 
 def check_package_flags(package: str, flags: str) -> None:

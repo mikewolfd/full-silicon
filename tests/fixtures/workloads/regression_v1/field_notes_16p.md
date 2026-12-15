@@ -1,0 +1,356 @@
+# Synthetic Field Notes Fixture (regression_v1)
+
+Lineage: `synthetic_regression_only` (not eligible for blind confirmation).
+Odd pages are embedded text; even pages are faint-raster grayscale (`fill=155`) 2-column scans.
+
+## Page 01 (NOTE-01 / text)
+
+- Header: `FIELD LOG NOTE-01` | `SITE-A1` | `BATCH-0113`
+
+### Left Column
+- L1: TEMP 21.7 C
+- L2: VOLT 3.25 V
+- L3: PRESS 101.27 KPA
+- L4: FLOW 14.3 L/M
+- L5: CHECK NOTE-01-ALPHA
+- L6: ZERO-DRIFT 1.02 MV
+
+### Right Column
+- R1: CODE BATCH-0113
+- R2: HUMID 44%
+- R3: CYCLE 012/200
+- R4: GAIN 1.013
+- R5: CHECK NOTE-01-OMEGA
+- R6: STATUS NOMINAL-01
+
+Footer: `FOOTER-END-NOTE-01`
+
+## Page 02 (NOTE-02 / raster)
+
+- Header: `FIELD LOG NOTE-02` | `SITE-A2` | `BATCH-0126`
+
+### Left Column
+- L1: TEMP 24.4 C
+- L2: VOLT 3.30 V
+- L3: PRESS 102.44 KPA
+- L4: FLOW 16.6 L/M
+- L5: CHECK NOTE-02-ALPHA
+- L6: ZERO-DRIFT 2.04 MV
+
+### Right Column
+- R1: CODE BATCH-0126
+- R2: HUMID 48%
+- R3: CYCLE 024/200
+- R4: GAIN 1.026
+- R5: CHECK NOTE-02-OMEGA
+- R6: STATUS NOMINAL-02
+
+Footer: `FOOTER-END-NOTE-02`
+
+## Page 03 (NOTE-03 / text)
+
+- Header: `FIELD LOG NOTE-03` | `SITE-B1` | `BATCH-0139`
+
+### Left Column
+- L1: TEMP 27.1 C
+- L2: VOLT 3.35 V
+- L3: PRESS 103.61 KPA
+- L4: FLOW 18.9 L/M
+- L5: CHECK NOTE-03-ALPHA
+- L6: ZERO-DRIFT 0.06 MV
+
+### Right Column
+- R1: CODE BATCH-0139
+- R2: HUMID 52%
+- R3: CYCLE 036/200
+- R4: GAIN 1.030
+- R5: CHECK NOTE-03-OMEGA
+- R6: STATUS NOMINAL-03
+
+Footer: `FOOTER-END-NOTE-03`
+
+## Page 04 (NOTE-04 / raster)
+
+- Header: `FIELD LOG NOTE-04` | `SITE-B2` | `BATCH-0152`
+
+### Left Column
+- L1: TEMP 19.8 C
+- L2: VOLT 3.21 V
+- L3: PRESS 100.78 KPA
+- L4: FLOW 20.2 L/M
+- L5: CHECK NOTE-04-ALPHA
+- L6: ZERO-DRIFT 1.08 MV
+
+### Right Column
+- R1: CODE BATCH-0152
+- R2: HUMID 56%
+- R3: CYCLE 048/200
+- R4: GAIN 1.043
+- R5: CHECK NOTE-04-OMEGA
+- R6: STATUS NOMINAL-04
+
+Footer: `FOOTER-END-NOTE-04`
+
+## Page 05 (NOTE-05 / text)
+
+- Header: `FIELD LOG NOTE-05` | `SITE-C1` | `BATCH-0165`
+
+### Left Column
+- L1: TEMP 22.5 C
+- L2: VOLT 3.26 V
+- L3: PRESS 101.95 KPA
+- L4: FLOW 22.5 L/M
+- L5: CHECK NOTE-05-ALPHA
+- L6: ZERO-DRIFT 2.01 MV
+
+### Right Column
+- R1: CODE BATCH-0165
+- R2: HUMID 60%
+- R3: CYCLE 060/200
+- R4: GAIN 1.056
+- R5: CHECK NOTE-05-OMEGA
+- R6: STATUS NOMINAL-05
+
+Footer: `FOOTER-END-NOTE-05`
+
+## Page 06 (NOTE-06 / raster)
+
+- Header: `FIELD LOG NOTE-06` | `SITE-C2` | `BATCH-0178`
+
+### Left Column
+- L1: TEMP 25.2 C
+- L2: VOLT 3.31 V
+- L3: PRESS 102.22 KPA
+- L4: FLOW 24.8 L/M
+- L5: CHECK NOTE-06-ALPHA
+- L6: ZERO-DRIFT 0.03 MV
+
+### Right Column
+- R1: CODE BATCH-0178
+- R2: HUMID 64%
+- R3: CYCLE 072/200
+- R4: GAIN 1.060
+- R5: CHECK NOTE-06-OMEGA
+- R6: STATUS NOMINAL-06
+
+Footer: `FOOTER-END-NOTE-06`
+
+## Page 07 (NOTE-07 / text)
+
+- Header: `FIELD LOG NOTE-07` | `SITE-D1` | `BATCH-0191`
+
+### Left Column
+- L1: TEMP 28.9 C
+- L2: VOLT 3.36 V
+- L3: PRESS 103.39 KPA
+- L4: FLOW 26.1 L/M
+- L5: CHECK NOTE-07-ALPHA
+- L6: ZERO-DRIFT 1.05 MV
+
+### Right Column
+- R1: CODE BATCH-0191
+- R2: HUMID 68%
+- R3: CYCLE 084/200
+- R4: GAIN 1.073
+- R5: CHECK NOTE-07-OMEGA
+- R6: STATUS NOMINAL-07
+
+Footer: `FOOTER-END-NOTE-07`
+
+## Page 08 (NOTE-08 / raster)
+
+- Header: `FIELD LOG NOTE-08` | `SITE-D2` | `BATCH-0204`
+
+### Left Column
+- L1: TEMP 20.6 C
+- L2: VOLT 3.22 V
+- L3: PRESS 100.56 KPA
+- L4: FLOW 28.4 L/M
+- L5: CHECK NOTE-08-ALPHA
+- L6: ZERO-DRIFT 2.07 MV
+
+### Right Column
+- R1: CODE BATCH-0204
+- R2: HUMID 72%
+- R3: CYCLE 096/200
+- R4: GAIN 1.086
+- R5: CHECK NOTE-08-OMEGA
+- R6: STATUS NOMINAL-08
+
+Footer: `FOOTER-END-NOTE-08`
+
+## Page 09 (NOTE-09 / text)
+
+- Header: `FIELD LOG NOTE-09` | `SITE-A1` | `BATCH-0217`
+
+### Left Column
+- L1: TEMP 23.3 C
+- L2: VOLT 3.27 V
+- L3: PRESS 101.73 KPA
+- L4: FLOW 30.7 L/M
+- L5: CHECK NOTE-09-ALPHA
+- L6: ZERO-DRIFT 0.00 MV
+
+### Right Column
+- R1: CODE BATCH-0217
+- R2: HUMID 41%
+- R3: CYCLE 108/200
+- R4: GAIN 1.000
+- R5: CHECK NOTE-09-OMEGA
+- R6: STATUS NOMINAL-09
+
+Footer: `FOOTER-END-NOTE-09`
+
+## Page 10 (NOTE-10 / raster)
+
+- Header: `FIELD LOG NOTE-10` | `SITE-A2` | `BATCH-0230`
+
+### Left Column
+- L1: TEMP 26.0 C
+- L2: VOLT 3.32 V
+- L3: PRESS 102.90 KPA
+- L4: FLOW 32.0 L/M
+- L5: CHECK NOTE-10-ALPHA
+- L6: ZERO-DRIFT 1.02 MV
+
+### Right Column
+- R1: CODE BATCH-0230
+- R2: HUMID 45%
+- R3: CYCLE 120/200
+- R4: GAIN 1.013
+- R5: CHECK NOTE-10-OMEGA
+- R6: STATUS NOMINAL-10
+
+Footer: `FOOTER-END-NOTE-10`
+
+## Page 11 (NOTE-11 / text)
+
+- Header: `FIELD LOG NOTE-11` | `SITE-B1` | `BATCH-0243`
+
+### Left Column
+- L1: TEMP 18.7 C
+- L2: VOLT 3.37 V
+- L3: PRESS 103.17 KPA
+- L4: FLOW 34.3 L/M
+- L5: CHECK NOTE-11-ALPHA
+- L6: ZERO-DRIFT 2.04 MV
+
+### Right Column
+- R1: CODE BATCH-0243
+- R2: HUMID 49%
+- R3: CYCLE 132/200
+- R4: GAIN 1.026
+- R5: CHECK NOTE-11-OMEGA
+- R6: STATUS NOMINAL-11
+
+Footer: `FOOTER-END-NOTE-11`
+
+## Page 12 (NOTE-12 / raster)
+
+- Header: `FIELD LOG NOTE-12` | `SITE-B2` | `BATCH-0256`
+
+### Left Column
+- L1: TEMP 21.4 C
+- L2: VOLT 3.23 V
+- L3: PRESS 100.34 KPA
+- L4: FLOW 36.6 L/M
+- L5: CHECK NOTE-12-ALPHA
+- L6: ZERO-DRIFT 0.06 MV
+
+### Right Column
+- R1: CODE BATCH-0256
+- R2: HUMID 53%
+- R3: CYCLE 144/200
+- R4: GAIN 1.030
+- R5: CHECK NOTE-12-OMEGA
+- R6: STATUS NOMINAL-12
+
+Footer: `FOOTER-END-NOTE-12`
+
+## Page 13 (NOTE-13 / text)
+
+- Header: `FIELD LOG NOTE-13` | `SITE-C1` | `BATCH-0269`
+
+### Left Column
+- L1: TEMP 24.1 C
+- L2: VOLT 3.28 V
+- L3: PRESS 101.51 KPA
+- L4: FLOW 38.9 L/M
+- L5: CHECK NOTE-13-ALPHA
+- L6: ZERO-DRIFT 1.08 MV
+
+### Right Column
+- R1: CODE BATCH-0269
+- R2: HUMID 57%
+- R3: CYCLE 156/200
+- R4: GAIN 1.043
+- R5: CHECK NOTE-13-OMEGA
+- R6: STATUS NOMINAL-13
+
+Footer: `FOOTER-END-NOTE-13`
+
+## Page 14 (NOTE-14 / raster)
+
+- Header: `FIELD LOG NOTE-14` | `SITE-C2` | `BATCH-0282`
+
+### Left Column
+- L1: TEMP 27.8 C
+- L2: VOLT 3.33 V
+- L3: PRESS 102.68 KPA
+- L4: FLOW 40.2 L/M
+- L5: CHECK NOTE-14-ALPHA
+- L6: ZERO-DRIFT 2.01 MV
+
+### Right Column
+- R1: CODE BATCH-0282
+- R2: HUMID 61%
+- R3: CYCLE 168/200
+- R4: GAIN 1.056
+- R5: CHECK NOTE-14-OMEGA
+- R6: STATUS NOMINAL-14
+
+Footer: `FOOTER-END-NOTE-14`
+
+## Page 15 (NOTE-15 / text)
+
+- Header: `FIELD LOG NOTE-15` | `SITE-D1` | `BATCH-0295`
+
+### Left Column
+- L1: TEMP 19.5 C
+- L2: VOLT 3.38 V
+- L3: PRESS 103.85 KPA
+- L4: FLOW 42.5 L/M
+- L5: CHECK NOTE-15-ALPHA
+- L6: ZERO-DRIFT 0.03 MV
+
+### Right Column
+- R1: CODE BATCH-0295
+- R2: HUMID 65%
+- R3: CYCLE 180/200
+- R4: GAIN 1.060
+- R5: CHECK NOTE-15-OMEGA
+- R6: STATUS NOMINAL-15
+
+Footer: `FOOTER-END-NOTE-15`
+
+## Page 16 (NOTE-16 / raster)
+
+- Header: `FIELD LOG NOTE-16` | `SITE-D2` | `BATCH-0308`
+
+### Left Column
+- L1: TEMP 22.2 C
+- L2: VOLT 3.24 V
+- L3: PRESS 100.12 KPA
+- L4: FLOW 44.8 L/M
+- L5: CHECK NOTE-16-ALPHA
+- L6: ZERO-DRIFT 1.05 MV
+
+### Right Column
+- R1: CODE BATCH-0308
+- R2: HUMID 69%
+- R3: CYCLE 192/200
+- R4: GAIN 1.073
+- R5: CHECK NOTE-16-OMEGA
+- R6: STATUS NOMINAL-16
+
+Footer: `FOOTER-END-NOTE-16`
