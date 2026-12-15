@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
+import fnmatch
 import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
 import json
+import mmap
 import os
 import platform
 import plistlib
+import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import sys
-from collections.abc import Mapping
+import time
+import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
 TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
@@ -1547,6 +1554,570 @@ def summarize_accelerator_placement(
     return out
 
 
+_BINARY_FINGERPRINT_SUFFIXES: tuple[str, ...] = (".dylib", ".so", ".metallib")
+_DEFAULT_MACHO_HEADER_BYTES: int = 65536
+_MTLB_HEADER_BYTES: int = 88
+_MTLB_SECTION_HASH_CAP: int = 8 * 1024 * 1024
+_DEFAULT_HEADER_BYTE_HASH_CAP: int = 8 * 1024 * 1024
+_EMPTY_SHA256: str = hashlib.sha256(b"").hexdigest()
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_MH_MAGIC = 0xFEEDFACE
+_MH_CIGAM = 0xCEFAEDFE
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_CIGAM_64 = 0xCFFAEDFE
+_FAT_MAGIC = 0xCAFEBABE
+_FAT_MAGIC_64 = 0xCAFEBABF
+_LC_UUID = 0x1B
+
+
+def _read_macos_version_and_build_fast() -> tuple[str | None, str | None]:
+    """Read macOS ProductVersion and ProductBuildVersion without spawning `sw_vers` when possible."""
+    compat = os.environ.get("SYSTEM_VERSION_COMPAT") == "1"
+    plist_path = (
+        "/System/Library/CoreServices/SystemVersionCompat.plist"
+        if compat
+        else "/System/Library/CoreServices/SystemVersion.plist"
+    )
+    ver: str | None = None
+    build: str | None = None
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        if isinstance(data, dict):
+            raw_ver = data.get("ProductVersion")
+            raw_build = data.get("ProductBuildVersion")
+            if isinstance(raw_ver, str) and raw_ver.strip():
+                ver = raw_ver.strip()
+            if isinstance(raw_build, str) and raw_build.strip():
+                build = raw_build.strip()
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        pass
+    if not ver:
+        mv = platform.mac_ver()[0]
+        ver = mv.strip() if isinstance(mv, str) and mv.strip() else None
+    if not build:
+        raw = _run_cmd(["sw_vers", "-buildVersion"])
+        build = raw.strip() if raw else None
+    return ver, build
+
+
+def _sanitize_record_relpath(raw: str) -> str:
+    """Normalize a distribution RECORD path to a relative, PII-free POSIX key."""
+    s = str(raw)
+    if (
+        s
+        and s[0] not in ("/", ".")
+        and "\\" not in s
+        and "//" not in s
+        and "/." not in s
+    ):
+        return s
+    raw_posix = s.replace("\\", "/")
+    if raw_posix.startswith("/"):
+        tag = hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
+        base = posixpath.basename(raw_posix) or "entry"
+        return f"external/{tag}/{base}"
+    norm = posixpath.normpath(raw_posix)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm == "." or norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        tag = hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
+        base = posixpath.basename(raw_posix) or "entry"
+        return f"external/{tag}/{base}"
+    return norm
+
+
+def _decode_record_sha256(raw_hash: Any) -> str | None:
+    """Decode a PEP 376 FileHash (urlsafe base64 sha256) or 64-char hex string into lowercase hex."""
+    if raw_hash is None:
+        return None
+    if isinstance(raw_hash, str):
+        val = raw_hash.strip()
+        if not val:
+            return None
+        if val.startswith("sha256="):
+            val = val[7:]
+        low = val.lower()
+        if _HEX64_RE.fullmatch(low):
+            return low
+        try:
+            decoded = base64.urlsafe_b64decode(val + "=" * (-len(val) % 4))
+            if len(decoded) == 32:
+                return decoded.hex()
+        except Exception:
+            pass
+        return val
+    mode = getattr(raw_hash, "mode", None)
+    val = getattr(raw_hash, "value", None)
+    if str(mode or "").lower() != "sha256" or not isinstance(val, str) or not val:
+        return None
+    return _decode_record_sha256(val)
+
+
+def _matches_header_glob(relpath: str, header_globs: Sequence[str]) -> bool:
+    for pat in header_globs:
+        if any(ch in pat for ch in ("*", "?", "[")):
+            if fnmatch.fnmatchcase(relpath, pat) or fnmatch.fnmatchcase(posixpath.basename(relpath), pat):
+                return True
+        elif relpath.endswith(pat):
+            return True
+    return False
+
+
+def _sha256_file_mmap(path: str, size: int) -> str:
+    """Hash a whole file via zero-copy mmap (handles 0-byte files safely)."""
+    if size <= 0:
+        return _EMPTY_SHA256
+    with open(path, "rb") as fh:
+        with mmap.mmap(fh.fileno(), size, access=mmap.ACCESS_READ) as mm:
+            return hashlib.sha256(mm).hexdigest()
+
+
+def _extract_thin_macho_uuid(buf: memoryview | bytes) -> str | None:
+    n = len(buf)
+    if n < 28:
+        return None
+    magic_le = struct.unpack_from("<I", buf, 0)[0]
+    if magic_le == _MH_MAGIC_64:
+        if n < 32:
+            return None
+        endian, ncmds, sizeofcmds, off = "<", *struct.unpack_from("<II", buf, 16), 32
+    elif magic_le == _MH_CIGAM_64:
+        if n < 32:
+            return None
+        endian, ncmds, sizeofcmds, off = ">", *struct.unpack_from(">II", buf, 16), 32
+    elif magic_le == _MH_MAGIC:
+        endian, ncmds, sizeofcmds, off = "<", *struct.unpack_from("<II", buf, 16), 28
+    elif magic_le == _MH_CIGAM:
+        endian, ncmds, sizeofcmds, off = ">", *struct.unpack_from(">II", buf, 16), 28
+    else:
+        return None
+    limit = min(n, off + sizeofcmds)
+    for _ in range(min(ncmds, 4096)):
+        if off + 8 > limit:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", buf, off)
+        if cmdsize < 8 or off + cmdsize > limit:
+            break
+        if cmd == _LC_UUID and cmdsize >= 24:
+            return str(uuid.UUID(bytes=bytes(buf[off + 8 : off + 24])))
+        off += cmdsize
+    return None
+
+
+def _parse_macho_headers_from_stream(fh: Any, head: bytes, size: int) -> tuple[str, list[str]]:
+    hdr_hasher = hashlib.sha256(head)
+    head_len = len(head)
+    uuids: list[str] = []
+    if head_len >= 8:
+        magic_be, nfat = struct.unpack_from(">II", head, 0)
+        if magic_be in (_FAT_MAGIC, _FAT_MAGIC_64):
+            entry_sz = 20 if magic_be == _FAT_MAGIC else 32
+            for idx in range(min(nfat, 16)):
+                pos = 8 + idx * entry_sz
+                if pos + entry_sz > head_len:
+                    break
+                if magic_be == _FAT_MAGIC:
+                    _ct, _cst, s_off, s_sz, _al = struct.unpack_from(">IIIII", head, pos)
+                else:
+                    _ct, _cst, s_off, s_sz, _al, _res = struct.unpack_from(">IIQQII", head, pos)
+                if s_off >= size or s_sz <= 0:
+                    continue
+                s_len = min(s_sz, _DEFAULT_MACHO_HEADER_BYTES, size - s_off)
+                if s_off + s_len <= head_len:
+                    slice_bytes = head[s_off : s_off + s_len]
+                else:
+                    fh.seek(s_off)
+                    slice_bytes = fh.read(s_len)
+                    hdr_hasher.update(slice_bytes[max(0, head_len - s_off) :])
+                u = _extract_thin_macho_uuid(slice_bytes)
+                if u:
+                    uuids.append(u)
+        else:
+            u = _extract_thin_macho_uuid(head)
+            if u:
+                uuids.append(u)
+    return hdr_hasher.hexdigest(), sorted(dict.fromkeys(uuids))
+
+
+def _inspect_macho_binary(path: str, size: int, *, full: bool) -> dict[str, Any]:
+    """Hash Mach-O header/load commands (or full file via mmap in full mode) and extract LC_UUID(s).
+
+    In `fast` mode uses `read(65536)` instead of `mmap` on `.dylib`/`.so` to avoid macOS XNU
+    AMFI/EndpointSecurity `mmap` hook latency spikes (~5-13 ms per Mach-O mapping).
+    """
+    if size <= 0:
+        out: dict[str, Any] = {
+            "header_sha256": _EMPTY_SHA256,
+            "lc_uuids": [],
+            "lc_uuid": None,
+            "sha256": _EMPTY_SHA256,
+        }
+        if full:
+            out["full_sha256"] = _EMPTY_SHA256
+        return out
+
+    with open(path, "rb") as fh:
+        head = fh.read(min(size, _DEFAULT_MACHO_HEADER_BYTES))
+        header_sha, uniq_uuids = _parse_macho_headers_from_stream(fh, head, size)
+        full_sha: str | None = None
+        if full:
+            with mmap.mmap(fh.fileno(), size, access=mmap.ACCESS_READ) as mm:
+                full_sha = hashlib.sha256(mm).hexdigest()
+
+    out = {
+        "header_sha256": header_sha,
+        "lc_uuids": uniq_uuids,
+        "lc_uuid": uniq_uuids[0] if uniq_uuids else None,
+        "sha256": full_sha if full_sha is not None else header_sha,
+    }
+    if full_sha is not None:
+        out["full_sha256"] = full_sha
+    return out
+
+
+def _inspect_metallib_binary(path: str, size: int, *, full: bool) -> dict[str, Any]:
+    """Hash MTLB header + bounded function-list/metadata tables (or full file in full mode)."""
+    if size <= 0:
+        out: dict[str, Any] = {
+            "mtlb_magic": False,
+            "mtlb_file_size": None,
+            "mtlb_sections": {},
+            "mtlb_metadata_sha256": _EMPTY_SHA256,
+            "sha256": _EMPTY_SHA256,
+        }
+        if full:
+            out["full_sha256"] = _EMPTY_SHA256
+        return out
+
+    with open(path, "rb") as fh:
+        hdr = fh.read(min(size, _MTLB_HEADER_BYTES))
+        is_mtlb = len(hdr) >= _MTLB_HEADER_BYTES and hdr[:4] == b"MTLB"
+        mtlb_file_size: int | None = None
+        sections: dict[str, list[int]] = {}
+        ranges: list[tuple[int, int]] = []
+        max_end = min(size, _DEFAULT_MACHO_HEADER_BYTES) if not is_mtlb else _MTLB_HEADER_BYTES
+        if is_mtlb:
+            mtlb_file_size = int(struct.unpack_from("<Q", hdr, 0x10)[0])
+            for sec_name, off_pos in (("func_list", 0x18), ("public_meta", 0x28), ("private_meta", 0x38)):
+                sec_off, sec_sz = struct.unpack_from("<QQ", hdr, off_pos)
+                hashed = 0
+                if 0 < sec_sz and sec_off < size:
+                    end = min(size, sec_off + sec_sz)
+                    span = end - sec_off
+                    if span <= _MTLB_SECTION_HASH_CAP:
+                        ranges.append((sec_off, end))
+                        hashed = span
+                        if end > max_end:
+                            max_end = end
+                sections[sec_name] = [int(sec_off), int(sec_sz), int(hashed)]
+
+        map_len = size if full else max_end
+        with mmap.mmap(fh.fileno(), map_len, access=mmap.ACCESS_READ) as mm:
+            with memoryview(mm) as mv:
+                meta_hasher = hashlib.sha256()
+                if is_mtlb:
+                    with mv[:_MTLB_HEADER_BYTES] as hdr_mv:
+                        meta_hasher.update(hdr_mv)
+                    for start, end in ranges:
+                        with mv[start:end] as sec_mv:
+                            meta_hasher.update(sec_mv)
+                else:
+                    with mv[: min(len(mv), _DEFAULT_MACHO_HEADER_BYTES)] as head_mv:
+                        meta_hasher.update(head_mv)
+                meta_sha = meta_hasher.hexdigest()
+                full_sha = hashlib.sha256(mv).hexdigest() if full else None
+
+    out = {
+        "mtlb_magic": is_mtlb,
+        "mtlb_file_size": mtlb_file_size,
+        "mtlb_sections": sections,
+        "mtlb_metadata_sha256": meta_sha,
+        "sha256": full_sha if full_sha is not None else meta_sha,
+    }
+    if full_sha is not None:
+        out["full_sha256"] = full_sha
+    return out
+
+
+def _iter_dist_record_entries(dist_obj: Any) -> tuple[str, list[tuple[str, str, str | None]]]:
+    """Return `(version, [(relpath, abs_path, record_sha256), ...])` for a Distribution or dict spec."""
+    if isinstance(dist_obj, Mapping):
+        version = str(dist_obj.get("version") or "unknown")
+        root_raw = dist_obj.get("root")
+        root = os.fspath(root_raw) if root_raw is not None else None
+        entries: list[tuple[str, str, str | None]] = []
+        for item in dist_obj.get("files") or ():
+            if isinstance(item, Mapping):
+                raw_rel = str(item.get("path") or item.get("relpath") or "")
+                abs_raw = item.get("abs_path")
+                rec_hash = _decode_record_sha256(
+                    item.get("record_sha256") if "record_sha256" in item else item.get("hash")
+                )
+                abs_path = os.fspath(abs_raw) if abs_raw is not None else (os.path.join(root, raw_rel) if root else raw_rel)
+            else:
+                raw_rel = str(item)
+                rec_hash = _decode_record_sha256(getattr(item, "hash", None))
+                abs_path = os.path.join(root, raw_rel) if root else raw_rel
+            entries.append((raw_rel, abs_path, rec_hash))
+        return version, entries
+
+    version = str(getattr(dist_obj, "version", "") or "unknown")
+    meta_path = getattr(dist_obj, "_path", None)
+    root = str(meta_path.parent) if meta_path is not None and hasattr(meta_path, "parent") else None
+    if meta_path is not None and root is not None:
+        rec_path = os.path.join(str(meta_path), "RECORD")
+        try:
+            with open(rec_path, "r", encoding="utf-8") as fh:
+                entries = []
+                sep = os.sep
+                for line in fh:
+                    if not line or line[0] == "\n":
+                        continue
+                    if line[0] == '"':
+                        import csv
+
+                        row = next(csv.reader([line]), None)
+                        if not row:
+                            continue
+                        raw_rel = row[0]
+                        raw_h = row[1] if len(row) > 1 else ""
+                    else:
+                        raw_rel, _, rest = line.partition(",")
+                        raw_h, _, _ = rest.partition(",")
+                    rec_hash = _decode_record_sha256(raw_h) if raw_h else None
+                    abs_path = f"{root}{sep}{raw_rel}" if not raw_rel.startswith(sep) else raw_rel
+                    entries.append((raw_rel, abs_path, rec_hash))
+                return version, entries
+        except OSError:
+            pass
+
+    locate = getattr(dist_obj, "locate_file", None)
+    entries = []
+    for item in getattr(dist_obj, "files", None) or ():
+        raw_rel = str(item)
+        rec_hash = _decode_record_sha256(getattr(item, "hash", None))
+        if root is not None:
+            abs_path = os.path.join(root, raw_rel)
+        elif callable(locate):
+            abs_path = os.fspath(locate(item))
+        else:
+            abs_path = raw_rel
+        entries.append((raw_rel, abs_path, rec_hash))
+    return version, entries
+
+
+def fingerprint_mlx_from_records(
+    dist_map: Mapping[str, Any],
+    *,
+    mode: str = "fast",
+    distributions: Sequence[str] | None = None,
+    header_globs: Sequence[str] = (".h", ".hpp"),
+    system: str = "Darwin",
+    macos_version: str | None = None,
+    macos_build: str | None = None,
+    include_timing: bool = False,
+    header_byte_hash_cap: int = _DEFAULT_HEADER_BYTE_HASH_CAP,
+) -> dict[str, Any]:
+    """Build a deterministic, PII-free MLX/Metal runtime fingerprint from injected distribution metadata."""
+    t0 = time.perf_counter() if include_timing else 0.0
+    if mode not in ("fast", "full"):
+        raise ValueError(f"Unsupported fingerprint mode {mode!r}; expected 'fast' or 'full'")
+
+    def _finish(payload: dict[str, Any]) -> dict[str, Any]:
+        if include_timing:
+            payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return payload
+
+    if system != "Darwin":
+        return _finish(
+            {
+                "status": "unavailable",
+                "reason": f"unsupported platform: {system}",
+                "mode": mode,
+                "digest_sha256": None,
+                "packages": {},
+                "binaries": {},
+                "headers_digest_sha256": None,
+                "macos_version": macos_version,
+                "macos_build": None,
+            }
+        )
+
+    target_names = tuple(distributions) if distributions is not None else tuple(dist_map.keys())
+    selected = [(name, dist_map[name]) for name in sorted(dict.fromkeys(target_names)) if name in dist_map and dist_map[name] is not None]
+    if not selected:
+        return _finish(
+            {
+                "status": "unavailable",
+                "reason": "no target MLX distributions installed",
+                "mode": mode,
+                "digest_sha256": None,
+                "packages": {},
+                "binaries": {},
+                "headers_digest_sha256": None,
+                "macos_version": macos_version,
+                "macos_build": None,
+            }
+        )
+
+    packages: dict[str, str] = {}
+    binary_candidates: list[tuple[str, str, str, str | None]] = []
+    header_candidates: list[tuple[str, str, str, str | None]] = []
+
+    for dist_name, dist_obj in selected:
+        version, entries = _iter_dist_record_entries(dist_obj)
+        packages[str(dist_name)] = version
+        for raw_rel, abs_path, rec_sha in entries:
+            if raw_rel.endswith(_BINARY_FINGERPRINT_SUFFIXES):
+                binary_candidates.append((_sanitize_record_relpath(raw_rel), str(dist_name), abs_path, rec_sha))
+            elif header_globs and _matches_header_glob(raw_rel, header_globs):
+                header_candidates.append((_sanitize_record_relpath(raw_rel), str(dist_name), abs_path, rec_sha))
+
+    binary_candidates.sort(key=lambda row: (row[0], row[1]))
+    header_candidates.sort(key=lambda row: (row[0], row[1]))
+
+    full = mode == "full"
+    binaries: dict[str, dict[str, Any]] = {}
+    for rel, dist_name, abs_path, rec_sha in binary_candidates:
+        key = rel if rel not in binaries else f"{dist_name}:{rel}"
+        kind = "metallib" if rel.endswith(".metallib") else "macho"
+        try:
+            st = os.stat(abs_path)
+        except OSError:
+            binaries[key] = {
+                "distribution": dist_name,
+                "kind": kind,
+                "missing": True,
+                "record_sha256": rec_sha,
+                "size": None,
+                "mtime_ns": None,
+                "sha256": None,
+            }
+            continue
+        size = int(st.st_size)
+        details = (
+            _inspect_metallib_binary(abs_path, size, full=full)
+            if kind == "metallib"
+            else _inspect_macho_binary(abs_path, size, full=full)
+        )
+        binaries[key] = {
+            "distribution": dist_name,
+            "kind": kind,
+            "missing": False,
+            "record_sha256": rec_sha,
+            "size": size,
+            "mtime_ns": int(st.st_mtime_ns),
+            **details,
+        }
+
+    headers_hasher = hashlib.sha256()
+    remaining_hdr_bytes = max(0, int(header_byte_hash_cap))
+    for rel, _dist_name, abs_path, rec_sha in header_candidates:
+        byte_sha: str | None = None
+        try:
+            st = os.stat(abs_path)
+            size_val: int | None = int(st.st_size)
+            mtime_val: int | None = int(st.st_mtime_ns)
+            missing = False
+            if full:
+                byte_sha = _sha256_file_mmap(abs_path, size_val)
+            elif rec_sha is None and size_val <= remaining_hdr_bytes:
+                byte_sha = _sha256_file_mmap(abs_path, size_val)
+                remaining_hdr_bytes -= size_val
+        except OSError:
+            size_val = None
+            mtime_val = None
+            missing = True
+        headers_hasher.update(
+            json.dumps([rel, size_val, mtime_val, rec_sha, byte_sha, missing], separators=(",", ":")).encode("utf-8")
+        )
+        headers_hasher.update(b"\n")
+    headers_digest = headers_hasher.hexdigest()
+
+    canonical = {
+        "packages": packages,
+        "binaries": binaries,
+        "headers_digest_sha256": headers_digest,
+        "macos_version": macos_version,
+        "macos_build": macos_build,
+    }
+    digest = hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return _finish(
+        {
+            "status": "ok",
+            "mode": mode,
+            "digest_sha256": digest,
+            "packages": packages,
+            "binaries": binaries,
+            "headers_digest_sha256": headers_digest,
+            "header_count": len(header_candidates),
+            "macos_version": macos_version,
+            "macos_build": macos_build,
+        }
+    )
+
+
+def fingerprint_mlx_runtime_no_mlx(
+    *,
+    mode: str = "fast",
+    distributions: Sequence[str] = ("mlx", "mlx-metal"),
+    header_globs: Sequence[str] = (".h", ".hpp"),
+    include_timing: bool = False,
+) -> dict[str, Any]:
+    """Fingerprint installed MLX/Metal binaries, AIR metadata, and headers without importing `mlx`.
+
+    Pure stdlib (`importlib.metadata`, `mmap`, `hashlib`, `struct`, `plistlib`). Never touches Metal or GPU locks.
+    `mode="fast"` (default, `< 50 ms` target) combines PEP 376 `RECORD` SHA-256 + `stat` + zero-copy `mmap` of
+    `MTLB` header/function-list/metadata tables and Mach-O headers/`LC_UUID`. `mode="full"` hashes full file bytes.
+    """
+    t0 = time.perf_counter() if include_timing else 0.0
+    if mode not in ("fast", "full"):
+        raise ValueError(f"Unsupported fingerprint mode {mode!r}; expected 'fast' or 'full'")
+
+    sys_name = platform.system()
+    if sys_name != "Darwin":
+        out = fingerprint_mlx_from_records(
+            {},
+            mode=mode,
+            distributions=distributions,
+            header_globs=header_globs,
+            system=sys_name,
+            macos_version=None,
+            macos_build=None,
+            include_timing=False,
+        )
+        if include_timing:
+            out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return out
+
+    macos_version, macos_build = _read_macos_version_and_build_fast()
+    dist_map: dict[str, importlib.metadata.Distribution] = {}
+    for name in dict.fromkeys(distributions):
+        try:
+            dist_map[name] = importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+
+    out = fingerprint_mlx_from_records(
+        dist_map,
+        mode=mode,
+        distributions=distributions,
+        header_globs=header_globs,
+        system=sys_name,
+        macos_version=macos_version,
+        macos_build=macos_build,
+        include_timing=False,
+    )
+    if include_timing:
+        out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `fast-silicon-hw-check` (`python -m fast_shared.hw_check`)."""
     p = argparse.ArgumentParser(
@@ -1591,6 +2162,8 @@ __all__ = [
     "detect_apple10_d256_force_fused",
     "evaluate_hardware_support",
     "extract_coreml_compute_plan_ops",
+    "fingerprint_mlx_from_records",
+    "fingerprint_mlx_runtime_no_mlx",
     "format_hardware_summary",
     "format_hardware_warning",
     "host_phys_memory_bytes",

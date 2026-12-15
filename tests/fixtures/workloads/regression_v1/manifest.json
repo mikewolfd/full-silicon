@@ -1,0 +1,1192 @@
+{
+  "schema_version": 1,
+  "fixture_id": "regression_v1",
+  "ticket": "fs-vqua",
+  "blind_confirmation_eligible": false,
+  "lineage": "synthetic_regression_only",
+  "warning": "Synthetic shared-generator regression fixtures only. Cannot certify blind real-world source transfer or qualify a model.",
+  "provenance": {
+    "generator": "generate_fixtures.py",
+    "deterministic": true,
+    "contains_personal_paths": false
+  },
+  "pdf_renderer": {
+    "library": "pypdfium2",
+    "version": "5.15.2",
+    "render_scale": 1.0
+  },
+  "files": {
+    "coding_protected_patch.json": {
+      "sha256": "45885bf2f4903a434f780f38d2949603d458f005ba313164b06c03c98e346c25",
+      "size": 10216
+    },
+    "field_notes_16p.md": {
+      "sha256": "a83168e0fb857cdcda32b0d39324ec0c9392d21f1872952c9100175df4166b8a",
+      "size": 6749
+    },
+    "field_notes_16p.pdf": {
+      "sha256": "63a657f740e7dd417fd61111bd497227df2799bd137388c1b8513d3fa2b8f97a",
+      "size": 30930
+    },
+    "holdout_reservation.json": {
+      "sha256": "49404c419fe1030b7b29e4120c348272e0a8190abc0fae26cc6c2bd3b64f9dd5",
+      "size": 23039
+    },
+    "ledger_16p.md": {
+      "sha256": "c1da643a6b4b269baeec7d5ec919dfc4782b52653d96505ad3a16dcd91c6163a",
+      "size": 30390
+    },
+    "ledger_16p.pdf": {
+      "sha256": "f2a25116faa2a6ed0300c1ad4d0a93ffbe820385e4cc93f41fa8690eee948779",
+      "size": 15210
+    }
+  },
+  "documents": {
+    "ledger_16p": {
+      "pdf": "ledger_16p.pdf",
+      "markdown": "ledger_16p.md",
+      "page_count": 16,
+      "text_pages": 16,
+      "raster_pages": 0,
+      "row_count": 400,
+      "grand_total_cents": 9573919,
+      "grand_total_formatted": "$95,739.19",
+      "expected_reading_order": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ],
+      "pages": [
+        {
+          "page_index": 1,
+          "kind": "text",
+          "first_row_id": "LDG-0001",
+          "last_row_id": "LDG-0025",
+          "row_count": 25,
+          "subtotal_cents": 181013,
+          "running_total_cents": 181013,
+          "mandatory_fields": [
+            "LEDGER-PAGE-01",
+            "LDG-0001",
+            "LDG-0013",
+            "LDG-0025",
+            "$1,810.13",
+            "$1,810.13"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-01",
+            "LDG-0001",
+            "LDG-0013",
+            "LDG-0025",
+            "PAGE-01-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "5c061d34ce64ac59d14b9980efe7e25a0c06daf8e5c0e0efe81ffefc462da7ee",
+          "raster_sha256": "9ff878aa185a05f0a2d12563a62ae4c3a98c6c89f8354a5e04a48124e3a4785b",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 2,
+          "kind": "text",
+          "first_row_id": "LDG-0026",
+          "last_row_id": "LDG-0050",
+          "row_count": 25,
+          "subtotal_cents": 432257,
+          "running_total_cents": 613270,
+          "mandatory_fields": [
+            "LEDGER-PAGE-02",
+            "LDG-0026",
+            "LDG-0038",
+            "LDG-0050",
+            "$4,322.57",
+            "$6,132.70"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-02",
+            "LDG-0026",
+            "LDG-0038",
+            "LDG-0050",
+            "PAGE-02-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "16235d8826bec490d6dad70a077b0d4b7328b027f23e878f0725f4b984f6d16c",
+          "raster_sha256": "559a34a66c179086aa9d20a33aa3a02ebc416d2107af19e614b5f86193d85f7f",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 3,
+          "kind": "text",
+          "first_row_id": "LDG-0051",
+          "last_row_id": "LDG-0075",
+          "row_count": 25,
+          "subtotal_cents": 678048,
+          "running_total_cents": 1291318,
+          "mandatory_fields": [
+            "LEDGER-PAGE-03",
+            "LDG-0051",
+            "LDG-0063",
+            "LDG-0075",
+            "$6,780.48",
+            "$12,913.18"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-03",
+            "LDG-0051",
+            "LDG-0063",
+            "LDG-0075",
+            "PAGE-03-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "895e9ae1bf7d446db4242c26824d7f8fc15f3926a8517bc4d49afe6700f6f0c8",
+          "raster_sha256": "4448a7a29d87df1b8951686f8738102d2ab90ce9b532f8bc4c2d81a8ac735a71",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 4,
+          "kind": "text",
+          "first_row_id": "LDG-0076",
+          "last_row_id": "LDG-0100",
+          "row_count": 25,
+          "subtotal_cents": 919792,
+          "running_total_cents": 2211110,
+          "mandatory_fields": [
+            "LEDGER-PAGE-04",
+            "LDG-0076",
+            "LDG-0088",
+            "LDG-0100",
+            "$9,197.92",
+            "$22,111.10"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-04",
+            "LDG-0076",
+            "LDG-0088",
+            "LDG-0100",
+            "PAGE-04-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "1aee2eed158946517a56f5e823483663a115697182149d79f696ab93d0847ac8",
+          "raster_sha256": "82fce4bd5399a1d22ffe2852e2b58de9a0ec93b26349c4bfc14874232df1b701",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 5,
+          "kind": "text",
+          "first_row_id": "LDG-0101",
+          "last_row_id": "LDG-0125",
+          "row_count": 25,
+          "subtotal_cents": 829458,
+          "running_total_cents": 3040568,
+          "mandatory_fields": [
+            "LEDGER-PAGE-05",
+            "LDG-0101",
+            "LDG-0113",
+            "LDG-0125",
+            "$8,294.58",
+            "$30,405.68"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-05",
+            "LDG-0101",
+            "LDG-0113",
+            "LDG-0125",
+            "PAGE-05-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "b9c41661f2c469dfbe1d0bbef57fa1e31f75cbacee5bee597488e4872f309d9e",
+          "raster_sha256": "babd0cf47b616039958a8283d388e97afdd274a8a1095c4e59a07e2a1f356fe0",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 6,
+          "kind": "text",
+          "first_row_id": "LDG-0126",
+          "last_row_id": "LDG-0150",
+          "row_count": 25,
+          "subtotal_cents": 242794,
+          "running_total_cents": 3283362,
+          "mandatory_fields": [
+            "LEDGER-PAGE-06",
+            "LDG-0126",
+            "LDG-0138",
+            "LDG-0150",
+            "$2,427.94",
+            "$32,833.62"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-06",
+            "LDG-0126",
+            "LDG-0138",
+            "LDG-0150",
+            "PAGE-06-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "6d7b19aded0746258ca75dd0b9f04ccdd42563ff0fe4c5bb6575e435aad8a7d4",
+          "raster_sha256": "9b6ae0d46bd220ed6f1093df18deeb389229d6ac979ea3da486a075301955567",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 7,
+          "kind": "text",
+          "first_row_id": "LDG-0151",
+          "last_row_id": "LDG-0175",
+          "row_count": 25,
+          "subtotal_cents": 506516,
+          "running_total_cents": 3789878,
+          "mandatory_fields": [
+            "LEDGER-PAGE-07",
+            "LDG-0151",
+            "LDG-0163",
+            "LDG-0175",
+            "$5,065.16",
+            "$37,898.78"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-07",
+            "LDG-0151",
+            "LDG-0163",
+            "LDG-0175",
+            "PAGE-07-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "0a41dfe8b68e5e4fd7ee7c6a63f79ceeac75e8482f5257ec7991d7d84c98ee85",
+          "raster_sha256": "1be610ab44c6eba1624f726c1abf86b54451260a1c9dedf2c2b868b7a5a39055",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 8,
+          "kind": "text",
+          "first_row_id": "LDG-0176",
+          "last_row_id": "LDG-0200",
+          "row_count": 25,
+          "subtotal_cents": 747210,
+          "running_total_cents": 4537088,
+          "mandatory_fields": [
+            "LEDGER-PAGE-08",
+            "LDG-0176",
+            "LDG-0188",
+            "LDG-0200",
+            "$7,472.10",
+            "$45,370.88"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-08",
+            "LDG-0176",
+            "LDG-0188",
+            "LDG-0200",
+            "PAGE-08-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "c47ee8ab0f48fb097c862e61f93471b78a9d1c9a6690d26d187f70d94a414b14",
+          "raster_sha256": "66eb8d5b6162787302293384eda23be5351479e8f106d6f3eca76239f1f4f93c",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 9,
+          "kind": "text",
+          "first_row_id": "LDG-0201",
+          "last_row_id": "LDG-0225",
+          "row_count": 25,
+          "subtotal_cents": 1001432,
+          "running_total_cents": 5538520,
+          "mandatory_fields": [
+            "LEDGER-PAGE-09",
+            "LDG-0201",
+            "LDG-0213",
+            "LDG-0225",
+            "$10,014.32",
+            "$55,385.20"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-09",
+            "LDG-0201",
+            "LDG-0213",
+            "LDG-0225",
+            "PAGE-09-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "2576628c0cebcdb85b69287bb387b560c7ef4db18716cd4ef67fe7a9d86f22ec",
+          "raster_sha256": "8a37359cdcbadc0ccd776470185a3b18795bf8d4981834ef59469b8b00395dc0",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 10,
+          "kind": "text",
+          "first_row_id": "LDG-0226",
+          "last_row_id": "LDG-0250",
+          "row_count": 25,
+          "subtotal_cents": 559876,
+          "running_total_cents": 6098396,
+          "mandatory_fields": [
+            "LEDGER-PAGE-10",
+            "LDG-0226",
+            "LDG-0238",
+            "LDG-0250",
+            "$5,598.76",
+            "$60,983.96"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-10",
+            "LDG-0226",
+            "LDG-0238",
+            "LDG-0250",
+            "PAGE-10-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "0c16a939a58365c148856df8802e12ee532811ee4754b2cb84e6a5edaff28331",
+          "raster_sha256": "044ae775548bca0dc702090387b3670b29db9d8e88b87f22de8be0f0f7ad38ad",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 11,
+          "kind": "text",
+          "first_row_id": "LDG-0251",
+          "last_row_id": "LDG-0275",
+          "row_count": 25,
+          "subtotal_cents": 317863,
+          "running_total_cents": 6416259,
+          "mandatory_fields": [
+            "LEDGER-PAGE-11",
+            "LDG-0251",
+            "LDG-0263",
+            "LDG-0275",
+            "$3,178.63",
+            "$64,162.59"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-11",
+            "LDG-0251",
+            "LDG-0263",
+            "LDG-0275",
+            "PAGE-11-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "cdac1ed71d966c6b7bf79a1121cea286ff3222451e68fe760108df9608e9138e",
+          "raster_sha256": "94a9809fc32d8dd544a0f2970e4bbf726c808bfc3c88b1f6245c070cf041b92c",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 12,
+          "kind": "text",
+          "first_row_id": "LDG-0276",
+          "last_row_id": "LDG-0300",
+          "row_count": 25,
+          "subtotal_cents": 576488,
+          "running_total_cents": 6992747,
+          "mandatory_fields": [
+            "LEDGER-PAGE-12",
+            "LDG-0276",
+            "LDG-0288",
+            "LDG-0300",
+            "$5,764.88",
+            "$69,927.47"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-12",
+            "LDG-0276",
+            "LDG-0288",
+            "LDG-0300",
+            "PAGE-12-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "6e76654753067ea7fc056a3f1c2a7836f8681bde00ed74c4ee0b4005e0d6050c",
+          "raster_sha256": "1c286b3c0f6feb0272c0c60825bea796a23bff20803b5788357449133dbf0259",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 13,
+          "kind": "text",
+          "first_row_id": "LDG-0301",
+          "last_row_id": "LDG-0325",
+          "row_count": 25,
+          "subtotal_cents": 829660,
+          "running_total_cents": 7822407,
+          "mandatory_fields": [
+            "LEDGER-PAGE-13",
+            "LDG-0301",
+            "LDG-0313",
+            "LDG-0325",
+            "$8,296.60",
+            "$78,224.07"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-13",
+            "LDG-0301",
+            "LDG-0313",
+            "LDG-0325",
+            "PAGE-13-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "2d9d819389cd21c96da871353b41e72ce98fdd91fa14fef675c64aa8250d245d",
+          "raster_sha256": "2b44ddbaee6a08e4b4e020f243502851d24ec5e8e7c861ee12273efe53fa4d42",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 14,
+          "kind": "text",
+          "first_row_id": "LDG-0326",
+          "last_row_id": "LDG-0350",
+          "row_count": 25,
+          "subtotal_cents": 1078785,
+          "running_total_cents": 8901192,
+          "mandatory_fields": [
+            "LEDGER-PAGE-14",
+            "LDG-0326",
+            "LDG-0338",
+            "LDG-0350",
+            "$10,787.85",
+            "$89,011.92"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-14",
+            "LDG-0326",
+            "LDG-0338",
+            "LDG-0350",
+            "PAGE-14-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "ec42fb6b19c679acbe6b2ce763e19b524919b7cc1ffc7ff43f8e96c162ed594e",
+          "raster_sha256": "6b71cab65378152b278a1758a278d1c8abf943c4c113d84d331cd7fe2788969d",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 15,
+          "kind": "text",
+          "first_row_id": "LDG-0351",
+          "last_row_id": "LDG-0375",
+          "row_count": 25,
+          "subtotal_cents": 284082,
+          "running_total_cents": 9185274,
+          "mandatory_fields": [
+            "LEDGER-PAGE-15",
+            "LDG-0351",
+            "LDG-0363",
+            "LDG-0375",
+            "$2,840.82",
+            "$91,852.74"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-15",
+            "LDG-0351",
+            "LDG-0363",
+            "LDG-0375",
+            "PAGE-15-SUBTOTAL"
+          ],
+          "text_token_count": 193,
+          "text_multiset_sha256": "6d44b90425c799362b174543a6c59447a96d5b27b5c71162c3b1528b175fd9f2",
+          "raster_sha256": "c835cc1b1ee1e79c542eee87159a95d6108c1716360ebcdd158eab68d6bbf2ac",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 16,
+          "kind": "text",
+          "first_row_id": "LDG-0376",
+          "last_row_id": "LDG-0400",
+          "row_count": 25,
+          "subtotal_cents": 388645,
+          "running_total_cents": 9573919,
+          "mandatory_fields": [
+            "LEDGER-PAGE-16",
+            "LDG-0376",
+            "LDG-0388",
+            "LDG-0400",
+            "$3,886.45",
+            "$95,739.19",
+            "GRAND-TOTAL-400-ROWS"
+          ],
+          "expected_order_tokens": [
+            "LEDGER-PAGE-16",
+            "LDG-0376",
+            "LDG-0388",
+            "LDG-0400",
+            "PAGE-16-SUBTOTAL"
+          ],
+          "text_token_count": 195,
+          "text_multiset_sha256": "576538c5ee14a57c668f72a0278b8a22679ca1fbcf660b3c3d9afe5abc290edd",
+          "raster_sha256": "3b1bcf4ebca630a874818c9f3e7c5d22d77a960d8a726f5012c1a5d113b4995f",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        }
+      ]
+    },
+    "field_notes_16p": {
+      "pdf": "field_notes_16p.pdf",
+      "markdown": "field_notes_16p.md",
+      "page_count": 16,
+      "text_pages": 8,
+      "raster_pages": 8,
+      "raster_fill_gray": 155,
+      "raster_columns": 2,
+      "expected_reading_order": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ],
+      "pages": [
+        {
+          "page_index": 1,
+          "kind": "text",
+          "note_id": "NOTE-01",
+          "site": "SITE-A1",
+          "mandatory_fields": [
+            "NOTE-01",
+            "SITE-A1",
+            "BATCH-0113",
+            "NOTE-01-ALPHA",
+            "NOTE-01-OMEGA",
+            "NOMINAL-01",
+            "FOOTER-END-NOTE-01"
+          ],
+          "expected_order_tokens": [
+            "NOTE-01",
+            "NOTE-01-ALPHA",
+            "NOTE-01-OMEGA",
+            "FOOTER-END-NOTE-01"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "777f40a170fdcad4c6dce94536fc06ba86cf223ba73c40a0f59dba59febb0fc7",
+          "raster_sha256": "4f202aeaca3fe33154e1bd1f0128462d9a042ee0bf049d071d68c4bdbf7c46e8",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 2,
+          "kind": "raster",
+          "note_id": "NOTE-02",
+          "site": "SITE-A2",
+          "mandatory_fields": [
+            "NOTE-02",
+            "SITE-A2",
+            "BATCH-0126",
+            "NOTE-02-ALPHA",
+            "NOTE-02-OMEGA",
+            "NOMINAL-02",
+            "FOOTER-END-NOTE-02"
+          ],
+          "expected_order_tokens": [
+            "NOTE-02",
+            "NOTE-02-ALPHA",
+            "NOTE-02-OMEGA",
+            "FOOTER-END-NOTE-02"
+          ],
+          "embedded_image_sha256": "2e74d15b937fd0098b885472572d8121a1226b1aab32c3765d4ef164522b32cf",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "7ce85cfeeb8b8cf4011cb3729b58f6044d60b24c9b2dc3ecebc7d6b731092e63",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 3,
+          "kind": "text",
+          "note_id": "NOTE-03",
+          "site": "SITE-B1",
+          "mandatory_fields": [
+            "NOTE-03",
+            "SITE-B1",
+            "BATCH-0139",
+            "NOTE-03-ALPHA",
+            "NOTE-03-OMEGA",
+            "NOMINAL-03",
+            "FOOTER-END-NOTE-03"
+          ],
+          "expected_order_tokens": [
+            "NOTE-03",
+            "NOTE-03-ALPHA",
+            "NOTE-03-OMEGA",
+            "FOOTER-END-NOTE-03"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "4bc9d7f92aad28fe3012de57f951179d2fa51f84b49bc62137263264a9a61909",
+          "raster_sha256": "378f98c4d0d1e1ddd721065d81710180c0294542aa21eb35483c17723722bef0",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 4,
+          "kind": "raster",
+          "note_id": "NOTE-04",
+          "site": "SITE-B2",
+          "mandatory_fields": [
+            "NOTE-04",
+            "SITE-B2",
+            "BATCH-0152",
+            "NOTE-04-ALPHA",
+            "NOTE-04-OMEGA",
+            "NOMINAL-04",
+            "FOOTER-END-NOTE-04"
+          ],
+          "expected_order_tokens": [
+            "NOTE-04",
+            "NOTE-04-ALPHA",
+            "NOTE-04-OMEGA",
+            "FOOTER-END-NOTE-04"
+          ],
+          "embedded_image_sha256": "5eb9ff684b9d01fb71533e7d9b67764f5d002a442a1a4e1fb0019c24e0876a3d",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "3231a553f23123cd667e9ed9965d4781f4249540dbcb747438841e806d3e6890",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 5,
+          "kind": "text",
+          "note_id": "NOTE-05",
+          "site": "SITE-C1",
+          "mandatory_fields": [
+            "NOTE-05",
+            "SITE-C1",
+            "BATCH-0165",
+            "NOTE-05-ALPHA",
+            "NOTE-05-OMEGA",
+            "NOMINAL-05",
+            "FOOTER-END-NOTE-05"
+          ],
+          "expected_order_tokens": [
+            "NOTE-05",
+            "NOTE-05-ALPHA",
+            "NOTE-05-OMEGA",
+            "FOOTER-END-NOTE-05"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "d69b71ffbdeb1adc744b0a632ff161565ba31bcccd01a79e68084054bb050807",
+          "raster_sha256": "989e7ab96e161a38575e1d7ec570f3302aefea5790ea4be5110021930b1ed9fc",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 6,
+          "kind": "raster",
+          "note_id": "NOTE-06",
+          "site": "SITE-C2",
+          "mandatory_fields": [
+            "NOTE-06",
+            "SITE-C2",
+            "BATCH-0178",
+            "NOTE-06-ALPHA",
+            "NOTE-06-OMEGA",
+            "NOMINAL-06",
+            "FOOTER-END-NOTE-06"
+          ],
+          "expected_order_tokens": [
+            "NOTE-06",
+            "NOTE-06-ALPHA",
+            "NOTE-06-OMEGA",
+            "FOOTER-END-NOTE-06"
+          ],
+          "embedded_image_sha256": "99e2428b2a20bf53157204eb30f3a1f4d5a22122a7d9f6ee42a94d13e2ea2a13",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "c1ed098de662c6d0e23a7f1956f1fbbf199c1f4f7f68058df7a66a281723cf18",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 7,
+          "kind": "text",
+          "note_id": "NOTE-07",
+          "site": "SITE-D1",
+          "mandatory_fields": [
+            "NOTE-07",
+            "SITE-D1",
+            "BATCH-0191",
+            "NOTE-07-ALPHA",
+            "NOTE-07-OMEGA",
+            "NOMINAL-07",
+            "FOOTER-END-NOTE-07"
+          ],
+          "expected_order_tokens": [
+            "NOTE-07",
+            "NOTE-07-ALPHA",
+            "NOTE-07-OMEGA",
+            "FOOTER-END-NOTE-07"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "2b2c4563df4de7fcf59ecb82909969e5bbddae2ad8395550339d7bb66711bec0",
+          "raster_sha256": "72d7a03ec8cb4cd7fac54dd5d5131620328f734fe1b424392e5ed88564ab9293",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 8,
+          "kind": "raster",
+          "note_id": "NOTE-08",
+          "site": "SITE-D2",
+          "mandatory_fields": [
+            "NOTE-08",
+            "SITE-D2",
+            "BATCH-0204",
+            "NOTE-08-ALPHA",
+            "NOTE-08-OMEGA",
+            "NOMINAL-08",
+            "FOOTER-END-NOTE-08"
+          ],
+          "expected_order_tokens": [
+            "NOTE-08",
+            "NOTE-08-ALPHA",
+            "NOTE-08-OMEGA",
+            "FOOTER-END-NOTE-08"
+          ],
+          "embedded_image_sha256": "1c6145b91fdd6dc7125abcd0be7e132a68876e89406115d88f2da5cbf8ceb4a3",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "e9b2d7898a24622a430a056b74f971273aa623f5d08e705761b0c6b5cff1bf8b",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 9,
+          "kind": "text",
+          "note_id": "NOTE-09",
+          "site": "SITE-A1",
+          "mandatory_fields": [
+            "NOTE-09",
+            "SITE-A1",
+            "BATCH-0217",
+            "NOTE-09-ALPHA",
+            "NOTE-09-OMEGA",
+            "NOMINAL-09",
+            "FOOTER-END-NOTE-09"
+          ],
+          "expected_order_tokens": [
+            "NOTE-09",
+            "NOTE-09-ALPHA",
+            "NOTE-09-OMEGA",
+            "FOOTER-END-NOTE-09"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "8b2b5f3c4b3ab1ddbe8cd0e74d3bf9748dbe572f0ffe786c166bd44c0a14f8ae",
+          "raster_sha256": "73ec89a1b0484ffc03dc38b48a4645003363d29d3e966b4b1998b1aecbd01a83",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 10,
+          "kind": "raster",
+          "note_id": "NOTE-10",
+          "site": "SITE-A2",
+          "mandatory_fields": [
+            "NOTE-10",
+            "SITE-A2",
+            "BATCH-0230",
+            "NOTE-10-ALPHA",
+            "NOTE-10-OMEGA",
+            "NOMINAL-10",
+            "FOOTER-END-NOTE-10"
+          ],
+          "expected_order_tokens": [
+            "NOTE-10",
+            "NOTE-10-ALPHA",
+            "NOTE-10-OMEGA",
+            "FOOTER-END-NOTE-10"
+          ],
+          "embedded_image_sha256": "e5609e7c7ddd87d8b51ab7c04dfb60438581080278b59dd606393ff2393c1162",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "cfc501fab5289985df039f3f91469ad50647df5a34d10c89ab4d7e2e8a7a792f",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 11,
+          "kind": "text",
+          "note_id": "NOTE-11",
+          "site": "SITE-B1",
+          "mandatory_fields": [
+            "NOTE-11",
+            "SITE-B1",
+            "BATCH-0243",
+            "NOTE-11-ALPHA",
+            "NOTE-11-OMEGA",
+            "NOMINAL-11",
+            "FOOTER-END-NOTE-11"
+          ],
+          "expected_order_tokens": [
+            "NOTE-11",
+            "NOTE-11-ALPHA",
+            "NOTE-11-OMEGA",
+            "FOOTER-END-NOTE-11"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "a55cfe543750a9ecb266d80e7a2d666941fb8dc4a19872db5526006aada421a8",
+          "raster_sha256": "353644aa4fd9fd43fa495de19fd6433b14601808bb4fc159d245f2de15d9592f",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 12,
+          "kind": "raster",
+          "note_id": "NOTE-12",
+          "site": "SITE-B2",
+          "mandatory_fields": [
+            "NOTE-12",
+            "SITE-B2",
+            "BATCH-0256",
+            "NOTE-12-ALPHA",
+            "NOTE-12-OMEGA",
+            "NOMINAL-12",
+            "FOOTER-END-NOTE-12"
+          ],
+          "expected_order_tokens": [
+            "NOTE-12",
+            "NOTE-12-ALPHA",
+            "NOTE-12-OMEGA",
+            "FOOTER-END-NOTE-12"
+          ],
+          "embedded_image_sha256": "b29a5d6dcab00864319a8786fd48e909f8c27957303f9924ee8c31521dfc6bb2",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "49d31aeac6c4ff844eeca2d2d94b80c33595eae652e4730f456cbf98f7f87c73",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 13,
+          "kind": "text",
+          "note_id": "NOTE-13",
+          "site": "SITE-C1",
+          "mandatory_fields": [
+            "NOTE-13",
+            "SITE-C1",
+            "BATCH-0269",
+            "NOTE-13-ALPHA",
+            "NOTE-13-OMEGA",
+            "NOMINAL-13",
+            "FOOTER-END-NOTE-13"
+          ],
+          "expected_order_tokens": [
+            "NOTE-13",
+            "NOTE-13-ALPHA",
+            "NOTE-13-OMEGA",
+            "FOOTER-END-NOTE-13"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "03ccf78225c90a35ec775a59b31f5544f962a375aa1aadf03328e4abe4a40f9a",
+          "raster_sha256": "2f9663db541ce65c59542e4dec315529dcba0b56c73b1025d7dd8e7e0658f190",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 14,
+          "kind": "raster",
+          "note_id": "NOTE-14",
+          "site": "SITE-C2",
+          "mandatory_fields": [
+            "NOTE-14",
+            "SITE-C2",
+            "BATCH-0282",
+            "NOTE-14-ALPHA",
+            "NOTE-14-OMEGA",
+            "NOMINAL-14",
+            "FOOTER-END-NOTE-14"
+          ],
+          "expected_order_tokens": [
+            "NOTE-14",
+            "NOTE-14-ALPHA",
+            "NOTE-14-OMEGA",
+            "FOOTER-END-NOTE-14"
+          ],
+          "embedded_image_sha256": "6796054d31d9ec1083d6b37d9ea01d1c4c3a7cc42d4649a6bf89d66ed3326789",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "aba26d55b394b6fe1a1cbae01449ab043b0b2e832d8f038908b8f944455be06c",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 15,
+          "kind": "text",
+          "note_id": "NOTE-15",
+          "site": "SITE-D1",
+          "mandatory_fields": [
+            "NOTE-15",
+            "SITE-D1",
+            "BATCH-0295",
+            "NOTE-15-ALPHA",
+            "NOTE-15-OMEGA",
+            "NOMINAL-15",
+            "FOOTER-END-NOTE-15"
+          ],
+          "expected_order_tokens": [
+            "NOTE-15",
+            "NOTE-15-ALPHA",
+            "NOTE-15-OMEGA",
+            "FOOTER-END-NOTE-15"
+          ],
+          "text_token_count": 57,
+          "text_multiset_sha256": "92a4d508ece1aac2425a8f7306a2354a26c42d7d267b74030f0c6591bf508c6e",
+          "raster_sha256": "e986cdec374f705d0fac285abe44ca25fdbbb350dd83295d0d1513eb929b54aa",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        },
+        {
+          "page_index": 16,
+          "kind": "raster",
+          "note_id": "NOTE-16",
+          "site": "SITE-D2",
+          "mandatory_fields": [
+            "NOTE-16",
+            "SITE-D2",
+            "BATCH-0308",
+            "NOTE-16-ALPHA",
+            "NOTE-16-OMEGA",
+            "NOMINAL-16",
+            "FOOTER-END-NOTE-16"
+          ],
+          "expected_order_tokens": [
+            "NOTE-16",
+            "NOTE-16-ALPHA",
+            "NOTE-16-OMEGA",
+            "FOOTER-END-NOTE-16"
+          ],
+          "embedded_image_sha256": "0b4ac45d8adba7d29cab922b4dda25ad7d5eb879a691d84232c7baf4095e8416",
+          "raster_fill_gray": 155,
+          "columns": 2,
+          "text_token_count": 0,
+          "text_multiset_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "raster_sha256": "b1b99a18cfc13075965da65c6bba5e50829352b06ba696b26566551013f62fef",
+          "raster_shape": [
+            792,
+            612,
+            3
+          ]
+        }
+      ]
+    }
+  },
+  "coding": {
+    "file": "coding_protected_patch.json",
+    "vector_count": 6,
+    "task_kinds": {
+      "completion": 2,
+      "infill": 2,
+      "protected_patch": 2
+    },
+    "vectors": [
+      {
+        "id": "comp_01_rle_encode",
+        "task_kind": "completion",
+        "sha256": "2d4c2d72068e4dc12dc7a43cb9727a6f7311918280b8431aa22d057113f2a18e",
+        "protected_functions": [],
+        "mandatory_negative_controls": [
+          "syntax_error",
+          "wrong_behavior"
+        ]
+      },
+      {
+        "id": "comp_02_clamp_window",
+        "task_kind": "completion",
+        "sha256": "1ef26420e151efd4545208927fba7a4b4ffacd4ca0e29967aeffcd1fb84f87cb",
+        "protected_functions": [],
+        "mandatory_negative_controls": [
+          "syntax_error",
+          "wrong_behavior"
+        ]
+      },
+      {
+        "id": "infill_01_moving_sum",
+        "task_kind": "infill",
+        "sha256": "817608184dd4aa68fa5456191bb7c3831be307eb74c3b27f829b41a4f00e12c7",
+        "protected_functions": [
+          "_validate_k"
+        ],
+        "mandatory_negative_controls": [
+          "protected_edit",
+          "syntax_error",
+          "wrong_behavior"
+        ]
+      },
+      {
+        "id": "infill_02_parse_kv",
+        "task_kind": "infill",
+        "sha256": "15a3bb95486e4ea97662b2679f11bdb043345b4c7c9ebb0038ad5d72615ab0ed",
+        "protected_functions": [
+          "_clean_key"
+        ],
+        "mandatory_negative_controls": [
+          "protected_edit",
+          "syntax_error",
+          "wrong_behavior"
+        ]
+      },
+      {
+        "id": "patch_01_fee_tier",
+        "task_kind": "protected_patch",
+        "sha256": "2e82bc22340997ceb23d110fdbf950202349a38bfdfef45118ca386ece17f415",
+        "protected_functions": [
+          "audit_tag",
+          "fee_cents"
+        ],
+        "mandatory_negative_controls": [
+          "missing_protected",
+          "protected_edit",
+          "syntax_error",
+          "wrong_behavior"
+        ]
+      },
+      {
+        "id": "patch_02_normalize_slug",
+        "task_kind": "protected_patch",
+        "sha256": "558fada54165699bcc95ce6e5b87afdbf68a4e9aea250242eb38251fff6b0973",
+        "protected_functions": [
+          "_is_ascii_alnum"
+        ],
+        "mandatory_negative_controls": [
+          "missing_protected",
+          "protected_edit",
+          "syntax_error",
+          "wrong_behavior"
+        ]
+      }
+    ]
+  }
+}
