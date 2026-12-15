@@ -40,6 +40,7 @@ from fast_shared.runtime_lessons import (
     EngineMemoryLifecycle,
     LiveMemoryGovernor,
     WaveMemoryReclaimer,
+    resolve_prefill_chunk_size,
     resolve_safe_wired_limit_bytes,
 )
 from fast_shared.serving_options import UnsupportedGenerationOption
@@ -70,6 +71,8 @@ from .vocab import Qwen4VocabRemapper
 _CACHE_LIMIT = 256 << 20
 _LOW_RAM_16GB_BYTES = 16 << 30
 _LOW_MEM_CACHE_LIMIT_MB = 64
+_DEFAULT_PREFILL_CHUNK_SIZE = 512
+_LOW_MEM_PREFILL_CHUNK_SIZE = 256
 _LIMIT_LOCK = RLock()
 _LIMIT_USERS = 0
 _WIRED_LIMIT: int | None = None
@@ -118,6 +121,67 @@ def _is_low_mem_qwen4_profile(
     if resident_lm_head is False:
         return True
     return _has_non_resident_cold_head(model) or _is_modeb_omx_xort(model)
+
+
+def _normalize_prefill_chunk_policy(prefill_chunk_size: int | str) -> int | None:
+    """Validate `prefill_chunk_size`, returning `None` for `'auto'` or an explicit positive int."""
+    if isinstance(prefill_chunk_size, str):
+        if prefill_chunk_size.strip().lower() != "auto":
+            raise ValueError(
+                "prefill_chunk_size must be 'auto' or a positive integer; "
+                f"got {prefill_chunk_size!r}"
+            )
+        return None
+    if (
+        isinstance(prefill_chunk_size, (bool, np.bool_))
+        or not isinstance(prefill_chunk_size, (int, np.integer))
+        or int(prefill_chunk_size) < 1
+    ):
+        raise ValueError("prefill_chunk_size must be positive")
+    return int(prefill_chunk_size)
+
+
+def _resolve_qwen4_prefill_chunk_size(
+    explicit_chunk_size: int | None,
+    *,
+    is_low_mem: bool,
+    hidden_size: int = 2048,
+    total_tokens: int = 0,
+) -> int:
+    """Resolve Qwen4's prefill chunk width (`fs-tvon`), extensible for `fs-pcfv`/`fs-mwb1`."""
+    if explicit_chunk_size is not None:
+        return int(explicit_chunk_size)
+    if is_low_mem:
+        return _LOW_MEM_PREFILL_CHUNK_SIZE
+    # Keep 512 as the safe default on 24 GB+ / oQ4e via the shared helper until
+    # `fs-pcfv` validates 1024/2048 prefill chunks on Qwen4.
+    return resolve_prefill_chunk_size(
+        total_tokens=total_tokens,
+        is_low_ram=False,
+        is_moe=True,
+        hidden_size=hidden_size,
+        low_ram_chunk=_DEFAULT_PREFILL_CHUNK_SIZE,
+        high_ram_chunk=_DEFAULT_PREFILL_CHUNK_SIZE,
+    )
+
+
+def _normalize_indexer_transient_bf16_policy(
+    indexer_transient_bf16_prefill: bool | str,
+) -> bool | None:
+    """Validate `indexer_transient_bf16_prefill`, returning `None` for `'auto'` or an explicit bool."""
+    if isinstance(indexer_transient_bf16_prefill, str):
+        if indexer_transient_bf16_prefill.strip().lower() != "auto":
+            raise ValueError(
+                "indexer_transient_bf16_prefill must be 'auto', False, or True; "
+                f"got {indexer_transient_bf16_prefill!r}"
+            )
+        return None
+    if isinstance(indexer_transient_bf16_prefill, (bool, np.bool_)):
+        return bool(indexer_transient_bf16_prefill)
+    raise ValueError(
+        "indexer_transient_bf16_prefill must be 'auto', False, or True; "
+        f"got {indexer_transient_bf16_prefill!r}"
+    )
 
 
 def _metal_active():
@@ -542,13 +606,13 @@ class FastQwen4Engine:
         tokenizer=None,
         vocab_out=None,
         home=None,
-        prefill_chunk_size=512,
+        prefill_chunk_size: int | str = "auto",
         gdn_state_mode="fp32",
         kv_mode="auto",
         indexer_mode="auto",
         indexer_jensen_beta: float | None = None,
         indexer_seed: int | None = None,
-        indexer_transient_bf16_prefill: bool = True,
+        indexer_transient_bf16_prefill: bool | str = "auto",
         load_mtp="auto",
         load_vision: bool = False,
         vision_model=None,
@@ -573,8 +637,10 @@ class FastQwen4Engine:
         mlx_cache_limit_mb: int | None = None,
         **load_options,
     ):
-        if prefill_chunk_size < 1:
-            raise ValueError("prefill_chunk_size must be positive")
+        prefill_chunk_req = _normalize_prefill_chunk_policy(prefill_chunk_size)
+        idx_transient_req = _normalize_indexer_transient_bf16_policy(
+            indexer_transient_bf16_prefill
+        )
         if mlx_cache_limit_mb is not None:
             if (
                 isinstance(mlx_cache_limit_mb, (bool, np.bool_))
@@ -713,7 +779,18 @@ class FastQwen4Engine:
         self.model = None
         self.vision_model = vision_model
         self._load_vision_opt = bool(load_vision)
-        self.prefill_chunk_size = prefill_chunk_size
+        self._prefill_chunk_size_policy: int | str = prefill_chunk_size
+        self._explicit_prefill_chunk_size: int | None = prefill_chunk_req
+        self._indexer_transient_bf16_policy: bool | str = indexer_transient_bf16_prefill
+        self._explicit_indexer_transient_bf16: bool | None = idx_transient_req
+        init_hidden_size = int(
+            getattr(getattr(model, "config", None), "hidden_size", 2048) or 2048
+        )
+        self.prefill_chunk_size: int = _resolve_qwen4_prefill_chunk_size(
+            prefill_chunk_req,
+            is_low_mem=init_low_mem,
+            hidden_size=init_hidden_size,
+        )
         self.gdn_state_mode = gdn_state_mode
         self.kv_mode = str(kv_mode)
         self.indexer_mode = str(indexer_mode)
@@ -723,7 +800,9 @@ class FastQwen4Engine:
         self.indexer_seed: int | None = (
             None if indexer_seed is None else int(indexer_seed)
         )
-        self.indexer_transient_bf16_prefill: bool = bool(indexer_transient_bf16_prefill)
+        self.indexer_transient_bf16_prefill: bool = (
+            (not init_low_mem) if idx_transient_req is None else idx_transient_req
+        )
         self._load_mtp_policy = load_mtp
         self._suffix_cascade_policy: bool | None = norm_suffix_cascade
         self._session_drafter_max_bytes: int = int(session_drafter_max_bytes)
@@ -861,6 +940,17 @@ class FastQwen4Engine:
             host_bytes=host_bytes,
             resident_lm_head=resident_lm_head,
         )
+        if self._explicit_prefill_chunk_size is None:
+            hidden_size = int(
+                getattr(getattr(self.model, "config", None), "hidden_size", 2048) or 2048
+            )
+            self.prefill_chunk_size = _resolve_qwen4_prefill_chunk_size(
+                None,
+                is_low_mem=is_low_mem,
+                hidden_size=hidden_size,
+            )
+        if self._explicit_indexer_transient_bf16 is None:
+            self.indexer_transient_bf16_prefill = not is_low_mem
         if self._explicit_mlx_cache_limit_mb is None and is_low_mem:
             lifecycle = self._memory_lifecycle
             if lifecycle is not None:
@@ -1932,12 +2022,16 @@ class FastQwen4Engine:
                 )
                 for i, table in self.model.ple_embeddings.items()
             }
+            pending = None
             for start in range(0, len(ids), size):
                 sl = slice(start, min(start + size, len(ids)))
                 embeds = {}
                 for i, plan in plans.items():
                     _, embeds[i], cache.ple_states[i].prev_tokens = next(plan)
                 hidden = self._forward(tokens[:, sl], cache, embeds)
+                if pending is not None:
+                    mx.eval(pending)  # guard: allow-eval (bound _prefill async_eval depth to 1)
+                pending = hidden
             self._release_prefill_pooled_bf16(cache)
             if trace is not None:
                 trace.phase = "decode"
