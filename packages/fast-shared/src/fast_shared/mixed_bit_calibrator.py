@@ -2829,6 +2829,12 @@ def allocate_joint_trunk_moe_rushton(
         native ``bpw`` while ``allow_lossy_cold_repack`` is False, raises ``ValueError`` naming the
         offending tier and citing the Wave 0B finding (``E4/E2_step = 0.1169``, ``+10.57%`` excess
         MSE at ``L=12`` for ``oQ4e -> xort2``; stream experts directly from BF16 instead).
+      - **``solver="rco"`` latency semantics:** the objective term ``lambda_t * moe_delta_t`` on
+        hot MoE units uses ``pi_prob_opt`` (honoring ``impute_unvisited`` at ``batch_size`` to
+        match Wave 2A's ``u_moe = moe_scores - lambda_t * moe_delta_t``), whereas hard
+        ``latency_budgets_ms`` caps constrain reported raw-``pi_prob`` ``est_latency_ms_by_b``
+        (formulated in effective bytes ``cap_ms * bw_bytes_per_ms``; ``rco_report`` records
+        ``latency_budget_uses_imputed_pi=False``).
     """
     import heapq
 
@@ -3622,22 +3628,36 @@ def allocate_joint_trunk_moe_rushton(
         cur_opt_idx=cur_opt_idx,
         layer_block_ids=layer_block_ids,
         block_layer_weight=block_layer_weight,
+        base_layer_lambda=base_layer_lambda,
         pinned_bytes=pinned_bytes,
+        min_unpinned_bytes=min_unpinned_bytes,
+        q8_trunk_bytes=q8_trunk_bytes,
         has_moe=has_moe,
+        pi_raw=pi_raw,
         pi_prob=pi_prob,
+        kl_m=kl_m,
+        exp_d_eff=exp_d_eff,
         moe_scores=moe_scores,
+        moe_delta_t=moe_delta_t,
         pinned_moe_mask=pinned_moe_mask,
         hot_mask_base=hot_mask,
         n_moe_layers=n_moe_layers,
         n_experts=n_experts,
         n_total_experts=n_total_experts,
+        n_pinned_moe=n_pinned_moe,
         hot_slot_bytes=hot_slot_bytes,
         cold_slot_bytes=cold_slot_bytes,
+        delta_slot_bytes=delta_slot_bytes,
+        min_moe_bytes=min_moe_bytes,
         hot_bpw=hot_bpw,
         cold_bpw=cold_bpw,
         hot_bw_scale=hot_bw_scale,
         cold_bw_scale=cold_bw_scale,
         bw_bytes_per_ms=bw_bytes_per_ms,
+        pi_gamma=pi_gamma_f,
+        impute_unvisited=impute_unvisited,
+        ffl_list=ffl_list,
+        rtaq_bool=rtaq_bool,
         coupling=coupling,
         router_aware=router_aware,
         eta=eta_f,
@@ -3904,10 +3924,79 @@ def compute_tile_aligned_codec_cost(
     }
 
 
+class _RcoInfeasibleError(ValueError):
+    """Internal ``ValueError`` subclass raised strictly on infeasible RCO budgets."""
+
+
 def _rco_require_int(value: Any, *, name: str) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
         raise TypeError(f"{name} must be an integer (not bool), got {type(value).__name__}")
     return int(value)
+
+
+def _rco_parse_cost_row_2d(
+    raw_row: Any,
+    n_units: int,
+    n_opts: int,
+    *,
+    name: str,
+) -> tuple[np.ndarray, list[list[int]] | None, bool]:
+    """Parse one 2D ``(N, K)`` cost matrix without narrowing exact Python/int64 integers."""
+    if isinstance(raw_row, np.ndarray):
+        if raw_row.dtype == np.bool_ or np.issubdtype(raw_row.dtype, np.complexfloating):
+            raise TypeError(f"{name} must have real numeric dtype, got {raw_row.dtype}")
+        if raw_row.dtype == object or np.issubdtype(raw_row.dtype, np.str_) or np.issubdtype(raw_row.dtype, np.bytes_):
+            raise TypeError(f"{name} must have real numeric dtype, got {raw_row.dtype}")
+        if raw_row.shape != (n_units, n_opts):
+            raise ValueError(f"{name} shape {raw_row.shape} must match distortions {(n_units, n_opts)}")
+        if np.issubdtype(raw_row.dtype, np.integer):
+            return np.ascontiguousarray(raw_row, dtype=np.float64), raw_row.tolist(), True
+        row_f64 = _require_real_f64_array(raw_row, name=name)
+    elif isinstance(raw_row, SequenceABC) and not isinstance(raw_row, (str, bytes, bytearray, memoryview, Mapping)):
+        if len(raw_row) != n_units:
+            raise ValueError(f"{name} length {len(raw_row)} must match N={n_units}")
+        all_int = True
+        int_grid: list[list[int]] = []
+        for i, rseq in enumerate(raw_row):
+            if isinstance(rseq, np.ndarray):
+                if rseq.shape != (n_opts,) or rseq.dtype == np.bool_ or not np.issubdtype(rseq.dtype, np.integer):
+                    all_int = False
+                    break
+                int_grid.append(rseq.tolist())
+            elif isinstance(rseq, SequenceABC) and not isinstance(rseq, (str, bytes, bytearray, memoryview, Mapping)):
+                if len(rseq) != n_opts:
+                    raise ValueError(f"{name}[{i}] length {len(rseq)} must match K={n_opts}")
+                row_i: list[int] = []
+                for el in rseq:
+                    if isinstance(el, (bool, np.bool_)) or not isinstance(el, Integral):
+                        all_int = False
+                        break
+                    row_i.append(int(el))
+                if not all_int:
+                    break
+                int_grid.append(row_i)
+            else:
+                all_int = False
+                break
+        if all_int:
+            try:
+                row_f64 = np.array([[float(v) for v in ri] for ri in int_grid], dtype=np.float64)
+            except OverflowError as exc:
+                raise ValueError(f"{name} contains an integer too large for float64") from exc
+            if not bool(np.isfinite(row_f64).all()):
+                raise ValueError(f"{name} must contain only finite values")
+            return row_f64, int_grid, True
+        row_f64 = _require_real_f64_array(raw_row, name=name)
+        if row_f64.shape != (n_units, n_opts):
+            raise ValueError(f"{name} shape {row_f64.shape} must match distortions {(n_units, n_opts)}")
+    else:
+        row_f64 = _require_real_f64_array(raw_row, name=name)
+        if row_f64.shape != (n_units, n_opts):
+            raise ValueError(f"{name} shape {row_f64.shape} must match distortions {(n_units, n_opts)}")
+
+    if bool(np.all(np.abs(row_f64) <= _RCO_EXACT_F64_INT_LIMIT)) and bool(np.all(row_f64 == np.floor(row_f64))):
+        return np.ascontiguousarray(row_f64, dtype=np.float64), row_f64.astype(np.int64).tolist(), False
+    return np.ascontiguousarray(row_f64, dtype=np.float64), None, False
 
 
 def _rco_parse_costs_and_budgets(
@@ -3920,60 +4009,147 @@ def _rco_parse_costs_and_budgets(
     np.ndarray,
     list[list[list[int]] | None],
     list[int | None],
+    list[bool],
+    list[float],
     bool,
 ]:
-    """Validate costs/budgets and detect rows that support exact Python-int comparison."""
-    raw_costs_np = np.asarray(costs)
-    if raw_costs_np.dtype == object or np.issubdtype(raw_costs_np.dtype, np.str_):
-        raise TypeError(f"costs must have real numeric dtype, got {raw_costs_np.dtype}")
-    costs_is_int_dtype = bool(
-        raw_costs_np.dtype != np.bool_ and np.issubdtype(raw_costs_np.dtype, np.integer)
-    )
-    c_f64 = _require_real_f64_array(costs, name="costs")
-    if c_f64.ndim == 2:
-        if c_f64.shape != (n_units, n_opts):
-            raise ValueError(f"costs shape {c_f64.shape} must match distortions {(n_units, n_opts)}")
-        c_f64 = c_f64[None, :, :]
-        raw_costs_3d = raw_costs_np[None, :, :]
-    elif c_f64.ndim == 3:
-        if c_f64.shape[1:] != (n_units, n_opts) or c_f64.shape[0] < 1:
-            raise ValueError(
-                f"costs shape {c_f64.shape} must be (q, {n_units}, {n_opts}) with q >= 1"
-            )
-        raw_costs_3d = raw_costs_np
-    else:
-        raise ValueError(f"costs must be 2D or 3D, got ndim={c_f64.ndim}")
-    c_f64 = np.ascontiguousarray(c_f64, dtype=np.float64)
-    q = int(c_f64.shape[0])
+    """Validate costs/budgets and preserve exact Python-int rows/entries above ``2**53``."""
+    if isinstance(costs, (bool, np.bool_, str, bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(f"costs must be a numeric array, got {type(costs).__name__}")
 
-    if isinstance(budgets, (str, bytes, bytearray, memoryview, Mapping)):
-        raise TypeError(f"budgets must be a 1D numeric sequence, not {type(budgets).__name__}")
-    raw_budgets_np = np.asarray(budgets)
-    b_f64 = _require_real_f64_array(budgets, name="budgets")
-    if b_f64.ndim != 1 or b_f64.shape[0] != q:
-        raise ValueError(f"budgets shape {b_f64.shape} must match ({q},)")
-    b_f64 = np.ascontiguousarray(b_f64, dtype=np.float64)
-
-    costs_int_rows: list[list[list[int]] | None] = [None] * q
-    budgets_int_floor: list[int | None] = [None] * q
-    for r in range(q):
-        if costs_is_int_dtype:
-            costs_int_rows[r] = raw_costs_3d[r].tolist()
-            if (
-                raw_budgets_np.dtype != np.bool_
-                and np.issubdtype(raw_budgets_np.dtype, np.integer)
-            ):
-                budgets_int_floor[r] = int(raw_budgets_np[r])
-            else:
-                budgets_int_floor[r] = int(math.floor(float(b_f64[r])))
+    costs_int_rows: list[list[list[int]] | None]
+    row0_is_int_dtype: bool
+    if isinstance(costs, np.ndarray):
+        if costs.dtype == object or np.issubdtype(costs.dtype, np.str_) or np.issubdtype(costs.dtype, np.bytes_):
+            raise TypeError(f"costs must have real numeric dtype, got {costs.dtype}")
+        if costs.dtype == np.bool_ or np.issubdtype(costs.dtype, np.complexfloating):
+            raise TypeError(f"costs must have real numeric dtype, got {costs.dtype}")
+        costs_is_int_dtype = bool(np.issubdtype(costs.dtype, np.integer))
+        c_f64 = _require_real_f64_array(costs, name="costs")
+        if c_f64.ndim == 2:
+            if c_f64.shape != (n_units, n_opts):
+                raise ValueError(f"costs shape {c_f64.shape} must match distortions {(n_units, n_opts)}")
+            c_f64 = c_f64[None, :, :]
+            raw_costs_3d = costs[None, :, :]
+        elif c_f64.ndim == 3:
+            if c_f64.shape[1:] != (n_units, n_opts) or c_f64.shape[0] < 1:
+                raise ValueError(
+                    f"costs shape {c_f64.shape} must be (q, {n_units}, {n_opts}) with q >= 1"
+                )
+            raw_costs_3d = costs
         else:
-            row = c_f64[r]
-            if bool(np.all(np.abs(row) <= _RCO_EXACT_F64_INT_LIMIT)) and bool(
-                np.all(row == np.floor(row))
-            ):
-                costs_int_rows[r] = row.astype(np.int64).tolist()
-                budgets_int_floor[r] = int(math.floor(float(b_f64[r])))
-    return c_f64, b_f64, costs_int_rows, budgets_int_floor, costs_is_int_dtype
+            raise ValueError(f"costs must be 2D or 3D, got ndim={c_f64.ndim}")
+        c_f64 = np.ascontiguousarray(c_f64, dtype=np.float64)
+        q = int(c_f64.shape[0])
+        costs_int_rows = [None] * q
+        for r in range(q):
+            if costs_is_int_dtype:
+                costs_int_rows[r] = raw_costs_3d[r].tolist()
+            else:
+                row = c_f64[r]
+                if bool(np.all(np.abs(row) <= _RCO_EXACT_F64_INT_LIMIT)) and bool(
+                    np.all(row == np.floor(row))
+                ):
+                    costs_int_rows[r] = row.astype(np.int64).tolist()
+        row0_is_int_dtype = costs_is_int_dtype
+    elif isinstance(costs, SequenceABC):
+        if len(costs) == 0:
+            raise ValueError("costs must be non-empty")
+        first = costs[0]
+        is_seq_of_2d = (isinstance(first, np.ndarray) and first.ndim == 2) or (
+            isinstance(first, SequenceABC)
+            and not isinstance(first, (str, bytes, bytearray, memoryview, Mapping))
+            and len(first) > 0
+            and isinstance(first[0], (np.ndarray, SequenceABC))
+            and not isinstance(first[0], (str, bytes, bytearray, memoryview, Mapping))
+        )
+        if is_seq_of_2d:
+            q = len(costs)
+            rows_f64: list[np.ndarray] = []
+            costs_int_rows = []
+            row0_is_int_dtype = False
+            for r, raw_r in enumerate(costs):
+                rf, ri, was_int = _rco_parse_cost_row_2d(raw_r, n_units, n_opts, name=f"costs[{r}]")
+                rows_f64.append(rf)
+                costs_int_rows.append(ri)
+                if r == 0:
+                    row0_is_int_dtype = was_int
+            c_f64 = np.ascontiguousarray(np.stack(rows_f64, axis=0), dtype=np.float64)
+        else:
+            rf, ri, was_int = _rco_parse_cost_row_2d(costs, n_units, n_opts, name="costs")
+            c_f64 = np.ascontiguousarray(rf[None, :, :], dtype=np.float64)
+            costs_int_rows = [ri]
+            row0_is_int_dtype = was_int
+            q = 1
+    else:
+        raise TypeError(f"costs must be a numeric array, got {type(costs).__name__}")
+
+    if isinstance(budgets, (bool, np.bool_, str, bytes, bytearray, memoryview, Mapping)):
+        raise TypeError(f"budgets must be a 1D numeric sequence, not {type(budgets).__name__}")
+    b_f64 = np.empty((q,), dtype=np.float64)
+    budgets_int_floor: list[int | None] = [None] * q
+    budgets_is_exact_int: list[bool] = [False] * q
+    budgets_frac: list[float] = [0.0] * q
+
+    if isinstance(budgets, np.ndarray):
+        if budgets.dtype == np.bool_ or np.issubdtype(budgets.dtype, np.complexfloating):
+            raise TypeError(f"budgets must have real numeric dtype, got {budgets.dtype}")
+        if budgets.dtype == object or np.issubdtype(budgets.dtype, np.str_) or np.issubdtype(budgets.dtype, np.bytes_):
+            raise TypeError(f"budgets must have real numeric dtype, got {budgets.dtype}")
+        if budgets.ndim != 1 or budgets.shape[0] != q:
+            raise ValueError(f"budgets shape {budgets.shape} must match ({q},)")
+        if np.issubdtype(budgets.dtype, np.integer):
+            for r in range(q):
+                bi = int(budgets[r])
+                b_f64[r] = float(bi)
+                budgets_is_exact_int[r] = True
+                if costs_int_rows[r] is not None:
+                    budgets_int_floor[r] = bi
+        else:
+            bf_arr = _require_real_f64_array(budgets, name="budgets")
+            for r in range(q):
+                bf = float(bf_arr[r])
+                b_f64[r] = bf
+                bf_fl = math.floor(bf)
+                bi = int(bf_fl)
+                is_ex = bf == float(bf_fl)
+                budgets_is_exact_int[r] = is_ex
+                budgets_frac[r] = 0.0 if is_ex else (bf - float(bf_fl))
+                if costs_int_rows[r] is not None:
+                    budgets_int_floor[r] = bi
+    elif isinstance(budgets, SequenceABC):
+        if len(budgets) != q:
+            raise ValueError(f"budgets length {len(budgets)} must match ({q},)")
+        # Inspect each element individually so mixed lists like [2*(1<<53)-1, 2.0] never narrow.
+        for r, el in enumerate(budgets):
+            if isinstance(el, (bool, np.bool_)):
+                raise TypeError(f"budgets[{r}] must be a real number, not bool")
+            if isinstance(el, Integral):
+                bi = int(el)
+                try:
+                    bf = float(bi)
+                except OverflowError as exc:
+                    raise ValueError(f"budgets[{r}] is too large for float64") from exc
+                if not math.isfinite(bf):
+                    raise ValueError(f"budgets[{r}] must be finite")
+                b_f64[r] = bf
+                budgets_is_exact_int[r] = True
+                if costs_int_rows[r] is not None:
+                    budgets_int_floor[r] = bi
+            else:
+                bf = _require_finite_float(el, name=f"budgets[{r}]")
+                b_f64[r] = bf
+                bf_fl = math.floor(bf)
+                bi = int(bf_fl)
+                is_ex = bf == float(bf_fl)
+                budgets_is_exact_int[r] = is_ex
+                budgets_frac[r] = 0.0 if is_ex else (bf - float(bf_fl))
+                if costs_int_rows[r] is not None:
+                    budgets_int_floor[r] = bi
+    else:
+        raise TypeError(f"budgets must be a 1D numeric sequence, not {type(budgets).__name__}")
+
+    return c_f64, b_f64, costs_int_rows, budgets_int_floor, budgets_is_exact_int, budgets_frac, row0_is_int_dtype
 
 
 def _rco_parse_h12_edges(
@@ -4015,7 +4191,7 @@ def _rco_parse_h12_edges(
             raise ValueError(f"h12_edges[{idx}] self-loop ({u}, {v}) is disallowed")
         if type(rmat) is np.ndarray and rmat.dtype == np.float64 and rmat.shape == expected_shape:
             mat = rmat
-            if not math.isfinite(float(mat.sum())):
+            if not bool(np.isfinite(mat).all()):
                 raise ValueError(f"h12_edges[{idx}][2] must contain only finite values")
         else:
             mat = _require_real_f64_array(rmat, name=f"h12_edges[{idx}][2]")
@@ -4034,7 +4210,7 @@ def _rco_parse_h12_edges(
             merged[key] = add_m
         else:
             comb = prev + add_m
-            if not math.isfinite(float(comb.sum())):
+            if not bool(np.isfinite(comb).all()):
                 raise ValueError(f"Merged h12_edges matrix for {key} overflowed to non-finite values")
             merged[key] = comb
     return merged
@@ -4109,6 +4285,28 @@ def _rco_parse_layers_and_coupling(
     return layers, coupling, n_layers, has_explicit_layers
 
 
+def _rco_parse_unit_blocks(
+    unit_blocks: Sequence[int] | np.ndarray | None,
+    n_units: int,
+) -> np.ndarray | None:
+    """Validate optional ``unit_blocks`` integer array of length ``n_units``."""
+    if unit_blocks is None:
+        return None
+    if isinstance(unit_blocks, np.ndarray):
+        if unit_blocks.dtype == np.bool_ or not np.issubdtype(unit_blocks.dtype, np.integer):
+            raise TypeError(f"unit_blocks must have integer dtype, got {unit_blocks.dtype}")
+        if unit_blocks.ndim != 1 or unit_blocks.shape[0] != n_units:
+            raise ValueError(f"unit_blocks shape {unit_blocks.shape} must match ({n_units},)")
+        return np.ascontiguousarray(unit_blocks, dtype=np.int64)
+    bseq = _require_sequence_not_bytes(unit_blocks, name="unit_blocks")
+    if len(bseq) != n_units:
+        raise ValueError(f"unit_blocks length {len(bseq)} must match N={n_units}")
+    return np.array(
+        [_rco_require_int(v, name=f"unit_blocks[{i}]") for i, v in enumerate(bseq)],
+        dtype=np.int64,
+    )
+
+
 def _rco_eval_coupled_loss_and_grad(
     p: np.ndarray,
     d_free: np.ndarray,
@@ -4118,7 +4316,6 @@ def _rco_eval_coupled_loss_and_grad(
     layer_free: np.ndarray,
     d_pin_layer: np.ndarray,
     coupling: np.ndarray,
-    zeros_l: np.ndarray,
     eta: float,
     concavity_f: float,
     eps_d: float,
@@ -4190,7 +4387,7 @@ def _rco_eval_coupled_loss_and_grad(
 
     if not math.isfinite(loss):
         raise ValueError("Non-finite coupled objective encountered; reduce distortion/coupling scale")
-    if need_grad and grad is not None and not math.isfinite(float(grad.sum())):
+    if need_grad and grad is not None and not bool(np.isfinite(grad).all()):
         raise ValueError("Non-finite coupled gradient encountered; reduce distortion/coupling scale")
     return loss, grad
 
@@ -4336,7 +4533,7 @@ def _rco_solve_spd(
             sol = np.linalg.solve(gram + reg * eye if reg > 0.0 else gram, rhs)
         except np.linalg.LinAlgError:
             continue
-        if not math.isfinite(float(sol.sum())):
+        if not bool(np.isfinite(sol).all()):
             continue
         if (not require_descent) or float(rhs @ sol) > 0.0:
             return sol
@@ -4366,6 +4563,111 @@ def _rco_project_tangent(
     return v_tan
 
 
+def _rco_project_tangent_cone(
+    vec: np.ndarray,
+    p: np.ndarray,
+    gram: np.ndarray,
+    ct_flat: np.ndarray,
+    w_ct: np.ndarray,
+    allowed_mask: np.ndarray | None,
+    *,
+    ascent: bool = False,
+) -> np.ndarray:
+    """Project ``vec`` onto the active-constraint Fisher-Rao feasible tangent cone.
+
+    For a descent vector (``ascent=False``), finds the nearest ``w`` in ``T_p Delta`` with
+    ``<C_r, w>_p <= 0`` for all active rows ``r``. For an ascent vector (``ascent=True``,
+    e.g. gradient or gradient momentum), enforces ``<C_r, w>_p >= 0`` (equivalently
+    projecting ``-vec`` onto the feasible descent cone and negating).
+    """
+    v_eff = np.where(allowed_mask, vec, 0.0) if allowed_mask is not None else vec
+    v_delta = v_eff - (p * v_eff).sum(1, keepdims=True)
+    qa = gram.shape[0]
+    if qa == 0:
+        return np.where(allowed_mask, v_delta, 0.0) if allowed_mask is not None else v_delta
+    rhs_raw = w_ct @ v_delta.ravel()
+    rhs_d = -rhs_raw if ascent else rhs_raw
+    if float(rhs_d.max()) <= 0.0:
+        return np.where(allowed_mask, v_delta, 0.0) if allowed_mask is not None else v_delta
+
+    if qa == 1:
+        g00 = float(gram[0, 0])
+        if not math.isfinite(g00) or g00 <= 1e-30:
+            return np.zeros_like(vec)
+        mu = np.array([float(rhs_d[0]) / g00], dtype=np.float64)
+    else:
+        tol_d = 1e-12 * max(1.0, max(abs(float(rhs_d.max())), abs(float(rhs_d.min()))))
+        m_all = _rco_solve_spd(gram, rhs_d, require_descent=False)
+        if m_all is not None and float(m_all.min()) >= 0.0:
+            mu = m_all
+        elif qa <= 3:
+            # Exact enumeration over the remaining 2^qa - 2 <= 6 non-empty subsets (no cycling).
+            best_obj = float("inf")
+            best_mu: np.ndarray | None = None
+            for mask in range(1, (1 << qa) - 1):
+                sub = [r for r in range(qa) if (mask >> r) & 1]
+                m_sub = _rco_solve_spd(gram[np.ix_(sub, sub)], rhs_d[sub], require_descent=False)
+                if m_sub is None or float(m_sub.min()) < -1e-12:
+                    continue
+                m_full = np.zeros((qa,), dtype=np.float64)
+                m_full[sub] = np.maximum(m_sub, 0.0)
+                viol_d = rhs_d - (gram @ m_full)
+                if float(viol_d.max()) <= tol_d:
+                    obj = 0.5 * float(m_full @ (gram @ m_full)) - float(m_full @ rhs_d)
+                    if obj < best_obj:
+                        best_obj = obj
+                        best_mu = m_full
+            if best_mu is not None:
+                mu = best_mu
+            elif m_all is not None:
+                mu = m_all
+            else:
+                return np.zeros_like(vec)
+        else:
+            mu = np.zeros((qa,), dtype=np.float64)
+            bind = [r for r in range(qa) if float(rhs_d[r]) > 0.0]
+            for _ in range(2 * qa + 4):
+                if not bind:
+                    mu[:] = 0.0
+                    break
+                m_sub = _rco_solve_spd(gram[np.ix_(bind, bind)], rhs_d[bind], require_descent=False)
+                if m_sub is None:
+                    mu = m_all if m_all is not None else np.zeros((qa,), dtype=np.float64)
+                    break
+                min_pos = int(np.argmin(m_sub))
+                if float(m_sub[min_pos]) < -1e-12:
+                    bind.pop(min_pos)
+                    continue
+                mu[:] = 0.0
+                mu[bind] = np.maximum(m_sub, 0.0)
+                viol_d = rhs_d - (gram @ mu)
+                max_v_idx = int(np.argmax(viol_d))
+                if float(viol_d[max_v_idx]) <= tol_d or max_v_idx in bind:
+                    break
+                bind.append(max_v_idx)
+
+    v_cone = v_delta + (mu @ ct_flat).reshape(vec.shape) if ascent else v_delta - (mu @ ct_flat).reshape(vec.shape)
+    if allowed_mask is not None:
+        v_cone = np.where(allowed_mask, v_cone, 0.0)
+    return v_cone
+
+
+def _rco_dual_kkt_residual(lam: np.ndarray, res: np.ndarray) -> float:
+    """Projected dual KKT residual ``max_r (|res_r| if lam_r > 0 else max(0, res_r))``."""
+    kkt = 0.0
+    for r in range(res.shape[0]):
+        rv = float(res[r])
+        if not math.isfinite(rv):
+            return float("inf")
+        if float(lam[r]) > 0.0:
+            av = rv if rv >= 0.0 else -rv
+            if av > kkt:
+                kkt = av
+        elif rv > kkt:
+            kkt = rv
+    return kkt
+
+
 def _rco_entropic_retract(
     log_p_base: np.ndarray,
     c_act: np.ndarray,
@@ -4385,7 +4687,10 @@ def _rco_entropic_retract(
 
     Minimizes ``psi(lam) = sum_i logsumexp(log_p_base_i - lam^T C_i) + lam^T b`` over
     ``lam in R^q`` (or ``lam >= 0`` when ``inequality=True``). Returns
-    ``(converged, p, log_p, lam, max_viol)``.
+    ``(converged, p, log_p, lam, max_viol)``, where ``max_viol`` is ``max_r |res_r|`` for
+    equality and the projected dual KKT residual ``max_r (|res_r| if lam_r > 0 else max(0, res_r))``
+    for ``inequality=True`` (so ``converged`` certifies both primal feasibility and
+    complementary slackness).
     """
     qa = c_act.shape[0]
     nf, k_opt = log_p_base.shape
@@ -4403,8 +4708,7 @@ def _rco_entropic_retract(
     psi = lse_sum
     res = (c_act_flat @ p.ravel()) - b_act
     if inequality:
-        rmax = float(res.max())
-        viol = rmax if rmax > 0.0 else 0.0
+        viol = _rco_dual_kkt_residual(lam, res)
     else:
         viol = max(abs(float(res.max())), abs(float(res.min())))
     stop_tol = min(viol_tol * 0.05, 1e-12) if nf <= 32 else min(viol_tol * 0.2, 2e-11)
@@ -4423,7 +4727,13 @@ def _rco_entropic_retract(
     for n_it in range(max_newton):
         # Reuse cached Gram matrix on Newton step 0 (chord step) when perturbation is tiny,
         # falling back to an exact Gram factor whenever the chord direction is not accepted.
-        used_chord = (n_it == 0) and (init_gram is not None) and (not inequality) and (viol < 1e-2)
+        used_chord = (
+            (n_it == 0)
+            and (init_gram is not None)
+            and (not inequality)
+            and (viol < 1e-2)
+            and (max_newton >= 2)
+        )
         if used_chord:
             assert init_gram is not None
             gram = init_gram
@@ -4433,52 +4743,71 @@ def _rco_entropic_retract(
             free = (lam > 0.0) | (res > 0.0)
             if not free.any():
                 break
-            d_sub = _rco_solve_spd(gram[np.ix_(free, free)], res[free], require_descent=True)
-            if d_sub is None:
-                break
+            g_diag = np.maximum(gram.diagonal(), 1e-30 * max(float(gram.diagonal().max()), 1.0))
+            pg_step = np.where(free, res / g_diag, 0.0)
+            # Bertsekas two-metric projection: decouple near-zero binding coordinates pointing
+            # outward so clipping at lam=0 cannot block the active Newton direction.
+            pg_diff = lam - np.maximum(lam + pg_step, 0.0)
+            pg_norm = max(abs(float(pg_diff.max())), abs(float(pg_diff.min())))
+            eps_b = min(0.5 * pg_norm, 1e-4 / ce_max)
+            binding = (lam > 0.0) & (lam <= eps_b) & (res < 0.0)
+            free_n = free & (~binding)
             d_lam = np.zeros((qa,), dtype=np.float64)
-            d_lam[free] = d_sub
+            if binding.any():
+                d_lam[binding] = pg_step[binding]
+            if free_n.any():
+                d_sub = _rco_solve_spd(gram[np.ix_(free_n, free_n)], res[free_n], require_descent=True)
+                if d_sub is None:
+                    d_lam[free_n] = pg_step[free_n]
+                else:
+                    d_lam[free_n] = d_sub
         else:
             d_lam = _rco_solve_spd(gram, res, require_descent=True)
             if d_lam is None:
                 if used_chord:
-                    gram, _, _ = _rco_gram_factors(p, c_act)
+                    gram, _, _ = _rco_gram_factors(p, c_act, ct_buf=r_ct_buf, w_buf=r_w_buf)
                     d_lam = _rco_solve_spd(gram, res, require_descent=True)
                 if d_lam is None:
                     break
 
-        max_step = max(abs(float(d_lam.max())), abs(float(d_lam.min())))
-        if max_step <= 0.0 or not math.isfinite(max_step):
-            break
-        alpha = min(1.0, 100.0 / (max_step * ce_max))
-        dir_deriv = float(res @ d_lam)
         accepted = False
-        for _bt in range(20):
-            cand_lam = lam + alpha * d_lam
-            if inequality:
-                cand_lam = np.maximum(cand_lam, 0.0)
-            z = log_p_base - (cand_lam @ c_act_flat).reshape(nf, k_opt)
-            p_c, sh_c, ls_c, lse_c = _rco_softmax_lse(z, allowed_mask)
-            psi_c = lse_c + float(cand_lam @ b_act)
-            if not math.isfinite(psi_c):
-                alpha *= 0.5
+        # For inequality mode, retry with diagonal-scaled projected gradient if Newton clips out.
+        directions = (d_lam, pg_step) if inequality else (d_lam,)
+        for d_idx, d_try in enumerate(directions):
+            max_step = max(abs(float(d_try.max())), abs(float(d_try.min())))
+            if max_step <= 0.0 or not math.isfinite(max_step):
                 continue
-            res_c = (c_act_flat @ p_c.ravel()) - b_act
-            if inequality:
-                rc_max = float(res_c.max())
-                viol_c = rc_max if rc_max > 0.0 else 0.0
-                act_dd = float(res @ (cand_lam - lam))
-                armijo_ok = act_dd > 0.0 and psi_c <= psi - 1e-4 * act_dd
-            else:
-                viol_c = max(abs(float(res_c.max())), abs(float(res_c.min())))
-                armijo_ok = psi_c <= psi - 1e-4 * alpha * dir_deriv
-            if armijo_ok or viol_c < viol * (1.0 - 1e-6):
-                lam, p, shifted_cur, logs_cur, psi, res, viol = (
-                    cand_lam, p_c, sh_c, ls_c, psi_c, res_c, viol_c
-                )
-                accepted = True
+            alpha = min(1.0, 100.0 / (max_step * ce_max))
+            dir_deriv = float(res @ d_try)
+            for _bt in range(20):
+                cand_lam = lam + alpha * d_try
+                if inequality:
+                    cand_lam = np.maximum(cand_lam, 0.0)
+                z = log_p_base - (cand_lam @ c_act_flat).reshape(nf, k_opt)
+                p_c, sh_c, ls_c, lse_c = _rco_softmax_lse(z, allowed_mask)
+                psi_c = lse_c + float(cand_lam @ b_act)
+                if not math.isfinite(psi_c):
+                    alpha *= 0.5
+                    continue
+                res_c = (c_act_flat @ p_c.ravel()) - b_act
+                if inequality:
+                    viol_c = _rco_dual_kkt_residual(cand_lam, res_c)
+                    act_dd = float(res @ (cand_lam - lam))
+                    armijo_ok = act_dd > 0.0 and psi_c <= psi - 1e-4 * act_dd
+                    kkt_ok = viol_c < viol * (1.0 - 1e-6) and psi_c <= psi + 1e-12 * max(abs(psi), 1.0)
+                else:
+                    viol_c = max(abs(float(res_c.max())), abs(float(res_c.min())))
+                    armijo_ok = psi_c <= psi - 1e-4 * alpha * dir_deriv
+                    kkt_ok = viol_c < viol * (1.0 - 1e-6)
+                if armijo_ok or kkt_ok:
+                    lam, p, shifted_cur, logs_cur, psi, res, viol = (
+                        cand_lam, p_c, sh_c, ls_c, psi_c, res_c, viol_c
+                    )
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if accepted or d_idx == 1:
                 break
-            alpha *= 0.5
         if viol <= stop_tol:
             break
         if not accepted:
@@ -4492,6 +4821,10 @@ def _rco_normalize_costs(
     c_free: np.ndarray,
     rem_b: np.ndarray,
     allowed_mask: np.ndarray | None,
+    *,
+    c_free_int: Sequence[list[list[int]] | None] | None = None,
+    rem_b_int: Sequence[int | None] | None = None,
+    rem_b_frac: Sequence[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Shift- and span-normalize each constraint row into ``sum_i C_norm in [0, 1]``."""
     q, nf, k_opt = c_free.shape
@@ -4499,9 +4832,43 @@ def _rco_normalize_costs(
     b_norm = np.zeros((q,), dtype=np.float64)
     spans = np.zeros((q,), dtype=np.float64)
     for r in range(q):
+        ir = c_free_int[r] if c_free_int is not None else None
+        ri = rem_b_int[r] if rem_b_int is not None else None
         row = c_free[r]
+        if ir is not None and ri is not None and nf > 0:
+            max_abs_row = float(np.max(np.abs(row)))
+            if max_abs_row * float(nf) > 4.0e15 or abs(ri) > 4_000_000_000_000_000:
+                # Subtract min_u and accumulate span in exact Python int to avoid > 2^53 collapse.
+                rf = float(rem_b_frac[r]) if rem_b_frac is not None else 0.0
+                c_min_i = 0
+                span_i = 0
+                shifts: list[list[int]] = []
+                for u in range(nf):
+                    row_u = ir[u]
+                    if allowed_mask is not None:
+                        vals = [row_u[k] for k in range(k_opt) if bool(allowed_mask[u, k])]
+                        mn = min(vals)
+                        mx = max(vals)
+                        shifts.append([(row_u[k] - mn) if bool(allowed_mask[u, k]) else 0 for k in range(k_opt)])
+                    else:
+                        mn = min(row_u)
+                        mx = max(row_u)
+                        shifts.append([row_u[k] - mn for k in range(k_opt)])
+                    c_min_i += mn
+                    span_i += mx - mn
+                spans[r] = float(span_i) if span_i.bit_length() <= 1020 else float("inf")
+                if span_i > 0:
+                    target_i = ri - c_min_i
+                    if span_i.bit_length() > 1000 or target_i.bit_length() > 1000:
+                        c_norm[r] = np.array([[v / span_i for v in rs] for rs in shifts], dtype=np.float64)
+                        b_norm[r] = (target_i / span_i) + (rf / span_i)
+                    else:
+                        inv_span = 1.0 / float(span_i)
+                        c_norm[r] = np.array(shifts, dtype=np.float64) * inv_span
+                        b_norm[r] = (float(target_i) + rf) * inv_span
+                continue
         with np.errstate(over="ignore", invalid="ignore"):
-            r_scale = max(float(np.max(np.abs(row))), abs(float(rem_b[r])), 1e-300)
+            r_scale = max(float(np.max(np.abs(row))) if nf > 0 else 0.0, abs(float(rem_b[r])), 1e-300)
             row_s = row / r_scale
             if allowed_mask is not None:
                 row_min_s = np.min(np.where(allowed_mask, row_s, np.inf), axis=1, keepdims=True)
@@ -4898,7 +5265,6 @@ def _rco_polish_discrete(
             layer_free=layer_free,
             d_pin_layer=d_pin_layer,
             coupling=coupling,
-            zeros_l=zeros_l,
             eta=eta,
             concavity_f=concavity_f,
             eps_d=eps_d,
@@ -5166,7 +5532,7 @@ def _rco_polish_discrete(
 
 def _solve_rco_core(
     distortions: np.ndarray,
-    costs: np.ndarray,
+    costs: np.ndarray | Sequence[Any],
     budgets: Sequence[float] | np.ndarray,
     *,
     is_moe: bool = True,
@@ -5227,9 +5593,15 @@ def _solve_rco_core(
         if cd_f64.shape != (n_units, n_opts):
             raise ValueError(f"couple_distortions shape {cd_f64.shape} must match {(n_units, n_opts)}")
 
-    c_f64, b_f64, costs_int_rows, budgets_int_floor, costs_is_int_dtype = (
-        _rco_parse_costs_and_budgets(costs, budgets, n_units, n_opts)
-    )
+    (
+        c_f64,
+        b_f64,
+        costs_int_rows,
+        budgets_int_floor,
+        budgets_is_exact_int,
+        budgets_frac,
+        row0_is_int_dtype,
+    ) = _rco_parse_costs_and_budgets(costs, budgets, n_units, n_opts)
     q = int(c_f64.shape[0])
 
     if (not is_moe_b) and q >= 2:
@@ -5260,22 +5632,7 @@ def _solve_rco_core(
     )
     has_coupling = eta_f > 0.0 and bool(np.any(coupling[1:] > 0.0))
 
-    blocks_arr: np.ndarray | None = None
-    if unit_blocks is not None:
-        if isinstance(unit_blocks, np.ndarray):
-            if unit_blocks.dtype == np.bool_ or not np.issubdtype(unit_blocks.dtype, np.integer):
-                raise TypeError(f"unit_blocks must have integer dtype, got {unit_blocks.dtype}")
-            if unit_blocks.ndim != 1 or unit_blocks.shape[0] != n_units:
-                raise ValueError(f"unit_blocks shape {unit_blocks.shape} must match ({n_units},)")
-            blocks_arr = np.ascontiguousarray(unit_blocks, dtype=np.int64)
-        else:
-            bseq = _require_sequence_not_bytes(unit_blocks, name="unit_blocks")
-            if len(bseq) != n_units:
-                raise ValueError(f"unit_blocks length {len(bseq)} must match N={n_units}")
-            blocks_arr = np.array(
-                [_rco_require_int(v, name=f"unit_blocks[{i}]") for i, v in enumerate(bseq)],
-                dtype=np.int64,
-            )
+    blocks_arr = _rco_parse_unit_blocks(unit_blocks, n_units)
 
     edge_map_full = _rco_parse_h12_edges(h12_edges, n_units, n_opts)
     pinned = _rco_parse_pinned(pinned_choices, n_units, n_opts)
@@ -5341,14 +5698,18 @@ def _solve_rco_core(
                 if r == 0:
                     row0_int_total = ti
                 tf = float(ti)
-                ov = 0.0 if ti <= bi else max(0.0, tf - float(b_f64[r]))
-                if ti > bi and ov == 0.0:
+                if ti <= bi:
+                    ov = 0.0
+                elif budgets_is_exact_int[r]:
                     ov = float(ti - bi)
-                sl = (
-                    float(bi - ti)
-                    if float(b_f64[r]) == float(bi) and abs(float(b_f64[r])) <= _RCO_EXACT_F64_INT_LIMIT
-                    else max(0.0, float(b_f64[r]) - tf) if ti <= bi else float(bi - ti)
-                )
+                else:
+                    ov = max(0.0, float(ti - bi) - budgets_frac[r])
+                    if ov == 0.0:
+                        ov = 1.0
+                if budgets_is_exact_int[r]:
+                    sl = float(bi - ti)
+                else:
+                    sl = float(bi - ti) + budgets_frac[r]
             else:
                 tf = float(np.sum(c_f64[r, np.arange(n_units), a_full]))
                 diff = tf - float(b_f64[r])
@@ -5360,7 +5721,7 @@ def _solve_rco_core(
                 max_ov = ov
         bfits: dict[str, dict[str, bool]] | None = None
         if row0_int_total is not None and row0_int_total >= 0:
-            if costs_is_int_dtype or float(np.max(c_f64[0])) >= 1024.0:
+            if row0_is_int_dtype or float(np.max(c_f64[0])) >= 1024.0:
                 if bool(np.all(c_f64[0] >= 0.0)):
                     bfits = _compute_bucket_fits(row0_int_total)
         return t_list, s_list, max_ov, bfits
@@ -5375,7 +5736,7 @@ def _solve_rco_core(
                 continue
             opts_u = np.flatnonzero(mask_work[u])
             if opts_u.size == 0:
-                raise ValueError(f"infeasible budget: unit {u} has no allowed options remaining")
+                raise _RcoInfeasibleError(f"infeasible budget: unit {u} has no allowed options remaining")
             if opts_u.size == 1:
                 pinned[u] = int(opts_u[0])
                 changed = True
@@ -5400,15 +5761,19 @@ def _solve_rco_core(
             else None
             for r in range(q)
         ]
+        for r in range(q):
+            ri_v = rem_b_int[r]
+            if ri_v is not None:
+                rem_b[r] = float(ri_v) + budgets_frac[r]
 
         if nf == 0:
             for r in range(q):
                 ri = rem_b_int[r]
                 if ri is not None:
                     if ri < 0:
-                        raise ValueError(f"infeasible budget on constraint {r}: pinned cost exceeds budget")
+                        raise _RcoInfeasibleError(f"infeasible budget on constraint {r}: pinned cost exceeds budget")
                 elif float(rem_b[r]) < 0.0:
-                    raise ValueError(f"infeasible budget on constraint {r}: pinned cost exceeds budget")
+                    raise _RcoInfeasibleError(f"infeasible budget on constraint {r}: pinned cost exceeds budget")
             break
 
         free_arr = np.array(free_idx, dtype=np.int64)
@@ -5424,14 +5789,18 @@ def _solve_rco_core(
                     cmin_i += min(vals_u)
                     cmax_i += max(vals_u)
                 if ri < cmin_i:
-                    raise ValueError(
+                    raise _RcoInfeasibleError(
                         f"infeasible budget on constraint {r}: remaining budget {ri} < min_cost {cmin_i}"
                     )
                 if strict_b:
-                    if ri <= cmin_i or ri >= cmax_i:
+                    rf = budgets_frac[r]
+                    below_or_eq_min = (ri <= cmin_i) and (budgets_is_exact_int[r] or rf <= 0.0)
+                    above_or_eq_max = ri >= cmax_i
+                    if below_or_eq_min or above_or_eq_max:
+                        rem_disp = ri if budgets_is_exact_int[r] else (float(ri) + rf)
                         raise ValueError(
                             f"budget outside strict interior (min_cost, max_cost) on constraint {r}: "
-                            f"remaining={ri}, min_cost={cmin_i}, max_cost={cmax_i}"
+                            f"remaining={rem_disp}, min_cost={cmin_i}, max_cost={cmax_i}"
                         )
                     new_active.append(r)
                 else:
@@ -5453,7 +5822,7 @@ def _solve_rco_core(
                 cmax_f = float(np.sum(r_max))
                 rb_f = float(rem_b[r])
                 if rb_f < cmin_f:
-                    raise ValueError(
+                    raise _RcoInfeasibleError(
                         f"infeasible budget on constraint {r}: remaining budget {rb_f} < min_cost {cmin_f}"
                     )
                 if strict_b:
@@ -5556,7 +5925,6 @@ def _solve_rco_core(
             layer_free=layer_free,
             d_pin_layer=d_pin_s,
             coupling=coupling_s,
-            zeros_l=zeros_l,
             eta=eta_f,
             concavity_f=f_val,
             eps_d=eps_d_s,
@@ -5611,7 +5979,14 @@ def _solve_rco_core(
         ([costs_int_rows[r][u] for u in free_idx] if costs_int_rows[r] is not None else None)
         for r in range(q)
     ]
-    c_norm, b_norm, spans = _rco_normalize_costs(c_free, rem_b, allowed_free)
+    c_norm, b_norm, spans = _rco_normalize_costs(
+        c_free,
+        rem_b,
+        allowed_free,
+        c_free_int=c_free_int,
+        rem_b_int=rem_b_int,
+        rem_b_frac=budgets_frac,
+    )
     c_norm_flat = c_norm.reshape(q, nf * n_opts)
 
     # Uniform interior reference for collinearity check and entropic initialization.
@@ -5678,7 +6053,7 @@ def _solve_rco_core(
                 inequality=True,
             )
             if not ok_ineq:
-                raise ValueError(
+                raise _RcoInfeasibleError(
                     f"infeasible joint budget intersection "
                     f"(inequality Newton max_viol={viol_iq:.3e} > viol_tol={vtol_f:.3e})."
                 )
@@ -5689,7 +6064,7 @@ def _solve_rco_core(
             act_idx = [
                 glob_r
                 for loc_r, glob_r in enumerate(act_idx)
-                if float(lam_iq[loc_r]) > 0.0 or float(res_iq[loc_r]) >= -vtol_f
+                if float(lam_iq[loc_r]) > 1e-12 or float(res_iq[loc_r]) >= -vtol_f
             ]
             c_act = np.ascontiguousarray(c_norm[act_idx]) if act_idx else np.empty((0, nf, n_opts))
             c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
@@ -5713,7 +6088,7 @@ def _solve_rco_core(
                         inequality=True,
                     )
                     if not ok_all:
-                        raise ValueError(
+                        raise _RcoInfeasibleError(
                             f"infeasible joint budget intersection across collinear/all constraints "
                             f"(max_viol={v_all:.3e} > viol_tol={vtol_f:.3e})."
                         )
@@ -5721,7 +6096,7 @@ def _solve_rco_core(
                     res_all = (c_norm_flat @ p.reshape(-1)) - b_norm
                     nu_hint = lam_all.copy()
                     act_idx = [
-                        rr for rr in range(q) if spans[rr] > 0.0 and (float(lam_all[rr]) > 0.0 or float(res_all[rr]) >= -vtol_f)
+                        rr for rr in range(q) if spans[rr] > 0.0 and (float(lam_all[rr]) > 1e-12 or float(res_all[rr]) >= -vtol_f)
                     ]
                     c_act = np.ascontiguousarray(c_norm[act_idx]) if act_idx else np.empty((0, nf, n_opts))
                     c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
@@ -5759,7 +6134,6 @@ def _solve_rco_core(
         layer_free=layer_free,
         d_pin_layer=d_pin_s,
         coupling=coupling_s,
-        zeros_l=zeros_l,
         eta=eta_f,
         concavity_f=f_val,
         eps_d=eps_d_s,
@@ -5815,17 +6189,15 @@ def _solve_rco_core(
                 m_buf *= ratio_s
                 v_buf *= ratio_s * ratio_s
                 loss_scale = cur_g_max
+            g_scaled = g_cur * (1.0 / loss_scale)
             if strict_b:
-                g_tan = _rco_project_tangent(
-                    g_cur * (1.0 / loss_scale), p, gram, ct_flat, w_ct, allowed_free
-                )
+                g_tan = _rco_project_tangent(g_scaled, p, gram, ct_flat, w_ct, allowed_free)
             else:
-                g_s = g_cur * (1.0 / loss_scale)
-                if allowed_free is not None:
-                    g_s = np.where(allowed_free, g_s, 0.0)
-                g_tan = g_s - (p * g_s).sum(1, keepdims=True)
-                if allowed_free is not None:
-                    g_tan = np.where(allowed_free, g_tan, 0.0)
+                # Project onto the active-constraint feasible tangent cone so Adam scales only the
+                # tangent + inward component (never wall-normal gradients pushing past Cp <= b).
+                g_tan = _rco_project_tangent_cone(
+                    g_scaled, p, gram, ct_flat, w_ct, allowed_free, ascent=True
+                )
             if max(abs(float(g_tan.max())), abs(float(g_tan.min()))) <= 1e-13:
                 break
 
@@ -5839,12 +6211,14 @@ def _solve_rco_core(
             adam_lr = (-lr_f) * sqrt_bc2 / (1.0 - b1_pow)
             step_raw = (adam_lr * m_buf) / (np.sqrt(v_buf) + eps_f * sqrt_bc2)
             # Under strict_interior=True stay on the exact equality tangent space; under
-            # strict_interior=False allow inward movement so slack constraints leave the active set
-            # during inequality (lam >= 0) retraction.
+            # strict_interior=False stay on the active feasible cone so binding rows stay tangent
+            # while inward directions can freely release slack constraints during retraction.
             if strict_b:
                 step = _rco_project_tangent(step_raw, p, gram, ct_flat, w_ct, allowed_free)
             else:
-                step = np.where(allowed_free, step_raw, 0.0) if allowed_free is not None else step_raw
+                step = _rco_project_tangent_cone(
+                    step_raw, p, gram, ct_flat, w_ct, allowed_free, ascent=False
+                )
             step_max = max(abs(float(step.max())), abs(float(step.min())))
             if step_max <= 1e-14:
                 break
@@ -5858,6 +6232,13 @@ def _solve_rco_core(
             cv_new = best_viol
             for _bt in range(10):
                 lp_base = log_p + step_scale * step
+                cand_changed = False
+                cand_act = act_idx
+                cand_c_act = c_act
+                cand_c_flat = c_act_flat
+                cand_b_act = b_act
+                cand_emax = c_act_emax
+                cand_inact = inactive_check
                 if strict_b:
                     ok_r, p_c, lp_c, _, cv_c = _rco_entropic_retract(
                         lp_base,
@@ -5875,49 +6256,61 @@ def _solve_rco_core(
                     )
                 else:
                     # Inequality retraction over active constraints enforces KKT complementary
-                    # slackness (lam_r >= 0), releasing any constraint the objective moves strictly
-                    # inside its budget without pinning p to an equality boundary.
+                    # slackness (lam_r >= 0) on local candidate state; commit only on acceptance.
                     ok_r, p_c, lp_c, lam_c, cv_c = _rco_entropic_retract(
                         lp_base,
-                        c_act,
-                        c_act_flat,
-                        b_act,
+                        cand_c_act,
+                        cand_c_flat,
+                        cand_b_act,
                         allowed_free,
                         max_newton=n_newton,
                         viol_tol=vtol_f,
                         inequality=True,
-                        c_entry_max=c_act_emax,
+                        c_entry_max=cand_emax,
+                        ct_buf=ct_work,
+                        w_buf=w_work,
                     )
-                    if ok_r and act_idx:
-                        res_a = (c_act_flat @ p_c.ravel()) - b_act
-                        if bool(np.any((lam_c <= 0.0) & (res_a < -vtol_f))):
-                            act_idx = [
+                    if ok_r and cand_act:
+                        res_a = (cand_c_flat @ p_c.ravel()) - cand_b_act
+                        if bool(np.any((lam_c <= 1e-12) & (res_a < -vtol_f))):
+                            cand_act = [
                                 gr
-                                for lr_i, gr in enumerate(act_idx)
-                                if float(lam_c[lr_i]) > 0.0 or float(res_a[lr_i]) >= -vtol_f
+                                for lr_i, gr in enumerate(cand_act)
+                                if float(lam_c[lr_i]) > 1e-12 or float(res_a[lr_i]) >= -vtol_f
                             ]
-                            c_act = (
-                                np.ascontiguousarray(c_norm[act_idx])
-                                if act_idx
+                            cand_c_act = (
+                                np.ascontiguousarray(c_norm[cand_act])
+                                if cand_act
                                 else np.empty((0, nf, n_opts), dtype=np.float64)
                             )
-                            c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
-                            b_act = b_norm[act_idx]
-                            c_act_emax = (
-                                max(abs(float(c_act_flat.max())), abs(float(c_act_flat.min())), 1e-30)
-                                if act_idx
+                            cand_c_flat = cand_c_act.reshape(len(cand_act), nf * n_opts)
+                            cand_b_act = b_norm[cand_act]
+                            cand_emax = (
+                                max(abs(float(cand_c_flat.max())), abs(float(cand_c_flat.min())), 1e-30)
+                                if cand_act
                                 else 1.0
                             )
-                            inactive_check = [
-                                r for r in range(q) if r not in act_idx and spans[r] > 0.0
+                            cand_inact = [
+                                r for r in range(q) if r not in cand_act and spans[r] > 0.0
                             ]
-                if ok_r and (not strict_b) and inactive_check:
-                    pf_c = p_c.ravel()
-                    violated_inact = [
-                        r for r in inactive_check if float(c_norm_flat[r] @ pf_c) > float(b_norm[r]) + vtol_f
-                    ]
-                    if violated_inact:
-                        trial_act = sorted(set(act_idx) | set(violated_inact))
+                            cand_changed = True
+                if ok_r and (not strict_b) and cand_inact:
+                    # Monotonically accumulate newly violated inactive rows (<= q + 1 passes)
+                    # so retracting onto one constraint cannot leave another violated.
+                    seen_union: set[int] = set(cand_act)
+                    for _pass in range(q + 1):
+                        pf_c = p_c.ravel()
+                        violated_inact = [
+                            r for r in cand_inact if float(c_norm_flat[r] @ pf_c) > float(b_norm[r]) + vtol_f
+                        ]
+                        if not violated_inact:
+                            break
+                        prev_len = len(seen_union)
+                        seen_union.update(violated_inact)
+                        if len(seen_union) == prev_len:
+                            ok_r = False
+                            break
+                        trial_act = sorted(seen_union)
                         c_ta = np.ascontiguousarray(c_norm[trial_act])
                         c_taf = c_ta.reshape(len(trial_act), nf * n_opts)
                         ok_ta, p_ta, lp_ta, lam_ta, cv_ta = _rco_entropic_retract(
@@ -5930,32 +6323,47 @@ def _solve_rco_core(
                             viol_tol=vtol_f,
                             inequality=True,
                         )
-                        if ok_ta:
-                            res_ta = (c_taf @ p_ta.ravel()) - b_norm[trial_act]
-                            act_idx = [
-                                gr
-                                for lr_i, gr in enumerate(trial_act)
-                                if float(lam_ta[lr_i]) > 0.0 or float(res_ta[lr_i]) >= -vtol_f
-                            ]
-                            c_act = (
-                                np.ascontiguousarray(c_norm[act_idx])
-                                if act_idx
-                                else np.empty((0, nf, n_opts), dtype=np.float64)
-                            )
-                            c_act_flat = c_act.reshape(len(act_idx), nf * n_opts)
-                            b_act = b_norm[act_idx]
-                            c_act_emax = (
-                                max(abs(float(c_act_flat.max())), abs(float(c_act_flat.min())), 1e-30)
-                                if act_idx
-                                else 1.0
-                            )
-                            inactive_check = [
-                                r for r in range(q) if r not in act_idx and spans[r] > 0.0
-                            ]
-                            p_c, lp_c, cv_c = p_ta, lp_ta, cv_ta
-                        else:
+                        if not ok_ta:
+                            ok_r = False
+                            break
+                        res_ta = (c_taf @ p_ta.ravel()) - b_norm[trial_act]
+                        cand_act = [
+                            gr
+                            for lr_i, gr in enumerate(trial_act)
+                            if float(lam_ta[lr_i]) > 1e-12 or float(res_ta[lr_i]) >= -vtol_f
+                        ]
+                        cand_c_act = (
+                            np.ascontiguousarray(c_norm[cand_act])
+                            if cand_act
+                            else np.empty((0, nf, n_opts), dtype=np.float64)
+                        )
+                        cand_c_flat = cand_c_act.reshape(len(cand_act), nf * n_opts)
+                        cand_b_act = b_norm[cand_act]
+                        cand_emax = (
+                            max(abs(float(cand_c_flat.max())), abs(float(cand_c_flat.min())), 1e-30)
+                            if cand_act
+                            else 1.0
+                        )
+                        cand_inact = [
+                            r for r in range(q) if r not in cand_act and spans[r] > 0.0
+                        ]
+                        cand_changed = True
+                        p_c, lp_c, cv_c = p_ta, lp_ta, cv_ta
+                    else:
+                        pf_c = p_c.ravel()
+                        if any(
+                            float(c_norm_flat[r] @ pf_c) > float(b_norm[r]) + vtol_f
+                            for r in cand_inact
+                        ):
                             ok_r = False
                 if ok_r:
+                    if (not strict_b) and cand_changed:
+                        act_idx = cand_act
+                        c_act = cand_c_act
+                        c_act_flat = cand_c_flat
+                        b_act = cand_b_act
+                        c_act_emax = cand_emax
+                        inactive_check = cand_inact
                     p_new, lp_new, cv_new = p_c, lp_c, cv_c
                     moved = True
                     break
@@ -5978,13 +6386,13 @@ def _solve_rco_core(
                     np.empty((0, nf * n_opts), dtype=np.float64),
                 )
             )
-            # Exact momentum vector transport onto T_{p_new} M (simplex-only when strict_interior=False).
+            # Exact momentum vector transport onto T_{p_new} M (or active feasible cone when inequality).
             if strict_b:
                 m_buf = _rco_project_tangent(m_buf, p, gram, ct_flat, w_ct, allowed_free)
             else:
-                if allowed_free is not None:
-                    m_buf = np.where(allowed_free, m_buf, 0.0)
-                m_buf -= (p * m_buf).sum(1, keepdims=True)
+                m_buf = _rco_project_tangent_cone(
+                    m_buf, p, gram, ct_flat, w_ct, allowed_free, ascent=True
+                )
 
             loss_cur, g_next = _rco_eval_coupled_loss_and_grad(
                 p,
@@ -5994,7 +6402,6 @@ def _solve_rco_core(
                 layer_free=layer_free,
                 d_pin_layer=d_pin_s,
                 coupling=coupling_s,
-                zeros_l=zeros_l,
                 eta=eta_f,
                 concavity_f=f_val,
                 eps_d=eps_d_s,
@@ -6009,15 +6416,15 @@ def _solve_rco_core(
             )
             assert g_next is not None
             g_cur = g_next
-            cv = cv_new if strict_b else _cont_viol(p)
+            cv = cv_new if strict_b else max(_cont_viol(p), cv_new)
             if cv <= vtol_f and loss_cur < best_loss:
                 best_loss = loss_cur
                 best_p = p.copy()
                 best_viol = cv
             loss_hist.append(best_loss)
-            # Early-stop only on larger instances once continuous loss plateaus and at most the
-            # q extreme-point boundary units change argmax (keep full max_iters for small nf <= 32).
-            if nf > 32 and it >= 60 and (it & 3) == 0:
+            # Early-stop only on larger instances once continuous loss plateaus across 3 consecutive
+            # 4-iter checks (12 iters) with at most max(q, nf // 64) argmax flips.
+            if nf > 32 and it >= 48 and (it & 3) == 0:
                 cur_argmax = np.argmax(p, axis=1)
                 n_flip = int((cur_argmax != prev_argmax).sum())
                 prev_argmax = cur_argmax
@@ -6025,7 +6432,7 @@ def _solve_rco_core(
                     stable_argmax += 1
                     ref_l = loss_hist[-11]
                     rel_imp = (ref_l - best_loss) / max(abs(ref_l), 1e-12)
-                    if stable_argmax >= 1 and rel_imp < 2e-3:
+                    if stable_argmax >= 3 and rel_imp < 2e-3:
                         break
                 else:
                     stable_argmax = 0
@@ -6043,7 +6450,6 @@ def _solve_rco_core(
         layer_free=layer_free,
         d_pin_layer=d_pin_s,
         coupling=coupling_s,
-        zeros_l=zeros_l,
         eta=eta_f,
         concavity_f=f_val,
         eps_d=eps_d_s,
@@ -6094,7 +6500,6 @@ def _solve_rco_core(
             layer_free=layer_free,
             d_pin_layer=d_pin_s,
             coupling=coupling_s,
-            zeros_l=zeros_l,
             eta=eta_f,
             concavity_f=f_val,
             eps_d=eps_d_s,
@@ -6237,7 +6642,7 @@ def _solve_rco_core(
                     best_disc_a = rep
                     break
         if best_disc_a is None:
-            raise ValueError(
+            raise _RcoInfeasibleError(
                 "infeasible discrete budget: no discrete assignment satisfies all constraints <= budgets."
             )
 
@@ -6298,7 +6703,7 @@ def _solve_rco_core(
                 loss_disc_full = loss_baseline_full
                 used_fallback = True
         if max_ov > 0.0:
-            raise ValueError(
+            raise _RcoInfeasibleError(
                 f"infeasible discrete budget: final assignment overshoots budget by {max_ov:.3e}."
             )
 
@@ -6330,7 +6735,7 @@ def _solve_rco_core(
 
 def solve_rco_multibudget_allocation(
     distortions: np.ndarray,
-    costs: np.ndarray,
+    costs: np.ndarray | Sequence[Any],
     budgets: Sequence[float] | np.ndarray,
     *,
     is_moe: bool = True,
@@ -6407,7 +6812,7 @@ def solve_rco_multibudget_allocation(
 
 def solve_exact_exhaustive_allocation(
     distortions: np.ndarray,
-    costs: np.ndarray,
+    costs: np.ndarray | Sequence[Any],
     budgets: Sequence[float] | np.ndarray,
     *,
     unit_layers: Sequence[int] | None = None,
@@ -6417,15 +6822,22 @@ def solve_exact_exhaustive_allocation(
     h12_edges: Sequence[tuple[int, int, np.ndarray]] | None = None,
     pinned_choices: Mapping[int, int] | None = None,
     max_states: int = 200_000,
+    allowed_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Exact brute-force optimum over ``K ** N_free <= max_states`` discrete assignments."""
     d_f64 = np.ascontiguousarray(_require_real_f64_array(distortions, name="distortions"))
     if d_f64.ndim != 2 or d_f64.shape[0] < 1 or d_f64.shape[1] < 1:
         raise ValueError(f"distortions must be non-empty 2D (N, K), got shape {d_f64.shape}")
     n_units, n_opts = int(d_f64.shape[0]), int(d_f64.shape[1])
-    c_f64, b_f64, costs_int_rows, budgets_int_floor, _ = _rco_parse_costs_and_budgets(
-        costs, budgets, n_units, n_opts
-    )
+    (
+        c_f64,
+        b_f64,
+        costs_int_rows,
+        budgets_int_floor,
+        budgets_is_exact_int,
+        budgets_frac,
+        _,
+    ) = _rco_parse_costs_and_budgets(costs, budgets, n_units, n_opts)
     q = int(c_f64.shape[0])
     eta_f = _require_finite_float(eta, name="eta", min_val=0.0)
     f_val = _require_finite_float(
@@ -6436,6 +6848,17 @@ def solve_exact_exhaustive_allocation(
     has_coupling = eta_f > 0.0 and bool(np.any(coupling[1:] > 0.0)) and n_layers > 1
     edge_map_full = _rco_parse_h12_edges(h12_edges, n_units, n_opts)
     pinned = _rco_parse_pinned(pinned_choices, n_units, n_opts)
+
+    mask_full: np.ndarray | None = None
+    if allowed_mask is not None:
+        mask_full = np.array(allowed_mask, dtype=bool, copy=False)
+        if mask_full.shape != (n_units, n_opts):
+            raise ValueError(f"allowed_mask shape {mask_full.shape} must match {(n_units, n_opts)}")
+        for u, k in pinned.items():
+            if not bool(mask_full[u, k]):
+                raise ValueError(f"pinned_choices[{u}]={k} is disallowed by allowed_mask")
+        if not bool(np.all(np.any(mask_full, axis=1))):
+            raise _RcoInfeasibleError("infeasible budget: at least one unit has no allowed options")
 
     free_idx = [u for u in range(n_units) if u not in pinned]
     nf = len(free_idx)
@@ -6468,20 +6891,30 @@ def solve_exact_exhaustive_allocation(
         for r in range(q):
             if pin_c_int[r] is not None and budgets_int_floor[r] is not None:
                 if pin_c_int[r] > budgets_int_floor[r]:
-                    raise ValueError(f"infeasible budget on constraint {r}")
+                    raise _RcoInfeasibleError(f"infeasible budget on constraint {r}")
             elif float(pin_c[r]) > float(b_f64[r]):
-                raise ValueError(f"infeasible budget on constraint {r}")
+                raise _RcoInfeasibleError(f"infeasible budget on constraint {r}")
         loss = d_const
         if has_coupling:
             dp = np.cumsum(np.maximum(d_pin_layer[:-1], 0.0))
             loss += eta_f * float(np.sum(coupling[1:] * np.power(np.maximum(dp, _RCO_LOSS_EPS), f_val)))
         for (u, v), mat in edge_map_full.items():
             loss += float(mat[a_full[u], a_full[v]])
+        pin_slacks = [
+            (
+                float(budgets_int_floor[r] - pin_c_int[r])
+                if budgets_is_exact_int[r]
+                else float(budgets_int_floor[r] - pin_c_int[r]) + budgets_frac[r]
+            )
+            if (pin_c_int[r] is not None and budgets_int_floor[r] is not None)
+            else float(b_f64[r] - pin_c[r])
+            for r in range(q)
+        ]
         return {
             "assignment": a_full,
             "loss": float(loss),
             "constraint_totals": [float(x) for x in pin_c],
-            "constraint_slack": [float(b_f64[r] - pin_c[r]) for r in range(q)],
+            "constraint_slack": pin_slacks,
             "num_states_checked": 1,
             "num_feasible": 1,
         }
@@ -6502,6 +6935,15 @@ def solve_exact_exhaustive_allocation(
             edges_free.append((free_pos[u], free_pos[v], mat))
 
     c_free = c_f64[:, free_arr, :]
+    mask_free = mask_full[free_arr, :] if mask_full is not None else None
+    screen_tols = [0.0] * q
+    for r in range(q):
+        if costs_int_rows[r] is not None:
+            mag = max(
+                abs(float(b_f64[r])),
+                abs(float(pin_c[r])) + float(np.sum(np.max(np.abs(c_free[r]), axis=1))),
+            )
+            screen_tols[r] = max(1e-9, 1e-12 * mag)
     c_tail = coupling[1:]
     layer_free = layers[free_arr]
     chunk = 16_384
@@ -6516,11 +6958,14 @@ def solve_exact_exhaustive_allocation(
         grid = (s_ids[:, None] // divisors[None, :]) % n_opts  # (B, nf)
         bsz = end - start
         feas = np.ones((bsz,), dtype=bool)
+        if mask_free is not None:
+            for p_i in range(nf):
+                feas &= mask_free[p_i, grid[:, p_i]]
         for r in range(q):
             tot_r = np.full((bsz,), pin_c[r], dtype=np.float64)
             for p_i in range(nf):
                 tot_r += c_free[r, p_i, grid[:, p_i]]
-            feas &= tot_r <= float(b_f64[r]) + (1e-9 if costs_int_rows[r] is not None else 0.0)
+            feas &= tot_r <= float(b_f64[r]) + screen_tols[r]
         f_rows = np.flatnonzero(feas)
         if f_rows.size == 0:
             continue
@@ -6564,7 +7009,7 @@ def solve_exact_exhaustive_allocation(
             best_a_free = g_f[loc_best].copy()
 
     if best_a_free is None:
-        raise ValueError("infeasible budget: no discrete assignment satisfies all constraints <= budgets.")
+        raise _RcoInfeasibleError("infeasible budget: no discrete assignment satisfies all constraints <= budgets.")
     out_a = [0] * n_units
     for u, k in pinned.items():
         out_a[u] = k
@@ -6578,7 +7023,7 @@ def solve_exact_exhaustive_allocation(
         if ir is not None and bi is not None:
             ti = sum(ir[u][out_a[u]] for u in range(n_units))
             totals.append(float(ti))
-            slacks.append(float(bi - ti) if float(b_f64[r]) == float(bi) else float(b_f64[r]) - float(ti))
+            slacks.append(float(bi - ti) if budgets_is_exact_int[r] else float(bi - ti) + budgets_frac[r])
         else:
             tf = sum(float(c_f64[r, u, out_a[u]]) for u in range(n_units))
             totals.append(tf)
@@ -6601,22 +7046,36 @@ def _apply_rco_to_rushton_result(
     cur_opt_idx: list[int],
     layer_block_ids: list[list[int]],
     block_layer_weight: np.ndarray,
+    base_layer_lambda: np.ndarray,
     pinned_bytes: int,
+    min_unpinned_bytes: int,
+    q8_trunk_bytes: int,
     has_moe: bool,
+    pi_raw: np.ndarray,
     pi_prob: np.ndarray,
+    kl_m: np.ndarray,
+    exp_d_eff: np.ndarray,
     moe_scores: np.ndarray,
+    moe_delta_t: np.ndarray,
     pinned_moe_mask: np.ndarray,
     hot_mask_base: np.ndarray,
     n_moe_layers: int,
     n_experts: int,
     n_total_experts: int,
+    n_pinned_moe: int,
     hot_slot_bytes: int,
     cold_slot_bytes: int,
+    delta_slot_bytes: int,
+    min_moe_bytes: int,
     hot_bpw: float,
     cold_bpw: float,
     hot_bw_scale: float,
     cold_bw_scale: float,
     bw_bytes_per_ms: float,
+    pi_gamma: float,
+    impute_unvisited: str,
+    ffl_list: list[int],
+    rtaq_bool: np.ndarray | None,
     coupling: np.ndarray,
     router_aware: bool,
     eta: float,
@@ -6632,7 +7091,16 @@ def _apply_rco_to_rushton_result(
     src_fmt_norm: str | None,
     allow_lossy_cold_repack: bool,
 ) -> dict[str, Any]:
-    """Refine a Wave 2A Rushton baseline with joint multi-budget RCO (``solver='rco'``)."""
+    """Refine a Wave 2A Rushton baseline with joint multi-budget RCO (``solver='rco'``).
+
+    Preserves Wave 2A's ``u_moe = moe_scores - lambda_t * moe_delta_t`` objective (where
+    ``moe_delta_t`` uses ``pi_prob_opt`` with ``impute_unvisited`` symmetry). Hard
+    ``latency_budgets_ms`` caps constrain reported raw-``pi_prob`` ``est_latency_ms_by_b`` and
+    are formulated internally in effective bytes (``cap_ms * bw_bytes_per_ms``) to avoid
+    1-ULP IEEE-754 division drift. When RCO's final ``total_bytes`` differs from the Rushton
+    baseline, ``est_speedup_vs_q8_trunk_by_b`` is recomputed against a Q8-trunk-first baseline
+    sized to RCO's ``total_bytes``.
+    """
     lat_caps: list[tuple[int, float]] = []
     if latency_budgets_ms is not None:
         if not isinstance(latency_budgets_ms, Mapping):
@@ -6657,7 +7125,11 @@ def _apply_rco_to_rushton_result(
         )
         out = dict(rushton_res)
         out["solver"] = "rco"
-        out["rco_report"] = {"skipped": True, "reason": "no budgets provided"}
+        out["rco_report"] = {
+            "skipped": True,
+            "reason": "no budgets provided",
+            "latency_budget_uses_imputed_pi": False,
+        }
         return out
 
     n_trunk = len(parsed_blocks)
@@ -6675,23 +7147,22 @@ def _apply_rco_to_rushton_result(
     base_assign = np.zeros((n_units,), dtype=np.int64)
     unpin_pos_of = {bi: pos for pos, bi in enumerate(unpin_indices)}
 
-    q_list_costs: list[np.ndarray] = []
-    q_list_budgets: list[float] = []
+    # Keep UMA costs and budget as exact Python ints (no float64 narrowing above 2^53).
+    q_list_costs: list[Any] = []
+    q_list_budgets: list[int | float] = []
     has_uma = budget_int is not None
     if has_uma:
-        c_uma = np.zeros((n_units, k_max), dtype=np.float64)
+        c_uma: list[list[int]] | None = [[0] * k_max for _ in range(n_units)]
         q_list_costs.append(c_uma)
-        q_list_budgets.append(float(budget_int))
+        q_list_budgets.append(int(budget_int))
     else:
         c_uma = None
 
     lat_mats: list[np.ndarray] = []
     p_by_b: list[np.ndarray] = []
-    for b_i, cap_ms in lat_caps:
+    for b_i, _ in lat_caps:
         lm = np.zeros((n_units, k_max), dtype=np.float64)
         lat_mats.append(lm)
-        q_list_costs.append(lm)
-        q_list_budgets.append(cap_ms)
         p_by_b.append(_expected_active_prob_f64(pi_prob, b_i) if has_moe else np.empty((0, 0)))
 
     for bi, pb in enumerate(parsed_blocks):
@@ -6700,15 +7171,16 @@ def _apply_rco_to_rushton_result(
             allowed_mat[bi, 0] = True
             pinned_map[bi] = 0
             base_assign[bi] = 0
-            pb_b = float(pb["pinned_bytes"])
+            pb_bi = int(pb["pinned_bytes"])
+            pb_b = float(pb_bi)
             dist_mat[bi, 0] = float(pb["lambda_base"]) * float(pb["pinned_dist"]) + lambda_t * (
                 pb_b / bw_bytes_per_ms
             )
             cdist_mat[bi, 0] = float(block_layer_weight[bi]) * float(pb["pinned_dist"])
             if c_uma is not None:
-                c_uma[bi, 0] = pb_b
+                c_uma[bi][0] = pb_bi
             for lm in lat_mats:
-                lm[bi, 0] = pb_b / bw_bytes_per_ms
+                lm[bi, 0] = pb_b
         else:
             m_opts = len(pb["opts_bpw"])
             allowed_mat[bi, :m_opts] = True
@@ -6716,17 +7188,18 @@ def _apply_rco_to_rushton_result(
             lam_b = float(pb["lambda_base"])
             w_l = float(block_layer_weight[bi])
             for k in range(m_opts):
-                ob = float(pb["opts_bytes"][k])
+                ob_i = int(pb["opts_bytes"][k])
+                ob = float(ob_i)
                 od = float(pb["opts_dists"][k])
                 dist_mat[bi, k] = lam_b * od + lambda_t * (ob / bw_bytes_per_ms)
                 cdist_mat[bi, k] = w_l * od
                 if c_uma is not None:
-                    c_uma[bi, k] = ob
+                    c_uma[bi][k] = ob_i
                 for lm in lat_mats:
-                    lm[bi, k] = ob / bw_bytes_per_ms
+                    lm[bi, k] = ob
 
-    eff_cold_ms = (float(cold_slot_bytes) / cold_bw_scale) / bw_bytes_per_ms
-    eff_hot_ms = (float(hot_slot_bytes) / hot_bw_scale) / bw_bytes_per_ms
+    eff_cold_b = float(cold_slot_bytes) / cold_bw_scale
+    eff_hot_b = float(hot_slot_bytes) / hot_bw_scale
     if has_moe:
         u_idx = n_trunk
         for l_id in range(n_moe_layers):
@@ -6740,20 +7213,55 @@ def _apply_rco_to_rushton_result(
                 base_assign[u_idx] = 1 if bool(hot_mask_base[l_id, e_id]) else 0
                 dist_mat[u_idx, 0] = float(moe_scores[l_id, e_id])
                 if k_max > 1:
-                    dist_mat[u_idx, 1] = 0.0
+                    dist_mat[u_idx, 1] = lambda_t * float(moe_delta_t[l_id, e_id])
                 if c_uma is not None:
-                    c_uma[u_idx, 0] = float(cold_slot_bytes)
+                    c_uma[u_idx][0] = int(cold_slot_bytes)
                     if k_max > 1:
-                        c_uma[u_idx, 1] = float(hot_slot_bytes)
+                        c_uma[u_idx][1] = int(hot_slot_bytes)
                 for lm, pb_arr in zip(lat_mats, p_by_b):
                     pe = float(pb_arr[l_id, e_id])
-                    lm[u_idx, 0] = pe * eff_cold_ms
+                    lm[u_idx, 0] = pe * eff_cold_b
                     if k_max > 1:
-                        lm[u_idx, 1] = pe * eff_hot_ms
+                        lm[u_idx, 1] = pe * eff_hot_b
                 u_idx += 1
 
-    costs_stack = np.stack(q_list_costs, axis=0)
-    budgets_arr = np.array(q_list_budgets, dtype=np.float64)
+    # Convert latency caps to effective bytes (avoiding 1-ULP division/reassociation drift when
+    # Rushton's own est_latency_ms_by_b is passed back as latency_budgets_ms).
+    rush_trunk_b = int(rushton_res["trunk_bytes"])
+    rush_alloc_eff_b = (
+        np.where(hot_mask_base, eff_hot_b, eff_cold_b) if has_moe else np.empty((0, 0), dtype=np.float64)
+    )
+    free_tmp = np.array([u for u in range(n_units) if u not in pinned_map], dtype=np.int64)
+    rush_all_ok = budget_int is None or int(rushton_res["total_bytes"]) <= budget_int
+    bumped_lat = False
+    for (b_i, cap_ms), lm, pb_arr in zip(lat_caps, lat_mats, p_by_b):
+        orig_cap_eff = cap_ms * bw_bytes_per_ms
+        cap_eff = orig_cap_eff
+        if cap_ms > 0.0 and math.isfinite(cap_eff):
+            for _ in range(4):
+                nxt = math.nextafter(cap_eff, math.inf)
+                if nxt / bw_bytes_per_ms <= cap_ms:
+                    cap_eff = nxt
+                else:
+                    break
+        rush_lat_ms = (
+            (float(rush_trunk_b) + float(np.sum(pb_arr * rush_alloc_eff_b))) / bw_bytes_per_ms
+            if has_moe
+            else float(rush_trunk_b) / bw_bytes_per_ms
+        )
+        if rush_lat_ms <= cap_ms:
+            s_full = float(np.sum(lm[np.arange(n_units), base_assign]))
+            s_pin = sum(float(lm[u, k]) for u, k in pinned_map.items())
+            s_free = float(np.sum(lm[free_tmp, base_assign[free_tmp]])) if free_tmp.size > 0 else 0.0
+            ulp_ceil = orig_cap_eff * (1.0 + 32.0 * math.ulp(1.0)) if orig_cap_eff > 0.0 else 0.0
+            while (cap_eff - s_pin < s_free or cap_eff < s_full) and cap_eff < ulp_ceil:
+                cap_eff = math.nextafter(cap_eff, math.inf)
+                bumped_lat = True
+        else:
+            rush_all_ok = False
+        q_list_costs.append(lm)
+        q_list_budgets.append(cap_eff)
+
     # Give trunk and MoE separate block IDs so 2-unit swaps target intra-layer trunk or h12_edges cleanly.
     blocks_arr = unit_layers_arr.copy()
     if has_moe:
@@ -6761,8 +7269,8 @@ def _apply_rco_to_rushton_result(
 
     rco_res = _solve_rco_core(
         dist_mat,
-        costs_stack,
-        budgets_arr,
+        q_list_costs,
+        q_list_budgets,
         is_moe=has_moe,
         unit_layers=unit_layers_arr,
         unit_blocks=blocks_arr,
@@ -6778,17 +7286,103 @@ def _apply_rco_to_rushton_result(
         allowed_mask_full=allowed_mat,
     )
 
-    assign = rco_res["assignment"]
-    trunk_bpw: dict[str, float] = {}
-    unpinned_bytes = 0
-    for bi, pb in enumerate(parsed_blocks):
-        if pb["pinned"]:
-            trunk_bpw[pb["name"]] = float(pb["pinned_bpw"])
+    n_layers_total = len(layer_block_ids)
+    report_bs = sorted(set(_RUSHTON_REPORT_BATCH_SIZES) | {b_i for b_i, _ in lat_caps})
+    p_report_by_b = {
+        b_sz: (_expected_active_prob_f64(pi_prob, b_sz) if has_moe else np.empty((0, 0), dtype=np.float64))
+        for b_sz in report_bs
+    }
+
+    def _decode_assign(assign_seq: Sequence[int]) -> dict[str, Any]:
+        t_bpw: dict[str, float] = {}
+        unpin_b = 0
+        ld = np.zeros((n_layers_total,), dtype=np.float64)
+        min_up_step: int | None = None
+        for bi, pb in enumerate(parsed_blocks):
+            w_l = float(block_layer_weight[bi])
+            if pb["pinned"]:
+                t_bpw[pb["name"]] = float(pb["pinned_bpw"])
+                d_val = float(pb["pinned_dist"])
+            else:
+                opt_i = min(int(assign_seq[bi]), len(pb["opts_bpw"]) - 1)
+                t_bpw[pb["name"]] = float(pb["opts_bpw"][opt_i])
+                cur_ob = int(pb["opts_bytes"][opt_i])
+                unpin_b += cur_ob
+                d_val = float(pb["opts_dists"][opt_i])
+                for ob_cand in pb["opts_bytes"]:
+                    diff_b = int(ob_cand) - cur_ob
+                    if diff_b > 0 and (min_up_step is None or diff_b < min_up_step):
+                        min_up_step = diff_b
+            if w_l > 0.0:
+                ld[int(pb["layer"])] += w_l * d_val
+        t_bytes = pinned_bytes + unpin_b
+
+        if has_moe:
+            hm = np.zeros((n_moe_layers, n_experts), dtype=bool)
+            ui = n_trunk
+            for l_id in range(n_moe_layers):
+                for e_id in range(n_experts):
+                    hm[l_id, e_id] = bool(pinned_moe_mask[l_id, e_id]) or (int(assign_seq[ui]) == 1)
+                    ui += 1
+            tot_hot = int(np.sum(hm))
+            if delta_slot_bytes > 0 and bool(np.any((~pinned_moe_mask) & (~hm))):
+                if min_up_step is None or delta_slot_bytes < min_up_step:
+                    min_up_step = delta_slot_bytes
+            m_bytes = tot_hot * hot_slot_bytes + (n_total_experts - tot_hot) * cold_slot_bytes
+            a_slot_b = np.where(hm, float(hot_slot_bytes), float(cold_slot_bytes))
+            a_slot_eff_b = np.where(hm, eff_hot_b, eff_cold_b)
         else:
-            opt_i = min(int(assign[bi]), len(pb["opts_bpw"]) - 1)
-            trunk_bpw[pb["name"]] = float(pb["opts_bpw"][opt_i])
-            unpinned_bytes += int(pb["opts_bytes"][opt_i])
-    trunk_bytes = pinned_bytes + unpinned_bytes
+            hm = np.empty((0, 0), dtype=bool)
+            tot_hot = 0
+            m_bytes = 0
+            a_slot_b = np.empty((0, 0), dtype=np.float64)
+            a_slot_eff_b = np.empty((0, 0), dtype=np.float64)
+
+        tot_b = t_bytes + m_bytes
+        act_map: dict[int, float] = {}
+        lat_map: dict[int, float] = {}
+        for b_sz in report_bs:
+            if has_moe:
+                p_b = p_report_by_b[b_sz]
+                act_map[b_sz] = float(t_bytes) + float(np.sum(p_b * a_slot_b))
+                lat_map[b_sz] = (float(t_bytes) + float(np.sum(p_b * a_slot_eff_b))) / bw_bytes_per_ms
+            else:
+                act_map[b_sz] = float(tot_b)
+                lat_map[b_sz] = float(tot_b) / bw_bytes_per_ms
+        return {
+            "trunk_bpw": t_bpw,
+            "unpinned_bytes": unpin_b,
+            "trunk_bytes": t_bytes,
+            "layer_dist": ld,
+            "hot_mask": hm,
+            "total_hot_slots": tot_hot,
+            "moe_bytes": m_bytes,
+            "total_bytes": tot_b,
+            "min_up_step": min_up_step,
+            "active_bytes_by_b": act_map,
+            "est_latency_ms_by_b": lat_map,
+        }
+
+    assign = rco_res["assignment"]
+    dec = _decode_assign(assign)
+    if bumped_lat and rush_all_ok and any(dec["est_latency_ms_by_b"][b_i] > cap_ms for b_i, cap_ms in lat_caps):
+        assign = base_assign.tolist()
+        dec = _decode_assign(assign)
+        rco_res["assignment"] = assign
+        rco_res["used_fallback"] = True
+        rco_res["loss_discrete"] = float(rco_res["loss_baseline"])
+
+    trunk_bpw = dec["trunk_bpw"]
+    unpinned_bytes = dec["unpinned_bytes"]
+    trunk_bytes = dec["trunk_bytes"]
+    layer_dist = dec["layer_dist"]
+    hot_mask = dec["hot_mask"]
+    total_hot_slots = dec["total_hot_slots"]
+    moe_bytes = dec["moe_bytes"]
+    total_bytes = dec["total_bytes"]
+    min_up_step = dec["min_up_step"]
+    active_bytes_by_b = dec["active_bytes_by_b"]
+    est_latency_ms_by_b = dec["est_latency_ms_by_b"]
 
     trunk_layer_mean_bpw: list[float] = []
     for b_ids in layer_block_ids:
@@ -6804,7 +7398,6 @@ def _apply_rco_to_rushton_result(
             mean_b = sum(trunk_bpw[parsed_blocks[bi]["name"]] for bi in b_ids) / float(len(b_ids))
         trunk_layer_mean_bpw.append(float(mean_b))
 
-    n_layers_total = len(layer_block_ids)
     if n_layers_total < 2:
         early_gt_late = 0.0
     else:
@@ -6812,13 +7405,6 @@ def _apply_rco_to_rushton_result(
         early_gt_late = float(np.mean(trunk_layer_mean_bpw[:mid]) - np.mean(trunk_layer_mean_bpw[mid:]))
 
     if has_moe:
-        hot_mask = np.zeros((n_moe_layers, n_experts), dtype=bool)
-        u_idx = n_trunk
-        for l_id in range(n_moe_layers):
-            for e_id in range(n_experts):
-                hot_mask[l_id, e_id] = bool(pinned_moe_mask[l_id, e_id]) or (int(assign[u_idx]) == 1)
-                u_idx += 1
-        total_hot_slots = int(np.sum(hot_mask))
         _check_rushton_wave0b_guard(
             has_moe=True,
             expert_source_format=expert_source_format,
@@ -6858,38 +7444,82 @@ def _apply_rco_to_rushton_result(
             "pinned_count": int(np.sum(pinned_moe_mask)),
             "budget_regime": "rco_multibudget",
         }
-        moe_bytes = total_hot_slots * hot_slot_bytes + (n_total_experts - total_hot_slots) * cold_slot_bytes
-        alloc_slot_b = np.where(hot_mask, float(hot_slot_bytes), float(cold_slot_bytes))
-        alloc_slot_eff_b = np.where(
-            hot_mask, float(hot_slot_bytes) / hot_bw_scale, float(cold_slot_bytes) / cold_bw_scale
+    else:
+        moe_allocation = None
+
+    slack_bytes = (budget_int - total_bytes) if budget_int is not None else None
+    storage_active = bool(
+        budget_int is not None and slack_bytes is not None and min_up_step is not None and slack_bytes < min_up_step
+    )
+    if router_aware:
+        eff_layer_lambda, pullback = compute_mm_router_pullback(
+            base_layer_lambda, coupling, layer_dist, eta=eta, concavity_f=concavity_f
         )
     else:
-        total_hot_slots = 0
-        moe_allocation = None
-        moe_bytes = 0
-        alloc_slot_b = np.empty((0, 0), dtype=np.float64)
-        alloc_slot_eff_b = np.empty((0, 0), dtype=np.float64)
+        eff_layer_lambda = base_layer_lambda.copy()
+        pullback = np.zeros((n_layers_total,), dtype=np.float64)
 
-    total_bytes = trunk_bytes + moe_bytes
-    slack_bytes = (budget_int - total_bytes) if budget_int is not None else None
-    report_bs = sorted(set(_RUSHTON_REPORT_BATCH_SIZES) | {b_i for b_i, _ in lat_caps})
-    active_bytes_by_b: dict[int, float] = {}
-    est_latency_ms_by_b: dict[int, float] = {}
+    ref_trunk_bytes = base_trunk_bytes
+    ref_slot_eff_b = base_slot_eff_b
+    if has_moe and (
+        total_bytes != int(rushton_res["total_bytes"]) or storage_active != bool(rushton_res["storage_active"])
+    ):
+        min_trunk_bytes = pinned_bytes + min_unpinned_bytes
+        if (not storage_active) and total_bytes < q8_trunk_bytes + min_moe_bytes:
+            ref_total = (
+                min(q8_trunk_bytes + min_moe_bytes, budget_int)
+                if budget_int is not None
+                else (q8_trunk_bytes + min_moe_bytes)
+            )
+        else:
+            ref_total = total_bytes
+        ref_rem = max(0, ref_total - (min_trunk_bytes + min_moe_bytes))
+        base_trunk_add = min(ref_rem, max(0, q8_trunk_bytes - min_trunk_bytes))
+        ref_trunk_bytes = min_trunk_bytes + base_trunk_add
+        ref_rem -= base_trunk_add
+        if delta_slot_bytes > 0:
+            base_extra_hot = min(n_total_experts - n_pinned_moe, ref_rem // delta_slot_bytes)
+        else:
+            base_extra_hot = n_total_experts - n_pinned_moe
+        base_q8_alloc = allocate_moe_zipf_kkt(
+            pi_raw,
+            kl_m,
+            exp_d_eff,
+            total_hot_slots=n_pinned_moe + base_extra_hot,
+            budget_regime="storage",
+            pi_gamma=pi_gamma,
+            impute_unvisited=impute_unvisited,
+            force_full_layers=ffl_list,
+            rtaq_reserve_mask=rtaq_bool,
+        )
+        ref_slot_eff_b = np.where(np.asarray(base_q8_alloc["hot_mask"], dtype=bool), eff_hot_b, eff_cold_b)
+
     est_speedup_by_b: dict[int, float] = {}
     for b_sz in report_bs:
         if has_moe:
-            p_b = _expected_active_prob_f64(pi_prob, b_sz)
-            act_b = float(trunk_bytes) + float(np.sum(p_b * alloc_slot_b))
-            lat_ms = (float(trunk_bytes) + float(np.sum(p_b * alloc_slot_eff_b))) / bw_bytes_per_ms
-            base_lat_ms = (float(base_trunk_bytes) + float(np.sum(p_b * base_slot_eff_b))) / bw_bytes_per_ms
+            p_b = p_report_by_b[b_sz]
+            lat_ms = est_latency_ms_by_b[b_sz]
+            base_lat_ms = (float(ref_trunk_bytes) + float(np.sum(p_b * ref_slot_eff_b))) / bw_bytes_per_ms
             spd = (base_lat_ms / lat_ms) if lat_ms > 0.0 else 1.0
         else:
-            act_b = float(total_bytes)
-            lat_ms = float(total_bytes) / bw_bytes_per_ms
             spd = 1.0
-        active_bytes_by_b[b_sz] = act_b
-        est_latency_ms_by_b[b_sz] = lat_ms
         est_speedup_by_b[b_sz] = spd
+
+    # Report latency constraint totals/slacks in milliseconds matching est_latency_ms_by_b.
+    c_totals = list(rco_res["constraint_totals"])
+    c_slacks = list(rco_res["constraint_slack"])
+    lat_offset = 1 if has_uma else 0
+    for idx_l, (b_i, cap_ms) in enumerate(lat_caps):
+        lm_val = est_latency_ms_by_b[b_i]
+        c_totals[lat_offset + idx_l] = lm_val
+        c_slacks[lat_offset + idx_l] = cap_ms - lm_val
+    if has_uma and slack_bytes is not None:
+        c_totals[0] = float(total_bytes)
+        c_slacks[0] = float(slack_bytes)
+    rco_res["constraint_totals"] = c_totals
+    rco_res["constraint_slack"] = c_slacks
+    rco_res["constraint_units"] = (["bytes"] if has_uma else []) + ["ms"] * len(lat_caps)
+    rco_res["latency_budget_uses_imputed_pi"] = False
 
     out = dict(rushton_res)
     out.update(
@@ -6903,9 +7533,12 @@ def _apply_rco_to_rushton_result(
             "total_hot_slots": int(total_hot_slots),
             "total_bytes": int(total_bytes),
             "slack_bytes": slack_bytes,
+            "storage_active": bool(storage_active),
             "active_bytes_by_b": active_bytes_by_b,
             "est_latency_ms_by_b": est_latency_ms_by_b,
             "est_speedup_vs_q8_trunk_by_b": est_speedup_by_b,
+            "effective_layer_lambda": [float(x) for x in eff_layer_lambda],
+            "router_pullback": [float(x) for x in pullback],
             "early_gt_late_bpw_delta": float(early_gt_late),
             "bucket_fits": _compute_bucket_fits(total_bytes),
             "solver": "rco",
@@ -6959,6 +7592,43 @@ def score_allocation_pareto_frontier(
     if len(specs_seq) == 0 or len(codecs_seq) == 0 or len(budgets_seq) == 0:
         raise ValueError("unit_specs, codecs, and byte_budgets must all be non-empty")
 
+    if not isinstance(is_moe, (bool, np.bool_)):
+        raise TypeError(f"is_moe must be a bool, got {type(is_moe).__name__}")
+    if not isinstance(run_exact_check, (bool, np.bool_)):
+        raise TypeError(f"run_exact_check must be a bool, got {type(run_exact_check).__name__}")
+    if not isinstance(allow_lossy_cold_repack, (bool, np.bool_)):
+        raise TypeError(f"allow_lossy_cold_repack must be a bool, got {type(allow_lossy_cold_repack).__name__}")
+    is_moe_b = bool(is_moe)
+    run_exact_b = bool(run_exact_check)
+    allow_lossy_b = bool(allow_lossy_cold_repack)
+    max_swaps = _require_nonneg_int(max_polish_swaps, name="max_polish_swaps")
+    cap_exact = _require_pos_int(max_exact_states, name="max_exact_states")
+    gap_tol = _require_finite_float(exact_gap_tol, name="exact_gap_tol", min_val=0.0)
+    seed_i = _rco_require_int(seed, name="seed")
+
+    def _canon_codec_map(
+        raw_map: Mapping[str, float] | None, *, name: str, min_exclusive: bool
+    ) -> dict[str, float]:
+        out_m: dict[str, float] = {}
+        if raw_map is None:
+            return out_m
+        if not isinstance(raw_map, Mapping):
+            raise TypeError(f"{name} must be a mapping or None, got {type(raw_map).__name__}")
+        for rk, rv in raw_map.items():
+            ck = _resolve_shipped_v1_codec(rk)
+            fv = _require_finite_float(rv, name=f"{name}[{rk!r}]", min_val=0.0, min_exclusive=min_exclusive)
+            if ck in out_m and not math.isclose(out_m[ck], fv, rel_tol=0.0, abs_tol=1e-15):
+                raise ValueError(
+                    f"{name} maps conflicting values to canonical codec {ck!r}: {out_m[ck]} vs {fv}"
+                )
+            out_m[ck] = fv
+        return out_m
+
+    bw_scale_canon = _canon_codec_map(bw_scale_by_codec, name="bw_scale_by_codec", min_exclusive=True)
+    xf_canon = _canon_codec_map(
+        transform_overhead_ms_by_codec, name="transform_overhead_ms_by_codec", min_exclusive=False
+    )
+
     if general_anchor_weight is not None:
         gaw = _require_finite_float(
             general_anchor_weight, name="general_anchor_weight", min_val=0.0, max_val=1.0
@@ -6983,6 +7653,7 @@ def score_allocation_pareto_frontier(
         concavity_f, name="concavity_f", min_val=0.0, min_exclusive=True, max_val=1.0
     )
     layers, coupling, n_layers, _ = _rco_parse_layers_and_coupling(unit_layers, moe_coupling, n_units)
+    blocks_arr = _rco_parse_unit_blocks(unit_blocks, n_units)
     has_coupling = eta_f > 0.0 and bool(np.any(coupling[1:] > 0.0)) and n_layers > 1
     edge_map_full = _rco_parse_h12_edges(h12_edges, n_units, n_opts)
     pinned = _rco_parse_pinned(pinned_choices, n_units, n_opts)
@@ -7002,7 +7673,7 @@ def score_allocation_pareto_frontier(
     if latency_budgets_by_b is not None:
         if not isinstance(latency_budgets_by_b, Mapping):
             raise TypeError("latency_budgets_by_b must be a mapping or None")
-        if (not is_moe) and len(latency_budgets_by_b) >= 1:
+        if (not is_moe_b) and len(latency_budgets_by_b) >= 1:
             raise ValueError(
                 "Multi-budget latency constraints alongside byte budgets are strictly MoE-only "
                 "(Dead-End #124)."
@@ -7023,9 +7694,10 @@ def score_allocation_pareto_frontier(
                 ]
 
     track_bs = sorted(set(lat_grid.keys()) | {1})
-    byte_costs = np.zeros((n_units, n_opts), dtype=np.int64)
+    byte_costs_int: list[list[int]] = [[0] * n_opts for _ in range(n_units)]
     lat_costs_by_b: dict[int, np.ndarray] = {b_i: np.zeros((n_units, n_opts), dtype=np.float64) for b_i in track_bs}
     is_expert_unit: list[bool] = []
+    has_explicit_is_expert = False
     for i, sp in enumerate(specs_seq):
         if not isinstance(sp, Mapping):
             raise TypeError(f"unit_specs[{i}] must be a mapping")
@@ -7034,10 +7706,12 @@ def score_allocation_pareto_frontier(
         copies_i = sp.get("num_copies", 1)
         p_map = sp.get("active_prob_by_b")
         p_def = sp.get("active_prob", 1.0)
+        if "is_expert" in sp:
+            has_explicit_is_expert = True
         is_expert_unit.append(bool(sp.get("is_expert", False)))
         for k, cname in enumerate(canon_codecs):
-            bws = 1.0 if bw_scale_by_codec is None else bw_scale_by_codec.get(cname, 1.0)
-            xf = 0.0 if transform_overhead_ms_by_codec is None else transform_overhead_ms_by_codec.get(cname, 0.0)
+            bws = bw_scale_canon.get(cname, 1.0)
+            xf = xf_canon.get(cname, 0.0)
             for b_i in track_bs:
                 pa = p_map.get(b_i, p_def) if isinstance(p_map, Mapping) else p_def
                 rep = compute_tile_aligned_codec_cost(
@@ -7052,27 +7726,47 @@ def score_allocation_pareto_frontier(
                     bw_scale=bws,
                     transform_overhead_ms=xf,
                 )
-                byte_costs[i, k] = rep["total_bytes"]
+                byte_costs_int[i][k] = int(rep["total_bytes"])
                 lat_costs_by_b[b_i][i, k] = rep["est_latency_ms"]
 
-    if src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
+    max_bc = max(max(row) for row in byte_costs_int)
+    byte_costs = np.array(
+        byte_costs_int, dtype=np.int64 if max_bc <= (1 << 63) - 1 else object
+    )
+
+    allowed_mat = np.ones((n_units, n_opts), dtype=bool)
+    if src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_b:
+        if is_moe_b and not has_explicit_is_expert:
+            raise ValueError(
+                f"Wave 0B guard: expert_source_format={expert_source_format!r} with is_moe=True "
+                "requires explicit 'is_expert' flags on unit_specs when allow_lossy_cold_repack=False."
+            )
         src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
         for i, is_exp in enumerate(is_expert_unit):
             if not is_exp:
                 continue
-            bad = [
-                f"{canon_codecs[k]} ({SHIPPED_V1_ALLOC_MENU[canon_codecs[k]]['bpw']} bpw)"
-                for k in range(n_opts)
-                if float(SHIPPED_V1_ALLOC_MENU[canon_codecs[k]]["bpw"]) < src_bpw
-            ]
-            if len(bad) == n_opts:
+            bad: list[str] = []
+            for k in range(n_opts):
+                cbpw = float(SHIPPED_V1_ALLOC_MENU[canon_codecs[k]]["bpw"])
+                if cbpw < src_bpw:
+                    allowed_mat[i, k] = False
+                    bad.append(f"{canon_codecs[k]} ({cbpw} bpw)")
+            if not bool(np.any(allowed_mat[i])):
                 raise ValueError(
                     f"Wave 0B guard: expert unit {i} from {expert_source_format!r} (native {src_bpw} bpw) "
                     f"has only lossy codecs {bad}; stream from BF16 or pass allow_lossy_cold_repack=True."
                 )
+        for u, k in pinned.items():
+            if not bool(allowed_mat[u, k]):
+                cbpw = float(SHIPPED_V1_ALLOC_MENU[canon_codecs[k]]["bpw"])
+                raise ValueError(
+                    f"Wave 0B guard: pinned_choices[{u}] selects lossy codec {canon_codecs[k]!r} "
+                    f"({cbpw} bpw < {src_bpw} bpw native {expert_source_format!r})."
+                )
+    allowed_opt: np.ndarray | None = None if bool(np.all(allowed_mat)) else np.ascontiguousarray(allowed_mat)
 
     def _check_assign_wave0b(assign: Sequence[int]) -> None:
-        if src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_cold_repack:
+        if src_fmt_norm in _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW and not allow_lossy_b:
             src_bpw = _RUSHTON_QUANTIZED_EXPERT_NATIVE_BPW[src_fmt_norm]
             for i, k in enumerate(assign):
                 if is_expert_unit[i]:
@@ -7094,30 +7788,43 @@ def score_allocation_pareto_frontier(
             loss += float(mat[int(a[u]), int(a[v])])
         return loss
 
+    def _min_allowed_byte_opt(i: int) -> int:
+        best_k = -1
+        best_v = 0
+        for k in range(n_opts):
+            if not bool(allowed_mat[i, k]):
+                continue
+            v = byte_costs_int[i][k]
+            if best_k < 0 or v < best_v:
+                best_k = k
+                best_v = v
+        return best_k
+
+    u_idx_arr = np.arange(n_units, dtype=np.int64)
+
     def _greedy_policy(
         mode: str,
         b_cap: int,
         lat_caps: list[tuple[int, float]],
     ) -> list[int] | None:
-        # Start from cheapest byte option per free unit (or pinned choice).
         a = np.array(
-            [pinned[i] if i in pinned else int(np.argmin(byte_costs[i])) for i in range(n_units)],
+            [pinned[i] if i in pinned else _min_allowed_byte_opt(i) for i in range(n_units)],
             dtype=np.int64,
         )
-        # If latency-infeasible at byte-min, try minimum-latency choice.
+
         def _ok(av: np.ndarray) -> bool:
-            if sum(int(byte_costs[i, int(av[i])]) for i in range(n_units)) > b_cap:
+            if sum(byte_costs_int[i][int(av[i])] for i in range(n_units)) > b_cap:
                 return False
             for b_i, cap_ms in lat_caps:
-                if float(np.sum(lat_costs_by_b[b_i][np.arange(n_units), av])) > cap_ms:
+                if float(np.sum(lat_costs_by_b[b_i][u_idx_arr, av])) > cap_ms:
                     return False
             return True
 
         if not _ok(a):
-            c_rows = [byte_costs.astype(np.float64)] + [lat_costs_by_b[b_i] for b_i, _ in lat_caps]
-            b_rows = [float(b_cap)] + [cap_ms for _, cap_ms in lat_caps]
-            c_st = np.stack(c_rows, axis=0)
-            b_st = np.array(b_rows, dtype=np.float64)
+            c_rows_f = [np.array(byte_costs_int, dtype=np.float64)] + [lat_costs_by_b[b_i] for b_i, _ in lat_caps]
+            b_rows_f = [float(b_cap)] + [cap_ms for _, cap_ms in lat_caps]
+            c_st = np.stack(c_rows_f, axis=0)
+            b_st = np.array(b_rows_f, dtype=np.float64)
             free_u = [i for i in range(n_units) if i not in pinned]
             if not free_u:
                 return None
@@ -7126,10 +7833,14 @@ def score_allocation_pareto_frontier(
                 [sum(float(c_st[r, u, k]) for u, k in pinned.items()) for r in range(c_st.shape[0])]
             )
             rem = b_st - pin_b
+            rbi: list[int | None] = [b_cap - sum(byte_costs_int[u][k] for u, k in pinned.items())] + [None] * len(lat_caps)
+            rem[0] = float(rbi[0]) if rbi[0] is not None else rem[0]
             cf = c_st[:, fa, :]
-            cn, _, sp = _rco_normalize_costs(cf, rem, None)
-            cfi = [byte_costs[fa].tolist()] + [None] * len(lat_caps)
-            rbi = [b_cap - sum(int(byte_costs[u, k]) for u, k in pinned.items())] + [None] * len(lat_caps)
+            cfi: list[list[list[int]] | None] = [[byte_costs_int[u] for u in free_u]] + [None] * len(lat_caps)
+            mask_fa = allowed_mat[fa] if allowed_opt is not None else None
+            cn, _, sp = _rco_normalize_costs(
+                cf, rem, mask_fa, c_free_int=cfi, rem_b_int=rbi, rem_b_frac=[0.0] * len(cfi)
+            )
             rep = _rco_fast_additive_baseline(
                 d_free=d_f64[fa],
                 c_free=cf,
@@ -7138,10 +7849,10 @@ def score_allocation_pareto_frontier(
                 rem_b=rem,
                 rem_b_int=rbi,
                 spans=sp,
-                allowed_mask=None,
+                allowed_mask=mask_fa,
                 loss_scale=max(float(np.max(np.abs(d_f64))), 1e-300),
                 nu_hint=None,
-                seed=seed,
+                seed=seed_i,
             )
             if rep is None:
                 return None
@@ -7152,7 +7863,7 @@ def score_allocation_pareto_frontier(
         # Sensitivity weights: unit-only raw d for sensitivity_only; MM pullback for rushton.
         eff_d = d_f64.copy()
         if mode == "rushton" and has_coupling:
-            dl0 = np.bincount(layers, weights=d_f64[np.arange(n_units), a], minlength=n_layers)
+            dl0 = np.bincount(layers, weights=d_f64[u_idx_arr, a], minlength=n_layers)
             _, pb = compute_mm_router_pullback(
                 np.zeros((n_layers,), dtype=np.float64),
                 coupling,
@@ -7164,18 +7875,17 @@ def score_allocation_pareto_frontier(
             eff_d = d_f64 * (1.0 + pb[layers, None])
 
         free_u = [i for i in range(n_units) if i not in pinned]
-        cur_b = sum(int(byte_costs[i, int(a[i])]) for i in range(n_units))
-        cur_lats = {
-            b_i: float(np.sum(lat_costs_by_b[b_i][np.arange(n_units), a])) for b_i, _ in lat_caps
-        }
-        for _ in range(n_units * max(n_opts - 1, 1)):
+        cur_b = sum(byte_costs_int[i][int(a[i])] for i in range(n_units))
+        cur_lats = {b_i: float(np.sum(lat_costs_by_b[b_i][u_idx_arr, a])) for b_i, _ in lat_caps}
+        rejected_moves: set[tuple[int, int, int]] = set()
+        for _ in range(n_units * max(n_opts - 1, 1) * 2):
             best_mv: tuple[float, int, int] | None = None
             for i in free_u:
                 k0 = int(a[i])
                 for k1 in range(n_opts):
-                    if k1 == k0:
+                    if k1 == k0 or (not bool(allowed_mat[i, k1])) or (i, k0, k1) in rejected_moves:
                         continue
-                    db = int(byte_costs[i, k1]) - int(byte_costs[i, k0])
+                    db = byte_costs_int[i][k1] - byte_costs_int[i][k0]
                     if cur_b + db > b_cap:
                         continue
                     gain = float(eff_d[i, k0]) - float(eff_d[i, k1])
@@ -7195,19 +7905,23 @@ def score_allocation_pareto_frontier(
                 break
             _, bi, bk = best_mv
             old_k = int(a[bi])
-            cur_b += int(byte_costs[bi, bk]) - int(byte_costs[bi, old_k])
-            for b_i, _ in lat_caps:
-                lm = lat_costs_by_b[b_i]
-                cur_lats[b_i] += float(lm[bi, bk]) - float(lm[bi, old_k])
             a[bi] = bk
-        return a.tolist()
+            if not _ok(a):
+                a[bi] = old_k
+                rejected_moves.add((bi, old_k, bk))
+                cur_lats = {b_i: float(np.sum(lat_costs_by_b[b_i][u_idx_arr, a])) for b_i, _ in lat_caps}
+                continue
+            cur_b += byte_costs_int[bi][bk] - byte_costs_int[bi][old_k]
+            cur_lats = {b_i: float(np.sum(lat_costs_by_b[b_i][u_idx_arr, a])) for b_i, _ in lat_caps}
+            rejected_moves.clear()
+        return a.tolist() if _ok(a) else None
 
     free_u_all = [i for i in range(n_units) if i not in pinned]
     nf_all = len(free_u_all)
-    can_exact = run_exact_check and (
-        nf_all == 0 or n_opts == 1 or (nf_all * math.log(float(n_opts)) <= math.log(float(max_exact_states)) + 1e-9)
+    can_exact = run_exact_b and (
+        nf_all == 0 or n_opts == 1 or (nf_all * math.log(float(n_opts)) <= math.log(float(cap_exact)) + 1e-9)
     )
-    if can_exact and int(n_opts ** nf_all) > max_exact_states:
+    if can_exact and int(n_opts ** nf_all) > cap_exact:
         can_exact = False
 
     exact_checks: list[bool] = []
@@ -7219,35 +7933,116 @@ def score_allocation_pareto_frontier(
     max_wps_ratio = 1.0
     kill_reasons: list[str] = []
 
-    base_min_bytes = sum(int(byte_costs[i, pinned[i]]) for i in pinned) + sum(
-        int(np.min(byte_costs[i])) for i in free_u_all
+    base_min_bytes = sum(byte_costs_int[i][pinned[i]] for i in pinned) + sum(
+        min(byte_costs_int[i][k] for k in range(n_opts) if bool(allowed_mat[i, k])) for i in free_u_all
     )
-    gcd_deltas: list[int] = []
+    per_unit_pos: list[list[int]] = []
+    all_pos_deltas: list[int] = []
     for i in free_u_all:
-        mn = int(np.min(byte_costs[i]))
-        pos = sorted({int(byte_costs[i, k]) - mn for k in range(n_opts) if int(byte_costs[i, k]) > mn})
-        if pos:
-            gcd_deltas.append(pos[0])
+        mn = min(byte_costs_int[i][k] for k in range(n_opts) if bool(allowed_mat[i, k]))
+        pos = sorted({byte_costs_int[i][k] - mn for k in range(n_opts) if bool(allowed_mat[i, k]) and byte_costs_int[i][k] > mn})
+        per_unit_pos.append(pos)
+        all_pos_deltas.extend(pos)
+    unit_gcd_all = math.gcd(*all_pos_deltas) if all_pos_deltas else 1
+    is_binary_per_unit = all(len(pos_u) <= 1 for pos_u in per_unit_pos)
+
+    def _gcd_budget_check(b_cap: int) -> dict[str, Any]:
+        if is_binary_per_unit:
+            try:
+                rep_g = solve_gcd_byte_budget(
+                    all_pos_deltas, b_cap, base_bytes=base_min_bytes, return_selection=False, max_dp_bytes=16 << 20
+                )
+                rep_g["mode"] = "binary_subset_sum_gcd"
+                return rep_g
+            except ValueError:
+                return {
+                    "feasible": bool(b_cap >= base_min_bytes),
+                    "budget_bytes": b_cap,
+                    "base_bytes": base_min_bytes,
+                    "unit_bytes": unit_gcd_all,
+                    "gcd_dp_skipped": True,
+                    "mode": "binary_subset_sum_gcd",
+                }
+        rem = b_cap - base_min_bytes
+        if rem < 0:
+            return {
+                "feasible": False,
+                "budget_bytes": b_cap,
+                "base_bytes": base_min_bytes,
+                "unit_bytes": unit_gcd_all,
+                "best_bytes": base_min_bytes,
+                "slack_bytes": rem,
+                "exact_hit": False,
+                "mode": "multiple_choice_gcd",
+            }
+        elig_groups = [[d for d in pos_u if d <= rem] for pos_u in per_unit_pos]
+        elig_flat = [d for grp in elig_groups for d in grp]
+        if not elig_flat:
+            return {
+                "feasible": True,
+                "budget_bytes": b_cap,
+                "base_bytes": base_min_bytes,
+                "unit_bytes": unit_gcd_all,
+                "best_bytes": base_min_bytes,
+                "slack_bytes": rem,
+                "exact_hit": rem == 0,
+                "mode": "multiple_choice_gcd",
+            }
+        solve_unit = math.gcd(*elig_flat)
+        cap_u = rem // solve_unit
+        max_u = sum(max(grp) // solve_unit for grp in elig_groups if grp)
+        if max_u <= cap_u:
+            best_b = base_min_bytes + max_u * solve_unit
+            return {
+                "feasible": True,
+                "budget_bytes": b_cap,
+                "base_bytes": base_min_bytes,
+                "unit_bytes": unit_gcd_all,
+                "best_bytes": best_b,
+                "slack_bytes": b_cap - best_b,
+                "exact_hit": best_b == b_cap,
+                "mode": "multiple_choice_gcd",
+            }
+        if (cap_u // 8 + 1) <= (16 << 20):
+            mask = (1 << (cap_u + 1)) - 1
+            bits = 1
+            for grp in elig_groups:
+                if grp:
+                    nxt = bits
+                    for d_val in grp:
+                        nxt |= bits << (d_val // solve_unit)
+                    bits = nxt & mask
+                    if (bits >> cap_u) & 1 and b_cap == base_min_bytes + cap_u * solve_unit:
+                        break
+            best_u = bits.bit_length() - 1
+            best_b = base_min_bytes + best_u * solve_unit
+            return {
+                "feasible": True,
+                "budget_bytes": b_cap,
+                "base_bytes": base_min_bytes,
+                "unit_bytes": unit_gcd_all,
+                "best_bytes": best_b,
+                "slack_bytes": b_cap - best_b,
+                "exact_hit": best_b == b_cap,
+                "mode": "multiple_choice_gcd",
+            }
+        return {
+            "feasible": True,
+            "budget_bytes": b_cap,
+            "base_bytes": base_min_bytes,
+            "unit_bytes": unit_gcd_all,
+            "exact_hit": None,
+            "gcd_dp_skipped": True,
+            "mode": "multiple_choice_gcd",
+        }
 
     for b_idx, b_cap in enumerate(budgets_int):
         lat_caps = [(b_i, lat_grid[b_i][b_idx]) for b_i in sorted(lat_grid)]
-        try:
-            gcd_rep = solve_gcd_byte_budget(
-                gcd_deltas, b_cap, base_bytes=base_min_bytes, return_selection=False, max_dp_bytes=16 << 20
-            )
-        except ValueError:
-            gcd_rep = {
-                "feasible": bool(b_cap >= base_min_bytes),
-                "budget_bytes": b_cap,
-                "base_bytes": base_min_bytes,
-                "unit_bytes": math.gcd(*gcd_deltas) if gcd_deltas else 1,
-                "gcd_dp_skipped": True,
-            }
+        gcd_rep = _gcd_budget_check(b_cap)
 
-        c_rows = [byte_costs.astype(np.float64)] + [lat_costs_by_b[b_i] for b_i, _ in lat_caps]
-        b_rows = [float(b_cap)] + [cap_ms for _, cap_ms in lat_caps]
-        c_stack = np.stack(c_rows, axis=0)
-        b_vec = np.array(b_rows, dtype=np.float64)
+        # Preserve exact Python-int byte row and budget alongside float64 latency rows.
+        c_rows: list[Any] = [byte_costs_int] + [lat_costs_by_b[b_i] for b_i, _ in lat_caps]
+        b_rows: list[int | float] = [int(b_cap)] + [cap_ms for _, cap_ms in lat_caps]
 
         methods_out: dict[str, dict[str, Any] | None] = {}
         # 1. uniform
@@ -7255,11 +8050,14 @@ def score_allocation_pareto_frontier(
         best_unif_loss = float("inf")
         for k in range(n_opts):
             cand = [pinned[i] if i in pinned else k for i in range(n_units)]
-            if sum(int(byte_costs[i, cand[i]]) for i in range(n_units)) > b_cap:
+            if allowed_opt is not None and any(not bool(allowed_mat[i, cand[i]]) for i in range(n_units)):
                 continue
+            if sum(byte_costs_int[i][cand[i]] for i in range(n_units)) > b_cap:
+                continue
+            cand_arr = np.asarray(cand, dtype=np.int64)
             lat_ok = True
             for b_i, cap_ms in lat_caps:
-                if sum(float(lat_costs_by_b[b_i][i, cand[i]]) for i in range(n_units)) > cap_ms:
+                if float(np.sum(lat_costs_by_b[b_i][u_idx_arr, cand_arr])) > cap_ms:
                     lat_ok = False
                     break
             if not lat_ok:
@@ -7273,31 +8071,52 @@ def score_allocation_pareto_frontier(
         a_sens = _greedy_policy("sensitivity_only", b_cap, lat_caps)
         a_rush = _greedy_policy("rushton", b_cap, lat_caps)
 
-        # 4. rco
+        # 4. rco (absorb only genuine infeasibility; never swallow invalid-arg or NaN/Inf errors).
         a_rco: list[int] | None = None
         rco_wall_ms = 0.0
         try:
-            rco_r = solve_rco_multibudget_allocation(
-                d_f64,
-                c_stack,
-                b_vec,
-                is_moe=is_moe,
-                unit_layers=unit_layers,
-                unit_blocks=unit_blocks,
-                moe_coupling=moe_coupling,
-                eta=eta_f,
-                concavity_f=f_val,
-                h12_edges=h12_edges,
-                pinned_choices=pinned,
-                baseline_assignment=a_rush,
-                strict_interior=False,
-                general_anchor_weight=general_anchor_weight,
-                max_polish_swaps=max_polish_swaps,
-                seed=seed + b_idx,
-            )
+            if allowed_opt is None:
+                rco_r = solve_rco_multibudget_allocation(
+                    d_f64,
+                    c_rows,
+                    b_rows,
+                    is_moe=is_moe_b,
+                    unit_layers=unit_layers,
+                    unit_blocks=blocks_arr,
+                    moe_coupling=moe_coupling,
+                    eta=eta_f,
+                    concavity_f=f_val,
+                    h12_edges=h12_edges,
+                    pinned_choices=pinned,
+                    baseline_assignment=a_rush,
+                    strict_interior=False,
+                    general_anchor_weight=general_anchor_weight,
+                    max_polish_swaps=max_swaps,
+                    seed=seed_i + b_idx,
+                )
+            else:
+                rco_r = _solve_rco_core(
+                    d_f64,
+                    c_rows,
+                    b_rows,
+                    is_moe=is_moe_b,
+                    unit_layers=unit_layers,
+                    unit_blocks=blocks_arr,
+                    moe_coupling=moe_coupling,
+                    eta=eta_f,
+                    concavity_f=f_val,
+                    h12_edges=h12_edges,
+                    pinned_choices=pinned,
+                    baseline_assignment=a_rush,
+                    strict_interior=False,
+                    general_anchor_weight=general_anchor_weight,
+                    max_polish_swaps=max_swaps,
+                    seed=seed_i + b_idx,
+                    allowed_mask_full=allowed_opt,
+                )
             a_rco = rco_r["assignment"]
             rco_wall_ms = float(rco_r["wall_ms"])
-        except ValueError:
+        except _RcoInfeasibleError:
             a_rco = None
 
         budget_cands: list[dict[str, Any]] = []
@@ -7311,9 +8130,10 @@ def score_allocation_pareto_frontier(
                 methods_out[mname] = None
                 continue
             _check_assign_wave0b(massign)
-            tb = sum(int(byte_costs[i, massign[i]]) for i in range(n_units))
+            m_arr = np.asarray(massign, dtype=np.int64)
+            tb = sum(byte_costs_int[i][int(massign[i])] for i in range(n_units))
             lat_map = {
-                b_i: float(sum(float(lat_costs_by_b[b_i][i, massign[i]]) for i in range(n_units)))
+                b_i: float(np.sum(lat_costs_by_b[b_i][u_idx_arr, m_arr]))
                 for b_i in track_bs
             }
             rec: dict[str, Any] = {
@@ -7335,36 +8155,49 @@ def score_allocation_pareto_frontier(
         feasible_any = len(budget_cands) > 0
         if not feasible_any or b_cap < base_min_bytes:
             has_infeasible = True
+        if feasible_any and methods_out["rco"] is None and "rco_failed" not in kill_reasons:
+            kill_reasons.append("rco_failed")
 
         exact_rec: dict[str, Any] | None = None
-        if can_exact and feasible_any and methods_out["rco"] is not None:
+        if can_exact and feasible_any:
             try:
                 ex = solve_exact_exhaustive_allocation(
                     d_f64,
-                    c_stack,
-                    b_vec,
+                    c_rows,
+                    b_rows,
                     unit_layers=unit_layers,
                     moe_coupling=moe_coupling,
                     eta=eta_f,
                     concavity_f=f_val,
                     h12_edges=h12_edges,
                     pinned_choices=pinned,
-                    max_states=max_exact_states,
+                    max_states=cap_exact,
+                    allowed_mask=allowed_opt,
                 )
                 ex_loss = float(ex["loss"])
-                rco_loss = float(methods_out["rco"]["loss"])
-                scale_e = max(abs(ex_loss), 1.0)
-                ok_ex = (rco_loss <= ex_loss + exact_gap_tol * scale_e + 1e-12) and (
-                    ex_loss <= rco_loss + 1e-12 * scale_e
-                )
-                exact_checks.append(ok_ex)
-                exact_rec = {
-                    "loss": ex_loss,
-                    "assignment": ex["assignment"],
-                    "passed": ok_ex,
-                    "gap": rco_loss - ex_loss,
-                }
-            except ValueError:
+                if methods_out["rco"] is None:
+                    exact_checks.append(False)
+                    exact_rec = {
+                        "loss": ex_loss,
+                        "assignment": ex["assignment"],
+                        "passed": False,
+                        "error": "rco returned no solution on feasible budget",
+                    }
+                else:
+                    rco_loss = float(methods_out["rco"]["loss"])
+                    scale_e = max(abs(ex_loss), 1e-12)
+                    ok_ex = (rco_loss <= ex_loss + gap_tol * scale_e + 1e-12 * scale_e) and (
+                        ex_loss <= rco_loss + 1e-12 * scale_e
+                    )
+                    exact_checks.append(ok_ex)
+                    exact_rec = {
+                        "loss": ex_loss,
+                        "assignment": ex["assignment"],
+                        "passed": ok_ex,
+                        "gap": rco_loss - ex_loss,
+                        "rel_gap": (rco_loss - ex_loss) / scale_e,
+                    }
+            except _RcoInfeasibleError:
                 exact_checks.append(False)
                 exact_rec = {"passed": False, "error": "exhaustive solver found no feasible state"}
 
