@@ -13,7 +13,7 @@ Design invariants (Dead-Ends Rows 42 & 48; SARIA / Gandalf / py-kvcache / FlatCa
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, fields as dc_fields, is_dataclass
@@ -27,6 +27,7 @@ import struct
 import sys
 import threading
 from typing import Any, Callable, Sequence
+import weakref
 import zlib
 
 # A managed store belongs to the caller. It may be revoked during model load
@@ -328,31 +329,39 @@ class _AlignedPosixIOBackend:
         return _set_nocache(fd, disable_rdahead=True)
 
     @staticmethod
-    def write_aligned(fd: int, buf: mmap.mmap, nbytes: int, file_off: int) -> None:
+    def write_aligned(fd: int, buf: Any, nbytes: int, file_off: int) -> None:
         _pwrite_all_aligned(fd, buf, nbytes, file_off)
 
     @staticmethod
-    def read_aligned(fd: int, buf: mmap.mmap, nbytes: int, file_off: int) -> int:
+    def read_aligned(fd: int, buf: Any, nbytes: int, file_off: int) -> int:
         return _pread_all_aligned(fd, buf, nbytes, file_off)
 
 
 _DEFAULT_IO_BACKEND = _AlignedPosixIOBackend()
 
 
-def _pwrite_all_aligned(fd: int, buf: mmap.mmap, nbytes: int, file_off: int) -> None:
+def _pwrite_all_aligned(fd: int, buf: Any, nbytes: int, file_off: int) -> None:
     """Write `nbytes` (multiple of PAGE_ALIGN) from aligned `buf` at `file_off`."""
     mv = memoryview(buf)[:nbytes]
     try:
         done = 0
         if hasattr(os, "pwritev"):
             while done < nbytes:
-                w = os.pwritev(fd, [mv[done:]], file_off + done)
+                part = mv[done:]
+                try:
+                    w = os.pwritev(fd, [part], file_off + done)
+                finally:
+                    part.release()
                 if w <= 0:
                     raise OSError("Short pwritev on PrefixDiskStore spill file")
                 done += w
         else:
             while done < nbytes:
-                w = os.pwrite(fd, mv[done:], file_off + done)
+                part = mv[done:]
+                try:
+                    w = os.pwrite(fd, part, file_off + done)
+                finally:
+                    part.release()
                 if w <= 0:
                     raise OSError("Short pwrite on PrefixDiskStore spill file")
                 done += w
@@ -360,14 +369,18 @@ def _pwrite_all_aligned(fd: int, buf: mmap.mmap, nbytes: int, file_off: int) -> 
         mv.release()
 
 
-def _pread_all_aligned(fd: int, buf: mmap.mmap, nbytes: int, file_off: int) -> int:
+def _pread_all_aligned(fd: int, buf: Any, nbytes: int, file_off: int) -> int:
     """Read up to `nbytes` (multiple of PAGE_ALIGN) into aligned `buf` at `file_off`."""
     mv = memoryview(buf)[:nbytes]
     try:
         done = 0
         if hasattr(os, "preadv"):
             while done < nbytes:
-                r = os.preadv(fd, [mv[done:]], file_off + done)
+                part = mv[done:]
+                try:
+                    r = os.preadv(fd, [part], file_off + done)
+                finally:
+                    part.release()
                 if r == 0:
                     break
                 done += r
@@ -381,6 +394,700 @@ def _pread_all_aligned(fd: int, buf: mmap.mmap, nbytes: int, file_off: int) -> i
         return done
     finally:
         mv.release()
+
+
+# --- Persistent 16 KiB-aligned I/O staging & executor pool (`fs-lpq4` Arm A) ---
+
+_DEFAULT_MAX_IDLE_IO_SLOTS: int = 2
+_FORK_HOOK_LOCK = threading.Lock()
+_FORK_HOOK_REGISTERED: bool = False
+_ACTIVE_IO_POOL_STATES: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+class _IOStageSlot:
+    """Reusable 16 KiB-aligned staging `mmap` pair and 2 single-worker executors for `_stream_read_section`."""
+
+    __slots__ = ("crc_pool", "io_pool", "stage", "stage2", "stage_size")
+
+    def __init__(self, stage_size: int) -> None:
+        self.stage_size: int = int(stage_size)
+        self.stage: mmap.mmap | None = mmap.mmap(-1, self.stage_size)
+        self.stage2: mmap.mmap | None = None
+        self.io_pool: ThreadPoolExecutor | None = None
+        self.crc_pool: ThreadPoolExecutor | None = None
+
+    def ensure_pipeline(self) -> tuple[mmap.mmap, ThreadPoolExecutor, ThreadPoolExecutor]:
+        """Lazily allocate the second staging buffer and single-worker I/O + CRC executors."""
+        if self.stage2 is None or self.stage2.closed:
+            self.stage2 = mmap.mmap(-1, self.stage_size)
+        if self.io_pool is None:
+            self.io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pfxd_io")
+        if self.crc_pool is None:
+            self.crc_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pfxd_crc")
+        return self.stage2, self.io_pool, self.crc_pool
+
+    def close(self) -> None:
+        """Shut down worker executors before unmapping staging buffers (idempotent, zero `BufferError`)."""
+        io_pool = self.io_pool
+        self.io_pool = None
+        crc_pool = self.crc_pool
+        self.crc_pool = None
+        if io_pool is not None:
+            try:
+                io_pool.shutdown(wait=True, cancel_futures=True)
+            except Exception:
+                pass
+        if crc_pool is not None:
+            try:
+                crc_pool.shutdown(wait=True, cancel_futures=True)
+            except Exception:
+                pass
+        for attr in ("stage2", "stage"):
+            buf = getattr(self, attr)
+            setattr(self, attr, None)
+            if buf is not None:
+                try:
+                    if not buf.closed:
+                        buf.close()
+                except Exception:
+                    pass
+
+
+class _IOStagePoolState:
+    """Thread-safe, cycle-free free-list of `_IOStageSlot` handles owned by one `PrefixDiskStore`."""
+
+    __slots__ = ("__weakref__", "closed", "idle", "lock", "max_idle", "stage_size")
+
+    def __init__(self, stage_size: int, max_idle: int = _DEFAULT_MAX_IDLE_IO_SLOTS) -> None:
+        self.stage_size: int = int(stage_size)
+        self.max_idle: int = max(0, int(max_idle))
+        self.lock: threading.Lock = threading.Lock()
+        self.idle: list[_IOStageSlot] = []
+        self.closed: bool = False
+
+    def acquire(self) -> tuple[_IOStageSlot, bool]:
+        stale: list[_IOStageSlot] = []
+        poolable = False
+        reused: _IOStageSlot | None = None
+        with self.lock:
+            if not self.closed:
+                poolable = True
+                while self.idle:
+                    cand = self.idle.pop()
+                    if cand.stage is not None and not cand.stage.closed and cand.stage_size == self.stage_size:
+                        reused = cand
+                        break
+                    stale.append(cand)
+        for s in stale:
+            s.close()
+        if reused is not None:
+            return reused, True
+        return _IOStageSlot(self.stage_size), poolable
+
+    def release(self, slot: _IOStageSlot, *, poolable: bool) -> None:
+        keep = False
+        if (
+            poolable
+            and slot.stage is not None
+            and not slot.stage.closed
+            and slot.stage_size == self.stage_size
+            and (slot.stage2 is None or not slot.stage2.closed)
+        ):
+            with self.lock:
+                if not self.closed and len(self.idle) < self.max_idle:
+                    self.idle.append(slot)
+                    keep = True
+        if not keep:
+            slot.close()
+
+    def reset_after_fork(self) -> None:
+        self.lock = threading.Lock()
+        old = self.idle
+        self.idle = []
+        for slot in old:
+            # Never join parent threads in a forked child process.
+            slot.io_pool = None
+            slot.crc_pool = None
+            slot.close()
+
+
+def _drain_io_stage_pool(state: _IOStagePoolState) -> None:
+    with state.lock:
+        state.closed = True
+        slots = state.idle
+        state.idle = []
+    for slot in slots:
+        slot.close()
+
+
+def _reset_io_pools_after_fork() -> None:
+    for state in list(_ACTIVE_IO_POOL_STATES):
+        try:
+            state.reset_after_fork()
+        except Exception:
+            pass
+
+
+def _register_io_pool_state(state: _IOStagePoolState) -> None:
+    global _FORK_HOOK_REGISTERED
+    with _FORK_HOOK_LOCK:
+        _ACTIVE_IO_POOL_STATES.add(state)
+        if not _FORK_HOOK_REGISTERED and hasattr(os, "register_at_fork"):
+            try:
+                os.register_at_fork(after_in_child=_reset_io_pools_after_fork)
+            except Exception:
+                pass
+            _FORK_HOOK_REGISTERED = True
+
+
+# --- Optional zero-copy shared `MTLBuffer` -> `mx.array` `allocator::Data` bridge (`fs-lpq4` Arm A) ---
+# Modeled on `sparse_kv.py:1633` (zero MLX fork, zero runtime nanobind dependency, `NB_DOMAIN=mlx`).
+# Strictly uses `MTLResourceStorageModeShared` (`newBufferWithBytesNoCopy:` over `mmap`) so `F_NOCACHE`
+# `preadv` writes directly into the buffer backing the returned `mx.array` and CPU `zlib.crc32` can
+# verify it fail-closed (`sparse_kv.py`'s existing placement-sparse buffers are `MTLStorageModePrivate`).
+# Falls back cleanly to a single writable `mx.array` when `FAST_SILICON_CPU_ONLY=1`, on non-Apple/CPU
+# hosts, or when optional nanobind build headers are unavailable.
+
+_PFXD_ZC_SHIM_CPP: str = r"""
+#include "mlx/backend/metal/device.h"
+#include "mlx/device.h"
+
+extern "C" void* pfxd_mlx_get_mtl_device(void) {
+  auto& dev = mlx::core::metal::device(mlx::core::Device::gpu);
+  return static_cast<void*>(dev.mtl_device());
+}
+"""
+
+_PFXD_ZC_BRIDGE_MM: str = r"""
+#import <CoreFoundation/CoreFoundation.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/mman.h>
+
+extern "C" {
+void* pfxd_mlx_get_mtl_device(void);
+
+void* pfxd_alloc_shared_mtl_buffer(size_t aligned_nbytes) {
+  constexpr size_t kPage = 16384;
+  if (aligned_nbytes == 0 || (aligned_nbytes % kPage) != 0) {
+    return nullptr;
+  }
+  void* ptr = mmap(nullptr, aligned_nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (ptr == MAP_FAILED) {
+    return nullptr;
+  }
+  if ((reinterpret_cast<uintptr_t>(ptr) % kPage) != 0) {
+    munmap(ptr, aligned_nbytes);
+    return nullptr;
+  }
+  @autoreleasepool {
+    void* raw_dev = pfxd_mlx_get_mtl_device();
+    if (!raw_dev) {
+      munmap(ptr, aligned_nbytes);
+      return nullptr;
+    }
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)raw_dev;
+    id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:ptr
+                                               length:aligned_nbytes
+                                              options:MTLResourceStorageModeShared
+                                          deallocator:^(void* p, NSUInteger len) {
+                                            munmap(p, static_cast<size_t>(len));
+                                          }];
+    if (!buf) {
+      munmap(ptr, aligned_nbytes);
+      return nullptr;
+    }
+    return const_cast<void*>(CFRetain((__bridge CFTypeRef)buf));
+  }
+}
+
+void pfxd_release_mtl_buffer(void* cf_ref) {
+  if (cf_ref) {
+    CFRelease(static_cast<CFTypeRef>(cf_ref));
+  }
+}
+}  // extern "C"
+"""
+
+_PFXD_ZC_EXT_CPP: str = r"""
+#include <nanobind/nanobind.h>
+
+#include "mlx/allocator.h"
+#include "mlx/array.h"
+#include "mlx/dtype.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace mx = mlx::core;
+
+extern "C" {
+void* pfxd_alloc_shared_mtl_buffer(size_t aligned_nbytes);
+void  pfxd_release_mtl_buffer(void* cf_ref);
+}
+
+NB_MODULE(_fast_prefix_disk_zc_ext, m) {
+  m.def("alloc_shared_u8", [](uint64_t aligned_nbytes) -> mx::array {
+    constexpr uint64_t kPage = 16384;
+    if (aligned_nbytes == 0 || (aligned_nbytes % kPage) != 0) {
+      throw std::invalid_argument("alloc_shared_u8 requires positive 16 KiB-aligned size");
+    }
+    if (aligned_nbytes > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument("alloc_shared_u8 exceeds 32-bit MLX Shape dimension");
+    }
+    mx::Shape shape({static_cast<int32_t>(aligned_nbytes)});
+    void* retained = pfxd_alloc_shared_mtl_buffer(static_cast<size_t>(aligned_nbytes));
+    if (!retained) {
+      throw std::runtime_error("pfxd_alloc_shared_mtl_buffer failed");
+    }
+    bool handed_off = false;
+    try {
+      mx::allocator::Buffer buf(retained);
+      mx::allocator::Data data(buf, [retained](mx::allocator::Buffer) {
+        pfxd_release_mtl_buffer(retained);
+      });
+      handed_off = true;
+      return mx::array(std::move(data), std::move(shape), mx::uint8);
+    } catch (...) {
+      if (!handed_off) {
+        pfxd_release_mtl_buffer(retained);
+      }
+      throw;
+    }
+  });
+}
+"""
+
+_ZC_BRIDGE_LOCK = threading.Lock()
+_ZC_BRIDGE_EXT: Any | None = None
+_ZC_BRIDGE_ERR: str | None = None
+
+
+def _is_cpu_only() -> bool:
+    return os.environ.get("FAST_SILICON_CPU_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_zerocopy_disabled() -> bool:
+    return _is_cpu_only() or os.environ.get("FAST_SILICON_PREFIX_DISK_ZEROCOPY", "").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def reset_zerocopy_bridge_cache() -> None:
+    """Clear cached zero-copy `allocator::Data` bridge probe state (primarily for tests)."""
+    global _ZC_BRIDGE_EXT, _ZC_BRIDGE_ERR
+    with _ZC_BRIDGE_LOCK:
+        _ZC_BRIDGE_EXT = None
+        _ZC_BRIDGE_ERR = None
+
+
+def _load_zerocopy_bridge() -> tuple[Any | None, str]:
+    """Lazily load (or build when nanobind headers are present) the shared `MTLBuffer` -> `mx.array` bridge."""
+    global _ZC_BRIDGE_EXT, _ZC_BRIDGE_ERR
+    if _is_zerocopy_disabled():
+        return None, "disabled by environment"
+    if _ZC_BRIDGE_EXT is not None:
+        return _ZC_BRIDGE_EXT, "ok"
+    if _ZC_BRIDGE_ERR is not None:
+        return None, _ZC_BRIDGE_ERR
+
+    with _ZC_BRIDGE_LOCK:
+        if _is_zerocopy_disabled():
+            return None, "disabled by environment"
+        if _ZC_BRIDGE_EXT is not None:
+            return _ZC_BRIDGE_EXT, "ok"
+        if _ZC_BRIDGE_ERR is not None:
+            return None, _ZC_BRIDGE_ERR
+
+        import hashlib
+        import importlib.machinery
+        import importlib.util
+        import platform
+        import subprocess
+        import sysconfig
+        import tempfile
+
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            _ZC_BRIDGE_ERR = f"zero-copy MTLBuffer bridge requires macOS arm64 (found {sys.platform}/{platform.machine()})"
+            return None, _ZC_BRIDGE_ERR
+
+        try:
+            import mlx.core as mx
+        except Exception as exc:
+            _ZC_BRIDGE_ERR = f"mlx.core unavailable: {exc}"
+            return None, _ZC_BRIDGE_ERR
+
+        try:
+            if not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu):
+                _ZC_BRIDGE_ERR = "MLX Metal GPU device unavailable"
+                return None, _ZC_BRIDGE_ERR
+        except Exception as exc:
+            _ZC_BRIDGE_ERR = f"MLX Metal device check failed: {exc}"
+            return None, _ZC_BRIDGE_ERR
+
+        skv = None
+        try:
+            if __package__:
+                from . import sparse_kv as skv
+            else:
+                import fast_shared.sparse_kv as skv
+        except Exception:
+            skv = None
+
+        if skv is not None:
+            for candidate in (skv, getattr(skv, "_CACHED_EXT", None)):
+                if candidate is not None and callable(getattr(candidate, "alloc_shared_u8", None)):
+                    _ZC_BRIDGE_EXT = candidate
+                    return candidate, "ok"
+
+        mlx_core_so = Path(mx.__file__).resolve()
+        mlx_root = mlx_core_so.parent
+        mlx_inc = mlx_root / "include"
+        mlx_metal_cpp = mlx_inc / "metal_cpp"
+        mlx_lib = mlx_root / "lib"
+        if not (mlx_inc / "mlx" / "array.h").is_file() or not (mlx_lib / "libmlx.dylib").is_file():
+            _ZC_BRIDGE_ERR = "installed MLX package does not expose C++ headers or libmlx.dylib"
+            return None, _ZC_BRIDGE_ERR
+
+        abi_fn = getattr(skv, "_mlx_nanobind_abi_version", None) if skv is not None else None
+        discover_fn = getattr(skv, "_discover_nanobind_dir", None) if skv is not None else None
+        mlx_nb_ver = abi_fn(mlx_core_so) if callable(abi_fn) else None
+        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+        mlx_ver = str(getattr(mx, "__version__", "unknown"))
+
+        hasher = hashlib.sha256()
+        for part in (
+            _PFXD_ZC_SHIM_CPP,
+            _PFXD_ZC_BRIDGE_MM,
+            _PFXD_ZC_EXT_CPP,
+            mlx_ver,
+            str(mlx_lib),
+            sys.version,
+            str(mlx_nb_ver),
+            ext_suffix,
+        ):
+            hasher.update(part.encode("utf-8"))
+            hasher.update(b"\0")
+        build_key = hasher.hexdigest()[:16]
+
+        env_cache = os.environ.get("FAST_SILICON_PREFIX_DISK_CACHE_DIR", "").strip()
+        cache_root = Path(env_cache).expanduser() if env_cache else (Path.home() / ".cache" / "fast-silicon" / "prefix_disk_zc")
+        cache_dir = cache_root / f"build_{build_key}"
+        so_path = cache_dir / f"_fast_prefix_disk_zc_ext{ext_suffix}"
+
+        if not so_path.is_file():
+            nb_dir = None
+            mismatched_abis: list[int] = []
+            if callable(discover_fn):
+                nb_dir, mismatched_abis = discover_fn(target_abi=mlx_nb_ver)
+            if nb_dir is None:
+                if mismatched_abis:
+                    _ZC_BRIDGE_ERR = (
+                        f"nanobind ABI mismatch: mlx.core uses internals v{mlx_nb_ver}, "
+                        f"discovered headers only had v{sorted(set(mismatched_abis))}"
+                    )
+                else:
+                    _ZC_BRIDGE_ERR = (
+                        "nanobind build headers not found; falling back to single-allocation writable mx.array"
+                    )
+                return None, _ZC_BRIDGE_ERR
+
+            try:
+                py_inc = sysconfig.get_path("include")
+                nb_inc = nb_dir / "include"
+                nb_robin = nb_dir / "ext" / "robin_map" / "include"
+                nb_src = nb_dir / "src" / "nb_combined.cpp"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=str(cache_dir), prefix="tmp_build_") as tmp_s:
+                    tmp_dir = Path(tmp_s)
+                    (tmp_dir / "pfxd_zc_shim.cpp").write_text(_PFXD_ZC_SHIM_CPP, encoding="utf-8")
+                    (tmp_dir / "pfxd_zc_bridge.mm").write_text(_PFXD_ZC_BRIDGE_MM, encoding="utf-8")
+                    (tmp_dir / "_fast_prefix_disk_zc_ext.cpp").write_text(_PFXD_ZC_EXT_CPP, encoding="utf-8")
+                    cmds = [
+                        [
+                            "clang++",
+                            "-std=c++20",
+                            "-O2",
+                            "-fPIC",
+                            "-c",
+                            str(tmp_dir / "pfxd_zc_shim.cpp"),
+                            f"-I{mlx_inc}",
+                            f"-I{mlx_metal_cpp}",
+                            "-o",
+                            str(tmp_dir / "pfxd_zc_shim.o"),
+                        ],
+                        [
+                            "clang++",
+                            "-std=c++20",
+                            "-O2",
+                            "-fPIC",
+                            "-fobjc-arc",
+                            "-ObjC++",
+                            "-c",
+                            str(tmp_dir / "pfxd_zc_bridge.mm"),
+                            "-o",
+                            str(tmp_dir / "pfxd_zc_bridge.o"),
+                        ],
+                        [
+                            "clang++",
+                            "-std=c++20",
+                            "-O2",
+                            "-fPIC",
+                            "-fvisibility=hidden",
+                            "-DNB_DOMAIN=mlx",
+                            "-DNB_STATIC",
+                            "-c",
+                            str(nb_src),
+                            f"-I{nb_inc}",
+                            f"-I{nb_robin}",
+                            f"-I{py_inc}",
+                            "-o",
+                            str(tmp_dir / "nb_combined.o"),
+                        ],
+                        [
+                            "clang++",
+                            "-std=c++20",
+                            "-O2",
+                            "-fPIC",
+                            "-fvisibility=hidden",
+                            "-DNB_DOMAIN=mlx",
+                            "-DNB_STATIC",
+                            "-c",
+                            str(tmp_dir / "_fast_prefix_disk_zc_ext.cpp"),
+                            f"-I{nb_inc}",
+                            f"-I{nb_robin}",
+                            f"-I{py_inc}",
+                            f"-I{mlx_inc}",
+                            "-o",
+                            str(tmp_dir / "_fast_prefix_disk_zc_ext.o"),
+                        ],
+                        [
+                            "clang++",
+                            "-bundle",
+                            "-undefined",
+                            "dynamic_lookup",
+                            str(tmp_dir / "_fast_prefix_disk_zc_ext.o"),
+                            str(tmp_dir / "nb_combined.o"),
+                            str(tmp_dir / "pfxd_zc_shim.o"),
+                            str(tmp_dir / "pfxd_zc_bridge.o"),
+                            f"-L{mlx_lib}",
+                            "-lmlx",
+                            f"-Wl,-rpath,{mlx_lib}",
+                            "-framework",
+                            "Metal",
+                            "-framework",
+                            "Foundation",
+                            "-framework",
+                            "CoreFoundation",
+                            "-o",
+                            str(tmp_dir / so_path.name),
+                        ],
+                    ]
+                    for cmd in cmds:
+                        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                        if proc.returncode != 0:
+                            err_tail = (proc.stderr or proc.stdout or "").strip()[-800:]
+                            _ZC_BRIDGE_ERR = f"native prefix_disk zero-copy bridge build failed: {err_tail}"
+                            return None, _ZC_BRIDGE_ERR
+                    os.replace(tmp_dir / so_path.name, so_path)
+            except Exception as exc:
+                _ZC_BRIDGE_ERR = f"native prefix_disk zero-copy bridge build error: {exc}"
+                return None, _ZC_BRIDGE_ERR
+
+        try:
+            loader = importlib.machinery.ExtensionFileLoader("_fast_prefix_disk_zc_ext", str(so_path))
+            spec = importlib.util.spec_from_loader("_fast_prefix_disk_zc_ext", loader)
+            if spec is None:
+                _ZC_BRIDGE_ERR = f"failed to create module spec for {so_path}"
+                return None, _ZC_BRIDGE_ERR
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+        except Exception as exc:
+            _ZC_BRIDGE_ERR = f"failed to load _fast_prefix_disk_zc_ext: {exc}"
+            return None, _ZC_BRIDGE_ERR
+
+        if not callable(getattr(mod, "alloc_shared_u8", None)):
+            _ZC_BRIDGE_ERR = "_fast_prefix_disk_zc_ext missing alloc_shared_u8"
+            return None, _ZC_BRIDGE_ERR
+        _ZC_BRIDGE_EXT = mod
+        return mod, "ok"
+
+
+def _buffer_is_page_aligned(mv: memoryview) -> bool:
+    if mv.nbytes <= 0:
+        return True
+    import ctypes
+
+    try:
+        c_byte = ctypes.c_char.from_buffer(mv)
+        addr = ctypes.addressof(c_byte)
+        del c_byte
+        return (addr % PAGE_ALIGN) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _alloc_destination_mx_u8(alloc_nbytes: int, *, allow_bridge: bool) -> tuple[Any, memoryview, bool] | None:
+    """Allocate a single writable `mx.uint8` buffer (optional shared `MTLBuffer` bridge or fallback `mx.array`)."""
+    import mlx.core as mx
+
+    if allow_bridge and alloc_nbytes > 0 and (alloc_nbytes % PAGE_ALIGN) == 0 and alloc_nbytes <= 0x7FFFFFFF:
+        bridge, _ = _load_zerocopy_bridge()
+        if bridge is not None:
+            try:
+                arr = bridge.alloc_shared_u8(alloc_nbytes)
+                if _is_mlx_array(arr) and int(arr.nbytes) >= alloc_nbytes and _mlx_dtype_to_name(arr.dtype) == "uint8":
+                    mv = memoryview(arr)
+                    if not mv.readonly:
+                        return arr, mv, True
+                    mv.release()
+            except Exception:
+                pass
+
+    arr = mx.empty((alloc_nbytes,), dtype=mx.uint8) if hasattr(mx, "empty") else mx.zeros((alloc_nbytes,), dtype=mx.uint8)
+    mx.eval(arr)  # guard: allow-eval
+    mv = memoryview(arr)
+    if mv.readonly:
+        mv.release()
+        return None
+    return arr, mv, False
+
+
+class _SpanningMxTarget:
+    """Single-allocation destination `mx.array` for a spanning raw MLX blob (zero `bytearray` double-copy)."""
+
+    __slots__ = ("base_mv", "data_mv", "direct_eligible", "dtype", "lead_pad", "raw_u8", "spec", "used_bridge")
+
+    def __init__(
+        self,
+        spec: _ReadBlobSpec,
+        *,
+        dtype: Any,
+        raw_u8: Any,
+        base_mv: memoryview,
+        lead_pad: int,
+        direct_eligible: bool,
+        used_bridge: bool,
+    ) -> None:
+        self.spec = spec
+        self.dtype = dtype
+        self.raw_u8 = raw_u8
+        self.base_mv: memoryview | None = base_mv
+        self.data_mv: memoryview | None = base_mv[lead_pad : lead_pad + spec.nbytes]
+        self.lead_pad = lead_pad
+        self.direct_eligible = direct_eligible
+        self.used_bridge = used_bridge
+
+    def close_views(self) -> None:
+        dmv = self.data_mv
+        self.data_mv = None
+        if dmv is not None:
+            dmv.release()
+        bmv = self.base_mv
+        self.base_mv = None
+        if bmv is not None:
+            bmv.release()
+
+    def finalize(self) -> Any:
+        self.close_views()
+        raw = self.raw_u8
+        self.raw_u8 = None
+        start = self.lead_pad
+        return raw[start : start + self.spec.nbytes].view(self.dtype).reshape(self.spec.shape)
+
+
+class _SpanningNpTarget:
+    """Single-allocation destination `np.ndarray` for a spanning raw NumPy blob (zero `bytearray` copy)."""
+
+    __slots__ = ("base_mv", "dtype", "raw_u8", "spec")
+
+    def __init__(self, spec: _ReadBlobSpec, *, dtype: Any, raw_u8: Any, base_mv: memoryview) -> None:
+        self.spec = spec
+        self.dtype = dtype
+        self.raw_u8 = raw_u8
+        self.base_mv: memoryview | None = base_mv
+
+    def close_views(self) -> None:
+        bmv = self.base_mv
+        self.base_mv = None
+        if bmv is not None:
+            bmv.release()
+
+    def finalize(self) -> Any:
+        self.close_views()
+        raw = self.raw_u8
+        self.raw_u8 = None
+        return raw.view(self.dtype).reshape(self.spec.shape)
+
+
+def _alloc_spanning_mx_target(
+    spec: _ReadBlobSpec,
+    *,
+    stage_size: int,
+    want_direct: bool,
+    decode_stats: dict[str, int] | None = None,
+) -> _SpanningMxTarget | None:
+    dt = _name_to_mlx_dtype(spec.dtype)
+    _validate_mx_shape_bytes(spec.shape, int(dt.size), spec.nbytes)
+    elem_align = max(int(dt.size), BLOB_ALIGN)
+    can_lead_pad = want_direct and (spec.offset % elem_align) == 0
+    lead_pad = (spec.offset % PAGE_ALIGN) if can_lead_pad else 0
+    need_page_align = want_direct or (stage_size > 0 and spec.nbytes > stage_size) or spec.nbytes >= PAGE_ALIGN
+    alloc_n = _align_up(lead_pad + spec.nbytes, PAGE_ALIGN) if need_page_align else (lead_pad + spec.nbytes)
+    allow_bridge = (not _is_zerocopy_disabled()) and need_page_align and (alloc_n % PAGE_ALIGN) == 0
+    allocated = _alloc_destination_mx_u8(alloc_n, allow_bridge=allow_bridge)
+    if allocated is None:
+        return None
+    raw_u8, base_mv, used_bridge = allocated
+    try:
+        direct_ok = can_lead_pad and (lead_pad == (spec.offset % PAGE_ALIGN)) and _buffer_is_page_aligned(base_mv)
+        target = _SpanningMxTarget(
+            spec,
+            dtype=dt,
+            raw_u8=raw_u8,
+            base_mv=base_mv,
+            lead_pad=lead_pad,
+            direct_eligible=direct_ok,
+            used_bridge=used_bridge,
+        )
+    except Exception:
+        base_mv.release()
+        raise
+    if decode_stats is not None:
+        decode_stats["spanning_mx_blobs"] = decode_stats.get("spanning_mx_blobs", 0) + 1
+        if used_bridge:
+            decode_stats["zerocopy_allocs"] = decode_stats.get("zerocopy_allocs", 0) + 1
+    return target
+
+
+def _alloc_spanning_np_target(spec: _ReadBlobSpec) -> _SpanningNpTarget:
+    import numpy as np
+
+    dt = np.dtype(spec.dtype)
+    expected = int(dt.itemsize)
+    for d in spec.shape:
+        if d < 0:
+            raise ValueError("Negative dimension in ndarray shape")
+        expected *= d
+    if expected != spec.nbytes:
+        raise ValueError(f"ndarray byte-length mismatch: expected {expected}, got {spec.nbytes}")
+    raw_u8 = np.empty((spec.nbytes,), dtype=np.uint8)
+    return _SpanningNpTarget(spec, dtype=dt, raw_u8=raw_u8, base_mv=memoryview(raw_u8))
+
+
+def _upd_crc_mv(sub_mv: memoryview, crc_state: list[int]) -> int:
+    c = zlib.crc32(sub_mv, crc_state[0]) & 0xFFFFFFFF
+    crc_state[0] = c
+    return c
 
 
 def _is_mlx_array(obj: Any) -> bool:
@@ -1615,26 +2322,53 @@ def _decode_window_blobs(
     win_len: int,
     non_empty: list[_ReadBlobSpec],
     spec_i: int,
-    active_span: list[tuple[_ReadBlobSpec, bytearray, int]],
+    active_span: list[tuple[_ReadBlobSpec, Any, int]],
     decoded: list[Any],
     mx_out: list[Any],
     loomkv_scratch: list[Any],
     decode_stats: dict[str, int],
-) -> tuple[int, list[tuple[_ReadBlobSpec, bytearray, int]]]:
+    *,
+    stage_size: int = 0,
+    spanning_targets: dict[int, _SpanningMxTarget] | None = None,
+    completed_targets: list[Any] | None = None,
+    all_targets: list[Any] | None = None,
+) -> tuple[int, list[tuple[_ReadBlobSpec, Any, int]]]:
     """Decode all blobs falling in `[pos, pos + win_len)` using contiguous MLX slabs + pipelined LoomKV NEON."""
     win_end = pos + win_len
 
     # 1. Continue any blobs spanning from previous window
-    still_active: list[tuple[_ReadBlobSpec, bytearray, int]] = []
+    still_active: list[tuple[_ReadBlobSpec, Any, int]] = []
     for sp, acc, filled in active_span:
         rem = sp.nbytes - filled
         take = min(rem, win_len)
-        acc[filled : filled + take] = win_mv[:take]
+        src_mv = win_mv[:take]
+        try:
+            if isinstance(acc, _SpanningMxTarget):
+                assert acc.data_mv is not None
+                acc.data_mv[filled : filled + take] = src_mv
+            elif isinstance(acc, _SpanningNpTarget):
+                assert acc.base_mv is not None
+                acc.base_mv[filled : filled + take] = src_mv
+            else:
+                acc[filled : filled + take] = src_mv
+        finally:
+            src_mv.release()
         filled += take
         if filled >= sp.nbytes:
-            decoded[sp.idx] = _decode_blob_from_buffer(
-                sp, acc, mx_out, loomkv_scratch=loomkv_scratch, decode_stats=decode_stats
-            )
+            if isinstance(acc, (_SpanningMxTarget, _SpanningNpTarget)):
+                if completed_targets is not None:
+                    completed_targets.append(acc)
+                else:
+                    arr = acc.finalize()
+                    decoded[sp.idx] = arr
+                    if isinstance(acc, _SpanningMxTarget):
+                        mx_out.append(arr)
+            elif sp.kind == "bytearray":
+                decoded[sp.idx] = acc
+            else:
+                decoded[sp.idx] = _decode_blob_from_buffer(
+                    sp, acc, mx_out, loomkv_scratch=loomkv_scratch, decode_stats=decode_stats
+                )
         else:
             still_active.append((sp, acc, filled))
 
@@ -1691,10 +2425,38 @@ def _decode_window_blobs(
                 finally:
                     sub_mv.release()
         else:
-            acc = bytearray(sp.nbytes)
             take = win_len - rel
-            acc[:take] = win_mv[rel:win_len]
-            still_active.append((sp, acc, take))
+            src_mv = win_mv[rel:win_len]
+            try:
+                if sp.kind == "mx" and sp.codec == "none":
+                    target = spanning_targets.get(sp.idx) if spanning_targets is not None else None
+                    if target is None:
+                        target = _alloc_spanning_mx_target(
+                            sp, stage_size=stage_size, want_direct=False, decode_stats=decode_stats
+                        )
+                        if target is not None and all_targets is not None:
+                            all_targets.append(target)
+                    if target is not None:
+                        assert target.data_mv is not None
+                        target.data_mv[:take] = src_mv
+                        still_active.append((sp, target, take))
+                    else:
+                        acc_b = bytearray(sp.nbytes)
+                        acc_b[:take] = src_mv
+                        still_active.append((sp, acc_b, take))
+                elif sp.kind == "np":
+                    np_target = _alloc_spanning_np_target(sp)
+                    if all_targets is not None:
+                        all_targets.append(np_target)
+                    assert np_target.base_mv is not None
+                    np_target.base_mv[:take] = src_mv
+                    still_active.append((sp, np_target, take))
+                else:
+                    acc_b = bytearray(sp.nbytes)
+                    acc_b[:take] = src_mv
+                    still_active.append((sp, acc_b, take))
+            finally:
+                src_mv.release()
         spec_i += 1
 
     # 3. Single contiguous MLX slab copy for all raw MLX tensors inside this window (64-byte aligned offsets)
@@ -1856,6 +2618,44 @@ def _decode_window_blobs(
     return spec_i, still_active
 
 
+def _plan_direct_spanning_windows(
+    non_empty: list[_ReadBlobSpec],
+    *,
+    stage_size: int,
+    aligned_total: int,
+    n_wins: int,
+) -> dict[int, _ReadBlobSpec]:
+    """Map full aligned window indices strictly enclosed by a disjoint raw `mx` blob `> stage_size` to that spec."""
+    win_direct: dict[int, _ReadBlobSpec] = {}
+    count = len(non_empty)
+    prev_end = 0
+    for i, sp in enumerate(non_empty):
+        sp_end = sp.offset + sp.nbytes
+        disjoint_prev = sp.offset >= prev_end
+        disjoint_next = (i + 1 >= count) or (sp_end <= non_empty[i + 1].offset)
+        if sp_end > prev_end:
+            prev_end = sp_end
+        if (
+            disjoint_prev
+            and disjoint_next
+            and sp.kind == "mx"
+            and sp.codec == "none"
+            and sp.nbytes > stage_size
+            and (sp.offset % BLOB_ALIGN) == 0
+        ):
+            first_w = (sp.offset + stage_size - 1) // stage_size
+            for w in range(first_w, n_wins):
+                w_pos = w * stage_size
+                if w_pos >= sp_end:
+                    break
+                w_end = min(w_pos + stage_size, aligned_total)
+                if sp.offset <= w_pos and w_end <= sp_end:
+                    win_direct[w] = sp
+                else:
+                    break
+    return win_direct
+
+
 def _stream_read_section(
     fd: int,
     file_off: int,
@@ -1866,12 +2666,16 @@ def _stream_read_section(
     stage_size: int,
     mx_out: list[Any],
     decode_stats: dict[str, int] | None = None,
+    *,
+    pipeline_slot: _IOStageSlot | None = None,
 ) -> tuple[list[Any], int]:
     """Stream-read section with 16 KiB-aligned `F_NOCACHE` `preadv`, verify CRC32, and decode blobs.
 
-    For multi-window sections (`> stage_size`), overlaps NVMe `preadv`, sequential `zlib.crc32`,
-    and single-slab `mx.array` materialization / LoomKV NEON decode across 2 page-aligned `mmap`
-    buffers (`<= 16 MiB`).
+    For multi-window sections (`> stage_size`), reuses `pipeline_slot`'s persistent `stage2` +
+    `io_pool` + `crc_pool` (when supplied), overlaps sequential `stage_size` `F_NOCACHE` `preadv`,
+    pipelined `zlib.crc32`, and decode, bypasses `bytearray` double-copy for spanning raw blobs,
+    and reads interior full windows of large raw `mx` blobs (`> stage_size`) directly into a
+    single 16 KiB-aligned destination `mx.array` (or shared `MTLBuffer` `allocator::Data` bridge).
     """
     specs: list[_ReadBlobSpec] = []
     _collect_read_blobs(schema, specs)
@@ -1900,7 +2704,9 @@ def _stream_read_section(
     aligned_total = _align_up(section_len, PAGE_ALIGN)
     crc = 0
     spec_i = 0
-    active_span: list[tuple[_ReadBlobSpec, bytearray, int]] = []
+    active_span: list[tuple[_ReadBlobSpec, Any, int]] = []
+    completed_targets: list[Any] = []
+    all_targets: list[Any] = []
 
     if aligned_total <= stage_size:
         # Fast synchronous single-window path (zero thread overhead for <= 8 MiB sections).
@@ -1910,58 +2716,178 @@ def _stream_read_section(
         stage_mv = memoryview(stage)
         win_mv = stage_mv[:aligned_total]
         try:
-            crc = zlib.crc32(stage_mv[:section_len], 0) & 0xFFFFFFFF
+            crc_mv = stage_mv[:section_len]
+            try:
+                crc = zlib.crc32(crc_mv, 0) & 0xFFFFFFFF
+            finally:
+                crc_mv.release()
             spec_i, active_span = _decode_window_blobs(
-                win_mv, 0, aligned_total, non_empty, spec_i, active_span, decoded, mx_out, loomkv_scratch, stats
+                win_mv,
+                0,
+                aligned_total,
+                non_empty,
+                spec_i,
+                active_span,
+                decoded,
+                mx_out,
+                loomkv_scratch,
+                stats,
+                stage_size=stage_size,
             )
         finally:
             win_mv.release()
             stage_mv.release()
     else:
-        # Double-buffered 3-way pipeline: io_pool(preadv) || crc_pool(crc32) || main(slab mx.array / LoomKV NEON).
-        stage2 = mmap.mmap(-1, stage_size)
-        bufs = (stage, stage2)
-        mvs = (memoryview(stage), memoryview(stage2))
-        crc_state = [0]
+        # Double-buffered 3-way pipeline: io_pool(preadv) || crc_pool(crc32) || main(decode / direct-window).
+        owns_pipeline = pipeline_slot is None or pipeline_slot.stage_size != stage_size
+        stage2: mmap.mmap | None = None
+        io_pool: ThreadPoolExecutor | None = None
+        crc_pool: ThreadPoolExecutor | None = None
+        if not owns_pipeline and pipeline_slot is not None:
+            stage2, io_pool, crc_pool = pipeline_slot.ensure_pipeline()
+        else:
+            stage2 = mmap.mmap(-1, stage_size)
 
-        def _upd_crc(buf_idx: int, valid_n: int) -> int:
-            sub = mvs[buf_idx][:valid_n]
-            try:
-                c = zlib.crc32(sub, crc_state[0]) & 0xFFFFFFFF
-                crc_state[0] = c
-                return c
-            finally:
-                sub.release()
-
-        n_wins = (aligned_total + stage_size - 1) // stage_size
+        mvs: tuple[memoryview, memoryview] | None = None
         fut_io = None
-        fut_crc = None
+        inflight_io_mv: memoryview | None = None
+        active_crc_mv: memoryview | None = None
+        pending_crc: deque[tuple[Any, memoryview | None]] = deque()
+        slot_crc_fut: list[Any] = [None, None]
+        spanning_targets: dict[int, _SpanningMxTarget] = {}
+        direct_fallback_idxs: set[int] = set()
+        crc_state = [0]
+        n_wins = (aligned_total + stage_size - 1) // stage_size
+        win_direct = _plan_direct_spanning_windows(
+            non_empty, stage_size=stage_size, aligned_total=aligned_total, n_wins=n_wins
+        )
+
+        def _get_or_alloc_direct_target(sp: _ReadBlobSpec) -> _SpanningMxTarget | None:
+            if sp.idx in direct_fallback_idxs:
+                return None
+            existing = spanning_targets.get(sp.idx)
+            if existing is not None:
+                return existing if existing.direct_eligible else None
+            target = _alloc_spanning_mx_target(sp, stage_size=stage_size, want_direct=True, decode_stats=stats)
+            if target is None:
+                direct_fallback_idxs.add(sp.idx)
+                return None
+            spanning_targets[sp.idx] = target
+            all_targets.append(target)
+            if not target.direct_eligible:
+                return None
+            return target
+
+        def _drain_done_crc() -> None:
+            while pending_crc and pending_crc[0][0].done():
+                df, dmv = pending_crc.popleft()
+                try:
+                    df.result()
+                finally:
+                    if dmv is not None:
+                        dmv.release()
+
         try:
-            with ThreadPoolExecutor(max_workers=1) as io_pool, ThreadPoolExecutor(max_workers=1) as crc_pool:
-                w0 = min(stage_size, aligned_total)
-                fut_io = io_pool.submit(_DEFAULT_IO_BACKEND.read_aligned, fd, bufs[0], w0, file_off)
-                for idx in range(n_wins):
-                    cur_slot = idx & 1
-                    pos = idx * stage_size
-                    win_len = min(stage_size, aligned_total - pos)
-                    got = fut_io.result()
-                    fut_io = None
-                    if got != win_len:
-                        raise EOFError(f"Truncated section read: expected {win_len}, got {got}")
-                    # Ensure previous CRC on nxt_slot completed before scheduling next NVMe write into nxt_slot.
-                    if fut_crc is not None:
-                        fut_crc.result()
-                        fut_crc = None
-                    if idx + 1 < n_wins:
-                        nxt_slot = (idx + 1) & 1
-                        nxt_pos = (idx + 1) * stage_size
-                        nxt_len = min(stage_size, aligned_total - nxt_pos)
-                        fut_io = io_pool.submit(
-                            _DEFAULT_IO_BACKEND.read_aligned, fd, bufs[nxt_slot], nxt_len, file_off + nxt_pos
-                        )
-                    valid_len = max(0, min(section_len - pos, win_len))
+            assert stage2 is not None
+            bufs = (stage, stage2)
+            mvs = (memoryview(stage), memoryview(stage2))
+            if owns_pipeline:
+                io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pfxd_io")
+                crc_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pfxd_crc")
+            assert io_pool is not None and crc_pool is not None
+
+            def _schedule_window(w_idx: int) -> tuple[Any, _ReadBlobSpec | None, _SpanningMxTarget | None, memoryview | None]:
+                w_pos = w_idx * stage_size
+                w_len = min(stage_size, aligned_total - w_pos)
+                d_sp = win_direct.get(w_idx)
+                if d_sp is not None:
+                    d_target = _get_or_alloc_direct_target(d_sp)
+                    if d_target is not None and d_target.base_mv is not None:
+                        dst_off = d_target.lead_pad + (w_pos - d_sp.offset)
+                        dmv = d_target.base_mv[dst_off : dst_off + w_len]
+                        try:
+                            fut = io_pool.submit(_DEFAULT_IO_BACKEND.read_aligned, fd, dmv, w_len, file_off + w_pos)
+                        except Exception:
+                            dmv.release()
+                            raise
+                        stats["spanning_direct_windows"] = stats.get("spanning_direct_windows", 0) + 1
+                        return fut, d_sp, d_target, dmv
+                s_idx = w_idx & 1
+                prev_crc = slot_crc_fut[s_idx]
+                if prev_crc is not None:
+                    prev_crc.result()
+                    slot_crc_fut[s_idx] = None
+                    _drain_done_crc()
+                fut = io_pool.submit(_DEFAULT_IO_BACKEND.read_aligned, fd, bufs[s_idx], w_len, file_off + w_pos)
+                return fut, None, None, None
+
+            fut_io, cur_d_sp, cur_d_target, inflight_io_mv = _schedule_window(0)
+            for idx in range(n_wins):
+                cur_slot = idx & 1
+                pos = idx * stage_size
+                win_len = min(stage_size, aligned_total - pos)
+                got = fut_io.result()
+                fut_io = None
+                done_dmv = inflight_io_mv
+                inflight_io_mv = None
+                done_d_sp = cur_d_sp
+                done_d_target = cur_d_target
+                cur_d_sp = None
+                cur_d_target = None
+                active_crc_mv = done_dmv
+                if got != win_len:
+                    raise EOFError(f"Truncated section read: expected {win_len}, got {got}")
+
+                if idx + 1 < n_wins:
+                    fut_io, cur_d_sp, cur_d_target, inflight_io_mv = _schedule_window(idx + 1)
+
+                valid_len = max(0, min(section_len - pos, win_len))
+                if done_d_target is not None and done_d_sp is not None:
+                    assert done_dmv is not None
+                    if valid_len == win_len:
+                        crc_sub = done_dmv
+                        cfut = crc_pool.submit(_upd_crc_mv, crc_sub, crc_state)
+                        pending_crc.append((cfut, crc_sub))
+                        active_crc_mv = None
+                    elif valid_len > 0:
+                        crc_sub = done_dmv[:valid_len]
+                        try:
+                            cfut = crc_pool.submit(_upd_crc_mv, crc_sub, crc_state)
+                            pending_crc.append((cfut, crc_sub))
+                        except Exception:
+                            crc_sub.release()
+                            raise
+                        done_dmv.release()
+                        active_crc_mv = None
+                    else:
+                        done_dmv.release()
+                        active_crc_mv = None
+
+                    # Advance spanning state without copying (bytes were read directly into `done_d_target`).
+                    if done_d_sp.offset == pos:
+                        if spec_i >= len(non_empty) or non_empty[spec_i].idx != done_d_sp.idx:
+                            raise ValueError("Direct spanning blob order mismatch")
+                        spec_i += 1
+                        new_filled = win_len
+                    else:
+                        if len(active_span) != 1 or active_span[0][0].idx != done_d_sp.idx:
+                            raise ValueError("Direct spanning blob active-span mismatch")
+                        _, _, prev_filled = active_span.pop()
+                        if prev_filled != pos - done_d_sp.offset:
+                            raise ValueError("Direct spanning blob offset continuity mismatch")
+                        new_filled = prev_filled + win_len
+                    if new_filled >= done_d_sp.nbytes:
+                        completed_targets.append(done_d_target)
+                    else:
+                        active_span.append((done_d_sp, done_d_target, new_filled))
+                else:
                     if valid_len > 0:
-                        fut_crc = crc_pool.submit(_upd_crc, cur_slot, valid_len)
+                        crc_sub = mvs[cur_slot][:valid_len]
+                        active_crc_mv = crc_sub
+                        cfut = crc_pool.submit(_upd_crc_mv, crc_sub, crc_state)
+                        pending_crc.append((cfut, crc_sub))
+                        slot_crc_fut[cur_slot] = cfut
+                        active_crc_mv = None
                     win_mv = mvs[cur_slot][:win_len]
                     try:
                         spec_i, active_span = _decode_window_blobs(
@@ -1975,32 +2901,84 @@ def _stream_read_section(
                             mx_out,
                             loomkv_scratch,
                             stats,
+                            stage_size=stage_size,
+                            spanning_targets=spanning_targets,
+                            completed_targets=completed_targets,
+                            all_targets=all_targets,
                         )
                     finally:
                         win_mv.release()
-                if fut_crc is not None:
-                    fut_crc.result()
-                    fut_crc = None
-                crc = crc_state[0]
+                _drain_done_crc()
+
+            while pending_crc:
+                df, dmv = pending_crc.popleft()
+                try:
+                    df.result()
+                finally:
+                    if dmv is not None:
+                        dmv.release()
+            crc = crc_state[0]
         finally:
             if fut_io is not None:
                 try:
                     fut_io.result()
                 except Exception:
                     pass
-            if fut_crc is not None:
+            while pending_crc:
+                df, dmv = pending_crc.popleft()
                 try:
-                    fut_crc.result()
+                    df.result()
                 except Exception:
                     pass
-            for mv in mvs:
-                mv.release()
-            stage2.close()
+                if dmv is not None:
+                    try:
+                        dmv.release()
+                    except Exception:
+                        pass
+            if active_crc_mv is not None:
+                try:
+                    active_crc_mv.release()
+                except Exception:
+                    pass
+            if inflight_io_mv is not None:
+                try:
+                    inflight_io_mv.release()
+                except Exception:
+                    pass
+            for t in all_targets:
+                try:
+                    t.close_views()
+                except Exception:
+                    pass
+            if mvs is not None:
+                for mv in mvs:
+                    try:
+                        mv.release()
+                    except Exception:
+                        pass
+            if owns_pipeline:
+                if io_pool is not None:
+                    try:
+                        io_pool.shutdown(wait=True, cancel_futures=True)
+                    except Exception:
+                        pass
+                if crc_pool is not None:
+                    try:
+                        crc_pool.shutdown(wait=True, cancel_futures=True)
+                    except Exception:
+                        pass
+                if stage2 is not None and not stage2.closed:
+                    stage2.close()
 
     if active_span or spec_i != len(non_empty):
         raise ValueError("Incomplete blob decode across section")
     if (crc & 0xFFFFFFFF) != (expected_crc32 & 0xFFFFFFFF):
         raise ValueError(f"CRC32 mismatch: computed {crc:#010x}, expected {expected_crc32:#010x}")
+    for target in completed_targets:
+        arr = target.finalize()
+        decoded[target.spec.idx] = arr
+        if isinstance(target, _SpanningMxTarget):
+            mx_out.append(arr)
     return decoded, aligned_total
 
 
@@ -2197,6 +3175,13 @@ class PrefixDiskStore:
         self.statetier_raw_bytes: int = 0
         self.statetier_compressed_bytes: int = 0
         self.statetier_bytes_saved: int = 0
+        self.spanning_mx_blobs: int = 0
+        self.spanning_direct_windows: int = 0
+        self.zerocopy_allocs: int = 0
+
+        self._io_pool_state = _IOStagePoolState(self.io_chunk_bytes)
+        _register_io_pool_state(self._io_pool_state)
+        self._io_pool_finalizer = weakref.finalize(self, _drain_io_stage_pool, self._io_pool_state)
 
         if self._available():
             try:
@@ -2214,8 +3199,35 @@ class PrefixDiskStore:
     def _snapshot_path(self, key: str) -> Path:
         return self.root_dir / f"{_validate_key(key)}{SNAPSHOT_EXT}"
 
+    @property
+    def closed(self) -> bool:
+        """Return True after `close()` has drained persistent staging buffers and worker pools."""
+        return self._io_pool_state.closed
+
+    def close(self) -> None:
+        """Release persistent staging `mmap` buffers and I/O/CRC thread pools (idempotent)."""
+        fin = getattr(self, "_io_pool_finalizer", None)
+        if fin is not None:
+            fin()
+        else:
+            state = getattr(self, "_io_pool_state", None)
+            if state is not None:
+                _drain_io_stage_pool(state)
+
+    def __enter__(self) -> PrefixDiskStore:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _read_header_from_fd(
-        self, fd: int, path: Path
+        self, fd: int, path: Path, *, stage: mmap.mmap | None = None
     ) -> tuple[DiskEntryMeta, dict[str, Any], tuple[int, int, int, int, int, int]]:
         """Verify preamble + header CRC32 + file length on an already-opened `F_NOCACHE` fd."""
         st = os.fstat(fd)
@@ -2223,12 +3235,17 @@ class PrefixDiskStore:
         if fsize < PAGE_ALIGN or (fsize % PAGE_ALIGN) != 0:
             raise ValueError(f"Unaligned or truncated file size: {fsize}")
 
-        stage = mmap.mmap(-1, PAGE_ALIGN)
+        if stage is not None and not stage.closed and len(stage) >= PAGE_ALIGN:
+            buf = stage
+            owns_buf = False
+        else:
+            buf = mmap.mmap(-1, PAGE_ALIGN)
+            owns_buf = True
         try:
-            got = _DEFAULT_IO_BACKEND.read_aligned(fd, stage, PAGE_ALIGN, 0)
+            got = _DEFAULT_IO_BACKEND.read_aligned(fd, buf, PAGE_ALIGN, 0)
             if got != PAGE_ALIGN:
                 raise EOFError("Truncated header page")
-            preamble = stage[:_PREAMBLE_SIZE]
+            preamble = buf[:_PREAMBLE_SIZE]
             (
                 magic,
                 version,
@@ -2250,17 +3267,21 @@ class PrefixDiskStore:
             if hdr_aligned > fsize:
                 raise ValueError("Header extends past EOF")
             if hdr_aligned == PAGE_ALIGN:
-                hdr_json_bytes = stage[_PREAMBLE_SIZE : _PREAMBLE_SIZE + hdr_json_len]
+                hdr_json_bytes = buf[_PREAMBLE_SIZE : _PREAMBLE_SIZE + hdr_json_len]
             else:
-                stage.close()
-                stage = mmap.mmap(-1, hdr_aligned)
-                got2 = _DEFAULT_IO_BACKEND.read_aligned(fd, stage, hdr_aligned, 0)
+                if hdr_aligned > len(buf):
+                    if owns_buf:
+                        buf.close()
+                    buf = mmap.mmap(-1, hdr_aligned)
+                    owns_buf = True
+                got2 = _DEFAULT_IO_BACKEND.read_aligned(fd, buf, hdr_aligned, 0)
                 if got2 != hdr_aligned:
                     raise EOFError("Truncated multi-page header")
-                preamble = stage[:_PREAMBLE_SIZE]
-                hdr_json_bytes = stage[_PREAMBLE_SIZE : _PREAMBLE_SIZE + hdr_json_len]
+                preamble = buf[:_PREAMBLE_SIZE]
+                hdr_json_bytes = buf[_PREAMBLE_SIZE : _PREAMBLE_SIZE + hdr_json_len]
         finally:
-            stage.close()
+            if owns_buf:
+                buf.close()
 
         calc_hdr_crc = zlib.crc32(preamble[: _PREAMBLE_SIZE - 4]) & 0xFFFFFFFF
         calc_hdr_crc = zlib.crc32(hdr_json_bytes, calc_hdr_crc) & 0xFFFFFFFF
@@ -2316,12 +3337,14 @@ class PrefixDiskStore:
             raise ValueError("Invalid depth/chunk_tokens metadata")
         return meta, hdr, (chunks_off, chunks_len, snap_off, snap_len, chunks_crc, snap_crc)
 
-    def _read_header_only(self, path: Path) -> tuple[DiskEntryMeta, dict[str, Any], tuple[int, int, int, int, int, int]]:
+    def _read_header_only(
+        self, path: Path, *, stage: mmap.mmap | None = None
+    ) -> tuple[DiskEntryMeta, dict[str, Any], tuple[int, int, int, int, int, int]]:
         """Open `path` with `F_NOCACHE` + `F_RDAHEAD=0`, verify preamble + header CRC32 + file length."""
         fd = os.open(str(path), os.O_RDONLY)
         try:
             _DEFAULT_IO_BACKEND.configure_read_fd(fd)
-            return self._read_header_from_fd(fd, path)
+            return self._read_header_from_fd(fd, path, stage=stage)
         finally:
             os.close(fd)
 
@@ -2338,31 +3361,36 @@ class PrefixDiskStore:
                     except OSError:
                         continue
             entries.sort(key=lambda item: item[0])
-            for _, p in entries:
-                try:
-                    meta, hdr, _ = self._read_header_only(p)
-                except Exception:
-                    _safe_unlink(p)
-                    self.disk_corruptions += 1
-                    continue
-                if p.suffix == SNAPSHOT_EXT:
-                    if not hdr.get("snapshot_only", False):
+            scan_stage = mmap.mmap(-1, PAGE_ALIGN) if entries else None
+            try:
+                for _, p in entries:
+                    try:
+                        meta, hdr, _ = self._read_header_only(p, stage=scan_stage)
+                    except Exception:
                         _safe_unlink(p)
                         self.disk_corruptions += 1
                         continue
-                    smeta = DiskSnapshotMeta(
-                        chain_key=meta.chain_key,
-                        first_chunk_key=meta.first_chunk_key,
-                        depth=meta.end_depth,
-                        chunk_tokens=meta.chunk_tokens,
-                        total_tokens=meta.total_tokens,
-                        pinned=meta.pinned,
-                        file_bytes=meta.file_bytes,
-                        payload_bytes=meta.payload_bytes,
-                    )
-                    self._snapshot_insert_unlocked(smeta)
-                else:
-                    self._index_insert_unlocked(meta)
+                    if p.suffix == SNAPSHOT_EXT:
+                        if not hdr.get("snapshot_only", False):
+                            _safe_unlink(p)
+                            self.disk_corruptions += 1
+                            continue
+                        smeta = DiskSnapshotMeta(
+                            chain_key=meta.chain_key,
+                            first_chunk_key=meta.first_chunk_key,
+                            depth=meta.end_depth,
+                            chunk_tokens=meta.chunk_tokens,
+                            total_tokens=meta.total_tokens,
+                            pinned=meta.pinned,
+                            file_bytes=meta.file_bytes,
+                            payload_bytes=meta.payload_bytes,
+                        )
+                        self._snapshot_insert_unlocked(smeta)
+                    else:
+                        self._index_insert_unlocked(meta)
+            finally:
+                if scan_stage is not None:
+                    scan_stage.close()
             # Prune orphan segments whose parent segment is missing on disk
             self._prune_orphans_unlocked()
             # Enforce budget on startup
@@ -2907,7 +3935,14 @@ class PrefixDiskStore:
                 tmp_path = self.root_dir / f".tmp.{ckey}.{os.getpid()}.{threading.get_ident()}.{self._tmp_seq}"
             final_path = self._entry_path(ckey)
 
-            stage = mmap.mmap(-1, max(self.io_chunk_bytes, hdr_aligned))
+            w_slot: _IOStageSlot | None = None
+            w_poolable = False
+            if hdr_aligned <= self.io_chunk_bytes:
+                w_slot, w_poolable = self._io_pool_state.acquire()
+                assert w_slot.stage is not None
+                stage = w_slot.stage
+            else:
+                stage = mmap.mmap(-1, hdr_aligned)
             try:
                 fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
                 try:
@@ -3011,7 +4046,10 @@ class PrefixDiskStore:
                 _safe_unlink(tmp_path)
                 raise
             finally:
-                stage.close()
+                if w_slot is not None:
+                    self._io_pool_state.release(w_slot, poolable=w_poolable)
+                else:
+                    stage.close()
         finally:
             if not views_released:
                 _release_views(chunk_views)
@@ -3120,7 +4158,14 @@ class PrefixDiskStore:
                 tmp_path = self.root_dir / f".tmp.snap.{ckey}.{os.getpid()}.{threading.get_ident()}.{self._tmp_seq}"
             final_path = self._snapshot_path(ckey)
 
-            stage = mmap.mmap(-1, max(self.io_chunk_bytes, hdr_aligned))
+            ws_slot: _IOStageSlot | None = None
+            ws_poolable = False
+            if hdr_aligned <= self.io_chunk_bytes:
+                ws_slot, ws_poolable = self._io_pool_state.acquire()
+                assert ws_slot.stage is not None
+                stage = ws_slot.stage
+            else:
+                stage = mmap.mmap(-1, hdr_aligned)
             try:
                 fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
                 try:
@@ -3205,7 +4250,10 @@ class PrefixDiskStore:
                 _safe_unlink(tmp_path)
                 raise
             finally:
-                stage.close()
+                if ws_slot is not None:
+                    self._io_pool_state.release(ws_slot, poolable=ws_poolable)
+                else:
+                    stage.close()
         finally:
             if not views_released:
                 _release_views(snap_views)
@@ -3257,14 +4305,16 @@ class PrefixDiskStore:
                 self.disk_misses += 1
             return None
 
-        stage = mmap.mmap(-1, self.io_chunk_bytes)
+        r_slot, r_poolable = self._io_pool_state.acquire()
+        assert r_slot.stage is not None
+        stage = r_slot.stage
         mx_out: list[Any] = []
         fd = -1
         try:
             fd = os.open(str(path), os.O_RDONLY)
             _DEFAULT_IO_BACKEND.configure_read_fd(fd)
             meta, hdr, (chunks_off, _chunks_len, snap_off, snap_len, _chunks_crc, snap_crc) = (
-                self._read_header_from_fd(fd, path)
+                self._read_header_from_fd(fd, path, stage=stage)
             )
             if not meta.has_snapshot:
                 raise ValueError("Entry does not contain a snapshot section")
@@ -3289,6 +4339,7 @@ class PrefixDiskStore:
                 self.io_chunk_bytes,
                 mx_out,
                 dec_stats,
+                pipeline_slot=r_slot,
             )
             bytes_read += r_snap
             snap_obj = _reconstruct_from_schema(hdr["snapshot_schema"], snap_blobs, [0])
@@ -3313,7 +4364,7 @@ class PrefixDiskStore:
         finally:
             if fd >= 0:
                 os.close(fd)
-            stage.close()
+            self._io_pool_state.release(r_slot, poolable=r_poolable)
 
         with self._lock:
             self._touch_access_unlocked(kind, ckey)
@@ -3324,6 +4375,9 @@ class PrefixDiskStore:
             self.statetier_fp16_passthrough_decoded_tensors += dec_stats.get(
                 "statetier_fp16_passthrough_tensors", 0
             )
+            self.spanning_mx_blobs += dec_stats.get("spanning_mx_blobs", 0)
+            self.spanning_direct_windows += dec_stats.get("spanning_direct_windows", 0)
+            self.zerocopy_allocs += dec_stats.get("zerocopy_allocs", 0)
         return snap_obj
 
     def get(
@@ -3350,14 +4404,16 @@ class PrefixDiskStore:
                 self.disk_misses += 1
             return None
 
-        stage = mmap.mmap(-1, self.io_chunk_bytes)
+        g_slot, g_poolable = self._io_pool_state.acquire()
+        assert g_slot.stage is not None
+        stage = g_slot.stage
         mx_out: list[Any] = []
         fd = -1
         try:
             fd = os.open(str(path), os.O_RDONLY)
             _DEFAULT_IO_BACKEND.configure_read_fd(fd)
             meta, hdr, (chunks_off, chunks_len, snap_off, snap_len, chunks_crc, snap_crc) = self._read_header_from_fd(
-                fd, path
+                fd, path, stage=stage
             )
             bytes_read = chunks_off  # header aligned bytes already read
             dec_stats: dict[str, int] = {"tensors": 0}
@@ -3371,6 +4427,7 @@ class PrefixDiskStore:
                 self.io_chunk_bytes,
                 mx_out,
                 dec_stats,
+                pipeline_slot=g_slot,
             )
             bytes_read += r_chunks
 
@@ -3386,6 +4443,7 @@ class PrefixDiskStore:
                     self.io_chunk_bytes,
                     mx_out,
                     dec_stats,
+                    pipeline_slot=g_slot,
                 )
                 bytes_read += r_snap
                 if load_snapshot:
@@ -3422,7 +4480,7 @@ class PrefixDiskStore:
         finally:
             if fd >= 0:
                 os.close(fd)
-            stage.close()
+            self._io_pool_state.release(g_slot, poolable=g_poolable)
 
         with self._lock:
             if ckey in self._index:
@@ -3434,6 +4492,9 @@ class PrefixDiskStore:
             self.statetier_fp16_passthrough_decoded_tensors += dec_stats.get(
                 "statetier_fp16_passthrough_tensors", 0
             )
+            self.spanning_mx_blobs += dec_stats.get("spanning_mx_blobs", 0)
+            self.spanning_direct_windows += dec_stats.get("spanning_direct_windows", 0)
+            self.zerocopy_allocs += dec_stats.get("zerocopy_allocs", 0)
         return DiskLoadedSegment(meta=meta, tokens=tokens_tup, chunks=chunks_tup, snapshot=snap_obj)
 
     def delete(self, chain_key: str) -> int:
@@ -3563,5 +4624,6 @@ __all__ = [
     "PrefixDiskStore",
     "register_codec_version",
     "register_snapshot_dataclass",
+    "reset_zerocopy_bridge_cache",
     "resolve_snapshot_codec",
 ]
