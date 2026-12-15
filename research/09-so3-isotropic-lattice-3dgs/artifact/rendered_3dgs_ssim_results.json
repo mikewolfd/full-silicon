@@ -1,0 +1,157 @@
+{
+  "scene": "mipnerf360_bonsai_geom_100k",
+  "visible_splats_rendered": 64552,
+  "resolution": [
+    256,
+    256
+  ],
+  "n_orbit_views": 8,
+  "nonblack_pixel_pct": 80.24,
+  "inria_condon_shortley_verified": {
+    "rzpi_max_diff": 0.0,
+    "wigner_equiv_err": 8.881784197001252e-16
+  },
+  "fp32_rigid_so3_render_invariance": {
+    "rendered_psnr_db": 100.36,
+    "rendered_ssim": 1.0,
+    "rendered_ms_ssim": 1.0,
+    "pixel_p999_err": 0.0,
+    "pixel_max_err": 0.0033
+  },
+  "lpips_note": "lpips/torchvision VGG weights are not installed in .venv; reporting exact Wang-2004 SSIM + 4-scale MS-SSIM + rendered RGB PSNR + p99.9 pixel error.",
+  "codecs": {
+    "DC10 + USQ-2b (17.00B)": {
+      "bytes_per_splat": 17.0,
+      "canonical": {
+        "rendered_psnr_db": 41.87,
+        "rendered_ssim": 0.99595,
+        "rendered_ms_ssim": 0.99828,
+        "pixel_p999_err": 0.0602,
+        "pixel_max_err": 0.2545
+      },
+      "rigid_so3_rotated": {
+        "rendered_psnr_db": 42.16,
+        "rendered_ssim": 0.99643,
+        "rendered_ms_ssim": 0.99835,
+        "pixel_p999_err": 0.0573,
+        "pixel_max_err": 0.1776
+      },
+      "so3_psnr_drop_db": 0.29,
+      "so3_ssim_drop": 0.00048
+    },
+    "DC10 + XORT-2.25b AC-Sort (16.41B)": {
+      "bytes_per_splat": 16.41,
+      "canonical": {
+        "rendered_psnr_db": 44.01,
+        "rendered_ssim": 0.99771,
+        "rendered_ms_ssim": 0.99898,
+        "pixel_p999_err": 0.048,
+        "pixel_max_err": 0.1512
+      },
+      "rigid_so3_rotated": {
+        "rendered_psnr_db": 44.03,
+        "rendered_ssim": 0.99777,
+        "rendered_ms_ssim": 0.99897,
+        "pixel_p999_err": 0.0493,
+        "pixel_max_err": 0.1833
+      },
+      "so3_psnr_drop_db": 0.02,
+      "so3_ssim_drop": 6e-05
+    },
+    "DC10 + BW16-V2b Legal-CS (17.75B)": {
+      "bytes_per_splat": 17.75,
+      "canonical": {
+        "rendered_psnr_db": 43.69,
+        "rendered_ssim": 0.99754,
+        "rendered_ms_ssim": 0.99884,
+        "pixel_p999_err": 0.0488,
+        "pixel_max_err": 0.1564
+      },
+      "rigid_so3_rotated": {
+        "rendered_psnr_db": 43.75,
+        "rendered_ssim": 0.99754,
+        "rendered_ms_ssim": 0.99885,
+        "pixel_p999_err": 0.054,
+        "pixel_max_err": 0.1343
+      },
+      "so3_psnr_drop_db": 0.06,
+      "so3_ssim_drop": 0.0
+    },
+    "SO3-E8-16B-v2 FullDeg3 NoCVP OPP (16.00B)": {
+      "bytes_per_splat": 16.0,
+      "canonical": {
+        "rendered_psnr_db": 45.41,
+        "rendered_ssim": 0.99807,
+        "rendered_ms_ssim": 0.9992,
+        "pixel_p999_err": 0.0416,
+        "pixel_max_err": 0.1738
+      },
+      "rigid_so3_rotated": {
+        "rendered_psnr_db": 45.17,
+        "rendered_ssim": 0.99801,
+        "rendered_ms_ssim": 0.99914,
+        "pixel_p999_err": 0.0436,
+        "pixel_max_err": 0.1283
+      },
+      "so3_psnr_drop_db": -0.24,
+      "so3_ssim_drop": -6e-05
+    },
+    "SO3-E8-16B-v2 FullDeg3 NoCVP KLT (16.00B)": {
+      "bytes_per_splat": 16.0,
+      "canonical": {
+        "rendered_psnr_db": 45.54,
+        "rendered_ssim": 0.99809,
+        "rendered_ms_ssim": 0.99923,
+        "pixel_p999_err": 0.0398,
+        "pixel_max_err": 0.1616
+      },
+      "rigid_so3_rotated": {
+        "rendered_psnr_db": 45.37,
+        "rendered_ssim": 0.99802,
+        "rendered_ms_ssim": 0.99917,
+        "pixel_p999_err": 0.0415,
+        "pixel_max_err": 0.1438
+      },
+      "so3_psnr_drop_db": -0.17,
+      "so3_ssim_drop": -7e-05
+    },
+    "SO3-E8-16B-v2 FullDeg3 Legal-Vor KLT (16.00B)": {
+      "bytes_per_splat": 16.0,
+      "canonical": {
+        "rendered_psnr_db": 45.98,
+        "rendered_ssim": 0.99821,
+        "rendered_ms_ssim": 0.99928,
+        "pixel_p999_err": 0.0381,
+        "pixel_max_err": 0.1548
+      },
+      "rigid_so3_rotated": {
+        "rendered_psnr_db": 45.78,
+        "rendered_ssim": 0.99814,
+        "rendered_ms_ssim": 0.99924,
+        "pixel_p999_err": 0.0401,
+        "pixel_max_err": 0.1346
+      },
+      "so3_psnr_drop_db": -0.2,
+      "so3_ssim_drop": -7e-05
+    },
+    "DC10 + k-means RVQ [frozen-xfer] (16.24B)": {
+      "bytes_per_splat": 16.24,
+      "canonical": {
+        "rendered_psnr_db": 44.68,
+        "rendered_ssim": 0.99781,
+        "rendered_ms_ssim": 0.99907,
+        "pixel_p999_err": 0.0384,
+        "pixel_max_err": 0.144
+      },
+      "rigid_so3_rotated": {
+        "rendered_psnr_db": 41.45,
+        "rendered_ssim": 0.99609,
+        "rendered_ms_ssim": 0.99821,
+        "pixel_p999_err": 0.0675,
+        "pixel_max_err": 0.3063
+      },
+      "so3_psnr_drop_db": -3.23,
+      "so3_ssim_drop": -0.00172
+    }
+  }
+}

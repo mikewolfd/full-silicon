@@ -1,0 +1,35 @@
+{
+  "n_splats": 15000,
+  "regime": "balanced_beta05",
+  "e8_m4_exact_coset_count": 65536,
+  "e8_m4_unshifted_closed_voronoi_points": 188577,
+  "e8_m4_cosets_on_voronoi_boundary": 39135,
+  "e8_m4_boundary_coset_frac": 0.597153,
+  "audits": {
+    "E8_V2b_M4": {
+      "unshifted_tie_block_frac": 0.409344,
+      "unshifted_psnr_lin_db": 25.9261,
+      "legal_psnr_lin_db": 24.5906,
+      "unshifted_psnr_clamp_db": 26.3139,
+      "legal_psnr_clamp_db": 24.978,
+      "psnr_lin_inflation_db": 1.3355,
+      "psnr_clamp_inflation_db": 1.3359,
+      "legal_single_side_boundary_frac": 0.177889,
+      "legal_coset_bijection_verified": true
+    },
+    "BW16_V2b_M4": {
+      "unshifted_tie_block_frac": 0.618289,
+      "unshifted_psnr_lin_db": 27.1222,
+      "legal_psnr_lin_db": 25.769,
+      "unshifted_psnr_clamp_db": 27.721,
+      "legal_psnr_clamp_db": 26.2909,
+      "psnr_lin_inflation_db": 1.3532,
+      "psnr_clamp_inflation_db": 1.4301,
+      "legal_single_side_boundary_frac": 0.174844,
+      "legal_coset_bijection_verified": true
+    }
+  },
+  "e8_m4_unshifted_closed_inflation_ratio": 2.8775,
+  "e8_m4_unshifted_cvp_zero_points": 129601,
+  "e8_m4_unshifted_cvp_zero_inflation_ratio": 1.9776
+}
