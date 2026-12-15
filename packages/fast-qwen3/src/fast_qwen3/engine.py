@@ -653,6 +653,7 @@ class FastQwen3Engine:
         self._governor_shed_cb = self._on_memory_shed
         self._memory_governor.register_shed_callback(self._governor_shed_cb)
 
+        xort_loaded_direct = False
         if model is not None and tokenizer is not None:
             self.model_dir: Path | None = model.model_dir
             self.model = model
@@ -688,7 +689,9 @@ class FastQwen3Engine:
                 allow_oversubscribe=allow_oversubscribe,
                 l5_dir=l5_dir,
                 l5_backend=l5_backend,
+                xort_dir=xort_dir,
             )
+            xort_loaded_direct = xort_dir is not None
             self.model = loaded_model
             if mtp_drafter is False:
                 self.mtp_drafter = None
@@ -699,8 +702,8 @@ class FastQwen3Engine:
 
         self._l5_dir: Path | None = getattr(self.model, "_l5_dir", None)
         self._l5_backend: str | None = getattr(self.model, "_l5_backend", None)
-        self._xort_dir: Path | None = None
-        if xort_dir is not None:
+        self._xort_dir: Path | None = getattr(self.model, "_xort_dir", None)
+        if xort_dir is not None and not xort_loaded_direct:
             from fast_shared.xort_io import install_xort_adapters_from_dir
 
             install_xort_adapters_from_dir(self.model, xort_dir)

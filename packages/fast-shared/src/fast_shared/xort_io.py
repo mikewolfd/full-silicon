@@ -20,11 +20,15 @@ weights (`fs-9srx` / `fast_shared.xor_trellis_metal`):
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
+import re
+import stat
+import struct
 from typing import Any
 import uuid
 
@@ -61,6 +65,39 @@ VALID_XORT_MANIFEST_KINDS: tuple[str, ...] = ("dense", "moe", "mixed")
 XORT_CODEC_XORT2: str = "xort_g128"
 XORT_CODEC_XORT3: str = XORT3_CODEC_TAG
 VALID_XORT_CODECS: tuple[str, ...] = (XORT_CODEC_XORT2, XORT_CODEC_XORT3)
+_MAX_XORT_MANIFEST_BYTES: int = 16 << 20
+_MAX_XORT_HEADER_BYTES: int = 64 << 20
+_XORT_LAYER_KEY_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_XORT_LAYER_STEM_RE = re.compile(r"^layers\.(0|[1-9][0-9]*)\.(.+)$")
+_XORT_MOE_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "mlp.switch_mlp.gate_up_proj",
+        "mlp.switch_mlp.down_proj",
+    }
+)
+_VALID_XORT_PROJECTION_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.in_proj_b",
+        "linear_attn.in_proj_a",
+        "linear_attn.out_proj",
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "self_attn.qkv_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+        "mlp.gate_up_proj",
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj",
+        *_XORT_MOE_SUFFIXES,
+    }
+)
+_XORT_TENSOR_SUFFIXES: tuple[str, ...] = (".packed", ".meta", ".bias")
 
 
 def _normalize_xort_codec(codec: str | None) -> str:
@@ -144,11 +181,16 @@ def _validate_rel_filename(rel: Any) -> str:
 
 def _ensure_within_root(root: Path, rel: str) -> Path:
     validated = _validate_rel_filename(rel)
-    root_abs = os.path.abspath(str(root))
-    target_abs = os.path.abspath(os.path.join(root_abs, validated))
-    if os.path.commonpath([root_abs, target_abs]) != root_abs or target_abs == root_abs:
+    root_res = root.expanduser().resolve(strict=False)
+    cur = root_res
+    for part in Path(validated).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink rejected for XOR-Trellis safetensors path: {rel!r}")
+    target_res = cur.resolve(strict=False)
+    if not target_res.is_relative_to(root_res) or target_res == root_res:
         raise ValueError(f"XOR-Trellis safetensors path escapes manifest root: {rel!r}")
-    return Path(target_abs)
+    return target_res
 
 
 class XortLinear(nn.Module):
@@ -977,25 +1019,133 @@ class XortLayerManifest:
     codecs: dict[str, str] = field(default_factory=dict)
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"Duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is disallowed")
+
+
+def _open_regular_nofollow(path: Path, *, label: str) -> tuple[int, int]:
+    """Open a regular, non-symlink file with ``O_NOFOLLOW`` and return ``(fd, size_bytes)``."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Missing {label}: {path}") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(f"Symlink rejected for {label}: {path.name!r}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file for {label}: {path.name!r}")
+        return fd, int(st.st_size)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_xort_manifest_json(root: Path) -> dict[str, Any]:
+    mp = root / XORT_MANIFEST_FILENAME
+    fd, file_size = _open_regular_nofollow(mp, label=f"{XORT_MANIFEST_FILENAME} in {root}")
+    try:
+        if file_size > _MAX_XORT_MANIFEST_BYTES:
+            raise ValueError(
+                f"Manifest {XORT_MANIFEST_FILENAME} in {root} exceeds size limit "
+                f"({_MAX_XORT_MANIFEST_BYTES} B)"
+            )
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            data = fp.read(_MAX_XORT_MANIFEST_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > _MAX_XORT_MANIFEST_BYTES:
+        raise ValueError(
+            f"Manifest {XORT_MANIFEST_FILENAME} in {root} exceeds size limit "
+            f"({_MAX_XORT_MANIFEST_BYTES} B)"
+        )
+    try:
+        raw = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {mp}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid {XORT_MANIFEST_FILENAME} in {root}: expected JSON object")
+    return raw
+
+
+def _validate_int_not_bool(value: Any, field_name: str, context: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Invalid {field_name}={value!r} in {context}: expected integer")
+    return int(value)
+
+
+def _parse_xort_layer_index(raw_key: Any, context: str) -> int:
+    if isinstance(raw_key, str) and _XORT_LAYER_KEY_RE.fullmatch(raw_key) is not None:
+        return int(raw_key)
+    raise ValueError(f"Invalid layer index {raw_key!r} in {context}")
+
+
+def _validate_xort_layer_bounds(
+    layer_indices: Iterable[int],
+    num_hidden_layers: int | None,
+    *,
+    label: str = "XOR-Trellis manifest",
+) -> None:
+    if num_hidden_layers is not None:
+        if isinstance(num_hidden_layers, bool) or not isinstance(num_hidden_layers, int) or num_hidden_layers < 0:
+            raise ValueError(f"Invalid num_hidden_layers={num_hidden_layers!r}")
+    bad: list[int] = []
+    for raw_li in layer_indices:
+        if isinstance(raw_li, bool) or not isinstance(raw_li, int) or raw_li < 0:
+            raise ValueError(f"Invalid layer index {raw_li!r} in {label}")
+        if num_hidden_layers is not None and raw_li >= num_hidden_layers:
+            bad.append(int(raw_li))
+    if bad:
+        raise ValueError(
+            f"{label} contains layer indices out of range [0, {num_hidden_layers}): {sorted(set(bad))}"
+        )
+
+
 def discover_xort_layer_files(
     xort_dir: str | Path,
     *,
     layers: Sequence[int] | None = None,
+    num_hidden_layers: int | None = None,
 ) -> XortLayerManifest:
     """Discover and validate ``xort_manifest.json`` and per-layer safetensors files."""
     root = Path(xort_dir).expanduser().resolve()
     mp = root / XORT_MANIFEST_FILENAME
-    if not mp.is_file():
-        raise FileNotFoundError(f"Missing {XORT_MANIFEST_FILENAME} in {root}")
-    raw = json.loads(mp.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"Invalid {XORT_MANIFEST_FILENAME} in {root}: expected JSON object")
-    kind = str(raw.get("kind", "dense"))
-    if kind not in VALID_XORT_MANIFEST_KINDS:
-        raise ValueError(f"Unsupported xort manifest kind={kind!r}")
+    raw = _read_xort_manifest_json(root)
+    fmt_ver = _validate_int_not_bool(
+        raw.get("format_version", XORT_MANIFEST_FORMAT_VERSION),
+        "format_version",
+        str(mp),
+    )
+    if fmt_ver != XORT_MANIFEST_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported xort manifest format_version={fmt_ver} in {mp}; "
+            f"expected {XORT_MANIFEST_FORMAT_VERSION}"
+        )
+    raw_kind = raw.get("kind", "dense")
+    if not isinstance(raw_kind, str) or raw_kind not in VALID_XORT_MANIFEST_KINDS:
+        raise ValueError(f"Unsupported xort manifest kind={raw_kind!r}")
+    kind = raw_kind
     if "codec" in raw:
-        if raw["codec"] is None:
-            raise ValueError(f"Invalid 'codec': null in {mp}")
+        if raw["codec"] is None or not isinstance(raw["codec"], str):
+            raise ValueError(f"Invalid 'codec': {raw['codec']!r} in {mp}")
         codec = _normalize_xort_codec(raw["codec"])
     else:
         codec = XORT_CODEC_XORT2
@@ -1005,13 +1155,15 @@ def discover_xort_layer_files(
             raise ValueError(f"Invalid 'codecs' field in {mp}: expected JSON object")
         codecs: dict[str, str] = {}
         for k, v in raw_codecs.items():
-            if v is None:
-                raise ValueError(f"Invalid null codec entry for {k!r} in {mp}")
-            codecs[str(k)] = _normalize_xort_codec(v)
+            if not isinstance(k, str) or not k:
+                raise ValueError(f"Invalid codec key {k!r} in {mp}")
+            if v is None or not isinstance(v, str):
+                raise ValueError(f"Invalid codec entry for {k!r} in {mp}")
+            codecs[k] = _normalize_xort_codec(v)
     else:
         codecs = {}
     default_l = XORT3_L if codec == XORT_CODEC_XORT3 else DEFAULT_XORT_L
-    depth = int(raw.get("L", default_l))
+    depth = _validate_int_not_bool(raw.get("L", default_l), "L", str(mp))
     if codec == XORT_CODEC_XORT3 and depth != XORT3_L:
         raise ValueError(
             f"Unsupported L={depth} for codec={XORT_CODEC_XORT3!r} in {mp}; expected L={XORT3_L}"
@@ -1025,26 +1177,331 @@ def discover_xort_layer_files(
         raise ValueError(f"Missing or empty 'layer_files' map in {mp}")
     parsed_files: dict[int, str] = {}
     for k, v in raw_files.items():
-        li = int(k)
-        rel = _validate_rel_filename(str(v))
+        li = _parse_xort_layer_index(k, str(mp))
+        if li in parsed_files:
+            raise ValueError(f"Duplicate layer index {li} in {mp}")
+        rel = _validate_rel_filename(v)
         fp = _ensure_within_root(root, rel)
-        if not fp.is_file():
-            raise FileNotFoundError(f"Missing XOR-Trellis layer {li} safetensors file: {fp}")
+        fd, _ = _open_regular_nofollow(fp, label=f"XOR-Trellis layer {li} safetensors file")
+        os.close(fd)
         parsed_files[li] = rel
     if layers is not None:
-        want = {int(i) for i in layers}
+        want = {_validate_int_not_bool(i, "layers", str(mp)) for i in layers}
         parsed_files = {li: rel for li, rel in parsed_files.items() if li in want}
-    k_dims = {str(k): int(v) for k, v in (raw.get("k_dims") or {}).items()}
+    _validate_xort_layer_bounds(parsed_files.keys(), num_hidden_layers)
+    k_dims: dict[str, int] = {}
+    if "k_dims" in raw:
+        raw_kdims = raw["k_dims"]
+        if not isinstance(raw_kdims, dict):
+            raise ValueError(f"Invalid 'k_dims' field in {mp}: expected JSON object")
+        for k, v in raw_kdims.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError(f"Invalid k_dims key {k!r} in {mp}")
+            kv = _validate_int_not_bool(v, f"k_dims[{k!r}]", str(mp))
+            if kv <= 0:
+                raise ValueError(f"Invalid k_dims[{k!r}]={kv} in {mp}: expected positive integer")
+            k_dims[k] = kv
+    raw_extra = raw.get("extra_metadata")
+    if raw_extra is None:
+        extra_metadata: dict[str, Any] = {}
+    elif isinstance(raw_extra, dict):
+        extra_metadata = dict(raw_extra)
+    else:
+        raise ValueError(f"Invalid 'extra_metadata' field in {mp}: expected JSON object")
     return XortLayerManifest(
         root=root,
-        format_version=int(raw.get("format_version", XORT_MANIFEST_FORMAT_VERSION)),
+        format_version=fmt_ver,
         kind=kind,
         L=depth,
         layer_files=dict(sorted(parsed_files.items())),
         k_dims=k_dims,
-        extra_metadata=dict(raw.get("extra_metadata") or {}),
+        extra_metadata=extra_metadata,
         codec=codec,
         codecs=codecs,
+    )
+
+
+def inspect_xort_safetensor_header_keys(
+    path: str | Path,
+    *,
+    root: Path | None = None,
+) -> set[str]:
+    """Read and validate only the safetensors JSON header via ``O_NOFOLLOW`` (``0`` tensor bytes)."""
+    fp = Path(path)
+    if root is not None:
+        root_res = Path(root).expanduser().resolve(strict=False)
+        try:
+            rel_obj = fp.relative_to(root_res)
+        except ValueError as exc:
+            raise ValueError(f"XOR-Trellis safetensors path escapes manifest root: {fp}") from exc
+        fp = _ensure_within_root(root_res, rel_obj.as_posix())
+    fd, file_size = _open_regular_nofollow(fp, label="XOR-Trellis safetensors file")
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_len = handle.read(8)
+            if len(raw_len) != 8:
+                raise ValueError(f"Truncated safetensors header in {fp}")
+            hdr_len = int(struct.unpack("<Q", raw_len)[0])
+            if hdr_len <= 0 or hdr_len > _MAX_XORT_HEADER_BYTES or 8 + hdr_len > file_size:
+                raise ValueError(f"Invalid safetensors header length ({hdr_len}) in {fp}")
+            hdr_bytes = handle.read(hdr_len)
+            if len(hdr_bytes) != hdr_len:
+                raise ValueError(f"Truncated safetensors header payload in {fp}")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        hdr = json.loads(
+            hdr_bytes.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt safetensors header JSON in {fp}: {exc}") from exc
+    if not isinstance(hdr, dict):
+        raise ValueError(f"Invalid safetensors header in {fp}: expected JSON object")
+    payload_size = file_size - 8 - hdr_len
+    keys: set[str] = set()
+    for raw_k, entry in hdr.items():
+        if raw_k == "__metadata__":
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"Corrupt safetensors header entry for {raw_k!r} in {fp}")
+        dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        offsets = entry.get("data_offsets")
+        if not isinstance(dtype, str) or not dtype:
+            raise ValueError(f"Corrupt safetensors dtype for {raw_k!r} in {fp}")
+        if not isinstance(shape, list) or any(
+            isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape
+        ):
+            raise ValueError(f"Corrupt safetensors shape for {raw_k!r} in {fp}")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+            or offsets[0] < 0
+            or offsets[1] < offsets[0]
+            or offsets[1] > payload_size
+        ):
+            raise ValueError(f"Corrupt safetensors data_offsets for {raw_k!r} in {fp}")
+        keys.add(str(raw_k))
+    return keys
+
+
+def discover_xort_layer_projections(
+    manifest: XortLayerManifest,
+    *,
+    num_hidden_layers: int | None = None,
+) -> tuple[dict[int, set[str]], dict[int, set[str]]]:
+    """Inspect layer safetensors headers (``0`` tensor bytes) and validate every projection key.
+
+    Returns ``(weight_stems_by_layer, bias_stems_by_layer)`` with canonical ``layers.{li}...``
+    stems. Fails closed on out-of-range layers, path escapes/symlinks, corrupt headers,
+    unpaired ``.packed``/``.meta`` tensors, orphan ``.bias`` tensors, incomplete ``switch_mlp``
+    pairs, unrecognized projection stems (never allowing non-linear tensors such as ``A_log``,
+    ``dt_bias``, ``conv1d``, ``norm``, ``router``/``gate``, ``embed_tokens``, or ``lm_head``),
+    or mismatched ``k_dims``/``codecs`` entries.
+    """
+    _validate_xort_layer_bounds(manifest.layer_files.keys(), num_hidden_layers)
+    root_res = manifest.root.expanduser().resolve(strict=False)
+    weight_by_layer: dict[int, set[str]] = {}
+    bias_by_layer: dict[int, set[str]] = {}
+    for li, rel in sorted(manifest.layer_files.items()):
+        fp = _ensure_within_root(root_res, rel)
+        hdr_keys = inspect_xort_safetensor_header_keys(fp, root=root_res)
+        expected_pfx = f"layers.{li}."
+        packed_stems: set[str] = set()
+        meta_stems: set[str] = set()
+        bias_stems: set[str] = set()
+        for raw_k in hdr_keys:
+            if not raw_k.startswith(expected_pfx):
+                raise ValueError(
+                    f"XOR-Trellis layer {li} safetensors file {fp} contains mismatched key {raw_k!r}"
+                )
+            matched_suffix: str | None = None
+            for suf in _XORT_TENSOR_SUFFIXES:
+                if raw_k.endswith(suf):
+                    matched_suffix = suf
+                    break
+            if matched_suffix is None:
+                raise ValueError(
+                    f"XOR-Trellis layer {li} safetensors file {fp} contains unexpected tensor key "
+                    f"{raw_k!r}; expected suffix in {_XORT_TENSOR_SUFFIXES}"
+                )
+            stem = raw_k[: -len(matched_suffix)]
+            rel_stem = stem[len(expected_pfx) :]
+            if rel_stem not in _VALID_XORT_PROJECTION_SUFFIXES:
+                raise ValueError(
+                    f"XOR-Trellis layer {li} safetensors file {fp} contains unsupported projection "
+                    f"key {raw_k!r} (stem {stem!r})"
+                )
+            if matched_suffix == ".packed":
+                packed_stems.add(stem)
+            elif matched_suffix == ".meta":
+                meta_stems.add(stem)
+            else:
+                bias_stems.add(stem)
+        if not packed_stems:
+            raise ValueError(f"XOR-Trellis layer {li} safetensors file {fp} has no '*.packed' tensors")
+        missing_meta = sorted(packed_stems - meta_stems)
+        missing_packed = sorted(meta_stems - packed_stems)
+        orphan_bias = sorted(bias_stems - packed_stems)
+        if missing_meta or missing_packed or orphan_bias:
+            raise ValueError(
+                f"XOR-Trellis layer {li} safetensors file {fp} has incomplete projection tensors "
+                f"(missing_meta={missing_meta}, missing_packed={missing_packed}, orphan_bias={orphan_bias})"
+            )
+        gu_stem = f"{expected_pfx}mlp.switch_mlp.gate_up_proj"
+        dn_stem = f"{expected_pfx}mlp.switch_mlp.down_proj"
+        if (gu_stem in packed_stems) != (dn_stem in packed_stems):
+            raise ValueError(
+                f"XOR-Trellis layer {li} safetensors file {fp} must provide both "
+                f"{gu_stem!r} and {dn_stem!r}"
+            )
+        if gu_stem in packed_stems:
+            gu_codec = _normalize_xort_codec(manifest.codecs.get(gu_stem, manifest.codec))
+            dn_codec = _normalize_xort_codec(manifest.codecs.get(dn_stem, manifest.codec))
+            if gu_codec != dn_codec:
+                raise ValueError(
+                    f"Mixed gate_up/down XOR-Trellis codecs on layer {li}: "
+                    f"{gu_stem}={gu_codec!r} != {dn_stem}={dn_codec!r}"
+                )
+            if gu_codec == XORT_CODEC_XORT3 and manifest.kind not in ("moe", "mixed"):
+                raise ValueError(
+                    f"xort3_g128 is not supported for MoE switch_mlp projection {gu_stem!r} "
+                    f"with manifest.kind={manifest.kind!r}; expected 'moe' or 'mixed'"
+                )
+        weight_by_layer[li] = packed_stems
+        bias_by_layer[li] = bias_stems
+
+    for map_name, entries in (("k_dims", manifest.k_dims), ("codecs", manifest.codecs)):
+        for raw_stem in entries:
+            m = _XORT_LAYER_STEM_RE.fullmatch(str(raw_stem))
+            if m is None or m.group(2) not in _VALID_XORT_PROJECTION_SUFFIXES:
+                raise ValueError(
+                    f"XOR-Trellis manifest {map_name} contains unsupported projection key {raw_stem!r}"
+                )
+            s_li = int(m.group(1))
+            if num_hidden_layers is not None and s_li >= num_hidden_layers:
+                raise ValueError(
+                    f"XOR-Trellis manifest {map_name} key {raw_stem!r} layer index {s_li} "
+                    f"out of range [0, {num_hidden_layers})"
+                )
+            if s_li in weight_by_layer and raw_stem not in weight_by_layer[s_li]:
+                raise ValueError(
+                    f"XOR-Trellis manifest {map_name} references missing projection {raw_stem!r} "
+                    f"not present in layer {s_li} safetensors file"
+                )
+    return weight_by_layer, bias_by_layer
+
+
+def _strip_known_layer_key_prefix(raw_key: str) -> str:
+    for pfx in ("language_model.model.", "model.language_model.", "model."):
+        if raw_key.startswith(pfx):
+            return raw_key[len(pfx) :]
+    return raw_key
+
+
+def _match_overlay_skipped_base_keys(
+    weight_by_layer: Mapping[int, set[str]],
+    bias_by_layer: Mapping[int, set[str]],
+    base_keys: Iterable[str],
+    *,
+    architecture: str = "generic",
+) -> set[str]:
+    """Return the exact subset of ``base_keys`` replaced by validated overlay projection stems."""
+    if architecture not in ("generic", "qwen3", "qwen4", "gemma4"):
+        raise ValueError(
+            f"Unsupported architecture={architecture!r}; "
+            "expected one of ('generic', 'qwen3', 'qwen4', 'gemma4')"
+        )
+    weight_suffixes = (
+        (".weight", ".scales", ".biases")
+        if architecture in ("qwen3", "gemma4")
+        else (".weight", ".scales", ".biases", ".weight_scale_inv")
+    )
+    expanded_weights: dict[int, set[str]] = {}
+    expanded_biases: dict[int, set[str]] = {}
+    moe_layers: set[int] = set()
+    for li, stems in weight_by_layer.items():
+        pfx = f"layers.{li}."
+        w_fields: set[str] = set()
+        for stem in stems:
+            if not stem.startswith(pfx):
+                continue
+            rel = stem[len(pfx) :]
+            if rel not in _VALID_XORT_PROJECTION_SUFFIXES:
+                continue
+            if rel in _XORT_MOE_SUFFIXES:
+                if f"{pfx}mlp.switch_mlp.gate_up_proj" in stems and f"{pfx}mlp.switch_mlp.down_proj" in stems:
+                    moe_layers.add(li)
+                continue
+            if architecture == "gemma4":
+                if rel == "self_attn.qkv_proj":
+                    w_fields.update(("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"))
+                elif rel == "mlp.gate_up_proj":
+                    w_fields.update(("mlp.gate_proj", "mlp.up_proj"))
+                elif rel in ("self_attn.q_proj", "self_attn.o_proj", "mlp.down_proj"):
+                    w_fields.add(rel)
+            else:
+                w_fields.add(rel)
+        expanded_weights[li] = w_fields
+        b_fields: set[str] = set()
+        for stem in bias_by_layer.get(li, ()):
+            if stem.startswith(pfx):
+                rel = stem[len(pfx) :]
+                if rel in w_fields:
+                    b_fields.add(rel)
+        expanded_biases[li] = b_fields
+
+    skipped: set[str] = set()
+    for raw_key in base_keys:
+        canon = _strip_known_layer_key_prefix(raw_key)
+        m = _XORT_LAYER_STEM_RE.fullmatch(canon)
+        if m is None:
+            continue
+        li = int(m.group(1))
+        field = m.group(2)
+        if li in moe_layers:
+            if architecture == "gemma4" and field.startswith("experts."):
+                skipped.add(raw_key)
+                continue
+            if architecture in ("generic", "qwen4") and field.startswith(("mlp.switch_mlp.", "mlp.experts.")):
+                skipped.add(raw_key)
+                continue
+        w_fields = expanded_weights.get(li)
+        if not w_fields:
+            continue
+        if field.endswith(weight_suffixes):
+            if field.rsplit(".", 1)[0] in w_fields:
+                skipped.add(raw_key)
+        elif field.endswith(".bias"):
+            if field.rsplit(".", 1)[0] in expanded_biases.get(li, ()):
+                skipped.add(raw_key)
+    return skipped
+
+
+def xort_manifest_skip_keys(
+    manifest: XortLayerManifest,
+    base_keys: Iterable[str],
+    *,
+    num_hidden_layers: int | None = None,
+    architecture: str = "generic",
+) -> set[str]:
+    """Return the exact subset of ``base_keys`` safely skippable because ``manifest`` replaces them.
+
+    Never skips a tensor unless the validated overlay safetensors header contains its complete
+    replacement (paired ``.packed`` + ``.meta``, and both ``gate_up_proj`` + ``down_proj`` for
+    MoE ``switch_mlp``). Never skips ``A_log``, ``dt_bias``, ``conv1d``, norms, routers/gates,
+    ``embed_tokens``, ``lm_head``, or ``shared_expert`` unless explicitly present in the overlay.
+    """
+    weight_by_layer, bias_by_layer = discover_xort_layer_projections(
+        manifest, num_hidden_layers=num_hidden_layers
+    )
+    return _match_overlay_skipped_base_keys(
+        weight_by_layer, bias_by_layer, base_keys, architecture=architecture
     )
 
 
@@ -1084,9 +1541,15 @@ def load_xort_layer_tensors(
     layer_idx: int,
     rel_file: str,
 ) -> dict[str, mx.array]:
-    del layer_idx
+    li = _validate_int_not_bool(layer_idx, "layer_idx", str(xort_dir))
+    if li < 0:
+        raise ValueError(f"layer_idx must be >= 0, got {li}")
     fp = _ensure_within_root(Path(xort_dir).expanduser().resolve(), rel_file)
+    fd, _ = _open_regular_nofollow(fp, label=f"XOR-Trellis layer {li} safetensors file")
+    os.close(fd)
     loaded = mx.load(str(fp))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Invalid XOR-Trellis safetensors file: {fp}")
     out = dict(loaded)
     if out:
         mx.eval(*out.values())  # guard: allow-eval
@@ -2002,6 +2465,8 @@ __all__ = [
     "XortLinear",
     "concat_compatible_xort_linears",
     "discover_xort_layer_files",
+    "discover_xort_layer_projections",
+    "inspect_xort_safetensor_header_keys",
     "install_xort_adapters_from_dir",
     "interleave_xort_q_gate_to_q_proj",
     "load_xort_layer_tensors",
@@ -2011,4 +2476,5 @@ __all__ = [
     "save_xort_model_dir",
     "split_xort_q_proj_to_q_gate",
     "xort_linear_spec_key",
+    "xort_manifest_skip_keys",
 ]

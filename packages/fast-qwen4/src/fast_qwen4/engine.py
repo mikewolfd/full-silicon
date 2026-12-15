@@ -678,9 +678,13 @@ class FastQwen4Engine:
                     load_options["l5_dir"] = l5_dir
                     load_options["l5_backend"] = l5_backend
                     load_options["l5_fused_swiglu_min_rows"] = l5_fused_swiglu_min_rows
+                if xort_dir is not None:
+                    load_options["xort_dir"] = xort_dir
                 model = load_qwen4_model(directory, **load_options)
+                xort_loaded_direct = xort_dir is not None
             else:
                 self._model_dir = getattr(model, "_model_dir", None)
+                xort_loaded_direct = False
             self.model = model
             self.proud_runtime: Any | None = None
             if proud_basis is not None:
@@ -691,9 +695,11 @@ class FastQwen4Engine:
             self._e8_backend = getattr(model, "_e8_backend", None)
             self._l5_dir = getattr(model, "_l5_dir", None)
             self._l5_backend = getattr(model, "_l5_backend", None)
-            self._xort_installed_layers: tuple[int, ...] = ()
-            self._xort_dir: Path | None = None
-            if xort_dir is not None:
+            self._xort_installed_layers: tuple[int, ...] = tuple(
+                getattr(model, "_xort_installed_layers", ())
+            )
+            self._xort_dir: Path | None = getattr(model, "_xort_dir", None)
+            if xort_dir is not None and not xort_loaded_direct:
                 from fast_shared.xort_io import install_xort_adapters_from_dir
 
                 self._xort_installed_layers = tuple(install_xort_adapters_from_dir(self.model, xort_dir))

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import json
 import math
@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import tempfile
 from typing import Any, Callable, Literal, Sequence
 import warnings
@@ -1812,6 +1813,78 @@ def _load_moe_experts(
     return Gemma4SwitchGLU(_concat_switch_projs(p_g, p_u), p_d)
 
 
+def _inspect_safetensor_header_keys(shard_path: Path) -> set[str]:
+    """Read only the 8-byte + JSON safetensors header (`0` tensor bytes read from disk)."""
+    with open(shard_path, "rb") as fp:
+        raw_len = fp.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"Truncated safetensors header in {shard_path}")
+        hdr_len = int(struct.unpack("<Q", raw_len)[0])
+        if hdr_len <= 0 or hdr_len > (64 << 20):
+            raise ValueError(f"Invalid safetensors header length ({hdr_len}) in {shard_path}")
+        hdr_bytes = fp.read(hdr_len)
+        if len(hdr_bytes) != hdr_len:
+            raise ValueError(f"Truncated safetensors header payload in {shard_path}")
+    try:
+        hdr = json.loads(hdr_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt safetensors header JSON in {shard_path}: {exc}") from exc
+    if not isinstance(hdr, dict):
+        raise ValueError(f"Invalid safetensors header in {shard_path}: expected JSON object")
+    return {str(k) for k in hdr.keys() if k != "__metadata__"}
+
+
+def _is_gemma4_text_key(key: str) -> bool:
+    if key.startswith(
+        (
+            "model.visual.",
+            "model.vision_tower.",
+            "language_model.visual.",
+            "language_model.vision_tower.",
+        )
+    ):
+        return False
+    return key.startswith(
+        ("language_model.model.", "model.", "language_model.lm_head.", "lm_head.")
+    )
+
+
+def _resolve_gemma4_base_prefix(keys: Iterable[str]) -> str:
+    has_mlm = False
+    for k in keys:
+        if k.startswith("language_model.model."):
+            return "language_model.model"
+        if k.startswith(
+            ("model.language_model.layers.", "model.language_model.embed_tokens.")
+        ):
+            has_mlm = True
+    return "model.language_model" if has_mlm else "model"
+
+
+def _allowed_gemma4_overlay_stems(
+    layer_idx: int,
+    *,
+    first_kv_shared: int,
+    has_moe_layer: bool,
+) -> set[str]:
+    lpx = f"layers.{layer_idx}"
+    attn_in = "self_attn.q_proj" if layer_idx >= first_kv_shared else "self_attn.qkv_proj"
+    allowed = {
+        f"{lpx}.{attn_in}",
+        f"{lpx}.self_attn.o_proj",
+        f"{lpx}.mlp.gate_up_proj",
+        f"{lpx}.mlp.down_proj",
+    }
+    if has_moe_layer:
+        allowed.update(
+            (
+                f"{lpx}.mlp.switch_mlp.gate_up_proj",
+                f"{lpx}.mlp.switch_mlp.down_proj",
+            )
+        )
+    return allowed
+
+
 def _fuse_linears(mods: Sequence[nn.Module], dtype: mx.Dtype) -> nn.Module:
     first = mods[0]
     if all(
@@ -2477,20 +2550,171 @@ class FastGemma4Model:
         sf_files = sorted(self.model_dir.glob("model*.safetensors"))
         if not sf_files:
             raise FileNotFoundError(f"Missing model*.safetensors in {self.model_dir}")
-        raw: dict[str, mx.array] = {}
-        for sf_path in sf_files:
-            raw_all: dict[str, mx.array] = mx.load(str(sf_path))
-            for k, v in raw_all.items():
-                if (
-                    k.startswith("language_model.model.")
-                    or k.startswith("model.")
-                    or k.startswith("language_model.lm_head.")
-                    or k.startswith("lm_head.")
-                ):
-                    raw[k] = v
-            del raw_all
 
-        has_any_scales = any(k.endswith(".scales") for k in raw)
+        has_overlay = l5_dir is not None or xort_dir is not None
+        l5_manifest: Any = None
+        l5_weight_by_layer: dict[int, set[str]] = {}
+        l5_bias_by_layer: dict[int, set[str]] = {}
+        l5_layer_set: set[int] = set()
+        l5_io_fns: dict[str, Any] = {}
+        xort_manifest: Any = None
+        xort_weight_by_layer: dict[int, set[str]] = {}
+        xort_bias_by_layer: dict[int, set[str]] = {}
+        xort_layer_set: set[int] = set()
+        xort_io_fns: dict[str, Any] = {}
+        skipped_l5_keys: set[str] = set()
+        skipped_xort_keys: set[str] = set()
+        opened_base_shards: list[str] = []
+        skipped_base_shards: list[str] = []
+        loaded_base_tensors = 0
+
+        if l5_dir is not None:
+            from fast_shared.l5_io import (
+                _build_l5_switch_glu_from_tensors,
+                _slice_l5_linear_rows,
+                discover_l5_layer_files,
+                discover_l5_layer_projections,
+                load_l5_layer_tensors,
+                load_l5_linear,
+            )
+            from fast_shared.l5_metal import VALID_L5_BACKENDS
+
+            if l5_backend not in VALID_L5_BACKENDS:
+                raise ValueError(
+                    f"Unsupported l5_backend={l5_backend!r}; expected one of {VALID_L5_BACKENDS}"
+                )
+            l5_manifest = discover_l5_layer_files(l5_dir)
+            l5_weight_by_layer, l5_bias_by_layer = discover_l5_layer_projections(
+                l5_manifest, num_hidden_layers=self.num_layers
+            )
+            l5_layer_set = set(l5_manifest.layer_files)
+            l5_io_fns = {
+                "load_layer": load_l5_layer_tensors,
+                "load_linear": load_l5_linear,
+                "build_switch": _build_l5_switch_glu_from_tensors,
+                "slice_rows": _slice_l5_linear_rows,
+            }
+
+        if xort_dir is not None:
+            from fast_shared.xort_io import (
+                _build_xort_switch_glu_from_tensors,
+                _slice_xort_linear_rows,
+                discover_xort_layer_files,
+                discover_xort_layer_projections,
+                load_xort_layer_tensors,
+                load_xort_linear,
+            )
+
+            xort_manifest = discover_xort_layer_files(
+                xort_dir, num_hidden_layers=self.num_layers
+            )
+            xort_weight_by_layer, xort_bias_by_layer = discover_xort_layer_projections(
+                xort_manifest, num_hidden_layers=self.num_layers
+            )
+            xort_layer_set = set(xort_manifest.layer_files)
+            xort_io_fns = {
+                "load_layer": load_xort_layer_tensors,
+                "load_linear": load_xort_linear,
+                "build_switch": _build_xort_switch_glu_from_tensors,
+                "slice_rows": _slice_xort_linear_rows,
+            }
+
+        raw: dict[str, mx.array] = {}
+        all_header_keys: set[str] | None = None
+        if has_overlay:
+            from fast_shared.xort_io import _match_overlay_skipped_base_keys
+
+            shard_headers: list[tuple[Path, set[str]]] = []
+            text_header_keys: set[str] = set()
+            for sf_path in sf_files:
+                hdr_keys = _inspect_safetensor_header_keys(sf_path)
+                shard_headers.append((sf_path, hdr_keys))
+                for k in hdr_keys:
+                    if _is_gemma4_text_key(k):
+                        text_header_keys.add(k)
+            all_header_keys = text_header_keys
+            base_p = _resolve_gemma4_base_prefix(text_header_keys)
+
+            for tag, w_map in (("L5", l5_weight_by_layer), ("XORT", xort_weight_by_layer)):
+                for li, stems in sorted(w_map.items()):
+                    has_moe_layer = bool(
+                        self.enable_moe
+                        and f"{base_p}.layers.{li}.router.proj.weight" in text_header_keys
+                    )
+                    allowed = _allowed_gemma4_overlay_stems(
+                        li, first_kv_shared=self.first_kv_shared, has_moe_layer=has_moe_layer
+                    )
+                    unexpected = sorted(stems - allowed)
+                    if unexpected:
+                        raise ValueError(
+                            f"Unsupported Gemma-4 {tag} projection stem(s) on layer {li} "
+                            f"(is_shared={li >= self.first_kv_shared}, has_moe={has_moe_layer}): "
+                            f"{unexpected}"
+                        )
+                    gu_stem = f"layers.{li}.mlp.switch_mlp.gate_up_proj"
+                    dn_stem = f"layers.{li}.mlp.switch_mlp.down_proj"
+                    if (gu_stem in stems) != (dn_stem in stems):
+                        raise ValueError(
+                            f"Gemma-4 {tag} layer {li} must provide both {gu_stem!r} and {dn_stem!r}"
+                        )
+
+            l5_all_stems = {s for stems in l5_weight_by_layer.values() for s in stems}
+            xort_all_stems = {s for stems in xort_weight_by_layer.values() for s in stems}
+            if l5_all_stems and xort_all_stems:
+                overlap = sorted(l5_all_stems & xort_all_stems)
+                if overlap:
+                    raise ValueError(
+                        f"Conflicting l5_dir and xort_dir both cover projections: {overlap}"
+                    )
+
+            base_scoped_keys = [k for k in text_header_keys if k.startswith(f"{base_p}.")]
+            if l5_weight_by_layer:
+                skipped_l5_keys = _match_overlay_skipped_base_keys(
+                    l5_weight_by_layer,
+                    l5_bias_by_layer,
+                    base_scoped_keys,
+                    architecture="gemma4",
+                )
+            if xort_weight_by_layer:
+                skipped_xort_keys = _match_overlay_skipped_base_keys(
+                    xort_weight_by_layer,
+                    xort_bias_by_layer,
+                    base_scoped_keys,
+                    architecture="gemma4",
+                )
+            skipped_base_keys = skipped_l5_keys | skipped_xort_keys
+            ple_key_pfx = f"{base_p}.embed_tokens_per_layer"
+            for sf_path, hdr_keys in shard_headers:
+                useful_keys = [
+                    k for k in hdr_keys if _is_gemma4_text_key(k) and k not in skipped_base_keys
+                ]
+                if not useful_keys:
+                    skipped_base_shards.append(sf_path.name)
+                    continue
+                opened_base_shards.append(sf_path.name)
+                raw_all = mx.load(str(sf_path))
+                kept_eval: list[mx.array] = []
+                for k in useful_keys:
+                    tensor = raw_all[k]
+                    raw[k] = tensor
+                    loaded_base_tensors += 1
+                    if not k.startswith(ple_key_pfx):
+                        kept_eval.append(tensor)
+                del raw_all
+                if kept_eval:
+                    mx.eval(*kept_eval)  # guard: allow-eval
+                del kept_eval
+                mx.clear_cache()
+            has_any_scales = any(k.endswith(".scales") for k in text_header_keys)
+        else:
+            for sf_path in sf_files:
+                raw_all_plain: dict[str, mx.array] = mx.load(str(sf_path))
+                for k, v in raw_all_plain.items():
+                    if _is_gemma4_text_key(k):
+                        raw[k] = v
+                del raw_all_plain
+            has_any_scales = any(k.endswith(".scales") for k in raw)
+            base_p = _resolve_gemma4_base_prefix(raw.keys())
         dir_lower = str(self.model_dir).lower()
         prov_qmode = ""
         prov_file = self.model_dir / "provenance.json"
@@ -2508,7 +2732,6 @@ class FastGemma4Model:
             or qcfg.get("quant_method") == "gemma"
         )
 
-        base_p = "language_model.model" if any(k.startswith("language_model.model.") for k in raw) else "model"
         self.embed_tokens = _load_qembedding(
             raw,
             f"{base_p}.embed_tokens",
@@ -2809,6 +3032,8 @@ class FastGemma4Model:
         lm_prefix: str | None = None
         if "language_model.lm_head.weight" in raw:
             lm_prefix = "language_model.lm_head"
+        elif "model.language_model.lm_head.weight" in raw:
+            lm_prefix = "model.language_model.lm_head"
         elif "lm_head.weight" in raw:
             lm_prefix = "lm_head"
 
@@ -2949,6 +3174,8 @@ class FastGemma4Model:
         inv_full = _build_rope_inv_freq(tcfg, is_full=True)
 
         self.layers: list[dict[str, Any]] = []
+        loaded_l5_projections = 0
+        loaded_xort_projections = 0
         for i in range(self.num_layers):
             lp = f"{base_p}.layers.{i}"
             is_full = self.layer_types[i] == "full_attention"
@@ -2958,82 +3185,156 @@ class FastGemma4Model:
             layer_n_kv = self.n_global_kv_heads if layer_k_eq_v else self.n_kv_heads
             eff_interm = self.intermediate_size * (2 if (self.use_double_wide_mlp and is_shared) else 1)
 
-            q_proj_raw = _load_linear(
-                raw,
-                f"{lp}.self_attn.q_proj",
-                qcfg,
-                self.act_dtype,
-                expected_in_f=self.hidden_size,
-                auto_qat_q4_0=auto_qat_q4_0,
+            l5_tensors = (
+                l5_io_fns["load_layer"](l5_manifest.root, i, l5_manifest.layer_files[i])
+                if i in l5_layer_set
+                else None
             )
+            xort_tensors = (
+                xort_io_fns["load_layer"](xort_manifest.root, i, xort_manifest.layer_files[i])
+                if i in xort_layer_set
+                else None
+            )
+
+            def _take_overlay_linear(rel_stem: str) -> tuple[nn.Module | None, str | None]:
+                nonlocal loaded_l5_projections, loaded_xort_projections
+                full_stem = f"layers.{i}.{rel_stem}"
+                if l5_tensors is not None and f"{full_stem}.fused" in l5_tensors:
+                    loaded_l5_projections += 1
+                    return (
+                        l5_io_fns["load_linear"](
+                            l5_tensors, full_stem, manifest=l5_manifest, backend=l5_backend
+                        ),
+                        "l5",
+                    )
+                if (
+                    xort_tensors is not None
+                    and f"{full_stem}.packed" in xort_tensors
+                    and f"{full_stem}.meta" in xort_tensors
+                ):
+                    loaded_xort_projections += 1
+                    return (
+                        xort_io_fns["load_linear"](
+                            xort_tensors, full_stem, manifest=xort_manifest
+                        ),
+                        "xort",
+                    )
+                return None, None
+
+            qkv_src: str | None = None
             if not is_shared:
-                k_proj_raw = _load_linear(
-                    raw,
-                    f"{lp}.self_attn.k_proj",
-                    qcfg,
-                    self.act_dtype,
-                    expected_in_f=self.hidden_size,
-                    auto_qat_q4_0=auto_qat_q4_0,
+                ov_qkv, ov_qkv_src = _take_overlay_linear("self_attn.qkv_proj")
+                has_v_proj_key = (
+                    f"{lp}.self_attn.v_proj.weight" in all_header_keys
+                    if all_header_keys is not None
+                    else f"{lp}.self_attn.v_proj.weight" in raw
                 )
-                if layer_k_eq_v and f"{lp}.self_attn.v_proj.weight" not in raw:
-                    # Fuse ONLY [q_proj, k_proj] (`(n_q + n_kv)*D`) — zero wk duplication!
-                    qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw], self.act_dtype)
-                    eff_k_eq_v = True
+                if ov_qkv is not None:
+                    qkv_proj = ov_qkv
+                    qkv_src = ov_qkv_src
+                    eff_k_eq_v = bool(layer_k_eq_v and not has_v_proj_key)
                 else:
-                    v_proj_raw = _load_linear(
+                    q_proj_raw = _load_linear(
                         raw,
-                        f"{lp}.self_attn.v_proj",
+                        f"{lp}.self_attn.q_proj",
                         qcfg,
                         self.act_dtype,
                         expected_in_f=self.hidden_size,
                         auto_qat_q4_0=auto_qat_q4_0,
                     )
-                    qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw, v_proj_raw], self.act_dtype)
-                    eff_k_eq_v = False
+                    k_proj_raw = _load_linear(
+                        raw,
+                        f"{lp}.self_attn.k_proj",
+                        qcfg,
+                        self.act_dtype,
+                        expected_in_f=self.hidden_size,
+                        auto_qat_q4_0=auto_qat_q4_0,
+                    )
+                    if layer_k_eq_v and not has_v_proj_key:
+                        # Fuse ONLY [q_proj, k_proj] (`(n_q + n_kv)*D`) — zero wk duplication!
+                        qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw], self.act_dtype)
+                        eff_k_eq_v = True
+                    else:
+                        v_proj_raw = _load_linear(
+                            raw,
+                            f"{lp}.self_attn.v_proj",
+                            qcfg,
+                            self.act_dtype,
+                            expected_in_f=self.hidden_size,
+                            auto_qat_q4_0=auto_qat_q4_0,
+                        )
+                        qkv_proj = _fuse_linears([q_proj_raw, k_proj_raw, v_proj_raw], self.act_dtype)
+                        eff_k_eq_v = False
                 q_proj = None
                 w_kn = raw[f"{lp}.self_attn.k_norm.weight"].astype(self.act_dtype)
             else:
                 qkv_proj = None
-                q_proj = q_proj_raw
+                ov_q, _ = _take_overlay_linear("self_attn.q_proj")
+                q_proj = (
+                    ov_q
+                    if ov_q is not None
+                    else _load_linear(
+                        raw,
+                        f"{lp}.self_attn.q_proj",
+                        qcfg,
+                        self.act_dtype,
+                        expected_in_f=self.hidden_size,
+                        auto_qat_q4_0=auto_qat_q4_0,
+                    )
+                )
                 w_kn = None
                 eff_k_eq_v = False
 
-            o_proj = _load_linear(
-                raw,
-                f"{lp}.self_attn.o_proj",
-                qcfg,
-                self.act_dtype,
-                expected_in_f=self.n_q_heads * head_dim,
-                auto_qat_q4_0=auto_qat_q4_0,
+            ov_o, _ = _take_overlay_linear("self_attn.o_proj")
+            o_proj = (
+                ov_o
+                if ov_o is not None
+                else _load_linear(
+                    raw,
+                    f"{lp}.self_attn.o_proj",
+                    qcfg,
+                    self.act_dtype,
+                    expected_in_f=self.n_q_heads * head_dim,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                )
             )
-            gate_p = _load_linear(
-                raw,
-                f"{lp}.mlp.gate_proj",
-                qcfg,
-                self.act_dtype,
-                promote_bf16=promote_mlp,
-                expected_in_f=self.hidden_size,
-                auto_qat_q4_0=auto_qat_q4_0,
+            ov_gu, _ = _take_overlay_linear("mlp.gate_up_proj")
+            if ov_gu is not None:
+                gate_up_proj = ov_gu
+            else:
+                gate_p = _load_linear(
+                    raw,
+                    f"{lp}.mlp.gate_proj",
+                    qcfg,
+                    self.act_dtype,
+                    promote_bf16=promote_mlp,
+                    expected_in_f=self.hidden_size,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                )
+                up_p = _load_linear(
+                    raw,
+                    f"{lp}.mlp.up_proj",
+                    qcfg,
+                    self.act_dtype,
+                    promote_bf16=promote_mlp,
+                    expected_in_f=self.hidden_size,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                )
+                gate_up_proj = _fuse_linears([gate_p, up_p], self.act_dtype)
+            ov_dn, _ = _take_overlay_linear("mlp.down_proj")
+            down_p = (
+                ov_dn
+                if ov_dn is not None
+                else _load_linear(
+                    raw,
+                    f"{lp}.mlp.down_proj",
+                    qcfg,
+                    self.act_dtype,
+                    promote_bf16=promote_mlp,
+                    expected_in_f=eff_interm,
+                    auto_qat_q4_0=auto_qat_q4_0,
+                )
             )
-            up_p = _load_linear(
-                raw,
-                f"{lp}.mlp.up_proj",
-                qcfg,
-                self.act_dtype,
-                promote_bf16=promote_mlp,
-                expected_in_f=self.hidden_size,
-                auto_qat_q4_0=auto_qat_q4_0,
-            )
-            down_p = _load_linear(
-                raw,
-                f"{lp}.mlp.down_proj",
-                qcfg,
-                self.act_dtype,
-                promote_bf16=promote_mlp,
-                expected_in_f=eff_interm,
-                auto_qat_q4_0=auto_qat_q4_0,
-            )
-            gate_up_proj = _fuse_linears([gate_p, up_p], self.act_dtype)
             mlp_bits: int | None = None
             if isinstance(gate_up_proj, nn.QuantizedLinear):
                 mlp_bits = int(gate_up_proj.bits)
@@ -3082,15 +3383,35 @@ class FastGemma4Model:
                     eps=self.eps,
                     dtype=self.act_dtype,
                 )
-                moe_experts: Gemma4SwitchGLU | None = _load_moe_experts(
-                    raw,
-                    lp,
-                    qcfg,
-                    self.act_dtype,
-                    hidden_size=self.hidden_size,
-                    moe_interm=self.moe_intermediate_size,
-                    num_experts=layer_experts,
-                )
+                sw_gu_l5 = f"layers.{i}.mlp.switch_mlp.gate_up_proj.fused"
+                sw_gu_xort = f"layers.{i}.mlp.switch_mlp.gate_up_proj.packed"
+                if l5_tensors is not None and sw_gu_l5 in l5_tensors:
+                    moe_experts: Any = l5_io_fns["build_switch"](
+                        l5_tensors,
+                        i,
+                        manifest=l5_manifest,
+                        backend=l5_backend,
+                        act="geglu",
+                    )
+                    loaded_l5_projections += 1
+                elif xort_tensors is not None and sw_gu_xort in xort_tensors:
+                    moe_experts = xort_io_fns["build_switch"](
+                        xort_tensors,
+                        i,
+                        manifest=xort_manifest,
+                        act="geglu",
+                    )
+                    loaded_xort_projections += 1
+                else:
+                    moe_experts = _load_moe_experts(
+                        raw,
+                        lp,
+                        qcfg,
+                        self.act_dtype,
+                        hidden_size=self.hidden_size,
+                        moe_interm=self.moe_intermediate_size,
+                        num_experts=layer_experts,
+                    )
                 w_post_ff_1: mx.array | None = raw[f"{lp}.post_feedforward_layernorm_1.weight"].astype(self.act_dtype)
                 w_pre_ff_2: mx.array | None = raw[f"{lp}.pre_feedforward_layernorm_2.weight"].astype(self.act_dtype)
                 w_post_ff_2: mx.array | None = raw[f"{lp}.post_feedforward_layernorm_2.weight"].astype(self.act_dtype)
@@ -3155,29 +3476,77 @@ class FastGemma4Model:
                 ld["w_dn"] = down_p.weight
             if i == self.first_kv_shared - 1 and qkv_proj is not None:
                 q_dim = self.n_q_heads * head_dim
-                ld["kv_proj_only"] = _slice_kv_from_qkv(qkv_proj, q_dim)
-                ld["q_proj_split"] = _slice_q_from_qkv(qkv_proj, q_dim)
+                if qkv_src == "l5":
+                    out_f = int(qkv_proj.out_features)
+                    if 0 < q_dim < out_f:
+                        ld["q_proj_split"] = l5_io_fns["slice_rows"](qkv_proj, 0, q_dim)
+                        ld["kv_proj_only"] = l5_io_fns["slice_rows"](qkv_proj, q_dim, out_f)
+                elif qkv_src == "xort":
+                    out_f = int(qkv_proj.out_features)
+                    if 0 < q_dim < out_f:
+                        ld["q_proj_split"] = xort_io_fns["slice_rows"](qkv_proj, 0, q_dim)
+                        ld["kv_proj_only"] = xort_io_fns["slice_rows"](qkv_proj, q_dim, out_f)
+                else:
+                    ld["kv_proj_only"] = _slice_kv_from_qkv(qkv_proj, q_dim)
+                    ld["q_proj_split"] = _slice_q_from_qkv(qkv_proj, q_dim)
             self.layers.append(ld)
+            if has_overlay:
+                del l5_tensors, xort_tensors
+                lp_dot = f"{lp}."
+                for rk in [k for k in raw if k.startswith(lp_dot)]:
+                    del raw[rk]
+                mx.clear_cache()
 
         del raw
         self.swa_layers = [i for i in range(self.first_kv_shared) if not self.layers[i]["is_full"]]
         self.full_layers = [i for i in range(self.first_kv_shared) if self.layers[i]["is_full"]]
         self.swa_slot = {l: k for k, l in enumerate(self.swa_layers)}
         self.full_slot = {l: k for k, l in enumerate(self.full_layers)}
-        self._l5_dir: Path | None = None
-        self._l5_backend: str | None = None
-        self._xort_dir: Path | None = None
-        if l5_dir is not None:
-            from fast_shared.l5_io import install_l5_adapters_from_dir
-
-            install_l5_adapters_from_dir(self, l5_dir, backend=l5_backend)
-            self._l5_dir = Path(l5_dir).expanduser().resolve()
-            self._l5_backend = str(l5_backend)
-        if xort_dir is not None:
-            from fast_shared.xort_io import install_xort_adapters_from_dir
-
-            install_xort_adapters_from_dir(self, xort_dir)
-            self._xort_dir = Path(xort_dir).expanduser().resolve()
+        if l5_manifest is not None:
+            self._l5_dir: Path | None = l5_manifest.root
+            self._l5_backend: str | None = str(l5_backend)
+            self._l5_load_stats: dict[str, Any] | None = {
+                "format_version": l5_manifest.format_version,
+                "kind": l5_manifest.kind,
+                "box_bits": l5_manifest.box_bits,
+                "symmetric": l5_manifest.symmetric,
+                "use_subgain": l5_manifest.use_subgain,
+                "input_transform": l5_manifest.input_transform,
+                "backend": str(l5_backend),
+                "loaded_l5_layers": sorted(l5_layer_set),
+                "loaded_l5_layer_count": len(l5_layer_set),
+                "loaded_l5_projection_count": loaded_l5_projections,
+                "skipped_base_tensor_count": len(skipped_l5_keys),
+                "loaded_base_tensor_count": loaded_base_tensors,
+                "total_base_shards": len(sf_files),
+                "opened_base_shards": len(opened_base_shards),
+                "opened_base_shard_names": opened_base_shards,
+                "skipped_base_shards": skipped_base_shards,
+            }
+        else:
+            self._l5_dir = None
+            self._l5_backend = None
+            self._l5_load_stats = None
+        if xort_manifest is not None:
+            self._xort_dir: Path | None = xort_manifest.root
+            self._xort_load_stats: dict[str, Any] | None = {
+                "format_version": xort_manifest.format_version,
+                "codec": xort_manifest.codec,
+                "kind": xort_manifest.kind,
+                "L": xort_manifest.L,
+                "loaded_xort_layers": sorted(xort_layer_set),
+                "loaded_xort_layer_count": len(xort_layer_set),
+                "loaded_xort_projection_count": loaded_xort_projections,
+                "skipped_base_tensor_count": len(skipped_xort_keys),
+                "loaded_base_tensor_count": loaded_base_tensors,
+                "total_base_shards": len(sf_files),
+                "opened_base_shards": len(opened_base_shards),
+                "opened_base_shard_names": opened_base_shards,
+                "skipped_base_shards": skipped_base_shards,
+            }
+        else:
+            self._xort_dir = None
+            self._xort_load_stats = None
 
         mx.eval(self._eval_targets())
         self.param_gb = sum(int(v.nbytes) for _, v in tree_flatten(self._eval_targets())) / (1024**3)
