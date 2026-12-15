@@ -51,7 +51,9 @@ from .l5_d8 import (
     VALID_L5_CODECS,
     VALID_L5_D8_INPUT_TRANSFORMS,
     L5D8Linear,
+    _validate_d8_ldlq_args,
     l5_d8_bpw_for_codec,
+    quantize_l5_d8_layer_weights,
     resolve_l5_codec_for_k,
 )
 from .l5_lattice import (
@@ -1758,6 +1760,10 @@ def _select_l5_linear_with_optional_h_diag(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    hessian: Any | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str | None = None,
+    stem: str | None = None,
 ) -> L5Linear | L5D8Linear:
     req_codec = str(spec.get("codec", DEFAULT_L5_CODEC))
     box_bits = int(spec["box_bits"])
@@ -1767,24 +1773,72 @@ def _select_l5_linear_with_optional_h_diag(
     in_tf = str(spec["input_transform"])
 
     if req_codec in L5_D8_CODECS:
-        w_chk, _ = _extract_dense_weight_and_bias(m)
+        w_chk, b_chk = _extract_dense_weight_and_bias(m)
         k_dim = int(w_chk.shape[1])
         eff_codec, fb_bits = resolve_l5_codec_for_k(req_codec, k_dim)
         if eff_codec in L5_D8_CODECS:
-            return L5D8Linear.from_linear(
-                m,
-                bpw=l5_d8_bpw_for_codec(eff_codec),
+            if hessian is None and ldlq_direction is None:
+                return L5D8Linear.from_linear(
+                    m,
+                    bpw=l5_d8_bpw_for_codec(eff_codec),
+                    input_transform=in_tf,
+                    encoder_mode=encoder_mode,
+                    enable_coarse_bit=bool(spec.get("enable_coarse_bit", True)),
+                    rht_seed=int(spec["rht_seed"]),
+                    rht_block_size=int(spec["rht_block_size"]),
+                    backend=backend,
+                )
+            d8_bpw = l5_d8_bpw_for_codec(eff_codec)
+            rht_blk = int(spec["rht_block_size"])
+            rht_s = int(spec["rht_seed"])
+            eff_sb = None
+            if in_tf == "rht4096":
+                from .l5_metal import make_rht_sign_bits
+
+                eff_sb = make_rht_sign_bits(rht_blk, seed=rht_s)
+            d8_kw: dict[str, Any] = {
+                "bpw": d8_bpw,
+                "input_transform": in_tf,
+                "encoder_mode": encoder_mode,
+                "enable_coarse_bit": bool(spec.get("enable_coarse_bit", True)),
+                "rht_sign_bits": eff_sb,
+                "rht_seed": rht_s,
+                "rht_block_size": rht_blk,
+                "return_stats": False,
+            }
+            if hessian is not None:
+                d8_kw["H"] = hessian
+                d8_kw["damp_frac"] = damp_frac
+            if ldlq_direction is not None:
+                d8_kw["ldlq_direction"] = ldlq_direction
+            fused = quantize_l5_d8_layer_weights(w_chk, **d8_kw)
+            return L5D8Linear(
+                fused,
+                bias=b_chk,
+                bpw=d8_bpw,
                 input_transform=in_tf,
-                encoder_mode=encoder_mode,
                 enable_coarse_bit=bool(spec.get("enable_coarse_bit", True)),
-                rht_seed=int(spec["rht_seed"]),
-                rht_block_size=int(spec["rht_block_size"]),
+                rht_sign_bits=eff_sb,
+                rht_seed=rht_s,
+                rht_block_size=rht_blk,
                 backend=backend,
+            )
+        if hessian is not None:
+            label = f" for {stem!r}" if stem else ""
+            raise ValueError(
+                f"hessian_map entry{label} is not supported when K={k_dim} falls back from "
+                f"{req_codec!r} to {L5_BOX_CODEC_G64!r}"
             )
         # Non-128-divisible shape (e.g. Gemma-4 K=704 = 11x64): automatic fallback to l5_box_g64.
         box_bits = fb_bits
         if in_tf == "fwht128":
             in_tf = "fwht64"
+    elif hessian is not None:
+        label = f" for {stem!r}" if stem else ""
+        raise ValueError(
+            f"hessian_map entry{label} is only supported for L5 D_8 codecs {L5_D8_CODECS}, "
+            f"got codec={req_codec!r}"
+        )
 
     # Standalone L5Linear has no runtime input permutation; ESG_32 is only mathematically
     # valid via paired `apply_swiglu_esg_permutation` on `(gate, up, down)` BEFORE packing.
@@ -1889,6 +1943,9 @@ def _quantize_or_reuse_l5_linear(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    hessian_map: Mapping[str, Any] | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str | None = None,
 ) -> tuple[L5Linear | L5D8Linear, dict[str, Any]]:
     m = _unwrap_linear(mod)
     if isinstance(m, _L5_LINEAR_TYPES):
@@ -1904,6 +1961,7 @@ def _quantize_or_reuse_l5_linear(
     if override:
         spec.update(override)
     h_diag = _lookup_h_diag(h_diag_map, stem)
+    hessian = _lookup_h_diag(hessian_map, stem)
     l5_lin = _select_l5_linear_with_optional_h_diag(
         m,
         spec,
@@ -1914,6 +1972,10 @@ def _quantize_or_reuse_l5_linear(
         adaptive_fwht_gate=adaptive_fwht_gate,
         use_esg=use_esg,
         damp_ratio=damp_ratio,
+        hessian=hessian,
+        damp_frac=damp_frac,
+        ldlq_direction=ldlq_direction,
+        stem=stem,
     )
     diff = _module_spec_diff(l5_lin, defaults)
     if override:
@@ -2159,6 +2221,9 @@ def save_l5_model_dir(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    hessian_map: Mapping[str, Any] | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str | None = None,
 ) -> L5LayerManifest:
     """Quantize (or export existing L5 adapters) layer-by-layer to ``l5_dir`` with flat peak RAM.
 
@@ -2199,6 +2264,25 @@ def save_l5_model_dir(
             v_bits, dual_grid, symmetric=symmetric, context="save_l5_model_dir"
         )
     _validate_l5_backend(backend)
+    eff_damp_frac, _, _ = _validate_d8_ldlq_args(damp_frac, "bwd", False)
+    eff_ldlq_dir: str | None = None
+    if hessian_map is not None or ldlq_direction is not None:
+        has_d8_override = any(
+            isinstance(entry, Mapping) and entry.get("codec") in L5_D8_CODECS
+            for entry in (projection_specs or {}).values()
+        )
+        if v_codec not in L5_D8_CODECS and not has_d8_override:
+            bad_args = [
+                name
+                for name, val in (("hessian_map", hessian_map), ("ldlq_direction", ldlq_direction))
+                if val is not None
+            ]
+            raise ValueError(
+                f"{' and '.join(bad_args)} only supported for L5 D_8 codecs {L5_D8_CODECS}, "
+                f"got codec={v_codec!r}"
+            )
+        if ldlq_direction is not None:
+            _, eff_ldlq_dir, _ = _validate_d8_ldlq_args(eff_damp_frac, ldlq_direction, False)
 
     l5_root = Path(l5_dir).expanduser().resolve()
     l5_root.mkdir(parents=True, exist_ok=True)
@@ -2280,6 +2364,9 @@ def save_l5_model_dir(
             "adaptive_fwht_gate": adaptive_fwht_gate,
             "use_esg": False,
             "damp_ratio": damp_ratio,
+            "hessian_map": hessian_map,
+            "damp_frac": eff_damp_frac,
+            "ldlq_direction": eff_ldlq_dir,
         }
         wcvp_moe_kw = {
             "h_diag_map": h_diag_map,
@@ -2307,6 +2394,11 @@ def save_l5_model_dir(
                 _wgu_d, _bgu_d = _extract_dense_weight_and_bias(_unwrap_linear(gu_dict_sub))
                 _wdn_d, _bdn_d = _extract_dense_weight_and_bias(_unwrap_linear(dn_dict_sub))
                 if int(_wgu_d.shape[0]) == 2 * int(_wdn_d.shape[1]) and int(_wdn_d.shape[1]) % 32 == 0:
+                    if _lookup_h_diag(hessian_map, dn_dict_stem) is not None:
+                        raise ValueError(
+                            f"use_esg=True cannot be combined with hessian_map entry for "
+                            f"{dn_dict_stem!r} (ESG permutes down_proj input channels)"
+                        )
                     from .weighted_cvp import apply_swiglu_esg_permutation
 
                     _mid_d = int(_wdn_d.shape[1])
@@ -2338,6 +2430,9 @@ def save_l5_model_dir(
                         "adaptive_fwht_gate": adaptive_fwht_gate,
                         "use_esg": False,
                         "damp_ratio": damp_ratio,
+                        "hessian_map": hessian_map,
+                        "damp_frac": eff_damp_frac,
+                        "ldlq_direction": eff_ldlq_dir,
                     }
 
             dict_proj_map = (
@@ -2389,6 +2484,13 @@ def save_l5_model_dir(
                 isinstance(moe_ex, FastL5SwitchGLUAdapter)
                 or (getattr(moe_ex, "gate_up_proj", None) is not None and getattr(moe_ex, "down_proj", None) is not None)
             ):
+                if hessian_map is not None:
+                    for moe_stem in (f"{lpx}.mlp.switch_mlp.gate_up_proj", f"{lpx}.mlp.switch_mlp.down_proj"):
+                        if _lookup_h_diag(hessian_map, moe_stem) is not None:
+                            raise ValueError(
+                                f"hessian_map entry for MoE projection {moe_stem!r} is not supported "
+                                f"(L5 MoE experts use {L5_BOX_CODEC_G64!r})"
+                            )
                 adapter, moe_diffs = _quantize_or_reuse_l5_switch_glu(
                     moe_ex,
                     li,
@@ -2423,6 +2525,13 @@ def save_l5_model_dir(
         # 1. MoE routed experts (`Qwen4LanguageModel` `_SwitchGLU` or `FastL5SwitchGLUAdapter`)
         mlp = getattr(layer, "mlp", None)
         if mlp is not None and hasattr(mlp, "switch_mlp") and getattr(mlp, "switch_mlp") is not None:
+            if hessian_map is not None:
+                for moe_stem in (f"{lpx}.mlp.switch_mlp.gate_up_proj", f"{lpx}.mlp.switch_mlp.down_proj"):
+                    if _lookup_h_diag(hessian_map, moe_stem) is not None:
+                        raise ValueError(
+                            f"hessian_map entry for MoE projection {moe_stem!r} is not supported "
+                            f"(L5 MoE experts use {L5_BOX_CODEC_G64!r})"
+                        )
             adapter, moe_diffs = _quantize_or_reuse_l5_switch_glu(
                 mlp.switch_mlp,
                 li,
@@ -2527,7 +2636,10 @@ def save_l5_model_dir(
             if (
                 not isinstance(_unwrap_linear(q_sub), _L5_LINEAR_TYPES)
                 and not isinstance(_unwrap_linear(g_sub), _L5_LINEAR_TYPES)
-                and _lookup_h_diag(h_diag_map, q_stem) is not None
+                and (
+                    _lookup_h_diag(h_diag_map, q_stem) is not None
+                    or _lookup_h_diag(hessian_map, q_stem) is not None
+                )
             ):
                 wq_d, bq_d = _extract_dense_weight_and_bias(q_sub)
                 wg_d, bg_d = _extract_dense_weight_and_bias(g_sub)
@@ -2708,6 +2820,11 @@ def save_l5_model_dir(
                     isinstance(_unwrap_linear(sub_x), _L5_LINEAR_TYPES)
                     for sub_x in (_g_src, _u_src, mlp_mod.down_proj)
                 ):
+                    if _lookup_h_diag(hessian_map, d_stem) is not None:
+                        raise ValueError(
+                            f"use_esg=True cannot be combined with hessian_map entry for "
+                            f"{d_stem!r} (ESG permutes down_proj input channels)"
+                        )
                     from .weighted_cvp import apply_swiglu_esg_permutation
 
                     _wg, _bg = _extract_dense_weight_and_bias(_unwrap_linear(_g_src))
@@ -2737,6 +2854,9 @@ def save_l5_model_dir(
                 "adaptive_fwht_gate": adaptive_fwht_gate,
                 "use_esg": False,
                 "damp_ratio": damp_ratio,
+                "hessian_map": hessian_map,
+                "damp_frac": eff_damp_frac,
+                "ldlq_direction": eff_ldlq_dir,
             }
             if hasattr(mlp_mod, "gate_up"):
                 named_gu = _unpack_group_to_named_modules(mlp_mod.gate_up)
@@ -2849,6 +2969,11 @@ def save_l5_model_dir(
     else:
         kind = "dense"
 
+    merged_extra: Mapping[str, Any] | None = extra_metadata
+    if eff_ldlq_dir is not None:
+        extra_dict = dict(extra_metadata or {})
+        extra_dict["ldlq_direction"] = eff_ldlq_dir
+        merged_extra = extra_dict
     write_l5_manifest(
         l5_root,
         kind=kind,
@@ -2862,7 +2987,7 @@ def save_l5_model_dir(
         projection_specs=recorded_specs or None,
         dual_grid=v_dg,
         codec=v_codec,
-        extra_metadata=extra_metadata,
+        extra_metadata=merged_extra,
     )
     return discover_l5_layer_files(l5_root, layers=target_layers)
 

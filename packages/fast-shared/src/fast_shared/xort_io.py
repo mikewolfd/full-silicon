@@ -51,9 +51,11 @@ from .xor_trellis_metal import (
 )
 from .xort3_metal import (
     DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+    DEFAULT_XORT3_LDLQ_DIRECTION,
     DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M,
     XORT3_CODEC_TAG,
     XORT3_L,
+    _validate_ldlq_direction,
     qmm_xort3,
     quantize_xort3_weights,
     validate_xort3_g128_tensors,
@@ -331,10 +333,16 @@ class Xort3Linear(nn.Module):
         H: Any | None = None,
         h_diag: Any | None = None,
         damp_frac: float = DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+        ldlq_direction: str | None = None,
         n_alpha: int = 2,
         alpha_grid: tuple[float, ...] | None = None,
         prefill_dequant_min_m: int = DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M,
     ) -> Xort3Linear:
+        eff_ldlq_dir = (
+            DEFAULT_XORT3_LDLQ_DIRECTION
+            if ldlq_direction is None
+            else _validate_ldlq_direction(ldlq_direction)
+        )
         w, bias = _extract_weight_and_bias(linear)
         k_dim = int(w.shape[-1])
         packed, meta = quantize_xort3_weights(
@@ -345,6 +353,7 @@ class Xort3Linear(nn.Module):
             n_alpha=n_alpha,
             alpha_grid=alpha_grid,
             return_stats=False,
+            ldlq_direction=eff_ldlq_dir,
         )
         p_mx = packed if isinstance(packed, mx.array) else mx.array(packed, dtype=mx.uint32)
         m_mx = meta if isinstance(meta, mx.array) else mx.array(meta, dtype=mx.uint32)
@@ -1740,6 +1749,7 @@ def _pack_xort_linear(
     codec: str = XORT_CODEC_XORT2,
     hessian_map: Mapping[str, Any] | None = None,
     damp_frac: float = DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+    ldlq_direction: str | None = None,
 ) -> XortLinear | Xort3Linear:
     inner = _unwrap_linear(mod)
     if codec == XORT_CODEC_XORT3:
@@ -1752,6 +1762,7 @@ def _pack_xort_linear(
             H=H,
             h_diag=h_d,
             damp_frac=damp_frac,
+            ldlq_direction=ldlq_direction,
             n_alpha=n_alpha,
             alpha_grid=alpha_grid,
         )
@@ -1838,6 +1849,7 @@ def save_xort_model_dir(
     codec: str = XORT_CODEC_XORT2,
     hessian_map: Mapping[str, Any] | None = None,
     damp_frac: float = DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+    ldlq_direction: str | None = None,
 ) -> XortLayerManifest:
     """Quantize dense and/or MoE decoder layers to ``xort_dir`` with flat peak RAM.
 
@@ -1860,6 +1872,14 @@ def save_xort_model_dir(
             "Plain Block-LDLQ(128) is disabled on 2.25 bpw xort_g128; "
             "use codec='xort3_g128' or diagonal h_diag_map"
         )
+    eff_ldlq_dir: str | None = None
+    if ldlq_direction is not None:
+        if eff_codec != XORT_CODEC_XORT3:
+            raise ValueError(
+                f"ldlq_direction is only supported for codec={XORT_CODEC_XORT3!r}, "
+                f"got codec={eff_codec!r}"
+            )
+        eff_ldlq_dir = _validate_ldlq_direction(ldlq_direction)
     eff_L = XORT3_L if eff_codec == XORT_CODEC_XORT3 else int(L)
     pack_kw = dict(
         h_diag_map=h_diag_map,
@@ -1869,6 +1889,7 @@ def save_xort_model_dir(
         codec=eff_codec,
         hessian_map=hessian_map,
         damp_frac=damp_frac,
+        ldlq_direction=eff_ldlq_dir,
     )
 
     root = Path(xort_dir).expanduser().resolve()
@@ -2170,6 +2191,9 @@ def save_xort_model_dir(
         mx.clear_cache()
 
     kind = "mixed" if (saw_dense and saw_moe) else ("moe" if saw_moe else "dense")
+    merged_extra = dict(extra_metadata or {})
+    if eff_ldlq_dir is not None:
+        merged_extra["ldlq_direction"] = eff_ldlq_dir
     manifest_payload = {
         "format_version": XORT_MANIFEST_FORMAT_VERSION,
         "codec": eff_codec,
@@ -2177,7 +2201,7 @@ def save_xort_model_dir(
         "L": int(eff_L),
         "layer_files": {str(k): v for k, v in sorted(layer_files.items())},
         "k_dims": k_dims,
-        "extra_metadata": dict(extra_metadata or {}),
+        "extra_metadata": merged_extra,
     }
     (root / XORT_MANIFEST_FILENAME).write_text(
         json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8"
