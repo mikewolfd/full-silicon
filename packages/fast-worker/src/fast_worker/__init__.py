@@ -5,11 +5,9 @@ Pure Python 3.12+ standard library core (zero MLX, numpy, or fast_shared imports
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
-
 __version__ = "0.1.0"
 
-if TYPE_CHECKING:
+if False:  # pragma: no cover — static type-checking exports without eager `typing` import (~4.5 ms saved)
     from ._mlx_pause_hook import get_mlx_pause_hook_dir as get_mlx_pause_hook_dir
     from .agent import (
         AgentConfig as AgentConfig,
@@ -237,7 +235,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = ["__version__", *sorted(_EXPORTS.keys())]
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> object:
     target = _EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

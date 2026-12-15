@@ -3705,8 +3705,43 @@ def test_review_p1_zero_max_jumps_max_wait_priority_inversion_and_jump_accountin
     assert s_p10_j0.starvation_promoted is False
     assert s_p10_j0.promotion_reason is None
     assert s_p10_j0.effective_priority == 10
-    assert s_p10_j0.sort_key == (10, 0, 100.0, 0.0, "p10-j0")
+    assert s_p10_j0.sort_key == (10, 1, 10.0, 100.0, "p10-j0")
     assert s_p0.sort_key < s_p10_j0.sort_key
+
+    # Regression (fs-w8me): A brand-new long job with job.max_jumps=0 in an Aged-SJF
+    # queue (queue.bopf_max_jumps=4) MUST stay in Band 1 behind an older shorter job at
+    # the same priority (never VIP-bypassing into Band 0).
+    p0_old_short_j3 = JobRecord(
+        job_id="p0-old-short",
+        spec=JobSpec.from_profile(
+            Profile.GPU,
+            ["python", "short.py"],
+            priority=0,
+            est_sec=30.0,
+            max_jumps=4,
+            max_wait_sec=1800.0,
+        ),
+        enqueued_at=10.0,
+        jumps_suffered=3,
+    )
+    p0_new_long_j0 = JobRecord(
+        job_id="p0-new-long-j0",
+        spec=JobSpec.from_profile(
+            Profile.GPU,
+            ["python", "long.py"],
+            priority=0,
+            est_sec=3600.0,
+            max_jumps=0,
+            max_wait_sec=1800.0,
+        ),
+        enqueued_at=100.0,
+        jumps_suffered=0,
+    )
+    s_short = policy.score_job(p0_old_short_j3, q_default, now=100.0)
+    s_long_j0 = policy.score_job(p0_new_long_j0, q_default, now=100.0)
+    assert s_long_j0.starvation_promoted is False
+    assert s_long_j0.sort_key[1] == 1
+    assert s_short.sort_key < s_long_j0.sort_key
 
     # After actually waiting >= max_wait_sec (> 0), priority=10 with max_jumps=0 DOES promote to 0.
     s_p10_starved = policy.score_job(p10_zero_jumps, q_default, now=1900.0)

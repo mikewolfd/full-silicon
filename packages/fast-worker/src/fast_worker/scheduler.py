@@ -1060,11 +1060,12 @@ class BoPFAgedSJFPolicy:
         offset_priority = raw_priority + owner_offset
         effective_priority = 0 if (starvation_promoted and offset_priority >= 1) else offset_priority
 
-        if starvation_promoted or effective_max_jumps == 0:
+        if starvation_promoted or int(queue.bopf_max_jumps) == 0:
             # Effective priority band FIRST (starved priority >= 1 promotes to 0 so it
             # beats newly arriving priority=0 jobs while still yielding to urgent priority < 0;
-            # effective_max_jumps == 0 enforces strict intra-band FIFO without cross-priority
-            # promotion until actual starvation occurs), then FIFO by (enqueued_at, job_id).
+            # queue.bopf_max_jumps == 0 enforces queue-wide strict intra-band FIFO without
+            # allowing a per-job max_jumps == 0 to bypass shorter same-priority jobs in
+            # Aged-SJF queues), then FIFO by (enqueued_at, job_id).
             sort_key = (effective_priority, 0, float(job.enqueued_at), 0.0, job.job_id)
         else:
             # Priority band FIRST, then non-promoted hyperbolic aged_est, then FIFO tie-break.
