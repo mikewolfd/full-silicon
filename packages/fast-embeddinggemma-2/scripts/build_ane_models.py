@@ -88,6 +88,8 @@ def build_ane_packed_w8(
     H = 512
 
     def _rmsnorm_ch(x, weight_opt, prefix: str):
+        # Unscaled FP16 x*x assumes |h| <= 255.94 (sqrt(65504)); valid for EmbeddingGemma-2
+        # (H=512 <= 2048, empirical max |h| <= 52.41). Use max-abs scaling if activations exceed 255.94.
         eps = np.float16(FP16_MIN_NORMAL)
         msq = mb.reduce_mean(x=mb.mul(x=x, y=x, name=prefix + "_sq"), axes=[1], keep_dims=True, name=prefix + "_msq")
         rsq = mb.rsqrt(x=mb.add(x=msq, y=eps, name=prefix + "_ae"), name=prefix + "_rsq")

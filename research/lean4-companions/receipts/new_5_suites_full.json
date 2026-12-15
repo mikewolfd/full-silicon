@@ -1,0 +1,469 @@
+{
+ "tool": "research/lean4-companions/verify_all_lean.py",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+ "host": {
+  "machine": "arm64",
+  "system": "Darwin",
+  "release": "25.6.0"
+ },
+ "options": {
+  "tier": "standard",
+  "suites": [
+   "bfbm_landmarks",
+   "steal_pivots",
+   "conformal_subspace",
+   "wave3_gaps_pure",
+   "wave3_gaps_analytic"
+  ],
+  "stages": [
+   "static",
+   "build",
+   "leanchecker",
+   "audit",
+   "verifiers"
+  ],
+  "vacuity": true,
+  "vacuity_sample": 3,
+  "paranoid": false,
+  "jobs": 1
+ },
+ "started_unix": 1797306959,
+ "wall_sec": 237.4,
+ "swap_used_mib_before": 7667.69,
+ "swap_used_mib_after": 7667.69,
+ "summary": {
+  "suites": 5,
+  "passed": 5,
+  "failed": 0
+ },
+ "results": [
+  {
+   "id": "bfbm_landmarks",
+   "path": "research/lean4-companions/lean4_bfbm_landmarks",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 5285
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache FlatOrthGlobalProofs NestedLatticeRealProofs",
+     "rc": 0,
+     "sec": 2.3,
+     "peak_rss_gib": 0.71,
+     "tail": [
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Constructions.Pi` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.FieldSimp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.Positivity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [5464/5465] Ran NestedLatticeRealProofs:irArts",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Basic.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Measure.Lebesgue.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Measure.Lebesgue.EqHaar` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Integral.Bochner.Set` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Group.Measure` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Group.MeasurableEquiv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Group.Arithmetic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.MeasureTheory.Constructions.Pi` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.FieldSimp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NestedLatticeRealProofs.lean: imports `Mathlib.Tactic.Positivity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (5465 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker FlatOrthGlobalProofs",
+       "rc": 0,
+       "sec": 9.2,
+       "peak_rss_gib": 1.846,
+       "tail": [],
+       "module": "FlatOrthGlobalProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker NestedLatticeRealProofs",
+       "rc": 0,
+       "sec": 15.8,
+       "peak_rss_gib": 2.558,
+       "tail": [],
+       "module": "NestedLatticeRealProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py FlatOrthGlobalProofs.lean --run-lean --lake-dir . --spec FlatOrthGlobalSpec.lean --vacuity-check --vacuity-theorem minimax_two_orthonormal_five_41_split --vacuity-theorem minimax_two_orthonormal_five_41_attained --vacuity-theorem o5_no_zero_below_two_div_sqrt13",
+       "rc": 0,
+       "sec": 43.7,
+       "peak_rss_gib": 3.087,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "FlatOrthGlobalProofs.lean vs FlatOrthGlobalSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NestedLatticeRealProofs.lean --run-lean --lake-dir . --spec NestedLatticeRealSpec.lean --vacuity-check --vacuity-theorem phiA2_normSq --vacuity-theorem phiA2_preserves_A2 --vacuity-theorem phiA2_A2_coset_index_eq_3",
+       "rc": 0,
+       "sec": 25.6,
+       "peak_rss_gib": 3.522,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NestedLatticeRealProofs.lean vs NestedLatticeRealSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 6
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_bfbm_exact_q.py",
+       "rc": 0,
+       "sec": 0.1,
+       "peak_rss_gib": 0.019,
+       "tail": [
+        "[PASS] verify_bfbm_exact_q: ALL exact-Q checks + negative controls + AST zero-float audit PASSED."
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 96.8
+  },
+  {
+   "id": "steal_pivots",
+   "path": "research/lean4-companions/lean4_steal_pivots",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 4108
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache StealPivotsProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (6 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker StealPivotsProofs",
+       "rc": 0,
+       "sec": 3.5,
+       "peak_rss_gib": 0.413,
+       "tail": [],
+       "module": "StealPivotsProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py StealPivotsProofs.lean --run-lean --lake-dir . --spec StealPivotsSpec.lean --vacuity-check --vacuity-theorem thm1a_lloyd_max_orth_decomposition_and_unbiased_gamma --vacuity-theorem thm1b_qjl_vs_gammaK_distractor_variance_crossover --vacuity-theorem thm1c_q3_turboquant_kill_and_q4_isobit_dominance",
+       "rc": 0,
+       "sec": 12.8,
+       "peak_rss_gib": 0.681,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "StealPivotsProofs.lean vs StealPivotsSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_steal_pivots_exact_q.py",
+       "rc": 0,
+       "sec": 3.2,
+       "peak_rss_gib": 0.023,
+       "tail": [
+        "EXACT-Q REPLAY PASSED (0 floats, AST-verified):",
+        "  [PASS] Family 1 (TurboQuant QJL vs 0b gamma_K*) (2 negative control(s))",
+        "  [PASS] Family 2 (SplitZip-Top15-Sentinel) (1 negative control(s))",
+        "  [PASS] Family 3 (OSQ-(4+4+2) 2-Term SDOT & Rep-Tile) (1 negative control(s))",
+        "  [PASS] Family 4 (BM25 min(EF128, OptPFD128)) (1 negative control(s))",
+        "  [PASS] Family 5 (CELT Excess & FP32 Cap) (1 negative control(s))",
+        "  [PASS] Family 6 (1-Pass R_{r,l} Kurtosis & Paley H_12) (3 negative control(s))",
+        "Total negative controls verified: 9 (>= 6 required)"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 19.6
+  },
+  {
+   "id": "conformal_subspace",
+   "path": "research/lean4-companions/lean4_conformal_subspace",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 3616
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache ConformalSubspaceProofs",
+     "rc": 0,
+     "sec": 2.1,
+     "peak_rss_gib": 0.707,
+     "tail": [
+      "Build completed successfully (5582 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker ConformalSubspaceProofs",
+       "rc": 0,
+       "sec": 7.7,
+       "peak_rss_gib": 2.197,
+       "tail": [],
+       "module": "ConformalSubspaceProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ConformalSubspaceProofs.lean --run-lean --lake-dir . --spec ConformalSubspaceSpec.lean --vacuity-check --vacuity-theorem thm_f1_1_pid_saturation_horizon_and_tan_thresholds --vacuity-theorem thm_f1_2_conformal_pid_finite_horizon_telescoping --vacuity-theorem thm_f1_3_batch_lag_pid_t0_stability_and_negctrl",
+       "rc": 0,
+       "sec": 27.8,
+       "peak_rss_gib": 1.924,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ConformalSubspaceProofs.lean vs ConformalSubspaceSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_conformal_subspace_exact_q.py",
+       "rc": 0,
+       "sec": 0.0,
+       "peak_rss_gib": 0.017,
+       "tail": [
+        "OK: all 5 theorem families + negative controls verified (pure-stdlib exact Q + math transcendental sanity)."
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 37.8
+  },
+  {
+   "id": "wave3_gaps_pure",
+   "path": "research/lean4-companions/lean4_wave3_gaps_pure",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 5401
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Wave3GapsPureProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (6 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Wave3GapsPureProofs",
+       "rc": 0,
+       "sec": 5.3,
+       "peak_rss_gib": 0.599,
+       "tail": [],
+       "module": "Wave3GapsPureProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Wave3GapsPureProofs.lean --run-lean --lake-dir . --spec Wave3GapsPureSpec.lean --vacuity-check --vacuity-theorem thm_g1_prefix_code_soundness_and_bhi_wall --vacuity-theorem thm_g1_gray_code_prefix_invariance_and_diameter --vacuity-theorem thm_g1_finite_am_gm_and_adaptive_column_bit_wall",
+       "rc": 0,
+       "sec": 14.9,
+       "peak_rss_gib": 0.981,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Wave3GapsPureProofs.lean vs Wave3GapsPureSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_wave3_gaps_pure_exact_q.py",
+       "rc": 0,
+       "sec": 0.2,
+       "peak_rss_gib": 0.025,
+       "tail": [
+        "[PASS] Group 1 (W3-2A+2B PrefixCode & Q4 Bulk-LB)",
+        "[PASS] Group 2 (W3-11B+P9A-2 M-RoPE, VarB1, Clamping, Nyquist)",
+        "[PASS] Group 3 (W3-5A Superlevel Trie & Distinct-Sibling Guard)",
+        "[PASS] Group 4 (W3-9A LogScaleIsometry & Direct log2_g Bypass)",
+        "[PASS] Group 5 (W3-1B Roofline_C_bw Cancellation & s_bw Separation)",
+        "[PASS] Group 6 (W3-12B+6A D16CW, Free True E8 Parity, H4 600-Cell)",
+        "[PASS] Group 7 (P4A-1b GDN-Fovea Floor, Forget-Faster & Crossover)",
+        "[PASS] Group 8 (P5B-1 Global Quantile Blindness vs min_window_margin)",
+        "[PASS] Group 9 (P5B-3 PoTAS Exceedance Affine Equivariance)",
+        "[PASS] Group 10 (P6B Hyperbolic BoPF & Hetero Makespan)",
+        "[PASS] Group 11 (Notes L1-L3 int8_ef4, Sticky Monad, 2-Way Block-LDLQ)",
+        "ALL 11 GROUPS + NEGATIVE CONTROLS PASSED (ZERO-FLOAT EXACT Q)"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 20.7
+  },
+  {
+   "id": "wave3_gaps_analytic",
+   "path": "research/lean4-companions/lean4_wave3_gaps_analytic",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 5576
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Wave3AnalyticProofs",
+     "rc": 0,
+     "sec": 1.7,
+     "peak_rss_gib": 0.713,
+     "tail": [
+      "Build completed successfully (6360 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Wave3AnalyticProofs",
+       "rc": 0,
+       "sec": 8.3,
+       "peak_rss_gib": 2.408,
+       "tail": [],
+       "module": "Wave3AnalyticProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Wave3AnalyticProofs.lean --run-lean --lake-dir . --spec Wave3AnalyticSpec.lean --vacuity-check --vacuity-theorem thm_W3_13B_1_sawtooth_parseval_and_autocov --vacuity-theorem thm_W3_13B_2_fejer_kernel_positivity_and_closed_form --vacuity-theorem thm_W3_13B_3_golden_diophantine_and_hurwitz_optimality",
+       "rc": 0,
+       "sec": 52.5,
+       "peak_rss_gib": 2.484,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Wave3AnalyticProofs.lean vs Wave3AnalyticSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_wave3_analytic_exact_q.py",
+       "rc": 0,
+       "sec": 0.1,
+       "peak_rss_gib": 0.017,
+       "tail": [
+        "[PASS] Group 1 (W3-13B): Sawtooth Parseval, Fejer, Golden/Hurwitz/Ostrowski, AR(1) + NegCtrls",
+        "[PASS] Group 2 (W3-11A): Minimax CC4 c_P*/c_delta*, P4 separation, P4 & CC4 speckle + NegCtrls",
+        "[PASS] Group 3 (W3-3A): 3-Action vs 2-Action H-Treeverse & 2D-MCKP reduction + NegCtrls",
+        "[PASS] Group 4 (W3-9B): Deadzone, Widrow self-dither, scale-feedback, needleMSE & KKT + NegCtrls",
+        "[PASS] Group 5 (W3-5B): Zero-leakage, Dirichlet/PPM-C/KT vs HPYP (excl & interp) + NegCtrls",
+        "ALL 5 WAVE-3 ANALYTIC VERIFICATION SUITES + NEGATIVE CONTROLS PASSED!"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 62.6
+  }
+ ]
+}

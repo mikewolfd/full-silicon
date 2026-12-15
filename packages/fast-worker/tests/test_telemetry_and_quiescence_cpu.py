@@ -317,9 +317,11 @@ def test_parse_xsw_usage_and_vm_stat64() -> None:
     struct.pack_into("<I", buf, 136, 3 * pages_per_gib)  # external = 3 GiB
     struct.pack_into("<I", buf, 140, 4 * pages_per_gib)  # internal = 4 GiB
     struct.pack_into("<Q", buf, 144, 6 * pages_per_gib)  # compressed = 6 GiB (> 2x compressor)
-    # reclaimable = (4 - 1) + 3 + 1 = 7 GiB; credit = 4 // 2 = 2 GiB -> 9.0 GiB
-    assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="normal") == 9.0
-    # Under critical pressure, compression credit is disabled -> 7.0 GiB
+    # reclaimable = (4 - 1) + 3 + 1 = 7 GiB; non-purgeable internal = 4 - 1 = 3 GiB;
+    # credit = 3 // 2 = 1.5 GiB -> 8.5 GiB (purgeable is already counted in reclaimable)
+    assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="normal") == 8.5
+    # Under warning/warn/critical/unknown pressure, compression credit is disabled -> 7.0 GiB
+    assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="warning") == 7.0
     assert parse_vm_stat64_bytes(bytes(buf), page_size, pressure_level="critical") == 7.0
 
 
@@ -1930,8 +1932,8 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
     assert sanitize_contender_basename("") is None
 
     # Deep >120-char macOS framework paths must keep their full executable basename
-    # (not truncated at char 120 like "mdworker_s" or "anecompi"), and ANECompilerService
-    # classifies under compiler_toolchain.
+    # (not truncated at char 120 like "mdworker_s" or "mtlcompi"); MTLCompilerService
+    # classifies under compiler_toolchain when idle while ANECompilerService is exempted (fs-yui4).
     deep_mdworker = ProcessInfo(
         pid=11613,
         ppid=1,
@@ -1944,10 +1946,22 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
             "Metadata.framework/Versions/A/Support/mdworker_shared -s mdworker"
         ),
     )
-    deep_ane = ProcessInfo(
+    deep_mtl = ProcessInfo(
         pid=35806,
         ppid=1,
         pgid=35806,
+        cpu_pct=98.6,
+        rss_mib=111.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/"
+            "MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"
+        ),
+    )
+    deep_ane = ProcessInfo(
+        pid=35807,
+        ppid=1,
+        pgid=35807,
         cpu_pct=98.6,
         rss_mib=111.0,
         phys_footprint_mib=None,
@@ -1957,7 +1971,7 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
         ),
     )
     rep_deep = scan_quiescence(
-        processes=[deep_mdworker, deep_ane],
+        processes=[deep_mdworker, deep_mtl, deep_ane],
         exclude_self=False,
         agx_device_util_pct=0.2,
         active_gpu_jobs=0,
@@ -1968,9 +1982,10 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
     assert "os_indexing_or_backup:mdworker_shared(pid=11613,8%)" in deep_summary or (
         "os_indexing_or_backup:mdworker_shared(pid=11613,9%)" in deep_summary
     )
-    assert "compiler_toolchain:anecompilerservice(pid=35806,99%)" in deep_summary
+    assert "compiler_toolchain:mtlcompilerservice(pid=35806,99%)" in deep_summary
+    assert "anecompilerservice" not in deep_summary
     assert "mdworker_s(" not in deep_summary
-    assert "anecompi(" not in deep_summary
+    assert "mtlcompi(" not in deep_summary
 
 
 def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
@@ -2024,8 +2039,18 @@ def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
     assert classify_contender_process(ide_idle) == "ide_helper"
     assert classify_contender_process(vscode_renderer) == "ide_helper"
     assert classify_contender_process(ide_heavy) == "ide_helper"
-    # Non-UI backend servers / compute workers must NOT be downgraded to ide_helper.
-    assert classify_contender_process(lang_server) == "high_cpu_process"
+    # IDE LSP language_server classifies under ide_helper (advisory <= 60%; fs-yui4).
+    assert classify_contender_process(lang_server) == "ide_helper"
+    non_ide_bg = ProcessInfo(
+        pid=84558,
+        ppid=1,
+        pgid=84558,
+        cpu_pct=50.0,
+        rss_mib=200.0,
+        phys_footprint_mib=None,
+        command="/usr/local/bin/ffmpeg -i in.mp4 out.mp4",
+    )
+    assert classify_contender_process(non_ide_bg) == "high_cpu_process"
 
     # 1. IDE helpers <= threshold (default 60%) with AGX < 5% -> advisory & quiescent!
     rep_advisory = scan_quiescence(
@@ -2319,9 +2344,9 @@ def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> Non
     assert classify_contender_process(heavy_ml_phys) == "compute_worker"
     assert classify_contender_process(light_ml) is None
     assert classify_contender_process(heavy_non_ml) is None
-    assert classify_contender_process(lsp_py_low) is None
-    assert classify_contender_process(lsp_bin_low) is None
-    assert classify_contender_process(lsp_high) == "high_cpu_process"
+    assert classify_contender_process(lsp_py_low) == "ide_helper"
+    assert classify_contender_process(lsp_bin_low) == "ide_helper"
+    assert classify_contender_process(lsp_high) == "ide_helper"
 
     # 4. DarwinTelemetryProbe.read_pid_footprint_mib uses shared RUSAGE_INFO_V6 (phys + neural).
     mib = 1 << 20
@@ -2432,6 +2457,90 @@ def test_server_registry_auto_discovery_ssrf_and_dead_pid_pruning_fs_dfwu(
     res_refused = hook.evict(f"http://127.0.0.1:{closed_port}", timeout_sec=1.0)
     assert res_refused.ok is True
     assert res_refused.reason == "server_not_running"
+
+
+def test_sub_tick_back_to_back_sample_burden_preserves_recent_cpu_util_and_fails_closed_when_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Back-to-back sample_burden() calls inside the same 10 ms tick preserve recent cpu_util_pct instead of flapping to None (cpu_headroom_unknown)."""
+    import fast_worker.telemetry as tel_mod
+
+    # 1. LinuxTelemetryProbe: identical /proc/stat jiffies within 5s reuses last valid util; >5s fails closed to None.
+    proc_root = tmp_path / "proc"
+    sys_root = tmp_path / "sys"
+    proc_root.mkdir()
+    sys_root.mkdir()
+    (proc_root / "meminfo").write_text(
+        "MemTotal:       33554432 kB\nMemAvailable:   25165824 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+        encoding="utf-8",
+    )
+    (proc_root / "loadavg").write_text("0.50 0.40 0.30 1/100 123\n", encoding="utf-8")
+    (proc_root / "stat").write_text("cpu  1000 0 200 8800 0 0 0 0\n", encoding="utf-8")
+
+    fake_mono = [100.0]
+    monkeypatch.setattr(tel_mod.time, "monotonic", lambda: fake_mono[0])
+
+    linux_probe = LinuxTelemetryProbe(proc_root=proc_root, sys_root=sys_root, enable_nvidia_smi=False)
+    # Advance ticks: d_total=200, d_idle=150 -> 25.0% busy.
+    (proc_root / "stat").write_text("cpu  1050 0 200 8950 0 0 0 0\n", encoding="utf-8")
+    fake_mono[0] = 100.1
+    s1 = linux_probe.sample_burden()
+    assert s1.cpu_util_pct == 25.0
+
+    # Immediate back-to-back call in the same 10 ms jiffy (unchanged /proc/stat) reuses 25.0%.
+    fake_mono[0] = 100.102
+    s2 = linux_probe.sample_burden()
+    assert s2.cpu_util_pct == 25.0
+
+    # If ticks stay frozen past 5s, fail closed to None.
+    fake_mono[0] = 106.0
+    s3 = linux_probe.sample_burden()
+    assert s3.cpu_util_pct is None
+
+    # Next real tick delta recovers immediately.
+    (proc_root / "stat").write_text("cpu  1150 0 200 9050 0 0 0 0\n", encoding="utf-8")
+    fake_mono[0] = 106.1
+    s4 = linux_probe.sample_burden()
+    assert s4.cpu_util_pct == 50.0
+
+    # 2. DarwinTelemetryProbe: same protection against back-to-back Mach 100 Hz ticks.
+    darwin_probe = DarwinTelemetryProbe.__new__(DarwinTelemetryProbe)
+    darwin_probe._lock = threading.Lock()
+    darwin_probe._closed = False
+    darwin_probe._total_mem_gb = 48.0
+    darwin_probe._swap_tracker = _SwapDeltaTracker(window_sec=10.0)
+    darwin_probe._prev_cpu_ticks = (10000, 8000)
+    darwin_probe._last_cpu_util_pct = None
+    darwin_probe._last_cpu_util_mono = 0.0
+    darwin_probe.agx_perf_min_interval_sec = 0.0
+    darwin_probe._last_agx_perf_mono = 0.0
+    darwin_probe._last_agx_perf_vals = None
+    darwin_probe._ioreport = None
+
+    tick_seq = iter([(10200, 8150), (10200, 8150), (10200, 8150), (10400, 8250)])
+    monkeypatch.setattr(darwin_probe, "_read_swap_usage", lambda: (0.0, 0.0, 0.0))
+    monkeypatch.setattr(darwin_probe, "_read_free_uma_gb", lambda _vp=None: 32.0)
+    monkeypatch.setattr(darwin_probe, "_read_vm_pressure", lambda: "normal")
+    monkeypatch.setattr(darwin_probe, "_read_thermal_and_power", lambda: ("nominal", "normal"))
+    monkeypatch.setattr(darwin_probe, "_read_agx_perf_stats", lambda: (0.0, 0.0, 1.0, 1.0, 0))
+    monkeypatch.setattr(darwin_probe, "_read_cpu_ticks", lambda: next(tick_seq))
+
+    fake_mono[0] = 200.1
+    d1 = darwin_probe.sample_burden()
+    assert d1.cpu_util_pct == 25.0
+
+    fake_mono[0] = 200.102
+    d2 = darwin_probe.sample_burden()
+    assert d2.cpu_util_pct == 25.0
+
+    fake_mono[0] = 206.0
+    d3 = darwin_probe.sample_burden()
+    assert d3.cpu_util_pct is None
+
+    fake_mono[0] = 206.1
+    d4 = darwin_probe.sample_burden()
+    assert d4.cpu_util_pct == 50.0
+
 
 
 

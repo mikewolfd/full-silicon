@@ -40,8 +40,10 @@ from fast_shared.embeddings import (
     truncate_and_normalize,
 )
 from fast_shared.gdn_kernels import (
+    dequantize_gdn_state_ef4,
     gdn_chunkwise_wy_prefill,
     normalize_gdn_chunkwise_wy_mode,
+    quantize_gdn_state_ef4,
     resolve_gdn_chunkwise_wy,
 )
 from fast_shared.hf import resolve_hf_model_dir
@@ -541,12 +543,12 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
         threadgroup float sh_b[TILE_ROWS];
         {seg_decl}
 
-        auto q_base = q + (b_idx * T * Hk + hk_idx) * Dk;
-        auto k_base = k + (b_idx * T * Hk + hk_idx) * Dk;
-        auto v_base = v + (b_idx * T * Hv + hv_idx) * Dv;
-        auto y_base = y + (b_idx * T * Hv + hv_idx) * Dv;
-        auto g_base = g + b_idx * T * Hv + hv_idx;
-        auto b_base = beta + b_idx * T * Hv + hv_idx;
+        auto q_base = q + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+        auto k_base = k + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+        auto v_base = v + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
+        auto y_base = y + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
+        auto g_base = g + size_t(b_idx) * size_t(T) * Hv + hv_idx;
+        auto b_base = beta + size_t(b_idx) * size_t(T) * Hv + hv_idx;
         {flg_ptr}
 
         int ldv = int(sg) * kRowsPerSg + int(row_in_sg);
@@ -566,7 +568,7 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
           for (int idx4 = int(tid); idx4 < total_qk4; idx4 += kThreads) {{
             int r = idx4 / kQkVecs;
             int d = (idx4 - r * kQkVecs) * 4;
-            int src_off = (t_base + r) * total_qk_stride + d;
+            size_t src_off = size_t(t_base + r) * size_t(total_qk_stride) + size_t(d);
             int dst_off = r * Dk + d;
             sh_q[dst_off + 0] = q_base[src_off + 0];
             sh_q[dst_off + 1] = q_base[src_off + 1];
@@ -584,7 +586,7 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
             int grdv = dv_tile_base + dv_off;
             int dst_off = r * TG_DV + dv_off;
             if (grdv + 3 < Dv) {{
-              int src_off = (t_base + r) * total_vy_stride + grdv;
+              size_t src_off = size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv);
               sh_v[dst_off + 0] = v_base[src_off + 0];
               sh_v[dst_off + 1] = v_base[src_off + 1];
               sh_v[dst_off + 2] = v_base[src_off + 2];
@@ -593,20 +595,20 @@ def _make_gated_delta_staged_kernel(*, segmented: bool = False, state_i8: bool =
               #pragma unroll
               for (int j = 0; j < 4; ++j) {{
                 sh_v[dst_off + j] = (grdv + j < Dv)
-                    ? v_base[(t_base + r) * total_vy_stride + grdv + j]
+                    ? v_base[size_t(t_base + r) * size_t(total_vy_stride) + size_t(grdv + j)]
                     : static_cast<InT>(0);
               }}
             }}
           }}
           if (int(tid) < tile_rows) {{
-            sh_g[tid] = static_cast<float>(g_base[(t_base + int(tid)) * Hv]);
-            sh_b[tid] = static_cast<float>(b_base[(t_base + int(tid)) * Hv]);
+            sh_g[tid] = static_cast<float>(g_base[size_t(t_base + int(tid)) * size_t(Hv)]);
+            sh_b[tid] = static_cast<float>(b_base[size_t(t_base + int(tid)) * size_t(Hv)]);
           }}
           {seg_load}
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
           for (int r = 0; r < tile_rows; ++r) {{
-            auto y_row = y_base + (t_base + r) * total_vy_stride;
+            auto y_row = y_base + size_t(t_base + r) * size_t(total_vy_stride);
             {seg_open}
             float gt = sh_g[r];
             float bt = sh_b[r];
@@ -684,9 +686,9 @@ def _make_gdn_state_quantize_i8_kernel():
         int lane_in_row = int(lane & 7u);
         if (row >= rows) return;
 
-        auto src = state + row * Dk;
-        auto wc = codes + row * Dk;
-        auto ws = scales + row * kQuads;
+        auto src = state + size_t(row) * size_t(Dk);
+        auto wc = codes + size_t(row) * size_t(Dk);
+        auto ws = scales + size_t(row) * size_t(kQuads);
         #pragma unroll
         for (int pb = 0; pb < kQuads; ++pb) {
           int d0 = pb * 32 + lane_in_row * 4;
@@ -744,9 +746,9 @@ def _make_gdn_state_dequantize_i8_kernel():
         int lane_in_row = int(lane & 7u);
         if (row >= rows) return;
 
-        auto rc = codes + row * Dk;
-        auto rs = scales + row * kQuads;
-        auto dst = state + row * Dk;
+        auto rc = codes + size_t(row) * size_t(Dk);
+        auto rs = scales + size_t(row) * size_t(kQuads);
+        auto dst = state + size_t(row) * size_t(Dk);
         #pragma unroll
         for (int pb = 0; pb < kQuads; ++pb) {
           bfloat sc_bf = rs[pb];
@@ -813,10 +815,10 @@ def _make_conv_silu_qknorm_kernel():
           ch = kKeyDim + kt * Dk + int(lane_c);
           is_qk = true;
         } else {
-          int vt = int(tile) - kQKTiles;
-          int voff = vt * Dk + int(lane_c);
-          if (voff < kValDim) {
-            ch = 2 * kKeyDim + voff;
+          uint vt = tile - uint(kQKTiles);
+          uint voff = vt * uint(Dk) + lane_c;
+          if (voff < uint(kValDim)) {
+            ch = 2 * kKeyDim + int(voff);
           }
         }
 
@@ -832,14 +834,14 @@ def _make_conv_silu_qknorm_kernel():
           w2 = static_cast<float>(cw[2]);
           w3 = static_cast<float>(cw[3]);
 
-          auto st_in_b = conv_state_in + b_idx * 3 * kConvDim + ch;
-          auto xb = x + b_idx * T * kConvDim + ch;
+          auto st_in_b = conv_state_in + size_t(b_idx) * 3 * size_t(kConvDim) + size_t(ch);
+          auto xb = x + size_t(b_idx) * size_t(T) * size_t(kConvDim) + size_t(ch);
           int t0 = t_start - 3;
           int t1 = t_start - 2;
           int t2 = t_start - 1;
-          c0 = (t0 < 0) ? static_cast<float>(st_in_b[(3 + t0) * kConvDim]) : static_cast<float>(xb[t0 * kConvDim]);
-          c1 = (t1 < 0) ? static_cast<float>(st_in_b[(3 + t1) * kConvDim]) : static_cast<float>(xb[t1 * kConvDim]);
-          c2 = (t2 < 0) ? static_cast<float>(st_in_b[(3 + t2) * kConvDim]) : static_cast<float>(xb[t2 * kConvDim]);
+          c0 = (t0 < 0) ? static_cast<float>(st_in_b[size_t(3 + t0) * size_t(kConvDim)]) : static_cast<float>(xb[size_t(t0) * size_t(kConvDim)]);
+          c1 = (t1 < 0) ? static_cast<float>(st_in_b[size_t(3 + t1) * size_t(kConvDim)]) : static_cast<float>(xb[size_t(t1) * size_t(kConvDim)]);
+          c2 = (t2 < 0) ? static_cast<float>(st_in_b[size_t(3 + t2) * size_t(kConvDim)]) : static_cast<float>(xb[size_t(t2) * size_t(kConvDim)]);
         }
 
         float q_sc = float(inv_scale[0]);
@@ -849,7 +851,7 @@ def _make_conv_silu_qknorm_kernel():
         for (int t = t_start; t < t_end; ++t) {
           float val = 0.0f;
           if (ch >= 0) {
-            float xt = static_cast<float>(x[(b_idx * T + t) * kConvDim + ch]);
+            float xt = static_cast<float>(x[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kConvDim) + size_t(ch)]);
             float acc = c0 * w0 + c1 * w1 + c2 * w2 + xt * w3;
             c0 = c1;
             c1 = c2;
@@ -876,18 +878,18 @@ def _make_conv_silu_qknorm_kernel():
             float inv_n = sq_finite ? rsqrt(tot_sq + eps_v) : as_type<float>(0x7fc00000u);
             float normed = val * inv_n * (is_q ? q_sc : 1.0f);
             if (is_q) {
-              q_out[(b_idx * T + t) * kKeyDim + int(tile) * Dk + int(lane_c)] = static_cast<InT>(normed);
+              q_out[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kKeyDim) + size_t(tile) * size_t(Dk) + size_t(lane_c)] = static_cast<InT>(normed);
             } else {
-              k_out[(b_idx * T + t) * kKeyDim + (int(tile) - kHeadsQ) * Dk + int(lane_c)] = static_cast<InT>(normed);
+              k_out[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kKeyDim) + size_t(int(tile) - kHeadsQ) * size_t(Dk) + size_t(lane_c)] = static_cast<InT>(normed);
             }
           } else if (ch >= 0) {
             int voff = ch - 2 * kKeyDim;
-            v_out[(b_idx * T + t) * kValDim + voff] = static_cast<InT>(val);
+            v_out[(size_t(b_idx) * size_t(T) + size_t(t)) * size_t(kValDim) + size_t(voff)] = static_cast<InT>(val);
           }
         }
 
         if (write_state) {
-          auto st_out_b = conv_state_out + b_idx * 3 * kConvDim + ch;
+          auto st_out_b = conv_state_out + size_t(b_idx) * 3 * size_t(kConvDim) + size_t(ch);
           st_out_b[0 * kConvDim] = static_cast<StOutT>(c0);
           st_out_b[1 * kConvDim] = static_cast<StOutT>(c1);
           st_out_b[2 * kConvDim] = static_cast<StOutT>(c2);
@@ -907,27 +909,36 @@ def _make_rms_norm_kernel():
     source = r"""
         #pragma clang fp reassociate(off)
         uint row = thread_position_in_grid.y;
-        uint tid = thread_position_in_grid.x;
-        constexpr int kStep = 32;
+        uint tid = thread_position_in_threadgroup.x;
+        constexpr int kStep = ((D >= 256) && ((D % 256) == 0)) ? 256 : 32;
         constexpr int kVec = D / kStep;
-        uint base = row * D;
+        size_t base = size_t(row) * size_t(D);
         float xr[kVec];
         float sq = 0.0f;
         #pragma unroll
         for (int i = 0; i < kVec; ++i) {
           uint d = uint(i) * uint(kStep) + tid;
-          float v = static_cast<float>(x[base + d]);
+          float v = static_cast<float>(x[base + size_t(d)]);
           xr[i] = v;
           sq += v * v;
         }
         float tot = simd_sum(sq);
+        threadgroup float sg_sq[8];
+        if (kStep > 32) {
+          uint sg = simdgroup_index_in_threadgroup;
+          uint lane = thread_index_in_simdgroup;
+          if (lane == 0u) sg_sq[sg] = tot;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          tot = (((sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3]))
+               + ((sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7])));
+        }
         uint bits = as_type<uint>(tot);
         bool fin = (bits & 0x7f800000u) < 0x7f800000u;
         float inv = fin ? rsqrt(tot * (1.0f / float(D)) + float(eps_arr[0])) : as_type<float>(0x7fc00000u);
         #pragma unroll
         for (int i = 0; i < kVec; ++i) {
           uint d = uint(i) * uint(kStep) + tid;
-          out[base + d] = static_cast<T>((xr[i] * inv) * static_cast<float>(w[d]));
+          out[base + size_t(d)] = static_cast<T>((xr[i] * inv) * static_cast<float>(w[d]));
         }
     """
     return mx.fast.metal_kernel(
@@ -1551,6 +1562,7 @@ class PplxRMSNorm(nn.Module):
             and mx.metal.is_available()
         ):
             rows = int(x.size // D)
+            tg = 256 if (D >= 256 and D % 256 == 0) else 32
             return _RMS_NORM_KERNEL(
                 inputs=[
                     x.reshape(rows, D),
@@ -1558,8 +1570,8 @@ class PplxRMSNorm(nn.Module):
                     mx.array([float(self.eps)], dtype=mx.float32),
                 ],
                 template=[("T", x.dtype), ("WgtT", self.weight.dtype), ("D", D)],
-                grid=(32, rows, 1),
-                threadgroup=(32, 1, 1),
+                grid=(tg, rows, 1),
+                threadgroup=(tg, 1, 1),
                 output_shapes=[x.shape],
                 output_dtypes=[x.dtype],
             )[0]
@@ -1668,10 +1680,10 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
     uint c_row = ((uint)C_shape[0] == 1u) ? l : row;
 
     uint src_off = (sg < 8u) ? (sg * 512u) : (4096u + (sg - 8u) * 256u);
-    const device T* sp = QKV + (size_t)row * 5120u + src_off;
+    auto sp = QKV + (size_t)row * 5120u + src_off;
 
-    float4 x_lo = float4(*(const device vec<T, 4>*)(sp + lane * 4u));
-    float4 x_hi = float4(*(const device vec<T, 4>*)(sp + 128u + lane * 4u));
+    float4 x_lo = float4(_fs_ld_v4(sp + lane * 4u));
+    float4 x_hi = float4(_fs_ld_v4(sp + 128u + lane * 4u));
 
     if (sg >= 10u) {
         uint vh = sg - 10u;
@@ -1682,19 +1694,18 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
     }
 
     if (sg < 8u) {
-        const device T* gp_in = sp + 256u;
+        auto gp_in = sp + 256u;
         device T* gp_out = Gate + (size_t)row * 2048u + sg * 256u;
-        *(device vec<T, 4>*)(gp_out + lane * 4u)       = *(const device vec<T, 4>*)(gp_in + lane * 4u);
-        *(device vec<T, 4>*)(gp_out + 128u + lane * 4u) = *(const device vec<T, 4>*)(gp_in + 128u + lane * 4u);
+        *(device vec<T, 4>*)(gp_out + lane * 4u)       = _fs_ld_v4(gp_in + lane * 4u);
+        *(device vec<T, 4>*)(gp_out + 128u + lane * 4u) = _fs_ld_v4(gp_in + 128u + lane * 4u);
     }
 
     float sq = dot(x_lo, x_lo) + dot(x_hi, x_hi);
     float tot = simd_sum(sq);
     float inv = rsqrt(tot * (1.0f / 256.0f) + float(Eps[0]));
 
-    const device float* wp = (sg < 8u) ? Wq : Wk;
-    float4 w_lo = *(const device float4*)(wp + lane * 4u);
-    float4 w_hi = *(const device float4*)(wp + 128u + lane * 4u);
+    float4 w_lo = (sg < 8u) ? _fs_ld_f4(Wq + lane * 4u)       : _fs_ld_f4(Wk + lane * 4u);
+    float4 w_hi = (sg < 8u) ? _fs_ld_f4(Wq + 128u + lane * 4u) : _fs_ld_f4(Wk + 128u + lane * 4u);
 
     float4 n_lo = (x_lo * inv) * w_lo;
     float4 n_hi = (x_hi * inv) * w_hi;
@@ -1706,8 +1717,8 @@ _PPLX_QKV_NORM_ROPE_BCAST_SRC = """
 
     if (lane < 16u) {
         uint c_idx = (lane & 7u) * 4u;
-        float4 c4 = float4(*(const device vec<T, 4>*)(C + (size_t)c_row * 32u + c_idx));
-        float4 s4 = float4(*(const device vec<T, 4>*)(S_sin + (size_t)c_row * 32u + c_idx));
+        float4 c4 = float4(_fs_ld_v4(C + (size_t)c_row * 32u + c_idx));
+        float4 s4 = float4(_fs_ld_v4(S_sin + (size_t)c_row * 32u + c_idx));
         float4 mate4 = float4(mate0, mate1, mate2, mate3);
         if (lane < 8u) {
             n_lo = n_lo * c4 - mate4 * s4;
@@ -1971,6 +1982,7 @@ class PplxGatedDeltaNet(nn.Module):
         *,
         seg_flags_slice: mx.array | None = None,
         keep_conv_state_fp32: bool = False,
+        state_dtype: str | None = None,
     ) -> tuple[mx.array, mx.array, mx.array | tuple[mx.array, mx.array]]:
         B, S_sub, _ = x_slice.shape
 
@@ -2057,7 +2069,7 @@ class PplxGatedDeltaNet(nn.Module):
             mask=mask_slice,
             seg_flags=seg_flags_slice,
             use_kernel=self.use_kernel,
-            state_dtype=self.state_dtype,
+            state_dtype=self.state_dtype if state_dtype is None else state_dtype,
             chunkwise_wy=self.gdn_chunkwise_wy,
         )
         normed = self.norm(out, z).reshape(B, S_sub, self.value_dim)
@@ -2090,14 +2102,12 @@ class PplxGatedDeltaNet(nn.Module):
             )
             return out
 
-        if self.state_dtype == "int8" and self.head_k_dim >= 32 and self.head_k_dim % 32 == 0:
-            rec_state: mx.array | tuple[mx.array, mx.array] | None = (
-                mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.int8),
-                mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim // 32), dtype=mx.bfloat16),
-            )
-        else:
-            init_state_dtype = mx.bfloat16 if self.state_dtype == "bfloat16" else mx.float32
-            rec_state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=init_state_dtype)
+        # Carry INT8 codes plus a packed 4-bit rounding residual between slices.
+        # Small errors in the carried state propagate through the remaining model layers.
+        compensated = self.state_dtype == "int8" and self.head_k_dim % 32 == 0
+        step_dtype = "float32" if compensated else self.state_dtype
+        init_dtype = mx.bfloat16 if step_dtype == "bfloat16" else mx.float32
+        rec_state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=init_dtype)
         conv_state = mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=mx.float32)
         outs: list[mx.array] = []
         for s0, s1 in tile_aligned_slices(S, slice_len=_GDN_SLICE_LEN, min_tail=_GDN_SLICE_LEN):
@@ -2110,9 +2120,16 @@ class PplxGatedDeltaNet(nn.Module):
                 mask_slice,
                 seg_flags_slice=flags_slice,
                 keep_conv_state_fp32=True,
+                state_dtype=step_dtype,
             )
-            rec_eval = rec_state if isinstance(rec_state, tuple) else (rec_state,)
-            mx.async_eval(y_slice, conv_state, *rec_eval)
+            if s1 == S:
+                mx.async_eval(y_slice)
+            elif compensated:
+                packed = quantize_gdn_state_ef4(rec_state)
+                mx.async_eval(y_slice, conv_state, *packed)
+                rec_state = dequantize_gdn_state_ef4(*packed)
+            else:
+                mx.async_eval(y_slice, conv_state, rec_state)
             outs.append(y_slice)
         return mx.concatenate(outs, axis=1)
 

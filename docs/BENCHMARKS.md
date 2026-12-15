@@ -4,6 +4,8 @@ On the 24 GB M5, `fast-embeddinggemma-2` and OpenInfinity’s public export had 
 
 The November 21 review and repair record covers model loading, token limits, quality thresholds, model-specific JSON formatting and corrected performance claims. Historical results retain their original settings and recorded verdicts. [Findings and repair status](benchmarks/review-20261121.md)
 
+The [Qwen4 codec comparison](benchmarks/codec-screen/README.md) reports matched expert-weight measurements, historical M5 batch results and the criteria for independent speed and memory decisions.
+
 ### Which implementation ran?
 
 An engine is the software that runs a model. All four choices below run locally on Apple Silicon. A package can use more than one Apple framework.
@@ -559,6 +561,21 @@ TMPDIR=/private/tmp make bench-showcase \
 # Force live unpatched stock MLX baseline recapture (writes artifacts/stock_cache/)
 TMPDIR=/private/tmp make bench-showcase \
   SHOWCASE_ARGS="--stock-mlx-only --refresh-stock-baseline --public-python /path/to/stock-mlx-venv/bin/python --pplx-mlx-path /path/to/pplx-context-mlx"
+
+# Run W1 on the M4 Pro with four cores of measured CPU headroom.
+w1_job=$(.venv/bin/fast-worker submit --profile bench --quiesce headroom \
+  --cpu-cores 4 --cpu-threads 4 --require 'chip=M4 Pro' \
+  --est-sec 320 --timeout-sec 1800 -e TMPDIR=/private/tmp -- \
+  .venv/bin/python scripts/benchmark_hardest.py --showcase --workloads bulk_indexing \
+  --packages fast-bge-small,fast-embeddinggemma-2 --refresh-stock-baseline \
+  --public-python "$HOME/.cache/fast-silicon/stock-mlx-venv/bin/python" \
+  --allow-contended --json-out artifacts/w1_bge_emb2.json)
+.venv/bin/fast-worker wait "$w1_job"
+.venv/bin/fast-worker receipt "$w1_job" --json
+# The worker checks CPU and GPU capacity. --allow-contended skips the harness's
+# separate quiet-host check. Inspect the worker exit status, swap delta, and the
+# report's gate_summary before publishing. For Row-61, use --quiesce strict,
+# omit --allow-contended, and require valid_row61=true.
 
 # Standing 100K x 1024D CPU Hybrid Search benchmark (0.0 GB GPU RAM, zero MLX import; also Linux x86_64/ARM64)
 TMPDIR=/private/tmp .venv/bin/python scripts/bench_cpu_hybrid_100k.py \
@@ -1222,16 +1239,24 @@ Machine-readable receipt combining all Wave 1+2 judge calibration, abstention, c
 
 ![Showcase Pareto Frontier](benchmarks/pareto_showcase.svg)
 
+The chart shows the [combined M4 Pro showcase capture](benchmarks/baselines/m4pro_48gb/fast_silicon_showcase.json). Section 19.1 includes the later W1 recapture.
+
 All runs below execute against isolated, **unpatched stock MLX** virtual environments (`mlx-lm 0.32.2`, `mlx-vlm 0.8.0`, `mlx-embeddings 0.1.0`, `omlx_patched=False`) with sanitized receipts stored under [`benchmarks/baselines/m4pro_48gb/`](benchmarks/baselines/m4pro_48gb/) and [`benchmarks/baselines/m5_24gb/`](benchmarks/baselines/m5_24gb/).
 
 ### 19.1 Workload 1 — Bulk Corpus Indexing (`NanoBEIR` / `LongEmbed`)
 
+On December 11, 2026, the M4 Pro worker admitted the BGE-small and EmbeddingGemma-2 run with four requested CPU cores and four threads. CPU utilization was 24.24% at launch. Each of the eight arms indexed 1,500 documents with a fresh measurement and zero swap growth. The [W1 baseline](benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json) uses the `bench` profile with `headroom` admission. Quiet-host Row-61 qualification is a separate measurement.
+
+For BGE-small and EmbeddingGemma-2, W1 times encoding raw NanoBEIR documents, NanoBEIR queries, and LegalBench-RAG passages. Docs/s divides the document and passage count by that elapsed time. Tok/s estimates the corpus token count at one token per four characters. The harness scores NanoBEIR rankings after the timer stops. [W1 harness](../scripts/bench_lib/showcase.py)
+
+BGE-small rose from **563.22 to 706.08 docs/s** across the two M4 Pro W1 captures (+25.4%), with nDCG@10 at 0.8280 in both. The older receipt does not record CPU headroom, so the two captures do not isolate the effect of the scheduling change. The base M5 W1 capture reached **763.07 docs/s**. [Earlier M4 Pro capture](benchmarks/baselines/m4pro_48gb/fast_silicon_showcase.json) · [Base M5 capture](benchmarks/baselines/m5_24gb/w1_bulk_indexing.json)
+
 | Host | Package | Arm | nDCG@10 | Docs/s | Tok/s | Peak GB | Speedup vs. Vanilla / Sorted Stock |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **M4 Pro (`48 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8275` / `0.8275` | `90.97` / `119.46` | `28,146` / `36,960` | `3.39` / `3.18` | `1.00×` / `1.00×` |
-| **M4 Pro (`48 GB`)** | **`fast-bge-small`** | `fast` (`w1_bge_emb2.json`, `PASS`) | **`0.8280`** | **`563.22`** | **`174,253`** | **`2.40`** | **`6.19×`** vanilla / **`4.71×`** sorted (`-0.78` to `-0.99 GB`) |
-| **M4 Pro (`48 GB`)** | `public-embeddinggemma-2` | `stock_vanilla` / `stock_length_sorted` (`@ 2048`) | `0.9356` / `0.9356` | `30.07` / `34.53` | `9,305` / `10,683` | `3.33` / `3.39` | `1.00×` / `1.00×` |
-| **M4 Pro (`48 GB`)** | **`fast-embeddinggemma-2`** | `fast` (`@ 2048`, `w1_bge_emb2.json`, `PASS`) | **`0.9356`** | **`37.16`** | **`11,496`** | **`2.42`** | **`1.24×`** vanilla / **`1.08×`** sorted (exact nDCG, **`-0.90` to `-0.97 GB`**) |
+| **M4 Pro (`48 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8275` / `0.8275` | `113.24` / `132.86` | `35,034` / `41,105` | `3.36` / `3.28` | `1.00×` / `1.00×` |
+| **M4 Pro (`48 GB`)** | **`fast-bge-small`** | `fast` (`w1_bge_emb2.json`, `PASS`) | **`0.8280`** | **`706.08`** | **`218,454`** | **`2.48`** | **`6.24×`** vanilla / **`5.31×`** sorted |
+| **M4 Pro (`48 GB`)** | `public-embeddinggemma-2` | `stock_vanilla` / `stock_length_sorted` (`@ 2048`) | `0.9356` / `0.9356` | `31.89` / `38.45` | `9,867` / `11,895` | `3.32` / `3.36` | `1.00×` / `1.00×` |
+| **M4 Pro (`48 GB`)** | **`fast-embeddinggemma-2`** | `fast` (`@ 2048`, `w1_bge_emb2.json`, `PASS`) | **`0.9430`** | **`141.59`** | **`43,807`** | **`4.02`** | **`4.44×`** vanilla / **`3.68×`** sorted |
 | **M4 Pro (`48 GB`)** | `public-pplx` | `stock_vanilla` / `stock_length_sorted` (`LongEmbed`) | `0.9970` / `0.9970` | `0.31` / `0.29` | `3,881` / `3,603` | `1.83` / `1.84` | `1.00×` / `1.00×` |
 | **M4 Pro (`48 GB`)** | **`fast-pplx`** | `fast` (`w1_pplx.json`) | **`1.0000`** | **`0.44`** | **`5,581`** | `4.02` | **`1.44×`** vanilla / **`1.55×`** sorted (`+0.30 pp`) |
 | **Base M5 (`24 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8259` / `0.8259` | `80.35` / `96.17` | `24,860` / `29,754` | `3.41` / `3.41` | `1.00×` / `1.00×` |

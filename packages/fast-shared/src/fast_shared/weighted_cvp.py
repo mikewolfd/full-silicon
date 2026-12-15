@@ -49,6 +49,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import struct
 import sys
 from typing import Any
@@ -57,6 +58,8 @@ import numpy as np
 
 DEFAULT_H_DIAG_EPS: float = 1e-12
 DEFAULT_H_DIAG_DAMP_RATIO: float = 1e-2
+DEFAULT_H_DIAG_DEAD_FLOOR_FRAC: float = 0.20  # fs-ficg Part B Pareto knee: cuts L5-R4 -63..71% / E8-2b -58% at <=+1.5% active
+H_DIAG_DEAD_THRESHOLD: float = 1e-12
 
 _E8_DIM: int = 8
 _E8_GROUP_SIZE: int = 64
@@ -162,7 +165,16 @@ def _is_mlx_array(x: Any) -> bool:
     return mx_mod is not None and isinstance(x, mx_mod.array)
 
 
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _metal_active_if_loaded() -> bool:
+    if _cpu_only_env():
+        return False
     mx_mod = _get_loaded_mlx_core()
     if mx_mod is None:
         return False
@@ -213,6 +225,7 @@ def validate_h_diag(
     *,
     eps: float = DEFAULT_H_DIAG_EPS,
     damp_ratio: float = 0.0,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
 ) -> np.ndarray:
     """Fail-closed validation of diagonal curvature ``h_diag`` -> contiguous ``float32[K]``.
 
@@ -220,21 +233,33 @@ def validate_h_diag(
       - ``K`` is a positive integer.
       - ``h_diag`` is 1D with exact length ``K``.
       - All elements are finite and non-negative (``>= 0``).
-      - ``eps > 0`` and ``damp_ratio >= 0`` are finite.
+      - ``eps > 0``, ``damp_ratio >= 0``, and ``dead_floor_frac >= 0`` are finite.
 
-    Applies optional calibration ridge floor ``h + damp_ratio * mean(h)`` when
-    ``damp_ratio > 0``, followed by a safe lower floor ``max(h, eps)`` so all-zero
-    or underflowing channels never produce ``0/0`` or NaN scales.
+    Computes ``mean_h`` strictly over alive entries (``h > 1e-12``) so dead channels never
+    dilute ridge damping, applies optional ``h + damp_ratio * mean_alive``, and floors dead
+    channels to ``dead_floor_frac * mean_alive`` (`fs-ficg` Part B) so coupled parity-fix CVP
+    solvers (L5-R4 eBCH / E8-2b D8) cannot dump parity error onto dead coordinates. All-dead
+    inputs (``h <= 1e-12`` everywhere) leave ``mean_h = 0.0`` and fall back to ``max(h, eps)``
+    (uniform ``eps`` when ``eps >= 1e-12``).
     """
     k_dim = int(K)
     if k_dim <= 0:
         raise ValueError(f"K must be a positive integer, got {K!r}")
+    if isinstance(eps, bool):
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}")
     eps_f = float(eps)
     if not math.isfinite(eps_f) or eps_f <= 0.0:
         raise ValueError(f"eps must be finite and > 0, got {eps!r}")
+    if isinstance(damp_ratio, bool):
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
     damp_f = float(damp_ratio)
     if not math.isfinite(damp_f) or damp_f < 0.0:
         raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
+    if isinstance(dead_floor_frac, bool):
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
+    dead_floor_f = float(dead_floor_frac)
+    if not math.isfinite(dead_floor_f) or dead_floor_f < 0.0:
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac!r}")
 
     h_arr = _to_numpy_f64(h_diag)
     if h_arr.ndim != 1 or h_arr.shape[0] != k_dim:
@@ -245,9 +270,14 @@ def validate_h_diag(
         min_val = float(np.min(h_arr))
         raise ValueError(f"h_diag must be non-negative, got minimum value {min_val}")
 
-    mean_h = float(np.mean(h_arr))
+    alive = h_arr > H_DIAG_DEAD_THRESHOLD
+    dead = ~alive
+    has_alive = bool(np.any(alive))
+    mean_h = float(np.mean(h_arr[alive])) if has_alive else 0.0
     if damp_f > 0.0 and mean_h > 0.0:
         h_arr = h_arr + (damp_f * mean_h)
+    if dead_floor_f > 0.0 and mean_h > 0.0 and bool(np.any(dead)):
+        h_arr = np.where(dead, np.maximum(h_arr, dead_floor_f * mean_h), h_arr)
 
     h_floored = np.maximum(h_arr, eps_f)
     if float(np.max(h_floored)) > float(np.finfo(np.float32).max):
@@ -268,6 +298,7 @@ def normalize_h_diag_blocks(
     vec_dim: int = 8,
     eps: float = DEFAULT_H_DIAG_EPS,
     damp_ratio: float = 0.0,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return mean-1 normalized ``(om_cvp, om_ev)`` diagonal weight tensors in ``float64``.
 
@@ -290,7 +321,9 @@ def normalize_h_diag_blocks(
     if k_dim % g_sz != 0:
         raise ValueError(f"h_diag length K={k_dim} must be divisible by group_size={g_sz}")
 
-    h_valid = validate_h_diag(raw, k_dim, eps=eps, damp_ratio=damp_ratio).astype(np.float64)
+    h_valid = validate_h_diag(
+        raw, k_dim, eps=eps, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac
+    ).astype(np.float64)
     num_groups = k_dim // g_sz
     vecs_per_group = g_sz // v_dim
     h_blk = h_valid.reshape(num_groups, vecs_per_group, v_dim)
@@ -306,6 +339,8 @@ def normalize_h_diag_blocks(
 def compute_esg_permutation(
     h_diag: Any,
     block_dim: int,
+    *,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact SAGE Energy-Stratified Grouping (``ESG_d``) permutation ``(perm, inv_perm)``.
 
@@ -332,7 +367,7 @@ def compute_esg_permutation(
     if k_dim % b_dim != 0:
         raise ValueError(f"h_diag length K={k_dim} must be divisible by block_dim={b_dim}")
 
-    h_valid = validate_h_diag(raw, k_dim)
+    h_valid = validate_h_diag(raw, k_dim, dead_floor_frac=dead_floor_frac)
     order = np.argsort(-h_valid.astype(np.float64), kind="stable").astype(np.int64)
     perm = np.ascontiguousarray(
         order.reshape(b_dim, k_dim // b_dim).T.reshape(k_dim), dtype=np.int64
@@ -349,6 +384,7 @@ def apply_swiglu_esg_permutation(
     h_diag_down: Any,
     *,
     block_dim: int = 8,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
     return_perm: bool = False,
 ) -> tuple[Any, ...]:
     """Apply exact zero-runtime-cost ``ESG_d`` permutation to SwiGLU MLP weights.
@@ -405,9 +441,10 @@ def apply_swiglu_esg_permutation(
             f"Intermediate dim mismatch: gate/up out={inter_dim} vs down in={d_shape[-1]}"
         )
 
-    h_valid = validate_h_diag(h_diag_down, inter_dim)
-    perm, inv_perm = compute_esg_permutation(h_valid, block_dim)
-    h_perm = np.ascontiguousarray(h_valid[perm], dtype=np.float32)
+    h_raw_valid = validate_h_diag(h_diag_down, inter_dim, dead_floor_frac=0.0)
+    h_sort = validate_h_diag(h_diag_down, inter_dim, dead_floor_frac=dead_floor_frac)
+    perm, inv_perm = compute_esg_permutation(h_sort, block_dim, dead_floor_frac=0.0)
+    h_perm = np.ascontiguousarray(h_raw_valid[perm], dtype=np.float32)
 
     if is_mlx:
         assert mx_mod is not None
@@ -477,7 +514,13 @@ def weighted_group_scale(
     return np.ascontiguousarray(s, dtype=np.float64)
 
 
-def weighted_h_error(w_ref: Any, w_approx: Any, h_diag: Any) -> float:
+def weighted_h_error(
+    w_ref: Any,
+    w_approx: Any,
+    h_diag: Any,
+    *,
+    dead_floor_frac: float = 0.0,
+) -> float:
     """Exact diagonal-``H_ii`` weighted squared error ``sum((w_ref - w_approx)^2 * h_diag)``."""
     wr = _to_numpy_f64(w_ref)
     wa = _to_numpy_f64(w_approx)
@@ -486,7 +529,7 @@ def weighted_h_error(w_ref: Any, w_approx: Any, h_diag: Any) -> float:
             f"Expected matching >=1D tensors, got w_ref={wr.shape}, w_approx={wa.shape}"
         )
     k_dim = int(wr.shape[-1])
-    h_valid = validate_h_diag(h_diag, k_dim).astype(np.float64)
+    h_valid = validate_h_diag(h_diag, k_dim, dead_floor_frac=dead_floor_frac).astype(np.float64)
     diff = wr - wa
     return float(np.sum((diff * diff) * h_valid))
 
@@ -621,12 +664,15 @@ class WeightedHDiagAccumulator:
         *,
         damp_ratio: float = 0.0,
         eps: float = DEFAULT_H_DIAG_EPS,
+        dead_floor_frac: float = 0.0,
     ) -> np.ndarray:
         """Return validated contiguous ``float32[K]`` diagonal curvature ``mean(x^2)``."""
         if self._count <= 0:
             raise ValueError("Cannot finalize WeightedHDiagAccumulator with 0 accumulated tokens")
         mean_sq = self._sum_sq / float(self._count)
-        return validate_h_diag(mean_sq, self._k_dim, eps=eps, damp_ratio=damp_ratio)
+        return validate_h_diag(
+            mean_sq, self._k_dim, eps=eps, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -772,64 +818,9 @@ def _pack_e8_codes_np(u: np.ndarray, coset: np.ndarray, *, bits: int) -> np.ndar
     raise ValueError(f"Unsupported bits={bits}; expected 2 or 3")
 
 
-_E8_W_METAL_HEADER = r"""
-#include <metal_stdlib>
-using namespace metal;
+from fast_search.backends.metal_d8 import _D8_HEADER_TEMPLATE, _d8_metal_header
 
-inline void nearest_d8_bounded_w(
-    const thread float v[8],
-    const thread float om[8],
-    float shift,
-    float hi,
-    thread uint u_out[8],
-    thread float& d2_out
-) {
-    float f[8];
-    uint parity = 0u;
-    #pragma unroll
-    for (uint i = 0u; i < 8u; ++i) {
-        float x = v[i] - shift;
-        float r = clamp(metal::rint(x), 0.0f, hi);
-        f[i] = r;
-        parity ^= uint(int(r)) & 1u;
-    }
-    if (parity != 0u) {
-        float best_cost = INFINITY;
-        uint best_j = 0u;
-        float best_step = 1.0f;
-        #pragma unroll
-        for (uint i = 0u; i < 8u; ++i) {
-            float vp = v[i] - shift;
-            float fp = f[i];
-            float c_plus  = (fp + 1.0f <= hi) ? (om[i] * (1.0f + 2.0f * (fp - vp))) : INFINITY;
-            float c_minus = (fp - 1.0f >= 0.0f) ? (om[i] * (1.0f - 2.0f * (fp - vp))) : INFINITY;
-            bool use_p = (c_plus <= c_minus);
-            float c = use_p ? c_plus : c_minus;
-            if (c < best_cost) {
-                best_cost = c;
-                best_j = i;
-                best_step = use_p ? 1.0f : -1.0f;
-            }
-        }
-        f[best_j] += best_step;
-    }
-    float d2 = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 8u; ++i) {
-        u_out[i] = uint(int(f[i]));
-        float diff = v[i] - (f[i] + shift);
-        d2 = fma(om[i] * diff, diff, d2);
-    }
-    d2_out = d2;
-}
-
-inline float g8_sum_w(float v) {
-    v += simd_shuffle_xor(v, 1);
-    v += simd_shuffle_xor(v, 2);
-    v += simd_shuffle_xor(v, 4);
-    return v;
-}
-"""
+_E8_W_METAL_HEADER = _d8_metal_header()
 
 
 def _get_e8_weighted_metal_kernel(bits: int) -> Any:
@@ -905,9 +896,9 @@ def _get_e8_weighted_metal_kernel(bits: int) -> Any:
     if (g >= n_groups) return;
 
     uint g_col = g % groups_per_row;
-    const device T* wp = w + (size_t)g * 64u + lane8 * 8u;
-    const device float* ocp = om_cvp + (size_t)g_col * 64u + lane8 * 8u;
-    const device float* oep = om_ev + (size_t)g_col * 64u + lane8 * 8u;
+    auto wp = w + (size_t)g * 64u + lane8 * 8u;
+    auto ocp = om_cvp + (size_t)g_col * 64u + lane8 * 8u;
+    auto oep = om_ev + (size_t)g_col * 64u + lane8 * 8u;
 
     float wv[8], oc[8], oe[8];
     float w_ss = 0.0f;
@@ -1020,6 +1011,8 @@ def _quantize_e8_weighted_cpu(
             np.zeros((*row_prefix, packed_words), dtype=np.uint32),
             np.zeros((*row_prefix, num_groups), dtype=np.float16),
         )
+    if not bool(np.all(np.isfinite(w_f64))):
+        raise ValueError("w must contain only finite values (found NaN or Inf)")
 
     wg = w_f64.reshape(n_rows, num_groups, 8, _E8_DIM)
     om_e_bc = om_ev[None, :, :, :]
@@ -1121,6 +1114,7 @@ def quantize_e8_weighted_cvp(
     alpha_grid: tuple[float, ...] | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
     use_gpu: bool | None = None,
     return_mlx: bool | None = None,
 ) -> tuple[Any, Any]:
@@ -1187,13 +1181,15 @@ def quantize_e8_weighted_cvp(
         om_cvp = np.ones((num_groups, 8, _E8_DIM), dtype=np.float64)
         om_ev = om_cvp
     else:
-        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio)
+        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _E8_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _E8_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
-        om_cvp, om_ev = normalize_h_diag_blocks(h_work, group_size=_E8_GROUP_SIZE, vec_dim=_E8_DIM)
+        om_cvp, om_ev = normalize_h_diag_blocks(
+            h_work, group_size=_E8_GROUP_SIZE, vec_dim=_E8_DIM, dead_floor_frac=0.0
+        )
 
     want_gpu = (w_is_mlx and _metal_active_if_loaded()) if use_gpu is None else bool(use_gpu)
     want_mlx = (w_is_mlx or want_gpu) if return_mlx is None else bool(return_mlx)
@@ -1201,7 +1197,7 @@ def quantize_e8_weighted_cvp(
     if want_gpu:
         import mlx.core as mx
 
-        if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        if _cpu_only_env() or not (mx.default_device() == mx.gpu and mx.metal.is_available()):
             raise RuntimeError("use_gpu=True requested for quantize_e8_weighted_cvp, but Metal GPU is unavailable")
         w_mx = w if isinstance(w, mx.array) else mx.array(np.ascontiguousarray(w, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
         if perm is not None:
@@ -1340,6 +1336,8 @@ def _quantize_e8_2b_wc1_c_weighted_cpu(
             np.zeros((*row_prefix, packed_words), dtype=np.uint32),
             np.zeros((*row_prefix, num_groups), dtype=np.float16),
         )
+    if not bool(np.all(np.isfinite(w_f64))):
+        raise ValueError("w must contain only finite values (found NaN or Inf)")
 
     wg = w_f64.reshape(n_rows, num_groups, 8, _E8_DIM)
     om_e_bc = np.broadcast_to(om_ev[None, :, :, :], wg.shape)
@@ -1656,6 +1654,7 @@ def quantize_e8_2b_wc1_c_weighted(
     alpha_grid: tuple[float, ...] | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
     use_gpu: bool | None = None,
     return_mlx: bool | None = None,
 ) -> tuple[Any, Any]:
@@ -1696,13 +1695,15 @@ def quantize_e8_2b_wc1_c_weighted(
         om_cvp = np.ones((num_groups, 8, _E8_DIM), dtype=np.float64)
         om_ev = om_cvp
     else:
-        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio)
+        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _E8_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _E8_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
-        om_cvp, om_ev = normalize_h_diag_blocks(h_work, group_size=_E8_GROUP_SIZE, vec_dim=_E8_DIM)
+        om_cvp, om_ev = normalize_h_diag_blocks(
+            h_work, group_size=_E8_GROUP_SIZE, vec_dim=_E8_DIM, dead_floor_frac=0.0
+        )
 
     want_gpu = (w_is_mlx and _metal_active_if_loaded()) if use_gpu is None else bool(use_gpu)
     want_mlx = (w_is_mlx or want_gpu) if return_mlx is None else bool(return_mlx)
@@ -1710,7 +1711,7 @@ def quantize_e8_2b_wc1_c_weighted(
     if want_gpu:
         import mlx.core as mx
 
-        if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        if _cpu_only_env() or not (mx.default_device() == mx.gpu and mx.metal.is_available()):
             raise RuntimeError(
                 "use_gpu=True requested for quantize_e8_2b_wc1_c_weighted, but Metal GPU is unavailable"
             )
@@ -3463,6 +3464,7 @@ def quantize_l5_r4_weighted_cvp(
     use_subgain: bool = True,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
     use_gpu: bool | None = None,
     return_mlx: bool | None = None,
 ) -> Any:
@@ -3528,14 +3530,14 @@ def quantize_l5_r4_weighted_cvp(
         om_cvp = np.ones((num_groups, 2, _L5_DIM), dtype=np.float64)
         om_ev = om_cvp
     else:
-        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio)
+        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _L5_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _L5_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
         om_cvp, om_ev = normalize_h_diag_blocks(
-            h_work, group_size=_L5_GROUP_SIZE, vec_dim=_L5_DIM
+            h_work, group_size=_L5_GROUP_SIZE, vec_dim=_L5_DIM, dead_floor_frac=0.0
         )
 
     want_gpu = (w_is_mlx and _metal_active_if_loaded()) if use_gpu is None else bool(use_gpu)
@@ -3544,7 +3546,7 @@ def quantize_l5_r4_weighted_cvp(
     if want_gpu:
         import mlx.core as mx
 
-        if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        if _cpu_only_env() or not (mx.default_device() == mx.gpu and mx.metal.is_available()):
             raise RuntimeError(
                 "use_gpu=True requested for quantize_l5_r4_weighted_cvp, but Metal GPU is unavailable"
             )
@@ -4415,6 +4417,7 @@ def quantize_l5_weighted_cvp_stacked(
     alpha_grid: tuple[float, ...] | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    dead_floor_frac: float = DEFAULT_H_DIAG_DEAD_FLOOR_FRAC,
     use_gpu: bool | None = None,
     return_mlx: bool | None = None,
 ) -> Any:
@@ -4472,14 +4475,14 @@ def quantize_l5_weighted_cvp_stacked(
         om_cvp = np.ones((num_groups, 2, _L5_DIM), dtype=np.float64)
         om_ev = om_cvp
     else:
-        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio)
+        h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio, dead_floor_frac=dead_floor_frac)
         if use_esg:
-            perm, _ = compute_esg_permutation(h_valid, _L5_DIM)
+            perm, _ = compute_esg_permutation(h_valid, _L5_DIM, dead_floor_frac=0.0)
             h_work = h_valid[perm]
         else:
             h_work = h_valid
         om_cvp, om_ev = normalize_h_diag_blocks(
-            h_work, group_size=_L5_GROUP_SIZE, vec_dim=_L5_DIM
+            h_work, group_size=_L5_GROUP_SIZE, vec_dim=_L5_DIM, dead_floor_frac=0.0
         )
 
     want_gpu = (w_is_mlx and _metal_active_if_loaded()) if use_gpu is None else bool(use_gpu)
@@ -4488,7 +4491,7 @@ def quantize_l5_weighted_cvp_stacked(
     if want_gpu:
         import mlx.core as mx
 
-        if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        if _cpu_only_env() or not (mx.default_device() == mx.gpu and mx.metal.is_available()):
             raise RuntimeError(
                 "use_gpu=True requested for quantize_l5_weighted_cvp_stacked, but Metal GPU is unavailable"
             )
@@ -4537,6 +4540,7 @@ def quantize_l5_weighted_cvp_stacked(
 
 __all__ = [
     "DEFAULT_H_DIAG_DAMP_RATIO",
+    "DEFAULT_H_DIAG_DEAD_FLOOR_FRAC",
     "DEFAULT_H_DIAG_EPS",
     "DEFAULT_WEIGHTED_E8_ALPHA_GRID_2B",
     "DEFAULT_WEIGHTED_E8_ALPHA_GRID_3B",

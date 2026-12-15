@@ -142,6 +142,9 @@ When formalizing research papers or complex algorithms whose supporting theory d
     3. **Zero-FMA Directed-Rounding C Kernels (`FE_UPWARD`/`FE_DOWNWARD`):** When tens of thousands of high-dimensional SPD/Cholesky/Rump–Gershgorin cells outgrow `mpmath.iv`, compile C replay kernels with `-frounding-math -ffp-contract=off` (`#pragma STDC FENV_ACCESS ON`), **inspect `objdump -d` to verify `0` FMA instructions**, execute a runtime `fenv` liveness self-test (e.g., `FE_UPWARD(1/3) - FE_DOWNWARD(1/3) > 0`), assert exact integer equality (`G == rint(G)`) on discrete Gram blocks prior to rounding, and cross-verify the tightest-margin cells in 50-dps `mpmath.iv`.
     4. **Exact Automorphism-Orbit Checksums & Two-Sided `[LB, UB]` Brackets:** Replace naive high-dimensional coordinate boxes with finite-group orbit lifting on dyadic quotient grids asserting exact big-integer conservation ($\sum |\mathcal{O}_i| = m^d$) at every tier, and emit explicit outward-rounded two-sided brackets `[LB, UB]` (certifying both lower-bound wins and upper-bound impossibility ceilings) alongside deliberate negative controls that MUST be rejected.
     5. **Symmetry-Irrep Decomposition + Exact-Oracle Paired CRN (for High-Dimensional Curvature):** Decompose high-dimensional perturbation spaces (`Sym^2_0`) under the exact finite automorphism group (`dim End = r` via exact rational commutant algebra) to collapse hundreds/thousands of directions into `1–2` scalar curvature invariants before applying exact-oracle zero-fallback paired common-random-numbers (CRN) checks.
+    6. **Mandatory Failing Negative Controls for Every Companion Verifier:** Never treat an `exit 0` Python verifier or audit wrapper as evidence unless it also rejects corrupted inputs (missing JSON keys, wrong file paths, negated margins, or injected `sorry`s). A silent key-or-path skip (e.g., `if key in receipt:` or `if path.exists():`) turns a broken check into an unconditional green pass — always assert presence explicitly (`receipt[key]`, `assert path.is_file()`) and ship a deliberate negative-control test.
+    7. **Strict `--spec` Namespace Parity & Impossibility Vacuity Form:** Keep proof modules inside the exact same `namespace` as their frozen `*Spec.lean` (never silently alias or re-namespace a spec theorem so `--spec` misses it). Write impossibility theorems as `¬ ∃ ...` (or `H → ¬ P`) rather than uncurried `(...) : False` whenever feasible so opaque-conclusion vacuity probes (`_AuditVacQ`) test the hypothesis set cleanly instead of colliding with `False`.
+    8. **Decouple Vacuity Sampling From Spec & Axiom Coverage (`--vacuity-theorem`):** Never pass `--theorem <subset>` to `audit_lean_proof.py` just to thin expensive vacuity probes — `--theorem` restricts `--spec` signature parity AND `#print axioms` checks too, silently unchecking all omitted theorems! Use repeatable `--vacuity-theorem <name>` so `--spec` and `#print axioms` still verify 100% of theorems while vacuity runs on the selected subset.
 - **Verified Software / Rust-to-Lean (`EasyProver` [2610.38174](https://arxiv.org/abs/2610.38174); `Goedel-Code-Prover` [2603.19329](https://arxiv.org/abs/2603.19329); `AutoSpec` [2611.37395](https://arxiv.org/abs/2611.37395)):**
   - Account explicitly for fixed-width integer arithmetic/overflow, explicit failure (`Result`/`Option`), casts, and loop invariants.
   - Validate candidate specs with differential/property testing *before* proving so you catch buggy implementations or vacuous postconditions early (`Maestro` §3.4).
@@ -162,6 +165,11 @@ python3 scripts/audit_lean_proof.py \
 # 2. Full mechanical check (runs `lake env lean`, `#print axioms`, AND opaque-conclusion vacuity probe)
 python3 scripts/audit_lean_proof.py \
   Candidate.lean --spec OriginalSpec.lean --theorem target_thm --run-lean --vacuity-check --lake-dir .
+
+# 2b. Full-file `--spec` + `#print axioms` coverage with targeted vacuity probes (NEVER use `--theorem` to sample vacuity!)
+python3 scripts/audit_lean_proof.py \
+  Candidate.lean --spec OriginalSpec.lean --run-lean --vacuity-check \
+  --vacuity-theorem thm_a --vacuity-theorem thm_b --lake-dir .
 
 # 3. Emit comment-stripped Lean declarations for independent back-translation semantic check
 python3 scripts/audit_lean_proof.py \

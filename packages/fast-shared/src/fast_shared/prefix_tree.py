@@ -178,6 +178,22 @@ def payload_nbytes(obj: Any) -> int:
     )
 
 
+def _release_payload(obj: Any) -> None:
+    """Invoke optional `.release()` lifecycle hook on evicted/cleared prefix payloads (e.g. SparsePrefixPagesChunk)."""
+    if obj is None:
+        return
+    rel = getattr(obj, "release", None)
+    if callable(rel):
+        rel()
+        return
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            _release_payload(item)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            _release_payload(val)
+
+
 def chain_key(parent_key: str, tokens: Sequence[int]) -> str:
     """Compute chained SHA-256 hex digest extending `parent_key` with one chunk of `int32` token IDs."""
     h = hashlib.sha256()
@@ -224,6 +240,7 @@ class PrefixMatch:
     snapshot: Any = None
     reused_tokens: int = 0
     replayed_tokens: int = 0
+    disk_tokens: int = 0
 
     @property
     def is_empty(self) -> bool:
@@ -297,6 +314,7 @@ class PrefixTree:
         self.max_header_bytes = int(max_header_bytes)
         self.min_header_tokens = max(1, int(min_header_tokens))
         self.disk_store: Any | None = disk_store
+        self.disk_checkpoint_chunks = 0  # By default, only the complete leaf is persisted.
         self.max_pinned_ratio: float = validate_max_pinned_ratio(max_pinned_ratio)
         self._now_fn: Callable[[], float] = now_fn if now_fn is not None else time.monotonic
 
@@ -330,6 +348,7 @@ class PrefixTree:
         self.hits: int = 0
         self.misses: int = 0
         self.reused_tokens: int = 0
+        self.disk_restored_tokens: int = 0
         self.matched_but_replayed_tokens: int = 0
         self.evicted_nodes: int = 0
         self.demoted_snapshots: int = 0
@@ -873,6 +892,8 @@ class PrefixTree:
                             self.evicted_nodes += 1
                             self.reclaimed_nodes += 1
                             reclaimed_ram += 1
+                            _release_payload(node.chunk)
+                            _release_payload(node.snapshot)
                             changed = True
             ds = self.disk_store
             disk_count = int(ds.release_session(sid, evict=evict)) if ds is not None else 0
@@ -925,9 +946,11 @@ class PrefixTree:
         if not wrote:
             return False
         if clear_ram:
+            old_snap = node.snapshot
             self._bytes_held = max(0, self._bytes_held - node.snapshot_bytes)
             node.snapshot = None
             node.snapshot_bytes = 0
+            _release_payload(old_snap)
         node.snapshot_on_disk = True
         self.demoted_snapshots += 1
         return True
@@ -993,8 +1016,8 @@ class PrefixTree:
         *,
         needs_snapshot: bool,
         restore_deepest_snapshot_from_disk: bool = True,
-    ) -> tuple[tuple[str, ...], tuple[Any, ...], Any] | None:
-        """Assemble full root-to-`tip_key` `(keys, chunks, snapshot)` across RAM + disk; fail-closed on any corruption."""
+    ) -> tuple[tuple[str, ...], tuple[Any, ...], Any, int] | None:
+        """Return verified keys, chunks, snapshot and number of chunks loaded from disk."""
         ds = self.disk_store
         assert ds is not None
         # Walk RAM nodes backward from tip_key
@@ -1060,7 +1083,7 @@ class PrefixTree:
                     snap_val = tip_node.snapshot
             else:
                 snap_val = None
-            return (tuple(cand_keys[:depth]), all_chunks, snap_val)
+            return (tuple(cand_keys[:depth]), all_chunks, snap_val, depth - len(ram_nodes))
 
         # Entire chain lives on disk ending at tip_key
         seg_metas = ds.collect_chain_keys(tip_key)
@@ -1096,7 +1119,7 @@ class PrefixTree:
             )
             if snap_val is None:
                 return None
-        return (tuple(cand_keys[:depth]), tuple(disk_chunks), snap_val)
+        return (tuple(cand_keys[:depth]), tuple(disk_chunks), snap_val, depth)
 
     def match(
         self,
@@ -1182,12 +1205,13 @@ class PrefixTree:
                             restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
                         )
                         if assembled is not None:
-                            u_keys, u_chunks, u_snap = assembled
+                            u_keys, u_chunks, u_snap, disk_chunks = assembled
                             return PrefixMatch(
                                 keys=u_keys,
                                 chunks=u_chunks,
                                 snapshot=u_snap,
                                 reused_tokens=d * ct,
+                                disk_tokens=disk_chunks * ct,
                                 replayed_tokens=max(0, deepest_any_depth - d) * ct,
                             )
                 meta = ds.peek(k)
@@ -1206,12 +1230,13 @@ class PrefixTree:
                             restore_deepest_snapshot_from_disk=restore_deepest_snapshot_from_disk,
                         )
                         if assembled is not None:
-                            u_keys, u_chunks, u_snap = assembled
+                            u_keys, u_chunks, u_snap, disk_chunks = assembled
                             return PrefixMatch(
                                 keys=u_keys,
                                 chunks=u_chunks,
                                 snapshot=u_snap,
                                 reused_tokens=d * ct,
+                                disk_tokens=disk_chunks * ct,
                                 replayed_tokens=max(0, deepest_any_depth - d) * ct,
                             )
 
@@ -1243,6 +1268,7 @@ class PrefixTree:
             if restored:
                 self.hits += 1
                 self.reused_tokens += match.reused_tokens
+                self.disk_restored_tokens += match.disk_tokens
                 self.matched_but_replayed_tokens += match.replayed_tokens
                 if count_for_circuit_breaker:
                     self._recent_outcomes.append(True)
@@ -1337,6 +1363,8 @@ class PrefixTree:
         if collected is None:
             return False
         seg, parent_disk_key = collected
+        if any(getattr(nd.chunk, "_is_ephemeral_gpu_pages", False) for _, nd in seg):
+            return False
         if evict_from_ram:
             # Guarantee no sibling branch in RAM would be orphaned by evicting seg[:-1] or seg[-1].
             for _, nd in seg[:-1]:
@@ -1345,31 +1373,35 @@ class PrefixTree:
             if seg[-1][1].children > 1:
                 return False
 
-        start_depth = seg[0][1].depth
-        end_depth = seg[-1][1].depth
         fkey = seg[-1][1].first_chunk_key or seg[0][0]
         snap_obj = override_snapshot if override_snapshot is not None else seg[-1][1].snapshot
         snap_sz = override_snapshot_bytes if override_snapshot is not None else seg[-1][1].snapshot_bytes
-        p_bytes = sum(nd.chunk_bytes for _, nd in seg) + snap_sz
-
-        if ds.contains(target_key):
-            wrote = True
-        else:
-            wrote = ds.put(
-                chain_key=target_key,
-                parent_chain_key=parent_disk_key,
-                first_chunk_key=fkey,
-                start_depth=start_depth,
-                end_depth=end_depth,
-                chunk_tokens=self.chunk_tokens,
-                tokens=[nd.tokens for _, nd in seg],
-                chunks=[nd.chunk for _, nd in seg],
-                snapshot=snap_obj,
-                payload_bytes=p_bytes,
-                sessions=seg[-1][1].sessions,
-            )
-        if not wrote:
-            return False
+        if not ds.contains(target_key):
+            # A leaf-only file cannot match a prompt with an edited final block.
+            # Opt-in KV stores publish linked, non-overlapping segments so the
+            # unchanged prefix can be reused without duplicating its tensors.
+            stride = self.disk_checkpoint_chunks if snap_obj is None else 0
+            start = 0
+            for end, (key, node) in enumerate(seg, 1):
+                if end != len(seg) and (not stride or node.depth % stride):
+                    continue
+                part = seg[start:end] if stride else seg
+                if not ds.put(
+                    chain_key=key,
+                    parent_chain_key=parent_disk_key,
+                    first_chunk_key=fkey,
+                    start_depth=part[0][1].depth,
+                    end_depth=node.depth,
+                    chunk_tokens=self.chunk_tokens,
+                    tokens=[nd.tokens for _, nd in part],
+                    chunks=[nd.chunk for _, nd in part],
+                    snapshot=snap_obj,
+                    payload_bytes=sum(nd.chunk_bytes for _, nd in part) + snap_sz,
+                    sessions=node.sessions,
+                ):
+                    return False
+                parent_disk_key = key
+                start = end
 
         for _, nd in seg:
             nd.spilled_descendant = True
@@ -1380,6 +1412,8 @@ class PrefixTree:
                 self._nodes.pop(k, None)
                 self._bytes_held = max(0, self._bytes_held - nd.total_bytes)
                 self.evicted_nodes += 1
+                _release_payload(nd.chunk)
+                _release_payload(nd.snapshot)
         return True
 
     def flush_to_disk(self) -> int:
@@ -1441,6 +1475,8 @@ class PrefixTree:
             if existing is not None:
                 if existing.tokens != tok_tup:
                     return None
+                if not callable(chunk) and chunk is not existing.chunk:
+                    _release_payload(chunk)
                 self._clock += 1
                 existing.last_used = self._clock
                 if session_id is not None:
@@ -1519,6 +1555,8 @@ class PrefixTree:
                 self._bytes_held = max(0, self._bytes_held - node.total_bytes)
                 if node.parent is not None and node.parent in self._nodes:
                     self._nodes[node.parent].children = max(0, self._nodes[node.parent].children - 1)
+                _release_payload(node.chunk)
+                _release_payload(node.snapshot)
                 removed += 1
         return removed
 
@@ -1604,6 +1642,7 @@ class PrefixTree:
             self._session_pin_keys.clear()
             freed = self._bytes_held
             self.evicted_nodes += len(self._nodes)
+            old_nodes = list(self._nodes.values())
             self._nodes.clear()
             self._session_nodes.clear()
             self._reclaimable_nodes.clear()
@@ -1612,8 +1651,14 @@ class PrefixTree:
             self._seen_first_chunks.clear()
             self._last_admitted_disk_key = None
             freed += self._header_bytes_held
+            old_headers = list(self._headers.values())
             self._headers.clear()
             self._header_bytes_held = 0
+            for nd in old_nodes:
+                _release_payload(nd.chunk)
+                _release_payload(nd.snapshot)
+            for _, hdr_payload, _ in old_headers:
+                _release_payload(hdr_payload)
             return freed
 
     shed = clear
@@ -1681,13 +1726,15 @@ class PrefixTree:
             old = self._headers.pop(key, None)
             if old is not None:
                 self._header_bytes_held -= int(old[2])
+                _release_payload(old[1])
             while self._headers and (
                 len(self._headers) >= self.max_header_entries
                 or (self._header_bytes_held + size) > self.max_header_bytes
             ):
-                _, (_, _, vic_bytes) = self._headers.popitem(last=False)
+                _, (_, vic_payload, vic_bytes) = self._headers.popitem(last=False)
                 self._header_bytes_held -= int(vic_bytes)
                 self.header_evictions += 1
+                _release_payload(vic_payload)
             if (self._header_bytes_held + size) > self.max_header_bytes:
                 return False
             self._headers[key] = (n_tok, payload, size)
@@ -1756,6 +1803,7 @@ class PrefixTree:
                         "disk_corruptions": int(dst["disk_corruptions"]),
                         "disk_writes": int(dst["disk_writes"]),
                         "disk_admission_rejects": int(dst["disk_admission_rejects"]),
+                        "disk_oversize_rejects": int(dst.get("disk_oversize_rejects", 0)),
                         "disk_reclaimable_entries": int(dst.get("disk_reclaimable_entries", 0)),
                         "disk_reclaimable_bytes": int(dst.get("disk_reclaimable_bytes", 0)),
                         "disk_session_reclaimed": int(dst.get("disk_session_reclaimed", 0)),
@@ -1847,6 +1895,8 @@ class PrefixTree:
                 self._bytes_held -= victim.total_bytes
                 self.evicted_nodes += 1
                 self.reclaimed_nodes += 1
+                _release_payload(victim.chunk)
+                _release_payload(victim.snapshot)
 
         if self._bytes_held + needed_bytes <= self.byte_budget:
             return True
@@ -1901,6 +1951,8 @@ class PrefixTree:
                 self._nodes[victim.parent].children -= 1
             self._bytes_held -= victim.total_bytes
             self.evicted_nodes += 1
+            _release_payload(victim.chunk)
+            _release_payload(victim.snapshot)
         return self._bytes_held + needed_bytes <= self.byte_budget
 
 

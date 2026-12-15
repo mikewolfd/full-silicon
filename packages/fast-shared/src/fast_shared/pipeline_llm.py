@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 from weakref import WeakKeyDictionary
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -38,6 +39,7 @@ from .runtime_lessons import (
     LiveMemoryGovernor,
     nocache_open,
 )
+from .suffix_drafter import compute_safe_spec_swa_ring_cap
 
 DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
 DEFAULT_PIPELINE_MAX_IMAGE_BYTES = 32 * 1024 * 1024  # 32 MiB encoded image cap
@@ -749,9 +751,9 @@ def _execute_rolling_batch(
         and eff_roll_slots <= 8
         and (max_suf + max_tokens + 64) > win_sz
     ):
-        roll_swa = max(1024, win_sz)
+        roll_swa = max(win_sz, compute_safe_spec_swa_ring_cap(win_sz, max_l_q=16))
     else:
-        roll_swa = max(512, win_sz)
+        roll_swa = max(512, compute_safe_spec_swa_ring_cap(win_sz, max_l_q=1))
 
     roll_kw: dict[str, Any] = {
         "sys_ids": sys_ids,
@@ -955,6 +957,27 @@ def _fn_accepts_explicit_kwarg(fn: Any, kwarg_name: str) -> bool:
 
 def _engine_accepts_explicit_kwarg(engine: Any, kwarg_name: str) -> bool:
     return _fn_accepts_explicit_kwarg(getattr(engine, "generate_batch", None), kwarg_name)
+
+
+def _should_auto_collect_telemetry(
+    engine: Any,
+    *,
+    emit_extractconf: bool,
+    extractconf_calibrator: ExtractConfCalibrator | None,
+) -> bool:
+    """Return True when `emit_extractconf` should implicitly inject `collect_telemetry=True`.
+
+    Engines whose per-token telemetry disables fast decode paths (such as `FastQwen4Engine`,
+    where it disables B=1 MTP, grammar FF-splice, pipelined decode, rolling tail handoff, and
+    `ColdLMHeadWrapper.argmax_batch`) set `auto_collect_extractconf_telemetry = False` so they
+    emit zero-overhead structural `ExtractConf` risk by default and only collect full token
+    telemetry when explicitly requested or when an `extractconf_calibrator` is provided.
+    """
+    if not emit_extractconf or not _engine_accepts_explicit_kwarg(engine, "collect_telemetry"):
+        return False
+    if extractconf_calibrator is not None:
+        return True
+    return bool(getattr(engine, "auto_collect_extractconf_telemetry", True))
 
 
 def _validate_max_soft_tokens(max_soft_tokens: int | None) -> int | None:
@@ -1394,7 +1417,11 @@ def run_deferred_retries(
     clean_extra = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
     if max_whitespace_run is not None and _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
         clean_extra.setdefault("max_whitespace_run", int(max_whitespace_run))
-    if emit_extractconf and "collect_telemetry" not in clean_extra and _engine_accepts_explicit_kwarg(engine, "collect_telemetry"):
+    if "collect_telemetry" not in clean_extra and _should_auto_collect_telemetry(
+        engine,
+        emit_extractconf=emit_extractconf,
+        extractconf_calibrator=extractconf_calibrator,
+    ):
         clean_extra["collect_telemetry"] = True
 
     eff_slots = int(b_slots) if (b_slots is not None and int(b_slots) > 0) else _resolve_default_b_slots(engine)
@@ -1646,19 +1673,29 @@ def _enter_mlx_limits(
     *,
     mlx_cache_limit_mb: int | None,
     use_wired_limit: bool,
+    never_raise_existing: bool = True,
 ) -> None:
     if mlx_cache_limit_mb is not None:
+        target_bytes = max(0, int(mlx_cache_limit_mb)) * 1024 * 1024
         prev_limit: int | None = None
         try:
             import mlx.core as mx
 
             set_limit = getattr(mx, "set_cache_limit", None)
             if callable(set_limit):
-                prev = set_limit(max(0, int(mlx_cache_limit_mb)) * 1024 * 1024)
-                if isinstance(prev, int):
-                    prev_limit = prev
+                prev = set_limit(target_bytes)
+                if isinstance(prev, (int, np.integer)) and not isinstance(prev, (bool, np.bool_)):
+                    prev_int = int(prev)
+                    if never_raise_existing and 0 <= prev_int <= target_bytes:
+                        if prev_int < target_bytes:
+                            try:
+                                set_limit(prev_int)
+                            except Exception:
+                                prev_limit = prev_int
+                    else:
+                        prev_limit = prev_int
         except Exception:
-            set_mlx_cache_limit(int(mlx_cache_limit_mb))
+            set_mlx_cache_limit(int(mlx_cache_limit_mb), never_raise_existing=never_raise_existing)
         if prev_limit is not None:
 
             def _restore(val: int = prev_limit) -> None:
@@ -1965,7 +2002,11 @@ def extract_parquet(
     clean_extra = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
     if max_whitespace_run is not None:
         clean_extra.setdefault("max_whitespace_run", int(max_whitespace_run))
-    if emit_extractconf and "collect_telemetry" not in clean_extra and _engine_accepts_explicit_kwarg(engine, "collect_telemetry"):
+    if "collect_telemetry" not in clean_extra and _should_auto_collect_telemetry(
+        engine,
+        emit_extractconf=emit_extractconf,
+        extractconf_calibrator=extractconf_calibrator,
+    ):
         clean_extra["collect_telemetry"] = True
     roll_kw = clean_extra.get("roll_slots")
     bs_kw = clean_extra.pop("batch_size", None)
@@ -3059,7 +3100,11 @@ def extract_jsonl(
     clean_extra = {k: v for k, v in extra_gen_kwargs.items() if v is not None}
     if max_whitespace_run is not None and _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
         clean_extra.setdefault("max_whitespace_run", int(max_whitespace_run))
-    if emit_extractconf and "collect_telemetry" not in clean_extra and _engine_accepts_explicit_kwarg(engine, "collect_telemetry"):
+    if "collect_telemetry" not in clean_extra and _should_auto_collect_telemetry(
+        engine,
+        emit_extractconf=emit_extractconf,
+        extractconf_calibrator=extractconf_calibrator,
+    ):
         clean_extra["collect_telemetry"] = True
     roll_kw = clean_extra.get("roll_slots")
     eff_bs = (

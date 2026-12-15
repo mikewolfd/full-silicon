@@ -11,9 +11,13 @@
     - Theorem L4: All `301/301` Inner-Ball Orbits satisfy the zero-sqrt Cauchy-Schwarz bound
       `‖k₀ + δ‖² ≤ 923/704 < (115/100)² = 1.3225` (handing off to Leech's 11-design ball theorem).
     - Theorem L5: Exact 3-Box Zero-MC Dawson-Sankoff Dominance covering all 8 polytope vertices.
-    - Theorem L6: Exact `R₄⁺` 98,280-Vector Half-Shell Membership (`InLeechInt v ∧ dot24 v v = 32`).
+    - Theorem L6: Exact `R₄⁺` 98,280-Vector Half-Shell Membership (`InLeechInt v ∧ dot24 v v = 32`),
+      including `leechOctads.length = 759` and strict Golay-octad sorting.
     - Theorem L7: End-to-End Algebraic Cholesky-Gershgorin Soundness Bridge:
       `UniversalEnvelopesSound ∧ BaseMomentsExact ∧ checkLeechOrbitNat cert = true → 0 < blochHessianQuad_Leech`.
+    - Theorem L8: Unconditional Pure-Kernel Mathlib `ℝ` Proof of All 20 Universal Dyadic
+      Trigonometric Envelopes (`32` `Fin 8` bounds on `R₄` and `R₆`, `UniversalEnvelopesSound`),
+      discharging the `henv` hypothesis of `L7` (`leech_t8_orbit_cert_sound_uncond`).
 -/
 import LeechT8Defs
 import LeechT8BurnsideData
@@ -77,11 +81,14 @@ theorem leech_t8_zero_mc_3box_dominance :
       InDSBox dsBox2 v.1 v.2.1 v.2.2 := by
   sorry
 
-/-- Theorem L6 (Exact `R₄⁺` 98,280-Vector Half-Shell Membership & Norm-32):
-    Every vector in Shape 1 (`552`), Shape 2 (`759 × 64`), and Shape 3 (`2048 × 24`)
-    lies in `Λ₂₄^int` with exact integer squared norm `32` (`‖v_unim‖² = 4`). -/
+/-- Theorem L6 (Exact `R₄⁺` 98,280-Vector Half-Shell Membership, Octad Count/Sorting & Norm-32):
+    `leechOctads` has exact length `759` and is strictly sorted by bitmask, and every vector in
+    Shape 1 (`552`), Shape 2 (`759 × 64`), and Shape 3 (`2048 × 24`) lies in `Λ₂₄^int` with
+    exact integer squared norm `32` (`‖v_unim‖² = 4`). -/
 theorem leech_t8_r4_half_shell_exact :
     276 * 2 + 759 * 64 + 2048 * 24 = N_R4 ∧
+    leechOctads.length = 759 ∧
+    octadsStrictlySortedAux 0 leechOctads = true ∧
     (∀ (a b : Fin 24) (hab : a.val < b.val) (posB : Bool),
       InLeechInt (shape1Vec a.val b.val posB) ∧
       dot24 (shape1Vec a.val b.val posB) (shape1Vec a.val b.val posB) = 32) ∧
@@ -102,6 +109,28 @@ theorem leech_t8_r4_half_shell_exact :
     `‖k₀ + δ‖² ≥ (115/100)²`, and EVERY nonzero `u : Fin 24 → ℝ`. -/
 theorem leech_t8_orbit_cert_sound
     (henv : UniversalEnvelopesSound)
+    (cert : LeechOrbitCert)
+    (hbase : BaseMomentsExact cert.k0Num cert.base)
+    (hchk : checkLeechOrbitNat cert = true)
+    (Wvv4 WI4 Δ6 : ℝ)
+    (hbox : InDSBox cert.box Wvv4 WI4 Δ6) :
+    ∀ (δ u : Fin 24 → ℝ),
+      InVoronoiT8 δ →
+      normSq24R δ ≤ (1 : ℝ) / 32 →
+      ((115 : ℝ) / 100) ^ 2 ≤ normSq24R (fun i => t8Point cert.k0Num i + δ i) →
+      0 < normSq24R u →
+      0 < blochHessianQuad_Leech Wvv4 WI4 Δ6 (fun i => t8Point cert.k0Num i + δ i) u := by
+  sorry
+
+/-- Theorem L8 (Unconditional Proof of All 20 Universal Dyadic Trigonometric Envelopes):
+    All 32 `Fin 8` bounds (`envR4Min/Max` on `[-1/4, +1/4]` and `envR6Min/Max` on `[-3/8, +3/8]`)
+    hold unconditionally in Mathlib `ℝ`, discharging the `UniversalEnvelopesSound` hypothesis. -/
+theorem leech_t8_universal_envelopes_sound : UniversalEnvelopesSound := by
+  sorry
+
+/-- Corollary L7' (Envelope-Free Algebraic Cholesky-Gershgorin Soundness Bridge):
+    Eliminates `UniversalEnvelopesSound` from `L7` using Theorem `L8`. -/
+theorem leech_t8_orbit_cert_sound_uncond
     (cert : LeechOrbitCert)
     (hbase : BaseMomentsExact cert.k0Num cert.base)
     (hchk : checkLeechOrbitNat cert = true)

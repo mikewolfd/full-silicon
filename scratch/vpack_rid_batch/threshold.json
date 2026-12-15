@@ -1,0 +1,110 @@
+{
+  "M5 CPU": {
+    "receipt": {
+      "job_id": "job-f634596e8775",
+      "quiesce_mode": "headroom",
+      "peak_phys_footprint_mib": 772.281,
+      "swap_delta_mib": 0.0,
+      "exit_code": 0,
+      "duration_sec": 4.204088625032455
+    },
+    "results": {
+      "queries": 1000,
+      "identical_id_lists": 1000,
+      "max_rank_score_diff": 0.0,
+      "passed": true,
+      "returned": 3632,
+      "clipped": 984,
+      "hits_at_10": 2138,
+      "empty": 604,
+      "under_ten": 884,
+      "unfiltered_hits_at_10": 9981,
+      "unfiltered_returned": 40000,
+      "single_ms": [
+        282.494042,
+        286.352167,
+        283.912375,
+        284.09749999999997
+      ],
+      "batch_ms": [
+        112.866834,
+        112.74633299999999,
+        112.65620799999999,
+        112.57095799999999
+      ],
+      "paired_ratio": 2.5219427857488195
+    }
+  },
+  "M4 Pro CPU": {
+    "receipt": {
+      "job_id": "job-663e46d8e450",
+      "quiesce_mode": "headroom",
+      "peak_phys_footprint_mib": 784.922,
+      "swap_delta_mib": 0.0,
+      "exit_code": 0,
+      "duration_sec": 5.48057379200327
+    },
+    "results": {
+      "queries": 1000,
+      "identical_id_lists": 1000,
+      "max_rank_score_diff": 0.0,
+      "passed": true,
+      "returned": 3632,
+      "clipped": 984,
+      "hits_at_10": 2138,
+      "empty": 604,
+      "under_ten": 884,
+      "unfiltered_hits_at_10": 9981,
+      "unfiltered_returned": 40000,
+      "single_ms": [
+        382.260875,
+        370.156708,
+        337.895875,
+        379.768166
+      ],
+      "batch_ms": [
+        191.396,
+        152.94816699999998,
+        141.84058299999998,
+        139.391292
+      ],
+      "paired_ratio": 2.40118380492774
+    }
+  },
+  "M5 Metal": {
+    "receipt": {
+      "job_id": "job-163d13e811c6",
+      "quiesce_mode": "headroom",
+      "peak_phys_footprint_mib": 950.252,
+      "swap_delta_mib": 0.0,
+      "exit_code": 0,
+      "duration_sec": 5.097860999987461
+    },
+    "results": {
+      "queries": 1000,
+      "identical_id_lists": 1000,
+      "max_rank_score_diff": 0.0,
+      "passed": true,
+      "returned": 3633,
+      "clipped": 984,
+      "hits_at_10": 2139,
+      "empty": 604,
+      "under_ten": 884,
+      "unfiltered_hits_at_10": 9981,
+      "unfiltered_returned": 40000,
+      "single_ms": [
+        464.005459,
+        462.74704199999996,
+        465.821167,
+        464.331708
+      ],
+      "batch_ms": [
+        119.59133299999999,
+        119.395917,
+        119.53258299999999,
+        119.479208
+      ],
+      "paired_ratio": 3.883111320743692
+    }
+  }
+}

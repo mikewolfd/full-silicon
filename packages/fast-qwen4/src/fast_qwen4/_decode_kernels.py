@@ -1,6 +1,7 @@
 """Metal epilogues for the BF16, 4-stream Qwen4 single-token decode path."""
 
 from functools import lru_cache
+import math
 import struct
 
 import mlx.core as mx
@@ -9,6 +10,8 @@ import mlx.nn as nn
 from fast_shared.moe_router_metal import (
     moe_gate_logits_fp32 as _shared_moe_gate_logits_fp32,
 )
+
+_TWO_PI_OVER_2P64: float = (2.0 * math.pi) / float(1 << 64)
 
 
 _SIGMOID = r"""
@@ -22,7 +25,16 @@ inline float sigmoid_abs(float x, bool round_exp) {
     float inv = 1.0f / (1.0f + e);
     return x < 0.0f ? inv : 1.0f - inv;
 }
-"""
+
+inline const device bfloat4* _q4_as_bf4(const device bfloat* p) { return (const device bfloat4*)p; }
+inline const constant bfloat4* _q4_as_bf4(const constant bfloat* p) { return (const constant bfloat4*)p; }
+inline const device uchar* _q4_as_u8(const device uint* p) { return (const device uchar*)p; }
+inline const constant uchar* _q4_as_u8(const constant uint* p) { return (const constant uchar*)p; }
+inline const device uchar* _q4_as_u8(const device uchar* p) { return p; }
+inline const constant uchar* _q4_as_u8(const constant uchar* p) { return p; }
+inline const device uchar4* _q4_as_u8x4(const device uchar* p) { return (const device uchar4*)p; }
+inline const constant uchar4* _q4_as_u8x4(const constant uchar* p) { return (const constant uchar4*)p; }
+""" + f"constant constexpr float TWO_PI_OVER_2P64 = {_TWO_PI_OVER_2P64:.12e}f;\n"
 
 _MOE_WRITE_PRE = r"""
     bfloat sc[8];
@@ -150,8 +162,8 @@ _MOE_ROUTE_FP32 = r"""
     threadgroup float cand_val[64];
     threadgroup uint  cand_idx[64];
 
-    const device bfloat4* x4 = (const device bfloat4*)(x + size_t(m) * 2048u);
-    const device bfloat4* w4 = (const device bfloat4*)sg_w;
+    auto x4 = _q4_as_bf4(x + size_t(m) * 2048u);
+    auto w4 = _q4_as_bf4(sg_w);
     uint vbase = tid * 2;
     float sg_dot = dot(float4(x4[vbase]), float4(w4[vbase]))
                  + dot(float4(x4[vbase + 1]), float4(w4[vbase + 1]));
@@ -424,16 +436,16 @@ _HC_DOWN = r"""
     const uint row = thread_position_in_grid.y;
     const uint lane = thread_index_in_simdgroup;
     constexpr uint D = 8192, NG = 128;
-    const device uchar* wr = (const device uchar*)weight + row * D;
-    const device bfloat* sr = scales + row * NG;
-    const device bfloat* br = biases + row * NG;
+    auto wr = _q4_as_u8(weight) + row * D;
+    auto sr = scales + row * NG;
+    auto br = biases + row * NG;
     uint g_in_256 = lane >> 3;
     uint l_off = lane * 8;
     float dot = 0.0f;
     for (uint block = 0; block < D; block += 256) {
         uint first = block + l_off;
-        const device bfloat4* xp = (const device bfloat4*)(normed + first);
-        const device uchar4* wp = (const device uchar4*)(wr + first);
+        auto xp = _q4_as_bf4(normed + first);
+        auto wp = _q4_as_u8x4(wr + first);
         bfloat4 x0 = xp[0];
         bfloat4 x1 = xp[1];
         uchar4 w0 = wp[0];
@@ -489,7 +501,7 @@ _HC_UP = r"""
     bfloat total = bfloat(0.0f);
     for (uint s = 0; s < 4; ++s) {
         uint row = s * H + j;
-        const device uchar4* w4 = (const device uchar4*)((const device uchar*)weight + row * D + l8 * 32);
+        auto w4 = _q4_as_u8x4(_q4_as_u8(weight) + row * D + l8 * 32);
         uint idx = row * 4 + g64;
         float sc = float(scales[idx]);
         float bi = float(biases[idx]);
@@ -550,8 +562,8 @@ _MOE_ROUTE = r"""
     threadgroup float cand_val[64];
     threadgroup uint  cand_idx[64];
 
-    const device bfloat4* x4 = (const device bfloat4*)x;
-    const device bfloat4* w4 = (const device bfloat4*)sg_w;
+    auto x4 = _q4_as_bf4(x);
+    auto w4 = _q4_as_bf4(sg_w);
     uint vbase = tid * 2;
     float sg_dot = dot(float4(x4[vbase]), float4(w4[vbase]))
                  + dot(float4(x4[vbase + 1]), float4(w4[vbase + 1]));
@@ -640,19 +652,24 @@ _QSA_PREP = r"""
     threadgroup bfloat sh[64];
 
     bool is_q = h < 16;
-    const device bfloat* src = is_q
-        ? (q_gate + (t * 16 + h) * 512)
-        : (k_raw + (t * 2 + (h - 16)) * 256);
-    const device float* sc = is_q ? q_scale : k_scale;
+    size_t q_base = (size_t)(t * 16 + h) * 512u;
+    size_t k_base = (size_t)(t * 2 + (h - 16)) * 256u;
     device bfloat* dst = is_q
         ? (q_out + (h * T + t) * 256)
         : (k_out + (t * 2 + (h - 16)) * 256);
 
     float v[4], ss = 0.0f;
     uint j0 = tid * 4;
-    for (uint i = 0; i < 4; ++i) {
-        v[i] = float(src[j0 + i]);
-        ss += v[i] * v[i];
+    if (is_q) {
+        for (uint i = 0; i < 4; ++i) {
+            v[i] = float(q_gate[q_base + j0 + i]);
+            ss += v[i] * v[i];
+        }
+    } else {
+        for (uint i = 0; i < 4; ++i) {
+            v[i] = float(k_raw[k_base + j0 + i]);
+            ss += v[i] * v[i];
+        }
     }
     ss = simd_sum(ss);
     if (lane == 0) sums[sg] = ss;
@@ -662,7 +679,8 @@ _QSA_PREP = r"""
         (sums[0] + sums[1]) * (1.0f / 256.0f) + as_type<float>(uint(EPS_BITS))
     );
     for (uint i = 0; i < 4; ++i) {
-        bfloat n = bfloat(v[i] * inv * sc[j0 + i]);
+        float sv = is_q ? float(q_scale[j0 + i]) : float(k_scale[j0 + i]);
+        bfloat n = bfloat(v[i] * inv * sv);
         if (tid < 16) {
             sh[j0 + i] = n;
         } else {
@@ -670,16 +688,19 @@ _QSA_PREP = r"""
         }
     }
     if (is_q) {
-        const device bfloat4* g_src = (const device bfloat4*)(q_gate + (t * 16 + h) * 512 + 256);
+        auto g_src = _q4_as_bf4(q_gate + q_base + 256u);
         device bfloat4* g_dst = (device bfloat4*)(gate_out + (t * 16 + h) * 256);
         g_dst[tid] = g_src[tid];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 32) {
-        float angle = float(pos_arr[t]) * inv_freq[tid];
-        float c = metal::cos(angle);
-        float s = metal::sin(angle);
+        ulong w = ulong(w_u32[2u * tid]) | (ulong(w_u32[2u * tid + 1u]) << 32);
+        ulong pos_u = ulong(long(pos_arr[t]));
+        long ph_s = as_type<long>(pos_u * w);
+        float angle = float(ph_s) * TWO_PI_OVER_2P64;
+        float c;
+        float s = metal::sincos(angle, c);
         float a = float(sh[tid]);
         float z = float(sh[tid + 32]);
         dst[tid] = bfloat(a * c - z * s);
@@ -809,7 +830,7 @@ def _kernel(name):
             _MOE_ROUTE,
         ),
         "qsa_prep": (
-            ["q_gate", "k_raw", "q_scale", "k_scale", "inv_freq", "pos_arr"],
+            ["q_gate", "k_raw", "q_scale", "k_scale", "w_u32", "pos_arr"],
             ["q_out", "gate_out", "k_out"],
             _QSA_PREP,
         ),
@@ -1090,11 +1111,16 @@ def moe_route_b1_fp32(logits_f32, x, sg_weight):
     return moe_route_fp32(logits_f32, x, sg_weight)
 
 
-def qsa_prep_b1(q_gate, k_raw, q_scale, k_scale, inv_freq, pos_arr, eps):
+def qsa_prep_b1(q_gate, k_raw, q_scale, k_scale, w_u32, pos_arr, eps):
+    if w_u32.dtype != mx.uint32 or w_u32.shape != (64,):
+        raise ValueError(
+            "qsa_prep_b1 requires packed Q0.64 uint32[64] phase increments "
+            f"(rotary_emb._phase_inc_u32), got {w_u32.dtype}{tuple(w_u32.shape)}"
+        )
     t = q_gate.shape[1]
     return run(
         "qsa_prep",
-        [q_gate, k_raw, q_scale, k_scale, inv_freq, pos_arr],
+        [q_gate, k_raw, q_scale, k_scale, w_u32, pos_arr],
         [(1, 16, t, 256), (1, t, 4096), (1, t, 2, 256)],
         (64, 18, t),
         (64, 1, 1),

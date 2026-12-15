@@ -26,7 +26,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from fast_shared.cpu_kernels import (
+from fast_search.backends.cpu import (
     _compiler_fingerprint,
     _default_cache_dir,
     _find_cxx_compiler,

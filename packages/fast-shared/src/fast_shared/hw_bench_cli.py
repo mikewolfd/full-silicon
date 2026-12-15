@@ -63,8 +63,8 @@ from fast_shared.hw_check import (
     supports_metal4_bf16,
     supports_metal4_fp16,
 )
-from fast_shared.hybrid_retrieval import BM25Index, HybridRetrievalPipeline
-from fast_shared.retrieval_index import CompactRetrievalIndex
+from fast_search.hybrid import BM25Index, HybridRetrievalPipeline
+from fast_search.index import CompactRetrievalIndex
 from fast_shared.roofline import (
     build_engine_rooflines,
     compute_model_roofline,
@@ -252,9 +252,12 @@ class BenchmarkGateError(RuntimeError):
 def _match_m4_m5_profile_name(brand: str) -> str | None:
     if brand in SUPPORTED_APPLE_SILICON_PROFILES:
         return brand
-    low = brand.lower()
-    for name in ("Apple M5 Max", "Apple M5 Pro", "Apple M5", "Apple M4 Max", "Apple M4 Pro", "Apple M4"):
-        if name.lower() in low:
+    low = brand.strip().lower()
+    if not low:
+        return None
+    for name in sorted(SUPPORTED_APPLE_SILICON_PROFILES, key=len, reverse=True):
+        pat = rf"(?<![a-z0-9]){re.escape(name.lower())}(?![a-z0-9])(?!\s+(?:pro|max|ultra|extreme)\b)"
+        if re.search(pat, low):
             return name
     return None
 

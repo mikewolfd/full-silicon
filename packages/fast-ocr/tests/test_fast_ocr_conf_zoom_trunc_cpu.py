@@ -203,11 +203,18 @@ def test_confidence_gated_zoom_skips_clean_and_guards_table_overlap_cpu(
 
     img = Image.new("RGB", (800, 1000), "white")
     vis = _sample_vision_table()
+    # Mixed prose+table page (>=15 non-table prose words) so OCR-8/OCR-13 post-decode guard applies
+    # (`fs-043a` pre-decode pure-table skip intentionally bypasses prose-free tables).
+    prose_intro = (
+        "Quarterly department expense reconciliation summary prepared by finance operations "
+        "covering operating expenses across regional offices during the reporting period.\n\n"
+    )
     base_gfm = (
-        "| Item | Status | Amount |\n"
-        "| --- | --- | ---: |\n"
-        "| Office Supplies | Paid | $1,250.00 |\n"
-        "| Cloud Compute | Paid | $3,400.50 |"
+        prose_intro
+        + "| Item | Status | Amount |\n"
+        + "| --- | --- | ---: |\n"
+        + "| Office Supplies | Paid | $1,250.00 |\n"
+        + "| Cloud Compute | Paid | $3,400.50 |"
     )
 
     eng = object.__new__(FastOvisOCREngine)
@@ -316,9 +323,11 @@ def test_confidence_gated_zoom_skips_clean_and_guards_table_overlap_cpu(
     assert out_md3 == base_gfm and out_raw3 == base_gfm
 
 
+@pytest.mark.parametrize("fragment", ["paragraph", "close_table", "trimmed"])
 def test_ocr_images_batched_confidence_zoom_and_non_loop_truncation_cpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fragment: str,
 ) -> None:
     """Verify `ocr_images` gates `zoom_recover='auto'` using OCR-5 rolling telemetry and runs `continue_on_truncation` only on non-looping truncations."""
     import fast_ocr.ovis_engine as oe
@@ -326,11 +335,16 @@ def test_ocr_images_batched_confidence_zoom_and_non_loop_truncation_cpu(
     eng, ftok = _make_stub_ovis(tmp_path)
     vis = _sample_vision_table()
 
+    prose_intro = (
+        "Quarterly department expense reconciliation summary prepared by finance operations "
+        "covering operating expenses across regional offices during the reporting period.\n\n"
+    )
     base_md = (
-        "| Item | Status | Amount |\n"
-        "| --- | --- | ---: |\n"
-        "| Office Supplies | Paid | $1,250.00 |\n"
-        "| Cloud Compute | Paid | $3,400.50 |"
+        prose_intro
+        + "| Item | Status | Amount |\n"
+        + "| --- | --- | ---: |\n"
+        + "| Office Supplies | Paid | $1,250.00 |\n"
+        + "| Cloud Compute | Paid | $3,400.50 |"
     )
     base_ids = ftok.encode(base_md, add_special_tokens=False)
     # 300 distinct non-repeating tokens for genuine truncation (tail_rep4 < 0.15)
@@ -338,6 +352,14 @@ def test_ocr_images_batched_confidence_zoom_and_non_loop_truncation_cpu(
         (6 + (k * 7 + (k // 17) * 3) % (ftok.vocab_size - 7))
         for k in range(1024)
     ]
+    suffix = "Final continued paragraph."
+    if fragment != "paragraph":
+        eng.table_mode = "hybrid"
+        # Keep random token IDs from introducing unrelated math/fence markers.
+        page = " ".join(f"{i * 7919:06d}" for i in range(160)) + "\n<table>\n<tr><td>First</td></tr>"
+        non_loop_trunc_ids = ftok.encode(page, add_special_tokens=False)[-1024:]
+        suffix = "<tr><td>Last</td></tr></table>"
+        assert not oe.validate_markdown(suffix, allow_html_tables=True).html_tables_balanced
     # Looping tail at cap (tail_rep4 >= 0.9)
     loop_at_cap_ids = [10, 11, 12, 13] * 256
 
@@ -423,10 +445,12 @@ def test_ocr_images_batched_confidence_zoom_and_non_loop_truncation_cpu(
         if kw.get("_continuation_depth", 0) == 1:
             cont_calls.append(int(kw["page_index"]))
             return OCRResult(
-                text="Final continued paragraph.",
-                raw_text="Final continued paragraph.",
+                text=suffix,
+                raw_text=suffix,
                 backend_used="ovis:stub",
                 finish_reason="stop",
+                markdown_validation=oe.validate_markdown(suffix, allow_html_tables=True),
+                metadata={"loop_trim": True} if fragment == "trimmed" else {},
                 timings=OCRTimings(decode_ms=2.0, total_ms=3.0, generated_tokens=6),
             )
         zoom_crop_calls.append(int(kw["page_index"]))
@@ -460,11 +484,22 @@ def test_ocr_images_batched_confidence_zoom_and_non_loop_truncation_cpu(
     assert outs[1].metadata["zoom_recovery"]["appended"] is True
     assert outs[1].metadata["zoom_recovery"]["confidence_gate"]["triggered"] is True
     assert "780.25" in outs[1].text
+    assert outs[1].initial_raw_text != outs[1].raw_text
+    crop = outs[1].metadata["zoom_recovery"]["crops"][0]
+    assert crop["selected"] and crop["raw_text"] == "Travel Expense Pending $780.25"
 
     # Item 2 (non-looping truncation) continued cleanly; Items 3 (OCR-4 evicted) & 4 (loop at cap) did NOT continue
     assert cont_calls == [2]
     assert outs[2].metadata["truncation_continuation"]["applied"] is True
-    assert outs[2].finish_reason == "stop"
-    assert "Final continued paragraph." in outs[2].text
+    assert outs[2].finish_reason == ("length" if fragment == "trimmed" else "stop")
+    assert suffix in outs[2].raw_text and suffix not in outs[2].initial_raw_text
+    if fragment == "paragraph":
+        assert suffix in outs[2].text
+    else:
+        assert "| First |\n| --- |\n| Last |" in outs[2].text
+    continuation = outs[2].metadata["truncation_continuation"]["attempt"]
+    assert continuation["selected"] and continuation["raw_text"] == suffix
+    assert outs[2].complete == (fragment != "trimmed"), (outs[2].markdown_validation, outs[2].text[-120:])
+    assert not outs[3].complete and not outs[4].complete
     assert "truncation_continuation" not in outs[3].metadata and outs[3].finish_reason == "loop"
     assert "truncation_continuation" not in outs[4].metadata and outs[4].finish_reason == "length"

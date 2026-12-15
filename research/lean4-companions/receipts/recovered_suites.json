@@ -1,0 +1,214 @@
+{
+ "tool": "research/lean4-companions/verify_all_lean.py",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+ "host": {
+  "machine": "arm64",
+  "system": "Darwin",
+  "release": "25.6.0"
+ },
+ "options": {
+  "tier": "standard",
+  "suites": [
+   "h64_range_guard",
+   "e8_compact_cert"
+  ],
+  "stages": [
+   "static",
+   "build",
+   "leanchecker",
+   "audit",
+   "verifiers"
+  ],
+  "vacuity": true,
+  "vacuity_sample": 0,
+  "paranoid": false,
+  "jobs": 1
+ },
+ "started_unix": 1797277937,
+ "wall_sec": 468.7,
+ "swap_used_mib_before": 4358.56,
+ "swap_used_mib_after": 4350.56,
+ "summary": {
+  "suites": 2,
+  "passed": 2,
+  "failed": 0
+ },
+ "results": [
+  {
+   "id": "h64_range_guard",
+   "path": "research/lean4-companions/lean4_h64_range_guard",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 6,
+     "spec_files": 3,
+     "loc": 251
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache H64RangeGuard",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "\u2139 [2/8] Replayed H64RangeEntry",
+      "info: H64RangeEntry.lean:68:0: 'tree_cap' depends on axioms: [propext, Quot.sound]",
+      "info: H64RangeEntry.lean:69:0: 'entry_range' depends on axioms: [propext, Quot.sound]",
+      "info: H64RangeEntry.lean:70:0: 'witness' depends on axioms: [propext]",
+      "\u2139 [4/8] Replayed H64RangeNorm",
+      "info: H64RangeNorm.lean:60:0: 'normalized_entry' depends on axioms: [propext, Quot.sound]",
+      "info: H64RangeNorm.lean:61:0: 'normalized_witness' depends on axioms: [propext, Quot.sound]",
+      "\u2139 [6/8] Replayed H64RangeGuard",
+      "info: H64RangeGuard.lean:44:0: 'same_decision' depends on axioms: [propext, Quot.sound]",
+      "info: H64RangeGuard.lean:45:0: 'covered_witness' depends on axioms: [propext, Quot.sound]",
+      "info: H64RangeGuard.lean:46:0: 'tail_reject' depends on axioms: [propext]",
+      "Build completed successfully (8 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker H64RangeGuard",
+       "rc": 0,
+       "sec": 0.6,
+       "peak_rss_gib": 0.542,
+       "tail": [],
+       "module": "H64RangeGuard",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py H64RangeEntry.lean --run-lean --lake-dir . --spec H64RangeEntrySpec.lean --vacuity-check --theorem entry_range",
+       "rc": 0,
+       "sec": 0.6,
+       "peak_rss_gib": 0.605,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "H64RangeEntry.lean vs H64RangeEntrySpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py H64RangeNorm.lean --run-lean --lake-dir . --spec H64RangeNormSpec.lean --vacuity-check --theorem normalized_entry",
+       "rc": 0,
+       "sec": 0.6,
+       "peak_rss_gib": 0.6,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "H64RangeNorm.lean vs H64RangeNormSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py H64RangeGuard.lean --run-lean --lake-dir . --spec H64RangeGuardSpec.lean --vacuity-check --theorem same_decision",
+       "rc": 0,
+       "sec": 0.6,
+       "peak_rss_gib": 0.602,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "H64RangeGuard.lean vs H64RangeGuardSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 3
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 2.6
+  },
+  {
+   "id": "e8_compact_cert",
+   "path": "research/lean4-companions/lean4_e8_compact_cert",
+   "tier": "heavy",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 1,
+     "spec_files": 0,
+     "loc": 6055
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache E8CompactCertProofs",
+     "rc": 0,
+     "sec": 136.9,
+     "peak_rss_gib": 5.531,
+     "tail": [
+      "\u26a0 [6717/6723] Replayed E8LocalOptimality",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Analysis.InnerProductSpace.PiL2` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Bounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Data.Rat.Defs` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6718/6723] Ran E8LocalOptimality:irArts",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Analysis.InnerProductSpace.PiL2` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Bounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Data.Rat.Defs` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8LocalOptimality.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6721/6723] Built E8CompactCertProofs (135s)",
+      "warning: E8CompactCertProofs.lean: imports `Mathlib.Analysis.Real.Pi.Bounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8CompactCertProofs.lean: imports `Mathlib.Analysis.Convex.Deriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6722/6723] Ran E8CompactCertProofs:irArts",
+      "warning: E8CompactCertProofs.lean: imports `Mathlib.Analysis.Real.Pi.Bounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: E8CompactCertProofs.lean: imports `Mathlib.Analysis.Convex.Deriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (6723 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker E8CompactCertProofs",
+       "rc": 0,
+       "sec": 53.7,
+       "peak_rss_gib": 4.525,
+       "tail": [],
+       "module": "E8CompactCertProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py E8CompactCertProofs.lean --run-lean --lake-dir . --vacuity-check --theorem E8Unconditional.e8_alcove_coercivity_unconditional_mu1000 --theorem E8Unconditional.e8_alcove_strict_pd_unconditional_mu1000",
+       "rc": 0,
+       "sec": 275.5,
+       "peak_rss_gib": 5.596,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "E8CompactCertProofs.lean vs -",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": 2
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 466.1
+  }
+ ]
+}

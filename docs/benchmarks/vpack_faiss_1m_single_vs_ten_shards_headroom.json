@@ -1,0 +1,630 @@
+{
+  "dataset": "Cohere MS MARCO, first 1M passages, same 1,000 dev queries and exact top-ten reference as the sharded capacity sweep",
+  "dataset_revision": "f018922a46a51388348a307ec2fef28019a33026",
+  "input_sha256": {
+    "corpus.npy": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+    "gt_ids.npy": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4",
+    "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+  },
+  "driver_sha256": "946db7f493998c0e94e40c06c0b7cf6ffcf53426fbfd6aa94d9a0369648865b5",
+  "cpu_search": "Native four-thread vpack pq4d_c16 FastScan with FP16 reranking; FAISS CPU IndexPQFastScan(1024,256,4,inner product) with IndexRefineFlat FP32; one query per call.",
+  "layouts": "One global codebook/index and a single top-ten result, versus ten contiguous independently trained 100K indexes searched serially. Each shard refines candidates and returns its ten best, then the driver merges 100 results into a global top ten. FAISS trains on the first 16,384 passages per index. For the single vpack index the build streams centered/rotated vectors through a temporary mapped file; equality of codes, codebook, mean, scales and FP16 vectors against the production builder was checked on 1,024 passages.",
+  "matching": "Calibrated and evaluated on the same 1,000 queries. Target 9,951 top-ten hits over 10,000 slots per block. Each layout uses adjacent rerank depths, assigning the higher depth to a prefix of a fixed seed-64 query permutation. Each timed pass verifies the exact target. This is a calibrated workload at fixed aggregate recall.",
+  "timing": "Each engine/chip runs in one separate worker job with both indexes resident. Five paired rounds alternate ABBA and BAAB layout order with the same seeded query order within each round. Each layout runs 2,000 one-query searches per round (10,000 timed searches total per layout). Latency includes Python search dispatch and the global merge when sharded. Build, calibration, ground-truth checks and time between searches are outside the timer. Reported p50/p99 are medians of round p50/p99. Extra latency and ratios are medians of within-round differences and ratios. Engine-to-engine medians are descriptive; the pairing is between layouts within each engine.",
+  "results": [
+    {
+      "engine": "vpack",
+      "version": "neon",
+      "macos": "26.6",
+      "threads": 4,
+      "queries": 1000,
+      "matched_hits": 9951,
+      "slots": 10000,
+      "calibration": {
+        "single": {
+          "low_depth": 63,
+          "high_depth": 64,
+          "low_hits": 9948,
+          "high_hits": 9951,
+          "queries_at_high_depth": 913
+        },
+        "sharded": {
+          "low_depth": 11,
+          "high_depth": 12,
+          "low_hits": 9946,
+          "high_hits": 9956,
+          "queries_at_high_depth": 215
+        }
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 1.3158335,
+            "p99_ms": 2.29559366
+          },
+          "sharded": {
+            "p50_ms": 2.4683545000000002,
+            "p99_ms": 3.6910122599999995
+          },
+          "sharded_over_single": 1.8758866528325961,
+          "sharded_minus_single_ms": 1.1525210000000001
+        },
+        {
+          "round": 2,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 1.400229,
+            "p99_ms": 1.90939518
+          },
+          "sharded": {
+            "p50_ms": 2.4432915,
+            "p99_ms": 3.06796833
+          },
+          "sharded_over_single": 1.7449227947714268,
+          "sharded_minus_single_ms": 1.0430625
+        },
+        {
+          "round": 3,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 1.487625,
+            "p99_ms": 2.38439792
+          },
+          "sharded": {
+            "p50_ms": 2.6238335,
+            "p99_ms": 3.23187107
+          },
+          "sharded_over_single": 1.7637734644147551,
+          "sharded_minus_single_ms": 1.1362085
+        },
+        {
+          "round": 4,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 2.0449580000000003,
+            "p99_ms": 5.488361749999996
+          },
+          "sharded": {
+            "p50_ms": 2.9304170000000003,
+            "p99_ms": 3.8797391699999997
+          },
+          "sharded_over_single": 1.4329961788946277,
+          "sharded_minus_single_ms": 0.885459
+        },
+        {
+          "round": 5,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 1.2929795,
+            "p99_ms": 2.2967040799999996
+          },
+          "sharded": {
+            "p50_ms": 2.4900625,
+            "p99_ms": 3.35442208
+          },
+          "sharded_over_single": 1.9258329308391975,
+          "sharded_minus_single_ms": 1.1970830000000001
+        }
+      ],
+      "chip": "M4 Pro",
+      "job": "job-61d18f5536cf",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "duration_sec": 84.34123391600019,
+        "peak_phys_footprint_mib": 5807.771,
+        "swap_delta_mib": 0.0,
+        "thermal_state_start": "fair",
+        "thermal_state_end": "nominal"
+      },
+      "managed_gpu_overlap": [
+        {
+          "job": "job-0e59bd627757",
+          "seconds": 48.27
+        },
+        {
+          "job": "job-d89302a453b9",
+          "seconds": 3.87
+        }
+      ],
+      "summary": {
+        "single": {
+          "p50_ms": 1.400229,
+          "p99_ms": 2.2967040799999996
+        },
+        "sharded": {
+          "p50_ms": 2.4900625,
+          "p99_ms": 3.35442208
+        },
+        "median_paired_extra_ms": 1.1362085,
+        "median_paired_ratio": 1.7637734644147551,
+        "paired_ratio_range": [
+          1.4329961788946277,
+          1.9258329308391975
+        ]
+      }
+    },
+    {
+      "engine": "faiss",
+      "version": "1.16.1",
+      "macos": "26.6",
+      "threads": 4,
+      "queries": 1000,
+      "matched_hits": 9951,
+      "slots": 10000,
+      "calibration": {
+        "single": {
+          "low_depth": 63,
+          "high_depth": 64,
+          "low_hits": 9947,
+          "high_hits": 9951,
+          "queries_at_high_depth": 775
+        },
+        "sharded": {
+          "low_depth": 10,
+          "high_depth": 11,
+          "low_hits": 9939,
+          "high_hits": 9956,
+          "queries_at_high_depth": 640
+        }
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 4.831625,
+            "p99_ms": 6.005139579999999
+          },
+          "sharded": {
+            "p50_ms": 5.475833,
+            "p99_ms": 7.3545437499999995
+          },
+          "sharded_over_single": 1.1333315395958916,
+          "sharded_minus_single_ms": 0.6442079999999999
+        },
+        {
+          "round": 2,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 4.82,
+            "p99_ms": 5.855088579999999
+          },
+          "sharded": {
+            "p50_ms": 5.3768329999999995,
+            "p99_ms": 6.3848217499999995
+          },
+          "sharded_over_single": 1.115525518672199,
+          "sharded_minus_single_ms": 0.5568329999999992
+        },
+        {
+          "round": 3,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 4.772667,
+            "p99_ms": 5.81922017
+          },
+          "sharded": {
+            "p50_ms": 5.169729,
+            "p99_ms": 5.983437
+          },
+          "sharded_over_single": 1.0831949934910607,
+          "sharded_minus_single_ms": 0.397062
+        },
+        {
+          "round": 4,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 4.9304165,
+            "p99_ms": 6.007346989999999
+          },
+          "sharded": {
+            "p50_ms": 5.298812,
+            "p99_ms": 6.28150491
+          },
+          "sharded_over_single": 1.0747189410874314,
+          "sharded_minus_single_ms": 0.3683955000000001
+        },
+        {
+          "round": 5,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 4.7905619999999995,
+            "p99_ms": 6.429803659999999
+          },
+          "sharded": {
+            "p50_ms": 5.363375,
+            "p99_ms": 6.3070866699999995
+          },
+          "sharded_over_single": 1.1195711484372814,
+          "sharded_minus_single_ms": 0.572813
+        }
+      ],
+      "chip": "M4 Pro",
+      "job": "job-2ab6fab3aa12",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "duration_sec": 147.56242033400008,
+        "peak_phys_footprint_mib": 13696.495,
+        "swap_delta_mib": 0.0,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "fair"
+      },
+      "managed_gpu_overlap": [
+        {
+          "job": "job-0e59bd627757",
+          "seconds": 147.8
+        }
+      ],
+      "summary": {
+        "single": {
+          "p50_ms": 4.82,
+          "p99_ms": 6.005139579999999
+        },
+        "sharded": {
+          "p50_ms": 5.363375,
+          "p99_ms": 6.3070866699999995
+        },
+        "median_paired_extra_ms": 0.5568329999999992,
+        "median_paired_ratio": 1.115525518672199,
+        "paired_ratio_range": [
+          1.0747189410874314,
+          1.1333315395958916
+        ]
+      }
+    },
+    {
+      "engine": "vpack",
+      "version": "neon",
+      "macos": "27.2.1",
+      "threads": 4,
+      "queries": 1000,
+      "matched_hits": 9951,
+      "slots": 10000,
+      "calibration": {
+        "single": {
+          "low_depth": 63,
+          "high_depth": 64,
+          "low_hits": 9948,
+          "high_hits": 9951,
+          "queries_at_high_depth": 913
+        },
+        "sharded": {
+          "low_depth": 11,
+          "high_depth": 12,
+          "low_hits": 9946,
+          "high_hits": 9956,
+          "queries_at_high_depth": 215
+        }
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 1.711542,
+            "p99_ms": 1.77722074
+          },
+          "sharded": {
+            "p50_ms": 2.391687,
+            "p99_ms": 2.61425292
+          },
+          "sharded_over_single": 1.3973872683229511,
+          "sharded_minus_single_ms": 0.6801450000000002
+        },
+        {
+          "round": 2,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 1.712959,
+            "p99_ms": 1.78003042
+          },
+          "sharded": {
+            "p50_ms": 2.3950415,
+            "p99_ms": 2.61741
+          },
+          "sharded_over_single": 1.3981896239197786,
+          "sharded_minus_single_ms": 0.6820825000000001
+        },
+        {
+          "round": 3,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 1.709291,
+            "p99_ms": 1.766802
+          },
+          "sharded": {
+            "p50_ms": 2.3941245,
+            "p99_ms": 2.64585092
+          },
+          "sharded_over_single": 1.4006535458268956,
+          "sharded_minus_single_ms": 0.6848335000000003
+        },
+        {
+          "round": 4,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 1.709333,
+            "p99_ms": 1.75500792
+          },
+          "sharded": {
+            "p50_ms": 2.400209,
+            "p99_ms": 2.65332892
+          },
+          "sharded_over_single": 1.4041787059630861,
+          "sharded_minus_single_ms": 0.6908759999999998
+        },
+        {
+          "round": 5,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 1.7088125,
+            "p99_ms": 1.77229367
+          },
+          "sharded": {
+            "p50_ms": 2.394854,
+            "p99_ms": 2.62433125
+          },
+          "sharded_over_single": 1.4014726601075307,
+          "sharded_minus_single_ms": 0.6860415
+        }
+      ],
+      "chip": "M5",
+      "job": "job-81d2b3fd27c1",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "duration_sec": 81.40840224997373,
+        "peak_phys_footprint_mib": 5797.24,
+        "swap_delta_mib": 0.0,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal"
+      },
+      "managed_gpu_overlap": [],
+      "summary": {
+        "single": {
+          "p50_ms": 1.709333,
+          "p99_ms": 1.77229367
+        },
+        "sharded": {
+          "p50_ms": 2.394854,
+          "p99_ms": 2.62433125
+        },
+        "median_paired_extra_ms": 0.6848335000000003,
+        "median_paired_ratio": 1.4006535458268956,
+        "paired_ratio_range": [
+          1.3973872683229511,
+          1.4041787059630861
+        ]
+      }
+    },
+    {
+      "engine": "faiss",
+      "version": "1.16.1",
+      "macos": "27.2.1",
+      "threads": 4,
+      "queries": 1000,
+      "matched_hits": 9951,
+      "slots": 10000,
+      "calibration": {
+        "single": {
+          "low_depth": 63,
+          "high_depth": 64,
+          "low_hits": 9947,
+          "high_hits": 9951,
+          "queries_at_high_depth": 775
+        },
+        "sharded": {
+          "low_depth": 10,
+          "high_depth": 11,
+          "low_hits": 9939,
+          "high_hits": 9956,
+          "queries_at_high_depth": 640
+        }
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 4.3422295,
+            "p99_ms": 4.41866741
+          },
+          "sharded": {
+            "p50_ms": 4.485792,
+            "p99_ms": 4.56145884
+          },
+          "sharded_over_single": 1.0330619328158495,
+          "sharded_minus_single_ms": 0.14356249999999982
+        },
+        {
+          "round": 2,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 4.342917,
+            "p99_ms": 4.424102329999999
+          },
+          "sharded": {
+            "p50_ms": 4.485625,
+            "p99_ms": 4.55750792
+          },
+          "sharded_over_single": 1.0328599418317228,
+          "sharded_minus_single_ms": 0.14270799999999983
+        },
+        {
+          "round": 3,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 4.342417,
+            "p99_ms": 4.41937875
+          },
+          "sharded": {
+            "p50_ms": 4.4858545,
+            "p99_ms": 4.5362849999999995
+          },
+          "sharded_over_single": 1.033031719431828,
+          "sharded_minus_single_ms": 0.1434375000000001
+        },
+        {
+          "round": 4,
+          "order": [
+            "sharded",
+            "single",
+            "single",
+            "sharded"
+          ],
+          "single": {
+            "p50_ms": 4.3427705,
+            "p99_ms": 4.42234925
+          },
+          "sharded": {
+            "p50_ms": 4.4876455,
+            "p99_ms": 4.55337709
+          },
+          "sharded_over_single": 1.0333600405547565,
+          "sharded_minus_single_ms": 0.14487499999999986
+        },
+        {
+          "round": 5,
+          "order": [
+            "single",
+            "sharded",
+            "sharded",
+            "single"
+          ],
+          "single": {
+            "p50_ms": 4.342604,
+            "p99_ms": 4.42130351
+          },
+          "sharded": {
+            "p50_ms": 4.4862705,
+            "p99_ms": 4.56371051
+          },
+          "sharded_over_single": 1.0330830303661123,
+          "sharded_minus_single_ms": 0.14366650000000014
+        }
+      ],
+      "chip": "M5",
+      "job": "job-f86420f659e3",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "duration_sec": 129.12680570798693,
+        "peak_phys_footprint_mib": 13290.826,
+        "swap_delta_mib": 0.0,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal"
+      },
+      "managed_gpu_overlap": [],
+      "summary": {
+        "single": {
+          "p50_ms": 4.342604,
+          "p99_ms": 4.42130351
+        },
+        "sharded": {
+          "p50_ms": 4.4858545,
+          "p99_ms": 4.55750792
+        },
+        "median_paired_extra_ms": 0.14356249999999982,
+        "median_paired_ratio": 1.0330619328158495,
+        "paired_ratio_range": [
+          1.0328599418317228,
+          1.0333600405547565
+        ]
+      }
+    }
+  ]
+}

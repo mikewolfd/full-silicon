@@ -11,8 +11,9 @@ All scripts read external embedding bundles strictly through CLI flags (`--e1-di
 Run these commands from `research/07-bit-depth-beats-cardinality/`:
 
 ```bash
-# 1. Tier-1 Zero-Float Pure-Stdlib Proof Verifier (8/8 checks, AST-audited 0 floats, ~0.2 s)
-python3 -S -B artifact/verify_stdlib.py
+# 1. Tier-1 Zero-Float Pure-Stdlib Proof Verifier (8/8 checks, AST-audited 0 floats, ~0.2 s;
+#    use --check or --no-write to verify without rewriting the archived receipt)
+python3 -S -B artifact/verify_stdlib.py --check
 
 # 2. Tier-2 SymPy (20/20), 50-dps mpmath.iv (7,500 cells), 10^6-pair zero-sqrt audit,
 #    & 555-cluster synthetic spherical-Gaussian radial/snapped-vertex parity (~14 s;
@@ -35,8 +36,11 @@ python3 lint_latex.py --strict main.tex references.bib
 ## 2. File Inventory
 
 ### Proof & Convergence Verifiers
-- `verify_stdlib.py` — Pure Python stdlib verifier (`python3 -S -B`) that AST-audits itself for **zero float literals and zero `float()` calls**, certifying Fact 0 and Theorems 1–4, 6–11 in exact `fractions.Fraction` arithmetic (including exact rational $S^4$ and $S^1$ cross-polytope tightness witnesses for Theorem 4) plus 50-digit string-initialized `decimal.Decimal` ($\phi_{1\mathrm{b}} = 37.07143502^\circ$, $Q=4$ survival $1 - p^4$). Emits `receipts/verify_stdlib_receipt.json`.
+- `verify_stdlib.py` — Pure Python stdlib verifier (`python3 -S -B`; supports `--no-write` and `--check` read-only replay against the archived receipt) that AST-audits itself for **zero float literals and zero `float()` calls**, certifying Fact 0 and Theorems 1–4, 6–11 in exact `fractions.Fraction` arithmetic (including exact rational $S^1$ sharp equality and $S^4$ spectral-gap cross-polytope witnesses for Theorem 4) plus 50-digit string-initialized `decimal.Decimal` ($\phi_{1\mathrm{b}} = 37.07143502^\circ$, $Q=4$ survival $1 - p^4$). Emits `receipts/verify_stdlib_receipt.json`.
 - `verify_all.py` — Tier-2 verifier running 20 exact SymPy symbolic zero identities, 7,500 50-dps `mpmath.iv` interval dominance cells, 1,000,000-pair adversarial FP64 & FP32/FP16-chord audits (`0` false prunes), 555-cluster synthetic spherical-Gaussian ($d \in \{4, 16, 64, 256\}$) radial/snapped-vertex parity, and (when `--e2-dir` is provided) 1,000-iteration FISTA exact-convexity audits across all 6 sub-chunk suites. Emits `receipts/verify_all_receipt.json`.
+
+### Pure-Kernel Lean 4.36 Formalization (`artifact/lean4_maxsim/`)
+- `lean4_maxsim/{Paper7MaxSimDefs.lean,Paper7MaxSimSpec.lean,Paper7MaxSimProofs.lean,SCOPE.md}` — Pure-kernel Lean 4.36 + Mathlib formalization of **19 frozen theorems** (`0 sorry`, `0 native_decide`, standard axioms only, `leanchecker-paranoid` + Rust `nanoda_bin` PASS, Blind Referee `PASS WITH SCOPE NOTES`). As documented in `lean4_maxsim/SCOPE.md`, the suite separates **8 Paper #7 core lemmas** (Theorems 1, 4, 6, 8, 9) from **11 companion T2A theorems** (enclosing ellipsoids, quantized-frame re-enclosure, DC-MaxSim separation, and $Q=4$ coupon-collector/roofline identities), explicitly noting that `min_trace_ellipsoid_duality_and_kkt` proves weak duality + KKT objective match without primal feasibility/strong duality and `bhatiaDavisInlierLB` uses Lean's `0/0 = 0` convention.
 
 ### Multi-Encoder Extraction & Iso-Byte `.vpack v3` Evaluators
 - `eval_vpack_vs_coresets.py` — Wave 1A evaluator benchmarking all four production `.vpack v3` codecs (`gw1b_1bQ`, `gw1b_4bQ`, `pq4d_c16`, `e8_2b`, `l5_r4` via `fast_shared.vpack_compressed.CompressedVPackIndex`) against `Mean`, spherical $k$-means++, Ward & Average hierarchical token pooling, `CH-FPS`, `D3`, `FacLoc-p2`, and multi-seed `MUVERA` (with `R@100`) across 8 Wave 1A suites. Emits `receipts/wave1a_vpack_vs_coresets.json`.

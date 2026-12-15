@@ -1,17 +1,19 @@
 /-
   Paper8OCRDefs.lean
   ==================
-  Self-contained definitions for Paper #8
-  (`research/08-gated-vlms-attention-hallucination/artifact/verify_stdlib.py` and
-   `scratch/thm_t2b_ocr_cons/THEOREM_T2B_BLINDNESS_AND_CONSERVATION.md`):
-    - Emitted-Token Blindness: Le Cam silent-recall floor, sharp silent-slice AUROC
-      ceiling `1/2 + η - η²/2` (with exact 3-point attainment), mixture ceiling
-      `1 - (π_sil/2)(1 - η)²`, and Cor. 1.2 FPR/escalation floor
-    - Single-Head Softmax TV Perturbation Lemma (`fs-2vja` Thm. 1 sharp envelope
-      `Φ(α, Δ)` + T2B Thm. 1 Part 4 `Φ(ε_A, Δ) + tanh(δ/2)` + gated output bound)
-    - Exact Split-Conformal Risk Control `+B/(n+1)` finite-sample guarantee under
-      arbitrary score ties (plus both negative-control falsifiers)
-    - Async ANE overlap latency roofline & spatial conservation algebraic lemmas
+  Self-contained definitions for Paper #8 (`research/08-gated-vlms-attention-hallucination/main.tex`)
+  and the companion T2B track (`Paper8T2BCompanionSpec.lean` / `Paper8T2BCompanionProofs.lean`):
+
+  Paper #8 (`main.tex`) core definitions:
+    - Finite probability distributions, total variation distance, softmax, Euclidean norm
+    - Exact sharp single-subset softmax TV envelope `Φ(α, Δ)` (`phiBranchF`, `phiBranchG`,
+      `phiX1Star`, `phiY2Star`, `phiEnvelope`, Theorem 1)
+    - Exact Split-Conformal Risk Control (`+B/(n+1)`, left-continuous strict `<` and
+      right-continuous non-strict `≤` negative control, Theorem 2)
+
+  Companion T2B track definitions (outside Paper #8's published `main.tex`):
+    - Tie-adjusted AUROC kernel & score (`aurocKernel`, `aurocScore`)
+    - Async ANE overlap latency roofline (`asyncANELatency`) & raw multiset deficit (`rawMultisetDeficit`)
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
 -/
@@ -23,7 +25,7 @@ import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 
 open scoped BigOperators
 
-/-! ### 1. Finite Distributions, TV Distance, Softmax, and AUROC -/
+/-! ### 1. Finite Distributions, TV Distance, Softmax, and Euclidean Norm -/
 
 /-- Finite probability distribution on `Fin N`. -/
 def p8IsProbDist {N : ℕ} (p : Fin N → ℝ) : Prop :=
@@ -41,15 +43,7 @@ noncomputable def p8Softmax {V : ℕ} (z : Fin V → ℝ) (y : Fin V) : ℝ :=
 noncomputable def p8Norm {d : ℕ} (u : Fin d → ℝ) : ℝ :=
   Real.sqrt (∑ c : Fin d, (u c) ^ 2)
 
-/-- Tie-adjusted pairwise ranking kernel `1[y > x] + (1/2) 1[y = x]`. -/
-noncomputable def aurocKernel (x y : ℝ) : ℝ :=
-  if x < y then 1 else if x = y then (1 / 2 : ℝ) else 0
-
-/-- Exact tie-adjusted AUROC `P(s(X₁) > s(X₀)) + (1/2) P(s(X₁) = s(X₀))` for `X₀ ~ P₀, X₁ ~ Q`. -/
-noncomputable def aurocScore {N : ℕ} (s P₀ Q : Fin N → ℝ) : ℝ :=
-  ∑ i : Fin N, ∑ j : Fin N, P₀ i * Q j * aurocKernel (s i) (s j)
-
-/-! ### 2. Exact Sharp Softmax TV Envelope `Φ(α, Δ)` (`fs-2vja` Theorem 1) -/
+/-! ### 2. Exact Sharp Softmax TV Envelope `Φ(α, Δ)` (Paper #8 Theorem 1) -/
 
 /-- Branch-1 sign-regime TV function `f(x) = a x / (c₀ + d x) - x`. -/
 noncomputable def phiBranchF (a b α x : ℝ) : ℝ :=
@@ -63,19 +57,28 @@ noncomputable def phiBranchG (a b α y : ℝ) : ℝ :=
   let d := a - b
   y * (1 - b / (c1 - d * y))
 
-/-- Exact sharp single-subset softmax TV envelope `Φ(α, Δ)` (`fs-2vja` Thm. 1). -/
+/-- Clipped Branch-1 maximizer `x₁⋆ = clip_{[0, α]}((√(a c₀) - c₀) / (a - b))`. -/
+noncomputable def phiX1Star (α Δ : ℝ) : ℝ :=
+  let a := Real.exp Δ
+  let b := Real.exp (-Δ)
+  let c0 := (1 - α) + α * b
+  min α (max 0 ((Real.sqrt (a * c0) - c0) / (a - b)))
+
+/-- Clipped Branch-2 maximizer `y₂⋆ = clip_{[0, α]}((c₁ - √(b c₁)) / (a - b))`. -/
+noncomputable def phiY2Star (α Δ : ℝ) : ℝ :=
+  let a := Real.exp Δ
+  let b := Real.exp (-Δ)
+  let c1 := (1 - α) + α * a
+  min α (max 0 ((c1 - Real.sqrt (b * c1)) / (a - b)))
+
+/-- Exact sharp single-subset softmax TV envelope `Φ(α, Δ)` (Paper #8 Theorem 1). -/
 noncomputable def phiEnvelope (α Δ : ℝ) : ℝ :=
   if α ≤ 0 ∨ Δ ≤ 0 then 0
   else if 1 ≤ α then Real.tanh (Δ / 2)
   else
     let a := Real.exp Δ
     let b := Real.exp (-Δ)
-    let d := a - b
-    let c0 := (1 - α) + α * b
-    let c1 := (1 - α) + α * a
-    let x1 := min α (max 0 ((Real.sqrt (a * c0) - c0) / d))
-    let y2 := min α (max 0 ((c1 - Real.sqrt (b * c1)) / d))
-    max (phiBranchF a b α x1) (phiBranchG a b α y2)
+    max (phiBranchF a b α (phiX1Star α Δ)) (phiBranchG a b α (phiY2Star α Δ))
 
 /-! ### 3. Exact Split-Conformal Risk Control (`+B/(n+1)`, Left-Continuous Strict `<`) -/
 
@@ -136,7 +139,15 @@ noncomputable def crcCalibrateRightContSup {m : ℕ} (cal : Finset (Fin m))
     else
       CRCLambda.posInf
 
-/-! ### 4. Async ANE Overlap Latency Roofline & Raw Multiset Conservation -/
+/-! ### 4. Companion T2B Track Definitions (Outside Paper #8 Published `main.tex`) -/
+
+/-- Tie-adjusted pairwise ranking kernel `1[y > x] + (1/2) 1[y = x]`. -/
+noncomputable def aurocKernel (x y : ℝ) : ℝ :=
+  if x < y then 1 else if x = y then (1 / 2 : ℝ) else 0
+
+/-- Exact tie-adjusted AUROC `P(s(X₁) > s(X₀)) + (1/2) P(s(X₁) = s(X₀))` for `X₀ ~ P₀, X₁ ~ Q`. -/
+noncomputable def aurocScore {N : ℕ} (s P₀ Q : Fin N → ℝ) : ℝ :=
+  ∑ i : Fin N, ∑ j : Fin N, P₀ i * Q j * aurocKernel (s i) (s j)
 
 /-- Exact asynchronous ANE-overlapped latency roofline (T2B Theorem 2E). -/
 def asyncANELatency (T_ipc T_gpu T_ane T_cpu η_bw γ_ane : ℝ) : ℝ :=

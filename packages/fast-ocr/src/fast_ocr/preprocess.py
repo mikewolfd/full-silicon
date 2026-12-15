@@ -2,20 +2,37 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
+import threading
+import time
 from typing import TYPE_CHECKING, Any, Literal, Sequence
-import unicodedata
 
 import numpy as np
 
+from fast_shared.doc_hygiene import (
+    HygieneResult,
+    HygieneStatus,
+    _COLLAPSE_FILL_RE,
+    _CONTROL_GARBLE_RE,
+    _INVISIBLE_CHAR_RE,
+    _MOJIBAKE_RE,
+    _PDFIUM_LINE_END_SOFT_HYPHEN_RE,
+    _PDFIUM_SOFT_HYPHEN_RE,
+    _unusable_hygiene,
+    check_text_hygiene,
+    count_control_garble_chars,
+    strip_invisible,
+)
 from fast_shared.vision_preprocess import (
     QwenVisionInputs,
     build_qwen_vision_inputs,
     crop_to_ink,
     detect_ink_bbox,
+    detect_ink_bbox_rgb,
     ensure_rgb_white_background,
     load_image,
     rotate_image_cw,
@@ -30,18 +47,6 @@ if TYPE_CHECKING:
 DEFAULT_MAX_PDF_PIXELS = 20_000_000
 DEFAULT_PDF_LINE_MERGE_GAP = 0.015
 
-_CONTROL_GARBLE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]")
-_PDFIUM_SOFT_HYPHEN_RE = re.compile(r"(?<=\w)\x02(?=\w|\r?\n)")
-_PDFIUM_LINE_END_SOFT_HYPHEN_RE = re.compile(r"(?<=\w)\x02$")
-_INVISIBLE_CHAR_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b\u200e\u200f\u2060\ufeff\u00ad]")
-_MOJIBAKE_RE = re.compile(
-    r"(?:\u00c3[\x80-\xbf\u00a0-\u00ff]"
-    r"|\u00c2[\x80-\xbf\u00a0-\u00ff]"
-    r"|\u00e2\u20ac[\x80-\xbf\u0152-\u017e\u2018-\u203a\u2122]?"
-    r"|\u00d0[\x80-\xbf]"
-    r"|\u00ef\u00bf\u00bd)"
-)
-_COLLAPSE_FILL_RE = re.compile(r"([_\-.=*~+])\1{3,}")
 _STAMP_BOILERPLATE_RES = (
     re.compile(r"^\s*VerDate\s+\S+.*?\bFrm\s+\S+.*?\bFmt\s+\S+.*$", re.IGNORECASE),
     re.compile(r"^\s*[A-Z]{2,12}[-_]\d{4,10}\s+with\s+(?:DISTILLER|PROD\S*)\s*$", re.IGNORECASE),
@@ -172,62 +177,6 @@ def rotate_box_normalized(
     raise ValueError(f"Unsupported clockwise rotation angle: {degrees_cw}")
 
 
-def count_control_garble_chars(text: str) -> int:
-    """Count C0/C1 control characters (excluding \\t, \\n, \\r) and U+FFFD replacement glyphs."""
-    if not text:
-        return 0
-    return len(_CONTROL_GARBLE_RE.findall(text))
-
-
-HygieneStatus = Literal["usable", "unusable_ocr"]
-
-
-@dataclass(frozen=True)
-class HygieneResult:
-    """Outcome of Tier-0 native text encoding and garble hygiene inspection."""
-
-    is_usable: bool
-    status: HygieneStatus
-    reason: str | None
-    reasons: tuple[str, ...]
-    total_chars: int
-    nonspace_chars: int
-    alpha_chars: int
-    replacement_ratio: float
-    control_ratio: float
-    mojibake_ratio: float
-    punctuation_ratio: float
-    alpha_ratio: float
-    mean_token_len: float
-    single_alpha_tok_ratio: float
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "is_usable": self.is_usable,
-            "status": self.status,
-            "reason": self.reason,
-            "reasons": list(self.reasons),
-            "total_chars": self.total_chars,
-            "nonspace_chars": self.nonspace_chars,
-            "alpha_chars": self.alpha_chars,
-            "replacement_ratio": round(self.replacement_ratio, 6),
-            "control_ratio": round(self.control_ratio, 6),
-            "mojibake_ratio": round(self.mojibake_ratio, 6),
-            "punctuation_ratio": round(self.punctuation_ratio, 6),
-            "alpha_ratio": round(self.alpha_ratio, 6),
-            "mean_token_len": round(self.mean_token_len, 4),
-            "single_alpha_tok_ratio": round(self.single_alpha_tok_ratio, 6),
-        }
-
-
-def strip_invisible(text: str) -> str:
-    """Remove PDFium word-internal `0x02` soft hyphens, invisible bidi/zero-width marks, BOM, and U+00AD."""
-    if not text:
-        return ""
-    cleaned = _PDFIUM_SOFT_HYPHEN_RE.sub("", text)
-    return _INVISIBLE_CHAR_RE.sub("", cleaned)
-
-
 def clip_box(box: OCRBox | Sequence[float]) -> tuple[float, float, float, float] | None:
     """Clamp normalized `(x0, y0, x1, y1)` box to `[0.0, 1.0]`; return `None` for zero-area or invalid boxes."""
     if isinstance(box, OCRBox):
@@ -246,137 +195,6 @@ def clip_box(box: OCRBox | Sequence[float]) -> tuple[float, float, float, float]
     if x1 <= x0 or y1 <= y0:
         return None
     return (x0, y0, x1, y1)
-
-
-def _unusable_hygiene(reason: str, total_chars: int = 0) -> HygieneResult:
-    return HygieneResult(
-        is_usable=False,
-        status="unusable_ocr",
-        reason=reason,
-        reasons=(reason,),
-        total_chars=total_chars,
-        nonspace_chars=0,
-        alpha_chars=0,
-        replacement_ratio=0.0,
-        control_ratio=0.0,
-        mojibake_ratio=0.0,
-        punctuation_ratio=0.0,
-        alpha_ratio=0.0,
-        mean_token_len=0.0,
-        single_alpha_tok_ratio=0.0,
-    )
-
-
-def check_text_hygiene(
-    text: str | None,
-    *,
-    min_alpha_chars: int = 24,
-    max_replacement_ratio: float = 0.01,
-    max_control_ratio: float = 0.02,
-    max_mojibake_ratio: float = 0.03,
-    max_punctuation_ratio: float = 0.60,
-    min_alpha_ratio: float = 0.25,
-    max_single_alpha_tok_ratio: float = 0.55,
-    min_mean_token_len: float = 1.65,
-    min_tokens_for_garble_check: int = 24,
-) -> HygieneResult:
-    """Inspect text for encoding corruption, mojibake, PUA bursts, excessive punctuation, or shredded OCR garble."""
-    if text is None or not isinstance(text, str):
-        return _unusable_hygiene("empty_or_none")
-    cleaned = strip_invisible(text)
-    total_chars = len(cleaned)
-    if not cleaned.strip():
-        return _unusable_hygiene("empty_text", total_chars=total_chars)
-
-    nonspace = [c for c in cleaned if not c.isspace()]
-    n_ns = len(nonspace)
-    if n_ns == 0:
-        return _unusable_hygiene("empty_text", total_chars=total_chars)
-
-    n_repl = cleaned.count("\ufffd")
-    repl_ratio = float(n_repl) / float(n_ns)
-
-    n_ctrl = 0
-    n_c1 = 0
-    alpha_chars = 0
-    for ch in cleaned:
-        code = ord(ch)
-        if (code < 32 and ch not in ("\n", "\r", "\t")) or (0x7F <= code <= 0x9F) or (0xE000 <= code <= 0xF8FF):
-            n_ctrl += 1
-            if 0x80 <= code <= 0x9F:
-                n_c1 += 1
-        elif ch.isalpha():
-            alpha_chars += 1
-    ctrl_ratio = float(n_ctrl) / float(max(1, total_chars))
-
-    moj_hits = len(_MOJIBAKE_RE.findall(cleaned))
-    moj_chars = moj_hits * 2 + n_c1
-    moj_ratio = float(moj_chars) / float(n_ns)
-
-    collapsed = _COLLAPSE_FILL_RE.sub(r"\1\1", cleaned)
-    col_ns = [c for c in collapsed if not c.isspace()]
-    n_col_ns = len(col_ns)
-    col_alpha = sum(1 for c in col_ns if c.isalpha())
-    col_digit = sum(1 for c in col_ns if c.isdigit())
-    col_punct = sum(1 for c in col_ns if unicodedata.category(c)[0] in ("P", "S"))
-    punct_ratio = float(col_punct) / float(max(1, n_col_ns))
-    alpha_ratio = float(col_alpha) / float(max(1, n_col_ns))
-    digit_ratio = float(col_digit) / float(max(1, n_col_ns))
-
-    toks = cleaned.split()
-    n_toks = len(toks)
-    mean_tok_len = float(sum(len(w) for w in toks)) / float(max(1, n_toks))
-    single_alpha_ratio = float(sum(1 for w in toks if len(w) == 1 and w.isalpha())) / float(max(1, n_toks))
-
-    reasons: list[str] = []
-    if (
-        (n_repl >= 2 and repl_ratio > max_replacement_ratio)
-        or n_repl >= 16
-        or (n_repl == 1 and n_ns < 40 and repl_ratio > 0.025)
-    ):
-        reasons.append("replacement_char_spike")
-    if (
-        (n_ctrl >= 2 and ctrl_ratio > max_control_ratio)
-        or (n_ctrl >= 1 and n_ns < 40 and ctrl_ratio > 0.05)
-        or n_ctrl >= 24
-    ):
-        reasons.append("control_or_nonprintable")
-    if (
-        (moj_hits >= 2 and moj_ratio > max_mojibake_ratio)
-        or (moj_hits >= 1 and n_ns < 60)
-        or moj_hits >= 12
-        or (n_c1 >= 2 and float(n_c1) / float(n_ns) > max_mojibake_ratio)
-    ):
-        reasons.append("mojibake_spike")
-    if alpha_chars < int(min_alpha_chars):
-        reasons.append("too_few_alpha_chars")
-    if n_col_ns >= max(20, int(min_alpha_chars)):
-        if punct_ratio > max_punctuation_ratio:
-            reasons.append("excessive_punctuation")
-        elif alpha_ratio < min_alpha_ratio and digit_ratio < 0.50:
-            reasons.append("low_alpha_ratio")
-    if n_toks >= int(min_tokens_for_garble_check):
-        if mean_tok_len < min_mean_token_len or single_alpha_ratio > max_single_alpha_tok_ratio:
-            reasons.append("garbled_ocr")
-
-    reason_tuple = tuple(reasons)
-    usable = len(reason_tuple) == 0
-    return HygieneResult(
-        is_usable=usable,
-        status="usable" if usable else "unusable_ocr",
-        reason=reason_tuple[0] if reason_tuple else None,
-        reasons=reason_tuple,
-        total_chars=total_chars,
-        nonspace_chars=n_ns,
-        alpha_chars=alpha_chars,
-        replacement_ratio=repl_ratio,
-        control_ratio=ctrl_ratio,
-        mojibake_ratio=moj_ratio,
-        punctuation_ratio=punct_ratio,
-        alpha_ratio=alpha_ratio,
-        mean_token_len=mean_tok_len,
-        single_alpha_tok_ratio=single_alpha_ratio,
-    )
 
 
 def strip_running_pdf_boilerplate(text: str) -> str:
@@ -1440,31 +1258,41 @@ def normalize_faded_scan_image(
         return passthrough_img, None
 
     reason = "dark_paper" if is_dark_paper else ("aged_faded" if is_aged_faded else "faint_pencil")
-    arr_f = raw.astype(np.float32)
+    do_illum_eq = bool(is_dark_paper or p50 < 238.0 or (p99 - p50) >= 20.0)
 
-    # Local paper illumination equalization when background is dark or unevenly shaded.
-    if is_dark_paper or p50 < 238.0 or (p99 - p50) >= 20.0:
-        bg_long = 256
-        scale = float(bg_long) / float(max(w, h))
-        bg_w = max(32, int(round(w * scale)))
-        bg_h = max(32, int(round(h * scale)))
-        gray_small = img.convert("L").resize((bg_w, bg_h), _PILImage.Resampling.BILINEAR)
-        # MaxFilter traces local bright paper level over thick ink strokes; GaussianBlur smooths tile edges.
-        env_small = gray_small.filter(_PILImageFilter.MaxFilter(size=15)).filter(_PILImageFilter.GaussianBlur(radius=8))
-        env_full = env_small.resize((w, h), _PILImage.Resampling.BICUBIC)
-        bg = np.maximum(np.asarray(env_full, dtype=np.float32), 105.0)
-        gain = np.clip(float(white_target) / bg, 0.85, 2.20)[:, :, None]
-        arr_f = np.clip(arr_f * gain, 0.0, 255.0)
+    from fast_shared._vimage_preprocess import vimage_normalize_faded_rgb
 
-    y_eq = 0.299 * arr_f[::step, ::step, 0] + 0.587 * arr_f[::step, ::step, 1] + 0.114 * arr_f[::step, ::step, 2]
-    lo = float(np.percentile(y_eq, 0.3))
-    hi = float(np.percentile(y_eq, 96.0))
-    hi_eff = max(210.0, hi)
-    lo_eff = max(12.0, min(lo, hi_eff - 32.0))
-    inv_span = 1.0 / max(1.0, hi_eff - lo_eff)
-    norm01 = np.clip((arr_f - lo_eff) * inv_span, 0.0, 1.0)
-    # Mild gamma > 1 deepens faint ink strokes slightly while keeping bright paper clean.
-    stretched = np.clip(np.power(norm01, 1.12) * 255.0, 0.0, 255.0).astype(np.uint8)
+    stretched = vimage_normalize_faded_rgb(
+        raw,
+        white_target=float(white_target),
+        do_illum_eq=do_illum_eq,
+    )
+    if stretched is None:
+        arr_f = raw.astype(np.float32)
+
+        # Local paper illumination equalization when background is dark or unevenly shaded.
+        if do_illum_eq:
+            bg_long = 256
+            scale = float(bg_long) / float(max(w, h))
+            bg_w = max(32, int(round(w * scale)))
+            bg_h = max(32, int(round(h * scale)))
+            gray_small = img.convert("L").resize((bg_w, bg_h), _PILImage.Resampling.BILINEAR)
+            # MaxFilter traces local bright paper level over thick ink strokes; GaussianBlur smooths tile edges.
+            env_small = gray_small.filter(_PILImageFilter.MaxFilter(size=15)).filter(_PILImageFilter.GaussianBlur(radius=8))
+            env_full = env_small.resize((w, h), _PILImage.Resampling.BICUBIC)
+            bg = np.maximum(np.asarray(env_full, dtype=np.float32), 105.0)
+            gain = np.clip(float(white_target) / bg, 0.85, 2.20)[:, :, None]
+            arr_f = np.clip(arr_f * gain, 0.0, 255.0)
+
+        y_eq = 0.299 * arr_f[::step, ::step, 0] + 0.587 * arr_f[::step, ::step, 1] + 0.114 * arr_f[::step, ::step, 2]
+        lo = float(np.percentile(y_eq, 0.3))
+        hi = float(np.percentile(y_eq, 96.0))
+        hi_eff = max(210.0, hi)
+        lo_eff = max(12.0, min(lo, hi_eff - 32.0))
+        inv_span = 1.0 / max(1.0, hi_eff - lo_eff)
+        norm01 = np.clip((arr_f - lo_eff) * inv_span, 0.0, 1.0)
+        # Mild gamma > 1 deepens faint ink strokes slightly while keeping bright paper clean.
+        stretched = np.clip(np.power(norm01, 1.12) * 255.0, 0.0, 255.0).astype(np.uint8)
     out_img = _PILImage.fromarray(stretched, mode="RGB")
     meta = {
         "applied": True,
@@ -1527,12 +1355,20 @@ def estimate_scan_skew_angle(
                 "reason": "high_chroma",
             }
 
-    gray = img.convert("L")
     sc = min(1.0, float(max_dim) / float(max(w0, h0)))
     sw = max(64, int(round(w0 * sc)))
     sh = max(64, int(round(h0 * sc)))
-    small = gray.resize((sw, sh), _PILImage.Resampling.BILINEAR) if sc < 1.0 else gray
-    arr = np.asarray(small, dtype=np.float32)
+    small_u8: np.ndarray | None = None
+    if raw.ndim == 3 and raw.shape[2] == 3 and raw.dtype == np.uint8:
+        from fast_shared._vimage_preprocess import vimage_rgb_to_small_gray
+
+        small_u8 = vimage_rgb_to_small_gray(raw, w0, h0, sw, sh)
+    if small_u8 is not None:
+        arr = small_u8.astype(np.float32)
+    else:
+        gray = img.convert("L")
+        small = gray.resize((sw, sh), _PILImage.Resampling.BILINEAR) if sc < 1.0 else gray
+        arr = np.asarray(small, dtype=np.float32)
 
     bg = float(np.percentile(arr, 85))
     lo = float(np.percentile(arr, 2))
@@ -1740,12 +1576,19 @@ def deskew_archival_scan_image(
     step = max(1, max(img.size) // 256)
     sub = arr_rgb[::step, ::step, :3]
     fill_rgb = tuple(int(round(float(np.percentile(sub[:, :, c], 85)))) for c in range(3))
-    rotated = img.rotate(
-        angle,
-        resample=_PILImage.Resampling.BICUBIC,
-        expand=bool(expand),
-        fillcolor=fill_rgb,
-    )
+
+    from fast_shared._vimage_preprocess import vimage_rotate_rgb
+
+    rot_arr = vimage_rotate_rgb(arr_rgb, angle, expand=bool(expand), fill_rgb=fill_rgb)
+    if rot_arr is not None:
+        rotated = _PILImage.fromarray(rot_arr, mode="RGB")
+    else:
+        rotated = img.rotate(
+            angle,
+            resample=_PILImage.Resampling.BICUBIC,
+            expand=bool(expand),
+            fillcolor=fill_rgb,
+        )
     return rotated, {
         "applied": True,
         "method": "subdegree_projection",
@@ -2404,3 +2247,156 @@ def render_pdf_pages(
                     doc.formenv.close()
         finally:
             doc.close()
+
+
+class PDFiumRenderOwner:
+    """Single-owner thread-serialized `pypdfium2` document renderer (`fs-hrag`).
+
+    PDFium (`FPDF_DOCUMENT` / `FPDF_FORMHANDLE`) is NOT thread-safe. This owner pins document open,
+    `init_forms()`, all page rasterizations (initial waves, adaptive high-DPI upscales, triage
+    hi-DPI re-renders, and escalation re-renders), and teardown to ONE dedicated worker thread.
+    """
+
+    def __init__(self, pdf_path: str | Path) -> None:
+        self.pdf_path = str(Path(pdf_path).expanduser())
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="pdfium-owner",
+        )
+        self._doc: Any = None
+        self._n_pages: int = 0
+        self._owner_tid: int = 0
+        self._closed: bool = False
+        try:
+            self._n_pages, self._owner_tid = self._executor.submit(self._open_on_owner).result()
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def owner_thread_id(self) -> int:
+        return self._owner_tid
+
+    def page_count(self) -> int:
+        return self._n_pages
+
+    def _open_on_owner(self) -> tuple[int, int]:
+        import pypdfium2 as pdfium
+
+        doc = pdfium.PdfDocument(self.pdf_path)
+        try:
+            doc.init_forms()
+            n_pages = len(doc)
+        except BaseException:
+            self._close_doc_handle(doc)
+            raise
+        self._doc = doc
+        return n_pages, threading.get_ident()
+
+    @staticmethod
+    def _close_doc_handle(doc: Any) -> None:
+        if doc is None:
+            return
+        try:
+            if getattr(doc, "formenv", None) is not None:
+                if hasattr(doc, "close_forms"):
+                    doc.close_forms()
+                else:
+                    doc.formenv.close()
+        finally:
+            doc.close()
+
+    def _render_on_owner(
+        self,
+        page_indices: Sequence[int],
+        dpi: int,
+        max_pixels: int | None,
+    ) -> tuple[list[Image.Image], list[int], float]:
+        if self._doc is None:
+            raise RuntimeError("PDFiumRenderOwner is closed")
+        t0 = time.perf_counter()
+        imgs: list[Image.Image] = []
+        idxs: list[int] = []
+        n_pages = self._n_pages
+        for raw_idx in page_indices:
+            idx = int(raw_idx)
+            if idx < 0 or idx >= n_pages:
+                for im in imgs:
+                    im.close()
+                raise IndexError(f"Page index {idx} out of range for {self.pdf_path} ({n_pages} pages)")
+            page = self._doc[idx]
+            try:
+                w_pt, h_pt = page.get_size()
+                eff_dpi = compute_adaptive_render_dpi(
+                    float(w_pt),
+                    float(h_pt),
+                    dpi=int(dpi),
+                    max_pixels=max_pixels,
+                )
+                bmp = page.render(scale=float(eff_dpi) / 72.0, rotation=0, may_draw_forms=True)
+                try:
+                    raw_pil = bmp.to_pil()
+                    try:
+                        pil_img = ensure_rgb_white_background(raw_pil)
+                        if pil_img is raw_pil:
+                            pil_img = raw_pil.copy()
+                    finally:
+                        raw_pil.close()
+                finally:
+                    bmp.close()
+                imgs.append(pil_img)
+                idxs.append(idx)
+            except BaseException:
+                for im in imgs:
+                    im.close()
+                raise
+            finally:
+                page.close()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return imgs, idxs, elapsed_ms
+
+    def render_pages(
+        self,
+        page_indices: Sequence[int],
+        *,
+        dpi: int = 300,
+        max_pixels: int | None = DEFAULT_MAX_PDF_PIXELS,
+    ) -> tuple[list[Image.Image], list[int], float]:
+        """Render `page_indices` on the single PDFium owner thread, returning `(images, indices, total_ms)`."""
+        with self._lock:
+            if self._closed or self._executor is None:
+                raise RuntimeError("PDFiumRenderOwner is closed")
+            if not page_indices:
+                return [], [], 0.0
+            fut = self._executor.submit(
+                self._render_on_owner,
+                [int(i) for i in page_indices],
+                int(dpi),
+                max_pixels,
+            )
+        return fut.result()
+
+    def _close_on_owner(self) -> None:
+        doc = self._doc
+        self._doc = None
+        self._close_doc_handle(doc)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            try:
+                ex.submit(self._close_on_owner).result()
+            finally:
+                ex.shutdown(wait=True)
+
+    def __enter__(self) -> PDFiumRenderOwner:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

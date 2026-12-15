@@ -31,21 +31,26 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_FAST_SHARED_SRC = _REPO_ROOT / "packages" / "fast-shared" / "src"
-if _FAST_SHARED_SRC.is_dir() and str(_FAST_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_FAST_SHARED_SRC))
+_FAST_SEARCH_SRC = _REPO_ROOT / "packages" / "fast-search" / "src"
+if _FAST_SEARCH_SRC.is_dir() and str(_FAST_SEARCH_SRC) not in sys.path:
+    sys.path.insert(0, str(_FAST_SEARCH_SRC))
 
-from fast_shared import (  # noqa: E402
+from fast_search import (  # noqa: E402
     BM25Index,
     CompactRetrievalIndex,
-    CompressedVPackIndex,
     HybridRetrievalPipeline,
     IVFPQ4DIndex,
-    cpu_kernels as ck,
+)
+from fast_search.backends import cpu as ck  # noqa: E402
+from fast_search.backends.cpu import (  # noqa: E402
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_score_maxsim_fastscan,
 )
-from fast_shared.vpack_compressed import maxsim_aggregate_cpu, prepare_queries_cpu  # noqa: E402
+from fast_search.vpack import (  # noqa: E402
+    CompressedVPackIndex,
+    maxsim_aggregate_cpu,
+    prepare_queries_cpu,
+)
 
 SCHEMA_VERSION = 1
 VALID_CPU_BACKENDS: tuple[str, ...] = ("portable_cpp", "auto", "neon", "avx2", "avx512", "all")

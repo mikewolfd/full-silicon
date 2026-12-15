@@ -1,0 +1,114 @@
+[
+  {
+    "model": "pplx",
+    "fixture": "lb1",
+    "n": 3915,
+    "queries": 175,
+    "controls": {
+      "int8": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 1026.0
+      },
+      "binary_int8": {
+        "depth": 128,
+        "recall": 0.9971428571428571,
+        "bytes_per_vector": 1154.0
+      },
+      "gw1b_fwht": {
+        "depth": 128,
+        "recall": 0.9994285714285714,
+        "bytes_per_vector": 130.0
+      },
+      "e8_2b": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 260.0
+      }
+    }
+  },
+  {
+    "model": "pplx",
+    "fixture": "sf",
+    "n": 18012,
+    "queries": 50,
+    "controls": {
+      "int8": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 1026.0
+      },
+      "binary_int8": {
+        "depth": 128,
+        "recall": 0.994,
+        "bytes_per_vector": 1154.0
+      },
+      "gw1b_fwht": {
+        "depth": 128,
+        "recall": 0.998,
+        "bytes_per_vector": 130.0
+      },
+      "e8_2b": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 260.0
+      }
+    }
+  },
+  {
+    "model": "emb2",
+    "fixture": "lb1",
+    "n": 3915,
+    "queries": 175,
+    "controls": {
+      "int8": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 514.0
+      },
+      "binary_int8": {
+        "depth": 128,
+        "recall": 0.9771428571428571,
+        "bytes_per_vector": 578.0
+      },
+      "gw1b_fwht": {
+        "depth": 128,
+        "recall": 0.9971428571428571,
+        "bytes_per_vector": 66.0
+      },
+      "e8_2b": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 132.0
+      }
+    }
+  },
+  {
+    "model": "emb2",
+    "fixture": "sf",
+    "n": 18012,
+    "queries": 50,
+    "controls": {
+      "int8": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 514.0
+      },
+      "binary_int8": {
+        "depth": 128,
+        "recall": 0.918,
+        "bytes_per_vector": 578.0
+      },
+      "gw1b_fwht": {
+        "depth": 128,
+        "recall": 0.978,
+        "bytes_per_vector": 66.0
+      },
+      "e8_2b": {
+        "depth": 128,
+        "recall": 1.0,
+        "bytes_per_vector": 132.0
+      }
+    }
+  }
+]

@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Callable, Literal
 
+from fast_shared.serving_options import GENERATION_FAILURES
 from fast_shared.server import (
     JsonHTTPHandler,
     _PayloadTooLargeError,
@@ -319,6 +320,9 @@ def _translate_ollama_options_and_format(
     if opts is not None:
         if not isinstance(opts, Mapping):
             raise OllamaAPIError(400, "`options` must be an object")
+        for key in ("min_p", "frequency_penalty", "presence_penalty", "typical_p"):
+            if opts.get(key) is not None:
+                openai_req[key] = opts[key]
         if opts.get("temperature") is not None:
             openai_req["temperature"] = float(opts["temperature"])
         if opts.get("top_p") is not None:
@@ -370,6 +374,8 @@ def _translate_ollama_options_and_format(
         else:
             raise OllamaAPIError(400, "`think` must be a boolean or 'low'|'medium'|'high'")
 
+    if req.get("tool_choice") is not None:
+        openai_req["tool_choice"] = req["tool_choice"]
     tools = req.get("tools")
     if tools is not None:
         if not isinstance(tools, list):
@@ -419,9 +425,7 @@ def _map_ollama_done_reason(finish_reason: str | None) -> str:
     fr = (finish_reason or "stop").strip().lower()
     if fr in ("length", "max_tokens"):
         return "length"
-    if fr in ("tool_calls", "tool_use"):
-        return "stop"
-    return "stop"
+    return fr if fr in GENERATION_FAILURES else "stop"
 
 
 def _resolve_ollama_model_key(
@@ -780,6 +784,7 @@ def _iter_ollama_chat_ndjson(
 ) -> Iterator[dict[str, Any]]:
     """Translate OpenAI chat SSE chunk dicts into Ollama `/api/chat` NDJSON frames."""
     prompt_tokens = 0
+    cached_tokens = 0
     eval_tokens = 0
     finish_reason: str | None = None
     t_first_ns: int | None = None
@@ -791,6 +796,7 @@ def _iter_ollama_chat_ndjson(
                 continue
             usage = ev.get("usage")
             if isinstance(usage, Mapping):
+                cached_tokens = int(usage.get("prompt_tokens_details", {}).get("cached_tokens", 0))
                 if usage.get("prompt_tokens") is not None:
                     prompt_tokens = int(usage["prompt_tokens"])
                 if usage.get("completion_tokens") is not None:
@@ -877,6 +883,7 @@ def _iter_ollama_chat_ndjson(
             "total_duration": total_ns,
             "load_duration": 0,
             "prompt_eval_count": prompt_tokens,
+            "prompt_eval_cached_count": cached_tokens,
             "prompt_eval_duration": prompt_ns,
             "eval_count": eval_tokens,
             "eval_duration": eval_ns,
@@ -899,6 +906,7 @@ def _iter_ollama_generate_ndjson(
 ) -> Iterator[dict[str, Any]]:
     """Translate OpenAI chat or text-completion SSE events into Ollama `/api/generate` NDJSON frames."""
     prompt_tokens = 0
+    cached_tokens = 0
     eval_tokens = 0
     finish_reason: str | None = None
     t_first_ns: int | None = None
@@ -909,6 +917,7 @@ def _iter_ollama_generate_ndjson(
                 continue
             usage = ev.get("usage")
             if isinstance(usage, Mapping):
+                cached_tokens = int(usage.get("prompt_tokens_details", {}).get("cached_tokens", 0))
                 if usage.get("prompt_tokens") is not None:
                     prompt_tokens = int(usage["prompt_tokens"])
                 if usage.get("completion_tokens") is not None:
@@ -956,6 +965,7 @@ def _iter_ollama_generate_ndjson(
             "total_duration": total_ns,
             "load_duration": 0,
             "prompt_eval_count": prompt_tokens,
+            "prompt_eval_cached_count": cached_tokens,
             "prompt_eval_duration": prompt_ns,
             "eval_count": eval_tokens,
             "eval_duration": eval_ns,
@@ -1000,6 +1010,7 @@ def _format_ollama_chat_nonstream(
         "total_duration": total_ns,
         "load_duration": 0,
         "prompt_eval_count": int(usage.get("prompt_tokens", 0) or 0),
+        "prompt_eval_cached_count": int(usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)),
         "prompt_eval_duration": 0,
         "eval_count": int(usage.get("completion_tokens", 0) or 0),
         "eval_duration": total_ns,
@@ -1034,6 +1045,7 @@ def _format_ollama_generate_nonstream(
         "total_duration": total_ns,
         "load_duration": 0,
         "prompt_eval_count": int(usage.get("prompt_tokens", 0) or 0),
+        "prompt_eval_cached_count": int(usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)),
         "prompt_eval_duration": 0,
         "eval_count": int(usage.get("completion_tokens", 0) or 0),
         "eval_duration": total_ns,
@@ -1320,7 +1332,7 @@ def attach_ollama_routes(
                         extra_headers={"Retry-After": str(retry_after)},
                     )
                     return
-                _send_ollama_json(self, 500, {"error": str(exc)})
+                _send_ollama_json(self, 503 if getattr(exc, "status_code", None) == 503 else 500, {"error": str(exc)})
 
         def _handle_ollama_embed(self, req: dict[str, Any], *, legacy: bool) -> None:
             raw_model = req.get("model")
@@ -1542,7 +1554,10 @@ def attach_ollama_routes(
             prompt = req.get("prompt")
             images = req.get("images")
 
-            if (prompt is None or prompt == "") and not images:
+            suffix = req.get("suffix")
+            if suffix is not None and (images or req.get("system")):
+                raise OllamaAPIError(400, "suffix requires a plain text prompt")
+            if (prompt is None or prompt == "") and not images and suffix is None:
                 probe = _handle_empty_lifecycle_probe(
                     req_model_label,
                     obj,
@@ -1571,12 +1586,13 @@ def attach_ollama_routes(
             _set_openai_response_headers(None)
             dispatched_stream = False
             try:
-                if is_raw and not has_images:
+                if (is_raw or suffix is not None) and not has_images:
                     oai_req: dict[str, Any] = {
                         "model": mid,
                         "prompt": prompt,
                         "stream": stream,
                         "use_chat_template": False,
+                        "suffix": suffix,
                     }
                     if stream:
                         oai_req["stream_options"] = {"include_usage": True}

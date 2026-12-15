@@ -1,0 +1,604 @@
+{
+  "rerank_depth": [
+    256,
+    512
+  ],
+  "dense": {
+    "count": 196608,
+    "dim": 1024,
+    "rows": {
+      "256": {
+        "1": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 1.1413125,
+                "split": 0.884521
+              },
+              "speedup": 1.2903170190419446
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 1.1481249999999998,
+                "split": 0.8861665
+              },
+              "speedup": 1.2956086694768985
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 1.1282079999999999,
+                "split": 0.9430000000000001
+              },
+              "speedup": 1.1964029692470837
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 1.054479,
+                "split": 0.869521
+              },
+              "speedup": 1.2127125164314605
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 1.0377915,
+                "split": 0.813833
+              },
+              "speedup": 1.2751897502313128
+            }
+          ],
+          "speedup": 1.2751897502313128
+        },
+        "8": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 4.457478500000001,
+                "split": 3.191146
+              },
+              "speedup": 1.3968268766142322
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 4.4594165,
+                "split": 3.1192295000000003
+              },
+              "speedup": 1.4296532204507553
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 4.412,
+                "split": 3.0929374999999997
+              },
+              "speedup": 1.4264756400670884
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 4.435125,
+                "split": 3.1271880000000003
+              },
+              "speedup": 1.4182470001803535
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 4.454416999999999,
+                "split": 3.1307915
+              },
+              "speedup": 1.4227766365150791
+            }
+          ],
+          "speedup": 1.4227766365150791
+        }
+      },
+      "512": {
+        "1": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 1.0745835000000001,
+                "split": 0.8507290000000001
+              },
+              "speedup": 1.2631325604275863
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 1.0406045000000002,
+                "split": 0.8333335
+              },
+              "speedup": 1.24872515025497
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 1.0504164999999999,
+                "split": 0.831833
+              },
+              "speedup": 1.2627732970439978
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 1.0525625,
+                "split": 0.8425
+              },
+              "speedup": 1.24933234421365
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 1.0555625,
+                "split": 0.8649165
+              },
+              "speedup": 1.2204212776609071
+            }
+          ],
+          "speedup": 1.24933234421365
+        },
+        "8": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 4.5315625,
+                "split": 3.188396
+              },
+              "speedup": 1.4212671512572466
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 4.512729,
+                "split": 3.258458
+              },
+              "speedup": 1.3849277787223282
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 4.4823335,
+                "split": 3.1551665
+              },
+              "speedup": 1.4206329523338943
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 4.4914369999999995,
+                "split": 3.1641875
+              },
+              "speedup": 1.4194598139332764
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 4.465667,
+                "split": 3.1598755
+              },
+              "speedup": 1.4132414394174706
+            }
+          ],
+          "speedup": 1.4194598139332764
+        }
+      }
+    }
+  },
+  "maxsim": {
+    "tokens": 202653,
+    "documents": 8448,
+    "repeats": 33,
+    "unique_documents": 256,
+    "query_tokens": 8,
+    "rows": {
+      "256": {
+        "per_token": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 5.9307915,
+                "split": 1.186417
+              },
+              "speedup": 4.99890974252729
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 5.521396,
+                "split": 1.147875
+              },
+              "speedup": 4.810102145268431
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 5.5374375,
+                "split": 1.1264995
+              },
+              "speedup": 4.91561469845304
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 5.5229165,
+                "split": 1.180875
+              },
+              "speedup": 4.676969619985181
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 5.485708000000001,
+                "split": 1.108021
+              },
+              "speedup": 4.95090616513586
+            }
+          ],
+          "speedup": 4.91561469845304
+        },
+        "q_tiled": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 2.5728334999999998,
+                "split": 1.1673545
+              },
+              "speedup": 2.2039864497031534
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 2.5909994999999997,
+                "split": 1.125063
+              },
+              "speedup": 2.302981699691484
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 2.6026045,
+                "split": 1.1146875
+              },
+              "speedup": 2.3348288197364733
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 2.5414585,
+                "split": 1.106104
+              },
+              "speedup": 2.2976668559195157
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 2.5588125,
+                "split": 1.099188
+              },
+              "speedup": 2.3279116038384697
+            }
+          ],
+          "speedup": 2.302981699691484
+        }
+      },
+      "512": {
+        "per_token": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 5.5001875,
+                "split": 1.2400415
+              },
+              "speedup": 4.435486634923105
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 5.5068125,
+                "split": 1.2214585
+              },
+              "speedup": 4.50839099322654
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 5.458063,
+                "split": 1.2159375
+              },
+              "speedup": 4.488769365201748
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 5.512625,
+                "split": 1.2580209999999998
+              },
+              "speedup": 4.381981699828541
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 5.4697914999999995,
+                "split": 1.2486875
+              },
+              "speedup": 4.380432654287001
+            }
+          ],
+          "speedup": 4.435486634923105
+        },
+        "q_tiled": {
+          "rounds": [
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 2.536334,
+                "split": 1.2365625
+              },
+              "speedup": 2.0511167045741723
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 2.5333750000000004,
+                "split": 1.249083
+              },
+              "speedup": 2.0281878786277616
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 2.5243335,
+                "split": 1.3278335
+              },
+              "speedup": 1.9010918914156028
+            },
+            {
+              "order": [
+                "split",
+                "full",
+                "full",
+                "split"
+              ],
+              "p50_ms": {
+                "full": 2.5363125,
+                "split": 1.241333
+              },
+              "speedup": 2.043216848339648
+            },
+            {
+              "order": [
+                "full",
+                "split",
+                "split",
+                "full"
+              ],
+              "p50_ms": {
+                "full": 2.5451664999999997,
+                "split": 1.2272705
+              },
+              "speedup": 2.0738431340116135
+            }
+          ],
+          "speedup": 2.043216848339648
+        }
+      }
+    }
+  },
+  "worker": {
+    "quiesce_mode": "headroom",
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "exit_code": 0,
+    "duration_sec": 9.050329166988377,
+    "peak_phys_footprint_mib": 904.236,
+    "chip": "M5",
+    "job": "job-6d05eba5c9f1",
+    "threads": 4,
+    "cores": 4,
+    "bundle_sha256": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+    "driver_sha256": "f6be75e7a5dc31d3dd373d8dff3d50ac7ec2361077e44555f84f54613d93ff40"
+  }
+}

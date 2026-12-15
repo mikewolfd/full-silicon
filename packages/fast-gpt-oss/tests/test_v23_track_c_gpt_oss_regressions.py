@@ -99,7 +99,8 @@ def test_gpt_oss_hybrid_kernel_precision_contract_cpu() -> None:
 
     rope = sources["yarn_rope_split_b"]["source"]
     assert "s = sincos(theta, c);" in rope
-    assert "const device half* base_qkv" in rope
+    assert "auto base_qkv = QKV" in rope
+    assert "const device half* base_qkv" not in rope
 
     gu = sources["moe_batch_gu_unified"]
     dn = sources["moe_batch_dn_unified"]

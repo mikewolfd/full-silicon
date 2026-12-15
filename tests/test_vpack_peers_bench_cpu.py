@@ -10,6 +10,7 @@ import subprocess
 import sys
 import types
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -623,7 +624,7 @@ def test_check_finite_ordered_results_rejects_empty_and_duplicates() -> None:
     assert ok_good is True
 
 
-def test_vpack_cpu_search_with_threads_pads_when_n_lt_k() -> None:
+def test_vpack_cpu_search_with_threads_pads_when_n_lt_k(monkeypatch: pytest.MonkeyPatch) -> None:
     """P2-5: R=0 and R>0 both pad to width k with -1 when n_vecs < k."""
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
@@ -633,6 +634,9 @@ def test_vpack_cpu_search_with_threads_pads_when_n_lt_k() -> None:
     vecs = vp_mod.l2_normalize_f32(rng.standard_normal((4, 128)).astype(np.float32))
     q = vp_mod.l2_normalize_f32(rng.standard_normal((2, 128)).astype(np.float32))
     idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", include_rerank_fp16=True, use_metal=False)
+    expected_ids, expected_scores = idx.search_dense(q, k=10, rerank_top_r=10, use_metal=False, query_bits=4)
+    rerank = Mock(wraps=ck.rerank_dense_fp16_candidates_fast)
+    monkeypatch.setattr(vp_mod, "rerank_dense_fp16_candidates_fast", rerank)
 
     ids0, sc0 = vp._vpack_cpu_search_with_threads(
         idx, q, k=10, rerank_top_r=0, query_bits=4, fastscan=True, cpu_backend="auto", max_threads=2, ck_mod=ck, vp_mod=vp_mod
@@ -644,6 +648,14 @@ def test_vpack_cpu_search_with_threads_pads_when_n_lt_k() -> None:
     assert ids_r.shape == (2, 10) and sc_r.shape == (2, 10)
     assert np.all(ids0[:, :4] >= 0) and np.all(ids0[:, 4:] == -1)
     assert np.all(ids_r[:, :4] >= 0) and np.all(ids_r[:, 4:] == -1)
+    raw_ids, raw_scores = idx.search_dense(q, k=10, use_metal=False, use_rerank=False, max_threads=2)
+    np.testing.assert_array_equal(ids0, raw_ids)
+    np.testing.assert_array_equal(sc0, raw_scores)
+    rerank.assert_called_once()
+    assert rerank.call_args.args[2].shape == (2, 4)
+    assert rerank.call_args.kwargs == {"k": 10, "cpu_backend": "auto", "max_threads": 2}
+    np.testing.assert_array_equal(ids_r, expected_ids)
+    np.testing.assert_allclose(sc_r, expected_scores, atol=1e-6, rtol=0)
 
 
 def test_abba_spec_parsing_and_fail_closed() -> None:
@@ -653,6 +665,9 @@ def test_abba_spec_parsing_and_fail_closed() -> None:
 
     _, p_m = vp._parse_local_vpack_spec("vpack:pq4d_c16:nofastscan:metal:R=0")
     assert p_m["codec"] == "pq4d_c16" and p_m["fastscan"] is False and p_m["use_metal"] is True and p_m["rerank_top_r"] == 0
+
+    _, p_c4 = vp._parse_local_vpack_spec("vpack:e8q_c4:metal:R=64")
+    assert p_c4["codec"] == "e8q_c4" and p_c4["use_metal"] and p_c4["rerank_top_r"] == 64
 
     for bad_local in (
         "vpack:gw1b_fwht:bogus_tok",

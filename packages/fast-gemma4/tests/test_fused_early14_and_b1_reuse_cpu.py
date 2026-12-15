@@ -1215,28 +1215,28 @@ def test_part_b_gpt_oss_decoupled_wave_gc_cpu(monkeypatch: pytest.MonkeyPatch) -
     assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is True
     assert gc_calls == 2 and clear_calls == 4
 
-    # 4. B > 1 -> BOTH GC & clear
+    # 4. Steady-state B > 1 -> fast clear only, no per-wave GC under low pressure (fs-mwb1)
     eng._host_memory_bytes = 48 << 30
     fake_cache[0] = 32 << 20
     assert eng._maybe_reclaim_wave_memory(batch_w=4, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is True
-    assert gc_calls == 3 and clear_calls == 5
+    assert gc_calls == 2 and clear_calls == 5
 
     # 5. Long prompt (>= 4096) -> BOTH GC & clear
     assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=4096, max_tokens=64, mx_mod=fake_mx) is True
-    assert gc_calls == 4 and clear_calls == 6
+    assert gc_calls == 3 and clear_calls == 6
 
     # 6. Periodic cadence reclaims cycles on Nth small B=1 wave
     eng._b1_gc_period = 2
     eng._b1_gc_skip_count = 0
     eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=128, max_tokens=16, mx_mod=fake_mx)
-    assert gc_calls == 4
+    assert gc_calls == 3
     eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=128, max_tokens=16, mx_mod=fake_mx)
-    assert gc_calls == 5
+    assert gc_calls == 4
 
     # 7. Legacy `_gate_b1_wave_gc=False` triggers unconditional GC + clear
     eng._gate_b1_wave_gc = False
     eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=128, max_tokens=16, mx_mod=fake_mx)
-    assert gc_calls == 6
+    assert gc_calls == 5
 
     # 8. `generate_batch` reachability: BOTH `mode="b1"` and `mode="batched"` (`len(sub_ids)==1`) call
     #    `_maybe_reclaim_wave_memory` with NO redundant unconditional `mx.clear_cache()`!

@@ -4,21 +4,45 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-HEADER_STD = """#include <metal_stdlib>
-using namespace metal;
+_FS_ADDRSPACE_LOAD_HELPERS = """
+inline half4 _fs_ld_h4(const device half* p) { return *(const device half4*)p; }
+inline half4 _fs_ld_h4(const constant half* p) { return *(const constant half4*)p; }
+inline float4 _fs_ld_h4_f32(const device half* p) { return float4(*(const device half4*)p); }
+inline float4 _fs_ld_h4_f32(const constant half* p) { return float4(*(const constant half4*)p); }
+inline float4 _fs_ld_f4(const device float* p) { return *(const device float4*)p; }
+inline float4 _fs_ld_f4(const constant float* p) { return *(const constant float4*)p; }
+inline uint4 _fs_ld_u4(const device uint* p) { return *(const device uint4*)p; }
+inline uint4 _fs_ld_u4(const constant uint* p) { return *(const constant uint4*)p; }
+template <typename T>
+inline vec<T, 4> _fs_ld_v4(const device T* p) { return *(const device vec<T, 4>*)p; }
+template <typename T>
+inline vec<T, 4> _fs_ld_v4(const constant T* p) { return *(const constant vec<T, 4>*)p; }
 """
 
-HEADER_SIMDGROUP = """#include <metal_stdlib>
+HEADER_STD = (
+    """#include <metal_stdlib>
+using namespace metal;
+"""
+    + _FS_ADDRSPACE_LOAD_HELPERS
+)
+
+HEADER_SIMDGROUP = (
+    """#include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
 """
+    + _FS_ADDRSPACE_LOAD_HELPERS
+)
 
-HEADER_MPP = """#include <metal_stdlib>
+HEADER_MPP = (
+    """#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
-
+"""
+    + _FS_ADDRSPACE_LOAD_HELPERS
+    + """
 inline float exact_erf(float x) {
     float ax = fabs(x);
     float t = 1.0f / (1.0f + 0.3275911f * ax);
@@ -32,6 +56,7 @@ inline float gelu_pytorch_tanh(float x) {
     return 0.5f * x * (1.0f + metal::precise::tanh(inner));
 }
 """
+)
 
 
 def _mpp_epilogue_inputs(epilogue: str) -> list[str]:
@@ -103,7 +128,7 @@ def make_mpp_gemm_source(
                 int r = tg_y + (int)idx[1];
                 int c = tg_x + (int)idx[0];
                 if (r < M && c < N) {
-                    cO[i] = static_cast<half>(cF[i] + (float)Bias[c] + (float)Res[r * N + c]);
+                    cO[i] = static_cast<half>(cF[i] + (float)Bias[c] + (float)Res[(size_t)r * (size_t)N + (size_t)c]);
                 }
             }
         }
@@ -197,7 +222,7 @@ def make_mpp_gemm_source(
                 int c = tg_x + (int)idx[0];
                 if (r < M && c < N) {{
                     float g = cF[i];
-                    float p = (float)PLI[r * N + c];
+                    float p = (float)PLI[(size_t)r * (size_t)N + (size_t)c];
                     cO[i] = static_cast<half>({gelu_expr} * p);
                 }}
             }}

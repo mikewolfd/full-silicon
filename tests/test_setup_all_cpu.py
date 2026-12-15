@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 from types import ModuleType
 
@@ -148,6 +149,43 @@ def test_setup_all_marks_staged_artifacts_ready_and_validates_flags_cpu(tmp_path
     )
     with pytest.raises(ValueError, match="Unknown package"):
         mod.parse_packages_arg("bge-small,nonexistent")
+
+
+def test_quickstart_make_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the real Makefile without installing packages or fetching models."""
+    monkeypatch.delenv("PACKAGES", raising=False)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("uv", "python", "full-silicon"):
+        stub = bin_dir / name
+        stub.write_text('#!/bin/sh\necho "${0##*/} $@"\n')
+        stub.chmod(0o755)
+
+    def run_make(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["make", "-s", f"VENV={tmp_path}", f"UV={bin_dir / 'uv'}", f"PYTHON={sys.executable}", *args],
+            cwd=_REPO_ROOT, text=True, capture_output=True, timeout=15,
+        )
+
+    default = run_make("build")
+    assert default.returncode == 0, default.stderr
+    assert default.stdout.splitlines() == [
+        "uv sync --python 3.13 --inexact --package fast-worker --package fast-bge-small",
+        "python scripts/setup_all.py --packages bge-small",
+    ]
+    build = run_make("build", "PACKAGES=fast-bge-small,emb2,bge-small")
+    assert build.returncode == 0, build.stderr
+    assert build.stdout.splitlines() == [
+        "uv sync --python 3.13 --inexact --package fast-worker --package fast-bge-small --package fast-embeddinggemma-2",
+        "python scripts/setup_all.py --packages fast-bge-small,emb2,bge-small",
+    ]
+    for invalid in ("", " , ", "unknown"):
+        bad = run_make("build", f"PACKAGES={invalid}")
+        assert bad.returncode != 0 and not bad.stdout
+    failed = run_make("build", "UV=false")
+    assert failed.returncode != 0 and "setup_all.py" not in failed.stdout
+    serve = run_make("serve", "SERVE_ARGS=--ollama-port")
+    assert serve.returncode == 0 and serve.stdout.strip() == "full-silicon serve --ollama-port"
 
 
 def test_sync_from_siblings_transform_content_markdown_links_and_idempotence() -> None:
@@ -402,3 +440,25 @@ def test_setup_all_decision_models_multifunction_and_ocr_plan_cpu(tmp_path: Path
     assert ocr_plan_hit.has_pending is False
 
 
+
+
+def test_shared_sync_preserves_local_validators(tmp_path, monkeypatch):
+    from scripts import sync_from_siblings as sync
+
+    src = tmp_path / "src" / "fast-shared"
+    dst = tmp_path / "dst" / "fast-shared"
+    owned = sync.MONOREPO_OWNED["fast-shared"]
+    for rel in owned:
+        path = dst / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local")
+    conflict = "src/fast_shared/outcome_eval/evidence.py"
+    (src / conflict).parent.mkdir(parents=True)
+    (src / conflict).write_text("obsolete")
+    (dst / "remove.py").write_text("stale")
+    (src / "new.py").write_text("new")
+    monkeypatch.setattr(sync, "list_clean_files", lambda _: [conflict, "new.py"])
+    for check in (True, False):
+        assert sync.sync_package(src, dst, check=check) == (1, 1, 0)
+        assert all((dst / rel).read_text() == "local" for rel in owned)
+        assert (dst / "remove.py").exists() == check

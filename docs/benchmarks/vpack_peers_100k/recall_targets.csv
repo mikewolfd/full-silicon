@@ -1,0 +1,541 @@
+chip,level,engine,device,setting_family,batch_q,recall_floor,config,recall_at_10,qps,p50_ms,p99_ms,bytes_scanned_per_vec,total_bytes_per_vec,status,job
+M4 Pro,engine,compact,cpu,all,1,0.9,binary_nf4/R=50,0.9056,5554.92,0.18002,0.19374,128.0,642.0,ok,job-a12ac10b0f6b
+M4 Pro,engine,compact,cpu,all,1,0.95,binary_int8/R=200,0.9758,5133.14,0.19481,0.24399,128.0,1154.0,ok,job-a12ac10b0f6b
+M4 Pro,engine,compact,cpu,all,1,0.99,int8/R=0,0.994,675.21,1.48102,1.96019,1026.0,1026.0,ok,job-a12ac10b0f6b
+M4 Pro,engine,faiss,cpu,all,1,0.9,HNSW32/ef=32,0.9371,5967.17,0.16758,0.27704,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,engine,faiss,cpu,all,1,0.95,HNSW32/ef=64,0.9705,4024.48,0.24848,0.3959,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,engine,faiss,cpu,all,1,0.99,PQ256x4fs/RefineR=50,0.9932,2123.43,0.47094,0.52112,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,engine,ivfpq4d,cpu,all,1,0.9,nl=128/np=16/rk=50,0.9222,6947.44,0.14394,0.16887,16.82,2212.06,ok,job-23d91a96af21
+M4 Pro,engine,ivfpq4d,cpu,all,1,0.95,nl=128/np=32/rk=50,0.957,6717.04,0.14887,0.17904,33.63,2212.06,ok,job-23d91a96af21
+M4 Pro,engine,ivfpq4d,cpu,all,1,0.99,nl=128/np=64/rk=200,0.9907,3979.77,0.25127,0.28535,67.27,2212.06,ok,job-23d91a96af21
+M4 Pro,engine,rabitqlib,cpu,all,1,0.9,SymqgIndex/ef=64,0.9352,16194.33,0.06175,0.07509,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,engine,rabitqlib,cpu,all,1,0.95,SymqgIndex/ef=128,0.9649,10353.79,0.09658,0.14787,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,engine,rabitqlib,cpu,all,1,0.99,SymqgIndex/ef=512,0.9928,3071.8,0.32554,0.64264,656.0,656.0,ok,job-290e09eb25b7
+M4 Pro,engine,sqlite_vec,cpu,all,1,0.9,float,1.0,13.25,75.46475,87.4666,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,engine,sqlite_vec,cpu,all,1,0.95,float,1.0,13.25,75.46475,87.4666,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,engine,sqlite_vec,cpu,all,1,0.99,float,1.0,13.25,75.46475,87.4666,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,engine,turbovec,cpu,all,1,0.9,4bit_calibrated,0.9573,6439.5,0.15529,0.34687,527.18,527.18,ok,job-2da369638672
+M4 Pro,engine,turbovec,cpu,all,1,0.95,4bit_calibrated,0.9573,6439.5,0.15529,0.34687,527.18,527.18,ok,job-2da369638672
+M4 Pro,engine,turbovec,cpu,all,1,0.99,,,,,,,,below target,
+M4 Pro,engine,usearch,cpu,all,1,0.9,i8/ef=128,0.9028,4465.94,0.22392,0.32218,1024.0,1520.46,ok,job-d74c97add17a
+M4 Pro,engine,usearch,cpu,all,1,0.95,f16/ef=128,0.961,2246.24,0.44519,0.59391,2048.0,2862.64,ok,job-d74c97add17a
+M4 Pro,engine,usearch,cpu,all,1,0.99,f16/ef=1024,0.9932,267.64,3.73633,5.30618,2048.0,2862.64,ok,job-d3cd760ff002
+M4 Pro,engine,vpack,cpu,all,1,0.9,gw1b_fwht/q1/R=50,0.9354,6021.07,0.16608,0.21182,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,engine,vpack,cpu,all,1,0.95,gw1b_fwht/q1/R=100,0.9748,5346.41,0.18704,0.24452,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,engine,vpack,cpu,all,1,0.99,pq4d_c16/R=50,0.9909,4516.38,0.22142,0.26313,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,engine,vpack,metal,all,1,0.9,gw1b_fwht/q1/R=50,0.9354,2833.36,0.35294,0.44127,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,engine,vpack,metal,all,1,0.95,gw1b_fwht/q1/R=200,0.9922,2715.55,0.36825,0.47842,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,engine,vpack,metal,all,1,0.99,gw1b_fwht/q1/R=200,0.9922,2715.55,0.36825,0.47842,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,compact,cpu,binary_int8,1,0.9,binary_int8/R=200,0.9758,5133.14,0.19481,0.24399,128.0,1154.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8,1,0.95,binary_int8/R=200,0.9758,5133.14,0.19481,0.24399,128.0,1154.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8,1,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,binary_int8+fp16,1,0.9,binary_int8+fp16/R=128/F16=64,0.9661,4817.83,0.20756,0.26027,128.0,3202.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8+fp16,1,0.95,binary_int8+fp16/R=128/F16=64,0.9661,4817.83,0.20756,0.26027,128.0,3202.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8+fp16,1,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,binary_nf4,1,0.9,binary_nf4/R=50,0.9056,5554.92,0.18002,0.19374,128.0,642.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_nf4,1,0.95,binary_nf4/R=200,0.9528,4935.72,0.2026,0.2135,128.0,642.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_nf4,1,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,fp16,1,0.9,fp16/R=0,0.9999,404.64,2.47133,2.59372,2048.0,2048.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp16,1,0.95,fp16/R=0,0.9999,404.64,2.47133,2.59372,2048.0,2048.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp16,1,0.99,fp16/R=0,0.9999,404.64,2.47133,2.59372,2048.0,2048.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp32,1,0.9,fp32/R=0,1.0,330.29,3.0276,3.13063,4096.0,4096.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp32,1,0.95,fp32/R=0,1.0,330.29,3.0276,3.13063,4096.0,4096.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp32,1,0.99,fp32/R=0,1.0,330.29,3.0276,3.13063,4096.0,4096.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,int8,1,0.9,int8/R=0,0.994,675.21,1.48102,1.96019,1026.0,1026.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,int8,1,0.95,int8/R=0,0.994,675.21,1.48102,1.96019,1026.0,1026.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,int8,1,0.99,int8/R=0,0.994,675.21,1.48102,1.96019,1026.0,1026.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,mrl_int8,1,0.9,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,mrl_int8,1,0.95,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,mrl_int8,1,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,nf4_vqtbl,1,0.9,nf4_vqtbl/R=0,0.9577,2440.39,0.40977,0.45529,514.0,514.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,nf4_vqtbl,1,0.95,nf4_vqtbl/R=0,0.9577,2440.39,0.40977,0.45529,514.0,514.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,nf4_vqtbl,1,0.99,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,FlatIP,1,0.9,FlatIP,1.0,496.83,2.01275,2.187,4096.0,4096.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,FlatIP,1,0.95,FlatIP,1.0,496.83,2.01275,2.187,4096.0,4096.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,FlatIP,1,0.99,FlatIP,1.0,496.83,2.01275,2.187,4096.0,4096.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,HNSW32,1,0.9,HNSW32/ef=32,0.9371,5967.17,0.16758,0.27704,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,HNSW32,1,0.95,HNSW32/ef=64,0.9705,4024.48,0.24848,0.3959,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,HNSW32,1,0.99,HNSW32/ef=256,0.9946,1081.52,0.92462,1.28371,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,IVF128_PQ256x4fs,1,0.9,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IVF128_PQ256x4fs,1,0.95,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IVF128_PQ256x4fs,1,0.99,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1,0.9,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1,0.95,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1,0.99,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexRaBitQFastScan,1,0.9,IndexRaBitQFastScan/RefineR=50,0.9758,1811.87,0.55192,0.59759,136.0,4232.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,IndexRaBitQFastScan,1,0.95,IndexRaBitQFastScan/RefineR=50,0.9758,1811.87,0.55192,0.59759,136.0,4232.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,IndexRaBitQFastScan,1,0.99,IndexRaBitQFastScan/RefineR=100,0.9938,1649.37,0.60629,0.72843,136.0,4232.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,PQ256x4fs,1,0.9,PQ256x4fs/RefineR=50,0.9932,2123.43,0.47094,0.52112,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,PQ256x4fs,1,0.95,PQ256x4fs/RefineR=50,0.9932,2123.43,0.47094,0.52112,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,PQ256x4fs,1,0.99,PQ256x4fs/RefineR=50,0.9932,2123.43,0.47094,0.52112,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,config family,ivfpq4d,cpu,IVF-PQ4D,1,0.9,nl=128/np=16/rk=50,0.9222,6947.44,0.14394,0.16887,16.82,2212.06,ok,job-23d91a96af21
+M4 Pro,config family,ivfpq4d,cpu,IVF-PQ4D,1,0.95,nl=128/np=32/rk=50,0.957,6717.04,0.14887,0.17904,33.63,2212.06,ok,job-23d91a96af21
+M4 Pro,config family,ivfpq4d,cpu,IVF-PQ4D,1,0.99,nl=128/np=64/rk=200,0.9907,3979.77,0.25127,0.28535,67.27,2212.06,ok,job-23d91a96af21
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1,0.9,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1,0.95,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1,0.99,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1,0.9,IvfIndex_b4_nl=128/np=32,0.9218,2317.38,0.43152,0.53183,132.0,528.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1,0.95,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1,0.99,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1,0.9,IvfIndex_b7_nl=128/np=16,0.9158,4103.27,0.24371,0.33107,114.0,912.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1,0.95,IvfIndex_b7_nl=128/np=32,0.9575,2308.91,0.4331,0.98604,228.0,912.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1,0.99,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,SymqgIndex,1,0.9,SymqgIndex/ef=64,0.9352,16194.33,0.06175,0.07509,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,SymqgIndex,1,0.95,SymqgIndex/ef=128,0.9649,10353.79,0.09658,0.14787,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,SymqgIndex,1,0.99,SymqgIndex/ef=512,0.9928,3071.8,0.32554,0.64264,656.0,656.0,ok,job-290e09eb25b7
+M4 Pro,config family,sqlite_vec,cpu,bit,1,0.9,,,,,,,,below target,
+M4 Pro,config family,sqlite_vec,cpu,bit,1,0.95,,,,,,,,below target,
+M4 Pro,config family,sqlite_vec,cpu,bit,1,0.99,,,,,,,,below target,
+M4 Pro,config family,sqlite_vec,cpu,float,1,0.9,float,1.0,13.25,75.46475,87.4666,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,float,1,0.95,float,1.0,13.25,75.46475,87.4666,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,float,1,0.99,float,1.0,13.25,75.46475,87.4666,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,int8,1,0.9,int8,0.9952,12.7,78.74,80.87366,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,int8,1,0.95,int8,0.9952,12.7,78.74,80.87366,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,int8,1,0.99,int8,0.9952,12.7,78.74,80.87366,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,config family,turbovec,cpu,2bit,1,0.9,,,,,,,,below target,
+M4 Pro,config family,turbovec,cpu,2bit,1,0.95,,,,,,,,below target,
+M4 Pro,config family,turbovec,cpu,2bit,1,0.99,,,,,,,,below target,
+M4 Pro,config family,turbovec,cpu,4bit,1,0.9,4bit_calibrated,0.9573,6439.5,0.15529,0.34687,527.18,527.18,ok,job-2da369638672
+M4 Pro,config family,turbovec,cpu,4bit,1,0.95,4bit_calibrated,0.9573,6439.5,0.15529,0.34687,527.18,527.18,ok,job-2da369638672
+M4 Pro,config family,turbovec,cpu,4bit,1,0.99,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,b1,1,0.9,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,b1,1,0.95,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,b1,1,0.99,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,f16,1,0.9,f16/ef=64,0.9293,3984.73,0.25096,0.35244,2048.0,2862.64,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f16,1,0.95,f16/ef=128,0.961,2246.24,0.44519,0.59391,2048.0,2862.64,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f16,1,0.99,f16/ef=1024,0.9932,267.64,3.73633,5.30618,2048.0,2862.64,ok,job-d3cd760ff002
+M4 Pro,config family,usearch,cpu,f32,1,0.9,f32/ef=64,0.9289,2840.07,0.3521,0.49602,4096.0,5546.99,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f32,1,0.95,f32/ef=128,0.9597,1617.2,0.61835,0.81474,4096.0,5546.99,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f32,1,0.99,f32/ef=1024,0.9942,177.43,5.636,7.66371,4096.0,5546.99,ok,job-d3cd760ff002
+M4 Pro,config family,usearch,cpu,i8,1,0.9,i8/ef=128,0.9028,4465.94,0.22392,0.32218,1024.0,1520.46,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,i8,1,0.95,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,i8,1,0.99,,,,,,,,below target,
+M4 Pro,config family,vpack,cpu,e8_2b,1,0.9,e8_2b/R=100,0.9999,1051.69,0.95085,1.01962,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,cpu,e8_2b,1,0.95,e8_2b/R=100,0.9999,1051.69,0.95085,1.01962,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,cpu,e8_2b,1,0.99,e8_2b/R=100,0.9999,1051.69,0.95085,1.01962,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,cpu,gw1b_fwht,1,0.9,gw1b_fwht/q1/R=50,0.9354,6021.07,0.16608,0.21182,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,cpu,gw1b_fwht,1,0.95,gw1b_fwht/q1/R=100,0.9748,5346.41,0.18704,0.24452,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,cpu,gw1b_fwht,1,0.99,gw1b_fwht/q1/R=200,0.9922,2781.48,0.35952,0.71529,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,cpu,l5_r4,1,0.9,l5_r4/B2_4x2/none/1a/R=0,0.9153,467.39,2.13956,2.58878,356.0,356.04,ok,job-8492dd9b3b4d
+M4 Pro,config family,vpack,cpu,l5_r4,1,0.95,l5_r4/B2_1x1/dg_65_75/1a/R=20,0.9988,434.56,2.30119,2.39385,356.0,2404.04,ok,job-5b041ba1a321
+M4 Pro,config family,vpack,cpu,l5_r4,1,0.99,l5_r4/B2_1x1/dg_65_75/1a/R=20,0.9988,434.56,2.30119,2.39385,356.0,2404.04,ok,job-5b041ba1a321
+M4 Pro,config family,vpack,cpu,pq4d_c16,1,0.9,pq4d_c16/R=20,0.9255,5071.32,0.19719,0.24001,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,cpu,pq4d_c16,1,0.95,pq4d_c16/R=50,0.9909,4516.38,0.22142,0.26313,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,cpu,pq4d_c16,1,0.99,pq4d_c16/R=50,0.9909,4516.38,0.22142,0.26313,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,metal,e8_2b,1,0.9,e8_2b/R=200,0.9999,1799.24,0.55579,0.61272,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,metal,e8_2b,1,0.95,e8_2b/R=200,0.9999,1799.24,0.55579,0.61272,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,metal,e8_2b,1,0.99,e8_2b/R=200,0.9999,1799.24,0.55579,0.61272,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,metal,gw1b_fwht,1,0.9,gw1b_fwht/q1/R=50,0.9354,2833.36,0.35294,0.44127,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,metal,gw1b_fwht,1,0.95,gw1b_fwht/q1/R=200,0.9922,2715.55,0.36825,0.47842,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,metal,gw1b_fwht,1,0.99,gw1b_fwht/q1/R=200,0.9922,2715.55,0.36825,0.47842,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,metal,l5_r4,1,0.9,l5_r4/B2_1x1/dg_55_75/1a/R=0,0.9191,1841.27,0.5431,0.62862,356.0,356.04,ok,job-b8fb4f4304cf
+M4 Pro,config family,vpack,metal,l5_r4,1,0.95,l5_r4/B2_1x1/dg_65_75/1a/R=100,0.9999,1800.18,0.5555,0.64174,356.0,2404.04,ok,job-5b041ba1a321
+M4 Pro,config family,vpack,metal,l5_r4,1,0.99,l5_r4/B2_1x1/dg_65_75/1a/R=100,0.9999,1800.18,0.5555,0.64174,356.0,2404.04,ok,job-5b041ba1a321
+M4 Pro,config family,vpack,metal,pq4d_c16,1,0.9,pq4d_c16/R=100,0.9986,2269.93,0.44054,0.47917,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,metal,pq4d_c16,1,0.95,pq4d_c16/R=100,0.9986,2269.93,0.44054,0.47917,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,metal,pq4d_c16,1,0.99,pq4d_c16/R=100,0.9986,2269.93,0.44054,0.47917,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,engine,compact,cpu,all,1000,0.9,binary_int8/R=100,0.9508,16293.22,0.06138,0.06237,128.0,1154.0,ok,job-a12ac10b0f6b
+M4 Pro,engine,compact,cpu,all,1000,0.95,binary_int8/R=100,0.9508,16293.22,0.06138,0.06237,128.0,1154.0,ok,job-a12ac10b0f6b
+M4 Pro,engine,compact,cpu,all,1000,0.99,fp32/R=0,1.0,6363.31,0.15715,0.15838,4096.0,4096.0,ok,job-a12ac10b0f6b
+M4 Pro,engine,faiss,cpu,all,1000,0.9,HNSW32/ef=32,0.9371,23293.73,0.04293,0.04475,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,engine,faiss,cpu,all,1000,0.95,HNSW32/ef=64,0.9705,13260.04,0.07541,0.07775,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,engine,faiss,cpu,all,1000,0.99,PQ256x4fs/RefineR=50,0.9932,10514.81,0.0951,0.09518,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,engine,ivfpq4d,cpu,all,1000,0.9,nl=128/np=16/rk=50,0.9222,38655.75,0.02587,0.02594,16.82,2212.06,ok,job-23d91a96af21
+M4 Pro,engine,ivfpq4d,cpu,all,1000,0.95,nl=128/np=32/rk=50,0.957,25991.47,0.03847,0.03856,33.63,2212.06,ok,job-23d91a96af21
+M4 Pro,engine,ivfpq4d,cpu,all,1000,0.99,nl=128/np=64/rk=200,0.9907,12425.97,0.08048,0.0805,67.27,2212.06,ok,job-23d91a96af21
+M4 Pro,engine,rabitqlib,cpu,all,1000,0.9,SymqgIndex/ef=64,0.9352,71116.8,0.01406,0.0143,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,engine,rabitqlib,cpu,all,1000,0.95,SymqgIndex/ef=128,0.9649,43716.24,0.02287,0.02372,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,engine,rabitqlib,cpu,all,1000,0.99,SymqgIndex/ef=512,0.9928,11490.82,0.08703,0.0876,656.0,656.0,ok,job-290e09eb25b7
+M4 Pro,engine,sqlite_vec,cpu,all,1000,0.9,int8,0.9952,11.74,85.17415,88.8409,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,engine,sqlite_vec,cpu,all,1000,0.95,int8,0.9952,11.74,85.17415,88.8409,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,engine,sqlite_vec,cpu,all,1000,0.99,int8,0.9952,11.74,85.17415,88.8409,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,engine,turbovec,cpu,all,1000,0.9,4bit_calibrated,0.9573,10085.71,0.09915,0.10537,527.18,527.18,ok,job-2da369638672
+M4 Pro,engine,turbovec,cpu,all,1000,0.95,4bit_calibrated,0.9573,10085.71,0.09915,0.10537,527.18,527.18,ok,job-2da369638672
+M4 Pro,engine,turbovec,cpu,all,1000,0.99,,,,,,,,below target,
+M4 Pro,engine,usearch,cpu,all,1000,0.9,i8/ef=128,0.9028,15417.42,0.06486,0.06663,1024.0,1520.46,ok,job-d74c97add17a
+M4 Pro,engine,usearch,cpu,all,1000,0.95,f16/ef=128,0.961,7971.57,0.12545,0.12564,2048.0,2862.64,ok,job-d74c97add17a
+M4 Pro,engine,usearch,cpu,all,1000,0.99,f16/ef=1024,0.9932,978.48,1.022,1.06336,2048.0,2862.64,ok,job-d3cd760ff002
+M4 Pro,engine,vpack,cpu,all,1000,0.9,gw1b_fwht/q1/R=50,0.9354,12954.72,0.07719,0.07729,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,engine,vpack,cpu,all,1000,0.95,pq4d_c16/R=50,0.9909,11611.31,0.08612,0.08615,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,engine,vpack,cpu,all,1000,0.99,pq4d_c16/R=50,0.9909,11611.31,0.08612,0.08615,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,engine,vpack,metal,all,1000,0.9,gw1b_fwht/q1/R=50,0.9354,46557.55,0.02148,0.02164,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,engine,vpack,metal,all,1000,0.95,gw1b_fwht/q1/R=100,0.9748,42008.57,0.0238,0.02477,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,engine,vpack,metal,all,1000,0.99,gw1b_fwht/q1/R=200,0.9922,34803.79,0.02873,0.02922,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,compact,cpu,binary_int8,1000,0.9,binary_int8/R=100,0.9508,16293.22,0.06138,0.06237,128.0,1154.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8,1000,0.95,binary_int8/R=100,0.9508,16293.22,0.06138,0.06237,128.0,1154.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,binary_int8+fp16,1000,0.9,binary_int8+fp16/R=128/F16=64,0.9661,15696.12,0.06371,0.06483,128.0,3202.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8+fp16,1000,0.95,binary_int8+fp16/R=128/F16=64,0.9661,15696.12,0.06371,0.06483,128.0,3202.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_int8+fp16,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,binary_nf4,1000,0.9,binary_nf4/R=100,0.9397,14309.53,0.06988,0.0699,128.0,642.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_nf4,1000,0.95,binary_nf4/R=200,0.9528,14258.57,0.07013,0.07127,128.0,642.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,binary_nf4,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,fp16,1000,0.9,fp16/R=0,0.9999,6180.3,0.1618,0.17995,2048.0,2048.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp16,1000,0.95,fp16/R=0,0.9999,6180.3,0.1618,0.17995,2048.0,2048.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp16,1000,0.99,fp16/R=0,0.9999,6180.3,0.1618,0.17995,2048.0,2048.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp32,1000,0.9,fp32/R=0,1.0,6363.31,0.15715,0.15838,4096.0,4096.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp32,1000,0.95,fp32/R=0,1.0,6363.31,0.15715,0.15838,4096.0,4096.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,fp32,1000,0.99,fp32/R=0,1.0,6363.31,0.15715,0.15838,4096.0,4096.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,int8,1000,0.9,int8/R=0,0.994,2977.9,0.33581,0.57094,1026.0,1026.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,int8,1000,0.95,int8/R=0,0.994,2977.9,0.33581,0.57094,1026.0,1026.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,int8,1000,0.99,int8/R=0,0.994,2977.9,0.33581,0.57094,1026.0,1026.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,mrl_int8,1000,0.9,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,mrl_int8,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,mrl_int8,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,compact,cpu,nf4_vqtbl,1000,0.9,nf4_vqtbl/R=0,0.9577,6071.5,0.1647,0.17007,514.0,514.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,nf4_vqtbl,1000,0.95,nf4_vqtbl/R=0,0.9577,6071.5,0.1647,0.17007,514.0,514.0,ok,job-a12ac10b0f6b
+M4 Pro,config family,compact,cpu,nf4_vqtbl,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,FlatIP,1000,0.9,FlatIP,1.0,8115.35,0.12322,0.12344,4096.0,4096.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,FlatIP,1000,0.95,FlatIP,1.0,8115.35,0.12322,0.12344,4096.0,4096.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,FlatIP,1000,0.99,FlatIP,1.0,8115.35,0.12322,0.12344,4096.0,4096.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,HNSW32,1000,0.9,HNSW32/ef=32,0.9371,23293.73,0.04293,0.04475,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,HNSW32,1000,0.95,HNSW32/ef=64,0.9705,13260.04,0.07541,0.07775,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,HNSW32,1000,0.99,HNSW32/ef=256,0.9946,4008.05,0.2495,0.25631,4352.0,4352.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,IVF128_PQ256x4fs,1000,0.9,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IVF128_PQ256x4fs,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IVF128_PQ256x4fs,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1000,0.9,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,faiss,cpu,IndexRaBitQFastScan,1000,0.9,IndexRaBitQFastScan/RefineR=50,0.9758,7824.42,0.1278,0.12792,136.0,4232.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,IndexRaBitQFastScan,1000,0.95,IndexRaBitQFastScan/RefineR=50,0.9758,7824.42,0.1278,0.12792,136.0,4232.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,IndexRaBitQFastScan,1000,0.99,IndexRaBitQFastScan/RefineR=100,0.9938,7426.11,0.13466,0.13507,136.0,4232.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,PQ256x4fs,1000,0.9,PQ256x4fs/RefineR=20,0.9362,10770.81,0.09284,0.09301,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,PQ256x4fs,1000,0.95,PQ256x4fs/RefineR=50,0.9932,10514.81,0.0951,0.09518,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,config family,faiss,cpu,PQ256x4fs,1000,0.99,PQ256x4fs/RefineR=50,0.9932,10514.81,0.0951,0.09518,128.0,4224.0,ok,job-8030fa25d74e
+M4 Pro,config family,ivfpq4d,cpu,IVF-PQ4D,1000,0.9,nl=128/np=16/rk=50,0.9222,38655.75,0.02587,0.02594,16.82,2212.06,ok,job-23d91a96af21
+M4 Pro,config family,ivfpq4d,cpu,IVF-PQ4D,1000,0.95,nl=128/np=32/rk=50,0.957,25991.47,0.03847,0.03856,33.63,2212.06,ok,job-23d91a96af21
+M4 Pro,config family,ivfpq4d,cpu,IVF-PQ4D,1000,0.99,nl=128/np=64/rk=200,0.9907,12425.97,0.08048,0.0805,67.27,2212.06,ok,job-23d91a96af21
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1000,0.9,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1000,0.9,IvfIndex_b4_nl=128/np=32,0.9218,9201.97,0.10867,0.10924,132.0,528.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1000,0.9,IvfIndex_b7_nl=128/np=16,0.9158,16894.67,0.05919,0.05992,114.0,912.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1000,0.95,IvfIndex_b7_nl=128/np=32,0.9575,7409.98,0.13495,0.14126,228.0,912.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,rabitqlib,cpu,SymqgIndex,1000,0.9,SymqgIndex/ef=64,0.9352,71116.8,0.01406,0.0143,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,SymqgIndex,1000,0.95,SymqgIndex/ef=128,0.9649,43716.24,0.02287,0.02372,656.0,656.0,ok,job-33aae8c39b2f
+M4 Pro,config family,rabitqlib,cpu,SymqgIndex,1000,0.99,SymqgIndex/ef=512,0.9928,11490.82,0.08703,0.0876,656.0,656.0,ok,job-290e09eb25b7
+M4 Pro,config family,sqlite_vec,cpu,bit,1000,0.9,,,,,,,,below target,
+M4 Pro,config family,sqlite_vec,cpu,bit,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,sqlite_vec,cpu,bit,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,sqlite_vec,cpu,float,1000,0.9,float,1.0,11.38,87.83959,119.62456,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,float,1000,0.95,float,1.0,11.38,87.83959,119.62456,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,float,1000,0.99,float,1.0,11.38,87.83959,119.62456,4096.0,4096.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,int8,1000,0.9,int8,0.9952,11.74,85.17415,88.8409,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,int8,1000,0.95,int8,0.9952,11.74,85.17415,88.8409,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,config family,sqlite_vec,cpu,int8,1000,0.99,int8,0.9952,11.74,85.17415,88.8409,1024.0,1024.0,ok,job-3d52dd75eab3
+M4 Pro,config family,turbovec,cpu,2bit,1000,0.9,,,,,,,,below target,
+M4 Pro,config family,turbovec,cpu,2bit,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,turbovec,cpu,2bit,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,turbovec,cpu,4bit,1000,0.9,4bit_calibrated,0.9573,10085.71,0.09915,0.10537,527.18,527.18,ok,job-2da369638672
+M4 Pro,config family,turbovec,cpu,4bit,1000,0.95,4bit_calibrated,0.9573,10085.71,0.09915,0.10537,527.18,527.18,ok,job-2da369638672
+M4 Pro,config family,turbovec,cpu,4bit,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,b1,1000,0.9,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,b1,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,b1,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,f16,1000,0.9,f16/ef=64,0.9293,13963.27,0.07162,0.07269,2048.0,2862.64,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f16,1000,0.95,f16/ef=128,0.961,7971.57,0.12545,0.12564,2048.0,2862.64,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f16,1000,0.99,f16/ef=1024,0.9932,978.48,1.022,1.06336,2048.0,2862.64,ok,job-d3cd760ff002
+M4 Pro,config family,usearch,cpu,f32,1000,0.9,f32/ef=64,0.9289,10740.26,0.09311,0.09423,4096.0,5546.99,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f32,1000,0.95,f32/ef=128,0.9597,6154.75,0.16248,0.16386,4096.0,5546.99,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,f32,1000,0.99,f32/ef=1024,0.9942,806.55,1.23985,1.26133,4096.0,5546.99,ok,job-d3cd760ff002
+M4 Pro,config family,usearch,cpu,i8,1000,0.9,i8/ef=128,0.9028,15417.42,0.06486,0.06663,1024.0,1520.46,ok,job-d74c97add17a
+M4 Pro,config family,usearch,cpu,i8,1000,0.95,,,,,,,,below target,
+M4 Pro,config family,usearch,cpu,i8,1000,0.99,,,,,,,,below target,
+M4 Pro,config family,vpack,cpu,e8_2b,1000,0.9,e8_2b/R=50,0.9999,1441.99,0.69349,0.70588,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,cpu,e8_2b,1000,0.95,e8_2b/R=50,0.9999,1441.99,0.69349,0.70588,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,cpu,e8_2b,1000,0.99,e8_2b/R=50,0.9999,1441.99,0.69349,0.70588,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,cpu,gw1b_fwht,1000,0.9,gw1b_fwht/q1/R=50,0.9354,12954.72,0.07719,0.07729,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,cpu,gw1b_fwht,1000,0.95,gw1b_fwht/q1/R=100,0.9748,10448.2,0.09571,0.09607,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,cpu,gw1b_fwht,1000,0.99,gw1b_fwht/q1/R=200,0.9922,7732.62,0.12932,0.12937,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,cpu,l5_r4,1000,0.9,l5_r4/B2_4x2/none/1a/R=0,0.9153,878.07,1.13886,1.14442,356.0,356.04,ok,job-8492dd9b3b4d
+M4 Pro,config family,vpack,cpu,l5_r4,1000,0.95,l5_r4/B2_4x2/none/1a/R=20,0.999,817.2,1.22369,1.23218,356.0,2404.04,ok,job-8492dd9b3b4d
+M4 Pro,config family,vpack,cpu,l5_r4,1000,0.99,l5_r4/B2_4x2/none/1a/R=20,0.999,817.2,1.22369,1.23218,356.0,2404.04,ok,job-8492dd9b3b4d
+M4 Pro,config family,vpack,cpu,pq4d_c16,1000,0.9,pq4d_c16/R=20,0.9255,12220.36,0.08183,0.08192,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,cpu,pq4d_c16,1000,0.95,pq4d_c16/R=50,0.9909,11611.31,0.08612,0.08615,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,cpu,pq4d_c16,1000,0.99,pq4d_c16/R=50,0.9909,11611.31,0.08612,0.08615,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,metal,e8_2b,1000,0.9,e8_2b/R=50,0.9999,11044.3,0.09054,0.09085,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,metal,e8_2b,1000,0.95,e8_2b/R=50,0.9999,11044.3,0.09054,0.09085,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,metal,e8_2b,1000,0.99,e8_2b/R=50,0.9999,11044.3,0.09054,0.09085,260.0,2308.04,ok,job-1c5152c15237
+M4 Pro,config family,vpack,metal,gw1b_fwht,1000,0.9,gw1b_fwht/q1/R=50,0.9354,46557.55,0.02148,0.02164,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,metal,gw1b_fwht,1000,0.95,gw1b_fwht/q1/R=100,0.9748,42008.57,0.0238,0.02477,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,metal,gw1b_fwht,1000,0.99,gw1b_fwht/q1/R=200,0.9922,34803.79,0.02873,0.02922,130.0,2178.04,ok,job-451ff1aef3ae
+M4 Pro,config family,vpack,metal,l5_r4,1000,0.9,l5_r4/B2_4x2/dg_55_75/4a/R=0,0.9227,3216.02,0.31094,0.31249,356.0,356.04,ok,job-1cf567338b1b
+M4 Pro,config family,vpack,metal,l5_r4,1000,0.95,l5_r4/B2_4x2/dg_65_75/4a/R=50,0.9999,3103.99,0.32217,0.32956,356.0,2404.04,ok,job-afc7fec17950
+M4 Pro,config family,vpack,metal,l5_r4,1000,0.99,l5_r4/B2_4x2/dg_65_75/4a/R=50,0.9999,3103.99,0.32217,0.32956,356.0,2404.04,ok,job-afc7fec17950
+M4 Pro,config family,vpack,metal,pq4d_c16,1000,0.9,pq4d_c16/R=20,0.9255,13173.63,0.07591,0.07675,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,metal,pq4d_c16,1000,0.95,pq4d_c16/R=50,0.9909,12999.61,0.07693,0.07733,132.0,2180.04,ok,job-35587d20469e
+M4 Pro,config family,vpack,metal,pq4d_c16,1000,0.99,pq4d_c16/R=50,0.9909,12999.61,0.07693,0.07733,132.0,2180.04,ok,job-35587d20469e
+M5,engine,compact,cpu,all,1,0.9,binary_int8+fp16/R=100/F16=50,0.9546,3962.03,0.2524,0.29208,128.0,3202.0,ok,job-0f50fa3a2716
+M5,engine,compact,cpu,all,1,0.95,binary_int8+fp16/R=100/F16=50,0.9546,3962.03,0.2524,0.29208,128.0,3202.0,ok,job-0f50fa3a2716
+M5,engine,compact,cpu,all,1,0.99,int8/R=0,0.994,767.64,1.30269,1.34956,1026.0,1026.0,ok,job-3942da5db408
+M5,engine,faiss,cpu,all,1,0.9,HNSW32/ef=32,0.9371,4769.0,0.20969,0.35725,4352.0,4352.0,ok,job-26f974ce5a46
+M5,engine,faiss,cpu,all,1,0.95,HNSW32/ef=64,0.9705,2757.83,0.3626,0.52276,4352.0,4352.0,ok,job-26f974ce5a46
+M5,engine,faiss,cpu,all,1,0.99,PQ256x4fs/RefineR=50,0.9932,1881.47,0.5315,0.54797,128.0,4224.0,ok,job-26f974ce5a46
+M5,engine,ivfpq4d,cpu,all,1,0.9,nl=128/np=16/rk=50,0.9222,6010.52,0.16638,0.18863,16.82,2212.06,ok,job-919739b060f8
+M5,engine,ivfpq4d,cpu,all,1,0.95,nl=128/np=32/rk=50,0.957,5009.91,0.1996,0.23003,33.63,2212.06,ok,job-919739b060f8
+M5,engine,ivfpq4d,cpu,all,1,0.99,nl=128/np=64/rk=200,0.9907,2677.82,0.37344,0.41337,67.27,2212.06,ok,job-919739b060f8
+M5,engine,rabitqlib,cpu,all,1,0.9,SymqgIndex/ef=64,0.9352,12941.46,0.07727,0.09796,656.0,656.0,ok,job-5ca44e95dc5c
+M5,engine,rabitqlib,cpu,all,1,0.95,SymqgIndex/ef=128,0.9649,7407.41,0.135,0.17897,656.0,656.0,ok,job-5ca44e95dc5c
+M5,engine,rabitqlib,cpu,all,1,0.99,SymqgIndex/ef=512,0.9928,2415.21,0.41404,0.57843,656.0,656.0,ok,job-be3594662ab1
+M5,engine,sqlite_vec,cpu,all,1,0.9,int8,0.9952,16.75,59.68883,59.73802,1024.0,1024.0,ok,job-db8e7b69b528
+M5,engine,sqlite_vec,cpu,all,1,0.95,int8,0.9952,16.75,59.68883,59.73802,1024.0,1024.0,ok,job-db8e7b69b528
+M5,engine,sqlite_vec,cpu,all,1,0.99,int8,0.9952,16.75,59.68883,59.73802,1024.0,1024.0,ok,job-db8e7b69b528
+M5,engine,turbovec,cpu,all,1,0.9,4bit_calibrated,0.9573,6555.59,0.15254,0.32112,527.18,527.18,ok,job-1470cc847d19
+M5,engine,turbovec,cpu,all,1,0.95,4bit_calibrated,0.9573,6555.59,0.15254,0.32112,527.18,527.18,ok,job-1470cc847d19
+M5,engine,turbovec,cpu,all,1,0.99,,,,,,,,below target,
+M5,engine,usearch,cpu,all,1,0.9,i8/ef=128,0.901,5825.23,0.17167,0.24348,1024.0,1520.45,ok,job-f2a91971249a
+M5,engine,usearch,cpu,all,1,0.95,f16/ef=128,0.9605,2613.52,0.38263,0.49881,2048.0,2862.63,ok,job-f2a91971249a
+M5,engine,usearch,cpu,all,1,0.99,f16/ef=1024,0.993,309.26,3.23356,4.48961,2048.0,2862.63,ok,job-7ee7b02dc45f
+M5,engine,vpack,cpu,all,1,0.9,pq4d_c16/R=20,0.9255,5306.8,0.18844,0.25265,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,engine,vpack,cpu,all,1,0.95,pq4d_c16/R=50,0.9909,4728.12,0.2115,0.25823,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,engine,vpack,cpu,all,1,0.99,pq4d_c16/R=50,0.9909,4728.12,0.2115,0.25823,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,engine,vpack,metal,all,1,0.9,gw1b_fwht/q1/R=50,0.9354,2324.01,0.43029,0.48705,130.0,2178.04,ok,job-cc69e620d9d3
+M5,engine,vpack,metal,all,1,0.95,gw1b_fwht/q1/R=200,0.9922,2169.69,0.4609,0.51174,130.0,2178.04,ok,job-cc69e620d9d3
+M5,engine,vpack,metal,all,1,0.99,gw1b_fwht/q1/R=200,0.9922,2169.69,0.4609,0.51174,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,compact,cpu,binary_int8,1,0.9,binary_int8/R=100,0.9508,3391.98,0.29481,0.31639,128.0,1154.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_int8,1,0.95,binary_int8/R=100,0.9508,3391.98,0.29481,0.31639,128.0,1154.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_int8,1,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,binary_int8+fp16,1,0.9,binary_int8+fp16/R=100/F16=50,0.9546,3962.03,0.2524,0.29208,128.0,3202.0,ok,job-0f50fa3a2716
+M5,config family,compact,cpu,binary_int8+fp16,1,0.95,binary_int8+fp16/R=100/F16=50,0.9546,3962.03,0.2524,0.29208,128.0,3202.0,ok,job-0f50fa3a2716
+M5,config family,compact,cpu,binary_int8+fp16,1,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,binary_nf4,1,0.9,binary_nf4/R=50,0.9056,3358.29,0.29777,0.32065,128.0,642.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_nf4,1,0.95,binary_nf4/R=200,0.9528,3169.78,0.31548,0.34955,128.0,642.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_nf4,1,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,fp16,1,0.9,fp16/R=0,0.9999,402.67,2.48344,2.51678,2048.0,2048.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp16,1,0.95,fp16/R=0,0.9999,402.67,2.48344,2.51678,2048.0,2048.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp16,1,0.99,fp16/R=0,0.9999,402.67,2.48344,2.51678,2048.0,2048.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp32,1,0.9,fp32/R=0,1.0,201.07,4.97346,5.00658,4096.0,4096.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp32,1,0.95,fp32/R=0,1.0,201.07,4.97346,5.00658,4096.0,4096.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp32,1,0.99,fp32/R=0,1.0,201.07,4.97346,5.00658,4096.0,4096.0,ok,job-3942da5db408
+M5,config family,compact,cpu,int8,1,0.9,int8/R=0,0.994,767.64,1.30269,1.34956,1026.0,1026.0,ok,job-3942da5db408
+M5,config family,compact,cpu,int8,1,0.95,int8/R=0,0.994,767.64,1.30269,1.34956,1026.0,1026.0,ok,job-3942da5db408
+M5,config family,compact,cpu,int8,1,0.99,int8/R=0,0.994,767.64,1.30269,1.34956,1026.0,1026.0,ok,job-3942da5db408
+M5,config family,compact,cpu,mrl_int8,1,0.9,,,,,,,,below target,
+M5,config family,compact,cpu,mrl_int8,1,0.95,,,,,,,,below target,
+M5,config family,compact,cpu,mrl_int8,1,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,nf4_vqtbl,1,0.9,nf4_vqtbl/R=0,0.9577,1376.38,0.72654,0.87876,514.0,514.0,ok,job-3942da5db408
+M5,config family,compact,cpu,nf4_vqtbl,1,0.95,nf4_vqtbl/R=0,0.9577,1376.38,0.72654,0.87876,514.0,514.0,ok,job-3942da5db408
+M5,config family,compact,cpu,nf4_vqtbl,1,0.99,,,,,,,,below target,
+M5,config family,faiss,cpu,FlatIP,1,0.9,FlatIP,1.0,164.86,6.0656,9.07455,4096.0,4096.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,FlatIP,1,0.95,FlatIP,1.0,164.86,6.0656,9.07455,4096.0,4096.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,FlatIP,1,0.99,FlatIP,1.0,164.86,6.0656,9.07455,4096.0,4096.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,HNSW32,1,0.9,HNSW32/ef=32,0.9371,4769.0,0.20969,0.35725,4352.0,4352.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,HNSW32,1,0.95,HNSW32/ef=64,0.9705,2757.83,0.3626,0.52276,4352.0,4352.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,HNSW32,1,0.99,HNSW32/ef=256,0.9946,834.01,1.19902,1.65923,4352.0,4352.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,IVF128_PQ256x4fs,1,0.9,,,,,,,,below target,
+M5,config family,faiss,cpu,IVF128_PQ256x4fs,1,0.95,,,,,,,,below target,
+M5,config family,faiss,cpu,IVF128_PQ256x4fs,1,0.99,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1,0.9,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1,0.95,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1,0.99,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexRaBitQFastScan,1,0.9,IndexRaBitQFastScan/RefineR=50,0.9758,1540.78,0.64902,0.6657,136.0,4232.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,IndexRaBitQFastScan,1,0.95,IndexRaBitQFastScan/RefineR=50,0.9758,1540.78,0.64902,0.6657,136.0,4232.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,IndexRaBitQFastScan,1,0.99,IndexRaBitQFastScan/RefineR=100,0.9938,1469.73,0.6804,0.70156,136.0,4232.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,PQ256x4fs,1,0.9,PQ256x4fs/RefineR=20,0.9362,2031.06,0.49235,0.50214,128.0,4224.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,PQ256x4fs,1,0.95,PQ256x4fs/RefineR=50,0.9932,1881.47,0.5315,0.54797,128.0,4224.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,PQ256x4fs,1,0.99,PQ256x4fs/RefineR=50,0.9932,1881.47,0.5315,0.54797,128.0,4224.0,ok,job-26f974ce5a46
+M5,config family,ivfpq4d,cpu,IVF-PQ4D,1,0.9,nl=128/np=16/rk=50,0.9222,6010.52,0.16638,0.18863,16.82,2212.06,ok,job-919739b060f8
+M5,config family,ivfpq4d,cpu,IVF-PQ4D,1,0.95,nl=128/np=32/rk=50,0.957,5009.91,0.1996,0.23003,33.63,2212.06,ok,job-919739b060f8
+M5,config family,ivfpq4d,cpu,IVF-PQ4D,1,0.99,nl=128/np=64/rk=200,0.9907,2677.82,0.37344,0.41337,67.27,2212.06,ok,job-919739b060f8
+M5,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1,0.9,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1,0.95,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1,0.99,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1,0.9,IvfIndex_b4_nl=128/np=32,0.9218,1574.39,0.63517,0.74922,132.0,528.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1,0.95,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1,0.99,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1,0.9,IvfIndex_b7_nl=128/np=16,0.9158,3226.89,0.3099,0.38328,114.0,912.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1,0.95,IvfIndex_b7_nl=128/np=32,0.9575,1602.72,0.62394,0.72753,228.0,912.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1,0.99,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,SymqgIndex,1,0.9,SymqgIndex/ef=64,0.9352,12941.46,0.07727,0.09796,656.0,656.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,SymqgIndex,1,0.95,SymqgIndex/ef=128,0.9649,7407.41,0.135,0.17897,656.0,656.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,SymqgIndex,1,0.99,SymqgIndex/ef=512,0.9928,2415.21,0.41404,0.57843,656.0,656.0,ok,job-be3594662ab1
+M5,config family,sqlite_vec,cpu,bit,1,0.9,,,,,,,,below target,
+M5,config family,sqlite_vec,cpu,bit,1,0.95,,,,,,,,below target,
+M5,config family,sqlite_vec,cpu,bit,1,0.99,,,,,,,,below target,
+M5,config family,sqlite_vec,cpu,float,1,0.9,float,1.0,15.97,62.61529,63.03909,4096.0,4096.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,float,1,0.95,float,1.0,15.97,62.61529,63.03909,4096.0,4096.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,float,1,0.99,float,1.0,15.97,62.61529,63.03909,4096.0,4096.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,int8,1,0.9,int8,0.9952,16.75,59.68883,59.73802,1024.0,1024.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,int8,1,0.95,int8,0.9952,16.75,59.68883,59.73802,1024.0,1024.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,int8,1,0.99,int8,0.9952,16.75,59.68883,59.73802,1024.0,1024.0,ok,job-db8e7b69b528
+M5,config family,turbovec,cpu,2bit,1,0.9,,,,,,,,below target,
+M5,config family,turbovec,cpu,2bit,1,0.95,,,,,,,,below target,
+M5,config family,turbovec,cpu,2bit,1,0.99,,,,,,,,below target,
+M5,config family,turbovec,cpu,4bit,1,0.9,4bit_calibrated,0.9573,6555.59,0.15254,0.32112,527.18,527.18,ok,job-1470cc847d19
+M5,config family,turbovec,cpu,4bit,1,0.95,4bit_calibrated,0.9573,6555.59,0.15254,0.32112,527.18,527.18,ok,job-1470cc847d19
+M5,config family,turbovec,cpu,4bit,1,0.99,,,,,,,,below target,
+M5,config family,usearch,cpu,b1,1,0.9,,,,,,,,below target,
+M5,config family,usearch,cpu,b1,1,0.95,,,,,,,,below target,
+M5,config family,usearch,cpu,b1,1,0.99,,,,,,,,below target,
+M5,config family,usearch,cpu,f16,1,0.9,f16/ef=64,0.9305,4752.48,0.21042,0.29482,2048.0,2862.63,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f16,1,0.95,f16/ef=128,0.9605,2613.52,0.38263,0.49881,2048.0,2862.63,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f16,1,0.99,f16/ef=1024,0.993,309.26,3.23356,4.48961,2048.0,2862.63,ok,job-7ee7b02dc45f
+M5,config family,usearch,cpu,f32,1,0.9,f32/ef=64,0.9286,3385.77,0.29535,0.40134,4096.0,5546.98,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f32,1,0.95,f32/ef=128,0.9601,1952.97,0.51204,0.67911,4096.0,5546.98,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f32,1,0.99,f32/ef=1024,0.9939,233.18,4.28846,5.98684,4096.0,5546.98,ok,job-7ee7b02dc45f
+M5,config family,usearch,cpu,i8,1,0.9,i8/ef=128,0.901,5825.23,0.17167,0.24348,1024.0,1520.45,ok,job-f2a91971249a
+M5,config family,usearch,cpu,i8,1,0.95,,,,,,,,below target,
+M5,config family,usearch,cpu,i8,1,0.99,,,,,,,,below target,
+M5,config family,vpack,cpu,e8_2b,1,0.9,e8_2b/R=20,0.9907,683.29,1.4635,1.51194,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,cpu,e8_2b,1,0.95,e8_2b/R=20,0.9907,683.29,1.4635,1.51194,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,cpu,e8_2b,1,0.99,e8_2b/R=20,0.9907,683.29,1.4635,1.51194,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,cpu,gw1b_fwht,1,0.9,gw1b_fwht/q1/R=50,0.9354,5285.76,0.18919,0.2708,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,cpu,gw1b_fwht,1,0.95,gw1b_fwht/q1/R=100,0.9748,4384.75,0.22806,0.28716,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,cpu,gw1b_fwht,1,0.99,gw1b_fwht/q1/R=200,0.9922,3384.34,0.29548,0.33434,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,cpu,l5_r4,1,0.9,l5_r4/B2_4x2/none/4a/R=0,0.9186,390.76,2.55908,2.6712,356.0,356.04,ok,job-24bac67a7f2c
+M5,config family,vpack,cpu,l5_r4,1,0.95,l5_r4/B2_1x1/none/1a/R=20,0.9983,316.46,3.15992,3.63831,356.0,2404.04,ok,job-9fe592177ecc
+M5,config family,vpack,cpu,l5_r4,1,0.99,l5_r4/B2_1x1/none/1a/R=20,0.9983,316.46,3.15992,3.63831,356.0,2404.04,ok,job-9fe592177ecc
+M5,config family,vpack,cpu,pq4d_c16,1,0.9,pq4d_c16/R=20,0.9255,5306.8,0.18844,0.25265,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,cpu,pq4d_c16,1,0.95,pq4d_c16/R=50,0.9909,4728.12,0.2115,0.25823,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,cpu,pq4d_c16,1,0.99,pq4d_c16/R=50,0.9909,4728.12,0.2115,0.25823,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,metal,e8_2b,1,0.9,e8_2b/R=20,0.9907,1630.77,0.61321,0.65771,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,metal,e8_2b,1,0.95,e8_2b/R=20,0.9907,1630.77,0.61321,0.65771,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,metal,e8_2b,1,0.99,e8_2b/R=20,0.9907,1630.77,0.61321,0.65771,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,metal,gw1b_fwht,1,0.9,gw1b_fwht/q1/R=50,0.9354,2324.01,0.43029,0.48705,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,metal,gw1b_fwht,1,0.95,gw1b_fwht/q1/R=200,0.9922,2169.69,0.4609,0.51174,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,metal,gw1b_fwht,1,0.99,gw1b_fwht/q1/R=200,0.9922,2169.69,0.4609,0.51174,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,metal,l5_r4,1,0.9,l5_r4/B2_1x1/dg_65_75/4a/R=0,0.9185,1488.83,0.67167,0.76491,356.0,356.04,ok,job-0616ac670f08
+M5,config family,vpack,metal,l5_r4,1,0.95,l5_r4/B2_1x1/dg_65_75/4a/R=20,0.9992,1456.53,0.68656,0.76172,356.0,2404.04,ok,job-0616ac670f08
+M5,config family,vpack,metal,l5_r4,1,0.99,l5_r4/B2_1x1/dg_65_75/4a/R=20,0.9992,1456.53,0.68656,0.76172,356.0,2404.04,ok,job-0616ac670f08
+M5,config family,vpack,metal,pq4d_c16,1,0.9,pq4d_c16/R=20,0.9255,2082.07,0.48029,0.5312,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,metal,pq4d_c16,1,0.95,pq4d_c16/R=50,0.9909,2013.51,0.49665,0.53158,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,metal,pq4d_c16,1,0.99,pq4d_c16/R=50,0.9909,2013.51,0.49665,0.53158,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,engine,compact,cpu,all,1000,0.9,binary_int8+fp16/R=100/F16=50,0.9546,12556.96,0.07964,0.08619,128.0,3202.0,ok,job-0f50fa3a2716
+M5,engine,compact,cpu,all,1000,0.95,binary_int8+fp16/R=100/F16=50,0.9546,12556.96,0.07964,0.08619,128.0,3202.0,ok,job-0f50fa3a2716
+M5,engine,compact,cpu,all,1000,0.99,fp32/R=0,1.0,6386.76,0.15657,0.15773,4096.0,4096.0,ok,job-3942da5db408
+M5,engine,faiss,cpu,all,1000,0.9,PQ256x4fs/RefineR=20,0.9362,10502.4,0.09522,0.09523,128.0,4224.0,ok,job-26f974ce5a46
+M5,engine,faiss,cpu,all,1000,0.95,PQ256x4fs/RefineR=50,0.9932,9739.05,0.10268,0.10274,128.0,4224.0,ok,job-26f974ce5a46
+M5,engine,faiss,cpu,all,1000,0.99,PQ256x4fs/RefineR=50,0.9932,9739.05,0.10268,0.10274,128.0,4224.0,ok,job-26f974ce5a46
+M5,engine,ivfpq4d,cpu,all,1000,0.9,nl=128/np=16/rk=50,0.9222,31337.69,0.03191,0.03203,16.82,2212.06,ok,job-919739b060f8
+M5,engine,ivfpq4d,cpu,all,1000,0.95,nl=128/np=32/rk=50,0.957,18521.71,0.05399,0.05403,33.63,2212.06,ok,job-919739b060f8
+M5,engine,ivfpq4d,cpu,all,1000,0.99,nl=128/np=64/rk=200,0.9907,7866.22,0.12713,0.12747,67.27,2212.06,ok,job-919739b060f8
+M5,engine,rabitqlib,cpu,all,1000,0.9,SymqgIndex/ef=64,0.9352,47969.49,0.02085,0.02085,656.0,656.0,ok,job-5ca44e95dc5c
+M5,engine,rabitqlib,cpu,all,1000,0.95,SymqgIndex/ef=128,0.9649,25356.93,0.03944,0.03945,656.0,656.0,ok,job-5ca44e95dc5c
+M5,engine,rabitqlib,cpu,all,1000,0.99,SymqgIndex/ef=512,0.9928,7907.46,0.12646,0.12719,656.0,656.0,ok,job-be3594662ab1
+M5,engine,sqlite_vec,cpu,all,1000,0.9,int8,0.9952,16.76,59.66516,59.66933,1024.0,1024.0,ok,job-db8e7b69b528
+M5,engine,sqlite_vec,cpu,all,1000,0.95,int8,0.9952,16.76,59.66516,59.66933,1024.0,1024.0,ok,job-db8e7b69b528
+M5,engine,sqlite_vec,cpu,all,1000,0.99,int8,0.9952,16.76,59.66516,59.66933,1024.0,1024.0,ok,job-db8e7b69b528
+M5,engine,turbovec,cpu,all,1000,0.9,4bit_calibrated,0.9573,11275.38,0.08869,0.08884,527.18,527.18,ok,job-1470cc847d19
+M5,engine,turbovec,cpu,all,1000,0.95,4bit_calibrated,0.9573,11275.38,0.08869,0.08884,527.18,527.18,ok,job-1470cc847d19
+M5,engine,turbovec,cpu,all,1000,0.99,,,,,,,,below target,
+M5,engine,usearch,cpu,all,1000,0.9,i8/ef=128,0.901,21846.68,0.04577,0.04601,1024.0,1520.45,ok,job-f2a91971249a
+M5,engine,usearch,cpu,all,1000,0.95,f16/ef=128,0.9605,9290.16,0.10764,0.10776,2048.0,2862.63,ok,job-f2a91971249a
+M5,engine,usearch,cpu,all,1000,0.99,f16/ef=1024,0.993,1101.55,0.90782,0.91268,2048.0,2862.63,ok,job-7ee7b02dc45f
+M5,engine,vpack,cpu,all,1000,0.9,pq4d_c16/R=20,0.9255,12063.21,0.0829,0.08364,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,engine,vpack,cpu,all,1000,0.95,pq4d_c16/R=50,0.9909,11130.96,0.08984,0.09136,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,engine,vpack,cpu,all,1000,0.99,pq4d_c16/R=50,0.9909,11130.96,0.08984,0.09136,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,engine,vpack,metal,all,1000,0.9,gw1b_fwht/q1/R=50,0.9354,32333.51,0.03093,0.03134,130.0,2178.04,ok,job-cc69e620d9d3
+M5,engine,vpack,metal,all,1000,0.95,gw1b_fwht/q1/R=100,0.9748,28937.0,0.03456,0.0356,130.0,2178.04,ok,job-cc69e620d9d3
+M5,engine,vpack,metal,all,1000,0.99,gw1b_fwht/q1/R=200,0.9922,23584.03,0.0424,0.04284,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,compact,cpu,binary_int8,1000,0.9,binary_int8/R=100,0.9508,9512.26,0.10513,0.10518,128.0,1154.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_int8,1000,0.95,binary_int8/R=100,0.9508,9512.26,0.10513,0.10518,128.0,1154.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_int8,1000,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,binary_int8+fp16,1000,0.9,binary_int8+fp16/R=100/F16=50,0.9546,12556.96,0.07964,0.08619,128.0,3202.0,ok,job-0f50fa3a2716
+M5,config family,compact,cpu,binary_int8+fp16,1000,0.95,binary_int8+fp16/R=100/F16=50,0.9546,12556.96,0.07964,0.08619,128.0,3202.0,ok,job-0f50fa3a2716
+M5,config family,compact,cpu,binary_int8+fp16,1000,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,binary_nf4,1000,0.9,binary_nf4/R=50,0.9056,8678.64,0.11523,0.11551,128.0,642.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_nf4,1000,0.95,binary_nf4/R=200,0.9528,8503.2,0.1176,0.11842,128.0,642.0,ok,job-3942da5db408
+M5,config family,compact,cpu,binary_nf4,1000,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,fp16,1000,0.9,fp16/R=0,0.9999,5776.63,0.17311,0.1732,2048.0,2048.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp16,1000,0.95,fp16/R=0,0.9999,5776.63,0.17311,0.1732,2048.0,2048.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp16,1000,0.99,fp16/R=0,0.9999,5776.63,0.17311,0.1732,2048.0,2048.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp32,1000,0.9,fp32/R=0,1.0,6386.76,0.15657,0.15773,4096.0,4096.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp32,1000,0.95,fp32/R=0,1.0,6386.76,0.15657,0.15773,4096.0,4096.0,ok,job-3942da5db408
+M5,config family,compact,cpu,fp32,1000,0.99,fp32/R=0,1.0,6386.76,0.15657,0.15773,4096.0,4096.0,ok,job-3942da5db408
+M5,config family,compact,cpu,int8,1000,0.9,int8/R=0,0.994,2833.17,0.35296,0.40731,1026.0,1026.0,ok,job-3942da5db408
+M5,config family,compact,cpu,int8,1000,0.95,int8/R=0,0.994,2833.17,0.35296,0.40731,1026.0,1026.0,ok,job-3942da5db408
+M5,config family,compact,cpu,int8,1000,0.99,int8/R=0,0.994,2833.17,0.35296,0.40731,1026.0,1026.0,ok,job-3942da5db408
+M5,config family,compact,cpu,mrl_int8,1000,0.9,,,,,,,,below target,
+M5,config family,compact,cpu,mrl_int8,1000,0.95,,,,,,,,below target,
+M5,config family,compact,cpu,mrl_int8,1000,0.99,,,,,,,,below target,
+M5,config family,compact,cpu,nf4_vqtbl,1000,0.9,nf4_vqtbl/R=0,0.9577,3654.27,0.27365,0.27374,514.0,514.0,ok,job-3942da5db408
+M5,config family,compact,cpu,nf4_vqtbl,1000,0.95,nf4_vqtbl/R=0,0.9577,3654.27,0.27365,0.27374,514.0,514.0,ok,job-3942da5db408
+M5,config family,compact,cpu,nf4_vqtbl,1000,0.99,,,,,,,,below target,
+M5,config family,faiss,cpu,FlatIP,1000,0.9,FlatIP,1.0,5706.4,0.17524,0.18074,4096.0,4096.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,FlatIP,1000,0.95,FlatIP,1.0,5706.4,0.17524,0.18074,4096.0,4096.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,FlatIP,1000,0.99,FlatIP,1.0,5706.4,0.17524,0.18074,4096.0,4096.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,HNSW32,1000,0.9,HNSW32/ef=32,0.9371,9515.72,0.10509,0.10511,4352.0,4352.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,HNSW32,1000,0.95,HNSW32/ef=64,0.9705,5590.14,0.17889,0.17891,4352.0,4352.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,HNSW32,1000,0.99,HNSW32/ef=256,0.9946,1821.01,0.54915,0.54928,4352.0,4352.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,IVF128_PQ256x4fs,1000,0.9,,,,,,,,below target,
+M5,config family,faiss,cpu,IVF128_PQ256x4fs,1000,0.95,,,,,,,,below target,
+M5,config family,faiss,cpu,IVF128_PQ256x4fs,1000,0.99,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1000,0.9,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1000,0.95,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexIVFRaBitQFastScan_nl=128,1000,0.99,,,,,,,,below target,
+M5,config family,faiss,cpu,IndexRaBitQFastScan,1000,0.9,IndexRaBitQFastScan/RefineR=50,0.9758,6732.22,0.14854,0.14855,136.0,4232.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,IndexRaBitQFastScan,1000,0.95,IndexRaBitQFastScan/RefineR=50,0.9758,6732.22,0.14854,0.14855,136.0,4232.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,IndexRaBitQFastScan,1000,0.99,IndexRaBitQFastScan/RefineR=100,0.9938,6335.72,0.15784,0.15792,136.0,4232.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,PQ256x4fs,1000,0.9,PQ256x4fs/RefineR=20,0.9362,10502.4,0.09522,0.09523,128.0,4224.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,PQ256x4fs,1000,0.95,PQ256x4fs/RefineR=50,0.9932,9739.05,0.10268,0.10274,128.0,4224.0,ok,job-26f974ce5a46
+M5,config family,faiss,cpu,PQ256x4fs,1000,0.99,PQ256x4fs/RefineR=50,0.9932,9739.05,0.10268,0.10274,128.0,4224.0,ok,job-26f974ce5a46
+M5,config family,ivfpq4d,cpu,IVF-PQ4D,1000,0.9,nl=128/np=16/rk=50,0.9222,31337.69,0.03191,0.03203,16.82,2212.06,ok,job-919739b060f8
+M5,config family,ivfpq4d,cpu,IVF-PQ4D,1000,0.95,nl=128/np=32/rk=50,0.957,18521.71,0.05399,0.05403,33.63,2212.06,ok,job-919739b060f8
+M5,config family,ivfpq4d,cpu,IVF-PQ4D,1000,0.99,nl=128/np=64/rk=200,0.9907,7866.22,0.12713,0.12747,67.27,2212.06,ok,job-919739b060f8
+M5,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1000,0.9,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1000,0.95,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b1_nl=128,1000,0.99,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1000,0.9,IvfIndex_b4_nl=128/np=32,0.9218,6366.72,0.15707,0.15715,132.0,528.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1000,0.95,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b4_nl=128,1000,0.99,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1000,0.9,IvfIndex_b7_nl=128/np=16,0.9158,11595.26,0.08624,0.08635,114.0,912.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1000,0.95,IvfIndex_b7_nl=128/np=32,0.9575,6349.09,0.1575,0.15753,228.0,912.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,IvfIndex_b7_nl=128,1000,0.99,,,,,,,,below target,
+M5,config family,rabitqlib,cpu,SymqgIndex,1000,0.9,SymqgIndex/ef=64,0.9352,47969.49,0.02085,0.02085,656.0,656.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,SymqgIndex,1000,0.95,SymqgIndex/ef=128,0.9649,25356.93,0.03944,0.03945,656.0,656.0,ok,job-5ca44e95dc5c
+M5,config family,rabitqlib,cpu,SymqgIndex,1000,0.99,SymqgIndex/ef=512,0.9928,7907.46,0.12646,0.12719,656.0,656.0,ok,job-be3594662ab1
+M5,config family,sqlite_vec,cpu,bit,1000,0.9,,,,,,,,below target,
+M5,config family,sqlite_vec,cpu,bit,1000,0.95,,,,,,,,below target,
+M5,config family,sqlite_vec,cpu,bit,1000,0.99,,,,,,,,below target,
+M5,config family,sqlite_vec,cpu,float,1000,0.9,float,1.0,15.89,62.94004,62.98,4096.0,4096.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,float,1000,0.95,float,1.0,15.89,62.94004,62.98,4096.0,4096.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,float,1000,0.99,float,1.0,15.89,62.94004,62.98,4096.0,4096.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,int8,1000,0.9,int8,0.9952,16.76,59.66516,59.66933,1024.0,1024.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,int8,1000,0.95,int8,0.9952,16.76,59.66516,59.66933,1024.0,1024.0,ok,job-db8e7b69b528
+M5,config family,sqlite_vec,cpu,int8,1000,0.99,int8,0.9952,16.76,59.66516,59.66933,1024.0,1024.0,ok,job-db8e7b69b528
+M5,config family,turbovec,cpu,2bit,1000,0.9,,,,,,,,below target,
+M5,config family,turbovec,cpu,2bit,1000,0.95,,,,,,,,below target,
+M5,config family,turbovec,cpu,2bit,1000,0.99,,,,,,,,below target,
+M5,config family,turbovec,cpu,4bit,1000,0.9,4bit_calibrated,0.9573,11275.38,0.08869,0.08884,527.18,527.18,ok,job-1470cc847d19
+M5,config family,turbovec,cpu,4bit,1000,0.95,4bit_calibrated,0.9573,11275.38,0.08869,0.08884,527.18,527.18,ok,job-1470cc847d19
+M5,config family,turbovec,cpu,4bit,1000,0.99,,,,,,,,below target,
+M5,config family,usearch,cpu,b1,1000,0.9,,,,,,,,below target,
+M5,config family,usearch,cpu,b1,1000,0.95,,,,,,,,below target,
+M5,config family,usearch,cpu,b1,1000,0.99,,,,,,,,below target,
+M5,config family,usearch,cpu,f16,1000,0.9,f16/ef=64,0.9305,16211.5,0.06168,0.06175,2048.0,2862.63,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f16,1000,0.95,f16/ef=128,0.9605,9290.16,0.10764,0.10776,2048.0,2862.63,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f16,1000,0.99,f16/ef=1024,0.993,1101.55,0.90782,0.91268,2048.0,2862.63,ok,job-7ee7b02dc45f
+M5,config family,usearch,cpu,f32,1000,0.9,f32/ef=64,0.9286,9566.21,0.10453,0.10477,4096.0,5546.98,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f32,1000,0.95,f32/ef=128,0.9601,5571.67,0.17948,0.17955,4096.0,5546.98,ok,job-f2a91971249a
+M5,config family,usearch,cpu,f32,1000,0.99,f32/ef=1024,0.9939,800.8,1.24876,1.25131,4096.0,5546.98,ok,job-7ee7b02dc45f
+M5,config family,usearch,cpu,i8,1000,0.9,i8/ef=128,0.901,21846.68,0.04577,0.04601,1024.0,1520.45,ok,job-f2a91971249a
+M5,config family,usearch,cpu,i8,1000,0.95,,,,,,,,below target,
+M5,config family,usearch,cpu,i8,1000,0.99,,,,,,,,below target,
+M5,config family,vpack,cpu,e8_2b,1000,0.9,e8_2b/R=20,0.9907,842.74,1.1866,1.18754,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,cpu,e8_2b,1000,0.95,e8_2b/R=20,0.9907,842.74,1.1866,1.18754,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,cpu,e8_2b,1000,0.99,e8_2b/R=20,0.9907,842.74,1.1866,1.18754,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,cpu,gw1b_fwht,1000,0.9,gw1b_fwht/q1/R=50,0.9354,10661.97,0.09379,0.09838,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,cpu,gw1b_fwht,1000,0.95,gw1b_fwht/q1/R=100,0.9748,7962.11,0.12559,0.13149,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,cpu,gw1b_fwht,1000,0.99,gw1b_fwht/q1/R=200,0.9922,5588.32,0.17894,0.18202,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,cpu,l5_r4,1000,0.9,l5_r4/B2_1x1/none/1a/R=0,0.9168,576.69,1.73405,1.88698,356.0,356.04,ok,job-9fe592177ecc
+M5,config family,vpack,cpu,l5_r4,1000,0.95,l5_r4/B2_1x1/none/1a/R=20,0.9983,515.08,1.94144,1.94452,356.0,2404.04,ok,job-9fe592177ecc
+M5,config family,vpack,cpu,l5_r4,1000,0.99,l5_r4/B2_1x1/none/1a/R=20,0.9983,515.08,1.94144,1.94452,356.0,2404.04,ok,job-9fe592177ecc
+M5,config family,vpack,cpu,pq4d_c16,1000,0.9,pq4d_c16/R=20,0.9255,12063.21,0.0829,0.08364,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,cpu,pq4d_c16,1000,0.95,pq4d_c16/R=50,0.9909,11130.96,0.08984,0.09136,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,cpu,pq4d_c16,1000,0.99,pq4d_c16/R=50,0.9909,11130.96,0.08984,0.09136,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,metal,e8_2b,1000,0.9,e8_2b/R=20,0.9907,7685.07,0.13012,0.13081,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,metal,e8_2b,1000,0.95,e8_2b/R=20,0.9907,7685.07,0.13012,0.13081,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,metal,e8_2b,1000,0.99,e8_2b/R=20,0.9907,7685.07,0.13012,0.13081,260.0,2308.04,ok,job-8bf5513340a8
+M5,config family,vpack,metal,gw1b_fwht,1000,0.9,gw1b_fwht/q1/R=50,0.9354,32333.51,0.03093,0.03134,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,metal,gw1b_fwht,1000,0.95,gw1b_fwht/q1/R=100,0.9748,28937.0,0.03456,0.0356,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,metal,gw1b_fwht,1000,0.99,gw1b_fwht/q1/R=200,0.9922,23584.03,0.0424,0.04284,130.0,2178.04,ok,job-cc69e620d9d3
+M5,config family,vpack,metal,l5_r4,1000,0.9,l5_r4/B2_1x1/none/1a/R=0,0.9168,8185.44,0.12217,0.1226,356.0,356.04,ok,job-9fe592177ecc
+M5,config family,vpack,metal,l5_r4,1000,0.95,l5_r4/B2_1x1/none/4a/R=20,0.9987,8110.79,0.12329,0.12425,356.0,2404.04,ok,job-a56b72ad66b7
+M5,config family,vpack,metal,l5_r4,1000,0.99,l5_r4/B2_1x1/none/4a/R=20,0.9987,8110.79,0.12329,0.12425,356.0,2404.04,ok,job-a56b72ad66b7
+M5,config family,vpack,metal,pq4d_c16,1000,0.9,pq4d_c16/R=20,0.9255,10243.07,0.09763,0.09767,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,metal,pq4d_c16,1000,0.95,pq4d_c16/R=50,0.9909,10120.95,0.0988,0.09915,132.0,2180.04,ok,job-8a1d31c57bc7
+M5,config family,vpack,metal,pq4d_c16,1000,0.99,pq4d_c16/R=50,0.9909,10120.95,0.0988,0.09915,132.0,2180.04,ok,job-8a1d31c57bc7

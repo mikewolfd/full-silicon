@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+from decimal import Decimal
 import gzip
 import hashlib
 import html as _html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,6 +29,9 @@ ALLOWED_LEGALBENCH_SUBSETS: frozenset[str] = frozenset({"cuad", "contractnli", "
 FORBIDDEN_LONGEMBED_SUBSETS: frozenset[str] = frozenset({"summ_screen_fd"})
 ALLOWED_LONGEMBED_SUBSETS: frozenset[str] = frozenset({"2wikimqa", "passkey", "qmsum"})
 ALLOWED_REWARDBENCH2_SUBSETS: tuple[str, ...] = ("Factuality", "Precise IF", "Math", "Safety", "Focus")
+ALLOWED_CODING_LICENSES: frozenset[str] = frozenset(
+    {"apache-2.0", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "isc", "mit"}
+)
 
 # Official Larson et al. (EMNLP 2019) 10-domain x 15-intent CLINC150 hierarchy (+ "oos").
 CLINC150_DOMAINS: dict[str, tuple[str, ...]] = {
@@ -388,17 +393,21 @@ def read_arrow_ipc_rows(path: str | Path) -> list[dict[str, Any]]:
 
 def read_jsonl_rows(path: str | Path) -> list[dict[str, Any]]:
     """Read UTF-8 JSONL (or JSON list) records."""
+    return _read_jsonl_rows(path, json.loads)
+
+
+def _read_jsonl_rows(path: str | Path, decode: Callable[[str], Any]) -> list[dict[str, Any]]:
     text = Path(path).read_text(encoding="utf-8").strip()
     if not text:
         return []
     if text.startswith("["):
-        parsed = json.loads(text)
+        parsed = decode(text)
         return list(parsed) if isinstance(parsed, list) else []
     rows: list[dict[str, Any]] = []
     for line in text.splitlines():
         s = line.strip()
         if s:
-            rows.append(json.loads(s))
+            rows.append(decode(s))
     return rows
 
 
@@ -426,6 +435,8 @@ def download_pinned_file(
         raise ValueError("Refusing excluded LegalBench-RAG subset 'maud' (unverified upstream license)")
     if dataset_key == "longembed" and "summ_screen_fd" in fn_low:
         raise ValueError("Refusing excluded LongEmbed subset 'summ_screen_fd' (CC-BY-SA-4.0)")
+    if dataset_key in ("mbpp", "humaneval_plus"):
+        _require_allowed_coding_license(dataset_key, ds)
 
     base_cache = resolve_cache_dir(cache_dir)
     dest_root = base_cache / dataset_key
@@ -1261,9 +1272,207 @@ def load_livebench_reasoning(
     )
 
 
+_CODING_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _require_allowed_coding_license(dataset_key: str, ds: Mapping[str, Any]) -> None:
+    """Enforce permissive license allowlist for coding benchmarks before any network/file access."""
+    lic = str(ds.get("license") or "").strip().lower()
+    if lic not in ALLOWED_CODING_LICENSES:
+        raise ValueError(
+            f"Refusing coding dataset {dataset_key!r} with unapproved license {ds.get('license')!r}; "
+            f"allowed={sorted(ALLOWED_CODING_LICENSES)}"
+        )
+
+
+def _require_pinned_coding_file(dataset_key: str, ds: Mapping[str, Any], filename: str) -> None:
+    """Fail closed unless ``filename`` has a non-empty 64-char hex ``sha256`` in ``pinned_files``."""
+    pinned = ds.get("pinned_files")
+    meta = pinned.get(filename) if isinstance(pinned, Mapping) else None
+    sha = meta.get("sha256") if isinstance(meta, Mapping) else None
+    if not isinstance(sha, str) or _CODING_SHA256_RE.fullmatch(sha) is None:
+        raise ValueError(
+            f"Refusing unpinned coding dataset file {dataset_key!r}/{filename!r}: "
+            "missing valid 64-char hex sha256 in pinned_files"
+        )
+
+
+def _infer_python_entry_point(code: str) -> str:
+    m = re.search(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", code, re.M)
+    return m.group(1) if m else ""
+
+
+def load_mbpp(
+    *,
+    tier: str = "tier1",
+    max_items: int | None = None,
+    config: str = "sanitized",
+    split: str = "test",
+    include_challenge_tests: bool = False,
+    lock: Mapping[str, Any] | None = None,
+    lock_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Load commit-pinned ``google-research-datasets/mbpp`` (CC-BY-4.0) via direct Parquet."""
+    if config not in ("sanitized", "full"):
+        raise ValueError(f"Unsupported MBPP config={config!r}; expected 'sanitized' or 'full'")
+    if split not in ("test", "validation", "train", "prompt"):
+        raise ValueError(f"Unsupported MBPP split={split!r}; expected 'test', 'validation', 'train', or 'prompt'")
+    if lock is None:
+        lock, _ = load_lockfile(lock_path)
+    ds = lock["datasets"]["mbpp"]
+    if ds.get("gated", False):
+        raise PermissionError("Refusing gated dataset 'mbpp'")
+    _require_allowed_coding_license("mbpp", ds)
+
+    if config == "sanitized" and split == "test" and ds.get("files"):
+        filename = str(ds["files"][0])
+    else:
+        filename = f"{config}/{split}-00000-of-00001.parquet"
+    _require_pinned_coding_file("mbpp", ds, filename)
+    p = download_pinned_file(
+        "mbpp", filename, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
+    )
+    rows = read_jsonl_rows(p) if p.suffix == ".jsonl" else read_parquet_rows(p)
+    items: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        raw_tid = r.get("task_id")
+        tid = int(raw_tid) if raw_tid is not None else idx
+        prompt = str(r.get("prompt") if r.get("prompt") is not None else (r.get("text") or ""))
+        code = str(r.get("code") or "")
+        test_imports = [str(x) for x in (r.get("test_imports") or ())]
+        setup_parts = list(test_imports)
+        raw_setup = str(r.get("test_setup_code") or "").strip()
+        if raw_setup:
+            setup_parts.append(raw_setup)
+        test_list = [str(x) for x in (r.get("test_list") or ())]
+        tests = list(test_list)
+        if include_challenge_tests:
+            tests.extend(str(x) for x in (r.get("challenge_test_list") or ()))
+        items.append(
+            {
+                "id": str(tid),
+                "task_id": tid,
+                "benchmark": "mbpp",
+                "config": config,
+                "split": split,
+                "prompt": prompt,
+                "code": code,
+                "entry_point": _infer_python_entry_point(code),
+                "test_imports": test_imports,
+                "test_setup_code": "\n".join(setup_parts),
+                "test_list": test_list,
+                "tests": tests,
+            }
+        )
+    if max_items is not None:
+        target_n: int | None = int(max_items)
+    elif split == "test":
+        target_n = ds.get(tier, ds.get("tier1", {})).get("n")
+    else:
+        target_n = None
+    if target_n == 0:
+        return []
+    return stratified_sha256_sample(
+        items,
+        dataset_key=f"mbpp:{config}:{split}:{tier}",
+        id_fn=lambda r: r["id"],
+        total_n=target_n,
+    )
+
+
+def load_humaneval_plus(
+    *,
+    tier: str = "tier1",
+    max_items: int | None = None,
+    lock: Mapping[str, Any] | None = None,
+    lock_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Load commit-pinned ``evalplus/humanevalplus`` (Apache-2.0) via direct Parquet/JSONL."""
+    if lock is None:
+        lock, _ = load_lockfile(lock_path)
+    ds = lock["datasets"]["humaneval_plus"]
+    if ds.get("gated", False):
+        raise PermissionError("Refusing gated dataset 'humaneval_plus'")
+    _require_allowed_coding_license("humaneval_plus", ds)
+
+    files = ds.get("files") or ()
+    if not files:
+        raise ValueError("Refusing coding dataset 'humaneval_plus': missing files list in lockfile")
+    filename = str(files[0])
+    _require_pinned_coding_file("humaneval_plus", ds, filename)
+    p = download_pinned_file(
+        "humaneval_plus", filename, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
+    )
+    rows = read_jsonl_rows(p) if p.suffix == ".jsonl" else read_parquet_rows(p)
+    items: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        tid = str(r.get("task_id") or f"HumanEval/{idx}")
+        test_src = str(r.get("test") or "")
+        items.append(
+            {
+                "id": tid,
+                "task_id": tid,
+                "benchmark": "humaneval_plus",
+                "prompt": str(r.get("prompt") or ""),
+                "canonical_solution": str(r.get("canonical_solution") or ""),
+                "entry_point": str(r.get("entry_point") or ""),
+                "test": test_src,
+                "tests": test_src,
+            }
+        )
+    target_n = int(max_items) if max_items is not None else ds.get(tier, ds.get("tier1", {})).get("n")
+    if target_n == 0:
+        return []
+    return stratified_sha256_sample(
+        items,
+        dataset_key=f"humaneval_plus:{tier}",
+        id_fn=lambda r: r["id"],
+        total_n=target_n,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Category 4 Loaders: LiquidAI, BFCL v3, JSONSchemaBench, ExtractBench
 # ---------------------------------------------------------------------------
+
+
+def _source_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: row[k] for k in ("source_id", "document_id", "template_id") if k in row}
+
+
+def _reference_json(raw: str) -> tuple[Any, bool]:
+    """Decode public scorer values and detect decimals lost by the float round trip."""
+    rounded = False
+
+    def number(token: str) -> float:
+        nonlocal rounded
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite reference number")
+        if Decimal(str(value)) != Decimal(token):
+            rounded = True
+        return value
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate reference JSON key")
+        return obj
+
+    data = json.loads(raw, object_pairs_hook=unique, parse_float=number, parse_constant=number)
+    return data, rounded
+
+
+def _bfcl_answer_json(raw: str) -> Any:
+    # BFCL's argument matcher consumes decoded numeric candidates only.
+    data, rounded = _reference_json(raw)
+    if rounded:
+        raise ValueError("BFCL reference would lose decimal precision")
+    return data
 
 
 def load_liquidai_extraction(
@@ -1292,7 +1501,9 @@ def load_liquidai_extraction(
             raw_schema = r.get("schema")
             raw_ext = r.get("extraction")
             schema_obj = json.loads(raw_schema) if isinstance(raw_schema, str) else raw_schema
-            ext_obj = json.loads(raw_ext) if isinstance(raw_ext, str) else raw_ext
+            ext_obj, rounded = _reference_json(raw_ext) if isinstance(raw_ext, str) else (raw_ext, False)
+            if not isinstance(ext_obj, dict):
+                raise ValueError("expected LiquidAI reference object")
             recs.append(
                 {
                     "id": str(r.get("id") or f"{split_name}:{idx}"),
@@ -1302,6 +1513,9 @@ def load_liquidai_extraction(
                     "document": str(r.get("document") or ""),
                     "schema": schema_obj,
                     "extraction": ext_obj,
+                    # Keep ordinary case hashes stable. Bind the original text if float decoding lost digits.
+                    **({"extraction_json": raw_ext} if rounded else {}),
+                    **_source_fields(r),
                 }
             )
         return stratified_sha256_sample(
@@ -1351,8 +1565,12 @@ def load_bfcl_v3(
             p_a = download_pinned_file(
                 "bfcl_v3", spec["answers"], lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
             )
-            for a_row in read_jsonl_rows(p_a):
-                ans_map[str(a_row["id"])] = a_row.get("ground_truth")
+            for a_row in _read_jsonl_rows(p_a, _bfcl_answer_json):
+                answer_id = str(a_row["id"])
+                truth = a_row.get("ground_truth")
+                if answer_id in ans_map or not isinstance(truth, list) or not truth:
+                    raise ValueError(f"duplicate or invalid BFCL reference for {answer_id}")
+                ans_map[answer_id] = truth
 
         is_irrel = sp_name == "irrelevance"
         sp_items: list[dict[str, Any]] = []
@@ -1366,6 +1584,7 @@ def load_bfcl_v3(
                     "functions": r.get("function") or [],
                     "ground_truth": [] if is_irrel else (ans_map.get(rid) or []),
                     "is_irrelevance": is_irrel,
+                    **_source_fields(r),
                 }
             )
         out.extend(
@@ -2735,6 +2954,7 @@ def stage_tier_datasets(
 
 
 __all__ = [
+    "ALLOWED_CODING_LICENSES",
     "ALLOWED_LEGALBENCH_SUBSETS",
     "ALLOWED_LONGEMBED_SUBSETS",
     "ALLOWED_REWARDBENCH2_SUBSETS",
@@ -2760,6 +2980,7 @@ __all__ = [
     "load_doclaynet_gov",
     "load_extractbench",
     "load_fintabnet_otsl",
+    "load_humaneval_plus",
     "load_ifbench_test",
     "load_ifeval",
     "load_jsonschemabench",
@@ -2769,6 +2990,7 @@ __all__ = [
     "load_lockfile",
     "load_longembed_subset",
     "load_math_500",
+    "load_mbpp",
     "load_mmlu_redux",
     "load_nanobeir_subset",
     "load_olmocr_bench",

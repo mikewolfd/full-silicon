@@ -15,11 +15,11 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from fast_shared.kv_quant import SpecBucketedLinearGroup
 from fast_shared.l5_io import (
     L5_MANIFEST_FILENAME,
     L5_MANIFEST_FORMAT_VERSION,
     L5LayerManifest,
-    build_l5_bucketed_linear_group,
     concat_compatible_l5_linears,
     discover_l5_layer_files,
     discover_l5_layer_projections,
@@ -332,10 +332,10 @@ def test_l5_q_proj_split_interleave_and_bucketed_group_zero_ulp() -> None:
     k_base.bias = mx.array(rng.standard_normal((32,)) * 0.02, dtype=mx.bfloat16)
     l5_k = L5Linear.from_linear(k_base, box_bits=4, input_transform="fwht64")
 
-    grp_fused = build_l5_bucketed_linear_group(
+    grp_fused = SpecBucketedLinearGroup(
         [("q", l5_q), ("k", l5_k), ("gate", l5_g)], enable_fusion=True
     )
-    grp_sep = build_l5_bucketed_linear_group(
+    grp_sep = SpecBucketedLinearGroup(
         [("q", l5_q), ("k", l5_k), ("gate", l5_g)], enable_fusion=False
     )
     assert grp_fused.num_gemms == 1
@@ -353,7 +353,7 @@ def test_l5_q_proj_split_interleave_and_bucketed_group_zero_ulp() -> None:
     v_base.bias = mx.array(rng.standard_normal((32,)) * 0.02, dtype=mx.bfloat16)
     l5_v_r3 = L5Linear.from_linear(v_base, box_bits=3, input_transform="fwht64")
 
-    grp_het = build_l5_bucketed_linear_group(
+    grp_het = SpecBucketedLinearGroup(
         [("q", l5_q), ("k", l5_k), ("v", l5_v_r3), ("raw", v_base)], enable_fusion=True
     )
     assert grp_het.num_gemms == 3  # (q+k R4), (v R3), (raw Linear)

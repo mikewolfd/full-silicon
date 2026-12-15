@@ -29,12 +29,27 @@ from typing import Any
 
 import mlx.core as mx
 
+_HEADER_QX_INT8 = """#include <metal_stdlib>
+#pragma clang fp reassociate(off)
+using namespace metal;
+
+inline half2 _mppi_ld_h2(const device half* p) { return *reinterpret_cast<const device half2*>(p); }
+inline half2 _mppi_ld_h2(const constant half* p) { return *reinterpret_cast<const constant half2*>(p); }
+inline ushort2 _mppi_ld_u16x2(const device bfloat* p) { return *reinterpret_cast<const device ushort2*>(p); }
+inline ushort2 _mppi_ld_u16x2(const constant bfloat* p) { return *reinterpret_cast<const constant ushort2*>(p); }
+"""
+
 HEADER_MPP_INT8 = """#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #pragma clang fp reassociate(off)
 using namespace metal;
 using namespace mpp::tensor_ops;
+
+inline float2 _mppi_ld_f2(const device uint* p, size_t idx) { return reinterpret_cast<const device float2*>(p)[idx]; }
+inline float2 _mppi_ld_f2(const constant uint* p, size_t idx) { return reinterpret_cast<const constant float2*>(p)[idx]; }
+inline uint4 _mppi_ld_u4(const device uint* p, uint idx) { return reinterpret_cast<const device uint4*>(p)[idx]; }
+inline uint4 _mppi_ld_u4(const constant uint* p, uint idx) { return reinterpret_cast<const constant uint4*>(p)[idx]; }
 """
 
 _APPLE10_NAX_CACHE: bool | None = None
@@ -179,14 +194,12 @@ def _get_qx_kernel(k: int, in_dtype_name: str = "bf16") -> tuple[Any, int]:
     gptg = 4 if ng >= 4 else 1
     if in_dtype_name == "f16":
         load_stmt = """
-    const device half2* xr2 = reinterpret_cast<const device half2*>(x + (size_t)m * {k}u + g * 64u);
-    half2 hv = xr2[lane];
+    half2 hv = _mppi_ld_h2(x + (size_t)m * {k}u + g * 64u + lane * 2u);
     bool nf = ((as_type<ushort>(hv[0]) & 0x7c00u) == 0x7c00u) || ((as_type<ushort>(hv[1]) & 0x7c00u) == 0x7c00u);
     float f0 = float(hv[0]), f1 = float(hv[1]);""".format(k=k)
     else:
         load_stmt = """
-    const device ushort2* xr2 = reinterpret_cast<const device ushort2*>(x + (size_t)m * {k}u + g * 64u);
-    bfloat2 bf = as_type<bfloat2>(xr2[lane]);
+    bfloat2 bf = as_type<bfloat2>(_mppi_ld_u16x2(x + (size_t)m * {k}u + g * 64u + lane * 2u));
     bool nf = ((as_type<ushort>(bf[0]) & 0x7f80u) == 0x7f80u) || ((as_type<ushort>(bf[1]) & 0x7f80u) == 0x7f80u);
     float f0 = float(bf[0]), f1 = float(bf[1]);""".format(k=k)
     src = f"""
@@ -202,8 +215,8 @@ def _get_qx_kernel(k: int, in_dtype_name: str = "bf16") -> tuple[Any, int]:
     float amax = simd_max(max(abs(f0), abs(f1)));
     float sc = (amax > 0x1p-100f) ? metal::precise::divide(amax, 127.0f) : 0.0f;
     float inv = (sc != 0.0f) ? metal::precise::divide(1.0f, sc) : 0.0f;
-    int q0 = int(clamp(rint(f0 * inv), -127.0f, 127.0f));
-    int q1 = int(clamp(rint(f1 * inv), -127.0f, 127.0f));
+    int q0 = int(clamp(metal::precise::rint(f0 * inv), -127.0f, 127.0f));
+    int q1 = int(clamp(metal::precise::rint(f1 * inv), -127.0f, 127.0f));
     int qsum = simd_sum(q0 + q1);
     uint pair = (uint(uint8_t(int8_t(q0)))) | (uint(uint8_t(int8_t(q1))) << 8u);
     uint other = simd_shuffle_xor(pair, 1u);
@@ -224,6 +237,7 @@ def _get_qx_kernel(k: int, in_dtype_name: str = "bf16") -> tuple[Any, int]:
         f"mpp_qx_i8_k64_{in_dtype_name}_{k}",
         ["x"],
         ["x_q", "x_meta"],
+        header=_HEADER_QX_INT8,
         source=src,
     )
     _QX_KERNELS[key] = (kern, gptg)
@@ -331,45 +345,72 @@ def _get_gemm_kernel(
             uint r0 = tid >> 2, c0 = tid & 3u;
             uint r1 = (tid + 128u) >> 2, c1 = (tid + 128u) & 3u;
             uint gn0 = n0 + r0, gn1 = n0 + r1;
-            uint4 v0 = ((int)gn0 < N) ? reinterpret_cast<const device uint4*>(wq + (size_t)gn0 * (size_t)(K >> 2) + (size_t)({g_idx} * 16u))[c0] : uint4(0u);
-            uint4 v1 = ((int)gn1 < N) ? reinterpret_cast<const device uint4*>(wq + (size_t)gn1 * (size_t)(K >> 2) + (size_t)({g_idx} * 16u))[c1] : uint4(0u);
+            uint4 v0 = ((int)gn0 < N) ? _mppi_ld_u4(wq + (size_t)gn0 * (size_t)(K >> 2) + (size_t)({g_idx} * 16u), c0) : uint4(0u);
+            uint4 v1 = ((int)gn1 < N) ? _mppi_ld_u4(wq + (size_t)gn1 * (size_t)(K >> 2) + (size_t)({g_idx} * 16u), c1) : uint4(0u);
             {buf_ptr}[tid] = v0 ^ uint4(0x80808080u);
             {buf_ptr}[tid + 128u] = v1 ^ uint4(0x80808080u);
         }}"""
             tg_ten = "auto ws = tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline>(reinterpret_cast<threadgroup int8_t*>(cur_w), dextents<int, 2>{64, TN}, array<int, 2>{1, 64});"
             ws0_expr = "tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline>(reinterpret_cast<threadgroup int8_t*>(tg_w[0]), dextents<int, 2>{64, TN}, array<int, 2>{1, 64})"
+            const_dot_body = """
+                int dot = 0;
+                for (int kk = 0; kk < 16; ++kk) {
+                    uint wword = wq[(size_t)gn * (size_t)(K >> 2) + (size_t)g * 16u + (uint)kk] ^ 0x80808080u;
+                    int x0 = int(x_q[(size_t)gm * (size_t)K + (size_t)g * 64u + (uint)kk * 4u + 0u]);
+                    int x1 = int(x_q[(size_t)gm * (size_t)K + (size_t)g * 64u + (uint)kk * 4u + 1u]);
+                    int x2 = int(x_q[(size_t)gm * (size_t)K + (size_t)g * 64u + (uint)kk * 4u + 2u]);
+                    int x3 = int(x_q[(size_t)gm * (size_t)K + (size_t)g * 64u + (uint)kk * 4u + 3u]);
+                    dot += x0 * int(int8_t(wword & 0xFFu))
+                         + x1 * int(int8_t((wword >> 8) & 0xFFu))
+                         + x2 * int(int8_t((wword >> 16) & 0xFFu))
+                         + x3 * int(int8_t((wword >> 24) & 0xFFu));
+                }"""
         else:
             w_tg_decl = "threadgroup uint4 tg_w[2][64 * 2];"
             load_w = """
         {{
             uint r0 = tid >> 1, c0 = tid & 1u;
             uint gn0 = n0 + r0;
-            uint4 v0 = ((int)gn0 < N) ? reinterpret_cast<const device uint4*>(wq + (size_t)gn0 * (size_t)(K >> 3) + (size_t)({g_idx} * 8u))[c0] : uint4(0u);
+            uint4 v0 = ((int)gn0 < N) ? _mppi_ld_u4(wq + (size_t)gn0 * (size_t)(K >> 3) + (size_t)({g_idx} * 8u), c0) : uint4(0u);
             {buf_ptr}[tid] = v0 ^ uint4(0x88888888u);
         }}"""
             tg_ten = "auto ws = tensor<threadgroup metal::int4b_format, dextents<int, 2>, tensor_inline>(reinterpret_cast<threadgroup uchar*>(cur_w), dextents<int, 2>{64, TN}, array<int, 2>{1, 64});"
             ws0_expr = "tensor<threadgroup metal::int4b_format, dextents<int, 2>, tensor_inline>(reinterpret_cast<threadgroup uchar*>(tg_w[0]), dextents<int, 2>{64, TN}, array<int, 2>{1, 64})"
+            const_dot_body = """
+                int dot = 0;
+                for (int kk = 0; kk < 8; ++kk) {
+                    uint wword = wq[(size_t)gn * (size_t)(K >> 3) + (size_t)g * 8u + (uint)kk] ^ 0x88888888u;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        int nib = int((wword >> (s * 4u)) & 0xFu);
+                        if (nib >= 8) nib -= 16;
+                        int xv = int(x_q[(size_t)gm * (size_t)K + (size_t)g * 64u + (uint)kk * 8u + s]);
+                        dot += xv * nib;
+                    }
+                }"""
         input_names = ["x_q", "x_meta", "wq", "w_meta"] + (["bias"] if has_bias else [])
-        src = f"""
+        bias_tpl = ", typename PtrB" if has_bias else ""
+        bias_param = ", PtrB bias" if has_bias else ""
+        bias_arg = ", bias" if has_bias else ""
+        bias_tg_param = ", threadgroup float* tg_bias" if has_bias else ""
+        bias_tg_arg = ", tg_bias" if has_bias else ""
+        bias_const_add = " + float(bias[gn])" if has_bias else ""
+        fn_tag = f"w{bits}_{out_dtype_name}_{k}_{n}_{tm}x{tn}_{sgs}_{int(has_bias)}"
+        w_tg_elems = 64 * 4 if bits == 8 else 64 * 2
+        hdr = HEADER_MPP_INT8 + f"""
+template <typename PtrXM, typename PtrWQ, typename PtrWM{bias_tpl}>
+inline void _mppi_i5a_{fn_tag}(
+    const device int8_t* x_q,
+    PtrXM x_meta,
+    PtrWQ wq,
+    PtrWM w_meta{bias_param},
+    device {out_metal_t}* out,
+    threadgroup float2 (*tg_xm)[{tm}],
+    threadgroup uint (*tg_wm)[{tn}],
+    threadgroup uint4 (*tg_w)[{w_tg_elems}],
+    threadgroup uint* tg_nf{bias_tg_param},
+    int M, uint m0, uint n0, uint tid
+) {{
     constexpr int K = {k}, N = {n}, NG = {ng}, TM = {tm}, TN = {tn};
-    int M = (int)x_q_shape[0];
-    uint n_tiles = (uint)((N + TN - 1) / TN);
-    uint m_tiles = (uint)((M + TM - 1) / TM);
-    uint tg_x = threadgroup_position_in_grid.x;
-    uint tg_y = threadgroup_position_in_grid.y;
-    uint band = tg_x / 16u;
-    uint band_w = min(16u, n_tiles - band * 16u);
-    uint lin_in_band = (tg_x % 16u) * m_tiles + tg_y;
-    uint n0 = (band * 16u + (lin_in_band % band_w)) * TN;
-    uint m0 = (lin_in_band / band_w) * TM;
-    if ((int)m0 >= M || (int)n0 >= N) return;
-
-    threadgroup float2 tg_xm[2][TM];
-    threadgroup uint tg_wm[2][TN];
-    {w_tg_decl}
-    threadgroup uint tg_nf[TM];
-    {bias_tg}
-    uint tid = thread_index_in_threadgroup;
     if (tid < (uint)TM) {{
         tg_nf[tid] = 0u;
     }}
@@ -396,12 +437,11 @@ def _get_gemm_kernel(
             nl[i] = -1;
         }}
     }}
-    const device float2* x_meta2 = reinterpret_cast<const device float2*>(x_meta);
     int buf = 0;
     {load_w.format(g_idx='0u', buf_ptr='tg_w[0]')}
     if (tid < (uint)TM) {{
         int gm = (int)m0 + (int)tid;
-        float2 xm_t = (gm < M) ? x_meta2[(size_t)gm] : float2(0.0f, 0.0f);
+        float2 xm_t = (gm < M) ? _mppi_ld_f2(x_meta, (size_t)gm) : float2(0.0f, 0.0f);
         tg_xm[0][tid] = xm_t;
         if ((as_type<uint>(xm_t.x) & 0x7f800000u) == 0x7f800000u) {{
             tg_nf[tid] = 1u;
@@ -420,7 +460,7 @@ def _get_gemm_kernel(
             {load_w.format(g_idx='(uint)next_g', buf_ptr='tg_w[nbuf]')}
             if (tid < (uint)TM) {{
                 int gm = (int)m0 + (int)tid;
-                float2 xm_t = (gm < M) ? x_meta2[(size_t)next_g * (size_t)M + gm] : float2(0.0f, 0.0f);
+                float2 xm_t = (gm < M) ? _mppi_ld_f2(x_meta, (size_t)next_g * (size_t)M + gm) : float2(0.0f, 0.0f);
                 tg_xm[nbuf][tid] = xm_t;
                 if ((as_type<uint>(xm_t.x) & 0x7f800000u) == 0x7f800000u) {{
                     tg_nf[tid] = 1u;
@@ -476,31 +516,51 @@ def _get_gemm_kernel(
             }}
         }}
     }}
-    """
-        kern = mx.fast.metal_kernel(
-            f"mpp_w{bits}a8_i5a_gemm_{out_dtype_name}_{k}_{n}_{tm}x{tn}_{sgs}{'_b' if has_bias else ''}",
-            input_names,
-            ["out"],
-            header=HEADER_MPP_INT8,
-            source=src,
-        )
-        _GEMM_KERNELS[key] = kern
-        return kern
+}}
 
-    if bits == 8:
-        w_arg = "w_i8"
-        right_decl = "device int8_t* wp = const_cast<device int8_t*>(w_i8);"
-        right_tensor = "auto W_t = tensor(wp, dextents<int, 2>{K, N}, array<int, 2>{1, K});"
-    else:
-        w_arg = "w_i4"
-        right_decl = "device uchar* wp = const_cast<device uchar*>(reinterpret_cast<const device uchar*>(w_i4));"
-        right_tensor = (
-            "auto W_t = tensor<device metal::int4b_format, dextents<int, 2>, tensor_inline>"
-            "(wp, dextents<int, 2>{K, N}, array<int, 2>{1, K});"
-        )
-    input_names = ["x_q", "x_meta", w_arg, "w_meta"] + (["bias"] if has_bias else [])
-    src = f"""
+template <typename PtrXM, typename PtrWQ, typename PtrWM{bias_tpl}>
+inline void _mppi_i5a_{fn_tag}(
+    const constant int8_t* x_q,
+    PtrXM x_meta,
+    PtrWQ wq,
+    PtrWM w_meta{bias_param},
+    device {out_metal_t}* out,
+    threadgroup float2 (*tg_xm)[{tm}],
+    threadgroup uint (*tg_wm)[{tn}],
+    threadgroup uint4 (*tg_w)[{w_tg_elems}],
+    threadgroup uint* tg_nf{bias_tg_param},
+    int M, uint m0, uint n0, uint tid
+) {{
     constexpr int K = {k}, N = {n}, NG = {ng}, TM = {tm}, TN = {tn};
+    (void)tg_xm; (void)tg_wm; (void)tg_w; (void)tg_nf;
+    {"(void)tg_bias;" if has_bias else ""}
+    for (uint idx = tid; idx < (uint)(TM * TN); idx += (uint)({sgs} * 32)) {{
+        uint rm = idx / (uint)TN;
+        uint rn = idx % (uint)TN;
+        int gm = (int)m0 + (int)rm;
+        int gn = (int)n0 + (int)rn;
+        if (gm < M && gn < N) {{
+            float acc = 0.0f;
+            bool nf = false;
+            for (int g = 0; g < NG; ++g) {{
+                float2 xm = _mppi_ld_f2(x_meta, (size_t)g * (size_t)M + (size_t)gm);
+                if ((as_type<uint>(xm.x) & 0x7f800000u) == 0x7f800000u) nf = true;
+                uint wu = w_meta[(size_t)g * (size_t)N + (size_t)gn];
+                float ws_v = float(as_type<bfloat>(ushort(wu & 0xFFFFu)));
+                float bq_v = float(as_type<bfloat>(ushort(wu >> 16)));
+                float wb_v = fma({w_offset_f}, ws_v, bq_v);
+                {const_dot_body}
+                acc = fma(float(dot), xm.x * ws_v, fma(xm.y, wb_v, acc));
+            }}
+            out[(size_t)gm * (size_t)N + (size_t)gn] = nf
+                ? as_type<{out_metal_t}>(ushort({out_nan_bits}))
+                : {out_metal_t}(acc{bias_const_add});
+        }}
+    }}
+}}
+"""
+        src = f"""
+    constexpr int N = {n}, TM = {tm}, TN = {tn};
     int M = (int)x_q_shape[0];
     uint n_tiles = (uint)((N + TN - 1) / TN);
     uint m_tiles = (uint)((M + TM - 1) / TM);
@@ -513,11 +573,75 @@ def _get_gemm_kernel(
     uint m0 = (lin_in_band / band_w) * TM;
     if ((int)m0 >= M || (int)n0 >= N) return;
 
-    threadgroup float2 tg_xm[TM];
-    threadgroup uint tg_wm[TN];
+    threadgroup float2 tg_xm[2][TM];
+    threadgroup uint tg_wm[2][TN];
+    {w_tg_decl}
     threadgroup uint tg_nf[TM];
     {bias_tg}
     uint tid = thread_index_in_threadgroup;
+    _mppi_i5a_{fn_tag}(x_q, x_meta, wq, w_meta{bias_arg}, out, tg_xm, tg_wm, tg_w, tg_nf{bias_tg_arg}, M, m0, n0, tid);
+    """
+        kern = mx.fast.metal_kernel(
+            f"mpp_w{bits}a8_i5a_gemm_{out_dtype_name}_{k}_{n}_{tm}x{tn}_{sgs}{'_b' if has_bias else ''}",
+            input_names,
+            ["out"],
+            header=hdr,
+            source=src,
+        )
+        _GEMM_KERNELS[key] = kern
+        return kern
+
+    if bits == 8:
+        w_arg = "w_i8"
+        w_dev_t = "const device int8_t*"
+        right_decl = "device int8_t* wp = const_cast<device int8_t*>(w_i8);"
+        right_tensor = "auto W_t = tensor(wp, dextents<int, 2>{K, N}, array<int, 2>{1, K});"
+        packed_const_dot = """
+                int dot = 0;
+                for (int kk = 0; kk < 64; ++kk) {
+                    dot += int(x_q[(size_t)gm * (size_t)K + (size_t)g * 64u + (uint)kk])
+                         * int(w_i8[(size_t)gn * (size_t)K + (size_t)g * 64u + (uint)kk]);
+                }"""
+    else:
+        w_arg = "w_i4"
+        w_dev_t = "const device uint*"
+        right_decl = "device uchar* wp = const_cast<device uchar*>(reinterpret_cast<const device uchar*>(w_i4));"
+        right_tensor = (
+            "auto W_t = tensor<device metal::int4b_format, dextents<int, 2>, tensor_inline>"
+            "(wp, dextents<int, 2>{K, N}, array<int, 2>{1, K});"
+        )
+        packed_const_dot = """
+                int dot = 0;
+                for (int kk = 0; kk < 8; ++kk) {
+                    uint wword = w_i4[(size_t)gn * (size_t)(K >> 3) + (size_t)g * 8u + (uint)kk];
+                    for (uint s = 0u; s < 8u; ++s) {
+                        int nib = int((wword >> (s * 4u)) & 0xFu);
+                        if (nib >= 8) nib -= 16;
+                        dot += int(x_q[(size_t)gm * (size_t)K + (size_t)g * 64u + (uint)kk * 8u + s]) * nib;
+                    }
+                }"""
+    input_names = ["x_q", "x_meta", w_arg, "w_meta"] + (["bias"] if has_bias else [])
+    bias_tpl = ", typename PtrB" if has_bias else ""
+    bias_param = ", PtrB bias" if has_bias else ""
+    bias_arg = ", bias" if has_bias else ""
+    bias_tg_param = ", threadgroup float* tg_bias" if has_bias else ""
+    bias_tg_arg = ", tg_bias" if has_bias else ""
+    bias_const_add = " + float(bias[gn])" if has_bias else ""
+    fn_tag = f"pk_w{bits}_{out_dtype_name}_{k}_{n}_{tm}x{tn}_{sgs}_{int(has_bias)}"
+    hdr = HEADER_MPP_INT8 + f"""
+template <typename PtrXM, typename PtrWM{bias_tpl}>
+inline void _mppi_{fn_tag}_dev(
+    const device int8_t* x_q,
+    PtrXM x_meta,
+    {w_dev_t} {w_arg},
+    PtrWM w_meta{bias_param},
+    device {out_metal_t}* out,
+    threadgroup float2* tg_xm,
+    threadgroup uint* tg_wm,
+    threadgroup uint* tg_nf{bias_tg_param},
+    int M, uint m0, uint n0, uint tid
+) {{
+    constexpr int K = {k}, N = {n}, NG = {ng}, TM = {tm}, TN = {tn};
     if (tid < (uint)TM) {{
         tg_nf[tid] = 0u;
     }}
@@ -546,11 +670,10 @@ def _get_gemm_kernel(
             nl[i] = -1;
         }}
     }}
-    const device float2* x_meta2 = reinterpret_cast<const device float2*>(x_meta);
     for (int g = 0; g < NG; ++g) {{
         if (tid < (uint)TM) {{
             int gm = (int)m0 + (int)tid;
-            float2 xm_t = (gm < M) ? x_meta2[(size_t)g * (size_t)M + gm] : float2(0.0f, 0.0f);
+            float2 xm_t = (gm < M) ? _mppi_ld_f2(x_meta, (size_t)g * (size_t)M + gm) : float2(0.0f, 0.0f);
             tg_xm[tid] = xm_t;
             if ((as_type<uint>(xm_t.x) & 0x7f800000u) == 0x7f800000u) {{
                 tg_nf[tid] = 1u;
@@ -604,12 +727,92 @@ def _get_gemm_kernel(
             }}
         }}
     }}
+}}
+
+template <typename PtrX, typename PtrXM, typename PtrW, typename PtrWM{bias_tpl}>
+inline void _mppi_{fn_tag}_fb(
+    PtrX x_q,
+    PtrXM x_meta,
+    PtrW {w_arg},
+    PtrWM w_meta{bias_param},
+    device {out_metal_t}* out,
+    threadgroup float2* tg_xm,
+    threadgroup uint* tg_wm,
+    threadgroup uint* tg_nf{bias_tg_param},
+    int M, uint m0, uint n0, uint tid
+) {{
+    constexpr int K = {k}, N = {n}, NG = {ng}, TM = {tm}, TN = {tn};
+    (void)tg_xm; (void)tg_wm; (void)tg_nf;
+    {"(void)tg_bias;" if has_bias else ""}
+    for (uint idx = tid; idx < (uint)(TM * TN); idx += (uint)({sgs} * 32)) {{
+        uint rm = idx / (uint)TN;
+        uint rn = idx % (uint)TN;
+        int gm = (int)m0 + (int)rm;
+        int gn = (int)n0 + (int)rn;
+        if (gm < M && gn < N) {{
+            float acc = 0.0f;
+            bool nf = false;
+            for (int g = 0; g < NG; ++g) {{
+                float2 xm = _mppi_ld_f2(x_meta, (size_t)g * (size_t)M + (size_t)gm);
+                if ((as_type<uint>(xm.x) & 0x7f800000u) == 0x7f800000u) nf = true;
+                uint wu = w_meta[(size_t)g * (size_t)N + (size_t)gn];
+                float ws_v = float(as_type<bfloat>(ushort(wu & 0xFFFFu)));
+                float bq_v = float(as_type<bfloat>(ushort(wu >> 16)));
+                float wb_v = fma({w_offset_f}, ws_v, bq_v);
+                {packed_const_dot}
+                acc = fma(float(dot), xm.x * ws_v, fma(xm.y, wb_v, acc));
+            }}
+            out[(size_t)gm * (size_t)N + (size_t)gn] = nf
+                ? as_type<{out_metal_t}>(ushort({out_nan_bits}))
+                : {out_metal_t}(acc{bias_const_add});
+        }}
+    }}
+}}
+
+template <typename PtrXM, typename PtrWM{bias_tpl}>
+inline void _mppi_{fn_tag}_dispatch(
+    const device int8_t* x_q, PtrXM x_meta, {w_dev_t} {w_arg}, PtrWM w_meta{bias_param},
+    device {out_metal_t}* out, threadgroup float2* tg_xm, threadgroup uint* tg_wm, threadgroup uint* tg_nf{bias_tg_param},
+    int M, uint m0, uint n0, uint tid
+) {{
+    _mppi_{fn_tag}_dev(x_q, x_meta, {w_arg}, w_meta{bias_arg}, out, tg_xm, tg_wm, tg_nf{bias_tg_arg}, M, m0, n0, tid);
+}}
+
+template <typename PtrX, typename PtrXM, typename PtrW, typename PtrWM{bias_tpl}>
+inline void _mppi_{fn_tag}_dispatch(
+    PtrX x_q, PtrXM x_meta, PtrW {w_arg}, PtrWM w_meta{bias_param},
+    device {out_metal_t}* out, threadgroup float2* tg_xm, threadgroup uint* tg_wm, threadgroup uint* tg_nf{bias_tg_param},
+    int M, uint m0, uint n0, uint tid
+) {{
+    _mppi_{fn_tag}_fb(x_q, x_meta, {w_arg}, w_meta{bias_arg}, out, tg_xm, tg_wm, tg_nf{bias_tg_arg}, M, m0, n0, tid);
+}}
+"""
+    src = f"""
+    constexpr int N = {n}, TM = {tm}, TN = {tn};
+    int M = (int)x_q_shape[0];
+    uint n_tiles = (uint)((N + TN - 1) / TN);
+    uint m_tiles = (uint)((M + TM - 1) / TM);
+    uint tg_x = threadgroup_position_in_grid.x;
+    uint tg_y = threadgroup_position_in_grid.y;
+    uint band = tg_x / 16u;
+    uint band_w = min(16u, n_tiles - band * 16u);
+    uint lin_in_band = (tg_x % 16u) * m_tiles + tg_y;
+    uint n0 = (band * 16u + (lin_in_band % band_w)) * TN;
+    uint m0 = (lin_in_band / band_w) * TM;
+    if ((int)m0 >= M || (int)n0 >= N) return;
+
+    threadgroup float2 tg_xm[TM];
+    threadgroup uint tg_wm[TN];
+    threadgroup uint tg_nf[TM];
+    {bias_tg}
+    uint tid = thread_index_in_threadgroup;
+    _mppi_{fn_tag}_dispatch(x_q, x_meta, {w_arg}, w_meta{bias_arg}, out, tg_xm, tg_wm, tg_nf{bias_tg_arg}, M, m0, n0, tid);
     """
     kern = mx.fast.metal_kernel(
         f"mpp_w{bits}a8_gemm_{out_dtype_name}_{k}_{n}_{tm}x{tn}_{sgs}{'_b' if has_bias else ''}",
         input_names,
         ["out"],
-        header=HEADER_MPP_INT8,
+        header=hdr,
         source=src,
     )
     _GEMM_KERNELS[key] = kern

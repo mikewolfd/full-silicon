@@ -1,0 +1,61 @@
+{
+  "hardware": {
+    "chip": "Apple M4 Pro",
+    "mem_gb": 51.54
+  },
+  "source_dataset": "mipnerf360_bonsai_tiled_100k",
+  "parity": {
+    "so3_e8_16b_33_max_abs_err": 2.980232238769531e-07,
+    "so3_e8_16b_33_mean_abs_err": 2.78176344181702e-08,
+    "so3_e8_16b_43_max_abs_err": 2.980232238769531e-07,
+    "fp32_max_abs_err": 1.7881393432617188e-07,
+    "threshold": 0.0001,
+    "passed": true
+  },
+  "benchmarks": {
+    "100000": {
+      "n_splats": 100000,
+      "fp32_ms": 0.2477,
+      "fp16_ms": 0.2534,
+      "so3_e8_16b_ms": 0.2787,
+      "speedup_vs_fp32": 0.89,
+      "speedup_vs_fp16": 0.91,
+      "fp32_eff_gbs": 87.2,
+      "fp16_eff_gbs": 47.4,
+      "so3_e8_16b_eff_gbs": 14.4,
+      "sh_vram_mb": {
+        "fp32": 19.2,
+        "fp16": 9.6,
+        "so3_e8_16b": 1.6
+      },
+      "peak_metal_mb": 66.88
+    },
+    "1000000": {
+      "n_splats": 1000000,
+      "fp32_ms": 1.0994,
+      "fp16_ms": 0.7285,
+      "so3_e8_16b_ms": 0.3409,
+      "speedup_vs_fp32": 3.23,
+      "speedup_vs_fp16": 2.14,
+      "fp32_eff_gbs": 196.5,
+      "fp16_eff_gbs": 164.7,
+      "so3_e8_16b_eff_gbs": 117.4,
+      "sh_vram_mb": {
+        "fp32": 192.0,
+        "fp16": 96.0,
+        "so3_e8_16b": 16.0
+      },
+      "peak_metal_mb": 372.88
+    }
+  },
+  "swap_before_mib": 4053.56,
+  "swap_after_mib": 4053.56,
+  "swap_delta_mib": 0.0,
+  "decimal_buckets_78pct_fit": {
+    "8GB": true,
+    "16GB": true,
+    "24GB": true,
+    "36GB": true,
+    "48GB": true
+  }
+}

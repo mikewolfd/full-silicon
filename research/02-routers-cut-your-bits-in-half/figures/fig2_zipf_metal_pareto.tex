@@ -95,7 +95,7 @@
   width=7.1cm,
   height=3.75cm,
   ybar=2pt,
-  bar width=9pt,
+  bar width=9.5pt,
   axis lines*=left,
   title={(b) Metal v2 \texttt{SwitchGLU} ABBA \& E2E Decode},
   title style={font=\footnotesize\bfseries, color=oiInk},
@@ -103,7 +103,7 @@
   ylabel style={font=\scriptsize, color=oiInk},
   tick label style={font=\scriptsize, color=oiInk},
   xmin=0.45, xmax=4.55,
-  ymin=0, ymax=3.85,
+  ymin=0, ymax=3.65,
   xtick={1,2,3,4},
   xticklabels={$B{=}1$ Unif,$B{=}1$ Zipf,$B{=}8$ Unif,$B{=}8$ Zipf},
   ytick={0,0.5,1.0,1.5,2.0,2.5,3.0},
@@ -111,9 +111,9 @@
   xmajorgrids=false,
   major grid style={draw=oiGrid, line width=0.4pt},
   legend style={
-    at={(0.98,0.98)}, anchor=north east,
-    legend columns=2, font=\tiny, draw=oiGrid, fill=white, fill opacity=0.95,
-    inner sep=1.8pt, column sep=3pt
+    at={(0.50,0.985)}, anchor=north,
+    legend columns=3, font=\tiny, draw=oiGrid, fill=white, fill opacity=0.95,
+    inner sep=1.5pt, column sep=2.5pt
   },
 ]
 \draw[oiInk, dashed, line width=0.8pt] (axis cs:0.45,1.0) -- (axis cs:4.55,1.0);
@@ -129,13 +129,13 @@
 \addplot[
   fill=oiGreen, draw=oiGreen,
   nodes near coords,
-  nodes near coords style={font=\tiny\bfseries, text=white, anchor=north, yshift=-1.5pt},
+  nodes near coords style={font=\tiny\bfseries, text=oiGreen, anchor=south, yshift=1.2pt, fill=white, fill opacity=0.92, text opacity=1, inner sep=0.6pt},
   every node near coord/.append style={/pgf/number format/fixed, /pgf/number format/precision=2},
 ] coordinates {(1,0.9784) (2,0.9930) (3,0.8885) (4,0.7684)};
 \addlegendentry{Metal v2}
 
-\node[draw=oiGrid, fill=white, fill opacity=0.95, rounded corners=1.5pt, inner sep=1.2pt, font=\tiny, text=oiInk, anchor=south east]
-  at (axis cs:4.52,1.06) {Q3 parity $1.0\times$};
+\addlegendimage{line legend, oiInk, dashed, line width=0.8pt}
+\addlegendentry{Q3 $1.0\times$}
 \end{axis}
 
 % ==================== Panel (b2): Matched Mirror-Paired E2E Decode ====================

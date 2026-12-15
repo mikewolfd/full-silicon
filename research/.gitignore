@@ -17,3 +17,10 @@ hf_scratch_cache/
 __pycache__/
 *.pyc
 *.bak
+
+# Small exact-witness matrices consumed by Lean companion verifiers (override root *.npy ignore)
+!lean4-companions/lean4_flat_orth/Q[79]_*.npy
+
+# Transient audit_lean_proof.py / verifier vacuity-probe files
+lean4-companions/**/tmp*.lean
+lean4-companions/**/_tmp_vacuity_*.lean

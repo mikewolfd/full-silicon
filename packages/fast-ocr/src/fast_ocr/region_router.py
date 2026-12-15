@@ -228,6 +228,7 @@ def _compute_adaptive_upscale_factor(
     analysis: PageAnalysis | None,
     image_size: tuple[int, int],
     *,
+    cropped_size: tuple[int, int] | None = None,
     target_line_height_px: float,
     trigger_line_height_px: float,
     min_lines: int,
@@ -243,7 +244,10 @@ def _compute_adaptive_upscale_factor(
     rot_cw = int(getattr(analysis, "inferred_rotation_cw", 0) or 0)
     if line_count < int(min_lines) or med_lh <= 0.0 or (rot_cw % 180) != 0:
         return None
-    area = w * h
+    eff_w, eff_h = (int(cropped_size[0]), int(cropped_size[1])) if cropped_size is not None else (w, h)
+    if eff_w <= 0 or eff_h <= 0:
+        eff_w, eff_h = w, h
+    area = eff_w * eff_h
     if area >= int(max_pixels):
         return None
     line_h_px = med_lh * float(h)
@@ -290,6 +294,7 @@ def compute_adaptive_min_pixels(
     analysis: PageAnalysis | None,
     image_size: tuple[int, int],
     *,
+    cropped_size: tuple[int, int] | None = None,
     target_line_height_px: float = 24.0,
     trigger_line_height_px: float = 18.0,
     min_lines: int = 40,
@@ -299,6 +304,7 @@ def compute_adaptive_min_pixels(
     scale = _compute_adaptive_upscale_factor(
         analysis,
         image_size,
+        cropped_size=cropped_size,
         target_line_height_px=target_line_height_px,
         trigger_line_height_px=trigger_line_height_px,
         min_lines=min_lines,
@@ -307,7 +313,10 @@ def compute_adaptive_min_pixels(
     if scale is None or scale < 1.20:
         return None
     w, h = int(image_size[0]), int(image_size[1])
-    return min(int(max_pixels), int(round((float(w) * scale) * (float(h) * scale))))
+    eff_w, eff_h = (int(cropped_size[0]), int(cropped_size[1])) if cropped_size is not None else (w, h)
+    if eff_w <= 0 or eff_h <= 0:
+        eff_w, eff_h = w, h
+    return min(int(max_pixels), int(round((float(eff_w) * scale) * (float(eff_h) * scale))))
 
 
 def estimate_visual_tokens(

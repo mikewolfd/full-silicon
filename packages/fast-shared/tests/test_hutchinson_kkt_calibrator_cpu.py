@@ -200,7 +200,9 @@ def test_load_calibration_sequences_formats(tmp_path: Path) -> None:
         for i in range(2)
     ]
     math_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
-    texts_m, ids_m = load_calibration_sequences(math_path, 5)
+    texts_m, ids_m = load_calibration_sequences(
+        math_path, 5, allow_unanchored_calibration=True
+    )
     assert ids_m == ["m_1_0", "m_2_0", "m_3_0", "m_4_0", "m_5_0"]
     assert "<think>" in texts_m[0] and "\\boxed{1}" in texts_m[0]
 

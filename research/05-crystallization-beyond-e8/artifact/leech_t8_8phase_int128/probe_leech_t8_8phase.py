@@ -4,7 +4,7 @@ Stage-0 Part A CPU Orbit-Collapse Probe for Ticket fs-55ym ([P4]):
 Compress Paper #5 Leech Lambda_24 T_8 certificate (4,951 Co_0 orbits: 301 ball + 4,650 exterior)
 via BW16-Half2's EXACT Voronoi directional contraction (|v . delta| <= ||v||^2 / 16 => R4 <= pi/2, R6 <= 3pi/4)
 + exact P=8 finite-phase collapse using the VERBATIM 50-dps exact-dyadic universal envelopes
-from scratch/thm_5_bw16_half2/universal_envelopes_50dps.json (ZERO per-orbit trig!).
+from artifact/data/universal_envelopes_50dps.json (ZERO per-orbit trig!).
 
 Runs across ALL 4,951 T_8 orbits (4,650 exterior x 8 zero-MC Dawson-Sankoff polytope vertices)
 on <= 4 CPU workers (1 BLAS thread/worker), ZERO GPU, ZERO mlx, ZERO lake/lean!
@@ -32,7 +32,7 @@ assert "mlx" not in sys.modules
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ARTIFACT_DIR = REPO_ROOT / "research" / "05-crystallization-beyond-e8" / "artifact"
-BW16_DIR = REPO_ROOT / "scratch" / "thm_5_bw16_half2"
+DATA_DIR = ARTIFACT_DIR / "data"
 OUT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ARTIFACT_DIR))
 
@@ -78,7 +78,7 @@ def build_basis11_and_octads():
 
 
 def load_bw16_r8_envelopes():
-    env_full = json.loads((BW16_DIR / "universal_envelopes_50dps.json").read_text())
+    env_full = json.loads((DATA_DIR / "universal_envelopes_50dps.json").read_text())
     assert int(env_full["D_env"]) == D_ENV
     assert env_full["R8_b_exact"] == "1/4"
     assert env_full["R12_b_exact"] == "3/8"

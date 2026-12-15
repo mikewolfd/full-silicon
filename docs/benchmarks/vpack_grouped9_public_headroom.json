@@ -1,0 +1,1870 @@
+{
+  "driver": "4cb7f70b",
+  "method": "Both formats use the same PQ4D codewords, write and authenticate complete indexes plus external refinement, and reopen through the public v3 mmap reader. The CPU and Metal comparisons use identical empirical recall on four threads with headroom. An independent half split tests transfer. Compiler audits cover the production shader at every tested dimension.",
+  "expected_comparisons": [
+    "M5",
+    "M4 Pro"
+  ],
+  "results": {
+    "M5": {
+      "job": "job-d181c62d705c",
+      "bundle": "bff12cfe96620f11066cc54809695dc297ddd2d167d3c9f91a9d48eb47a08e5d",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 2115.94,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "model": "bge",
+          "hashes": {
+            "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+            "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+          },
+          "slots": 5120,
+          "bytes": {
+            "fp16": 16642944,
+            "grouped9": 10883072
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 131,
+                  "high": 131,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 297,
+                  "high": 297,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 126,
+                    "high": 126,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2542,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 187,
+                    "high": 187,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2545,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.21294689843749998,
+                      0.22118520312499995,
+                      0.21206282812499996,
+                      0.21418775781249996
+                    ],
+                    "grouped9": [
+                      0.3525106875000003,
+                      0.3367386015625001,
+                      0.3509368749999998,
+                      0.3467992031250001
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.21356732812499996,
+                    "grouped9": 0.34886803906249997
+                  },
+                  "p50_ms": {
+                    "fp16": 0.2118125,
+                    "grouped9": 0.343479
+                  },
+                  "p95_ms": {
+                    "fp16": 0.2352564,
+                    "grouped9": 0.37110364999999995
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.73359375,
+                      0.702390625,
+                      0.6999583749999999,
+                      0.6711824999999999
+                    ],
+                    "grouped9": [
+                      1.556890625,
+                      1.4929374999999998,
+                      1.517723875,
+                      1.5222656249999997
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.7011745,
+                    "grouped9": 1.51999475
+                  },
+                  "p50_ms": {
+                    "fp16": 0.6951875,
+                    "grouped9": 1.5134585
+                  },
+                  "p95_ms": {
+                    "fp16": 0.74378955,
+                    "grouped9": 1.5999899499999999
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 131,
+                  "high": 131,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 297,
+                  "high": 297,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 126,
+                    "high": 126,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2542,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 187,
+                    "high": 187,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2545,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.5302741171875001,
+                      0.5310208437499998,
+                      0.5303684531250001,
+                      0.5426978906250002
+                    ],
+                    "grouped9": [
+                      0.5397422109375001,
+                      0.5406083906250001,
+                      0.5398850859375001,
+                      0.5410594921875002
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.5306946484374999,
+                    "grouped9": 0.5402467382812501
+                  },
+                  "p50_ms": {
+                    "fp16": 0.5383749999999999,
+                    "grouped9": 0.537708
+                  },
+                  "p95_ms": {
+                    "fp16": 0.56060245,
+                    "grouped9": 0.5874791999999999
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.9937083749999998,
+                      1.4981303750000001,
+                      0.9701407500000001,
+                      0.9682605
+                    ],
+                    "grouped9": [
+                      1.2097603749999999,
+                      1.213135375,
+                      1.215328,
+                      1.2053019999999999
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.9819245624999999,
+                    "grouped9": 1.211447875
+                  },
+                  "p50_ms": {
+                    "fp16": 0.9730624999999999,
+                    "grouped9": 1.1951665
+                  },
+                  "p95_ms": {
+                    "fp16": 1.5887873499999998,
+                    "grouped9": 1.29138545
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        },
+        {
+          "model": "eg2",
+          "hashes": {
+            "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+            "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+          },
+          "slots": 5120,
+          "bytes": {
+            "fp16": 55203456,
+            "grouped9": 36003584
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 76,
+                  "high": 84,
+                  "high_batches": 27,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 112,
+                  "high": 112,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 76,
+                    "high": 84,
+                    "high_batches": 15,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2546,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 112,
+                    "high": 112,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2547,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.23576590625000005,
+                      0.2398837734374999,
+                      0.23304942968750011,
+                      0.23124575000000003
+                    ],
+                    "grouped9": [
+                      0.2876682734375,
+                      0.27884213281250003,
+                      0.27103290624999987,
+                      0.26783040624999993
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.23440766796875007,
+                    "grouped9": 0.27493751953124995
+                  },
+                  "p50_ms": {
+                    "fp16": 0.233875,
+                    "grouped9": 0.2722295
+                  },
+                  "p95_ms": {
+                    "fp16": 0.24978735,
+                    "grouped9": 0.30762514999999996
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      1.075005125,
+                      1.077088375,
+                      1.0589113749999999,
+                      1.03454675
+                    ],
+                    "grouped9": [
+                      1.3565470000000002,
+                      1.3075988749999998,
+                      1.3434582499999999,
+                      1.33629175
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.0669582499999999,
+                    "grouped9": 1.339875
+                  },
+                  "p50_ms": {
+                    "fp16": 1.060229,
+                    "grouped9": 1.3328129999999998
+                  },
+                  "p95_ms": {
+                    "fp16": 1.10461655,
+                    "grouped9": 1.38454375
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 83,
+                  "high": 83,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 112,
+                  "high": 112,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 83,
+                    "high": 83,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2547,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 112,
+                    "high": 112,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2547,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.5446097031249999,
+                      0.6313580859374999,
+                      0.8152806484375003,
+                      0.8131588203125003
+                    ],
+                    "grouped9": [
+                      0.5316767734375001,
+                      0.5659199296875002,
+                      0.7999606328124998,
+                      0.8132470937499999
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.722258453125,
+                    "grouped9": 0.6829402812500001
+                  },
+                  "p50_ms": {
+                    "fp16": 0.7747915,
+                    "grouped9": 0.6666874999999999
+                  },
+                  "p95_ms": {
+                    "fp16": 0.8337481,
+                    "grouped9": 0.8362687499999999
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      2.2512188749999997,
+                      1.6358907500000002,
+                      1.3820626249999999,
+                      1.35026575
+                    ],
+                    "grouped9": [
+                      1.8513959999999998,
+                      1.7231198749999996,
+                      1.533406375,
+                      1.32175
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.5089766875000001,
+                    "grouped9": 1.6282631249999997
+                  },
+                  "p50_ms": {
+                    "fp16": 1.4456875,
+                    "grouped9": 1.6882085
+                  },
+                  "p95_ms": {
+                    "fp16": 2.34178125,
+                    "grouped9": 2.00997675
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        },
+        {
+          "model": "pplx",
+          "hashes": {
+            "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+            "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+          },
+          "slots": 5120,
+          "bytes": {
+            "fp16": 109605504,
+            "grouped9": 71205632
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 50,
+                  "high": 50,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 52,
+                  "high": 52,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 48,
+                    "high": 56,
+                    "high_batches": 14,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2549,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 56,
+                    "high": 56,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2552,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.27621677343749984,
+                      0.2733154765625,
+                      0.27143453125,
+                      0.274470671875
+                    ],
+                    "grouped9": [
+                      0.31003744531250005,
+                      0.31431189062500015,
+                      0.30350713281249997,
+                      0.30764259375000014
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.27389307421875,
+                    "grouped9": 0.30884001953125007
+                  },
+                  "p50_ms": {
+                    "fp16": 0.27233399999999996,
+                    "grouped9": 0.30604149999999997
+                  },
+                  "p95_ms": {
+                    "fp16": 0.28368545,
+                    "grouped9": 0.32884024999999995
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      1.6141351249999998,
+                      1.6042548749999999,
+                      1.653672,
+                      1.626521
+                    ],
+                    "grouped9": [
+                      1.73733325,
+                      1.7299428750000003,
+                      1.79695825,
+                      1.7426146249999999
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.6203280625,
+                    "grouped9": 1.7399739374999998
+                  },
+                  "p50_ms": {
+                    "fp16": 1.61875,
+                    "grouped9": 1.740875
+                  },
+                  "p95_ms": {
+                    "fp16": 1.6703837,
+                    "grouped9": 1.8266722499999999
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 50,
+                  "high": 50,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 52,
+                  "high": 52,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 48,
+                    "high": 56,
+                    "high_batches": 14,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2549,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 56,
+                    "high": 56,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2552,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.4721012656250003,
+                      0.513893234375,
+                      0.8291914296874999,
+                      0.9776594765625004
+                    ],
+                    "grouped9": [
+                      0.45938021875000007,
+                      0.4850205234374999,
+                      0.6033736796875,
+                      0.9819749296874993
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.6715423320312499,
+                    "grouped9": 0.5441971015625
+                  },
+                  "p50_ms": {
+                    "fp16": 0.6049579999999999,
+                    "grouped9": 0.5373534999999999
+                  },
+                  "p95_ms": {
+                    "fp16": 0.99495435,
+                    "grouped9": 0.9940251499999999
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      3.361859124999999,
+                      1.7374479999999999,
+                      1.5408593749999997,
+                      1.4488437499999998
+                    ],
+                    "grouped9": [
+                      2.1938748749999997,
+                      1.8556509999999997,
+                      1.5915469999999998,
+                      1.3692081249999999
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.6391536875,
+                    "grouped9": 1.7235989999999997
+                  },
+                  "p50_ms": {
+                    "fp16": 1.639021,
+                    "grouped9": 1.7510835
+                  },
+                  "p95_ms": {
+                    "fp16": 3.9380708999999996,
+                    "grouped9": 2.2192314
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        },
+        {
+          "model": "msmarco",
+          "hashes": {
+            "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+            "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+          },
+          "slots": 10000,
+          "bytes": {
+            "fp16": 219205504,
+            "grouped9": 142405696
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 60,
+                  "high": 68,
+                  "high_batches": 53,
+                  "hits": 9951,
+                  "batches": 63
+                },
+                "grouped9": {
+                  "low": 74,
+                  "high": 74,
+                  "high_batches": 0,
+                  "hits": 9951,
+                  "batches": 63
+                }
+              },
+              "measured_hits": {
+                "fp16": 9951,
+                "grouped9": 9951
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 60,
+                    "high": 68,
+                    "high_batches": 21,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4972,
+                  "unseen_slots": 5000
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 73,
+                    "high": 73,
+                    "high_batches": 0,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4974,
+                  "unseen_slots": 5000
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.3929368281249999,
+                      0.37019042968750004,
+                      0.40157713281249974,
+                      0.3759252031249999
+                    ],
+                    "grouped9": [
+                      0.4237119062499998,
+                      0.4105458671875,
+                      0.47850716406250016,
+                      0.4553879921875
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.3844310156249999,
+                    "grouped9": 0.4395499492187499
+                  },
+                  "p50_ms": {
+                    "fp16": 0.383375,
+                    "grouped9": 0.4374375
+                  },
+                  "p95_ms": {
+                    "fp16": 0.41544345,
+                    "grouped9": 0.5238125
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      2.7412028750000004,
+                      2.992281125,
+                      2.99539075,
+                      2.980322625
+                    ],
+                    "grouped9": [
+                      2.8516615,
+                      2.932843875,
+                      3.21959375,
+                      3.212948
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 2.9863018749999997,
+                    "grouped9": 3.0728959375000002
+                  },
+                  "p50_ms": {
+                    "fp16": 2.9870209999999995,
+                    "grouped9": 3.1935000000000002
+                  },
+                  "p95_ms": {
+                    "fp16": 3.0435689,
+                    "grouped9": 3.2494561
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 60,
+                  "high": 68,
+                  "high_batches": 53,
+                  "hits": 9951,
+                  "batches": 63
+                },
+                "grouped9": {
+                  "low": 74,
+                  "high": 74,
+                  "high_batches": 0,
+                  "hits": 9951,
+                  "batches": 63
+                }
+              },
+              "measured_hits": {
+                "fp16": 9951,
+                "grouped9": 9951
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 60,
+                    "high": 68,
+                    "high_batches": 21,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4972,
+                  "unseen_slots": 5000
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 73,
+                    "high": 73,
+                    "high_batches": 0,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4974,
+                  "unseen_slots": 5000
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.5533053203124998,
+                      0.5269690546875002,
+                      0.5430527656250002,
+                      0.5293297734375004
+                    ],
+                    "grouped9": [
+                      0.5359830703125,
+                      0.5340286484375001,
+                      0.5333495546874998,
+                      0.5645788203125
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.5361912695312503,
+                    "grouped9": 0.535005859375
+                  },
+                  "p50_ms": {
+                    "fp16": 0.5266044999999999,
+                    "grouped9": 0.5342085
+                  },
+                  "p95_ms": {
+                    "fp16": 0.6067938999999999,
+                    "grouped9": 0.5815939
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      2.0167082499999998,
+                      1.8393073749999997,
+                      1.8524791249999997,
+                      1.848567625
+                    ],
+                    "grouped9": [
+                      1.9394375000000001,
+                      1.881896,
+                      1.833697875,
+                      1.8210936249999998
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.8505233749999999,
+                    "grouped9": 1.8577969374999999
+                  },
+                  "p50_ms": {
+                    "fp16": 1.8524375,
+                    "grouped9": 1.8496875
+                  },
+                  "p95_ms": {
+                    "fp16": 2.0439061,
+                    "grouped9": 1.9625875
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        }
+      ]
+    },
+    "M4 Pro": {
+      "job": "job-99d050c868c4",
+      "bundle": "bff12cfe96620f11066cc54809695dc297ddd2d167d3c9f91a9d48eb47a08e5d",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "perf",
+        "peak_phys_footprint_mib": 2340.253,
+        "thermal_state_start": "fair",
+        "thermal_state_end": "fair",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "model": "bge",
+          "hashes": {
+            "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+            "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+          },
+          "slots": 5120,
+          "bytes": {
+            "fp16": 16642944,
+            "grouped9": 10883072
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 133,
+                  "high": 133,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 298,
+                  "high": 298,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 128,
+                    "high": 128,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2543,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 188,
+                    "high": 188,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2545,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.15413315624999993,
+                      0.15352440624999997,
+                      0.1542763515624999,
+                      0.1533193359375
+                    ],
+                    "grouped9": [
+                      0.2622610312499999,
+                      0.25317250781250006,
+                      0.2604848125000001,
+                      0.24685973437500006
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.15382878124999994,
+                    "grouped9": 0.25682866015625005
+                  },
+                  "p50_ms": {
+                    "fp16": 0.15304199999999998,
+                    "grouped9": 0.254417
+                  },
+                  "p95_ms": {
+                    "fp16": 0.16169129999999998,
+                    "grouped9": 0.28124344999999995
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.5318594999999999,
+                      0.518651,
+                      0.512380125,
+                      0.486640625
+                    ],
+                    "grouped9": [
+                      1.0338071249999998,
+                      0.973765625,
+                      1.055171625,
+                      1.051328125
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.5155155625,
+                    "grouped9": 1.0425676249999998
+                  },
+                  "p50_ms": {
+                    "fp16": 0.5056665,
+                    "grouped9": 1.0145624999999998
+                  },
+                  "p95_ms": {
+                    "fp16": 0.5562518999999999,
+                    "grouped9": 1.1416392499999999
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 133,
+                  "high": 133,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 298,
+                  "high": 298,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 128,
+                    "high": 128,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2543,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 188,
+                    "high": 188,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2545,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.5497209999999999,
+                      0.5552682421874997,
+                      0.5566410234375002,
+                      0.5460074765625
+                    ],
+                    "grouped9": [
+                      0.5654642265625001,
+                      0.5631415625000004,
+                      0.5775439218749996,
+                      0.5670898359374996
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.5524946210937498,
+                    "grouped9": 0.5662770312499998
+                  },
+                  "p50_ms": {
+                    "fp16": 0.5373749999999999,
+                    "grouped9": 0.5563130000000001
+                  },
+                  "p95_ms": {
+                    "fp16": 0.6225958,
+                    "grouped9": 0.64392705
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.9196199999999999,
+                      0.9193487499999999,
+                      0.923296875,
+                      0.9161353749999999
+                    ],
+                    "grouped9": [
+                      1.1167551249999998,
+                      1.0931095,
+                      1.1250674999999999,
+                      1.1236925
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.9194843749999999,
+                    "grouped9": 1.1202238125
+                  },
+                  "p50_ms": {
+                    "fp16": 0.917812,
+                    "grouped9": 1.1180415
+                  },
+                  "p95_ms": {
+                    "fp16": 0.94682905,
+                    "grouped9": 1.1324998499999999
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        },
+        {
+          "model": "eg2",
+          "hashes": {
+            "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+            "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+          },
+          "slots": 5120,
+          "bytes": {
+            "fp16": 55203456,
+            "grouped9": 36003584
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 87,
+                  "high": 87,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 108,
+                  "high": 108,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 87,
+                    "high": 87,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2547,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 115,
+                    "high": 115,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2548,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.15924546875,
+                      0.1631301875,
+                      0.15974675781250006,
+                      0.16806642187499998
+                    ],
+                    "grouped9": [
+                      0.19618948437499995,
+                      0.20681153906250005,
+                      0.19558423437500005,
+                      0.20929457031249987
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.16143847265625003,
+                    "grouped9": 0.20150051171875
+                  },
+                  "p50_ms": {
+                    "fp16": 0.158834,
+                    "grouped9": 0.19729149999999998
+                  },
+                  "p95_ms": {
+                    "fp16": 0.19981844999999998,
+                    "grouped9": 0.2502061
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.7483698750000001,
+                      0.746390625,
+                      0.7165154999999999,
+                      0.68282275
+                    ],
+                    "grouped9": [
+                      0.889229125,
+                      0.9097083749999999,
+                      0.9858334999999999,
+                      0.906781375
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.7314530625,
+                    "grouped9": 0.908244875
+                  },
+                  "p50_ms": {
+                    "fp16": 0.7224375,
+                    "grouped9": 0.9097915
+                  },
+                  "p95_ms": {
+                    "fp16": 0.7698356,
+                    "grouped9": 1.0018751499999998
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 87,
+                  "high": 87,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 108,
+                  "high": 108,
+                  "high_batches": 0,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 87,
+                    "high": 87,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2547,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 115,
+                    "high": 115,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2548,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.71743165625,
+                      0.7053698124999999,
+                      0.712726234375,
+                      0.7055286171874999
+                    ],
+                    "grouped9": [
+                      0.783242515625,
+                      0.7397294765625002,
+                      0.7192314375000002,
+                      0.7080407343749995
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.70912742578125,
+                    "grouped9": 0.7294804570312502
+                  },
+                  "p50_ms": {
+                    "fp16": 0.7016045,
+                    "grouped9": 0.715
+                  },
+                  "p95_ms": {
+                    "fp16": 0.7692253,
+                    "grouped9": 0.8265171499999999
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      1.9470312499999998,
+                      1.8280103749999999,
+                      1.6602081249999998,
+                      1.7394268750000001
+                    ],
+                    "grouped9": [
+                      1.926291875,
+                      1.97682825,
+                      1.689744875,
+                      1.5905885
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.7837186250000001,
+                    "grouped9": 1.808018375
+                  },
+                  "p50_ms": {
+                    "fp16": 1.9175419999999999,
+                    "grouped9": 1.9399585
+                  },
+                  "p95_ms": {
+                    "fp16": 1.98989635,
+                    "grouped9": 2.02573955
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        },
+        {
+          "model": "pplx",
+          "hashes": {
+            "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+            "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+          },
+          "slots": 5120,
+          "bytes": {
+            "fp16": 109605504,
+            "grouped9": 71205632
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 44,
+                  "high": 52,
+                  "high_batches": 27,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 45,
+                  "high": 53,
+                  "high_batches": 29,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 55,
+                    "high": 55,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2555,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 58,
+                    "high": 58,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2554,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.16979463281250015,
+                      0.17154560937499996,
+                      0.17435613281249998,
+                      0.16705210156250005
+                    ],
+                    "grouped9": [
+                      0.19341891406249992,
+                      0.19140328125000008,
+                      0.19870377343749998,
+                      0.19633496093750005
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.17067012109375007,
+                    "grouped9": 0.19487693749999999
+                  },
+                  "p50_ms": {
+                    "fp16": 0.1689795,
+                    "grouped9": 0.192687
+                  },
+                  "p95_ms": {
+                    "fp16": 0.18518125,
+                    "grouped9": 0.2064045
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.9790104999999999,
+                      0.9862863749999999,
+                      0.9617653749999999,
+                      0.9460522499999999
+                    ],
+                    "grouped9": [
+                      1.0729739999999999,
+                      1.0549375,
+                      1.082625125,
+                      1.0739792499999998
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.9703879375,
+                    "grouped9": 1.0734766249999999
+                  },
+                  "p50_ms": {
+                    "fp16": 0.9661879999999999,
+                    "grouped9": 1.066042
+                  },
+                  "p95_ms": {
+                    "fp16": 1.00274375,
+                    "grouped9": 1.1171981
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 44,
+                  "high": 52,
+                  "high_batches": 27,
+                  "hits": 5095,
+                  "batches": 32
+                },
+                "grouped9": {
+                  "low": 45,
+                  "high": 53,
+                  "high_batches": 29,
+                  "hits": 5095,
+                  "batches": 32
+                }
+              },
+              "measured_hits": {
+                "fp16": 5095,
+                "grouped9": 5095
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 55,
+                    "high": 55,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2555,
+                  "unseen_slots": 2560
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 58,
+                    "high": 58,
+                    "high_batches": 0,
+                    "hits": 2548,
+                    "batches": 16
+                  },
+                  "unseen_hits": 2554,
+                  "unseen_slots": 2560
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.5236461562499999,
+                      0.8393105390625,
+                      0.8259395234374998,
+                      0.8211937031250001
+                    ],
+                    "grouped9": [
+                      0.679828828125,
+                      0.8665950781249998,
+                      0.8709885859374994,
+                      0.8431103671874995
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.8235666132812499,
+                    "grouped9": 0.8548527226562497
+                  },
+                  "p50_ms": {
+                    "fp16": 0.8123750000000001,
+                    "grouped9": 0.8392709999999999
+                  },
+                  "p95_ms": {
+                    "fp16": 0.88744185,
+                    "grouped9": 0.9470710499999999
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      3.018541375,
+                      1.8783019999999997,
+                      1.5969532499999997,
+                      1.5551355
+                    ],
+                    "grouped9": [
+                      2.38486475,
+                      1.979463625,
+                      1.749474,
+                      1.4420679999999997
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.7376276249999996,
+                    "grouped9": 1.8644688125
+                  },
+                  "p50_ms": {
+                    "fp16": 1.68125,
+                    "grouped9": 1.942875
+                  },
+                  "p95_ms": {
+                    "fp16": 3.2962434499999995,
+                    "grouped9": 2.657542
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        },
+        {
+          "model": "msmarco",
+          "hashes": {
+            "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+            "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+          },
+          "slots": 10000,
+          "bytes": {
+            "fp16": 219205504,
+            "grouped9": 142405696
+          },
+          "backends": {
+            "cpu": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 67,
+                  "high": 67,
+                  "high_batches": 0,
+                  "hits": 9951,
+                  "batches": 63
+                },
+                "grouped9": {
+                  "low": 74,
+                  "high": 74,
+                  "high_batches": 0,
+                  "hits": 9951,
+                  "batches": 63
+                }
+              },
+              "measured_hits": {
+                "fp16": 9951,
+                "grouped9": 9951
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 59,
+                    "high": 67,
+                    "high_batches": 23,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4972,
+                  "unseen_slots": 5000
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 74,
+                    "high": 74,
+                    "high_batches": 0,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4975,
+                  "unseen_slots": 5000
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.2287737421874999,
+                      0.23335189062499992,
+                      0.2368825078125001,
+                      0.24242129687500003
+                    ],
+                    "grouped9": [
+                      0.2654208984375,
+                      0.2643955703125001,
+                      0.26154169531250004,
+                      0.2662424843749999
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 0.23511719921875002,
+                    "grouped9": 0.26490823437500005
+                  },
+                  "p50_ms": {
+                    "fp16": 0.23066699999999998,
+                    "grouped9": 0.25879199999999997
+                  },
+                  "p95_ms": {
+                    "fp16": 0.28126005,
+                    "grouped9": 0.3203579999999999
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      1.61267725,
+                      1.603672,
+                      1.602749875,
+                      1.601172
+                    ],
+                    "grouped9": [
+                      1.7693799999999997,
+                      1.751979375,
+                      1.742197875,
+                      1.728390625
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.6032109375,
+                    "grouped9": 1.747088625
+                  },
+                  "p50_ms": {
+                    "fp16": 1.6078755,
+                    "grouped9": 1.7493545
+                  },
+                  "p95_ms": {
+                    "fp16": 1.6233465,
+                    "grouped9": 1.77715625
+                  }
+                }
+              }
+            },
+            "metal": {
+              "target": 0.9951,
+              "schedules": {
+                "fp16": {
+                  "low": 67,
+                  "high": 67,
+                  "high_batches": 0,
+                  "hits": 9951,
+                  "batches": 63
+                },
+                "grouped9": {
+                  "low": 74,
+                  "high": 74,
+                  "high_batches": 0,
+                  "hits": 9951,
+                  "batches": 63
+                }
+              },
+              "measured_hits": {
+                "fp16": 9951,
+                "grouped9": 9951
+              },
+              "holdout": {
+                "fp16": {
+                  "calibration": {
+                    "low": 59,
+                    "high": 67,
+                    "high_batches": 23,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4972,
+                  "unseen_slots": 5000
+                },
+                "grouped9": {
+                  "calibration": {
+                    "low": 74,
+                    "high": 74,
+                    "high_batches": 0,
+                    "hits": 4976,
+                    "batches": 32
+                  },
+                  "unseen_hits": 4975,
+                  "unseen_slots": 5000
+                }
+              },
+              "timing": {
+                "1": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      0.5044514687499999,
+                      0.8853060234374995,
+                      1.2122629687500002,
+                      1.1840474765625002
+                    ],
+                    "grouped9": [
+                      0.5252194453125,
+                      0.5890888828125,
+                      1.2121892031250006,
+                      1.2040709453124994
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.0346767499999998,
+                    "grouped9": 0.8965799140624997
+                  },
+                  "p50_ms": {
+                    "fp16": 1.157125,
+                    "grouped9": 0.9451045
+                  },
+                  "p95_ms": {
+                    "fp16": 1.2660668499999999,
+                    "grouped9": 1.2625731
+                  }
+                },
+                "16": {
+                  "per_pass_ms": {
+                    "fp16": [
+                      4.34323975,
+                      2.045807125,
+                      1.754797,
+                      1.714994875
+                    ],
+                    "grouped9": [
+                      2.7754376249999995,
+                      2.29304175,
+                      1.8769999999999998,
+                      1.609489625
+                    ]
+                  },
+                  "median_mean_ms": {
+                    "fp16": 1.9003020625,
+                    "grouped9": 2.0850208749999997
+                  },
+                  "p50_ms": {
+                    "fp16": 1.8619999999999999,
+                    "grouped9": 2.0399585
+                  },
+                  "p95_ms": {
+                    "fp16": 5.49394405,
+                    "grouped9": 2.8250251499999997
+                  }
+                }
+              }
+            }
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false
+          }
+        }
+      ]
+    }
+  }
+}

@@ -452,7 +452,7 @@ def test_rolling_b1_b4_token_parity_and_refill(tmp_path, toy_dir, gdn_mode):  # 
 @pytest.mark.parametrize(
     "layer_types",
     [
-        ["linear_attention", "linear_attention"],
+        ["linear_attention", "linear_attention", "linear_attention"],
         ["linear_attention", "full_attention"],
     ],
 )
@@ -463,10 +463,11 @@ def test_frozen_slots_and_ragged_qsa(tmp_path, toy_dir, gdn_mode, layer_types): 
     )
     try:
         cache = model.make_rolling_cache(32, b_slots=4, gdn_state_mode=gdn_mode)
-        # Verify layer 0 stays FP32 while layer 1 (when linear) honors gdn_mode.
+        # Verify layers 0 and 1 stay FP32 (`fs-bt2u`) while layer 2 (when linear) honors gdn_mode.
         assert cache.layers[0].state_mode == "fp32"
         if layer_types[1] == "linear_attention":
-            assert cache.layers[1].state_mode == gdn_mode
+            assert cache.layers[1].state_mode == "fp32"
+            assert cache.layers[2].state_mode == gdn_mode
 
         # Seed ALL 4 slots with nonzero state via an initial wave.
         seed_toks = np.array(
@@ -928,6 +929,12 @@ def test_prefix_second_sighting_and_raw_restore(
         mx.eval(out_cold)  # guard: allow-eval
 
         restore_cache = model.make_rolling_cache(264, b_slots=2, gdn_state_mode=gdn_mode)
+        payload = snap_match.snapshot
+        assert warm._matches_router_profile(payload)
+        untagged = {k: v for k, v in payload.items() if k != "router_profile"}
+        assert not warm._matches_router_profile(untagged)
+        other_mode = b"fp32" if payload["router_profile"] == b"bf16" else b"bf16"
+        assert not warm._matches_router_profile({**payload, "router_profile": other_mode})
         restored_streams = warm._restore_prefix_snapshot(
             restore_cache, 1, snap_match.chunks[0], snap_match.snapshot
         )

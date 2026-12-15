@@ -386,11 +386,13 @@ def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu(monkeypatch
     assert resolve_host_dram_roofline({"chip_family": "M5 Pro"}) == (307.0, 24 * mib)
     assert resolve_host_dram_roofline({"brand": "Apple M5 Max", "gpu_cores": 40}) == (614.0, 48 * mib)
     assert resolve_host_dram_roofline({"brand": "Apple M5 Max", "gpu_cores": 32}) == (460.0, 36 * mib)
+    assert resolve_host_dram_roofline({"brand": "Apple M5 Ultra", "gpu_cores": 80}) == (1228.0, 96 * mib)
+    assert resolve_host_dram_roofline({"brand": "Apple M6", "gpu_cores": 10}) == (180.0, 16 * mib)
     assert resolve_host_dram_roofline({"host_peak_dram_gb_s": 800.0, "l2_slc_bytes": 64 * mib}) == (800.0, 64 * mib)
     assert resolve_host_dram_roofline({"brand": "Generic x86_64 CPU"}) == (None, None)
 
-    # Unrecognized Ultra / future numeric SKUs must NEVER misclassify as Base M4/M5.
-    for unknown_brand in ("Apple M4 Ultra", "Apple M5 Ultra", "Apple M40", "Apple M4 Pro Max"):
+    # Unrecognized Ultra / future numeric SKUs must NEVER misclassify as Base M4/M5/M6.
+    for unknown_brand in ("Apple M4 Ultra", "Apple M6 Pro", "Apple M40", "Apple M4 Pro Max"):
         assert resolve_host_dram_roofline({"brand": unknown_brand}) == (None, None)
         res_unk = check_roofline_bw_sanity(700.0, 128 * mib, hw={"brand": unknown_brand})
         assert res_unk["ok"] is True and res_unk["suspect"] is False and res_unk["host_peak_dram_gb_s"] is None
@@ -511,6 +513,8 @@ def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu(monkeypatch
 
 def test_interleaved_abba_emits_roofline_bw_sanity_warnings_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify `interleaved_abba` automatically flags out-of-cache >1.05x DRAM BW without touching GPU."""
+    # A bench worker enables GPU warmup for its real hardware tests. These arms use a CPU stub.
+    monkeypatch.delenv("FAST_WORKER_DVFS_PREWARM", raising=False)
     import sys
     import types
     import warnings

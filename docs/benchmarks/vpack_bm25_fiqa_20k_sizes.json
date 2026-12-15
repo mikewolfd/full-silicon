@@ -1,0 +1,27 @@
+{
+  "n": 20000,
+  "dim": 512,
+  "utf8_text_bytes": 15351052,
+  "mean_tokens": 138.55765,
+  "postings": 1680820,
+  "vocab_size": 46389,
+  "bm25_arrays": 15089328,
+  "bm25_python_vocab": 5500479,
+  "bm25_total": 20589807,
+  "sqlite_fts5_contentless_file": 7577600,
+  "vpack_pq_arrays": 1362304,
+  "vpack_pq_with_fp16": 21842304,
+  "hybrid_bm25_pq_fp16": 42432111,
+  "raw_fp32": 40960000,
+  "faiss_serialized": {
+    "pq_fastscan": 1312873,
+    "pq_fastscan_fp32": 42272959
+  },
+  "vpack_files": {
+    "False": 1603328,
+    "True": 22083392
+  },
+  "dataset": "FiQA, same first 20,000 EmbeddingGemma-2 passage IDs as E8Q benchmark",
+  "job": "job-00e62e1544f2",
+  "method": "Index sizes in bytes. BM25 indexes full text with the default tokenizer and includes posting, block-max and other native arrays plus the Python term dictionary, keys and integer IDs. Vpack arrays include metadata arrays. Hybrid sums BM25 retained data and vpack PQ arrays including the FP16 rerank store. Excludes retained source texts, application overhead, allocator slack, build workspace and GPU copies. SQLite FTS5 is a contentless, optimized and vacuumed database with default positional detail. FAISS sizes use serialize_index; vpack files use write_vpack_v3. Dense embeddings use a 96-token encoder limit."
+}

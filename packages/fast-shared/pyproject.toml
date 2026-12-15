@@ -10,8 +10,10 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
+    "fast-search>=0.1.0",
     "mlx>=0.32.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "numpy>=1.26.0",
+    "safetensors>=0.4.5",
     "tokenizers>=0.20.0",
     "pyarrow>=18.0.0",
     "huggingface-hub>=0.25.0",
@@ -29,6 +31,10 @@ llm = [
 ]
 vision = [
     "pillow>=10.0.0",
+]
+# Cold-cache build headers for Metal 4 placement-sparse KV (`sparse_kv.py`), matching MLX 0.32.x ABI v22.
+sparse = [
+    "nanobind>=3.1.0,<3.2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
 [project.scripts]
@@ -51,4 +57,4 @@ fast-gpu-queue = "fast_shared.gpu_queue:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fast_shared = ["include/*.hpp"]
+fast_shared = ["include/*.hpp", "workload_scenarios.json"]

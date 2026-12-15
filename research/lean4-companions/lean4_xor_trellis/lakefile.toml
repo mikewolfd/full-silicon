@@ -1,0 +1,17 @@
+name = "xor_trellis"
+version = "0.1.0"
+defaultTargets = ["XORTrellisProofs"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "XORTrellisDefs"
+
+[[lean_lib]]
+name = "XORTrellisSpec"
+
+[[lean_lib]]
+name = "XORTrellisProofs"

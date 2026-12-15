@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from types import SimpleNamespace
 import warnings
 
 import mlx.core as mx
@@ -19,6 +20,7 @@ from .expert_offload import (
     slab_capacity_for_ratio,
 )
 from .model import (
+    ColdLMHeadWrapper,
     Qwen4Config,
     Qwen4LanguageModel,
     Qwen4MTPModule,
@@ -65,6 +67,196 @@ _MIXED_EXPERT_FIELDS = frozenset(
         "up_proj_q3",
     }
 )
+
+
+_OMX_EXPERT_SUFFIXES = frozenset(
+    {"hot_weight", "hot_scales", "hot_biases", "xort_packed", "xort_meta"}
+)
+
+_QWEN4_L5_SHARED_EXPERT_FIELDS = frozenset(
+    {
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj",
+    }
+)
+_QWEN4_L5_LINEAR_ATTN_FIELDS = frozenset(
+    {
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.in_proj_b",
+        "linear_attn.in_proj_a",
+        "linear_attn.out_proj",
+    }
+)
+_QWEN4_L5_FULL_ATTN_FIELDS = frozenset(
+    {
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+    }
+)
+
+
+def _allowed_qwen4_l5_dense_fields(layer_type: str) -> frozenset[str]:
+    attn_fields = (
+        _QWEN4_L5_LINEAR_ATTN_FIELDS
+        if layer_type == "linear_attention"
+        else _QWEN4_L5_FULL_ATTN_FIELDS
+    )
+    return attn_fields | _QWEN4_L5_SHARED_EXPERT_FIELDS
+
+
+def _resolve_module_attr(root, rel_path: str):
+    parts = rel_path.split(".")
+    parent = root
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    attr = parts[-1]
+    return parent, attr, getattr(parent, attr)
+
+
+def _pop_retained_biases(module, fields, values, names) -> dict[str, mx.array]:
+    retained: dict[str, mx.array] = {}
+    if not fields:
+        return retained
+    for rel in fields:
+        bk = f"{rel}.bias"
+        if bk in values:
+            target = module
+            for part in rel.split("."):
+                target = getattr(target, part, None)
+            if getattr(target, "bias", None) is not None:
+                retained[rel] = values.pop(bk)
+                names.pop(bk, None)
+    return retained
+
+
+def _is_omx_switch_glu_field(field: str) -> bool:
+    for prefix in ("mlp.switch_mlp.", "mlp.experts."):
+        if field.startswith(prefix):
+            rest = field[len(prefix) :]
+            parts = rest.split(".")
+            if (
+                len(parts) == 2
+                and parts[0] in ("gate_up_proj", "down_proj")
+                and parts[1] in _OMX_EXPERT_SUFFIXES
+            ):
+                return True
+    return False
+
+
+def _bind_omx_switch_glu(
+    config: Qwen4Config,
+    module,
+    layer_idx: int,
+    omx_values: dict[str, mx.array],
+    omx_meta: dict,
+) -> None:
+    """Validate and bind an `OmxXortSwitchGLUAdapter` on `module.mlp.switch_mlp`."""
+    from fast_shared.moe_xort_mixed_metal import _validate_hot_tensors
+    from fast_shared.xor_trellis_metal import validate_xort_g128_tensors
+    from fast_shared.xort_io import OmxXortSwitchGLUAdapter
+
+    prefix = "mlp.switch_mlp."
+    n_hot = int(omx_meta["n_hot_per_layer"][layer_idx])
+    hot_format = str(omx_meta["hot_format"])
+    xort_l = int(omx_meta["xort_L"])
+    gu_layout = str(omx_meta["gu_layout"])
+    act = str(omx_meta["act"])
+    e_tot = int(config.num_experts)
+    e_cold = e_tot - n_hot
+    h_dim = int(config.hidden_size)
+    i_dim = int(config.moe_intermediate_size)
+
+    expected_keys: set[str] = set()
+    if n_hot > 0:
+        for proj in ("gate_up_proj", "down_proj"):
+            expected_keys.add(f"{prefix}{proj}.hot_weight")
+            expected_keys.add(f"{prefix}{proj}.hot_scales")
+            if hot_format == "affine_q4_g64":
+                expected_keys.add(f"{prefix}{proj}.hot_biases")
+    if e_cold > 0:
+        for proj in ("gate_up_proj", "down_proj"):
+            expected_keys.add(f"{prefix}{proj}.xort_packed")
+            expected_keys.add(f"{prefix}{proj}.xort_meta")
+
+    got_keys = set(omx_values.keys())
+    if got_keys != expected_keys:
+        missing = sorted(expected_keys - got_keys)
+        extra = sorted(got_keys - expected_keys)
+        raise ValueError(
+            f"Layer {layer_idx}: oMX-XORT tensor key mismatch "
+            f"(missing={missing}, unexpected={extra})"
+        )
+
+    gu_wh = omx_values.get(f"{prefix}gate_up_proj.hot_weight")
+    gu_sh = omx_values.get(f"{prefix}gate_up_proj.hot_scales")
+    gu_bh = omx_values.get(f"{prefix}gate_up_proj.hot_biases")
+    dn_wh = omx_values.get(f"{prefix}down_proj.hot_weight")
+    dn_sh = omx_values.get(f"{prefix}down_proj.hot_scales")
+    dn_bh = omx_values.get(f"{prefix}down_proj.hot_biases")
+    gu_xp = omx_values.get(f"{prefix}gate_up_proj.xort_packed")
+    gu_xm = omx_values.get(f"{prefix}gate_up_proj.xort_meta")
+    dn_xp = omx_values.get(f"{prefix}down_proj.xort_packed")
+    dn_xm = omx_values.get(f"{prefix}down_proj.xort_meta")
+
+    if n_hot > 0:
+        assert gu_wh is not None and dn_wh is not None
+        if int(gu_wh.shape[0]) != n_hot or int(dn_wh.shape[0]) != n_hot:
+            raise ValueError(
+                f"Layer {layer_idx}: oMX hot expert count mismatch "
+                f"(expected {n_hot}, got gu={gu_wh.shape[0]}, dn={dn_wh.shape[0]})"
+            )
+        gu_wh, gu_sh, gu_bh = _validate_hot_tensors(
+            mx, hot_format, n_hot, 2 * i_dim, h_dim, gu_wh, gu_sh, gu_bh
+        )
+        dn_wh, dn_sh, dn_bh = _validate_hot_tensors(
+            mx, hot_format, n_hot, h_dim, i_dim, dn_wh, dn_sh, dn_bh
+        )
+        if hot_format == "affine_q4_g64":
+            # Guard BF16 activations x FP16 scales against silent FP32 upcast in mx.gather_qmm.
+            if gu_sh is not None and gu_sh.dtype == mx.float16:
+                gu_sh = gu_sh.astype(mx.bfloat16)
+            if gu_bh is not None and gu_bh.dtype == mx.float16:
+                gu_bh = gu_bh.astype(mx.bfloat16)
+            if dn_sh is not None and dn_sh.dtype == mx.float16:
+                dn_sh = dn_sh.astype(mx.bfloat16)
+            if dn_bh is not None and dn_bh.dtype == mx.float16:
+                dn_bh = dn_bh.astype(mx.bfloat16)
+
+    if e_cold > 0:
+        assert gu_xp is not None and gu_xm is not None
+        assert dn_xp is not None and dn_xm is not None
+        ge, gn, _, g2d = validate_xort_g128_tensors(gu_xp, gu_xm, K=h_dim, L=xort_l)
+        de, dn_n, _, d2d = validate_xort_g128_tensors(dn_xp, dn_xm, K=i_dim, L=xort_l)
+        if g2d or d2d or ge != e_cold or de != e_cold or gn != 2 * i_dim or dn_n != h_dim:
+            raise ValueError(
+                f"Layer {layer_idx}: oMX cold XORT shape mismatch "
+                f"(expected e_cold={e_cold}, H={h_dim}, I={i_dim})"
+            )
+
+    module.mlp.switch_mlp = OmxXortSwitchGLUAdapter(
+        k_dim=h_dim,
+        interm_dim=i_dim,
+        num_experts=e_tot,
+        n_hot=n_hot,
+        hot_format=hot_format,
+        L=xort_l,
+        act=act,
+        gu_layout=gu_layout,
+        gu_w_hot=gu_wh,
+        gu_s_hot=gu_sh,
+        gu_b_hot=gu_bh,
+        gu_xort_packed=gu_xp,
+        gu_xort_meta=gu_xm,
+        dn_w_hot=dn_wh,
+        dn_s_hot=dn_sh,
+        dn_b_hot=dn_bh,
+        dn_xort_packed=dn_xp,
+        dn_xort_meta=dn_xm,
+    )
 
 
 def _is_mixed_switch_glu_field(field: str) -> bool:
@@ -522,9 +714,11 @@ def _source_module(name):
     return name.rsplit(".", 1)[0] if tail in ("weight", "weight_scale_inv") else name
 
 
-def _fill(config, module, weights, names, prefix=""):
+def _fill(config, module, weights, names, prefix="", *, skip_paths=None):
     for key, obj in list(module.items()):
         path = prefix + key
+        if skip_paths is not None and path in skip_paths:
+            continue
         if isinstance(obj, (nn.Linear, nn.Embedding, nn.Conv1d, _ExpertProjection)):
             params = _take_fields(weights, path)
             if "weight" not in params:
@@ -535,7 +729,7 @@ def _fill(config, module, weights, names, prefix=""):
         elif isinstance(obj, _SwitchGLU) and (obj._offload is not None or obj.is_mixed_bit):
             continue
         elif isinstance(obj, nn.Module):
-            _fill(config, obj, weights, names, path + ".")
+            _fill(config, obj, weights, names, path + ".", skip_paths=skip_paths)
         elif isinstance(obj, mx.array):
             value = weights.pop(path, None)
             if value is None or value.shape != obj.shape:
@@ -797,9 +991,15 @@ def _complete(
     e8_backend="auto",
     e8_fused_swiglu_min_rows=256,
     l5_manifest=None,
-    l5_layer_set=None,
+    l5_moe_layer_set=None,
+    l5_dense_fields_by_layer=None,
     l5_backend="auto",
-    l5_fused_swiglu_min_rows=256,
+    l5_fused_swiglu_min_rows=128,
+    xort_manifest=None,
+    xort_moe_layer_set=None,
+    xort_dense_fields_by_layer=None,
+    omx_meta=None,
+    omx_layer_set=None,
 ):
     c = model.config
     if component == "embed_tokens":
@@ -826,13 +1026,62 @@ def _complete(
                 and e8_layer_set is not None
                 and int(leaf) in e8_layer_set
             )
-            is_l5_layer = (
+            is_l5_moe_layer = (
                 parts == ["layers", leaf]
                 and l5_manifest is not None
-                and l5_layer_set is not None
-                and int(leaf) in l5_layer_set
+                and l5_moe_layer_set is not None
+                and int(leaf) in l5_moe_layer_set
             )
-            is_custom_adapter_layer = is_e8_layer or is_l5_layer
+            l5_dense_fields = (
+                l5_dense_fields_by_layer.get(int(leaf))
+                if (
+                    parts == ["layers", leaf]
+                    and l5_manifest is not None
+                    and l5_dense_fields_by_layer
+                )
+                else None
+            )
+            is_omx_layer = (
+                parts == ["layers", leaf]
+                and omx_meta is not None
+                and omx_layer_set is not None
+                and int(leaf) in omx_layer_set
+            )
+            is_xort_moe_layer = (
+                parts == ["layers", leaf]
+                and xort_manifest is not None
+                and xort_moe_layer_set is not None
+                and int(leaf) in xort_moe_layer_set
+            )
+            xort_dense_fields = (
+                xort_dense_fields_by_layer.get(int(leaf))
+                if (
+                    parts == ["layers", leaf]
+                    and xort_manifest is not None
+                    and xort_dense_fields_by_layer
+                )
+                else None
+            )
+            is_custom_adapter_layer = (
+                is_e8_layer or is_l5_moe_layer or is_omx_layer or is_xort_moe_layer
+            )
+            omx_values: dict[str, mx.array] = {}
+            if is_omx_layer:
+                for k in list(values):
+                    if _is_omx_switch_glu_field(k):
+                        dest = (
+                            k.replace("mlp.experts.", "mlp.switch_mlp.", 1)
+                            if k.startswith("mlp.experts.")
+                            else k
+                        )
+                        if dest in omx_values:
+                            raise ValueError(f"Conflicting oMX-XORT expert tensor {k}")
+                        omx_values[dest] = values.pop(k)
+                        names.pop(k, None)
+                    elif k.startswith(("mlp.switch_mlp.", "mlp.experts.")):
+                        raise ValueError(
+                            f"Layer {leaf}: conflicting non-oMX SwitchGLU tensor {k} in oMX-XORT layer"
+                        )
             if (
                 not is_custom_adapter_layer
                 and parts == ["layers", leaf]
@@ -861,11 +1110,101 @@ def _complete(
                     _bind_mixed_switch_glu(
                         c, module.mlp.switch_mlp, layer_idx, values, names
                     )
-            _fill(c, module, values, names)
+            l5_retained_biases = _pop_retained_biases(
+                module, l5_dense_fields, values, names
+            )
+            xort_retained_biases = _pop_retained_biases(
+                module, xort_dense_fields, values, names
+            )
+            skip_dense_fields = (
+                (l5_dense_fields | xort_dense_fields)
+                if (l5_dense_fields and xort_dense_fields)
+                else (l5_dense_fields or xort_dense_fields)
+            )
+            _fill(c, module, values, names, skip_paths=skip_dense_fields)
             if values:
                 raise ValueError(
                     f"Unrecognized tensors in {component}: {sorted(values)}"
                 )
+            if l5_dense_fields:
+                from fast_shared.l5_io import (
+                    _build_l5_switch_glu_from_tensors,
+                    load_l5_layer_tensors,
+                    load_l5_linear,
+                )
+
+                layer_idx = int(leaf)
+                l5_tensors = load_l5_layer_tensors(
+                    l5_manifest.root, layer_idx, l5_manifest.layer_files[layer_idx]
+                )
+                try:
+                    for rel in sorted(l5_dense_fields):
+                        stem = f"layers.{layer_idx}.{rel}"
+                        parent_mod, attr, target = _resolve_module_attr(module, rel)
+                        has_expected_bias = getattr(target, "bias", None) is not None
+                        fb_bias = l5_retained_biases.get(rel)
+                        if not has_expected_bias and f"{stem}.bias" in l5_tensors:
+                            raise ValueError(
+                                f"Unexpected L5 overlay bias tensor {stem}.bias "
+                                "on no-bias projection"
+                            )
+                        if (
+                            has_expected_bias
+                            and fb_bias is None
+                            and f"{stem}.bias" not in l5_tensors
+                        ):
+                            raise ValueError(
+                                f"Missing Qwen4 checkpoint tensor {rel}.bias"
+                            )
+                        l5_mod = load_l5_linear(
+                            l5_tensors,
+                            stem,
+                            manifest=l5_manifest,
+                            backend=l5_backend,
+                            fallback_bias=fb_bias,
+                        )
+                        exp_out, exp_in = (
+                            int(target.weight.shape[0]),
+                            int(target.weight.shape[1]),
+                        )
+                        if (
+                            int(l5_mod.out_features) != exp_out
+                            or int(l5_mod.in_features) != exp_in
+                        ):
+                            raise ValueError(
+                                f"L5 projection {stem} expected shape "
+                                f"({exp_out}, {exp_in}), got "
+                                f"({l5_mod.out_features}, {l5_mod.in_features})"
+                            )
+                        if l5_mod.bias is not None:
+                            if l5_mod.bias.dtype not in (
+                                mx.bfloat16,
+                                mx.float16,
+                                mx.float32,
+                            ):
+                                raise ValueError(
+                                    f"L5 projection {stem}.bias has unsupported dtype "
+                                    f"{l5_mod.bias.dtype}; expected bfloat16, float16, "
+                                    "or float32"
+                                )
+                            if tuple(int(d) for d in l5_mod.bias.shape) != (exp_out,):
+                                raise ValueError(
+                                    f"L5 projection {stem}.bias expected shape "
+                                    f"({exp_out},), got "
+                                    f"{tuple(int(d) for d in l5_mod.bias.shape)}"
+                                )
+                        setattr(parent_mod, attr, l5_mod)
+                    if is_l5_moe_layer:
+                        module.mlp.switch_mlp = _build_l5_switch_glu_from_tensors(
+                            l5_tensors,
+                            layer_idx,
+                            manifest=l5_manifest,
+                            fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
+                            backend=l5_backend,
+                        )
+                finally:
+                    l5_mod = None
+                    del l5_tensors
             if hasattr(module, "pack"):
                 module.pack(release_sources=True)
             if is_e8_layer:
@@ -880,7 +1219,7 @@ def _complete(
                     fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                     backend=e8_backend,
                 )
-            elif is_l5_layer:
+            elif is_l5_moe_layer and not l5_dense_fields:
                 from fast_shared.l5_io import load_l5_switch_glu_adapter
 
                 layer_idx = int(leaf)
@@ -892,11 +1231,252 @@ def _complete(
                     fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
                     backend=l5_backend,
                 )
+            elif is_omx_layer:
+                _bind_omx_switch_glu(c, module, int(leaf), omx_values, omx_meta)
+            if is_xort_moe_layer or xort_dense_fields:
+                from fast_shared.xort_io import (
+                    _build_xort_switch_glu_from_tensors,
+                    load_xort_layer_tensors,
+                    load_xort_linear,
+                )
+
+                layer_idx = int(leaf)
+                xort_tensors = load_xort_layer_tensors(
+                    xort_manifest.root, layer_idx, xort_manifest.layer_files[layer_idx]
+                )
+                try:
+                    if is_xort_moe_layer:
+                        module.mlp.switch_mlp = _build_xort_switch_glu_from_tensors(
+                            xort_tensors,
+                            layer_idx,
+                            manifest=xort_manifest,
+                            act="swiglu",
+                        )
+                    if xort_dense_fields:
+                        if "self_attn.o_proj" in xort_dense_fields:
+                            module.self_attn.o_proj = load_xort_linear(
+                                xort_tensors,
+                                f"layers.{layer_idx}.self_attn.o_proj",
+                                manifest=xort_manifest,
+                                fallback_bias=xort_retained_biases.get("self_attn.o_proj"),
+                            )
+                        if "mlp.shared_expert.down_proj" in xort_dense_fields:
+                            module.mlp.shared_expert.down_proj = load_xort_linear(
+                                xort_tensors,
+                                f"layers.{layer_idx}.mlp.shared_expert.down_proj",
+                                manifest=xort_manifest,
+                                fallback_bias=xort_retained_biases.get(
+                                    "mlp.shared_expert.down_proj"
+                                ),
+                            )
+                finally:
+                    del xort_tensors
     _materialize(module)
 
 
-def _finish_head(model, values, names, files, *, cold_head):
+_ST_FLOAT_MX_DTYPES: dict[str, mx.Dtype] = {
+    "BF16": mx.bfloat16,
+    "F16": mx.float16,
+    "F32": mx.float32,
+}
+
+
+def _resolve_safe_rel_safetensors(
+    directory: Path, raw_name: object, *, label: str
+) -> Path:
+    if (
+        not isinstance(raw_name, str)
+        or not raw_name
+        or "\x00" in raw_name
+        or "\\" in raw_name
+    ):
+        raise ValueError(f"Invalid {label}: {raw_name!r}")
+    rel = Path(raw_name)
+    if rel.is_absolute() or ".." in rel.parts or rel.suffix != ".safetensors":
+        raise ValueError(f"Invalid {label}: {raw_name!r}")
+    root = directory.resolve()
+    resolved = (root / rel).resolve()
+    if os.path.commonpath([str(root), str(resolved)]) != str(root) or resolved == root:
+        raise ValueError(f"{label} escapes checkpoint directory: {raw_name!r}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Missing {label}: {resolved}")
+    return resolved
+
+
+def _read_st_tensor_info(
+    sources: dict[str, tuple[Path, str]],
+) -> dict[str, tuple[str, tuple[int, ...]]]:
+    by_path: dict[Path, list[tuple[str, str]]] = defaultdict(list)
+    for field, (path, key) in sources.items():
+        by_path[Path(path)].append((field, key))
+    info: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for path, items in by_path.items():
+        with SafeTensorMMap(path, use_mmap=False, nocache=True) as sf:
+            for field, key in items:
+                tr = sf.tensor(key)
+                info[field] = (tr.kind, tuple(int(d) for d in tr.shape))
+    return info
+
+
+def _read_raw_sources_to_mx(
+    sources: dict[str, tuple[Path, str]],
+) -> dict[str, mx.array]:
+    """Read raw safetensors fields directly without `mx.load` (for tied mmap-embed + resident head)."""
+    from fast_shared.cold_head import SAFETENSORS_DTYPES
+
+    by_path: dict[Path, list[tuple[str, str]]] = defaultdict(list)
+    for field, (path, key) in sources.items():
+        by_path[Path(path)].append((field, key))
+    out: dict[str, mx.array] = {}
+    for path, items in by_path.items():
+        with SafeTensorMMap(path, use_mmap=False, nocache=True) as sf:
+            for field, key in items:
+                tr = sf.tensor(key)
+                dt = np.dtype(SAFETENSORS_DTYPES[tr.kind])
+                buf = np.empty(tr.shape, dtype=dt)
+                tr.read_all_into(buf)
+                arr = mx.array(buf)
+                out[field] = arr.view(mx.bfloat16) if tr.kind == "BF16" else arr
+    return out
+
+
+def _open_bitwoven_head(
+    hi4_path,
+    lo4_path,
+    active_vocab_size: int,
+    *,
+    expected_vocab: int,
+    hidden_size: int,
+    hi4_resident: bool | None,
+    tied: bool,
+):
+    from fast_shared.cold_head import BitWovenQ8ColdLMHead
+
+    eff_hi4_res = (not tied) if hi4_resident is None else bool(hi4_resident)
+    bw_head = BitWovenQ8ColdLMHead(
+        hi4_path,
+        lo4_path,
+        active_vocab_size,
+        hi4_resident=eff_hi4_res,
+        lo4_resident=False,
+        tied_embeddings=tied,
+    )
+    if bw_head.full_vocab_size != int(expected_vocab):
+        got_v = bw_head.full_vocab_size
+        bw_head.close()
+        raise ValueError(
+            f"Bit-woven cold head full_vocab_size={got_v} != expected vocab_size={expected_vocab}"
+        )
+    if bw_head.hidden_size != int(hidden_size):
+        got_h = bw_head.hidden_size
+        bw_head.close()
+        raise ValueError(
+            f"Bit-woven cold head hidden_size={got_h} != model hidden_size={hidden_size}"
+        )
+    return bw_head
+
+
+def _infer_cold_head_spec_and_dtype(
+    config: Qwen4Config,
+    head_sources: dict[str, tuple[Path, str]],
+    *,
+    expected_hidden: int,
+) -> tuple[dict | None, tuple[int, int] | None, mx.Dtype, int]:
+    extra = set(head_sources) - {"weight", "scales", "biases", "bias", "weight_scale_inv"}
+    if extra:
+        raise ValueError(f"Unexpected lm_head checkpoint fields: {sorted(extra)}")
+    info = _read_st_tensor_info(head_sources)
+    w_kind, w_shape = info["weight"]
+    if len(w_shape) != 2:
+        raise ValueError(f"lm_head.weight must be 2D, got shape {w_shape}")
+    full_vocab = int(w_shape[0])
+    w_orig = head_sources["weight"][1]
+    spec = None
+    block = None
+    if "weight_scale_inv" in info:
+        block = _fp8_block_size(config)
+        if w_shape[1] != int(expected_hidden):
+            raise ValueError(
+                f"lm_head.weight expected width {expected_hidden}, got {w_shape}"
+            )
+        out_dtype = mx.bfloat16
+    elif "scales" in info:
+        s_kind, s_shape = info["scales"]
+        spec = _quant_spec(
+            config,
+            _source_module(w_orig),
+            SimpleNamespace(shape=w_shape),
+            SimpleNamespace(shape=s_shape),
+            int(expected_hidden),
+        )
+        if spec["mode"] == "affine" and "biases" not in info:
+            raise ValueError(f"Missing affine biases for {_source_module(w_orig)}")
+        out_dtype = _ST_FLOAT_MX_DTYPES.get(s_kind, mx.bfloat16)
+    else:
+        if w_shape[1] != int(expected_hidden):
+            raise ValueError(
+                f"lm_head.weight expected width {expected_hidden}, got {w_shape}"
+            )
+        out_dtype = _ST_FLOAT_MX_DTYPES.get(w_kind, mx.bfloat16)
+    return spec, block, out_dtype, full_vocab
+
+
+def _validate_bitwoven_head_options(
+    *,
+    cold_head: bool,
+    hi4_path,
+    lo4_path,
+    hi4_resident,
+    tied_embeddings: bool | None = None,
+    allow_deferred_paths: bool = False,
+) -> None:
+    if (hi4_path is None) != (lo4_path is None):
+        raise ValueError(
+            "cold_head_hi4_path and cold_head_lo4_path must be supplied together"
+        )
+    if hi4_resident is not None and not isinstance(hi4_resident, bool):
+        raise ValueError(
+            f"cold_head_hi4_resident must be bool or None, got {type(hi4_resident).__name__}"
+        )
+    if hi4_path is None:
+        if hi4_resident is not None and not allow_deferred_paths:
+            raise ValueError(
+                "cold_head_hi4_resident requires cold_head_hi4_path and cold_head_lo4_path"
+            )
+        return
+    if not cold_head:
+        raise ValueError(
+            "cold_head_hi4_path and cold_head_lo4_path require cold_head=True"
+        )
+    if tied_embeddings is True and hi4_resident is True:
+        raise ValueError(
+            "Resident Q8 bit-weaving is prohibited on tied-embedding models (Wave-3 guardrail); "
+            "use cold_head_hi4_resident=False (Pure-SSD) or an untied lm_head."
+        )
+
+
+def _finish_head(
+    model,
+    values,
+    names,
+    files,
+    *,
+    cold_head,
+    cold_head_hi4_path=None,
+    cold_head_lo4_path=None,
+    cold_head_hi4_resident=None,
+):
     c = model.config
+    tied = bool(c.tie_word_embeddings) or str(names.get("weight", "")).endswith(
+        "embed_tokens.weight"
+    )
+    _validate_bitwoven_head_options(
+        cold_head=bool(cold_head),
+        hi4_path=cold_head_hi4_path,
+        lo4_path=cold_head_lo4_path,
+        hi4_resident=cold_head_hi4_resident,
+        tied_embeddings=tied,
+    )
     weight = values["weight"]
     spec = None
     if "scales" in values:
@@ -916,12 +1496,33 @@ def _finish_head(model, values, names, files, *, cold_head):
     )
     _materialize(model.lm_head)
     if cold_head:
-        model._cold_lm_head = ColdLMHead(
-            {field: (files[key], key) for field, key in names.items()},
-            model.active_vocab_size,
-            spec=spec,
-            fp8_block_size=block,
-        )
+        if cold_head_hi4_path is not None:
+            if model.sample_indices is None:
+                warnings.warn(
+                    "Ignoring cold_head_hi4_path/cold_head_lo4_path because lm_head is already resident "
+                    "and sample_indices is None (pass resident_lm_head=False to serve the "
+                    "bit-woven cold head directly).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                model._cold_lm_head = None
+            else:
+                model._cold_lm_head = _open_bitwoven_head(
+                    cold_head_hi4_path,
+                    cold_head_lo4_path,
+                    model.active_vocab_size,
+                    expected_vocab=int(weight.shape[0]),
+                    hidden_size=int(c.hidden_size),
+                    hi4_resident=cold_head_hi4_resident,
+                    tied=tied,
+                )
+        else:
+            model._cold_lm_head = ColdLMHead(
+                {field: (files[key], key) for field, key in names.items()},
+                model.active_vocab_size,
+                spec=spec,
+                fp8_block_size=block,
+            )
 
 
 def load_qwen4_model(
@@ -937,17 +1538,49 @@ def load_qwen4_model(
     vocab_remapper=None,
     active_vocab_size=None,
     cold_head=True,
-    fp32_router=True,
+    cold_head_hi4_path=None,
+    cold_head_lo4_path=None,
+    cold_head_hi4_resident=None,
+    fp32_router=False,
     cold_expert_offload_ratio="auto",
     cold_expert_hot_ids=None,
-    cold_expert_use_mmap=True,
+    cold_expert_use_mmap=None,
     e8_dir=None,
     e8_backend="auto",
     e8_fused_swiglu_min_rows=256,
     l5_dir=None,
     l5_backend="auto",
-    l5_fused_swiglu_min_rows=256,
+    l5_fused_swiglu_min_rows=128,
+    xort_dir=None,
+    resident_lm_head: bool | None = None,
+    mmap_embeddings: bool | None = None,
+    mmap_embeddings_cache_bytes: int = 8 * 1024 * 1024,
+    mmap_embeddings_nocache: bool = True,
 ):
+    if resident_lm_head is not None and not isinstance(resident_lm_head, bool):
+        raise ValueError(
+            f"resident_lm_head must be bool or None, got {type(resident_lm_head).__name__}"
+        )
+    if mmap_embeddings is not None and not isinstance(mmap_embeddings, bool):
+        raise ValueError(
+            f"mmap_embeddings must be bool or None, got {type(mmap_embeddings).__name__}"
+        )
+    if not isinstance(mmap_embeddings_nocache, bool):
+        raise ValueError(
+            f"mmap_embeddings_nocache must be bool, got {type(mmap_embeddings_nocache).__name__}"
+        )
+    if isinstance(mmap_embeddings_cache_bytes, bool) or int(mmap_embeddings_cache_bytes) < 0:
+        raise ValueError(
+            f"mmap_embeddings_cache_bytes must be a non-negative int, got {mmap_embeddings_cache_bytes!r}"
+        )
+    directory = Path(model_dir)
+    _validate_bitwoven_head_options(
+        cold_head=bool(cold_head),
+        hi4_path=cold_head_hi4_path,
+        lo4_path=cold_head_lo4_path,
+        hi4_resident=cold_head_hi4_resident,
+        allow_deferred_paths=(directory / "config.json").is_file(),
+    )
     if e8_backend not in ("auto", "nax", "simdgroup"):
         raise ValueError(
             f"Unsupported e8_backend={e8_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
@@ -964,8 +1597,50 @@ def load_qwen4_model(
         raise ValueError(
             f"l5_fused_swiglu_min_rows must be >= 0, got {l5_fused_swiglu_min_rows}"
         )
-    directory = Path(model_dir)
     config = Qwen4Config.from_model_dir(directory)
+    has_cfg_bitwoven = bool(config.bitwoven_lm_head)
+    if (
+        has_cfg_bitwoven
+        and bool(cold_head)
+        and cold_head_hi4_path is None
+        and cold_head_lo4_path is None
+    ):
+        bw_cfg = config.bitwoven_lm_head
+        cold_head_hi4_path = _resolve_safe_rel_safetensors(
+            directory, bw_cfg.get("hi4_file"), label="bitwoven_lm_head.hi4_file"
+        )
+        cold_head_lo4_path = _resolve_safe_rel_safetensors(
+            directory, bw_cfg.get("lo4_file"), label="bitwoven_lm_head.lo4_file"
+        )
+        if cold_head_hi4_resident is None and "hi4_resident" in bw_cfg:
+            cfg_hi4_res = bw_cfg["hi4_resident"]
+            if not isinstance(cfg_hi4_res, bool):
+                raise ValueError(
+                    f"bitwoven_lm_head.hi4_resident must be bool, got {type(cfg_hi4_res).__name__}"
+                )
+            cold_head_hi4_resident = cfg_hi4_res
+    if resident_lm_head is not None:
+        eff_resident_lm_head = bool(resident_lm_head)
+    elif config.cold_head_resident is not None:
+        eff_resident_lm_head = bool(config.cold_head_resident)
+    elif has_cfg_bitwoven:
+        eff_resident_lm_head = False
+    else:
+        eff_resident_lm_head = True
+    if not eff_resident_lm_head and not cold_head:
+        raise ValueError("resident_lm_head=False requires cold_head=True")
+    eff_mmap_embeddings = (
+        bool(mmap_embeddings)
+        if mmap_embeddings is not None
+        else bool(config.mmap_embeddings)
+    )
+    _validate_bitwoven_head_options(
+        cold_head=bool(cold_head),
+        hi4_path=cold_head_hi4_path,
+        lo4_path=cold_head_lo4_path,
+        hi4_resident=cold_head_hi4_resident,
+        tied_embeddings=bool(config.tie_word_embeddings),
+    )
     index = _index(directory)
 
     e8_manifest = None
@@ -988,46 +1663,229 @@ def load_qwen4_model(
 
     l5_manifest = None
     l5_layer_set: set[int] = set()
+    l5_moe_layer_set: set[int] = set()
+    l5_incomplete_moe_layers: list[tuple[int, str, str]] = []
+    l5_dense_fields_by_layer: dict[int, set[str]] = {}
+    l5_dense_bias_fields_by_layer: dict[int, set[str]] = {}
+    l5_projection_count = 0
     if l5_dir is not None:
-        from fast_shared.l5_io import discover_l5_layer_files
+        from fast_shared.l5_io import (
+            discover_l5_layer_files,
+            discover_l5_layer_projections,
+        )
 
         l5_manifest = discover_l5_layer_files(l5_dir)
-        if l5_manifest.kind not in ("moe", "mixed"):
+        if l5_manifest.kind not in ("dense", "moe", "mixed"):
             raise ValueError(
-                f"Qwen4 MoE direct load requires L5 manifest kind 'moe' or 'mixed', "
+                f"Qwen4 direct load requires L5 manifest kind 'dense', 'moe', or 'mixed', "
                 f"got {l5_manifest.kind!r} in {l5_manifest.root}"
             )
-        bad_l5_layers = [
-            li
-            for li in l5_manifest.layer_files
-            if not (0 <= li < config.num_hidden_layers)
-        ]
-        if bad_l5_layers:
-            raise ValueError(
-                f"L5 manifest contains layer indices out of range "
-                f"[0, {config.num_hidden_layers}): {bad_l5_layers}"
-            )
+        l5_fused_by_layer, l5_bias_by_layer = discover_l5_layer_projections(
+            l5_manifest, num_hidden_layers=config.num_hidden_layers
+        )
         l5_layer_set = set(l5_manifest.layer_files)
+        for li, stems in sorted(l5_fused_by_layer.items()):
+            pfx = f"layers.{li}."
+            sw_pfx = f"{pfx}mlp.switch_mlp."
+            gu_stem = f"{sw_pfx}gate_up_proj"
+            dn_stem = f"{sw_pfx}down_proj"
+            l5_projection_count += len(stems)
+            sw_stems = {s for s in stems if s.startswith(sw_pfx)}
+            unexpected_sw = sorted(sw_stems - {gu_stem, dn_stem})
+            if unexpected_sw:
+                raise ValueError(
+                    f"Unsupported Qwen4 L5 SwitchGLU projection(s) on layer {li}: "
+                    f"{unexpected_sw}"
+                )
+            for s in sorted(sw_stems):
+                sw_codec = l5_manifest.resolve_projection_spec(s)["codec"]
+                if sw_codec != "l5_box_g64":
+                    raise ValueError(
+                        f"Unsupported L5 SwitchGLU codec {sw_codec!r} for {s!r}; "
+                        "expected 'l5_box_g64'"
+                    )
+            has_gu = gu_stem in sw_stems
+            has_dn = dn_stem in sw_stems
+            if has_gu or has_dn:
+                l5_moe_layer_set.add(li)
+                if has_gu != has_dn:
+                    l5_incomplete_moe_layers.append((li, gu_stem, dn_stem))
+            dense_fields = {
+                s[len(pfx) :] for s in stems if not s.startswith(sw_pfx)
+            }
+            if dense_fields:
+                allowed_dense = _allowed_qwen4_l5_dense_fields(config.layer_types[li])
+                unexpected_dense = sorted(dense_fields - allowed_dense)
+                if unexpected_dense:
+                    raise ValueError(
+                        f"Unsupported Qwen4 L5 projection(s) on layer {li} "
+                        f"(layer_type={config.layer_types[li]!r}): {unexpected_dense}; "
+                        f"supported dense fields: {sorted(allowed_dense)}"
+                    )
+                l5_dense_fields_by_layer[li] = dense_fields
+                bias_fields = {
+                    s[len(pfx) :]
+                    for s in l5_bias_by_layer.get(li, ())
+                    if s[len(pfx) :] in dense_fields
+                }
+                allowed_bias = (
+                    _QWEN4_L5_FULL_ATTN_FIELDS if config.attention_bias else frozenset()
+                )
+                unexpected_bias = sorted(bias_fields - allowed_bias)
+                if unexpected_bias:
+                    raise ValueError(
+                        f"Unexpected L5 overlay bias tensor(s) on layer {li}: "
+                        f"{[f'{rel}.bias' for rel in unexpected_bias]}"
+                    )
+                l5_dense_bias_fields_by_layer[li] = bias_fields
+        if l5_manifest.kind == "dense" and l5_moe_layer_set:
+            raise ValueError(
+                f"L5 manifest kind 'dense' in {l5_manifest.root} cannot contain "
+                f"MoE switch_mlp projections (layers {sorted(l5_moe_layer_set)}); "
+                "use kind 'moe' or 'mixed'"
+            )
+        if l5_manifest.kind == "moe" and l5_dense_fields_by_layer:
+            raise ValueError(
+                f"L5 manifest kind 'moe' in {l5_manifest.root} cannot contain "
+                f"dense projections (layers {sorted(l5_dense_fields_by_layer)}); "
+                "use kind 'dense' or 'mixed'"
+            )
 
-    if e8_layer_set and l5_layer_set:
-        overlap = sorted(e8_layer_set & l5_layer_set)
+    if e8_layer_set and l5_moe_layer_set:
+        overlap = sorted(e8_layer_set & l5_moe_layer_set)
         if overlap:
             raise ValueError(
                 f"Conflicting e8_dir and l5_dir both cover layer indices: {overlap}"
             )
 
+    xort_manifest = None
+    xort_layer_set: set[int] = set()
+    xort_moe_layer_set: set[int] = set()
+    xort_dense_fields_by_layer: dict[int, set[str]] = {}
+    xort_dense_bias_fields_by_layer: dict[int, set[str]] = {}
+    xort_projection_count = 0
+    if xort_dir is not None:
+        from fast_shared.xort_io import (
+            discover_xort_layer_files,
+            discover_xort_layer_projections,
+        )
+
+        xort_manifest = discover_xort_layer_files(
+            xort_dir, num_hidden_layers=config.num_hidden_layers
+        )
+        xort_weight_by_layer, xort_bias_by_layer = discover_xort_layer_projections(
+            xort_manifest, num_hidden_layers=config.num_hidden_layers
+        )
+        xort_layer_set = set(xort_manifest.layer_files)
+        for li, stems in sorted(xort_weight_by_layer.items()):
+            pfx = f"layers.{li}."
+            xort_projection_count += len(stems)
+            if f"{pfx}mlp.switch_mlp.gate_up_proj" in stems:
+                xort_moe_layer_set.add(li)
+            dense_fields = {
+                s[len(pfx) :]
+                for s in stems
+                if not s.startswith(f"{pfx}mlp.switch_mlp.")
+            }
+            if dense_fields:
+                is_lin = config.layer_types[li] == "linear_attention"
+                allowed_dense = {"mlp.shared_expert.down_proj"}
+                if not is_lin:
+                    allowed_dense.add("self_attn.o_proj")
+                unexpected_dense = sorted(dense_fields - allowed_dense)
+                if unexpected_dense:
+                    raise ValueError(
+                        f"Unsupported Qwen4 packed-loader XORT projection(s) on layer {li} "
+                        f"(layer_type={config.layer_types[li]!r}): {unexpected_dense}; "
+                        f"supported dense fields: {sorted(allowed_dense)}"
+                    )
+                xort_dense_fields_by_layer[li] = dense_fields
+                xort_dense_bias_fields_by_layer[li] = {
+                    s[len(pfx) :]
+                    for s in xort_bias_by_layer.get(li, ())
+                    if s[len(pfx) :] in dense_fields
+                }
+
+    if xort_moe_layer_set and e8_layer_set:
+        overlap = sorted(xort_moe_layer_set & e8_layer_set)
+        if overlap:
+            raise ValueError(
+                f"Conflicting xort_dir and e8_dir both cover layer indices: {overlap}"
+            )
+    if xort_moe_layer_set and l5_moe_layer_set:
+        overlap = sorted(xort_moe_layer_set & l5_moe_layer_set)
+        if overlap:
+            raise ValueError(
+                f"Conflicting xort_dir and l5_dir both cover layer indices: {overlap}"
+            )
+    if xort_dense_fields_by_layer and l5_dense_fields_by_layer:
+        dense_overlap = sorted(
+            f"layers.{li}.{rel}"
+            for li in (set(xort_dense_fields_by_layer) & set(l5_dense_fields_by_layer))
+            for rel in (xort_dense_fields_by_layer[li] & l5_dense_fields_by_layer[li])
+        )
+        if dense_overlap:
+            raise ValueError(
+                f"Conflicting xort_dir and l5_dir both cover dense projections: "
+                f"{dense_overlap}"
+            )
+
+    omx_meta = None
+    if config.omx_xort:
+        from fast_shared.moe_xort_mixed_metal import validate_omx_xort_metadata
+
+        omx_meta = validate_omx_xort_metadata(
+            {"omx_xort": config.omx_xort},
+            num_layers=config.num_hidden_layers,
+            num_experts=config.num_experts,
+            default_act="swiglu",
+        )
+        if config.mixed_bit_experts:
+            raise ValueError(
+                "Conflicting config.json metadata: both 'omx_xort' and 'mixed_bit_experts' are present"
+            )
+
     mixed_layer_set: set[int] = set()
+    omx_layer_set: set[int] = set()
     for original in index:
         key = _canonical(original)
         if m_lay := _LAYER.match(key):
             comp = m_lay[0][:-1]
             fld = key[m_lay.end() :]
-            if comp.startswith("layers.") and _is_mixed_switch_glu_field(fld):
-                mixed_layer_set.add(int(comp.split(".", 1)[1]))
+            if comp.startswith("layers."):
+                if _is_mixed_switch_glu_field(fld):
+                    mixed_layer_set.add(int(comp.split(".", 1)[1]))
+                if _is_omx_switch_glu_field(fld):
+                    omx_layer_set.add(int(comp.split(".", 1)[1]))
 
-    custom_adapter_layers = e8_layer_set | l5_layer_set
+    if omx_layer_set and omx_meta is None:
+        raise ValueError(
+            f"Layers {sorted(omx_layer_set)} contain oMX-XORT expert tensors without "
+            "config.json['omx_xort'] metadata"
+        )
+    if omx_layer_set and (e8_layer_set | l5_moe_layer_set | xort_moe_layer_set):
+        overlap = sorted(
+            omx_layer_set & (e8_layer_set | l5_moe_layer_set | xort_moe_layer_set)
+        )
+        if overlap:
+            raise ValueError(
+                f"Conflicting oMX-XORT and e8_dir/l5_dir/xort_dir both cover layer indices: {overlap}"
+            )
+    if l5_incomplete_moe_layers:
+        li, gu_stem, dn_stem = l5_incomplete_moe_layers[0]
+        raise ValueError(
+            f"L5 layer {li} must provide both {gu_stem!r} and {dn_stem!r}"
+        )
+    if omx_layer_set and mixed_layer_set:
+        overlap = sorted(omx_layer_set & mixed_layer_set)
+        if overlap:
+            raise ValueError(
+                f"Conflicting oMX-XORT and mixed-bit SwitchGLU tensors cover layer indices: {overlap}"
+            )
+
+    custom_adapter_layers = e8_layer_set | l5_moe_layer_set | xort_moe_layer_set
     all_layers_resident_custom = (
-        len(custom_adapter_layers | mixed_layer_set) == config.num_hidden_layers
+        len(custom_adapter_layers | mixed_layer_set | omx_layer_set) == config.num_hidden_layers
     )
     if (
         all_layers_resident_custom
@@ -1053,15 +1911,43 @@ def load_qwen4_model(
             "Cold-expert LRU offload is not supported on mixed-bit SwitchGLU layers; "
             "pass cold_expert_offload_ratio=0.0."
         )
+    if omx_layer_set and (
+        (cold_expert_offload_ratio != "auto" and eff_offload_ratio > 0.0)
+        or (hot_ids_map is not None and any(li in omx_layer_set for li in hot_ids_map))
+    ):
+        raise ValueError(
+            "Cold-expert LRU offload is not supported on oMX-XORT SwitchGLU layers; "
+            "pass cold_expert_offload_ratio=0.0."
+        )
     eff_fp32_router = bool(fp32_router)
+    rec_rt = (
+        config.omx_xort.get("recommended_runtime")
+        if isinstance(config.omx_xort, dict)
+        else None
+    )
+    if not eff_fp32_router and (
+        has_cfg_bitwoven
+        or (isinstance(rec_rt, dict) and rec_rt.get("fp32_router") is True)
+    ):
+        warnings.warn(
+            "Loading 16 GB residency Qwen4 checkpoint with fp32_router=False; "
+            "pass fp32_router=True for qualified routing accuracy.",
+            UserWarning,
+            stacklevel=2,
+        )
     model = Qwen4LanguageModel(config, load_mtp=load_mtp, fp32_router=eff_fp32_router)
+    if not eff_resident_lm_head:
+        model.lm_head = None
     model._model_dir = directory
     model._fp32_router = eff_fp32_router
     model._cold_expert_offload_ratio = (
         0.0 if all_layers_resident_custom else float(eff_offload_ratio)
     )
     offload_pool = (
-        ExpertOffloadPool(use_mmap=bool(cold_expert_use_mmap))
+        ExpertOffloadPool(
+            use_mmap=(None if cold_expert_use_mmap is None else bool(cold_expert_use_mmap)),
+            nocache=None,
+        )
         if (
             not all_layers_resident_custom
             and (eff_offload_ratio > 0.0 or hot_ids_map is not None)
@@ -1072,8 +1958,11 @@ def load_qwen4_model(
     model._l5_dir = None
     model._l5_backend = None
     model._l5_load_stats = None
-    # Release placeholder lazy `_SwitchGLU` tensors on E8/L5-replaced layers BEFORE any shard eval.
-    for li in custom_adapter_layers:
+    model._xort_dir = None
+    model._xort_installed_layers = ()
+    model._xort_load_stats = None
+    # Release placeholder lazy `_SwitchGLU` tensors on E8/L5/oMX layers BEFORE any shard eval.
+    for li in custom_adapter_layers | omx_layer_set:
         model.layers[li].mlp.switch_mlp = None
     for li in mixed_layer_set - custom_adapter_layers:
         model.layers[li].mlp.switch_mlp.pop("gate_up_proj", None)
@@ -1108,7 +1997,7 @@ def load_qwen4_model(
         offload_layer_sources: dict[int, dict[str, tuple[Path, str]]] = defaultdict(dict)
         if offload_pool is not None:
             for li in range(config.num_hidden_layers):
-                if li in custom_adapter_layers or li in mixed_layer_set:
+                if li in custom_adapter_layers or li in mixed_layer_set or li in omx_layer_set:
                     continue
                 if hot_ids_map is not None and li in hot_ids_map:
                     prewarm = select_hot_expert_ids(
@@ -1131,8 +2020,13 @@ def load_qwen4_model(
         names = defaultdict(dict)
         pending = defaultdict(dict)
         all_base_shards: set[Path] = set()
+        embed_sources: dict[str, tuple[Path, str]] = {}
+        lm_head_sources: dict[str, tuple[Path, str]] = {}
         skipped_e8_moe_keys = 0
         skipped_l5_moe_keys = 0
+        skipped_l5_dense_keys = 0
+        skipped_xort_moe_keys = 0
+        skipped_xort_dense_keys = 0
         for original, path in index.items():
             all_base_shards.add(path)
             key = _canonical(original)
@@ -1161,15 +2055,54 @@ def load_qwen4_model(
                 if layer_idx in e8_layer_set:
                     skipped_e8_moe_keys += 1
                     continue
-            if (
-                l5_layer_set
-                and component.startswith("layers.")
-                and field.startswith(("mlp.switch_mlp.", "mlp.experts."))
-            ):
+            if l5_layer_set and component.startswith("layers."):
                 layer_idx = int(component.split(".", 1)[1])
-                if layer_idx in l5_layer_set:
+                if layer_idx in l5_moe_layer_set and field.startswith(
+                    ("mlp.switch_mlp.", "mlp.experts.")
+                ):
                     skipped_l5_moe_keys += 1
                     continue
+                l5_dense = l5_dense_fields_by_layer.get(layer_idx)
+                if l5_dense:
+                    if (
+                        field.endswith(
+                            (".weight", ".scales", ".biases", ".weight_scale_inv")
+                        )
+                        and field.rsplit(".", 1)[0] in l5_dense
+                    ):
+                        skipped_l5_dense_keys += 1
+                        continue
+                    if (
+                        field.endswith(".bias")
+                        and field.rsplit(".", 1)[0]
+                        in l5_dense_bias_fields_by_layer.get(layer_idx, ())
+                    ):
+                        skipped_l5_dense_keys += 1
+                        continue
+            if xort_layer_set and component.startswith("layers."):
+                layer_idx = int(component.split(".", 1)[1])
+                if layer_idx in xort_moe_layer_set and field.startswith(
+                    ("mlp.switch_mlp.", "mlp.experts.")
+                ):
+                    skipped_xort_moe_keys += 1
+                    continue
+                xort_dense = xort_dense_fields_by_layer.get(layer_idx)
+                if xort_dense:
+                    if (
+                        field.endswith(
+                            (".weight", ".scales", ".biases", ".weight_scale_inv")
+                        )
+                        and field.rsplit(".", 1)[0] in xort_dense
+                    ):
+                        skipped_xort_dense_keys += 1
+                        continue
+                    if (
+                        field.endswith(".bias")
+                        and field.rsplit(".", 1)[0]
+                        in xort_dense_bias_fields_by_layer.get(layer_idx, ())
+                    ):
+                        skipped_xort_dense_keys += 1
+                        continue
             if (
                 offload_layer_caps
                 and component.startswith("layers.")
@@ -1181,6 +2114,16 @@ def load_qwen4_model(
                         raise ValueError(f"Duplicate checkpoint tensor {key}")
                     offload_layer_sources[layer_idx][field] = (path, original)
                     continue
+            if component == "embed_tokens" and eff_mmap_embeddings:
+                if field in embed_sources:
+                    raise ValueError(f"Duplicate checkpoint tensor {key}")
+                embed_sources[field] = (path, original)
+                continue
+            if component == "lm_head" and not eff_resident_lm_head:
+                if field in lm_head_sources:
+                    raise ValueError(f"Duplicate checkpoint tensor {key}")
+                lm_head_sources[field] = (path, original)
+                continue
             if field in names[component]:
                 raise ValueError(f"Duplicate checkpoint tensor {key}")
             by_shard[path].append((component, field, original))
@@ -1196,6 +2139,146 @@ def load_qwen4_model(
             required.add("lm_head")
         if load_mtp:
             required |= _REQUIRED_MTP_COMPONENTS
+
+        if eff_mmap_embeddings:
+            if "weight" not in embed_sources:
+                raise ValueError("Missing Qwen4 checkpoint components: ['embed_tokens']")
+            if "weight_scale_inv" in embed_sources:
+                raise ValueError(
+                    "FP8 embed_tokens is not supported with mmap_embeddings=True"
+                )
+            extra_emb = set(embed_sources) - {"weight", "scales", "biases"}
+            if extra_emb:
+                raise ValueError(
+                    f"Unexpected embed_tokens checkpoint fields: {sorted(extra_emb)}"
+                )
+            emb_info = _read_st_tensor_info(embed_sources)
+            if "scales" in emb_info:
+                _quant_spec(
+                    config,
+                    _source_module(embed_sources["weight"][1]),
+                    SimpleNamespace(shape=emb_info["weight"][1]),
+                    SimpleNamespace(shape=emb_info["scales"][1]),
+                    int(config.hidden_size),
+                )
+                emb_out_dtype = _ST_FLOAT_MX_DTYPES.get(
+                    emb_info["scales"][0], mx.bfloat16
+                )
+            else:
+                emb_out_dtype = _ST_FLOAT_MX_DTYPES.get(
+                    emb_info["weight"][0], mx.bfloat16
+                )
+            from fast_shared.cold_head import MMapEmbeddingTable
+
+            w_path, w_orig = embed_sources["weight"]
+            s_path, s_orig = embed_sources.get("scales", (None, None))
+            b_path, b_orig = embed_sources.get("biases", (None, None))
+            mmap_emb = MMapEmbeddingTable(
+                w_path,
+                weight_key=w_orig,
+                scales_key=s_orig,
+                biases_key=b_orig,
+                scales_path=s_path,
+                biases_path=b_path,
+                hidden_size=int(config.hidden_size),
+                nocache=bool(mmap_embeddings_nocache),
+                cache_max_bytes=int(mmap_embeddings_cache_bytes),
+                out_dtype=emb_out_dtype,
+            )
+            if mmap_emb.vocab_size != int(config.vocab_size) or mmap_emb.hidden_size != int(
+                config.hidden_size
+            ):
+                got_shape = (mmap_emb.vocab_size, mmap_emb.hidden_size)
+                mmap_emb.close()
+                raise ValueError(
+                    f"embed_tokens.weight expected {(config.vocab_size, config.hidden_size)}, got {got_shape}"
+                )
+            model.embed_tokens = mmap_emb
+            required.discard("embed_tokens")
+
+        if not eff_resident_lm_head:
+            if cold_head_hi4_path is not None:
+                if "weight" in lm_head_sources:
+                    lm_info = _read_st_tensor_info({"weight": lm_head_sources["weight"]})
+                    lm_shape = lm_info["weight"][1]
+                    if len(lm_shape) != 2:
+                        raise ValueError(
+                            f"lm_head.weight must be 2D, got shape {lm_shape}"
+                        )
+                    expected_vocab = int(lm_shape[0])
+                else:
+                    expected_vocab = int(config.vocab_size)
+                bw_head = _open_bitwoven_head(
+                    cold_head_hi4_path,
+                    cold_head_lo4_path,
+                    model.active_vocab_size,
+                    expected_vocab=expected_vocab,
+                    hidden_size=int(config.hidden_size),
+                    hi4_resident=cold_head_hi4_resident,
+                    tied=bool(config.tie_word_embeddings),
+                )
+                model._cold_lm_head = bw_head
+                model.lm_head = ColdLMHeadWrapper(
+                    bw_head, sample_indices=model.sample_indices
+                )
+                required.discard("lm_head")
+            else:
+                if lm_head_sources:
+                    head_sources = lm_head_sources
+                elif config.tie_word_embeddings:
+                    head_sources = (
+                        embed_sources
+                        if eff_mmap_embeddings
+                        else {
+                            fld: (index[orig], orig)
+                            for fld, orig in names.get("embed_tokens", {}).items()
+                        }
+                    )
+                else:
+                    head_sources = {}
+                if "weight" not in head_sources:
+                    raise ValueError("Missing Qwen4 checkpoint components: ['lm_head']")
+                h_spec, h_block, h_out_dtype, h_vocab = _infer_cold_head_spec_and_dtype(
+                    config, head_sources, expected_hidden=int(config.hidden_size)
+                )
+                if h_vocab < model.active_vocab_size:
+                    raise ValueError(
+                        "Checkpoint output head is smaller than the active vocabulary"
+                    )
+                cold = ColdLMHead(
+                    head_sources,
+                    model.active_vocab_size,
+                    spec=h_spec,
+                    fp8_block_size=h_block,
+                )
+                model._cold_lm_head = cold
+                model.lm_head = ColdLMHeadWrapper(
+                    cold,
+                    sample_indices=model.sample_indices,
+                    out_dtype=h_out_dtype,
+                )
+                required.discard("lm_head")
+        elif (
+            eff_mmap_embeddings
+            and config.tie_word_embeddings
+            and "lm_head" not in names
+        ):
+            # Tied checkpoint with mmap embeddings + resident head: load head rows via SafeTensorMMap
+            # so `embed_tokens` stays out of `mx.load` (Qwen4-35B is untied).
+            tied_vals = _read_raw_sources_to_mx(embed_sources)
+            tied_names = {fld: orig for fld, (_, orig) in embed_sources.items()}
+            _finish_head(
+                model,
+                tied_vals,
+                tied_names,
+                index,
+                cold_head=cold_head,
+                cold_head_hi4_path=cold_head_hi4_path,
+                cold_head_lo4_path=cold_head_lo4_path,
+                cold_head_hi4_resident=cold_head_hi4_resident,
+            )
+            del tied_vals
+
         if missing := required - remaining.keys():
             raise ValueError(f"Missing Qwen4 checkpoint components: {sorted(missing)}")
 
@@ -1216,12 +2299,31 @@ def load_qwen4_model(
                 values = pending.pop(component)
                 if component == "lm_head":
                     _finish_head(
-                        model, values, names[component], index, cold_head=cold_head
+                        model,
+                        values,
+                        names[component],
+                        index,
+                        cold_head=cold_head,
+                        cold_head_hi4_path=cold_head_hi4_path,
+                        cold_head_lo4_path=cold_head_lo4_path,
+                        cold_head_hi4_resident=cold_head_hi4_resident,
                     )
                 elif component in required:
-                    if component == "embed_tokens" and "lm_head" not in names:
+                    if (
+                        component == "embed_tokens"
+                        and eff_resident_lm_head
+                        and "lm_head" not in names
+                        and not lm_head_sources
+                    ):
                         _finish_head(
-                            model, values, names[component], index, cold_head=cold_head
+                            model,
+                            values,
+                            names[component],
+                            index,
+                            cold_head=cold_head,
+                            cold_head_hi4_path=cold_head_hi4_path,
+                            cold_head_lo4_path=cold_head_lo4_path,
+                            cold_head_hi4_resident=cold_head_hi4_resident,
                         )
                     _complete(
                         model,
@@ -1237,9 +2339,15 @@ def load_qwen4_model(
                         e8_backend=e8_backend,
                         e8_fused_swiglu_min_rows=e8_fused_swiglu_min_rows,
                         l5_manifest=l5_manifest,
-                        l5_layer_set=l5_layer_set,
+                        l5_moe_layer_set=l5_moe_layer_set,
+                        l5_dense_fields_by_layer=l5_dense_fields_by_layer,
                         l5_backend=l5_backend,
                         l5_fused_swiglu_min_rows=l5_fused_swiglu_min_rows,
+                        xort_manifest=xort_manifest,
+                        xort_moe_layer_set=xort_moe_layer_set,
+                        xort_dense_fields_by_layer=xort_dense_fields_by_layer,
+                        omx_meta=omx_meta,
+                        omx_layer_set=omx_layer_set,
                     )
                 else:
                     raise ValueError(
@@ -1269,13 +2377,14 @@ def load_qwen4_model(
             }
         if l5_manifest is not None:
             opened_base_shards = sorted(p.name for p in by_shard.keys())
-            skipped_moe_only_shards = sorted(
+            skipped_base_shards = sorted(
                 p.name for p in (all_base_shards - set(by_shard.keys()))
             )
             model._l5_dir = l5_manifest.root
             model._l5_backend = str(l5_backend)
             model._l5_load_stats = {
                 "format_version": l5_manifest.format_version,
+                "codec": l5_manifest.codec,
                 "kind": l5_manifest.kind,
                 "box_bits": l5_manifest.box_bits,
                 "symmetric": l5_manifest.symmetric,
@@ -1285,10 +2394,39 @@ def load_qwen4_model(
                 "fused_swiglu_min_rows": int(l5_fused_swiglu_min_rows),
                 "loaded_l5_layers": sorted(l5_layer_set),
                 "loaded_l5_layer_count": len(l5_layer_set),
+                "loaded_l5_moe_layers": sorted(l5_moe_layer_set),
+                "loaded_l5_dense_layers": sorted(l5_dense_fields_by_layer),
+                "loaded_l5_projection_count": l5_projection_count,
                 "skipped_moe_tensor_count": skipped_l5_moe_keys,
+                "skipped_dense_tensor_count": skipped_l5_dense_keys,
+                "skipped_tensor_count": skipped_l5_moe_keys + skipped_l5_dense_keys,
                 "total_base_shards": len(all_base_shards),
                 "opened_base_shards": len(opened_base_shards),
-                "skipped_moe_only_shards": skipped_moe_only_shards,
+                "skipped_moe_only_shards": skipped_base_shards,
+                "skipped_base_shards": skipped_base_shards,
+            }
+        if xort_manifest is not None:
+            opened_base_shards = sorted(p.name for p in by_shard.keys())
+            skipped_base_shards = sorted(
+                p.name for p in (all_base_shards - set(by_shard.keys()))
+            )
+            model._xort_dir = xort_manifest.root
+            model._xort_installed_layers = tuple(sorted(xort_layer_set))
+            model._xort_load_stats = {
+                "format_version": xort_manifest.format_version,
+                "codec": xort_manifest.codec,
+                "kind": xort_manifest.kind,
+                "L": xort_manifest.L,
+                "loaded_xort_layers": sorted(xort_layer_set),
+                "loaded_xort_layer_count": len(xort_layer_set),
+                "loaded_xort_moe_layers": sorted(xort_moe_layer_set),
+                "loaded_xort_projection_count": xort_projection_count,
+                "skipped_moe_tensor_count": skipped_xort_moe_keys,
+                "skipped_dense_tensor_count": skipped_xort_dense_keys,
+                "skipped_tensor_count": skipped_xort_moe_keys + skipped_xort_dense_keys,
+                "total_base_shards": len(all_base_shards),
+                "opened_base_shards": len(opened_base_shards),
+                "skipped_base_shards": skipped_base_shards,
             }
         return model
     except BaseException:
@@ -1303,7 +2441,7 @@ class _MtpLoadProxy:
 
 
 def load_qwen4_mtp(
-    model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = True
+    model: Qwen4LanguageModel, model_dir, *, fp32_router: bool = False
 ) -> Qwen4MTPModule:
     """Lazily load and validate only `mtp.*` tensors from `model_dir`, publishing after completion."""
     if model.mtp is not None:

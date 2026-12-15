@@ -1,0 +1,138 @@
+{
+ "tool": "research/lean4-companions/verify_all_lean.py",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+ "host": {
+  "machine": "arm64",
+  "system": "Darwin",
+  "release": "25.6.0"
+ },
+ "options": {
+  "tier": "standard",
+  "suites": [
+   "sparsity_bpe"
+  ],
+  "stages": [
+   "static",
+   "build",
+   "leanchecker",
+   "audit",
+   "verifiers"
+  ],
+  "vacuity": false,
+  "vacuity_sample": 0,
+  "paranoid": false,
+  "jobs": 1
+ },
+ "started_unix": 1797272671,
+ "wall_sec": 170.9,
+ "swap_used_mib_before": 9303.94,
+ "swap_used_mib_after": 9303.94,
+ "summary": {
+  "suites": 1,
+  "passed": 1,
+  "failed": 0
+ },
+ "results": [
+  {
+   "id": "sparsity_bpe",
+   "path": "research/lean4-companions/lean4_sparsity_bpe",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2521
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache SparsityBPEProofs",
+     "rc": 0,
+     "sec": 1.2,
+     "peak_rss_gib": 0.699,
+     "tail": [
+      "\u26a0 [4188/4192] Replayed SparsityBPEDefs",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.Convex.Function` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Exp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Card` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Sort` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.List.Lex` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.GroupTheory.Perm.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4189/4192] Ran SparsityBPEDefs:irArts",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.Convex.Function` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Exp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Card` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Sort` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.List.Lex` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.GroupTheory.Perm.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4190/4192] Replayed SparsityBPEProofs",
+      "warning: SparsityBPEProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4191/4192] Ran SparsityBPEProofs:irArts",
+      "warning: SparsityBPEProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (4192 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker SparsityBPEProofs",
+       "rc": 0,
+       "sec": 6.9,
+       "peak_rss_gib": 1.903,
+       "tail": [],
+       "module": "SparsityBPEProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py SparsityBPEProofs.lean --run-lean --lake-dir . --spec SparsityBPESpec.lean",
+       "rc": 0,
+       "sec": 4.8,
+       "peak_rss_gib": 2.472,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "SparsityBPEProofs.lean vs SparsityBPESpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 verify_suite2.py",
+       "rc": 0,
+       "sec": 158.1,
+       "peak_rss_gib": 2.451,
+       "tail": [
+        "VERIFICATION STATUS: PASS",
+        "  static_defs_audit: rc=0 (AUDIT PASSED (0 errors, 0 warning(s)))",
+        "  official_audit_run_lean: rc=0 (AUDIT PASSED (0 errors, 0 warning(s)))",
+        "  print_axioms: checked=14/14 all_standard=True",
+        "  exhaustive_vacuity_probe: rejected=14/14",
+        "  leanchecker: rc=0 wall_s=6.495",
+        "  leanchecker_paranoid: rc=0 wall_s=7.007"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 170.9
+  }
+ ]
+}

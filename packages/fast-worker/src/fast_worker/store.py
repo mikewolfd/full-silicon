@@ -132,7 +132,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     config_json TEXT NOT NULL,
     registered_at REAL NOT NULL,
     last_heartbeat_at REAL NOT NULL,
-    reserved_strict_job_id TEXT
+    reserved_strict_job_id TEXT,
+    reserved_strict_since REAL
 );
 
 CREATE TABLE IF NOT EXISTS queues (
@@ -197,7 +198,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     owner TEXT NOT NULL DEFAULT '',
     preemptible INTEGER NOT NULL DEFAULT 0,
     preempt_requested INTEGER NOT NULL DEFAULT 0,
-    preempted_by TEXT
+    preempted_by TEXT,
+    pause_requested INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    paused_gpu_uma_mib REAL NOT NULL DEFAULT 0.0
 );
 
 CREATE TABLE IF NOT EXISTS job_deps (
@@ -324,6 +328,8 @@ class StateStore:
         self._shared_mem_conn: _ThreadConn | None = None
         self._tx_depth: int = 0
         self._closed: bool = False
+        self._bundle_touch_gen: dict[str, int] = {}
+        self._bundle_last_submit_gen: dict[str, int] = {}
         self._init_database()
 
     def __enter__(self) -> StateStore:
@@ -456,10 +462,26 @@ class StateStore:
                     ("preemptible", "INTEGER NOT NULL DEFAULT 0"),
                     ("preempt_requested", "INTEGER NOT NULL DEFAULT 0"),
                     ("preempted_by", "TEXT"),
+                    ("pause_requested", "INTEGER NOT NULL DEFAULT 0"),
+                    ("paused", "INTEGER NOT NULL DEFAULT 0"),
+                    ("paused_gpu_uma_mib", "REAL NOT NULL DEFAULT 0.0"),
                 ):
                     if col_name not in existing_cols:
                         try:
                             tx.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_ddl};")
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                existing_node_cols = {
+                    str(r["name"])
+                    for r in tx.execute("PRAGMA table_info(nodes);").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("reserved_strict_since", "REAL"),
+                ):
+                    if col_name not in existing_node_cols:
+                        try:
+                            tx.execute(f"ALTER TABLE nodes ADD COLUMN {col_name} {col_ddl};")
                         except sqlite3.OperationalError as exc:
                             if "duplicate column name" not in str(exc).lower():
                                 raise
@@ -584,6 +606,8 @@ class StateStore:
 
     @staticmethod
     def _row_to_node(row: sqlite3.Row) -> NodeRecord:
+        row_keys = set(row.keys())
+        raw_since = row["reserved_strict_since"] if "reserved_strict_since" in row_keys else None
         return NodeRecord(
             node_id=str(row["node_id"]),
             caps=NodeCapabilities.from_dict(json.loads(row["caps_json"])),
@@ -593,6 +617,7 @@ class StateStore:
             registered_at=float(row["registered_at"]),
             last_heartbeat_at=float(row["last_heartbeat_at"]),
             reserved_strict_job_id=row["reserved_strict_job_id"],
+            reserved_strict_since=(float(raw_since) if raw_since is not None else None),
         )
 
     @staticmethod
@@ -671,6 +696,21 @@ class StateStore:
             else False
         )
         raw_preempted_by = row["preempted_by"] if "preempted_by" in row_keys else None
+        raw_pause_req = (
+            bool(row["pause_requested"])
+            if "pause_requested" in row_keys and row["pause_requested"] is not None
+            else False
+        )
+        raw_paused = (
+            bool(row["paused"])
+            if "paused" in row_keys and row["paused"] is not None
+            else False
+        )
+        raw_paused_gpu_uma = (
+            row["paused_gpu_uma_mib"]
+            if "paused_gpu_uma_mib" in row_keys and row["paused_gpu_uma_mib"] is not None
+            else 0.0
+        )
         return JobRecord(
             job_id=str(row["job_id"]),
             spec=spec,
@@ -709,6 +749,9 @@ class StateStore:
             prior_receipts=prior_receipts,
             preempt_requested=raw_preempt_req,
             preempted_by=str(raw_preempted_by) if raw_preempted_by is not None else None,
+            pause_requested=raw_pause_req,
+            paused=raw_paused,
+            paused_gpu_uma_mib=max(0.0, float(raw_paused_gpu_uma)),
         )
 
     # ------------------------------------------------------------------
@@ -740,26 +783,30 @@ class StateStore:
                 final_tel = telemetry if telemetry is not None else existing.telemetry
                 registered_at = existing.registered_at
                 reserved_id = existing.reserved_strict_job_id
+                reserved_since = existing.reserved_strict_since
             else:
                 final_cfg = config if config is not None else NodeConfig()
                 final_cfg.validate()
                 final_tel = telemetry if telemetry is not None else NodeTelemetry()
                 registered_at = ts
                 reserved_id = None
+                reserved_since = None
 
             tx.execute(
                 """
                 INSERT INTO nodes (
                     node_id, status, caps_json, telemetry_json, config_json,
-                    registered_at, last_heartbeat_at, reserved_strict_job_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    registered_at, last_heartbeat_at, reserved_strict_job_id,
+                    reserved_strict_since
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(node_id) DO UPDATE SET
                     status = excluded.status,
                     caps_json = excluded.caps_json,
                     telemetry_json = excluded.telemetry_json,
                     config_json = excluded.config_json,
                     last_heartbeat_at = excluded.last_heartbeat_at,
-                    reserved_strict_job_id = excluded.reserved_strict_job_id
+                    reserved_strict_job_id = excluded.reserved_strict_job_id,
+                    reserved_strict_since = excluded.reserved_strict_since
                 """,
                 (
                     node_id,
@@ -770,6 +817,7 @@ class StateStore:
                     registered_at,
                     ts,
                     reserved_id,
+                    reserved_since,
                 ),
             )
             row = tx.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
@@ -1211,7 +1259,13 @@ class StateStore:
                     (spec.dedupe_key, *(str(s) for s in ACTIVE_JOB_STATES)),
                 ).fetchone()
                 if dup_row is not None:
-                    return self._row_to_job(dup_row), True
+                    existing_job = self._row_to_job(dup_row)
+                    old = existing_job.spec
+                    if ((old.protected_node_id or spec.protected_node_id)
+                            and (old.protected_node_id, old.require, old.prefer, old.cmd, old.bundle_id)
+                            != (spec.protected_node_id, spec.require, spec.prefer, spec.cmd, spec.bundle_id)):
+                        raise ConflictError("dedupe key conflicts with protected placement")
+                    return existing_job, True
 
             existing = tx.execute("SELECT 1 FROM jobs WHERE job_id = ?", (jid,)).fetchone()
             if existing is not None:
@@ -1307,7 +1361,8 @@ class StateStore:
                     cancel_requested, attempts, jumps_suffered, exit_code,
                     failure_reason, receipt_json, artifact_ids_json,
                     dedupe_key, tags_json, last_output_at, last_log_line,
-                    owner, preemptible
+                    owner, preemptible,
+                    pause_requested, paused, paused_gpu_uma_mib
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, NULL,
@@ -1315,7 +1370,8 @@ class StateStore:
                     0, 0, 0, NULL,
                     ?, NULL, '[]',
                     ?, ?, NULL, NULL,
-                    ?, ?
+                    ?, ?,
+                    0, 0, 0.0
                 )
                 """,
                 (
@@ -1338,6 +1394,14 @@ class StateStore:
                     int(bool(spec_to_store.preemptible)),
                 ),
             )
+            if (
+                spec_to_store.bundle_id
+                and initial_state != JobState.DEP_FAILED
+                and spec_to_store.bundle_id in self._bundle_touch_gen
+            ):
+                self._bundle_last_submit_gen[spec_to_store.bundle_id] = self._bundle_touch_gen[
+                    spec_to_store.bundle_id
+                ]
             for dep_id in unique_deps:
                 tx.execute(
                     "INSERT INTO job_deps (job_id, dep_job_id) VALUES (?, ?)",
@@ -1365,6 +1429,7 @@ class StateStore:
         policy: SchedulingPolicy | None = None,
         *,
         telemetry: NodeTelemetry | None = None,
+        protected_fingerprint: str | None = None,
     ) -> ClaimResult:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         ts = float(now if now is not None else time.time())
@@ -1407,8 +1472,9 @@ class StateStore:
                 )
                 if is_stale:
                     node.reserved_strict_job_id = None
+                    node.reserved_strict_since = None
                     tx.execute(
-                        "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
+                        "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE node_id = ?",
                         (node_id,),
                     )
 
@@ -1433,7 +1499,18 @@ class StateStore:
                 """,
                 (str(JobState.QUEUED), ts),
             ).fetchall()
-            queued_jobs = [self._row_to_job(r) for r in queued_rows]
+            # Old claimants may share a node ID with a newer registration.
+            # Never disclose a protected job based on registration alone.
+            protected_ok = (protected_fingerprint and node.caps.protected_placement == 1
+                            and node.caps.code_fingerprint == protected_fingerprint
+                            and node.config.legacy_gpu_lock_path)
+            queued_jobs = []
+            for row in queued_rows:
+                candidate = self._row_to_job(row)
+                pin = candidate.spec.protected_node_id
+                if pin and (pin != node_id or not protected_ok or candidate.attempts or candidate.fencing_token):
+                    continue
+                queued_jobs.append(candidate)
 
             def _run_select() -> Any:
                 if isinstance(sched, BoPFAgedSJFPolicy):
@@ -1467,8 +1544,9 @@ class StateStore:
                 and not selection.needs_strict_drain
             ):
                 node.reserved_strict_job_id = None
+                node.reserved_strict_since = None
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE node_id = ?",
                     (node_id,),
                 )
                 selection = _run_select()
@@ -1496,16 +1574,24 @@ class StateStore:
                     tx.execute(
                         """
                         UPDATE jobs
-                        SET preempt_requested = 1, preempted_by = ?
+                        SET preempt_requested = 1, pause_requested = 0, preempted_by = ?
                         WHERE job_id = ? AND state = ? AND preempt_requested = 0
                         """,
                         (contender.job_id, victim.job_id, str(JobState.RUNNING)),
                     )
 
             if selection.needs_strict_drain and selection.reserved_job is not None:
+                res_since = (
+                    node.reserved_strict_since
+                    if (
+                        node.reserved_strict_job_id == selection.reserved_job.job_id
+                        and node.reserved_strict_since is not None
+                    )
+                    else ts
+                )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = ? WHERE node_id = ?",
-                    (selection.reserved_job.job_id, node_id),
+                    "UPDATE nodes SET reserved_strict_job_id = ?, reserved_strict_since = ? WHERE node_id = ?",
+                    (selection.reserved_job.job_id, res_since, node_id),
                 )
                 return ClaimResult(
                     job=None,
@@ -1548,7 +1634,10 @@ class StateStore:
                     paused_sec = 0.0,
                     paused_count = 0,
                     contended_midrun = 0,
-                    preempt_requested = 0
+                    preempt_requested = 0,
+                    pause_requested = 0,
+                    paused = 0,
+                    paused_gpu_uma_mib = 0.0
                 WHERE job_id = ? AND state = ?
                 """,
                 (
@@ -1567,7 +1656,7 @@ class StateStore:
             # Unconditionally clear any strict reservation referencing the claimed job
             # across all nodes (including sibling nodes).
             tx.execute(
-                "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                 (claimed.job_id,),
             )
 
@@ -1629,6 +1718,8 @@ class StateStore:
             raise FencingAbortError(
                 f"stale fencing_token for job {job.job_id}: expected {job.fencing_token}, got {fencing_token}"
             )
+        if job.spec.protected_node_id and (job.lease_expires_at is None or now >= job.lease_expires_at):
+            raise FencingAbortError("protected lease expired")
         if check_expiry and job.lease_expires_at is not None and now > job.lease_expires_at:
             raise FencingAbortError(
                 f"lease expired for job {job.job_id} at {job.lease_expires_at:.3f} (now={now:.3f})"
@@ -1687,6 +1778,8 @@ class StateStore:
         paused_since: float | None = None,
         paused_sec: float | None = None,
         paused_count: int | None = None,
+        paused: bool | None = None,
+        paused_gpu_uma_mib: float | None = None,
     ) -> dict[str, Any]:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         parsed_out = _validate_optional_finite_float(last_output_at, "last_output_at")
@@ -1701,6 +1794,13 @@ class StateStore:
             if paused_count < 0:
                 raise ValidationError("paused_count must be >= 0")
             parsed_paused_count = int(paused_count)
+        if paused is not None and not isinstance(paused, bool):
+            raise ValidationError("paused must be a boolean or None")
+        parsed_paused_gpu_uma = _validate_optional_finite_float(
+            paused_gpu_uma_mib, "paused_gpu_uma_mib"
+        )
+        if parsed_paused_gpu_uma is not None and parsed_paused_gpu_uma < 0.0:
+            raise ValidationError("paused_gpu_uma_mib must be >= 0")
         if last_log_line is not None and not isinstance(last_log_line, str):
             raise ValidationError("last_log_line must be a string or None")
         if phase is not None and not isinstance(phase, str):
@@ -1732,7 +1832,19 @@ class StateStore:
                 if contended_midrun is True
                 else (False if contended_midrun is False else bool(job.contended_midrun))
             )
-            if next_phase == "paused":
+            next_paused = bool(paused) if paused is not None else bool(job.paused)
+            if not next_paused:
+                next_paused_gpu_uma = 0.0
+            elif parsed_paused_gpu_uma is not None:
+                next_paused_gpu_uma = float(parsed_paused_gpu_uma)
+            else:
+                next_paused_gpu_uma = float(job.paused_gpu_uma_mib)
+            if paused is False and cleaned_phase is None and job.phase == "paused":
+                next_phase = "running"
+            is_currently_paused = (
+                next_paused if paused is not None else (next_phase == "paused" or next_paused)
+            )
+            if is_currently_paused:
                 next_paused_since = (
                     parsed_paused_since
                     if parsed_paused_since is not None
@@ -1751,7 +1863,8 @@ class StateStore:
                 UPDATE jobs
                 SET lease_expires_at = ?, last_output_at = ?, last_log_line = ?,
                     phase = ?, paused_since = ?, paused_sec = ?, paused_count = ?,
-                    started_at = ?, contended_midrun = ?
+                    started_at = ?, contended_midrun = ?,
+                    paused = ?, paused_gpu_uma_mib = ?
                 WHERE job_id = ?
                 """,
                 (
@@ -1764,6 +1877,8 @@ class StateStore:
                     next_paused_count,
                     next_started_at,
                     int(next_contended),
+                    int(next_paused),
+                    next_paused_gpu_uma,
                     job_id,
                 ),
             )
@@ -1774,6 +1889,7 @@ class StateStore:
             if (
                 not preempt_req
                 and not job.cancel_requested
+                and not next_paused
                 and job.preemptible
                 and job.workload_class != WorkloadClass.EXCLUSIVE_BENCH
                 and job.quiesce != QuiesceMode.STRICT
@@ -1811,7 +1927,7 @@ class StateStore:
                         preempt_req = True
                         preempted_by = pair[1].job_id
                         tx.execute(
-                            "UPDATE jobs SET preempt_requested = 1, preempted_by = ? WHERE job_id = ?",
+                            "UPDATE jobs SET preempt_requested = 1, pause_requested = 0, preempted_by = ? WHERE job_id = ?",
                             (preempted_by, job_id),
                         )
             result_hb: dict[str, Any] = {
@@ -1822,7 +1938,88 @@ class StateStore:
             if preempt_req:
                 result_hb["preempt_requested"] = True
                 result_hb["preempted_by"] = preempted_by
+            if (
+                job.pause_requested
+                or job.pausable
+                or job.gpu_pausable
+                or paused is not None
+                or paused_gpu_uma_mib is not None
+            ):
+                result_hb["pause_requested"] = bool(job.pause_requested)
             return result_hb
+
+    def heartbeat_job(
+        self,
+        job_id: str,
+        node_id: str,
+        fencing_token: int,
+        now: float | None = None,
+        lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        *,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
+        phase: str | None = None,
+        contended_midrun: bool | None = None,
+        paused_since: float | None = None,
+        paused_sec: float | None = None,
+        paused_count: int | None = None,
+        paused: bool | None = None,
+        paused_gpu_uma_mib: float | None = None,
+    ) -> dict[str, Any]:
+        """Renew an active job lease and report live pause/liveness state (always includes ``pause_requested``)."""
+        res = self.renew_lease(
+            job_id,
+            node_id,
+            fencing_token,
+            now=now,
+            lease_ttl_sec=lease_ttl_sec,
+            last_output_at=last_output_at,
+            last_log_line=last_log_line,
+            phase=phase,
+            contended_midrun=contended_midrun,
+            paused_since=paused_since,
+            paused_sec=paused_sec,
+            paused_count=paused_count,
+            paused=paused,
+            paused_gpu_uma_mib=paused_gpu_uma_mib,
+        )
+        res.setdefault("pause_requested", False)
+        return res
+
+    def request_pause_job(
+        self,
+        job_id: str,
+        *,
+        paused: bool,
+    ) -> JobRecord:
+        """Request cooperative pause or resume for a running pausable or gpu_pausable job."""
+        if not isinstance(paused, bool):
+            raise ValidationError("paused must be a boolean")
+        with self._write_tx() as tx:
+            row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"job {job_id!r} not found")
+            job = self._row_to_job(row)
+            if job.state != JobState.RUNNING:
+                raise ConflictError(
+                    f"cannot pause/resume job {job_id!r} in state {job.state.value!r}; job must be running"
+                )
+            if not (job.pausable or job.gpu_pausable):
+                raise ValidationError(
+                    f"job {job_id!r} is neither pausable nor gpu_pausable"
+                )
+            if paused and (job.cancel_requested or job.preempt_requested):
+                reason = "cancelling" if job.cancel_requested else "preempting"
+                raise ConflictError(
+                    f"cannot pause job {job_id!r} while {reason}"
+                )
+            tx.execute(
+                "UPDATE jobs SET pause_requested = ? WHERE job_id = ?",
+                (1 if paused else 0, job_id),
+            )
+            updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_job(updated)
 
     def release_claim(
         self,
@@ -1849,8 +2046,9 @@ class StateStore:
             self._assert_fencing(job, node_id, fencing_token, ts, check_expiry=False)
 
             next_token = job.fencing_token + 1
-            if job.cancel_requested:
-                final_reason = job.failure_reason or reason or "cancelled"
+            if job.cancel_requested or job.spec.protected_node_id:
+                terminal = JobState.CANCELLED if job.cancel_requested else JobState.FAILED
+                final_reason = job.failure_reason or reason or terminal.value
                 tx.execute(
                     """
                     UPDATE jobs
@@ -1859,11 +2057,14 @@ class StateStore:
                         finished_at = ?,
                         lease_expires_at = NULL,
                         fencing_token = ?,
-                        failure_reason = ?
+                        failure_reason = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
-                        str(JobState.CANCELLED),
+                        str(terminal),
                         ts,
                         next_token,
                         final_reason,
@@ -1871,10 +2072,10 @@ class StateStore:
                     ),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                     (job_id,),
                 )
-                self._resolve_dependents_locked(tx, job_id, JobState.CANCELLED, ts)
+                self._resolve_dependents_locked(tx, job_id, terminal, ts)
             else:
                 restored_attempts = max(0, job.attempts - 1)
                 preempt_by_val = job.preempted_by
@@ -1899,7 +2100,10 @@ class StateStore:
                         last_probe_at = ?,
                         contended_midrun = 0,
                         preempt_requested = 0,
-                        preempted_by = ?
+                        preempted_by = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -1913,7 +2117,7 @@ class StateStore:
                     ),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                     (job_id,),
                 )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -2152,7 +2356,10 @@ class StateStore:
                         paused_count = 0,
                         last_probe_at = ?,
                         contended_midrun = 0,
-                        prior_receipts_json = ?
+                        prior_receipts_json = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -2200,7 +2407,10 @@ class StateStore:
                         paused_since = NULL,
                         paused_sec = 0.0,
                         paused_count = 0,
-                        contended_midrun = 0
+                        contended_midrun = 0,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -2255,7 +2465,10 @@ class StateStore:
                         paused_sec = ?,
                         paused_count = ?,
                         contended_midrun = ?,
-                        prior_receipts_json = ?
+                        prior_receipts_json = ?,
+                        pause_requested = 0,
+                        paused = 0,
+                        paused_gpu_uma_mib = 0.0
                     WHERE job_id = ?
                     """,
                     (
@@ -2319,7 +2532,10 @@ class StateStore:
                             phase = NULL,
                             paused_since = NULL,
                             paused_sec = 0.0,
-                            paused_count = 0
+                            paused_count = 0,
+                            pause_requested = 0,
+                            paused = 0,
+                            paused_gpu_uma_mib = 0.0
                         WHERE job_id = ?
                         """,
                         (str(JobState.QUEUED), next_token, ts, not_before, job.job_id),
@@ -2334,7 +2550,10 @@ class StateStore:
                             fencing_token = ?,
                             failure_reason = 'lease_expired',
                             phase = NULL,
-                            paused_since = NULL
+                            paused_since = NULL,
+                            pause_requested = 0,
+                            paused = 0,
+                            paused_gpu_uma_mib = 0.0
                         WHERE job_id = ?
                         """,
                         (str(JobState.LEASE_LOST), ts, next_token, job.job_id),
@@ -2351,7 +2570,8 @@ class StateStore:
             tx.execute(
                 """
                 UPDATE nodes
-                SET reserved_strict_job_id = NULL
+                SET reserved_strict_job_id = NULL,
+                    reserved_strict_since = NULL
                 WHERE reserved_strict_job_id IS NOT NULL
                   AND reserved_strict_job_id NOT IN (
                       SELECT job_id FROM jobs
@@ -2396,6 +2616,12 @@ class StateStore:
                     f"cannot tune job {job_id!r} in state {job.state.value!r}"
                 )
 
+            if job.spec.protected_node_id:
+                # Only the ordering fields excluded from the gateway's durable
+                # execution digest may change after submission.
+                ordering = {"priority", "est_sec", "max_wait_sec", "max_strict_wait_sec", "max_jumps", "queue"}
+                if relax_keys or not ordering.issuperset(updates):
+                    raise ConflictError("protected job execution and placement cannot be changed")
             spec_dict = job.spec.to_dict()
             for key, value in updates.items():
                 spec_dict[key] = value
@@ -2414,7 +2640,8 @@ class StateStore:
             # strict admission instead of staying forced-strict via workload_class.
             if (
                 "quiesce" in updates
-                and str(spec_dict.get("quiesce", "")).lower() in ("soft", "none")
+                and str(spec_dict.get("quiesce", "")).lower()
+                in ("soft", "none", "headroom", "paired", "abba")
                 and str(spec_dict.get("workload_class", "")).lower() == "exclusive_bench"
             ):
                 spec_dict["workload_class"] = WorkloadClass.GPU_DECODE.value
@@ -2453,7 +2680,7 @@ class StateStore:
                 ),
             )
             tx.execute(
-                "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                 (job_id,),
             )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -2478,6 +2705,8 @@ class StateStore:
             if row is None:
                 raise NotFoundError(f"job {job_id!r} not found")
             job = self._row_to_job(row)
+            if job.spec.protected_node_id:
+                raise ConflictError("protected jobs cannot be requeued")
             if job.state != JobState.RUNNING:
                 raise ConflictError(
                     f"cannot preempt job {job_id!r} in state {job.state.value!r}; job must be running"
@@ -2486,6 +2715,7 @@ class StateStore:
                 """
                 UPDATE jobs
                 SET preempt_requested = 1,
+                    pause_requested = 0,
                     preempted_by = ?,
                     failure_reason = ?
                 WHERE job_id = ?
@@ -2517,13 +2747,14 @@ class StateStore:
                     SET state = ?,
                         finished_at = ?,
                         cancel_requested = 1,
+                        pause_requested = 0,
                         failure_reason = ?
                     WHERE job_id = ?
                     """,
                     (str(JobState.CANCELLED), ts, reason or "cancelled", job_id),
                 )
                 tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    "UPDATE nodes SET reserved_strict_job_id = NULL, reserved_strict_since = NULL WHERE reserved_strict_job_id = ?",
                     (job_id,),
                 )
                 self._resolve_dependents_locked(tx, job_id, JobState.CANCELLED, ts)
@@ -2532,6 +2763,7 @@ class StateStore:
                     """
                     UPDATE jobs
                     SET cancel_requested = 1,
+                        pause_requested = 0,
                         failure_reason = COALESCE(?, failure_reason, 'cancel_requested')
                     WHERE job_id = ?
                     """,
@@ -2686,6 +2918,7 @@ class StateStore:
             nodes,
             ts,
             policy=sched,
+            all_active_jobs=all_active_jobs,
         )
         return ClusterStatus(
             nodes=nodes,
@@ -2727,12 +2960,50 @@ class StateStore:
                 """,
                 (bundle_id, sha256, int(size_bytes), ts),
             )
+            self._bundle_touch_gen[bundle_id] = self._bundle_touch_gen.get(bundle_id, 0) + 1
         return {
             "bundle_id": bundle_id,
             "sha256": sha256,
             "size_bytes": int(size_bytes),
             "created_at": ts,
         }
+
+    def touch_bundle(
+        self,
+        bundle_id: str,
+        *,
+        expected_size_bytes: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically refresh ``created_at`` for an existing bundle row without inserting.
+
+        Returns ``True`` iff a matching row existed (preventing concurrent ``HEAD``
+        dedup probes from resurrecting a bundle deleted by ``gc_completed_artifacts``).
+        """
+        ts = float(now if now is not None else time.time())
+        with self._write_tx() as tx:
+            if expected_size_bytes is not None:
+                cur = tx.execute(
+                    """
+                    UPDATE bundles
+                    SET created_at = CASE WHEN created_at < ? THEN ? ELSE created_at END
+                    WHERE bundle_id = ? AND size_bytes = ?
+                    """,
+                    (ts, ts, bundle_id, int(expected_size_bytes)),
+                )
+            else:
+                cur = tx.execute(
+                    """
+                    UPDATE bundles
+                    SET created_at = CASE WHEN created_at < ? THEN ? ELSE created_at END
+                    WHERE bundle_id = ?
+                    """,
+                    (ts, ts, bundle_id),
+                )
+            touched = int(cur.rowcount or 0) > 0
+            if touched:
+                self._bundle_touch_gen[bundle_id] = self._bundle_touch_gen.get(bundle_id, 0) + 1
+            return touched
 
     def get_bundle(self, bundle_id: str) -> dict[str, Any]:
         rows = self._read_execute(
@@ -2837,31 +3108,46 @@ class StateStore:
 
         # 2. Query SQLite active job IDs, referenced active bundle IDs, and timestamps.
         job_rows = self._read_execute(
-            "SELECT job_id, state, finished_at, spec_json FROM jobs"
+            "SELECT job_id, state, created_at, finished_at, spec_json FROM jobs"
         )
         active_job_ids: set[str] = set()
         active_bundle_ids: set[str] = set()
+        bundle_last_created: dict[str, float] = {}
         finished_times: dict[str, float] = {}
         for r in job_rows:
             jid = str(r["job_id"])
             st = JobState(str(r["state"]))
+            bid_str: str | None = None
+            try:
+                spec_d = json.loads(r["spec_json"])
+                bid = spec_d.get("bundle_id")
+                if isinstance(bid, str) and bid:
+                    bid_str = bid
+            except (ValueError, TypeError):
+                pass
             if st in ACTIVE_JOB_STATES:
                 active_job_ids.add(jid)
-                try:
-                    spec_d = json.loads(r["spec_json"])
-                    bid = spec_d.get("bundle_id")
-                    if isinstance(bid, str) and bid:
-                        active_bundle_ids.add(bid)
-                except (ValueError, TypeError):
-                    pass
-            elif r["finished_at"] is not None:
-                finished_times[jid] = float(r["finished_at"])
+                if bid_str is not None:
+                    active_bundle_ids.add(bid_str)
+            else:
+                if r["finished_at"] is not None:
+                    finished_times[jid] = float(r["finished_at"])
+                # Key on immutable created_at (never mutable enqueued_at) and ignore DEP_FAILED
+                # jobs so an immediately terminal dependency-failed job cannot clear HEAD grace.
+                if bid_str is not None and st != JobState.DEP_FAILED and r["created_at"] is not None:
+                    crt_ts = float(r["created_at"])
+                    prev_crt = bundle_last_created.get(bid_str)
+                    if prev_crt is None or crt_ts > prev_crt:
+                        bundle_last_created[bid_str] = crt_ts
 
-        bundle_rows = self._read_execute("SELECT bundle_id, created_at FROM bundles")
+        with self._lock:
+            bundle_rows = self._read_execute("SELECT bundle_id, created_at FROM bundles")
+            touch_gens_snap = dict(self._bundle_touch_gen)
+            submit_gens_snap = dict(self._bundle_last_submit_gen)
         bundle_times = {str(r["bundle_id"]): float(r["created_at"]) for r in bundle_rows}
 
-        # Tuple: (sort_ts, size_bytes, path, kind, item_id, observed_bundle_ts)
-        deletable: list[tuple[float, int, Path, str, str, float | None]] = []
+        # Tuple: (sort_ts, size_bytes, path, kind, item_id, observed_bundle_ts, observed_touch_gen)
+        deletable: list[tuple[float, int, Path, str, str, float | None, int]] = []
         protected_bytes = 0
 
         for entry, kind, item_id, size, mtime in scanned:
@@ -2870,11 +3156,24 @@ class StateStore:
                     protected_bytes += size
                     continue
                 obs_bundle_ts = bundle_times.get(item_id)
-                if obs_bundle_ts is None and (ts - mtime) < unlinked_grace_sec:
+                obs_gen = touch_gens_snap.get(item_id, 0)
+                obs_submit_gen = submit_gens_snap.get(item_id, 0)
+                sort_ts = obs_bundle_ts if obs_bundle_ts is not None else mtime
+                # Protect bundles within the 60s grace period when unlinked: no DB row yet,
+                # never referenced by a non-DEP_FAILED job, uploaded/HEAD-touched after the
+                # most recent referencing job's immutable created_at, or touched in-process
+                # since the last submit (closing equal-tick and backward-clock races).
+                last_crt_ts = bundle_last_created.get(item_id)
+                is_pending_unlinked = (
+                    obs_bundle_ts is None
+                    or last_crt_ts is None
+                    or obs_bundle_ts > last_crt_ts
+                    or obs_gen > obs_submit_gen
+                )
+                if is_pending_unlinked and (ts - sort_ts) < unlinked_grace_sec:
                     protected_bytes += size
                     continue
-                sort_ts = obs_bundle_ts if obs_bundle_ts is not None else mtime
-                deletable.append((sort_ts, size, entry, kind, item_id, obs_bundle_ts))
+                deletable.append((sort_ts, size, entry, kind, item_id, obs_bundle_ts, obs_gen))
             else:
                 if item_id in active_job_ids:
                     protected_bytes += size
@@ -2884,7 +3183,7 @@ class StateStore:
                     protected_bytes += size
                     continue
                 sort_ts = finished_ts if finished_ts is not None else mtime
-                deletable.append((sort_ts, size, entry, kind, item_id, None))
+                deletable.append((sort_ts, size, entry, kind, item_id, None, 0))
 
         deletable.sort(key=lambda item: (item[0], str(item[2])))
         total_bytes = protected_bytes + sum(item[1] for item in deletable)
@@ -2908,10 +3207,11 @@ class StateStore:
             kind: str,
             item_id: str,
             observed_bundle_ts: float | None,
+            observed_touch_gen: int,
         ) -> bool:
             if kind == "bundles":
-                # Re-verify bundle liveness and created_at under self._lock before
-                # deleting the file and its DB metadata row atomically.
+                # Re-verify bundle liveness, created_at, and touch generation under self._lock
+                # before deleting the file and its DB metadata row atomically.
                 with self._write_tx() as tx:
                     if self._is_bundle_active_locked(tx, item_id):
                         return False
@@ -2919,23 +3219,34 @@ class StateStore:
                         "SELECT created_at FROM bundles WHERE bundle_id = ?",
                         (item_id,),
                     ).fetchone()
-                    if b_row is not None:
+                    if b_row is None:
+                        # Row vanished since snapshot (concurrent GC); never unlink a possible
+                        # freshly os.replace()'d re-upload awaiting record_bundle().
+                        if observed_bundle_ts is not None:
+                            return False
+                    else:
                         live_created = float(b_row["created_at"])
-                        if observed_bundle_ts is None or live_created > observed_bundle_ts:
+                        if (
+                            observed_bundle_ts is None
+                            or live_created > observed_bundle_ts
+                            or self._bundle_touch_gen.get(item_id, 0) != observed_touch_gen
+                        ):
                             return False
                     if not _remove_entry(entry):
                         return False
                     tx.execute("DELETE FROM bundles WHERE bundle_id = ?", (item_id,))
+                    self._bundle_touch_gen.pop(item_id, None)
+                    self._bundle_last_submit_gen.pop(item_id, None)
                     return True
             return _remove_entry(entry)
 
-        remaining_deletable: list[tuple[float, int, Path, str, str, float | None]] = []
+        remaining_deletable: list[tuple[float, int, Path, str, str, float | None, int]] = []
 
         # Pass 1: Retention days expiry.
         for item in deletable:
-            sort_ts, size, entry, kind, item_id, obs_bundle_ts = item
+            sort_ts, size, entry, kind, item_id, obs_bundle_ts, obs_gen = item
             if sort_ts < cutoff_ts:
-                if _delete_candidate(entry, kind, item_id, obs_bundle_ts):
+                if _delete_candidate(entry, kind, item_id, obs_bundle_ts, obs_gen):
                     freed_bytes += size
                     total_bytes -= size
                     deleted_paths.append(str(entry))
@@ -2946,8 +3257,8 @@ class StateStore:
         for item in remaining_deletable:
             if total_bytes <= max_bytes:
                 break
-            _, size, entry, kind, item_id, obs_bundle_ts = item
-            if _delete_candidate(entry, kind, item_id, obs_bundle_ts):
+            _, size, entry, kind, item_id, obs_bundle_ts, obs_gen = item
+            if _delete_candidate(entry, kind, item_id, obs_bundle_ts, obs_gen):
                 freed_bytes += size
                 total_bytes -= size
                 deleted_paths.append(str(entry))
@@ -3088,12 +3399,25 @@ class StateStore:
                 root_resolved = root_path.resolve()
 
         if root_resolved is not None and pruned_job_ids:
+            pruned_set = set(pruned_job_ids)
             job_candidates: list[Path] = []
             for jid in pruned_job_ids:
                 if not _is_safe_path_segment(jid):
                     continue
                 job_candidates.append(root_resolved / "logs" / f"{jid}.log")
                 job_candidates.append(root_resolved / "artifacts" / jid)
+            work_dir = root_resolved / "work"
+            if work_dir.is_dir() and not work_dir.is_symlink():
+                try:
+                    for w_entry in sorted(work_dir.iterdir()):
+                        w_name = w_entry.name
+                        if "_" not in w_name:
+                            continue
+                        w_jid, w_tok = w_name.rsplit("_", 1)
+                        if w_tok.isdigit() and w_jid in pruned_set and _is_safe_path_segment(w_jid):
+                            job_candidates.append(w_entry)
+                except OSError:
+                    pass
 
             for target in job_candidates:
                 if not target.exists() and not target.is_symlink():

@@ -37,18 +37,21 @@ By exact BFS group closure in $\mathrm{GL}_{64}(\mathbb{Z})$:
 - **Certified subgroup:** $\mathrm{SL}_2(17) \circ \mathrm{SL}_2(9) \cong \mathrm{SL}_2(17) \circ 2.A_6$ of exact order **$1{,}762{,}560$** (**6× larger** than the $\mathrm{SL}_2(17) \circ \mathrm{SL}_2(5)$ subgroup of order $293{,}760$ noted in `CQ64b.html`), with $|\mathrm{SL}_2(17)| = 4{,}896$, $|\mathrm{SL}_2(9)| = 720$ (exact $2.A_6$ order spectrum `{1:1, 2:1, 3:80, 4:90, 5:144, 6:80, 8:180, 10:144}`), central intersection $\{\pm I_{64}\}$, and $L_0$ orbit size `20` under $\mathrm{SL}_2(9)$.
 - **Saved for `4B-Comp`:** 4 exact generators plus **16 curated low-entry automorphisms** mixing $L_0$ and $L_1$ in [ne64_automorphisms.json](scratch/thm_4b_64d_wall/alg/ne64_automorphisms.json) for multi-basis BKZ and isotropic norm-12 bank diversification.
 
-### 1.4 Proved Orthogonal Decoding-Frame Obstruction
-For **any** orthogonal sublattice decomposition $\Lambda_1 \oplus \dots \oplus \Lambda_m \subseteq \mathrm{Ne}_{64}$ with block dimensions $\sum d_i = 64$, $\min(\Lambda_i) \ge 12$ implies $\det(\Lambda_i) \ge (12/\gamma_{d_i})^{d_i}$, forcing the exact coset-index lower bound
+### 1.4 Balanced Orthogonal Decoding-Frame Obstruction (and Unbalanced $1+63$ Disclosure)
+For any orthogonal sublattice decomposition $\Lambda_1 \oplus \dots \oplus \Lambda_m \subseteq \mathrm{Ne}_{64}$ with block dimensions $\sum d_i = 64$, $\min(\Lambda_i) \ge 12$ implies $\det G(\Lambda_i) \ge (12/\gamma_{d_i})^{d_i}$, forcing the exact coset-index lower bound
 $$[\mathrm{Ne}_{64} : \bigoplus_i \Lambda_i] \ge \prod_{i=1}^m \left(\frac{12}{\sqrt{3}\,\gamma_{d_i}}\right)^{d_i/2}.$$
+- **Unbalanced splits escape this obstruction:** On `ne64_gram.json`, $e_0^T G_0 e_0 = 12$ and $\gcd(\mathrm{row}_0(G_0)) = 1$ (with explicit unit entry $(G_0)_{0,38} = -1$), so the direct $1 + 63$ orthogonal split $\mathbb{Z} e_0 \oplus e_0^\perp \subset \mathrm{Ne}_{64}$ has exact coset index $[\mathrm{Ne}_{64} : \mathbb{Z} e_0 \oplus e_0^\perp] = 12$ (leaving a $63$D CVP subproblem).
+- **Balanced orthogonal splits (and any split with $\max_i d_i \le 32$):** Using Blichfeldt's (1929) proved universal bound $\gamma_d \le \frac{2}{\pi}\Gamma(2 + d/2)^{2/d}$ (strictly increasing in $d$) for $d = 16, 32$ and exact $\gamma_8 = 2$, $\gamma_2 = 2/\sqrt{3}$ (every floor certified in exact rational arithmetic via `fractions.Fraction`):
 
-| Orthogonal Split | Block $\gamma_d$ Bound | Exact / Proved Index Lower Bound | Tractable Exact Coset Enum? |
+| Orthogonal Split | Proved Block $\gamma_d$ Bound | Exact / Proved Index Lower Bound | Tractable Exact Coset Enum? |
 | :--- | :--- | :--- | :--- |
-| $32 + 32$ | $\gamma_{32} \le 4.13$ (Cohn–Elkies) | $\ge 15{,}468{,}854$ (exact floor; exact $3^{16} = 43{,}046{,}721$ attained by $L_0 \oplus L_1$) | **No** (intractable vs pruned SE / variational CVP) |
-| $16 \times 4$ | $\gamma_{16} \le 2.95$ (Cohn–Elkies) | $\ge 733{,}762{,}118{,}115$ (exact floor) | **No** |
-| $8 \times 8$ | $\gamma_8 = 2$ (exact, $E_8$) | $\ge 2^{32} \cdot 3^{16} = 184{,}884{,}258{,}895{,}036{,}416$ | **No** |
-| $2 \times 32$ | $\gamma_2 = 2/\sqrt{3}$ (exact, $A_2$) | $\ge 6^{32} \approx 7.959 \times 10^{24}$ | **No** |
+| $1 + 63$ (unbalanced) | Witness $\mathbb{Z} e_0 \oplus e_0^\perp$ | Exact $= 12$ (leaves $63$D subproblem) | Does not reduce dimension |
+| $32 + 32$ (two $32$D blocks; universal $\forall \max_i d_i \le 32$) | $\gamma_{32} \le \frac{2}{\pi}(17!)^{1/16} < 5.1680$ (Blichfeldt) | $\ge 11{,}846$ (exact $3^{16} = 43{,}046{,}721$ attained by $L_0 \oplus L_1$) | **No** ($> 10^4$ $32$D CVPs/sample) |
+| $16 \times 4$ (four $16$D blocks) | $\gamma_{16} \le \frac{2}{\pi}(9!)^{1/8} < 3.1540$ (Blichfeldt) | $\ge 86{,}425{,}864{,}316 \approx 8.64 \times 10^{10}$ | **No** |
+| $8 \times 8$ (eight $8$D blocks) | $\gamma_8 = 2$ (exact, $E_8$) | $\ge 2^{32} \cdot 3^{16} = 184{,}884{,}258{,}895{,}036{,}416$ | **No** |
+| $32 \times 2$ (thirty-two $2$D blocks) | $\gamma_2 = 2/\sqrt{3}$ (exact, $A_2$) | $\ge 6^{32} \approx 7.959 \times 10^{24}$ | **No** |
 
-**Implication for `4B-Comp`:** Exact coset enumeration over any orthogonal block frame in $\mathrm{Ne}_{64}$ is provably intractable; the winning computational levers are multi-basis BKZ/variational decoding augmented by our explicit $\mathrm{SL}_2(17) \circ \mathrm{SL}_2(9)$ automorphisms and the sparse 3-modular involution $M$ (`max|M| = 3`).
+**Implication for `4B-Comp`:** Unbalanced splits (like $1+63$ at index $12$) leave a high-dimensional subproblem, while exact coset enumeration over any balanced orthogonal block frame ($\max_i d_i \le 32$) forces $\ge 11{,}846$ cosets (and $3^{16} = 43{,}046{,}721$ on $L_0 \oplus L_1$, $\ge 8.64\times 10^{10}$ for $16\times 4$); the winning computational levers are multi-basis BKZ/variational decoding augmented by our explicit $\mathrm{SL}_2(17) \circ \mathrm{SL}_2(9)$ automorphisms and the sparse 3-modular involution $M$ (`max|M| = 3`).
 
 ---
 

@@ -1,7 +1,7 @@
 name = "lean_bw16"
 version = "0.1.0"
 keywords = ["math"]
-defaultTargets = ["BW16FarkasAll1007", "D4LiuW2M1Proofs"]
+defaultTargets = ["BW16FarkasAll1007", "BW16FarkasShard", "D4LiuW2M1Proofs", "D4LiuW2M2Proofs"]
 moreLeanArgs = ["-j1"]
 
 [leanOptions]
@@ -24,6 +24,21 @@ name = "D4LiuW2M1Spec"
 
 [[lean_lib]]
 name = "D4LiuW2M1Proofs"
+
+[[lean_lib]]
+name = "D4LiuMinkowski"
+
+[[lean_lib]]
+name = "D4LiuAjjanagadde"
+
+[[lean_lib]]
+name = "D4LiuThmB"
+
+[[lean_lib]]
+name = "D4LiuW2M2Spec"
+
+[[lean_lib]]
+name = "D4LiuW2M2Proofs"
 
 [[lean_lib]]
 name = "BW16FarkasShardDefs"

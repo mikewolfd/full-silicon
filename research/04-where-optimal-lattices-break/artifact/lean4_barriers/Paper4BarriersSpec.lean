@@ -1,23 +1,23 @@
 /-
   Paper4BarriersSpec.lean
   =======================
-  Frozen challenge signatures for Paper #4 32D Algebraic Barriers
-  (`scratch/thm_4a_32d_zador/PROOF_THEOREM_4A.md`):
-    - Theorem 4A.1 (two-half duality, w=3/4/5 flip cost lemmas, pure w ≤ 4 bound ≤ 28,
-      pure-ℚ sharpened w₃ + w₅ certificate for L_5 and L_5^(x^5))
-    - Theorem 4A.3(1) (proper-sublattice sphere-bound floor)
-    - Theorem 4A.3(2) (Griesmer trellis midpoint & universal 16+16 sequential fiber floor)
-    - Theorem 4A.3(3) (Aut(L)-symmetrization dominance for W2 second-moment kernels)
-    - Theorem 4A.3(5) (Markov–Krein odd-moment collapse & 3-ball → 2-ball collapse)
+  Frozen challenge signatures for Paper #4 algebraic barrier & covering-inequality cores
+  (`main.tex` Thm. 9(a),(c) App. B; `artifact/thm_4a/PROOF_THEOREM_4A.md` Thm. 4A.1/4A.3):
+    - Thm. 9(a) / 4A.1 (two-half duality, w=3/4/5 flip costs, post-syndrome scalar
+      covering inequalities for L_5 / L_5^(x^5); code combinatorics externalized, SCOPE.md SC-1)
+    - Thm. 9(c)(i) / 4A.3(1) (proper-sublattice scaling monotonicity; G_B32 ≤ G_sub external, SC-2)
+    - Thm. 9(c)(ii) / 4A.3(2) (arithmetic 9 ≤ 11 - d_past - d_fut & cosh fiber bound; SC-2)
+    - Thm. 9(c)(iii) / 4A.3(3) (finite-grid W2 contraction with unbound scalar I : ℝ; SC-3)
+    - Thm. 9(c)(v) / 4A.3(5) (full Markov–Krein odd-moment & 3-ball → 2-ball collapse on ℕ)
 
-  Matches `Paper4BarriersProofs.lean` declaration-for-declaration up to `:=`.
+  Matches `Paper4BarriersProofs.lean` declaration-for-declaration up to `:=`. See `SCOPE.md`.
 -/
 
 import Paper4BarriersDefs
 
 open scoped BigOperators Polynomial
 
-/-! ### Group 1: Theorem 4A.1 (Covering-Radius Tightening & Pure-ℚ Certificate) -/
+/-! ### Group 1: Thm. 9(a) / 4A.1 (Post-Syndrome Covering-Inequality & Pure-ℚ Reduction; SCOPE.md SC-1) -/
 
 theorem two_half_duality_sum_le_16 (X : Fin 32 → ℝ) (hX : ∀ i : Fin 32, |X i| ≤ 2) :
     (∀ i : Fin 32, halfDist0 (X i) + halfDist1 (X i) = 1) ∧
@@ -60,7 +60,7 @@ theorem thm_4a1_l5_and_ns_pure_q_bounds (q1 q2 : ℝ)
     min (28 - 4 * Real.sqrt (q1 / 15)) (20 + q1 + (1 - (108 / 185 : ℝ)) * q2) ≤ B_ns_cert ∧
     32 - 4 * Real.sqrt 2 ≤ B_ns_cert := by sorry
 
-/-! ### Group 2: Theorem 4A.3(1)–(2) (Proper Sublattice & 16+16 Sequential Projection-Fiber Floors) -/
+/-! ### Group 2: Thm. 9(c)(i)–(ii) / 4A.3(1)–(2) (Sublattice Scaling & Trellis/cosh Inequality Cores; SCOPE.md SC-2) -/
 
 theorem thm_4a3_proper_sublattice_floor (m : ℕ) (hm : 2 ≤ m) (G_sub G_B32 : ℝ)
     (hB : 0 < G_B32) (hsp : G_B32 ≤ G_sub) :
@@ -76,7 +76,7 @@ theorem thm_4a3_griesmer_trellis_and_seq16_floor (d_past d_fut : ℕ) (G_B16 : �
     G_B16 * Real.cosh (11 * Real.log 2 / 16) ≤
       G_B16 * Real.cosh ((e_fut - 43 / 2) * Real.log 2 / 8) := by sorry
 
-/-! ### Group 3: Theorem 4A.3(3) (Aut(L)-Symmetrization Dominance for W2 Kernels) -/
+/-! ### Group 3: Thm. 9(c)(iii) / 4A.3(3) (Finite-Grid Orbit-Averaging W2 Contraction; unbound I : ℝ, SCOPE.md SC-3) -/
 
 theorem aut_symmetrization_w2_dominance {M N : ℕ} (hM : 0 < M)
     (w : Fin N → ℝ) (hw : ∀ y : Fin N, 0 ≤ w y)
@@ -86,7 +86,7 @@ theorem aut_symmetrization_w2_dominance {M N : ℕ} (hM : 0 < M)
     weightedSecondMoment w (orbitAvgKernel S) ≤ E2 ∧
     I ^ 2 / E2 ≤ I ^ 2 / weightedSecondMoment w (orbitAvgKernel S) := by sorry
 
-/-! ### Group 4: Theorem 4A.3(5) (Markov–Krein Odd-Moment / 3-Ball Collapse) -/
+/-! ### Group 4: Thm. 9(c)(v) / 4A.3(5) (Markov–Krein Odd-Moment / 3-Ball Collapse on ℕ) -/
 
 theorem markov_krein_odd_moment_collapse (q : Polynomial ℝ) (d : ℕ)
     (hdeg : q.natDegree = 2 * d + 1)

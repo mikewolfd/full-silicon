@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field
+import errno
 import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -47,23 +49,56 @@ THREAD_ENV_KEYS: tuple[str, ...] = (
 TOKENIZERS_PARALLELISM_ENV = "TOKENIZERS_PARALLELISM"
 DVFS_PREWARM_ENV = "FAST_WORKER_DVFS_PREWARM"
 SAFE_WIRED_LIMIT_BYTES_ENV = "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
+MLX_CACHE_LIMIT_BYTES_ENV = "FAST_WORKER_MLX_CACHE_LIMIT_BYTES"
+TIMEOUT_SEC_ENV = "FAST_WORKER_TIMEOUT_SEC"
 DEFAULT_MAX_UMA_FRACTION = 0.78
 
+_STRICT_POS_INT_RE = re.compile(r"^[0-9]+$")
+_STRICT_POS_FLOAT_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _DARWIN_CANONICAL_TMPDIR = "/private/tmp"
 _LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost")
 _HOOK_MANAGED_ENV_KEYS: frozenset[str] = frozenset(
-    {"TMPDIR", "NO_PROXY", "no_proxy", SAFE_WIRED_LIMIT_BYTES_ENV}
+    {
+        "TMPDIR",
+        "NO_PROXY",
+        "no_proxy",
+        SAFE_WIRED_LIMIT_BYTES_ENV,
+        MLX_CACHE_LIMIT_BYTES_ENV,
+        TIMEOUT_SEC_ENV,
+    }
 )
 
 _RUSAGE_INFO_V4 = 4
 _RUSAGE_INFO_V6 = 6
 _MIB = 1024.0 * 1024.0
 _GIB = 1024.0 * 1024.0 * 1024.0
+_DECIMAL_GB = 1_000_000_000
+
+DECIMAL_MEMORY_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
+_DECIMAL_POLICY_LOW_PCT = 78
+_DECIMAL_POLICY_HIGH_PCT = 80
+_DECIMAL_BUCKET_MATCH_TOL_GIB = 0.25
 
 _WIRED_SAFE_LOW_RAM_GB = 24.0
 _WIRED_SAFE_HIGH_RAM_GB = 48.0
 _WIRED_SAFE_LOW_FRAC = 0.72
 _WIRED_SAFE_HIGH_FRAC = 0.75
+
+# Darwin setpriority / setiopolicy_np constants (<sys/resource.h>)
+PRIO_DARWIN_PROCESS: int = 4
+PRIO_DARWIN_BG: int = 0x1000
+_MAX_DARWIN_PID: int = 0x7FFFFFFF
+IOPOL_TYPE_DISK: int = 0
+IOPOL_SCOPE_PROCESS: int = 0
+IOPOL_DEFAULT: int = 0
+IOPOL_THROTTLE: int = 3
+IOPOL_UTILITY: int = 4
+
+_DARWIN_IO_POLICY_MAP: dict[str, int] = {
+    "idle": IOPOL_THROTTLE,
+    "utility": IOPOL_UTILITY,
+    "normal": IOPOL_DEFAULT,
+}
 
 
 class _RusageInfoV4(ctypes.Structure):
@@ -186,7 +221,7 @@ def _get_libsystem() -> ctypes.CDLL | None:
     with _DARWIN_LIBS_LOCK:
         if not _LIBSYSTEM_LOADED:
             try:
-                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
                 lib.sysctlbyname.argtypes = [
                     ctypes.c_char_p,
                     ctypes.c_void_p,
@@ -195,11 +230,77 @@ def _get_libsystem() -> ctypes.CDLL | None:
                     ctypes.c_size_t,
                 ]
                 lib.sysctlbyname.restype = ctypes.c_int
+                if hasattr(lib, "setpriority"):
+                    lib.setpriority.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_int]
+                    lib.setpriority.restype = ctypes.c_int
+                if hasattr(lib, "setiopolicy_np"):
+                    lib.setiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+                    lib.setiopolicy_np.restype = ctypes.c_int
+                if hasattr(lib, "getiopolicy_np"):
+                    lib.getiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int]
+                    lib.getiopolicy_np.restype = ctypes.c_int
                 _LIBSYSTEM = lib
             except OSError:
                 _LIBSYSTEM = None
             _LIBSYSTEM_LOADED = True
     return _LIBSYSTEM
+
+
+def _set_darwin_pid_bg_errno(pid: int, enabled: bool) -> tuple[bool, int]:
+    """Toggle Darwin ``PRIO_DARWIN_BG`` on ``pid`` via ``setpriority(2)``, returning ``(ok, errno)``."""
+    if sys.platform != "darwin":
+        return False, 0
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0 or pid > _MAX_DARWIN_PID:
+        return False, errno.EINVAL
+    lib = _get_libsystem()
+    if lib is None or not hasattr(lib, "setpriority"):
+        return False, 0
+    try:
+        prio = PRIO_DARWIN_BG if enabled else 0
+        ctypes.set_errno(0)
+        rc = int(lib.setpriority(PRIO_DARWIN_PROCESS, ctypes.c_uint(pid), prio))
+        if rc == 0:
+            return True, 0
+        return False, int(ctypes.get_errno())
+    except Exception:
+        return False, 0
+
+
+def set_darwin_pid_bg(pid: int, enabled: bool) -> bool:
+    """Toggle Darwin background QoS (``PRIO_DARWIN_BG``) on ``pid`` via direct ``setpriority(2)``.
+
+    Zero subprocess overhead; accepts ``pid == 0`` for the current process or any
+    positive 32-bit PID (``<= 0x7FFFFFFF``). Returns ``False`` cleanly off-Darwin or on
+    syscall error (e.g. ``EPERM`` / ``ESRCH``).
+    """
+    ok, _err = _set_darwin_pid_bg_errno(pid, enabled)
+    return ok
+
+
+_ORIG_SET_DARWIN_PID_BG = set_darwin_pid_bg
+
+
+def apply_darwin_io_policy(io_class: str) -> bool:
+    """Apply process-scoped Darwin disk I/O policy via ``setiopolicy_np(3)``.
+
+    Maps ``"idle"`` -> ``IOPOL_THROTTLE``, ``"utility"`` -> ``IOPOL_UTILITY``,
+    ``"normal"`` -> ``IOPOL_DEFAULT``. Returns ``False`` cleanly off-Darwin, on
+    unrecognized ``io_class``, or on syscall error.
+    """
+    if sys.platform != "darwin":
+        return False
+    if not isinstance(io_class, str):
+        return False
+    policy = _DARWIN_IO_POLICY_MAP.get(io_class.strip().lower())
+    if policy is None:
+        return False
+    lib = _get_libsystem()
+    if lib is None or not hasattr(lib, "setiopolicy_np"):
+        return False
+    try:
+        return int(lib.setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, policy)) == 0
+    except Exception:
+        return False
 
 
 def _darwin_sysctl_int(name: str) -> int | None:
@@ -245,6 +346,7 @@ class PlacementRequest:
     prevent_sleep: bool = False
     dvfs_prewarm_hint: bool = False
     safe_wired_limit_bytes: int | None = None
+    mlx_cache_limit_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.core_tier not in VALID_CORE_TIERS:
@@ -302,6 +404,16 @@ class PlacementRequest:
                 raise ValueError(
                     "safe_wired_limit_bytes must be a positive integer, "
                     f"got {self.safe_wired_limit_bytes!r}"
+                )
+        if self.mlx_cache_limit_bytes is not None:
+            if (
+                not isinstance(self.mlx_cache_limit_bytes, int)
+                or isinstance(self.mlx_cache_limit_bytes, bool)
+                or self.mlx_cache_limit_bytes <= 0
+            ):
+                raise ValueError(
+                    "mlx_cache_limit_bytes must be a positive integer, "
+                    f"got {self.mlx_cache_limit_bytes!r}"
                 )
 
     def effective_threads(self) -> int:
@@ -361,6 +473,15 @@ class HostPlacementCaps:
     has_ionice: bool
     has_systemd_run: bool
     mem_gb: float | None = None
+    nperflevels: int = 0
+    perflevel_cores: tuple[int, ...] = ()
+    perflevel_names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.perflevel_cores, tuple):
+            object.__setattr__(self, "perflevel_cores", tuple(int(c) for c in self.perflevel_cores))
+        if not isinstance(self.perflevel_names, tuple):
+            object.__setattr__(self, "perflevel_names", tuple(str(n) for n in self.perflevel_names))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -374,11 +495,16 @@ class HostPlacementCaps:
             "has_ionice": self.has_ionice,
             "has_systemd_run": self.has_systemd_run,
             "mem_gb": self.mem_gb,
+            "nperflevels": int(self.nperflevels),
+            "perflevel_cores": list(self.perflevel_cores),
+            "perflevel_names": list(self.perflevel_names),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HostPlacementCaps:
         mem_raw = data.get("mem_gb")
+        pl_cores_raw = data.get("perflevel_cores") or ()
+        pl_names_raw = data.get("perflevel_names") or ()
         return cls(
             system=str(data["system"]),
             cpu_cores=int(data["cpu_cores"]),
@@ -390,6 +516,9 @@ class HostPlacementCaps:
             has_ionice=bool(data["has_ionice"]),
             has_systemd_run=bool(data["has_systemd_run"]),
             mem_gb=(float(mem_raw) if mem_raw is not None else None),
+            nperflevels=int(data.get("nperflevels", 0)),
+            perflevel_cores=tuple(int(c) for c in pl_cores_raw),
+            perflevel_names=tuple(str(n) for n in pl_names_raw),
         )
 
 
@@ -444,6 +573,9 @@ def detect_host_placement_caps() -> HostPlacementCaps:
     perf_cores = cpu_cores
     eff_cores = 0
     mem_gb: float | None = None
+    nperflevels = 0
+    perflevel_cores: list[int] = []
+    perflevel_names: list[str] = []
 
     if system == "Darwin":
         n_levels = _darwin_sysctl_int("hw.nperflevels")
@@ -454,20 +586,64 @@ def detect_host_placement_caps() -> HostPlacementCaps:
                 count = _darwin_sysctl_int(f"hw.perflevel{idx}.physicalcpu")
                 if count is None or count <= 0:
                     continue
-                name = (_darwin_sysctl_str(f"hw.perflevel{idx}.name") or "").lower()
-                if "efficiency" in name or (not name and idx >= 1):
+                raw_name = (_darwin_sysctl_str(f"hw.perflevel{idx}.name") or "").strip()
+                name = raw_name.lower()
+                is_eff = "eff" in name or (
+                    not name and idx == n_levels - 1 and n_levels >= 2
+                )
+                if is_eff:
                     e_total += count
                 else:
                     p_total += count
+                perflevel_cores.append(int(count))
+                if raw_name:
+                    perflevel_names.append(raw_name)
+                elif is_eff:
+                    perflevel_names.append("Efficiency")
+                elif n_levels >= 3 and idx == 0:
+                    perflevel_names.append("Super")
+                else:
+                    perflevel_names.append("Performance")
             if p_total + e_total > 0:
                 perf_cores = p_total
                 eff_cores = e_total
+                nperflevels = int(n_levels)
         else:
             p0 = _darwin_sysctl_int("hw.perflevel0.physicalcpu")
             p1 = _darwin_sysctl_int("hw.perflevel1.physicalcpu")
-            if p0 is not None and p0 > 0:
-                perf_cores = p0
-                eff_cores = max(0, p1 or 0)
+            p2 = _darwin_sysctl_int("hw.perflevel2.physicalcpu")
+            if p2 is not None and p2 > 0:
+                p_total = max(0, p0 or 0) + max(0, p1 or 0)
+                perf_cores = p_total if p_total > 0 else max(0, cpu_cores - p2)
+                eff_cores = p2
+                nperflevels = 3
+                for idx, cnt, default_lbl in (
+                    (0, p0, "Super"),
+                    (1, p1, "Performance"),
+                    (2, p2, "Efficiency"),
+                ):
+                    if cnt is not None and cnt > 0:
+                        perflevel_cores.append(int(cnt))
+                        lbl = (_darwin_sysctl_str(f"hw.perflevel{idx}.name") or "").strip()
+                        perflevel_names.append(lbl or default_lbl)
+            elif p0 is not None and p0 > 0:
+                l1_name = (_darwin_sysctl_str("hw.perflevel1.name") or "").strip().lower()
+                if p1 is not None and p1 > 0 and l1_name and "eff" not in l1_name:
+                    perf_cores = p0 + p1
+                    eff_cores = 0
+                else:
+                    perf_cores = p0
+                    eff_cores = max(0, p1 or 0)
+                nperflevels = 2 if (p1 is not None and p1 > 0) else 1
+                perflevel_cores.append(int(p0))
+                perflevel_names.append(
+                    (_darwin_sysctl_str("hw.perflevel0.name") or "").strip() or "Performance"
+                )
+                if p1 is not None and p1 > 0:
+                    perflevel_cores.append(int(p1))
+                    perflevel_names.append(
+                        (_darwin_sysctl_str("hw.perflevel1.name") or "").strip() or "Efficiency"
+                    )
         mem_bytes = _darwin_sysctl_int("hw.memsize")
         if mem_bytes is not None and mem_bytes > 0:
             mem_gb = float(mem_bytes) / _GIB
@@ -492,6 +668,9 @@ def detect_host_placement_caps() -> HostPlacementCaps:
         has_ionice=shutil.which("ionice") is not None,
         has_systemd_run=shutil.which("systemd-run") is not None,
         mem_gb=mem_gb,
+        nperflevels=nperflevels,
+        perflevel_cores=tuple(perflevel_cores),
+        perflevel_names=tuple(perflevel_names),
     )
 
 
@@ -547,12 +726,32 @@ def _recommended_safe_wired_fraction(host_ram_gb: float) -> float:
     return _WIRED_SAFE_LOW_FRAC + (_WIRED_SAFE_HIGH_FRAC - _WIRED_SAFE_LOW_FRAC) * t
 
 
-def compute_safe_wired_limit_bytes(
+def _wired_policy_bytes_exact(ram_gb: float, eff_frac: float, curve_frac: float) -> int:
+    """Compute binary GiB wired ceiling matching Lean ``wiredPolicyBytes`` on exact integer GiB."""
+    rounded = int(round(ram_gb))
+    if abs(eff_frac - curve_frac) <= 1e-12 and rounded > 0 and abs(ram_gb - float(rounded)) <= 1e-9:
+        gib_bytes = rounded << 30
+        if rounded <= 24:
+            return (gib_bytes * 72) // 100
+        if rounded >= 48:
+            return (gib_bytes * 75) // 100
+        return (gib_bytes * (552 + rounded)) // 800
+    return int(ram_gb * eff_frac * float(1 << 30))
+
+
+def compute_decimal_bucket_cap_bytes(
     host_ram_gb: float | None,
     *,
-    max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+    policy_fraction: float = DEFAULT_MAX_UMA_FRACTION,
 ) -> int | None:
-    """Compute a unified-memory-safe wired limit in bytes (piecewise ``0.72..0.75``, respecting tighter caps)."""
+    """Return exact decimal 5-bucket UMA cap (``8/16/24/36/48 GB`` x ``78..80%``), or ``None``.
+
+    Matches ``ServingControlCoreDefs.lean`` ``decimalBucketCapBytes`` for the five
+    canonical Apple Silicon memory buckets. ``policy_fraction`` is clamped to the
+    canonical ``[0.78, 0.80]`` whole-job policy band (using exact integer division
+    at ``0.78`` and ``0.80``). Returns ``None`` for non-canonical RAM sizes (e.g.
+    ``64 GiB``) so larger hosts are never artificially capped to ``48 GB``.
+    """
     if (
         host_ram_gb is None
         or isinstance(host_ram_gb, bool)
@@ -562,18 +761,107 @@ def compute_safe_wired_limit_bytes(
     ):
         return None
     ram_gb = float(host_ram_gb)
-    curve_frac = _recommended_safe_wired_fraction(ram_gb)
+    matched_bucket: int | None = None
+    for bucket in DECIMAL_MEMORY_BUCKETS_GB:
+        if abs(ram_gb - float(bucket)) <= _DECIMAL_BUCKET_MATCH_TOL_GIB:
+            matched_bucket = bucket
+            break
+    if matched_bucket is None:
+        return None
     if (
-        isinstance(max_uma_fraction, bool)
-        or not isinstance(max_uma_fraction, (int, float))
-        or not math.isfinite(float(max_uma_fraction))
-        or float(max_uma_fraction) <= 0.0
+        isinstance(policy_fraction, bool)
+        or not isinstance(policy_fraction, (int, float))
+        or not math.isfinite(float(policy_fraction))
+        or float(policy_fraction) <= 0.0
     ):
-        eff_frac = curve_frac
+        pf = DEFAULT_MAX_UMA_FRACTION
     else:
-        eff_frac = min(float(max_uma_fraction), curve_frac)
-    limit = int(ram_gb * eff_frac * float(1 << 30))
-    return limit if limit > 0 else None
+        pf = float(policy_fraction)
+    low = _DECIMAL_POLICY_LOW_PCT / 100.0
+    high = _DECIMAL_POLICY_HIGH_PCT / 100.0
+    if pf <= low + 1e-12:
+        return (matched_bucket * _DECIMAL_GB * _DECIMAL_POLICY_LOW_PCT) // 100
+    if pf >= high - 1e-12:
+        return (matched_bucket * _DECIMAL_GB * _DECIMAL_POLICY_HIGH_PCT) // 100
+    return int(matched_bucket * _DECIMAL_GB * pf)
+
+
+def compute_safe_wired_limit_bytes(
+    host_ram_gb: float | None,
+    *,
+    max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+    mem_limit_gb: float | None = None,
+) -> int | None:
+    """Compute a unified-memory-safe wired limit in bytes enforcing the Two-Cap rule.
+
+    Combines the binary GiB piecewise wired curve (``0.72..0.75``, ``wiredPolicyBytes``)
+    with the decimal 5-bucket policy cap (``8/16/24/36/48 GB`` x ``78..80%``,
+    ``decimalBucketCapBytes``) per ``u7_2_two_cap_uma_ceilings_and_separation``:
+    ``wiredPolicyBytes`` binds at ``<= 24 GiB``, while the decimal bucket cap binds
+    at ``36 GiB`` (``78%``: ``28_080_000_000``) and ``48 GiB`` (``78%``:
+    ``37_440_000_000``; ``80%``: ``38_400_000_000`` < ``38_654_705_664``).
+
+    When ``mem_limit_gb`` (GiB, matching ``ExecutionSpec.mem_limit_gb``) is set,
+    further clamps the limit downward to ``int(mem_limit_gb * 2**30)``.
+    """
+    limit: int | None = None
+    if (
+        host_ram_gb is not None
+        and not isinstance(host_ram_gb, bool)
+        and isinstance(host_ram_gb, (int, float))
+        and math.isfinite(float(host_ram_gb))
+        and float(host_ram_gb) > 0.0
+    ):
+        ram_gb = float(host_ram_gb)
+        curve_frac = _recommended_safe_wired_fraction(ram_gb)
+        if (
+            isinstance(max_uma_fraction, bool)
+            or not isinstance(max_uma_fraction, (int, float))
+            or not math.isfinite(float(max_uma_fraction))
+            or float(max_uma_fraction) <= 0.0
+        ):
+            eff_frac = curve_frac
+            dec_frac = DEFAULT_MAX_UMA_FRACTION
+        else:
+            eff_frac = min(float(max_uma_fraction), curve_frac)
+            dec_frac = float(max_uma_fraction)
+        binary_limit = _wired_policy_bytes_exact(ram_gb, eff_frac, curve_frac)
+        dec_limit = compute_decimal_bucket_cap_bytes(ram_gb, policy_fraction=dec_frac)
+        host_limit = min(binary_limit, dec_limit) if dec_limit is not None else binary_limit
+        if host_limit > 0:
+            limit = host_limit
+
+    if (
+        mem_limit_gb is not None
+        and not isinstance(mem_limit_gb, bool)
+        and isinstance(mem_limit_gb, (int, float))
+        and math.isfinite(float(mem_limit_gb))
+        and float(mem_limit_gb) > 0.0
+    ):
+        job_limit = int(float(mem_limit_gb) * float(1 << 30))
+        if job_limit > 0:
+            limit = job_limit if limit is None else min(limit, job_limit)
+
+    return limit if (limit is not None and limit > 0) else None
+
+
+def _clamp_wired_limit_with_mem_limit(
+    limit_bytes: int | None,
+    mem_limit_gb: float | None,
+) -> int | None:
+    """Clamp ``limit_bytes`` downward to ``int(mem_limit_gb * 2**30)`` when valid."""
+    limit = limit_bytes if (limit_bytes is not None and limit_bytes > 0) else None
+    if (
+        mem_limit_gb is not None
+        and not isinstance(mem_limit_gb, bool)
+        and isinstance(mem_limit_gb, (int, float))
+        and math.isfinite(float(mem_limit_gb))
+        and float(mem_limit_gb) > 0.0
+    ):
+        job_limit = int(float(mem_limit_gb) * float(1 << 30))
+        if job_limit > 0:
+            limit = job_limit if limit is None else min(limit, job_limit)
+    return limit
 
 
 def _validate_optional_wired_limit(value: int | None) -> int | None:
@@ -594,6 +882,56 @@ def _parse_positive_int_env(raw: str | None) -> int | None:
     return val if val > 0 else None
 
 
+def _validate_optional_positive_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _validate_optional_positive_finite_float(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    res = float(value)
+    if not math.isfinite(res) or res <= 0.0:
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    return res
+
+
+def _parse_strict_positive_int_env(raw: str | None) -> int | None:
+    if not isinstance(raw, str) or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None
+    text = raw.strip()
+    if not text or len(text) > 64 or not _STRICT_POS_INT_RE.match(text):
+        return None
+    try:
+        val = int(text, 10)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _parse_strict_positive_float_env(raw: str | None) -> float | None:
+    if not isinstance(raw, str) or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None
+    text = raw.strip()
+    if not text or not _STRICT_POS_FLOAT_RE.match(text):
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if (math.isfinite(val) and val > 0.0) else None
+
+
+def _format_positive_float_env(value: float) -> str:
+    val = float(value)
+    return str(int(val)) if val.is_integer() else str(val)
+
+
 def build_placement_env(
     req: PlacementRequest,
     *,
@@ -602,9 +940,14 @@ def build_placement_env(
     host_ram_gb: float | None = None,
     max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
     safe_wired_limit_bytes: int | None = None,
+    mlx_cache_limit_bytes: int | None = None,
+    mem_limit_gb: float | None = None,
 ) -> dict[str, str]:
     """Build deterministic thread-cap, prewarm, and runtime safety env overrides."""
     explicit_wired = _validate_optional_wired_limit(safe_wired_limit_bytes)
+    explicit_mlx_cache = _validate_optional_positive_int(
+        mlx_cache_limit_bytes, "mlx_cache_limit_bytes"
+    )
     env: dict[str, str] = {}
     if not req.preserve_thread_env:
         threads = req.effective_threads()
@@ -634,11 +977,20 @@ def build_placement_env(
                 else compute_safe_wired_limit_bytes(
                     host_ram_gb,
                     max_uma_fraction=max_uma_fraction,
+                    mem_limit_gb=req.mem_limit_gb,
                 )
             )
         )
+        resolved_limit = _clamp_wired_limit_with_mem_limit(resolved_limit, req.mem_limit_gb)
+        resolved_limit = _clamp_wired_limit_with_mem_limit(resolved_limit, mem_limit_gb)
         if resolved_limit is not None and resolved_limit > 0:
             env[SAFE_WIRED_LIMIT_BYTES_ENV] = str(resolved_limit)
+
+    resolved_mlx_cache = (
+        explicit_mlx_cache if explicit_mlx_cache is not None else req.mlx_cache_limit_bytes
+    )
+    if resolved_mlx_cache is not None and resolved_mlx_cache > 0:
+        env[MLX_CACHE_LIMIT_BYTES_ENV] = str(resolved_mlx_cache)
 
     return env
 
@@ -654,10 +1006,17 @@ def build_child_env(
     host_ram_gb: float | None = None,
     max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
     safe_wired_limit_bytes: int | None = None,
+    mlx_cache_limit_bytes: int | None = None,
+    timeout_sec: float | None = None,
+    mem_limit_gb: float | None = None,
     clear_m4_lock_env_key: str | None = None,
 ) -> dict[str, str]:
     """Assemble final child process environment with placement, TMPDIR, NO_PROXY, and wired limits."""
     explicit_wired = _validate_optional_wired_limit(safe_wired_limit_bytes)
+    explicit_mlx_cache = _validate_optional_positive_int(
+        mlx_cache_limit_bytes, "mlx_cache_limit_bytes"
+    )
+    explicit_timeout = _validate_optional_positive_finite_float(timeout_sec, "timeout_sec")
     child_env: dict[str, str] = dict(base_env) if base_env is not None else {}
 
     if plan_env is not None:
@@ -670,11 +1029,17 @@ def build_child_env(
             host_ram_gb=host_ram_gb,
             max_uma_fraction=max_uma_fraction,
             safe_wired_limit_bytes=explicit_wired,
+            mlx_cache_limit_bytes=explicit_mlx_cache,
+            mem_limit_gb=mem_limit_gb,
         )
     else:
         placement_overrides = {}
 
     plan_wired = _parse_positive_int_env(placement_overrides.get(SAFE_WIRED_LIMIT_BYTES_ENV))
+    plan_mlx_cache = _parse_strict_positive_int_env(
+        placement_overrides.get(MLX_CACHE_LIMIT_BYTES_ENV)
+    )
+    plan_timeout = _parse_strict_positive_float_env(placement_overrides.get(TIMEOUT_SEC_ENV))
     for key, value in placement_overrides.items():
         if key in _HOOK_MANAGED_ENV_KEYS:
             continue
@@ -715,12 +1080,68 @@ def build_child_env(
                     else compute_safe_wired_limit_bytes(
                         host_ram_gb,
                         max_uma_fraction=max_uma_fraction,
+                        mem_limit_gb=(req.mem_limit_gb if req is not None else None),
                     )
                 )
             )
         )
+        if req is not None:
+            resolved_limit = _clamp_wired_limit_with_mem_limit(resolved_limit, req.mem_limit_gb)
+        resolved_limit = _clamp_wired_limit_with_mem_limit(resolved_limit, mem_limit_gb)
         if resolved_limit is not None and resolved_limit > 0:
             child_env[SAFE_WIRED_LIMIT_BYTES_ENV] = str(resolved_limit)
+
+    # 4. MLX free-buffer cache limit (strict positive integer bytes; drop invalid/injected values).
+    # Precedence: spec_env > explicit_mlx_cache > plan_mlx_cache > req.mlx_cache_limit_bytes > base_env
+    # (skipping base_env when spec_env explicitly supplied a value, even if invalid).
+    spec_has_mlx_cache = bool(spec_env and MLX_CACHE_LIMIT_BYTES_ENV in spec_env)
+    spec_mlx_cache = (
+        _parse_strict_positive_int_env(spec_env.get(MLX_CACHE_LIMIT_BYTES_ENV))
+        if spec_has_mlx_cache and spec_env is not None
+        else None
+    )
+    base_mlx_cache = (
+        _parse_strict_positive_int_env(base_env.get(MLX_CACHE_LIMIT_BYTES_ENV))
+        if (not spec_has_mlx_cache and base_env and MLX_CACHE_LIMIT_BYTES_ENV in base_env)
+        else None
+    )
+    resolved_mlx_cache = (
+        spec_mlx_cache
+        if spec_mlx_cache is not None
+        else (
+            explicit_mlx_cache
+            if explicit_mlx_cache is not None
+            else (
+                plan_mlx_cache
+                if plan_mlx_cache is not None
+                else (
+                    req.mlx_cache_limit_bytes
+                    if (req is not None and req.mlx_cache_limit_bytes is not None)
+                    else base_mlx_cache
+                )
+            )
+        )
+    )
+    if resolved_mlx_cache is not None and resolved_mlx_cache > 0:
+        child_env[MLX_CACHE_LIMIT_BYTES_ENV] = str(resolved_mlx_cache)
+    else:
+        child_env.pop(MLX_CACHE_LIMIT_BYTES_ENV, None)
+
+    # 5. Effective wall-clock timeout hint (authoritative when explicit; strict positive finite float).
+    if explicit_timeout is not None:
+        child_env[TIMEOUT_SEC_ENV] = _format_positive_float_env(explicit_timeout)
+    else:
+        if spec_env and TIMEOUT_SEC_ENV in spec_env:
+            env_timeout = _parse_strict_positive_float_env(spec_env.get(TIMEOUT_SEC_ENV))
+        elif base_env and TIMEOUT_SEC_ENV in base_env:
+            env_timeout = _parse_strict_positive_float_env(base_env.get(TIMEOUT_SEC_ENV))
+        else:
+            env_timeout = None
+        resolved_timeout = env_timeout if env_timeout is not None else plan_timeout
+        if resolved_timeout is not None:
+            child_env[TIMEOUT_SEC_ENV] = _format_positive_float_env(resolved_timeout)
+        else:
+            child_env.pop(TIMEOUT_SEC_ENV, None)
 
     return child_env
 
@@ -954,6 +1375,7 @@ def list_descendant_tree(
     root_pgid: int,
     *,
     proc_root: str | Path = "/proc",
+    procfs_snapshot: tuple[dict[int, list[int]], dict[int, list[int]], dict[int, int]] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Return ``(sorted_pids, sorted_pgids)`` for a job's full process tree.
 
@@ -1024,7 +1446,9 @@ def list_descendant_tree(
         return sorted(found_pids), sorted(found_pgids)
 
     if sys.platform.startswith("linux"):
-        children_by_ppid, pids_by_pgid, pgid_by_pid = _snapshot_procfs_pid_tree(proc_root)
+        children_by_ppid, pids_by_pgid, pgid_by_pid = (
+            procfs_snapshot if procfs_snapshot is not None else _snapshot_procfs_pid_tree(proc_root)
+        )
         if root_pgid > 1 and root_pgid != self_pgid:
             expanded_pgids.add(root_pgid)
             for p in pids_by_pgid.get(root_pgid, ()):
@@ -1095,6 +1519,7 @@ def read_darwin_pid_rusage(
         if rc6 == 0:
             return {
                 "rusage_version": 6,
+                "proc_start_abstime": int(info_v6.ri_proc_start_abstime),
                 "resident_bytes": int(info_v6.ri_resident_size),
                 "phys_footprint_bytes": int(info_v6.ri_phys_footprint),
                 "lifetime_max_phys_footprint_bytes": int(info_v6.ri_lifetime_max_phys_footprint),
@@ -1108,6 +1533,7 @@ def read_darwin_pid_rusage(
         if rc4 == 0:
             return {
                 "rusage_version": 4,
+                "proc_start_abstime": int(info_v4.ri_proc_start_abstime),
                 "resident_bytes": int(info_v4.ri_resident_size),
                 "phys_footprint_bytes": int(info_v4.ri_phys_footprint),
                 "lifetime_max_phys_footprint_bytes": int(info_v4.ri_lifetime_max_phys_footprint),
@@ -1138,6 +1564,62 @@ def read_pid_footprint_mib(pid: int, *, proc_root: str | Path = "/proc") -> floa
         return float(info["resident_bytes"]) / _MIB
     if sys.platform.startswith("linux"):
         return _read_linux_proc_status_kb(pid, "VmRSS", proc_root=proc_root)
+    return None
+
+
+def _read_linux_proc_starttime(pid: int, proc_root: str | Path = "/proc") -> int:
+    """Read Linux ``/proc/<pid>/stat`` field 22 (``starttime`` in clock ticks), or ``0``."""
+    try:
+        raw = (Path(proc_root) / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return 0
+    rest = raw[rparen + 2 :].split()
+    if len(rest) > 19:
+        try:
+            return max(0, int(rest[19]))
+        except ValueError:
+            return 0
+    return 0
+
+
+def read_pid_footprint_sample(
+    pid: int, *, proc_root: str | Path = "/proc"
+) -> tuple[int, float, float] | None:
+    """Read ``(start_abstime, current_mib, lifetime_max_mib)`` for ``pid`` in one probe.
+
+    On Darwin, reads ``proc_pid_rusage(RUSAGE_INFO_V6)`` (falling back to ``V4``),
+    keyed by ``ri_proc_start_abstime`` to guard against PID-reuse aliasing, and
+    works on unreaped zombies. On Linux, reads ``/proc/<pid>/{status,stat}``
+    (``VmRSS`` / ``VmHWM`` / ``starttime``).
+    """
+    if pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        info = read_darwin_pid_rusage(pid)
+        if info is None:
+            return None
+        start_key = max(0, int(info.get("proc_start_abstime", 0)))
+        cur_bytes = info["phys_footprint_bytes"] + info["neural_footprint_bytes"]
+        if cur_bytes <= 0:
+            cur_bytes = info["resident_bytes"]
+        cur_mib = max(0.0, float(cur_bytes) / _MIB)
+        peak_bytes = (
+            info["lifetime_max_phys_footprint_bytes"]
+            + info["lifetime_max_neural_footprint_bytes"]
+        )
+        peak_mib = max(cur_mib, float(peak_bytes) / _MIB)
+        return start_key, cur_mib, peak_mib
+    if sys.platform.startswith("linux"):
+        rss = _read_linux_proc_status_kb(pid, "VmRSS", proc_root=proc_root)
+        hwm = _read_linux_proc_status_kb(pid, "VmHWM", proc_root=proc_root)
+        if rss is None and hwm is None:
+            return None
+        cur_mib = max(0.0, float(rss or 0.0))
+        peak_mib = max(cur_mib, float(hwm or 0.0))
+        return _read_linux_proc_starttime(pid, proc_root=proc_root), cur_mib, peak_mib
     return None
 
 
@@ -1177,8 +1659,9 @@ def read_pgid_footprint_mib(pgid: int) -> float:
 def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
     """Live-demote EVERY live PID in process group ``pgid``.
 
-    On Darwin: runs ``taskpolicy -b -p <pid>`` on every PID returned by
-    ``list_pgid_pids(pgid)`` (never ``-c ... -p`` which is a silent no-op).
+    On Darwin: tries direct ``setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)``
+    first (zero subprocesses), falling back to ``taskpolicy -b -p <pid>`` if the
+    syscall is unavailable or rejected (never ``-c ... -p`` which is a silent no-op).
     Re-scans once to cover processes forked during the first pass.
     On Linux / POSIX: sets ``os.setpriority(os.PRIO_PROCESS, pid, nice_level)``.
     """
@@ -1186,14 +1669,27 @@ def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
         return []
     demoted: set[int] = set()
     if sys.platform == "darwin":
-        tp = shutil.which("taskpolicy")
-        if not tp:
-            return []
+        tp: str | None = None
+        tp_checked = False
         for _pass in range(2):
             pids = [p for p in list_pgid_pids(pgid) if p not in demoted]
             if not pids:
                 break
             for pid in pids:
+                if set_darwin_pid_bg is _ORIG_SET_DARWIN_PID_BG:
+                    ok, err_no = _set_darwin_pid_bg_errno(pid, True)
+                else:
+                    ok, err_no = bool(set_darwin_pid_bg(pid, True)), 0
+                if ok:
+                    demoted.add(pid)
+                    continue
+                if err_no == errno.ESRCH:
+                    continue
+                if not tp_checked:
+                    tp = shutil.which("taskpolicy")
+                    tp_checked = True
+                if not tp:
+                    continue
                 try:
                     res = subprocess.run(
                         [tp, "-b", "-p", str(pid)],
@@ -1222,21 +1718,36 @@ def demote_process_group(pgid: int, *, nice_level: int = 15) -> list[int]:
 def promote_process_group(pgid: int, *, nice_level: int = 0) -> list[int]:
     """Live-promote EVERY live PID in process group ``pgid`` back out of background mode.
 
-    On Darwin: runs ``taskpolicy -B -p <pid>`` on every PID in ``pgid``.
+    On Darwin: tries direct ``setpriority(PRIO_DARWIN_PROCESS, pid, 0)`` first
+    (zero subprocesses), falling back to ``taskpolicy -B -p <pid>`` if the syscall
+    is unavailable or rejected.
     On Linux / POSIX: attempts ``os.setpriority(os.PRIO_PROCESS, pid, nice_level)``.
     """
     if pgid <= 0:
         return []
     promoted: set[int] = set()
     if sys.platform == "darwin":
-        tp = shutil.which("taskpolicy")
-        if not tp:
-            return []
+        tp: str | None = None
+        tp_checked = False
         for _pass in range(2):
             pids = [p for p in list_pgid_pids(pgid) if p not in promoted]
             if not pids:
                 break
             for pid in pids:
+                if set_darwin_pid_bg is _ORIG_SET_DARWIN_PID_BG:
+                    ok, err_no = _set_darwin_pid_bg_errno(pid, False)
+                else:
+                    ok, err_no = bool(set_darwin_pid_bg(pid, False)), 0
+                if ok:
+                    promoted.add(pid)
+                    continue
+                if err_no == errno.ESRCH:
+                    continue
+                if not tp_checked:
+                    tp = shutil.which("taskpolicy")
+                    tp_checked = True
+                if not tp:
+                    continue
                 try:
                     res = subprocess.run(
                         [tp, "-B", "-p", str(pid)],
@@ -1387,7 +1898,9 @@ class DarwinTaskpolicyPlacement:
             if self._caps.has_taskpolicy:
                 tp_flags.extend(["-d", "throttle"])
             else:
-                warnings.append("taskpolicy unavailable; cannot apply io_class='idle' disk throttling")
+                warnings.append(
+                    "taskpolicy unavailable; io_class='idle' disk throttling falls back to direct setiopolicy_np in executor preexec"
+                )
 
         if req.mem_limit_gb is not None and self._enable_mem_limit_hint and self._caps.has_taskpolicy:
             limit_mib = max(1, int(math.ceil(req.mem_limit_gb * 1024.0)))
@@ -1644,23 +2157,35 @@ def create_placement_backend(
 
 __all__ = [
     "CoreSetAllocator",
+    "DECIMAL_MEMORY_BUCKETS_GB",
     "DEFAULT_MAX_UMA_FRACTION",
     "DVFS_PREWARM_ENV",
     "DarwinTaskpolicyPlacement",
     "HostPlacementCaps",
+    "IOPOL_DEFAULT",
+    "IOPOL_SCOPE_PROCESS",
+    "IOPOL_THROTTLE",
+    "IOPOL_TYPE_DISK",
+    "IOPOL_UTILITY",
     "LinuxAffinityPlacement",
+    "MLX_CACHE_LIMIT_BYTES_ENV",
     "NoopPlacement",
+    "PRIO_DARWIN_BG",
+    "PRIO_DARWIN_PROCESS",
     "PlacementBackend",
     "PlacementDecision",
     "PlacementPlan",
     "PlacementRequest",
     "SAFE_WIRED_LIMIT_BYTES_ENV",
     "THREAD_ENV_KEYS",
+    "TIMEOUT_SEC_ENV",
     "TOKENIZERS_PARALLELISM_ENV",
     "VALID_CORE_TIERS",
     "VALID_IO_CLASSES",
+    "apply_darwin_io_policy",
     "build_child_env",
     "build_placement_env",
+    "compute_decimal_bucket_cap_bytes",
     "compute_safe_wired_limit_bytes",
     "create_placement_backend",
     "demote_process_group",
@@ -1671,6 +2196,8 @@ __all__ = [
     "read_darwin_pid_rusage",
     "read_pgid_footprint_mib",
     "read_pid_footprint_mib",
+    "read_pid_footprint_sample",
     "read_pid_lifetime_max_footprint_mib",
     "resume_process_group",
+    "set_darwin_pid_bg",
 ]

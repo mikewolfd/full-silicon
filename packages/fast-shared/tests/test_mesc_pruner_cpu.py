@@ -786,3 +786,178 @@ def test_real_pplx_lb2_2k_bit_exact_parity_and_speedup() -> None:
             pruned_ms = (time.perf_counter() - t1) * 1e3
             ratios.append(base_ms / max(pruned_ms, 1e-6))
         assert float(np.median(ratios)) >= min_speedup, f"{prec} median speedup {np.median(ratios):.3f}x < {min_speedup}x"
+
+
+def _make_regime_corpus(
+    *,
+    n_docs: int,
+    mean_subvecs: int,
+    dim: int,
+    target_alpha_deg: float,
+    anisotropic_high_tau: bool,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate Regime A1 (high-tau anisotropic) or Regime A2 (low-tau <= sin(alpha)) corpus."""
+    rng = np.random.default_rng(seed)
+    counts = rng.integers(max(2, mean_subvecs - 2), mean_subvecs + 3, size=n_docs, dtype=np.int32)
+    doc_offsets = np.zeros(n_docs + 1, dtype=np.int32)
+    np.cumsum(counts, out=doc_offsets[1:])
+    total_vecs = int(doc_offsets[-1])
+
+    n_topics = 25
+    topics = rng.normal(0.0, 1.0, size=(n_topics, dim)).astype(np.float32)
+    topics /= np.linalg.norm(topics, axis=1, keepdims=True) + 1e-12
+    doc_topic = rng.integers(0, n_topics, size=n_docs)
+    doc_noise = rng.normal(0.0, 1.0, size=(n_docs, dim)).astype(np.float32)
+    doc_noise /= np.linalg.norm(doc_noise, axis=1, keepdims=True) + 1e-12
+    if anisotropic_high_tau:
+        mean_dir = rng.normal(0.0, 1.0, size=(1, dim)).astype(np.float32)
+        mean_dir /= np.linalg.norm(mean_dir) + 1e-12
+        topics = 0.35 * mean_dir + 0.937 * topics
+        topics /= np.linalg.norm(topics, axis=1, keepdims=True) + 1e-12
+        doc_centers = 0.86 * topics[doc_topic] + 0.510 * doc_noise
+    else:
+        doc_centers = 0.45 * topics[doc_topic] + 0.893 * doc_noise
+    doc_centers /= np.linalg.norm(doc_centers, axis=1, keepdims=True) + 1e-12
+
+    tan_a = math.tan(math.radians(target_alpha_deg))
+    doc_ids = np.repeat(np.arange(n_docs, dtype=np.int32), counts)
+    noise = rng.normal(0.0, 1.0, size=(total_vecs, dim)).astype(np.float32)
+    centers_rep = doc_centers[doc_ids]
+    noise -= np.sum(noise * centers_rep, axis=1, keepdims=True) * centers_rep
+    noise /= np.linalg.norm(noise, axis=1, keepdims=True) + 1e-12
+    r_scale = rng.uniform(0.75, 1.15, size=(total_vecs, 1)).astype(np.float32) * float(tan_a)
+    sub_vecs = centers_rep + r_scale * noise
+    sub_vecs /= np.linalg.norm(sub_vecs, axis=1, keepdims=True) + 1e-12
+
+    n_queries = 8
+    if anisotropic_high_tau:
+        q_topics = rng.integers(0, n_topics, size=n_queries)
+        q_noise = rng.normal(0.0, 1.0, size=(n_queries, dim)).astype(np.float32)
+        q_noise /= np.linalg.norm(q_noise, axis=1, keepdims=True) + 1e-12
+        queries = 0.92 * topics[q_topics] + 0.392 * q_noise
+    else:
+        q_targets = rng.integers(0, total_vecs, size=n_queries)
+        q_noise = rng.normal(0.0, 1.0, size=(n_queries, dim)).astype(np.float32)
+        q_noise /= np.linalg.norm(q_noise, axis=1, keepdims=True) + 1e-12
+        queries = 0.72 * sub_vecs[q_targets] + 0.694 * q_noise
+    queries /= np.linalg.norm(queries, axis=1, keepdims=True) + 1e-12
+    return sub_vecs.astype(np.float32), doc_offsets, queries.astype(np.float32)
+
+
+@pytest.mark.parametrize("force_portable", [False, True])
+def test_runtime_low_tau_abort_regime_a1_and_a2_bit_exact_parity(force_portable: bool) -> None:
+    """7th-condition runtime low-tau abort (`fs-maku`): A1 prunes >85%, A2 aborts cleanly, 100% bit-exact."""
+    sub_a1, off_a1, q_a1 = _make_regime_corpus(
+        n_docs=640, mean_subvecs=6, dim=512, target_alpha_deg=15.0, anisotropic_high_tau=True, seed=2026
+    )
+    sub_a2, off_a2, q_a2 = _make_regime_corpus(
+        n_docs=640, mean_subvecs=6, dim=512, target_alpha_deg=14.0, anisotropic_high_tau=False, seed=2026
+    )
+
+    idx_a1 = MescPrunerIndex.build(sub_a1, off_a1, precision="both", max_caps_per_doc=1, force_portable=force_portable)
+    idx_a2 = MescPrunerIndex.build(sub_a2, off_a2, precision="both", max_caps_per_doc=1, force_portable=force_portable)
+    assert 0.15 < idx_a1.sin_med_alpha < 0.30
+    assert 0.15 < idx_a2.sin_med_alpha < 0.30
+
+    for prec in ("int8", "fp16"):
+        # Regime A1: high-tau -> prunes heavily AND 100.00% bit-exact (Q=1 T=1, Q=4 T=1, Q=1 T=4)
+        for n_q, n_thr in ((1, 1), (4, 1), (1, 4)):
+            ref_i, ref_s = idx_a1.search_exact_baseline(q_a1[:n_q], top_k=10, precision=prec, n_threads=n_thr)
+            pr = idx_a1.search(q_a1[:n_q], top_k=10, precision=prec, n_threads=n_thr, enable_pruning=True)
+            assert np.array_equal(ref_i, pr.indices)
+            assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+            assert pr.pruned_docs > int(0.80 * n_q * idx_a1.num_docs)
+
+        # Regime A2: low-tau (tau_10 <= sin_med_alpha) -> runtime abort -> 0 pruned docs AND 100.00% bit-exact
+        for n_q, n_thr in ((1, 1), (4, 1), (1, 4)):
+            ref_i, ref_s = idx_a2.search_exact_baseline(q_a2[:n_q], top_k=10, precision=prec, n_threads=n_thr)
+            pr = idx_a2.search(q_a2[:n_q], top_k=10, precision=prec, n_threads=n_thr, enable_pruning=True)
+            assert np.array_equal(ref_i, pr.indices)
+            assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+            assert pr.pruned_docs == 0
+            assert pr.scored_subvecs == n_q * idx_a2.num_subvecs
+
+
+def test_runtime_low_tau_abort_stage2_small_multicap_and_tail_energy_query() -> None:
+    """Exercise Stage 2 abort (N<512 & multi-cap) and Stage 1 tail-energy D_pre fallback."""
+    # Small corpus (N=120 < 512) with isotropic queries -> skips Stage 1, triggers Stage 2 abort cleanly.
+    sub_sm, off_sm, q_sm = _make_regime_corpus(
+        n_docs=120, mean_subvecs=6, dim=256, target_alpha_deg=14.0, anisotropic_high_tau=False, seed=404
+    )
+    for max_caps in (1, 2):
+        idx = MescPrunerIndex.build(sub_sm, off_sm, precision="both", max_caps_per_doc=max_caps, alpha_split_deg=10.0)
+        for prec in ("int8", "fp16"):
+            ref_i, ref_s = idx.search_exact_baseline(q_sm[:1], top_k=10, precision=prec, n_threads=1)
+            pr = idx.search(q_sm[:1], top_k=10, precision=prec, n_threads=1, enable_pruning=True)
+            assert np.array_equal(ref_i, pr.indices)
+            assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+            assert pr.pruned_docs == 0
+            assert pr.scored_subvecs == idx.num_subvecs
+
+    # Adversarial tail-energy query (zeros in dims 0..255, all energy in dims 256..511) on N=600 corpus
+    dim = 512
+    sub_tail, off_tail = _make_clustered_corpus(seed=515, n_docs=600, dim=dim, subvecs_per_doc=6, noise_scale=0.01)
+    rng = np.random.default_rng(516)
+    tail_topic = np.zeros(dim, dtype=np.float64)
+    tail_topic[256:] = _l2_norm(rng.standard_normal(dim - 256))
+    for d in range(25):
+        a, b = int(off_tail[d]), int(off_tail[d + 1])
+        c_d = np.zeros(dim, dtype=np.float64)
+        c_d[256:] = _l2_norm(tail_topic[256:] + 0.04 * rng.standard_normal(dim - 256))
+        pts = _l2_norm(c_d[None, :] + 0.005 * rng.standard_normal((b - a, dim)))
+        sub_tail[a:b] = pts.astype(np.float32)
+    q_tail = tail_topic.astype(np.float32)[None, :]
+
+    idx_tail = MescPrunerIndex.build(sub_tail, off_tail, precision="both", max_caps_per_doc=1)
+    for prec in ("int8", "fp16"):
+        ref_i, ref_s = idx_tail.search_exact_baseline(q_tail, top_k=10, precision=prec, n_threads=1)
+        pr = idx_tail.search(q_tail, top_k=10, precision=prec, n_threads=1, enable_pruning=True)
+        assert np.array_equal(ref_i, pr.indices)
+        assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+        # D_pre fallback to full D must still recognize the high-tau tail topic and prune heavily
+        assert pr.pruned_docs > 450
+
+
+def test_numpy_fallback_pruned_and_low_tau_abort_bit_exact_parity() -> None:
+    """Verify pure-NumPy fallback (`_lib = None`) supports both high-tau pruning and low-tau abort."""
+    sub_hi, off_hi, q_hi = _make_regime_corpus(
+        n_docs=100, mean_subvecs=6, dim=128, target_alpha_deg=12.0, anisotropic_high_tau=True, seed=701
+    )
+    sub_lo, off_lo, q_lo = _make_regime_corpus(
+        n_docs=100, mean_subvecs=6, dim=128, target_alpha_deg=14.0, anisotropic_high_tau=False, seed=702
+    )
+    idx_hi = MescPrunerIndex.build(sub_hi, off_hi, precision="both", max_caps_per_doc=1)
+    idx_lo = MescPrunerIndex.build(sub_lo, off_lo, precision="both", max_caps_per_doc=1)
+    idx_hi._lib = None
+    idx_hi._isa = "numpy"
+    idx_lo._lib = None
+    idx_lo._isa = "numpy"
+
+    for prec in ("int8", "fp16"):
+        # High-tau NumPy fallback prunes docs and matches exact NumPy baseline
+        ref_hi_i, ref_hi_s = idx_hi.search_exact_baseline(q_hi[:2], top_k=5, precision=prec)
+        pr_hi = idx_hi.search(q_hi[:2], top_k=5, precision=prec, enable_pruning=True)
+        assert pr_hi.isa == "numpy"
+        assert pr_hi.used_pruner is True
+        assert np.array_equal(ref_hi_i, pr_hi.indices)
+        assert float(np.max(np.abs(ref_hi_s - pr_hi.scores))) < 1e-5
+        assert pr_hi.pruned_docs > 80
+
+        # Low-tau NumPy fallback aborts cleanly (`pruned_docs == 0`) and matches exact baseline
+        ref_lo_1_i, ref_lo_1_s = idx_lo.search_exact_baseline(q_lo[:1], top_k=10, precision=prec)
+        pr_lo_1 = idx_lo.search(q_lo[:1], top_k=10, precision=prec, enable_pruning=True)
+        assert np.array_equal(ref_lo_1_i, pr_lo_1.indices)
+        assert float(np.max(np.abs(ref_lo_1_s - pr_lo_1.scores))) == 0.0
+        assert pr_lo_1.pruned_docs == 0
+        assert pr_lo_1.scored_subvecs == idx_lo.num_subvecs
+
+        ref_lo_i, ref_lo_s = idx_lo.search_exact_baseline(q_lo[:2], top_k=10, precision=prec)
+        pr_lo = idx_lo.search(q_lo[:2], top_k=10, precision=prec, enable_pruning=True)
+        assert pr_lo.isa == "numpy"
+        assert pr_lo.used_pruner is True
+        assert np.array_equal(ref_lo_i, pr_lo.indices)
+        assert float(np.max(np.abs(ref_lo_s - pr_lo.scores))) < 1e-5
+        assert pr_lo.pruned_docs == 0
+        assert pr_lo.scored_subvecs == 2 * idx_lo.num_subvecs
+

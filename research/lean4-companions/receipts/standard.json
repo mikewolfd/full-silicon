@@ -1,0 +1,2583 @@
+{
+ "tool": "research/lean4-companions/verify_all_lean.py",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+ "host": {
+  "machine": "arm64",
+  "system": "Darwin",
+  "release": "25.6.0"
+ },
+ "options": {
+  "tier": "standard",
+  "suites": [
+   "leaky_ef",
+   "cone_deflation",
+   "kv_memory",
+   "kv_bellows",
+   "flat_orth",
+   "nested_lattice",
+   "weyl_bise",
+   "ldlq_rotations",
+   "quant_geometry",
+   "xor_trellis",
+   "so3_3dgs",
+   "entropy_bf16",
+   "bm25_ntq",
+   "sparsity_bpe",
+   "exact_prelude",
+   "numeric_kernels",
+   "runtime_guardrails",
+   "serving_control",
+   "hetero_compiler",
+   "apple_hijack",
+   "paper2_thm4d1",
+   "paper3_thm4d1",
+   "paper3_complete",
+   "paper4_barriers",
+   "paper6_alg",
+   "paper7_maxsim",
+   "paper8_ocr"
+  ],
+  "stages": [
+   "static",
+   "build",
+   "leanchecker",
+   "audit",
+   "verifiers"
+  ],
+  "vacuity": false,
+  "paranoid": false,
+  "jobs": 3
+ },
+ "started_unix": 1797272049,
+ "wall_sec": 252.8,
+ "swap_used_mib_before": 9319.94,
+ "swap_used_mib_after": 9319.94,
+ "summary": {
+  "suites": 27,
+  "passed": 26,
+  "failed": 1
+ },
+ "results": [
+  {
+   "id": "leaky_ef",
+   "path": "research/lean4-companions/lean4_leaky_ef",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 1,
+     "spec_files": 0,
+     "loc": 1410
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache LeakyEFProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (4 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker LeakyEFProofs",
+       "rc": 0,
+       "sec": 2.5,
+       "peak_rss_gib": 0.369,
+       "tail": [],
+       "module": "LeakyEFProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py LeakyEFProofs.lean --run-lean --lake-dir .",
+       "rc": 0,
+       "sec": 3.2,
+       "peak_rss_gib": 0.535,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "LeakyEFProofs.lean vs -",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 5.8
+  },
+  {
+   "id": "cone_deflation",
+   "path": "research/lean4-companions/lean4_cone_deflation",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 2,
+     "spec_files": 1,
+     "loc": 1211
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache ConeDeflationProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (4 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker ConeDeflationProofs",
+       "rc": 0,
+       "sec": 1.5,
+       "peak_rss_gib": 0.36,
+       "tail": [],
+       "module": "ConeDeflationProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ConeDeflationProofs.lean --run-lean --lake-dir . --spec ConeDeflationSpec.lean",
+       "rc": 0,
+       "sec": 1.2,
+       "peak_rss_gib": 0.495,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ConeDeflationProofs.lean vs ConeDeflationSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 2.9
+  },
+  {
+   "id": "kv_memory",
+   "path": "research/lean4-companions/lean4_kv_memory",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 3510
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache KVMemoryProofs",
+     "rc": 0,
+     "sec": 1.1,
+     "peak_rss_gib": 0.701,
+     "tail": [
+      "\u26a0 [4574/4578] Replayed KVMemoryDefs",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Data.Fintype.Card` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4575/4578] Ran KVMemoryDefs:irArts",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryDefs.lean: imports `Mathlib.Data.Fintype.Card` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4576/4578] Replayed KVMemoryProofs",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Algebra.BigOperators.Ring.Finset` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Data.Fintype.BigOperators` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Data.Fintype.Prod` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4577/4578] Ran KVMemoryProofs:irArts",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Algebra.BigOperators.Ring.Finset` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Data.Fintype.BigOperators` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: KVMemoryProofs.lean: imports `Mathlib.Data.Fintype.Prod` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (4578 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker KVMemoryProofs",
+       "rc": 0,
+       "sec": 5.7,
+       "peak_rss_gib": 1.936,
+       "tail": [],
+       "module": "KVMemoryProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py KVMemoryProofs.lean --run-lean --lake-dir . --spec KVMemorySpec.lean",
+       "rc": 0,
+       "sec": 6.4,
+       "peak_rss_gib": 2.759,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "KVMemoryProofs.lean vs KVMemorySpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 13.2
+  },
+  {
+   "id": "kv_bellows",
+   "path": "research/lean4-companions/lean4_kv_bellows",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 1702
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache CarrierKVOpusProofs BellowsKVProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (7 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker CarrierKVOpusProofs",
+       "rc": 0,
+       "sec": 0.9,
+       "peak_rss_gib": 0.357,
+       "tail": [],
+       "module": "CarrierKVOpusProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker BellowsKVProofs",
+       "rc": 0,
+       "sec": 0.9,
+       "peak_rss_gib": 0.346,
+       "tail": [],
+       "module": "BellowsKVProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py CarrierKVOpusProofs.lean --run-lean --lake-dir . --spec CarrierKVOpusSpec.lean",
+       "rc": 0,
+       "sec": 0.7,
+       "peak_rss_gib": 0.455,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "CarrierKVOpusProofs.lean vs CarrierKVOpusSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py BellowsKVProofs.lean --run-lean --lake-dir . --spec BellowsKVSpec.lean",
+       "rc": 0,
+       "sec": 0.9,
+       "peak_rss_gib": 0.455,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "BellowsKVProofs.lean vs BellowsKVSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_kv_exact_q.py",
+       "rc": 0,
+       "sec": 0.0,
+       "peak_rss_gib": 0.019,
+       "tail": [
+        "[PASS] AST zero-float & pure-stdlib audit passed.",
+        "[PASS] Exact-Q CarrierKV partial-RoPE, softmax, 2-FMA phasor, V-epilogue & bias-variance identities passed.",
+        "[PASS] Exact MSE ratios: 3b/4b = 225/49 (4.5918x), 5b/4b = 225/961 (0.2341x), 6b/4b = 25/441 (0.0567x)",
+        "[PASS] Exact iso-4b thresholds: (6,4,3,3) iff w0/avg(w2,w3) > 99/13 (7.6154x); (5,4,4,3) iff w0/w3 > 10571/2254 (4.6899x)",
+        "[PASS] Equal-variance blowups: (6,4,3,3)=1129/441 (2.5601x), (6,3,3,3)=1525/441 (3.4580x), (5,4,4,3)=80357/47089 (1.7065x), (4,3,3,3)=181/49 (3.6939x)",
+        "[PASS] Qwen3.5-4B empirical Key MSE blowup: (6,4,3,3)=2.4947x vs exact theory 2.5601x; (6,3,3,3)=3.3474x vs exact theory 3.4580x",
+        "[PASS] Qwen3.5-4B implied RoPE/NoPE sensitivity ratio r vs exact 99/13 (7.6154) threshold:",
+        "       L3  : KL_ratio=0.9092x, implied_r=8.7459x  -> PASS (> 99/13)",
+        "       L7  : KL_ratio=1.2046x, implied_r=5.7233x  -> FAIL (<= 99/13)",
+        "       L11 : KL_ratio=1.9684x, implied_r=2.2380x  -> FAIL (<= 99/13)",
+        "       L15 : KL_ratio=2.8271x, implied_r=0.6145x  -> FAIL (<= 99/13)",
+        "       L19 : KL_ratio=2.5110x, implied_r=1.0799x  -> FAIL (<= 99/13)",
+        "       L23 : KL_ratio=2.0315x, implied_r=2.0708x  -> FAIL (<= 99/13)",
+        "       L27 : KL_ratio=1.8032x, implied_r=2.7335x  -> FAIL (<= 99/13)",
+        "       L31 : KL_ratio=1.5116x, implied_r=3.8826x  -> FAIL (<= 99/13)",
+        "       MEAN: KL_ratio=1.8188x, implied_r=2.6826x  -> FAIL (<= 99/13)",
+        "[PASS] All 4/4 deliberate negative controls failed as required.",
+        "ALL PACKAGE 3 (fs-xt2u) EXACT-Q REPLAY CHECKS PASSED."
+       ]
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_bellows_exact_q.py",
+       "rc": 0,
+       "sec": 0.0,
+       "peak_rss_gib": 0.018,
+       "tail": [
+        "[PASS] AST zero-float & pure-stdlib audit passed.",
+        "[PASS] Exact BellowsKV Capacity, Minimum 1.8x Span, Apples-to-Apples MAC Blowup & Apple Silicon Compute-Wall:",
+        "       Gemma-4-E2B    : n2=4/3   (1.333x), n_min(1.8x)=3 (span=10L), MAC_full=192x (K-only=192x), slowdown[BF16@M4Pro=40.0x, BF16@M5=16.3x, Q4@M5=65.0x], AI_fused=1927.5 FLOP/B",
+        "       Gemma-4-E4B    : n2=8/5   (1.600x), n_min(1.8x)=3 (span=12L), MAC_full=640x (K-only=640x), slowdown[BF16@M4Pro=66.6x, BF16@M5=27.1x, Q4@M5=108.4x], AI_fused=3640.9 FLOP/B",
+        "       Gemma-4-26B-A4B: n2=8/11  (0.727x), n_min(1.8x)=5 (span=24L), MAC_full=176x (K-only=352x), slowdown[BF16@M4Pro=73.3x, BF16@M5=29.8x, Q4@M5=119.2x], AI_fused=1927.5 FLOP/B",
+        "       Gemma-4-31B    : n2=16/21 (0.762x), n_min(1.8x)=5 (span=24L), MAC_full=336x (K-only=672x), slowdown[BF16@M4Pro=139.9x, BF16@M5=56.9x, Q4@M5=227.6x], AI_fused=3640.9 FLOP/B",
+        "       Llama-3.1-8B   : n2=1     (1.000x), n_min(1.8x)=4 (span= 3L), MAC_full=1024x (K-only=1024x), slowdown[BF16@M4Pro=106.6x, BF16@M5=43.3x, Q4@M5=173.4x], AI_fused=3640.9 FLOP/B",
+        "       Qwen2.5-7B     : n2=4/7   (0.571x), n_min(1.8x)=7 (span= 6L), MAC_full=512x (K-only=512x), slowdown[BF16@M4Pro=93.2x, BF16@M5=37.9x, Q4@M5=151.7x], AI_fused=1927.5 FLOP/B",
+        "[PASS] Low-rank xKV separation (Gemma-4-31B 5 global layers, rho=4x, L=32768, M=100): r_asym_max=2560, r_finite_max=1950 (exact 1950.48); iso-regime single-pass compute ratio r/H = 1/21 (21x intrinsic); cross-regime resting-disk .pfxd reload vs online BellowsKV = (r/H)*(1/M) = 1/21*(1/100) = 1/2100.",
+        "[PASS] All 5/5 deliberate negative controls failed as required.",
+        "ALL PACKAGE 4 (fs-bnu8) EXACT-Q REPLAY CHECKS PASSED."
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 3.6
+  },
+  {
+   "id": "flat_orth",
+   "path": "research/lean4-companions/lean4_flat_orth",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 2383
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache FlatOrthO3Proofs FlatOrthOddRProofs",
+     "rc": 0,
+     "sec": 1.0,
+     "peak_rss_gib": 0.692,
+     "tail": [
+      "warning: FlatOrthO3Proofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthO3Proofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [3251/3253] Replayed FlatOrthOddRProofs",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Basic.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Analysis.Real.Sqrt` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [3252/3253] Ran FlatOrthOddRProofs:irArts",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Basic.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Analysis.Real.Sqrt` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: FlatOrthOddRProofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (3253 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker FlatOrthO3Proofs",
+       "rc": 0,
+       "sec": 4.9,
+       "peak_rss_gib": 1.533,
+       "tail": [],
+       "module": "FlatOrthO3Proofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker FlatOrthOddRProofs",
+       "rc": 0,
+       "sec": 5.7,
+       "peak_rss_gib": 1.541,
+       "tail": [],
+       "module": "FlatOrthOddRProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py FlatOrthO3Proofs.lean --run-lean --lake-dir . --spec FlatOrthO3Spec.lean",
+       "rc": 0,
+       "sec": 7.8,
+       "peak_rss_gib": 2.107,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "FlatOrthO3Proofs.lean vs FlatOrthO3Spec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py FlatOrthOddRProofs.lean --run-lean --lake-dir . --spec FlatOrthOddRSpec.lean",
+       "rc": 0,
+       "sec": 12.9,
+       "peak_rss_gib": 2.227,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "FlatOrthOddRProofs.lean vs FlatOrthOddRSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 exact_algebra_r579.py",
+       "rc": 0,
+       "sec": 4.6,
+       "peak_rss_gib": 0.21,
+       "tail": [
+        "  Exact Q(b) rank(A9) = 36 (full rank = 36)",
+        "  *** EXACT PURE-INTEGER KKT FARKAS DUAL CERTIFIED IN Q(b): w = 2 (+M), w = 3 (-M), A9*w == 0! ***",
+        "  Certified analytic sharpness: sigma_min(A9) = 0.12461695, c_F >= 0.00091789 > 0",
+        "  Certified curved-manifold exp(Omega) strict local-min ball: ||Omega||_F < 0.000675",
+        "",
+        "=== 3. Exact Symbolic O(7) over Q(sqrt(7)) & Zero-Float KKT Farkas Dual ===",
+        "  Unique exact positive symbolic solution in Q(sqrt(7)):",
+        "    a = -17/53 + 8*sqrt(7)/53 = 0.078603971481448",
+        "    b = 13/53 - 3*sqrt(7)/53 = 0.095523510694457",
+        "    c = 2*sqrt(7)/53 + 9/53 = 0.269650992870362",
+        "    d = 22/53 - sqrt(7)/53 = 0.365174503564819",
+        "    M = 5/53 + 7*sqrt(7)/53 = 0.443778475046267  (minimal poly: 53 M^2 - 10 M - 6 = 0)",
+        "  Max snap err = 6.379e-09; EXACT Q(sqrt(7)) Q7*Q7^T = Q7^T*Q7 = I_7 VERIFIED (det = 1)!",
+        "  Active entries |Q7_ij| = M_7: count = 30 (dim so(7) = 21)",
+        "  Exact Q(sqrt(7)) rank(A7) = 21 (full rank = 21), nullspace dim = 9",
+        "  Pure-Q stacked [B0; B1] nullspace dim = 4; identically zero active coords = 6/30 => NO pure-Q positive dual exists",
+        "  *** EXACT Q(sqrt(7)) STRICTLY POSITIVE KKT FARKAS DUAL CERTIFIED (max_den=10, zero-float integer-square check)! ***",
+        "    min(w7) = 0.47819092 > 0, max(w7) = 1.50104369, A7_dm * w7_dm == 0: True",
+        "  Certified analytic sharpness: sigma_min(A7) = 0.26120988, c_F >= 0.00162853 > 0",
+        "  Certified curved-manifold exp(Omega) strict local-min ball: ||Omega||_F < 0.001198",
+        "",
+        "=== 4. Circulant O(7) Probe (random + coordinate refinement) ===",
+        "  Best Circulant O(7): max|c_k| = 0.445902929069 (vs full O(7) exact (5+7\u221a7)/53 = 0.443778475046)",
+        "  c_best = [ 0.44590293  0.44590293  0.44590292 -0.26120395  0.44590285 -0.2612038",
+        " -0.26120387]"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 37.0
+  },
+  {
+   "id": "nested_lattice",
+   "path": "research/lean4-companions/lean4_nested_lattice",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 1,
+     "spec_files": 0,
+     "loc": 4909
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache NestedLatticeProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (4 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker NestedLatticeProofs",
+       "rc": 0,
+       "sec": 8.7,
+       "peak_rss_gib": 0.606,
+       "tail": [],
+       "module": "NestedLatticeProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NestedLatticeProofs.lean --run-lean --lake-dir .",
+       "rc": 0,
+       "sec": 13.8,
+       "peak_rss_gib": 1.634,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NestedLatticeProofs.lean vs -",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_theorem3_stdlib.py",
+       "rc": 0,
+       "sec": 65.4,
+       "peak_rss_gib": 1.642,
+       "tail": [
+        "[1/5] Static hygiene PASS (75 public theorems, 0 sorry/axiom/native_decide)",
+        "[2/5 & 3/5] Lean 4.36.0 pure-Init compile & #print axioms PASS (75/75 clean)",
+        "[4/5] Vacuity & satisfiability probes PASS",
+        "[5/5] Stage-0 v2 receipt invariants PASS (24 zero-OOB finite-rate cells, budget & NTQ checks green)",
+        "ALL CHECKS PASSED in 65.38s"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 88.1
+  },
+  {
+   "id": "weyl_bise",
+   "path": "research/lean4-companions/lean4_weyl_bise",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 1,
+     "loc": 6187
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache WeylBISEProofs",
+     "rc": 0,
+     "sec": 1.0,
+     "peak_rss_gib": 0.686,
+     "tail": [
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Data.List.Nodup` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Positivity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.FieldSimp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Tauto` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [2833/2834] Ran WeylBISEProofs:irArts",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Algebra.BigOperators.Field` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Data.Fintype.Card` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Data.Fintype.Lattice` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Algebra.Order.Archimedean.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Data.List.Nodup` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Positivity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.FieldSimp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: WeylBISEProofs.lean: imports `Mathlib.Tactic.Tauto` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (2834 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker WeylBISEProofs",
+       "rc": 0,
+       "sec": 9.3,
+       "peak_rss_gib": 1.496,
+       "tail": [],
+       "module": "WeylBISEProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py WeylBISEProofs.lean --run-lean --lake-dir . --spec WeylBISESpec.lean",
+       "rc": 0,
+       "sec": 24.2,
+       "peak_rss_gib": 3.843,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "WeylBISEProofs.lean vs WeylBISESpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 34.6
+  },
+  {
+   "id": "ldlq_rotations",
+   "path": "research/lean4-companions/lean4_ldlq_rotations",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 5049
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache LDLQRotProofs",
+     "rc": 0,
+     "sec": 1.4,
+     "peak_rss_gib": 0.71,
+     "tail": [
+      "warning: LDLQRotProofs.lean:4421:4: `push_neg` has been deprecated. Prefer using `push Not` instead.",
+      "If you'd rather continue using `push_neg` in your project, you can implement it as follows:",
+      "```",
+      "open Lean.Parser.Tactic in",
+      "macro \"push_neg\" cfg:optConfig loc:(location)? : tactic =>",
+      "  `(tactic| push $cfg:optConfig Not $[$loc]?)",
+      "```",
+      "\u26a0 [6051/6052] Ran LDLQRotProofs:irArts",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Complex.LogBounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.MeasureTheory.Integral.DominatedConvergence` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Deriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Analysis.Complex.ExponentialBounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Analysis.InnerProductSpace.PiL2` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Analysis.InnerProductSpace.GramSchmidtOrtho` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Algebra.Field.ZMod` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Data.Nat.Prime.Defs` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.FieldTheory.Finiteness` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.LinearAlgebra.FiniteDimensional.Lemmas` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Tactic.FieldSimp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Tactic.Positivity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Tactic.FinCases` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: LDLQRotProofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (6052 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker LDLQRotProofs",
+       "rc": 0,
+       "sec": 8.6,
+       "peak_rss_gib": 2.318,
+       "tail": [],
+       "module": "LDLQRotProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py LDLQRotProofs.lean --run-lean --lake-dir . --spec LDLQRotSpec.lean",
+       "rc": 0,
+       "sec": 10.9,
+       "peak_rss_gib": 3.259,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "LDLQRotProofs.lean vs LDLQRotSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 20.9
+  },
+  {
+   "id": "quant_geometry",
+   "path": "research/lean4-companions/lean4_quant_geometry",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 10,
+     "spec_files": 3,
+     "loc": 8737
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache QuantGeometryCoreProofs QuantGeometryMatrixProofs QuantGeometryConvexProofs QuantGeometry",
+     "rc": 0,
+     "sec": 39.0,
+     "peak_rss_gib": 2.738,
+     "tail": [
+      "\u26a0 [5527/5542] Built QuantGeometryConvexDefs (1.4s)",
+      "warning: QuantGeometryConvexDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryConvexDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Base` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [5528/5542] Ran QuantGeometryConvexDefs:irArts",
+      "warning: QuantGeometryConvexDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryConvexDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Base` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [5529/5542] Built QuantGeometryMatrixDefs (1.6s)",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Algebra.Order.Star.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.PosDef` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Analysis.Matrix.LDL` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Trace` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Analysis.MeanInequalities` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [5530/5542] Ran QuantGeometryMatrixDefs:irArts",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Algebra.Order.Star.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.PosDef` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Analysis.Matrix.LDL` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Trace` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Analysis.MeanInequalities` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: QuantGeometryMatrixDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u2714 [5531/5542] Built QuantGeometryConvexProofs (6.1s)",
+      "\u2714 [5534/5542] Built QuantGeometryMatrixProofs (11s)",
+      "\u2714 [5537/5542] Built QuantGeometryCoreProofs (35s)",
+      "\u2714 [5540/5542] Built QuantGeometry (1.4s)",
+      "Build completed successfully (5542 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker QuantGeometryCoreProofs",
+       "rc": 0,
+       "sec": 18.4,
+       "peak_rss_gib": 0.659,
+       "tail": [],
+       "module": "QuantGeometryCoreProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker QuantGeometryMatrixProofs",
+       "rc": 0,
+       "sec": 7.2,
+       "peak_rss_gib": 2.172,
+       "tail": [],
+       "module": "QuantGeometryMatrixProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker QuantGeometryConvexProofs",
+       "rc": 0,
+       "sec": 5.3,
+       "peak_rss_gib": 1.789,
+       "tail": [],
+       "module": "QuantGeometryConvexProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker QuantGeometry",
+       "rc": 0,
+       "sec": 7.2,
+       "peak_rss_gib": 2.16,
+       "tail": [],
+       "module": "QuantGeometry",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py QuantGeometryCoreProofs.lean --run-lean --lake-dir . --spec QuantGeometryCoreSpec.lean",
+       "rc": 0,
+       "sec": 16.0,
+       "peak_rss_gib": 1.434,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "QuantGeometryCoreProofs.lean vs QuantGeometryCoreSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py QuantGeometryMatrixProofs.lean --run-lean --lake-dir . --spec QuantGeometryMatrixSpec.lean",
+       "rc": 0,
+       "sec": 7.4,
+       "peak_rss_gib": 2.786,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "QuantGeometryMatrixProofs.lean vs QuantGeometryMatrixSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py QuantGeometryConvexProofs.lean --run-lean --lake-dir . --spec QuantGeometryConvexSpec.lean",
+       "rc": 0,
+       "sec": 4.9,
+       "peak_rss_gib": 2.268,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "QuantGeometryConvexProofs.lean vs QuantGeometryConvexSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 105.5
+  },
+  {
+   "id": "xor_trellis",
+   "path": "research/lean4-companions/lean4_xor_trellis",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 1422
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache XORTrellisProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (6 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker XORTrellisProofs",
+       "rc": 0,
+       "sec": 1.4,
+       "peak_rss_gib": 0.384,
+       "tail": [],
+       "module": "XORTrellisProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py XORTrellisProofs.lean --run-lean --lake-dir . --spec XORTrellisSpec.lean",
+       "rc": 0,
+       "sec": 1.4,
+       "peak_rss_gib": 0.519,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "XORTrellisProofs.lean vs XORTrellisSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_xor_trellis_exact_q.py",
+       "rc": 0,
+       "sec": 0.1,
+       "peak_rss_gib": 0.018,
+       "tail": [
+        "[PASS] Part 1: Causal/Cyclic F_2^N filters, cyclic obstructions, production masks & 256/256 occupancy",
+        "[PASS] Part 2: Apple Silicon M=1 lane-cycle roofline separation, scale invariance & NVIDIA negative control",
+        "[PASS] Part 3: Two-level FP16 + UFP8_E4M4 scale overhead (-0.125 bpw on g=64) & 1/32 vs 1/3 precision",
+        "ALL XOR-TRELLIS EXACT-Q CHECKS & 5 NEGATIVE CONTROLS PASSED (0 FLOATS)."
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 3.0
+  },
+  {
+   "id": "so3_3dgs",
+   "path": "research/lean4-companions/lean4_so3_3dgs",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 2,
+     "spec_files": 1,
+     "loc": 4708
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache SO3DesignQuantProofs",
+     "rc": 0,
+     "sec": 44.1,
+     "peak_rss_gib": 1.858,
+     "tail": [
+      "\u2714 [2/4] Built SO3DesignQuantProofs (44s)",
+      "Build completed successfully (4 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker SO3DesignQuantProofs",
+       "rc": 0,
+       "sec": 9.0,
+       "peak_rss_gib": 0.578,
+       "tail": [],
+       "module": "SO3DesignQuantProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py SO3DesignQuantProofs.lean --run-lean --lake-dir . --spec SO3DesignQuantSpec.lean",
+       "rc": 0,
+       "sec": 16.0,
+       "peak_rss_gib": 1.816,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "SO3DesignQuantProofs.lean vs SO3DesignQuantSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 69.2
+  },
+  {
+   "id": "entropy_bf16",
+   "path": "research/lean4-companions/lean4_entropy_bf16",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 3059
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache ECE8Proofs BF16RooflineProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (7 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker ECE8Proofs",
+       "rc": 0,
+       "sec": 1.3,
+       "peak_rss_gib": 0.365,
+       "tail": [],
+       "module": "ECE8Proofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker BF16RooflineProofs",
+       "rc": 0,
+       "sec": 1.1,
+       "peak_rss_gib": 0.348,
+       "tail": [],
+       "module": "BF16RooflineProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ECE8Proofs.lean --run-lean --lake-dir . --spec ECE8Spec.lean",
+       "rc": 0,
+       "sec": 6.8,
+       "peak_rss_gib": 0.528,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ECE8Proofs.lean vs ECE8Spec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py BF16RooflineProofs.lean --run-lean --lake-dir . --spec BF16RooflineSpec.lean",
+       "rc": 0,
+       "sec": 1.4,
+       "peak_rss_gib": 0.454,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "BF16RooflineProofs.lean vs BF16RooflineSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_ec_e8_exact_q.py",
+       "rc": 0,
+       "sec": 1.9,
+       "peak_rss_gib": 0.022,
+       "tail": [
+        "[PASS 0/5] Self-AST audit: 0 float/complex literals, 0 `/` ops, 0 float/round/from_float calls, pure stdlib",
+        "[PASS 1/5] Plug-in ceiling M=327680: log2(M)/8 in [2.290161, 2.290283] < 55/24=2.291666 < 2.53 < R_Gaussian(15.24dB) >= 2.530928",
+        "[PASS 2/5] Direct E8 lattice DP parity verified k=0..6 ([1, 240, 2160, 6720, 17520, 30240, 60480]), Jacobi theta-series k=0..10 & cubic bounds k=1..45 verified",
+        "[PASS 3/5] Real Qwen3.5-4B E8 shell+index exact Q:",
+        "  g=64 : raw in [2.697129, 2.697618], net(K=2560) in [3.072129, 3.072618] > 3.00 bpw",
+        "  g=128: raw in [2.698078, 2.698567], net(K=2560) in [2.948078, 2.948567], net(K=9216) in [2.857801, 2.858289] > 2.70 bpw KILL GATE",
+        "[PASS 4/5] Real Qwen3.5-4B Pair-tANS L=512 exact Q:",
+        "  K_rare=130, P_u=0.967037 > (L-K)/L=0.746093, useful_states=382",
+        "  Binary-KL LB in [0.132296, 0.132540] bpw (> 0.13 bpw); K_rare=150 @ P_u=0.96 KL LB >= 0.154179 bpw (> 0.15 bpw)",
+        "  KKT-certified GLOBAL integer opt F_i>=1 rate in [2.965733, 2.965890] vs H/2 in [2.807261, 2.807505] -> global waste >= +0.158228 bpw",
+        "  Optimal-escape net >= 2.932261 bpw > 2.70 bpw KILL GATE",
+        "[PASS 5/5] All 5/5 deliberate negative controls FAILED as expected",
+        "ALL PACKAGE 1 (EC-E8 & Pair-tANS) EXACT-Q CHECKS PASSED"
+       ]
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_bf16_exact_q.py",
+       "rc": 0,
+       "sec": 0.0,
+       "peak_rss_gib": 0.019,
+       "tail": [
+        "[PASS 0/5] Self-AST audit: 0 float/complex literals, 0 `/` ops, 0 float/round/from_float calls, pure stdlib",
+        "[PASS 1/5] GAAC blk64 framed bit-budget exact Q:",
+        "  Qwen3.5-4B mean K: bw=3.673137, r_48=1.287919 < 1.30 (FAIL), r_32=1.314369 > 1.30 (zero-free only)",
+        "  Qwen3.5-4B mean V: bw=3.690747, r_48=1.286096 < 1.30 (FAIL), r_32=1.312470 > 1.30 (zero-free only)",
+        "  Gemma-4-E2B: 7/8 layers fail 1.30x with 48b framing; pow2 bw>=4 fails even at 32b (1.280000)",
+        "[PASS 2/5] GAAC zero-exponent cliff exact Q (i.i.d. zero placement):",
+        "  bw>=7 -> 1008b (1.015873x), bw=8 -> 1072b (expansion)",
+        "  bwZero=8 (exp>=128): q*=179/5629 (0.031799), killed at p >= 1/1600",
+        "  bwZero=7 (exp>=120): q*=179/4329 (0.041349), passes at p=1/1600 (1.300748x), killed at p>=1/1500 exact (1.299847x) & p>=1/1450 Bernoulli",
+        "[PASS 3/5] Storage crossover exact Q: LoomKV v1 beats SplitZip on 2/2 Qwen3.5-4B & 8/8 Gemma-4-E2B (e7 <= 5.73% < 12.5%); SplitZip beats LoomKV v1 on broad MoE (e7-3*e16=0.215000 > 0.125)",
+        "[PASS 4/5] Pipelined NVMe Dominance & Converse exact Q:",
+        "  4.1 GB/s NVMe narrow Qwen3.5-4B K: SplitZip is 1.061561x SLOWER (> 1.02x KILL) even at 10^9 GB/s CPU",
+        "  Converse (i) broad MoE NVMe: SplitZip wins (1.822951x faster)",
+        "  Converse (ii) L1 RAM 1T: SplitZip wins (4.928455x faster); 6 GB/s SSD 1T: SplitZip wins (1.299512x faster)",
+        "[PASS 5/5] All 5/5 deliberate negative controls FAILED as expected",
+        "ALL PACKAGE 2 (GAAC & SplitZip/LoomKV Roofline) EXACT-Q CHECKS PASSED"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 12.7
+  },
+  {
+   "id": "bm25_ntq",
+   "path": "research/lean4-companions/lean4_bm25_ntq",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 4,
+     "spec_files": 2,
+     "loc": 1280
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache BM25DominanceProofs NTQConeLUTProofs",
+     "rc": 0,
+     "sec": 0.1,
+     "peak_rss_gib": 0.056,
+     "tail": [
+      "Build completed successfully (7 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker BM25DominanceProofs",
+       "rc": 0,
+       "sec": 0.7,
+       "peak_rss_gib": 0.349,
+       "tail": [],
+       "module": "BM25DominanceProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker NTQConeLUTProofs",
+       "rc": 0,
+       "sec": 0.7,
+       "peak_rss_gib": 0.353,
+       "tail": [],
+       "module": "NTQConeLUTProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py BM25DominanceProofs.lean --run-lean --lake-dir . --spec BM25DominanceSpec.lean",
+       "rc": 0,
+       "sec": 0.6,
+       "peak_rss_gib": 0.433,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "BM25DominanceProofs.lean vs BM25DominanceSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NTQConeLUTProofs.lean --run-lean --lake-dir . --spec NTQConeLUTSpec.lean",
+       "rc": 0,
+       "sec": 0.6,
+       "peak_rss_gib": 0.446,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NTQConeLUTProofs.lean vs NTQConeLUTSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_bm25_exact_q.py",
+       "rc": 0,
+       "sec": 0.1,
+       "peak_rss_gib": 0.019,
+       "tail": [
+        "PACKAGE 5 (fs-u9va) ZERO-FLOAT EXACT-Q REPLAY: PASS",
+        "  AST + bytecode zero-float & stdlib-only check: PASS (imports=['__future__', 'ast', 'fractions', 'json', 'pathlib', 'sys'])",
+        "  Per-list padding + VByte grid checks:          11434 PASS",
+        "  Cluster-jump dominance grid checks:            48960 PASS",
+        "  FiQA exact integer summary:                    {'N_short_P_short': '(66373, 170499)', 'dummy_slots': '891469', 'w_rgp_b16_sub': '14309816/4849319', 'w_rgp_short_h8': '14664312/4849319', 'w_rgp_total_h8': '15871414/4849319', 'w_orig_total_h8': '15700756/4849319', 'bloat_vs_flat': '649/200', 'bloat_rel_flat': '3245/7384'}",
+        "  NC1_CAUGHT: counterexample df=5, b=2: vbyte=40 >= pad16=36",
+        "  NC2_CAUGHT: counterexample e=8, s=1, b_out-b=1: optpfd128=656 >= ag16=560",
+        "  NC3_CAUGHT: counterexample b_avg=6 waste=5348814/4849319 <= 22/10",
+        "  NC4_CAUGHT: counterexample RGP short-list waste=14664312/4849319 <= 305/100"
+       ]
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 -S -B verify_ntq_exact_q.py",
+       "rc": 0,
+       "sec": 3.2,
+       "peak_rss_gib": 0.024,
+       "tail": [
+        "PACKAGE 6 (fs-sh6e) ZERO-FLOAT EXACT-Q REPLAY: PASS",
+        "  AST + bytecode zero-float & stdlib-only check: PASS (imports=['__future__', 'ast', 'fractions', 'json', 'pathlib', 'sys'])",
+        "  Exact rational vector checks:                  638 PASS",
+        "  Exact storage, LUT & 3-receipt summary:        {'sav_44_vs_osq_g9': '191/449', 'sav_44_vs_pq4d_g9': '16/59', 'sav_46_vs_osq_g9': '127/449', 'sav_46_vs_pq4d_g9': '16/177', 'ratio_osq_fp16_vs_ntq46': '641/322', 'max_fp16_err_sample': '659/1000000', 'max_fp32_err_sample': '213/1000000000'}",
+        "  Exact Gaussian SQNR bracket proof:             D(c_lm,b_lm) in [475050400391/50000000000000, 950100800887/100000000000000], D_unif_min in [1152306278441/100000000000000, 144286055401/12500000000000], ratio_lb=48513/40000, codebook_ratio_ub=18983/15625 (596 leaves; unconditional > 0.83 dB for D_LM* and (c_lm,b_lm); explicit codebook (c_lm,b_lm) strictly in (0.83, 0.85) dB)",
+        "  NC1_CAUGHT: unmasked zero doc leaked exact q_const=9/20 != 0",
+        "  NC2_CAUGHT: alpha=1 energy=1/4 >= alpha*(2) energy=0",
+        "  NC3_CAUGHT: overstated >0.85 dB claim for explicit codebook (c_lm,b_lm) rejected: (D_unif_ub/D_codebook_lb)^1000 <= 10^85 (ratio_ub=18983/15625)",
+        "  NC4_CAUGHT: FP16 LUT err 5269/8000000 >= Horner max err 3291/5000000 (FP32 LUT is required for strict accuracy dominance)"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 6.0
+  },
+  {
+   "id": "sparsity_bpe",
+   "path": "research/lean4-companions/lean4_sparsity_bpe",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2521
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache SparsityBPEProofs",
+     "rc": 0,
+     "sec": 1.8,
+     "peak_rss_gib": 0.696,
+     "tail": [
+      "\u26a0 [4188/4192] Replayed SparsityBPEDefs",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.Convex.Function` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Exp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Card` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Sort` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.List.Lex` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.GroupTheory.Perm.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4189/4192] Ran SparsityBPEDefs:irArts",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.Convex.Function` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Exp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Card` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.Finset.Sort` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.Data.List.Lex` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: SparsityBPEDefs.lean: imports `Mathlib.GroupTheory.Perm.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4190/4192] Replayed SparsityBPEProofs",
+      "warning: SparsityBPEProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4191/4192] Ran SparsityBPEProofs:irArts",
+      "warning: SparsityBPEProofs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (4192 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker SparsityBPEProofs",
+       "rc": 0,
+       "sec": 6.6,
+       "peak_rss_gib": 1.903,
+       "tail": [],
+       "module": "SparsityBPEProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py SparsityBPEProofs.lean --run-lean --lake-dir . --spec SparsityBPESpec.lean",
+       "rc": 0,
+       "sec": 5.0,
+       "peak_rss_gib": 2.448,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "SparsityBPEProofs.lean vs SparsityBPESpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": false,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 verify_suite2.py",
+       "rc": 1,
+       "sec": 24.8,
+       "peak_rss_gib": 2.413,
+       "tail": [
+        "VERIFICATION STATUS: FAIL",
+        "  static_defs_audit: rc=2 ()",
+        "  official_audit_run_lean: rc=2 ()",
+        "  print_axioms: checked=14/14 all_standard=True",
+        "  exhaustive_vacuity_probe: rejected=0/14",
+        "  leanchecker: rc=0 wall_s=6.31",
+        "  leanchecker_paranoid: rc=0 wall_s=7.033"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": false,
+   "sec": 38.1
+  },
+  {
+   "id": "exact_prelude",
+   "path": "research/lean4-companions/lean4_exact_prelude",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 6,
+     "spec_files": 0,
+     "loc": 589
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache ExactPrelude",
+     "rc": 0,
+     "sec": 1.5,
+     "peak_rss_gib": 0.412,
+     "tail": [
+      "\u2714 [2/14] Built ExactPrelude.TransitionBisim (270ms)",
+      "\u2714 [4/14] Built ExactPrelude.RatCore (473ms)",
+      "\u2714 [6/14] Built ExactPrelude.FinVec (482ms)",
+      "\u2714 [8/14] Built ExactPrelude.BitVecOrder (577ms)",
+      "\u2714 [10/14] Built ExactPrelude.DiscreteSimplex (243ms)",
+      "\u2714 [12/14] Built ExactPrelude (187ms)",
+      "Build completed successfully (14 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker ExactPrelude",
+       "rc": 0,
+       "sec": 0.8,
+       "peak_rss_gib": 1.939,
+       "tail": [],
+       "module": "ExactPrelude",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": []
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 2.3
+  },
+  {
+   "id": "numeric_kernels",
+   "path": "research/lean4-companions/lean4_numeric_kernels",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 5,
+     "spec_files": 2,
+     "loc": 4505
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache NumericKernelsProofs NumericKernelsExpProofs",
+     "rc": 0,
+     "sec": 15.7,
+     "peak_rss_gib": 2.258,
+     "tail": [
+      "\u2714 [4399/4406] Built NumericKernelsDefs (738ms)",
+      "\u26a0 [4401/4406] Built NumericKernelsExpProofs (1.9s)",
+      "warning: NumericKernelsExpProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.ExpDeriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NumericKernelsExpProofs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NumericKernelsExpProofs.lean: imports `Mathlib.Data.Fintype.BigOperators` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4402/4406] Ran NumericKernelsExpProofs:irArts",
+      "warning: NumericKernelsExpProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.ExpDeriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NumericKernelsExpProofs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: NumericKernelsExpProofs.lean: imports `Mathlib.Data.Fintype.BigOperators` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u2714 [4404/4406] Built NumericKernelsProofs (13s)",
+      "Build completed successfully (4406 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker NumericKernelsProofs",
+       "rc": 0,
+       "sec": 14.4,
+       "peak_rss_gib": 0.659,
+       "tail": [],
+       "module": "NumericKernelsProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker NumericKernelsExpProofs",
+       "rc": 0,
+       "sec": 6.2,
+       "peak_rss_gib": 1.866,
+       "tail": [],
+       "module": "NumericKernelsExpProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NumericKernelsProofs.lean --run-lean --lake-dir . --spec NumericKernelsSpec.lean",
+       "rc": 0,
+       "sec": 8.7,
+       "peak_rss_gib": 0.862,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NumericKernelsProofs.lean vs NumericKernelsSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py NumericKernelsExpProofs.lean --run-lean --lake-dir . --spec NumericKernelsExpSpec.lean",
+       "rc": 0,
+       "sec": 2.6,
+       "peak_rss_gib": 2.259,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "NumericKernelsExpProofs.lean vs NumericKernelsExpSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 47.6
+  },
+  {
+   "id": "runtime_guardrails",
+   "path": "research/lean4-companions/lean4_runtime_guardrails",
+   "tier": "fast",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 3214
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache RuntimeGuardrailsProofs",
+     "rc": 0,
+     "sec": 9.1,
+     "peak_rss_gib": 0.605,
+     "tail": [
+      "\u2714 [15/19] Built RuntimeGuardrailsDefs (280ms)",
+      "\u2714 [17/19] Built RuntimeGuardrailsProofs (8.8s)",
+      "Build completed successfully (19 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker RuntimeGuardrailsProofs",
+       "rc": 0,
+       "sec": 2.3,
+       "peak_rss_gib": 0.365,
+       "tail": [],
+       "module": "RuntimeGuardrailsProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py RuntimeGuardrailsProofs.lean --run-lean --lake-dir . --spec RuntimeGuardrailsSpec.lean",
+       "rc": 0,
+       "sec": 3.3,
+       "peak_rss_gib": 0.616,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "RuntimeGuardrailsProofs.lean vs RuntimeGuardrailsSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 14.8
+  },
+  {
+   "id": "serving_control",
+   "path": "research/lean4-companions/lean4_serving_control",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 6,
+     "spec_files": 2,
+     "loc": 3880
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache ServingControlCoreProofs ServingControlAnalyticProofs",
+     "rc": 0,
+     "sec": 10.6,
+     "peak_rss_gib": 2.409,
+     "tail": [
+      "\u2714 [4151/4586] Built ServingControlCoreDefs (495ms)",
+      "\u26a0 [4579/4586] Built ServingControlAnalyticDefs (1.6s)",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.ExpDeriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.Calculus.Deriv.MeanValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.Calculus.Deriv.Pow` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.Calculus.Deriv.Inv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4580/4586] Ran ServingControlAnalyticDefs:irArts",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.ExpDeriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.Calculus.Deriv.MeanValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.Calculus.Deriv.Pow` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Analysis.Calculus.Deriv.Inv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: ServingControlAnalyticDefs.lean: imports `Mathlib.Algebra.BigOperators.Fin` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u2714 [4581/4586] Built ServingControlCoreProofs (7.6s)",
+      "\u2714 [4584/4586] Built ServingControlAnalyticProofs (7.1s)",
+      "Build completed successfully (4586 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker ServingControlCoreProofs",
+       "rc": 0,
+       "sec": 6.2,
+       "peak_rss_gib": 0.659,
+       "tail": [],
+       "module": "ServingControlCoreProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker ServingControlAnalyticProofs",
+       "rc": 0,
+       "sec": 7.9,
+       "peak_rss_gib": 1.923,
+       "tail": [],
+       "module": "ServingControlAnalyticProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ServingControlCoreProofs.lean --run-lean --lake-dir . --spec ServingControlCoreSpec.lean",
+       "rc": 0,
+       "sec": 4.6,
+       "peak_rss_gib": 0.658,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ServingControlCoreProofs.lean vs ServingControlCoreSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py ServingControlAnalyticProofs.lean --run-lean --lake-dir . --spec ServingControlAnalyticSpec.lean",
+       "rc": 0,
+       "sec": 4.7,
+       "peak_rss_gib": 2.445,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "ServingControlAnalyticProofs.lean vs ServingControlAnalyticSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 34.1
+  },
+  {
+   "id": "hetero_compiler",
+   "path": "research/lean4-companions/lean4_hetero_compiler",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 9,
+     "spec_files": 3,
+     "loc": 2010
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache HeteroCascadeProofs HeteroMoESLCProofs HeteroSafetyProofs",
+     "rc": 0,
+     "sec": 1.5,
+     "peak_rss_gib": 0.716,
+     "tail": [
+      "\u26a0 [6377/6614] Replayed HeteroMoESLCProofs",
+      "warning: HeteroMoESLCProofs.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6378/6614] Ran HeteroMoESLCProofs:irArts",
+      "warning: HeteroMoESLCProofs.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6394/6614] Replayed HeteroSafetyDefs",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Basic.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.Real.Sqrt` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Base` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.MeanInequalities` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6395/6614] Ran HeteroSafetyDefs:irArts",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Basic.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.Real.Sqrt` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Base` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyDefs.lean: imports `Mathlib.Analysis.MeanInequalities` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6612/6614] Replayed HeteroSafetyProofs",
+      "warning: HeteroSafetyProofs.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Deriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyProofs.lean: imports `Mathlib.Analysis.Calculus.MeanValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6613/6614] Ran HeteroSafetyProofs:irArts",
+      "warning: HeteroSafetyProofs.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Deriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: HeteroSafetyProofs.lean: imports `Mathlib.Analysis.Calculus.MeanValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (6614 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker HeteroCascadeProofs",
+       "rc": 0,
+       "sec": 8.0,
+       "peak_rss_gib": 0.659,
+       "tail": [],
+       "module": "HeteroCascadeProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker HeteroMoESLCProofs",
+       "rc": 0,
+       "sec": 7.0,
+       "peak_rss_gib": 2.373,
+       "tail": [],
+       "module": "HeteroMoESLCProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker HeteroSafetyProofs",
+       "rc": 0,
+       "sec": 5.5,
+       "peak_rss_gib": 2.44,
+       "tail": [],
+       "module": "HeteroSafetyProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py HeteroCascadeProofs.lean --run-lean --lake-dir . --spec HeteroCascadeSpec.lean",
+       "rc": 0,
+       "sec": 1.2,
+       "peak_rss_gib": 0.659,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "HeteroCascadeProofs.lean vs HeteroCascadeSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py HeteroMoESLCProofs.lean --run-lean --lake-dir . --spec HeteroMoESLCSpec.lean",
+       "rc": 0,
+       "sec": 2.9,
+       "peak_rss_gib": 2.877,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "HeteroMoESLCProofs.lean vs HeteroMoESLCSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py HeteroSafetyProofs.lean --run-lean --lake-dir . --spec HeteroSafetySpec.lean",
+       "rc": 0,
+       "sec": 4.1,
+       "peak_rss_gib": 2.979,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "HeteroSafetyProofs.lean vs HeteroSafetySpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 verify_hetero_compiler_1e5.py",
+       "rc": 0,
+       "sec": 7.1,
+       "peak_rss_gib": 0.018,
+       "tail": [
+        "      \"4\": 23.596,",
+        "      \"5\": 27.931,",
+        "      \"8\": 39.507,",
+        "      \"16\": 64.117,",
+        "      \"32\": 99.532",
+        "    },",
+        "    \"qwen4_slc_b_star_m5_16MiB\": 3,",
+        "    \"qwen4_slc_b_star_m4pro_24MiB\": 5,",
+        "    \"gptoss20b_b1_single_layer_mib\": 27.29,",
+        "    \"gptoss20b_slc_regime\": \"immediate_spill_B1_gt_24MiB\",",
+        "    \"qwen4_moe_rushton_speedup_b1\": 1.4219",
+        "  },",
+        "  \"cluster_a\": {",
+        "    \"trials\": 100000,",
+        "    \"t10_ear_tv_pinsker_rtaq_violations\": 0,",
+        "    \"t11_anchor_violations\": 0,",
+        "    \"t11_nonvacuous_trigger_count\": 29658,",
+        "    \"t12_kkt_waterfill_violations\": 0,",
+        "    \"t12_gm_concavity_violations\": 0,",
+        "    \"t12_proportional_eq_violations\": 0,",
+        "    \"t12_sym2_bridge_violations\": 0,",
+        "    \"qwen_operating_alpha_star\": 0.2,",
+        "    \"symmetric_2domain_eta_crit_5pct\": 0.3049",
+        "  }",
+        "}"
+       ]
+      }
+     ]
+    }
+   },
+   "ok": true,
+   "sec": 37.3
+  },
+  {
+   "id": "apple_hijack",
+   "path": "research/lean4-companions/lean4_apple_hijack",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 12,
+     "spec_files": 3,
+     "loc": 4786
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache AppleHijackProofs AppleHijackExtProofs AppleHijackGroupIProofs",
+     "rc": 0,
+     "sec": 1.5,
+     "peak_rss_gib": 0.713,
+     "tail": [
+      "\u26a0 [4710/5729] Replayed AppleHijackExtDefs",
+      "warning: AppleHijackExtDefs.lean: imports `Mathlib.LinearAlgebra.Dimension.Finrank` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackExtDefs.lean: imports `Mathlib.LinearAlgebra.Dimension.RankNullity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackExtDefs.lean: imports `Mathlib.LinearAlgebra.FiniteDimensional.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4711/5729] Ran AppleHijackExtDefs:irArts",
+      "warning: AppleHijackExtDefs.lean: imports `Mathlib.LinearAlgebra.Dimension.Finrank` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackExtDefs.lean: imports `Mathlib.LinearAlgebra.Dimension.RankNullity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackExtDefs.lean: imports `Mathlib.LinearAlgebra.FiniteDimensional.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4808/5729] Replayed AppleHijackExtProofs",
+      "warning: AppleHijackExtProofs.lean: imports `Mathlib.LinearAlgebra.FiniteDimensional.Lemmas` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4809/5729] Ran AppleHijackExtProofs:irArts",
+      "warning: AppleHijackExtProofs.lean: imports `Mathlib.LinearAlgebra.FiniteDimensional.Lemmas` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6620/6624] Replayed AppleHijackGroupIDefs",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Basic.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Data.Fin.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Data.Fintype.BigOperators` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [6621/6624] Ran AppleHijackGroupIDefs:irArts",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Basic.Real.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Data.Fin.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Data.Fintype.BigOperators` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: AppleHijackGroupIDefs.lean: imports `Mathlib.Tactic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (6624 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker AppleHijackProofs",
+       "rc": 0,
+       "sec": 8.2,
+       "peak_rss_gib": 1.927,
+       "tail": [],
+       "module": "AppleHijackProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker AppleHijackExtProofs",
+       "rc": 0,
+       "sec": 7.5,
+       "peak_rss_gib": 2.031,
+       "tail": [],
+       "module": "AppleHijackExtProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker AppleHijackGroupIProofs",
+       "rc": 0,
+       "sec": 5.5,
+       "peak_rss_gib": 2.37,
+       "tail": [],
+       "module": "AppleHijackGroupIProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py AppleHijackProofs.lean --run-lean --lake-dir . --spec AppleHijackSpec.lean",
+       "rc": 0,
+       "sec": 4.3,
+       "peak_rss_gib": 2.471,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "AppleHijackProofs.lean vs AppleHijackSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py AppleHijackExtProofs.lean --run-lean --lake-dir . --spec AppleHijackExtSpec.lean",
+       "rc": 0,
+       "sec": 4.7,
+       "peak_rss_gib": 2.691,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "AppleHijackExtProofs.lean vs AppleHijackExtSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py AppleHijackGroupIProofs.lean --run-lean --lake-dir . --spec AppleHijackGroupISpec.lean",
+       "rc": 0,
+       "sec": 2.9,
+       "peak_rss_gib": 2.868,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "AppleHijackGroupIProofs.lean vs AppleHijackGroupISpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 34.7
+  },
+  {
+   "id": "paper2_thm4d1",
+   "path": "research/02-routers-cut-your-bits-in-half/artifact/lean",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2448
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Thm4D1Proofs",
+     "rc": 0,
+     "sec": 1.5,
+     "peak_rss_gib": 0.706,
+     "tail": [
+      "  [apply] _hq_lt",
+      "",
+      "Note: This linter can be disabled with `set_option linter.unusedVariables false`",
+      "warning: Thm4D1Proofs.lean:1331:25: Variable name `hmax` is not explicitly referenced.",
+      "",
+      "Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:",
+      "  [apply] _hmax",
+      "",
+      "Note: This linter can be disabled with `set_option linter.unusedVariables false`",
+      "warning: Thm4D1Proofs.lean:1942:56: Variable name `hg` is not explicitly referenced.",
+      "",
+      "Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:",
+      "  [apply] _hg",
+      "",
+      "Note: This linter can be disabled with `set_option linter.unusedVariables false`",
+      "\u26a0 [5725/5726] Ran Thm4D1Proofs:irArts",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Analysis.Calculus.MeanValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Integrals.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.LinearAlgebra.Matrix.NonsingularInverse` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.FieldSimp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.Positivity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (5726 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Thm4D1Proofs",
+       "rc": 0,
+       "sec": 7.5,
+       "peak_rss_gib": 2.216,
+       "tail": [],
+       "module": "Thm4D1Proofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Thm4D1Proofs.lean --run-lean --lake-dir . --spec Thm4D1Spec.lean",
+       "rc": 0,
+       "sec": 4.2,
+       "peak_rss_gib": 2.896,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Thm4D1Proofs.lean vs Thm4D1Spec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 13.2
+  },
+  {
+   "id": "paper3_thm4d1",
+   "path": "research/03-keys-arent-spheres/artifact/lean",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2444
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Thm4D1Proofs",
+     "rc": 0,
+     "sec": 1.4,
+     "peak_rss_gib": 0.707,
+     "tail": [
+      "  [apply] _hq_lt",
+      "",
+      "Note: This linter can be disabled with `set_option linter.unusedVariables false`",
+      "warning: Thm4D1Proofs.lean:1331:25: Variable name `hmax` is not explicitly referenced.",
+      "",
+      "Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:",
+      "  [apply] _hmax",
+      "",
+      "Note: This linter can be disabled with `set_option linter.unusedVariables false`",
+      "warning: Thm4D1Proofs.lean:1942:56: Variable name `hg` is not explicitly referenced.",
+      "",
+      "Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:",
+      "  [apply] _hg",
+      "",
+      "Note: This linter can be disabled with `set_option linter.unusedVariables false`",
+      "\u26a0 [5725/5726] Ran Thm4D1Proofs:irArts",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Analysis.Calculus.MeanValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Integrals.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.LinearAlgebra.Matrix.NonsingularInverse` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.Linarith` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.Ring` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.FieldSimp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.Positivity` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Thm4D1Proofs.lean: imports `Mathlib.Tactic.NormNum` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (5726 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Thm4D1Proofs",
+       "rc": 0,
+       "sec": 8.8,
+       "peak_rss_gib": 2.22,
+       "tail": [],
+       "module": "Thm4D1Proofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Thm4D1Proofs.lean --run-lean --lake-dir . --spec Thm4D1Spec.lean",
+       "rc": 0,
+       "sec": 4.8,
+       "peak_rss_gib": 2.897,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Thm4D1Proofs.lean vs Thm4D1Spec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 15.0
+  },
+  {
+   "id": "paper3_complete",
+   "path": "research/03-keys-arent-spheres/artifact/lean4_complete",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 2366
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Paper3CompleteProofs",
+     "rc": 0,
+     "sec": 1.3,
+     "peak_rss_gib": 0.706,
+     "tail": [
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.MeasureTheory.Integral.IntervalIntegral.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.MeasureTheory.Integral.IntervalIntegral.FundThmCalculus` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Trace` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Data.Nat.Choose.Central` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [5669/5674] Ran Paper3CompleteDefs:irArts",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Bounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.ExpDeriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.MeasureTheory.Integral.IntervalIntegral.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.MeasureTheory.Integral.IntervalIntegral.FundThmCalculus` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Trace` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Data.Nat.Choose.Central` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper3CompleteDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [5672/5674] Replayed Paper3CompleteProofs",
+      "warning: Paper3CompleteProofs.lean: imports `Mathlib.Analysis.Real.Pi.Bounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [5673/5674] Ran Paper3CompleteProofs:irArts",
+      "warning: Paper3CompleteProofs.lean: imports `Mathlib.Analysis.Real.Pi.Bounds` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (5674 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Paper3CompleteProofs",
+       "rc": 0,
+       "sec": 8.6,
+       "peak_rss_gib": 2.217,
+       "tail": [],
+       "module": "Paper3CompleteProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Paper3CompleteProofs.lean --run-lean --lake-dir . --spec Paper3CompleteSpec.lean",
+       "rc": 0,
+       "sec": 6.2,
+       "peak_rss_gib": 3.088,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Paper3CompleteProofs.lean vs Paper3CompleteSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 16.1
+  },
+  {
+   "id": "paper4_barriers",
+   "path": "research/04-where-optimal-lattices-break/artifact/lean4_barriers",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 650
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Paper4BarriersProofs",
+     "rc": 0,
+     "sec": 1.3,
+     "peak_rss_gib": 0.7,
+     "tail": [
+      "\u26a0 [4622/4752] Replayed Paper4BarriersDefs",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Topology.Algebra.Order.Polynomial` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Topology.Order.IntermediateValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Algebra.Polynomial.Div` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4623/4752] Ran Paper4BarriersDefs:irArts",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Pow.Real` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Topology.Algebra.Order.Polynomial` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Topology.Order.IntermediateValue` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Algebra.Polynomial.Div` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper4BarriersDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4750/4752] Replayed Paper4BarriersProofs",
+      "warning: Paper4BarriersProofs.lean: imports `Mathlib.Topology.Algebra.Polynomial` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4751/4752] Ran Paper4BarriersProofs:irArts",
+      "warning: Paper4BarriersProofs.lean: imports `Mathlib.Topology.Algebra.Polynomial` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (4752 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Paper4BarriersProofs",
+       "rc": 0,
+       "sec": 6.3,
+       "peak_rss_gib": 2.007,
+       "tail": [],
+       "module": "Paper4BarriersProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Paper4BarriersProofs.lean --run-lean --lake-dir . --spec Paper4BarriersSpec.lean",
+       "rc": 0,
+       "sec": 5.0,
+       "peak_rss_gib": 2.464,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Paper4BarriersProofs.lean vs Paper4BarriersSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 12.6
+  },
+  {
+   "id": "paper6_alg",
+   "path": "research/06-barnes-wall-tower-and-64d-zador-wall/artifact/lean4_alg",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 896
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Paper6AlgProofs",
+     "rc": 0,
+     "sec": 1.2,
+     "peak_rss_gib": 0.699,
+     "tail": [
+      "\u26a0 [4544/4548] Replayed Paper6AlgDefs",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Trace` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Determinant.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4545/4548] Ran Paper6AlgDefs:irArts",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Trace` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.LinearAlgebra.Matrix.Determinant.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper6AlgDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (4548 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Paper6AlgProofs",
+       "rc": 0,
+       "sec": 6.9,
+       "peak_rss_gib": 1.943,
+       "tail": [],
+       "module": "Paper6AlgProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Paper6AlgProofs.lean --run-lean --lake-dir . --spec Paper6AlgSpec.lean",
+       "rc": 0,
+       "sec": 6.9,
+       "peak_rss_gib": 2.56,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Paper6AlgProofs.lean vs Paper6AlgSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 15.1
+  },
+  {
+   "id": "paper7_maxsim",
+   "path": "research/07-bit-depth-beats-cardinality/artifact/lean4_maxsim",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 3,
+     "spec_files": 1,
+     "loc": 1580
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Paper7MaxSimProofs",
+     "rc": 0,
+     "sec": 1.3,
+     "peak_rss_gib": 0.695,
+     "tail": [
+      "\u26a0 [3994/3998] Replayed Paper7MaxSimDefs",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [3995/3998] Ran Paper7MaxSimDefs:irArts",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Data.Matrix.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Data.Matrix.Mul` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper7MaxSimDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (3998 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Paper7MaxSimProofs",
+       "rc": 0,
+       "sec": 6.4,
+       "peak_rss_gib": 1.748,
+       "tail": [],
+       "module": "Paper7MaxSimProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Paper7MaxSimProofs.lean --run-lean --lake-dir . --spec Paper7MaxSimSpec.lean",
+       "rc": 0,
+       "sec": 6.8,
+       "peak_rss_gib": 2.348,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Paper7MaxSimProofs.lean vs Paper7MaxSimSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 14.5
+  },
+  {
+   "id": "paper8_ocr",
+   "path": "research/08-gated-vlms-attention-hallucination/artifact/lean4_ocr",
+   "tier": "standard",
+   "stages": {
+    "static": {
+     "ok": true,
+     "errors": [],
+     "warnings": [],
+     "files": 5,
+     "spec_files": 2,
+     "loc": 2525
+    },
+    "build": {
+     "ok": true,
+     "cmd": "lake build --no-cache Paper8OCRProofs Paper8T2BCompanionProofs",
+     "rc": 0,
+     "sec": 1.3,
+     "peak_rss_gib": 0.698,
+     "tail": [
+      "\u26a0 [4448/4471] Replayed Paper8OCRDefs",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.ExpDeriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Data.Nat.Choose.Central` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4449/4471] Ran Paper8OCRDefs:irArts",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.ExpDeriv` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Data.Nat.Choose.Central` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "warning: Paper8OCRDefs.lean: imports `Mathlib.Algebra.BigOperators.Group.Finset.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4466/4471] Replayed Paper8OCRProofs",
+      "warning: Paper8OCRProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "\u26a0 [4467/4471] Ran Paper8OCRProofs:irArts",
+      "warning: Paper8OCRProofs.lean: imports `Mathlib.Analysis.SpecialFunctions.Log.Basic` from package `mathlib`, which is designed for use with the module system; consider adding `module` to the start of this file",
+      "Build completed successfully (4471 jobs)."
+     ]
+    },
+    "leanchecker": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "lake env leanchecker Paper8OCRProofs",
+       "rc": 0,
+       "sec": 5.6,
+       "peak_rss_gib": 1.936,
+       "tail": [],
+       "module": "Paper8OCRProofs",
+       "checker": "leanchecker"
+      },
+      {
+       "cmd": "lake env leanchecker Paper8T2BCompanionProofs",
+       "rc": 0,
+       "sec": 5.0,
+       "peak_rss_gib": 1.889,
+       "tail": [],
+       "module": "Paper8T2BCompanionProofs",
+       "checker": "leanchecker"
+      }
+     ]
+    },
+    "audit": {
+     "ok": true,
+     "runs": [
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Paper8OCRProofs.lean --run-lean --lake-dir . --spec Paper8OCRSpec.lean",
+       "rc": 0,
+       "sec": 10.2,
+       "peak_rss_gib": 2.829,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Paper8OCRProofs.lean vs Paper8OCRSpec.lean",
+       "ok": true
+      },
+      {
+       "cmd": "$HOME/.pyenv/versions/3.12.9/bin/python3 <repo>/packages/fast-shared/skills/frontier-math-prover/scripts/audit_lean_proof.py Paper8T2BCompanionProofs.lean --run-lean --lake-dir . --spec Paper8T2BCompanionSpec.lean",
+       "rc": 0,
+       "sec": 2.5,
+       "peak_rss_gib": 2.339,
+       "tail": [
+        "AUDIT PASSED (0 errors, 0 warning(s))"
+       ],
+       "pair": "Paper8T2BCompanionProofs.lean vs Paper8T2BCompanionSpec.lean",
+       "ok": true
+      }
+     ],
+     "vacuity_theorems": null
+    },
+    "verifiers": {
+     "ok": true,
+     "runs": []
+    }
+   },
+   "ok": true,
+   "sec": 24.5
+  }
+ ]
+}

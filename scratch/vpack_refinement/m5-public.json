@@ -1,0 +1,244 @@
+{
+  "job": "job-2eb6e73f88bc",
+  "chip": "M5",
+  "bundle_sha256": "e378d3aa54d91836310ae571b7c5284ac40406b5f9904c5c4523bb329d70c626",
+  "command_sha256": "740ef38f41257ac73eb5318bbe45ece579771af097d6085c9c53a393a865b845",
+  "threads": 4,
+  "worker": {
+    "quiesce_mode": "headroom",
+    "duration_sec": 18.37816812499659,
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "peak_phys_footprint_mib": 2300.066
+  },
+  "result": [
+    {
+      "model": "msmarco",
+      "hashes": {
+        "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+        "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+      },
+      "slots": 10000,
+      "bytes": {
+        "fp16": 219205504,
+        "packed10": 142605696
+      },
+      "backends": {
+        "cpu": {
+          "schedules": {
+            "fp16": {
+              "low": 60,
+              "high": 68,
+              "high_batches": 53,
+              "hits": 9951,
+              "batches": 63
+            },
+            "packed10": {
+              "low": 67,
+              "high": 75,
+              "high_batches": 58,
+              "hits": 9951,
+              "batches": 63
+            }
+          },
+          "measured_hits": {
+            "fp16": 9951,
+            "packed10": 9951
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 60,
+                "high": 68,
+                "high_batches": 21,
+                "hits": 4976,
+                "batches": 32
+              },
+              "unseen_hits": 4972,
+              "unseen_slots": 5000
+            },
+            "packed10": {
+              "calibration": {
+                "low": 73,
+                "high": 73,
+                "high_batches": 0,
+                "hits": 4976,
+                "batches": 32
+              },
+              "unseen_hits": 4973,
+              "unseen_slots": 5000
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.3972307734374999,
+                  0.39130831250000003,
+                  0.3753310859374998,
+                  0.3709378437499999
+                ],
+                "packed10": [
+                  0.4393368593749999,
+                  0.4275195390625001,
+                  0.43087600000000015,
+                  0.43774575781249986
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.3833196992187499,
+                "packed10": 0.43431087890625
+              },
+              "p50_ms": {
+                "fp16": 0.37820849999999995,
+                "packed10": 0.428917
+              },
+              "p95_ms": {
+                "fp16": 0.41318545,
+                "packed10": 0.47061454999999996
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  2.7198591249999997,
+                  2.784396,
+                  2.811656125,
+                  3.027041625
+                ],
+                "packed10": [
+                  3.2472032499999997,
+                  3.2308334999999997,
+                  3.5163021249999997,
+                  3.704723875
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 2.7980260625,
+                "packed10": 3.3817526874999997
+              },
+              "p50_ms": {
+                "fp16": 2.7712705,
+                "packed10": 3.313542
+              },
+              "p95_ms": {
+                "fp16": 3.0501294999999997,
+                "packed10": 3.8367734
+              }
+            }
+          }
+        },
+        "metal": {
+          "schedules": {
+            "fp16": {
+              "low": 60,
+              "high": 68,
+              "high_batches": 53,
+              "hits": 9951,
+              "batches": 63
+            },
+            "packed10": {
+              "low": 67,
+              "high": 75,
+              "high_batches": 58,
+              "hits": 9951,
+              "batches": 63
+            }
+          },
+          "measured_hits": {
+            "fp16": 9951,
+            "packed10": 9951
+          },
+          "holdout": {
+            "fp16": {
+              "calibration": {
+                "low": 60,
+                "high": 68,
+                "high_batches": 21,
+                "hits": 4976,
+                "batches": 32
+              },
+              "unseen_hits": 4972,
+              "unseen_slots": 5000
+            },
+            "packed10": {
+              "calibration": {
+                "low": 73,
+                "high": 73,
+                "high_batches": 0,
+                "hits": 4976,
+                "batches": 32
+              },
+              "unseen_hits": 4973,
+              "unseen_slots": 5000
+            }
+          },
+          "timing": {
+            "1": {
+              "per_pass_ms": {
+                "fp16": [
+                  0.5332356796874997,
+                  0.531021203125,
+                  0.5270397265625,
+                  0.5258401875000002
+                ],
+                "packed10": [
+                  0.5461806796875001,
+                  0.5323264999999998,
+                  0.5379629140625,
+                  0.5473463828124999
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 0.52903046484375,
+                "packed10": 0.542071796875
+              },
+              "p50_ms": {
+                "fp16": 0.524833,
+                "packed10": 0.5334375
+              },
+              "p95_ms": {
+                "fp16": 0.55665015,
+                "packed10": 0.5790106
+              }
+            },
+            "16": {
+              "per_pass_ms": {
+                "fp16": [
+                  1.88309875,
+                  1.8417136250000001,
+                  1.8469947500000004,
+                  1.878692625
+                ],
+                "packed10": [
+                  1.8484479999999999,
+                  1.8044895,
+                  1.80426025,
+                  1.846781375
+                ]
+              },
+              "median_mean_ms": {
+                "fp16": 1.8628436875000003,
+                "packed10": 1.8256354375
+              },
+              "p50_ms": {
+                "fp16": 1.850458,
+                "packed10": 1.822333
+              },
+              "p95_ms": {
+                "fp16": 1.9673356,
+                "packed10": 1.8757540499999998
+              }
+            }
+          }
+        }
+      },
+      "compiler": {
+        "status": "ok",
+        "spill_bytes": 0,
+        "const_device_violation": false
+      }
+    }
+  ]
+}

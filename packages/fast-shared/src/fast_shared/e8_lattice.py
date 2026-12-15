@@ -29,6 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import time
@@ -38,6 +39,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ._codec_trace import trace_dispatch
 from .hw_check import supports_apple10_nax, supports_metal4_bf16
 
 E8_DIM: int = 8
@@ -54,11 +56,31 @@ DEFAULT_E8_ALPHA_GRID_2B: tuple[float, ...] = (0.75, 0.85, 0.95, 1.05, 1.15, 1.2
 DEFAULT_E8_ALPHA_GRID_3B: tuple[float, ...] = (1.45, 1.60, 1.75, 1.90, 2.05, 2.20)
 DEFAULT_E8_GROUPED_MIN_TOKENS: int = 8
 DEFAULT_E8_FUSED_SWIGLU_MIN_ROWS: int = 256
-DEFAULT_E8_DIRECT_BYPASS_MAX_AVG: float = 2.0
+DEFAULT_E8_DIRECT_BYPASS_MAX_AVG: float = 0.75
+DEFAULT_E8_SIMDGROUP_DIRECT_BYPASS_MAX_AVG: float = 1.5
+DEFAULT_E8_FP32_DIRECT_BYPASS_MAX_AVG: float = 2.0
 DEFAULT_E8_SIMDGROUP_MMA_MIN_AVG: float = 5.0
 VALID_E8_BACKENDS: tuple[str, ...] = ("auto", "nax", "simdgroup")
 VALID_E8_COMPAND_MODES: tuple[str, ...] = ("none", "wc1_c")
 VALID_E8_INPUT_TRANSFORMS: tuple[str, ...] = ("fwht64", "none")
+
+# Promoted 0-byte, 0-ms EDEN / Hessian scale restoration constants (fs-rf66).
+VALID_E8_SCALE_RESTORE_MODES: tuple[str, ...] = (
+    "none",
+    "auto",
+    "cos",
+    "eden",
+    "h_energy",
+    "h_xcov",
+    "h_xcov_energy",
+    "h_eden",
+)
+E8_SCALE_RESTORE_COS_FLOOR: float = 0.35
+E8_SCALE_RESTORE_MAX_MULT: float = 2.5
+E8_SCALE_RESTORE_H_MIN_MULT: float = 0.5
+E8_SCALE_RESTORE_H_MAX_MULT: float = 2.0
+E8_SCALE_RESTORE_SWIGLU_COS_CAP: float = 1.0
+E8_SCALE_RESTORE_SWIGLU_H_CAP: float = 0.5
 
 # Promoted E8-2b WC1_C parameters (fs-pstv): non-uniform bit-1 step c_b1=1.75
 # with +-0.15625 mirrored shift encoded in IEEE-754 FP16 scales[g] sign bit
@@ -85,7 +107,16 @@ _LHS_REPEAT_CACHE: dict[tuple[int, int], mx.array] = {}
 _ALPHA_CACHE: dict[tuple[float, ...], mx.array] = {}
 
 
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _metal_active() -> bool:
+    if _cpu_only_env():
+        return False
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
@@ -282,6 +313,8 @@ def _nearest_e8_warped_2b(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact nearest point in warped 2-bit ``E_8`` codebook ``L0 U L1`` preserving ``D_8`` bit-0 parity."""
     v2 = np.asarray(v, dtype=np.float64).reshape(-1, E8_DIM)
+    if not bool(np.all(np.isfinite(v2))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
     y0, u0, d0 = _nearest_d8_warped_4(v2, l0)
     y1, u1, d1 = _nearest_d8_warped_4(v2, l1)
     coset = (d1 < d0).astype(np.uint32)
@@ -353,6 +386,8 @@ def nearest_d8(x: np.ndarray) -> np.ndarray:
     v = np.asarray(x, dtype=np.float64)
     orig_shape = v.shape
     v2 = v.reshape(-1, E8_DIM)
+    if not bool(np.all(np.isfinite(v2))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
     f = np.rint(v2)
     diff = v2 - f
     parity_odd = (np.sum(f.astype(np.int64), axis=-1) & 1) != 0
@@ -388,6 +423,8 @@ def nearest_e8(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def nearest_d8_bounded(v: np.ndarray, lo: int, hi: int) -> np.ndarray:
     """Exact nearest point in ``D_8 intersect [lo, hi]^8`` via separable convex parity flip."""
     v2 = np.asarray(v, dtype=np.float64).reshape(-1, E8_DIM)
+    if not bool(np.all(np.isfinite(v2))):
+        raise ValueError("Input vectors must contain only finite values (found NaN or Inf)")
     f = np.clip(np.rint(v2), float(lo), float(hi))
     parity_odd = (np.sum(f.astype(np.int64), axis=-1) & 1) != 0
     if np.any(parity_odd):
@@ -584,16 +621,24 @@ def pack_e8_2b_cl1152(
     Non-aligned ``N`` or ``K % 64 == 0`` (e.g., ``N=133, K=192``) are losslessly zero-scale-padded.
     """
     c_u32 = np.asarray(codes, dtype=np.uint32)
-    sc = np.asarray(scales, dtype=np.float16)
-    if c_u32.ndim != 3 or sc.ndim != 3:
+    sc_raw = np.asarray(scales)
+    if c_u32.ndim != 3 or sc_raw.ndim != 3:
         raise ValueError(
-            f"Expected 3D (E, N, *) tensors, got codes={c_u32.shape}, scales={sc.shape}"
+            f"Expected 3D (E, N, *) tensors, got codes={c_u32.shape}, scales={sc_raw.shape}"
         )
-    e_dim, n_dim, num_groups = sc.shape
+    e_dim, n_dim, num_groups = sc_raw.shape
     if c_u32.shape != (e_dim, n_dim, num_groups * 4):
         raise ValueError(
-            f"Shape mismatch for E8-2b cl1152: codes={c_u32.shape}, scales={sc.shape}"
+            f"Shape mismatch for E8-2b cl1152: codes={c_u32.shape}, scales={sc_raw.shape}"
         )
+    if sc_raw.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(f"Expected numeric scales array, got dtype {sc_raw.dtype}")
+    if not bool(np.all(np.isfinite(sc_raw))):
+        raise ValueError("Non-finite scale passed to pack_e8_2b_cl1152")
+    with np.errstate(over="ignore"):
+        sc = np.asarray(sc_raw, dtype=np.float16)
+    if not bool(np.all(np.isfinite(sc))):
+        raise ValueError("Non-finite scale passed to pack_e8_2b_cl1152 (overflows FP16 range)")
 
     n_blk4 = (n_dim + E8_CL1152_TILE_ROWS - 1) // E8_CL1152_TILE_ROWS
     pad_n = n_blk4 * E8_CL1152_TILE_ROWS - n_dim
@@ -794,6 +839,523 @@ def unpack_e8_2b_cl1152_mx(
     return codes, scales
 
 
+# ---------------------------------------------------------------------------
+# 1C. Zero-Byte, Zero-ms EDEN / Hessian Scale Restoration (fs-rf66)
+# ---------------------------------------------------------------------------
+
+_E8_SKIP_QK_LEAVES: frozenset[str] = frozenset({"q_proj", "k_proj", "wq", "wk"})
+_E8_SWIGLU_LEAVES: frozenset[str] = frozenset(
+    {"gate_proj", "up_proj", "gate_up_proj", "w1", "w3", "wi", "wi_0", "wi_1"}
+)
+_E8_ATTN_SEGMENTS: frozenset[str] = frozenset({"self_attn", "attn", "linear_attn"})
+_E8_HESSIAN_RESTORE_MODES: frozenset[str] = frozenset(
+    {"h_energy", "h_xcov", "h_xcov_energy", "h_eden"}
+)
+
+
+def _e8_classify_projection(
+    proj_name: str | None,
+    proj_kind: str | None,
+) -> tuple[bool, bool]:
+    """Return ``(skip_qk, is_swiglu)`` honoring 2026-12-08 fs-rf66 audit rules."""
+    if proj_kind is not None:
+        kind = str(proj_kind).strip().lower()
+        if kind in ("qk", "q_proj", "k_proj", "skip"):
+            return True, False
+        if kind in ("swiglu", "geglu", "mlp_gate", "mlp_up", "gate_up"):
+            return False, True
+        if kind in ("linear", "residual", "attn", "mlp_down", "down_proj", "other"):
+            return False, False
+        raise ValueError(
+            f"Unsupported proj_kind={proj_kind!r}; expected one of "
+            "('qk', 'q_proj', 'k_proj', 'swiglu', 'geglu', 'linear', 'residual', 'attn', 'down_proj')"
+        )
+    if proj_name is None:
+        return False, False
+    norm = str(proj_name).strip().lower()
+    if not norm:
+        return False, False
+    parts = [p for p in norm.split(".") if p]
+    if not parts:
+        return False, False
+    leaf = parts[-1]
+    if leaf in _E8_SKIP_QK_LEAVES or leaf.endswith("_q_proj") or leaf.endswith("_k_proj"):
+        return True, False
+    if any(seg in _E8_ATTN_SEGMENTS for seg in parts):
+        return False, False
+    if leaf in _E8_SWIGLU_LEAVES or "gate_up" in parts:
+        return False, True
+    return False, False
+
+
+def resolve_e8_scale_restore_spec(
+    *,
+    bits: int,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
+    has_hessian: bool = False,
+) -> tuple[str, float]:
+    """Resolve ``(effective_mode, effective_beta)`` for E8 0-byte scale restoration.
+
+    Enforces all ``fs-rf66`` Stage-0 / 2026-12-08 audit guards:
+      - ``scale_restore="none"`` -> ``("none", 0.0)`` (100% bit-exact legacy MSE).
+      - ``q_proj`` / ``k_proj`` -> skipped (``("none", 0.0)``; annihilated by ``q_norm``/``k_norm``).
+      - SwiGLU projections (`gate_proj`/`up_proj`/`gate_up_proj` or `proj_kind="swiglu"`):
+        caps exponent strictly to ``<= swiglu_beta_cap <= 1.0`` (default ``1.0`` for ``cos``/``eden``/``h_xcov``,
+        ``0.5`` for ``h_energy``/``h_xcov_energy``/``h_eden``; never uncapped ``beta=2.0``).
+      - ``scale_restore="auto"`` picks the promoted ``receipt.json`` winning recipe:
+        ``h_energy`` (``lam=1.0``, SwiGLU ``0.5``) when Hessian is supplied; zero-data
+        ``cos`` (``beta=1.0`` norm-preserving) for E8-2b and ``eden`` (``beta=2.0``, SwiGLU ``1.0``)
+        for E8-3b.
+      - ``scale_restore_beta=0.0`` resolves to ``("none", 0.0)`` for ``"auto"``, ``"cos"``,
+        ``"eden"``, ``"h_energy"``, and ``"h_xcov"``; explicit ``"h_xcov_energy"`` or ``"h_eden"``
+        with ``scale_restore_beta=0.0`` still applies cross-covariance projection
+        ``g_xcov * cos_h^0 = g_xcov``.
+    """
+    if bits not in (2, 3):
+        raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
+    if scale_restore not in VALID_E8_SCALE_RESTORE_MODES:
+        raise ValueError(
+            f"Unsupported scale_restore={scale_restore!r}; expected one of {VALID_E8_SCALE_RESTORE_MODES}"
+        )
+    if scale_restore_beta is not None:
+        beta_in = float(scale_restore_beta)
+        if not math.isfinite(beta_in) or beta_in < 0.0:
+            raise ValueError(
+                f"scale_restore_beta must be finite and >= 0.0, got {scale_restore_beta!r}"
+            )
+    else:
+        beta_in = None
+
+    if swiglu_beta_cap is not None:
+        sw_cap_in = float(swiglu_beta_cap)
+        if not math.isfinite(sw_cap_in) or sw_cap_in < 0.0 or sw_cap_in > 1.0:
+            raise ValueError(
+                f"swiglu_beta_cap must be in [0.0, 1.0] to prevent SwiGLU variance overshoot, "
+                f"got {swiglu_beta_cap!r}"
+            )
+    else:
+        sw_cap_in = None
+
+    skip_qk, is_swiglu = _e8_classify_projection(proj_name, proj_kind)
+    if scale_restore == "none" or skip_qk:
+        return "none", 0.0
+
+    if scale_restore == "auto":
+        if beta_in == 0.0:
+            return "none", 0.0
+        if has_hessian:
+            eff_mode = "h_energy"
+            default_beta = 1.0
+        elif bits == 2:
+            eff_mode = "cos"
+            default_beta = 1.0
+        else:
+            eff_mode = "eden"
+            default_beta = 2.0
+    else:
+        eff_mode = scale_restore
+        if eff_mode in _E8_HESSIAN_RESTORE_MODES and not has_hessian:
+            raise ValueError(
+                f"scale_restore={scale_restore!r} requires h_diag or restore_hessian"
+            )
+        if eff_mode in ("cos", "h_energy", "h_xcov"):
+            default_beta = 1.0
+        elif eff_mode == "h_xcov_energy":
+            default_beta = 0.5
+        else:  # "eden", "h_eden"
+            default_beta = 2.0
+
+    eff_beta = default_beta if beta_in is None else beta_in
+    if is_swiglu:
+        default_sw_cap = (
+            E8_SCALE_RESTORE_SWIGLU_H_CAP
+            if eff_mode in ("h_energy", "h_xcov_energy", "h_eden")
+            else E8_SCALE_RESTORE_SWIGLU_COS_CAP
+        )
+        eff_sw_cap = default_sw_cap if sw_cap_in is None else sw_cap_in
+        eff_beta = min(eff_beta, eff_sw_cap)
+
+    if eff_beta == 0.0 and eff_mode in ("cos", "eden", "h_energy", "h_xcov"):
+        return "none", 0.0
+    return eff_mode, float(eff_beta)
+
+
+def rescale_e8_scales_sign_safe(
+    scales: np.ndarray | mx.array,
+    mult: np.ndarray,
+) -> np.ndarray:
+    """Multiply E8 FP16 scales by positive ``mult`` preserving sign bits with zero ``-0.0`` (``0x8000``).
+
+    Guarantees:
+      - Zero sign-bit flips on all non-zero scales (critical for ``E8-2b WC1_C`` mirrored sign).
+      - Zero ``-0.0`` (``0x8000``) IEEE-754 FP16 artifacts (exact zeros map to ``+0.0`` ``0x0000``;
+        non-zero scales never underflow below minimum FP16 subnormal ``0x0001``).
+      - Overflow clipped to max finite FP16 ``65504.0`` (``0x7BFF``).
+      - Identical shape, dtype (`float16`), and byte size (`0` extra bytes).
+    """
+    if isinstance(scales, mx.array):
+        mx.eval(scales)  # guard: allow-eval
+        s0_f16 = np.ascontiguousarray(np.asarray(scales), dtype=np.float16)
+    else:
+        s0_f16 = np.ascontiguousarray(scales, dtype=np.float16)
+
+    m_f64 = np.broadcast_to(np.asarray(mult, dtype=np.float64), s0_f16.shape)
+    if not bool(np.all(np.isfinite(m_f64))) or bool(np.any(m_f64 <= 0.0)):
+        raise ValueError("Scale multiplier must contain finite strictly positive values")
+
+    s0_u16 = s0_f16.view(np.uint16)
+    sign_bit = s0_u16 & np.uint16(0x8000)
+    mag0_u16 = s0_u16 & np.uint16(0x7FFF)
+    is_zero = mag0_u16 == np.uint16(0)
+
+    mag0_f64 = mag0_u16.view(np.float16).astype(np.float64)
+    mag_new_f16 = np.clip(mag0_f64 * m_f64, 0.0, 65504.0).astype(np.float16)
+    mag_new_u16 = mag_new_f16.view(np.uint16) & np.uint16(0x7FFF)
+    mag_new_u16 = np.where(is_zero, np.uint16(0), np.maximum(mag_new_u16, np.uint16(1)))
+    out_u16 = np.where(is_zero, np.uint16(0), sign_bit | mag_new_u16).astype(np.uint16)
+    return np.ascontiguousarray(out_u16).view(np.float16)
+
+
+def _e8_mx_or_np_to_f64(arr: Any) -> np.ndarray:
+    if isinstance(arr, mx.array):
+        arr_f32 = arr.astype(mx.float32)  # guard: allow-fp32
+        mx.eval(arr_f32)  # guard: allow-eval
+        return np.asarray(arr_f32, dtype=np.float64)
+    return np.asarray(arr, dtype=np.float64)
+
+
+def _e8_fwht64_np_f64(x: np.ndarray) -> np.ndarray:
+    orig_shape = x.shape
+    return (x.reshape(-1, E8_GROUP_SIZE) @ _get_h64_np().astype(np.float64)).reshape(orig_shape)
+
+
+def _e8_validate_restore_hessian(
+    hessian: Any,
+    k_dim: int,
+    *,
+    damp_ratio: float = 0.0,
+) -> np.ndarray:
+    if isinstance(damp_ratio, bool):
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
+    damp_f = float(damp_ratio)
+    if not math.isfinite(damp_f) or damp_f < 0.0:
+        raise ValueError(f"damp_ratio must be finite and >= 0, got {damp_ratio!r}")
+    h_arr = _e8_mx_or_np_to_f64(hessian)
+    if not bool(np.all(np.isfinite(h_arr))):
+        raise ValueError("Hessian / h_diag must contain only finite values")
+    if h_arr.ndim == 1:
+        if h_arr.shape != (k_dim,):
+            raise ValueError(f"Expected 1D h_diag of length K={k_dim}, got shape {h_arr.shape}")
+        if bool(np.any(h_arr < 0.0)):
+            raise ValueError(f"1D h_diag must be non-negative, got min {float(np.min(h_arr))}")
+        if damp_f > 0.0:
+            alive = h_arr > 1e-12
+            mean_h = float(np.mean(h_arr[alive])) if bool(np.any(alive)) else 0.0
+            if mean_h > 0.0:
+                h_arr = h_arr + damp_f * mean_h
+        return np.ascontiguousarray(h_arr, dtype=np.float64)
+    if h_arr.ndim == 2:
+        if h_arr.shape != (k_dim, k_dim):
+            raise ValueError(
+                f"Expected 2D full-rank Hessian of shape ({k_dim}, {k_dim}), got {h_arr.shape}"
+            )
+        if damp_f > 0.0:
+            diag = np.diag(h_arr)
+            alive = diag > 1e-12
+            mean_d = float(np.mean(diag[alive])) if bool(np.any(alive)) else 0.0
+            if mean_d > 0.0:
+                h_arr = h_arr + (damp_f * mean_d) * np.eye(k_dim, dtype=np.float64)
+        return np.ascontiguousarray(h_arr, dtype=np.float64)
+    raise ValueError(f"Expected 1D (K,) or 2D (K, K) Hessian, got shape {h_arr.shape}")
+
+
+def _e8_permute_hessian(hessian: Any | None, perm: np.ndarray) -> Any | None:
+    if hessian is None:
+        return None
+    h_arr = _e8_mx_or_np_to_f64(hessian)
+    k_dim = int(perm.shape[0])
+    if h_arr.ndim == 1:
+        if h_arr.shape != (k_dim,):
+            return h_arr
+        return np.ascontiguousarray(h_arr[perm], dtype=np.float64)
+    if h_arr.ndim == 2:
+        if h_arr.shape != (k_dim, k_dim):
+            return h_arr
+        return np.ascontiguousarray(h_arr[np.ix_(perm, perm)], dtype=np.float64)
+    return h_arr
+
+
+def _e8_compute_restore_mult_np(
+    w_orig: np.ndarray,
+    w_dom: np.ndarray,
+    wh_dom: np.ndarray,
+    *,
+    eff_mode: str,
+    eff_beta: float,
+    apply_fwht: bool = False,
+    hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    esg_inv_perm: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute positive per-group multipliers uniformly across ALL rows (Row 0 included)."""
+    prefix = w_dom.shape[:-1]
+    k_dim = int(w_dom.shape[-1])
+    num_groups = k_dim // E8_GROUP_SIZE
+
+    if eff_mode in ("cos", "eden"):
+        wg = w_dom.reshape(*prefix, num_groups, E8_GROUP_SIZE)
+        whg = wh_dom.reshape(*prefix, num_groups, E8_GROUP_SIZE)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            dot_g = np.sum(wg * whg, axis=-1)
+            nw2 = np.sum(wg * wg, axis=-1)
+            nwh2 = np.sum(whg * whg, axis=-1)
+            denom = np.sqrt(np.maximum(nw2, 1e-30)) * np.sqrt(np.maximum(nwh2, 1e-30))
+            cos_ok = (
+                np.isfinite(dot_g)
+                & np.isfinite(nw2)
+                & np.isfinite(nwh2)
+                & np.isfinite(denom)
+                & (nw2 > 1e-30)
+                & (nwh2 > 1e-30)
+                & (denom > 1e-30)
+            )
+            cos_g = np.where(cos_ok, dot_g / np.where(cos_ok, denom, 1.0), 0.0)
+            valid = cos_ok & np.isfinite(cos_g) & (cos_g > E8_SCALE_RESTORE_COS_FLOOR)
+            c_safe = np.clip(np.where(valid, cos_g, 1.0), E8_SCALE_RESTORE_COS_FLOOR, 1.0)
+            log_max_cos = math.log(E8_SCALE_RESTORE_MAX_MULT)
+            mult = np.where(
+                valid,
+                np.exp(np.clip(-eff_beta * np.log(c_safe), 0.0, log_max_cos)),
+                1.0,
+            )
+        return mult
+
+    assert hessian is not None
+    h_arr = _e8_validate_restore_hessian(hessian, k_dim, damp_ratio=damp_ratio)
+    wh_aligned = np.take(wh_dom, esg_inv_perm, axis=-1) if esg_inv_perm is not None else wh_dom
+    wh_orig = _e8_fwht64_np_f64(wh_aligned) if apply_fwht else wh_aligned
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if h_arr.ndim == 1:
+            w_h = w_orig * h_arr
+            wh_h = wh_orig * h_arr
+            e_w = np.sum(w_orig * w_h, axis=-1)
+            e_wh = np.sum(w_orig * wh_h, axis=-1)
+            e_h = np.sum(wh_orig * wh_h, axis=-1)
+        else:
+            w_2d = w_orig.reshape(-1, k_dim)
+            wh_2d = wh_orig.reshape(-1, k_dim)
+            w_h = w_2d @ h_arr
+            wh_h = wh_2d @ h_arr
+            e_w = np.sum(w_2d * w_h, axis=-1).reshape(prefix)
+            e_wh = np.sum(w_2d * wh_h, axis=-1).reshape(prefix)
+            e_h = np.sum(wh_2d * wh_h, axis=-1).reshape(prefix)
+
+        valid_r = (
+            np.isfinite(e_w)
+            & np.isfinite(e_h)
+            & np.isfinite(e_wh)
+            & (e_w > 1e-24)
+            & (e_h > 1e-24)
+            & (e_wh > 1e-24)
+        )
+        log_h_min = math.log(E8_SCALE_RESTORE_H_MIN_MULT)
+        log_h_max = math.log(E8_SCALE_RESTORE_H_MAX_MULT)
+        if eff_mode == "h_xcov":
+            g_raw = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+            g_ok = valid_r & np.isfinite(g_raw) & (g_raw > 0.0)
+            g_clipped = np.clip(
+                np.where(g_ok, g_raw, 1.0),
+                E8_SCALE_RESTORE_H_MIN_MULT,
+                E8_SCALE_RESTORE_H_MAX_MULT,
+            )
+            g_r = np.where(
+                g_ok,
+                np.exp(np.clip(eff_beta * np.log(g_clipped), log_h_min, log_h_max)),
+                1.0,
+            )
+        elif eff_mode == "h_energy":
+            g_raw = np.where(valid_r, np.sqrt(np.maximum(e_w, 0.0) / np.maximum(e_h, 1e-30)), 1.0)
+            g_ok = valid_r & np.isfinite(g_raw) & (g_raw > 0.0)
+            g_clipped = np.clip(
+                np.where(g_ok, g_raw, 1.0),
+                E8_SCALE_RESTORE_H_MIN_MULT,
+                E8_SCALE_RESTORE_H_MAX_MULT,
+            )
+            g_r = np.where(
+                g_ok,
+                np.exp(np.clip(eff_beta * np.log(g_clipped), log_h_min, log_h_max)),
+                1.0,
+            )
+        elif eff_mode in ("h_xcov_energy", "h_eden"):
+            g_xcov = np.where(valid_r, e_wh / np.maximum(e_h, 1e-30), 1.0)
+            denom_h = np.sqrt(np.maximum(e_w, 1e-30)) * np.sqrt(np.maximum(e_h, 1e-30))
+            denom_ok = valid_r & np.isfinite(denom_h) & (denom_h > 1e-30)
+            cos_h = np.where(denom_ok, e_wh / np.where(denom_ok, denom_h, 1.0), 1.0)
+            cos_h_ok = denom_ok & np.isfinite(cos_h) & np.isfinite(g_xcov) & (g_xcov > 0.0)
+            cos_h_safe = np.clip(
+                np.where(cos_h_ok, cos_h, 1.0),
+                E8_SCALE_RESTORE_COS_FLOOR,
+                1.0,
+            )
+            g_xcov_safe = np.where(cos_h_ok, g_xcov, 1.0)
+            log_g = np.clip(
+                np.log(g_xcov_safe) - eff_beta * np.log(cos_h_safe),
+                log_h_min,
+                log_h_max,
+            )
+            g_r = np.where(cos_h_ok, np.exp(log_g), 1.0)
+        else:
+            raise ValueError(f"Unsupported effective scale_restore mode={eff_mode!r}")
+
+    return np.broadcast_to(g_r[..., None], (*prefix, num_groups)).copy()
+
+
+def _apply_e8_scale_restore_np(
+    w_orig: np.ndarray,
+    codes_u32: np.ndarray,
+    scales_f16: np.ndarray,
+    *,
+    bits: int,
+    symmetric: bool,
+    compand_mode: str,
+    eff_mode: str,
+    eff_beta: float,
+    apply_fwht: bool = False,
+    w_dom: np.ndarray | None = None,
+    hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    esg_inv_perm: np.ndarray | None = None,
+) -> np.ndarray:
+    if eff_mode == "none":
+        return np.ascontiguousarray(scales_f16, dtype=np.float16)
+
+    is_2d = codes_u32.ndim == 2
+    c_3d = codes_u32[None] if is_2d else codes_u32
+    s_3d = scales_f16[None] if is_2d else scales_f16
+    wh_dom_3d = dequantize_e8_np(
+        c_3d,
+        s_3d,
+        bits=bits,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
+    ).astype(np.float64)
+    wh_dom = wh_dom_3d[0] if is_2d else wh_dom_3d
+
+    if w_dom is None:
+        w_dom_eff = _e8_fwht64_np_f64(w_orig) if apply_fwht else w_orig
+    else:
+        w_dom_eff = w_dom
+
+    mult = _e8_compute_restore_mult_np(
+        w_orig,
+        w_dom_eff,
+        wh_dom,
+        eff_mode=eff_mode,
+        eff_beta=eff_beta,
+        apply_fwht=apply_fwht,
+        hessian=hessian,
+        damp_ratio=damp_ratio,
+        esg_inv_perm=esg_inv_perm,
+    )
+    return rescale_e8_scales_sign_safe(scales_f16, mult)
+
+
+def restore_e8_scales(
+    w: np.ndarray | mx.array,
+    codes: np.ndarray | mx.array,
+    scales: np.ndarray | mx.array,
+    *,
+    bits: int = 3,
+    symmetric: bool = True,
+    compand_mode: str = "none",
+    apply_fwht: bool = False,
+    scale_restore: str = "auto",
+    scale_restore_beta: float | None = None,
+    h_diag: Any | None = None,
+    restore_hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
+    return_mlx: bool | None = None,
+) -> mx.array | np.ndarray:
+    """Apply 0-byte, 0-ms EDEN / Hessian scale restoration to quantized E8 ``(codes, scales)``.
+
+    Accepts 2D ``(N, K)`` or 3D ``(E, N, K)`` weights and corresponding packed ``codes``/``scales``.
+    Preserves packed codes, shapes, dtypes, and ``wc1_c`` scale sign bits 100% verbatim while
+    scaling all output rows uniformly (Row 0 included) with zero ``-0.0`` (``0x8000``) artifacts.
+    """
+    _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_mode, eff_beta = resolve_e8_scale_restore_spec(
+        bits=bits,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
+    want_mlx = isinstance(scales, mx.array) if return_mlx is None else bool(return_mlx)
+    if eff_mode == "none":
+        if want_mlx:
+            return scales if isinstance(scales, mx.array) else mx.array(scales, dtype=mx.float16)
+        if isinstance(scales, mx.array):
+            mx.eval(scales)  # guard: allow-eval
+            return np.ascontiguousarray(np.asarray(scales), dtype=np.float16)
+        return np.ascontiguousarray(scales, dtype=np.float16)
+
+    w_f64 = _e8_mx_or_np_to_f64(w)
+    if w_f64.ndim not in (2, 3):
+        raise ValueError(f"Expected 2D (N, K) or 3D (E, N, K) weight tensor, got {w_f64.shape}")
+    if w_f64.shape[-1] % E8_GROUP_SIZE != 0:
+        raise ValueError(f"K={w_f64.shape[-1]} must be divisible by {E8_GROUP_SIZE}")
+
+    if isinstance(codes, mx.array):
+        mx.eval(codes)  # guard: allow-eval
+        c_u32 = np.asarray(codes, dtype=np.uint32)
+    else:
+        c_u32 = np.asarray(codes, dtype=np.uint32)
+    if isinstance(scales, mx.array):
+        mx.eval(scales)  # guard: allow-eval
+        s_f16 = np.asarray(scales, dtype=np.float16)
+    else:
+        s_f16 = np.asarray(scales, dtype=np.float16)
+
+    exp_codes_shape = (*w_f64.shape[:-1], (w_f64.shape[-1] * bits) // 32)
+    if c_u32.shape != exp_codes_shape:
+        raise ValueError(
+            f"codes shape {c_u32.shape} mismatches weight shape {w_f64.shape} for bits={bits} "
+            f"(expected {exp_codes_shape})"
+        )
+    if s_f16.shape != (*w_f64.shape[:-1], w_f64.shape[-1] // E8_GROUP_SIZE):
+        raise ValueError(
+            f"scales shape {s_f16.shape} mismatches weight shape {w_f64.shape}"
+        )
+
+    s_out = _apply_e8_scale_restore_np(
+        w_f64,
+        c_u32,
+        s_f16,
+        bits=bits,
+        symmetric=symmetric,
+        compand_mode=compand_mode,
+        eff_mode=eff_mode,
+        eff_beta=eff_beta,
+        apply_fwht=apply_fwht,
+        hessian=eff_hessian,
+        damp_ratio=damp_ratio,
+    )
+    if want_mlx:
+        return mx.array(s_out, dtype=mx.float16)
+    return s_out
+
+
 def quantize_e8_block(
     w: np.ndarray | mx.array,
     *,
@@ -804,6 +1366,12 @@ def quantize_e8_block(
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    restore_hessian: Any | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Quantize ``(E, N, K)`` weights into headerless bit-packed algebraic ``E_8`` codes + g64 FP16 gains.
 
@@ -825,6 +1393,12 @@ def quantize_e8_block(
     When ``bits == 2`` and ``eff_compand == 'wc1_c'``, searches both signs ``(+w, -w)`` against
     the non-uniform ``c_b1 = 1.75, shift_offset = -0.15625`` codebook and stores the mirrored
     sign directly in the IEEE-754 FP16 ``scales[g]`` sign bit (zero extra bytes).
+
+    Optional 0-byte, 0-ms EDEN / Hessian scale restoration (``fs-rf66``) is controlled by
+    ``scale_restore`` (default ``"none"`` for 100% bit-exact legacy reproducibility; pass
+    ``"auto"``, ``"cos"``, ``"eden"``, ``"h_energy"``, ``"h_xcov"``, ``"h_xcov_energy"``, or
+    ``"h_eden"``). Preserves ``wc1_c`` sign bits verbatim, scales all rows uniformly (Row 0
+    included), skips ``q_proj``/``k_proj``, and enforces the SwiGLU variance-preserving cap.
     """
     if bits not in (2, 3):
         raise ValueError(f"Expected bits in {{2, 3}}, got {bits}")
@@ -834,6 +1408,16 @@ def quantize_e8_block(
         else compand_mode
     )
     _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_e8_scale_restore_spec(
+        bits=bits,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
     if h_diag is not None:
         if eff_compand == "wc1_c":
             from .weighted_cvp import quantize_e8_2b_wc1_c_weighted
@@ -846,26 +1430,57 @@ def quantize_e8_block(
                 damp_ratio=damp_ratio,
                 return_mlx=True,
             )
-            return c_mx, s_mx
-        from .weighted_cvp import quantize_e8_weighted_cvp
+        else:
+            from .weighted_cvp import quantize_e8_weighted_cvp
 
-        c_mx, s_mx = quantize_e8_weighted_cvp(
-            w,
-            h_diag,
-            bits=bits,
-            symmetric=symmetric,
-            alpha_grid=alpha_grid,
-            use_esg=use_esg,
-            damp_ratio=damp_ratio,
-            return_mlx=True,
-        )
+            c_mx, s_mx = quantize_e8_weighted_cvp(
+                w,
+                h_diag,
+                bits=bits,
+                symmetric=symmetric,
+                alpha_grid=alpha_grid,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
+        if eff_restore_mode != "none":
+            w_rest: Any = w
+            h_rest: Any = eff_hessian
+            if use_esg:
+                from .weighted_cvp import compute_esg_permutation, validate_h_diag
+
+                w_rest_np = _e8_mx_or_np_to_f64(w)
+                h_valid = validate_h_diag(h_diag, int(w_rest_np.shape[-1]), damp_ratio=damp_ratio)
+                perm, _ = compute_esg_permutation(h_valid, E8_DIM, dead_floor_frac=0.0)
+                w_rest = np.take(w_rest_np, perm, axis=-1)
+                h_rest = _e8_permute_hessian(eff_hessian, perm)
+            s_mx = restore_e8_scales(
+                w_rest,
+                c_mx,
+                s_mx,
+                bits=bits,
+                symmetric=symmetric,
+                compand_mode=eff_compand,
+                apply_fwht=False,
+                scale_restore=eff_restore_mode,
+                scale_restore_beta=eff_restore_beta,
+                restore_hessian=h_rest,
+                damp_ratio=damp_ratio,
+                proj_name=proj_name,
+                proj_kind=proj_kind,
+                swiglu_beta_cap=swiglu_beta_cap,
+                return_mlx=True,
+            )
+            assert isinstance(s_mx, mx.array)
         return c_mx, s_mx
-    w_f64 = np.asarray(w, dtype=np.float64)
+    w_f64 = _e8_mx_or_np_to_f64(w)
     if w_f64.ndim != 3:
         raise ValueError(f"Expected 3D weight tensor (E, N, K), got shape {w_f64.shape}")
     e_dim, n_dim, k_dim = w_f64.shape
     if k_dim % E8_GROUP_SIZE != 0:
         raise ValueError(f"K={k_dim} must be divisible by {E8_GROUP_SIZE}")
+    if not bool(np.all(np.isfinite(w_f64))):
+        raise ValueError("w must contain only finite values (found NaN or Inf)")
 
     num_groups = k_dim // E8_GROUP_SIZE
     wg = w_f64.reshape(e_dim * n_dim * num_groups, E8_GROUP_SIZE // E8_DIM, E8_DIM)
@@ -885,6 +1500,8 @@ def quantize_e8_block(
             if alpha_grid is None
             else tuple(float(a) for a in alpha_grid)
         )
+        if not eff_alphas or not all(math.isfinite(a) for a in eff_alphas):
+            raise ValueError("alpha_grid must be non-empty and contain only finite values")
         for sign in (1.0, -1.0):
             wg_s = wg if sign > 0.0 else -wg
             wn_s = wn if sign > 0.0 else -wn
@@ -902,7 +1519,7 @@ def quantize_e8_block(
                     ),
                     0.0,
                 )
-                s_mag_f16 = s_opt.astype(np.float16)
+                s_mag_f16 = np.clip(s_opt, 0.0, 65504.0).astype(np.float16)
                 s_signed = s_mag_f16 if sign > 0.0 else (-s_mag_f16)
                 s_f16 = np.where(
                     s_mag_f16 == np.float16(0.0), np.float16(0.0), s_signed
@@ -917,6 +1534,8 @@ def quantize_e8_block(
     else:
         if alpha_grid is None:
             alpha_grid = DEFAULT_E8_ALPHA_GRID_2B if bits == 2 else DEFAULT_E8_ALPHA_GRID_3B
+        if not alpha_grid or not all(math.isfinite(float(a)) for a in alpha_grid):
+            raise ValueError("alpha_grid must be non-empty and contain only finite values")
 
         for alpha in alpha_grid:
             y_flat, u_flat, c_flat = nearest_e8_bounded(
@@ -929,7 +1548,7 @@ def quantize_e8_block(
                 np.sum(wg * yg, axis=(1, 2)) / np.maximum(denom, 1e-12),
                 0.0,
             )
-            s_f16 = s_opt.astype(np.float16)
+            s_f16 = np.clip(s_opt, -65504.0, 65504.0).astype(np.float16)
             xh = yg * s_f16.astype(np.float64)[:, None, None]
             err = np.sum((wg - xh) ** 2, axis=(1, 2))
             better = err < best_err
@@ -942,6 +1561,21 @@ def quantize_e8_block(
     c_full = best_c.reshape(e_dim, n_dim, k_dim // E8_DIM)
     packed = pack_e8_codes(u_full, c_full, bits=bits)
     scales = best_s.reshape(e_dim, n_dim, num_groups)
+    if eff_restore_mode != "none":
+        scales = _apply_e8_scale_restore_np(
+            w_f64,
+            packed,
+            scales,
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=eff_compand,
+            eff_mode=eff_restore_mode,
+            eff_beta=eff_restore_beta,
+            apply_fwht=False,
+            w_dom=w_f64,
+            hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+        )
     return mx.array(packed, dtype=mx.uint32), mx.array(scales, dtype=mx.float16)
 
 
@@ -956,6 +1590,34 @@ using namespace metal;
 inline float fwht_step(float v, ushort mask, uint lane) {
     float p = simd_shuffle_xor(v, mask);
     return ((lane & (uint)mask) == 0u) ? (v + p) : (p - v);
+}
+
+inline float2 fwht_load_pair_f2(const device half* p, uint lane) {
+    uint raw = reinterpret_cast<const device uint*>(p)[lane];
+    half2 v = as_type<half2>(raw);
+    return float2(float(v.x), float(v.y));
+}
+
+inline float2 fwht_load_pair_f2(const constant half* p, uint lane) {
+    return float2(float(p[2u * lane]), float(p[2u * lane + 1u]));
+}
+
+inline float2 fwht_load_pair_f2(const device bfloat16_t* p, uint lane) {
+    uint raw = reinterpret_cast<const device uint*>(p)[lane];
+    const thread bfloat16_t* v = reinterpret_cast<const thread bfloat16_t*>(&raw);
+    return float2(float(v[0]), float(v[1]));
+}
+
+inline float2 fwht_load_pair_f2(const constant bfloat16_t* p, uint lane) {
+    return float2(float(p[2u * lane]), float(p[2u * lane + 1u]));
+}
+
+inline float2 fwht_load_pair_f2(const device float* p, uint lane) {
+    return reinterpret_cast<const device float2*>(p)[lane];
+}
+
+inline float2 fwht_load_pair_f2(const constant float* p, uint lane) {
+    return float2(p[2u * lane], p[2u * lane + 1u]);
 }
 """
 
@@ -974,7 +1636,7 @@ uint n_blk = (uint)x_shape[0];
 uint blk = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
 if (blk >= n_blk) return;
 uint lane = thread_index_in_simdgroup;
-const device {in_t}* xp = x + (size_t)blk * 64u;
+auto xp = x + (size_t)blk * 64u;
 float a = float(xp[2u * lane]);
 float b = float(xp[2u * lane + 1u]);
 
@@ -1110,7 +1772,7 @@ uint g = tid >> 3;
 uint lane8 = tid & 7u;
 if (g >= n_groups) return;
 
-const device T* wp = w + (size_t)g * 64u + lane8 * 8u;
+auto wp = w + (size_t)g * 64u + lane8 * 8u;
 float wv[8];
 float ss = 0.0f;
 #pragma unroll
@@ -1242,7 +1904,26 @@ def _quantize_e8_3b_gpu_single(
     symmetric: bool,
     alpha_grid: tuple[float, ...],
     return_stats: bool,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    h_diag: Any | None = None,
+    restore_hessian: Any | None = None,
+    damp_ratio: float = 0.0,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, E8QuantStats]:
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_e8_scale_restore_spec(
+        bits=3,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
+
     e_dim, n_dim, k_dim = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
     t0 = time.perf_counter()
     if apply_fwht:
@@ -1272,6 +1953,53 @@ def _quantize_e8_3b_gpu_single(
         ],
         output_dtypes=[mx.uint32, mx.float16, mx.float32],  # guard: allow-fp32
     )
+    if eff_restore_mode != "none":
+        mx.eval(codes, scales, w_in)  # guard: allow-eval
+        w_orig_f64 = _e8_mx_or_np_to_f64(w)
+        w_dom_f64 = _e8_mx_or_np_to_f64(w_in) if apply_fwht else w_orig_f64
+        c_np = np.asarray(codes, dtype=np.uint32)
+        s_np = np.asarray(scales, dtype=np.float16)
+        s_restored = _apply_e8_scale_restore_np(
+            w_orig_f64,
+            c_np,
+            s_np,
+            bits=3,
+            symmetric=symmetric,
+            compand_mode="none",
+            eff_mode=eff_restore_mode,
+            eff_beta=eff_restore_beta,
+            apply_fwht=apply_fwht,
+            w_dom=w_dom_f64,
+            hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+        )
+        scales = mx.array(s_restored, dtype=mx.float16)
+        mx.eval(scales)  # guard: allow-eval
+        if not return_stats:
+            return codes, scales
+        t2 = time.perf_counter()
+        deq = dequantize_e8_np(
+            c_np,
+            s_restored,
+            bits=3,
+            symmetric=symmetric,
+            compand_mode="none",
+        )
+        sig_val = float(np.sum(w_dom_f64 * w_dom_f64))
+        err_val = float(np.sum((w_dom_f64 - deq.astype(np.float64)) ** 2))
+        sqnr = 10.0 * math.log10(sig_val / max(err_val, 1e-30))
+        return (
+            codes,
+            scales,
+            E8QuantStats(
+                sig_sq=sig_val,
+                err_sq=err_val,
+                sqnr_db=sqnr,
+                fwht_sec=t1 - t0,
+                quant_sec=t2 - t1,
+            ),
+        )
+
     if not return_stats:
         return codes, scales
 
@@ -1308,6 +2036,12 @@ def quantize_e8_layer_weights(
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    scale_restore: str = "none",
+    scale_restore_beta: float | None = None,
+    restore_hessian: Any | None = None,
+    proj_name: str | None = None,
+    proj_kind: str | None = None,
+    swiglu_beta_cap: float | None = None,
 ) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, E8QuantStats]:
     """Quantize ``(E, N, K)`` MoE weights via optional ``fwht64_metal`` + Conway-Sloane E8.
 
@@ -1316,6 +2050,12 @@ def quantize_e8_layer_weights(
     for legacy uncompanded codes). When ``h_diag`` is supplied (``fs-qiq5`` / ``fs-kg14``),
     delegates to diagonal-``H_ii`` weighted CVP in ``fast_shared.weighted_cvp`` (including stacked
     ``E8-2b wCVP + WC1_C`` for ``bits == 2, symmetric=True``; ``E8-3b`` companding remains blocked).
+
+    Optional 0-byte, 0-ms EDEN / Hessian scale restoration (``fs-rf66``) is controlled by
+    ``scale_restore`` (default ``"none"`` for bit-exact legacy parity; pass ``"auto"``, ``"cos"``,
+    ``"eden"``, ``"h_energy"``, ``"h_xcov"``, ``"h_xcov_energy"``, or ``"h_eden"``). Supply
+    ``restore_hessian`` (1D diagonal ``(K,)`` or 2D full-rank ``(K, K)``) to run Hessian scale
+    restoration on FWHT64-quantized layers without switching the encoder to wCVP.
     """
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim != 3:
@@ -1330,6 +2070,16 @@ def quantize_e8_layer_weights(
     else:
         eff_compand = compand_mode
     _validate_e8_compand_mode(eff_compand, bits=bits, symmetric=symmetric)
+    eff_hessian = restore_hessian if restore_hessian is not None else h_diag
+    eff_restore_mode, eff_restore_beta = resolve_e8_scale_restore_spec(
+        bits=bits,
+        scale_restore=scale_restore,
+        scale_restore_beta=scale_restore_beta,
+        proj_name=proj_name,
+        proj_kind=proj_kind,
+        swiglu_beta_cap=swiglu_beta_cap,
+        has_hessian=(eff_hessian is not None),
+    )
 
     if h_diag is not None:
         t0 = time.perf_counter()
@@ -1364,12 +2114,51 @@ def quantize_e8_layer_weights(
                 return_mlx=True,
             )
         mx.eval(codes, scales)  # guard: allow-eval
+        esg_perm: np.ndarray | None = None
+        esg_inv_perm: np.ndarray | None = None
+        if use_esg and (eff_restore_mode != "none" or return_stats):
+            from .weighted_cvp import compute_esg_permutation, validate_h_diag
+
+            h_valid = validate_h_diag(h_diag, k_dim, damp_ratio=damp_ratio)
+            esg_perm, esg_inv_perm = compute_esg_permutation(h_valid, E8_DIM, dead_floor_frac=0.0)
+        if eff_restore_mode != "none":
+            w_orig_f64 = _e8_mx_or_np_to_f64(w_mx)
+            w_dom_f64 = _e8_mx_or_np_to_f64(w_in) if apply_fwht else w_orig_f64
+            h_rest = eff_hessian
+            inv_perm_for_restore: np.ndarray | None = None
+            if esg_perm is not None:
+                if apply_fwht:
+                    w_dom_f64 = np.take(w_dom_f64, esg_perm, axis=-1)
+                    inv_perm_for_restore = esg_inv_perm
+                else:
+                    w_orig_f64 = np.take(w_orig_f64, esg_perm, axis=-1)
+                    w_dom_f64 = w_orig_f64
+                    h_rest = _e8_permute_hessian(eff_hessian, esg_perm)
+            s_restored = _apply_e8_scale_restore_np(
+                w_orig_f64,
+                np.asarray(codes, dtype=np.uint32),
+                np.asarray(scales, dtype=np.float16),
+                bits=bits,
+                symmetric=symmetric,
+                compand_mode=eff_compand,
+                eff_mode=eff_restore_mode,
+                eff_beta=eff_restore_beta,
+                apply_fwht=apply_fwht,
+                w_dom=w_dom_f64,
+                hessian=h_rest,
+                damp_ratio=damp_ratio,
+                esg_inv_perm=inv_perm_for_restore,
+            )
+            scales = mx.array(s_restored, dtype=mx.float16)
+            mx.eval(scales)  # guard: allow-eval
         t2 = time.perf_counter()
         if not return_stats:
             return codes, scales
         w_f32 = w_in.astype(mx.float32)  # guard: allow-fp32
         mx.eval(w_f32)  # guard: allow-eval
         w_np = np.asarray(w_f32, dtype=np.float32)
+        if esg_perm is not None:
+            w_np = np.take(w_np, esg_perm, axis=-1)
         deq = dequantize_e8_np(
             np.asarray(codes),
             np.asarray(scales),
@@ -1410,6 +2199,13 @@ def quantize_e8_layer_weights(
                 symmetric=symmetric,
                 alpha_grid=eff_grid,
                 return_stats=return_stats,
+                scale_restore=eff_restore_mode,
+                scale_restore_beta=eff_restore_beta if eff_restore_mode != "none" else None,
+                restore_hessian=eff_hessian,
+                damp_ratio=damp_ratio,
+                proj_name=proj_name,
+                proj_kind=proj_kind,
+                swiglu_beta_cap=swiglu_beta_cap,
             )
         c_parts: list[mx.array] = []
         s_parts: list[mx.array] = []
@@ -1425,6 +2221,13 @@ def quantize_e8_layer_weights(
                 symmetric=symmetric,
                 alpha_grid=eff_grid,
                 return_stats=return_stats,
+                scale_restore=eff_restore_mode,
+                scale_restore_beta=eff_restore_beta if eff_restore_mode != "none" else None,
+                restore_hessian=eff_hessian,
+                damp_ratio=damp_ratio,
+                proj_name=proj_name,
+                proj_kind=proj_kind,
+                swiglu_beta_cap=swiglu_beta_cap,
             )
             if return_stats:
                 c_p, s_p, st = res  # type: ignore[misc]
@@ -1473,6 +2276,24 @@ def quantize_e8_layer_weights(
         compand_mode=eff_compand,
     )
     mx.eval(codes, scales)  # guard: allow-eval
+    if eff_restore_mode != "none":
+        w_orig_f64 = _e8_mx_or_np_to_f64(w_mx) if apply_fwht else w_np.astype(np.float64)
+        s_restored = _apply_e8_scale_restore_np(
+            w_orig_f64,
+            np.asarray(codes, dtype=np.uint32),
+            np.asarray(scales, dtype=np.float16),
+            bits=bits,
+            symmetric=symmetric,
+            compand_mode=eff_compand,
+            eff_mode=eff_restore_mode,
+            eff_beta=eff_restore_beta,
+            apply_fwht=apply_fwht,
+            w_dom=w_np.astype(np.float64),
+            hessian=eff_hessian,
+            damp_ratio=damp_ratio,
+        )
+        scales = mx.array(s_restored, dtype=mx.float16)
+        mx.eval(scales)  # guard: allow-eval
     t2 = time.perf_counter()
     if not return_stats:
         return codes, scales
@@ -1988,6 +2809,7 @@ def gather_qmm_e8(
         )
 
     if not _metal_active():
+        trace_dispatch(codes, "e8", "cpu", "gather")
         out_flat = _gather_qmm_e8_cpu(
             x_2d,
             codes,
@@ -2007,6 +2829,7 @@ def gather_qmm_e8(
 
     params = _get_u32_params(n_dim, k_dim, m_tasks)
     kern = _get_e8_decode_kernel(bits, k_lanes, symmetric, compand_mode)
+    trace_dispatch(codes, "e8", "metal", "direct")
     (out_flat,) = kern(
         inputs=[x_2d, codes, scales, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
@@ -2446,6 +3269,7 @@ def gather_qmm_e8_cl1152(
         )
 
     if not _metal_active():
+        trace_dispatch(cl_fused, "e8", "cpu", "gather")
         out_flat = _gather_qmm_e8_cl1152_cpu(
             x_2d,
             cl_fused,
@@ -2465,6 +3289,7 @@ def gather_qmm_e8_cl1152(
 
     params = _get_u32_params(n_dim, k_dim, m_tasks)
     kern = _get_e8_2b_cl1152_kernel(k_lanes, symmetric, compand_mode)
+    trace_dispatch(cl_fused, "e8", "metal", "direct")
     (out_flat,) = kern(
         inputs=[x_2d, cl_fused, lhs_flat, rhs_flat, params],
         template=[("T", x_2d.dtype)],
@@ -2483,9 +3308,26 @@ def gather_qmm_e8_cl1152(
 _TILE_BUILDER_HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;
+
+template <typename PtrT>
+inline uint upper_bound_u32(PtrT arr, uint n, uint target) {
+    uint lo = 0u;
+    uint hi = n;
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1u);
+        if (arr[mid] <= target) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
 """
 
 _TILE_BUILDER_KERNELS: dict[int, Any] = {}
+_TILE_BUILDER_COUNT_MT_KERNEL: Any = None
+_TILE_BUILDER_EMIT_MT_KERNEL: Any = None
 
 
 def _get_tile_builder_kernel(e_cap: int) -> Any:
@@ -2503,25 +3345,20 @@ uint tid = thread_index_in_threadgroup;
 uint sg = simdgroup_index_in_threadgroup;
 uint lane = thread_index_in_simdgroup;
 
-threadgroup uint starts[256];
-threadgroup uint ends[256];
+threadgroup uint tg_st[256];
+threadgroup uint tg_en[256];
+threadgroup uint tg_prefix[256];
 threadgroup uint sg_totals[8];
 
-starts[tid] = 0u;
-ends[tid] = 0u;
+uint e_cnt = min(E_NUM, 256u);
+uint en = (tid < e_cnt) ? upper_bound_u32(rhs, M, tid) : M;
+tg_en[tid] = en;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (uint i = tid; i < M; i += 256u) {
-    uint e = rhs[i];
-    if (i == 0u || e != rhs[i - 1u]) starts[e] = i;
-    if (i + 1u == M || e != rhs[i + 1u]) ends[e] = i + 1u;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-
-uint st = starts[tid];
-uint en = ends[tid];
-uint tot = (tid < E_NUM && en > st) ? (en - st) : 0u;
+uint st = (tid == 0u) ? 0u : ((tid < e_cnt) ? tg_en[tid - 1u] : M);
+uint tot = (tid < e_cnt && en > st) ? (en - st) : 0u;
 uint nt = (tot > 0u) ? ((tot + B_TILE - 1u) / B_TILE) : 0u;
+tg_st[tid] = st;
 
 uint nt_sg = simd_prefix_exclusive_sum(nt);
 if (lane == 31u) sg_totals[sg] = nt_sg + nt;
@@ -2534,21 +3371,29 @@ if (sg == 0u) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 uint base = sg_totals[sg] + nt_sg;
-for (uint t = 0u; t < nt; ++t) {
-    uint off = t * B_TILE;
-    uint cnt = min(B_TILE, tot - off);
-    uint ti = (base + t) * 3u;
-    tile_meta[ti + 0u] = tid;
-    tile_meta[ti + 1u] = st + off;
-    tile_meta[ti + 2u] = cnt;
+tg_prefix[tid] = base + nt;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint total_tiles = (e_cnt > 0u) ? tg_prefix[e_cnt - 1u] : 0u;
+if (tid == 0u) {
+    tile_count[0] = total_tiles;
 }
-if (tid == 255u) {
-    tile_count[0] = base + nt;
+for (uint t_loc = tid; t_loc < total_tiles; t_loc += 256u) {
+    uint le = upper_bound_u32(tg_prefix, e_cnt, t_loc);
+    uint e_base_t = (le == 0u) ? 0u : tg_prefix[le - 1u];
+    uint t_in_e = t_loc - e_base_t;
+    uint e_st = tg_st[le];
+    uint e_tot = tg_en[le] - e_st;
+    uint off = t_in_e * B_TILE;
+    uint cnt = min(B_TILE, e_tot - off);
+    uint ti = t_loc * 3u;
+    tile_meta[ti + 0u] = le;
+    tile_meta[ti + 1u] = e_st + off;
+    tile_meta[ti + 2u] = cnt;
 }
 """
     else:
-        src = f"""
-constexpr uint E_CAP = {e_cap}u;
+        src = r"""
 uint M = params[0];
 uint E_NUM = params[1];
 uint B_TILE = params[2];
@@ -2557,61 +3402,67 @@ uint tid = thread_index_in_threadgroup;
 uint sg = simdgroup_index_in_threadgroup;
 uint lane = thread_index_in_simdgroup;
 
-threadgroup uint starts[E_CAP];
-threadgroup uint ends[E_CAP];
+threadgroup uint tg_st[256];
+threadgroup uint tg_en[256];
+threadgroup uint tg_prefix[256];
 threadgroup uint sg_totals[8];
 threadgroup uint chunk_offset;
 
-for (uint e = tid; e < E_CAP; e += 256u) {{
-    starts[e] = 0u;
-    ends[e] = 0u;
-}}
 if (tid == 0u) chunk_offset = 0u;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (uint i = tid; i < M; i += 256u) {{
-    uint e = rhs[i];
-    if (i == 0u || e != rhs[i - 1u]) starts[e] = i;
-    if (i + 1u == M || e != rhs[i + 1u]) ends[e] = i + 1u;
-}}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-
-for (uint e_base = 0u; e_base < E_NUM; e_base += 256u) {{
+for (uint e_base = 0u; e_base < E_NUM; e_base += 256u) {
+    uint e_cnt = min(256u, E_NUM - e_base);
     uint e = e_base + tid;
-    uint st = (e < E_NUM) ? starts[e] : 0u;
-    uint en = (e < E_NUM) ? ends[e] : 0u;
-    uint tot = (e < E_NUM && en > st) ? (en - st) : 0u;
+    uint en = (tid < e_cnt) ? upper_bound_u32(rhs, M, e) : M;
+    tg_en[tid] = en;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint st = (tid == 0u)
+        ? ((e_base == 0u) ? 0u : upper_bound_u32(rhs, M, e_base - 1u))
+        : ((tid < e_cnt) ? tg_en[tid - 1u] : M);
+    uint tot = (tid < e_cnt && en > st) ? (en - st) : 0u;
     uint nt = (tot > 0u) ? ((tot + B_TILE - 1u) / B_TILE) : 0u;
+    tg_st[tid] = st;
 
     uint nt_sg = simd_prefix_exclusive_sum(nt);
     if (lane == 31u) sg_totals[sg] = nt_sg + nt;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {{
+    if (sg == 0u) {
         uint v = (lane < 8u) ? sg_totals[lane] : 0u;
         uint p = simd_prefix_exclusive_sum(v);
         if (lane < 8u) sg_totals[lane] = p;
-    }}
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint base = sg_totals[sg] + nt_sg;
+    tg_prefix[tid] = base + nt;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint running = chunk_offset;
-    uint base = running + sg_totals[sg] + nt_sg;
-    for (uint t = 0u; t < nt; ++t) {{
-        uint off = t * B_TILE;
-        uint cnt = min(B_TILE, tot - off);
-        uint ti = (base + t) * 3u;
-        tile_meta[ti + 0u] = e;
-        tile_meta[ti + 1u] = st + off;
+    uint chunk_tiles = tg_prefix[e_cnt - 1u];
+    for (uint t_loc = tid; t_loc < chunk_tiles; t_loc += 256u) {
+        uint le = upper_bound_u32(tg_prefix, e_cnt, t_loc);
+        uint e_base_t = (le == 0u) ? 0u : tg_prefix[le - 1u];
+        uint t_in_e = t_loc - e_base_t;
+        uint e_st = tg_st[le];
+        uint e_tot = tg_en[le] - e_st;
+        uint off = t_in_e * B_TILE;
+        uint cnt = min(B_TILE, e_tot - off);
+        uint ti = (running + t_loc) * 3u;
+        tile_meta[ti + 0u] = e_base + le;
+        tile_meta[ti + 1u] = e_st + off;
         tile_meta[ti + 2u] = cnt;
-    }}
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 255u) {{
-        chunk_offset = base + nt;
-    }}
+    if (tid == 0u) {
+        chunk_offset = running + chunk_tiles;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-}}
-if (tid == 0u) {{
+}
+if (tid == 0u) {
     tile_count[0] = chunk_offset;
-}}
+}
 """
     kern = mx.fast.metal_kernel(
         name=f"e8_sorted_tiles_cap{e_cap}",
@@ -2625,15 +3476,155 @@ if (tid == 0u) {{
     return kern
 
 
+def _get_tile_builder_count_mt_kernel() -> Any:
+    """Multi-TG Pass 1: count tiles per 256-expert block via O(log M) `upper_bound` (unbounded E)."""
+    global _TILE_BUILDER_COUNT_MT_KERNEL
+    if _TILE_BUILDER_COUNT_MT_KERNEL is not None:
+        return _TILE_BUILDER_COUNT_MT_KERNEL
+    src = r"""
+uint M = params[0];
+uint E_NUM = params[1];
+uint B_TILE = params[2];
+
+uint tg_id = threadgroup_position_in_grid.x;
+uint tid = thread_index_in_threadgroup;
+uint sg = simdgroup_index_in_threadgroup;
+uint lane = thread_index_in_simdgroup;
+
+uint e_base = tg_id * 256u;
+if (e_base >= E_NUM) return;
+uint e_cnt = min(256u, E_NUM - e_base);
+
+threadgroup uint tg_en[256];
+threadgroup uint sg_totals[8];
+
+uint e = e_base + tid;
+uint en = (tid < e_cnt) ? upper_bound_u32(rhs, M, e) : M;
+tg_en[tid] = en;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint st = (tid == 0u)
+    ? ((e_base == 0u) ? 0u : upper_bound_u32(rhs, M, e_base - 1u))
+    : ((tid < e_cnt) ? tg_en[tid - 1u] : M);
+uint tot = (tid < e_cnt && en > st) ? (en - st) : 0u;
+uint nt = (tot > 0u) ? ((tot + B_TILE - 1u) / B_TILE) : 0u;
+
+uint nt_sg = simd_prefix_exclusive_sum(nt);
+if (lane == 31u) sg_totals[sg] = nt_sg + nt;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u) {
+    uint v = (lane < 8u) ? sg_totals[lane] : 0u;
+    uint p = simd_prefix_exclusive_sum(v);
+    if (lane < 8u) sg_totals[lane] = p;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (tid == 255u) {
+    tile_count[tg_id] = sg_totals[sg] + nt_sg + nt;
+}
+"""
+    _TILE_BUILDER_COUNT_MT_KERNEL = mx.fast.metal_kernel(
+        name="e8_sorted_tiles_count_mt",
+        input_names=["rhs", "params"],
+        output_names=["tile_count"],
+        source=src,
+        header=_TILE_BUILDER_HEADER,
+        ensure_row_contiguous=True,
+    )
+    return _TILE_BUILDER_COUNT_MT_KERNEL
+
+
+def _get_tile_builder_emit_mt_kernel() -> Any:
+    """Multi-TG Pass 2: coalesced emission of `(expert_e, tile_start, tile_len)` tiles (unbounded E)."""
+    global _TILE_BUILDER_EMIT_MT_KERNEL
+    if _TILE_BUILDER_EMIT_MT_KERNEL is not None:
+        return _TILE_BUILDER_EMIT_MT_KERNEL
+    src = r"""
+uint M = params[0];
+uint E_NUM = params[1];
+uint B_TILE = params[2];
+
+uint tg_id = threadgroup_position_in_grid.x;
+uint tid = thread_index_in_threadgroup;
+uint sg = simdgroup_index_in_threadgroup;
+uint lane = thread_index_in_simdgroup;
+
+uint e_base = tg_id * 256u;
+if (e_base >= E_NUM) return;
+uint e_cnt = min(256u, E_NUM - e_base);
+
+threadgroup uint tg_st[256];
+threadgroup uint tg_en[256];
+threadgroup uint tg_prefix[256];
+threadgroup uint sg_totals[8];
+
+uint e = e_base + tid;
+uint en = (tid < e_cnt) ? upper_bound_u32(rhs, M, e) : M;
+tg_en[tid] = en;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint st = (tid == 0u)
+    ? ((e_base == 0u) ? 0u : upper_bound_u32(rhs, M, e_base - 1u))
+    : ((tid < e_cnt) ? tg_en[tid - 1u] : M);
+uint tot = (tid < e_cnt && en > st) ? (en - st) : 0u;
+uint nt = (tot > 0u) ? ((tot + B_TILE - 1u) / B_TILE) : 0u;
+tg_st[tid] = st;
+
+uint nt_sg = simd_prefix_exclusive_sum(nt);
+if (lane == 31u) sg_totals[sg] = nt_sg + nt;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u) {
+    uint v = (lane < 8u) ? sg_totals[lane] : 0u;
+    uint p = simd_prefix_exclusive_sum(v);
+    if (lane < 8u) sg_totals[lane] = p;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint base = sg_totals[sg] + nt_sg;
+tg_prefix[tid] = base + nt;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint block_base = tile_offsets[tg_id];
+uint tg_tiles = tg_prefix[e_cnt - 1u];
+for (uint t_loc = tid; t_loc < tg_tiles; t_loc += 256u) {
+    uint le = upper_bound_u32(tg_prefix, e_cnt, t_loc);
+    uint e_base_t = (le == 0u) ? 0u : tg_prefix[le - 1u];
+    uint t_in_e = t_loc - e_base_t;
+    uint e_st = tg_st[le];
+    uint e_tot = tg_en[le] - e_st;
+    uint off = t_in_e * B_TILE;
+    uint cnt = min(B_TILE, e_tot - off);
+    uint ti = (block_base + t_loc) * 3u;
+    tile_meta[ti + 0u] = e_base + le;
+    tile_meta[ti + 1u] = e_st + off;
+    tile_meta[ti + 2u] = cnt;
+}
+"""
+    _TILE_BUILDER_EMIT_MT_KERNEL = mx.fast.metal_kernel(
+        name="e8_sorted_tiles_emit_mt",
+        input_names=["rhs", "tile_offsets", "params"],
+        output_names=["tile_meta"],
+        source=src,
+        header=_TILE_BUILDER_HEADER,
+        ensure_row_contiguous=True,
+    )
+    return _TILE_BUILDER_EMIT_MT_KERNEL
+
+
 def e8_build_sorted_tiles(
     rhs_sorted: mx.array,
     *,
     num_experts: int,
     b_tile: int,
 ) -> tuple[mx.array, mx.array, int]:
-    """Build GPU ``(expert_e, tile_start, tile_len)`` tiles from sorted ``rhs_sorted`` (zero host sync)."""
-    if num_experts <= 0 or num_experts > 1024:
-        raise ValueError(f"num_experts must be in 1..1024, got {num_experts}")
+    """Build GPU ``(expert_e, tile_start, tile_len)`` tiles from sorted ``rhs_sorted`` (zero host sync).
+
+    Uses O(log M) ``upper_bound`` binary search + coalesced tile emission without any ``E <= 1024`` cap:
+      - ``num_experts <= 256``: single-launch 256-thread TG kernel.
+      - ``num_experts > 256``: 2-pass multi-TG kernel (``ceil(E / 256)`` parallel TGs).
+    """
+    if num_experts <= 0:
+        raise ValueError(f"num_experts must be positive, got {num_experts}")
     if b_tile <= 0:
         raise ValueError(f"b_tile must be positive, got {b_tile}")
     m_tasks = int(rhs_sorted.size)
@@ -2651,9 +3642,10 @@ def e8_build_sorted_tiles(
             j = i + 1
             while j < m_tasks and int(rhs_np[j]) == e:
                 j += 1
-            tot = j - i
-            for off in range(0, tot, b_tile):
-                rows.append((e, i + off, min(b_tile, tot - off)))
+            if 0 <= e < num_experts:
+                tot = j - i
+                for off in range(0, tot, b_tile):
+                    rows.append((e, i + off, min(b_tile, tot - off)))
             i = j
         meta = np.zeros((max_tiles, 3), dtype=np.uint32)
         if rows:
@@ -2664,15 +3656,36 @@ def e8_build_sorted_tiles(
             max_tiles,
         )
 
-    e_cap = 256 if num_experts <= 256 else 1024
     params = _get_u32_params(m_tasks, num_experts, b_tile)
-    kern = _get_tile_builder_kernel(e_cap)
-    tile_meta, tile_count = kern(
+    if num_experts <= 256:
+        kern = _get_tile_builder_kernel(256)
+        tile_meta, tile_count = kern(
+            inputs=[rhs_sorted, params],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(max_tiles, 3), (1,)],
+            output_dtypes=[mx.uint32, mx.uint32],
+        )
+        return tile_meta, tile_count, max_tiles
+
+    n_tg = (num_experts + 255) // 256
+    count_kern = _get_tile_builder_count_mt_kernel()
+    (block_totals,) = count_kern(
         inputs=[rhs_sorted, params],
-        grid=(256, 1, 1),
+        grid=(n_tg * 256, 1, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(max_tiles, 3), (1,)],
-        output_dtypes=[mx.uint32, mx.uint32],
+        output_shapes=[(n_tg,)],
+        output_dtypes=[mx.uint32],
+    )
+    tile_offsets = mx.cumsum(block_totals, inclusive=False).astype(mx.uint32)
+    tile_count = (tile_offsets[-1:] + block_totals[-1:]).astype(mx.uint32)
+    emit_kern = _get_tile_builder_emit_mt_kernel()
+    (tile_meta,) = emit_kern(
+        inputs=[rhs_sorted, tile_offsets, params],
+        grid=(n_tg * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(max_tiles, 3)],
+        output_dtypes=[mx.uint32],
     )
     return tile_meta, tile_count, max_tiles
 
@@ -3010,6 +4023,51 @@ inline void nax_frag_store_dev_safe(
     }
 }
 
+template <typename OutT>
+inline void nax_frag_store_dev_scattered(
+    const thread metal::vec<float, 8>& src,
+    device OutT* out_col_base,
+    int ld,
+    const threadgroup uint* dst_rows_sg,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r,
+    short lim_c
+) {
+    const short c0 = sc.x + off_c;
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {
+        device OutT* p0 = out_col_base + (size_t)dst_rows_sg[r0] * ld + c0;
+        if (c0 + 4 <= lim_c) {
+            E8_NAX_UNROLL
+            for (short j = 0; j < 4; ++j) {
+                p0[j] = static_cast<OutT>(src[j]);
+            }
+        } else {
+            E8_NAX_UNROLL
+            for (short j = 0; j < 4; ++j) {
+                if (c0 + j < lim_c) p0[j] = static_cast<OutT>(src[j]);
+            }
+        }
+    }
+    if (r1 < lim_r) {
+        device OutT* p1 = out_col_base + (size_t)dst_rows_sg[r1] * ld + c0;
+        if (c0 + 4 <= lim_c) {
+            E8_NAX_UNROLL
+            for (short j = 0; j < 4; ++j) {
+                p1[j] = static_cast<OutT>(src[4 + j]);
+            }
+        } else {
+            E8_NAX_UNROLL
+            for (short j = 0; j < 4; ++j) {
+                if (c0 + j < lim_c) p1[j] = static_cast<OutT>(src[4 + j]);
+            }
+        }
+    }
+}
+
 template <typename AType, typename BType, bool RELAXED = true>
 inline void nax_mma_16x32x16(
     thread metal::vec<float, 8>& Cn0,
@@ -3049,6 +4107,104 @@ inline void nax_mma_16x32x16(
         Cn0[i] = ct_c[i];
         Cn1[i] = ct_c[8 + i];
     }
+}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT>
+inline auto e8_mpp_make_dest(
+    const device OpT* x,
+    threadgroup OpT* /*Xs_unused*/,
+    threadgroup OpT* Ws,
+    int K,
+    int M,
+    uint t_start,
+    thread MMT& mm
+) {
+    auto tX_dev = tensor<device OpT, dextents<int, 2>, tensor_inline>(
+        const_cast<device OpT*>(x), dextents<int, 2>{K, M}, array<int, 2>{1, K}
+    );
+    auto tX_s = tX_dev.template slice<64, BM>(0, int(t_start));
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{64, BN}, array<int, 2>{1, BK_PAD}
+    );
+    return mm.template get_destination_cooperative_tensor<decltype(tX_s), decltype(tW), float>();
+}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT>
+inline auto e8_mpp_make_dest(
+    const constant OpT* /*x*/,
+    threadgroup OpT* Xs,
+    threadgroup OpT* Ws,
+    int /*K*/,
+    int /*M*/,
+    uint /*t_start*/,
+    thread MMT& mm
+) {
+    auto tX_tg = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Xs, dextents<int, 2>{64, BM}, array<int, 2>{1, 64}
+    );
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{64, BN}, array<int, 2>{1, BK_PAD}
+    );
+    return mm.template get_destination_cooperative_tensor<decltype(tX_tg), decltype(tW), float>();
+}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT, typename CoopT>
+inline void e8_mpp_run_k_step(
+    const device OpT* x,
+    threadgroup OpT* /*Xs_unused*/,
+    threadgroup OpT* Ws,
+    int K,
+    int M,
+    uint k_off,
+    uint t_start,
+    uint t_len,
+    uint tid,
+    uint threads,
+    thread MMT& mm,
+    thread CoopT& cF
+) {
+    (void)t_len;
+    (void)tid;
+    (void)threads;
+    auto tX_dev = tensor<device OpT, dextents<int, 2>, tensor_inline>(
+        const_cast<device OpT*>(x), dextents<int, 2>{K, M}, array<int, 2>{1, K}
+    );
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{64, BN}, array<int, 2>{1, BK_PAD}
+    );
+    auto tX_k = tX_dev.template slice<64, BM>(int(k_off), int(t_start));
+    mm.run(tX_k, tW, cF);
+}
+
+template <typename OpT, int BM, int BN, int BK_PAD, typename MMT, typename CoopT>
+inline void e8_mpp_run_k_step(
+    const constant OpT* x,
+    threadgroup OpT* Xs,
+    threadgroup OpT* Ws,
+    int K,
+    int M,
+    uint k_off,
+    uint t_start,
+    uint t_len,
+    uint tid,
+    uint threads,
+    thread MMT& mm,
+    thread CoopT& cF
+) {
+    (void)M;
+    for (uint idx = tid; idx < uint(BM * 64); idx += threads) {
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        Xs[idx] = (r < t_len) ? x[(size_t)(t_start + r) * uint(K) + k_off + c] : OpT(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tX_tg = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Xs, dextents<int, 2>{64, BM}, array<int, 2>{1, 64}
+    );
+    auto tW = tensor<threadgroup OpT, dextents<int, 2>, tensor_inline>(
+        Ws, dextents<int, 2>{64, BN}, array<int, 2>{1, BK_PAD}
+    );
+    mm.run(tX_tg, tW, cF);
 }
 """
 
@@ -3367,21 +4523,16 @@ def _build_e8_nax_mpp_source(
     uint num_groups = K >> 6;
 {w_ptr_decl}
     threadgroup {op_t} Ws[BN * {bk_padded}];
+    threadgroup {op_t} Xs[BM * 64];
 
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, 64, false, true, {rel_str}, matmul2d_descriptor::mode::multiply_accumulate
     );
     matmul2d<desc, execution_simdgroups<{num_sgs}>> mm;
 
-    auto tX_dev = tensor<device {op_t}, dextents<int, 2>, tensor_inline>(
-        const_cast<device {op_t}*>(x), dextents<int, 2>{{int(K), int(M)}}, array<int, 2>{{1, int(K)}}
+    auto cF = e8_mpp_make_dest<{op_t}, BM, BN, {bk_padded}>(
+        x, Xs, Ws, int(K), int(M), t_start, mm
     );
-    auto tX_sample = tX_dev.slice<64, BM>(0, int(t_start));
-    auto tW = tensor<threadgroup {op_t}, dextents<int, 2>, tensor_inline>(
-        Ws, dextents<int, 2>{{64, BN}}, array<int, 2>{{1, {bk_padded}}}
-    );
-
-    auto cF = mm.get_destination_cooperative_tensor<decltype(tX_sample), decltype(tW), float>();
     const uint16_t CAP = cF.get_capacity();
     E8_NAX_UNROLL
     for (uint16_t i = 0; i < CAP; ++i) {{
@@ -3394,8 +4545,9 @@ def _build_e8_nax_mpp_source(
 {w_body}
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tX_k = tX_dev.slice<64, BM>(int(k_off), int(t_start));
-        mm.run(tX_k, tW, cF);
+        e8_mpp_run_k_step<{op_t}, BM, BN, {bk_padded}>(
+            x, Xs, Ws, int(K), int(M), k_off, t_start, t_len, tid, {threads}u, mm, cF
+        );
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
 
@@ -3473,11 +4625,14 @@ def _build_e8_naxtile_source(
     compand_mode: str = "none",
     relaxed: bool = True,
     bk_padded: int = E8_NAX_BK_PADDED,
+    use_out_scatter: bool = False,
 ) -> tuple[str, list[str], str]:
     """Build Arm 2 zero-``tg_x`` scalar-register-unrolled ``16x32x16`` ``NAXTile`` MSL."""
     _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
     if mode_kind not in ("dense", "grouped"):
         raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'dense' or 'grouped'")
+    if mode_kind == "dense" and use_out_scatter:
+        raise ValueError("use_out_scatter=True is only valid for mode_kind='grouped'")
     if bm % (wm * 16) != 0 or bn % (wn * 16) != 0:
         raise ValueError(f"Invalid NAXTile ({bm}, {bn}) for WM={wm}, WN={wn}")
     if sk not in (16, 32):
@@ -3534,6 +4689,8 @@ def _build_e8_naxtile_source(
             tok_decl = ""
             use_gather = False
         extra_inputs = ["lhs_indices", "tile_meta", "tile_count"]
+        if use_out_scatter:
+            extra_inputs.append("inds")
         use_exp_offset = True
 
     w_ptr_decl, w_setup, w_body, w_inputs, kname_mid = _emit_e8_nax_weight_loader(
@@ -3589,16 +4746,41 @@ def _build_e8_naxtile_source(
         for nn in range(0, tn, 2)
         for kk in range(tk)
     )
-    store_aligned = "\n".join(
-        f"            nax_frag_store_dev_aligned<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, {mm * 16}, {nn * 16});"
-        for mm in range(tm)
-        for nn in range(tn)
-    )
-    store_safe = "\n".join(
-        f"            nax_frag_store_dev_safe<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, {mm * 16}, {nn * 16}, sgp_sm, sgp_sn);"
-        for mm in range(tm)
-        for nn in range(tn)
-    )
+    if use_out_scatter:
+        store_scattered = "\n".join(
+            f"        nax_frag_store_dev_scattered<OutT>(d_{mm}_{nn}, y_col_sg, int(N), tg_out_rows + tm, sc_coord, {mm * 16}, {nn * 16}, sgp_sm, sgp_sn);"
+            for mm in range(tm)
+            for nn in range(tn)
+        )
+        epilogue_code = f"""    threadgroup uint tg_out_rows[BM];
+    for (uint ti_o = tid; ti_o < (uint)BM; ti_o += {threads}u) {{
+        tg_out_rows[ti_o] = (ti_o < t_len) ? inds[t_start + ti_o] : 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_active) {{
+        device OutT* y_col_sg = out + (n_base + uint(tn));
+{store_scattered}
+    }}"""
+    else:
+        store_aligned = "\n".join(
+            f"            nax_frag_store_dev_aligned<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, {mm * 16}, {nn * 16});"
+            for mm in range(tm)
+            for nn in range(tn)
+        )
+        store_safe = "\n".join(
+            f"            nax_frag_store_dev_safe<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, {mm * 16}, {nn * 16}, sgp_sm, sgp_sn);"
+            for mm in range(tm)
+            for nn in range(tn)
+        )
+        epilogue_code = f"""    if (sg_active) {{
+        device OutT* y_sg = out + (size_t)(t_start + uint(tm)) * N + (n_base + uint(tn));
+        if (sg_aligned_m && sg_aligned_n) {{
+{store_aligned}
+        }} else {{
+{store_safe}
+        }}
+    }}"""
 
     def _emit_k_loop(a_load_code: str, guard_active: bool) -> str:
         if guard_active:
@@ -3643,9 +4825,10 @@ def _build_e8_naxtile_source(
     dtag = _dtype_tag(dtype)
     sym_tag = "sym" if symmetric else "raw"
     cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
+    scat_suffix = "_scat" if use_out_scatter else ""
     kname = (
         f"e8_naxtile_{mode_kind}_{kname_mid}bm{bm}_bn{bn}_w{wm}x{wn}_sk{sk}_b{bits}_{sym_tag}"
-        f"_rel{int(relaxed)}_pad{bk_padded}_lhs{int(use_explicit_lhs)}_{dtag}{cmp_suffix}"
+        f"_rel{int(relaxed)}_pad{bk_padded}_lhs{int(use_explicit_lhs)}_{dtag}{cmp_suffix}{scat_suffix}"
     )
 
     src = f"""
@@ -3682,6 +4865,8 @@ def _build_e8_naxtile_source(
     const bool sg_aligned_m = (sgp_sm == SM);
     const bool sg_aligned_n = (sgp_sn == SN);
     const short2 sc_coord = nax_get_coord(simd_lid);
+    (void)sg_aligned_m;
+    (void)sg_aligned_n;
 
     auto x_sg = x + (size_t)(t_start + uint(tm)) * K;
     (void)x_sg;
@@ -3690,14 +4875,7 @@ def _build_e8_naxtile_source(
 {w_setup}
 {k_loop_dispatch}
 
-    if (sg_active) {{
-        device OutT* y_sg = out + (size_t)(t_start + uint(tm)) * N + (n_base + uint(tn));
-        if (sg_aligned_m && sg_aligned_n) {{
-{store_aligned}
-        }} else {{
-{store_safe}
-        }}
-    }}
+{epilogue_code}
 """
     return src, input_names, kname
 
@@ -3718,6 +4896,7 @@ def _get_e8_naxtile_kernel(
     compand_mode: str = "none",
     relaxed: bool = True,
     bk_padded: int = E8_NAX_BK_PADDED,
+    use_out_scatter: bool = False,
 ) -> Any:
     dtag = _dtype_tag(dtype)
     key = (
@@ -3735,6 +4914,7 @@ def _get_e8_naxtile_kernel(
         compand_mode,
         relaxed,
         bk_padded,
+        use_out_scatter,
     )
     kern = _NAX_TILE_KERNEL_CACHE.get(key)
     if kern is not None:
@@ -3754,6 +4934,7 @@ def _get_e8_naxtile_kernel(
         compand_mode=compand_mode,
         relaxed=relaxed,
         bk_padded=bk_padded,
+        use_out_scatter=use_out_scatter,
     )
     kern = mx.fast.metal_kernel(
         name=kname,
@@ -3777,6 +4958,7 @@ def _get_nax_grouped_kernel(
     *,
     cl1152: bool = False,
     compand_mode: str = "none",
+    use_out_scatter: bool = False,
 ) -> Any:
     """Return cached zero-``tg_x`` Apple10 NAXTile grouped kernel for tile ``(bm, bn)``."""
     if bm not in (16, 32, 64, 128) or bn != 64:
@@ -3799,6 +4981,7 @@ def _get_nax_grouped_kernel(
         compand_mode=compand_mode,
         relaxed=plan.relaxed,
         bk_padded=plan.bk_padded,
+        use_out_scatter=use_out_scatter,
     )
 
 
@@ -3920,9 +5103,74 @@ inline void decode_e8_24b_fma(
     dst[6] = fma(float((code >> 18) & 7u), sc, bias);
     dst[7] = fma(float((((code >> 21) & 3u) << 1) | p7), sc, bias);
 }
+
+inline void mma_load_x8_to_tg(const device half* xp, threadgroup float* dx) {
+    uint4 raw = *reinterpret_cast<const device uint4*>(xp);
+    const thread half* vx = reinterpret_cast<const thread half*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+    dx[4] = float(vx[4]); dx[5] = float(vx[5]); dx[6] = float(vx[6]); dx[7] = float(vx[7]);
+}
+
+inline void mma_load_x8_to_tg(const constant half* xp, threadgroup float* dx) {
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+    dx[4] = float(xp[4]); dx[5] = float(xp[5]); dx[6] = float(xp[6]); dx[7] = float(xp[7]);
+}
+
+inline void mma_load_x8_to_tg(const device bfloat16_t* xp, threadgroup float* dx) {
+    uint4 raw = *reinterpret_cast<const device uint4*>(xp);
+    const thread bfloat16_t* vx = reinterpret_cast<const thread bfloat16_t*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+    dx[4] = float(vx[4]); dx[5] = float(vx[5]); dx[6] = float(vx[6]); dx[7] = float(vx[7]);
+}
+
+inline void mma_load_x8_to_tg(const constant bfloat16_t* xp, threadgroup float* dx) {
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+    dx[4] = float(xp[4]); dx[5] = float(xp[5]); dx[6] = float(xp[6]); dx[7] = float(xp[7]);
+}
+
+inline void mma_load_x8_to_tg(const device float* xp, threadgroup float* dx) {
+    const device float4* xq = reinterpret_cast<const device float4*>(xp);
+    float4 v0 = xq[0], v1 = xq[1];
+    dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
+    dx[4] = v1.x; dx[5] = v1.y; dx[6] = v1.z; dx[7] = v1.w;
+}
+
+inline void mma_load_x8_to_tg(const constant float* xp, threadgroup float* dx) {
+    dx[0] = xp[0]; dx[1] = xp[1]; dx[2] = xp[2]; dx[3] = xp[3];
+    dx[4] = xp[4]; dx[5] = xp[5]; dx[6] = xp[6]; dx[7] = xp[7];
+}
+
+inline void mma_load_x4_to_tg(const device half* xp, threadgroup float* dx) {
+    uint2 raw = *reinterpret_cast<const device uint2*>(xp);
+    const thread half* vx = reinterpret_cast<const thread half*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+}
+
+inline void mma_load_x4_to_tg(const constant half* xp, threadgroup float* dx) {
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+}
+
+inline void mma_load_x4_to_tg(const device bfloat16_t* xp, threadgroup float* dx) {
+    uint2 raw = *reinterpret_cast<const device uint2*>(xp);
+    const thread bfloat16_t* vx = reinterpret_cast<const thread bfloat16_t*>(&raw);
+    dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
+}
+
+inline void mma_load_x4_to_tg(const constant bfloat16_t* xp, threadgroup float* dx) {
+    dx[0] = float(xp[0]); dx[1] = float(xp[1]); dx[2] = float(xp[2]); dx[3] = float(xp[3]);
+}
+
+inline void mma_load_x4_to_tg(const device float* xp, threadgroup float* dx) {
+    float4 v0 = *reinterpret_cast<const device float4*>(xp);
+    dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
+}
+
+inline void mma_load_x4_to_tg(const constant float* xp, threadgroup float* dx) {
+    dx[0] = xp[0]; dx[1] = xp[1]; dx[2] = xp[2]; dx[3] = xp[3];
+}
 """
 
-_MMA_KERNEL_CACHE: dict[tuple[int, int, int, bool, str, bool, bool, str], Any] = {}
+_MMA_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
 def _get_mma_grouped_kernel(
@@ -3935,10 +5183,16 @@ def _get_mma_grouped_kernel(
     *,
     cl1152: bool = False,
     compand_mode: str = "none",
+    mode_kind: str = "grouped",
+    use_out_scatter: bool = False,
 ) -> Any:
     _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    if mode_kind not in ("grouped", "dense"):
+        raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'grouped' or 'dense'")
+    eff_lhs = False if mode_kind == "dense" else bool(use_explicit_lhs)
+    eff_scat = False if mode_kind == "dense" else bool(use_out_scatter)
     dtag = _dtype_tag(dtype)
-    key = (bm, bn, bits, symmetric, dtag, use_explicit_lhs, cl1152, compand_mode)
+    key = (mode_kind, bm, bn, bits, symmetric, dtag, eff_lhs, cl1152, compand_mode, eff_scat)
     kern = _MMA_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -3963,51 +5217,21 @@ def _get_mma_grouped_kernel(
     x_chunk = 32 // x_t_per_row
     x_rows_per_pass = n_threads // x_t_per_row
 
-    if dtype in (mx.float16, mx.bfloat16):
-        if x_chunk == 8:
-            x_load_body = f"""
-                const device uint4* xq = reinterpret_cast<const device uint4*>(xp);
-                uint4 raw = xq[0];
-                const thread {t_metal}* vx = reinterpret_cast<const thread {t_metal}*>(&raw);
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
-                dx[4] = float(vx[4]); dx[5] = float(vx[5]); dx[6] = float(vx[6]); dx[7] = float(vx[7]);
-"""
-        else:
-            x_load_body = f"""
-                const device uint2* xq = reinterpret_cast<const device uint2*>(xp);
-                uint2 raw = xq[0];
-                const thread {t_metal}* vx = reinterpret_cast<const thread {t_metal}*>(&raw);
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = float(vx[0]); dx[1] = float(vx[1]); dx[2] = float(vx[2]); dx[3] = float(vx[3]);
-"""
+    if x_chunk == 8:
+        x_load_body = "                mma_load_x8_to_tg(xp, &sh.mat.x[m][x_col0]);"
     else:
-        if x_chunk == 8:
-            x_load_body = """
-                const device float4* xq = reinterpret_cast<const device float4*>(xp);
-                float4 v0 = xq[0], v1 = xq[1];
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
-                dx[4] = v1.x; dx[5] = v1.y; dx[6] = v1.z; dx[7] = v1.w;
-"""
-        else:
-            x_load_body = """
-                const device float4* xq = reinterpret_cast<const device float4*>(xp);
-                float4 v0 = xq[0];
-                threadgroup float* dx = &sh.mat.x[m][x_col0];
-                dx[0] = v0.x; dx[1] = v0.y; dx[2] = v0.z; dx[3] = v0.w;
-"""
+        x_load_body = "                mma_load_x4_to_tg(xp, &sh.mat.x[m][x_col0]);"
 
     if cl1152:
         w_ptr_setup = """
 uint n_blk4 = (N + 3u) >> 2;
 uint k_tiles = (num_groups + 15u) >> 4;
-const device uint* w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
+auto w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
 """
         w_row_setup = """
 uint row_blk = min(row_g, N - 1u) >> 2;
 uint row_in_blk = row_g & 3u;
-const device uint* row_tile_base = w_exp + (size_t)row_blk * k_tiles * 288u;
+auto row_tile_base = w_exp + (size_t)row_blk * k_tiles * 288u;
 uint c_row_off = (row_in_blk << 6) + w_lane;
 uint s_row_word = 256u + (row_in_blk >> 1);
 bool s_hi = (row_in_blk & 1u) != 0u;
@@ -4015,7 +5239,7 @@ bool s_hi = (row_in_blk & 1u) != 0u;
         g_sc_setup = """
     uint t_idx = g >> 4;
     uint g_in_t = g & 15u;
-    const device uint* tile_base = row_tile_base + (size_t)t_idx * 288u;
+    auto tile_base = row_tile_base + (size_t)t_idx * 288u;
     float sc = 0.0f;
     if (row_valid) {
         half2 sc_pair = as_type<half2>(tile_base[s_row_word + (g_in_t << 1)]);
@@ -4035,7 +5259,7 @@ bool s_hi = (row_in_blk & 1u) != 0u;
             decode_e8_16b_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
             decode_e8_16b_fma(pw >> 16,     sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
 """
-        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        w_inputs = ["cl_fused"]
         kname_mid = "cl1152_"
     elif bits == 3:
         w_ptr_setup = """
@@ -4061,7 +5285,7 @@ size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
             decode_e8_24b_fma(c0, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
             decode_e8_24b_fma(c1, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
 """
-        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        w_inputs = ["codes", "scales"]
         kname_mid = ""
     else:
         w_ptr_setup = """
@@ -4086,10 +5310,44 @@ size_t sc_base = (size_t)exp * ((size_t)N * num_groups);
             decode_e8_16b_fma(pw & 0xFFFFu, sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u]);
             decode_e8_16b_fma(pw >> 16,     sc, SHIFT0, SHIFT1, &sh.mat.w[rn][w_lane * 16u + 8u]);
 """
-        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        w_inputs = ["codes", "scales"]
         kname_mid = ""
 
-    tok_load_expr = "lhs_indices[t_start + tid]" if use_explicit_lhs else "(t_start + tid)"
+    if mode_kind == "dense":
+        tile_header = """
+uint M = params[2];
+uint exp = 0u;
+uint t_start = threadgroup_position_in_grid.y * BM;
+if (t_start >= M) return;
+uint t_len = min(BM, M - t_start);
+"""
+        tok_load_expr = "(t_start + tid)"
+        input_names = ["x", *w_inputs, "params"]
+    else:
+        tile_header = """
+uint tile_idx = threadgroup_position_in_grid.y;
+if (tile_idx >= tile_count[0]) return;
+
+uint ti = tile_idx * 3u;
+uint exp = tile_meta[ti + 0u];
+uint t_start = tile_meta[ti + 1u];
+uint t_len = tile_meta[ti + 2u];
+"""
+        tok_load_expr = "lhs_indices[t_start + tid]" if eff_lhs else "(t_start + tid)"
+        input_names = ["x", *w_inputs, "lhs_indices", "tile_meta", "tile_count"]
+        if eff_scat:
+            input_names.append("inds")
+        input_names.append("params")
+
+    if eff_scat:
+        epi_out_prep = """if (tid < BM) {
+    tg_toks[tid] = (tid < t_len) ? inds[t_start + tid] : 0u;
+}
+"""
+        dst_row_expr = "tg_toks[m]"
+    else:
+        epi_out_prep = ""
+        dst_row_expr = "(t_start + m)"
 
     src = f"""
 constexpr uint BM = {bm}u;
@@ -4103,14 +5361,7 @@ constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
 
 uint N = params[0];
 uint K = params[1];
-uint tile_idx = threadgroup_position_in_grid.y;
-if (tile_idx >= tile_count[0]) return;
-
-uint ti = tile_idx * 3u;
-uint exp = tile_meta[ti + 0u];
-uint t_start = tile_meta[ti + 1u];
-uint t_len = tile_meta[ti + 2u];
-
+{tile_header}
 uint n_base = threadgroup_position_in_grid.x * BN;
 if (n_base >= N) return;
 
@@ -4167,7 +5418,7 @@ for (uint g = 0u; g < num_groups; ++g) {{
 
         for (uint m = x_row0; m < BM; m += {x_rows_per_pass}u) {{
             if (m < t_len) {{
-                const device {t_metal}* xp = x + (size_t)tg_toks[m] * K + k_off + x_col0;
+                auto xp = x + (size_t)tg_toks[m] * K + k_off + x_col0;
                 {x_load_body}
             }} else {{
                 #pragma unroll
@@ -4215,7 +5466,7 @@ for (uint g = 0u; g < num_groups; ++g) {{
     }}
 }}
 
-#pragma unroll
+{epi_out_prep}#pragma unroll
 for (uint im = 0u; im < SG_MT; ++im) {{
     uint rm = sg_m * (SG_MT * 8u) + im * 8u;
     #pragma unroll
@@ -4231,14 +5482,16 @@ for (uint idx = tid; idx < t_len * BN; idx += 128u) {{
     uint col_in_tg = idx - m * BN;
     uint col = n_base + col_in_tg;
     if (col < N) {{
-        out[(size_t)(t_start + m) * N + col] = {t_metal}(sh.out[m][col_in_tg]);
+        out[(size_t){dst_row_expr} * N + col] = {t_metal}(sh.out[m][col_in_tg]);
     }}
 }}
 """
     sym_tag = "sym" if symmetric else "raw"
     cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
+    mode_tag = "dense" if mode_kind == "dense" else "grp"
+    scat_suffix = "_scat" if eff_scat else ""
     kern = mx.fast.metal_kernel(
-        name=f"e8_grp_mma_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(use_explicit_lhs)}{cmp_suffix}",
+        name=f"e8_{mode_tag}_mma_{kname_mid}bm{bm}_bn{bn}_b{bits}_{sym_tag}_{dtag}_lhs{int(eff_lhs)}{cmp_suffix}{scat_suffix}",
         input_names=input_names,
         output_names=["out"],
         source=src,
@@ -4416,7 +5669,7 @@ inline float dot_e8_16b_wc1_c_h4_grp(
 }
 """
 
-_SPARSE_KERNEL_CACHE: dict[tuple[int, int, int, bool, bool, bool, str], Any] = {}
+_SPARSE_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
 def _sparse_grouped_rn(
@@ -4447,6 +5700,7 @@ def _emit_sparse_multi_token_block(
     rn: int = 2,
     guard_m1: bool = False,
     unroll_v: bool = False,
+    use_out_scatter: bool = False,
 ) -> str:
     """Emit unified zero-spill, 0-ULP binary16 `half4` decode-once MSL for `b_tile >= 2`."""
     tok_lines: list[str] = []
@@ -4473,12 +5727,13 @@ def _emit_sparse_multi_token_block(
             for r in range(1, rn)
         ]
         guard_e = "" if (exact_len or m < min_unguarded_epi) else f"if (t_len > {m}u) "
+        y_row_expr = f"inds[t_start + {m}u]" if use_out_scatter else f"(t_start + {m}u)"
         epi_lines.append(
             f"""{guard_e}{{
     float {acc_copy};
     {red}
     if (lane_k == 0u) {{
-        device T* y_ptr = out + (size_t)(t_start + {m}u) * N;
+        device T* y_ptr = out + (size_t){y_row_expr} * N;
 {chr(10).join(store_lines)}
     }}
 }}"""
@@ -4631,14 +5886,20 @@ def _build_sparse_grouped_source(
     *,
     cl1152: bool = False,
     compand_mode: str = "none",
+    mode_kind: str = "grouped",
+    use_out_scatter: bool = False,
 ) -> tuple[str, list[str], str, str]:
-    """Build zero-spill scalar-register MSL source for sparse grouped E8 dispatch."""
+    """Build zero-spill scalar-register MSL source for sparse grouped / dense E8 dispatch."""
     _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
+    if mode_kind not in ("grouped", "dense"):
+        raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'grouped' or 'dense'")
     if b_tile < 1 or b_tile > 4:
         raise ValueError(f"Sparse grouped E8 kernel supports 1 <= b_tile <= 4, got {b_tile}")
     if cl1152 and bits != 2:
         raise ValueError(f"cl1152 layout is only supported for bits=2, got bits={bits}")
 
+    eff_lhs = False if mode_kind == "dense" else bool(use_explicit_lhs)
+    eff_scat = False if mode_kind == "dense" else bool(use_out_scatter)
     rn = _sparse_grouped_rn(b_tile, cl1152=cl1152, compand_mode=compand_mode)
     subs_per_simd = 32 // k_lanes
     k_shift = int(math.log2(k_lanes))
@@ -4657,7 +5918,7 @@ def _build_sparse_grouped_source(
             st >>= 1
         red = "\n        ".join(steps)
 
-    tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
+    tok_m1_expr = "lhs_indices[t_start]" if eff_lhs else "t_start"
 
     if cl1152:
         if rn == 4:
@@ -4726,7 +5987,7 @@ auto rb_base = w_exp + (size_t)tile_rb * k_tiles * 288u;
         acc2 = fma(ga2, s2, acc2);
         acc3 = fma(ga3, s3, acc3);
 """
-        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        w_inputs = ["cl_fused"]
         header_src = _E8_CL1152_HEADER
         kname_mid = "cl1152_"
     elif bits == 2:
@@ -4784,7 +6045,7 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
         }}
         {m1_fmas}
 """
-        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        w_inputs = ["codes", "scales"]
         header_src = _SPARSE_HEADER
         kname_mid = ""
     else:
@@ -4838,9 +6099,33 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
         }}
         {m1_fmas}
 """
-        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
+        w_inputs = ["codes", "scales"]
         header_src = _SPARSE_HEADER
         kname_mid = ""
+
+    if mode_kind == "dense":
+        tile_header = f"""
+uint M = params[2];
+uint exp = 0u;
+uint t_start = threadgroup_position_in_grid.y * {b_tile}u;
+if (t_start >= M) return;
+uint t_len = min({b_tile}u, M - t_start);
+"""
+        input_names = ["x", *w_inputs, "params"]
+    else:
+        tile_header = """
+uint tile_idx = threadgroup_position_in_grid.y;
+if (tile_idx >= tile_count[0]) return;
+
+uint ti = tile_idx * 3u;
+uint exp = tile_meta[ti + 0u];
+uint t_start = tile_meta[ti + 1u];
+uint t_len = tile_meta[ti + 2u];
+"""
+        input_names = ["x", *w_inputs, "lhs_indices", "tile_meta", "tile_count"]
+        if eff_scat:
+            input_names.append("inds")
+        input_names.append("params")
 
     merge_m1_into_bn = b_tile > 2
     compact_h4_m1 = b_tile == 2
@@ -4852,11 +6137,12 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
             cl1152=cl1152,
             bits=bits,
             compand_mode=compand_mode,
-            use_explicit_lhs=use_explicit_lhs,
+            use_explicit_lhs=eff_lhs,
             red=red,
             exact_len=True,
             rn=rn,
             unroll_v=(bits == 3 or compand_mode != "none"),
+            use_out_scatter=eff_scat,
         )
     else:
         b2_fast = _emit_sparse_multi_token_block(
@@ -4864,21 +6150,23 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
             cl1152=cl1152,
             bits=bits,
             compand_mode=compand_mode,
-            use_explicit_lhs=use_explicit_lhs,
+            use_explicit_lhs=eff_lhs,
             red=red,
             exact_len=True,
             rn=rn,
+            use_out_scatter=eff_scat,
         )
         bn_full = _emit_sparse_multi_token_block(
             b_tile,
             cl1152=cl1152,
             bits=bits,
             compand_mode=compand_mode,
-            use_explicit_lhs=use_explicit_lhs,
+            use_explicit_lhs=eff_lhs,
             red=red,
             exact_len=False,
             rn=rn,
             guard_m1=merge_m1_into_bn,
+            use_out_scatter=eff_scat,
         )
         multi_section = f"if (t_len == 2u) {{\n{b2_fast}\n    return;\n}}\n{bn_full}"
 
@@ -4888,6 +6176,7 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
         ["        y_ptr[row0] = static_cast<T>(acc0);"]
         + [f"        if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc{r});" for r in range(1, rn)]
     )
+    m1_y_row = "inds[t_start]" if eff_scat else "t_start"
     if merge_m1_into_bn:
         m1_section = ""
     elif compact_h4_m1:
@@ -4896,10 +6185,11 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
             cl1152=cl1152,
             bits=bits,
             compand_mode=compand_mode,
-            use_explicit_lhs=use_explicit_lhs,
+            use_explicit_lhs=eff_lhs,
             red=red,
             exact_len=True,
             rn=rn,
+            use_out_scatter=eff_scat,
         )
         m1_section = f"if (t_len == 1u) {{\n{m1_h4}\n    return;\n}}\n"
     else:
@@ -4913,7 +6203,7 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
     }}
     {red}
     if (lane_k == 0u) {{
-        device T* y_ptr = out + (size_t)t_start * N;
+        device T* y_ptr = out + (size_t){m1_y_row} * N;
 {m1_stores}
     }}
     return;
@@ -4931,13 +6221,7 @@ constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
 
 uint N = params[0];
 uint K = params[1];
-uint tile_idx = threadgroup_position_in_grid.y;
-if (tile_idx >= tile_count[0]) return;
-
-uint ti = tile_idx * 3u;
-uint exp = tile_meta[ti + 0u];
-uint t_start = tile_meta[ti + 1u];
-uint t_len = tile_meta[ti + 2u];
+{tile_header}
 if (t_len == 0u) return;
 
 uint tid = thread_position_in_threadgroup.x;
@@ -4957,7 +6241,9 @@ uint num_groups = K >> 6;
 """
     sym_tag = "sym" if symmetric else "raw"
     cmp_suffix = "" if compand_mode == "none" else f"_{compand_mode}"
-    kname = f"e8_grp_reg_{kname_mid}bt{b_tile}_rn{rn}_b{bits}_kl{k_lanes}_{sym_tag}_lhs{int(use_explicit_lhs)}{cmp_suffix}"
+    mode_tag = "dense" if mode_kind == "dense" else "grp"
+    scat_suffix = "_scat" if eff_scat else ""
+    kname = f"e8_{mode_tag}_reg_{kname_mid}bt{b_tile}_rn{rn}_b{bits}_kl{k_lanes}_{sym_tag}_lhs{int(eff_lhs)}{cmp_suffix}{scat_suffix}"
     return src, input_names, header_src, kname
 
 
@@ -4970,9 +6256,15 @@ def _get_sparse_grouped_kernel(
     *,
     cl1152: bool = False,
     compand_mode: str = "none",
+    mode_kind: str = "grouped",
+    use_out_scatter: bool = False,
 ) -> Any:
     _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
-    key = (b_tile, bits, k_lanes, symmetric, use_explicit_lhs, cl1152, compand_mode)
+    if mode_kind not in ("grouped", "dense"):
+        raise ValueError(f"Unsupported mode_kind={mode_kind!r}; expected 'grouped' or 'dense'")
+    eff_lhs = False if mode_kind == "dense" else bool(use_explicit_lhs)
+    eff_scat = False if mode_kind == "dense" else bool(use_out_scatter)
+    key = (mode_kind, b_tile, bits, k_lanes, symmetric, eff_lhs, cl1152, compand_mode, eff_scat)
     kern = _SPARSE_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -4981,9 +6273,11 @@ def _get_sparse_grouped_kernel(
         bits,
         k_lanes,
         symmetric,
-        use_explicit_lhs,
+        eff_lhs,
         cl1152=cl1152,
         compand_mode=compand_mode,
+        mode_kind=mode_kind,
+        use_out_scatter=eff_scat,
     )
     kern = mx.fast.metal_kernel(
         name=kname,
@@ -5026,18 +6320,37 @@ def _should_e8_direct_bypass(
     m_tasks: int,
     b_tile: int | None,
     backend: str,
+    dtype: mx.Dtype | None = None,
+    eff_backend: str | None = None,
 ) -> bool:
     """Return True when sparse MoE dispatch should bypass sorting, tile-building, and grouped kernels.
 
-    Direct pure-register decode (`gather_qmm_e8` / `gather_qmm_e8_cl1152`) eliminates
-    2x `mx.argsort` + `e8_build_sorted_tiles` + `inv_order` gather overhead and avoids
-    sparse-grouped tile overhead whenever `avg_per_exp < 2.0` (`fs-n7gy`).
+    Empirically calibrated via streaming paired ABBA on Apple9 (M4 Pro) & Apple10 (M5) (`fs-l55r`):
+      - Apple10 NAX BF16/FP16: bypass strictly below `DEFAULT_E8_DIRECT_BYPASS_MAX_AVG` (`0.75`);
+        at `avg >= 0.75`, zero-`tg_x` `NAXTile BM=16` beats direct QMV by `1.16x-1.65x`.
+      - Apple9 simdgroup BF16/FP16: bypass strictly below `DEFAULT_E8_SIMDGROUP_DIRECT_BYPASS_MAX_AVG`
+        (`1.5`), where `RN=4` direct `dot_e8_24b_noshift` beats `RN=2` `bt2`; at `avg >= 1.5`,
+        zero-spill `sparse bt4` beats direct & old `bt2` by `1.10x-1.20x`.
+      - Exact FP32: bypass strictly below `DEFAULT_E8_FP32_DIRECT_BYPASS_MAX_AVG` (`2.0`).
     """
     if b_tile is not None or backend != "auto":
         return False
     if e_dim <= 1:
         return False
-    return (float(m_tasks) / float(e_dim)) < DEFAULT_E8_DIRECT_BYPASS_MAX_AVG
+    if dtype == mx.float32:
+        max_avg = DEFAULT_E8_FP32_DIRECT_BYPASS_MAX_AVG
+    else:
+        be = (
+            eff_backend
+            if eff_backend is not None
+            else resolve_e8_grouped_backend(backend, dtype if dtype is not None else mx.bfloat16)
+        )
+        max_avg = (
+            DEFAULT_E8_DIRECT_BYPASS_MAX_AVG
+            if be == "nax"
+            else DEFAULT_E8_SIMDGROUP_DIRECT_BYPASS_MAX_AVG
+        )
+    return (float(m_tasks) / float(e_dim)) < max_avg
 
 
 def _select_e8_grouped_tile_mode(
@@ -5059,12 +6372,14 @@ def _select_e8_grouped_tile_mode(
         return "mma", 128
     if eff_backend != "nax":
         if avg_per_exp < DEFAULT_E8_SIMDGROUP_MMA_MIN_AVG:
+            if avg_per_exp >= 1.5:
+                return "sparse", 4
             return "sparse", 2
         if avg_per_exp < 28.0:
             return "mma", 16
         return "mma", 32
-    if avg_per_exp < 2.0:
-        return "sparse", 4
+    if avg_per_exp < DEFAULT_E8_DIRECT_BYPASS_MAX_AVG:
+        return "sparse", 2
     if avg_per_exp < 28.0:
         return "mma", 16
     if avg_per_exp < 56.0:
@@ -5072,6 +6387,76 @@ def _select_e8_grouped_tile_mode(
     if avg_per_exp < 112.0:
         return "mma", 64
     return "mma", 128
+
+
+def _run_e8_simdgroup_dense(
+    x_2d: mx.array,
+    w_inputs: list[mx.array],
+    *,
+    n_dim: int,
+    k_dim: int,
+    bits: int,
+    symmetric: bool,
+    cl1152: bool = False,
+    compand_mode: str = "none",
+) -> mx.array:
+    """Dispatch dense ``E == 1`` Apple9/simdgroup E8 matmul directly without ``e8_build_sorted_tiles``."""
+    m_rows = int(x_2d.shape[0])
+    mode, eff_bt = _select_e8_grouped_tile_mode(
+        avg_per_exp=float(m_rows),
+        b_tile=None,
+        eff_backend="simdgroup",
+    )
+    if mode == "sparse" and m_rows == 2:
+        eff_bt = 2
+    m_tgs = (m_rows + eff_bt - 1) // eff_bt
+    params = _get_u32_params(n_dim, k_dim, m_rows)
+    if mode == "sparse":
+        k_lanes = _select_k_lanes(k_dim)
+        subs_per_simd = 32 // k_lanes
+        rn = _sparse_grouped_rn(eff_bt, cl1152=cl1152, compand_mode=compand_mode)
+        rows_per_tg = 4 * subs_per_simd * rn
+        n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+        kern = _get_sparse_grouped_kernel(
+            eff_bt,
+            bits,
+            k_lanes,
+            symmetric,
+            False,
+            cl1152=cl1152,
+            compand_mode=compand_mode,
+            mode_kind="dense",
+        )
+        (out_2d,) = kern(
+            inputs=[x_2d, *w_inputs, params],
+            template=[("T", x_2d.dtype)],
+            grid=(n_tgs * 128, m_tgs, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_rows, n_dim)],
+            output_dtypes=[x_2d.dtype],
+        )
+        return out_2d
+    bn = 64
+    n_tgs = (n_dim + bn - 1) // bn
+    kern = _get_mma_grouped_kernel(
+        eff_bt,
+        bn,
+        bits,
+        symmetric,
+        x_2d.dtype,
+        False,
+        cl1152=cl1152,
+        compand_mode=compand_mode,
+        mode_kind="dense",
+    )
+    (out_2d,) = kern(
+        inputs=[x_2d, *w_inputs, params],
+        grid=(n_tgs * 128, m_tgs, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m_rows, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_2d
 
 
 def gather_qmm_e8_grouped(
@@ -5087,15 +6472,18 @@ def gather_qmm_e8_grouped(
     sorted_indices: bool = True,
     b_tile: int | None = None,
     backend: str = "auto",
+    precomputed_tiles: tuple[mx.array, mx.array, int, int] | None = None,
+    out_order: mx.array | None = None,
 ) -> mx.array:
     """Grouped-expert tiled Conway-Sloane algebraic ``E_8`` quantized matmul (zero host sync).
 
     Uses direct zero-SRAM pure-register bypass (``gather_qmm_e8``, zero ``mx.argsort`` or
-    tile-builder overhead) when ``avg_per_exp < 2.0`` (``backend='auto'``, ``b_tile=None``),
-    zero-spill scalar-register sparse grouped ``B_tile=2`` on Apple9 / ``simdgroup`` for
-    ``avg_per_exp < 5.0``, Apple10 NAX Metal 4 zero-``tg_x`` ``MPP::matmul2d`` / scalar-register
-    ``NAXTile`` (``BK=64 == E8_GROUP_SIZE``, bank-padded ``Ws[BN x 72]``) when available on M5+,
-    and ``simdgroup_matrix<float, 8, 8>`` fallback on Apple9 / FP32 (``avg_per_exp >= 5.0``).
+    tile-builder overhead) when ``avg_per_exp < 0.5`` (BF16/FP16) / ``< 2.0`` (FP32),
+    zero-spill scalar-register sparse grouped (``bt2`` for ``< 1.5``, ``bt4`` for ``[1.5, 5.0)``
+    on Apple9 / ``simdgroup``; ``bt4`` for ``< 2.0`` on Apple10 NAX), Apple10 NAX Metal 4
+    zero-``tg_x`` ``MPP::matmul2d`` / scalar-register ``NAXTile`` when available on M5+,
+    direct dense ``E == 1`` bypass (zero ``e8_build_sorted_tiles`` on both Apple9 and Apple10),
+    and fused epilogue scatter-store via ``order`` (eliminating ``inv_order`` + gather copy).
     """
     e_dim, n_dim, k_dim = _infer_e8_k_dim(codes, bits)
     _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
@@ -5137,6 +6525,12 @@ def gather_qmm_e8_grouped(
             raise ValueError(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
             )
+        trace_dispatch(codes, "e8", "cpu", "gather")
+        if out_order is not None:
+            if not sorted_indices:
+                raise ValueError("out_order requires sorted_indices=True")
+            if int(out_order.size) != m_tasks:
+                raise ValueError(f"out_order size {int(out_order.size)} != m_tasks={m_tasks}")
         out_flat = _gather_qmm_e8_cpu(
             x_2d,
             codes,
@@ -5147,13 +6541,16 @@ def gather_qmm_e8_grouped(
             symmetric=symmetric,
             compand_mode=compand_mode,
         )
+        if out_order is not None:
+            ord_u32 = out_order.reshape(-1).astype(mx.uint32)
+            out_flat = out_flat[mx.argsort(ord_u32)]
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
     eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
 
-    if e_dim == 1 and lhs_flat is None and b_tile is None and eff_backend == "nax":
-        # Dense E=1 on Apple10 NAX: bypass argsorts and e8_build_sorted_tiles completely,
-        # keep M=1 QMV exact, and pass 3D (1, N, *) weights directly without [0] slicing.
+    if e_dim == 1 and lhs_flat is None and b_tile is None and out_order is None:
+        # Dense E=1 on BOTH Apple10 NAX and Apple9 simdgroup: bypass argsorts and
+        # e8_build_sorted_tiles completely, keep M=1 QMV exact, and pass weights directly.
         if m_tasks == 1:
             out_flat = gather_qmm_e8(
                 x_2d,
@@ -5165,8 +6562,19 @@ def gather_qmm_e8_grouped(
                 compand_mode=compand_mode,
                 lhs_indices=_get_dummy_u32(),
             )
-        else:
+        elif eff_backend == "nax":
             out_flat = _run_e8_nax_dense(
+                x_2d,
+                [codes, scales],
+                n_dim=n_dim,
+                k_dim=k_dim,
+                bits=bits,
+                symmetric=symmetric,
+                cl1152=False,
+                compand_mode=compand_mode,
+            )
+        else:
+            out_flat = _run_e8_simdgroup_dense(
                 x_2d,
                 [codes, scales],
                 n_dim=n_dim,
@@ -5179,10 +6587,15 @@ def gather_qmm_e8_grouped(
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
     if _should_e8_direct_bypass(
-        e_dim=e_dim, m_tasks=m_tasks, b_tile=b_tile, backend=backend
-    ):
-        # Sparse MoE dispatch (`avg_per_exp < 2.0`, e.g. B=8..63 on E=256 / B=8..31 on E=128):
-        # bypass mx.argsort pairs, tile-builder, and grouped kernels completely (`fs-n7gy`).
+        e_dim=e_dim,
+        m_tasks=m_tasks,
+        b_tile=b_tile,
+        backend=backend,
+        dtype=x_2d.dtype,
+        eff_backend=eff_backend,
+    ) and out_order is None:
+        # Ultra-sparse MoE dispatch (`avg_per_exp < 0.5` BF16/FP16, `< 2.0` FP32):
+        # bypass mx.argsort, tile-builder, and grouped kernels completely.
         out_flat = gather_qmm_e8(
             x_2d,
             codes,
@@ -5195,17 +6608,28 @@ def gather_qmm_e8_grouped(
         )
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
-    inv_order: mx.array | None = None
-    if not sorted_indices:
-        order = mx.argsort(rhs_flat)
+    scatter_inds: mx.array | None = None
+    if out_order is not None:
+        if not sorted_indices:
+            raise ValueError("out_order requires sorted_indices=True")
+        if int(out_order.size) != m_tasks:
+            raise ValueError(f"out_order size {int(out_order.size)} != m_tasks={m_tasks}")
+        scatter_inds = (
+            out_order
+            if (out_order.ndim == 1 and out_order.dtype == mx.uint32)
+            else out_order.reshape(-1).astype(mx.uint32)
+        )
+    elif not sorted_indices:
+        order = mx.argsort(rhs_flat).astype(mx.uint32)
         rhs_flat = rhs_flat[order].astype(mx.uint32)
         if lhs_flat is None:
-            lhs_flat = order.astype(mx.uint32)
+            lhs_flat = order
         else:
             lhs_flat = lhs_flat[order].astype(mx.uint32)
-        inv_order = mx.argsort(order).astype(mx.uint32)
+        scatter_inds = order
 
     use_explicit_lhs = lhs_flat is not None
+    use_out_scatter = scatter_inds is not None
     lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
     avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
 
@@ -5215,12 +6639,28 @@ def gather_qmm_e8_grouped(
         eff_backend=eff_backend,
     )
 
-    tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
-        rhs_flat, num_experts=e_dim, b_tile=eff_bt
-    )
+    if (
+        sorted_indices
+        and precomputed_tiles is not None
+        and int(precomputed_tiles[3]) == eff_bt
+    ):
+        tile_meta, tile_count, max_tiles = (
+            precomputed_tiles[0],
+            precomputed_tiles[1],
+            int(precomputed_tiles[2]),
+        )
+    else:
+        tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
+            rhs_flat, num_experts=e_dim, b_tile=eff_bt
+        )
     params = _get_u32_params(n_dim, k_dim, m_tasks)
+    kern_inputs: list[mx.array] = [x_2d, codes, scales, lhs_in, tile_meta, tile_count]
+    if scatter_inds is not None:
+        kern_inputs.append(scatter_inds)
+    kern_inputs.append(params)
 
     if mode == "sparse":
+        trace_dispatch(codes, "e8", "metal", "sparse")
         k_lanes = _select_k_lanes(k_dim)
         subs_per_simd = 32 // k_lanes
         rn = _sparse_grouped_rn(eff_bt, cl1152=False, compand_mode=compand_mode)
@@ -5233,9 +6673,10 @@ def gather_qmm_e8_grouped(
             symmetric,
             use_explicit_lhs,
             compand_mode=compand_mode,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             template=[("T", x_2d.dtype)],
             grid=(n_tgs * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
@@ -5243,6 +6684,7 @@ def gather_qmm_e8_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
+        trace_dispatch(codes, "e8", "nax", "grouped")
         plan = _select_e8_nax_grouped_plan(eff_bt)
         threads = plan.num_sgs * 32
         n_tgs = (n_dim + plan.bn - 1) // plan.bn
@@ -5254,15 +6696,17 @@ def gather_qmm_e8_grouped(
             x_2d.dtype,
             use_explicit_lhs,
             compand_mode=compand_mode,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             grid=(n_tgs * threads, max_tiles, 1),
             threadgroup=(threads, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
     else:
+        trace_dispatch(codes, "e8", "simdgroup", "grouped")
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_mma_grouped_kernel(
@@ -5273,17 +6717,16 @@ def gather_qmm_e8_grouped(
             x_2d.dtype,
             use_explicit_lhs,
             compand_mode=compand_mode,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, codes, scales, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             grid=(n_tgs * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
 
-    if inv_order is not None:
-        out_flat = out_flat[inv_order]
     return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
 
@@ -5299,15 +6742,15 @@ def gather_qmm_e8_cl1152_grouped(
     sorted_indices: bool = True,
     b_tile: int | None = None,
     backend: str = "auto",
+    precomputed_tiles: tuple[mx.array, mx.array, int, int] | None = None,
+    out_order: mx.array | None = None,
 ) -> mx.array:
     """Zero-unpack grouped-expert tiled ``cl_r4k1024`` inline-scale E8-2b matmul.
 
-    Reads directly from packed ``cl1152`` tiles across all grouped backends (direct decode
-    bypass with zero ``mx.argsort`` overhead when ``avg_per_exp < 2.0``, zero-spill
-    scalar-register sparse grouped ``B_tile=2`` on Apple9 / ``simdgroup`` for
-    ``avg_per_exp < 5.0``, Apple10 NAX ``MPP::matmul2d`` / ``NAXTile``, and
-    ``simdgroup_matrix`` fallback) without allocating unpacked ``(codes, scales)`` tensors.
-    Falls back cleanly on CPU.
+    Reads directly from packed ``cl1152`` tiles across all grouped backends with direct
+    dense ``E == 1`` bypass (zero tile-builder on Apple9 & Apple10), calibrated sparse
+    grouped thresholds (``avg < 0.5`` bypass, Apple9 ``bt2``/``bt4``, Apple10 ``bt4``),
+    shared ``tile_meta`` reuse, and fused epilogue scatter-store via ``order``.
     """
     _validate_e8_compand_mode(compand_mode, bits=2, symmetric=symmetric)
     if cl_fused.ndim != 3:
@@ -5366,6 +6809,12 @@ def gather_qmm_e8_cl1152_grouped(
             raise ValueError(
                 f"Unsupported backend={backend!r}; expected one of {VALID_E8_BACKENDS}"
             )
+        trace_dispatch(cl_fused, "e8", "cpu", "gather")
+        if out_order is not None:
+            if not sorted_indices:
+                raise ValueError("out_order requires sorted_indices=True")
+            if int(out_order.size) != m_tasks:
+                raise ValueError(f"out_order size {int(out_order.size)} != m_tasks={m_tasks}")
         out_flat = _gather_qmm_e8_cl1152_cpu(
             x_2d,
             cl_fused,
@@ -5376,11 +6825,14 @@ def gather_qmm_e8_cl1152_grouped(
             symmetric=symmetric,
             compand_mode=compand_mode,
         )
+        if out_order is not None:
+            ord_u32 = out_order.reshape(-1).astype(mx.uint32)
+            out_flat = out_flat[mx.argsort(ord_u32)]
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
     eff_backend = resolve_e8_grouped_backend(backend, x_2d.dtype)
 
-    if e_dim == 1 and lhs_flat is None and b_tile is None and eff_backend == "nax":
+    if e_dim == 1 and lhs_flat is None and b_tile is None and out_order is None:
         if m_tasks == 1:
             out_flat = gather_qmm_e8_cl1152(
                 x_2d,
@@ -5391,8 +6843,19 @@ def gather_qmm_e8_cl1152_grouped(
                 compand_mode=compand_mode,
                 lhs_indices=_get_dummy_u32(),
             )
-        else:
+        elif eff_backend == "nax":
             out_flat = _run_e8_nax_dense(
+                x_2d,
+                [cl_fused],
+                n_dim=n_dim,
+                k_dim=k_dim,
+                bits=2,
+                symmetric=symmetric,
+                cl1152=True,
+                compand_mode=compand_mode,
+            )
+        else:
+            out_flat = _run_e8_simdgroup_dense(
                 x_2d,
                 [cl_fused],
                 n_dim=n_dim,
@@ -5405,8 +6868,13 @@ def gather_qmm_e8_cl1152_grouped(
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
     if _should_e8_direct_bypass(
-        e_dim=e_dim, m_tasks=m_tasks, b_tile=b_tile, backend=backend
-    ):
+        e_dim=e_dim,
+        m_tasks=m_tasks,
+        b_tile=b_tile,
+        backend=backend,
+        dtype=x_2d.dtype,
+        eff_backend=eff_backend,
+    ) and out_order is None:
         out_flat = gather_qmm_e8_cl1152(
             x_2d,
             cl_fused,
@@ -5418,17 +6886,28 @@ def gather_qmm_e8_cl1152_grouped(
         )
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
-    inv_order: mx.array | None = None
-    if not sorted_indices:
-        order = mx.argsort(rhs_flat)
+    scatter_inds: mx.array | None = None
+    if out_order is not None:
+        if not sorted_indices:
+            raise ValueError("out_order requires sorted_indices=True")
+        if int(out_order.size) != m_tasks:
+            raise ValueError(f"out_order size {int(out_order.size)} != m_tasks={m_tasks}")
+        scatter_inds = (
+            out_order
+            if (out_order.ndim == 1 and out_order.dtype == mx.uint32)
+            else out_order.reshape(-1).astype(mx.uint32)
+        )
+    elif not sorted_indices:
+        order = mx.argsort(rhs_flat).astype(mx.uint32)
         rhs_flat = rhs_flat[order].astype(mx.uint32)
         if lhs_flat is None:
-            lhs_flat = order.astype(mx.uint32)
+            lhs_flat = order
         else:
             lhs_flat = lhs_flat[order].astype(mx.uint32)
-        inv_order = mx.argsort(order).astype(mx.uint32)
+        scatter_inds = order
 
     use_explicit_lhs = lhs_flat is not None
+    use_out_scatter = scatter_inds is not None
     lhs_in = lhs_flat if use_explicit_lhs else _get_dummy_u32()
     avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
 
@@ -5438,12 +6917,28 @@ def gather_qmm_e8_cl1152_grouped(
         eff_backend=eff_backend,
     )
 
-    tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
-        rhs_flat, num_experts=e_dim, b_tile=eff_bt
-    )
+    if (
+        sorted_indices
+        and precomputed_tiles is not None
+        and int(precomputed_tiles[3]) == eff_bt
+    ):
+        tile_meta, tile_count, max_tiles = (
+            precomputed_tiles[0],
+            precomputed_tiles[1],
+            int(precomputed_tiles[2]),
+        )
+    else:
+        tile_meta, tile_count, max_tiles = e8_build_sorted_tiles(
+            rhs_flat, num_experts=e_dim, b_tile=eff_bt
+        )
     params = _get_u32_params(n_dim, k_dim, m_tasks)
+    kern_inputs: list[mx.array] = [x_2d, cl_fused, lhs_in, tile_meta, tile_count]
+    if scatter_inds is not None:
+        kern_inputs.append(scatter_inds)
+    kern_inputs.append(params)
 
     if mode == "sparse":
+        trace_dispatch(cl_fused, "e8", "metal", "sparse")
         k_lanes = _select_k_lanes(k_dim)
         subs_per_simd = 32 // k_lanes
         rn = _sparse_grouped_rn(eff_bt, cl1152=True, compand_mode=compand_mode)
@@ -5457,9 +6952,10 @@ def gather_qmm_e8_cl1152_grouped(
             use_explicit_lhs,
             cl1152=True,
             compand_mode=compand_mode,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             template=[("T", x_2d.dtype)],
             grid=(n_tgs * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
@@ -5467,6 +6963,7 @@ def gather_qmm_e8_cl1152_grouped(
             output_dtypes=[x_2d.dtype],
         )
     elif eff_backend == "nax":
+        trace_dispatch(cl_fused, "e8", "nax", "grouped")
         plan = _select_e8_nax_grouped_plan(eff_bt)
         threads = plan.num_sgs * 32
         n_tgs = (n_dim + plan.bn - 1) // plan.bn
@@ -5479,15 +6976,17 @@ def gather_qmm_e8_cl1152_grouped(
             use_explicit_lhs,
             cl1152=True,
             compand_mode=compand_mode,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             grid=(n_tgs * threads, max_tiles, 1),
             threadgroup=(threads, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
     else:
+        trace_dispatch(cl_fused, "e8", "simdgroup", "grouped")
         bn = 64
         n_tgs = (n_dim + bn - 1) // bn
         kern = _get_mma_grouped_kernel(
@@ -5499,17 +6998,16 @@ def gather_qmm_e8_cl1152_grouped(
             use_explicit_lhs,
             cl1152=True,
             compand_mode=compand_mode,
+            use_out_scatter=use_out_scatter,
         )
         (out_flat,) = kern(
-            inputs=[x_2d, cl_fused, lhs_in, tile_meta, tile_count, params],
+            inputs=kern_inputs,
             grid=(n_tgs * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(m_tasks, n_dim)],
             output_dtypes=[x_2d.dtype],
         )
 
-    if inv_order is not None:
-        out_flat = out_flat[inv_order]
     return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
 
@@ -5626,19 +7124,15 @@ def qmm_e8(
         )
         return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
 
-    c3 = codes if codes.ndim == 3 else codes.reshape(1, n_dim, int(codes.shape[-1]))
-    s3 = scales if scales.ndim == 3 else scales.reshape(1, n_dim, int(scales.shape[-1]))
-    out_2d = gather_qmm_e8_grouped(
+    out_2d = _run_e8_simdgroup_dense(
         x_2d,
-        c3,
-        s3,
-        None,
-        _get_zeros_u32(m_rows),
+        [codes, scales],
+        n_dim=n_dim,
+        k_dim=k_dim,
         bits=bits,
         symmetric=symmetric,
+        cl1152=False,
         compand_mode=compand_mode,
-        sorted_indices=True,
-        backend="simdgroup",
     )
     return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
 
@@ -5732,17 +7226,15 @@ def qmm_e8_cl1152(
         )
         return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
 
-    cl3 = cl_fused if cl_fused.ndim == 3 else cl_fused.reshape(1, exp_n_blk4, exp_last)
-    out_2d = gather_qmm_e8_cl1152_grouped(
+    out_2d = _run_e8_simdgroup_dense(
         x_2d,
-        cl3,
-        None,
-        _get_zeros_u32(m_rows),
+        [cl_fused],
         n_dim=n_dim,
+        k_dim=k_dim,
+        bits=2,
         symmetric=symmetric,
+        cl1152=True,
         compand_mode=compand_mode,
-        sorted_indices=True,
-        backend="simdgroup",
     )
     return out_2d if x_rot.ndim == 2 else out_2d.reshape(*out_prefix, n_dim)
 
@@ -5768,33 +7260,23 @@ def _get_swiglu_fwht64_kernel(
     out_t = _metal_type_name(out_dtype)
 
     if fused_input:
-        ptr_setup = f"""
-const device {in_t}* gp = gate_up + (size_t)row * (2u * I) + col_blk * 64u;
-const device {in_t}* up = gp + I;
+        ptr_setup = """
+auto gp = gate_up + (size_t)row * (2u * I) + col_blk * 64u;
+auto up = gp + I;
 """
         input_names = ["gate_up", "params"]
         kname = f"e8_fused_swiglu_fwht64_gu_{key[0]}_{key[1]}"
     else:
-        ptr_setup = f"""
-const device {in_t}* gp = gate + (size_t)row * I + col_blk * 64u;
-const device {in_t}* up = up_in + (size_t)row * I + col_blk * 64u;
+        ptr_setup = """
+auto gp = gate + (size_t)row * I + col_blk * 64u;
+auto up = up_in + (size_t)row * I + col_blk * 64u;
 """
         input_names = ["gate", "up_in", "params"]
         kname = f"e8_fused_swiglu_fwht64_split_{key[0]}_{key[1]}"
 
-    if in_dtype in (mx.float16, mx.bfloat16):
-        load_pair = f"""
-uint g_pair = reinterpret_cast<const device uint*>(gp)[lane];
-uint u_pair = reinterpret_cast<const device uint*>(up)[lane];
-const thread {in_t}* gv = reinterpret_cast<const thread {in_t}*>(&g_pair);
-const thread {in_t}* uv = reinterpret_cast<const thread {in_t}*>(&u_pair);
-float g0 = float(gv[0]), g1 = float(gv[1]);
-float u0 = float(uv[0]), u1 = float(uv[1]);
-"""
-    else:
-        load_pair = """
-float2 gv = reinterpret_cast<const device float2*>(gp)[lane];
-float2 uv = reinterpret_cast<const device float2*>(up)[lane];
+    load_pair = """
+float2 gv = fwht_load_pair_f2(gp, lane);
+float2 uv = fwht_load_pair_f2(up, lane);
 float g0 = gv.x, g1 = gv.y;
 float u0 = uv.x, u1 = uv.y;
 """
@@ -6155,6 +7637,8 @@ class E8ExpertProjection(nn.Module):
         *,
         sorted_indices: bool = True,
         backend: str | None = None,
+        precomputed_tiles: tuple[mx.array, mx.array, int, int] | None = None,
+        out_order: mx.array | None = None,
     ) -> mx.array:
         """Execute grouped-expert tiled matmul (direct zero-unpack ``cl1152`` when active)."""
         eff_backend = self.backend if backend is None else backend
@@ -6180,6 +7664,8 @@ class E8ExpertProjection(nn.Module):
                 compand_mode=self.compand_mode,
                 sorted_indices=sorted_indices,
                 backend=eff_backend,
+                precomputed_tiles=precomputed_tiles,
+                out_order=out_order,
             )
         assert self.codes is not None and self.scales is not None
         return gather_qmm_e8_grouped(
@@ -6193,6 +7679,8 @@ class E8ExpertProjection(nn.Module):
             compand_mode=self.compand_mode,
             sorted_indices=sorted_indices,
             backend=eff_backend,
+            precomputed_tiles=precomputed_tiles,
+            out_order=out_order,
         )
 
     def __call__(
@@ -6284,23 +7772,81 @@ class FastE8SwitchGLUAdapter(nn.Module):
             return self._fwht_fn(act)
         return act
 
-    def _use_grouped_dispatch(self, m_tok: int, m_tasks: int) -> bool:
-        """Return True iff sorted grouped dispatch should execute instead of direct bypass (`fs-n7gy`)."""
+    def _use_grouped_dispatch(
+        self, m_tok: int, m_tasks: int, *, dtype: mx.Dtype | None = None
+    ) -> bool:
+        """Return True iff sorted grouped dispatch should execute instead of direct bypass."""
         if m_tok < self.grouped_min_tokens:
             return False
         if not _metal_active():
             return False
         e_gu = int(getattr(self.gate_up_proj, "num_experts", 0))
         e_dn = int(getattr(self.down_proj, "num_experts", 0))
+        eff_be = resolve_e8_grouped_backend(
+            self.backend, dtype if dtype is not None else mx.bfloat16
+        )
         if e_gu > 1 and _should_e8_direct_bypass(
-            e_dim=e_gu, m_tasks=m_tasks, b_tile=None, backend=self.backend
+            e_dim=e_gu,
+            m_tasks=m_tasks,
+            b_tile=None,
+            backend=self.backend,
+            dtype=dtype,
+            eff_backend=eff_be,
         ):
             return False
         if e_dn > 1 and _should_e8_direct_bypass(
-            e_dim=e_dn, m_tasks=m_tasks, b_tile=None, backend=self.backend
+            e_dim=e_dn,
+            m_tasks=m_tasks,
+            b_tile=None,
+            backend=self.backend,
+            dtype=dtype,
+            eff_backend=eff_be,
         ):
             return False
         return True
+
+    def _forward_grouped_unsorted(
+        self, x_rot: mx.array, experts: mx.array, m_tasks: int, top_k: int
+    ) -> mx.array:
+        """Execute grouped gate_up -> act -> down with single hoisted tile_meta & epilogue scatter."""
+        flat_exp = experts.reshape(-1)
+        order = mx.argsort(flat_exp).astype(mx.uint32)
+        rhs = flat_exp[order].astype(mx.uint32)
+        lhs = (order // top_k).astype(mx.uint32)
+
+        e_gu = int(getattr(self.gate_up_proj, "num_experts", 0))
+        e_dn = int(getattr(self.down_proj, "num_experts", 0))
+        shared_tiles: tuple[mx.array, mx.array, int, int] | None = None
+        if e_gu > 0:
+            eff_be = resolve_e8_grouped_backend(self.backend, x_rot.dtype)
+            avg_per_exp = float(m_tasks) / float(max(e_gu, 1))
+            _mode, eff_bt = _select_e8_grouped_tile_mode(
+                avg_per_exp=avg_per_exp, b_tile=None, eff_backend=eff_be
+            )
+            t_meta, t_cnt, max_t = e8_build_sorted_tiles(
+                rhs, num_experts=e_gu, b_tile=eff_bt
+            )
+            shared_tiles = (t_meta, t_cnt, max_t, eff_bt)
+
+        gu = self.gate_up_proj.forward_rotated_grouped(
+            x_rot,
+            lhs,
+            rhs,
+            sorted_indices=True,
+            backend=self.backend,
+            precomputed_tiles=shared_tiles,
+        )
+        h_rot = self._swiglu_fwht(gu)
+        down_2d = self.down_proj.forward_rotated_grouped(
+            h_rot,
+            None,
+            rhs,
+            sorted_indices=True,
+            backend=self.backend,
+            precomputed_tiles=shared_tiles if e_dn == e_gu else None,
+            out_order=order,
+        )
+        return down_2d
 
     def forward_sorted(
         self, x: mx.array, experts: mx.array
@@ -6317,7 +7863,7 @@ class FastE8SwitchGLUAdapter(nn.Module):
         top_k = int(experts.shape[-1])
         x_rot = self._transform_gu_input(x_2d)
 
-        if not self._use_grouped_dispatch(m_tok, m_tasks):
+        if not self._use_grouped_dispatch(m_tok, m_tasks, dtype=x_rot.dtype):
             rhs = experts.reshape(-1).astype(mx.uint32)
             lhs = (
                 _get_lhs_repeat(m_tok, top_k)
@@ -6330,18 +7876,8 @@ class FastE8SwitchGLUAdapter(nn.Module):
             inv_order = _get_lhs_repeat(m_tasks, 1)
             return down_2d[:, None, :], inv_order
 
-        flat_exp = experts.reshape(-1)
-        order = mx.argsort(flat_exp)
-        rhs = flat_exp[order].astype(mx.uint32)
-        lhs = (order // top_k).astype(mx.uint32)
-        gu = self.gate_up_proj.forward_rotated_grouped(
-            x_rot, lhs, rhs, sorted_indices=True, backend=self.backend
-        )
-        h_rot = self._swiglu_fwht(gu)
-        down_2d = self.down_proj.forward_rotated_grouped(
-            h_rot, None, rhs, sorted_indices=True, backend=self.backend
-        )
-        inv_order = mx.argsort(order).astype(mx.uint32)
+        down_2d = self._forward_grouped_unsorted(x_rot, experts, m_tasks, top_k)
+        inv_order = _get_lhs_repeat(m_tasks, 1)
         return down_2d[:, None, :], inv_order
 
     def __call__(
@@ -6376,7 +7912,7 @@ class FastE8SwitchGLUAdapter(nn.Module):
             m_tok = int(x_2d.shape[0])
             k_top = int(experts.shape[-1])
             exp_2d = experts if experts.ndim == 2 else experts.reshape(m_tok, k_top)
-            if exact or singleton or not self._use_grouped_dispatch(m_tok, m_tasks):
+            if exact or singleton or not self._use_grouped_dispatch(m_tok, m_tasks, dtype=x_2d.dtype):
                 x_rot = self._transform_gu_input(x_2d)
                 gu = self.gate_up_proj.forward_rotated(x_rot, None, exp_2d)
                 h_rot = self._swiglu_fwht(gu)
@@ -6385,8 +7921,9 @@ class FastE8SwitchGLUAdapter(nn.Module):
                 down_2d = self.down_proj.forward_rotated(h_rot_2d, None, rhs_1d)
                 y = down_2d.reshape(*experts.shape, self.down_proj.out_dim)
             else:
-                down, inv_order = self.forward_sorted(x_2d, exp_2d)
-                y = down[inv_order].reshape(*experts.shape, self.down_proj.out_dim)
+                x_rot = self._transform_gu_input(x_2d)
+                down_2d = self._forward_grouped_unsorted(x_rot, exp_2d, m_tasks, k_top)
+                y = down_2d.reshape(*experts.shape, self.down_proj.out_dim)
 
         if top_k_weights is not None:
             return (
@@ -6884,6 +8421,12 @@ __all__ = [
     "E8_DIM",
     "E8_GROUP_SIZE",
     "E8_NAX_BK_PADDED",
+    "E8_SCALE_RESTORE_COS_FLOOR",
+    "E8_SCALE_RESTORE_H_MAX_MULT",
+    "E8_SCALE_RESTORE_H_MIN_MULT",
+    "E8_SCALE_RESTORE_MAX_MULT",
+    "E8_SCALE_RESTORE_SWIGLU_COS_CAP",
+    "E8_SCALE_RESTORE_SWIGLU_H_CAP",
     "E8ExpertProjection",
     "E8LayerManifest",
     "E8QuantStats",
@@ -6891,6 +8434,7 @@ __all__ = [
     "VALID_E8_BACKENDS",
     "VALID_E8_COMPAND_MODES",
     "VALID_E8_INPUT_TRANSFORMS",
+    "VALID_E8_SCALE_RESTORE_MODES",
     "dequantize_e8_2b_cl1152_np",
     "dequantize_e8_np",
     "discover_e8_layer_files",
@@ -6916,7 +8460,10 @@ __all__ = [
     "qmm_e8_cl1152",
     "quantize_e8_block",
     "quantize_e8_layer_weights",
+    "rescale_e8_scales_sign_safe",
+    "resolve_e8_scale_restore_spec",
     "resolve_e8_grouped_backend",
+    "restore_e8_scales",
     "save_e8_model_dir",
     "unpack_e8_2b_cl1152",
     "unpack_e8_2b_cl1152_mx",

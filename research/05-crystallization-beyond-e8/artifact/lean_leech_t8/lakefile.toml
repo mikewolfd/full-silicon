@@ -20,6 +20,9 @@ name = "LeechT8Core"
 name = "LeechT8Defs"
 
 [[lean_lib]]
+name = "LeechT8EnvelopesProof"
+
+[[lean_lib]]
 name = "LeechT8BurnsideData"
 
 [[lean_lib]]
@@ -33,6 +36,18 @@ name = "LeechT8Spec"
 
 [[lean_lib]]
 name = "LeechT8Proofs"
+
+[[lean_lib]]
+name = "LeechT8CertCanaryBase"
+
+[[lean_lib]]
+name = "LeechT8CertCanaryBox0"
+
+[[lean_lib]]
+name = "LeechT8CertCanaryBox1"
+
+[[lean_lib]]
+name = "LeechT8CertCanaryBox2"
 
 [[lean_lib]]
 name = "LeechT8CertCanary"

@@ -24,16 +24,25 @@ from .ane_pipeline import (
     is_w8_bundle_calibrated,
     validate_slot_kv_scales_finite,
 )
-from fast_shared.grammar import gather_topk_stats_mlx, try_sample_topk_row
+from fast_shared.grammar import (
+    consume_tokens_non_poisoning,
+    gather_topk_stats_mlx,
+    pick_valid_token_safe as _pick_valid_token_safe,
+    take_ff_prefix,
+    try_sample_topk_row,
+    validate_token_non_poisoning,
+)
 from fast_shared.mtp_breaker import MtpCircuitBreaker, recommended_mtp_breaker_config
 from fast_shared.suffix_drafter import (
     CascadeRouterState,
     LazyMtpCatchupTracker,
     PendingMtpPair,
     SessionSuffixTree,
+    compute_safe_spec_swa_ring_cap,
+    resolve_mtp_ff_splice,
 )
 
-from .grammar import GrammarHelper, sample_unconstrained
+from .grammar import GrammarHelper, new_doc_matcher, sample_unconstrained
 from .model import FastGemma4Model, safe_argmax_with_nan_guard
 from .per_doc_grammar import compute_rolling_doc_order
 
@@ -127,12 +136,6 @@ def _host_ram_gib() -> float:
     return host_phys_memory_gib(default=0.0)
 
 
-def compute_safe_spec_swa_ring_cap(window_size: int, max_draft_k: int = 7) -> int:
-    """Return power-of-2 `swa_ring_cap >= window_size + max_draft_k` (1024 for Gemma-4 `window_size=512`, `k=7..8`)."""
-    req = max(1, int(window_size) + max(0, int(max_draft_k)))
-    return 1 << (req - 1).bit_length()
-
-
 def should_auto_dual_mlp_q4(
     model: FastGemma4Model,
     batch_size: int,
@@ -174,63 +177,6 @@ def _update_ngrams_from_tail(t3: dict, t2: dict, ctx: list[int], prev_len: int, 
         if k3 not in t3:
             t3[k3] = rem3
     return end_idx
-
-
-def _pick_valid_token_safe(
-    g_slot: Any,
-    model: Any,
-    matcher: Any,
-    logits_1d: np.ndarray,
-    argmax_j: int,
-    *,
-    x_row_mx: mx.array | None = None,
-    temperature: float = 0.0,
-    top_p: float = 1.0,
-    rng: np.random.Generator | None = None,
-) -> tuple[int, bool]:
-    """Invoke `pick_valid_token` with lazy `O(K)` / full-262,144-vocab logit fallback when pruned vocab misses."""
-    can_full = (
-        x_row_mx is not None
-        and getattr(model, "remapper", None) is not None
-        and hasattr(model, "compute_full_vocab_logits_1d")
-    )
-    can_cand = can_full and callable(getattr(model, "compute_candidate_vocab_logits_1d", None))
-    lazy_full = (lambda: model.compute_full_vocab_logits_1d(x_row_mx, apply_softcap=True)) if can_full else None
-    lazy_cand = (
-        (lambda valid_ids: model.compute_candidate_vocab_logits_1d(x_row_mx, valid_ids, apply_softcap=True))
-        if can_cand
-        else None
-    )
-    try:
-        return g_slot.pick_valid_token(
-            matcher,
-            logits_1d,
-            argmax_j,
-            temperature=temperature,
-            top_p=top_p,
-            rng=rng,
-            fallback_to_full_vocab=can_full,
-            full_logits_1d=lazy_full,
-            full_candidate_logits_fn=lazy_cand,
-        )
-    except TypeError:
-        try:
-            return g_slot.pick_valid_token(
-                matcher,
-                logits_1d,
-                argmax_j,
-                temperature=temperature,
-                top_p=top_p,
-                rng=rng,
-                fallback_to_full_vocab=can_full,
-                full_logits_1d=lazy_full,
-            )
-        except TypeError:
-            if temperature > 0.0:
-                return g_slot.pick_valid_token(
-                    matcher, logits_1d, argmax_j, temperature=temperature, top_p=top_p, rng=rng
-                )
-            return g_slot.pick_valid_token(matcher, logits_1d, argmax_j)
 
 
 def _parse_use_ane_ring(use_ane_ring: bool | str) -> tuple[bool, bool]:
@@ -446,7 +392,13 @@ def run_decode_batch(
                 if fell:
                     mask_fallbacks += 1
 
-            m.consume_token(t_orig)
+            vsz_g = int(getattr(getattr(grammar, "ltok", None), "vocab_size", 0) or 0) or None
+            if not consume_tokens_non_poisoning(
+                m, [t_orig], allow_guard_fail_open=True, vocab_size=vsz_g
+            ):
+                done[orig_b] = True
+                queues[orig_b].clear()
+                return
             gen_toks[orig_b].append(t_orig)
             contexts[orig_b].append(t_orig)
             if m.is_stopped() and m.is_accepting():
@@ -455,8 +407,9 @@ def run_decode_batch(
                 return
             queues[orig_b].append(t_orig)
             ff = m.compute_ff_tokens()
-            if ff:
-                m.consume_tokens(ff)
+            if ff and consume_tokens_non_poisoning(
+                m, ff, allow_guard_fail_open=True, vocab_size=vsz_g
+            ):
                 gen_toks[orig_b].extend(ff)
                 contexts[orig_b].extend(ff)
                 ff_skipped += len(ff)
@@ -482,17 +435,25 @@ def run_decode_batch(
 
         def _sample_rows(logits_2d: mx.array, row_indices: Sequence[int]) -> None:
             """Sample `row_indices` from `[len(active), V_eff]` logits, copying float32 rows only when needed."""
+            nonlocal mask_fallbacks, ff_skipped
             last_x = cache.get("_last_x_in")
             if temperature > 0.0:
-                gathered = gather_topk_stats_mlx(logits_2d, temperature=temperature, top_k=128) if grammar is None else None
+                can_batch_topk = bool(grammar is None or (0.0 < float(top_p) < 1.0))
+                gathered = (
+                    gather_topk_stats_mlx(logits_2d, temperature=temperature, top_k=128)
+                    if can_batch_topk
+                    else None
+                )
                 if gathered is not None:
                     ti_arr, tv_arr, lse_arr = gathered
+                    v_dim_b = int(logits_2d.shape[-1])
                     fb_rows_k: list[tuple[int, dict[int, float]]] = []
                     for r in row_indices:
                         b = active[r]
-                        pen = _row_repeat_penalties(b, constrained=False)
+                        m_b = matchers[b] if grammar is not None else None
+                        pen = _row_repeat_penalties(b, constrained=(m_b is not None))
                         if not pen:
-                            sampled = try_sample_topk_row(
+                            res_k = try_sample_topk_row(
                                 ti_arr[r],
                                 tv_arr[r],
                                 float(lse_arr[r]),
@@ -500,19 +461,54 @@ def run_decode_batch(
                                 temperature=temperature,
                                 top_p=top_p,
                                 rng=rng,
+                                grammar=grammar if m_b is not None else None,
+                                matcher=m_b,
+                                vocab_size=v_dim_b,
+                                return_was_masked=True,
                             )
-                            if sampled is not None and sampled >= 0:
-                                if sampled in stop_token_ids:
-                                    done[b] = True
-                                    queues[b].clear()
+                            if res_k is not None and res_k[0] >= 0:
+                                sampled, fell = res_k
+                                if m_b is None:
+                                    if sampled in stop_token_ids:
+                                        done[b] = True
+                                        queues[b].clear()
+                                    else:
+                                        gen_toks[b].append(sampled)
+                                        contexts[b].append(sampled)
+                                        if len(gen_toks[b]) >= max_tokens:
+                                            done[b] = True
+                                            queues[b].clear()
+                                        else:
+                                            queues[b].append(sampled)
                                 else:
+                                    if fell:
+                                        mask_fallbacks += 1
+                                    vsz_k = int(getattr(getattr(grammar, "ltok", None), "vocab_size", 0) or 0) or None
+                                    if not consume_tokens_non_poisoning(
+                                        m_b, [sampled], allow_guard_fail_open=True, vocab_size=vsz_k
+                                    ):
+                                        done[b] = True
+                                        queues[b].clear()
+                                        continue
                                     gen_toks[b].append(sampled)
                                     contexts[b].append(sampled)
-                                    if len(gen_toks[b]) >= max_tokens:
+                                    if (m_b.is_stopped() and m_b.is_accepting()) or len(gen_toks[b]) >= max_tokens:
                                         done[b] = True
                                         queues[b].clear()
                                     else:
                                         queues[b].append(sampled)
+                                        ff = m_b.compute_ff_tokens()
+                                        if ff and consume_tokens_non_poisoning(
+                                            m_b, ff, allow_guard_fail_open=True, vocab_size=vsz_k
+                                        ):
+                                            gen_toks[b].extend(ff)
+                                            contexts[b].extend(ff)
+                                            ff_skipped += len(ff)
+                                            if (m_b.is_stopped() and m_b.is_accepting()) or len(gen_toks[b]) >= max_tokens:
+                                                done[b] = True
+                                                queues[b].clear()
+                                            else:
+                                                queues[b].extend(ff)
                                 continue
                         fb_rows_k.append((r, pen))
                     if not fb_rows_k:
@@ -830,10 +826,11 @@ def run_decode_prompt_lookup(
 
         assert matchers is not None
         m = matchers[orig_b]
+        vsz_pl = int(getattr(getattr(grammar, "ltok", None), "vocab_size", 0) or 0) or None
         if row_logits is None:
             t_orig = int(new_to_old[argmax_j])
             pen = _pl_repeat_penalties(orig_b) if t_orig not in stop_token_ids else {}
-            if (pen and t_orig in pen) or not m.validate_tokens([t_orig]):
+            if (pen and t_orig in pen) or not validate_token_non_poisoning(m, t_orig, vocab_size=vsz_pl):
                 return False  # Signal caller to fetch lazy row_logits!
         else:
             t_orig, fell_back = _pick_valid_token_safe(
@@ -841,7 +838,12 @@ def run_decode_prompt_lookup(
             )
             if fell_back:
                 mask_fallbacks += 1
-        m.consume_token(t_orig)
+        if not consume_tokens_non_poisoning(
+            m, [t_orig], allow_guard_fail_open=True, vocab_size=vsz_pl
+        ):
+            done[orig_b] = True
+            queues[orig_b].clear()
+            return True
         gen_toks[orig_b].append(t_orig)
         contexts[orig_b].append(t_orig)
         if m.is_stopped() and m.is_accepting():
@@ -850,8 +852,9 @@ def run_decode_prompt_lookup(
             return True
         queues[orig_b].append(t_orig)
         ff = m.compute_ff_tokens()
-        if ff:
-            m.consume_tokens(ff)
+        if ff and consume_tokens_non_poisoning(
+            m, ff, allow_guard_fail_open=True, vocab_size=vsz_pl
+        ):
             gen_toks[orig_b].extend(ff)
             contexts[orig_b].extend(ff)
             ff_skipped += len(ff)
@@ -922,6 +925,14 @@ def run_decode_prompt_lookup(
 
         B_cur = len(active)
         eff_step = L_step
+        cur_swa_cap = FastGemma4Model._cache_swa_cap(cache)
+        win_sz = int(getattr(model, "window_size", 512))
+        if eff_step > 1 and cur_swa_cap > 0 and cur_swa_cap < win_sz + eff_step - 1:
+            priv_max = int(mx.max(off_cur).item()) - int(cache.get("l_sys", 0))  # guard: allow-sync (ring wrap check)
+            if priv_max + eff_step - 1 >= cur_swa_cap:
+                safe_wrap = max(1, cur_swa_cap - win_sz + 1)
+                safe_prewrap = max(1, cur_swa_cap - priv_max)
+                eff_step = min(eff_step, max(safe_wrap, safe_prewrap))
         batch_seq = np.zeros((B_cur, eff_step), dtype=np.int32)
         n_ff_feed = [0] * B_cur
         drafts: list[list[int]] = [[] for _ in range(B_cur)]
@@ -1010,7 +1021,8 @@ def run_decode_prompt_lookup(
                     break
                 if grammar is not None:
                     assert matchers is not None
-                    if not matchers[b].validate_tokens([pred_orig]):
+                    vsz_plv = int(getattr(getattr(grammar, "ltok", None), "vocab_size", 0) or 0) or None
+                    if not validate_token_non_poisoning(matchers[b], pred_orig, vocab_size=vsz_plv):
                         lg_full_np = _fallback_sample_step_row(b, r, pos, lg_full_np, lg_step, last_x_step, am_list)
                         acc_lens[r] = nf + matched
                         total_acc += nf + matched
@@ -1028,7 +1040,16 @@ def run_decode_prompt_lookup(
                 if pred_orig == d_tok:
                     if grammar is not None:
                         assert matchers is not None
-                        matchers[b].consume_token(pred_orig)
+                        vsz_plc = int(getattr(getattr(grammar, "ltok", None), "vocab_size", 0) or 0) or None
+                        if not consume_tokens_non_poisoning(
+                            matchers[b], [pred_orig], allow_guard_fail_open=True, vocab_size=vsz_plc
+                        ):
+                            done[b] = True
+                            queues[b].clear()
+                            acc_lens[r] = nf + matched
+                            total_acc += nf + matched
+                            stopped = True
+                            break
                     gen_toks[b].append(pred_orig)
                     contexts[b].append(pred_orig)
                     matched += 1
@@ -1049,8 +1070,9 @@ def run_decode_prompt_lookup(
                             stopped = True
                             break
                         ff = matchers[b].compute_ff_tokens()
-                        if ff:
-                            matchers[b].consume_tokens(ff)
+                        if ff and consume_tokens_non_poisoning(
+                            matchers[b], ff, allow_guard_fail_open=True, vocab_size=vsz_plc
+                        ):
                             gen_toks[b].extend(ff)
                             contexts[b].extend(ff)
                             ff_skipped += len(ff)
@@ -1166,7 +1188,7 @@ def run_decode_session_suffix_b1(
     drafter.begin_request(doc_prompt)
     synced_len = len(doc_prompt)
 
-    matcher = grammar.new_matcher() if grammar is not None else None
+    matcher, json_layout = new_doc_matcher(grammar)
     gen_toks: list[int] = []
     ctx: list[int] = [int(t) for t in doc_prompt]
     queue: collections.deque[int] = collections.deque()
@@ -1295,7 +1317,12 @@ def run_decode_session_suffix_b1(
             return
 
         assert matcher is not None
-        matcher.consume_token(pred)
+        if not consume_tokens_non_poisoning(
+            matcher, [pred], allow_guard_fail_open=True, vocab_size=vocab_size
+        ):
+            done = True
+            queue.clear()
+            return
         gen_toks.append(pred)
         ctx.append(pred)
         if matcher.is_stopped() and matcher.is_accepting():
@@ -1304,8 +1331,9 @@ def run_decode_session_suffix_b1(
             return
         queue.append(pred)
         ff = matcher.compute_ff_tokens()
-        if ff:
-            matcher.consume_tokens(ff)
+        if ff and consume_tokens_non_poisoning(
+            matcher, ff, allow_guard_fail_open=True, vocab_size=vocab_size
+        ):
             gen_toks.extend(ff)
             ctx.extend(ff)
             ff_skipped += len(ff)
@@ -1459,7 +1487,12 @@ def run_decode_session_suffix_b1(
                     break
             else:
                 assert matcher is not None
-                matcher.consume_token(pred_orig)
+                if not consume_tokens_non_poisoning(
+                    matcher, [pred_orig], allow_guard_fail_open=True, vocab_size=vocab_size
+                ):
+                    done = True
+                    queue.clear()
+                    break
                 gen_toks.append(pred_orig)
                 ctx.append(pred_orig)
                 matched_next = (pos + 1 < len(verify_seq)) and (int(verify_seq[pos + 1]) == pred_orig)
@@ -1470,8 +1503,9 @@ def run_decode_session_suffix_b1(
                     queue.clear()
                     break
                 ff = matcher.compute_ff_tokens()
-                if ff:
-                    matcher.consume_tokens(ff)
+                if ff and consume_tokens_non_poisoning(
+                    matcher, ff, allow_guard_fail_open=True, vocab_size=vocab_size
+                ):
                     gen_toks.extend(ff)
                     ctx.extend(ff)
                     ff_skipped += len(ff)
@@ -1533,6 +1567,7 @@ def run_decode_session_suffix_b1(
         "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
         "used_speculative": True,
         "speculative_backend": "session_suffix_linear",
+        "per_item_json_layout": [json_layout],
         "k0_steps": k0_steps,
         "spec_verify_calls": spec_verify_calls,
         "total_draft_proposed": total_draft_proposed,
@@ -1572,6 +1607,12 @@ def run_decode_suffix_mtp_cascade_b1(
     decode_fn: Callable[[Sequence[int]], str] | None = None,
     catchup_tracker: LazyMtpCatchupTracker | None = None,
     mtp_catchup_fn: Callable[[list[int], mx.array, list[int], bool], None] | None = None,
+    slot_id: int = 0,
+    initial_matcher: Any | None = None,
+    initial_gen_toks: Sequence[int] | None = None,
+    initial_pending_tok: int | None = None,
+    allow_multi_slot_cache: bool = False,
+    ff_splice: bool | None = None,
 ) -> dict[str, Any]:
     """Exact `B == 1` dense Gemma-4 cascade: `0 ms SessionSuffixTree -> stateless Gemma4MtpDrafter -> L_q=1` (`fs-306e`).
 
@@ -1579,13 +1620,30 @@ def run_decode_suffix_mtp_cascade_b1(
     (`swa_ring_cap >= window_size + max_draft_k`, `1024` for Gemma-4 `window_size=512`), delivering
     `100%` SHA-256 bit-exact greedy parity with `L_q = 1` vanilla decode across unconstrained prose,
     code-edit/QA sessions, `llguidance` JSON grammar + FF jump, and `repeat_4gram_breaker`.
+    Supports opt-in zero-copy in-place continuation of a sole surviving slot in a multi-slot rolling
+    cache (`allow_multi_slot_cache=True`, `slot_id=s`, `initial_pending_tok=...`).
     """
-    if int(cache.get("batch_size", 1)) != 1:
+    b_cache = int(cache.get("batch_size", 1))
+    if not allow_multi_slot_cache and b_cache != 1:
         raise ValueError(f"run_decode_suffix_mtp_cascade_b1 requires batch_size==1, got {cache.get('batch_size')}")
+    eff_slot_id = int(slot_id)
+    if not (0 <= eff_slot_id < b_cache):
+        raise ValueError(f"slot_id={eff_slot_id} out of bounds for cache batch_size={b_cache}")
     if bool(getattr(model, "enable_moe", False)):
         raise ValueError("run_decode_suffix_mtp_cascade_b1 is strictly gated to dense non-MoE models")
 
-    from .mtp_drafter import _ConstrainedMtpWalker, recommended_mtp_draft_k
+    from .mtp_drafter import (
+        DEFAULT_GEMMA4_MTP_FF_SPLICE,
+        MAX_GEMMA4_FF_SPLICE_PREFIX,
+        _ConstrainedMtpWalker,
+        recommended_mtp_draft_k,
+    )
+
+    eff_ff_splice = resolve_mtp_ff_splice(
+        ff_splice,
+        temperature=0.0,
+        default_greedy=DEFAULT_GEMMA4_MTP_FF_SPLICE,
+    )
 
     t_dec0 = time.perf_counter()
     new_to_old = model.new_to_old
@@ -1636,8 +1694,18 @@ def run_decode_suffix_mtp_cascade_b1(
         _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
     )
 
-    matcher = grammar.new_matcher() if grammar is not None else None
-    slot_idx = mx.array([0], dtype=mx.int32)
+    if initial_matcher is not None:
+        matcher = initial_matcher
+        json_layout = (
+            "fixed"
+            if type(grammar) is GrammarHelper and grammar.separators == (",", ": ") and grammar.whitespace_flexible is False
+            else ("flexible" if grammar.whitespace_flexible else "compact")
+            if type(grammar) is GrammarHelper and grammar.separators == (",", ":") and type(grammar.whitespace_flexible) is bool
+            else None
+        )
+    else:
+        matcher, json_layout = new_doc_matcher(grammar)
+    slot_idx = mx.array([eff_slot_id], dtype=mx.int32)
     off_cur = init_off.reshape(1).astype(mx.int32)
 
     l_sys = int(cache.get("l_sys", 0))
@@ -1670,9 +1738,22 @@ def run_decode_suffix_mtp_cascade_b1(
         return max(0, k_lim)
 
     # Evaluate initial argmax & offset once (zero per-step .item() syncs on off_cur afterwards).
+    is_continuation = initial_pending_tok is not None
     init_x_row: mx.array | None = None
     init_lg_mx: mx.array | None = None
-    if init_am is None:
+    am0_val = 0
+    if is_continuation:
+        if init_x is not None:
+            if init_x.ndim == 3:
+                init_x_row = init_x[0, 0]
+            elif init_x.ndim == 2:
+                init_x_row = init_x[0]
+            else:
+                init_x_row = init_x
+            mx.eval(off_cur, init_x_row)  # guard: allow-eval (B=1 continuation handoff init)
+        else:
+            mx.eval(off_cur)  # guard: allow-eval (B=1 continuation handoff offset)
+    elif init_am is None:
         if init_x.ndim == 3 and int(init_x.shape[-1]) == len(new_to_old):
             init_lg_mx = init_x[0, 0]
             am0_mx = mx.argmax(init_lg_mx, axis=-1).astype(mx.int32)
@@ -1697,12 +1778,21 @@ def run_decode_suffix_mtp_cascade_b1(
         am0_val = int(init_am[0].item())
         if am0_val < 0:
             raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 init_am")
-    if init_x_row is None and cache.get("_last_x_in") is not None:
+    if (not is_continuation) and init_x_row is None and cache.get("_last_x_in") is not None:
         lx = cache["_last_x_in"]
         init_x_row = lx[0, 0] if lx.ndim == 3 else lx[0]
     off_int = int(off_cur[0].item())
 
-    ctx: list[int] = [int(t) for t in prompt_ids]
+    if is_continuation:
+        gen_toks: list[int] = (
+            [int(t) for t in initial_gen_toks]
+            if initial_gen_toks is not None
+            else [int(initial_pending_tok)]
+        )
+        ctx: list[int] = [int(t) for t in prompt_ids] + list(gen_toks)
+    else:
+        gen_toks = []
+        ctx = [int(t) for t in prompt_ids]
     if suffix_drafter is not None:
         suffix_drafter.begin_request(ctx)
     synced_len = len(ctx)
@@ -1728,17 +1818,34 @@ def run_decode_suffix_mtp_cascade_b1(
         if grammar is not None and mtp_drafter is not None:
             n_indexed_walker = _update_ngrams_from_tail(prompt_t3, prompt_t2, ctx, n_indexed_walker)
 
-    gen_toks: list[int] = []
-    queue: collections.deque[int] = collections.deque()
-    done = bool(max_tokens <= 0)
-    verify_steps = 1
+    if is_continuation:
+        queue: collections.deque[int] = collections.deque([int(initial_pending_tok)])
+        done = bool(len(gen_toks) >= max_tokens or (matcher is not None and matcher.is_stopped()))
+        verify_steps = 0
+        seed_h: mx.array | None = init_x_row.reshape(1, -1) if init_x_row is not None else None
+        seed_valid: bool = bool(seed_h is not None)
+    else:
+        queue = collections.deque()
+        done = bool(max_tokens <= 0)
+        verify_steps = 1
+        seed_h = init_x_row[None, :] if init_x_row is not None else None
+        seed_valid = False
     ff_skipped = 0
+    ff_bypassed = 0
+    ff_spliced = 0
     ff_jump_steps = 0
     ff_jump_tokens = 0
     mask_fallbacks = 0
     max_lq_observed = 1
-    seed_h: mx.array | None = init_x_row[None, :] if init_x_row is not None else None
-    seed_valid: bool = False
+    has_cold_head = getattr(model, "_cold_lm_head", None) is not None
+
+    def _can_bypass_ff_tok(tid: int) -> bool:
+        if matcher is None or tid in stop_token_ids or not (0 <= tid < vocab_size):
+            return False
+        if old_to_new is not None and not has_cold_head:
+            if not (0 <= tid < len(old_to_new) and int(old_to_new[tid]) >= 0):
+                return False
+        return bool(matcher.validate_tokens([tid]))
 
     def _compute_row_logits_1d(x_row_1d: mx.array | None, precomputed_lg_mx: mx.array | None = None) -> np.ndarray:
         if precomputed_lg_mx is not None:
@@ -1818,7 +1925,13 @@ def run_decode_suffix_mtp_cascade_b1(
             return
 
         assert matcher is not None
-        matcher.consume_token(pred)
+        if not consume_tokens_non_poisoning(
+            matcher, [pred], allow_guard_fail_open=True, vocab_size=vocab_size
+        ):
+            done = True
+            queue.clear()
+            seed_valid = False
+            return
         gen_toks.append(pred)
         _append_ctx_tok(pred)
         if matcher.is_stopped() and matcher.is_accepting():
@@ -1828,8 +1941,9 @@ def run_decode_suffix_mtp_cascade_b1(
             return
         queue.append(pred)
         ff = matcher.compute_ff_tokens()
-        if ff:
-            matcher.consume_tokens(ff)
+        if ff and consume_tokens_non_poisoning(
+            matcher, ff, allow_guard_fail_open=True, vocab_size=vocab_size
+        ):
             gen_toks.extend(ff)
             _append_ctx_toks(ff)
             ff_skipped += len(ff)
@@ -1844,7 +1958,7 @@ def run_decode_suffix_mtp_cascade_b1(
             queue.clear()
             seed_valid = False
             return
-        if len(queue) == 1 and x_row_1d is not None:
+        if (len(queue) == 1 or (eff_ff_splice and len(queue) >= 1)) and x_row_1d is not None:
             seed_h = x_row_1d.reshape(1, -1)
             seed_valid = True
         else:
@@ -1860,13 +1974,23 @@ def run_decode_suffix_mtp_cascade_b1(
         is_suffix_route: bool,
     ) -> int:
         """Exact root-to-leaf verification over `verify_seq = [root] + drafts`, returning `n_draft_acc`."""
-        nonlocal done, ff_skipped, seed_h, seed_valid
+        nonlocal done, ff_skipped, ff_bypassed, seed_h, seed_valid
         n_draft_acc = 0
         last_seed_col = 0
         pos = 0
         seq_len = len(verify_seq)
         while pos < seq_len:
-            pred_orig = _resolve_pred_token(x_t[0, pos], am_list[pos])
+            bypassed_tok: int | None = None
+            if grammar is not None and matcher is not None and eff_ff_splice and (not is_suffix_route):
+                ff_pre = take_ff_prefix(matcher, stop_token_ids)
+                if ff_pre and _can_bypass_ff_tok(int(ff_pre[0])):
+                    bypassed_tok = int(ff_pre[0])
+                    ff_bypassed += 1
+            pred_orig = (
+                bypassed_tok
+                if bypassed_tok is not None
+                else _resolve_pred_token(x_t[0, pos], am_list[pos])
+            )
             if grammar is None:
                 if pred_orig in stop_token_ids:
                     done = True
@@ -1899,7 +2023,14 @@ def run_decode_suffix_mtp_cascade_b1(
                 break
 
             assert matcher is not None
-            matcher.consume_token(pred_orig)
+            if not consume_tokens_non_poisoning(
+                matcher, [pred_orig], allow_guard_fail_open=True, vocab_size=vocab_size
+            ):
+                done = True
+                queue.clear()
+                seed_valid = False
+                last_seed_col = pos
+                break
             gen_toks.append(pred_orig)
             _append_ctx_tok(pred_orig)
             matched_next = (pos + 1 < seq_len) and (int(verify_seq[pos + 1]) == pred_orig)
@@ -1912,8 +2043,9 @@ def run_decode_suffix_mtp_cascade_b1(
                 last_seed_col = pos
                 break
             ff = matcher.compute_ff_tokens()
-            if ff:
-                matcher.consume_tokens(ff)
+            if ff and consume_tokens_non_poisoning(
+                matcher, ff, allow_guard_fail_open=True, vocab_size=vocab_size
+            ):
                 gen_toks.extend(ff)
                 _append_ctx_toks(ff)
                 ff_skipped += len(ff)
@@ -1940,7 +2072,10 @@ def run_decode_suffix_mtp_cascade_b1(
                         continue
                     queue.extend(ff_rem)
                     last_seed_col = pos + 1 + n_ff_in_dr
-                    if len(queue) == 1 and last_seed_col < int(x_t.shape[1]):
+                    if (
+                        (len(queue) == 1 or (eff_ff_splice and not is_suffix_route))
+                        and last_seed_col < int(x_t.shape[1])
+                    ):
                         seed_h = x_t[0, last_seed_col : last_seed_col + 1, :]
                         seed_valid = True
                     else:
@@ -1953,7 +2088,11 @@ def run_decode_suffix_mtp_cascade_b1(
                 else:
                     queue.append(pred_orig)
                     queue.extend(ff)
-                    seed_valid = False
+                    if eff_ff_splice and (not is_suffix_route) and pos < int(x_t.shape[1]):
+                        seed_h = x_t[0, pos : pos + 1, :]
+                        seed_valid = True
+                    else:
+                        seed_valid = False
                 last_seed_col = pos
                 break
             if matched_next:
@@ -1988,12 +2127,83 @@ def run_decode_suffix_mtp_cascade_b1(
         _ = last_seed_col, is_suffix_route
         return n_draft_acc
 
-    if not done:
+    if (not is_continuation) and (not done):
         _sample_single(init_x_row, am0_val, init_lg_mx)
 
     while not done and queue:
-        # Branch A: Forced llguidance span (`len(queue) > 1`) via `keep_from_col` FF jump
+        # Branch A: Forced llguidance span (`len(queue) > 1`) -> GaaD MTP FF-splice or `keep_from_col` FF jump
         if len(queue) > 1:
+            m_pend = len(queue)
+            if (
+                eff_ff_splice
+                and grammar is not None
+                and matcher is not None
+                and mtp_drafter is not None
+                and seed_valid
+                and seed_h is not None
+                and catchup_tracker is None
+                and not (eff_breaker is not None and eff_breaker.tripped)
+                and not (matcher.is_stopped() and matcher.is_accepting())
+                and 2 <= m_pend <= MAX_GEMMA4_FF_SPLICE_PREFIX
+                and hasattr(mtp_drafter, "draft_k_candidates_from_prefix")
+            ):
+                avail_k = min(eff_mtp_k, _safe_extra_k(off_int, max_draft_k) - (m_pend - 1))
+                if avail_k >= 1:
+                    pend_toks = list(queue)
+                    mtp_cands = mtp_drafter.draft_k_candidates_from_prefix(
+                        mx.array([pend_toks], dtype=mx.int32),
+                        seed_h,
+                        cache,
+                        off_cur,
+                        avail_k,
+                        top_m=max(1, int(constrained_top_m)),
+                        slot_idx=slot_idx,
+                    )
+                    mx.eval(mtp_cands)  # guard: allow-eval (GaaD FF-splice MTP candidate readback)
+                    walker = _ConstrainedMtpWalker(
+                        matcher, vocab_size, stop_token_ids, prompt_t3, prompt_t2, ff_splice=True
+                    )
+                    row_dr = walker.build_draft(mtp_cands.tolist()[0][:avail_k], ctx, avail_k)
+                    if row_dr:
+                        queue.clear()
+                        dr_s = [int(t) for t in row_dr[:avail_k]]
+                        verify_seq = pend_toks + dr_s
+                        max_lq_observed = max(max_lq_observed, len(verify_seq))
+                        prev_off = off_int
+                        x_t, am_t = model.forward_verify_mtp_slot(
+                            mx.array([verify_seq], dtype=mx.int32),
+                            cache,
+                            off_cur,
+                            slot_idx,
+                            return_logits=False,
+                            keep_from_col=m_pend - 1,
+                        )
+                        mx.eval(am_t, x_t)  # guard: allow-eval (GaaD FF-splice MTP verify argmax D2H)
+                        am_list = [int(v) for v in am_t[0].tolist()]
+                        if any(v < 0 for v in am_list):
+                            raise FloatingPointError(
+                                "NaN logits detected in run_decode_suffix_mtp_cascade_b1 FF-splice MTP"
+                            )
+                        verify_steps += 1
+                        ff_jump_steps += 1
+                        ff_jump_tokens += m_pend
+                        ff_spliced += m_pend
+                        eff_keep = len(verify_seq) - int(x_t.shape[1])
+                        col_base = max(0, (m_pend - 1) - eff_keep)
+                        n_draft_acc = _verify_and_accept_sequence(
+                            verify_seq[m_pend - 1 :],
+                            x_t[:, col_base:, :],
+                            am_list[col_base:],
+                            prev_seed_h=None,
+                            prev_off_int=prev_off,
+                            is_suffix_route=False,
+                        )
+                        adv = m_pend + n_draft_acc
+                        off_int += adv
+                        off_cur = off_cur + adv
+                        router.record_mtp(len(dr_s), n_draft_acc)
+                        continue
+
             span = list(queue)
             queue.clear()
             pos_sp = 0
@@ -2264,12 +2474,16 @@ def run_decode_suffix_mtp_cascade_b1(
         "verify_steps": verify_steps,
         "acc_tok_per_step": tot_gen / max(verify_steps, 1),
         "ff_tokens": ff_skipped + upfront_len,
+        "ff_tokens_delta": ff_skipped,
+        "ff_bypassed": ff_bypassed,
+        "ff_spliced": ff_spliced,
         "ff_jump_steps": ff_jump_steps,
         "ff_jump_tokens": ff_jump_tokens,
         "mask_fallbacks": mask_fallbacks,
         "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
         "used_speculative": bool(suffix_drafter is not None or mtp_drafter is not None),
         "speculative_backend": backend_name,
+        "per_item_json_layout": [json_layout],
         "k0_steps": router.k0_steps,
         "hysteresis_suppressed_steps": router.hysteresis_suppressed_steps,
         "suffix_verify_calls": router.suffix_verify_calls,
@@ -2327,6 +2541,10 @@ def run_decode_rolling(
     collect_valid_lse: bool = False,
     repeat_4gram_breaker: bool | None = None,
     decode_fn: Callable[[Sequence[int]], str] | None = None,
+    mtp_drafter: Any | None = None,
+    mtp_drafter_fn: Callable[[], Any | None] | None = None,
+    suffix_drafter: SessionSuffixTree | None = None,
+    b1_mtp_handoff: bool = True,
 ) -> dict[str, Any]:
     """
     Continuous length-sorted slot-refill rolling GPU (+ optional Async Hybrid ANE+GPU) scheduler:
@@ -2372,13 +2590,11 @@ def run_decode_rolling(
             return len(up_fn(d))
         return len(getattr(g, "upfront_ff", ()))
 
+    layouts: list[str | None] = [None] * N
+
     def _new_doc_matcher(d: int, g: Any) -> Any:
-        if g is None:
-            return None
-        by_doc = getattr(g, "new_matcher_for_doc", None)
-        if callable(by_doc):
-            return by_doc(d)
-        return g.new_matcher()
+        matcher, layouts[d] = new_doc_matcher(g, d)
+        return matcher
 
     if N == 0:
         empty_res: dict[str, Any] = {
@@ -2396,6 +2612,9 @@ def run_decode_rolling(
             "mask_fallbacks": 0,
             "decode_tok_s": 0.0,
             "used_speculative": False,
+            "b1_handoffs": 0,
+            "b1_mtp_handoffs": 0,
+            "b1_suffix_handoffs": 0,
             "used_ane_ring": False,
             "ane_cohorts": 0,
             "ane_busy_sec": 0.0,
@@ -2432,6 +2651,9 @@ def run_decode_rolling(
             "mask_fallbacks": 0,
             "decode_tok_s": 0.0,
             "used_speculative": False,
+            "b1_handoffs": 0,
+            "b1_mtp_handoffs": 0,
+            "b1_suffix_handoffs": 0,
             "used_ane_ring": False,
             "ane_cohorts": 0,
             "ane_busy_sec": 0.0,
@@ -2454,7 +2676,10 @@ def run_decode_rolling(
     # hold the window plus one drain, or the SWA wrap guard splits drains into one-token calls.
     tail_drain_on = tail_ff_max_b > 0 and max_ff_drain > 1
     if tail_drain_on:
-        eff_swa_ring_cap = max(eff_swa_ring_cap, 1 << (win_sz + max(16, int(max_ff_drain)) - 2).bit_length())
+        eff_swa_ring_cap = max(
+            eff_swa_ring_cap,
+            compute_safe_spec_swa_ring_cap(win_sz, max_l_q=max(16, int(max_ff_drain))),
+        )
     slot_cache_kwargs: dict[str, Any] = {
         "batch_size": B_slots,
         "doc_cap_full": eff_doc_cap_full,
@@ -2491,7 +2716,9 @@ def run_decode_rolling(
     slot_matcher: list[Any] = [None] * B_slots
     slot_queue: list[collections.deque[int]] = [collections.deque() for _ in range(B_slots)]
     slot_off = [0] * B_slots
+    slot_last_x: list[mx.array | None] = [None] * B_slots
     free_slots = list(range(B_slots))
+    peak_active_slots = 0
 
     in_toks_np = np.empty((B_slots, 1), dtype=np.int32)
     offs_np = np.empty(B_slots, dtype=np.int32)
@@ -2514,7 +2741,29 @@ def run_decode_rolling(
     ane_cohorts = 0
     ane_busy_sec = 0.0
     ane_nan_fallbacks = 0
+    ane_covered_tokens = 0
     gpu_boot_cohorts = 0
+    b1_handoffs = 0
+    b1_mtp_handoffs = 0
+    b1_suffix_handoffs = 0
+    used_speculative = False
+    has_v_only_layers = any(bool(c.get("v_only", False)) for c in cache.get("layers", ()))
+    eff_b1_mtp_drafter = None if has_v_only_layers else mtp_drafter
+    eff_b1_mtp_resolver = (
+        None if (has_v_only_layers or eff_b1_mtp_drafter is not None) else mtp_drafter_fn
+    )
+    b1_handoff_enabled = bool(
+        b1_mtp_handoff
+        and float(temperature) <= 0.0
+        and (not want_telem)
+        and (not bool(getattr(model, "enable_moe", False)))
+        and hasattr(model, "forward_verify_mtp_slot")
+        and (
+            eff_b1_mtp_drafter is not None
+            or eff_b1_mtp_resolver is not None
+            or suffix_drafter is not None
+        )
+    )
 
     stop_event = threading.Event()
     ready_q: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -2527,6 +2776,7 @@ def run_decode_rolling(
         slot_grammar[slot_s] = None
         slot_matcher[slot_s] = None
         slot_queue[slot_s].clear()
+        slot_last_x[slot_s] = None
         free_slots.append(slot_s)
 
     def _process_sampled_token(slot_s: int, orig_id: int) -> None:
@@ -2555,14 +2805,15 @@ def run_decode_rolling(
         slot_queue[slot_s].append(orig_id)
         ff = m.compute_ff_tokens()
         if ff:
-            m.consume_tokens(ff)
-            gen_toks[d].extend(ff)
-            ff_skipped += len(ff)
-            if m.is_stopped() and m.is_accepting():
-                valid_schemas[d] = True
-                _free_slot(slot_s)
-                return
-            slot_queue[slot_s].extend(ff)
+            vsz_sf = int(getattr(getattr(slot_grammar[slot_s], "ltok", None), "vocab_size", 0) or 0) or None
+            if consume_tokens_non_poisoning(m, ff, allow_guard_fail_open=True, vocab_size=vsz_sf):
+                gen_toks[d].extend(ff)
+                ff_skipped += len(ff)
+                if m.is_stopped() and m.is_accepting():
+                    valid_schemas[d] = True
+                    _free_slot(slot_s)
+                    return
+                slot_queue[slot_s].extend(ff)
         if len(gen_toks[d]) >= max_tokens:
             valid_schemas[d] = bool(m.is_stopped() and m.is_accepting())
             _free_slot(slot_s)
@@ -2645,18 +2896,22 @@ def run_decode_rolling(
             last_x = cache.get("_last_x_in")
             all_unconstrained = all(slot_grammar[s] is None for s in target_slots)
             lg_flat_mx = x_or_lg[:, 0, :]
+            can_roll_topk = bool(all_unconstrained or (0.0 < float(top_p) < 1.0))
             gathered_roll = (
                 gather_topk_stats_mlx(lg_flat_mx, temperature=temperature, top_k=128)
-                if all_unconstrained
+                if can_roll_topk
                 else None
             )
             if gathered_roll is not None:
                 ti_arr, tv_arr, lse_arr = gathered_roll
+                v_dim_r = int(lg_flat_mx.shape[-1])
                 fb_roll_k: list[tuple[int, int, dict[int, float]]] = []
                 for r, s in enumerate(target_slots):
-                    pen = _slot_repeat_penalties(s, constrained=False)
+                    g_slot = slot_grammar[s]
+                    m_slot = slot_matcher[s] if g_slot is not None else None
+                    pen = _slot_repeat_penalties(s, constrained=(g_slot is not None))
                     if not pen:
-                        oid = try_sample_topk_row(
+                        res_r = try_sample_topk_row(
                             ti_arr[r],
                             tv_arr[r],
                             float(lse_arr[r]),
@@ -2664,8 +2919,22 @@ def run_decode_rolling(
                             temperature=temperature,
                             top_p=top_p,
                             rng=rng,
+                            grammar=g_slot,
+                            matcher=m_slot,
+                            vocab_size=v_dim_r,
+                            return_was_masked=True,
                         )
-                        if oid is not None and oid >= 0:
+                        if res_r is not None and res_r[0] >= 0:
+                            oid, fell = res_r
+                            if g_slot is not None and m_slot is not None:
+                                if fell:
+                                    mask_fallbacks += 1
+                                vsz_rk = int(getattr(getattr(g_slot, "ltok", None), "vocab_size", 0) or 0) or None
+                                if not consume_tokens_non_poisoning(
+                                    m_slot, [oid], allow_guard_fail_open=True, vocab_size=vsz_rk
+                                ):
+                                    _free_slot(s)
+                                    continue
                             _process_sampled_token(s, oid)
                             continue
                     fb_roll_k.append((r, s, pen))
@@ -2674,13 +2943,37 @@ def run_decode_rolling(
                 fb_idx_mx = mx.array([x[0] for x in fb_roll_k], dtype=mx.int32)
                 lg_sub = np.asarray(lg_flat_mx[fb_idx_mx, :].astype(mx.float32))
                 for k_pos, (r, s, pen) in enumerate(fb_roll_k):
+                    g_slot = slot_grammar[s]
                     row_lg = lg_sub[k_pos]
                     am_j = int(am_np[r])
                     if pen:
                         row_lg, am_j = _apply_repeat_penalties_row(row_lg, pen, old_to_new)
-                    oid = sample_unconstrained(
-                        row_lg, new_to_old, am_j, temperature=temperature, top_p=top_p, rng=rng
-                    )
+                    if g_slot is None:
+                        oid = sample_unconstrained(
+                            row_lg, new_to_old, am_j, temperature=temperature, top_p=top_p, rng=rng
+                        )
+                    else:
+                        m = slot_matcher[s]
+                        xr = last_x[r, 0] if last_x is not None else None
+                        oid, fell = _pick_valid_token_safe(
+                            g_slot,
+                            model,
+                            m,
+                            row_lg,
+                            am_j,
+                            x_row_mx=xr,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                        )
+                        if fell:
+                            mask_fallbacks += 1
+                        vsz_rf = int(getattr(getattr(g_slot, "ltok", None), "vocab_size", 0) or 0) or None
+                        if not consume_tokens_non_poisoning(
+                            m, [oid], allow_guard_fail_open=True, vocab_size=vsz_rf
+                        ):
+                            _free_slot(s)
+                            continue
                     _process_sampled_token(s, oid)
                 return
 
@@ -2712,7 +3005,12 @@ def run_decode_rolling(
                     )
                     if fell:
                         mask_fallbacks += 1
-                    m.consume_token(oid)
+                    vsz_rn = int(getattr(getattr(g_slot, "ltok", None), "vocab_size", 0) or 0) or None
+                    if not consume_tokens_non_poisoning(
+                        m, [oid], allow_guard_fail_open=True, vocab_size=vsz_rn
+                    ):
+                        _free_slot(s)
+                        continue
                 _process_sampled_token(s, oid)
             return
 
@@ -2733,7 +3031,10 @@ def run_decode_rolling(
                     _process_sampled_token(s, oid)
                 continue
             m = slot_matcher[s]
-            if (not pen or oid not in pen) and m.try_consume_tokens([oid]) == 1:
+            vsz_rg = int(getattr(getattr(g_slot, "ltok", None), "vocab_size", 0) or 0) or None
+            if (not pen or oid not in pen) and consume_tokens_non_poisoning(
+                m, [oid], allow_guard_fail_open=False, vocab_size=vsz_rg
+            ):
                 _process_sampled_token(s, oid)
             else:
                 need_fb.append((r, s, g_slot, int(am_np[r]), pen))
@@ -2756,11 +3057,23 @@ def run_decode_rolling(
                     )
                     if fell:
                         mask_fallbacks += 1
-                    m.consume_token(oid)
+                    vsz_rm = int(getattr(getattr(g_slot, "ltok", None), "vocab_size", 0) or 0) or None
+                    if not consume_tokens_non_poisoning(
+                        m, [oid], allow_guard_fail_open=True, vocab_size=vsz_rm
+                    ):
+                        _free_slot(s)
+                        continue
                     _process_sampled_token(s, oid)
+        if b1_handoff_enabled:
+            for r_x, s_x in enumerate(target_slots):
+                if slot_doc[s_x] >= 0 and len(slot_queue[s_x]) == 1:
+                    slot_last_x[s_x] = x_or_lg[r_x, -1, :]
+                else:
+                    slot_last_x[s_x] = None
 
     def _admit_batch(doc_indices: list[int], target_slots: list[int]) -> None:
-        nonlocal prefill_sec, decode_sec, llm_steps
+        nonlocal prefill_sec, decode_sec, llm_steps, peak_active_slots
+        peak_active_slots = max(peak_active_slots, B_slots - len(free_slots))
         tp0 = time.perf_counter()
         sub_sufs = [suf_list[d] for d in doc_indices]
         if want_telem:
@@ -2818,7 +3131,9 @@ def run_decode_rolling(
                 mx.clear_cache()
 
     def _admit_ane_cohort(item: dict[str, Any], target_slots: list[int]) -> None:
-        nonlocal prefill_sec, decode_sec, llm_steps, ane_cohorts, ane_busy_sec, ane_nan_fallbacks
+        nonlocal ane_covered_tokens
+        nonlocal prefill_sec, decode_sec, llm_steps, ane_cohorts, ane_busy_sec, ane_nan_fallbacks, peak_active_slots
+        peak_active_slots = max(peak_active_slots, B_slots - len(free_slots))
         tp0 = time.perf_counter()
         doc_indices = item["doc_ids"]
         sub_sufs = item["sufs"]
@@ -2842,6 +3157,7 @@ def run_decode_rolling(
             )
             ane_nan_fallbacks += 1
             covered = [0] * K
+        ane_covered_tokens += sum(int(n) for n in covered)
 
         l_sys_i = int(cache["l_sys"])
         # Finish on the GPU whatever suffix the ANE chunks did not cover.
@@ -2949,6 +3265,7 @@ def run_decode_rolling(
         l_sys = int(cache["l_sys"])
         cur_swa_cap = int(cache["swa_cap"])
         for r, s in enumerate(target_ff_slots):
+            slot_last_x[s] = None
             q = slot_queue[s]
             k_s = min(eff_drain, len(q) - 1)
             k_lens[r] = k_s
@@ -3073,19 +3390,10 @@ def run_decode_rolling(
                     if not samp_slots and not ff_slots:
                         continue
                 elif next_doc < N:
-                    k = min(len(free_slots), N - next_doc)
-                    r_slots = free_slots[:k]
-                    del free_slots[:k]
-                    _admit_batch(doc_order[next_doc : next_doc + k], r_slots)
-                    next_doc += k
-                    for s in range(B_slots):
-                        if slot_doc[s] >= 0:
-                            if len(slot_queue[s]) == 1:
-                                samp_slots.append(s)
-                            else:
-                                ff_slots.append(s)
-                    if not samp_slots and not ff_slots:
-                        break
+                    # Every slot finished during prefill. The normal refill above
+                    # must still admit the remaining documents, even if they all
+                    # stop on their first token too.
+                    continue
                 else:
                     break
 
@@ -3143,6 +3451,7 @@ def run_decode_rolling(
                     continue
                 n_ff = len(ff_slots)
                 for r, s in enumerate(ff_slots):
+                    slot_last_x[s] = None
                     in_toks_np[r, 0] = slot_queue[s].popleft()
                     offs_np[r] = slot_off[s]
                     slots_np[r] = s
@@ -3188,6 +3497,70 @@ def run_decode_rolling(
 
             B_samp = len(samp_slots)
             B_act = B_samp + len(ff_slots)
+            if b1_handoff_enabled and no_pending_docs and B_act == 1 and B_samp == 1:
+                s_sole = samp_slots[0]
+                d_sole = slot_doc[s_sole]
+                rem_sole = max_tokens - len(gen_toks[d_sole])
+                if rem_sole > 1 and len(slot_queue[s_sole]) == 1:
+                    if eff_b1_mtp_drafter is None and eff_b1_mtp_resolver is not None:
+                        eff_b1_mtp_drafter = eff_b1_mtp_resolver()
+                        eff_b1_mtp_resolver = None
+                    if eff_b1_mtp_drafter is None and suffix_drafter is None:
+                        b1_handoff_enabled = False
+                    else:
+                        pending_tok = slot_queue[s_sole].popleft()
+                        g_sole = slot_grammar[s_sole]
+                        m_sole = slot_matcher[s_sole]
+                        seed_x = slot_last_x[s_sole]
+                        init_x_sole = seed_x.reshape(1, 1, -1) if seed_x is not None else None
+                        init_off_sole = mx.array([slot_off[s_sole]], dtype=mx.int32)
+                        sys_toks_sole = list(prefix_kv.get("sys_toks", ())) if isinstance(prefix_kv, dict) else []
+                        prompt_sole = sys_toks_sole + suf_list[d_sole]
+                        if suffix_drafter is not None:
+                            suffix_drafter.reset_session()
+                        try:
+                            b1_res = run_decode_suffix_mtp_cascade_b1(
+                                model,
+                                stop_token_ids,
+                                g_sole,
+                                init_x_sole,  # type: ignore[arg-type]
+                                None,
+                                init_off_sole,
+                                cache,
+                                prompt_sole,
+                                suffix_drafter=suffix_drafter,
+                                mtp_drafter=eff_b1_mtp_drafter,
+                                max_tokens=max_tokens,
+                                enable_ff_jump=enable_ff_jump,
+                                preserve_session=False,
+                                repeat_4gram_breaker=eff_repeat_breaker,
+                                decode_fn=eff_decode_fn,
+                                slot_id=s_sole,
+                                initial_matcher=m_sole,
+                                initial_gen_toks=gen_toks[d_sole],
+                                initial_pending_tok=pending_tok,
+                                allow_multi_slot_cache=True,
+                            )
+                        finally:
+                            if suffix_drafter is not None:
+                                suffix_drafter.reset_session()
+                        gen_toks[d_sole] = b1_res["gen_toks"][0]
+                        valid_schemas[d_sole] = bool(b1_res["valid_schemas"][0])
+                        llm_steps += int(b1_res.get("verify_steps", 0))
+                        ff_skipped += int(b1_res.get("ff_tokens_delta", 0))
+                        ff_jump_steps += int(b1_res.get("ff_jump_steps", 0))
+                        ff_jump_tokens += int(b1_res.get("ff_jump_tokens", 0))
+                        mask_fallbacks += int(b1_res.get("mask_fallbacks", 0))
+                        b1_handoffs += 1
+                        if eff_b1_mtp_drafter is not None:
+                            b1_mtp_handoffs += 1
+                        if suffix_drafter is not None:
+                            b1_suffix_handoffs += 1
+                        used_speculative = bool(used_speculative or b1_res.get("used_speculative", False))
+                        _free_slot(s_sole)
+                        decode_sec += time.perf_counter() - td0
+                        break
+
             r = 0
             for s in samp_slots:
                 in_toks_np[r, 0] = slot_queue[s].popleft()
@@ -3196,6 +3569,7 @@ def run_decode_rolling(
                 slot_off[s] += 1
                 r += 1
             for s in ff_slots:
+                slot_last_x[s] = None
                 in_toks_np[r, 0] = slot_queue[s].popleft()
                 offs_np[r] = slot_off[s]
                 slots_np[r] = s
@@ -3232,6 +3606,10 @@ def run_decode_rolling(
         tot_up = sum(_doc_upfront_len(d) for d in range(N))
         tot_gen = sum(len(g) for g in gen_toks) + tot_up
         roll_out: dict[str, Any] = {
+            "per_item_json_layout": layouts,
+            "slot_kv_i8": cache.get("kv_i8"),
+            "b_slots": B_slots,
+            "peak_active_slots": peak_active_slots,
             "prefill_sec": prefill_sec,
             "decode_sec": decode_sec,
             "swa_ring_cap": int(cache.get("swa_cap", eff_swa_ring_cap)),
@@ -3245,8 +3623,12 @@ def run_decode_rolling(
             "ff_jump_tokens": ff_jump_tokens,
             "mask_fallbacks": mask_fallbacks,
             "decode_tok_s": tot_gen / max(decode_sec, 1e-9),
-            "used_speculative": False,
+            "used_speculative": used_speculative,
+            "b1_handoffs": b1_handoffs,
+            "b1_mtp_handoffs": b1_mtp_handoffs,
+            "b1_suffix_handoffs": b1_suffix_handoffs,
             "used_ane_ring": active_ane_ring is not None,
+            "ane_covered_tokens": ane_covered_tokens,
             "ane_cohorts": ane_cohorts,
             "ane_busy_sec": ane_busy_sec,
             "ane_nan_fallbacks": ane_nan_fallbacks,

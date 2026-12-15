@@ -1,15 +1,18 @@
 /-
   Paper8OCRProofs.lean
   ====================
-  Pure-kernel Lean 4.36 machine-checked proofs for all 14 frozen theorems in
-  `Paper8OCRSpec.lean` (Paper #8 Gated OCR VLMs, Emitted-Token Blindness,
-  Single-Head Softmax TV Perturbation, Split-Conformal Risk Control `+B/(n+1)`,
-  and Async ANE Overlap Latency Roofline / Spatial Conservation).
+  Pure-kernel Lean 4.36 machine-checked proofs for all 12 frozen Paper #8 theorems
+  in `Paper8OCRSpec.lean`, aligned 1-to-1 with `research/08-gated-vlms-attention-hallucination/main.tex`
+  (Theorem 1 Parts 1–3, Theorem 2, Proposition 2.1 Parts 1–2b, and Proposition 2.2).
+
+  Companion T2B-track proofs (outside Paper #8's published `main.tex`) are preserved
+  in `Paper8T2BCompanionProofs.lean`.
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
 -/
 
 import Paper8OCRDefs
+import Mathlib.Analysis.SpecialFunctions.Log.Basic
 
 open scoped BigOperators
 
@@ -17,68 +20,7 @@ private lemma p8_sum_div {ι : Type*} (s : Finset ι) (f : ι → ℝ) (a : ℝ)
     (∑ i ∈ s, f i) / a = ∑ i ∈ s, f i / a := by
   simp_rw [div_eq_mul_inv, Finset.sum_mul]
 
-/-! ### Private Helpers: TV Decomposition, Norm Triangle Inequality, and Hyperbolic Identities -/
-
-private lemma p8_tv_decomp {N : ℕ} (P₀ Q : Fin N → ℝ)
-    (hP₀ : p8IsProbDist P₀) (hQ : p8IsProbDist Q) :
-    let m : Fin N → ℝ := fun i => min (P₀ i) (Q i)
-    let a : Fin N → ℝ := fun i => max (Q i - P₀ i) 0
-    let b : Fin N → ℝ := fun i => max (P₀ i - Q i) 0
-    (∀ i, Q i = m i + a i) ∧
-    (∀ i, P₀ i = m i + b i) ∧
-    (∀ i, 0 ≤ m i ∧ 0 ≤ a i ∧ 0 ≤ b i) ∧
-    (∑ i, a i = p8TVDist Q P₀) ∧
-    (∑ i, b i = p8TVDist Q P₀) ∧
-    (∑ i, m i = 1 - p8TVDist Q P₀) ∧
-    (0 ≤ p8TVDist Q P₀ ∧ p8TVDist Q P₀ ≤ 1) := by
-  dsimp only
-  set m : Fin N → ℝ := fun i => min (P₀ i) (Q i)
-  set a : Fin N → ℝ := fun i => max (Q i - P₀ i) 0
-  set b : Fin N → ℝ := fun i => max (P₀ i - Q i) 0
-  have hQm : ∀ i, Q i = m i + a i := fun i => by
-    dsimp only [m, a]
-    rcases le_total (P₀ i) (Q i) with h | h
-    · rw [min_eq_left h, max_eq_left (sub_nonneg.mpr h)]; ring
-    · rw [min_eq_right h, max_eq_right (sub_nonpos.mpr h)]; ring
-  have hPm : ∀ i, P₀ i = m i + b i := fun i => by
-    dsimp only [m, b]
-    rcases le_total (P₀ i) (Q i) with h | h
-    · rw [min_eq_left h, max_eq_right (sub_nonpos.mpr h)]; ring
-    · rw [min_eq_right h, max_eq_left (sub_nonneg.mpr h)]; ring
-  have hnn : ∀ i, 0 ≤ m i ∧ 0 ≤ a i ∧ 0 ≤ b i := fun i =>
-    ⟨le_min (hP₀.1 i) (hQ.1 i), le_max_right _ _, le_max_right _ _⟩
-  have habs : ∀ i, |Q i - P₀ i| = a i + b i := fun i => by
-    dsimp only [a, b]
-    rcases le_total (P₀ i) (Q i) with h | h
-    · rw [abs_of_nonneg (sub_nonneg.mpr h), max_eq_left (sub_nonneg.mpr h),
-          max_eq_right (sub_nonpos.mpr h)]; ring
-    · rw [abs_of_nonpos (sub_nonpos.mpr h), max_eq_right (sub_nonpos.mpr h),
-          max_eq_left (sub_nonneg.mpr h)]; ring
-  have hsub : ∀ i, Q i - P₀ i = a i - b i := fun i => by
-    rw [hQm i, hPm i]; ring
-  have hbal : (∑ i : Fin N, a i) = ∑ i : Fin N, b i := by
-    have h0 : ∑ i : Fin N, (Q i - P₀ i) = 0 := by
-      rw [Finset.sum_sub_distrib, hQ.2, hP₀.2, sub_self]
-    simp_rw [hsub, Finset.sum_sub_distrib] at h0
-    linarith
-  have h2tv : (∑ i : Fin N, a i) + (∑ i : Fin N, b i) = 2 * p8TVDist Q P₀ := by
-    unfold p8TVDist
-    rw [← Finset.sum_add_distrib]
-    have : ∑ i : Fin N, |Q i - P₀ i| = ∑ i : Fin N, (a i + b i) :=
-      Finset.sum_congr rfl fun i _ => habs i
-    linarith
-  have hsum_a : ∑ i : Fin N, a i = p8TVDist Q P₀ := by linarith
-  have hsum_b : ∑ i : Fin N, b i = p8TVDist Q P₀ := by linarith
-  have hsum_m : ∑ i : Fin N, m i = 1 - p8TVDist Q P₀ := by
-    have hQsum : ∑ i : Fin N, Q i = (∑ i : Fin N, m i) + ∑ i : Fin N, a i := by
-      rw [← Finset.sum_add_distrib]; exact Finset.sum_congr rfl fun i _ => hQm i
-    linarith [hQ.2]
-  have htv_nn : 0 ≤ p8TVDist Q P₀ := by
-    rw [← hsum_a]; exact Finset.sum_nonneg fun i _ => (hnn i).2.1
-  have htv_le1 : p8TVDist Q P₀ ≤ 1 := by
-    have hm_nn : 0 ≤ ∑ i : Fin N, m i := Finset.sum_nonneg fun i _ => (hnn i).1
-    linarith
-  exact ⟨hQm, hPm, hnn, hsum_a, hsum_b, hsum_m, htv_nn, htv_le1⟩
+/-! ### Private Helpers: Hyperbolic Identities, AM-GM Optimization, and Euclidean Norm -/
 
 private lemma p8_tanh_eq_exp_ratio (u : ℝ) :
     Real.tanh u = (Real.exp (2 * u) - 1) / (Real.exp (2 * u) + 1) := by
@@ -176,185 +118,21 @@ private lemma p8Norm_sum_le {ι : Type*} (s : Finset ι) {d : ℕ} (f : ι → F
     rw [heq, Finset.sum_insert ha]
     exact (p8Norm_add_le (f a) (fun c => ∑ i ∈ s, f i c)).trans (add_le_add le_rfl ih)
 
-/-! ### Group 1: Emitted-Token Blindness (Theorem 1 Parts 1–3 & Corollary 1.2) -/
+private lemma p8Norm_mul_le {d : ℕ} (g u : Fin d → ℝ) (M : ℝ)
+    (hg : ∀ c : Fin d, |g c| ≤ M) (hM : 0 ≤ M) :
+    p8Norm (fun c => g c * u c) ≤ M * p8Norm u := by
+  have hsq : ∑ c : Fin d, (g c * u c) ^ 2 ≤ (M * p8Norm u) ^ 2 := by
+    rw [mul_pow, p8Norm_sq, Finset.mul_sum]
+    refine Finset.sum_le_sum fun c _ => ?_
+    rw [mul_pow]
+    have hg2 : (g c) ^ 2 ≤ M ^ 2 := by
+      rw [← sq_abs (g c)]; exact pow_le_pow_left₀ (abs_nonneg _) (hg c) 2
+    exact mul_le_mul_of_nonneg_right hg2 (sq_nonneg _)
+  calc p8Norm (fun c => g c * u c)
+      ≤ Real.sqrt ((M * p8Norm u) ^ 2) := Real.sqrt_le_sqrt hsq
+    _ = M * p8Norm u := Real.sqrt_sq (mul_nonneg hM (p8Norm_nonneg u))
 
-theorem le_cam_silent_recall_floor {N : ℕ} (P₀ Q φ : Fin N → ℝ) (η : ℝ)
-    (hP₀ : p8IsProbDist P₀) (hQ : p8IsProbDist Q)
-    (hφ0 : ∀ i : Fin N, 0 ≤ φ i) (hφ1 : ∀ i : Fin N, φ i ≤ 1)
-    (htv : p8TVDist Q P₀ ≤ η) :
-    (∑ i : Fin N, Q i * φ i) ≤ min 1 ((∑ i : Fin N, P₀ i * φ i) + η) := by
-  have hd := p8_tv_decomp P₀ Q hP₀ hQ
-  rcases hd with ⟨hQm, hPm, hnn, hsum_a, _, _, _, _⟩
-  refine le_min ?_ ?_
-  · calc ∑ i : Fin N, Q i * φ i ≤ ∑ i : Fin N, Q i * 1 :=
-          Finset.sum_le_sum fun i _ => mul_le_mul_of_nonneg_left (hφ1 i) (hQ.1 i)
-      _ = 1 := by simp [hQ.2]
-  · have hdiff : (∑ i : Fin N, Q i * φ i) - (∑ i : Fin N, P₀ i * φ i) ≤ p8TVDist Q P₀ := by
-      rw [← Finset.sum_sub_distrib, ← hsum_a]
-      refine Finset.sum_le_sum fun i _ => ?_
-      have h1 : Q i * φ i - P₀ i * φ i = (Q i - P₀ i) * φ i := by ring
-      rw [h1]
-      have h2 : Q i - P₀ i ≤ max (Q i - P₀ i) 0 := le_max_left _ _
-      calc (Q i - P₀ i) * φ i ≤ max (Q i - P₀ i) 0 * φ i :=
-            mul_le_mul_of_nonneg_right h2 (hφ0 i)
-        _ ≤ max (Q i - P₀ i) 0 * 1 :=
-            mul_le_mul_of_nonneg_left (hφ1 i) (le_max_right _ _)
-        _ = max (Q i - P₀ i) 0 := mul_one _
-    linarith
-
-theorem emitted_token_blindness_auroc_ceiling {N : ℕ} (s P₀ Q : Fin N → ℝ) (η : ℝ)
-    (hP₀ : p8IsProbDist P₀) (hQ : p8IsProbDist Q)
-    (hη1 : η ≤ 1) (htv : p8TVDist Q P₀ ≤ η) :
-    aurocScore s P₀ Q ≤ (1 / 2 : ℝ) + η - η ^ 2 / 2 := by
-  have hd := p8_tv_decomp P₀ Q hP₀ hQ
-  rcases hd with ⟨hQm, hPm, hnn, hsum_a, hsum_b, hsum_m, htv_nn, htv_le1⟩
-  set m : Fin N → ℝ := fun i => min (P₀ i) (Q i)
-  set a : Fin N → ℝ := fun i => max (Q i - P₀ i) 0
-  set b : Fin N → ℝ := fun i => max (P₀ i - Q i) 0
-  set δ := p8TVDist Q P₀
-  have hK_sym : ∀ x y : ℝ, aurocKernel x y + aurocKernel y x = 1 := by
-    intro x y; unfold aurocKernel
-    rcases lt_trichotomy x y with h | rfl | h
-    · simp only [h, not_lt.mpr h.le, h.ne', ↓reduceIte]; norm_num
-    · simp only [lt_irrefl x, ↓reduceIte]; norm_num
-    · simp only [h, not_lt.mpr h.le, h.ne', ↓reduceIte]; norm_num
-  have hK_le1 : ∀ x y : ℝ, aurocKernel x y ≤ 1 := by
-    intro x y; unfold aurocKernel
-    split_ifs <;> norm_num
-  have h_mm : ∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s i) (s j) =
-      (1 / 2 : ℝ) * (1 - δ) ^ 2 := by
-    have htwice : 2 * (∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s i) (s j)) =
-        (∑ i : Fin N, m i) ^ 2 := by
-      have hswap : ∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s i) (s j) =
-          ∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s j) (s i) := by
-        rw [Finset.sum_comm]
-        refine Finset.sum_congr rfl fun i _ => Finset.sum_congr rfl fun j _ => by ring
-      calc 2 * (∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s i) (s j))
-          = (∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s i) (s j)) +
-            (∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s j) (s i)) := by linarith
-        _ = ∑ i : Fin N, ∑ j : Fin N, m i * m j * (aurocKernel (s i) (s j) + aurocKernel (s j) (s i)) := by
-            rw [← Finset.sum_add_distrib]
-            refine Finset.sum_congr rfl fun i _ => ?_
-            rw [← Finset.sum_add_distrib]
-            refine Finset.sum_congr rfl fun j _ => by ring
-        _ = ∑ i : Fin N, ∑ j : Fin N, m i * m j := by
-            refine Finset.sum_congr rfl fun i _ => Finset.sum_congr rfl fun j _ => ?_
-            rw [hK_sym, mul_one]
-        _ = (∑ i : Fin N, m i) ^ 2 := by
-            rw [sq, Finset.sum_mul]
-            refine Finset.sum_congr rfl fun i _ => (Finset.mul_sum _ _ _).symm
-    rw [hsum_m] at htwice
-    linarith
-  have h_bound : ∀ u v : Fin N → ℝ, (∀ i, 0 ≤ u i) → (∀ j, 0 ≤ v j) →
-      ∑ i : Fin N, ∑ j : Fin N, u i * v j * aurocKernel (s i) (s j) ≤
-        (∑ i : Fin N, u i) * (∑ j : Fin N, v j) := by
-    intro u v hu hv
-    calc ∑ i : Fin N, ∑ j : Fin N, u i * v j * aurocKernel (s i) (s j)
-        ≤ ∑ i : Fin N, ∑ j : Fin N, u i * v j * 1 :=
-          Finset.sum_le_sum fun i _ => Finset.sum_le_sum fun j _ =>
-            mul_le_mul_of_nonneg_left (hK_le1 _ _) (mul_nonneg (hu i) (hv j))
-      _ = (∑ i : Fin N, u i) * (∑ j : Fin N, v j) := by
-          simp_rw [mul_one]; rw [Finset.sum_mul]
-          refine Finset.sum_congr rfl fun i _ => (Finset.mul_sum _ _ _).symm
-  have h_ma := h_bound m a (fun i => (hnn i).1) (fun j => (hnn j).2.1)
-  have h_bm := h_bound b m (fun i => (hnn i).2.2) (fun j => (hnn j).1)
-  have h_ba := h_bound b a (fun i => (hnn i).2.2) (fun j => (hnn j).2.1)
-  rw [hsum_m, hsum_a] at h_ma
-  rw [hsum_b, hsum_m] at h_bm
-  rw [hsum_b, hsum_a] at h_ba
-  have hexpand : aurocScore s P₀ Q =
-      (∑ i : Fin N, ∑ j : Fin N, m i * m j * aurocKernel (s i) (s j)) +
-      (∑ i : Fin N, ∑ j : Fin N, m i * a j * aurocKernel (s i) (s j)) +
-      (∑ i : Fin N, ∑ j : Fin N, b i * m j * aurocKernel (s i) (s j)) +
-      (∑ i : Fin N, ∑ j : Fin N, b i * a j * aurocKernel (s i) (s j)) := by
-    unfold aurocScore
-    rw [← Finset.sum_add_distrib, ← Finset.sum_add_distrib, ← Finset.sum_add_distrib]
-    refine Finset.sum_congr rfl fun i _ => ?_
-    rw [← Finset.sum_add_distrib, ← Finset.sum_add_distrib, ← Finset.sum_add_distrib]
-    refine Finset.sum_congr rfl fun j _ => ?_
-    rw [hPm i, hQm j]; ring
-  have hδ_bound : aurocScore s P₀ Q ≤ (1 / 2 : ℝ) + δ - δ ^ 2 / 2 := by
-    rw [hexpand, h_mm]; linarith
-  have hmono : (1 / 2 : ℝ) + δ - δ ^ 2 / 2 ≤ (1 / 2 : ℝ) + η - η ^ 2 / 2 := by
-    have hdiff : ((1 / 2 : ℝ) + η - η ^ 2 / 2) - ((1 / 2 : ℝ) + δ - δ ^ 2 / 2) =
-        (η - δ) * (1 - (η + δ) / 2) := by ring
-    have hnn' : 0 ≤ (η - δ) * (1 - (η + δ) / 2) := mul_nonneg (by linarith) (by linarith)
-    linarith
-  exact hδ_bound.trans hmono
-
-theorem emitted_token_blindness_3point_attainment (η : ℝ) (hη0 : 0 ≤ η) (hη1 : η ≤ 1) :
-    p8IsProbDist (![0, 1 - η, η] : Fin 3 → ℝ) ∧
-    p8IsProbDist (![η, 1 - η, 0] : Fin 3 → ℝ) ∧
-    p8TVDist (![η, 1 - η, 0] : Fin 3 → ℝ) ![0, 1 - η, η] = η ∧
-    aurocScore (![2, 1, 0] : Fin 3 → ℝ) ![0, 1 - η, η] ![η, 1 - η, 0] =
-      (1 / 2 : ℝ) + η - η ^ 2 / 2 := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · refine ⟨fun i => ?_, ?_⟩
-    · fin_cases i <;> simp <;> linarith
-    · simp [Fin.sum_univ_three]
-  · refine ⟨fun i => ?_, ?_⟩
-    · fin_cases i <;> simp <;> linarith
-    · simp [Fin.sum_univ_three]
-  · unfold p8TVDist
-    rw [Fin.sum_univ_three]
-    simp [abs_of_nonneg hη0, abs_neg]
-    ring
-  · unfold aurocScore
-    simp only [Fin.sum_univ_three, Matrix.cons_val_zero, Matrix.cons_val_one,
-      Matrix.cons_val_two, aurocKernel]
-    norm_num
-    ring
-
-theorem emitted_token_blindness_mixture_ceiling {N : ℕ}
-    (s P₀ P₁_vis P₁_sil : Fin N → ℝ) (π_sil η : ℝ)
-    (hP₀ : p8IsProbDist P₀) (hPv : p8IsProbDist P₁_vis) (hPs : p8IsProbDist P₁_sil)
-    (hπ0 : 0 ≤ π_sil) (hπ1 : π_sil ≤ 1) (hη1 : η ≤ 1)
-    (htv : p8TVDist P₁_sil P₀ ≤ η) :
-    aurocScore s P₀ (fun i => (1 - π_sil) * P₁_vis i + π_sil * P₁_sil i) =
-      (1 - π_sil) * aurocScore s P₀ P₁_vis + π_sil * aurocScore s P₀ P₁_sil ∧
-    aurocScore s P₀ (fun i => (1 - π_sil) * P₁_vis i + π_sil * P₁_sil i) ≤
-      1 - (π_sil / 2) * (1 - η) ^ 2 := by
-  have hlin : aurocScore s P₀ (fun i => (1 - π_sil) * P₁_vis i + π_sil * P₁_sil i) =
-      (1 - π_sil) * aurocScore s P₀ P₁_vis + π_sil * aurocScore s P₀ P₁_sil := by
-    unfold aurocScore
-    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
-    refine Finset.sum_congr rfl fun i _ => ?_
-    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
-    refine Finset.sum_congr rfl fun j _ => by ring
-  have hvis_le1 : aurocScore s P₀ P₁_vis ≤ 1 := by
-    unfold aurocScore
-    have hK_le1 : ∀ x y : ℝ, aurocKernel x y ≤ 1 := fun x y => by
-      unfold aurocKernel; split_ifs <;> norm_num
-    calc ∑ i : Fin N, ∑ j : Fin N, P₀ i * P₁_vis j * aurocKernel (s i) (s j)
-        ≤ ∑ i : Fin N, ∑ j : Fin N, P₀ i * P₁_vis j * 1 :=
-          Finset.sum_le_sum fun i _ => Finset.sum_le_sum fun j _ =>
-            mul_le_mul_of_nonneg_left (hK_le1 _ _) (mul_nonneg (hP₀.1 i) (hPv.1 j))
-      _ = (∑ i : Fin N, P₀ i) * (∑ j : Fin N, P₁_vis j) := by
-          simp_rw [mul_one]; rw [Finset.sum_mul]
-          refine Finset.sum_congr rfl fun i _ => (Finset.mul_sum _ _ _).symm
-      _ = 1 := by rw [hP₀.2, hPv.2, mul_one]
-  have hsil_le := emitted_token_blindness_auroc_ceiling s P₀ P₁_sil η hP₀ hPs hη1 htv
-  refine ⟨hlin, ?_⟩
-  rw [hlin]
-  nlinarith
-
-theorem emitted_token_blindness_fpr_and_escalation_floor
-    (π_sil p_err R TPR_vis TPR_sil β η : ℝ)
-    (hπ : 0 < π_sil) (hπ1 : π_sil ≤ 1) (hp0 : 0 ≤ p_err) (hp1 : p_err ≤ 1)
-    (hR : R = (1 - π_sil) * TPR_vis + π_sil * TPR_sil)
-    (hvis : TPR_vis ≤ 1) (hsil : TPR_sil ≤ β + η) :
-    1 - (1 - R) / π_sil - η ≤ β ∧
-    p_err * R + (1 - p_err) * (1 - (1 - R) / π_sil - η) ≤
-      p_err * R + (1 - p_err) * β := by
-  have _ : 0 ≤ p_err := hp0
-  have h1 : 1 - R ≥ π_sil * (1 - β - η) := by
-    have hbound : R ≤ (1 - π_sil) * 1 + π_sil * (β + η) := by nlinarith
-    nlinarith
-  have hdiv : 1 - β - η ≤ (1 - R) / π_sil := (le_div_iff₀ hπ).mpr (by linarith)
-  have hβ : 1 - (1 - R) / π_sil - η ≤ β := by linarith
-  exact ⟨hβ, by nlinarith⟩
-
-/-! ### Group 2: Single-Head Softmax TV Perturbation (`fs-2vja` Thm. 1 & T2B Thm. 1 Part 4) -/
+/-! ### Group 1: Theorem 1 — Sharp Softmax TV Envelope `Φ(α, Δ_z)` & Gated Output Bound -/
 
 private lemma phiBranchF_le_opt {a b α x : ℝ}
     (ha : 1 < a) (hab : a * b = 1) (hα0 : 0 < α) (hα1 : α < 1)
@@ -517,8 +295,7 @@ private lemma phiBranch_le_tanh {a b α t : ℝ}
   have ha0 : a ≠ 0 := by linarith
   have h1a0 : a + 1 ≠ 0 := h1a.ne'
   constructor
-  · -- f(t; α) ≤ f(t; 1) ≤ (a - 1)/(a + 1)
-    have hc0_ge : b ≤ (1 - α) + α * b := by nlinarith
+  · have hc0_ge : b ≤ (1 - α) + α * b := by nlinarith
     have hden1 : 0 < b + (a - b) * t := by nlinarith
     have hden2 : 0 < (1 - α) + α * b + (a - b) * t := by linarith
     have hf_le1 : phiBranchF a b α t ≤ (a * t) / (b + (a - b) * t) - t := by
@@ -536,8 +313,7 @@ private lemma phiBranch_le_tanh {a b α t : ℝ}
     have hnn : 0 ≤ (a - 1) * ((a + 1) * t - 1) ^ 2 / (a * (a + 1) * (b + (a - b) * t)) :=
       div_nonneg (mul_nonneg (by linarith) (sq_nonneg _)) (by positivity)
     linarith
-  · -- g(t; α) ≤ g(t; 1) ≤ (a - 1)/(a + 1)
-    have hc1_le : (1 - α) + α * a ≤ a := by nlinarith
+  · have hc1_le : (1 - α) + α * a ≤ a := by nlinarith
     have hden1 : 0 < (1 - α) + α * a - (a - b) * t := by nlinarith
     have hden2 : 0 < a - (a - b) * t := by linarith
     have hg_le1 : phiBranchG a b α t ≤ t * (1 - b / (a - (a - b) * t)) := by
@@ -583,14 +359,8 @@ private lemma phiEnvelope_of_ge_one {α Δ : ℝ} (hα : 0 < α) (hΔ : 0 < Δ) 
 
 private lemma phiEnvelope_of_interior {α Δ : ℝ} (hα : 0 < α) (hα1 : α < 1) (hΔ : 0 < Δ) :
     phiEnvelope α Δ =
-      let a := Real.exp Δ
-      let b := Real.exp (-Δ)
-      let c0 := (1 - α) + α * b
-      let c1 := (1 - α) + α * a
-      let d := a - b
-      let x1 := min α (max 0 ((Real.sqrt (a * c0) - c0) / d))
-      let y2 := min α (max 0 ((c1 - Real.sqrt (b * c1)) / d))
-      max (phiBranchF a b α x1) (phiBranchG a b α y2) := by
+      max (phiBranchF (Real.exp Δ) (Real.exp (-Δ)) α (phiX1Star α Δ))
+          (phiBranchG (Real.exp Δ) (Real.exp (-Δ)) α (phiY2Star α Δ)) := by
   unfold phiEnvelope
   have hc1 : ¬(α ≤ 0 ∨ Δ ≤ 0) := by rintro (h | h) <;> linarith
   have hc2 : ¬(1 ≤ α) := by linarith
@@ -626,7 +396,7 @@ theorem phi_envelope_boundary_and_monotone (α₁ α₂ Δ : ℝ)
     · by_cases hαone : 1 ≤ α
       · rw [phiEnvelope_of_ge_one (not_le.mp hαz) hΔ_pos hαone, htanh_eq]
         exact div_nonneg (by linarith) (by linarith)
-      · rw [phiEnvelope_of_interior (not_le.mp hαz) (not_le.mp hαone) hΔ_pos]; dsimp only
+      · rw [phiEnvelope_of_interior (not_le.mp hαz) (not_le.mp hαone) hΔ_pos]
         have hF0 : phiBranchF (Real.exp Δ) (Real.exp (-Δ)) α 0 = 0 := by
           unfold phiBranchF; simp
         have hle := phiBranchF_le_opt ha hab (not_le.mp hαz) (not_le.mp hαone) le_rfl (not_le.mp hαz).le
@@ -643,13 +413,13 @@ theorem phi_envelope_boundary_and_monotone (α₁ α₂ Δ : ℝ)
   have hα1_lt1 : α₁ < 1 := not_le.mp hα1_one
   by_cases hα2_one : 1 ≤ α₂
   · have heq2 : α₂ = 1 := le_antisymm hα2 hα2_one
-    rw [heq2, h1, htanh_eq, phiEnvelope_of_interior hα1_pos hα1_lt1 hΔ_pos]; dsimp only
+    rw [heq2, h1, htanh_eq, phiEnvelope_of_interior hα1_pos hα1_lt1 hΔ_pos]
     exact max_le
       (phiBranch_le_tanh ha hab hα1_pos hα1_lt1.le (le_min hα1_pos.le (le_max_left _ _)) (min_le_left _ _)).1
       (phiBranch_le_tanh ha hab hα1_pos hα1_lt1.le (le_min hα1_pos.le (le_max_left _ _)) (min_le_left _ _)).2
   have hα2_lt1 : α₂ < 1 := not_le.mp hα2_one
   rw [phiEnvelope_of_interior hα1_pos hα1_lt1 hΔ_pos, phiEnvelope_of_interior hα2_pos hα2_lt1 hΔ_pos]
-  dsimp only
+  dsimp only [phiX1Star, phiY2Star]
   set a := Real.exp Δ
   set b := Real.exp (-Δ)
   have hb_pos : 0 < b := Real.exp_pos _
@@ -731,7 +501,6 @@ theorem softmax_subset_tv_le_phi_envelope {V : ℕ} [NeZero V]
   have hb_pos : 0 < b := Real.exp_pos _
   have hb_lt1 : b < 1 := by nlinarith
   have hd_pos : 0 < d := by dsimp only [d]; linarith
-  -- Express q j = p j * c j / Z' where c j = exp (Δz j) ∈ [b, a] for j ∈ S, c j = 1 for j ∉ S
   set c : Fin V → ℝ := fun j => Real.exp (Δz j)
   set Z' := ∑ j : Fin V, p j * c j
   have hc_pos : ∀ j, 0 < c j := fun j => Real.exp_pos _
@@ -750,7 +519,6 @@ theorem softmax_subset_tv_le_phi_envelope {V : ℕ} [NeZero V]
     have hsum : ∑ i : Fin V, Real.exp (z i + Δz i) = (∑ k : Fin V, Real.exp (z k)) * Z' := by
       dsimp only [Z']; rw [Finset.mul_sum]; exact Finset.sum_congr rfl fun i _ => hrel i
     rw [hsum]; field_simp [hZp_pos.ne', hZ'_pos.ne']
-  -- Step 1: Jensen split of each j ∈ S into binary mass at {a, b}
   set wp : Fin V → ℝ := fun j => p j * (c j - b) / d
   set wm : Fin V → ℝ := fun j => p j * (a - c j) / d
   set αp := ∑ j ∈ S, wp j
@@ -785,7 +553,6 @@ theorem softmax_subset_tv_le_phi_envelope {V : ℕ} [NeZero V]
     dsimp only [Z']; linarith
   have hZ'_ge_b : b ≤ Z' := by rw [hZ'_split]; nlinarith
   have hZ'_le_a : Z' ≤ a := by rw [hZ'_split]; nlinarith
-  -- Step 2: Pointwise triangle inequality yields TV ≤ 2-point TV
   have htv_le_2pt : p8TVDist q p ≤
       (1 / 2 : ℝ) * (αp * |a / Z' - 1| + αm * |b / Z' - 1| + (1 - α) * |1 / Z' - 1|) := by
     unfold p8TVDist
@@ -812,7 +579,6 @@ theorem softmax_subset_tv_le_phi_envelope {V : ℕ} [NeZero V]
       have hSc_sum : ∑ j ∈ Sᶜ, p j = 1 - α := by linarith
       rw [hSc_sum]
     linarith
-  -- Step 3: Exact sign-regime evaluation reduces 2-point TV to phiBranchF or phiBranchG
   have h2pt_le_max :
       (1 / 2 : ℝ) * (αp * |a / Z' - 1| + αm * |b / Z' - 1| + (1 - α) * |1 / Z' - 1|) ≤
         max (phiBranchF a b α αp) (phiBranchG a b α αm) := by
@@ -847,7 +613,6 @@ theorem softmax_subset_tv_le_phi_envelope {V : ℕ} [NeZero V]
         field_simp [hZ'_pos.ne']
         linarith [hsum_Z, hZmul]
       rw [heq]; exact le_max_right _ _
-  -- Step 4: Bound max(f(αp), g(αm)) by phiEnvelope α Δ
   have hmax_le_phi : max (phiBranchF a b α αp) (phiBranchG a b α αm) ≤ phiEnvelope α Δ := by
     by_cases hαone : 1 ≤ α
     · rw [phiEnvelope_of_ge_one hα_pos hΔ_pos hαone]
@@ -858,72 +623,555 @@ theorem softmax_subset_tv_le_phi_envelope {V : ℕ} [NeZero V]
         (phiBranch_le_tanh ha hab hα_pos hα_le1 hαp_nn hαp_le).1
         (phiBranch_le_tanh ha hab hα_pos hα_le1 hαm_nn hαm_le).2
     · have hα_lt1 : α < 1 := not_le.mp hαone
-      rw [phiEnvelope_of_interior hα_pos hα_lt1 hΔ_pos]; dsimp only
+      rw [phiEnvelope_of_interior hα_pos hα_lt1 hΔ_pos]; dsimp only [phiX1Star, phiY2Star]
       exact max_le
         ((phiBranchF_le_opt ha hab hα_pos hα_lt1 hαp_nn hαp_le).trans (le_max_left _ _))
         ((phiBranchG_le_opt ha hab hα_pos hα_lt1 hαm_nn hαm_le).trans (le_max_right _ _))
   exact (htv_le_2pt.trans h2pt_le_max).trans hmax_le_phi
 
-theorem single_head_softmax_tv_perturbation {V : ℕ} [NeZero V]
-    (P_miss P_kept : Finset (Fin V)) (hdisj : Disjoint P_miss P_kept)
-    (z₀ z₁ : Fin V → ℝ) (εA Δ_miss δ_kept : ℝ)
-    (hε1 : εA ≤ 1) (hΔ : 0 ≤ Δ_miss) (hδ : 0 ≤ δ_kept)
-    (hmass : ∑ j ∈ P_miss, p8Softmax z₀ j ≤ εA)
-    (hfixed : ∀ j : Fin V, j ∉ P_miss → j ∉ P_kept → z₁ j = z₀ j)
-    (hmiss : ∀ j : Fin V, j ∈ P_miss → |z₁ j - z₀ j| ≤ Δ_miss)
-    (hkept : ∀ j : Fin V, j ∈ P_kept → |z₁ j - z₀ j| ≤ δ_kept) :
-    p8TVDist (p8Softmax z₁) (p8Softmax z₀) ≤
-      phiEnvelope εA Δ_miss + Real.tanh (δ_kept / 2) := by
-  classical
-  -- Reversed intermediate logit vector: shift P_miss first, then P_kept!
-  set zhat : Fin V → ℝ := fun j => if j ∈ P_miss then z₁ j else z₀ j
-  have htri : p8TVDist (p8Softmax z₁) (p8Softmax z₀) ≤
-      p8TVDist (p8Softmax z₁) (p8Softmax zhat) + p8TVDist (p8Softmax zhat) (p8Softmax z₀) := by
-    unfold p8TVDist
-    rw [← mul_add, ← Finset.sum_add_distrib]
-    refine mul_le_mul_of_nonneg_left (Finset.sum_le_sum fun j _ => ?_) (by norm_num)
-    exact abs_sub_le (p8Softmax z₁ j) (p8Softmax zhat j) (p8Softmax z₀ j)
-  -- Leg 1: z₀ -> zhat (only P_miss shifts)
-  have hleg1 : p8TVDist (p8Softmax zhat) (p8Softmax z₀) ≤ phiEnvelope εA Δ_miss := by
-    have heq : zhat = fun j => z₀ j + (zhat j - z₀ j) := by ext j; ring
-    rw [heq]
-    have h1 := softmax_subset_tv_le_phi_envelope P_miss z₀ (fun j => zhat j - z₀ j) Δ_miss hΔ
-      (fun j hj => by dsimp only [zhat]; simp only [hj, ↓reduceIte, sub_self])
-      (fun j hj => by dsimp only [zhat]; simp only [hj, ↓reduceIte]; exact hmiss j hj)
-    have hZp_pos : 0 < ∑ i : Fin V, Real.exp (z₀ i) :=
-      Finset.sum_pos (fun _ _ => Real.exp_pos _) Finset.univ_nonempty
-    have hmass_nn : 0 ≤ ∑ j ∈ P_miss, p8Softmax z₀ j :=
-      Finset.sum_nonneg fun j _ => div_nonneg (Real.exp_pos _).le hZp_pos.le
-    have hmono := (phi_envelope_boundary_and_monotone (∑ j ∈ P_miss, p8Softmax z₀ j) εA Δ_miss
-      hmass_nn hmass hε1 hΔ).2.2.2
-    exact h1.trans hmono
-  -- Leg 2: zhat -> z₁ (only P_kept shifts)
-  have hleg2 : p8TVDist (p8Softmax z₁) (p8Softmax zhat) ≤ Real.tanh (δ_kept / 2) := by
-    have heq : z₁ = fun j => zhat j + (z₁ j - zhat j) := by ext j; ring
-    rw [heq]
-    have h2 := softmax_subset_tv_le_phi_envelope P_kept zhat (fun j => z₁ j - zhat j) δ_kept hδ
-      (fun j hj => by
-        dsimp only [zhat]
-        by_cases hjm : j ∈ P_miss
-        · simp only [hjm, ↓reduceIte, sub_self]
-        · simp only [hjm, ↓reduceIte, hfixed j hjm hj, sub_self])
-      (fun j hj => by
-        have hjm : j ∉ P_miss := Finset.disjoint_right.mp hdisj hj
-        dsimp only [zhat]; simp only [hjm, ↓reduceIte]; exact hkept j hj)
-    have hZh_pos : 0 < ∑ i : Fin V, Real.exp (zhat i) :=
-      Finset.sum_pos (fun _ _ => Real.exp_pos _) Finset.univ_nonempty
-    have hkn : 0 ≤ ∑ j ∈ P_kept, p8Softmax zhat j :=
-      Finset.sum_nonneg fun j _ => div_nonneg (Real.exp_pos _).le hZh_pos.le
-    have hk1 : ∑ j ∈ P_kept, p8Softmax zhat j ≤ 1 := by
-      have htot : ∑ j : Fin V, p8Softmax zhat j = 1 := by
-        unfold p8Softmax; rw [← p8_sum_div, div_self hZh_pos.ne']
-      rw [← htot]
-      exact Finset.sum_le_univ_sum_of_nonneg fun j => div_nonneg (Real.exp_pos _).le hZh_pos.le
-    have hmono := phi_envelope_boundary_and_monotone (∑ j ∈ P_kept, p8Softmax zhat j) 1 δ_kept
-      hkn hk1 le_rfl hδ
-    rw [hmono.2.2.1] at hmono
-    exact h2.trans hmono.2.2.2
-  linarith
+private lemma phiBranchG_lt_phiBranchF_interior {α Δ : ℝ}
+    (hα0 : 0 < α) (hα1 : α < 1) (hΔ : 0 < Δ) :
+    phiBranchG (Real.exp Δ) (Real.exp (-Δ)) α (phiY2Star α Δ) <
+      phiBranchF (Real.exp Δ) (Real.exp (-Δ)) α (phiX1Star α Δ) := by
+  set a := Real.exp Δ
+  set b := Real.exp (-Δ)
+  set d := a - b
+  set c0 := (1 - α) + α * b
+  set c1 := (1 - α) + α * a
+  have ha : 1 < a := Real.one_lt_exp_iff.mpr hΔ
+  have hab : a * b = 1 := by dsimp only [a, b]; rw [← Real.exp_add, add_neg_cancel, Real.exp_zero]
+  have hb_pos : 0 < b := Real.exp_pos _
+  have hb_lt1 : b < 1 := by nlinarith
+  have hd_pos : 0 < d := by dsimp only [d]; linarith
+  have hc0_pos : 0 < c0 := by dsimp only [c0]; nlinarith
+  have hc0_lt1 : c0 < 1 := by dsimp only [c0]; nlinarith
+  have hc1_gt1 : 1 < c1 := by dsimp only [c1]; nlinarith
+  have hc1_pos : 0 < c1 := by linarith
+  have hD_pos : 0 < (a - 1) * (1 - b) := mul_pos (by linarith) (by linarith)
+  have hD_eq : a + b - 2 = (a - 1) * (1 - b) := by nlinarith [hab]
+  have hc0c1_eq : c0 * c1 = 1 + α * (1 - α) * ((a - 1) * (1 - b)) := by
+    dsimp only [c0, c1]; nlinarith [hab]
+  have hc0c1_gt1 : 1 < c0 * c1 := by
+    have hprod : 0 < α * (1 - α) * ((a - 1) * (1 - b)) :=
+      mul_pos (mul_pos hα0 (by linarith)) hD_pos
+    linarith [hc0c1_eq, hprod]
+  have hc0_plus_c1 : c0 + c1 = 2 + α * ((a - 1) * (1 - b)) := by
+    dsimp only [c0, c1]; linarith [hD_eq]
+  have hc0_add_dα : c0 + d * α = c1 := by dsimp only [c0, c1, d]; ring
+  have hc1_sub_dα : c1 - d * α = c0 := by dsimp only [c0, c1, d]; ring
+  set u0 := Real.sqrt (a * c0)
+  set v0 := Real.sqrt (b * c1)
+  have hu0_pos : 0 < u0 := Real.sqrt_pos.mpr (mul_pos (by linarith) hc0_pos)
+  have hv0_pos : 0 < v0 := Real.sqrt_pos.mpr (mul_pos hb_pos hc1_pos)
+  have hu0_sq : u0 ^ 2 = a * c0 := Real.sq_sqrt (mul_pos (by linarith) hc0_pos).le
+  have hv0_sq : v0 ^ 2 = b * c1 := Real.sq_sqrt (mul_pos hb_pos hc1_pos).le
+  by_cases hsat : c1 ^ 2 ≤ a * c0
+  · -- Case 1: x1* = α, which also forces y2* = α since c0 * c1 > 1.
+    have hu0_ge_c1 : c1 ≤ u0 := by
+      have : c1 ^ 2 ≤ u0 ^ 2 := by rw [hu0_sq]; exact hsat
+      nlinarith
+    have hx1_eq : phiX1Star α Δ = α := by
+      unfold phiX1Star; dsimp only
+      change min α (max 0 ((u0 - c0) / d)) = α
+      have hge : α ≤ (u0 - c0) / d := (le_div_iff₀ hd_pos).mpr (by linarith [hc0_add_dα])
+      rw [max_eq_right (hα0.le.trans hge), min_eq_left hge]
+    have hbc1_lt : b * c1 < c0 ^ 2 := by
+      have hac0_pos : 0 < a * c0 := mul_pos (by linarith) hc0_pos
+      have h1 : c1 ^ 2 < (a * c0) * (c0 * c1) :=
+        lt_of_le_of_lt hsat (lt_mul_of_one_lt_right hac0_pos hc0c1_gt1)
+      have h2 : c1 * c1 < (a * c0 ^ 2) * c1 := by linarith [show c1 ^ 2 = c1 * c1 by ring,
+        show (a * c0) * (c0 * c1) = (a * c0 ^ 2) * c1 by ring]
+      have hmul : c1 < a * c0 ^ 2 := lt_of_mul_lt_mul_right h2 hc1_pos.le
+      have hbmul : b * c1 < b * (a * c0 ^ 2) := mul_lt_mul_of_pos_left hmul hb_pos
+      have hba : b * (a * c0 ^ 2) = c0 ^ 2 := by
+        calc b * (a * c0 ^ 2) = (a * b) * c0 ^ 2 := by ring
+          _ = c0 ^ 2 := by rw [hab, one_mul]
+      linarith
+    have hv0_lt_c0 : v0 < c0 := by
+      have : v0 ^ 2 < c0 ^ 2 := by rw [hv0_sq]; exact hbc1_lt
+      nlinarith
+    have hy2_eq : phiY2Star α Δ = α := by
+      unfold phiY2Star; dsimp only
+      change min α (max 0 ((c1 - v0) / d)) = α
+      have hge : α ≤ (c1 - v0) / d := (le_div_iff₀ hd_pos).mpr (by linarith [hc1_sub_dα])
+      rw [max_eq_right (hα0.le.trans hge), min_eq_left hge]
+    rw [hx1_eq, hy2_eq]
+    have hfα : phiBranchF a b α α = α * (1 - α) * (a - 1) / c1 := by
+      unfold phiBranchF; dsimp only
+      change a * α / (c0 + d * α) - α = α * (1 - α) * (a - 1) / c1
+      rw [hc0_add_dα]
+      field_simp [hc1_pos.ne']
+      dsimp only [c1]; ring
+    have hgα : phiBranchG a b α α = α * (1 - α) * (a - 1) / (a * c0) := by
+      unfold phiBranchG; dsimp only
+      change α * (1 - b / (c1 - d * α)) = α * (1 - α) * (a - 1) / (a * c0)
+      rw [hc1_sub_dα]
+      have ha_ne : a ≠ 0 := by linarith
+      field_simp [hc0_pos.ne', ha_ne]
+      have hid : α * (c0 - b) * a - α * (1 - α) * (a - 1) = -α * (1 - α) * (a * b - 1) := by
+        dsimp only [c0]; ring
+      rw [hab] at hid; linarith
+    rw [hfα, hgα]
+    have hnum_pos : 0 < α * (1 - α) * (a - 1) := by positivity
+    have hc1_lt_sq : c1 < c1 ^ 2 := by
+      have h : c1 * 1 < c1 * c1 := mul_lt_mul_of_pos_left hc1_gt1 hc1_pos
+      linarith [show c1 ^ 2 = c1 * c1 by ring]
+    have hc1_lt_ac0 : c1 < a * c0 := lt_of_lt_of_le hc1_lt_sq hsat
+    exact div_lt_div_of_pos_left hnum_pos hc1_pos hc1_lt_ac0
+  · -- Case 2: a * c0 < c1^2, so x1* is strictly interior.
+    have hnsat : a * c0 < c1 ^ 2 := lt_of_not_ge hsat
+    have hu0_lt_c1 : u0 < c1 :=
+      lt_of_pow_lt_pow_left₀ 2 hc1_pos.le (by rw [hu0_sq]; exact hnsat)
+    have hc0_lt_u0 : c0 < u0 :=
+      lt_of_pow_lt_pow_left₀ 2 hu0_pos.le
+        (by rw [hu0_sq, sq]; exact mul_lt_mul_of_pos_right (by linarith) hc0_pos)
+    have hx1_eq : phiX1Star α Δ = (u0 - c0) / d := by
+      unfold phiX1Star; dsimp only
+      change min α (max 0 ((u0 - c0) / d)) = (u0 - c0) / d
+      have hpos : 0 ≤ (u0 - c0) / d := div_nonneg (by linarith) hd_pos.le
+      have hle : (u0 - c0) / d ≤ α := (div_le_iff₀ hd_pos).mpr (by linarith [hc0_add_dα])
+      rw [max_eq_right hpos, min_eq_right hle]
+    have hf_val : phiBranchF a b α (phiX1Star α Δ) = (a + c0 - 2 * u0) / d := by
+      rw [hx1_eq]; unfold phiBranchF; dsimp only
+      change a * ((u0 - c0) / d) / (c0 + d * ((u0 - c0) / d)) - (u0 - c0) / d = (a + c0 - 2 * u0) / d
+      have hden : c0 + d * ((u0 - c0) / d) = u0 := by field_simp [hd_pos.ne']; ring
+      rw [hden]
+      field_simp [hd_pos.ne', hu0_pos.ne']
+      have hid : a * (u0 - c0) - (u0 - c0) * u0 - (a + c0 - 2 * u0) * u0 = u0 ^ 2 - a * c0 := by ring
+      rw [hu0_sq] at hid; linarith
+    have hy2_le : phiY2Star α Δ ≤ α := by
+      unfold phiY2Star; dsimp only; exact min_le_left _ _
+    set y2 := phiY2Star α Δ
+    set v := c1 - d * y2
+    have hv_pos : 0 < v := by
+      have hle : d * y2 ≤ d * α := mul_le_mul_of_nonneg_left hy2_le hd_pos.le
+      dsimp only [v]; linarith [hc1_sub_dα]
+    have hg_rew : phiBranchG a b α y2 = (c1 + b) / d - (v + b * c1 / v) / d := by
+      unfold phiBranchG; dsimp only
+      change y2 * (1 - b / v) = (c1 + b) / d - (v + b * c1 / v) / d
+      have hv_eq : d * y2 = c1 - v := by dsimp only [v]; ring
+      field_simp [hd_pos.ne', hv_pos.ne']
+      have hid : y2 * (v - b) * d - ((c1 + b) * v - (v ^ 2 + b * c1)) =
+          (d * y2 - (c1 - v)) * (v - b) := by ring
+      rw [hv_eq] at hid; linarith
+    have hamgm : 2 * v0 ≤ v + b * c1 / v :=
+      p8_amgm_opt (b * c1) v v0 (mul_pos hb_pos hc1_pos) hv_pos hv0_pos hv0_sq
+    have hg_ub : phiBranchG a b α y2 ≤ (c1 + b - 2 * v0) / d := by
+      rw [hg_rew, sub_div]
+      have hdiv := div_le_div_of_nonneg_right hamgm hd_pos.le
+      linarith
+    -- Now prove (c1 + b - 2 * v0) < (a + c0 - 2 * u0) via (√c1 - √b)^2 < (√a - √c0)^2.
+    have hsq_f : (Real.sqrt a - Real.sqrt c0) ^ 2 = a + c0 - 2 * u0 := by
+      have h1 : Real.sqrt a * Real.sqrt c0 = u0 := by
+        dsimp only [u0]; rw [← Real.sqrt_mul (by linarith)]
+      have h2 : Real.sqrt a ^ 2 = a := Real.sq_sqrt (by linarith)
+      have h3 : Real.sqrt c0 ^ 2 = c0 := Real.sq_sqrt hc0_pos.le
+      rw [sub_sq, h2, h3, mul_assoc, h1]; ring
+    have hsq_g : (Real.sqrt c1 - Real.sqrt b) ^ 2 = c1 + b - 2 * v0 := by
+      have h1 : Real.sqrt b * Real.sqrt c1 = v0 := by
+        dsimp only [v0]; rw [← Real.sqrt_mul hb_pos.le]
+      have h2 : Real.sqrt c1 ^ 2 = c1 := Real.sq_sqrt hc1_pos.le
+      have h3 : Real.sqrt b ^ 2 = b := Real.sq_sqrt hb_pos.le
+      have h1' : Real.sqrt c1 * Real.sqrt b = v0 := by linarith
+      rw [sub_sq, h2, h3, mul_assoc, h1']; ring
+    have hrt_a_b : Real.sqrt a * Real.sqrt b = 1 := by
+      rw [← Real.sqrt_mul (by linarith), hab, Real.sqrt_one]
+    have hrt_c0c1 : Real.sqrt c0 * Real.sqrt c1 = Real.sqrt (c0 * c1) := by
+      rw [← Real.sqrt_mul hc0_pos.le]
+    have hsum_lt : Real.sqrt c0 + Real.sqrt c1 < Real.sqrt a + Real.sqrt b := by
+      set D := (a - 1) * (1 - b)
+      have hinner : 2 * Real.sqrt (c0 * c1) < 2 + (1 - α) * D := by
+        have hsq_lt : (2 * Real.sqrt (c0 * c1)) ^ 2 < (2 + (1 - α) * D) ^ 2 := by
+          have hL : (2 * Real.sqrt (c0 * c1)) ^ 2 = 4 * (c0 * c1) := by
+            rw [mul_pow, Real.sq_sqrt (mul_pos hc0_pos hc1_pos).le]; ring
+          rw [hL, hc0c1_eq]
+          have hdiff : (2 + (1 - α) * D) ^ 2 - 4 * (1 + α * (1 - α) * D) =
+              (1 - α) ^ 2 * D * (4 + D) := by ring
+          have hpos' : 0 < (1 - α) ^ 2 * D * (4 + D) := by positivity
+          linarith
+        exact lt_of_pow_lt_pow_left₀ 2 (by positivity) hsq_lt
+      have hsq_sum : (Real.sqrt c0 + Real.sqrt c1) ^ 2 < (Real.sqrt a + Real.sqrt b) ^ 2 := by
+        have hL : (Real.sqrt c0 + Real.sqrt c1) ^ 2 = c0 + c1 + 2 * Real.sqrt (c0 * c1) := by
+          rw [add_sq, Real.sq_sqrt hc0_pos.le, Real.sq_sqrt hc1_pos.le]
+          linarith [hrt_c0c1]
+        have hR : (Real.sqrt a + Real.sqrt b) ^ 2 = a + b + 2 := by
+          rw [add_sq, Real.sq_sqrt (by linarith), Real.sq_sqrt hb_pos.le]
+          linarith [hrt_a_b]
+        rw [hL, hR, hc0_plus_c1]
+        linarith [hD_eq, hinner]
+      exact lt_of_pow_lt_pow_left₀ 2 (by positivity) hsq_sum
+    have hdiff_lt : Real.sqrt c1 - Real.sqrt b < Real.sqrt a - Real.sqrt c0 := by linarith
+    have hdiff_g_nn : 0 ≤ Real.sqrt c1 - Real.sqrt b :=
+      sub_nonneg.mpr (Real.sqrt_le_sqrt (by linarith))
+    have hnum_lt : c1 + b - 2 * v0 < a + c0 - 2 * u0 := by
+      rw [← hsq_g, ← hsq_f]
+      exact pow_lt_pow_left₀ hdiff_lt hdiff_g_nn (by norm_num)
+    have hdiv_lt : (c1 + b - 2 * v0) / d < (a + c0 - 2 * u0) / d :=
+      div_lt_div_of_pos_right hnum_lt hd_pos
+    rw [hf_val]
+    exact lt_of_le_of_lt hg_ub hdiv_lt
+
+theorem phi_envelope_two_point_attainment (α Δ : ℝ)
+    (hα0 : 0 < α) (hα1 : α ≤ 1) (hΔ : 0 < Δ) :
+    phiBranchG (Real.exp Δ) (Real.exp (-Δ)) α (phiY2Star α Δ) ≤
+      phiBranchF (Real.exp Δ) (Real.exp (-Δ)) α (phiX1Star α Δ) ∧
+    (α < 1 →
+      phiBranchG (Real.exp Δ) (Real.exp (-Δ)) α (phiY2Star α Δ) <
+        phiBranchF (Real.exp Δ) (Real.exp (-Δ)) α (phiX1Star α Δ)) ∧
+    ∃ (V : ℕ) (_ : NeZero V) (S : Finset (Fin V)) (z Δz : Fin V → ℝ),
+      S.card ≤ 2 ∧
+      (∀ j : Fin V, j ∉ S → Δz j = 0) ∧
+      (∀ j : Fin V, j ∈ S → Δz j = Δ ∨ Δz j = -Δ) ∧
+      (∑ j ∈ S, p8Softmax z j = α) ∧
+      p8TVDist (p8Softmax (fun j => z j + Δz j)) (p8Softmax z) = phiEnvelope α Δ := by
+  set a := Real.exp Δ
+  set b := Real.exp (-Δ)
+  set d := a - b
+  have ha : 1 < a := Real.one_lt_exp_iff.mpr hΔ
+  have hab : a * b = 1 := by dsimp only [a, b]; rw [← Real.exp_add, add_neg_cancel, Real.exp_zero]
+  have hb_pos : 0 < b := Real.exp_pos _
+  have hb_lt1 : b < 1 := by nlinarith
+  have hd_pos : 0 < d := by dsimp only [d]; linarith
+  have hdom_strict : α < 1 → phiBranchG a b α (phiY2Star α Δ) < phiBranchF a b α (phiX1Star α Δ) :=
+    fun hlt => phiBranchG_lt_phiBranchF_interior hα0 hlt hΔ
+  have hdom_le : phiBranchG a b α (phiY2Star α Δ) ≤ phiBranchF a b α (phiX1Star α Δ) := by
+    rcases lt_or_eq_of_le hα1 with hlt | rfl
+    · exact (hdom_strict hlt).le
+    · -- α = 1: both branches equal (a - 1) / (a + 1)
+      have ha1_pos : 0 < a + 1 := by linarith
+      have hx1_1 : phiX1Star 1 Δ = 1 / (a + 1) := by
+        unfold phiX1Star; dsimp only
+        have hmul : a * ((1 - 1) + 1 * b) = 1 := by linarith [hab]
+        rw [hmul, Real.sqrt_one]
+        have hfrac : (1 - ((1 - 1) + 1 * b)) / (a - b) = 1 / (a + 1) := by
+          rw [div_eq_div_iff hd_pos.ne' ha1_pos.ne']; nlinarith [hab]
+        rw [hfrac]
+        have h0 : 0 ≤ 1 / (a + 1) := by positivity
+        have h1 : 1 / (a + 1) ≤ 1 := by rw [div_le_one ha1_pos]; linarith
+        rw [max_eq_right h0, min_eq_right h1]
+      have hy2_1 : phiY2Star 1 Δ = a / (a + 1) := by
+        unfold phiY2Star; dsimp only
+        have hmul : b * ((1 - 1) + 1 * a) = 1 := by nlinarith [hab]
+        rw [hmul, Real.sqrt_one]
+        have hfrac : ((1 - 1) + 1 * a - 1) / (a - b) = a / (a + 1) := by
+          rw [div_eq_div_iff hd_pos.ne' ha1_pos.ne']; nlinarith [hab]
+        rw [hfrac]
+        have h0 : 0 ≤ a / (a + 1) := by positivity
+        have h1 : a / (a + 1) ≤ 1 := by rw [div_le_one ha1_pos]; linarith
+        rw [max_eq_right h0, min_eq_right h1]
+      have hf1 : phiBranchF a b 1 (phiX1Star 1 Δ) = (a - 1) / (a + 1) := by
+        rw [hx1_1]; unfold phiBranchF; dsimp only
+        have hden : (1 - 1) + 1 * b + (a - b) * (1 / (a + 1)) = 1 := by
+          field_simp [ha1_pos.ne']; nlinarith [hab]
+        rw [hden]; field_simp [ha1_pos.ne']
+      have hg1 : phiBranchG a b 1 (phiY2Star 1 Δ) = (a - 1) / (a + 1) := by
+        rw [hy2_1]; unfold phiBranchG; dsimp only
+        have hden : (1 - 1) + 1 * a - (a - b) * (a / (a + 1)) = 1 := by
+          field_simp [ha1_pos.ne']; nlinarith [hab]
+        rw [hden]; field_simp [ha1_pos.ne']; nlinarith [hab]
+      rw [hf1, hg1]
+  refine ⟨hdom_le, hdom_strict, ?_⟩
+  rcases eq_or_lt_of_le hα1 with rfl | hα_lt1
+  · -- Witness at α = 1: V = 2, S = univ, p = ![1/(a+1), a/(a+1)], Δz = ![Δ, -Δ]
+    have ha1_pos : 0 < a + 1 := by linarith
+    refine ⟨2, inferInstance, Finset.univ,
+      ![Real.log (1 / (a + 1)), Real.log (a / (a + 1))], ![Δ, -Δ], ?_, ?_, ?_, ?_, ?_⟩
+    · simp
+    · intro j hj; exact absurd (Finset.mem_univ j) hj
+    · intro j _; fin_cases j <;> simp
+    · have hp0 : 0 < 1 / (a + 1) := by positivity
+      have hp1 : 0 < a / (a + 1) := by positivity
+      have hZ : ∑ y' : Fin 2, Real.exp ((![Real.log (1 / (a + 1)), Real.log (a / (a + 1))] : Fin 2 → ℝ) y') = 1 := by
+        rw [Fin.sum_univ_two]
+        simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Real.exp_log hp0, Real.exp_log hp1]
+        field_simp [ha1_pos.ne']; ring
+      rw [Fin.sum_univ_two]
+      unfold p8Softmax
+      rw [hZ]
+      simp only [Matrix.cons_val_zero, Matrix.cons_val_one, div_one, Real.exp_log hp0, Real.exp_log hp1]
+      field_simp [ha1_pos.ne']; ring
+    · have hp0 : 0 < 1 / (a + 1) := by positivity
+      have hp1 : 0 < a / (a + 1) := by positivity
+      have hZ : ∑ y' : Fin 2, Real.exp ((![Real.log (1 / (a + 1)), Real.log (a / (a + 1))] : Fin 2 → ℝ) y') = 1 := by
+        rw [Fin.sum_univ_two]
+        simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Real.exp_log hp0, Real.exp_log hp1]
+        field_simp [ha1_pos.ne']; ring
+      have hZ' : ∑ y' : Fin 2, Real.exp
+          ((![Real.log (1 / (a + 1)), Real.log (a / (a + 1))] : Fin 2 → ℝ) y' + (![Δ, -Δ] : Fin 2 → ℝ) y') = 1 := by
+        rw [Fin.sum_univ_two]
+        simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Real.exp_add, Real.exp_log hp0, Real.exp_log hp1]
+        change (1 / (a + 1)) * a + (a / (a + 1)) * b = 1
+        field_simp [ha1_pos.ne']; nlinarith [hab]
+      rw [phiEnvelope_of_ge_one zero_lt_one hΔ le_rfl, p8_tanh_eq_exp_ratio, show 2 * (Δ / 2) = Δ by ring]
+      unfold p8TVDist p8Softmax
+      rw [Fin.sum_univ_two, hZ, hZ']
+      simp only [Matrix.cons_val_zero, Matrix.cons_val_one, div_one, Real.exp_add,
+        Real.exp_log hp0, Real.exp_log hp1]
+      change (1 / 2 : ℝ) * (|(1 / (a + 1)) * a - 1 / (a + 1)| + |(a / (a + 1)) * b - a / (a + 1)|) =
+        (a - 1) / (a + 1)
+      have h1 : (1 / (a + 1)) * a - 1 / (a + 1) = (a - 1) / (a + 1) := by field_simp [ha1_pos.ne']
+      have h2 : (a / (a + 1)) * b - a / (a + 1) = -((a - 1) / (a + 1)) := by
+        field_simp [ha1_pos.ne']; nlinarith [hab]
+      have hpos : 0 ≤ (a - 1) / (a + 1) := div_nonneg (by linarith) ha1_pos.le
+      rw [h1, h2, abs_neg, abs_of_nonneg hpos]
+      ring
+  · -- Interior α ∈ (0, 1): phiEnvelope α Δ = phiBranchF a b α (phiX1Star α Δ)
+    have hphi_eq : phiEnvelope α Δ = phiBranchF a b α (phiX1Star α Δ) := by
+      rw [phiEnvelope_of_interior hα0 hα_lt1 hΔ, max_eq_left (hdom_strict hα_lt1).le]
+    set c0 := (1 - α) + α * b
+    set c1 := (1 - α) + α * a
+    have hc0_pos : 0 < c0 := by dsimp only [c0]; nlinarith
+    have hc0_lt1 : c0 < 1 := by dsimp only [c0]; nlinarith
+    have hc1_gt1 : 1 < c1 := by dsimp only [c1]; nlinarith
+    have h1mα : 0 < 1 - α := by linarith
+    set x1 := phiX1Star α Δ
+    have hx1_pos : 0 < x1 := by
+      dsimp only [x1, phiX1Star]
+      have hu0_gt_c0 : c0 < Real.sqrt (a * c0) := by
+        have hsq : c0 ^ 2 < Real.sqrt (a * c0) ^ 2 := by
+          rw [Real.sq_sqrt (mul_pos (by linarith) hc0_pos).le]; nlinarith
+        nlinarith [Real.sqrt_nonneg (a * c0)]
+      have hq_pos : 0 < (Real.sqrt (a * c0) - c0) / d := div_pos (by linarith) hd_pos
+      exact lt_min hα0 (lt_max_of_lt_right hq_pos)
+    have hx1_le_α : x1 ≤ α := by dsimp only [x1, phiX1Star]; exact min_le_left _ _
+    rcases eq_or_lt_of_le hx1_le_α with hx1_eq | hx1_lt
+    · -- Subcase A: x1* = α. Take V = 2, S = {0}, p = ![α, 1 - α], Δz = ![Δ, 0].
+      refine ⟨2, inferInstance, {0}, ![Real.log α, Real.log (1 - α)], ![Δ, 0], ?_, ?_, ?_, ?_, ?_⟩
+      · simp
+      · intro j hj; fin_cases j
+        · exact absurd (by simp) hj
+        · rfl
+      · intro j hj; simp only [Finset.mem_singleton] at hj; subst hj; exact Or.inl rfl
+      · have hZ : ∑ y' : Fin 2, Real.exp ((![Real.log α, Real.log (1 - α)] : Fin 2 → ℝ) y') = 1 := by
+          rw [Fin.sum_univ_two]
+          simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Real.exp_log hα0, Real.exp_log h1mα]
+          ring
+        rw [Finset.sum_singleton]
+        unfold p8Softmax
+        rw [hZ]
+        simp [Real.exp_log hα0]
+      · have hZ : ∑ y' : Fin 2, Real.exp ((![Real.log α, Real.log (1 - α)] : Fin 2 → ℝ) y') = 1 := by
+          rw [Fin.sum_univ_two]
+          simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Real.exp_log hα0, Real.exp_log h1mα]
+          ring
+        have hZ' : ∑ y' : Fin 2, Real.exp
+            ((![Real.log α, Real.log (1 - α)] : Fin 2 → ℝ) y' + (![Δ, 0] : Fin 2 → ℝ) y') = c1 := by
+          rw [Fin.sum_univ_two]
+          simp only [Matrix.cons_val_zero, Matrix.cons_val_one, add_zero, Real.exp_add,
+            Real.exp_log hα0, Real.exp_log h1mα]
+          dsimp only [c1, a]; ring
+        rw [hphi_eq, hx1_eq]
+        unfold p8TVDist p8Softmax phiBranchF
+        rw [Fin.sum_univ_two, hZ, hZ']
+        simp only [Matrix.cons_val_zero, Matrix.cons_val_one, add_zero, div_one, Real.exp_add,
+          Real.exp_log hα0, Real.exp_log h1mα]
+        change (1 / 2 : ℝ) * (|α * a / c1 - α| + |(1 - α) / c1 - (1 - α)|) =
+          a * α / (c0 + d * α) - α
+        have hc0d : c0 + d * α = c1 := by dsimp only [c0, c1, d]; ring
+        rw [hc0d]
+        have h1 : 0 ≤ α * a / c1 - α := by
+          have : α * c1 ≤ α * a := by dsimp only [c1]; nlinarith
+          rw [sub_nonneg, le_div_iff₀ (by linarith)]; linarith
+        have h2 : (1 - α) / c1 - (1 - α) ≤ 0 := by
+          rw [sub_nonpos, div_le_iff₀ (by linarith)]; nlinarith
+        rw [abs_of_nonneg h1, abs_of_nonpos h2]
+        field_simp [(by linarith : c1 ≠ 0)]
+        dsimp only [c1]; ring
+    · -- Subcase B: 0 < x1* < α. Take V = 3, S = {0, 1}, p = ![x1*, α - x1*, 1 - α], Δz = ![Δ, -Δ, 0].
+      have hαmx1 : 0 < α - x1 := by linarith
+      have hx1_val : x1 = (Real.sqrt (a * c0) - c0) / d := by
+        dsimp only [x1, phiX1Star] at hx1_lt ⊢
+        have hlt_max : max 0 ((Real.sqrt (a * c0) - c0) / d) < α := by
+          by_contra hge
+          push Not at hge
+          rw [min_eq_left hge] at hx1_lt
+          exact lt_irrefl α hx1_lt
+        rw [min_eq_right hlt_max.le]
+        have hu0_gt_c0 : c0 < Real.sqrt (a * c0) := by
+          have hsq : c0 ^ 2 < Real.sqrt (a * c0) ^ 2 := by
+            rw [Real.sq_sqrt (mul_pos (by linarith) hc0_pos).le]; nlinarith
+          nlinarith [Real.sqrt_nonneg (a * c0)]
+        exact max_eq_right (div_nonneg (by linarith) hd_pos.le)
+      set Z' := c0 + d * x1
+      have hZ'_eq_sqrt : Z' = Real.sqrt (a * c0) := by
+        dsimp only [Z']; rw [hx1_val]; field_simp [hd_pos.ne']; ring
+      have hZ'_gt1 : 1 < Z' := by
+        rw [hZ'_eq_sqrt]
+        have hac0_gt1 : 1 < a * c0 := by dsimp only [c0]; nlinarith [hab]
+        have : 1 ^ 2 < Real.sqrt (a * c0) ^ 2 := by
+          rw [Real.sq_sqrt (mul_pos (by linarith) hc0_pos).le]; linarith
+        nlinarith [Real.sqrt_nonneg (a * c0)]
+      have hZ'_lt_a : Z' < a := by
+        rw [hZ'_eq_sqrt]
+        have : Real.sqrt (a * c0) ^ 2 < a ^ 2 := by
+          rw [Real.sq_sqrt (mul_pos (by linarith) hc0_pos).le]; nlinarith
+        nlinarith [Real.sqrt_nonneg (a * c0)]
+      have hZ'_pos : 0 < Z' := by linarith
+      refine ⟨3, inferInstance, {0, 1},
+        ![Real.log x1, Real.log (α - x1), Real.log (1 - α)], ![Δ, -Δ, 0], ?_, ?_, ?_, ?_, ?_⟩
+      · decide
+      · intro j hj; fin_cases j
+        · exact absurd (by simp) hj
+        · exact absurd (by simp) hj
+        · rfl
+      · intro j hj; simp only [Finset.mem_insert, Finset.mem_singleton] at hj
+        rcases hj with rfl | rfl
+        · exact Or.inl rfl
+        · exact Or.inr rfl
+      · have hZ : ∑ y' : Fin 3, Real.exp ((![Real.log x1, Real.log (α - x1), Real.log (1 - α)] : Fin 3 → ℝ) y') = 1 := by
+          rw [Fin.sum_univ_three]
+          simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val_two,
+            Matrix.head_cons, Matrix.tail_cons,
+            Real.exp_log hx1_pos, Real.exp_log hαmx1, Real.exp_log h1mα]
+          ring
+        rw [Finset.sum_pair (by decide : (0 : Fin 3) ≠ 1)]
+        unfold p8Softmax
+        rw [hZ]
+        simp only [Matrix.cons_val_zero, Matrix.cons_val_one, div_one,
+          Real.exp_log hx1_pos, Real.exp_log hαmx1]
+        ring
+      · have hZ : ∑ y' : Fin 3, Real.exp ((![Real.log x1, Real.log (α - x1), Real.log (1 - α)] : Fin 3 → ℝ) y') = 1 := by
+          rw [Fin.sum_univ_three]
+          simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val_two,
+            Matrix.head_cons, Matrix.tail_cons,
+            Real.exp_log hx1_pos, Real.exp_log hαmx1, Real.exp_log h1mα]
+          ring
+        have hZ' : ∑ y' : Fin 3, Real.exp
+            ((![Real.log x1, Real.log (α - x1), Real.log (1 - α)] : Fin 3 → ℝ) y' + (![Δ, -Δ, 0] : Fin 3 → ℝ) y') = Z' := by
+          rw [Fin.sum_univ_three]
+          simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val_two,
+            Matrix.head_cons, Matrix.tail_cons, add_zero,
+            Real.exp_add, Real.exp_log hx1_pos, Real.exp_log hαmx1, Real.exp_log h1mα]
+          dsimp only [Z', c0, d, a, b]; ring
+        rw [hphi_eq]
+        unfold p8TVDist p8Softmax phiBranchF
+        rw [Fin.sum_univ_three, hZ, hZ']
+        simp only [Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val_two,
+          Matrix.head_cons, Matrix.tail_cons, add_zero,
+          div_one, Real.exp_add, Real.exp_log hx1_pos, Real.exp_log hαmx1, Real.exp_log h1mα]
+        change (1 / 2 : ℝ) * (|x1 * a / Z' - x1| + |(α - x1) * b / Z' - (α - x1)| + |(1 - α) / Z' - (1 - α)|) =
+          a * x1 / Z' - x1
+        have h0 : 0 ≤ x1 * a / Z' - x1 := by
+          rw [sub_nonneg, le_div_iff₀ hZ'_pos]; nlinarith
+        have h1 : (α - x1) * b / Z' - (α - x1) ≤ 0 := by
+          rw [sub_nonpos, div_le_iff₀ hZ'_pos]; nlinarith
+        have h2 : (1 - α) / Z' - (1 - α) ≤ 0 := by
+          rw [sub_nonpos, div_le_iff₀ hZ'_pos]; nlinarith
+        rw [abs_of_nonneg h0, abs_of_nonpos h1, abs_of_nonpos h2]
+        field_simp [hZ'_pos.ne']
+        have hZ'_exp : Z' = x1 * a + (α - x1) * b + (1 - α) := by dsimp only [Z', c0, d]; ring
+        linarith [hZ'_exp]
+
+theorem phi_envelope_small_alpha_bound (Δ : ℝ) (hΔ : 0 ≤ Δ) :
+    (∀ α : ℝ, 0 ≤ α → α ≤ 1 →
+      α * (Real.exp Δ - 1) - Real.exp Δ * (Real.exp Δ - 1) * α ^ 2 ≤ phiEnvelope α Δ ∧
+      phiEnvelope α Δ ≤ α * (Real.exp Δ - 1)) ∧
+    Filter.Tendsto (fun α : ℝ => phiEnvelope α Δ / α)
+      (nhdsWithin 0 (Set.Ioi 0)) (nhds (Real.exp Δ - 1)) := by
+  set a := Real.exp Δ
+  set b := Real.exp (-Δ)
+  have hsand : ∀ α : ℝ, 0 ≤ α → α ≤ 1 →
+      α * (a - 1) - a * (a - 1) * α ^ 2 ≤ phiEnvelope α Δ ∧
+      phiEnvelope α Δ ≤ α * (a - 1) := by
+    intro α hα0 hα1
+    rcases eq_or_lt_of_le hΔ with rfl | hΔ_pos
+    · rw [phiEnvelope_of_nonpos (Or.inr le_rfl)]
+      simp [a]
+    have ha : 1 < a := Real.one_lt_exp_iff.mpr hΔ_pos
+    have hab : a * b = 1 := by dsimp only [a, b]; rw [← Real.exp_add, add_neg_cancel, Real.exp_zero]
+    rcases eq_or_lt_of_le hα0 with rfl | hα_pos
+    · rw [phiEnvelope_of_nonpos (Or.inl le_rfl)]; simp
+    rcases eq_or_lt_of_le hα1 with rfl | hα_lt1
+    · rw [phiEnvelope_of_ge_one zero_lt_one hΔ_pos le_rfl, p8_tanh_eq_exp_ratio, show 2 * (Δ / 2) = Δ by ring]
+      have ha1_pos : 0 < a + 1 := by linarith
+      constructor
+      · have hneg : 1 * (a - 1) - a * (a - 1) * 1 ^ 2 ≤ 0 := by nlinarith
+        have hpos : 0 ≤ (a - 1) / (a + 1) := div_nonneg (by linarith) ha1_pos.le
+        linarith
+      · rw [div_le_iff₀ ha1_pos]; nlinarith
+    · -- Interior 0 < α < 1, Δ > 0
+      have hdom := phiBranchG_lt_phiBranchF_interior hα_pos hα_lt1 hΔ_pos
+      have hphi_eq : phiEnvelope α Δ = phiBranchF a b α (phiX1Star α Δ) := by
+        rw [phiEnvelope_of_interior hα_pos hα_lt1 hΔ_pos, max_eq_left hdom.le]
+      rw [hphi_eq]
+      set c0 := (1 - α) + α * b
+      set c1 := (1 - α) + α * a
+      set d := a - b
+      have hb_pos : 0 < b := Real.exp_pos _
+      have hb_lt1 : b < 1 := by nlinarith
+      have hd_pos : 0 < d := by dsimp only [d]; linarith
+      have hc0_pos : 0 < c0 := by dsimp only [c0]; nlinarith
+      have hc0_lt1 : c0 < 1 := by dsimp only [c0]; nlinarith
+      have hc1_pos : 0 < c1 := by dsimp only [c1]; nlinarith
+      constructor
+      · -- Lower bound via phiBranchF a b α α ≤ phiBranchF a b α (phiX1Star α Δ)
+        have hle_opt : phiBranchF a b α α ≤ phiBranchF a b α (phiX1Star α Δ) :=
+          phiBranchF_le_opt ha hab hα_pos hα_lt1 hα_pos.le le_rfl
+        have hfα : phiBranchF a b α α = α * (1 - α) * (a - 1) / c1 := by
+          unfold phiBranchF; dsimp only
+          have hc0d : c0 + d * α = c1 := by dsimp only [c0, c1, d]; ring
+          change a * α / (c0 + d * α) - α = α * (1 - α) * (a - 1) / c1
+          rw [hc0d]; field_simp [hc1_pos.ne']; dsimp only [c1]; ring
+        have hlb : α * (a - 1) - a * (a - 1) * α ^ 2 ≤ α * (1 - α) * (a - 1) / c1 := by
+          rw [le_div_iff₀ hc1_pos]
+          have hdiff : α * (1 - α) * (a - 1) - (α * (a - 1) - a * (a - 1) * α ^ 2) * c1 =
+              a * (a - 1) ^ 2 * α ^ 3 := by dsimp only [c1]; ring
+          have hnn : 0 ≤ a * (a - 1) ^ 2 * α ^ 3 := by positivity
+          linarith
+        exact hlb.trans (hfα ▸ hle_opt)
+      · -- Upper bound: c0 + d * x1* ≥ 1 implies a * x1* / (c0 + d * x1*) - x1* ≤ x1* * (a - 1) ≤ α * (a - 1)
+        set x1 := phiX1Star α Δ
+        have hx1_nn : 0 ≤ x1 := by dsimp only [x1, phiX1Star]; exact le_min hα_pos.le (le_max_left _ _)
+        have hx1_le : x1 ≤ α := by dsimp only [x1, phiX1Star]; exact min_le_left _ _
+        have hden_ge1 : 1 ≤ c0 + d * x1 := by
+          dsimp only [x1, phiX1Star]
+          by_cases hsat : α ≤ max 0 ((Real.sqrt (a * c0) - c0) / d)
+          · rw [min_eq_left hsat]
+            have : c0 + d * α = c1 := by dsimp only [c0, c1, d]; ring
+            rw [this]; dsimp only [c1]; nlinarith
+          · have hlt : max 0 ((Real.sqrt (a * c0) - c0) / d) < α := lt_of_not_ge hsat
+            rw [min_eq_right hlt.le]
+            have hu0_gt_c0 : c0 < Real.sqrt (a * c0) := by
+              have hsq : c0 ^ 2 < Real.sqrt (a * c0) ^ 2 := by
+                rw [Real.sq_sqrt (mul_pos (by linarith) hc0_pos).le]; nlinarith
+              nlinarith [Real.sqrt_nonneg (a * c0)]
+            rw [max_eq_right (div_nonneg (by linarith) hd_pos.le)]
+            have hsimp : c0 + d * ((Real.sqrt (a * c0) - c0) / d) = Real.sqrt (a * c0) := by
+              field_simp [hd_pos.ne']; ring
+            rw [hsimp]
+            have hac0_ge1 : 1 ≤ a * c0 := by dsimp only [c0]; nlinarith [hab]
+            have : 1 ^ 2 ≤ Real.sqrt (a * c0) ^ 2 := by
+              rw [Real.sq_sqrt (mul_pos (by linarith) hc0_pos).le]; linarith
+            nlinarith [Real.sqrt_nonneg (a * c0)]
+        unfold phiBranchF; dsimp only
+        change a * x1 / (c0 + d * x1) - x1 ≤ α * (a - 1)
+        have hdiv_le : a * x1 / (c0 + d * x1) ≤ a * x1 :=
+          div_le_self (mul_nonneg (by linarith) hx1_nn) hden_ge1
+        nlinarith
+  refine ⟨hsand, ?_⟩
+  -- Squeeze Φ(α, Δ) / α between (a - 1) - a * (a - 1) * α and (a - 1) on Ioo 0 1 ∈ nhdsWithin 0 (Ioi 0)
+  have hmem : Set.Ioo (0 : ℝ) 1 ∈ nhdsWithin (0 : ℝ) (Set.Ioi 0) := Ioo_mem_nhdsGT zero_lt_one
+  have hlow_ev : (fun α : ℝ => (a - 1) - a * (a - 1) * α) ≤ᶠ[nhdsWithin 0 (Set.Ioi 0)]
+      (fun α : ℝ => phiEnvelope α Δ / α) := by
+    filter_upwards [hmem] with α hα
+    have h1 := (hsand α hα.1.le hα.2.le).1
+    rw [le_div_iff₀ hα.1]
+    nlinarith
+  have hhigh_ev : (fun α : ℝ => phiEnvelope α Δ / α) ≤ᶠ[nhdsWithin 0 (Set.Ioi 0)]
+      (fun _ : ℝ => a - 1) := by
+    filter_upwards [hmem] with α hα
+    have h2 := (hsand α hα.1.le hα.2.le).2
+    rw [div_le_iff₀ hα.1]
+    nlinarith
+  have ht_low : Filter.Tendsto (fun α : ℝ => (a - 1) - a * (a - 1) * α)
+      (nhdsWithin 0 (Set.Ioi 0)) (nhds (a - 1)) := by
+    have hcont : Continuous (fun α : ℝ => (a - 1) - a * (a - 1) * α) :=
+      continuous_const.sub (continuous_const.mul continuous_id)
+    have ht : Filter.Tendsto (fun α : ℝ => (a - 1) - a * (a - 1) * α)
+        (nhdsWithin 0 (Set.Ioi 0)) (nhds ((a - 1) - a * (a - 1) * (0 : ℝ))) :=
+      (hcont.continuousAt (x := (0 : ℝ))).tendsto.mono_left nhdsWithin_le_nhds
+    simpa using ht
+  exact tendsto_of_tendsto_of_tendsto_of_le_of_le' ht_low tendsto_const_nhds hlow_ev hhigh_ev
 
 theorem gated_attention_output_perturbation_bound {V d : ℕ}
     (S_vis : Finset (Fin V)) (p₁ p₂ : Fin V → ℝ)
@@ -939,19 +1187,10 @@ theorem gated_attention_output_perturbation_bound {V d : ℕ}
   set diff : Fin d → ℝ := fun c => (∑ j : Fin V, p₂ j * v₂ j c) - (∑ j : Fin V, p₁ j * v₁ j c)
   have hg_scale : p8Norm (fun c => g c * (∑ j : Fin V, p₂ j * v₂ j c) -
       g c * (∑ j : Fin V, p₁ j * v₁ j c)) ≤ g_tilde * p8Norm diff := by
-    have hsq : ∑ c : Fin d, (g c * (∑ j : Fin V, p₂ j * v₂ j c) -
-        g c * (∑ j : Fin V, p₁ j * v₁ j c)) ^ 2 ≤ (g_tilde * p8Norm diff) ^ 2 := by
-      rw [mul_pow, p8Norm_sq, Finset.mul_sum]
-      refine Finset.sum_le_sum fun c _ => ?_
-      have hfac : g c * (∑ j : Fin V, p₂ j * v₂ j c) - g c * (∑ j : Fin V, p₁ j * v₁ j c) =
-          g c * diff c := by dsimp only [diff]; ring
-      rw [hfac, mul_pow]
-      have hg2 : (g c) ^ 2 ≤ g_tilde ^ 2 := by
-        rw [← sq_abs (g c)]; exact pow_le_pow_left₀ (abs_nonneg _) (hg c) 2
-      exact mul_le_mul_of_nonneg_right hg2 (sq_nonneg _)
-    calc p8Norm (fun c => g c * (∑ j : Fin V, p₂ j * v₂ j c) - g c * (∑ j : Fin V, p₁ j * v₁ j c))
-        ≤ Real.sqrt ((g_tilde * p8Norm diff) ^ 2) := Real.sqrt_le_sqrt hsq
-      _ = g_tilde * p8Norm diff := Real.sqrt_sq (mul_nonneg hg_nn (p8Norm_nonneg diff))
+    have heq : (fun c => g c * (∑ j : Fin V, p₂ j * v₂ j c) - g c * (∑ j : Fin V, p₁ j * v₁ j c)) =
+        (fun c => g c * diff c) := by ext c; dsimp only [diff]; ring
+    rw [heq]
+    exact p8Norm_mul_le g diff g_tilde hg hg_nn
   have hdiff_split : diff = fun c =>
       (∑ j ∈ S_vis, p₂ j * (v₂ j c - v₁ j c)) + (∑ j : Fin V, (p₂ j - p₁ j) * v₁ j c) := by
     ext c; dsimp only [diff]
@@ -986,7 +1225,63 @@ theorem gated_attention_output_perturbation_bound {V d : ℕ}
     exact (p8Norm_add_le _ _).trans (add_le_add hterm1 hterm2)
   exact hg_scale.trans (mul_le_mul_of_nonneg_left hdiff_le hg_nn)
 
-/-! ### Group 3: Exact Split-Conformal Risk Control `+B/(n+1)` Under Arbitrary Ties -/
+theorem gated_attention_output_perturbation_with_gate_drift {V d : ℕ} [NeZero V]
+    (S_vis : Finset (Fin V)) (z Δz : Fin V → ℝ)
+    (v₁ v₂ : Fin V → Fin d → ℝ) (g₁ g₂ : Fin d → ℝ)
+    (g_tilde Δ_g M_V Δ_V Δ_z : ℝ)
+    (hΔz_nn : 0 ≤ Δ_z)
+    (hΔz_zero : ∀ j : Fin V, j ∉ S_vis → Δz j = 0)
+    (hΔz_bound : ∀ j : Fin V, j ∈ S_vis → |Δz j| ≤ Δ_z)
+    (hg₁ : ∀ c : Fin d, |g₁ c| ≤ g_tilde) (hg_nn : 0 ≤ g_tilde)
+    (hΔg : ∀ c : Fin d, |g₂ c - g₁ c| ≤ Δ_g) (hΔg_nn : 0 ≤ Δ_g)
+    (hM₁ : ∀ j : Fin V, p8Norm (v₁ j) ≤ M_V)
+    (hM₂ : ∀ j : Fin V, p8Norm (v₂ j) ≤ M_V)
+    (hΔV : ∀ j ∈ S_vis, p8Norm (fun c => v₂ j c - v₁ j c) ≤ Δ_V)
+    (hfix : ∀ j : Fin V, j ∉ S_vis → v₂ j = v₁ j) :
+    p8Norm (fun c =>
+        g₂ c * (∑ j : Fin V, p8Softmax (fun i => z i + Δz i) j * v₂ j c) -
+        g₁ c * (∑ j : Fin V, p8Softmax z j * v₁ j c)) ≤
+      g_tilde * ((∑ j ∈ S_vis, p8Softmax (fun i => z i + Δz i) j) * Δ_V +
+        2 * M_V * phiEnvelope (∑ j ∈ S_vis, p8Softmax z j) Δ_z) + Δ_g * M_V := by
+  set p₁ := p8Softmax z
+  set p₂ := p8Softmax (fun i => z i + Δz i)
+  have hZ2_pos : 0 < ∑ i : Fin V, Real.exp (z i + Δz i) :=
+    Finset.sum_pos (fun _ _ => Real.exp_pos _) Finset.univ_nonempty
+  have hp2_nn : ∀ j : Fin V, 0 ≤ p₂ j := fun j => div_nonneg (Real.exp_pos _).le hZ2_pos.le
+  have hp2_sum : ∑ j : Fin V, p₂ j = 1 := by
+    dsimp only [p₂, p8Softmax]; rw [← p8_sum_div, div_self hZ2_pos.ne']
+  have hM_nn : 0 ≤ M_V := (p8Norm_nonneg (v₁ (0 : Fin V))).trans (hM₁ 0)
+  have hsplit : (fun c => g₂ c * (∑ j : Fin V, p₂ j * v₂ j c) - g₁ c * (∑ j : Fin V, p₁ j * v₁ j c)) =
+      (fun c =>
+        (g₁ c * (∑ j : Fin V, p₂ j * v₂ j c) - g₁ c * (∑ j : Fin V, p₁ j * v₁ j c)) +
+        (g₂ c - g₁ c) * (∑ j : Fin V, p₂ j * v₂ j c)) := by
+    ext c; ring
+  rw [hsplit]
+  have htermA := gated_attention_output_perturbation_bound S_vis p₁ p₂ v₁ v₂ g₁ g_tilde M_V Δ_V
+    hp2_nn hg₁ hg_nn hM₁ hΔV hfix
+  have htv := softmax_subset_tv_le_phi_envelope S_vis z Δz Δ_z hΔz_nn hΔz_zero hΔz_bound
+  have htermA' : p8Norm (fun c => g₁ c * (∑ j : Fin V, p₂ j * v₂ j c) - g₁ c * (∑ j : Fin V, p₁ j * v₁ j c)) ≤
+      g_tilde * ((∑ j ∈ S_vis, p₂ j) * Δ_V + 2 * M_V * phiEnvelope (∑ j ∈ S_vis, p₁ j) Δ_z) := by
+    refine htermA.trans (mul_le_mul_of_nonneg_left ?_ hg_nn)
+    have hmul : 2 * M_V * p8TVDist p₂ p₁ ≤ 2 * M_V * phiEnvelope (∑ j ∈ S_vis, p₁ j) Δ_z :=
+      mul_le_mul_of_nonneg_left htv (by linarith)
+    linarith
+  have htermB : p8Norm (fun c => (g₂ c - g₁ c) * (∑ j : Fin V, p₂ j * v₂ j c)) ≤ Δ_g * M_V := by
+    have h1 := p8Norm_mul_le (fun c => g₂ c - g₁ c) (fun c => ∑ j : Fin V, p₂ j * v₂ j c) Δ_g hΔg hΔg_nn
+    have h2 : p8Norm (fun c => ∑ j : Fin V, p₂ j * v₂ j c) ≤ M_V := by
+      calc p8Norm (fun c => ∑ j : Fin V, p₂ j * v₂ j c)
+          ≤ ∑ j : Fin V, p8Norm (fun c => p₂ j * v₂ j c) := p8Norm_sum_le Finset.univ _
+        _ = ∑ j : Fin V, p₂ j * p8Norm (v₂ j) := by
+            refine Finset.sum_congr rfl fun j _ => ?_
+            rw [p8Norm_smul, abs_of_nonneg (hp2_nn j)]
+        _ ≤ ∑ j : Fin V, p₂ j * M_V :=
+            Finset.sum_le_sum fun j _ => mul_le_mul_of_nonneg_left (hM₂ j) (hp2_nn j)
+        _ = (∑ j : Fin V, p₂ j) * M_V := (Finset.sum_mul _ _ _).symm
+        _ = M_V := by rw [hp2_sum, one_mul]
+    exact h1.trans (mul_le_mul_of_nonneg_left h2 hΔg_nn)
+  exact (p8Norm_add_le _ _).trans (add_le_add htermA' htermB)
+
+/-! ### Group 2: Theorem 2 & Propositions 2.1–2.2 — Split-CRC, SCRC-I-DKW, SCRC-PAC & Oracle Floor -/
 
 theorem split_crc_finite_sample_exchangeable_bound (n : ℕ)
     (s l : Fin (n + 1) → ℝ) (α B : ℝ)
@@ -1000,7 +1295,6 @@ theorem split_crc_finite_sample_exchangeable_bound (n : ℕ)
   have hm_pos : (0 : ℝ) < ((n + 1 : ℕ) : ℝ) := by positivity
   rw [div_le_iff₀ hm_pos]
   set rhs := ((n + 1 : ℕ) : ℝ) * α
-  -- Case 1: Total loss across all n+1 points is already ≤ (n+1)α
   by_cases htot : ∑ i : Fin (n + 1), l i ≤ rhs
   · have hle : ∀ k : Fin (n + 1),
         crcEvalStrictLt (s k) (l k) (crcCalibrateLeftCont (Finset.univ.erase k) s l α B) ≤ l k := by
@@ -1014,12 +1308,9 @@ theorem split_crc_finite_sample_exchangeable_bound (n : ℕ)
         · exact le_rfl
         · exact hl0 k
     exact (Finset.sum_le_sum fun k _ => hle k).trans (by linarith)
-  -- Case 2: Total loss > (n+1)α, so no leave-one-out calibration ever outputs posInf!
   have htot' : rhs < ∑ i : Fin (n + 1), l i := lt_of_not_ge htot
-  -- Define symmetric oracle feasible set S_full = {u ∈ image(s) : ∑_{i, s i < u} l i ≤ rhs}
   set S_full := (Finset.univ.image s).filter (fun u =>
     ∑ i ∈ Finset.univ.filter (fun j => s j < u), l i ≤ rhs)
-  -- Every finite threshold u returned by crcCalibrateLeftCont(erase k) belongs to S_full!
   have hmem_full : ∀ (k : Fin (n + 1)) (u : ℝ),
       crcCalibrateLeftCont (Finset.univ.erase k) s l α B = CRCLambda.finite u → u ∈ S_full := by
     intro k u hcal
@@ -1037,7 +1328,6 @@ theorem split_crc_finite_sample_exchangeable_bound (n : ℕ)
       have hu_img : u ∈ Finset.univ.image s :=
         Finset.image_subset_image (Finset.erase_subset k Finset.univ) hu_filt.1
       refine Finset.mem_filter.mpr ⟨hu_img, ?_⟩
-      -- Bound ∑_{s j < u} l j ≤ (∑_{j ≠ k, s j < u} l j) + B ≤ rhs
       have hsum_le : ∑ i ∈ Finset.univ.filter (fun j => s j < u), l i ≤
           (∑ i ∈ (Finset.univ.erase k).filter (fun j => s j < u), l i) + B := by
         have hfilt_eq : (Finset.univ.erase k).filter (fun j => s j < u) =
@@ -1097,8 +1387,7 @@ theorem split_crc_finite_sample_exchangeable_bound (n : ℕ)
       _ = ∑ i ∈ Finset.univ.filter (fun j => s j < u_max), l i := hsum_ite
       _ ≤ rhs := hu_max_bound
       _ = α * ((n + 1 : ℕ) : ℝ) := by dsimp only [rhs]; ring
-  · -- S_full empty => every calibration returns negInf => total loss = 0 ≤ rhs
-    have hzero_all : ∀ k : Fin (n + 1),
+  · have hzero_all : ∀ k : Fin (n + 1),
         crcEvalStrictLt (s k) (l k) (crcCalibrateLeftCont (Finset.univ.erase k) s l α B) = 0 := by
       intro k
       cases hcal : crcCalibrateLeftCont (Finset.univ.erase k) s l α B with
@@ -1119,9 +1408,7 @@ theorem split_crc_negative_controls_violate :
           (crcCalibrateRightContSup (Finset.univ.erase k) ![0, 0] ![1, 1] (1 / 2 : ℝ) 1)) / 2 := by
   classical
   constructor
-  · -- At k = 1, cal = {0}, l 0 = 0, so (∑_{i ∈ {0}} l i) + 0 = 0 ≤ 2 * (1/4) = 1/2 => posInf!
-    -- Thus test loss at k = 1 is l 1 = 1, giving average risk ≥ 1/2 > 1/4!
-    have h1_cal : crcCalibrateLeftCont (Finset.univ.erase (1 : Fin 2)) ![0, 1] ![0, 1] (1 / 4 : ℝ) 0 =
+  · have h1_cal : crcCalibrateLeftCont (Finset.univ.erase (1 : Fin 2)) ![0, 1] ![0, 1] (1 / 4 : ℝ) 0 =
         CRCLambda.posInf := by
       unfold crcCalibrateLeftCont
       have herase : (Finset.univ.erase (1 : Fin 2)) = {0} := by decide
@@ -1141,11 +1428,7 @@ theorem split_crc_negative_controls_violate :
         CRCLambda.posInf = 1 := rfl
     rw [Fin.sum_univ_two, h1_cal, h1_val]
     linarith [h0_nn]
-  · -- Negative control 1 (right-continuous sup under non-strict ≤ with tied scores):
-    -- For both k = 0 (cal = {1}) and k = 1 (cal = {0}), sum(cal) + B = 1 + 1 = 2 > 2*(1/2) = 1,
-    -- B = 1 ≤ 1, and u = 0 is the unique violating calibration score, so
-    -- crcCalibrateRightContSup returns CRCLambda.finite 0; then non-strict 0 ≤ 0 triggers loss 1!
-    have hcal_rc : ∀ k : Fin 2,
+  · have hcal_rc : ∀ k : Fin 2,
         crcCalibrateRightContSup (Finset.univ.erase k) ![0, 0] ![1, 1] (1 / 2 : ℝ) 1 =
           CRCLambda.finite 0 := by
       intro k
@@ -1186,70 +1469,237 @@ theorem split_crc_negative_controls_violate :
     simp [crcEvalNonStrictLe]
     norm_num
 
-/-! ### Group 4: Async ANE Overlap Latency Roofline & Spatial Conservation Lemmas -/
+theorem scrc_i_dkw_event_reduction {Ω : ℕ}
+    (P F_cov L_cond L_crc : Fin Ω → ℝ)
+    (A G : Fin Ω → Prop) [DecidablePred A] [DecidablePred G]
+    (α B δ ξ_lcb : ℝ)
+    (hP : p8IsProbDist P)
+    (hB : 0 ≤ B) (hδ : 0 ≤ δ) (hξ : 0 < ξ_lcb) (hα_bd : B * δ ≤ α)
+    (hF_nn : ∀ ω : Fin Ω, 0 ≤ F_cov ω)
+    (hL_nn : ∀ ω : Fin Ω, 0 ≤ L_cond ω)
+    (hL_crc_nn : ∀ ω : Fin Ω, 0 ≤ L_crc ω)
+    (hSel_le_B : ∀ ω : Fin Ω, A ω → L_cond ω ≤ B * F_cov ω)
+    (hAG_cov : ∀ ω : Fin Ω, A ω → G ω → ξ_lcb ≤ F_cov ω)
+    (hAG_le_crc : ∀ ω : Fin Ω, A ω → G ω → L_cond ω ≤ L_crc ω)
+    (hGc : (∑ ω : Fin Ω, if ¬ G ω then P ω else 0) ≤ δ)
+    (hCRC : (∑ ω : Fin Ω, P ω * L_crc ω) ≤ max 0 ((α - B * δ) * ξ_lcb)) :
+    (∑ ω : Fin Ω, P ω * (if A ω then L_cond ω / F_cov ω else 0)) ≤ α := by
+  have _ : 0 ≤ δ := hδ
+  have hpt : ∀ ω : Fin Ω,
+      P ω * (if A ω then L_cond ω / F_cov ω else 0) ≤
+        P ω * L_crc ω / ξ_lcb + B * (if ¬ G ω then P ω else 0) := by
+    intro ω
+    have hPω := hP.1 ω
+    have hcrc_nn : 0 ≤ P ω * L_crc ω / ξ_lcb :=
+      div_nonneg (mul_nonneg hPω (hL_crc_nn ω)) hξ.le
+    by_cases hA : A ω
+    · simp only [hA, ↓reduceIte]
+      by_cases hG : G ω
+      · simp only [hG, not_true_eq_false, ↓reduceIte, mul_zero, add_zero]
+        have hF_ge := hAG_cov ω hA hG
+        have hF_pos : 0 < F_cov ω := lt_of_lt_of_le hξ hF_ge
+        have hdiv1 : L_cond ω / F_cov ω ≤ L_cond ω / ξ_lcb :=
+          div_le_div_of_nonneg_left (hL_nn ω) hξ hF_ge
+        have hdiv2 : L_cond ω / ξ_lcb ≤ L_crc ω / ξ_lcb :=
+          div_le_div_of_nonneg_right (hAG_le_crc ω hA hG) hξ.le
+        have hle := mul_le_mul_of_nonneg_left (hdiv1.trans hdiv2) hPω
+        linarith [mul_div_assoc (P ω) (L_crc ω) ξ_lcb]
+      · simp only [hG, not_false_eq_true, ↓reduceIte]
+        have hsel_le : L_cond ω / F_cov ω ≤ B := by
+          rcases eq_or_lt_of_le (hF_nn ω) with hF0 | hFpos
+          · rw [← hF0, div_zero]; exact hB
+          · exact (div_le_iff₀ hFpos).mpr (hSel_le_B ω hA)
+        have hmul : P ω * (L_cond ω / F_cov ω) ≤ P ω * B :=
+          mul_le_mul_of_nonneg_left hsel_le hPω
+        linarith
+    · simp only [hA, ↓reduceIte, mul_zero]
+      have hB_nn : 0 ≤ B * (if ¬ G ω then P ω else 0) := by
+        by_cases hG : G ω
+        · simp [hG]
+        · simp only [hG, not_false_eq_true, ↓reduceIte]
+          exact mul_nonneg hB hPω
+      linarith
+  have hsum := Finset.sum_le_sum fun ω (_ : ω ∈ Finset.univ) => hpt ω
+  rw [Finset.sum_add_distrib, ← p8_sum_div, ← Finset.mul_sum] at hsum
+  have hmax_eq : max 0 ((α - B * δ) * ξ_lcb) = (α - B * δ) * ξ_lcb :=
+    max_eq_right (mul_nonneg (by linarith) hξ.le)
+  rw [hmax_eq] at hCRC
+  have hterm1 : (∑ ω : Fin Ω, P ω * L_crc ω) / ξ_lcb ≤ α - B * δ := by
+    rw [div_le_iff₀ hξ]; exact hCRC
+  have hterm2 : B * (∑ ω : Fin Ω, if ¬ G ω then P ω else 0) ≤ B * δ :=
+    mul_le_mul_of_nonneg_left hGc hB
+  linarith
 
-theorem async_ane_overlap_roofline (T_ipc T_gpu T_ane T_cpu η_bw γ_ane M : ℝ) :
-    asyncANELatency T_ipc T_gpu T_ane T_cpu 0 M =
-      T_ipc + max T_gpu (M * T_ane) + T_cpu ∧
-    (γ_ane * T_ane ≤ (1 + η_bw) * T_gpu →
-      asyncANELatency T_ipc T_gpu T_ane T_cpu η_bw γ_ane =
-        T_ipc + (1 + η_bw) * T_gpu + T_cpu) ∧
-    (T_ipc + T_cpu + η_bw * T_gpu < T_ane ∧
-      T_ipc + T_cpu + γ_ane * T_ane < T_gpu + T_ane →
-      asyncANELatency T_ipc T_gpu T_ane T_cpu η_bw γ_ane < T_gpu + T_ane) := by
-  refine ⟨?_, ?_, ?_⟩
-  · unfold asyncANELatency; ring_nf
-  · intro hhide
-    unfold asyncANELatency
-    rw [max_eq_left hhide]
-  · rintro ⟨h1, h2⟩
-    unfold asyncANELatency
-    rcases le_total ((1 + η_bw) * T_gpu) (γ_ane * T_ane) with h | h
-    · rw [max_eq_right h]; linarith
-    · rw [max_eq_left h]; linarith
+theorem scrc_pac_rcps_event_reduction {Ω K : ℕ}
+    (P : Fin Ω → ℝ) (R_sel : Fin K → ℝ)
+    (N : Fin Ω → Fin K → ℕ) (UCB : Fin Ω → Fin K → ℝ)
+    (sel : Fin Ω → Option (Fin K)) (α δ : ℝ)
+    (hP : p8IsProbDist P) (hα : 0 ≤ α) (hδ : 0 ≤ δ)
+    (hgrid : ∀ k : Fin K,
+      (∑ ω : Fin Ω, if N ω k ≥ 1 ∧ UCB ω k < R_sel k then P ω else 0) ≤ δ / (K : ℝ))
+    (hsel : ∀ (ω : Fin Ω) (k : Fin K), sel ω = some k → N ω k ≥ 1 ∧ UCB ω k ≤ α) :
+    (∀ ω : Fin Ω, (∀ k : Fin K, N ω k ≥ 1 → R_sel k ≤ UCB ω k) →
+      (match sel ω with | none => (0 : ℝ) | some k => R_sel k) ≤ α) ∧
+    1 - δ ≤ ∑ ω : Fin Ω,
+      if (match sel ω with | none => (0 : ℝ) | some k => R_sel k) ≤ α then P ω else 0 := by
+  have hdet : ∀ ω : Fin Ω, (∀ k : Fin K, N ω k ≥ 1 → R_sel k ≤ UCB ω k) →
+      (match sel ω with | none => (0 : ℝ) | some k => R_sel k) ≤ α := by
+    intro ω hgood
+    cases hsel_eq : sel ω with
+    | none => exact hα
+    | some k =>
+      have hk := hsel ω k hsel_eq
+      exact (hgood k hk.1).trans hk.2
+  refine ⟨hdet, ?_⟩
+  set risk : Fin Ω → ℝ := fun ω => match sel ω with | none => (0 : ℝ) | some k => R_sel k
+  have hbad_le : ∀ ω : Fin Ω,
+      (if ¬ risk ω ≤ α then P ω else 0) ≤
+        ∑ k : Fin K, (if N ω k ≥ 1 ∧ UCB ω k < R_sel k then P ω else 0) := by
+    intro ω
+    by_cases hbad : ¬ risk ω ≤ α
+    · simp only [hbad]
+      have hex : ∃ k : Fin K, N ω k ≥ 1 ∧ UCB ω k < R_sel k := by
+        by_contra hnone
+        push Not at hnone
+        exact hbad (hdet ω hnone)
+      rcases hex with ⟨k₀, hk₀⟩
+      calc P ω = (if N ω k₀ ≥ 1 ∧ UCB ω k₀ < R_sel k₀ then P ω else 0) := by simp [hk₀]
+        _ ≤ ∑ k : Fin K, (if N ω k ≥ 1 ∧ UCB ω k < R_sel k then P ω else 0) :=
+            Finset.single_le_sum
+              (f := fun k : Fin K => if N ω k ≥ 1 ∧ UCB ω k < R_sel k then P ω else 0)
+              (fun k _ => by split_ifs <;> [exact hP.1 ω; exact le_rfl]) (Finset.mem_univ k₀)
+    · simp only [hbad, ite_false]
+      exact Finset.sum_nonneg fun k _ => by split_ifs <;> [exact hP.1 ω; exact le_rfl]
+  have hbad_sum : (∑ ω : Fin Ω, if ¬ risk ω ≤ α then P ω else 0) ≤ δ := by
+    calc (∑ ω : Fin Ω, if ¬ risk ω ≤ α then P ω else 0)
+        ≤ ∑ ω : Fin Ω, ∑ k : Fin K, (if N ω k ≥ 1 ∧ UCB ω k < R_sel k then P ω else 0) :=
+          Finset.sum_le_sum fun ω _ => hbad_le ω
+      _ = ∑ k : Fin K, ∑ ω : Fin Ω, (if N ω k ≥ 1 ∧ UCB ω k < R_sel k then P ω else 0) :=
+          Finset.sum_comm
+      _ ≤ ∑ _k : Fin K, (δ / (K : ℝ)) := Finset.sum_le_sum fun k _ => hgrid k
+      _ = (K : ℝ) * (δ / (K : ℝ)) := by simp
+      _ ≤ δ := by
+        by_cases hK : K = 0
+        · subst hK; simp [hδ]
+        · have hKpos : (K : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hK
+          rw [mul_div_cancel₀ δ hKpos]
+  have hpart : (∑ ω : Fin Ω, if risk ω ≤ α then P ω else 0) +
+      (∑ ω : Fin Ω, if ¬ risk ω ≤ α then P ω else 0) = 1 := by
+    rw [← Finset.sum_add_distrib]
+    have heq : ∀ ω : Fin Ω,
+        (if risk ω ≤ α then P ω else 0) + (if ¬ risk ω ≤ α then P ω else 0) = P ω := fun ω => by
+      by_cases h : risk ω ≤ α <;> simp [h]
+    rw [Finset.sum_congr rfl fun ω _ => heq ω, hP.2]
+  linarith
 
-theorem raw_multiset_deficit_antitone {W : ℕ} (nA nO₁ nO₂ : Fin W → ℝ)
-    (hle : ∀ w : Fin W, nO₁ w ≤ nO₂ w) :
-    rawMultisetDeficit nA nO₂ ≤ rawMultisetDeficit nA nO₁ := by
-  unfold rawMultisetDeficit
-  refine Finset.sum_le_sum fun w _ => ?_
-  exact max_le_max_left 0 (sub_le_sub_left (hle w) (nA w))
-
-theorem catalan_dyck_subcritical_bound (L p₀ : ℝ) (k Δ : ℕ)
-    (hL : 0 ≤ L) (hp₀ : 0 ≤ p₀) (hk : 2 ≤ k) (hΔ : 2 ≤ Δ) :
-    (L / (k : ℝ)) * ((Nat.centralBinom (k - 1) : ℝ) / (k : ℝ)) *
-      (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k ≤
-      (L * (Δ : ℝ) / (4 * (k : ℝ) ^ 2 * ((Δ : ℝ) - 1) ^ 2)) *
-        (4 * ((Δ : ℝ) - 1) * p₀) ^ k := by
-  have hcb_nat : Nat.centralBinom (k - 1) ≤ 4 ^ (k - 1) := Nat.centralBinom_le_four_pow (k - 1)
-  have hcb : (Nat.centralBinom (k - 1) : ℝ) ≤ (4 : ℝ) ^ (k - 1) := by exact_mod_cast hcb_nat
-  have hk_pos : (0 : ℝ) < (k : ℝ) := by positivity
-  have hΔm1_pos : (0 : ℝ) < (Δ : ℝ) - 1 := by
-    have : (2 : ℝ) ≤ (Δ : ℝ) := by exact_mod_cast hΔ
+theorem scrc_pac_dkw_layer_cake_and_ratio (M : ℕ) (hM : 0 < M)
+    (B L ε_f ε_L α num den num_hat den_hat : ℝ)
+    (G G_hat : Fin M → ℝ)
+    (hB : 0 < B) (hL0 : 0 ≤ L) (hLB : L ≤ B)
+    (hG_dkw : ∀ m : Fin M, G m - G_hat m ≤ ε_L)
+    (hnum_nn : 0 ≤ num)
+    (hnum_le : num ≤ (B / (M : ℝ)) * ∑ m : Fin M, G m)
+    (hnum_hat : num_hat = (B / (M : ℝ)) * ∑ m : Fin M, G_hat m)
+    (hden_dkw : den_hat - den ≤ ε_f)
+    (hden_pos : 0 < den_hat - ε_f)
+    (hratio : (num_hat + B * ε_L) / (den_hat - ε_f) ≤ α) :
+    L ≤ (B / (M : ℝ)) * ∑ m : Fin M, (if ((m : ℕ) : ℝ) * B / (M : ℝ) < L then (1 : ℝ) else 0) ∧
+    (B / (M : ℝ)) * ∑ m : Fin M, (if ((m : ℕ) : ℝ) * B / (M : ℝ) < L then (1 : ℝ) else 0) =
+      (B / (M : ℝ)) * (Nat.ceil ((M : ℝ) * L / B) : ℝ) ∧
+    num ≤ num_hat + B * ε_L ∧
+    num / den ≤ α := by
+  have _ : 0 ≤ L := hL0
+  have hM_pos : (0 : ℝ) < (M : ℝ) := by exact_mod_cast hM
+  set k : ℕ := Nat.ceil ((M : ℝ) * L / B)
+  have hk_le_M : k ≤ M := by
+    refine Nat.ceil_le.mpr ?_
+    rw [div_le_iff₀ hB]
+    exact mul_le_mul_of_nonneg_left hLB hM_pos.le
+  have hiff : ∀ m : Fin M, (((m : ℕ) : ℝ) * B / (M : ℝ) < L) ↔ (m : ℕ) < k := by
+    intro m
+    rw [Nat.lt_ceil, div_lt_iff₀ hM_pos, lt_div_iff₀ hB]
+    constructor <;> intro h <;> linarith
+  have hsum_eq : (∑ m : Fin M, (if ((m : ℕ) : ℝ) * B / (M : ℝ) < L then (1 : ℝ) else 0)) = (k : ℝ) := by
+    have hcongr : ∑ m : Fin M, (if ((m : ℕ) : ℝ) * B / (M : ℝ) < L then (1 : ℝ) else 0) =
+        ∑ m : Fin M, (if (m : ℕ) < k then (1 : ℝ) else 0) :=
+      Finset.sum_congr rfl fun m _ => by simp [hiff m]
+    rw [hcongr, Finset.sum_boole]
+    have hcard : (Finset.univ.filter (fun m : Fin M => (m : ℕ) < k)).card = k := by
+      have hbij : (Finset.univ.filter (fun m : Fin M => (m : ℕ) < k)).card = (Finset.range k).card := by
+        refine Finset.card_bij (fun m _ => (m : ℕ)) ?_ ?_ ?_
+        · intro m hm; exact Finset.mem_range.mpr (Finset.mem_filter.mp hm).2
+        · intro m₁ _ m₂ _ h; exact Fin.ext h
+        · intro j hj
+          have hjk : j < k := Finset.mem_range.mp hj
+          exact ⟨⟨j, lt_of_lt_of_le hjk hk_le_M⟩, Finset.mem_filter.mpr ⟨Finset.mem_univ _, hjk⟩, rfl⟩
+      rw [hbij, Finset.card_range]
+    exact_mod_cast hcard
+  have hlayer_eq : (B / (M : ℝ)) * ∑ m : Fin M, (if ((m : ℕ) : ℝ) * B / (M : ℝ) < L then (1 : ℝ) else 0) =
+      (B / (M : ℝ)) * (k : ℝ) := by rw [hsum_eq]
+  have hL_le : L ≤ (B / (M : ℝ)) * (k : ℝ) := by
+    have hceil : (M : ℝ) * L / B ≤ (k : ℝ) := Nat.le_ceil _
+    have hmul := mul_le_mul_of_nonneg_left hceil (div_nonneg hB.le hM_pos.le)
+    have hsimp : (B / (M : ℝ)) * ((M : ℝ) * L / B) = L := by
+      field_simp [hB.ne', hM_pos.ne']
     linarith
-  have hrhs : (L * (Δ : ℝ) / (4 * (k : ℝ) ^ 2 * ((Δ : ℝ) - 1) ^ 2)) *
-        (4 * ((Δ : ℝ) - 1) * p₀) ^ k =
-      (L / (k : ℝ)) * ((4 : ℝ) ^ (k - 1) / (k : ℝ)) *
-        (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k := by
-    have h4k : (4 : ℝ) ^ k = 4 * (4 : ℝ) ^ (k - 1) := by
-      have : k = (k - 1) + 1 := by omega
-      conv_lhs => rw [this, pow_succ]
-      ring
-    have hΔk : ((Δ : ℝ) - 1) ^ k = ((Δ : ℝ) - 1) ^ 2 * ((Δ : ℝ) - 1) ^ (k - 2) := by
-      rw [← pow_add]; congr 1; omega
-    rw [mul_pow, mul_pow, h4k, hΔk]
-    field_simp [hk_pos.ne', hΔm1_pos.ne']
-  rw [hrhs]
-  have hcoef : 0 ≤ (L / (k : ℝ)) * (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k := by positivity
-  have hdiv : (Nat.centralBinom (k - 1) : ℝ) / (k : ℝ) ≤ (4 : ℝ) ^ (k - 1) / (k : ℝ) :=
-    div_le_div_of_nonneg_right hcb hk_pos.le
-  have h1 : (L / (k : ℝ)) * ((Nat.centralBinom (k - 1) : ℝ) / (k : ℝ)) *
-      (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k =
-      ((Nat.centralBinom (k - 1) : ℝ) / (k : ℝ)) *
-        ((L / (k : ℝ)) * (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k) := by ring
-  have h2 : (L / (k : ℝ)) * ((4 : ℝ) ^ (k - 1) / (k : ℝ)) *
-      (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k =
-      ((4 : ℝ) ^ (k - 1) / (k : ℝ)) *
-        ((L / (k : ℝ)) * (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k) := by ring
-  rw [h1, h2]
-  exact mul_le_mul_of_nonneg_right hdiv hcoef
+  have hnum_bound : num ≤ num_hat + B * ε_L := by
+    have hG_sum : ∑ m : Fin M, G m ≤ (∑ m : Fin M, G_hat m) + (M : ℝ) * ε_L := by
+      have h1 : ∑ m : Fin M, G m ≤ ∑ m : Fin M, (G_hat m + ε_L) :=
+        Finset.sum_le_sum fun m _ => by linarith [hG_dkw m]
+      rw [Finset.sum_add_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul] at h1
+      exact h1
+    have hmul := mul_le_mul_of_nonneg_left hG_sum (div_nonneg hB.le hM_pos.le)
+    have hBM : (B / (M : ℝ)) * ((M : ℝ) * ε_L) = B * ε_L := by field_simp [hM_pos.ne']
+    rw [mul_add, ← hnum_hat, hBM] at hmul
+    exact hnum_le.trans hmul
+  have hden_ge : den_hat - ε_f ≤ den := by linarith
+  have hratio_le : num / den ≤ α := by
+    have h1 : num / den ≤ num / (den_hat - ε_f) := div_le_div_of_nonneg_left hnum_nn hden_pos hden_ge
+    have h2 : num / (den_hat - ε_f) ≤ (num_hat + B * ε_L) / (den_hat - ε_f) :=
+      div_le_div_of_nonneg_right hnum_bound hden_pos.le
+    exact (h1.trans h2).trans hratio
+  exact ⟨hlayer_eq ▸ hL_le, hlayer_eq, hnum_bound, hratio_le⟩
+
+theorem oracle_selective_risk_impossibility {Ω : ℕ}
+    (P A L : Fin Ω → ℝ) (ξ α : ℝ)
+    (hP : p8IsProbDist P)
+    (hA0 : ∀ ω : Fin Ω, 0 ≤ A ω) (hA1 : ∀ ω : Fin Ω, A ω ≤ 1)
+    (hL0 : ∀ ω : Fin Ω, 0 ≤ L ω) (hL1 : ∀ ω : Fin Ω, L ω ≤ 1)
+    (hξ0 : 0 < ξ) (hcov : ξ ≤ ∑ ω : Fin Ω, P ω * A ω) :
+    max 0 (1 - (1 - ∑ ω : Fin Ω, P ω * L ω) / ξ) ≤
+      (∑ ω : Fin Ω, P ω * A ω * L ω) / (∑ ω : Fin Ω, P ω * A ω) ∧
+    (1 - (1 - α) * ξ < ∑ ω : Fin Ω, P ω * L ω →
+      α < (∑ ω : Fin Ω, P ω * A ω * L ω) / (∑ ω : Fin Ω, P ω * A ω)) := by
+  set p_err := ∑ ω : Fin Ω, P ω * L ω
+  set c := ∑ ω : Fin Ω, P ω * A ω
+  set joint := ∑ ω : Fin Ω, P ω * A ω * L ω
+  have hc_pos : 0 < c := lt_of_lt_of_le hξ0 hcov
+  have hp_le1 : p_err ≤ 1 := by
+    calc p_err = ∑ ω : Fin Ω, P ω * L ω := rfl
+      _ ≤ ∑ ω : Fin Ω, P ω * 1 := Finset.sum_le_sum fun ω _ => mul_le_mul_of_nonneg_left (hL1 ω) (hP.1 ω)
+      _ = 1 := by simp [hP.2]
+  have hjoint_nn : 0 ≤ joint :=
+    Finset.sum_nonneg fun ω _ => mul_nonneg (mul_nonneg (hP.1 ω) (hA0 ω)) (hL0 ω)
+  have hjoint_ge : c + p_err - 1 ≤ joint := by
+    have hpt : ∀ ω : Fin Ω, P ω * A ω + P ω * L ω - P ω ≤ P ω * A ω * L ω := fun ω => by
+      have hprod : 0 ≤ P ω * ((1 - A ω) * (1 - L ω)) :=
+        mul_nonneg (hP.1 ω) (mul_nonneg (by linarith [hA1 ω]) (by linarith [hL1 ω]))
+      linarith
+    have hsum := Finset.sum_le_sum fun ω (_ : ω ∈ Finset.univ) => hpt ω
+    rw [Finset.sum_sub_distrib, Finset.sum_add_distrib, hP.2] at hsum
+    exact hsum
+  have hR_nn : 0 ≤ joint / c := div_nonneg hjoint_nn hc_pos.le
+  have hR_ge_c : 1 - (1 - p_err) / c ≤ joint / c := by
+    have h1 : 1 - (1 - p_err) / c = (c + p_err - 1) / c := by field_simp [hc_pos.ne']; ring
+    rw [h1]
+    exact div_le_div_of_nonneg_right hjoint_ge hc_pos.le
+  have hmono : (1 - p_err) / c ≤ (1 - p_err) / ξ :=
+    div_le_div_of_nonneg_left (by linarith) hξ0 hcov
+  have hfloor : max 0 (1 - (1 - p_err) / ξ) ≤ joint / c :=
+    max_le hR_nn (by linarith)
+  refine ⟨hfloor, ?_⟩
+  intro himp
+  have hα_lt : α < 1 - (1 - p_err) / ξ := by
+    have h1 : (1 - p_err) / ξ < 1 - α := (div_lt_iff₀ hξ0).mpr (by linarith)
+    linarith
+  exact lt_of_lt_of_le hα_lt ((le_max_right _ _).trans hfloor)

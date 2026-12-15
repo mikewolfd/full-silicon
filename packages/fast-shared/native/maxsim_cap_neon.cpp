@@ -8,7 +8,10 @@
 //   4. 64-bit split arithmetic in parallel work partitioning (zero int32 overflow on large corpora).
 //   5. Dimension-scaled conservative FP16 dot slack (`max(4e-6f, 2e-7f * D)`) for high-D portable safety.
 //   6. Strict `verify_one_cap` validation before enabling the 1-cap fast path.
-//   7. Portable C++17 fallback (IEEE-754 fp16 decode + scalar dot products + std::thread)
+//   7. 7th-condition runtime low-tau abort (`tau_seed <= sin_med_alpha` + bounded
+//      strided cap pre-probe for Q=1 1-cap) falling straight through to the tight
+//      unpruned SIMD scan with 100.00% bit-exact parity.
+//   8. Portable C++17 fallback (IEEE-754 fp16 decode + scalar dot products + std::thread)
 //      for non-ARM64 / non-Apple platforms or when compiled with -DMESC_FORCE_PORTABLE=1.
 
 #if !defined(MESC_FORCE_PORTABLE) && (defined(__aarch64__) || defined(_M_ARM64))
@@ -75,37 +78,51 @@ struct FlatTopK {
     ScoreId* buf;
     int cap;
     int size;
-    int min_idx;
     float min_val;
 
     inline void init(ScoreId* storage, int k) {
         buf = storage;
         cap = k;
         size = 0;
-        min_idx = 0;
         min_val = -1e30f;
     }
 
-    inline void recompute_min() {
-        int mi = 0;
-        for (int i = 1; i < size; ++i) {
-            if (better_than(buf[mi], buf[i])) mi = i;
+    inline void sift_down(int idx) {
+        const ScoreId item = buf[idx];
+        const int n = size;
+        while (true) {
+            const int left = (idx << 1) + 1;
+            if (left >= n) break;
+            int worst = left;
+            const int right = left + 1;
+            if (right < n && better_than(buf[worst], buf[right])) {
+                worst = right;
+            }
+            if (!better_than(item, buf[worst])) break;
+            buf[idx] = buf[worst];
+            idx = worst;
         }
-        min_idx = mi;
-        min_val = buf[mi].score;
+        buf[idx] = item;
     }
 
     inline void push(float sc, int32_t id) {
         if (cap <= 0 || !std::isfinite(sc)) return;
-        ScoreId item{sc, id};
         if (size < cap) {
-            buf[size++] = item;
-            if (size == cap) recompute_min();
+            buf[size++] = ScoreId{sc, id};
+            if (size == cap) {
+                for (int i = (size >> 1) - 1; i >= 0; --i) {
+                    sift_down(i);
+                }
+                min_val = buf[0].score;
+            }
             return;
         }
-        if (better_than(item, buf[min_idx])) {
-            buf[min_idx] = item;
-            recompute_min();
+        if (sc < min_val) return;
+        const ScoreId item{sc, id};
+        if (better_than(item, buf[0])) {
+            buf[0] = item;
+            sift_down(0);
+            min_val = buf[0].score;
         }
     }
 
@@ -171,6 +188,52 @@ inline int32_t dot_i8_1q(const int8_t* __restrict__ q, const int8_t* __restrict_
         acc += static_cast<int32_t>(q[k]) * static_cast<int32_t>(d[k]);
     }
     return acc;
+#endif
+}
+
+inline void dot_i8_1q_2d(
+    const int8_t* __restrict__ q,
+    const int8_t* __restrict__ d0,
+    const int8_t* __restrict__ d1,
+    int D,
+    int32_t& out0,
+    int32_t& out1
+) {
+#if MESC_USE_NEON_DOTPROD
+    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+    int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0);
+    int k = 0;
+    for (; k + 32 <= D; k += 32) {
+        int8x16_t ql = vld1q_s8(q + k);
+        int8x16_t qh = vld1q_s8(q + k + 16);
+        a0 = vdotq_s32(a0, ql, vld1q_s8(d0 + k));
+        a1 = vdotq_s32(a1, qh, vld1q_s8(d0 + k + 16));
+        b0 = vdotq_s32(b0, ql, vld1q_s8(d1 + k));
+        b1 = vdotq_s32(b1, qh, vld1q_s8(d1 + k + 16));
+    }
+    for (; k + 16 <= D; k += 16) {
+        int8x16_t qv = vld1q_s8(q + k);
+        a0 = vdotq_s32(a0, qv, vld1q_s8(d0 + k));
+        b0 = vdotq_s32(b0, qv, vld1q_s8(d1 + k));
+    }
+    int32_t s0 = vaddvq_s32(vaddq_s32(a0, a1));
+    int32_t s1 = vaddvq_s32(vaddq_s32(b0, b1));
+    for (; k < D; ++k) {
+        int32_t qk = static_cast<int32_t>(q[k]);
+        s0 += qk * static_cast<int32_t>(d0[k]);
+        s1 += qk * static_cast<int32_t>(d1[k]);
+    }
+    out0 = s0;
+    out1 = s1;
+#else
+    int32_t s0 = 0, s1 = 0;
+    for (int k = 0; k < D; ++k) {
+        int32_t qk = static_cast<int32_t>(q[k]);
+        s0 += qk * static_cast<int32_t>(d0[k]);
+        s1 += qk * static_cast<int32_t>(d1[k]);
+    }
+    out0 = s0;
+    out1 = s1;
 #endif
 }
 
@@ -284,10 +347,196 @@ inline bool cap_pruned_nosqrt(
 
 inline bool verify_one_cap(const int32_t* doc_cap_offsets, int num_docs, int num_caps) {
     if (num_caps != num_docs) return false;
-    for (int d = 0; d <= num_docs; ++d) {
+    if (num_docs <= 0) return (num_docs == 0 && doc_cap_offsets[0] == 0);
+    if (doc_cap_offsets[0] != 0 || doc_cap_offsets[num_docs] != num_docs) return false;
+    int d = 0;
+#if MESC_USE_ARM64_NEON
+    const int32_t init_arr[4] = {0, 1, 2, 3};
+    int32x4_t expected = vld1q_s32(init_arr);
+    const int32x4_t step4 = vdupq_n_s32(4);
+    for (; d + 4 <= num_docs + 1; d += 4) {
+        uint32x4_t cmp = vceqq_s32(vld1q_s32(doc_cap_offsets + d), expected);
+        if (vminvq_u32(cmp) == 0u) return false;
+        expected = vaddq_s32(expected, step4);
+    }
+#endif
+    for (; d <= num_docs; ++d) {
         if (doc_cap_offsets[d] != d) return false;
     }
     return true;
+}
+
+inline float estimate_sin_med_alpha(const float* cap_sin2, int num_caps) {
+    if (cap_sin2 == nullptr || num_caps <= 0) return 0.0f;
+    constexpr int kMaxSamples = 31;
+    float buf[kMaxSamples];
+    int n = 0;
+    const int stride = std::max(1, num_caps / kMaxSamples);
+    for (int i = 0; i < num_caps && n < kMaxSamples; i += stride) {
+        float v = cap_sin2[i];
+        if (std::isfinite(v) && v >= 0.0f) {
+            buf[n++] = v;
+        }
+    }
+    if (n == 0) return 0.0f;
+    const int mid = n / 2;
+    std::nth_element(buf, buf + mid, buf + n);
+    return std::sqrt(buf[mid]);
+}
+
+inline void prefetch_read_nt(const void* ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 0);
+#else
+    (void)ptr;
+#endif
+}
+
+inline void scan_one_cap_range_i8(
+    const int8_t* __restrict__ qr,
+    float qu,
+    const int8_t* __restrict__ cap_i8,
+    const float* __restrict__ cap_sc_unit,
+    const int32_t* __restrict__ cap_sub_offsets,
+    int d_beg,
+    int d_end,
+    int D,
+    float* __restrict__ cs,
+    FlatTopK& sd
+) {
+    int doc = d_beg;
+    for (; doc + 1 < d_end; doc += 2) {
+        const bool e0 = (cap_sub_offsets[doc] < cap_sub_offsets[doc + 1]);
+        const bool e1 = (cap_sub_offsets[doc + 1] < cap_sub_offsets[doc + 2]);
+        if (e0 && e1) {
+            int32_t dp0 = 0, dp1 = 0;
+            dot_i8_1q_2d(
+                qr,
+                cap_i8 + static_cast<size_t>(doc) * D,
+                cap_i8 + static_cast<size_t>(doc + 1) * D,
+                D, dp0, dp1
+            );
+            float v0 = static_cast<float>(dp0) * (qu * cap_sc_unit[doc]);
+            float v1 = static_cast<float>(dp1) * (qu * cap_sc_unit[doc + 1]);
+            cs[doc] = v0;
+            cs[doc + 1] = v1;
+            sd.push(v0, doc);
+            sd.push(v1, doc + 1);
+        } else {
+            if (e0) {
+                float v0 = static_cast<float>(dot_i8_1q(qr, cap_i8 + static_cast<size_t>(doc) * D, D)) * (qu * cap_sc_unit[doc]);
+                cs[doc] = v0;
+                sd.push(v0, doc);
+            }
+            if (e1) {
+                float v1 = static_cast<float>(dot_i8_1q(qr, cap_i8 + static_cast<size_t>(doc + 1) * D, D)) * (qu * cap_sc_unit[doc + 1]);
+                cs[doc + 1] = v1;
+                sd.push(v1, doc + 1);
+            }
+        }
+    }
+    if (doc < d_end && cap_sub_offsets[doc] < cap_sub_offsets[doc + 1]) {
+        float v0 = static_cast<float>(dot_i8_1q(qr, cap_i8 + static_cast<size_t>(doc) * D, D)) * (qu * cap_sc_unit[doc]);
+        cs[doc] = v0;
+        sd.push(v0, doc);
+    }
+}
+
+// 2-step adaptive prime-strided pair pre-probe with 256D prefix pre-filter.
+// Reads only ~36 KB (0.29% of a 12 MiB corpus) on low-tau / No-Gold queries before
+// aborting straight to the tight unpruned SIMD baseline; on high-tau queries exits
+// early after ~10 pairs (~5 KB) and proceeds to a single contiguous cap scan.
+inline bool probe_one_cap_should_prune_i8(
+    const int8_t* __restrict__ qr,
+    float qu,
+    const int8_t* __restrict__ cap_i8,
+    const float* __restrict__ cap_sc_unit,
+    const int32_t* __restrict__ cap_sub_offsets,
+    int num_docs,
+    int D,
+    int eff_k,
+    float sin_med_alpha
+) {
+    // Adaptive odd pair stride targeting ~65-70 adjacent cap pairs (avoiding power-of-2
+    // 16 KB L1D cache-set aliasing), capped at 29 so large corpora stay <= ~1.14% of subvecs.
+    int stride = std::max(9, std::min(29, num_docs / 64));
+    if ((stride & 1) == 0) stride |= 1;
+    const int half = stride / 2;
+    const int min_probe_hits = (eff_k >= 2) ? 2 : 1;
+
+    int D_pre = (D >= 512) ? 256 : D;
+    float scale_pre = 1.0f;
+    if (D_pre < D) {
+        const int64_t q_pre_sq = static_cast<int64_t>(dot_i8_1q(qr, qr, D_pre));
+        const int64_t q_tail_sq = static_cast<int64_t>(dot_i8_1q(qr + D_pre, qr + D_pre, D - D_pre));
+        const int64_t q_full_sq = q_pre_sq + q_tail_sq;
+        if (q_full_sq > 0 && q_pre_sq * 8 >= q_full_sq) {
+            scale_pre = static_cast<float>(q_full_sq) / static_cast<float>(q_pre_sq);
+        } else {
+            D_pre = D;
+        }
+    }
+    const float partial_thresh = (D_pre < D) ? (0.65f * sin_med_alpha) : sin_med_alpha;
+    const float qu_pre = qu * scale_pre;
+    int probe_hits = 0;
+
+    auto verify_candidate = [&](int doc, int32_t dp_pre, float v_pre) {
+        if (v_pre <= partial_thresh) return;
+        float v_full = v_pre;
+        if (D_pre < D) {
+            const int32_t dp_tail = dot_i8_1q(
+                qr + D_pre,
+                cap_i8 + static_cast<size_t>(doc) * D + D_pre,
+                D - D_pre
+            );
+            v_full = static_cast<float>(dp_pre + dp_tail) * (qu * cap_sc_unit[doc]);
+        }
+        if (v_full > sin_med_alpha) ++probe_hits;
+    };
+
+    auto eval_pair = [&](int b) {
+        const bool e0 = (cap_sub_offsets[b] < cap_sub_offsets[b + 1]);
+        const bool has1 = (b + 1 < num_docs);
+        const bool e1 = has1 && (cap_sub_offsets[b + 1] < cap_sub_offsets[b + 2]);
+        if (e0 && e1) {
+            int32_t dp0 = 0, dp1 = 0;
+            dot_i8_1q_2d(
+                qr,
+                cap_i8 + static_cast<size_t>(b) * D,
+                cap_i8 + static_cast<size_t>(b + 1) * D,
+                D_pre, dp0, dp1
+            );
+            verify_candidate(b, dp0, static_cast<float>(dp0) * (qu_pre * cap_sc_unit[b]));
+            verify_candidate(b + 1, dp1, static_cast<float>(dp1) * (qu_pre * cap_sc_unit[b + 1]));
+        } else {
+            if (e0) {
+                const int32_t dp0 = dot_i8_1q(qr, cap_i8 + static_cast<size_t>(b) * D, D_pre);
+                verify_candidate(b, dp0, static_cast<float>(dp0) * (qu_pre * cap_sc_unit[b]));
+            }
+            if (e1) {
+                const int32_t dp1 = dot_i8_1q(qr, cap_i8 + static_cast<size_t>(b + 1) * D, D_pre);
+                verify_candidate(b + 1, dp1, static_cast<float>(dp1) * (qu_pre * cap_sc_unit[b + 1]));
+            }
+        }
+    };
+
+    for (int b = 0; b < num_docs; b += stride) {
+        if (b + 2 * stride < num_docs) {
+            prefetch_read_nt(cap_i8 + static_cast<size_t>(b + 2 * stride) * D);
+        }
+        eval_pair(b);
+        if (probe_hits >= min_probe_hits) return true;
+    }
+    if (probe_hits == 1 && min_probe_hits >= 2) {
+        for (int b = half; b < num_docs; b += stride) {
+            if (b + 2 * stride < num_docs) {
+                prefetch_read_nt(cap_i8 + static_cast<size_t>(b + 2 * stride) * D);
+            }
+            eval_pair(b);
+            if (probe_hits >= min_probe_hits) return true;
+        }
+    }
+    return false;
 }
 
 inline void fill_empty_topk(int Q, int top_k, int32_t* out_idx, float* out_sc) {
@@ -299,8 +548,11 @@ inline void fill_empty_topk(int Q, int top_k, int32_t* out_idx, float* out_sc) {
 }
 
 inline void finalize_topk(ScoreId* items, int n, int eff_k, int top_k, int32_t* out_idx, float* out_sc) {
-    std::sort(items, items + n, better_than);
     int take = std::min(n, eff_k);
+    if (n > take && take > 0) {
+        std::nth_element(items, items + take, items + n, better_than);
+    }
+    std::sort(items, items + take, better_than);
     for (int i = 0; i < take; ++i) {
         out_idx[i] = items[i].id;
         out_sc[i] = items[i].score;
@@ -610,7 +862,7 @@ void mesc_baseline_fp16_doc_topk(
 // Exact Zero-Sqrt Spherical-Cap Pruned Kernels (INT8 -> INT8 and INT8 -> FP16)
 // ---------------------------------------------------------------------------
 
-void mesc_pruned_i8cap_int8_doc_topk(
+void mesc_pruned_i8cap_int8_doc_topk_ex(
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc,
     const float* __restrict__ q_sc_unit,
@@ -624,6 +876,7 @@ void mesc_pruned_i8cap_int8_doc_topk(
     const int8_t* __restrict__ d_i8,
     const float* __restrict__ d_sc,
     float ell_max,
+    float sin_med_alpha,
     int Q,
     int num_docs,
     int num_caps,
@@ -646,6 +899,9 @@ void mesc_pruned_i8cap_int8_doc_topk(
     const int eff_k = std::min(top_k, num_docs);
     const int workers = std::max(1, n_threads);
     const bool is_one_cap = verify_one_cap(doc_cap_offsets, num_docs, num_caps);
+    const int W = (num_caps > 0) ? cap_sub_offsets[num_caps] : 0;
+    const float eff_sin_med_alpha =
+        (std::isfinite(sin_med_alpha) && sin_med_alpha > 0.0f) ? sin_med_alpha : 0.0f;
     constexpr float kSEps = 3.0e-5f;
 
     auto process_q_block = [&](int q0, int q1, int64_t& loc_pruned, int64_t& loc_sv) {
@@ -749,13 +1005,44 @@ void mesc_pruned_i8cap_int8_doc_topk(
                 }
 
                 float tau_u = (h.threshold() - 1e-6f) * inv_qell;
-                if (is_one_cap) {
+                const bool low_tau_abort = !can_prune || (h.size < eff_k) || (tau_u <= eff_sin_med_alpha);
+                if (low_tau_abort) {
+                    if (is_one_cap) {
+                        for (int doc = 0; doc < num_docs; ++doc) {
+                            int w0 = cap_sub_offsets[doc], w1 = cap_sub_offsets[doc + 1];
+                            if (w0 >= w1 || cs[doc] < -50.0f) continue;
+                            float mx = -1e30f;
+                            bool has_finite = false;
+                            for (int wi = w0; wi < w1; ++wi) {
+                                float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
+                                update_finite_max(sc, mx, has_finite);
+                            }
+                            loc_sv += (w1 - w0);
+                            if (has_finite) h.push(mx, doc);
+                        }
+                    } else {
+                        for (int doc = 0; doc < num_docs; ++doc) {
+                            int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                            if (c_beg >= c_end) continue;
+                            int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                            if (w0 >= w1 || cs[c_beg] < -50.0f) continue;
+                            float mx = -1e30f;
+                            bool has_finite = false;
+                            for (int wi = w0; wi < w1; ++wi) {
+                                float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
+                                update_finite_max(sc, mx, has_finite);
+                            }
+                            loc_sv += (w1 - w0);
+                            if (has_finite) h.push(mx, doc);
+                        }
+                    }
+                } else if (is_one_cap) {
                     for (int doc = 0; doc < num_docs; ++doc) {
                         int w0 = cap_sub_offsets[doc], w1 = cap_sub_offsets[doc + 1];
                         if (w0 >= w1) continue;
                         float sr = cs[doc];
                         if (sr < -50.0f) continue;
-                        if (can_prune && cap_pruned_nosqrt(sr, cap_cos[doc], cap_sin2[doc], tau_u, kSEps)) {
+                        if (cap_pruned_nosqrt(sr, cap_cos[doc], cap_sin2[doc], tau_u, kSEps)) {
                             loc_pruned += 1;
                             continue;
                         }
@@ -783,7 +1070,7 @@ void mesc_pruned_i8cap_int8_doc_topk(
                         for (int ci = c_beg; ci < c_end; ++ci) {
                             int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
                             if (w0 >= w1) continue;
-                            if (can_prune && cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, kSEps)) continue;
+                            if (cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, kSEps)) continue;
                             any_live = true;
                             for (int wi = w0; wi < w1; ++wi) {
                                 float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
@@ -809,17 +1096,59 @@ void mesc_pruned_i8cap_int8_doc_topk(
             const float qell = q_norm[qi] * ell_max;
             const bool can_prune = std::isfinite(qell) && (qell > 1e-12f);
             const float inv_qell = can_prune ? (1.0f / qell) : 0.0f;
+
+            if (!can_prune) {
+                if (is_one_cap) {
+                    mesc_baseline_int8_doc_topk(
+                        qr, q_sc + qi, d_i8, d_sc, cap_sub_offsets,
+                        1, num_docs, D, top_k, 1,
+                        out_idx + static_cast<size_t>(qi) * top_k,
+                        out_sc + static_cast<size_t>(qi) * top_k
+                    );
+                    loc_sv += (num_caps > 0 ? (W - cap_sub_offsets[0]) : 0);
+                    continue;
+                }
+                FlatTopK h;
+                h.init(tl_topk.data(), eff_k);
+                for (int doc = 0; doc < num_docs; ++doc) {
+                    int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                    if (c_beg >= c_end) continue;
+                    int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                    if (w0 >= w1) continue;
+                    float mx = -1e30f;
+                    bool has_finite = false;
+                    for (int wi = w0; wi < w1; ++wi) {
+                        float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
+                        update_finite_max(sc, mx, has_finite);
+                    }
+                    loc_sv += (w1 - w0);
+                    if (has_finite) h.push(mx, doc);
+                }
+                finalize_topk(h.buf, h.size, eff_k, top_k, out_idx + static_cast<size_t>(qi) * top_k, out_sc + static_cast<size_t>(qi) * top_k);
+                continue;
+            }
+
             float* cs = tl_cap_s.data();
             FlatTopK sd;
             sd.init(tl_seed.data(), eff_k);
 
             if (is_one_cap) {
-                for (int doc = 0; doc < num_docs; ++doc) {
-                    if (cap_sub_offsets[doc] >= cap_sub_offsets[doc + 1]) continue;
-                    float v0 = static_cast<float>(dot_i8_1q(qr, cap_i8 + static_cast<size_t>(doc) * D, D)) * (qu * cap_sc_unit[doc]);
-                    cs[doc] = v0;
-                    sd.push(v0, doc);
+                if (eff_sin_med_alpha > 0.0f && num_docs >= 512 && W >= num_docs * 4) {
+                    if (!probe_one_cap_should_prune_i8(
+                            qr, qu, cap_i8, cap_sc_unit, cap_sub_offsets,
+                            num_docs, D, eff_k, eff_sin_med_alpha)) {
+                        // Low-tau pre-probe abort: fall straight through to tight unpruned SIMD baseline.
+                        mesc_baseline_int8_doc_topk(
+                            qr, q_sc + qi, d_i8, d_sc, cap_sub_offsets,
+                            1, num_docs, D, top_k, 1,
+                            out_idx + static_cast<size_t>(qi) * top_k,
+                            out_sc + static_cast<size_t>(qi) * top_k
+                        );
+                        loc_sv += (W - cap_sub_offsets[0]);
+                        continue;
+                    }
                 }
+                scan_one_cap_range_i8(qr, qu, cap_i8, cap_sc_unit, cap_sub_offsets, 0, num_docs, D, cs, sd);
             } else {
                 for (int doc = 0; doc < num_docs; ++doc) {
                     int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
@@ -856,13 +1185,45 @@ void mesc_pruned_i8cap_int8_doc_topk(
             }
 
             float tau_u = (h.threshold() - 1e-6f) * inv_qell;
-            if (is_one_cap) {
+            const bool low_tau_abort = (h.size < eff_k) || (tau_u <= eff_sin_med_alpha);
+            if (low_tau_abort) {
+                // Stage 2: exact post-seed low-tau abort (tau_seed <= sin_med_alpha).
+                if (is_one_cap) {
+                    for (int doc = 0; doc < num_docs; ++doc) {
+                        int w0 = cap_sub_offsets[doc], w1 = cap_sub_offsets[doc + 1];
+                        if (w0 >= w1 || cs[doc] < -50.0f) continue;
+                        float mx = -1e30f;
+                        bool has_finite = false;
+                        for (int wi = w0; wi < w1; ++wi) {
+                            float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
+                            update_finite_max(sc, mx, has_finite);
+                        }
+                        loc_sv += (w1 - w0);
+                        if (has_finite) h.push(mx, doc);
+                    }
+                } else {
+                    for (int doc = 0; doc < num_docs; ++doc) {
+                        int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                        if (c_beg >= c_end) continue;
+                        int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                        if (w0 >= w1 || cs[c_beg] < -50.0f) continue;
+                        float mx = -1e30f;
+                        bool has_finite = false;
+                        for (int wi = w0; wi < w1; ++wi) {
+                            float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
+                            update_finite_max(sc, mx, has_finite);
+                        }
+                        loc_sv += (w1 - w0);
+                        if (has_finite) h.push(mx, doc);
+                    }
+                }
+            } else if (is_one_cap) {
                 for (int doc = 0; doc < num_docs; ++doc) {
                     int w0 = cap_sub_offsets[doc], w1 = cap_sub_offsets[doc + 1];
                     if (w0 >= w1) continue;
                     float sr = cs[doc];
                     if (sr < -50.0f) continue;
-                    if (can_prune && cap_pruned_nosqrt(sr, cap_cos[doc], cap_sin2[doc], tau_u, kSEps)) {
+                    if (cap_pruned_nosqrt(sr, cap_cos[doc], cap_sin2[doc], tau_u, kSEps)) {
                         loc_pruned += 1;
                         continue;
                     }
@@ -890,7 +1251,7 @@ void mesc_pruned_i8cap_int8_doc_topk(
                     for (int ci = c_beg; ci < c_end; ++ci) {
                         int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
                         if (w0 >= w1) continue;
-                        if (can_prune && cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, kSEps)) continue;
+                        if (cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, kSEps)) continue;
                         any_live = true;
                         for (int wi = w0; wi < w1; ++wi) {
                             float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
@@ -911,7 +1272,6 @@ void mesc_pruned_i8cap_int8_doc_topk(
     };
 
     int64_t tot_pruned = 0, tot_sv = 0;
-    const int W = (num_caps > 0) ? cap_sub_offsets[num_caps] : 0;
     if (workers <= 1 || (Q == 1 && W < 4096)) {
         process_q_block(0, Q, tot_pruned, tot_sv);
     } else if (Q == 1) {
@@ -950,8 +1310,10 @@ void mesc_pruned_i8cap_int8_doc_topk(
             const ScoreId* src = partial_seed.data() + static_cast<size_t>(tid) * eff_k;
             for (int j = 0; j < partial_seed_sz[tid]; ++j) all_seeds.push_back(src[j]);
         }
-        std::sort(all_seeds.begin(), all_seeds.end(), better_than);
         int n_seed = std::min(eff_k, static_cast<int>(all_seeds.size()));
+        if (static_cast<int>(all_seeds.size()) > n_seed && n_seed > 0) {
+            std::nth_element(all_seeds.begin(), all_seeds.begin() + n_seed, all_seeds.end(), better_than);
+        }
         std::vector<ScoreId> seed_exact(static_cast<size_t>(std::max(1, eff_k)));
         FlatTopK h_seed;
         h_seed.init(seed_exact.data(), eff_k);
@@ -972,6 +1334,7 @@ void mesc_pruned_i8cap_int8_doc_topk(
             for (int ci = c_beg; ci < c_end; ++ci) cap_s_par[ci] = -100.0f;
         }
         const float seed_tau_u = (h_seed.threshold() - 1e-6f) * inv_qell;
+        const bool low_tau_abort = !can_prune || (h_seed.size < eff_k) || (seed_tau_u <= eff_sin_med_alpha);
         std::vector<ScoreId> partial_res(static_cast<size_t>(n_tasks) * std::max(1, eff_k));
         std::vector<int> partial_sz(static_cast<size_t>(n_tasks), 0);
         std::vector<int64_t> p_pruned(static_cast<size_t>(n_tasks), 0);
@@ -983,31 +1346,48 @@ void mesc_pruned_i8cap_int8_doc_topk(
             h.init(partial_res.data() + static_cast<size_t>(tid) * eff_k, eff_k);
             float tau_u = seed_tau_u;
             int64_t lp = 0, lsv = 0;
-            for (int doc = d0; doc < d1; ++doc) {
-                int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
-                if (c_beg >= c_end) continue;
-                if (cap_sub_offsets[c_beg] >= cap_sub_offsets[c_end]) continue;
-                if (cap_s_par[c_beg] < -50.0f) continue;
-                bool any_live = false;
-                bool has_finite = false;
-                float mx = -1e30f;
-                for (int ci = c_beg; ci < c_end; ++ci) {
-                    int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
-                    if (w0 >= w1) continue;
-                    if (can_prune && cap_pruned_nosqrt(cap_s_par[ci], cap_cos[ci], cap_sin2[ci], tau_u, kSEps)) continue;
-                    any_live = true;
+            if (low_tau_abort) {
+                for (int doc = d0; doc < d1; ++doc) {
+                    int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                    if (c_beg >= c_end) continue;
+                    int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                    if (w0 >= w1 || cap_s_par[c_beg] < -50.0f) continue;
+                    float mx = -1e30f;
+                    bool has_finite = false;
                     for (int wi = w0; wi < w1; ++wi) {
                         float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
                         update_finite_max(sc, mx, has_finite);
                     }
                     lsv += (w1 - w0);
+                    if (has_finite) h.push(mx, doc);
                 }
-                if (!any_live) {
-                    lp += 1;
-                } else if (has_finite) {
-                    h.push(mx, doc);
-                    float nu = (h.threshold() - 1e-6f) * inv_qell;
-                    if (nu > tau_u) tau_u = nu;
+            } else {
+                for (int doc = d0; doc < d1; ++doc) {
+                    int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                    if (c_beg >= c_end) continue;
+                    if (cap_sub_offsets[c_beg] >= cap_sub_offsets[c_end]) continue;
+                    if (cap_s_par[c_beg] < -50.0f) continue;
+                    bool any_live = false;
+                    bool has_finite = false;
+                    float mx = -1e30f;
+                    for (int ci = c_beg; ci < c_end; ++ci) {
+                        int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
+                        if (w0 >= w1) continue;
+                        if (cap_pruned_nosqrt(cap_s_par[ci], cap_cos[ci], cap_sin2[ci], tau_u, kSEps)) continue;
+                        any_live = true;
+                        for (int wi = w0; wi < w1; ++wi) {
+                            float sc = static_cast<float>(dot_i8_1q(qr, d_i8 + static_cast<size_t>(wi) * D, D)) * (qs * d_sc[wi]);
+                            update_finite_max(sc, mx, has_finite);
+                        }
+                        lsv += (w1 - w0);
+                    }
+                    if (!any_live) {
+                        lp += 1;
+                    } else if (has_finite) {
+                        h.push(mx, doc);
+                        float nu = (h.threshold() - 1e-6f) * inv_qell;
+                        if (nu > tau_u) tau_u = nu;
+                    }
                 }
             }
             partial_sz[tid] = h.size; p_pruned[tid] = lp; p_sv[tid] = lsv;
@@ -1041,7 +1421,44 @@ void mesc_pruned_i8cap_int8_doc_topk(
     }
 }
 
-void mesc_pruned_i8cap_fp16_doc_topk(
+void mesc_pruned_i8cap_int8_doc_topk(
+    const int8_t* __restrict__ q_i8,
+    const float* __restrict__ q_sc,
+    const float* __restrict__ q_sc_unit,
+    const float* __restrict__ q_norm,
+    const int8_t* __restrict__ cap_i8,
+    const float* __restrict__ cap_sc_unit,
+    const float* __restrict__ cap_cos,
+    const float* __restrict__ cap_sin2,
+    const int32_t* __restrict__ doc_cap_offsets,
+    const int32_t* __restrict__ cap_sub_offsets,
+    const int8_t* __restrict__ d_i8,
+    const float* __restrict__ d_sc,
+    float ell_max,
+    int Q,
+    int num_docs,
+    int num_caps,
+    int D,
+    int top_k,
+    int n_threads,
+    int32_t* __restrict__ out_idx,
+    float* __restrict__ out_sc,
+    int64_t* __restrict__ out_stats
+) {
+    const float sin_med = (Q > 0 && top_k > 0 && num_docs > 0 && D > 0 && num_caps > 0)
+        ? estimate_sin_med_alpha(cap_sin2, num_caps)
+        : 0.0f;
+    mesc_pruned_i8cap_int8_doc_topk_ex(
+        q_i8, q_sc, q_sc_unit, q_norm,
+        cap_i8, cap_sc_unit, cap_cos, cap_sin2,
+        doc_cap_offsets, cap_sub_offsets,
+        d_i8, d_sc, ell_max, sin_med,
+        Q, num_docs, num_caps, D, top_k, n_threads,
+        out_idx, out_sc, out_stats
+    );
+}
+
+void mesc_pruned_i8cap_fp16_doc_topk_ex(
     const float* __restrict__ q_f32,
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc_unit,
@@ -1055,6 +1472,7 @@ void mesc_pruned_i8cap_fp16_doc_topk(
     const int32_t* __restrict__ cap_sub_offsets,
     const uint16_t* __restrict__ d_f16_u16,
     float ell_max,
+    float sin_med_alpha,
     int Q,
     int num_docs,
     int num_caps,
@@ -1077,6 +1495,9 @@ void mesc_pruned_i8cap_fp16_doc_topk(
     const int eff_k = std::min(top_k, num_docs);
     const int workers = std::max(1, n_threads);
     const bool is_one_cap = verify_one_cap(doc_cap_offsets, num_docs, num_caps);
+    const int W = (num_caps > 0) ? cap_sub_offsets[num_caps] : 0;
+    const float eff_sin_med_alpha =
+        (std::isfinite(sin_med_alpha) && sin_med_alpha > 0.0f) ? sin_med_alpha : 0.0f;
     // Dimension-scaled conservative slack absorbs high-D portable scalar vs FMA FP32 rounding.
     const float fp16_slack = std::max(4.0e-6f, 2.0e-7f * static_cast<float>(std::max(1, D)));
 
@@ -1162,30 +1583,48 @@ void mesc_pruned_i8cap_fp16_doc_topk(
                     for (int ci = c_beg; ci < c_end; ++ci) cs[ci] = -100.0f;
                 }
                 float tau_u = (h.threshold() - fp16_slack) * inv_qell;
-                for (int doc = 0; doc < num_docs; ++doc) {
-                    int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
-                    if (c_beg >= c_end) continue;
-                    if (cap_sub_offsets[c_beg] >= cap_sub_offsets[c_end]) continue;
-                    if (cs[c_beg] < -50.0f) continue;
-                    bool any_live = false;
-                    bool has_finite = false;
-                    float mx = -1e30f;
-                    for (int ci = c_beg; ci < c_end; ++ci) {
-                        int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
-                        if (w0 >= w1) continue;
-                        if (can_prune && cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, seps, fp16_slack)) continue;
-                        any_live = true;
+                const bool low_tau_abort = !can_prune || (h.size < eff_k) || (tau_u <= eff_sin_med_alpha);
+                if (low_tau_abort) {
+                    for (int doc = 0; doc < num_docs; ++doc) {
+                        int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                        if (c_beg >= c_end) continue;
+                        int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                        if (w0 >= w1 || cs[c_beg] < -50.0f) continue;
+                        float mx = -1e30f;
+                        bool has_finite = false;
                         for (int wi = w0; wi < w1; ++wi) {
                             float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
                             update_finite_max(sc, mx, has_finite);
                         }
                         loc_sv += (w1 - w0);
+                        if (has_finite) h.push(mx, doc);
                     }
-                    if (!any_live) {
-                        loc_pruned += 1;
-                    } else if (has_finite) {
-                        h.push(mx, doc);
-                        tau_u = (h.threshold() - fp16_slack) * inv_qell;
+                } else {
+                    for (int doc = 0; doc < num_docs; ++doc) {
+                        int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                        if (c_beg >= c_end) continue;
+                        if (cap_sub_offsets[c_beg] >= cap_sub_offsets[c_end]) continue;
+                        if (cs[c_beg] < -50.0f) continue;
+                        bool any_live = false;
+                        bool has_finite = false;
+                        float mx = -1e30f;
+                        for (int ci = c_beg; ci < c_end; ++ci) {
+                            int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
+                            if (w0 >= w1) continue;
+                            if (cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, seps, fp16_slack)) continue;
+                            any_live = true;
+                            for (int wi = w0; wi < w1; ++wi) {
+                                float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
+                                update_finite_max(sc, mx, has_finite);
+                            }
+                            loc_sv += (w1 - w0);
+                        }
+                        if (!any_live) {
+                            loc_pruned += 1;
+                        } else if (has_finite) {
+                            h.push(mx, doc);
+                            tau_u = (h.threshold() - fp16_slack) * inv_qell;
+                        }
                     }
                 }
                 finalize_topk(h.buf, h.size, eff_k, top_k, out_idx + static_cast<size_t>(qidx) * top_k, out_sc + static_cast<size_t>(qidx) * top_k);
@@ -1199,17 +1638,59 @@ void mesc_pruned_i8cap_fp16_doc_topk(
             const float seps = q_quant_err[qi] + 3.0e-5f;
             const bool can_prune = std::isfinite(qell) && (qell > 1e-12f) && std::isfinite(seps);
             const float inv_qell = can_prune ? (1.0f / qell) : 0.0f;
+
+            if (!can_prune) {
+                if (is_one_cap) {
+                    mesc_baseline_fp16_doc_topk(
+                        qf, d_f16_u16, cap_sub_offsets,
+                        1, num_docs, D, top_k, 1,
+                        out_idx + static_cast<size_t>(qi) * top_k,
+                        out_sc + static_cast<size_t>(qi) * top_k
+                    );
+                    loc_sv += (num_caps > 0 ? (W - cap_sub_offsets[0]) : 0);
+                    continue;
+                }
+                FlatTopK h;
+                h.init(tl_topk.data(), eff_k);
+                for (int doc = 0; doc < num_docs; ++doc) {
+                    int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                    if (c_beg >= c_end) continue;
+                    int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                    if (w0 >= w1) continue;
+                    float mx = -1e30f;
+                    bool has_finite = false;
+                    for (int wi = w0; wi < w1; ++wi) {
+                        float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
+                        update_finite_max(sc, mx, has_finite);
+                    }
+                    loc_sv += (w1 - w0);
+                    if (has_finite) h.push(mx, doc);
+                }
+                finalize_topk(h.buf, h.size, eff_k, top_k, out_idx + static_cast<size_t>(qi) * top_k, out_sc + static_cast<size_t>(qi) * top_k);
+                continue;
+            }
+
             float* cs = tl_cap_s.data();
             FlatTopK sd;
             sd.init(tl_seed.data(), eff_k);
 
             if (is_one_cap) {
-                for (int doc = 0; doc < num_docs; ++doc) {
-                    if (cap_sub_offsets[doc] >= cap_sub_offsets[doc + 1]) continue;
-                    float v0 = static_cast<float>(dot_i8_1q(qr, cap_i8 + static_cast<size_t>(doc) * D, D)) * (qu * cap_sc_unit[doc]);
-                    cs[doc] = v0;
-                    sd.push(v0, doc);
+                if (eff_sin_med_alpha > 0.0f && num_docs >= 512 && W >= num_docs * 4) {
+                    if (!probe_one_cap_should_prune_i8(
+                            qr, qu, cap_i8, cap_sc_unit, cap_sub_offsets,
+                            num_docs, D, eff_k, eff_sin_med_alpha)) {
+                        // Low-tau pre-probe abort: fall straight through to tight unpruned SIMD baseline.
+                        mesc_baseline_fp16_doc_topk(
+                            qf, d_f16_u16, cap_sub_offsets,
+                            1, num_docs, D, top_k, 1,
+                            out_idx + static_cast<size_t>(qi) * top_k,
+                            out_sc + static_cast<size_t>(qi) * top_k
+                        );
+                        loc_sv += (W - cap_sub_offsets[0]);
+                        continue;
+                    }
                 }
+                scan_one_cap_range_i8(qr, qu, cap_i8, cap_sc_unit, cap_sub_offsets, 0, num_docs, D, cs, sd);
             } else {
                 for (int doc = 0; doc < num_docs; ++doc) {
                     int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
@@ -1245,13 +1726,45 @@ void mesc_pruned_i8cap_fp16_doc_topk(
                 for (int ci = c_beg; ci < c_end; ++ci) cs[ci] = -100.0f;
             }
             float tau_u = (h.threshold() - fp16_slack) * inv_qell;
-            if (is_one_cap) {
+            const bool low_tau_abort = (h.size < eff_k) || (tau_u <= eff_sin_med_alpha);
+            if (low_tau_abort) {
+                // Stage 2: exact post-seed low-tau abort (tau_seed <= sin_med_alpha).
+                if (is_one_cap) {
+                    for (int doc = 0; doc < num_docs; ++doc) {
+                        int w0 = cap_sub_offsets[doc], w1 = cap_sub_offsets[doc + 1];
+                        if (w0 >= w1 || cs[doc] < -50.0f) continue;
+                        float mx = -1e30f;
+                        bool has_finite = false;
+                        for (int wi = w0; wi < w1; ++wi) {
+                            float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
+                            update_finite_max(sc, mx, has_finite);
+                        }
+                        loc_sv += (w1 - w0);
+                        if (has_finite) h.push(mx, doc);
+                    }
+                } else {
+                    for (int doc = 0; doc < num_docs; ++doc) {
+                        int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                        if (c_beg >= c_end) continue;
+                        int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                        if (w0 >= w1 || cs[c_beg] < -50.0f) continue;
+                        float mx = -1e30f;
+                        bool has_finite = false;
+                        for (int wi = w0; wi < w1; ++wi) {
+                            float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
+                            update_finite_max(sc, mx, has_finite);
+                        }
+                        loc_sv += (w1 - w0);
+                        if (has_finite) h.push(mx, doc);
+                    }
+                }
+            } else if (is_one_cap) {
                 for (int doc = 0; doc < num_docs; ++doc) {
                     int w0 = cap_sub_offsets[doc], w1 = cap_sub_offsets[doc + 1];
                     if (w0 >= w1) continue;
                     float sr = cs[doc];
                     if (sr < -50.0f) continue;
-                    if (can_prune && cap_pruned_nosqrt(sr, cap_cos[doc], cap_sin2[doc], tau_u, seps, fp16_slack)) {
+                    if (cap_pruned_nosqrt(sr, cap_cos[doc], cap_sin2[doc], tau_u, seps, fp16_slack)) {
                         loc_pruned += 1;
                         continue;
                     }
@@ -1279,7 +1792,7 @@ void mesc_pruned_i8cap_fp16_doc_topk(
                     for (int ci = c_beg; ci < c_end; ++ci) {
                         int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
                         if (w0 >= w1) continue;
-                        if (can_prune && cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, seps, fp16_slack)) continue;
+                        if (cap_pruned_nosqrt(cs[ci], cap_cos[ci], cap_sin2[ci], tau_u, seps, fp16_slack)) continue;
                         any_live = true;
                         for (int wi = w0; wi < w1; ++wi) {
                             float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
@@ -1300,7 +1813,6 @@ void mesc_pruned_i8cap_fp16_doc_topk(
     };
 
     int64_t tot_pruned = 0, tot_sv = 0;
-    const int W = (num_caps > 0) ? cap_sub_offsets[num_caps] : 0;
     if (workers <= 1 || (Q == 1 && W < 4096)) {
         process_q_block(0, Q, tot_pruned, tot_sv);
     } else if (Q == 1) {
@@ -1341,8 +1853,10 @@ void mesc_pruned_i8cap_fp16_doc_topk(
             const ScoreId* src = partial_seed.data() + static_cast<size_t>(tid) * eff_k;
             for (int j = 0; j < partial_seed_sz[tid]; ++j) all_seeds.push_back(src[j]);
         }
-        std::sort(all_seeds.begin(), all_seeds.end(), better_than);
         int n_seed = std::min(eff_k, static_cast<int>(all_seeds.size()));
+        if (static_cast<int>(all_seeds.size()) > n_seed && n_seed > 0) {
+            std::nth_element(all_seeds.begin(), all_seeds.begin() + n_seed, all_seeds.end(), better_than);
+        }
         std::vector<ScoreId> seed_exact(static_cast<size_t>(std::max(1, eff_k)));
         FlatTopK h_seed;
         h_seed.init(seed_exact.data(), eff_k);
@@ -1363,6 +1877,7 @@ void mesc_pruned_i8cap_fp16_doc_topk(
             for (int ci = c_beg; ci < c_end; ++ci) cap_s_par[ci] = -100.0f;
         }
         const float seed_tau_u = (h_seed.threshold() - fp16_slack) * inv_qell;
+        const bool low_tau_abort = !can_prune || (h_seed.size < eff_k) || (seed_tau_u <= eff_sin_med_alpha);
         std::vector<ScoreId> partial_res(static_cast<size_t>(n_tasks) * std::max(1, eff_k));
         std::vector<int> partial_sz(static_cast<size_t>(n_tasks), 0);
         std::vector<int64_t> p_pruned(static_cast<size_t>(n_tasks), 0);
@@ -1374,31 +1889,48 @@ void mesc_pruned_i8cap_fp16_doc_topk(
             h.init(partial_res.data() + static_cast<size_t>(tid) * eff_k, eff_k);
             float tau_u = seed_tau_u;
             int64_t lp = 0, lsv = 0;
-            for (int doc = d0; doc < d1; ++doc) {
-                int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
-                if (c_beg >= c_end) continue;
-                if (cap_sub_offsets[c_beg] >= cap_sub_offsets[c_end]) continue;
-                if (cap_s_par[c_beg] < -50.0f) continue;
-                bool any_live = false;
-                bool has_finite = false;
-                float mx = -1e30f;
-                for (int ci = c_beg; ci < c_end; ++ci) {
-                    int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
-                    if (w0 >= w1) continue;
-                    if (can_prune && cap_pruned_nosqrt(cap_s_par[ci], cap_cos[ci], cap_sin2[ci], tau_u, seps, fp16_slack)) continue;
-                    any_live = true;
+            if (low_tau_abort) {
+                for (int doc = d0; doc < d1; ++doc) {
+                    int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                    if (c_beg >= c_end) continue;
+                    int w0 = cap_sub_offsets[c_beg], w1 = cap_sub_offsets[c_end];
+                    if (w0 >= w1 || cap_s_par[c_beg] < -50.0f) continue;
+                    float mx = -1e30f;
+                    bool has_finite = false;
                     for (int wi = w0; wi < w1; ++wi) {
                         float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
                         update_finite_max(sc, mx, has_finite);
                     }
                     lsv += (w1 - w0);
+                    if (has_finite) h.push(mx, doc);
                 }
-                if (!any_live) {
-                    lp += 1;
-                } else if (has_finite) {
-                    h.push(mx, doc);
-                    float nu = (h.threshold() - fp16_slack) * inv_qell;
-                    if (nu > tau_u) tau_u = nu;
+            } else {
+                for (int doc = d0; doc < d1; ++doc) {
+                    int c_beg = doc_cap_offsets[doc], c_end = doc_cap_offsets[doc + 1];
+                    if (c_beg >= c_end) continue;
+                    if (cap_sub_offsets[c_beg] >= cap_sub_offsets[c_end]) continue;
+                    if (cap_s_par[c_beg] < -50.0f) continue;
+                    bool any_live = false;
+                    bool has_finite = false;
+                    float mx = -1e30f;
+                    for (int ci = c_beg; ci < c_end; ++ci) {
+                        int w0 = cap_sub_offsets[ci], w1 = cap_sub_offsets[ci + 1];
+                        if (w0 >= w1) continue;
+                        if (cap_pruned_nosqrt(cap_s_par[ci], cap_cos[ci], cap_sin2[ci], tau_u, seps, fp16_slack)) continue;
+                        any_live = true;
+                        for (int wi = w0; wi < w1; ++wi) {
+                            float sc = dot_f32_f16_1q(qf, d_f16_u16 + static_cast<size_t>(wi) * D, D);
+                            update_finite_max(sc, mx, has_finite);
+                        }
+                        lsv += (w1 - w0);
+                    }
+                    if (!any_live) {
+                        lp += 1;
+                    } else if (has_finite) {
+                        h.push(mx, doc);
+                        float nu = (h.threshold() - fp16_slack) * inv_qell;
+                        if (nu > tau_u) tau_u = nu;
+                    }
                 }
             }
             partial_sz[tid] = h.size; p_pruned[tid] = lp; p_sv[tid] = lsv;
@@ -1430,6 +1962,43 @@ void mesc_pruned_i8cap_fp16_doc_topk(
         out_stats[0] = tot_pruned;
         out_stats[1] = tot_sv;
     }
+}
+
+void mesc_pruned_i8cap_fp16_doc_topk(
+    const float* __restrict__ q_f32,
+    const int8_t* __restrict__ q_i8,
+    const float* __restrict__ q_sc_unit,
+    const float* __restrict__ q_quant_err,
+    const float* __restrict__ q_f32_norm,
+    const int8_t* __restrict__ cap_i8,
+    const float* __restrict__ cap_sc_unit,
+    const float* __restrict__ cap_cos,
+    const float* __restrict__ cap_sin2,
+    const int32_t* __restrict__ doc_cap_offsets,
+    const int32_t* __restrict__ cap_sub_offsets,
+    const uint16_t* __restrict__ d_f16_u16,
+    float ell_max,
+    int Q,
+    int num_docs,
+    int num_caps,
+    int D,
+    int top_k,
+    int n_threads,
+    int32_t* __restrict__ out_idx,
+    float* __restrict__ out_sc,
+    int64_t* __restrict__ out_stats
+) {
+    const float sin_med = (Q > 0 && top_k > 0 && num_docs > 0 && D > 0 && num_caps > 0)
+        ? estimate_sin_med_alpha(cap_sin2, num_caps)
+        : 0.0f;
+    mesc_pruned_i8cap_fp16_doc_topk_ex(
+        q_f32, q_i8, q_sc_unit, q_quant_err, q_f32_norm,
+        cap_i8, cap_sc_unit, cap_cos, cap_sin2,
+        doc_cap_offsets, cap_sub_offsets,
+        d_f16_u16, ell_max, sin_med,
+        Q, num_docs, num_caps, D, top_k, n_threads,
+        out_idx, out_sc, out_stats
+    );
 }
 
 }  // extern "C"

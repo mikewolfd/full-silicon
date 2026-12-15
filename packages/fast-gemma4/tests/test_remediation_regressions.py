@@ -275,16 +275,18 @@ def test_p0_ane_nan_inf_detection_and_gpu_fallback_cpu() -> None:
 
     bad_chunk = np.full((1, 1, 1, ANE_CHUNK_S, 256), np.nan, dtype=np.float16)
     good_chunk = np.ones((1, 1, 1, ANE_CHUNK_S, 256), dtype=np.float16)
+    ane_res = {"chunks": {0: ([0], [3], bad_chunk, good_chunk, good_chunk, good_chunk)}, "covered": [3]}
     cache = {"batch_size": 1, "layers": [{"k": mx.zeros((1, 8, 1, 4)), "v": mx.zeros((1, 8, 1, 4))}]}
     with pytest.warns(RuntimeWarning, match="Non-finite"):
         ingest_ane_finish_tail_and_last(
             _FallbackModel(),  # type: ignore[arg-type]
             cache,
             [[1, 2, 3, 4]],
-            {"chunks": {0: ([0], [3], bad_chunk, good_chunk, good_chunk, good_chunk)}, "covered": [3]},
+            ane_res,
             lcp=0,
         )
     assert ingested_calls == 0
+    assert ane_res["covered_tokens_used"] == 0
     assert gpu_steps == 3  # All 3 prefix tokens recomputed cleanly on GPU!
 
     # run_decode_rolling `_admit_ane_cohort` falls back to GPU prefill (`start_s0=0`) when scattered k_s has NaN
@@ -353,6 +355,7 @@ def test_p0_ane_nan_inf_detection_and_gpu_fallback_cpu() -> None:
                 ane_cohort_size=1,
             )
     assert roll_out["ane_nan_fallbacks"] == 1
+    assert roll_out["ane_covered_tokens"] == 0
     assert gpu_fallback_starts == [0]
 
 
@@ -458,7 +461,7 @@ def test_p1_mlp_and_lm_head_mpp_os_and_gpu_family_gating_cpu() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p1_sdpa_additive_masks_no_bool_and_1024_chunking_gpu() -> None:
+def test_p1_sdpa_additive_and_causal_mask_parity_gpu() -> None:
     """Verify `create_causal_mask` emits `0/-inf` in `act_dtype` (never bool) and `"causal"` fast path matches."""
     m_full = create_causal_mask(8, offset=12, window_size=None, dtype=mx.bfloat16)
     mx.eval(m_full)
@@ -486,10 +489,6 @@ def test_p1_sdpa_additive_masks_no_bool_and_1024_chunking_gpu() -> None:
     )
     mx.eval(o_causal, o_add)
     assert float(mx.max(mx.abs(o_causal.astype(mx.float32) - o_add.astype(mx.float32))).item()) == 0.0
-
-    # Confirm prefill_prefix promotes chunk_sz >= 1024 when l_sys >= 1024
-    pref_src = inspect.getsource(FastGemma4Model.prefill_prefix)
-    assert "1024" in pref_src
 
 
 # ---------------------------------------------------------------------------

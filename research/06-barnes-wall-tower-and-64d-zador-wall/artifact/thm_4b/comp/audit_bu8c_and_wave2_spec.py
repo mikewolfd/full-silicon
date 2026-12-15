@@ -3,7 +3,7 @@
 Deliverable 3 Part 1 (Pincer 4B-iii):
 Independent Audit of fs-bu8c (BW64_k3_cliff_iso1) & Wave-2 N>=100,000 Readiness Check.
 
-Strictly inside scratch/thm_4b_64d_wall/comp/, CPU-only, 1 core, 0 GPU.
+CPU-only, 1 core, 0 GPU.
 Independently verifies:
   1. Exact algebraic & numerical tr(S)=0, S_q^2 = I_4 (Clifford Cl_{3,0} anti-commutation),
      exact eigenvalues {-1, -1, +1, +1} per 4x4 block, exact closed-form exp(eps*S_q) = cosh(eps)*I + sinh(eps)*S_q,
@@ -11,12 +11,13 @@ Independently verifies:
   2. Exact L<->R coordinate-swap antisymmetry S_{q+8} == -S_q and exact CVP isometry d2(+eps, x) == d2(-eps, swap(x)) (< 1e-13).
   3. Exact Zamir-Feder whiteness matrix W = (64 / E||e||^2) E[e e^T] formula, symmetry, trace==64, and eigenvalues.
   4. Single-threaded N=1,000 paired CRN + antithetic probe at eps in {0.28, 0.32, 0.36} (plus k=2 ref at 0.20)
-     via scratch/dp_wave1_screens/libbw64_blk4_cvp.so (read-only) to test headroom beyond eps=0.28, check
+     via tracked `artifact/bw64_blk4_cvp.c` (auto-compiled on demand) to test headroom beyond eps=0.28, check
      MAX_QUAD_OPTS overflow safety (rc==0), and measure exact sec/1k samples for Wave-2 N=100,000 wall-time projection.
 """
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from itertools import combinations
 import json
@@ -24,7 +25,9 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 import numpy as np
 
@@ -33,9 +36,25 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
 COMP_DIR = Path(__file__).resolve().parent
-DP_DIR = REPO_ROOT / "scratch" / "dp_wave1_screens"
+ARTIFACT_DIR = COMP_DIR.parent.parent
+RECEIPTS_DIR = ARTIFACT_DIR / "receipts"
+
+
+def _ensure_shared_lib(c_name: str, so_name: str) -> Path:
+    for d in (ARTIFACT_DIR, COMP_DIR):
+        cand = d / so_name
+        if cand.exists():
+            return cand
+    src = ARTIFACT_DIR / c_name
+    assert src.exists(), f"Missing C source: {src}"
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "No C compiler found"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="bw64_audit_so_"))
+    atexit.register(shutil.rmtree, tmp_dir, True)
+    so_out = tmp_dir / so_name
+    subprocess.run([cc, "-O3", "-shared", "-fPIC", str(src), "-o", str(so_out), "-lm"], check=True)
+    return so_out
 
 SCALE_BW64 = 64.0 * 4.0 * math.sqrt(2.0)  # Lambda_6 covol = 2^80 => V^(2/64) = 2^(5/2) = 4*sqrt(2)
 G_ZADOR_64 = 0.062525956077785529
@@ -221,7 +240,7 @@ def main() -> None:
     swap_before = get_swap_used_mb()
     print(f"=== DELIVERABLE 3 PART 1: BW_64 k=3/4 CLIFF-STRAIN AUDIT (swap={swap_before:.2f} MiB) ===", flush=True)
 
-    bu8c_ref = json.loads((DP_DIR / "fs_bu8c_receipt.json").read_text(encoding="utf-8"))
+    bu8c_ref = json.loads((RECEIPTS_DIR / "fs_bu8c_receipt.json").read_text(encoding="utf-8"))
     S_cliff = build_k3_cliff_iso1()
     S_k2 = build_k2_hybrid_sym_blk4()
 
@@ -247,8 +266,8 @@ def main() -> None:
         unimod_checks[f"{eps:.2f}"] = info
     print(f"[PASS] Algebraic & numerical Clifford Cl_(3,0) checks: tr(S)={tr_S:.2e}, ||S||_F^2={frob2_S:.1f}, tr(S^4)={tr_S4:.1f}, max|S_q^2-I|={max_Sq2_err:.2e}, max|S_L+S_R|={max_lr_antisym_err:.2e}", flush=True)
 
-    # Load read-only C CVP libraries from scratch/dp_wave1_screens/
-    lib4 = ctypes.CDLL(str(DP_DIR / "libbw64_blk4_cvp.so"))
+    # Load or auto-compile tracked C CVP libraries from artifact/
+    lib4 = ctypes.CDLL(str(_ensure_shared_lib("bw64_blk4_cvp.c", "libbw64_blk4_cvp.so")))
     lib4.decode_batch_bw64_blk4.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
@@ -258,7 +277,7 @@ def main() -> None:
     ]
     lib4.decode_batch_bw64_blk4.restype = ctypes.c_int
 
-    lib2 = ctypes.CDLL(str(DP_DIR / "libcvp64_nondiag.so"))
+    lib2 = ctypes.CDLL(str(_ensure_shared_lib("cvp64_nondiag.c", "libcvp64_nondiag.so")))
     lib2.decode_batch_bw64_blk2.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double),
@@ -435,7 +454,7 @@ def main() -> None:
 
     audit_receipt = {
         "deliverable": "4B-iii Part 1: BW64_k3_cliff_iso1 Independent Audit & Wave-2 N>=100k Readiness",
-        "source_receipt_audited": str(DP_DIR / "fs_bu8c_receipt.json"),
+        "source_receipt_audited": "artifact/receipts/fs_bu8c_receipt.json",
         "bu8c_ref_best": bu8c_ref["best_bw64_k4"],
         "algebraic_verification": {
             "pass": True,

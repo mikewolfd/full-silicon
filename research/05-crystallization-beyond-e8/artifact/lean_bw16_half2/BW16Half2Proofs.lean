@@ -74,7 +74,7 @@ theorem bw16_half2_master_exterior_psd_of_map_eq_aux
     (hbhq : blochHessianQuad bw16R8Half bw16R12Half k u = bhq) :
     0 < bhq :=
   bw16_half2_master_exterior_psd_of_all_529_eq all529Certs
-    (fun k0 hk0 => List.mem_map.mp (hmap.symm ▸ hk0)) hvalid k u hk_ext hu bhq hbhq
+    (fun _ hk0 => List.mem_map.mp (hmap.symm ▸ hk0)) hvalid k u hk_ext hu bhq hbhq
 
 /-- **Theorem H2-4 Reduction (Exact Ordered `map` Interface for Track 2):**
     When Track 2 supplies `all529Certs : List OrbitCert` in exact canonical OID order
@@ -93,3 +93,40 @@ theorem bw16_half2_master_exterior_psd_of_map_eq
   exact bw16_half2_master_exterior_psd_of_map_eq_aux all529Certs hmap hvalid k u hk_ext hu bhq hbhq
 
 end BW16Half2
+
+namespace BW16Half2CoreSpec
+
+open BW16Half2
+
+/-- Re-export of frozen Theorem `H2-0` (`BW16Half2CoreSpec` / `BW16Half2Spec`). -/
+theorem bw16_half2_canonical_shells_exact :
+    IsExactHalfShell bw16R8Half 8 2160 ∧ IsExactHalfShell bw16R12Half 12 30720 :=
+  BW16Half2.bw16_half2_canonical_shells_exact
+
+/-- Re-export of frozen Theorem `H2-1` (`BW16Half2CoreSpec` / `BW16Half2Spec`). -/
+theorem bw16_half2_universal_envelopes_sound : UniversalEnvelopesSound :=
+  BW16Half2.bw16_half2_universal_envelopes_sound
+
+/-- Re-export of frozen Theorem `H2-2` (`BW16Half2CoreSpec` / `BW16Half2Spec`). -/
+theorem bw16_half2_inner_ball_9_orbits :
+    ∀ k0 ∈ bw16L5InnerBallOrbits, ∀ δ : Fin 16 → ℝ,
+      normSqR δ ≤ (3 : ℝ) / 128 →
+      normSqR (fun i => (k0.get i : ℝ) / 32 + δ i) < ((47 : ℝ) / 100) ^ 2 :=
+  BW16Half2.bw16_half2_inner_ball_9_orbits
+
+/-- Re-export of frozen Theorem `H2-3` (`BW16Half2CoreSpec` / `BW16Half2Spec`). -/
+theorem bw16_half2_orbit_cert_sound
+    (henv : UniversalEnvelopesSound)
+    (cert : OrbitCert)
+    (hchk : checkOrbitCertFWHT cert = true) :
+    ∀ (δ u : Fin 16 → ℝ),
+      InVoronoiL5 δ →
+      normSqR δ ≤ (3 : ℝ) / 128 →
+      ((47 : ℝ) / 100) ^ 2 ≤ normSqR (fun i => (cert.k0Num32.get i : ℝ) / 32 + δ i) →
+      normSqR u > 0 →
+      0 < blochHessianQuad bw16R8Half bw16R12Half (fun i => (cert.k0Num32.get i : ℝ) / 32 + δ i) u := by
+  intro δ u hV hδ hclip hu
+  generalize hbhq : blochHessianQuad bw16R8Half bw16R12Half (fun i => (cert.k0Num32.get i : ℝ) / 32 + δ i) u = bhq
+  exact BW16Half2.bw16_half2_orbit_cert_sound_eq henv cert hchk δ u hV hδ hclip hu bhq hbhq
+
+end BW16Half2CoreSpec

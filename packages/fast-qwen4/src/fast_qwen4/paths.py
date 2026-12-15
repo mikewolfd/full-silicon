@@ -4,12 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import operator
 import os
 from pathlib import Path
 import re
 
 from fast_shared.hf import resolve_hf_model_dir
+from fast_shared.hw_check import host_phys_memory_bytes
 from fast_shared.paths import resolve_home_dir
+
+_LOW_RAM_16GB_BYTES = 16 << 30
+_DEFAULT_PREFIX_DISK_BUDGET_MB = 8192
+_DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB = 4096
 
 DEFAULT_HF_REPO = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
 MODEL_PRESETS = {
@@ -134,6 +140,70 @@ class Qwen4Paths:
                 "expected config.json, tiktoken.model, tokenizer_config.json, and weights"
             )
         return path.resolve()
+
+
+def _is_bool_like(value: object) -> bool:
+    if isinstance(value, bool):
+        return True
+    cls = type(value)
+    return cls.__module__ == "numpy" and cls.__name__ in ("bool", "bool_")
+
+
+def _normalize_prefix_disk_budget_policy(prefix_disk_budget_mb: int | str) -> int | None:
+    """Validate `prefix_disk_budget_mb`, returning `None` for `'auto'` or an explicit int >= 0."""
+    if isinstance(prefix_disk_budget_mb, str):
+        if prefix_disk_budget_mb.strip().lower() != "auto":
+            raise ValueError(
+                "prefix_disk_budget_mb must be 'auto' or >= 0; "
+                f"got {prefix_disk_budget_mb!r}"
+            )
+        return None
+    if _is_bool_like(prefix_disk_budget_mb):
+        raise ValueError(
+            "prefix_disk_budget_mb must be 'auto' or >= 0; "
+            f"got {prefix_disk_budget_mb!r}"
+        )
+    try:
+        val = operator.index(prefix_disk_budget_mb)
+    except TypeError as exc:
+        raise ValueError(
+            "prefix_disk_budget_mb must be 'auto' or >= 0; "
+            f"got {prefix_disk_budget_mb!r}"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            "prefix_disk_budget_mb must be 'auto' or >= 0; "
+            f"got {prefix_disk_budget_mb!r}"
+        )
+    return int(val)
+
+
+def resolve_prefix_disk_budget_mb(
+    # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
+    prefix_disk_budget_mb: int | str = 2048,
+    *,
+    host_bytes: int | None = None,
+) -> int:
+    """Resolve L2 SSD prefix disk budget in MiB (default 2048; opt-in `'auto'` -> 8192 >=24 GB, 4096 <=16 GB)."""
+    explicit = _normalize_prefix_disk_budget_policy(prefix_disk_budget_mb)
+    if host_bytes is not None:
+        if _is_bool_like(host_bytes):
+            raise ValueError(f"host_bytes must be >= 0; got {host_bytes!r}")
+        try:
+            eff_host = int(operator.index(host_bytes))
+        except TypeError as exc:
+            raise ValueError(f"host_bytes must be >= 0; got {host_bytes!r}") from exc
+        if eff_host < 0:
+            raise ValueError(f"host_bytes must be >= 0; got {host_bytes!r}")
+    else:
+        eff_host = None
+    if explicit is not None:
+        return explicit
+    if eff_host is None:
+        eff_host = int(host_phys_memory_bytes(default=0) or 0)
+    if eff_host <= _LOW_RAM_16GB_BYTES:
+        return _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB
+    return _DEFAULT_PREFIX_DISK_BUDGET_MB
 
 
 def resolve_paths(home: str | Path | None = None) -> Qwen4Paths:

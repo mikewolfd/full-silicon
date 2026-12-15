@@ -4,59 +4,60 @@
   "status": "VERIFIED_CANARY_AND_BRIDGE_AXIOM7_GATE",
   "lean_version": "4.36.0",
   "pure_init_zero_mathlib": true,
-  "workspace_dir": "scratch/thm_5_bw16_half2_nat",
+  "workspace_dir": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2",
+  "archived_provenance_note": "Originally built and audited in an isolated pre-archival build workspace before archival into research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/; all build, RSS, and nanoda metrics below are preserved verbatim.",
   "zero_edits_outside_scratch": true,
   "production_modules": [
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CertKernelNat.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CertKernelNat.lean",
       "lines": 1466
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridge.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2NatBridge.lean",
       "lines": 1163
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeKron.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2NatBridgeKron.lean",
       "lines": 908
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeBody.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2NatBridgeBody.lean",
       "lines": 2423
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeBase.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2NatBridgeBase.lean",
       "lines": 3604
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeFinal.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2NatBridgeFinal.lean",
       "lines": 975
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatSliceDefs.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2NatSliceDefs.lean",
       "lines": 240
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatSlices.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2NatSlices.lean",
       "lines": 281
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CanaryData.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CanaryData.lean",
       "lines": 1060
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2Canary192Nat.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Canary192Nat.lean",
       "lines": 241
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2Canary235Nat.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2Canary235Nat.lean",
       "lines": 241
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CertCanaryNat.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CertCanaryNat.lean",
       "lines": 7
     },
     {
-      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CanaryVerified.lean",
+      "file": "research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CanaryVerified.lean",
       "lines": 34
     }
   ],

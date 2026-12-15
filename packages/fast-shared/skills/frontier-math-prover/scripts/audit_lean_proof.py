@@ -47,10 +47,105 @@ WARNING_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("trivial_rfl", re.compile(r"(?m)^\s*(?:theorem|lemma)\s+\S+[^:\n]*:[^:=]*:=\s*(?:rfl|by\s+rfl)\s*$"), "Trivial `rfl` proof (check for tautological definition)"),
 ]
 
+LEAN_IDENT_RE = r"(?:«[^»]+»|[^\s()\[\]{}⟨⟩,:;=@#\"«»])+"
+
+# Same-line attribute blocks (`@[simp] theorem foo ...`) precede the declaration; they are
+# matched but excluded from the `decl` group so signatures compare without attributes.
+ATTR_PREFIX_RE = r"(?:@\[[^\]\n]*\][ \t]*)*"
+
 DECL_START_RE = re.compile(
-    r"(?m)^[ \t]*(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*"
-    r"(theorem|lemma|def|abbrev|structure|class|inductive)\s+([A-Za-z0-9_'.]+)"
+    rf"(?m)^[ \t]*{ATTR_PREFIX_RE}"
+    r"(?P<decl>(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*"
+    r"(?P<kind>theorem|lemma|def|abbrev|structure|class|inductive)\s+"
+    rf"(?P<name>{LEAN_IDENT_RE}))"
 )
+
+SCOPE_CMD_RE = re.compile(
+    rf"(?m)^[ \t]*(namespace|section|mutual|end)\b(?:[ \t]+({LEAN_IDENT_RE}))?"
+)
+
+_IDENT_DELIMS = set("()[]{}⟨⟩,:;=@#\"«»")
+
+
+def _is_lean_ident_char(ch: str) -> bool:
+    return bool(ch) and not ch.isspace() and ch not in _IDENT_DELIMS
+
+
+def _apply_scope_cmd(
+    stack: list[tuple[str, list[str] | None]], kind: str, arg: str | None
+) -> None:
+    """Update active Lean 4 `namespace`/`section`/`mutual` scope stack."""
+    if kind == "namespace" and arg:
+        parts = [p for p in arg.split(".") if p]
+        if parts:
+            stack.append(("namespace", parts))
+    elif kind == "section":
+        parts = [p for p in arg.split(".") if p] if arg else None
+        stack.append(("section", parts))
+    elif kind == "mutual":
+        stack.append(("mutual", None))
+    elif kind == "end":
+        if not stack:
+            return
+        if not arg:
+            stack.pop()
+            return
+        end_parts = [p for p in arg.split(".") if p]
+        # Lean 4 allows `namespace A.B ... end B ... end A` or `end A.B`, and `section S ... end S`.
+        while end_parts and stack:
+            top_kind, top_parts = stack[-1]
+            if top_kind == "section":
+                if top_parts == end_parts:
+                    stack.pop()
+                    end_parts = []
+                elif top_parts is None:
+                    stack.pop()
+                else:
+                    # Unmatched section name; stop popping to avoid corrupting outer namespaces.
+                    break
+            elif top_kind == "namespace" and top_parts:
+                if len(end_parts) >= len(top_parts) and end_parts[-len(top_parts):] == top_parts:
+                    stack.pop()
+                    end_parts = end_parts[:-len(top_parts)]
+                elif len(top_parts) > len(end_parts) and top_parts[-len(end_parts):] == end_parts:
+                    stack[-1] = ("namespace", top_parts[:-len(end_parts)])
+                    end_parts = []
+                else:
+                    break
+            else:
+                stack.pop()
+
+
+def _active_namespace(stack: list[tuple[str, list[str] | None]]) -> str:
+    parts: list[str] = []
+    for kind, val in stack:
+        if kind == "namespace" and val:
+            parts.extend(val)
+    return ".".join(parts)
+
+
+def _qualify_name(ns: str, short_name: str) -> str:
+    if short_name.startswith("_root_."):
+        return short_name[len("_root_."):]
+    if ns:
+        return f"{ns}.{short_name}"
+    return short_name
+
+
+def _attr_block_start(clean: str, decl_start: int) -> int:
+    """Walk backwards over immediately preceding `@[...]` attribute lines."""
+    pos = decl_start
+    while pos > 0:
+        prev_nl = clean.rfind("\n", 0, pos - 1)
+        line_start = 0 if prev_nl == -1 else prev_nl + 1
+        line = clean[line_start:pos].strip()
+        if not line:
+            break
+        if line.startswith("@[") and line.endswith("]"):
+            pos = line_start
+        else:
+            break
+    return pos
 
 
 def strip_lean_comments(src: str, preserve_strings: bool = True) -> str:
@@ -125,21 +220,157 @@ def strip_lean_comments(src: str, preserve_strings: bool = True) -> str:
     return "".join(out)
 
 
+def _is_eq_compiler_bar(chunk: str, j: int) -> bool:
+    """Return True if `chunk[j] == '|'` opens an equation-compiler pattern clause (`| pat => ...`),
+    as opposed to Mathlib absolute-value notation (`|a - b| ≤ ... := ...`) or `||`/`|>`/`<|`.
+    """
+    if chunk[j] != "|":
+        return False
+    if j > 0 and chunk[j - 1] in "|<":
+        return False
+    if j + 1 < len(chunk) and chunk[j + 1] in "|>":
+        return False
+    # Equation-compiler clauses begin at the start of a line (only horizontal whitespace since `\n`).
+    line_start = chunk.rfind("\n", 0, j)
+    if line_start < 0 or chunk[line_start + 1 : j].strip():
+        return False
+    # Look ahead at nesting depth 0: an equation-compiler branch hits `=>` before `:=` or a closing `|`.
+    d = 0
+    k = j + 1
+    while k < len(chunk):
+        ch = chunk[k]
+        if ch in "([{":
+            d += 1
+        elif ch in ")]}":
+            d = max(0, d - 1)
+        elif d == 0:
+            if chunk[k : k + 2] == "=>":
+                return True
+            if chunk[k : k + 2] == ":=":
+                return False
+            if ch == "|" and not (k + 1 < len(chunk) and chunk[k + 1] in "|>") and not (k > 0 and chunk[k - 1] in "|<"):
+                return False
+        k += 1
+    return False
+
+
+def _outer_hyp_prefix_end(ret_type: str) -> int:
+    """Return the index in `ret_type` just after outer top-level `∀ ...,` / `H →` prefixes,
+    stopping before existential (`∃`), conjunction (`∧`), or nested quantifier conclusions so
+    `→` inside binder types (`∀ x : A → B, ...`, `∃ k : Fin 16 → ℝ, ...`) is never split.
+    """
+    n = len(ret_type)
+    pos = 0
+
+    def _kw_at(idx: int, kw: str) -> bool:
+        end = idx + len(kw)
+        if ret_type[idx:end] != kw:
+            return False
+        if idx > 0 and _is_lean_ident_char(ret_type[idx - 1]):
+            return False
+        if end < n and _is_lean_ident_char(ret_type[end]):
+            return False
+        return True
+
+    while pos < n:
+        scan = pos
+        while scan < n and ret_type[scan].isspace():
+            scan += 1
+        if scan >= n:
+            break
+
+        # Unparenthesized existential is the conclusion itself — replace the whole thing.
+        if ret_type[scan] == "∃" or _kw_at(scan, "Exists"):
+            break
+
+        # Outer universal quantifier `∀ ... ,` or `forall ... ,`
+        if ret_type[scan] == "∀" or _kw_at(scan, "forall"):
+            k = scan + (1 if ret_type[scan] == "∀" else 6)
+            depth = 0
+            comma_at = None
+            while k < n:
+                ch = ret_type[k]
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth = max(0, depth - 1)
+                elif depth == 0 and ch == ",":
+                    comma_at = k
+                    break
+                k += 1
+            if comma_at is None:
+                break
+            pos = comma_at + 1
+            continue
+
+        # Otherwise scan at depth 0 for a top-level implication arrow `→` / `->`.
+        # Stop if we hit an unparenthesized quantifier/lambda mid-expression (e.g. `P ∧ ∀ x : A → B, Q x`),
+        # since any subsequent `→` belongs inside that inner binder rather than an outer hypothesis.
+        depth = 0
+        k = scan
+        arrow_end = None
+        while k < n:
+            ch = ret_type[k]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if ch in ("∀", "∃", "λ") or _kw_at(k, "forall") or _kw_at(k, "Exists") or _kw_at(k, "fun"):
+                    break
+                if ch == "→":
+                    arrow_end = k + 1
+                    break
+                if ret_type[k : k + 2] == "->":
+                    arrow_end = k + 2
+                    break
+            k += 1
+        if arrow_end is not None:
+            pos = arrow_end
+            continue
+        break
+
+    return pos
+
+
 def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
-    """Extract top-level declarations and their normalized signatures up to `:=` or `where`."""
+    """Extract top-level declarations and their normalized signatures up to `:=` or `where`.
+
+    Keys are namespace-qualified declaration names (e.g. `Foo.Bar.thm`), while each
+    entry records both `short_name` and `qualified_name` (plus `namespace` and
+    `is_private`).
+    """
     matches = list(DECL_START_RE.finditer(code_no_comments))
+    scope_cmds = list(SCOPE_CMD_RE.finditer(code_no_comments))
     decls: dict[str, dict[str, object]] = {}
 
+    scope_stack: list[tuple[str, list[str] | None]] = []
+    scope_idx = 0
+
     for idx, m in enumerate(matches):
-        kind = m.group(1)
-        name = m.group(2)
-        start = m.start()
+        start = m.start("decl")
+        while scope_idx < len(scope_cmds) and scope_cmds[scope_idx].start() < start:
+            sc = scope_cmds[scope_idx]
+            _apply_scope_cmd(scope_stack, sc.group(1), sc.group(2))
+            scope_idx += 1
+
+        kind = m.group("kind")
+        short_name = m.group("name")
+        active_ns = _active_namespace(scope_stack)
+        qualified_name = _qualify_name(active_ns, short_name)
+        header_prefix = code_no_comments[start : m.start("kind")]
+        is_private = bool(re.search(r"\bprivate\b", header_prefix))
+
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code_no_comments)
         chunk = code_no_comments[start:end]
 
-        # Locate top-level `:=` or `where` delimiter outside (), [], {}
+        # Locate top-level `:=` or `where` delimiter outside (), [], {},
+        # skipping `:=` belonging to local `let`/`letI`/`have`/`haveI` bindings
+        # inside the return type (after the declaration's top-level `:`).
         sig_end = None
         depth = 0
+        seen_top_colon = False
+        pending_local_assign = 0
         j = m.end() - start
         while j < len(chunk):
             c = chunk[j]
@@ -149,21 +380,53 @@ def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
                 depth = max(0, depth - 1)
             elif depth == 0:
                 if chunk[j:j + 2] == ":=":
+                    if pending_local_assign > 0:
+                        pending_local_assign -= 1
+                        j += 2
+                        continue
                     sig_end = j
                     break
+                if c == ":" and (j + 1 >= len(chunk) or chunk[j + 1] != "="):
+                    seen_top_colon = True
+                if seen_top_colon and pending_local_assign == 0 and _is_eq_compiler_bar(chunk, j):
+                    sig_end = j
+                    break
+                if seen_top_colon and (j == 0 or not _is_lean_ident_char(chunk[j - 1])):
+                    for kw in ("letI", "let", "haveI", "have"):
+                        kw_len = len(kw)
+                        if chunk[j:j + kw_len] == kw and (
+                            j + kw_len == len(chunk) or not _is_lean_ident_char(chunk[j + kw_len])
+                        ):
+                            pending_local_assign += 1
+                            j += kw_len
+                            break
+                    else:
+                        if chunk[j:j + 5] == "where" and (j == 0 or chunk[j - 1].isspace()) and (
+                            j + 5 == len(chunk) or chunk[j + 5].isspace()
+                        ) and pending_local_assign == 0:
+                            sig_end = j
+                            break
+                        j += 1
+                        continue
+                    continue
                 if chunk[j:j + 5] == "where" and (j == 0 or chunk[j - 1].isspace()) and (
                     j + 5 == len(chunk) or chunk[j + 5].isspace()
-                ):
+                ) and pending_local_assign == 0:
                     sig_end = j
                     break
             j += 1
 
         raw_sig = chunk[:sig_end] if sig_end is not None else chunk
         norm_sig = re.sub(r"\s+", " ", raw_sig).strip()
-        decls[name] = {
+        decls[qualified_name] = {
             "kind": kind,
-            "name": name,
+            "name": qualified_name,
+            "short_name": short_name,
+            "qualified_name": qualified_name,
+            "namespace": active_ns,
+            "is_private": is_private,
             "start": start,
+            "line_start": m.start(),
             "end": end,
             "sig_end_abs": start + sig_end if sig_end is not None else None,
             "raw_sig": raw_sig,
@@ -171,6 +434,36 @@ def find_decl_spans(code_no_comments: str) -> dict[str, dict[str, object]]:
             "line": code_no_comments.count("\n", 0, start) + 1,
         }
     return decls
+
+
+def resolve_decl_name(decls: dict[str, dict[str, object]], query: str) -> str:
+    """Resolve a user-supplied short or namespace-qualified theorem name uniquely."""
+    norm_q = query[len("_root_."):] if query.startswith("_root_.") else query
+    if norm_q in decls:
+        return norm_q
+
+    short_matches = [
+        qname for qname, info in decls.items() if info.get("short_name") == norm_q
+    ]
+    if len(short_matches) == 1:
+        return short_matches[0]
+    if len(short_matches) > 1:
+        raise ValueError(
+            f"Ambiguous theorem name `{query}` matches multiple declarations: "
+            f"{', '.join(short_matches)}; pass a namespace-qualified name."
+        )
+
+    suffix = f".{norm_q}"
+    suffix_matches = [qname for qname in decls if qname.endswith(suffix)]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    if len(suffix_matches) > 1:
+        raise ValueError(
+            f"Ambiguous theorem name `{query}` matches multiple declarations: "
+            f"{', '.join(suffix_matches)}; pass a fully qualified name."
+        )
+
+    raise KeyError(f"Theorem `{query}` not found in file")
 
 
 def scan_forbidden(code_masked: str) -> tuple[list[str], list[str]]:
@@ -198,18 +491,48 @@ def compare_signatures(
     errors: list[str] = []
 
     names_to_check = target_theorems if target_theorems else list(spec_decls.keys())
-    for name in names_to_check:
-        if name not in spec_decls:
-            errors.append(f"[FAIL:spec_missing] Target `{name}` not found in spec file")
+    for query in names_to_check:
+        try:
+            spec_key = resolve_decl_name(spec_decls, query)
+        except KeyError:
+            bare_short = query.rsplit(".", 1)[-1]
+            if bare_short in spec_decls and not str(spec_decls[bare_short].get("namespace", "")):
+                spec_key = bare_short
+            else:
+                errors.append(f"[FAIL:spec_missing] Target `{query}` not found in spec file")
+                continue
+        except ValueError as exc:
+            errors.append(f"[FAIL:spec_ambiguous] {exc}")
             continue
-        if name not in cand_decls:
-            errors.append(f"[FAIL:missing_decl] Required declaration `{name}` missing in candidate")
-            continue
-        if spec_decls[name]["norm_sig"] != cand_decls[name]["norm_sig"]:
+
+        if spec_key in cand_decls:
+            cand_key = spec_key
+        else:
+            try:
+                cand_key = resolve_decl_name(cand_decls, query)
+            except KeyError:
+                errors.append(
+                    f"[FAIL:missing_decl] Required declaration `{spec_key}` missing in candidate"
+                )
+                continue
+            except ValueError as exc:
+                errors.append(f"[FAIL:cand_ambiguous] {exc}")
+                continue
+            spec_ns = str(spec_decls[spec_key].get("namespace", ""))
+            cand_ns = str(cand_decls[cand_key].get("namespace", ""))
+            if spec_ns and cand_ns != spec_ns:
+                errors.append(
+                    f"[FAIL:namespace_drift] `{query}` namespace changed!\n"
+                    f"  Spec:      {spec_key}\n"
+                    f"  Candidate: {cand_key}"
+                )
+                continue
+
+        if spec_decls[spec_key]["norm_sig"] != cand_decls[cand_key]["norm_sig"]:
             errors.append(
-                f"[FAIL:signature_drift] `{name}` signature changed!\n"
-                f"  Spec:      {spec_decls[name]['norm_sig']}\n"
-                f"  Candidate: {cand_decls[name]['norm_sig']}"
+                f"[FAIL:signature_drift] `{spec_key}` signature changed!\n"
+                f"  Spec:      {spec_decls[spec_key]['norm_sig']}\n"
+                f"  Candidate: {cand_decls[cand_key]['norm_sig']}"
             )
     return errors
 
@@ -222,13 +545,15 @@ def build_vacuity_probe(src: str, theorem_name: str) -> str:
     """
     clean = strip_lean_comments(src)
     decls = find_decl_spans(clean)
-    if theorem_name not in decls:
-        raise ValueError(f"Theorem `{theorem_name}` not found in file")
+    try:
+        resolved = resolve_decl_name(decls, theorem_name)
+    except KeyError:
+        raise ValueError(f"Theorem `{theorem_name}` not found in file") from None
 
-    info = decls[theorem_name]
+    info = decls[resolved]
     sig_end_abs = info["sig_end_abs"]
     if sig_end_abs is None:
-        raise ValueError(f"Could not locate `:=` for `{theorem_name}`")
+        raise ValueError(f"Could not locate `:=` for `{resolved}`")
 
     start = int(info["start"])
     sig = clean[start:int(sig_end_abs)]
@@ -249,46 +574,95 @@ def build_vacuity_probe(src: str, theorem_name: str) -> str:
         i += 1
 
     if colon_pos is None:
-        raise ValueError(f"Could not locate top-level return-type `:` for `{theorem_name}`")
+        raise ValueError(f"Could not locate top-level return-type `:` for `{resolved}`")
 
-    # Preserve outer top-level `∀ ...,` and `H →` prefixes so `intro` tactics still elaborate
+    # Preserve outer top-level `∀ ...,` and `H →` prefixes so `intro` tactics still elaborate,
+    # without splitting arrows inside nested binder types (`∀ x : A → B, ...`, `∃ k : Fin 16 → ℝ, ...`)
+    # or inside conjunction conclusions (`P ∧ ∀ x : A → B, Q x`).
     ret_type = sig[colon_pos + 1 :]
-    replace_offset = 0
-    depth = 0
-    k = 0
-    while k < len(ret_type):
-        c = ret_type[k]
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            if c == "→":
-                replace_offset = k + 1
-            elif ret_type[k : k + 2] == "->":
-                replace_offset = k + 2
-                k += 1
-            elif c == "," and re.search(r"(?:∀|\bforall\b)", ret_type[replace_offset:k]):
-                replace_offset = k + 1
-        k += 1
+    replace_offset = _outer_hyp_prefix_end(ret_type)
 
     new_sig = sig[: colon_pos + 1] + ret_type[:replace_offset] + " _AuditVacQ "
+    # insert the opaque before any same-line (`@[simp] theorem`) or preceding-line attributes
+    insert_at = _attr_block_start(clean, int(info["line_start"]))
     probe_header = "opaque _AuditVacQ : Prop\n"
-    rewritten = clean[:start] + probe_header + new_sig + clean[int(sig_end_abs):]
+    # Truncate after the target declaration: later declarations that use the target would
+    # otherwise fail to elaborate against the opaque conclusion, and that unrelated failure
+    # would be misread as "probe rejected" (a false non-vacuity pass).
+    rewritten = (
+        clean[:insert_at]
+        + probe_header
+        + clean[insert_at:start]
+        + new_sig
+        + clean[int(sig_end_abs) : int(info["end"])]
+    )
     return rewritten
 
 
-def run_lean_file(lean_path: Path, lake_dir: Path | None) -> tuple[int, str]:
-    if lake_dir is not None and shutil.which("lake"):
-        cmd = ["lake", "env", "lean", str(lean_path)]
-        cwd = str(lake_dir)
-    elif shutil.which("lean"):
-        cmd = ["lean", str(lean_path)]
-        cwd = str(lake_dir) if lake_dir else None
-    else:
-        return 127, "Neither `lake` nor `lean` found on PATH."
+def _find_lean_tool(tool: str) -> str | None:
+    found = shutil.which(tool)
+    if found:
+        return found
+    elan_bin = Path.home() / ".elan" / "bin" / tool
+    if elan_bin.is_file() and os.access(elan_bin, os.X_OK):
+        return str(elan_bin)
+    return None
 
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+def _resolve_lake_dir(lean_path: Path, lake_dir: Path | None) -> Path | None:
+    if lake_dir is not None:
+        return lake_dir
+    for parent in [lean_path.parent, *lean_path.parent.parents]:
+        if (parent / "lakefile.toml").is_file() or (parent / "lakefile.lean").is_file():
+            return parent
+    return None
+
+
+def _has_lean_toolchain_in_ancestors(start_dir: Path) -> bool:
+    for parent in [start_dir, *start_dir.parents]:
+        if (parent / "lean-toolchain").is_file():
+            return True
+    return False
+
+
+def _fallback_elan_toolchain(elan_bin: str | None) -> str | None:
+    if not elan_bin:
+        return None
+    proc = subprocess.run([elan_bin, "toolchain", "list"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    for ln in lines:
+        if "(default)" in ln:
+            return None  # User already has a default toolchain configured.
+    if not lines:
+        return None
+    return lines[0].split()[0]
+
+
+def run_lean_file(lean_path: Path, lake_dir: Path | None) -> tuple[int, str]:
+    eff_lake_dir = _resolve_lake_dir(lean_path, lake_dir)
+    lake_bin = _find_lean_tool("lake")
+    lean_bin = _find_lean_tool("lean")
+    if eff_lake_dir is not None and lake_bin:
+        cmd = [lake_bin, "env", "lean", str(lean_path)]
+        cwd = str(eff_lake_dir)
+    elif lean_bin:
+        cmd = [lean_bin, str(lean_path)]
+        cwd = str(eff_lake_dir) if eff_lake_dir else str(lean_path.parent)
+    else:
+        return 127, "Neither `lake` nor `lean` found on PATH or in `$HOME/.elan/bin`."
+
+    env = os.environ.copy()
+    elan_dir = str(Path.home() / ".elan" / "bin")
+    if elan_dir not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = elan_dir + os.pathsep + env.get("PATH", "")
+    if "ELAN_TOOLCHAIN" not in env and not _has_lean_toolchain_in_ancestors(Path(cwd)):
+        fallback_tc = _fallback_elan_toolchain(_find_lean_tool("elan"))
+        if fallback_tc:
+            env["ELAN_TOOLCHAIN"] = fallback_tc
+
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
     combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     return proc.returncode, combined.strip()
 
@@ -300,13 +674,25 @@ def run_axiom_check(
     src = cand_path.read_text(encoding="utf-8")
     clean = strip_lean_comments(src)
     decls = find_decl_spans(clean)
-    targets = theorems if theorems else [
-        n for n, d in decls.items() if d["kind"] in ("theorem", "lemma")
-    ]
+    if theorems:
+        targets: list[str] = []
+        for t in theorems:
+            try:
+                targets.append(resolve_decl_name(decls, t))
+            except (KeyError, ValueError) as exc:
+                errors.append(f"[FAIL:unknown_theorem] {exc}")
+        if errors:
+            return errors
+    else:
+        targets = [
+            qname
+            for qname, d in decls.items()
+            if d["kind"] in ("theorem", "lemma")
+        ]
     if not targets:
         return ["[FAIL:no_theorems] No theorem/lemma declarations found for #print axioms check"]
 
-    print_lines = "\n".join(f"#print axioms {t}" for t in targets)
+    print_lines = "\n".join(f"#print axioms _root_.{t}" for t in targets)
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".lean", dir=str(cand_path.parent), delete=False, encoding="utf-8"
     ) as tf:
@@ -366,7 +752,13 @@ def main() -> int:
     parser.add_argument(
         "--vacuity-check",
         action="store_true",
-        help="With --run-lean and --theorem, compile the opaque-conclusion probe and fail if it succeeds.",
+        help="With --run-lean, compile the opaque-conclusion probe for --vacuity-theorem (or --theorem) and fail if it succeeds.",
+    )
+    parser.add_argument(
+        "--vacuity-theorem",
+        action="append",
+        dest="vacuity_theorems",
+        help="Target theorem(s) for --vacuity-check only (repeatable), without restricting --spec or #print axioms coverage.",
     )
     parser.add_argument(
         "--lake-dir",
@@ -419,9 +811,9 @@ def main() -> int:
     if args.run_lean:
         errors.extend(run_axiom_check(args.candidate, args.theorems or [], args.lake_dir))
         if args.vacuity_check:
-            targets = args.theorems or []
+            targets = args.vacuity_theorems or args.theorems or []
             if not targets:
-                warnings.append("[WARN:vacuity_skipped] Pass --theorem <Name> to run --vacuity-check")
+                warnings.append("[WARN:vacuity_skipped] Pass --vacuity-theorem or --theorem <Name> to run --vacuity-check")
             for t in targets:
                 try:
                     probe = build_vacuity_probe(src, t)

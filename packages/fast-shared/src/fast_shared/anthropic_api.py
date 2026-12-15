@@ -26,11 +26,16 @@ import time
 from typing import Any, Callable, Literal
 import uuid
 
+from fast_shared.cache_usage import WRITE_FIELDS, cache_count
 from fast_shared.embeddings import accepts_kwarg
+from fast_shared.serving_options import GENERATION_FAILURES, StopBuffer, apply_stop_sequences as _apply_stop_sequences
 from fast_shared.server import (
     DEFAULT_MAX_BODY_BYTES,
     JsonHTTPHandler,
     _gen_kwargs,
+    _filter_supported_kwargs,
+    _preflight_generation,
+    _requested_options,
     _resolve_route_target,
     clear_mlx_arena,
     get_engine_lock,
@@ -155,16 +160,6 @@ def canonicalize_json_value(
     t = type(node)
     if t is str or t is int or t is float or t is bool or node is None:
         return node
-    if t is dict:
-        keys = sorted(node.keys()) if all(type(k) is str for k in node) else sorted(node.keys(), key=str)
-        return {
-            (k if type(k) is str else str(k)): canonicalize_json_value(
-                node[k],
-                sort_schema_sets=sort_schema_sets,
-                _parent_key=(k if type(k) is str else str(k)),
-            )
-            for k in keys
-        }
     if t is list:
         items = [
             canonicalize_json_value(item, sort_schema_sets=sort_schema_sets, _parent_key=None)
@@ -179,7 +174,9 @@ def canonicalize_json_value(
                     key=lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":")),
                 )
         return items
-    if isinstance(node, Mapping):
+    if t is dict or isinstance(node, Mapping):
+        # Sort once even for mixed key types. Reuse the normalized key
+        # when choosing how to canonicalize the value.
         out: dict[str, Any] = {}
         for k in sorted(node.keys(), key=str):
             ks = str(k)
@@ -489,6 +486,8 @@ class TranslatedAnthropicRequest:
     canonical_prefix_hash: str
     metadata: dict[str, Any] | None = None
     message_end_offsets: tuple[int, ...] = ()
+    explicit_controls: frozenset[str] = frozenset()
+    reasoning_effort: str | None = None
 
     def to_openai_request(self) -> dict[str, Any]:
         """Build an OpenAI-compatible chat request dict suitable for `OpenAIChatAdapter`."""
@@ -496,11 +495,20 @@ class TranslatedAnthropicRequest:
             "model": self.model,
             "messages": list(self.messages),
             "max_tokens": self.max_tokens,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
             "stream": self.stream,
-            "enable_thinking": self.enable_thinking,
         }
+        if "temperature" in self.explicit_controls:
+            req["temperature"] = self.temperature
+        if "top_p" in self.explicit_controls:
+            req["top_p"] = self.top_p
+        if self.top_k is not None:
+            req["top_k"] = self.top_k
+        if self.reasoning_effort is not None:
+            req["reasoning_effort"] = self.reasoning_effort
+        if "thinking" in self.explicit_controls:
+            req["enable_thinking"] = self.enable_thinking
+        if self.tool_choice is not None:
+            req["tool_choice"] = self.tool_choice
         if self.thinking_budget_tokens is not None:
             req["thinking_budget_tokens"] = self.thinking_budget_tokens
         if self.tools:
@@ -714,6 +722,8 @@ def translate_anthropic_request(
             raise AnthropicAPIError(400, "`thinking` must be an object")
         ttype = raw_thinking.get("type")
         if ttype == "disabled":
+            if raw_thinking.get("budget_tokens") is not None:
+                raise AnthropicAPIError(400, "Disabled thinking cannot have a token budget")
             enable_thinking = False
             thinking_budget_tokens = None
         elif ttype == "enabled":
@@ -776,6 +786,7 @@ def translate_anthropic_request(
             tool_choice = "required"
         elif tctype == "none":
             tool_choice = "none"
+            canon_tools = None
         elif tctype == "tool":
             tname = raw_tc.get("name")
             if not isinstance(tname, str) or not tname.strip():
@@ -791,6 +802,9 @@ def translate_anthropic_request(
 
     # json_schema / response_format / output_config
     json_schema, response_format = _extract_anthropic_json_schema(req)
+    effort = (req.get("output_config") or {}).get("effort")
+    if stop_sequences and json_schema is not None:
+        raise AnthropicAPIError(400, "Text stop sequences could break the requested JSON schema")
     if canon_tools and json_schema is not None:
         raise AnthropicAPIError(400, "Cannot combine `tools` with `output_config`/`response_format`/`json_schema`")
 
@@ -1048,6 +1062,8 @@ def translate_anthropic_request(
         canonical_prefix_hash=prefix_hash,
         metadata=metadata,
         message_end_offsets=tuple(message_end_offsets),
+        explicit_controls=frozenset(k for k in ("temperature", "top_p", "thinking") if req.get(k) is not None),
+        reasoning_effort=effort,
     )
 
 
@@ -1097,15 +1113,15 @@ def map_stop_reason(
     matched_stop_sequence: str | None = None,
 ) -> tuple[str, str | None]:
     """Map internal / OpenAI `finish_reason` to Anthropic `(stop_reason, stop_sequence)`."""
+    norm = (finish_reason or "stop").strip().lower()
+    if norm in GENERATION_FAILURES:
+        raise AnthropicAPIError(500, f"Generation failed ({norm})", error_type="api_error")
     if matched_stop_sequence is not None:
         return "stop_sequence", matched_stop_sequence
-    if has_tool_use:
-        return "tool_use", None
-    norm = (finish_reason or "stop").strip().lower()
-    if norm in ("tool_calls", "tool_use", "function_call"):
-        return "tool_use", None
     if norm in ("length", "max_tokens"):
         return "max_tokens", None
+    if has_tool_use or norm in ("tool_calls", "tool_use", "function_call"):
+        return "tool_use", None
     if norm in ("stop_sequence",):
         return "stop_sequence", matched_stop_sequence
     if norm in ("content_filter", "refusal"):
@@ -1113,36 +1129,9 @@ def map_stop_reason(
     return "end_turn", None
 
 
-def _apply_stop_sequences(text: str, stop_sequences: Sequence[str]) -> tuple[str, str | None]:
-    """Truncate `text` at the earliest matched stop sequence, returning `(trimmed, matched)`."""
-    if not text or not stop_sequences:
-        return text, None
-    best_pos: int | None = None
-    best_seq: str | None = None
-    for seq in stop_sequences:
-        if not seq:
-            continue
-        pos = text.find(seq)
-        if pos != -1 and (best_pos is None or pos < best_pos or (pos == best_pos and len(seq) > len(best_seq or ""))):
-            best_pos = pos
-            best_seq = seq
-    if best_pos is None:
-        return text, None
-    return text[:best_pos], best_seq
-
-
 def _extract_cache_and_perf_metrics(item: Any, stats: Mapping[str, Any] | None) -> dict[str, Any]:
     """Extract cache read/write token counts and prefill throughput from engine item/stats."""
     st = stats or {}
-
-    def _first_int(*vals: Any) -> int:
-        for v in vals:
-            if v is not None and not isinstance(v, bool):
-                try:
-                    return max(0, int(v))
-                except (TypeError, ValueError):
-                    continue
-        return 0
 
     def _first_float(*vals: Any) -> float | None:
         for v in vals:
@@ -1155,22 +1144,12 @@ def _extract_cache_and_perf_metrics(item: Any, stats: Mapping[str, Any] | None) 
                     continue
         return None
 
-    cache_read = _first_int(
-        getattr(item, "cache_read_input_tokens", None),
-        getattr(item, "cached_tokens", None),
-        getattr(item, "prefix_reused_tokens", None),
-        st.get("cache_read_input_tokens"),
-        st.get("cached_tokens"),
-        st.get("prefix_reused_tokens"),
-        st.get("reused_tokens"),
-    )
-    cache_create = _first_int(
-        getattr(item, "cache_creation_input_tokens", None),
-        getattr(item, "prefix_written_tokens", None),
-        st.get("cache_creation_input_tokens"),
-        st.get("prefix_written_tokens"),
-        st.get("cache_creation_tokens"),
-    )
+    cache_read = cache_count(item)
+    if cache_read is None:
+        cache_read = cache_count(st) or 0
+    cache_create = cache_count(item, WRITE_FIELDS)
+    if cache_create is None:
+        cache_create = cache_count(st, WRITE_FIELDS) or 0
     prefill_tok_s = _first_float(
         getattr(item, "prefill_tok_s", None),
         getattr(item, "prompt_tps", None),
@@ -1307,8 +1286,8 @@ def _extract_stream_chunk_fields(raw_chunk: Any) -> dict[str, Any]:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: str | None = None
-    cache_read: int | None = None
-    cache_create: int | None = None
+    cache_read = cache_count(raw_chunk)
+    cache_create = cache_count(raw_chunk, WRITE_FIELDS)
     prefill_tok_s: float | None = None
     prefill_ms: float | None = None
 
@@ -1340,14 +1319,6 @@ def _extract_stream_chunk_fields(raw_chunk: Any) -> dict[str, Any]:
             completion_tokens = int(raw_chunk["completion_tokens"])
         if raw_chunk.get("finish_reason") is not None:
             finish_reason = str(raw_chunk["finish_reason"])
-        for k_cr in ("cache_read_input_tokens", "cached_tokens", "prefix_reused_tokens", "reused_tokens"):
-            if raw_chunk.get(k_cr) is not None:
-                cache_read = int(raw_chunk[k_cr])
-                break
-        for k_cc in ("cache_creation_input_tokens", "prefix_written_tokens", "cache_creation_tokens"):
-            if raw_chunk.get(k_cc) is not None:
-                cache_create = int(raw_chunk[k_cc])
-                break
         for k_pt in ("prefill_tok_s", "prompt_tps"):
             if raw_chunk.get(k_pt) is not None:
                 prefill_tok_s = float(raw_chunk[k_pt])
@@ -1372,16 +1343,6 @@ def _extract_stream_chunk_fields(raw_chunk: Any) -> dict[str, Any]:
             completion_tokens = int(raw_chunk.completion_tokens)
         if getattr(raw_chunk, "finish_reason", None) is not None:
             finish_reason = str(raw_chunk.finish_reason)
-        for attr_cr in ("cache_read_input_tokens", "cached_tokens", "prefix_reused_tokens"):
-            v = getattr(raw_chunk, attr_cr, None)
-            if v is not None:
-                cache_read = int(v)
-                break
-        for attr_cc in ("cache_creation_input_tokens", "prefix_written_tokens"):
-            v = getattr(raw_chunk, attr_cc, None)
-            if v is not None:
-                cache_create = int(v)
-                break
         for attr_pt in ("prefill_tok_s", "prompt_tps"):
             v = getattr(raw_chunk, attr_pt, None)
             if v is not None:
@@ -1562,17 +1523,8 @@ def iter_anthropic_sse_events(
     explicit_comp_tokens: int | None = None
     streamed_chunks = 0
     finish_reason = "stop"
-    cache_read = int(
-        st.get("cache_read_input_tokens")
-        or st.get("cached_tokens")
-        or st.get("prefix_reused_tokens")
-        or 0
-    )
-    cache_create = int(
-        st.get("cache_creation_input_tokens")
-        or st.get("prefix_written_tokens")
-        or 0
-    )
+    cache_read = cache_count(st) or 0
+    cache_create = cache_count(st, WRITE_FIELDS) or 0
     prefill_tok_s: float | None = (
         float(st["prefill_tok_s"]) if st.get("prefill_tok_s") is not None else None
     )
@@ -1645,19 +1597,13 @@ def iter_anthropic_sse_events(
         next_block_index: int = 0
         active_tool_stream_idx: int | None = None
         emitted_tool_use = False
-        matched_stop_seq: str | None = None
-
-        # Holdback buffer for incremental stop_sequences detection on text blocks
-        max_stop_len = max((len(s) for s in stop_sequences), default=0)
-        text_pending_buf = ""
+        stop_buffer = StopBuffer(stop_sequences)
 
         def _close_active_block() -> Iterator[tuple[str, dict[str, Any]]]:
-            nonlocal active_kind, active_tool_stream_idx, text_pending_buf
+            nonlocal active_kind, active_tool_stream_idx
             if active_kind is None:
                 return
-            if active_kind == "text" and text_pending_buf:
-                rem = text_pending_buf
-                text_pending_buf = ""
+            if active_kind == "text" and (rem := stop_buffer.flush()):
                 yield (
                     "content_block_delta",
                     {
@@ -1686,9 +1632,9 @@ def iter_anthropic_sse_events(
             if fields["finish_reason"] is not None:
                 finish_reason = str(fields["finish_reason"])
             if fields["cache_read"] is not None:
-                cache_read = int(fields["cache_read"])
+                cache_read = max(cache_read, int(fields["cache_read"]))
             if fields["cache_create"] is not None:
-                cache_create = int(fields["cache_create"])
+                cache_create = max(cache_create, int(fields["cache_create"]))
             if fields["prefill_tok_s"] is not None:
                 prefill_tok_s = float(fields["prefill_tok_s"])
             if fields["prefill_ms"] is not None:
@@ -1737,44 +1683,18 @@ def iter_anthropic_sse_events(
                             "content_block": {"type": "text", "text": ""},
                         },
                     )
-                if max_stop_len > 0:
-                    text_pending_buf += txt
-                    trimmed, found = _apply_stop_sequences(text_pending_buf, stop_sequences)
-                    if found is not None:
-                        matched_stop_seq = found
-                        text_pending_buf = ""
-                        if trimmed:
-                            yield (
-                                "content_block_delta",
-                                {
-                                    "type": "content_block_delta",
-                                    "index": active_block_index,
-                                    "delta": {"type": "text_delta", "text": trimmed},
-                                },
-                            )
-                        break
-                    # Emit prefix guaranteed not to overlap a future stop sequence
-                    holdback = max_stop_len - 1
-                    if len(text_pending_buf) > holdback:
-                        safe_out = text_pending_buf[: len(text_pending_buf) - holdback]
-                        text_pending_buf = text_pending_buf[len(text_pending_buf) - holdback :]
-                        yield (
-                            "content_block_delta",
-                            {
-                                "type": "content_block_delta",
-                                "index": active_block_index,
-                                "delta": {"type": "text_delta", "text": safe_out},
-                            },
-                        )
-                else:
+                safe_out = stop_buffer.feed(txt)
+                if safe_out:
                     yield (
                         "content_block_delta",
                         {
                             "type": "content_block_delta",
                             "index": active_block_index,
-                            "delta": {"type": "text_delta", "text": txt},
+                            "delta": {"type": "text_delta", "text": safe_out},
                         },
                     )
+                if stop_buffer.matched:
+                    break
 
             # 3. Tool calls (supports both full tool-call objects and incremental argument fragments)
             tcs = fields["tool_calls"]
@@ -1857,7 +1777,7 @@ def iter_anthropic_sse_events(
     stop_reason, stop_seq = map_stop_reason(
         finish_reason,
         has_tool_use=emitted_tool_use,
-        matched_stop_sequence=matched_stop_seq,
+        matched_stop_sequence=stop_buffer.matched,
     )
     final_telemetry = compute_wait_saved_telemetry(
         prompt_tokens=prompt_tokens,
@@ -1883,6 +1803,11 @@ def iter_anthropic_sse_events(
         },
         "usage": {"output_tokens": int(eff_out_tokens)},
     }
+    # Some engines only report reuse on their final frame.
+    for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        if final_telemetry[field] != initial_telemetry[field]:
+            msg_delta["usage"][field] = int(final_telemetry[field])
+            msg_delta["usage"]["input_tokens"] = int(final_telemetry["uncached_input_tokens"])
     if include_telemetry_field:
         msg_delta["fast_silicon"] = final_telemetry
     yield ("message_delta", msg_delta)
@@ -2460,6 +2385,13 @@ def dispatch_anthropic_messages(
         except (TypeError, ValueError):
             pass
 
+    if translated.stream and hasattr(engine_or_adapter, "dispatcher") and not getattr(engine, "_delegates_generation", False):
+        target_fn = engine_or_adapter.generate_chat_stream
+    kw = _preflight_generation(target_fn, openai_req, kw)
+    if not is_adapter or (translated.stream and callable(getattr(engine_or_adapter, "generate_chat_stream", None))):
+        kw = _filter_supported_kwargs(target_fn, kw)
+    else:
+        kw.setdefault("_requested_options", _requested_options(openai_req, kw))
     eng_lock = lock if lock is not None else get_engine_lock(engine)
     precomputed_prompt_ids = _pre_pin_disk_sessions(engine_or_adapter, msgs_for_engine, kw, translated)
 
@@ -2931,7 +2863,7 @@ def attach_anthropic_routes(
                     return
                 send_anthropic_json(
                     self,
-                    500,
+                    503 if getattr(exc, "status_code", None) == 503 else 500,
                     build_anthropic_error(str(exc), error_type="api_error"),
                     extra_headers={"anthropic-version": anth_ver},
                 )

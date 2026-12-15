@@ -147,7 +147,9 @@ class _MockBatchResult:
 class _RecordingChatEngine:
     """Pure-CPU deterministic chat + multimodal mock engine tracking batch sizes & kwargs."""
 
+    supported_generation_options = {"temperature", "top_p", "seed", "reasoning_effort", "batch_size"}
     model_name = "mock-chat-v1"
+    batch_model_identity = "stateless-chat-v1"
     default_mode = "gpu"
     ane_available = False
 
@@ -295,6 +297,7 @@ class _MockEmbeddingTokenizer:
 
 
 class _RecordingEmbeddingEngine:
+    batch_model_identity = "stateless-embed-v1"
     model_name = "mock-embed-v1"
     dim = 4
     max_dim = 4
@@ -553,6 +556,106 @@ def test_ollama_api_end_to_end_chat_generate_embed_tools_vision_and_501() -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("reason", ["length", "no_valid_token", "invalid_logits", "loop", "loop_abort", "stop"])
+def test_generation_finish_status_survives_protocol_translation(reason):
+    from fast_shared.anthropic_api import AnthropicAPIError, map_stop_reason
+    from fast_shared.ollama_api import _map_ollama_done_reason
+    from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
+
+    translated = translate_responses_request({"input": "question"}, resolved_model="q")
+    common = dict(response_id="resp_test", created_at=1, model_label="q", translated=translated, store=None)
+    text = '{"code":"ok"}' if reason == "stop" else '{"code":"'
+    payload = {"choices": [{"message": {"content": text}, "finish_reason": reason}]}
+    result = _format_nonstream_response(**common, oai_payload=payload)
+    stream = [{"choices": [{"delta": {"content": text}}]}, {"choices": [{"delta": {}, "finish_reason": reason}]}]
+    events = list(iter_responses_sse_events(**common, chat_sse_events=stream))
+    expected = {"length": "incomplete", "stop": "completed"}.get(reason, "failed")
+    assert events[-1][0] == f"response.{expected}"
+    item_status = "completed" if reason == "stop" else "incomplete"
+    assert next(e["item"] for name, e in events if name == "response.output_item.done")["status"] == item_status
+    for response in (result, events[-1][1]["response"]):
+        assert response["status"] == expected and response["output_text"] == text
+        assert response["output"][0]["status"] == item_status
+        if expected == "failed":
+            assert reason in response["error"]["message"]
+        if reason == "length":
+            assert response["incomplete_details"]["reason"] == "max_output_tokens"
+    assert _map_ollama_done_reason(reason) == reason
+    if expected == "failed":
+        with pytest.raises(AnthropicAPIError, match=reason) as caught:
+            map_stop_reason(reason)
+        assert caught.value.status == 500
+    else:
+        assert map_stop_reason(reason)[0] == ("max_tokens" if reason == "length" else "end_turn")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reason", ["error", "cancelled", "failed", "unknown", None])
+def test_failed_responses_are_readable_but_never_replayed(stream: bool, reason: str | None) -> None:
+    from fast_shared.responses_api import _format_nonstream_response, iter_responses_sse_events, translate_responses_request
+
+    store = ResponseStore()
+    translated = translate_responses_request({"input": "question"}, resolved_model="q", store=store)
+    common = dict(response_id="resp_error", created_at=1, model_label="q", translated=translated, store=store)
+    if stream:
+        events = [{"choices": [{"delta": {"content": "failed partial"}, "finish_reason": reason}]}]
+        list(iter_responses_sse_events(**common, chat_sse_events=events))
+    else:
+        payload = {"choices": [{"message": {"content": "failed partial"}, "finish_reason": reason}]}
+        _format_nonstream_response(**common, oai_payload=payload)
+    response = store.get("resp_error").response
+    assert response["status"] in {"failed", "cancelled"} and response["output_text"] == "failed partial"
+    with pytest.raises(ResponsesAPIError, match="Cannot continue") as caught:
+        translate_responses_request(
+            {"previous_response_id": "resp_error", "input": "continue"}, resolved_model="q", store=store
+        )
+    assert caught.value.status == 400 and caught.value.param == "previous_response_id"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("chunks,stop,expected,text", [
+    ([], None, "failed", ""),
+    ([{"content": "partial"}], None, "failed", "partial"),
+    (["partial"], ".END", "failed", "partial"),
+    (["answer.", "END trailing"], ".END", "completed", "answer"),
+    ([{"content": "partial.END", "finish_reason": "error"}], ".END", "failed", "partial"),
+    (["answer", {"finish_reason": "stop"}], None, "completed", "answer"),
+])
+def test_responses_raw_stream_requires_a_terminal_reason(wrapped, chunks, stop, expected, text):
+    from fast_shared.responses_api import dispatch_responses_request
+    from fast_shared.server import dispatch_chat_completion
+
+    class Engine:
+        def generate_chat_stream(self, messages, **kwargs):
+            yield from chunks
+
+    engine = Engine()
+    target = OpenAIChatAdapter(engine, model_name="test") if wrapped else engine
+    store = ResponseStore()
+    request = {"input": "hello", "stream": True, "stop": stop}
+    status, events, streaming, _ = dispatch_responses_request(target, request, model_name="test", store=store)
+    assert status == 200 and streaming
+    event, payload = list(events)[-1]
+    assert event == f"response.{expected}"
+    rid = payload["response"]["id"]
+    saved = store.get(rid).response
+    assert saved["status"] == expected and saved["output_text"] == text
+    follow_up = {**request, "previous_response_id": rid}
+    if expected == "failed":
+        with pytest.raises(ResponsesAPIError) as caught:
+            dispatch_responses_request(target, follow_up, model_name="test", store=store)
+        assert caught.value.status == 400 and caught.value.param == "previous_response_id"
+    else:
+        _, continuation, _, _ = dispatch_responses_request(target, follow_up, model_name="test", store=store)
+        assert list(continuation)[-1][0] == "response.completed"
+
+    # Chat accepts legacy generators that finish by exhausting the iterator.
+    if not stop and expected == "failed":
+        chat = {"messages": [{"role": "user", "content": "hello"}], "stream": True}
+        _, chat_events, _ = dispatch_chat_completion(target, chat, model_name="test")
+        assert list(chat_events)[-1]["choices"][0]["finish_reason"] == "stop"
+
+
 def test_openai_responses_api_streaming_tools_schema_and_previous_response_id() -> None:
     chat_eng = _RecordingChatEngine(model_name="qwen4")
     adapter = OpenAIChatAdapter(chat_eng, model_name="qwen4", default_whitespace_flexible=None)
@@ -766,6 +869,34 @@ def _poll_until(fn: Any, *, timeout: float = 5.0) -> Any:
         time.sleep(0.02)
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/completions"])
+@pytest.mark.parametrize("width", [1, 2, 4, 8, 16])
+def test_openai_batch_respects_nested_chat_template(tmp_path: Path, endpoint: str, width: int) -> None:
+    engine = _RecordingChatEngine()
+    mgr = BatchManager(chat_engines={"demo": engine}, storage_dir=tmp_path)
+    try:
+        records = []
+        for i in range(width * 2):
+            overrides = {"use_chat_template": True} if i % 2 else {}
+            prompt = f"item {i}"
+            content = ({"messages": [{"role": "user", "content": prompt}]}
+                       if endpoint == "/v1/chat/completions" else {"prompt": prompt})
+            body = {"model": "demo", **content, "extra_body": {"use_chat_template": False}, **overrides}
+            records.append(json.dumps({"custom_id": str(i), "method": "POST", "url": endpoint, "body": body}))
+        source = mgr.file_store.create_file("\n".join(records).encode(), filename="items.jsonl", purpose="batch")
+        job = mgr.create_openai_batch({"input_file_id": source.file_id, "endpoint": endpoint})
+        _poll_until(lambda: job if job.status in {"completed", "failed"} else None)
+        assert job.completed_count == 2 * width and job.failed_count == 0
+        assert len(engine.batch_calls) == 2
+        for call in engine.batch_calls:
+            assert call["batch_size"] == width
+            for prompt in call["prompts"]:
+                text = prompt[0]["content"] if isinstance(prompt, list) else prompt
+                assert call["kw"]["use_chat_template"] is bool(int(text.split()[-1]) % 2)
+    finally:
+        mgr.close()
+
+
 def test_openai_and_anthropic_native_batches_use_true_hardware_batching() -> None:
     chat_eng = _RecordingChatEngine(model_name="gemma4")
     emb_eng = _RecordingEmbeddingEngine(model_name="bge-small")
@@ -844,6 +975,8 @@ def test_openai_and_anthropic_native_batches_use_true_hardware_batching() -> Non
             )
         )
         assert done_batch["status"] == "completed"
+        st, _, raw = _http_call(srv.host, srv.port, "POST", f"/batches/{batch_id}/cancel")
+        assert st == 200 and json.loads(raw)["status"] == "completed"
         assert done_batch["request_counts"] == {"total": 7, "completed": 6, "failed": 1}
         assert done_batch["output_file_id"] is not None
         assert done_batch["error_file_id"] is not None
@@ -990,6 +1123,8 @@ def test_openai_and_anthropic_native_batches_use_true_hardware_batching() -> Non
                 else None
             )
         )
+        st, _, raw = _http_call(srv.host, srv.port, "POST", f"/messages/batches/{abid}/cancel")
+        assert st == 200 and json.loads(raw)["processing_status"] == "ended"
         assert done_ab["request_counts"]["succeeded"] == 4
         assert done_ab["request_counts"]["errored"] == 0
         assert done_ab["results_url"].endswith(f"/v1/messages/batches/{abid}/results")
@@ -1323,6 +1458,36 @@ def test_local_batch_pins_node_and_cleans_input_on_submit_failure(tmp_path: Path
             chunk_payload={}, work_dir=tmp_path, cancel_event=threading.Event(),
         )
     assert not list(tmp_path.glob("fw_chunk_*"))
+
+
+@pytest.mark.parametrize("state,reaping", [("EVICTING", None), ("UNLOADED", 123)])
+@pytest.mark.parametrize("cap,slots,estimate,measured", [(16, 1, 4, 4), (10, None, 4, 8), (10, None, 8, 4)])
+def test_gateway_reserves_capacity_until_exit(state, reaping, cap, slots, estimate, measured):
+    class Manager:
+        def __init__(self, name):
+            self.name = name
+
+        def status(self):
+            if self.name == "next":
+                return {"state": "UNLOADED"}
+            return {"state": state, "reaping_pid": reaping, "active_requests": 0,
+                    "worker_mem": {"phys_footprint_mb": measured * 1024}}
+
+        def evict_now(self, **kwargs):
+            pytest.fail("worker is already stopping")
+
+    coordinator = UmaBudgetCoordinator(max_loaded_models=slots, max_uma_bytes=cap * 1024**3)
+    for name, size in (("previous", estimate), ("next", 5)):
+        coordinator.register(ModelSpec(name, "chat", "demo", "demo:chat", approx_ram_gb=size), Manager(name))
+    with pytest.raises(CapacityExhaustedError):
+        coordinator.prepare_for_spawn("next")
+    if slots is None:
+        with pytest.raises(CapacityExhaustedError):
+            coordinator.ensure_headroom_for_external_gb(5)
+    state, reaping = "UNLOADED", None
+    coordinator.prepare_for_spawn("next")
+    coordinator.release_spawn("next")
+    coordinator.ensure_headroom_for_external_gb(5)
 
 
 def test_unified_gateway_lazy_spawn_uma_lru_swap_and_fast_worker_evict_hook(
@@ -1694,6 +1859,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="stop, top_k"):
+        execute_batch_chunk_file(in_strict, out_strict)
+    assert not out_strict.exists()
+    supported = json.loads(in_strict.read_text(encoding="utf-8"))
+    del supported["gen_kwargs"]["top_k"], supported["gen_kwargs"]["stop"]
+    in_strict.write_text(json.dumps(supported), encoding="utf-8")
     assert execute_batch_chunk_file(in_strict, out_strict) == 0
     strict_res = json.loads(out_strict.read_text(encoding="utf-8"))
     assert strict_res["items"][0]["text"] == "strict:tools=True:max=42"
@@ -1742,7 +1913,7 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
         )
         assert st == 200 and json.loads(raw)["message"]["content"] == "mm-model:mm:1"
 
-        # Strict-signature engine via SubprocessIdleEngineManager with tools + top_k -> zero TypeError!
+        # Refuse unsupported controls, then prove the optional prompt-tool fallback still works.
         st, _, raw = _http_call(
             gw.host,
             gw.port,
@@ -1756,6 +1927,12 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
                 "messages": [{"role": "user", "content": "hello"}],
                 "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
             },
+        )
+        assert st == 400 and "top_k" in json.loads(raw)["error"]["message"]
+        st, _, raw = _http_call(
+            gw.host, gw.port, "POST", "/v1/chat/completions",
+            json_body={"model": "strict-model", "max_tokens": 24, "messages": [{"role": "user", "content": "hello"}],
+                       "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}]},
         )
         assert st == 200
         assert json.loads(raw)["choices"][0]["message"]["content"] == "strict:tools=True:max=24"
@@ -1851,3 +2028,172 @@ def test_blind_review_regressions_security_multimodal_strict_engines_and_real_fa
     )
     res_sub = _sp.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
     assert res_sub.returncode == 0, f"Zero-MLX parent invariant failed: {res_sub.stderr}"
+
+
+@pytest.mark.parametrize("anthropic", [False, True], ids=["openai", "anthropic"])
+def test_cancel_batch_during_generation(anthropic: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    second_chunk = threading.Event()
+    finish_chunk = threading.Event()
+    publishing_output = threading.Event()
+    finish_output = threading.Event()
+
+    class PausedEngine(_RecordingChatEngine):
+        def generate_batch(self, prompts: list[Any], **kw: Any) -> _MockBatchResult:
+            if kw["max_tokens"] == 2:
+                second_chunk.set()
+                assert finish_chunk.wait(timeout=10)
+            return super().generate_batch(prompts, **kw)
+
+    engine = PausedEngine(model_name="gemma4")
+    with UnifiedOpenAIServer(chat_engines={"gemma4": OpenAIChatAdapter(engine, model_name="gemma4")},
+                             embedding_engines={}, port=0, mlx_cache_limit_mb=None,
+                             use_wired_limit=False, include_agx_telemetry=False) as srv:
+        def call(method: str, path: str, body: dict | None = None, status: int = 200) -> Any:
+            code, _, raw = _http_call(srv.host, srv.port, method, path, json_body=body)
+            assert code == status, (method, path, raw)
+            return json.loads(raw)
+
+        prefix = "/messages/batches" if anthropic else "/batches"
+        field = "processing_status" if anthropic else "status"
+        terminal = "ended" if anthropic else "cancelled"
+        items = [{"custom_id": f"row-{n}", "params": {"model": "gemma4", "messages": [
+            {"role": "user", "content": "hello"}], "max_tokens": n}} for n in (1, 2, 3)]
+        assert call("POST", prefix + "/missing/cancel", status=404)["error"]
+        if anthropic:
+            batch = call("POST", prefix, {"requests": items})
+        else:
+            store = srv.httpd.RequestHandlerClass._batch_manager.file_store
+            create_file = store.create_file
+
+            def hold_output(content: bytes, *, filename: str, purpose: str) -> Any:
+                if purpose == "batch_output":
+                    publishing_output.set()
+                    assert finish_output.wait(timeout=10)
+                return create_file(content, filename=filename, purpose=purpose)
+
+            monkeypatch.setattr(store, "create_file", hold_output)
+            endpoint = "/v1/chat/completions"
+            content = "".join(json.dumps({"custom_id": item["custom_id"], "method": "POST",
+                                          "url": endpoint, "body": item["params"]}) + "\n" for item in items)
+            fid = call("POST", "/files", {"content": content})["id"]
+            assert call("GET", f"/files/{fid}")["bytes"] == len(content)
+            assert fid in {f["id"] for f in call("GET", "/files")["data"]}
+            batch = call("POST", prefix, {"input_file_id": fid, "endpoint": endpoint, "completion_window": "24h"})
+        path = prefix + "/" + batch["id"]
+        try:
+            assert second_chunk.wait(timeout=10)
+            assert batch["id"] in {b["id"] for b in call("GET", prefix)["data"]}
+            if anthropic:
+                assert call("GET", path + "/results", status=409)["error"]
+            cancel = call("POST", "/v1" + path + "/cancel")
+            assert cancel[field] == ("canceling" if anthropic else "cancelling")
+            finish_chunk.set()
+            if not anthropic:
+                assert publishing_output.wait(timeout=10)
+                assert call("GET", path)[field] == "cancelling"
+        finally:
+            finish_chunk.set()
+            finish_output.set()
+        _poll_until(lambda: True if call("GET", path)[field] == terminal else None)
+        done = call("POST", path + "/cancel")
+        assert done[field] == terminal
+        if anthropic:
+            code, _, data = _http_call(srv.host, srv.port, "GET", path + "/results")
+            assert code == 200
+            rows = _parse_ndjson(data)
+            assert [(r["custom_id"], r["result"]["type"]) for r in rows] == [
+                ("row-1", "succeeded"), ("row-2", "succeeded"), ("row-3", "canceled")]
+            assert done["request_counts"]["canceled"] == 1
+            assert call("DELETE", path)["type"] == "message_batch_deleted"
+        else:
+            assert done["request_counts"] == {"total": 3, "completed": 2, "failed": 0}
+            code, _, data = _http_call(srv.host, srv.port, "GET", f"/files/{done['output_file_id']}/content")
+            assert code == 200 and [r["custom_id"] for r in _parse_ndjson(data)] == ["row-1", "row-2"]
+            assert call("DELETE", f"/files/{fid}")["deleted"]
+
+
+def test_unversioned_gateway_inference_routes() -> None:
+    engine = _RecordingChatEngine(model_name="gemma4")
+    with UnifiedOpenAIServer(chat_engines={"gemma4": OpenAIChatAdapter(engine, model_name="gemma4")},
+                             embedding_engines={"bge": _RecordingEmbeddingEngine(model_name="bge")},
+                             port=0, mlx_cache_limit_mb=None, use_wired_limit=False,
+                             include_agx_telemetry=False) as srv:
+        def call(method: str, path: str, body: dict | None = None) -> Any:
+            code, _, raw = _http_call(srv.host, srv.port, method, path, json_body=body)
+            assert code == 200, (path, raw)
+            return json.loads(raw)
+
+        chat = {"model": "gemma4", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8}
+        assert call("GET", "/v1/health")["status"] == "ok"
+        assert call("POST", "/chat/completions", chat)["choices"][0]["message"]["content"] == "reply:hello"
+        assert call("POST", "/completions", {"model": "gemma4", "prompt": "hello"})["choices"][0]["text"]
+        assert call("POST", "/embeddings", {"model": "bge", "input": "hello"})["data"][0]["embedding"]
+        assert call("POST", "/messages/count_tokens", chat)["input_tokens"] > 0
+        assert call("POST", "/messages", chat)["content"][0]["text"] == "reply:hello"
+        rid = call("POST", "/responses", {"model": "gemma4", "input": "hello"})["id"]
+        assert call("GET", f"/responses/{rid}")["id"] == rid
+        assert call("DELETE", f"/responses/{rid}")["deleted"]
+        assert call("DELETE", "/sessions/alias-session")["session_id"] == "alias-session"
+
+
+def test_cache_usage_across_gateway_protocols() -> None:
+    class CachedEngine(_RecordingChatEngine):
+        def generate_chat_stream(self, messages, **kw):
+            yield {"delta": "answer", "prompt_tokens": 32, "reused_tokens": 12}
+            yield {"finish_reason": "stop", "completion_tokens": 1, "cache_read_input_tokens": 12}
+
+        def generate_batch(self, prompts, **kw):
+            result = super().generate_batch(prompts, **kw)
+            result.stats["prefix_reused_tokens"] = 12
+            return result
+
+    engine = CachedEngine(model_name="cached")
+    with UnifiedOpenAIServer(chat_engines={"cached": OpenAIChatAdapter(engine, model_name="cached")},
+                             port=0, mlx_cache_limit_mb=None, use_wired_limit=False,
+                             include_agx_telemetry=False) as srv:
+        def post(path, body, status=200):
+            code, _, raw = _http_call(srv.host, srv.port, "POST", path, json_body={"model": "cached", **body})
+            assert code == status, (path, raw)
+            return raw
+
+        chat = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 8}
+        text = {"prompt": "hello", "max_tokens": 8}
+        for path, body in [("/v1/chat/completions", chat), ("/v1/completions", text)]:
+            result = json.loads(post(path, body))
+            assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == 12
+            raw = post(path, {**body, "stream": True, "stream_options": {"include_usage": True}})
+            frames = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: {")]
+            assert frames[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 12
+        for path, body in [("/api/chat", chat), ("/api/generate", text)]:
+            for stream in (True, False):
+                raw = post(path, {**body, "stream": stream})
+                assert _parse_ndjson(raw)[-1]["prompt_eval_cached_count"] == 12
+        response = {"input": "hello"}
+        result = json.loads(post("/v1/responses", response))
+        assert result["usage"]["input_tokens_details"]["cached_tokens"] == 12
+        events = dict(_parse_typed_sse(post("/v1/responses", {**response, "stream": True})))
+        assert events["response.completed"]["response"]["usage"]["input_tokens_details"]["cached_tokens"] == 12
+        result = json.loads(post("/v1/messages", chat))
+        assert result["usage"]["cache_read_input_tokens"] == 12
+        events = dict(_parse_typed_sse(post("/v1/messages", {**chat, "stream": True})))
+        assert events["message_start"]["message"]["usage"]["cache_read_input_tokens"] == 12
+        for path in ("/v1/completions", "/api/generate"):
+            for suffix in (123, "end"):
+                assert b"error" in post(path, {**text, "suffix": suffix}, 400)
+
+
+def test_worker_cache_counts_are_per_request() -> None:
+    from fast_shared.cache_usage import client_stats
+    from fast_shared.idle_evict import _serialize_batch_result
+    from fast_shared.server import build_text_completion
+    from fast_shared.worker_bridge import deserialize_batch_result
+
+    items = [_MockGenItem(text="x"), _MockGenItem(text="y")]
+    items[0].cached_tokens = 7
+    items[1].cached_tokens = 0
+    result = deserialize_batch_result(_serialize_batch_result(_MockBatchResult(items, {"reused_tokens": 7})))
+    stats = client_stats(result.stats, 2)
+    assert "reused_tokens" not in stats
+    for item, expected in zip(result.items, (7, 0)):
+        response = build_text_completion("test", [item], stats=stats)
+        assert response["usage"]["prompt_tokens_details"]["cached_tokens"] == expected

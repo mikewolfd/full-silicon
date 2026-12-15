@@ -30,7 +30,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 
 try:
-    from fast_shared.ane_ffn import (
+    from fast_shared.ane_hadamard import (
         ANE_FFN_INPUT_BLOCK,
         DEFAULT_HADAMARD_SEED,
         hadamard_matrix,
@@ -46,7 +46,7 @@ except ModuleNotFoundError:  # pragma: no cover - standalone / ephemeral uv invo
     _shared_src = Path(__file__).resolve().parents[2] / "fast-shared" / "src"
     if _shared_src.is_dir() and str(_shared_src) not in sys.path:
         sys.path.insert(0, str(_shared_src))
-    from fast_shared.ane_ffn import (
+    from fast_shared.ane_hadamard import (
         ANE_FFN_INPUT_BLOCK,
         DEFAULT_HADAMARD_SEED,
         hadamard_matrix,
@@ -62,6 +62,8 @@ except ModuleNotFoundError:  # pragma: no cover - standalone / ephemeral uv invo
 DEFAULT_ANE_CHUNK_S = 256
 DEFAULT_ANE_P_SWA = 512
 DEFAULT_ANE_P_FULL = 1920
+ANE_FP16_REDUCE_MEAN_MAX_D = 2048
+ANE_FP16_REDUCE_CHUNK_MAX = 1024
 AWQ_ALPHA_GRID: tuple[float, ...] = (0.86, 0.89, 0.92, 0.94, 0.96, 0.975, 0.99, 1.00)
 HADAMARD_MODES: tuple[str, ...] = ("none", "ffn", "post_norm")
 HADAMARD_OPS: tuple[str, ...] = ("grouped_conv", "shared_conv")
@@ -589,6 +591,141 @@ def apply_post_norm_hadamard_transforms(
     return out, signs_map
 
 
+def plan_safe_fp16_reduce_mean(dim_len: int) -> tuple[str, tuple[int, ...]]:
+    """Plan a freeze-free FP16 `reduce_mean` over `dim_len` elements (no sequential FP16 sum > 2048.0).
+
+    In IEEE-754 binary16, `2048.0` has ULP `2.0`, so sequential summation of `xs^2 in [0, 1]` freezes at `2048.0`
+    for `D > 2048` (`E4B D=2560` -> `-20%` variance bias, `26B D=2816` -> `-27.3%`). For `D <= 2048` (`E2B D=1536`,
+    head dims `256`/`512`), returns `("direct", (D,))`. For `D > 2048`, returns a balanced 2-stage factorization
+    `("reshape_2stage", (g, c))` with `g, c <= 1024` (e.g. `2560 -> (40, 64)`, `2816 -> (44, 64)`), or
+    `("split_weighted", sizes)` with every chunk `<= 1024` for prime / unfactorable `D`.
+    """
+    d = int(dim_len)
+    if d <= 0:
+        raise ValueError(f"Expected positive reduction dimension, got {d}")
+    if d <= ANE_FP16_REDUCE_MEAN_MAX_D:
+        return "direct", (d,)
+    best: tuple[int, int, int] | None = None
+    limit = min(d // 2, ANE_FP16_REDUCE_CHUNK_MAX)
+    for g in range(2, limit + 1):
+        if d % g != 0:
+            continue
+        c = d // g
+        if c <= ANE_FP16_REDUCE_CHUNK_MAX:
+            cand = (max(g, c), abs(c - g), g)
+            if best is None or cand < best:
+                best = cand
+    if best is not None:
+        g = best[2]
+        c = d // g
+        if g > c:
+            g, c = c, g
+        return "reshape_2stage", (g, c)
+    n_chunks = (d + ANE_FP16_REDUCE_CHUNK_MAX - 1) // ANE_FP16_REDUCE_CHUNK_MAX
+    base, rem = divmod(d, n_chunks)
+    sizes = tuple(base + (1 if idx < rem else 0) for idx in range(n_chunks))
+    return "split_weighted", sizes
+
+
+def _emit_safe_fp16_reduce_mean(mb: Any, sq: Any, axis: int, prefix: str) -> Any:
+    """Emit a pure-FP16 MIL `reduce_mean` guaranteed never to accumulate `> 2048` elements in one pass."""
+    shape = list(sq.shape)
+    rank = len(shape)
+    norm_axis = axis if axis >= 0 else rank + axis
+    if norm_axis < 0 or norm_axis >= rank:
+        raise ValueError(f"Axis {axis} out of range for tensor rank {rank} (shape={shape})")
+    dim_val = shape[norm_axis]
+    if not isinstance(dim_val, (int, np.integer)):
+        raise ValueError(
+            f"Cannot statically verify FP16 reduce_mean bound D <= {ANE_FP16_REDUCE_MEAN_MAX_D} "
+            f"on dynamic dimension {dim_val!r} at axis {norm_axis} (shape={shape})"
+        )
+    dim_len = int(dim_val)
+    mode, spec = plan_safe_fp16_reduce_mean(dim_len)
+    if mode == "direct":
+        return mb.reduce_mean(x=sq, axes=[axis], keep_dims=True, name=prefix + "_msq")
+    if (
+        mode == "reshape_2stage"
+        and rank == 4
+        and norm_axis == 1
+        and all(isinstance(shape[a], (int, np.integer)) for a in (0, 2, 3))
+        and int(shape[2]) == 1
+    ):
+        g, c = spec
+        # Keep tensor 4D `[N, g, c, S]` for native H16ANE execution with zero CPU fallback.
+        sq_g = mb.reshape(x=sq, shape=[int(shape[0]), g, c, int(shape[3])], name=prefix + "_sqg")
+        msq_g = mb.reduce_mean(x=sq_g, axes=[2], keep_dims=True, name=prefix + "_msqg")
+        return mb.reduce_mean(x=msq_g, axes=[1], keep_dims=True, name=prefix + "_msq")
+
+    if mode == "reshape_2stage":
+        # Choose a compact equal-size split (every chunk <= 1024) that keeps tensor rank unchanged.
+        min_chunks = (dim_len + ANE_FP16_REDUCE_CHUNK_MAX - 1) // ANE_FP16_REDUCE_CHUNK_MAX
+        equal_k: int | None = None
+        for k_cand in range(min_chunks, min(dim_len, 16) + 1):
+            if dim_len % k_cand == 0 and (dim_len // k_cand) <= ANE_FP16_REDUCE_CHUNK_MAX:
+                equal_k = k_cand
+                break
+        if equal_k is not None:
+            sizes = (dim_len // equal_k,) * equal_k
+        else:
+            base, rem = divmod(dim_len, min_chunks)
+            sizes = tuple(base + (1 if idx < rem else 0) for idx in range(min_chunks))
+    else:
+        sizes = spec
+
+    parts = mb.split(x=sq, split_sizes=list(sizes), axis=norm_axis, name=prefix + "_sqsp")
+    if len(set(sizes)) == 1:
+        means = [
+            mb.reduce_mean(x=part, axes=[norm_axis], keep_dims=True, name=f"{prefix}_msq_p{idx}")
+            for idx, part in enumerate(parts)
+        ]
+        cat = mb.concat(values=means, axis=norm_axis, name=prefix + "_msqc")
+        if len(means) <= ANE_FP16_REDUCE_MEAN_MAX_D:
+            return mb.reduce_mean(x=cat, axes=[norm_axis], keep_dims=True, name=prefix + "_msq")
+        return _emit_safe_fp16_reduce_mean(mb, cat, norm_axis, prefix + "_s2")
+
+    terms = [
+        mb.mul(
+            x=mb.reduce_mean(x=part, axes=[norm_axis], keep_dims=True, name=f"{prefix}_msq_p{idx}"),
+            y=np.float16(float(sz) / float(dim_len)),
+            name=f"{prefix}_msq_w{idx}",
+        )
+        for idx, (part, sz) in enumerate(zip(parts, sizes))
+    ]
+    # Pairwise tree sum keeps reduction depth O(log K) and avoids sequential FP16 drift.
+    stage = 0
+    while len(terms) > 1:
+        nxt: list[Any] = []
+        for idx in range(0, len(terms), 2):
+            if idx + 1 < len(terms):
+                is_final = len(terms) == 2
+                op_name = (prefix + "_msq") if is_final else f"{prefix}_msq_a{stage}_{idx // 2}"
+                nxt.append(mb.add(x=terms[idx], y=terms[idx + 1], name=op_name))
+            else:
+                nxt.append(terms[idx])
+        terms = nxt
+        stage += 1
+    return terms[0]
+
+
+def _build_rmsnorm_safe_mil(mb: Any, x: Any, w: Any, axis: int, prefix: str, sqrt_eps: float = 1e-3) -> Any:
+    """Scale-normalized FP16 RMSNorm preventing `x^2` overflow (`|x| > 256`) and `D > 2048` FP16 sum freeze."""
+    ax = [axis]
+    s_max = mb.maximum(
+        x=mb.reduce_max(x=mb.abs(x=x, name=prefix + "_abs"), axes=ax, keep_dims=True, name=prefix + "_rmax"),
+        y=np.float16(1e-4),
+        name=prefix + "_s",
+    )
+    xs = mb.real_div(x=x, y=s_max, name=prefix + "_xs")
+    sq = mb.mul(x=xs, y=xs, name=prefix + "_sq")
+    msq = _emit_safe_fp16_reduce_mean(mb, sq, axis, prefix)
+    eps_s = mb.real_div(x=np.float16(sqrt_eps), y=s_max, name=prefix + "_es")
+    eps_sq = mb.mul(x=eps_s, y=eps_s, name=prefix + "_esq")
+    rsq = mb.rsqrt(x=mb.add(x=msq, y=eps_sq, name=prefix + "_ae"), name=prefix + "_rsq")
+    xn = mb.mul(x=xs, y=rsq, name=prefix + "_n")
+    return mb.mul(x=xn, y=w, name=prefix + "_w") if w is not None else xn
+
+
 def build_early_prefix_mil_program(
     npz: dict[str, np.ndarray],
     *,
@@ -606,7 +743,9 @@ def build_early_prefix_mil_program(
 
     Protects FP16 execution around Gemma-4's L10..L14+ residual peaks (~215K > FP16 max 65,504) via:
       1. Exact power-of-2 residual-scale folding (`fold_fp16_residual_scales`) keeping residual magnitudes < 16K.
-      2. Scale-normalized RMSNorm (`x / max(|x|, 1e-4)` before squaring) eliminating `x^2` FP16 overflow for |x|>256.
+      2. Scale-normalized RMSNorm (`x / max(|x|, 1e-4)` before squaring) eliminating `x^2` FP16 overflow for |x|>256,
+         plus two-stage chunked FP16 `reduce_mean` for `D > 2048` (`E4B D=2560`, `26B D=2816`) preventing sequential
+         FP16 sum saturation at `2048.0` with zero CPU fallback.
       3. Optional Post-Norm Hadamard rotation (`hadamard_mode`), GeLU `[-10, 10]` clamp (`safe_gelu_clamp`),
          and per-token GeGLU down-projection `normalize_mid` scaling.
     """
@@ -693,20 +832,7 @@ def build_early_prefix_mil_program(
         mask_full,
     ):
         def _rmsnorm_safe(x, w, axis: int, prefix: str, sqrt_eps: float = 1e-3):
-            # Scale by max(|x|, 1e-4) before squaring so `xs^2 <= 1.0` never overflows FP16 even when |x| > 256.
-            ax = [axis]
-            s_max = mb.maximum(
-                x=mb.reduce_max(x=mb.abs(x=x, name=prefix + "_abs"), axes=ax, keep_dims=True, name=prefix + "_rmax"),
-                y=np.float16(1e-4),
-                name=prefix + "_s",
-            )
-            xs = mb.real_div(x=x, y=s_max, name=prefix + "_xs")
-            msq = mb.reduce_mean(x=mb.mul(x=xs, y=xs, name=prefix + "_sq"), axes=ax, keep_dims=True, name=prefix + "_msq")
-            eps_s = mb.real_div(x=np.float16(sqrt_eps), y=s_max, name=prefix + "_es")
-            eps_sq = mb.mul(x=eps_s, y=eps_s, name=prefix + "_esq")
-            rsq = mb.rsqrt(x=mb.add(x=msq, y=eps_sq, name=prefix + "_ae"), name=prefix + "_rsq")
-            xn = mb.mul(x=xs, y=rsq, name=prefix + "_n")
-            return mb.mul(x=xn, y=w, name=prefix + "_w") if w is not None else xn
+            return _build_rmsnorm_safe_mil(mb, x, w, axis, prefix, sqrt_eps=sqrt_eps)
 
         def _rmsnorm_ch(x, w1xc, prefix: str, sqrt_eps: float = 1e-3):
             return _rmsnorm_safe(x, w1xc, 1, prefix, sqrt_eps=sqrt_eps)
@@ -1026,15 +1152,28 @@ def compile_mlpackage_in_process(pkg_path: Path, dst_mc: Path) -> Path:
 
 
 def _resolve_ct_precision(ct: Any, compute_precision_mode: str) -> Any:
+    """Resolve CoreML `ct.convert` precision policy.
+
+    Note: `build_early_prefix_mil_program` emits native `types.fp16` MIL ops and relies on
+    `_emit_safe_fp16_reduce_mean` for `D > 2048` FP16 freeze safety; `FP16ComputePrecision` only
+    prevents FP32->FP16 downcasting and does not upcast already-`types.fp16` ops.
+    """
     if compute_precision_mode == "fp32":
         return ct.precision.FLOAT32
     if compute_precision_mode == "fp32_norms":
         fp16_cls = getattr(getattr(ct, "transform", None), "FP16ComputePrecision", None)
-        if fp16_cls is not None:
-            return fp16_cls(
-                op_selector=lambda op: getattr(op, "op_type", "")
-                not in ("reduce_mean", "rsqrt", "softmax", "gelu", "real_div")
+        if fp16_cls is None:
+            raise RuntimeError(
+                "compute_precision_mode='fp32_norms' requires coremltools.transform.FP16ComputePrecision "
+                "(only prevents FP32->FP16 downcasting; native types.fp16 MIL ops rely on "
+                "_emit_safe_fp16_reduce_mean for D > 2048 safety); refusing silent downgrade to FLOAT16."
             )
+        return fp16_cls(
+            op_selector=lambda op: getattr(op, "op_type", "")
+            not in ("reduce_mean", "rsqrt", "softmax", "gelu", "real_div")
+        )
+    if compute_precision_mode != "fp16_safe":
+        raise ValueError(f"Unsupported compute_precision_mode={compute_precision_mode!r}")
     return ct.precision.FLOAT16
 
 

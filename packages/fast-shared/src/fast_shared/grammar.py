@@ -3,21 +3,127 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 import ctypes
+import inspect
 import json
+import math
 import os
 import re
 import threading
 from typing import AbstractSet, Any, Callable, Sequence
+import zlib
 
 import numpy as np
 
 
 DEFAULT_MAX_WHITESPACE_RUN: int = 32
+DEFAULT_GRAMMAR_CACHE_ENTRIES: int = 64
+DEFAULT_MAX_UNORDERED_EXACT_KEYS: int = 6
+DEFAULT_MAX_UNORDERED_DFA_STATES: int = 2048
+_MAX_UNORDERED_DEPTH: int = 16
+_MAX_UNORDERED_ARRAY_REPEAT: int = 128
+_MAX_UNORDERED_LOOP_KEYS: int = 128
+_UNSET: Any = object()
+_CLS_INIT_PARAMS_CACHE: dict[Any, tuple[frozenset[str], bool]] = {}
+
+
+def _callable_accepted_kwargs(fn: Any) -> tuple[frozenset[str], bool]:
+    cached = _CLS_INIT_PARAMS_CACHE.get(fn)
+    if cached is not None:
+        return cached
+    try:
+        sig = inspect.signature(fn)
+        names = frozenset(
+            name
+            for name, p in sig.parameters.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        names, has_varkw = frozenset(), True
+    res = (names, has_varkw)
+    _CLS_INIT_PARAMS_CACHE[fn] = res
+    return res
+
+
+def _canonicalize_cache_val(val: Any) -> Any:
+    if isinstance(val, (str, bytes, int, float, bool, type(None))):
+        return val
+    if isinstance(val, tuple):
+        return ("tuple", tuple(_canonicalize_cache_val(v) for v in val))
+    if isinstance(val, list):
+        return ("list", tuple(_canonicalize_cache_val(v) for v in val))
+    if isinstance(val, dict):
+        return ("dict", tuple(sorted((str(k), _canonicalize_cache_val(v)) for k, v in val.items())))
+    if isinstance(val, (set, frozenset)):
+        return ("set", tuple(sorted((repr(v), _canonicalize_cache_val(v)) for v in val)))
+    if isinstance(val, np.ndarray):
+        return ("ndarray", str(val.dtype), val.shape, zlib.crc32(np.ascontiguousarray(val).view(np.uint8)))
+    return ("obj", type(val), id(val))
 _JSON_WS_BYTES = frozenset((0x20, 0x09, 0x0A, 0x0D))  # space, tab, LF, CR
 _PROFILE_CACHE_LOCK = threading.Lock()
 _PROFILE_CACHE: OrderedDict[tuple[int, int], "WhitespaceProfile"] = OrderedDict()
 _MAX_PROFILE_CACHE = 4
+_VOCAB_ARRAY_LOCK = threading.Lock()
+_VOCAB_ARRAY_CACHE: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+_MAX_VOCAB_ARRAY_CACHE = 8
+
+
+def _compute_vocab_sig(
+    vocab_size: int,
+    new_to_old: np.ndarray | None,
+) -> tuple[Any, ...]:
+    vsz = int(vocab_size)
+    if new_to_old is None:
+        return ("full", vsz)
+    arr = np.ascontiguousarray(new_to_old, dtype=np.int32)
+    crc = int(zlib.crc32(memoryview(arr)))
+    return ("pruned", vsz, int(arr.size), crc)
+
+
+def _resolve_vocab_arrays(
+    vocab_size: int,
+    new_to_old: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[Any, ...]]:
+    """Return shared read-only `(new_to_old, k_word, k_bit, vocab_sig)` to keep cached helpers `<= 4 MiB`."""
+    vsz = int(vocab_size)
+    sig = _compute_vocab_sig(vsz, new_to_old)
+    with _VOCAB_ARRAY_LOCK:
+        cached = _VOCAB_ARRAY_CACHE.get(sig)
+        if cached is not None:
+            _VOCAB_ARRAY_CACHE.move_to_end(sig)
+            c_n2o, c_kw, c_kb = cached
+            if new_to_old is None:
+                return c_n2o, c_kw, c_kb, sig
+            arr = np.asarray(new_to_old, dtype=np.int32)
+            return arr, c_kw, c_kb, sig
+
+    if new_to_old is None:
+        n2o = np.arange(vsz, dtype=np.int32)
+        n2o.setflags(write=False)
+    else:
+        n2o = np.ascontiguousarray(new_to_old, dtype=np.int32)
+
+    if n2o.size > 0 and int(n2o.min()) >= 0 and int(n2o.max() >> 5) <= 65535:
+        k_word = (n2o >> 5).astype(np.uint16)
+    elif n2o.size > 0 and int(n2o.min()) >= 0:
+        k_word = (n2o >> 5).astype(np.uint32)
+    else:
+        k_word = (n2o >> 5).astype(np.int32)
+    k_bit = (n2o & 31).astype(np.uint8)
+    k_word.setflags(write=False)
+    k_bit.setflags(write=False)
+
+    stored_n2o = n2o if new_to_old is None else n2o[:0]
+    with _VOCAB_ARRAY_LOCK:
+        _VOCAB_ARRAY_CACHE[sig] = (stored_n2o, k_word, k_bit)
+        _VOCAB_ARRAY_CACHE.move_to_end(sig)
+        while len(_VOCAB_ARRAY_CACHE) > _MAX_VOCAB_ARRAY_CACHE:
+            _VOCAB_ARRAY_CACHE.popitem(last=False)
+
+    return (n2o if new_to_old is None else np.asarray(new_to_old, dtype=np.int32)), k_word, k_bit, sig
 
 
 class WhitespaceProfile:
@@ -164,15 +270,19 @@ class WhitespaceGuard:
         for tid in token_ids:
             self.accept(int(tid))
 
-    def rollback(self, count: int) -> None:
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        return n <= 0 or n <= len(self._history)
+
+    def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
-            return
-        if n <= len(self._history):
-            self.in_string, self.escaped, self.run = self._history[-n]
-            del self._history[-n:]
-        else:
-            self.reset()
+            return True
+        if n > len(self._history):
+            return False
+        self.in_string, self.escaped, self.run = self._history[-n]
+        del self._history[-n:]
+        return True
 
     def would_exceed(self, token_id: int) -> bool:
         if self.in_string:
@@ -234,6 +344,9 @@ class WhitespaceGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return True
+        vsz = self._guard.profile.vocab_size
+        if any(t < 0 or t >= vsz for t in toks):
+            return False
         if self._guard.would_exceed_sequence(toks):
             return False
         raw = self._inner.validate_tokens(toks)
@@ -245,9 +358,10 @@ class WhitespaceGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return 0
+        vsz = self._guard.profile.vocab_size
         if len(toks) == 1:
             t0 = toks[0]
-            if self._guard.would_exceed(t0):
+            if t0 < 0 or t0 >= vsz or self._guard.would_exceed(t0):
                 return 0
             n = int(self._inner.try_consume_tokens(toks))
             if n == 1:
@@ -259,13 +373,14 @@ class WhitespaceGuardedMatcher:
         in_str, esc, run = guard.in_string, guard.escaped, guard.run
         lim = guard.limit
         lead = guard.profile.leading_ws
-        vsz = guard.profile.vocab_size
         tok_bytes = guard.profile.token_bytes
         adv = guard._advance_bytes
         states: list[tuple[bool, bool, int]] = [(in_str, esc, run)]
         allowed_len = 0
         for tid in toks:
-            if not in_str and 0 <= tid < vsz and int(lead[tid]) > max(0, lim - run):
+            if tid < 0 or tid >= vsz:
+                break
+            if not in_str and int(lead[tid]) > max(0, lim - run):
                 break
             in_str, esc, run = adv(tok_bytes(tid), in_str, esc, run)
             states.append((in_str, esc, run))
@@ -283,26 +398,55 @@ class WhitespaceGuardedMatcher:
         return n
 
     def consume_token(self, tok_id: int) -> bool:
-        ok = bool(self._inner.consume_token(int(tok_id)))
+        tid = int(tok_id)
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            [tid],
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
-            self._guard.accept(int(tok_id))
+            self._guard.accept(tid)
         return ok
 
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
         toks = [int(t) for t in tokens]
-        ok = bool(self._inner.consume_tokens(toks))
+        if not toks:
+            return True
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            toks,
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
             self._guard.accept_many(toks)
         return ok
+
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        guard_can = getattr(self._guard, "can_rollback", None)
+        if callable(guard_can):
+            if not guard_can(n):
+                return False
+        elif n > len(self._guard._history):
+            return False
+        inner_can = getattr(self._inner, "can_rollback", None)
+        if callable(inner_can) and not inner_can(n):
+            return False
+        return True
 
     def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
             return True
+        if not self.can_rollback(n):
+            return False
         if self._inner.rollback(n) is False:
             return False
-        self._guard.rollback(n)
-        return True
+        return self._guard.rollback(n) is not False
 
     def compute_ff_tokens(self) -> list[int]:
         return list(self._inner.compute_ff_tokens())
@@ -334,6 +478,771 @@ def normalize_json_schema(schema: str | dict[str, Any]) -> str:
     if isinstance(schema, str):
         return schema
     return json.dumps(schema, ensure_ascii=False)
+
+
+_UNORDERED_ANNOTATION_KEYS: frozenset[str] = frozenset(
+    (
+        "$comment",
+        "title",
+        "description",
+        "default",
+        "examples",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
+    )
+)
+_UNORDERED_DEF_KEYS: frozenset[str] = frozenset(("$defs", "definitions"))
+_UNORDERED_ROOT_ONLY_KEYS: frozenset[str] = _UNORDERED_DEF_KEYS | frozenset(
+    ("$schema", "$id", "$vocabulary")
+)
+_UNORDERED_FORBIDDEN_NESTED_KEYS: frozenset[str] = _UNORDERED_ROOT_ONLY_KEYS | frozenset(
+    ("$anchor", "$dynamicAnchor", "$dynamicRef", "$recursiveAnchor", "$recursiveRef")
+)
+_UNORDERED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    ("const", "enum", "default", "examples", "dependentRequired", "x-guidance")
+)
+_UNORDERED_SCHEMA_MAP_KEYS: frozenset[str] = frozenset(
+    ("properties", "patternProperties", "dependentSchemas", "$defs", "definitions", "dependencies")
+)
+_UNORDERED_REGEX_META: frozenset[str] = frozenset(r".^$*+?{}[]|()\\")
+_UNORDERED_OBJECT_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(
+    ("type", "properties", "required", "additionalProperties")
+)
+_UNORDERED_ARRAY_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(
+    ("type", "items", "minItems", "maxItems")
+)
+_UNORDERED_ANYOF_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(("anyOf",))
+_UNORDERED_REF_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(("$ref",))
+_UNORDERED_CONST_KEYS: frozenset[str] = _UNORDERED_ANNOTATION_KEYS | frozenset(("const", "type"))
+
+
+class _AbortUnorderedLowering(Exception):
+    """Internal control-flow signal to abort lowering and fall back to `JsonCompiler`."""
+
+
+def _lark_string_literal(text: str) -> str:
+    """Encode `text` as an `llguidance` Lark double-quoted string literal."""
+    # `llguidance` 1.9.1's Lark lexer rejects raw ASCII DEL (`\x7f`) inside string literals.
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _decode_json_pointer_token(token: str) -> str:
+    return token.replace("~1", "/").replace("~0", "~")
+
+
+def _resolve_local_schema_ref(ref: str, root: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve `#/$defs/...` or `#/definitions/...` against `root`, returning `None` if absent."""
+    if ref.startswith("#/$defs/"):
+        container_key = "$defs"
+        rest = ref[len("#/$defs/") :]
+    elif ref.startswith("#/definitions/"):
+        container_key = "definitions"
+        rest = ref[len("#/definitions/") :]
+    else:
+        return None
+    if not rest:
+        return None
+    cur: Any = root.get(container_key)
+    for part in rest.split("/"):
+        if not isinstance(cur, dict):
+            return None
+        key = _decode_json_pointer_token(part)
+        if key not in cur:
+            return None
+        cur = cur[key]
+    return cur if isinstance(cur, dict) else None
+
+
+def _check_finite_json_values(val: Any) -> None:
+    """Abort lowering when a stripped annotation or pruned value contains `NaN` or `Inf`."""
+    stack: list[Any] = [val]
+    seen_ids: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise _AbortUnorderedLowering()
+        elif isinstance(cur, dict):
+            cid = id(cur)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                stack.extend(cur.values())
+        elif isinstance(cur, list):
+            cid = id(cur)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                stack.extend(cur)
+
+
+def _scan_schema_subtree(
+    node: Any,
+    out_refs: set[str],
+    *,
+    forbid_scoped_keys: bool = True,
+) -> None:
+    """Collect `$ref` targets within a subschema, skipping payload values and map keys.
+
+    When `forbid_scoped_keys=True`, aborts lowering if any nested subschema carries scoping or
+    definition-container keywords (`$defs`, `definitions`, `$id`, `$vocabulary`, `$anchor`,
+    `$dynamicAnchor`, `$dynamicRef`, `$recursiveAnchor`, `$recursiveRef`, `$schema`).
+    """
+    stack: list[Any] = [node]
+    seen_ids: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        if forbid_scoped_keys and (cur.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS):
+            raise _AbortUnorderedLowering()
+        if "$ref" in cur:
+            ref_val = cur["$ref"]
+            if not isinstance(ref_val, str):
+                raise _AbortUnorderedLowering()
+            out_refs.add(ref_val)
+        for k, v in cur.items():
+            if k == "$ref":
+                continue
+            if k in _UNORDERED_PAYLOAD_KEYS:
+                if k in ("default", "examples"):
+                    _check_finite_json_values(v)
+                continue
+            if k in _UNORDERED_SCHEMA_MAP_KEYS:
+                if isinstance(v, dict):
+                    for sv in v.values():
+                        if isinstance(sv, dict):
+                            stack.append(sv)
+                continue
+            if isinstance(v, dict):
+                stack.append(v)
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        stack.append(item)
+
+
+def _format_lark_repeated(
+    elem: str,
+    min_items: int,
+    max_items: int | None,
+    *,
+    isep: str,
+    empty: str,
+    open_tok: str,
+    close_tok: str,
+) -> str:
+    """Emit a Lark alternation matching `min_items..max_items` occurrences of atomic rule `elem`."""
+    if max_items == 0:
+        return empty
+    if max_items is not None:
+        hi = max_items - 1
+        if min_items == 0:
+            body = elem if hi == 0 else f"{elem} ({isep} {elem})~0..{hi}"
+            return f"{empty} | {open_tok} {body} {close_tok}"
+        lo = min_items - 1
+        if hi == 0:
+            body = elem
+        elif lo == hi:
+            body = f"{elem} ({isep} {elem})~{lo}"
+        else:
+            body = f"{elem} ({isep} {elem})~{lo}..{hi}"
+        return f"{open_tok} {body} {close_tok}"
+    if min_items == 0:
+        return f"{empty} | {open_tok} {elem} ({isep} {elem})* {close_tok}"
+    if min_items == 1:
+        return f"{open_tok} {elem} ({isep} {elem})* {close_tok}"
+    return f"{open_tok} {elem} ({isep} {elem})~{min_items - 1} ({isep} {elem})* {close_tok}"
+
+
+_B36_DIGITS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _to_base36(n: int) -> str:
+    if n < 36:
+        return _B36_DIGITS[n]
+    parts: list[str] = []
+    cur = n
+    while cur:
+        cur, rem = divmod(cur, 36)
+        parts.append(_B36_DIGITS[rem])
+    return "".join(reversed(parts))
+
+
+def _value_matches_json_type(val: Any, schema_type: str) -> bool:
+    if schema_type == "string":
+        return isinstance(val, str)
+    if schema_type == "integer":
+        return (isinstance(val, int) and not isinstance(val, bool)) or (
+            isinstance(val, float) and math.isfinite(val) and val.is_integer()
+        )
+    if schema_type == "number":
+        return (isinstance(val, int) and not isinstance(val, bool)) or (
+            isinstance(val, float) and math.isfinite(val)
+        )
+    if schema_type == "boolean":
+        return isinstance(val, bool)
+    if schema_type == "null":
+        return val is None
+    if schema_type == "array":
+        return isinstance(val, list)
+    if schema_type == "object":
+        return isinstance(val, dict)
+    return True
+
+
+def _is_provably_unsatisfiable_schema(subschema: dict[str, Any]) -> bool:
+    """Return True when a schema node is trivially unsatisfiable (e.g. `type: array` with string-only `enum`)."""
+    schema_type = subschema.get("type")
+    if "enum" in subschema and isinstance(subschema["enum"], list):
+        vals = subschema["enum"]
+        _check_finite_json_values(vals)
+        if not vals:
+            return True
+        if isinstance(schema_type, str) and not any(_value_matches_json_type(v, schema_type) for v in vals):
+            return True
+    if "const" in subschema and isinstance(schema_type, str):
+        _check_finite_json_values(subschema["const"])
+        if not _value_matches_json_type(subschema["const"], schema_type):
+            return True
+    return False
+
+
+class _UnorderedLarkBuilder:
+    """Lowers closed JSON Schema objects to hybrid `2^k` subset-DFA Lark + `%json` leaf rules."""
+
+    def __init__(
+        self,
+        root: dict[str, Any],
+        *,
+        whitespace_flexible: bool,
+        key_separator: str,
+        item_separator: str,
+        max_exact_keys: int,
+        max_total_states: int,
+    ) -> None:
+        self.root = root
+        self.ws_flex = bool(whitespace_flexible)
+        self.key_sep = key_separator
+        self.item_sep = item_separator
+        self.max_exact_keys = int(max_exact_keys)
+        self.max_total_states = int(max_total_states)
+        self.root_defs = root.get("$defs") if isinstance(root.get("$defs"), dict) else None
+        self.root_definitions = root.get("definitions") if isinstance(root.get("definitions"), dict) else None
+
+        self.rules: list[str] = []
+        self.leaf_cache: dict[str, str] = {}
+        self.ref_cache: dict[str, tuple[str | None, bool]] = {}
+        self.visiting: set[str] = set()
+        self.next_id = 0
+        self.total_states = 0
+        self.used_c = False
+        self.used_d = False
+
+        if self.ws_flex:
+            self.lb = '"{" W'
+            self.rb = 'W "}"'
+            self.empty_obj = '"{" W "}"'
+            self.lbr = '"[" W'
+            self.rbr = 'W "]"'
+            self.empty_arr = '"[" W "]"'
+        else:
+            # Keep every JSON delimiter as a separate Lark terminal matching `llguidance`'s `%json`
+            # lexeme boundaries; fusing `"{"` with `"\"key\""` or `"\"key\""` with `":"` causes
+            # `llguidance` 1.9.1's greedy lexer to shadow competing `%json` `anyOf` branches.
+            self.lb = '"{"'
+            self.rb = '"}"'
+            self.empty_obj = '"{" "}"'
+            self.lbr = '"["'
+            self.rbr = '"]"'
+            self.empty_arr = '"[" "]"'
+            self._isep_lit = _lark_string_literal(self.item_sep)
+            self._ksep_lit = _lark_string_literal(self.key_sep)
+
+    def _fresh(self) -> str:
+        idx = self.next_id
+        self.next_id += 1
+        return _to_base36(idx)
+
+    def _isep(self) -> str:
+        if self.ws_flex:
+            self.used_c = True
+            return "c"
+        return self._isep_lit
+
+    def _ksep(self) -> str:
+        if self.ws_flex:
+            self.used_d = True
+            return "d"
+        return self._ksep_lit
+
+    def _charge_states(self, count: int) -> None:
+        self.total_states += count
+        if self.total_states > self.max_total_states:
+            raise _AbortUnorderedLowering()
+
+    def _pure_string_const(self, subschema: dict[str, Any]) -> str | None:
+        if (
+            "const" in subschema
+            and type(subschema["const"]) is str
+            and "\x7f" not in subschema["const"]
+            and subschema.keys() <= _UNORDERED_CONST_KEYS
+            and ("type" not in subschema or subschema["type"] == "string")
+        ):
+            return json.dumps(subschema["const"], ensure_ascii=False)
+        return None
+
+    def _kv_rhs(self, key: str, val_expr: str) -> str:
+        json_key = json.dumps(key, ensure_ascii=False)
+        return f"{_lark_string_literal(json_key)} {self._ksep()} {val_expr}"
+
+    def _attach_reachable_defs(self, subschema: dict[str, Any], leaf_obj: dict[str, Any]) -> None:
+        if "$defs" in leaf_obj or "definitions" in leaf_obj:
+            raise _AbortUnorderedLowering()
+        refs: set[str] = set()
+        _scan_schema_subtree(subschema, refs, forbid_scoped_keys=True)
+        if not refs:
+            return
+        need_defs: dict[str, Any] = {}
+        need_definitions: dict[str, Any] = {}
+        queue = list(refs)
+        seen: set[str] = set()
+        while queue:
+            ref = queue.pop()
+            if ref in seen:
+                continue
+            seen.add(ref)
+            if ref.startswith("#/$defs/"):
+                rest = ref[len("#/$defs/") :]
+                container = self.root_defs
+                target_map = need_defs
+            elif ref.startswith("#/definitions/"):
+                rest = ref[len("#/definitions/") :]
+                container = self.root_definitions
+                target_map = need_definitions
+            else:
+                # Reject root `#`, `#/properties/...`, anchor refs, and external/relative URIs
+                # so they never silently rebind to the promoted `%json` leaf root.
+                raise _AbortUnorderedLowering()
+            if not rest or container is None or _resolve_local_schema_ref(ref, self.root) is None:
+                raise _AbortUnorderedLowering()
+            # Copy the enclosing top-level def entry (which also covers nested pointers like
+            # `#/$defs/A/properties/sub`) and scan it transitively for forbidden keys/refs.
+            name = _decode_json_pointer_token(rest.split("/", 1)[0])
+            if name not in container:
+                raise _AbortUnorderedLowering()
+            if name not in target_map:
+                target = container[name]
+                if not isinstance(target, dict):
+                    raise _AbortUnorderedLowering()
+                target_map[name] = target
+                sub_refs: set[str] = set()
+                _scan_schema_subtree(target, sub_refs, forbid_scoped_keys=True)
+                queue.extend(sub_refs - seen)
+        if need_defs:
+            leaf_obj["$defs"] = need_defs
+        if need_definitions:
+            leaf_obj["definitions"] = need_definitions
+
+    def _leaf(self, subschema: dict[str, Any]) -> str:
+        raw_const = self._pure_string_const(subschema)
+        if raw_const is not None:
+            if "default" in subschema:
+                _check_finite_json_values(subschema["default"])
+            if "examples" in subschema:
+                _check_finite_json_values(subschema["examples"])
+            return _lark_string_literal(raw_const)
+        # Strip pure non-scoping annotation keys for leaf deduplication across identical property types.
+        leaf_obj = {k: v for k, v in subschema.items() if k not in _UNORDERED_ANNOTATION_KEYS}
+        if leaf_obj.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS:
+            raise _AbortUnorderedLowering()
+        # Always scan `$ref`s and nested scoping keys even when root defines no `$defs`/`definitions`.
+        self._attach_reachable_defs(subschema, leaf_obj)
+        # Never inherit nested `"x-guidance"` keys (e.g. `coerce_one_of`, `whitespace_pattern`,
+        # `json_allow_general_unicode_escapes`, `json_allowed_escapes`): `JsonCompiler` ignores them
+        # on subschemas, so copying them into a promoted `%json` leaf root would silently activate them.
+        leaf_obj["x-guidance"] = {
+            "whitespace_flexible": self.ws_flex,
+            "key_separator": self.key_sep,
+            "item_separator": self.item_sep,
+        }
+        try:
+            leaf_json = json.dumps(leaf_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace(
+                "\x7f", "\\u007f"
+            )
+        except (TypeError, ValueError) as exc:
+            raise _AbortUnorderedLowering() from exc
+        cached = self.leaf_cache.get(leaf_json)
+        if cached is not None:
+            return cached
+        name = f"l{_to_base36(len(self.leaf_cache))}"
+        self.leaf_cache[leaf_json] = name
+        self.rules.append(f"{name}:%json {leaf_json}")
+        return name
+
+    def _allowed(self, base: frozenset[str], is_root: bool) -> frozenset[str]:
+        return (base | _UNORDERED_ROOT_ONLY_KEYS) if is_root else base
+
+    def _lower_node(self, node: dict[str, Any], depth: int, *, is_root: bool = False) -> tuple[str | None, bool]:
+        if depth > _MAX_UNORDERED_DEPTH:
+            raise _AbortUnorderedLowering()
+        if not isinstance(node, dict):
+            return None, False
+        keys = node.keys()
+        if not is_root and (keys & _UNORDERED_FORBIDDEN_NESTED_KEYS):
+            raise _AbortUnorderedLowering()
+        if "default" in node:
+            _check_finite_json_values(node["default"])
+        if "examples" in node:
+            _check_finite_json_values(node["examples"])
+
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str) or not (ref.startswith("#/$defs/") or ref.startswith("#/definitions/")):
+                raise _AbortUnorderedLowering()
+            if not (keys <= self._allowed(_UNORDERED_REF_KEYS, is_root)):
+                return None, False
+            if ref in self.visiting:
+                raise _AbortUnorderedLowering()
+            cached = self.ref_cache.get(ref)
+            if cached is not None:
+                return cached
+            target = _resolve_local_schema_ref(ref, self.root)
+            if target is None:
+                raise _AbortUnorderedLowering()
+            self.visiting.add(ref)
+            try:
+                expr, changed = self._lower_node(target, depth + 1)
+            finally:
+                self.visiting.remove(ref)
+            if not changed or expr is None:
+                res: tuple[str | None, bool] = (None, False)
+            else:
+                g_name = f"g{self._fresh()}"
+                self.rules.append(f"{g_name}:{expr}")
+                res = (g_name, True)
+            self.ref_cache[ref] = res
+            return res
+
+        if "anyOf" in node:
+            if not (keys <= self._allowed(_UNORDERED_ANYOF_KEYS, is_root)):
+                return None, False
+            branches = node["anyOf"]
+            if not isinstance(branches, list) or not branches or not all(isinstance(b, dict) for b in branches):
+                return None, False
+            lowered = [self._lower_node(b, depth + 1) for b in branches]
+            if not any(ch for _, ch in lowered):
+                return None, False
+            alts = [expr if (ch and expr is not None) else self._leaf(b) for b, (expr, ch) in zip(branches, lowered)]
+            if len(alts) == 1:
+                return alts[0], True
+            y_name = f"y{self._fresh()}"
+            self.rules.append(f"{y_name}:" + "|".join(alts))
+            return y_name, True
+
+        schema_type = node.get("type")
+        if schema_type == "array":
+            if not (keys <= self._allowed(_UNORDERED_ARRAY_KEYS, is_root)):
+                return None, False
+            items = node.get("items")
+            if not isinstance(items, dict):
+                return None, False
+            min_items = node.get("minItems", 0)
+            max_items = node.get("maxItems")
+            if isinstance(min_items, bool) or not isinstance(min_items, int) or min_items < 0:
+                return None, False
+            if max_items is not None:
+                if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < min_items:
+                    return None, False
+                if max_items == 0:
+                    return None, False
+                if max_items > _MAX_UNORDERED_ARRAY_REPEAT:
+                    return None, False
+            if min_items > _MAX_UNORDERED_ARRAY_REPEAT:
+                return None, False
+            item_expr, changed = self._lower_node(items, depth + 1)
+            if not changed or item_expr is None:
+                return None, False
+            a_name = f"a{self._fresh()}"
+            isep = self._isep() if (max_items is None or max_items > 1) else ""
+            rhs = _format_lark_repeated(
+                item_expr,
+                min_items,
+                max_items,
+                isep=isep,
+                empty=self.empty_arr,
+                open_tok=self.lbr,
+                close_tok=self.rbr,
+            )
+            self.rules.append(f"{a_name}:{rhs}")
+            return a_name, True
+
+        if schema_type == "object":
+            if node.get("additionalProperties") is not False:
+                return None, False
+            if not (keys <= self._allowed(_UNORDERED_OBJECT_KEYS, is_root)):
+                return None, False
+            props = node.get("properties")
+            if not isinstance(props, dict) or not props:
+                return None, False
+            if not all(isinstance(pk, str) and isinstance(pv, dict) for pk, pv in props.items()):
+                return None, False
+            raw_req = node.get("required", [])
+            if not isinstance(raw_req, list) or not all(isinstance(rk, str) for rk in raw_req):
+                return None, False
+            req_set = set(raw_req)
+            if not req_set.issubset(props.keys()):
+                return None, False
+            # Drop optional properties that are provably unsatisfiable (matching `JsonCompiler`, which
+            # prunes unsatisfiable optional fields rather than rejecting an enclosing `%json` leaf).
+            prop_keys: list[str] = []
+            for pk, pv in props.items():
+                if pv.keys() & _UNORDERED_FORBIDDEN_NESTED_KEYS:
+                    raise _AbortUnorderedLowering()
+                if _is_provably_unsatisfiable_schema(pv):
+                    if pk in req_set:
+                        return None, False
+                    pruned_refs: set[str] = set()
+                    _scan_schema_subtree(pv, pruned_refs, forbid_scoped_keys=True)
+                    if pruned_refs:
+                        raise _AbortUnorderedLowering()
+                    continue
+                prop_keys.append(pk)
+            k = len(prop_keys)
+            if k == 0:
+                return None, False
+
+            if k == 1:
+                only_k = prop_keys[0]
+                child_expr, changed = self._lower_node(props[only_k], depth + 1)
+                if not changed or child_expr is None:
+                    return None, False
+                o_name = f"o{self._fresh()}"
+                kv = f"{self.lb} {self._kv_rhs(only_k, child_expr)} {self.rb}"
+                if only_k in req_set:
+                    self.rules.append(f"{o_name}:{kv}")
+                else:
+                    self.rules.append(f"{o_name}:{self.empty_obj}|{kv}")
+                return o_name, True
+
+            if k <= self.max_exact_keys:
+                self._charge_states(1 << k)
+            else:
+                if k > _MAX_UNORDERED_LOOP_KEYS:
+                    return None, False
+                self._charge_states(k)
+
+            isep = self._isep()
+            o_name = f"o{self._fresh()}"
+            if k == 2 and k <= self.max_exact_keys:
+                k0, k1 = prop_keys[0], prop_keys[1]
+                c0, ch0 = self._lower_node(props[k0], depth + 1)
+                c1, ch1 = self._lower_node(props[k1], depth + 1)
+                v0 = c0 if (ch0 and c0 is not None) else self._leaf(props[k0])
+                v1 = c1 if (ch1 and c1 is not None) else self._leaf(props[k1])
+                kv0 = self._kv_rhs(k0, v0)
+                kv1 = self._kv_rhs(k1, v1)
+                req0 = k0 in req_set
+                req1 = k1 in req_set
+                alts: list[str] = []
+                if not req0 and not req1:
+                    alts.append(self.empty_obj)
+                alts.append(f"{self.lb} {kv0} {isep} {kv1} {self.rb}")
+                alts.append(f"{self.lb} {kv1} {isep} {kv0} {self.rb}")
+                if not req1:
+                    alts.append(f"{self.lb} {kv0} {self.rb}")
+                if not req0:
+                    alts.append(f"{self.lb} {kv1} {self.rb}")
+                self.rules.append(f"{o_name}:" + "|".join(alts))
+                return o_name, True
+
+            p_names: list[str] = []
+            q_names: list[str] = []
+            for pk in prop_keys:
+                child_expr, changed = self._lower_node(props[pk], depth + 1)
+                val_expr = child_expr if (changed and child_expr is not None) else self._leaf(props[pk])
+                fid = self._fresh()
+                pn = f"p{fid}"
+                qn = f"q{fid}"
+                self.rules.append(f"{pn}:{self._kv_rhs(pk, val_expr)}")
+                self.rules.append(f"{qn}:{isep} {pn}")
+                p_names.append(pn)
+                q_names.append(qn)
+
+            if k <= self.max_exact_keys:
+                req_mask = 0
+                for i, pk in enumerate(prop_keys):
+                    if pk in req_set:
+                        req_mask |= 1 << i
+                full = (1 << k) - 1
+                state_ref: dict[int, str] = {}
+                for mask in range(full - 1, 0, -1):
+                    rem = full ^ mask
+                    accepting = (mask & req_mask) == req_mask
+                    if not accepting and (rem & (rem - 1)) == 0:
+                        # Single remaining required key: inline `q_j` directly without emitting a rule.
+                        state_ref[mask] = q_names[rem.bit_length() - 1]
+                        continue
+                    alts = [""] if accepting else []
+                    bits = rem
+                    while bits:
+                        bit = bits & -bits
+                        j = bit.bit_length() - 1
+                        bits ^= bit
+                        nm = mask | bit
+                        alts.append(q_names[j] if nm == full else f"{q_names[j]} {state_ref[nm]}")
+                    sn = f"s{self._fresh()}"
+                    self.rules.append(f"{sn}:" + "|".join(alts))
+                    state_ref[mask] = sn
+                start_alts = [self.empty_obj] if req_mask == 0 else []
+                for i in range(k):
+                    start_alts.append(f"{self.lb} {p_names[i]} {state_ref[1 << i]} {self.rb}")
+                self.rules.append(f"{o_name}:" + "|".join(start_alts))
+                return o_name, True
+
+            # `k > max_exact_keys`: bounded unordered KV loop enforcing `len(required) <= count <= k`
+            # over declared keys (relaxes exact-once duplicate/required-set tracking to avoid `2^k` blowup).
+            v_name = f"v{self._fresh()}"
+            u_name = f"u{self._fresh()}"
+            self.rules.append(f"{v_name}:" + "|".join(p_names))
+            self.rules.append(f"{u_name}:" + "|".join(q_names))
+            min_req = len(req_set)
+            hi = k - 1
+            if min_req == 0:
+                rhs = f"{self.empty_obj}|{self.lb} {v_name} {u_name}~0..{hi} {self.rb}"
+            elif min_req == 1:
+                rhs = f"{self.lb} {v_name} {u_name}~0..{hi} {self.rb}"
+            elif min_req == k:
+                rhs = f"{self.lb} {v_name} {u_name}~{hi} {self.rb}"
+            else:
+                rhs = f"{self.lb} {v_name} {u_name}~{min_req - 1}..{hi} {self.rb}"
+            self.rules.append(f"{o_name}:{rhs}")
+            return o_name, True
+
+        return None, False
+
+    def build(self) -> str | None:
+        if self.root_defs is None and "$defs" in self.root:
+            return None
+        if self.root_definitions is None and "definitions" in self.root:
+            return None
+        try:
+            root_expr, changed = self._lower_node(self.root, 0, is_root=True)
+        except _AbortUnorderedLowering:
+            return None
+        if not changed or root_expr is None:
+            return None
+        lines = [f"start:{root_expr}"]
+        lines.extend(self.rules)
+        if self.ws_flex:
+            lines.append("W:/[ \\t\\n\\r]*/")
+            if self.used_c:
+                lines.append(f"c:W {_lark_string_literal(self.item_sep)} W")
+            if self.used_d:
+                lines.append(f"d:W {_lark_string_literal(self.key_sep)} W")
+        return "\n".join(lines) + "\n"
+
+
+def json_schema_to_unordered_lark(
+    schema: str | dict[str, Any],
+    *,
+    whitespace_flexible: bool = False,
+    key_separator: str = ":",
+    item_separator: str = ",",
+    max_exact_keys: int = DEFAULT_MAX_UNORDERED_EXACT_KEYS,
+    max_total_states: int = DEFAULT_MAX_UNORDERED_DFA_STATES,
+) -> str | None:
+    """Lower closed multi-key JSON Schema objects to hybrid `2^k` subset-DFA Lark + `%json` leaves.
+
+    Returns `None` when the schema contains no closed multi-key object (`k >= 2`), hits an
+    unsupported root/container construct, uses non-`#/$defs/`/`#/definitions/` `$ref` targets or
+    nested scoping/definition keywords (`$defs`, `definitions`, `$id`, `$vocabulary`, `$anchor`,
+    `$dynamicAnchor`, `$schema`), cycles through `$ref`, exceeds nesting depth 16, exceeds
+    `max_total_states`, contains non-finite numbers, or uses separator strings with regex
+    metacharacters (signaling callers to fall back to `llguidance.JsonCompiler`).
+
+    - Closed objects with `2 <= k <= max_exact_keys` emit an exact-once `2^k` bitmask subset DFA
+      (every key appears at most once; every required key appears exactly once; all permutations accepted).
+    - Closed objects with `max_exact_keys < k <= 128` emit a bounded unordered KV loop enforcing
+      `len(required) <= count <= k` over declared property keys and value schemas (relaxing
+      exact-once duplicate-key and required-set tracking above `max_exact_keys` to prevent
+      exponential grammar blowup).
+    - Every embedded `%json` leaf carries a fresh `"x-guidance"` dict with `whitespace_flexible`,
+      `key_separator`, and `item_separator` (never promoting nested `"x-guidance"` options), plus
+      transitively reachable root `$defs`/`definitions` when referencing `$ref`.
+    """
+    if isinstance(max_exact_keys, bool) or not isinstance(max_exact_keys, int) or max_exact_keys < 0:
+        raise ValueError(f"max_exact_keys must be a non-negative integer, got {max_exact_keys!r}")
+    if isinstance(max_total_states, bool) or not isinstance(max_total_states, int) or max_total_states < 0:
+        raise ValueError(f"max_total_states must be a non-negative integer, got {max_total_states!r}")
+    key_sep = str(key_separator)
+    item_sep = str(item_separator)
+    if any(ch in _UNORDERED_REGEX_META for ch in key_sep) or any(ch in _UNORDERED_REGEX_META for ch in item_sep):
+        return None
+    if isinstance(schema, str):
+        def _reject_constant(_token: str) -> Any:
+            raise ValueError("non-finite JSON constant")
+        try:
+            root = json.loads(schema, parse_constant=_reject_constant)
+        except ValueError:
+            return None
+    else:
+        root = schema
+    if not isinstance(root, dict):
+        return None
+    return _UnorderedLarkBuilder(
+        root,
+        whitespace_flexible=bool(whitespace_flexible),
+        key_separator=key_sep,
+        item_separator=item_sep,
+        max_exact_keys=max_exact_keys,
+        max_total_states=max_total_states,
+    ).build()
+
+
+def _compile_json_schema_grammar(
+    llguidance: Any,
+    ltok: Any,
+    schema_str: str,
+    schema_obj: Any,
+    *,
+    separators: tuple[str, str],
+    whitespace_flexible: bool,
+    unordered_object_keys: bool,
+    json_compiler: Any | None = None,
+) -> tuple[Any, Any]:
+    """Compile a JSON Schema (with optional unordered-key Lark lowering) and return `(gram, matcher)`."""
+    if unordered_object_keys and isinstance(schema_obj, dict):
+        item_sep, key_sep = separators
+        lark = json_schema_to_unordered_lark(
+            schema_obj,
+            whitespace_flexible=bool(whitespace_flexible),
+            key_separator=key_sep,
+            item_separator=item_sep,
+        )
+        if lark is not None:
+            try:
+                # `LLMatcher(ltok, gram)` eagerly validates both Lark syntax and embedded `%json`
+                # sub-grammars; passing `check=False` avoids compiling the grammar twice.
+                gram = llguidance.LarkCompiler().compile(lark, check=False)
+                matcher = llguidance.LLMatcher(ltok, gram)
+                if not matcher.is_error():
+                    return gram, matcher
+            except (ValueError, RuntimeError):
+                pass
+    compiler = (
+        json_compiler
+        if json_compiler is not None
+        else llguidance.JsonCompiler(
+            separators=separators,
+            whitespace_flexible=whitespace_flexible,
+        )
+    )
+    gram = compiler.compile(schema_str)
+    return gram, llguidance.LLMatcher(ltok, gram)
 
 
 def validate_json_against_schema(
@@ -498,25 +1407,139 @@ def try_sample_topk_row(
     temperature: float,
     top_p: float = 1.0,
     rng: np.random.Generator | None = None,
-) -> int | None:
-    """Exact top-K nucleus/categorical sample from GPU top-K stats; return None if fallback needed."""
+    grammar: Any | None = None,
+    matcher: Any | None = None,
+    vocab_size: int | None = None,
+    return_was_masked: bool = False,
+) -> int | tuple[int, bool] | None:
+    """Exact top-K nucleus/categorical sample from GPU top-K stats (unconstrained or grammar-masked); return None on fallback.
+
+    When `grammar` and `matcher` are supplied (`fs-yoiv` Part C), computes exact lower/upper
+    bounds `[z_lo, z_hi]` on the grammar-valid partition function using the full-vocab `lse`
+    and `n_tail * exp(s_kth - m_valid)` tail cap, accepting ONLY when `cut_lo == cut_hi <= m_v`
+    and `valid_vals[cut_lo - 1] > s_kth` (mathematically proving zero tail token can enter the
+    `top_p` nucleus).
+    """
     eff_t = float(temperature)
+    p_top = float(top_p)
     if (
         eff_t <= 0.0
         or not np.isfinite(eff_t)
         or not np.isfinite(lse)
+        or not np.isfinite(p_top)
+        or p_top <= 0.0
         or top_vals.size < 2
         or bool(np.isnan(top_vals).any())
         or not bool(np.all(np.isfinite(top_vals)))
     ):
         return None
+
+    if grammar is not None:
+        if matcher is None:
+            return None
+        vals_f64 = top_vals.astype(np.float64)
+        ord_k = np.lexsort((top_idx, -vals_f64))
+        vals_sorted = vals_f64[ord_k]
+        idx_sorted = np.asarray(top_idx[ord_k], dtype=np.int64)
+        n_n2o = len(new_to_old)
+        if idx_sorted.size < 2 or int(idx_sorted.min()) < 0 or int(idx_sorted.max()) >= n_n2o:
+            return None
+
+        m_max_val = float(vals_sorted[0])
+        m_max_s = m_max_val / eff_t
+        w_k = np.exp((vals_sorted - m_max_val) / eff_t)
+        sum_topk = float(w_k.sum())
+        z_all = float(np.exp(float(lse) - m_max_s))
+        if not np.isfinite(z_all) or z_all <= 0.0:
+            return None
+        z_rem = max(0.0, z_all - sum_topk)
+        eff_v = int(vocab_size) if vocab_size is not None else n_n2o
+        n_tail = max(0, eff_v - int(idx_sorted.size))
+
+        cand_old = np.asarray(new_to_old[idx_sorted], dtype=np.int64)
+        mask_owner = grammar if hasattr(grammar, "_mask_ptr") else getattr(grammar, "_gh_std", None)
+        if mask_owner is not None and hasattr(matcher, "unsafe_compute_mask_ptr"):
+            lock_ctx = getattr(mask_owner, "_mask_lock", None)
+            mask_buf = mask_owner._mask_buf
+            max_mask_tid = int(mask_buf.size) * 32
+            in_mask = (cand_old >= 0) & (cand_old < max_mask_tid)
+            safe_old = np.where(in_mask, cand_old, 0)
+            if lock_ctx is not None:
+                with lock_ctx:
+                    matcher.unsafe_compute_mask_ptr(mask_owner._mask_ptr, mask_owner._mask_nbytes)
+                    cand_ok = in_mask & (
+                        ((mask_buf[safe_old >> 5] >> (safe_old & 31)) & np.uint32(1)) != 0
+                    )
+            else:
+                matcher.unsafe_compute_mask_ptr(mask_owner._mask_ptr, mask_owner._mask_nbytes)
+                cand_ok = in_mask & (
+                    ((mask_buf[safe_old >> 5] >> (safe_old & 31)) & np.uint32(1)) != 0
+                )
+        elif hasattr(matcher, "validate_tokens"):
+            cand_ok = np.array([bool(matcher.validate_tokens([int(t)])) for t in cand_old], dtype=bool)
+        else:
+            return None
+
+        if not bool(np.any(cand_ok)):
+            return None
+
+        was_masked = not bool(cand_ok[0])
+        valid_new = idx_sorted[cand_ok]
+        valid_vals = vals_sorted[cand_ok]
+        m_valid_val = float(valid_vals[0])
+        valid_w = np.exp((valid_vals - m_valid_val) / eff_t)
+        cum_w = np.cumsum(valid_w)
+        z_top_valid = float(cum_w[-1])
+        if not np.isfinite(z_top_valid) or z_top_valid <= 0.0:
+            return None
+
+        s_kth_val = float(vals_sorted[-1])
+        s_kth_rel = (s_kth_val - m_valid_val) / eff_t
+        tail_cap_kth = float(n_tail) * float(np.exp(s_kth_rel)) if n_tail > 0 else 0.0
+        shift = (m_max_val - m_valid_val) / eff_t
+        lse_err = 4.0 * 1.1920929e-7 * max(abs(float(lse)), abs(m_max_s), 1.0) + 2e-6
+        z_rem_pad = z_rem + float(np.expm1(lse_err)) * max(z_all, 1.0)
+        if n_tail == 0:
+            z_tail_hi = 0.0
+        elif shift < 700.0:
+            z_tail_hi = min(z_rem_pad * float(np.exp(shift)), tail_cap_kth)
+        else:
+            z_tail_hi = tail_cap_kth
+
+        if p_top < 1.0:
+            z_lo = z_top_valid * (1.0 - 1e-12)
+            z_hi = z_top_valid * (1.0 + 1e-12) + z_tail_hi
+            cut_lo = max(1, int(np.searchsorted(cum_w / z_lo, p_top, side="right")) + 1)
+            cut_hi = max(1, int(np.searchsorted(cum_w / z_hi, p_top, side="right")) + 1)
+            m_v = int(valid_new.size)
+            if cut_lo != cut_hi or cut_hi > m_v or float(valid_vals[cut_lo - 1]) <= s_kth_val:
+                return None
+            keep_new = valid_new[:cut_lo]
+            sub_p = valid_w[:cut_lo]
+            sub_sum = float(sub_p.sum())
+            if not np.isfinite(sub_sum) or sub_sum <= 0.0:
+                return None
+            sub_p = sub_p / sub_sum
+            gen = rng if rng is not None else np.random.default_rng()
+            picked_new = int(gen.choice(keep_new, p=sub_p))
+            picked_old = int(new_to_old[picked_new])
+            return (picked_old, was_masked) if return_was_masked else picked_old
+
+        # Unclipped categorical with grammar (top_p >= 1.0): accept only when tail mass <= 1e-7.
+        if z_tail_hi > 1e-7 * z_top_valid:
+            return None
+        sub_p = valid_w / z_top_valid
+        gen = rng if rng is not None else np.random.default_rng()
+        picked_new = int(gen.choice(valid_new, p=sub_p))
+        picked_old = int(new_to_old[picked_new])
+        return (picked_old, was_masked) if return_was_masked else picked_old
+
     probs = np.exp(top_vals.astype(np.float64) / eff_t - float(lse))
     if not bool(np.all(np.isfinite(probs))):
         return None
     order = np.lexsort((top_idx, -probs))
     sorted_p = probs[order]
     sorted_idx = top_idx[order]
-    p_top = float(top_p)
     # Exclude the entire boundary tie group so argpartition ties never bias nucleus selection.
     strict_n = int(np.sum(sorted_p > sorted_p[-1]))
     if p_top < 1.0:
@@ -533,7 +1556,10 @@ def try_sample_topk_row(
         sub_p = sub_p / sub_sum
         gen = rng if rng is not None else np.random.default_rng()
         j = int(gen.choice(keep, p=sub_p))
-        return int(new_to_old[j]) if 0 <= j < len(new_to_old) else None
+        if not (0 <= j < len(new_to_old)):
+            return None
+        picked_old = int(new_to_old[j])
+        return (picked_old, False) if return_was_masked else picked_old
 
     # Unclipped categorical (top_p >= 1.0): accept only when tail mass outside top-K is negligible.
     if float(np.sum(sorted_p[:-1])) < 0.9999:
@@ -544,7 +1570,10 @@ def try_sample_topk_row(
     sub_p = sorted_p / sub_sum
     gen = rng if rng is not None else np.random.default_rng()
     j = int(gen.choice(sorted_idx, p=sub_p))
-    return int(new_to_old[j]) if 0 <= j < len(new_to_old) else None
+    if not (0 <= j < len(new_to_old)):
+        return None
+    picked_old = int(new_to_old[j])
+    return (picked_old, False) if return_was_masked else picked_old
 
 
 def _cpu_only_env() -> bool:
@@ -578,7 +1607,9 @@ def gather_topk_stats_mlx(
 
         use_hist11 = should_use_hist11_topk_metal(n_rows, v_dim, k_eff)
     if use_hist11:
-        top_idx_mx = hist11_fp16bin_topk_f32_metal(sl_f32, k=k_eff)
+        # Enforce deterministic highest-index tie-breaking (`stable_ties=True`, `fs-yzsa` / Dead-End #269)
+        # so quantized/clamped logit plateaus never depend on relaxed atomic claim order.
+        top_idx_mx = hist11_fp16bin_topk_f32_metal(sl_f32, k=k_eff, stable_ties=True)
     else:
         top_idx_mx = mx.argpartition(sl_f32, kth=-k_eff, axis=-1)[:, -k_eff:]
     top_vals_mx = mx.take_along_axis(sl_f32, top_idx_mx, axis=-1)
@@ -596,8 +1627,60 @@ def _import_llguidance():
     return llguidance
 
 
+_BIT_SHIFTS_32: np.ndarray = np.arange(32, dtype=np.uint32)
+
+
 class GrammarHelper:
     """Thread-safe pruned-vocab `llguidance` matcher with zero-allocation bitmask mapping."""
+
+    @classmethod
+    def _resolve_init_params(
+        cls,
+        tokenizer: Any,
+        schema: str | dict[str, Any],
+        new_to_old: np.ndarray | None = None,
+        *,
+        whitespace_flexible: bool | None = False,
+        max_whitespace_run: int | None = 0,
+        eos_token_id: int | None = None,
+        separators: tuple[str, str] | None = None,
+        canon_bpe_tier_a: bool = False,
+        unordered_object_keys: bool = False,
+        _allow_ws_guard_when_fixed: bool = False,
+    ) -> dict[str, Any]:
+        schema_str = normalize_json_schema(schema)
+        ltok = tokenizer.llguidance_tokenizer() if hasattr(tokenizer, "llguidance_tokenizer") else tokenizer
+        eff_eos = int(
+            eos_token_id
+            if eos_token_id is not None
+            else getattr(tokenizer, "eos_token_id", getattr(ltok, "eos_token", 0))
+        )
+        eff_separators = (
+            separators
+            if separators is not None
+            else ((",", ": ") if whitespace_flexible is None else (",", ":"))
+        )
+        eff_ws_flex = bool(whitespace_flexible)
+        if max_whitespace_run is None:
+            eff_max_ws = DEFAULT_MAX_WHITESPACE_RUN if eff_ws_flex else 0
+        else:
+            eff_max_ws = int(max_whitespace_run)
+            if eff_max_ws < 0:
+                raise ValueError(f"max_whitespace_run must be >= 0 (0 disables), got {max_whitespace_run}")
+            if not eff_ws_flex and not _allow_ws_guard_when_fixed:
+                eff_max_ws = 0
+        vocab_sig = _compute_vocab_sig(int(ltok.vocab_size), new_to_old)
+        return {
+            "schema_str": schema_str,
+            "ltok": ltok,
+            "eos_token_id": eff_eos,
+            "separators": eff_separators,
+            "whitespace_flexible": eff_ws_flex,
+            "max_whitespace_run": eff_max_ws,
+            "canon_bpe_tier_a": bool(canon_bpe_tier_a),
+            "unordered_object_keys": bool(unordered_object_keys),
+            "vocab_sig": vocab_sig,
+        }
 
     def __init__(
         self,
@@ -606,52 +1689,71 @@ class GrammarHelper:
         new_to_old: np.ndarray | None = None,
         *,
         whitespace_flexible: bool | None = False,
+        max_whitespace_run: int | None = 0,
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = False,
+        unordered_object_keys: bool = False,
+        _allow_ws_guard_when_fixed: bool = False,
     ) -> None:
         llguidance = _import_llguidance()
+        resolved = GrammarHelper._resolve_init_params(
+            tokenizer,
+            schema,
+            new_to_old,
+            whitespace_flexible=whitespace_flexible,
+            max_whitespace_run=max_whitespace_run,
+            eos_token_id=eos_token_id,
+            separators=separators,
+            canon_bpe_tier_a=canon_bpe_tier_a,
+            unordered_object_keys=unordered_object_keys,
+            _allow_ws_guard_when_fixed=_allow_ws_guard_when_fixed,
+        )
         self.tokenizer = tokenizer
-        self.schema_str = normalize_json_schema(schema)
+        self.schema_str: str = resolved["schema_str"]
         self.schema_obj: dict[str, Any] = json.loads(self.schema_str)
-        self.ltok = tokenizer.llguidance_tokenizer() if hasattr(tokenizer, "llguidance_tokenizer") else tokenizer
-        self.eos_token_id = int(
-            eos_token_id
-            if eos_token_id is not None
-            else getattr(tokenizer, "eos_token_id", getattr(self.ltok, "eos_token", 0))
+        self.ltok = resolved["ltok"]
+        self.eos_token_id: int = resolved["eos_token_id"]
+        self.separators: tuple[str, str] = resolved["separators"]
+        self.whitespace_flexible: bool = resolved["whitespace_flexible"]
+        self.max_whitespace_run: int = resolved["max_whitespace_run"]
+        self.unordered_object_keys: bool = bool(resolved["unordered_object_keys"])
+        self.gram, m = _compile_json_schema_grammar(
+            llguidance,
+            self.ltok,
+            self.schema_str,
+            self.schema_obj,
+            separators=self.separators,
+            whitespace_flexible=self.whitespace_flexible,
+            unordered_object_keys=self.unordered_object_keys,
         )
-        eff_separators = (
-            separators
-            if separators is not None
-            else ((",", ": ") if whitespace_flexible is None else (",", ":"))
-        )
-        eff_whitespace_flexible = bool(whitespace_flexible)
-        self.separators = eff_separators
-        self.whitespace_flexible = eff_whitespace_flexible
-        self.gram = llguidance.JsonCompiler(
-            separators=eff_separators,
-            whitespace_flexible=eff_whitespace_flexible,
-        ).compile(self.schema_str)
-        m = llguidance.LLMatcher(self.ltok, self.gram)
         self.upfront_ff: list[int] = list(m.compute_ff_tokens())
-        if new_to_old is None:
-            self.new_to_old = np.arange(int(self.ltok.vocab_size), dtype=np.int32)
-        else:
-            self.new_to_old = np.asarray(new_to_old, dtype=np.int32)
-        self.k_word = self.new_to_old >> 5
-        self.k_bit = self.new_to_old & 31
+        self.new_to_old, self.k_word, self.k_bit, self._vocab_sig = _resolve_vocab_arrays(
+            int(self.ltok.vocab_size),
+            new_to_old,
+        )
+        self._is_identity_vocab: bool = bool(
+            len(self.new_to_old) <= int(self.ltok.vocab_size)
+            and np.array_equal(
+                self.new_to_old,
+                np.arange(len(self.new_to_old), dtype=self.new_to_old.dtype),
+            )
+        )
         n_words = (int(self.ltok.vocab_size) + 31) // 32
         self._mask_lock = threading.Lock()
         self._mask_buf = np.empty(n_words, dtype=np.uint32)
         self._mask_ptr = int(self._mask_buf.ctypes.data)
         self._mask_nbytes = int(self._mask_buf.nbytes)
         self._llguidance = llguidance
-        self.canon_bpe_tier_a = bool(canon_bpe_tier_a)
+        self.canon_bpe_tier_a = bool(resolved["canon_bpe_tier_a"])
         self._canon_bpe_profile: CanonBPEProfile | None = (
             get_canon_bpe_profile(self.ltok, include_other_valid=False) if self.canon_bpe_tier_a else None
         )
+        self._ws_profile: WhitespaceProfile | None = (
+            get_whitespace_profile(self.ltok) if self.max_whitespace_run > 0 else None
+        )
 
-    def new_matcher(self):
+    def new_matcher(self, *, consume_upfront: bool = True):
         m: Any = self._llguidance.LLMatcher(self.ltok, self.gram)
         if self._canon_bpe_profile is not None:
             m = CanonBPEGuardedMatcher(
@@ -659,9 +1761,19 @@ class GrammarHelper:
                 CanonBPEStaticGuard(self._canon_bpe_profile, eos_token_id=self.eos_token_id),
                 enforce_dynamic=False,
             )
-        if self.upfront_ff:
-            m.consume_tokens(self.upfront_ff)
+        if self._ws_profile is not None and self.max_whitespace_run > 0:
+            m = WhitespaceGuardedMatcher(m, WhitespaceGuard(self.max_whitespace_run, self._ws_profile))
+        if consume_upfront and self.upfront_ff:
+            consume_tokens_non_poisoning(
+                m, self.upfront_ff, allow_guard_fail_open=True, vocab_size=int(self.ltok.vocab_size)
+            )
         return m
+
+    def active_valid_mask(self, matcher: Any) -> np.ndarray:
+        """Snapshot the current grammar and guard mask in active output-row order."""
+        with self._mask_lock:
+            matcher.unsafe_compute_mask_ptr(self._mask_ptr, self._mask_nbytes)
+            return ((self._mask_buf[self.k_word] >> self.k_bit) & 1) != 0
 
     def pick_valid_token(
         self,
@@ -675,6 +1787,7 @@ class GrammarHelper:
         fallback_to_full_vocab: bool = False,
         full_logits_1d: np.ndarray | Callable[[], np.ndarray] | None = None,
         full_candidate_logits_fn: Callable[[np.ndarray], np.ndarray | None] | None = None,
+        active_candidate_logits_fn: Callable[[np.ndarray], np.ndarray | None] | None = None,
     ) -> tuple[int, bool]:
         vocab_sz = int(self.ltok.vocab_size)
         if temperature <= 0.0:
@@ -686,6 +1799,72 @@ class GrammarHelper:
                 if matcher.validate_tokens([int(argmax_idx)]):
                     return int(argmax_idx), False
 
+        # Fast sparse O(K) bitmask extraction for unpruned/identity-vocab heads when active_candidate_logits_fn is supplied.
+        if callable(logits_1d) and active_candidate_logits_fn is not None:
+            is_id_vocab = getattr(self, "_is_identity_vocab", None)
+            if is_id_vocab is None:
+                is_id_vocab = bool(
+                    len(self.new_to_old) <= vocab_sz
+                    and np.array_equal(
+                        self.new_to_old,
+                        np.arange(len(self.new_to_old), dtype=self.new_to_old.dtype),
+                    )
+                )
+                self._is_identity_vocab = is_id_vocab
+            if is_id_vocab:
+                n_act = len(self.new_to_old)
+                n_act_words = (n_act + 31) >> 5
+                sparse_cands: np.ndarray | None = None
+                was_masked_fast = True
+                eos_allowed_fast = False
+                with self._mask_lock:
+                    matcher.unsafe_compute_mask_ptr(self._mask_ptr, self._mask_nbytes)
+                    nz_words = np.flatnonzero(self._mask_buf[:n_act_words])
+                    if 0 < nz_words.size <= 4096:
+                        w_vals = self._mask_buf[nz_words]
+                        wi, bi = np.nonzero(((w_vals[:, None] >> _BIT_SHIFTS_32) & np.uint32(1)) != 0)
+                        cand_ids = ((nz_words[wi] << 5) | bi).astype(np.int32)
+                        if cand_ids.size > 0 and int(cand_ids[-1]) >= n_act:
+                            cand_ids = cand_ids[cand_ids < n_act]
+                        if 1 <= cand_ids.size <= 4096:
+                            sparse_cands = cand_ids
+                            if 0 <= argmax_idx < vocab_sz:
+                                was_masked_fast = not bool(
+                                    (self._mask_buf[argmax_idx >> 5] >> (argmax_idx & 31)) & 1
+                                )
+                            else:
+                                was_masked_fast = cand_ids.size < n_act
+                            eos_orig = int(getattr(self, "eos_token_id", 0))
+                            eos_allowed_fast = bool(
+                                0 <= eos_orig < n_act
+                                and ((self._mask_buf[eos_orig >> 5] >> (eos_orig & 31)) & 1)
+                            )
+                if sparse_cands is not None:
+                    raw_active = active_candidate_logits_fn(sparse_cands)
+                    if raw_active is not None:
+                        cand_arr = np.asarray(raw_active, dtype=np.float32)
+                        if cand_arr.ndim == 1 and len(cand_arr) == sparse_cands.size:
+                            fallback_tok = (
+                                int(getattr(self, "eos_token_id", 0))
+                                if eos_allowed_fast
+                                else int(sparse_cands[0])
+                            )
+                            if temperature <= 0.0:
+                                best_c = safe_argmax_1d(cand_arr)
+                                return (
+                                    int(sparse_cands[best_c]) if best_c >= 0 else fallback_tok
+                                ), bool(was_masked_fast if best_c >= 0 else True)
+                            picked_c = _sample_from_logits(
+                                cand_arr,
+                                sparse_cands,
+                                temperature=temperature,
+                                top_p=top_p,
+                                rng=rng,
+                            )
+                            return (
+                                picked_c if picked_c >= 0 else fallback_tok
+                            ), bool(was_masked_fast if picked_c >= 0 else True)
+
         # Protect shared `_mask_buf` across concurrent threads; copy bit slices before releasing lock.
         with self._mask_lock:
             matcher.unsafe_compute_mask_ptr(self._mask_ptr, self._mask_nbytes)
@@ -694,8 +1873,7 @@ class GrammarHelper:
             valid_ids: np.ndarray | None = None
             argmax_full_allowed: bool | None = None
             if not any_allowed and fallback_to_full_vocab:
-                bit_shifts = np.arange(32, dtype=np.uint32)
-                valid_mask = ((self._mask_buf[:, None] >> bit_shifts) & 1).ravel()[:vocab_sz] != 0
+                valid_mask = ((self._mask_buf[:, None] >> _BIT_SHIFTS_32) & 1).ravel()[:vocab_sz] != 0
                 valid_ids = np.flatnonzero(valid_mask).astype(np.int32)
             elif any_allowed and not (0 <= argmax_idx < len(allowed)) and 0 <= argmax_idx < vocab_sz:
                 argmax_full_allowed = bool((self._mask_buf[argmax_idx >> 5] >> (argmax_idx & 31)) & 1)
@@ -763,6 +1941,37 @@ class GrammarHelper:
                 return int(self.new_to_old[int(valid_new[0])])
             return eos_orig
 
+        if callable(logits_1d) and active_candidate_logits_fn is not None:
+            n_allowed = int(np.count_nonzero(allowed))
+            if 1 <= n_allowed <= 4096:
+                allowed_active_indices = np.flatnonzero(allowed).astype(np.int32)
+                raw_active = active_candidate_logits_fn(allowed_active_indices)
+                if raw_active is not None:
+                    cand_arr = np.asarray(raw_active, dtype=np.float32)
+                    if cand_arr.ndim == 1 and len(cand_arr) == n_allowed:
+                        if 0 <= argmax_idx < len(allowed):
+                            was_masked_c = not bool(allowed[argmax_idx])
+                        elif argmax_full_allowed is not None:
+                            was_masked_c = not argmax_full_allowed
+                        else:
+                            was_masked_c = n_allowed < len(allowed)
+                        cand_orig_ids = self.new_to_old[allowed_active_indices]
+                        if temperature <= 0.0:
+                            best_c = safe_argmax_1d(cand_arr)
+                            if best_c < 0:
+                                return _nan_safe_valid_fallback(allowed), True
+                            return int(cand_orig_ids[best_c]), bool(was_masked_c)
+                        picked_c = _sample_from_logits(
+                            cand_arr,
+                            cand_orig_ids,
+                            temperature=temperature,
+                            top_p=top_p,
+                            rng=rng,
+                        )
+                        if picked_c < 0:
+                            return _nan_safe_valid_fallback(allowed), True
+                        return picked_c, bool(was_masked_c)
+
         logits_arr = logits_1d() if callable(logits_1d) else logits_1d
         pruned_logits = (
             logits_arr[self.new_to_old]
@@ -790,20 +1999,524 @@ class GrammarHelper:
     def validate_token_sequence(self, full_ids: Sequence[int]) -> bool:
         """Verify that `full_ids` is strictly accepted from initial state and stops in an accepting state."""
         m = self._llguidance.LLMatcher(self.ltok, self.gram)
+        vsz = int(self.ltok.vocab_size)
         idx = 0
         n = len(full_ids)
         while idx < n:
             ff = m.compute_ff_tokens()
             if ff and list(full_ids[idx : idx + len(ff)]) == ff:
-                m.consume_tokens(ff)
+                if not consume_tokens_non_poisoning(m, ff, allow_guard_fail_open=True, vocab_size=vsz):
+                    return False
                 idx += len(ff)
                 continue
             tid = int(full_ids[idx])
-            if not m.validate_tokens([tid]):
+            if tid < 0 or tid >= vsz or not m.validate_tokens([tid]):
                 return False
-            m.consume_token(tid)
+            if not consume_tokens_non_poisoning(m, [tid], allow_guard_fail_open=True, vocab_size=vsz):
+                return False
             idx += 1
         return bool(m.is_stopped() and m.is_accepting())
+
+
+class GrammarHelperCache:
+    """Thread-safe bounded LRU (`max_entries=64`, `<= 4 MiB`) cache for compiled `GrammarHelper` instances."""
+
+    def __init__(self, max_entries: int = DEFAULT_GRAMMAR_CACHE_ENTRIES) -> None:
+        if isinstance(max_entries, bool) or int(max_entries) < 1:
+            raise ValueError(f"max_entries must be a positive integer, got {max_entries!r}")
+        self.max_entries: int = int(max_entries)
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[Any, ...], GrammarHelper] = OrderedDict()
+        self._hits: int = 0
+        self._misses: int = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def approx_bytes(self) -> int:
+        """Approximate resident numpy/mask byte footprint across cached entries (deduplicating shared tables)."""
+        with self._lock:
+            seen_ids: set[int] = set()
+            total = 0
+            for gh in self._entries.values():
+                for arr in (
+                    getattr(gh, "_mask_buf", None),
+                    getattr(gh, "k_word", None),
+                    getattr(gh, "k_bit", None),
+                ):
+                    if isinstance(arr, np.ndarray) and id(arr) not in seen_ids:
+                        seen_ids.add(id(arr))
+                        total += int(arr.nbytes)
+            return total
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            size = len(self._entries)
+            hits = self._hits
+            misses = self._misses
+        return {
+            "size": size,
+            "max_entries": self.max_entries,
+            "hits": hits,
+            "misses": misses,
+            "approx_bytes": self.approx_bytes(),
+        }
+
+    def get_or_compile(
+        self,
+        tokenizer: Any,
+        schema: str | dict[str, Any],
+        new_to_old: np.ndarray | None = None,
+        *,
+        helper_cls: type[GrammarHelper] = GrammarHelper,
+        whitespace_flexible: Any = _UNSET,
+        separators: Any = _UNSET,
+        max_whitespace_run: Any = _UNSET,
+        eos_token_id: Any = _UNSET,
+        canon_bpe_tier_a: Any = _UNSET,
+        unordered_object_keys: Any = _UNSET,
+        **extra_kwargs: Any,
+    ) -> GrammarHelper:
+        """Return a cached `helper_cls` for `(schema, layout, guard, vocab_sig)` or compile outside the lock."""
+        resolve_fn = getattr(helper_cls, "_resolve_init_params", GrammarHelper._resolve_init_params)
+        init_names, init_has_varkw = _callable_accepted_kwargs(helper_cls.__init__)
+        resolve_names, resolve_has_varkw = _callable_accepted_kwargs(resolve_fn)
+
+        resolve_kw: dict[str, Any] = {}
+        init_kw: dict[str, Any] = {}
+        if whitespace_flexible is not _UNSET:
+            resolve_kw["whitespace_flexible"] = whitespace_flexible
+            init_kw["whitespace_flexible"] = whitespace_flexible
+        if max_whitespace_run is not _UNSET:
+            resolve_kw["max_whitespace_run"] = max_whitespace_run
+            init_kw["max_whitespace_run"] = max_whitespace_run
+        if eos_token_id is not _UNSET:
+            resolve_kw["eos_token_id"] = eos_token_id
+            init_kw["eos_token_id"] = eos_token_id
+        if separators is not _UNSET:
+            resolve_kw["separators"] = separators
+            if separators is not None or "separators" in init_names or init_has_varkw:
+                init_kw["separators"] = separators
+        if canon_bpe_tier_a is not _UNSET and canon_bpe_tier_a is not None:
+            accepts_canon = "canon_bpe_tier_a" in init_names or init_has_varkw
+            if not accepts_canon:
+                if bool(canon_bpe_tier_a):
+                    raise ValueError(
+                        f"canon_bpe_tier_a=True is strictly Gemma-4-only (Row 190); unsupported by {helper_cls.__name__}"
+                    )
+            else:
+                init_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
+                if "canon_bpe_tier_a" in resolve_names or resolve_has_varkw:
+                    resolve_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
+        if unordered_object_keys is not _UNSET and unordered_object_keys is not None:
+            accepts_unordered = "unordered_object_keys" in init_names or init_has_varkw
+            if not accepts_unordered:
+                if bool(unordered_object_keys):
+                    raise ValueError(f"unordered_object_keys=True is unsupported by {helper_cls.__name__}")
+            else:
+                init_kw["unordered_object_keys"] = bool(unordered_object_keys)
+                if "unordered_object_keys" in resolve_names or resolve_has_varkw:
+                    resolve_kw["unordered_object_keys"] = bool(unordered_object_keys)
+
+        for ek, ev in extra_kwargs.items():
+            init_kw[ek] = ev
+            if ek in resolve_names or resolve_has_varkw:
+                resolve_kw[ek] = ev
+
+        resolved = resolve_fn(tokenizer, schema, new_to_old, **resolve_kw)
+        ltok = resolved["ltok"]
+        extra_key = tuple(sorted((k, _canonicalize_cache_val(v)) for k, v in extra_kwargs.items()))
+        cache_key = (
+            helper_cls,
+            resolved["schema_str"],
+            resolved["whitespace_flexible"],
+            resolved["separators"],
+            resolved["max_whitespace_run"],
+            resolved["eos_token_id"],
+            resolved["canon_bpe_tier_a"],
+            bool(resolved.get("unordered_object_keys", False)),
+            resolved["vocab_sig"],
+            (id(ltok), int(ltok.vocab_size)),
+            extra_key,
+        )
+        with self._lock:
+            existing = self._entries.get(cache_key)
+            if existing is not None and existing.ltok is ltok:
+                self._entries.move_to_end(cache_key)
+                self._hits += 1
+                return existing
+
+        compiled = helper_cls(tokenizer, resolved["schema_str"], new_to_old, **init_kw)
+
+        with self._lock:
+            existing = self._entries.get(cache_key)
+            if existing is not None and existing.ltok is ltok:
+                self._entries.move_to_end(cache_key)
+                self._hits += 1
+                return existing
+            self._misses += 1
+            self._entries[cache_key] = compiled
+            self._entries.move_to_end(cache_key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+            return compiled
+
+
+def pick_valid_token_safe(
+    g_slot: Any,
+    model: Any,
+    matcher: Any,
+    logits_1d: np.ndarray | Callable[[], np.ndarray],
+    argmax_j: int,
+    *,
+    x_row_mx: Any | None = None,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    rng: np.random.Generator | None = None,
+) -> tuple[int, bool]:
+    """Invoke `pick_valid_token` with lazy `O(K)` / full-vocab logit fallback when pruned vocab misses."""
+    can_full = (
+        x_row_mx is not None
+        and getattr(model, "remapper", None) is not None
+        and hasattr(model, "compute_full_vocab_logits_1d")
+    )
+    can_cand = can_full and callable(getattr(model, "compute_candidate_vocab_logits_1d", None))
+    lazy_full = (lambda: model.compute_full_vocab_logits_1d(x_row_mx, apply_softcap=True)) if can_full else None
+    lazy_cand = (
+        (lambda valid_ids: model.compute_candidate_vocab_logits_1d(x_row_mx, valid_ids, apply_softcap=True))
+        if can_cand
+        else None
+    )
+    try:
+        return g_slot.pick_valid_token(
+            matcher,
+            logits_1d,
+            argmax_j,
+            temperature=temperature,
+            top_p=top_p,
+            rng=rng,
+            fallback_to_full_vocab=can_full,
+            full_logits_1d=lazy_full,
+            full_candidate_logits_fn=lazy_cand,
+        )
+    except TypeError:
+        try:
+            return g_slot.pick_valid_token(
+                matcher,
+                logits_1d,
+                argmax_j,
+                temperature=temperature,
+                top_p=top_p,
+                rng=rng,
+                fallback_to_full_vocab=can_full,
+                full_logits_1d=lazy_full,
+            )
+        except TypeError:
+            if temperature > 0.0:
+                return g_slot.pick_valid_token(
+                    matcher, logits_1d, argmax_j, temperature=temperature, top_p=top_p, rng=rng
+                )
+            return g_slot.pick_valid_token(matcher, logits_1d, argmax_j)
+
+
+def find_whitespace_guards(matcher: Any) -> list[Any]:
+    """Locate all wrapped `WhitespaceGuard` instances across `_inner`, `kind_m`, and `std_m` links."""
+    guards: list[Any] = []
+    seen_m: set[int] = set()
+    seen_g: set[int] = set()
+    stack: list[Any] = [matcher]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen_m:
+            continue
+        seen_m.add(id(cur))
+        guard = getattr(cur, "whitespace_guard", None)
+        if (
+            guard is not None
+            and hasattr(guard, "_history")
+            and hasattr(guard, "in_string")
+            and id(guard) not in seen_g
+        ):
+            seen_g.add(id(guard))
+            guards.append(guard)
+        for child_attr in ("_inner", "kind_m", "std_m"):
+            child = getattr(cur, child_attr, None)
+            if child is not None:
+                stack.append(child)
+    return guards
+
+
+@contextmanager
+def preserve_whitespace_guards(matcher: Any, *, enabled: bool = True) -> Iterator[None]:
+    """Save/restore all nested `WhitespaceGuard._history` (and live state on error) across zero-clone probes.
+
+    Prevents `_HISTORY_LIMIT=256` erosion on long guarded JSON streams without masking active exceptions.
+    Asserts live-state invariance only when the wrapped probe exits normally.
+    """
+    guards = find_whitespace_guards(matcher) if (enabled and matcher is not None) else []
+    if not guards:
+        yield
+        return
+    saved = [(g, (g.in_string, g.escaped, g.run), list(g._history)) for g in guards]
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        for g, pre_live, pre_hist in saved:
+            g._history[:] = pre_hist
+            if not succeeded:
+                g.in_string, g.escaped, g.run = pre_live
+    for g, pre_live, _ in saved:
+        if (g.in_string, g.escaped, g.run) != pre_live:
+            raise RuntimeError("WhitespaceGuard live state drifted across speculative rollback")
+
+
+class MatcherRoundTx:
+    """Atomic round transaction for a grammar matcher (`zero-clone` fast path + `deep_copy` cap fallback)."""
+
+    __slots__ = (
+        "_orig",
+        "work",
+        "_using_live",
+        "_has_zc",
+        "_zc_consumed",
+        "_staged_tokens",
+        "_guard_snaps",
+        "_vocab_limit",
+    )
+
+    def __init__(self, matcher: Any | None, *, vocab_size: int | None = None) -> None:
+        self._orig = matcher
+        self._zc_consumed = 0
+        self._staged_tokens: list[int] = []
+        self._guard_snaps: list[tuple[Any, tuple[Any, Any, Any], list[Any]]] = []
+        self._has_zc = False
+        self._vocab_limit: int | None = _resolve_vocab_limit(matcher, vocab_size)
+        if matcher is None:
+            self.work = None
+            self._using_live = False
+        elif supports_zero_clone_rollback(matcher, 1):
+            self.work = matcher
+            self._using_live = True
+            self._has_zc = True
+            self._guard_snaps = [
+                (g, (g.in_string, g.escaped, g.run), list(g._history))
+                for g in find_whitespace_guards(matcher)
+            ]
+        elif supports_deep_copy(matcher):
+            self.work = matcher.deep_copy()
+            self._using_live = False
+        else:
+            self.work = matcher
+            self._using_live = True
+
+    def _restore_guards(self) -> None:
+        for g, pre_live, pre_hist in self._guard_snaps:
+            g.in_string, g.escaped, g.run = pre_live
+            g._history[:] = pre_hist
+
+    def _promote_to_copy_if_needed(self, add_count: int) -> None:
+        if not self._using_live or self.work is None or not self._has_zc:
+            return
+        needed = self._zc_consumed + add_count
+        if supports_zero_clone_rollback(self._orig, needed):
+            return
+        if not supports_deep_copy(self._orig):
+            raise RuntimeError(
+                f"Grammar matcher rollback capacity exceeded ({needed} tokens) without deep_copy support"
+            )
+        if self._zc_consumed > 0:
+            rollback_matcher_exact(self._orig, self._zc_consumed)
+        self._restore_guards()
+        self._zc_consumed = 0
+        self._using_live = False
+        clone = self._orig.deep_copy()
+        if self._staged_tokens:
+            ok = consume_tokens_non_poisoning(
+                clone,
+                self._staged_tokens,
+                allow_guard_fail_open=True,
+                vocab_size=self._vocab_limit,
+            )
+            if not ok:
+                raise RuntimeError("Cloned grammar matcher failed to replay staged tokens")
+        self.work = clone
+
+    @staticmethod
+    def _unwrap_base_matcher(matcher: Any) -> Any:
+        """Unwrap guard / sync wrappers (`kind_m`, `_inner`) down to the unguarded base matcher."""
+        cur = matcher
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            kind_m = getattr(cur, "kind_m", None)
+            if kind_m is not None:
+                cur = kind_m
+                continue
+            inner = getattr(cur, "_inner", None)
+            if inner is not None:
+                cur = inner
+                continue
+            break
+        return cur
+
+    @classmethod
+    def _base_matcher_accepts_token(
+        cls,
+        work: Any,
+        tok_id: int,
+        *,
+        vocab_size: int | None = None,
+    ) -> bool:
+        """Non-destructively verify whether the unguarded base matcher accepts `tok_id`."""
+        tid = int(tok_id)
+        if tid < 0:
+            return False
+        eff_vlim = _resolve_vocab_limit(work, vocab_size)
+        if eff_vlim is not None and tid >= eff_vlim:
+            return False
+        base = cls._unwrap_base_matcher(work)
+        if base is None or base is work:
+            return False
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(base)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                if tid >= n_bits:
+                    return False
+                if tid >= max(0, n_bits - 32) and not _bitmask_token_allowed(bm, tid):
+                    return False
+        val_fn = getattr(base, "validate_tokens", None)
+        if callable(val_fn):
+            raw = val_fn([tid])
+            return raw if isinstance(raw, bool) else (int(raw) == 1)
+        try_fn = getattr(base, "try_consume_tokens", None)
+        rb_fn = getattr(base, "rollback", None)
+        if callable(try_fn) and callable(rb_fn):
+            n_probe = int(try_fn([tid]))
+            if n_probe == 1:
+                rollback_matcher_exact(base, 1)
+                return True
+            return False
+        return False
+
+    def _consume_live_zc_span(self, toks: list[int]) -> None:
+        """Consume `toks` via non-poisoning `try_consume_tokens`, permitting guard-only fail-open / forced FF commits."""
+        eff_vlim = _resolve_vocab_limit(self.work, self._vocab_limit)
+        for tid in toks:
+            if tid < 0 or (eff_vlim is not None and tid >= eff_vlim):
+                raise RuntimeError(
+                    f"Grammar matcher rejected out-of-range token {tid} (vocab_limit={eff_vlim})"
+                )
+        tail_check_below: int | None = None
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(self.work)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                for tid in toks:
+                    if tid >= n_bits:
+                        raise RuntimeError(
+                            f"Grammar matcher rejected out-of-range token {tid} (bitmask_bits={n_bits})"
+                        )
+                safe_below = max(0, n_bits - 32)
+                if any(tid >= safe_below for tid in toks):
+                    tail_check_below = safe_below
+        pos = 0
+        total = len(toks)
+        while pos < total:
+            if tail_check_below is not None:
+                if toks[pos] >= tail_check_below:
+                    cur_bm = _raw_bitmask_bytes(self.work)
+                    if cur_bm is not None and not _bitmask_token_allowed(cur_bm, toks[pos]):
+                        raise RuntimeError(
+                            f"Grammar matcher failed to consume token {toks[pos]} (consumed {pos}/{total})"
+                        )
+                    rem = [toks[pos]]
+                else:
+                    end = pos + 1
+                    while end < total and toks[end] < tail_check_below:
+                        end += 1
+                    rem = toks[pos:end]
+            else:
+                rem = toks[pos:]
+            n_ok = int(self.work.try_consume_tokens(rem))
+            if n_ok > 0:
+                self._zc_consumed += n_ok
+                self._staged_tokens.extend(rem[:n_ok])
+                pos += n_ok
+                if pos >= total:
+                    return
+                if n_ok == len(rem):
+                    continue
+            rem_tok = toks[pos]
+            if self._base_matcher_accepts_token(self.work, rem_tok, vocab_size=eff_vlim):
+                ok = self.work.consume_token(rem_tok)
+                if ok is False:
+                    raise RuntimeError(
+                        f"Grammar matcher failed to commit guard-overridden token {rem_tok} (consumed {pos}/{total})"
+                    )
+                self._zc_consumed += 1
+                self._staged_tokens.append(rem_tok)
+                pos += 1
+            else:
+                raise RuntimeError(
+                    f"Grammar matcher failed to consume token {rem_tok} (consumed {pos}/{total})"
+                )
+
+    def consume_token(self, tok_id: int) -> None:
+        if self.work is None:
+            return
+        tid = int(tok_id)
+        self._promote_to_copy_if_needed(1)
+        if self._using_live and self._has_zc:
+            self._consume_live_zc_span([tid])
+        else:
+            ok = consume_tokens_non_poisoning(
+                self.work,
+                [tid],
+                allow_guard_fail_open=True,
+                vocab_size=self._vocab_limit,
+            )
+            if not ok:
+                raise RuntimeError(f"Grammar matcher failed to consume token {tid}")
+            self._staged_tokens.append(tid)
+
+    def consume_tokens(self, tok_ids: Sequence[int]) -> None:
+        if self.work is None or not tok_ids:
+            return
+        toks = [int(t) for t in tok_ids]
+        self._promote_to_copy_if_needed(len(toks))
+        if self._using_live and self._has_zc:
+            self._consume_live_zc_span(toks)
+        else:
+            ok = consume_tokens_non_poisoning(
+                self.work,
+                toks,
+                allow_guard_fail_open=True,
+                vocab_size=self._vocab_limit,
+            )
+            if not ok:
+                raise RuntimeError(f"Grammar matcher failed to consume token span of length {len(toks)}")
+            self._staged_tokens.extend(toks)
+
+    def rollback(self) -> None:
+        if self._using_live and self._has_zc and self._orig is not None:
+            if self._zc_consumed > 0 and supports_zero_clone_rollback(self._orig, self._zc_consumed):
+                rollback_matcher_exact(self._orig, self._zc_consumed)
+            self._restore_guards()
+        self._zc_consumed = 0
+        self._staged_tokens.clear()
+
+    def commit(self) -> Any:
+        self._zc_consumed = 0
+        self._staged_tokens.clear()
+        return self.work
 
 
 _BENIGN_STRUCTURAL_MARKERS: tuple[str, ...] = (
@@ -1174,47 +2887,101 @@ class SyncMatcher:
 
     def try_consume_tokens(self, tokens: Sequence[int]) -> int:
         toks = [int(t) for t in tokens]
-        n = int(self.kind_m.try_consume_tokens(toks))
+        if not toks:
+            return 0
+        eff_vlim = _resolve_vocab_limit(self.kind_m)
+        allowed_len = 0
+        for tid in toks:
+            if tid < 0 or (eff_vlim is not None and tid >= eff_vlim):
+                break
+            allowed_len += 1
+        if allowed_len == 0:
+            return 0
+        sub = toks[:allowed_len]
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(self.kind_m)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                safe_below = max(0, n_bits - 32)
+                trim = 0
+                for tid in sub:
+                    if tid >= n_bits:
+                        break
+                    trim += 1
+                sub = sub[:trim]
+                if not sub:
+                    return 0
+                if any(tid >= safe_below for tid in sub):
+                    consumed = 0
+                    for tid in sub:
+                        if tid >= safe_below:
+                            cur_bm = _raw_bitmask_bytes(self.kind_m)
+                            if cur_bm is not None and not _bitmask_token_allowed(cur_bm, tid):
+                                break
+                        if int(self.kind_m.try_consume_tokens([tid])) != 1:
+                            break
+                        consumed += 1
+                    if consumed > 0:
+                        self._record_consumed(sub[:consumed])
+                    return consumed
+        n = int(self.kind_m.try_consume_tokens(sub))
         if n <= 0:
             return 0
-        self._record_consumed(toks[:n])
+        self._record_consumed(sub[:n])
         return n
 
     def consume_token(self, tok_id: int) -> bool:
         tid = int(tok_id)
-        ok = bool(self.kind_m.consume_token(tid))
+        ok = consume_tokens_non_poisoning(self.kind_m, [tid], allow_guard_fail_open=True)
         if ok:
             self._record_consumed([tid])
         return ok
 
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
         toks = [int(t) for t in tokens]
-        ok = bool(self.kind_m.consume_tokens(toks))
+        if not toks:
+            return True
+        ok = consume_tokens_non_poisoning(self.kind_m, toks, allow_guard_fail_open=True)
         if ok:
             self._record_consumed(toks)
         return ok
+
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        if n > len(self._sync_history):
+            return False
+        kind_can = getattr(self.kind_m, "can_rollback", None)
+        if callable(kind_can) and not kind_can(n):
+            return False
+        popped = self._sync_history[-n:]
+        std_rb = sum(1 for _, did_std in popped if did_std)
+        if std_rb > 0 and self.std_m is not None:
+            std_can = getattr(self.std_m, "can_rollback", None)
+            if callable(std_can) and not std_can(std_rb):
+                return False
+        return True
 
     def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
             return True
+        if not self.can_rollback(n):
+            return False
+        popped = self._sync_history[-n:]
+        std_rb = sum(1 for _, did_std in popped if did_std)
         if self.kind_m.rollback(n) is False:
             return False
-        if n <= len(self._sync_history):
-            popped = self._sync_history[-n:]
-            std_rb = sum(1 for _, did_std in popped if did_std)
-            if std_rb > 0 and self.std_m is not None:
-                if self.std_m.rollback(std_rb) is False:
-                    return False
-            del self._sync_history[-n:]
-            self._synced = popped[0][0]
-        else:
-            all_std_rb = sum(1 for _, did_std in self._sync_history if did_std)
-            if all_std_rb > 0 and self.std_m is not None:
-                if self.std_m.rollback(all_std_rb) is False:
-                    return False
-            self._sync_history.clear()
-            self._synced = self.std_m is not None
+        if std_rb > 0 and self.std_m is not None:
+            if self.std_m.rollback(std_rb) is False:
+                # `kind_m` already rolled back `n` tokens; truncate history and mark desynced
+                # so `std_m` is never treated as aligned with `kind_m`.
+                del self._sync_history[-n:]
+                self._synced = False
+                return False
+        del self._sync_history[-n:]
+        self._synced = popped[0][0]
         return True
 
     def compute_ff_tokens(self) -> list[int]:
@@ -1233,6 +3000,17 @@ class SyncMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return True
+        eff_vlim = _resolve_vocab_limit(self.kind_m)
+        if any(t < 0 or (eff_vlim is not None and t >= eff_vlim) for t in toks):
+            return False
+        if eff_vlim is None:
+            bm = _raw_bitmask_bytes(self.kind_m)
+            if bm is not None:
+                n_bits = len(bm) * 8
+                if any(t >= n_bits for t in toks):
+                    return False
+                if len(toks) == 1 and toks[0] >= max(0, n_bits - 32) and not _bitmask_token_allowed(bm, toks[0]):
+                    return False
         raw = self.kind_m.validate_tokens(toks)
         if isinstance(raw, bool):
             return raw
@@ -1271,6 +3049,443 @@ def compute_rolling_doc_order(
     if sort_by_length and n_docs > eff_b_slots:
         return sorted(range(n_docs), key=lambda d: -len(suf_ids_list[d]))
     return list(range(n_docs))
+
+
+GrammarCacheKey = (
+    str
+    | tuple[tuple[str, str], str]
+    | tuple[tuple[str, str], bool, str]
+    | tuple[tuple[str, str], bool, bool, str]
+)
+
+
+def _helper_identity(helper: Any) -> tuple[Any, ...]:
+    return (
+        getattr(helper, "schema_str", None),
+        getattr(helper, "separators", (",", ":")),
+        bool(getattr(helper, "whitespace_flexible", False)),
+        int(getattr(helper, "max_whitespace_run", 0) or 0),
+        getattr(helper, "eos_token_id", None),
+        bool(getattr(helper, "canon_bpe_tier_a", False)),
+        bool(getattr(helper, "unordered_object_keys", False)),
+    )
+
+
+class PerDocGrammarHelper:
+    """Unified per-document JSON grammar router supporting both `from_schemas` and `doc_schema_keys + schema_for_key`.
+
+    - **Helper-list / `from_schemas` mode** (`doc_helpers: Sequence[GrammarHelper | None]`):
+      Routes each document index to its compiled `GrammarHelper`, automatically selecting a shared
+      `std_helper` and wrapping compatible narrow matchers in `SyncMatcher` when `sync_ff_with_std=True`.
+    - **Key-mapped / `schema_for_key` mode** (`gh_std, doc_order, *, doc_schema_keys, schema_for_key`):
+      Drop-in `GrammarHelper` for rolling decode that lazily compiles narrower schemas keyed by
+      `doc_schema_keys[doc_idx]`, preserves caller `grammar_cache` keying, and hands out per-doc matchers.
+    """
+
+    def __init__(
+        self,
+        doc_helpers_or_std: Sequence[Any | None] | Any,
+        doc_order: Sequence[int] = (),
+        *,
+        std_helper: Any | None = None,
+        doc_schema_keys: dict[int, str] | None = None,
+        schema_for_key: Callable[[str], str] | None = None,
+        grammar_cache: dict[GrammarCacheKey, tuple[Any, list[int]]] | None = None,
+        sync_ff_with_std: bool | None = None,
+    ) -> None:
+        if schema_for_key is not None or not isinstance(doc_helpers_or_std, Sequence):
+            if schema_for_key is None:
+                raise TypeError(
+                    "PerDocGrammarHelper requires either a Sequence of doc helpers or `schema_for_key`"
+                )
+            self._init_keyed_mode(
+                doc_helpers_or_std,
+                doc_order=doc_order,
+                doc_schema_keys=doc_schema_keys,
+                schema_for_key=schema_for_key,
+                grammar_cache=grammar_cache,
+                sync_ff_with_std=bool(sync_ff_with_std) if sync_ff_with_std is not None else False,
+            )
+        else:
+            self._init_helpers_mode(
+                doc_helpers_or_std,
+                std_helper=std_helper,
+                sync_ff_with_std=True if sync_ff_with_std is None else bool(sync_ff_with_std),
+            )
+
+    def _init_helpers_mode(
+        self,
+        doc_helpers: Sequence[Any | None],
+        *,
+        std_helper: Any | None = None,
+        sync_ff_with_std: bool = True,
+    ) -> None:
+        self._mode = "helpers"
+        self._doc_helpers: list[Any | None] = list(doc_helpers)
+        self._sync_ff_with_std = bool(sync_ff_with_std)
+
+        group_map: dict[tuple[Any, ...], int] = {}
+        unique_helpers: list[Any] = []
+        unique_first: dict[int, int] = {}
+        unique_counts: dict[int, int] = {}
+        self._schema_groups: list[int | None] = []
+        for idx, h in enumerate(self._doc_helpers):
+            if h is None:
+                self._schema_groups.append(None)
+                continue
+            ident = _helper_identity(h)
+            gid = group_map.get(ident)
+            if gid is None:
+                gid = len(group_map)
+                group_map[ident] = gid
+                unique_helpers.append(h)
+                unique_first[gid] = idx
+                unique_counts[gid] = 0
+            unique_counts[gid] += 1
+            self._schema_groups.append(gid)
+
+        if std_helper is not None:
+            self.std_helper: Any | None = std_helper
+        elif unique_helpers:
+            best_h = unique_helpers[0]
+            best_key = (-1, -1, 0, 0)
+            for gid, cand in enumerate(unique_helpers):
+                cand_up = cand.upfront_ff
+                if cand_up:
+                    prefix_docs = sum(
+                        1
+                        for h in self._doc_helpers
+                        if h is not None
+                        and len(cand_up) <= len(h.upfront_ff)
+                        and h.upfront_ff[: len(cand_up)] == cand_up
+                    )
+                else:
+                    prefix_docs = 0
+                score = (
+                    prefix_docs,
+                    unique_counts[gid],
+                    -len(cand_up),
+                    -unique_first[gid],
+                )
+                if score > best_key:
+                    best_key = score
+                    best_h = cand
+            self.std_helper = best_h
+        else:
+            self.std_helper = None
+
+        self._gh_std = self.std_helper
+        self.tok = getattr(self.std_helper, "tokenizer", None) if self.std_helper is not None else None
+        self.tokenizer = self.tok
+        self.ltok = getattr(self.std_helper, "ltok", None) if self.std_helper is not None else None
+        self.upfront_ff = list(self.std_helper.upfront_ff) if self.std_helper is not None else []
+        self.new_to_old = getattr(self.std_helper, "new_to_old", None) if self.std_helper is not None else None
+        self.canon_bpe_tier_a = bool(getattr(self.std_helper, "canon_bpe_tier_a", False))
+        self.unordered_object_keys = bool(getattr(self.std_helper, "unordered_object_keys", False))
+        self._doc_order: list[int] = list(range(len(self._doc_helpers)))
+        self._cursor = 0
+        self.dispatched_doc_indices: list[int] = []
+
+        self._std_ident = _helper_identity(self.std_helper) if self.std_helper is not None else None
+        self._sync_idents: set[tuple[Any, ...]] = set()
+        if self._sync_ff_with_std and self.std_helper is not None:
+            std_up = self.std_helper.upfront_ff
+            if std_up:
+                n_std = len(std_up)
+                for h in unique_helpers:
+                    ident = _helper_identity(h)
+                    if ident == self._std_ident:
+                        continue
+                    if len(h.upfront_ff) >= n_std and h.upfront_ff[:n_std] == std_up:
+                        self._sync_idents.add(ident)
+
+    def _init_keyed_mode(
+        self,
+        gh_std: Any,
+        *,
+        doc_order: Sequence[int] = (),
+        doc_schema_keys: dict[int, str] | None = None,
+        schema_for_key: Callable[[str], str],
+        grammar_cache: dict[GrammarCacheKey, tuple[Any, list[int]]] | None = None,
+        sync_ff_with_std: bool = False,
+    ) -> None:
+        llguidance = _import_llguidance()
+        self._mode = "keyed"
+        self._llguidance = llguidance
+        self._gh_std = gh_std
+        self.std_helper = gh_std
+        self.tok = getattr(gh_std, "tok", getattr(gh_std, "tokenizer", None))
+        self.tokenizer = self.tok
+        self.ltok = gh_std.ltok
+        self.upfront_ff = gh_std.upfront_ff
+        self.new_to_old = gh_std.new_to_old
+        self._schema_for_key = schema_for_key
+        self._separators = getattr(gh_std, "separators", (",", ":"))
+        self._whitespace_flexible = bool(getattr(gh_std, "whitespace_flexible", False))
+        self._max_whitespace_run = int(getattr(gh_std, "max_whitespace_run", 0) or 0)
+        self._eos_token_id = getattr(
+            gh_std,
+            "eos_token_id",
+            getattr(self.tok, "eos_token_id", getattr(self.ltok, "eos_token", None)),
+        )
+        self._canon_bpe_tier_a = bool(getattr(gh_std, "canon_bpe_tier_a", False))
+        self.canon_bpe_tier_a = self._canon_bpe_tier_a
+        self._unordered_object_keys = bool(getattr(gh_std, "unordered_object_keys", False))
+        self.unordered_object_keys = self._unordered_object_keys
+        self._canon_bpe_profile = getattr(gh_std, "_canon_bpe_profile", None) if self._canon_bpe_tier_a else None
+        if self._canon_bpe_tier_a and self._canon_bpe_profile is None:
+            self._canon_bpe_profile = get_canon_bpe_profile(self.ltok, include_other_valid=False)
+        self._ws_profile = get_whitespace_profile(self.ltok) if self._max_whitespace_run > 0 else None
+        self._compiler = llguidance.JsonCompiler(
+            separators=self._separators,
+            whitespace_flexible=self._whitespace_flexible,
+        )
+        self._grammar_cache: dict[GrammarCacheKey, tuple[Any, list[int]]] = (
+            grammar_cache if grammar_cache is not None else {}
+        )
+        self._doc_order = list(doc_order)
+        self._doc_schema_keys: dict[int, str] = dict(doc_schema_keys or {})
+        self._cursor = 0
+        self.dispatched_doc_indices: list[int] = []
+        self._doc_helpers = []
+        self._schema_groups = []
+        self._sync_idents = set()
+
+        self._use_standard_upfront: set[str] = set()
+        for key in set(self._doc_schema_keys.values()):
+            gram, up_ff = self.get_grammar_entry(key)
+            if sync_ff_with_std and (
+                up_ff[: len(self.upfront_ff)] == self.upfront_ff
+                or llguidance.LLMatcher(self.ltok, gram).validate_tokens(self.upfront_ff) == len(self.upfront_ff)
+            ):
+                self._use_standard_upfront.add(key)
+
+    @classmethod
+    def from_schemas(
+        cls,
+        tokenizer: Any,
+        schemas: Sequence[str | dict[str, Any] | None],
+        new_to_old: np.ndarray | None = None,
+        *,
+        whitespace_flexible: Any = _UNSET,
+        max_whitespace_run: Any = _UNSET,
+        eos_token_id: Any = _UNSET,
+        separators: Any = _UNSET,
+        canon_bpe_tier_a: Any = _UNSET,
+        unordered_object_keys: Any = _UNSET,
+        std_schema: str | dict[str, Any] | None = None,
+        sync_ff_with_std: bool = True,
+        helper_cls: type[GrammarHelper] = GrammarHelper,
+        grammar_cache: GrammarHelperCache | None = None,
+    ) -> "PerDocGrammarHelper":
+        compiled: dict[str, GrammarHelper] = {}
+
+        def compile_one(schema: str | dict[str, Any]) -> GrammarHelper:
+            key = normalize_json_schema(schema)
+            helper = compiled.get(key)
+            if helper is None:
+                if grammar_cache is not None:
+                    helper = grammar_cache.get_or_compile(
+                        tokenizer,
+                        key,
+                        new_to_old,
+                        helper_cls=helper_cls,
+                        whitespace_flexible=whitespace_flexible,
+                        separators=separators,
+                        max_whitespace_run=max_whitespace_run,
+                        eos_token_id=eos_token_id,
+                        canon_bpe_tier_a=canon_bpe_tier_a,
+                        unordered_object_keys=unordered_object_keys,
+                    )
+                else:
+                    init_names, init_has_varkw = _callable_accepted_kwargs(helper_cls.__init__)
+                    init_kw: dict[str, Any] = {}
+                    if whitespace_flexible is not _UNSET:
+                        init_kw["whitespace_flexible"] = whitespace_flexible
+                    if max_whitespace_run is not _UNSET:
+                        init_kw["max_whitespace_run"] = max_whitespace_run
+                    if eos_token_id is not _UNSET:
+                        init_kw["eos_token_id"] = eos_token_id
+                    if separators is not _UNSET and (separators is not None or "separators" in init_names or init_has_varkw):
+                        init_kw["separators"] = separators
+                    if canon_bpe_tier_a is not _UNSET and canon_bpe_tier_a is not None:
+                        if "canon_bpe_tier_a" in init_names or init_has_varkw:
+                            init_kw["canon_bpe_tier_a"] = bool(canon_bpe_tier_a)
+                        elif bool(canon_bpe_tier_a):
+                            raise ValueError(
+                                f"canon_bpe_tier_a=True is strictly Gemma-4-only (Row 190); unsupported by {helper_cls.__name__}"
+                            )
+                    if unordered_object_keys is not _UNSET and unordered_object_keys is not None:
+                        if "unordered_object_keys" in init_names or init_has_varkw:
+                            init_kw["unordered_object_keys"] = bool(unordered_object_keys)
+                        elif bool(unordered_object_keys):
+                            raise ValueError(f"unordered_object_keys=True is unsupported by {helper_cls.__name__}")
+                    helper = helper_cls(tokenizer, key, new_to_old, **init_kw)
+                compiled[key] = helper
+            return helper
+
+        doc_helpers = [None if s is None else compile_one(s) for s in schemas]
+        std_helper = None if std_schema is None else compile_one(std_schema)
+        return cls(doc_helpers, std_helper=std_helper, sync_ff_with_std=sync_ff_with_std)
+
+    def get_grammar_entry(self, key: str) -> tuple[Any, list[int]]:
+        """`(compiled grammar, its upfront fast-forward tokens)` for a schema key (keyed mode)."""
+        if self._mode != "keyed":
+            raise RuntimeError("get_grammar_entry is only available in schema_for_key mode")
+        cache_key: GrammarCacheKey
+        if self._unordered_object_keys:
+            cache_key = (self._separators, self._whitespace_flexible, True, key)
+        elif self._whitespace_flexible:
+            cache_key = (self._separators, True, key)
+        else:
+            cache_key = key if self._separators == (",", ":") else (self._separators, key)
+        entry = self._grammar_cache.get(cache_key)
+        if entry is None:
+            schema_str = normalize_json_schema(self._schema_for_key(key))
+            schema_obj: Any = None
+            if self._unordered_object_keys:
+                try:
+                    schema_obj = json.loads(schema_str)
+                except (TypeError, ValueError):
+                    schema_obj = None
+            gram, probe_m = _compile_json_schema_grammar(
+                self._llguidance,
+                self.ltok,
+                schema_str,
+                schema_obj,
+                separators=self._separators,
+                whitespace_flexible=self._whitespace_flexible,
+                unordered_object_keys=self._unordered_object_keys,
+                json_compiler=self._compiler,
+            )
+            up_ff = list(probe_m.compute_ff_tokens())
+            entry = (gram, up_ff)
+            self._grammar_cache[cache_key] = entry
+        return entry
+
+    def __len__(self) -> int:
+        if self._mode == "helpers":
+            return len(self._doc_helpers)
+        return len(self._doc_order)
+
+    def helper_for_doc(self, doc_idx: int) -> Any | None:
+        if self._mode == "helpers":
+            return self._doc_helpers[int(doc_idx)]
+        return self._gh_std
+
+    def schema_group_for_doc(self, doc_idx: int) -> int | None:
+        if self._mode == "helpers":
+            return self._schema_groups[int(doc_idx)]
+        key = self._doc_schema_keys.get(int(doc_idx))
+        return 0 if key is None else (hash(key) & 0x7FFFFFFF)
+
+    def uses_sync_for_doc(self, doc_idx: int) -> bool:
+        if self._mode == "helpers":
+            h = self._doc_helpers[int(doc_idx)]
+            return h is not None and _helper_identity(h) in self._sync_idents
+        key = self._doc_schema_keys.get(int(doc_idx))
+        return key is not None and key in self._use_standard_upfront
+
+    def upfront_ff_for_doc(self, doc_idx: int) -> list[int]:
+        d_i = int(doc_idx)
+        if self._mode == "keyed":
+            key = self._doc_schema_keys.get(d_i)
+            if key is None or key in self._use_standard_upfront:
+                return list(self._gh_std.upfront_ff)
+            return list(self.get_grammar_entry(key)[1])
+        h = self._doc_helpers[d_i]
+        if h is None:
+            return []
+        if _helper_identity(h) in self._sync_idents:
+            assert self.std_helper is not None
+            return list(self.std_helper.upfront_ff)
+        return list(h.upfront_ff)
+
+    def new_matcher_for_doc(self, doc_idx: int, *, consume_upfront: bool = True) -> Any | None:
+        d_i = int(doc_idx)
+        if self._mode == "keyed":
+            self._cursor += 1
+            self.dispatched_doc_indices.append(d_i)
+            key = self._doc_schema_keys.get(d_i)
+            if key is not None:
+                gram, up_ff = self.get_grammar_entry(key)
+                m: Any = self._llguidance.LLMatcher(self.ltok, gram)
+                if self._canon_bpe_profile is not None:
+                    m = CanonBPEGuardedMatcher(
+                        m,
+                        CanonBPEStaticGuard(self._canon_bpe_profile, eos_token_id=self._eos_token_id),
+                        enforce_dynamic=False,
+                    )
+                if self._ws_profile is not None and self._max_whitespace_run > 0:
+                    m = WhitespaceGuardedMatcher(m, WhitespaceGuard(self._max_whitespace_run, self._ws_profile))
+                if key in self._use_standard_upfront:
+                    if consume_upfront and self.upfront_ff:
+                        consume_tokens_non_poisoning(
+                            m, self.upfront_ff, allow_guard_fail_open=True, vocab_size=int(self.ltok.vocab_size)
+                        )
+                    std_m = (
+                        self._gh_std.new_matcher()
+                        if consume_upfront
+                        else self._gh_std.new_matcher(consume_upfront=False)
+                    )
+                    return SyncMatcher(m, std_m)
+                if consume_upfront and up_ff:
+                    consume_tokens_non_poisoning(
+                        m, up_ff, allow_guard_fail_open=True, vocab_size=int(self.ltok.vocab_size)
+                    )
+                return m
+            return (
+                self._gh_std.new_matcher()
+                if consume_upfront
+                else self._gh_std.new_matcher(consume_upfront=False)
+            )
+
+        h = self._doc_helpers[d_i]
+        if h is None:
+            return None
+        if _helper_identity(h) in self._sync_idents:
+            assert self.std_helper is not None
+            kind_m = h.new_matcher(consume_upfront=False)
+            std_m = self.std_helper.new_matcher(consume_upfront=False)
+            sm = SyncMatcher(kind_m, std_m)
+            if consume_upfront and self.std_helper.upfront_ff:
+                consume_tokens_non_poisoning(
+                    sm,
+                    self.std_helper.upfront_ff,
+                    allow_guard_fail_open=True,
+                    vocab_size=int(self.std_helper.ltok.vocab_size),
+                )
+            return sm
+        return h.new_matcher(consume_upfront=consume_upfront)
+
+    def new_matcher(self, *, consume_upfront: bool = True) -> Any:
+        if self._cursor < len(self._doc_order):
+            doc_idx = self._doc_order[self._cursor]
+            if self._mode == "helpers":
+                self._cursor += 1
+                self.dispatched_doc_indices.append(int(doc_idx))
+            return self.new_matcher_for_doc(doc_idx, consume_upfront=consume_upfront)
+        self._cursor += 1
+        return self._gh_std.new_matcher(consume_upfront=consume_upfront)
+
+    def pick_valid_token(
+        self,
+        matcher: Any,
+        logits_1d: Any,
+        argmax_idx: int,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[int, bool]:
+        return self._gh_std.pick_valid_token(matcher, logits_1d, argmax_idx, *args, **kwargs)
+
+    def validate_token_sequence(self, full_ids: Sequence[int]) -> bool:
+        return bool(self._gh_std.validate_token_sequence(full_ids))
+
+    def validate_token_sequence_for_doc(self, doc_idx: int, full_ids: Sequence[int]) -> bool:
+        h = self.helper_for_doc(doc_idx)
+        if h is None:
+            return True
+        return bool(h.validate_token_sequence(full_ids))
 
 
 _CANON_PROFILE_LOCK = threading.Lock()
@@ -1367,6 +3582,236 @@ def rollback_matcher_exact(matcher: Any, count: int) -> None:
     res = matcher.rollback(n)
     if res is False:
         raise RuntimeError(f"Grammar matcher rollback({n}) returned False.")
+
+
+def _has_guard_wrapper(matcher: Any) -> bool:
+    for node in _iter_wrapped_matchers(matcher):
+        if (
+            getattr(node, "_guard", None) is not None
+            or getattr(node, "whitespace_guard", None) is not None
+            or getattr(node, "canon_guard", None) is not None
+        ):
+            return True
+    return False
+
+
+def _guarded_vocab_limit(matcher: Any) -> int | None:
+    lim: int | None = None
+    for node in _iter_wrapped_matchers(matcher):
+        for v_attr in ("_vocab_size", "vocab_size"):
+            vsz = getattr(node, v_attr, None)
+            if isinstance(vsz, int) and not isinstance(vsz, bool) and vsz > 0:
+                lim = vsz if lim is None else min(lim, vsz)
+        for g_attr in ("_guard", "whitespace_guard", "canon_guard"):
+            guard = getattr(node, g_attr, None)
+            prof = getattr(guard, "profile", None) if guard is not None else None
+            vsz = getattr(prof, "vocab_size", None) if prof is not None else None
+            if isinstance(vsz, int) and not isinstance(vsz, bool) and vsz > 0:
+                lim = vsz if lim is None else min(lim, vsz)
+    return lim
+
+
+def _resolve_vocab_limit(matcher: Any, vocab_size: int | None = None) -> int | None:
+    lim = _guarded_vocab_limit(matcher)
+    if vocab_size is not None and not isinstance(vocab_size, bool):
+        v = int(vocab_size)
+        if v > 0:
+            lim = v if lim is None else min(lim, v)
+    return lim
+
+
+def _raw_bitmask_bytes(matcher: Any) -> bytes | None:
+    """Return raw `LLMatcher.compute_bitmask()` bytes for bare matchers lacking an explicit vocab limit."""
+    base = MatcherRoundTx._unwrap_base_matcher(matcher)
+    if base is None:
+        return None
+    fn = getattr(base, "compute_bitmask", None)
+    if not callable(fn):
+        return None
+    bm = fn()
+    if isinstance(bm, (bytes, bytearray, memoryview)):
+        return bytes(bm)
+    return None
+
+
+def _bitmask_token_allowed(bm: bytes, tid: int) -> bool:
+    if tid < 0 or tid >= (len(bm) * 8):
+        return False
+    return bool((bm[tid >> 3] >> (tid & 7)) & 1)
+
+
+def validate_token_non_poisoning(
+    matcher: Any,
+    tok_id: int,
+    *,
+    vocab_size: int | None = None,
+) -> bool:
+    """Non-destructively validate a single token without throwing `OverflowError` or poisoning `LLMatcher`."""
+    tid = int(tok_id)
+    if tid < 0:
+        return False
+    eff_vlim = _resolve_vocab_limit(matcher, vocab_size)
+    if eff_vlim is not None:
+        if tid >= eff_vlim:
+            return False
+    else:
+        bm = _raw_bitmask_bytes(matcher)
+        if bm is not None:
+            n_bits = len(bm) * 8
+            if tid >= n_bits:
+                return False
+            if tid >= max(0, n_bits - 32) and not _bitmask_token_allowed(bm, tid):
+                return False
+    val_fn = getattr(matcher, "validate_tokens", None)
+    if callable(val_fn):
+        raw = val_fn([tid])
+        return raw if isinstance(raw, bool) else (int(raw) == 1)
+    if supports_zero_clone_rollback(matcher, 1):
+        with preserve_whitespace_guards(matcher):
+            n = int(matcher.try_consume_tokens([tid]))
+            if n == 1:
+                rollback_matcher_exact(matcher, 1)
+                return True
+        return False
+    return False
+
+
+def consume_tokens_non_poisoning(
+    matcher: Any,
+    tokens: Sequence[int],
+    *,
+    allow_guard_fail_open: bool = True,
+    vocab_size: int | None = None,
+) -> bool:
+    """Atomically consume all `tokens` via non-poisoning `try_consume_tokens`, rolling back partial hits.
+
+    Never invokes raw `LLMatcher.consume_token(s)` on grammar-invalid tokens or forwards out-of-range
+    (`t < 0` or `t >= eff_vlim`) tokens into `llguidance` (which permanently sets `is_error() == True`
+    / `stop_reason() == "InternalError"`, even after `rollback()`). When `allow_guard_fail_open=True`
+    and `matcher` wraps a guard (`WhitespaceGuardedMatcher` / `CanonBPEGuardedMatcher`), permits
+    committing tokens that the unguarded base matcher explicitly validates (e.g., forced Lark FF runs
+    or deadlock-avoidance fail-open picks) while failing closed without poisoning on invalid tokens.
+    """
+    toks = [int(t) for t in tokens]
+    total = len(toks)
+    if total == 0:
+        return True
+    eff_vlim = _resolve_vocab_limit(matcher, vocab_size)
+    if any(t < 0 or (eff_vlim is not None and t >= eff_vlim) for t in toks):
+        return False
+    if eff_vlim is None:
+        bm = _raw_bitmask_bytes(matcher)
+        if bm is not None:
+            n_bits = len(bm) * 8
+            if any(t >= n_bits for t in toks):
+                return False
+            safe_below = max(0, n_bits - 32)
+            if any(t >= safe_below for t in toks):
+                if total == 1:
+                    if not _bitmask_token_allowed(bm, toks[0]):
+                        return False
+                else:
+                    # Step around final-word padding indices `[vocab_size, n_bits)` so an OOV
+                    # token can never reach raw `LLMatcher.try_consume_tokens`.
+                    consumed = 0
+                    try:
+                        for tid in toks:
+                            if tid >= safe_below:
+                                cur_bm = _raw_bitmask_bytes(matcher)
+                                if cur_bm is not None and not _bitmask_token_allowed(cur_bm, tid):
+                                    break
+                            if not consume_tokens_non_poisoning(
+                                matcher,
+                                [tid],
+                                allow_guard_fail_open=allow_guard_fail_open,
+                                vocab_size=None,
+                            ):
+                                break
+                            consumed += 1
+                    except BaseException:
+                        if consumed > 0:
+                            rollback_matcher_exact(matcher, consumed)
+                        raise
+                    if consumed == total:
+                        return True
+                    if consumed > 0:
+                        rollback_matcher_exact(matcher, consumed)
+                    return False
+
+    try_fn = getattr(matcher, "try_consume_tokens", None)
+    if not callable(try_fn):
+        if total == 1:
+            return bool(matcher.consume_token(toks[0]))
+        return bool(matcher.consume_tokens(toks))
+
+    has_direct_try = any("try_consume_tokens" in cls.__dict__ for cls in type(matcher).__mro__)
+    has_direct_consume = any(
+        ("consume_token" in cls.__dict__ or "consume_tokens" in cls.__dict__)
+        for cls in type(matcher).__mro__
+    )
+    if has_direct_consume and not has_direct_try:
+        # Proxy overrides `consume_token(s)` without defining `try_consume_tokens` (delegated via
+        # `__getattr__`): pre-validate each token without poisoning `LLMatcher` while honoring
+        # `allow_guard_fail_open` and still invoking the proxy's `consume_token(s)` hook on valid tokens.
+        has_guard = _has_guard_wrapper(matcher)
+        pos = 0
+        try:
+            for tok in toks:
+                if has_guard and not allow_guard_fail_open:
+                    val_fn = getattr(matcher, "validate_tokens", None)
+                    if callable(val_fn):
+                        raw_ok = val_fn([tok])
+                        if not (raw_ok if isinstance(raw_ok, bool) else int(raw_ok) == 1):
+                            break
+                    else:
+                        if int(try_fn([tok])) != 1:
+                            break
+                        rollback_matcher_exact(matcher, 1)
+                elif not MatcherRoundTx._base_matcher_accepts_token(matcher, tok, vocab_size=eff_vlim):
+                    break
+                if not bool(matcher.consume_token(tok)):
+                    break
+                pos += 1
+        except BaseException:
+            if pos > 0:
+                rollback_matcher_exact(matcher, pos)
+            raise
+        if pos == total:
+            return True
+        if pos > 0:
+            rollback_matcher_exact(matcher, pos)
+        return False
+
+    n_ok = int(try_fn(toks))
+    if n_ok == total:
+        return True
+
+    pos = max(0, min(n_ok, total))
+    try:
+        if allow_guard_fail_open and _has_guard_wrapper(matcher):
+            while pos < total:
+                if pos > n_ok:
+                    step_ok = int(try_fn(toks[pos:]))
+                    if step_ok > 0:
+                        pos += min(step_ok, total - pos)
+                        if pos >= total:
+                            return True
+                rem_tok = toks[pos]
+                if not MatcherRoundTx._base_matcher_accepts_token(matcher, rem_tok, vocab_size=eff_vlim):
+                    break
+                if not bool(matcher.consume_token(rem_tok)):
+                    break
+                pos += 1
+            if pos >= total:
+                return True
+    except BaseException:
+        if pos > 0:
+            rollback_matcher_exact(matcher, pos)
+        raise
+
+    if pos > 0:
+        rollback_matcher_exact(matcher, pos)
+    return False
 
 
 def _has_active_dynamic_guard(matcher: Any) -> bool:
@@ -1702,8 +4147,13 @@ class CanonBPEStaticGuard:
     def accept_many(self, token_ids: Sequence[int]) -> None:
         _ = token_ids
 
-    def rollback(self, count: int) -> None:
+    def can_rollback(self, count: int) -> bool:
         _ = count
+        return True
+
+    def rollback(self, count: int) -> bool:
+        _ = count
+        return True
 
     def is_static_blocked(self, token_id: int) -> bool:
         tid = int(token_id)
@@ -1741,6 +4191,7 @@ class CanonBPEGuard:
         "eos_token_id",
         "_buf_limit",
         "_tokens",
+        "_evicted",
         "_cached_anchor_len",
         "_cached_anchor_bytes",
         "_cached_anchor_re",
@@ -1768,6 +4219,7 @@ class CanonBPEGuard:
         # Retain `HISTORY_LIMIT + max_window_tokens` so `rollback(256)` still leaves >= `max_window_tokens`.
         self._buf_limit = self._HISTORY_LIMIT + self.max_window_tokens
         self._tokens: list[int] = []
+        self._evicted: bool = False
         self._cached_anchor_len: int = -1
         self._cached_anchor_bytes: bytes = b""
         self._cached_anchor_re: list[int] = []
@@ -1787,6 +4239,7 @@ class CanonBPEGuard:
 
     def reset(self) -> None:
         self._tokens.clear()
+        self._evicted = False
         self._invalidate_cache()
 
     def deep_copy(self) -> CanonBPEGuard:
@@ -1797,12 +4250,14 @@ class CanonBPEGuard:
             eos_token_id=self.eos_token_id,
         )
         cloned._tokens = list(self._tokens)
+        cloned._evicted = self._evicted
         return cloned
 
     def accept(self, token_id: int) -> None:
         self._tokens.append(int(token_id))
         if len(self._tokens) > self._buf_limit:
             del self._tokens[: len(self._tokens) - self._buf_limit]
+            self._evicted = True
         self._invalidate_cache()
 
     def accept_many(self, token_ids: Sequence[int]) -> None:
@@ -1811,17 +4266,28 @@ class CanonBPEGuard:
         self._tokens.extend(int(t) for t in token_ids)
         if len(self._tokens) > self._buf_limit:
             del self._tokens[: len(self._tokens) - self._buf_limit]
+            self._evicted = True
         self._invalidate_cache()
 
-    def rollback(self, count: int) -> None:
+    def can_rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
-            return
-        if n <= len(self._tokens):
-            del self._tokens[-n:]
-        else:
-            self._tokens.clear()
+            return True
+        if n > len(self._tokens):
+            return False
+        if self._evicted and (len(self._tokens) - n) < self.max_window_tokens:
+            return False
+        return True
+
+    def rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        if not self.can_rollback(n):
+            return False
+        del self._tokens[-n:]
         self._invalidate_cache()
+        return True
 
     def is_static_blocked(self, token_id: int) -> bool:
         tid = int(token_id)
@@ -2003,6 +4469,9 @@ class CanonBPEGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return True
+        vsz = self._guard.profile.vocab_size
+        if any(t < 0 or t >= vsz for t in toks):
+            return False
         if self._enforce_dynamic:
             if not self._guard.is_canonical_sequence(toks):
                 return False
@@ -2018,8 +4487,11 @@ class CanonBPEGuardedMatcher:
         toks = [int(t) for t in tokens]
         if not toks:
             return 0
+        vsz = self._guard.profile.vocab_size
         if len(toks) == 1:
             t0 = toks[0]
+            if t0 < 0 or t0 >= vsz:
+                return 0
             if self._enforce_dynamic:
                 if not self._guard.is_canonical_next(t0):
                     return 0
@@ -2035,7 +4507,7 @@ class CanonBPEGuardedMatcher:
             if len(self._guard._tokens) + len(toks) <= self._guard._buf_limit:
                 try:
                     for tid in toks:
-                        if not self._guard.is_canonical_next(tid):
+                        if tid < 0 or tid >= vsz or not self._guard.is_canonical_next(tid):
                             break
                         self._guard.accept(tid)
                         allowed_len += 1
@@ -2051,13 +4523,13 @@ class CanonBPEGuardedMatcher:
                 )
                 probe._tokens = list(self._guard._tokens[-self._guard.max_window_tokens :])
                 for tid in toks:
-                    if not probe.is_canonical_next(tid):
+                    if tid < 0 or tid >= vsz or not probe.is_canonical_next(tid):
                         break
                     probe.accept(tid)
                     allowed_len += 1
         else:
             for tid in toks:
-                if self._guard.is_static_blocked(tid):
+                if tid < 0 or tid >= vsz or self._guard.is_static_blocked(tid):
                     break
                 allowed_len += 1
         if allowed_len == 0:
@@ -2068,29 +4540,57 @@ class CanonBPEGuardedMatcher:
         return n
 
     def consume_token(self, tok_id: int) -> bool:
-        """Delegate unconditionally like `WhitespaceGuardedMatcher.consume_token` so fail-open picks commit."""
+        """Delegate through non-poisoning commit so fail-open picks commit without poisoning."""
         tid = int(tok_id)
-        ok = bool(self._inner.consume_token(tid))
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            [tid],
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
             self._guard.accept(tid)
         return ok
 
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
-        """Delegate unconditionally like `WhitespaceGuardedMatcher.consume_tokens` so forced FF commits."""
+        """Delegate through non-poisoning commit so forced FF commits atomically without poisoning."""
         toks = [int(t) for t in tokens]
-        ok = bool(self._inner.consume_tokens(toks))
+        if not toks:
+            return True
+        ok = consume_tokens_non_poisoning(
+            self._inner,
+            toks,
+            allow_guard_fail_open=True,
+            vocab_size=self._guard.profile.vocab_size,
+        )
         if ok:
             self._guard.accept_many(toks)
         return ok
+
+    def can_rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        guard_can = getattr(self._guard, "can_rollback", None)
+        if callable(guard_can):
+            if not guard_can(n):
+                return False
+        elif hasattr(self._guard, "_tokens") and n > len(self._guard._tokens):
+            return False
+        inner_can = getattr(self._inner, "can_rollback", None)
+        if callable(inner_can) and not inner_can(n):
+            return False
+        return True
 
     def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
             return True
+        if not self.can_rollback(n):
+            return False
         if self._inner.rollback(n) is False:
             return False
-        self._guard.rollback(n)
-        return True
+        return self._guard.rollback(n) is not False
 
     def compute_ff_tokens(self) -> list[int]:
         return list(self._inner.compute_ff_tokens())
@@ -2183,7 +4683,16 @@ class ZeroCloneGaaDSpeculativeVerifier:
         if int(max_rollback_depth) < 1:
             raise ValueError(f"max_rollback_depth must be >= 1, got {max_rollback_depth}")
         self.stop_token_ids = frozenset(int(t) for t in stop_token_ids)
-        self.vocab_size = None if vocab_size is None else int(vocab_size)
+        if vocab_size is not None:
+            self.vocab_size: int | None = int(vocab_size)
+        else:
+            ltok = getattr(json_gram, "ltok", None) if json_gram is not None else None
+            inferred_vsz = getattr(ltok, "vocab_size", None) if ltok is not None else None
+            self.vocab_size = (
+                int(inferred_vsz)
+                if isinstance(inferred_vsz, int) and not isinstance(inferred_vsz, bool) and inferred_vsz > 0
+                else None
+            )
         self.new_to_old = new_to_old
         self.old_to_new = old_to_new
         self.json_gram = json_gram
@@ -2251,7 +4760,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
                 safe.append(dt)
         finally:
             if consumed > 0:
-                matcher.rollback(consumed)
+                rollback_matcher_exact(matcher, consumed)
         return safe
 
     def build_gaad_draft_plan(
@@ -2292,7 +4801,9 @@ class ZeroCloneGaaDSpeculativeVerifier:
                         clean_take.append(t)
                     if not clean_take:
                         break
-                    if not matcher.consume_tokens(clean_take):
+                    if not consume_tokens_non_poisoning(
+                        matcher, clean_take, allow_guard_fail_open=True, vocab_size=self.vocab_size
+                    ):
                         break
                     consumed += len(clean_take)
                     for t in clean_take:
@@ -2332,7 +4843,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
                     break
         finally:
             if consumed > 0:
-                matcher.rollback(consumed)
+                rollback_matcher_exact(matcher, consumed)
             _restore_pld_state(pld_drafter, pld_snap)
         return plan
 
@@ -2353,7 +4864,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
           - `pick_token_fn(slot_idx, matcher, emitted_history)` MUST return either a token in
             `stop_token_ids` or a grammar-valid token for the current `matcher` state (e.g. via
             `GrammarHelper.pick_valid_token`); returning a grammar-invalid token raises
-            `RuntimeError` and may leave raw `LLMatcher` in an error state.
+            `RuntimeError` and atomically rolls back without poisoning `LLMatcher`.
         """
         m_pend = len(pending_tokens)
         if m_pend < 1:
@@ -2389,7 +4900,9 @@ class ZeroCloneGaaDSpeculativeVerifier:
             nonlocal matcher_consumed
             if not ff_slice:
                 return 0
-            if not matcher.consume_tokens(ff_slice):
+            if not consume_tokens_non_poisoning(
+                matcher, ff_slice, allow_guard_fail_open=True, vocab_size=self.vocab_size
+            ):
                 raise RuntimeError(f"Deterministic FF consume failed on {len(ff_slice)} tokens")
             matcher_consumed += len(ff_slice)
             return len(ff_slice)
@@ -2438,7 +4951,13 @@ class ZeroCloneGaaDSpeculativeVerifier:
                 if target_tok in self.stop_token_ids:
                     stopped = True
                     break
-                if not matcher.consume_token(target_tok):
+                if (
+                    target_tok < 0
+                    or (self.vocab_size is not None and target_tok >= self.vocab_size)
+                    or not consume_tokens_non_poisoning(
+                        matcher, [target_tok], allow_guard_fail_open=True, vocab_size=self.vocab_size
+                    )
+                ):
                     raise RuntimeError(f"pick_token_fn returned grammar-invalid token {target_tok}")
                 matcher_consumed += 1
                 emitted.append(target_tok)
@@ -2487,7 +5006,13 @@ class ZeroCloneGaaDSpeculativeVerifier:
                         if bonus_tok in self.stop_token_ids:
                             stopped = True
                         else:
-                            if not matcher.consume_token(bonus_tok):
+                            if (
+                                bonus_tok < 0
+                                or (self.vocab_size is not None and bonus_tok >= self.vocab_size)
+                                or not consume_tokens_non_poisoning(
+                                    matcher, [bonus_tok], allow_guard_fail_open=True, vocab_size=self.vocab_size
+                                )
+                            ):
                                 raise RuntimeError(f"bonus pick_token_fn returned grammar-invalid token {bonus_tok}")
                             matcher_consumed += 1
                             emitted.append(bonus_tok)
@@ -2509,7 +5034,7 @@ class ZeroCloneGaaDSpeculativeVerifier:
                                     next_pending = []
         except BaseException:
             if matcher_consumed > 0:
-                matcher.rollback(matcher_consumed)
+                rollback_matcher_exact(matcher, matcher_consumed)
             raise
 
         kv_keep_inputs = m_pend + accepted_drafts
@@ -2534,9 +5059,16 @@ __all__ = [
     "CanonBPEGuardedMatcher",
     "CanonBPEProfile",
     "CanonBPEStaticGuard",
+    "DEFAULT_GRAMMAR_CACHE_ENTRIES",
+    "DEFAULT_MAX_UNORDERED_DFA_STATES",
+    "DEFAULT_MAX_UNORDERED_EXACT_KEYS",
     "DEFAULT_MAX_WHITESPACE_RUN",
     "GaaDZeroCloneVerifier",
+    "GrammarCacheKey",
     "GrammarHelper",
+    "GrammarHelperCache",
+    "MatcherRoundTx",
+    "PerDocGrammarHelper",
     "SyncMatcher",
     "WhitespaceGuard",
     "WhitespaceGuardedMatcher",
@@ -2545,13 +5077,18 @@ __all__ = [
     "apply_loop_breaker_penalties_1d",
     "compute_loop_breaker_penalties",
     "compute_rolling_doc_order",
+    "consume_tokens_non_poisoning",
     "detect_catastrophic_token_loop",
+    "find_whitespace_guards",
     "gather_topk_stats_mlx",
     "get_canon_bpe_profile",
     "get_whitespace_profile",
     "is_repeat_loop_abort",
+    "json_schema_to_unordered_lark",
     "matcher_has_any_pruned_token",
     "normalize_json_schema",
+    "pick_valid_token_safe",
+    "preserve_whitespace_guards",
     "rollback_matcher_exact",
     "safe_argmax_1d",
     "sample_unconstrained",
@@ -2560,4 +5097,5 @@ __all__ = [
     "take_ff_prefix",
     "try_sample_topk_row",
     "validate_json_against_schema",
+    "validate_token_non_poisoning",
 ]

@@ -1,23 +1,36 @@
-"""Host MacBook / Apple Silicon detection, 6-chip M4/M5 capability matrix, and preflight checks."""
+"""Host MacBook / Apple Silicon detection, M4/M5/M6 capability matrix, and preflight checks."""
 
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 import ctypes
+import fnmatch
 import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
 import json
+import math
+import mmap
 import os
 import platform
 import plistlib
+import posixpath
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
-from collections.abc import Mapping
+import time
+import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any, Callable
+
+# SKU-invariant logic-cycles-per-weight ceiling (`243 / 50 = 4.86`, `XORTrellisSpec.lean:160`).
+DEFAULT_ELL_MAX_LC_PER_W: float = 243.0 / 50.0
 
 TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
     "system": "Darwin",
@@ -31,10 +44,13 @@ TESTED_REFERENCE_HARDWARE: dict[str, Any] = {
     "eff_cores": 4,
     "gpu_cores": 20,
     "ane_cores": 16,
+    "slc_mib": 24,
+    "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
 }
 
-# Validated 6-chip M4 (Apple9) & M5 (Apple10 / NAX) capability matrix.
-# Sources: references/m4-m5-capability-matrix.md & references/m4-vs-m5-architecture.md.
+# Validated M4 (Apple9), M5 (Apple10 / NAX), & M6 (Apple11) capability matrix.
+# Sources: references/m4-m5-capability-matrix.md, references/m4-vs-m5-architecture.md,
+# and Xcode 27.2 SDK Metal/Clang headers.
 SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
     "Apple M4": {
         "chip_family": "M4",
@@ -49,6 +65,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 3.7,
         "empirical_dram_gbs": 95.0,
         "has_eff_cores": True,
+        "slc_mib": 8,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M4 Pro": {
         "chip_family": "M4 Pro",
@@ -63,6 +81,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 7.4,
         "empirical_dram_gbs": 200.0,
         "has_eff_cores": True,
+        "slc_mib": 24,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M4 Max": {
         "chip_family": "M4 Max",
@@ -77,6 +97,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 14.8,
         "empirical_dram_gbs": 420.0,
         "has_eff_cores": True,
+        "slc_mib": 48,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5": {
         "chip_family": "M5",
@@ -91,6 +113,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 11.66,
         "empirical_dram_gbs": 123.4,
         "has_eff_cores": True,
+        "slc_mib": 16,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Pro": {
         "chip_family": "M5 Pro",
@@ -105,6 +129,8 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 23.3,
         "empirical_dram_gbs": 245.0,
         "has_eff_cores": False,
+        "slc_mib": 24,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
     "Apple M5 Max": {
         "chip_family": "M5 Max",
@@ -119,6 +145,40 @@ SUPPORTED_APPLE_SILICON_PROFILES: dict[str, dict[str, Any]] = {
         "empirical_gpu_tf": 46.6,
         "empirical_dram_gbs": 490.0,
         "has_eff_cores": False,
+        "slc_mib": 48,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
+    },
+    "Apple M5 Ultra": {
+        "chip_family": "M5 Ultra",
+        "gpu_family": "Apple10",
+        "has_nax": True,
+        "cpu_cores": (30, 32, 36),
+        "gpu_cores": (64, 80),
+        "ane_cores": 32,
+        "mem_gb": (96, 128, 192, 256, 512),
+        "thunderbolt": "TB5",
+        "nominal_bw_gbs": 1228.0,
+        "empirical_gpu_tf": 93.2,
+        "empirical_dram_gbs": 980.0,
+        "has_eff_cores": False,
+        "slc_mib": 96,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
+    },
+    "Apple M6": {
+        "chip_family": "M6",
+        "gpu_family": "Apple11",
+        "has_nax": True,
+        "cpu_cores": (10, 12),
+        "gpu_cores": (8, 10, 12),
+        "ane_cores": 32,
+        "mem_gb": (16, 24, 32, 48),
+        "thunderbolt": "TB5",
+        "nominal_bw_gbs": 180.0,
+        "empirical_gpu_tf": 16.0,
+        "empirical_dram_gbs": 144.0,
+        "has_eff_cores": True,
+        "slc_mib": 16,
+        "ell_max_lc_per_w": DEFAULT_ELL_MAX_LC_PER_W,
     },
 }
 
@@ -137,6 +197,12 @@ _ARM_OPTIONAL_FEATURE_KEYS: tuple[str, ...] = (
     "FEAT_SPECRES",
     "FEAT_SPECRES2",
     "FEAT_FP8",
+    "FEAT_FPMR",
+    "FEAT_LUT",
+    "FEAT_FAMINMAX",
+    "FEAT_CPA",
+    "FEAT_CPA2",
+    "FEAT_PAuth_LR",
     "FEAT_SME_F8F16",
     "FEAT_SME_F8F32",
     "FEAT_SME_LUTv2",
@@ -145,6 +211,7 @@ _ARM_OPTIONAL_FEATURE_KEYS: tuple[str, ...] = (
 # Metal GPU family constants (MTLDevice.h).
 _MTL_GPU_FAMILY_APPLE9 = 1009
 _MTL_GPU_FAMILY_APPLE10 = 1010
+_MTL_GPU_FAMILY_APPLE11 = 1011
 _MTL_GPU_FAMILY_METAL4 = 5002
 
 _WARNED = False
@@ -270,6 +337,7 @@ def _probe_metal_device_caps() -> dict[str, bool | None]:
     out: dict[str, bool | None] = {
         "supports_apple9": None,
         "supports_apple10": None,
+        "supports_apple11": None,
         "supports_metal4": None,
         "supports_placement_sparse": None,
     }
@@ -303,6 +371,7 @@ def _probe_metal_device_caps() -> dict[str, bool | None]:
             if msg_bool_p(dev, sel_resp, sel_sf):
                 out["supports_apple9"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_APPLE9))
                 out["supports_apple10"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_APPLE10))
+                out["supports_apple11"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_APPLE11))
                 out["supports_metal4"] = bool(msg_bool_i(dev, sel_sf, _MTL_GPU_FAMILY_METAL4))
             if msg_bool_p(dev, sel_resp, sel_ps):
                 out["supports_placement_sparse"] = bool(msg_bool(dev, sel_ps))
@@ -380,11 +449,156 @@ def _probe_mlx_runtime() -> dict[str, Any]:
 def _identify_chip_profile(brand: str) -> dict[str, Any] | None:
     if brand in SUPPORTED_APPLE_SILICON_PROFILES:
         return SUPPORTED_APPLE_SILICON_PROFILES[brand]
-    low = brand.lower()
-    for name in ("Apple M5 Max", "Apple M5 Pro", "Apple M5", "Apple M4 Max", "Apple M4 Pro", "Apple M4"):
-        if name.lower() in low:
+    low = brand.strip().lower()
+    if not low:
+        return None
+    for name in sorted(SUPPORTED_APPLE_SILICON_PROFILES, key=len, reverse=True):
+        pat = rf"(?<![a-z0-9]){re.escape(name.lower())}(?![a-z0-9])(?!\s+(?:pro|max|ultra|extreme)\b)"
+        if re.search(pat, low):
             return SUPPORTED_APPLE_SILICON_PROFILES[name]
     return None
+
+
+def resolve_chip_slc_mib(
+    hw: Mapping[str, Any] | None = None,
+    *,
+    brand: str | None = None,
+) -> int | None:
+    """Resolve System Level Cache size in MiB without importing or touching Metal/MLX."""
+    if hw is not None:
+        raw_slc = hw.get("slc_mib")
+        if (
+            raw_slc is not None
+            and not isinstance(raw_slc, bool)
+            and isinstance(raw_slc, (int, float))
+            and math.isfinite(float(raw_slc))
+        ):
+            slc_f = float(raw_slc)
+            if slc_f > 0.0 and slc_f.is_integer():
+                return int(slc_f)
+    eff_brand = brand if brand is not None else (str(hw.get("brand") or "") if hw is not None else "")
+    if brand is None and hw is None:
+        eff_brand = _sysctl("machdep.cpu.brand_string")
+    if not eff_brand:
+        return None
+    profile = _identify_chip_profile(str(eff_brand))
+    if profile is None or profile.get("slc_mib") is None:
+        return None
+    return int(profile["slc_mib"])
+
+
+def _parse_apple_gpu_family_num(value: str | None) -> int | None:
+    """Parse Metal/AGX GPU family generation number (e.g. 'Apple11' -> 11, 'applegpu_g18' -> 11)."""
+    if not value:
+        return None
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    m_apple = re.search(r"apple(?:_?gpu)?_?(\d+)", s)
+    if m_apple is not None:
+        return int(m_apple.group(1))
+    m_g = re.search(r"(?:^|_|agx(?:metal)?)g(\d+)(?:[a-z]?)(?:$|[^a-z0-9])", s)
+    if m_g is not None:
+        g_num = int(m_g.group(1))
+        if g_num >= 17:
+            return g_num - 7  # G17 -> Apple10, G18 -> Apple11, G19 -> Apple12
+        if g_num in (15, 16):
+            return 9  # G15 (M3) & G16 (M4) -> Apple9
+        if g_num == 14:
+            return 8  # G14 (M2) -> Apple8
+        if g_num == 13:
+            return 7  # G13 (M1) -> Apple7
+    return None
+
+
+def _parse_apple_chip_gen(brand: str | None) -> int | None:
+    """Parse Apple M-series generation number (e.g. 'Apple M6' -> 6, 'Apple M5 Ultra' -> 5)."""
+    if not brand:
+        return None
+    m = re.search(r"(?:^|[^a-z0-9])m(\d+)(?:$|[^a-z0-9])", str(brand).strip().lower())
+    return int(m.group(1)) if m is not None else None
+
+
+def _resolve_perflevel_topology(
+    *,
+    perflevel0_cores: int | None,
+    perflevel1_cores: int | None,
+    perflevel2_cores: int | None,
+    perflevel0_name: str | None,
+    perflevel1_name: str | None,
+    perflevel2_name: str | None,
+    nperflevels: int | None = None,
+    profile_has_eff_cores: bool | None = None,
+) -> tuple[int | None, int | None, bool | None, int, tuple[int, ...], tuple[str, ...]]:
+    """Resolve `(perf_cores, eff_cores, has_eff_cores, nperflevels, level_cores, level_names)`.
+
+    Handles 2-level P+E (M4 / Base M5), 2-level E-coreless Super+Performance
+    (M5 Pro / M5 Max / M5 Ultra), and 3-level tri-cluster Super+Performance+Efficiency (M6).
+    """
+    raw_levels: list[tuple[int, int, str | None]] = [
+        (0, perflevel0_cores, perflevel0_name),
+        (1, perflevel1_cores, perflevel1_name),
+        (2, perflevel2_cores, perflevel2_name),
+    ]
+    present = [(idx, cnt, name) for idx, cnt, name in raw_levels if cnt is not None and cnt > 0]
+    if not present:
+        inferred_n = int(nperflevels) if nperflevels is not None and nperflevels > 0 else 0
+        if perflevel0_cores is None and perflevel1_cores is None and perflevel2_cores is None:
+            return None, None, None, inferred_n, (), ()
+        p_val = perflevel0_cores if perflevel0_cores is not None else 0
+        e_val = perflevel1_cores if perflevel1_cores is not None else 0
+        if profile_has_eff_cores is False and e_val == 0:
+            return p_val, 0, False, inferred_n, (), ()
+        return p_val, e_val, (e_val > 0), inferred_n, (), ()
+
+    has_level2 = (perflevel2_cores is not None and perflevel2_cores > 0) or (
+        nperflevels is not None and nperflevels >= 3
+    )
+    eff_nlevels = max(
+        int(nperflevels or 0),
+        max(idx for idx, _, _ in present) + 1,
+    )
+
+    p_total = 0
+    e_total = 0
+    level_cores: list[int] = []
+    level_names: list[str] = []
+    for idx, cnt, raw_name in present:
+        clean_name = (raw_name or "").strip()
+        low_name = clean_name.lower()
+        if idx == 0:
+            is_eff = "eff" in low_name
+            default_label = "Super" if has_level2 else "P"
+        elif idx == 2:
+            if low_name and ("perf" in low_name or "super" in low_name) and "eff" not in low_name:
+                is_eff = False
+            else:
+                is_eff = True
+            default_label = "Efficiency"
+        else:
+            # idx == 1: on tri-cluster chips level 1 is Performance unless explicitly Efficiency;
+            # on 2-level chips level 1 is Efficiency unless named non-Efficiency or known 0-E chip.
+            if has_level2:
+                is_eff = "eff" in low_name
+                default_label = "Performance"
+            elif low_name:
+                is_eff = "eff" in low_name
+                default_label = "E"
+            elif profile_has_eff_cores is False:
+                is_eff = False
+                default_label = "Performance"
+            else:
+                is_eff = True
+                default_label = "E"
+
+        if is_eff:
+            e_total += cnt
+        else:
+            p_total += cnt
+        level_cores.append(int(cnt))
+        level_names.append(clean_name or default_label)
+
+    return p_total, e_total, (e_total > 0), eff_nlevels, tuple(level_cores), tuple(level_names)
 
 
 def _format_cpu_topology(
@@ -392,11 +606,32 @@ def _format_cpu_topology(
     eff_cores: int | None,
     perflevel0_name: str | None,
     perflevel1_name: str | None,
+    perflevel2_cores: int | None = None,
+    perflevel2_name: str | None = None,
+    *,
+    perflevel0_cores: int | None = None,
+    perflevel1_cores: int | None = None,
 ) -> str:
-    if perf_cores is None and eff_cores is None:
-        return "unknown P/E"
     l0 = (perflevel0_name or "").strip()
     l1 = (perflevel1_name or "").strip()
+    l2 = (perflevel2_name or "").strip()
+
+    if perflevel2_cores is not None and perflevel2_cores > 0:
+        c0 = perflevel0_cores if perflevel0_cores is not None else perf_cores
+        c1 = perflevel1_cores
+        parts: list[str] = []
+        if c0 is not None and c0 > 0:
+            parts.append(f"{c0} {l0 or 'Super'}")
+        if c1 is not None and c1 > 0:
+            parts.append(f"{c1} {l1 or 'Performance'}")
+        parts.append(f"{perflevel2_cores} {l2 or 'Efficiency'}")
+        return " + ".join(parts)
+
+    if perflevel0_cores is not None and perflevel1_cores is not None and perflevel1_cores > 0 and (l0 or l1):
+        return f"{perflevel0_cores} {l0 or 'P'} + {perflevel1_cores} {l1 or 'E'}"
+
+    if perf_cores is None and eff_cores is None:
+        return "unknown P/E"
     if l0 or l1:
         parts = []
         if perf_cores is not None:
@@ -416,12 +651,16 @@ def probe_host_hardware() -> dict[str, Any]:
     mem_bytes = _probe_mem_bytes()
     mem_gb = int(round(mem_bytes / (1024**3))) if mem_bytes > 0 else 0
     cpu_cores = _sysctl_int("hw.ncpu") or (os.cpu_count() or 0)
-    perf_cores = _sysctl_int("hw.perflevel0.physicalcpu")
-    eff_cores = _sysctl_int("hw.perflevel1.physicalcpu")
+    nperflevels_raw = _sysctl_int("hw.nperflevels")
+    perflevel0_cores = _sysctl_int("hw.perflevel0.physicalcpu")
+    perflevel1_cores = _sysctl_int("hw.perflevel1.physicalcpu")
+    perflevel2_cores = _sysctl_int("hw.perflevel2.physicalcpu")
     perflevel0_name = _sysctl("hw.perflevel0.name") or None
     perflevel1_name = _sysctl("hw.perflevel1.name") or None
+    perflevel2_name = _sysctl("hw.perflevel2.name") or None
     perflevel0_l2_bytes = _sysctl_int("hw.perflevel0.l2cachesize")
     perflevel1_l2_bytes = _sysctl_int("hw.perflevel1.l2cachesize")
+    perflevel2_l2_bytes = _sysctl_int("hw.perflevel2.l2cachesize")
 
     agx = _ioreg_first_plist("AGXAccelerator")
     gpu_raw = agx.get("gpu-core-count")
@@ -468,15 +707,52 @@ def probe_host_hardware() -> dict[str, Any]:
     chip_family = profile["chip_family"] if profile else None
     thunderbolt = profile["thunderbolt"] if profile else None
 
+    (
+        perf_cores,
+        eff_cores,
+        has_eff_cores,
+        nperflevels,
+        perflevel_cores,
+        perflevel_names,
+    ) = _resolve_perflevel_topology(
+        perflevel0_cores=perflevel0_cores,
+        perflevel1_cores=perflevel1_cores,
+        perflevel2_cores=perflevel2_cores,
+        perflevel0_name=perflevel0_name,
+        perflevel1_name=perflevel1_name,
+        perflevel2_name=perflevel2_name,
+        nperflevels=nperflevels_raw,
+        profile_has_eff_cores=profile.get("has_eff_cores") if profile is not None else None,
+    )
+
     gpu_family: str | None = None
-    if metal_caps["supports_apple10"] is True:
+    if metal_caps["supports_apple11"] is True:
+        gpu_family = "Apple11"
+    elif metal_caps["supports_apple10"] is True:
         gpu_family = "Apple10"
     elif metal_caps["supports_apple9"] is True:
         gpu_family = "Apple9"
-    elif profile is not None:
-        gpu_family = str(profile["gpu_family"])
+    else:
+        parsed_fam = _parse_apple_gpu_family_num(mlx_info["mlx_architecture"]) or _parse_apple_gpu_family_num(
+            metal_plugin_name
+        )
+        if parsed_fam is not None:
+            gpu_family = f"Apple{parsed_fam}"
+        elif profile is not None:
+            gpu_family = str(profile["gpu_family"])
 
-    cpu_topology = _format_cpu_topology(perf_cores, eff_cores, perflevel0_name, perflevel1_name)
+    dual_ane: bool | None = None if ane_cores is None else (ane_cores >= 32)
+
+    cpu_topology = _format_cpu_topology(
+        perf_cores,
+        eff_cores,
+        perflevel0_name,
+        perflevel1_name,
+        perflevel2_cores=perflevel2_cores,
+        perflevel2_name=perflevel2_name,
+        perflevel0_cores=perflevel0_cores,
+        perflevel1_cores=perflevel1_cores,
+    )
 
     hw_out: dict[str, Any] = {
         "system": sys_name,
@@ -489,10 +765,19 @@ def probe_host_hardware() -> dict[str, Any]:
         "cpu_cores": cpu_cores,
         "perf_cores": perf_cores,
         "eff_cores": eff_cores,
+        "has_eff_cores": has_eff_cores,
+        "nperflevels": nperflevels,
+        "perflevel0_cores": perflevel0_cores,
+        "perflevel1_cores": perflevel1_cores,
+        "perflevel2_cores": perflevel2_cores,
         "perflevel0_name": perflevel0_name,
         "perflevel1_name": perflevel1_name,
+        "perflevel2_name": perflevel2_name,
         "perflevel0_l2_bytes": perflevel0_l2_bytes,
         "perflevel1_l2_bytes": perflevel1_l2_bytes,
+        "perflevel2_l2_bytes": perflevel2_l2_bytes,
+        "perflevel_cores": list(perflevel_cores),
+        "perflevel_names": list(perflevel_names),
         "cpu_topology": cpu_topology,
         "gpu_cores": gpu_cores,
         "gpu_family": gpu_family,
@@ -505,11 +790,15 @@ def probe_host_hardware() -> dict[str, Any]:
         "gpu_pstate_count": gpu_pstate_count,
         "supports_apple9": metal_caps["supports_apple9"],
         "supports_apple10": metal_caps["supports_apple10"],
+        "supports_apple11": metal_caps["supports_apple11"],
         "supports_metal4": metal_caps["supports_metal4"],
         "supports_placement_sparse": metal_caps["supports_placement_sparse"],
         "ane_cores": ane_cores,
+        "dual_ane": dual_ane,
         "ane_arch": str(ane_arch) if ane_arch else None,
         "thunderbolt": thunderbolt,
+        "slc_mib": profile["slc_mib"] if profile else None,
+        "ell_max_lc_per_w": profile["ell_max_lc_per_w"] if profile else None,
         "macos_version": macos_version or None,
         "macos_version_tuple": list(parse_version_tuple(macos_version)),
         "macos_build": macos_build or None,
@@ -678,26 +967,80 @@ def coreai_specialization_cache_key_parts(
     return parts
 
 
+def apple_gpu_generation(hw: Mapping[str, Any] | None = None) -> int | None:
+    """Return the Apple Metal GPU family generation number (e.g. ``9`` for Apple9), or ``None``.
+
+    Reuses :func:`_parse_apple_gpu_family_num` across ``gpu_family``, ``mlx_architecture``, and
+    ``metal_plugin_name``, falling back to explicit ``supports_apple{11,10,9}`` flags when absent.
+    Calls :func:`probe_host_hardware` when ``hw is None``. Returns ``None`` for unknown, non-Apple,
+    or malformed/non-string entries without raising.
+    """
+    info = hw if hw is not None else probe_host_hardware()
+    if not isinstance(info, Mapping):
+        return None
+    for key in ("gpu_family", "mlx_architecture", "metal_plugin_name"):
+        raw = info.get(key)
+        if isinstance(raw, str):
+            fam = _parse_apple_gpu_family_num(raw)
+            if fam is not None and fam > 0:
+                return fam
+    if info.get("supports_apple11") is True:
+        return 11
+    if info.get("supports_apple10") is True:
+        return 10
+    if info.get("supports_apple9") is True:
+        return 9
+    return None
+
+
 def supports_apple10_nax(hw: dict[str, Any] | None = None) -> bool:
-    """Return True if the host supports Apple10 (M5+) GPU Neural Accelerators (NAX) in MLX/Metal."""
+    """Return True if the host supports Apple10+ (M5/M6+) GPU Neural Accelerators (NAX) in MLX/Metal."""
     info = hw if hw is not None else probe_host_hardware()
     if info.get("system") != "Darwin" or info.get("machine") != "arm64":
         return False
     if info.get("mlx_metal_no_nax"):
         return False
+    a11 = info.get("supports_apple11")
     a10 = info.get("supports_apple10")
-    if a10 is False:
+    if a11 is True or a10 is True:
+        has_nax_hw = True
+    elif a10 is False and a11 is not True:
         return False
-    if a10 is None:
-        gpu_fam = str(info.get("gpu_family") or "")
-        brand = str(info.get("brand") or "")
-        arch = str(info.get("mlx_architecture") or "")
-        if gpu_fam != "Apple10" and "M5" not in brand and not arch.startswith("applegpu_g17"):
-            return False
+    else:
+        fam_num = (
+            _parse_apple_gpu_family_num(info.get("gpu_family"))
+            or _parse_apple_gpu_family_num(info.get("mlx_architecture"))
+            or _parse_apple_gpu_family_num(info.get("metal_plugin_name"))
+        )
+        chip_gen = _parse_apple_chip_gen(info.get("brand")) or _parse_apple_chip_gen(info.get("chip_family"))
+        has_nax_hw = bool((fam_num is not None and fam_num >= 10) or (chip_gen is not None and chip_gen >= 5))
+    if not has_nax_hw:
+        return False
     os_ver = parse_version_tuple(info.get("macos_version"))
     if os_ver and not _version_ge(os_ver, (26, 2)):
         return False
     return True
+
+
+def supports_apple11(hw: dict[str, Any] | None = None) -> bool:
+    """Return True if the host supports Apple11+ (M6+) GPU family capabilities."""
+    info = hw if hw is not None else probe_host_hardware()
+    if info.get("system") != "Darwin" or info.get("machine") != "arm64":
+        return False
+    a11 = info.get("supports_apple11")
+    if a11 is True:
+        return True
+    if a11 is False:
+        return False
+    fam_num = (
+        _parse_apple_gpu_family_num(info.get("gpu_family"))
+        or _parse_apple_gpu_family_num(info.get("mlx_architecture"))
+        or _parse_apple_gpu_family_num(info.get("metal_plugin_name"))
+    )
+    if fam_num is not None:
+        return fam_num >= 11
+    chip_gen = _parse_apple_chip_gen(info.get("brand")) or _parse_apple_chip_gen(info.get("chip_family"))
+    return bool(chip_gen is not None and chip_gen >= 6)
 
 
 def _probe_sdpa_force_fused() -> bool:
@@ -744,14 +1087,26 @@ def detect_apple10_d256_force_fused(
         info = {
             "device_name": hw.get("brand", ""),
             "architecture": hw.get("mlx_architecture", ""),
+            "gpu_family": hw.get("gpu_family", ""),
+            "metal_plugin_name": hw.get("metal_plugin_name", ""),
             "supports_apple10": hw.get("supports_apple10"),
+            "supports_apple11": hw.get("supports_apple11"),
         }
-    if info.get("supports_apple10") is True:
+    if info.get("supports_apple11") is True or info.get("supports_apple10") is True:
         is_m5_plus = True
+    elif info.get("supports_apple10") is False and info.get("supports_apple11") is not True:
+        is_m5_plus = False
     else:
-        dev_name = str(info.get("device_name", "")).lower()
-        arch = str(info.get("architecture", "")).lower()
-        is_m5_plus = ("m5" in dev_name) or ("m6" in dev_name) or ("apple10" in arch) or ("g17" in arch)
+        candidates = (
+            info.get("gpu_family"),
+            info.get("architecture"),
+            info.get("mlx_architecture"),
+            info.get("metal_plugin_name"),
+            info.get("device_name"),
+            info.get("brand"),
+            info.get("chip_family"),
+        )
+        is_m5_plus = any(_is_apple10_device_gen(str(cand)) for cand in candidates if cand)
     if not is_m5_plus:
         return False
     mac_ver = parse_version_tuple(platform.mac_ver()[0] if macos_version is None else macos_version)
@@ -760,8 +1115,86 @@ def detect_apple10_d256_force_fused(
     return True
 
 
+_VALID_FORCE_FUSED_DTYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "bf16",
+        "bfloat16",
+        "mlx.core.bfloat16",
+        "fp16",
+        "float16",
+        "mlx.core.float16",
+    }
+)
+
+
+def _is_apple10_device_gen(device_gen: str | int | bool | None) -> bool:
+    """Return True iff `device_gen` identifies Apple10+ (M5+ / NAX) silicon."""
+    if isinstance(device_gen, bool):
+        return device_gen
+    if device_gen is None:
+        return detect_apple10_d256_force_fused()
+    if isinstance(device_gen, int):
+        return device_gen >= 10
+    if isinstance(device_gen, str):
+        s = device_gen.strip().lower()
+        if not s:
+            return False
+        m_apple = re.search(r"apple(?:_?gpu)?_?(\d+)", s)
+        if m_apple is not None:
+            return int(m_apple.group(1)) >= 10
+        m_g = re.search(r"(?:^|_)g(\d+)(?:[a-z]?)(?:$|[^a-z0-9])", s)
+        if m_g is not None:
+            return int(m_g.group(1)) >= 17
+        m_chip = re.search(r"(?:^|[^a-z0-9])m(\d+)(?:$|[^a-z0-9])", s)
+        if m_chip is not None:
+            return int(m_chip.group(1)) >= 5
+        return False
+    return False
+
+
+def should_force_fused_d256_sdpa(
+    q_len: int,
+    gqa: int,
+    head_dim: int,
+    device_gen: str | int | bool | None = None,
+    *,
+    dtype: Any = None,
+    is_gpu: bool | None = None,
+) -> bool:
+    """Unified two-regime Apple10 (M5+) `D=256` SDPA `force_fused=True` predicate (`fs-jkxx`).
+
+    Returns ``True`` strictly when:
+    - ``head_dim == 256`` (strictly excludes ``D=512``, ``D=128``, etc.)
+    - ``q_len > 0`` and ``gqa > 0``
+    - ``(q_len * gqa <= 32) or (q_len >= 128)`` (unlocks Apple10 NAX FlashAttention for
+      ``L_q >= 128`` while guarding the ``q_len * gqa > 32 and q_len < 128`` MLX
+      vector-SDPA crash/slowdown band)
+    - ``dtype`` (when provided) is BF16 or FP16 (excludes FP32)
+    - ``is_gpu`` (when provided) is ``True`` (excludes CPU execution)
+    - ``device_gen`` identifies Apple10+ / M5+ (strictly false on Apple9 / M4 and unknown
+      hosts; ``None`` delegates to ``detect_apple10_d256_force_fused()``).
+    """
+    if isinstance(head_dim, bool) or int(head_dim) != 256:
+        return False
+    if isinstance(q_len, bool) or isinstance(gqa, bool):
+        return False
+    q_l = int(q_len)
+    g = int(gqa)
+    if q_l <= 0 or g <= 0:
+        return False
+    if not ((q_l * g <= 32) or (q_l >= 128)):
+        return False
+    if is_gpu is False:
+        return False
+    if dtype is not None:
+        dt_str = str(dtype).strip().lower()
+        if dt_str not in _VALID_FORCE_FUSED_DTYPE_NAMES:
+            return False
+    return _is_apple10_device_gen(device_gen)
+
+
 def supports_metal4_fp16(hw: dict[str, Any] | None = None) -> bool:
-    """Return True if host supports Metal 4 MPP FP16 tensor operations (macOS >= 26.0, Apple9/Apple10)."""
+    """Return True if host supports Metal 4 MPP FP16 tensor operations (macOS >= 26.0, Apple9+)."""
     info = hw if hw is not None else probe_host_hardware()
     if info.get("system") != "Darwin" or info.get("machine") != "arm64":
         return False
@@ -772,11 +1205,27 @@ def supports_metal4_fp16(hw: dict[str, Any] | None = None) -> bool:
         return False
     if info.get("supports_metal4") is True:
         return True
-    return info.get("gpu_family") in ("Apple9", "Apple10") or _identify_chip_profile(str(info.get("brand") or "")) is not None
+    if (
+        info.get("supports_apple11") is True
+        or info.get("supports_apple10") is True
+        or info.get("supports_apple9") is True
+    ):
+        return True
+    fam_num = (
+        _parse_apple_gpu_family_num(info.get("gpu_family"))
+        or _parse_apple_gpu_family_num(info.get("mlx_architecture"))
+        or _parse_apple_gpu_family_num(info.get("metal_plugin_name"))
+    )
+    if fam_num is not None:
+        return fam_num >= 9
+    chip_gen = _parse_apple_chip_gen(info.get("brand")) or _parse_apple_chip_gen(info.get("chip_family"))
+    if chip_gen is not None:
+        return chip_gen >= 3
+    return _identify_chip_profile(str(info.get("brand") or "")) is not None
 
 
 def supports_metal4_bf16(hw: dict[str, Any] | None = None) -> bool:
-    """Return True if host supports Metal 4 MPP BF16 tensor operands (macOS >= 26.1, Apple9/Apple10)."""
+    """Return True if host supports Metal 4 MPP BF16 tensor operands (macOS >= 26.1, Apple9+)."""
     info = hw if hw is not None else probe_host_hardware()
     if not supports_metal4_fp16(info):
         return False
@@ -784,6 +1233,10 @@ def supports_metal4_bf16(hw: dict[str, Any] | None = None) -> bool:
     if os_ver and not _version_ge(os_ver, (26, 1)):
         return False
     return True
+
+
+supports_metal4_mpp_fp16 = supports_metal4_fp16
+supports_metal4_mpp_bf16 = supports_metal4_bf16
 
 
 def default_roofline_ceilings(hw: dict[str, Any] | None = None) -> tuple[float, float]:
@@ -797,6 +1250,8 @@ def default_roofline_ceilings(hw: dict[str, Any] | None = None) -> tuple[float, 
         if profile["chip_family"] in ("M4 Max", "M5 Max") and info.get("gpu_cores") == 32:
             gpu_tf = round(gpu_tf * 0.8, 2)
             dram_gbs = round(dram_gbs * 0.75, 1)
+        elif profile["chip_family"] == "M5 Ultra" and info.get("gpu_cores") == 64:
+            gpu_tf = round(gpu_tf * 0.8, 2)
         return gpu_tf, dram_gbs
     return 7.4, 200.0
 
@@ -879,6 +1334,7 @@ def preflight_silicon_env(
         (errors if strict else warnings).append(msg)
 
     a10_nax = supports_apple10_nax(hw_info)
+    a11_gpu = supports_apple11(hw_info)
     m4_fp16 = supports_metal4_fp16(hw_info)
     m4_bf16 = supports_metal4_bf16(hw_info)
 
@@ -935,6 +1391,7 @@ def preflight_silicon_env(
         "require_mlx_min": require_mlx_min,
         "mlx_meets_min": mlx_meets_min,
         "supports_apple10_nax": a10_nax,
+        "supports_apple11": a11_gpu,
         "supports_metal4_fp16": m4_fp16,
         "supports_metal4_bf16": m4_bf16,
         "tf32_enabled": tf32_enabled,
@@ -955,6 +1412,10 @@ def format_hardware_summary(hw: dict[str, Any]) -> str:
         hw.get("eff_cores"),
         hw.get("perflevel0_name"),
         hw.get("perflevel1_name"),
+        perflevel2_cores=hw.get("perflevel2_cores"),
+        perflevel2_name=hw.get("perflevel2_name"),
+        perflevel0_cores=hw.get("perflevel0_cores"),
+        perflevel1_cores=hw.get("perflevel1_cores"),
     )
     gpu_s = f"{hw['gpu_cores']} GPU cores" if hw.get("gpu_cores") is not None else "GPU cores unknown"
     if hw.get("gpu_family"):
@@ -1173,6 +1634,652 @@ def summarize_accelerator_placement(
     return out
 
 
+_BINARY_FINGERPRINT_SUFFIXES: tuple[str, ...] = (".dylib", ".so", ".metallib")
+_DEFAULT_MACHO_HEADER_BYTES: int = 65536
+_MTLB_HEADER_BYTES: int = 88
+_MTLB_SECTION_HASH_CAP: int = 8 * 1024 * 1024
+_DEFAULT_HEADER_BYTE_HASH_CAP: int = 8 * 1024 * 1024
+_EMPTY_SHA256: str = hashlib.sha256(b"").hexdigest()
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_B64_SHA256_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?$")
+_DRIVE_OR_SCHEME_RE = re.compile(r"^(?:[A-Za-z]:|[A-Za-z][A-Za-z0-9+.-]*://)")
+
+_MH_MAGIC = 0xFEEDFACE
+_MH_CIGAM = 0xCEFAEDFE
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_CIGAM_64 = 0xCFFAEDFE
+_FAT_MAGIC = 0xCAFEBABE
+_FAT_MAGIC_64 = 0xCAFEBABF
+_LC_UUID = 0x1B
+
+
+def _read_macos_version_and_build_fast() -> tuple[str | None, str | None]:
+    """Read macOS ProductVersion and ProductBuildVersion without spawning `sw_vers` when possible."""
+    compat = os.environ.get("SYSTEM_VERSION_COMPAT") == "1"
+    plist_path = (
+        "/System/Library/CoreServices/SystemVersionCompat.plist"
+        if compat
+        else "/System/Library/CoreServices/SystemVersion.plist"
+    )
+    ver: str | None = None
+    build: str | None = None
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        if isinstance(data, dict):
+            raw_ver = data.get("ProductVersion")
+            raw_build = data.get("ProductBuildVersion")
+            if isinstance(raw_ver, str) and raw_ver.strip():
+                ver = raw_ver.strip()
+            if isinstance(raw_build, str) and raw_build.strip():
+                build = raw_build.strip()
+    except (OSError, plistlib.InvalidFileException, KeyError, ValueError):
+        pass
+    if not ver:
+        try:
+            mv = platform.mac_ver()[0]
+        except (OSError, plistlib.InvalidFileException, KeyError, ValueError):
+            mv = ""
+        ver = mv.strip() if isinstance(mv, str) and mv.strip() else None
+    if not build:
+        raw = _run_cmd(["sw_vers", "-buildVersion"])
+        build = raw.strip() if raw else None
+    return ver, build
+
+
+def _sanitize_record_relpath(raw: str) -> str:
+    """Normalize a distribution RECORD path to a relative, PII-free POSIX key."""
+    s = str(raw)
+    if (
+        s
+        and s[0] not in ("/", ".", "~")
+        and "\\" not in s
+        and "//" not in s
+        and "/." not in s
+        and ":" not in s
+    ):
+        return s
+
+    def _external_key(raw_str: str, posix_str: str) -> str:
+        tag = hashlib.sha256(raw_str.encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
+        base = posixpath.basename(posix_str.rstrip("/"))
+        if base in ("", ".", "..", "~") or ":" in base:
+            base = "entry"
+        return f"external/{tag}/{base}"
+
+    raw_posix = s.replace("\\", "/")
+    if raw_posix.startswith(("/", "~")) or _DRIVE_OR_SCHEME_RE.match(raw_posix):
+        return _external_key(s, raw_posix)
+    norm = posixpath.normpath(raw_posix)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm in (".", "..", "~") or norm.startswith(("/", "../", "~")):
+        return _external_key(s, raw_posix)
+    return norm
+
+
+def _decode_record_sha256(raw_hash: Any) -> str | None:
+    """Decode a PEP 376 SHA-256 FileHash or 64-char hex digest strictly into lowercase 64-hex or None."""
+    if raw_hash is None:
+        return None
+    if isinstance(raw_hash, str):
+        val = raw_hash.strip()
+        if not val:
+            return None
+        if val.startswith("sha256="):
+            val = val[7:]
+        elif "=" in val and not _B64_SHA256_RE.fullmatch(val):
+            return None
+        if len(val) == 64:
+            low = val.lower()
+            if _HEX64_RE.fullmatch(low):
+                return low
+        if _B64_SHA256_RE.fullmatch(val):
+            try:
+                decoded = base64.urlsafe_b64decode(val + "=" * (-len(val) % 4))
+                if len(decoded) == 32:
+                    return decoded.hex()
+            except ValueError:
+                return None
+        return None
+    mode = getattr(raw_hash, "mode", None)
+    val = getattr(raw_hash, "value", None)
+    if str(mode or "").lower() != "sha256" or not isinstance(val, str) or not val:
+        return None
+    return _decode_record_sha256(val)
+
+
+def _matches_header_glob(relpath: str, header_globs: Sequence[str]) -> bool:
+    for pat in header_globs:
+        if any(ch in pat for ch in ("*", "?", "[")):
+            if fnmatch.fnmatchcase(relpath, pat) or fnmatch.fnmatchcase(posixpath.basename(relpath), pat):
+                return True
+        elif relpath.endswith(pat):
+            return True
+    return False
+
+
+def _sha256_file_mmap(path: str, size: int) -> str:
+    """Hash a whole regular file via zero-copy mmap, refreshing size via fstat after open."""
+    if size <= 0:
+        return _EMPTY_SHA256
+    with open(path, "rb") as fh:
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise OSError("not a regular file")
+        cur_size = int(st_fd.st_size)
+        if cur_size <= 0:
+            return _EMPTY_SHA256
+        with mmap.mmap(fh.fileno(), cur_size, access=mmap.ACCESS_READ) as mm:
+            return hashlib.sha256(mm).hexdigest()
+
+
+def _extract_thin_macho_uuid(buf: memoryview | bytes) -> str | None:
+    n = len(buf)
+    if n < 28:
+        return None
+    magic_le = struct.unpack_from("<I", buf, 0)[0]
+    if magic_le == _MH_MAGIC_64:
+        if n < 32:
+            return None
+        endian, ncmds, sizeofcmds, off = "<", *struct.unpack_from("<II", buf, 16), 32
+    elif magic_le == _MH_CIGAM_64:
+        if n < 32:
+            return None
+        endian, ncmds, sizeofcmds, off = ">", *struct.unpack_from(">II", buf, 16), 32
+    elif magic_le == _MH_MAGIC:
+        endian, ncmds, sizeofcmds, off = "<", *struct.unpack_from("<II", buf, 16), 28
+    elif magic_le == _MH_CIGAM:
+        endian, ncmds, sizeofcmds, off = ">", *struct.unpack_from(">II", buf, 16), 28
+    else:
+        return None
+    limit = min(n, off + sizeofcmds)
+    for _ in range(min(ncmds, 4096)):
+        if off + 8 > limit:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", buf, off)
+        if cmdsize < 8 or off + cmdsize > limit:
+            break
+        if cmd == _LC_UUID and cmdsize >= 24:
+            return str(uuid.UUID(bytes=bytes(buf[off + 8 : off + 24])))
+        off += cmdsize
+    return None
+
+
+def _parse_macho_headers_from_stream(fh: Any, head: bytes, size: int) -> tuple[str, list[str]]:
+    hdr_hasher = hashlib.sha256(head)
+    head_len = len(head)
+    uuids: list[str] = []
+    if head_len >= 8:
+        magic_be, nfat = struct.unpack_from(">II", head, 0)
+        if magic_be in (_FAT_MAGIC, _FAT_MAGIC_64):
+            entry_sz = 20 if magic_be == _FAT_MAGIC else 32
+            for idx in range(min(nfat, 16)):
+                pos = 8 + idx * entry_sz
+                if pos + entry_sz > head_len:
+                    break
+                if magic_be == _FAT_MAGIC:
+                    _ct, _cst, s_off, s_sz, _al = struct.unpack_from(">IIIII", head, pos)
+                else:
+                    _ct, _cst, s_off, s_sz, _al, _res = struct.unpack_from(">IIQQII", head, pos)
+                if s_off >= size or s_sz <= 0:
+                    continue
+                s_len = min(s_sz, _DEFAULT_MACHO_HEADER_BYTES, size - s_off)
+                if s_off + s_len <= head_len:
+                    slice_bytes = head[s_off : s_off + s_len]
+                else:
+                    fh.seek(s_off)
+                    slice_bytes = fh.read(s_len)
+                    hdr_hasher.update(slice_bytes[max(0, head_len - s_off) :])
+                u = _extract_thin_macho_uuid(slice_bytes)
+                if u:
+                    uuids.append(u)
+        else:
+            u = _extract_thin_macho_uuid(head)
+            if u:
+                uuids.append(u)
+    return hdr_hasher.hexdigest(), sorted(dict.fromkeys(uuids))
+
+
+def _empty_macho_details(*, full: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "header_sha256": _EMPTY_SHA256,
+        "lc_uuids": [],
+        "lc_uuid": None,
+        "sha256": _EMPTY_SHA256,
+    }
+    if full:
+        out["full_sha256"] = _EMPTY_SHA256
+    return out
+
+
+def _inspect_macho_binary(path: str, size: int, *, full: bool) -> dict[str, Any]:
+    """Hash Mach-O header/load commands (or full file via mmap in full mode) and extract LC_UUID(s).
+
+    In `fast` mode uses `read(65536)` instead of `mmap` on `.dylib`/`.so` to avoid macOS XNU
+    AMFI/EndpointSecurity `mmap` hook latency spikes (~5-13 ms per Mach-O mapping).
+    """
+    if size <= 0:
+        return _empty_macho_details(full=full)
+
+    with open(path, "rb") as fh:
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise OSError("not a regular file")
+        cur_size = int(st_fd.st_size)
+        if cur_size <= 0:
+            return _empty_macho_details(full=full)
+        head = fh.read(min(cur_size, _DEFAULT_MACHO_HEADER_BYTES))
+        header_sha, uniq_uuids = _parse_macho_headers_from_stream(fh, head, cur_size)
+        full_sha: str | None = None
+        if full:
+            map_size = int(os.fstat(fh.fileno()).st_size)
+            if map_size <= 0:
+                return _empty_macho_details(full=full)
+            with mmap.mmap(fh.fileno(), map_size, access=mmap.ACCESS_READ) as mm:
+                full_sha = hashlib.sha256(mm).hexdigest()
+
+    out = {
+        "header_sha256": header_sha,
+        "lc_uuids": uniq_uuids,
+        "lc_uuid": uniq_uuids[0] if uniq_uuids else None,
+        "sha256": full_sha if full_sha is not None else header_sha,
+    }
+    if full_sha is not None:
+        out["full_sha256"] = full_sha
+    return out
+
+
+def _empty_metallib_details(*, full: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "mtlb_magic": False,
+        "mtlb_file_size": None,
+        "mtlb_sections": {},
+        "mtlb_metadata_sha256": _EMPTY_SHA256,
+        "sha256": _EMPTY_SHA256,
+    }
+    if full:
+        out["full_sha256"] = _EMPTY_SHA256
+    return out
+
+
+def _inspect_metallib_binary(path: str, size: int, *, full: bool) -> dict[str, Any]:
+    """Hash MTLB header + bounded function-list/metadata tables (or full file in full mode)."""
+    if size <= 0:
+        return _empty_metallib_details(full=full)
+
+    with open(path, "rb") as fh:
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise OSError("not a regular file")
+        cur_size = int(st_fd.st_size)
+        if cur_size <= 0:
+            return _empty_metallib_details(full=full)
+        hdr = fh.read(min(cur_size, _MTLB_HEADER_BYTES))
+        is_mtlb = len(hdr) >= _MTLB_HEADER_BYTES and hdr[:4] == b"MTLB"
+        mtlb_file_size: int | None = None
+        sections: dict[str, list[int]] = {}
+        ranges: list[tuple[int, int]] = []
+        max_end = min(cur_size, _DEFAULT_MACHO_HEADER_BYTES) if not is_mtlb else _MTLB_HEADER_BYTES
+        if is_mtlb:
+            mtlb_file_size = int(struct.unpack_from("<Q", hdr, 0x10)[0])
+            for sec_name, off_pos in (("func_list", 0x18), ("public_meta", 0x28), ("private_meta", 0x38)):
+                sec_off, sec_sz = struct.unpack_from("<QQ", hdr, off_pos)
+                hashed = 0
+                if 0 < sec_sz and sec_off < cur_size:
+                    end = min(cur_size, sec_off + sec_sz)
+                    span = end - sec_off
+                    if span <= _MTLB_SECTION_HASH_CAP:
+                        ranges.append((sec_off, end))
+                        hashed = span
+                        if end > max_end:
+                            max_end = end
+                sections[sec_name] = [int(sec_off), int(sec_sz), int(hashed)]
+
+        live_size = int(os.fstat(fh.fileno()).st_size)
+        if live_size <= 0:
+            return _empty_metallib_details(full=full)
+        map_len = live_size if full else min(live_size, max_end)
+        with mmap.mmap(fh.fileno(), map_len, access=mmap.ACCESS_READ) as mm:
+            with memoryview(mm) as mv:
+                mv_len = len(mv)
+                meta_hasher = hashlib.sha256()
+                if is_mtlb and mv_len >= _MTLB_HEADER_BYTES:
+                    with mv[:_MTLB_HEADER_BYTES] as hdr_mv:
+                        meta_hasher.update(hdr_mv)
+                    for start, end in ranges:
+                        if start < mv_len:
+                            with mv[start : min(end, mv_len)] as sec_mv:
+                                meta_hasher.update(sec_mv)
+                else:
+                    with mv[: min(mv_len, _DEFAULT_MACHO_HEADER_BYTES)] as head_mv:
+                        meta_hasher.update(head_mv)
+                meta_sha = meta_hasher.hexdigest()
+                full_sha = hashlib.sha256(mv).hexdigest() if full else None
+
+    out = {
+        "mtlb_magic": is_mtlb,
+        "mtlb_file_size": mtlb_file_size,
+        "mtlb_sections": sections,
+        "mtlb_metadata_sha256": meta_sha,
+        "sha256": full_sha if full_sha is not None else meta_sha,
+    }
+    if full_sha is not None:
+        out["full_sha256"] = full_sha
+    return out
+
+
+def _iter_dist_record_entries(dist_obj: Any) -> tuple[str, list[tuple[str, str, str | None]]]:
+    """Return `(version, [(relpath, abs_path, record_sha256), ...])` for a Distribution or dict spec."""
+    if isinstance(dist_obj, Mapping):
+        version = str(dist_obj.get("version") or "unknown")
+        root_raw = dist_obj.get("root")
+        root = os.fspath(root_raw) if root_raw is not None else None
+        entries: list[tuple[str, str, str | None]] = []
+        for item in dist_obj.get("files") or ():
+            if isinstance(item, Mapping):
+                raw_rel = str(item.get("path") or item.get("relpath") or "")
+                abs_raw = item.get("abs_path")
+                rec_hash = _decode_record_sha256(
+                    item.get("record_sha256") if "record_sha256" in item else item.get("hash")
+                )
+                abs_path = os.fspath(abs_raw) if abs_raw is not None else (os.path.join(root, raw_rel) if root else raw_rel)
+            else:
+                raw_rel = str(item)
+                rec_hash = _decode_record_sha256(getattr(item, "hash", None))
+                abs_path = os.path.join(root, raw_rel) if root else raw_rel
+            entries.append((raw_rel, abs_path, rec_hash))
+        return version, entries
+
+    try:
+        version = str(getattr(dist_obj, "version", "") or "unknown")
+    except (OSError, UnicodeDecodeError, ValueError, csv.Error):
+        version = "unknown"
+    meta_path = getattr(dist_obj, "_path", None)
+    root = str(meta_path.parent) if meta_path is not None and hasattr(meta_path, "parent") else None
+    if meta_path is not None and root is not None:
+        rec_path = os.path.join(str(meta_path), "RECORD")
+        try:
+            with open(rec_path, "r", encoding="utf-8", newline="") as fh:
+                entries = []
+                sep = os.sep
+                for line in fh:
+                    if not line or "\x00" in line:
+                        continue
+                    line_s = line.rstrip("\r\n")
+                    if not line_s:
+                        continue
+                    if line_s[0] == '"':
+                        row = next(csv.reader([line_s]), None)
+                        if not row:
+                            continue
+                        raw_rel = row[0]
+                        raw_h = row[1] if len(row) > 1 else ""
+                    else:
+                        raw_rel, _, rest = line_s.partition(",")
+                        raw_h, _, _ = rest.partition(",")
+                    if not raw_rel or "\x00" in raw_rel:
+                        continue
+                    rec_hash = _decode_record_sha256(raw_h) if raw_h else None
+                    abs_path = f"{root}{sep}{raw_rel}" if not raw_rel.startswith(sep) else raw_rel
+                    entries.append((raw_rel, abs_path, rec_hash))
+                return version, entries
+        except (OSError, UnicodeDecodeError, ValueError, csv.Error):
+            pass
+
+    locate = getattr(dist_obj, "locate_file", None)
+    entries = []
+    try:
+        dist_files = getattr(dist_obj, "files", None) or ()
+        for item in dist_files:
+            raw_rel = str(item)
+            if not raw_rel or "\x00" in raw_rel:
+                continue
+            rec_hash = _decode_record_sha256(getattr(item, "hash", None))
+            if root is not None:
+                abs_path = os.path.join(root, raw_rel)
+            elif callable(locate):
+                abs_path = os.fspath(locate(item))
+            else:
+                abs_path = raw_rel
+            entries.append((raw_rel, abs_path, rec_hash))
+    except (OSError, UnicodeDecodeError, ValueError, csv.Error):
+        return version, []
+    return version, entries
+
+
+def fingerprint_mlx_from_records(
+    dist_map: Mapping[str, Any],
+    *,
+    mode: str = "fast",
+    distributions: Sequence[str] | None = None,
+    header_globs: Sequence[str] = (".h", ".hpp"),
+    system: str = "Darwin",
+    macos_version: str | None = None,
+    macos_build: str | None = None,
+    include_timing: bool = False,
+    header_byte_hash_cap: int = _DEFAULT_HEADER_BYTE_HASH_CAP,
+) -> dict[str, Any]:
+    """Build a deterministic, PII-free MLX/Metal runtime fingerprint from injected distribution metadata."""
+    t0 = time.perf_counter() if include_timing else 0.0
+    if mode not in ("fast", "full"):
+        raise ValueError(f"Unsupported fingerprint mode {mode!r}; expected 'fast' or 'full'")
+
+    def _finish(payload: dict[str, Any]) -> dict[str, Any]:
+        if include_timing:
+            payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return payload
+
+    if system != "Darwin":
+        return _finish(
+            {
+                "status": "unavailable",
+                "reason": f"unsupported platform: {system}",
+                "mode": mode,
+                "digest_sha256": None,
+                "packages": {},
+                "binaries": {},
+                "headers_digest_sha256": None,
+                "macos_version": macos_version,
+                "macos_build": None,
+            }
+        )
+
+    target_names = tuple(distributions) if distributions is not None else tuple(dist_map.keys())
+    selected = [(name, dist_map[name]) for name in sorted(dict.fromkeys(target_names)) if name in dist_map and dist_map[name] is not None]
+    if not selected:
+        return _finish(
+            {
+                "status": "unavailable",
+                "reason": "no target MLX distributions installed",
+                "mode": mode,
+                "digest_sha256": None,
+                "packages": {},
+                "binaries": {},
+                "headers_digest_sha256": None,
+                "macos_version": macos_version,
+                "macos_build": None,
+            }
+        )
+
+    packages: dict[str, str] = {}
+    binary_candidates: list[tuple[str, str, str, str | None]] = []
+    header_candidates: list[tuple[str, str, str, str | None]] = []
+
+    for dist_name, dist_obj in selected:
+        version, entries = _iter_dist_record_entries(dist_obj)
+        packages[str(dist_name)] = version
+        for raw_rel, abs_path, rec_sha in entries:
+            if not raw_rel or "\x00" in raw_rel or "\x00" in abs_path:
+                continue
+            rel = _sanitize_record_relpath(raw_rel)
+            if rel.endswith(_BINARY_FINGERPRINT_SUFFIXES):
+                binary_candidates.append((rel, str(dist_name), abs_path, rec_sha))
+            elif header_globs and _matches_header_glob(rel, header_globs):
+                header_candidates.append((rel, str(dist_name), abs_path, rec_sha))
+
+    binary_candidates.sort(key=lambda row: (row[0], row[1]))
+    header_candidates.sort(key=lambda row: (row[0], row[1]))
+
+    full = mode == "full"
+    binaries: dict[str, dict[str, Any]] = {}
+    for rel, dist_name, abs_path, rec_sha in binary_candidates:
+        key = rel if rel not in binaries else f"{dist_name}:{rel}"
+        kind = "metallib" if rel.endswith(".metallib") else "macho"
+        try:
+            st = os.stat(abs_path)
+            if not stat.S_ISREG(st.st_mode):
+                binaries[key] = {
+                    "distribution": dist_name,
+                    "kind": kind,
+                    "missing": False,
+                    "unreadable": True,
+                    "record_sha256": rec_sha,
+                    "size": None,
+                    "mtime_ns": None,
+                    "sha256": None,
+                }
+                continue
+            size = int(st.st_size)
+            details = (
+                _inspect_metallib_binary(abs_path, size, full=full)
+                if kind == "metallib"
+                else _inspect_macho_binary(abs_path, size, full=full)
+            )
+        except (OSError, ValueError) as exc:
+            is_missing = isinstance(exc, (FileNotFoundError, NotADirectoryError))
+            rec_err: dict[str, Any] = {
+                "distribution": dist_name,
+                "kind": kind,
+                "missing": is_missing,
+                "record_sha256": rec_sha,
+                "size": None,
+                "mtime_ns": None,
+                "sha256": None,
+            }
+            if not is_missing:
+                rec_err["unreadable"] = True
+            binaries[key] = rec_err
+            continue
+        binaries[key] = {
+            "distribution": dist_name,
+            "kind": kind,
+            "missing": False,
+            "record_sha256": rec_sha,
+            "size": size,
+            "mtime_ns": int(st.st_mtime_ns),
+            **details,
+        }
+
+    headers_hasher = hashlib.sha256()
+    remaining_hdr_bytes = max(0, int(header_byte_hash_cap))
+    for rel, _dist_name, abs_path, rec_sha in header_candidates:
+        byte_sha: str | None = None
+        try:
+            st = os.stat(abs_path)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("not a regular file")
+            size_val: int | None = int(st.st_size)
+            mtime_val: int | None = int(st.st_mtime_ns)
+            missing = False
+            if full:
+                byte_sha = _sha256_file_mmap(abs_path, size_val)
+            elif rec_sha is None and size_val <= remaining_hdr_bytes:
+                byte_sha = _sha256_file_mmap(abs_path, size_val)
+                remaining_hdr_bytes -= size_val
+        except (OSError, ValueError):
+            size_val = None
+            mtime_val = None
+            byte_sha = None
+            missing = True
+        headers_hasher.update(
+            json.dumps([rel, size_val, mtime_val, rec_sha, byte_sha, missing], separators=(",", ":")).encode("utf-8")
+        )
+        headers_hasher.update(b"\n")
+    headers_digest = headers_hasher.hexdigest()
+
+    canonical = {
+        "packages": packages,
+        "binaries": binaries,
+        "headers_digest_sha256": headers_digest,
+        "macos_version": macos_version,
+        "macos_build": macos_build,
+    }
+    digest = hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return _finish(
+        {
+            "status": "ok",
+            "mode": mode,
+            "digest_sha256": digest,
+            "packages": packages,
+            "binaries": binaries,
+            "headers_digest_sha256": headers_digest,
+            "header_count": len(header_candidates),
+            "macos_version": macos_version,
+            "macos_build": macos_build,
+        }
+    )
+
+
+def fingerprint_mlx_runtime_no_mlx(
+    *,
+    mode: str = "fast",
+    distributions: Sequence[str] = ("mlx", "mlx-metal"),
+    header_globs: Sequence[str] = (".h", ".hpp"),
+    include_timing: bool = False,
+) -> dict[str, Any]:
+    """Fingerprint installed MLX/Metal binaries, AIR metadata, and headers without importing `mlx`.
+
+    Pure stdlib (`importlib.metadata`, `mmap`, `hashlib`, `struct`, `plistlib`). Never touches Metal or GPU locks.
+    `mode="fast"` (default, `< 50 ms` target) combines PEP 376 `RECORD` SHA-256 + `stat` + zero-copy `mmap` of
+    `MTLB` header/function-list/metadata tables and Mach-O headers/`LC_UUID`. `mode="full"` hashes full file bytes.
+    """
+    t0 = time.perf_counter() if include_timing else 0.0
+    if mode not in ("fast", "full"):
+        raise ValueError(f"Unsupported fingerprint mode {mode!r}; expected 'fast' or 'full'")
+
+    sys_name = platform.system()
+    if sys_name != "Darwin":
+        out = fingerprint_mlx_from_records(
+            {},
+            mode=mode,
+            distributions=distributions,
+            header_globs=header_globs,
+            system=sys_name,
+            macos_version=None,
+            macos_build=None,
+            include_timing=False,
+        )
+        if include_timing:
+            out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return out
+
+    macos_version, macos_build = _read_macos_version_and_build_fast()
+    dist_map: dict[str, importlib.metadata.Distribution] = {}
+    for name in dict.fromkeys(distributions):
+        try:
+            dist_map[name] = importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+
+    out = fingerprint_mlx_from_records(
+        dist_map,
+        mode=mode,
+        distributions=distributions,
+        header_globs=header_globs,
+        system=sys_name,
+        macos_version=macos_version,
+        macos_build=macos_build,
+        include_timing=False,
+    )
+    if include_timing:
+        out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `fast-silicon-hw-check` (`python -m fast_shared.hw_check`)."""
     p = argparse.ArgumentParser(
@@ -1194,6 +2301,7 @@ def main(argv: list[str] | None = None) -> int:
                     "tested_reference": TESTED_REFERENCE_HARDWARE,
                     "supported_profiles": list(SUPPORTED_APPLE_SILICON_PROFILES.keys()),
                     "supports_apple10_nax": supports_apple10_nax(hw),
+                    "supports_apple11": supports_apple11(hw),
                     "supports_metal4_fp16": supports_metal4_fp16(hw),
                     "supports_metal4_bf16": supports_metal4_bf16(hw),
                     "core_ai": hw.get("core_ai") or probe_core_ai_support(hw),
@@ -1211,11 +2319,14 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "SUPPORTED_APPLE_SILICON_PROFILES",
     "TESTED_REFERENCE_HARDWARE",
+    "apple_gpu_generation",
     "coreai_specialization_cache_key_parts",
     "default_roofline_ceilings",
     "detect_apple10_d256_force_fused",
     "evaluate_hardware_support",
     "extract_coreml_compute_plan_ops",
+    "fingerprint_mlx_from_records",
+    "fingerprint_mlx_runtime_no_mlx",
     "format_hardware_summary",
     "format_hardware_warning",
     "host_phys_memory_bytes",
@@ -1225,10 +2336,15 @@ __all__ = [
     "preflight_silicon_env",
     "probe_core_ai_support",
     "probe_host_hardware",
+    "resolve_chip_slc_mib",
+    "should_force_fused_d256_sdpa",
     "summarize_accelerator_placement",
     "supports_apple10_nax",
+    "supports_apple11",
     "supports_metal4_bf16",
     "supports_metal4_fp16",
+    "supports_metal4_mpp_bf16",
+    "supports_metal4_mpp_fp16",
     "warn_if_untested_hardware",
 ]
 

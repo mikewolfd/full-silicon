@@ -3692,6 +3692,7 @@ def test_strict_bench_quiescing_phase_and_probe_rejection_visibility_fs_392p(
             JobSpec.from_profile(
                 Profile.BENCH,
                 ["python", "bench.py"],
+                quiesce="strict",
                 est_sec=240.0,
                 label="strict-probe-demo",
             ),
@@ -3884,7 +3885,7 @@ def test_cli_midrun_contention_flags_and_status_why_visibility_fs_k8ad(
             now=100.0,
         )
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench_live.py"], est_sec=120.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench_live.py"], quiesce="strict", est_sec=120.0),
             job_id="bench-live",
             now=100.0,
         )
@@ -4149,7 +4150,7 @@ def test_cli_code_fingerprint_warning_and_restart_reexec_fs_bj2o(
     cap_match = capsys.readouterr()
     assert "CODE" in cap_match.out
     assert live_fp.split("+")[1][:8] in cap_match.out
-    assert "daemon running older fast-worker code" not in cap_match.err
+    assert "daemon running different fast-worker code" not in cap_match.err
 
     # 2. Mismatched coordinator/node fingerprint -> single-line warning on stderr.
     node_old = NodeRecord(
@@ -4168,7 +4169,8 @@ def test_cli_code_fingerprint_warning_and_restart_reexec_fs_bj2o(
     assert cli.main(["status"]) == 0
     cap_old = capsys.readouterr()
     assert "deadbeef" in cap_old.out
-    assert "daemon running older fast-worker code" in cap_old.err
+    assert "daemon running different fast-worker code" in cap_old.err
+    assert "daemon running older fast-worker code" not in cap_old.err
     assert "fast-worker restart --when-idle" in cap_old.err
     assert len(cap_old.err.strip().splitlines()) == 1
 
@@ -4523,8 +4525,8 @@ def test_bundle_oversize_reports_top3_offenders_and_exclude_hint_fs_k3cv(
     # Compressed cap exceeded with incompressible payloads across 4 buckets.
     src_comp = tmp_path / "oversize_comp"
     src_comp.mkdir()
-    (src_comp / "research").mkdir()
-    (src_comp / "research" / "blob1.dat").write_bytes(os.urandom(12_000))
+    (src_comp / "experiments").mkdir()
+    (src_comp / "experiments" / "blob1.dat").write_bytes(os.urandom(12_000))
     (src_comp / "datasets").mkdir()
     (src_comp / "datasets" / "blob2.dat").write_bytes(os.urandom(8_000))
     (src_comp / "weights.dat").write_bytes(os.urandom(4_000))
@@ -4535,11 +4537,11 @@ def test_bundle_oversize_reports_top3_offenders_and_exclude_hint_fs_k3cv(
         pack_bundle(src_comp, max_compressed_bytes=10_000)
     msg_c = str(exc_comp.value)
     assert "top offenders:" in msg_c
-    assert "research/" in msg_c and "12000 B" in msg_c
+    assert "experiments/" in msg_c and "12000 B" in msg_c
     assert "datasets/" in msg_c and "8000 B" in msg_c
     assert "weights.dat" in msg_c and "4000 B" in msg_c
     assert "small_dir/" not in msg_c
-    assert "--bundle-exclude 'research/'" in msg_c
+    assert "--bundle-exclude 'experiments/'" in msg_c
 
 
 def test_cli_run_and_wait_fail_loud_diagnostics_fs_sm9y(
@@ -4687,6 +4689,813 @@ def test_resolve_bundle_execution_python_modes_and_env_fs_sm9y(tmp_path: Path) -
     assert resolve_bundle_execution(
         raw_cmd, raw_env, workdir=workdir, sync_mode="none", python_mode="auto", base_repo_dir=base_repo
     ) == (raw_cmd, raw_env)
+
+
+def test_headroom_bench_external_agx_conditional_eta_and_recovery_fs_5f9q(tmp_path: Path) -> None:
+    """fs-5f9q: sustained external GPU use with zero named contenders marks start ETA conditional and explains the 5% threshold."""
+    from fast_worker import cli
+    from fast_worker.models import (
+        BurdenState,
+        JobSpec,
+        JobState,
+        NodeCapabilities,
+        NodeTelemetry,
+        Profile,
+        QuiesceMode,
+    )
+    from fast_worker.protocol import ClusterStatus
+    from fast_worker.store import StateStore
+
+    m4_caps = NodeCapabilities(
+        os="Darwin",
+        arch="arm64",
+        chip_family="M4 Pro",
+        gpu_family="Apple9",
+        mem_gb=48.0,
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        gpu_cores=20,
+        ane_cores=16,
+    )
+    m5_caps = NodeCapabilities(
+        os="Darwin",
+        arch="arm64",
+        chip_family="M5",
+        gpu_family="Apple10",
+        mem_gb=24.0,
+        cpu_cores=10,
+        perf_cores=4,
+        eff_cores=6,
+        gpu_cores=10,
+        ane_cores=16,
+    )
+
+    store = StateStore(tmp_path / "fs_5f9q.db")
+    try:
+        # Sample 1: sustained 25% total GPU use, zero named contenders, no managed GPU job running.
+        store.register_node(
+            "m4-pro",
+            m4_caps,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.CONTENDED_EXTERNAL,
+                free_uma_gb=32.0,
+                idle_cpu_cores=12.0,
+                active_gpu_slots=0,
+                agx_util_pct=25.0,
+                external_contenders=0,
+                external_contender_summary=None,
+                sampled_at=100.0,
+            ),
+            now=100.0,
+        )
+        bench_spec = JobSpec.from_profile(
+            Profile.BENCH,
+            ["python", "bench.py"],
+            est_sec=120.0,
+            label="headroom-bench",
+        )
+        assert bench_spec.quiesce == QuiesceMode.HEADROOM
+        store.submit_job(bench_spec, job_id="bench-1", now=100.0)
+
+        # Admission is genuinely blocked on external GPU activity above the 5% threshold.
+        assert store.claim_next_job("m4-pro", now=101.0).job is None
+
+        st_busy = store.build_cluster_status(include_why=True, now=105.0)
+        rt_busy = ClusterStatus.from_dict(st_busy.to_dict())
+        assert rt_busy.etas["bench-1"] == {
+            "start_eta_sec": 0.0,
+            "done_eta_sec": 120.0,
+            "overrun_sec": 0.0,
+            "external_agx_util_pct": 25.0,
+            "external_agx_threshold_pct": 5.0,
+        }
+
+        rendered_plain = cli._format_status_text(rt_busy, include_why=False)
+        assert "start~? (waiting for GPU<5%, now 25.0%) / run~2m" in rendered_plain
+        assert "start~+0s" not in rendered_plain
+
+        rendered_why = cli._format_status_text(rt_busy, include_why=True)
+        assert "start~? (waiting for GPU<5%, now 25.0%) / run~2m" in rendered_why
+        assert (
+            "m4-pro: external_agx_util=25.0% "
+            "(total GPU use >=5% threshold, no named external contender)"
+        ) in rendered_why
+        assert "external_agx_busy(25.0%>=5.0%)" in rendered_why
+
+        # A second queued headroom benchmark behind bench-1 preserves its conditional queue offset.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench2.py"],
+                est_sec=180.0,
+                label="headroom-bench-2",
+            ),
+            job_id="bench-2",
+            now=106.0,
+        )
+        st_two = store.build_cluster_status(include_why=False, now=107.0)
+        rendered_two = cli._format_status_text(st_two, include_why=False)
+        assert "start~? (waiting for GPU<5%, now 25.0%) / run~2m" in rendered_two
+        assert "start~? (+2m after GPU<5%, now 25.0%) / run~3m" in rendered_two
+        store.cancel_job("bench-2", now=108.0)
+
+        # A strict benchmark also gets conditional ETA when blocked on external GPU use.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "strict.py"],
+                quiesce="strict",
+                est_sec=90.0,
+                priority=-1,
+                label="strict-bench",
+            ),
+            job_id="bench-strict",
+            now=109.0,
+        )
+        st_strict = store.build_cluster_status(include_why=False, now=110.0)
+        assert st_strict.etas["bench-strict"]["external_agx_util_pct"] == 25.0
+        assert st_strict.etas["bench-strict"]["external_agx_threshold_pct"] == 5.0
+        assert (
+            "start~? (waiting for GPU<5%, now 25.0%) / run~1.5m"
+            in cli._format_status_text(st_strict, include_why=False)
+        )
+        store.cancel_job("bench-strict", now=111.0)
+
+        # Adding an idle M5 node unblocks unpinned bench-1 (ordinary ETA), while an M4-pinned
+        # headroom benchmark stays conditional because all capable nodes are above 5% GPU use.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench_m4.py"],
+                est_sec=60.0,
+                require={"chip": "M4 Pro"},
+                label="m4-pinned-bench",
+            ),
+            job_id="bench-m4",
+            now=112.0,
+        )
+        store.register_node(
+            "m5-base",
+            m5_caps,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.IDLE,
+                free_uma_gb=18.0,
+                idle_cpu_cores=8.0,
+                active_gpu_slots=0,
+                agx_util_pct=1.0,
+                external_contenders=0,
+                sampled_at=113.0,
+            ),
+            now=113.0,
+        )
+        st_multi = store.build_cluster_status(include_why=False, now=114.0)
+        assert "external_agx_util_pct" not in st_multi.etas["bench-1"]
+        assert st_multi.etas["bench-m4"]["external_agx_util_pct"] == 25.0
+        assert st_multi.etas["bench-m4"]["external_agx_threshold_pct"] == 5.0
+        store.cancel_job("bench-m4", now=115.0)
+        store.update_node_config("m5-base", {"drain": True}, now=116.0)
+
+        # Sample 2: GPU utilization drops below the 5% threshold -> restores ordinary queue estimate.
+        store.heartbeat_node(
+            "m4-pro",
+            NodeTelemetry(
+                burden_state=BurdenState.IDLE,
+                free_uma_gb=32.0,
+                idle_cpu_cores=12.0,
+                active_gpu_slots=0,
+                agx_util_pct=2.0,
+                external_contenders=0,
+                external_contender_summary=None,
+                sampled_at=120.0,
+            ),
+            now=120.0,
+        )
+        st_clear = store.build_cluster_status(include_why=True, now=121.0)
+        assert st_clear.etas["bench-1"] == {
+            "start_eta_sec": 0.0,
+            "done_eta_sec": 120.0,
+            "overrun_sec": 0.0,
+        }
+        rendered_clear = cli._format_status_text(st_clear, include_why=True)
+        assert "start~+0s / done~+2m" in rendered_clear
+        assert "start~?" not in rendered_clear
+        assert "external_agx_util=" not in rendered_clear
+        assert "best_node=m4-pro" in rendered_clear
+
+        # Claiming bench-1 starts it cleanly; once a managed GPU job is running (even at 85% GPU),
+        # a newly queued headroom benchmark shows the ordinary managed queue ETA, not external GPU wait.
+        claimed = store.claim_next_job("m4-pro", now=122.0)
+        assert claimed.job is not None and claimed.job.job_id == "bench-1"
+        assert claimed.job.state == JobState.RUNNING
+        store.heartbeat_node(
+            "m4-pro",
+            NodeTelemetry(
+                burden_state=BurdenState.BUSY_MANAGED,
+                free_uma_gb=24.0,
+                idle_cpu_cores=10.0,
+                active_jobs=1,
+                active_gpu_slots=1,
+                agx_util_pct=85.0,
+                external_contenders=0,
+                sampled_at=142.0,
+            ),
+            now=142.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench_after.py"],
+                est_sec=60.0,
+                label="bench-after-managed",
+            ),
+            job_id="bench-after",
+            now=142.0,
+        )
+        st_managed = store.build_cluster_status(include_why=False, now=142.0)
+        assert st_managed.etas["bench-after"] == {
+            "start_eta_sec": 100.0,
+            "done_eta_sec": 160.0,
+            "overrun_sec": 0.0,
+        }
+        rendered_managed = cli._format_status_text(st_managed, include_why=False)
+        assert "start~+1.7m / done~+2.7m" in rendered_managed
+        assert "start~?" not in rendered_managed
+    finally:
+        store.close()
+
+
+def test_fs_lucn_default_excludes_lean_lake_nested_gitignore_and_live_repo(
+    tmp_path: Path,
+) -> None:
+    """fs-lucn: default excludes, Lean --include .lake/build filtering, nested .gitignore & secrets."""
+    for expected in (
+        ".lake",
+        "target",
+        "hf_scratch_cache",
+        "research",
+        ".tickets",
+        "*.olean",
+        "*.ilean",
+        "*.trace",
+        "*.pfxd",
+        "*.pfxs",
+        "*.vpack",
+        ".env",
+        "*.pem",
+    ):
+        assert expected in DEFAULT_BUNDLE_EXCLUDES
+
+    src = tmp_path / "monorepo"
+    (src / "pkg").mkdir(parents=True)
+    (src / "pkg" / "core.py").write_text("X = 1\n", encoding="utf-8")
+    (src / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (src / ".gitignore").write_text("*.npy\n*.npz\n.env\n*.pem\n", encoding="utf-8")
+
+    # Default-excluded directories & binary/cache artifacts.
+    for dname, fname in (
+        (".lake/build/lib", "Big.olean"),
+        ("target/release", "bin.o"),
+        ("hf_scratch_cache/hub", "blob.dat"),
+        (".tickets", "fs-lucn.md"),
+    ):
+        d = src / dname
+        d.mkdir(parents=True)
+        (d / fname).write_bytes(b"X" * 2048)
+    for fname in ("a.olean", "b.ilean", "c.trace", "d.pfxd", "e.pfxs", "f.vpack", ".env", "cert.pem"):
+        (src / fname).write_bytes(b"SECRET_OR_ARTIFACT")
+
+    # Lean suite under research/ with nested research/.gitignore (including Q[79]_*.npy whitelist
+    # and adversarial secret/olean negation attempts that MUST be refused).
+    (src / "research").mkdir()
+    (src / "research" / ".gitignore").write_text(
+        "*.aux\n"
+        ".lake/\n"
+        "!lean4-companions/lean4_flat_orth/Q[79]_*.npy\n"
+        "lean4-companions/**/tmp*.lean\n"
+        "!.env\n"
+        "!secret.pem\n"
+        "!*.olean\n",
+        encoding="utf-8",
+    )
+    bw16 = src / "research" / "05-paper" / "lean_bw16_half2"
+    (bw16 / ".lake" / "build" / "lib").mkdir(parents=True)
+    (bw16 / ".lake" / "build" / "lib" / "Huge.olean").write_bytes(b"O" * 100_000)
+    (bw16 / "build").mkdir(parents=True)
+    (bw16 / "build" / "out.o").write_bytes(b"B" * 4096)
+    (bw16 / "Proof.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+    (bw16 / "paper.aux").write_text("aux\n", encoding="utf-8")
+
+    fo = src / "research" / "lean4-companions" / "lean4_flat_orth"
+    (fo / ".lake" / "build").mkdir(parents=True)
+    (fo / ".lake" / "build" / "Flat.olean").write_bytes(b"O" * 4096)
+    (fo / "Flat.lean").write_text("theorem flat : True := trivial\n", encoding="utf-8")
+    (fo / "tmp_check.lean").write_text("-- transient\n", encoding="utf-8")
+    (fo / "paper.aux").write_text("latex junk\n", encoding="utf-8")
+    (fo / "other.npy").write_bytes(b"NOPE")
+    (fo / "leaked.olean").write_bytes(b"NOPE")
+    (fo / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (fo / "secret.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+    for wname in ("Q7_dr.npy", "Q7_exact.npy", "Q9_dr.npy", "Q9_exact.npy"):
+        (fo / wname).write_bytes(b"WITNESS:" + wname.encode("ascii"))
+
+    # Subtree-scoping check: sub_a/.gitignore `!allowed.npy` must NOT un-ignore sub_b/allowed.npy.
+    (src / "sub_a").mkdir()
+    (src / "sub_a" / ".gitignore").write_text("!allowed.npy\n", encoding="utf-8")
+    (src / "sub_a" / "allowed.npy").write_bytes(b"A")
+    (src / "sub_b").mkdir()
+    (src / "sub_b" / "allowed.npy").write_bytes(b"B")
+
+    # 1. Default bundle excludes research/, .tickets/, .lake/, target/, hf_scratch_cache/,
+    #    build artifacts, secrets, and respects subtree-scoped nested .gitignore.
+    data_def, _ = pack_bundle(src)
+    out_def = tmp_path / "out_def"
+    unpack_bundle(data_def, out_def)
+    assert (out_def / "pkg" / "core.py").exists()
+    assert (out_def / "sub_a" / "allowed.npy").read_bytes() == b"A"
+    assert not (out_def / "sub_b" / "allowed.npy").exists()
+    for excluded in (
+        "research",
+        ".tickets",
+        ".lake",
+        "target",
+        "hf_scratch_cache",
+        "a.olean",
+        "b.ilean",
+        "c.trace",
+        "d.pfxd",
+        "e.pfxs",
+        "f.vpack",
+        ".env",
+        "cert.pem",
+    ):
+        assert not (out_def / excluded).exists(), f"{excluded} must be excluded by default"
+
+    # 2. --include on Lean suite excludes .lake/, build/, *.olean, *.aux cleanly.
+    data_bw, _ = pack_bundle(
+        src,
+        include_globs=("pyproject.toml",),
+        extra_includes=("research/05-paper/lean_bw16_half2",),
+    )
+    out_bw = tmp_path / "out_bw"
+    unpack_bundle(data_bw, out_bw)
+    assert (out_bw / "pyproject.toml").exists()
+    assert (out_bw / "research" / "05-paper" / "lean_bw16_half2" / "Proof.lean").exists()
+    assert not (out_bw / "research" / "05-paper" / "lean_bw16_half2" / ".lake").exists()
+    assert not (out_bw / "research" / "05-paper" / "lean_bw16_half2" / "build").exists()
+    assert not (out_bw / "research" / "05-paper" / "lean_bw16_half2" / "paper.aux").exists()
+
+    # 3. Both --include and --bundle-include on lean4_flat_orth preserve all 4 Q[79]_*.npy
+    #    witnesses while excluding .lake/, *.olean, *.aux, tmp*.lean, other.npy, and secrets.
+    for mode_idx, kwargs in enumerate(
+        (
+            {
+                "include_globs": ("pyproject.toml",),
+                "extra_includes": ("research/lean4-companions/lean4_flat_orth",),
+            },
+            {
+                "include_globs": ("research/lean4-companions/lean4_flat_orth/**",),
+            },
+        )
+    ):
+        data_fo, _ = pack_bundle(src, **kwargs)
+        out_fo = tmp_path / f"out_fo_{mode_idx}"
+        unpack_bundle(data_fo, out_fo)
+        fo_out = out_fo / "research" / "lean4-companions" / "lean4_flat_orth"
+        assert (fo_out / "Flat.lean").exists()
+        for wname in ("Q7_dr.npy", "Q7_exact.npy", "Q9_dr.npy", "Q9_exact.npy"):
+            assert (fo_out / wname).read_bytes() == b"WITNESS:" + wname.encode("ascii")
+        for bad in (".lake", "other.npy", "leaked.olean", "paper.aux", "tmp_check.lean", ".env", "secret.pem"):
+            assert not (fo_out / bad).exists(), f"{bad} leaked in mode {mode_idx}"
+
+    # 4. Live monorepo smoke check: pack_bundle(REPO) succeeds well under 20 MiB compressed
+    #    with zero .lake/ or *.olean members.
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "pyproject.toml").is_file() and (repo_root / "packages" / "fast-worker").is_dir():
+        live_data, _ = pack_bundle(repo_root)
+        assert len(live_data) < 18 * 1024 * 1024, f"live bundle too large: {len(live_data)} B"
+        with tarfile.open(fileobj=io.BytesIO(live_data), mode="r:gz") as tf:
+            names = tf.getnames()
+        assert not any(
+            ".lake/" in n or n.endswith(".olean") or n.startswith("research/") or n.startswith(".tickets/")
+            for n in names
+        )
+
+
+def test_fs_besp_bundle_workspace_sibling_deps_and_safety(tmp_path: Path) -> None:
+    """fs-besp: auto-include transitive workspace sibling src/** & pyproject.toml safely."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+    (outside / "escape_dir").mkdir()
+    (outside / "escape_dir" / "leak.py").write_text("LEAK = 1\n", encoding="utf-8")
+    (outside / "outside.toml").write_text("[project]\nname = 'evil'\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname = 'root-ws'\n", encoding="utf-8")
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "run.py").write_text("print('run')\n", encoding="utf-8")
+
+    def _mk_pkg(dir_name: str, toml_text: str, mod_name: str) -> Path:
+        p = repo / "packages" / dir_name
+        (p / "src" / mod_name).mkdir(parents=True)
+        (p / "pyproject.toml").write_text(toml_text, encoding="utf-8")
+        (p / "src" / mod_name / "__init__.py").write_text(f"MOD = {mod_name!r}\n", encoding="utf-8")
+        (p / "README.md").write_text(f"# {dir_name}\n", encoding="utf-8")
+        (p / "tests").mkdir()
+        (p / "tests" / f"test_{mod_name}.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+        return p
+
+    # fast-app -> fast-shared -> fast_search (via mismatched dir 'core_search' + PEP 503 name)
+    _mk_pkg(
+        "fast-app",
+        "[project]\nname = 'fast-app'\ndependencies = ['fast_shared>=0.1.0', 'numpy>=1.26']\n"
+        "[project.optional-dependencies]\nextra = ['opt-only']\n",
+        "fast_app",
+    )
+    shared = _mk_pkg(
+        "fast-shared",
+        "[project]\nname = 'Fast.Shared'\n"
+        "dependencies = [\"Fast.Search[simd]>=0.1.0; python_version>='3.12'\"]\n",
+        "fast_shared",
+    )
+    (shared / "src" / "fast_shared" / "embeddings.py").write_text("EMB = 1\n", encoding="utf-8")
+
+    search = _mk_pkg(
+        "core_search",
+        "[project]\nname = 'fast-search'\ndependencies = []\n",
+        "fast_search",
+    )
+    (search / "src" / "fast_search" / "_math.py").write_text("MATH = 1\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "link_math.py").symlink_to("_math.py")
+    (search / "src" / "fast_search" / "escape.py").symlink_to(outside / "secret.py")
+    (search / "src" / "fast_search" / "escape_rel.py").symlink_to("../../../../../outside/secret.py")
+    (search / "src" / "fast_search" / "escape_dir").symlink_to(outside / "escape_dir")
+    (search / "src" / "fast_search" / "__pycache__").mkdir()
+    (search / "src" / "fast_search" / "__pycache__" / "_math.cpython-312.pyc").write_bytes(b"PYC")
+    (search / "src" / "fast_search" / "native.so").write_bytes(b"ELF")
+    (search / "src" / "fast_search" / "native.dylib").write_bytes(b"MACHO")
+    (search / "src" / "fast_search" / ".env").write_text("KEY=1\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "cert.pem").write_text("PEM\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "weights.safetensors").write_bytes(b"WT")
+    (search / "src" / "fast_search" / "artifacts").mkdir()
+    (search / "src" / "fast_search" / "artifacts" / "dump.json").write_text("{}\n", encoding="utf-8")
+    (search / "src" / ".gitignore").write_text("*.gen.py\n", encoding="utf-8")
+    (search / "src" / "fast_search" / "auto.gen.py").write_text("GEN = 1\n", encoding="utf-8")
+    (search / "artifacts").mkdir()
+    (search / "artifacts" / "big.bin").write_bytes(b"BIN")
+
+    # Optional-only, unrelated, and reverse-dependency siblings must NOT be pulled in.
+    _mk_pkg("opt-only", "[project]\nname = 'opt-only'\ndependencies = []\n", "opt_only")
+    _mk_pkg("unrelated", "[project]\nname = 'unrelated'\ndependencies = []\n", "unrelated")
+    _mk_pkg("consumer", "[project]\nname = 'consumer'\ndependencies = ['fast-app']\n", "consumer")
+
+    # Cycle (including self-dep) and symlinked-src / malformed siblings.
+    cyc_a = _mk_pkg(
+        "cyc-a",
+        "[project]\nname = 'cyc-a'\ndependencies = ['cyc-a', 'cyc-b']\n",
+        "cyc_a",
+    )
+    (cyc_a / "src" / "cyc_a" / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+    _mk_pkg("cyc-b", "[project]\nname = 'cyc-b'\ndependencies = ['cyc-a']\n", "cyc_b")
+
+    bad_toml = repo / "packages" / "bad-toml"
+    (bad_toml / "src" / "bad_toml").mkdir(parents=True)
+    (bad_toml / "pyproject.toml").write_text("[project\nbroken =", encoding="utf-8")
+    (bad_toml / "src" / "bad_toml" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+
+    bad_utf8 = repo / "packages" / "bad-utf8"
+    (bad_utf8 / "src" / "bad_utf8").mkdir(parents=True)
+    (bad_utf8 / "pyproject.toml").write_bytes(b"\xff\xfe\x00\x01")
+    (bad_utf8 / "src" / "bad_utf8" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+
+    bad_deps = _mk_pkg(
+        "bad-deps",
+        "[project]\nname = 'bad-deps'\ndependencies = ['fast-search', 123]\n",
+        "bad_deps",
+    )
+    assert bad_deps.is_dir()
+
+    sym_src_pkg = repo / "packages" / "sym-src"
+    sym_src_pkg.mkdir(parents=True)
+    (sym_src_pkg / "pyproject.toml").write_text(
+        "[project]\nname = 'sym-src'\ndependencies = []\n", encoding="utf-8"
+    )
+    (sym_src_pkg / "src").symlink_to(outside / "escape_dir")
+    _mk_pkg("uses-sym", "[project]\nname = 'uses-sym'\ndependencies = ['sym-src']\n", "uses_sym")
+
+    def _members(data: bytes) -> set[str]:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            return set(tf.getnames())
+
+    # 1. Transitive inclusion + strict exclusions + determinism.
+    d1, sha1 = pack_bundle(repo, include_globs=("packages/fast-app/src/**",))
+    os.utime(search / "src" / "fast_search" / "_math.py", (1_200_000, 1_200_000))
+    d2, sha2 = pack_bundle(repo, include_globs=("packages/fast-app/src/**",))
+    assert sha1 == sha2 and d1 == d2
+    names = _members(d1)
+    assert "packages/fast-app/src/fast_app/__init__.py" in names
+    assert "packages/fast-shared/src/fast_shared/__init__.py" in names
+    assert "packages/fast-shared/src/fast_shared/embeddings.py" in names
+    assert "packages/fast-shared/pyproject.toml" in names
+    assert "packages/core_search/src/fast_search/_math.py" in names
+    assert "packages/core_search/src/fast_search/link_math.py" in names
+    assert "packages/core_search/pyproject.toml" in names
+    for forbidden in (
+        "packages/opt-only",
+        "packages/unrelated",
+        "packages/consumer",
+        "packages/core_search/tests",
+        "packages/core_search/artifacts",
+        "__pycache__",
+        ".pyc",
+        ".so",
+        ".dylib",
+        ".env",
+        ".pem",
+        ".safetensors",
+        "auto.gen.py",
+        "escape.py",
+        "escape_rel.py",
+        "escape_dir",
+        "packages/core_search/src/fast_search/artifacts",
+    ):
+        assert not any(forbidden in n for n in names), f"unexpected member matching {forbidden!r}: {names}"
+
+    # 2. Single file inside src/ and extra_includes both trigger sibling inclusion.
+    names_single = _members(
+        pack_bundle(repo, include_globs=("packages/fast-shared/src/fast_shared/embeddings.py",))[0]
+    )
+    assert "packages/fast-shared/src/fast_shared/embeddings.py" in names_single
+    assert "packages/core_search/src/fast_search/_math.py" in names_single
+    assert "packages/fast-shared/src/fast_shared/__init__.py" not in names_single
+    assert not any(n.startswith("packages/fast-app/") for n in names_single)
+
+    names_extra = _members(
+        pack_bundle(
+            repo,
+            include_globs=("scripts/run.py",),
+            extra_includes=("packages/fast-shared/src",),
+        )[0]
+    )
+    assert "scripts/run.py" in names_extra
+    assert "packages/core_search/src/fast_search/_math.py" in names_extra
+
+    # 3. Explicit --bundle-exclude wins over auto-included sibling.
+    names_exc = _members(
+        pack_bundle(
+            repo,
+            include_globs=("packages/fast-shared/src/**",),
+            exclude_globs=("packages/core_search/**",),
+        )[0]
+    )
+    assert "packages/fast-shared/src/fast_shared/embeddings.py" in names_exc
+    assert not any(n.startswith("packages/core_search/") for n in names_exc)
+
+    # 4. Unrelated includes (or non-src package files) do NOT pull siblings.
+    for globs, expected in (
+        (("scripts/run.py",), {"scripts/run.py"}),
+        (("packages/fast-shared/README.md",), {"packages/fast-shared/README.md"}),
+    ):
+        got = _members(pack_bundle(repo, include_globs=globs)[0])
+        assert got == expected, f"globs={globs} bloated bundle: {got}"
+    # Bare 'pyproject.toml' matches by basename across packages/*, and must pull zero src/** files.
+    got_toml = _members(pack_bundle(repo, include_globs=("pyproject.toml",))[0])
+    assert "pyproject.toml" in got_toml
+    assert all(n.endswith("pyproject.toml") and "/src/" not in n for n in got_toml), got_toml
+
+    # 5. Cycles terminate cleanly and preserve explicit single-file selection in seed package.
+    names_cyc = _members(pack_bundle(repo, include_globs=("packages/cyc-a/src/cyc_a/__init__.py",))[0])
+    assert "packages/cyc-a/src/cyc_a/__init__.py" in names_cyc
+    assert "packages/cyc-a/src/cyc_a/other.py" not in names_cyc
+    assert "packages/cyc-b/src/cyc_b/__init__.py" in names_cyc
+    assert "packages/cyc-b/pyproject.toml" in names_cyc
+
+    # 6. Malformed / non-UTF-8 / mixed-type pyproject.toml and escaping symlinked src degrade safely.
+    assert _members(pack_bundle(repo, include_globs=("packages/bad-toml/src/**",))[0]) == {
+        "packages/bad-toml/src/bad_toml/__init__.py"
+    }
+    assert _members(pack_bundle(repo, include_globs=("packages/bad-utf8/src/**",))[0]) == {
+        "packages/bad-utf8/src/bad_utf8/__init__.py"
+    }
+    names_bad_deps = _members(pack_bundle(repo, include_globs=("packages/bad-deps/src/**",))[0])
+    assert "packages/core_search/src/fast_search/_math.py" in names_bad_deps
+    names_sym = _members(pack_bundle(repo, include_globs=("packages/uses-sym/src/**",))[0])
+    assert not any("leak.py" in n or n.startswith("packages/sym-src/src") for n in names_sym)
+
+    # 7. Symlinked pyproject.toml is skipped safely (not read or bundled).
+    sym_py_pkg = repo / "packages" / "sym-py"
+    (sym_py_pkg / "src" / "sym_py").mkdir(parents=True)
+    (sym_py_pkg / "pyproject.toml").symlink_to(outside / "outside.toml")
+    (sym_py_pkg / "src" / "sym_py" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    _mk_pkg("uses-sym-py", "[project]\nname = 'uses-sym-py'\ndependencies = ['evil']\n", "uses_sym_py")
+    names_sym_py = _members(pack_bundle(repo, include_globs=("packages/uses-sym-py/src/**",))[0])
+    assert not any(n.startswith("packages/sym-py/") for n in names_sym_py)
+
+    # 8. Live monorepo smoke check: fast-shared auto-includes fast-search well under 20 MiB.
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "packages" / "fast-shared" / "pyproject.toml").is_file() and (
+        repo_root / "packages" / "fast-search" / "pyproject.toml"
+    ).is_file():
+        live_shared, _ = pack_bundle(repo_root, include_globs=("packages/fast-shared/src/**",))
+        assert len(live_shared) < MAX_BUNDLE_BYTES
+        live_names = _members(live_shared)
+        assert "packages/fast-search/src/fast_search/_math.py" in live_names
+        assert "packages/fast-search/pyproject.toml" in live_names
+        assert not any(n.startswith("packages/fast-worker/") for n in live_names)
+        assert not any(n.startswith("packages/fast-search/tests/") for n in live_names)
+
+    # 9. tomllib / ctypes / logging remain lazy when sync is imported without workspace resolution.
+    pkg_src = str(Path(__file__).resolve().parents[1] / "src")
+    probe = (
+        "import sys; "
+        f"sys.path.insert(0, {pkg_src!r}); "
+        "import fast_worker; "
+        "bad = [m for m in ('ctypes', 'tomllib', 'logging', 'mlx', 'numpy', 'fast_shared') if m in sys.modules]; "
+        "assert not bad, bad; "
+        "from fast_worker.sync import pack_bundle; "
+        f"pack_bundle({str(repo)!r}, include_globs=('scripts/run.py',)); "
+        "bad2 = [m for m in ('ctypes', 'tomllib', 'logging') if m in sys.modules]; "
+        "assert not bad2, bad2"
+    )
+    subprocess.run([sys.executable, "-IB", "-c", probe], check=True)
+
+
+def test_fs_besp_resolve_bundle_execution_shell_wrapper_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """fs-besp: warn on shell -c relative .venv/bin/ paths under auto without rewriting cmd."""
+    import logging
+
+    from fast_worker.sync import resolve_bundle_execution
+
+    base_repo = tmp_path / "base_repo"
+    venv_bin = base_repo / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_py = venv_bin / "python"
+    venv_py.symlink_to(sys.executable)
+    real_base_repo = Path(os.path.realpath(base_repo))
+    real_venv_bin = real_base_repo / ".venv" / "bin"
+    real_venv_py = real_venv_bin / "python"
+
+    workdir = tmp_path / "bundle_wd"
+    workdir.mkdir()
+
+    # Positive cases: sh/bash/zsh -c variants and delimiters emit a warning and keep cmd untouched.
+    warn_cmds = [
+        ["sh", "-c", ".venv/bin/python -m pytest"],
+        ["/bin/sh", "-ec", "./.venv/bin/pytest -q"],
+        ["/bin/bash", "-lc", "echo hi && .venv/bin/python run.py"],
+        ["bash", "-euo", "pipefail", "-c", ".venv/bin/python3 -V"],
+        ["bash", "--noprofile", "--rcfile", "myrc", "-c", "'.venv/bin/python' a.py"],
+        ["bash", "-co", "pipefail", '".venv/bin/python" a.py'],
+        ["zsh", "-c", "echo $(.venv/bin/python -V)"],
+        ["/bin/zsh", "-f", "-c", "PY=.venv/bin/python; $PY -V"],
+        ["sh", "-c", "true;.venv/bin/python -V"],
+        ["sh", "-c", "echo hi|.venv/bin/python -"],
+        ["sh", "-c", "echo `.venv/bin/python -V`"],
+    ]
+    for raw_cmd in warn_cmds:
+        caplog.clear()
+        collected: list[str] = []
+        with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+            out_cmd, out_env = resolve_bundle_execution(
+                raw_cmd,
+                {},
+                workdir=workdir,
+                sync_mode="bundle",
+                python_mode="auto",
+                base_repo_dir=base_repo,
+                base_env={"PATH": f"/usr/bin{os.pathsep}/bin"},
+                warnings_out=collected,
+            )
+        assert out_cmd == raw_cmd, f"shell cmd must never be rewritten: {raw_cmd} -> {out_cmd}"
+        assert len(collected) == 1, f"expected 1 warning for {raw_cmd}, got {collected}"
+        assert ".venv/bin/" in collected[0]
+        assert "PATH" in collected[0]
+        assert any(collected[0] in rec.getMessage() for rec in caplog.records)
+        assert out_env["PATH"].split(os.pathsep) == [str(real_venv_bin), "/usr/bin", "/bin"]
+
+    # Deduplicates base-repo .venv/bin if already present later in PATH (moving it to front).
+    _, dedup_env = resolve_bundle_execution(
+        ["sh", "-c", "python -V"],
+        {},
+        workdir=workdir,
+        sync_mode="bundle",
+        python_mode="auto",
+        base_repo_dir=base_repo,
+        base_env={"PATH": os.pathsep.join(["/usr/bin", str(real_venv_bin), "/bin"])},
+    )
+    assert dedup_env["PATH"].split(os.pathsep) == [str(real_venv_bin), "/usr/bin", "/bin"]
+
+    # Without an existing PATH, do not inject a truncated PATH (still warn without claiming PATH edit).
+    no_path_warnings: list[str] = []
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+        _, no_path_env = resolve_bundle_execution(
+            ["sh", "-c", ".venv/bin/python run.py"],
+            {},
+            workdir=workdir,
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=base_repo,
+            base_env=None,
+            warnings_out=no_path_warnings,
+        )
+    assert "PATH" not in no_path_env
+    assert len(no_path_warnings) == 1
+    assert "prepended to PATH" not in no_path_warnings[0]
+
+    # Negative cases under auto: must NOT emit a warning.
+    quiet_cmds = [
+        ["sh", "-c", "/abs/path/.venv/bin/python run.py"],
+        ["sh", "-c", "/abs/./.venv/bin/python run.py"],
+        ["sh", "-c", "foo/.venv/bin/python run.py"],
+        ["sh", "-c", "foo.venv/bin/python run.py"],
+        ["sh", "-c", "../.venv/bin/python run.py"],
+        ["sh", "-c", "python -m pytest"],
+        ["sh", "-c", "echo ok"],
+        ["sh", "script.sh", "-c", ".venv/bin/python run.py"],
+        ["sh", "--", "-c", ".venv/bin/python run.py"],
+        ["bash", "-o", "-c", "script.sh"],
+        ["bash", "--rcfile", "-c", "script.sh"],
+        ["python", "-c", "print('.venv/bin/python')"],
+    ]
+    for raw_cmd in quiet_cmds:
+        caplog.clear()
+        collected = []
+        with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+            resolve_bundle_execution(
+                raw_cmd,
+                {},
+                workdir=workdir,
+                sync_mode="bundle",
+                python_mode="auto",
+                base_repo_dir=base_repo,
+                base_env={"PATH": "/usr/bin"},
+                warnings_out=collected,
+            )
+        assert collected == [], f"unexpected warning for {raw_cmd}: {collected}"
+        assert caplog.records == []
+
+    # python_mode='none' and sync_mode='none' stay silent and leave cmd/env untouched.
+    shell_cmd = ["/bin/bash", "-lc", ".venv/bin/python run.py"]
+    for smode, pmode in (("bundle", "none"), ("none", "auto")):
+        caplog.clear()
+        collected = []
+        with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+            res = resolve_bundle_execution(
+                shell_cmd,
+                {"KEEP": "1"},
+                workdir=workdir,
+                sync_mode=smode,
+                python_mode=pmode,
+                base_repo_dir=base_repo,
+                base_env={"PATH": "/usr/bin"},
+                warnings_out=collected,
+            )
+        assert res == (shell_cmd, {"KEEP": "1"})
+        assert collected == []
+        assert caplog.records == []
+
+    # When workdir/.venv/bin actually exists, do not warn.
+    wd_with_venv = tmp_path / "wd_with_venv"
+    (wd_with_venv / ".venv" / "bin").mkdir(parents=True)
+    collected = []
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+        resolve_bundle_execution(
+            ["sh", "-c", ".venv/bin/python run.py"],
+            {},
+            workdir=wd_with_venv,
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=base_repo,
+            warnings_out=collected,
+        )
+    assert collected == []
+
+    # Normal cmd[0] rewriting stays intact with zero warnings and no PATH mutation.
+    collected = []
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="fast_worker.sync"):
+        direct_cmd, direct_env = resolve_bundle_execution(
+            [".venv/bin/python", "-m", "pytest"],
+            {},
+            workdir=workdir,
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=base_repo,
+            base_env={"PATH": "/usr/bin"},
+            warnings_out=collected,
+        )
+    assert direct_cmd == [str(real_venv_py), "-m", "pytest"]
+    assert "PATH" not in direct_env
+    assert collected == []
+
+
+
 
 
 

@@ -2259,6 +2259,13 @@ def test_upstream_alignment_doc_prefix_spans_tanh_and_ctx_overlap_cpu(
         assert v_txt_nopfx.shape == (1, 4) and v_ctx.shape == (2, 4)
 
         # Verify embed_parquet defaults to [D] + span exclusion (matching encode_documents) and opts out cleanly
+        from fast_pplx.parquet_pipeline import _DocPrefixSpanEngineProxy
+        from fast_shared.embeddings import accepts_kwarg
+
+        proxy = _DocPrefixSpanEngineProxy(eng)
+        assert accepts_kwarg(proxy.encode_corpus, "exclude_document_prefix")
+        assert not accepts_kwarg(proxy.encode_corpus, "vector_space")
+
         in_pq = tmp_path / "u.parquet"
         pq.write_table(pa.table({"id": [0], "text": ["alpha beta"]}), in_pq)
         out_def_f32 = tmp_path / "u_def_f32.parquet"
@@ -2647,6 +2654,40 @@ def test_pplx_mpp_min_m_and_wrap_quantized_linears(monkeypatch: pytest.MonkeyPat
         assert cleared["n"] == 1
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_ivf_subchunk_width_controls_vectors_and_preserves_parent_ids() -> None:
+    from fast_pplx.engine import FastPplx
+    from fast_shared.vpack_ivf import IVFMaxSimIndex
+
+    engine = FastPplx.__new__(FastPplx)
+    engine.max_dim = 256
+    docs = ["a" * 64, "b" * 40]
+    basis = np.eye(2, 128, dtype=np.float32)
+
+    def pack_window(chunks, **kwargs):
+        return [SimpleNamespace(chunks=chunks, emit_start=0, spans=[(0, 1)] * len(chunks))]
+
+    def encode_chunks(windows, **kwargs):
+        assert kwargs["dimensions"] == 128
+        assert kwargs["mode"] == "gpu"
+        return [np.stack([basis[int(chunk.startswith("b"))] for chunk in window]) for window in windows]
+
+    engine.tokenizer = SimpleNamespace(_pack_context_windows=pack_window)
+    engine.encode_contextual_chunks = encode_chunks
+    for width, offsets in ((32, [0, 2, 4]), (64, [0, 1, 2])):
+        with engine.build_ivf_index(
+            docs, sub_chunk_chars=width, mrl_dim=128, encode_mode="gpu", nlist=1, max_threads=1
+        ) as index:
+            assert isinstance(index, IVFMaxSimIndex)
+            np.testing.assert_array_equal(index.doc_offsets_i32, offsets)
+            ids, scores = engine.search_ivf(index, basis[1:], k=1, nprobe=1, rerank_k=2)
+            assert ids.item() == 1
+            assert scores.item() == pytest.approx(1.0)
+
+    with engine.build_ivf_index([], sub_chunk_chars=32, mrl_dim=128) as empty:
+        assert isinstance(empty, IVFMaxSimIndex)
+        np.testing.assert_array_equal(empty.doc_offsets_i32, [0])
 
 
 def test_fast_pplx_build_index_sub_chunk_chars_delegation_cpu() -> None:

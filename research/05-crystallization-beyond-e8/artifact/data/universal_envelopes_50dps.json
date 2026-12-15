@@ -1,0 +1,314 @@
+{
+  "class": "50-dps mpmath.iv unconditional 1D trig envelope certification for BW_16 L_5 = (1/16) BW_16",
+  "D_env": 16384,
+  "weights": {
+    "w_m": 0.42,
+    "w_p": 0.3
+  },
+  "R8_b_exact": "1/4",
+  "R12_b_exact": "3/8",
+  "R8": {
+    "0": {
+      "min_num": [
+        0,
+        0,
+        262142
+      ],
+      "max_num": [
+        0,
+        0,
+        323409
+      ],
+      "min_slack_50dps": 7.629183229761987e-06,
+      "max_slack_50dps": 0.00011004547753276234,
+      "min_info": {
+        "min_slack": 7.629183229761987e-06,
+        "min_slack_y2_near0": 3.6759134955159554
+      },
+      "max_info": {
+        "analytic_global_r0_majorant": true,
+        "d2_minus_2pi2_lb": 0.00011004547753276234
+      }
+    },
+    "1": {
+      "min_num": [
+        3524,
+        51696,
+        184324
+      ],
+      "max_num": [
+        5322,
+        62028,
+        239766
+      ],
+      "min_slack_50dps": 6.0270611931356394e-05,
+      "max_slack_50dps": 9.835509575550214e-05,
+      "min_info": {
+        "min_slack": 6.0270611931356394e-05,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 9.835509575550214e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "2": {
+      "min_num": [
+        14677,
+        77314,
+        -19827
+      ],
+      "max_num": [
+        17256,
+        83288,
+        57082
+      ],
+      "min_slack_50dps": 0.00010206187689132154,
+      "max_slack_50dps": 9.069535950198796e-05,
+      "min_info": {
+        "min_slack": 0.00010206187689132154,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 9.069535950198796e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "3": {
+      "min_num": [
+        26830,
+        57643,
+        -212363
+      ],
+      "max_num": [
+        28680,
+        55760,
+        -159039
+      ],
+      "min_slack_50dps": 7.171293001004382e-05,
+      "max_slack_50dps": 7.8194791330685e-05,
+      "min_info": {
+        "min_slack": 7.171293001004382e-05,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 7.8194791330685e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "4": {
+      "min_num": [
+        32080,
+        0,
+        -270268
+      ],
+      "max_num": [
+        32769,
+        0,
+        -262144
+      ],
+      "min_slack_50dps": 8.367508633254375e-05,
+      "max_slack_50dps": 6.06700009983428e-05,
+      "min_info": {
+        "min_slack": 8.367508633254375e-05,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 6.06700009983428e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "5": {
+      "min_num": [
+        26830,
+        -57643,
+        -212363
+      ],
+      "max_num": [
+        28680,
+        -55760,
+        -159039
+      ],
+      "derived_by_exact_reflection_from": 3
+    },
+    "6": {
+      "min_num": [
+        14677,
+        -77314,
+        -19827
+      ],
+      "max_num": [
+        17256,
+        -83288,
+        57082
+      ],
+      "derived_by_exact_reflection_from": 2
+    },
+    "7": {
+      "min_num": [
+        3524,
+        -51696,
+        184324
+      ],
+      "max_num": [
+        5322,
+        -62028,
+        239766
+      ],
+      "derived_by_exact_reflection_from": 1
+    }
+  },
+  "R12": {
+    "0": {
+      "min_num": [
+        0,
+        0,
+        198891
+      ],
+      "max_num": [
+        0,
+        0,
+        323409
+      ],
+      "min_slack_50dps": 1.1634427263839103e-05,
+      "max_slack_50dps": 0.00011004547753276234,
+      "min_info": {
+        "min_slack": 1.1634427263839103e-05,
+        "min_slack_y2_near0": 7.536448163484705
+      },
+      "max_info": {
+        "analytic_global_r0_majorant": true,
+        "d2_minus_2pi2_lb": 0.00011004547753276234
+      }
+    },
+    "1": {
+      "min_num": [
+        877,
+        27559,
+        153276
+      ],
+      "max_num": [
+        6399,
+        53353,
+        213412
+      ],
+      "min_slack_50dps": 0.00010481333845659238,
+      "max_slack_50dps": 9.59511065877094e-05,
+      "min_info": {
+        "min_slack": 0.00010481333845659238,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 9.59511065877094e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "2": {
+      "min_num": [
+        11199,
+        51277,
+        -17494
+      ],
+      "max_num": [
+        19046,
+        63332,
+        67585
+      ],
+      "min_slack_50dps": 7.061249003694115e-05,
+      "max_slack_50dps": 9.79446816609752e-05,
+      "min_info": {
+        "min_slack": 7.061249003694115e-05,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 9.79446816609752e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "3": {
+      "min_num": [
+        24557,
+        44958,
+        -178015
+      ],
+      "max_num": [
+        30261,
+        35426,
+        -120712
+      ],
+      "min_slack_50dps": 6.533202539676457e-05,
+      "max_slack_50dps": 6.866454137547901e-05,
+      "min_info": {
+        "min_slack": 6.533202539676457e-05,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 6.866454137547901e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "4": {
+      "min_num": [
+        29585,
+        0,
+        -211385
+      ],
+      "max_num": [
+        32769,
+        0,
+        -198892
+      ],
+      "min_slack_50dps": 8.731851079015612e-05,
+      "max_slack_50dps": 5.936528673614858e-05,
+      "min_info": {
+        "min_slack": 8.731851079015612e-05,
+        "min_slack_y2_near0": null
+      },
+      "max_info": {
+        "min_slack": 5.936528673614858e-05,
+        "min_slack_y2_near0": null
+      }
+    },
+    "5": {
+      "min_num": [
+        24557,
+        -44958,
+        -178015
+      ],
+      "max_num": [
+        30261,
+        -35426,
+        -120712
+      ],
+      "derived_by_exact_reflection_from": 3
+    },
+    "6": {
+      "min_num": [
+        11199,
+        -51277,
+        -17494
+      ],
+      "max_num": [
+        19046,
+        -63332,
+        67585
+      ],
+      "derived_by_exact_reflection_from": 2
+    },
+    "7": {
+      "min_num": [
+        877,
+        -27559,
+        153276
+      ],
+      "max_num": [
+        6399,
+        -53353,
+        213412
+      ],
+      "derived_by_exact_reflection_from": 1
+    }
+  },
+  "negative_controls_rejected": "20/20",
+  "wall_seconds": 4.817
+}

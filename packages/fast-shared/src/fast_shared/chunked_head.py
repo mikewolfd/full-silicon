@@ -1056,7 +1056,7 @@ def chunked_dynamic_kl_loss(
             else:
                 k_s = min(k_cand_req, v_dim - 1)
                 if c > 1 and not _cpu_only_env() and should_use_hist11_topk_metal(c, v_dim, k_s):
-                    s_ids = hist11_fp16bin_topk_f32_metal(z_s, k=k_s)
+                    s_ids = hist11_fp16bin_topk_f32_metal(z_s, k=k_s, stable_ties=True)
                 else:
                     s_ids = mx.argpartition(z_s, kth=-k_s, axis=-1)[:, -k_s:].astype(mx.int32)
 

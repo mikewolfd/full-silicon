@@ -74,42 +74,43 @@
   xlabel={Layer Index $\ell$ (\texttt{Qwen4-35B-A3B})},
   ylabel={Single-Layer 3b RTN KL (nats)},
   xmin=-0.7, xmax=39.7,
-  ymin=0, ymax=0.044,
+  ymin=0, ymax=0.052,
   xtick={0,5,10,15,20,25,30,35,39},
-  ytick={0,0.01,0.02,0.03,0.04},
+  ytick={0,0.01,0.02,0.03,0.04,0.05},
   y tick label style={/pgf/number format/fixed, /pgf/number format/precision=2},
   scaled y ticks=false,
   legend style={
-    at={(0.98,0.98)}, anchor=north east,
+    at={(0.50,0.985)}, anchor=north,
+    legend columns=3,
     font=\tiny, draw=oiGrid, fill=white, fill opacity=0.95,
-    cells={anchor=west}, inner sep=2.2pt, row sep=0.4pt
+    cells={anchor=west}, inner sep=1.6pt, column sep=2.5pt
   },
 ]
 \addplot[draw=none, fill=oiBlue, fill opacity=0.08, forget plot]
-  coordinates {(19,0) (31,0) (31,0.044) (19,0.044)} \closedcycle;
-\node[font=\tiny\bfseries, color=oiBlue, anchor=south] at (axis cs:25.0,0.0008) {$L_{19\text{--}31}$};
+  coordinates {(19,0) (31,0) (31,0.052) (19,0.052)} \closedcycle;
+\node[font=\tiny\bfseries, color=oiBlue, anchor=south] at (axis cs:25.0,0.0005) {$L_{19\text{--}31}$};
 
 \addplot[name path=klfree, color=oiOrange, line width=1.15pt, mark=*, mark size=1.1pt, mark options={fill=oiOrange, draw=oiOrange}]
   coordinates {(0,0.030643) (1,0.038190) (2,0.029005) (3,0.033471) (4,0.026085) (5,0.027476) (6,0.036238) (7,0.027741) (8,0.028024) (9,0.024629) (10,0.028957) (11,0.024260) (12,0.025455) (13,0.023699) (14,0.022783) (15,0.026947) (16,0.027201) (17,0.025628) (18,0.023477) (19,0.025777) (20,0.028673) (21,0.025283) (22,0.024462) (23,0.027133) (24,0.037055) (25,0.032629) (26,0.019189) (27,0.024276) (28,0.021547) (29,0.015156) (30,0.019667) (31,0.015922) (32,0.011007) (33,0.010613) (34,0.010085) (35,0.008505) (36,0.008448) (37,0.008151) (38,0.007548) (39,0.006413)};
-\addlegendentry{$\mathrm{KL}_{\mathrm{free}}$ (live)}
+\addlegendentry{$\mathrm{KL}_{\mathrm{free}}$}
 
 \addplot[name path=klfrz, color=oiBlue, line width=1.25pt, mark=*, mark size=1.0pt, mark options={fill=oiBlue, draw=oiBlue}]
   coordinates {(0,0.001686) (1,0.001308) (2,0.001906) (3,0.002712) (4,0.002099) (5,0.002808) (6,0.003189) (7,0.002989) (8,0.002386) (9,0.002064) (10,0.003043) (11,0.002807) (12,0.003539) (13,0.003189) (14,0.005678) (15,0.004234) (16,0.005069) (17,0.004250) (18,0.004517) (19,0.008931) (20,0.006048) (21,0.008203) (22,0.005944) (23,0.005855) (24,0.019704) (25,0.016196) (26,0.005985) (27,0.010659) (28,0.010591) (29,0.006589) (30,0.008830) (31,0.008512) (32,0.005786) (33,0.004960) (34,0.007811) (35,0.004679) (36,0.005886) (37,0.005612) (38,0.006213) (39,0.006413)};
-\addlegendentry{$\mathrm{KL}_{\mathrm{frozen}}$}
+\addlegendentry{$\mathrm{KL}_{\mathrm{frz}}$}
 
 \addplot[oiOrange, fill opacity=0.13, forget plot] fill between[of=klfree and klfrz];
 
 \addplot[only marks, color=oiBlue, mark=diamond*, mark size=2.3pt, mark options={fill=oiBlue, draw=white, line width=0.4pt}]
   coordinates {(19,0.008931) (21,0.008203) (24,0.019704) (25,0.016196) (27,0.010659) (28,0.010591) (30,0.008830) (31,0.008512)};
-\addlegendentry{Top-8 $\mathrm{KL}_{\mathrm{frozen}}$}
+\addlegendentry{Top-8 $\mathrm{KL}_{\mathrm{frz}}$}
 
-\draw[->, oiOrange, line width=0.65pt] (axis cs:5.0,0.0410) -- (axis cs:1.5,0.0385);
-\node[font=\tiny\bfseries, color=oiOrange, anchor=west] at (axis cs:5.0,0.0410) {$L_1$ peak ($0.038$)};
+\draw[->, oiOrange, line width=0.65pt] (axis cs:5.2,0.0412) -- (axis cs:1.5,0.0386);
+\node[font=\tiny\bfseries, color=oiOrange, anchor=west] at (axis cs:5.2,0.0412) {$L_1$ peak ($0.038$)};
 
 \draw[->, oiBlue, line width=0.65pt] (axis cs:18.2,0.0195) -- (axis cs:23.3,0.0197);
 \node[font=\tiny\bfseries, color=oiBlue, anchor=east] at (axis cs:18.2,0.0195) {$L_{24}$ ($0.020$)};
 
-\node[draw=oiGrid, fill=white, fill opacity=0.95, rounded corners=2pt, inner sep=2.2pt, font=\tiny, align=left, anchor=north east]
-  at (axis cs:39.2,0.0305) {\textbf{Spearman $\rho = -0.399$}\\ Early/Mid (frz): $0.31\times$\\ Joint flip: $0.062\times$ sum};
+\node[draw=oiGrid, fill=white, fill opacity=0.95, rounded corners=2pt, inner sep=1.8pt, font=\tiny, align=left, anchor=north east]
+  at (axis cs:39.3,0.0418) {\textbf{$\rho = -0.399$}\\ Early/Mid: $0.31\times$\\ Joint flip: $0.062\times$};
 \end{groupplot}
 \end{tikzpicture}

@@ -12,6 +12,8 @@ import re
 from fast_shared.hf import resolve_hf_model_dir
 from fast_shared.paths import resolve_home_dir
 
+DEFAULT_MTP_DRAFTER_REPO: str = "google/gemma-4-E2B-it-assistant"
+DEFAULT_QAT_MTP_DRAFTER_REPO: str = "google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant"
 DEFAULT_HF_REPO = "lmstudio-community/gemma-4-E2B-it-MLX-4bit"
 DEFAULT_EARLY14_ANE_HF_REPO = "mikewolfd/gemma-4-e2b-it-early14-coreml-ane"
 QAT_E2B_REPO = "google/gemma-4-E2B-it-qat-q4_0-unquantized"
@@ -19,6 +21,47 @@ QAT_E4B_REPO = "google/gemma-4-E4B-it-qat-q4_0-unquantized"
 QAT_MOBILE_E2B_REPO = "mlx-community/gemma-4-E2B-it-qat-mobile"
 QAT_MOBILE_E4B_REPO = "mlx-community/gemma-4-E4B-it-qat-mobile"
 MOE_26B_MXFP4_REPO = "mlx-community/gemma-4-26b-a4b-it-mxfp4"
+
+
+def _has_drafter_weights(cand: Path) -> bool:
+    return cand.is_dir() and any(cand.glob("model*.safetensors"))
+
+
+def resolve_mtp_drafter_dir(
+    drafter_repo_or_dir: str | Path = DEFAULT_MTP_DRAFTER_REPO,
+    *,
+    local_files_only: bool = True,
+) -> Path:
+    """Resolve local checkpoint directory or HuggingFace cache snapshot for the Gemma-4 E2B MTP assistant."""
+    p = Path(drafter_repo_or_dir).expanduser()
+    if _has_drafter_weights(p):
+        return p.resolve()
+    from huggingface_hub import snapshot_download
+
+    repo_str = str(drafter_repo_or_dir)
+    candidates = (
+        [repo_str, DEFAULT_MTP_DRAFTER_REPO]
+        if (local_files_only and repo_str == DEFAULT_QAT_MTP_DRAFTER_REPO)
+        else [repo_str]
+    )
+    last_err: Exception | None = None
+    for cand_repo in candidates:
+        try:
+            snap = Path(
+                snapshot_download(
+                    cand_repo,
+                    allow_patterns=["*.safetensors", "config.json"],
+                    local_files_only=local_files_only,
+                )
+            )
+            if _has_drafter_weights(snap):
+                return snap
+            last_err = FileNotFoundError(f"Missing model*.safetensors in {snap}")
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    raise FileNotFoundError(f"Unable to resolve MTP drafter: {drafter_repo_or_dir}")
 
 
 def _package_root() -> Path:

@@ -169,7 +169,35 @@ class BaseFastTokenizer:
         self.prompts = dict(prompts or {})
         self._trunc_cache: dict[int, Tokenizer] = {}
         self._prefix_frame_cache: dict[str, tuple[list[int], list[int]]] = {}
+        self._cache_disabled: bool = False
         self._get_trunc_tok(self.default_max_length)
+
+    @staticmethod
+    def _disable_tok_cache(tok: Tokenizer, *, required: bool = False) -> None:
+        model = getattr(tok, "model", None)
+        resize = getattr(model, "_resize_cache", None)
+        clear = getattr(model, "_clear_cache", None)
+        if callable(resize) and callable(clear):
+            resize(0)
+            clear()
+        elif required:
+            raise ValueError("Tokenizer backend does not expose cache isolation hooks")
+
+    def disable_cache(self, *, required: bool = False) -> None:
+        """Disable and clear in-process tokenizer memoization on all loaded instances."""
+        self._cache_disabled = True
+        self._disable_tok_cache(self._tok, required=required)
+        for tok in self._trunc_cache.values():
+            self._disable_tok_cache(tok, required=required)
+        self._prefix_frame_cache.clear()
+
+    def clear_request_caches(self) -> None:
+        """Clear per-request prefix/token caches without re-reading tokenizer.json from disk."""
+        self._prefix_frame_cache.clear()
+        for tok in (self._tok, *self._trunc_cache.values()):
+            clear = getattr(getattr(tok, "model", None), "_clear_cache", None)
+            if callable(clear):
+                clear()
 
     def _get_trunc_tok(self, max_length: int) -> Tokenizer:
         tok = self._trunc_cache.get(max_length)
@@ -177,6 +205,8 @@ class BaseFastTokenizer:
             tok = Tokenizer.from_file(str(self.path))
             tok.no_padding()
             tok.enable_truncation(max_length=max_length)
+            if self._cache_disabled:
+                self._disable_tok_cache(tok, required=False)
             self._trunc_cache[max_length] = tok
         return tok
 

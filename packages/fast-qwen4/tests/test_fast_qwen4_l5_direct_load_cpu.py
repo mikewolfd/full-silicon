@@ -318,7 +318,7 @@ def test_l5_direct_load_skips_moe_shard_and_matches_zero_ulp_decode(
         for li in range(cfg.num_hidden_layers):
             sw = direct.layers[li].mlp.switch_mlp
             assert isinstance(sw, FastL5SwitchGLUAdapter)
-            assert sw.fused_swiglu_min_rows == DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS == 256
+            assert sw.fused_swiglu_min_rows == DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS == 128
             assert sw.backend == "simdgroup"
             assert sw.gate_up_proj.dual_grid is False
             assert sw.down_proj.dual_grid is False
@@ -399,7 +399,7 @@ def test_engine_l5_wiring_auto_offload_bypass_and_validation(
         tokenizer=_DummyTokenizer(),
         l5_dir=l5_dir,
         l5_backend="simdgroup",
-        l5_fused_swiglu_min_rows=128,
+        l5_fused_swiglu_min_rows=64,
     ) as eng:
         assert opened_base == [shared_shard]
         assert moe_shard not in opened_base
@@ -407,7 +407,7 @@ def test_engine_l5_wiring_auto_offload_bypass_and_validation(
         assert eng._l5_backend == "simdgroup"
         assert eng.model._expert_offload_pool is None
         assert eng.model._cold_expert_offload_ratio == 0.0
-        assert eng.model.layers[0].mlp.switch_mlp.fused_swiglu_min_rows == 128
+        assert eng.model.layers[0].mlp.switch_mlp.fused_swiglu_min_rows == 64
         logits = eng.model(mx.array([[5, 11]], dtype=mx.int32))
         mx.eval(logits)  # guard: allow-eval
         assert logits.shape == (1, 2, cfg.vocab_size)
@@ -530,14 +530,27 @@ def test_partial_l5_dir_e8_conflict_and_disjoint_e8_l5_mix(
             base_dir, e8_dir=e8_overlap, l5_dir=l5_partial, cold_expert_offload_ratio=0.0
         )
 
-    # Dense manifest rejected on Qwen4 MoE loader & out-of-range layer rejected
-    dense_l5 = tmp_path / "l5_dense_wrong_kind"
+    # Unsupported dense projection, invalid manifest kind, and out-of-range layer rejected
+    dense_l5 = tmp_path / "l5_dense_unsupported_proj"
     rel_d = save_l5_layer_safetensors(
         dense_l5, 0, {"layers.0.mlp.down_proj.fused": mx.zeros((4, 6), dtype=mx.uint32)}
     )
     write_l5_manifest(dense_l5, kind="dense", layer_files={0: rel_d})
-    with pytest.raises(ValueError, match="requires L5 manifest kind"):
+    with pytest.raises(ValueError, match="Unsupported Qwen4 L5 projection"):
         load_qwen4_model(base_dir, l5_dir=dense_l5, cold_expert_offload_ratio=0.0)
+
+    import fast_shared.l5_io as l5_io_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            l5_io_mod,
+            "discover_l5_layer_files",
+            lambda _d: l5_io_mod.L5LayerManifest(
+                root=dense_l5, kind="bogus", layer_files={0: rel_d}
+            ),
+        )
+        with pytest.raises(ValueError, match="requires L5 manifest kind"):
+            load_qwen4_model(base_dir, l5_dir=dense_l5, cold_expert_offload_ratio=0.0)
 
     bad_range = tmp_path / "l5_bad_range"
     rel_b = save_l5_layer_safetensors(

@@ -21,6 +21,7 @@ import dataclasses
 import os
 import platform
 import re
+import select
 import shutil
 import socket
 import struct
@@ -28,7 +29,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -66,6 +67,13 @@ _DARWIN_VM_PRESSURE_MAP: dict[int, str] = {
 }
 _DARWIN_VM_SWAP_DISK_RESERVE_MIB = 4096.0
 
+# Darwin kqueue EVFILT_MEMORYSTATUS & notifyd constants (<sys/event.h>, <notify.h>)
+_EVFILT_MEMORYSTATUS: int = -14
+_NOTE_MEMORYSTATUS_PRESSURE_NORMAL: int = 0x1
+_NOTE_MEMORYSTATUS_PRESSURE_WARN: int = 0x2
+_NOTE_MEMORYSTATUS_PRESSURE_CRITICAL: int = 0x4
+_DARWIN_THERMAL_NOTIFY_NAME: bytes = b"com.apple.system.thermalpressurelevel"
+
 # Darwin NSProcessInfoThermalState codes
 _DARWIN_THERMAL_STATE_MAP: dict[int, str] = {
     0: "nominal",
@@ -75,28 +83,32 @@ _DARWIN_THERMAL_STATE_MAP: dict[int, str] = {
 }
 
 # Known Apple Silicon families (ordered longest-first for substring match)
-_APPLE_CHIP_SPECS: tuple[tuple[str, str, bool, bool], ...] = (
-    # (brand_substring, chip_family, has_nax, default_has_eff_cores)
-    ("Apple M5 Ultra", "M5 Ultra", True, False),
-    ("Apple M5 Max", "M5 Max", True, False),
-    ("Apple M5 Pro", "M5 Pro", True, False),
-    ("Apple M5", "M5", True, True),
-    ("Apple M4 Ultra", "M4 Ultra", False, True),
-    ("Apple M4 Max", "M4 Max", False, True),
-    ("Apple M4 Pro", "M4 Pro", False, True),
-    ("Apple M4", "M4", False, True),
-    ("Apple M3 Ultra", "M3 Ultra", False, True),
-    ("Apple M3 Max", "M3 Max", False, True),
-    ("Apple M3 Pro", "M3 Pro", False, True),
-    ("Apple M3", "M3", False, True),
-    ("Apple M2 Ultra", "M2 Ultra", False, True),
-    ("Apple M2 Max", "M2 Max", False, True),
-    ("Apple M2 Pro", "M2 Pro", False, True),
-    ("Apple M2", "M2", False, True),
-    ("Apple M1 Ultra", "M1 Ultra", False, True),
-    ("Apple M1 Max", "M1 Max", False, True),
-    ("Apple M1 Pro", "M1 Pro", False, True),
-    ("Apple M1", "M1", False, True),
+_APPLE_CHIP_SPECS: tuple[tuple[str, str, bool, bool, str, int], ...] = (
+    # (brand_substring, chip_family, has_nax, default_has_eff_cores, gpu_family, default_ane_cores)
+    ("Apple M6 Ultra", "M6 Ultra", True, True, "Apple11", 32),
+    ("Apple M6 Max", "M6 Max", True, True, "Apple11", 32),
+    ("Apple M6 Pro", "M6 Pro", True, True, "Apple11", 32),
+    ("Apple M6", "M6", True, True, "Apple11", 32),
+    ("Apple M5 Ultra", "M5 Ultra", True, False, "Apple10", 32),
+    ("Apple M5 Max", "M5 Max", True, False, "Apple10", 16),
+    ("Apple M5 Pro", "M5 Pro", True, False, "Apple10", 16),
+    ("Apple M5", "M5", True, True, "Apple10", 16),
+    ("Apple M4 Ultra", "M4 Ultra", False, True, "Apple9", 32),
+    ("Apple M4 Max", "M4 Max", False, True, "Apple9", 16),
+    ("Apple M4 Pro", "M4 Pro", False, True, "Apple9", 16),
+    ("Apple M4", "M4", False, True, "Apple9", 16),
+    ("Apple M3 Ultra", "M3 Ultra", False, True, "Apple9", 32),
+    ("Apple M3 Max", "M3 Max", False, True, "Apple9", 16),
+    ("Apple M3 Pro", "M3 Pro", False, True, "Apple9", 16),
+    ("Apple M3", "M3", False, True, "Apple9", 16),
+    ("Apple M2 Ultra", "M2 Ultra", False, True, "Apple8", 32),
+    ("Apple M2 Max", "M2 Max", False, True, "Apple8", 16),
+    ("Apple M2 Pro", "M2 Pro", False, True, "Apple8", 16),
+    ("Apple M2", "M2", False, True, "Apple8", 16),
+    ("Apple M1 Ultra", "M1 Ultra", False, True, "Apple7", 32),
+    ("Apple M1 Max", "M1 Max", False, True, "Apple7", 16),
+    ("Apple M1 Pro", "M1 Pro", False, True, "Apple7", 16),
+    ("Apple M1", "M1", False, True, "Apple7", 16),
 )
 
 _APPLE_GEN_RE = re.compile(r"\bApple\s+M(\d+)(?:\s+(Pro|Max|Ultra))?\b", re.IGNORECASE)
@@ -133,6 +145,23 @@ class HostHardwareProfile:
     os_version: str
     cgroup_cpu_limit: float | None = None
     has_weights: list[str] = field(default_factory=list)
+    gpu_family: str | None = None
+    dual_ane: bool | None = None
+    nperflevels: int = 0
+    perflevel_cores: tuple[int, ...] = ()
+    perflevel_names: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.dual_ane is None:
+            object.__setattr__(
+                self,
+                "dual_ane",
+                bool(self.ane_cores is not None and self.ane_cores >= 32),
+            )
+        if not isinstance(self.perflevel_cores, tuple):
+            object.__setattr__(self, "perflevel_cores", tuple(int(c) for c in self.perflevel_cores))
+        if not isinstance(self.perflevel_names, tuple):
+            object.__setattr__(self, "perflevel_names", tuple(str(n) for n in self.perflevel_names))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +171,7 @@ class HostHardwareProfile:
             "node_id": self.node_id,
             "brand": self.brand,
             "chip_family": self.chip_family,
+            "gpu_family": self.gpu_family,
             "hw_model": self.hw_model,
             "mem_gb": self.mem_gb,
             "cpu_cores": self.cpu_cores,
@@ -151,6 +181,10 @@ class HostHardwareProfile:
             "gpu_cores": self.gpu_cores,
             "has_nax": self.has_nax,
             "ane_cores": self.ane_cores,
+            "dual_ane": bool(self.dual_ane),
+            "nperflevels": int(self.nperflevels),
+            "perflevel_cores": list(self.perflevel_cores),
+            "perflevel_names": list(self.perflevel_names),
             "os_version": self.os_version,
             "cgroup_cpu_limit": self.cgroup_cpu_limit,
             "has_weights": list(self.has_weights),
@@ -163,8 +197,18 @@ class HostHardwareProfile:
         has_eff_cores = (eff_cores > 0) if raw_has_eff is None else bool(raw_has_eff)
         gpu_raw = data.get("gpu_cores")
         ane_raw = data.get("ane_cores")
+        ane_val = None if ane_raw is None else int(ane_raw)
+        raw_dual_ane = data.get("dual_ane")
+        dual_ane = (
+            bool(ane_val is not None and ane_val >= 32)
+            if raw_dual_ane is None
+            else bool(raw_dual_ane)
+        )
         cg_raw = data.get("cgroup_cpu_limit")
         weights_raw = data.get("has_weights") or []
+        gpu_fam_raw = data.get("gpu_family")
+        pl_cores_raw = data.get("perflevel_cores") or ()
+        pl_names_raw = data.get("perflevel_names") or ()
         return cls(
             os=str(data.get("os", "")),
             arch=str(data.get("arch", "")),
@@ -172,6 +216,7 @@ class HostHardwareProfile:
             node_id=str(data.get("node_id", "")),
             brand=str(data.get("brand", "")),
             chip_family=None if data.get("chip_family") is None else str(data["chip_family"]),
+            gpu_family=None if gpu_fam_raw is None else str(gpu_fam_raw),
             hw_model=str(data.get("hw_model", "unknown")),
             mem_gb=float(data.get("mem_gb", 0.0)),
             cpu_cores=int(data.get("cpu_cores", 0)),
@@ -180,7 +225,11 @@ class HostHardwareProfile:
             has_eff_cores=has_eff_cores,
             gpu_cores=None if gpu_raw is None else int(gpu_raw),
             has_nax=bool(data.get("has_nax", False)),
-            ane_cores=None if ane_raw is None else int(ane_raw),
+            ane_cores=ane_val,
+            dual_ane=dual_ane,
+            nperflevels=int(data.get("nperflevels", 0)),
+            perflevel_cores=tuple(int(c) for c in pl_cores_raw),
+            perflevel_names=tuple(str(n) for n in pl_names_raw),
             os_version=str(data.get("os_version", "")),
             cgroup_cpu_limit=None if cg_raw is None else float(cg_raw),
             has_weights=[str(w) for w in weights_raw],
@@ -198,6 +247,8 @@ class HostBurdenSample:
     swap_total_mib: float | None = None
     swap_free_mib: float | None = None
     swap_delta_10s_mib: float | None = None
+    vm_pageouts: int | None = None
+    vm_swapouts: int | None = None
     vm_pressure: str = "unknown"
     thermal_state: str = "unknown"
     cpu_load_1m: float | None = None
@@ -270,6 +321,8 @@ class HostBurdenSample:
             swap_total_mib=_opt_float("swap_total_mib"),
             swap_free_mib=_opt_float("swap_free_mib"),
             swap_delta_10s_mib=_opt_float("swap_delta_10s_mib"),
+            vm_pageouts=_opt_int("vm_pageouts"),
+            vm_swapouts=_opt_int("vm_swapouts"),
             vm_pressure=str(data.get("vm_pressure") or "unknown"),
             thermal_state=str(data.get("thermal_state") or "unknown"),
             cpu_load_1m=_opt_float("cpu_load_1m"),
@@ -351,21 +404,45 @@ def sanitize_node_id(hostname: str) -> str:
     return cleaned or "node"
 
 
+def _gpu_family_from_agx_plugin(agx_metal_plugin: str | None) -> str | None:
+    if not agx_metal_plugin:
+        return None
+    m_agx = _AGX_GEN_RE.search(agx_metal_plugin)
+    if not m_agx:
+        return None
+    g_num = int(m_agx.group(1))
+    if g_num >= 17:
+        return f"Apple{g_num - 7}"  # G17 -> Apple10, G18 -> Apple11, G19 -> Apple12
+    if g_num in (15, 16):
+        return "Apple9"
+    if g_num == 14:
+        return "Apple8"
+    if g_num == 13:
+        return "Apple7"
+    return None
+
+
 def detect_apple_silicon_profile(
     brand: str,
     *,
     hw_model: str = "",
     perflevel0_cpu: int | None = None,
     perflevel1_cpu: int | None = None,
+    perflevel2_cpu: int | None = None,
+    perflevel0_name: str | None = None,
     perflevel1_name: str | None = None,
+    perflevel2_name: str | None = None,
+    nperflevels: int | None = None,
     total_cores: int = 0,
     agx_metal_plugin: str | None = None,
+    ane_cores: int | None = None,
 ) -> dict[str, Any]:
-    """Classify Apple Silicon chip family, Apple10/NAX support, and P/E topology.
+    """Classify Apple Silicon chip family, GPU family, NAX, Dual-ANE, and 2/3-level topology.
 
-    Handles E-coreless chips (e.g. M5 Pro / M5 Max with 0 Efficiency cores or
-    with ``perflevel1`` reported as ``"Performance"`` rather than
-    ``"Efficiency"``) without importing MLX or allocating a Metal device.
+    Handles E-coreless chips (e.g. M5 Pro / M5 Max / M5 Ultra with 0 Efficiency cores
+    or ``perflevel1`` reported as ``"Performance"``) and tri-cluster chips (e.g. M6
+    with 2 Super + 4 Performance + 6 Efficiency cores via ``hw.perflevel2``) without
+    importing MLX or allocating a Metal device.
     """
     brand_str = (brand or "").strip()
     brand_low = brand_str.lower()
@@ -373,12 +450,16 @@ def detect_apple_silicon_profile(
     chip_family: str | None = None
     has_nax = False
     spec_has_eff: bool | None = None
+    gpu_family: str | None = None
+    spec_ane_cores: int | None = None
 
-    for substr, family, nax, default_eff in _APPLE_CHIP_SPECS:
+    for substr, family, nax, default_eff, default_gpu_fam, default_ane in _APPLE_CHIP_SPECS:
         if substr.lower() in brand_low:
             chip_family = family
             has_nax = nax
             spec_has_eff = default_eff
+            gpu_family = default_gpu_fam
+            spec_ane_cores = default_ane
             break
 
     if chip_family is None:
@@ -388,53 +469,121 @@ def detect_apple_silicon_profile(
             tier = m_gen.group(2)
             chip_family = f"M{gen_num}" + (f" {tier.title()}" if tier else "")
             has_nax = gen_num >= 5
+            if gen_num >= 6:
+                gpu_family = f"Apple{gen_num + 5}"
+                spec_ane_cores = 32
+            elif gen_num == 5:
+                gpu_family = "Apple10"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
+            elif gen_num in (3, 4):
+                gpu_family = "Apple9"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
+            elif gen_num == 2:
+                gpu_family = "Apple8"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
+            elif gen_num == 1:
+                gpu_family = "Apple7"
+                spec_ane_cores = 32 if (tier or "").lower() == "ultra" else 16
 
-    # Secondary Apple10/NAX detection from IOKit MetalPluginName (e.g. AGXG17*)
-    if not has_nax and agx_metal_plugin:
-        m_agx = _AGX_GEN_RE.search(agx_metal_plugin)
-        if m_agx and int(m_agx.group(1)) >= 17:
-            has_nax = True
+    # Secondary Apple10/Apple11/NAX detection from IOKit MetalPluginName (e.g. AGXG17*, AGXG18*)
+    plugin_gpu_fam = _gpu_family_from_agx_plugin(agx_metal_plugin)
+    if plugin_gpu_fam is not None:
+        if gpu_family is None:
+            gpu_family = plugin_gpu_fam
+        if not has_nax:
+            m_agx = _AGX_GEN_RE.search(agx_metal_plugin or "")
+            if m_agx and int(m_agx.group(1)) >= 17:
+                has_nax = True
 
     # Fallback Apple10 detection from hw_model only when brand gave no M-gen
     if not has_nax and chip_family is None and hw_model:
         m_hw = _MAC_MODEL_RE.match(hw_model.strip())
         if m_hw and int(m_hw.group(1)) >= 17:
             has_nax = True
+            if gpu_family is None:
+                gpu_family = "Apple10"
 
-    # Resolve P-core / E-core counts cleanly
+    # Resolve P-core / E-core counts cleanly across 2-level and 3-level (tri-cluster) topologies.
     l0 = perflevel0_cpu if (perflevel0_cpu is not None and perflevel0_cpu > 0) else 0
     l1 = perflevel1_cpu if (perflevel1_cpu is not None and perflevel1_cpu > 0) else 0
-    l1_name = (perflevel1_name or "").strip().lower()
+    l2 = perflevel2_cpu if (perflevel2_cpu is not None and perflevel2_cpu > 0) else 0
+    l0_name = (perflevel0_name or "").strip()
+    l1_name = (perflevel1_name or "").strip()
+    l2_name = (perflevel2_name or "").strip()
 
-    # If perflevel1 is explicitly non-efficiency (e.g. M5 Pro/Max "Super" + "Performance"),
-    # or the known chip profile has no E-cores and perflevel1 is not explicitly "Efficiency",
-    # fold l1 into perf_cores and set eff_cores = 0.
-    l1_is_efficiency = True
-    if l1 <= 0:
-        l1_is_efficiency = False
-    elif l1_name and "eff" not in l1_name:
-        l1_is_efficiency = False
-    elif not l1_name and spec_has_eff is False:
-        l1_is_efficiency = False
+    has_tri_cluster = l2 > 0 or (nperflevels is not None and nperflevels >= 3)
+    raw_levels: list[tuple[int, int, str]] = [
+        (0, l0, l0_name),
+        (1, l1, l1_name),
+        (2, l2, l2_name),
+    ]
+    present_levels = [(idx, cnt, name) for idx, cnt, name in raw_levels if cnt > 0]
 
-    if l1_is_efficiency:
-        perf_cores = l0 if l0 > 0 else max(0, total_cores - l1)
-        eff_cores = l1
+    perflevel_cores: list[int] = []
+    perflevel_names: list[str] = []
+    if present_levels:
+        p_total = 0
+        e_total = 0
+        for idx, cnt, raw_name in present_levels:
+            low_name = raw_name.lower()
+            if idx == 0:
+                is_eff = "eff" in low_name
+                default_lbl = "Super" if has_tri_cluster else "Performance"
+            elif idx == 2:
+                if low_name and ("perf" in low_name or "super" in low_name) and "eff" not in low_name:
+                    is_eff = False
+                else:
+                    is_eff = True
+                default_lbl = "Efficiency"
+            else:
+                if has_tri_cluster:
+                    is_eff = "eff" in low_name
+                    default_lbl = "Performance"
+                elif low_name:
+                    is_eff = "eff" in low_name
+                    default_lbl = "Efficiency"
+                elif spec_has_eff is False:
+                    is_eff = False
+                    default_lbl = "Performance"
+                else:
+                    is_eff = True
+                    default_lbl = "Efficiency"
+
+            if is_eff:
+                e_total += cnt
+            else:
+                p_total += cnt
+            perflevel_cores.append(int(cnt))
+            perflevel_names.append(raw_name or default_lbl)
+
+        perf_cores = p_total if p_total > 0 else max(0, total_cores - e_total)
+        eff_cores = e_total
+        eff_nperflevels = max(int(nperflevels or 0), max(idx for idx, _, _ in present_levels) + 1)
     else:
-        perf_cores = (l0 + l1) if (l0 + l1) > 0 else max(0, total_cores)
+        perf_cores = max(0, total_cores)
         eff_cores = 0
+        eff_nperflevels = int(nperflevels) if (nperflevels is not None and nperflevels > 0) else 0
 
     cpu_cores = total_cores if total_cores > 0 else (perf_cores + eff_cores)
     if perf_cores == 0 and cpu_cores > 0 and eff_cores == 0:
         perf_cores = cpu_cores
 
+    resolved_ane = ane_cores if ane_cores is not None else spec_ane_cores
+    dual_ane = bool(resolved_ane is not None and resolved_ane >= 32)
+
     return {
         "chip_family": chip_family,
+        "gpu_family": gpu_family,
         "has_nax": has_nax,
         "cpu_cores": int(cpu_cores),
         "perf_cores": int(perf_cores),
         "eff_cores": int(eff_cores),
         "has_eff_cores": eff_cores > 0,
+        "ane_cores": resolved_ane,
+        "dual_ane": dual_ane,
+        "nperflevels": int(eff_nperflevels),
+        "perflevel_cores": tuple(perflevel_cores),
+        "perflevel_names": tuple(perflevel_names),
     }
 
 
@@ -486,7 +635,11 @@ def parse_vm_stat64_bytes(
 
     Matches Apple Silicon UMA headroom accounting:
     ``reclaimable = (free - speculative) + external + purgeable``, plus bounded
-    anonymous-page compression credit when ``pressure_level != "critical"``.
+    anonymous-page compression credit only when ``pressure_level`` is ``"normal"``
+    and the compressor already holds compressed pages (``compressor_p > 0``).
+    Volatile ``purgeable`` pages are excluded from the compressible anonymous base
+    because XNU includes ``purgeable_count`` in ``internal_page_count`` and they
+    are already credited 100% in ``reclaimable``.
     """
     if len(raw) < 152 or page_size <= 0:
         return 0.0
@@ -503,17 +656,36 @@ def parse_vm_stat64_bytes(
     else:
         reclaimable_p = (free_p - speculative_p) + max(0, external_p) + max(0, purgeable_p)
 
+    # Grant bounded compression credit only under normal pressure with an observed
+    # compressor occupancy (do not invent 2:1 savings when compressor_p == 0, under
+    # warning/critical/unknown pressure, or on purgeable pages already counted above).
+    norm_pressure = (pressure_level or "unknown").strip().lower()
     credit_p = 0
-    if pressure_level != "critical":
-        if compressor_p == 0 or (compressed_p // 2) >= compressor_p:
-            credit_p = internal_p // 2
-        elif compressed_p <= compressor_p:
-            credit_p = 0
-        else:
-            credit_p = max(0, internal_p - (internal_p * compressor_p) // compressed_p)
+    if norm_pressure == "normal" and compressor_p > 0:
+        compressible_p = max(0, internal_p - max(0, purgeable_p))
+        if (compressed_p // 2) >= compressor_p:
+            credit_p = compressible_p // 2
+        elif compressed_p > compressor_p:
+            credit_p = max(
+                0, compressible_p - (compressible_p * compressor_p) // compressed_p
+            )
 
     avail_bytes = (reclaimable_p + credit_p) * int(page_size)
     return round(float(avail_bytes) / _GIB, 3)
+
+
+def parse_vm_stat64_paging(raw: bytes) -> tuple[int, int] | None:
+    """Extract cumulative ``(pageouts, swapouts)`` counters from Mach ``vm_statistics64`` bytes.
+
+    Uses verified Darwin ABI offsets: ``pageouts`` at byte 40 (``uint64``) and
+    ``swapouts`` at byte 120 (``uint64``). Returns ``None`` if ``raw`` is shorter
+    than 128 bytes.
+    """
+    if len(raw) < 128:
+        return None
+    pageouts = int(struct.unpack_from("<Q", raw, 40)[0])
+    swapouts = int(struct.unpack_from("<Q", raw, 120)[0])
+    return pageouts, swapouts
 
 
 def parse_proc_meminfo(text: str) -> dict[str, float | None]:
@@ -1234,11 +1406,15 @@ class DarwinTelemetryProbe:
         enable_ioreport: bool = True,
         weights_dirs: Sequence[str | os.PathLike[str]] | None = None,
         agx_perf_min_interval_sec: float = 0.10,
+        proc_cpu_delta_window_sec: float = 2.0,
     ) -> None:
         self._lock = threading.Lock()
         self._weights_dirs = list(weights_dirs) if weights_dirs else []
         self._enable_ioreport = bool(enable_ioreport)
         self.agx_perf_min_interval_sec: float = max(0.0, float(agx_perf_min_interval_sec))
+        self.proc_cpu_delta_window_sec: float = max(0.05, float(proc_cpu_delta_window_sec))
+        self._proc_cpu_history: dict[int, tuple[str, list[tuple[float, int]]]] = {}
+        self._timebase_ns_per_tick: float | None = None
         self._last_agx_perf_mono: float = 0.0
         self._last_agx_perf_vals: tuple[
             float | None, float | None, float | None, float | None, int | None
@@ -1246,6 +1422,8 @@ class DarwinTelemetryProbe:
         self._hw_profile: HostHardwareProfile | None = None
         self._swap_tracker = _SwapDeltaTracker(window_sec=10.0)
         self._prev_cpu_ticks: tuple[int, int] | None = None
+        self._last_cpu_util_pct: float | None = None
+        self._last_cpu_util_mono: float = 0.0
         self._closed = False
 
         # C library handles (degrade cleanly to None off-Darwin or if missing)
@@ -1304,6 +1482,9 @@ class DarwinTelemetryProbe:
                 ctypes.c_size_t,
             ]
             lib.sysctlbyname.restype = ctypes.c_int
+            if hasattr(lib, "mach_timebase_info"):
+                lib.mach_timebase_info.argtypes = [ctypes.c_void_p]
+                lib.mach_timebase_info.restype = ctypes.c_int
             self._libsystem = lib
             mem_bytes = self._sysctl_int(b"hw.memsize")
             if mem_bytes and mem_bytes > 0:
@@ -1580,8 +1761,8 @@ class DarwinTelemetryProbe:
             return "unknown"
         return _DARWIN_VM_PRESSURE_MAP.get(raw, "unknown")
 
-    def _read_free_uma_gb(self, pressure_level: str) -> float | None:
-        lib = self._libsystem
+    def _read_vm_stat64_raw(self) -> tuple[bytes, int] | None:
+        lib = getattr(self, "_libsystem", None)
         if lib is None:
             return None
         host = lib.mach_host_self()
@@ -1589,13 +1770,15 @@ class DarwinTelemetryProbe:
         try:
             ps_c = ctypes.c_size_t(0)
             ps_kr = lib.host_page_size(host, ctypes.byref(ps_c))
-            vm_buf = (ctypes.c_uint32 * _MACH_HOST_VM_INFO64_COUNT)()
+            vm_buf = (ctypes.c_uint64 * (_MACH_HOST_VM_INFO64_COUNT // 2))()
             vm_cnt = ctypes.c_uint32(_MACH_HOST_VM_INFO64_COUNT)
             vm_kr = lib.host_statistics64(host, _MACH_HOST_VM_INFO64, vm_buf, ctypes.byref(vm_cnt))
             if vm_kr != 0:
                 return None
             page_size = int(ps_c.value) if ps_kr == 0 and int(ps_c.value) > 0 else 16384
-            return parse_vm_stat64_bytes(bytes(vm_buf), page_size, pressure_level=pressure_level)
+            raw_all = bytes(vm_buf)
+            n_bytes = min(len(raw_all), max(0, int(vm_cnt.value) * 4))
+            return raw_all[:n_bytes], page_size
         except Exception:
             return None
         finally:
@@ -1603,6 +1786,27 @@ class DarwinTelemetryProbe:
                 lib.mach_port_deallocate(task, host)
             except Exception:
                 pass
+
+    def _read_vm_stat64_metrics(
+        self, pressure_level: str
+    ) -> tuple[float | None, int | None, int | None]:
+        """Read ``(free_uma_gb, pageouts, swapouts)`` from one Mach ``host_statistics64`` call."""
+        res = self._read_vm_stat64_raw()
+        if res is None:
+            return None, None, None
+        raw, page_size = res
+        free_uma = parse_vm_stat64_bytes(raw, page_size, pressure_level=pressure_level)
+        paging = parse_vm_stat64_paging(raw)
+        if paging is None:
+            return free_uma, None, None
+        return free_uma, paging[0], paging[1]
+
+    def _read_free_uma_gb(self, pressure_level: str) -> float | None:
+        res = self._read_vm_stat64_raw()
+        if res is None:
+            return None
+        raw, page_size = res
+        return parse_vm_stat64_bytes(raw, page_size, pressure_level=pressure_level)
 
     def _read_cpu_ticks(self) -> tuple[int, int] | None:
         lib = self._libsystem
@@ -1809,9 +2013,13 @@ class DarwinTelemetryProbe:
             self._total_mem_gb = mem_gb if mem_gb > 0 else self._total_mem_gb
 
             ncpu = self._sysctl_int(b"hw.ncpu") or (os.cpu_count() or 1)
+            nperflevels = self._sysctl_int(b"hw.nperflevels")
             l0_cpu = self._sysctl_int(b"hw.perflevel0.physicalcpu")
             l1_cpu = self._sysctl_int(b"hw.perflevel1.physicalcpu")
+            l2_cpu = self._sysctl_int(b"hw.perflevel2.physicalcpu")
+            l0_name = self._sysctl_str(b"hw.perflevel0.name") or None
             l1_name = self._sysctl_str(b"hw.perflevel1.name") or None
+            l2_name = self._sysctl_str(b"hw.perflevel2.name") or None
 
             gpu_cores = self._cf_prop_int(self._agx_svc, "gpu-core-count") if self._agx_svc else None
             agx_plugin = (
@@ -1827,9 +2035,14 @@ class DarwinTelemetryProbe:
                 hw_model=hw_model,
                 perflevel0_cpu=l0_cpu,
                 perflevel1_cpu=l1_cpu,
+                perflevel2_cpu=l2_cpu,
+                perflevel0_name=l0_name,
                 perflevel1_name=l1_name,
+                perflevel2_name=l2_name,
+                nperflevels=nperflevels,
                 total_cores=ncpu,
                 agx_metal_plugin=agx_plugin,
+                ane_cores=ane_cores,
             )
 
             os_ver = self._sysctl_str(b"kern.osproductversion") or platform.mac_ver()[0] or platform.release()
@@ -1837,6 +2050,7 @@ class DarwinTelemetryProbe:
             if os_build:
                 os_ver = f"{os_ver} ({os_build})"
 
+            resolved_ane = ane_cores if ane_cores is not None else chip["ane_cores"]
             profile = HostHardwareProfile(
                 os=platform.system(),
                 arch=platform.machine(),
@@ -1844,6 +2058,7 @@ class DarwinTelemetryProbe:
                 node_id=sanitize_node_id(hostname),
                 brand=brand,
                 chip_family=chip["chip_family"],
+                gpu_family=chip["gpu_family"],
                 hw_model=hw_model,
                 mem_gb=mem_gb,
                 cpu_cores=chip["cpu_cores"],
@@ -1852,7 +2067,11 @@ class DarwinTelemetryProbe:
                 has_eff_cores=chip["has_eff_cores"],
                 gpu_cores=gpu_cores,
                 has_nax=chip["has_nax"],
-                ane_cores=ane_cores,
+                ane_cores=resolved_ane,
+                dual_ane=bool(resolved_ane is not None and resolved_ane >= 32),
+                nperflevels=chip["nperflevels"],
+                perflevel_cores=chip["perflevel_cores"],
+                perflevel_names=chip["perflevel_names"],
                 os_version=os_ver,
                 cgroup_cpu_limit=None,
                 has_weights=scan_weight_dirs(self._weights_dirs),
@@ -1865,7 +2084,12 @@ class DarwinTelemetryProbe:
         ts = time.time()
         with self._lock:
             vm_pressure = self._read_vm_pressure()
-            free_uma_gb = self._read_free_uma_gb(vm_pressure)
+            if "_read_free_uma_gb" in getattr(self, "__dict__", {}):
+                free_uma_gb = self._read_free_uma_gb(vm_pressure)
+                vm_pageouts: int | None = None
+                vm_swapouts: int | None = None
+            else:
+                free_uma_gb, vm_pageouts, vm_swapouts = self._read_vm_stat64_metrics(vm_pressure)
             swap_used_mib, swap_total_mib, xsu_avail_mib = self._read_swap_usage()
             swap_free_mib: float | None = None
             if swap_total_mib is not None or xsu_avail_mib is not None:
@@ -1907,7 +2131,20 @@ class DarwinTelemetryProbe:
                         cur_ticks[1],
                         wrap_bits=32,
                     )
-                self._prev_cpu_ticks = cur_ticks
+                if cpu_util_pct is not None:
+                    self._prev_cpu_ticks = cur_ticks
+                    self._last_cpu_util_pct = cpu_util_pct
+                    self._last_cpu_util_mono = time.monotonic()
+                elif self._prev_cpu_ticks is None:
+                    self._prev_cpu_ticks = cur_ticks
+                elif (
+                    self._last_cpu_util_pct is not None
+                    and (time.monotonic() - self._last_cpu_util_mono) <= 5.0
+                ):
+                    # Back-to-back sample_burden() calls within the same 10 ms Mach
+                    # tick observe d_total == 0; reuse the recent valid sample so
+                    # headroom checks do not flap to cpu_headroom_unknown.
+                    cpu_util_pct = self._last_cpu_util_pct
 
             # fs-pw8p: macOS AGXAccelerator.PerformanceStatistics resets its kernel
             # "Device Utilization %" delta counter on every IOKit read and returns 0%
@@ -1946,6 +2183,8 @@ class DarwinTelemetryProbe:
                 swap_total_mib=swap_total_mib,
                 swap_free_mib=swap_free_mib,
                 swap_delta_10s_mib=swap_delta_10s,
+                vm_pageouts=vm_pageouts,
+                vm_swapouts=vm_swapouts,
                 vm_pressure=vm_pressure,
                 thermal_state=thermal_state,
                 cpu_load_1m=cpu_load_1m,
@@ -2051,8 +2290,95 @@ class DarwinTelemetryProbe:
         except Exception:
             return None
 
-    def list_processes(self) -> list[ProcessInfo]:
-        """List host processes (including system daemons like WindowServer/mds) via ``ps -axo``."""
+    def read_agx_device_util_pct(self) -> float | None:
+        """Read AGX device utilization without advancing CPU tick or IOReport deltas.
+
+        Enforces ``agx_perf_min_interval_sec`` under ``_lock`` (matching
+        ``sample_burden()``) so concurrent threads cannot trigger the reset-on-read
+        self-zero race on ``AGXAccelerator.PerformanceStatistics``.
+        """
+        def _read_guarded() -> float | None:
+            min_iv = float(getattr(self, "agx_perf_min_interval_sec", 0.0) or 0.0)
+            last_vals = getattr(self, "_last_agx_perf_vals", None)
+            last_mono = float(getattr(self, "_last_agx_perf_mono", 0.0) or 0.0)
+            if (
+                min_iv > 0.0
+                and last_vals is not None
+                and (time.monotonic() - last_mono) < min_iv
+            ):
+                return last_vals[0]
+            agx_vals = self._read_agx_perf_stats()
+            if any(v is not None for v in agx_vals):
+                self._last_agx_perf_vals = agx_vals
+                self._last_agx_perf_mono = time.monotonic()
+            return agx_vals[0]
+
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return _read_guarded()
+        return _read_guarded()
+
+    def _get_timebase_ns_per_tick(self) -> float | None:
+        cached = getattr(self, "_timebase_ns_per_tick", None)
+        if cached is not None and cached > 0.0:
+            return float(cached)
+        lib = getattr(self, "_libsystem", None)
+        if lib is not None and hasattr(lib, "mach_timebase_info"):
+            try:
+                tb = (ctypes.c_uint32 * 2)(0, 0)
+                if int(lib.mach_timebase_info(ctypes.byref(tb))) == 0:
+                    numer = int(tb[0])
+                    denom = int(tb[1])
+                    if numer > 0 and denom > 0:
+                        ratio = float(numer) / float(denom)
+                        self._timebase_ns_per_tick = ratio
+                        return ratio
+            except Exception:
+                return None
+        return None
+
+    def _safe_read_pid_start_abstime(self, pid: int) -> int:
+        libproc = getattr(self, "_libproc", None)
+        if libproc is None:
+            return 0
+        try:
+            info = read_darwin_pid_rusage(pid, libproc=libproc)
+        except Exception:
+            return 0
+        if not isinstance(info, dict):
+            return 0
+        try:
+            return max(0, int(info.get("proc_start_abstime", 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def _safe_read_task_cpu_ticks(self, pid: int) -> int | None:
+        try:
+            ti = self.read_pid_taskinfo(pid)
+        except Exception:
+            return None
+        if not isinstance(ti, dict):
+            return None
+        try:
+            return int(ti["total_user"]) + int(ti["total_system"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def list_processes(
+        self,
+        *,
+        sample_interval_sec: float | None = None,
+        sleep_fn: Callable[[float], Any] | None = None,
+    ) -> list[ProcessInfo]:
+        """List host processes via ``ps -axo`` with Darwin ``PROC_PIDTASKINFO`` CPU% deltas.
+
+        Replaces macOS ``ps``'s 30–60s EWMA ``%cpu`` with a ``PROC_PIDTASKINFO`` tick
+        delta converted via ``mach_timebase_info`` (rolling ``proc_cpu_delta_window_sec``
+        defaulting to ``2.0s``, or an explicit blocking ``sample_interval_sec`` when
+        requested). Cleanly falls back to ``ps %cpu`` on cold first samples, non-Darwin,
+        or processes where ``proc_pidinfo`` fails (e.g. ``EPERM`` on root daemons).
+        """
         try:
             out = subprocess.check_output(
                 ["ps", "-axo", "pid=,ppid=,pgid=,%cpu=,rss=,pri=,command="],
@@ -2060,9 +2386,611 @@ class DarwinTelemetryProbe:
                 stderr=subprocess.DEVNULL,
                 timeout=2.0,
             )
-            return parse_ps_axo_lines(out)
+            parsed = parse_ps_axo_lines(out)
         except Exception:
             return []
+        if not parsed:
+            return []
+
+        ns_per_tick = self._get_timebase_ns_per_tick()
+        if ns_per_tick is None or ns_per_tick <= 0.0:
+            return parsed
+
+        window = max(0.05, float(getattr(self, "proc_cpu_delta_window_sec", 2.0) or 2.0))
+        interval = 0.0 if sample_interval_sec is None else max(0.0, float(sample_interval_sec))
+
+        def _trim_samples(samples: list[tuple[float, int]], cutoff: float) -> list[tuple[float, int]]:
+            keep_idx = 0
+            for idx in range(len(samples) - 1, -1, -1):
+                if samples[idx][0] <= cutoff:
+                    keep_idx = idx
+                    break
+            return samples[keep_idx:]
+
+        def _get_lock() -> threading.Lock:
+            lk = getattr(self, "_lock", None)
+            if lk is None:
+                lk = threading.Lock()
+                self._lock = lk
+            return lk
+
+        if interval > 0.0:
+            t0 = time.monotonic()
+            ticks0: dict[int, int] = {}
+            start0: dict[int, int] = {}
+            for proc in parsed:
+                t_val = self._safe_read_task_cpu_ticks(proc.pid)
+                if t_val is not None:
+                    ticks0[proc.pid] = t_val
+                    start0[proc.pid] = self._safe_read_pid_start_abstime(proc.pid)
+            if ticks0:
+                if (sleep_fn or time.sleep)(interval) is True:
+                    return parsed
+                t1 = time.monotonic()
+                dt = t1 - t0
+                min_dt = max(0.01, min(0.05, interval * 0.5))
+                if dt < min_dt:
+                    return parsed
+                updated: list[ProcessInfo] = []
+                new_samples: dict[int, tuple[tuple[str, int], int]] = {}
+                for proc in parsed:
+                    t0_val = ticks0.get(proc.pid)
+                    if t0_val is None:
+                        updated.append(proc)
+                        continue
+                    t1_val = self._safe_read_task_cpu_ticks(proc.pid)
+                    if t1_val is None or t1_val < t0_val:
+                        updated.append(proc)
+                        continue
+                    s0 = start0.get(proc.pid, 0)
+                    s1 = self._safe_read_pid_start_abstime(proc.pid)
+                    if s0 > 0 and s1 > 0 and s1 != s0:
+                        updated.append(proc)
+                        continue
+                    identity = (proc.command, s1 if s1 > 0 else s0)
+                    new_samples[proc.pid] = (identity, t1_val)
+                    cpu_sec = (float(t1_val - t0_val) * ns_per_tick) / 1e9
+                    cpu_pct = round(max(0.0, (cpu_sec / dt) * 100.0), 2)
+                    updated.append(dataclasses.replace(proc, cpu_pct=cpu_pct))
+                live_pids = {p.pid for p in parsed}
+                with _get_lock():
+                    hist = getattr(self, "_proc_cpu_history", None)
+                    if hist is None:
+                        hist = {}
+                        self._proc_cpu_history = hist
+                    for pid in list(hist.keys()):
+                        prev = hist.get(pid)
+                        if pid not in live_pids and (not prev or not prev[1] or prev[1][-1][0] <= t1):
+                            hist.pop(pid, None)
+                    cutoff = t1 - window
+                    for pid, (identity, t1_val) in new_samples.items():
+                        prev = hist.get(pid)
+                        if prev is not None and prev[1] and prev[1][-1][0] >= t1:
+                            continue
+                        if prev is not None and prev[0] == identity:
+                            samples = list(prev[1])
+                            if not samples or t0 > samples[-1][0]:
+                                samples.append((t0, ticks0[pid]))
+                            if not samples or t1 > samples[-1][0]:
+                                samples.append((t1, t1_val))
+                            hist[pid] = (identity, _trim_samples(samples, cutoff))
+                        else:
+                            hist[pid] = (identity, [(t0, ticks0[pid]), (t1, t1_val)])
+                return updated
+            return parsed
+
+        now_mono = time.monotonic()
+        cur_ticks: dict[int, int] = {}
+        cur_starts: dict[int, int] = {}
+        for proc in parsed:
+            t_val = self._safe_read_task_cpu_ticks(proc.pid)
+            if t_val is not None:
+                cur_ticks[proc.pid] = t_val
+                cur_starts[proc.pid] = self._safe_read_pid_start_abstime(proc.pid)
+
+        updated = []
+        live_pids = {p.pid for p in parsed}
+        with _get_lock():
+            hist = getattr(self, "_proc_cpu_history", None)
+            if hist is None:
+                hist = {}
+                self._proc_cpu_history = hist
+            for pid in list(hist.keys()):
+                prev = hist.get(pid)
+                if pid not in live_pids and (not prev or not prev[1] or prev[1][-1][0] <= now_mono):
+                    hist.pop(pid, None)
+            cutoff = now_mono - window
+            for proc in parsed:
+                t_now = cur_ticks.get(proc.pid)
+                prev_entry = hist.get(proc.pid)
+                if t_now is None:
+                    if prev_entry is not None and (
+                        not prev_entry[1] or prev_entry[1][-1][0] <= now_mono
+                    ):
+                        hist.pop(proc.pid, None)
+                    updated.append(proc)
+                    continue
+                if prev_entry is not None and prev_entry[1] and now_mono <= prev_entry[1][-1][0]:
+                    # Concurrent caller already recorded a newer monotonic sample; keep it intact.
+                    updated.append(proc)
+                    continue
+                identity = (proc.command, cur_starts.get(proc.pid, 0))
+                anchor: tuple[float, int] | None = None
+                samples: list[tuple[float, int]]
+                if prev_entry is not None and prev_entry[0] == identity:
+                    samples = list(prev_entry[1])
+                    # Prefer the most recent sample at least `window` seconds old; else the
+                    # oldest sample at least 50 ms old so early polls still replace ps EWMA.
+                    for sm_t, sm_ticks in reversed(samples):
+                        if (now_mono - sm_t) >= window - 1e-9:
+                            anchor = (sm_t, sm_ticks)
+                            break
+                    if anchor is None:
+                        for sm_t, sm_ticks in samples:
+                            if (now_mono - sm_t) >= 0.05:
+                                anchor = (sm_t, sm_ticks)
+                                break
+                else:
+                    samples = []
+
+                if anchor is not None and t_now >= anchor[1] and now_mono > anchor[0]:
+                    cpu_sec = (float(t_now - anchor[1]) * ns_per_tick) / 1e9
+                    cpu_pct = round(max(0.0, (cpu_sec / (now_mono - anchor[0])) * 100.0), 2)
+                    updated.append(dataclasses.replace(proc, cpu_pct=cpu_pct))
+                else:
+                    updated.append(proc)
+
+                if not samples or now_mono > samples[-1][0]:
+                    samples.append((now_mono, t_now))
+                # Keep one anchor sample at/before `cutoff` plus all samples after `cutoff`.
+                hist[proc.pid] = (identity, _trim_samples(samples, cutoff))
+        return updated
+
+
+class DarwinKernelEventMonitor:
+    """Zero-polling Darwin kernel event monitor for VM memory pressure and thermal state.
+
+    Multiplexes three sources on a single ``select.kqueue()``:
+    1. ``EVFILT_MEMORYSTATUS`` (``-14``) for ``NOTE_MEMORYSTATUS_PRESSURE_{NORMAL,WARN,CRITICAL}``
+    2. ``notify_register_file_descriptor("com.apple.system.thermalpressurelevel", ...)``
+       monitored via ``KQ_FILTER_READ`` (draining 4-byte token packets and refreshing
+       state via ``notify_get_state``)
+    3. A non-blocking self-pipe (``os.pipe()``) so ``close()`` wakes any blocked ``wait()``
+       call instantaneously without waiting for the timeout.
+
+    Gracefully degrades on non-Darwin platforms (``is_supported == False``, ``wait()`` -> ``[]``).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._in_wait = 0
+        self._closed = False
+        self._close_waiting = False
+        self._kq: Any = None
+        self._wake_r: int = -1
+        self._wake_w: int = -1
+        self._notify_fd: int = -1
+        self._notify_token: int | None = None
+        self._libsystem: Any = None
+        self._memorystatus_registered: bool = False
+        self._thermal_registered: bool = False
+        self._last_thermal_state: int | None = None
+
+        if sys.platform == "darwin" and hasattr(select, "kqueue"):
+            self._init_darwin()
+
+    @staticmethod
+    def _load_libsystem() -> Any:
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            lib.notify_register_file_descriptor.argtypes = [
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.notify_register_file_descriptor.restype = ctypes.c_uint32
+            lib.notify_get_state.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+            lib.notify_get_state.restype = ctypes.c_uint32
+            lib.notify_cancel.argtypes = [ctypes.c_int]
+            lib.notify_cancel.restype = ctypes.c_uint32
+            return lib
+        except (OSError, AttributeError):
+            return None
+
+    def _init_darwin(self) -> None:
+        kq: Any = None
+        wake_r = -1
+        wake_w = -1
+        notify_fd = -1
+        notify_token: int | None = None
+        lib: Any = None
+        mem_ok = False
+        thermal_ok = False
+
+        try:
+            kq = select.kqueue()
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+            kq.control(
+                [
+                    select.kevent(
+                        wake_r,
+                        filter=select.KQ_FILTER_READ,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                    )
+                ],
+                0,
+                0,
+            )
+
+            # 1. EVFILT_MEMORYSTATUS (-14)
+            try:
+                mem_kev = select.kevent(
+                    0,
+                    filter=_EVFILT_MEMORYSTATUS,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
+                    fflags=(
+                        _NOTE_MEMORYSTATUS_PRESSURE_NORMAL
+                        | _NOTE_MEMORYSTATUS_PRESSURE_WARN
+                        | _NOTE_MEMORYSTATUS_PRESSURE_CRITICAL
+                    ),
+                )
+                kq.control([mem_kev], 0, 0)
+                mem_ok = True
+            except OSError:
+                mem_ok = False
+
+            # 2. Thermal pressure notifyd FD
+            lib = self._load_libsystem()
+            if lib is not None:
+                try:
+                    c_fd = ctypes.c_int(-1)
+                    c_tok = ctypes.c_int(0)
+                    status = int(
+                        lib.notify_register_file_descriptor(
+                            _DARWIN_THERMAL_NOTIFY_NAME,
+                            ctypes.byref(c_fd),
+                            0,
+                            ctypes.byref(c_tok),
+                        )
+                    )
+                    if status == 0 and c_fd.value >= 0:
+                        notify_fd = int(c_fd.value)
+                        notify_token = int(c_tok.value)
+                        os.set_blocking(notify_fd, False)
+                        kq.control(
+                            [
+                                select.kevent(
+                                    notify_fd,
+                                    filter=select.KQ_FILTER_READ,
+                                    flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                                )
+                            ],
+                            0,
+                            0,
+                        )
+                        c_state = ctypes.c_uint64(0)
+                        if int(lib.notify_get_state(notify_token, ctypes.byref(c_state))) == 0:
+                            self._last_thermal_state = int(c_state.value)
+                        thermal_ok = True
+                except Exception:
+                    if notify_token is not None:
+                        try:
+                            lib.notify_cancel(ctypes.c_int(notify_token))
+                        except Exception:
+                            pass
+                        notify_token = None
+                        notify_fd = -1
+                    thermal_ok = False
+
+            if not (mem_ok or thermal_ok):
+                raise RuntimeError("No Darwin kernel event sources registered")
+
+            self._kq = kq
+            self._wake_r = wake_r
+            self._wake_w = wake_w
+            self._notify_fd = notify_fd
+            self._notify_token = notify_token
+            self._libsystem = lib
+            self._memorystatus_registered = mem_ok
+            self._thermal_registered = thermal_ok
+        except Exception:
+            if kq is not None:
+                try:
+                    kq.close()
+                except OSError:
+                    pass
+            if wake_r >= 0:
+                try:
+                    os.close(wake_r)
+                except OSError:
+                    pass
+            if wake_w >= 0:
+                try:
+                    os.close(wake_w)
+                except OSError:
+                    pass
+            if notify_token is not None and lib is not None:
+                try:
+                    lib.notify_cancel(ctypes.c_int(notify_token))
+                except Exception:
+                    pass
+            self._kq = None
+            self._wake_r = -1
+            self._wake_w = -1
+            self._notify_fd = -1
+            self._notify_token = None
+            self._libsystem = None
+            self._memorystatus_registered = False
+            self._thermal_registered = False
+
+    @property
+    def is_supported(self) -> bool:
+        """True when kqueue and at least one Darwin kernel event source are active."""
+        with self._lock:
+            return (
+                not self._closed
+                and self._kq is not None
+                and (self._memorystatus_registered or self._thermal_registered)
+            )
+
+    @property
+    def last_thermal_state(self) -> int | None:
+        """Most recent ``notify_get_state`` thermal pressure integer (if available)."""
+        with self._lock:
+            return self._last_thermal_state
+
+    def _has_resources_locked(self) -> bool:
+        return (
+            self._kq is not None
+            or self._wake_r >= 0
+            or self._wake_w >= 0
+            or self._notify_token is not None
+        )
+
+    def _detach_resources_locked(self) -> tuple[Any, int, int, int | None, Any]:
+        kq = self._kq
+        wake_r = self._wake_r
+        wake_w = self._wake_w
+        notify_token = self._notify_token
+        lib = self._libsystem
+
+        self._kq = None
+        self._wake_r = -1
+        self._wake_w = -1
+        self._notify_fd = -1
+        self._notify_token = None
+        self._libsystem = None
+        self._memorystatus_registered = False
+        self._thermal_registered = False
+        return kq, wake_r, wake_w, notify_token, lib
+
+    @staticmethod
+    def _release_resources(
+        kq: Any,
+        wake_r: int,
+        wake_w: int,
+        notify_token: int | None,
+        lib: Any,
+    ) -> None:
+        if kq is not None:
+            try:
+                kq.close()
+            except OSError:
+                pass
+        if wake_r >= 0:
+            try:
+                os.close(wake_r)
+            except OSError:
+                pass
+        if wake_w >= 0:
+            try:
+                os.close(wake_w)
+            except OSError:
+                pass
+        # notify_cancel() closes the file descriptor owned by notify_register_file_descriptor().
+        if notify_token is not None and lib is not None:
+            try:
+                lib.notify_cancel(ctypes.c_int(notify_token))
+            except Exception:
+                pass
+
+    def wait(self, timeout_sec: float) -> list[str]:
+        """Block up to ``timeout_sec`` seconds for kernel memory/thermal events.
+
+        Returns a list of event names from:
+        ``"memory_pressure_warn"``, ``"memory_pressure_critical"``,
+        ``"memory_pressure_normal"``, ``"thermal_pressure_changed"``.
+        Returns ``[]`` cleanly on timeout, close, interrupt, or off-Darwin hosts.
+        """
+        with self._cond:
+            if self._closed or self._kq is None:
+                return []
+            kq = self._kq
+            wake_r = self._wake_r
+            notify_fd = self._notify_fd
+            notify_token = self._notify_token
+            lib = self._libsystem
+            self._in_wait += 1
+
+        try:
+            wait_sec = max(0.0, float(timeout_sec))
+            deadline = time.monotonic() + wait_sec
+            raw_events: list[Any] = []
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    raw_events = kq.control(None, 16, remaining)
+                    break
+                except InterruptedError:
+                    if self._closed or remaining <= 0.0:
+                        return []
+                    continue
+                except (OSError, ValueError):
+                    return []
+
+            if self._closed or not raw_events:
+                return []
+
+            results: list[str] = []
+            seen: set[str] = set()
+
+            def _add(name: str) -> None:
+                if name not in seen:
+                    seen.add(name)
+                    results.append(name)
+
+            kq_filter_read = getattr(select, "KQ_FILTER_READ", -1)
+            kq_ev_error = getattr(select, "KQ_EV_ERROR", 0x4000)
+            kq_ev_eof = getattr(select, "KQ_EV_EOF", 0x8000)
+            kq_ev_delete = getattr(select, "KQ_EV_DELETE", 0x0002)
+            for ev in raw_events:
+                ev_flags = int(getattr(ev, "flags", 0))
+                if ev_flags & kq_ev_error:
+                    continue
+                ev_filter = int(ev.filter)
+                ev_ident = int(ev.ident)
+
+                if ev_filter == kq_filter_read and wake_r >= 0 and ev_ident == wake_r:
+                    if self._closed:
+                        return []
+                    while True:
+                        try:
+                            chunk = os.read(wake_r, 64)
+                            if not chunk:
+                                break
+                        except InterruptedError:
+                            continue
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                    continue
+
+                if ev_filter == _EVFILT_MEMORYSTATUS:
+                    fflags = int(ev.fflags)
+                    if fflags & _NOTE_MEMORYSTATUS_PRESSURE_WARN:
+                        _add("memory_pressure_warn")
+                    if fflags & _NOTE_MEMORYSTATUS_PRESSURE_CRITICAL:
+                        _add("memory_pressure_critical")
+                    if fflags & _NOTE_MEMORYSTATUS_PRESSURE_NORMAL:
+                        _add("memory_pressure_normal")
+                    continue
+
+                if ev_filter == kq_filter_read and notify_fd >= 0 and ev_ident == notify_fd:
+                    notify_eof = bool(ev_flags & kq_ev_eof)
+                    if not notify_eof:
+                        # Drain all queued 4-byte token packets until EAGAIN so
+                        # level-triggered KQ_FILTER_READ never busy-loops.
+                        while True:
+                            try:
+                                data = os.read(notify_fd, 64)
+                                if not data:
+                                    notify_eof = True
+                                    break
+                            except InterruptedError:
+                                continue
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                notify_eof = True
+                                break
+                    if notify_eof:
+                        try:
+                            kq.control(
+                                [
+                                    select.kevent(
+                                        notify_fd,
+                                        filter=kq_filter_read,
+                                        flags=kq_ev_delete,
+                                    )
+                                ],
+                                0,
+                                0,
+                            )
+                        except (OSError, ValueError, AttributeError):
+                            pass
+                        with self._cond:
+                            self._thermal_registered = False
+                        continue
+                    if notify_token is not None and lib is not None:
+                        try:
+                            c_state = ctypes.c_uint64(0)
+                            if int(lib.notify_get_state(notify_token, ctypes.byref(c_state))) == 0:
+                                with self._cond:
+                                    self._last_thermal_state = int(c_state.value)
+                        except Exception:
+                            pass
+                    _add("thermal_pressure_changed")
+
+            return results
+        except Exception:
+            return []
+        finally:
+            deferred_resources: tuple[Any, int, int, int | None, Any] | None = None
+            with self._cond:
+                self._in_wait = max(0, self._in_wait - 1)
+                if self._in_wait == 0:
+                    if (
+                        self._closed
+                        and not self._close_waiting
+                        and self._has_resources_locked()
+                    ):
+                        deferred_resources = self._detach_resources_locked()
+                    self._cond.notify_all()
+            if deferred_resources is not None:
+                self._release_resources(*deferred_resources)
+
+    def close(self) -> None:
+        """Idempotently wake any blocked ``wait()`` and release all FDs / notify tokens."""
+        resources: tuple[Any, int, int, int | None, Any] | None = None
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            if self._in_wait == 0:
+                if self._has_resources_locked():
+                    resources = self._detach_resources_locked()
+            else:
+                # wake_w is non-blocking; write under _cond so an exiting wait()
+                # cannot close or recycle wake_w before this write completes.
+                if self._wake_w >= 0:
+                    try:
+                        os.write(self._wake_w, b"\x01")
+                    except OSError:
+                        pass
+                self._close_waiting = True
+                try:
+                    deadline = time.monotonic() + 0.5
+                    while self._in_wait > 0:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        self._cond.wait(timeout=rem)
+                finally:
+                    self._close_waiting = False
+                # Only close FDs here when all waiters have exited; otherwise the
+                # last exiting wait() performs deferred cleanup once _in_wait == 0.
+                if self._in_wait == 0 and self._has_resources_locked():
+                    resources = self._detach_resources_locked()
+
+        if resources is not None:
+            self._release_resources(*resources)
+
+    def __enter__(self) -> DarwinKernelEventMonitor:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -2091,6 +3019,8 @@ class LinuxTelemetryProbe:
         self._hw_profile: HostHardwareProfile | None = None
         self._swap_tracker = _SwapDeltaTracker(window_sec=10.0)
         self._prev_stat: dict[str, int] | None = None
+        self._last_cpu_util_pct: float | None = None
+        self._last_cpu_util_mono: float = 0.0
         self._prev_proc_ticks: dict[int, tuple[float, int]] = {}
         self._page_size = self._detect_page_size()
         self._clk_tck = self._detect_clk_tck()
@@ -2363,7 +3293,17 @@ class LinuxTelemetryProbe:
                             cur_stat["total"],
                             cur_stat["idle_total"],
                         )
-                    self._prev_stat = cur_stat
+                    if cpu_util_pct is not None:
+                        self._prev_stat = cur_stat
+                        self._last_cpu_util_pct = cpu_util_pct
+                        self._last_cpu_util_mono = time.monotonic()
+                    elif self._prev_stat is None:
+                        self._prev_stat = cur_stat
+                    elif (
+                        self._last_cpu_util_pct is not None
+                        and (time.monotonic() - self._last_cpu_util_mono) <= 5.0
+                    ):
+                        cpu_util_pct = self._last_cpu_util_pct
 
             vm_pressure = self._read_vm_pressure(free_uma_gb, total_mem_gb)
             thermal_state = self._read_thermal_state()

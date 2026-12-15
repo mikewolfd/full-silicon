@@ -1,0 +1,22 @@
+name = "runtime_guardrails"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["RuntimeGuardrailsProofs"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+relaxedAutoImplicit = false
+
+[[require]]
+name = "exact_prelude"
+path = "../lean4_exact_prelude"
+
+[[lean_lib]]
+name = "RuntimeGuardrailsDefs"
+
+[[lean_lib]]
+name = "RuntimeGuardrailsSpec"
+
+[[lean_lib]]
+name = "RuntimeGuardrailsProofs"

@@ -351,7 +351,9 @@ def verify_theorem_4bc(rng: np.random.Generator) -> None:
     ) ** 2
     assert abs(lhs_mink - rhs_mink) < 1e-12
 
-    # Operating-point non-vacuity check on real Gemma-4 (receipt_fs_ivu0.json) vs Llama-3.1-8B
+    # Operating-point non-vacuity check using summary layer stats from the external
+    # monorepo Gemma-4 harness (raw logs reside in the monorepo harness outside artifact/)
+    # contrasted against full-RoPE Llama-3.1-8B.
     gemma4_layers = [
         ("Gemma-4 L4", 0.8210, 0.6090, 1.6008 / 2.1593 * (1.0 - 0.0372)),
         ("Gemma-4 L9", 0.9351, 0.3306, 1.7289 / 1.8468 * (1.0 - 0.0375)),

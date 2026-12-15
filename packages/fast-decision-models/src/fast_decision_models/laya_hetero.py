@@ -343,12 +343,18 @@ class LayaMlxGpuBackend(LayaTokenizerHelper):
             max_len=max_len,
         )
 
-        set_cache = getattr(mx, "set_cache_limit", None)
-        if callable(set_cache):
-            try:
-                self._prev_cache_limit = int(set_cache(_LAYA_GPU_CACHE_LIMIT_BYTES))
-            except Exception:
-                self._prev_cache_limit = None
+        from fast_shared.runtime_lessons import EngineMemoryLifecycle
+
+        # Preserve Row 136 512 MiB cache cap while applying safe wired limit & Mach VM governor.
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=_LAYA_GPU_CACHE_LIMIT_BYTES,
+            apply_wired_limit=True,
+            mx_mod=mx,
+        ).enter()
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._prev_cache_limit = self._memory_lifecycle.prev_cache_limit_bytes
+        self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
 
         try:
             raw_w = mx.load(str(snap / "model.safetensors"))
@@ -370,6 +376,12 @@ class LayaMlxGpuBackend(LayaTokenizerHelper):
         if getattr(self, "_limits_restored", True):
             return
         self._limits_restored = True
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close()
+            self._prev_cache_limit = None
+            self._prev_wired_limit = None
+            return
         if self._prev_cache_limit is not None:
             set_cache = getattr(self._mx, "set_cache_limit", None)
             if callable(set_cache):
@@ -402,8 +414,26 @@ class LayaMlxGpuBackend(LayaTokenizerHelper):
         lanes = _pack_laya_segments(encoded_items, range(n_items), lane_cap=self.pack_seq_len)
         lanes.sort(key=lambda ln: sum(len(encoded_items[i]["ids"]) for i in ln))
 
-        for w0 in range(0, len(lanes), self.batch_size):
-            sub_lanes = lanes[w0 : w0 + self.batch_size]
+        eff_bs = max(1, int(self.batch_size))
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            try:
+                # Preserve Row 136 512 MiB cache cap on healthy batches.
+                eff_bs = max(
+                    1,
+                    int(
+                        gov.adapt(
+                            eff_bs,
+                            base_cache_limit_mb=_LAYA_GPU_CACHE_LIMIT_BYTES >> 20,
+                            apply_mlx=True,
+                        ).b_slots
+                    ),
+                )
+            except Exception:
+                pass
+
+        for w0 in range(0, len(lanes), eff_bs):
+            sub_lanes = lanes[w0 : w0 + eff_bs]
             ids_mx, pos_mx, qt_mx, full_m, swa_m, m_meta = _build_laya_packed_batch_tensors(
                 mx,
                 np,
@@ -593,28 +623,41 @@ class LayaHeteroEngine:
             eff_mode = norm_mode
 
         self.mode = eff_mode
+        self._requested_mode = norm_mode
+        self._requested_eff_mode = eff_mode
         self.profile = norm_prof
         self.gpu_batch_size = max(1, int(gpu_batch_size))
         self.ane_batch_size = max(1, int(ane_batch_size))
         self._owns_ane = False
         self._owns_gpu = False
+        self.ane_fallback_reason: str | None = None
+        self._ane_fallback_warned = False
 
         if eff_mode in ("ane", "hetero"):
             if ane_backend is not None:
                 self.ane_backend = ane_backend
             else:
-                eff_laya = resolve_laya_dir(laya_dir) if laya_dir is not None else resolve_laya_dir()
-                eff_dylib = Path(dylib_path).expanduser().resolve() if dylib_path is not None else ensure_laya_dylib()
-                self.ane_backend = LayaAneBackend(
-                    eff_laya,
-                    eff_dylib,
-                    pipe_depth=pipe_depth,
-                    auto_prebuilt=auto_prebuilt,
-                    local_files_only=local_files_only,
-                )
-                self._owns_ane = True
+                try:
+                    eff_laya = resolve_laya_dir(laya_dir) if laya_dir is not None else resolve_laya_dir()
+                    eff_dylib = Path(dylib_path).expanduser().resolve() if dylib_path is not None else ensure_laya_dylib()
+                    self.ane_backend = LayaAneBackend(
+                        eff_laya,
+                        eff_dylib,
+                        pipe_depth=pipe_depth,
+                        auto_prebuilt=auto_prebuilt,
+                        local_files_only=local_files_only,
+                    )
+                    self._owns_ane = True
+                except (FileNotFoundError, RuntimeError, OSError) as exc:
+                    if eff_mode == "ane":
+                        raise
+                    self.ane_backend = None
+                    self.ane_fallback_reason = str(exc) or f"{type(exc).__name__} initializing LayaAneBackend"
+                    self.mode = "gpu"
         else:
             self.ane_backend = None
+
+        self.ane_available: bool = self.ane_backend is not None
 
         if eff_mode in ("gpu", "hetero"):
             if gpu_backend is not None:
@@ -644,12 +687,33 @@ class LayaHeteroEngine:
         else:
             self.gpu_backend = None
 
+        if self.effective_encode_mode == "gpu_fallback_no_ane" and not self._ane_fallback_warned:
+            from fast_shared.ane_plans import emit_ane_fallback_warning
+
+            self._ane_fallback_warned = True
+            emit_ane_fallback_warning(
+                "LayaHeteroEngine",
+                requested_mode=norm_mode,
+                reason=self.ane_fallback_reason or "Laya CoreML ANE backend unavailable",
+                stacklevel=2,
+            )
+
         tok_src = self.ane_backend if self.ane_backend is not None else self.gpu_backend
         assert tok_src is not None
         self._tok_delegate = tok_src
         self.max_len = getattr(tok_src, "max_len", 512)
         self.head_max_len = getattr(tok_src, "head_max_len", 192)
         self.pad_id = getattr(tok_src, "pad_id", 50283)
+
+    @property
+    def effective_encode_mode(self) -> str:
+        """Truthful execution mode label for telemetry/receipts (flags hetero->GPU fallback when ANE absent)."""
+        req_eff = getattr(self, "_requested_eff_mode", getattr(self, "mode", "hetero"))
+        cur = str(getattr(self, "mode", "gpu"))
+        ane_ok = bool(getattr(self, "ane_backend", None) is not None and getattr(self, "ane_available", True))
+        if req_eff == "hetero" and not ane_ok and (cur == "gpu" or cur == "hetero"):
+            return "gpu_fallback_no_ane"
+        return cur
 
     def __enter__(self) -> "LayaHeteroEngine":
         return self
@@ -711,6 +775,23 @@ class LayaHeteroEngine:
             return self.ane_backend.score_choice_batch(items_l, temperature_override=temperature_override)
 
         if self.mode == "gpu" or self.ane_backend is None:
+            if (
+                self.mode == "hetero"
+                and self.ane_backend is None
+                and not getattr(self, "_ane_fallback_warned", False)
+            ):
+                from fast_shared.ane_plans import emit_ane_fallback_warning
+
+                self._ane_fallback_warned = True
+                self.ane_available = False
+                if not getattr(self, "ane_fallback_reason", None):
+                    self.ane_fallback_reason = "Laya CoreML ANE backend unavailable"
+                emit_ane_fallback_warning(
+                    "LayaHeteroEngine",
+                    requested_mode=getattr(self, "_requested_mode", self.mode),
+                    reason=str(self.ane_fallback_reason),
+                    stacklevel=2,
+                )
             if is_noul:
                 return self.gpu_backend.score_noul_batch(encoded_items)
             return self.gpu_backend.score_choice_batch(encoded_items, temperature_override=temperature_override)

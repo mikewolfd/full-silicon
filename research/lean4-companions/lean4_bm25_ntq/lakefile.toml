@@ -1,0 +1,20 @@
+name = "bm25_ntq"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["BM25DominanceProofs", "NTQConeLUTProofs"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+
+[[lean_lib]]
+name = "BM25DominanceSpec"
+
+[[lean_lib]]
+name = "BM25DominanceProofs"
+
+[[lean_lib]]
+name = "NTQConeLUTSpec"
+
+[[lean_lib]]
+name = "NTQConeLUTProofs"

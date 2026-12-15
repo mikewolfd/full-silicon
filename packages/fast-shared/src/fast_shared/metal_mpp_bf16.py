@@ -113,13 +113,14 @@ def make_mpp_bf16_linear_kernel(tm: int = 32, tn: int = 32, *, relaxed: bool = F
     kern = _MPP_BF16_LINEAR_CACHE.get(key)
     if kern is None:
         relaxed_str = "true" if relaxed else "false"
-        src = f"""
-    int M = (int)A_shape[0];
-    int K = (int)A_shape[1];
-    int N = (int)B_shape[0];
-    int tg_y = (int)(threadgroup_position_in_grid.y * {tm});
-    int tg_x = (int)(threadgroup_position_in_grid.x * {tn});
-    if (tg_y >= M || tg_x >= N) return;
+        hdr = HEADER_MPP + f"""
+inline void _fs_mpp_bf16_lin_{tm}x{tn}_{int(bool(relaxed))}(
+    const device bfloat* A,
+    const device bfloat* B,
+    device bfloat* C,
+    int M, int K, int N, int tg_y, int tg_x, uint tid
+) {{
+    (void)tid;
     auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(A), dextents<int32_t, 2>(K, M));
     auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(B), dextents<int32_t, 2>(K, N));
     auto tC = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(N, M));
@@ -129,13 +130,43 @@ def make_mpp_bf16_linear_kernel(tm: int = 32, tn: int = 32, *, relaxed: bool = F
     auto mB = tB.slice(0, tg_x);
     auto mC = tC.slice(tg_x, tg_y);
     op.run(mA, mB, mC);
+}}
+
+template <typename PtrA, typename PtrB>
+inline void _fs_mpp_bf16_lin_{tm}x{tn}_{int(bool(relaxed))}(
+    PtrA A,
+    PtrB B,
+    device bfloat* C,
+    int M, int K, int N, int tg_y, int tg_x, uint tid
+) {{
+    for (uint idx = tid; idx < {tm}u * {tn}u; idx += 128u) {{
+        int r = tg_y + int(idx / {tn}u);
+        int c = tg_x + int(idx % {tn}u);
+        if (r < M && c < N) {{
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) {{
+                acc = fma(float(A[(size_t)r * (size_t)K + (size_t)k]), float(B[(size_t)c * (size_t)K + (size_t)k]), acc);
+            }}
+            C[(size_t)r * (size_t)N + (size_t)c] = static_cast<bfloat>(acc);
+        }}
+    }}
+}}
+"""
+        src = f"""
+    int M = (int)A_shape[0];
+    int K = (int)A_shape[1];
+    int N = (int)B_shape[0];
+    int tg_y = (int)(threadgroup_position_in_grid.y * {tm});
+    int tg_x = (int)(threadgroup_position_in_grid.x * {tn});
+    if (tg_y >= M || tg_x >= N) return;
+    _fs_mpp_bf16_lin_{tm}x{tn}_{int(bool(relaxed))}(A, B, C, M, K, N, tg_y, tg_x, thread_index_in_threadgroup);
         """
         suffix = "_rel" if relaxed else ""
         kern = mx.fast.metal_kernel(
             name=f"fs_mpp_mm_bf16_{tm}x{tn}{suffix}",
             input_names=["A", "B"],
             output_names=["C"],
-            header=HEADER_MPP,
+            header=hdr,
             source=src,
         )
         _MPP_BF16_LINEAR_CACHE[key] = kern
@@ -151,6 +182,84 @@ def make_mpp_bf16_geglu_kernel(tm: int = 64, tn: int = 32, *, relaxed: bool = Fa
     kern = _MPP_BF16_GEGLU_CACHE.get(key)
     if kern is None:
         relaxed_str = "true" if relaxed else "false"
+        hdr = HEADER_MPP + f"""
+inline void _fs_mpp_bf16_geglu_{tm}x{tn}_{int(bool(relaxed))}(
+    const device bfloat* A,
+    const device bfloat* Wg,
+    const device bfloat* Wu,
+    device bfloat* Out,
+    threadgroup bfloat* tg_o,
+    int M, int K, int H, int tg_y, int tg_x, uint tid
+) {{
+    auto tA  = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(A),  dextents<int32_t, 2>(K, M));
+    auto tWg = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(Wg), dextents<int32_t, 2>(K, H));
+    auto tWu = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(Wu), dextents<int32_t, 2>(K, H));
+    constexpr auto desc = matmul2d_descriptor({tm}, {tn}, static_cast<int>(dynamic_extent), false, true, {relaxed_str}, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, tg_y);
+    auto mG = tWg.slice(0, tg_x);
+    auto mU = tWu.slice(0, tg_x);
+    auto cG = op.get_destination_cooperative_tensor<decltype(mA), decltype(mG), float>();
+    auto cU = op.get_destination_cooperative_tensor<decltype(mA), decltype(mU), float>();
+    op.run(mA, mG, cG);
+    op.run(mA, mU, cU);
+    #pragma unroll
+    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {{
+        if (cG.is_valid_element(i)) {{
+            auto idx = cG.get_multidimensional_index(i);
+            float g = cG[i];
+            float u = cU[i];
+            float t = metal::precise::tanh(0.7978845608f * g * (1.0f + 0.044715f * g * g));
+            tg_o[uint(idx[1]) * {tn}u + uint(idx[0])] = static_cast<bfloat>(0.5f * g * (1.0f + t) * u);
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint TN_V4 = {tn}u / 4u;
+    constexpr uint N_V4 = ({tm}u * {tn}u) / 4u;
+    #pragma unroll
+    for (uint vi = tid; vi < N_V4; vi += 128u) {{
+        uint rr = vi / TN_V4;
+        uint cc = (vi % TN_V4) * 4u;
+        int r = tg_y + int(rr);
+        int col = tg_x + int(cc);
+        if (r < M && (H & 3) == 0 && col + 3 < H) {{
+            *(device uint2*)(Out + (size_t)r * (size_t)H + (size_t)col) =
+                *(threadgroup uint2*)(tg_o + rr * {tn}u + cc);
+        }} else if (r < M) {{
+            for (uint j = 0u; j < 4u && col + int(j) < H; ++j) {{
+                Out[(size_t)r * (size_t)H + (size_t)(col + int(j))] = tg_o[rr * {tn}u + cc + j];
+            }}
+        }}
+    }}
+}}
+
+template <typename PtrA, typename PtrG, typename PtrU>
+inline void _fs_mpp_bf16_geglu_{tm}x{tn}_{int(bool(relaxed))}(
+    PtrA A,
+    PtrG Wg,
+    PtrU Wu,
+    device bfloat* Out,
+    threadgroup bfloat* tg_o,
+    int M, int K, int H, int tg_y, int tg_x, uint tid
+) {{
+    (void)tg_o;
+    for (uint idx = tid; idx < {tm}u * {tn}u; idx += 128u) {{
+        int r = tg_y + int(idx / {tn}u);
+        int col = tg_x + int(idx % {tn}u);
+        if (r < M && col < H) {{
+            float g = 0.0f;
+            float u = 0.0f;
+            for (int k = 0; k < K; ++k) {{
+                float av = float(A[(size_t)r * (size_t)K + (size_t)k]);
+                g = fma(av, float(Wg[(size_t)col * (size_t)K + (size_t)k]), g);
+                u = fma(av, float(Wu[(size_t)col * (size_t)K + (size_t)k]), u);
+            }}
+            float t = metal::precise::tanh(0.7978845608f * g * (1.0f + 0.044715f * g * g));
+            Out[(size_t)r * (size_t)H + (size_t)col] = static_cast<bfloat>(0.5f * g * (1.0f + t) * u);
+        }}
+    }}
+}}
+"""
         src = f"""
     int M = (int)A_shape[0];
     int K = (int)A_shape[1];
@@ -158,42 +267,15 @@ def make_mpp_bf16_geglu_kernel(tm: int = 64, tn: int = 32, *, relaxed: bool = Fa
     int tg_y = (int)(threadgroup_position_in_grid.y * {tm});
     int tg_x = (int)(threadgroup_position_in_grid.x * {tn});
     if (tg_y >= M || tg_x >= H) return;
-    auto tA  = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(A),  dextents<int32_t, 2>(K, M));
-    auto tWg = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(Wg), dextents<int32_t, 2>(K, H));
-    auto tWu = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(Wu), dextents<int32_t, 2>(K, H));
-    auto tO  = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Out, dextents<int32_t, 2>(H, M));
-    constexpr auto desc = matmul2d_descriptor({tm}, {tn}, static_cast<int>(dynamic_extent), false, true, {relaxed_str});
-    matmul2d<desc, execution_simdgroups<4>> op;
-    auto mA = tA.slice(0, tg_y);
-    auto mG = tWg.slice(0, tg_x);
-    auto mU = tWu.slice(0, tg_x);
-    auto mO = tO.slice(tg_x, tg_y);
-    auto cG = op.get_destination_cooperative_tensor<decltype(mA), decltype(mG), float>();
-    auto cU = op.get_destination_cooperative_tensor<decltype(mA), decltype(mU), float>();
-    auto cO = op.get_destination_cooperative_tensor<decltype(mA), decltype(mG), bfloat>();
-    #pragma unroll
-    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {{
-        if (cG.is_valid_element(i)) {{ cG[i] = 0.0f; cU[i] = 0.0f; }}
-    }}
-    op.run(mA, mG, cG);
-    op.run(mA, mU, cU);
-    #pragma unroll
-    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {{
-        if (cG.is_valid_element(i)) {{
-            float g = cG[i];
-            float u = cU[i];
-            float t = metal::precise::tanh(0.7978845608f * g * (1.0f + 0.044715f * g * g));
-            cO[i] = static_cast<bfloat>(0.5f * g * (1.0f + t) * u);
-        }}
-    }}
-    cO.store(mO);
+    threadgroup bfloat tg_o[{tm} * {tn}];
+    _fs_mpp_bf16_geglu_{tm}x{tn}_{int(bool(relaxed))}(A, Wg, Wu, Out, tg_o, M, K, H, tg_y, tg_x, thread_index_in_threadgroup);
         """
         suffix = "_rel" if relaxed else ""
         kern = mx.fast.metal_kernel(
             name=f"fs_mpp_fused_geglu_bf16_{tm}x{tn}{suffix}",
             input_names=["A", "Wg", "Wu"],
             output_names=["Out"],
-            header=HEADER_MPP,
+            header=hdr,
             source=src,
         )
         _MPP_BF16_GEGLU_CACHE[key] = kern

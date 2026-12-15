@@ -4,7 +4,7 @@ Compiles Metal Shading Language (MSL) kernels via macOS's built-in ``Metal.frame
 (``MTLCreateSystemDefaultDevice`` + ``MTLComputePipelineState`` + ``MTLBinaryArchive``)
 strictly on CPU with ZERO GPU command buffers and ZERO GPU lock acquisition.
 
-For each kernel variant, ``fast-spill-guard`` performs a dual check:
+For each kernel variant, ``fast-spill-guard`` performs a triple check:
   1. **Mach-O Field-14 Stack-Spill Audit (``device`` buffer harness):** Serializes the
      compiled AGX binary archive and parses ``__GPU_METADATA,__compute`` FlatBuffer
      ``field 14`` (exact per-thread stack spill bytes, 16 B aligned; calibrated against
@@ -14,6 +14,12 @@ For each kernel variant, ``fast-spill-guard`` performs a dual check:
      the front-end with read-only input buffers qualified as ``const constant T*`` —
      matching MLX's ``<= 4 KiB`` constant-buffer promotion — to catch latent address-space
      compile crashes (such as binding a ``const constant`` input to ``const device T*``).
+  3. **Compiled AIR Precision Audit (atoms-style):** Decodes the embedded
+     ``__TEXT,__metallib`` LLVM AIR bitcode in the serialized binary archive in pure Python
+     to report the actual compiled ``mathMode`` (``fast`` / ``relaxed`` / ``safe``),
+     ``air.compile.*`` flags, LLVM ``FastMathFlags`` (``contract``, ``reassoc``, ``nnan``,
+     ``ninf``, ``nsz``, ``arcp``, ``afn``), implicit ``llvm.fmuladd`` contraction, and
+     source ``#pragma clang fp`` directives per kernel.
 
 IMPORTANT: This module MUST NOT import ``mlx`` at module import time; ``mlx.core`` is
 imported lazily only inside repo kernel discovery/capture routines.
@@ -22,6 +28,7 @@ imported lazily only inside repo kernel discovery/capture routines.
 from __future__ import annotations
 
 import ast
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import copy
@@ -62,6 +69,35 @@ _MTL_MATH_MODE: dict[str, int] = {
     "relaxed": 1,   # MTLMathModeRelaxed
     "fast": 2,      # MTLMathModeFast
 }
+
+# LLVM Bitcode FastMathFlags bit definitions (BitcodeReader / LLVMBitCodes)
+_LLVM_FMF_UNSAFE_ALGEBRA = 0x01
+_LLVM_FMF_NO_NANS = 0x02
+_LLVM_FMF_NO_INFS = 0x04
+_LLVM_FMF_NO_SIGNED_ZEROS = 0x08
+_LLVM_FMF_ALLOW_RECIPROCAL = 0x10
+_LLVM_FMF_ALLOW_CONTRACT = 0x20
+_LLVM_FMF_APPROX_FUNC = 0x40
+_LLVM_FMF_ALLOW_REASSOC = 0x80
+# High FP-exclusive FMF bits (>= 0x10) cannot collide with integer nuw/nsw (0x01/0x02)
+# or LLVM BinaryOpcodes (0..12) on forward-referenced BINOP records.
+_LLVM_FMF_FP_EXCLUSIVE_MASK = 0xF0
+_LLVM_FP_BINOP_OPCODES = frozenset({0, 1, 2, 4, 6})  # FAdd, FSub, FMul, FDiv, FRem
+_LLVM_CALL_FMF_BIT = 1 << 17  # CALL_FMF bit in FUNC_CODE_INST_CALL ccinfo
+_LLVM_MAX_BLOCK_DEPTH = 16
+_AIR_FAST_TRANSCENDENTAL_RE = re.compile(
+    rb"air\.fast_(?:exp|log|sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|pow|rsqrt|sqrt|erf)"
+)
+_MSL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_MSL_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_MSL_CLANG_FP_PRAGMA_LINE_RE = re.compile(r"^\s*#\s*pragma\s+clang\s+fp\b([^\n]*)", re.MULTILINE)
+_MSL_CLANG_FP_CLAUSE_RE = re.compile(
+    r"\b(contract|reassociate|exceptions)\s*\(\s*(on|off|fast|ignore|maytrap|strict)\s*\)"
+)
+_MSL_STDC_FP_CONTRACT_RE = re.compile(
+    r"^\s*#\s*pragma\s+STDC\s+FP_CONTRACT\s+(ON|OFF|DEFAULT)\b",
+    re.MULTILINE,
+)
 
 _GPU_GEN_ORDER: dict[str, int] = {
     "apple7": 7,
@@ -181,6 +217,83 @@ class AgxBinaryMetadata:
     inner_fields: dict[int, int] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class AirPrecisionMetadata:
+    """Parsed Apple AIR LLVM bitcode ``mathMode``, FP-contraction, and reassociation audit.
+
+    ``BINOP`` FastMathFlags are disambiguated from integer ``nuw``/``nsw``/``exact`` flags
+    (``0x01``/``0x02``) and forward-reference ``BinaryOpcodes`` (``0..12``) by requiring at
+    least one FP-exclusive high bit in ``_LLVM_FMF_FP_EXCLUSIVE_MASK`` (``0xF0``: ``arcp``,
+    ``contract``, ``afn``, ``reassoc``); function-level FP attributes and ``CALL_FMF``
+    records capture ``nnan``/``ninf``/``nsz`` independently.
+    """
+
+    available: bool = False
+    compiled_math_mode: str = "unknown"  # "fast", "relaxed", "safe", or "unknown"
+    fast_math_enabled: bool | None = None
+    denorms_disabled: bool | None = None
+    fp_contract_allowed: bool = False
+    fp_reassociate_allowed: bool = False
+    fp_no_nans: bool = False
+    fp_no_infs: bool = False
+    fp_no_signed_zeros: bool = False
+    fp_allow_reciprocal: bool = False
+    fp_approx_func: bool = False
+    fp_unsafe_algebra: bool = False
+    has_implicit_fmuladd: bool = False
+    has_explicit_fma: bool = False
+    has_fast_transcendental: bool = False
+    fmf_mask: int = 0
+    binop_fmf_mask: int = 0
+    call_fmf_mask: int = 0
+    fp_contract_ops: int = 0
+    fp_reassoc_ops: int = 0
+    fp_flagged_ops: int = 0
+    binop_contract_ops: int = 0
+    binop_reassoc_ops: int = 0
+    binop_flagged_ops: int = 0
+    call_contract_ops: int = 0
+    call_reassoc_ops: int = 0
+    call_flagged_ops: int = 0
+    source_pragmas: tuple[str, ...] = ()
+    flags: tuple[str, ...] = ()
+    hints: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "compiled_math_mode": self.compiled_math_mode,
+            "fast_math_enabled": self.fast_math_enabled,
+            "denorms_disabled": self.denorms_disabled,
+            "fp_contract_allowed": self.fp_contract_allowed,
+            "fp_reassociate_allowed": self.fp_reassociate_allowed,
+            "fp_no_nans": self.fp_no_nans,
+            "fp_no_infs": self.fp_no_infs,
+            "fp_no_signed_zeros": self.fp_no_signed_zeros,
+            "fp_allow_reciprocal": self.fp_allow_reciprocal,
+            "fp_approx_func": self.fp_approx_func,
+            "fp_unsafe_algebra": self.fp_unsafe_algebra,
+            "has_implicit_fmuladd": self.has_implicit_fmuladd,
+            "has_explicit_fma": self.has_explicit_fma,
+            "has_fast_transcendental": self.has_fast_transcendental,
+            "fmf_mask": self.fmf_mask,
+            "binop_fmf_mask": self.binop_fmf_mask,
+            "call_fmf_mask": self.call_fmf_mask,
+            "fp_contract_ops": self.fp_contract_ops,
+            "fp_reassoc_ops": self.fp_reassoc_ops,
+            "fp_flagged_ops": self.fp_flagged_ops,
+            "binop_contract_ops": self.binop_contract_ops,
+            "binop_reassoc_ops": self.binop_reassoc_ops,
+            "binop_flagged_ops": self.binop_flagged_ops,
+            "call_contract_ops": self.call_contract_ops,
+            "call_reassoc_ops": self.call_reassoc_ops,
+            "call_flagged_ops": self.call_flagged_ops,
+            "source_pragmas": list(self.source_pragmas),
+            "flags": list(self.flags),
+            "hints": list(self.hints),
+        }
+
+
 @dataclass
 class KernelAuditSpec:
     """Specification for a single Metal kernel variant to compile and audit."""
@@ -204,12 +317,13 @@ class KernelAuditSpec:
     requires_metal4: bool = False
     check_const_device: bool = True
     hot_path: str = ""
+    is_hot_path: bool = True
     capture_error: str | None = None
 
 
 @dataclass
 class KernelAuditResult:
-    """Compilation, Mach-O Field-14 spill, and ``const device`` audit result."""
+    """Compilation, Mach-O Field-14 spill, ``const device``, and AIR precision audit result."""
 
     key: str
     package: str
@@ -227,6 +341,11 @@ class KernelAuditResult:
     compile_error: str | None = None
     skip_reason: str | None = None
     hot_path: str = ""
+    is_hot_path: bool = True
+    math_mode: str = "fast"
+    compiled_math_mode: str | None = None
+    precision_flags: tuple[str, ...] = ()
+    precision_audit: AirPrecisionMetadata | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -242,7 +361,14 @@ class KernelAuditResult:
             "thread_execution_width": self.thread_execution_width,
             "text_bytes": self.text_bytes,
             "const_device_violation": self.const_device_violation,
+            "math_mode": self.math_mode,
         }
+        if self.compiled_math_mode is not None:
+            out["compiled_math_mode"] = self.compiled_math_mode
+        if self.precision_flags:
+            out["precision_flags"] = list(self.precision_flags)
+        if self.precision_audit is not None:
+            out["precision_audit"] = self.precision_audit.to_dict()
         if self.const_device_error:
             out["const_device_error"] = self.const_device_error
         if self.compile_error:
@@ -251,6 +377,8 @@ class KernelAuditResult:
             out["skip_reason"] = self.skip_reason
         if self.hot_path:
             out["hot_path"] = self.hot_path
+        if not self.is_hot_path:
+            out["is_hot_path"] = False
         return out
 
 
@@ -879,6 +1007,692 @@ def parse_agx_binary_metadata(arch_bytes: bytes) -> AgxBinaryMetadata:
 
 
 # ---------------------------------------------------------------------------
+# Compiled AIR LLVM Bitcode Precision / mathMode / Contraction Audit (atoms-style)
+# ---------------------------------------------------------------------------
+
+class _LlvmBitReader:
+    """Bounds-checked LSB-first bitstream reader for LLVM bitcode (``BC\\xc0\\xde``)."""
+
+    __slots__ = ("data", "bitpos", "nbits")
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.bitpos = 0
+        self.nbits = len(data) * 8
+
+    def read(self, n: int) -> int:
+        if n <= 0:
+            return 0
+        bp = self.bitpos
+        if bp + n > self.nbits:
+            raise ValueError("Unexpected EOF in LLVM bitcode stream")
+        val = 0
+        shift = 0
+        data = self.data
+        while n > 0:
+            bi = bp >> 3
+            bo = bp & 7
+            take = min(n, 8 - bo)
+            val |= ((data[bi] >> bo) & ((1 << take) - 1)) << shift
+            bp += take
+            shift += take
+            n -= take
+        self.bitpos = bp
+        return val
+
+    def read_vbr(self, width: int) -> int:
+        if width < 2 or width > 32:
+            raise ValueError(f"Invalid VBR width {width}")
+        piece_mask = (1 << (width - 1)) - 1
+        cont_bit = 1 << (width - 1)
+        max_chunks = (64 // (width - 1)) + 2
+        val = 0
+        shift = 0
+        for _ in range(max_chunks):
+            piece = self.read(width)
+            val |= (piece & piece_mask) << shift
+            if not (piece & cont_bit):
+                return val
+            shift += width - 1
+        raise ValueError("Unbounded VBR integer in LLVM bitcode stream")
+
+    def align32(self) -> None:
+        rem = self.bitpos & 31
+        if rem:
+            self.bitpos += 32 - rem
+            if self.bitpos > self.nbits:
+                raise ValueError("32-bit alignment past EOF in LLVM bitcode stream")
+
+    def read_char6(self) -> int:
+        v = self.read(6)
+        if v < 26:
+            return ord("a") + v
+        if v < 52:
+            return ord("A") + (v - 26)
+        if v < 62:
+            return ord("0") + (v - 52)
+        return ord(".") if v == 62 else ord("_")
+
+
+def _extract_msl_fp_pragmas(msl_source: str | None) -> tuple[str, ...]:
+    """Return sorted unique ``#pragma clang fp ...`` and ``#pragma STDC FP_CONTRACT ...`` directives."""
+    if not msl_source:
+        return ()
+    no_blk = _MSL_BLOCK_COMMENT_RE.sub(
+        lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)),
+        msl_source,
+    )
+    clean = _MSL_LINE_COMMENT_RE.sub("", no_blk)
+    found: set[str] = set()
+    for lm in _MSL_CLANG_FP_PRAGMA_LINE_RE.finditer(clean):
+        for cm in _MSL_CLANG_FP_CLAUSE_RE.finditer(lm.group(1)):
+            found.add(f"{cm.group(1)}({cm.group(2)})")
+    for sm in _MSL_STDC_FP_CONTRACT_RE.finditer(clean):
+        found.add(f"stdc_fp_contract({sm.group(1).lower()})")
+    return tuple(sorted(found))
+
+
+def _unwrap_bitcode_section(sec: bytes) -> bytes | None:
+    """Return raw ``BC\\xc0\\xde`` payload from either a bitcode wrapper (``0x0B17C0DE``) or raw bitcode."""
+    if len(sec) >= 20 and sec[:4] == b"\xde\xc0\x17\x0b":
+        _wrap, _ver, w_off, w_sz, _cpu = struct.unpack_from("<IIIII", sec, 0)
+        if w_off >= 20 and w_sz >= 8 and w_off + w_sz <= len(sec):
+            bc = sec[w_off : w_off + w_sz]
+            if bc[:4] == b"BC\xc0\xde":
+                return bc
+        return None
+    if len(sec) >= 8 and sec[:4] == b"BC\xc0\xde":
+        return sec
+    return None
+
+
+def _extract_bitcodes_from_metallib(mlib: bytes) -> list[bytes]:
+    """Extract embedded LLVM AIR bitcode slice(s) from a Metal library (``MTLB``) image."""
+    if len(mlib) < 88 or mlib[:4] != b"MTLB":
+        return []
+    bc_sec_off, bc_sec_sz = struct.unpack_from("<QQ", mlib, 72)
+    if bc_sec_off < 88 or bc_sec_sz < 8 or bc_sec_off + bc_sec_sz > len(mlib):
+        return []
+    sec = mlib[bc_sec_off : bc_sec_off + bc_sec_sz]
+    out: list[bytes] = []
+    if len(sec) >= 20 and sec[:4] == b"\xde\xc0\x17\x0b":
+        pos = 0
+        sec_len = len(sec)
+        while pos + 20 <= sec_len and sec[pos : pos + 4] == b"\xde\xc0\x17\x0b":
+            _wrap, _ver, w_off, w_sz, _cpu = struct.unpack_from("<IIIII", sec, pos)
+            if w_off < 20 or w_sz < 8 or pos + w_off + w_sz > sec_len:
+                break
+            bc = sec[pos + w_off : pos + w_off + w_sz]
+            if bc[:4] != b"BC\xc0\xde":
+                break
+            out.append(bc)
+            nxt = pos + w_off + w_sz
+            if nxt <= pos:
+                break
+            pos = (nxt + 3) & ~3
+        return out
+    bc = _unwrap_bitcode_section(sec)
+    return [bc] if bc is not None else []
+
+
+def _extract_metallib_bitcodes(arch_bytes: bytes) -> list[bytes]:
+    """Extract LLVM AIR bitcode payload(s) from a serialized ``MTLBinaryArchive``, ``MTLB``, or raw bitcode."""
+    if not arch_bytes:
+        return []
+    direct = _unwrap_bitcode_section(arch_bytes)
+    if direct is not None:
+        return [direct]
+    if arch_bytes[:4] == b"MTLB":
+        return _extract_bitcodes_from_metallib(arch_bytes)
+
+    out: list[bytes] = []
+    magic_le = b"\xcf\xfa\xed\xfe"  # MH_MAGIC_64
+    n_bytes = len(arch_bytes)
+    for match in re.finditer(re.escape(magic_le), arch_bytes):
+        off = match.start()
+        if off + 32 > n_bytes:
+            continue
+        _magic, _cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _ = struct.unpack_from(
+            "<IIIIIIII", arch_bytes, off
+        )
+        cmds_end = off + 32 + sizeofcmds
+        if ncmds == 0 or ncmds > 128 or cmds_end > n_bytes:
+            continue
+        pos = off + 32
+        valid = True
+        sections: list[tuple[str, str, int, int]] = []
+        for _ in range(ncmds):
+            if pos + 8 > cmds_end:
+                valid = False
+                break
+            cmd, cmdsize = struct.unpack_from("<II", arch_bytes, pos)
+            if cmdsize < 8 or pos + cmdsize > cmds_end:
+                valid = False
+                break
+            if cmd == 0x19:  # LC_SEGMENT_64
+                if cmdsize < 72:
+                    valid = False
+                    break
+                nsects = struct.unpack_from("<I", arch_bytes, pos + 64)[0]
+                if 72 + nsects * 80 > cmdsize:
+                    valid = False
+                    break
+                spos = pos + 72
+                for _ in range(nsects):
+                    sectname = arch_bytes[spos : spos + 16].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                    segname = arch_bytes[spos + 16 : spos + 32].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                    _addr, s_size, s_off = struct.unpack_from("<QQI", arch_bytes, spos + 32)
+                    sections.append((segname, sectname, int(s_size), int(s_off)))
+                    spos += 80
+            pos += cmdsize
+        if not valid:
+            continue
+        for segname, sectname, s_size, s_off in sections:
+            if segname == "__TEXT" and sectname == "__metallib":
+                m_start = off + s_off
+                m_end = m_start + s_size
+                if s_off >= 32 and s_size >= 88 and m_end <= n_bytes:
+                    out.extend(_extract_bitcodes_from_metallib(arch_bytes[m_start:m_end]))
+    return out
+
+
+def _scan_air_bitcode(bc: bytes) -> dict[str, Any]:
+    """Decode AIR compile metadata, function FP attributes, FastMathFlags, and intrinsics from LLVM bitcode."""
+    if len(bc) < 8 or bc[:4] != b"BC\xc0\xde":
+        raise ValueError("Invalid LLVM bitcode magic")
+
+    reader = _LlvmBitReader(bc[4:])
+    global_abbrevs: dict[int, list[list[tuple[str | int, int | None]]]] = {}
+    air_compile_flags: set[str] = set()
+    fn_fp_attrs: dict[str, str] = {}
+    strtab_chunks: list[bytes] = []
+
+    fmf_union = 0
+    binop_fmf_union = 0
+    call_fmf_union = 0
+    binop_flagged_ops = 0
+    binop_contract_ops = 0
+    binop_reassoc_ops = 0
+    call_flagged_ops = 0
+    call_contract_ops = 0
+    call_reassoc_ops = 0
+
+    def _read_abbrev_def() -> list[tuple[str | int, int | None]]:
+        num_ops = reader.read_vbr(5)
+        if num_ops > (reader.nbits - reader.bitpos):
+            raise ValueError("Abbreviation operand count exceeds remaining bitcode bits")
+        ops: list[tuple[str | int, int | None]] = []
+        for _ in range(num_ops):
+            if reader.read(1):
+                ops.append(("lit", reader.read_vbr(8)))
+            else:
+                enc = reader.read(3)
+                if enc in (1, 2):
+                    ops.append((enc, reader.read_vbr(5)))
+                elif enc == 3:
+                    ops.append(("array", None))
+                elif enc == 4:
+                    ops.append(("char6", None))
+                elif enc == 5:
+                    ops.append(("blob", None))
+                else:
+                    raise ValueError(f"Unsupported LLVM abbrev encoding {enc}")
+        return ops
+
+    def _read_op(op: tuple[str | int, int | None]) -> int:
+        kind, arg = op
+        if kind == "lit":
+            return int(arg or 0)
+        if kind == 1:
+            return reader.read(int(arg or 0))
+        if kind == 2:
+            return reader.read_vbr(int(arg or 2))
+        if kind == "char6":
+            return reader.read_char6()
+        raise ValueError(f"Unexpected abbrev operand {op!r}")
+
+    def _read_abbrev_record(ops: list[tuple[str | int, int | None]]) -> tuple[int, list[Any]]:
+        vals: list[Any] = []
+        i = 0
+        n = len(ops)
+        while i < n:
+            kind, _ = ops[i]
+            if kind == "array":
+                if i + 1 >= n:
+                    raise ValueError("Truncated array abbreviation")
+                elt_op = ops[i + 1]
+                elt_kind, elt_arg = elt_op
+                if elt_kind in ("lit", "array", "blob") or (elt_kind == 1 and int(elt_arg or 0) <= 0):
+                    raise ValueError(f"Invalid zero-bit or non-scalar array element abbreviation {elt_op!r}")
+                count = reader.read_vbr(6)
+                if count > (reader.nbits - reader.bitpos):
+                    raise ValueError("Array element count exceeds remaining bitcode bits")
+                for _ in range(count):
+                    vals.append(_read_op(elt_op))
+                i += 2
+            elif kind == "blob":
+                count = reader.read_vbr(6)
+                reader.align32()
+                byte_off = reader.bitpos >> 3
+                if byte_off + count > len(reader.data):
+                    raise ValueError("Blob extends past EOF in LLVM bitcode")
+                vals.append(reader.data[byte_off : byte_off + count])
+                reader.bitpos += count * 8
+                reader.align32()
+                i += 1
+            else:
+                vals.append(_read_op(ops[i]))
+                i += 1
+        if not vals:
+            raise ValueError("Empty abbreviated LLVM bitcode record")
+        return int(vals[0]), vals[1:]
+
+    def _handle_record(bid: int, code: int, ops: list[Any]) -> None:
+        nonlocal fmf_union, binop_fmf_union, call_fmf_union
+        nonlocal binop_flagged_ops, binop_contract_ops, binop_reassoc_ops
+        nonlocal call_flagged_ops, call_contract_ops, call_reassoc_ops
+        if bid == 15:  # METADATA_BLOCK_ID
+            if code == 35 and len(ops) >= 3 and isinstance(ops[2], bytes):
+                # METADATA_STRINGS: [num_strings, str_offset, blob] with bit-packed VBR6 lengths
+                num_strs = int(ops[0])
+                str_off = int(ops[1])
+                blob = ops[2]
+                if 0 <= str_off <= len(blob):
+                    len_reader = _LlvmBitReader(blob[:str_off])
+                    pos = str_off
+                    for _ in range(num_strs):
+                        slen = len_reader.read_vbr(6)
+                        if pos + slen > len(blob):
+                            break
+                        raw_s = blob[pos : pos + slen]
+                        pos += slen
+                        if raw_s.startswith(b"air.compile."):
+                            air_compile_flags.add(raw_s.decode("ascii", errors="replace"))
+            elif code == 1 and ops and all(isinstance(x, int) and 0 <= x < 256 for x in ops):
+                raw_s = bytes(ops)
+                if raw_s.startswith(b"air.compile."):
+                    air_compile_flags.add(raw_s.decode("ascii", errors="replace"))
+        elif bid == 10 and code == 3 and len(ops) >= 2:  # PARAMATTR_GROUP_BLOCK_ID / ENTRY
+            # Function-level attribute group has param index == 0xFFFFFFFF (~0U)
+            if int(ops[1]) == 0xFFFFFFFF:
+                i = 2
+                n = len(ops)
+                while i < n:
+                    kind = int(ops[i])
+                    i += 1
+                    if kind == 0:  # enum attribute
+                        i += 1
+                    elif kind == 1:  # integer attribute
+                        i += 2
+                    elif kind == 3:  # string attribute
+                        while i < n and int(ops[i]) != 0:
+                            i += 1
+                        i += 1
+                    elif kind == 4:  # string key=value attribute
+                        kb = bytearray()
+                        while i < n and int(ops[i]) != 0:
+                            kb.append(int(ops[i]) & 0xFF)
+                            i += 1
+                        i += 1
+                        vb = bytearray()
+                        while i < n and int(ops[i]) != 0:
+                            vb.append(int(ops[i]) & 0xFF)
+                            i += 1
+                        i += 1
+                        ks = kb.decode("ascii", errors="replace")
+                        if "fp-math" in ks or "denormal" in ks:
+                            vs = vb.decode("ascii", errors="replace")
+                            if fn_fp_attrs.get(ks) != "true":
+                                fn_fp_attrs[ks] = vs
+                    elif kind == 5:  # type attribute (default type)
+                        i += 1
+                    elif kind == 6:  # type attribute with explicit type ID
+                        i += 2
+                    else:
+                        break
+        elif bid == 23 and code == 1 and ops and isinstance(ops[0], bytes):  # STRTAB_BLOCK_ID
+            strtab_chunks.append(ops[0])
+        elif bid == 12:  # FUNCTION_BLOCK_ID
+            if code == 2:  # FUNC_CODE_INST_BINOP
+                fl = 0
+                if len(ops) == 4 and int(ops[2]) in _LLVM_FP_BINOP_OPCODES:
+                    cand = int(ops[3])
+                    if 0 <= cand <= 0xFF and (cand & _LLVM_FMF_FP_EXCLUSIVE_MASK):
+                        fl = cand & 0xFF
+                elif len(ops) == 5 and int(ops[3]) in _LLVM_FP_BINOP_OPCODES:
+                    cand = int(ops[4])
+                    if 0 <= cand <= 0xFF and (cand & _LLVM_FMF_FP_EXCLUSIVE_MASK):
+                        fl = cand & 0xFF
+                if fl:
+                    fmf_union |= fl
+                    binop_fmf_union |= fl
+                    binop_flagged_ops += 1
+                    if fl & _LLVM_FMF_ALLOW_CONTRACT:
+                        binop_contract_ops += 1
+                    if fl & _LLVM_FMF_ALLOW_REASSOC:
+                        binop_reassoc_ops += 1
+            elif code == 34 and len(ops) >= 3:  # FUNC_CODE_INST_CALL
+                ccinfo = int(ops[1])
+                if ccinfo & _LLVM_CALL_FMF_BIT:
+                    raw_fl = int(ops[2])
+                    if 0 <= raw_fl <= 0xFF and (raw_fl & 0xFF):
+                        fl = raw_fl & 0xFF
+                        fmf_union |= fl
+                        call_fmf_union |= fl
+                        call_flagged_ops += 1
+                        if fl & _LLVM_FMF_ALLOW_CONTRACT:
+                            call_contract_ops += 1
+                        if fl & _LLVM_FMF_ALLOW_REASSOC:
+                            call_reassoc_ops += 1
+
+    # Only descend into blocks relevant to compiled mathMode / FP flags; skip large type/constant/symtab blocks.
+    want_blocks = {0, 8, 10, 12, 15, 23}
+
+    def _parse_block(bid: int, aw: int, end_bit: int, depth: int = 0) -> None:
+        if depth > _LLVM_MAX_BLOCK_DEPTH:
+            raise ValueError("LLVM bitcode block nesting limit exceeded")
+        if aw < 1 or aw > 32:
+            raise ValueError(f"Invalid abbrev width {aw}")
+        abbrevs = list(global_abbrevs.get(bid, []))
+        cur_blockinfo_id: int | None = None
+        while reader.bitpos < end_bit:
+            aid = reader.read(aw)
+            if aid == 0:  # END_BLOCK
+                reader.align32()
+                return
+            if aid == 1:  # ENTER_SUBBLOCK
+                sub_id = reader.read_vbr(8)
+                sub_aw = reader.read_vbr(4)
+                reader.align32()
+                sub_words = reader.read(32)
+                sub_end = reader.bitpos + sub_words * 32
+                if sub_end > end_bit:
+                    raise ValueError("Subblock extends past parent block boundary")
+                if sub_id in want_blocks:
+                    _parse_block(sub_id, sub_aw, sub_end, depth + 1)
+                reader.bitpos = sub_end
+            elif aid == 2:  # DEFINE_ABBREV
+                ab = _read_abbrev_def()
+                if bid == 0 and cur_blockinfo_id is not None:
+                    global_abbrevs.setdefault(cur_blockinfo_id, []).append(ab)
+                else:
+                    abbrevs.append(ab)
+            elif aid == 3:  # UNABBREV_RECORD
+                code = reader.read_vbr(6)
+                nops = reader.read_vbr(6)
+                if nops > ((reader.nbits - reader.bitpos) // 6):
+                    raise ValueError("Unabbreviated record operand count exceeds remaining bitcode bits")
+                ops = [reader.read_vbr(6) for _ in range(nops)]
+                if bid == 0 and code == 1 and ops:  # BLOCKINFO_CODE_SETBID
+                    cur_blockinfo_id = int(ops[0])
+                else:
+                    _handle_record(bid, code, ops)
+            else:
+                idx = aid - 4
+                if idx < 0 or idx >= len(abbrevs):
+                    raise ValueError(f"Undefined abbreviation ID {aid} in block {bid}")
+                code, ops = _read_abbrev_record(abbrevs[idx])
+                if bid == 0 and code == 1 and ops:
+                    cur_blockinfo_id = int(ops[0])
+                else:
+                    _handle_record(bid, code, ops)
+
+    _parse_block(-1, 2, reader.nbits, 0)
+    strtab = b"".join(strtab_chunks)
+    return {
+        "air_compile_flags": air_compile_flags,
+        "fn_fp_attrs": fn_fp_attrs,
+        "fmf_union": fmf_union,
+        "binop_fmf_union": binop_fmf_union,
+        "call_fmf_union": call_fmf_union,
+        "fp_flagged_ops": binop_flagged_ops + call_flagged_ops,
+        "fp_contract_ops": binop_contract_ops + call_contract_ops,
+        "fp_reassoc_ops": binop_reassoc_ops + call_reassoc_ops,
+        "binop_flagged_ops": binop_flagged_ops,
+        "binop_contract_ops": binop_contract_ops,
+        "binop_reassoc_ops": binop_reassoc_ops,
+        "call_flagged_ops": call_flagged_ops,
+        "call_contract_ops": call_contract_ops,
+        "call_reassoc_ops": call_reassoc_ops,
+        "has_implicit_fmuladd": b"llvm.fmuladd" in strtab,
+        "has_explicit_fma": (
+            (b"air.fma" in strtab)
+            or (b"air.fast_fma" in strtab)
+            or (b"llvm.fma" in strtab)
+        ),
+        "has_fast_transcendental": bool(_AIR_FAST_TRANSCENDENTAL_RE.search(strtab)),
+    }
+
+
+def parse_air_precision_metadata(
+    arch_bytes: bytes,
+    *,
+    msl_source: str | None = None,
+) -> AirPrecisionMetadata:
+    """Parse compiled Apple AIR LLVM bitcode precision flags from a serialized ``MTLBinaryArchive``.
+
+    Inspects embedded ``__TEXT,__metallib`` LLVM bitcode (or raw ``MTLB`` / ``BC\\xc0\\xde`` bytes
+    in unit tests) to report:
+      - Actual compiled ``mathMode`` (``fast``, ``relaxed``, ``safe``),
+      - ``air.compile.fast_math_*`` and ``air.compile.denorms_disable`` metadata,
+      - Instruction-level LLVM ``FastMathFlags`` (``contract``, ``reassoc``, ``nnan``, ``ninf``,
+        ``nsz``, ``arcp``, ``afn``) across FP binops (disambiguated via ``0xF0`` FP-exclusive FMF
+        bits so integer ``nuw``/``nsw`` and forward-ref opcodes ``0..12`` never collide) and
+        explicit ``CALL_FMF`` calls,
+      - Implicit ``llvm.fmuladd`` contraction (which Metal can emit even in ``MTLMathModeSafe``
+        when ``#pragma clang fp contract(off)`` is omitted), explicit ``air.fma`` /
+        ``air.fast_fma`` / ``llvm.fma``, and fast transcendental intrinsics (``air.fast_exp``,
+        ``air.fast_log``, trig/pow/sqrt/erf stems),
+      - Source ``#pragma clang fp ...`` (including multi-clause) and ``#pragma STDC FP_CONTRACT``
+        directives when ``msl_source`` is supplied, distinguishing unguarded contraction/reassoc
+        from ineffective opt-out pragmas (``contraction_pragma_ineffective`` /
+        ``reassoc_pragma_ineffective``).
+
+    Fails cleanly to ``AirPrecisionMetadata(available=False)`` on empty/corrupt archives.
+    """
+    source_pragmas = _extract_msl_fp_pragmas(msl_source)
+    bcs = _extract_metallib_bitcodes(arch_bytes)
+    if not bcs:
+        return AirPrecisionMetadata(available=False, source_pragmas=source_pragmas)
+
+    air_compile_flags: set[str] = set()
+    fn_fp_attrs: dict[str, str] = {}
+    fmf_union = 0
+    binop_fmf_union = 0
+    call_fmf_union = 0
+    fp_flagged_ops = 0
+    fp_contract_ops = 0
+    fp_reassoc_ops = 0
+    binop_flagged_ops = 0
+    binop_contract_ops = 0
+    binop_reassoc_ops = 0
+    call_flagged_ops = 0
+    call_contract_ops = 0
+    call_reassoc_ops = 0
+    has_implicit_fmuladd = False
+    has_explicit_fma = False
+    has_fast_transcendental = False
+    parsed_any = False
+
+    for bc in bcs:
+        try:
+            info = _scan_air_bitcode(bc)
+        except Exception:
+            return AirPrecisionMetadata(available=False, source_pragmas=source_pragmas)
+        parsed_any = True
+        air_compile_flags.update(info["air_compile_flags"])
+        for ak, av in info["fn_fp_attrs"].items():
+            if fn_fp_attrs.get(ak) != "true":
+                fn_fp_attrs[ak] = av
+        fmf_union |= int(info["fmf_union"])
+        binop_fmf_union |= int(info["binop_fmf_union"])
+        call_fmf_union |= int(info["call_fmf_union"])
+        fp_flagged_ops += int(info["fp_flagged_ops"])
+        fp_contract_ops += int(info["fp_contract_ops"])
+        fp_reassoc_ops += int(info["fp_reassoc_ops"])
+        binop_flagged_ops += int(info["binop_flagged_ops"])
+        binop_contract_ops += int(info["binop_contract_ops"])
+        binop_reassoc_ops += int(info["binop_reassoc_ops"])
+        call_flagged_ops += int(info["call_flagged_ops"])
+        call_contract_ops += int(info["call_contract_ops"])
+        call_reassoc_ops += int(info["call_reassoc_ops"])
+        has_implicit_fmuladd = has_implicit_fmuladd or bool(info["has_implicit_fmuladd"])
+        has_explicit_fma = has_explicit_fma or bool(info["has_explicit_fma"])
+        has_fast_transcendental = has_fast_transcendental or bool(info["has_fast_transcendental"])
+
+    if not parsed_any:
+        return AirPrecisionMetadata(available=False, source_pragmas=source_pragmas)
+
+    fast_math_enabled: bool | None = None
+    if "air.compile.fast_math_enable" in air_compile_flags:
+        fast_math_enabled = True
+    elif "air.compile.fast_math_disable" in air_compile_flags:
+        fast_math_enabled = False
+
+    denorms_disabled: bool | None = (
+        True if "air.compile.denorms_disable" in air_compile_flags else None
+    )
+
+    fp_no_nans = bool((fmf_union & _LLVM_FMF_NO_NANS) or fn_fp_attrs.get("no-nans-fp-math") == "true")
+    fp_no_infs = bool((fmf_union & _LLVM_FMF_NO_INFS) or fn_fp_attrs.get("no-infs-fp-math") == "true")
+    fp_no_signed_zeros = bool(
+        (fmf_union & _LLVM_FMF_NO_SIGNED_ZEROS) or fn_fp_attrs.get("no-signed-zeros-fp-math") == "true"
+    )
+    fp_allow_reciprocal = bool(fmf_union & _LLVM_FMF_ALLOW_RECIPROCAL)
+    fp_approx_func = bool(
+        (fmf_union & _LLVM_FMF_APPROX_FUNC) or fn_fp_attrs.get("approx-func-fp-math") == "true"
+    )
+    fp_unsafe_algebra = bool(
+        (fmf_union & _LLVM_FMF_UNSAFE_ALGEBRA) or fn_fp_attrs.get("unsafe-fp-math") == "true"
+    )
+    fp_contract_allowed = bool((fmf_union & _LLVM_FMF_ALLOW_CONTRACT) or has_implicit_fmuladd)
+    fp_reassociate_allowed = bool(fmf_union & _LLVM_FMF_ALLOW_REASSOC)
+
+    if fast_math_enabled is True or (fp_no_nans and fp_no_infs):
+        compiled_math_mode = "fast"
+    elif fp_unsafe_algebra or (fp_no_signed_zeros and fp_approx_func):
+        compiled_math_mode = "relaxed"
+    elif fast_math_enabled is False:
+        compiled_math_mode = "safe"
+    else:
+        compiled_math_mode = "safe" if not (fmf_union & 0xFF) else "unknown"
+
+    flags: list[str] = [f"math:{compiled_math_mode}"]
+    if fmf_union & _LLVM_FMF_ALLOW_CONTRACT:
+        flags.append("contract")
+    if has_implicit_fmuladd:
+        flags.append("fmuladd")
+    if fp_reassociate_allowed:
+        flags.append("reassoc")
+    if fp_no_nans:
+        flags.append("nnan")
+    if fp_no_infs:
+        flags.append("ninf")
+    if fp_no_signed_zeros:
+        flags.append("nsz")
+    if fp_allow_reciprocal:
+        flags.append("arcp")
+    if fp_approx_func:
+        flags.append("afn")
+    if has_fast_transcendental:
+        flags.append("fast_transcendental")
+    if has_explicit_fma:
+        flags.append("explicit_fma")
+    if denorms_disabled:
+        flags.append("denorms_disable")
+
+    opt_in_contract = any(
+        p in ("contract(on)", "contract(fast)", "stdc_fp_contract(on)")
+        for p in source_pragmas
+    )
+    opt_out_contract = any(
+        p in ("contract(off)", "stdc_fp_contract(off)")
+        for p in source_pragmas
+    )
+    opt_in_reassoc = "reassociate(on)" in source_pragmas
+    opt_out_reassoc = "reassociate(off)" in source_pragmas
+
+    user_binop_contract = bool((binop_fmf_union & _LLVM_FMF_ALLOW_CONTRACT) or has_implicit_fmuladd)
+    user_binop_reassoc = bool(binop_fmf_union & _LLVM_FMF_ALLOW_REASSOC)
+    stdlib_call_contract = bool(call_fmf_union & _LLVM_FMF_ALLOW_CONTRACT)
+    stdlib_call_reassoc = bool(call_fmf_union & _LLVM_FMF_ALLOW_REASSOC)
+
+    user_binop_ineffective = False
+    stdlib_call_retained = False
+    if fp_contract_allowed:
+        if opt_out_contract:
+            if user_binop_contract:
+                flags.append("contraction_pragma_ineffective")
+                user_binop_ineffective = True
+            if stdlib_call_contract:
+                stdlib_call_retained = True
+        elif not opt_in_contract:
+            flags.append("unguarded_contraction")
+    if fp_reassociate_allowed:
+        if opt_out_reassoc:
+            if user_binop_reassoc:
+                flags.append("reassoc_pragma_ineffective")
+                user_binop_ineffective = True
+            if stdlib_call_reassoc:
+                stdlib_call_retained = True
+        elif not opt_in_reassoc:
+            flags.append("unguarded_reassoc")
+    if user_binop_ineffective:
+        flags.append("user_binop_pragma_ineffective")
+    if stdlib_call_retained:
+        flags.append("stdlib_call_fmf_retained")
+
+    hints: list[str] = []
+    if compiled_math_mode == "safe" and has_implicit_fmuladd and not opt_out_contract:
+        flags.append("safe_mode_implicit_fmuladd")
+        hints.append(
+            "MTLMathModeSafe still emits implicit llvm.fmuladd without #pragma clang fp contract(off); "
+            "add #pragma clang fp contract(off) for strict IEEE-754 non-contracted rounding."
+        )
+
+    if (
+        compiled_math_mode == "safe"
+        and not fp_contract_allowed
+        and not fp_reassociate_allowed
+        and not has_fast_transcendental
+    ):
+        flags.append("strict_ieee")
+
+    return AirPrecisionMetadata(
+        available=True,
+        compiled_math_mode=compiled_math_mode,
+        fast_math_enabled=fast_math_enabled,
+        denorms_disabled=denorms_disabled,
+        fp_contract_allowed=fp_contract_allowed,
+        fp_reassociate_allowed=fp_reassociate_allowed,
+        fp_no_nans=fp_no_nans,
+        fp_no_infs=fp_no_infs,
+        fp_no_signed_zeros=fp_no_signed_zeros,
+        fp_allow_reciprocal=fp_allow_reciprocal,
+        fp_approx_func=fp_approx_func,
+        fp_unsafe_algebra=fp_unsafe_algebra,
+        has_implicit_fmuladd=has_implicit_fmuladd,
+        has_explicit_fma=has_explicit_fma,
+        has_fast_transcendental=has_fast_transcendental,
+        fmf_mask=fmf_union,
+        binop_fmf_mask=binop_fmf_union,
+        call_fmf_mask=call_fmf_union,
+        fp_contract_ops=fp_contract_ops,
+        fp_reassoc_ops=fp_reassoc_ops,
+        fp_flagged_ops=fp_flagged_ops,
+        binop_contract_ops=binop_contract_ops,
+        binop_reassoc_ops=binop_reassoc_ops,
+        binop_flagged_ops=binop_flagged_ops,
+        call_contract_ops=call_contract_ops,
+        call_reassoc_ops=call_reassoc_ops,
+        call_flagged_ops=call_flagged_ops,
+        source_pragmas=source_pragmas,
+        flags=tuple(flags),
+        hints=tuple(hints),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Standalone MSL Harness Builder (Dual-Check: device + constant)
 # ---------------------------------------------------------------------------
 
@@ -1170,8 +1984,9 @@ def compile_and_inspect_msl(
     math_mode: str = "fast",
     const_msl_source: str | None = None,
     hot_path: str = "",
+    is_hot_path: bool = True,
 ) -> KernelAuditResult:
-    """Compile raw standalone MSL, parse Mach-O Field-14 spill bytes, and optionally run constant-buffer check."""
+    """Compile raw standalone MSL, parse Mach-O Field-14 spill & AIR precision flags, and optionally check constant-buffer binding."""
     bridge = _get_bridge()
     eff_key = key or f"{module}::{func_name}"
     eff_label = label or func_name
@@ -1192,6 +2007,8 @@ def compile_and_inspect_msl(
             const_device_violation=False,
             compile_error="Metal 4 language features require a Metal 4 capable host (macOS 26+)",
             hot_path=hot_path,
+            is_hot_path=is_hot_path,
+            math_mode=math_mode,
         )
     lang_ver = _MTL_LANG_VERSION_4_0 if needs_m4 else None
 
@@ -1212,9 +2029,12 @@ def compile_and_inspect_msl(
             const_device_violation=False,
             compile_error=_extract_concise_error(str(comp.get("error", ""))),
             hot_path=hot_path,
+            is_hot_path=is_hot_path,
+            math_mode=math_mode,
         )
 
     meta = parse_agx_binary_metadata(comp["archive_bytes"])
+    precision = parse_air_precision_metadata(comp["archive_bytes"], msl_source=msl_source)
     if meta.stack_spill_bytes is None:
         return KernelAuditResult(
             key=eff_key,
@@ -1231,6 +2051,11 @@ def compile_and_inspect_msl(
             const_device_violation=False,
             compile_error="AGX Mach-O __GPU_METADATA,__compute section missing or corrupt in serialized archive",
             hot_path=hot_path,
+            is_hot_path=is_hot_path,
+            math_mode=math_mode,
+            compiled_math_mode=precision.compiled_math_mode if precision.available else None,
+            precision_flags=precision.flags,
+            precision_audit=precision,
         )
 
     const_violation = False
@@ -1260,6 +2085,11 @@ def compile_and_inspect_msl(
         const_device_violation=const_violation,
         const_device_error=const_err,
         hot_path=hot_path,
+        is_hot_path=is_hot_path,
+        math_mode=math_mode,
+        compiled_math_mode=precision.compiled_math_mode if precision.available else None,
+        precision_flags=precision.flags,
+        precision_audit=precision,
     )
 
 
@@ -1285,6 +2115,8 @@ def audit_kernel_spec(
             const_device_violation=False,
             compile_error=spec.capture_error,
             hot_path=spec.hot_path,
+            is_hot_path=spec.is_hot_path,
+            math_mode=spec.math_mode,
         )
 
     info = host_info or detect_host_metal_info()
@@ -1304,6 +2136,8 @@ def audit_kernel_spec(
             const_device_violation=False,
             skip_reason=f"requires_{spec.min_gpu_generation} (host={info.gpu_generation})",
             hot_path=spec.hot_path,
+            is_hot_path=spec.is_hot_path,
+            math_mode=spec.math_mode,
         )
     if spec.requires_metal4 and not info.supports_metal4:
         return KernelAuditResult(
@@ -1321,6 +2155,8 @@ def audit_kernel_spec(
             const_device_violation=False,
             skip_reason="requires_metal4",
             hot_path=spec.hot_path,
+            is_hot_path=spec.is_hot_path,
+            math_mode=spec.math_mode,
         )
 
     fn = spec.func_name or re.sub(r"[^A-Za-z0-9_]", "_", spec.label)
@@ -1374,6 +2210,7 @@ def audit_kernel_spec(
         math_mode=spec.math_mode,
         const_msl_source=msl_const,
         hot_path=spec.hot_path,
+        is_hot_path=spec.is_hot_path,
     )
 
 
@@ -1403,22 +2240,81 @@ def audit_kernel_specs(
 
 
 # ---------------------------------------------------------------------------
-# Static AST Module Coverage Discovery
+# Static AST Module & Function-Level Builder Coverage Discovery
 # ---------------------------------------------------------------------------
 
-def discover_metal_kernel_modules(
+_COLLECTOR_AST_CACHE: tuple[tuple[int, int], dict[str, tuple[frozenset[str], bool]]] | None = None
+
+
+def _analyze_python_metal_kernel_ast(py_path: Path) -> tuple[tuple[str, ...], dict[str, set[str]]]:
+    """AST-scan one Python file for all ``*.metal_kernel`` / ``metal_kernel`` builders and intra-module calls."""
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    builders: set[str] = set()
+    call_graph: dict[str, set[str]] = {}
+
+    def _visit(node: ast.AST, scope: list[str], top_callable: str | None) -> None:
+        cur_scope = scope
+        cur_top = top_callable
+        if isinstance(node, ast.ClassDef):
+            cur_scope = scope + [node.name]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            cur_scope = scope + [node.name]
+            if cur_top is None:
+                cur_top = ".".join(cur_scope)
+        owner = cur_top if cur_top is not None else "<module>"
+        if isinstance(node, ast.Call):
+            callee: str | None = None
+            if isinstance(node.func, ast.Attribute):
+                callee = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                callee = node.func.id
+            if callee == "metal_kernel":
+                builders.add(owner)
+            elif callee is not None:
+                call_graph.setdefault(owner, set()).add(callee)
+        for child in ast.iter_child_nodes(node):
+            _visit(child, cur_scope, cur_top)
+
+    _visit(tree, [], None)
+    return tuple(sorted(builders)), call_graph
+
+
+def _get_collector_ast_refs() -> dict[str, tuple[frozenset[str], bool]]:
+    """Parse ``spill_guard.py`` AST to extract symbols referenced by each ``_collect_*`` function."""
+    global _COLLECTOR_AST_CACHE
+    sg_path = Path(__file__).resolve()
+    st = sg_path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    if _COLLECTOR_AST_CACHE is not None and _COLLECTOR_AST_CACHE[0] == sig:
+        return _COLLECTOR_AST_CACHE[1]
+
+    tree = ast.parse(sg_path.read_text(encoding="utf-8"), filename=str(sg_path))
+    out: dict[str, tuple[frozenset[str], bool]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_collect_"):
+            refs: set[str] = set()
+            cap_import = False
+            for child in ast.walk(node):
+                if isinstance(child, ast.Attribute):
+                    refs.add(child.attr)
+                elif isinstance(child, ast.Name):
+                    refs.add(child.id)
+                    if child.id == "_capture_module_import_kernels":
+                        cap_import = True
+            out[node.name] = (frozenset(refs), cap_import)
+    _COLLECTOR_AST_CACHE = (sig, out)
+    return out
+
+
+def _scan_metal_kernel_builders_with_graphs(
     repo_root: Path,
     packages: Sequence[str] | None = None,
-) -> dict[str, str]:
-    """AST-scan ``packages/*/src/**/*.py`` for modules calling ``*.metal_kernel(...)``.
-
-    Returns mapping ``{importable_module_name: package_dir_name}``.
-    """
+) -> dict[str, tuple[str, tuple[str, ...], dict[str, set[str]]]]:
     pkgs_root = Path(repo_root) / "packages"
     if not pkgs_root.is_dir():
         return {}
     pkg_filter = set(packages) if packages else None
-    found: dict[str, str] = {}
+    found: dict[str, tuple[str, tuple[str, ...], dict[str, set[str]]]] = {}
 
     for pkg_dir in sorted(pkgs_root.iterdir()):
         if not pkg_dir.is_dir():
@@ -1437,29 +2333,105 @@ def discover_metal_kernel_modules(
             mod_name = ".".join(mod_parts)
             if mod_name == "fast_shared.spill_guard":
                 continue
-            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-            has_call = any(
-                isinstance(node, ast.Call)
-                and (
-                    (isinstance(node.func, ast.Attribute) and node.func.attr == "metal_kernel")
-                    or (isinstance(node.func, ast.Name) and node.func.id == "metal_kernel")
-                )
-                for node in ast.walk(tree)
-            )
-            if has_call:
-                found[mod_name] = pkg_name
+            builders, call_graph = _analyze_python_metal_kernel_ast(py_path)
+            if builders:
+                found[mod_name] = (pkg_name, builders, call_graph)
     return found
+
+
+def discover_metal_kernel_builders(
+    repo_root: Path,
+    packages: Sequence[str] | None = None,
+) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """AST-scan ``packages/*/src/**/*.py`` for every ``*.metal_kernel(...)`` builder function.
+
+    Returns mapping ``{importable_module_name: (package_dir_name, sorted_builder_names)}``.
+    """
+    scanned = _scan_metal_kernel_builders_with_graphs(repo_root, packages=packages)
+    return {mod: (pkg, builders) for mod, (pkg, builders, _cg) in scanned.items()}
+
+
+def discover_metal_kernel_modules(
+    repo_root: Path,
+    packages: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """AST-scan ``packages/*/src/**/*.py`` for modules calling ``*.metal_kernel(...)``.
+
+    Returns mapping ``{importable_module_name: package_dir_name}``.
+    """
+    builders = discover_metal_kernel_builders(repo_root, packages=packages)
+    return {mod: pkg for mod, (pkg, _b) in builders.items()}
+
+
+def _expand_vpack_submodules(reg: set[str]) -> None:
+    if "fast_search.vpack" in reg:
+        reg.update(
+            f"fast_search.codecs.{codec}"
+            for codec in ("e8", "e8_metal", "grouped9", "gw1b", "l5", "packed10", "pq4d")
+        )
+        reg.add("fast_search.backends.ivf_metal")
 
 
 def check_registry_coverage(
     repo_root: Path,
     packages: Sequence[str] | None = None,
     registered_modules: Mapping[str, Any] | Sequence[str] | None = None,
+    *,
+    check_builders: bool = True,
 ) -> list[str]:
-    """Return sorted list of ``metal_kernel`` modules missing from the spill-guard registry."""
-    discovered = discover_metal_kernel_modules(repo_root, packages=packages)
-    reg = set(MODULE_COLLECTORS.keys() if registered_modules is None else registered_modules)
-    return sorted(m for m in discovered if m not in reg)
+    """Return sorted list of ``metal_kernel`` modules and builder functions missing from ``spill_guard``.
+
+    Unregistered modules are reported as ``"<module>"``. For registered modules (when
+    ``check_builders=True`` and ``registered_modules`` maps to ``MODULE_COLLECTORS``), every
+    AST-discovered ``metal_kernel`` builder function not reachable from its collector's AST is
+    reported as ``"<module>:<builder>"``.
+    """
+    scanned = _scan_metal_kernel_builders_with_graphs(repo_root, packages=packages)
+    use_default_collectors = registered_modules is None
+    reg = set(MODULE_COLLECTORS.keys() if use_default_collectors else registered_modules)
+    _expand_vpack_submodules(reg)
+
+    missing: list[str] = []
+    mod_to_collector: dict[str, str] = {}
+    if check_builders and use_default_collectors:
+        for mod_name, (_pkg, col_fn) in MODULE_COLLECTORS.items():
+            mod_to_collector[mod_name] = col_fn.__name__
+        if "fast_search.vpack" in mod_to_collector:
+            vp_col = mod_to_collector["fast_search.vpack"]
+            for codec in ("e8", "e8_metal", "grouped9", "gw1b", "l5", "packed10", "pq4d"):
+                mod_to_collector[f"fast_search.codecs.{codec}"] = vp_col
+            mod_to_collector["fast_search.backends.ivf_metal"] = vp_col
+        collector_refs = _get_collector_ast_refs()
+    else:
+        collector_refs = {}
+
+    for mod_name in sorted(scanned.keys()):
+        if mod_name not in reg:
+            missing.append(mod_name)
+            continue
+        if not (check_builders and use_default_collectors):
+            continue
+        _pkg, builders, call_graph = scanned[mod_name]
+        col_name = mod_to_collector.get(mod_name)
+        if col_name is None:
+            continue
+        refs, cap_import = collector_refs.get(col_name, (frozenset(), False))
+        seeds = set(refs)
+        if cap_import:
+            seeds.add("<module>")
+        visited = set(seeds)
+        q: deque[str] = deque(seeds)
+        while q:
+            cur = q.popleft()
+            for nxt in call_graph.get(cur, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+        for bname in builders:
+            leaf = bname.split(".")[-1]
+            if bname not in visited and leaf not in visited:
+                missing.append(f"{mod_name}:{bname}")
+    return sorted(missing)
 
 
 # ---------------------------------------------------------------------------
@@ -1804,12 +2776,19 @@ class _CollectorCtx:
         self._seen_keys.add(spec.key)
         self.specs.append(spec)
 
+    @staticmethod
+    def _normalize_hot_path(hot_path: str | bool, is_hot_path: bool | None) -> tuple[str, bool]:
+        if isinstance(hot_path, bool):
+            return ("", hot_path if is_hot_path is None else bool(is_hot_path))
+        return (str(hot_path), True if is_hot_path is None else bool(is_hot_path))
+
     def add_captured(
         self,
         label: str,
         rec: Mapping[str, Any],
         *,
-        hot_path: str = "",
+        hot_path: str | bool = "",
+        is_hot_path: bool | None = None,
         t_metal: str = "bfloat16_t",
         template_defs: Mapping[str, str] | None = None,
         buf_overrides: Mapping[str, str] | None = None,
@@ -1817,6 +2796,7 @@ class _CollectorCtx:
         requires_metal4: bool = False,
         check_const_device: bool = True,
     ) -> None:
+        hp_str, hp_flag = self._normalize_hot_path(hot_path, is_hot_path)
         key = f"{self.module}::{label}"
         self._append_spec(
             KernelAuditSpec(
@@ -1836,7 +2816,8 @@ class _CollectorCtx:
                 min_gpu_generation=min_gpu_generation,
                 requires_metal4=requires_metal4,
                 check_const_device=check_const_device,
-                hot_path=hot_path,
+                hot_path=hp_str,
+                is_hot_path=hp_flag,
             )
         )
 
@@ -1846,7 +2827,8 @@ class _CollectorCtx:
         mod: Any,
         fn_call: Callable[[], Any],
         *,
-        hot_path: str = "",
+        hot_path: str | bool = "",
+        is_hot_path: bool | None = None,
         t_metal: str = "bfloat16_t",
         template_defs: Mapping[str, str] | None = None,
         buf_overrides: Mapping[str, str] | None = None,
@@ -1857,6 +2839,7 @@ class _CollectorCtx:
         pick_index: int = -1,
         expected_name: str | None = None,
     ) -> None:
+        hp_str, hp_flag = self._normalize_hot_path(hot_path, is_hot_path)
         saved = _snapshot_and_clear_module_caches(mod)
         try:
             recs = _capture_kernels(fn_call, stop_after=stop_after)
@@ -1875,7 +2858,8 @@ class _CollectorCtx:
             self.add_captured(
                 label,
                 chosen,
-                hot_path=hot_path,
+                hot_path=hp_str,
+                is_hot_path=hp_flag,
                 t_metal=t_metal,
                 template_defs=template_defs,
                 buf_overrides=buf_overrides,
@@ -1890,7 +2874,8 @@ class _CollectorCtx:
                     package=self.package,
                     module=self.module,
                     label=label,
-                    hot_path=hot_path,
+                    hot_path=hp_str,
+                    is_hot_path=hp_flag,
                     capture_error=f"capture error: {exc}",
                 )
             )
@@ -1903,7 +2888,8 @@ class _CollectorCtx:
         fn_call: Callable[[], Any],
         *,
         prefix: str = "",
-        hot_path: str = "",
+        hot_path: str | bool = "",
+        is_hot_path: bool | None = None,
         t_metal: str = "bfloat16_t",
         template_defs: Mapping[str, str] | None = None,
         buf_overrides: Mapping[str, str] | None = None,
@@ -1913,6 +2899,7 @@ class _CollectorCtx:
         stop_after: int | None = None,
         per_name_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
+        hp_str, hp_flag = self._normalize_hot_path(hot_path, is_hot_path)
         saved = _snapshot_and_clear_module_caches(mod)
         try:
             recs = _capture_kernels(fn_call, stop_after=stop_after)
@@ -1932,7 +2919,8 @@ class _CollectorCtx:
                 self.add_captured(
                     lbl,
                     rec,
-                    hot_path=str(extra.get("hot_path", hot_path)),
+                    hot_path=extra.get("hot_path", hp_str),
+                    is_hot_path=extra.get("is_hot_path", hp_flag),
                     t_metal=str(extra.get("t_metal", t_metal)),
                     template_defs=eff_td,
                     buf_overrides=eff_ov,
@@ -1947,7 +2935,8 @@ class _CollectorCtx:
                     package=self.package,
                     module=self.module,
                     label=f"{prefix}capture",
-                    hot_path=hot_path,
+                    hot_path=hp_str,
+                    is_hot_path=hp_flag,
                     capture_error=f"capture error: {exc}",
                 )
             )
@@ -1999,6 +2988,24 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
                 hot_path="L5 MoE sparse grouped integer-LUT (fs-82ev)",
                 t_metal="bfloat16_t",
             )
+            ctx.capture_one(
+                f"l5_sparse_grp_lut_bt{bt}_r{r}_dg1_scat_bf16",
+                lm,
+                lambda bt=bt, r=r: lm._get_l5_sparse_grouped_lut_kernel(
+                    bt, r, True, True, True, dual_grid=True, use_out_scatter=True
+                ),
+                hot_path="L5 MoE sparse grouped integer-LUT epilogue scatter (fs-l55r)",
+                t_metal="bfloat16_t",
+            )
+    ctx.capture_one(
+        "l5_sparse_grp_reg_bt4_r4_dg1_scat_f32",
+        lm,
+        lambda: lm._get_l5_sparse_grouped_kernel(
+            4, 4, 8, 2, True, True, True, dual_grid=True, use_out_scatter=True
+        ),
+        hot_path="L5 MoE sparse grouped reg FP32 epilogue scatter (fs-l55r)",
+        t_metal="float",
+    )
     for r, kl, rn, dt, tname in (
         (3, 8, 2, "bf16", "bfloat16_t"),
         (4, 8, 2, "fp16", "half"),
@@ -2036,6 +3043,16 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
                 hot_path="L5 M=2..4 R4/R5 BF16 MT-LUT (fs-3gia)",
                 t_metal="bfloat16_t",
             )
+    for bm, r, rn in ((2, 4, 2), (4, 4, 2), (4, 5, 1), (4, 5, 2), (8, 4, 2), (8, 5, 1), (8, 5, 2)):
+        ctx.capture_one(
+            f"l5_bsep_mt_bm{bm}_r{r}_rn{rn}_dg1_bf16",
+            lm,
+            lambda bm=bm, r=r, rn=rn: lm._get_l5_b_sep_mt_kernel(
+                bm=bm, box_bits=r, k_lanes=8, rn=rn, tg_simds=4, symmetric=True, use_subgain=True, dual_grid=True
+            ),
+            hot_path="L5 M=2..8 B_sep multi-token decode (fs-gzap)",
+            t_metal="bfloat16_t",
+        )
     for mk in ("dense", "grouped"):
         for bm in (16, 32):
             for r in (4, 5):
@@ -2048,6 +3065,17 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
                     hot_path="L5 Prefill / B>=5 MMA",
                     t_metal="bfloat16_t",
                 )
+    for bm in (16, 32):
+        for r in (4, 5):
+            ctx.capture_one(
+                f"l5_mma_grouped_bm{bm}_r{r}_dg1_scat_bf16",
+                lm,
+                lambda bm=bm, r=r: lm._get_l5_mma_kernel(
+                    "grouped", bm, 64, r, True, True, mx.bfloat16, True, dual_grid=True, use_out_scatter=True
+                ),
+                hot_path="L5 MoE MMA grouped epilogue scatter (fs-l55r)",
+                t_metal="bfloat16_t",
+            )
     for em in ("fast", "accurate"):
         for r in (4, 5):
             ctx.capture_one(
@@ -2056,7 +3084,8 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
                 lambda em=em, r=r: lm._get_l5_fused_enc_kernel(
                     encoder_mode=em, box_bits=r, apply_fwht64=True, use_subgain=True, dual_grid=True
                 ),
-                hot_path="L5 GPU weight packager",
+                hot_path="L5 GPU weight packager (offline)",
+                is_hot_path=False,
                 t_metal="float",
                 buf_overrides={
                     "w": "const device float*",
@@ -2088,6 +3117,30 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
         min_gpu_generation="apple10",
         requires_metal4=True,
     )
+    for bm, wm in ((16, 1), (32, 2), (64, 2)):
+        ctx.capture_one(
+            f"l5_naxtile_grp_bm{bm}_r4_dg1_scat_bf16",
+            lm,
+            lambda bm=bm, wm=wm: lm._get_l5_naxtile_kernel(
+                mode_kind="grouped",
+                bm=bm,
+                bn=64,
+                wm=wm,
+                wn=2,
+                sk=32,
+                box_bits=4,
+                symmetric=True,
+                use_subgain=True,
+                dtype=mx.bfloat16,
+                use_explicit_lhs=True,
+                dual_grid=True,
+                use_out_scatter=True,
+            ),
+            hot_path="L5 Apple10 NAXTile grouped epilogue scatter (fs-l55r)",
+            t_metal="bfloat16_t",
+            min_gpu_generation="apple10",
+            requires_metal4=True,
+        )
 
 
 def _collect_fast_shared_l5_d8(ctx: _CollectorCtx) -> None:
@@ -2117,6 +3170,41 @@ def _collect_fast_shared_l5_d8(ctx: _CollectorCtx) -> None:
                 hot_path="L5-D8 M>=2 tiled MMA",
                 t_metal="bfloat16_t",
             )
+        ctx.capture_one(
+            f"l5_d8_{bpw}bpw_mt_lut_bm4_bf16",
+            d8,
+            lambda bpw=bpw: d8._get_l5_d8_mt_lut_kernel(bpw, 4),
+            hot_path="L5-D8 M=2..4 MT-LUT",
+            t_metal="bfloat16_t",
+        )
+        ctx.capture_one(
+            f"l5_d8_{bpw}bpw_naxtile_bm64_bf16",
+            d8,
+            lambda bpw=bpw: d8._get_l5_d8_naxtile_kernel(
+                bpw=bpw, bm=64, bn=64, wm=2, wn=2, sk=16, dtype=mx.bfloat16
+            ),
+            hot_path="L5-D8 Apple10 NAXTile",
+            t_metal="bfloat16_t",
+            min_gpu_generation="apple10",
+            requires_metal4=True,
+        )
+        ctx.capture_one(
+            f"l5_d8_enc_{bpw}bpw_fast_fwht128",
+            d8,
+            lambda bpw=bpw: d8._get_l5_d8_enc_kernel(
+                bpw=bpw, encoder_mode="fast", fwht_mode="fwht128", enable_coarse_bit=False, num_sg=4
+            ),
+            hot_path="L5-D8 offline GPU encoder",
+            is_hot_path=False,
+            t_metal="float",
+            buf_overrides={
+                "w_in": "const device float*",
+                "alpha_grid": "const device float*",
+                "params": "const device uint*",
+                "fused_out": "device uint*",
+                "stats": "device float*",
+            },
+        )
 
 
 def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
@@ -2149,6 +3237,20 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
         e8,
         lambda: e8._get_tile_builder_kernel(256),
         hot_path="E8 MoE sorted tile builder",
+        t_metal="uint",
+    )
+    ctx.capture_one(
+        "e8_tile_builder_count_mt",
+        e8,
+        lambda: e8._get_tile_builder_count_mt_kernel(),
+        hot_path="E8 MoE multi-TG sorted tile builder Pass 1 (fs-l55r)",
+        t_metal="uint",
+    )
+    ctx.capture_one(
+        "e8_tile_builder_emit_mt",
+        e8,
+        lambda: e8._get_tile_builder_emit_mt_kernel(),
+        hot_path="E8 MoE multi-TG sorted tile builder Pass 2 (fs-l55r)",
         t_metal="uint",
     )
     ctx.capture_one(
@@ -2192,7 +3294,42 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
                 t_metal="bfloat16_t",
                 buf_overrides=e8_ov,
             )
+    for bt in (2, 4):
+        ctx.capture_one(
+            f"e8_dense_reg_bt{bt}_3b_bf16",
+            e8,
+            lambda bt=bt: e8._get_sparse_grouped_kernel(bt, 3, 16, True, False, mode_kind="dense"),
+            hot_path="E8 dense Apple9 reg bypass (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+        )
+    for bits, cl in ((3, False), (2, True)):
+        ctx.capture_one(
+            f"e8_sparse_grp_bt4_{bits}b_cl{int(cl)}_scat_bf16",
+            e8,
+            lambda bits=bits, cl=cl: e8._get_sparse_grouped_kernel(
+                4,
+                bits,
+                8,
+                True,
+                True,
+                cl1152=cl,
+                compand_mode="wc1_c" if (bits == 2 and cl) else "none",
+                use_out_scatter=True,
+            ),
+            hot_path="E8 MoE sparse grouped epilogue scatter (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+        )
     for bm in (16, 32):
+        ctx.capture_one(
+            f"e8_dense_mma_bm{bm}_3b_bf16",
+            e8,
+            lambda bm=bm: e8._get_mma_grouped_kernel(bm, 64, 3, True, mx.bfloat16, False, mode_kind="dense"),
+            hot_path="E8 dense Apple9 MMA bypass (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+        )
         for bits, cl in ((3, False), (2, True)):
             ctx.capture_one(
                 f"e8_mma_grp_bm{bm}_{bits}b_cl{int(cl)}_bf16",
@@ -2201,6 +3338,16 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
                     bm, 64, bits, True, mx.bfloat16, True, cl1152=cl
                 ),
                 hot_path="E8 MoE MMA prefill",
+                t_metal="bfloat16_t",
+                buf_overrides=e8_ov,
+            )
+            ctx.capture_one(
+                f"e8_mma_grp_bm{bm}_{bits}b_cl{int(cl)}_scat_bf16",
+                e8,
+                lambda bm=bm, bits=bits, cl=cl: e8._get_mma_grouped_kernel(
+                    bm, 64, bits, True, mx.bfloat16, True, cl1152=cl, use_out_scatter=True
+                ),
+                hot_path="E8 MoE MMA grouped epilogue scatter (fs-l55r)",
                 t_metal="bfloat16_t",
                 buf_overrides=e8_ov,
             )
@@ -2225,6 +3372,29 @@ def _collect_fast_shared_e8_lattice(ctx: _CollectorCtx) -> None:
         min_gpu_generation="apple10",
         requires_metal4=True,
     )
+    for bm, wm in ((16, 1), (32, 2), (64, 2)):
+        ctx.capture_one(
+            f"e8_naxtile_grp_bm{bm}_3b_scat_bf16",
+            e8,
+            lambda bm=bm, wm=wm: e8._get_e8_naxtile_kernel(
+                mode_kind="grouped",
+                bm=bm,
+                bn=64,
+                wm=wm,
+                wn=2,
+                sk=32,
+                bits=3,
+                symmetric=True,
+                dtype=mx.bfloat16,
+                use_explicit_lhs=True,
+                use_out_scatter=True,
+            ),
+            hot_path="E8 Apple10 NAXTile grouped epilogue scatter (fs-l55r)",
+            t_metal="bfloat16_t",
+            buf_overrides=e8_ov,
+            min_gpu_generation="apple10",
+            requires_metal4=True,
+        )
 
 
 def _collect_fast_shared_kv_decode_metal(ctx: _CollectorCtx) -> None:
@@ -2413,12 +3583,39 @@ def _collect_fast_shared_gdn_kernels(ctx: _CollectorCtx) -> None:
         buf_overrides=gdn_ov,
     )
     ctx.capture_one(
+        "gdn_tree_wy_prep",
+        gdn,
+        lambda: gdn._get_gdn_tree_wy_prep_kernel(has_ring=False),
+        hot_path="GDN speculative tree WY prep",
+        t_metal="bfloat16_t",
+        template_defs={**gdn_tdefs, "MAX_N": "16"},
+        buf_overrides={
+            **gdn_ov,
+            "parent_ids": "const device int*",
+            "N_arr": "const device int*",
+        },
+    )
+    ctx.capture_one(
         "gdn_tree_wy_verify_dense",
         gdn,
         lambda: gdn._get_gdn_tree_wy_verify_kernel(state="dense", has_state=True, has_ring=False),
         hot_path="GDN speculative tree WY verify",
         t_metal="bfloat16_t",
         template_defs={**gdn_tdefs, "MAX_N": "16"},
+        buf_overrides={
+            **gdn_ov,
+            "parent_ids": "const device int*",
+            "N_arr": "const device int*",
+            "v_tilde": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "gdn_tree_wy_verify_small8_dense",
+        gdn,
+        lambda: gdn._get_gdn_tree_wy_verify_small8_kernel(state="dense", has_state=True),
+        hot_path="GDN speculative tree WY verify N<=8 small8",
+        t_metal="bfloat16_t",
+        template_defs={**gdn_tdefs, "MAX_N": "8"},
         buf_overrides={
             **gdn_ov,
             "parent_ids": "const device int*",
@@ -2809,24 +4006,149 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t"},
         buf_overrides=ks_ov,
     )
-
-
-def _collect_fast_shared_topk_metal(ctx: _CollectorCtx) -> None:
-    from fast_shared import topk_metal as tm
-
+    # D512 <= 16,384 B TG SRAM variants (fs-qmbh B)
     ctx.capture_one(
-        "hist11_fp16bin_topk_f32_1tg",
-        tm,
-        lambda: tm._build_hist11_fp16bin_topk_f32_kernel(),
-        hot_path="Hist11Exact Top-K",
-        t_metal="float",
+        "kv_sketch_d512_bf16_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_bf16_kernel(4, "th", 0.044194, 4, 8),
+        hot_path="SketchKVCacheD512 BF16 sg8 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_kvi8_th_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(4, 0.044194, 4, 8, 1),
+        hot_path="SketchKVCacheD512 kv_i8 TH sg8 qh1 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "K": "const device int8_t*", "V": "const device int8_t*"},
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_kvi8_th_sg4_qh2",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(4, 0.044194, 4, 4, 2),
+        hot_path="SketchKVCacheD512 kv_i8 TH sg4 qh2 gather (<=12352B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "K": "const device int8_t*", "V": "const device int8_t*"},
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_kvi8_batched_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(4, 0.044194, 4, 8, False),
+        hot_path="SketchKVCacheD512 B>1 kv_i8 sg8 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "K": "const device int8_t*", "V": "const device int8_t*"},
+    )
+    ctx.capture_one(
+        "kv_sketch_d512_vonly_batched_sg8",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(4, 0.044194, 128, False, 4, 8, False),
+        hot_path="SketchKVCacheD512 B>1 V-only sg8 gather (<=14400B TG)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "kv_sketch_encode_keys_defl496_notrig",
+        ks,
+        lambda: ks._build_encode_keys_defl496_notrig_gpu_kernel(),
+        hot_path="SketchKVCacheD512 Defl496 notrig key encoder",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "kv_sketch_q_prep_defl128_llama64_gqa4",
+        ks,
+        lambda: ks._build_q_composed_defl128_llama64_prep_kernel(4),
+        hot_path="SketchKVCache composed Defl128 Llama64 query prep",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
         buf_overrides={
-            "scores": "const device float*",
-            "complete": "const device int*",
-            "cfg": "const device int*",
-            "blocks": "device int*",
+            **ks_ov,
+            "q_planes": "device ulong*",
+            "q_meta": "device float*",
+            "q_ab": "device float*",
         },
     )
+    ctx.capture_one(
+        "kv_sketch_q_prep_defl240_shift_gqa4",
+        ks,
+        lambda: ks._build_q_prep_defl240_shift_kernel(4, ks.ROPE_QWEN35_D256, 2048),
+        hot_path="SketchKVCache Defl240 shift query prep",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **ks_ov,
+            "q_planes": "device ulong*",
+            "q_meta": "device float*",
+            "q_ab": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "kv_sketch_q_prep_defl496_notrig_gqa8",
+        ks,
+        lambda: ks._build_q_prep_defl496_notrig_kernel(8, 4),
+        hot_path="SketchKVCacheD512 Defl496 notrig query prep",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **ks_ov,
+            "q_planes": "device ulong*",
+            "q_meta": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "kv_sketch_score_comp_defl128_llama64_gqa4",
+        ks,
+        lambda: ks._build_score_composed_defl128_llama64_kernel(4),
+        hot_path="SketchKVCache composed Defl128 Llama64 scorer",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **ks_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+            "q_ab": "const device float*",
+        },
+    )
+    ctx.capture_one(
+        "kv_sketch_score_comp_defl240_gqa4",
+        ks,
+        lambda: ks._build_score_composed_defl240_kernel(4),
+        hot_path="SketchKVCache composed Defl240 scorer",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **ks_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+            "q_ab": "const device float*",
+        },
+    )
+
+
+def _collect_fast_search_metal_topk(ctx: _CollectorCtx) -> None:
+    from fast_search.backends import metal_topk as tm
+
+    for stable in (False, True):
+        ctx.capture_one(
+            "hist11_fp16bin_topk_f32_1tg" + ("_stable" if stable else ""),
+            tm,
+            lambda stable=stable: tm._build_hist11_fp16bin_topk_f32_kernel(stable_ties=stable),
+            hot_path="Hist11Exact Top-K",
+            t_metal="float",
+            buf_overrides={
+                "scores": "const device float*",
+                "complete": "const device int*",
+                "cfg": "const device int*",
+                "blocks": "device int*",
+            },
+        )
 
 
 def _collect_fast_shared_subspace_adapter(ctx: _CollectorCtx) -> None:
@@ -2937,6 +4259,241 @@ def _collect_fast_shared_moe_qmv_metal(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t"},
         buf_overrides=mq_ov,
     )
+    ov_st = {
+        "expert_ids": "const device uint*",
+        "params": "const device uint*",
+        "order": "device uint*",
+        "tile_meta": "device uint*",
+        "tile_count": "device uint*",
+    }
+    ov_bt4 = {
+        **mq_ov,
+        "order": "const device uint*",
+        "tile_meta": "const device uint*",
+        "tile_count": "const device uint*",
+        "n_hot_buf": "const device uint*",
+    }
+    for n_pad in (64, 256, 512, 1024):
+        ctx.capture_one(
+            f"moe_sort_tile_p{n_pad}_m9",
+            mq,
+            lambda n_pad=n_pad: mq._build_bt4_sort_tile_kernel(n_pad, mma_min=9),
+            hot_path="MoE bt4/Zipf-Split bitonic sort-tile (fs-zku3)",
+            t_metal="uint",
+            buf_overrides=ov_st,
+        )
+    for tag, k_dim, i_dim, act in (("qwen4", 2048, 512, "silu"), ("gemma4", 2816, 704, "geglu")):
+        for btag, bits in (("q4", 4), ("q3", 3), ("mix", (4, 3))):
+            ctx.capture_one(
+                f"moe_bt4_gu_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits, act=act: mq._build_bt4_gate_up_act_kernel(
+                    k_dim, i_dim, bits, act=act, lhs_div=8
+                ),
+                hot_path="MoE bt4 sparse-grouped gate+up+act (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+            ctx.capture_one(
+                f"moe_bt4_dn_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits: mq._build_bt4_down_scatter_kernel(
+                    i_dim, k_dim, bits
+                ),
+                hot_path="MoE bt4 sparse-grouped down scatter (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+            ctx.capture_one(
+                f"moe_zsplit_gu_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits, act=act: mq._build_zipf_split_bk64_kernel(
+                    k_dim, 0, bits, is_gu_fused=True, interm_dim=i_dim, act=act, lhs_div=8
+                ),
+                hot_path="MoE Zipf-Split BK=64 gate+up+act (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+            ctx.capture_one(
+                f"moe_zsplit_dn_{tag}_{btag}",
+                mq,
+                lambda k_dim=k_dim, i_dim=i_dim, bits=bits: mq._build_zipf_split_bk64_kernel(
+                    i_dim, k_dim, bits, is_gu_fused=False, lhs_div=1, scatter_out=True
+                ),
+                hot_path="MoE Zipf-Split BK=64 down scatter (fs-zku3)",
+                t_metal="bfloat16_t",
+                buf_overrides=ov_bt4,
+            )
+
+
+def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
+    import mlx.core as mx  # noqa: PLC0415
+    from fast_shared import moe_xort_mixed_metal as omx
+
+    base_ov = {
+        "x": "const device bfloat16_t*",
+        "packed": "const device uint*",
+        "meta": "const device uint*",
+        "pal_dev": "const device half*",
+        "w_hot": "const device uint*",
+        "bias": "const device half*",
+        "lhs_indices": "const device uint*",
+        "rhs_indices": "const device uint*",
+        "params": "const device uint*",
+        "out": "device bfloat16_t*",
+    }
+    ctx.capture_one(
+        "omx_xort_prefill_4x4", omx, lambda: omx._get_four_token_prefill_kernel(mx),
+        hot_path="GPT-OSS 20B M4 Pro dense expert prefill", min_gpu_generation="apple9",
+        t_metal="half",
+        buf_overrides={"x": "const device half*", "weights": "const device half*",
+                       "lhs": "const device uint*", "groups": "const device uint*",
+                       "params": "const device uint*", "out": "device half*"},
+    )
+    ctx.capture_one(
+        "omx_xort_decode_routes", omx, lambda: omx._get_decode_routes_kernel(mx),
+        hot_path="oMX-XORT grouped decode (M_tasks <= 64)", min_gpu_generation="apple9",
+        buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
+                       "routes": "device uint*"},
+    )
+    ctx.capture_one(
+        "omx_xort_decode_routes_256", omx, lambda: omx._get_decode_routes_kernel(mx, wide=True),
+        hot_path="oMX-XORT wide grouped decode (64 < M_tasks <= 256)", min_gpu_generation="apple9",
+        buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
+                       "routes": "device uint*"},
+    )
+    for wide_routes in (False, True):
+        w_lbl = "_w256" if wide_routes else ""
+        w_desc = " wide" if wide_routes else ""
+        for has_bias, fused in ((False, False), (False, True), (True, False), (True, True)):
+            ctx.capture_one(
+                f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}{w_lbl}", omx,
+                lambda has_bias=has_bias, fused=fused, wide_routes=wide_routes: (
+                    omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused, wide_routes=True)
+                    if wide_routes
+                    else omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused)
+                ),
+                hot_path=f"oMX-XORT{w_desc} grouped decode", min_gpu_generation="apple9",
+                t_metal="half", template_defs={"T": "half"},
+                buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
+                               "routes": "const device uint*", "bias": "const device bfloat16_t*"},
+            )
+        for act_f16 in ("swiglu", "geglu"):
+            for has_bias in (False, True):
+                ctx.capture_one(
+                    f"omx_xort_grouped_decode_{act_f16}_bias{int(has_bias)}_act1_f16{w_lbl}", omx,
+                    lambda has_bias=has_bias, act_f16=act_f16, wide_routes=wide_routes: omx._get_grouped_decode_qmv_kernel(
+                        mx, has_bias, True, hot_format="none", has_cold=True, act=act_f16,
+                        wide_routes=wide_routes,
+                    ),
+                    hot_path=f"oMX-XORT{w_desc} grouped decode (half swiglu/geglu)", min_gpu_generation="apple9",
+                    t_metal="half", template_defs={"T": "half"},
+                    buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
+                                   "routes": "const device uint*", "bias": "const device bfloat16_t*"},
+                )
+        for hf_g, has_cold_g in (
+            ("none", True),
+            ("mxfp4", True),
+            ("affine_q4_g64", True),
+            ("xort3_g128", True),
+            ("xort3_g128", False),
+        ):
+            ov_g = {**base_ov, "routes": "const device uint*"}
+            if hf_g == "mxfp4":
+                ov_g["s_hot"] = "const device uchar*"
+            elif hf_g == "affine_q4_g64":
+                ov_g["s_hot"] = "const device bfloat16_t*"
+                ov_g["b_hot"] = "const device bfloat16_t*"
+            elif hf_g == "xort3_g128":
+                ov_g["s_hot"] = "const device uint*"
+                ov_g["pal3_dev"] = "const device half*"
+            hc_lbl = "" if has_cold_g else "_hc0"
+            for fused_g, act_g in (
+                (False, "clamped_swiglu"),
+                (True, "clamped_swiglu"),
+                (True, "swiglu"),
+                (True, "geglu"),
+            ):
+                for hb_g in (False, True):
+                    act_lbl = f"_{act_g}" if fused_g else ""
+                    ctx.capture_one(
+                        f"omx_xort_gdec_{hf_g}{hc_lbl}{act_lbl}_b{int(hb_g)}_f{int(fused_g)}_bf16{w_lbl}",
+                        omx,
+                        lambda hf_g=hf_g, has_cold_g=has_cold_g, fused_g=fused_g, act_g=act_g, hb_g=hb_g, wide_routes=wide_routes: omx._get_grouped_decode_qmv_kernel(
+                            mx,
+                            hb_g,
+                            fused_g,
+                            hot_format=hf_g,
+                            has_cold=has_cold_g,
+                            act=act_g,
+                            dtype_tag="bf16" if hf_g == "affine_q4_g64" else "",
+                            wide_routes=wide_routes,
+                        ),
+                        hot_path=f"oMX-XORT B_tile=4 mixed/uniform{w_desc} grouped decode",
+                        min_gpu_generation="apple9",
+                        t_metal="bfloat16_t",
+                        template_defs={"T": "bfloat16_t"},
+                        buf_overrides=ov_g,
+                    )
+    for depth in (12, 14):
+        for hf in ("none", "mxfp4", "affine_q4_g64", "xort3_g128"):
+            ov = dict(base_ov)
+            tdefs = {"T": "bfloat16_t", "ScalarT": "half"}
+            if hf == "mxfp4":
+                ov["s_hot"] = "const device uchar*"
+            elif hf == "affine_q4_g64":
+                ov["s_hot"] = "const device bfloat16_t*"
+                ov["b_hot"] = "const device bfloat16_t*"
+                tdefs["ScaleT"] = "bfloat16_t"
+            elif hf == "xort3_g128":
+                ov["s_hot"] = "const device uint*"
+                ov["pal3_dev"] = "const device half*"
+            hc_opts = (True, False) if hf == "xort3_g128" else (True,)
+            for has_cold in hc_opts:
+                hc_lbl = "" if has_cold else "_hc0"
+                for km in (False, True):
+                    ctx.capture_one(
+                        f"omx_xort_qmv_L{depth}_{hf}{hc_lbl}_m{int(km)}_bf16",
+                        omx,
+                        lambda depth=depth, hf=hf, km=km, has_cold=has_cold: omx._get_omx_xort_qmv_kernel(
+                            mx,
+                            L=depth,
+                            hot_format=hf,
+                            k_lanes=8,
+                            rn=2,
+                            tg_simds=2,
+                            k_mod64=km,
+                            has_bias=True,
+                            dtype_tag="bf16_f16",
+                            has_cold=has_cold,
+                        ),
+                        hot_path="oMX-XORT Mixed Hot+XORT MoE QMV",
+                        t_metal="bfloat16_t",
+                        template_defs=tdefs,
+                        buf_overrides=ov,
+                    )
+                for act in ("clamped_swiglu", "swiglu", "geglu"):
+                    ctx.capture_one(
+                        f"omx_xort_fgu_L{depth}_{hf}{hc_lbl}_{act}_split_bf16",
+                        omx,
+                        lambda depth=depth, hf=hf, act=act, has_cold=has_cold: omx._get_omx_xort_fused_gu_act_kernel(
+                            mx,
+                            L=depth,
+                            hot_format=hf,
+                            act=act,
+                            gu_layout="split",
+                            k_lanes=8,
+                            tg_simds=2,
+                            k_mod64=True,
+                            has_bias=True,
+                            dtype_tag="bf16_f16",
+                            has_cold=has_cold,
+                        ),
+                        hot_path="oMX-XORT Mixed Hot+XORT Fused Gate-Up-Act",
+                        t_metal="bfloat16_t",
+                        template_defs=tdefs,
+                        buf_overrides=ov,
+                    )
 
 
 def _collect_fast_shared_exact_linear_kernels(ctx: _CollectorCtx) -> None:
@@ -2976,6 +4533,19 @@ def _collect_fast_shared_exact_linear_kernels(ctx: _CollectorCtx) -> None:
             t_metal="bfloat16_t",
             buf_overrides=ov,
         )
+    import mlx.core as mx  # noqa: PLC0415
+
+    x_d = mx.zeros((1, 4, 256), dtype=mx.bfloat16, stream=mx.cpu)
+    w_d = mx.zeros((256, 256), dtype=mx.bfloat16, stream=mx.cpu)
+    ctx.capture_one(
+        "exact_gemv_bf16_r4",
+        elk,
+        lambda: elk.try_multi_row_gemv_exact_bf16(x_d, w_d),
+        hot_path="Exact multi-row BF16 GEMV",
+        t_metal="bfloat16_t",
+        buf_overrides={"w": "const device bfloat16_t*", "x": "const device bfloat16_t*", "out": "device bfloat16_t*"},
+        stop_after=1,
+    )
 
 
 def _collect_fast_shared_argmax(ctx: _CollectorCtx) -> None:
@@ -2998,6 +4568,58 @@ def _collect_fast_shared_argmax(ctx: _CollectorCtx) -> None:
         t_metal="bfloat16_t",
         template_defs={"T": "bfloat16_t", "V": "262144"},
         buf_overrides={"x": "const device bfloat16_t*", "out_idx": "device int*"},
+    )
+    for tag, mtype in (("bf16", "bfloat16_t"), ("f16", "half"), ("f32", "float")):
+        ctx.capture_one(
+            f"argmax_conf_splitv_s1_{tag}",
+            am,
+            lambda: am._get_argmax_conf_splitv_s1_kernel(),
+            hot_path="2-stage Split-V argmax + confidence stats S1 (fs-qy8z)",
+            t_metal=mtype,
+            template_defs={"T": mtype, "V": "248077"},
+            buf_overrides={
+                "x": f"const device {mtype}*",
+                "part_idx": "device int*",
+                "part_stats": "device float*",
+            },
+        )
+        ctx.capture_one(
+            f"argmax_nan_splitv_s1_{tag}",
+            am,
+            lambda: am._get_argmax_nan_splitv_s1_kernel(),
+            hot_path="2-stage Split-V NaN-safe argmax S1 (fs-qy8z)",
+            t_metal=mtype,
+            template_defs={"T": mtype, "V": "248077"},
+            buf_overrides={
+                "x": f"const device {mtype}*",
+                "part_idx": "device int*",
+                "part_val": "device float*",
+            },
+        )
+    ctx.capture_one(
+        "argmax_conf_splitv_s2",
+        am,
+        lambda: am._get_argmax_conf_splitv_s2_kernel(),
+        hot_path="2-stage Split-V argmax + confidence stats S2 (fs-qy8z)",
+        t_metal="float",
+        buf_overrides={
+            "part_idx": "const device int*",
+            "part_stats": "const device float*",
+            "out_idx": "device int*",
+            "stats": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "argmax_nan_splitv_s2",
+        am,
+        lambda: am._get_argmax_nan_splitv_s2_kernel(),
+        hot_path="2-stage Split-V NaN-safe argmax S2 (fs-qy8z)",
+        t_metal="float",
+        buf_overrides={
+            "part_idx": "const device int*",
+            "part_val": "const device float*",
+            "out_idx": "device int*",
+        },
     )
 
 
@@ -3123,13 +4745,23 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         "s_head": "const device float*",
         "r_haar_f16": "const device half*",
         "r_eff_f16": "const device half*",
+        "r_base_pad_f16": "const device half*",
         "c_pre": "const device float*",
+        "mu_slots": "const device float*",
+        "e0_slots": "const device float*",
+        "s_head_slots": "const device float*",
+        "c_pre_slots": "const device float*",
         "jensen_scale": "const device float*",
         "keys_u64": "const device ulong*",
+        "blk_indices": "const device int*",
         "complete_per_t": "const device int*",
+        "complete_b_t": "const device int*",
+        "slot_ids": "const device uint*",
         "slice_cfg": "const device int*",
         "blk_scores": "device float*",
+        "scores": "device float*",
         "out_keys": "device ulong*",
+        "out_u64": "device ulong*",
         "q_prep": "device float*",
         "q_in": "const device float*",
     }
@@ -3162,6 +4794,15 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         buf_overrides=qi_ov,
     )
     ctx.capture_one(
+        "qsa_encode_blocks_composed_defl128_batched",
+        qi,
+        lambda: qi._build_encode_blocks_composed_defl128_batched_kernel(),
+        hot_path="QSA 32B composed defl128 batched block encoder (fs-q28x)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=qi_ov,
+    )
+    ctx.capture_one(
         "qsa_idx_rb2_112_q_prep",
         qi,
         lambda: qi._build_rb2_112_q_prep_kernel(),
@@ -3170,10 +4811,22 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t"},
         buf_overrides={
             **qi_ov,
-            "mu_slots": "const device float*",
-            "slot_ids": "const device int*",
             "q_planes": "device ulong*",
             "q_meta": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "qsa_idx_composed_q_prep",
+        qi,
+        lambda: qi._build_composed_q_prep_kernel(),
+        hot_path="QSA 32B composed query prep (fs-q28x)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "device ulong*",
+            "q_meta": "device float*",
+            "q_ab": "device float*",
         },
     )
     ctx.capture_one(
@@ -3181,6 +4834,97 @@ def _collect_fast_shared_qsa_indexer_32b(ctx: _CollectorCtx) -> None:
         qi,
         lambda: qi._build_rb2_112_score_qt4_kernel(k_tile=4),
         hot_path="QSA 32B qt4 scorer",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+        },
+    )
+    ctx.capture_one(
+        "qsa_idx_composed_score_qt4_kt2",
+        qi,
+        lambda: qi._build_composed_score_qt4_kernel(k_tile=2),
+        hot_path="QSA 32B composed qt4 kt2 scorer (fs-q28x)",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+            "q_ab": "const device float*",
+        },
+    )
+    for kt in (2, 4):
+        ctx.capture_one(
+            f"qsa_idx_rb2_112_persist_kt{kt}",
+            qi,
+            lambda kt=kt: qi._build_persistent_indexer_rb2_112_kernel(k_tile=kt, jensen_mode="linear"),
+            hot_path="QSA 32B persistent-SM RB2-112 scorer (fs-q28x)",
+            t_metal="bfloat16_t",
+            template_defs={"T": "bfloat16_t"},
+            buf_overrides=qi_ov,
+        )
+        ctx.capture_one(
+            f"qsa_idx_composed_persist_kt{kt}",
+            qi,
+            lambda kt=kt: qi._build_persistent_indexer_composed_kernel(k_tile=kt),
+            hot_path="QSA 32B persistent-SM composed scorer (fs-q28x)",
+            t_metal="bfloat16_t",
+            template_defs={"T": "bfloat16_t"},
+            buf_overrides=qi_ov,
+        )
+    ctx.capture_one(
+        "qsa_idx_composed_score_qt1",
+        qi,
+        lambda: qi._build_composed_score_qt1_kernel(),
+        hot_path="QSA 32B composed qt1 scorer",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+            "q_ab": "const device float*",
+        },
+    )
+    ctx.capture_one(
+        "qsa_idx_rb2_112_score_qt1",
+        qi,
+        lambda: qi._build_rb2_112_score_qt1_kernel(),
+        hot_path="QSA 32B RB2-112 qt1 scorer",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            **qi_ov,
+            "q_planes": "const device ulong*",
+            "q_meta": "const device float*",
+        },
+    )
+    ctx.capture_one(
+        "qsa_encode_blocks_composed_defl128",
+        qi,
+        lambda: qi._build_encode_blocks_composed_defl128_kernel(),
+        hot_path="QSA 32B composed defl128 block encoder",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=qi_ov,
+    )
+    ctx.capture_one(
+        "qsa_encode_blocks_rb2_112_batched",
+        qi,
+        lambda: qi._build_encode_blocks_rb2_112_batched_kernel(),
+        hot_path="QSA 32B RB2-112 batched block encoder",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=qi_ov,
+    )
+    ctx.capture_one(
+        "qsa_idx_rb2_112_batched_kt2",
+        qi,
+        lambda: qi._build_single_launch_indexer_rb2_112_batched_kernel(),
+        hot_path="QSA 32B single-launch RB2-112 batched scorer",
         t_metal="bfloat16_t",
         template_defs={"T": "bfloat16_t"},
         buf_overrides=qi_ov,
@@ -3195,6 +4939,7 @@ def _collect_fast_shared_roofline(ctx: _CollectorCtx) -> None:
         rf,
         lambda: rf._build_mpp_64x64("float16"),
         hot_path="Roofline MPP 64x64 probe",
+        is_hot_path=False,
         t_metal="half",
         buf_overrides={"A": "const device half*", "B": "const device half*", "Dims": "const device uint*", "C": "device half*"},
         requires_metal4=True,
@@ -3204,14 +4949,23 @@ def _collect_fast_shared_roofline(ctx: _CollectorCtx) -> None:
         rf,
         lambda: rf._build_mpp_64x64("bfloat16"),
         hot_path="Roofline MPP 64x64 BF16 probe",
+        is_hot_path=False,
         t_metal="bfloat",
         buf_overrides={"A": "const device bfloat*", "B": "const device bfloat*", "Dims": "const device uint*", "C": "device bfloat*"},
         requires_metal4=True,
     )
+    ctx.capture_many(
+        rf,
+        lambda: rf.measure_dram_bw([], dvfs_prewarm_ms=0.0, collect_agx_telemetry=False),
+        hot_path="Roofline DRAM bandwidth probes (offline)",
+        is_hot_path=False,
+        t_metal="uint",
+        buf_overrides={"src": "const device uint*", "dst": "device uint*"},
+    )
 
 
-def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
-    from fast_shared import vpack_compressed as vp
+def _collect_fast_search_vpack(ctx: _CollectorCtx) -> None:
+    from fast_search import vpack as vp
 
     vp_ov = {
         "q": "const device float*",
@@ -3240,6 +4994,16 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
         "doc_offsets": "const device int*",
         "cand_ids": "const device int*",
     }
+    for dim in range(128, 2049, 128):
+        for output in ("rotate", "signs"):
+            ctx.capture_one(
+                f"vpack_q_fwht_{output}_d{dim}",
+                vp,
+                lambda dim=dim, output=output: vp._build_q_center_fwht_pack_kernel(dim, output=output),
+                hot_path="vpack query preparation",
+                t_metal="float",
+                buf_overrides={**vp_ov, "q_bits": "device uint*"},
+            )
     ctx.capture_one(
         "vpack_q_fwht_pack_d512",
         vp,
@@ -3295,6 +5059,356 @@ def _collect_fast_shared_vpack_compressed(ctx: _CollectorCtx) -> None:
         t_metal="half",
         buf_overrides=vp_ov,
     )
+    ctx.capture_one(
+        "vpack_packed10_dense_rerank_d1024",
+        vp._vpack_packed10,
+        lambda: vp._vpack_packed10._metal_kernel(1024),
+        hot_path="vpack packed10 dense rerank",
+        t_metal="float",
+        buf_overrides={
+            "q": "const device half*", "ids": "const device uint*", "high": "const device char*",
+            "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
+        },
+    )
+    from fast_search.codecs import e8 as codec_e8
+    from fast_search.codecs import e8_metal as fused_e8
+    from fast_search.codecs import grouped9
+    from fast_search.codecs import gw1b as codec_gw1b
+    from fast_search.codecs import l5 as codec_l5
+    from fast_search.codecs import pq4d as codec_pq4d
+
+    for exact in (False, True):
+        inputs = {"exponent": "const device float*"} if exact else {
+            "src": "const device float*", "norms": "const device float*", "flags": "device uint*",
+        }
+        for dim in (128, 384, 512, 768, 1024):
+            lbl = fused_e8.kernel_spec(dim, exact=exact)["name"]
+            ctx.capture_one(
+                lbl,
+                fused_e8,
+                lambda dim=dim, exact=exact: fused_e8._kernel(dim, exact),
+                hot_path="vpack E8 fused index build (offline)",
+                is_hot_path=False,
+                t_metal="float",
+                buf_overrides={
+                    **inputs, "xn": "const device float*", "alphas": "const device float*",
+                    "codes": "device uint*", "selected": "device half*",
+                },
+            )
+
+    codec_ov = {
+        **vp_ov,
+        "q_c_rot": "const device half*",
+        "q_rot": "const device float*",
+        "q_planes": "const device uint*",
+        "q_delta": "const device float*",
+        "q_bits": "const device uint*",
+        "q_norm": "const device float*",
+        "d_bits": "const device uint*",
+        "d_norms": "const device half*",
+        "scale_bias": "const device half*",
+        "codebook": "const device float*",
+        "T": "const device float*",
+        "cfg": "const device uint*",
+        "q_toks_param": "const device uint*",
+        "x_in": "const device float*",
+        "inv_rms": "const device float*",
+        "w0_in": "const device uint*",
+        "w1_in": "const device uint*",
+        "w2_in": "const device uint*",
+        "stats_in": "const device float*",
+        "w0_a": "const device uint*",
+        "w1_a": "const device uint*",
+        "w2_a": "const device uint*",
+        "stats_a": "const device float*",
+        "w0_b": "const device uint*",
+        "w1_b": "const device uint*",
+        "w2_b": "const device uint*",
+        "stats_b": "const device float*",
+        "partial_in": "const device float*",
+        "partial_out": "device float*",
+        "doc_scores": "device float*",
+        "out_f16": "device half*",
+        "out_keys": "device ulong*",
+        "out_scores": "device float*",
+        "out_ids": "device uint*",
+        "out_w0": "device uint*",
+        "out_w1": "device uint*",
+        "out_w2": "device uint*",
+        "out_stats": "device float*",
+        "codes_out": "device uint*",
+        "sb_out": "device half*",
+    }
+    ctx.capture_one(
+        "vpack_e8_2b_dense_qt4_d512",
+        codec_e8,
+        lambda: codec_e8._build_e8_2b_dense_qtiled_kernel(512, True, 4, 16),
+        hot_path="vpack E8-2b Q-tiled dense search",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_gw1b_4bq_dense_fused_topk_d512",
+        codec_gw1b,
+        lambda: codec_gw1b._build_gw1b_4bq_dense_fused_topk_kernel(512, 2, True),
+        hot_path="vpack GW1B 4-bit query fused TopK dense search",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_gw1b_4bq_dense_d512",
+        codec_gw1b,
+        lambda: codec_gw1b._build_gw1b_4bq_dense_kernel(512, 16),
+        hot_path="vpack GW1B 4-bit query dense search",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_gw1b_4bq_dense_qt4_d512",
+        codec_gw1b,
+        lambda: codec_gw1b._build_gw1b_4bq_dense_qtiled_kernel(512, 4, 16),
+        hot_path="vpack GW1B 4-bit query Q-tiled dense search",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_gw1b_dense_qt8_d512",
+        codec_gw1b,
+        lambda: codec_gw1b._build_gw1b_dense_qtiled_kernel(512, 8, 16),
+        hot_path="vpack GW1B 1-bit query Q-tiled dense search",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_gw1b_maxsim_d512",
+        codec_gw1b,
+        lambda: codec_gw1b._build_gw1b_maxsim_kernel(512, agg_max=True),
+        hot_path="vpack GW1B single-query MaxSim",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_gw1b_quantize_q4_planes_d512",
+        codec_gw1b,
+        lambda: codec_gw1b._build_quantize_query_4bit_planes_kernel(512),
+        hot_path="vpack GW1B 4-bit query plane quantizer",
+        t_metal="float",
+        buf_overrides={**codec_ov, "q_planes": "device uint*", "q_delta": "device float*"},
+    )
+    ctx.capture_one(
+        "vpack_l5_r4_block_encoder",
+        codec_l5,
+        lambda: codec_l5._build_l5_r4_block_encoder_kernel(4, 2),
+        hot_path="vpack L5-R4 offline block encoder",
+        is_hot_path=False,
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_l5_r4_warped_block_encoder",
+        codec_l5,
+        lambda: codec_l5._build_l5_r4_warped_block_encoder_kernel(4, 2),
+        hot_path="vpack L5-R4 offline warped block encoder",
+        is_hot_path=False,
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_l5_r4_pack_finalize_d512",
+        codec_l5,
+        lambda: codec_l5._build_l5_r4_pack_finalize_kernel(512),
+        hot_path="vpack L5-R4 offline pack finalize",
+        is_hot_path=False,
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_l5_r4_dual_pack_finalize_d512",
+        codec_l5,
+        lambda: codec_l5._build_l5_r4_dual_pack_finalize_kernel(512, "dg_55_75"),
+        hot_path="vpack L5-R4 offline dual-grid pack finalize",
+        is_hot_path=False,
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_many(
+        codec_l5,
+        lambda: codec_l5._build_l5_r4_dense_qtiled_kernel(512, True, "none"),
+        prefix="vpack_l5_r4_qtiled_",
+        hot_path="vpack L5-R4 Q-tiled dense search",
+        t_metal="float",
+        buf_overrides={**codec_ov, "q_c_rot": "const device float*"},
+    )
+    ctx.capture_one(
+        "vpack_pq4d_c16_dense_qt2_d512",
+        codec_pq4d,
+        lambda: codec_pq4d._build_pq4d_c16_dense_qtiled_kernel(512, 2, True, 16, False),
+        hot_path="vpack PQ4D Q-tiled dense search",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+    ctx.capture_one(
+        "vpack_pq4d_dequant_f16_d512",
+        codec_pq4d,
+        lambda: codec_pq4d._build_pq4d_dequant_f16_kernel(512),
+        hot_path="vpack PQ4D FP16 dequantizer",
+        t_metal="float",
+        buf_overrides=codec_ov,
+    )
+
+    ctx.capture_one(
+        "vpack_grouped9_dense_rerank_d1024",
+        grouped9,
+        lambda: grouped9.metal_kernel(1024),
+        hot_path="vpack grouped9 dense rerank",
+        t_metal="float",
+        buf_overrides={
+            "q": "const device half*", "ids": "const device uint*", "high": "const device char*",
+            "low": "const device uchar*", "scales": "const device half*", "scores": "device float*",
+        },
+    )
+    ctx.capture_one(
+        "gw1b_maxsim_batch_u4_max",
+        vp,
+        lambda: vp._build_gw1b_maxsim_batch_kernel(512, agg_max=True),
+        hot_path="vpack GW1B batched MaxSim agg=max (fs-r3b0)",
+        t_metal="float",
+        buf_overrides={
+            **vp_ov,
+            "q_bits": "const device uint*",
+            "q_norm": "const device float*",
+            "q_const": "const device float*",
+            "d_bits": "const device uint*",
+            "d_norms": "const device half*",
+            "doc_offsets": "const device int*",
+            "q_toks_param": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
+    for dim in range(128, 1025, 128):
+        for sb in (False, True):
+            ctx.capture_one(
+                f"pq4d_maxsim_lut8_d{dim}_sb{int(sb)}", vp,
+                lambda dim=dim, sb=sb: vp._build_pq4d_c16_maxsim_lut_kernel(
+                    dim, subtract_cb_half_n2=not sb, q_tile=8
+                ),
+                hot_path="PQ4D short query LUT", t_metal="float",
+                buf_overrides={"T_t": "device float*"},
+            )
+            for agg_max in (False, True):
+                ctx.capture_one(
+                    f"pq4d_maxsim_q8_d{dim}_sb{int(sb)}_max{int(agg_max)}", vp,
+                    lambda dim=dim, sb=sb, agg_max=agg_max: vp._build_pq4d_c16_maxsim_q8_kernel(
+                        dim, use_scale_bias=sb, agg_max=agg_max
+                    ),
+                    hot_path="PQ4D short query scorer", t_metal="float",
+                    buf_overrides={
+                        **vp_ov, "scale_bias": "const device half*",
+                        "q_toks_param": "const device uint*", "doc_scores": "device float*",
+                    },
+                )
+    ctx.capture_one(
+        "pq4d_c16_maxsim_q16_max",
+        vp,
+        lambda: vp._build_pq4d_c16_maxsim_kernel(512, use_scale_bias=False, agg_max=True),
+        hot_path="vpack PQ4D batched MaxSim agg=max (fs-r3b0)",
+        t_metal="float",
+        buf_overrides={
+            **vp_ov,
+            "T_t": "const device float*",
+            "q_const": "const device float*",
+            "codes": "const device uint*",
+            "doc_offsets": "const device int*",
+            "q_toks_param": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
+    for qt in (16, 32):
+        for dim in (128, 512, 768, 1024, 2048):
+            ctx.capture_one(
+                f"vpack_fp16_maxsim_rerank_qt{qt}_d{dim}",
+                vp,
+                lambda dim=dim, qt=qt: vp._build_fp16_maxsim_rerank_kernel(dim, q_tile=qt),
+                hot_path="vpack FP16 MaxSim rerank MMA (fs-ux5e)",
+                t_metal="half",
+                buf_overrides={
+                    **vp_ov,
+                    "Q_f16": "const device half*",
+                    "doc_toks_f16": "const device half*",
+                    "doc_offsets": "const device int*",
+                    "cand_docs": "const device uint*",
+                    "q_toks_param": "const device uint*",
+                    "cand_scores": "device float*",
+                },
+            )
+    for dim in range(128, 2049, 128):
+        for tile in (16, 32):
+            ctx.capture_one(
+                f"vpack_grouped9_maxsim_qt{tile}_d{dim}", vp,
+                lambda dim=dim, tile=tile: vp._build_fp16_maxsim_rerank_kernel(dim, tile, grouped9=True),
+                hot_path="grouped9 MaxSim shortlist refinement", t_metal="half",
+                buf_overrides={
+                    "Q_f16": "const device half*", "high": "const device char*", "low": "const device uchar*",
+                    "scales": "const device half*", "doc_offsets": "const device int*",
+                    "cand_docs": "const device uint*", "q_toks_param": "const device uint*",
+                    "cand_scores": "device float*",
+                },
+            )
+    ctx.capture_one(
+        "vpack_fp16_maxsim_sims_reduce",
+        vp,
+        lambda: vp._build_fp16_maxsim_sims_reduce_kernel(),
+        hot_path="vpack FP16 MaxSim sims reduce (fs-ux5e)",
+        t_metal="half",
+        buf_overrides={
+            **vp_ov,
+            "sims_f16": "const device half*",
+            "doc_offsets": "const device int*",
+            "params": "const device uint*",
+            "doc_scores": "device float*",
+        },
+    )
+    from fast_search.backends import ivf_metal
+
+    ivf_common_ov = {
+        "q_const": "const device float*",
+        "probed_lists": "const device uint*",
+        "list_offsets": "const device int*",
+        "vec_ids": "const device uint*",
+        "cfg": "const device uint*",
+        "out_keys": "device ulong*",
+        "out_scores": "device float*",
+        "out_ids": "device uint*",
+    }
+    for dim in (512, 1024):
+        for m_sw in (4, 8):
+            ctx.capture_one(
+                f"vpack_v3_ivf_gw1b_4bq_fused_d{dim}_m{m_sw}",
+                ivf_metal,
+                lambda dim=dim, m_sw=m_sw: ivf_metal._build_ivf_gw1b_4bq_fused_topk_kernel(dim, m_per_subwarp=m_sw),
+                hot_path="vpack Metal IVF-GW1B fused register-TopK (fs-id6i)",
+                t_metal="float",
+                buf_overrides={
+                    **ivf_common_ov,
+                    "q_planes": "const device uint*",
+                    "q_delta": "const device float*",
+                    "d_bits": "const device uint*",
+                    "d_norms": "const device half*",
+                },
+            )
+            ctx.capture_one(
+                f"vpack_v3_ivf_pq4d_fused_d{dim}_m{m_sw}",
+                ivf_metal,
+                lambda dim=dim, m_sw=m_sw: ivf_metal._build_ivf_pq4d_fused_topk_kernel(dim, m_per_subwarp=m_sw),
+                hot_path="vpack Metal IVF-PQ4D fused register-TopK (fs-id6i)",
+                t_metal="float",
+                buf_overrides={
+                    **ivf_common_ov,
+                    "T": "const device float*",
+                    "codes": "const device uint*",
+                    "scale_bias": "const device half*",
+                },
+            )
 
 
 def _collect_fast_shared_weighted_cvp(ctx: _CollectorCtx) -> None:
@@ -3363,6 +5477,52 @@ def _collect_fast_shared_xor_trellis_metal(ctx: _CollectorCtx) -> None:
                 t_metal=tm,
                 buf_overrides=xt_ov,
             )
+    xt_tg_ov = {
+        "packed": "const device uint*",
+        "meta": "const device uint*",
+        "lhs_indices": "const device uint*",
+        "rhs_indices": "const device uint*",
+        "params": "const device uint*",
+    }
+    for L in (12, 14):
+        for tg_simds in (2, 4):
+            for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+                ctx.capture_one(
+                    f"xort_qmv_L{L}_tg_h2_rn1_sg{tg_simds}_{dtag}",
+                    xt,
+                    lambda L=L, tg_simds=tg_simds, dtag=dtag: xt._get_qmv_kernel(
+                        mx,
+                        L=L,
+                        lut_kind="tg_h2",
+                        k_lanes=8,
+                        rn=1,
+                        tg_simds=tg_simds,
+                        k_aligned=True,
+                        dtype_tag=dtag,
+                    ),
+                    hot_path="XOR-Trellis 2.25bpw M=1 QMV tg_h2 RN=1 (fs-ua9f)",
+                    t_metal=tm,
+                    buf_overrides=xt_tg_ov,
+                )
+    for L in (12, 14):
+        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+            ctx.capture_one(
+                f"xort_qmv_L{L}_dev_h2_rn1_sg2_{dtag}",
+                xt,
+                lambda L=L, dtag=dtag: xt._get_qmv_kernel(
+                    mx,
+                    L=L,
+                    lut_kind="dev_h2",
+                    k_lanes=8,
+                    rn=1,
+                    tg_simds=2,
+                    k_aligned=True,
+                    dtype_tag=dtag,
+                ),
+                hot_path="XOR-Trellis 2.25bpw M=1 QMV dev_h2 RN=1 (fs-ua9f)",
+                t_metal=tm,
+                buf_overrides=xt_ov,
+            )
     ctx.capture_one(
         "xort_dequant_L14_bf16",
         xt,
@@ -3389,6 +5549,132 @@ def _collect_fast_shared_xor_trellis_metal(ctx: _CollectorCtx) -> None:
                 "bp_out": "device uchar*",
             },
         )
+    ctx.capture_one(
+        "xort_viterbi_L16",
+        xt,
+        lambda: xt._get_viterbi_kernel(mx, L=16),
+        hot_path="XOR-Trellis L=16 Viterbi quantizer (fs-qgwm A1)",
+        t_metal="float",
+        buf_overrides={
+            "w_in": "const device float*",
+            "omega_in": "const device float*",
+            "pal16_in": "const device float*",
+            "params": "const device uint*",
+            "recon_out": "device float*",
+            "codes_out": "device uchar*",
+            "bnd_out": "device uint*",
+            "bp_out": "device uchar*",
+            "a_work": "device half*",
+        },
+    )
+    ctx.capture_one(
+        "xort_select_pack_gpu",
+        xt,
+        lambda: xt._get_select_pack_kernel(mx),
+        hot_path="XOR-Trellis GPU alpha-select & bit-pack (fs-qgwm A1)",
+        t_metal="uint",
+        buf_overrides={
+            "w_raw_in": "const device float*",
+            "om_prob_in": "const device float*",
+            "recons_in": "const device float*",
+            "codes_in": "const device uchar*",
+            "bnds_in": "const device uint*",
+            "params": "const device uint*",
+            "packed_out": "device uint*",
+            "meta_out": "device uint*",
+        },
+    )
+    for L in (12, 14, 16):
+        for k_al in (True, False):
+            for dtag, tm in (("bf16", "bfloat16_t"), ("f16", "half")):
+                ctx.capture_one(
+                    f"xort_g128_dequant_active_l{L}_al{int(k_al)}_{dtag}",
+                    xt,
+                    lambda L=L, k_al=k_al, dtag=dtag: xt._get_dequant_active_kernel(
+                        mx, L=L, k_aligned=k_al, dtype_tag=dtag
+                    ),
+                    hot_path="XOR-Trellis active-expert MoE dequant (fs-qgwm A3)",
+                    t_metal=tm,
+                    buf_overrides={
+                        "packed": "const device uint*",
+                        "meta": "const device uint*",
+                        "active_experts": "const device uint*",
+                        "params": "const device uint*",
+                    },
+                )
+    for L in (12, 14):
+        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+            ctx.capture_one(
+                f"xort_rtile4_L{L}_tg_{dtag}",
+                xt,
+                lambda L=L, dtag=dtag: xt._get_rtile4_kernel(mx, L=L, dtype_tag=dtag),
+                hot_path="XOR-Trellis 2.25bpw R_tile=4 dense verify (fs-wg5y)",
+                t_metal=tm,
+                buf_overrides={
+                    "packed": "const device uint*",
+                    "meta": "const device uint*",
+                    "params": "const device uint*",
+                },
+            )
+
+
+def _collect_fast_shared_xort3_metal(ctx: _CollectorCtx) -> None:
+    import mlx.core as mx  # noqa: PLC0415
+    from fast_shared import xort3_metal as x3
+
+    x3_ov = {
+        "packed": "const device uint*",
+        "meta": "const device uint*",
+        "pal_dev": "const device half*",
+        "params": "const device uint*",
+    }
+    for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+        ctx.capture_one(
+            f"xort3_qmv_L12_tg_{dtag}",
+            x3,
+            lambda dtag=dtag: x3._get_qmv_m1_kernel(mx, dtype_tag=dtag),
+            hot_path="xort3_g128 3.25bpw M=1..2 QMV C2_ub2_L12 (fs-wg5y)",
+            t_metal=tm,
+            buf_overrides=x3_ov,
+        )
+        ctx.capture_one(
+            f"xort3_rtile4_L12_tg_{dtag}",
+            x3,
+            lambda dtag=dtag: x3._get_rtile4_kernel(mx, dtype_tag=dtag),
+            hot_path="xort3_g128 3.25bpw M=3..15 R_tile=4 dense verify (fs-wg5y)",
+            t_metal=tm,
+            buf_overrides=x3_ov,
+        )
+    for k_al in (True, False):
+        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half"), ("f32", "float")):
+            ctx.capture_one(
+                f"xort3_dequant_L12_al{int(k_al)}_{dtag}",
+                x3,
+                lambda k_al=k_al, dtag=dtag: x3._get_dequant_kernel(
+                    mx, k_aligned=k_al, dtype_tag=dtag
+                ),
+                hot_path="xort3_g128 3.25bpw M>=16 decoupled dequant (fs-wg5y)",
+                t_metal=tm,
+                buf_overrides=x3_ov,
+            )
+    ctx.capture_one(
+        "xort3_viterbi_L12",
+        x3,
+        lambda: x3._get_viterbi_kernel(mx),
+        hot_path="xort3_g128 L_c01=12 1024-state FP32 Viterbi encoder (fs-wg5y)",
+        t_metal="float",
+        buf_overrides={
+            "w_in": "const device float*",
+            "omega_in": "const device float*",
+            "ds_b0": "const device float*",
+            "ds_b1": "const device float*",
+            "params": "const device uint*",
+            "recon_out": "device float*",
+            "codes_out": "device uchar*",
+            "bnd_out": "device uint*",
+            "bp_out": "device uchar*",
+        },
+    )
 
 
 def _collect_fast_gemma4_kernels(ctx: _CollectorCtx) -> None:
@@ -3444,6 +5730,14 @@ def _collect_fast_gemma4_kernels(ctx: _CollectorCtx) -> None:
             },
         ),
         ("g4_softcap_argmax", lambda: g4k._get_softcap_argmax_telem_kernel(262144, 262144, 30.0, False), {"raw_lg": "const device bfloat16_t*", "out_idx": "device int*", "stats": "device float*"}),
+        ("g4_softcap_argmax_plain", lambda: g4k._get_softcap_argmax_plain_kernel(262144, 262144, 30.0), {"raw_lg": "const device bfloat16_t*", "out_idx": "device int*"}),
+        ("g4_softcap_argmax_telem_m1", lambda: g4k._get_softcap_argmax_telem_kernel(262144, 262144, 30.0, True), {"raw_lg": "const device bfloat16_t*", "valid_mask": "const device uint*", "out_idx": "device int*", "stats": "device float*"}),
+        ("g4_softcap_argmax_sv1_plain", lambda: g4k._get_softcap_argmax_splitv_stage1_kernel(262144, 262144, 30.0, want_telem=False, has_mask=False), {"raw_lg": "const device bfloat16_t*", "part_idx": "device int*", "part_val": "device float*"}),
+        ("g4_softcap_argmax_sv1_telem_m0", lambda: g4k._get_softcap_argmax_splitv_stage1_kernel(262144, 262144, 30.0, want_telem=True, has_mask=False), {"raw_lg": "const device bfloat16_t*", "part_idx": "device int*", "part_stats": "device float*"}),
+        ("g4_softcap_argmax_sv1_telem_m1", lambda: g4k._get_softcap_argmax_splitv_stage1_kernel(262144, 262144, 30.0, want_telem=True, has_mask=True), {"raw_lg": "const device bfloat16_t*", "valid_mask": "const device uint*", "part_idx": "device int*", "part_stats": "device float*"}),
+        ("g4_softcap_argmax_sv2_plain", lambda: g4k._get_softcap_argmax_splitv_stage2_kernel(want_telem=False, has_mask=False), {"part_idx": "const device int*", "part_val": "const device float*", "out_idx": "device int*"}),
+        ("g4_softcap_argmax_sv2_telem_m0", lambda: g4k._get_softcap_argmax_splitv_stage2_kernel(want_telem=True, has_mask=False), {"part_idx": "const device int*", "part_stats": "const device float*", "out_idx": "device int*", "stats": "device float*"}),
+        ("g4_softcap_argmax_sv2_telem_m1", lambda: g4k._get_softcap_argmax_splitv_stage2_kernel(want_telem=True, has_mask=True), {"part_idx": "const device int*", "part_stats": "const device float*", "out_idx": "device int*", "stats": "device float*"}),
     ):
         ctx.capture_one(
             label,
@@ -3477,6 +5771,142 @@ def _collect_fast_gemma4_kernels(ctx: _CollectorCtx) -> None:
             "inv_freq": "const device float*",
             "v_s_doc": "const device half*",
             "o_part": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    # Capture remaining build-and-launch Gemma-4 kernels via CPU dummy tensors + _CaptureStop (zero GPU dispatch).
+    z_bf = lambda shape: mx.zeros(shape, dtype=mx.bfloat16, stream=mx.cpu)
+    z_i8 = lambda shape: mx.zeros(shape, dtype=mx.int8, stream=mx.cpu)
+    z_f16 = lambda shape: mx.zeros(shape, dtype=mx.float16, stream=mx.cpu)
+    z_i32 = lambda shape: mx.zeros(shape, dtype=mx.int32, stream=mx.cpu)
+    ctx.capture_one(
+        "g4_dequant_kv_pair_i8_bf16_d256",
+        g4k,
+        lambda: g4k.dequant_kv_pair_i8_bf16(z_i8((1, 4, 1, 256)), z_f16((1, 4, 1)), z_i8((1, 4, 1, 256)), z_f16((1, 4, 1))),
+        hot_path="Gemma-4 INT8 KV pair dequant",
+        t_metal="bfloat16_t",
+        buf_overrides={
+            "kq": "const device int8_t*",
+            "ks": "const device half*",
+            "vq": "const device int8_t*",
+            "vs": "const device half*",
+            "kd": "device bfloat16_t*",
+            "vd": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    ctx.capture_one(
+        "g4_fused_norm_add_norm_d256",
+        g4k,
+        lambda: g4k.fused_norm_add_norm(z_bf((1, 1, 256)), z_bf((1, 1, 256)), z_bf((256,)), z_bf((256,))),
+        hot_path="Gemma-4 fused post-RMSNorm + res + pre-RMSNorm",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            "res": "const device bfloat16_t*",
+            "x": "const device bfloat16_t*",
+            "w_post": "const device bfloat16_t*",
+            "w_next": "const device bfloat16_t*",
+            "h_out": "device bfloat16_t*",
+            "pre_out": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    ctx.capture_one(
+        "g4_fused_ple_geglu_indexed_d256",
+        g4k,
+        lambda: g4k.fused_ple_geglu_indexed(z_bf((1, 1, 256)), z_bf((1, 1, 4, 256)), z_i32((1,))),
+        hot_path="Gemma-4 indexed PLE GeGLU",
+        t_metal="bfloat16_t",
+        buf_overrides={
+            "gate": "const device bfloat16_t*",
+            "pli": "const device bfloat16_t*",
+            "layer_idx": "const device int*",
+            "out": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    ctx.capture_one(
+        "g4_fused_qkv_packed_norm_rope_d256",
+        g4k,
+        lambda: g4k.fused_qkv_packed_norm_rope(
+            z_bf((1, 1, 10 * 256)), z_bf((256,)), z_bf((256,)), inv_freq, 0, n_q=8, n_kv=1
+        ),
+        hot_path="Gemma-4 fused packed QKV norm + RoPE",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            "qkv_raw": "const device bfloat16_t*",
+            "w_qn": "const device bfloat16_t*",
+            "w_kn": "const device bfloat16_t*",
+            "inv_freq": "const device float*",
+            "off_lq": "const device int*",
+            "q_out": "device bfloat16_t*",
+            "k_out": "device bfloat16_t*",
+            "v_out": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    ctx.capture_one(
+        "g4_fused_res_rms_norm_d256",
+        g4k,
+        lambda: g4k.fused_res_rms_norm(z_bf((1, 1, 256)), z_bf((1, 1, 256)), z_bf((256,))),
+        hot_path="Gemma-4 fused residual + RMSNorm",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={
+            "res": "const device bfloat16_t*",
+            "x": "const device bfloat16_t*",
+            "w": "const device bfloat16_t*",
+            "out": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    ctx.capture_one(
+        "g4_gather_dequant_kv_pair_i8_bf16_d256",
+        g4k,
+        lambda: g4k.gather_dequant_kv_pair_i8_bf16(
+            z_i8((2, 4, 1, 256)), z_f16((2, 4, 1)), z_i8((2, 4, 1, 256)), z_f16((2, 4, 1)), z_i32((1,)), z_i32((2,))
+        ),
+        hot_path="Gemma-4 gathered INT8 KV pair dequant",
+        t_metal="bfloat16_t",
+        buf_overrides={
+            "k_c": "const device int8_t*",
+            "ks_c": "const device half*",
+            "v_c": "const device int8_t*",
+            "vs_c": "const device half*",
+            "b_idx": "const device int*",
+            "p_slots": "const device int*",
+            "kd": "device bfloat16_t*",
+            "vd": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    ctx.capture_one(
+        "g4_gather_dequant_v_only_i8_bf16_d256",
+        g4k,
+        lambda: g4k.gather_dequant_v_only_i8_bf16(z_i8((2, 4, 1, 256)), z_f16((2, 4, 1)), z_i32((1,)), z_i32((2,))),
+        hot_path="Gemma-4 gathered INT8 V-only dequant",
+        t_metal="bfloat16_t",
+        buf_overrides={
+            "v_c": "const device int8_t*",
+            "vs_c": "const device half*",
+            "b_idx": "const device int*",
+            "p_slots": "const device int*",
+            "vd": "device bfloat16_t*",
+        },
+        stop_after=1,
+    )
+    ctx.capture_one(
+        "g4_quantize_v_only_i8_d256",
+        g4k,
+        lambda: g4k.quantize_v_only_i8(z_bf((1, 4, 256))),
+        hot_path="Gemma-4 V-only INT8 quantizer",
+        t_metal="bfloat16_t",
+        buf_overrides={
+            "v_in": "const device bfloat16_t*",
+            "v_q": "device int8_t*",
+            "v_s": "device half*",
         },
         stop_after=1,
     )
@@ -3582,6 +6012,15 @@ def _collect_fast_qwen4_qsa_prefill(ctx: _CollectorCtx) -> None:
             t_metal="bfloat16_t",
             template_defs=qp_td,
         )
+    for b in (4, 8):
+        ctx.capture_one(
+            f"qsa_prefill_mma_b{b}_sg4_win",
+            qp,
+            lambda b=b: qp._gqa8_mma_kernel(b, 4, has_bf16_window=True),
+            hot_path="Qwen4 QSA MMA prefill BF16 window (fs-1wj2)",
+            t_metal="bfloat16_t",
+            template_defs=qp_td,
+        )
 
 
 def _collect_fast_qwen4_qsa(ctx: _CollectorCtx) -> None:
@@ -3597,7 +6036,7 @@ def _collect_fast_qwen4_qsa(ctx: _CollectorCtx) -> None:
         buf_overrides={
             "x": "const device bfloat16_t*",
             "positions": "const device int*",
-            "freq": "const device float*",
+            "w_u32": "const device uint*",
             "selector": "const device int*",
             "y": "device bfloat16_t*",
         },
@@ -3657,7 +6096,7 @@ def _collect_fast_qwen4_decode_kernels(ctx: _CollectorCtx) -> None:
         "k_raw": "const device bfloat16_t*",
         "q_scale": "const device bfloat16_t*",
         "k_scale": "const device bfloat16_t*",
-        "inv_freq": "const device float*",
+        "w_u32": "const device uint*",
         "pos_arr": "const device int*",
         "q_out": "device bfloat16_t*",
         "gate_out": "device bfloat16_t*",
@@ -4119,15 +6558,24 @@ def _collect_fast_gpt_oss_kernels(ctx: _CollectorCtx) -> None:
     saved_nax = _snapshot_and_clear_module_caches(gok)
     try:
         all_nax = _capture_kernels(lambda: gok.build_kernels(include_apple10_nax=True))
+        packed = _capture_kernels(lambda: gok.build_kernels(gok.KernelSpec(uniform_xort_l12=True), include_apple10_nax=True))
+        all_nax.extend(rec for rec in packed if rec["name"].endswith("_xort_l12"))
     finally:
         _restore_and_scrub_module(gok, saved_nax)
     base_names = {s.label for s in ctx.specs}
     for rec in all_nax:
         nm = str(rec["name"])
         if nm not in base_names:
-            extra = nax_per_ov.get(nm, {})
+            extra = nax_per_ov.get(nm.removesuffix("_xort_l12"), {})
             eff_ov = dict(nax_common_ov)
             eff_ov.update(extra.get("buf_overrides", {}))
+            if nm.endswith("_xort_l12"):
+                eff_ov.update({
+                    "X": "const device half*",
+                    "Sgu": "const device uint*", "Sdn": "const device uint*",
+                    "Bgu": "const device bfloat*", "Bdn": "const device bfloat*",
+                    "MidOut": "device half*" if nm.startswith("moe_gu") else "const device half*",
+                })
             ctx.add_captured(
                 nm,
                 rec,
@@ -4276,6 +6724,31 @@ def _collect_fast_decision_models_kev_mlx(ctx: _CollectorCtx) -> None:
     )
 
 
+def _collect_fast_shared_sparse_kv(ctx: _CollectorCtx) -> None:
+    from fast_shared.sparse_kv import SPARSE_SCATTER_MSL_SOURCE  # noqa: PLC0415
+
+    # Compiled directly via `mx::metal::Device::get_library` (not `mx.fast.metal_kernel`),
+    # so MLX never rewrites `device const` inputs to `const constant` (the scatter kernels
+    # perform vectorized `device const ushort4*` loads on those buffers).
+    for fn_name, hot_path in (
+        ("skv_ext_scatter_prefill_u16_v4", "Sparse KV prefill scatter"),
+        ("skv_ext_scatter_decode_u16_v4", "Sparse KV decode scatter"),
+        ("skv_ext_copy_pages_u64", "Sparse KV CoW page copy"),
+    ):
+        ctx._append_spec(
+            KernelAuditSpec(
+                key=f"{ctx.module}::{fn_name}",
+                package=ctx.package,
+                module=ctx.module,
+                label=fn_name,
+                raw_msl=SPARSE_SCATTER_MSL_SOURCE,
+                func_name=fn_name,
+                check_const_device=False,
+                hot_path=hot_path,
+            )
+        )
+
+
 ModuleCollector = Callable[[_CollectorCtx], None]
 
 # Canonical mapping of every Metal kernel module across packages/*/src/ -> (package_name, collector)
@@ -4308,13 +6781,16 @@ MODULE_COLLECTORS: dict[str, tuple[str, ModuleCollector]] = {
     "fast_shared.metal_mpp_int8": ("fast-shared", _collect_fast_shared_metal_mpp_int8),
     "fast_shared.moe_qmv_metal": ("fast-shared", _collect_fast_shared_moe_qmv_metal),
     "fast_shared.moe_router_metal": ("fast-shared", _collect_fast_shared_moe_router_metal),
+    "fast_shared.moe_xort_mixed_metal": ("fast-shared", _collect_fast_shared_moe_xort_mixed_metal),
     "fast_shared.qsa_indexer_32b": ("fast-shared", _collect_fast_shared_qsa_indexer_32b),
     "fast_shared.roofline": ("fast-shared", _collect_fast_shared_roofline),
+    "fast_shared.sparse_kv": ("fast-shared", _collect_fast_shared_sparse_kv),
     "fast_shared.subspace_adapter": ("fast-shared", _collect_fast_shared_subspace_adapter),
-    "fast_shared.topk_metal": ("fast-shared", _collect_fast_shared_topk_metal),
-    "fast_shared.vpack_compressed": ("fast-shared", _collect_fast_shared_vpack_compressed),
+    "fast_search.backends.metal_topk": ("fast-search", _collect_fast_search_metal_topk),
+    "fast_search.vpack": ("fast-search", _collect_fast_search_vpack),
     "fast_shared.weighted_cvp": ("fast-shared", _collect_fast_shared_weighted_cvp),
     "fast_shared.xor_trellis_metal": ("fast-shared", _collect_fast_shared_xor_trellis_metal),
+    "fast_shared.xort3_metal": ("fast-shared", _collect_fast_shared_xort3_metal),
 }
 
 REGISTERED_MODULES: frozenset[str] = frozenset(MODULE_COLLECTORS.keys())
@@ -4423,7 +6899,15 @@ def evaluate_ratchet(
 
     unreg = sorted(unregistered_modules)
     for mod in unreg:
-        failures.append({"kind": "unregistered_module", "module": mod, "detail": "missing from spill_guard registry"})
+        if ":" in mod:
+            failures.append({
+                "kind": "unregistered_builder",
+                "module": mod.split(":", 1)[0],
+                "builder": mod,
+                "detail": "metal_kernel builder missing from spill_guard collector",
+            })
+        else:
+            failures.append({"kind": "unregistered_module", "module": mod, "detail": "missing from spill_guard registry"})
 
     arch_baseline: dict[str, Any] | None = None
     if mode == "baseline":
@@ -4750,6 +7234,57 @@ def format_audit_report(
         f"compile/parse err: {verdict.compile_error_count} | skipped: {verdict.skipped_count}"
     )
 
+    prec_ok = [
+        r.precision_audit
+        for r in results
+        if r.status == "ok" and r.precision_audit is not None and r.precision_audit.available
+    ]
+    if prec_ok:
+        mm_counts = {"fast": 0, "relaxed": 0, "safe": 0, "unknown": 0}
+        contract_cnt = 0
+        reassoc_cnt = 0
+        unguarded_contract_cnt = 0
+        fmuladd_cnt = 0
+        user_binop_ineff_cnt = 0
+        stdlib_call_fmf_cnt = 0
+        safe_fmuladd_hint_cnt = 0
+        for pa in prec_ok:
+            mm_counts[pa.compiled_math_mode if pa.compiled_math_mode in mm_counts else "unknown"] += 1
+            if pa.fp_contract_allowed:
+                contract_cnt += 1
+            if pa.fp_reassociate_allowed:
+                reassoc_cnt += 1
+            if "unguarded_contraction" in pa.flags:
+                unguarded_contract_cnt += 1
+            if pa.has_implicit_fmuladd:
+                fmuladd_cnt += 1
+            if "user_binop_pragma_ineffective" in pa.flags:
+                user_binop_ineff_cnt += 1
+            if "stdlib_call_fmf_retained" in pa.flags:
+                stdlib_call_fmf_cnt += 1
+            if "safe_mode_implicit_fmuladd" in pa.flags:
+                safe_fmuladd_hint_cnt += 1
+        mm_part = f"fast={mm_counts['fast']}, relaxed={mm_counts['relaxed']}, safe={mm_counts['safe']}"
+        if mm_counts["unknown"]:
+            mm_part += f", unknown={mm_counts['unknown']}"
+        lines.append(
+            f"  Precision (AIR): {len(prec_ok)}/{verdict.total_audited} parsed | "
+            f"mathMode[{mm_part}] | "
+            f"fp_contract={contract_cnt} (unguarded={unguarded_contract_cnt}, fmuladd={fmuladd_cnt}) | "
+            f"fp_reassoc={reassoc_cnt}"
+        )
+        if user_binop_ineff_cnt or stdlib_call_fmf_cnt:
+            lines.append(
+                f"  Precision pragmas: user_binop_pragma_ineffective={user_binop_ineff_cnt} | "
+                f"stdlib_call_fmf_retained={stdlib_call_fmf_cnt}"
+            )
+        if safe_fmuladd_hint_cnt:
+            lines.append(
+                f"  Precision hint: {safe_fmuladd_hint_cnt} MTLMathModeSafe kernel(s) emit implicit "
+                "llvm.fmuladd without #pragma clang fp contract(off); add #pragma clang fp contract(off) "
+                "for strict IEEE-754 non-contracted rounding."
+            )
+
     if verdict.improvements:
         lines.append(f"\nCelebration! {len(verdict.improvements)} kernel(s) improved below baseline:")
         for imp in verdict.improvements:
@@ -4785,6 +7320,8 @@ def format_audit_report(
                 lines.append(f"  FAIL [const_device] {fail['key']}: {fail.get('error', '')}")
             elif kind == "unregistered_module":
                 lines.append(f"  FAIL [unregistered_module] {fail['module']}: {fail.get('detail', '')}")
+            elif kind == "unregistered_builder":
+                lines.append(f"  FAIL [unregistered_builder] {fail.get('builder', fail.get('module', ''))}: {fail.get('detail', '')}")
             else:
                 lines.append(f"  FAIL [{kind}] {fail.get('key', fail.get('gpu_generation', ''))}: {fail.get('error', fail.get('detail', ''))}")
 
@@ -4794,13 +7331,35 @@ def format_audit_report(
             key=lambda r: (-(r.spill_bytes or 0), r.key),
         )
         lines.append(f"\nAll Audited Kernels ({len(ok_sorted)}):")
-        lines.append(f"  {'Key':64s} | {'Spill(B)':>8s} | {'TG(B)':>7s} | {'MaxT':>4s} | {'ConstDev':>8s}")
-        lines.append("  " + "-" * 104)
+        lines.append(
+            f"  {'Key':64s} | {'Spill(B)':>8s} | {'TG(B)':>7s} | {'MaxT':>4s} | {'ConstDev':>8s} | Precision"
+        )
+        lines.append("  " + "-" * 136)
         for r in ok_sorted:
             cd = "VIOL" if r.const_device_violation else "ok"
+            if r.precision_audit is not None and r.precision_audit.available:
+                pa = r.precision_audit
+                tags: list[str] = []
+                if pa.fp_contract_allowed:
+                    tags.append("fmuladd" if pa.has_implicit_fmuladd and not (pa.fmf_mask & _LLVM_FMF_ALLOW_CONTRACT) else "contract")
+                if pa.fp_reassociate_allowed:
+                    tags.append("reassoc")
+                if pa.has_fast_transcendental:
+                    tags.append("fast_fn")
+                if "user_binop_pragma_ineffective" in pa.flags:
+                    tags.append("user_binop_pragma_ineffective")
+                if "stdlib_call_fmf_retained" in pa.flags:
+                    tags.append("stdlib_call_fmf")
+                if "safe_mode_implicit_fmuladd" in pa.flags:
+                    tags.append("safe_fmuladd_hint")
+                if "strict_ieee" in pa.flags:
+                    tags.append("strict")
+                prec_str = f"{pa.compiled_math_mode}[{','.join(tags)}]" if tags else pa.compiled_math_mode
+            else:
+                prec_str = r.compiled_math_mode or r.math_mode
             lines.append(
                 f"  {r.key:64s} | {str(r.spill_bytes):>8s} | {str(r.tg_sram_bytes):>7s} | "
-                f"{str(r.max_threads):>4s} | {cd:>8s}"
+                f"{str(r.max_threads):>4s} | {cd:>8s} | {prec_str}"
             )
 
     return "\n".join(lines)
@@ -4808,6 +7367,7 @@ def format_audit_report(
 
 __all__ = [
     "AgxBinaryMetadata",
+    "AirPrecisionMetadata",
     "BaselineLoosenError",
     "HostMetalInfo",
     "KernelAuditResult",
@@ -4826,6 +7386,7 @@ __all__ = [
     "collect_repo_kernels",
     "compile_and_inspect_msl",
     "detect_host_metal_info",
+    "discover_metal_kernel_builders",
     "discover_metal_kernel_modules",
     "evaluate_ratchet",
     "find_captured_stub_leaks",
@@ -4833,4 +7394,5 @@ __all__ = [
     "is_metal_compiler_available",
     "load_baseline",
     "parse_agx_binary_metadata",
+    "parse_air_precision_metadata",
 ]

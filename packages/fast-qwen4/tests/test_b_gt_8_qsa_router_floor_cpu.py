@@ -33,18 +33,19 @@ def _cpu_device():
 
 def test_qsa_batch_b4_slots_1_to_3_integrity_and_drop_pooled_guard_cpu() -> None:
     """`fs-twp1` AC #1: guard `_drop_pooled_bf16` and verify B=4 slots 1..3 stay uncorrupted with index_tail_ring."""
-    # composed_jensen_32b remains strictly b_slots=1
-    with pytest.raises(ValueError, match="composed_jensen_32b QSA indexer requires b_slots=1"):
-        BatchQSAKVCache(
-            4,
-            128,
-            n_kv_heads=2,
-            head_dim=64,
-            index_head_dim=128,
-            compress_ratio=4,
-            indexer_mode="composed_jensen_32b",
-            index_tail_ring=32,
-        )
+    # composed_jensen_32b now supports b_slots >= 2 cleanly (`fs-q28x` Part B)
+    c_comp_b4 = BatchQSAKVCache(
+        4,
+        128,
+        n_kv_heads=2,
+        head_dim=64,
+        index_head_dim=128,
+        compress_ratio=4,
+        indexer_mode="composed_jensen_32b",
+        index_tail_ring=32,
+    )
+    assert c_comp_b4._indexer_32b is not None and c_comp_b4._indexer_32b.b_slots == 4
+    assert c_comp_b4._indexer_32b.mode == "composed_jensen_32b"
 
     # composed_jensen_32b with nonzero left_padding must NEVER drop pooled_keys
     c_pad = BatchQSAKVCache(
@@ -232,10 +233,10 @@ def test_fp32_router_tie_heavy_invariance_b1_vs_b16_b32_cpu() -> None:
                 assert abs(w_b_map[e] - w_b1_map[e]) < 1e-6
 
 
-def test_fp32_router_default_engages_moe_gate_logits_fp32_for_b_gt_1_cpu(
+def test_opt_in_fp32_router_engages_moe_gate_logits_fp32_for_b_gt_1_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Default `fp32_router=True` calls `moe_gate_logits_fp32` for `B > 1` (& `B=1`) with `fp32_router=False` opt-out."""
+    """FP32 dispatches the fused gate at both batch sizes. BF16 uses the checkpoint precision."""
     from fast_qwen4 import Qwen4LanguageModel
     from fast_qwen4 import model as model_mod
 
@@ -261,13 +262,14 @@ def test_fp32_router_default_engages_moe_gate_logits_fp32_for_b_gt_1_cpu(
         moe_intermediate_size=32,
         shared_expert_intermediate_size=32,
     )
-    model_def = Qwen4LanguageModel(cfg)
-    assert model_def._fp32_router is True
-    assert model_def.layers[0].mlp.fp32_router is True
+    model_fp32 = Qwen4LanguageModel(cfg, fp32_router=True)
+    assert model_fp32._fp32_router is True
+    assert model_fp32.layers[0].mlp.fp32_router is True
 
-    moe_def = model_def.layers[0].mlp
-    moe_false = Qwen4SparseMoeBlock(cfg, fp32_router=False)
-    moe_false.update(moe_def.parameters())
+    moe_fp32 = model_fp32.layers[0].mlp
+    moe_false = Qwen4SparseMoeBlock(cfg)
+    assert moe_false.fp32_router is False
+    moe_false.update(moe_fp32.parameters())
 
     rng = np.random.default_rng(909)
     x_b1 = mx.array((rng.standard_normal((1, 2, 64)) * 0.4).astype(np.float32), dtype=mx.bfloat16)
@@ -282,29 +284,29 @@ def test_fp32_router_default_engages_moe_gate_logits_fp32_for_b_gt_1_cpu(
 
     monkeypatch.setattr(model_mod.b1, "moe_gate_logits_fp32", _spy_gate_fp32)
 
-    # 1. Default on B > 1 MUST call moe_gate_logits_fp32 for both router gate (E=16) and shared_expert_gate (E=1)!
+    # 1. FP32 on B > 1 MUST call moe_gate_logits_fp32 for both router gate (E=16) and shared_expert_gate (E=1)!
     gate_calls.clear()
-    out_def_b3 = moe_def(x_b3)
-    _, sc_def_b3 = moe_def.route(x_b3)
-    mx.eval(out_def_b3, sc_def_b3)
+    out_fp32_b3 = moe_fp32(x_b3)
+    _, sc_fp32_b3 = moe_fp32.route(x_b3)
+    mx.eval(out_fp32_b3, sc_fp32_b3)
     assert gate_calls == [(6, 64, 16), (6, 64, 1), (6, 64, 16)]
-    assert sc_def_b3.dtype == mx.float32
+    assert sc_fp32_b3.dtype == mx.float32
 
-    # 2. Default on full Qwen4LanguageModel.forward_streams(B=2) calls moe_gate_logits_fp32 for gate + shared_expert_gate!
+    # 2. FP32 on full Qwen4LanguageModel.forward_streams(B=2) calls moe_gate_logits_fp32 for gate + shared_expert_gate!
     gate_calls.clear()
     toks_b2 = mx.array([[1, 2], [3, 4]], dtype=mx.int32)
-    h_b2 = model_def.forward_streams(toks_b2)
+    h_b2 = model_fp32.forward_streams(toks_b2)
     mx.eval(h_b2)
     assert gate_calls == [(4, 64, 16), (4, 64, 1)]
 
-    # 3. Default on B=1 also calls moe_gate_logits_fp32 so B=1 and B>1 stay 0.0 ULP invariant.
+    # 3. FP32 on B=1 also calls moe_gate_logits_fp32 so B=1 and B>1 stay 0.0 ULP invariant.
     gate_calls.clear()
-    _, sc_def_b1 = moe_def.route(x_b1)
-    mx.eval(sc_def_b1)
+    _, sc_fp32_b1 = moe_fp32.route(x_b1)
+    mx.eval(sc_fp32_b1)
     assert gate_calls == [(2, 64, 16)]
-    assert sc_def_b1.dtype == mx.float32
+    assert sc_fp32_b1.dtype == mx.float32
 
-    # 4. Explicit fp32_router=False strictly opts out to BF16 even at B > 1.
+    # 4. The default uses BF16 even at B > 1.
     gate_calls.clear()
     out_false_b3 = moe_false(x_b3)
     _, sc_false_b3 = moe_false.route(x_b3)

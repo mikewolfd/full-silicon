@@ -11,6 +11,7 @@ import numpy as np
 from .grammar import (
     ZeroCloneGaaDSpeculativeVerifier,
     _effective_rollback_cap,
+    consume_tokens_non_poisoning,
     matcher_has_any_pruned_token as _matcher_has_any_pruned_token,
     rollback_matcher_exact,
     supports_zero_clone_rollback,
@@ -259,7 +260,9 @@ def _splice_ff_drafts_zero_clone(
                     clean_ff.append(t)
                 if not clean_ff:
                     break
-                if not matcher.consume_tokens(clean_ff):
+                if not consume_tokens_non_poisoning(
+                    matcher, clean_ff, allow_guard_fail_open=True, vocab_size=vocab_size
+                ):
                     break
                 consumed += len(clean_ff)
                 safe.extend(clean_ff)
@@ -398,7 +401,9 @@ def filter_drafts_with_grammar(
             break
         if not sim.validate_tokens([dt]):
             break
-        if not sim.consume_token(dt):
+        if not consume_tokens_non_poisoning(
+            sim, [dt], allow_guard_fail_open=True, vocab_size=vocab_size
+        ):
             break
         if sim.is_stopped():
             break

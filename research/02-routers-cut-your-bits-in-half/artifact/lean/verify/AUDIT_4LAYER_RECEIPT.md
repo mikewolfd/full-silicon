@@ -1,7 +1,7 @@
 # 4-Layer Mechanical Soundness Audit Receipt (`4D-Verify`)
 
 **Date:** 2026-12-09
-**Auditor:** `4D-Verify` (independent, strictly read-only auditor; all audit scripts and receipts confined to `scratch/thm_4d_lean4/verify/`)
+**Auditor:** `4D-Verify` (independent, strictly read-only auditor; executed in an isolated pre-archival verification workspace prior to packaging `artifact/lean/verify/`)
 **Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0`, cached Mathlib `v4.36.0`)
 **Scope:**
 - `Thm4D1Defs.lean` + `Thm4D1Proofs.lean` vs. frozen `Thm4D1Spec.lean` (29 theorems across 5 theorem groups)
@@ -14,7 +14,7 @@
 - **Layer B (Exhaustive Opaque-Conclusion Vacuity Audit):** **PASS (`35/35`)** — `29/29` `Thm4D1Proofs` + `2/2` `BW16FarkasShard` + `4/4` `BW16FarkasShardDefs` bridges all fail cleanly inside their own tactic proof blocks when their conclusions are replaced by opaque `_AuditVacQ : Prop` in downstream-truncated isolated probes (`0` syntax errors, `0` out-of-span errors, `0` vacuous/contradictory hypotheses).
 - **Layer C (Randomized & Boundary Numerical / Property Falsification + `BW_16` Data Provenance):** **PASS (`7/7` sections, `320,020+` randomized & boundary trials, `0` failures, `24.55 s`, `211.52 MiB` peak RSS)** — including direct AST/text parsing of `BW16FarkasShardData.lean`, `100/100` bit-for-bit match vs. `comp/bw16_farkas_duals.json`, independent regeneration of `BW_16` (`4,320` norm-8 + `61,440` norm-12 relevant vectors) confirming `165/165` Lean normals belong to the true `F_{v_{12}}` normal table + `v_{12}`, and `8/8` adversarial negative-control corruptions strictly rejected.
 
-Machine-readable receipt: [audit_4layer_receipt.json](scratch/thm_4d_lean4/verify/audit_4layer_receipt.json)
+*Provenance note:* Raw machine-readable logs (`audit_4layer_receipt.json`, `axioms_thm4d1.txt`, `axioms_bw16.txt`, `layer_b_isolated_results.json`, `layer_c_results.json`) and helper scripts (`layer_b_vacuity_audit.py`, `layer_c_numerical_audit.py`) were generated in the ephemeral pre-archival audit workspace and summarized verbatim in this receipt; all Lean source modules (`Thm4D1Defs.lean`, `Thm4D1Spec.lean`, `Thm4D1Proofs.lean`) are bundled directly in `artifact/lean/`.
 
 ---
 
@@ -39,7 +39,7 @@ Because `audit_lean_proof.py`'s text-based `find_decl_spans` stops at the first 
 
 ### 3. Exact `#print axioms` Capture (`44/44` Declarations)
 
-All 29 frozen theorems in `Thm4D1Proofs.lean` ([axioms_thm4d1.txt](scratch/thm_4d_lean4/verify/axioms_thm4d1.txt)), both frozen theorems in `BW16FarkasShard.lean`, all 4 soundness bridge theorems, and all 9 elementary helper theorems in `BW16FarkasShardDefs.lean` ([axioms_bw16.txt](scratch/thm_4d_lean4/verify/axioms_bw16.txt)) depend **strictly** on `[propext, Classical.choice, Quot.sound]`:
+All 29 frozen theorems in `Thm4D1Proofs.lean`, both frozen theorems in `BW16FarkasShard.lean`, all 4 soundness bridge theorems, and all 9 elementary helper theorems in `BW16FarkasShardDefs.lean` (archived verbatim below) depend **strictly** on `[propext, Classical.choice, Quot.sound]`:
 - **`sorryAx`:** `0`
 - **`Lean.ofReduceBool` / `Lean.trustCompiler` (`native_decide`):** `0` (pure kernel `decide +kernel` confirmed!)
 - **Custom axioms:** `0`
@@ -126,30 +126,32 @@ Inspecting `audit_lean_proof.py` on all 35 targets revealed three parser edge ca
 
 To guarantee zero false negatives (neither parser artifacts nor downstream theorem failures masking a vacuous target), we ran:
 1. Official `audit_lean_proof.py --spec --run-lean --vacuity-check` on `BW16FarkasShard.lean` (`bw16_farkas_shard100_all_valid`, `bw16_farkas_shard100_sound`): **AUDIT PASSED (0 errors, 0 warnings)**.
-2. Our isolated, downstream-truncated, indentation-aligned auditor [layer_b_vacuity_audit.py](scratch/thm_4d_lean4/verify/layer_b_vacuity_audit.py) across **all 35 theorems** (`29/29` `Thm4D1Proofs.lean` + `2/2` `BW16FarkasShard.lean` + `4/4` `BW16FarkasShardDefs.lean` bridges), verifying for every single target:
+2. Our isolated, downstream-truncated, indentation-aligned auditor (`layer_b_vacuity_audit.py` in the pre-archival audit harness) across **all 35 theorems** (`29/29` `Thm4D1Proofs.lean` + `2/2` `BW16FarkasShard.lean` + `4/4` `BW16FarkasShardDefs.lean` bridges), verifying for every single target:
    - `returncode != 0`,
    - `out_of_span_error_count == 0` (truncated immediately after the target theorem, closing `end BW16Farkas` when needed),
    - `has_unknown_identifier == False` and `has_unexpected_token == False` (zero parse/scoping errors),
    - Failure occurs strictly inside the theorem's own tactic proof block trying to discharge `_AuditVacQ`.
 
-**Result: `35 / 35` PASS (ZERO vacuous proofs, ZERO contradictory hypothesis sets).** Full per-theorem probe logs and error snippets are archived in [layer_b_isolated_results.json](scratch/thm_4d_lean4/verify/layer_b_isolated_results.json).
+**Result: `35 / 35` PASS (ZERO vacuous proofs, ZERO contradictory hypothesis sets).** (Per-theorem logs summarized from the pre-archival `layer_b_isolated_results.json` run.)
 
 ### Non-Blocking Unused-Variable Linter Notes (Informational)
-Lean's unused-variable linter flagged two hypotheses in `Thm4D1Proofs.lean` that are mathematically stronger than needed (matching the paper's physical domain hypotheses, NOT vacuity bugs):
+Lean's unused-variable linter flags four hypotheses in `Thm4D1Proofs.lean` that are mathematically stronger than needed (matching the paper's physical domain hypotheses, NOT vacuity bugs):
 - `moe_layer_cake_integral_cap` (L963): `hf : 0 < f_max` is unused because the integral identity holds for all `f_max : ℝ` by linearity.
 - `cot_critical_no_finite_excursion` (L1253): `hq_lt : q_F < 1` is unused because no positive solution `E₁` exists for any `q_F ≥ qCrit(p_det)`.
+- `renyi2_fisher_quad_bound` (L1331): `hmax : ∀ y, p y ≤ p y₁` is unused because the variance bound holds for any pivot `y₁` (tightest at an argmax).
+- `block_hadamard_commutator_diag_entry` (L1942): `hg : 0 < g` is unused because `i : Fin g` already precludes `g = 0` in the diagonal-entry proof.
 
 ---
 
 ## Layer C — Randomized & Boundary Numerical / Property Falsification (`7 / 7` PASS)
 
-Script: [layer_c_numerical_audit.py](scratch/thm_4d_lean4/verify/layer_c_numerical_audit.py) (`OMP_NUM_THREADS=1`, wall `24.55 s`, peak RSS `211.52 MiB` `< 512 MiB` cap). Detailed JSON: [layer_c_results.json](scratch/thm_4d_lean4/verify/layer_c_results.json).
+Pre-archival audit script: `layer_c_numerical_audit.py` (`OMP_NUM_THREADS=1`, wall `24.55 s`, peak RSS `211.52 MiB` `< 512 MiB` cap; summarized below from `layer_c_results.json`).
 
 | Section | Scope & Trial Counts | Key Quantitative Metrics | Verdict |
 | :--- | :--- | :--- | :--- |
 | **1. Paper #2 Thm. 1** | `50,013` `cH(t)` points (+ 60-digit Decimal near `0`), `50,000` Sason–Verdú `(p, q)` pairs (incl. sparse exact zeros & `p=q`), `20,000` softmax pairs (`±1e4`, constant shifts), `5,000` curved `C^1` Fisher–Rao paths | Sharp two-point 60-digit ratios at `ε=10^-7`: `0.9999999984` (`ω=0.1`), `0.9999999898` (`ω=1`), `0.9999999846` (`ω=3`), `0.9999999802` (`ω=10`); max random SV tightness `0.99999612`; max FR ratio `0.99964098` | **PASS** (`0` fail) |
-| **2. Paper #2 Lem. 1 & Thm. 2** | `50,000` vocab-free KL perturbation trials, `10,000` layer-cake integrals (32-pt GL split at kink `σ_bar/B_η`), `5,000` two-sided `Θ(2^-R)` sandwiches | `max(osc / (√2 ‖Δz‖_2)) = 1.0` (exact tightness); `max_layer_cake_rel_err = 5.70e-16`; `max |ratio - 1|` at `R=30` = `4.02e-8` | **PASS** (`0` fail) |
-| **3. Paper #2 Thm. 3 & Lem. 2** | `20,000` CoT subcritical/supercritical/boundary trials, `50,000` Rényi-2 trace & Fisher quadratic form trials | `max_cot_fixed_point_rel_err = 4.12e-16`; `max(q_res / trace) = 1.0`; `max(Var / (q_res osc^2)) = 1.0` | **PASS** (`0` fail) |
+| **2. Paper #2 Lem. 2 & Thm. 2** | `50,000` vocab-free KL perturbation trials, `10,000` layer-cake integrals (32-pt GL split at kink `σ_bar/B_η`), `5,000` two-sided `Θ(2^-R)` sandwiches | `max(osc / (√2 ‖Δz‖_2)) = 1.0` (exact tightness); `max_layer_cake_rel_err = 5.70e-16`; `max |ratio - 1|` at `R=30` = `4.02e-8` | **PASS** (`0` fail) |
+| **3. Paper #2 Thm. 3 & Lem. 3** | `20,000` CoT subcritical/supercritical/boundary trials, `50,000` Rényi-2 trace & Fisher quadratic form trials | `max_cot_fixed_point_rel_err = 4.12e-16`; `max(q_res / trace) = 1.0`; `max(Var / (q_res osc^2)) = 1.0` | **PASS** (`0` fail) |
 | **4. Paper #3 Thm. 1** | `20,000` pointwise energy-split & NSR invariance vs. blow-up trials, `10,000` finite-expectation blow-up trials (`d ∈ {2,4,16,64}`, `κ ∈ [0, 1e4]`) | `max_pointwise_rel_err = 3.58e-14` (condition-normalized); `max_blowup_ratio_rel_err = 1.40e-12`; `max_nsr_rel_err = 4.73e-8` | **PASS** (`0` fail) |
 | **5. Paper #3 Thm. 5** | Sylvester Hadamard `s = 0..6`, `10,000` block-`g` commutator + diagonal + zero-iff trials, `20,000` pre-gate & strict sigmoid contraction trials | `sylvester_max_orth_err = 2.22e-16`; `sylvester_max_flat_err = 1.11e-16`; `max_commutator_rel_err = 4.80e-15`; `max_diag_rel_err = 4.96e-16` | **PASS** (`0` fail) |
 | **6. `D4LiuSpec` Checks** | `D4Basis` (`det=2`, checkerboard on `[-2,2]^4`), `G(D_4)`, 2D hex recovery, `G_sphere(d) < G_liu_univ(d)` for `d=2..16`, 4D chain, Ajjanagadde concavity `d=2..10` | `G(D_4) = 0.0766032346`; `liuFacetBound(2,6) = 0.0801875374` (`abs_err = 1.39e-17` vs. `5/(36√3)`); `G_sphere(4) = 0.075026 < G_liu_univ(4) = 0.075796 < liuFacetBound(4,24) = 0.076093 < G(D_4) = 0.076603`; `15/15` dims `d=2..16` strictly above sphere; `max_second_diff = -1.51e-5 < 0` | **PASS** (`0` fail) |
@@ -158,5 +160,5 @@ Script: [layer_c_numerical_audit.py](scratch/thm_4d_lean4/verify/layer_c_numeric
 ---
 
 ## Read-Only Compliance Check
-- Zero files modified in `packages/`, `research/`, `docs/`, `.tickets/`, or `scratch/thm_4d_lean4/lean4/*.lean` (all `.lean` mtimes untouched at `05:34`–`06:07`, strictly prior to audit start at `06:08`).
-- All audit scripts, helper probes, and receipts live exclusively inside `scratch/thm_4d_lean4/verify/`.
+- Zero files modified in `packages/`, `research/`, `docs/`, `.tickets/`, or the pre-archival Lean source files (all `.lean` mtimes untouched at `05:34`–`06:07`, strictly prior to audit start at `06:08`).
+- All audit scripts, helper probes, and ephemeral raw logs remained isolated inside the pre-archival verification workspace; the finalized summary receipt is archived here in `artifact/lean/verify/AUDIT_4LAYER_RECEIPT.md`.

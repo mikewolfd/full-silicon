@@ -1,0 +1,321 @@
+{
+  "dataset": "One global index over the same 1,000,000 1024-dimensional Cohere MS MARCO passage embeddings and 1,000 distinct dev queries used in the single-index vs ten-shard study. Ground truth is exhaustive top ten over all 1M passages.",
+  "driver_sha256": "2199ebea0eefc0d4ad6bc1c26e439fa3c902b6fe474ac5531f1f100e6f2e9ef5",
+  "method": "Within each Mac, both devices search exactly the same compressed pq4d_c16 index, global codebook and FP16 rerank store. CPU uses the native NEON search and reranker with four threads. Explicit Metal uses the public search_dense API with verified Metal stage-one scoring and FP16 reranking, MLX capped at 5 GiB. Each search returns NumPy results after GPU evaluation and transfer. Both arms calibrate real one-query calls and check 9,951 hits per 10,000 slots in every timed block. Five paired rounds alternate ABBA and BAAB, two passes of 1,000 queries per device in each round, with identical seeded order for both arms. Timers include per-query dispatch and result materialization, excluding construction, GPU staging, warmup and recall verification. p50 and p99 are medians of round quantiles, ratios are medians of within-round p50 ratios.",
+  "results": [
+    {
+      "cpu_backend": "neon",
+      "mlx": "0.32.4",
+      "platform": "26.6",
+      "threads": 4,
+      "queries": 1000,
+      "matched_hits": 9951,
+      "slots": 10000,
+      "hashes": {
+        "corpus.npy": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+        "gt_ids.npy": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4",
+        "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+      },
+      "calibration": {
+        "cpu": {
+          "low_depth": 64,
+          "high_depth": 64,
+          "low_hits": 9951,
+          "high_hits": 9951,
+          "queries_at_high_depth": 0
+        },
+        "metal": {
+          "low_depth": 64,
+          "high_depth": 64,
+          "low_hits": 9951,
+          "high_hits": 9951,
+          "queries_at_high_depth": 0
+        }
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "order": [
+            "cpu",
+            "metal",
+            "metal",
+            "cpu"
+          ],
+          "cpu": {
+            "p50_ms": 1.188167,
+            "p99_ms": 1.81080559
+          },
+          "metal": {
+            "p50_ms": 2.0694790000000003,
+            "p99_ms": 2.3447858299999997
+          },
+          "metal_over_cpu": 1.7417408495607103,
+          "metal_minus_cpu_ms": 0.8813120000000003
+        },
+        {
+          "round": 2,
+          "order": [
+            "metal",
+            "cpu",
+            "cpu",
+            "metal"
+          ],
+          "cpu": {
+            "p50_ms": 1.139354,
+            "p99_ms": 1.23200583
+          },
+          "metal": {
+            "p50_ms": 2.0651460000000004,
+            "p99_ms": 2.27746074
+          },
+          "metal_over_cpu": 1.812558695541509,
+          "metal_minus_cpu_ms": 0.9257920000000004
+        },
+        {
+          "round": 3,
+          "order": [
+            "cpu",
+            "metal",
+            "metal",
+            "cpu"
+          ],
+          "cpu": {
+            "p50_ms": 1.0978955,
+            "p99_ms": 1.2067934999999999
+          },
+          "metal": {
+            "p50_ms": 2.064375,
+            "p99_ms": 2.2347480899999996
+          },
+          "metal_over_cpu": 1.8803019048716387,
+          "metal_minus_cpu_ms": 0.9664795000000002
+        },
+        {
+          "round": 4,
+          "order": [
+            "metal",
+            "cpu",
+            "cpu",
+            "metal"
+          ],
+          "cpu": {
+            "p50_ms": 1.100104,
+            "p99_ms": 1.1968286700000001
+          },
+          "metal": {
+            "p50_ms": 2.0795624999999998,
+            "p99_ms": 2.2531745
+          },
+          "metal_over_cpu": 1.8903326412775519,
+          "metal_minus_cpu_ms": 0.9794584999999998
+        },
+        {
+          "round": 5,
+          "order": [
+            "cpu",
+            "metal",
+            "metal",
+            "cpu"
+          ],
+          "cpu": {
+            "p50_ms": 1.1123750000000001,
+            "p99_ms": 1.83028625
+          },
+          "metal": {
+            "p50_ms": 2.0753965,
+            "p99_ms": 2.30158699
+          },
+          "metal_over_cpu": 1.8657345769187548,
+          "metal_minus_cpu_ms": 0.9630215
+        }
+      ],
+      "active_gpu_bytes": 2184055104,
+      "peak_gpu_bytes": 2208222064,
+      "verified_metal_stage1_and_rerank": true,
+      "chip": "M4 Pro",
+      "summary": {
+        "cpu": {
+          "p50_ms": 1.1123750000000001,
+          "p99_ms": 1.23200583
+        },
+        "metal": {
+          "p50_ms": 2.0694790000000003,
+          "p99_ms": 2.27746074
+        },
+        "median_paired_metal_over_cpu": 1.8657345769187548,
+        "paired_ratio_range": [
+          1.7417408495607103,
+          1.8903326412775519
+        ],
+        "median_paired_metal_minus_cpu_ms": 0.9630215
+      },
+      "job": "job-25bf8757dca2",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "swap_delta_mib": 0.0,
+        "peak_phys_footprint_mib": 4936.176,
+        "thermal_state_start": "fair",
+        "thermal_state_end": "fair",
+        "duration_sec": 53.9623294160001
+      }
+    },
+    {
+      "cpu_backend": "neon",
+      "mlx": "0.32.5",
+      "platform": "27.2.1",
+      "threads": 4,
+      "queries": 1000,
+      "matched_hits": 9951,
+      "slots": 10000,
+      "hashes": {
+        "corpus.npy": "079481e16163a07d9517bcaa0d8d52e553c167c75e747f0fccbee489824d01a0",
+        "gt_ids.npy": "cce79f384da34791662d8af081e65b877568a3b3a010c5bc72980d05c3db6ff4",
+        "queries.npy": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+      },
+      "calibration": {
+        "cpu": {
+          "low_depth": 64,
+          "high_depth": 64,
+          "low_hits": 9951,
+          "high_hits": 9951,
+          "queries_at_high_depth": 0
+        },
+        "metal": {
+          "low_depth": 64,
+          "high_depth": 64,
+          "low_hits": 9951,
+          "high_hits": 9951,
+          "queries_at_high_depth": 0
+        }
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "order": [
+            "cpu",
+            "metal",
+            "metal",
+            "cpu"
+          ],
+          "cpu": {
+            "p50_ms": 1.7135,
+            "p99_ms": 1.75100175
+          },
+          "metal": {
+            "p50_ms": 2.733708,
+            "p99_ms": 2.8355058300000002
+          },
+          "metal_over_cpu": 1.5953942223519113,
+          "metal_minus_cpu_ms": 1.020208
+        },
+        {
+          "round": 2,
+          "order": [
+            "metal",
+            "cpu",
+            "cpu",
+            "metal"
+          ],
+          "cpu": {
+            "p50_ms": 1.714625,
+            "p99_ms": 1.7719340799999999
+          },
+          "metal": {
+            "p50_ms": 2.731375,
+            "p99_ms": 2.8465049999999996
+          },
+          "metal_over_cpu": 1.592986804694904,
+          "metal_minus_cpu_ms": 1.0167499999999998
+        },
+        {
+          "round": 3,
+          "order": [
+            "cpu",
+            "metal",
+            "metal",
+            "cpu"
+          ],
+          "cpu": {
+            "p50_ms": 1.714166,
+            "p99_ms": 1.7555058300000002
+          },
+          "metal": {
+            "p50_ms": 2.737208,
+            "p99_ms": 2.83209024
+          },
+          "metal_over_cpu": 1.5968161776630734,
+          "metal_minus_cpu_ms": 1.0230419999999998
+        },
+        {
+          "round": 4,
+          "order": [
+            "metal",
+            "cpu",
+            "cpu",
+            "metal"
+          ],
+          "cpu": {
+            "p50_ms": 1.7144375,
+            "p99_ms": 1.75517033
+          },
+          "metal": {
+            "p50_ms": 2.7364585,
+            "p99_ms": 2.83504283
+          },
+          "metal_over_cpu": 1.5961261346651598,
+          "metal_minus_cpu_ms": 1.0220209999999998
+        },
+        {
+          "round": 5,
+          "order": [
+            "cpu",
+            "metal",
+            "metal",
+            "cpu"
+          ],
+          "cpu": {
+            "p50_ms": 1.7143955,
+            "p99_ms": 1.75058899
+          },
+          "metal": {
+            "p50_ms": 2.7376245,
+            "p99_ms": 2.82692074
+          },
+          "metal_over_cpu": 1.5968453603617134,
+          "metal_minus_cpu_ms": 1.023229
+        }
+      ],
+      "active_gpu_bytes": 2184055104,
+      "peak_gpu_bytes": 2208222064,
+      "verified_metal_stage1_and_rerank": true,
+      "chip": "M5",
+      "summary": {
+        "cpu": {
+          "p50_ms": 1.7143955,
+          "p99_ms": 1.75517033
+        },
+        "metal": {
+          "p50_ms": 2.7364585,
+          "p99_ms": 2.83504283
+        },
+        "median_paired_metal_over_cpu": 1.5961261346651598,
+        "paired_ratio_range": [
+          1.592986804694904,
+          1.5968453603617134
+        ],
+        "median_paired_metal_minus_cpu_ms": 1.0220209999999998
+      },
+      "job": "job-33436bd987f9",
+      "bundle_id": "d92f645e57ed01a608d10193d69cf2b2d38b79a5a70d16471067c9110f63c4d4",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "swap_delta_mib": 0.0,
+        "peak_phys_footprint_mib": 4880.255,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "duration_sec": 63.831317750009475
+      }
+    }
+  ]
+}

@@ -762,6 +762,8 @@ def test_mach_host_memory_sampling_and_estimate_arithmetic_cpu(monkeypatch: pyte
     assert snap.page_size_bytes > 0
     if sys.platform == "darwin":
         assert snap.source == "mach_host_statistics64"
+        assert 0 < snap.wired_bytes <= snap.host_mem_bytes
+        assert snap.wired_bytes % snap.page_size_bytes == 0
         assert snap.host_mem_bytes > 0
         assert snap.available_bytes > 0
         assert snap.healthy_bytes > 0
@@ -784,10 +786,10 @@ def test_mach_host_memory_sampling_and_estimate_arithmetic_cpu(monkeypatch: pyte
         page_size_bytes=ps,
         enable_compression_credit=True,
     )
-    # reclaimable = (100 - 10) + 20 + 5 = 115; comp_occ == 0 -> credit = 80 // 2 = 40
-    assert cred0 == 40 * ps
-    assert avail_no_comp == (115 + 40) * ps
-    assert healthy_no_comp == (115 + 20) * ps
+    # reclaimable = (100 - 10) + 20 + 5 = 115; comp_occ == 0 -> NO assumed 50% credit (fs-mwb1)
+    assert cred0 == 0
+    assert avail_no_comp == 115 * ps
+    assert healthy_no_comp == 115 * ps
 
     # High compression (comp_stored // 2 >= comp_occ) -> half anonymous pages credited
     avail_hi, _, cred_hi = estimate_host_memory_bytes(
@@ -930,7 +932,7 @@ def test_live_memory_governor_adaptation_hysteresis_and_mlx_hooks_cpu(
     # 6. Stateful hysteresis: critical -> 1 healthy poll stays throttled -> 2nd healthy poll relaxes!
     cache_calls: list[int] = []
     clear_calls: list[int] = []
-    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb: cache_calls.append(int(mb)))
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda mb, **_kw: cache_calls.append(int(mb)))
     monkeypatch.setattr("fast_shared.bench.clear_mlx_arena", lambda mb: clear_calls.append(int(mb)))
 
     shed_count = [0]

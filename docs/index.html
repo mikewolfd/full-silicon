@@ -660,7 +660,7 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
         <div class="section-header">
           <p class="section-kicker mono">Works With Your Tools</p>
           <h2>Keep the tools you already have.</h2>
-          <p>Full Silicon speaks the same language as OpenAI, Anthropic and Ollama. One command, <code>make serve</code>, starts a single local daemon for all of them. Point an app, script or agent at your Mac instead of the cloud, and keep working.</p>
+          <p>Full Silicon speaks the same language as OpenAI, Anthropic and Ollama. Run <code>make serve</code> from the repository root to serve your installed models on one port. Point an app, script or agent at your Mac instead of the cloud, and keep working.</p>
         </div>
         <div class="office-grid">
           <div class="office"><h3>Apps built for Ollama</h3><p>Document chat, file search and note apps switch over with one setting, with the whole system working underneath.</p></div>
@@ -946,8 +946,8 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius
 
   const SNIPPETS = {
     serve: {
-      raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nmake build      # Full Silicon + a starter model (~0.15–0.35 GB)\nmake serve      # One daemon for your OpenAI, Anthropic and Ollama tools\n\n# Point your app at http://127.0.0.1:8080/v1\n# For Ollama apps: make serve SERVE_ARGS=--ollama-port   (port 11434)',
-      html: '<span class="code-cmd">git clone</span> https://github.com/mikewolfd/full-silicon\n<span class="code-cmd">cd</span> full-silicon\n<span class="code-cmd">make build</span>      <span class="code-comment"># Full Silicon + a starter model (~0.15–0.35 GB)</span>\n<span class="code-cmd">make serve</span>      <span class="code-comment"># One daemon for your OpenAI, Anthropic and Ollama tools</span>\n\n<span class="code-comment"># Point your app at http://127.0.0.1:8080/v1</span>\n<span class="code-comment"># For Ollama apps: make serve SERVE_ARGS=--ollama-port   (port 11434)</span>'
+      raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nmake build      # BGE-small embeddings (~0.15–0.35 GB)\nmake serve      # Start the local server\n\n# Embeddings endpoint at http://127.0.0.1:8080/v1/embeddings\n# For chat, run make build PACKAGES=bge-small,gemma4 before make serve\n# For the Ollama port (11434), use make serve SERVE_ARGS=--ollama-port',
+      html: '<span class="code-cmd">git clone</span> https://github.com/mikewolfd/full-silicon\n<span class="code-cmd">cd</span> full-silicon\n<span class="code-cmd">make build</span>      <span class="code-comment"># BGE-small embeddings (~0.15–0.35 GB)</span>\n<span class="code-cmd">make serve</span>      <span class="code-comment"># Start the local server</span>\n\n<span class="code-comment"># Embeddings endpoint at http://127.0.0.1:8080/v1/embeddings</span>\n<span class="code-comment"># For chat, run make build PACKAGES=bge-small,gemma4 before make serve</span>\n<span class="code-comment"># For the Ollama port (11434), use make serve SERVE_ARGS=--ollama-port</span>'
     },
     embed: {
       raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nuv sync --python 3.13 --package fast-bge-small --inexact\nmake -C packages/fast-bge-small native\n.venv/bin/bge-small setup-weights\n\n# Runs your GPU + 16-core Neural Engine together (~150 MB weights)\n.venv/bin/python -c \'\nfrom fast_bge_small import FastBgeSmall\nengine = FastBgeSmall(default_mode="hetero")\nvectors = engine.encode_texts(["Ocean currents carry heat.", "A piano has 88 keys."])\nprint(vectors.shape)\n\'',

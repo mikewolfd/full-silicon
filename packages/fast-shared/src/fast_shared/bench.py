@@ -17,6 +17,7 @@ import platform
 import re
 import resource
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ import warnings
 import numpy as np
 
 from . import worker_hooks as _worker_hooks
-from .paths import artifact_completeness_score, resolve_git_worktree_primary_root
+from .paths import resolve_home_dir
 from .agx_telemetry import (
     AgxTelemetryWindow,
     gpu_dvfs_prewarm,
@@ -64,6 +65,7 @@ _TVMI_PHYS_FOOTPRINT_OFFSET = 144
 _TVMI_NEURAL_FOOTPRINT_OFFSET = 304
 _TVMI_NEURAL_NOFOOTPRINT_OFFSET = 320
 _TVMI_NEURAL_NOFOOTPRINT_TOTAL_OFFSET = 356
+_TVMI_NEURAL_NOFOOTPRINT_PEAK_OFFSET = 364
 
 _VM_REGION_SUBMAP_INFO_COUNT_64 = 21
 _VRS_PAGES_RESIDENT_OFFSET = 24
@@ -99,6 +101,8 @@ _CHIP_L2_SLC_BYTES: dict[str, int] = {
     "M5": 16 * 1024 * 1024,
     "M5 Pro": 24 * 1024 * 1024,
     "M5 Max": 48 * 1024 * 1024,
+    "M5 Ultra": 96 * 1024 * 1024,
+    "M6": 16 * 1024 * 1024,
 }
 _LOW_BIN_MAX_ROOFLINE: dict[str, tuple[float, int]] = {
     "M4 Max": (410.0, 36 * 1024 * 1024),
@@ -122,13 +126,8 @@ _ROOFLINE_BW_METRIC_KEYS: tuple[str, ...] = (
     "cand_gbps",
 )
 _HOST_DRAM_ROOFLINE_CACHE: tuple[float | None, int | None] | None = None
-_APPLE_SILICON_MATCH_ORDER: tuple[str, ...] = (
-    "Apple M5 Max",
-    "Apple M5 Pro",
-    "Apple M5",
-    "Apple M4 Max",
-    "Apple M4 Pro",
-    "Apple M4",
+_APPLE_SILICON_MATCH_ORDER: tuple[str, ...] = tuple(
+    sorted(SUPPORTED_APPLE_SILICON_PROFILES, key=len, reverse=True)
 )
 _APPLE_SILICON_BRAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (
@@ -201,10 +200,26 @@ def get_unified_memory_footprint(pid: int | None = None) -> dict[str, float | in
     ``probe_four_bucket_memory()`` or ``FourBucketMemoryProbe`` when full 4-bucket accounting
     is needed. Falls back cleanly to ``ru_maxrss`` on non-Darwin platforms.
     """
-    ru_self = resource.getrusage(resource.RUSAGE_SELF)
-    is_darwin = platform.system() == "Darwin"
-    rss_bytes = int(ru_self.ru_maxrss) if is_darwin else int(ru_self.ru_maxrss) * 1024
+    sys_name = platform.system()
+    is_darwin = sys_name == "Darwin"
+    self_pid = os.getpid()
+    if pid is None:
+        target_pid = self_pid
+    elif isinstance(pid, (bool, np.bool_)) or not isinstance(pid, (int, np.integer)):
+        raise ValueError(f"pid must be a positive integer or None, got {pid!r}")
+    else:
+        target_pid = int(pid)
+        if target_pid <= 0 or target_pid > 0x7FFFFFFF:
+            raise ValueError(f"pid must be a positive 32-bit integer or None, got {pid!r}")
+
     if not is_darwin:
+        if target_pid != self_pid:
+            raise NotImplementedError(
+                f"get_unified_memory_footprint(pid={target_pid}) only supports the current "
+                f"process ({self_pid}) on {sys_name}"
+            )
+        ru_self = resource.getrusage(resource.RUSAGE_SELF)
+        rss_bytes = int(ru_self.ru_maxrss) * 1024
         return {
             "phys_footprint_bytes": rss_bytes,
             "lifetime_max_phys_footprint_bytes": rss_bytes,
@@ -214,11 +229,11 @@ def get_unified_memory_footprint(pid: int | None = None) -> dict[str, float | in
         }
 
     buf = ctypes.create_string_buffer(512)
-    target_pid = os.getpid() if pid is None else int(pid)
     rc = _load_libproc().proc_pid_rusage(target_pid, _RUSAGE_INFO_V4, ctypes.byref(buf))
     if rc != 0:
         raise OSError(f"proc_pid_rusage failed for pid={target_pid} (rc={rc})")
 
+    rss_bytes = int.from_bytes(buf.raw[_RESIDENT_SIZE_OFFSET : _RESIDENT_SIZE_OFFSET + 8], "little")
     phys_now = int.from_bytes(buf.raw[_PHYS_FOOTPRINT_OFFSET : _PHYS_FOOTPRINT_OFFSET + 8], "little")
     phys_peak = int.from_bytes(
         buf.raw[_LIFETIME_MAX_FOOTPRINT_OFFSET : _LIFETIME_MAX_FOOTPRINT_OFFSET + 8], "little"
@@ -237,14 +252,171 @@ def peak_footprint_gb(pid: int | None = None) -> float:
     return float(get_unified_memory_footprint(pid=pid)["peak_footprint_gb"])
 
 
+_MODEL_SYMLINK_SUFFIXES: tuple[str, ...] = (
+    ".safetensors",
+    ".bin",
+    ".gguf",
+    ".npz",
+    ".mlpackage",
+    ".mlmodelc",
+)
+_ML_BUNDLE_DIR_SUFFIXES: tuple[str, ...] = (".mlpackage", ".mlmodelc")
+_MAX_SYMLINK_SCAN_DEPTH: int = 1
+_MAX_ML_BUNDLE_SCAN_DEPTH: int = 4
+_MAX_SYMLINK_SCAN_ENTRIES: int = 4096
+
+
+def _resolve_symlink_fast(
+    entry_path: str,
+    cur_dir: str,
+    canon_parent_cache: dict[str, str | None],
+) -> tuple[str, os.stat_result] | None:
+    """Resolve ``entry_path`` strictly (skipping broken links/cycles), caching canonical parent dirs.
+
+    ``cur_dir`` MUST already be canonical (symlink-free) so leading ``..`` segments resolve lexically.
+    """
+    try:
+        link = os.readlink(entry_path)
+    except OSError:
+        return None
+    if link and link != "." and not link.endswith(("/", "/.")):
+        parent: str | None = None
+        leaf = ""
+        if os.path.isabs(link):
+            if ".." not in link.split("/"):
+                parent, leaf = os.path.split(os.path.normpath(link))
+        else:
+            parts = [p for p in link.split("/") if p and p != "."]
+            n_up = 0
+            while n_up < len(parts) and parts[n_up] == "..":
+                n_up += 1
+            rest = parts[n_up:]
+            if rest and ".." not in rest:
+                base = cur_dir
+                for _ in range(n_up):
+                    base = os.path.dirname(base)
+                parent = os.path.join(base, *rest[:-1]) if len(rest) > 1 else base
+                leaf = rest[-1]
+        if parent is not None and leaf and leaf not in (".", ".."):
+            if parent in canon_parent_cache:
+                canon_parent = canon_parent_cache[parent]
+            else:
+                try:
+                    canon_parent = os.path.realpath(parent, strict=True)
+                except (OSError, RuntimeError):
+                    canon_parent = None
+                canon_parent_cache[parent] = canon_parent
+            if canon_parent is None:
+                return None
+            cand = os.path.join(canon_parent, leaf)
+            try:
+                st = os.lstat(cand)
+            except OSError:
+                return None
+            if not stat.S_ISLNK(st.st_mode):
+                return cand, st
+    try:
+        target = os.path.realpath(entry_path, strict=True)
+        return target, os.stat(target)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _expand_dir_model_symlinks(dir_path: str, dir_prefix: str) -> list[str]:
+    """Return resolved targets for symlinked model artifacts under ``dir_path`` outside ``dir_prefix``."""
+    expanded: list[str] = []
+    visited_dirs: set[tuple[int, int]] = set()
+    try:
+        st_root = os.stat(dir_path)
+        visited_dirs.add((st_root.st_dev, st_root.st_ino))
+    except OSError:
+        return expanded
+
+    canon_parent_cache: dict[str, str | None] = {dir_path: dir_path}
+    stack: list[tuple[str, int, bool]] = [(dir_path, 0, dir_path.lower().endswith(_ML_BUNDLE_DIR_SUFFIXES))]
+    seen_entries = 0
+    while stack:
+        cur_dir, depth, in_bundle = stack.pop()
+        canon_parent_cache.setdefault(cur_dir, cur_dir)
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        sub_dirs: list[tuple[str, int, bool]] = []
+        for entry in entries:
+            seen_entries += 1
+            if seen_entries > _MAX_SYMLINK_SCAN_ENTRIES:
+                return expanded
+            name_low = entry.name.lower()
+            try:
+                is_link = entry.is_symlink()
+            except OSError:
+                continue
+            if is_link:
+                if not name_low.endswith(_MODEL_SYMLINK_SUFFIXES):
+                    continue
+                resolved = _resolve_symlink_fast(entry.path, cur_dir, canon_parent_cache)
+                if resolved is None:
+                    continue
+                target, st_t = resolved
+                if stat.S_ISDIR(st_t.st_mode):
+                    t_prefix = target.rstrip("/") + "/"
+                    if t_prefix != dir_prefix and not t_prefix.startswith(dir_prefix):
+                        expanded.append(t_prefix)
+                elif stat.S_ISREG(st_t.st_mode):
+                    if not target.startswith(dir_prefix):
+                        expanded.append(target)
+                continue
+
+            if entry.name.startswith("."):
+                continue
+            child_is_bundle = in_bundle or name_low.endswith(_ML_BUNDLE_DIR_SUFFIXES)
+            child_max_depth = _MAX_ML_BUNDLE_SCAN_DEPTH if child_is_bundle else _MAX_SYMLINK_SCAN_DEPTH
+            if depth >= child_max_depth:
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                st_sub = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            key = (st_sub.st_dev, st_sub.st_ino)
+            if key in visited_dirs:
+                continue
+            visited_dirs.add(key)
+            sub_dirs.append((entry.path, depth + 1, child_is_bundle))
+        for sub in reversed(sub_dirs):
+            stack.append(sub)
+    return expanded
+
+
 def _normalize_model_prefixes(model_directories: Sequence[str | Path] | None) -> tuple[str, ...]:
     if not model_directories:
         return ()
     out: list[str] = []
     for raw in model_directories:
-        rp = os.path.realpath(os.fspath(raw))
-        if os.path.isfile(rp):
+        raw_str = os.path.expanduser(os.fspath(raw))
+        try:
+            rp = os.path.realpath(raw_str, strict=True)
+            st = os.stat(rp)
+        except FileNotFoundError:
+            if os.path.islink(raw_str.rstrip("/") or "/"):
+                continue
+            try:
+                rp = os.path.realpath(raw_str)
+            except (OSError, RuntimeError):
+                continue
+            out.append(rp.rstrip("/") + "/")
+            continue
+        except (OSError, RuntimeError):
+            continue
+        if stat.S_ISREG(st.st_mode):
             out.append(rp)
+        elif stat.S_ISDIR(st.st_mode):
+            dir_prefix = rp.rstrip("/") + "/"
+            out.append(dir_prefix)
+            out.extend(_expand_dir_model_symlinks(rp, dir_prefix))
         else:
             out.append(rp.rstrip("/") + "/")
     return tuple(dict.fromkeys(out))
@@ -270,6 +442,7 @@ def probe_task_vm_info() -> dict[str, int | bool]:
             "ledger_tag_neural_footprint_bytes": 0,
             "ledger_tag_neural_nofootprint_bytes": 0,
             "ledger_tag_neural_nofootprint_total_bytes": 0,
+            "ledger_tag_neural_nofootprint_peak_bytes": 0,
         }
 
     lib, task_self = _load_libsystem()
@@ -300,6 +473,7 @@ def probe_task_vm_info() -> dict[str, int | bool]:
         "ledger_tag_neural_footprint_bytes": _i64(_TVMI_NEURAL_FOOTPRINT_OFFSET),
         "ledger_tag_neural_nofootprint_bytes": _i64(_TVMI_NEURAL_NOFOOTPRINT_OFFSET),
         "ledger_tag_neural_nofootprint_total_bytes": _i64(_TVMI_NEURAL_NOFOOTPRINT_TOTAL_OFFSET),
+        "ledger_tag_neural_nofootprint_peak_bytes": _i64(_TVMI_NEURAL_NOFOOTPRINT_PEAK_OFFSET),
     }
 
 
@@ -627,16 +801,19 @@ class FourBucketMemoryProbe:
             int(fp.get("lifetime_max_phys_footprint_bytes", phys_b)),
             int(rusage_v6["lifetime_max_phys_footprint_bytes"]) if rusage_v6 is not None else 0,
         )
-        peak_neural_b = max(
+        # Do NOT add rusage_v6.ri_lifetime_max_neural_footprint onto peak_phys_b: it overlaps
+        # ri_phys_footprint (ledger_tag_neural_footprint). Only ledger_tag_neural_nofootprint
+        # (and its rev7 peak) is excluded from phys_footprint.
+        peak_neural_nf_b = max(
             neural_nf_b,
-            int(rusage_v6["lifetime_max_neural_footprint_bytes"]) if rusage_v6 is not None else 0,
+            max(0, int(vm.get("ledger_tag_neural_nofootprint_peak_bytes") or 0)),
         )
 
         combined_model_b = phys_b + neural_nf_b + model_map_b + daemon_delta_b
         combined_all_b = phys_b + neural_nf_b + all_map_b + daemon_delta_b
         # Lifetime-max phys_footprint already captures mapped pages when they were resident at peak,
         # so do not double-count current clean mapped_files onto lifetime_max_phys_footprint_bytes.
-        peak_combined_model_b = max(combined_model_b, peak_phys_b + peak_neural_b)
+        peak_combined_model_b = max(combined_model_b, peak_phys_b + peak_neural_nf_b)
 
         return {
             "phys_footprint": fp,
@@ -2099,7 +2276,10 @@ def collect_daemon_four_bucket_metrics(
     daemon_fp_delta_bytes = int(daemon_info.get("total_footprint_delta_bytes", 0))
     daemon_rss_delta_bytes = int(daemon_info.get("total_rss_delta_bytes", 0))
     combined_model_bytes = phys_bytes + neural_nf_bytes + mapped_model_bytes + daemon_fp_delta_bytes
-    peak_neural_bytes = max(neural_nf_bytes, max_neural_rusage_bytes)
+    neural_nf_peak_bytes = (
+        max(0, int(vm_info.get("ledger_tag_neural_nofootprint_peak_bytes") or 0)) if in_process else 0
+    )
+    peak_neural_bytes = max(neural_nf_bytes, neural_nf_peak_bytes)
     peak_combined_model_bytes = max(combined_model_bytes, max_phys_bytes + peak_neural_bytes)
 
     return {
@@ -2198,23 +2378,212 @@ def _extract_marked_json(text: str, markers: Sequence[str]) -> Any | None:
     return None
 
 
-def _kill_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
+def _orphan_candidates() -> set[int]:
+    # Limit ownership checks to newly reparented workers, including sessions
+    # created and orphaned between two observations of the coordinator.
+    if sys.platform == "darwin":
+        from fast_worker.placement import _list_darwin_child_pids
+
+        return set(_list_darwin_child_pids(1))
+    if sys.platform.startswith("linux"):
+        from fast_worker.placement import _snapshot_procfs_pid_tree
+
+        children, _, _ = _snapshot_procfs_pid_tree()
+        return set(children.get(1, ()))
+    return set()
+
+
+def _owned_group(pid: int, tag: bytes) -> int | None:
+    """A tagged member can outlive its group leader. Check its actual group twice."""
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if pid <= 1 or pid == os.getpid():
+            return None
+        pgid = os.getpgid(pid)
+        if pgid <= 1 or pgid == os.getpgrp():
+            return None
+        if sys.platform == "darwin":
+            # CTL_KERN, KERN_PROCARGS2. Only test for our own marker, never
+            # decode, log or persist any process arguments or environment.
+            mib = (ctypes.c_int * 3)(1, 49, pid)
+            size = ctypes.c_size_t(os.sysconf("SC_ARG_MAX"))
+            buf = ctypes.create_string_buffer(size.value)
+            if ctypes.CDLL(None).sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                return None
+            tagged = tag in buf.raw[:size.value]
+        elif sys.platform.startswith("linux"):
+            tagged = tag in b"\0" + Path(f"/proc/{pid}/environ").read_bytes()
+        else:
+            return None
+        return pgid if tagged and os.getpgid(pid) == pgid else None
+    except OSError:
+        return None
+
+
+@contextmanager
+def _defer_worker_cancellation() -> Iterator[list[int]]:
+    """Do not die between Popen and registration, or interrupt synchronous cleanup."""
+    pending: list[int] = []
+    saved = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            saved[sig] = signal.signal(sig, lambda number, frame: pending.append(number))
     try:
-        rem_out, rem_err = proc.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
+        yield pending
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+        if pending:
+            if pending[0] == signal.SIGINT:
+                raise KeyboardInterrupt
+            raise SystemExit(128 + pending[0])
+
+
+class WorkerInterrupted(Exception):
+    """Raise in a live check to retain buffered diagnostics after verified teardown."""
+
+    output: str | None = None
+    stderr: str | None = None
+    returncode: int | None = None
+
+
+def run_supervised_process(
+    cmd: Sequence[str], *, timeout: float, cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None, input_text: str | None = None,
+    poll_worker: Callable[[int], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Own a fresh process group through lock release, even across nested setsid()."""
+    try:
+        from fast_worker.executor import _force_kill_and_reap_pgid
+        from fast_worker.placement import list_descendant_tree, list_pgid_pids
+    except ModuleNotFoundError as exc:
+        if exc.name != "fast_worker":
+            raise
+        # A standalone fast-shared installation has no scheduler dependency.
+        _force_kill_and_reap_pgid = None
+
+    token = "FAST_BENCH_OWNER_" + os.urandom(16).hex()
+    tag = f"\0{token}=1\0".encode()
+    child_env = {**(env if env is not None else os.environ), token: "1"}
+    previous = _orphan_candidates() if _force_kill_and_reap_pgid else set()
+    with _defer_worker_cancellation() as cancelled:
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=child_env, text=True, start_new_session=True,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            # Teardown can interrupt a multibyte diagnostic on either pipe.
+            **({"errors": "replace"} if poll_worker is not None else {}),
+        )
+        groups: set[int] = set()
+        deadline = time.monotonic() + timeout
+        failure = None
+        stdout = stderr = ""
         try:
-            proc.kill()
-        except OSError:
-            pass
-        rem_out, rem_err = "", ""
-    return _coerce_subprocess_text(rem_out), _coerce_subprocess_text(rem_err)
+            drained_after_exit = False
+            while not cancelled:
+                # A failed live check follows the same teardown path as cancellation.
+                if poll_worker is not None:
+                    poll_worker(proc.pid)
+                try:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    kwargs = {"input": input_text} if input_text is not None else {}
+                    stdout, stderr = proc.communicate(timeout=min(remaining, 0.25), **kwargs)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    input_text = None  # communicate resumes the original input after timeout
+                    if cancelled:
+                        break
+                    now = time.monotonic()
+                    if now >= deadline:
+                        exc.timeout = timeout
+                        failure = exc
+                        raise
+                    if proc.poll() is not None:
+                        # A child can exit right at the 250 ms poll boundary before
+                        # communicate() sees pipe EOF. Perform one bounded drain so
+                        # completed exits keep their exit code and output while an
+                        # inherited open pipe still times out promptly.
+                        if not drained_after_exit:
+                            drained_after_exit = True
+                            drain_timeout = min(max(0.0, deadline - now), 0.25)
+                            if drain_timeout > 0.0:
+                                try:
+                                    stdout, stderr = proc.communicate(timeout=drain_timeout)
+                                    break
+                                except subprocess.TimeoutExpired as drain_exc:
+                                    drain_exc.timeout = timeout
+                                    failure = drain_exc
+                                    raise drain_exc from None
+                        exc.timeout = timeout
+                        failure = exc
+                        raise
+                    if _force_kill_and_reap_pgid:
+                        _, current = list_descendant_tree(proc.pid, proc.pid)
+                        groups.update(g for g in current if g != proc.pid)
+        except WorkerInterrupted as exc:
+            failure = exc
+            raise
+        finally:
+            try:
+                if proc.returncode is not None:
+                    # communicate() reaped the leader. Never signal a recycled
+                    # group ID, even when a stale snapshot still names it.
+                    try:
+                        os.getpgid(proc.pid)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        raise RuntimeError("benchmark coordinator PID was reused")
+                if _force_kill_and_reap_pgid:
+                    candidates = _orphan_candidates() - previous
+                    for group in groups:
+                        candidates.update(list_pgid_pids(group))
+                    owned: set[int] = set()
+                    for pid in candidates:
+                        group = _owned_group(pid, tag)
+                        if group is None or group in owned:
+                            continue
+                        # The original coordinator may already be gone. Follow
+                        # the orphan's own tree before killing any of its peers.
+                        owned.add(group)
+                        members, _ = list_descendant_tree(pid, group)
+                        for member in members:
+                            if member != pid and (child_group := _owned_group(member, tag)) is not None:
+                                owned.add(child_group)
+                    if proc.returncode is None or owned or list_pgid_pids(proc.pid):
+                        _force_kill_and_reap_pgid(proc, proc.pid, extra_pgids=owned, wait_sec=3)
+                        teardown_groups = {*owned, proc.pid}
+                        if proc.poll() is None or any(list_pgid_pids(g) for g in teardown_groups):
+                            recheck_deadline = time.monotonic() + 0.25
+                            while True:
+                                if proc.poll() is not None and not any(
+                                    list_pgid_pids(g) for g in teardown_groups
+                                ):
+                                    break
+                                remaining_recheck = recheck_deadline - time.monotonic()
+                                if remaining_recheck <= 0.0:
+                                    raise RuntimeError("benchmark worker teardown could not be verified")
+                                time.sleep(min(0.01, remaining_recheck))
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=3)
+                if failure is not None:
+                    # A live stop or deadline can interrupt the read of the
+                    # final diagnostics. A retry returns the full buffers, so
+                    # replace the partial capture instead of appending to it.
+                    try:
+                        failure.output, failure.stderr = proc.communicate(timeout=0.25)
+                    except (subprocess.TimeoutExpired, OSError, ValueError):
+                        pass  # Preserve the original failure.
+            finally:
+                if failure is not None:
+                    failure.returncode = proc.returncode
+                for stream in (getattr(proc, name, None) for name in ("stdin", "stdout", "stderr")):
+                    if stream is not None:
+                        stream.close()
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def run_isolated_json_worker(
@@ -2229,11 +2598,12 @@ def run_isolated_json_worker(
     env: Mapping[str, str] | None = None,
     skip_exit_codes: Sequence[int] = (EXIT_SKIP,),
     stderr_tail_lines: int = 20,
+    poll_worker: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Run an isolated worker subprocess and extract its structured JSON result.
 
-    Launches in a fresh session (``start_new_session=True``), kills the full
-    process group with ``os.killpg(..., SIGKILL)`` on timeout, supports atomic
+    Launches in a fresh session (``start_new_session=True``), supervises
+    nested workers through exit or cancellation, and supports atomic
     ``--worker-out-file`` output with substring marker fallback, handles
     ``EXIT_SKIP == 3`` cleanly, and returns a 20-line stderr tail on exit.
     """
@@ -2259,24 +2629,16 @@ def run_isolated_json_worker(
             worker_cmd.extend([worker_out_arg, str(out_path)])
 
     try:
-        proc = subprocess.Popen(
-            worker_cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            env=eff_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
         try:
-            out_s, err_s = proc.communicate(timeout=float(timeout_sec))
+            options = {"poll_worker": poll_worker} if poll_worker is not None else {}
+            proc = run_supervised_process(worker_cmd, cwd=cwd, env=eff_env, timeout=float(timeout_sec), **options)
+            out_s, err_s = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
-            rem_out, rem_err = _kill_process_group(proc)
-            full_out = _coerce_subprocess_text(exc.stdout) + rem_out
-            full_err = _coerce_subprocess_text(exc.stderr) + rem_err
+            full_out = _coerce_subprocess_text(exc.stdout)
+            full_err = _coerce_subprocess_text(exc.stderr)
             return {
                 "status": "timeout",
-                "returncode": proc.returncode,
+                "returncode": getattr(exc, "returncode", None),
                 "payload": None,
                 "source": None,
                 "timed_out": True,
@@ -2375,21 +2737,26 @@ def summarize_cold_warm_latencies(
     }
 
 
-def read_host_swap_used_mib() -> float:
-    """Return current macOS host swap usage in MiB via `sysctl -n vm.swapusage` (`0.0` off-macOS)."""
+def sample_host_swap_used_mib() -> float | None:
+    """Return current macOS swap usage in MiB, preserving missing measurements."""
     if platform.system() != "Darwin":
-        return 0.0
+        return None
     try:
         out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
-        return 0.0
-    m = re.search(r"used\s*=\s*([0-9.]+)\s*([KMGTP]?)", out, re.IGNORECASE)
+        return None
+    m = re.search(r"used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)", out, re.IGNORECASE)
     if not m:
-        return 0.0
+        return None
     val = float(m.group(1))
     unit = m.group(2).upper()
     scale = {"K": 1.0 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}.get(unit, 1.0)
     return round(val * scale, 2)
+
+
+def read_host_swap_used_mib() -> float:
+    """Retain the legacy zero fallback for callers outside strict qualification."""
+    return sample_host_swap_used_mib() or 0.0
 
 
 class InsufficientUmaHeadroomError(RuntimeError):
@@ -2562,7 +2929,7 @@ def is_gpu_lock_inherited(lock_path: str | Path | None = None) -> bool:
     m4_real = os.path.realpath(DEFAULT_M4_GPU_LOCK_PATH)
     m5_real = os.path.realpath(DEFAULT_M5_GPU_LOCK_PATH)
     def_real = os.path.realpath(eff_default)
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1" and resolved in {m4_real, def_real}:
+    if os.environ.get("M4_GPU_LOCK_HELD") == "1" and resolved != m5_real and resolved in {m4_real, def_real}:
         return True
     if (
         os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
@@ -2884,7 +3251,7 @@ def resolve_package_home(
     repo_root: str | Path | None = None,
     base_env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Resolve effective home directory for ``pkg_name``, preferring explicit env or most-complete artifacts.
+    """Resolve effective home directory for ``pkg_name``, delegating to ``fast_shared.paths.resolve_home_dir``.
 
     Resolution order (pure filesystem, zero subprocesses):
       1. Explicit ``env_var`` (or canonical ``FAST_*_HOME``) wins unconditionally.
@@ -2898,68 +3265,20 @@ def resolve_package_home(
          (when ``base_env is None`` or a concrete non-tilde ``"HOME"`` is in ``base_env``).
       4. Otherwise returns ``<repo_root>/packages/<base_pkg>``.
     """
-    env = os.environ if base_env is None else base_env
     base_pkg = _CANONICAL_HOME_PKG_MAP.get(pkg_name, pkg_name)
     eff_env_var = env_var or _DEFAULT_HOME_ENV_VARS.get(base_pkg) or f"{base_pkg.upper().replace('-', '_')}_HOME"
-    explicit = (env.get(eff_env_var) or "").strip()
-    if explicit:
-        return Path(explicit).expanduser().resolve()
-
     root = _find_monorepo_root(repo_root)
     mono_home = root / "packages" / base_pkg
-
-    art_root_env = (env.get("FAST_ARTIFACTS_ROOT") or "").strip()
-    if art_root_env:
-        art_root = Path(art_root_env).expanduser().resolve()
-        pkg_art = art_root / base_pkg
-        try:
-            pkg_has_art = (pkg_art / "artifacts").exists()
-        except OSError:
-            pkg_has_art = False
-        try:
-            root_has_art = (art_root / "artifacts").exists()
-        except OSError:
-            root_has_art = False
-        art_target = pkg_art if (pkg_has_art or not root_has_art) else art_root
-        mono_score = artifact_completeness_score(mono_home)
-        if mono_score >= (2, 0, 0) and mono_score >= artifact_completeness_score(art_target):
-            return mono_home
-        return art_target
-
-    candidates: list[Path] = [mono_home, root.parent / base_pkg]
-
-    primary_root = resolve_git_worktree_primary_root(root)
-    if primary_root is not None:
-        candidates.append(primary_root / "packages" / base_pkg)
-        candidates.append(primary_root.parent / base_pkg)
-
-    if base_env is None:
-        try:
-            candidates.append(Path.home() / ".cache" / base_pkg)
-        except (OSError, RuntimeError):
-            pass
-    else:
-        home_env = (env.get("HOME") or "").strip()
-        if home_env and not home_env.startswith("~"):
-            candidates.append(Path(home_env) / ".cache" / base_pkg)
-
-    seen: set[Path] = set()
-    best_path: Path | None = None
-    best_score: tuple[int, int, int] = (1, 0, 0)  # Require real artifact content (tier >= 2)
-    for raw in candidates:
-        try:
-            cand = raw.expanduser().resolve()
-        except (OSError, ValueError, RuntimeError):
-            continue
-        if cand in seen:
-            continue
-        seen.add(cand)
-        score = artifact_completeness_score(cand)
-        if score > best_score:
-            best_score = score
-            best_path = cand
-
-    return best_path if best_path is not None else mono_home
+    return resolve_home_dir(
+        mono_home,
+        depth_up=0,
+        env_var=eff_env_var,
+        cache_name=base_pkg,
+        marker_dirs=("artifacts",),
+        env=base_env,
+        min_artifact_tier=2,
+        default_fallback=mono_home,
+    )
 
 
 def resolve_hf_snapshot(
@@ -3020,8 +3339,8 @@ def gpu_validation_lock(
     - Tracks held canonical lock paths via ``FAST_SILICON_GPU_LOCK_PATH`` (``os.pathsep``-delimited)
       so nested re-entry on ANY lock path (default or custom) yields ``None`` without self-deadlock,
       while holding a custom lock never bypasses another lock path or the default lock.
-    - Also recognizes legacy ``M4_GPU_LOCK_HELD="1"`` and ``FAST_SILICON_GPU_LOCK_HELD="1"`` as
-      inherited re-entrancy for the default lock path when ``FAST_SILICON_GPU_LOCK_PATH`` is unset.
+    - With no recorded paths, ``FAST_SILICON_GPU_LOCK_HELD="1"`` covers the default lock.
+      The legacy ``M4_GPU_LOCK_HELD="1"`` flag excludes the M5 lock.
     - Otherwise acquires the exclusive lock via EITHER ``fast_shared.gpu_queue.gpu_queue_lock``
       (when ``use_queue=True``, default ``priority=0`` normal) OR direct ``fcntl.flock(fd, LOCK_EX)``
       (when ``use_queue=False``) — never nested, avoiding BSD ``flock(2)`` self-deadlock.
@@ -3041,7 +3360,7 @@ def gpu_validation_lock(
     raw_held_paths = os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
     held_paths = [p for p in raw_held_paths.split(os.pathsep) if p]
     env_held = (
-        os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        (not is_m5_lock and os.environ.get("M4_GPU_LOCK_HELD") == "1")
         or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
     )
     if (eff_real in held_paths) or (not held_paths and env_held and same_default_lock):
@@ -3250,6 +3569,7 @@ __all__ = [
     "resolve_package_home",
     "restore_wired_limit",
     "run_isolated_json_worker",
+    "run_supervised_process",
     "summarize_cold_warm_latencies",
     "wired_limit",
     "write_worker_json",

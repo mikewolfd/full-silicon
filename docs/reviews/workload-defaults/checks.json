@@ -1,0 +1,644 @@
+{
+  "scope": "Frozen source. CPU only, M4 Pro. No weights or timing. Python entries capture signature defaults. CLI entries capture selected parser defaults before dispatch. Absence means the field was outside the inspected set or missing on that interface.",
+  "methods": {
+    "ocr": "fast_ocr.cli.main with run --json. Three native PDF pages from test_fast_ocr_native_bypass_cpu.py. A 9 point page number (164 to 166) and running title share a baseline at y=680. Four 10 point body lines start at y=646. The forced Apple Vision case only constructs the pipeline.",
+    "rolling": "RollingOpenAIChatAdapter.handle_chat_completion(stream=true) to the production slot backend selected by build_rolling_slot_backend. NumPy engine doubles from test_rolling_prefix_and_radixflow_cpu.py. Identical trace hooks for prompt IDs and dummy grammar on all backends. Second Qwen run uses unmodified doubles and ContinuousStreamingDispatcher with a strict enum schema allowing only the string ok. Status is the adapter return value. No network server or model weights.",
+    "gemma": "Parsed options plus _engine_kwargs. False in both speculative flags means the handler passes None, which lets the engine decide. Eligibility is a function result before the full dispatch.",
+    "qwen3_suffix_eligibility": "Synthetic model config for the suffix helper only. The caller separately gates the learned drafter, telemetry, grammar and rollback.",
+    "gpt_effort_analysis_budget": "resolve_reasoning_params with default effort, default budget and auto answer reserve enabled. Low with budget zero starts in analysis without a separate cap. Skip starts in final.",
+    "qwen4_indexer_kv": "Auto resolvers at default head dimensions, varying allocated capacity and slots. The pair gives indexer and KV modes.",
+    "decisions": "Parsed score --state S --question Q and extra options. Stopped at hardware lock after backend choice or argument validation.",
+    "embeddinggemma2_512": "FastEmbeddingGemma2._resolve_vector_space with target_dim=512 and the projection availability predicate set both ways."
+  },
+  "cli": {
+    "fast_bge_small": {
+      "embed": {
+        "mode": "hetero"
+      },
+      "serve": {
+        "mode": "hetero"
+      }
+    },
+    "fast_decision_models": {
+      "score": {
+        "backend": null,
+        "kev_quant": "auto",
+        "profile": null,
+        "prompt_first": false,
+        "type": "noul"
+      }
+    },
+    "fast_embeddinggemma_2": {
+      "embed": {
+        "mode": "hetero"
+      },
+      "serve": {
+        "mode": "hetero"
+      }
+    },
+    "fast_gemma4": {
+      "extract": {
+        "batch_size": 128,
+        "max_soft_tokens": 280,
+        "max_tokens": 512,
+        "mode": "auto",
+        "mtp_drafter": false,
+        "no_speculative": false,
+        "schema": null,
+        "speculative": false,
+        "speculative_mode": "auto",
+        "temperature": 0,
+        "whitespace_flexible": null
+      },
+      "generate": {
+        "answer_max_tokens": null,
+        "enable_thinking": false,
+        "max_soft_tokens": 280,
+        "max_tokens": 512,
+        "mode": "auto",
+        "mtp_drafter": false,
+        "no_speculative": false,
+        "schema": null,
+        "self_consistency_samples": 1,
+        "speculative": false,
+        "speculative_mode": "auto",
+        "temperature": 0,
+        "thinking_budget_tokens": null,
+        "whitespace_flexible": null
+      },
+      "serve": {
+        "max_soft_tokens": 280,
+        "mode": "auto",
+        "mtp_drafter": false,
+        "speculative_mode": "auto"
+      }
+    },
+    "fast_gpt_oss": {
+      "extract": {
+        "batch_size": 64,
+        "kv_mode": "auto",
+        "max_tokens": 512,
+        "mode": "auto",
+        "reasoning_budget": null,
+        "reasoning_effort": "skip",
+        "schema": null,
+        "temperature": 0,
+        "whitespace_flexible": null
+      },
+      "generate": {
+        "compact_json": false,
+        "enable_thinking": false,
+        "kv_mode": "auto",
+        "max_tokens": 512,
+        "mode": "auto",
+        "reasoning_budget": null,
+        "reasoning_effort": null,
+        "schema": null,
+        "temperature": 0,
+        "whitespace_flexible": null
+      },
+      "serve": {
+        "kv_mode": "auto",
+        "mode": "auto",
+        "reasoning_effort": "low"
+      }
+    },
+    "fast_ocr": {
+      "run": {
+        "backend": "auto",
+        "bands": null,
+        "batch_size": 16,
+        "deskew": "auto",
+        "dpi": 300,
+        "max_tokens": 8192,
+        "no_crop": false,
+        "no_cross_page_suffix": false,
+        "no_language_correction": false,
+        "no_strip_headers_footers": false,
+        "ocr_model": null,
+        "output_format": "markdown",
+        "prompt_first": false,
+        "speculative": "auto",
+        "strict_markdown_grammar": false,
+        "table_mode": "hybrid"
+      }
+    },
+    "fast_pplx": {
+      "embed": {
+        "mode": "auto"
+      },
+      "serve": {
+        "mode": "auto"
+      }
+    },
+    "fast_qwen3": {
+      "extract": {
+        "batch_size": 32,
+        "max_tokens": 512,
+        "mode": "auto",
+        "schema": null,
+        "temperature": 0
+      },
+      "generate": {
+        "compact_json": false,
+        "enable_thinking": false,
+        "flexible_json": false,
+        "max_tokens": 512,
+        "mode": "auto",
+        "schema": null,
+        "self_consistency_samples": 1,
+        "speculative": "auto",
+        "temperature": 0,
+        "thinking_budget": 0
+      },
+      "serve": {
+        "mode": "auto"
+      }
+    },
+    "fast_qwen4": {
+      "chat": {
+        "answer_max_tokens": null,
+        "indexer_mode": "auto",
+        "json_schema": null,
+        "kv_mode": "auto",
+        "mtp": "auto",
+        "reasoning_effort": null,
+        "seed": null,
+        "self_consistency_samples": 1,
+        "temperature": 0,
+        "thinking_budget_tokens": null,
+        "top_p": 1
+      },
+      "extract-parquet": {
+        "answer_max_tokens": null,
+        "batch_size": 8,
+        "indexer_mode": "auto",
+        "json_schema": null,
+        "kv_mode": "auto",
+        "mtp": "auto",
+        "reasoning_effort": null,
+        "seed": null,
+        "self_consistency_samples": 1,
+        "temperature": 0,
+        "thinking_budget_tokens": null,
+        "top_p": 1
+      },
+      "generate": {
+        "answer_max_tokens": null,
+        "indexer_mode": "auto",
+        "json_schema": null,
+        "kv_mode": "auto",
+        "mtp": "auto",
+        "reasoning_effort": null,
+        "seed": null,
+        "self_consistency_samples": 1,
+        "temperature": 0,
+        "thinking_budget_tokens": null,
+        "top_p": 1
+      },
+      "ocr": {
+        "indexer_mode": "auto",
+        "kv_mode": "auto",
+        "max_tokens": 2048,
+        "mtp": "auto"
+      },
+      "serve": {
+        "batch_size": 8,
+        "indexer_mode": "auto",
+        "kv_mode": "auto",
+        "mtp": "auto"
+      }
+    }
+  },
+  "gateway_chat": {
+    "enable_thinking": false,
+    "json_schema": null,
+    "max_tokens": 512,
+    "mode": null,
+    "seed": 42,
+    "speculative": null,
+    "temperature": 0,
+    "top_p": 1
+  },
+  "gateway_forwarded": {
+    "speculative": false
+  },
+  "gemma": {
+    "--scenario editing-revision": {
+      "mtp_drafter": null,
+      "no_speculative": false,
+      "speculative": false,
+      "speculative_mode": "suffix"
+    },
+    "--scenario editing-revision --no-speculative": {
+      "mtp_drafter": null,
+      "no_speculative": true,
+      "speculative": false,
+      "speculative_mode": "suffix"
+    },
+    "--scenario original-writing": {
+      "mtp_drafter": null,
+      "no_speculative": true,
+      "speculative": false,
+      "speculative_mode": "auto"
+    },
+    "--speculative --scenario original-writing": {
+      "mtp_drafter": null,
+      "no_speculative": false,
+      "speculative": true,
+      "speculative_mode": "auto"
+    },
+    "default": {
+      "mtp_drafter": null,
+      "no_speculative": false,
+      "speculative": false,
+      "speculative_mode": "auto"
+    },
+    "eligible_auto_greedy_gpu_single": true,
+    "eligible_forced_sampled_gpu_single": false
+  },
+  "gpt_effort_analysis_budget": {
+    "schema=False thinking=False tokens=128": [
+      "low",
+      0
+    ],
+    "schema=False thinking=False tokens=512": [
+      "low",
+      384
+    ],
+    "schema=True thinking=False tokens=512": [
+      "skip",
+      0
+    ],
+    "schema=True thinking=True tokens=512": [
+      "low",
+      48
+    ]
+  },
+  "ocr": {
+    "--backend apple-vision": {
+      "backend": "apple-vision",
+      "bands": 1,
+      "language_correction": true,
+      "output_format": "markdown",
+      "strip_headers_footers": true
+    },
+    "--scenario layout-conversion": {
+      "backend": "auto",
+      "bands": 3,
+      "first_page_removed": [
+        "164 Quarterly policy bulletin"
+      ],
+      "first_page_text": "Orchard district applicants must supply a signed statement. Eligible projects in the Orchard district receive a separate review. Contact the Orchard office to check the status of your application. Keep the Orchard receipt with your other records.",
+      "language_correction": false,
+      "output_format": "markdown",
+      "pages_reporting_removal": 3,
+      "pages_with_header_in_text": 0,
+      "routes": [
+        "native"
+      ],
+      "strip_headers_footers": true
+    },
+    "--scenario layout-conversion --no-strip-headers-footers": {
+      "backend": "auto",
+      "bands": 3,
+      "first_page_removed": [],
+      "first_page_text": "164 Quarterly policy bulletin Orchard district applicants must supply a signed statement. Eligible projects in the Orchard district receive a separate review. Contact the Orchard office to check the status of your application. Keep the Orchard receipt with your other records.",
+      "language_correction": false,
+      "output_format": "markdown",
+      "pages_reporting_removal": 0,
+      "pages_with_header_in_text": 3,
+      "routes": [
+        "native"
+      ],
+      "strip_headers_footers": false
+    },
+    "--scenario verbatim-transcription": {
+      "backend": "auto",
+      "bands": 3,
+      "first_page_removed": [],
+      "first_page_text": "164 Quarterly policy bulletin\r\nOrchard district applicants must supply a signed statement.\r\nEligible projects in the Orchard district receive a separate review.\r\nContact the Orchard office to check the status of your application.\r\nKeep the Orchard receipt with your other records.",
+      "language_correction": false,
+      "output_format": "text",
+      "pages_reporting_removal": 0,
+      "pages_with_header_in_text": 3,
+      "routes": [
+        "native"
+      ],
+      "strip_headers_footers": false
+    },
+    "default": {
+      "backend": "auto",
+      "bands": 3,
+      "first_page_removed": [
+        "164 Quarterly policy bulletin"
+      ],
+      "first_page_text": "Orchard district applicants must supply a signed statement. Eligible projects in the Orchard district receive a separate review. Contact the Orchard office to check the status of your application. Keep the Orchard receipt with your other records.",
+      "language_correction": false,
+      "output_format": "markdown",
+      "pages_reporting_removal": 3,
+      "pages_with_header_in_text": 0,
+      "routes": [
+        "native"
+      ],
+      "strip_headers_footers": true
+    }
+  },
+  "python": {
+    "bge-small": {
+      "__init__": {
+        "default_mode": "hetero"
+      },
+      "encode_documents": {
+        "mode": null
+      },
+      "encode_query": {
+        "mode": null
+      }
+    },
+    "embeddinggemma-2": {
+      "__init__": {
+        "default_mode": "hetero"
+      },
+      "encode_documents": {
+        "max_length": null,
+        "mode": null,
+        "vector_space": "auto"
+      },
+      "encode_query": {
+        "vector_space": "auto"
+      }
+    },
+    "gemma4": {
+      "__init__": {
+        "default_mode": "auto",
+        "mtp_drafter": "auto",
+        "profile": "auto",
+        "speculative_mode": "auto"
+      },
+      "generate": {
+        "answer_max_tokens": null,
+        "enable_thinking": false,
+        "json_schema": null,
+        "max_soft_tokens": null,
+        "max_tokens": 512,
+        "mode": null,
+        "profile": null,
+        "reasoning_budget": null,
+        "reasoning_effort": null,
+        "seed": 42,
+        "speculative": null,
+        "speculative_mode": null,
+        "temperature": 0,
+        "thinking_budget_tokens": null,
+        "top_p": 1,
+        "whitespace_flexible": null
+      }
+    },
+    "gpt-oss": {
+      "__init__": {
+        "default_mode": "auto",
+        "kv_mode": "auto"
+      },
+      "generate": {
+        "enable_thinking": false,
+        "json_schema": null,
+        "max_tokens": 512,
+        "mode": null,
+        "reasoning_budget": null,
+        "reasoning_effort": null,
+        "seed": 42,
+        "speculative": null,
+        "temperature": 0,
+        "top_p": 1,
+        "whitespace_flexible": null
+      }
+    },
+    "pplx": {
+      "__init__": {
+        "deterministic": false,
+        "mode": "auto"
+      },
+      "encode_contextual_chunks": {
+        "batch_size": 8,
+        "max_length": 32768,
+        "mode": null,
+        "normalize": true,
+        "output_dtype": "float32"
+      },
+      "encode_documents": {
+        "batch_size": 16,
+        "max_length": 32768,
+        "mode": null,
+        "normalize": true,
+        "output_dtype": "float32"
+      },
+      "encode_query": {
+        "mode": null,
+        "normalize": true,
+        "output_dtype": "float32"
+      }
+    },
+    "qwen3": {
+      "__init__": {
+        "allow_oversubscribe": false,
+        "default_mode": "auto",
+        "mtp_drafter": null,
+        "suffix_cascade": "auto"
+      },
+      "generate": {
+        "allow_ff_jump": false,
+        "enable_thinking": null,
+        "json_schema": null,
+        "max_tokens": 512,
+        "mode": null,
+        "seed": null,
+        "speculative": null,
+        "suffix_cascade": null,
+        "temperature": 0,
+        "thinking_budget_tokens": null,
+        "top_p": 1,
+        "whitespace_flexible": null
+      }
+    },
+    "qwen4": {
+      "__init__": {
+        "indexer_mode": "auto",
+        "kv_mode": "auto",
+        "load_mtp": "auto",
+        "load_vision": false,
+        "suffix_cascade": "auto"
+      },
+      "chat": {
+        "answer_max_tokens": null,
+        "enable_thinking": null,
+        "json_schema": null,
+        "max_tokens": 512,
+        "reasoning_effort": null,
+        "seed": null,
+        "speculative": null,
+        "suffix_cascade": null,
+        "temperature": 0,
+        "thinking_budget_tokens": null,
+        "top_p": 1,
+        "whitespace_flexible": null
+      },
+      "generate": {
+        "enable_thinking": false,
+        "json_schema": null,
+        "max_tokens": 512,
+        "seed": null,
+        "speculative": null,
+        "suffix_cascade": null,
+        "temperature": 0,
+        "top_p": 1,
+        "whitespace_flexible": null
+      }
+    }
+  },
+  "qwen3_suffix_eligibility": {
+    "width=1024 moe=False batch=1 mtp_with_cascade=False": false,
+    "width=2048 moe=False batch=1 mtp_with_cascade=False": true,
+    "width=2048 moe=False batch=2 mtp_with_cascade=False": false,
+    "width=2048 moe=True batch=1 mtp_with_cascade=False": false,
+    "width=2048 moe=True batch=1 mtp_with_cascade=True": true
+  },
+  "qwen4_indexer_kv": {
+    "capacity=16383 slots=1": [
+      "rb2_112_32b",
+      "bf16"
+    ],
+    "capacity=16384 slots=1": [
+      "rb2_112_32b",
+      "q4_quarot"
+    ],
+    "capacity=8191 slots=1": [
+      "bf16",
+      "bf16"
+    ],
+    "capacity=8192 slots=1": [
+      "rb2_112_32b",
+      "bf16"
+    ],
+    "capacity=8192 slots=2": [
+      "bf16",
+      "bf16"
+    ],
+    "capacity=8192 slots=8": [
+      "bf16",
+      "q4_quarot"
+    ]
+  },
+  "qwen4_thinking": {
+    "budget_only": [
+      true,
+      "high",
+      64,
+      512
+    ],
+    "default": [
+      false,
+      "off",
+      null,
+      512
+    ]
+  },
+  "decisions": {
+    "--answer claim": "genrm",
+    "--profile example.json": "Supply the groundedness claim with --answer when using --profile.",
+    "--type choice --criteria [\"red\",\"blue\"]": "kev-0.8b",
+    "default": "kev-0.8b"
+  },
+  "embeddinggemma2_512": {
+    "projection_available=False": [
+      "mrl",
+      null
+    ],
+    "projection_available=True": [
+      "q512_qr",
+      "emb2_q512_qr_v1"
+    ]
+  },
+  "rolling": {
+    "gemma4": {
+      "plain": {
+        "backend": "Gemma4RollingSlotBackend",
+        "grammar_attached": false,
+        "matcher_attached": false,
+        "schema_reached_dispatcher": false,
+        "started_in_final": null
+      },
+      "production_get_grammar": true,
+      "schema": {
+        "backend": "Gemma4RollingSlotBackend",
+        "grammar_attached": true,
+        "matcher_attached": true,
+        "schema_reached_dispatcher": true,
+        "started_in_final": null
+      }
+    },
+    "gpt-oss": {
+      "plain": {
+        "backend": "GptOssRollingSlotBackend",
+        "effort": "skip",
+        "grammar_attached": false,
+        "matcher_attached": false,
+        "schema_reached_dispatcher": false,
+        "started_in_final": true
+      },
+      "production_get_grammar": true,
+      "schema": {
+        "backend": "GptOssRollingSlotBackend",
+        "effort": "skip",
+        "grammar_attached": true,
+        "matcher_attached": true,
+        "schema_reached_dispatcher": true,
+        "started_in_final": true
+      }
+    },
+    "qwen3": {
+      "mock_decode": {
+        "observed": "[35][13][49][30][37][25][19][37][28][34][18][37][32][13][20][49]",
+        "required": "\"ok\"",
+        "status": 200
+      },
+      "plain": {
+        "backend": "Qwen3RollingSlotBackend",
+        "grammar_attached": false,
+        "matcher_attached": false,
+        "schema_reached_dispatcher": false,
+        "started_in_final": null
+      },
+      "production_get_grammar": true,
+      "schema": {
+        "backend": "Qwen3RollingSlotBackend",
+        "grammar_attached": false,
+        "matcher_attached": false,
+        "schema_reached_dispatcher": true,
+        "started_in_final": null
+      }
+    },
+    "qwen4": {
+      "mock_decode": {
+        "observed": "[17][20][38][17][20][38][17][20][38][17][20][38][17][20][38][17]",
+        "required": "\"ok\"",
+        "status": 200
+      },
+      "plain": {
+        "backend": "Qwen4RollingSlotBackend",
+        "grammar_attached": false,
+        "matcher_attached": false,
+        "schema_reached_dispatcher": false,
+        "started_in_final": null
+      },
+      "production_get_grammar": false,
+      "schema": {
+        "backend": "Qwen4RollingSlotBackend",
+        "grammar_attached": false,
+        "matcher_attached": false,
+        "schema_reached_dispatcher": true,
+        "started_in_final": null
+      }
+    }
+  }
+}

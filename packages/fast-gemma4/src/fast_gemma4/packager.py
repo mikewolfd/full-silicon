@@ -43,14 +43,29 @@ from fast_shared.moe_router_preprocess import (
     is_moe_router_weight_key,
     resolve_router_activation,
 )
+from fast_shared.safetensors_stream import (
+    DEFAULT_MAX_SHARD_BYTES,
+    SAFETENSORS_DTYPE_ITEMSIZE as _DTYPE_ITEMSIZE,
+    SAFETENSORS_FLOAT_DTYPES as _FLOAT_SAFETENSORS_DTYPES,
+    RawTensor,
+    _SIMPLE_NP_DTYPES,
+    array_to_raw_tensor,
+    bf16_u16_to_f32,
+    f32_to_bf16_u16,
+    inspect_safetensors_headers,
+    list_shard_names as _list_shard_names,
+    load_safetensors_dir,
+    load_safetensors_file,
+    read_safetensors_header,
+    write_safetensors_dir,
+    write_safetensors_file,
+)
 
 DEFAULT_GROUP_SIZE = 64
 DEFAULT_BITS = 8
 DEFAULT_KEPT_VOCAB_SIZE = 150786
-DEFAULT_MAX_SHARD_BYTES = 4 * 1024 * 1024 * 1024
 FP16_SCALE_MAX_ABS = 32768.0
 DEFAULT_GPTQ_DAMP_RATIO = 0.20  # synced with fast_shared.gptq_mlx_packer.DEFAULT_GPTQ_DAMP_RATIO (fs-s7j4)
-_FLOAT_SAFETENSORS_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
 _BF16_ONE_U16 = np.uint16(0x3F80)
 _BF16_MIN_POS_NORMAL_U16 = np.uint16(0x0080)
 
@@ -66,73 +81,6 @@ MULTIMODAL_PREFIXES: tuple[str, ...] = (
     "vision_proj",
     "audio_proj",
 )
-
-_DTYPE_ITEMSIZE: dict[str, int] = {
-    "BOOL": 1,
-    "U8": 1,
-    "I8": 1,
-    "U16": 2,
-    "I16": 2,
-    "F16": 2,
-    "BF16": 2,
-    "U32": 4,
-    "I32": 4,
-    "F32": 4,
-    "U64": 8,
-    "I64": 8,
-    "F64": 8,
-}
-
-_SIMPLE_NP_DTYPES: dict[str, np.dtype[Any]] = {
-    "BOOL": np.dtype(np.bool_),
-    "U8": np.dtype("<u1"),
-    "I8": np.dtype("<i1"),
-    "U16": np.dtype("<u2"),
-    "I16": np.dtype("<i2"),
-    "F16": np.dtype("<f2"),
-    "U32": np.dtype("<u4"),
-    "I32": np.dtype("<i4"),
-    "F32": np.dtype("<f4"),
-    "U64": np.dtype("<u8"),
-    "I64": np.dtype("<i8"),
-    "F64": np.dtype("<f8"),
-}
-
-
-@dataclass
-class RawTensor:
-    """In-memory raw tensor holding exact wire dtype (`BF16` stored as `<u2` bit-patterns)."""
-
-    dtype: str
-    shape: tuple[int, ...]
-    array: np.ndarray
-
-    @property
-    def nbytes(self) -> int:
-        return int(math.prod(self.shape)) * _DTYPE_ITEMSIZE[self.dtype]
-
-    def to_float32(self) -> np.ndarray:
-        if self.dtype == "BF16":
-            return bf16_u16_to_f32(self.array).reshape(self.shape)
-        if self.dtype in ("F16", "F32", "F64"):
-            return np.asarray(self.array, dtype=np.float32).reshape(self.shape)
-        raise TypeError(
-            f"Refusing implicit cast from non-float dtype {self.dtype!r} to float32 "
-            "(packed/quantized integer tensors must not be decoded via to_float32)."
-        )
-
-    def to_bf16_u16(self) -> np.ndarray:
-        if self.dtype == "BF16":
-            return np.ascontiguousarray(self.array, dtype=np.dtype("<u2")).reshape(self.shape)
-        return f32_to_bf16_u16(self.to_float32()).reshape(self.shape)
-
-    def to_bytes(self) -> bytes:
-        arr = np.ascontiguousarray(self.array)
-        if self.dtype == "BF16":
-            arr = arr.astype(np.dtype("<u2"), copy=False)
-        elif self.dtype in _SIMPLE_NP_DTYPES:
-            arr = arr.astype(_SIMPLE_NP_DTYPES[self.dtype], copy=False)
-        return arr.tobytes(order="C")
 
 
 @dataclass
@@ -166,35 +114,6 @@ class PackReport:
     ple_tiered_meta: dict[str, Any] | None = None
     router_centering_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     lock_telemetry: dict[str, Any] | None = None
-
-
-def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
-    arr = np.ascontiguousarray(u16, dtype=np.uint16)
-    return (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
-
-
-def f32_to_bf16_u16(f32: np.ndarray) -> np.ndarray:
-    """IEEE-754 round-to-nearest-even `float32 -> uint16` BF16 bit-patterns."""
-    arr = np.ascontiguousarray(f32, dtype=np.float32)
-    u32 = arr.view(np.uint32)
-    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
-    bias = np.uint32(0x7FFF) + lsb
-    is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
-    rounded = np.where(is_nan, u32 | np.uint32(0x00400000), u32 + bias)
-    return (rounded >> np.uint32(16)).astype(np.uint16)
-
-
-def array_to_raw_tensor(arr: np.ndarray, dtype: str) -> RawTensor:
-    if dtype == "BF16":
-        if arr.dtype == np.uint16:
-            u16 = np.ascontiguousarray(arr, dtype=np.dtype("<u2"))
-        else:
-            u16 = f32_to_bf16_u16(arr.astype(np.float32)).astype(np.dtype("<u2"), copy=False)
-        return RawTensor(dtype="BF16", shape=tuple(int(d) for d in arr.shape), array=u16)
-    if dtype not in _SIMPLE_NP_DTYPES:
-        raise ValueError(f"Unsupported safetensors dtype {dtype!r}")
-    casted = np.ascontiguousarray(arr, dtype=_SIMPLE_NP_DTYPES[dtype])
-    return RawTensor(dtype=dtype, shape=tuple(int(d) for d in casted.shape), array=casted)
 
 
 # ---------------------------------------------------------------------------
@@ -331,215 +250,9 @@ def is_ple_gate_or_proj_key(key: str) -> bool:
     )
 
 
-def _list_shard_names(model_dir: Path) -> list[str]:
-    index_path = model_dir / "model.safetensors.index.json"
-    if index_path.exists():
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
-        # Preserve index encounter order (deduped) so streaming writes shards predictably
-        seen: dict[str, None] = {}
-        for sname in idx["weight_map"].values():
-            seen.setdefault(str(sname), None)
-        shard_names = list(seen.keys())
-    else:
-        shard_names = [p.name for p in sorted(model_dir.glob("model*.safetensors"))]
-        if not shard_names:
-            shard_names = [p.name for p in sorted(model_dir.glob("*.safetensors"))]
-    if not shard_names:
-        raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
-    return shard_names
-
-
 # ---------------------------------------------------------------------------
-# Pure Python + NumPy Raw Safetensors I/O
+# Pure Python + NumPy Raw Safetensors I/O (lifted to fast_shared.safetensors_stream)
 # ---------------------------------------------------------------------------
-
-def read_safetensors_header(path: str | Path) -> tuple[dict[str, Any], int]:
-    """Read `<Q` 8-byte header length + JSON index from a `.safetensors` file."""
-    p = Path(path)
-    with p.open("rb") as fp:
-        raw_len = fp.read(8)
-        if len(raw_len) != 8:
-            raise ValueError(f"Truncated safetensors header length in {p}")
-        hdr_len = struct.unpack("<Q", raw_len)[0]
-        hdr_bytes = fp.read(hdr_len)
-        if len(hdr_bytes) != hdr_len:
-            raise ValueError(f"Truncated safetensors JSON header in {p}")
-        hdr = json.loads(hdr_bytes.decode("utf-8"))
-    return hdr, 8 + int(hdr_len)
-
-
-def inspect_safetensors_headers(model_dir: str | Path) -> dict[str, dict[str, Any]]:
-    """Inspect all tensor metadata (`dtype`, `shape`, `nbytes`, `shard`) without loading payloads."""
-    mdir = Path(model_dir)
-    index_path = mdir / "model.safetensors.index.json"
-    if index_path.exists():
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
-        shard_names = sorted(set(idx["weight_map"].values()))
-    else:
-        shard_names = [p.name for p in sorted(mdir.glob("*.safetensors"))]
-    if not shard_names:
-        raise FileNotFoundError(f"No .safetensors files found in {mdir}")
-
-    out: dict[str, dict[str, Any]] = {}
-    for sname in shard_names:
-        hdr, _ = read_safetensors_header(mdir / sname)
-        for k, v in hdr.items():
-            if k == "__metadata__":
-                continue
-            b0, b1 = v["data_offsets"]
-            out[k] = {
-                "dtype": v["dtype"],
-                "shape": list(v["shape"]),
-                "nbytes": int(b1 - b0),
-                "shard": sname,
-            }
-    return out
-
-
-def load_safetensors_file(path: str | Path) -> tuple[dict[str, RawTensor], dict[str, str]]:
-    p = Path(path)
-    hdr, base = read_safetensors_header(p)
-    meta = dict(hdr.get("__metadata__") or {})  # mx.save_safetensors writes `"__metadata__": null`
-    tensors: dict[str, RawTensor] = {}
-    with p.open("rb") as fp:
-        for k, info in hdr.items():
-            if k == "__metadata__":
-                continue
-            dt = str(info["dtype"])
-            shape = tuple(int(d) for d in info["shape"])
-            b0, b1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-            expected_bytes = int(math.prod(shape)) * _DTYPE_ITEMSIZE[dt]
-            if (b1 - b0) != expected_bytes:
-                raise ValueError(
-                    f"Tensor {k!r} byte length mismatch in {p}: got {b1 - b0}, expected {expected_bytes}"
-                )
-            fp.seek(base + b0)
-            buf = fp.read(b1 - b0)
-            if len(buf) != b1 - b0:
-                raise ValueError(f"Truncated payload for {k!r} in {p}")
-            if dt == "BF16":
-                arr = np.frombuffer(buf, dtype=np.dtype("<u2")).reshape(shape).copy()
-            elif dt in _SIMPLE_NP_DTYPES:
-                arr = np.frombuffer(buf, dtype=_SIMPLE_NP_DTYPES[dt]).reshape(shape).copy()
-            else:
-                raise ValueError(f"Unsupported safetensors dtype {dt!r} for {k!r}")
-            tensors[k] = RawTensor(dtype=dt, shape=shape, array=arr)
-    return tensors, meta
-
-
-def write_safetensors_file(
-    path: str | Path,
-    tensors: dict[str, RawTensor],
-    metadata: dict[str, str] | None = None,
-) -> int:
-    """Write a single `.safetensors` file with 8-byte `<Q` header length + JSON + tensor bytes."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    header: dict[str, Any] = {}
-    if metadata:
-        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
-
-    payload_chunks: list[bytes] = []
-    offset = 0
-    for k in sorted(tensors.keys()):
-        t = tensors[k]
-        raw = t.to_bytes()
-        n = len(raw)
-        header[k] = {
-            "dtype": t.dtype,
-            "shape": list(t.shape),
-            "data_offsets": [offset, offset + n],
-        }
-        payload_chunks.append(raw)
-        offset += n
-
-    hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    pad = (8 - (len(hdr_bytes) % 8)) % 8
-    if pad:
-        hdr_bytes = hdr_bytes + (b" " * pad)
-
-    with p.open("wb") as fp:
-        fp.write(struct.pack("<Q", len(hdr_bytes)))
-        fp.write(hdr_bytes)
-        for chunk in payload_chunks:
-            fp.write(chunk)
-    return offset
-
-
-def load_safetensors_dir(model_dir: str | Path) -> tuple[dict[str, RawTensor], dict[str, str], dict[str, Any] | None]:
-    mdir = Path(model_dir)
-    index_path = mdir / "model.safetensors.index.json"
-    idx_data: dict[str, Any] | None = None
-    if index_path.exists():
-        idx_data = json.loads(index_path.read_text(encoding="utf-8"))
-        shard_names = sorted(set(idx_data["weight_map"].values()))
-    else:
-        shard_names = [p.name for p in sorted(mdir.glob("model*.safetensors"))]
-        if not shard_names:
-            shard_names = [p.name for p in sorted(mdir.glob("*.safetensors"))]
-    if not shard_names:
-        raise FileNotFoundError(f"No .safetensors files in {mdir}")
-
-    all_tensors: dict[str, RawTensor] = {}
-    merged_meta: dict[str, str] = {}
-    for sname in shard_names:
-        tmap, meta = load_safetensors_file(mdir / sname)
-        all_tensors.update(tmap)
-        merged_meta.update(meta)
-    return all_tensors, merged_meta, idx_data
-
-
-def write_safetensors_dir(
-    out_dir: str | Path,
-    tensors: dict[str, RawTensor],
-    *,
-    metadata: dict[str, str] | None = None,
-    max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
-    write_index: bool = True,
-) -> tuple[list[str], int]:
-    """Write single or sharded `.safetensors` plus `model.safetensors.index.json`."""
-    odir = Path(out_dir)
-    odir.mkdir(parents=True, exist_ok=True)
-    keys = sorted(tensors.keys())
-    total_bytes = sum(tensors[k].nbytes for k in keys)
-
-    shards: list[dict[str, RawTensor]] = []
-    if total_bytes <= max_shard_bytes or len(keys) <= 1:
-        shards.append({k: tensors[k] for k in keys})
-    else:
-        cur: dict[str, RawTensor] = {}
-        cur_bytes = 0
-        for k in keys:
-            kb = tensors[k].nbytes
-            if cur and (cur_bytes + kb) > max_shard_bytes:
-                shards.append(cur)
-                cur = {}
-                cur_bytes = 0
-            cur[k] = tensors[k]
-            cur_bytes += kb
-        if cur:
-            shards.append(cur)
-
-    weight_map: dict[str, str] = {}
-    shard_files: list[str] = []
-    n_shards = len(shards)
-    for i, smap in enumerate(shards, start=1):
-        fname = "model.safetensors" if n_shards == 1 else f"model-{i:05d}-of-{n_shards:05d}.safetensors"
-        write_safetensors_file(odir / fname, smap, metadata=metadata)
-        shard_files.append(fname)
-        for k in smap:
-            weight_map[k] = fname
-
-    if write_index:
-        idx_obj = {
-            "metadata": {"total_size": int(total_bytes)},
-            "weight_map": {k: weight_map[k] for k in sorted(weight_map.keys())},
-        }
-        (odir / "model.safetensors.index.json").write_text(
-            json.dumps(idx_obj, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-    return shard_files, int(total_bytes)
 
 
 # ---------------------------------------------------------------------------

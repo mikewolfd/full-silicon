@@ -1,0 +1,17 @@
+name = "steal_pivots"
+version = "0.1.0"
+defaultTargets = ["StealPivotsProofs"]
+moreLeanArgs = ["-j1", "-DwarningAsError=true"]
+
+[leanOptions]
+pp.unicode.fun = true
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "StealPivotsDefs"
+
+[[lean_lib]]
+name = "StealPivotsSpec"
+
+[[lean_lib]]
+name = "StealPivotsProofs"

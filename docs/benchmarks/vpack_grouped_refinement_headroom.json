@@ -1,0 +1,2501 @@
+{
+  "method": "Normalized real passage vectors with a symmetric signed integer and one FP16 scale per coordinate group. Exhaustive neighbor results score the reconstructed passages with FP16-rounded queries and FP32 accumulation. The shortlist study fixes PQ4D candidates on CPU, varies refinement depth on the first seeded half and reports the second half separately. Sizes count the document refinement payload only. These are offline precision experiments.",
+  "expected_comparisons": [
+    "M5 exhaustive",
+    "PQ4D shortlist"
+  ],
+  "results": {
+    "M5 exhaustive": {
+      "job": "job-648e37c34e93",
+      "bundle": "8f058ac0a8fd944fbd84dd0a07fc89f8c3d125d2162104ffe1f98885bdd76949",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "auto",
+        "peak_phys_footprint_mib": 1659.908,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "dataset": "bge",
+          "hashes": {
+            "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+            "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+          },
+          "rows": 20000,
+          "dim": 384,
+          "queries": 512,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 384,
+              "refinement_bytes_per_row": 768,
+              "hits_first_half": 2558,
+              "hits_second_half": 2557,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 10,
+              "width": 384,
+              "refinement_bytes_per_row": 482,
+              "hits_first_half": 2538,
+              "hits_second_half": 2539,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 384,
+              "refinement_bytes_per_row": 386,
+              "hits_first_half": 2487,
+              "hits_second_half": 2476,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 390,
+              "hits_first_half": 2506,
+              "hits_second_half": 2493,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 396,
+              "hits_first_half": 2524,
+              "hits_second_half": 2509,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 408,
+              "hits_first_half": 2538,
+              "hits_second_half": 2524,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 438,
+              "hits_first_half": 2529,
+              "hits_second_half": 2528,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 444,
+              "hits_first_half": 2536,
+              "hits_second_half": 2533,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 456,
+              "hits_first_half": 2541,
+              "hits_second_half": 2541,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            }
+          ]
+        },
+        {
+          "dataset": "eg2",
+          "hashes": {
+            "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+            "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+          },
+          "rows": 50000,
+          "dim": 512,
+          "queries": 512,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 512,
+              "refinement_bytes_per_row": 1024,
+              "hits_first_half": 2558,
+              "hits_second_half": 2555,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 10,
+              "width": 512,
+              "refinement_bytes_per_row": 642,
+              "hits_first_half": 2547,
+              "hits_second_half": 2543,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 512,
+              "refinement_bytes_per_row": 514,
+              "hits_first_half": 2495,
+              "hits_second_half": 2491,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 520,
+              "hits_first_half": 2515,
+              "hits_second_half": 2509,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 528,
+              "hits_first_half": 2517,
+              "hits_second_half": 2512,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 544,
+              "hits_first_half": 2535,
+              "hits_second_half": 2528,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 584,
+              "hits_first_half": 2533,
+              "hits_second_half": 2534,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 592,
+              "hits_first_half": 2546,
+              "hits_second_half": 2543,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 608,
+              "hits_first_half": 2545,
+              "hits_second_half": 2540,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            }
+          ]
+        },
+        {
+          "dataset": "pplx",
+          "hashes": {
+            "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+            "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+          },
+          "rows": 50000,
+          "dim": 1024,
+          "queries": 512,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 1024,
+              "refinement_bytes_per_row": 2048,
+              "hits_first_half": 2559,
+              "hits_second_half": 2560,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 10,
+              "width": 1024,
+              "refinement_bytes_per_row": 1282,
+              "hits_first_half": 2559,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 1024,
+              "refinement_bytes_per_row": 1026,
+              "hits_first_half": 2550,
+              "hits_second_half": 2546,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 1040,
+              "hits_first_half": 2556,
+              "hits_second_half": 2550,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 1056,
+              "hits_first_half": 2553,
+              "hits_second_half": 2548,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 1088,
+              "hits_first_half": 2551,
+              "hits_second_half": 2552,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 1168,
+              "hits_first_half": 2556,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 1184,
+              "hits_first_half": 2556,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 1216,
+              "hits_first_half": 2559,
+              "hits_second_half": 2558,
+              "slots_first_half": 2560,
+              "slots_second_half": 2560
+            }
+          ]
+        },
+        {
+          "dataset": "msmarco",
+          "hashes": {
+            "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+            "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+          },
+          "rows": 100000,
+          "dim": 1024,
+          "queries": 1000,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 1024,
+              "refinement_bytes_per_row": 2048,
+              "hits_first_half": 4999,
+              "hits_second_half": 5000,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 10,
+              "width": 1024,
+              "refinement_bytes_per_row": 1282,
+              "hits_first_half": 4991,
+              "hits_second_half": 4996,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 1024,
+              "refinement_bytes_per_row": 1026,
+              "hits_first_half": 4979,
+              "hits_second_half": 4970,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 128,
+              "refinement_bytes_per_row": 1040,
+              "hits_first_half": 4984,
+              "hits_second_half": 4978,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 1056,
+              "hits_first_half": 4985,
+              "hits_second_half": 4984,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 1088,
+              "hits_first_half": 4988,
+              "hits_second_half": 4987,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 9,
+              "width": 128,
+              "refinement_bytes_per_row": 1168,
+              "hits_first_half": 4993,
+              "hits_second_half": 4993,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 1184,
+              "hits_first_half": 4991,
+              "hits_second_half": 4993,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 1216,
+              "hits_first_half": 4992,
+              "hits_second_half": 4993,
+              "slots_first_half": 5000,
+              "slots_second_half": 5000
+            }
+          ]
+        }
+      ]
+    },
+    "PQ4D shortlist": {
+      "job": "job-6c4ec3ea2a2e",
+      "bundle": "170324d3ca27b69081789d66e2d55ddab1d155bf1bb1bff3d418b5fee295d5ac",
+      "worker": {
+        "quiesce_mode": "headroom",
+        "core_tier_applied": "auto",
+        "peak_phys_footprint_mib": 2846.769,
+        "thermal_state_start": "nominal",
+        "thermal_state_end": "nominal",
+        "swap_delta_mib": 0.0
+      },
+      "result": [
+        {
+          "model": "bge",
+          "hashes": {
+            "corpus": "3afe6f2d73d61ec2117e41859f939bc292a8e71fd319c7e0e5a4ebee5552b921",
+            "queries": "a186203cc758ba66e5fb1cbe665c374090a57edde4d8a675c132697e39faf203"
+          },
+          "rows": 20000,
+          "dim": 384,
+          "development_slots": 2560,
+          "heldout_slots": 2560,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 384,
+              "refinement_bytes_per_row": 768,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2331,
+                  "heldout": 2341
+                },
+                {
+                  "depth": 64,
+                  "development": 2489,
+                  "heldout": 2494
+                },
+                {
+                  "depth": 96,
+                  "development": 2535,
+                  "heldout": 2528
+                },
+                {
+                  "depth": 128,
+                  "development": 2543,
+                  "heldout": 2538
+                },
+                {
+                  "depth": 192,
+                  "development": 2553,
+                  "heldout": 2551
+                },
+                {
+                  "depth": 256,
+                  "development": 2556,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 384,
+                  "development": 2557,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 512,
+                  "development": 2558,
+                  "heldout": 2556
+                }
+              ],
+              "chosen": {
+                "depth": 192,
+                "development": 2553,
+                "heldout": 2551
+              }
+            },
+            {
+              "bits": 10,
+              "width": 384,
+              "refinement_bytes_per_row": 482,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2325,
+                  "heldout": 2338
+                },
+                {
+                  "depth": 64,
+                  "development": 2477,
+                  "heldout": 2483
+                },
+                {
+                  "depth": 96,
+                  "development": 2517,
+                  "heldout": 2516
+                },
+                {
+                  "depth": 128,
+                  "development": 2525,
+                  "heldout": 2523
+                },
+                {
+                  "depth": 192,
+                  "development": 2534,
+                  "heldout": 2535
+                },
+                {
+                  "depth": 256,
+                  "development": 2536,
+                  "heldout": 2536
+                },
+                {
+                  "depth": 384,
+                  "development": 2537,
+                  "heldout": 2536
+                },
+                {
+                  "depth": 512,
+                  "development": 2538,
+                  "heldout": 2538
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 396,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2322,
+                  "heldout": 2324
+                },
+                {
+                  "depth": 64,
+                  "development": 2465,
+                  "heldout": 2458
+                },
+                {
+                  "depth": 96,
+                  "development": 2503,
+                  "heldout": 2487
+                },
+                {
+                  "depth": 128,
+                  "development": 2511,
+                  "heldout": 2497
+                },
+                {
+                  "depth": 192,
+                  "development": 2520,
+                  "heldout": 2505
+                },
+                {
+                  "depth": 256,
+                  "development": 2522,
+                  "heldout": 2505
+                },
+                {
+                  "depth": 384,
+                  "development": 2523,
+                  "heldout": 2505
+                },
+                {
+                  "depth": 512,
+                  "development": 2524,
+                  "heldout": 2509
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 408,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2323,
+                  "heldout": 2332
+                },
+                {
+                  "depth": 64,
+                  "development": 2474,
+                  "heldout": 2475
+                },
+                {
+                  "depth": 96,
+                  "development": 2517,
+                  "heldout": 2504
+                },
+                {
+                  "depth": 128,
+                  "development": 2524,
+                  "heldout": 2513
+                },
+                {
+                  "depth": 192,
+                  "development": 2534,
+                  "heldout": 2522
+                },
+                {
+                  "depth": 256,
+                  "development": 2536,
+                  "heldout": 2522
+                },
+                {
+                  "depth": 384,
+                  "development": 2537,
+                  "heldout": 2522
+                },
+                {
+                  "depth": 512,
+                  "development": 2538,
+                  "heldout": 2524
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 444,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2324,
+                  "heldout": 2331
+                },
+                {
+                  "depth": 64,
+                  "development": 2473,
+                  "heldout": 2474
+                },
+                {
+                  "depth": 96,
+                  "development": 2516,
+                  "heldout": 2507
+                },
+                {
+                  "depth": 128,
+                  "development": 2524,
+                  "heldout": 2517
+                },
+                {
+                  "depth": 192,
+                  "development": 2532,
+                  "heldout": 2529
+                },
+                {
+                  "depth": 256,
+                  "development": 2534,
+                  "heldout": 2529
+                },
+                {
+                  "depth": 384,
+                  "development": 2535,
+                  "heldout": 2529
+                },
+                {
+                  "depth": 512,
+                  "development": 2536,
+                  "heldout": 2532
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 456,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2325,
+                  "heldout": 2334
+                },
+                {
+                  "depth": 64,
+                  "development": 2478,
+                  "heldout": 2481
+                },
+                {
+                  "depth": 96,
+                  "development": 2521,
+                  "heldout": 2513
+                },
+                {
+                  "depth": 128,
+                  "development": 2529,
+                  "heldout": 2524
+                },
+                {
+                  "depth": 192,
+                  "development": 2537,
+                  "heldout": 2536
+                },
+                {
+                  "depth": 256,
+                  "development": 2539,
+                  "heldout": 2537
+                },
+                {
+                  "depth": 384,
+                  "development": 2540,
+                  "heldout": 2537
+                },
+                {
+                  "depth": 512,
+                  "development": 2541,
+                  "heldout": 2540
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 9,
+              "width": 16,
+              "refinement_bytes_per_row": 480,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2327,
+                  "heldout": 2338
+                },
+                {
+                  "depth": 64,
+                  "development": 2483,
+                  "heldout": 2489
+                },
+                {
+                  "depth": 96,
+                  "development": 2526,
+                  "heldout": 2521
+                },
+                {
+                  "depth": 128,
+                  "development": 2534,
+                  "heldout": 2532
+                },
+                {
+                  "depth": 192,
+                  "development": 2543,
+                  "heldout": 2545
+                },
+                {
+                  "depth": 256,
+                  "development": 2546,
+                  "heldout": 2546
+                },
+                {
+                  "depth": 384,
+                  "development": 2547,
+                  "heldout": 2546
+                },
+                {
+                  "depth": 512,
+                  "development": 2548,
+                  "heldout": 2549
+                }
+              ],
+              "chosen": {
+                "depth": 512,
+                "development": 2548,
+                "heldout": 2549
+              }
+            },
+            {
+              "bits": 10,
+              "width": 128,
+              "refinement_bytes_per_row": 486,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2328,
+                  "heldout": 2338
+                },
+                {
+                  "depth": 64,
+                  "development": 2484,
+                  "heldout": 2486
+                },
+                {
+                  "depth": 96,
+                  "development": 2525,
+                  "heldout": 2519
+                },
+                {
+                  "depth": 128,
+                  "development": 2533,
+                  "heldout": 2527
+                },
+                {
+                  "depth": 192,
+                  "development": 2543,
+                  "heldout": 2538
+                },
+                {
+                  "depth": 256,
+                  "development": 2546,
+                  "heldout": 2539
+                },
+                {
+                  "depth": 384,
+                  "development": 2547,
+                  "heldout": 2539
+                },
+                {
+                  "depth": 512,
+                  "development": 2548,
+                  "heldout": 2542
+                }
+              ],
+              "chosen": {
+                "depth": 512,
+                "development": 2548,
+                "heldout": 2542
+              }
+            },
+            {
+              "bits": 10,
+              "width": 64,
+              "refinement_bytes_per_row": 492,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2330,
+                  "heldout": 2340
+                },
+                {
+                  "depth": 64,
+                  "development": 2488,
+                  "heldout": 2487
+                },
+                {
+                  "depth": 96,
+                  "development": 2533,
+                  "heldout": 2519
+                },
+                {
+                  "depth": 128,
+                  "development": 2541,
+                  "heldout": 2526
+                },
+                {
+                  "depth": 192,
+                  "development": 2551,
+                  "heldout": 2537
+                },
+                {
+                  "depth": 256,
+                  "development": 2554,
+                  "heldout": 2538
+                },
+                {
+                  "depth": 384,
+                  "development": 2555,
+                  "heldout": 2538
+                },
+                {
+                  "depth": 512,
+                  "development": 2556,
+                  "heldout": 2542
+                }
+              ],
+              "chosen": {
+                "depth": 192,
+                "development": 2551,
+                "heldout": 2537
+              }
+            },
+            {
+              "bits": 10,
+              "width": 32,
+              "refinement_bytes_per_row": 504,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2329,
+                  "heldout": 2341
+                },
+                {
+                  "depth": 64,
+                  "development": 2487,
+                  "heldout": 2490
+                },
+                {
+                  "depth": 96,
+                  "development": 2533,
+                  "heldout": 2524
+                },
+                {
+                  "depth": 128,
+                  "development": 2541,
+                  "heldout": 2532
+                },
+                {
+                  "depth": 192,
+                  "development": 2551,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 256,
+                  "development": 2554,
+                  "heldout": 2544
+                },
+                {
+                  "depth": 384,
+                  "development": 2555,
+                  "heldout": 2544
+                },
+                {
+                  "depth": 512,
+                  "development": 2556,
+                  "heldout": 2548
+                }
+              ],
+              "chosen": {
+                "depth": 192,
+                "development": 2551,
+                "heldout": 2543
+              }
+            }
+          ]
+        },
+        {
+          "model": "eg2",
+          "hashes": {
+            "corpus": "0bea3223cdae4a8b34843f7a4461e933299adb449e4184a2bfce4e0a0a4184da",
+            "queries": "26adbc060720746b58bcec33ce5e39ef8443e19f1e8d1bbc938a50a93989e124"
+          },
+          "rows": 50000,
+          "dim": 512,
+          "development_slots": 2560,
+          "heldout_slots": 2560,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 512,
+              "refinement_bytes_per_row": 1024,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2433,
+                  "heldout": 2417
+                },
+                {
+                  "depth": 64,
+                  "development": 2534,
+                  "heldout": 2528
+                },
+                {
+                  "depth": 96,
+                  "development": 2552,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 128,
+                  "development": 2555,
+                  "heldout": 2554
+                },
+                {
+                  "depth": 192,
+                  "development": 2557,
+                  "heldout": 2554
+                },
+                {
+                  "depth": 256,
+                  "development": 2557,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 384,
+                  "development": 2558,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 512,
+                  "development": 2558,
+                  "heldout": 2555
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 2552,
+                "heldout": 2552
+              }
+            },
+            {
+              "bits": 10,
+              "width": 512,
+              "refinement_bytes_per_row": 642,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2429,
+                  "heldout": 2414
+                },
+                {
+                  "depth": 64,
+                  "development": 2523,
+                  "heldout": 2520
+                },
+                {
+                  "depth": 96,
+                  "development": 2541,
+                  "heldout": 2541
+                },
+                {
+                  "depth": 128,
+                  "development": 2544,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 192,
+                  "development": 2546,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 256,
+                  "development": 2546,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 384,
+                  "development": 2547,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 512,
+                  "development": 2547,
+                  "heldout": 2543
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 528,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2412,
+                  "heldout": 2394
+                },
+                {
+                  "depth": 64,
+                  "development": 2502,
+                  "heldout": 2494
+                },
+                {
+                  "depth": 96,
+                  "development": 2514,
+                  "heldout": 2510
+                },
+                {
+                  "depth": 128,
+                  "development": 2516,
+                  "heldout": 2512
+                },
+                {
+                  "depth": 192,
+                  "development": 2517,
+                  "heldout": 2512
+                },
+                {
+                  "depth": 256,
+                  "development": 2517,
+                  "heldout": 2512
+                },
+                {
+                  "depth": 384,
+                  "development": 2517,
+                  "heldout": 2512
+                },
+                {
+                  "depth": 512,
+                  "development": 2517,
+                  "heldout": 2512
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 544,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2418,
+                  "heldout": 2404
+                },
+                {
+                  "depth": 64,
+                  "development": 2515,
+                  "heldout": 2506
+                },
+                {
+                  "depth": 96,
+                  "development": 2530,
+                  "heldout": 2526
+                },
+                {
+                  "depth": 128,
+                  "development": 2533,
+                  "heldout": 2528
+                },
+                {
+                  "depth": 192,
+                  "development": 2535,
+                  "heldout": 2528
+                },
+                {
+                  "depth": 256,
+                  "development": 2535,
+                  "heldout": 2528
+                },
+                {
+                  "depth": 384,
+                  "development": 2535,
+                  "heldout": 2528
+                },
+                {
+                  "depth": 512,
+                  "development": 2535,
+                  "heldout": 2528
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 592,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2424,
+                  "heldout": 2411
+                },
+                {
+                  "depth": 64,
+                  "development": 2523,
+                  "heldout": 2519
+                },
+                {
+                  "depth": 96,
+                  "development": 2540,
+                  "heldout": 2540
+                },
+                {
+                  "depth": 128,
+                  "development": 2543,
+                  "heldout": 2542
+                },
+                {
+                  "depth": 192,
+                  "development": 2545,
+                  "heldout": 2542
+                },
+                {
+                  "depth": 256,
+                  "development": 2545,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 384,
+                  "development": 2546,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 512,
+                  "development": 2546,
+                  "heldout": 2543
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 608,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2423,
+                  "heldout": 2411
+                },
+                {
+                  "depth": 64,
+                  "development": 2523,
+                  "heldout": 2517
+                },
+                {
+                  "depth": 96,
+                  "development": 2539,
+                  "heldout": 2538
+                },
+                {
+                  "depth": 128,
+                  "development": 2542,
+                  "heldout": 2540
+                },
+                {
+                  "depth": 192,
+                  "development": 2544,
+                  "heldout": 2540
+                },
+                {
+                  "depth": 256,
+                  "development": 2544,
+                  "heldout": 2540
+                },
+                {
+                  "depth": 384,
+                  "development": 2545,
+                  "heldout": 2540
+                },
+                {
+                  "depth": 512,
+                  "development": 2545,
+                  "heldout": 2540
+                }
+              ],
+              "chosen": null
+            },
+            {
+              "bits": 9,
+              "width": 16,
+              "refinement_bytes_per_row": 640,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2429,
+                  "heldout": 2414
+                },
+                {
+                  "depth": 64,
+                  "development": 2530,
+                  "heldout": 2524
+                },
+                {
+                  "depth": 96,
+                  "development": 2547,
+                  "heldout": 2547
+                },
+                {
+                  "depth": 128,
+                  "development": 2550,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 192,
+                  "development": 2552,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 256,
+                  "development": 2552,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 384,
+                  "development": 2553,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 512,
+                  "development": 2553,
+                  "heldout": 2549
+                }
+              ],
+              "chosen": {
+                "depth": 128,
+                "development": 2550,
+                "heldout": 2549
+              }
+            },
+            {
+              "bits": 10,
+              "width": 128,
+              "refinement_bytes_per_row": 648,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2430,
+                  "heldout": 2413
+                },
+                {
+                  "depth": 64,
+                  "development": 2530,
+                  "heldout": 2523
+                },
+                {
+                  "depth": 96,
+                  "development": 2547,
+                  "heldout": 2545
+                },
+                {
+                  "depth": 128,
+                  "development": 2550,
+                  "heldout": 2546
+                },
+                {
+                  "depth": 192,
+                  "development": 2552,
+                  "heldout": 2546
+                },
+                {
+                  "depth": 256,
+                  "development": 2552,
+                  "heldout": 2547
+                },
+                {
+                  "depth": 384,
+                  "development": 2553,
+                  "heldout": 2547
+                },
+                {
+                  "depth": 512,
+                  "development": 2553,
+                  "heldout": 2547
+                }
+              ],
+              "chosen": {
+                "depth": 128,
+                "development": 2550,
+                "heldout": 2546
+              }
+            },
+            {
+              "bits": 10,
+              "width": 64,
+              "refinement_bytes_per_row": 656,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2428,
+                  "heldout": 2415
+                },
+                {
+                  "depth": 64,
+                  "development": 2527,
+                  "heldout": 2528
+                },
+                {
+                  "depth": 96,
+                  "development": 2546,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 128,
+                  "development": 2549,
+                  "heldout": 2553
+                },
+                {
+                  "depth": 192,
+                  "development": 2551,
+                  "heldout": 2553
+                },
+                {
+                  "depth": 256,
+                  "development": 2551,
+                  "heldout": 2554
+                },
+                {
+                  "depth": 384,
+                  "development": 2552,
+                  "heldout": 2554
+                },
+                {
+                  "depth": 512,
+                  "development": 2552,
+                  "heldout": 2554
+                }
+              ],
+              "chosen": {
+                "depth": 128,
+                "development": 2549,
+                "heldout": 2553
+              }
+            },
+            {
+              "bits": 10,
+              "width": 32,
+              "refinement_bytes_per_row": 672,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2431,
+                  "heldout": 2416
+                },
+                {
+                  "depth": 64,
+                  "development": 2532,
+                  "heldout": 2527
+                },
+                {
+                  "depth": 96,
+                  "development": 2550,
+                  "heldout": 2551
+                },
+                {
+                  "depth": 128,
+                  "development": 2553,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 192,
+                  "development": 2555,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 256,
+                  "development": 2555,
+                  "heldout": 2553
+                },
+                {
+                  "depth": 384,
+                  "development": 2556,
+                  "heldout": 2553
+                },
+                {
+                  "depth": 512,
+                  "development": 2556,
+                  "heldout": 2553
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 2550,
+                "heldout": 2551
+              }
+            }
+          ]
+        },
+        {
+          "model": "pplx",
+          "hashes": {
+            "corpus": "31766a18b2b1a3e5225d1224e6e939dcc8fd2b93847a9c290168e34edd21bedb",
+            "queries": "0f05bca1720cd7dbc385d128d7d9b0c537b2fbe54fd6b99da57543fd58f7e551"
+          },
+          "rows": 50000,
+          "dim": 1024,
+          "development_slots": 2560,
+          "heldout_slots": 2560,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 1024,
+              "refinement_bytes_per_row": 2048,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2511,
+                  "heldout": 2503
+                },
+                {
+                  "depth": 64,
+                  "development": 2551,
+                  "heldout": 2551
+                },
+                {
+                  "depth": 96,
+                  "development": 2557,
+                  "heldout": 2557
+                },
+                {
+                  "depth": 128,
+                  "development": 2557,
+                  "heldout": 2560
+                },
+                {
+                  "depth": 192,
+                  "development": 2559,
+                  "heldout": 2560
+                },
+                {
+                  "depth": 256,
+                  "development": 2559,
+                  "heldout": 2560
+                },
+                {
+                  "depth": 384,
+                  "development": 2559,
+                  "heldout": 2560
+                },
+                {
+                  "depth": 512,
+                  "development": 2559,
+                  "heldout": 2560
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2551,
+                "heldout": 2551
+              }
+            },
+            {
+              "bits": 10,
+              "width": 1024,
+              "refinement_bytes_per_row": 1282,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2511,
+                  "heldout": 2502
+                },
+                {
+                  "depth": 64,
+                  "development": 2551,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 96,
+                  "development": 2557,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 128,
+                  "development": 2557,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 192,
+                  "development": 2559,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 256,
+                  "development": 2559,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 384,
+                  "development": 2559,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 512,
+                  "development": 2559,
+                  "heldout": 2558
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2551,
+                "heldout": 2549
+              }
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 1056,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2508,
+                  "heldout": 2491
+                },
+                {
+                  "depth": 64,
+                  "development": 2546,
+                  "heldout": 2539
+                },
+                {
+                  "depth": 96,
+                  "development": 2551,
+                  "heldout": 2545
+                },
+                {
+                  "depth": 128,
+                  "development": 2551,
+                  "heldout": 2548
+                },
+                {
+                  "depth": 192,
+                  "development": 2553,
+                  "heldout": 2548
+                },
+                {
+                  "depth": 256,
+                  "development": 2553,
+                  "heldout": 2548
+                },
+                {
+                  "depth": 384,
+                  "development": 2553,
+                  "heldout": 2548
+                },
+                {
+                  "depth": 512,
+                  "development": 2553,
+                  "heldout": 2548
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 2551,
+                "heldout": 2545
+              }
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 1088,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2507,
+                  "heldout": 2497
+                },
+                {
+                  "depth": 64,
+                  "development": 2543,
+                  "heldout": 2543
+                },
+                {
+                  "depth": 96,
+                  "development": 2549,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 128,
+                  "development": 2549,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 192,
+                  "development": 2551,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 256,
+                  "development": 2551,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 384,
+                  "development": 2551,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 512,
+                  "development": 2551,
+                  "heldout": 2552
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 2549,
+                "heldout": 2549
+              }
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 1184,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2508,
+                  "heldout": 2501
+                },
+                {
+                  "depth": 64,
+                  "development": 2548,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 96,
+                  "development": 2554,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 128,
+                  "development": 2554,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 192,
+                  "development": 2556,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 256,
+                  "development": 2556,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 384,
+                  "development": 2556,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 512,
+                  "development": 2556,
+                  "heldout": 2558
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2548,
+                "heldout": 2549
+              }
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 1216,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2512,
+                  "heldout": 2502
+                },
+                {
+                  "depth": 64,
+                  "development": 2551,
+                  "heldout": 2549
+                },
+                {
+                  "depth": 96,
+                  "development": 2557,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 128,
+                  "development": 2557,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 192,
+                  "development": 2559,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 256,
+                  "development": 2559,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 384,
+                  "development": 2559,
+                  "heldout": 2558
+                },
+                {
+                  "depth": 512,
+                  "development": 2559,
+                  "heldout": 2558
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2551,
+                "heldout": 2549
+              }
+            },
+            {
+              "bits": 9,
+              "width": 16,
+              "refinement_bytes_per_row": 1280,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2511,
+                  "heldout": 2502
+                },
+                {
+                  "depth": 64,
+                  "development": 2550,
+                  "heldout": 2550
+                },
+                {
+                  "depth": 96,
+                  "development": 2556,
+                  "heldout": 2556
+                },
+                {
+                  "depth": 128,
+                  "development": 2556,
+                  "heldout": 2559
+                },
+                {
+                  "depth": 192,
+                  "development": 2558,
+                  "heldout": 2559
+                },
+                {
+                  "depth": 256,
+                  "development": 2558,
+                  "heldout": 2559
+                },
+                {
+                  "depth": 384,
+                  "development": 2558,
+                  "heldout": 2559
+                },
+                {
+                  "depth": 512,
+                  "development": 2558,
+                  "heldout": 2559
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2550,
+                "heldout": 2550
+              }
+            },
+            {
+              "bits": 10,
+              "width": 128,
+              "refinement_bytes_per_row": 1296,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2512,
+                  "heldout": 2500
+                },
+                {
+                  "depth": 64,
+                  "development": 2552,
+                  "heldout": 2547
+                },
+                {
+                  "depth": 96,
+                  "development": 2558,
+                  "heldout": 2553
+                },
+                {
+                  "depth": 128,
+                  "development": 2558,
+                  "heldout": 2556
+                },
+                {
+                  "depth": 192,
+                  "development": 2560,
+                  "heldout": 2556
+                },
+                {
+                  "depth": 256,
+                  "development": 2560,
+                  "heldout": 2556
+                },
+                {
+                  "depth": 384,
+                  "development": 2560,
+                  "heldout": 2556
+                },
+                {
+                  "depth": 512,
+                  "development": 2560,
+                  "heldout": 2556
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2552,
+                "heldout": 2547
+              }
+            },
+            {
+              "bits": 10,
+              "width": 64,
+              "refinement_bytes_per_row": 1312,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2512,
+                  "heldout": 2499
+                },
+                {
+                  "depth": 64,
+                  "development": 2552,
+                  "heldout": 2546
+                },
+                {
+                  "depth": 96,
+                  "development": 2558,
+                  "heldout": 2552
+                },
+                {
+                  "depth": 128,
+                  "development": 2558,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 192,
+                  "development": 2560,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 256,
+                  "development": 2560,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 384,
+                  "development": 2560,
+                  "heldout": 2555
+                },
+                {
+                  "depth": 512,
+                  "development": 2560,
+                  "heldout": 2555
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2552,
+                "heldout": 2546
+              }
+            },
+            {
+              "bits": 10,
+              "width": 32,
+              "refinement_bytes_per_row": 1344,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 2512,
+                  "heldout": 2500
+                },
+                {
+                  "depth": 64,
+                  "development": 2552,
+                  "heldout": 2548
+                },
+                {
+                  "depth": 96,
+                  "development": 2558,
+                  "heldout": 2554
+                },
+                {
+                  "depth": 128,
+                  "development": 2558,
+                  "heldout": 2557
+                },
+                {
+                  "depth": 192,
+                  "development": 2560,
+                  "heldout": 2557
+                },
+                {
+                  "depth": 256,
+                  "development": 2560,
+                  "heldout": 2557
+                },
+                {
+                  "depth": 384,
+                  "development": 2560,
+                  "heldout": 2557
+                },
+                {
+                  "depth": 512,
+                  "development": 2560,
+                  "heldout": 2557
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 2552,
+                "heldout": 2548
+              }
+            }
+          ]
+        },
+        {
+          "model": "msmarco",
+          "hashes": {
+            "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+            "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+          },
+          "rows": 100000,
+          "dim": 1024,
+          "development_slots": 5000,
+          "heldout_slots": 5000,
+          "configs": [
+            {
+              "bits": 16,
+              "width": 1024,
+              "refinement_bytes_per_row": 2048,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4861,
+                  "heldout": 4871
+                },
+                {
+                  "depth": 64,
+                  "development": 4979,
+                  "heldout": 4972
+                },
+                {
+                  "depth": 96,
+                  "development": 4993,
+                  "heldout": 4990
+                },
+                {
+                  "depth": 128,
+                  "development": 4997,
+                  "heldout": 4995
+                },
+                {
+                  "depth": 192,
+                  "development": 4997,
+                  "heldout": 4998
+                },
+                {
+                  "depth": 256,
+                  "development": 4999,
+                  "heldout": 4999
+                },
+                {
+                  "depth": 384,
+                  "development": 4999,
+                  "heldout": 5000
+                },
+                {
+                  "depth": 512,
+                  "development": 4999,
+                  "heldout": 5000
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 4979,
+                "heldout": 4972
+              }
+            },
+            {
+              "bits": 10,
+              "width": 1024,
+              "refinement_bytes_per_row": 1282,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4856,
+                  "heldout": 4867
+                },
+                {
+                  "depth": 64,
+                  "development": 4972,
+                  "heldout": 4968
+                },
+                {
+                  "depth": 96,
+                  "development": 4985,
+                  "heldout": 4986
+                },
+                {
+                  "depth": 128,
+                  "development": 4989,
+                  "heldout": 4991
+                },
+                {
+                  "depth": 192,
+                  "development": 4989,
+                  "heldout": 4994
+                },
+                {
+                  "depth": 256,
+                  "development": 4991,
+                  "heldout": 4995
+                },
+                {
+                  "depth": 384,
+                  "development": 4991,
+                  "heldout": 4996
+                },
+                {
+                  "depth": 512,
+                  "development": 4991,
+                  "heldout": 4996
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 4985,
+                "heldout": 4986
+              }
+            },
+            {
+              "bits": 8,
+              "width": 64,
+              "refinement_bytes_per_row": 1056,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4852,
+                  "heldout": 4858
+                },
+                {
+                  "depth": 64,
+                  "development": 4966,
+                  "heldout": 4958
+                },
+                {
+                  "depth": 96,
+                  "development": 4979,
+                  "heldout": 4975
+                },
+                {
+                  "depth": 128,
+                  "development": 4983,
+                  "heldout": 4979
+                },
+                {
+                  "depth": 192,
+                  "development": 4983,
+                  "heldout": 4982
+                },
+                {
+                  "depth": 256,
+                  "development": 4985,
+                  "heldout": 4983
+                },
+                {
+                  "depth": 384,
+                  "development": 4985,
+                  "heldout": 4984
+                },
+                {
+                  "depth": 512,
+                  "development": 4985,
+                  "heldout": 4984
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 4979,
+                "heldout": 4975
+              }
+            },
+            {
+              "bits": 8,
+              "width": 32,
+              "refinement_bytes_per_row": 1088,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4854,
+                  "heldout": 4861
+                },
+                {
+                  "depth": 64,
+                  "development": 4969,
+                  "heldout": 4961
+                },
+                {
+                  "depth": 96,
+                  "development": 4982,
+                  "heldout": 4978
+                },
+                {
+                  "depth": 128,
+                  "development": 4986,
+                  "heldout": 4982
+                },
+                {
+                  "depth": 192,
+                  "development": 4986,
+                  "heldout": 4985
+                },
+                {
+                  "depth": 256,
+                  "development": 4988,
+                  "heldout": 4986
+                },
+                {
+                  "depth": 384,
+                  "development": 4988,
+                  "heldout": 4987
+                },
+                {
+                  "depth": 512,
+                  "development": 4988,
+                  "heldout": 4987
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 4982,
+                "heldout": 4978
+              }
+            },
+            {
+              "bits": 9,
+              "width": 64,
+              "refinement_bytes_per_row": 1184,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4856,
+                  "heldout": 4867
+                },
+                {
+                  "depth": 64,
+                  "development": 4971,
+                  "heldout": 4966
+                },
+                {
+                  "depth": 96,
+                  "development": 4985,
+                  "heldout": 4984
+                },
+                {
+                  "depth": 128,
+                  "development": 4989,
+                  "heldout": 4988
+                },
+                {
+                  "depth": 192,
+                  "development": 4989,
+                  "heldout": 4991
+                },
+                {
+                  "depth": 256,
+                  "development": 4991,
+                  "heldout": 4992
+                },
+                {
+                  "depth": 384,
+                  "development": 4991,
+                  "heldout": 4993
+                },
+                {
+                  "depth": 512,
+                  "development": 4991,
+                  "heldout": 4993
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 4985,
+                "heldout": 4984
+              }
+            },
+            {
+              "bits": 9,
+              "width": 32,
+              "refinement_bytes_per_row": 1216,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4857,
+                  "heldout": 4866
+                },
+                {
+                  "depth": 64,
+                  "development": 4973,
+                  "heldout": 4965
+                },
+                {
+                  "depth": 96,
+                  "development": 4986,
+                  "heldout": 4983
+                },
+                {
+                  "depth": 128,
+                  "development": 4990,
+                  "heldout": 4988
+                },
+                {
+                  "depth": 192,
+                  "development": 4990,
+                  "heldout": 4991
+                },
+                {
+                  "depth": 256,
+                  "development": 4992,
+                  "heldout": 4992
+                },
+                {
+                  "depth": 384,
+                  "development": 4992,
+                  "heldout": 4993
+                },
+                {
+                  "depth": 512,
+                  "development": 4992,
+                  "heldout": 4993
+                }
+              ],
+              "chosen": {
+                "depth": 96,
+                "development": 4986,
+                "heldout": 4983
+              }
+            },
+            {
+              "bits": 9,
+              "width": 16,
+              "refinement_bytes_per_row": 1280,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4858,
+                  "heldout": 4867
+                },
+                {
+                  "depth": 64,
+                  "development": 4976,
+                  "heldout": 4966
+                },
+                {
+                  "depth": 96,
+                  "development": 4989,
+                  "heldout": 4983
+                },
+                {
+                  "depth": 128,
+                  "development": 4993,
+                  "heldout": 4988
+                },
+                {
+                  "depth": 192,
+                  "development": 4993,
+                  "heldout": 4991
+                },
+                {
+                  "depth": 256,
+                  "development": 4995,
+                  "heldout": 4992
+                },
+                {
+                  "depth": 384,
+                  "development": 4995,
+                  "heldout": 4993
+                },
+                {
+                  "depth": 512,
+                  "development": 4995,
+                  "heldout": 4993
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 4976,
+                "heldout": 4966
+              }
+            },
+            {
+              "bits": 10,
+              "width": 128,
+              "refinement_bytes_per_row": 1296,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4858,
+                  "heldout": 4869
+                },
+                {
+                  "depth": 64,
+                  "development": 4976,
+                  "heldout": 4970
+                },
+                {
+                  "depth": 96,
+                  "development": 4989,
+                  "heldout": 4988
+                },
+                {
+                  "depth": 128,
+                  "development": 4993,
+                  "heldout": 4992
+                },
+                {
+                  "depth": 192,
+                  "development": 4993,
+                  "heldout": 4995
+                },
+                {
+                  "depth": 256,
+                  "development": 4995,
+                  "heldout": 4996
+                },
+                {
+                  "depth": 384,
+                  "development": 4995,
+                  "heldout": 4997
+                },
+                {
+                  "depth": 512,
+                  "development": 4995,
+                  "heldout": 4997
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 4976,
+                "heldout": 4970
+              }
+            },
+            {
+              "bits": 10,
+              "width": 64,
+              "refinement_bytes_per_row": 1312,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4859,
+                  "heldout": 4868
+                },
+                {
+                  "depth": 64,
+                  "development": 4977,
+                  "heldout": 4969
+                },
+                {
+                  "depth": 96,
+                  "development": 4990,
+                  "heldout": 4987
+                },
+                {
+                  "depth": 128,
+                  "development": 4994,
+                  "heldout": 4992
+                },
+                {
+                  "depth": 192,
+                  "development": 4994,
+                  "heldout": 4995
+                },
+                {
+                  "depth": 256,
+                  "development": 4996,
+                  "heldout": 4996
+                },
+                {
+                  "depth": 384,
+                  "development": 4996,
+                  "heldout": 4997
+                },
+                {
+                  "depth": 512,
+                  "development": 4996,
+                  "heldout": 4997
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 4977,
+                "heldout": 4969
+              }
+            },
+            {
+              "bits": 10,
+              "width": 32,
+              "refinement_bytes_per_row": 1344,
+              "trials": [
+                {
+                  "depth": 32,
+                  "development": 4860,
+                  "heldout": 4868
+                },
+                {
+                  "depth": 64,
+                  "development": 4979,
+                  "heldout": 4969
+                },
+                {
+                  "depth": 96,
+                  "development": 4993,
+                  "heldout": 4987
+                },
+                {
+                  "depth": 128,
+                  "development": 4997,
+                  "heldout": 4992
+                },
+                {
+                  "depth": 192,
+                  "development": 4997,
+                  "heldout": 4995
+                },
+                {
+                  "depth": 256,
+                  "development": 4999,
+                  "heldout": 4996
+                },
+                {
+                  "depth": 384,
+                  "development": 4999,
+                  "heldout": 4997
+                },
+                {
+                  "depth": 512,
+                  "development": 4999,
+                  "heldout": 4997
+                }
+              ],
+              "chosen": {
+                "depth": 64,
+                "development": 4979,
+                "heldout": 4969
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

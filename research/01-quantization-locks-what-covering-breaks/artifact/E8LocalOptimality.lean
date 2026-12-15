@@ -1,28 +1,40 @@
 /-
   E8LocalOptimality.lean
   ======================
-  Lean 4 + Mathlib Formalization of the Structural Backbone for:
-    Theorem (Strict Local Optimality / Local Crystallization of E_8 in R^8):
+  Lean 4 + Mathlib Formalization of the Structural Backbone for Paper #1
+  (Theorem 1(c) Bloch-Wave Positive-Definiteness Core):
+    Context (proved analytically in `main.tex` Sections 2–3):
       The E_8 lattice is a strict local minimizer of the normalized second moment
-      (quantizer constant) G among:
-        (1) all lattices in R^8 (modulo rigid motions and uniform scaling), with exact
-            second variation G(exp(t A) E_8) = 929/12960 + (223/40320) tr(A^2) t^2 + O(t^3);
-        (2) all L-periodic non-lattice point configurations Gamma_eps = {p + eps u_p}
-            for EVERY finite-index sublattice L <= E_8, certified via strict positive
-            definiteness and explicit coercivity of the Bloch-wave Hessian
-              M(k) = sum_{v in Phi^+(E_8)} (1 - cos(2*pi*<k, v>)) (4817 v v^T - 562 I_8)
-            satisfying lambda_min(M(k)) >= 15000 * dist(k, E_8^*)^2 for all k in R^8.
+      (quantizer constant) G among all lattices and all L-periodic point configurations
+      for each fixed finite-index sublattice L <= E_8, with second variation governed by
+        M(k) = sum_{v in Phi^+(E_8)} (1 - cos(2*pi*<k, v>)) (4817 v v^T - 562 I_8).
+
+    Scope of THIS module (`E8LocalOptimality.lean`):
+      - Checks exact rational identities (`facet_hessian_coeffs_exact`,
+        `strain_coeff_exact`, `pyramid_identity_exact`, `weyl_order_factorization`)
+        starting from hardcoded Lemma 3.1 base rational invariants (`G_E8 = 929/12960`,
+        `A_v_over_norm = 1/30`, `E_y2_F0 = 281/1296`; Lemma 3.1's Bourbaki simplex
+        integrations are verified from first principles in `h1_e8_verify_stdlib.py`).
+      - Proves exact binary-bisection simplex covering (`simplex_bisection_cover`),
+        certificate-tree induction (`alcove_coercivity_of_cert_tree`), and the
+        conditional Bloch-wave strict positive-definiteness theorem
+        (`e8_bloch_hessian_strictly_positive_definite`).
+      - Unconditional pure-kernel discharge of the 180-leaf alcove coercivity bound
+        (`15000 * ‖k‖^2 * ‖u‖^2 <= blochForm` on `E8Alcove \ {0}`) and qualitative
+        `0 < blochForm` on `R^8 \ E_8` lives in `E8WeylReduction.lean` and
+        `E8UnconditionalCert.lean`. The analytic second variation (Section 2) and
+        the quantitative lift `15000 * dist(k, E_8^*)^2` on all of `R^8` are proved
+        in `main.tex` and verified computationally in Python.
 
   Verification Status & Boundary:
     Kernel-verified with Lean 4.36.0 (`leanprover/lean4:v4.36.0`) and Mathlib `v4.36.0`
-    (`lake exe cache get && lake env lean E8LocalOptimality.lean`, 0 errors, 0 warnings),
-    passing `audit_lean_proof.py --run-lean --vacuity-check` (zero `sorry`, zero `admit`,
-    zero custom `axiom`, zero `native_decide`; only standard Lean foundations).
-    Every computational leaf obligation (exact Q-polynomial 6-design identities,
-    W(E_7) irreducibility, exact Fraction alcove volume partition = 1/696729600,
-    and outward-rounded dyadic LDL^T / 30-dps `mpmath.iv` Interval Cholesky on all
-    5,201 Loewner leaves = 46,809 symmetric 8x8 interval matrices) is independently
-    verified by:
+    (`lake exe cache get && lake build E8LocalOptimality E8LocalOptimalitySpec`,
+    0 errors, 0 warnings), passing `audit_lean_proof.py --spec E8LocalOptimalitySpec.lean
+    --run-lean --vacuity-check` (zero `sorry`, zero `admit`, zero custom `axiom`, zero
+    `native_decide`; axioms strictly `[propext, Classical.choice, Quot.sound]`).
+    Independent Python verification of Lemma 3.1, exact Q-polynomial 6-design identities,
+    W(E_7) irreducibility, exact Fraction alcove volume partition = 1/696729600, and all
+    5,201 Loewner leaves (46,809 symmetric 8x8 interval matrices) is provided by:
       - `h1_e8_verify_stdlib.py`   (zero-dependency stdlib 128-bit dyadic LDL^T replay)
       - `h1_e8_symbolic_proof.py`  (exact SymPy + Q-polynomials + 50-dps mpmath.iv)
       - `h1_e8_verify_cert.py`     (zero-float pure Fraction + 30-dps mpmath.iv replay)

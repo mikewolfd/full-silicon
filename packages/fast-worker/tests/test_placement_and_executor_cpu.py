@@ -790,11 +790,26 @@ def test_pause_and_demote_rejected_when_disabled(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only live taskpolicy PGID PRI test")
 def test_darwin_live_pgid_demote_and_promote_parent_and_child(tmp_path: Path) -> None:
+    parent_pri_before = _read_darwin_pri(os.getpid())
+    cmd = ["sh", "-c", "sleep 15 & wait"]
+    if parent_pri_before < 20:
+        # Clear any inherited internal PRIO_DARWIN_BG (e.g. `taskpolicy -b pytest`) inside
+        # the isolated child session before execing sh; external PRIO_DARWIN_BG is cleared
+        # via promote_process_group below once both processes exist.
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import ctypes, os; "
+                "ctypes.CDLL('/usr/lib/libSystem.B.dylib').setpriority(4, 0, 0); "
+                "os.execvp('sh', ['sh', '-c', 'sleep 15 & wait'])"
+            ),
+        ]
     executor = JobExecutor()
     handle = executor.launch(
         ExecutionSpec(
             job_id="darwin-pgid-demote",
-            cmd=["sh", "-c", "sleep 15 & wait"],
+            cmd=cmd,
             log_path=str(tmp_path / "demote.log"),
             demotable=True,
         )
@@ -812,6 +827,16 @@ def test_darwin_live_pgid_demote_and_promote_parent_and_child(tmp_path: Path) ->
         assert handle.pid in pids
 
         initial_pris = {pid: _read_darwin_pri(pid) for pid in pids}
+        parent_was_bg = min(parent_pri_before, _read_darwin_pri(os.getpid())) < 20
+        if parent_was_bg and any(pri < 20 for pri in initial_pris.values()):
+            # When pytest runs inside `fast-worker run --profile cpu` alongside a GPU job,
+            # the daemon demotes the pytest PGID to PRIO_DARWIN_BG (pri=4), which newly
+            # spawned children inherit. Lift only the isolated child PGID (start_new_session)
+            # back to normal priority so the full >=20 -> <10 -> >=20 cycle is still verified.
+            from fast_worker.placement import promote_process_group
+
+            promote_process_group(handle.pgid)
+            initial_pris = {pid: _read_darwin_pri(pid) for pid in pids}
         assert all(pri >= 20 for pri in initial_pris.values()), f"Unexpected initial PRIs: {initial_pris}"
 
         demoted = handle.demote()
@@ -1407,19 +1432,24 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
 ) -> None:
     assert SAFE_WIRED_LIMIT_BYTES_ENV == "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
 
-    # compute_safe_wired_limit_bytes uses piecewise 0.72..0.75 curve (Row 93) and honors stricter caps.
-    expected_24g_72 = int(24.0 * 0.72 * (1 << 30))
-    expected_36g_735 = int(36.0 * 0.735 * (1 << 30))
-    expected_48g_75 = int(48.0 * 0.75 * (1 << 30))
+    # compute_safe_wired_limit_bytes enforces the Two-Cap rule (binary 0.72..0.75 wired curve
+    # intersected with the decimal 5-bucket 78..80% cap; fs-yui4 / u7_2_two_cap).
+    expected_24g_72 = int(24.0 * 0.72 * (1 << 30))  # 18_554_258_718 (< 18_720_000_000 dec 78%)
+    expected_36g_dec78 = 28_080_000_000  # 36 GB * 0.78 (< 28_411_208_663 wired 73.5%)
+    expected_36g_735 = int(36.0 * 0.735 * (1 << 30))  # 28_411_208_663 (< 28_800_000_000 dec 80%)
+    expected_48g_dec78 = 37_440_000_000  # 48 GB * 0.78 (< 38_654_705_664 wired 75%)
+    expected_48g_dec80 = 38_400_000_000  # 48 GB * 0.80 (< 38_654_705_664 wired 75%)
     expected_48g_70 = int(48.0 * 0.70 * (1 << 30))
     expected_24g_65 = int(24.0 * 0.65 * (1 << 30))
     assert compute_safe_wired_limit_bytes(16.0) == int(16.0 * 0.72 * (1 << 30))
     assert compute_safe_wired_limit_bytes(24.0) == expected_24g_72
     assert compute_safe_wired_limit_bytes(24.0, max_uma_fraction=0.95) == expected_24g_72
     assert compute_safe_wired_limit_bytes(24.0, max_uma_fraction=0.65) == expected_24g_65
-    assert compute_safe_wired_limit_bytes(36.0) == expected_36g_735
-    assert compute_safe_wired_limit_bytes(48.0) == expected_48g_75
-    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.95) == expected_48g_75
+    assert compute_safe_wired_limit_bytes(36.0) == expected_36g_dec78
+    assert compute_safe_wired_limit_bytes(36.0, max_uma_fraction=0.80) == expected_36g_735
+    assert compute_safe_wired_limit_bytes(48.0) == expected_48g_dec78
+    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.80) == expected_48g_dec80
+    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.95) == expected_48g_dec80
     assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.70) == expected_48g_70
     assert compute_safe_wired_limit_bytes(64.0) == int(64.0 * 0.75 * (1 << 30))
     assert compute_safe_wired_limit_bytes(None) is None
@@ -1437,7 +1467,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
         )
         assert env["TMPDIR"] == "/private/tmp"
         assert env[DVFS_PREWARM_ENV] == "1"
-        assert env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_75)
+        assert env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_dec78)
         assert env["NO_PROXY"] == "127.0.0.1,localhost"
 
     custom_env = build_child_env(
@@ -1483,7 +1513,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
     plan = DarwinTaskpolicyPlacement(m4_caps).plan(PlacementRequest(dvfs_prewarm_hint=True))
     assert plan.env_overrides["TMPDIR"] == "/private/tmp"
     assert plan.env_overrides["NO_PROXY"] == "127.0.0.1,localhost"
-    assert plan.env_overrides[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_75)
+    assert plan.env_overrides[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_dec78)
     assert plan.env_overrides[DVFS_PREWARM_ENV] == "1"
 
     # End-to-end live subprocess verification through JobExecutor.
@@ -1768,7 +1798,7 @@ def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
 ) -> None:
     monkeypatch.delenv(SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
     expected_50 = int(48.0 * 0.50 * (1 << 30))
-    expected_75 = int(48.0 * 0.75 * (1 << 30))
+    expected_48_two_cap = 37_440_000_000
     explicit_kwarg = 16 * (1 << 30)
 
     # Unit precedence: spec_env/base_env > explicit kwarg > plan_wired > fallback curve (0.75 on 48G).
@@ -1810,7 +1840,7 @@ def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
         system="Darwin",
         host_ram_gb=48.0,
     )
-    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_75)
+    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48_two_cap)
 
     # End-to-end: DarwinTaskpolicyPlacement(caps, max_uma_fraction=0.50) through JobExecutor
     # preserves the 0.50 plan_wired limit instead of clobbering it with 0.78.
@@ -2191,6 +2221,40 @@ def test_executor_bundle_python_mode_and_pythonpath_e2e_fs_sm9y(
     assert data_none["pp"] == "/custom/only"
     assert data_none["art"] is None
 
+    # fs-besp: shell -c wrapper warns in receipt.placement_warnings on relative .venv/bin/ and
+    # prepends base_repo/.venv/bin to PATH so bare `python` resolves without rewriting cmd.
+    shell_receipt = execute_job(
+        ExecutionSpec(
+            job_id="fs-besp-shell-warn",
+            cmd=["sh", "-c", ".venv/bin/python -V >/dev/null 2>&1 || true"],
+            cwd=str(workdir),
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=str(base_repo),
+            log_path=str(tmp_path / "shell_warn.log"),
+        )
+    )
+    assert shell_receipt.state == "succeeded"
+    assert any(".venv/bin/python" in w for w in shell_receipt.placement_warnings)
+
+    which_out = tmp_path / "which_python.txt"
+    which_receipt = execute_job(
+        ExecutionSpec(
+            job_id="fs-besp-shell-path",
+            cmd=["sh", "-c", f'command -v python > "{which_out}"'],
+            cwd=str(workdir),
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=str(base_repo),
+            log_path=str(tmp_path / "shell_path.log"),
+        )
+    )
+    assert which_receipt.state == "succeeded"
+    assert not any(".venv/bin/" in w for w in which_receipt.placement_warnings)
+    assert which_out.read_text(encoding="utf-8").strip() == str(
+        Path(os.path.realpath(base_repo)) / ".venv" / "bin" / "python"
+    )
+
 
 def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_path: Path) -> None:
     """Fake-clock executor test: pause/resume once, time out during second pause, verify split receipt (fs-d9i1)."""
@@ -2266,6 +2330,533 @@ def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_pat
     assert receipt.exec_duration_s == pytest.approx(80.0, abs=0.05)
     assert receipt.paused_at_exit is True
     assert ExecutionReceipt.from_dict(json.loads(json.dumps(receipt.to_dict()))) == receipt
+
+
+def test_posix_spawn_concurrent_threads_and_placement_fs_badk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent daemon threads + child placement run lock-free (no preexec_fn) and apply affinity/nice (fs-badk)."""
+    import fast_worker.executor as executor_mod
+
+    if hasattr(os, "sched_getaffinity"):
+        available_cpus = sorted(os.sched_getaffinity(0))
+    else:
+        available_cpus = list(range(max(2, os.cpu_count() or 2)))
+
+    # Use LinuxAffinityPlacement with real online CPUs so Linux CI verifies real sched_setaffinity
+    # and both macOS and Linux verify nice priority + session isolation + CoreSetAllocator release.
+    if len(available_cpus) >= 2:
+        alloc = CoreSetAllocator(available_cpus[:2])
+        cores_per_job = 1
+        num_jobs = 2
+    else:
+        alloc = CoreSetAllocator(available_cpus)
+        cores_per_job = 1
+        num_jobs = 1
+
+    caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=len(available_cpus),
+        perf_cores=len(available_cpus),
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    placement = LinuxAffinityPlacement(caps, allocator=alloc)
+    executor = JobExecutor(placement_backend=placement)
+
+    popen_calls: list[dict[str, Any]] = []
+    real_popen = subprocess.Popen
+
+    def _spy_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        popen_calls.append({"preexec_fn": kwargs.get("preexec_fn"), "close_fds": kwargs.get("close_fds")})
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(executor_mod.subprocess, "Popen", _spy_popen)
+
+    # Background daemon threads actively exercising Python locks, allocator, JSON, and logging
+    # (yielding briefly so Linux /proc monitor threads are not GIL-starved on small CI runners).
+    stop_churn = threading.Event()
+    churn_lock = threading.Lock()
+
+    def _churn_worker(idx: int) -> None:
+        n = 0
+        while not stop_churn.is_set():
+            payload = json.dumps({"t": idx, "n": n, "buf": list(range(32))})
+            json.loads(payload)
+            with churn_lock:
+                n += 1
+            time.sleep(0.001)
+
+    churn_threads = [
+        threading.Thread(target=_churn_worker, args=(i,), daemon=True) for i in range(4)
+    ]
+    for t in churn_threads:
+        t.start()
+
+    probe_code = (
+        "import json, os, pathlib, sys; "
+        "aff = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None; "
+        "nice = os.getpriority(os.PRIO_PROCESS, 0); "
+        "sid = os.getsid(0); pgid = os.getpgid(0); pid = os.getpid(); "
+        "sys.stdout.write('out-ok\\n'); sys.stderr.write('err-ok\\n'); "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'aff': aff, 'nice': nice, 'sid': sid, 'pgid': pgid, 'pid': pid"
+        "}))"
+    )
+    try:
+        results: list[tuple[ExecutionReceipt, dict[str, Any], list[int] | None, Path]] = []
+        errors: list[BaseException] = []
+        results_lock = threading.Lock()
+
+        def _launch_one(i: int) -> None:
+            handle: RunningProcessHandle | None = None
+            try:
+                out_json = tmp_path / f"placed_{i}.json"
+                log_path = tmp_path / f"placed_{i}.log"
+                handle = executor.launch(
+                    ExecutionSpec(
+                        job_id=f"fs-badk-concurrent-{i}",
+                        cmd=[sys.executable, "-c", probe_code, str(out_json)],
+                        cwd=str(tmp_path),
+                        placement=PlacementRequest(
+                            core_tier="eff",
+                            cpu_cores=cores_per_job,
+                            cpu_threads=cores_per_job,
+                        ),
+                        log_path=str(log_path),
+                    )
+                )
+                expected_aff = list(handle.plan.preexec_affinity or [])
+                receipt = handle.wait(timeout=15.0)
+                data = json.loads(out_json.read_text(encoding="utf-8"))
+                with results_lock:
+                    results.append((receipt, data, expected_aff, log_path))
+            except BaseException as exc:
+                with results_lock:
+                    errors.append(exc)
+            finally:
+                if handle is not None and handle.is_running:
+                    handle.cancel(reason="test_cleanup")
+                    try:
+                        handle.wait(timeout=5.0)
+                    except Exception:
+                        pass
+
+        launch_threads = [threading.Thread(target=_launch_one, args=(i,)) for i in range(num_jobs)]
+        for t in launch_threads:
+            t.start()
+        for t in launch_threads:
+            t.join(timeout=20.0)
+            assert not t.is_alive()
+    finally:
+        stop_churn.set()
+        for t in churn_threads:
+            t.join(timeout=5.0)
+
+    assert not errors, f"concurrent launches failed: {errors!r}"
+    assert len(results) == num_jobs
+    assert len(popen_calls) == num_jobs
+    for call in popen_calls:
+        # Must NEVER pass preexec_fn (avoids multi-threaded fork deadlock) and must use close_fds=False
+        # so CPython takes its lock-free _posix_spawn() fast path.
+        assert call["preexec_fn"] is None
+        assert call["close_fds"] is False
+
+    seen_affinities: list[tuple[int, ...]] = []
+    for receipt, data, expected_aff, log_path in results:
+        assert receipt.state == "succeeded"
+        assert data["sid"] == data["pid"]
+        assert data["pgid"] == data["pid"]
+        assert data["nice"] >= 10
+        if hasattr(os, "sched_getaffinity"):
+            assert data["aff"] == expected_aff
+            seen_affinities.append(tuple(data["aff"]))
+        log_text = log_path.read_text(encoding="utf-8")
+        assert "out-ok" in log_text
+        assert "err-ok" in log_text
+
+    if num_jobs == 2 and hasattr(os, "sched_getaffinity"):
+        assert len(set(seen_affinities)) == 2
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+
+
+def test_stalled_pre_exec_launch_timeout_reaps_child_and_unblocks_next_job_fs_badk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled pre-exec child (retaining parent SID) times out cleanly, releases cores/lock, and unblocks the next CPU job (fs-badk)."""
+    import fast_worker.executor as executor_mod
+    from fast_worker.executor import LaunchTimeoutError
+    from fast_worker.legacy_lock import is_lock_busy
+
+    available_cpus = (
+        sorted(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else [0, 1]
+    )
+    pool_cpus = available_cpus[:2] if len(available_cpus) >= 2 else available_cpus
+    alloc = CoreSetAllocator(pool_cpus)
+    caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=len(pool_cpus),
+        perf_cores=len(pool_cpus),
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    placement = LinuxAffinityPlacement(caps, allocator=alloc)
+    executor = JobExecutor(placement_backend=placement)
+    lock_file = tmp_path / "launch_timeout.lock"
+    pid_file = tmp_path / "stalled_child.json"
+
+    # Simulate pre-setsid, pre-exec stall matching the fs-badk incident (child still shares daemon SID).
+    stalled_script = (
+        "import json,os,pathlib,time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(json.dumps({{'pid':os.getpid(),'sid':os.getsid(0)}}))\n"
+        "time.sleep(60)\n"
+    )
+    orig_script = executor_mod._POSIX_SPAWN_BOOTSTRAP_SCRIPT
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", stalled_script)
+
+    t0 = time.monotonic()
+    with pytest.raises(LaunchTimeoutError):
+        executor.launch(
+            ExecutionSpec(
+                job_id="fs-badk-stalled-1",
+                cmd=[sys.executable, "-c", "print('never-execs')"],
+                cwd=str(tmp_path),
+                placement=PlacementRequest(core_tier="eff", cpu_cores=len(pool_cpus)),
+                legacy_lock_path=str(lock_file),
+                launch_timeout_sec=0.35,
+                log_path=str(tmp_path / "stalled.log"),
+            )
+        )
+    elapsed = time.monotonic() - t0
+    assert 0.25 <= elapsed < 5.0
+
+    # Stalled child retained daemon SID and is now completely killed and reaped; resources released.
+    stalled_info = json.loads(pid_file.read_text(encoding="utf-8"))
+    assert stalled_info["sid"] == os.getsid(0)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(stalled_info["pid"]), 0)
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+    # Restore bootstrap and verify the very next CPU job acquires the same cores & lock and succeeds.
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", orig_script)
+    out_json = tmp_path / "next_job.json"
+    next_code = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'aff': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None, "
+        "'nice': os.getpriority(os.PRIO_PROCESS, 0)"
+        "}))"
+    )
+    next_handle = executor.launch(
+        ExecutionSpec(
+            job_id="fs-badk-next-2",
+            cmd=[sys.executable, "-c", next_code, str(out_json)],
+            cwd=str(tmp_path),
+            placement=PlacementRequest(core_tier="eff", cpu_cores=len(pool_cpus)),
+            legacy_lock_path=str(lock_file),
+            log_path=str(tmp_path / "next.log"),
+        )
+    )
+    next_receipt = next_handle.wait(timeout=15.0)
+    assert next_receipt.state == "succeeded"
+    next_data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert next_data["nice"] >= 10
+    if hasattr(os, "sched_getaffinity"):
+        assert next_data["aff"] == sorted(pool_cpus)
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+    assert is_lock_busy(lock_file) is False
+
+
+@pytest.mark.parametrize("after_setsid", [False, True])
+def test_stalled_pre_exec_launch_cancellation_leaves_no_surviving_child_fs_badk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_setsid: bool
+) -> None:
+    """Cancelling a stalled pre-exec launch (before or after setsid) leaves zero surviving children (fs-badk)."""
+    import fast_worker.executor as executor_mod
+    from fast_worker.executor import LaunchCancelledError
+
+    available_cpus = (
+        sorted(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else [0]
+    )
+    pool_cpus = available_cpus[:1]
+    alloc = CoreSetAllocator(pool_cpus)
+    caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=1,
+        perf_cores=1,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    executor = JobExecutor(placement_backend=LinuxAffinityPlacement(caps, allocator=alloc))
+    pid_file = tmp_path / f"cancel_pid_{after_setsid}.txt"
+    setsid_line = "if os.getsid(0)!=os.getpid():os.setsid()\n" if after_setsid else ""
+    stalled_script = (
+        "import os,pathlib,time\n"
+        f"{setsid_line}"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    orig_script = executor_mod._POSIX_SPAWN_BOOTSTRAP_SCRIPT
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", stalled_script)
+
+    cancel_event = threading.Event()
+    caught: list[BaseException] = []
+
+    def _run_launch() -> None:
+        try:
+            executor.launch(
+                ExecutionSpec(
+                    job_id=f"fs-badk-cancel-{after_setsid}",
+                    cmd=[sys.executable, "-c", "print('never')"],
+                    cwd=str(tmp_path),
+                    placement=PlacementRequest(core_tier="eff", cpu_cores=1),
+                    launch_timeout_sec=30.0,
+                    launch_cancel_event=cancel_event,
+                    log_path=str(tmp_path / f"cancel_{after_setsid}.log"),
+                )
+            )
+        except BaseException as exc:
+            caught.append(exc)
+
+    th = threading.Thread(target=_run_launch)
+    t0 = time.monotonic()
+    th.start()
+    wait_deadline = time.monotonic() + 5.0
+    while not (pid_file.exists() and pid_file.stat().st_size > 0) and time.monotonic() < wait_deadline:
+        time.sleep(0.01)
+    assert pid_file.exists()
+    stalled_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    cancel_event.set()
+    th.join(timeout=5.0)
+    elapsed = time.monotonic() - t0
+    assert not th.is_alive()
+    assert elapsed < 5.0
+    assert len(caught) == 1 and isinstance(caught[0], LaunchCancelledError)
+    with pytest.raises(ProcessLookupError):
+        os.kill(stalled_pid, 0)
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+
+    # Verify next job succeeds immediately after cancellation.
+    monkeypatch.setattr(executor_mod, "_POSIX_SPAWN_BOOTSTRAP_SCRIPT", orig_script)
+    h2 = executor.launch(
+        ExecutionSpec(
+            job_id=f"fs-badk-after-cancel-{after_setsid}",
+            cmd=[sys.executable, "-c", "print('recovered')"],
+            cwd=str(tmp_path),
+            placement=PlacementRequest(core_tier="eff", cpu_cores=1),
+            log_path=str(tmp_path / f"after_cancel_{after_setsid}.log"),
+        )
+    )
+    rec2 = h2.wait(timeout=15.0)
+    assert rec2.state == "succeeded"
+    assert "recovered" in (tmp_path / f"after_cancel_{after_setsid}.log").read_text(encoding="utf-8")
+    assert all(v == 0 for v in alloc.in_use_counts().values())
+
+
+def test_fake_clock_repeated_pauses_distinguish_child_vs_worker_deadlines_fs_1qxd(
+    tmp_path: Path,
+) -> None:
+    """fs-1qxd: fake-clock tests separate child wall-clock failure from long/short worker timeout while paused."""
+    from fast_worker.cli import _format_job_eta_live, _format_paused_failure_warning
+
+    class _FakeClock:
+        def __init__(self, clock_file: Path, mono: float = 1000.0, wall: float = 1700000000.0) -> None:
+            self._lock = threading.Lock()
+            self._clock_file = clock_file
+            self._mono = mono
+            self._wall = wall
+            self._write_wall()
+
+        def _write_wall(self) -> None:
+            tmp = self._clock_file.with_suffix(".tmp")
+            tmp.write_text(f"{self._wall:.6f}", encoding="utf-8")
+            os.replace(tmp, self._clock_file)
+
+        def monotonic(self) -> float:
+            with self._lock:
+                return self._mono
+
+        def time(self) -> float:
+            with self._lock:
+                return self._wall
+
+        def advance(self, seconds: float) -> None:
+            with self._lock:
+                self._mono += seconds
+                self._wall += seconds
+                self._write_wall()
+
+    # 1. Child internal 240s wall-clock deadline fails after 6 scheduler pauses (840s paused + 120s exec)
+    #    well below the 2400s worker deadline.
+    clock_file = tmp_path / "wall_clock.txt"
+    ready_file = tmp_path / "child_ready.txt"
+    go_file = tmp_path / "child_go.txt"
+    clock_a = _FakeClock(clock_file)
+    exec_a = JobExecutor(monotonic_fn=clock_a.monotonic, time_fn=clock_a.time)
+    child_code = (
+        "import pathlib, sys, time\n"
+        "cf, rf, gf = map(pathlib.Path, sys.argv[1:4])\n"
+        "t0 = float(cf.read_text())\n"
+        "rf.write_text('ready')\n"
+        "while not gf.exists():\n"
+        "    time.sleep(0.01)\n"
+        "elapsed = float(cf.read_text()) - t0\n"
+        "sys.exit(1 if elapsed > 240.0 else 0)\n"
+    )
+    handle_a = exec_a.launch(
+        ExecutionSpec(
+            job_id="fs-1qxd-child-deadline",
+            cmd=[sys.executable, "-c", child_code, str(clock_file), str(ready_file), str(go_file)],
+            cwd=str(tmp_path),
+            pausable=True,
+            timeout_sec=2400.0,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "child_deadline.log"),
+        )
+    )
+    try:
+        deadline_ready = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < deadline_ready:
+            time.sleep(0.01)
+        assert ready_file.exists()
+
+        # 6 pauses totaling 840s (14m) with 120s active execution -> 960s child wall time (>240s).
+        for _ in range(6):
+            clock_a.advance(20.0)
+            assert handle_a.pause() is True
+            clock_a.advance(140.0)
+            assert handle_a.resume() is True
+
+        go_file.write_text("go", encoding="utf-8")
+        rec_a = handle_a.wait(timeout=5.0)
+    finally:
+        if handle_a.is_running:
+            handle_a.cancel()
+            handle_a.wait(timeout=5.0)
+
+    assert rec_a.state == "failed"
+    assert rec_a.exit_code == 1
+    assert rec_a.failure_reason == "exit_code_1"
+    assert rec_a.duration_s == pytest.approx(960.0, abs=0.1)
+    assert rec_a.paused_count == 6
+    assert rec_a.paused_s == pytest.approx(840.0, abs=0.1)
+    assert rec_a.exec_duration_s == pytest.approx(120.0, abs=0.1)
+    assert rec_a.paused_at_exit is False
+
+    # CLI failure view surfaces scheduler pause duration and warns about child wall clocks.
+    fake_failed_job = type(
+        "_JobView",
+        (),
+        {
+            "state": "failed",
+            "phase": None,
+            "contended_midrun": False,
+            "receipt": {
+                "duration_sec": rec_a.duration_s,
+                "exec_duration_sec": rec_a.exec_duration_s,
+                "paused_sec": rec_a.paused_s,
+                "paused_count": rec_a.paused_count,
+                "timed_out_while_paused": rec_a.paused_at_exit,
+            },
+        },
+    )()
+    warn_txt = _format_paused_failure_warning(fake_failed_job)
+    assert warn_txt is not None
+    assert "exec=120.0s" in warn_txt
+    assert "scheduler_paused=840.0s across 6 pauses" in warn_txt
+    assert "omit --pausable" in warn_txt
+    assert _format_job_eta_live(fake_failed_job, None) == warn_txt
+
+    # 2. Long worker wall-clock deadline while paused (1872.7s exec + 527.4s across 11 pauses vs 2400s).
+    clock_b = _FakeClock(tmp_path / "wall_clock_b.txt")
+    exec_b = JobExecutor(monotonic_fn=clock_b.monotonic, time_fn=clock_b.time)
+    handle_b = exec_b.launch(
+        ExecutionSpec(
+            job_id="fs-1qxd-long-worker-deadline",
+            cmd=[sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=str(tmp_path),
+            pausable=True,
+            timeout_sec=2400.0,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "long_worker_deadline.log"),
+        )
+    )
+    try:
+        for _ in range(10):
+            clock_b.advance(170.0)
+            assert handle_b.pause() is True
+            clock_b.advance(48.0)
+            assert handle_b.resume() is True
+        clock_b.advance(172.7)
+        assert handle_b.pause() is True
+        clock_b.advance(47.4)
+        rec_b = handle_b.wait(timeout=5.0)
+    finally:
+        if handle_b.is_running:
+            handle_b.cancel()
+            handle_b.wait(timeout=5.0)
+
+    assert rec_b.state == "timed_out"
+    assert rec_b.failure_reason == "timed_out"
+    assert rec_b.paused_count == 11
+    assert rec_b.paused_s == pytest.approx(527.4, abs=0.1)
+    assert rec_b.exec_duration_s == pytest.approx(1872.7, abs=0.1)
+    assert rec_b.paused_at_exit is True
+
+    # 3. Short worker wall-clock deadline while suspended (7.368s exec + 52.672s across 2 pauses vs 60s).
+    clock_c = _FakeClock(tmp_path / "wall_clock_c.txt")
+    exec_c = JobExecutor(monotonic_fn=clock_c.monotonic, time_fn=clock_c.time)
+    handle_c = exec_c.launch(
+        ExecutionSpec(
+            job_id="fs-1qxd-short-worker-deadline",
+            cmd=[sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=str(tmp_path),
+            pausable=True,
+            timeout_sec=60.0,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "short_worker_deadline.log"),
+        )
+    )
+    try:
+        clock_c.advance(4.0)
+        assert handle_c.pause() is True
+        clock_c.advance(25.0)
+        assert handle_c.resume() is True
+        clock_c.advance(3.368)
+        assert handle_c.pause() is True
+        clock_c.advance(27.672)
+        rec_c = handle_c.wait(timeout=5.0)
+    finally:
+        if handle_c.is_running:
+            handle_c.cancel()
+            handle_c.wait(timeout=5.0)
+
+    assert rec_c.state == "timed_out"
+    assert rec_c.failure_reason == "timed_out"
+    assert rec_c.paused_count == 2
+    assert rec_c.paused_s == pytest.approx(52.672, abs=0.05)
+    assert rec_c.exec_duration_s == pytest.approx(7.368, abs=0.05)
+    assert rec_c.paused_at_exit is True
+
+
 
 
 

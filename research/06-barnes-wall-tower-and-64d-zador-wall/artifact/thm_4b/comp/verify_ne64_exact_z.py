@@ -12,11 +12,14 @@ exact integrality & evenness & determinant of G* = 3*G^{-1}, unimodular U^T G0 U
 and |det U| == 1, and exact covolume denominator identity) use 100% exact Python int / Fraction
 arithmetic with ZERO floating-point operations.
 
-Unpruned Schnorr-Euchner SVP certification of min(Ne_64) == 12 uses comp/libvar_cvp64_v2.so
-on the exact-Z-verified BKZ-reduced Gram matrix G_red and records exact tree completion,
-visited node counts, and GSO reconstruction error.
+Loads the canonical 64x64 Gram matrix from tracked `artifact/ne64_gram.json` and auto-compiles
+`comp/var_cvp64_v2.c` on demand into a temporary shared library if `comp/libvar_cvp64_v2.so` is
+absent (so clean-checkout replay works without prebuilt binaries or `scratch/`). Unpruned
+Schnorr-Euchner witness harvesting and BKZ reduction run via the C library on the exact-Z-verified
+Gram matrices, while the complete proof of min(Ne_64) == 12 is certified in exact Python int/Fraction.
 """
 
+import atexit
 from collections import Counter
 import ctypes
 from fractions import Fraction
@@ -24,14 +27,41 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
 
 COMP_DIR = Path(__file__).resolve().parent
-HTML_PATH = Path(__file__).resolve().parents[4] / "scratch" / "dp_wave1_screens" / "CQ64b.html"
+NE64_GRAM_PATH = COMP_DIR.parent.parent / "ne64_gram.json"
 ALG_RECEIPT_PATH = COMP_DIR.parent / "alg" / "ne64_algebraic_receipt.json"
 ALG_AUT_PATH = COMP_DIR.parent / "alg" / "ne64_automorphisms.json"
 LIB_V2_PATH = COMP_DIR / "libvar_cvp64_v2.so"
+LIB_V2_SRC = COMP_DIR / "var_cvp64_v2.c"
+
+_COMPILED_LIB_V2: Path | None = None
+
+
+def ensure_lib_v2() -> Path:
+    """Return path to libvar_cvp64_v2.so, auto-compiling comp/var_cvp64_v2.c if missing."""
+    global _COMPILED_LIB_V2
+    if LIB_V2_PATH.exists():
+        return LIB_V2_PATH
+    if _COMPILED_LIB_V2 is not None and _COMPILED_LIB_V2.exists():
+        return _COMPILED_LIB_V2
+    assert LIB_V2_SRC.exists(), f"Missing C source for auto-compilation: {LIB_V2_SRC}"
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "No C compiler (cc/clang/gcc) found to build var_cvp64_v2.c"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ne64_v2_"))
+    atexit.register(shutil.rmtree, tmp_dir, True)
+    so_out = tmp_dir / "libvar_cvp64_v2.so"
+    subprocess.run(
+        [cc, "-O3", "-shared", "-fPIC", str(LIB_V2_SRC), "-o", str(so_out), "-lm"],
+        check=True,
+    )
+    _COMPILED_LIB_V2 = so_out
+    return so_out
 
 
 def get_swap_used_mb_str() -> tuple[str, int]:
@@ -44,22 +74,12 @@ def get_swap_used_mb_str() -> tuple[str, int]:
     return f"{whole}.{frac}", int(whole) * 100 + int(frac)
 
 
-def parse_cq64b_html(html_path: Path) -> list[list[int]]:
-    """Parse lower-triangular Gram matrix from Nebe-Sloane CQ64b.html into symmetric 64x64 int matrix."""
-    text = html_path.read_text(encoding="utf-8")
-    m = re.search(r'<a NAME="GRAM">.*?</a><br>\s*64\s+0\s*<br>(.*?)<p><li>', text, re.S)
-    assert m is not None, "Failed to locate GRAM block in CQ64b.html"
-    body = m.group(1)
-    lines = [ln.strip() for ln in re.split(r"<br>\s*", body) if ln.strip()]
-    assert len(lines) == 64, f"Expected 64 lower-triangular rows, got {len(lines)}"
-
-    G = [[0] * 64 for _ in range(64)]
-    for i, ln in enumerate(lines):
-        nums = [int(tok) for tok in ln.split()]
-        assert len(nums) == i + 1, f"Row {i} has {len(nums)} entries, expected {i + 1}"
-        for j, val in enumerate(nums):
-            G[i][j] = val
-            G[j][i] = val
+def load_ne64_gram_json(gram_path: Path) -> list[list[int]]:
+    """Load exact 64x64 symmetric integer Gram matrix from tracked artifact/ne64_gram.json."""
+    payload = json.loads(gram_path.read_text(encoding="utf-8"))
+    raw = payload["gram_matrix"]
+    assert len(raw) == 64 and all(len(row) == 64 for row in raw), "Expected 64x64 gram_matrix"
+    G = [[int(val) for val in row] for row in raw]
     return G
 
 
@@ -315,7 +335,7 @@ def prove_min_norm_12_20orbit_schur32(
 
     # Harvest all 73,440 norm-4 pairs of S32 via unpruned C SE (completed==True) and verify ALL 73,440 in exact int!
     t3 = time.perf_counter_ns()
-    lib = ctypes.CDLL(str(LIB_V2_PATH))
+    lib = ctypes.CDLL(str(ensure_lib_v2()))
     lib.certify_min_norm_64.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_int64), ctypes.c_double, ctypes.c_int,
         ctypes.c_uint64, ctypes.c_double,
@@ -585,8 +605,8 @@ def block_div3_profile(M: list[list[int]]) -> dict[str, bool]:
 
 
 def run_bkz_and_svp_cert(G0: list[list[int]]) -> dict:
-    """Use comp/libvar_cvp64_v2.so to BKZ-reduce G0 and certify min(Ne_64) == 12."""
-    lib = ctypes.CDLL(str(LIB_V2_PATH))
+    """Use libvar_cvp64_v2.so (auto-compiled if needed) to BKZ-reduce G0 and certify min(Ne_64) == 12."""
+    lib = ctypes.CDLL(str(ensure_lib_v2()))
     lib.reduce_gram_64.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
         ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_double,
@@ -757,7 +777,7 @@ def verify_32d_schur_structure(G0: list[list[int]], G_star: list[list[int]]) -> 
     exact_alg_ms = (time.perf_counter_ns() - t0) // 1000000
 
     # Exhaustive unpruned 32D SVP certification on HKZ-32 reduced H32 and S32!
-    lib = ctypes.CDLL(str(LIB_V2_PATH))
+    lib = ctypes.CDLL(str(ensure_lib_v2()))
     lib.reduce_gram_64.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
         ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_double,
@@ -835,12 +855,19 @@ def verify_32d_schur_structure(G0: list[list[int]], G_star: list[list[int]]) -> 
 
 
 def main() -> None:
+    no_write = "--no-write" in sys.argv[1:]
+    out_override: Path | None = None
+    argv = sys.argv[1:]
+    for idx_a, arg in enumerate(argv):
+        if arg == "--out" and idx_a + 1 < len(argv):
+            out_override = Path(argv[idx_a + 1])
+
     t_all = time.perf_counter_ns()
     swap_before_str, swap_before_c = get_swap_used_mb_str()
 
-    # 1. Parse CQ64b.html and verify 64x64 symmetric even integer matrix
+    # 1. Load tracked artifact/ne64_gram.json and verify 64x64 symmetric even integer matrix
     t0 = time.perf_counter_ns()
-    G0 = parse_cq64b_html(HTML_PATH)
+    G0 = load_ne64_gram_json(NE64_GRAM_PATH)
     assert len(G0) == 64 and all(len(row) == 64 for row in G0)
     assert all(G0[i][j] == G0[j][i] for i in range(64) for j in range(64))
     assert all(isinstance(G0[i][j], int) for i in range(64) for j in range(64))
@@ -915,7 +942,7 @@ def main() -> None:
                 ok_all = bool(s2_ok and abs(det_M) == 1 and MtGsM == G0 and MinvtG0Minv == G_star)
                 explicit_M_check = {
                     "status": "verified" if ok_all else "mismatch",
-                    "source": str(ALG_RECEIPT_PATH),
+                    "source": "alg/ne64_algebraic_receipt.json",
                     "S_squared_eq_minus_3I": s2_ok,
                     "M_def": "G0 * S / 3",
                     "det_M": det_M,
@@ -964,7 +991,7 @@ def main() -> None:
 
     receipt = {
         "mode": "exact_z_pure_stdlib_zero_float_algebra",
-        "source_html": str(HTML_PATH),
+        "source_gram": "artifact/ne64_gram.json",
         "dimension": 64,
         "checks": {
             "1_symmetric_even_integral": {
@@ -1059,8 +1086,11 @@ def main() -> None:
         "M_schur": schur_block["M_schur"],
     }
 
-    out_path = COMP_DIR / "ne64_exact_z_receipt.json"
-    out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if not no_write:
+        out_path = out_override if out_override is not None else (COMP_DIR / "ne64_exact_z_receipt.json")
+        out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    else:
+        out_path = None
 
     print(f"=== DELIVERABLE 1: Ne_64 EXACT-Z VERIFICATION PASSED ({total_ms} ms) ===")
     print(f"  1. Symmetric even 64x64 int Gram: trace={sum(diag_G0)}, diag={dict(sorted(Counter(diag_G0).items()))}")
@@ -1083,7 +1113,10 @@ def main() -> None:
     print(f"     Zero-float 32D CVP (9*R^2<=18) on all {min12_proof['stab_L0_orbit_count']} orbits: 0 hits ({min12_proof['zero_float_exact_int_cvp32_total_nodes']:,} nodes, {min12_proof['timings_ms']['cvp32_14orbits_exact_int_ms']} ms) => min(Ne_64) == 12 PROVED!")
     print(f"  6. Exact covolume V=3^16={V_exact}, (64*V^(2/64))^2 = {nsm_denom_sq_exact} = (64*sqrt(3))^2")
     print(f"  Swap: {swap_before_str} -> {swap_after_str} MiB (delta {swap_delta_str} MiB)")
-    print(f"  Saved: {out_path}")
+    if out_path is not None:
+        print(f"  Saved: {out_path}")
+    else:
+        print("  Read-only mode (--no-write): receipt not written.")
 
 
 if __name__ == "__main__":

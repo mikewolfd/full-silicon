@@ -425,36 +425,52 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 def _cmd_pack_lattice(args: argparse.Namespace) -> int:
     import numpy as np
+    from fast_shared.bench import (
+        InsufficientUmaHeadroomError,
+        optional_locked_swap_window,
+        resolve_default_gpu_lock_path,
+    )
 
-    eng = _make_engine(args)
+    eff_lock = None if bool(getattr(args, "no_lock", False)) else (
+        getattr(args, "lock_path", None) or str(resolve_default_gpu_lock_path())
+    )
     try:
-        h_diag_map = None
-        if getattr(args, "h_diag_npz", None):
-            z = np.load(str(args.h_diag_npz), allow_pickle=False)
-            h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
-        out_dir = Path(args.output).expanduser().resolve()
-        if args.format == "xort":
-            from fast_shared.xort_io import save_xort_model_dir
+        with optional_locked_swap_window(
+            eff_lock,
+            label="fast_qwen3_pack_lattice",
+            min_free_mem_gib=getattr(args, "min_free_mem_gib", None),
+        ) as lock_info:
+            eng = _make_engine(args)
+            try:
+                h_diag_map = None
+                if getattr(args, "h_diag_npz", None):
+                    z = np.load(str(args.h_diag_npz), allow_pickle=False)
+                    h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+                out_dir = Path(args.output).expanduser().resolve()
+                if args.format == "xort":
+                    from fast_shared.xort_io import save_xort_model_dir
 
-            man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
-            print(json.dumps({"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}, indent=2))
-        else:
-            from fast_shared.l5_io import save_l5_model_dir
+                    man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
+                    payload: dict[str, Any] = {
+                        "format": "xort",
+                        "root": str(man.root),
+                        "layers": len(man.layer_files),
+                    }
+                else:
+                    from fast_shared.l5_io import save_l5_model_dir
 
-            man = save_l5_model_dir(
-                eng.model,
-                out_dir,
-                codec=str(args.l5_codec),
-                box_bits=int(args.box_bits),
-                input_transform=str(args.input_transform),
-                dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
-                h_diag_map=h_diag_map,
-                adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
-                use_esg=bool(args.use_esg),
-            )
-            print(
-                json.dumps(
-                    {
+                    man = save_l5_model_dir(
+                        eng.model,
+                        out_dir,
+                        codec=str(args.l5_codec),
+                        box_bits=int(args.box_bits),
+                        input_transform=str(args.input_transform),
+                        dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
+                        h_diag_map=h_diag_map,
+                        adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
+                        use_esg=bool(args.use_esg),
+                    )
+                    payload = {
                         "format": "l5",
                         "codec": getattr(man, "codec", str(args.l5_codec)),
                         "root": str(man.root),
@@ -462,16 +478,20 @@ def _cmd_pack_lattice(args: argparse.Namespace) -> int:
                         "dual_grid": man.dual_grid,
                         "input_transform": man.input_transform,
                         "layers": len(man.layer_files),
-                    },
-                    indent=2,
-                )
-            )
-    finally:
-        eng.close()
+                    }
+                if lock_info is not None:
+                    payload["lock_telemetry"] = lock_info.finalize()
+                print(json.dumps(payload, indent=2))
+            finally:
+                eng.close()
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
 def _cmd_pack_kkt(args: argparse.Namespace) -> int:
+    from fast_shared.bench import InsufficientUmaHeadroomError, resolve_default_gpu_lock_path
     from .packager import pack_qwen3_hutchinson_kkt_checkpoint
 
     paths = resolve_paths(args.home)
@@ -481,15 +501,24 @@ def _cmd_pack_kkt(args: argparse.Namespace) -> int:
         repo_id=eff_repo,
         local_files_only=not bool(args.allow_download),
     )
-    report = pack_qwen3_hutchinson_kkt_checkpoint(
-        src_dir,
-        args.output,
-        kkt_json=args.kkt_json,
-        target_bpw=args.target_bpw,
-        scale_dtype=args.scale_dtype,
-        gptq_damp_ratio=float(args.gptq_damp_ratio),
-        device=args.device,
+    eff_lock = None if bool(getattr(args, "no_lock", False)) else (
+        getattr(args, "lock_path", None) or str(resolve_default_gpu_lock_path())
     )
+    try:
+        report = pack_qwen3_hutchinson_kkt_checkpoint(
+            src_dir,
+            args.output,
+            kkt_json=args.kkt_json,
+            target_bpw=args.target_bpw,
+            scale_dtype=args.scale_dtype,
+            gptq_damp_ratio=float(args.gptq_damp_ratio),
+            device=args.device,
+            lock_path=eff_lock,
+            min_free_mem_gib=getattr(args, "min_free_mem_gib", None),
+        )
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(report.to_dict(), indent=2))
     return 0
 
@@ -606,6 +635,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--h-diag-npz", default=None, help="Optional .npz mapping projection stems to diagonal H_ii curvature")
     p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
     p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_32 channel permutation when down_proj H_ii is given")
+    p_pl.add_argument("--lock-path", default=None, help="Optional exclusive flock path for swap-guarded packing (defaults to chip GPU lock)")
+    p_pl.add_argument("--no-lock", action="store_true", help="Disable exclusive swap-window flock")
+    p_pl.add_argument("--min-free-mem-gib", type=float, default=None, help="Optional minimum free host UMA memory (GiB) required before packing")
     p_pl.set_defaults(func=_cmd_pack_lattice)
 
     p_pk = sub.add_parser("pack-kkt", help="Pack mixed-bit 4b/3b Qwen3 checkpoint from fast-hutchinson-kkt JSON (fs-3mre)")
@@ -616,6 +648,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk.add_argument("--scale-dtype", choices=("float16", "bfloat16", "auto"), default="bfloat16")
     p_pk.add_argument("--gptq-damp-ratio", type=float, default=0.20, help="GPTQ Hessian damping ratio (default: 0.20)")
     p_pk.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
+    p_pk.add_argument("--lock-path", default=None, help="Optional exclusive flock path for swap-guarded packing (defaults to chip GPU lock)")
+    p_pk.add_argument("--no-lock", action="store_true", help="Disable exclusive swap-window flock")
+    p_pk.add_argument("--min-free-mem-gib", type=float, default=None, help="Optional minimum free host UMA memory (GiB) required before packing")
     p_pk.set_defaults(func=_cmd_pack_kkt)
 
     return parser

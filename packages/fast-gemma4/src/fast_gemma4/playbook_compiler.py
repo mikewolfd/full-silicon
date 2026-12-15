@@ -41,7 +41,14 @@ import mlx.optimizers as optim
 from mlx.utils import tree_flatten
 import numpy as np
 
-from fast_gemma4.lora_accel import CompiledOptimizerStep
+from fast_gemma4.lora_accel import (
+    CompiledOptimizerStep,
+    DEFAULT_UMA_POLICY_FRAC,
+    HTreeverseSchedule,
+    execute_htreeverse_layers,
+    make_uniform_htreeverse_schedule,
+    plan_gemma4_htreeverse_schedule,
+)
 from fast_gemma4.model import create_causal_mask
 from fast_shared.subspace_adapter import (
     CleanAnchorCovarianceCollector,
@@ -75,6 +82,7 @@ __all__ = [
     "compute_module_nullspace_projector",
     "extract_teacher_topk_logits",
     "load_playbook_runtime_gate",
+    "plan_playbook_htreeverse_schedule",
     "project_lora_a_nullspace",
     "resolve_kv_shared_layer_range",
     "verify_nullspace_leak",
@@ -115,7 +123,9 @@ class PlaybookCompileConfig:
     grad_accum: int = 4
     top_k: int = 32
     chunk_size: int = 64
-    use_grad_checkpoint: bool = True
+    use_grad_checkpoint: bool | Literal["auto"] = "auto"
+    host_ram_gb: float | None = None
+    uma_policy_frac: float = DEFAULT_UMA_POLICY_FRAC
     seed: int = 20261208
 
     def __post_init__(self) -> None:
@@ -150,6 +160,14 @@ class PlaybookCompileConfig:
             raise ValueError(f"epochs must be > 0, got {self.epochs}")
         if int(self.grad_accum) <= 0:
             raise ValueError(f"grad_accum must be > 0, got {self.grad_accum}")
+        if not (isinstance(self.use_grad_checkpoint, bool) or self.use_grad_checkpoint == "auto"):
+            raise ValueError(
+                f"use_grad_checkpoint must be bool or 'auto', got {self.use_grad_checkpoint!r}"
+            )
+        if not (0.0 < float(self.uma_policy_frac) <= 1.0):
+            raise ValueError(
+                f"uma_policy_frac must be in (0, 1], got {self.uma_policy_frac}"
+            )
 
 
 def resolve_kv_shared_layer_range(
@@ -1057,7 +1075,7 @@ def extract_teacher_topk_logits(
             and not _cpu_only_env()
             and should_use_hist11_topk_metal(n_rows_c, v_dim_c, k_eff)
         ):
-            part_idx = hist11_fp16bin_topk_f32_metal(logits, k=k_eff)
+            part_idx = hist11_fp16bin_topk_f32_metal(logits, k=k_eff, stable_ties=True)
         else:
             part_idx = mx.argpartition(logits, kth=-k_eff, axis=-1)[:, -k_eff:]
         part_vals = mx.take_along_axis(logits, part_idx, axis=-1)
@@ -1272,6 +1290,37 @@ def _project_bundle_grads_nullspace(
     return out_grads, n_proj
 
 
+def plan_playbook_htreeverse_schedule(
+    model: Any,
+    *,
+    first_lora_layer: int,
+    seq_len: int,
+    use_ckpt: bool | Literal["auto"] = "auto",
+    host_ram_gb: float | None = None,
+    uma_policy_frac: float = DEFAULT_UMA_POLICY_FRAC,
+    budget_gb: float | None = None,
+    base_mem_gb: float | None = None,
+    head_chunk_gb: float | None = None,
+) -> HTreeverseSchedule:
+    """Resolve `PlaybookCompileConfig` checkpointing via 3-action `H-Treeverse` (`ALL_KEEP` when in headroom)."""
+    n_train = max(0, int(model.num_layers) - int(first_lora_layer))
+    if use_ckpt is False:
+        return make_uniform_htreeverse_schedule(n_train, checkpoint_all=False)
+    if use_ckpt is True:
+        return make_uniform_htreeverse_schedule(n_train, checkpoint_all=True)
+    return plan_gemma4_htreeverse_schedule(
+        model,
+        first_lora_layer=first_lora_layer,
+        seq_len=seq_len,
+        host_ram_gb=host_ram_gb,
+        uma_policy_frac=uma_policy_frac,
+        budget_gb=budget_gb,
+        base_mem_gb=base_mem_gb,
+        head_chunk_gb=head_chunk_gb,
+        is_playbook=True,
+    )
+
+
 def _compute_distill_loss(
     bundle: PlaybookAdapterBundle,
     model: Any,
@@ -1287,52 +1336,103 @@ def _compute_distill_loss(
     *,
     token_kl_weights: mx.array | None = None,
     token_ce_weights: mx.array | None = None,
-    use_ckpt: bool = True,
+    use_ckpt: bool | Literal["auto"] = "auto",
+    ckpt_schedule: HTreeverseSchedule | None = None,
+    host_ram_gb: float | None = None,
+    uma_policy_frac: float = DEFAULT_UMA_POLICY_FRAC,
     chunk_size: int = 64,
 ) -> mx.array:
-    kv_cache = list(prefix_kvs)
-    h = h_prefix
     first_l = int(bundle.first_lora_layer)
+    n_tot = int(model.num_layers)
+    sched = ckpt_schedule
+    if sched is None and use_ckpt == "auto":
+        sched = plan_playbook_htreeverse_schedule(
+            model,
+            first_lora_layer=first_l,
+            seq_len=int(h_prefix.shape[1]),
+            use_ckpt="auto",
+            host_ram_gb=host_ram_gb,
+            uma_policy_frac=uma_policy_frac,
+        )
 
-    for idx in range(first_l, int(model.num_layers)):
-        ld = model.layers[idx]
-        prev_kv = kv_cache[ld["prev_kv"]] if ld["is_shared"] else None
-        mask = full_mask if ld["is_full"] else swa_mask
-        pli_i = pli[:, :, idx, :] if pli is not None else None
-        if use_ckpt and f"l{idx}" in bundle.layer_groups:
-            layer_mod = bundle.layer_groups[f"l{idx}"]
-            if not ld["is_shared"]:
-                def _run_own(
-                    h_in: mx.array,
-                    _ld: Any = ld,
-                    _pli: mx.array | None = pli_i,
-                    _m: Any = mask,
-                ) -> tuple[mx.array, mx.array, mx.array]:
-                    ho, (ko, vo) = _forward_gemma4_layer_diff(model, _ld, h_in, _pli, None, _m)
-                    return ho, ko, vo
+    if sched is not None:
+        kv_init = {
+            i: pair for i, pair in enumerate(prefix_kvs) if pair is not None
+        }
+        prev_kvs = [
+            int(model.layers[i]["prev_kv"]) if model.layers[i]["is_shared"] else i
+            for i in range(n_tot)
+        ]
+        layer_mods = [bundle.layer_groups.get(f"l{i}") for i in range(n_tot)]
+        pli_by_layer = [
+            (pli[:, :, i, :] if pli is not None else None) for i in range(n_tot)
+        ]
 
-                h, ko, vo = nn.utils.checkpoint(layer_mod, _run_own)(h)
-                kv_cache[idx] = (ko, vo)
+        def _run_pb_layer(
+            g_idx: int,
+            h_in: mx.array,
+            shared_kv: tuple[mx.array, mx.array] | None,
+            _pfx_kv: tuple[mx.array, mx.array] | None,
+            pli_i: mx.array | None,
+        ) -> tuple[mx.array, tuple[mx.array, mx.array] | None]:
+            ld = model.layers[g_idx]
+            mask = full_mask if ld["is_full"] else swa_mask
+            return _forward_gemma4_layer_diff(model, ld, h_in, pli_i, shared_kv, mask)
+
+        h, _ = execute_htreeverse_layers(
+            sched,
+            first_layer=first_l,
+            total_layers=n_tot,
+            h=h_prefix,
+            kv_cache=kv_init,
+            prev_kv_by_layer=prev_kvs,
+            layer_modules=layer_mods,
+            run_layer_fn=_run_pb_layer,
+            pli_by_layer=pli_by_layer,
+        )
+    else:
+        kv_cache = list(prefix_kvs)
+        h = h_prefix
+
+        for idx in range(first_l, n_tot):
+            ld = model.layers[idx]
+            prev_kv = kv_cache[ld["prev_kv"]] if ld["is_shared"] else None
+            mask = full_mask if ld["is_full"] else swa_mask
+            pli_i = pli[:, :, idx, :] if pli is not None else None
+            if use_ckpt and f"l{idx}" in bundle.layer_groups:
+                layer_mod = bundle.layer_groups[f"l{idx}"]
+                if not ld["is_shared"]:
+                    def _run_own(
+                        h_in: mx.array,
+                        _ld: Any = ld,
+                        _pli: mx.array | None = pli_i,
+                        _m: Any = mask,
+                    ) -> tuple[mx.array, mx.array, mx.array]:
+                        ho, (ko, vo) = _forward_gemma4_layer_diff(model, _ld, h_in, _pli, None, _m)
+                        return ho, ko, vo
+
+                    h, ko, vo = nn.utils.checkpoint(layer_mod, _run_own)(h)
+                    kv_cache[idx] = (ko, vo)
+                else:
+                    assert prev_kv is not None
+                    k_in, v_in = prev_kv
+
+                    def _run_shared(
+                        h_in: mx.array,
+                        k_sh: mx.array,
+                        v_sh: mx.array,
+                        _ld: Any = ld,
+                        _pli: mx.array | None = pli_i,
+                        _m: Any = mask,
+                    ) -> mx.array:
+                        ho, _ = _forward_gemma4_layer_diff(model, _ld, h_in, _pli, (k_sh, v_sh), _m)
+                        return ho
+
+                    h = nn.utils.checkpoint(layer_mod, _run_shared)(h, k_in, v_in)
+                    kv_cache[idx] = prev_kv
             else:
-                assert prev_kv is not None
-                k_in, v_in = prev_kv
-
-                def _run_shared(
-                    h_in: mx.array,
-                    k_sh: mx.array,
-                    v_sh: mx.array,
-                    _ld: Any = ld,
-                    _pli: mx.array | None = pli_i,
-                    _m: Any = mask,
-                ) -> mx.array:
-                    ho, _ = _forward_gemma4_layer_diff(model, _ld, h_in, _pli, (k_sh, v_sh), _m)
-                    return ho
-
-                h = nn.utils.checkpoint(layer_mod, _run_shared)(h, k_in, v_in)
-                kv_cache[idx] = prev_kv
-        else:
-            h, kv_pair = _forward_gemma4_layer_diff(model, ld, h, pli_i, prev_kv, mask)
-            kv_cache[idx] = kv_pair
+                h, kv_pair = _forward_gemma4_layer_diff(model, ld, h, pli_i, prev_kv, mask)
+                kv_cache[idx] = kv_pair
 
     h_ans = mx.fast.rms_norm(h[0, int(ans_start) :, :], model.norm_w, float(model.eps))
     n_ans = int(h_ans.shape[0])
@@ -1574,6 +1674,8 @@ def compile_playbook_adapter(
             token_kl_weights=kl_w,
             token_ce_weights=ce_w,
             use_ckpt=cfg.use_grad_checkpoint,
+            host_ram_gb=cfg.host_ram_gb,
+            uma_policy_frac=cfg.uma_policy_frac,
             chunk_size=cfg.chunk_size,
         )
 
@@ -1653,6 +1755,18 @@ def compile_playbook_adapter(
             f"Final nullspace leak {leak_final['max_rel_frob_leak']:.3e} exceeds limit {cfg.max_nullspace_leak:.3e}"
         )
 
+    max_train_seq = max(
+        (max(1, len(r["s_full"]) - 1) for r in (*prep_playbook, *prep_clean)),
+        default=1,
+    )
+    htree_plan = plan_playbook_htreeverse_schedule(
+        model,
+        first_lora_layer=bundle.first_lora_layer,
+        seq_len=max_train_seq,
+        use_ckpt=cfg.use_grad_checkpoint,
+        host_ram_gb=cfg.host_ram_gb,
+        uma_policy_frac=cfg.uma_policy_frac,
+    )
     metrics: dict[str, Any] = {
         "playbook_id": cfg.playbook_id,
         "adapted_layers": list(bundle.adapted_layers),
@@ -1660,6 +1774,11 @@ def compile_playbook_adapter(
         "n_modules": n_mods,
         "trainable_params": bundle.count_trainable_params(),
         "total_opt_steps": opt_step,
+        "htreeverse_mode": htree_plan.mode,
+        "htreeverse_keep_ckpt_drop": [htree_plan.n_keep, htree_plan.n_ckpt, htree_plan.n_drop],
+        "htreeverse_recompute_frac": round(float(htree_plan.recompute_frac), 4) if math.isfinite(htree_plan.recompute_frac) else None,
+        "htreeverse_peak_act_gb": round(float(htree_plan.peak_act_gb), 4),
+        "htreeverse_bucket_gb": htree_plan.bucket_gb,
         "playbook_loss_first": round(pb_losses[0], 5) if pb_losses else 0.0,
         "playbook_loss_last": round(pb_losses[-1], 5) if pb_losses else 0.0,
         "replay_loss_mean": round(float(np.mean(rp_losses)), 5) if rp_losses else 0.0,

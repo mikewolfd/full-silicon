@@ -1,4 +1,4 @@
-"""Pure-NumPy canonical thin-QR 512D lossless subspace projection for EmbeddingGemma-2.
+"""CPU canonical thin-QR 512D lossless subspace projection for EmbeddingGemma-2.
 
 EmbeddingGemma-2's text/vision trunk outputs 512D pooled hidden states mapped into 768D by a
 single bias-free, activation-free rank-512 linear matrix ``W_proj`` (``768 x 512``):
@@ -22,12 +22,13 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import platform
 import struct
 from typing import Any
 
 import numpy as np
 
-from fast_shared.retrieval_index import EMB2_Q512_QR_VECTOR_SPACE
+from fast_search.index import EMB2_Q512_QR_VECTOR_SPACE
 
 EMB2_SOURCE_DIM: int = 768
 EMB2_SUBSPACE_DIM: int = 512
@@ -233,6 +234,40 @@ class CanonicalQRSubspace:
         return _l2_normalize_f32(rec) if normalize else rec
 
 
+def _thin_qr(weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return np.linalg.qr(weights, mode="reduced")
+
+    # On Apple Silicon the blocked Accelerate DGEQRF path used by NumPy
+    # overruns memory for the 768 x 512 projection under Guard Malloc.
+    # LAPACK's minimum workspace (N doubles) selects the unblocked path.
+    import ctypes as ct
+
+    lib = ct.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+    factor = getattr(lib, "dgeqrf$NEWLAPACK$ILP64")
+    form_q = getattr(lib, "dorgqr$NEWLAPACK$ILP64")
+    integer = ct.POINTER(ct.c_int64)
+    doubles = np.ctypeslib.ndpointer(dtype=np.float64, flags=("F_CONTIGUOUS", "ALIGNED", "WRITEABLE"))
+    buffers = [doubles, integer, doubles, doubles, integer, integer]
+    factor.argtypes = [integer, integer, *buffers]
+    form_q.argtypes = [integer, integer, integer, *buffers]
+    factor.restype = form_q.restype = None
+
+    rows, cols = weights.shape
+    q = np.array(weights, dtype=np.float64, order="F", copy=True)
+    tau = np.empty(cols, dtype=np.float64)
+    work = np.empty(cols, dtype=np.float64)
+    m, n, info = ct.c_int64(rows), ct.c_int64(cols), ct.c_int64()
+    factor(m, n, q, m, tau, work, n, info)
+    if info.value:
+        raise np.linalg.LinAlgError(f"DGEQRF failed with info={info.value}")
+    r = np.triu(q[:cols])
+    form_q(m, n, n, q, m, tau, work, n, info)
+    if info.value:
+        raise np.linalg.LinAlgError(f"DORGQR failed with info={info.value}")
+    return q, r
+
+
 def compute_canonical_qr_basis(
     w_proj: np.ndarray,
     *,
@@ -254,7 +289,7 @@ def compute_canonical_qr_basis(
     if not bool(np.all(np.isfinite(w64))):
         raise ValueError("W_proj contains non-finite values")
 
-    q_raw, r_raw = np.linalg.qr(w64, mode="reduced")
+    q_raw, r_raw = _thin_qr(w64)
     r_diag = np.diag(r_raw)
     r_diag_abs = np.abs(r_diag)
     r_diag_min = float(r_diag_abs.min())

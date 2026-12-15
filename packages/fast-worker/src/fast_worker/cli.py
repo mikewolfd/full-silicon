@@ -19,27 +19,28 @@ if TYPE_CHECKING:
 _TOP_LEVEL_HELP = """\
 usage: fast-worker [-h] [--url URL] [--token-file TOKEN_FILE]
                    [--state-dir STATE_DIR] [--json]
-                   {up,serve,agent,submit,run,wait,status,watch,nodes,node,queues,queue,tune,pause,resume,drain,cancel,logs,receipt,gc,install-service} ...
+                   {up,serve,coordinator,agent,submit,run,wait,status,watch,discover,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service} ...
 
 Hardware-aware zero-dependency job queue for Apple Silicon and Linux.
 
 positional arguments:
-  {up,serve,agent,submit,run,wait,status,watch,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service}
+  {up,serve,coordinator,agent,submit,run,wait,status,watch,discover,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service}
     up                  Run coordinator and embedded local worker agent in one process.
-    serve               Run the coordinator HTTP daemon only.
+    serve (coordinator) Run the coordinator HTTP daemon only.
     agent               Run a pull worker agent against an existing coordinator.
     submit              Submit a job to the coordinator and print its job ID.
     run                 Submit a job, stream live logs, propagate exit code, and cancel on Ctrl-C.
     wait                Wait for one or more jobs (by ID and/or --tag) to finish.
     status              Show read-only cluster status (never auto-starts or creates files).
     watch               Continuously poll and display read-only cluster status.
+    discover            Discover fast-worker coordinators on the local network via Bonjour.
     nodes (node)        List or configure worker nodes.
     queues (queue)      List or configure scheduling queues.
     owners (owner)      List or configure per-owner priority offsets and fair-share weights.
     tune                Live-tune scheduling knobs on a queued or pending job.
     preempt             Cooperatively preempt and requeue a running job (manual override).
-    pause               Pause a queue.
-    resume              Resume a paused queue.
+    pause               Pause a running pausable/gpu-pausable job or pause a queue.
+    resume              Resume a paused job or resume a paused queue.
     drain               Drain or undrain a worker node.
     cancel              Cancel a queued or running job.
     logs                Fetch or follow job logs.
@@ -50,7 +51,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --url URL             Coordinator base URL (env: FAST_WORKER_URL).
+  --url URL             Coordinator base URL, or 'bonjour' / 'bonjour://<node_id>' (env: FAST_WORKER_URL).
   --token-file TOKEN_FILE
                         Path to bearer token file (env: FAST_WORKER_TOKEN_FILE or FAST_WORKER_TOKEN).
   --state-dir STATE_DIR
@@ -68,7 +69,7 @@ _FORBIDDEN_TOKEN_MSG = (
     "Use --token-file <path>, FAST_WORKER_TOKEN_FILE, or FAST_WORKER_TOKEN instead."
 )
 
-_BOOL_SELECTOR_KEYS: frozenset[str] = frozenset({"has_nax", "has_eff_cores", "uses_sme2"})
+_BOOL_SELECTOR_KEYS: frozenset[str] = frozenset({"has_nax", "has_eff_cores", "dual_ane", "uses_sme2"})
 _FLOAT_SELECTOR_KEYS: frozenset[str] = frozenset({"min_mem_gb"})
 _INT_SELECTOR_KEYS: frozenset[str] = frozenset(
     {
@@ -571,6 +572,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("quiesce", args.quiesce),
         ("demotable", args.demotable),
         ("pausable", args.pausable),
+        ("gpu_pausable", getattr(args, "gpu_pausable", None)),
         ("preemptible", getattr(args, "preemptible", None)),
         ("dvfs_prewarm_hint", args.dvfs_prewarm),
         ("on_dep_fail", args.on_dep_fail),
@@ -857,7 +859,7 @@ def _check_code_fingerprint_warning(
         return None
     detail = ", ".join(mismatches)
     return (
-        f"Warning: daemon running older fast-worker code ({detail} != {_short_code_fp(local_fp)}); "
+        f"Warning: daemon running different fast-worker code ({detail} != {_short_code_fp(local_fp)}); "
         "run fast-worker restart --when-idle"
     )
 
@@ -974,6 +976,17 @@ def _format_pause_timeout_detail(job: Any) -> str | None:
     return f"exec={exec_sec:.1f}s, scheduler_paused={paused_sec:.1f}s{count_part}{while_part}"
 
 
+def _format_paused_failure_warning(job: Any) -> str | None:
+    """Warn when a scheduler-paused job exited nonzero (child wall clock still ran while paused)."""
+    base = _format_pause_timeout_detail(job)
+    if base is None:
+        return None
+    return (
+        f"{base}; child wall clock still ran while paused "
+        "(omit --pausable or use --no-pausable for deadline-sensitive checks)"
+    )
+
+
 def _format_job_eta_live(
     job: Any,
     eta: dict[str, Any] | None,
@@ -986,9 +999,47 @@ def _format_job_eta_live(
     if state_str == "queued":
         parts: list[str] = []
         if eta:
-            start_s = _format_compact_duration(float(eta.get("start_eta_sec", 0.0)))
-            done_s = _format_compact_duration(float(eta.get("done_eta_sec", 0.0)))
-            parts.append(f"start~+{start_s} / done~+{done_s}")
+            ext_agx_util = eta.get("external_agx_util_pct")
+            ext_agx_thresh = eta.get("external_agx_threshold_pct")
+            start_val = float(eta.get("start_eta_sec", 0.0))
+            done_val = float(eta.get("done_eta_sec", 0.0))
+            if ext_agx_util is not None and ext_agx_thresh is not None:
+                thresh_s = f"{float(ext_agx_thresh):g}%"
+                util_s = f"{float(ext_agx_util):.1f}%"
+                run_s = _format_compact_duration(max(0.0, done_val - start_val))
+                if start_val > 0.0:
+                    start_s = _format_compact_duration(start_val)
+                    parts.append(
+                        f"start~? (+{start_s} after GPU<{thresh_s}, now {util_s}) / run~{run_s}"
+                    )
+                else:
+                    parts.append(
+                        f"start~? (waiting for GPU<{thresh_s}, now {util_s}) / run~{run_s}"
+                    )
+            elif eta.get("external_wait"):
+                run_s = _format_compact_duration(max(0.0, done_val - start_val))
+                res_age = eta.get("strict_reservation_age_sec")
+                if eta.get("blocked_by_strict_reservation"):
+                    if res_age is not None:
+                        age_s = _format_compact_duration(max(0.0, float(res_age)))
+                        parts.append(
+                            f"start~? (strict reservation idle {age_s}, waiting on external activity) / run~{run_s}"
+                        )
+                    else:
+                        parts.append(
+                            f"start~? (strict reservation waiting on external activity) / run~{run_s}"
+                        )
+                elif res_age is not None:
+                    age_s = _format_compact_duration(max(0.0, float(res_age)))
+                    parts.append(
+                        f"start~? (waiting on external activity; reserved {age_s}) / run~{run_s}"
+                    )
+                else:
+                    parts.append(f"start~? (waiting on external activity) / run~{run_s}")
+            else:
+                start_s = _format_compact_duration(start_val)
+                done_s = _format_compact_duration(done_val)
+                parts.append(f"start~+{start_s} / done~+{done_s}")
         fail_reason = getattr(job, "failure_reason", None)
         if isinstance(fail_reason, str) and fail_reason.strip():
             last_probe_at = getattr(job, "last_probe_at", None)
@@ -1021,7 +1072,7 @@ def _format_job_eta_live(
                 probe_elapsed = max(0.0, now_ref - float(started_at))
                 return f"quiescence probe ({int(round(probe_elapsed))}s)"
             return "quiescence probe"
-        if phase_str == "paused":
+        if phase_str == "paused" or bool(getattr(job, "paused", False)):
             import time
 
             now_ref = (
@@ -1032,17 +1083,39 @@ def _format_job_eta_live(
             paused_since = getattr(job, "paused_since", None)
             paused_sec = max(0.0, float(getattr(job, "paused_sec", 0.0) or 0.0))
             paused_count = max(0, int(getattr(job, "paused_count", 0) or 0))
+            paused_gpu_uma_mib = max(
+                0.0, float(getattr(job, "paused_gpu_uma_mib", 0.0) or 0.0)
+            )
+            is_gpu_paused = bool(getattr(job, "gpu_pausable", False)) or paused_gpu_uma_mib > 0.0
             parts = []
-            if paused_since is not None:
-                cur_pause = max(0.0, now_ref - float(paused_since))
-                parts.append(f"scheduler-paused ({_format_compact_duration(cur_pause)})")
-                if paused_count > 1 or paused_sec > cur_pause + 1.0:
-                    total_p = max(paused_sec, cur_pause)
-                    parts.append(f"total={_format_compact_duration(total_p)}")
-            elif paused_sec > 0.0:
-                parts.append(f"scheduler-paused ({_format_compact_duration(paused_sec)})")
+            if is_gpu_paused:
+                if paused_gpu_uma_mib > 0.0:
+                    uma_gb = paused_gpu_uma_mib / 1024.0
+                    uma_label = (
+                        f"{uma_gb:.1f}G live"
+                        if uma_gb >= 0.1
+                        else f"{int(round(paused_gpu_uma_mib))}M live"
+                    )
+                    parts.append(f"paused ({uma_label})")
+                else:
+                    parts.append("paused")
+                if paused_since is not None:
+                    cur_pause = max(0.0, now_ref - float(paused_since))
+                    if cur_pause >= 1.0:
+                        parts.append(f"dur={_format_compact_duration(cur_pause)}")
+                elif paused_sec >= 1.0:
+                    parts.append(f"dur={_format_compact_duration(paused_sec)}")
             else:
-                parts.append("scheduler-paused")
+                if paused_since is not None:
+                    cur_pause = max(0.0, now_ref - float(paused_since))
+                    parts.append(f"scheduler-paused ({_format_compact_duration(cur_pause)})")
+                    if paused_count > 1 or paused_sec > cur_pause + 1.0:
+                        total_p = max(paused_sec, cur_pause)
+                        parts.append(f"total={_format_compact_duration(total_p)}")
+                elif paused_sec > 0.0:
+                    parts.append(f"scheduler-paused ({_format_compact_duration(paused_sec)})")
+                else:
+                    parts.append("scheduler-paused")
             if paused_count > 1:
                 parts.append(f"pauses={paused_count}")
             last_line = getattr(job, "last_log_line", None)
@@ -1051,6 +1124,8 @@ def _format_job_eta_live(
                 parts.append(f'last="{preview}"')
             return " ".join(parts)
         parts = []
+        if bool(getattr(job, "pause_requested", False)):
+            parts.append("pausing...")
         if midrun_reason is not None:
             parts.append("contended mid-run")
         if eta:
@@ -1078,6 +1153,10 @@ def _format_job_eta_live(
         pause_detail = _format_pause_timeout_detail(job)
         if pause_detail is not None:
             return pause_detail
+    if state_str == "failed":
+        pause_warn = _format_paused_failure_warning(job)
+        if pause_warn is not None:
+            return pause_warn
     if midrun_reason is not None:
         return f"contended mid-run ({midrun_reason})" if ":" in midrun_reason else "contended mid-run"
     return "-"
@@ -1100,7 +1179,10 @@ def _format_jobs_text(
         label_or_cmd = j.label or cmd_preview
         eta_live = _format_job_eta_live(j, eta_map.get(str(j.job_id)), server_time=server_time)
         phase_now = getattr(j, "phase", None)
-        if str(j.state) == "running" and phase_now in ("quiescing", "paused"):
+        is_job_paused = bool(getattr(j, "paused", False))
+        if str(j.state) == "running" and is_job_paused:
+            display_state = "[PAUSED]"
+        elif str(j.state) == "running" and phase_now in ("quiescing", "paused"):
             display_state = str(phase_now)
         else:
             display_state = str(j.state)
@@ -1163,6 +1245,9 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
         ]
     )
     if include_why:
+        from .scheduler import STRICT_MAX_AGX_UTIL_PCT
+
+        agx_threshold = float(STRICT_MAX_AGX_UTIL_PCT)
         contention_notes: list[str] = []
         for n in st.nodes:
             tel = n.telemetry
@@ -1192,9 +1277,18 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
             if (
                 active_gpu_slots == 0
                 and agx_util is not None
-                and float(agx_util) >= 5.0
+                and float(agx_util) >= agx_threshold
             ):
-                parts.append(f"external_agx_util={float(agx_util):.1f}%")
+                if ext_cnt == 0 and not ext_summary:
+                    parts.append(
+                        f"external_agx_util={float(agx_util):.1f}% "
+                        f"(total GPU use >={agx_threshold:g}% threshold, no named external contender)"
+                    )
+                else:
+                    parts.append(
+                        f"external_agx_util={float(agx_util):.1f}% "
+                        f"(total GPU use >={agx_threshold:g}% threshold)"
+                    )
             if ext_cnt > 0 or ext_summary:
                 c_part = f"external_contenders={ext_cnt}"
                 if ext_summary:
@@ -1210,6 +1304,25 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                     )
             if not parts and burden_state == "contended_external":
                 parts.append("burden_state=contended_external")
+            res_strict_jid = getattr(n, "reserved_strict_job_id", None)
+            res_strict_since = getattr(n, "reserved_strict_since", None)
+            active_jobs_cnt = int(getattr(tel, "active_jobs", 0) or 0)
+            if res_strict_jid and active_jobs_cnt == 0 and parts:
+                import time
+
+                now_ref = (
+                    float(server_time)
+                    if server_time and float(server_time) > 0.0
+                    else time.time()
+                )
+                age_detail = ""
+                if res_strict_since is not None:
+                    age_s = _format_compact_duration(max(0.0, now_ref - float(res_strict_since)))
+                    age_detail = f", age={age_s}"
+                parts.insert(
+                    0,
+                    f"strict_reservation={res_strict_jid} (idle{age_detail}, blocked_by=external, other_work_blocked=yes)",
+                )
             if parts:
                 contention_notes.append(f"  {n.node_id}: {' '.join(parts)}")
         if contention_notes:
@@ -1295,6 +1408,12 @@ def _format_receipt_text(receipt: dict[str, Any]) -> str:
         if key in receipt:
             seen.add(key)
             lines.append(f"{key}: {receipt[key]}")
+    raw_extra = receipt.get("extra")
+    if isinstance(raw_extra, dict):
+        if "timing_grade" in raw_extra and "timing_grade" not in seen:
+            lines.append(f"timing_grade: {raw_extra['timing_grade']}")
+        if "paired_valid" in raw_extra and "paired_valid" not in seen:
+            lines.append(f"paired_valid: {raw_extra['paired_valid']}")
     for key in sorted(receipt.keys()):
         if key not in seen:
             lines.append(f"{key}: {receipt[key]}")
@@ -1369,6 +1488,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
         write_daemon_json=not args.no_daemon_json,
         max_total_log_mib=args.max_total_log_mib,
         retention_days=args.retention_days,
+        advertise_bonjour=getattr(args, "bonjour", None),
     )
     server = CoordinatorServer(coord_cfg)
     server.start()
@@ -1465,6 +1585,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         write_daemon_json=not args.no_daemon_json,
         max_total_log_mib=args.max_total_log_mib,
         retention_days=args.retention_days,
+        advertise_bonjour=getattr(args, "bonjour", None),
     )
     server = CoordinatorServer(coord_cfg)
     server.start()
@@ -1515,8 +1636,9 @@ def _cmd_agent(args: argparse.Namespace) -> int:
 
     from .agent import AgentConfig, WorkerAgent
 
-    url_override = args.coordinator or args.url
-    client = _require_client(args, auto_start=False, url_override=url_override)
+    raw_coord = args.coordinator or args.url or os.environ.get("FAST_WORKER_URL")
+    effective_coord_url = raw_coord.strip() if isinstance(raw_coord, str) and raw_coord.strip() else None
+    client = _require_client(args, auto_start=False, url_override=effective_coord_url)
     if client is None:
         return 1
 
@@ -1537,6 +1659,8 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         max_uma_fraction=args.max_uma_fraction,
         lease_ttl_sec=args.lease_ttl_sec,
         drain_grace_sec=args.drain_grace_sec,
+        coordinator_url=effective_coord_url,
+        bonjour_fallback=bool(getattr(args, "bonjour_fallback", False)),
     )
     agent = WorkerAgent(client, agent_cfg)
 
@@ -1871,6 +1995,14 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
                 f"[fast-worker] job {final.job_id} {final.state}{node_note}{detail}\n"
             )
             sys.stderr.flush()
+        elif final.state == JobState.FAILED:
+            pause_warn = _format_paused_failure_warning(final)
+            if pause_warn is not None:
+                node_note = f" on {final.node_id}" if final.node_id else ""
+                sys.stderr.write(
+                    f"[fast-worker] warning: job {final.job_id} failed{node_note} ({pause_warn})\n"
+                )
+                sys.stderr.flush()
     return rc
 
 
@@ -2022,7 +2154,11 @@ def _cmd_wait(args: argparse.Namespace) -> int:
             pause_note = (
                 _format_pause_timeout_detail(j)
                 if str(j.state) == "timed_out"
-                else None
+                else (
+                    _format_paused_failure_warning(j)
+                    if str(j.state) == "failed"
+                    else None
+                )
             )
             display_reason = (
                 f"{reason_str} ({pause_note})"
@@ -2542,10 +2678,41 @@ def _cmd_tune(args: argparse.Namespace) -> int:
 
 
 def _cmd_pause(args: argparse.Namespace) -> int:
+    from .protocol import FastWorkerError, NotFoundError
+
     client = _require_client(args, auto_start=False)
     if client is None:
         return 1
-    cfg = client.update_queue(args.queue_name, {"paused": True})
+    target = getattr(args, "target", None) or getattr(args, "queue_name", "")
+    force_job = bool(getattr(args, "job", False))
+    force_queue = bool(getattr(args, "queue", False))
+    pause_job_fn = getattr(client, "pause_job", None)
+
+    if not force_queue and callable(pause_job_fn):
+        try:
+            rec = pause_job_fn(target)
+        except NotFoundError:
+            if force_job:
+                raise
+        else:
+            if args.json:
+                _emit_json(rec.to_dict())
+            else:
+                sys.stdout.write(
+                    f"job {rec.job_id}: state={rec.state} "
+                    f"pause_requested={rec.pause_requested} paused={rec.paused}\n"
+                )
+                sys.stdout.flush()
+            return 0
+    elif force_job:
+        raise FastWorkerError("coordinator client does not support pausing individual jobs")
+
+    try:
+        cfg = client.update_queue(target, {"paused": True})
+    except NotFoundError as exc:
+        if not force_queue and callable(pause_job_fn):
+            raise NotFoundError(f"job or queue {target!r} not found") from exc
+        raise
     if args.json:
         _emit_json(cfg.to_dict())
     else:
@@ -2555,14 +2722,93 @@ def _cmd_pause(args: argparse.Namespace) -> int:
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
+    from .protocol import FastWorkerError, NotFoundError
+
     client = _require_client(args, auto_start=False)
     if client is None:
         return 1
-    cfg = client.update_queue(args.queue_name, {"paused": False})
+    target = getattr(args, "target", None) or getattr(args, "queue_name", "")
+    force_job = bool(getattr(args, "job", False))
+    force_queue = bool(getattr(args, "queue", False))
+    resume_job_fn = getattr(client, "resume_job", None)
+
+    if not force_queue and callable(resume_job_fn):
+        try:
+            rec = resume_job_fn(target)
+        except NotFoundError:
+            if force_job:
+                raise
+        else:
+            if args.json:
+                _emit_json(rec.to_dict())
+            else:
+                sys.stdout.write(
+                    f"job {rec.job_id}: state={rec.state} "
+                    f"pause_requested={rec.pause_requested} paused={rec.paused}\n"
+                )
+                sys.stdout.flush()
+            return 0
+    elif force_job:
+        raise FastWorkerError("coordinator client does not support resuming individual jobs")
+
+    try:
+        cfg = client.update_queue(target, {"paused": False})
+    except NotFoundError as exc:
+        if not force_queue and callable(resume_job_fn):
+            raise NotFoundError(f"job or queue {target!r} not found") from exc
+        raise
     if args.json:
         _emit_json(cfg.to_dict())
     else:
         sys.stdout.write(f"queue {cfg.name}: resumed\n")
+        sys.stdout.flush()
+    return 0
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    import math
+
+    from .discovery import discover_coordinators
+    from .protocol import ValidationError
+
+    timeout_sec = float(args.timeout)
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+        raise ValidationError("--timeout must be a finite number > 0")
+    node_id = getattr(args, "node_id", None)
+    coordinators = discover_coordinators(timeout_sec=timeout_sec, node_id=node_id)
+    if args.json:
+        _emit_json(
+            {
+                "coordinators": [
+                    {
+                        "name": c.name,
+                        "node_id": c.node_id,
+                        "host": c.host,
+                        "port": c.port,
+                        "url": c.url,
+                        "version": c.version,
+                        "txt": dict(c.txt),
+                    }
+                    for c in coordinators
+                ]
+            }
+        )
+    else:
+        if not coordinators:
+            sys.stdout.write("(no coordinators discovered)\n")
+        else:
+            rows = [
+                [
+                    str(c.name),
+                    str(c.node_id or "-"),
+                    str(c.url),
+                    str(c.version or "-"),
+                ]
+                for c in coordinators
+            ]
+            sys.stdout.write(
+                _format_table(["NAME", "NODE_ID", "URL", "VERSION"], rows) + "\n"
+            )
         sys.stdout.flush()
     return 0
 
@@ -2677,13 +2923,17 @@ def _cmd_receipt(args: argparse.Namespace) -> int:
 
 
 def _is_lan_or_mdns_url(url: str | None) -> bool:
-    """Return True iff ``url`` targets an RFC1918/link-local LAN IP or ``.local`` mDNS host."""
+    """Return True iff ``url`` targets an RFC1918/link-local LAN IP, ``.local`` mDNS host, or ``bonjour`` URL."""
     if not url or not isinstance(url, str):
         return False
+    cleaned = url.strip()
+    low = cleaned.lower()
+    if low == "bonjour" or low.startswith("bonjour://"):
+        return True
     import ipaddress
     from urllib.parse import urlparse
 
-    parsed = urlparse(url.strip())
+    parsed = urlparse(cleaned)
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or host in ("localhost", "127.0.0.1", "::1"):
         return False
@@ -2745,11 +2995,21 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
             program_args.extend(["--max-total-log-mib", str(args.max_total_log_mib)])
         if args.retention_days is not None:
             program_args.extend(["--retention-days", str(args.retention_days)])
+        bonjour_flag = getattr(args, "bonjour", None)
+        if bonjour_flag is True:
+            program_args.append("--bonjour")
+        elif bonjour_flag is False:
+            program_args.append("--no-bonjour")
     coord_url: str | None = None
     if args.role == "agent":
         coord_url = args.coordinator or args.url
         if coord_url:
             program_args.extend(["--coordinator", coord_url])
+        bf_flag = getattr(args, "bonjour_fallback", None)
+        if bf_flag is True:
+            program_args.append("--bonjour-fallback")
+        elif bf_flag is False:
+            program_args.append("--no-bonjour-fallback")
     if args.role in ("up", "agent"):
         if args.node_id:
             program_args.extend(["--node-id", args.node_id])
@@ -2891,7 +3151,7 @@ def _add_shared_flags(parser: argparse.ArgumentParser, *, suppress_defaults: boo
     parser.add_argument(
         "--url",
         default=str_default,
-        help="Coordinator base URL (env: FAST_WORKER_URL).",
+        help="Coordinator base URL, or 'bonjour' / 'bonjour://<node_id>' (env: FAST_WORKER_URL).",
     )
     parser.add_argument(
         "--token-file",
@@ -2912,6 +3172,8 @@ def _add_shared_flags(parser: argparse.ArgumentParser, *, suppress_defaults: boo
 
 
 def _add_coordinator_flags(parser: argparse.ArgumentParser) -> None:
+    import argparse
+
     parser.add_argument("--bind", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=7842, help="Listen port (default: 7842).")
     parser.add_argument("--db", default=None, help="Explicit SQLite database path.")
@@ -2932,6 +3194,15 @@ def _add_coordinator_flags(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         default=False,
         help="Do not write daemon.json discovery file.",
+    )
+    parser.add_argument(
+        "--bonjour",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Advertise coordinator via macOS Bonjour/mDNS "
+            "(default: auto-enabled on macOS for non-loopback binds, disabled on loopback)."
+        ),
     )
 
 
@@ -3139,11 +3410,14 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--quiesce",
-        choices=("none", "soft", "strict"),
+        choices=("none", "soft", "headroom", "paired", "abba", "strict"),
         default=None,
         help=(
-            "Host quiescence mode (on --profile bench, 'soft' or 'none' relaxes "
-            "exclusive_bench to gpu_decode and skips strict external-contender blocking)."
+            "Host quiescence tier: none/soft for untimed work, headroom (bench default) "
+            "for timed runs when idle CPU/GPU headroom fits, paired/abba for paired ABBA "
+            "benchmarks (requires cool CLTM, idle GPU, zero swap growth, and idle managed "
+            "slots while tolerating steady background desktop noise), or strict for "
+            "Row-61 exclusive benchmarks."
         ),
     )
     parser.add_argument(
@@ -3156,7 +3430,21 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         "--pausable",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Allow SIGSTOP/SIGCONT pausing during strict bench drains (CPU workloads only).",
+        help=(
+            "Allow SIGSTOP/SIGCONT pausing during strict bench drains (CPU workloads only). "
+            "Warning: pausing does not freeze child wall clocks or the worker wall-clock limit; "
+            "omit --pausable (or pass --no-pausable) for checks with wall-clock deadlines."
+        ),
+    )
+    parser.add_argument(
+        "--gpu-pausable",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Enable transparent cooperative MLX GPU pause/resume: drains Metal, runs "
+            "mx.clear_cache(), sets wired=0, and applies MADV_DONTNEED so urgent GPU jobs "
+            "can run on the same Mac without killing this job."
+        ),
     )
     parser.add_argument(
         "--preemptible",
@@ -3332,9 +3620,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_coordinator_flags(p_up)
     _add_agent_flags(p_up)
 
-    # serve
+    # serve (alias coordinator)
     p_serve = sub.add_parser(
         "serve",
+        aliases=["coordinator"],
         parents=[sub_shared],
         help="Run the coordinator HTTP daemon only.",
     )
@@ -3349,7 +3638,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument(
         "--coordinator",
         default=None,
-        help="Coordinator base URL (alias for --url).",
+        help="Coordinator base URL, or 'bonjour' / 'bonjour://<node_id>' (alias for --url).",
+    )
+    p_agent.add_argument(
+        "--bonjour-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Opt in to pinned Bonjour LAN failover when a static RFC-1918/.local "
+            "coordinator URL becomes unreachable (default: false; explicit "
+            "bonjour:// URLs always auto-rebind)."
+        ),
     )
     _add_agent_flags(p_agent)
 
@@ -3481,6 +3780,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--why", action="store_true", default=False, help="Include --why rankings.")
     p_watch.add_argument("--limit", type=int, default=100, help="Maximum jobs to return.")
 
+    # discover
+    p_discover = sub.add_parser(
+        "discover",
+        parents=[sub_shared],
+        help="Discover fast-worker coordinators on the local network via Bonjour.",
+    )
+    p_discover.add_argument(
+        "--timeout",
+        type=float,
+        default=2.0,
+        metavar="SEC",
+        help="Bonjour browse/resolve timeout in seconds (default: 2.0).",
+    )
+    p_discover.add_argument(
+        "--node-id",
+        default=None,
+        help="Optional coordinator node_id filter.",
+    )
+
     # nodes (alias node)
     p_nodes = sub.add_parser(
         "nodes",
@@ -3596,7 +3914,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_queues_set.add_argument("--bopf-max-jumps", type=int, default=None)
     p_queues_set.add_argument(
         "--default-quiesce",
-        choices=("none", "soft", "strict"),
+        choices=("none", "soft", "headroom", "paired", "abba", "strict"),
         default=None,
     )
     p_queues_set.add_argument(
@@ -3691,7 +4009,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--max-strict-wait-sec", type=float, default=None)
     p_tune.add_argument("--max-jumps", type=int, default=None)
     p_tune.add_argument("-q", "--queue", default=None)
-    p_tune.add_argument("--quiesce", choices=("none", "soft", "strict"), default=None)
+    p_tune.add_argument(
+        "--quiesce",
+        choices=("none", "soft", "headroom", "paired", "abba", "strict"),
+        default=None,
+    )
     p_tune.add_argument(
         "--core-tier",
         choices=("auto", "perf", "utility", "eff", "bg"),
@@ -3722,12 +4044,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # pause
-    p_pause = sub.add_parser("pause", parents=[sub_shared], help="Pause a queue.")
-    p_pause.add_argument("queue_name", help="Queue name to pause.")
+    p_pause = sub.add_parser(
+        "pause",
+        parents=[sub_shared],
+        help="Pause a running pausable/gpu-pausable job or pause a queue.",
+    )
+    p_pause.add_argument(
+        "target",
+        metavar="JOB_ID_OR_QUEUE",
+        help="Running job ID or queue name to pause.",
+    )
+    p_pause_mode = p_pause.add_mutually_exclusive_group()
+    p_pause_mode.add_argument(
+        "--job",
+        action="store_true",
+        default=False,
+        help="Treat target strictly as a job ID.",
+    )
+    p_pause_mode.add_argument(
+        "--queue",
+        action="store_true",
+        default=False,
+        help="Treat target strictly as a queue name.",
+    )
 
     # resume
-    p_resume = sub.add_parser("resume", parents=[sub_shared], help="Resume a paused queue.")
-    p_resume.add_argument("queue_name", help="Queue name to resume.")
+    p_resume = sub.add_parser(
+        "resume",
+        parents=[sub_shared],
+        help="Resume a paused job or resume a paused queue.",
+    )
+    p_resume.add_argument(
+        "target",
+        metavar="JOB_ID_OR_QUEUE",
+        help="Paused job ID or queue name to resume.",
+    )
+    p_resume_mode = p_resume.add_mutually_exclusive_group()
+    p_resume_mode.add_argument(
+        "--job",
+        action="store_true",
+        default=False,
+        help="Treat target strictly as a job ID.",
+    )
+    p_resume_mode.add_argument(
+        "--queue",
+        action="store_true",
+        default=False,
+        help="Treat target strictly as a queue name.",
+    )
 
     # drain
     p_drain = sub.add_parser("drain", parents=[sub_shared], help="Drain or undrain a worker node.")
@@ -3844,7 +4208,19 @@ def build_parser() -> argparse.ArgumentParser:
     # Passthrough daemon flags
     p_inst.add_argument("--bind", default=None)
     p_inst.add_argument("--port", type=int, default=None)
+    p_inst.add_argument(
+        "--bonjour",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Forward --bonjour / --no-bonjour to 'up' or 'serve' daemon units.",
+    )
     p_inst.add_argument("--coordinator", default=None)
+    p_inst.add_argument(
+        "--bonjour-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Forward --bonjour-fallback / --no-bonjour-fallback to 'agent' daemon units.",
+    )
     p_inst.add_argument("--node-id", default=None)
     p_inst.add_argument("--gpu-slots", type=int, default=None)
     p_inst.add_argument("--cpu-slots", type=int, default=None)
@@ -3905,7 +4281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if command == "up":
             return _cmd_up(args)
-        if command == "serve":
+        if command in ("serve", "coordinator"):
             return _cmd_serve(args)
         if command == "agent":
             return _cmd_agent(args)
@@ -3924,6 +4300,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_status(args)
         if command == "watch":
             return _cmd_watch(args)
+        if command == "discover":
+            return _cmd_discover(args)
         if command in ("nodes", "node"):
             return _cmd_nodes(args)
         if command in ("queues", "queue"):

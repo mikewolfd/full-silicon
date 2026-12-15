@@ -125,7 +125,10 @@ def test_resolve_qsa_indexer_mode_explicit_and_validation() -> None:
         ("auto", 16384, 4, "q4_quarot"),
     ],
 )
-def test_resolve_qsa_kv_mode_policy(kv_mode: str, cap: int, b_slots: int, expected: str) -> None:
+def test_resolve_qsa_kv_mode_policy(
+    monkeypatch: pytest.MonkeyPatch, kv_mode: str, cap: int, b_slots: int, expected: str
+) -> None:
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     assert resolve_qsa_kv_mode(kv_mode, capacity=cap, b_slots=b_slots, head_dim=256) == expected
     # Non-multiple-of-64 head_dim stays bf16 under auto.
     assert resolve_qsa_kv_mode("auto", capacity=16384, b_slots=4, head_dim=32) == "bf16"
@@ -133,7 +136,10 @@ def test_resolve_qsa_kv_mode_policy(kv_mode: str, cap: int, b_slots: int, expect
         resolve_qsa_kv_mode("invalid_kv", capacity=cap, b_slots=b_slots, head_dim=256)
 
 
-def test_engine_default_auto_indexer_and_kv_mode_cache_allocation() -> None:
+def test_engine_default_auto_indexer_and_kv_mode_cache_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     model, tok = _tiny_qwen4_model(indexer_head_dim=128, head_dim=64)
     model_hd64, _ = _tiny_qwen4_model(indexer_head_dim=64, head_dim=64)
     with pytest.raises(ValueError, match="kv_mode must be"):
@@ -207,6 +213,7 @@ def test_rolling_scheduler_respects_auto_indexer_for_b1_vs_b4(monkeypatch: pytes
         raise RuntimeError("stop-after-alloc")
 
     monkeypatch.setattr(model, "make_rolling_cache", _spy_make_rolling_cache)
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="auto", kv_mode="auto") as eng:
         sched_b1 = FastQwen4RollingEngine(eng, b_slots=1)
         for cap_b1, expected_idx, expected_kv in (
@@ -315,7 +322,7 @@ def test_cli_kv_mode_and_indexer_mode_flag_parsing(monkeypatch: pytest.MonkeyPat
     args_def = parser.parse_args(["generate", "hello"])
     assert args_def.kv_mode == "auto"
     assert args_def.indexer_mode == "auto"
-    assert args_def.fp32_router is True
+    assert args_def.fp32_router is None
     q4_cli._make_engine(args_def, profile="interactive")
     assert "kv_mode" not in seen_kwargs[-1]
     assert "indexer_mode" not in seen_kwargs[-1]
@@ -330,7 +337,7 @@ def test_cli_kv_mode_and_indexer_mode_flag_parsing(monkeypatch: pytest.MonkeyPat
     args_fp32_on = parser.parse_args(["generate", "--fp32-router", "hi"])
     assert args_fp32_on.fp32_router is True
     q4_cli._make_engine(args_fp32_on, profile="interactive")
-    assert "fp32_router" not in seen_kwargs[-1]
+    assert seen_kwargs[-1]["fp32_router"] is True
 
     args_fp32_off = parser.parse_args(["generate", "--no-fp32-router", "hi"])
     assert args_fp32_off.fp32_router is False

@@ -1,0 +1,237 @@
+{
+  "suite": "suite3_weyl_bise",
+  "ticket": "fs-ohy7",
+  "cluster": "Wave 2 Open-Math Cluster 1 (Affine Weyl Alcove Global Optimality, Construction-A BISE Diophantine Minimality, Depth-3 16D HiDM)",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "mathlib_rev": "v4.36.0",
+  "workspace_rel": "research/lean4-companions/lean4_weyl_bise",
+  "status": "VERIFIED_ALL_GATES_PASSED",
+  "modules": {
+    "WeylBISECertData.lean": {
+      "lines": 1081,
+      "sha256": "01e84f2757db5c0bb7eec21881154733c9c60488c088f5aa0d5097dee1fe64dd",
+      "imports": "pure Init (zero Mathlib imports)",
+      "theorem_count": 39,
+      "decide_kernel_count": 36,
+      "decide_kernel_breakdown": {
+        "weyl_alcove_2D4_4D4_2E8": 22,
+        "bise_diophantine": 4,
+        "hidm_16d": 10
+      },
+      "inductive_soundness_lemmas": 3,
+      "audit_static": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "leanchecker": "PASS (exit 0)",
+      "kernel_reduction": "36 decide +kernel certificates + 3 structural-induction soundness lemmas (zero native_decide, zero Lean.ofReduceBool)"
+    },
+    "WeylBISEDefs.lean": {
+      "lines": 376,
+      "sha256": "93a2afca7c9b75d200425d261da444c3be8c62f99f5ae3e5dbc401095132f692",
+      "audit_static": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "leanchecker": "PASS (exit 0)"
+    },
+    "WeylBISESpec.lean": {
+      "lines": 306,
+      "sha256": "f3d554c6b21daf1ef51762a3ad7a3b914f32954cbc9259bfbe15aafe9e04f039",
+      "role": "frozen specification (18 theorems, pure math)"
+    },
+    "WeylBISEProofs.lean": {
+      "lines": 4420,
+      "sha256": "11020f1528d8cbe592fe6d238f73702eb32ed03d83a96053e9402bfe5411dcba",
+      "build_wall_sec": 73.0,
+      "audit_run_lean_with_spec": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "leanchecker": "PASS (exit 0)"
+    }
+  },
+  "soundness_gates": {
+    "zero_sorry_admit": true,
+    "zero_native_decide_ofReduceBool": true,
+    "zero_custom_axioms": true,
+    "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"],
+    "spec_signature_match": "18/18 exact match",
+    "leanchecker_all_modules_exit_0": true,
+    "vacuity_probes": {
+      "fdVar_paraboloid_identity": "PASS (probe failed to compile)",
+      "cosetEnergy_exists_unique": "PASS (probe failed to compile)",
+      "min_fdVar_eq_min_cosetEnergy": "PASS (probe failed to compile)",
+      "voronoi_bisector_integral_root": "PASS (probe failed to compile)",
+      "affine_root_reflection_preserves_cosetEnergy": "PASS (probe failed to compile)",
+      "alcove_wall_centroid_ineq": "PASS (probe failed to compile)",
+      "affine_weyl_alcove_global_optimality": "PASS (probe failed to compile)",
+      "voronoi_D_lattice": "PASS (probe failed to compile)",
+      "voronoi_E8_lattice": "PASS (probe failed to compile)",
+      "constructionA_parity_decoupling_bijection": "PASS (probe failed to compile)",
+      "hidm_depth3_16d_exact_cardinality_and_sram": "PASS (probe failed to compile)"
+    }
+  },
+  "theorems": [
+    {
+      "name": "fdVar_paraboloid_identity",
+      "group": "1A-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "cosetEnergy_exists_unique",
+      "group": "1A-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "min_fdVar_eq_min_cosetEnergy",
+      "group": "1A-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "voronoi_bisector_integral_root",
+      "group": "1A-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "affine_root_reflection_preserves_cosetEnergy",
+      "group": "1A-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "alcove_wall_centroid_ineq",
+      "group": "1A-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "affine_weyl_alcove_global_optimality",
+      "group": "1A-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exports": ["alcove paraboloid identity", "centroid in closedAlcove", "global optimality over all FDs"]
+    },
+    {
+      "name": "voronoi_D_lattice",
+      "group": "1A-(ii)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "direction": "biconditional (<->)"
+    },
+    {
+      "name": "voronoi_E8_lattice",
+      "group": "1A-(ii)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "direction": "biconditional (<->)"
+    },
+    {
+      "name": "d4_s2_global_optimality_cert",
+      "group": "1A-(ii)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exact_rationals": {
+        "coset_partition": "IsLatticeCosetPartition D4Lattice 2 (d4Coset 2)",
+        "M": 16,
+        "F_0_unshifted": "9/4",
+        "fdVar_global_optimum": "53/32",
+        "strict_improvement": "53/32 < 9/4"
+      }
+    },
+    {
+      "name": "d4_s4_global_optimality_cert",
+      "group": "1A-(ii) bonus",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exact_rationals": {
+        "coset_partition": "IsLatticeCosetPartition D4Lattice 4 (d4Coset 4)",
+        "M": 256,
+        "F_0_unshifted": "117/16",
+        "fdVar_global_optimum": "3521/512",
+        "strict_improvement": "3521/512 < 117/16"
+      }
+    },
+    {
+      "name": "e8_s2_global_optimality_and_deep_hole_cert",
+      "group": "1A-(ii)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exact_rationals": {
+        "coset_partition": "IsLatticeCosetPartition E8Lattice 2 e8Coset2",
+        "deep_hole_min_dist_sq": "1 (attained at 0 in E_8)",
+        "M": 256,
+        "F_0_unshifted": "195/64",
+        "F_deep_hole_1_0_dots_0": "19/8",
+        "centroid_norm_sq": "3249/4096 = (57/64)^2",
+        "fdVar_global_optimum": "9231/4096",
+        "strict_chain": "9231/4096 < 19/8 < 195/64 (deep hole refuted)"
+      }
+    },
+    {
+      "name": "constructionA_parity_decoupling_bijection",
+      "group": "1B-a-(i)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"]
+    },
+    {
+      "name": "bise_diophantine_q3_unique_min",
+      "group": "1B-a-(ii)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exact_rationals": {
+        "winner": "(m=5, W=8), rate=8/5, LUT=512 B <= 1024 B",
+        "unique_min_W_le": 10,
+        "unbeatable_W_le": 26,
+        "first_strict_beat": "(m=17, W=27), rate=27/17 < 8/5"
+      }
+    },
+    {
+      "name": "bise_diophantine_q5_unique_min",
+      "group": "1B-a-(ii)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exact_rationals": {
+        "winner": "(m=3, W=7), rate=7/3, LUT=256 B <= 1024 B",
+        "unique_min_W_le": 10
+      }
+    },
+    {
+      "name": "bise_diophantine_q7_no_beat_le_16",
+      "group": "1B-a-(ii)",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exact_rationals": {
+        "lower_bound_W_le_16": "W/m >= 3",
+        "sharpness_witness": "(m=6, W=17), rate=17/6 < 3"
+      }
+    },
+    {
+      "name": "hidm_depth3_16d_exact_cardinality_and_sram",
+      "group": "1C-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exact_values": {
+        "pts_per_glue_class": 960,
+        "L1_super_shells": 9,
+        "L1_triples": 245,
+        "L2_blocks": 43,
+        "L2_min_block": "2^32",
+        "exact_cardinality": "2^40",
+        "zero_remainder_divisibility_verified": true,
+        "T1_entries": 352,
+        "T1_bytes": 704,
+        "T2_entries": 256,
+        "T2_bytes": 512,
+        "L1_L2_table_bytes": 1216,
+        "L0_honest_signed_u16_bytes": 4080,
+        "total_honest_signed_u16_bytes": 5296,
+        "exceeds_4KiB_honest": true
+      }
+    },
+    {
+      "name": "hidm_e8_glue_embedding_and_witness",
+      "group": "1C-alg",
+      "axioms": ["propext", "Classical.choice", "Quot.sound"],
+      "exports": [
+        "D4* / D4 4 glue cosets pairwise disjoint",
+        "IsE8 (concat44 x y) <-> exists c, x in d4GlueCoset c and y in d4GlueCoset c",
+        "8-sign-orbit split between d4GlueCoset 2 and d4GlueCoset 3",
+        "injective embedding into E_8 x E_8",
+        "explicit 2^40-element Finset (Vec 8 x Vec 8) witness inside E_8 x E_8"
+      ]
+    }
+  ],
+  "certdata_axioms_summary": {
+    "total_theorems": 39,
+    "decide_kernel_count": 36,
+    "inductive_soundness_lemmas": 3,
+    "axiom_free_count": 32,
+    "propext_only_count": 4,
+    "propext_quot_sound_count": 3,
+    "zero_ofReduceBool_sorryAx_trustCompiler": true
+  },
+  "scope_boundaries": [
+    "Discrete finite-set fundamental-domain variance `fdVar R` and coset energy `F(t)` are proved unconditionally for `2D_4 ⊂ D_4`, `4D_4 ⊂ D_4`, and `2E_8 ⊂ E_8`; continuous Voronoi second moments `G(Lambda)` and uniqueness up to affine Weyl symmetry are not exported in the concrete certificate theorems.",
+    "16D HiDM (`hidm_e8_glue_embedding_and_witness`) witnesses a `2^40`-element subset of `E_8 x E_8` using the 1D-ray glue-coset witness `gluePt c k = glueBase c + (2k, 0, 0, 0)` rather than minimum-norm spherical shells; spherical-shell quantization MSE/energy, concrete coordinate bit-width packing, and GPU microarchitectural effects remain outside Lean.",
+    "`hidmL0HonestSignedBytes = 4080` and `hidmTotalHonestBytes = 5296 > 4096` are proved for the algebraic 2-byte/entry SRAM model (backed by the 8+8 odd-4-tuple half-integer sign-orbit split proved in `hidm_e8_glue_embedding_and_witness` and schedule-derived zero-remainder L1/L2 slot counts)."
+  ]
+}

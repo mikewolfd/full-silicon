@@ -326,12 +326,12 @@ def _onehot(idx: int, vocab: int, val: float = 8.0) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 1. fs-1jeh: Apple10 QSA force_fused SDPA guard (q_len * gqa <= 32)
+# 1. fs-1jeh / fs-jkxx: Apple10 QSA two-regime D=256 force_fused SDPA guard
 # ---------------------------------------------------------------------------
 
 
 def test_fs_1jeh_qsa_force_fused_guard_by_qlen_times_gqa(monkeypatch) -> None:
-    """force_fused=True fires ONLY when q_len * gqa <= 32 on GPU; > 32 omits force_fused."""
+    """force_fused=True fires ONLY on GPU D=256 when (q_len * gqa <= 32) or (q_len >= 128)."""
     prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
@@ -339,7 +339,7 @@ def test_fs_1jeh_qsa_force_fused_guard_by_qlen_times_gqa(monkeypatch) -> None:
             hidden_size=64,
             n_heads=16,
             n_kv_heads=2,
-            head_dim=16,
+            head_dim=256,
             index_heads=2,
             index_head_dim=8,
             compress_ratio=4,
@@ -354,10 +354,10 @@ def test_fs_1jeh_qsa_force_fused_guard_by_qlen_times_gqa(monkeypatch) -> None:
             q_len = int(q.shape[2])
             gqa = int(q.shape[1]) // int(k.shape[1])
             has_ff = bool(kwargs.get("force_fused", False))
-            if has_ff and q_len * gqa > 32:
+            if has_ff and (q_len * gqa > 32 and q_len < 128):
                 raise ValueError(
                     f"vector attention kernel requires the query length times the GQA factor "
-                    f"to be at most 32; got query length {q_len} and GQA factor {gqa}"
+                    f"to be at most 32 when q_len < 128; got query length {q_len} and GQA factor {gqa}"
                 )
             calls.append((q_len, gqa, has_ff))
             # Execute on CPU via standard MLX SDPA without force_fused so numerical output is real.
@@ -367,28 +367,35 @@ def test_fs_1jeh_qsa_force_fused_guard_by_qlen_times_gqa(monkeypatch) -> None:
         monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
 
         mx.random.seed(11)
-        for q_len, expect_ff in ((1, True), (4, True), (5, False), (8, False), (16, False)):
-            q = mx.random.normal((1, 16, q_len, 16), dtype=mx.bfloat16)
-            k = mx.random.normal((1, 2, 20, 16), dtype=mx.bfloat16)
-            v = mx.random.normal((1, 2, 20, 16), dtype=mx.bfloat16)
+        for q_len, expect_ff in ((1, True), (4, True), (5, False), (8, False), (16, False), (128, True)):
+            q = mx.random.normal((1, 16, q_len, 256), dtype=mx.bfloat16)
+            k = mx.random.normal((1, 2, max(20, q_len), 256), dtype=mx.bfloat16)
+            v = mx.random.normal((1, 2, max(20, q_len), 256), dtype=mx.bfloat16)
             out = attn._sdpa(q, k, v, None)
             ref = real_sdpa(q, k, v, scale=attn.scale, mask=None)
             assert _raw_u16(out) == _raw_u16(ref)
             assert calls[-1] == (q_len, 8, expect_ff)
 
-        # Verify boundary with GQA factor 4: 8*4 == 32 (True), 9*4 == 36 (False).
-        for q_len, expect_ff in ((8, True), (9, False)):
-            q = mx.random.normal((1, 16, q_len, 16), dtype=mx.bfloat16)
-            k = mx.random.normal((1, 4, 20, 16), dtype=mx.bfloat16)
-            v = mx.random.normal((1, 4, 20, 16), dtype=mx.bfloat16)
+        # Verify boundary with GQA factor 4: 8*4 == 32 (True), 9*4 == 36 (False), 128 (True).
+        for q_len, expect_ff in ((8, True), (9, False), (128, True)):
+            q = mx.random.normal((1, 16, q_len, 256), dtype=mx.bfloat16)
+            k = mx.random.normal((1, 4, max(20, q_len), 256), dtype=mx.bfloat16)
+            v = mx.random.normal((1, 4, max(20, q_len), 256), dtype=mx.bfloat16)
             _ = attn._sdpa(q, k, v, None)
             assert calls[-1] == (q_len, 4, expect_ff)
 
+        # Non-256 head_dim (e.g. D=512 or D=16) never passes force_fused even when _force_fused=True.
+        for bad_hd in (16, 512):
+            qb = mx.random.normal((1, 16, 1, bad_hd), dtype=mx.bfloat16)
+            kb = mx.random.normal((1, 2, 20, bad_hd), dtype=mx.bfloat16)
+            _ = attn._sdpa(qb, kb, kb, None)
+            assert calls[-1] == (1, 8, False)
+
         # _force_fused=False never passes force_fused even at q_len=1.
         attn._force_fused = False
-        q1 = mx.random.normal((1, 16, 1, 16), dtype=mx.bfloat16)
-        k1 = mx.random.normal((1, 2, 20, 16), dtype=mx.bfloat16)
-        v1 = mx.random.normal((1, 2, 20, 16), dtype=mx.bfloat16)
+        q1 = mx.random.normal((1, 16, 1, 256), dtype=mx.bfloat16)
+        k1 = mx.random.normal((1, 2, 20, 256), dtype=mx.bfloat16)
+        v1 = mx.random.normal((1, 2, 20, 256), dtype=mx.bfloat16)
         _ = attn._sdpa(q1, k1, v1, None)
         assert calls[-1] == (1, 8, False)
 
@@ -411,12 +418,13 @@ def test_fs_1jeh_qsa_end_to_end_forward_parity_for_qlen_1_4_5_8_16(monkeypatch) 
             hidden_size=64,
             n_heads=16,
             n_kv_heads=2,
-            head_dim=16,
+            head_dim=256,
             index_heads=2,
             index_head_dim=8,
             compress_ratio=4,
             block_topk=8,
         )
+        attn.set_dtype(mx.bfloat16)
         real_sdpa = mx.fast.scaled_dot_product_attention
         seen: list[tuple[int, int, bool]] = []
 
@@ -424,9 +432,9 @@ def test_fs_1jeh_qsa_end_to_end_forward_parity_for_qlen_1_4_5_8_16(monkeypatch) 
             q_len = int(q.shape[2])
             gqa = int(q.shape[1]) // int(k.shape[1])
             has_ff = bool(kwargs.get("force_fused", False))
-            if has_ff and q_len * gqa > 32:
+            if has_ff and (q_len * gqa > 32 and q_len < 128):
                 raise ValueError(
-                    f"vector attention kernel requires q_len * gqa <= 32; got {q_len} * {gqa}"
+                    f"vector attention kernel requires q_len * gqa <= 32 when q_len < 128; got {q_len} * {gqa}"
                 )
             seen.append((q_len, gqa, has_ff))
             return real_sdpa(q, k, v, scale=scale, mask=mask)

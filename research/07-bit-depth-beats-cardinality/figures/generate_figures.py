@@ -345,7 +345,7 @@ def make_fig3(preview_dir: Path | None) -> None:
     ax1.axhline(16.0, color=C_GREEN, ls=":", lw=1.1, label=r"v3 auto-gate ($\alpha \leq 16^\circ$)")
 
     q1_items = [
-        ("pplx_lb1_chunk1k_q1", "LB1-1K", "pplx", (-4, 8)),
+        ("pplx_lb1_chunk1k_q1", "LB1-1K", "pplx", (-10, -13)),
         ("pplx_lb2_chunk4k_q1", "LB2-4K", "pplx", (-4, 8)),
         ("pplx_lb2_contract_q1", "LB2-Doc", "pplx", (-38, 7)),
         ("pplx_2wikimqa_512tok_q1", "2Wiki", "pplx", (-30, -10)),

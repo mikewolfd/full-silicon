@@ -11,6 +11,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from fast_shared.grammar import (
+    find_whitespace_guards as _find_whitespace_guards,
+    preserve_whitespace_guards as _preserve_whitespace_guard,
+)
 from fast_shared.suffix_drafter import (
     MOE_CPU_SUFFIX_COST,
     MOE_C_TGT,
@@ -361,54 +365,6 @@ class Qwen3MtpDrafter(nn.Module):
             rope_offset_delta=rope_offset_delta,
             exact_verify=exact_verify,
         )
-
-
-def _find_whitespace_guards(matcher: Any) -> list[Any]:
-    """Locate all wrapped `WhitespaceGuard` instances across `_inner`, `kind_m`, and `std_m` links."""
-    guards: list[Any] = []
-    seen_m: set[int] = set()
-    seen_g: set[int] = set()
-    stack: list[Any] = [matcher]
-    while stack:
-        cur = stack.pop()
-        if cur is None or id(cur) in seen_m:
-            continue
-        seen_m.add(id(cur))
-        guard = getattr(cur, "whitespace_guard", None)
-        if guard is not None and hasattr(guard, "_history") and hasattr(guard, "in_string") and id(guard) not in seen_g:
-            seen_g.add(id(guard))
-            guards.append(guard)
-        for child_attr in ("_inner", "kind_m", "std_m"):
-            child = getattr(cur, child_attr, None)
-            if child is not None:
-                stack.append(child)
-    return guards
-
-
-@contextmanager
-def _preserve_whitespace_guard(matcher: Any, *, enabled: bool = True) -> Iterator[None]:
-    """Save/restore `WhitespaceGuard._history` (and live state on error) across zero-clone probes.
-
-    Prevents `_HISTORY_LIMIT=256` erosion on long guarded JSON streams without masking active exceptions.
-    Asserts live-state invariance only when the wrapped probe exits normally.
-    """
-    guards = _find_whitespace_guards(matcher) if (enabled and matcher is not None) else []
-    if not guards:
-        yield
-        return
-    saved = [(g, (g.in_string, g.escaped, g.run), list(g._history)) for g in guards]
-    succeeded = False
-    try:
-        yield
-        succeeded = True
-    finally:
-        for g, pre_live, pre_hist in saved:
-            g._history[:] = pre_hist
-            if not succeeded:
-                g.in_string, g.escaped, g.run = pre_live
-    for g, pre_live, _ in saved:
-        if (g.in_string, g.escaped, g.run) != pre_live:
-            raise RuntimeError("WhitespaceGuard live state drifted across speculative rollback")
 
 
 def _snapshot_kv_cache(cache: Any, *, copy_buffers: bool = False) -> tuple[Any, ...]:

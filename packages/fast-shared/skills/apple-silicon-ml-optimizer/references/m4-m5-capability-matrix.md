@@ -1,6 +1,6 @@
 # Apple M4 vs M5+ Merged Hardware & ML Capability Matrix
 
-Concise merged reference synthesizing verified host measurements, Darwin `hw.optional.arm.*` readings, Xcode 27.2 SDK declarations, LLVM/Clang target flags, and framework release gates across all six M4/M5 SKUs (`M4`, `M4 Pro`, `M4 Max`, `M5`, `M5 Pro`, `M5 Max`).
+Concise merged reference synthesizing verified host measurements, Darwin `hw.optional.arm.*` readings, Xcode 27.2 SDK declarations, LLVM/Clang target flags, and framework release gates across the six baseline M4/M5 SKUs (`M4`, `M4 Pro`, `M4 Max`, `M5`, `M5 Pro`, `M5 Max`; Nov 2026 baseline capture — consult `fast_shared.hw_check` and `fast-worker` for `M5 Ultra` / `Apple11 (M6)` / tri-cluster `perflevel2` / Dual-ANE and `MLX 0.32.5+` updates).
 
 > **Progressive Disclosure:** Read this curated reference for architecture decisions, version floors, and hardware gotchas. For exact lookups across **12,025** normalized records (all **4,682** Arm A64 encodings, **221** ISA differences, **3,648** Metal SDK symbols, **1,928** deduplicated Core ML / Core AI / MPSGraph APIs, **390** MLX APIs, **326** Metal GPU rows, **42** BNNS graph APIs, and **123** Darwin keys), run:
 > ```bash

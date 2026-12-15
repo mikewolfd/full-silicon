@@ -7,7 +7,7 @@ Scope separation:
     1. Tier-0 OCR/encoding hygiene pre-filter (``check_text_hygiene``) rejecting empty/tiny stubs,
        replacement-character spikes, non-printable/PUA/control bytes, mojibake, extreme symbol soup,
        and fragmented vertical OCR as ``unusable_ocr`` BEFORE embedding or prototype construction.
-    2. 512d Matryoshka-truncated symmetric INT8 class centroids (via ``fast_shared.retrieval_index``)
+    2. 512d Matryoshka-truncated symmetric INT8 class centroids (via ``fast_search.index``)
        with pooled shrunk diagonal/full covariance Mahalanobis precision.
     3. Multi-signal out-of-scope detector combining ``max_cosine``, ``top1 - top2`` ``margin``,
        ``T * logsumexp(logits / T)`` ``energy``, and ``mahalanobis_dist`` in a balanced, prior-shift
@@ -24,12 +24,16 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import math
-import re
 from typing import Any, Literal
-import unicodedata
 
 import numpy as np
 
+from fast_shared.doc_hygiene import (
+    HygieneResult,
+    HygieneStatus,
+    check_text_hygiene,
+    strip_invisible,
+)
 from fast_shared.croq import (
     BatchGroupConformalRouter,
     ConformalGrammarRouter,
@@ -43,7 +47,7 @@ from fast_shared.croq import (
     raw_lac_to_smooth_q,
     smooth_lac_to_raw_q,
 )
-from fast_shared.retrieval_index import (
+from fast_search.index import (
     _int8_dot_scores,
     dequantize_int8_symmetric,
     quantize_int8_symmetric,
@@ -57,182 +61,12 @@ from .calibration import (
     stratified_kfold_indices,
 )
 
-HygieneStatus = Literal["usable", "unusable_ocr"]
 RoutingMode = Literal["locked_singleton", "union_schema", "oos_review"]
 DecisionStatus = Literal["ok", "oos", "unusable_ocr"]
 CovarianceMode = Literal["auto", "oas_woodbury", "diag", "full", "none"]
 ScoringMetric = Literal["auto", "cosine", "mahalanobis"]
 OosPolicy = Literal["target_far", "youden", "macro_f1", "f1", "in_scope_quantile"]
 
-_MOJIBAKE_RE = re.compile(
-    r"(?:Ã[\x80-\xbf\u00a0-\u00ff]"
-    r"|Â[\x80-\xbf\u00a0-\u00ff]"
-    r"|â€[\x80-\xbf\u0152-\u017e\u2018-\u203a\u2122]?"
-    r"|Ð[\x80-\xbf]"
-    r"|ï¿½)"
-)
-_COLLAPSE_FILL_RE = re.compile(r"([_\-.=*~+])\1{3,}")
-
-
-@dataclass(frozen=True)
-class HygieneResult:
-    """Outcome of Tier-0 text/OCR encoding hygiene inspection prior to embedding."""
-
-    is_usable: bool
-    status: HygieneStatus
-    reason: str | None
-    reasons: tuple[str, ...]
-    total_chars: int
-    nonspace_chars: int
-    alpha_chars: int
-    replacement_ratio: float
-    control_ratio: float
-    mojibake_ratio: float
-    punctuation_ratio: float
-    alpha_ratio: float
-    mean_token_len: float
-    single_alpha_tok_ratio: float
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "is_usable": self.is_usable,
-            "status": self.status,
-            "reason": self.reason,
-            "reasons": list(self.reasons),
-            "total_chars": self.total_chars,
-            "nonspace_chars": self.nonspace_chars,
-            "alpha_chars": self.alpha_chars,
-            "replacement_ratio": round(self.replacement_ratio, 6),
-            "control_ratio": round(self.control_ratio, 6),
-            "mojibake_ratio": round(self.mojibake_ratio, 6),
-            "punctuation_ratio": round(self.punctuation_ratio, 6),
-            "alpha_ratio": round(self.alpha_ratio, 6),
-            "mean_token_len": round(self.mean_token_len, 4),
-            "single_alpha_tok_ratio": round(self.single_alpha_tok_ratio, 6),
-        }
-
-
-def _unusable_empty(reason: str, total_chars: int = 0) -> HygieneResult:
-    return HygieneResult(
-        is_usable=False,
-        status="unusable_ocr",
-        reason=reason,
-        reasons=(reason,),
-        total_chars=total_chars,
-        nonspace_chars=0,
-        alpha_chars=0,
-        replacement_ratio=0.0,
-        control_ratio=0.0,
-        mojibake_ratio=0.0,
-        punctuation_ratio=0.0,
-        alpha_ratio=0.0,
-        mean_token_len=0.0,
-        single_alpha_tok_ratio=0.0,
-    )
-
-
-def check_text_hygiene(
-    text: str | None,
-    *,
-    min_alpha_chars: int = 24,
-    max_replacement_ratio: float = 0.01,
-    max_control_ratio: float = 0.02,
-    max_mojibake_ratio: float = 0.03,
-    max_punctuation_ratio: float = 0.60,
-    min_alpha_ratio: float = 0.25,
-    max_single_alpha_tok_ratio: float = 0.55,
-    min_mean_token_len: float = 1.65,
-    min_tokens_for_garble_check: int = 24,
-) -> HygieneResult:
-    """Inspect raw text BEFORE embedding to catch OCR corruption, mojibake, and tiny stubs.
-
-    Returns ``HygieneResult(status="unusable_ocr", ...)`` so parser errors never enter prototype
-    centroids or inflate out-of-scope false alarms. Set ``min_alpha_chars=1`` for short-query
-    intent benchmarks (e.g. short chat utterances) while keeping encoding and garble guards active.
-    """
-    if text is None or not isinstance(text, str):
-        return _unusable_empty("empty_or_none")
-    total_chars = len(text)
-    if not text.strip():
-        return _unusable_empty("empty_text", total_chars=total_chars)
-
-    nonspace = [c for c in text if not c.isspace()]
-    n_ns = len(nonspace)
-    if n_ns == 0:
-        return _unusable_empty("empty_text", total_chars=total_chars)
-
-    n_repl = text.count("\ufffd")
-    repl_ratio = float(n_repl) / float(n_ns)
-
-    n_ctrl = 0
-    n_c1 = 0
-    alpha_chars = 0
-    for ch in text:
-        code = ord(ch)
-        if (code < 32 and ch not in ("\n", "\r", "\t")) or (0x7F <= code <= 0x9F) or (0xE000 <= code <= 0xF8FF):
-            n_ctrl += 1
-            if 0x80 <= code <= 0x9F:
-                n_c1 += 1
-        elif ch.isalpha():
-            alpha_chars += 1
-    ctrl_ratio = float(n_ctrl) / float(max(1, total_chars))
-
-    moj_hits = len(_MOJIBAKE_RE.findall(text))
-    moj_chars = moj_hits * 2 + n_c1
-    moj_ratio = float(moj_chars) / float(n_ns)
-
-    # Collapse repeated form-fill rules (_____, -----, .....) so structured tables keep high alpha ratio.
-    collapsed = _COLLAPSE_FILL_RE.sub(r"\1\1", text)
-    col_ns = [c for c in collapsed if not c.isspace()]
-    n_col_ns = len(col_ns)
-    col_alpha = sum(1 for c in col_ns if c.isalpha())
-    col_digit = sum(1 for c in col_ns if c.isdigit())
-    col_punct = sum(1 for c in col_ns if unicodedata.category(c)[0] in ("P", "S"))
-    punct_ratio = float(col_punct) / float(max(1, n_col_ns))
-    alpha_ratio = float(col_alpha) / float(max(1, n_col_ns))
-    digit_ratio = float(col_digit) / float(max(1, n_col_ns))
-
-    toks = text.split()
-    n_toks = len(toks)
-    mean_tok_len = float(sum(len(w) for w in toks)) / float(max(1, n_toks))
-    single_alpha_ratio = float(sum(1 for w in toks if len(w) == 1 and w.isalpha())) / float(max(1, n_toks))
-
-    reasons: list[str] = []
-    if (n_repl >= 2 and repl_ratio > max_replacement_ratio) or n_repl >= 16 or (n_repl == 1 and n_ns < 40 and repl_ratio > 0.025):
-        reasons.append("replacement_char_spike")
-    if (n_ctrl >= 2 and ctrl_ratio > max_control_ratio) or (n_ctrl >= 1 and n_ns < 40 and ctrl_ratio > 0.05) or n_ctrl >= 24:
-        reasons.append("control_or_nonprintable")
-    if (moj_hits >= 2 and moj_ratio > max_mojibake_ratio) or (moj_hits >= 1 and n_ns < 60) or moj_hits >= 12 or (n_c1 >= 2 and float(n_c1) / float(n_ns) > max_mojibake_ratio):
-        reasons.append("mojibake_spike")
-    if alpha_chars < int(min_alpha_chars):
-        reasons.append("too_few_alpha_chars")
-    if n_col_ns >= max(20, int(min_alpha_chars)):
-        if punct_ratio > max_punctuation_ratio:
-            reasons.append("excessive_punctuation")
-        elif alpha_ratio < min_alpha_ratio and digit_ratio < 0.50:
-            reasons.append("low_alpha_ratio")
-    if n_toks >= int(min_tokens_for_garble_check):
-        if mean_tok_len < min_mean_token_len or single_alpha_ratio > max_single_alpha_tok_ratio:
-            reasons.append("garbled_ocr")
-
-    reason_tuple = tuple(reasons)
-    usable = len(reason_tuple) == 0
-    return HygieneResult(
-        is_usable=usable,
-        status="usable" if usable else "unusable_ocr",
-        reason=reason_tuple[0] if reason_tuple else None,
-        reasons=reason_tuple,
-        total_chars=total_chars,
-        nonspace_chars=n_ns,
-        alpha_chars=alpha_chars,
-        replacement_ratio=repl_ratio,
-        control_ratio=ctrl_ratio,
-        mojibake_ratio=moj_ratio,
-        punctuation_ratio=punct_ratio,
-        alpha_ratio=alpha_ratio,
-        mean_token_len=mean_tok_len,
-        single_alpha_tok_ratio=single_alpha_ratio,
-    )
 
 
 @dataclass(frozen=True)

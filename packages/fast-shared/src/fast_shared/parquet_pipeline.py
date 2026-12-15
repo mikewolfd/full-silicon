@@ -36,6 +36,33 @@ from .tokenizer import plan_header_anchored_windows
 DEFAULT_TEXT_COLUMNS = ("body", "page_text", "text", "content")
 _SUPPORTED_DTYPES = ("float32", "float16", "int8")
 _MANIFEST_FILENAME = ".embed_manifest.json"
+_EMB2_Q512_QR_VECTOR_SPACE = "emb2_q512_qr_v1"
+_EMB2_Q512_DIM = 512
+PARQUET_VECTOR_SPACE_META_KEY = b"fast_silicon.vector_space"
+
+
+def _normalize_parquet_vector_space(raw_vector_space: Any, *, req_dim: Any = None) -> tuple[str, Any]:
+    """Validate Parquet pipeline `vector_space` (`None`/`'mrl'` -> `'mrl'`; fail closed on mismatch)."""
+    if raw_vector_space is None or raw_vector_space == "mrl":
+        return "mrl", req_dim
+    if isinstance(raw_vector_space, (bool, np.bool_)) or not isinstance(raw_vector_space, str):
+        raise ValueError(
+            f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+        )
+    if raw_vector_space in ("q512_qr", _EMB2_Q512_QR_VECTOR_SPACE):
+        if req_dim is not None and (
+            isinstance(req_dim, (bool, np.bool_))
+            or not isinstance(req_dim, (int, np.integer))
+            or int(req_dim) != _EMB2_Q512_DIM
+        ):
+            raise ValueError(
+                f"vector_space={raw_vector_space!r} requires dimensions={_EMB2_Q512_DIM} (or None), "
+                f"got {req_dim!r}"
+            )
+        return _EMB2_Q512_QR_VECTOR_SPACE, _EMB2_Q512_DIM
+    raise ValueError(
+        f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+    )
 
 
 def _import_lance() -> Any | None:
@@ -86,6 +113,7 @@ class CorpusBackfillConfig:
     pin_non_hetero_cutoffs: bool | None = None
     non_hetero_min_batch: int = 12
     non_hetero_min_tokens: int = 1024
+    vector_space: str | None = None
 
     @classmethod
     def for_engine(cls, engine: Any, **overrides: Any) -> CorpusBackfillConfig:
@@ -103,6 +131,7 @@ class ParquetEmbedSummary:
     total_tokens: int
     elapsed_seconds: float
     output_path: Path
+    vector_space: str = "mrl"
 
     @property
     def tokens_per_sec(self) -> float:
@@ -332,11 +361,22 @@ def _make_vector_array(vecs: np.ndarray, dim: int, dtype: str) -> tuple[pa.Array
     return pa.FixedSizeListArray.from_arrays(pa.array(flat, type=pa.float32()), dim), None
 
 
-def _append_vector_columns(meta_tbl: pa.Table, vecs: np.ndarray, *, dim: int, dtype: str) -> pa.Table:
+def _append_vector_columns(
+    meta_tbl: pa.Table,
+    vecs: np.ndarray,
+    *,
+    dim: int,
+    dtype: str,
+    vector_space: str | None = None,
+) -> pa.Table:
     vec_arr, scale_arr = _make_vector_array(vecs, dim=dim, dtype=dtype)
     out_tbl = meta_tbl.append_column("vector", vec_arr)
     if scale_arr is not None:
         out_tbl = out_tbl.append_column("embedding_scale", scale_arr)
+    if vector_space is not None:
+        meta = dict(out_tbl.schema.metadata or {})
+        meta[PARQUET_VECTOR_SPACE_META_KEY] = str(vector_space).encode("utf-8")
+        out_tbl = out_tbl.replace_schema_metadata(meta)
     return out_tbl
 
 
@@ -1257,6 +1297,7 @@ def _shard_matches_expected(
             or entry.get("num_rows") != expected_rows
             or entry.get("dim") != expected_dim
             or entry.get("dtype") != expected_dtype
+            or entry.get("vector_space", "mrl") != run_config.get("vector_space", "mrl")
         ):
             return False
     try:
@@ -1264,6 +1305,13 @@ def _shard_matches_expected(
         if pf.metadata.num_rows != expected_rows:
             return False
         sch = pf.schema_arrow
+        exp_vs = str(run_config.get("vector_space", "mrl"))
+        raw_shard_vs = (sch.metadata or {}).get(PARQUET_VECTOR_SPACE_META_KEY)
+        if raw_shard_vs is not None:
+            if raw_shard_vs.decode("utf-8", errors="replace") != exp_vs:
+                return False
+        elif exp_vs != "mrl":
+            return False
         if "vector" not in sch.names:
             return False
         if expected_dtype == "int8" and "embedding_scale" not in sch.names:
@@ -1283,9 +1331,22 @@ def _shard_matches_expected(
         return False
 
 
-def _normalize_truncated(vecs: np.ndarray, dim: int) -> np.ndarray:
+def _normalize_truncated(vecs: np.ndarray, dim: int, *, allow_truncate: bool = True) -> np.ndarray:
     """Truncate embeddings to `[:dim]` and L2-normalize (preserving native `int8` pass-through)."""
     arr = np.asarray(vecs)
+    if not allow_truncate:
+        if arr.ndim != 2 or int(arr.shape[1]) != int(dim):
+            raise ValueError(
+                f"Expected exact dim={int(dim)} for non-MRL vector_space, got shape {arr.shape} "
+                "(MRL prefix truncation is disallowed)"
+            )
+        if arr.dtype == np.int8:
+            return np.ascontiguousarray(arr, dtype=np.int8)
+        f32 = np.ascontiguousarray(arr, dtype=np.float32)
+        if f32.shape[0] == 0:
+            return f32
+        norms = np.linalg.norm(f32, axis=-1, keepdims=True)
+        return np.ascontiguousarray(f32 / np.maximum(norms, 1e-12), dtype=np.float32)
     if arr.dtype == np.int8:
         return np.ascontiguousarray(arr[..., :dim], dtype=np.int8)
     sub = truncate_and_normalize(arr, dim)
@@ -1354,6 +1415,7 @@ def embed_parquet(
     dimensions: int | None = None,
     mrl_dim: int | None = None,
     truncate_dim: int | None = None,
+    vector_space: str | None = None,
     compression: str | Mapping[str, str] = "zstd",
     resume: bool = False,
     limit: int | None = None,
@@ -1391,11 +1453,19 @@ def embed_parquet(
             f"Conflicting dimension overrides: dimensions={dimensions!r}, mrl_dim={mrl_dim!r}, truncate_dim={truncate_dim!r}"
         )
     req_dim: Any = dim_candidates[0] if dim_candidates else None
+    eff_vector_space, req_dim = _normalize_parquet_vector_space(vector_space, req_dim=req_dim)
 
     default_dim = int(getattr(engine, "dim"))
     max_dim = int(getattr(engine, "max_dim", default_dim))
     supports_dims = bool(getattr(engine, "supports_dimensions", False))
-    if _clamp_mrl_dim and isinstance(req_dim, (int, np.integer)) and not isinstance(req_dim, bool):
+    encode_fn = getattr(engine, "encode_corpus", None) or getattr(engine, "encode_tokens")
+    accepts_vs = accepts_kwarg(encode_fn, "vector_space")
+    if eff_vector_space != "mrl" and not accepts_vs:
+        raise ValueError(
+            f"Engine {type(engine).__name__!r}.{getattr(encode_fn, '__name__', 'encode_corpus')} "
+            f"does not support vector_space={vector_space!r}"
+        )
+    if _clamp_mrl_dim and eff_vector_space == "mrl" and isinstance(req_dim, (int, np.integer)) and not isinstance(req_dim, bool):
         if int(req_dim) > max_dim or not supports_dims:
             req_dim = default_dim if not supports_dims else min(int(req_dim), max_dim)
 
@@ -1405,13 +1475,14 @@ def embed_parquet(
         default_dim=default_dim,
         supports_dimensions=supports_dims,
     )
-    encode_fn = getattr(engine, "encode_corpus", None) or getattr(engine, "encode_tokens")
     corpus_kw: dict[str, Any] = {}
     accepts_mode = accepts_kwarg(encode_fn, "mode")
     if accepts_mode:
         corpus_kw["mode"] = mode
-    if req_dim is not None and accepts_kwarg(encode_fn, "dimensions"):
+    if (req_dim is not None or eff_vector_space != "mrl") and accepts_kwarg(encode_fn, "dimensions"):
         corpus_kw["dimensions"] = dim
+    if accepts_vs:
+        corpus_kw["vector_space"] = eff_vector_space
 
     def _call_encode_fn(sub_toks: list[list[int]]) -> np.ndarray:
         if not accepts_mode:
@@ -1465,6 +1536,7 @@ def embed_parquet(
     run_config: dict[str, Any] = {
         "dim": dim,
         "dtype": dtype,
+        "vector_space": eff_vector_space,
         "text_col": eff_text_col,
         "keep_cols": keep_cols,
         "drop_text_col": drop_text_col,
@@ -1691,21 +1763,39 @@ def embed_parquet(
                 kind = w_item[0]
                 if kind == "lance":
                     _, m_tbl, vecs = w_item
-                    out_tbl = _append_vector_columns(_decode_temp_dict_columns(m_tbl), vecs, dim=dim, dtype=dtype)
+                    out_tbl = _append_vector_columns(
+                        _decode_temp_dict_columns(m_tbl),
+                        vecs,
+                        dim=dim,
+                        dtype=dtype,
+                        vector_space=eff_vector_space,
+                    )
                     assert lance_mod is not None
                     w_mode = "append" if lance_created else "create"
                     lance_mod.write_dataset(out_tbl, str(out_p), mode=w_mode)
                     lance_created = True
                 elif kind == "single":
                     _, m_tbl, vecs = w_item
-                    out_tbl = _append_vector_columns(_decode_temp_dict_columns(m_tbl), vecs, dim=dim, dtype=dtype)
+                    out_tbl = _append_vector_columns(
+                        _decode_temp_dict_columns(m_tbl),
+                        vecs,
+                        dim=dim,
+                        dtype=dtype,
+                        vector_space=eff_vector_space,
+                    )
                     if single_writer is None:
                         col_comp = _resolve_parquet_compression(out_tbl.schema, compression)
                         single_writer = pq.ParquetWriter(tmp_single_path, out_tbl.schema, compression=col_comp)
                     single_writer.write_table(out_tbl)
                 else:
                     _, m_slice, vecs, shard_path, tmp_shard, n_shard_toks, meta_col_names, safe_src, safe_emit = w_item
-                    out_tbl = _append_vector_columns(_decode_temp_dict_columns(m_slice), vecs, dim=dim, dtype=dtype)
+                    out_tbl = _append_vector_columns(
+                        _decode_temp_dict_columns(m_slice),
+                        vecs,
+                        dim=dim,
+                        dtype=dtype,
+                        vector_space=eff_vector_space,
+                    )
                     col_comp = _resolve_parquet_compression(out_tbl.schema, compression)
                     try:
                         pq.write_table(out_tbl, tmp_shard, compression=col_comp)
@@ -1716,6 +1806,7 @@ def embed_parquet(
                                 "tokens": int(n_shard_toks),
                                 "dim": dim,
                                 "dtype": dtype,
+                                "vector_space": eff_vector_space,
                                 "meta_cols": list(meta_col_names),
                                 "safe_skip_src_rows": int(safe_src),
                                 "safe_skip_emitted_offset": int(safe_emit),
@@ -1746,18 +1837,20 @@ def embed_parquet(
             except queue.Full:
                 continue
 
+    allow_mrl_truncate = eff_vector_space == "mrl"
+
     def _encode_sorted_chunk(sub_toks: list[list[int]]) -> np.ndarray:
         if len(sub_toks) <= encode_batch_rows:
-            out_vecs = _normalize_truncated(_call_encode_fn(sub_toks), dim)
+            out_vecs = _normalize_truncated(_call_encode_fn(sub_toks), dim, allow_truncate=allow_mrl_truncate)
             clear_mlx_arena(256)
             return out_vecs
-        first = _normalize_truncated(_call_encode_fn(sub_toks[:encode_batch_rows]), dim)
+        first = _normalize_truncated(_call_encode_fn(sub_toks[:encode_batch_rows]), dim, allow_truncate=allow_mrl_truncate)
         clear_mlx_arena(256)
         vecs = np.empty((len(sub_toks), dim), dtype=first.dtype)
         vecs[:encode_batch_rows] = first
         for start in range(encode_batch_rows, len(sub_toks), encode_batch_rows):
             end = min(start + encode_batch_rows, len(sub_toks))
-            vecs[start:end] = _normalize_truncated(_call_encode_fn(sub_toks[start:end]), dim)
+            vecs[start:end] = _normalize_truncated(_call_encode_fn(sub_toks[start:end]), dim, allow_truncate=allow_mrl_truncate)
             clear_mlx_arena(256)
         return vecs
 
@@ -1984,7 +2077,8 @@ def embed_parquet(
                     if dtype == "int8":
                         extra_fields.append(pa.field("embedding_scale", pa.float16()))
                     empty_schema = pa.schema(
-                        [f for f in first_schema if f.name != eff_text_col or not drop_text_col] + extra_fields
+                        [f for f in first_schema if f.name != eff_text_col or not drop_text_col] + extra_fields,
+                        metadata={PARQUET_VECTOR_SPACE_META_KEY: eff_vector_space.encode("utf-8")},
                     )
                     col_comp = _resolve_parquet_compression(empty_schema, compression)
                     pq.write_table(pa.Table.from_pylist([], schema=empty_schema), out_p, compression=col_comp)
@@ -1993,7 +2087,8 @@ def embed_parquet(
                 if dtype == "int8":
                     extra_fields.append(pa.field("embedding_scale", pa.float16()))
                 empty_schema = pa.schema(
-                    [f for f in first_schema if f.name != eff_text_col or not drop_text_col] + extra_fields
+                    [f for f in first_schema if f.name != eff_text_col or not drop_text_col] + extra_fields,
+                    metadata={PARQUET_VECTOR_SPACE_META_KEY: eff_vector_space.encode("utf-8")},
                 )
                 lance_mod.write_dataset(pa.Table.from_pylist([], schema=empty_schema), str(out_p), mode="create")
         finally:
@@ -2023,6 +2118,7 @@ def embed_parquet(
         total_tokens=total_tokens,
         elapsed_seconds=elapsed,
         output_path=out_p,
+        vector_space=eff_vector_space,
     )
 
 
@@ -2040,6 +2136,12 @@ def build_backfill_cli_parser(
     p.add_argument("--output", required=True, help="Output .parquet/.lance path or shard directory")
     p.add_argument("--dtype", choices=_SUPPORTED_DTYPES, default=cfg.dtype, help="Vector storage dtype (default: int8; pass --dtype float32 for full precision)")
     p.add_argument("--mrl-dim", "--truncate-dim", dest="mrl_dim", type=int, default=cfg.mrl_dim, help="Matryoshka output width (default: 512; pass 0 for full model dim)")
+    p.add_argument(
+        "--vector-space",
+        choices=("mrl", "q512_qr", _EMB2_Q512_QR_VECTOR_SPACE),
+        default=cfg.vector_space,
+        help="Output vector space (default: mrl; pass q512_qr / emb2_q512_qr_v1 for canonical 512D QR subspace)",
+    )
     p.add_argument("--mode", choices=tuple(mode_choices), default=default_mode)
     p.add_argument("--sink-format", choices=("parquet", "lance"), default=cfg.sink_format)
     p.add_argument("--batch-rows", type=int, default=cfg.batch_rows)
@@ -2093,6 +2195,7 @@ def run_corpus_backfill(
         "pin_non_hetero_cutoffs": cfg.pin_non_hetero_cutoffs,
         "non_hetero_min_batch": cfg.non_hetero_min_batch,
         "non_hetero_min_tokens": cfg.non_hetero_min_tokens,
+        "vector_space": cfg.vector_space,
         "_clamp_mrl_dim": True,
     }
     kw.update(overrides)

@@ -1797,6 +1797,236 @@ theorem antitoneOn_p2Marginal (m : ℕ) (hm : 1 ≤ m) {cosA : ℝ}
     rw [interior_Icc] at hx
     exact p2MarginalDeriv_nonpos m hm hcos0 hcos1 (le_of_lt hx.1) hx.2
 
+private lemma sphereCapI_log_ineq (m : ℕ) {t : ℝ} (ht0 : 0 ≤ t) (ht1 : t ≤ 1) :
+    2 * (m : ℝ) * t * sphereCapI m t ≤ (1 - t ^ 2) ^ (m + 1) := by
+  have hd : ∀ s : ℝ, HasDerivAt (fun x : ℝ => -((1 - x ^ 2) ^ (m + 1)))
+      (2 * ((m : ℝ) + 1) * s * (1 - s ^ 2) ^ m) s := by
+    intro s
+    have h1 : HasDerivAt (fun x : ℝ => 1 - x ^ 2) (-(2 * s)) s := by
+      have := (hasDerivAt_const s (1 : ℝ)).fun_sub (hasDerivAt_pow 2 s)
+      convert this using 1; ring
+    have h2 := (h1.fun_pow (m + 1)).fun_neg
+    convert h2 using 1
+    simp only [Nat.add_sub_cancel, Nat.cast_add, Nat.cast_one]
+    ring
+  have hc_rhs : Continuous (fun s : ℝ => 2 * ((m : ℝ) + 1) * s * (1 - s ^ 2) ^ m) :=
+    ((continuous_const.mul continuous_id).mul ((continuous_const.sub (continuous_pow 2)).pow m))
+  have hc_lhs : Continuous (fun s : ℝ => 2 * (m : ℝ) * t * (1 - s ^ 2) ^ m) :=
+    continuous_const.mul ((continuous_const.sub (continuous_pow 2)).pow m)
+  have hftc := intervalIntegral.integral_eq_sub_of_hasDerivAt (fun s _ => hd s)
+    (hc_rhs.intervalIntegrable t 1)
+  have h1 : -((1 - (1 : ℝ) ^ 2) ^ (m + 1)) = 0 := by simp
+  rw [h1, zero_sub, neg_neg] at hftc
+  have hlhs_eq : 2 * (m : ℝ) * t * sphereCapI m t =
+      ∫ s in t..(1 : ℝ), 2 * (m : ℝ) * t * (1 - s ^ 2) ^ m := by
+    unfold sphereCapI
+    rw [intervalIntegral.integral_const_mul]
+  rw [hlhs_eq, ← hftc]
+  refine intervalIntegral.integral_mono_on ht1 (hc_lhs.intervalIntegrable t 1)
+    (hc_rhs.intervalIntegrable t 1) fun s hs => ?_
+  have h1ms2 : 0 ≤ 1 - s ^ 2 := by nlinarith [ht0, hs.1, hs.2]
+  have hcoef : 2 * (m : ℝ) * t ≤ 2 * ((m : ℝ) + 1) * s := by
+    nlinarith [ht0, hs.1, Nat.cast_nonneg (α := ℝ) m]
+  exact mul_le_mul_of_nonneg_right hcoef (pow_nonneg h1ms2 m)
+
+private lemma concaveOn_and_antitoneOn_log_sphereCapI (m : ℕ) :
+    ConcaveOn ℝ (Set.Ico (0 : ℝ) 1) (fun t => Real.log (sphereCapI m t)) ∧
+    AntitoneOn (fun t => Real.log (sphereCapI m t)) (Set.Ico (0 : ℝ) 1) := by
+  let f : ℝ → ℝ := fun t => Real.log (sphereCapI m t)
+  let f' : ℝ → ℝ := fun t => -((1 - t ^ 2) ^ m) / sphereCapI m t
+  let f'' : ℝ → ℝ := fun t =>
+    (2 * (m : ℝ) * t * (1 - t ^ 2) ^ (m - 1) * sphereCapI m t - ((1 - t ^ 2) ^ m) ^ 2) /
+      (sphereCapI m t) ^ 2
+  have hpos : ∀ t ∈ Set.Ico (0 : ℝ) 1, 0 < sphereCapI m t := fun t ht =>
+    sphereCapI_pos m ht.2 (by linarith [ht.1])
+  have hd1 : ∀ t ∈ Set.Ico (0 : ℝ) 1, HasDerivAt f (f' t) t := by
+    intro t ht
+    have h : HasDerivAt f ((sphereCapI m t)⁻¹ * -((1 - t ^ 2) ^ m)) t :=
+      (Real.hasDerivAt_log (ne_of_gt (hpos t ht))).comp t (sphereCapI_hasDerivAt m t)
+    convert h using 1
+    dsimp only [f']
+    ring
+  have hcont : ContinuousOn f (Set.Ico (0 : ℝ) 1) :=
+    fun t ht => (hd1 t ht).continuousAt.continuousWithinAt
+  have hd2 : ∀ t ∈ Set.Ioo (0 : ℝ) 1, HasDerivAt f' (f'' t) t := by
+    intro t ht
+    have h1 : HasDerivAt (fun x : ℝ => 1 - x ^ 2) (-(2 * t)) t := by
+      have := (hasDerivAt_const t (1 : ℝ)).fun_sub (hasDerivAt_pow 2 t)
+      convert this using 1; ring
+    have hN : HasDerivAt (fun x : ℝ => -((1 - x ^ 2) ^ m))
+        (2 * (m : ℝ) * t * (1 - t ^ 2) ^ (m - 1)) t := by
+      have h := (h1.fun_pow m).fun_neg
+      convert h using 1; ring
+    have hD : HasDerivAt (sphereCapI m) (-((1 - t ^ 2) ^ m)) t := sphereCapI_hasDerivAt m t
+    have hdiv := hN.fun_div hD (ne_of_gt (hpos t ⟨le_of_lt ht.1, ht.2⟩))
+    convert hdiv using 1
+    dsimp only [f'']; ring
+  have hconc : ConcaveOn ℝ (Set.Ico (0 : ℝ) 1) f := by
+    refine concaveOn_of_hasDerivWithinAt2_nonpos (f' := f') (f'' := f'')
+      (convex_Ico 0 1) hcont ?_ ?_ ?_
+    · intro t ht
+      rw [interior_Ico] at ht
+      exact (hd1 t ⟨le_of_lt ht.1, ht.2⟩).hasDerivWithinAt
+    · intro t ht
+      rw [interior_Ico] at ht
+      exact (hd2 t ht).hasDerivWithinAt
+    · intro t ht
+      rw [interior_Ico] at ht
+      dsimp only [f'']
+      refine div_nonpos_of_nonpos_of_nonneg ?_ (sq_nonneg _)
+      cases m with
+      | zero => simp
+      | succ k =>
+        have h1mt2 : 0 ≤ 1 - t ^ 2 := by nlinarith [ht.1, ht.2]
+        have hineq := sphereCapI_log_ineq (k + 1) (le_of_lt ht.1) (le_of_lt ht.2)
+        have hpow : ((1 - t ^ 2) ^ (k + 1)) ^ 2 = (1 - t ^ 2) ^ k * (1 - t ^ 2) ^ (k + 2) := by
+          rw [← pow_mul, ← pow_add]; congr 1; omega
+        simp only [Nat.add_sub_cancel]
+        have hfac : 2 * ((k + 1 : ℕ) : ℝ) * t * (1 - t ^ 2) ^ k * sphereCapI (k + 1) t -
+            ((1 - t ^ 2) ^ (k + 1)) ^ 2 =
+            (1 - t ^ 2) ^ k * (2 * ((k + 1 : ℕ) : ℝ) * t * sphereCapI (k + 1) t -
+              (1 - t ^ 2) ^ (k + 2)) := by
+          rw [hpow]; ring
+        rw [hfac]
+        exact mul_nonpos_of_nonneg_of_nonpos (pow_nonneg h1mt2 k) (by linarith)
+  have hanti : AntitoneOn f (Set.Ico (0 : ℝ) 1) := by
+    refine antitoneOn_of_hasDerivWithinAt_nonpos (f' := f') (convex_Ico 0 1) hcont ?_ ?_
+    · intro t ht
+      rw [interior_Ico] at ht
+      exact (hd1 t ⟨le_of_lt ht.1, ht.2⟩).hasDerivWithinAt
+    · intro t ht
+      rw [interior_Ico] at ht
+      dsimp only [f']
+      have h1mt2 : 0 ≤ 1 - t ^ 2 := by nlinarith [ht.1, ht.2]
+      exact div_nonpos_of_nonpos_of_nonneg (neg_nonpos.mpr (pow_nonneg h1mt2 m))
+        (le_of_lt (hpos t ⟨le_of_lt ht.1, ht.2⟩))
+  exact ⟨hconc, hanti⟩
+
+private lemma convexOn_p2Arg {cosA : ℝ} (hcos0 : 0 < cosA) (hcos1 : cosA < 1) :
+    let tanA := Real.sqrt (1 - cosA ^ 2) / cosA
+    ConvexOn ℝ (Set.Ico (0 : ℝ) cosA) (fun ξ => ξ * tanA / Real.sqrt (1 - ξ ^ 2)) := by
+  intro tanA
+  let g : ℝ → ℝ := fun ξ => ξ * tanA / Real.sqrt (1 - ξ ^ 2)
+  have hd : ∀ ξ ∈ Set.Ico (0 : ℝ) cosA,
+      HasDerivAt g (tanA / ((1 - ξ ^ 2) * Real.sqrt (1 - ξ ^ 2))) ξ := by
+    intro ξ hξ
+    have homx2 : 0 < 1 - ξ ^ 2 := by nlinarith [hξ.1, hξ.2, hcos1]
+    exact hasDerivAt_p2Arg tanA homx2
+  have hcont : ContinuousOn g (Set.Ico (0 : ℝ) cosA) :=
+    fun ξ hξ => (hd ξ hξ).continuousAt.continuousWithinAt
+  have hdiff : DifferentiableOn ℝ g (interior (Set.Ico (0 : ℝ) cosA)) := by
+    intro ξ hξ
+    rw [interior_Ico] at hξ
+    exact (hd ξ ⟨le_of_lt hξ.1, hξ.2⟩).differentiableAt.differentiableWithinAt
+  have hmono : MonotoneOn (deriv g) (interior (Set.Ico (0 : ℝ) cosA)) := by
+    intro x hx y hy hxy
+    rw [interior_Ico] at hx hy
+    rw [(hd x ⟨le_of_lt hx.1, hx.2⟩).deriv, (hd y ⟨le_of_lt hy.1, hy.2⟩).deriv]
+    have htan_nn : 0 ≤ tanA := div_nonneg (Real.sqrt_nonneg _) (le_of_lt hcos0)
+    have hx_pos : 0 < 1 - x ^ 2 := by nlinarith [hx.1, hx.2, hcos1]
+    have hy_pos : 0 < 1 - y ^ 2 := by nlinarith [hy.1, hy.2, hcos1]
+    have hle : 1 - y ^ 2 ≤ 1 - x ^ 2 := by nlinarith [hx.1, hy.1, hxy]
+    exact div_le_div_of_nonneg_left htan_nn
+      (mul_pos hy_pos (Real.sqrt_pos.mpr hy_pos))
+      (mul_le_mul hle (Real.sqrt_le_sqrt hle) (Real.sqrt_nonneg _) (le_of_lt hx_pos))
+  exact hmono.convexOn_of_deriv (convex_Ico 0 cosA) hcont hdiff
+
+private lemma concaveOn_log_one_sub_sq {cosA : ℝ} (hcos1 : cosA < 1) :
+    ConcaveOn ℝ (Set.Ico (0 : ℝ) cosA) (fun ξ => Real.log (1 - ξ ^ 2)) := by
+  let g : ℝ → ℝ := fun ξ => Real.log (1 - ξ ^ 2)
+  have hd : ∀ ξ ∈ Set.Ico (0 : ℝ) cosA, HasDerivAt g (-(2 * ξ) / (1 - ξ ^ 2)) ξ := by
+    intro ξ hξ
+    have homx2 : 0 < 1 - ξ ^ 2 := by nlinarith [hξ.1, hξ.2, hcos1]
+    exact (hasDerivAt_omx2_sqrt homx2).1.log (ne_of_gt homx2)
+  have hcont : ContinuousOn g (Set.Ico (0 : ℝ) cosA) :=
+    fun ξ hξ => (hd ξ hξ).continuousAt.continuousWithinAt
+  have hdiff : DifferentiableOn ℝ g (interior (Set.Ico (0 : ℝ) cosA)) := by
+    intro ξ hξ
+    rw [interior_Ico] at hξ
+    exact (hd ξ ⟨le_of_lt hξ.1, hξ.2⟩).differentiableAt.differentiableWithinAt
+  have hanti : AntitoneOn (deriv g) (interior (Set.Ico (0 : ℝ) cosA)) := by
+    intro x hx y hy hxy
+    rw [interior_Ico] at hx hy
+    rw [(hd x ⟨le_of_lt hx.1, hx.2⟩).deriv, (hd y ⟨le_of_lt hy.1, hy.2⟩).deriv]
+    have hx_pos : 0 < 1 - x ^ 2 := by nlinarith [hx.1, hx.2, hcos1]
+    have hy_pos : 0 < 1 - y ^ 2 := by nlinarith [hy.1, hy.2, hcos1]
+    rw [div_le_div_iff₀ hy_pos hx_pos]
+    have h1 : 0 ≤ 2 * (y - x) * (1 + x * y) := by
+      have : 0 ≤ 1 + x * y := by nlinarith [hx.1, hy.1]
+      nlinarith [hxy]
+    have h2 : -(2 * x) * (1 - y ^ 2) - -(2 * y) * (1 - x ^ 2) = 2 * (y - x) * (1 + x * y) := by ring
+    linarith
+  exact hanti.concaveOn_of_deriv (convex_Ico 0 cosA) hcont hdiff
+
+/-- Unconditional 1D elementary calculus proof of `PrekopaLogConcave m cosTh` for ALL `m : ℕ`
+and ALL `-1 < cosTh < 1` (zero measure-theoretic Prékopa–Leindler overhead). -/
+theorem prekopaLogConcave_uncond (m : ℕ) (cosTh : ℝ) : PrekopaLogConcave m cosTh := by
+  intro hlo hhi
+  dsimp only
+  set cosA := Real.sqrt ((1 + cosTh) / 2)
+  set sinA := Real.sqrt ((1 - cosTh) / 2)
+  have hcos0 : 0 < cosA := Real.sqrt_pos.mpr (by linarith)
+  have hcos1 : cosA < 1 := by
+    rw [← Real.sqrt_one]
+    exact Real.sqrt_lt_sqrt (by linarith) (by linarith)
+  have hsin_eq : sinA = Real.sqrt (1 - cosA ^ 2) := by
+    dsimp only [cosA, sinA]
+    rw [Real.sq_sqrt (by linarith)]
+    congr 1; ring
+  rw [hsin_eq]
+  set tanA := Real.sqrt (1 - cosA ^ 2) / cosA
+  let t : ℝ → ℝ := fun ξ => ξ * tanA / Real.sqrt (1 - ξ ^ 2)
+  have ht_mem : ∀ ξ ∈ Set.Ico (0 : ℝ) cosA, t ξ ∈ Set.Ico (0 : ℝ) 1 := by
+    intro ξ hξ
+    have homx2 : 0 < 1 - ξ ^ 2 := by nlinarith [hξ.1, hξ.2, hcos1]
+    have hsq : 0 < Real.sqrt (1 - ξ ^ 2) := Real.sqrt_pos.mpr homx2
+    have htan_nn : 0 ≤ tanA := div_nonneg (Real.sqrt_nonneg _) (le_of_lt hcos0)
+    refine ⟨div_nonneg (mul_nonneg hξ.1 htan_nn) (le_of_lt hsq), ?_⟩
+    dsimp only [t]
+    rw [div_lt_one hsq]
+    have hsq_lt : (ξ * tanA) ^ 2 < Real.sqrt (1 - ξ ^ 2) ^ 2 := by
+      dsimp only [tanA]
+      rw [mul_pow, div_pow, Real.sq_sqrt (by nlinarith), Real.sq_sqrt (le_of_lt homx2)]
+      have hc2 : 0 < cosA ^ 2 := sq_pos_of_pos hcos0
+      rw [mul_div_assoc', div_lt_iff₀ hc2]
+      nlinarith [hξ.1, hξ.2]
+    have hnn : 0 ≤ ξ * tanA := mul_nonneg hξ.1 htan_nn
+    nlinarith [hsq]
+  have hconc_part1 : ConcaveOn ℝ (Set.Ico (0 : ℝ) cosA)
+      (fun ξ => ((m : ℝ) + 1 / 2) * Real.log (1 - ξ ^ 2)) := by
+    have h := (concaveOn_log_one_sub_sq hcos1).smul
+      (show (0 : ℝ) ≤ (m : ℝ) + 1 / 2 by positivity)
+    exact h
+  obtain ⟨hconc_I, hanti_I⟩ := concaveOn_and_antitoneOn_log_sphereCapI m
+  have hconv_t : ConvexOn ℝ (Set.Ico (0 : ℝ) cosA) t := convexOn_p2Arg hcos0 hcos1
+  have hconc_part2 : ConcaveOn ℝ (Set.Ico (0 : ℝ) cosA)
+      (fun ξ => Real.log (sphereCapI m (t ξ))) := by
+    refine ⟨convex_Ico 0 cosA, ?_⟩
+    intro x hx y hy a b ha hb hab
+    have hcomb_mem : a • x + b • y ∈ Set.Ico (0 : ℝ) cosA := (convex_Ico 0 cosA) hx hy ha hb hab
+    have ht_le : t (a • x + b • y) ≤ a • t x + b • t y := hconv_t.2 hx hy ha hb hab
+    have htx : t x ∈ Set.Ico (0 : ℝ) 1 := ht_mem x hx
+    have hty : t y ∈ Set.Ico (0 : ℝ) 1 := ht_mem y hy
+    have hcomb_t : a • t x + b • t y ∈ Set.Ico (0 : ℝ) 1 := (convex_Ico 0 1) htx hty ha hb hab
+    have h1 := hconc_I.2 htx hty ha hb hab
+    have h2 := hanti_I (ht_mem (a • x + b • y) hcomb_mem) hcomb_t ht_le
+    exact le_trans h1 h2
+  have hsum : ConcaveOn ℝ (Set.Ico (0 : ℝ) cosA)
+      (fun ξ => ((m : ℝ) + 1 / 2) * Real.log (1 - ξ ^ 2) + Real.log (sphereCapI m (t ξ))) :=
+    hconc_part1.add hconc_part2
+  refine hsum.congr fun ξ hξ => ?_
+  have homx2 : 0 < 1 - ξ ^ 2 := by nlinarith [hξ.1, hξ.2, hcos1]
+  have hsq : 0 < Real.sqrt (1 - ξ ^ 2) := Real.sqrt_pos.mpr homx2
+  have htm := ht_mem ξ hξ
+  have hIpos : 0 < sphereCapI m (t ξ) := sphereCapI_pos m htm.2 (by linarith [htm.1])
+  unfold p2Marginal
+  change ((m : ℝ) + 1 / 2) * Real.log (1 - ξ ^ 2) + Real.log (sphereCapI m (t ξ)) =
+    Real.log ((1 - ξ ^ 2) ^ m * Real.sqrt (1 - ξ ^ 2) * sphereCapI m (t ξ))
+  rw [Real.log_mul (ne_of_gt (mul_pos (pow_pos homx2 m) hsq)) (ne_of_gt hIpos),
+      Real.log_mul (ne_of_gt (pow_pos homx2 m)) (ne_of_gt hsq),
+      Real.log_pow, Real.log_sqrt (le_of_lt homx2)]
+  ring
+
 /-- Unconditional log-concave tangent integral upper bound (Prékopa–Leindler quadrature rule):
 for `f` continuous on `[a, b]`, positive on `[a, b)` with `0 ≤ f b`, `log ∘ f` concave on `[a, b)`,
 and `HasDerivAt f f' ((a+b)/2)`,

@@ -3030,7 +3030,10 @@ def test_cli_score_preserves_typed_question_and_requires_explicit_grounded_claim
     monkeypatch.setattr(cli, "acquire_hw_lock", lambda _label: nullcontext())
     monkeypatch.setattr(genrm, "GenRMScorer", Judge)
     args = ["score", "--type", "noul", "--question", "Is the road open?", "--state", "Source.", "--json"]
-    assert cli.main(args) == 0
+    with pytest.raises(SystemExit) as missing_backend:
+        cli.main(args)
+    assert missing_backend.value.code == 2 and "--backend" in capsys.readouterr().err
+    assert cli.main([*args, "--backend", "kev-0.8b"]) == 0
     assert json.loads(capsys.readouterr().out)["backend"] == "kev-0.8b-w8"
     assert cli.main([*args, "--backend", "genrm"]) == 0
     assert "verdict" not in json.loads(capsys.readouterr().out)

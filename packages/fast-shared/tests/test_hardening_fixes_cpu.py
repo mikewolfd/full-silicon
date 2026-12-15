@@ -133,15 +133,16 @@ def test_gate2_peak_memory_probe_and_isolated_worker_ipc(tmp_path: Path, monkeyp
     )
     probe = FourBucketMemoryProbe(daemon_reader=lambda names: ([], []), evict_baseline=False)
     snap = probe.snapshot()
-    # Peak = max(4 + 0.5 + 6.0 = 10.5GB, 24.5 + 2.5 = 27.0GB) -> 27.0GB (model_bytes 6.0GB NOT double-counted on 24.5GB).
+    # Peak = max(4 + 0.5 + 6.0 = 10.5GB, 24.5 + 0.5 = 25.0GB) -> 25.0GB (neither model_bytes 6.0GB
+    # nor rusage_v6 ri_lifetime_max_neural_footprint 2.5GB is double-counted on 24.5GB; fs-mwb1).
     assert snap["combined_with_model_mapped_gb"] == pytest.approx(10.5, abs=1e-4)
-    assert snap["peak_combined_with_model_mapped_gb"] == pytest.approx(27.0, abs=1e-4)
+    assert snap["peak_combined_with_model_mapped_gb"] == pytest.approx(25.0, abs=1e-4)
 
     # evaluate_memory_gate uses max(combined_with_model_mapped_gb, peak_footprint_gb, peak_combined_with_model_mapped_gb)
-    ok_peak, ceil_gb, eff_gb, reasons = evaluate_memory_gate(snap, host_mem_gb=32.0, max_host_fraction=0.80)
+    ok_peak, ceil_gb, eff_gb, reasons = evaluate_memory_gate(snap, host_mem_gb=30.0, max_host_fraction=0.80)
     assert ok_peak is False
-    assert ceil_gb == pytest.approx(25.6)
-    assert eff_gb == pytest.approx(27.0)
+    assert ceil_gb == pytest.approx(24.0)
+    assert eff_gb == pytest.approx(25.0)
     assert reasons
 
     ok_low, _, eff_low, _ = evaluate_memory_gate(
@@ -158,20 +159,20 @@ def test_gate2_peak_memory_probe_and_isolated_worker_ipc(tmp_path: Path, monkeyp
             [
                 "import argparse, json, subprocess, sys, time",
                 f"sys.path.insert(0, {repo_src!r})",
-                "from fast_shared.bench import EXIT_SKIP, write_worker_json",
                 "p = argparse.ArgumentParser()",
                 "p.add_argument('--mode', required=True)",
                 "p.add_argument('--worker-out-file', default=None)",
                 "p.add_argument('--pid-file', default=None)",
                 "a = p.parse_args()",
                 "if a.mode == 'outfile':",
+                "    from fast_shared.bench import write_worker_json",
                 "    write_worker_json({'ok': True, 'val': 7}, worker_out_file=a.worker_out_file)",
                 "elif a.mode == 'marker':",
                 "    sys.stdout.write('C++_NOISE_NO_NEWLINE')",
                 "    sys.stdout.write('__MK__' + json.dumps({'via': 'marker'}) + '\\n')",
                 "elif a.mode == 'skip':",
                 "    sys.stderr.write('model not staged\\n')",
-                "    sys.exit(EXIT_SKIP)",
+                f"    sys.exit({EXIT_SKIP})",
                 "elif a.mode == 'fail':",
                 "    for i in range(30): sys.stderr.write(f'err-line-{i}\\n')",
                 "    sys.exit(2)",

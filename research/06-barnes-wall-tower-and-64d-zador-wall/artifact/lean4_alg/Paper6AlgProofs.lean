@@ -1,8 +1,8 @@
 /-
   Paper6AlgProofs.lean
   ====================
-  Pure-kernel Lean 4.36 machine-checked proofs for all 14 frozen theorems in
-  `Paper6AlgSpec.lean` (Paper #6 64D Algebraic Core).
+  Pure-kernel Lean 4.36 machine-checked proofs for all 15 frozen theorems in
+  `Paper6AlgSpec.lean` (Paper #6 Elementary Finite Algebraic Lemmas; see `README.md` and `../SCOPE.md`).
 
   Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
 -/
@@ -230,7 +230,7 @@ theorem clifford_exp_exact_unimodular (q : Fin 16) (ε : ℝ) :
   have hbase : c ^ 2 - x ^ 2 - y ^ 2 - z ^ 2 = 1 := by linarith
   rw [hbase, one_pow]
 
-/-! ### Group 2: L ↔ R Swap Antisymmetry & Antithetic Unbiasedness -/
+/-! ### Group 2: L ↔ R Swap Antisymmetry, Orthogonal Conjugation Isometry & Empirical Variance -/
 
 theorem clifford_swap_antisymmetry (q : Fin 16) (ε : ℝ) :
     swapBlock16 (swapBlock16 q) = q ∧
@@ -341,7 +341,7 @@ theorem antithetic_strain_isometry_and_variance {d N : ℕ}
     linarith
   exact ⟨hiso, hmean, hvar, hle⟩
 
-/-! ### Group 3: Exact Eisenstein Carry-Closure Laws, Coprime CRT & Serre–Oesterlé -/
+/-! ### Group 3: Eisenstein Finite-Lift Carries, Coprime CRT & Serre–Oesterlé Arithmetic -/
 
 theorem eisenstein_ring_and_norm_mult (x y z : Eis) :
     Eis.add x y = Eis.add y x ∧
@@ -448,7 +448,7 @@ theorem serre_oesterle_f4_genus_certificate (θ : ℝ) :
   · norm_num
   · norm_num
 
-/-! ### Group 4: Barnes–Wall Strain Curvature, Δ₆ Isometry & Variational NSM Principle -/
+/-! ### Group 4: Strain-Curvature Sign, I₃₂ ⊗ H₂ Isometry & Finite-Sum Variational NSM Bound -/
 
 theorem bw_trace_zero_strain_curvature_and_quartic (n : ℕ) (hn : 2 ≤ n) (rhoBarSq G : ℝ) :
     (bwStrainCurvature n rhoBarSq G < 0 ↔ rhoBarSq < bwRhoCritSq n G) ∧

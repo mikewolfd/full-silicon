@@ -41,7 +41,8 @@ PEER_PACKAGE_SPECS: tuple[tuple[str, str, str], ...] = (
     ("rabitqlib", "rabitqlib==0.9.0", "rabitqlib"),
 )
 
-VPACK_CODECS: tuple[str, ...] = ("gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4")
+VPACK_MAXSIM_CODECS: tuple[str, ...] = ("gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4")
+VPACK_CODECS = (*VPACK_MAXSIM_CODECS, "e8q_c4")
 L5_ENCODERS: tuple[str, ...] = ("B2_4x2", "B2_1x1")
 L5_COMPAND_MODES: tuple[str, ...] = ("none", "dg_55_75", "dg_65_75")
 L5_ALPHA_MODES: tuple[str, ...] = ("1a", "4a")
@@ -1099,12 +1100,12 @@ def run_quick_settings_validator(
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import retrieval_index as ri  # noqa: PLC0415
     from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
-    from fast_shared.vpack_compressed import (  # noqa: PLC0415
+    from fast_search.vpack import (  # noqa: PLC0415
         CompressedVPackIndex,
         prepare_queries_cpu,
         quantize_query_4bit_planes_cpu,
     )
-    from fast_shared.vpack_ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
+    from fast_search.ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
 
     host = detect_host_metadata()
     isa = ck.detect_cpu_isa(refresh=False)
@@ -1908,7 +1909,7 @@ def run_quick_settings_validator(
     ms_bitset = ri.pack_allow_bitset(ms_mask, maxsim_docs)
     ms_gt_filt, _ = compute_exact_fp32_maxsim_topk(ms_toks, ms_offs, ms_q, k=k, allow_mask=ms_mask)
 
-    for codec in VPACK_CODECS:
+    for codec in VPACK_MAXSIM_CODECS:
         build_kw_ms: dict[str, Any] = {}
         if codec == "pq4d_c16":
             build_kw_ms["pq_iters"] = 6
@@ -2326,7 +2327,7 @@ def run_quick_settings_validator(
                 )
             )
         else:
-            for codec in VPACK_CODECS:
+            for codec, _, _, _ in base_codecs:
                 v_idx = built_vpack_cpu.get(codec)
                 if v_idx is None:
                     add_cell(ValidationCell(group="metal", name=f"metal/{codec}", status="FAIL", detail="missing base index"))
@@ -2455,6 +2456,58 @@ def run_quick_settings_validator(
                 )
             )
 
+    # ------------------------------------------------------------------
+    # Group 10: Learned-Sparse Inverted Index (FSSP0001 mmap + native parity + SparseRerankFusion)
+    # ------------------------------------------------------------------
+    t0 = time.perf_counter()
+    try:
+        import tempfile
+        from fast_search.sparse import SparseInvertedIndex, SparseRerankFusion, open_sparse_index
+
+        rng_sp = np.random.default_rng(202614)
+        sp_vocab = 256
+        sp_docs = [
+            [(int(t), float(w)) for t, w in zip(rng_sp.choice(sp_vocab, 12, replace=False), rng_sp.uniform(0.1, 3.0, 12))]
+            for _ in range(n_docs)
+        ]
+        sp_idx = SparseInvertedIndex.build(sp_docs, vocab_size=sp_vocab, max_terms_per_doc=32)
+        with tempfile.TemporaryDirectory(prefix="vpack_sparse_val_") as sp_tmp:
+            fssp_p = Path(sp_tmp) / "val.fssp"
+            sp_idx.save(fssp_p)
+            reopened = open_sparse_index(fssp_p, mmap=True)
+            sp_q = [(int(t), float(w)) for t, w in zip(rng_sp.choice(sp_vocab, 8, replace=False), rng_sp.uniform(0.2, 2.5, 8))]
+            nat_ids, nat_sc = reopened.score(sp_q, top_k=k, backend="auto")
+            ref_ids, ref_sc = reopened.score(sp_q, top_k=k, backend="numpy")
+            exact_p = bool(np.array_equal(nat_ids, ref_ids) and np.allclose(nat_sc, ref_sc, atol=1e-5))
+            cand_ids = np.arange(0, n_docs, 2, dtype=np.int32)
+            f_ids, f_sc = reopened.score(sp_q, top_k=k, candidate_ids=cand_ids, fallback_ids=cand_ids)
+            sp_leaked = int(sum(1 for x in f_ids.tolist() if int(x) >= 0 and (int(x) % 2) != 0))
+            reranker = SparseRerankFusion(reopened, lambda qs: [sp_q for _ in qs])
+            rr_ids, rr_sc = reranker.rerank("probe", cand_ids[:20], top_k=min(k, 20))
+            ok_rr = bool(rr_ids.shape[0] == min(k, 20) and np.all(np.isfinite(rr_sc)))
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        add_cell(
+            ValidationCell(
+                group="sparse_index",
+                name="sparse_inverted_index/fssp_mmap_native_rerank",
+                status="PASS" if (exact_p and sp_leaked == 0 and ok_rr) else "FAIL",
+                recall_at_10=1.0 if exact_p else 0.0,
+                elapsed_ms=round(dt_ms, 2),
+                leaked_disallowed=sp_leaked,
+                detail=f"nnz={sp_idx.nnz} exact_native_parity={exact_p} leaked={sp_leaked} rerank_ok={ok_rr}",
+            )
+        )
+    except Exception as exc:
+        add_cell(
+            ValidationCell(
+                group="sparse_index",
+                name="sparse_inverted_index/fssp_mmap_native_rerank",
+                status="FAIL",
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        )
+
     assert_zero_mlx(allow_metal=use_metal)
     elapsed_s = round(time.perf_counter() - t_total_start, 3)
 
@@ -2547,6 +2600,18 @@ def _vpack_cpu_search_with_threads(
     vp_mod: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run CPU `.vpack v3` search with explicit `cpu_backend` & `max_threads` (timing `prepare_queries_cpu`!)."""
+    if fastscan or idx.codec == "e8q_c4":
+        return idx.search_dense(
+            queries,
+            k=k,
+            rerank_top_r=rerank_top_r,
+            use_rerank=rerank_top_r > 0,
+            query_bits=query_bits,
+            use_metal=False,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+
     q2 = np.asarray(queries, dtype=np.float32)
     was_1d = q2.ndim == 1
     if was_1d:
@@ -2560,107 +2625,46 @@ def _vpack_cpu_search_with_threads(
 
     q_rot, q_bits, q_nrm, q_const = vp_mod.prepare_queries_cpu(q_norm, idx.mu_f32, idx._r1_f32, idx._r2_f32)
     codec = str(idx.codec)
-    if fastscan:
-        if codec == "pq4d_c16":
-            cand_ids, cand_sc = ck_mod.pq4d_c16_topk_dense_fastscan(
-                q_rot,
-                q_const,
-                idx.codebook_f32,
-                idx._get_pq4d_fastscan_blocks(),
-                idx.scale_bias_f16,
-                num_vectors=n_vecs,
-                k=eff_r,
-                raw_codes=idx.codes_u32,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-            )
-        elif codec == "gw1b_fwht" and int(query_bits) == 4:
-            q_planes, q_delta = vp_mod.quantize_query_4bit_planes_cpu(q_rot)
-            cand_ids, cand_sc = ck_mod.gw1b_4bq_topk_dense_fast(
-                q_planes,
-                q_delta,
-                q_const,
-                idx.codes_u32,
-                idx.norms_f16,
-                idx.dim,
-                k=eff_r,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-            )
-        elif codec == "gw1b_fwht":
-            cand_ids, cand_sc = ck_mod.gw1b_1bq_topk_dense(
-                q_bits,
-                q_nrm,
-                q_const,
-                idx.codes_u32,
-                idx.norms_f16,
-                idx.dim,
-                k=eff_r,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-            )
-        elif codec == "e8_2b":
-            cand_ids, cand_sc = ck_mod.e8_2b_topk_dense_fastscan(
-                q_rot,
-                q_const,
-                idx.codes_u32,
-                idx.scale_bias_f16,
-                k=eff_r,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-            )
-        else:
-            cand_ids, cand_sc = ck_mod.l5_r4_topk_dense_fastscan(
-                q_rot,
-                q_const,
-                idx.codes_u32,
-                idx.scale_bias_f16,
-                k=eff_r,
-                compand_mode=idx.l5_compand_mode,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-            )
+    if codec == "pq4d_c16":
+        s1 = vp_mod.pq4d_c16_score_dense_cpu(q_rot, q_const, idx.codebook_f32, idx.codes_u32, idx.scale_bias_f16)
+    elif codec == "gw1b_fwht" and int(query_bits) == 4:
+        q_planes, q_delta = vp_mod.quantize_query_4bit_planes_cpu(q_rot)
+        s1 = vp_mod.gw1b_4bq_score_dense_cpu(q_planes, q_delta, q_const, idx.codes_u32, idx.norms_f16, idx.dim)
+    elif codec == "gw1b_fwht":
+        s1 = vp_mod.gw1b_score_dense_cpu(
+            q_bits,
+            q_nrm,
+            q_const,
+            idx.codes_u32,
+            idx.norms_f16,
+            idx.dim,
+            use_fastscan=False,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+    elif codec == "e8_2b":
+        s1 = vp_mod.e8_2b_score_dense_cpu(
+            q_rot, q_const, idx.codes_u32, idx.scale_bias_f16, use_fastscan=False, cpu_backend=cpu_backend, max_threads=max_threads
+        )
     else:
-        if codec == "pq4d_c16":
-            s1 = vp_mod.pq4d_c16_score_dense_cpu(q_rot, q_const, idx.codebook_f32, idx.codes_u32, idx.scale_bias_f16)
-        elif codec == "gw1b_fwht" and int(query_bits) == 4:
-            q_planes, q_delta = vp_mod.quantize_query_4bit_planes_cpu(q_rot)
-            s1 = vp_mod.gw1b_4bq_score_dense_cpu(q_planes, q_delta, q_const, idx.codes_u32, idx.norms_f16, idx.dim)
-        elif codec == "gw1b_fwht":
-            s1 = vp_mod.gw1b_score_dense_cpu(
-                q_bits,
-                q_nrm,
-                q_const,
-                idx.codes_u32,
-                idx.norms_f16,
-                idx.dim,
-                use_fastscan=False,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-            )
-        elif codec == "e8_2b":
-            s1 = vp_mod.e8_2b_score_dense_cpu(
-                q_rot, q_const, idx.codes_u32, idx.scale_bias_f16, use_fastscan=False, cpu_backend=cpu_backend, max_threads=max_threads
-            )
-        else:
-            s1 = vp_mod.l5_r4_score_dense_cpu(
-                q_rot,
-                q_const,
-                idx.codes_u32,
-                idx.scale_bias_f16,
-                compand_mode=idx.l5_compand_mode,
-                use_fastscan=False,
-                cpu_backend=cpu_backend,
-                max_threads=max_threads,
-            )
-        cand_ids = np.empty((q_n, eff_r), dtype=np.int32)
-        cand_sc = np.empty((q_n, eff_r), dtype=np.float32)
-        for qi in range(q_n):
-            row = s1[qi]
-            part = np.argpartition(-row, eff_r - 1)[:eff_r].astype(np.int32) if eff_r < n_vecs else np.arange(n_vecs, dtype=np.int32)
-            order = np.lexsort((part, -row[part]))[:eff_r]
-            cand_ids[qi] = part[order]
-            cand_sc[qi] = row[part[order]]
+        s1 = vp_mod.l5_r4_score_dense_cpu(
+            q_rot,
+            q_const,
+            idx.codes_u32,
+            idx.scale_bias_f16,
+            compand_mode=idx.l5_compand_mode,
+            use_fastscan=False,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+    cand_ids = np.empty((q_n, eff_r), dtype=np.int32)
+    cand_sc = np.empty((q_n, eff_r), dtype=np.float32)
+    for qi in range(q_n):
+        row = s1[qi]
+        part = np.argpartition(-row, eff_r - 1)[:eff_r].astype(np.int32) if eff_r < n_vecs else np.arange(n_vecs, dtype=np.int32)
+        order = np.lexsort((part, -row[part]))[:eff_r]
+        cand_ids[qi] = part[order]
+        cand_sc[qi] = row[part[order]]
 
     if rr_store is None:
         out_i = np.full((q_n, int(k)), -1, dtype=np.int32)
@@ -2671,19 +2675,14 @@ def _vpack_cpu_search_with_threads(
             out_s[:, :take] = cand_sc[:, :take]
         return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
-    out_i = np.full((q_n, int(k)), -1, dtype=np.int32)
-    out_s = np.full((q_n, int(k)), -1e30, dtype=np.float32)
-    for qi in range(q_n):
-        cids = cand_ids[qi, :eff_r]
-        cids = cids[cids >= 0]
-        if cids.size == 0:
-            continue
-        q_f16 = q_norm[qi].astype(np.float16).astype(np.float32)
-        rsc = (rr_store[cids].astype(np.float32) @ q_f16).astype(np.float32)
-        take = min(eff_k, int(cids.size))
-        order = np.lexsort((cids, -rsc))[:take]
-        out_i[qi, :take] = cids[order]
-        out_s[qi, :take] = rsc[order]
+    out_i, out_s = ck_mod.rerank_dense_fp16_candidates_fast(
+        q_norm.astype(np.float16).astype(np.float32),
+        rr_store,
+        cand_ids[:, :eff_r],
+        k=int(k),
+        cpu_backend=cpu_backend,
+        max_threads=max_threads,
+    )
     return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 
@@ -2710,8 +2709,8 @@ def run_vpack_benchmarks(
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import retrieval_index as ri  # noqa: PLC0415
     from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
-    from fast_shared.vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
-    from fast_shared.vpack_ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
+    from fast_search.vpack import CompressedVPackIndex  # noqa: PLC0415
+    from fast_search.ivf import IVFMaxSimIndex, IVFPQ4DIndex  # noqa: PLC0415
 
     host = detect_host_metadata()
     eff_threads = int(threads) if int(threads) > 0 else default_matched_threads(host)
@@ -3010,19 +3009,16 @@ def run_vpack_benchmarks(
                     )
 
                 if use_metal and vp_mod.metal_available():
-                    # Zero-copy Stage-1-only view so Metal R=0 skips FP16 rerank, matching CPU R=0 semantics
-                    v_idx_metal_s1 = dataclasses.replace(v_idx, rerank_fp16=None)
                     for r_val in [r for r in rerank_depths if r in (0, 50, 100)]:
                         cfg_m = f"{codec}{l5_tag}{qb_tag}/metal/R={r_val}"
-                        obj_m = v_idx_metal_s1 if r_val == 0 else v_idx
                         tot_b_m = sb if r_val == 0 else tb
                         eval_dense_arm(
                             engine="vpack",
                             config=cfg_m,
                             device="metal",
                             backend="metal",
-                            search_batch_fn=lambda qv, obj=obj_m, qbits=qb, rr=r_val: obj.search_dense(
-                                qv, k=k, rerank_top_r=rr, use_metal=True, query_bits=qbits
+                            search_batch_fn=lambda qv, obj=v_idx, qbits=qb, rr=r_val: obj.search_dense(
+                                qv, k=k, rerank_top_r=rr, use_rerank=rr > 0, use_metal=True, query_bits=qbits
                             )[0],
                             bytes_scanned=sb,
                             total_bytes=tot_b_m,
@@ -3040,7 +3036,6 @@ def run_vpack_benchmarks(
                             eval_gt=None if slice_n == n_docs else gt_use,
                             eval_n_docs=slice_n,
                         )
-                    del v_idx_metal_s1
             del v_idx
 
     # 4. IVFPQ4DIndex sweeps
@@ -4264,7 +4259,21 @@ def _build_and_eval_rabitqlib_arms(
             sym = sym_cls(dim, max_degree=32, ef_construction=64 if preset == "smoke" else 128, metric="ip", seed=42)
             sym.add(corpus, num_threads=threads)
             b_s = time.perf_counter() - t0
-            sym_b = float((dim // 2) + 32 * 4 + 16)
+            # Measure actual serialized footprint via .save() when supported;
+            # SymqgIndex inlines 32 quantized neighbor blocks + raw FP32 vectors (~8,576 B/vec at D=1024).
+            sym_b = float(dim * 4 + 32 * (dim // 8) + 32 * 4 + 16)
+            save_fn = getattr(sym, "save", None)
+            if callable(save_fn):
+                import tempfile
+
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".symqg") as tf:
+                        save_fn(tf.name)
+                        measured_bytes = Path(tf.name).stat().st_size
+                        if measured_bytes > 0:
+                            sym_b = float(measured_bytes) / float(max(1, n_docs))
+                except Exception:
+                    pass
             for ef in (32, 64, 128) if preset == "smoke" else (16, 32, 64, 128, 256):
 
                 def _search_sym(qv: np.ndarray, _obj: Any = sym, _ef: int = ef) -> np.ndarray:
@@ -5055,8 +5064,8 @@ def build_local_vpack_arm(
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import retrieval_index as ri  # noqa: PLC0415
     from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
-    from fast_shared.vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
-    from fast_shared.vpack_ivf import IVFPQ4DIndex  # noqa: PLC0415
+    from fast_search.vpack import CompressedVPackIndex  # noqa: PLC0415
+    from fast_search.ivf import IVFPQ4DIndex  # noqa: PLC0415
 
     eff_threads = int(threads) if int(threads) > 0 else default_matched_threads()
     eff_be = ck.resolve_cpu_backend(parsed["backend"])  # type: ignore[arg-type]

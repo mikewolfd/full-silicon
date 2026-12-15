@@ -7,14 +7,17 @@
       uniqueness & norm-40 obstruction, (R_32, R_48) table moment closure & B_H harmonic
       invariant collapse, and truncated q-series identities in M_{32}^+(Gamma_0(2)) &
       M_{32}^{(3,+)}(Gamma_0(3)).
-    - Group 2 (Theorem 3): Sound 128-bit outward-rounded integer interval engine,
-      Bernstein/Prékopa–Leindler calculus, unconditional probability-space Dawson–Sankoff /
-      Chung–Erdős / 2-variable Boros–Prékopa bounds, and zero-MC lower bounds for
-      BW_64 (>= 0.062240544 > 0.0621605935 > G_CS(64)), BW_128 (unconditional monotone
-      >= 0.060495 > 0.0604521865 > G_Liu(128) > 0.0604154013 > G(B_128), Prékopa–Leindler
-      >= 0.060579, plus volume-scaling lemma), unbundled 64D sub-Poisson all-shell E_1 < 1
-      bounds, N_64^(2) (>= 0.061763 > 0.0617619195 > G_Liu(64)), and Ne_64 (>= 0.061689 >
-      0.0616859929 > G(B_64)), with G(B_64) & G(B_128) formally anchored to `unitBallVolEven`.
+    - Group 2 (Theorems 3(a)–(c) and 7(c)): Sound 128-bit outward-rounded integer interval engine,
+      unconditional Bernstein/log-concavity calculus (`PrekopaLogConcave`), unconditional
+      probability-space Dawson–Sankoff / Chung–Erdős / 2-variable Boros–Prékopa bounds, and
+      `PrekopaLogConcave`-free zero-MC lower bounds (over abstract `VoronoiCDFModel`/shell
+      predicates) for BW_64 (>= 0.062240544 > 0.0617619195 > G_Liu(64)),
+      BW_128 (monotone >= 0.060495 beating both G_Liu(128) < 0.0604521865 and
+      G(B_128) < 0.0604154013 < 0.0604521865, `PrekopaLogConcave`-free log-concave >= 0.060579,
+      plus volume-scaling lemma), unbundled 64D sub-Poisson all-shell E_1 < 1 bounds,
+      N_64^(2) (>= 0.061763 > 0.0617619195 > G_Liu(64)), and
+      Ne_64 (>= 0.061689 > 0.0616859929 > G(B_64)), with G(B_64) & G(B_128) formally
+      anchored to `unitBallVolEven`.
     - Group 3 (Theorem 4): 64D algebraic landscape certificates — universal BW tower det,
       64/64 BW_64 generator columns in Lambda_6, Z_4-Preparata Hensel lift & Minkowski
       collapse witness 32 -> 8, exhaustive eBCH[64,51,6]^perp (2^13), K_6 (4^6), and
@@ -150,6 +153,7 @@ theorem sphereCapI_bernstein_and_p2_calculus :
         (p2MarginalDeriv m (Real.sqrt (1 - cosA ^ 2) / cosA) cosA ξ) ξ) ∧
     (∀ (m : ℕ), 1 ≤ m → ∀ {cosA : ℝ}, 0 < cosA → cosA < 1 →
       AntitoneOn (p2Marginal m (Real.sqrt (1 - cosA ^ 2) / cosA)) (Set.Icc (0 : ℝ) cosA)) ∧
+    (∀ (m : ℕ) (cosTh : ℝ), PrekopaLogConcave m cosTh) ∧
     (∀ {f : ℝ → ℝ} {a b f' : ℝ}, a < b → ContinuousOn f (Set.Icc a b) →
       (∀ x ∈ Set.Ico a b, 0 < f x) →
       ConcaveOn ℝ (Set.Ico a b) (fun x => Real.log (f x)) →
@@ -186,9 +190,7 @@ theorem bw64_zero_mc_lb_062240544
     (hSpec : HasMinimalShellSpectrum 32 M 9694080 (Real.sqrt (Real.sqrt 2))
       [((1 / 2 : ℚ), 5208), ((1 / 4 : ℚ), 666624), ((1 / 8 : ℚ), 2 ^ 21),
        ((0 : ℚ), 4156110),
-       ((-(1 / 8) : ℚ), 2 ^ 21), ((-(1 / 4) : ℚ), 666624), ((-(1 / 2) : ℚ), 5208)])
-    (hLC : ∀ c ∈ ([1 / 2, 1 / 4, 1 / 8, 0, -(1 / 8), -(1 / 4), -(1 / 2)] : List ℝ),
-      PrekopaLogConcave 30 c) :
+       ((-(1 / 8) : ℚ), 2 ^ 21), ((-(1 / 4) : ℚ), 666624), ((-(1 / 2) : ℚ), 5208)]) :
     (62240544 / 1000000000 : ℝ) ≤ M.G ∧
     (∃ g, IsLiuBoundEven 32 g) ∧
     (∀ g, IsLiuBoundEven 32 g → g < (617619195 / 10000000000 : ℝ)) ∧
@@ -208,9 +210,7 @@ theorem bw128_zero_mc_lb_and_vol_scaling_lemma
       (∀ g, IsLiuBoundEven 64 g → g < (604521865 / 10000000000 : ℝ)) ∧
       (604154013 / 10000000000 : ℝ) < (604521865 / 10000000000 : ℝ) ∧
       (604521865 / 10000000000 : ℝ) < (60495 / 1000000 : ℝ)) ∧
-    ((∀ c ∈ ([1 / 2, 1 / 4, 1 / 8, 0, -(1 / 8), -(1 / 4), -(1 / 2)] : List ℝ),
-      PrekopaLogConcave 62 c) →
-      (60579 / 1000000 : ℝ) ≤ M.G) ∧
+    ((60579 / 1000000 : ℝ) ≤ M.G) ∧
     (∀ (n : ℕ), 2 ≤ n → ∀ (ε : ℝ), 0 ≤ ε → ε ≤ 1 / 4 →
       (1 - ε) ^ (-(2 : ℝ) / (n : ℝ)) - 1 ≤ (3 / (n : ℝ)) * ε) := by sorry
 
@@ -233,10 +233,7 @@ theorem n64_2modular_zero_mc_beats_gliu64
     (M_n64 : VoronoiCDFModel 32)
     (hN64 : HasMinimalShellDesignBound 32 M_n64 310210560
       (Real.sqrt ((5 / 2 : ℝ) / Real.sqrt 2))
-      [(1 / 10 : ℚ), 2 / 10, 3 / 10, 4 / 10, 5 / 10] N64DesignConstraint)
-    (hLC : ∀ c ∈ ([0, 1 / 10, -(1 / 10), 2 / 10, -(2 / 10), 3 / 10, -(3 / 10),
-                    4 / 10, -(4 / 10), 5 / 10, -(5 / 10)] : List ℝ),
-      PrekopaLogConcave 30 c) :
+      [(1 / 10 : ℚ), 2 / 10, 3 / 10, 4 / 10, 5 / 10] N64DesignConstraint) :
     (61763 / 1000000 : ℝ) ≤ M_n64.G ∧
     (∃ g, IsLiuBoundEven 32 g) ∧
     (∀ g, IsLiuBoundEven 32 g → g < (617619195 / 10000000000 : ℝ)) ∧
@@ -246,10 +243,7 @@ theorem ne64_3modular_zero_mc_beats_gb64
     (M_ne64 : VoronoiCDFModel 32)
     (hNe64 : HasMinimalShellDesignBound 32 M_ne64 138458880
       (Real.sqrt (Real.sqrt 3))
-      [(1 / 12 : ℚ), 2 / 12, 3 / 12, 4 / 12, 5 / 12, 6 / 12] Ne64DesignConstraint)
-    (hLC : ∀ c ∈ ([0, 1 / 12, -(1 / 12), 2 / 12, -(2 / 12), 3 / 12, -(3 / 12),
-                    4 / 12, -(4 / 12), 5 / 12, -(5 / 12), 6 / 12, -(6 / 12)] : List ℝ),
-      PrekopaLogConcave 30 c) :
+      [(1 / 12 : ℚ), 2 / 12, 3 / 12, 4 / 12, 5 / 12, 6 / 12] Ne64DesignConstraint) :
     (61689 / 1000000 : ℝ) ≤ M_ne64.G ∧
     (∀ t : ℝ, 0 ≤ t → unitBallVolEven 32 * t ^ 32 = 1 →
       t / 66 < (616859929 / 10000000000 : ℝ)) ∧

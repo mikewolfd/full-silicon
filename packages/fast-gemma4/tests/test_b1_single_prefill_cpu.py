@@ -477,18 +477,18 @@ def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     assert gc_calls == 3
     assert clear_calls == 5
 
-    # 7. B > 1 -> always triggers GC!
+    # 7. Steady-state B > 1 -> skips per-wave GC under low pressure (fs-mwb1)
     eng.generate_batch(["short", "short"], max_tokens=16, temperature=0.0, speculative=False)
-    assert gc_calls == 4
+    assert gc_calls == 3
 
     # 8. Periodic B=1 GC cadence reclaims cycles every `_b1_gc_period` steady-state waves
     eng._b1_gc_period = 3
     eng._b1_gc_skip_count = 0
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 4
+    assert gc_calls == 3
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 5
+    assert gc_calls == 4
 
     # 8b. P2-5: When `clear_mlx_on_small_batch=False`, `cache_bytes` is refreshed AFTER `gc.collect()`!
     # Simulate GC freeing cyclic MLX refs so cache jumps 32 MiB -> 420 MiB (> 384 MiB metal_watermark).
@@ -506,7 +506,7 @@ def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     eng._maybe_reclaim_wave_memory(
         batch_w=1, n_docs=1, cap_full=256, prompt_tokens=128, clear_mlx_on_small_batch=False
     )
-    assert gc_calls == 6
+    assert gc_calls == 5
     assert clear_calls == before_clear_gc_refresh + 1
     monkeypatch.setattr(gc, "collect", _fake_gc)
     fake_cache_bytes[0] = 32 << 20
@@ -526,5 +526,5 @@ def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     eng._gate_b1_wave_gc = False
     before_clear = clear_calls
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 7
+    assert gc_calls == 6
     assert clear_calls == before_clear + 1

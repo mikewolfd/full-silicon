@@ -100,6 +100,7 @@ def test_transient_bf16_defaults_contract_cpu(monkeypatch: pytest.MonkeyPatch) -
         assert c_roll.layers[li]._transient_bf16_prefill is False
         assert int(c_roll.layers[li].pooled_keys.nbytes) == 0
 
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="rb2_112_32b") as eng:
         assert eng.indexer_transient_bf16_prefill is True
         c_eng = eng._make_b1_cache(128)
@@ -853,6 +854,7 @@ def test_rolling_prefill_window_b1_releases_transient_pooled_bf16_cpu(
         load_mtp=False,
         prefill_chunk_size=6,
         indexer_mode="rb2_112_32b",
+        indexer_transient_bf16_prefill=True,
         prefix_cache_mb=0,
     ) as eng:
         sched = FastQwen4RollingEngine(eng, b_slots=1)
@@ -1174,6 +1176,7 @@ def test_qsa_indexer_auto_8k_promotion_boundaries_cpu(
     model, tok = _tiny_qwen4_model(num_qsa_layers=2)
     qsa_indices = [i for i, l in enumerate(model.layers) if not l.is_linear]
 
+    monkeypatch.setattr("fast_qwen4.engine.host_phys_memory_bytes", lambda **_kw: 48 << 30)
     with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False) as eng:
         assert eng.indexer_mode == "auto"
         assert eng.indexer_transient_bf16_prefill is True

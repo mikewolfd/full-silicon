@@ -35,6 +35,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import ctypes
 from dataclasses import dataclass
 import fcntl
+import gc
+import importlib
 import math
 import os
 from pathlib import Path
@@ -57,6 +59,8 @@ MemoryPressureLevel = Literal["normal", "warning", "critical", "unknown"]
 ThrottleTier = Literal["none", "mild", "warn", "critical"]
 
 WIRED_MEMORY_CEILING_FRACTION: float = 0.80
+_DECIMAL_GB: int = 1_000_000_000
+_BINARY_GIB: int = 1 << 30
 MIN_SHARED_PREFIX_TOKENS: int = 32
 MASK_NEG_VAL_FP16: float = -65504.0
 DEFAULT_MLX_CACHE_LIMIT_MB: int = 256
@@ -1510,6 +1514,63 @@ def _resolve_host_profile(
     )
 
 
+def shadow_codec_choice(
+    verdict: Mapping[str, Any], *, optimization: str, bucket_gb: int, live_limit_bytes: int,
+    workload_hash: str, policy_hash: str, host: Mapping[str, str], supported_backends: Iterable[str],
+    available_configs: Iterable[str], snapshot_fingerprint: str, manifest_hash: str, profile: str = "offline",
+    loaded_config: str | None = None, active_requests: int = 0,
+) -> dict[str, Any]:
+    """Preview a strictly validated decision without changing any engine or admitting a request.
+
+    The caller supplies the tighter live cap after applying the existing governor.
+    History remains unchanged when pressure rises. An alternate pack requires a new engine.
+    """
+    import hashlib
+    import json
+
+    if optimization not in ("speed", "memory") or bucket_gb not in (8, 16, 24, 36, 48):
+        raise ValueError("invalid optimization or budget bucket")
+    result = {"optimization": optimization, "bucket_gb": bucket_gb, "selected": None,
+              "reason": "unqualified", "deployment_approved": False}
+    ranking = verdict.get("ranking")
+    if (verdict.get("status") != "PASS" or not isinstance(ranking, Mapping)
+            or ranking.get("version") != 1 or ranking.get("execution_version") != 5
+            or ranking.get("status") != "PASS"
+            or not ranking.get("evidence_id") or verdict.get("scope") != "offline_comparison"):
+        return result
+    digest = hashlib.sha256(json.dumps(ranking, sort_keys=True, separators=(",", ":"),
+                                       allow_nan=False).encode()).hexdigest()
+    if digest != verdict.get("ranking_hash"):
+        return {**result, "reason": "invalidate_table"}
+    result["evidence_id"] = ranking["evidence_id"]
+    if (not manifest_hash or ranking.get("manifest_hash") != manifest_hash
+            or ranking.get("workload_hash") != workload_hash or ranking.get("policy_hash") != policy_hash
+            or profile != "offline" or ranking.get("profile") != profile
+            or not snapshot_fingerprint or snapshot_fingerprint != ranking.get("snapshot_fingerprint")
+            or any(not host.get(k) or host[k] != ranking["execution_host"].get(k)
+                   for k in ("chip", "macos_ver", "mlx_ver", "machine"))):
+        return {**result, "reason": "incompatible_evidence"}
+    matching = [row for row in ranking["decisions"]
+                if row["bucket_gb"] == bucket_gb and row["optimization"] == optimization]
+    if len(matching) != 1 or matching[0]["status"] != "PASS":
+        return result
+    decision = matching[0]
+    arm = decision["winner"]
+    if not arm or arm not in decision["eligible"]:
+        return result
+    fit = ranking["fits"][arm]
+    if not set(ranking["backends"][arm]).issubset(supported_backends):
+        return {**result, "reason": "unsupported_backend"}
+    if fit["config_hash"] not in available_configs:
+        return {**result, "reason": "missing_weights"}
+    if (not isinstance(live_limit_bytes, int) or isinstance(live_limit_bytes, bool)
+            or fit["peak_bytes"] > min(live_limit_bytes, decision["cap_bytes"])):
+        return {**result, "reason": "live_limit"}
+    if loaded_config is not None and fit["config_hash"] != loaded_config:
+        return {**result, "reason": "drain_before_reload" if active_requests else "reload_required"}
+    return {**result, "selected": arm, "config_hash": fit["config_hash"], "reason": decision["basis"]}
+
+
 class DynamicSiliconPolicy:
     """Unified per-host + per-call Apple Silicon runtime execution policy.
 
@@ -2290,6 +2351,7 @@ class HostMemorySnapshot:
     uma_fraction: float
     host_headroom_fraction: float
     source: str
+    wired_bytes: int | None = None
 
     @property
     def host_mem_gb(self) -> float:
@@ -2326,6 +2388,48 @@ class MemoryAdaptation:
     reason: str
 
 
+def _validate_optional_target_bucket_gb(target_bucket_gb: int | float | None) -> float | None:
+    """Validate an optional decimal GB bucket target (e.g. ``8``, ``16``, ``24``, ``36``, ``48``)."""
+    if target_bucket_gb is None:
+        return None
+    if isinstance(target_bucket_gb, (bool, np.bool_)) or not isinstance(
+        target_bucket_gb, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
+    val = float(target_bucket_gb)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
+    scaled = val * _DECIMAL_GB
+    if not math.isfinite(scaled) or round(scaled) < 1:
+        raise ValueError(f"target_bucket_gb must be a finite positive number or None, got {target_bucket_gb!r}")
+    return val
+
+
+def _decimal_bucket_bytes(host_mem_bytes: int) -> int:
+    """Map binary-GiB ``hw.memsize`` values (e.g. ``16 << 30``) to conservative decimal GB bytes (``16e9``).
+
+    Already-decimal synthetic byte counts (e.g. ``16_000_000_000``) are preserved verbatim.
+    """
+    hb = max(0, int(host_mem_bytes))
+    if hb <= 0:
+        return 0
+    nearest_gib = round(hb / float(_BINARY_GIB))
+    if nearest_gib >= 1 and abs(hb - nearest_gib * _BINARY_GIB) < (_BINARY_GIB // 100):
+        return int(nearest_gib) * _DECIMAL_GB
+    return hb
+
+
+def _resolve_decimal_cap_basis_bytes(host_mem_bytes: int, target_bucket_gb: float | None) -> int:
+    """Return the decimal-GB basis in bytes bounded by both host RAM and optional ``target_bucket_gb``."""
+    host_dec = _decimal_bucket_bytes(host_mem_bytes)
+    if target_bucket_gb is None:
+        return host_dec
+    target_dec = int(round(float(target_bucket_gb) * _DECIMAL_GB))
+    if target_dec <= 0:
+        return host_dec
+    return min(host_dec, target_dec) if host_dec > 0 else target_dec
+
+
 def estimate_host_memory_bytes(
     *,
     free_pages: int,
@@ -2336,9 +2440,15 @@ def estimate_host_memory_bytes(
     compressor_pages: int,
     compressed_pages: int,
     page_size_bytes: int,
+    incompressible_pages: int = 0,
     enable_compression_credit: bool = True,
 ) -> tuple[int, int, int]:
-    """Compute `(available_bytes, healthy_bytes, compression_credit_bytes)` from Mach VM page counts."""
+    """Compute `(available_bytes, healthy_bytes, compression_credit_bytes)` from Mach VM page counts.
+
+    Never fabricates a 50% compression credit when ``compressor_pages == 0`` (no observed
+    compressor savings) and excludes ``incompressible_pages`` (e.g. resident quantized MLX weights)
+    from anonymous-page compression credit.
+    """
     ps = int(page_size_bytes)
     free_p = max(0, int(free_pages))
     spec_p = max(0, int(speculative_pages))
@@ -2348,13 +2458,13 @@ def estimate_host_memory_bytes(
     reclaimable_pages = (free_p - spec_p) + max(0, int(external_pages)) + max(0, int(purgeable_pages))
     credit_pages = 0
     if enable_compression_credit:
-        anon_p = max(0, int(internal_pages))
+        anon_p = max(0, int(internal_pages) - max(0, int(incompressible_pages)))
         comp_occ = max(0, int(compressor_pages))
         comp_stored = max(0, int(compressed_pages))
-        if comp_occ == 0 or (comp_stored // 2) >= comp_occ:
-            credit_pages = anon_p // 2
-        elif comp_stored <= comp_occ:
+        if anon_p <= 0 or comp_occ == 0 or comp_stored <= comp_occ:
             credit_pages = 0
+        elif (comp_stored // 2) >= comp_occ:
+            credit_pages = anon_p // 2
         else:
             credit_pages = max(0, anon_p - (anon_p * comp_occ) // comp_stored)
 
@@ -2471,6 +2581,7 @@ def sample_host_memory() -> HostMemorySnapshot:
     else:
         pressure_level = "unknown"
 
+    incompressible_p = (phys_footprint_bytes + page_size - 1) // page_size if phys_footprint_bytes > 0 else 0
     available_bytes, healthy_bytes, credit_bytes = estimate_host_memory_bytes(
         free_pages=free_p,
         speculative_pages=speculative_p,
@@ -2480,6 +2591,7 @@ def sample_host_memory() -> HostMemorySnapshot:
         compressor_pages=compressor_p,
         compressed_pages=compressed_p,
         page_size_bytes=page_size,
+        incompressible_pages=incompressible_p,
         enable_compression_credit=(pressure_level != "critical"),
     )
     uma_frac = (
@@ -2516,6 +2628,9 @@ def sample_host_memory() -> HostMemorySnapshot:
         uma_fraction=uma_frac,
         host_headroom_fraction=headroom_frac,
         source="mach_host_statistics64" if (vm_kr == 0 and task_kr == 0) else "mach_partial",
+        # vm_statistics64.wire_count is the fourth natural_t. Preserve failed samples.
+        wired_bytes=(struct.unpack_from("<I", vm_raw, 12)[0] * page_size
+                     if vm_kr == 0 and page_kr == 0 and vm_cnt.value >= 4 else None),
     )
 
 
@@ -2525,16 +2640,24 @@ def compute_memory_adaptation(
     base_cache_limit_mb: int = DEFAULT_MLX_CACHE_LIMIT_MB,
     min_b_slots: int = 1,
     uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
+    target_bucket_gb: int | float | None = None,
     snapshot: HostMemorySnapshot | None = None,
 ) -> MemoryAdaptation:
-    """Compute stepped slot/cache limits from live or injected host memory pressure."""
+    """Compute stepped slot/cache limits from live or injected host memory pressure.
+
+    Evaluates ``phys_footprint_bytes`` against conservative decimal-GB bucket thresholds
+    (``bucket_gb * 1_000_000_000``) rather than binary GiB ``hw.memsize`` so 16/24/36/48 GB
+    caps do not overshoot by +7.37%.
+    """
     b0 = max(1, int(base_b_slots))
     min_b = max(1, min(b0, int(min_b_slots)))
     c0 = max(0, int(base_cache_limit_mb))
     ceil_frac = max(0.25, min(0.95, float(uma_ceiling_fraction)))
+    eff_target_gb = _validate_optional_target_bucket_gb(target_bucket_gb)
     snap = snapshot if snapshot is not None else sample_host_memory()
+    cap_basis_bytes = _resolve_decimal_cap_basis_bytes(snap.host_mem_bytes, eff_target_gb)
 
-    if snap.host_mem_bytes <= 0 and snap.pressure_level == "unknown":
+    if cap_basis_bytes <= 0 and snap.pressure_level == "unknown":
         return MemoryAdaptation(
             b_slots=b0,
             cache_limit_mb=c0,
@@ -2546,14 +2669,39 @@ def compute_memory_adaptation(
             reason="unavailable_fallback",
         )
 
+    eff_uma_frac = float(snap.uma_fraction)
+    phys_b = max(0, int(snap.phys_footprint_bytes))
+    if cap_basis_bytes > 0 and phys_b > 0:
+        eff_uma_frac = max(eff_uma_frac, float(phys_b) / float(cap_basis_bytes))
+
     uma_warn = max(0.60, ceil_frac - 0.08)
     uma_mild = max(0.50, ceil_frac - 0.15)
-    crit_headroom_bytes = max(512 << 20, min(2 << 30, int(0.06 * snap.host_mem_bytes))) if snap.host_mem_bytes > 0 else (512 << 20)
-    warn_headroom_bytes = max(1536 << 20, min(3 << 30, int(0.10 * snap.host_mem_bytes))) if snap.host_mem_bytes > 0 else (1536 << 20)
+    ceil_bps = round(ceil_frac * 10_000)
+    warn_bps = round(uma_warn * 10_000)
+    mild_bps = round(uma_mild * 10_000)
+    at_ceil = eff_uma_frac >= ceil_frac or (
+        cap_basis_bytes > 0 and phys_b >= (cap_basis_bytes * ceil_bps) // 10_000
+    )
+    at_warn = eff_uma_frac >= uma_warn or (
+        cap_basis_bytes > 0 and phys_b >= (cap_basis_bytes * warn_bps) // 10_000
+    )
+    at_mild = eff_uma_frac >= uma_mild or (
+        cap_basis_bytes > 0 and phys_b >= (cap_basis_bytes * mild_bps) // 10_000
+    )
+    crit_headroom_bytes = (
+        max(512 << 20, min(2 * _DECIMAL_GB, int(0.06 * cap_basis_bytes)))
+        if cap_basis_bytes > 0
+        else (512 << 20)
+    )
+    warn_headroom_bytes = (
+        max(1536 << 20, min(3 * _DECIMAL_GB, int(0.10 * cap_basis_bytes)))
+        if cap_basis_bytes > 0
+        else (1536 << 20)
+    )
 
     if (
         snap.pressure_level == "critical"
-        or snap.uma_fraction >= ceil_frac
+        or at_ceil
         or (snap.host_mem_bytes > 0 and snap.available_bytes < crit_headroom_bytes)
     ):
         return MemoryAdaptation(
@@ -2561,23 +2709,23 @@ def compute_memory_adaptation(
             cache_limit_mb=min(c0, 64),
             should_clear_cache=True,
             throttle_tier="critical",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="critical_pressure_or_uma_ceiling",
         )
 
     if (
-        snap.uma_fraction >= uma_warn
+        at_warn
         or (snap.host_mem_bytes > 0 and snap.healthy_bytes < warn_headroom_bytes)
-        or (snap.pressure_level == "warning" and snap.uma_fraction >= 0.25)
+        or (snap.pressure_level == "warning" and eff_uma_frac >= 0.25)
     ):
         return MemoryAdaptation(
             b_slots=max(min_b, min(b0, max(1, b0 // 2))),
             cache_limit_mb=min(c0, 128),
             should_clear_cache=True,
             throttle_tier="warn",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="warning_pressure_or_low_healthy_headroom",
@@ -2589,7 +2737,7 @@ def compute_memory_adaptation(
             cache_limit_mb=min(c0, 128),
             should_clear_cache=True,
             throttle_tier="mild",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="os_warning_trim_cache_preserve_slots",
@@ -2600,13 +2748,13 @@ def compute_memory_adaptation(
         and snap.file_backed_bytes <= int(snap.file_cache_minimum_bytes * 1.10)
         and snap.host_headroom_fraction < 0.25
     )
-    if snap.uma_fraction >= uma_mild or filecache_tight:
+    if at_mild or filecache_tight:
         return MemoryAdaptation(
             b_slots=max(min_b, min(b0, max(1, (b0 * 3) // 4))),
             cache_limit_mb=min(c0, max(128, c0 // 2)) if c0 > 0 else 0,
             should_clear_cache=False,
             throttle_tier="mild",
-            uma_fraction=float(snap.uma_fraction),
+            uma_fraction=eff_uma_frac,
             headroom_fraction=float(snap.host_headroom_fraction),
             pressure_level=snap.pressure_level,
             reason="approaching_uma_or_filecache_min",
@@ -2617,7 +2765,7 @@ def compute_memory_adaptation(
         cache_limit_mb=c0,
         should_clear_cache=False,
         throttle_tier="none",
-        uma_fraction=float(snap.uma_fraction),
+        uma_fraction=eff_uma_frac,
         headroom_fraction=float(snap.host_headroom_fraction),
         pressure_level=snap.pressure_level,
         reason="healthy",
@@ -2764,6 +2912,7 @@ class LiveMemoryGovernor:
         self,
         *,
         uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
+        target_bucket_gb: int | float | None = None,
         min_b_slots: int = 1,
         poll_interval_sec: float = 0.25,
         clean_polls_to_relax: int = 2,
@@ -2771,6 +2920,7 @@ class LiveMemoryGovernor:
         shed_callbacks: Sequence[Any] = (),
     ) -> None:
         self.uma_ceiling_fraction = float(uma_ceiling_fraction)
+        self.target_bucket_gb: float | None = _validate_optional_target_bucket_gb(target_bucket_gb)
         self.min_b_slots = max(1, int(min_b_slots))
         self.poll_interval_sec = max(0.0, float(poll_interval_sec))
         self.clean_polls_to_relax = max(1, int(clean_polls_to_relax))
@@ -2778,10 +2928,13 @@ class LiveMemoryGovernor:
         self._lock = threading.Lock()
         self._last_poll_mono: float = -1e9
         self._last_snapshot: HostMemorySnapshot | None = None
+        self._last_target_bucket_gb: float | None = self.target_bucket_gb
         self._active_tier: ThrottleTier = "none"
         self._last_adaptation: MemoryAdaptation | None = None
         self._clean_streak: int = 0
         self._last_applied_cache_mb: int | None = None
+        self._last_cache_preserved_external: bool = False
+        self._cache_ceiling_mb: int | None = None
         self._last_applied_tier: ThrottleTier = "none"
         self._last_shed_mono: float = -1e9
         self._last_clear_mono: float = -1e9
@@ -2816,7 +2969,13 @@ class LiveMemoryGovernor:
         with self._lock:
             self._shed_callbacks = [c for c in self._shed_callbacks if c is not cb]
 
-    def _apply_mlx_limits(self, adaptation: MemoryAdaptation, *, now: float | None = None) -> None:
+    def _apply_mlx_limits(
+        self,
+        adaptation: MemoryAdaptation,
+        *,
+        now: float | None = None,
+        never_raise_existing: bool | None = None,
+    ) -> int | None:
         now_mono = time.monotonic() if now is None else float(now)
         is_hysteresis_hold = adaptation.reason.startswith("hysteresis_hold:")
         do_check_wired = False
@@ -2827,10 +2986,27 @@ class LiveMemoryGovernor:
                 do_check_wired = True
                 if self._last_snapshot is not None and int(self._last_snapshot.host_mem_bytes) > 0:
                     snap_host_bytes = int(self._last_snapshot.host_mem_bytes)
-            changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb
+            prev_applied_cache = self._last_applied_cache_mb
+            changed_cache = prev_applied_cache != adaptation.cache_limit_mb
             prev_sev = _TIER_SEVERITY[self._last_applied_tier]
             cur_sev = _TIER_SEVERITY[adaptation.throttle_tier]
             escalated = cur_sev > prev_sev
+            relaxing_cache = (
+                cur_sev < prev_sev
+                and prev_applied_cache is not None
+                and adaptation.cache_limit_mb > prev_applied_cache
+                and not self._last_cache_preserved_external
+            )
+            eff_never_raise = (
+                bool(never_raise_existing)
+                if never_raise_existing is not None
+                else (not relaxing_cache)
+            )
+            eff_min_existing_bytes: int | None = (
+                (max(0, int(prev_applied_cache)) << 20)
+                if (never_raise_existing is None and relaxing_cache and prev_applied_cache is not None)
+                else None
+            )
             in_shed_tier = (adaptation.throttle_tier in ("warn", "critical")) and (not is_hysteresis_hold)
             shed_cooldown_ready = (now_mono - self._last_shed_mono) >= self.shed_cooldown_sec
             clear_cooldown_ready = (now_mono - self._last_clear_mono) >= self.shed_cooldown_sec
@@ -2872,15 +3048,46 @@ class LiveMemoryGovernor:
                 pass
 
         if not (changed_cache or do_shed or do_clear):
-            return
+            return None
+        applied_cache_mb: int | None = None
         if changed_cache:
             try:
                 from .embeddings import set_mlx_cache_limit
 
-                set_mlx_cache_limit(adaptation.cache_limit_mb)
+                if eff_min_existing_bytes is not None:
+                    applied_bytes = set_mlx_cache_limit(
+                        adaptation.cache_limit_mb,
+                        never_raise_existing=eff_never_raise,
+                        min_existing_bytes=eff_min_existing_bytes,
+                    )
+                else:
+                    applied_bytes = set_mlx_cache_limit(
+                        adaptation.cache_limit_mb,
+                        never_raise_existing=eff_never_raise,
+                    )
+                if (
+                    applied_bytes is not None
+                    and not isinstance(applied_bytes, (bool, np.bool_))
+                    and isinstance(applied_bytes, (int, np.integer))
+                ):
+                    applied_mb = max(0, int(applied_bytes) >> 20)
+                else:
+                    applied_mb = int(adaptation.cache_limit_mb)
+                applied_cache_mb = applied_mb
                 with self._lock:
-                    self._last_applied_cache_mb = adaptation.cache_limit_mb
-                set_active_mlx_cache_limit_mb(int(adaptation.cache_limit_mb))
+                    self._last_applied_cache_mb = applied_mb
+                    self._last_cache_preserved_external = bool(
+                        (eff_never_raise or eff_min_existing_bytes is not None)
+                        and applied_mb < int(adaptation.cache_limit_mb)
+                    )
+                    if (
+                        eff_never_raise
+                        and prev_applied_cache is None
+                        and self._cache_ceiling_mb is None
+                        and applied_mb < int(adaptation.cache_limit_mb)
+                    ):
+                        self._cache_ceiling_mb = applied_mb
+                set_active_mlx_cache_limit_mb(applied_mb)
             except Exception:
                 pass
         if do_shed:
@@ -2900,6 +3107,7 @@ class LiveMemoryGovernor:
                     self.cache_clears += 1
             except Exception:
                 pass
+        return applied_cache_mb
 
     def adapt(
         self,
@@ -2907,29 +3115,45 @@ class LiveMemoryGovernor:
         base_cache_limit_mb: int = DEFAULT_MLX_CACHE_LIMIT_MB,
         *,
         min_b_slots: int | None = None,
+        target_bucket_gb: int | float | None = None,
         force_poll: bool = False,
         apply_mlx: bool = False,
+        never_raise_existing: bool | None = None,
         snapshot: HostMemorySnapshot | None = None,
     ) -> MemoryAdaptation:
         eff_min_b = self.min_b_slots if min_b_slots is None else max(1, int(min_b_slots))
+        eff_bucket = (
+            self.target_bucket_gb
+            if target_bucket_gb is None
+            else _validate_optional_target_bucket_gb(target_bucket_gb)
+        )
         now = time.monotonic()
         with self._lock:
+            eff_base_cache_mb = max(0, int(base_cache_limit_mb))
+            if self._cache_ceiling_mb is not None:
+                eff_base_cache_mb = min(eff_base_cache_mb, self._cache_ceiling_mb)
             if snapshot is not None:
                 snap = snapshot
                 did_poll = True
-            elif not force_poll and self._last_snapshot is not None and (now - self._last_poll_mono) < self.poll_interval_sec:
+            elif (
+                not force_poll
+                and self._last_snapshot is not None
+                and self._last_target_bucket_gb == eff_bucket
+                and (now - self._last_poll_mono) < self.poll_interval_sec
+            ):
                 assert self._last_adaptation is not None
                 cached = self._last_adaptation
                 b_scaled = compute_memory_adaptation(
                     base_b_slots=base_b_slots,
-                    base_cache_limit_mb=base_cache_limit_mb,
+                    base_cache_limit_mb=eff_base_cache_mb,
                     min_b_slots=eff_min_b,
                     uma_ceiling_fraction=self.uma_ceiling_fraction,
+                    target_bucket_gb=eff_bucket,
                     snapshot=self._last_snapshot,
                 )
                 return MemoryAdaptation(
                     b_slots=b_scaled.b_slots if self._active_tier != "none" else max(1, int(base_b_slots)),
-                    cache_limit_mb=b_scaled.cache_limit_mb if self._active_tier != "none" else max(0, int(base_cache_limit_mb)),
+                    cache_limit_mb=b_scaled.cache_limit_mb if self._active_tier != "none" else eff_base_cache_mb,
                     should_clear_cache=False,
                     throttle_tier=self._active_tier,
                     uma_fraction=cached.uma_fraction,
@@ -2951,11 +3175,13 @@ class LiveMemoryGovernor:
                 ):
                     self.min_available_bytes = int(snap.available_bytes)
 
+            self._last_target_bucket_gb = eff_bucket
             raw = compute_memory_adaptation(
                 base_b_slots=base_b_slots,
-                base_cache_limit_mb=base_cache_limit_mb,
+                base_cache_limit_mb=eff_base_cache_mb,
                 min_b_slots=eff_min_b,
                 uma_ceiling_fraction=self.uma_ceiling_fraction,
+                target_bucket_gb=eff_bucket,
                 snapshot=snap,
             )
 
@@ -2976,7 +3202,7 @@ class LiveMemoryGovernor:
                     held = self._last_adaptation or raw
                     eff = MemoryAdaptation(
                         b_slots=max(eff_min_b, min(int(base_b_slots), held.b_slots)),
-                        cache_limit_mb=min(max(0, int(base_cache_limit_mb)), held.cache_limit_mb),
+                        cache_limit_mb=min(eff_base_cache_mb, held.cache_limit_mb),
                         should_clear_cache=False,
                         throttle_tier=self._active_tier,
                         uma_fraction=raw.uma_fraction,
@@ -2994,7 +3220,24 @@ class LiveMemoryGovernor:
             self._last_adaptation = eff
 
         if apply_mlx:
-            self._apply_mlx_limits(eff, now=now)
+            applied_mb = self._apply_mlx_limits(
+                eff,
+                now=now,
+                never_raise_existing=never_raise_existing,
+            )
+            if applied_mb is not None and applied_mb != eff.cache_limit_mb:
+                eff = MemoryAdaptation(
+                    b_slots=eff.b_slots,
+                    cache_limit_mb=applied_mb,
+                    should_clear_cache=eff.should_clear_cache,
+                    throttle_tier=eff.throttle_tier,
+                    uma_fraction=eff.uma_fraction,
+                    headroom_fraction=eff.headroom_fraction,
+                    pressure_level=eff.pressure_level,
+                    reason=eff.reason,
+                )
+                with self._lock:
+                    self._last_adaptation = eff
         return eff
 
     def stats(self) -> dict[str, Any]:
@@ -3009,14 +3252,763 @@ class LiveMemoryGovernor:
                 "active_cache_limit_mb": self._last_applied_cache_mb,
                 "pressure_events": self.pressure_events,
                 "active_tier": self._active_tier,
+                "target_bucket_gb": self.target_bucket_gb,
                 "min_b_slots_observed": self.min_b_slots_observed,
-                "peak_phys_footprint_gb": round(self.peak_phys_footprint_bytes / float(1 << 30), 4),
+                "peak_phys_footprint_gb": round(self.peak_phys_footprint_bytes / float(_DECIMAL_GB), 4),
                 "min_available_gb": (
-                    round(self.min_available_bytes / float(1 << 30), 4)
+                    round(self.min_available_bytes / float(_DECIMAL_GB), 4)
                     if self.min_available_bytes is not None
                     else None
                 ),
             }
+
+
+class WaveMemoryReclaimer:
+    """Decouple fast `<0.2 ms` ``mx.clear_cache()`` from stop-the-world ``gc.collect()`` on ``B=1`` waves (Row 210).
+
+    Consolidates the empirically validated wave-reclamation policy across ``fast-gemma4``,
+    ``fast-gpt-oss``, ``fast-qwen4``, ``fast-ocr``, and ``fast-decision-models``:
+      - Steady-state ``B=1`` turns under low cache pressure (``<= 384 MiB`` on ``>=32 GiB`` hosts,
+        ``<= 192 MiB`` on low-RAM hosts) skip both ``gc.collect()`` and full-pool Metal flushes.
+      - Moderate Metal cache growth above the Metal watermark triggers only fast ``mx.clear_cache()``.
+      - Large-sequence waves (``cap_full >= 2048``, ``prompt_tokens >= 4096``,
+        ``max_tokens >= 2048``), severe cache/UMA pressure (``> min(10% host RAM, 1/2 GiB)`` or
+        ``active + cache > 72% host RAM``), or periodic cadence (default every ``64`` steady-state
+        waves, including ``B > 1`` so multi-stream batches skip per-wave stop-the-world GC) run
+        ``gc.collect()`` + ``mx.clear_cache()``.
+    """
+
+    def __init__(
+        self,
+        *,
+        host_memory_bytes: int = 0,
+        is_low_ram: bool | None = None,
+        b1_gc_period: int = 64,
+        gate_b1_wave_gc: bool = True,
+        uma_pressure_fraction: float = 0.72,
+    ) -> None:
+        self.host_memory_bytes: int = max(0, int(host_memory_bytes or 0))
+        self.is_low_ram: bool | None = None if is_low_ram is None else bool(is_low_ram)
+        self.b1_gc_period: int = max(0, int(b1_gc_period))
+        self.gate_b1_wave_gc: bool = bool(gate_b1_wave_gc)
+        self.uma_pressure_fraction: float = max(0.25, min(0.95, float(uma_pressure_fraction)))
+        self.skip_count: int = 0
+        self.reclaim_calls: int = 0
+        self.gc_runs: int = 0
+        self.cache_clears: int = 0
+
+    @staticmethod
+    def compute_gc_watermark_bytes(
+        host_memory_bytes: int = 0,
+        *,
+        is_low_ram: bool | None = None,
+    ) -> int:
+        """High-pressure Python GC watermark for steady-state ``B=1`` waves: ``min(10% host RAM, 1/2 GiB)``."""
+        host_b = max(0, int(host_memory_bytes or 0))
+        low_ram = (0 < host_b < (32 << 30)) if is_low_ram is None else bool(is_low_ram)
+        if host_b > 0:
+            cap = (1 << 30) if low_ram else (2 << 30)
+            return max(512 << 20, min(int(host_b * 0.10), cap))
+        return (512 << 20) if low_ram else (2 << 30)
+
+    @staticmethod
+    def compute_metal_watermark_bytes(
+        host_memory_bytes: int = 0,
+        *,
+        is_low_ram: bool | None = None,
+    ) -> int:
+        """Metal cache flush watermark strictly above 256 MiB cache limit on ``>=32 GiB`` hosts."""
+        host_b = max(0, int(host_memory_bytes or 0))
+        low_ram = (0 < host_b < (32 << 30)) if is_low_ram is None else bool(is_low_ram)
+        return (192 << 20) if low_ram else (384 << 20)
+
+    def gc_watermark_bytes(
+        self,
+        *,
+        host_memory_bytes: int | None = None,
+        is_low_ram: bool | None = None,
+    ) -> int:
+        eff_host = self.host_memory_bytes if host_memory_bytes is None else max(0, int(host_memory_bytes or 0))
+        eff_low = self.is_low_ram if is_low_ram is None else bool(is_low_ram)
+        return self.compute_gc_watermark_bytes(eff_host, is_low_ram=eff_low)
+
+    def reclaim(
+        self,
+        *,
+        batch_w: int = 1,
+        n_docs: int = 1,
+        cap_full: int = 0,
+        prompt_tokens: int = 0,
+        max_tokens: int = 0,
+        clear_mlx_on_small_batch: bool = True,
+        host_memory_bytes: int | None = None,
+        is_low_ram: bool | None = None,
+        gate_enabled: bool | None = None,
+        b1_gc_period: int | None = None,
+        force_metal_clear: bool = False,
+        mx_mod: Any | None = None,
+    ) -> bool:
+        """Execute decoupled wave reclamation and return ``True`` if GC or Metal cache clear ran."""
+        self.reclaim_calls += 1
+        mx = mx_mod
+        if mx is None:
+            mx = sys.modules.get("mlx.core")
+            if mx is None:
+                try:
+                    mx = importlib.import_module("mlx.core")
+                except Exception:
+                    mx = None
+
+        eff_gate = self.gate_b1_wave_gc if gate_enabled is None else bool(gate_enabled)
+        eff_host = self.host_memory_bytes if host_memory_bytes is None else max(0, int(host_memory_bytes or 0))
+        if is_low_ram is not None:
+            eff_low = bool(is_low_ram)
+        elif self.is_low_ram is not None:
+            eff_low = bool(self.is_low_ram)
+        else:
+            eff_low = 0 < eff_host < (32 << 30)
+
+        cache_bytes = 0
+        get_cm = getattr(mx, "get_cache_memory", None) if mx is not None else None
+        if callable(get_cm):
+            try:
+                cache_bytes = int(get_cm())
+            except Exception:
+                cache_bytes = 0
+
+        clear_fn = getattr(mx, "clear_cache", None) if mx is not None else None
+        metal_watermark = self.compute_metal_watermark_bytes(eff_host, is_low_ram=eff_low)
+
+        if not eff_gate:
+            gc.collect()
+            self.gc_runs += 1
+            self.skip_count = 0
+            if callable(clear_fn):
+                clear_fn()
+                self.cache_clears += 1
+            return True
+
+        # Keep steady-state B > 1 waves off stop-the-world per-wave gc.collect() unless
+        # sequence dimensions, cache/UMA pressure, or the periodic GC cadence require it.
+        large_wave = (
+            int(cap_full) >= 2048
+            or int(prompt_tokens) >= 4096
+            or int(max_tokens) >= 2048
+        )
+        gc_watermark = self.compute_gc_watermark_bytes(eff_host, is_low_ram=eff_low)
+        active_bytes = 0
+        get_am = getattr(mx, "get_active_memory", None) if mx is not None else None
+        if callable(get_am):
+            try:
+                active_bytes = int(get_am())
+            except Exception:
+                active_bytes = 0
+        uma_pressure = eff_host > 0 and (active_bytes + cache_bytes) > int(eff_host * self.uma_pressure_fraction)
+        severe_gc_pressure = cache_bytes > gc_watermark or uma_pressure
+
+        period = self.b1_gc_period if b1_gc_period is None else int(b1_gc_period)
+        periodic_due = False
+        if not large_wave and not severe_gc_pressure and period > 0:
+            skip_cnt = self.skip_count + 1
+            if skip_cnt >= period:
+                periodic_due = True
+                self.skip_count = 0
+            else:
+                self.skip_count = skip_cnt
+
+        did_gc = False
+        if large_wave or severe_gc_pressure or periodic_due:
+            gc.collect()
+            self.gc_runs += 1
+            self.skip_count = 0
+            did_gc = True
+            if not clear_mlx_on_small_batch and callable(get_cm):
+                try:
+                    cache_bytes = int(get_cm())
+                except Exception:
+                    pass
+
+        did_clear = False
+        should_clear_mlx = (
+            bool(force_metal_clear)
+            or cache_bytes > metal_watermark
+            or uma_pressure
+            or int(batch_w) > 1
+            or int(n_docs) >= 8
+            or int(cap_full) >= 2048
+            or int(prompt_tokens) >= 4096
+            or int(max_tokens) >= 2048
+            or (did_gc and clear_mlx_on_small_batch)
+        )
+        if should_clear_mlx and callable(clear_fn):
+            clear_fn()
+            self.cache_clears += 1
+            did_clear = True
+
+        return did_gc or did_clear
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "reclaim_calls": self.reclaim_calls,
+            "gc_runs": self.gc_runs,
+            "cache_clears": self.cache_clears,
+            "skip_count": self.skip_count,
+            "b1_gc_period": self.b1_gc_period,
+            "gate_b1_wave_gc": self.gate_b1_wave_gc,
+        }
+
+
+class EngineMemoryLifecycle:
+    """Unified RAII engine memory lifecycle controller (`fs-ae3e`).
+
+    Combines:
+      1. Safe Metal ``wired_limit`` (via ``apply_safe_wired_limit`` / ``resolve_safe_wired_limit_bytes``)
+         and MLX cache/memory limit application with exact restoration on ``close()``.
+      2. ``LiveMemoryGovernor`` with Row 207 ``5.0 s`` debounced ``clear_mlx_arena`` and shed callbacks.
+      3. ``WaveMemoryReclaimer`` with Row 210 decoupled ``mx.clear_cache()`` vs ``gc.collect()``.
+
+    Zero MLX import occurs until ``enter()`` or ``reclaim_wave()`` is called (unless ``mx_mod`` is passed).
+    """
+
+    def __init__(
+        self,
+        *,
+        cache_limit_bytes: int | None = None,
+        memory_limit_bytes: int | None = None,
+        apply_wired_limit: bool = True,
+        wired_limit_bytes: int | None = None,
+        host_bytes: int | None = None,
+        rec_max_bytes: int | None = None,
+        respect_env: bool = True,
+        never_raise_existing: bool = False,
+        metal_active_fn: Callable[[], bool] | None = None,
+        host_memory_bytes_fn: Callable[..., int] | None = None,
+        env: Mapping[str, str] | None = None,
+        mx_mod: Any | None = None,
+        uma_ceiling_fraction: float = WIRED_MEMORY_CEILING_FRACTION,
+        target_bucket_gb: int | float | None = None,
+        min_b_slots: int = 1,
+        poll_interval_sec: float = 0.25,
+        shed_cooldown_sec: float = DEFAULT_SHED_COOLDOWN_SEC,
+        shed_callbacks: Sequence[Callable[..., Any]] = (),
+        governor: LiveMemoryGovernor | None = None,
+        reclaimer: WaveMemoryReclaimer | None = None,
+    ) -> None:
+        self.cache_limit_bytes: int | None = (
+            int(cache_limit_bytes)
+            if cache_limit_bytes is not None
+            and not isinstance(cache_limit_bytes, (bool, np.bool_))
+            and int(cache_limit_bytes) >= 0
+            else None
+        )
+        self.memory_limit_bytes: int | None = (
+            int(memory_limit_bytes) if memory_limit_bytes is not None and int(memory_limit_bytes) > 0 else None
+        )
+        self.apply_wired_limit: bool = bool(apply_wired_limit)
+        self.wired_limit_bytes: int | None = (
+            int(wired_limit_bytes) if wired_limit_bytes is not None and int(wired_limit_bytes) > 0 else None
+        )
+        self._explicit_host_bytes: int | None = int(host_bytes) if host_bytes is not None and int(host_bytes) > 0 else None
+        self._explicit_rec_max_bytes: int | None = (
+            int(rec_max_bytes) if rec_max_bytes is not None and int(rec_max_bytes) > 0 else None
+        )
+        self.respect_env: bool = bool(respect_env)
+        self.never_raise_existing: bool = bool(never_raise_existing)
+        self._metal_active_fn = metal_active_fn
+        self._host_memory_bytes_fn = host_memory_bytes_fn
+        self._env = env
+        self._mx_mod = mx_mod
+        self._lock = threading.RLock()
+
+        self.governor: LiveMemoryGovernor = (
+            governor
+            if governor is not None
+            else LiveMemoryGovernor(
+                uma_ceiling_fraction=uma_ceiling_fraction,
+                target_bucket_gb=target_bucket_gb,
+                min_b_slots=min_b_slots,
+                poll_interval_sec=poll_interval_sec,
+                shed_cooldown_sec=shed_cooldown_sec,
+                shed_callbacks=(),
+            )
+        )
+        self._owned_callbacks: list[Callable[..., Any]] = []
+        for cb in shed_callbacks:
+            self.register_shed_callback(cb)
+
+        init_host = self._explicit_host_bytes or 0
+        self.reclaimer: WaveMemoryReclaimer = (
+            reclaimer if reclaimer is not None else WaveMemoryReclaimer(host_memory_bytes=init_host)
+        )
+
+        self.host_memory_bytes: int = init_host
+        self.max_rec_ws_bytes: int = self._explicit_rec_max_bytes or 0
+        self.applied_wired_limit_bytes: int | None = None
+        self.effective_wired_limit_bytes: int | None = None
+        self.effective_cache_limit_bytes: int | None = None
+        self.prev_wired_limit_bytes: int | None = None
+        self.prev_cache_limit_bytes: int | None = None
+        self._preserved_cache_limit_bytes: int | None = None
+        self.prev_memory_limit_bytes: int | None = None
+        self._prev_active_cache_limit_mb: int | None = None
+        self._has_prev_active_cache_limit: bool = False
+        self._entered: bool = False
+        self._closed: bool = False
+
+    @property
+    def entered(self) -> bool:
+        return self._entered
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _resolve_mx(self) -> Any | None:
+        if self._mx_mod is not None:
+            return self._mx_mod
+        mx = sys.modules.get("mlx.core")
+        if mx is not None:
+            self._mx_mod = mx
+            return mx
+        try:
+            mx = importlib.import_module("mlx.core")
+            self._mx_mod = mx
+            return mx
+        except Exception:
+            return None
+
+    def _set_limit_guarded(
+        self,
+        mx: Any,
+        setter_name: str,
+        limit: int,
+        *,
+        zero_is_unset: bool = False,
+        allow_zero: bool = False,
+        never_raise_override: bool | None = None,
+    ) -> tuple[int | None, int | None]:
+        setter = getattr(mx, setter_name, None)
+        limit_val = int(limit)
+        if not callable(setter) or (limit_val < 0 if allow_zero else limit_val <= 0):
+            return None, None
+        try:
+            raw_old = setter(limit_val)
+        except Exception:
+            return None, None
+        old: int | None = None
+        if raw_old is not None and not isinstance(raw_old, (bool, np.bool_)):
+            if not (isinstance(raw_old, (float, np.floating)) and not math.isfinite(float(raw_old))):
+                try:
+                    old = int(raw_old)
+                except (TypeError, ValueError, OverflowError):
+                    old = None
+        never_raise = self.never_raise_existing if never_raise_override is None else bool(never_raise_override)
+        if never_raise and old is not None and old >= 0:
+            if (old != 0 or not zero_is_unset) and old <= limit_val:
+                try:
+                    if old < limit_val:
+                        setter(old)
+                    if setter_name == "set_wired_limit":
+                        self.effective_wired_limit_bytes = old
+                    elif setter_name == "set_cache_limit":
+                        self.effective_cache_limit_bytes = old
+                except Exception:
+                    if setter_name == "set_wired_limit":
+                        self.effective_wired_limit_bytes = None
+                        return None, None
+                    if setter_name == "set_cache_limit":
+                        # Rollback failed after `setter(limit_val)` succeeded; keep `limit_val`
+                        # (matching `set_mlx_cache_limit`) and return `old` so `close()` can retry.
+                        self.effective_cache_limit_bytes = limit_val
+                        return limit_val, old
+                return None, None
+        if setter_name == "set_wired_limit":
+            self.effective_wired_limit_bytes = limit_val
+        elif setter_name == "set_cache_limit":
+            self.effective_cache_limit_bytes = limit_val
+        return limit_val, old
+
+    def enter(self) -> EngineMemoryLifecycle:
+        """Apply configured MLX memory, cache, and safe wired limits (idempotent)."""
+        with self._lock:
+            if self._entered:
+                return self
+            self._closed = False
+            if self._metal_active_fn is not None:
+                try:
+                    if not self._metal_active_fn():
+                        return self
+                except Exception:
+                    return self
+
+            mx = self._resolve_mx()
+            if mx is None:
+                self._entered = True
+                return self
+
+            dev_rec = self._explicit_rec_max_bytes or 0
+            dev_mem = 0
+            dev_info_fn = getattr(mx, "device_info", None)
+            if callable(dev_info_fn):
+                try:
+                    dev = dev_info_fn()
+                    if isinstance(dev, Mapping):
+                        if dev_rec <= 0:
+                            dev_rec = int(dev.get("max_recommended_working_set_size", 0) or 0)
+                        dev_mem = int(dev.get("memory_size", 0) or 0)
+                except Exception:
+                    pass
+
+            eff_host = self._explicit_host_bytes or 0
+            if eff_host <= 0 and self._host_memory_bytes_fn is not None:
+                try:
+                    eff_host = int(self._host_memory_bytes_fn(default=0))
+                except TypeError:
+                    try:
+                        eff_host = int(self._host_memory_bytes_fn())
+                    except Exception:
+                        eff_host = 0
+                except Exception:
+                    eff_host = 0
+            if eff_host <= 0 and dev_mem > 0:
+                eff_host = dev_mem
+            if eff_host <= 0 and self._host_memory_bytes_fn is None:
+                try:
+                    from .hw_check import host_phys_memory_bytes
+
+                    eff_host = int(host_phys_memory_bytes(default=0))
+                except Exception:
+                    eff_host = 0
+
+            self.host_memory_bytes = eff_host
+            self.max_rec_ws_bytes = dev_rec
+            if eff_host > 0 and self.reclaimer.host_memory_bytes <= 0:
+                self.reclaimer.host_memory_bytes = eff_host
+
+            if self.memory_limit_bytes is not None:
+                _applied_mem, prev_mem = self._set_limit_guarded(mx, "set_memory_limit", self.memory_limit_bytes)
+                self.prev_memory_limit_bytes = prev_mem
+
+            if self.cache_limit_bytes is not None:
+                applied_cache, prev_cache = self._set_limit_guarded(
+                    mx, "set_cache_limit", self.cache_limit_bytes, allow_zero=True
+                )
+                self.prev_cache_limit_bytes = prev_cache
+                self._preserved_cache_limit_bytes = (
+                    self.effective_cache_limit_bytes
+                    if (applied_cache is None and self.effective_cache_limit_bytes is not None)
+                    else None
+                )
+                eff_cache = (
+                    applied_cache
+                    if applied_cache is not None
+                    else self.effective_cache_limit_bytes
+                )
+                if eff_cache is not None:
+                    self._record_governor_cache_mb(max(0, int(eff_cache) >> 20), set_ceiling=self.never_raise_existing)
+
+            if self.apply_wired_limit:
+                if self.never_raise_existing:
+                    try:
+                        target = resolve_safe_wired_limit_bytes(
+                            host_bytes=eff_host,
+                            rec_max_bytes=dev_rec,
+                            env=self._env,
+                            respect_env=self.respect_env,
+                            explicit_limit_bytes=self.wired_limit_bytes,
+                            mx_mod=mx,
+                        )
+                        if target is not None and target > 0:
+                            applied_wl, prev_wl = self._set_limit_guarded(
+                                mx, "set_wired_limit", target, zero_is_unset=True
+                            )
+                            self.applied_wired_limit_bytes = applied_wl
+                            self.prev_wired_limit_bytes = prev_wl
+                    except Exception:
+                        self.applied_wired_limit_bytes = None
+                        self.effective_wired_limit_bytes = None
+                        self.prev_wired_limit_bytes = None
+                else:
+                    try:
+                        from .bench import apply_safe_wired_limit
+
+                        applied_wl, prev_wl = apply_safe_wired_limit(
+                            self.wired_limit_bytes,
+                            env=self._env,
+                            host_bytes=eff_host or None,
+                            rec_max_bytes=dev_rec or None,
+                            respect_env=self.respect_env,
+                            mx_mod=mx,
+                        )
+                        self.applied_wired_limit_bytes = applied_wl
+                        self.prev_wired_limit_bytes = prev_wl
+                    except Exception:
+                        self.applied_wired_limit_bytes = None
+                        self.effective_wired_limit_bytes = None
+                        self.prev_wired_limit_bytes = None
+                if self.applied_wired_limit_bytes is not None:
+                    with self.governor._lock:
+                        self.governor._worker_wired_limit_checked = True
+                        self.governor._applied_worker_wired_limit_bytes = self.applied_wired_limit_bytes
+
+            self._entered = True
+            return self
+
+    def register_shed_callback(self, cb: Callable[..., Any]) -> None:
+        if not callable(cb):
+            return
+        with self._lock:
+            self.governor.register_shed_callback(cb)
+            if cb not in self._owned_callbacks:
+                self._owned_callbacks.append(cb)
+
+    def unregister_shed_callback(self, cb: Callable[..., Any]) -> None:
+        with self._lock:
+            self.governor.unregister_shed_callback(cb)
+            self._owned_callbacks = [c for c in self._owned_callbacks if c is not cb]
+
+    def _record_governor_cache_mb(self, cache_mb: int, *, set_ceiling: bool) -> None:
+        mb = max(0, int(cache_mb))
+        with self.governor._lock:
+            self.governor._last_applied_cache_mb = mb
+            self.governor._last_cache_preserved_external = False
+            if set_ceiling:
+                self.governor._cache_ceiling_mb = (
+                    mb
+                    if self.governor._cache_ceiling_mb is None
+                    else min(self.governor._cache_ceiling_mb, mb)
+                )
+        if not self._has_prev_active_cache_limit:
+            self._prev_active_cache_limit_mb = set_active_mlx_cache_limit_mb(mb)
+            self._has_prev_active_cache_limit = True
+        else:
+            set_active_mlx_cache_limit_mb(mb)
+
+    def tighten_cache_limit(self, limit_bytes: int) -> int | None:
+        """Lower the lifecycle cache cap without ever raising an existing tighter cap.
+
+        Preserves `prev_cache_limit_bytes` from `enter()` so `close()` restores
+        the original pre-lifecycle MLX cache limit.
+        """
+        if (
+            isinstance(limit_bytes, (bool, np.bool_))
+            or not isinstance(limit_bytes, (int, np.integer))
+            or int(limit_bytes) < 0
+        ):
+            raise ValueError(f"limit_bytes must be a non-negative integer, got {limit_bytes!r}")
+        target = int(limit_bytes)
+        with self._lock:
+            if self._entered and self.cache_limit_bytes is not None and target >= self.cache_limit_bytes:
+                return self.effective_cache_limit_bytes
+            self.cache_limit_bytes = (
+                target if self.cache_limit_bytes is None else min(self.cache_limit_bytes, target)
+            )
+            if not self._entered:
+                with self.governor._lock:
+                    target_mb = max(0, self.cache_limit_bytes >> 20)
+                    self.governor._cache_ceiling_mb = (
+                        target_mb
+                        if self.governor._cache_ceiling_mb is None
+                        else min(self.governor._cache_ceiling_mb, target_mb)
+                    )
+                return self.cache_limit_bytes
+            mx = self._resolve_mx()
+            if mx is None:
+                return self.effective_cache_limit_bytes
+            prior_eff_cache = self.effective_cache_limit_bytes
+            new_cap = self.cache_limit_bytes
+            with self.governor._lock:
+                gov_preserved_external = self.governor._last_cache_preserved_external
+                gov_throttled = (
+                    self.governor._last_applied_tier != "none" and not gov_preserved_external
+                )
+                gov_last_mb = self.governor._last_applied_cache_mb
+            self.effective_cache_limit_bytes = None
+            applied_cache, prev_cache = self._set_limit_guarded(
+                mx,
+                "set_cache_limit",
+                new_cap,
+                allow_zero=True,
+                never_raise_override=True,
+            )
+            if applied_cache is not None:
+                if self.prev_cache_limit_bytes is None:
+                    self.prev_cache_limit_bytes = (
+                        self._preserved_cache_limit_bytes
+                        if self._preserved_cache_limit_bytes is not None
+                        else prev_cache
+                    )
+                self._record_governor_cache_mb(max(0, int(applied_cache) >> 20), set_ceiling=True)
+                return applied_cache
+            if self.effective_cache_limit_bytes is None:
+                self.effective_cache_limit_bytes = prior_eff_cache
+                return prior_eff_cache
+            observed_old = int(self.effective_cache_limit_bytes)
+            if (
+                gov_throttled
+                and gov_last_mb is not None
+                and observed_old < new_cap
+                and (observed_old >> 20) == int(gov_last_mb)
+            ):
+                # Do not permanently latch an active temporary governor throttle into the ceiling.
+                clamped = new_cap if prior_eff_cache is None else min(int(prior_eff_cache), new_cap)
+                self.effective_cache_limit_bytes = clamped
+                clamped_mb = max(0, clamped >> 20)
+                with self.governor._lock:
+                    self.governor._cache_ceiling_mb = (
+                        clamped_mb
+                        if self.governor._cache_ceiling_mb is None
+                        else min(self.governor._cache_ceiling_mb, clamped_mb)
+                    )
+                return clamped
+            if self.prev_cache_limit_bytes is None and self._preserved_cache_limit_bytes is None:
+                self._preserved_cache_limit_bytes = observed_old
+            self._record_governor_cache_mb(max(0, observed_old >> 20), set_ceiling=True)
+            return observed_old
+
+    def adapt(
+        self,
+        base_b_slots: int,
+        base_cache_limit_mb: int | None = None,
+        *,
+        min_b_slots: int | None = None,
+        force_poll: bool = False,
+        apply_mlx: bool = True,
+        never_raise_existing: bool | None = None,
+        snapshot: HostMemorySnapshot | None = None,
+    ) -> MemoryAdaptation:
+        eff_cache_mb = (
+            int(base_cache_limit_mb)
+            if base_cache_limit_mb is not None
+            else (
+                max(0, self.effective_cache_limit_bytes >> 20)
+                if self.effective_cache_limit_bytes is not None
+                else (
+                    max(0, self.cache_limit_bytes >> 20)
+                    if self.cache_limit_bytes is not None
+                    else DEFAULT_MLX_CACHE_LIMIT_MB
+                )
+            )
+        )
+        return self.governor.adapt(
+            base_b_slots=base_b_slots,
+            base_cache_limit_mb=eff_cache_mb,
+            min_b_slots=min_b_slots,
+            force_poll=force_poll,
+            apply_mlx=apply_mlx,
+            never_raise_existing=never_raise_existing,
+            snapshot=snapshot,
+        )
+
+    def reclaim_wave(self, **kwargs: Any) -> bool:
+        if "mx_mod" not in kwargs and self._mx_mod is not None:
+            kwargs["mx_mod"] = self._mx_mod
+        return self.reclaimer.reclaim(**kwargs)
+
+    def close(self, *, clear_cache: bool = False) -> None:
+        """Unregister shed callbacks and restore all saved MLX limits cleanly (idempotent)."""
+        with self._lock:
+            for cb in list(self._owned_callbacks):
+                self.governor.unregister_shed_callback(cb)
+            self._owned_callbacks.clear()
+
+            if self._closed and not self._entered:
+                return
+            self._closed = True
+            self._entered = False
+
+            prev_wl = self.prev_wired_limit_bytes
+            prev_cl = self.prev_cache_limit_bytes
+            preserved_cl = self._preserved_cache_limit_bytes
+            prev_ml = self.prev_memory_limit_bytes
+            self.prev_wired_limit_bytes = None
+            self.prev_cache_limit_bytes = None
+            self._preserved_cache_limit_bytes = None
+            self.prev_memory_limit_bytes = None
+            self.applied_wired_limit_bytes = None
+            self.effective_wired_limit_bytes = None
+            self.effective_cache_limit_bytes = None
+            with self.governor._lock:
+                last_gov_cache_mb = self.governor._last_applied_cache_mb
+                last_gov_preserved_external = self.governor._last_cache_preserved_external
+                self.governor._cache_ceiling_mb = None
+                self.governor._last_applied_cache_mb = None
+                self.governor._last_cache_preserved_external = False
+            restore_cl = prev_cl
+            if (
+                restore_cl is None
+                and preserved_cl is not None
+                and last_gov_cache_mb is not None
+                and not last_gov_preserved_external
+                and int(last_gov_cache_mb) < max(0, int(preserved_cl) >> 20)
+            ):
+                restore_cl = preserved_cl
+            if self._has_prev_active_cache_limit:
+                prev_active = self._prev_active_cache_limit_mb
+                self._prev_active_cache_limit_mb = None
+                self._has_prev_active_cache_limit = False
+                set_active_mlx_cache_limit_mb(prev_active)
+
+            mx = self._mx_mod
+            if mx is None and (prev_wl is not None or restore_cl is not None or prev_ml is not None or clear_cache):
+                mx = sys.modules.get("mlx.core")
+
+            if mx is not None:
+                if prev_wl is not None:
+                    if self.never_raise_existing:
+                        set_wl = getattr(mx, "set_wired_limit", None)
+                        if callable(set_wl):
+                            try:
+                                set_wl(int(prev_wl))
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            from .bench import restore_wired_limit
+
+                            restore_wired_limit(prev_wl, mx_mod=mx)
+                        except Exception:
+                            pass
+                if restore_cl is not None:
+                    set_cl = getattr(mx, "set_cache_limit", None)
+                    if callable(set_cl):
+                        try:
+                            set_cl(int(restore_cl))
+                        except Exception:
+                            pass
+                if prev_ml is not None:
+                    set_ml = getattr(mx, "set_memory_limit", None)
+                    if callable(set_ml):
+                        try:
+                            set_ml(int(prev_ml))
+                        except Exception:
+                            pass
+                if clear_cache:
+                    clr = getattr(mx, "clear_cache", None)
+                    if callable(clr):
+                        try:
+                            clr()
+                        except Exception:
+                            pass
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "entered": self._entered,
+            "closed": self._closed,
+            "host_memory_bytes": self.host_memory_bytes,
+            "max_rec_ws_bytes": self.max_rec_ws_bytes,
+            "cache_limit_bytes": self.cache_limit_bytes,
+            "memory_limit_bytes": self.memory_limit_bytes,
+            "applied_wired_limit_bytes": self.applied_wired_limit_bytes,
+            "governor": self.governor.stats(),
+            "reclaimer": self.reclaimer.stats(),
+        }
+
+    def __enter__(self) -> EngineMemoryLifecycle:
+        return self.enter()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def set_fd_nocache(fd: int, enabled: bool = True, *, disable_readahead: bool = True) -> bool:
@@ -3117,6 +4109,96 @@ def advise_nocache_paths(paths: Iterable[str | Path], *, enabled: bool = True) -
     return advised
 
 
+def resolve_prefill_chunk_size(
+    *,
+    total_tokens: int = 0,
+    is_apple10: bool = False,
+    is_low_ram: bool = False,
+    is_moe: bool = False,
+    hidden_size: int = 2560,
+    uma_headroom_bytes: int | None = None,
+    env_var: str | None = None,
+    low_ram_chunk: int = 1024,
+    high_ram_chunk: int = 2048,
+    tight_uma_bytes: int = 6 << 30,
+    host_ram_gb: float | None = None,
+    host_memory_bytes: int | None = None,
+    has_nax: bool | None = None,
+    low_bucket_chunk: int = 256,
+) -> int:
+    """Select adaptive prefill chunk width across Apple Silicon RAM/chipset tiers.
+
+    Tier policy:
+      - ``env_var`` (when set to a positive integer) always overrides.
+      - ``<= 16 GB`` decimal host bucket (when ``host_ram_gb`` or ``host_memory_bytes`` is
+        provided): ``min(low_ram_chunk, low_bucket_chunk)`` (default ``256``, per ``fs-tvon`` /
+        Row 295 residency; pass ``low_bucket_chunk=512`` when opting out for ``q4_quarot``
+        per Row 215).
+      - ``Apple10+`` with NAX (``has_nax`` not ``False``), dense (``is_moe=False``),
+        ``hidden_size < 4096``, ``>= 48 GB`` when host RAM is provided (or ``is_low_ram=False``
+        for legacy callers), and sufficient UMA headroom: ``high_ram_chunk`` (default ``2048``).
+      - Otherwise (Apple9, ``24/36 GB``, ``is_low_ram=True``, ``is_moe=True``,
+        ``hidden_size >= 4096``, ``has_nax=False``, or tight UMA): ``low_ram_chunk`` (default ``1024``).
+    """
+    if env_var is not None and str(env_var).strip():
+        env_raw = os.environ.get(str(env_var).strip(), "").strip()
+        if env_raw:
+            try:
+                env_val = int(env_raw)
+                if env_val > 0:
+                    return env_val
+            except ValueError:
+                pass
+    _ = total_tokens
+    if (
+        isinstance(low_bucket_chunk, (bool, np.bool_))
+        or not isinstance(low_bucket_chunk, (int, np.integer))
+        or int(low_bucket_chunk) < 1
+    ):
+        raise ValueError(f"low_bucket_chunk must be a positive integer, got {low_bucket_chunk!r}")
+    low_c = max(1, int(low_ram_chunk))
+    high_c = max(1, int(high_ram_chunk))
+    low_bucket_c = int(low_bucket_chunk)
+
+    eff_host_gb: float | None = None
+    if host_ram_gb is not None:
+        if isinstance(host_ram_gb, (bool, np.bool_)) or not isinstance(
+            host_ram_gb, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(f"host_ram_gb must be a finite positive number or None, got {host_ram_gb!r}")
+        raw_gb = float(host_ram_gb)
+        if not math.isfinite(raw_gb) or raw_gb <= 0.0:
+            raise ValueError(f"host_ram_gb must be a finite positive number or None, got {host_ram_gb!r}")
+        eff_host_gb = raw_gb
+    if eff_host_gb is None and host_memory_bytes is not None:
+        if (
+            isinstance(host_memory_bytes, (bool, np.bool_))
+            or not isinstance(host_memory_bytes, (int, np.integer))
+            or int(host_memory_bytes) <= 0
+        ):
+            raise ValueError(
+                f"host_memory_bytes must be a positive integer or None, got {host_memory_bytes!r}"
+            )
+        eff_host_gb = _decimal_bucket_bytes(int(host_memory_bytes)) / float(_DECIMAL_GB)
+
+    if eff_host_gb is not None and eff_host_gb <= 16.0:
+        return min(low_c, low_bucket_c)
+
+    eff_has_nax = True if has_nax is None else bool(has_nax)
+    if (
+        (not bool(is_apple10))
+        or (not eff_has_nax)
+        or bool(is_low_ram)
+        or bool(is_moe)
+        or int(hidden_size) >= 4096
+        or (eff_host_gb is not None and eff_host_gb < 48.0)
+    ):
+        return low_c
+    if uma_headroom_bytes is not None and int(uma_headroom_bytes) < int(tight_uma_bytes):
+        return low_c
+    return high_c
+
+
 __all__ = [
     "APPLE10_FUSED_SWA_SDPA_SEQ_LENS",
     "DEFAULT_MLX_CACHE_LIMIT_MB",
@@ -3126,6 +4208,7 @@ __all__ = [
     "DisaggregatedCriticBudget",
     "DynamicExecutionPlan",
     "DynamicSiliconPolicy",
+    "EngineMemoryLifecycle",
     "Hetero2WorkStealingQueue",
     "HeteroWorkItem",
     "HostMemorySnapshot",
@@ -3151,6 +4234,7 @@ __all__ = [
     "VALID_PROFILES",
     "VALID_WORKLOADS",
     "WIRED_MEMORY_CEILING_FRACTION",
+    "WaveMemoryReclaimer",
     "advise_nocache_paths",
     "build_block_diagonal_mask",
     "compute_memory_adaptation",
@@ -3163,6 +4247,7 @@ __all__ = [
     "read_file_nocache",
     "recommend_silicon_budget",
     "resolve_dynamic_execution_plan",
+    "resolve_prefill_chunk_size",
     "resolve_safe_wired_limit_bytes",
     "sample_host_memory",
     "select_speculative_policy",

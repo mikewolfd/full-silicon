@@ -7,16 +7,19 @@ import base64
 import binascii
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
+from contextvars import ContextVar
 import ctypes
 from dataclasses import dataclass, field
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
+import socket
 import stat
 import threading
 import time
@@ -31,6 +34,9 @@ import numpy as np
 from .bench import clear_mlx_arena, wired_limit
 from .embeddings import accepts_kwarg, resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
 from .hw_check import host_phys_memory_bytes
+from .serving_options import (
+    GENERATION_COMPLETIONS, StopBuffer, apply_stop_sequences, check_requirements, checked_kwargs, client, settings,
+)
 from .runtime_lessons import recommended_safe_wired_limit_bytes, resolve_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -165,13 +171,27 @@ def extract_request_param(
 def extract_json_schema(req: dict[str, Any]) -> Any | None:
     """Extract JSON Schema from OpenAI `response_format` or `json_schema` fields."""
     rf = extract_request_param(req, "response_format")
-    if isinstance(rf, dict):
-        rtype = rf.get("type")
-        if rtype == "json_schema" and isinstance(rf.get("json_schema"), dict):
-            return rf["json_schema"].get("schema")
-        if rtype == "json_object":
-            return {"type": "object"}
-    return extract_request_param(req, "json_schema")
+    schema = extract_request_param(req, "json_schema")
+    if rf is not None:
+        if not isinstance(rf, dict) or rf.get("type") not in ("json_schema", "json_object", "text"):
+            raise ValueError("Unsupported response_format.type")
+        if rf["type"] == "json_schema":
+            spec = rf.get("json_schema")
+            if not isinstance(spec, dict) or not isinstance(spec.get("schema"), dict):
+                raise ValueError("response_format.json_schema.schema must be a JSON Schema object")
+            selected = spec["schema"]
+        else:
+            selected = {"type": "object"} if rf["type"] == "json_object" else None
+        if schema is not None and schema != selected:
+            raise ValueError("Conflicting json_schema and response_format")
+        schema = selected
+    if isinstance(schema, str):
+        schema = json.loads(schema)
+        if schema is None:
+            raise ValueError("json_schema must be a JSON Schema object")
+    if schema is not None and not isinstance(schema, dict):
+        raise ValueError("json_schema must be a JSON Schema object")
+    return schema
 
 
 _LOOPBACK_CORS_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -215,7 +235,10 @@ def match_cors_origin(
     low = clean.lower()
     if low in _APP_CORS_ORIGINS:
         return clean
-    parsed = urlsplit(clean)
+    try:
+        parsed = urlsplit(clean)
+    except ValueError:
+        return None
     if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_CORS_HOSTS:
         if parsed.username is not None or parsed.password is not None:
             return None
@@ -237,6 +260,13 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     cors_allowed_origins: tuple[str, ...] | None = None
+
+    def handle_one_request(self) -> None:
+        client.connection = self.connection
+        try:
+            super().handle_one_request()
+        finally:
+            del client.connection
 
     def log_message(self, format: str, *args: Any) -> None:
         return  # Keep stdout clean in library/CLI runs
@@ -434,9 +464,14 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+        except Exception:
             if not headers_sent:
                 raise
+            # Never append a second HTTP response or a false [DONE] to an
+            # interrupted stream. EOF without the terminal event signals failure.
+            self.close_connection = True
         finally:
             close_fn = getattr(it, "close", None)
             if callable(close_fn):
@@ -444,8 +479,11 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
 
 
 class _ReuseAddrThreadingHTTPServer(ThreadingHTTPServer):
+    # Accommodate short bursts of pooled HTTP clients before admission checks.
+    request_queue_size = 64
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = socket.SOMAXCONN
 
 
 class ManagedHTTPServer:
@@ -698,6 +736,54 @@ def embedding_health_payload(
     return payload
 
 
+def _engine_defaults_document_prefix(engine: Any) -> bool:
+    """Return True when `engine` adds its tokenizer document prefix by default on plain texts."""
+    explicit = getattr(engine, "default_add_document_prefix", None)
+    if explicit is not None:
+        return bool(explicit)
+    enc_texts = getattr(engine, "encode_texts", None)
+    if callable(enc_texts):
+        try:
+            param = inspect.signature(enc_texts).parameters.get("add_document_prefix")
+        except (TypeError, ValueError):
+            param = None
+        if param is not None and param.default is not inspect.Parameter.empty:
+            return param.default is None or bool(param.default)
+    tok = getattr(engine, "tokenizer", None)
+    return bool(getattr(tok, "document_prefix", "") and hasattr(tok, "encode_contextual_document"))
+
+
+_EMB2_Q512_QR_VECTOR_SPACE = "emb2_q512_qr_v1"
+_EMB2_Q512_DIM = 512
+
+
+def _resolve_embedding_api_vector_space(
+    raw_vector_space: Any,
+    *,
+    req_dims: Any,
+    target_dim: int,
+) -> tuple[str, str | None, int]:
+    """Validate HTTP API `vector_space` selector (`None` defaults to `'mrl'`; fail closed on mismatch)."""
+    if raw_vector_space is None:
+        return "mrl", None, target_dim
+    if isinstance(raw_vector_space, (bool, np.bool_)) or not isinstance(raw_vector_space, str):
+        raise ValueError(
+            f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+        )
+    if raw_vector_space == "mrl":
+        return "mrl", "mrl", target_dim
+    if raw_vector_space in ("q512_qr", _EMB2_Q512_QR_VECTOR_SPACE):
+        if req_dims is not None and int(target_dim) != _EMB2_Q512_DIM:
+            raise ValueError(
+                f"vector_space={raw_vector_space!r} requires dimensions={_EMB2_Q512_DIM} (or omitted), "
+                f"got dimensions={req_dims!r}"
+            )
+        return _EMB2_Q512_QR_VECTOR_SPACE, _EMB2_Q512_QR_VECTOR_SPACE, _EMB2_Q512_DIM
+    raise ValueError(
+        f"Unsupported vector_space {raw_vector_space!r}; expected 'mrl', 'q512_qr', or {_EMB2_Q512_QR_VECTOR_SPACE!r}"
+    )
+
+
 def run_embedding_request(
     engine: Any,
     req: dict[str, Any],
@@ -716,10 +802,10 @@ def run_embedding_request(
     inp = req.get("input")
     if isinstance(inp, str):
         texts = [inp]
-        is_single_query = bool(req.get("is_query", False))
+        is_single_query = bool(extract_request_param(req, "is_query", False))
     elif isinstance(inp, list) and all(isinstance(x, str) for x in inp):
         texts = inp
-        is_single_query = bool(req.get("is_query", False))
+        is_single_query = bool(extract_request_param(req, "is_query", False))
     else:
         return 400, {"error": {"message": "`input` must be a string or list of strings", "type": "invalid_request_error"}}
 
@@ -731,6 +817,7 @@ def run_embedding_request(
     max_dim = int(getattr(engine, "max_dim", default_dim))
     supports_dims = bool(getattr(engine, "supports_dimensions", False))
     req_dims = extract_request_param(req, "dimensions")
+    req_vector_space = extract_request_param(req, "vector_space", None)
     try:
         target_dim = resolve_embedding_dim(
             req_dims,
@@ -738,25 +825,62 @@ def run_embedding_request(
             default_dim=default_dim,
             supports_dimensions=supports_dims,
         )
+        enc_vector_space, resp_vector_space, target_dim = _resolve_embedding_api_vector_space(
+            req_vector_space,
+            req_dims=req_dims,
+            target_dim=target_dim,
+        )
     except ValueError as exc:
         return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}
 
+    if enc_vector_space != "mrl" and not (
+        accepts_kwarg(getattr(engine, "encode_query", None), "vector_space")
+        or accepts_kwarg(getattr(engine, "encode_corpus", None), "vector_space")
+    ):
+        return 400, {
+            "error": {
+                "message": f"Engine {type(engine).__name__!r} does not support vector_space={req_vector_space!r}",
+                "type": "invalid_request_error",
+            }
+        }
+
     req_model = str(req.get("model") or eff_model)
     if not texts:
-        return 200, {
+        empty_resp: dict[str, Any] = {
             "object": "list",
             "data": [],
             "model": req_model,
             "usage": {"prompt_tokens": 0, "total_tokens": 0},
         }
+        if resp_vector_space is not None:
+            empty_resp["vector_space"] = resp_vector_space
+        return 200, empty_resp
 
-    add_prefix = bool(req.get("add_query_prefix", False))
-    add_doc_prefix = bool(req.get("add_document_prefix", False))
-    prefix = req.get("prefix", None)
-    prompt_name = req.get("prompt_name", None)
-    req_mode = req.get("mode", None)
+    defaults_doc_prefix = _engine_defaults_document_prefix(engine)
+    raw_add_query = extract_request_param(req, "add_query_prefix", None)
+    raw_add_doc = extract_request_param(req, "add_document_prefix", None)
+    prefix = extract_request_param(req, "prefix", None)
+    prompt_name = extract_request_param(req, "prompt_name", None)
+    req_mode = extract_request_param(req, "mode", None)
     mode = req_mode if req_mode is not None else default_mode
 
+    add_prefix = (
+        bool(raw_add_query)
+        if raw_add_query is not None
+        else (is_single_query if defaults_doc_prefix else False)
+    )
+    if raw_add_doc is None:
+        add_doc_prefix = bool(
+            defaults_doc_prefix
+            and not is_single_query
+            and not add_prefix
+            and prefix is None
+            and prompt_name is None
+        )
+    else:
+        add_doc_prefix = bool(raw_add_doc)
+
+    eff_prefix = ""
     if hasattr(engine.tokenizer, "resolve_prefix"):
         eff_prefix = engine.tokenizer.resolve_prefix(
             prefix=prefix,
@@ -776,30 +900,69 @@ def run_embedding_request(
             max_length=max_seq_len,
         )
 
+    doc_prefix = getattr(engine.tokenizer, "document_prefix", "")
+    use_doc_span = bool(
+        eff_prefix
+        and doc_prefix
+        and eff_prefix.startswith(doc_prefix)
+        and hasattr(engine.tokenizer, "document_prefix_span")
+        and accepts_kwarg(engine.encode_corpus, "exclude_document_prefix")
+    )
+
     prompt_tokens = sum(len(x) for x in tok_lists)
     eng_lock = lock if lock is not None else get_engine_lock(engine)
-    with eng_lock:
-        if len(tok_lists) == 1 and (is_single_query or len(tok_lists[0]) <= ane_query_max_len):
-            q_kw: dict[str, Any] = {}
-            if req_dims is not None and accepts_kwarg(engine.encode_query, "dimensions"):
-                q_kw["dimensions"] = target_dim
-            if mode is not None:
-                if accepts_kwarg(engine.encode_query, "mode"):
-                    q_kw["mode"] = mode
-                elif accepts_kwarg(engine.encode_query, "prefer_ane"):
-                    if mode == "gpu":
-                        q_kw["prefer_ane"] = False
-                    elif mode == "ane":
-                        q_kw["prefer_ane"] = True
-            vecs = engine.encode_query(tok_lists[0], **q_kw)[None, :]
-        else:
-            c_kw: dict[str, Any] = {"mode": mode}
-            if req_dims is not None and accepts_kwarg(engine.encode_corpus, "dimensions"):
-                c_kw["dimensions"] = target_dim
-            vecs = engine.encode_corpus(tok_lists, **c_kw)
-        clear_mlx_arena(256)
+    try:
+        with eng_lock:
+            if not use_doc_span and len(tok_lists) == 1 and (is_single_query or len(tok_lists[0]) <= ane_query_max_len):
+                q_kw: dict[str, Any] = {}
+                if (req_dims is not None or enc_vector_space != "mrl") and accepts_kwarg(engine.encode_query, "dimensions"):
+                    q_kw["dimensions"] = target_dim
+                if accepts_kwarg(engine.encode_query, "vector_space"):
+                    q_kw["vector_space"] = enc_vector_space
+                elif enc_vector_space != "mrl":
+                    raise ValueError(
+                        f"Engine {type(engine).__name__!r}.encode_query does not support vector_space={req_vector_space!r}"
+                    )
+                if mode is not None:
+                    if accepts_kwarg(engine.encode_query, "mode"):
+                        q_kw["mode"] = mode
+                    elif accepts_kwarg(engine.encode_query, "prefer_ane"):
+                        if mode == "gpu":
+                            q_kw["prefer_ane"] = False
+                        elif mode == "ane":
+                            q_kw["prefer_ane"] = True
+                vecs = engine.encode_query(tok_lists[0], **q_kw)[None, :]
+            else:
+                c_kw: dict[str, Any] = {"mode": mode}
+                if (req_dims is not None or enc_vector_space != "mrl") and accepts_kwarg(engine.encode_corpus, "dimensions"):
+                    c_kw["dimensions"] = target_dim
+                if accepts_kwarg(engine.encode_corpus, "vector_space"):
+                    c_kw["vector_space"] = enc_vector_space
+                elif enc_vector_space != "mrl":
+                    raise ValueError(
+                        f"Engine {type(engine).__name__!r}.encode_corpus does not support vector_space={req_vector_space!r}"
+                    )
+                if use_doc_span:
+                    c_kw["exclude_document_prefix"] = True
+                vecs = engine.encode_corpus(tok_lists, **c_kw)
+            clear_mlx_arena(256)
+    except ValueError as exc:
+        return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}
 
-    vecs = truncate_and_normalize(vecs, target_dim)
+    if enc_vector_space != "mrl":
+        vecs = np.asarray(vecs, dtype=np.float32)
+        if vecs.ndim != 2 or int(vecs.shape[1]) != target_dim:
+            return 400, {
+                "error": {
+                    "message": (
+                        f"Expected {target_dim}D vectors for vector_space={enc_vector_space!r}, "
+                        f"got shape {vecs.shape} (MRL prefix truncation is disallowed)"
+                    ),
+                    "type": "invalid_request_error",
+                }
+            }
+    else:
+        vecs = truncate_and_normalize(vecs, target_dim)
     arr = np.asarray(vecs, dtype="<f4")
     if enc_fmt == "base64":
         data = [
@@ -809,12 +972,15 @@ def run_embedding_request(
     else:
         vecs_list = arr.astype(np.float32).tolist()
         data = [{"object": "embedding", "index": i, "embedding": vecs_list[i]} for i in range(len(vecs_list))]
-    return 200, {
+    resp: dict[str, Any] = {
         "object": "list",
         "data": data,
         "model": req_model,
         "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
     }
+    if resp_vector_space is not None:
+        resp["vector_space"] = resp_vector_space
+    return 200, resp
 
 
 def make_embedding_handler(
@@ -899,7 +1065,7 @@ def make_embedding_handler(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
-            self._send_error(500, str(exc), err_type="server_error")
+            self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     EmbeddingHandler.do_GET = do_GET  # type: ignore[method-assign]
     EmbeddingHandler.do_POST = do_POST  # type: ignore[method-assign]
@@ -978,6 +1144,27 @@ def _format_sse_tool_calls(
     return formatted
 
 
+def _token_usage(prompt: int, completion: int, cached: int) -> dict[str, Any]:
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": {"cached_tokens": min(prompt, max(0, cached))},
+    }
+
+
+def _completion_usage(items: Sequence[Any], stats: Mapping[str, Any] | None) -> dict[str, Any]:
+    from .cache_usage import cache_count
+
+    prompt = sum(int(it.prompt_tokens) for it in items)
+    completion = sum(int(it.completion_tokens) for it in items)
+    counts = [cache_count(it) for it in items]
+    cached = sum(count or 0 for count in counts)
+    if all(count is None for count in counts):
+        cached = cache_count(stats) or 0
+    return _token_usage(prompt, completion, cached)
+
+
 def build_chat_completion(
     req_model: str,
     item: Any,
@@ -997,22 +1184,7 @@ def build_chat_completion(
     reasoning = getattr(item, "reasoning", None)
     if reasoning:
         msg["reasoning"] = reasoning
-    usage_obj: dict[str, Any] = {
-        "prompt_tokens": int(item.prompt_tokens),
-        "completion_tokens": int(item.completion_tokens),
-        "total_tokens": int(item.prompt_tokens + item.completion_tokens),
-    }
-    if isinstance(stats, Mapping):
-        raw_cached = stats.get(
-            "cache_read_input_tokens",
-            stats.get("reused_tokens", stats.get("prefix_reused_tokens", 0)),
-        )
-        try:
-            cached_toks = max(0, int(raw_cached or 0))
-        except (TypeError, ValueError):
-            cached_toks = 0
-        if cached_toks > 0:
-            usage_obj["prompt_tokens_details"] = {"cached_tokens": min(cached_toks, int(item.prompt_tokens))}
+    usage_obj = _completion_usage([item], stats)
     payload: dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
         "object": "chat.completion",
@@ -1040,8 +1212,6 @@ def build_text_completion(
     extra_key: str | None = None,
 ) -> dict[str, Any]:
     """Format an OpenAI `/v1/completions` JSON response (single or batched prompts)."""
-    prompt_toks = sum(int(it.prompt_tokens) for it in items)
-    comp_toks = sum(int(it.completion_tokens) for it in items)
     payload: dict[str, Any] = {
         "id": f"cmpl-{uuid.uuid4().hex[:12]}",
         "object": "text_completion",
@@ -1051,15 +1221,42 @@ def build_text_completion(
             {"index": i, "text": it.text, "finish_reason": it.finish_reason}
             for i, it in enumerate(items)
         ],
-        "usage": {
-            "prompt_tokens": prompt_toks,
-            "completion_tokens": comp_toks,
-            "total_tokens": prompt_toks + comp_toks,
-        },
+        "usage": _completion_usage(items, stats),
     }
     if extra_key and stats is not None:
         payload[extra_key] = stats
     return payload
+
+
+def _matched_stop_reason(reason: str) -> str:
+    """A text match can shorten an answer but cannot turn a failure into success."""
+    return "stop" if reason in GENERATION_COMPLETIONS or reason in ("length", "max_tokens") else reason
+
+
+def _record_stops(serving: dict[str, Any], matched: bool) -> None:
+    for field in ("requested", "effective"):
+        serving[field] = {**serving.get(field, {}), "stop": True}
+    serving["stop_matched"] = matched
+
+
+def _stopped_item(item: Any, stops: Sequence[str], serving: dict[str, Any]) -> Any:
+    if not stops:
+        return item
+    text, found = apply_stop_sequences(item.text, stops)
+    _record_stops(serving, found is not None)
+    if not found:
+        return item
+    reason = _matched_stop_reason(item.finish_reason)
+    serving.update(finish_reason=reason, engine_finish_reason=item.finish_reason)
+    return SimpleNamespace(
+        text=text, finish_reason=reason, prompt_tokens=item.prompt_tokens, completion_tokens=item.completion_tokens,
+        reasoning=getattr(item, "reasoning", None), ttft_ms=getattr(item, "ttft_ms", None),
+    )
+
+
+# Capture the caller's policy when creating the iterator. Responses needs
+# evidence of completion, while chat accepts plain token iterators ending at EOF.
+_require_stream_finish_reason = ContextVar("require_stream_finish_reason", default=False)
 
 
 def iter_chat_sse_events(
@@ -1069,6 +1266,8 @@ def iter_chat_sse_events(
     include_usage: bool = False,
     request_start_perf: float | None = None,
     stats_out: dict[str, Any] | None = None,
+    stop_sequences: Sequence[str] = (),
+    require_finish_reason: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Yield incremental OpenAI `chat.completion.chunk` SSE events from a token stream or completed item."""
     t0 = request_start_perf if request_start_perf is not None else time.perf_counter()
@@ -1085,6 +1284,9 @@ def iter_chat_sse_events(
 
     is_completed_item = hasattr(item, "text") and not isinstance(item, Iterator)
     if is_completed_item:
+        if stop_sequences:
+            serving = stats_out.setdefault("serving", {}) if stats_out is not None else {}
+            item = _stopped_item(item, stop_sequences, serving)
         yield role_event
         raw_ttft = getattr(item, "ttft_ms", None)
         ttft_ms = round(float(raw_ttft), 3) if raw_ttft is not None else round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1149,33 +1351,31 @@ def iter_chat_sse_events(
             "ttft_ms": ttft_ms,
         }
         if include_usage:
-            usage_ev: dict[str, Any] = {
-                "prompt_tokens": prompt_toks,
-                "completion_tokens": comp_toks,
-                "total_tokens": prompt_toks + comp_toks,
-            }
-            cached_toks = 0
-            if stats_out is not None:
-                raw_c = stats_out.get(
-                    "cache_read_input_tokens",
-                    stats_out.get("reused_tokens", stats_out.get("prefix_reused_tokens", 0)),
-                )
-                try:
-                    cached_toks = max(0, int(raw_c or 0))
-                except (TypeError, ValueError):
-                    cached_toks = 0
-            if cached_toks > 0:
-                usage_ev["prompt_tokens_details"] = {"cached_tokens": min(cached_toks, prompt_toks)}
-            final_ev["usage"] = usage_ev
+            final_ev["usage"] = _completion_usage([item], stats_out)
+        if stats_out and "serving" in stats_out:
+            final_ev["serving"] = stats_out["serving"]
         yield final_ev
         return
 
     # Incremental token generator / iterable path
     ttft_ms_opt: float | None = None
     prompt_toks = 0
+    cached_tokens = 0
     explicit_comp_toks: int | None = None
     streamed_chunks = 0
-    finish_reason = "stop"
+    output_chunks = 0
+    source_chunks = 0
+    finish_reason = None
+    buffer = StopBuffer(stop_sequences)
+
+    def content_event(text: str) -> dict[str, Any]:
+        return {
+            "id": cmpl_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": req_model,
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+        }
 
     # Peek the first chunk BEFORE emitting the assistant role header so prefill /
     # first-token generation failures surface cleanly before HTTP 200 SSE commit.
@@ -1195,7 +1395,11 @@ def iter_chat_sse_events(
             yield from first_chunks
             yield from it_stream
 
+        from .cache_usage import cache_count
+
         for raw_chunk in _iter_peeked_stream():
+            # Backends may repeat the same request count on the first and final frames.
+            cached_tokens = max(cached_tokens, cache_count(raw_chunk) or 0)
             delta_text: str | None = None
             reasoning_text: str | None = None
             tool_calls_chunk: list[Mapping[str, Any]] | None = None
@@ -1246,8 +1450,14 @@ def iter_chat_sse_events(
                 if getattr(raw_chunk, "finish_reason", None) is not None:
                     finish_reason = str(raw_chunk.finish_reason)
 
-            if (delta_text or reasoning_text or tool_calls_chunk) and ttft_ms_opt is None:
-                ttft_ms_opt = round((time.perf_counter() - t0) * 1000.0, 3)
+            if delta_text or reasoning_text or tool_calls_chunk:
+                source_chunks += 1
+            if delta_text and stop_sequences:
+                delta_text = buffer.feed(delta_text)
+            if delta_text or reasoning_text or tool_calls_chunk:
+                output_chunks += 1
+                if ttft_ms_opt is None:
+                    ttft_ms_opt = round((time.perf_counter() - t0) * 1000.0, 3)
 
             if reasoning_text:
                 yield {
@@ -1259,13 +1469,10 @@ def iter_chat_sse_events(
                 }
             if delta_text:
                 streamed_chunks += 1
-                yield {
-                    "id": cmpl_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req_model,
-                    "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}],
-                }
+                yield content_event(delta_text)
+            if buffer.matched:
+                finish_reason = "stop" if finish_reason is None else _matched_stop_reason(finish_reason)
+                break
             if tool_calls_chunk:
                 formatted_tcs = _format_sse_tool_calls(tool_calls_chunk, tool_call_index)
                 tool_call_index += len(formatted_tcs)
@@ -1283,14 +1490,29 @@ def iter_chat_sse_events(
                         }
                     ],
                 }
+        if tail := buffer.flush():
+            output_chunks += 1
+            streamed_chunks += 1
+            yield content_event(tail)
+    except BaseException as exc:
+        if stats_out is not None:
+            reason = "cancelled" if isinstance(exc, (GeneratorExit, ConnectionError)) else (
+                "refused" if isinstance(exc, ValueError) else "unavailable" if getattr(exc, "status_code", None) == 503 else "error"
+            )
+            stats_out.setdefault("serving", {}).update(finish_reason=reason, chunks=output_chunks)
+        raise
     finally:
         close_fn = getattr(it_stream, "close", None)
         if callable(close_fn):
             close_fn()
 
+    if finish_reason is None:
+        finish_reason = "unknown" if require_finish_reason else "stop"
     eff_ttft_ms = ttft_ms_opt if ttft_ms_opt is not None else round((time.perf_counter() - t0) * 1000.0, 3)
     total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     eff_comp_toks = explicit_comp_toks if explicit_comp_toks is not None else streamed_chunks
+    # Flushing stop holdback can split one buffered response into two writes.
+    incremental = output_chunks > 1 and source_chunks > 1
     if stats_out is not None:
         stats_out.update(
             {
@@ -1298,10 +1520,18 @@ def iter_chat_sse_events(
                 "total_ms": total_ms,
                 "prompt_tokens": prompt_toks,
                 "completion_tokens": eff_comp_toks,
+                "cache_read_input_tokens": min(prompt_toks, cached_tokens),
                 "finish_reason": finish_reason,
-                "streaming": True,
+                "streaming": incremental,
             }
         )
+        if "serving" in stats_out:
+            if stop_sequences:
+                _record_stops(stats_out["serving"], bool(buffer.matched))
+            stats_out["serving"].update(
+                delivery="incremental" if incremental else "buffered",
+                chunks=output_chunks, finish_reason=finish_reason,
+            )
 
     end_ev: dict[str, Any] = {
         "id": cmpl_id,
@@ -1312,11 +1542,9 @@ def iter_chat_sse_events(
         "ttft_ms": eff_ttft_ms,
     }
     if include_usage:
-        end_ev["usage"] = {
-            "prompt_tokens": prompt_toks,
-            "completion_tokens": eff_comp_toks,
-            "total_tokens": prompt_toks + eff_comp_toks,
-        }
+        end_ev["usage"] = _token_usage(prompt_toks, eff_comp_toks, cached_tokens)
+    if stats_out and "serving" in stats_out:
+        end_ev["serving"] = stats_out["serving"]
     yield end_ev
 
 
@@ -1325,6 +1553,8 @@ def iter_completion_sse_events(
     items: list[Any],
     *,
     include_usage: bool = False,
+    stats: Mapping[str, Any] | None = None,
+    serving: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build OpenAI `text_completion` SSE events from generated item(s)."""
     cmpl_id = f"cmpl-{uuid.uuid4().hex[:12]}"
@@ -1341,15 +1571,27 @@ def iter_completion_sse_events(
             ],
         }
     ]
+    if serving is not None:
+        events[0]["serving"] = serving
     if include_usage:
-        prompt_toks = sum(int(it.prompt_tokens) for it in items)
-        comp_toks = sum(int(it.completion_tokens) for it in items)
-        events[0]["usage"] = {
-            "prompt_tokens": prompt_toks,
-            "completion_tokens": comp_toks,
-            "total_tokens": prompt_toks + comp_toks,
-        }
+        events[0]["usage"] = _completion_usage(items, stats)
     return events
+
+
+def _render_text_completion(
+    model: str, req: dict[str, Any], kw: dict[str, Any], items: list[Any], stats: Mapping[str, Any], extra_key: str,
+    stops: Sequence[str],
+) -> tuple[int, dict[str, Any] | list[dict[str, Any]], bool]:
+    stream = bool(req.get("stream"))
+    serving = dict(stats.get("serving") or _serving_stats(req, kw, "generate_batch"))
+    if stops:
+        items = [_stopped_item(it, stops, serving) for it in items]
+    serving.update(delivery="buffered" if stream else "batch", finish_reason=[it.finish_reason for it in items])
+    if stream:
+        serving["fallback_reason"] = "text completions use batch generation"
+        usage = bool((req.get("stream_options") or {}).get("include_usage"))
+        return 200, iter_completion_sse_events(model, items, include_usage=usage, stats=stats, serving=serving), True
+    return 200, build_text_completion(model, items, stats={**stats, "serving": serving}, extra_key=extra_key), False
 
 
 def _canonicalize_schema_for_key(node: Any, *, preserve_dict_order: bool = False) -> Any:
@@ -1381,7 +1623,52 @@ def schema_cache_key(schema: Any) -> str | None:
     return json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
 
 
+def _completion_kwargs(req: dict[str, Any], engine: Any, default_ws: Any) -> dict[str, Any]:
+    kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+    kw.pop("max_soft_tokens", None)
+    kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
+    suffix = req.get("suffix")
+    if suffix is not None:
+        if not isinstance(suffix, str):
+            raise ValueError("suffix must be a string")
+        if not getattr(engine, "supports_infill", False) and not _fn_has_explicit_kwarg(engine.generate_batch, "fim_suffix"):
+            raise ValueError("This model does not support fill-in-the-middle completion")
+        kw.update(fim_suffix=suffix, use_chat_template=False)
+    return kw
+
+
 def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSET) -> dict[str, Any]:
+    extra = req.get("extra_body")
+    if isinstance(extra, Mapping):
+        for key in ("enable_thinking", "reasoning_effort", "reasoning_budget", "thinking_budget_tokens",
+                    "answer_max_tokens", "tool_choice", "stop", "temperature", "top_p", "top_k"):
+            if req.get(key) is not None and extra.get(key) is not None and req[key] != extra[key]:
+                raise ValueError(f"Conflicting {key} and extra_body.{key}")
+    # Some clients always send neutral sampling options. Check both locations
+    # so a top-level default cannot hide a non-neutral extra_body value.
+    for options in (req, extra) if isinstance(extra, Mapping) else (req,):
+        for key, neutral in (("presence_penalty", 0), ("frequency_penalty", 0), ("logit_bias", {}),
+                             ("min_p", 0), ("typical_p", 1), ("scenario", None)):
+            value = options.get(key)
+            if value is not None and (isinstance(value, bool) or value != neutral):
+                raise ValueError(f"Unsupported generation option: {key}")
+    for key in ("enable_thinking", "use_chat_template", "compact", "preserve_thinking", "whitespace_flexible"):
+        val = extract_request_param(req, key)
+        if val is not None and not isinstance(val, bool):
+            raise ValueError(f"`{key}` must be a boolean")
+    for key in ("max_tokens", "max_completion_tokens", "top_k", "seed", "answer_max_tokens",
+                "reasoning_budget", "thinking_budget_tokens", "batch_size"):
+        val = extract_request_param(req, key)
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+            raise ValueError(f"`{key}` must be an integer")
+    max_tokens = extract_request_param(req, "max_tokens")
+    limit = extract_request_param(req, "max_completion_tokens")
+    if limit is not None and max_tokens is not None and limit != max_tokens:
+        raise ValueError("Conflicting max_tokens and max_completion_tokens")
+    for key in ("temperature", "top_p", "repetition_penalty"):
+        val = extract_request_param(req, key)
+        if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val)):
+            raise ValueError(f"`{key}` must be a finite number")
     whitespace = extract_request_param(
         req,
         "whitespace_flexible",
@@ -1390,14 +1677,18 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
     )
     kw: dict[str, Any] = {
         "json_schema": extract_json_schema(req),
-        "max_tokens": int(extract_request_param(req, "max_tokens", 512)),
+        "max_tokens": max_tokens if max_tokens is not None else (limit if limit is not None else 512),
         "temperature": float(extract_request_param(req, "temperature", 0.0)),
         "top_p": float(extract_request_param(req, "top_p", 1.0)),
         "seed": int(extract_request_param(req, "seed", 42)),
         "mode": extract_request_param(req, "mode"),
         "speculative": extract_request_param(req, "speculative"),
-        "enable_thinking": bool(extract_request_param(req, "enable_thinking", False)),
+        "enable_thinking": extract_request_param(req, "enable_thinking"),
     }
+    if kw["max_tokens"] < 0 or kw["temperature"] < 0 or not (0 < kw["top_p"] <= 1):
+        raise ValueError("Invalid max_tokens, temperature or top_p")
+    if extract_request_param(req, "preserve_thinking") is not None:
+        kw["preserve_thinking"] = extract_request_param(req, "preserve_thinking")
     if whitespace is not _UNSET:
         kw["whitespace_flexible"] = None if whitespace is None else bool(whitespace)
     sys_prompt = extract_request_param(req, "system_prompt")
@@ -1411,7 +1702,7 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
         kw["compact"] = bool(compact)
     reasoning_effort = extract_request_param(req, "reasoning_effort")
     if reasoning_effort is not None:
-        kw["reasoning_effort"] = str(reasoning_effort)
+        kw["reasoning_effort"] = reasoning_effort
     reasoning_budget = extract_request_param(req, "reasoning_budget")
     if reasoning_budget is not None:
         kw["reasoning_budget"] = int(reasoning_budget)
@@ -1431,10 +1722,14 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
         kw["top_k"] = int(top_k)
     stop = extract_request_param(req, "stop")
     if stop is not None:
-        kw["stop"] = [stop] if isinstance(stop, str) else list(stop) if isinstance(stop, Sequence) else stop
+        stops = [stop] if isinstance(stop, str) else stop
+        if not isinstance(stops, list) or not stops or any(not isinstance(x, str) or not x for x in stops):
+            raise ValueError("stop must be a nonempty string or list of nonempty strings")
+        kw["stop"] = stops
     rep_pen = extract_request_param(req, "repetition_penalty")
     if rep_pen is not None:
         kw["repetition_penalty"] = float(rep_pen)
+    check_requirements({**kw, "tool_choice": extract_request_param(req, "tool_choice")})
     return kw
 
 
@@ -1785,6 +2080,19 @@ def _engine_supports_multimodal(engine: Any) -> bool:
     return False
 
 
+def _multimodal_target(engine: Any) -> Any:
+    mm_fn = getattr(engine, "generate_multimodal_batch", None)
+    if callable(mm_fn):
+        return mm_fn
+    batch_fn = getattr(engine, "generate_batch", None)
+    if _fn_has_explicit_kwarg(batch_fn, "images_list"):
+        return batch_fn
+    generate = getattr(engine, "generate", None)
+    if _fn_has_explicit_kwarg(generate, "images"):
+        return generate
+    raise ValueError("This model does not support multimodal image inputs")
+
+
 def _dispatch_multimodal_engine_batch(
     engine: Any,
     prompts: list[Any],
@@ -1792,6 +2100,9 @@ def _dispatch_multimodal_engine_batch(
     kwargs: Mapping[str, Any],
 ) -> Any:
     """Dispatch a homogeneous multimodal batch to `generate_multimodal_batch` with clean fallbacks."""
+    load_vision = getattr(engine, "_ensure_vision_model", None)
+    if callable(load_vision) and load_vision() is None:
+        raise ValueError("This model has no loaded vision encoder")
     mm_fn = getattr(engine, "generate_multimodal_batch", None)
     if callable(mm_fn):
         mm_kw = _filter_supported_kwargs(mm_fn, kwargs)
@@ -2515,6 +2826,76 @@ def _fn_has_explicit_kwarg(fn: Any, name: str) -> bool:
     )
 
 
+def _prepare_generation_batch(
+    fn: Any, prompts: list[Any], kw: dict[str, Any], requested: Sequence[str] | None = None,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Shared concrete dispatch boundary for isolated workers and batch jobs."""
+    call_kw = dict(kw)
+    if requested is not None:
+        call_kw["_requested_options"] = list(requested)
+    check_requirements(call_kw)
+    if "fim_suffix" in call_kw and not (
+        _fn_has_explicit_kwarg(fn, "fim_suffix") or getattr(getattr(fn, "__self__", None), "_delegates_generation", False)
+    ):
+        raise ValueError("This model does not support fill-in-the-middle completion")
+    if call_kw.pop("tool_choice", None) == "none":
+        call_kw.pop("tools", None)
+    if call_kw.get("tools") and not (
+        _fn_has_explicit_kwarg(fn, "tools") or getattr(getattr(fn, "__self__", None), "_delegates_generation", False)
+    ):
+        tools = call_kw.pop("tools")
+        if any(not isinstance(p, list) for p in prompts):
+            raise ValueError("Tool definitions require chat messages")
+        prompts = [_inject_openai_tools_into_messages(p, tools) for p in prompts]
+    return prompts, checked_kwargs(fn, call_kw)
+
+
+def _requested_options(req: Mapping[str, Any], kw: Mapping[str, Any]) -> list[str]:
+    """Keep requested fields distinct from parser and adapter defaults through IPC."""
+    requested = {k for k in kw if extract_request_param(req, k) is not None}
+    if kw.get("json_schema") is not None:
+        requested.add("json_schema")
+    if extract_request_param(req, "max_completion_tokens") is not None:
+        requested.add("max_tokens")
+    return sorted(requested)
+
+
+def _preflight_generation(fn: Any, req: dict[str, Any], kw: dict[str, Any]) -> dict[str, Any]:
+    requested = _requested_options(req, kw)
+    if extract_request_param(req, "max_soft_tokens") is not None and "max_soft_tokens" not in kw:
+        raise ValueError("max_soft_tokens requires an image")
+    if req.get("prompt") is not None and extract_request_param(req, "tools"):
+        raise ValueError("Tool definitions require chat messages")
+    owner = getattr(fn, "__self__", None)
+    if getattr(owner, "dispatcher", None) is not None:
+        # The dispatcher validates its chosen slot backend, not the wrapper.
+        return {**kw, "_requested_options": requested}
+    call_kw = checked_kwargs(fn, {**kw, "_requested_options": requested})
+    if getattr(owner, "_delegates_generation", False):
+        return call_kw
+    # Micro-batching needs the default columns even on legacy, strict engines.
+    # Filter these at the final call after validating all explicit options.
+    for key in ("thinking_budget_tokens", "reasoning_budget"):
+        if key not in call_kw:
+            kw.pop(key, None)
+    return {**kw, **call_kw}
+
+
+def _serving_stats(req: dict[str, Any], kw: dict[str, Any], route: str) -> dict[str, Any]:
+    requested = {k: kw.get(k) for k in _requested_options(req, kw)}
+    return {"requested": settings(requested), "effective": settings(kw), "route": route, "fallback_reason": None}
+
+
+def _batch_stats(stats: Mapping[str, Any], ctx: Mapping[str, Any], item: Any, *, stream: bool) -> dict[str, Any]:
+    result = dict(stats)
+    serving = dict(result.get("serving") or ctx["serving"])
+    serving.update(delivery="buffered" if stream else "batch", finish_reason=item.finish_reason)
+    if stream and not serving.get("fallback_reason"):
+        serving["fallback_reason"] = "no compatible incremental stream"
+    result["serving"] = serving
+    return result
+
+
 def _prepare_openai_chat_request(
     engine: Any,
     req: dict[str, Any],
@@ -2530,18 +2911,16 @@ def _prepare_openai_chat_request(
         target_fn = (
             stream_fn
             if (is_stream and callable(stream_fn) and _fn_has_explicit_kwarg(stream_fn, "images"))
-            else (
-                getattr(engine, "generate_multimodal_batch", None)
-                or getattr(engine, "generate_batch", None)
-                or getattr(engine, "generate", None)
-            )
+            else _multimodal_target(engine)
         )
     else:
         target_fn = stream_fn if (is_stream and callable(stream_fn)) else getattr(engine, "generate_batch", None)
     eff_msgs = msgs
     canon_tools: list[dict[str, Any]] | None = None
 
-    if "tools" in kw and isinstance(kw["tools"], Sequence) and not isinstance(kw["tools"], (str, bytes)):
+    if extract_request_param(req, "tool_choice") == "none":
+        kw.pop("tools", None)
+    elif "tools" in kw and isinstance(kw["tools"], Sequence) and not isinstance(kw["tools"], (str, bytes)):
         canon_tools = canonicalize_openai_tools(kw["tools"])
         kw["tools"] = canon_tools
     else:
@@ -2552,11 +2931,13 @@ def _prepare_openai_chat_request(
                 raise ValueError("`tools` must be a list of tool definition objects")
             if raw_tools and raw_tc != "none":
                 canon_tools = canonicalize_openai_tools(raw_tools)
-                if _fn_has_explicit_kwarg(target_fn, "tools"):
+                if _fn_has_explicit_kwarg(target_fn, "tools") or getattr(engine, "_delegates_generation", False):
                     kw["tools"] = canon_tools
                 else:
                     eff_msgs = _inject_openai_tools_into_messages(msgs, canon_tools)
 
+    if canon_tools:
+        check_requirements({**kw, "tools": canon_tools})
     raw_session_id = extract_request_param(req, "session_id")
     if raw_session_id is not None and (not isinstance(raw_session_id, str) or not raw_session_id.strip()):
         raise ValueError("`session_id` must be a non-empty string")
@@ -2575,7 +2956,13 @@ def _prepare_openai_chat_request(
         canon_tools=canon_tools,
         prompt_cache_key=(raw_cache_key.strip() if isinstance(raw_cache_key, str) and raw_cache_key.strip() else None),
     )
+    kw = _preflight_generation(target_fn, req, kw)
+    serving = _serving_stats(req, kw, target_fn.__name__)
+    if canon_tools and "tools" not in kw:
+        serving["requested"]["tools"] = True
+        serving["fallback_reason"] = "tools supplied as prompt text"
     ctx = {
+        "serving": serving,
         "should_pin": should_pin,
         "pin_ttl": pin_ttl,
         "cache_breakpoints": bp_count,
@@ -2725,6 +3112,9 @@ def _extra_key_value(value: Any) -> Any:
         return json.dumps(value, sort_keys=False, ensure_ascii=False, separators=(",", ":"), default=repr)
 
 
+_before_adapter_dispatch: ContextVar[Callable[[], None] | None] = ContextVar("before_adapter_dispatch", default=None)
+
+
 @dataclass
 class _PendingChatRequest:
     key: tuple[Any, ...]
@@ -2732,6 +3122,7 @@ class _PendingChatRequest:
     max_tokens: int
     kwargs: dict[str, Any]
     images_list: list[list[Any]] | None = None
+    before_dispatch: Callable[[], None] | None = field(default_factory=_before_adapter_dispatch.get)
     done: threading.Event = field(default_factory=threading.Event)
     items: list[Any] | None = None
     stats: dict[str, Any] | None = None
@@ -2776,16 +3167,24 @@ class ChatMicroBatcher:
         seed: int,
         mode: str | None = None,
         speculative: bool | None = None,
-        whitespace_flexible: bool | None = True,
-        use_chat_template: bool = True,
-        enable_thinking: bool = False,
+        whitespace_flexible: bool | None = _UNSET,
+        use_chat_template: bool = _UNSET,
+        enable_thinking: bool | None = None,
         system_prompt: str | None = None,
         compact: bool | None = None,
         images_list: list[list[Any]] | None = None,
         **extra_kwargs: Any,
     ) -> _PendingChatRequest:
         eff_seed = 0 if float(temperature) == 0.0 else int(seed)
+        requested = extra_kwargs.pop("_requested_options", None)
         clean_extra = {k: v for k, v in extra_kwargs.items() if v is not None}
+        implicit = set()
+        if whitespace_flexible is _UNSET:
+            whitespace_flexible = True
+            implicit.add("whitespace_flexible")
+        if use_chat_template is _UNSET:
+            use_chat_template = True
+            implicit.add("use_chat_template")
         # Partition buckets by `max_tokens` and modality so shorter or text-only requests never stall
         # behind or force mixed-batch sequential fallback on multimodal EarlyExit14 rolling prefill.
         key = (
@@ -2799,7 +3198,7 @@ class ChatMicroBatcher:
             speculative,
             whitespace_flexible,
             bool(use_chat_template),
-            bool(enable_thinking),
+            enable_thinking,
             system_prompt,
             compact,
             tuple((k, _extra_key_value(v)) for k, v in sorted(clean_extra.items())),
@@ -2814,13 +3213,23 @@ class ChatMicroBatcher:
             "speculative": speculative,
             "whitespace_flexible": whitespace_flexible,
             "use_chat_template": bool(use_chat_template),
-            "enable_thinking": bool(enable_thinking),
+            "enable_thinking": enable_thinking,
             **clean_extra,
         }
         if compact is not None:
             kwargs["compact"] = bool(compact)
         if system_prompt is not None:
             kwargs["system_prompt"] = system_prompt
+        target = _multimodal_target(self.engine) if images_list is not None else self.engine.generate_batch
+        if requested is None:
+            # Direct Python submissions have not been through adapter preflight.
+            requested = sorted(k for k, value in kwargs.items() if k not in implicit and value is not None)
+            prompts, kwargs = _prepare_generation_batch(target, prompts, kwargs, requested)
+        else:
+            # Adapters already chose native tools or their prompt fallback.
+            kwargs = checked_kwargs(target, {**kwargs, "_requested_options": requested})
+        if "_requested_options" in kwargs:
+            key += (tuple(kwargs["_requested_options"]),)
         return _PendingChatRequest(
             key=key,
             prompts=prompts,
@@ -2830,6 +3239,16 @@ class ChatMicroBatcher:
         )
 
     def _enqueue_and_wait(self, entry: _PendingChatRequest) -> tuple[list[Any], dict[str, Any]]:
+        from .batch_identity import expected_stamp
+
+        # A shared leader runs followers in its own thread and context. Keep
+        # verified calls on the admitting thread while sharing the engine lock.
+        if expected_stamp.get() is not None:
+            isolated = ChatMicroBatcher(self.engine, lock=self._engine_lock, max_batch_size=self.max_batch_size)
+            return isolated._queue_entry(entry)
+        return self._queue_entry(entry)
+
+    def _queue_entry(self, entry: _PendingChatRequest) -> tuple[list[Any], dict[str, Any]]:
         leader_token: int | None = None
         with self._cv:
             self._pending.append(entry)
@@ -2869,9 +3288,9 @@ class ChatMicroBatcher:
         seed: int,
         mode: str | None = None,
         speculative: bool | None = None,
-        whitespace_flexible: bool | None = True,
-        use_chat_template: bool = True,
-        enable_thinking: bool = False,
+        whitespace_flexible: bool | None = _UNSET,
+        use_chat_template: bool = _UNSET,
+        enable_thinking: bool | None = None,
         system_prompt: str | None = None,
         compact: bool | None = None,
         images: Sequence[Any] | None = None,
@@ -2910,9 +3329,9 @@ class ChatMicroBatcher:
         seed: int,
         mode: str | None = None,
         speculative: bool | None = None,
-        whitespace_flexible: bool | None = True,
-        use_chat_template: bool = True,
-        enable_thinking: bool = False,
+        whitespace_flexible: bool | None = _UNSET,
+        use_chat_template: bool = _UNSET,
+        enable_thinking: bool | None = None,
         system_prompt: str | None = None,
         compact: bool | None = None,
         **extra_kwargs: Any,
@@ -2959,7 +3378,9 @@ class ChatMicroBatcher:
                 total_prompts = len(head.prompts)
                 keep: list[_PendingChatRequest] = []
                 for req in self._pending:
-                    if total_prompts + len(req.prompts) <= self.max_batch_size and req.key == head.key:
+                    # Cancelling a fallback must not fail an unrelated interactive request.
+                    if (total_prompts + len(req.prompts) <= self.max_batch_size and req.key == head.key
+                            and req.before_dispatch is head.before_dispatch):
                         batch.append(req)
                         total_prompts += len(req.prompts)
                     else:
@@ -2978,10 +3399,11 @@ class ChatMicroBatcher:
                         flat_images.extend(req.images_list)
             batch_max_tokens = int(head.max_tokens)
             run_kwargs = dict(head.kwargs)
-            run_kwargs["max_tokens"] = batch_max_tokens
 
             try:
                 with self._engine_lock:
+                    if head.before_dispatch is not None:
+                        head.before_dispatch()
                     if is_multimodal and flat_images is not None:
                         res = _dispatch_multimodal_engine_batch(
                             self.engine,
@@ -2994,7 +3416,9 @@ class ChatMicroBatcher:
                     clear_mlx_arena(256)
                 if len(res.items) != len(flat_prompts):
                     raise RuntimeError(f"Expected {len(flat_prompts)} items from generate_batch, got {len(res.items)}")
-                base_stats = dict(getattr(res, "stats", {}) or {})
+                from .cache_usage import client_stats
+
+                base_stats = client_stats(getattr(res, "stats", None), len(batch))
                 base_stats["coalesced_batch_size"] = len(flat_prompts)
                 base_stats["batch_max_tokens"] = batch_max_tokens
                 if is_multimodal:
@@ -3142,8 +3566,8 @@ class OpenAIChatAdapter:
             stream_sig_fn = stream_fn
         try:
             kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
+            stops = kw.pop("stop", [])
             kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
-            kw.pop("batch_size", None)
             norm_msgs, images = parse_openai_multimodal_messages(
                 msgs,
                 allow_local_image_files=self.allow_local_image_files,
@@ -3175,7 +3599,7 @@ class OpenAIChatAdapter:
                 norm_msgs,
                 kw,
                 is_stream=is_stream,
-                stream_fn=(stream_sig_fn if has_images else (raw_engine_stream or stream_sig_fn)),
+                stream_fn=(raw_engine_stream if getattr(self.engine, "_delegates_generation", False) else stream_sig_fn),
                 has_images=has_images,
             )
         except _PayloadTooLargeError as exc:
@@ -3197,7 +3621,7 @@ class OpenAIChatAdapter:
             )
             if can_stream_directly:
                 assert callable(stream_fn)
-                stats_box: dict[str, Any] = {}
+                stats_box: dict[str, Any] = {"serving": ctx["serving"]}
                 self.last_stream_stats = stats_box
                 hdrs: dict[str, str] = {}
                 if ctx.get("prefix_hash"):
@@ -3206,16 +3630,22 @@ class OpenAIChatAdapter:
                 stream_kw = (
                     _filter_supported_kwargs(stream_sig_fn, {**kw, "images": images})
                     if has_images
-                    else dict(kw)
+                    else _filter_supported_kwargs(stream_sig_fn, kw)
                 )
+                if getattr(self.engine, "_delegates_generation", False):
+                    stream_kw["_serving_stats"] = ctx["serving"]
 
                 def _pinned_stream() -> Iterator[Any]:
                     yielded = False
+                    stream = stream_fn(eff_msgs, **stream_kw)
                     try:
-                        for chunk in stream_fn(eff_msgs, **stream_kw):
+                        for chunk in stream:
                             yielded = True
                             yield chunk
                     finally:
+                        close = getattr(stream, "close", None)
+                        if callable(close):
+                            close()
                         if yielded and not has_images:
                             _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
 
@@ -3227,14 +3657,19 @@ class OpenAIChatAdapter:
                         include_usage=include_usage,
                         request_start_perf=t0,
                         stats_out=stats_box,
+                        stop_sequences=stops,
+                        require_finish_reason=_require_stream_finish_reason.get(),
                     ),
                     True,
                 )
-            item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
-            if not has_images:
-                _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            stats_box = dict(stats)
+        kw.setdefault("_requested_options", _requested_options(req, kw))
+        item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
+        if not has_images:
+            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if is_stream:
+            stats_box = _batch_stats(stats, ctx, item, stream=True)
+            item = _stopped_item(item, stops, stats_box["serving"])
             self.last_stream_stats = stats_box
             raw_ttft = getattr(item, "ttft_ms", None)
             ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
@@ -3261,13 +3696,10 @@ class OpenAIChatAdapter:
                 True,
             )
 
-        item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
-        if not has_images:
-            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         raw_ttft = getattr(item, "ttft_ms", None)
         ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
-        eff_stats = dict(stats) if isinstance(stats, Mapping) else {}
+        eff_stats = _batch_stats(stats, ctx, item, stream=False)
+        item = _stopped_item(item, stops, eff_stats["serving"])
         hdrs, cached_toks = _build_openai_telemetry_headers(
             item,
             eff_stats,
@@ -3296,14 +3728,12 @@ class OpenAIChatAdapter:
             return 400, {"error": {"message": "`prompt` must be a non-empty string or list of strings", "type": "invalid_request_error"}}, False
 
         req_model = str(req.get("model") or model_name or self.model_name)
-        kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
-        kw.pop("max_soft_tokens", None)
-        kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
+        kw = _completion_kwargs(req, self.engine, self.default_whitespace_flexible)
+        stops = kw.pop("stop", [])
+        kw = _preflight_generation(self.engine.generate_batch, req, kw)
+        kw.setdefault("_requested_options", _requested_options(req, kw))
         items, stats = self.batcher.submit_prompts(prompts, **kw)
-        if bool(req.get("stream", False)):
-            sopts = req.get("stream_options") or {}
-            return 200, iter_completion_sse_events(req_model, items, include_usage=bool(sopts.get("include_usage", False))), True
-        return 200, build_text_completion(req_model, items, stats=stats, extra_key=self.extra_key), False
+        return _render_text_completion(req_model, req, kw, items, stats, self.extra_key, stops)
 
 
 def make_chat_handler(
@@ -3395,7 +3825,7 @@ def make_chat_handler(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
-            self._send_error(500, str(exc), err_type="server_error")
+            self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
         dispatch_delete_session_http(self, adapter=adapter)
@@ -3448,6 +3878,8 @@ def dispatch_chat_completion(
     stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None) if stream else None
     try:
         kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+        stops = kw.pop("stop", [])
+        kw["use_chat_template"] = extract_request_param(req, "use_chat_template", True)
         norm_msgs, images = parse_openai_multimodal_messages(
             msgs,
             allow_local_image_files=bool(getattr(engine_or_adapter, "allow_local_image_files", False)),
@@ -3494,8 +3926,10 @@ def dispatch_chat_completion(
             stream_kw = (
                 _filter_supported_kwargs(stream_fn, {**kw, "images": images})
                 if has_images
-                else dict(kw)
+                else _filter_supported_kwargs(stream_fn, kw)
             )
+            if getattr(engine_or_adapter, "_delegates_generation", False):
+                stream_kw["_serving_stats"] = ctx["serving"]
 
             def _locked_gen() -> Iterator[Any]:
                 yielded = False
@@ -3509,19 +3943,24 @@ def dispatch_chat_completion(
                             _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
                         clear_mlx_arena(256)
 
-            return 200, iter_chat_sse_events(eff_model, _locked_gen(), include_usage=include_usage, request_start_perf=t0), True
+            return 200, iter_chat_sse_events(eff_model, _locked_gen(), include_usage=include_usage,
+                                             request_start_perf=t0, stats_out={"serving": ctx["serving"]},
+                                             stop_sequences=stops,
+                                             require_finish_reason=_require_stream_finish_reason.get()), True
 
     t0_batch = time.perf_counter()
     with eng_lock:
         if has_images and images is not None:
             res = _dispatch_multimodal_engine_batch(engine_or_adapter, [eff_msgs], [images], kw)
         else:
-            res = engine_or_adapter.generate_batch([eff_msgs], **kw)
+            fn = engine_or_adapter.generate_batch
+            res = fn([eff_msgs], **_filter_supported_kwargs(fn, kw))
             _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
         clear_mlx_arena(256)
     elapsed_ms = (time.perf_counter() - t0_batch) * 1000.0
     item = res.items[0]
-    eff_stats = dict(getattr(res, "stats", {}) or {})
+    eff_stats = _batch_stats(getattr(res, "stats", {}) or {}, ctx, item, stream=stream)
+    item = _stopped_item(item, stops, eff_stats["serving"])
     if has_images:
         eff_stats["multimodal_batch"] = True
     raw_ttft = getattr(item, "ttft_ms", None)
@@ -3575,18 +4014,15 @@ def dispatch_completion(
 
     eff_model = str(req.get("model") or model_name or getattr(engine_or_adapter, "model_name", "fast-chat"))
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", _UNSET)
-    kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
-    kw.pop("max_soft_tokens", None)
-    kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
+    kw = _completion_kwargs(req, engine_or_adapter, default_ws)
+    stops = kw.pop("stop", [])
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
+    fn = engine_or_adapter.generate_batch
+    kw = _preflight_generation(fn, req, kw)
     with eng_lock:
-        res = engine_or_adapter.generate_batch(prompts, **kw)
+        res = fn(prompts, **_filter_supported_kwargs(fn, kw))
         clear_mlx_arena(256)
-    stream = bool(req.get("stream", False))
-    if stream:
-        sopts = req.get("stream_options") or {}
-        return 200, iter_completion_sse_events(eff_model, res.items, include_usage=bool(sopts.get("include_usage", False))), True
-    return 200, build_text_completion(eff_model, res.items, stats=res.stats, extra_key=extra_key), False
+    return _render_text_completion(eff_model, req, kw, res.items, res.stats, extra_key, stops)
 
 
 def _resolve_route_target(
@@ -3623,6 +4059,31 @@ def _resolve_route_target(
     return chosen, registry[chosen], None
 
 
+def _cache_summary(engine: Any) -> dict[str, Any]:
+    """Return numeric prefix counters only. Cold workers must stay cold."""
+    get_stats = getattr(engine, "prefix_tree_stats", None)
+    status = engine.status()
+    result = {"state": status["state"], "generation": status.get("generation")}
+    if not status.get("loaded") or not callable(get_stats):
+        return result
+    stats = get_stats()
+    keys = (
+        "bytes_held", "byte_budget", "chunk_tokens", "node_count", "hits", "misses",
+        "reused_tokens", "evicted_nodes", "pinned_bytes_held", "disk_bytes_held",
+        "disk_byte_budget", "disk_entries", "disk_hits", "disk_misses", "disk_evictions",
+        "disk_writes", "disk_corruptions",
+    )
+    for key in keys:
+        if isinstance(stats.get(key), int):
+            result[key] = stats[key]
+    for prefix in ("", "disk_"):
+        if prefix + "hits" in result:
+            hits = result[prefix + "hits"]
+            lookups = hits + result.get(prefix + "misses", 0)
+            result[prefix + "hit_rate"] = hits / lookups if lookups else 0.0
+    return result
+
+
 def make_unified_handler(
     *,
     embedding_engines: dict[str, Any] | None = None,
@@ -3637,6 +4098,10 @@ def make_unified_handler(
     model_aliases: Mapping[str, str] | None = None,
     model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     batch_storage_dir: str | Path | None = None,
+    batch_job_views: bool = False,
+    batch_concurrency: int = 1,
+    batch_chunks_per_job: int = 1,
+    batch_chunk_size: int = 32,
     fast_worker_executor: Any | None = None,
     model_batch_targets: Mapping[str, Any] | None = None,
     cors_allowed_origins: Sequence[str] | None = None,
@@ -3708,6 +4173,13 @@ def make_unified_handler(
                 if agx_snap is not None:
                     health_payload["agx_telemetry"] = agx_snap
             self._send_json(200, health_payload)
+        elif self.path == "/v1/cache":
+            try:
+                models = {mid: _cache_summary(lifecycle_map[mid]) for mid in chat_map if mid in lifecycle_map}
+            except (RuntimeError, TimeoutError, OSError):
+                self._send_error(503, "Unable to read model cache statistics")
+                return
+            self._send_json(200, {"models": models})
         elif lifecycle_map and self.path == "/v1/lifecycle":
             self._send_json(
                 200,
@@ -3736,6 +4208,41 @@ def make_unified_handler(
             self._send_error(404, f"Not found: {self.path}")
 
     def do_POST(self: JsonHTTPHandler) -> None:
+        if self.path == "/v1/cache/evict":
+            body = self._read_optional_json_body()
+            if body is None:
+                return
+            model = body.get("model")
+            clear_disk = body.get("clear_disk", False)
+            if not isinstance(model, str) or not model.strip() or not isinstance(clear_disk, bool):
+                self._send_error(400, "Expected a model name and optional boolean clear_disk")
+                return
+            mid, _, err = _resolve_route_target(chat_map, None, model, "chat", aliases=aliases)
+            if err is not None:
+                self._send_json(*err)
+                return
+            manager = getattr(self, "_batch_manager", None)
+            clear = getattr(lifecycle_map.get(mid), "clear_prefix_cache", None)
+            if not callable(clear):
+                self._send_error(501, "Cache eviction unavailable for this model")
+                return
+            try:
+                batch = clear_disk and manager and manager.evict_batch_cache(mid, self.headers)
+                result = clear(clear_disk=clear_disk)
+            except ValueError as exc:
+                self._send_error(501, str(exc))
+                return
+            except (RuntimeError, TimeoutError, OSError):
+                self._send_error(503, "Model cache eviction failed")
+                return
+            if batch:
+                result = {**(result or {}), "batch_cache_cleared": True,
+                          "interactive_cache_cleared": result is not None}
+            if result is None:
+                self._send_error(409, "Cache eviction requires a loaded, idle worker")
+                return
+            self._send_json(200, {"model": mid, "clear_disk": clear_disk, **result})
+            return
         if lifecycle_map and self.path == "/v1/lifecycle/evict":
             body = self._read_optional_json_body()
             if body is None:
@@ -3851,7 +4358,7 @@ def make_unified_handler(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
-            self._send_error(500, str(exc), err_type="server_error")
+            self._send_error(503 if getattr(exc, "status_code", None) == 503 else 500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
         dispatch_delete_session_http(self, chat_engines=chat_map)
@@ -3881,6 +4388,19 @@ def make_unified_handler(
             model_aliases=aliases,
             response_store=resp_store,
         )
+    if enable_ollama and (chat_map or emb_map):
+        from .ollama_api import attach_ollama_routes
+
+        handler = attach_ollama_routes(
+            handler,
+            chat_engines=chat_map,
+            embedding_engines=emb_map,
+            default_chat_model=default_chat_model,
+            default_embedding_model=default_embedding_model,
+            model_aliases=aliases,
+            model_metadata=model_metadata,
+        )
+    # Attach batches last. Opening a journal can immediately resume pending jobs.
     if enable_batches and (chat_map or emb_map):
         from .batch_api import attach_batch_routes
 
@@ -3893,20 +4413,12 @@ def make_unified_handler(
             model_aliases=aliases,
             response_store=resp_store,
             storage_dir=batch_storage_dir,
+            batch_job_views=batch_job_views,
+            batch_concurrency=batch_concurrency,
+            batch_chunks_per_job=batch_chunks_per_job,
+            batch_chunk_size=batch_chunk_size,
             fast_worker_executor=fast_worker_executor,
             model_batch_targets=model_batch_targets,
-        )
-    if enable_ollama and (chat_map or emb_map):
-        from .ollama_api import attach_ollama_routes
-
-        handler = attach_ollama_routes(
-            handler,
-            chat_engines=chat_map,
-            embedding_engines=emb_map,
-            default_chat_model=default_chat_model,
-            default_embedding_model=default_embedding_model,
-            model_aliases=aliases,
-            model_metadata=model_metadata,
         )
     return handler
 
@@ -3937,6 +4449,10 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
         model_aliases: Mapping[str, str] | None = None,
         model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
         batch_storage_dir: str | Path | None = None,
+        batch_job_views: bool = False,
+        batch_concurrency: int = 1,
+        batch_chunks_per_job: int = 1,
+        batch_chunk_size: int = 32,
         fast_worker_executor: Any | None = None,
         model_batch_targets: Mapping[str, Any] | None = None,
         cors_allowed_origins: Sequence[str] | None = None,
@@ -3952,31 +4468,49 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
                     prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
                     model_subdir=mid,
                 )
-        handler_cls = make_unified_handler(
-            embedding_engines=self.embedding_engines,
-            chat_engines=self.chat_engines,
-            default_embedding_model=default_embedding_model,
-            default_chat_model=default_chat_model,
-            max_body_bytes=max_body_bytes,
-            enable_anthropic=enable_anthropic,
-            enable_responses=enable_responses,
-            enable_batches=enable_batches,
-            enable_ollama=enable_ollama,
-            model_aliases=model_aliases,
-            model_metadata=model_metadata,
-            batch_storage_dir=batch_storage_dir,
-            fast_worker_executor=fast_worker_executor,
-            model_batch_targets=model_batch_targets,
-            cors_allowed_origins=cors_allowed_origins,
-            include_agx_telemetry=include_agx_telemetry,
-        )
+        from .worker_bridge import FastWorkerBatchExecutor
+        if (isinstance(fast_worker_executor, FastWorkerBatchExecutor)
+                and (fast_worker_executor.approved_node or fast_worker_executor.cache_scope)
+                and (not batch_storage_dir or host not in ("127.0.0.1", "::1", "localhost"))):
+            raise ValueError("Private batch modes require a loopback bind and durable storage")
+        if not 1 <= batch_chunk_size <= 32:
+            raise ValueError("Batch chunk size must be between 1 and 32")
+        # Bind before opening the batch journal. No requests are served until start().
         super().__init__(
-            handler_cls,
+            JsonHTTPHandler,
             host=host,
             port=port,
             mlx_cache_limit_mb=mlx_cache_limit_mb,
             use_wired_limit=use_wired_limit,
         )
+        try:
+            handler_cls = make_unified_handler(
+                embedding_engines=self.embedding_engines,
+                chat_engines=self.chat_engines,
+                default_embedding_model=default_embedding_model,
+                default_chat_model=default_chat_model,
+                max_body_bytes=max_body_bytes,
+                enable_anthropic=enable_anthropic,
+                enable_responses=enable_responses,
+                enable_batches=enable_batches,
+                enable_ollama=enable_ollama,
+                model_aliases=model_aliases,
+                model_metadata=model_metadata,
+                batch_storage_dir=batch_storage_dir,
+                batch_job_views=batch_job_views,
+                batch_concurrency=batch_concurrency,
+                batch_chunks_per_job=batch_chunks_per_job,
+                batch_chunk_size=batch_chunk_size,
+                fast_worker_executor=fast_worker_executor,
+                model_batch_targets=model_batch_targets,
+                cors_allowed_origins=cors_allowed_origins,
+                include_agx_telemetry=include_agx_telemetry,
+            )
+            self.httpd.RequestHandlerClass = handler_cls
+            self._lifecycle_evict = handler_cls._supports_lifecycle_evict
+        except BaseException:
+            self.httpd.server_close()
+            raise
 
 
 __all__ = [

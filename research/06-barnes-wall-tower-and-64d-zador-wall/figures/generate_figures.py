@@ -85,7 +85,7 @@ def make_fig1():
     # Shade exact crossing window m in {3, 4, 5, 6}
     ax1.axvspan(2.75, 6.25, color=C_BLUE, alpha=0.08, label=r"Beats $G_{\mathrm{CS}}$: $m \in \{3,4,5,6\}$")
     ax1.set_yscale("log")
-    ax1.set_ylim(5e-5, 0.14)
+    ax1.set_ylim(8e-6, 0.14)
     ax1.set_xticks(ms)
     ax1.set_xticklabels([f"$m={m}$\n({1<<m}D)" for m in ms], fontsize=7.8)
     ax1.set_ylabel(r"Dimension-scaled excess $n\cdot(G - G(B_n))$")
@@ -140,6 +140,10 @@ def make_fig2():
             ax1.annotate("0.00%\n(Cao et al.\nnorm-40 gap)", xy=(r, 0.8), xytext=(r, 12.5),
                          ha="center", fontsize=7.6, color=C_RED, fontweight="bold",
                          arrowprops=dict(arrowstyle="->", color=C_RED, lw=1.1))
+        elif k == 48:
+            # Place 40.2% label cleanly to the right of the vertical dotted MC rho^2_crit = 2.124 line
+            ax1.text(r + 0.04, sh + 2.4, f"{sh:.1f}%", ha="left", va="bottom", fontsize=7.8, fontweight="bold",
+                     bbox=dict(facecolor="white", alpha=0.92, edgecolor="none", pad=0.8))
         else:
             ax1.text(r, sh + 2.4, f"{sh:.1f}%", ha="center", va="bottom", fontsize=7.8, fontweight="bold",
                      bbox=dict(facecolor="white", alpha=0.88, edgecolor="none", pad=1.0))

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 from pathlib import Path
 import struct
 from typing import Any, Callable
 
 import numpy as np
 
+from fast_search._math import accepts_kwarg, truncate_and_normalize
 _SAFETENSORS_MMAP_DTYPES: dict[str, np.dtype[Any]] = {
     "BF16": np.dtype("<u2"),
     "F16": np.dtype("<f2"),
@@ -26,14 +28,33 @@ _GATHER_OUT_DTYPES: dict[str, np.dtype[Any]] = {
 }
 
 
-def set_mlx_cache_limit(limit_mb: int = 512) -> int | None:
+def set_mlx_cache_limit(
+    limit_mb: int = 512,
+    *,
+    never_raise_existing: bool = False,
+    min_existing_bytes: int | None = None,
+) -> int | None:
     """Set MLX's free buffer cache limit in MiB when `mlx.core` is importable.
 
-    Returns the applied byte limit (`0` when `limit_mb <= 0` resets via
-    `mx.set_cache_limit(0)`), or `None` if `mlx.core` is unavailable.
+    Returns the effective byte limit (`0` when `limit_mb <= 0` disables caching
+    via `mx.set_cache_limit(0)`), or `None` if `mlx.core` is unavailable. When
+    `never_raise_existing=True`, any already-active cap `0 <= old <= target`
+    (including an explicit `0`-byte cap) is restored and returned while larger
+    caps are still lowered to `target`. When `min_existing_bytes` is provided,
+    an existing cap `0 <= old < min_existing_bytes` (with `old < target`) is
+    also restored and returned so a relaxing governor does not raise past a
+    tighter nested or external cap.
     """
-    if isinstance(limit_mb, bool) or not isinstance(limit_mb, (int, np.integer)):
+    if isinstance(limit_mb, (bool, np.bool_)) or not isinstance(limit_mb, (int, np.integer)):
         raise ValueError(f"`limit_mb` must be an integer, got {limit_mb!r}")
+    if min_existing_bytes is not None and (
+        isinstance(min_existing_bytes, (bool, np.bool_))
+        or not isinstance(min_existing_bytes, (int, np.integer))
+        or int(min_existing_bytes) < 0
+    ):
+        raise ValueError(
+            f"`min_existing_bytes` must be None or a non-negative integer, got {min_existing_bytes!r}"
+        )
     mb = int(limit_mb)
     try:
         import mlx.core as mx
@@ -42,12 +63,35 @@ def set_mlx_cache_limit(limit_mb: int = 512) -> int | None:
     set_limit = getattr(mx, "set_cache_limit", None)
     if not callable(set_limit):
         return None
-    if mb <= 0:
-        set_limit(0)
-        return 0
-    limit_bytes = mb * 1024 * 1024
-    set_limit(limit_bytes)
-    return limit_bytes
+    target_bytes = 0 if mb <= 0 else mb * 1024 * 1024
+    raw_old = set_limit(target_bytes)
+    if (never_raise_existing or min_existing_bytes is not None) and target_bytes > 0:
+        old: int | None = None
+        if raw_old is not None and not isinstance(raw_old, (bool, np.bool_)):
+            if not (isinstance(raw_old, (float, np.floating)) and not math.isfinite(float(raw_old))):
+                try:
+                    old = int(raw_old)
+                except (TypeError, ValueError, OverflowError):
+                    old = None
+        if old is not None and old >= 0:
+            if never_raise_existing and old <= target_bytes:
+                if old < target_bytes:
+                    try:
+                        set_limit(old)
+                    except Exception:
+                        return target_bytes
+                return old
+            if (
+                min_existing_bytes is not None
+                and old < int(min_existing_bytes)
+                and old < target_bytes
+            ):
+                try:
+                    set_limit(old)
+                except Exception:
+                    return target_bytes
+                return old
+    return target_bytes
 
 
 def _read_safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
@@ -288,37 +332,6 @@ def resolve_embedding_dim(
     return val
 
 
-def truncate_and_normalize(vecs: np.ndarray, dim: int | None = None) -> np.ndarray:
-    """Slice embeddings to `[:dim]` and L2-normalize across the trailing axis in `float32`."""
-    arr = np.asarray(vecs, dtype=np.float32)
-    if arr.ndim == 0:
-        raise ValueError("`vecs` must be at least 1D")
-    if dim is None:
-        sub = np.array(arr, dtype=np.float32, copy=True, order="C")
-    else:
-        eff_dim = int(dim)
-        if eff_dim <= 0 or eff_dim > arr.shape[-1]:
-            raise ValueError(f"Cannot truncate vectors of width {arr.shape[-1]} to dimensions={eff_dim}")
-        sub = np.array(arr[..., :eff_dim], dtype=np.float32, copy=True, order="C")
-    if sub.size == 0:
-        return sub
-    norms = np.linalg.norm(sub, axis=-1, keepdims=True)
-    sub /= np.maximum(norms, np.float32(1e-12))
-    return sub
-
-
-def accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
-    """Return True if `fn` accepts keyword argument `name` (explicitly or via `**kwargs`)."""
-    try:
-        params = inspect.signature(fn).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    for p in params:
-        if p.name == name and p.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            return True
-        if p.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-    return False
 
 
 __all__ = [

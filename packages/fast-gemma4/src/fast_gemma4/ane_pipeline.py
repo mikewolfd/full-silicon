@@ -1217,5 +1217,7 @@ def ingest_ane_finish_tail_and_last(
     next_off = last_off + 1
     mx.eval(lg, next_off)
     t_last = time.perf_counter() - t_last0
+    # Count only prefix tokens retained after finite-value checks and GPU fallback.
+    ane_res["covered_tokens_used"] = sum(int(n) for n in covered)
     return lg, next_off, t_ing, t_tail, t_last
 

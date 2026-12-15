@@ -28,6 +28,32 @@ def _min_int(low: int):
     return _parse
 
 
+def _parse_prefix_disk_budget_mb(raw: str) -> int | str:
+    norm = str(raw).strip().lower()
+    if norm == "auto":
+        return "auto"
+    try:
+        val = int(norm)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"must be 'auto' or an integer >= 0, got {raw!r}"
+        ) from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"must be 'auto' or >= 0, got {val}")
+    return val
+
+
+def _resolve_cli_prefix_disk_budget_mb(args: argparse.Namespace) -> int:
+    from .paths import resolve_prefix_disk_budget_mb
+
+    # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
+    raw = getattr(args, "prefix_disk_budget_mb", 2048)
+    try:
+        return resolve_prefix_disk_budget_mb(raw)
+    except ValueError as exc:
+        raise ValueError(f"--prefix-disk-budget-mb: {exc}") from exc
+
+
 def _parse_nonneg_float(raw: str) -> float:
     try:
         val = float(raw)
@@ -46,9 +72,10 @@ def _add_prefix_disk_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--prefix-disk-budget-mb",
-        type=_min_int(0),
+        type=_parse_prefix_disk_budget_mb,
+        # Keep default 2048 until fs-8vbi lands (stride-2 O(L^2) SSD write-amp); opt-in "auto" resolves 4096/8192 MiB.
         default=2048,
-        help="Maximum L2 SSD prefix cache budget in MiB (default: 2048)",
+        help="Maximum L2 SSD prefix cache budget in MiB, or opt-in 'auto' (8192 on >=24 GB, 4096 on <=16 GB; 0 disables writes; default: 2048)",
     )
     parser.add_argument(
         "--prefix-disk-min-tokens",
@@ -81,7 +108,7 @@ def _format_prefix_disk_status(args: argparse.Namespace) -> str:
     snap_codec = str(getattr(args, "prefix_disk_snapshot_codec", "auto"))
     codec_part = "" if snap_codec == "auto" else f",snapshot_codec={snap_codec}"
     return (
-        f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
+        f"on(budget_mb={_resolve_cli_prefix_disk_budget_mb(args)},"
         f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
         f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
         f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))}"
@@ -161,8 +188,8 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--fp32-router",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Use exact FP32 MoE router logits, softmax, top-k, and combine across all B>=1 to eliminate BF16 tie flips (default: enabled; pass --no-fp32-router to opt out)",
+        default=None,
+        help="Use FP32 expert routing and combination instead of the reference BF16 profile",
     )
     parser.add_argument(
         "--l5-dir",
@@ -295,7 +322,7 @@ def _validate_common_args(args: argparse.Namespace) -> None:
     if hasattr(args, "port") and not (0 <= args.port <= 65535):
         raise ValueError(f"--port must be in 0..65535, got {args.port}")
     if getattr(args, "prefix_disk_dir", None):
-        budget_mb = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        budget_mb = _resolve_cli_prefix_disk_budget_mb(args)
         min_tok = int(getattr(args, "prefix_disk_min_tokens", 2048))
         min_hits = int(getattr(args, "prefix_disk_admission_min_hits", 2))
         if budget_mb < 0:
@@ -406,8 +433,8 @@ def _engine_kwargs(
     indexer_mode = getattr(args, "indexer_mode", "auto")
     if indexer_mode != "auto":
         kwargs["indexer_mode"] = indexer_mode
-    if not bool(getattr(args, "fp32_router", True)):
-        kwargs["fp32_router"] = False
+    if getattr(args, "fp32_router", None) is not None:
+        kwargs["fp32_router"] = args.fp32_router
     if getattr(args, "proud_basis", None):
         kwargs["proud_basis"] = str(args.proud_basis)
     if getattr(args, "l5_dir", None):
@@ -420,7 +447,7 @@ def _engine_kwargs(
         kwargs["xort_dir"] = str(args.xort_dir)
     if getattr(args, "prefix_disk_dir", None):
         kwargs["prefix_disk_dir"] = str(args.prefix_disk_dir)
-        kwargs["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        kwargs["prefix_disk_budget_mb"] = _resolve_cli_prefix_disk_budget_mb(args)
         kwargs["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
         kwargs["prefix_disk_admission_min_hits"] = int(
             getattr(args, "prefix_disk_admission_min_hits", 2)
@@ -780,7 +807,7 @@ def _cmd_serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             idle_kw["max_concurrent_streams"] = int(args.max_concurrent_streams)
         if getattr(args, "prefix_disk_dir", None):
             idle_kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
-            idle_kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+            idle_kw["prefix_disk_budget_mb"] = _resolve_cli_prefix_disk_budget_mb(args)
         eng: Any = SubprocessIdleEngineManager(
             "fast_qwen4.engine:FastQwen4Engine",
             **idle_kw,
@@ -978,6 +1005,117 @@ def _cmd_pack_mixed(
     return 0
 
 
+def _cmd_pack_omx(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> int:
+    try:
+        n_hot_arg: int | list[int] | None = None
+        if args.n_hot is not None:
+            raw_nh = str(args.n_hot).strip()
+            if "," in raw_nh:
+                n_hot_arg = [int(tok.strip()) for tok in raw_nh.split(",") if tok.strip()]
+            else:
+                n_hot_arg = int(raw_nh)
+        base_str = str(args.base_model)
+        if (Path(base_str).expanduser() / "config.json").is_file():
+            source_dir = Path(base_str).expanduser().resolve()
+        else:
+            paths = resolve_paths()
+            source_dir = paths.resolve_model_dir(base_str, local_files_only=True)
+    except (FileNotFoundError, ValueError) as exc:
+        parser.error(str(exc))
+
+    from fast_shared.bench import InsufficientUmaHeadroomError
+    from .packager import pack_omx_xort_checkpoint
+
+    try:
+        report = pack_omx_xort_checkpoint(
+            source_dir,
+            args.output,
+            hot_format=str(args.hot_format),
+            xort_L=int(args.xort_L),
+            n_hot=n_hot_arg,
+            bf16_expert_source=args.bf16_expert_source,
+            stream_hf_shards=bool(args.stream_hf_shards),
+            bf16_revision=str(args.bf16_revision),
+            temp_parent=args.temp_parent,
+            hot_from_base=args.hot_from_base,
+            stream_bf16_lm_head=bool(args.stream_bf16_lm_head),
+            resume=bool(args.resume),
+            calibration_path=args.calibration,
+            expert_chunk=int(args.expert_chunk),
+            allow_lossy_hot_repack=bool(args.allow_lossy_hot_repack),
+            allow_lossy_cold_repack=bool(args.allow_lossy_cold_repack),
+            strip_vision=bool(args.strip_vision),
+            strip_mtp=bool(args.strip_mtp),
+            strip_ple=bool(args.strip_ple),
+            device=str(args.device),
+            lock_path=args.lock_path,
+            min_free_mem_gib=args.min_free_mem_gib,
+        )
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report.to_dict(), indent=2))
+    return 0
+
+
+def _load_hessian_map(path: str | Path) -> dict[str, Any]:
+    import numpy as np
+
+    raw_path = Path(path).expanduser()
+    raw_suffix = raw_path.suffix
+    suffix = raw_suffix.lower()
+    hp = raw_path.resolve()
+    if not hp.is_file():
+        raise FileNotFoundError(f"Hessian map file not found: {hp}")
+    if suffix == ".npz":
+        loaded = np.load(str(hp), allow_pickle=False)
+        try:
+            if not hasattr(loaded, "files"):
+                raise ValueError(
+                    f"Expected .npz archive for --hessian-map, got {type(loaded).__name__}: {hp}"
+                )
+            out: dict[str, Any] = {}
+            for k in loaded.files:
+                arr = np.asarray(loaded[k])
+                if not np.issubdtype(arr.dtype, np.floating):
+                    raise ValueError(
+                        f"Hessian tensor {k!r} in {hp} must be floating-point, got {arr.dtype}"
+                    )
+                out[str(k)] = arr
+            return out
+        finally:
+            close_fn = getattr(loaded, "close", None)
+            if callable(close_fn):
+                close_fn()
+    if suffix == ".safetensors":
+        from fast_shared.safetensors_stream import (
+            _scan_safetensors_file_strict,
+            bf16_u16_to_f32,
+            load_safetensors_file,
+        )
+
+        locs = _scan_safetensors_file_strict(hp)
+        for k, loc in locs.items():
+            if loc.dtype not in ("F16", "BF16", "F32", "F64"):
+                raise ValueError(
+                    f"Hessian tensor {k!r} in {hp} must be F16/BF16/F32/F64, got {loc.dtype!r}"
+                )
+        raw, _ = load_safetensors_file(hp)
+        out = {}
+        while raw:
+            k, rt = raw.popitem()
+            if rt.dtype == "BF16":
+                out[str(k)] = bf16_u16_to_f32(rt.array)
+            else:
+                out[str(k)] = np.asarray(rt.array)
+        return out
+    raise ValueError(
+        f"Unsupported --hessian-map extension {raw_suffix!r} for {hp}; expected '.safetensors' or '.npz'"
+    )
+
+
 def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     import numpy as np
     from fast_shared.bench import (
@@ -990,6 +1128,37 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
     except ValueError as exc:
         parser.error(str(exc))
 
+    hessian_path = getattr(args, "hessian_map", None)
+    ldlq_direction = getattr(args, "ldlq_direction", None)
+    xort_codec = str(getattr(args, "xort_codec", "xort_g128"))
+    if args.format == "e8" and (hessian_path is not None or ldlq_direction is not None):
+        parser.error("--hessian-map and --ldlq-direction are not supported with --format e8")
+    if (
+        args.format == "xort"
+        and xort_codec != "xort3_g128"
+        and (hessian_path is not None or ldlq_direction is not None)
+    ):
+        parser.error(
+            f"--hessian-map and --ldlq-direction require --xort-codec xort3_g128 (got {xort_codec!r})"
+        )
+    if (
+        args.format == "l5"
+        and str(args.l5_codec) == "l5_box_g64"
+        and (hessian_path is not None or ldlq_direction is not None)
+    ):
+        parser.error(
+            "--hessian-map and --ldlq-direction require --l5-codec l5_d8_g128_4bpw or l5_d8_g128_3bpw"
+        )
+    if hessian_path is not None:
+        raw_hp = Path(hessian_path).expanduser()
+        if raw_hp.suffix.lower() not in (".safetensors", ".npz"):
+            parser.error(
+                f"Unsupported --hessian-map extension {raw_hp.suffix!r}; expected '.safetensors' or '.npz'"
+            )
+        hp_chk = raw_hp.resolve()
+        if not hp_chk.is_file():
+            parser.error(f"Hessian map file not found: {hp_chk}")
+
     try:
         with optional_locked_swap_window(
             args.lock_path,
@@ -1000,8 +1169,9 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
             try:
                 h_diag_map = None
                 if getattr(args, "h_diag_npz", None):
-                    z = np.load(str(args.h_diag_npz), allow_pickle=False)
-                    h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+                    with np.load(str(args.h_diag_npz), allow_pickle=False) as z:
+                        h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+                hessian_map = _load_hessian_map(hessian_path) if hessian_path is not None else None
                 out_dir = Path(args.output).expanduser().resolve()
                 if args.format == "e8":
                     from fast_shared.e8_lattice import save_e8_model_dir
@@ -1024,8 +1194,22 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                 elif args.format == "xort":
                     from fast_shared.xort_io import save_xort_model_dir
 
-                    man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
-                    payload = {"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}
+                    man = save_xort_model_dir(
+                        eng.model,
+                        out_dir,
+                        codec=xort_codec,
+                        h_diag_map=h_diag_map,
+                        hessian_map=hessian_map,
+                        ldlq_direction=ldlq_direction,
+                    )
+                    payload = {
+                        "format": "xort",
+                        "codec": getattr(man, "codec", xort_codec),
+                        "root": str(man.root),
+                        "layers": len(man.layer_files),
+                    }
+                    if ldlq_direction is not None:
+                        payload["ldlq_direction"] = ldlq_direction
                 else:
                     from fast_shared.l5_io import save_l5_model_dir
 
@@ -1039,6 +1223,8 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                         h_diag_map=h_diag_map,
                         adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
                         use_esg=bool(args.use_esg),
+                        hessian_map=hessian_map,
+                        ldlq_direction=ldlq_direction,
                     )
                     payload = {
                         "format": "l5",
@@ -1049,6 +1235,8 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                         "input_transform": man.input_transform,
                         "layers": len(man.layer_files),
                     }
+                    if ldlq_direction is not None:
+                        payload["ldlq_direction"] = ldlq_direction
                 if lock_info is not None:
                     payload["lock_telemetry"] = lock_info.finalize()
                 print(json.dumps(payload, indent=2))
@@ -1320,6 +1508,80 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pm.set_defaults(func=_cmd_pack_mixed)
 
+    p_po = sub.add_parser(
+        "pack-omx",
+        help="Stream-pack a Qwen4 oMX-Q4X2 / oMX-XORT32 / uniform-xort checkpoint with optional BF16 expert streaming",
+    )
+    p_po.add_argument(
+        "--base-model",
+        "--source",
+        dest="base_model",
+        required=True,
+        help="Base checkpoint directory or preset (e.g. oQ4e-mtp) supplying non-expert trunk/PLE/embed/lm_head/routers",
+    )
+    p_po.add_argument("--output", required=True, help="Output directory for the packed oMX checkpoint")
+    p_po.add_argument(
+        "--bf16-expert-source",
+        default=None,
+        help="Local dense BF16 directory or HF repo ID supplying BF16 expert shards (and optional lm_head)",
+    )
+    p_po.add_argument(
+        "--stream-hf-shards",
+        action="store_true",
+        help="Stream BF16 expert shards directly via DirectHttpShardStreamer (one shard at a time, 0 B $HF_HOME leak)",
+    )
+    p_po.add_argument("--bf16-revision", default="main", help="HF revision for --bf16-expert-source (default: main)")
+    p_po.add_argument(
+        "--hot-format",
+        choices=("none", "affine_q4_g64", "xort3_g128"),
+        default="affine_q4_g64",
+        help="Hot-expert codec (default: affine_q4_g64)",
+    )
+    p_po.add_argument(
+        "--xort-L",
+        type=int,
+        choices=(12, 14, 16),
+        default=12,
+        help="Cold xort_g128 trellis constraint length (default: 12)",
+    )
+    p_po.add_argument(
+        "--n-hot",
+        default=None,
+        help="Hot expert count per layer (single int or comma-separated list of length num_hidden_layers)",
+    )
+    p_po.add_argument(
+        "--hot-from-base",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Slice hot experts verbatim from --base-model (default: True for bit-exact Q4_g64, False for xort3_g128)",
+    )
+    p_po.add_argument(
+        "--stream-bf16-lm-head",
+        action="store_true",
+        help="Also fetch dense BF16 lm_head.weight from --bf16-expert-source instead of copying base lm_head",
+    )
+    p_po.add_argument("--calibration", default=None, help="Optional calibration JSON path")
+    p_po.add_argument("--resume", action="store_true", help="Resume an interrupted pack_manifest.json run (fail-closed)")
+    p_po.add_argument(
+        "--allow-lossy-hot-repack",
+        action="store_true",
+        help="Explicitly allow lossy hot-expert repack from a quantized base checkpoint",
+    )
+    p_po.add_argument(
+        "--allow-lossy-cold-repack",
+        action="store_true",
+        help="Explicitly allow lossy quantized -> xort2 cold-expert repack without BF16 source (Wave 0B override)",
+    )
+    p_po.add_argument("--strip-vision", action="store_true", help="Drop visual/vision_tower/vision_model tensors")
+    p_po.add_argument("--strip-mtp", action="store_true", help="Drop mtp.* tensors")
+    p_po.add_argument("--strip-ple", action="store_true", help="Drop .ple.ple_embedding.* tensors (reuse via --ple-path)")
+    p_po.add_argument("--expert-chunk", type=_min_int(1), default=8, help="Experts encoded per bounded-RAM chunk (default: 8)")
+    p_po.add_argument("--device", choices=("cpu", "gpu"), default="cpu", help="Device for offline encoding (default: cpu)")
+    p_po.add_argument("--lock-path", default=None, help="Optional exclusive flock path")
+    p_po.add_argument("--min-free-mem-gib", type=_parse_nonneg_float, default=None, help="Optional minimum free UMA GiB")
+    p_po.add_argument("--temp-parent", default=None, help="Optional parent directory for ephemeral streamed shards")
+    p_po.set_defaults(func=_cmd_pack_omx)
+
     p_pl = sub.add_parser(
         "pack-lattice",
         help="Pack Qwen4 MoE/dense layers into L5-R4/R5, E8-2b (wc1_c default)/3b, or XOR-Trellis safetensors",
@@ -1331,6 +1593,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("l5_box_g64", "l5_d8_g128_4bpw", "l5_d8_g128_3bpw"),
         default="l5_box_g64",
         help="L5 lattice codec (l5_box_g64 default, l5_d8_g128_4bpw 4.0bpw D_8, l5_d8_g128_3bpw 3.0bpw D_8)",
+    )
+    p_pl.add_argument(
+        "--xort-codec",
+        choices=("xort_g128", "xort3_g128"),
+        default="xort_g128",
+        help="XOR-Trellis codec when --format xort (xort_g128 2.25bpw default, xort3_g128 3.25bpw dense)",
     )
     p_pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
     p_pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4, help="L5 box bits (4=R4 3.0bpw, 5=R5 4.0bpw)")
@@ -1344,6 +1612,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable L5 dual-grid companding (default: enabled for R4/R5, disabled for R3; pass --no-dual-grid to disable)",
     )
     p_pl.add_argument("--h-diag-npz", default=None, help="Optional .npz mapping projection stems to diagonal H_ii curvature")
+    p_pl.add_argument(
+        "--hessian-map",
+        default=None,
+        help="Optional .safetensors or .npz mapping projection stems to full (K, K) Hessians H for Block-LDLQ(128)",
+    )
+    p_pl.add_argument(
+        "--ldlq-direction",
+        choices=("bwd", "fwd", "auto"),
+        default=None,
+        help="Optional Block-LDLQ(128) sweep direction override (bwd, fwd, auto; default: codec default)",
+    )
     p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
     p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_d channel permutation when down_proj H_ii is given")
     p_pl.add_argument(

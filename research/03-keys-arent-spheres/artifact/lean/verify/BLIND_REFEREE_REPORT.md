@@ -1,5 +1,7 @@
 # Layer D Blind Referee Audit Report (Comment-Stripped Back-Translation)
 
+> **Directory Archival Scope Note:** This report is retained verbatim from the combined multi-deliverable `4D-1` blind-referee campaign. **Only Suite 1 (`Thm4D1Defs.lean`, `Thm4D1Spec.lean`, `Thm4D1Proofs.lean` — `PASS WITH SCOPE NOTES`, `0 P0`, `0 P1`, `SC-1`–`SC-6`) is bundled in `research/03-keys-arent-spheres/artifact/lean/`.** Sections 2–3 (`D4LiuSpec` and `BW16FarkasShard*`, including the initial `P1-1` / `REJECT_NEEDS_PHASE_C_FIX` verdict later resolved in the Phase C Addendum to `ACCEPT_WITH_SCOPE_NOTES`) and the pre-archival `verify/stripped/` scratch files pertain to unrelated Paper #5/#6 suites not shipped in this directory.
+
 **Auditor:** `4D-Ref` (Fresh-Context Adversarial Blind Referee)  
 **Epistemic Isolation:** Audited strictly from comment-stripped Lean files in `verify/stripped/` against source research manuscripts (`research/02-routers-cut-your-bits-in-half/main.tex`, `research/03-keys-arent-spheres/main.tex`, `research/05-crystallization-beyond-e8/artifact/exact_f12_bfs_farkas.py`, `research/06-barnes-wall-tower-and-64d-zador-wall/artifact/bw128_zero_mc_lb.py`). No uncommented Lean files, planning docs, or Lean build commands were touched.
 
@@ -229,7 +231,7 @@ Every 16-coordinate unrolled helper (`Vec16I`, `zero`, `add`, `smul`, `beq`, `is
 
 ## Phase C Re-Audit Addendum (`P1-1` Resolution & `SCOPE.md` Audit)
 
-**Re-Audit Scope (Strict Blind Isolation):** Inspected only regenerated comment-stripped Suite 3 files (`verify/stripped/BW16FarkasShardDefs.stripped.lean`, `BW16FarkasShardSpec.stripped.lean`, `BW16FarkasShard.stripped.lean`), source definitions in `probe_f12.py` (lines 19–46) and `exact_f12_bfs_farkas.py` (lines 1415–1428), and `scratch/thm_4d_lean4/SCOPE.md`. No Lean builds run; no uncommented `.lean` files or planning docs read.
+**Re-Audit Scope (Strict Blind Isolation):** Inspected only regenerated comment-stripped Suite 3 files (`verify/stripped/BW16FarkasShardDefs.stripped.lean`, `BW16FarkasShardSpec.stripped.lean`, `BW16FarkasShard.stripped.lean`), source definitions in `probe_f12.py` (lines 19–46) and `exact_f12_bfs_farkas.py` (lines 1415–1428), and the Lean suite `SCOPE.md`. No Lean builds run; no uncommented `.lean` files or planning docs read.
 
 ### 1. Updated Final Verdict
 
@@ -252,7 +254,7 @@ Every 16-coordinate unrolled helper (`Vec16I`, `zero`, `add`, `smul`, `beq`, `is
 
 ### 3. `SCOPE.md` Disclosure Audit (`SC-1`–`SC-8`)
 
-Audited `scratch/thm_4d_lean4/SCOPE.md` against all 8 Scope Card items from Section 4:
+Audited the Lean suite `SCOPE.md` against all 8 Scope Card items from Section 4:
 - **`SC-1` through `SC-8`: 8/8 accurately, candidly, and non-deceptively disclosed** with explicit "What Is NOT Claimed" / "Not formalized" lists matching every boundary identified in the initial audit.
 - Minor precision note (non-blocking): `SCOPE.md` line 81 mentions the Python orbit counts (`72`, `378`, `378`; `828` total) alongside `IsBW16F12Halfspace`; line 108 already clarifies that orbit/BFS enumeration is external and not formalized in Lean, so there is no overclaim.
 

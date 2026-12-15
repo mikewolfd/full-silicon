@@ -1,0 +1,414 @@
+{
+  "job": "job-fbc9b92d2895",
+  "chip": "M5",
+  "bundle_sha256": "e378d3aa54d91836310ae571b7c5284ac40406b5f9904c5c4523bb329d70c626",
+  "command_sha256": "6945eea3aaca69cacb5d9ed479027b55624ef4df00f862d502dd621cd15ba90a",
+  "threads": 4,
+  "worker": {
+    "quiesce_mode": "headroom",
+    "duration_sec": 11.845037208986469,
+    "swap_delta_mib": 0.0,
+    "thermal_state_start": "nominal",
+    "thermal_state_end": "nominal",
+    "peak_phys_footprint_mib": 2699.207
+  },
+  "result": [
+    {
+      "model": "msmarco",
+      "hashes": {
+        "corpus": "a870b16fffa46fa97c548b29c6506a590139d3dc536a3b6f76d75f725889fd78",
+        "queries": "130299cbe519e3ed58793e4219f308a2414925f69efc232d3ff94a9633a0fb3f"
+      },
+      "slots": 10000,
+      "size_bytes": {
+        "fp16_pack_plus_sidecar": 219205504,
+        "compressed_pack": 14405440,
+        "prototype_int10_pack_plus_npz": 142606186
+      },
+      "backends": {
+        "cpu": {
+          "plans": [
+            {
+              "target": 0.95,
+              "predicted_hits": 9848,
+              "depth": {
+                "fp16": 41,
+                "int10": 42
+              },
+              "measured_hits": {
+                "fp16": 9848,
+                "int10": 9848
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.34115496875,
+                      0.353984375,
+                      0.33585415625,
+                      0.3439700625
+                    ],
+                    "int10": [
+                      0.35094140625,
+                      0.35090625,
+                      0.3682421875,
+                      0.38642446875
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.342562515625,
+                    "int10": 0.359591796875
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      2.555625,
+                      2.5932295,
+                      2.4777085,
+                      2.5266455
+                    ],
+                    "int10": [
+                      2.908542,
+                      2.825375,
+                      2.8173125,
+                      2.776292
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 2.54113525,
+                    "int10": 2.82134375
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.98,
+              "predicted_hits": 9848,
+              "depth": {
+                "fp16": 41,
+                "int10": 42
+              },
+              "measured_hits": {
+                "fp16": 9848,
+                "int10": 9848
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.3563815,
+                      0.366053375,
+                      0.37197915625,
+                      0.33571875
+                    ],
+                    "int10": [
+                      0.3536614375,
+                      0.3695,
+                      0.37266796875,
+                      0.35688153125
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.3612174375,
+                    "int10": 0.36319076562499997
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      2.4864795,
+                      2.475854,
+                      2.4646045,
+                      2.5923545
+                    ],
+                    "int10": [
+                      2.7995625,
+                      2.7697085,
+                      2.7654585,
+                      2.8364795
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 2.48116675,
+                    "int10": 2.7846355000000003
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.9951,
+              "predicted_hits": 9958,
+              "depth": {
+                "fp16": 70,
+                "int10": 78
+              },
+              "measured_hits": {
+                "fp16": 9958,
+                "int10": 9958
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.3999375,
+                      0.36976690625,
+                      0.35724346875,
+                      0.4045611875
+                    ],
+                    "int10": [
+                      0.4112708125,
+                      0.40853125,
+                      0.390259125,
+                      0.4164114375
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.384852203125,
+                    "int10": 0.40990103125
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      2.648271,
+                      2.6305835,
+                      2.603417,
+                      2.6070835
+                    ],
+                    "int10": [
+                      3.2391045,
+                      3.23925,
+                      3.1807915,
+                      3.200479
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 2.6188335,
+                    "int10": 3.2197917499999997
+                  }
+                }
+              }
+            }
+          ],
+          "half_split_9951": [
+            {
+              "arm": "fp16",
+              "depth": 68,
+              "calibration_hits": 4978,
+              "calibration_slots": 5000,
+              "test_hits": 4976,
+              "test_slots": 5000
+            },
+            {
+              "arm": "int10",
+              "depth": 73,
+              "calibration_hits": 4976,
+              "calibration_slots": 5000,
+              "test_hits": 4973,
+              "test_slots": 5000
+            }
+          ],
+          "max_hits_at_depth_le_512": {
+            "fp16": 9999,
+            "int10": 9987
+          }
+        },
+        "metal": {
+          "plans": [
+            {
+              "target": 0.95,
+              "predicted_hits": 9848,
+              "depth": {
+                "fp16": 41,
+                "int10": 42
+              },
+              "measured_hits": {
+                "fp16": 9848,
+                "int10": 9848
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.57690496875,
+                      0.570884125,
+                      0.5632955625,
+                      0.5501315
+                    ],
+                    "int10": [
+                      0.57383725,
+                      0.56665234375,
+                      0.5660729375,
+                      0.55194790625
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.56708984375,
+                    "int10": 0.566362640625
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      1.989229,
+                      2.0189585,
+                      1.990854,
+                      2.022583
+                    ],
+                    "int10": [
+                      1.9567295,
+                      2.0648125,
+                      1.970229,
+                      1.9356665
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 2.00490625,
+                    "int10": 1.96347925
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.98,
+              "predicted_hits": 9848,
+              "depth": {
+                "fp16": 41,
+                "int10": 42
+              },
+              "measured_hits": {
+                "fp16": 9848,
+                "int10": 9848
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.549346375,
+                      0.591056,
+                      0.57285678125,
+                      0.56815625
+                    ],
+                    "int10": [
+                      0.5490390625,
+                      0.55339453125,
+                      0.58653515625,
+                      0.57583465625
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.570506515625,
+                    "int10": 0.56461459375
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      2.0309585,
+                      1.8894165,
+                      1.834604,
+                      1.830875
+                    ],
+                    "int10": [
+                      1.89675,
+                      1.9398125,
+                      1.8771665,
+                      1.847125
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 1.86201025,
+                    "int10": 1.88695825
+                  }
+                }
+              }
+            },
+            {
+              "target": 0.9951,
+              "predicted_hits": 9958,
+              "depth": {
+                "fp16": 70,
+                "int10": 78
+              },
+              "measured_hits": {
+                "fp16": 9958,
+                "int10": 9958
+              },
+              "timing": {
+                "1": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      0.58322915625,
+                      0.58293359375,
+                      0.56821875,
+                      0.5669739375
+                    ],
+                    "int10": [
+                      0.57941015625,
+                      0.56608725,
+                      0.57660675,
+                      0.5604049375
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 0.575576171875,
+                    "int10": 0.571347
+                  }
+                },
+                "16": {
+                  "mean_batch_ms_per_pass": {
+                    "fp16": [
+                      1.925542,
+                      2.027646,
+                      2.006125,
+                      2.1145625
+                    ],
+                    "int10": [
+                      2.0515625,
+                      2.0259795,
+                      2.0272915,
+                      2.030604
+                    ]
+                  },
+                  "median_batch_ms": {
+                    "fp16": 2.0168855,
+                    "int10": 2.02894775
+                  }
+                }
+              }
+            }
+          ],
+          "half_split_9951": [
+            {
+              "arm": "fp16",
+              "depth": 68,
+              "calibration_hits": 4978,
+              "calibration_slots": 5000,
+              "test_hits": 4976,
+              "test_slots": 5000
+            },
+            {
+              "arm": "int10",
+              "depth": 73,
+              "calibration_hits": 4976,
+              "calibration_slots": 5000,
+              "test_hits": 4973,
+              "test_slots": 5000
+            }
+          ],
+          "max_hits_at_depth_le_512": {
+            "fp16": 9999,
+            "int10": 9987
+          },
+          "compiler": {
+            "status": "ok",
+            "spill_bytes": 0,
+            "const_device_violation": false,
+            "register_count": null
+          }
+        }
+      }
+    }
+  ]
+}

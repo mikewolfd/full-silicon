@@ -1,13 +1,17 @@
-"""High-throughput `openai/gpt-oss-20b` engine for Apple Silicon M4 & M5.
+"""High-throughput `gpt-oss` (`20B` & `120B`) engine for Apple Silicon M4 & M5.
 
 Combines:
-  - `FastGptOssModel` (`MXFP4-Q8` default with offline `MXFP4-Q4` fallback, streamed
+  - `FastGptOssModel` (`MXFP4-Q8` default with offline `MXFP4-Q4` fallback, `oMX-XORT` 120B
+    support with zero-spike `MMapEmbeddingTable` + `q4_quarot` Full-Attn KV, streamed
     per-shard loading, Apple10 `NAX` + Apple9 Metal 4 `MPP::matmul2d` Hybrid MoE,
     Hydragen v2 zero-prefix-clone SDPA, circular SWA-128, asymmetric `o200k` vocab
     with `_cold_lm_head` fallback)
   - Shared-prefix LRU KV cache (`LCP` split across waves and repeat calls)
   - Canonical OpenAI Harmony multi-channel framing + persistent `in_final_channel`
-    stop tracking + two-phase batched budgeted reasoning (`wave_bs=8..128`)
+    stop tracking + two-phase batched budgeted reasoning (`wave_bs=1..64`)
+  - Lossless `B=1` greedy `SessionSuffixTree` (`K <= 3`) speculative decode with exact
+    SWA-128 ring + `q4_quarot` KV rewind and zero-clone grammar rollback
+  - Shared LSE/margin/entropy/valid_lse telemetry via `fast_shared.cold_head.logit_tile_stats`
   - `fast_gpt_oss.grammar.GrammarHelper` defaulting to spaced `(", ", ": ")` JSON +
     `WhitespaceGuard`, lazy 4-byte `int32` argmax fast-path, `-5.0` trailing 4-gram
     repeat-loop breaker, upfront + per-step `compute_ff_tokens()` skipping, dynamic
@@ -20,6 +24,8 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 import gc
 import json
+import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -28,13 +34,18 @@ import warnings
 
 import numpy as np
 
-from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
+from fast_shared.bench import restore_wired_limit
 from fast_shared.grammar import (
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     detect_catastrophic_token_loop,
+    gather_topk_stats_mlx,
     normalize_json_schema,
+    rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
+    supports_zero_clone_rollback,
+    try_sample_topk_row,
     validate_json_against_schema,
 )
 from fast_shared.prefix_tree import (
@@ -45,10 +56,12 @@ from fast_shared.prefix_tree import (
     chain_key,
     recommended_prefix_budget_bytes,
 )
+from fast_shared.runtime_lessons import EngineMemoryLifecycle, WaveMemoryReclaimer
+from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .grammar import GrammarHelper
 from .model import FastGptOssModel
-from .paths import DEFAULT_HF_REPO, GptOssPaths, resolve_paths
+from .paths import DEFAULT_120B_HF_REPO, DEFAULT_HF_REPO, GptOssPaths, resolve_paths
 from .tokenizer import (
     DEFAULT_KEPT_VOCAB_SIZE,
     FastGptOssTokenizer,
@@ -218,8 +231,138 @@ def resolve_reasoning_params(
     return eff, 0
 
 
-def recommended_max_wave_batch(memory_bytes: int | None) -> int:
-    """Return safe wave batch ceiling for unified memory capacity (`16/24/32/48+ GiB`)."""
+_LARGE_MODEL_WEIGHT_THRESHOLD_BYTES: int = 25 << 30
+_UMA_CEILING_MIN: float = 0.50
+_UMA_CEILING_MAX: float = 0.78
+_SUFFIX_MAX_DRAFT_K: int = 3
+_SUFFIX_TREE_MAX_BYTES: int = 2 << 20
+_TELEMETRY_WINDOW_SIZE: int = 16
+
+
+def _validate_uma_ceiling(uma_ceiling: float | str | None) -> float | None:
+    """Validate optional UMA wired-ceiling fraction strictly within `[0.50, 0.78]`."""
+    if uma_ceiling is None:
+        return None
+    if isinstance(uma_ceiling, bool):
+        raise ValueError(
+            f"uma_ceiling must be a finite float in [{_UMA_CEILING_MIN:.2f}, {_UMA_CEILING_MAX:.2f}], got bool {uma_ceiling!r}"
+        )
+    try:
+        val = float(uma_ceiling)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"uma_ceiling must be a finite float in [{_UMA_CEILING_MIN:.2f}, {_UMA_CEILING_MAX:.2f}], got {uma_ceiling!r}"
+        ) from exc
+    if not math.isfinite(val) or val < _UMA_CEILING_MIN or val > _UMA_CEILING_MAX:
+        raise ValueError(
+            f"uma_ceiling must be finite and in [{_UMA_CEILING_MIN:.2f}, {_UMA_CEILING_MAX:.2f}], got {uma_ceiling!r}"
+        )
+    return val
+
+
+def _normalize_mmap_embed_tokens(value: bool | str) -> bool | str:
+    if isinstance(value, bool):
+        return value
+    raw = str(value).strip().lower()
+    if raw == "auto":
+        return "auto"
+    if raw in ("on", "true", "1", "yes"):
+        return True
+    if raw in ("off", "false", "0", "no"):
+        return False
+    raise ValueError(f"Unsupported mmap_embed_tokens={value!r}; expected bool, 'auto', 'on', or 'off'")
+
+
+def _make_b1_cache_compat(model: Any, max_full_len: int, *, kv_mode: str = "auto") -> list[dict[str, Any]]:
+    try:
+        return model.make_b1_cache(max_full_len, kv_mode=kv_mode)
+    except TypeError:
+        return model.make_b1_cache(max_full_len)
+
+
+def _min_window_mean(values: Sequence[float], window: int = _TELEMETRY_WINDOW_SIZE) -> float:
+    """Exact sliding-window minimum mean over `values` (matching OCR `LogprobConfidence.min_window_margin`)."""
+    n = len(values)
+    if n == 0:
+        return 0.0
+    if any(math.isnan(v) for v in values):
+        return float("nan")
+    w = min(max(1, int(window)), n)
+    if w == 1:
+        return float(min(values))
+    best = float("inf")
+    for i in range(0, n - w + 1):
+        seg = values[i : i + w]
+        if any(math.isinf(v) for v in seg):
+            has_pos = any(math.isinf(v) and v > 0.0 for v in seg)
+            has_neg = any(math.isinf(v) and v < 0.0 for v in seg)
+            if has_pos and has_neg:
+                return float("nan")
+            mean_v = float("-inf") if has_neg else float("inf")
+        else:
+            mean_v = math.fsum(seg) / float(w)
+        if mean_v < best:
+            best = mean_v
+    return float(best)
+
+
+def _summarize_telemetry(
+    step_records: Sequence[dict[str, Any]],
+    *,
+    window_size: int = _TELEMETRY_WINDOW_SIZE,
+) -> dict[str, Any]:
+    """Build structured per-item telemetry summary matching `fast-qwen4` / `LogprobConfidence` conventions."""
+    n = len(step_records)
+    step_margins = [float(r["margin"]) for r in step_records]
+    step_entropies = [float(r["entropy"]) for r in step_records]
+    step_lse = [float(r["lse"]) for r in step_records]
+    step_valid_lse = [float(r["valid_lse"]) for r in step_records]
+    mean_margin = (
+        float("nan")
+        if any(math.isnan(v) for v in step_margins)
+        else (math.fsum(step_margins) / float(n) if n > 0 else 0.0)
+    )
+    mean_entropy = (
+        float("nan")
+        if any(math.isnan(v) for v in step_entropies)
+        else (math.fsum(step_entropies) / float(n) if n > 0 else 0.0)
+    )
+    min_win_margin = _min_window_mean(step_margins, window=window_size)
+    return {
+        "n_steps": n,
+        "window_size": min(max(1, int(window_size)), n) if n > 0 else int(window_size),
+        "min_window_margin": float(min_win_margin),
+        "mean_margin": float(mean_margin),
+        "mean_entropy": float(mean_entropy),
+        "step_margins": step_margins,
+        "step_entropies": step_entropies,
+        "step_lse": step_lse,
+        "step_valid_lse": step_valid_lse,
+        "steps": [dict(r) for r in step_records],
+    }
+
+
+def recommended_max_wave_batch(
+    memory_bytes: int | None,
+    *,
+    weight_bytes: int | None = None,
+) -> int:
+    """Return safe wave batch ceiling for unified memory capacity (`16/24/32/48+ GiB`) and model weight class."""
+    w_bytes = int(weight_bytes) if weight_bytes is not None and int(weight_bytes) > 0 else 0
+    if w_bytes >= _LARGE_MODEL_WEIGHT_THRESHOLD_BYTES:
+        if memory_bytes is None or memory_bytes <= 0:
+            return 4
+        mem_gib = float(memory_bytes) / float(1 << 30)
+        weight_gib = float(w_bytes) / float(1 << 30)
+        headroom_gib = max(0.0, (0.75 * mem_gib) - weight_gib)
+        if headroom_gib < 1.5:
+            return 1
+        if mem_gib <= 56.0:
+            return 4
+        if mem_gib <= 72.0:
+            return 8
+        return 16
+
     if memory_bytes is None or memory_bytes <= 0:
         return 64
     mem_gib = float(memory_bytes) / float(1 << 30)
@@ -238,8 +381,9 @@ def select_gpt_oss_plan(
     batch_size: int | None,
     *,
     memory_bytes: int | None = None,
+    weight_bytes: int | None = None,
 ) -> tuple[str, int]:
-    """Choose `(engine_path, wave_batch_size)` across `auto`, `b1`, and `batched` with `<=24 GiB` clamping."""
+    """Choose `(engine_path, wave_batch_size)` across `auto`, `b1`, and `batched` with UMA-safe clamping."""
     eff_mode = (mode or "auto").lower().strip()
     if eff_mode not in ("auto", "b1", "batched", "batch"):
         raise ValueError(f"Unsupported mode={mode!r}; expected auto|b1|batched")
@@ -248,12 +392,28 @@ def select_gpt_oss_plan(
     if eff_mode == "auto" and n_docs <= 1:
         return "b1", 1
 
-    mem_cap = recommended_max_wave_batch(memory_bytes)
+    w_bytes = int(weight_bytes) if weight_bytes is not None and int(weight_bytes) > 0 else 0
+    is_large = w_bytes >= _LARGE_MODEL_WEIGHT_THRESHOLD_BYTES
+    mem_cap = recommended_max_wave_batch(memory_bytes, weight_bytes=w_bytes if is_large else None)
     default_wb = min(max(n_docs, 1), mem_cap)
     wb = int(batch_size) if batch_size is not None else default_wb
     wb = max(1, wb)
 
-    if memory_bytes is not None and memory_bytes > 0:
+    if is_large and wb > mem_cap:
+        w_gib = float(w_bytes) / float(1 << 30)
+        mem_desc = (
+            f"{float(memory_bytes) / float(1 << 30):.1f} GiB unified-memory host"
+            if memory_bytes is not None and memory_bytes > 0
+            else "host"
+        )
+        warnings.warn(
+            f"Clamping wave batch_size from {wb} to {mem_cap} on {mem_desc} "
+            f"for large gpt-oss model (~{w_gib:.1f} GiB weights) to prevent UMA OOM/swapout.",
+            UserWarning,
+            stacklevel=2,
+        )
+        wb = mem_cap
+    elif not is_large and memory_bytes is not None and memory_bytes > 0:
         mem_gib = float(memory_bytes) / float(1 << 30)
         if mem_gib <= 26.0 and wb > mem_cap:
             warnings.warn(
@@ -267,9 +427,11 @@ def select_gpt_oss_plan(
 
 
 class FastGptOssEngine:
-    """Thread-safe hardware-limit `openai/gpt-oss-20b` inference engine."""
+    """Thread-safe hardware-limit `gpt-oss` (`20B` & `120B`) inference engine."""
 
     DEFAULT_CACHE_LIMIT_BYTES: int = 256 * 1024 * 1024
+    LARGE_MODEL_CACHE_LIMIT_BYTES: int = 128 * 1024 * 1024
+    LARGE_MODEL_PREFIX_CAP_BYTES: int = 256 * 1024 * 1024
 
     def __init__(
         self,
@@ -292,7 +454,24 @@ class FastGptOssEngine:
         prefix_disk_pin_sessions: bool = False,
         max_grammar_cache_entries: int = 64,
         use_cold_lm_head: bool = True,
+        uma_ceiling: float | None = None,
+        mmap_embed_tokens: bool | str = "auto",
+        allow_quantized_router: bool | None = None,
+        kv_mode: str = "auto",
+        suffix_speculative: bool | None = None,
     ) -> None:
+        raw_uma_ceiling: float | str | None = uma_ceiling
+        if raw_uma_ceiling is None:
+            env_uma = os.environ.get("FAST_GPT_OSS_UMA_CEILING")
+            if env_uma is not None and env_uma.strip():
+                raw_uma_ceiling = env_uma.strip()
+        self.uma_ceiling: float | None = _validate_uma_ceiling(raw_uma_ceiling)
+        eff_mmap_embed = _normalize_mmap_embed_tokens(mmap_embed_tokens)
+        self.kv_mode: str = str(kv_mode).strip().lower() or "auto"
+        self._suffix_speculative_cfg: bool | None = (
+            None if suffix_speculative is None else bool(suffix_speculative)
+        )
+
         self.paths: GptOssPaths = resolve_paths(home)
         resolved_dir = self.paths.resolve_model_dir(
             model_dir,
@@ -309,40 +488,125 @@ class FastGptOssEngine:
 
         import mlx.core as mx
 
-        self._prev_cache_limit: int | None = None
-        self._prev_wired_limit: int | None = None
         self._wired_limit_restored = False
         self._host_memory_bytes: int = 0
         self._max_rec_ws_bytes: int = 0
         self._b1_gc_skip_count: int = 0
-        set_cache = getattr(mx, "set_cache_limit", None)
-        if callable(set_cache):
-            try:
-                self._prev_cache_limit = int(set_cache(self.DEFAULT_CACHE_LIMIT_BYTES))
-            except Exception:
-                self._prev_cache_limit = None
+        self._model_weight_bytes: int = 0
+        self._effective_cache_limit_bytes: int = self.DEFAULT_CACHE_LIMIT_BYTES
         try:
             dev_info = mx.device_info()
             self._host_memory_bytes = int(dev_info.get("memory_size", 0))
             self._max_rec_ws_bytes = int(dev_info.get("max_recommended_working_set_size", 0))
         except Exception:
             pass
-        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(
+        if self._host_memory_bytes <= 0:
+            try:
+                from fast_shared.hw_check import host_phys_memory_bytes
+
+                self._host_memory_bytes = int(host_phys_memory_bytes(default=0))
+            except Exception:
+                pass
+
+        explicit_wired_limit: int | None = None
+        lifecycle_kw: dict[str, Any] = {}
+        if self.uma_ceiling is not None:
+            if self._host_memory_bytes > 0:
+                req_wired = int(self.uma_ceiling * float(self._host_memory_bytes))
+                explicit_wired_limit = (
+                    min(req_wired, self._max_rec_ws_bytes)
+                    if self._max_rec_ws_bytes > 0
+                    else req_wired
+                )
+            lifecycle_kw["wired_limit_bytes"] = explicit_wired_limit
+            lifecycle_kw["uma_ceiling_fraction"] = self.uma_ceiling
+            try:
+                from fast_shared.worker_hooks import safe_wired_limit_bytes_from_env
+
+                worker_cap = safe_wired_limit_bytes_from_env()
+                if (
+                    worker_cap is not None
+                    and explicit_wired_limit is not None
+                    and worker_cap < explicit_wired_limit
+                ):
+                    warnings.warn(
+                        f"FAST_WORKER_SAFE_WIRED_LIMIT_BYTES ({worker_cap / float(1 << 30):.2f} GiB) "
+                        f"is lower than explicit uma_ceiling={self.uma_ceiling:.2f} "
+                        f"({explicit_wired_limit / float(1 << 30):.2f} GiB); "
+                        "the lower fast-worker safety cap will remain in effect.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            except Exception:
+                pass
+
+        self._memory_lifecycle = EngineMemoryLifecycle(
+            cache_limit_bytes=self.DEFAULT_CACHE_LIMIT_BYTES,
+            apply_wired_limit=True,
             host_bytes=self._host_memory_bytes or None,
             rec_max_bytes=self._max_rec_ws_bytes or None,
             mx_mod=mx,
-        )
+            **lifecycle_kw,
+        ).enter()
+        self._memory_governor = self._memory_lifecycle.governor
+        self._wave_reclaimer = self._memory_lifecycle.reclaimer
+        self._prev_cache_limit: int | None = self._memory_lifecycle.prev_cache_limit_bytes
+        self._prev_wired_limit: int | None = self._memory_lifecycle.prev_wired_limit_bytes
+        self._memory_lifecycle.register_shed_callback(self._on_memory_shed)
 
         try:
             self.tokenizer = FastGptOssTokenizer(tok_json)
-            self.model = FastGptOssModel(
-                self.model_dir,
-                vocab_out=vocab_out,
-                vocab_remap_npz=self.paths.vocab_remap_npz,
-                tokenizer_json_path=tok_json,
-                compile_kernels=True,
-                use_cold_lm_head=bool(use_cold_lm_head),
+            pre_active = 0
+            get_am = getattr(mx, "get_active_memory", None)
+            if callable(get_am):
+                try:
+                    pre_active = int(get_am())
+                except Exception:
+                    pre_active = 0
+
+            model_kw: dict[str, Any] = {
+                "vocab_out": vocab_out,
+                "vocab_remap_npz": self.paths.vocab_remap_npz,
+                "tokenizer_json_path": tok_json,
+                "compile_kernels": True,
+                "use_cold_lm_head": bool(use_cold_lm_head),
+                "mmap_embed_tokens": eff_mmap_embed,
+            }
+            if allow_quantized_router is not None:
+                model_kw["allow_quantized_router"] = bool(allow_quantized_router)
+            self.model = FastGptOssModel(self.model_dir, **model_kw)
+
+            post_active = 0
+            if callable(get_am):
+                try:
+                    post_active = int(get_am())
+                except Exception:
+                    post_active = 0
+            live_delta = max(0, post_active - pre_active) if post_active >= pre_active else post_active
+            self._model_weight_bytes = self._estimate_model_weight_bytes(
+                post_load_active_bytes=(live_delta if live_delta > 0 else post_active),
             )
+            self._update_model_name_from_loaded(requested_model_dir=model_dir)
+            self._is_large_model: bool = self._model_weight_bytes >= _LARGE_MODEL_WEIGHT_THRESHOLD_BYTES
+
+            if self._is_large_model:
+                self._apply_large_model_memory_tuning(mx)
+            elif self.uma_ceiling is not None and self._wave_reclaimer is not None:
+                self._wave_reclaimer.uma_pressure_fraction = min(
+                    float(self._wave_reclaimer.uma_pressure_fraction),
+                    float(self.uma_ceiling),
+                )
+
+            self._suffix_speculative: bool = (
+                self._suffix_speculative_cfg
+                if self._suffix_speculative_cfg is not None
+                else bool(self._is_large_model or getattr(self.model, "is_omx_xort", False))
+            )
+            self._session_suffix_tree: SessionSuffixTree = SessionSuffixTree(
+                max_bytes=_SUFFIX_TREE_MAX_BYTES,
+                adaptive_gate=True,
+            )
+
             self._grammar_cache: OrderedDict[tuple[str, bool | None, int | None], GrammarHelper] = OrderedDict()
             self._max_prefix_cache = max(1, int(max_prefix_cache_entries))
             self._max_grammar_cache = max(1, int(max_grammar_cache_entries))
@@ -351,6 +615,8 @@ class FastGptOssEngine:
                 tree_admission_min_hits = 2
             elif str(prefix_cache_mb).strip().lower() == "auto":
                 tree_budget = recommended_prefix_budget_bytes(self._host_memory_bytes)
+                if self._is_large_model:
+                    tree_budget = min(tree_budget, self.LARGE_MODEL_PREFIX_CAP_BYTES)
                 tree_admission_min_hits = 2
             else:
                 tree_budget = max(0, int(prefix_cache_mb)) << 20
@@ -395,14 +661,243 @@ class FastGptOssEngine:
             self._restore_wired_limit()
             raise
 
+    def _estimate_model_weight_bytes(self, *, post_load_active_bytes: int | None = None) -> int:
+        """Estimate resident model weight bytes from live MLX memory, packed manifest, and model geometry."""
+        model = getattr(self, "model", None)
+        if model is None:
+            return 0
+        explicit_wb = getattr(model, "weight_bytes", None)
+        if isinstance(explicit_wb, (int, np.integer)) and not isinstance(explicit_wb, bool) and int(explicit_wb) > 0:
+            return int(explicit_wb)
+
+        live_bytes = 0
+        if post_load_active_bytes is not None and int(post_load_active_bytes) > 0:
+            live_bytes = int(post_load_active_bytes)
+        else:
+            try:
+                import mlx.core as mx
+
+                get_am = getattr(mx, "get_active_memory", None)
+                if callable(get_am):
+                    live_bytes = max(0, int(get_am()))
+            except Exception:
+                live_bytes = 0
+
+        # 1. Analytical estimate from model geometry (`is_omx_xort` / `num_layers` / `num_experts`).
+        geom_bytes = 0
+        cfg = getattr(model, "config", None)
+        n_layers = int(getattr(model, "num_layers", getattr(cfg, "num_hidden_layers", 0)) or 0)
+        n_experts = int(getattr(model, "num_local_experts", getattr(cfg, "num_local_experts", 0)) or 0)
+        h_dim = int(getattr(model, "H", getattr(cfg, "hidden_size", 0)) or 0)
+        d_ff = int(getattr(model, "d_ff", getattr(cfg, "intermediate_size", h_dim)) or 0)
+        is_omx = bool(getattr(model, "is_omx_xort", False))
+        if n_layers > 0 and n_experts > 0 and h_dim > 0 and d_ff > 0:
+            per_exp_params = 3 * h_dim * d_ff
+            omx_meta = getattr(model, "omx_xort_meta", None)
+            if is_omx:
+                n_hot_list = omx_meta.get("n_hot_per_layer") if isinstance(omx_meta, dict) else None
+                tot_hot = (
+                    sum(max(0, int(v)) for v in n_hot_list)
+                    if isinstance(n_hot_list, (list, tuple)) and len(n_hot_list) == n_layers
+                    else 0
+                )
+                tot_cold = max(0, n_layers * n_experts - tot_hot)
+                moe_bytes = int(
+                    tot_cold * per_exp_params * (2.30 / 8.0)
+                    + tot_hot * per_exp_params * (4.25 / 8.0)
+                )
+            else:
+                moe_bytes = int(n_layers * n_experts * per_exp_params * (4.25 / 8.0))
+
+            q_dim = int(getattr(model, "q_dim", getattr(cfg, "q_dim", 0)) or 0)
+            kv_dim = int(getattr(model, "kv_dim", getattr(cfg, "kv_dim", 0)) or 0)
+            attn_params_per_layer = (q_dim + 2 * kv_dim) * h_dim + h_dim * q_dim
+            attn_bpp = 2.0 if is_omx else 1.0
+            attn_bytes = int(n_layers * attn_params_per_layer * attn_bpp)
+            router_bytes = int(n_layers * n_experts * h_dim * 2)
+            vocab_n = int(getattr(model, "vocab_n", getattr(cfg, "vocab_size", 0)) or 0)
+            lm_quant = bool(getattr(model, "lm_quant", False))
+            lm_bits = int(getattr(model, "lm_bits", 16) or 16)
+            lm_bytes = int(vocab_n * h_dim * ((lm_bits / 8.0) if lm_quant else 2.0))
+            emb_bytes = 0
+            if getattr(model, "_mmap_embed", None) is None:
+                full_v = int(getattr(model, "full_vocab_size", vocab_n) or 0)
+                emb_quant = bool(getattr(model, "emb_quant", False))
+                emb_bits = int(getattr(model, "emb_bits", 16) or 16)
+                emb_bytes = int(full_v * h_dim * ((emb_bits / 8.0) if emb_quant else 2.0))
+            geom_bytes = moe_bytes + attn_bytes + router_bytes + lm_bytes + emb_bytes
+
+        # 2. Packed manifest (`pack_manifest.json`) or safetensors index metadata when available.
+        manifest_bytes = 0
+        mdir = getattr(self, "model_dir", None) or getattr(model, "model_dir", None)
+        if mdir is not None:
+            mp = Path(mdir)
+            pm_path = mp / "pack_manifest.json"
+            if pm_path.is_file():
+                try:
+                    pm = json.loads(pm_path.read_text(encoding="utf-8"))
+                    comp_layers = pm.get("completed_layers") or {}
+                    layer_sum = sum(
+                        int(rec.get("tensor_payload_bytes", rec.get("byte_size", 0)) or 0)
+                        for rec in (comp_layers.values() if isinstance(comp_layers, dict) else ())
+                        if isinstance(rec, dict)
+                    )
+                    comp_aux = pm.get("completed_aux") or {}
+                    aux_sum = 0
+                    if isinstance(comp_aux, dict):
+                        nl = comp_aux.get("non_layer")
+                        if isinstance(nl, dict):
+                            raw_nl = int(nl.get("tensor_payload_bytes", nl.get("byte_size", 0)) or 0)
+                            # Disk-backed MMapEmbeddingTable keeps embed_tokens out of Metal RAM.
+                            aux_sum = (raw_nl // 2) if getattr(model, "_mmap_embed", None) is not None else raw_nl
+                    manifest_bytes = layer_sum + aux_sum
+                except Exception:
+                    manifest_bytes = 0
+            if manifest_bytes <= 0:
+                idx_path = mp / "model.safetensors.index.json"
+                if idx_path.is_file():
+                    try:
+                        idx_j = json.loads(idx_path.read_text(encoding="utf-8"))
+                        meta = idx_j.get("metadata") or {}
+                        manifest_bytes = int(meta.get("total_size", 0) or 0)
+                    except Exception:
+                        manifest_bytes = 0
+
+        if live_bytes > 0 and (geom_bytes <= 0 or live_bytes >= int(0.25 * geom_bytes)):
+            return live_bytes
+        return max(live_bytes, manifest_bytes, geom_bytes)
+
+    def _update_model_name_from_loaded(self, *, requested_model_dir: str | Path | None = None) -> None:
+        """Update `self.model_name` cleanly so 120B / custom checkpoints never misreport 20B."""
+        model = getattr(self, "model", None)
+        if model is None:
+            return
+        cfg = getattr(model, "config", None)
+        n_layers = int(getattr(model, "num_layers", getattr(cfg, "num_hidden_layers", 0)) or 0)
+        n_experts = int(getattr(model, "num_local_experts", getattr(cfg, "num_local_experts", 0)) or 0)
+        is_omx = bool(getattr(model, "is_omx_xort", False))
+        is_120b_scale = bool(
+            n_layers >= 32
+            or n_experts >= 64
+            or self._model_weight_bytes >= _LARGE_MODEL_WEIGHT_THRESHOLD_BYTES
+        )
+        if not is_120b_scale and not is_omx and requested_model_dir is None:
+            self.model_name = DEFAULT_HF_REPO
+            return
+        if isinstance(requested_model_dir, str):
+            raw_req = requested_model_dir.strip()
+            if raw_req and "/" in raw_req and not raw_req.startswith(("/", ".", "~")):
+                parts = raw_req.split("/")
+                if len(parts) == 2 and all(parts):
+                    self.model_name = raw_req
+                    return
+        dir_name = self.model_dir.name if getattr(self, "model_dir", None) is not None else ""
+        is_generic_or_hash = (
+            not dir_name
+            or dir_name in ("hf_model", "snapshots", "model", "weights")
+            or (len(dir_name) == 40 and all(c in "0123456789abcdefABCDEF" for c in dir_name))
+        )
+        if not is_generic_or_hash:
+            self.model_name = dir_name
+            return
+        omx_meta = getattr(model, "omx_xort_meta", None)
+        if isinstance(omx_meta, dict) and omx_meta.get("source_repo"):
+            self.model_name = str(omx_meta["source_repo"])
+            return
+        self.model_name = DEFAULT_120B_HF_REPO if is_120b_scale else DEFAULT_HF_REPO
+
+    def _apply_large_model_memory_tuning(self, mx: Any) -> None:
+        """Apply 120B-class (`>= 25 GiB`) cache limit, governor cooldown, and weight-aware GC watermark."""
+        self._effective_cache_limit_bytes = self.LARGE_MODEL_CACHE_LIMIT_BYTES
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.cache_limit_bytes = self._effective_cache_limit_bytes
+        set_cl = getattr(mx, "set_cache_limit", None)
+        if callable(set_cl):
+            try:
+                set_cl(self._effective_cache_limit_bytes)
+            except Exception:
+                pass
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None:
+            gov.shed_cooldown_sec = 5.0
+            gov_lock = getattr(gov, "_lock", None)
+            if gov_lock is not None:
+                with gov_lock:
+                    gov._last_applied_cache_mb = self._effective_cache_limit_bytes >> 20
+            else:
+                gov._last_applied_cache_mb = self._effective_cache_limit_bytes >> 20
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        host_b = int(getattr(self, "_host_memory_bytes", 0) or 0)
+        if reclaimer is not None and host_b > 0:
+            cap_frac = 0.76
+            if self.uma_ceiling is not None:
+                cap_frac = min(cap_frac, float(self.uma_ceiling))
+            wm_bytes = min(
+                int(cap_frac * host_b),
+                max(int(0.72 * host_b), int(self._model_weight_bytes) + (1 << 30)),
+            )
+            reclaimer.uma_pressure_fraction = wm_bytes / float(host_b)
+
     @property
     def default_max_b_slots(self) -> int:
-        return recommended_max_wave_batch(getattr(self, "_host_memory_bytes", 0) or None)
+        return recommended_max_wave_batch(
+            getattr(self, "_host_memory_bytes", 0) or None,
+            weight_bytes=getattr(self, "_model_weight_bytes", None),
+        )
+
+    def _ensure_suffix_tree(self) -> SessionSuffixTree:
+        st = getattr(self, "_session_suffix_tree", None)
+        if st is None:
+            st = SessionSuffixTree(max_bytes=_SUFFIX_TREE_MAX_BYTES, adaptive_gate=True)
+            self._session_suffix_tree = st
+        return st
+
+    def clear_suffix_cache(self) -> None:
+        """Reset engine-scoped bounded `SessionSuffixTree` ring buffer and adaptive gate."""
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                st = getattr(self, "_session_suffix_tree", None)
+                if st is not None:
+                    st.reset_session()
+        else:
+            st = getattr(self, "_session_suffix_tree", None)
+            if st is not None:
+                st.reset_session()
+
+    def _on_memory_shed(self, *_args: Any) -> None:
+        """Drop transient prefix/grammar/suffix caches under Mach VM memory pressure (`fs-ae3e`)."""
+        with self._lock:
+            ptree = getattr(self, "prefix_tree", None)
+            if ptree is not None and callable(getattr(ptree, "clear", None)):
+                try:
+                    ptree.clear()
+                except Exception:
+                    pass
+            pc = getattr(self, "_prefix_cache", None)
+            if pc is not None:
+                pc.clear()
+            gc_map = getattr(self, "_grammar_cache", None)
+            if gc_map is not None:
+                gc_map.clear()
+            st = getattr(self, "_session_suffix_tree", None)
+            if st is not None:
+                try:
+                    st.reset_session()
+                except Exception:
+                    pass
 
     def _restore_wired_limit(self) -> None:
         if getattr(self, "_wired_limit_restored", True):
             return
         self._wired_limit_restored = True
+        lifecycle = getattr(self, "_memory_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.close()
+            self._prev_cache_limit = None
+            self._prev_wired_limit = None
+            return
         prev_cl = getattr(self, "_prev_cache_limit", None)
         if prev_cl is not None:
             try:
@@ -480,7 +975,15 @@ class FastGptOssEngine:
             pc = getattr(self, "_prefix_cache", None)
             if pc is not None:
                 pc.clear()
-            self._grammar_cache.clear()
+            gc_map = getattr(self, "_grammar_cache", None)
+            if gc_map is not None:
+                gc_map.clear()
+            st = getattr(self, "_session_suffix_tree", None)
+            if st is not None:
+                try:
+                    st.reset_session()
+                except Exception:
+                    pass
             model_obj = getattr(self, "model", None)
             if model_obj is not None and callable(getattr(model_obj, "close", None)):
                 model_obj.close()
@@ -514,10 +1017,7 @@ class FastGptOssEngine:
         """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
         host_bytes = int(getattr(self, "_host_memory_bytes", 0) or 0)
         is_low_ram = bool(getattr(self, "_is_low_ram", False)) or (0 < host_bytes < (32 << 30))
-        if host_bytes > 0:
-            cap = (1 << 30) if is_low_ram else (2 << 30)
-            return max(512 << 20, min(int(host_bytes * 0.10), cap))
-        return (512 << 20) if is_low_ram else (2 << 30)
+        return WaveMemoryReclaimer.compute_gc_watermark_bytes(host_bytes, is_low_ram=is_low_ram)
 
     def _maybe_reclaim_wave_memory(
         self,
@@ -527,64 +1027,46 @@ class FastGptOssEngine:
         max_tokens: int = 0,
         mx_mod: Any | None = None,
     ) -> bool:
-        """Decouple fast `mx.clear_cache()` from stop-the-world `gc.collect()` on small `B=1` waves."""
+        """Decouple fast `mx.clear_cache()` from stop-the-world `gc.collect()` via `WaveMemoryReclaimer`."""
         mx = mx_mod
         if mx is None:
             import mlx.core as mx  # noqa: PLC0415
 
-        gate_enabled = bool(getattr(self, "_gate_b1_wave_gc", True))
-        cache_bytes = 0
-        get_cm = getattr(mx, "get_cache_memory", None)
-        if callable(get_cm):
+        gov = getattr(self, "_memory_governor", None)
+        if gov is not None and mx_mod is None:
             try:
-                cache_bytes = int(get_cm())
+                eff_cache_b = int(
+                    getattr(self, "_effective_cache_limit_bytes", self.DEFAULT_CACHE_LIMIT_BYTES)
+                )
+                gov.adapt(
+                    max(1, int(batch_w)),
+                    base_cache_limit_mb=max(1, eff_cache_b >> 20),
+                    apply_mlx=True,
+                )
             except Exception:
-                cache_bytes = 0
+                pass
+
+        reclaimer = getattr(self, "_wave_reclaimer", None)
+        if reclaimer is None:
+            reclaimer = WaveMemoryReclaimer()
+            self._wave_reclaimer = reclaimer
         host_bytes = int(getattr(self, "_host_memory_bytes", 0) or 0)
         is_low_ram = bool(getattr(self, "_is_low_ram", False)) or (0 < host_bytes < (32 << 30))
-        # Set explicit flush watermark strictly above MLX's 256 MiB cache limit (`DEFAULT_CACHE_LIMIT_BYTES`)
-        # on >=32 GiB hosts so MLX manages steady-state B=1 buffer reuse without full-pool `tlbi` flushes.
-        metal_watermark = (192 << 20) if is_low_ram else (384 << 20)
-        if not gate_enabled:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            if callable(getattr(mx, "clear_cache", None)):
-                mx.clear_cache()
-            return True
-
-        active_bytes = 0
-        get_am = getattr(mx, "get_active_memory", None)
-        if callable(get_am):
-            try:
-                active_bytes = int(get_am())
-            except Exception:
-                active_bytes = 0
-        gc_watermark = self._b1_gc_watermark_bytes()
-        uma_pressure = host_bytes > 0 and (active_bytes + cache_bytes) > int(host_bytes * 0.72)
-        large_wave = int(batch_w) > 1 or int(prompt_tokens) >= 4096 or int(max_tokens) >= 2048
-        severe_gc_pressure = cache_bytes > gc_watermark or uma_pressure
-
-        period = int(getattr(self, "_b1_gc_period", 64))
-        periodic_due = False
-        if not large_wave and not severe_gc_pressure and period > 0:
-            skip_cnt = int(getattr(self, "_b1_gc_skip_count", 0)) + 1
-            if skip_cnt >= period:
-                periodic_due = True
-                self._b1_gc_skip_count = 0
-            else:
-                self._b1_gc_skip_count = skip_cnt
-
-        did_gc = False
-        if large_wave or severe_gc_pressure or periodic_due:
-            gc.collect()
-            self._b1_gc_skip_count = 0
-            did_gc = True
-
-        did_clear = False
-        if (did_gc or uma_pressure or cache_bytes > metal_watermark) and callable(getattr(mx, "clear_cache", None)):
-            mx.clear_cache()
-            did_clear = True
-        return did_gc or did_clear
+        reclaimer.skip_count = int(getattr(self, "_b1_gc_skip_count", 0))
+        reclaimed = reclaimer.reclaim(
+            batch_w=batch_w,
+            n_docs=1,
+            prompt_tokens=prompt_tokens,
+            max_tokens=max_tokens,
+            clear_mlx_on_small_batch=True,
+            host_memory_bytes=host_bytes,
+            is_low_ram=is_low_ram,
+            gate_enabled=bool(getattr(self, "_gate_b1_wave_gc", True)),
+            b1_gc_period=int(getattr(self, "_b1_gc_period", 64)),
+            mx_mod=mx,
+        )
+        self._b1_gc_skip_count = reclaimer.skip_count
+        return reclaimed
 
     def _get_grammar(
         self,
@@ -643,8 +1125,18 @@ class FastGptOssEngine:
         to_eval: list[Any] = []
         for lc in c1:
             if lc["is_full"]:
-                k_out = mx.contiguous(lc["k"][0, :, :l_sys, :])
-                v_out = mx.contiguous(lc["v"][0, :, :l_sys, :])
+                qc = lc.get("qcache")
+                if qc is not None:
+                    k_dq, v_dq = qc.fetch_dequantized(out_dtype=mx.float16)
+                    bank = lc.get("quarot_bank")
+                    if bank is not None:
+                        k_dq = bank.transform(k_dq, inverse=True).astype(mx.float16)
+                        v_dq = bank.transform(v_dq, inverse=True).astype(mx.float16)
+                    k_out = mx.contiguous(k_dq[0, :, :l_sys, :])
+                    v_out = mx.contiguous(v_dq[0, :, :l_sys, :])
+                else:
+                    k_out = mx.contiguous(lc["k"][0, :, :l_sys, :])
+                    v_out = mx.contiguous(lc["v"][0, :, :l_sys, :])
                 sys_kv.append({"is_full": True, "k": k_out, "v": v_out, "swa_len": 0})
                 to_eval.extend((k_out, v_out))
             else:
@@ -694,7 +1186,13 @@ class FastGptOssEngine:
             mx.eval(*to_eval)
         return {"L_sys": reused, "layers": layers}
 
-    def _restore_b1_cache_from_match(self, match: PrefixMatch, max_full_len: int) -> list[dict[str, Any]]:
+    def _restore_b1_cache_from_match(
+        self,
+        match: PrefixMatch,
+        max_full_len: int,
+        *,
+        kv_mode: str = "auto",
+    ) -> list[dict[str, Any]]:
         """Allocate a mutable `B=1` KV cache and restore `PrefixTree` chunks + SWA snapshots directly."""
         import mlx.core as mx
 
@@ -702,24 +1200,40 @@ class FastGptOssEngine:
         ct = int(self.prefix_tree.chunk_tokens) if self.prefix_tree is not None else DEFAULT_CHUNK_TOKENS
         swa = int(self.model.swa)
         valid_swa = min(reused, swa)
-        c1 = self.model.make_b1_cache(max(1, int(max_full_len)))
+        cap_len = max(1, int(max_full_len))
+        try:
+            c1 = self.model.make_b1_cache(cap_len, kv_mode=kv_mode)
+        except TypeError:
+            c1 = self.model.make_b1_cache(cap_len)
         full_idx = 0
         swa_idx = 0
         to_eval: list[Any] = []
         for lc in c1:
             if lc["is_full"]:
-                if len(match.chunks) == 1:
-                    k_src, v_src = match.chunks[0][full_idx]
-                    lc["k"][0, :, :reused, :] = k_src
-                    lc["v"][0, :, :reused, :] = v_src
+                qc = lc.get("qcache")
+                if qc is not None:
+                    bank = lc.get("quarot_bank")
+                    for ch in match.chunks:
+                        k_in = ch[full_idx][0][None, ...]
+                        v_in = ch[full_idx][1][None, ...]
+                        if bank is not None:
+                            k_in = bank.transform(k_in)
+                            v_in = bank.transform(v_in)
+                        qc.write(k_in, v_in)
+                    lc["pos"] = int(qc.offset)
                 else:
-                    for ch_i, ch in enumerate(match.chunks):
-                        c0 = ch_i * ct
-                        c1_end = c0 + ct
-                        lc["k"][0, :, c0:c1_end, :] = ch[full_idx][0]
-                        lc["v"][0, :, c0:c1_end, :] = ch[full_idx][1]
-                lc["pos"] = reused
-                to_eval.extend((lc["k"], lc["v"]))
+                    if len(match.chunks) == 1:
+                        k_src, v_src = match.chunks[0][full_idx]
+                        lc["k"][0, :, :reused, :] = k_src
+                        lc["v"][0, :, :reused, :] = v_src
+                    else:
+                        for ch_i, ch in enumerate(match.chunks):
+                            c0 = ch_i * ct
+                            c1_end = c0 + ct
+                            lc["k"][0, :, c0:c1_end, :] = ch[full_idx][0]
+                            lc["v"][0, :, c0:c1_end, :] = ch[full_idx][1]
+                    lc["pos"] = reused
+                    to_eval.extend((lc["k"], lc["v"]))
                 full_idx += 1
             else:
                 k_swa, v_swa = match.snapshot[swa_idx]
@@ -752,6 +1266,8 @@ class FastGptOssEngine:
         hd = int(self.model.hd)
         start_pos = start_depth * ct
         cur_parent = parent_key
+        if any(lc.get("qcache") is not None for lc in c1):
+            return start_pos
         for d in range(start_depth + 1, n_full_chunks + 1):
             c_start = (d - 1) * ct
             c_end = d * ct
@@ -795,29 +1311,68 @@ class FastGptOssEngine:
             self.model._last_hf_2d = None
         return start_pos
 
+    def _prefill_b1_suffix(
+        self,
+        tok_ids: Sequence[int],
+        c1: list[dict[str, Any]],
+    ) -> Any:
+        """Prefill a `B=1` suffix via bounded chunked `forward_b1` (`<= 1024` SWA mask guard)."""
+        import mlx.core as mx
+
+        ids = [int(t) for t in tok_ids]
+        n = len(ids)
+        if bool(getattr(self.model, "_supports_chunked_prefill", False)):
+            return self.model.forward_b1(mx.array(ids, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+        from fast_shared.runtime_lessons import resolve_prefill_chunk_size
+
+        eff_chunk = resolve_prefill_chunk_size(
+            total_tokens=n,
+            is_moe=True,
+            hidden_size=int(getattr(self.model, "H", 2880)),
+            env_var="FAST_GPT_OSS_PREFILL_CHUNK",
+            low_ram_chunk=1024,
+            high_ram_chunk=1024,
+        )
+        if n <= eff_chunk:
+            return self.model.forward_b1(mx.array(ids, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+        lg_last: Any = None
+        for s0 in range(0, n, eff_chunk):
+            s1 = min(n, s0 + eff_chunk)
+            lg_last = self.model.forward_b1(
+                mx.array(ids[s0:s1], dtype=mx.int32)[None, :], c1, last_only=True
+            )[0]
+            if s1 < n:
+                mx.eval(lg_last)  # guard: allow-eval
+        return lg_last
+
     def _prepare_b1_cache_with_tree(
         self,
         prompt_ids: list[int],
         *,
         max_full_len: int,
         sightings: int = 1,
+        kv_mode: str | None = None,
     ) -> tuple[list[dict[str, Any]], int, bool]:
         """Restore longest `PrefixTree` branch into a fresh `B=1` cache or admit-and-publish `256`-tok chunks."""
+        eff_kv = getattr(self, "kv_mode", "auto") if kv_mode is None else str(kv_mode)
         if not self._can_use_prefix_tree():
-            return self.model.make_b1_cache(max_full_len), 0, False
+            return _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv), 0, False
         ptree = self.prefix_tree
         assert ptree is not None
         ct = int(ptree.chunk_tokens)
         limit = len(prompt_ids) - 1
         if limit < ct:
-            return self.model.make_b1_cache(max_full_len), 0, False
+            return _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv), 0, False
 
         ids_list = [int(t) for t in prompt_ids]
         match = ptree.match(ids_list, limit=limit, needs_snapshot=True)
         n_full_chunks = limit // ct
         if not match.is_empty and match.snapshot is not None:
             ptree.record(match, restored=True, count_for_circuit_breaker=True)
-            c1 = self._restore_b1_cache_from_match(match, max_full_len=max_full_len)
+            try:
+                c1 = self._restore_b1_cache_from_match(match, max_full_len=max_full_len, kv_mode=eff_kv)
+            except TypeError:
+                c1 = self._restore_b1_cache_from_match(match, max_full_len=max_full_len)
             start_pos = int(match.reused_tokens)
             depth = len(match.keys)
             if n_full_chunks > depth and ptree.should_write_snapshots():
@@ -845,7 +1400,7 @@ class FastGptOssEngine:
                 should_write or ptree.circuit_breaker_open or ptree.admission_min_hits <= 1
             ),
         )
-        c1 = self.model.make_b1_cache(max_full_len)
+        c1 = _make_b1_cache_compat(self.model, max_full_len, kv_mode=eff_kv)
         if not should_write:
             return c1, 0, False
         start_pos = self._publish_chunks_into_tree(
@@ -897,7 +1452,7 @@ class FastGptOssEngine:
             if int(match.reused_tokens) == len(ids_list):
                 sp = self._build_sp_from_match(match)
                 return sp, time.perf_counter() - t0, True
-            c1 = self._restore_b1_cache_from_match(match, max_full_len=len(ids_list))
+            c1 = self._restore_b1_cache_from_match(match, max_full_len=len(ids_list), kv_mode="fp16")
             start_pos = int(match.reused_tokens)
             depth = len(match.keys)
             if n_full_chunks > depth and ptree.should_write_snapshots():
@@ -936,7 +1491,10 @@ class FastGptOssEngine:
             sp = self.model.compute_shared_prefix(ids_list)
             return sp, time.perf_counter() - t0, False
 
-        c1 = self.model.make_b1_cache(len(ids_list))
+        try:
+            c1 = self.model.make_b1_cache(len(ids_list), kv_mode="fp16")
+        except TypeError:
+            c1 = self.model.make_b1_cache(len(ids_list))
         start_pos = self._publish_chunks_into_tree(
             ptree,
             ids_list,
@@ -1044,7 +1602,11 @@ class FastGptOssEngine:
             for start in range(0, n_total, eff_bs):
                 wave_ids = prompt_ids_list[start : start + eff_bs]
                 for ids in wave_ids:
-                    c1 = self.model.make_b1_cache(len(ids) + 4)
+                    c1 = _make_b1_cache_compat(
+                        self.model,
+                        len(ids) + 4,
+                        kv_mode=getattr(self, "kv_mode", "auto"),
+                    )
                     try:
                         lg_mx: Any = None
                         for c0 in range(0, len(ids), prefill_chunk):
@@ -1121,25 +1683,22 @@ class FastGptOssEngine:
         keep_hf = hf_2d if (has_grammar and hf_2d is not None and getattr(self.model, "_cold_lm_head", None) is not None) else None
 
         if self._should_use_gpu_top128(lg_2d, temperature=temperature, top_p=top_p):
-            k_cand = 128
-            lg_f32 = lg_2d.astype(mx.float32)
-            inv_temp = float(1.0 / float(temperature))
-            scaled = lg_f32 * inv_temp
-            lse_mx = mx.logsumexp(scaled, axis=-1)
-            top_idx_mx = mx.argpartition(-scaled, kth=k_cand - 1, axis=-1)[:, :k_cand]
-            top_scaled_mx = mx.take_along_axis(scaled, top_idx_mx, axis=-1)
-            if keep_hf is not None:
-                mx.eval(top_idx_mx, top_scaled_mx, lse_mx, keep_hf)
-            else:
-                mx.eval(top_idx_mx, top_scaled_mx, lse_mx)
-            return {
-                "mode": "top128",
-                "lg_2d": lg_2d,
-                "hf_2d": keep_hf,
-                "top_idx_np": np.asarray(top_idx_mx, dtype=np.int32),
-                "top_scaled_np": np.asarray(top_scaled_mx, dtype=np.float32),
-                "lse_np": np.asarray(lse_mx, dtype=np.float32),
-            }
+            gathered = gather_topk_stats_mlx(
+                lg_2d,
+                temperature=float(temperature),
+                top_k=128,
+                sync_arrays=(keep_hf,) if keep_hf is not None else (),
+            )
+            if gathered is not None:
+                ti_arr, tv_arr, lse_arr = gathered
+                return {
+                    "mode": "top128",
+                    "lg_2d": lg_2d,
+                    "hf_2d": keep_hf,
+                    "top_idx_np": np.asarray(ti_arr, dtype=np.int32),
+                    "top_vals_np": np.asarray(tv_arr, dtype=np.float32),
+                    "lse_np": np.asarray(lse_arr, dtype=np.float32),
+                }
 
         if hasattr(lg_2d, "ndim") and hasattr(lg_2d, "dtype"):
             from fast_shared.argmax import gpu_argmax_nan
@@ -1171,7 +1730,116 @@ class FastGptOssEngine:
         matches = np.flatnonzero(n2o == int(old_tid))
         return int(matches[0]) if matches.size > 0 else -1
 
+    def _compute_row_telemetry(
+        self,
+        lg_row: Any,
+        *,
+        grammar: Any | None = None,
+        matcher: Any | None = None,
+        collect_valid_lse: bool = False,
+        was_masked: bool = False,
+    ) -> dict[str, Any]:
+        """Compute exact per-step `(best, second, lse, entropy, valid_lse)` via shared `logit_tile_stats`."""
+        import mlx.core as mx
+        from fast_shared.cold_head import logit_tile_stats
+
+        y_mx = (
+            lg_row
+            if isinstance(lg_row, mx.array)
+            else mx.array(np.asarray(lg_row, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+        )
+        y_1d = y_mx.reshape(-1)
+        v_len = int(y_1d.size)
+
+        valid_mask_mx: Any | None = None
+        if collect_valid_lse and matcher is not None and v_len > 0:
+            mask_np: np.ndarray | None = None
+            active_mask_fn = getattr(grammar, "active_valid_mask", None) if grammar is not None else None
+            if callable(active_mask_fn):
+                try:
+                    cand_mask = np.asarray(active_mask_fn(matcher), dtype=np.bool_).reshape(-1)
+                    if cand_mask.size == v_len:
+                        mask_np = cand_mask
+                except Exception:
+                    mask_np = None
+            if mask_np is None and callable(getattr(matcher, "validate_tokens", None)):
+                n2o = (
+                    getattr(grammar, "new_to_old", self.model.new_to_old)
+                    if grammar is not None
+                    else self.model.new_to_old
+                )
+                if len(n2o) == v_len and v_len <= 4096:
+                    mask_np = np.array(
+                        [bool(matcher.validate_tokens([int(t)])) for t in n2o],
+                        dtype=np.bool_,
+                    )
+            if mask_np is not None:
+                valid_mask_mx = mx.array(mask_np, dtype=mx.bool_)
+
+        win_mx, stats5_mx = logit_tile_stats(y_1d, 0, True, valid_mask_mx)
+        mx.eval(win_mx, stats5_mx)  # guard: allow-eval
+        win_idx = int(win_mx.item())
+        if win_idx < 0:
+            best = second = lse = entropy = valid_lse = float("nan")
+        else:
+            best, second, lse, entropy, valid_lse = (float(v) for v in stats5_mx.tolist())
+        margin = float(best - second) if (math.isfinite(best) and math.isfinite(second)) else float("nan")
+        out: dict[str, Any] = {
+            "best": best,
+            "second": second,
+            "margin": margin,
+            "top2_margin": margin,
+            "lse": lse,
+            "lse_all": lse,
+            "entropy": entropy,
+            "h_pre": entropy,
+            "valid_lse": valid_lse,
+            "lse_valid": valid_lse,
+        }
+        if was_masked:
+            out["mask_fallback"] = 1.0
+        return out
+
     def _sample_row_from_eval(
+        self,
+        eval_pack: dict[str, Any],
+        row_idx: int,
+        *,
+        grammar: Any | None,
+        matcher: Any | None,
+        temperature: float,
+        top_p: float,
+        rng: np.random.Generator,
+        stats_counters: dict[str, int] | None = None,
+        recent_ids: Sequence[int] | None = None,
+        collect_telemetry: bool = False,
+        collect_valid_lse: bool = False,
+        telemetry_out: list[dict[str, Any]] | None = None,
+    ) -> tuple[int, bool]:
+        picked, was_masked = self._sample_row_from_eval_core(
+            eval_pack,
+            row_idx,
+            grammar=grammar,
+            matcher=matcher,
+            temperature=temperature,
+            top_p=top_p,
+            rng=rng,
+            stats_counters=stats_counters,
+            recent_ids=recent_ids,
+        )
+        if (collect_telemetry or collect_valid_lse) and telemetry_out is not None:
+            telemetry_out.append(
+                self._compute_row_telemetry(
+                    eval_pack["lg_2d"][row_idx],
+                    grammar=grammar,
+                    matcher=matcher,
+                    collect_valid_lse=bool(collect_valid_lse),
+                    was_masked=bool(was_masked),
+                )
+            )
+        return picked, was_masked
+
+    def _sample_row_from_eval_core(
         self,
         eval_pack: dict[str, Any],
         row_idx: int,
@@ -1311,101 +1979,42 @@ class FastGptOssEngine:
             )
 
         raw_idx = eval_pack["top_idx_np"][row_idx]
-        raw_sc = eval_pack["top_scaled_np"][row_idx].astype(np.float64)
+        raw_vals = eval_pack["top_vals_np"][row_idx]
         lse_val = float(eval_pack["lse_np"][row_idx])
-        ord128 = np.lexsort((raw_idx, -raw_sc))
-        s_sorted = raw_sc[ord128]
-        idx_sorted = raw_idx[ord128]
-        top1_new = int(idx_sorted[0])
-        m_max = float(s_sorted[0])
-        s_kth = float(s_sorted[-1])
-
-        cand_old_all = n2o[idx_sorted]
+        ord128 = np.lexsort((raw_idx, -raw_vals.astype(np.float64)))
+        top1_new = int(raw_idx[ord128[0]])
+        cand_old_all = n2o[raw_idx]
         has_top128_penalty = bool(penalties) and any(int(t) in penalties for t in cand_old_all)
 
-        if not has_top128_penalty and np.isfinite(m_max) and np.isfinite(lse_val):
-            w_128 = np.exp(s_sorted - m_max)
-            sum_top128 = float(w_128.sum())
-            z_all = float(np.exp(lse_val - m_max))
-            z_rem = max(0.0, z_all - sum_top128)
-            n_tail = max(0, int(lg_2d.shape[-1]) - len(idx_sorted))
-            tail_cap_kth = float(n_tail) * float(np.exp(s_kth - m_max))
-            z_tail_hi = min(z_rem + 1e-6 * max(z_all, 1.0), tail_cap_kth)
-
-            if grammar is not None:
-                cand_old = cand_old_all
-                mask_owner = grammar if hasattr(grammar, "_mask_ptr") else getattr(grammar, "_gh_std", None)
-                if mask_owner is not None and hasattr(matcher, "unsafe_compute_mask_ptr"):
-                    lock_ctx = getattr(mask_owner, "_mask_lock", None)
-                    if lock_ctx is not None:
-                        with lock_ctx:
-                            matcher.unsafe_compute_mask_ptr(mask_owner._mask_ptr, mask_owner._mask_nbytes)
-                            cand_ok = ((mask_owner._mask_buf[cand_old >> 5] >> (cand_old & 31)) & 1) != 0
-                    else:
-                        matcher.unsafe_compute_mask_ptr(mask_owner._mask_ptr, mask_owner._mask_nbytes)
-                        cand_ok = ((mask_owner._mask_buf[cand_old >> 5] >> (cand_old & 31)) & 1) != 0
-                elif hasattr(matcher, "validate_tokens"):
-                    cand_ok = np.array(
-                        [bool(matcher.validate_tokens([int(t)])) for t in cand_old],
-                        dtype=bool,
+        if not has_top128_penalty:
+            topk_res = try_sample_topk_row(
+                raw_idx,
+                raw_vals,
+                lse_val,
+                n2o,
+                temperature=temperature,
+                top_p=top_p,
+                rng=rng,
+                grammar=grammar,
+                matcher=matcher,
+                vocab_size=int(lg_2d.shape[-1]),
+                return_was_masked=True,
+            )
+            if topk_res is not None:
+                picked_old, was_masked = topk_res
+                if stats_counters is not None:
+                    stats_counters["top128_fast_hits"] = (
+                        stats_counters.get("top128_fast_hits", 0) + 1
                     )
-                else:
-                    cand_ok = None
+                return int(picked_old), bool(was_masked)
 
-                if cand_ok is not None:
-                    step_was_masked[0] = not bool(cand_ok[0])
-                if cand_ok is not None and bool(np.any(cand_ok)):
-                    was_masked = not bool(cand_ok[0])
-                    valid_new = idx_sorted[cand_ok]
-                    valid_s = s_sorted[cand_ok]
-                    valid_w = w_128[cand_ok]
-                    m_v = len(valid_new)
-                    cum_w = np.cumsum(valid_w)
-                    z_top_valid = float(cum_w[-1])
-                    if z_top_valid > 0.0:
-                        z_lo = z_top_valid
-                        z_hi = z_top_valid + z_tail_hi
-                        cut_lo = max(1, int(np.searchsorted(cum_w / z_lo, top_p, side="right")) + 1)
-                        cut_hi = max(1, int(np.searchsorted(cum_w / z_hi, top_p, side="right")) + 1)
-                        if cut_lo == cut_hi and cut_hi <= m_v and float(valid_s[cut_lo - 1]) > s_kth:
-                            keep_new = valid_new[:cut_lo]
-                            sub_p = valid_w[:cut_lo]
-                            sub_p = sub_p / float(sub_p.sum())
-                            picked_new = int(rng.choice(keep_new, p=sub_p))
-                            if stats_counters is not None:
-                                stats_counters["top128_fast_hits"] = (
-                                    stats_counters.get("top128_fast_hits", 0) + 1
-                                )
-                            return int(n2o[picked_new]), was_masked
-
-                return grammar.pick_valid_token(
-                    matcher,
-                    _lazy_full_row,
-                    top1_new,
-                    temperature=temperature,
-                    top_p=top_p,
-                    rng=rng,
-                    fallback_to_full_vocab=True,
-                    full_logits_1d=full_logits_cb,
-                    full_candidate_logits_fn=full_cand_cb,
-                )
-
-            cum_w = np.cumsum(w_128)
-            z_lo = sum_top128
-            z_hi = sum_top128 + z_tail_hi
-            if z_lo > 0.0:
-                cut_lo = max(1, int(np.searchsorted(cum_w / z_lo, top_p, side="right")) + 1)
-                cut_hi = max(1, int(np.searchsorted(cum_w / z_hi, top_p, side="right")) + 1)
-                if cut_lo == cut_hi and cut_hi <= len(idx_sorted) and float(s_sorted[cut_lo - 1]) > s_kth:
-                    keep_new = idx_sorted[:cut_lo]
-                    sub_p = w_128[:cut_lo]
-                    sub_p = sub_p / float(sub_p.sum())
-                    picked_new = int(rng.choice(keep_new, p=sub_p))
-                    if stats_counters is not None:
-                        stats_counters["top128_fast_hits"] = (
-                            stats_counters.get("top128_fast_hits", 0) + 1
-                        )
-                    return int(self.model.new_to_old[picked_new]), False
+        if grammar is not None and matcher is not None and not has_top128_penalty:
+            top1_old = int(n2o[top1_new]) if 0 <= top1_new < len(n2o) else -1
+            step_was_masked[0] = (
+                True
+                if top1_old < 0 or not hasattr(matcher, "validate_tokens")
+                else not bool(matcher.validate_tokens([top1_old]))
+            )
 
         if has_top128_penalty:
             step_was_masked[0] = grammar is not None
@@ -1548,6 +2157,261 @@ class FastGptOssEngine:
             is not None
         )
 
+    def _can_use_suffix_spec(
+        self,
+        c1: Any,
+        *,
+        speculative: bool | None,
+        temperature: float,
+        collect_telemetry: bool,
+        collect_valid_lse: bool,
+    ) -> bool:
+        """Strictly gate `SessionSuffixTree` (`K <= 3`) to `B=1` greedy decode without telemetry."""
+        if float(temperature) > 0.0 or bool(collect_telemetry) or bool(collect_valid_lse):
+            return False
+        if speculative is False:
+            return False
+        if speculative is None and not bool(getattr(self, "_suffix_speculative", False)):
+            return False
+        if not isinstance(c1, (list, tuple)) or len(c1) == 0:
+            return False
+        if not isinstance(c1[0], dict) or "pos" not in c1[0]:
+            return False
+        return bool(
+            callable(getattr(self.model, "snapshot_b1_swa_slots", None))
+            and callable(getattr(self.model, "rewind_b1_cache", None))
+        )
+
+    @staticmethod
+    def _max_draft_k_for_cache(c1: Sequence[dict[str, Any]], rem_budget: int) -> int:
+        if rem_budget <= 1 or not c1:
+            return 0
+        max_k = min(_SUFFIX_MAX_DRAFT_K, int(rem_budget) - 1)
+        base_pos = int(c1[0]["pos"])
+        full_caps = [
+            int(lc["cap"])
+            for lc in c1
+            if lc.get("is_full") and lc.get("qcache") is None and "cap" in lc
+        ]
+        if full_caps:
+            max_k = min(max_k, max(0, min(full_caps) - base_pos - 1))
+        return max(0, max_k)
+
+    def _run_b1_unconstrained_loop(
+        self,
+        c1: list[dict[str, Any]],
+        eval_pack: dict[str, Any],
+        *,
+        ctx_ids: list[int],
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        rng: np.random.Generator,
+        in_final: bool,
+        eff_ignore_eos: bool,
+        analysis_budget: int,
+        auto_answer_reserve_applied: bool,
+        samp_stats: dict[str, int],
+        suffix_tree: SessionSuffixTree | None = None,
+        suffix_stats: dict[str, int] | None = None,
+        collect_telemetry: bool = False,
+        collect_valid_lse: bool = False,
+        telemetry_out: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run `B=1` unconstrained decode with optional bit-exact `SessionSuffixTree` (`K <= 3`) & telemetry."""
+        import mlx.core as mx
+
+        out_ids: list[int] = []
+        ana_ids: list[int] = []
+        finished = False
+        loop_aborted = False
+        cur_max_tokens = int(max_tokens)
+        reserve_triggered = False
+        steps = 0
+        cur_pack: dict[str, Any] | None = eval_pack
+        pending_tok: int | None = None
+        o2n = getattr(self.model, "old_to_new", None)
+
+        while len(out_ids) < cur_max_tokens:
+            if cur_pack is not None:
+                tok_orig, _ = self._sample_row_from_eval(
+                    cur_pack,
+                    0,
+                    grammar=None,
+                    matcher=None,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                    stats_counters=samp_stats,
+                    recent_ids=out_ids,
+                    collect_telemetry=collect_telemetry,
+                    collect_valid_lse=collect_valid_lse,
+                    telemetry_out=telemetry_out,
+                )
+                cur_pack = None
+                out_ids.append(tok_orig)
+                ctx_ids.append(tok_orig)
+                if suffix_tree is not None:
+                    suffix_tree.commit_tokens([tok_orig])
+                in_final, should_stop = self._advance_channel_and_check_stop(tok_orig, out_ids, in_final)
+                if (not eff_ignore_eos) and should_stop:
+                    finished = True
+                    break
+                if (not eff_ignore_eos) and self._is_catastrophic_loop(out_ids):
+                    loop_aborted = True
+                    break
+                if len(out_ids) >= cur_max_tokens:
+                    break
+                pending_tok = tok_orig
+            else:
+                assert pending_tok is not None
+                tok_orig = pending_tok
+
+            if (
+                auto_answer_reserve_applied
+                and not reserve_triggered
+                and not in_final
+                and len(out_ids) >= analysis_budget
+            ):
+                reserve_triggered = True
+                trans_inj, overlap_k = self._remaining_transition_ids(out_ids)
+                pre_len = len(out_ids)
+                ana_ids = list(out_ids[:-overlap_k]) if overlap_k > 0 else list(out_ids)
+                out_ids = []
+                cur_max_tokens = max(1, int(max_tokens) - pre_len)
+                if trans_inj:
+                    ctx_ids.extend(trans_inj)
+                    if suffix_tree is not None:
+                        suffix_tree.commit_tokens(trans_inj)
+                chunk = [tok_orig] + trans_inj
+                lg_2d = self.model.forward_b1(mx.array(chunk, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+                cur_pack = self._eval_logits_for_sampling(
+                    lg_2d, temperature=temperature, top_p=top_p, has_grammar=False
+                )
+                pending_tok = None
+                in_final = True
+                steps += 1
+                continue
+
+            if suffix_tree is not None:
+                rem_total = cur_max_tokens - len(out_ids)
+                if auto_answer_reserve_applied and not reserve_triggered and not in_final:
+                    rem_budget = min(rem_total, max(1, int(analysis_budget) - len(out_ids)))
+                else:
+                    rem_budget = rem_total
+                max_k = self._max_draft_k_for_cache(c1, rem_budget)
+                if max_k > 0:
+                    draft_stops: frozenset[int] = (
+                        frozenset()
+                        if eff_ignore_eos
+                        else (
+                            frozenset(self.tokenizer.analysis_stop_token_ids)
+                            | (frozenset((self.tokenizer.end_token_id,)) if in_final else frozenset())
+                        )
+                    )
+                    draft_tree = suffix_tree.draft_tree(
+                        ctx_ids,
+                        budget=1 + max_k,
+                        stop_token_ids=draft_stops,
+                        old_to_new=o2n,
+                        linear_only=True,
+                        auto_sync=False,
+                    )
+                    draft = list(draft_tree.tokens[1:])
+                    if draft:
+                        base_pos = int(c1[0]["pos"])
+                        swa_backup = self.model.snapshot_b1_swa_slots(c1, len(draft))
+                        lg_seq = self.model.forward_b1(
+                            mx.array([[tok_orig] + draft], dtype=mx.int32),
+                            c1,
+                            last_only=False,
+                        )[0]
+                        eval_seq = self._eval_logits_for_sampling(
+                            lg_seq, temperature=0.0, top_p=top_p, has_grammar=False
+                        )
+                        steps += 1
+                        if suffix_stats is not None:
+                            suffix_stats["suffix_draft_steps"] += 1
+                            suffix_stats["suffix_draft_attempts"] += len(draft)
+
+                        accepted = 0
+                        emitted: list[int] = []
+                        stop_now = False
+                        k_len = len(draft)
+                        for j in range(k_len + 1):
+                            pred_j, _ = self._sample_row_from_eval(
+                                eval_seq,
+                                j,
+                                grammar=None,
+                                matcher=None,
+                                temperature=0.0,
+                                top_p=top_p,
+                                rng=rng,
+                                stats_counters=samp_stats,
+                                recent_ids=out_ids,
+                            )
+                            out_ids.append(pred_j)
+                            emitted.append(pred_j)
+                            in_final, should_stop = self._advance_channel_and_check_stop(
+                                pred_j, out_ids, in_final
+                            )
+                            if (not eff_ignore_eos) and should_stop:
+                                finished = True
+                                stop_now = True
+                                break
+                            if (not eff_ignore_eos) and self._is_catastrophic_loop(out_ids):
+                                loop_aborted = True
+                                stop_now = True
+                                break
+                            if len(out_ids) >= cur_max_tokens:
+                                stop_now = True
+                                break
+                            if (
+                                auto_answer_reserve_applied
+                                and not reserve_triggered
+                                and not in_final
+                                and len(out_ids) >= analysis_budget
+                            ):
+                                break
+                            if j < k_len:
+                                if pred_j == draft[j]:
+                                    accepted += 1
+                                else:
+                                    break
+
+                        if accepted < k_len:
+                            self.model.rewind_b1_cache(
+                                c1, base_pos + 1 + accepted, swa_backup=swa_backup
+                            )
+                        ctx_ids.extend(emitted)
+                        suffix_tree.commit_tokens(emitted)
+                        suffix_tree.record_outcome(k_len, accepted)
+                        if suffix_stats is not None:
+                            suffix_stats["suffix_draft_accepted"] += accepted
+                        lg_seq = None
+                        eval_seq = None  # type: ignore[assignment]
+                        swa_backup = None
+                        if stop_now:
+                            break
+                        pending_tok = out_ids[-1]
+                        cur_pack = None
+                        continue
+
+            lg_2d = self.model.forward_b1(mx.array([[tok_orig]], dtype=mx.int32), c1, last_only=True)[0]
+            cur_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
+            pending_tok = None
+            steps += 1
+
+        return {
+            "out_ids": out_ids,
+            "ana_ids": ana_ids,
+            "two_phase_final": reserve_triggered,
+            "hit_length": bool((not finished) and (not loop_aborted) and (len(out_ids) >= cur_max_tokens)),
+            "loop_aborted": loop_aborted,
+            "finished": finished,
+            "steps": steps,
+        }
+
     def _run_b1_single(
         self,
         prompt_ids: list[int],
@@ -1565,6 +2429,10 @@ class FastGptOssEngine:
         started_in_final: bool,
         analysis_budget: int,
         auto_answer_reserve_applied: bool = False,
+        ignore_eos: bool = False,
+        speculative: bool | None = None,
+        collect_telemetry: bool = False,
+        collect_valid_lse: bool = False,
     ) -> dict[str, Any]:
         import mlx.core as mx
 
@@ -1580,8 +2448,16 @@ class FastGptOssEngine:
         steps = 0
         ana_ids: list[int] = []
         samp_stats: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
+        suffix_stats: dict[str, int] = {
+            "suffix_draft_attempts": 0,
+            "suffix_draft_accepted": 0,
+            "suffix_draft_steps": 0,
+        }
+        want_telemetry = bool(collect_telemetry or collect_valid_lse)
+        telemetry_steps: list[dict[str, Any]] | None = [] if want_telemetry else None
         explicit_two_phase = bool(analysis_budget > 0 and not started_in_final and not auto_answer_reserve_applied)
         cache_extra_ana = analysis_budget if explicit_two_phase else 0
+        eff_kv_mode = getattr(self, "kv_mode", "auto")
 
         t0 = time.perf_counter()
         ff0_est = len(self._doc_upfront_ff(eff_grammar, doc_index)) if eff_grammar is not None else 0
@@ -1589,9 +2465,16 @@ class FastGptOssEngine:
         b1_prefix_hit = False
         if shared_prefix is not None and prefix_len > 0:
             suf = list(prompt_ids[prefix_len:])
-            c1 = self.model.clone_b1_cache_from_prefix(
-                shared_prefix, prefix_len + len(suf) + cache_extra_ana + max_out_cap
-            )
+            try:
+                c1 = self.model.clone_b1_cache_from_prefix(
+                    shared_prefix,
+                    prefix_len + len(suf) + cache_extra_ana + max_out_cap,
+                    kv_mode=eff_kv_mode,
+                )
+            except TypeError:
+                c1 = self.model.clone_b1_cache_from_prefix(
+                    shared_prefix, prefix_len + len(suf) + cache_extra_ana + max_out_cap
+                )
             b1_prefix_hit = True
         else:
             c1, prefix_len, b1_prefix_hit = self._prepare_b1_cache_with_tree(
@@ -1601,12 +2484,26 @@ class FastGptOssEngine:
             )
             suf = list(prompt_ids[prefix_len:])
 
+        use_suffix = self._can_use_suffix_spec(
+            c1,
+            speculative=speculative,
+            temperature=temperature,
+            collect_telemetry=collect_telemetry,
+            collect_valid_lse=collect_valid_lse,
+        )
+        suffix_tree: SessionSuffixTree | None = None
+        ctx_ids: list[int] = [int(t) for t in prompt_ids]
+        if use_suffix:
+            suffix_tree = self._ensure_suffix_tree()
+            suffix_tree.begin_request(ctx_ids)
+
         t_dec0 = time.perf_counter()
         t_pp = 0.0
+        eff_ignore_eos = bool(ignore_eos and eff_grammar is None)
 
         # Case 1: Explicit two-phase budgeted Harmony reasoning (`analysis_budget > 0`) for constrained & unconstrained!
         if explicit_two_phase:
-            lg_2d = self.model.forward_b1(mx.array(suf, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+            lg_2d = self._prefill_b1_suffix(suf, c1)
             eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
             t_pp = time.perf_counter() - t0
             t_dec0 = time.perf_counter()
@@ -1627,10 +2524,13 @@ class FastGptOssEngine:
                     rng=rng,
                     stats_counters=samp_stats,
                     recent_ids=p1_ids,
+                    collect_telemetry=collect_telemetry,
+                    collect_valid_lse=False,
+                    telemetry_out=telemetry_steps,
                 )
                 lg_2d = None
                 eval_pack = None  # type: ignore[assignment]
-                if eff_grammar is None and tok_orig == self.tokenizer.call_token_id:
+                if (not eff_ignore_eos) and eff_grammar is None and tok_orig == self.tokenizer.call_token_id:
                     out_ids = [tok_orig]
                     stopped_in_p1 = True
                     break
@@ -1669,15 +2569,29 @@ class FastGptOssEngine:
                     "top128_fast_hits": samp_stats["top128_fast_hits"],
                     "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
                     "unmasked_full_vocab_logit_copies": samp_stats.get("unmasked_full_vocab_logit_copies", 0),
+                    "telemetry_steps": telemetry_steps,
+                    **suffix_stats,
                 }
 
             inj_prefix = [pending_last_ana] if pending_last_ana is not None else []
             trans_part = [] if already_in_final else list(self._trans_ids)
+            if p1_ids:
+                ctx_ids.extend(p1_ids)
+                if suffix_tree is not None:
+                    suffix_tree.commit_tokens(p1_ids)
+            if trans_part:
+                ctx_ids.extend(trans_part)
+                if suffix_tree is not None:
+                    suffix_tree.commit_tokens(trans_part)
+            loop_aborted_p2 = False
             if eff_grammar is not None:
                 matcher = self._new_doc_matcher(eff_grammar, doc_index)
                 ff0 = self._doc_upfront_ff(eff_grammar, doc_index)
                 if ff0:
                     ff_skipped += len(ff0)
+                    ctx_ids.extend(ff0)
+                    if suffix_tree is not None:
+                        suffix_tree.commit_tokens(ff0)
                 chunk = inj_prefix + trans_part + ff0
                 lg_2d = self.model.forward_b1(mx.array(chunk, dtype=mx.int32)[None, :], c1, last_only=True)[0]
                 eval_pack = self._eval_logits_for_sampling(
@@ -1685,6 +2599,7 @@ class FastGptOssEngine:
                 )
                 out_ids = list(ff0)
                 ff_ref = [ff_skipped]
+                loop_abort_p2_ref = [False]
                 out_ids, mask_hits, fallbacks, steps_p2 = self._finish_b1_grammar_loop(
                     c1,
                     eval_pack,
@@ -1699,50 +2614,48 @@ class FastGptOssEngine:
                     fallbacks=fallbacks,
                     ff_skipped_ref=ff_ref,
                     stats_counters=samp_stats,
+                    loop_aborted_ref=loop_abort_p2_ref,
+                    suffix_tree=suffix_tree,
+                    ctx_ids=ctx_ids,
+                    suffix_stats=suffix_stats,
+                    collect_telemetry=collect_telemetry,
+                    collect_valid_lse=collect_valid_lse,
+                    telemetry_out=telemetry_steps,
                 )
                 ff_skipped = ff_ref[0]
+                loop_aborted_p2 = bool(loop_abort_p2_ref[0])
                 finished_p2 = bool(matcher.is_stopped())
             else:
                 chunk = inj_prefix + trans_part
+                if not chunk:
+                    chunk = [self._dummy_pad_id]
                 lg_2d = self.model.forward_b1(mx.array(chunk, dtype=mx.int32)[None, :], c1, last_only=True)[0]
                 eval_pack = self._eval_logits_for_sampling(
                     lg_2d, temperature=temperature, top_p=top_p, has_grammar=False
                 )
-                out_ids = []
-                finished_p2 = False
-                in_final_p2 = True
-                steps_p2 = 0
-                while len(out_ids) < max_tokens:
-                    tok_orig, _ = self._sample_row_from_eval(
-                        eval_pack,
-                        0,
-                        grammar=None,
-                        matcher=None,
-                        temperature=temperature,
-                        top_p=top_p,
-                        rng=rng,
-                        stats_counters=samp_stats,
-                        recent_ids=out_ids,
-                    )
-                    lg_2d = None
-                    eval_pack = None  # type: ignore[assignment]
-                    out_ids.append(tok_orig)
-                    in_final_p2, should_stop = self._advance_channel_and_check_stop(
-                        tok_orig, out_ids, in_final_p2
-                    )
-                    if should_stop:
-                        finished_p2 = True
-                        break
-                    if self._is_catastrophic_loop(out_ids):
-                        loop_aborted_p2 = True
-                        break
-                    if len(out_ids) >= max_tokens:
-                        break
-                    lg_2d = self.model.forward_b1(mx.array([[tok_orig]], dtype=mx.int32), c1, last_only=True)[0]
-                    eval_pack = self._eval_logits_for_sampling(
-                        lg_2d, temperature=temperature, top_p=top_p, has_grammar=False
-                    )
-                    steps_p2 += 1
+                p2_res = self._run_b1_unconstrained_loop(
+                    c1,
+                    eval_pack,
+                    ctx_ids=ctx_ids,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                    in_final=True,
+                    eff_ignore_eos=eff_ignore_eos,
+                    analysis_budget=0,
+                    auto_answer_reserve_applied=False,
+                    samp_stats=samp_stats,
+                    suffix_tree=suffix_tree,
+                    suffix_stats=suffix_stats,
+                    collect_telemetry=collect_telemetry,
+                    collect_valid_lse=collect_valid_lse,
+                    telemetry_out=telemetry_steps,
+                )
+                out_ids = p2_res["out_ids"]
+                finished_p2 = bool(p2_res["finished"])
+                loop_aborted_p2 = bool(p2_res["loop_aborted"])
+                steps_p2 = int(p2_res["steps"])
 
             t_dec = time.perf_counter() - t_dec0
             del c1
@@ -1757,11 +2670,13 @@ class FastGptOssEngine:
                 "decode_sec": t_dec,
                 "steps": steps + steps_p2,
                 "finished": finished_p2,
-                "loop_aborted": bool(locals().get("loop_aborted_p2", False)),
+                "loop_aborted": loop_aborted_p2,
                 "ff_lm_head_skipped_steps": 0,
                 "top128_fast_hits": samp_stats["top128_fast_hits"],
                 "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
                 "unmasked_full_vocab_logit_copies": samp_stats.get("unmasked_full_vocab_logit_copies", 0),
+                "telemetry_steps": telemetry_steps,
+                **suffix_stats,
             }
 
         # Case 2: Schema-constrained starting immediately in `final` channel (`skip`).
@@ -1770,8 +2685,11 @@ class FastGptOssEngine:
             ff0 = self._doc_upfront_ff(eff_grammar, doc_index)
             if ff0:
                 ff_skipped += len(ff0)
+                ctx_ids.extend(ff0)
+                if suffix_tree is not None:
+                    suffix_tree.commit_tokens(ff0)
             suf_eff = suf + ff0
-            lg_2d = self.model.forward_b1(mx.array(suf_eff, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+            lg_2d = self._prefill_b1_suffix(suf_eff, c1)
             eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p, has_grammar=True)
             t_pp = time.perf_counter() - t0
             t_dec0 = time.perf_counter()
@@ -1792,6 +2710,12 @@ class FastGptOssEngine:
                 ff_skipped_ref=ff_ref,
                 stats_counters=samp_stats,
                 loop_aborted_ref=loop_abort_ref,
+                suffix_tree=suffix_tree,
+                ctx_ids=ctx_ids,
+                suffix_stats=suffix_stats,
+                collect_telemetry=collect_telemetry,
+                collect_valid_lse=collect_valid_lse,
+                telemetry_out=telemetry_steps,
             )
             t_dec = time.perf_counter() - t_dec0
             del c1
@@ -1810,76 +2734,43 @@ class FastGptOssEngine:
                 "top128_fast_hits": samp_stats["top128_fast_hits"],
                 "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
                 "unmasked_full_vocab_logit_copies": samp_stats.get("unmasked_full_vocab_logit_copies", 0),
+                "telemetry_steps": telemetry_steps,
+                **suffix_stats,
             }
 
         # Case 3: Unconstrained generation (chat / multi-channel Harmony).
-        lg_2d = self.model.forward_b1(mx.array(suf, dtype=mx.int32)[None, :], c1, last_only=True)[0]
+        lg_2d = self._prefill_b1_suffix(suf, c1)
         eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
         t_pp = time.perf_counter() - t0
         t_dec0 = time.perf_counter()
 
-        out_ids = []
-        finished = False
-        loop_aborted = False
-        in_final = bool(started_in_final)
-        cur_max_tokens = int(max_tokens)
-        reserve_triggered = False
-        while len(out_ids) < cur_max_tokens:
-            tok_orig, _ = self._sample_row_from_eval(
-                eval_pack,
-                0,
-                grammar=None,
-                matcher=None,
-                temperature=temperature,
-                top_p=top_p,
-                rng=rng,
-                stats_counters=samp_stats,
-                recent_ids=out_ids,
-            )
-            lg_2d = None
-            eval_pack = None  # type: ignore[assignment]
-            out_ids.append(tok_orig)
-            in_final, should_stop = self._advance_channel_and_check_stop(tok_orig, out_ids, in_final)
-            if should_stop:
-                finished = True
-                break
-            if self._is_catastrophic_loop(out_ids):
-                loop_aborted = True
-                break
-            if len(out_ids) >= cur_max_tokens:
-                break
-            if (
-                auto_answer_reserve_applied
-                and not reserve_triggered
-                and not in_final
-                and len(out_ids) >= analysis_budget
-            ):
-                reserve_triggered = True
-                trans_inj, overlap_k = self._remaining_transition_ids(out_ids)
-                pre_len = len(out_ids)
-                ana_ids = list(out_ids[:-overlap_k]) if overlap_k > 0 else list(out_ids)
-                out_ids = []
-                cur_max_tokens = max(1, int(max_tokens) - pre_len)
-                chunk = [tok_orig] + trans_inj
-                lg_2d = self.model.forward_b1(mx.array(chunk, dtype=mx.int32)[None, :], c1, last_only=True)[0]
-                eval_pack = self._eval_logits_for_sampling(
-                    lg_2d, temperature=temperature, top_p=top_p, has_grammar=False
-                )
-                in_final = True
-                steps += 1
-                continue
-            lg_2d = self.model.forward_b1(mx.array([[tok_orig]], dtype=mx.int32), c1, last_only=True)[0]
-            eval_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p)
-            steps += 1
-
+        unc_res = self._run_b1_unconstrained_loop(
+            c1,
+            eval_pack,
+            ctx_ids=ctx_ids,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            rng=rng,
+            in_final=bool(started_in_final),
+            eff_ignore_eos=eff_ignore_eos,
+            analysis_budget=analysis_budget,
+            auto_answer_reserve_applied=auto_answer_reserve_applied,
+            samp_stats=samp_stats,
+            suffix_tree=suffix_tree,
+            suffix_stats=suffix_stats,
+            collect_telemetry=collect_telemetry,
+            collect_valid_lse=collect_valid_lse,
+            telemetry_out=telemetry_steps,
+        )
         t_dec = time.perf_counter() - t_dec0
         del c1
         return {
-            "out_ids": out_ids,
-            "ana_ids": ana_ids,
-            "two_phase_final": reserve_triggered,
-            "hit_length": bool((not finished) and (not loop_aborted) and (len(out_ids) >= cur_max_tokens)),
-            "loop_aborted": loop_aborted,
+            "out_ids": unc_res["out_ids"],
+            "ana_ids": unc_res["ana_ids"],
+            "two_phase_final": bool(unc_res["two_phase_final"]),
+            "hit_length": bool(unc_res["hit_length"]),
+            "loop_aborted": bool(unc_res["loop_aborted"]),
             "prefix_hit": b1_prefix_hit,
             "prefix_reused": int(prefix_len),
             "ff_skipped": 0,
@@ -1887,11 +2778,13 @@ class FastGptOssEngine:
             "fallbacks": 0,
             "prefill_sec": t_pp,
             "decode_sec": t_dec,
-            "steps": steps,
-            "finished": finished,
+            "steps": int(unc_res["steps"]),
+            "finished": bool(unc_res["finished"]),
             "ff_lm_head_skipped_steps": 0,
             "top128_fast_hits": samp_stats["top128_fast_hits"],
             "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
+            "telemetry_steps": telemetry_steps,
+            **suffix_stats,
         }
 
     def _finish_b1_grammar_loop(
@@ -1911,57 +2804,228 @@ class FastGptOssEngine:
         ff_skipped_ref: list[int],
         stats_counters: dict[str, int] | None = None,
         loop_aborted_ref: list[bool] | None = None,
+        suffix_tree: SessionSuffixTree | None = None,
+        ctx_ids: list[int] | None = None,
+        suffix_stats: dict[str, int] | None = None,
+        collect_telemetry: bool = False,
+        collect_valid_lse: bool = False,
+        telemetry_out: list[dict[str, Any]] | None = None,
     ) -> tuple[list[int], int, int, int]:
         import mlx.core as mx
 
         steps = 0
         stop_ids = self.tokenizer.final_stop_token_ids
         cur_pack: dict[str, Any] | None = eval_pack
-        while not matcher.is_stopped() and len(out_ids) < max_tokens:
-            assert cur_pack is not None
-            tok_orig, was_masked = self._sample_row_from_eval(
-                cur_pack,
-                0,
-                grammar=grammar,
-                matcher=matcher,
-                temperature=temperature,
-                top_p=top_p,
-                rng=rng,
-                stats_counters=stats_counters,
-                recent_ids=out_ids,
-            )
-            cur_pack = None
-            mask_hits += int(was_masked)
-            if not matcher.consume_token(tok_orig):
-                break
-            out_ids.append(tok_orig)
-            if tok_orig in stop_ids or matcher.is_stopped() or len(out_ids) >= max_tokens:
-                break
-            if self._is_catastrophic_loop(out_ids):
-                if loop_aborted_ref is not None:
-                    loop_aborted_ref[0] = True
-                break
+        pending_tok: int | None = None
+        pending_ff: list[int] = []
+        eff_ctx: list[int] = ctx_ids if ctx_ids is not None else list(out_ids)
+        o2n = getattr(self.model, "old_to_new", None)
 
-            ff = matcher.compute_ff_tokens() or []
+        while not matcher.is_stopped() and len(out_ids) < max_tokens:
+            if cur_pack is not None:
+                tok_orig, was_masked = self._sample_row_from_eval(
+                    cur_pack,
+                    0,
+                    grammar=grammar,
+                    matcher=matcher,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                    stats_counters=stats_counters,
+                    recent_ids=out_ids,
+                    collect_telemetry=collect_telemetry,
+                    collect_valid_lse=collect_valid_lse,
+                    telemetry_out=telemetry_out,
+                )
+                cur_pack = None
+                mask_hits += int(was_masked)
+                vsz_g = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                eff_vsz_g = int(vsz_g) if isinstance(vsz_g, int) and vsz_g > 0 else None
+                if not consume_tokens_non_poisoning(
+                    matcher, [tok_orig], allow_guard_fail_open=True, vocab_size=eff_vsz_g
+                ):
+                    break
+                out_ids.append(tok_orig)
+                eff_ctx.append(tok_orig)
+                if suffix_tree is not None:
+                    suffix_tree.commit_tokens([tok_orig])
+                if tok_orig in stop_ids or matcher.is_stopped() or len(out_ids) >= max_tokens:
+                    break
+                if self._is_catastrophic_loop(out_ids):
+                    if loop_aborted_ref is not None:
+                        loop_aborted_ref[0] = True
+                    break
+                ff = matcher.compute_ff_tokens() or []
+            else:
+                assert pending_tok is not None
+                tok_orig = pending_tok
+                ff = pending_ff
+                pending_tok = None
+                pending_ff = []
+
             if ff:
+                vsz_ff = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                eff_vsz_ff = int(vsz_ff) if isinstance(vsz_ff, int) and vsz_ff > 0 else None
                 rem = max(0, max_tokens - len(out_ids))
                 if rem < len(ff):
                     take = ff[:rem]
-                    if take:
-                        matcher.consume_tokens(take)
+                    if take and consume_tokens_non_poisoning(
+                        matcher, take, allow_guard_fail_open=True, vocab_size=eff_vsz_ff
+                    ):
                         out_ids.extend(take)
+                        eff_ctx.extend(take)
+                        if suffix_tree is not None:
+                            suffix_tree.commit_tokens(take)
                         ff_skipped_ref[0] += len(take)
                     break
-                matcher.consume_tokens(ff)
+                if not consume_tokens_non_poisoning(
+                    matcher, ff, allow_guard_fail_open=True, vocab_size=eff_vsz_ff
+                ):
+                    break
                 out_ids.extend(ff)
+                eff_ctx.extend(ff)
+                if suffix_tree is not None:
+                    suffix_tree.commit_tokens(ff)
                 ff_skipped_ref[0] += len(ff)
                 if matcher.is_stopped() or any(t in stop_ids for t in ff) or len(out_ids) >= max_tokens:
                     break
+                # Strict Row-216 / fs-6aj0 discipline: NO non-MTP suffix drafting spliced onto grammar FF runs.
                 feed = [tok_orig] + ff
-            else:
-                feed = [tok_orig]
+                lg_2d = self.model.forward_b1(mx.array([feed], dtype=mx.int32), c1, last_only=True)[0]
+                cur_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p, has_grammar=True)
+                steps += 1
+                continue
 
-            lg_2d = self.model.forward_b1(mx.array([feed], dtype=mx.int32), c1, last_only=True)[0]
+            if suffix_tree is not None:
+                rem_budget = max_tokens - len(out_ids)
+                max_k = self._max_draft_k_for_cache(c1, rem_budget)
+                if max_k > 0:
+                    draft_tree = suffix_tree.draft_tree(
+                        eff_ctx,
+                        budget=1 + max_k,
+                        matcher=matcher,
+                        stop_token_ids=stop_ids,
+                        json_gram=grammar,
+                        new_to_old=self.model.new_to_old,
+                        old_to_new=o2n,
+                        strict_ff_boundary=True,
+                        linear_only=True,
+                        auto_sync=False,
+                    )
+                    draft = list(draft_tree.tokens[1:])
+                    if draft:
+                        base_pos = int(c1[0]["pos"])
+                        swa_backup = self.model.snapshot_b1_swa_slots(c1, len(draft))
+                        lg_seq = self.model.forward_b1(
+                            mx.array([[tok_orig] + draft], dtype=mx.int32),
+                            c1,
+                            last_only=False,
+                        )[0]
+                        eval_seq = self._eval_logits_for_sampling(
+                            lg_seq, temperature=0.0, top_p=top_p, has_grammar=True
+                        )
+                        steps += 1
+                        if suffix_stats is not None:
+                            suffix_stats["suffix_draft_steps"] += 1
+                            suffix_stats["suffix_draft_attempts"] += len(draft)
+
+                        accepted = 0
+                        emitted: list[int] = []
+                        stop_now = False
+                        next_ff: list[int] = []
+                        k_len = len(draft)
+                        hf_seq = eval_seq.get("hf_2d")
+                        hf_only_last = hf_seq is not None and int(hf_seq.shape[0]) == 1 and k_len >= 1
+                        m_consumed_verify = 0
+                        try:
+                            for j in range(k_len + 1):
+                                if hf_only_last:
+                                    if j < k_len:
+                                        row_pack = {
+                                            "mode": "top1",
+                                            "lg_2d": lg_seq,
+                                            "hf_2d": None,
+                                            "top1_cpu": eval_seq["top1_cpu"],
+                                        }
+                                        r_idx = j
+                                    else:
+                                        row_pack = {
+                                            "mode": "top1",
+                                            "lg_2d": lg_seq[j : j + 1],
+                                            "hf_2d": hf_seq,
+                                            "top1_cpu": [eval_seq["top1_cpu"][j]],
+                                        }
+                                        r_idx = 0
+                                else:
+                                    row_pack = eval_seq
+                                    r_idx = j
+                                pred_j, was_masked = self._sample_row_from_eval(
+                                    row_pack,
+                                    r_idx,
+                                    grammar=grammar,
+                                    matcher=matcher,
+                                    temperature=0.0,
+                                    top_p=top_p,
+                                    rng=rng,
+                                    stats_counters=stats_counters,
+                                    recent_ids=out_ids,
+                                )
+                                mask_hits += int(was_masked)
+                                vsz_v = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                                if not consume_tokens_non_poisoning(
+                                    matcher,
+                                    [pred_j],
+                                    allow_guard_fail_open=True,
+                                    vocab_size=int(vsz_v) if isinstance(vsz_v, int) and vsz_v > 0 else None,
+                                ):
+                                    stop_now = True
+                                    break
+                                m_consumed_verify += 1
+                                out_ids.append(pred_j)
+                                emitted.append(pred_j)
+                                if pred_j in stop_ids or matcher.is_stopped() or len(out_ids) >= max_tokens:
+                                    stop_now = True
+                                    break
+                                if self._is_catastrophic_loop(out_ids):
+                                    if loop_aborted_ref is not None:
+                                        loop_aborted_ref[0] = True
+                                    stop_now = True
+                                    break
+                                ff_j = matcher.compute_ff_tokens() or []
+                                if ff_j:
+                                    next_ff = ff_j
+                                    break
+                                if j < k_len:
+                                    if pred_j == draft[j]:
+                                        accepted += 1
+                                    else:
+                                        break
+                        except BaseException:
+                            if m_consumed_verify > 0 and supports_zero_clone_rollback(matcher, m_consumed_verify):
+                                rollback_matcher_exact(matcher, m_consumed_verify)
+                            self.model.rewind_b1_cache(c1, base_pos, swa_backup=swa_backup)
+                            raise
+
+                        if accepted < k_len:
+                            self.model.rewind_b1_cache(
+                                c1, base_pos + 1 + accepted, swa_backup=swa_backup
+                            )
+                        eff_ctx.extend(emitted)
+                        suffix_tree.commit_tokens(emitted)
+                        suffix_tree.record_outcome(k_len, accepted)
+                        if suffix_stats is not None:
+                            suffix_stats["suffix_draft_accepted"] += accepted
+                        lg_seq = None
+                        eval_seq = None  # type: ignore[assignment]
+                        swa_backup = None
+                        if stop_now:
+                            break
+                        pending_tok = out_ids[-1]
+                        pending_ff = next_ff
+                        cur_pack = None
+                        continue
+
+            lg_2d = self.model.forward_b1(mx.array([[tok_orig]], dtype=mx.int32), c1, last_only=True)[0]
             cur_pack = self._eval_logits_for_sampling(lg_2d, temperature=temperature, top_p=top_p, has_grammar=True)
             steps += 1
         return out_ids, mask_hits, fallbacks, steps
@@ -1981,10 +3045,17 @@ class FastGptOssEngine:
         analysis_budget: int = 0,
         chunk_docs: int = 8,
         auto_answer_reserve_applied: bool = False,
+        ignore_eos: bool = False,
+        collect_telemetry: bool = False,
+        collect_valid_lse: bool = False,
     ) -> dict[str, Any]:
         import mlx.core as mx
 
         b_sz = len(prompt_ids_wave)
+        want_telemetry = bool(collect_telemetry or collect_valid_lse)
+        slot_telemetry: list[list[dict[str, Any]] | None] = [
+            [] if want_telemetry else None for _ in range(b_sz)
+        ]
         if per_doc_grammars is not None:
             if len(per_doc_grammars) != b_sz:
                 raise ValueError(
@@ -2012,6 +3083,7 @@ class FastGptOssEngine:
         matchers = [self._new_doc_matcher(doc_grammars[i], i) for i in range(b_sz)]
         samp_stats: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
         any_wave_grammar = any(g is not None for g in doc_grammars)
+        doc_ignore_eos = [bool(ignore_eos and doc_grammars[i] is None) for i in range(b_sz)]
         two_phase_budgeted = bool(analysis_budget > 0 and not started_in_final and not auto_answer_reserve_applied)
         slot_max_tokens = [int(max_tokens)] * b_sz
         slot_two_phase_final = [two_phase_budgeted] * b_sz
@@ -2088,8 +3160,11 @@ class FastGptOssEngine:
                         rng=rng,
                         stats_counters=samp_stats,
                         recent_ids=p1_ids[orig_i],
+                        collect_telemetry=collect_telemetry,
+                        collect_valid_lse=False,
+                        telemetry_out=slot_telemetry[orig_i],
                     )
-                    if doc_grammars[orig_i] is None and tok_a == self.tokenizer.call_token_id:
+                    if (not doc_ignore_eos[orig_i]) and doc_grammars[orig_i] is None and tok_a == self.tokenizer.call_token_id:
                         p1_done_steps[orig_i] = cur_dec_cnt
                         out_ids[orig_i].append(tok_a)
                         finished_flags[orig_i] = True
@@ -2255,10 +3330,17 @@ class FastGptOssEngine:
                         rng=rng,
                         stats_counters=samp_stats,
                         recent_ids=out_ids[orig_i],
+                        collect_telemetry=collect_telemetry,
+                        collect_valid_lse=collect_valid_lse,
+                        telemetry_out=slot_telemetry[orig_i],
                     )
                     samp_row += 1
                     mask_hits[orig_i] += int(was_masked)
-                    if not matchers[orig_i].consume_token(tok):
+                    vsz_b = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                    eff_vsz_b = int(vsz_b) if isinstance(vsz_b, int) and vsz_b > 0 else None
+                    if not consume_tokens_non_poisoning(
+                        matchers[orig_i], [tok], allow_guard_fail_open=True, vocab_size=eff_vsz_b
+                    ):
                         finished_flags[orig_i] = True
                         continue
                     out_ids[orig_i].append(tok)
@@ -2270,7 +3352,11 @@ class FastGptOssEngine:
                         continue
                     ff = matchers[orig_i].compute_ff_tokens() or []
                     if ff:
-                        matchers[orig_i].consume_tokens(ff)
+                        if not consume_tokens_non_poisoning(
+                            matchers[orig_i], ff, allow_guard_fail_open=True, vocab_size=eff_vsz_b
+                        ):
+                            finished_flags[orig_i] = True
+                            continue
                         ff_q[orig_i].extend(ff)
                         if matchers[orig_i].is_stopped() and not ff_q[orig_i]:
                             finished_flags[orig_i] = True
@@ -2290,6 +3376,9 @@ class FastGptOssEngine:
                         rng=rng,
                         stats_counters=samp_stats,
                         recent_ids=out_ids[orig_i],
+                        collect_telemetry=collect_telemetry,
+                        collect_valid_lse=collect_valid_lse,
+                        telemetry_out=slot_telemetry[orig_i],
                     )
                     samp_row += 1
                     out_ids[orig_i].append(tok)
@@ -2297,10 +3386,10 @@ class FastGptOssEngine:
                         tok, out_ids[orig_i], in_final_slots[orig_i]
                     )
                     in_final_slots[orig_i] = in_fin
-                    if should_stop:
+                    if (not doc_ignore_eos[orig_i]) and should_stop:
                         finished_flags[orig_i] = True
                         continue
-                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                    if (not doc_ignore_eos[orig_i]) and self._is_catastrophic_loop(out_ids[orig_i]):
                         slot_loop_aborted[orig_i] = True
                         continue
                     if len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
@@ -2377,18 +3466,22 @@ class FastGptOssEngine:
                         rng=rng,
                         stats_counters=samp_stats,
                         recent_ids=out_ids[orig_i],
+                        collect_telemetry=collect_telemetry,
+                        collect_valid_lse=collect_valid_lse,
+                        telemetry_out=slot_telemetry[orig_i],
                     )
                     out_ids[orig_i].append(tok)
                     in_fin, should_stop = self._advance_channel_and_check_stop(
                         tok, out_ids[orig_i], in_final_slots[orig_i]
                     )
                     in_final_slots[orig_i] = in_fin
-                    if should_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
-                        finished_flags[orig_i] = should_stop
-                        slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
+                    eff_stop = (not doc_ignore_eos[orig_i]) and should_stop
+                    if eff_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
+                        finished_flags[orig_i] = eff_stop
+                        slot_hit_length[orig_i] = (not eff_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
                         keep_orig = []
                         break
-                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                    if (not doc_ignore_eos[orig_i]) and self._is_catastrophic_loop(out_ids[orig_i]):
                         slot_loop_aborted[orig_i] = True
                         keep_orig = []
                         break
@@ -2465,9 +3558,16 @@ class FastGptOssEngine:
                         rng=rng,
                         stats_counters=samp_stats,
                         recent_ids=out_ids[orig_i],
+                        collect_telemetry=collect_telemetry,
+                        collect_valid_lse=collect_valid_lse,
+                        telemetry_out=slot_telemetry[orig_i],
                     )
                     mask_hits[orig_i] += int(was_masked)
-                    if not matchers[orig_i].consume_token(tok):
+                    vsz_b1 = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                    eff_vsz_b1 = int(vsz_b1) if isinstance(vsz_b1, int) and vsz_b1 > 0 else None
+                    if not consume_tokens_non_poisoning(
+                        matchers[orig_i], [tok], allow_guard_fail_open=True, vocab_size=eff_vsz_b1
+                    ):
                         finished_flags[orig_i] = True
                         keep_orig = []
                         break
@@ -2482,7 +3582,12 @@ class FastGptOssEngine:
                         break
                     ff = matchers[orig_i].compute_ff_tokens() or []
                     if ff:
-                        matchers[orig_i].consume_tokens(ff)
+                        if not consume_tokens_non_poisoning(
+                            matchers[orig_i], ff, allow_guard_fail_open=True, vocab_size=eff_vsz_b1
+                        ):
+                            finished_flags[orig_i] = True
+                            keep_orig = []
+                            break
                         ff_q[orig_i].extend(ff)
                 else:
                     tok, _ = self._sample_row_from_eval(
@@ -2495,18 +3600,22 @@ class FastGptOssEngine:
                         rng=rng,
                         stats_counters=samp_stats,
                         recent_ids=out_ids[orig_i],
+                        collect_telemetry=collect_telemetry,
+                        collect_valid_lse=collect_valid_lse,
+                        telemetry_out=slot_telemetry[orig_i],
                     )
                     out_ids[orig_i].append(tok)
                     in_fin, should_stop = self._advance_channel_and_check_stop(
                         tok, out_ids[orig_i], in_final_slots[orig_i]
                     )
                     in_final_slots[orig_i] = in_fin
-                    if should_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
-                        finished_flags[orig_i] = should_stop
-                        slot_hit_length[orig_i] = (not should_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
+                    eff_stop = (not doc_ignore_eos[orig_i]) and should_stop
+                    if eff_stop or len(out_ids[orig_i]) >= slot_max_tokens[orig_i]:
+                        finished_flags[orig_i] = eff_stop
+                        slot_hit_length[orig_i] = (not eff_stop) and (len(out_ids[orig_i]) >= slot_max_tokens[orig_i])
                         keep_orig = []
                         break
-                    if self._is_catastrophic_loop(out_ids[orig_i]):
+                    if (not doc_ignore_eos[orig_i]) and self._is_catastrophic_loop(out_ids[orig_i]):
                         slot_loop_aborted[orig_i] = True
                         keep_orig = []
                         break
@@ -2599,7 +3708,39 @@ class FastGptOssEngine:
             "full_vocab_logit_copies": samp_stats["full_vocab_logit_copies"],
             "unmasked_full_vocab_logit_copies": samp_stats.get("unmasked_full_vocab_logit_copies", 0),
             "compactions": compactions,
+            "telemetry_steps": slot_telemetry,
         }
+
+    def resolve_serving_reasoning(self, options: dict[str, Any]) -> tuple[str, int]:
+        """Resolve an explicit off switch separately from the default Harmony policy."""
+        from fast_shared.serving_options import check_requirements
+
+        check_requirements(options)
+        enabled = options.get("enable_thinking")
+        effort = options.get("reasoning_effort")
+        if effort is not None:
+            effort = effort.strip().lower()
+            if effort == "off":
+                effort = "skip"
+            if effort not in _EFFORT_DEFAULT_BUDGET:
+                raise ValueError(f"Unsupported reasoning_effort={effort!r}")
+        budget = options.get("reasoning_budget")
+        if budget is None:
+            budget = options.get("thinking_budget_tokens")
+        if enabled is False or budget == 0:
+            return "skip", 0
+        if budget and effort is None and self.default_reasoning_effort in ("skip", "none"):
+            # An explicit positive budget requires starting in analysis.
+            effort = "low"
+        return resolve_reasoning_params(
+            has_schema=options.get("json_schema") is not None,
+            reasoning_effort=effort,
+            reasoning_budget=budget,
+            enable_thinking=bool(enabled),
+            default_effort=self.default_reasoning_effort,
+            max_tokens=options.get("max_tokens", 512),
+            auto_answer_reserve=bool(options.get("auto_answer_reserve", True) and options.get("use_chat_template", True)),
+        )
 
     def generate(
         self,
@@ -2615,13 +3756,14 @@ class FastGptOssEngine:
         speculative: bool | None = None,
         use_chat_template: bool = True,
         whitespace_flexible: bool | None = None,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
         auto_answer_reserve: bool = True,
         compact: bool | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        ignore_eos: bool = False,
     ) -> GenerationItem:
         res = self.generate_batch(
             [prompt],
@@ -2642,6 +3784,7 @@ class FastGptOssEngine:
             compact=compact,
             collect_telemetry=collect_telemetry,
             collect_valid_lse=collect_valid_lse,
+            ignore_eos=ignore_eos,
         )
         return res.items[0]
 
@@ -2661,7 +3804,7 @@ class FastGptOssEngine:
         speculative: bool | None = None,
         use_chat_template: bool = True,
         whitespace_flexible: bool | None = None,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         reasoning_budget: int | None = None,
         auto_answer_reserve: bool = True,
@@ -2669,8 +3812,8 @@ class FastGptOssEngine:
         chunk_docs: int = 8,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        ignore_eos: bool = False,
     ) -> GenerationBatchResult:
-        del speculative, collect_telemetry, collect_valid_lse  # Accepted for cross-engine API parity.
         n_docs = len(prompts)
         if per_doc_grammars is not None and len(per_doc_grammars) != n_docs:
             raise ValueError(
@@ -2680,6 +3823,8 @@ class FastGptOssEngine:
             return GenerationBatchResult(items=[], stats={"docs": 0})
 
         import mlx.core as mx
+
+        want_telemetry = bool(collect_telemetry or collect_valid_lse)
 
         if compact is not None:
             eff_ws: bool | None = False if bool(compact) else (
@@ -2691,16 +3836,15 @@ class FastGptOssEngine:
         has_any_schema = (json_schema is not None) or (
             per_doc_grammars is not None and any(g is not None for g in per_doc_grammars)
         )
-        eff_auto_reserve = bool(auto_answer_reserve and use_chat_template)
-        eff_effort, ana_budget = resolve_reasoning_params(
-            has_schema=has_any_schema,
-            reasoning_effort=reasoning_effort,
-            reasoning_budget=reasoning_budget,
-            enable_thinking=bool(enable_thinking),
-            default_effort=self.default_reasoning_effort,
-            max_tokens=max_tokens,
-            auto_answer_reserve=eff_auto_reserve,
-        )
+        eff_auto_reserve = bool(auto_answer_reserve and use_chat_template and not (ignore_eos and not has_any_schema))
+        eff_effort, ana_budget = self.resolve_serving_reasoning({
+            "json_schema": True if has_any_schema else None,
+            "reasoning_effort": reasoning_effort,
+            "reasoning_budget": reasoning_budget,
+            "enable_thinking": enable_thinking,
+            "max_tokens": max_tokens,
+            "auto_answer_reserve": eff_auto_reserve,
+        })
         auto_reserve_info = _resolve_auto_answer_reserve(
             has_schema=has_any_schema,
             eff_effort=eff_effort,
@@ -2732,11 +3876,13 @@ class FastGptOssEngine:
             )
 
             host_mem = getattr(self, "_host_memory_bytes", 0) or None
+            model_wb = getattr(self, "_model_weight_bytes", None)
             path_mode, wave_bs = select_gpt_oss_plan(
                 mode or self.default_mode,
                 n_docs=n_docs,
                 batch_size=batch_size,
                 memory_bytes=host_mem,
+                weight_bytes=model_wb,
             )
 
             rng = np.random.default_rng(int(seed))
@@ -2746,6 +3892,7 @@ class FastGptOssEngine:
             all_finished: list[bool] = [False] * n_docs
             all_hit_length: list[bool] = [False] * n_docs
             all_loop_aborted: list[bool] = [False] * n_docs
+            all_telemetry_steps: list[list[dict[str, Any]] | None] = [None] * n_docs
             tot_ff = 0
             tot_mask_hits = 0
             tot_pre_sec = 0.0
@@ -2757,6 +3904,9 @@ class FastGptOssEngine:
             tot_full_vocab_logit_copies = 0
             tot_unmasked_full_copies = 0
             tot_compactions = 0
+            tot_suffix_draft_attempts = 0
+            tot_suffix_draft_accepted = 0
+            tot_suffix_draft_steps = 0
             lcp_val = 0
             waves: list[tuple[int, int]] = []
 
@@ -2792,6 +3942,10 @@ class FastGptOssEngine:
                         started_in_final=started_in_final,
                         analysis_budget=ana_budget,
                         auto_answer_reserve_applied=auto_answer_reserve_applied,
+                        ignore_eos=bool(ignore_eos),
+                        speculative=speculative,
+                        collect_telemetry=bool(collect_telemetry),
+                        collect_valid_lse=bool(collect_valid_lse),
                     )
                     all_out_ids[idx] = res_1["out_ids"]
                     all_ana_ids[idx] = res_1["ana_ids"]
@@ -2800,6 +3954,8 @@ class FastGptOssEngine:
                     all_finished[idx] = bool(res_1["finished"])
                     all_hit_length[idx] = bool(res_1.get("hit_length", False))
                     all_loop_aborted[idx] = bool(res_1.get("loop_aborted", False))
+                    if want_telemetry:
+                        all_telemetry_steps[idx] = res_1.get("telemetry_steps") or []
                     if n_docs == 1:
                         lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
                     tot_ff += int(res_1["ff_skipped"])
@@ -2811,6 +3967,9 @@ class FastGptOssEngine:
                     tot_top128_fast_hits += int(res_1.get("top128_fast_hits", 0))
                     tot_full_vocab_logit_copies += int(res_1.get("full_vocab_logit_copies", 0))
                     tot_unmasked_full_copies += int(res_1.get("unmasked_full_vocab_logit_copies", 0))
+                    tot_suffix_draft_attempts += int(res_1.get("suffix_draft_attempts", 0))
+                    tot_suffix_draft_accepted += int(res_1.get("suffix_draft_accepted", 0))
+                    tot_suffix_draft_steps += int(res_1.get("suffix_draft_steps", 0))
                     self._maybe_reclaim_wave_memory(
                         batch_w=1,
                         prompt_tokens=len(ids),
@@ -2841,6 +4000,10 @@ class FastGptOssEngine:
                             started_in_final=started_in_final,
                             analysis_budget=ana_budget,
                             auto_answer_reserve_applied=auto_answer_reserve_applied,
+                            ignore_eos=bool(ignore_eos),
+                            speculative=speculative,
+                            collect_telemetry=bool(collect_telemetry),
+                            collect_valid_lse=bool(collect_valid_lse),
                         )
                         all_out_ids[orig_0] = res_1["out_ids"]
                         all_ana_ids[orig_0] = res_1["ana_ids"]
@@ -2849,6 +4012,8 @@ class FastGptOssEngine:
                         all_finished[orig_0] = bool(res_1["finished"])
                         all_hit_length[orig_0] = bool(res_1.get("hit_length", False))
                         all_loop_aborted[orig_0] = bool(res_1.get("loop_aborted", False))
+                        if want_telemetry:
+                            all_telemetry_steps[orig_0] = res_1.get("telemetry_steps") or []
                         lcp_val = max(lcp_val, int(res_1.get("prefix_reused", 0)))
                         tot_ff += int(res_1["ff_skipped"])
                         tot_mask_hits += int(res_1["mask_hits"])
@@ -2859,6 +4024,9 @@ class FastGptOssEngine:
                         tot_top128_fast_hits += int(res_1.get("top128_fast_hits", 0))
                         tot_full_vocab_logit_copies += int(res_1.get("full_vocab_logit_copies", 0))
                         tot_unmasked_full_copies += int(res_1.get("unmasked_full_vocab_logit_copies", 0))
+                        tot_suffix_draft_attempts += int(res_1.get("suffix_draft_attempts", 0))
+                        tot_suffix_draft_accepted += int(res_1.get("suffix_draft_accepted", 0))
+                        tot_suffix_draft_steps += int(res_1.get("suffix_draft_steps", 0))
                         self._maybe_reclaim_wave_memory(
                             batch_w=1,
                             prompt_tokens=len(sub_ids[0]),
@@ -2879,12 +4047,16 @@ class FastGptOssEngine:
                             analysis_budget=ana_budget,
                             chunk_docs=chunk_docs,
                             auto_answer_reserve_applied=auto_answer_reserve_applied,
+                            ignore_eos=bool(ignore_eos),
+                            collect_telemetry=bool(collect_telemetry),
+                            collect_valid_lse=bool(collect_valid_lse),
                         )
                         w_ana = w_res.get("ana_ids")
                         w_tp_fin = bool(w_res.get("two_phase_final", False))
                         w_tp_fin_slots = w_res.get("two_phase_final_slots")
                         w_hit_len_slots = w_res.get("hit_length_slots")
                         w_loop_ab_slots = w_res.get("loop_aborted_slots")
+                        w_telem_slots = w_res.get("telemetry_steps")
                         for loc_i, orig_i in enumerate(wave_orig):
                             all_out_ids[orig_i] = w_res["out_ids"][loc_i]
                             if w_ana is not None and loc_i < len(w_ana):
@@ -2898,6 +4070,12 @@ class FastGptOssEngine:
                                 all_hit_length[orig_i] = bool(w_hit_len_slots[loc_i])
                             if w_loop_ab_slots is not None and loc_i < len(w_loop_ab_slots):
                                 all_loop_aborted[orig_i] = bool(w_loop_ab_slots[loc_i])
+                            if want_telemetry:
+                                all_telemetry_steps[orig_i] = (
+                                    (w_telem_slots[loc_i] or [])
+                                    if (w_telem_slots is not None and loc_i < len(w_telem_slots))
+                                    else []
+                                )
                             tot_ff += int(w_res["ff_skipped"][loc_i])
                             tot_mask_hits += int(w_res["mask_hits"][loc_i])
                         lcp_val = max(lcp_val, int(w_res["lcp"]))
@@ -2975,6 +4153,11 @@ class FastGptOssEngine:
                         else ("length" if (all_hit_length[idx] or len(gen_ids) >= max_tokens) else "stop")
                     )
                 )
+                item_telem = (
+                    _summarize_telemetry(all_telemetry_steps[idx] or [])
+                    if want_telemetry
+                    else None
+                )
                 items.append(
                     GenerationItem(
                         text=text,
@@ -2986,6 +4169,7 @@ class FastGptOssEngine:
                         valid_schema=is_schema,
                         finish_reason=finish_reason,
                         reasoning=reasoning,
+                        telemetry=item_telem,
                     )
                 )
 
@@ -3021,6 +4205,9 @@ class FastGptOssEngine:
                 "valid_schema_count": valid_schema_cnt,
                 "steps": tot_steps,
                 "compactions": tot_compactions,
+                "suffix_draft_attempts": tot_suffix_draft_attempts,
+                "suffix_draft_accepted": tot_suffix_draft_accepted,
+                "suffix_draft_steps": tot_suffix_draft_steps,
                 "peak_gb": peak_gb,
             }
             ptree_stat = getattr(self, "prefix_tree", None)
@@ -3031,7 +4218,8 @@ class FastGptOssEngine:
                 pds_stat = getattr(ptree_stat, "disk_store", None)
             if pds_stat is not None:
                 stats["prefix_disk"] = pds_stat.stats()
-            if n_docs >= 8 and getattr(mx, "get_cache_memory", lambda: 0)() > (256 << 20):
+            eff_cache_b = int(getattr(self, "_effective_cache_limit_bytes", self.DEFAULT_CACHE_LIMIT_BYTES))
+            if n_docs >= 8 and getattr(mx, "get_cache_memory", lambda: 0)() > eff_cache_b:
                 mx.clear_cache()
             return GenerationBatchResult(items=items, stats=stats)
 

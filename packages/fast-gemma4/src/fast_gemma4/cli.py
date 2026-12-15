@@ -76,10 +76,25 @@ def _format_prefix_disk_status(args: argparse.Namespace) -> str:
     )
 
 
+def _resolve_cli_mtp_drafter(args: argparse.Namespace) -> str | bool:
+    no_mtp = bool(getattr(args, "no_mtp_drafter", False))
+    mtp_flag = bool(getattr(args, "mtp_drafter", False))
+    mtp_path = getattr(args, "mtp_drafter_path", None)
+    if no_mtp and (mtp_flag or mtp_path):
+        raise ValueError("--no-mtp-drafter cannot be combined with --mtp-drafter or --mtp-drafter-path")
+    if no_mtp:
+        return False
+    if mtp_path:
+        return str(mtp_path)
+    if mtp_flag:
+        return True
+    return "auto"
+
+
 def _engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     ane_var = getattr(args, "ane_variant", "fp16")
     ane_ring_var = _resolve_cli_ane_ring_variant(args)
-    mtp_ref = getattr(args, "mtp_drafter_path", None) or (True if getattr(args, "mtp_drafter", False) else None)
+    mtp_ref = _resolve_cli_mtp_drafter(args)
     kw: dict[str, Any] = {
         "home": str(args.home) if args.home is not None else None,
         "model_dir": str(args.model_dir) if getattr(args, "model_dir", None) is not None else None,
@@ -174,6 +189,11 @@ def _cmd_setup_ane(args: argparse.Namespace) -> int:
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
+    from fast_shared.workload_scenarios import scenario_settings
+
+    if getattr(args, "show_settings", False):
+        print(json.dumps(scenario_settings(args), indent=2))
+        return 0
     eng = _make_engine(args)
     try:
         sys_txt = Path(args.system_file).read_text(encoding="utf-8") if getattr(args, "system_file", None) else args.system
@@ -195,6 +215,10 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 [prompt],
                 k=sc_k,
                 adaptive=bool(getattr(args, "self_consistency_adaptive", False)),
+                mode=args.mode,
+                whitespace_flexible=args.whitespace_flexible,
+                speculative=spec,
+                speculative_mode=getattr(args, "speculative_mode", None),
                 temperature=float(args.temperature) if float(args.temperature) > 0.0 else 0.6,
                 max_tokens=args.max_tokens,
                 system_prompt=sys_txt,
@@ -234,6 +258,10 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 "valid_schema": item.valid_schema,
                 "finish_reason": item.finish_reason,
             }
+            if getattr(args, "scenario", None):
+                settings = scenario_settings(args)
+                settings["effective"] = getattr(item, "generation_settings", None)
+                payload["scenario"] = settings
             if getattr(item, "reasoning", None) is not None:
                 payload["reasoning"] = item.reasoning
             print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -727,15 +755,21 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument("--lm-head-mode", choices=("q4", "bf16_mpp"), default="q4")
     subparser.add_argument("--mlp-dtype", choices=("auto", "bfloat16", "quantized"), default="auto")
-    subparser.add_argument(
+    mtp_grp = subparser.add_mutually_exclusive_group()
+    mtp_grp.add_argument(
         "--mtp-drafter",
         action="store_true",
-        help="Opt-in Gemma-4 E2B MTP speculative drafter (google/gemma-4-E2B-it-assistant; strictly gated to B=1..4, T=0)",
+        help="Force eager Gemma-4 E2B MTP speculative drafter (google/gemma-4-E2B-it-assistant; default auto uses local cache when present, strictly gated to B=1..4, T=0)",
     )
-    subparser.add_argument(
+    mtp_grp.add_argument(
         "--mtp-drafter-path",
         default=None,
-        help="Opt-in local path or HF repo for the Gemma-4 E2B MTP drafter (strictly gated to B=1..4, T=0)",
+        help="Force eager local path or HF repo for the Gemma-4 E2B MTP drafter (strictly gated to B=1..4, T=0)",
+    )
+    mtp_grp.add_argument(
+        "--no-mtp-drafter",
+        action="store_true",
+        help="Disable automatic local-cache Gemma-4 E2B MTP speculative drafter loading",
     )
     subparser.add_argument(
         "--speculative-mode",
@@ -1148,9 +1182,11 @@ def _cmd_compile_playbook(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from fast_shared.workload_scenarios import ScenarioArgumentParser
+
     p = argparse.ArgumentParser(prog="gemma4", description="Apple Silicon (M4 / M5+) fast-gemma4 CLI (E2B / E4B)")
     p.add_argument("--home", default=None, help="Override FAST_GEMMA4_HOME directory")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=ScenarioArgumentParser)
 
     sw = sub.add_parser("setup-weights", help="Stage tokenizer + prebuilt vocab remap/Early14 ANE (or build from source with --from-source)")
     sw.add_argument("--model-dir", default=None)
@@ -1166,7 +1202,11 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--from-source", action="store_true", help="Compile Core ML ANE bundles locally via build_ane_models.py")
     sa.set_defaults(func=_cmd_setup_ane)
 
-    gn = sub.add_parser("generate", help="Generate structured JSON or text from a single prompt")
+    gn = sub.add_parser(
+        "generate",
+        help="Generate structured JSON or text from a single prompt",
+        scenario_command="gemma4 generate",
+    )
     _add_model_args(gn)
     gn.add_argument("prompt", nargs="?", default="Summarize this item as JSON.")
     gn.add_argument("--system", default=None)
@@ -1180,8 +1220,9 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--temperature", type=float, default=0.0)
     gn.add_argument("--mode", choices=("auto", "gpu", "hetero"), default="auto")
     gn.add_argument("--ane-variant", choices=("auto", "fp16", "w8"), default="fp16", action=_ExplicitSetAction)
-    gn.add_argument("--speculative", action="store_true")
-    gn.add_argument("--no-speculative", action="store_true")
+    drafting = gn.add_mutually_exclusive_group()
+    drafting.add_argument("--speculative", action="store_true")
+    drafting.add_argument("--no-speculative", action="store_true")
     gn.add_argument(
         "--session-id",
         default=None,

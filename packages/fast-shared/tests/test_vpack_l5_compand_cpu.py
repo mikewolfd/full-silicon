@@ -161,6 +161,17 @@ def test_l5_r4_dual_grid_pack_unpack_bit_exact_zero_extra_bytes(dim: int, n_vecs
     h = rng.integers(0, 2, size=(n_vecs, b), dtype=np.uint32)
     m = rng.integers(0, 32, size=(n_vecs, b), dtype=np.uint32)
     a = rng.integers(0, 65536, size=(n_vecs, b), dtype=np.uint32)
+    if n_vecs > 0:
+        from fast_search.codecs.l5 import _l5_popcount_u32, _l5_vpack_tables
+
+        tabs = _l5_vpack_tables()
+        c_mask = tabs["rm_lo"][a & np.uint32(0xFF)] ^ tabs["rm_hi"][(a >> np.uint32(8)) & np.uint32(0xFF)]
+        u_m = tabs["u_tab"][m]
+        p_mask = np.uint32(tabs["p_mask"])
+        t_par = ((p_mask >> m) & np.uint32(1)) ^ (_l5_popcount_u32(c_mask & u_m) & np.uint32(1))
+        z_lsb_31 = np.sum((z[:, :, :31] & np.uint32(1)) << np.arange(31, dtype=np.uint32), axis=-1, dtype=np.uint32)
+        z31_lsb = (_l5_popcount_u32(z_lsb_31) & np.uint32(1)) ^ t_par
+        z[:, :, 31] = (z[:, :, 31] & np.uint32(2)) | z31_lsb
     q5 = rng.integers(0, 32, size=(n_vecs, g), dtype=np.uint32)
     mode_bits = rng.integers(0, 2, size=(n_vecs, g), dtype=np.uint32)
 
@@ -178,10 +189,8 @@ def test_l5_r4_dual_grid_pack_unpack_bit_exact_zero_extra_bytes(dim: int, n_vecs
     np.testing.assert_array_equal(sg6_out, expected_sg6)
     np.testing.assert_array_equal((sg6_out >> np.uint32(5)) & np.uint32(1), mode_bits)
     np.testing.assert_array_equal(sg6_out & np.uint32(0x1F), q5)
-    # Check z_msb (bit 1 of z) is preserved bit-for-bit across all 32 lanes
-    np.testing.assert_array_equal((z_tilde >> np.uint32(1)) & np.uint32(1), (z >> np.uint32(1)) & np.uint32(1))
-    # Check z_lsb on lanes 0..30 (lane 31 is parity-reconstructed)
-    np.testing.assert_array_equal(z_tilde[..., :31] & np.uint32(1), z[..., :31] & np.uint32(1))
+    # Valid L_5 codes round-trip bit-for-bit across all 32 lanes (including parity-reconstructed lane 31)
+    np.testing.assert_array_equal(z_tilde, z)
 
     if n_vecs > 0:
         # Verify explicit bit placement in raw `m4w` words
@@ -635,7 +644,9 @@ def test_vpack_v3_l5_r4_default_dg_55_75_and_legacy_none_compat_cpu(
     assert raw_cidx.l5_compand_mode == "none"
     q_rot_raw, _, _, q_const_raw = prepare_queries_cpu(queries_384, mu_raw, r1_raw, r2_raw)
     ref_raw_sc = l5_r4_score_dense_cpu(q_rot_raw, q_const_raw, raw_codes, raw_sb, compand_mode="none")
-    np.testing.assert_allclose(raw_cidx.score_dense(queries_384, use_metal=False), ref_raw_sc, atol=1e-5)
+    np.testing.assert_allclose(
+        raw_cidx.score_dense(queries_384, use_metal=False, query_cone_proj="off"), ref_raw_sc, atol=1e-5
+    )
 
     # 2. Non-l5_r4 codecs cleanly default to "none" when l5_compand_mode is omitted, but reject explicit non-"none"
     for other_codec in ("gw1b_fwht", "pq4d_c16", "e8_2b"):

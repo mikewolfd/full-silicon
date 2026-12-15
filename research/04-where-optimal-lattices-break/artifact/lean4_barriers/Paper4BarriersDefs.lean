@@ -1,19 +1,19 @@
 /-
   Paper4BarriersDefs.lean
   =======================
-  Self-contained definitions for Paper #4 32D Algebraic Barriers
-  (`scratch/thm_4a_32d_zador/PROOF_THEOREM_4A.md`):
-    - Theorem 4A.1: Two-half duality (`Z^{(0)} + Z^{(1)} = 1`), coordinate flip
-      cost lemmas (`w = 3, 4, 5`), elementary pure `w ≤ 4` covering-radius bound
-      `R_cov,int² ≤ 28`, and pure-ℚ two-case sharpened certificate for `L_5` and `L_5^(x^5)`
-    - Theorem 4A.3(1): Proper-sublattice sphere-bound floor `2^{1/16} G(B_32)`
-    - Theorem 4A.3(2): Griesmer midpoint trellis bound (`s_16 ≥ 9`) & universal
-      16+16 sequential projection-fiber floor `cosh(11 ln 2 / 16) G(B_16)`
-    - Theorem 4A.3(3): `Aut(L)`-symmetrization dominance for second-moment `W2` kernels
-    - Theorem 4A.3(5): Markov–Krein odd-moment collapse (general degree `2d + 1` → `2d`,
-      and `d = 1` 3-ball collapse to 2-ball polynomial bound)
+  Definitions for Paper #4 algebraic barrier & covering-inequality cores
+  (`main.tex` Thm. 9(a),(c) App. B; `artifact/thm_4a/PROOF_THEOREM_4A.md` Thm. 4A.1/4A.3):
+    - Thm. 9(a) / 4A.1: Two-half duality (`Z^{(0)} + Z^{(1)} = 1`), `w = 3, 4, 5` flip-cost
+      lemmas, and post-syndrome scalar covering-inequality cores (`B_gold_cert`, `B_ns_cert`)
+      (finite `𝔽_32` syndrome/code combinatorics are externalized; see `SCOPE.md` SC-1)
+    - Thm. 9(c)(i) / 4A.3(1): Proper-sublattice scaling monotonicity (`G_B32 ≤ G_sub` external)
+    - Thm. 9(c)(ii) / 4A.3(2): Arithmetic `9 ≤ 11 - d_past - d_fut` & `cosh` fiber inequality
+      (Griesmer, Forney trellis, and 16D sphere-bound inputs are externalized; see `SCOPE.md` SC-2)
+    - Thm. 9(c)(iii) / 4A.3(3): Finite-grid Cauchy–Schwarz `W2` contraction (`I : ℝ` unbound; SC-3)
+    - Thm. 9(c)(v) / 4A.3(5): Full Mathlib Markov–Krein odd-moment collapse (`2d + 1` → `2d`
+      and `3`-ball → `2`-ball) for polynomials nonnegative on `ℕ`
 
-  Zero `sorry`, zero `admit`, zero `native_decide`, zero custom axioms.
+  See `SCOPE.md` for full epistemic boundaries. Zero `sorry`/`admit`/`native_decide`/custom axioms.
 -/
 
 import Mathlib.Analysis.SpecialFunctions.Pow.Real
@@ -25,7 +25,7 @@ import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 
 open scoped BigOperators Polynomial
 
-/-! ### 1. Theorem 4A.1: Two-Half Residual Distances & Coset Flip Cost Functions -/
+/-! ### 1. Thm. 9(a) / 4A.1: Two-Half Residual Distances & Coset Flip Cost Functions -/
 
 /-- Even-parity (`p = 0`) coordinate distance on `[-2, 2]`: `Z^{(0)}(x) = min(|x|, 2 - |x|)`. -/
 def halfDist0 (x : ℝ) : ℝ :=
@@ -47,20 +47,20 @@ def flipCost4 (z1 z2 z3 z4 : ℝ) : ℝ :=
 def flipCost5 (z1 z2 z3 z4 z5 : ℝ) : ℝ :=
   20 - 4 * (z1 + z2 + z3 + z4 + z5) + 8 * z1
 
-/-- Certified pure-ℚ covering-radius upper bound for `L_5` (`C_gold`): `272762386987063 / 10^13`. -/
+/-- Rational constant `272762386987063 / 10^13` for the `L_5` (`C_gold`) scalar bound (`SCOPE.md` SC-1). -/
 noncomputable def B_gold_cert : ℝ :=
   (272762386987063 : ℝ) / (10000000000000 : ℝ)
 
-/-- Certified pure-ℚ covering-radius upper bound for `L_5^{(x^5)}` (`C_ns`): `135506980222331 / (5 * 10^12)`. -/
+/-- Rational constant `135506980222331 / (5 * 10^12)` for the `L_5^{(x^5)}` (`C_ns`) scalar bound (`SCOPE.md` SC-1). -/
 noncomputable def B_ns_cert : ℝ :=
   (135506980222331 : ℝ) / (5000000000000 : ℝ)
 
-/-! ### 2. Theorem 4A.3(3): Aut(L)-Symmetrized Kernel Second Moment -/
+/-! ### 2. Thm. 9(c)(iii) / 4A.3(3): Finite-Grid Orbit-Averaged Kernel Second Moment -/
 
 /-- Weighted second moment `E₂(S) = ∑_y w_y S(y)²` of a finite-grid kernel sum `S`. -/
 def weightedSecondMoment {N : ℕ} (w S : Fin N → ℝ) : ℝ :=
   ∑ y : Fin N, w y * (S y) ^ 2
 
-/-- Orbit-averaged (`Aut(L)`-symmetrized) kernel sum `S̄(y) = (1/M) ∑_{g ∈ G} S(g, y)`. -/
+/-- Uniform average over `Fin M` of finite-grid kernel sums `S̄(y) = (1/M) ∑_g S(g, y)`. -/
 noncomputable def orbitAvgKernel {M N : ℕ} (S : Fin M → Fin N → ℝ) (y : Fin N) : ℝ :=
   (∑ g : Fin M, S g y) / (M : ℝ)

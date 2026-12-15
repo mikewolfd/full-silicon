@@ -107,6 +107,7 @@ def _read_sse_event(resp: http.client.HTTPResponse) -> str | None:
 
 def test_server_health_models_and_json_schema_forwarding() -> None:
     class _SchemaCaptureEngine:
+        supported_generation_options = {"json_schema"}
         model_name = "qwen4-test-model"
         gdn_state_mode = "fp32"
         new_to_old = [0, 1, 2, 3]
@@ -175,7 +176,10 @@ def test_server_health_models_and_json_schema_forwarding() -> None:
         assert status == 200
         assert payload["choices"][0]["message"]["content"] == '{"city": "Boston"}'
         assert payload["choices"][0]["finish_reason"] == "stop"
-        assert payload["usage"] == {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
+        assert payload["usage"] == {
+            "prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }
         assert payload["fast_qwen4"]["coalesced_batch_size"] == 1
         assert len(eng.calls) == 1
         assert eng.calls[0][1]["json_schema"] == schema
@@ -299,6 +303,7 @@ def test_server_tools_roundtrip_no_call_and_incomplete_markup(toy_dir: Path) -> 
 
 def test_server_thinking_precedence_and_400_validation() -> None:
     class _ThinkingSpyEngine:
+        supported_generation_options = {"thinking_budget_tokens", "answer_max_tokens", "reasoning_effort"}
         model_name = "qwen4-think"
 
         def __init__(self) -> None:
@@ -415,6 +420,7 @@ def test_server_thinking_precedence_and_400_validation() -> None:
 
 def test_server_concurrent_coalescing_and_batch_isolation() -> None:
     class _CoalesceEngine:
+        supported_generation_options = {"json_schema", "reasoning_effort", "enable_thinking", "thinking_budget_tokens"}
         model_name = "qwen4-coalesce"
 
         def __init__(self) -> None:
@@ -502,6 +508,7 @@ def test_server_concurrent_coalescing_and_batch_isolation() -> None:
         {"messages": [{"role": "user", "content": "b"}], "thinking_budget_tokens": 64},
     )
     assert len(calls) == 2
+    assert sorted(kw["thinking_budget_tokens"] for _, kw in calls) == [16, 64]
 
 
 def test_server_sse_incremental_delivery_tools_errors_and_disconnect() -> None:
@@ -597,7 +604,10 @@ def test_server_sse_incremental_delivery_tools_errors_and_disconnect() -> None:
             done = _read_sse_event(resp)
             assert ev3["id"] == cmpl_id and ev3["choices"][0]["delta"] == {"content": "world"}
             assert ev4["id"] == cmpl_id and ev4["choices"][0]["finish_reason"] == "stop"
-            assert ev4["usage"] == {"prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12}
+            assert ev4["usage"] == {
+                "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            }
             assert done == "[DONE]"
         finally:
             conn.close()
@@ -726,7 +736,10 @@ def test_server_sse_incremental_delivery_tools_errors_and_disconnect() -> None:
             assert tc0["index"] == 0 and tc0["function"]["name"] == "get_weather"
             assert json.loads(tc0["function"]["arguments"]) == {"city": "Paris"}
             assert events[2]["choices"][0]["finish_reason"] == "tool_calls"
-            assert events[2]["usage"] == {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+            assert events[2]["usage"] == {
+                "prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            }
         finally:
             conn.close()
 

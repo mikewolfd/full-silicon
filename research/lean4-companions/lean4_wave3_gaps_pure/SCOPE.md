@@ -1,0 +1,41 @@
+# Formalization Scope Card — `lean4_wave3_gaps_pure`
+
+This document defines the exact trust and modeling boundary between what is **machine-checked in Pure-`Init` Lean 4.36** (`Wave3GapsPureDefs.lean`, `Wave3GapsPureSpec.lean`, `Wave3GapsPureProofs.lean`) and what remains an **empirical or continuous-analysis assumption** outside Lean.
+
+## 1. Trusted Proof Kernel & Verification Boundary
+
+- **Zero Mathlib, zero external packages:** `lakefile.toml` declares zero external dependencies (`lake-manifest.json` has `"packages": []`), and the Lean modules import only Lean 4.36 `Init` (`Init.Data.Rat`).
+- **Axiom whitelist:** Every one of the 32 exported theorems depends strictly on a subset of `[propext, Classical.choice, Quot.sound]` (`0` `sorry`, `0` `admit`, `0` `native_decide`, `0` `Lean.ofReduceBool`, `0` custom `axiom`, `0` `partial def`).
+- **Independent checker, vacuity probes & non-vacuity witnesses:** All 32 theorems pass `lake --offline build` (`-DwarningAsError=true`), `lake --offline env leanchecker Wave3GapsPureProofs`, and `audit_lean_proof.py --spec ... --run-lean --vacuity-check` with all 32 `--theorem <Name>` flags (`0 errors, 0 warning(s)`). Because the 32 exported theorems bundle related sub-claims via top-level `∧`, the automated opaque-conclusion vacuity probes check each top-level theorem shell, while hypothesis satisfiability for parameterized inner `∀` conjuncts is independently witnessed both inside Lean (`nonvacuity_witnesses_all_groups` in `Wave3GapsPureProofs.lean`) and in the zero-float exact-`Fraction` verifier (`verify_wave3_gaps_pure_exact_q.py`).
+- **Package scope:** Registered as `wave3_gaps_pure` in [`research/lean4-companions/suites.toml`](../suites.toml), [`catalog.json`](../catalog.json), and [`research/lean4-companions/README.md`](../README.md).
+
+## 2. Modeling Assumptions Outside Pure-`Init` Lean
+
+Because this package works exclusively over exact finite `Nat` / `Int` / `Rat` / `GoldenInt` algebra (zero `Real.exp`, `Real.log`, `Real.cos`, or continuous measure theory), the following correspondences to production ML/systems models remain outside Lean:
+
+1. **Group 1 (`W3-2A + W3-2B`, `fs-l7rs`):**
+   - `thm_g1_prefix_code_soundness_and_bhi_wall` proves the exact rational Cauchy-Schwarz pruning guarantee and the algebraic equivalence `D_eff (c_g / 2^{b_hi+1})^2 < γ^2 ↔ D_eff c_g^2 < 4 γ^2 4^{b_hi}`; the empirical sub-Gaussian tail factor `c_64 = 75/16` and score margin `γ = 32/5` are inputs from `fs-l7rs` receipts.
+   - `thm_g1_gray_code_prefix_invariance_and_diameter` proves exact bucket-partition equivalence between Gray-code and binary MSB prefixes, sharp `2^{b_lo} - 1` intra-bucket integer span, and worst-case error equivalence (not global optimality over arbitrary non-prefix equal-cardinality partitions).
+   - `thm_g1_finite_am_gm_and_adaptive_column_bit_wall` and `thm_g1_q4_adaptive_bulk_lb_impossibility` formalize the exact high-rate `v_j / 4^{b_j}` quantization-distortion model and its exact AM-GM lower bound (not empirical Lloyd-Max distortion at `b_j = 0`).
+2. **Group 2 (`W3-11B + P9A-2`, `fs-b8d6`):**
+   - `thm_g2_mrope_vertical_sign_inversion_alpha_crit` and `thm_g2_mrope_clamping_curvature_catch22` certify the exact 32nd-power and 16th-power rational brackets for `ω_0 = 10^{-7/32}` and `q = 10^{-21/16}` (`π/2 ∈ [15707/10000, 3927/2500]`); the transcendental link `cos(π/2) = 0` and real power `10^{-7/32}` sit outside `Init.Data.Rat`.
+   - `thm_g2_hard_nyquist_step_utility_vs_smooth_kkt` formalizes exact binary step utility `v · 1[s h ≥ h_nyq]` and takes the inverse-height smooth allocation form `s_smooth k = c / h k` as a given input model (the continuous KKT stationarity derivation and smooth empirical OCR accuracy curves sit outside Pure-`Init` Lean).
+3. **Group 3 (`W3-5A`, `fs-g2w7`):**
+   - Formalizes exact finite-trie superlevel prefix closure, greedy cardinality-`K` optimality under monotone survival `q_u ≤ q_{parent(u)}` given a parent-first tie-breaking bijection `(ord, rank)` (`parent u = some p → (rank p).val < (rank u).val`), distinct-sibling uniqueness, and undiscounted Dinkelbach numerators; constructing `(ord, rank)` via topological sort, empirical draft-model calibration, and Metal kernel latency `C(T)` sit outside Lean.
+4. **Group 4 (`W3-9A`, `fs-rmfk`):**
+   - `thm_g4_log_scale_isometry_and_pow2_renorm` proves exact algebraic equivalence over `Rat` (infinite precision) for strictly positive `g, G > 0`, and `thm_g4_reset_hard_flush_necessity` proves the division-free representation impossibility under `G' = 0 * G = 0`.
+   - `thm_g4_direct_log2_g_bypass_cancellation_wall` models IEEE-754 ties-to-even rounding on dyadic grids `u = 2^{-k}` (`k ≥ 1`) in both regimes: total absorption onto `1` (`100%` relative erasure for `0 < η ≤ u/2`) and exact half-ULP midpoint error `u/2` giving relative amplification `(u/2)/η = u · (1/(2η))` in the unabsorbed regime `u/2 ≤ η < 1/2` (bit-exact `fp16`/`bf16` subnormals, infinities, and `NaN` propagation sit outside `Init.Data.Rat`).
+5. **Group 5 (`W3-1B`, `fs-d1e7`):**
+   - Formalizes the exact rational Kleinrock power `B / T^p`, exact Kleinrock `p = 2` power `B / T^2 = B / ((s_bw a)^2 + (s_comp b B)^2)` under `T = hypot(s_bw a, s_comp b B)` (so `T^2` is exact rational with zero `sqrt` and attains its unique global maximum at `B* = (s_bw a) / (s_comp b)`), and 2-point linear identifiability of `(s_bw^2, s_comp^2)`; real GPU queue jitter and memory-hierarchy cache transitions are empirical.
+6. **Group 6 (`W3-12B + W3-6A`, `fs-8au6`):**
+   - Formalizes exact integer LUT sizes, exact `E8CW` mod-4 coset parity and `d_min^2` doubling (`4 → 8`), explicit 120-vertex `A_4` enumeration `h4Vertices600` (`length = 120`, `Nodup`, `goldenNormSq4 = ⟨4, 0⟩` for every vertex in `ℤ[φ]^4`), unique sorted 3-shell partition `(16, 120, 120)`, and tile SRAM byte accounting. The `(V, E, F, C) = (120, 720, 1200, 600)` Euler/incidence identities are verified as exact integer arithmetic rather than a formalized 4-polytope cell complex; empirical SQNR/perplexity on real LLM weights sits outside Lean.
+7. **Group 7 (`P4A-1b`, `fs-i88d`, `fs-8dlb`):**
+   - Formalizes exact scalar geometric AR(1) variance `c · 4^{-b} / (1 - g^2)`, integer/rational pole-exponent collapse `g^{κ T}`, and linear byte-budget crossovers; full matrix GDN cross-head coupling and KV-cache quantization drift are empirical.
+8. **Group 8 (`P5B-1`, `fs-li78`):**
+   - Formalizes exact constructive insertion-sort order statistics `orderStat`, the general clean-vs-corrupted `(k - |I|)`-th order-statistic lower bound `orderStat m_clean (k - |I|) ≤ orderStat m_corr k`, uniform/constant blindness corollaries, and sliding `minWindowMargin` over `Fin L → Rat`; empirical mapping from token log-margin bursts to human-judged generation collapse sits outside Lean.
+9. **Group 9 (`P5B-3`, `fs-0hyg`):**
+   - Formalizes exact `PoTAS` tail linear interpolation `interpTailQuantile`, positive-head cutoff `potasPLo`, exact WLS `(a, b)` recovery, and the raw equal-rank counterexample (including the exact unclamped buffer condition `u ≤ (M + 1/2)/N`, requiring `Fin 41` for `u = 0.04, N = 1000`); heavy-tailed empirical score distributions and finite-sample WLS noise sit outside Lean.
+10. **Group 10 (`P6B`, `fast-worker`, `LayaHetero`):**
+    - Formalizes exact deterministic aging functions (`linAge`, `hypAge`, `bopfBand` covering both jump-count and wait-time triggers plus disabled `0` caps), fractional 2-processor comparative-advantage scheduling (`heteroMakespan`), discrete single-swap dominance under opposite monotonicity, and the 3-job discrete bin-packing counterexample (`41 < 44`); stochastic job arrivals, OS preemption overhead, and ANE/GPU thermal throttling sit outside Lean.
+11. **Group 11 (`fs-7pa9` Notes `L1`–`L3`, `fs-ea3o`, `fs-fz57`, `fs-e0dm`):**
+    - `L1` integrates exact piecewise cubic/quadratic polynomials over uniform `[-1/2, 1/2]` residuals (exact `int8_ef4` uniform-dither model); `L2` formalizes the abstract deterministic sticky-error grammar automaton monad (not Rust/FFI memory layout of `llguidance`); `L3` formalizes exact 2-block SPD Schur-complement costs (higher-block generalizations and empirical activation Hessians sit outside Lean).

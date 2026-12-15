@@ -14,6 +14,8 @@ _NUMBER_TOKEN_RE = re.compile(r"\$?-?\d[\d,]*(?:\.\d+)?%?")
 _NON_DIGIT_RE = re.compile(r"\D+")
 _STRIP_NUM_PUNCT_RE = re.compile(r"[,\$\s]+")
 _HTML_TABLE_TAG_RE = re.compile(r"</?table\b", re.IGNORECASE)
+_HTML_TABLE_BLOCK_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
+_HTML_OPEN_TABLE_TAIL_RE = re.compile(r"<table\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
 _HTML_TR_TAG_RE = re.compile(r"<tr\b", re.IGNORECASE)
 _HTML_CELL_TAG_RE = re.compile(r"<t[dh]\b", re.IGNORECASE)
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
@@ -154,6 +156,51 @@ def contains_table(text: str, *, allow_pipe_rows_without_sep: bool = False) -> b
     return False
 
 
+def is_pure_table_page(text: str, *, min_prose_words: int = 15) -> bool:
+    """Return True iff `text` contains a table and fewer than `min_prose_words` non-table prose words (`< 0.1 ms`)."""
+    if not text or not contains_table(text):
+        return False
+    stripped = _HTML_TABLE_BLOCK_RE.sub(" ", text)
+    if _HTML_TABLE_TAG_RE.search(stripped):
+        stripped = _HTML_OPEN_TABLE_TAIL_RE.sub(" ", stripped)
+
+    lines = stripped.splitlines()
+    non_table_lines: list[str] = []
+    open_fence: tuple[str, int] | None = None
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        mf = _FENCE_LINE_RE.match(ln)
+        if mf:
+            marker, rest = mf.group(1), mf.group(2)
+            if open_fence is None:
+                open_fence = (marker[0], len(marker))
+            elif marker[0] == open_fence[0] and len(marker) >= open_fence[1] and not rest.strip():
+                open_fence = None
+            non_table_lines.append(ln)
+            i += 1
+            continue
+        if open_fence is not None:
+            non_table_lines.append(ln)
+            i += 1
+            continue
+        if i + 1 < n and "|" in ln and "|" in lines[i + 1]:
+            sep_cells = _split_gfm_cells(lines[i + 1])
+            if sep_cells and all(_GFM_SEP_CELL_RE.match(c) for c in sep_cells):
+                i += 2
+                while i < n and "|" in lines[i] and lines[i].strip():
+                    if _FENCE_LINE_RE.match(lines[i]):
+                        break
+                    i += 1
+                continue
+        non_table_lines.append(ln)
+        i += 1
+
+    prose_clean = _HTML_TAG_STRIP_RE.sub(" ", "\n".join(non_table_lines))
+    return len(_ALPHA_WORD_RE.findall(prose_clean)) < int(min_prose_words)
+
+
 def is_detached_numeric_dump(text: str) -> bool:
     """Return True if `text` is a detached numeric/amount list lacking non-table prose context."""
     clean = _HTML_TAG_STRIP_RE.sub(" ", text)
@@ -236,14 +283,14 @@ def should_trigger_confidence_zoom(
         "triggered": triggered,
         "reasons": reasons,
         "n_tokens": n_tokens,
-        "p05_logprob": round(p05_lp, 6),
-        "min_window_logprob": round(min_win_lp, 6),
+        "p05_logprob": float(p05_lp),
+        "min_window_logprob": float(min_win_lp),
         "p05_logprob_threshold": float(p05_logprob_threshold),
         "min_window_logprob_threshold": float(min_window_logprob_threshold),
         "min_window_margin_threshold": float(min_window_margin_threshold),
     }
     if min_win_m is not None:
-        info["min_window_margin"] = round(min_win_m, 6)
+        info["min_window_margin"] = float(min_win_m)
     if not triggered:
         info["reason"] = "high_confidence_skip"
     return triggered, info

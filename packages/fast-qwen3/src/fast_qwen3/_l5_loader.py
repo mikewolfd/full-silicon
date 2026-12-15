@@ -1,4 +1,4 @@
-"""Zero-spike shard-skipping ``l5_dir`` direct loader for `FastQwen3Model`.
+"""Zero-spike shard-skipping ``l5_dir`` / ``xort_dir`` direct loader for `FastQwen3Model`.
 
 Standalone helper module kept cleanly isolated from ``fast_qwen3/model.py``:
   - Inspects `l5_manifest.json` and per-layer L5 safetensors headers (`0` tensor bytes read)
@@ -27,9 +27,9 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from fast_shared.cold_head import ColdLMHead
+from fast_shared.kv_quant import SpecBucketedLinearGroup
 from fast_shared.l5_io import (
     L5LayerManifest,
-    build_l5_bucketed_linear_group,
     discover_l5_layer_files,
     discover_l5_layer_projections,
     load_l5_layer_tensors,
@@ -67,10 +67,40 @@ def _materialize_module(mod: nn.Module) -> None:
         mx.eval(*arrs)  # guard: allow-eval
 
 
+def _expected_qwen3_layer_stems(cfg: Qwen3Config, layer_idx: int) -> set[str]:
+    lpx = f"layers.{layer_idx}"
+    if cfg.layer_types[layer_idx] == "linear_attention":
+        stems = {
+            f"{lpx}.linear_attn.in_proj_qkv",
+            f"{lpx}.linear_attn.in_proj_z",
+            f"{lpx}.linear_attn.in_proj_b",
+            f"{lpx}.linear_attn.in_proj_a",
+            f"{lpx}.linear_attn.out_proj",
+        }
+    else:
+        stems = {
+            f"{lpx}.self_attn.q_proj",
+            f"{lpx}.self_attn.k_proj",
+            f"{lpx}.self_attn.v_proj",
+            f"{lpx}.self_attn.o_proj",
+        }
+    if cfg.is_moe:
+        stems.update(
+            (
+                f"{lpx}.mlp.shared_expert.gate_proj",
+                f"{lpx}.mlp.shared_expert.up_proj",
+                f"{lpx}.mlp.shared_expert.down_proj",
+            )
+        )
+    else:
+        stems.update((f"{lpx}.mlp.gate_proj", f"{lpx}.mlp.up_proj", f"{lpx}.mlp.down_proj"))
+    return stems
+
+
 def _load_or_build_linear(
     norm_weights: Mapping[str, mx.array],
     l5_tensors: Mapping[str, mx.array],
-    manifest: L5LayerManifest,
+    manifest: L5LayerManifest | None,
     *,
     stem: str,
     in_dims: int,
@@ -79,24 +109,48 @@ def _load_or_build_linear(
     quantize_bf16_bits: int | None = None,
     quantize_group_size: int = 64,
     l5_backend: str = "auto",
-) -> tuple[nn.Module, bool]:
-    """Return ``(module, is_l5)`` loading from `l5_tensors` when present else base `norm_weights`."""
-    l5_stem = stem[len("model.") :] if stem.startswith("model.") else stem
-    if f"{l5_stem}.fused" in l5_tensors:
+    xort_tensors: Mapping[str, mx.array] | None = None,
+    xort_manifest: Any = None,
+    xort_load_fn: Any = None,
+) -> tuple[nn.Module, str]:
+    """Return ``(module, source)`` where ``source`` is ``'l5'``, ``'xort'``, or ``'base'``."""
+    canon_stem = stem[len("model.") :] if stem.startswith("model.") else stem
+    if manifest is not None and f"{canon_stem}.fused" in l5_tensors:
         fb_bias = (
             norm_weights[f"{stem}.bias"].astype(mx.bfloat16)
-            if (has_bias and f"{l5_stem}.bias" not in l5_tensors and f"{stem}.bias" in norm_weights)
+            if (has_bias and f"{canon_stem}.bias" not in l5_tensors and f"{stem}.bias" in norm_weights)
             else None
         )
         return (
             load_l5_linear(
                 l5_tensors,
-                l5_stem,
+                canon_stem,
                 manifest=manifest,
                 backend=l5_backend,
                 fallback_bias=fb_bias,
             ),
-            True,
+            "l5",
+        )
+    if (
+        xort_manifest is not None
+        and xort_tensors
+        and xort_load_fn is not None
+        and f"{canon_stem}.packed" in xort_tensors
+        and f"{canon_stem}.meta" in xort_tensors
+    ):
+        fb_bias = (
+            norm_weights[f"{stem}.bias"].astype(mx.bfloat16)
+            if (has_bias and f"{canon_stem}.bias" not in xort_tensors and f"{stem}.bias" in norm_weights)
+            else None
+        )
+        return (
+            xort_load_fn(
+                xort_tensors,
+                canon_stem,
+                manifest=xort_manifest,
+                fallback_bias=fb_bias,
+            ),
+            "xort",
         )
     return (
         build_linear_from_weights(
@@ -108,7 +162,14 @@ def _load_or_build_linear(
             quantize_bf16_bits=quantize_bf16_bits,
             quantize_group_size=quantize_group_size,
         ),
-        False,
+        "base",
+    )
+
+
+def _count_sources(*sources: str) -> tuple[int, int]:
+    return (
+        sum(1 for s in sources if s == "l5"),
+        sum(1 for s in sources if s == "xort"),
     )
 
 
@@ -117,17 +178,21 @@ def _build_l5_swiglu_mlp(
     intermediate_dims: int,
     norm_weights: Mapping[str, mx.array],
     l5_tensors: Mapping[str, mx.array],
-    manifest: L5LayerManifest,
+    manifest: L5LayerManifest | None,
     prefix: str,
     *,
     enable_fusion: bool,
     quantize_bf16_bits: int | None,
     quantize_group_size: int,
     l5_backend: str,
-) -> tuple[SwiGLUMLP, int]:
+    xort_tensors: Mapping[str, mx.array] | None = None,
+    xort_manifest: Any = None,
+    xort_load_fn: Any = None,
+) -> tuple[SwiGLUMLP, int, int]:
     mlp = SwiGLUMLP.__new__(SwiGLUMLP)
     nn.Module.__init__(mlp)
-    l_gate, g_l5 = _load_or_build_linear(
+    xort_kw = dict(xort_tensors=xort_tensors, xort_manifest=xort_manifest, xort_load_fn=xort_load_fn)
+    l_gate, g_src = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -137,8 +202,9 @@ def _build_l5_swiglu_mlp(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    l_up, u_l5 = _load_or_build_linear(
+    l_up, u_src = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -148,13 +214,14 @@ def _build_l5_swiglu_mlp(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    mlp.gate_up = build_l5_bucketed_linear_group(
+    mlp.gate_up = SpecBucketedLinearGroup(
         [("gate", l_gate), ("up", l_up)],
         enable_fusion=enable_fusion,
     )
     del l_gate, l_up
-    mlp.down_proj, d_l5 = _load_or_build_linear(
+    mlp.down_proj, d_src = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -164,9 +231,11 @@ def _build_l5_swiglu_mlp(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
     mlp._down_lora = None
-    return mlp, int(g_l5) + int(u_l5) + int(d_l5)
+    n_l5, n_xort = _count_sources(g_src, u_src, d_src)
+    return mlp, n_l5, n_xort
 
 
 def _build_l5_gated_delta_layer(
@@ -174,14 +243,17 @@ def _build_l5_gated_delta_layer(
     cfg: Qwen3Config,
     norm_weights: Mapping[str, mx.array],
     l5_tensors: Mapping[str, mx.array],
-    manifest: L5LayerManifest,
+    manifest: L5LayerManifest | None,
     *,
     prefix: str,
     enable_fusion: bool,
     quantize_bf16_bits: int | None,
     quantize_group_size: int,
     l5_backend: str,
-) -> tuple[GatedDeltaLayer, int]:
+    xort_tensors: Mapping[str, mx.array] | None = None,
+    xort_manifest: Any = None,
+    xort_load_fn: Any = None,
+) -> tuple[GatedDeltaLayer, int, int]:
     del layer_idx
     la = GatedDeltaLayer.__new__(GatedDeltaLayer)
     nn.Module.__init__(la)
@@ -197,7 +269,8 @@ def _build_l5_gated_delta_layer(
     la._rms_eps = 1e-6 * (la._inv_scale * la._inv_scale)
 
     hidden = int(cfg.hidden_size)
-    l_qkv, f_qkv = _load_or_build_linear(
+    xort_kw = dict(xort_tensors=xort_tensors, xort_manifest=xort_manifest, xort_load_fn=xort_load_fn)
+    l_qkv, s_qkv = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -207,8 +280,9 @@ def _build_l5_gated_delta_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    l_z, f_z = _load_or_build_linear(
+    l_z, s_z = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -218,8 +292,9 @@ def _build_l5_gated_delta_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    l_b, f_b = _load_or_build_linear(
+    l_b, s_b = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -229,8 +304,9 @@ def _build_l5_gated_delta_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    l_a, f_a = _load_or_build_linear(
+    l_a, s_a = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -240,14 +316,15 @@ def _build_l5_gated_delta_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    la.in_group = build_l5_bucketed_linear_group(
+    la.in_group = SpecBucketedLinearGroup(
         [("qkv", l_qkv), ("z", l_z), ("b", l_b), ("a", l_a)],
         enable_fusion=enable_fusion,
     )
     del l_qkv, l_z, l_b, l_a
 
-    la.out_proj, f_out = _load_or_build_linear(
+    la.out_proj, s_out = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -257,6 +334,7 @@ def _build_l5_gated_delta_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
     la._out_lora = None
 
@@ -276,8 +354,8 @@ def _build_l5_gated_delta_layer(
     la.A_log = norm_weights[f"{prefix}.A_log"].astype(mx.float32)  # guard: allow-fp32
     la.norm = RMSNormGated(norm_weights[f"{prefix}.norm.weight"], eps=cfg.rms_norm_eps)
     la.gdn_chunkwise_wy = "auto"
-    n_l5 = int(f_qkv) + int(f_z) + int(f_b) + int(f_a) + int(f_out)
-    return la, n_l5
+    n_l5, n_xort = _count_sources(s_qkv, s_z, s_b, s_a, s_out)
+    return la, n_l5, n_xort
 
 
 def _build_l5_full_attention_layer(
@@ -285,7 +363,7 @@ def _build_l5_full_attention_layer(
     cfg: Qwen3Config,
     norm_weights: Mapping[str, mx.array],
     l5_tensors: Mapping[str, mx.array],
-    manifest: L5LayerManifest,
+    manifest: L5LayerManifest | None,
     *,
     norm_add_one: bool,
     use_apple10_force_fused: bool,
@@ -294,7 +372,11 @@ def _build_l5_full_attention_layer(
     quantize_bf16_bits: int | None,
     quantize_group_size: int,
     l5_backend: str,
-) -> tuple[FullAttentionLayer, int]:
+    xort_tensors: Mapping[str, mx.array] | None = None,
+    xort_manifest: Any = None,
+    xort_load_fn: Any = None,
+    xort_split_q_fn: Any = None,
+) -> tuple[FullAttentionLayer, int, int]:
     del layer_idx
     sa = FullAttentionLayer.__new__(FullAttentionLayer)
     nn.Module.__init__(sa)
@@ -309,8 +391,9 @@ def _build_l5_full_attention_layer(
 
     hidden = int(cfg.hidden_size)
     has_bias = bool(cfg.attention_bias)
+    xort_kw = dict(xort_tensors=xort_tensors, xort_manifest=xort_manifest, xort_load_fn=xort_load_fn)
 
-    l_q_interleaved, f_q = _load_or_build_linear(
+    l_q_interleaved, s_q = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -321,10 +404,17 @@ def _build_l5_full_attention_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    if f_q:
+    if s_q == "l5":
         l_q_only, l_gate_only = split_l5_q_proj_to_q_gate(
             l_q_interleaved,  # type: ignore[arg-type]
+            sa.num_q_heads,
+            sa.head_dim,
+        )
+    elif s_q == "xort":
+        l_q_only, l_gate_only = xort_split_q_fn(
+            l_q_interleaved,
             sa.num_q_heads,
             sa.head_dim,
         )
@@ -334,7 +424,7 @@ def _build_l5_full_attention_layer(
         )
     del l_q_interleaved
 
-    l_k, f_k = _load_or_build_linear(
+    l_k, s_k = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -345,8 +435,9 @@ def _build_l5_full_attention_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    l_v, f_v = _load_or_build_linear(
+    l_v, s_v = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -357,14 +448,15 @@ def _build_l5_full_attention_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
-    sa.qkvg_group = build_l5_bucketed_linear_group(
+    sa.qkvg_group = SpecBucketedLinearGroup(
         [("q", l_q_only), ("k", l_k), ("v", l_v), ("gate", l_gate_only)],
         enable_fusion=enable_fusion,
     )
     del l_q_only, l_gate_only, l_k, l_v
 
-    sa.o_proj, f_o = _load_or_build_linear(
+    sa.o_proj, s_o = _load_or_build_linear(
         norm_weights,
         l5_tensors,
         manifest,
@@ -375,6 +467,7 @@ def _build_l5_full_attention_layer(
         quantize_bf16_bits=quantize_bf16_bits,
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
+        **xort_kw,
     )
     sa._o_lora = None
 
@@ -387,8 +480,8 @@ def _build_l5_full_attention_layer(
     sa.k_norm.weight = (kw + 1.0 if norm_add_one else kw).astype(mx.bfloat16)
 
     sa.rope = nn.RoPE(sa.rot_dims, traditional=False, base=cfg.rope_theta)
-    n_l5 = int(f_q) + int(f_k) + int(f_v) + int(f_o)
-    return sa, n_l5
+    n_l5, n_xort = _count_sources(s_q, s_k, s_v, s_o)
+    return sa, n_l5, n_xort
 
 
 def _build_l5_decoder_block(
@@ -396,7 +489,7 @@ def _build_l5_decoder_block(
     cfg: Qwen3Config,
     norm_weights: Mapping[str, mx.array],
     l5_tensors: Mapping[str, mx.array],
-    manifest: L5LayerManifest,
+    manifest: L5LayerManifest | None,
     *,
     norm_add_one: bool,
     use_apple10_force_fused: bool,
@@ -405,7 +498,11 @@ def _build_l5_decoder_block(
     quantize_group_size: int,
     l5_backend: str,
     fp32_router: bool = True,
-) -> tuple[Qwen3DecoderBlock, int]:
+    xort_tensors: Mapping[str, mx.array] | None = None,
+    xort_manifest: Any = None,
+    xort_load_fn: Any = None,
+    xort_split_q_fn: Any = None,
+) -> tuple[Qwen3DecoderBlock, int, int]:
     blk = Qwen3DecoderBlock.__new__(Qwen3DecoderBlock)
     nn.Module.__init__(blk)
     px = f"model.layers.{layer_idx}"
@@ -422,8 +519,10 @@ def _build_l5_decoder_block(
     blk.post_attention_layernorm.weight = (pw + 1.0 if norm_add_one else pw).astype(mx.bfloat16)
 
     n_l5 = 0
+    n_xort = 0
+    xort_kw = dict(xort_tensors=xort_tensors, xort_manifest=xort_manifest, xort_load_fn=xort_load_fn)
     if blk.is_linear:
-        blk.linear_attn, c_attn = _build_l5_gated_delta_layer(
+        blk.linear_attn, c_attn_l5, c_attn_x = _build_l5_gated_delta_layer(
             layer_idx,
             cfg,
             norm_weights,
@@ -434,10 +533,12 @@ def _build_l5_decoder_block(
             quantize_bf16_bits=quantize_bf16_bits,
             quantize_group_size=quantize_group_size,
             l5_backend=l5_backend,
+            **xort_kw,
         )
-        n_l5 += c_attn
+        n_l5 += c_attn_l5
+        n_xort += c_attn_x
     else:
-        blk.self_attn, c_attn = _build_l5_full_attention_layer(
+        blk.self_attn, c_attn_l5, c_attn_x = _build_l5_full_attention_layer(
             layer_idx,
             cfg,
             norm_weights,
@@ -450,22 +551,22 @@ def _build_l5_decoder_block(
             quantize_bf16_bits=quantize_bf16_bits,
             quantize_group_size=quantize_group_size,
             l5_backend=l5_backend,
+            xort_split_q_fn=xort_split_q_fn,
+            **xort_kw,
         )
-        n_l5 += c_attn
+        n_l5 += c_attn_l5
+        n_xort += c_attn_x
 
     if cfg.is_moe:
-        blk.mlp = SparseMoeBlock(
-            cfg,
-            norm_weights,
-            f"{px}.mlp",
-            enable_fusion=enable_fusion,
-            quantize_bf16_bits=quantize_bf16_bits,
-            quantize_group_size=quantize_group_size,
-            fp32_router=fp32_router,
-        )
         sh_pfx = f"layers.{layer_idx}.mlp.shared_expert"
-        if any(k.startswith(f"{sh_pfx}.") and k.endswith(".fused") for k in l5_tensors):
-            blk.mlp.shared_expert, c_sh = _build_l5_swiglu_mlp(
+        has_sh_overlay = any(
+            k.startswith(f"{sh_pfx}.") and k.endswith(".fused") for k in l5_tensors
+        ) or any(
+            k.startswith(f"{sh_pfx}.") and k.endswith(".packed") for k in (xort_tensors or ())
+        )
+        shared_exp: nn.Module | None = None
+        if has_sh_overlay:
+            shared_exp, c_sh_l5, c_sh_x = _build_l5_swiglu_mlp(
                 cfg.hidden_size,
                 int(cfg.shared_expert_intermediate_size),
                 norm_weights,
@@ -476,10 +577,22 @@ def _build_l5_decoder_block(
                 quantize_bf16_bits=quantize_bf16_bits,
                 quantize_group_size=quantize_group_size,
                 l5_backend=l5_backend,
+                **xort_kw,
             )
-            n_l5 += c_sh
+            n_l5 += c_sh_l5
+            n_xort += c_sh_x
+        blk.mlp = SparseMoeBlock(
+            cfg,
+            norm_weights,
+            f"{px}.mlp",
+            enable_fusion=enable_fusion,
+            quantize_bf16_bits=quantize_bf16_bits,
+            quantize_group_size=quantize_group_size,
+            fp32_router=fp32_router,
+            shared_expert=shared_exp,
+        )
     else:
-        blk.mlp, c_mlp = _build_l5_swiglu_mlp(
+        blk.mlp, c_mlp_l5, c_mlp_x = _build_l5_swiglu_mlp(
             cfg.hidden_size,
             cfg.intermediate_size,
             norm_weights,
@@ -490,17 +603,20 @@ def _build_l5_decoder_block(
             quantize_bf16_bits=quantize_bf16_bits,
             quantize_group_size=quantize_group_size,
             l5_backend=l5_backend,
+            **xort_kw,
         )
-        n_l5 += c_mlp
+        n_l5 += c_mlp_l5
+        n_xort += c_mlp_x
 
-    return blk, n_l5
+    return blk, n_l5, n_xort
 
 
-def load_qwen3_model_with_l5_dir(
+def load_qwen3_model_with_overlays(
     model_dir: str | Path,
     *,
-    l5_dir: str | Path,
+    l5_dir: str | Path | None = None,
     l5_backend: str = "auto",
+    xort_dir: str | Path | None = None,
     vocab_remap: QwenVocabRemapper | None = None,
     enable_fusion: bool = True,
     quantize_bf16_bits: int | None = None,
@@ -513,8 +629,10 @@ def load_qwen3_model_with_l5_dir(
     use_cold_lm_head: bool = True,
     fp32_router: bool = True,
 ) -> tuple[FastQwen3Model, dict[str, mx.array]]:
-    """Stream-load `FastQwen3Model` from `model_dir` + `l5_dir`, skipping covered base linear weights."""
-    if l5_backend not in VALID_L5_BACKENDS:
+    """Stream-load `FastQwen3Model` from `model_dir` + `l5_dir`/`xort_dir`, skipping covered base weights."""
+    if l5_dir is None and xort_dir is None:
+        raise ValueError("load_qwen3_model_with_overlays requires at least one of l5_dir or xort_dir")
+    if l5_dir is not None and l5_backend not in VALID_L5_BACKENDS:
         raise ValueError(
             f"Unsupported l5_backend={l5_backend!r}; expected one of {VALID_L5_BACKENDS}"
         )
@@ -523,27 +641,106 @@ def load_qwen3_model_with_l5_dir(
     raw_cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
     cfg = Qwen3Config.from_dict(raw_cfg)
 
-    l5_manifest = discover_l5_layer_files(l5_dir)
-    if not cfg.is_moe and l5_manifest.kind not in ("dense", "mixed"):
-        raise ValueError(
-            f"Dense Qwen3 direct load requires L5 manifest kind 'dense' or 'mixed', "
-            f"got {l5_manifest.kind!r} in {l5_manifest.root}"
+    l5_manifest: L5LayerManifest | None = None
+    fused_by_layer: dict[int, set[str]] = {}
+    l5_bias_by_layer: dict[int, set[str]] = {}
+    l5_layer_set: set[int] = set()
+    if l5_dir is not None:
+        l5_manifest = discover_l5_layer_files(l5_dir)
+        if not cfg.is_moe and l5_manifest.kind not in ("dense", "mixed"):
+            raise ValueError(
+                f"Dense Qwen3 direct load requires L5 manifest kind 'dense' or 'mixed', "
+                f"got {l5_manifest.kind!r} in {l5_manifest.root}"
+            )
+        bad_layers = [
+            li for li in l5_manifest.layer_files if not (0 <= li < cfg.num_hidden_layers)
+        ]
+        if bad_layers:
+            raise ValueError(
+                f"L5 manifest contains layer indices out of range "
+                f"[0, {cfg.num_hidden_layers}): {bad_layers}"
+            )
+        fused_by_layer, l5_bias_by_layer = discover_l5_layer_projections(
+            l5_manifest, num_hidden_layers=cfg.num_hidden_layers
         )
-    bad_layers = [
-        li for li in l5_manifest.layer_files if not (0 <= li < cfg.num_hidden_layers)
-    ]
-    if bad_layers:
-        raise ValueError(
-            f"L5 manifest contains layer indices out of range "
-            f"[0, {cfg.num_hidden_layers}): {bad_layers}"
+        l5_layer_set = set(l5_manifest.layer_files)
+
+    xort_manifest: Any = None
+    xort_weight_by_layer: dict[int, set[str]] = {}
+    xort_bias_by_layer: dict[int, set[str]] = {}
+    xort_layer_set: set[int] = set()
+    load_xort_layer_tensors_fn: Any = None
+    load_xort_linear_fn: Any = None
+    split_xort_q_fn: Any = None
+    if xort_dir is not None:
+        from fast_shared.xort_io import (
+            discover_xort_layer_files,
+            discover_xort_layer_projections,
+            load_xort_layer_tensors,
+            load_xort_linear,
+            split_xort_q_proj_to_q_gate,
         )
 
-    fused_by_layer, bias_by_layer = discover_l5_layer_projections(l5_manifest)
-    l5_layer_set = set(l5_manifest.layer_files)
-    all_layers_l5 = len(l5_layer_set) == cfg.num_hidden_layers
+        xort_manifest = discover_xort_layer_files(
+            xort_dir, num_hidden_layers=cfg.num_hidden_layers
+        )
+        if xort_manifest.kind not in ("dense", "mixed"):
+            raise ValueError(
+                f"Qwen3 direct load requires XORT manifest kind 'dense' or 'mixed', "
+                f"got {xort_manifest.kind!r} in {xort_manifest.root}"
+            )
+        xort_weight_by_layer, xort_bias_by_layer = discover_xort_layer_projections(
+            xort_manifest, num_hidden_layers=cfg.num_hidden_layers
+        )
+        for li, stems in sorted(xort_weight_by_layer.items()):
+            expected = _expected_qwen3_layer_stems(cfg, li)
+            unexpected = sorted(stems - expected)
+            if unexpected:
+                raise ValueError(
+                    f"Unsupported Qwen3 XORT projection stem(s) on layer {li} "
+                    f"(layer_type={cfg.layer_types[li]!r}, is_moe={cfg.is_moe}): {unexpected}"
+                )
+        xort_layer_set = set(xort_manifest.layer_files)
+        load_xort_layer_tensors_fn = load_xort_layer_tensors
+        load_xort_linear_fn = load_xort_linear
+        split_xort_q_fn = split_xort_q_proj_to_q_gate
 
-    # Relax 24 GB host-RAM guard when full-model L5 checkpoint shrinks footprint to 3-4 bpw.
-    if not allow_oversubscribe and not all_layers_l5 and (cfg.num_experts >= 64 or cfg.hidden_size >= 5120):
+    l5_weight_stems: set[str] = {
+        f"model.{stem}" for stems in fused_by_layer.values() for stem in stems
+    }
+    l5_bias_stems: set[str] = {
+        f"model.{stem}" for stems in l5_bias_by_layer.values() for stem in stems
+    }
+    xort_weight_stems: set[str] = {
+        f"model.{stem}" for stems in xort_weight_by_layer.values() for stem in stems
+    }
+    xort_bias_stems: set[str] = {
+        f"model.{stem}" for stems in xort_bias_by_layer.values() for stem in stems
+    }
+    if l5_weight_stems and xort_weight_stems:
+        overlap = sorted(l5_weight_stems & xort_weight_stems)
+        if overlap:
+            raise ValueError(
+                f"Conflicting l5_dir and xort_dir both cover projections: {overlap}"
+            )
+
+    all_layers_l5 = l5_manifest is not None and len(l5_layer_set) == cfg.num_hidden_layers
+    all_layers_xort_full = (
+        xort_manifest is not None
+        and not cfg.is_moe
+        and all(
+            (fused_by_layer.get(li, set()) | xort_weight_by_layer.get(li, set()))
+            == _expected_qwen3_layer_stems(cfg, li)
+            for li in range(cfg.num_hidden_layers)
+        )
+    )
+
+    # Relax 24 GB host-RAM guard when full-model L5/XORT checkpoint shrinks footprint to 2-4 bpw.
+    if (
+        not allow_oversubscribe
+        and not (all_layers_l5 or all_layers_xort_full)
+        and (cfg.num_experts >= 64 or cfg.hidden_size >= 5120)
+    ):
         try:
             from fast_shared.hw_check import probe_host_hardware
 
@@ -557,19 +754,20 @@ def load_qwen3_model_with_l5_dir(
         except ImportError:
             pass
 
-    skipped_weight_stems: set[str] = {
-        f"model.{stem}" for stems in fused_by_layer.values() for stem in stems
-    }
-    skipped_bias_stems: set[str] = {
-        f"model.{stem}" for stems in bias_by_layer.values() for stem in stems
-    }
-
-    def _is_skipped_by_l5(nk: str) -> bool:
+    def _skip_overlay_kind(nk: str) -> str | None:
         if nk.endswith((".weight", ".scales", ".biases")):
-            return nk.rsplit(".", 1)[0] in skipped_weight_stems
-        if nk.endswith(".bias"):
-            return nk.rsplit(".", 1)[0] in skipped_bias_stems
-        return False
+            stem = nk.rsplit(".", 1)[0]
+            if stem in l5_weight_stems:
+                return "l5"
+            if stem in xort_weight_stems:
+                return "xort"
+        elif nk.endswith(".bias"):
+            stem = nk.rsplit(".", 1)[0]
+            if stem in l5_bias_stems:
+                return "l5"
+            if stem in xort_bias_stems:
+                return "xort"
+        return None
 
     shards = sorted(glob.glob(str(mdir / "*.safetensors")))
     if not shards:
@@ -612,7 +810,8 @@ def load_qwen3_model_with_l5_dir(
 
     opened_base_shards: list[str] = []
     skipped_base_shards: list[str] = []
-    skipped_base_linear_tensors = 0
+    skipped_base_l5_tensors = 0
+    skipped_base_xort_tensors = 0
     loaded_base_tensors = 0
 
     try:
@@ -627,8 +826,12 @@ def load_qwen3_model_with_l5_dir(
                     continue
                 if nk.startswith("mtp.") and not load_mtp_tensors:
                     continue
-                if _is_skipped_by_l5(nk):
-                    skipped_base_linear_tensors += 1
+                skip_kind = _skip_overlay_kind(nk)
+                if skip_kind == "l5":
+                    skipped_base_l5_tensors += 1
+                    continue
+                if skip_kind == "xort":
+                    skipped_base_xort_tensors += 1
                     continue
                 useful_pairs.append((rk, nk))
 
@@ -730,13 +933,24 @@ def load_qwen3_model_with_l5_dir(
 
         built_layers: list[Qwen3DecoderBlock] = []
         loaded_l5_projections = 0
+        loaded_xort_projections = 0
+        overlay_layers = l5_layer_set | xort_layer_set
         for li in range(cfg.num_hidden_layers):
             layer_pfx = f"model.layers.{li}."
-            if li in l5_layer_set:
-                l5_tensors = load_l5_layer_tensors(
-                    l5_manifest.root, li, l5_manifest.layer_files[li]
+            if li in overlay_layers:
+                l5_tensors = (
+                    load_l5_layer_tensors(l5_manifest.root, li, l5_manifest.layer_files[li])
+                    if (l5_manifest is not None and li in l5_layer_set)
+                    else {}
                 )
-                blk, n_proj = _build_l5_decoder_block(
+                xort_tensors = (
+                    load_xort_layer_tensors_fn(
+                        xort_manifest.root, li, xort_manifest.layer_files[li]
+                    )
+                    if (xort_manifest is not None and li in xort_layer_set)
+                    else None
+                )
+                blk, n_proj_l5, n_proj_xort = _build_l5_decoder_block(
                     li,
                     cfg,
                     norm_weights,
@@ -749,9 +963,14 @@ def load_qwen3_model_with_l5_dir(
                     quantize_group_size=quantize_group_size,
                     l5_backend=l5_backend,
                     fp32_router=fp32_router,
+                    xort_tensors=xort_tensors,
+                    xort_manifest=xort_manifest,
+                    xort_load_fn=load_xort_linear_fn,
+                    xort_split_q_fn=split_xort_q_fn,
                 )
-                del l5_tensors
-                loaded_l5_projections += n_proj
+                del l5_tensors, xort_tensors
+                loaded_l5_projections += n_proj_l5
+                loaded_xort_projections += n_proj_xort
             else:
                 blk = Qwen3DecoderBlock(
                     li,
@@ -875,26 +1094,52 @@ def load_qwen3_model_with_l5_dir(
             allow_w8a8=mpp_w8a8,
             apple10_nax=apple10_nax,
         )
-        model._l5_dir = l5_manifest.root
-        model._l5_backend = str(l5_backend)
-        model._l5_load_stats = {
-            "format_version": l5_manifest.format_version,
-            "kind": l5_manifest.kind,
-            "box_bits": l5_manifest.box_bits,
-            "symmetric": l5_manifest.symmetric,
-            "use_subgain": l5_manifest.use_subgain,
-            "input_transform": l5_manifest.input_transform,
-            "backend": str(l5_backend),
-            "loaded_l5_layers": sorted(l5_layer_set),
-            "loaded_l5_layer_count": len(l5_layer_set),
-            "loaded_l5_projection_count": loaded_l5_projections,
-            "skipped_base_linear_tensor_count": skipped_base_linear_tensors,
-            "loaded_base_tensor_count": loaded_base_tensors,
-            "total_base_shards": len(shard_headers),
-            "opened_base_shards": len(opened_base_shards),
-            "opened_base_shard_names": opened_base_shards,
-            "skipped_base_shards": skipped_base_shards,
-        }
+        if l5_manifest is not None:
+            model._l5_dir = l5_manifest.root
+            model._l5_backend = str(l5_backend)
+            model._l5_load_stats = {
+                "format_version": l5_manifest.format_version,
+                "kind": l5_manifest.kind,
+                "box_bits": l5_manifest.box_bits,
+                "symmetric": l5_manifest.symmetric,
+                "use_subgain": l5_manifest.use_subgain,
+                "input_transform": l5_manifest.input_transform,
+                "backend": str(l5_backend),
+                "loaded_l5_layers": sorted(l5_layer_set),
+                "loaded_l5_layer_count": len(l5_layer_set),
+                "loaded_l5_projection_count": loaded_l5_projections,
+                "skipped_base_linear_tensor_count": skipped_base_l5_tensors,
+                "loaded_base_tensor_count": loaded_base_tensors,
+                "total_base_shards": len(shard_headers),
+                "opened_base_shards": len(opened_base_shards),
+                "opened_base_shard_names": opened_base_shards,
+                "skipped_base_shards": skipped_base_shards,
+            }
+        else:
+            model._l5_dir = None
+            model._l5_backend = None
+            model._l5_load_stats = None
+
+        if xort_manifest is not None:
+            model._xort_dir = xort_manifest.root
+            model._xort_load_stats = {
+                "format_version": xort_manifest.format_version,
+                "codec": xort_manifest.codec,
+                "kind": xort_manifest.kind,
+                "L": xort_manifest.L,
+                "loaded_xort_layers": sorted(xort_layer_set),
+                "loaded_xort_layer_count": len(xort_layer_set),
+                "loaded_xort_projection_count": loaded_xort_projections,
+                "skipped_base_linear_tensor_count": skipped_base_xort_tensors,
+                "loaded_base_tensor_count": loaded_base_tensors,
+                "total_base_shards": len(shard_headers),
+                "opened_base_shards": len(opened_base_shards),
+                "opened_base_shard_names": opened_base_shards,
+                "skipped_base_shards": skipped_base_shards,
+            }
+        else:
+            model._xort_dir = None
+            model._xort_load_stats = None
     except BaseException:
         if cold_lm_head is not None:
             cold_lm_head.close()
@@ -906,4 +1151,78 @@ def load_qwen3_model_with_l5_dir(
     return model, mtp_weights
 
 
-__all__ = ["load_qwen3_model_with_l5_dir"]
+def load_qwen3_model_with_l5_dir(
+    model_dir: str | Path,
+    *,
+    l5_dir: str | Path,
+    l5_backend: str = "auto",
+    vocab_remap: QwenVocabRemapper | None = None,
+    enable_fusion: bool = True,
+    quantize_bf16_bits: int | None = None,
+    quantize_group_size: int = 64,
+    load_mtp_tensors: bool = True,
+    allow_oversubscribe: bool = False,
+    enable_mpp_linear: bool | None = None,
+    mpp_w8a8: bool | None = None,
+    apple10_nax: bool | None = None,
+    use_cold_lm_head: bool = True,
+    fp32_router: bool = True,
+) -> tuple[FastQwen3Model, dict[str, mx.array]]:
+    """Stream-load `FastQwen3Model` from `model_dir` + `l5_dir`, skipping covered base linear weights."""
+    return load_qwen3_model_with_overlays(
+        model_dir,
+        l5_dir=l5_dir,
+        l5_backend=l5_backend,
+        vocab_remap=vocab_remap,
+        enable_fusion=enable_fusion,
+        quantize_bf16_bits=quantize_bf16_bits,
+        quantize_group_size=quantize_group_size,
+        load_mtp_tensors=load_mtp_tensors,
+        allow_oversubscribe=allow_oversubscribe,
+        enable_mpp_linear=enable_mpp_linear,
+        mpp_w8a8=mpp_w8a8,
+        apple10_nax=apple10_nax,
+        use_cold_lm_head=use_cold_lm_head,
+        fp32_router=fp32_router,
+    )
+
+
+def load_qwen3_model_with_xort_dir(
+    model_dir: str | Path,
+    *,
+    xort_dir: str | Path,
+    vocab_remap: QwenVocabRemapper | None = None,
+    enable_fusion: bool = True,
+    quantize_bf16_bits: int | None = None,
+    quantize_group_size: int = 64,
+    load_mtp_tensors: bool = True,
+    allow_oversubscribe: bool = False,
+    enable_mpp_linear: bool | None = None,
+    mpp_w8a8: bool | None = None,
+    apple10_nax: bool | None = None,
+    use_cold_lm_head: bool = True,
+    fp32_router: bool = True,
+) -> tuple[FastQwen3Model, dict[str, mx.array]]:
+    """Stream-load `FastQwen3Model` from `model_dir` + `xort_dir`, skipping covered base linear weights."""
+    return load_qwen3_model_with_overlays(
+        model_dir,
+        xort_dir=xort_dir,
+        vocab_remap=vocab_remap,
+        enable_fusion=enable_fusion,
+        quantize_bf16_bits=quantize_bf16_bits,
+        quantize_group_size=quantize_group_size,
+        load_mtp_tensors=load_mtp_tensors,
+        allow_oversubscribe=allow_oversubscribe,
+        enable_mpp_linear=enable_mpp_linear,
+        mpp_w8a8=mpp_w8a8,
+        apple10_nax=apple10_nax,
+        use_cold_lm_head=use_cold_lm_head,
+        fp32_router=fp32_router,
+    )
+
+
+__all__ = [
+    "load_qwen3_model_with_l5_dir",
+    "load_qwen3_model_with_overlays",
+    "load_qwen3_model_with_xort_dir",
+]

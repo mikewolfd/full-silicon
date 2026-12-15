@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import gc
 import json
 import math
@@ -16,8 +16,10 @@ from typing import Any
 from .agx_telemetry import AgxTelemetryWindow, gpu_dvfs_prewarm, warm_agx_telemetry
 from .bench import check_roofline_bw_sanity, resolve_host_dram_roofline, wired_limit
 from .hw_check import (
+    DEFAULT_ELL_MAX_LC_PER_W,
     default_roofline_ceilings,
     probe_host_hardware,
+    resolve_chip_slc_mib,
     supports_apple10_nax,
     supports_metal4_bf16,
     supports_metal4_fp16,
@@ -297,6 +299,116 @@ def audit_safetensors_weights(
     }
 
 
+def compute_moe_slc_crossover(
+    *,
+    num_experts: int,
+    top_k: int,
+    expert_bytes: float,
+    slc_mib: float,
+    pi_probs: Sequence[float] | None = None,
+    zipf_s: float = 1.0,
+    max_b: int = 32,
+    fixed_layer_bytes: float = 0.0,
+) -> dict[str, Any]:
+    """Compute the largest batch `B*` whose expected MoE layer working set fits in `slc_mib`.
+
+    When `pi_probs` is omitted, derives mass-conserving top-`k` per-expert inclusion probabilities
+    from Zipf(`zipf_s`) via iterative `[0, 1]` water-filling so `sum_e pi_e == top_k`
+    (`N_act(1) == top_k`). Evaluates `W(B) = fixed_layer_bytes + expert_bytes * sum_e (1 - (1 - pi_e)^B)`.
+    """
+    if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts < 1:
+        raise ValueError(f"num_experts must be an integer >= 1, got {num_experts!r}")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or not (1 <= top_k <= num_experts):
+        raise ValueError(f"top_k must be an integer in [1, {num_experts}], got {top_k!r}")
+    if isinstance(max_b, bool) or not isinstance(max_b, int) or max_b < 1:
+        raise ValueError(f"max_b must be an integer >= 1, got {max_b!r}")
+    for nm, val, allow_zero in (
+        ("expert_bytes", expert_bytes, False),
+        ("slc_mib", slc_mib, False),
+        ("fixed_layer_bytes", fixed_layer_bytes, True),
+        ("zipf_s", zipf_s, True),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{nm} must be a finite number, got {val!r}")
+        if (float(val) < 0.0) if allow_zero else (float(val) <= 0.0):
+            raise ValueError(f"{nm} must be {'>= 0' if allow_zero else '> 0'}, got {val!r}")
+
+    if pi_probs is not None:
+        if isinstance(pi_probs, (str, bytes)):
+            raise ValueError("pi_probs must be a sequence of finite numbers, not str/bytes")
+        pi: list[float] = []
+        for idx, raw_p in enumerate(pi_probs):
+            if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)):
+                raise ValueError(f"pi_probs[{idx}] must be a finite number in [0, 1], got {raw_p!r}")
+            p = float(raw_p)
+            if not math.isfinite(p) or not (0.0 <= p <= 1.0):
+                raise ValueError(f"pi_probs[{idx}] must be in [0, 1], got {raw_p!r}")
+            pi.append(p)
+        if len(pi) != num_experts:
+            raise ValueError(f"pi_probs length ({len(pi)}) must equal num_experts ({num_experts})")
+    else:
+        s_val = float(zipf_s)
+        weights = [(i + 1.0) ** (-s_val) for i in range(num_experts)]
+        pi = [0.0] * num_experts
+        free = list(range(num_experts))
+        rem_mass = float(top_k)
+        while free and rem_mass > 0.0:
+            if rem_mass >= len(free):
+                for idx in free:
+                    pi[idx] = 1.0
+                break
+            w_sum = sum(weights[idx] for idx in free)
+            if w_sum <= 0.0:
+                fill = min(1.0, max(0.0, rem_mass / float(len(free))))
+                for idx in free:
+                    pi[idx] = fill
+                break
+            scale = rem_mass / w_sum
+            next_free: list[int] = []
+            clamped_any = False
+            for idx in free:
+                cand = weights[idx] * scale
+                if cand >= 1.0:
+                    pi[idx] = 1.0
+                    rem_mass -= 1.0
+                    clamped_any = True
+                else:
+                    next_free.append(idx)
+            if not clamped_any:
+                for idx in free:
+                    pi[idx] = min(1.0, max(0.0, weights[idx] * scale))
+                break
+            free = next_free
+
+    slc_mib_f = float(slc_mib)
+    slc_bytes: int | float = (
+        int(slc_mib) * 1024 * 1024 if isinstance(slc_mib, int) else slc_mib_f * 1024.0 * 1024.0
+    )
+    slc_bytes_f = float(slc_bytes)
+    exp_b_f = float(expert_bytes)
+    fixed_b_f = float(fixed_layer_bytes)
+    working_set_mib_by_b: dict[int, float] = {}
+    spills_by_b: dict[int, bool] = {}
+    b_star = 0
+    for b in range(1, max_b + 1):
+        exp_active = sum(1.0 - ((1.0 - p) ** b) for p in pi)
+        w_bytes = fixed_b_f + exp_b_f * exp_active
+        spills = w_bytes > slc_bytes_f
+        working_set_mib_by_b[b] = w_bytes / (1024.0 * 1024.0)
+        spills_by_b[b] = spills
+        if not spills:
+            b_star = b
+
+    return {
+        "slc_mib": slc_mib_f,
+        "slc_bytes": slc_bytes,
+        "expert_bytes": exp_b_f,
+        "b_star": int(b_star),
+        "working_set_mib_by_b": working_set_mib_by_b,
+        "spills_by_b": spills_by_b,
+    }
+
+
 def compute_model_roofline(
     config: dict[str, Any],
     total_weight_bytes: int,
@@ -306,6 +418,8 @@ def compute_model_roofline(
     ctx: int = 2048,
     kv_dtype_bytes: float = 2.0,
     non_expert_weight_bytes: int | None = None,
+    slc_mib: float | None = None,
+    ell_max_lc_per_w: float | None = None,
 ) -> dict[str, Any]:
     """Compute first-principles B=1..256 decode and prefill rooflines from config metadata.
 
@@ -442,7 +556,24 @@ def compute_model_roofline(
             "tok_per_sec": round(m_pref / (pf_ms / 1000.0), 1),
         })
 
-    return {
+    eff_slc: float | None
+    if slc_mib is None:
+        detected_slc = resolve_chip_slc_mib()
+        eff_slc = None if detected_slc is None else float(detected_slc)
+    else:
+        if isinstance(slc_mib, bool) or not isinstance(slc_mib, (int, float)) or not math.isfinite(float(slc_mib)) or float(slc_mib) <= 0.0:
+            raise ValueError(f"slc_mib must be a positive finite number when provided, got {slc_mib!r}")
+        eff_slc = float(slc_mib)
+    if ell_max_lc_per_w is None:
+        eff_ell: float | None = DEFAULT_ELL_MAX_LC_PER_W
+    else:
+        if isinstance(ell_max_lc_per_w, bool) or not isinstance(ell_max_lc_per_w, (int, float)) or not math.isfinite(float(ell_max_lc_per_w)) or float(ell_max_lc_per_w) <= 0.0:
+            raise ValueError(
+                f"ell_max_lc_per_w must be a positive finite number when provided, got {ell_max_lc_per_w!r}"
+            )
+        eff_ell = float(ell_max_lc_per_w)
+
+    out: dict[str, Any] = {
         "layers": L,
         "own_kv": n_kv_own,
         "full_own": n_full_own,
@@ -467,6 +598,8 @@ def compute_model_roofline(
         "moe_fixed_weight_frac": round(fixed_bytes / max(1.0, float(total_weight_bytes)), 4),
         "gpu_tf": float(gpu_tf),
         "dram_gbs": float(dram_gbs),
+        "slc_mib": eff_slc,
+        "ell_max_lc_per_w": eff_ell,
         "kv_kib_per_tok": round(kv_kib_per_tok, 1),
         "swa_fixed_mib": round(swa_fixed_mib, 2),
         "kv_mib_per_seq_ctx": round(kv_bytes_per_seq_ctx / (1024**2), 2),
@@ -475,6 +608,16 @@ def compute_model_roofline(
         "decode": decode_rows,
         "prefill": prefill_rows,
     }
+    if num_exp > 1 and eff_slc is not None and routed_bytes > 0.0 and L > 0:
+        est_expert_bytes = routed_bytes / float(L * num_exp)
+        if est_expert_bytes > 0.0:
+            out["moe_slc_crossover_b_star"] = compute_moe_slc_crossover(
+                num_experts=num_exp,
+                top_k=max(1, min(k_top, num_exp)),
+                expert_bytes=est_expert_bytes,
+                slc_mib=eff_slc,
+            )["b_star"]
+    return out
 
 
 def probe_hardware_identity() -> dict[str, Any]:
@@ -688,17 +831,22 @@ def measure_dram_bw(
     eff_prewarm_ms = max(_MIN_DVFS_PREWARM_MS, raw_prewarm) if raw_prewarm > 0.0 else 0.0
     dvfs_prewarm_ran = False
 
+    stream_hdr = """#include <metal_stdlib>
+using namespace metal;
+inline uint4 _rf_ld_u4(const device uint* p, uint idx) { return ((const device uint4*)p)[idx]; }
+inline uint4 _rf_ld_u4(const constant uint* p, uint idx) { return ((const constant uint4*)p)[idx]; }
+"""
     stream_read = mx.fast.metal_kernel(
         name="fs_probe_stream_read_u4",
         input_names=["src"],
         output_names=["dst"],
+        header=stream_hdr,
         source="""
-            const device uint4* s4 = (const device uint4*)src;
             uint gid = thread_position_in_grid.x;
-            uint4 v0 = s4[gid * 4 + 0];
-            uint4 v1 = s4[gid * 4 + 1];
-            uint4 v2 = s4[gid * 4 + 2];
-            uint4 v3 = s4[gid * 4 + 3];
+            uint4 v0 = _rf_ld_u4(src, gid * 4 + 0);
+            uint4 v1 = _rf_ld_u4(src, gid * 4 + 1);
+            uint4 v2 = _rf_ld_u4(src, gid * 4 + 2);
+            uint4 v3 = _rf_ld_u4(src, gid * 4 + 3);
             uint s = (v0.x ^ v0.y ^ v0.z ^ v0.w) ^ (v1.x ^ v1.y ^ v1.z ^ v1.w)
                    ^ (v2.x ^ v2.y ^ v2.z ^ v2.w) ^ (v3.x ^ v3.y ^ v3.z ^ v3.w);
             if (s == 0xFFFFFFFFu) dst[0] = s;
@@ -708,11 +856,11 @@ def measure_dram_bw(
         name="fs_probe_stream_copy_u4",
         input_names=["src"],
         output_names=["dst"],
+        header=stream_hdr,
         source="""
-            const device uint4* s4 = (const device uint4*)src;
             device uint4* d4 = (device uint4*)dst;
             uint gid = thread_position_in_grid.x;
-            d4[gid] = s4[gid];
+            d4[gid] = _rf_ld_u4(src, gid);
         """,
     )
 
@@ -850,27 +998,57 @@ def measure_dram_bw(
 def _build_mpp_64x64(dtype_str: str) -> Any:
     import mlx.core as mx
 
-    hdr = """#include <metal_stdlib>
+    tname = "bfloat" if dtype_str == "bfloat16" else "half"
+    hdr = f"""#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+
+inline void _rf_mpp_64x64_dispatch(
+    const device {tname}* A,
+    const device {tname}* B,
+    device {tname}* C,
+    uint M, uint K, uint N, uint m_off, uint n_off, uint tid
+) {{
+    (void)tid;
+    auto tA = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(A), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(B), dextents<int32_t, 2>(K, N));
+    auto tC = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(N, M));
+    auto mA = tA.slice(0, int(m_off));
+    auto mB = tB.slice(0, int(n_off));
+    auto mC = tC.slice(int(n_off), int(m_off));
+    constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    op.run(mA, mB, mC);
+}}
+
+template <typename PtrA, typename PtrB>
+inline void _rf_mpp_64x64_dispatch(
+    PtrA A,
+    PtrB B,
+    device {tname}* C,
+    uint M, uint K, uint N, uint m_off, uint n_off, uint tid
+) {{
+    for (uint idx = tid; idx < 64u * 64u; idx += 128u) {{
+        uint r = m_off + (idx >> 6);
+        uint c = n_off + (idx & 63u);
+        if (r < M && c < N) {{
+            float acc = 0.0f;
+            for (uint k = 0u; k < K; ++k) {{
+                acc = fma(float(A[(size_t)r * K + k]), float(B[(size_t)c * K + k]), acc);
+            }}
+            C[(size_t)r * N + c] = static_cast<{tname}>(acc);
+        }}
+    }}
+}}
 """
-    tname = "bfloat" if dtype_str == "bfloat16" else "half"
-    src = f"""
+    src = """
 const uint M = Dims[0], K = Dims[1], N = Dims[2];
 const uint n_off = threadgroup_position_in_grid.x * 64u;
 const uint m_off = threadgroup_position_in_grid.y * 64u;
 if (m_off >= M || n_off >= N) return;
-auto tA = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(A), dextents<int32_t, 2>(K, M));
-auto tB = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(const_cast<device {tname}*>(B), dextents<int32_t, 2>(K, N));
-auto tC = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(N, M));
-auto mA = tA.slice(0, int(m_off));
-auto mB = tB.slice(0, int(n_off));
-auto mC = tC.slice(int(n_off), int(m_off));
-constexpr auto desc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
-matmul2d<desc, execution_simdgroups<4>> op;
-op.run(mA, mB, mC);
+_rf_mpp_64x64_dispatch(A, B, C, M, K, N, m_off, n_off, thread_index_in_threadgroup);
 """
     return mx.fast.metal_kernel(
         name=f"fs_probe_mpp_64x64_{dtype_str}",
