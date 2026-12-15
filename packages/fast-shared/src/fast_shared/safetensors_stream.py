@@ -1957,14 +1957,24 @@ def _inspect_runtime_entry(
     """Return ``(shape, dtype, tensor_obj_or_None, declared_sha256_or_None)`` for a runtime entry."""
     if val is None:
         return None, None, None, None
+    # Check `.weight` before `Mapping` so `mlx.nn.Module` (a `dict` subclass, including user
+    # subclasses outside `mlx.*`) unwraps as a module, while descriptor `Mapping`s carrying
+    # `shape`/`dtype`/`sha256` keys (e.g. `AttrDict`) still parse as metadata mappings.
+    is_descriptor_mapping = isinstance(val, Mapping) and any(
+        k in val for k in ("shape", "dtype", "sha256")
+    )
+    if (
+        not is_descriptor_mapping
+        and hasattr(val, "weight")
+        and not isinstance(val, (np.ndarray, RawTensor, TensorLocation))
+    ):
+        val = val.weight
     if isinstance(val, Mapping):
         raw_sh = val.get("shape")
         sh = tuple(int(d) for d in raw_sh) if raw_sh is not None else None
         dt = str(val["dtype"]) if val.get("dtype") is not None else None
         sha = str(val["sha256"]) if val.get("sha256") is not None else None
         return sh, dt, None, sha
-    if hasattr(val, "weight") and not isinstance(val, (np.ndarray, RawTensor, TensorLocation)):
-        val = val.weight
     if isinstance(val, TensorLocation):
         return tuple(int(d) for d in val.shape), val.dtype, val, None
     if isinstance(val, RawTensor):

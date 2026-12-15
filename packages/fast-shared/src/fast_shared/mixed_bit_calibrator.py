@@ -2814,6 +2814,8 @@ def allocate_joint_trunk_moe_rushton(
     alphaq_prior: np.ndarray | None = None,
     pi_gamma: float = 1.0,
     impute_unvisited: str = "median",
+    top_k: int = 1,
+    budget_regime: str = "storage",
     trunk_options_bpw: Sequence[float] = (4.0, 4.5, 5.5, 6.5, 8.0, 16.0),
     r_min_trunk: float = 4.0,
     r_max_trunk: float = 8.0,
@@ -2840,7 +2842,16 @@ def allocate_joint_trunk_moe_rushton(
     Notes:
       - ``pi_counts_or_probs`` values with ``max <= 1.0`` are treated directly as per-token
         activation probabilities ``pi_{l,e} in [0, 1]`` (preserving top-``k`` sums such as
-        ``sum_e pi = 8``); arrays with ``max > 1.0`` are treated as counts and row-normalized.
+        ``sum_e pi = 8`` without re-scaling); arrays with ``max > 1.0`` are treated as routing
+        counts and normalized so each row sums to ``top_k`` (clamped to ``[0, 1]`` via iterative
+        water-filling over positive entries when counts exceed ``row_sum / top_k`` so unvisited
+        experts stay ``0`` and total mass equals ``min(top_k, nnz)``; all-zero rows receive
+        ``top_k / E``). Pass ``top_k`` equal to ``num_experts_per_tok`` (e.g. ``8`` for Qwen4)
+        whenever supplying raw counts to avoid a ``top_k``× underestimate of active MoE bytes.
+      - ``budget_regime`` selects the MoE KKT scoring objective passed to
+        :func:`allocate_moe_zipf_kkt`: ``"storage"`` (default, ``pi_{l,e}``-weighted for
+        residency-constrained serving) or ``"decode_read"`` (cancels ``pi_{l,e}`` via
+        ``pi_eff = 1/E`` for bandwidth-only 48+ GB serving).
       - Pinned trunk blocks (``pinned=True`` or matching :func:`classify_protected_trunk_tensor`)
         are locked to ``pinned_bpw`` (defaulting to ``current_bpw``) and are never downgraded.
       - **Wave 0B guard:** when ``expert_source_format`` is an already-quantized format (e.g.
@@ -2860,6 +2871,8 @@ def allocate_joint_trunk_moe_rushton(
 
     if not isinstance(solver, str) or solver not in ("rushton", "rco"):
         raise ValueError(f"solver must be 'rushton' or 'rco', got {solver!r}")
+    if not isinstance(budget_regime, str) or budget_regime not in ("storage", "decode_read"):
+        raise ValueError(f"budget_regime must be 'storage' or 'decode_read', got {budget_regime!r}")
 
     blocks_seq = _require_sequence_not_bytes(trunk_blocks, name="trunk_blocks")
     if len(blocks_seq) == 0:
@@ -2883,6 +2896,7 @@ def allocate_joint_trunk_moe_rushton(
     r_min_f = _require_finite_float(r_min_trunk, name="r_min_trunk", min_val=0.0, min_exclusive=True)
     r_max_f = _require_finite_float(r_max_trunk, name="r_max_trunk", min_val=r_min_f)
     pi_gamma_f = _require_finite_float(pi_gamma, name="pi_gamma", min_val=0.0)
+    top_k_i = _require_pos_int(top_k, name="top_k")
 
     budget_int: int | None = None
     if uma_budget_bytes is not None:
@@ -3095,6 +3109,8 @@ def allocate_joint_trunk_moe_rushton(
         if bool(np.any(exp_d < 0.0)):
             raise ValueError("expert_distortion must be non-negative")
         n_moe_layers, n_experts = int(pi_raw.shape[0]), int(pi_raw.shape[1])
+        if top_k_i > n_experts:
+            raise ValueError(f"top_k ({top_k_i}) must satisfy 1 <= top_k <= n_experts ({n_experts})")
         exp_params_i = _require_nonneg_int(expert_params, name="expert_params")
         hot_bpw = _require_finite_float(expert_hot_bpw, name="expert_hot_bpw", min_val=0.0, min_exclusive=True)
         cold_bpw = _require_finite_float(
@@ -3107,15 +3123,53 @@ def allocate_joint_trunk_moe_rushton(
         if float(np.max(pi_raw)) <= 1.0:
             pi_prob = np.clip(pi_raw, 0.0, 1.0)
         else:
-            row_sums = np.sum(pi_raw, axis=1, keepdims=True)
-            pi_prob = np.where(row_sums > 0.0, pi_raw / np.maximum(row_sums, 1e-300), 1.0 / float(n_experts))
+            pi_prob = np.zeros_like(pi_raw, dtype=np.float64)
+            k_f = float(top_k_i)
+            for l_idx in range(n_moe_layers):
+                row = pi_raw[l_idx]
+                r_max = float(np.max(row))
+                if r_max <= 0.0:
+                    pi_prob[l_idx] = k_f / float(n_experts)
+                    continue
+                # Rescale by row max to avoid float64 sum overflow (e.g. 1e308) and
+                # subnormal division overflow (e.g. 1e-320 in another row when max(pi_raw) > 1).
+                row_s = row / r_max
+                r_sum = float(np.sum(row_s))
+                if k_f <= r_sum:
+                    pi_prob[l_idx] = np.clip(row_s * (k_f / r_sum), 0.0, 1.0)
+                    continue
+                # Preserve sum == min(top_k, nnz) inside [0, 1] without raising zero-count experts.
+                free_mask = row_s > 0.0
+                rem = k_f
+                while rem > 0.0 and bool(np.any(free_mask)):
+                    n_free = int(np.sum(free_mask))
+                    if rem >= float(n_free):
+                        pi_prob[l_idx, free_mask] = 1.0
+                        break
+                    sub = row_s[free_mask]
+                    sub_max = float(np.max(sub))
+                    if sub_max <= 0.0:
+                        pi_prob[l_idx, free_mask] = min(1.0, rem / float(n_free))
+                        break
+                    sub_s = sub / sub_max
+                    w_sum = float(np.sum(sub_s))
+                    cand = sub_s * (rem / w_sum)
+                    over = cand >= 1.0
+                    if not bool(np.any(over)):
+                        pi_prob[l_idx, free_mask] = np.clip(cand, 0.0, 1.0)
+                        break
+                    free_idx = np.flatnonzero(free_mask)
+                    hit_idx = free_idx[over]
+                    pi_prob[l_idx, hit_idx] = 1.0
+                    free_mask[hit_idx] = False
+                    rem -= float(hit_idx.size)
 
         if impute_unvisited == "median":
             pi_prob_opt = pi_prob.copy()
             for l_idx in range(n_moe_layers):
                 row_p = pi_prob_opt[l_idx]
                 nz_p = row_p[row_p > 0.0]
-                fill_p = float(np.median(nz_p)) if nz_p.size > 0 else (1.0 / float(n_experts))
+                fill_p = float(np.median(nz_p)) if nz_p.size > 0 else (float(top_k_i) / float(n_experts))
                 pi_prob_opt[l_idx] = np.where(row_p > 0.0, row_p, fill_p)
         else:
             pi_prob_opt = pi_prob
@@ -3247,7 +3301,7 @@ def allocate_joint_trunk_moe_rushton(
             kl_m,
             exp_d_eff,
             total_hot_slots=n_pinned_moe,
-            budget_regime="storage",
+            budget_regime=budget_regime,
             pi_gamma=pi_gamma_f,
             impute_unvisited=impute_unvisited,
             force_full_layers=ffl_list,
@@ -3512,7 +3566,7 @@ def allocate_joint_trunk_moe_rushton(
                 kl_m,
                 exp_d_eff,
                 total_hot_slots=total_hot_slots,
-                budget_regime="storage",
+                budget_regime=budget_regime,
                 pi_gamma=pi_gamma_f,
                 impute_unvisited=impute_unvisited,
                 force_full_layers=ffl_list,
@@ -3536,6 +3590,7 @@ def allocate_joint_trunk_moe_rushton(
             assert base_moe_alloc is not None
             moe_allocation["unvisited_count"] = int(base_moe_alloc["unvisited_count"])
             moe_allocation["kl_scores"] = moe_scores
+            moe_allocation["budget_regime"] = budget_regime
         hot_mask = np.asarray(moe_allocation["hot_mask"], dtype=bool)
         moe_bytes = int(np.sum(hot_mask)) * hot_slot_bytes + int(np.sum(~hot_mask)) * cold_slot_bytes
     else:
@@ -3571,7 +3626,7 @@ def allocate_joint_trunk_moe_rushton(
             kl_m,
             exp_d_eff,
             total_hot_slots=base_total_hot,
-            budget_regime="storage",
+            budget_regime=budget_regime,
             pi_gamma=pi_gamma_f,
             impute_unvisited=impute_unvisited,
             force_full_layers=ffl_list,
@@ -3639,6 +3694,8 @@ def allocate_joint_trunk_moe_rushton(
         "concavity_f": float(f_val),
         "early_gt_late_bpw_delta": float(early_gt_late_bpw_delta),
         "is_dense_collinear": bool(is_dense_collinear),
+        "budget_regime": budget_regime,
+        "top_k": int(top_k_i),
         "bucket_fits": _compute_bucket_fits(total_bytes),
     }
     if solver == "rushton":
@@ -3678,6 +3735,7 @@ def allocate_joint_trunk_moe_rushton(
         bw_bytes_per_ms=bw_bytes_per_ms,
         pi_gamma=pi_gamma_f,
         impute_unvisited=impute_unvisited,
+        budget_regime=budget_regime,
         ffl_list=ffl_list,
         rtaq_bool=rtaq_bool,
         coupling=coupling,
@@ -7096,6 +7154,7 @@ def _apply_rco_to_rushton_result(
     bw_bytes_per_ms: float,
     pi_gamma: float,
     impute_unvisited: str,
+    budget_regime: str = "storage",
     ffl_list: list[int],
     rtaq_bool: np.ndarray | None,
     coupling: np.ndarray,
@@ -7508,7 +7567,7 @@ def _apply_rco_to_rushton_result(
             kl_m,
             exp_d_eff,
             total_hot_slots=n_pinned_moe + base_extra_hot,
-            budget_regime="storage",
+            budget_regime=budget_regime,
             pi_gamma=pi_gamma,
             impute_unvisited=impute_unvisited,
             force_full_layers=ffl_list,

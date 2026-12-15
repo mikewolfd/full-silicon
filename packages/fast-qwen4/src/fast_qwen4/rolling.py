@@ -172,8 +172,101 @@ def _resolve_slc_b_star(model: Any, *, slc_mib: float | None = None) -> int | No
     )
     if hidden > 0 and moe_inter > 0:
         qcfg = getattr(cfg, "quantization", None) or getattr(cfg, "quantization_config", None)
-        if getattr(cfg, "omx_xort", None):
+        omx_cfg = getattr(cfg, "omx_xort", None)
+        if omx_cfg:
+            # Mass-weighted bpw under the same Zipf(1.0) water-filled routing prior used by
+            # `compute_moe_slc_crossover` below (hot experts occupy `[0, n_hot[l])`), falling back
+            # to cold `xort_g128` (`2.25 bpw`) whenever format or `n_hot_per_layer` is unknown.
             bpw = 2.25
+            if isinstance(omx_cfg, Mapping):
+                fmt_bpw = {
+                    "none": 2.25,
+                    "": 2.25,
+                    "uniform": 2.25,
+                    "uniform_xort": 2.25,
+                    "xort": 2.25,
+                    "xort_g128": 2.25,
+                    "xort2_g128": 2.25,
+                    "xort3_g128": 3.25,
+                    "xort3": 3.25,
+                    "xort3_l12": 3.25,
+                    "xort3_g128_v1": 3.25,
+                    "mxfp4": 4.25,
+                    "affine_q4_g128": 4.25,
+                    "affine_q4_g64": 4.5,
+                    "q4_g64": 4.5,
+                    "affine_q4": 4.5,
+                    "q4": 4.5,
+                    "affine_q6_g64": 6.5,
+                    "affine_q8_g128": 8.25,
+                    "affine_q8_g64": 8.5,
+                    "bf16": 16.0,
+                    "fp16": 16.0,
+                }
+                raw_cold = omx_cfg.get("cold_format")
+                cold_bpw = (
+                    fmt_bpw.get(raw_cold.strip().lower(), 2.25)
+                    if isinstance(raw_cold, str)
+                    else 2.25
+                )
+                raw_hot = omx_cfg.get("hot_format", "none")
+                if raw_hot is None:
+                    hot_bpw: float | None = cold_bpw
+                elif isinstance(raw_hot, str):
+                    hot_key = raw_hot.strip().lower()
+                    hot_bpw = cold_bpw if hot_key in ("none", "", "uniform") else fmt_bpw.get(hot_key)
+                else:
+                    hot_bpw = None
+                raw_nh = omx_cfg.get("n_hot_per_layer")
+                if isinstance(raw_nh, np.ndarray) and raw_nh.ndim == 1:
+                    raw_nh = raw_nh.tolist()
+                if (
+                    hot_bpw is not None
+                    and hot_bpw != cold_bpw
+                    and isinstance(raw_nh, Sequence)
+                    and not isinstance(raw_nh, (str, bytes, bytearray))
+                    and len(raw_nh) > 0
+                    and all(
+                        not isinstance(v, (bool, np.bool_))
+                        and isinstance(v, (int, np.integer))
+                        and 0 <= int(v) <= num_experts
+                        for v in raw_nh
+                    )
+                ):
+                    weights = [1.0 / (i + 1.0) for i in range(num_experts)]
+                    pi = [0.0] * num_experts
+                    free = list(range(num_experts))
+                    rem = float(min(top_k, num_experts))
+                    while free and rem > 0.0:
+                        if rem >= len(free):
+                            for idx in free:
+                                pi[idx] = 1.0
+                            break
+                        scale = rem / sum(weights[idx] for idx in free)
+                        next_free: list[int] = []
+                        clamped = False
+                        for idx in free:
+                            cand = weights[idx] * scale
+                            if cand >= 1.0:
+                                pi[idx] = 1.0
+                                rem -= 1.0
+                                clamped = True
+                            else:
+                                next_free.append(idx)
+                        if not clamped:
+                            for idx in free:
+                                pi[idx] = min(1.0, max(0.0, weights[idx] * scale))
+                            break
+                        free = next_free
+                    pref = [0.0]
+                    for p in pi:
+                        pref.append(pref[-1] + p)
+                    tot_mass = pref[-1]
+                    if tot_mass > 0.0:
+                        hot_mass = sum(pref[int(v)] / tot_mass for v in raw_nh) / float(len(raw_nh))
+                        bpw = hot_mass * hot_bpw + (1.0 - hot_mass) * cold_bpw
+                elif hot_bpw is not None and hot_bpw == cold_bpw:
+                    bpw = cold_bpw
         elif (
             isinstance(qcfg, Mapping)
             and not isinstance(qcfg.get("bits"), bool)

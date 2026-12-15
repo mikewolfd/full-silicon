@@ -6,8 +6,12 @@ delegating all tensor/manifest loading to the existing shipped codec modules
 (`l5_io`, `xort_io`, `e8_lattice`, `moe_xort_mixed_metal`) lazily on demand.
 
 Security invariant: all discovered manifest JSON files (including legacy `l5`/`xort`/`e8`
-manifests and `config.json`) must be regular files strictly contained inside `root`, opened
-with `O_NOFOLLOW`, bounded to 16 MiB, and parsed without duplicate keys or `NaN`/`Infinity`.
+manifests and `config.json`) must resolve to regular files strictly contained inside `root`
+(or, for Hugging Face cache snapshots `<repo>/snapshots/<rev>`, flat non-symlink files inside
+the sibling non-symlink `<repo>/blobs/` directory), opened via component-wise
+`O_DIRECTORY | O_NOFOLLOW` `dir_fd` traversal and `O_NOFOLLOW`, bounded to 16 MiB, and parsed
+without duplicate keys or `NaN`/`Infinity`. Outside HF sibling `blobs/`, in-root symlinks are
+rejected unless `allow_symlinks=True` is passed explicitly.
 """
 
 from __future__ import annotations
@@ -65,6 +69,7 @@ VALID_SOURCE_KINDS: tuple[str, ...] = (
 _L5_D8_CODECS: frozenset[str] = frozenset({"l5_d8_g128_3bpw", "l5_d8_g128_4bpw"})
 _L5_CODECS: frozenset[str] = frozenset({"l5_box_g64"}) | _L5_D8_CODECS
 _XORT_CODECS: frozenset[str] = frozenset({"xort_g128", "xort3_g128"})
+_CODEC_ALIASES: dict[str, str] = {"xort2_g128": "xort_g128"}
 _MOE_FORMAT_ALIASES: frozenset[str] = frozenset(
     {"xort2_g128", "xort3", "xort3_l12", "xort3_g128_v1", "q4_g64", "affine_q4", "q4"}
 )
@@ -135,6 +140,69 @@ def _validate_rel_path(
     return rel
 
 
+def _hf_snapshot_blobs_dir(root_res: Path) -> Path | None:
+    """Return resolved sibling ``<repo>/blobs`` directory when ``root_res`` is ``<repo>/snapshots/<rev>``."""
+    parent = root_res.parent
+    repo_root = parent.parent
+    if (
+        parent.name != "snapshots"
+        or repo_root == parent
+        or repo_root == repo_root.parent
+        or not root_res.name
+    ):
+        return None
+    blobs_cand = repo_root / "blobs"
+    if blobs_cand.is_symlink() or not blobs_cand.is_dir():
+        return None
+    return blobs_cand.resolve(strict=False)
+
+
+def _is_strictly_within(base_res: Path, target_res: Path) -> bool:
+    return (
+        os.path.commonpath([str(base_res), str(target_res)]) == str(base_res)
+        and target_res != base_res
+    )
+
+
+def _resolve_within_root(
+    root: Path,
+    rel: Any,
+    *,
+    field_name: str = "layer_files",
+    require_safetensors: bool = True,
+) -> tuple[Path, Path, bool]:
+    """Resolve ``rel`` once against ``root``; return ``(root_res, target_res, is_hf_blob)``."""
+    validated = _validate_rel_path(
+        rel, field_name=field_name, require_safetensors=require_safetensors
+    )
+    root_res = root.expanduser().resolve(strict=False)
+    rel_parts = Path(validated).parts
+    candidate = root_res.joinpath(*rel_parts)
+    target_res = candidate.resolve(strict=False)
+    if _is_strictly_within(root_res, target_res):
+        return root_res, target_res, False
+    blobs_res = _hf_snapshot_blobs_dir(root_res)
+    if blobs_res is not None and target_res.parent == blobs_res:
+        # Require a direct single-hop symlink from a non-symlink parent inside the snapshot
+        # straight to a flat, non-symlink entry inside sibling `<repo>/blobs/`.
+        cur = root_res
+        for part in rel_parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Symlinked intermediate directory escapes manifest root for {field_name}: {rel!r}")
+        if not candidate.is_symlink():
+            raise ValueError(f"Path for {field_name} escapes manifest root: {rel!r}")
+        hop_raw = Path(os.readlink(candidate))
+        hop_abs = hop_raw if hop_raw.is_absolute() else (candidate.parent / hop_raw)
+        hop_norm = Path(os.path.normpath(str(hop_abs)))
+        if hop_norm.parent != blobs_res or hop_norm.name != target_res.name or hop_norm.is_symlink():
+            raise ValueError(
+                f"Chained or nested symlink rejected in HF blobs for {field_name}: {rel!r}"
+            )
+        return root_res, target_res, True
+    raise ValueError(f"Path for {field_name} escapes manifest root: {rel!r}")
+
+
 def _ensure_within_root(
     root: Path,
     rel: Any,
@@ -142,13 +210,9 @@ def _ensure_within_root(
     field_name: str = "layer_files",
     require_safetensors: bool = True,
 ) -> Path:
-    validated = _validate_rel_path(
-        rel, field_name=field_name, require_safetensors=require_safetensors
+    _, target_res, _ = _resolve_within_root(
+        root, rel, field_name=field_name, require_safetensors=require_safetensors
     )
-    root_res = root.expanduser().resolve(strict=False)
-    target_res = (root_res / validated).resolve(strict=False)
-    if os.path.commonpath([str(root_res), str(target_res)]) != str(root_res) or target_res == root_res:
-        raise ValueError(f"Path for {field_name} escapes manifest root: {rel!r}")
     return target_res
 
 
@@ -161,7 +225,7 @@ def _validate_codec(
     suffix = f" in {context}" if context else ""
     if not isinstance(codec, str) or not codec.strip():
         raise ValueError(f"Invalid codec {codec!r}{suffix}: expected non-empty string")
-    norm = codec.strip().lower()
+    norm = _CODEC_ALIASES.get(codec.strip().lower(), codec.strip().lower())
     if norm in KILLED_CODECS:
         raise ValueError(
             f"Codec {norm!r} is killed (see dead-ends-registry.md Row 267){suffix}"
@@ -220,22 +284,59 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r} is disallowed")
 
 
+def _open_regular_nofollow_at(
+    base_dir: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    filename: str,
+) -> int:
+    """Pin ``base_dir`` and traverse ``rel_parts`` component-by-component with ``O_NOFOLLOW``."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_fd = -1
+    try:
+        dir_fd = os.open(str(base_dir), dir_flags)
+        for part in rel_parts[:-1]:
+            nxt_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt_fd
+        return os.open(rel_parts[-1], file_flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(f"Symlink rejected for manifest file {filename!r}") from exc
+        raise
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
 def _read_json_object_strict(
     root: Path,
     filename: str,
     *,
     max_bytes: int = _MAX_MANIFEST_BYTES,
+    allow_symlinks: bool = False,
 ) -> dict[str, Any]:
-    """Open and parse a regular, non-symlink JSON object strictly contained inside `root`."""
-    _ensure_within_root(root, filename, field_name=filename, require_safetensors=False)
-    candidate = root / filename
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(str(candidate), flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            raise ValueError(f"Symlink rejected for manifest file {filename!r}") from exc
-        raise
+    """Open and parse a regular JSON object strictly contained inside `root` (or HF sibling `blobs/`)."""
+    if not isinstance(allow_symlinks, bool):
+        raise TypeError(f"allow_symlinks must be a bool, got {type(allow_symlinks).__name__}")
+    root_res, target_res, is_hf_blob = _resolve_within_root(
+        root, filename, field_name=filename, require_safetensors=False
+    )
+    # Resolve once, then pin the resolved ancestor directory and step component-by-component
+    # with O_DIRECTORY | O_NOFOLLOW via dir_fd so neither intermediate directories (including
+    # sibling `blobs/`) nor the target file can be swapped for a symlink before open.
+    # (For `is_hf_blob` / `allow_symlinks=True`, the symlink pointer itself was resolved once above.)
+    if is_hf_blob:
+        base_dir = root_res.parent.parent
+        rel_parts: tuple[str, ...] = ("blobs", target_res.name)
+    elif allow_symlinks:
+        base_dir = root_res
+        rel_parts = target_res.relative_to(root_res).parts
+    else:
+        base_dir = root_res
+        rel_parts = Path(filename).parts
+    fd = _open_regular_nofollow_at(base_dir, rel_parts, filename=filename)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -331,10 +432,11 @@ class ShapeManifestIR:
                 override = hit
                 break
 
-        eff_codec = str(
+        raw_eff = str(
             (override.get("codec") if override and "codec" in override else None)
             or self.default_codec
         ).strip().lower()
+        eff_codec = _CODEC_ALIASES.get(raw_eff, raw_eff)
         spec: dict[str, Any] = {"codec": eff_codec}
 
         if eff_codec in _L5_CODECS:
@@ -379,7 +481,8 @@ class ShapeManifestIR:
 
         if override is not None:
             spec.update(dict(override))
-        spec["codec"] = str(spec.get("codec", eff_codec)).strip().lower()
+        raw_final = str(spec.get("codec", eff_codec)).strip().lower()
+        spec["codec"] = _CODEC_ALIASES.get(raw_final, raw_final)
         return spec
 
     def to_dict(self) -> dict[str, Any]:
@@ -483,9 +586,10 @@ def _parse_shape_v2_file(
     *,
     layers: Sequence[int] | None,
     allow_experimental: bool,
+    allow_symlinks: bool = False,
 ) -> ShapeManifestIR:
     ctx = str(manifest_path.name)
-    raw = _read_json_object_strict(root, ctx)
+    raw = _read_json_object_strict(root, ctx, allow_symlinks=allow_symlinks)
     if "format_version" not in raw:
         raise ValueError(f"Missing required 'format_version' in {ctx}")
     fmt_ver = _validate_int_not_bool(raw["format_version"], "format_version", context=ctx)
@@ -714,8 +818,11 @@ def discover_shape_manifest(
     *,
     layers: Sequence[int] | None = None,
     allow_experimental: bool = False,
+    allow_symlinks: bool = False,
 ) -> ShapeManifestIR:
     """Auto-discover `shape_manifest.json` or legacy `l5`/`xort`/`e8`/`omx_xort` manifests."""
+    if not isinstance(allow_symlinks, bool):
+        raise TypeError(f"allow_symlinks must be a bool, got {type(allow_symlinks).__name__}")
     root = Path(directory).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Manifest directory does not exist: {root}")
@@ -723,12 +830,16 @@ def discover_shape_manifest(
     v2_path = root / SHAPE_MANIFEST_FILENAME
     if os.path.lexists(v2_path):
         return _parse_shape_v2_file(
-            root, v2_path, layers=layers, allow_experimental=allow_experimental
+            root,
+            v2_path,
+            layers=layers,
+            allow_experimental=allow_experimental,
+            allow_symlinks=allow_symlinks,
         )
 
     l5_path = root / "l5_manifest.json"
     if os.path.lexists(l5_path):
-        _read_json_object_strict(root, "l5_manifest.json")
+        _read_json_object_strict(root, "l5_manifest.json", allow_symlinks=allow_symlinks)
         from .l5_io import discover_l5_layer_files
 
         l5 = discover_l5_layer_files(root, layers=layers)
@@ -778,7 +889,7 @@ def discover_shape_manifest(
 
     xort_path = root / "xort_manifest.json"
     if os.path.lexists(xort_path):
-        _read_json_object_strict(root, "xort_manifest.json")
+        _read_json_object_strict(root, "xort_manifest.json", allow_symlinks=allow_symlinks)
         from .xort_io import discover_xort_layer_files
 
         xm = discover_xort_layer_files(root, layers=layers)
@@ -840,7 +951,7 @@ def discover_shape_manifest(
 
     e8_path = root / "e8_manifest.json"
     if os.path.lexists(e8_path):
-        _read_json_object_strict(root, "e8_manifest.json")
+        _read_json_object_strict(root, "e8_manifest.json", allow_symlinks=allow_symlinks)
         from .e8_lattice import discover_e8_layer_files
 
         em = discover_e8_layer_files(root, layers=layers)
@@ -876,7 +987,7 @@ def discover_shape_manifest(
 
     cfg_path = root / "config.json"
     if os.path.lexists(cfg_path):
-        raw_cfg = _read_json_object_strict(root, "config.json")
+        raw_cfg = _read_json_object_strict(root, "config.json", allow_symlinks=allow_symlinks)
         tc = raw_cfg.get("text_config")
         tc_map = tc if isinstance(tc, Mapping) else raw_cfg
         omx_raw = raw_cfg.get("omx_xort") if "omx_xort" in raw_cfg else tc_map.get("omx_xort")
@@ -1024,7 +1135,8 @@ def load_shape_projection(
 ) -> Any:
     """Thin projection loader delegating to `l5_io`, `xort_io`, `e8_lattice`, or MLX `nn` linears."""
     spec = manifest.resolve_projection_spec(key_prefix)
-    codec = str(kwargs.pop("codec", spec.get("codec", manifest.default_codec))).strip().lower()
+    raw_codec = str(kwargs.pop("codec", spec.get("codec", manifest.default_codec))).strip().lower()
+    codec = _CODEC_ALIASES.get(raw_codec, raw_codec)
     if codec in KILLED_CODECS:
         raise ValueError(
             f"Codec {codec!r} is killed (see dead-ends-registry.md Row 267) for {key_prefix!r}"
@@ -1188,7 +1300,12 @@ def load_shape_layer_files(
     *,
     layers: Sequence[int] | None = None,
 ) -> dict[int, Path]:
-    """Return validated, resolved layer safetensors paths strictly inside `manifest.root`."""
+    """Return validated, resolved layer safetensors paths strictly inside `manifest.root`.
+
+    For Hugging Face cache snapshots (``<repo>/snapshots/<rev>``), resolved paths live as flat
+    files in the sibling non-symlink ``<repo>/blobs/`` directory and typically omit the
+    ``.safetensors`` suffix; callers passing them to ``mx.load`` must pass ``format="safetensors"``.
+    """
     want = (
         None
         if layers is None
