@@ -2175,6 +2175,9 @@ def _encode_omx_proj_from_reader(
 
 _BITWOVEN_AUX_KEYS: frozenset[str] = frozenset({"aux_lm_head_hi4", "aux_lm_head_lo4"})
 _DEFAULT_TRUNK_OPTIONS_BPW: tuple[float, ...] = (4.5, 6.5, 8.5)
+# Final-readout hyper-connection mixer stays pinned even when `allow_low_bit_mhc=True`;
+# per-layer `{attn,mlp}_hyper_connection.input_mix_weight_{down,up}` stems are pinned via
+# `classify_protected_trunk_tensor(..., mhc_pin=not allow_low_bit_mhc)` (`fs-sv1g` Part A).
 _DEFAULT_EXTRA_PINNED_TRUNK: tuple[str, ...] = (
     "hyper_connection_mixer.input_mix_weight_down",
     "hyper_connection_mixer.input_mix_weight_up",
@@ -2650,6 +2653,7 @@ def _plan_protected_trunk_compression(
     norm_trunk_opts: Sequence[float],
     extra_pinned_canon: frozenset[str],
     allow_lossy_trunk_repack: bool,
+    allow_low_bit_mhc: bool = False,
     has_bf16_source: bool,
     base_is_quantized: bool,
     base_is_bit_exact_q4_g64: bool,
@@ -2727,7 +2731,9 @@ def _plan_protected_trunk_compression(
         canon_stem = _canonical_omx_key(raw_stem)
         src_info = _inspect_trunk_stem_spec(config, raw_stem, canon_stem, flds)
         n_out, k_in = int(src_info["shape"][0]), int(src_info["shape"][1])
-        cat = classify_protected_trunk_tensor(canon_stem, shape=(n_out, k_in))
+        cat = classify_protected_trunk_tensor(
+            canon_stem, shape=(n_out, k_in), mhc_pin=not allow_low_bit_mhc
+        )
         if is_router and cat is None:
             cat = "router"
         is_extra_pin = canon_stem in extra_pinned_canon
@@ -2746,9 +2752,15 @@ def _plan_protected_trunk_compression(
             req_b, req_gs = explicit_spec
             if is_pinned:
                 if req_b < int(src_info["bits"]):
+                    hint = (
+                        "; pass allow_low_bit_mhc=True strictly for ablation runs."
+                        if cat == "mhc"
+                        else ""
+                    )
                     raise ValueError(
                         f"Refusing to downgrade protected trunk stem {raw_stem!r} "
                         f"(category={cat or 'extra_pinned'}) from {src_info['bits']}-bit to {req_b}-bit"
+                        f"{hint}"
                     )
                 if req_b > int(src_info["bits"]) or (
                     src_info["is_quantized"] and req_gs != src_info["group_size"]
@@ -2797,7 +2809,10 @@ def _plan_protected_trunk_compression(
     unknown_plan = sorted(set(norm_trunk_plan) - seen_plan_keys)
     if unknown_plan:
         for uk in unknown_plan:
-            if uk in extra_pinned_canon or classify_protected_trunk_tensor(uk) is not None:
+            if (
+                uk in extra_pinned_canon
+                or classify_protected_trunk_tensor(uk, mhc_pin=not allow_low_bit_mhc) is not None
+            ):
                 raise ValueError(
                     f"Refusing to modify protected trunk stem {uk!r} (not found as an eligible 2D stem)"
                 )
@@ -2959,6 +2974,7 @@ def _plan_protected_trunk_compression(
                 dense_collinearity_warn=False,
                 expert_source_format=src_fmt,
                 allow_lossy_cold_repack=allow_lossy_cold_repack,
+                mhc_pin=not allow_low_bit_mhc,
             )
             solved_bpw = rushton_res["trunk_bpw"]
             for rec, _vbpws, _bmap in free_recs:
@@ -3144,6 +3160,7 @@ def pack_omx_xort_checkpoint(
     trunk_options_bpw: Sequence[float] = _DEFAULT_TRUNK_OPTIONS_BPW,
     extra_pinned_trunk: Sequence[str] = _DEFAULT_EXTRA_PINNED_TRUNK,
     allow_lossy_trunk_repack: bool = False,
+    allow_low_bit_mhc: bool = False,
 ) -> PackOmxReport:
     """Stream-pack a Qwen4 checkpoint into `omx_xort_v1` (`oMX-Q4X2`, `oMX-XORT32`, or uniform `xort`).
 
@@ -3184,6 +3201,7 @@ def pack_omx_xort_checkpoint(
         ("mmap_embeddings_default", mmap_embeddings_default),
         ("use_rushton_trunk", use_rushton_trunk),
         ("allow_lossy_trunk_repack", allow_lossy_trunk_repack),
+        ("allow_low_bit_mhc", allow_low_bit_mhc),
     ):
         if not isinstance(bval, bool):
             raise ValueError(f"{bname} must be a bool, got {type(bval).__name__}")
@@ -3298,6 +3316,7 @@ def pack_omx_xort_checkpoint(
             norm_trunk_opts=norm_trunk_opts,
             extra_pinned_canon=extra_pinned_canon,
             allow_lossy_trunk_repack=bool(allow_lossy_trunk_repack),
+            allow_low_bit_mhc=bool(allow_low_bit_mhc),
         )
 
 
@@ -3353,6 +3372,7 @@ def _pack_omx_xort_checkpoint_guarded(
     norm_trunk_opts: tuple[float, ...],
     extra_pinned_canon: frozenset[str],
     allow_lossy_trunk_repack: bool,
+    allow_low_bit_mhc: bool,
 ) -> PackOmxReport:
     import mlx.core as mx
     from .model import Qwen4Config
@@ -3736,6 +3756,7 @@ def _pack_omx_xort_checkpoint_guarded(
                 norm_trunk_opts=norm_trunk_opts,
                 extra_pinned_canon=extra_pinned_canon,
                 allow_lossy_trunk_repack=allow_lossy_trunk_repack,
+                allow_low_bit_mhc=allow_low_bit_mhc,
                 has_bf16_source=has_bf16_source,
                 base_is_quantized=base_is_quantized,
                 base_is_bit_exact_q4_g64=base_is_bit_exact_q4_g64,
@@ -3785,6 +3806,7 @@ def _pack_omx_xort_checkpoint_guarded(
             for k, v in sorted(norm_trunk_plan.items())
         },
         "allow_lossy_trunk_repack": bool(allow_lossy_trunk_repack),
+        "allow_low_bit_mhc": bool(allow_low_bit_mhc),
     }
 
     plan_targets_json, plan_targets_sha = _compute_trunk_plan_digest(trunk_targets)
