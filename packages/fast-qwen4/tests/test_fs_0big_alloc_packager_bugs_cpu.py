@@ -7,6 +7,7 @@ from dataclasses import asdict
 import json
 import math
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -28,6 +29,7 @@ from fast_qwen4.rolling import _resolve_slc_b_star
 import fast_shared.mixed_bit_calibrator as mbc
 from fast_shared.mixed_bit_calibrator import allocate_joint_trunk_moe_rushton
 from fast_shared.safetensors_stream import (
+    PackResumeMismatchError,
     TensorLocation,
     _inspect_runtime_entry,
     array_to_raw_tensor,
@@ -37,6 +39,7 @@ from fast_shared.safetensors_stream import (
 from fast_shared.shape_manifest import (
     SHAPE_MANIFEST_FILENAME,
     ShapeManifestIR,
+    _hf_snapshot_blobs_dir,
     discover_shape_manifest,
     load_shape_layer_files,
     load_shape_projection,
@@ -811,4 +814,553 @@ def test_packager_trunk_planner_lambda_base_distortions_solver_and_joint_moe_wir
     assert rep.trunk_requantized_stems == 3
     man = json.loads((out / "pack_manifest.json").read_text(encoding="utf-8"))
     assert man["pack_options"]["trunk_solver"] == "rco"
-    assert man["pack_options"]["trunk_budget_regime"] == "decode_read"
+    # Omitted for trunk-only pack_omx_xort_checkpoint to preserve pre-Lane-M resume compat.
+    assert "trunk_budget_regime" not in man["pack_options"]
+
+    # trunk_solver is omitted from pack_options when use_rushton_trunk=False.
+    out_norush = tmp_path / "out_norush"
+    pack_omx_xort_checkpoint(
+        base,
+        out_norush,
+        hot_format="affine_q4_g64",
+        n_hot=2,
+        use_rushton_trunk=False,
+        trunk_solver="rco",
+        device="cpu",
+    )
+    man_norush = json.loads((out_norush / "pack_manifest.json").read_text(encoding="utf-8"))
+    assert "trunk_solver" not in man_norush["pack_options"]
+    assert "trunk_budget_regime" not in man_norush["pack_options"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Blind-review regression coverage (P1-1..P1-2, P2-3..P2-9)
+# ---------------------------------------------------------------------------
+
+
+def _build_q8_stem_locations(tmp_path: Path, num_layers: int) -> tuple[dict[str, TensorLocation], dict[int, list[str]]]:
+    shard = tmp_path / "dummy.safetensors"
+    locations: dict[str, TensorLocation] = {}
+    layer_non_expert: dict[int, list[str]] = {}
+    pfx = "language_model.model."
+    for li in range(num_layers):
+        stem = f"{pfx}layers.{li}.linear_attn.out_proj"
+        locations[f"{stem}.weight"] = TensorLocation(shard, f"{stem}.weight", "U32", (128, 32), 0, 128 * 32 * 4)
+        locations[f"{stem}.scales"] = TensorLocation(shard, f"{stem}.scales", "BF16", (128, 2), 0, 128 * 2 * 2)
+        locations[f"{stem}.biases"] = TensorLocation(shard, f"{stem}.biases", "BF16", (128, 2), 0, 128 * 2 * 2)
+        layer_non_expert[li] = [f"{stem}.weight", f"{stem}.scales", f"{stem}.biases"]
+    return locations, layer_non_expert
+
+
+def test_p1_resume_guards_changed_trunk_overrides_and_pre_lane_m_compat(tmp_path: Path) -> None:
+    cfg = _mini_qwen4_cfg(num_layers=3, num_experts=2, top_k=1)
+    base = tmp_path / "base_res"
+    _write_mini_qwen4_ckpt(base, cfg, seed=41)
+
+    r45 = pack_omx_xort_checkpoint(
+        base, tmp_path / "r45", hot_format="affine_q4_g64", n_hot=2, use_rushton_trunk=True, trunk_target_bpw=4.5, device="cpu"
+    )
+    r85 = pack_omx_xort_checkpoint(
+        base, tmp_path / "r85", hot_format="affine_q4_g64", n_hot=2, use_rushton_trunk=True, trunk_target_bpw=8.5, device="cpu"
+    )
+    assert r45.trunk_bytes is not None and r85.trunk_bytes is not None
+    mid_b = r45.trunk_bytes + (r85.trunk_bytes - r45.trunk_bytes) // 2
+
+    l1_stem = "layers.1.linear_attn.out_proj"
+    l2_stem = "layers.2.linear_attn.out_proj"
+    out = tmp_path / "out_res"
+    pack_omx_xort_checkpoint(
+        base,
+        out,
+        hot_format="affine_q4_g64",
+        n_hot=2,
+        use_rushton_trunk=True,
+        trunk_budget_bytes=mid_b,
+        budget_regime="decode_read",
+        trunk_lambda_base={l1_stem: 1e6, l2_stem: 1.0},
+        device="cpu",
+    )
+    saved_man = json.loads((out / "pack_manifest.json").read_text(encoding="utf-8"))
+    saved_sha = saved_man["extra"]["trunk_plan_sha256"]
+    assert "trunk_budget_regime" not in saved_man["pack_options"]
+
+    # Bare resume=True (and pre-Lane-M manifest without trunk_budget_regime) succeeds and keeps saved plan.
+    pack_omx_xort_checkpoint(
+        base,
+        out,
+        hot_format="affine_q4_g64",
+        n_hot=2,
+        use_rushton_trunk=True,
+        trunk_budget_bytes=mid_b,
+        budget_regime="decode_read",
+        resume=True,
+        device="cpu",
+    )
+    assert json.loads((out / "pack_manifest.json").read_text(encoding="utf-8"))["extra"]["trunk_plan_sha256"] == saved_sha
+
+    # Matching trunk_lambda_base succeeds on resume.
+    pack_omx_xort_checkpoint(
+        base,
+        out,
+        hot_format="affine_q4_g64",
+        n_hot=2,
+        use_rushton_trunk=True,
+        trunk_budget_bytes=mid_b,
+        budget_regime="decode_read",
+        trunk_lambda_base={l1_stem: 1e6, l2_stem: 1.0},
+        resume=True,
+        device="cpu",
+    )
+
+    # Changed trunk_lambda_base raises PackResumeMismatchError naming trunk_lambda_base/trunk_distortions.
+    with pytest.raises(PackResumeMismatchError, match="trunk_lambda_base/trunk_distortions"):
+        pack_omx_xort_checkpoint(
+            base,
+            out,
+            hot_format="affine_q4_g64",
+            n_hot=2,
+            use_rushton_trunk=True,
+            trunk_budget_bytes=mid_b,
+            budget_regime="decode_read",
+            trunk_lambda_base={l1_stem: 1.0, l2_stem: 1e6},
+            resume=True,
+            device="cpu",
+        )
+
+    # Changed trunk_distortions raises PackResumeMismatchError.
+    with pytest.raises(PackResumeMismatchError, match="trunk_lambda_base/trunk_distortions"):
+        pack_omx_xort_checkpoint(
+            base,
+            out,
+            hot_format="affine_q4_g64",
+            n_hot=2,
+            use_rushton_trunk=True,
+            trunk_budget_bytes=mid_b,
+            budget_regime="decode_read",
+            trunk_distortions={l2_stem: {4.5: 1e6, 6.5: 1e5, 8.5: 0.0}},
+            resume=True,
+            device="cpu",
+        )
+
+
+def test_p1_subset_trunk_distortions_and_p2_planner_validations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fast_qwen4.packager as pkg_mod
+
+    cfg = Qwen4Config(
+        num_hidden_layers=3,
+        num_experts=4,
+        num_experts_per_tok=2,
+        quantization={"group_size": 64, "bits": 8, "mode": "affine"},
+    )
+    locations, layer_non_expert = _build_q8_stem_locations(tmp_path, 3)
+    pfx = "language_model.model."
+    common: dict[str, Any] = dict(
+        config=cfg,
+        locations=locations,
+        layer_non_expert=layer_non_expert,
+        router_by_layer={},
+        aux_keys=[],
+        num_layers=3,
+        norm_trunk_plan={},
+        use_rushton_trunk=True,
+        trunk_target_bpw=None,
+        trunk_budget_bytes=None,
+        norm_trunk_opts=(4.5, 6.5, 8.5),
+        extra_pinned_canon=frozenset(_DEFAULT_EXTRA_PINNED_TRUNK),
+        allow_lossy_trunk_repack=False,
+        has_bf16_source=True,
+        base_is_quantized=True,
+        base_is_bit_exact_q4_g64=False,
+        allow_lossy_cold_repack=False,
+        scale_dtype="bfloat16",
+        kl_frozen_layer=np.array([1.0, 1.0, 1.0], dtype=np.float64),
+    )
+
+    # P1-2: Subset trunk_distortions ({8.5} only on L2) + trunk_target_bpw=4.5 stays feasible and keeps L2 at Q8.
+    targets, _, _, _ = _plan_protected_trunk_compression(
+        **{**common, "trunk_target_bpw": 4.5},
+        trunk_distortions={"layers.2.linear_attn.out_proj": {8.5: 0.01}},
+    )
+    assert targets[f"{pfx}layers.1.linear_attn.out_proj"] == (4, 64)
+    assert f"{pfx}layers.2.linear_attn.out_proj" not in targets
+
+    # Empty matched_dist raises ValueError.
+    with pytest.raises(ValueError, match="no entries matching valid candidate bpw"):
+        _plan_protected_trunk_compression(
+            **{**common, "trunk_target_bpw": 4.5},
+            trunk_distortions={"layers.2.linear_attn.out_proj": {5.5: 0.2}},
+        )
+
+    # Conflicting BPW keys within 1e-12 and 1e-9 candidate collapse raise ValueError.
+    with pytest.raises(ValueError, match="Conflicting trunk_distortions"):
+        _plan_protected_trunk_compression(
+            **common,
+            trunk_distortions={"layers.2.linear_attn.out_proj": {4.5: 0.1, 4.5 + 1e-13: 0.2}},
+        )
+    with pytest.raises(ValueError, match="Conflicting trunk_distortions"):
+        _plan_protected_trunk_compression(
+            **common,
+            trunk_distortions={"layers.2.linear_attn.out_proj": {4.5: 0.1, 4.5 + 1e-10: 0.2}},
+        )
+
+    # Duplicate canonical stems agreeing within isclose succeed; differing values raise.
+    _plan_protected_trunk_compression(
+        **common,
+        trunk_distortions={
+            f"{pfx}layers.2.linear_attn.out_proj": {4.5: 0.1 + 0.2, 8.5: 0.01},
+            "layers.2.linear_attn.out_proj": {4.5 + 1e-15: 0.3, 8.5: 0.01},
+        },
+    )
+    with pytest.raises(ValueError, match="Conflicting trunk_distortions"):
+        _plan_protected_trunk_compression(
+            **common,
+            trunk_distortions={
+                f"{pfx}layers.2.linear_attn.out_proj": {4.5: 0.3, 8.5: 0.01},
+                "layers.2.linear_attn.out_proj": {4.5: 0.4, 8.5: 0.01},
+            },
+        )
+
+    # Complex values rejected with ValueError.
+    with pytest.raises(ValueError, match="finite numeric"):
+        _plan_protected_trunk_compression(**common, trunk_lambda_base={"layers.1.linear_attn.out_proj": np.complex128(1.0)})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="finite numeric"):
+        _plan_protected_trunk_compression(**common, trunk_distortions={"layers.1.linear_attn.out_proj": {np.complex128(4.5): 0.1}})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="finite numeric"):
+        _plan_protected_trunk_compression(**common, trunk_distortions={"layers.1.linear_attn.out_proj": {4.5: np.complex128(0.1)}})  # type: ignore[dict-item]
+
+    # P2-3: expert_params=True & joint_uma_budget_bytes="invalid" caught even when num_layers=1 (no free_recs) or use_rushton_trunk=False.
+    locs_1, lne_1 = _build_q8_stem_locations(tmp_path, 1)
+    cfg_1 = Qwen4Config(num_hidden_layers=1, num_experts=4, num_experts_per_tok=2, quantization={"group_size": 64, "bits": 8, "mode": "affine"})
+    common_1 = {**common, "config": cfg_1, "locations": locs_1, "layer_non_expert": lne_1, "num_layers": 1, "kl_frozen_layer": None}
+    pi_1 = np.full((1, 4), 10.0)
+    with pytest.raises(ValueError, match="expert_params"):
+        _plan_protected_trunk_compression(**common_1, pi_counts_or_probs=pi_1, expert_distortion=np.ones((1, 4)), expert_params=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="joint_uma_budget_bytes"):
+        _plan_protected_trunk_compression(**common_1, pi_counts_or_probs=pi_1, expert_distortion=np.ones((1, 4)), joint_uma_budget_bytes="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not both"):
+        _plan_protected_trunk_compression(**{**common_1, "use_rushton_trunk": False, "trunk_budget_bytes": 100_000}, pi_counts_or_probs=pi_1, joint_uma_budget_bytes=200_000)
+
+    # expert_hot_bpw / expert_cold_bpw are forwarded uncoerced so allocator rejects bool/str.
+    with pytest.raises(TypeError, match="expert_hot_bpw"):
+        _plan_protected_trunk_compression(
+            **common,
+            pi_counts_or_probs=np.full((3, 4), 10.0),
+            expert_distortion=np.ones((3, 4)),
+            expert_hot_bpw=True,  # type: ignore[arg-type]
+        )
+
+    # n_moe_l > max_trunk_layer + 1 succeeds with matching coupling length.
+    locs_2, lne_2 = _build_q8_stem_locations(tmp_path, 2)
+    cfg_2 = Qwen4Config(num_hidden_layers=2, num_experts=4, num_experts_per_tok=2, quantization={"group_size": 64, "bits": 8, "mode": "affine"})
+    seen_coupling_shape: list[tuple[int, ...]] = []
+    orig_alloc = mbc.allocate_joint_trunk_moe_rushton
+
+    def _spy(blocks: Any, **kw: Any) -> dict[str, Any]:
+        seen_coupling_shape.append(tuple(kw["moe_coupling"].shape))
+        return orig_alloc(blocks, **kw)
+
+    monkeypatch.setattr(mbc, "allocate_joint_trunk_moe_rushton", _spy)
+    _plan_protected_trunk_compression(
+        **{**common, "config": cfg_2, "locations": locs_2, "layer_non_expert": lne_2, "num_layers": 2, "kl_frozen_layer": None},
+        pi_counts_or_probs=np.full((5, 4), 10.0),
+        expert_distortion=np.ones((5, 4)),
+        expert_params=0,
+    )
+    assert seen_coupling_shape == [(5,)]
+
+    # Eager validation in pack_omx_xort_checkpoint fires BEFORE calibration/checkpoint scan.
+    stub_src = tmp_path / "stub_src"
+    stub_src.mkdir()
+    (stub_src / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(pkg_mod, "calibrate_qwen4_mixed_bit", lambda *a, **kw: pytest.fail("should fail before calibrate"))
+    with pytest.raises(ValueError, match="budget_regime"):
+        pack_omx_xort_checkpoint(stub_src, tmp_path / "o1", n_hot=1, budget_regime="bogus", run_calibration=True)
+    with pytest.raises(ValueError, match="trunk_lambda_base"):
+        pack_omx_xort_checkpoint(stub_src, tmp_path / "o2", n_hot=1, trunk_lambda_base={"x": -1.0}, run_calibration=True)
+    with pytest.raises(ValueError, match="trunk_distortions"):
+        pack_omx_xort_checkpoint(stub_src, tmp_path / "o3", n_hot=1, trunk_distortions={"x": {0.0: 0.1}}, run_calibration=True)
+
+
+def test_p2_rushton_extreme_row_scaling_and_rco_decode_read() -> None:
+    trunk = [{"name": "layers.1.linear_attn.out_proj.weight", "layer": 0, "n_params": 8000, "lambda_base": 0.0}]
+    # 1e308 overflow row + 1e-320 subnormal row alongside >1 row + huge-ratio water-fill row.
+    pi_ext = np.array(
+        [
+            [1e308, 1e308, 1e308, 1e308],
+            [1e-320, 1e-320, 1e-320, 1e-320],
+            [1.0, 1e-320, 1e-320, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    res_ext = allocate_joint_trunk_moe_rushton(
+        trunk,
+        pi_counts_or_probs=pi_ext,
+        kl_frozen_moe=np.ones(3),
+        expert_distortion=np.ones((3, 4)),
+        expert_params=8000,
+        expert_hot_bpw=2.25,
+        expert_cold_bpw=2.25,
+        top_k=2,
+        uma_budget_bytes=4000 + 12 * 2250,
+        trunk_options_bpw=(4.0,),
+    )
+    # Row 0: [0.5]*4 (B=2 -> 3.0), Row 1: [0.5]*4 (B=2 -> 3.0), Row 2: [1.0, 0.5, 0.5, 0.0] (B=2 -> 2.5).
+    assert math.isclose(res_ext["active_bytes_by_b"][1] - 4000.0, 6.0 * 2250.0, rel_tol=1e-12)
+    assert math.isclose(res_ext["active_bytes_by_b"][2] - 4000.0, 8.5 * 2250.0, rel_tol=1e-12)
+
+    # budget_regime="decode_read" with solver="rco" and lambda_t > 0.
+    pi = np.array([[1000.0, 10.0]], dtype=np.float64)
+    exp_d = np.array([[1.0, 10.0]], dtype=np.float64)
+    budget_1 = 4000 + 2 * 2250 + 1000
+    res_rco_store = allocate_joint_trunk_moe_rushton(
+        trunk,
+        pi_counts_or_probs=pi,
+        kl_frozen_moe=np.array([2.0]),
+        expert_distortion=exp_d,
+        expert_params=8000,
+        expert_hot_bpw=3.25,
+        expert_cold_bpw=2.25,
+        uma_budget_bytes=budget_1,
+        lambda_t=1e-9,
+        budget_regime="storage",
+        solver="rco",
+        trunk_options_bpw=(4.0,),
+    )
+    res_rco_read = allocate_joint_trunk_moe_rushton(
+        trunk,
+        pi_counts_or_probs=pi,
+        kl_frozen_moe=np.array([2.0]),
+        expert_distortion=exp_d,
+        expert_params=8000,
+        expert_hot_bpw=3.25,
+        expert_cold_bpw=2.25,
+        uma_budget_bytes=budget_1,
+        lambda_t=1e-9,
+        budget_regime="decode_read",
+        solver="rco",
+        trunk_options_bpw=(4.0,),
+    )
+    assert res_rco_store["moe_allocation"]["hot_mask"].tolist() == [[True, False]]
+    assert res_rco_read["moe_allocation"]["hot_mask"].tolist() == [[False, True]]
+    assert res_rco_read["budget_regime"] == "decode_read"
+
+
+def test_p2_stream_attrdict_descriptor_and_user_module_subclass() -> None:
+    class _AttrDict(dict):
+        def __getattr__(self, key: str) -> Any:
+            try:
+                return self[key]
+            except KeyError as exc:
+                raise AttributeError(key) from exc
+
+    desc = _AttrDict(shape=[4, 8], dtype="F32", sha256="dead", weight="not-a-tensor")
+    assert hasattr(desc, "weight")
+    assert _inspect_runtime_entry("layers.0.w", desc) == ((4, 8), "F32", None, "dead")
+
+    # User-defined mlx.nn.Module subclass outside `mlx.*` still unwraps `.weight`.
+    class _UserLinear(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = mx.zeros((2, 4), dtype=mx.float32)
+
+    mod = _UserLinear()
+    assert not type(mod).__module__.startswith("mlx.")
+    sh, dt, obj, sha = _inspect_runtime_entry("layers.0.w", mod)
+    assert sh == (2, 4) and dt is None and obj is mod.weight and sha is None
+
+
+def test_p2_shape_manifest_mx_load_nested_chained_blobs_and_uppercase_alias(tmp_path: Path) -> None:
+    # Reject filesystem root as repo_root (`/snapshots/rev`).
+    assert _hf_snapshot_blobs_dir(Path("/snapshots/rev")) is None
+
+    repo = tmp_path / "models--org--demo2"
+    blobs = repo / "blobs"
+    snap = repo / "snapshots" / "rev0"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+
+    blob_file = blobs / "ff00aa11"
+    tmp_st = blobs / "ff00aa11.safetensors"
+    arr = mx.arange(16, dtype=mx.uint32)
+    mx.save_safetensors(str(tmp_st), {"w": arr})
+    tmp_st.rename(blob_file)
+
+    man_blob = blobs / "00112233"
+    man_blob.write_text(
+        json.dumps(
+            {
+                "format_version": 2,
+                "default_codec": "XORT2_G128",
+                "layer_files": {"0": "layer_00.safetensors"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (snap / "layer_00.safetensors").symlink_to(Path("../../blobs/ff00aa11"))
+    (snap / SHAPE_MANIFEST_FILENAME).symlink_to(Path("../../blobs/00112233"))
+
+    ir = discover_shape_manifest(snap)
+    assert ir.default_codec == "xort_g128"
+    files = load_shape_layer_files(ir)
+    loaded_tensors = mx.load(str(files[0]), format="safetensors")
+    assert mx.array_equal(loaded_tensors["w"], arr).item()
+
+    # Nested subdir inside blobs/ rejected.
+    nested = blobs / "sub"
+    nested.mkdir()
+    (nested / "obj").write_text('{"format_version": 2}', encoding="utf-8")
+    (snap / SHAPE_MANIFEST_FILENAME).unlink()
+    (snap / SHAPE_MANIFEST_FILENAME).symlink_to(Path("../../blobs/sub/obj"))
+    with pytest.raises(ValueError, match="escapes manifest root"):
+        discover_shape_manifest(snap, allow_symlinks=True)
+
+    # Chained symlink inside blobs/ rejected.
+    (blobs / "chain").symlink_to("00112233")
+    (snap / SHAPE_MANIFEST_FILENAME).unlink()
+    (snap / SHAPE_MANIFEST_FILENAME).symlink_to(Path("../../blobs/chain"))
+    with pytest.raises(ValueError, match="Chained or nested symlink"):
+        discover_shape_manifest(snap, allow_symlinks=True)
+
+    # Symlinked intermediate subdir inside snapshot rejected.
+    (snap / "sub").symlink_to(Path("../../blobs"))
+    (snap / SHAPE_MANIFEST_FILENAME).unlink()
+    man_blob2 = blobs / "44556677"
+    man_blob2.write_text(
+        json.dumps({"format_version": 2, "layer_files": {"0": "sub/ff00aa11.safetensors"}}),
+        encoding="utf-8",
+    )
+    (snap / SHAPE_MANIFEST_FILENAME).symlink_to(Path("../../blobs/44556677"))
+    (blobs / "ff00aa11.safetensors").write_bytes(blob_file.read_bytes())
+    with pytest.raises(ValueError, match="escapes manifest root"):
+        discover_shape_manifest(snap, allow_symlinks=True)
+
+
+def test_p2_rolling_cold_format_none_hot_and_ndarray_n_hot(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fast_shared.roofline as roofline_mod
+
+    seen_eb: list[float] = []
+    orig_fn = roofline_mod.compute_moe_slc_crossover
+
+    def _spy(**kw: Any) -> dict[str, Any]:
+        seen_eb.append(float(kw["expert_bytes"]))
+        return orig_fn(**kw)
+
+    monkeypatch.setattr(roofline_mod, "compute_moe_slc_crossover", _spy)
+    expert_params = 3 * 2048 * 512
+
+    def _m(omx: Any) -> Any:
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                num_experts=256,
+                num_experts_per_tok=8,
+                hidden_size=2048,
+                moe_intermediate_size=512,
+                omx_xort=omx,
+            )
+        )
+
+    for hf in ("none", None, "", "uniform"):
+        seen_eb.clear()
+        _resolve_slc_b_star(_m({"cold_format": "xort3_g128", "hot_format": hf, "n_hot_per_layer": [0] * 40}), slc_mib=24)
+        assert math.isclose(seen_eb[-1] * 8.0 / expert_params, 3.25, rel_tol=1e-12)
+
+    seen_eb.clear()
+    _resolve_slc_b_star(
+        _m({"hot_format": "affine_q4_g64", "n_hot_per_layer": np.array([112] * 40, dtype=np.int32)}),
+        slc_mib=24,
+    )
+    assert 4.05 <= seen_eb[-1] * 8.0 / expert_params <= 4.25
+
+
+def test_p2_calibrate_corrupt_tokenizer_thread_isolation_and_real_nn_module_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fast_qwen4._checkpoint as ckpt_mod
+    import fast_qwen4.packager as pkg_mod
+    import fast_qwen4.tokenizer as tok_mod
+
+    cfg = _mini_qwen4_cfg(num_layers=1, num_experts=4, top_k=2)
+    src = tmp_path / "src_real"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps(asdict(cfg)), encoding="utf-8")
+    (src / "tiktoken.model").write_bytes(b"corrupt")
+    (src / "tokenizer_config.json").write_text("{not-json", encoding="utf-8")
+
+    # Strict validation of fp32_router and max_seq_len.
+    with pytest.raises(ValueError, match="fp32_router must be a bool"):
+        calibrate_qwen4_mixed_bit(src, token_sequences=[[1, 2]], fp32_router=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_seq_len must be a positive int"):
+        calibrate_qwen4_mixed_bit(src, token_sequences=[[1, 2]], max_seq_len=0)
+
+    # Empty token_sequences fails BEFORE touching Qwen4Tokenizer.
+    monkeypatch.setattr(tok_mod, "Qwen4Tokenizer", lambda *a, **kw: pytest.fail("tokenizer should not be loaded"))
+    with pytest.raises(ValueError, match="non-empty"):
+        calibrate_qwen4_mixed_bit(src, token_sequences=[[]])
+    monkeypatch.undo()
+
+    # Real mlx.nn.Module subclass + concurrent unrelated thread calling decode_kernels.moe_route_fp32.
+    class _RealMlp(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(4, 4, bias=False)
+
+        def route(self, x: mx.array, *, exact: bool = False) -> tuple[mx.array, mx.array]:
+            idx = mx.array([[0, 1], [0, 1]], dtype=mx.int32)
+            sc = mx.full((2, 2), 0.5, dtype=mx.bfloat16)
+            return idx, sc
+
+    def _fake_kernel(logits: mx.array, x: mx.array, sg: Any) -> tuple[mx.array, mx.array, mx.array]:
+        return mx.array([[2, 3], [2, 3]], dtype=mx.int32), mx.full((2, 2), 0.5, dtype=mx.bfloat16), mx.zeros((2, 1), dtype=mx.bfloat16)
+
+    monkeypatch.setattr(decode_kernels, "moe_route_fp32", _fake_kernel)
+    mlp = _RealMlp()
+    assert "route" not in mlp.__dict__ and "route" not in mlp.keys()
+
+    class _Model:
+        def __init__(self, boom: bool = False) -> None:
+            self.layers = [SimpleNamespace(mlp=mlp)]
+            self._boom = boom
+
+        def forward_hidden(self, tok_mx: mx.array) -> mx.array:
+            # Unrelated thread calls moe_route_fp32 while calibration hook is installed; must be ignored.
+            bg_err: list[BaseException] = []
+
+            def _bg() -> None:
+                try:
+                    decode_kernels.moe_route_fp32(tok_mx, tok_mx, None)
+                except BaseException as exc:
+                    bg_err.append(exc)
+
+            t = threading.Thread(target=_bg)
+            t.start()
+            t.join()
+            assert not bg_err
+            if self._boom:
+                raise RuntimeError("boom")
+            self.layers[0].mlp.route(tok_mx)
+            return tok_mx
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(ckpt_mod, "load_qwen4_model", lambda *a, **kw: _Model(boom=False))
+    monkeypatch.setattr(pkg_mod, "compute_expert_distortion_from_shards", lambda *a, **kw: np.ones((1, 4)))
+
+    with pytest.warns(UserWarning, match="Failed to load Qwen4Tokenizer"):
+        cal = calibrate_qwen4_mixed_bit(src, token_sequences=[[1, 2]], device="cpu")
+    # Background thread's (2, 3) was ignored; only main thread's (0, 1) x 2 tokens counted.
+    assert cal.traffic_counts[0].tolist() == [2.0, 2.0, 0.0, 0.0]
+    assert cal.rtaq_scores is None
+    assert "route" not in mlp.__dict__ and "route" not in mlp.keys()
+    assert mlp.route.__func__ is _RealMlp.route
+    assert decode_kernels.moe_route_fp32 is _fake_kernel
+
+    # Also verify restoration on exception (suppress corrupt-tokenizer warning cleanly).
+    monkeypatch.setattr(ckpt_mod, "load_qwen4_model", lambda *a, **kw: _Model(boom=True))
+    with pytest.warns(UserWarning, match="Failed to load Qwen4Tokenizer"), pytest.raises(RuntimeError, match="boom"):
+        calibrate_qwen4_mixed_bit(src, token_sequences=[[1, 2]], device="cpu")
+    assert "route" not in mlp.__dict__ and "route" not in mlp.keys()
+    assert mlp.route.__func__ is _RealMlp.route
+    assert decode_kernels.moe_route_fp32 is _fake_kernel

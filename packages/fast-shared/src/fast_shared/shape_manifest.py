@@ -7,10 +7,11 @@ delegating all tensor/manifest loading to the existing shipped codec modules
 
 Security invariant: all discovered manifest JSON files (including legacy `l5`/`xort`/`e8`
 manifests and `config.json`) must resolve to regular files strictly contained inside `root`
-(or, for Hugging Face cache snapshots `<repo>/snapshots/<rev>`, inside the sibling non-symlink
-`<repo>/blobs/` directory), opened with `O_NOFOLLOW`, bounded to 16 MiB, and parsed without
-duplicate keys or `NaN`/`Infinity`. Outside HF sibling `blobs/`, in-root symlinks are rejected
-unless `allow_symlinks=True` is passed explicitly.
+(or, for Hugging Face cache snapshots `<repo>/snapshots/<rev>`, flat non-symlink files inside
+the sibling non-symlink `<repo>/blobs/` directory), opened via component-wise
+`O_DIRECTORY | O_NOFOLLOW` `dir_fd` traversal and `O_NOFOLLOW`, bounded to 16 MiB, and parsed
+without duplicate keys or `NaN`/`Infinity`. Outside HF sibling `blobs/`, in-root symlinks are
+rejected unless `allow_symlinks=True` is passed explicitly.
 """
 
 from __future__ import annotations
@@ -143,7 +144,12 @@ def _hf_snapshot_blobs_dir(root_res: Path) -> Path | None:
     """Return resolved sibling ``<repo>/blobs`` directory when ``root_res`` is ``<repo>/snapshots/<rev>``."""
     parent = root_res.parent
     repo_root = parent.parent
-    if parent.name != "snapshots" or repo_root == parent or not root_res.name:
+    if (
+        parent.name != "snapshots"
+        or repo_root == parent
+        or repo_root == repo_root.parent
+        or not root_res.name
+    ):
         return None
     blobs_cand = repo_root / "blobs"
     if blobs_cand.is_symlink() or not blobs_cand.is_dir():
@@ -158,6 +164,45 @@ def _is_strictly_within(base_res: Path, target_res: Path) -> bool:
     )
 
 
+def _resolve_within_root(
+    root: Path,
+    rel: Any,
+    *,
+    field_name: str = "layer_files",
+    require_safetensors: bool = True,
+) -> tuple[Path, Path, bool]:
+    """Resolve ``rel`` once against ``root``; return ``(root_res, target_res, is_hf_blob)``."""
+    validated = _validate_rel_path(
+        rel, field_name=field_name, require_safetensors=require_safetensors
+    )
+    root_res = root.expanduser().resolve(strict=False)
+    rel_parts = Path(validated).parts
+    candidate = root_res.joinpath(*rel_parts)
+    target_res = candidate.resolve(strict=False)
+    if _is_strictly_within(root_res, target_res):
+        return root_res, target_res, False
+    blobs_res = _hf_snapshot_blobs_dir(root_res)
+    if blobs_res is not None and target_res.parent == blobs_res:
+        # Require a direct single-hop symlink from a non-symlink parent inside the snapshot
+        # straight to a flat, non-symlink entry inside sibling `<repo>/blobs/`.
+        cur = root_res
+        for part in rel_parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Symlinked intermediate directory escapes manifest root for {field_name}: {rel!r}")
+        if not candidate.is_symlink():
+            raise ValueError(f"Path for {field_name} escapes manifest root: {rel!r}")
+        hop_raw = Path(os.readlink(candidate))
+        hop_abs = hop_raw if hop_raw.is_absolute() else (candidate.parent / hop_raw)
+        hop_norm = Path(os.path.normpath(str(hop_abs)))
+        if hop_norm.parent != blobs_res or hop_norm.name != target_res.name or hop_norm.is_symlink():
+            raise ValueError(
+                f"Chained or nested symlink rejected in HF blobs for {field_name}: {rel!r}"
+            )
+        return root_res, target_res, True
+    raise ValueError(f"Path for {field_name} escapes manifest root: {rel!r}")
+
+
 def _ensure_within_root(
     root: Path,
     rel: Any,
@@ -165,17 +210,10 @@ def _ensure_within_root(
     field_name: str = "layer_files",
     require_safetensors: bool = True,
 ) -> Path:
-    validated = _validate_rel_path(
-        rel, field_name=field_name, require_safetensors=require_safetensors
+    _, target_res, _ = _resolve_within_root(
+        root, rel, field_name=field_name, require_safetensors=require_safetensors
     )
-    root_res = root.expanduser().resolve(strict=False)
-    target_res = (root_res / validated).resolve(strict=False)
-    if _is_strictly_within(root_res, target_res):
-        return target_res
-    blobs_res = _hf_snapshot_blobs_dir(root_res)
-    if blobs_res is not None and _is_strictly_within(blobs_res, target_res):
-        return target_res
-    raise ValueError(f"Path for {field_name} escapes manifest root: {rel!r}")
+    return target_res
 
 
 def _validate_codec(
@@ -246,6 +284,32 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r} is disallowed")
 
 
+def _open_regular_nofollow_at(
+    base_dir: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    filename: str,
+) -> int:
+    """Pin ``base_dir`` and traverse ``rel_parts`` component-by-component with ``O_NOFOLLOW``."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_fd = -1
+    try:
+        dir_fd = os.open(str(base_dir), dir_flags)
+        for part in rel_parts[:-1]:
+            nxt_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt_fd
+        return os.open(rel_parts[-1], file_flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(f"Symlink rejected for manifest file {filename!r}") from exc
+        raise
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
 def _read_json_object_strict(
     root: Path,
     filename: str,
@@ -256,21 +320,23 @@ def _read_json_object_strict(
     """Open and parse a regular JSON object strictly contained inside `root` (or HF sibling `blobs/`)."""
     if not isinstance(allow_symlinks, bool):
         raise TypeError(f"allow_symlinks must be a bool, got {type(allow_symlinks).__name__}")
-    target_res = _ensure_within_root(root, filename, field_name=filename, require_safetensors=False)
-    root_res = root.expanduser().resolve(strict=False)
-    candidate = root_res / filename
-    blobs_res = _hf_snapshot_blobs_dir(root_res)
-    is_hf_blob_target = blobs_res is not None and _is_strictly_within(blobs_res, target_res)
-    # Open the resolved target with O_NOFOLLOW only for explicit allow_symlinks or HF-snapshot
-    # sibling blobs/ symlinks so the final open still blocks symlink swaps and escapes.
-    open_path = target_res if (allow_symlinks or is_hf_blob_target) else candidate
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(str(open_path), flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            raise ValueError(f"Symlink rejected for manifest file {filename!r}") from exc
-        raise
+    root_res, target_res, is_hf_blob = _resolve_within_root(
+        root, filename, field_name=filename, require_safetensors=False
+    )
+    # Resolve once, then pin the resolved ancestor directory and step component-by-component
+    # with O_DIRECTORY | O_NOFOLLOW via dir_fd so neither intermediate directories (including
+    # sibling `blobs/`) nor the target file can be swapped for a symlink before open.
+    # (For `is_hf_blob` / `allow_symlinks=True`, the symlink pointer itself was resolved once above.)
+    if is_hf_blob:
+        base_dir = root_res.parent.parent
+        rel_parts: tuple[str, ...] = ("blobs", target_res.name)
+    elif allow_symlinks:
+        base_dir = root_res
+        rel_parts = target_res.relative_to(root_res).parts
+    else:
+        base_dir = root_res
+        rel_parts = Path(filename).parts
+    fd = _open_regular_nofollow_at(base_dir, rel_parts, filename=filename)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -1234,7 +1300,12 @@ def load_shape_layer_files(
     *,
     layers: Sequence[int] | None = None,
 ) -> dict[int, Path]:
-    """Return validated, resolved layer safetensors paths strictly inside `manifest.root`."""
+    """Return validated, resolved layer safetensors paths strictly inside `manifest.root`.
+
+    For Hugging Face cache snapshots (``<repo>/snapshots/<rev>``), resolved paths live as flat
+    files in the sibling non-symlink ``<repo>/blobs/`` directory and typically omit the
+    ``.safetensors`` suffix; callers passing them to ``mx.load`` must pass ``format="safetensors"``.
+    """
     want = (
         None
         if layers is None

@@ -3109,7 +3109,7 @@ def allocate_joint_trunk_moe_rushton(
         if bool(np.any(exp_d < 0.0)):
             raise ValueError("expert_distortion must be non-negative")
         n_moe_layers, n_experts = int(pi_raw.shape[0]), int(pi_raw.shape[1])
-        if n_experts > 0 and top_k_i > n_experts:
+        if top_k_i > n_experts:
             raise ValueError(f"top_k ({top_k_i}) must satisfy 1 <= top_k <= n_experts ({n_experts})")
         exp_params_i = _require_nonneg_int(expert_params, name="expert_params")
         hot_bpw = _require_finite_float(expert_hot_bpw, name="expert_hot_bpw", min_val=0.0, min_exclusive=True)
@@ -3120,33 +3120,40 @@ def allocate_joint_trunk_moe_rushton(
         cold_slot_bytes = _default_bytes_for_bpw(exp_params_i, cold_bpw)
         delta_slot_bytes = hot_slot_bytes - cold_slot_bytes
 
-        if pi_raw.size == 0 or float(np.max(pi_raw)) <= 1.0:
+        if float(np.max(pi_raw)) <= 1.0:
             pi_prob = np.clip(pi_raw, 0.0, 1.0)
         else:
             pi_prob = np.zeros_like(pi_raw, dtype=np.float64)
             k_f = float(top_k_i)
             for l_idx in range(n_moe_layers):
                 row = pi_raw[l_idx]
-                r_sum = float(np.sum(row))
-                if r_sum <= 0.0:
+                r_max = float(np.max(row))
+                if r_max <= 0.0:
                     pi_prob[l_idx] = k_f / float(n_experts)
                     continue
-                if float(np.max(row)) * k_f <= r_sum:
-                    pi_prob[l_idx] = np.clip(row * (k_f / r_sum), 0.0, 1.0)
+                # Rescale by row max to avoid float64 sum overflow (e.g. 1e308) and
+                # subnormal division overflow (e.g. 1e-320 in another row when max(pi_raw) > 1).
+                row_s = row / r_max
+                r_sum = float(np.sum(row_s))
+                if k_f <= r_sum:
+                    pi_prob[l_idx] = np.clip(row_s * (k_f / r_sum), 0.0, 1.0)
                     continue
                 # Preserve sum == min(top_k, nnz) inside [0, 1] without raising zero-count experts.
-                free_mask = row > 0.0
+                free_mask = row_s > 0.0
                 rem = k_f
                 while rem > 0.0 and bool(np.any(free_mask)):
                     n_free = int(np.sum(free_mask))
                     if rem >= float(n_free):
                         pi_prob[l_idx, free_mask] = 1.0
                         break
-                    w_sum = float(np.sum(row[free_mask]))
-                    if w_sum <= 0.0:
+                    sub = row_s[free_mask]
+                    sub_max = float(np.max(sub))
+                    if sub_max <= 0.0:
                         pi_prob[l_idx, free_mask] = min(1.0, rem / float(n_free))
                         break
-                    cand = row[free_mask] * (rem / w_sum)
+                    sub_s = sub / sub_max
+                    w_sum = float(np.sum(sub_s))
+                    cand = sub_s * (rem / w_sum)
                     over = cand >= 1.0
                     if not bool(np.any(over)):
                         pi_prob[l_idx, free_mask] = np.clip(cand, 0.0, 1.0)
@@ -3162,11 +3169,7 @@ def allocate_joint_trunk_moe_rushton(
             for l_idx in range(n_moe_layers):
                 row_p = pi_prob_opt[l_idx]
                 nz_p = row_p[row_p > 0.0]
-                fill_p = (
-                    float(np.median(nz_p))
-                    if nz_p.size > 0
-                    else (float(top_k_i) / float(n_experts) if n_experts > 0 else 0.0)
-                )
+                fill_p = float(np.median(nz_p)) if nz_p.size > 0 else (float(top_k_i) / float(n_experts))
                 pi_prob_opt[l_idx] = np.where(row_p > 0.0, row_p, fill_p)
         else:
             pi_prob_opt = pi_prob

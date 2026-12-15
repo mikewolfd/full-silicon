@@ -210,12 +210,16 @@ def _resolve_slc_b_star(model: Any, *, slc_mib: float | None = None) -> int | No
                     else 2.25
                 )
                 raw_hot = omx_cfg.get("hot_format", "none")
-                hot_bpw = (
-                    2.25
-                    if raw_hot is None
-                    else (fmt_bpw.get(raw_hot.strip().lower()) if isinstance(raw_hot, str) else None)
-                )
+                if raw_hot is None:
+                    hot_bpw: float | None = cold_bpw
+                elif isinstance(raw_hot, str):
+                    hot_key = raw_hot.strip().lower()
+                    hot_bpw = cold_bpw if hot_key in ("none", "", "uniform") else fmt_bpw.get(hot_key)
+                else:
+                    hot_bpw = None
                 raw_nh = omx_cfg.get("n_hot_per_layer")
+                if isinstance(raw_nh, np.ndarray) and raw_nh.ndim == 1:
+                    raw_nh = raw_nh.tolist()
                 if (
                     hot_bpw is not None
                     and hot_bpw != cold_bpw
