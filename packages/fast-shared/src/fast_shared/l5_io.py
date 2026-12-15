@@ -51,7 +51,9 @@ from .l5_d8 import (
     VALID_L5_CODECS,
     VALID_L5_D8_INPUT_TRANSFORMS,
     L5D8Linear,
+    _validate_d8_ldlq_args,
     l5_d8_bpw_for_codec,
+    quantize_l5_d8_layer_weights,
     resolve_l5_codec_for_k,
 )
 from .l5_lattice import (
@@ -1747,6 +1749,189 @@ def _lookup_h_diag(
     return h_diag_map.get(norm)
 
 
+def _linear_in_features_ro(mod: Any) -> int:
+    m = _unwrap_linear(mod)
+    if isinstance(m, _L5_LINEAR_TYPES):
+        return int(m.in_features)
+    scales = getattr(m, "scales", None)
+    if scales is not None and hasattr(m, "weight"):
+        spec = getattr(m, "spec", None)
+        bits = (
+            int(spec["bits"])
+            if (isinstance(spec, Mapping) and "bits" in spec)
+            else int(getattr(m, "bits", 4))
+        )
+        return (int(m.weight.shape[1]) * int(m.weight.dtype.size) * 8) // bits
+    return int(m.weight.shape[1])
+
+
+def _validate_l5_dense_hessian_target(
+    req_codec: str,
+    k_dim: int,
+    stem: str | None,
+    *,
+    input_transform: str | None = None,
+) -> None:
+    label = f" for {stem!r}" if stem else ""
+    if req_codec not in L5_D8_CODECS:
+        raise ValueError(
+            f"hessian_map entry{label} is only supported for L5 D_8 codecs {L5_D8_CODECS}, "
+            f"got codec={req_codec!r}"
+        )
+    eff_codec, _ = resolve_l5_codec_for_k(req_codec, k_dim)
+    if eff_codec not in L5_D8_CODECS:
+        raise ValueError(
+            f"hessian_map entry{label} is not supported when K={k_dim} falls back from "
+            f"{req_codec!r} to {L5_BOX_CODEC_G64!r}"
+        )
+    if input_transform == "rht4096":
+        raise ValueError(
+            f"hessian_map entry{label} with input_transform='rht4096' requires pre-rotated "
+            "H_rot = R H R^T and h_is_rotated=True"
+        )
+
+
+def _check_l5_moe_hessian(hessian_map: Mapping[str, Any] | None, lpx: str) -> None:
+    if not hessian_map:
+        return
+    for moe_stem in (f"{lpx}.mlp.switch_mlp.gate_up_proj", f"{lpx}.mlp.switch_mlp.down_proj"):
+        if _lookup_h_diag(hessian_map, moe_stem) is not None:
+            raise ValueError(
+                f"hessian_map entry for MoE projection {moe_stem!r} is not supported "
+                f"(L5 MoE experts use {L5_BOX_CODEC_G64!r})"
+            )
+
+
+def _prescan_l5_hessian_map(
+    model_layers: Sequence[Any],
+    target_layers: Sequence[int],
+    *,
+    defaults: Mapping[str, Any],
+    proj_overrides: Mapping[str, Mapping[str, Any]],
+    hessian_map: Mapping[str, Any],
+    h_diag_map: Mapping[str, Any] | None,
+    include_shared_expert: bool,
+    use_esg: bool,
+) -> None:
+    """Fail-closed read-only scan before ``l5_root.mkdir`` or ``in_place`` mutation."""
+    dense_types = (nn.Linear, nn.QuantizedLinear, *_L5_LINEAR_TYPES)
+
+    def _group_buckets(grp: Any) -> dict[str, Any]:
+        inner = _unwrap_group(grp)
+        out: dict[str, Any] = {}
+        for bucket_mod, (sub_names, _stops) in zip(inner.buckets, inner._bucket_meta):
+            for nm in sub_names:
+                out[nm] = bucket_mod
+        return out
+
+    def _check_dense(mod: Any, stem: str) -> None:
+        if mod is None or _lookup_h_diag(hessian_map, stem) is None:
+            return
+        m = _unwrap_linear(mod)
+        if not isinstance(m, dense_types) or isinstance(m, _L5_LINEAR_TYPES):
+            return
+        override = proj_overrides.get(stem) or proj_overrides.get(f"model.{stem}") or {}
+        req_codec = str(override.get("codec", defaults.get("codec", DEFAULT_L5_CODEC)))
+        in_tf = str(override.get("input_transform", defaults["input_transform"]))
+        _validate_l5_dense_hessian_target(req_codec, _linear_in_features_ro(m), stem, input_transform=in_tf)
+
+    def _check_esg(dn_stem: str) -> None:
+        if _lookup_h_diag(hessian_map, dn_stem) is not None:
+            raise ValueError(
+                f"use_esg=True cannot be combined with hessian_map entry for "
+                f"{dn_stem!r} (ESG permutes down_proj input channels)"
+            )
+
+    for li in target_layers:
+        layer = model_layers[li]
+        lpx = f"layers.{li}"
+        if isinstance(layer, dict) and not isinstance(layer, nn.Module):
+            gu_sub = layer.get("gate_up_proj")
+            dn_sub = layer.get("down_proj")
+            dn_stem = f"{lpx}.mlp.down_proj"
+            if (
+                use_esg
+                and _lookup_h_diag(h_diag_map, dn_stem) is not None
+                and gu_sub is not None
+                and dn_sub is not None
+                and isinstance(_unwrap_linear(gu_sub), (nn.Linear, nn.QuantizedLinear))
+                and isinstance(_unwrap_linear(dn_sub), (nn.Linear, nn.QuantizedLinear))
+            ):
+                dn_k = _linear_in_features_ro(dn_sub)
+                if _linear_out_features(gu_sub) == 2 * dn_k and dn_k % 32 == 0:
+                    _check_esg(dn_stem)
+            for key_name, stem in (
+                ("qkv_proj", f"{lpx}.self_attn.qkv_proj"),
+                ("q_proj", f"{lpx}.self_attn.q_proj"),
+                ("o_proj", f"{lpx}.self_attn.o_proj"),
+                ("gate_up_proj", f"{lpx}.mlp.gate_up_proj"),
+                ("down_proj", dn_stem),
+            ):
+                _check_dense(layer.get(key_name), stem)
+            moe_ex = layer.get("moe_experts")
+            if moe_ex is not None and (
+                isinstance(moe_ex, FastL5SwitchGLUAdapter)
+                or (getattr(moe_ex, "gate_up_proj", None) is not None and getattr(moe_ex, "down_proj", None) is not None)
+            ):
+                _check_l5_moe_hessian(hessian_map, lpx)
+            continue
+
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None and getattr(mlp, "switch_mlp", None) is not None:
+            _check_l5_moe_hessian(hessian_map, lpx)
+
+        lin_attn = getattr(layer, "linear_attn", None)
+        if lin_attn is not None and hasattr(lin_attn, "in_group") and hasattr(lin_attn, "out_proj"):
+            buckets = _group_buckets(lin_attn.in_group)
+            for nm, suf in (("qkv", "in_proj_qkv"), ("z", "in_proj_z"), ("b", "in_proj_b"), ("a", "in_proj_a")):
+                if nm in buckets:
+                    _check_dense(buckets[nm], f"{lpx}.linear_attn.{suf}")
+            _check_dense(lin_attn.out_proj, f"{lpx}.linear_attn.out_proj")
+
+        self_attn = getattr(layer, "self_attn", None)
+        if self_attn is not None and hasattr(self_attn, "qkvg_group") and hasattr(self_attn, "o_proj"):
+            buckets = _group_buckets(self_attn.qkvg_group)
+            q_stem = f"{lpx}.self_attn.q_proj"
+            _check_dense(buckets.get("q"), q_stem)
+            _check_dense(buckets.get("gate"), q_stem)
+            _check_dense(buckets.get("k"), f"{lpx}.self_attn.k_proj")
+            _check_dense(buckets.get("v"), f"{lpx}.self_attn.v_proj")
+            _check_dense(self_attn.o_proj, f"{lpx}.self_attn.o_proj")
+        elif self_attn is not None and not hasattr(mlp, "switch_mlp"):
+            for proj_attr in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                _check_dense(getattr(self_attn, proj_attr, None), f"{lpx}.self_attn.{proj_attr}")
+
+        dense_mlp_targets: list[tuple[Any, str]] = []
+        if mlp is not None and not hasattr(mlp, "switch_mlp"):
+            if hasattr(mlp, "gate_up") and hasattr(mlp, "down_proj"):
+                dense_mlp_targets.append((mlp, f"{lpx}.mlp"))
+            elif hasattr(mlp, "gate_proj") and hasattr(mlp, "up_proj") and hasattr(mlp, "down_proj"):
+                dense_mlp_targets.append((mlp, f"{lpx}.mlp"))
+        if include_shared_expert and mlp is not None and hasattr(mlp, "shared_expert"):
+            sh = getattr(mlp, "shared_expert", None)
+            if sh is not None and (hasattr(sh, "gate_up") or hasattr(sh, "gate_proj")):
+                dense_mlp_targets.append((sh, f"{lpx}.mlp.shared_expert"))
+
+        for mlp_mod, mpx in dense_mlp_targets:
+            d_stem = f"{mpx}.down_proj"
+            if hasattr(mlp_mod, "gate_up"):
+                gb = _group_buckets(mlp_mod.gate_up)
+                g_src, u_src = gb.get("gate"), gb.get("up")
+            else:
+                g_src, u_src = getattr(mlp_mod, "gate_proj", None), getattr(mlp_mod, "up_proj", None)
+            if (
+                use_esg
+                and _lookup_h_diag(h_diag_map, d_stem) is not None
+                and g_src is not None
+                and u_src is not None
+                and not any(isinstance(_unwrap_linear(sx), _L5_LINEAR_TYPES) for sx in (g_src, u_src, mlp_mod.down_proj))
+            ):
+                _check_esg(d_stem)
+            _check_dense(g_src, f"{mpx}.gate_proj")
+            _check_dense(u_src, f"{mpx}.up_proj")
+            _check_dense(mlp_mod.down_proj, d_stem)
+
+
 def _select_l5_linear_with_optional_h_diag(
     m: nn.Module,
     spec: Mapping[str, Any],
@@ -1758,6 +1943,10 @@ def _select_l5_linear_with_optional_h_diag(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    hessian: Any | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str | None = None,
+    stem: str | None = None,
 ) -> L5Linear | L5D8Linear:
     req_codec = str(spec.get("codec", DEFAULT_L5_CODEC))
     box_bits = int(spec["box_bits"])
@@ -1767,24 +1956,64 @@ def _select_l5_linear_with_optional_h_diag(
     in_tf = str(spec["input_transform"])
 
     if req_codec in L5_D8_CODECS:
-        w_chk, _ = _extract_dense_weight_and_bias(m)
+        w_chk, b_chk = _extract_dense_weight_and_bias(m)
         k_dim = int(w_chk.shape[1])
         eff_codec, fb_bits = resolve_l5_codec_for_k(req_codec, k_dim)
         if eff_codec in L5_D8_CODECS:
-            return L5D8Linear.from_linear(
-                m,
-                bpw=l5_d8_bpw_for_codec(eff_codec),
+            if hessian is None and ldlq_direction is None:
+                return L5D8Linear.from_linear(
+                    m,
+                    bpw=l5_d8_bpw_for_codec(eff_codec),
+                    input_transform=in_tf,
+                    encoder_mode=encoder_mode,
+                    enable_coarse_bit=bool(spec.get("enable_coarse_bit", True)),
+                    rht_seed=int(spec["rht_seed"]),
+                    rht_block_size=int(spec["rht_block_size"]),
+                    backend=backend,
+                )
+            d8_bpw = l5_d8_bpw_for_codec(eff_codec)
+            rht_blk = int(spec["rht_block_size"])
+            rht_s = int(spec["rht_seed"])
+            eff_sb = None
+            if in_tf == "rht4096":
+                from .l5_metal import make_rht_sign_bits
+
+                eff_sb = make_rht_sign_bits(rht_blk, seed=rht_s)
+            d8_kw: dict[str, Any] = {
+                "bpw": d8_bpw,
+                "input_transform": in_tf,
+                "encoder_mode": encoder_mode,
+                "enable_coarse_bit": bool(spec.get("enable_coarse_bit", True)),
+                "rht_sign_bits": eff_sb,
+                "rht_seed": rht_s,
+                "rht_block_size": rht_blk,
+                "return_stats": False,
+            }
+            if hessian is not None:
+                d8_kw["H"] = hessian
+                d8_kw["damp_frac"] = damp_frac
+            if ldlq_direction is not None:
+                d8_kw["ldlq_direction"] = ldlq_direction
+            fused = quantize_l5_d8_layer_weights(w_chk, **d8_kw)
+            return L5D8Linear(
+                fused,
+                bias=b_chk,
+                bpw=d8_bpw,
                 input_transform=in_tf,
-                encoder_mode=encoder_mode,
                 enable_coarse_bit=bool(spec.get("enable_coarse_bit", True)),
-                rht_seed=int(spec["rht_seed"]),
-                rht_block_size=int(spec["rht_block_size"]),
+                rht_sign_bits=eff_sb,
+                rht_seed=rht_s,
+                rht_block_size=rht_blk,
                 backend=backend,
             )
+        if hessian is not None:
+            _validate_l5_dense_hessian_target(req_codec, k_dim, stem, input_transform=in_tf)
         # Non-128-divisible shape (e.g. Gemma-4 K=704 = 11x64): automatic fallback to l5_box_g64.
         box_bits = fb_bits
         if in_tf == "fwht128":
             in_tf = "fwht64"
+    elif hessian is not None:
+        _validate_l5_dense_hessian_target(req_codec, _linear_in_features_ro(m), stem, input_transform=in_tf)
 
     # Standalone L5Linear has no runtime input permutation; ESG_32 is only mathematically
     # valid via paired `apply_swiglu_esg_permutation` on `(gate, up, down)` BEFORE packing.
@@ -1889,6 +2118,9 @@ def _quantize_or_reuse_l5_linear(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    hessian_map: Mapping[str, Any] | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str | None = None,
 ) -> tuple[L5Linear | L5D8Linear, dict[str, Any]]:
     m = _unwrap_linear(mod)
     if isinstance(m, _L5_LINEAR_TYPES):
@@ -1904,6 +2136,7 @@ def _quantize_or_reuse_l5_linear(
     if override:
         spec.update(override)
     h_diag = _lookup_h_diag(h_diag_map, stem)
+    hessian = _lookup_h_diag(hessian_map, stem)
     l5_lin = _select_l5_linear_with_optional_h_diag(
         m,
         spec,
@@ -1914,6 +2147,10 @@ def _quantize_or_reuse_l5_linear(
         adaptive_fwht_gate=adaptive_fwht_gate,
         use_esg=use_esg,
         damp_ratio=damp_ratio,
+        hessian=hessian,
+        damp_frac=damp_frac,
+        ldlq_direction=ldlq_direction,
+        stem=stem,
     )
     diff = _module_spec_diff(l5_lin, defaults)
     if override:
@@ -2159,6 +2396,9 @@ def save_l5_model_dir(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
+    hessian_map: Mapping[str, Any] | None = None,
+    damp_frac: float = 0.05,
+    ldlq_direction: str | None = None,
 ) -> L5LayerManifest:
     """Quantize (or export existing L5 adapters) layer-by-layer to ``l5_dir`` with flat peak RAM.
 
@@ -2199,9 +2439,25 @@ def save_l5_model_dir(
             v_bits, dual_grid, symmetric=symmetric, context="save_l5_model_dir"
         )
     _validate_l5_backend(backend)
-
-    l5_root = Path(l5_dir).expanduser().resolve()
-    l5_root.mkdir(parents=True, exist_ok=True)
+    eff_damp_frac, _, _ = _validate_d8_ldlq_args(damp_frac, "bwd", False)
+    eff_ldlq_dir: str | None = None
+    if hessian_map is not None or ldlq_direction is not None:
+        has_d8_override = any(
+            isinstance(entry, Mapping) and entry.get("codec") in L5_D8_CODECS
+            for entry in (projection_specs or {}).values()
+        )
+        if v_codec not in L5_D8_CODECS and not has_d8_override:
+            bad_args = [
+                name
+                for name, val in (("hessian_map", hessian_map), ("ldlq_direction", ldlq_direction))
+                if val is not None
+            ]
+            raise ValueError(
+                f"{' and '.join(bad_args)} only supported for L5 D_8 codecs {L5_D8_CODECS}, "
+                f"got codec={v_codec!r}"
+            )
+        if ldlq_direction is not None:
+            _, eff_ldlq_dir, _ = _validate_d8_ldlq_args(eff_damp_frac, ldlq_direction, False)
 
     model_layers = getattr(model, "layers", None)
     if model_layers is None:
@@ -2265,6 +2521,21 @@ def save_l5_model_dir(
                 )
             norm_overrides[s] = validated_entry
 
+    if hessian_map:
+        _prescan_l5_hessian_map(
+            model_layers,
+            target_layers,
+            defaults=defaults,
+            proj_overrides=norm_overrides,
+            hessian_map=hessian_map,
+            h_diag_map=h_diag_map,
+            include_shared_expert=include_shared_expert,
+            use_esg=use_esg,
+        )
+
+    l5_root = Path(l5_dir).expanduser().resolve()
+    l5_root.mkdir(parents=True, exist_ok=True)
+
     layer_files: dict[int, str] = {}
     recorded_specs: dict[str, dict[str, Any]] = {}
     saw_dense = False
@@ -2280,6 +2551,9 @@ def save_l5_model_dir(
             "adaptive_fwht_gate": adaptive_fwht_gate,
             "use_esg": False,
             "damp_ratio": damp_ratio,
+            "hessian_map": hessian_map,
+            "damp_frac": eff_damp_frac,
+            "ldlq_direction": eff_ldlq_dir,
         }
         wcvp_moe_kw = {
             "h_diag_map": h_diag_map,
@@ -2307,6 +2581,11 @@ def save_l5_model_dir(
                 _wgu_d, _bgu_d = _extract_dense_weight_and_bias(_unwrap_linear(gu_dict_sub))
                 _wdn_d, _bdn_d = _extract_dense_weight_and_bias(_unwrap_linear(dn_dict_sub))
                 if int(_wgu_d.shape[0]) == 2 * int(_wdn_d.shape[1]) and int(_wdn_d.shape[1]) % 32 == 0:
+                    if _lookup_h_diag(hessian_map, dn_dict_stem) is not None:
+                        raise ValueError(
+                            f"use_esg=True cannot be combined with hessian_map entry for "
+                            f"{dn_dict_stem!r} (ESG permutes down_proj input channels)"
+                        )
                     from .weighted_cvp import apply_swiglu_esg_permutation
 
                     _mid_d = int(_wdn_d.shape[1])
@@ -2338,6 +2617,9 @@ def save_l5_model_dir(
                         "adaptive_fwht_gate": adaptive_fwht_gate,
                         "use_esg": False,
                         "damp_ratio": damp_ratio,
+                        "hessian_map": hessian_map,
+                        "damp_frac": eff_damp_frac,
+                        "ldlq_direction": eff_ldlq_dir,
                     }
 
             dict_proj_map = (
@@ -2389,6 +2671,7 @@ def save_l5_model_dir(
                 isinstance(moe_ex, FastL5SwitchGLUAdapter)
                 or (getattr(moe_ex, "gate_up_proj", None) is not None and getattr(moe_ex, "down_proj", None) is not None)
             ):
+                _check_l5_moe_hessian(hessian_map, lpx)
                 adapter, moe_diffs = _quantize_or_reuse_l5_switch_glu(
                     moe_ex,
                     li,
@@ -2423,6 +2706,7 @@ def save_l5_model_dir(
         # 1. MoE routed experts (`Qwen4LanguageModel` `_SwitchGLU` or `FastL5SwitchGLUAdapter`)
         mlp = getattr(layer, "mlp", None)
         if mlp is not None and hasattr(mlp, "switch_mlp") and getattr(mlp, "switch_mlp") is not None:
+            _check_l5_moe_hessian(hessian_map, lpx)
             adapter, moe_diffs = _quantize_or_reuse_l5_switch_glu(
                 mlp.switch_mlp,
                 li,
@@ -2527,7 +2811,10 @@ def save_l5_model_dir(
             if (
                 not isinstance(_unwrap_linear(q_sub), _L5_LINEAR_TYPES)
                 and not isinstance(_unwrap_linear(g_sub), _L5_LINEAR_TYPES)
-                and _lookup_h_diag(h_diag_map, q_stem) is not None
+                and (
+                    _lookup_h_diag(h_diag_map, q_stem) is not None
+                    or _lookup_h_diag(hessian_map, q_stem) is not None
+                )
             ):
                 wq_d, bq_d = _extract_dense_weight_and_bias(q_sub)
                 wg_d, bg_d = _extract_dense_weight_and_bias(g_sub)
@@ -2708,6 +2995,11 @@ def save_l5_model_dir(
                     isinstance(_unwrap_linear(sub_x), _L5_LINEAR_TYPES)
                     for sub_x in (_g_src, _u_src, mlp_mod.down_proj)
                 ):
+                    if _lookup_h_diag(hessian_map, d_stem) is not None:
+                        raise ValueError(
+                            f"use_esg=True cannot be combined with hessian_map entry for "
+                            f"{d_stem!r} (ESG permutes down_proj input channels)"
+                        )
                     from .weighted_cvp import apply_swiglu_esg_permutation
 
                     _wg, _bg = _extract_dense_weight_and_bias(_unwrap_linear(_g_src))
@@ -2737,6 +3029,9 @@ def save_l5_model_dir(
                 "adaptive_fwht_gate": adaptive_fwht_gate,
                 "use_esg": False,
                 "damp_ratio": damp_ratio,
+                "hessian_map": hessian_map,
+                "damp_frac": eff_damp_frac,
+                "ldlq_direction": eff_ldlq_dir,
             }
             if hasattr(mlp_mod, "gate_up"):
                 named_gu = _unpack_group_to_named_modules(mlp_mod.gate_up)
@@ -2849,6 +3144,11 @@ def save_l5_model_dir(
     else:
         kind = "dense"
 
+    merged_extra: Mapping[str, Any] | None = extra_metadata
+    if eff_ldlq_dir is not None:
+        extra_dict = dict(extra_metadata or {})
+        extra_dict["ldlq_direction"] = eff_ldlq_dir
+        merged_extra = extra_dict
     write_l5_manifest(
         l5_root,
         kind=kind,
@@ -2862,7 +3162,7 @@ def save_l5_model_dir(
         projection_specs=recorded_specs or None,
         dual_grid=v_dg,
         codec=v_codec,
-        extra_metadata=extra_metadata,
+        extra_metadata=merged_extra,
     )
     return discover_l5_layer_files(l5_root, layers=target_layers)
 

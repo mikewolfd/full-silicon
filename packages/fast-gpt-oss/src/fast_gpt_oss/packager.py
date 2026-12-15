@@ -676,15 +676,26 @@ def apply_eden_scale_recalibration_np(
 def _quantize_xort3_chunk_np(
     w_f32: np.ndarray,
     *,
+    H: np.ndarray | None = None,
     h_diag: np.ndarray | None = None,
+    ldlq_direction: str | None = None,
     n_alpha: int = DEFAULT_XORT_N_ALPHA,
     force_cpu: bool = False,
     chunk_blocks: int = 2048,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Encode `(E_chunk, N, K)` FP32 weights to `(packed_u32, meta_u32)` (`xort3_g128_v1`)."""
     import mlx.core as mx  # noqa: PLC0415
-    from fast_shared.xort3_metal import quantize_xort3_weights  # noqa: PLC0415
+    from fast_shared.xort3_metal import (  # noqa: PLC0415
+        DEFAULT_XORT3_LDLQ_DIRECTION,
+        _validate_ldlq_direction,
+        quantize_xort3_weights,
+    )
 
+    eff_ldlq_dir = (
+        DEFAULT_XORT3_LDLQ_DIRECTION
+        if ldlq_direction is None
+        else _validate_ldlq_direction(ldlq_direction)
+    )
     cpu_only = bool(force_cpu) or (os.environ.get("FAST_SILICON_CPU_ONLY", "0") == "1")
     prev_dev = mx.default_device()
     if cpu_only:
@@ -692,9 +703,11 @@ def _quantize_xort3_chunk_np(
     try:
         p_mx, m_mx = quantize_xort3_weights(
             w_f32,
+            H=H,
             h_diag=h_diag,
             n_alpha=int(n_alpha),
             chunk_blocks=int(chunk_blocks),
+            ldlq_direction=eff_ldlq_dir,
         )
         mx.eval(p_mx, m_mx)  # guard: allow-eval
         p_np = np.ascontiguousarray(np.asarray(p_mx), dtype=np.dtype("<u4"))
@@ -1502,6 +1515,9 @@ def _pack_single_layer_bucket(
     expert_chunk: int,
     h_diag_gu: np.ndarray | None = None,
     h_diag_dn: np.ndarray | None = None,
+    hessian_gu: np.ndarray | None = None,
+    hessian_dn: np.ndarray | None = None,
+    ldlq_direction: str | None = None,
     force_cpu: bool = False,
     allow_lossy_hot_repack: bool = False,
 ) -> tuple[dict[str, tuple[str, tuple[int, ...], bytes]], float, bool, dict[str, Any]]:
@@ -1671,6 +1687,22 @@ def _pack_single_layer_bucket(
     def _pack_hot_xort3(get_chunk_f32: Callable[[np.ndarray, bool], np.ndarray], gu_n: int, gu_k: int, dn_n: int, dn_k: int) -> None:
         from fast_shared.xort3_metal import XORT3_G128_PACKED_WORDS  # noqa: PLC0415
 
+        def _prep_layer_hessian(h_raw: np.ndarray | None, proj: str, k_dim: int) -> np.ndarray | None:
+            if h_raw is None:
+                return None
+            h_arr = np.asarray(h_raw)
+            expected_2d = (k_dim, k_dim)
+            expected_3d = (num_experts, k_dim, k_dim)
+            if h_arr.shape not in (expected_2d, expected_3d):
+                raise ValueError(
+                    f"Layer {layer_idx} {proj} Hessian shape must be {expected_2d} or {expected_3d}, "
+                    f"got {h_arr.shape}"
+                )
+            return h_arr
+
+        h_gu_arr = _prep_layer_hessian(hessian_gu, "gate_up_proj", gu_k)
+        h_dn_arr = _prep_layer_hessian(hessian_dn, "down_proj", dn_k)
+
         gu_ng = (gu_k + XORT_GROUP_SIZE - 1) // XORT_GROUP_SIZE
         dn_ng = (dn_k + XORT_GROUP_SIZE - 1) // XORT_GROUP_SIZE
         h_gu_p = np.empty((n_hot, gu_n, gu_ng * XORT3_G128_PACKED_WORDS), dtype=np.dtype("<u4"))
@@ -1681,10 +1713,34 @@ def _pack_single_layer_bucket(
         for start in range(0, n_hot, step_h):
             end = min(n_hot, start + step_h)
             c_ids = hot_orig_ids[start:end]
-            hd_gu_c = (h_diag_gu[c_ids] if h_diag_gu.ndim == 2 else h_diag_gu) if h_diag_gu is not None else None
-            hd_dn_c = (h_diag_dn[c_ids] if h_diag_dn.ndim == 2 else h_diag_dn) if h_diag_dn is not None else None
-            gp, gm = _quantize_xort3_chunk_np(get_chunk_f32(c_ids, True), h_diag=hd_gu_c, n_alpha=n_alpha, force_cpu=force_cpu)
-            dp, dm = _quantize_xort3_chunk_np(get_chunk_f32(c_ids, False), h_diag=hd_dn_c, n_alpha=n_alpha, force_cpu=force_cpu)
+            h_gu_c = (h_gu_arr[c_ids] if h_gu_arr.ndim == 3 else h_gu_arr) if h_gu_arr is not None else None
+            h_dn_c = (h_dn_arr[c_ids] if h_dn_arr.ndim == 3 else h_dn_arr) if h_dn_arr is not None else None
+            hd_gu_c = (
+                None
+                if h_gu_c is not None
+                else ((h_diag_gu[c_ids] if h_diag_gu.ndim == 2 else h_diag_gu) if h_diag_gu is not None else None)
+            )
+            hd_dn_c = (
+                None
+                if h_dn_c is not None
+                else ((h_diag_dn[c_ids] if h_diag_dn.ndim == 2 else h_diag_dn) if h_diag_dn is not None else None)
+            )
+            gp, gm = _quantize_xort3_chunk_np(
+                get_chunk_f32(c_ids, True),
+                H=h_gu_c,
+                h_diag=hd_gu_c,
+                ldlq_direction=ldlq_direction,
+                n_alpha=n_alpha,
+                force_cpu=force_cpu,
+            )
+            dp, dm = _quantize_xort3_chunk_np(
+                get_chunk_f32(c_ids, False),
+                H=h_dn_c,
+                h_diag=hd_dn_c,
+                ldlq_direction=ldlq_direction,
+                n_alpha=n_alpha,
+                force_cpu=force_cpu,
+            )
             h_gu_p[start:end], h_gu_m[start:end] = gp, gm
             h_dn_p[start:end], h_dn_m[start:end] = dp, dm
         out[f"{exp}gate_up_proj.hot_weight"] = ("U32", tuple(int(d) for d in h_gu_p.shape), h_gu_p.tobytes(order="C"))
@@ -2016,6 +2072,8 @@ def pack_gpt_oss_checkpoint(
     resume: bool = False,
     calibration: Mapping[str, Any] | None = None,
     h_diag_npz: str | Path | None = None,
+    hessian_map: Mapping[str, np.ndarray] | None = None,
+    ldlq_direction: str | None = None,
     expert_chunk: int = DEFAULT_EXPERT_ENCODE_CHUNK,
     force_cpu: bool = False,
     on_layer_done: Callable[[int, PackShardRecord], None] | None = None,
@@ -2042,6 +2100,58 @@ def pack_gpt_oss_checkpoint(
             )
     else:
         eff_hot_format = normalize_hot_format("mxfp4" if hot_format is None else hot_format)
+
+    def _check_xort3_ldlq_hot_format(fmt: str) -> None:
+        if (hessian_map is not None or ldlq_direction is not None) and fmt != "xort3_g128":
+            raise ValueError(
+                "hessian_map and ldlq_direction are only supported when hot_format='xort3_g128' "
+                f"with at least one hot expert, got hot_format={fmt!r}"
+            )
+
+    _check_xort3_ldlq_hot_format(eff_hot_format)
+    if preset == "omx-xort" and (hessian_map is not None or ldlq_direction is not None):
+        if isinstance(n_hot, (int, np.integer)) and not isinstance(n_hot, bool):
+            all_zero_hot = int(n_hot) == 0
+        elif isinstance(n_hot, Sequence) and not isinstance(n_hot, (str, bytes)):
+            all_zero_hot = bool(n_hot) and all(
+                isinstance(x, (int, np.integer)) and not isinstance(x, bool) and int(x) == 0
+                for x in n_hot
+            )
+        else:
+            all_zero_hot = False
+        if all_zero_hot:
+            _check_xort3_ldlq_hot_format("none")
+
+    eff_ldlq_dir: str | None = None
+    if ldlq_direction is not None:
+        from fast_shared.xort3_metal import _validate_ldlq_direction  # noqa: PLC0415
+
+        eff_ldlq_dir = _validate_ldlq_direction(ldlq_direction)
+
+    hessian_sha256: str | None = None
+    if hessian_map:
+        import struct  # noqa: PLC0415
+
+        h_hash = hashlib.sha256()
+        for hk in sorted(hessian_map, key=str):
+            raw_val = hessian_map[hk]
+            if raw_val is None:
+                raise ValueError(f"hessian_map[{hk!r}] must not be None")
+            h_arr = np.ascontiguousarray(raw_val)
+            if h_arr.dtype.hasobject or not np.issubdtype(h_arr.dtype, np.floating):
+                raise ValueError(
+                    f"hessian_map[{hk!r}] must be a floating-point array, got dtype {h_arr.dtype}"
+                )
+            kb = str(hk).encode("utf-8")
+            db = h_arr.dtype.str.encode("ascii")
+            sb = repr(tuple(int(d) for d in h_arr.shape)).encode("ascii")
+            h_hash.update(struct.pack("<QQQ", len(kb), len(db), len(sb)))
+            h_hash.update(kb)
+            h_hash.update(db)
+            h_hash.update(sb)
+            if h_arr.nbytes:
+                h_hash.update(memoryview(h_arr).cast("B"))
+        hessian_sha256 = h_hash.hexdigest()
 
     odir = Path(output_dir).expanduser().resolve()
     if not resume:
@@ -2107,6 +2217,7 @@ def pack_gpt_oss_checkpoint(
         )
         if preset == "omx-xort" and all(nh == 0 for nh in n_hot_per_layer):
             eff_hot_format = "none"
+        _check_xort3_ldlq_hot_format(eff_hot_format)
 
         perms_sha256 = hashlib.sha256(
             json.dumps(perms_new_to_old, separators=(",", ":")).encode("utf-8")
@@ -2127,6 +2238,10 @@ def pack_gpt_oss_checkpoint(
             perms_sha256=perms_sha256,
             h_diag_sha256=h_diag_sha256,
         )
+        if hessian_sha256 is not None:
+            pack_options["hessian_sha256"] = hessian_sha256
+        if eff_ldlq_dir is not None:
+            pack_options["ldlq_direction"] = eff_ldlq_dir
 
         # Resume validation BEFORE mutating `odir` (fail closed on ANY option/source/preset/hash mismatch!)
         if resume:
@@ -2225,6 +2340,7 @@ def pack_gpt_oss_checkpoint(
             if li in manifest.completed_layers:
                 return
             hd_gu, hd_dn = _extract_layer_h_diag(h_diag_map, li)
+            h_gu, h_dn = _extract_layer_h_diag(hessian_map, li)
             out_t, r_diff, mxfp4_exact, repack_info = _pack_single_layer_bucket(
                 layer_idx=li,
                 keys=keys_set,
@@ -2242,6 +2358,9 @@ def pack_gpt_oss_checkpoint(
                 expert_chunk=expert_chunk,
                 h_diag_gu=hd_gu,
                 h_diag_dn=hd_dn,
+                hessian_gu=h_gu,
+                hessian_dn=h_dn,
+                ldlq_direction=eff_ldlq_dir,
                 force_cpu=force_cpu,
                 allow_lossy_hot_repack=allow_lossy_hot_repack,
             )

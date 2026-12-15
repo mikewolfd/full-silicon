@@ -1033,6 +1033,62 @@ def _cmd_pack_omx(
     return 0
 
 
+def _load_hessian_map(path: str | Path) -> dict[str, Any]:
+    import numpy as np
+
+    raw_path = Path(path).expanduser()
+    raw_suffix = raw_path.suffix
+    suffix = raw_suffix.lower()
+    hp = raw_path.resolve()
+    if not hp.is_file():
+        raise FileNotFoundError(f"Hessian map file not found: {hp}")
+    if suffix == ".npz":
+        loaded = np.load(str(hp), allow_pickle=False)
+        try:
+            if not hasattr(loaded, "files"):
+                raise ValueError(
+                    f"Expected .npz archive for --hessian-map, got {type(loaded).__name__}: {hp}"
+                )
+            out: dict[str, Any] = {}
+            for k in loaded.files:
+                arr = np.asarray(loaded[k])
+                if not np.issubdtype(arr.dtype, np.floating):
+                    raise ValueError(
+                        f"Hessian tensor {k!r} in {hp} must be floating-point, got {arr.dtype}"
+                    )
+                out[str(k)] = arr
+            return out
+        finally:
+            close_fn = getattr(loaded, "close", None)
+            if callable(close_fn):
+                close_fn()
+    if suffix == ".safetensors":
+        from fast_shared.safetensors_stream import (
+            _scan_safetensors_file_strict,
+            bf16_u16_to_f32,
+            load_safetensors_file,
+        )
+
+        locs = _scan_safetensors_file_strict(hp)
+        for k, loc in locs.items():
+            if loc.dtype not in ("F16", "BF16", "F32", "F64"):
+                raise ValueError(
+                    f"Hessian tensor {k!r} in {hp} must be F16/BF16/F32/F64, got {loc.dtype!r}"
+                )
+        raw, _ = load_safetensors_file(hp)
+        out = {}
+        while raw:
+            k, rt = raw.popitem()
+            if rt.dtype == "BF16":
+                out[str(k)] = bf16_u16_to_f32(rt.array)
+            else:
+                out[str(k)] = np.asarray(rt.array)
+        return out
+    raise ValueError(
+        f"Unsupported --hessian-map extension {raw_suffix!r} for {hp}; expected '.safetensors' or '.npz'"
+    )
+
+
 def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     import numpy as np
     from fast_shared.bench import (
@@ -1045,6 +1101,37 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
     except ValueError as exc:
         parser.error(str(exc))
 
+    hessian_path = getattr(args, "hessian_map", None)
+    ldlq_direction = getattr(args, "ldlq_direction", None)
+    xort_codec = str(getattr(args, "xort_codec", "xort_g128"))
+    if args.format == "e8" and (hessian_path is not None or ldlq_direction is not None):
+        parser.error("--hessian-map and --ldlq-direction are not supported with --format e8")
+    if (
+        args.format == "xort"
+        and xort_codec != "xort3_g128"
+        and (hessian_path is not None or ldlq_direction is not None)
+    ):
+        parser.error(
+            f"--hessian-map and --ldlq-direction require --xort-codec xort3_g128 (got {xort_codec!r})"
+        )
+    if (
+        args.format == "l5"
+        and str(args.l5_codec) == "l5_box_g64"
+        and (hessian_path is not None or ldlq_direction is not None)
+    ):
+        parser.error(
+            "--hessian-map and --ldlq-direction require --l5-codec l5_d8_g128_4bpw or l5_d8_g128_3bpw"
+        )
+    if hessian_path is not None:
+        raw_hp = Path(hessian_path).expanduser()
+        if raw_hp.suffix.lower() not in (".safetensors", ".npz"):
+            parser.error(
+                f"Unsupported --hessian-map extension {raw_hp.suffix!r}; expected '.safetensors' or '.npz'"
+            )
+        hp_chk = raw_hp.resolve()
+        if not hp_chk.is_file():
+            parser.error(f"Hessian map file not found: {hp_chk}")
+
     try:
         with optional_locked_swap_window(
             args.lock_path,
@@ -1055,8 +1142,9 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
             try:
                 h_diag_map = None
                 if getattr(args, "h_diag_npz", None):
-                    z = np.load(str(args.h_diag_npz), allow_pickle=False)
-                    h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+                    with np.load(str(args.h_diag_npz), allow_pickle=False) as z:
+                        h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+                hessian_map = _load_hessian_map(hessian_path) if hessian_path is not None else None
                 out_dir = Path(args.output).expanduser().resolve()
                 if args.format == "e8":
                     from fast_shared.e8_lattice import save_e8_model_dir
@@ -1079,8 +1167,22 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                 elif args.format == "xort":
                     from fast_shared.xort_io import save_xort_model_dir
 
-                    man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
-                    payload = {"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}
+                    man = save_xort_model_dir(
+                        eng.model,
+                        out_dir,
+                        codec=xort_codec,
+                        h_diag_map=h_diag_map,
+                        hessian_map=hessian_map,
+                        ldlq_direction=ldlq_direction,
+                    )
+                    payload = {
+                        "format": "xort",
+                        "codec": getattr(man, "codec", xort_codec),
+                        "root": str(man.root),
+                        "layers": len(man.layer_files),
+                    }
+                    if ldlq_direction is not None:
+                        payload["ldlq_direction"] = ldlq_direction
                 else:
                     from fast_shared.l5_io import save_l5_model_dir
 
@@ -1094,6 +1196,8 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                         h_diag_map=h_diag_map,
                         adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
                         use_esg=bool(args.use_esg),
+                        hessian_map=hessian_map,
+                        ldlq_direction=ldlq_direction,
                     )
                     payload = {
                         "format": "l5",
@@ -1104,6 +1208,8 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                         "input_transform": man.input_transform,
                         "layers": len(man.layer_files),
                     }
+                    if ldlq_direction is not None:
+                        payload["ldlq_direction"] = ldlq_direction
                 if lock_info is not None:
                     payload["lock_telemetry"] = lock_info.finalize()
                 print(json.dumps(payload, indent=2))
@@ -1461,6 +1567,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="l5_box_g64",
         help="L5 lattice codec (l5_box_g64 default, l5_d8_g128_4bpw 4.0bpw D_8, l5_d8_g128_3bpw 3.0bpw D_8)",
     )
+    p_pl.add_argument(
+        "--xort-codec",
+        choices=("xort_g128", "xort3_g128"),
+        default="xort_g128",
+        help="XOR-Trellis codec when --format xort (xort_g128 2.25bpw default, xort3_g128 3.25bpw dense)",
+    )
     p_pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
     p_pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4, help="L5 box bits (4=R4 3.0bpw, 5=R5 4.0bpw)")
     p_pl.add_argument("--e8-bits", type=int, choices=(2, 3), default=2, help="E8 bit-width (2=wc1_c default, 3=E8-3b)")
@@ -1473,6 +1585,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable L5 dual-grid companding (default: enabled for R4/R5, disabled for R3; pass --no-dual-grid to disable)",
     )
     p_pl.add_argument("--h-diag-npz", default=None, help="Optional .npz mapping projection stems to diagonal H_ii curvature")
+    p_pl.add_argument(
+        "--hessian-map",
+        default=None,
+        help="Optional .safetensors or .npz mapping projection stems to full (K, K) Hessians H for Block-LDLQ(128)",
+    )
+    p_pl.add_argument(
+        "--ldlq-direction",
+        choices=("bwd", "fwd", "auto"),
+        default=None,
+        help="Optional Block-LDLQ(128) sweep direction override (bwd, fwd, auto; default: codec default)",
+    )
     p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
     p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_d channel permutation when down_proj H_ii is given")
     p_pl.add_argument(
