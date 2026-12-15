@@ -1810,6 +1810,13 @@ def _pack_mixed_bit_checkpoint_guarded(
         "n_hot_per_layer": n_hot_list,
         "expert_permutation": new_to_old_list,
         "expert_permutation_file": manifest_path.name,
+        "cascaded_repack": {
+            "hot_q4_preserved_bit_exact_layers": int(hot_bit_exact_layers),
+            "cold_q3_requantized_experts": int(cold_requant_experts),
+            "lossy_transitions": (
+                ["q4_g64->q3_g64"] if int(cold_requant_experts) > 0 else []
+            ),
+        },
     }
     cfg_raw["mixed_bit_experts"] = mixed_meta
     if isinstance(cfg_raw.get("text_config"), dict):

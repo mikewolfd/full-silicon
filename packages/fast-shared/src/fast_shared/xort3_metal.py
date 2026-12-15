@@ -84,6 +84,8 @@ DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M: int = 16
 DEFAULT_XORT3_ALPHA_GRID_1A: tuple[float, ...] = (0.80,)
 DEFAULT_XORT3_ALPHA_GRID_2A: tuple[float, ...] = (0.72, 0.90)
 DEFAULT_XORT3_LDLQ_DAMP_FRAC: float = 0.05
+DEFAULT_XORT3_DEAD_FLOOR_FRAC: float = 0.10  # fs-ficg: prevents Viterbi dead-channel garbage-dump
+XORT3_DEAD_CHANNEL_EPS: float = 1e-12
 
 # Verified `FP5-wide11` 32-level symmetric palette (exact dual-zero + ±11 log tail reach;
 # every entry is an exact dyadic FP16 value).
@@ -1829,12 +1831,21 @@ def _prepare_h_diag_blocks_np(
     orig_prefix: tuple[int, ...],
     k_dim: int,
     n_g128: int,
+    dead_floor_frac: float = DEFAULT_XORT3_DEAD_FLOOR_FRAC,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build padded ``(n_rows, n_g128, 128)`` weights for Viterbi & scale opt (zero on pad cols)."""
+    """Build padded ``(n_rows, n_g128, 128)`` weights for Viterbi & scale opt (zero on pad cols).
+
+    Mixed active+dead blocks floor dead valid channels (``h <= 1e-12``) to
+    ``dead_floor_frac * mean_alive`` (``fs-ficg``) to prevent coupled Viterbi
+    garbage-dumping into zero-weight channels while keeping pad cols at ``0.0``.
+    """
     k_pad = n_g128 * XORT3_GROUP_SIZE
     n_rows = int(math.prod(orig_prefix))
     valid_mask = np.zeros((k_pad,), dtype=np.float64)
     valid_mask[:k_dim] = 1.0
+    df_dead = float(dead_floor_frac)
+    if not math.isfinite(df_dead) or df_dead < 0.0:
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac}")
 
     if h_diag is None:
         om_pad = np.broadcast_to(valid_mask[None, :], (n_rows, k_pad)).copy()
@@ -1863,10 +1874,19 @@ def _prepare_h_diag_blocks_np(
 
     om_blk = om_pad.reshape(n_rows, n_g128, XORT3_GROUP_SIZE)
     valid_blk = valid_mask.reshape(1, n_g128, XORT3_GROUP_SIZE)
-    blk_sum = np.sum(om_blk, axis=-1, keepdims=True)
+    valid_bool = valid_blk > 0.0
     valid_cnt = np.maximum(np.sum(valid_blk, axis=-1, keepdims=True), 1.0)
-    om_prob = np.where(blk_sum > 0.0, om_blk / np.maximum(blk_sum, 1e-300), valid_blk / valid_cnt)
-    om_vit = np.where(blk_sum > 0.0, om_blk, valid_blk)
+    alive_bool = valid_bool & (om_blk > XORT3_DEAD_CHANNEL_EPS)
+    alive_cnt = np.sum(alive_bool, axis=-1, keepdims=True)
+    has_alive = alive_cnt > 0
+    if h_diag is not None and df_dead > 0.0:
+        alive_sum = np.sum(np.where(alive_bool, om_blk, 0.0), axis=-1, keepdims=True)
+        mean_alive = np.where(has_alive, alive_sum / np.maximum(alive_cnt, 1), 0.0)
+        dead_valid = valid_bool & (~alive_bool) & has_alive
+        om_blk = np.where(dead_valid, np.maximum(om_blk, df_dead * mean_alive), om_blk)
+    blk_sum = np.sum(om_blk, axis=-1, keepdims=True)
+    om_prob = np.where(has_alive, om_blk / np.maximum(blk_sum, 1e-300), valid_blk / valid_cnt)
+    om_vit = np.where(has_alive, om_blk, valid_blk)
     return om_vit, om_prob
 
 
@@ -2019,17 +2039,37 @@ def _quantize_xort3_blocks(
 
 
 def _cholesky_damped_f64(H_in: np.ndarray, *, damp_frac: float) -> tuple[np.ndarray, np.ndarray]:
-    """Symmetrize, ridge-damp (``damp_frac * mean(diag(H))``), and Cholesky-factor ``H = Lc Lc^T``."""
+    """Symmetrize, decouple dead channels, alive-only ridge-damp, and factor ``H = Lc Lc^T``.
+
+    Dead channels (``diag(H) <= 1e-12``, ``fs-ficg`` Part C) are excluded from ``mean_d`` so they
+    cannot dilute damping, decoupled from active rows/cols (zero off-diagonals) so LDLQ error
+    feedback never dumps into them, and assigned ``diag[dead] = mean_alive`` prior to damping.
+    All-dead Hessians return the exact isotropic identity factor. All damping floors and spectral
+    jitter retries are strictly scale-relative (no fixed ``1e-6`` or ``1.0`` floor).
+    """
+    df = float(damp_frac)
+    if not math.isfinite(df) or df < 0.0:
+        raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac!r}")
     H = np.asarray(H_in, dtype=np.float64)
     if H.ndim != 2 or H.shape[0] != H.shape[1]:
         raise ValueError(f"Expected square 2D Hessian (K, K), got shape {H.shape}")
     if not np.all(np.isfinite(H)):
         raise ValueError("Hessian H must contain only finite values")
     k_dim = int(H.shape[0])
+    if k_dim == 0:
+        return np.empty((0, 0), dtype=np.float64), np.empty((0,), dtype=np.float64)
     H = 0.5 * (H + H.T)
     diag = np.diag(H)
-    mean_d = float(np.mean(diag))
-    damp = max(float(damp_frac) * max(mean_d, 0.0), 1e-6)
+    alive = diag > XORT3_DEAD_CHANNEL_EPS
+    if not bool(np.any(alive)):
+        return np.eye(k_dim, dtype=np.float64), np.ones((k_dim,), dtype=np.float64)
+    mean_d = float(np.mean(diag[alive]))
+    dead = ~alive
+    if bool(np.any(dead)):
+        H[dead, :] = 0.0
+        H[:, dead] = 0.0
+        H[dead, dead] = mean_d
+    damp = max(df * mean_d, 1e-12 * mean_d, 1e-300)
     H_d = H.copy()
     H_d[np.diag_indices(k_dim)] += damp
     try:
@@ -2040,7 +2080,7 @@ def _cholesky_damped_f64(H_in: np.ndarray, *, damp_frac: float) -> tuple[np.ndar
             Lc = np.linalg.cholesky(H_d)
         except np.linalg.LinAlgError:
             eig_min = float(np.min(np.linalg.eigvalsh(H_d)))
-            scale_ref = max(abs(eig_min), float(np.max(np.abs(np.diag(H_d)))), 1.0)
+            scale_ref = max(abs(eig_min), float(np.max(np.abs(np.diag(H_d)))), mean_d, 1e-300)
             shift = max(-eig_min, 0.0) + max(damp, 1e-6 * scale_ref)
             Lc_ok: np.ndarray | None = None
             for _ in range(8):
@@ -2140,6 +2180,7 @@ def quantize_xort3_weights(
     normalize_omega: bool = True,
     chunk_blocks: int = 2048,
     return_stats: bool = False,
+    dead_floor_frac: float = DEFAULT_XORT3_DEAD_FLOOR_FRAC,
 ) -> tuple[Any, Any] | tuple[Any, Any, Xort3QuantStats]:
     """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into ``3.250 bpw`` ``xort3_g128``.
 
@@ -2161,6 +2202,9 @@ def quantize_xort3_weights(
     df = float(damp_frac)
     if not math.isfinite(df) or df < 0.0:
         raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac}")
+    df_dead = float(dead_floor_frac)
+    if not math.isfinite(df_dead) or df_dead < 0.0:
+        raise ValueError(f"dead_floor_frac must be finite and >= 0, got {dead_floor_frac}")
     eff_chunk = _validate_positive_int(chunk_blocks, "chunk_blocks")
 
     if alpha_grid is not None:
@@ -2285,7 +2329,11 @@ def quantize_xort3_weights(
             )
         )
         om_vit_blk, _ = _prepare_h_diag_blocks_np(
-            h_diag_np, orig_prefix=orig_prefix, k_dim=k_dim, n_g128=n_g128
+            h_diag_np,
+            orig_prefix=orig_prefix,
+            k_dim=k_dim,
+            n_g128=n_g128,
+            dead_floor_frac=df_dead,
         )
         n_blocks = n_rows * n_g128
         rec_b, cod_b, bnd_b, sc_b = _quantize_xort3_blocks(
@@ -2337,6 +2385,7 @@ def quantize_xort3_weights(
 __all__ = [
     "DEFAULT_XORT3_ALPHA_GRID_1A",
     "DEFAULT_XORT3_ALPHA_GRID_2A",
+    "DEFAULT_XORT3_DEAD_FLOOR_FRAC",
     "DEFAULT_XORT3_LDLQ_DAMP_FRAC",
     "DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M",
     "PAL32_RMS",

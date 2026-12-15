@@ -497,7 +497,7 @@ def test_pack_omx_xort_mixed_hot_mxfp4_zero_double_quant_and_affine_q4_cpu(tmp_p
     )
     assert y_hot.shape == (2, 64) and np.all(np.isfinite(y_hot))
 
-    # 2. Mixed hot affine_q4_g64 + cold XORT
+    # 2. Mixed hot affine_q4_g64 + cold XORT (requires explicit allow_lossy_hot_repack=True post-fs-bgpy)
     out_q4 = tmp_path / "out_omx_q4"
     rep_q4 = pack_gpt_oss_checkpoint(
         src_dir,
@@ -507,6 +507,7 @@ def test_pack_omx_xort_mixed_hot_mxfp4_zero_double_quant_and_affine_q4_cpu(tmp_p
         n_alpha=1,
         n_hot=3,
         hot_format="affine_q4_g64",
+        allow_lossy_hot_repack=True,
         calibration=cal,
         force_cpu=True,
     )

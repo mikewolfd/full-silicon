@@ -302,10 +302,67 @@ def pack_e8_block8_ldlq(
         d8 = [np.eye(8, dtype=np.float64) for _ in range(k_dim // 8)]
         use_prop = False
     else:
-        h_mat = np.asarray(H_rot, dtype=np.float64).copy()
-        h_mat.flat[:: k_dim + 1] += float(damp) * float(np.mean(np.diag(h_mat)))
-        u8, d8 = _block_udut_factorize(h_mat, 8)
-        use_prop = True
+        h_raw = np.asarray(H_rot, dtype=np.float64)
+        if h_raw.shape != (k_dim, k_dim):
+            raise ValueError(f"Expected H_rot of shape ({k_dim}, {k_dim}), got {h_raw.shape}")
+        if not bool(np.all(np.isfinite(h_raw))):
+            raise ValueError("H_rot must contain only finite values")
+        h_sym = 0.5 * (h_raw + h_raw.T)
+        diag = np.diag(h_sym)
+        alive = diag > 1e-12
+        n_alive = int(np.count_nonzero(alive))
+        if n_alive == 0:
+            # All-zero / all-dead H_rot: fall back cleanly to identity RTN without LinAlgError (fs-ficg).
+            u8 = np.eye(k_dim, dtype=np.float64)
+            d8 = [np.eye(8, dtype=np.float64) for _ in range(k_dim // 8)]
+            use_prop = False
+        else:
+            mean_d = float(np.mean(diag[alive]))
+            h_base = h_sym.copy()
+            dead = ~alive
+            if bool(np.any(dead)):
+                # Decouple dead channels from active channels & set diagonal to alive-only mean_d (fs-ficg).
+                h_base[dead, :] = 0.0
+                h_base[:, dead] = 0.0
+                h_base[dead, dead] = mean_d
+            damp_f = float(damp)
+            if not math.isfinite(damp_f) or damp_f < 0.0:
+                raise ValueError(f"damp must be finite and >= 0, got {damp!r}")
+            base_shift = damp_f * mean_d
+            jitter_unit = max(base_shift, 1e-6 * mean_d)
+            shifts: list[float] = [base_shift] if damp_f > 0.0 else [0.0]
+            for mult in (2.0, 5.0, 10.0, 50.0, 100.0):
+                shifts.append(jitter_unit * mult)
+
+            u8 = None
+            d8 = None
+            for sh in shifts:
+                h_try = h_base.copy()
+                if sh > 0.0:
+                    h_try.flat[:: k_dim + 1] += sh
+                try:
+                    u8, d8 = _block_udut_factorize(h_try, 8)
+                    break
+                except np.linalg.LinAlgError:
+                    continue
+
+            if u8 is None or d8 is None:
+                # Bounded spectral shift handles mildly/moderately indefinite H_rot without crashing.
+                try:
+                    eig_min = float(np.min(np.linalg.eigvalsh(h_base)))
+                    scale_ref = max(mean_d, abs(eig_min), float(np.max(np.diag(h_base))))
+                    spec_shift = max(base_shift, -eig_min + max(jitter_unit, 1e-4 * scale_ref))
+                    h_try = h_base.copy()
+                    h_try.flat[:: k_dim + 1] += spec_shift
+                    u8, d8 = _block_udut_factorize(h_try, 8)
+                except np.linalg.LinAlgError:
+                    u8 = np.eye(k_dim, dtype=np.float64)
+                    d8 = [np.eye(8, dtype=np.float64) for _ in range(k_dim // 8)]
+                    use_prop = False
+                else:
+                    use_prop = True
+            else:
+                use_prop = True
 
     grid = (0.75, 0.85, 0.95, 1.05, 1.15, 1.25) if bits == 2 else (1.45, 1.60, 1.75, 1.90, 2.05, 2.20)
     signs = (1.0, -1.0) if compand else (1.0,)

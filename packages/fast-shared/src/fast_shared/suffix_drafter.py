@@ -33,12 +33,16 @@ if TYPE_CHECKING:
 
 from .grammar import (
     _effective_rollback_cap,
+    _guarded_vocab_limit,
+    _resolve_vocab_limit,
+    consume_tokens_non_poisoning,
     matcher_has_any_pruned_token as _matcher_has_any_pruned_token,
     preserve_whitespace_guards,
     rollback_matcher_exact,
     supports_deep_copy,
     supports_zero_clone_rollback,
     take_ff_prefix,
+    validate_token_non_poisoning,
 )
 
 _SENTINEL: int = -1
@@ -227,45 +231,46 @@ def prune_tree_with_grammar(
         survived: set[int] = {0}
         stack: list[tuple[int, int]] = [(0, 0)]
         consumed_depth = 0
-        try:
-            while stack:
-                u, pos = stack[-1]
-                ch = children[u]
-                if pos >= len(ch):
-                    stack.pop()
-                    if u != 0:
+        with preserve_whitespace_guards(matcher):
+            try:
+                while stack:
+                    u, pos = stack[-1]
+                    ch = children[u]
+                    if pos >= len(ch):
+                        stack.pop()
+                        if u != 0:
+                            rollback_matcher_exact(matcher, 1)
+                            consumed_depth -= 1
+                        continue
+                    stack[-1] = (u, pos + 1)
+                    j = ch[pos]
+                    dt = int(tree.tokens[j])
+                    if not _token_in_bounds(dt, stop_token_ids, eff_vocab_size, old_to_new):
+                        continue
+                    if int(matcher.try_consume_tokens([dt])) != 1:
+                        continue
+                    consumed_depth += 1
+                    stopped = bool(matcher.is_stopped())
+                    ff = [] if stopped else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
+                    has_pruned = (
+                        (not stopped)
+                        and (not ff)
+                        and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
+                    )
+                    is_terminal = stopped or bool(ff) or (not has_pruned)
+                    if strict_ff_boundary and is_terminal:
                         rollback_matcher_exact(matcher, 1)
                         consumed_depth -= 1
-                    continue
-                stack[-1] = (u, pos + 1)
-                j = ch[pos]
-                dt = int(tree.tokens[j])
-                if not _token_in_bounds(dt, stop_token_ids, eff_vocab_size, old_to_new):
-                    continue
-                if int(matcher.try_consume_tokens([dt])) != 1:
-                    continue
-                consumed_depth += 1
-                stopped = bool(matcher.is_stopped())
-                ff = [] if stopped else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
-                has_pruned = (
-                    (not stopped)
-                    and (not ff)
-                    and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
-                )
-                is_terminal = stopped or bool(ff) or (not has_pruned)
-                if strict_ff_boundary and is_terminal:
-                    rollback_matcher_exact(matcher, 1)
-                    consumed_depth -= 1
-                    continue
-                survived.add(j)
-                if is_terminal or not children[j] or consumed_depth >= eff_max_d:
-                    rollback_matcher_exact(matcher, 1)
-                    consumed_depth -= 1
-                else:
-                    stack.append((j, 0))
-        finally:
-            if consumed_depth > 0:
-                rollback_matcher_exact(matcher, consumed_depth)
+                        continue
+                    survived.add(j)
+                    if is_terminal or not children[j] or consumed_depth >= eff_max_d:
+                        rollback_matcher_exact(matcher, 1)
+                        consumed_depth -= 1
+                    else:
+                        stack.append((j, 0))
+            finally:
+                if consumed_depth > 0:
+                    rollback_matcher_exact(matcher, consumed_depth)
 
         kept_toks = [root_tok]
         kept_parents = [-1]
@@ -316,7 +321,9 @@ def prune_tree_with_grammar(
         else:
             sim_child = sim_parent.deep_copy()
 
-        if not sim_child.consume_token(dt):
+        if not consume_tokens_non_poisoning(
+            sim_child, [dt], allow_guard_fail_open=True, vocab_size=eff_vocab_size
+        ):
             continue
 
         stopped = bool(sim_child.is_stopped())
@@ -893,27 +900,69 @@ class SessionSuffixTree:
 
         # Filter to high-precision matches near `max_mlen` and compute occurrence weights.
         mlen_floor = max(self.min_ngram, max_mlen - 1) if max_mlen >= 5 else max_mlen
-        weighted_hits: list[tuple[int, float]] = []
-        first_tok_weights: dict[int, float] = {}
-        total_w = 0.0
-        has_recent = False
+        raw_hits: list[tuple[int, float, int, bool]] = []
+        distinct_first_toks: dict[int, None] = {}
         for occ, mlen in hits:
             if mlen < mlen_floor:
                 continue
             w = 1.0 if mlen == max_mlen else 0.35
-            if occ >= req_start:
+            is_rec = occ >= req_start
+            if is_rec:
                 w *= 1.15
-                has_recent = True
             nt = ring[(occ + 1) & rmask]
             if nt == _SENTINEL:
                 continue
-            weighted_hits.append((occ, w))
-            first_tok_weights[nt] = first_tok_weights.get(nt, 0.0) + w
-            total_w += w
+            raw_hits.append((occ, w, nt, is_rec))
+            distinct_first_toks[nt] = None
+
+        if not raw_hits:
+            self._k0_fallbacks += 1
+            return _singleton_tree(root_tok)
+
+        # Pre-mask candidate root mass to active grammar set A_t BEFORE computing top_share,
+        # _effective_budget, trie construction, and confidence (fs-idrn / W3-5B thm_W3_5B_1).
+        eff_vocab_size = _resolve_eff_vocab_size(vocab_size, json_gram)
+        if matcher is not None:
+            eff_vocab_size = _resolve_vocab_limit(matcher, eff_vocab_size)
+            if matcher.is_stopped() or not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
+                self._k0_fallbacks += 1
+                return _singleton_tree(root_tok, match_len=max_mlen, hit_count=0)
+            legal_root_toks: set[int] = set()
+            for nt in distinct_first_toks:
+                if not _token_in_bounds(nt, stop_token_ids, eff_vocab_size, old_to_new):
+                    continue
+                if validate_token_non_poisoning(matcher, nt, vocab_size=eff_vocab_size):
+                    legal_root_toks.add(nt)
+            if not legal_root_toks:
+                self._k0_fallbacks += 1
+                return _singleton_tree(root_tok, match_len=max_mlen, hit_count=0)
+            weighted_hits: list[tuple[int, float]] = []
+            first_tok_weights: dict[int, float] = {}
+            total_w = 0.0
+            has_recent = False
+            for occ, w, nt, is_rec in raw_hits:
+                if nt not in legal_root_toks:
+                    continue
+                weighted_hits.append((occ, w))
+                first_tok_weights[nt] = first_tok_weights.get(nt, 0.0) + w
+                total_w += w
+                if is_rec:
+                    has_recent = True
+        else:
+            weighted_hits = []
+            first_tok_weights = {}
+            total_w = 0.0
+            has_recent = False
+            for occ, w, nt, is_rec in raw_hits:
+                weighted_hits.append((occ, w))
+                first_tok_weights[nt] = first_tok_weights.get(nt, 0.0) + w
+                total_w += w
+                if is_rec:
+                    has_recent = True
 
         if not weighted_hits or total_w <= 0.0:
             self._k0_fallbacks += 1
-            return _singleton_tree(root_tok)
+            return _singleton_tree(root_tok, match_len=max_mlen, hit_count=0)
 
         top_share = max(first_tok_weights.values()) / total_w
         eff_budget = self._effective_budget(
@@ -923,15 +972,10 @@ class SessionSuffixTree:
             self._k0_fallbacks += 1
             return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
 
-        # Check grammar root precondition before spending time expanding the trie.
-        eff_vocab_size = _resolve_eff_vocab_size(vocab_size, json_gram)
         max_depth = eff_budget - 1
         use_zc_matcher = False
         root_sim: Any = None
         if matcher is not None:
-            if matcher.is_stopped() or not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
-                self._k0_fallbacks += 1
-                return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
             use_zc_matcher = supports_zero_clone_rollback(matcher, max_depth)
             if not use_zc_matcher and not supports_deep_copy(matcher):
                 rb_cap = _effective_rollback_cap(matcher, max_depth)
@@ -981,52 +1025,53 @@ class SessionSuffixTree:
             if use_zc_matcher and matcher is not None:
                 cur_trie = 0
                 consumed_depth = 0
-                try:
-                    while len(out_tokens) < eff_budget:
-                        ch_map = trie_children[cur_trie]
-                        if not ch_map:
-                            break
-                        # Timsort is stable: preserves exact insertion-order tie-breaking of `cw > best_w`.
-                        ordered_ch = sorted(ch_map.items(), key=lambda kv: -trie_w[kv[1]])
-                        best_child = -1
-                        best_terminal = False
-                        for tok, cnid in ordered_ch:
-                            if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
-                                continue
-                            if int(matcher.try_consume_tokens([tok])) != 1:
-                                continue
-                            consumed_depth += 1
-                            stopped = bool(matcher.is_stopped())
-                            ff = (
-                                []
-                                if stopped
-                                else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
-                            )
-                            has_p = (
-                                (not stopped)
-                                and (not ff)
-                                and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
-                            )
-                            term = stopped or bool(ff) or (not has_p)
-                            if strict_ff_boundary and term:
-                                rollback_matcher_exact(matcher, 1)
-                                consumed_depth -= 1
-                                continue
-                            best_child = cnid
-                            best_terminal = term
-                            break
-                        if best_child < 0:
-                            break
-                        cur_out = len(out_tokens)
-                        out_tokens.append(trie_tok[best_child])
-                        out_parents.append(cur_out - 1)
-                        out_depths.append(out_depths[-1] + 1)
-                        if best_terminal:
-                            break
-                        cur_trie = best_child
-                finally:
-                    if consumed_depth > 0:
-                        rollback_matcher_exact(matcher, consumed_depth)
+                with preserve_whitespace_guards(matcher):
+                    try:
+                        while len(out_tokens) < eff_budget:
+                            ch_map = trie_children[cur_trie]
+                            if not ch_map:
+                                break
+                            # Timsort is stable: preserves exact insertion-order tie-breaking of `cw > best_w`.
+                            ordered_ch = sorted(ch_map.items(), key=lambda kv: -trie_w[kv[1]])
+                            best_child = -1
+                            best_terminal = False
+                            for tok, cnid in ordered_ch:
+                                if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
+                                    continue
+                                if int(matcher.try_consume_tokens([tok])) != 1:
+                                    continue
+                                consumed_depth += 1
+                                stopped = bool(matcher.is_stopped())
+                                ff = (
+                                    []
+                                    if stopped
+                                    else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
+                                )
+                                has_p = (
+                                    (not stopped)
+                                    and (not ff)
+                                    and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
+                                )
+                                term = stopped or bool(ff) or (not has_p)
+                                if strict_ff_boundary and term:
+                                    rollback_matcher_exact(matcher, 1)
+                                    consumed_depth -= 1
+                                    continue
+                                best_child = cnid
+                                best_terminal = term
+                                break
+                            if best_child < 0:
+                                break
+                            cur_out = len(out_tokens)
+                            out_tokens.append(trie_tok[best_child])
+                            out_parents.append(cur_out - 1)
+                            out_depths.append(out_depths[-1] + 1)
+                            if best_terminal:
+                                break
+                            cur_trie = best_child
+                    finally:
+                        if consumed_depth > 0:
+                            rollback_matcher_exact(matcher, consumed_depth)
             else:
                 cur_trie = 0
                 cur_out = 0
@@ -1047,10 +1092,14 @@ class SessionSuffixTree:
                             continue
                         if matcher is not None:
                             p_sim = sim_by_out[cur_out]
-                            if p_sim is None or not p_sim.validate_tokens([tok]):
+                            if p_sim is None or not validate_token_non_poisoning(
+                                p_sim, tok, vocab_size=eff_vocab_size
+                            ):
                                 continue
                             c_sim = p_sim.deep_copy()
-                            if not c_sim.consume_token(tok):
+                            if not consume_tokens_non_poisoning(
+                                c_sim, [tok], allow_guard_fail_open=True, vocab_size=eff_vocab_size
+                            ):
                                 continue
                             stopped = bool(c_sim.is_stopped())
                             ff = [] if stopped else [int(t) for t in c_sim.compute_ff_tokens() if int(t) not in stop_token_ids]
@@ -1085,72 +1134,73 @@ class SessionSuffixTree:
                 out_paths: list[tuple[int, ...]] = [()]
                 out_can_expand: list[bool] = [True]
                 cur_path: list[int] = []
-                try:
-                    while heap and len(out_tokens) < eff_budget:
-                        _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
-                        tok = trie_tok[cnid]
-                        if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
-                            continue
-                        if not out_can_expand[parent_out]:
-                            continue
+                with preserve_whitespace_guards(matcher):
+                    try:
+                        while heap and len(out_tokens) < eff_budget:
+                            _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
+                            tok = trie_tok[cnid]
+                            if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
+                                continue
+                            if not out_can_expand[parent_out]:
+                                continue
 
-                        target_path = out_paths[parent_out]
-                        lca = 0
-                        lim = min(len(cur_path), len(target_path))
-                        while lca < lim and cur_path[lca] == target_path[lca]:
-                            lca += 1
-                        if len(cur_path) > lca:
-                            rollback_matcher_exact(matcher, len(cur_path) - lca)
-                            del cur_path[lca:]
-                        if lca < len(target_path):
-                            need = list(target_path[lca:])
-                            n_ok = int(matcher.try_consume_tokens(need))
-                            cur_path.extend(need[:n_ok])
-                            if n_ok != len(need):
-                                raise RuntimeError(
-                                    f"Zero-clone suffix tree replay failed: consumed {n_ok}/{len(need)} parent tokens."
-                                )
+                            target_path = out_paths[parent_out]
+                            lca = 0
+                            lim = min(len(cur_path), len(target_path))
+                            while lca < lim and cur_path[lca] == target_path[lca]:
+                                lca += 1
+                            if len(cur_path) > lca:
+                                rollback_matcher_exact(matcher, len(cur_path) - lca)
+                                del cur_path[lca:]
+                            if lca < len(target_path):
+                                need = list(target_path[lca:])
+                                n_ok = int(matcher.try_consume_tokens(need))
+                                cur_path.extend(need[:n_ok])
+                                if n_ok != len(need):
+                                    raise RuntimeError(
+                                        f"Zero-clone suffix tree replay failed: consumed {n_ok}/{len(need)} parent tokens."
+                                    )
 
-                        if int(matcher.try_consume_tokens([tok])) != 1:
-                            continue
-                        cur_path.append(tok)
-                        stopped = bool(matcher.is_stopped())
-                        ff = (
-                            []
-                            if stopped
-                            else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
-                        )
-                        has_p = (
-                            (not stopped)
-                            and (not ff)
-                            and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
-                        )
-                        is_term = stopped or bool(ff) or (not has_p)
-                        if strict_ff_boundary and is_term:
-                            rollback_matcher_exact(matcher, 1)
-                            cur_path.pop()
-                            continue
+                            if int(matcher.try_consume_tokens([tok])) != 1:
+                                continue
+                            cur_path.append(tok)
+                            stopped = bool(matcher.is_stopped())
+                            ff = (
+                                []
+                                if stopped
+                                else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
+                            )
+                            has_p = (
+                                (not stopped)
+                                and (not ff)
+                                and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
+                            )
+                            is_term = stopped or bool(ff) or (not has_p)
+                            if strict_ff_boundary and is_term:
+                                rollback_matcher_exact(matcher, 1)
+                                cur_path.pop()
+                                continue
 
-                        can_expand = not is_term
-                        new_out = len(out_tokens)
-                        out_tokens.append(tok)
-                        out_parents.append(parent_out)
-                        out_depths.append(depth)
-                        out_paths.append(target_path + (tok,))
-                        out_can_expand.append(can_expand)
+                            can_expand = not is_term
+                            new_out = len(out_tokens)
+                            out_tokens.append(tok)
+                            out_parents.append(parent_out)
+                            out_depths.append(depth)
+                            out_paths.append(target_path + (tok,))
+                            out_can_expand.append(can_expand)
 
-                        if can_expand and depth < max_depth:
-                            ch_map = trie_children[cnid]
-                            if ch_map:
-                                nd = depth + 1
-                                gp = gamma_pow[nd]
-                                for _ctok, grand_nid in ch_map.items():
-                                    sc = (trie_w[grand_nid] / total_w) * gp
-                                    tie_seq += 1
-                                    heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
-                finally:
-                    if cur_path:
-                        rollback_matcher_exact(matcher, len(cur_path))
+                            if can_expand and depth < max_depth:
+                                ch_map = trie_children[cnid]
+                                if ch_map:
+                                    nd = depth + 1
+                                    gp = gamma_pow[nd]
+                                    for _ctok, grand_nid in ch_map.items():
+                                        sc = (trie_w[grand_nid] / total_w) * gp
+                                        tie_seq += 1
+                                        heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
+                    finally:
+                        if cur_path:
+                            rollback_matcher_exact(matcher, len(cur_path))
             else:
                 while heap and len(out_tokens) < eff_budget:
                     _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
@@ -1162,10 +1212,14 @@ class SessionSuffixTree:
                     can_expand = True
                     if matcher is not None:
                         p_sim = sim_by_out[parent_out]
-                        if p_sim is None or not p_sim.validate_tokens([tok]):
+                        if p_sim is None or not validate_token_non_poisoning(
+                            p_sim, tok, vocab_size=eff_vocab_size
+                        ):
                             continue
                         c_sim = p_sim.deep_copy()
-                        if not c_sim.consume_token(tok):
+                        if not consume_tokens_non_poisoning(
+                            c_sim, [tok], allow_guard_fail_open=True, vocab_size=eff_vocab_size
+                        ):
                             continue
                         stopped = bool(c_sim.is_stopped())
                         ff = [] if stopped else [int(t) for t in c_sim.compute_ff_tokens() if int(t) not in stop_token_ids]
@@ -1665,7 +1719,7 @@ class ConstrainedMtpWalker:
                     return taken + tail, tail_acc
                 finally:
                     del ctx[-n_ff:]
-                    self.matcher.rollback(n_ff)
+                    rollback_matcher_exact(self.matcher, n_ff)
 
         pl = self._prompt_lookup_candidates(ctx)
         step_i = min(cand_step, len(cands_by_step) - 1) if cands_by_step else 0
@@ -1727,7 +1781,7 @@ class ConstrainedMtpWalker:
                     cand_path = [tok] + tail
             finally:
                 ctx.pop()
-                self.matcher.rollback(n_tok)
+                rollback_matcher_exact(self.matcher, n_tok)
 
             if (len(cand_path) > len(best_path)) or (
                 cand_acc and not best_acc and len(cand_path) == len(best_path)
@@ -1795,6 +1849,7 @@ def verify_constrained_mtp_round(
     can_bypass_ff_fn: Callable[[int], bool] | None = None,
     ff_splice: bool = True,
     default_reason: str = "length",
+    vocab_size: int | None = None,
 ) -> dict[str, Any]:
     """Verify `pending_tokens + draft_path` in-place on `matcher` with zero `deep_copy()` calls.
 
@@ -1851,9 +1906,14 @@ def verify_constrained_mtp_round(
     done = False
     staged_reason = default_reason
     next_pending: list[int] = []
+    eff_vlim = _guarded_vocab_limit(matcher)
+    if vocab_size is not None and not isinstance(vocab_size, bool) and int(vocab_size) > 0:
+        eff_vlim = int(vocab_size) if eff_vlim is None else min(eff_vlim, int(vocab_size))
 
     def _can_bypass(tid: int) -> bool:
-        if tid in stop_ids:
+        if tid in stop_ids or tid < 0:
+            return False
+        if eff_vlim is not None and tid >= eff_vlim:
             return False
         if can_bypass_ff_fn is not None and not bool(can_bypass_ff_fn(tid)):
             return False
@@ -1867,7 +1927,9 @@ def verify_constrained_mtp_round(
             ftok = int(raw_ft)
             if not _can_bypass(ftok):
                 break
-            if not matcher.consume_token(ftok):
+            if not consume_tokens_non_poisoning(
+                matcher, [ftok], allow_guard_fail_open=True, vocab_size=eff_vlim
+            ):
                 raise RuntimeError(f"Deterministic FF consume_token failed on {ftok}")
             matcher_consumed += 1
             staged_output.append(ftok)
@@ -1904,7 +1966,9 @@ def verify_constrained_mtp_round(
                     if j < k_len:
                         ftok = int(ff_cur[0])
                         if _can_bypass(ftok):
-                            if not matcher.consume_token(ftok):
+                            if not consume_tokens_non_poisoning(
+                                matcher, [ftok], allow_guard_fail_open=True, vocab_size=eff_vlim
+                            ):
                                 raise RuntimeError(
                                     f"Deterministic FF consume_token failed on {ftok}"
                                 )
@@ -1945,6 +2009,10 @@ def verify_constrained_mtp_round(
                 staged_reason = "invalid_logits"
                 done = True
                 break
+            if eff_vlim is not None and picked >= eff_vlim:
+                staged_reason = "no_valid_token"
+                done = True
+                break
             if not matcher.validate_tokens([picked]):
                 staged_reason = "no_valid_token"
                 done = True
@@ -1953,7 +2021,9 @@ def verify_constrained_mtp_round(
                 staged_reason = stop_reason_fn(picked)
                 done = True
                 break
-            if not matcher.consume_token(picked):
+            if not consume_tokens_non_poisoning(
+                matcher, [picked], allow_guard_fail_open=True, vocab_size=eff_vlim
+            ):
                 raise RuntimeError(f"choose_row_fn returned unconsumable token {picked}")
             matcher_consumed += 1
             staged_output.append(picked)
@@ -1980,7 +2050,7 @@ def verify_constrained_mtp_round(
             break
     except BaseException:
         if matcher_consumed > 0:
-            matcher.rollback(matcher_consumed)
+            rollback_matcher_exact(matcher, matcher_consumed)
         raise
 
     keep_c = m_pend + accepted_drafts
@@ -1999,6 +2069,29 @@ def verify_constrained_mtp_round(
     }
 
 
+def compute_safe_spec_swa_ring_cap(
+    window_size: int,
+    max_draft_k: int = 7,
+    *,
+    max_l_q: int | None = None,
+) -> int:
+    """Return power-of-2 `swa_ring_cap` preventing pre-SDPA SWA ring clobber during multi-token steps.
+
+    - With `max_l_q` (total query tokens in one verify/jump call): guarantees
+      `swa_ring_cap >= window_size + max_l_q` when `max_l_q > 1` (and `>= window_size` for `L_q <= 1`),
+      rounded up to a power of 2 (`1024` for `W=512`, `2048` for `W=1024`).
+    - With positional/keyword `max_draft_k` (backward-compatible draft count): guarantees
+      `swa_ring_cap >= window_size + max(0, max_draft_k)`.
+    """
+    win = max(1, int(window_size))
+    if max_l_q is not None:
+        lq = max(1, int(max_l_q))
+        req = win if lq <= 1 else (win + lq)
+    else:
+        req = max(1, win + max(0, int(max_draft_k)))
+    return 1 << (req - 1).bit_length()
+
+
 __all__ = [
     "CascadeRouterState",
     "ConstrainedMtpWalker",
@@ -2012,6 +2105,7 @@ __all__ = [
     "SessionSuffixTree",
     "build_causal_mask",
     "build_prompt_ngrams",
+    "compute_safe_spec_swa_ring_cap",
     "prune_tree_with_grammar",
     "resolve_mtp_ff_splice",
     "select_dinkelbach_draft_len",

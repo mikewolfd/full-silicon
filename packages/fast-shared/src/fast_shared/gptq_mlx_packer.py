@@ -417,19 +417,62 @@ def compute_gptq_cholesky_hinv(
     diag = np.diag(H)
     dead = diag <= 1e-12
     has_dead = bool(np.any(dead))
+    alive = ~dead
+    n_alive = int(np.count_nonzero(alive))
+    mean_diag = float(np.mean(diag[alive])) if n_alive > 0 else 1.0
+    if (not np.isfinite(mean_diag)) or mean_diag <= 0.0:
+        mean_diag = 1.0
+
+    # Conceptually decouple quiet/dead channels (`fs-168g`) via block-diagonal H_hat
+    # (H_hat[dead, active] = 0, H_hat[active, dead] = 0, H_hat[dead, dead] = mean_diag)
+    # without mutating dead rows/cols of full H in-place, since the active-subblock solve
+    # reads only H[alive, alive] and writes the exact analytical diagonal directly into U.
+    base_damp = max(float(damp_ratio) * mean_diag, 1e-6)
+    if n_alive == 0:
+        dead_u_f32 = np.float32(1.0 / np.sqrt(mean_diag + base_damp))
+        if np.isfinite(dead_u_f32) and float(dead_u_f32) > 1e-6:
+            return np.diag(np.full(in_d, dead_u_f32, dtype=np.float32)), dead
+        raise np.linalg.LinAlgError("GPTQ Cholesky failed on all-dead Hessian")
+
     if has_dead:
-        H[dead, dead] = 1.0
-    mean_diag = float(np.mean(np.diag(H)))
+        alive_idx = np.flatnonzero(alive)
+        dead_idx = np.flatnonzero(dead)
+        H_alive = np.ascontiguousarray(H[np.ix_(alive_idx, alive_idx)], dtype=np.float32)
+        x_scaled_alive: np.ndarray | None = None
+        if drq_beta == 0.0 and n_tok < n_alive // 2:
+            if isinstance(x_cal_f32, mx.array):
+                mx.eval(x_cal_f32)  # guard: allow-eval
+            x_scaled_alive = (
+                np.ascontiguousarray(np.asarray(x_cal_f32, dtype=np.float32)[:, alive_idx])
+                * np.float32(np.sqrt(scale))
+            )
+        for mult in (1.0, 2.0, 5.0, 10.0, 50.0, 100.0):
+            lam = base_damp * mult
+            dead_u_f32 = np.float32(1.0 / np.sqrt(mean_diag + lam))
+            if (not np.isfinite(dead_u_f32)) or float(dead_u_f32) <= 1e-6:
+                continue
+            U_alive = _cholesky_hinv_upper_cpu(
+                H_alive,
+                x_scaled_np=x_scaled_alive,
+                lam=lam,
+                drq_beta=drq_beta,
+                mean_diag=mean_diag,
+            )
+            if U_alive is not None:
+                U = np.zeros((in_d, in_d), dtype=np.float32)
+                U[np.ix_(alive_idx, alive_idx)] = U_alive
+                U[dead_idx, dead_idx] = dead_u_f32
+                return U, dead
+        raise np.linalg.LinAlgError("GPTQ Cholesky failed even at 100x damping")
 
     x_scaled_np: np.ndarray | None = None
-    if not has_dead and drq_beta == 0.0 and n_tok < in_d // 2:
+    if drq_beta == 0.0 and n_tok < in_d // 2:
         if isinstance(x_cal_f32, mx.array):
             mx.eval(x_cal_f32)  # guard: allow-eval
             x_scaled_np = np.asarray(x_cal_f32, dtype=np.float32) * np.float32(np.sqrt(scale))
         else:
             x_scaled_np = np.asarray(x_cal_f32, dtype=np.float32) * np.float32(np.sqrt(scale))
 
-    base_damp = max(float(damp_ratio) * mean_diag, 1e-6)
     for mult in (1.0, 2.0, 5.0, 10.0, 50.0, 100.0):
         U = _cholesky_hinv_upper_cpu(
             H,
@@ -450,19 +493,52 @@ def compute_mixquant_qep_target(
     *,
     alpha: float = 0.25,
     qep_damp_ratio: float = 0.05,
-) -> tuple[np.ndarray, dict[str, float]]:
-    """Compute MixQuant/QEP cross-layer drift-compensated continuous target weight `W_opt` (`fs-9q0e`).
+    warn_underdetermined: bool = True,
+    skip_if_underdetermined: bool = False,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Compute MixQuant/QEP cross-layer drift-compensated continuous target weight `W_opt` (`fs-9q0e`, `fs-1q05`).
 
     Solves the ridge-regularized least-squares shift minimizing
     `|| X_hat W^T - ((1 - alpha) X_hat + alpha X_fp) W_0^T ||_F^2`:
       `W_opt = W_0 - alpha * W_0 (DeltaX^T X_hat) (H_hat + lam_qep I)^{-1}`,
     where `DeltaX = X_hat - X_fp` and `H_hat = (2/N) X_hat^T X_hat`.
     Uses exact `float64` Woodbury when `N < in_d / 2` for zero float32 cancellation.
+    Emits rank-deficiency warning & metadata (`n_cal_underdetermined`, `qep_underdetermined`,
+    `nullspace_frac`) whenever `N_cal < K` (`fs-1q05`).
     """
     w0 = np.asarray(w0_f32, dtype=np.float32)
     alpha_f = float(alpha)
+    n_tok_raw = int(x_hat_f32.shape[0])
+    in_d_raw = int(w0.shape[1]) if w0.ndim >= 2 else int(x_hat_f32.shape[-1])
+    is_underdetermined = bool(n_tok_raw < in_d_raw)
+    nullspace_frac = float(max(0, in_d_raw - n_tok_raw)) / float(max(1, in_d_raw))
+    base_meta: dict[str, Any] = {
+        "n_cal": int(n_tok_raw),
+        "in_features": int(in_d_raw),
+        "n_cal_underdetermined": is_underdetermined,
+        "qep_underdetermined": is_underdetermined,
+        "nullspace_frac": float(nullspace_frac),
+    }
     if alpha_f <= 0.0:
-        return w0.copy(), {"qep_applied": 0.0, "alpha": 0.0, "rel_weight_shift": 0.0}
+        return w0.copy(), {"qep_applied": 0.0, "alpha": 0.0, "rel_weight_shift": 0.0, **base_meta}
+
+    if is_underdetermined:
+        if warn_underdetermined:
+            warnings.warn(
+                f"MixQuant/QEP calibration is underdetermined (N_cal={n_tok_raw} < in_features={in_d_raw}, "
+                f"nullspace={nullspace_frac:.1%}); ridge QEP can produce an in-sample mirage while "
+                f"degrading OOS MSE when N < K (`fs-1q05`). Collect >= {in_d_raw} non-pad calibration tokens.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if skip_if_underdetermined:
+            return w0.copy(), {
+                "qep_applied": 0.0,
+                "alpha": alpha_f,
+                "rel_weight_shift": 0.0,
+                "qep_skipped_underdetermined": True,
+                **base_meta,
+            }
 
     if isinstance(x_hat_f32, mx.array):
         n_tok = int(x_hat_f32.shape[0])
@@ -484,41 +560,73 @@ def compute_mixquant_qep_target(
         C_delta = (scale * (x_hat_np.T @ (x_hat_np - x_fp_np))).astype(np.float64)
 
     in_d = int(H.shape[0])
-    dead = np.diag(H) <= 1e-12
+    diag = np.diag(H)
+    dead = diag <= 1e-12
     has_dead = bool(np.any(dead))
-    if has_dead:
-        H[dead, dead] = 1.0
-    mean_diag = float(np.mean(np.diag(H)))
+    alive = ~dead
+    n_alive = int(np.count_nonzero(alive))
+    mean_diag = float(np.mean(diag[alive])) if n_alive > 0 else 1.0
+    if (not np.isfinite(mean_diag)) or mean_diag <= 0.0:
+        mean_diag = 1.0
+    # Decoupled active-subblock solve (`fs-168g`): avoids mutating dead rows/cols of full H
+    # or C_delta in-place while leaving dead columns strictly unshifted (`shift_f64[:, dead] == 0`).
     lam_qep = max(float(qep_damp_ratio) * mean_diag, 1e-5)
 
     shift_f64: np.ndarray | None = None
-    if not has_dead and n_tok < in_d // 2:
-        A64 = x_hat_np.astype(np.float64) * np.sqrt(scale)
-        M64 = (A64 @ A64.T) / lam_qep
-        M64[np.arange(n_tok), np.arange(n_tok)] += 1.0
-        try:
-            Minv_A = np.linalg.solve(M64, A64)
-            WCt = w0.astype(np.float64) @ C_delta.T
-            shift_f64 = (WCt - (WCt @ A64.T) @ (Minv_A / lam_qep)) / lam_qep
-        except np.linalg.LinAlgError:
-            shift_f64 = None
-    if shift_f64 is None:
-        Hq64 = H.astype(np.float64, copy=True)
-        Hq64[np.arange(in_d), np.arange(in_d)] += lam_qep
-        try:
-            M_qep = np.linalg.solve(Hq64, C_delta)
-            shift_f64 = w0.astype(np.float64) @ M_qep.T
-        except np.linalg.LinAlgError:
-            shift_f64 = None
+    if n_alive == 0:
+        shift_f64 = np.zeros(w0.shape, dtype=np.float64)
+    elif has_dead:
+        alive_idx = np.flatnonzero(alive)
+        C_alive = C_delta[alive_idx, :]
+        if n_tok < n_alive // 2:
+            A64 = x_hat_np[:, alive_idx].astype(np.float64) * np.sqrt(scale)
+            M64 = (A64 @ A64.T) / lam_qep
+            M64[np.arange(n_tok), np.arange(n_tok)] += 1.0
+            try:
+                Minv_A = np.linalg.solve(M64, A64)
+                WCt = w0.astype(np.float64) @ C_alive.T
+                shift_alive = (WCt - (WCt @ A64.T) @ (Minv_A / lam_qep)) / lam_qep
+                shift_f64 = np.zeros(w0.shape, dtype=np.float64)
+                shift_f64[:, alive_idx] = shift_alive
+            except np.linalg.LinAlgError:
+                shift_f64 = None
+        if shift_f64 is None:
+            Hq64_alive = H[np.ix_(alive_idx, alive_idx)].astype(np.float64, copy=True)
+            Hq64_alive[np.arange(n_alive), np.arange(n_alive)] += lam_qep
+            try:
+                M_alive = np.linalg.solve(Hq64_alive, C_alive)
+                shift_f64 = np.zeros(w0.shape, dtype=np.float64)
+                shift_f64[:, alive_idx] = w0.astype(np.float64) @ M_alive.T
+            except np.linalg.LinAlgError:
+                shift_f64 = None
+    else:
+        if n_tok < in_d // 2:
+            A64 = x_hat_np.astype(np.float64) * np.sqrt(scale)
+            M64 = (A64 @ A64.T) / lam_qep
+            M64[np.arange(n_tok), np.arange(n_tok)] += 1.0
+            try:
+                Minv_A = np.linalg.solve(M64, A64)
+                WCt = w0.astype(np.float64) @ C_delta.T
+                shift_f64 = (WCt - (WCt @ A64.T) @ (Minv_A / lam_qep)) / lam_qep
+            except np.linalg.LinAlgError:
+                shift_f64 = None
+        if shift_f64 is None:
+            Hq64 = H.astype(np.float64, copy=True)
+            Hq64[np.arange(in_d), np.arange(in_d)] += lam_qep
+            try:
+                M_qep = np.linalg.solve(Hq64, C_delta)
+                shift_f64 = w0.astype(np.float64) @ M_qep.T
+            except np.linalg.LinAlgError:
+                shift_f64 = None
 
     if shift_f64 is None or not np.isfinite(shift_f64).all():
-        return w0.copy(), {"qep_applied": 0.0, "alpha": alpha_f, "rel_weight_shift": 0.0}
+        return w0.copy(), {"qep_applied": 0.0, "alpha": alpha_f, "rel_weight_shift": 0.0, **base_meta}
 
     delta_w = (alpha_f * shift_f64).astype(np.float32)
     w_opt = (w0 - delta_w).astype(np.float32, copy=False)
     w_norm = float(np.linalg.norm(w0))
     rel_shift = float(np.linalg.norm(delta_w)) / max(w_norm, 1e-12)
-    return w_opt, {"qep_applied": 1.0, "alpha": alpha_f, "rel_weight_shift": rel_shift}
+    return w_opt, {"qep_applied": 1.0, "alpha": alpha_f, "rel_weight_shift": rel_shift, **base_meta}
 
 
 def _quantize_gptq_arrays_core(
@@ -533,11 +641,21 @@ def _quantize_gptq_arrays_core(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, mx.Dtype, bool]:
     """Internal GPTQ/RTN packer returning `(q_int, scales, biases, q_val, eff_scale_dtype, fell_back)`."""
     W_base = np.array(weight_f32, dtype=np.float32, copy=True)
-    if dead is not None and np.any(dead):
-        W_base[:, dead] = 0.0
     out_d, in_d = int(W_base.shape[0]), int(W_base.shape[1])
     if in_d % group_size != 0:
         raise ValueError(f"in_d={in_d} must be divisible by group_size={group_size}")
+
+    dead_mask: np.ndarray | None = None
+    if dead is not None:
+        dead_arr = np.asarray(dead)
+        if dead_arr.dtype == np.bool_:
+            if dead_arr.shape != (in_d,):
+                raise ValueError(f"Boolean dead mask must have shape ({in_d},), got {dead_arr.shape}")
+            if bool(np.any(dead_arr)):
+                dead_mask = dead_arr
+        elif dead_arr.size > 0:
+            dead_mask = np.zeros(in_d, dtype=np.bool_)
+            dead_mask[dead_arr] = True
 
     eff_dtype, fell_back = _resolve_safe_scale_dtype(scale_dtype, W_base, default=act_dtype)
     n_groups = in_d // group_size
@@ -555,6 +673,10 @@ def _quantize_gptq_arrays_core(
             i2 = min(i1 + group_size, in_d)
             cnt = i2 - i1
             W1 = W[:, i1:i2].copy()
+            dead_grp = dead_mask[i1:i2] if dead_mask is not None else None
+            if dead_grp is not None and bool(np.any(dead_grp)):
+                # Keep quiet/dead columns intact (pure RTN, never erased or shifted by noisy U).
+                W1[:, dead_grp] = W_base[:, i1:i2][:, dead_grp]
 
             # Fit and round (scale, bias) to exact runtime scale dtype BEFORE compensation!
             w_min = np.min(W1, axis=1)
@@ -587,12 +709,16 @@ def _quantize_gptq_arrays_core(
             Err1 = np.zeros_like(W1)
             U1 = u_hinv[i1:i2, i1:i2]
             for j in range(cnt):
-                w_col = W1[:, j]
+                is_dead = dead_grp is not None and bool(dead_grp[j])
+                w_col = W_base[:, i1 + j] if is_dead else W1[:, j]
                 d = float(U1[j, j])
                 q_k = np.clip(np.round((w_col - bi_act) * inv_scale), 0.0, maxq)
                 q_v = bi_act + sc_act * q_k
                 Q_int[:, i1 + j] = q_k.astype(np.uint32)
                 Q_val[:, i1 + j] = q_v
+                if is_dead:
+                    # Dead channel (`fs-168g`): pure RTN with zero cross-talk into active columns.
+                    continue
                 err = (w_col - q_v) / max(d, 1e-12)
                 Err1[:, j] = err
                 if j + 1 < cnt:
@@ -812,10 +938,11 @@ def quantize_model_gptq_sequential(
                 x_fp_f32,
                 alpha=qep_alpha,
                 qep_damp_ratio=qep_damp_ratio,
+                warn_underdetermined=warn_underdetermined,
             )
         else:
             w_target = w0_np
-            qep_info = {"qep_applied": 0.0, "alpha": 0.0, "rel_weight_shift": 0.0}
+            qep_info = {"qep_applied": 0.0, "alpha": 0.0, "rel_weight_shift": 0.0, "qep_underdetermined": False}
         ql, q_stats = quantize_gptq_linear(
             w_target,
             x_hat_f32,
@@ -848,6 +975,9 @@ def quantize_model_gptq_sequential(
         "drq_beta": float(drq_beta),
         "n_underdetermined_projections": sum(
             1 for st in per_proj.values() if bool(st.get("n_cal_underdetermined", False))
+        ),
+        "n_qep_underdetermined_projections": sum(
+            1 for st in per_proj.values() if bool(st.get("qep_underdetermined", False))
         ),
         "projections": per_proj,
     }

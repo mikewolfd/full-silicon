@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -10,7 +12,7 @@ import platform
 import re
 import shutil
 import tempfile
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 import warnings
 
 import mlx.core as mx
@@ -55,6 +57,7 @@ from .packager import (
 from .paths import Gemma4Paths, resolve_paths
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
 from fast_shared.moe_router_metal import moe_gate_logits_fp32
+from fast_shared.suffix_drafter import compute_safe_spec_swa_ring_cap
 
 try:
     from fast_shared.moe_qmv_metal import (
@@ -344,6 +347,394 @@ def _singleton_verify_linear(mod: nn.Module, x: mx.array) -> mx.array:
 def _next_pow2(n: int) -> int:
     v = max(1, int(n))
     return 1 << (v - 1).bit_length()
+
+
+EARLY_EXIT_SWA_BOUNDARY_SLACK = 16
+_ALLOWED_EARLY_EXIT_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "gemma4",
+        "gemma4_text",
+        "gemma4_for_conditional_generation",
+    }
+)
+_RECURRENT_LAYER_KEYWORDS: tuple[str, ...] = (
+    "linear",
+    "gdn",
+    "gated_delta",
+    "delta_net",
+    "ssm",
+    "mamba",
+    "recurrent",
+    "rwkv",
+)
+_RECURRENT_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
+    "qwen3_5",
+    "qwen3_next",
+    "qwen4",
+    "mamba",
+    "jamba",
+    "rwkv",
+)
+
+
+class UnsupportedEarlyExitArchitectureError(ValueError):
+    """Raised when KV-shared EarlyExit is explicitly required on an ineligible architecture."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model_name: str = "model",
+        reason: str = "",
+        num_layers: int = 0,
+        num_kv_shared: int = 0,
+        incompatible_layers: Sequence[int] = (),
+    ) -> None:
+        super().__init__(message)
+        self.model_name = str(model_name)
+        self.reason = str(reason or message)
+        self.num_layers = int(num_layers)
+        self.num_kv_shared = int(num_kv_shared)
+        self.incompatible_layers = tuple(int(i) for i in incompatible_layers)
+
+
+@dataclass(frozen=True)
+class EarlyExitSpec:
+    """Architecture-gated KV-shared EarlyExit descriptor (EarlyExit14 E2B, Early23 E4B)."""
+
+    eligible: bool
+    mode: str
+    exit_layer: int | None
+    first_kv_shared: int | None
+    num_layers: int
+    num_kv_shared: int
+    use_double_wide_mlp: bool
+    est_prefix_ffn_speedup: float
+    reason: str
+    incompatible_layers: tuple[int, ...] = ()
+
+
+def _is_recurrent_layer_type(layer_type: Any) -> bool:
+    s = str(layer_type or "").strip().lower()
+    return any(tok in s for tok in _RECURRENT_LAYER_KEYWORDS)
+
+
+def inspect_kv_shared_early_exit(
+    target: Any,
+    *,
+    model_name: str | None = None,
+) -> EarlyExitSpec:
+    """Strictly inspect whether a model, engine, config dict, or checkpoint path supports KV-shared EarlyExit.
+
+    Enabled ONLY for KV-shared Gemma-4 models with ``num_kv_shared_layers > 0`` and zero recurrent/linear layers:
+      - Gemma-4-E2B (35L, 20 KV-shared, ``use_double_wide_mlp=True``) -> ``EarlyExit14`` (``exit_layer=14``)
+      - Gemma-4-E4B (42L, 18 KV-shared, ``use_double_wide_mlp=False``) -> ``Early23`` (``exit_layer=23``)
+
+    Explicitly fences out non-KV-shared and hybrid/recurrent architectures:
+      - Gemma-4-26B-A4B (30L, 0 KV-shared) -> ``eligible=False``
+      - Gemma-4-31B-Dense (48L, 0 KV-shared) -> ``eligible=False``
+      - Qwen3.5-4B / Qwen4 / Kev (0 KV-shared + recurrent GDN layers) -> ``eligible=False``
+    """
+    obj = target
+    if isinstance(obj, (str, Path)):
+        p = Path(obj)
+        cfg_path = p / "config.json" if p.is_dir() else p
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"config.json not found at {cfg_path}")
+        obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if model_name is None:
+            model_name = p.name
+    elif not isinstance(obj, Mapping) and getattr(obj, "model", None) is not None:
+        obj = obj.model
+
+    eff_name = str(model_name or (type(obj).__name__ if not isinstance(obj, Mapping) else "config"))
+
+    raw_model_type = ""
+    text_model_type = ""
+    num_layers = 0
+    num_kv_shared = 0
+    explicit_first_kv_shared: int | None = None
+    use_double_wide_mlp = False
+    layer_types: list[str] = []
+    incompatible: list[int] = []
+    implicit_hybrid = False
+
+    if isinstance(obj, Mapping):
+        tc = obj.get("text_config")
+        tcfg = tc if isinstance(tc, Mapping) else obj
+        raw_model_type = str(obj.get("model_type") or "").strip().lower()
+        text_model_type = str(tcfg.get("model_type") or raw_model_type).strip().lower()
+        raw_lt = tcfg.get("layer_types")
+        if isinstance(raw_lt, Sequence) and not isinstance(raw_lt, (str, bytes)):
+            layer_types = [str(x) for x in raw_lt]
+        num_layers = int(tcfg.get("num_hidden_layers") or len(layer_types) or 0)
+        num_kv_shared = int(tcfg.get("num_kv_shared_layers") or 0)
+        use_double_wide_mlp = bool(tcfg.get("use_double_wide_mlp", False))
+        for idx, lt in enumerate(layer_types):
+            if _is_recurrent_layer_type(lt):
+                incompatible.append(idx)
+        if not incompatible and (
+            tcfg.get("linear_num_value_heads") is not None
+            or tcfg.get("linear_key_head_dim") is not None
+            or tcfg.get("ssm_state_size") is not None
+            or any(text_model_type.startswith(pfx) or raw_model_type.startswith(pfx) for pfx in _RECURRENT_MODEL_TYPE_PREFIXES)
+        ):
+            implicit_hybrid = True
+            full_int = int(tcfg.get("full_attention_interval") or 0)
+            if full_int > 1 and num_layers > 0:
+                incompatible = [i for i in range(num_layers) if (i + 1) % full_int != 0]
+    else:
+        cfg_attr = getattr(obj, "cfg", None)
+        raw_model_type = str(
+            getattr(obj, "model_type", None)
+            or (getattr(cfg_attr, "model_type", None) if cfg_attr is not None else None)
+            or ""
+        ).strip().lower()
+        text_model_type = raw_model_type
+        layers_attr = getattr(obj, "layers", None)
+        lt_attr = getattr(obj, "layer_types", None)
+        if isinstance(lt_attr, Sequence) and not isinstance(lt_attr, (str, bytes)):
+            layer_types = [str(x) for x in lt_attr]
+            for idx, lt in enumerate(layer_types):
+                if _is_recurrent_layer_type(lt):
+                    incompatible.append(idx)
+        if isinstance(layers_attr, Sequence):
+            for idx, ld in enumerate(layers_attr):
+                if isinstance(ld, Mapping):
+                    if bool(ld.get("is_linear", False)) or bool(ld.get("is_recurrent", False)) or _is_recurrent_layer_type(ld.get("layer_type")):
+                        if idx not in incompatible:
+                            incompatible.append(idx)
+                else:
+                    if bool(getattr(ld, "is_linear", False)) or bool(getattr(ld, "is_recurrent", False)) or _is_recurrent_layer_type(getattr(ld, "layer_type", None)):
+                        if idx not in incompatible:
+                            incompatible.append(idx)
+        if not incompatible and (
+            getattr(obj, "linear_num_value_heads", None) is not None
+            or (cfg_attr is not None and getattr(cfg_attr, "linear_num_value_heads", None) is not None)
+            or any(raw_model_type.startswith(pfx) for pfx in _RECURRENT_MODEL_TYPE_PREFIXES)
+        ):
+            implicit_hybrid = True
+        if not raw_model_type:
+            cls_low = type(obj).__name__.lower()
+            if "qwen3_5" in cls_low or "qwen35" in cls_low or "qwen4" in cls_low or "mamba" in cls_low:
+                implicit_hybrid = True
+            elif "qwen" in cls_low or "llama" in cls_low or "gptoss" in cls_low:
+                raw_model_type = cls_low
+                text_model_type = cls_low
+        num_layers = int(
+            getattr(obj, "num_layers", None)
+            or getattr(obj, "num_hidden_layers", None)
+            or (len(layers_attr) if isinstance(layers_attr, Sequence) else 0)
+            or len(layer_types)
+        )
+        raw_nks = getattr(obj, "num_kv_shared", None)
+        if raw_nks is None:
+            raw_nks = getattr(obj, "num_kv_shared_layers", None)
+        if raw_nks is None and cfg_attr is not None:
+            raw_nks = getattr(cfg_attr, "num_kv_shared_layers", None)
+        num_kv_shared = int(raw_nks or 0)
+        raw_fks = getattr(obj, "first_kv_shared", None)
+        if raw_fks is not None:
+            explicit_first_kv_shared = int(raw_fks)
+        use_double_wide_mlp = bool(
+            getattr(obj, "use_double_wide_mlp", False)
+            or (cfg_attr is not None and getattr(cfg_attr, "use_double_wide_mlp", False))
+        )
+
+    if incompatible or implicit_hybrid:
+        return EarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=use_double_wide_mlp,
+            est_prefix_ffn_speedup=1.0,
+            reason=(
+                f"{eff_name}: violates DAG dead-code invariance — detected recurrent/linear layers "
+                f"(incompatible={len(incompatible)}, num_kv_shared_layers={num_kv_shared}); EarlyExit disabled."
+            ),
+            incompatible_layers=tuple(sorted(set(incompatible))),
+        )
+
+    # Fail closed on missing or non-Gemma-4 model_type tags (allow empty model_type ONLY on FastGemma4Model instances).
+    check_mt = text_model_type or raw_model_type
+    is_gemma4_instance = isinstance(obj, FastGemma4Model)
+    if check_mt not in _ALLOWED_EARLY_EXIT_MODEL_TYPES and not (is_gemma4_instance and not check_mt):
+        return EarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=use_double_wide_mlp,
+            est_prefix_ffn_speedup=1.0,
+            reason=(
+                f"{eff_name}: model_type={check_mt!r} is missing or not in allowed KV-shared Gemma-4 "
+                f"model types {sorted(_ALLOWED_EARLY_EXIT_MODEL_TYPES)} "
+                f"(num_kv_shared_layers={num_kv_shared}); EarlyExit disabled."
+            ),
+        )
+
+    first_kv_shared = num_layers - num_kv_shared
+    if num_layers <= 0 or num_kv_shared <= 0 or first_kv_shared <= 0 or first_kv_shared >= num_layers:
+        return EarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=use_double_wide_mlp,
+            est_prefix_ffn_speedup=1.0,
+            reason=(
+                f"{eff_name}: num_kv_shared_layers={num_kv_shared} (requires 0 < num_kv_shared_layers < "
+                f"num_layers={num_layers}); non-KV-shared architectures (e.g. Gemma-4-26B/31B) have no "
+                "KV-shared upper layers to skip."
+            ),
+        )
+
+    if explicit_first_kv_shared is not None and explicit_first_kv_shared != first_kv_shared:
+        return EarlyExitSpec(
+            eligible=False,
+            mode="disabled",
+            exit_layer=None,
+            first_kv_shared=None,
+            num_layers=num_layers,
+            num_kv_shared=num_kv_shared,
+            use_double_wide_mlp=use_double_wide_mlp,
+            est_prefix_ffn_speedup=1.0,
+            reason=(
+                f"{eff_name}: inconsistent first_kv_shared={explicit_first_kv_shared} != "
+                f"num_layers({num_layers}) - num_kv_shared({num_kv_shared}); EarlyExit disabled."
+            ),
+        )
+
+    if not isinstance(obj, Mapping):
+        layers_attr = getattr(obj, "layers", None)
+        if isinstance(layers_attr, Sequence) and len(layers_attr) == num_layers:
+            split_ld = layers_attr[first_kv_shared - 1]
+            if isinstance(split_ld, Mapping) and bool(split_ld.get("is_shared", False)):
+                return EarlyExitSpec(
+                    eligible=False,
+                    mode="disabled",
+                    exit_layer=None,
+                    first_kv_shared=None,
+                    num_layers=num_layers,
+                    num_kv_shared=num_kv_shared,
+                    use_double_wide_mlp=use_double_wide_mlp,
+                    est_prefix_ffn_speedup=1.0,
+                    reason=f"{eff_name}: split layer {first_kv_shared - 1} unexpectedly marked is_shared=True.",
+                )
+
+    exit_layer = first_kv_shared - 1
+    if exit_layer == 14:
+        mode = "EarlyExit14"
+    elif exit_layer == 23:
+        mode = "Early23"
+    else:
+        mode = f"EarlyExit{exit_layer}"
+
+    ffn_base = float(first_kv_shared)
+    ffn_shared = float(num_kv_shared) * (2.0 if use_double_wide_mlp else 1.0)
+    est_ffn_speedup = round((ffn_base + ffn_shared) / ffn_base, 4)
+
+    return EarlyExitSpec(
+        eligible=True,
+        mode=mode,
+        exit_layer=exit_layer,
+        first_kv_shared=first_kv_shared,
+        num_layers=num_layers,
+        num_kv_shared=num_kv_shared,
+        use_double_wide_mlp=use_double_wide_mlp,
+        est_prefix_ffn_speedup=est_ffn_speedup,
+        reason=(
+            f"{eff_name}: {mode} enabled (exit_layer={exit_layer}, first_kv_shared={first_kv_shared}/"
+            f"{num_layers}, num_kv_shared={num_kv_shared}, dw_mlp={use_double_wide_mlp}, "
+            f"est_ffn_speedup={est_ffn_speedup}x)."
+        ),
+    )
+
+
+def assert_supports_kv_shared_early_exit(
+    target: Any,
+    *,
+    model_name: str | None = None,
+) -> EarlyExitSpec:
+    """Require KV-shared EarlyExit eligibility or raise ``UnsupportedEarlyExitArchitectureError``."""
+    spec = inspect_kv_shared_early_exit(target, model_name=model_name)
+    if not spec.eligible:
+        raise UnsupportedEarlyExitArchitectureError(
+            spec.reason,
+            model_name=str(model_name or (type(target).__name__ if not isinstance(target, Mapping) else "config")),
+            reason=spec.reason,
+            num_layers=spec.num_layers,
+            num_kv_shared=spec.num_kv_shared,
+            incompatible_layers=spec.incompatible_layers,
+        )
+    return spec
+
+
+def compute_safe_early_exit_swa_cap(
+    window_size: int,
+    *,
+    l_sys: int = 0,
+    suffix_len: int = 0,
+    boundary_slack: int = EARLY_EXIT_SWA_BOUNDARY_SLACK,
+) -> int:
+    """Compute smallest power-of-2 SWA ring capacity avoiding ring wraparound (`swa_cap >= l_sys + 16`)."""
+    win = int(window_size)
+    ls = int(l_sys)
+    sl = int(suffix_len)
+    slack = int(boundary_slack)
+    if win <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    if ls < 0:
+        raise ValueError(f"l_sys must be non-negative, got {l_sys}")
+    if sl < 0:
+        raise ValueError(f"suffix_len must be non-negative, got {suffix_len}")
+    if slack < EARLY_EXIT_SWA_BOUNDARY_SLACK:
+        raise ValueError(
+            f"boundary_slack must be >= {EARLY_EXIT_SWA_BOUNDARY_SLACK} to prevent prompt/suffix wraparound, got {boundary_slack}"
+        )
+    min_cap = max(win, ls + slack, sl + slack)
+    return _next_pow2(min_cap)
+
+
+def validate_early_exit_swa_cap(
+    swa_cap: int,
+    *,
+    window_size: int,
+    l_sys: int = 0,
+    suffix_len: int = 0,
+    boundary_slack: int = EARLY_EXIT_SWA_BOUNDARY_SLACK,
+) -> int:
+    """Validate an SWA ring capacity against power-of-2, window, and `swa_cap >= l_sys + 16` wraparound invariants."""
+    cap = int(swa_cap)
+    win = int(window_size)
+    ls = int(l_sys)
+    sl = int(suffix_len)
+    slack = int(boundary_slack)
+    if win <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    if ls < 0 or sl < 0:
+        raise ValueError(f"l_sys ({l_sys}) and suffix_len ({suffix_len}) must be non-negative")
+    if cap <= 0 or (cap & (cap - 1)) != 0:
+        raise ValueError(f"swa_cap={cap} must be a positive power of 2")
+    if cap < win:
+        raise ValueError(f"swa_cap={cap} must be >= window_size={win}")
+    min_sys_cap = ls + slack
+    if cap < min_sys_cap:
+        raise ValueError(
+            f"swa_cap={cap} violates prompt/suffix ring-wraparound guard (requires swa_cap >= l_sys + {slack} = {min_sys_cap})"
+        )
+    if sl > 0 and cap < sl:
+        raise ValueError(
+            f"swa_cap={cap} is smaller than suffix_len={sl}; increase swa_cap to >= {_next_pow2(max(win, min_sys_cap, sl + slack))}"
+        )
+    return cap
 
 
 def create_causal_mask(
@@ -2052,6 +2443,7 @@ class FastGemma4Model:
         if isinstance(cfg.get("quantization"), dict):
             qcfg.update(cfg["quantization"])
 
+        self.model_type = str(tcfg.get("model_type") or cfg.get("model_type") or "gemma4")
         self.num_layers = int(tcfg["num_hidden_layers"])
         self.hidden_size = int(tcfg["hidden_size"])
         self.intermediate_size = int(tcfg.get("intermediate_size", self.hidden_size * 4))
@@ -3840,10 +4232,21 @@ class FastGemma4Model:
         prefix_kv: dict[str, Any],
         batch_size: int,
         doc_cap_full: int = 1152,
-        swa_ring_cap: int = 512,
+        swa_ring_cap: int | None = None,
+        *,
+        speculative_max_l_q: int = 1,
     ) -> dict[str, Any]:
-        if swa_ring_cap < self.window_size or (swa_ring_cap & (swa_ring_cap - 1)) != 0:
-            raise ValueError(f"swa_ring_cap={swa_ring_cap} must be a power of 2 >= {self.window_size}")
+        eff_spec_lq = max(1, int(speculative_max_l_q))
+        min_req_swa = compute_safe_spec_swa_ring_cap(self.window_size, max_l_q=eff_spec_lq)
+        eff_swa_cap = min_req_swa if swa_ring_cap is None else int(swa_ring_cap)
+        if eff_swa_cap < self.window_size or (eff_swa_cap & (eff_swa_cap - 1)) != 0:
+            raise ValueError(f"swa_ring_cap={eff_swa_cap} must be a power of 2 >= {self.window_size}")
+        if eff_spec_lq > 1 and eff_swa_cap < self.window_size + eff_spec_lq - 1:
+            raise ValueError(
+                f"swa_ring_cap={eff_swa_cap} is too small for speculative_max_l_q={eff_spec_lq} "
+                f"with window_size={self.window_size}; need >= {min_req_swa}."
+            )
+        swa_ring_cap = eff_swa_cap
         default_n_kv = getattr(self, "n_kv_heads", 1)
         layers = []
         for i in range(self.first_kv_shared):
@@ -3886,19 +4289,70 @@ class FastGemma4Model:
         *,
         apply_softcap: bool = True,
         keep_from_col: int = 0,
+        project_lm_head: bool = True,
+        allow_early_exit: bool = True,
     ) -> mx.array:
         """Full multi-layer ragged batched step for `L_q >= 1` (`1` decode, `L_q > 1` MLX SDPA, or `keep_from_col` slice jump)."""
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
         if keep_from_col < 0 or keep_from_col >= L_q:
             raise ValueError(f"Expected 0 <= keep_from_col < L_q ({L_q}), got {keep_from_col}")
+        swa_cap = self._cache_swa_cap(cache)
+        if swa_cap > 0 and L_q > swa_cap:
+            raise ValueError(
+                f"forward_step_ragged L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap}; "
+                "chunk inputs to <= swa_cap."
+            )
+        step_len = self._swa_safe_step_len(cache, off_b, L_q)
+        if step_len < L_q:
+            out_chunks: list[mx.array] = []
+            x_chunks: list[mx.array] = []
+            for col in range(0, L_q, step_len):
+                c_end = min(L_q, col + step_len)
+                if c_end <= keep_from_col:
+                    self.forward_early14_ragged(toks[:, col:c_end], cache, off_b + col)
+                    continue
+                local_keep = max(0, keep_from_col - col)
+                out_c = self.forward_step_ragged(
+                    toks[:, col:c_end],
+                    cache,
+                    off_b + col,
+                    apply_softcap=apply_softcap,
+                    keep_from_col=local_keep,
+                    project_lm_head=project_lm_head,
+                    allow_early_exit=allow_early_exit,
+                )
+                out_chunks.append(out_c)
+                if "_last_x_in" in cache:
+                    x_chunks.append(cache["_last_x_in"])
+            if x_chunks:
+                cache["_last_x_in"] = x_chunks[0] if len(x_chunks) == 1 else mx.concatenate(x_chunks, axis=1)
+            return out_chunks[0] if len(out_chunks) == 1 else mx.concatenate(out_chunks, axis=1)
         l_sys = cache["l_sys"]
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
         doc_layers = cache["layers"]
 
-        h, pli = self._compute_embed_and_pli(toks)
-        x_in = mx.fast.rms_norm(h, self.layers[0]["w_in"], self.eps)
         split_idx = self.first_kv_shared - 1
+        num_kv_shared = int(getattr(self, "num_kv_shared", len(self.layers) - int(getattr(self, "first_kv_shared", len(self.layers)))))
+        can_early_slice = bool(
+            allow_early_exit
+            and keep_from_col > 0
+            and num_kv_shared > 0
+            and 0 <= split_idx < len(self.layers)
+            and self.layers[split_idx].get("kv_proj_only") is not None
+            and self.layers[split_idx].get("q_proj_split") is not None
+        )
+        use_early_pli = bool(
+            can_early_slice
+            and getattr(self, "ple_dim", 0) > 0
+            and getattr(self, "pli_proj_14", None) is not None
+            and int(getattr(self, "_n_early_pli_layers", 0)) >= split_idx
+        )
+        if use_early_pli:
+            h, pli = self._compute_embed_and_pli_early14(toks)
+        else:
+            h, pli = self._compute_embed_and_pli(toks)
+        x_in = mx.fast.rms_norm(h, self.layers[0]["w_in"], self.eps)
         default_n_q = getattr(self, "n_q_heads", 8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
 
@@ -3911,7 +4365,7 @@ class FastGemma4Model:
             n_kv = l.get("n_kv_heads", default_n_kv)
 
             if not l["is_shared"]:
-                if i == split_idx and keep_from_col > 0:
+                if i == split_idx and can_early_slice:
                     kv = self._apply_qlinear(l, "kv_proj_only", x_in)
                     k_rot, v_norm = fused_kv_only_norm_rope_ragged(
                         kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
@@ -3919,7 +4373,9 @@ class FastGemma4Model:
                     scatter_kv_ragged(c["k"], c["v"], k_rot, v_norm, off_b, l_sys, ring_cap)
                     x_in = mx.contiguous(x_in[:, keep_from_col:, :])
                     h = mx.contiguous(h[:, keep_from_col:, :])
-                    if pli is not None:
+                    if use_early_pli:
+                        _, pli = self._compute_embed_and_pli(toks[:, keep_from_col:])
+                    elif pli is not None:
                         pli = mx.contiguous(pli[:, keep_from_col:, :, :])
                     off_b = off_b + int(keep_from_col)
                     q_raw = self._apply_qlinear(l, "q_proj_split", x_in)
@@ -3970,8 +4426,400 @@ class FastGemma4Model:
             attn_out = self._apply_qlinear(l, "o_proj", att)
             h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
 
+        if keep_from_col > 0 and not can_early_slice:
+            x_in = mx.contiguous(x_in[:, keep_from_col:, :])
         cache["_last_x_in"] = x_in
+        if not project_lm_head:
+            return x_in
         return self._apply_lm_head(x_in, apply_softcap=apply_softcap)
+
+    @property
+    def early_exit_spec(self) -> EarlyExitSpec:
+        """Return KV-shared EarlyExit capability descriptor (`EarlyExit14` E2B, `Early23` E4B, disabled on 26B/31B)."""
+        return inspect_kv_shared_early_exit(self)
+
+    def _project_readout_logits(
+        self,
+        x_last_3d: mx.array,
+        *,
+        candidate_ids: mx.array | Sequence[int] | np.ndarray | None,
+        apply_softcap: bool,
+        precision: str,
+        full_vocab: bool = True,
+    ) -> mx.array:
+        if candidate_ids is not None:
+            return self.project_candidate_logits(
+                x_last_3d,
+                candidate_ids,
+                precision=precision,
+                apply_softcap=apply_softcap,
+                full_vocab=full_vocab,
+            )[:, 0, :]
+        if full_vocab and getattr(self, "remapper", None) is not None:
+            b_rows = int(x_last_3d.shape[0])
+            if b_rows == 0:
+                full_head = getattr(self, "_full_lm_head", self.embed_tokens)
+                out_np = np.empty((0, int(full_head.weight.shape[0])), dtype=np.float32)
+            else:
+                rows = [
+                    self.compute_full_vocab_logits_1d(x_last_3d[b, 0], apply_softcap=apply_softcap)
+                    for b in range(b_rows)
+                ]
+                out_np = np.stack(rows, axis=0)
+            lg_full = mx.array(out_np, dtype=mx.float32)  # guard: allow-fp32
+            return lg_full if precision == "fp32" else lg_full.astype(self.act_dtype)
+        lg = self._apply_lm_head(x_last_3d, apply_softcap=apply_softcap)[:, 0, :]
+        return lg.astype(mx.float32) if precision == "fp32" else lg  # guard: allow-fp32
+
+    def forward_single_pass_readout(
+        self,
+        toks: mx.array | Sequence[int] | Sequence[Sequence[int]],
+        *,
+        candidate_ids: mx.array | Sequence[int] | np.ndarray | None = None,
+        apply_softcap: bool = True,
+        precision: str = "native",
+        use_early_exit: Literal["auto", "require", "off"] = "auto",
+        return_logits: bool = True,
+        return_hidden: bool = False,
+        chunk_sz: int | None = 512,
+        full_vocab: bool = True,
+    ) -> mx.array | tuple[mx.array, mx.array]:
+        """Single-pass ``keep_from_col=L-1`` final-token readout (``Q=1`` or uniform ``[B, L]``) with zero shared prefix.
+
+        On KV-shared Gemma-4 models (E2B ``EarlyExit14``, E4B ``Early23``), skips all KV-shared upper layers
+        (``first_kv_shared..num_layers-1``) across positions ``0..L-2`` and evaluates full layers strictly on the
+        final readout token ``L-1``. Automatically enforces ``swa_cap >= max(window_size, L + 16)`` to avoid
+        SWA ring wraparound, and cleanly fences out non-KV-shared architectures (26B/31B, Qwen3.5).
+        """
+        if use_early_exit not in ("auto", "require", "off"):
+            raise ValueError(f"Unsupported use_early_exit={use_early_exit!r}; expected 'auto', 'require', or 'off'.")
+        spec = self.early_exit_spec
+        if use_early_exit == "require" and not spec.eligible:
+            raise UnsupportedEarlyExitArchitectureError(
+                spec.reason,
+                model_name=type(self).__name__,
+                reason=spec.reason,
+                num_layers=spec.num_layers,
+                num_kv_shared=spec.num_kv_shared,
+                incompatible_layers=spec.incompatible_layers,
+            )
+        eff_early = bool(use_early_exit != "off" and spec.eligible)
+
+        if isinstance(toks, mx.array):
+            toks_2d = toks[None, :] if toks.ndim == 1 else toks
+            if toks_2d.ndim != 2:
+                raise ValueError(f"Expected 1D [L] or 2D [B, L] token array, got shape {toks.shape}")
+            toks_2d = toks_2d.astype(mx.int32)
+        else:
+            seq_list = list(toks)
+            if not seq_list:
+                raise ValueError("forward_single_pass_readout requires non-empty token input")
+            if isinstance(seq_list[0], (int, np.integer)):
+                toks_2d = mx.array([[int(t) for t in seq_list]], dtype=mx.int32)
+            else:
+                rows = [[int(t) for t in row] for row in seq_list]
+                lens = {len(r) for r in rows}
+                if len(lens) != 1 or 0 in lens:
+                    raise ValueError(
+                        "forward_single_pass_readout requires uniform non-empty [B, L] sequences; "
+                        "use score_shared_prefix_early_exit for ragged batches."
+                    )
+                toks_2d = mx.array(rows, dtype=mx.int32)
+
+        B, L = int(toks_2d.shape[0]), int(toks_2d.shape[1])
+        if B <= 0 or L <= 0:
+            raise ValueError(f"Expected B > 0 and L > 0, got ({B}, {L})")
+
+        swa_cap = compute_safe_early_exit_swa_cap(self.window_size, l_sys=0, suffix_len=L)
+        validate_early_exit_swa_cap(swa_cap, window_size=self.window_size, l_sys=0, suffix_len=L)
+        pkv = self.prefill_prefix([])
+        cache = self.make_batch_cache(pkv, batch_size=B, doc_cap_full=max(16, L + 16), swa_ring_cap=swa_cap)
+
+        eff_chunk = None if chunk_sz is None else max(1, int(chunk_sz))
+        if eff_chunk is None or L <= eff_chunk:
+            x_last_3d = self.forward_step_ragged(
+                toks_2d,
+                cache,
+                mx.zeros((B,), dtype=mx.int32),
+                apply_softcap=apply_softcap,
+                keep_from_col=L - 1,
+                project_lm_head=False,
+                allow_early_exit=eff_early,
+            )
+        else:
+            last_s0 = ((L - 1) // eff_chunk) * eff_chunk
+            for s0 in range(0, last_s0, eff_chunk):
+                s1 = min(last_s0, s0 + eff_chunk)
+                off_c = mx.full((B,), s0, dtype=mx.int32)
+                if eff_early:
+                    self.forward_early14_ragged(toks_2d[:, s0:s1], cache, off_c)
+                    mx.eval(*[(c["k"], c["v"]) for c in cache["layers"]])
+                else:
+                    x_c = self.forward_step_ragged(
+                        toks_2d[:, s0:s1],
+                        cache,
+                        off_c,
+                        apply_softcap=False,
+                        keep_from_col=0,
+                        project_lm_head=False,
+                        allow_early_exit=False,
+                    )
+                    mx.eval(x_c)
+            lc = L - last_s0
+            x_last_3d = self.forward_step_ragged(
+                toks_2d[:, last_s0:L],
+                cache,
+                mx.full((B,), last_s0, dtype=mx.int32),
+                apply_softcap=apply_softcap,
+                keep_from_col=lc - 1,
+                project_lm_head=False,
+                allow_early_exit=eff_early,
+            )
+
+        x_last = x_last_3d[:, 0, :]
+        if not return_logits:
+            mx.eval(x_last)
+            return x_last
+
+        out_logits = self._project_readout_logits(
+            x_last_3d,
+            candidate_ids=candidate_ids,
+            apply_softcap=apply_softcap,
+            precision=precision,
+            full_vocab=full_vocab,
+        )
+        if return_hidden:
+            mx.eval(x_last, out_logits)
+            return x_last, out_logits
+        mx.eval(out_logits)
+        return out_logits
+
+    def _prefill_prefix_full_layers(
+        self,
+        prefix_ids: Sequence[int],
+        *,
+        chunk_sz: int = 256,
+    ) -> dict[str, Any]:
+        """TRUE full-layer shared prefix KV computation (runs ALL ``num_layers`` layers, skipping only ``lm_head``)."""
+        p_ids = [int(t) for t in prefix_ids]
+        l_sys = len(p_ids)
+        if l_sys == 0:
+            return self.prefill_prefix([])
+        swa_cap = compute_safe_early_exit_swa_cap(self.window_size, l_sys=l_sys, suffix_len=0)
+        validate_early_exit_swa_cap(swa_cap, window_size=self.window_size, l_sys=l_sys, suffix_len=0)
+        empty_pkv = self.prefill_prefix([])
+        p_cache = self.make_batch_cache(empty_pkv, batch_size=1, doc_cap_full=l_sys + 16, swa_ring_cap=swa_cap)
+        eff_chunk = max(1, int(chunk_sz))
+        for st in range(0, l_sys, eff_chunk):
+            ed = min(l_sys, st + eff_chunk)
+            toks_c = mx.array([p_ids[st:ed]], dtype=mx.int32)
+            x_p = self.forward_step_ragged(
+                toks_c,
+                p_cache,
+                mx.array([st], dtype=mx.int32),
+                apply_softcap=False,
+                keep_from_col=0,
+                project_lm_head=False,
+                allow_early_exit=False,
+            )
+            mx.eval(x_p)
+        k_sys = [mx.contiguous(p_cache["layers"][i]["k"][0, :l_sys]) for i in range(self.first_kv_shared)]
+        v_sys = [mx.contiguous(p_cache["layers"][i]["v"][0, :l_sys]) for i in range(self.first_kv_shared)]
+        mx.eval(*k_sys, *v_sys)
+        return {"l_sys": l_sys, "k_sys": k_sys, "v_sys": v_sys}
+
+    def score_shared_prefix_early_exit(
+        self,
+        prefix_ids: Sequence[int],
+        suffix_ids_list: Sequence[Sequence[int]],
+        *,
+        candidate_ids: mx.array | Sequence[int] | np.ndarray | None = None,
+        apply_softcap: bool = True,
+        precision: str = "native",
+        group_size: int = 16,
+        prefix_kv: dict[str, Any] | None = None,
+        use_early_exit: Literal["auto", "require", "off"] = "auto",
+        return_hidden: bool = False,
+        return_prefix_kv: bool = False,
+        chunk_sz: int = 256,
+        full_vocab: bool = True,
+    ) -> mx.array | tuple[Any, ...]:
+        """Score ``Q`` suffixes sharing ``prefix_ids`` via KV-shared EarlyExit (``EarlyExit14`` / ``Early23``).
+
+        Enforces:
+          - Strict KV-shared architecture gating (E2B ``EarlyExit14``, E4B ``Early23``; bypassed or rejected on
+            non-KV-shared 26B/31B and hybrid models).
+          - Safe prompt/suffix boundary handling (guarantees every suffix has ``>= 1`` token without mutating
+            the logical ``prefix + suffix`` sequence) and ``swa_cap >= max(window_size, l_sys + 16, max_s + 16)``
+            so neither prefix nor suffix SWA buffers wrap around.
+          - Automatic delegation to ``Q=1 keep_from_col=L-1`` single-pass readout when ``l_sys == 0`` and ``Q == 1``.
+        """
+        if use_early_exit not in ("auto", "require", "off"):
+            raise ValueError(f"Unsupported use_early_exit={use_early_exit!r}; expected 'auto', 'require', or 'off'.")
+        spec = self.early_exit_spec
+        if use_early_exit == "require" and not spec.eligible:
+            raise UnsupportedEarlyExitArchitectureError(
+                spec.reason,
+                model_name=type(self).__name__,
+                reason=spec.reason,
+                num_layers=spec.num_layers,
+                num_kv_shared=spec.num_kv_shared,
+                incompatible_layers=spec.incompatible_layers,
+            )
+        eff_early = bool(use_early_exit != "off" and spec.eligible)
+
+        suf_list = [[int(t) for t in s] for s in suffix_ids_list]
+        if not suf_list:
+            empty_h = mx.zeros((0, self.hidden_size), dtype=self.act_dtype)
+            k_out = (
+                int(np.asarray(candidate_ids).reshape(-1).size)
+                if candidate_ids is not None
+                else int(self.vocab_size)
+            )
+            empty_lg = mx.zeros((0, k_out), dtype=mx.float32 if precision == "fp32" else self.act_dtype)
+            empty_pkv = prefix_kv if prefix_kv is not None else self.prefill_prefix([])
+            if return_hidden and return_prefix_kv:
+                return empty_h, empty_lg, empty_pkv
+            if return_hidden:
+                return empty_h, empty_lg
+            if return_prefix_kv:
+                return empty_lg, empty_pkv
+            return empty_lg
+
+        p_ids = [int(t) for t in prefix_ids]
+        if any(len(s) == 0 for s in suf_list):
+            if prefix_kv is not None:
+                raise ValueError(
+                    "Each suffix must contain at least 1 token when reusing precomputed prefix_kv."
+                )
+            if not p_ids:
+                raise ValueError("Each suffix must contain at least 1 token when prefix_ids is empty.")
+            boundary_tok = p_ids.pop()
+            suf_list = [[boundary_tok, *s] for s in suf_list]
+
+        l_sys = int(prefix_kv["l_sys"]) if prefix_kv is not None else len(p_ids)
+        Q = len(suf_list)
+        max_s = max(len(s) for s in suf_list)
+
+        if prefix_kv is not None:
+            if l_sys < 0:
+                raise ValueError(f"prefix_kv['l_sys'] must be non-negative, got {l_sys}")
+            if p_ids and len(p_ids) != l_sys:
+                raise ValueError(
+                    f"prefix_ids length ({len(p_ids)}) != prefix_kv['l_sys'] ({l_sys}); "
+                    "pass matching prefix_ids or empty prefix_ids when reusing prefix_kv."
+                )
+            if len(prefix_kv.get("k_sys", ())) != self.first_kv_shared or len(prefix_kv.get("v_sys", ())) != self.first_kv_shared:
+                raise ValueError(
+                    f"prefix_kv layer count ({len(prefix_kv.get('k_sys', ()))}, {len(prefix_kv.get('v_sys', ()))}) "
+                    f"!= first_kv_shared={self.first_kv_shared}"
+                )
+
+        if l_sys == 0 and Q == 1 and prefix_kv is None and not return_prefix_kv:
+            return self.forward_single_pass_readout(
+                suf_list[0],
+                candidate_ids=candidate_ids,
+                apply_softcap=apply_softcap,
+                precision=precision,
+                use_early_exit=use_early_exit,
+                return_hidden=return_hidden,
+                chunk_sz=chunk_sz,
+                full_vocab=full_vocab,
+            )
+
+        # Prefix KV (`k_sys`/`v_sys`) is stored linearly outside `b_cache`; `p_cache` (in `_prefill_prefix_full_layers`,
+        # B=1) enforces `prefix_swa_cap >= l_sys + 16`, while `b_cache` stores ONLY private suffix tokens `[0, max_s)`,
+        # so sizing `b_cache`'s private SWA ring to `suffix_swa_cap >= max(window_size, max_s + 16)` avoids O(Q * l_sys)
+        # dead ring allocation while remaining 100% wraparound-free on both prefix and suffix.
+        prefix_swa_cap = compute_safe_early_exit_swa_cap(self.window_size, l_sys=l_sys, suffix_len=0)
+        validate_early_exit_swa_cap(prefix_swa_cap, window_size=self.window_size, l_sys=l_sys, suffix_len=0)
+        suffix_swa_cap = compute_safe_early_exit_swa_cap(self.window_size, l_sys=0, suffix_len=max_s)
+        validate_early_exit_swa_cap(suffix_swa_cap, window_size=self.window_size, l_sys=0, suffix_len=max_s)
+
+        if prefix_kv is not None:
+            pkv = prefix_kv
+        elif l_sys == 0:
+            pkv = self.prefill_prefix([])
+        elif eff_early:
+            pkv = self.prefill_prefix(p_ids, chunk_sz=chunk_sz)
+        else:
+            pkv = self._prefill_prefix_full_layers(p_ids, chunk_sz=chunk_sz)
+
+        b_cache = self.make_batch_cache(
+            pkv,
+            batch_size=Q,
+            doc_cap_full=max(16, max_s + 16),
+            swa_ring_cap=suffix_swa_cap,
+        )
+
+        eff_chunk = max(1, int(chunk_sz))
+        if eff_early:
+            x_last_3d, _ = self.prefill_suffix_batch(
+                suf_list,
+                b_cache,
+                group_size=group_size,
+                apply_softcap=apply_softcap,
+                project_lm_head=False,
+                chunk_sz=eff_chunk,
+            )
+            if x_last_3d.ndim == 2:
+                x_last_3d = x_last_3d[:, None, :]
+        else:
+            lens = [len(s) for s in suf_list]
+            pad_tok = 0
+            padded_s = [s + [pad_tok] * (max_s - len(s)) for s in suf_list]
+            s_toks = mx.array(padded_s, dtype=mx.int32)
+            if max_s <= eff_chunk:
+                x_all = self.forward_step_ragged(
+                    s_toks,
+                    b_cache,
+                    mx.full((Q,), l_sys, dtype=mx.int32),
+                    apply_softcap=False,
+                    keep_from_col=0,
+                    project_lm_head=False,
+                    allow_early_exit=False,
+                )
+                last_idx = mx.array([L_i - 1 for L_i in lens], dtype=mx.int32)
+                x_last_3d = x_all[mx.arange(Q, dtype=mx.int32), last_idx, :][:, None, :]
+            else:
+                slot_x: list[mx.array | None] = [None] * Q
+                for st in range(0, max_s, eff_chunk):
+                    ed = min(max_s, st + eff_chunk)
+                    x_c = self.forward_step_ragged(
+                        s_toks[:, st:ed],
+                        b_cache,
+                        mx.full((Q,), l_sys + st, dtype=mx.int32),
+                        apply_softcap=False,
+                        keep_from_col=0,
+                        project_lm_head=False,
+                        allow_early_exit=False,
+                    )
+                    mx.eval(x_c)
+                    for q_i, L_i in enumerate(lens):
+                        pos_q = L_i - 1
+                        if st <= pos_q < ed:
+                            slot_x[q_i] = x_c[q_i : q_i + 1, pos_q - st : pos_q - st + 1, :]
+                x_last_3d = mx.concatenate([t for t in slot_x if t is not None], axis=0)
+
+        x_last = x_last_3d[:, 0, :]
+        out_logits = self._project_readout_logits(
+            x_last_3d,
+            candidate_ids=candidate_ids,
+            apply_softcap=apply_softcap,
+            precision=precision,
+            full_vocab=full_vocab,
+        )
+        if return_hidden and return_prefix_kv:
+            mx.eval(x_last, out_logits)
+            return x_last, out_logits, pkv
+        if return_hidden:
+            mx.eval(x_last, out_logits)
+            return x_last, out_logits
+        if return_prefix_kv:
+            mx.eval(out_logits)
+            return out_logits, pkv
+        mx.eval(out_logits)
+        return out_logits
 
     # ------------------------------------------------------------------
     # GPU Suffix Prefill (Shared KV_sys + Single-Pass Fused EarlyExit14)
@@ -4126,8 +4974,10 @@ class FastGemma4Model:
                     k_store = k_rot if is_4d else k_rot.reshape(Bg, lc, D)
                     v_store = v_norm if is_4d else v_norm.reshape(Bg, lc, D)
                     if c["ring"]:
-                        slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
-                        self._scatter_ring_chunk(c, b_idx, slots, {"k": k_store, "v": v_store}, real)
+                        slots, k_sc, v_sc, real_sc = self._prepare_ring_chunk_scatter(
+                            s0, s1, cap, tok_lens, real, k_store, v_store
+                        )
+                        self._scatter_ring_chunk(c, b_idx, slots, {"k": k_sc, "v": v_sc}, real_sc, _deduped=True)
                     else:
                         c["k"][b_idx, s0:s1] = k_store
                         c["v"][b_idx, s0:s1] = v_store
@@ -4180,7 +5030,6 @@ class FastGemma4Model:
                             lc, off, is_full=True, window_size=None, dtype=self.act_dtype
                         )
                 else:
-                    slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
                     t_start = max(0, off - self.window_size + 1)
                     k_parts = []
                     v_parts = []
@@ -4203,7 +5052,10 @@ class FastGemma4Model:
                         chunk_lo = max(0, priv_lo - s0)
                         k_parts.append(k_chunk_sdpa if chunk_lo == 0 else k_chunk_sdpa[:, :, chunk_lo:, :])
                         v_parts.append(v_chunk_sdpa if chunk_lo == 0 else v_chunk_sdpa[:, :, chunk_lo:, :])
-                    self._scatter_ring_chunk(c, b_idx, slots, {"k": k_store, "v": v_store}, real)
+                    slots, k_sc, v_sc, real_sc = self._prepare_ring_chunk_scatter(
+                        s0, s1, cap, tok_lens, real, k_store, v_store
+                    )
+                    self._scatter_ring_chunk(c, b_idx, slots, {"k": k_sc, "v": v_sc}, real_sc, _deduped=True)
                     kf = k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=2)
                     vf = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=2)
                     mk = ("swa", off - t_start, lc)
@@ -4244,8 +5096,9 @@ class FastGemma4Model:
         off_b: mx.array,
         *,
         apply_softcap: bool = True,
+        project_lm_head: bool = True,
     ) -> mx.array:
-        """Complete `L_{split_idx}` Q/SDPA/FFN+PLE -> `L_{first_kv_shared..num_layers-1}` + `lm_head` on `[B, 1, H]`."""
+        """Complete `L_{split_idx}` Q/SDPA/FFN+PLE -> `L_{first_kv_shared..num_layers-1}` (+ optional `lm_head`) on `[B, 1, H]`."""
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
         doc_layers = cache["layers"]
@@ -4305,6 +5158,8 @@ class FastGemma4Model:
             h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
 
         cache["_last_x_in"] = x_in
+        if not project_lm_head:
+            return x_in
         return self._apply_lm_head(x_in, apply_softcap=apply_softcap)
 
     def prefill_suffix_batch(
@@ -4314,12 +5169,15 @@ class FastGemma4Model:
         *,
         group_size: int = 16,
         apply_softcap: bool = True,
+        project_lm_head: bool = True,
+        chunk_sz: int = 256,
     ) -> tuple[mx.array, mx.array]:
-        """Prefill unique doc suffixes via Shared KV_sys + Single-Pass Fused EarlyExit14 + batched LastTok."""
+        """Prefill unique doc suffixes via Shared KV_sys + Single-Pass Fused EarlyExit14/Early23 + batched LastTok."""
         B = len(suf_ids_list)
         if B != cache["batch_size"]:
             raise ValueError(f"Batch size mismatch: {B} vs cache {cache['batch_size']}")
         l_sys = cache["l_sys"]
+        eff_chunk_sz = max(1, int(chunk_sz))
         max_len = max((len(s) for s in suf_ids_list), default=0)
         last_toks = mx.array([suf_ids_list[b][-1] for b in range(B)], dtype=mx.int32)[:, None]
         last_off = mx.array([l_sys + len(suf_ids_list[b]) - 1 for b in range(B)], dtype=mx.int32)
@@ -4335,7 +5193,7 @@ class FastGemma4Model:
                     [suf_ids_list[b] for b in idxs],
                     idxs,
                     cache,
-                    chunk_sz=256,
+                    chunk_sz=eff_chunk_sz,
                     include_last=True,
                     eval_last_chunk=not is_last_group,
                 )
@@ -4358,7 +5216,13 @@ class FastGemma4Model:
                 h_last = mx.concatenate([t for t in all_h if t is not None], axis=0)
                 x_last = mx.concatenate([t for t in all_x if t is not None], axis=0)
             lg = self._finish_fused_early14_ragged_tail(
-                h_last, x_last, last_toks, cache, last_off, apply_softcap=apply_softcap
+                h_last,
+                x_last,
+                last_toks,
+                cache,
+                last_off,
+                apply_softcap=apply_softcap,
+                project_lm_head=project_lm_head,
             )
             doc_arrs: list[mx.array] = []
             for c in cache["layers"]:
@@ -4368,7 +5232,7 @@ class FastGemma4Model:
 
         if max_len > 1:
             for idxs in self._group_suffix_indices(suf_ids_list, group_size):
-                self._prefill_early14_group([suf_ids_list[b] for b in idxs], idxs, cache, chunk_sz=256)
+                self._prefill_early14_group([suf_ids_list[b] for b in idxs], idxs, cache, chunk_sz=eff_chunk_sz)
             gate_b1_clear = bool(getattr(self, "_gate_b1_prefill_clear_cache", True))
             if (
                 (not gate_b1_clear or B > 1 or (max_len - 1) >= 512)
@@ -4376,7 +5240,13 @@ class FastGemma4Model:
             ):
                 mx.clear_cache()
 
-        lg = self.forward_step_ragged(last_toks, cache, last_off, apply_softcap=apply_softcap)
+        lg = self.forward_step_ragged(
+            last_toks,
+            cache,
+            last_off,
+            apply_softcap=apply_softcap,
+            project_lm_head=project_lm_head,
+        )
         mx.eval(lg, next_off)
         return lg, next_off
 
@@ -4439,9 +5309,18 @@ class FastGemma4Model:
 
         for slot_i, l_idx in enumerate(self.swa_layers):
             c = doc_layers[l_idx]
-            cap = c["cap"]
-            slots = mx.arange(priv_off, priv_off + valid_len, dtype=mx.int32) & (cap - 1)
+            cap = int(c["cap"])
+            if cap <= 0:
+                raise ValueError(f"Expected SWA ring cap > 0, got {cap}")
+            s_end = priv_off + valid_len
+            s_lo = max(priv_off, s_end - cap)
+            ar = mx.arange(s_lo, s_end, dtype=mx.int32)
+            slots = (ar & (cap - 1)) if (cap & (cap - 1)) == 0 else (ar % cap)
             k_sl, v_sl = _align_layer_kv(ks_mx[:, slot_i], vs_mx[:, slot_i], ks_is_5d, c["k"].ndim == 4)
+            if s_lo > priv_off:
+                keep_n = s_end - s_lo
+                k_sl = k_sl[:, -keep_n:]
+                v_sl = v_sl[:, -keep_n:]
             if use_kv_i8 and "k_s" in c:
                 kq, ks, vq, vs = quantize_kv_pair_i8(k_sl, v_sl)
                 c["k"][b_idx[:, None], slots[None, :]] = kq
@@ -4498,6 +5377,19 @@ class FastGemma4Model:
 
     def forward_early14_ragged(self, toks: mx.array, cache: dict[str, Any], off_b: mx.array) -> None:
         """Populate KV layers `0..first_kv_shared-1` only (`L_q >= 1`), exiting at `kv_proj_only`."""
+        L_q = int(toks.shape[1])
+        swa_cap = self._cache_swa_cap(cache)
+        if swa_cap > 0 and L_q > swa_cap:
+            raise ValueError(
+                f"forward_early14_ragged L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap}; "
+                "chunk inputs to <= swa_cap."
+            )
+        step_len = self._swa_safe_step_len(cache, off_b, L_q)
+        if step_len < L_q:
+            for col in range(0, L_q, step_len):
+                c_end = min(L_q, col + step_len)
+                self.forward_early14_ragged(toks[:, col:c_end], cache, off_b + col)
+            return
         l_sys = cache["l_sys"]
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
@@ -4668,16 +5560,27 @@ class FastGemma4Model:
         prefix_kv: dict[str, Any],
         batch_size: int,
         doc_cap_full: int = 1440,
-        swa_ring_cap: int = 512,
+        swa_ring_cap: int | None = None,
         kv_i8: bool | None = None,
         drain_slack: int = 16,
         kv_sketch_k: int | None = None,
         kv_sketch_min_seq_len: int | None = None,
         keqv_v_only: bool | None = None,
+        *,
+        speculative_max_l_q: int = 1,
     ) -> dict[str, Any]:
         """Allocate fixed `B_slots` persistent KV cache `(B_slots, Cap, n_kv, D)` for continuous rolling scheduling."""
-        if swa_ring_cap < self.window_size or (swa_ring_cap & (swa_ring_cap - 1)) != 0:
-            raise ValueError(f"swa_ring_cap={swa_ring_cap} must be a power of 2 >= {self.window_size}")
+        eff_spec_lq = max(1, int(speculative_max_l_q))
+        min_req_swa = compute_safe_spec_swa_ring_cap(self.window_size, max_l_q=eff_spec_lq)
+        eff_swa_cap = min_req_swa if swa_ring_cap is None else int(swa_ring_cap)
+        if eff_swa_cap < self.window_size or (eff_swa_cap & (eff_swa_cap - 1)) != 0:
+            raise ValueError(f"swa_ring_cap={eff_swa_cap} must be a power of 2 >= {self.window_size}")
+        if eff_spec_lq > 1 and eff_swa_cap < self.window_size + eff_spec_lq - 1:
+            raise ValueError(
+                f"swa_ring_cap={eff_swa_cap} is too small for speculative_max_l_q={eff_spec_lq} "
+                f"with window_size={self.window_size}; need >= {min_req_swa}."
+            )
+        swa_ring_cap = eff_swa_cap
         slack = int(drain_slack)
         if slack < 0:
             raise ValueError(f"drain_slack must be >= 0, got {slack}")
@@ -4970,12 +5873,47 @@ class FastGemma4Model:
         )
 
     @staticmethod
+    def _cache_swa_cap(cache: dict[str, Any]) -> int:
+        """Return active SWA ring capacity for either a slot cache or a batch/non-slot cache (`0` if none)."""
+        if "swa_cap" in cache:
+            return int(cache["swa_cap"])
+        return min((int(c["cap"]) for c in cache.get("layers", ()) if c.get("ring")), default=0)
+
+    def _swa_safe_step_len(self, cache: dict[str, Any], off_b: mx.array, L_q: int) -> int:
+        """Return max chunk length `<= L_q` that avoids pre-SDPA SWA ring clobber (`fs-ol2p`).
+
+        Zero-sync fast path: returns `L_q` immediately whenever `L_q <= 1`, `swa_cap <= 0`, or
+        `swa_cap >= window_size + L_q - 1`. Only on undersized SWA rings (`swa_cap < W + L_q - 1`)
+        inspects `max(off_b) - l_sys` and chunks into `max(1, swa_cap - W + 1)` once wrap begins.
+        """
+        if L_q <= 1:
+            return L_q
+        swa_cap = self._cache_swa_cap(cache)
+        if swa_cap <= 0:
+            return L_q
+        win = int(getattr(self, "window_size", 512))
+        if swa_cap >= win + L_q - 1:
+            return L_q
+        l_sys = int(cache.get("l_sys", 0))
+        max_priv = int(mx.max(off_b).item()) - l_sys  # guard: allow-sync (rare undersized-SWA wrap check)
+        if max_priv + L_q - 1 < swa_cap:
+            return L_q
+        return max(1, swa_cap - win + 1)
+
+    @staticmethod
     def _precompute_scatter_pos(off_b: mx.array, l_sys: int, swa_cap: int, L_q: int) -> tuple[mx.array, mx.array]:
+        if swa_cap <= 0:
+            raise ValueError(f"Expected swa_cap > 0, got {swa_cap}")
+        is_pow2 = (swa_cap & (swa_cap - 1)) == 0
         if L_q == 1:
             priv = off_b - l_sys
-        else:
-            priv = off_b[:, None] + mx.arange(L_q, dtype=mx.int32)[None, :] - l_sys
-        return priv & (swa_cap - 1), priv
+            swa_slot = (priv & (swa_cap - 1)) if is_pow2 else (priv % swa_cap)
+            return swa_slot, priv
+        priv = off_b[:, None] + mx.arange(L_q, dtype=mx.int32)[None, :] - l_sys
+        # Tail-slice SWA ring slots when L_q > swa_cap so no ring slot is ever targeted twice in parallel.
+        swa_priv = priv[:, -swa_cap:] if L_q > swa_cap else priv
+        swa_slot = (swa_priv & (swa_cap - 1)) if is_pow2 else (swa_priv % swa_cap)
+        return swa_slot, priv
 
     def forward_early14_slot(
         self,
@@ -5005,6 +5943,19 @@ class FastGemma4Model:
         use_singleton = exact and B <= 8 and L_q > 1
         l_sys = cache["l_sys"]
         swa_cap = cache["swa_cap"]
+        if L_q > swa_cap:
+            raise ValueError(
+                f"forward_early14_slot L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap}; "
+                "chunk prefill inputs to <= swa_cap."
+            )
+        step_len = self._swa_safe_step_len(cache, off_b, L_q)
+        if step_len < L_q:
+            for col in range(0, L_q, step_len):
+                c_end = min(L_q, col + step_len)
+                self.forward_early14_slot(
+                    toks[:, col:c_end], cache, off_b + col, slot_idx, exact=exact
+                )
+            return
         use_kv_i8 = bool(cache.get("kv_i8", self.kv_i8))
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
@@ -5082,6 +6033,49 @@ class FastGemma4Model:
         rows = B * L_q
         l_sys = cache["l_sys"]
         swa_cap = cache["swa_cap"]
+        if L_q > swa_cap:
+            raise ValueError(
+                f"forward_step_slot L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap}; "
+                "chunk step inputs to <= swa_cap."
+            )
+        step_len = self._swa_safe_step_len(cache, off_b, L_q)
+        if step_len < L_q:
+            out_chunks: list[mx.array] = []
+            x_chunks: list[mx.array] = []
+            ds_slot = int(cache.get("drain_slack", 16))
+            for col in range(0, L_q, step_len):
+                c_end = min(L_q, col + step_len)
+                c_len = c_end - col
+                if c_end <= keep_from_col:
+                    if c_len == 1 or ds_slot <= 0 or c_len <= ds_slot:
+                        self.forward_early14_slot(
+                            toks[:, col:c_end], cache, off_b + col, slot_idx, exact=False
+                        )
+                    else:
+                        self.forward_step_slot(
+                            toks[:, col:c_end],
+                            cache,
+                            off_b + col,
+                            slot_idx,
+                            apply_softcap=apply_softcap,
+                            keep_from_col=c_len - 1,
+                        )
+                    continue
+                local_keep = max(0, keep_from_col - col)
+                lg_c = self.forward_step_slot(
+                    toks[:, col:c_end],
+                    cache,
+                    off_b + col,
+                    slot_idx,
+                    apply_softcap=apply_softcap,
+                    keep_from_col=local_keep,
+                )
+                out_chunks.append(lg_c)
+                if "_last_x_in" in cache:
+                    x_chunks.append(cache["_last_x_in"])
+            if x_chunks:
+                cache["_last_x_in"] = x_chunks[0] if len(x_chunks) == 1 else mx.concatenate(x_chunks, axis=1)
+            return out_chunks[0] if len(out_chunks) == 1 else mx.concatenate(out_chunks, axis=1)
         use_kv_i8 = bool(cache.get("kv_i8", self.kv_i8))
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
@@ -5174,6 +6168,39 @@ class FastGemma4Model:
         use_singleton = B <= 8
         l_sys = cache["l_sys"]
         swa_cap = cache["swa_cap"]
+        if L_q > swa_cap:
+            raise ValueError(
+                f"forward_ff_jump_slot L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap}; "
+                "chunk jump inputs to <= swa_cap."
+            )
+        step_len = self._swa_safe_step_len(cache, off_b, L_q)
+        if step_len < L_q:
+            tail_start = L_q - step_len
+            for col in range(0, tail_start, step_len):
+                c_end = min(tail_start, col + step_len)
+                self.forward_early14_slot(
+                    toks[:, col:c_end], cache, off_b + col, slot_idx, exact=use_singleton
+                )
+            if step_len == 1:
+                return self.forward_decode_step_slot(
+                    toks[:, tail_start:L_q],
+                    cache,
+                    off_b + tail_start,
+                    slot_idx,
+                    n_keep=B,
+                    return_logits=return_logits,
+                    collect_telemetry=collect_telemetry,
+                    valid_mask_u32=valid_mask_u32,
+                )
+            return self.forward_ff_jump_slot(
+                toks[:, tail_start:L_q],
+                cache,
+                off_b + tail_start,
+                slot_idx,
+                return_logits=return_logits,
+                collect_telemetry=collect_telemetry,
+                valid_mask_u32=valid_mask_u32,
+            )
         use_kv_i8 = bool(cache.get("kv_i8", self.kv_i8))
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
@@ -5372,6 +6399,59 @@ class FastGemma4Model:
         B, L_q = int(toks.shape[0]), int(toks.shape[1])
         if keep_from_col < 0 or keep_from_col >= L_q:
             raise ValueError(f"Expected 0 <= keep_from_col < L_q ({L_q}), got {keep_from_col}")
+        swa_cap_eff = self._cache_swa_cap(cache)
+        if swa_cap_eff > 0 and L_q > swa_cap_eff:
+            raise ValueError(
+                f"forward_verify_mtp_slot L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap_eff}; "
+                "chunk verify inputs to <= swa_cap."
+            )
+        step_len = self._swa_safe_step_len(cache, off_b, L_q)
+        if step_len < L_q:
+            out_chunks: list[mx.array] = []
+            am_chunks: list[mx.array] = []
+            x_chunks: list[mx.array] = []
+            is_slot_c = "swa_cap" in cache
+            ds_c = int(cache.get("drain_slack", 16))
+            for col in range(0, L_q, step_len):
+                c_end = min(L_q, col + step_len)
+                c_len = c_end - col
+                if c_end <= keep_from_col:
+                    if is_slot_c:
+                        eff_si = mx.arange(B, dtype=mx.int32) if slot_idx is None else slot_idx
+                        if c_len == 1 or ds_c <= 0 or c_len <= ds_c:
+                            self.forward_early14_slot(
+                                toks[:, col:c_end], cache, off_b + col, eff_si, exact=(B == 1)
+                            )
+                        else:
+                            self.forward_verify_mtp_slot(
+                                toks[:, col:c_end],
+                                cache,
+                                off_b + col,
+                                slot_idx,
+                                return_logits=False,
+                                keep_from_col=c_len - 1,
+                            )
+                    else:
+                        self.forward_early14_ragged(toks[:, col:c_end], cache, off_b + col)
+                    continue
+                local_keep = max(0, keep_from_col - col)
+                out_c, am_c = self.forward_verify_mtp_slot(
+                    toks[:, col:c_end],
+                    cache,
+                    off_b + col,
+                    slot_idx,
+                    return_logits=return_logits,
+                    keep_from_col=local_keep,
+                )
+                out_chunks.append(out_c)
+                am_chunks.append(am_c)
+                if "_last_x_in" in cache:
+                    x_chunks.append(cache["_last_x_in"])
+            if x_chunks:
+                cache["_last_x_in"] = x_chunks[0] if len(x_chunks) == 1 else mx.concatenate(x_chunks, axis=1)
+            out_all = out_chunks[0] if len(out_chunks) == 1 else mx.concatenate(out_chunks, axis=1)
+            am_all = am_chunks[0] if len(am_chunks) == 1 else mx.concatenate(am_chunks, axis=1)
+            return out_all, am_all
         is_slot_cache = "swa_cap" in cache
         l_sys = cache["l_sys"]
         k_sys_l = cache["k_sys"]
@@ -5496,20 +6576,97 @@ class FastGemma4Model:
         return x_in, am_flat
 
     @staticmethod
-    def _real_token_pairs(pre_lens: Sequence[int], s0: int, s1: int) -> tuple[np.ndarray, np.ndarray] | None:
+    def _real_token_pairs(
+        pre_lens: Sequence[int], s0: int, s1: int, *, ring_cap: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray] | None:
         """`(doc row, chunk column)` of the real tokens in chunk `[s0, s1)`, or None when every doc fills it."""
+        if ring_cap is not None:
+            if int(ring_cap) <= 0:
+                raise ValueError(f"Expected ring_cap > 0, got {ring_cap}")
+            if (s1 - s0) > ring_cap:
+                pos = np.arange(s0, s1)[None, :]
+                end = np.minimum(s1, np.asarray(pre_lens)[:, None])
+                start = np.maximum(s0, end - int(ring_cap))
+                rows, cols = np.nonzero((pos >= start) & (pos < end))
+                return rows.astype(np.int32), cols.astype(np.int32)
         if min(pre_lens) >= s1:
             return None
         rows, cols = np.nonzero(np.arange(s0, s1)[None, :] < np.asarray(pre_lens)[:, None])
         return rows.astype(np.int32), cols.astype(np.int32)
 
-    @staticmethod
-    def _scatter_ring_chunk(c: dict[str, Any], b_idx: Any, slots: Any, values: dict[str, Any], real: Any) -> None:
+    @classmethod
+    def _prepare_ring_chunk_scatter(
+        cls,
+        s0: int,
+        s1: int,
+        cap: int,
+        tok_lens: Sequence[int],
+        real: tuple[mx.array, mx.array] | None,
+        k_store: mx.array,
+        v_store: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, mx.array] | None]:
+        """Return `(slots, k_sc, v_sc, real_sc)` tail-sliced to `<= cap` per row (zero duplicate ring writes)."""
+        cap = int(cap)
+        if cap <= 0:
+            raise ValueError(f"Expected SWA ring cap > 0, got {cap}")
+        is_pow2 = (cap & (cap - 1)) == 0
+        lc = s1 - s0
+        if lc <= cap:
+            ar = mx.arange(s0, s1, dtype=mx.int32)
+            slots = (ar & (cap - 1)) if is_pow2 else (ar % cap)
+            return slots, k_store, v_store, real
         if real is None:
+            s_lo = max(s0, s1 - cap)
+            keep = s1 - s_lo
+            ar = mx.arange(s_lo, s1, dtype=mx.int32)
+            slots = (ar & (cap - 1)) if is_pow2 else (ar % cap)
+            return slots, k_store[:, -keep:], v_store[:, -keep:], None
+        r_np = cls._real_token_pairs(tok_lens, s0, s1, ring_cap=cap)
+        real_sc = None if r_np is None else (mx.array(r_np[0]), mx.array(r_np[1]))
+        ar = mx.arange(s0, s1, dtype=mx.int32)
+        slots = (ar & (cap - 1)) if is_pow2 else (ar % cap)
+        return slots, k_store, v_store, real_sc
+
+    @staticmethod
+    def _scatter_ring_chunk(
+        c: dict[str, Any], b_idx: Any, slots: Any, values: dict[str, Any], real: Any, *, _deduped: bool = False
+    ) -> None:
+        if not values:
+            return
+        first_key = next(iter(values))
+        cap = int(c["cap"]) if "cap" in c else int(c[first_key].shape[1])
+        if cap <= 0:
+            raise ValueError(f"Expected SWA ring cap > 0, got {cap}")
+        lc = int(slots.shape[0])
+        if real is None:
+            if lc > cap:
+                slots = slots[-cap:]
+                for key, val in values.items():
+                    c[key][b_idx[:, None], slots[None, :]] = val[:, -cap:]
+                return
             for key, val in values.items():
                 c[key][b_idx[:, None], slots[None, :]] = val
             return
         rows, cols = real
+        if int(rows.shape[0]) == 0:
+            return
+        if lc > cap and not _deduped:
+            # Keep only the latest write per (row, ring slot) so parallel scatter never races on duplicate targets.
+            rows_np = np.asarray(rows, dtype=np.int64)
+            cols_np = np.asarray(cols, dtype=np.int64)
+            slots_np = np.asarray(slots, dtype=np.int64)[cols_np]
+            seen: dict[tuple[int, int], int] = {}
+            for idx_p in range(rows_np.shape[0]):
+                seen[(int(rows_np[idx_p]), int(slots_np[idx_p]))] = idx_p
+            if len(seen) < rows_np.shape[0]:
+                keep_idx = np.array(sorted(seen.values()), dtype=np.int32)
+                if isinstance(rows, np.ndarray):
+                    rows = rows[keep_idx]
+                    cols = cols[keep_idx]
+                else:
+                    keep_mx = mx.array(keep_idx, dtype=mx.int32)
+                    rows = rows[keep_mx]
+                    cols = cols[keep_mx]
         bb, ss = b_idx[rows], slots[cols]
         for key, val in values.items():
             c[key][bb, ss] = val[rows, cols]
@@ -5587,8 +6744,12 @@ class FastGemma4Model:
                     k_store = k_rot if is_4d else k_rot.reshape(Bg, lc, D)
                     v_store = v_norm if is_4d else v_norm.reshape(Bg, lc, D)
                     if c["ring"]:
-                        slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
-                        self._scatter_ring_chunk(c, b_idx, slots, self._kv_cache_values(k_store, v_store, use_kv_i8), real)
+                        slots, k_sc, v_sc, real_sc = self._prepare_ring_chunk_scatter(
+                            s0, s1, cap, tok_lens, real, k_store, v_store
+                        )
+                        self._scatter_ring_chunk(
+                            c, b_idx, slots, self._kv_cache_values(k_sc, v_sc, use_kv_i8), real_sc, _deduped=True
+                        )
                     elif is_v_only:
                         if use_kv_i8:
                             vq, vs = quantize_v_only_i8(v_store)
@@ -5695,7 +6856,6 @@ class FastGemma4Model:
                             lc, off, is_full=True, window_size=None, dtype=self.act_dtype
                         )
                 else:
-                    slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
                     t_start = max(0, off - self.window_size + 1)
                     k_parts = []
                     v_parts = []
@@ -5725,7 +6885,12 @@ class FastGemma4Model:
                         chunk_lo = max(0, priv_lo - s0)
                         k_parts.append(k_chunk_sdpa if chunk_lo == 0 else k_chunk_sdpa[:, :, chunk_lo:, :])
                         v_parts.append(v_chunk_sdpa if chunk_lo == 0 else v_chunk_sdpa[:, :, chunk_lo:, :])
-                    self._scatter_ring_chunk(c, b_idx, slots, self._kv_cache_values(k_store, v_store, use_kv_i8), real)
+                    slots, k_sc, v_sc, real_sc = self._prepare_ring_chunk_scatter(
+                        s0, s1, cap, tok_lens, real, k_store, v_store
+                    )
+                    self._scatter_ring_chunk(
+                        c, b_idx, slots, self._kv_cache_values(k_sc, v_sc, use_kv_i8), real_sc, _deduped=True
+                    )
                     kf = k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=2)
                     vf = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=2)
                     mk = ("swa", off - t_start, lc)
@@ -6224,7 +7389,7 @@ class FastGemma4Model:
 
         swa_slot, full_slot = self._precompute_scatter_pos(eff_off_b, l_sys, swa_cap, l_q)
         swa_tail = l_q > swa_cap
-        swa_slot_sc = swa_slot[:, -swa_cap:] if swa_tail else swa_slot
+        swa_slot_sc = swa_slot[:, -swa_cap:] if (swa_tail and int(swa_slot.shape[1]) > swa_cap) else swa_slot
         s_idx_sc = slot_idx if l_q == 1 else slot_idx[:, None]
         default_n_q = getattr(self, "n_q_heads", 8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
@@ -6553,6 +7718,32 @@ class FastGemma4Model:
         *,
         apply_softcap: bool = True,
     ) -> mx.array:
+        L_q = int(inputs_embeds.shape[1])
+        swa_cap = self._cache_swa_cap(cache)
+        if swa_cap > 0 and L_q > swa_cap:
+            raise ValueError(
+                f"_forward_step_embeds_b1 L_q={L_q} exceeds SWA ring capacity swa_cap={swa_cap}; "
+                "chunk inputs to <= swa_cap."
+            )
+        step_len = self._swa_safe_step_len(cache, off_b, L_q)
+        if step_len < L_q:
+            out_chunks: list[mx.array] = []
+            x_chunks: list[mx.array] = []
+            for col in range(0, L_q, step_len):
+                c_end = min(L_q, col + step_len)
+                out_c = self._forward_step_embeds_b1(
+                    inputs_embeds[:, col:c_end, :],
+                    ple_toks[:, col:c_end],
+                    cache,
+                    off_b + col,
+                    apply_softcap=apply_softcap,
+                )
+                out_chunks.append(out_c)
+                if "_last_x_in" in cache:
+                    x_chunks.append(cache["_last_x_in"])
+            if x_chunks:
+                cache["_last_x_in"] = x_chunks[0] if len(x_chunks) == 1 else mx.concatenate(x_chunks, axis=1)
+            return out_chunks[0] if len(out_chunks) == 1 else mx.concatenate(out_chunks, axis=1)
         l_sys = cache["l_sys"]
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]

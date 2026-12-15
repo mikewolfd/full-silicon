@@ -895,8 +895,61 @@ def _complete(
     _materialize(module)
 
 
-def _finish_head(model, values, names, files, *, cold_head):
+def _validate_bitwoven_head_options(
+    *,
+    cold_head: bool,
+    hi4_path,
+    lo4_path,
+    hi4_resident,
+    tied_embeddings: bool | None = None,
+) -> None:
+    if (hi4_path is None) != (lo4_path is None):
+        raise ValueError(
+            "cold_head_hi4_path and cold_head_lo4_path must be supplied together"
+        )
+    if hi4_resident is not None and not isinstance(hi4_resident, bool):
+        raise ValueError(
+            f"cold_head_hi4_resident must be bool or None, got {type(hi4_resident).__name__}"
+        )
+    if hi4_path is None:
+        if hi4_resident is not None:
+            raise ValueError(
+                "cold_head_hi4_resident requires cold_head_hi4_path and cold_head_lo4_path"
+            )
+        return
+    if not cold_head:
+        raise ValueError(
+            "cold_head_hi4_path and cold_head_lo4_path require cold_head=True"
+        )
+    if tied_embeddings is True and hi4_resident is True:
+        raise ValueError(
+            "Resident Q8 bit-weaving is prohibited on tied-embedding models (Wave-3 guardrail); "
+            "use cold_head_hi4_resident=False (Pure-SSD) or an untied lm_head."
+        )
+
+
+def _finish_head(
+    model,
+    values,
+    names,
+    files,
+    *,
+    cold_head,
+    cold_head_hi4_path=None,
+    cold_head_lo4_path=None,
+    cold_head_hi4_resident=None,
+):
     c = model.config
+    tied = bool(c.tie_word_embeddings) or str(names.get("weight", "")).endswith(
+        "embed_tokens.weight"
+    )
+    _validate_bitwoven_head_options(
+        cold_head=bool(cold_head),
+        hi4_path=cold_head_hi4_path,
+        lo4_path=cold_head_lo4_path,
+        hi4_resident=cold_head_hi4_resident,
+        tied_embeddings=tied,
+    )
     weight = values["weight"]
     spec = None
     if "scales" in values:
@@ -916,12 +969,34 @@ def _finish_head(model, values, names, files, *, cold_head):
     )
     _materialize(model.lm_head)
     if cold_head:
-        model._cold_lm_head = ColdLMHead(
-            {field: (files[key], key) for field, key in names.items()},
-            model.active_vocab_size,
-            spec=spec,
-            fp8_block_size=block,
-        )
+        if cold_head_hi4_path is not None:
+            from fast_shared.cold_head import BitWovenQ8ColdLMHead
+
+            eff_hi4_res = (
+                (not tied) if cold_head_hi4_resident is None else cold_head_hi4_resident
+            )
+            bw_head = BitWovenQ8ColdLMHead(
+                cold_head_hi4_path,
+                cold_head_lo4_path,
+                model.active_vocab_size,
+                hi4_resident=eff_hi4_res,
+                lo4_resident=False,
+                tied_embeddings=tied,
+            )
+            if bw_head.hidden_size != int(c.hidden_size):
+                got_h = bw_head.hidden_size
+                bw_head.close()
+                raise ValueError(
+                    f"Bit-woven cold head hidden_size={got_h} != model hidden_size={c.hidden_size}"
+                )
+            model._cold_lm_head = bw_head
+        else:
+            model._cold_lm_head = ColdLMHead(
+                {field: (files[key], key) for field, key in names.items()},
+                model.active_vocab_size,
+                spec=spec,
+                fp8_block_size=block,
+            )
 
 
 def load_qwen4_model(
@@ -937,10 +1012,13 @@ def load_qwen4_model(
     vocab_remapper=None,
     active_vocab_size=None,
     cold_head=True,
+    cold_head_hi4_path=None,
+    cold_head_lo4_path=None,
+    cold_head_hi4_resident=None,
     fp32_router=False,
     cold_expert_offload_ratio="auto",
     cold_expert_hot_ids=None,
-    cold_expert_use_mmap=True,
+    cold_expert_use_mmap=None,
     e8_dir=None,
     e8_backend="auto",
     e8_fused_swiglu_min_rows=256,
@@ -948,6 +1026,12 @@ def load_qwen4_model(
     l5_backend="auto",
     l5_fused_swiglu_min_rows=128,
 ):
+    _validate_bitwoven_head_options(
+        cold_head=bool(cold_head),
+        hi4_path=cold_head_hi4_path,
+        lo4_path=cold_head_lo4_path,
+        hi4_resident=cold_head_hi4_resident,
+    )
     if e8_backend not in ("auto", "nax", "simdgroup"):
         raise ValueError(
             f"Unsupported e8_backend={e8_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
@@ -966,6 +1050,13 @@ def load_qwen4_model(
         )
     directory = Path(model_dir)
     config = Qwen4Config.from_model_dir(directory)
+    _validate_bitwoven_head_options(
+        cold_head=bool(cold_head),
+        hi4_path=cold_head_hi4_path,
+        lo4_path=cold_head_lo4_path,
+        hi4_resident=cold_head_hi4_resident,
+        tied_embeddings=bool(config.tie_word_embeddings),
+    )
     index = _index(directory)
 
     e8_manifest = None
@@ -1061,7 +1152,10 @@ def load_qwen4_model(
         0.0 if all_layers_resident_custom else float(eff_offload_ratio)
     )
     offload_pool = (
-        ExpertOffloadPool(use_mmap=bool(cold_expert_use_mmap))
+        ExpertOffloadPool(
+            use_mmap=(None if cold_expert_use_mmap is None else bool(cold_expert_use_mmap)),
+            nocache=None,
+        )
         if (
             not all_layers_resident_custom
             and (eff_offload_ratio > 0.0 or hot_ids_map is not None)
@@ -1216,12 +1310,26 @@ def load_qwen4_model(
                 values = pending.pop(component)
                 if component == "lm_head":
                     _finish_head(
-                        model, values, names[component], index, cold_head=cold_head
+                        model,
+                        values,
+                        names[component],
+                        index,
+                        cold_head=cold_head,
+                        cold_head_hi4_path=cold_head_hi4_path,
+                        cold_head_lo4_path=cold_head_lo4_path,
+                        cold_head_hi4_resident=cold_head_hi4_resident,
                     )
                 elif component in required:
                     if component == "embed_tokens" and "lm_head" not in names:
                         _finish_head(
-                            model, values, names[component], index, cold_head=cold_head
+                            model,
+                            values,
+                            names[component],
+                            index,
+                            cold_head=cold_head,
+                            cold_head_hi4_path=cold_head_hi4_path,
+                            cold_head_lo4_path=cold_head_lo4_path,
+                            cold_head_hi4_resident=cold_head_hi4_resident,
                         )
                     _complete(
                         model,

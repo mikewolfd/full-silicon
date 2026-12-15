@@ -168,6 +168,9 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_wave4_moe_qmv_mixed_cpu.py \
 		packages/fast-shared/tests/test_wave5_gptq_fp16_scales_cpu.py \
 		packages/fast-shared/tests/test_hardening_fixes_cpu.py \
+		packages/fast-shared/tests/test_calibrator_pad_anchor_cpu.py \
+		packages/fast-shared/tests/test_ficg_dead_channels_cpu.py \
+		packages/fast-shared/tests/test_cold_head_l7rs_cpu.py \
 		packages/fast-shared/tests/test_uma_candidate_head_cpu.py \
 		packages/fast-shared/tests/test_agx_telemetry_cpu.py \
 		packages/fast-shared/tests/test_anthropic_api_cpu.py \
@@ -222,6 +225,7 @@ test-cpu: hw-check
 		packages/fast-search/tests/test_potas_cpu.py \
 		packages/fast-shared/tests/test_rht128_state_codec_cpu.py \
 		packages/fast-shared/tests/test_spill_guard_cpu.py \
+		packages/fast-shared/tests/test_spill_guard_precision_cpu.py \
 		packages/fast-shared/tests/test_statetier_pfxs_cpu.py \
 		packages/fast-shared/tests/test_subspace_clamp_bf16_cpu.py \
 		packages/fast-shared/tests/test_suffix_cascade_hoist_cpu.py \

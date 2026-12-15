@@ -11,9 +11,13 @@ against fully resident `_SwitchGLU`.
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from contextlib import ExitStack
+import ctypes
 import math
+import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -28,6 +32,20 @@ from .ple import SafeTensorMMap, _DTYPES
 
 DEFAULT_24GB_OFFLOAD_RATIO = 0.20
 MAX_OFFLOAD_RATIO = 0.75
+DEFAULT_IO_WORKERS = 4
+_SMALL_READ_BUNDLE_BYTES = 65536
+
+
+def _io_worker_qos() -> None:
+    if sys.platform == "darwin":
+        try:
+            # QOS_CLASS_USER_INITIATED (0x19) favors P-cores for cold-miss NVMe fills.
+            fn = ctypes.CDLL(None).pthread_set_qos_class_self_np
+            fn.argtypes = [ctypes.c_uint, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            fn(0x19, 0)
+        except (OSError, AttributeError):
+            pass
 
 _KIND_TO_MX = {
     "U8": mx.uint8,
@@ -223,7 +241,13 @@ class ColdExpertLayerStore:
 
         self.slot_of = np.full(self.num_experts, -1, dtype=np.int32)
         self._lru: OrderedDict[int, int] = OrderedDict()
+        self._eviction_policy: str = pool.eviction_policy
+        self._lfu_decay: float = pool.lfu_decay
+        self._lfu_decay_interval: int = pool.lfu_decay_interval
+        self._freq = np.zeros(self.num_experts, dtype=np.float32)
+        self._access_steps: int = 0
         self._next_free_slot = 0
+        self._free_slots: list[int] = []
         self._pending_out: mx.array | None = None
 
         self._gu_views: dict[str, np.ndarray] = {}
@@ -328,63 +352,183 @@ class ColdExpertLayerStore:
             self._dn_views[field] = view
             self._view_aliases.append(alias)
 
+        if not self.pool.use_mmap and self.pool.io_workers > 1:
+            # Pre-create the worker pool outside the first cold-miss latency path.
+            self.pool._io_pool_for_process()
+
         if prewarm_ids is not None:
+            prewarm_pairs: list[tuple[int, int]] = []
+            seen_pw: set[int] = set()
+            next_slot = self._next_free_slot
+            reused_free: list[int] = []
             for eid in prewarm_ids:
-                if self._next_free_slot >= self.slab_capacity:
-                    break
                 ei = int(eid)
-                if self.slot_of[ei] >= 0:
+                if self.slot_of[ei] >= 0 or ei in seen_pw:
                     continue
-                slot = self._next_free_slot
-                self._next_free_slot += 1
-                self.load_expert_into_slot(ei, slot)
-                self.slot_of[ei] = slot
-                self._lru[ei] = slot
+                if len(reused_free) < len(self._free_slots):
+                    slot = self._free_slots[len(self._free_slots) - 1 - len(reused_free)]
+                    reused_free.append(slot)
+                elif next_slot < self.slab_capacity:
+                    slot = next_slot
+                    next_slot += 1
+                else:
+                    break
+                seen_pw.add(ei)
+                prewarm_pairs.append((ei, slot))
+            if prewarm_pairs:
+                self._load_experts_into_slots(prewarm_pairs)
+                if reused_free:
+                    del self._free_slots[len(self._free_slots) - len(reused_free) :]
+                self._next_free_slot = next_slot
+                for ei, slot in prewarm_pairs:
+                    self.slot_of[ei] = slot
+                    self._lru[ei] = slot
+                    self._freq[ei] = 1.0
+
+    def _collect_slot_read_ops(
+        self, ei: int, slot: int
+    ) -> list[tuple[int, Any, int | None, np.ndarray]]:
+        """Collect disjoint `(nbytes, SafeTensorRange, row_or_none, dst)` reads for one expert."""
+        ops: list[tuple[int, Any, int | None, np.ndarray]] = []
+        if not self._gu_has_fp8:
+            if self._gate_up_mode == "split_stacked":
+                g_map = self._gate_up_ranges["gate_proj"]
+                u_map = self._gate_up_ranges["up_proj"]
+                for field, dst in self._gu_views.items():
+                    g_rows = self._split_gate_rows[field]
+                    g_tr = g_map[field]
+                    u_tr = u_map[field]
+                    ops.append((g_tr.row_bytes, g_tr, ei, dst[slot, :g_rows]))
+                    ops.append((u_tr.row_bytes, u_tr, ei, dst[slot, g_rows:]))
+            elif self._gate_up_mode == "fused_stacked":
+                for field, dst in self._gu_views.items():
+                    tr = self._gate_up_ranges[field]
+                    ops.append((tr.row_bytes, tr, ei, dst[slot]))
+            elif self._gate_up_mode == "per_expert":
+                g_e = self._gate_up_ranges["gate_proj"][ei]
+                u_e = self._gate_up_ranges["up_proj"][ei]
+                for field, dst in self._gu_views.items():
+                    g_rows = self._split_gate_rows[field]
+                    g_tr = g_e[field]
+                    u_tr = u_e[field]
+                    ops.append((dst[slot, :g_rows].nbytes, g_tr, None, dst[slot, :g_rows]))
+                    ops.append((dst[slot, g_rows:].nbytes, u_tr, None, dst[slot, g_rows:]))
+            else:
+                raise ValueError(f"Unknown gate_up offload mode: {self._gate_up_mode!r}")
+
+        if not self._dn_has_fp8:
+            if self._down_mode == "stacked":
+                for field, dst in self._dn_views.items():
+                    tr = self._down_ranges[field]
+                    ops.append((tr.row_bytes, tr, ei, dst[slot]))
+            elif self._down_mode == "per_expert":
+                d_e = self._down_ranges[ei]
+                for field, dst in self._dn_views.items():
+                    tr = d_e[field]
+                    ops.append((dst[slot].nbytes, tr, None, dst[slot]))
+            else:
+                raise ValueError(f"Unknown down offload mode: {self._down_mode!r}")
+        return ops
+
+    @staticmethod
+    def _run_read_batch(ops: Sequence[tuple[int, Any, int | None, np.ndarray]]) -> None:
+        for _, tr, row, dst in ops:
+            if row is None:
+                tr.read_all_into(dst)
+            else:
+                tr.read_row_into(row, dst)
+
+    def _execute_read_ops(
+        self, ops: list[tuple[int, Any, int | None, np.ndarray]]
+    ) -> None:
+        if not ops:
+            return
+        pool = self.pool
+        if pool.use_mmap or pool.io_workers <= 1 or len(ops) <= 1:
+            self._run_read_batch(ops)
+            return
+        # Partition into large individual weight reads + bundled small scale/bias tasks
+        # so 4T F_NOCACHE os.pread saturates NVMe queue depth even for M=1 split-9 misses.
+        large_tasks: list[list[tuple[int, Any, int | None, np.ndarray]]] = []
+        small_ops: list[tuple[int, Any, int | None, np.ndarray]] = []
+        for op in ops:
+            if op[0] >= _SMALL_READ_BUNDLE_BYTES:
+                large_tasks.append([op])
+            else:
+                small_ops.append(op)
+        large_tasks.sort(key=lambda t: t[0][0], reverse=True)
+        tasks = large_tasks
+        if small_ops:
+            # Keep small-op buckets <= 6 ops so multi-expert misses never form a serial tail straggler
+            # while M=1 split-9 (3 big weights + 6 small scales/biases) maps cleanly to 4 balanced tasks.
+            max_ops_per_bucket = 6
+            n_small_buckets = max(
+                (len(small_ops) + max_ops_per_bucket - 1) // max_ops_per_bucket,
+                1 if len(large_tasks) >= pool.io_workers - 1 else min(
+                    len(small_ops), max(1, pool.io_workers - len(large_tasks))
+                ),
+            )
+            step = (len(small_ops) + n_small_buckets - 1) // n_small_buckets
+            for i in range(0, len(small_ops), step):
+                tasks.append(small_ops[i : i + step])
+        if len(tasks) <= 1:
+            self._run_read_batch(ops)
+            return
+        executor = pool._io_pool_for_process()
+        futs = [executor.submit(self._run_read_batch, batch) for batch in tasks]
+        wait_futures(futs)
+        for fut in futs:
+            fut.result()
+
+    def _load_fp8_for_pairs(self, pairs: Sequence[tuple[int, int]]) -> None:
+        if not (self._gu_has_fp8 or self._dn_has_fp8) or not pairs:
+            return
+        for ei, slot in pairs:
+            if self._gu_has_fp8:
+                gu_fields, _ = self._read_projection_fields(
+                    np.asarray([ei], dtype=np.int32), read_down=False
+                )
+                w_u16 = np.asarray(gu_fields["weight"].view(mx.uint16))
+                np.copyto(self._gu_views["weight"][slot], w_u16[0])
+            if self._dn_has_fp8:
+                _, dn_fields = self._read_projection_fields(
+                    np.asarray([ei], dtype=np.int32), read_gate_up=False
+                )
+                w_u16 = np.asarray(dn_fields["weight"].view(mx.uint16))
+                np.copyto(self._dn_views["weight"][slot], w_u16[0])
+
+    def _load_experts_into_slots(self, pairs: Sequence[tuple[int, int]]) -> None:
+        ops: list[tuple[int, Any, int | None, np.ndarray]] = []
+        for ei, slot in pairs:
+            ops.extend(self._collect_slot_read_ops(ei, slot))
+        self._execute_read_ops(ops)
+        self._load_fp8_for_pairs(pairs)
 
     def load_expert_into_slot(self, eid: int, slot: int) -> None:
         """Copy expert `eid` straight from `SafeTensorMMap` into unified-memory slab `slot`."""
-        ei = int(eid)
-        if self._gu_has_fp8:
-            gu_fields, _ = self._read_projection_fields(
-                np.asarray([ei], dtype=np.int32), read_down=False
-            )
-            w_u16 = np.asarray(gu_fields["weight"].view(mx.uint16))
-            np.copyto(self._gu_views["weight"][slot], w_u16[0])
-        elif self._gate_up_mode == "split_stacked":
-            g_map = self._gate_up_ranges["gate_proj"]
-            u_map = self._gate_up_ranges["up_proj"]
-            for field, dst in self._gu_views.items():
-                g_rows = self._split_gate_rows[field]
-                g_map[field].read_row_into(ei, dst[slot, :g_rows])
-                u_map[field].read_row_into(ei, dst[slot, g_rows:])
-        elif self._gate_up_mode == "fused_stacked":
-            for field, dst in self._gu_views.items():
-                self._gate_up_ranges[field].read_row_into(ei, dst[slot])
-        elif self._gate_up_mode == "per_expert":
-            g_e = self._gate_up_ranges["gate_proj"][ei]
-            u_e = self._gate_up_ranges["up_proj"][ei]
-            for field, dst in self._gu_views.items():
-                g_rows = self._split_gate_rows[field]
-                g_e[field].read_all_into(dst[slot, :g_rows])
-                u_e[field].read_all_into(dst[slot, g_rows:])
-        else:
-            raise ValueError(f"Unknown gate_up offload mode: {self._gate_up_mode!r}")
+        self._load_experts_into_slots([(int(eid), int(slot))])
 
-        if self._dn_has_fp8:
-            _, dn_fields = self._read_projection_fields(
-                np.asarray([ei], dtype=np.int32), read_gate_up=False
-            )
-            w_u16 = np.asarray(dn_fields["weight"].view(mx.uint16))
-            np.copyto(self._dn_views["weight"][slot], w_u16[0])
-        elif self._down_mode == "stacked":
-            for field, dst in self._dn_views.items():
-                self._down_ranges[field].read_row_into(ei, dst[slot])
-        elif self._down_mode == "per_expert":
-            d_e = self._down_ranges[ei]
-            for field, dst in self._dn_views.items():
-                d_e[field].read_all_into(dst[slot])
-        else:
-            raise ValueError(f"Unknown down offload mode: {self._down_mode!r}")
+    def _select_victim(self, pin_set: set[int]) -> int:
+        """Select an unpinned resident victim via DecayingLFU (with LRU tie-break) or LRU."""
+        if self._eviction_policy == "lru":
+            for cand in self._lru:
+                if cand not in pin_set:
+                    return cand
+            raise RuntimeError("LRU slab invariant violated: no evictable slot")
+        victim = -1
+        victim_score = math.inf
+        freq = self._freq
+        for cand in self._lru:
+            if cand not in pin_set:
+                sc = float(freq[cand])
+                if sc < victim_score:
+                    victim = cand
+                    victim_score = sc
+                    if sc == 0.0:
+                        break
+        if victim < 0:
+            raise RuntimeError("DecayingLFU slab invariant violated: no evictable slot")
+        return victim
 
     def ensure_experts(
         self, experts_np: np.ndarray
@@ -392,6 +536,13 @@ class ColdExpertLayerStore:
         """Ensure requested experts are resident in the slab; return `(slots_np, overflow_ids)`."""
         pool = self.pool
         uniq = np.unique(experts_np)
+        if self._eviction_policy == "decaying_lfu":
+            self._access_steps += 1
+            if self._access_steps >= self._lfu_decay_interval:
+                self._freq *= self._lfu_decay
+                self._access_steps = 0
+            if uniq.size:
+                self._freq[uniq] += 1.0
         slots_u = self.slot_of[uniq]
         miss_mask = slots_u < 0
         if not np.any(miss_mask):
@@ -426,26 +577,32 @@ class ColdExpertLayerStore:
 
         if to_load.size:
             t0 = time.perf_counter()
+            load_pairs: list[tuple[int, int]] = []
             for e in to_load:
                 ei = int(e)
-                if self._next_free_slot < self.slab_capacity:
+                if self._free_slots:
+                    slot = self._free_slots.pop()
+                elif self._next_free_slot < self.slab_capacity:
                     slot = self._next_free_slot
                     self._next_free_slot += 1
                 else:
-                    victim = None
-                    for cand in self._lru:
-                        if cand not in pin_set:
-                            victim = cand
-                            break
-                    if victim is None:
-                        raise RuntimeError("LRU slab invariant violated: no evictable slot")
+                    victim = self._select_victim(pin_set)
                     slot = self._lru.pop(victim)
                     self.slot_of[victim] = -1
                     pool.evictions += 1
-                self.load_expert_into_slot(ei, slot)
+                load_pairs.append((ei, slot))
+                pin_set.add(ei)
+            try:
+                self._load_experts_into_slots(load_pairs)
+            except BaseException:
+                # Victim slots may be partially overwritten; return all target slots to free list
+                # without marking failed loads resident so no slab slot is leaked or corrupted.
+                for _, slot in load_pairs:
+                    self._free_slots.append(slot)
+                raise
+            for ei, slot in load_pairs:
                 self.slot_of[ei] = slot
                 self._lru[ei] = slot
-                pin_set.add(ei)
             pool.experts_loaded += int(to_load.size)
             pool.load_seconds += time.perf_counter() - t0
 
@@ -586,13 +743,68 @@ class ColdExpertLayerStore:
         self._dn_views.clear()
         self._view_aliases.clear()
         self._lru.clear()
+        self.slot_of.fill(-1)
+        self._free_slots.clear()
+        self._next_free_slot = 0
+        self._freq.fill(0.0)
+        self._access_steps = 0
 
 
 class ExpertOffloadPool:
-    """Shared safetensors handle pool and telemetry for unified-memory LRU slabs."""
+    """Shared safetensors handle pool and telemetry for unified-memory DecayingLFU/LRU slabs."""
 
-    def __init__(self, *, use_mmap: bool = True):
-        self.use_mmap = bool(use_mmap)
+    def __init__(
+        self,
+        *,
+        use_mmap: bool | None = None,
+        nocache: bool | None = None,
+        io_workers: int = DEFAULT_IO_WORKERS,
+        eviction_policy: str = "decaying_lfu",
+        lfu_decay: float = 0.995,
+        lfu_decay_interval: int = 1,
+    ):
+        workers = int(io_workers)
+        if workers < 1:
+            raise ValueError(f"io_workers must be >= 1, got {io_workers!r}")
+        if eviction_policy not in ("decaying_lfu", "lru"):
+            raise ValueError(
+                f"eviction_policy must be 'decaying_lfu' or 'lru', got {eviction_policy!r}"
+            )
+        decay_f = float(lfu_decay)
+        if not math.isfinite(decay_f) or not (0.0 < decay_f <= 1.0):
+            raise ValueError(f"lfu_decay must be in (0.0, 1.0], got {lfu_decay!r}")
+        interval_i = int(lfu_decay_interval)
+        if interval_i < 1:
+            raise ValueError(
+                f"lfu_decay_interval must be >= 1, got {lfu_decay_interval!r}"
+            )
+        # Resolve (use_mmap, nocache) explicitly without silent overrides:
+        # - Both None -> F_NOCACHE positional pread (`use_mmap=False, nocache=True`)
+        # - Explicit `use_mmap=True` + `nocache=None` -> honor `use_mmap=True, nocache=False`
+        # - Explicit `use_mmap=True` + `nocache=True` -> raise ValueError
+        if use_mmap is True and nocache is True:
+            raise ValueError(
+                "Cannot combine use_mmap=True with nocache=True: Darwin F_NOCACHE does not "
+                "apply to mmap demand faults; pass use_mmap=False or nocache=False."
+            )
+        if use_mmap is None and nocache is None:
+            self.use_mmap = False
+            self.nocache = True
+        elif use_mmap is None:
+            self.nocache = bool(nocache)
+            self.use_mmap = not self.nocache
+        elif nocache is None:
+            self.use_mmap = bool(use_mmap)
+            self.nocache = not self.use_mmap
+        else:
+            self.use_mmap = bool(use_mmap)
+            self.nocache = bool(nocache)
+        self.io_workers = workers
+        self.eviction_policy = str(eviction_policy)
+        self.lfu_decay = decay_f
+        self.lfu_decay_interval = interval_i
+        self._io_pool: ThreadPoolExecutor | None = None
+        self._io_pool_pid: int | None = None
         self._stack = ExitStack()
         self._files: dict[Path, SafeTensorMMap] = {}
         self.layers: dict[int, ColdExpertLayerStore] = {}
@@ -604,11 +816,23 @@ class ExpertOffloadPool:
         self.evictions = 0
         self.load_seconds = 0.0
 
+    def _io_pool_for_process(self) -> ThreadPoolExecutor:
+        pid = os.getpid()
+        if self._io_pool is None or self._io_pool_pid != pid:
+            self._io_pool = ThreadPoolExecutor(
+                max_workers=self.io_workers,
+                initializer=_io_worker_qos,
+            )
+            self._io_pool_pid = pid
+        return self._io_pool
+
     def tensor_range(self, path: Path, key: str):
         p = Path(path)
         sf = self._files.get(p)
         if sf is None:
-            sf = self._stack.enter_context(SafeTensorMMap(p, use_mmap=self.use_mmap))
+            sf = self._stack.enter_context(
+                SafeTensorMMap(p, use_mmap=self.use_mmap, nocache=self.nocache)
+            )
             self._files[p] = sf
         return sf.tensor(key)
 
@@ -700,6 +924,9 @@ class ExpertOffloadPool:
         return {
             "mode": "unified_memory_lru_slab",
             "use_mmap": self.use_mmap,
+            "nocache": self.nocache,
+            "io_workers": self.io_workers,
+            "eviction_policy": self.eviction_policy,
             "mapped_shards": len(self._files),
             "offloaded_layers": len(self.layers),
             "slab_slots_per_layer": slab_slots,
@@ -715,11 +942,34 @@ class ExpertOffloadPool:
         }
 
     def close(self) -> None:
-        for store in self.layers.values():
-            store.release_views()
-        self.layers.clear()
-        self._files.clear()
-        self._stack.close()
+        io_pool = getattr(self, "_io_pool", None)
+        if io_pool is not None:
+            io_pool.shutdown(wait=True)
+            self._io_pool = None
+            self._io_pool_pid = None
+        layers = getattr(self, "layers", None)
+        if layers is not None:
+            for store in layers.values():
+                store.release_views()
+            layers.clear()
+        files = getattr(self, "_files", None)
+        if files is not None:
+            files.clear()
+        stack = getattr(self, "_stack", None)
+        if stack is not None:
+            stack.close()
+
+    def __enter__(self) -> "ExpertOffloadPool":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def offload_switch_glu_forward_sorted(switch_glu, x: mx.array, experts: mx.array):

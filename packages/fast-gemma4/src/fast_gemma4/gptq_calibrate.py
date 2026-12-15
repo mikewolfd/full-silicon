@@ -23,6 +23,13 @@ from fast_shared.gptq_mlx_packer import (
     compute_mixquant_qep_target,
     quantize_gptq_linear,
 )
+from fast_shared.mixed_bit_calibrator import (
+    DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT,
+    DOMAIN_DIVERGENCE_ETA_THRESHOLD,
+    build_prefix_dedup_mask,
+    detect_shared_prefix_len,
+    enforce_general_anchor_mix,
+)
 
 from .model import (
     FastGemma4Model,
@@ -57,23 +64,117 @@ DEFAULT_CAL_PROMPTS: tuple[str, ...] = (
 )
 
 
-def load_cal_prompts(path: str | Path | None = None) -> list[str]:
-    """Load calibration prompt strings from JSON/JSONL file, or return the 16-prompt 4-domain default."""
+DEFAULT_GENERAL_ANCHOR_PROMPTS: tuple[str, ...] = DEFAULT_CAL_PROMPTS[4:]
+
+
+def load_cal_prompts(
+    path: str | Path | None = None,
+    *,
+    min_general_anchor_weight: float = DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT,
+    allow_unanchored_calibration: bool = False,
+    return_meta: bool = False,
+) -> list[str] | tuple[list[str], dict[str, Any]]:
+    """Load calibration prompt strings from JSON/JSONL file, or return the 16-prompt 4-domain default.
+
+    Enforces Paper 10 Thm 8 anti-lobotomy floor (`min_general_anchor_weight=0.20` default; opt-out via
+    `allow_unanchored_calibration=True` or `min_general_anchor_weight=0.0`) and emits `eta > 0.3049`
+    domain-divergence warning/metadata (`fs-qhx9`).
+    """
     if path is None:
-        return list(DEFAULT_CAL_PROMPTS)
-    p = Path(path)
-    text = p.read_text(encoding="utf-8").strip()
-    if text.startswith("["):
-        obj = json.loads(text)
-        return [str(x["prompt"] if isinstance(x, dict) else x) for x in obj]
-    out: list[str] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        obj = json.loads(line)
-        out.append(str(obj["prompt"] if isinstance(obj, dict) else obj))
-    return out
+        raw_prompts = list(DEFAULT_CAL_PROMPTS)
+    else:
+        p = Path(path)
+        text = p.read_text(encoding="utf-8").strip()
+        if text.startswith("["):
+            obj = json.loads(text)
+            raw_prompts = [str(x["prompt"] if isinstance(x, dict) else x) for x in obj]
+        else:
+            raw_prompts = []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                raw_prompts.append(str(obj["prompt"] if isinstance(obj, dict) else obj))
+
+    anchored_prompts, _ids, anchor_meta = enforce_general_anchor_mix(
+        raw_prompts,
+        min_general_anchor_weight=min_general_anchor_weight,
+        allow_unanchored_calibration=allow_unanchored_calibration,
+        anchor_pool=DEFAULT_GENERAL_ANCHOR_PROMPTS,
+        anchor_id_prefix="gemma4_general_anchor",
+    )
+    if return_meta:
+        return anchored_prompts, anchor_meta
+    return anchored_prompts
+
+
+def build_cal_token_keep_mask(
+    token_rows: Sequence[Sequence[int]],
+    *,
+    pad_id: int | None = None,
+    real_lens: Sequence[int] | None = None,
+    deduplicate_shared_prefix: bool = True,
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Build `[B, L]` boolean keep mask excluding trailing `<pad>` tokens & shared prefixes (`fs-1q05`).
+
+    Returns `(keep_mask_2d, stats)` where every trailing `<pad>` position has `keep_mask_2d[b, t] == False`
+    so zero `<pad>` activations enter MixQuant/QEP or GPTQ Hessian accumulation.
+    """
+    b_sz = len(token_rows)
+    if b_sz == 0:
+        return np.zeros((0, 0), dtype=np.bool_), {
+            "n_total_tokens": 0,
+            "n_kept_tokens": 0,
+            "n_pad_tokens_masked": 0,
+            "shared_prefix_tokens": 0,
+        }
+    seq_l = len(token_rows[0])
+    arr = np.asarray(token_rows, dtype=np.int64)
+    if arr.shape != (b_sz, seq_l):
+        raise ValueError(f"Expected rectangular token_rows ({b_sz}, {seq_l}), got shape {arr.shape}")
+
+    non_pad_mask = np.ones((b_sz, seq_l), dtype=np.bool_)
+    unpadded_rows: list[list[int]] = []
+    for b_i in range(b_sz):
+        row = arr[b_i]
+        if real_lens is not None:
+            rlen = max(0, min(seq_l, int(real_lens[b_i])))
+            if rlen < seq_l:
+                non_pad_mask[b_i, rlen:] = False
+            if pad_id is not None and rlen > 0:
+                non_pad_mask[b_i, :rlen] &= row[:rlen] != int(pad_id)
+            unpadded_rows.append(row[:rlen].tolist())
+        elif pad_id is not None:
+            pid = int(pad_id)
+            rlen = seq_l
+            while rlen > 0 and int(row[rlen - 1]) == pid:
+                rlen -= 1
+            if rlen < seq_l:
+                non_pad_mask[b_i, rlen:] = False
+            if rlen > 0:
+                non_pad_mask[b_i, :rlen] &= row[:rlen] != pid
+            unpadded_rows.append(row[:rlen].tolist())
+        else:
+            unpadded_rows.append(row.tolist())
+
+    shared_pfx_toks = 0
+    keep_mask = non_pad_mask.copy()
+    if deduplicate_shared_prefix and b_sz > 1:
+        shared_pfx_toks = detect_shared_prefix_len(unpadded_rows)
+        if shared_pfx_toks > 0:
+            dedup_mask_2d, _ = build_prefix_dedup_mask(token_rows, shared_prefix_tokens=shared_pfx_toks)
+            keep_mask &= dedup_mask_2d
+
+    n_total = int(b_sz * seq_l)
+    n_non_pad = int(np.count_nonzero(non_pad_mask))
+    n_kept = int(np.count_nonzero(keep_mask))
+    return keep_mask, {
+        "n_total_tokens": n_total,
+        "n_kept_tokens": n_kept,
+        "n_pad_tokens_masked": int(n_total - n_non_pad),
+        "shared_prefix_tokens": int(shared_pfx_toks),
+    }
 
 
 def _ql_to_raw_tuple(ql: nn.QuantizedLinear, bits: int) -> tuple[RawTensor, RawTensor, RawTensor, int]:
@@ -136,6 +237,8 @@ def calibrate_gemma4_gptq_sequential(
     max_layers: int | None = None,
     warn_underdetermined: bool = True,
     deduplicate_shared_prefix: bool = True,
+    min_general_anchor_weight: float = DEFAULT_MIN_GENERAL_ANCHOR_WEIGHT,
+    allow_unanchored_calibration: bool = False,
 ) -> tuple[dict[str, tuple[RawTensor, RawTensor, RawTensor, int]], dict[str, Any]]:
     """Run MixQuant/QEP sequential quantized-upstream GPTQ on a Gemma-4 checkpoint.
 
@@ -151,16 +254,26 @@ def calibrate_gemma4_gptq_sequential(
     pad_id = tok.token_to_id("<pad>")
     if pad_id is None:
         pad_id = 0
-    cal_prompts = list(prompts) if prompts is not None else list(DEFAULT_CAL_PROMPTS)
+    raw_prompts = list(prompts) if prompts is not None else list(DEFAULT_CAL_PROMPTS)
+    cal_prompts, _cal_ids, anchor_meta = enforce_general_anchor_mix(
+        raw_prompts,
+        min_general_anchor_weight=min_general_anchor_weight,
+        allow_unanchored_calibration=allow_unanchored_calibration,
+        anchor_pool=DEFAULT_GENERAL_ANCHOR_PROMPTS,
+        anchor_id_prefix="gemma4_general_anchor",
+    )
 
-    rows: list[list[int]] = []
+    raw_id_rows: list[list[int]] = []
+    real_lens: list[int] = []
     for p in cal_prompts:
-        ids = list(tok.encode(p, add_special_tokens=True).ids)
-        if len(ids) >= seq_len:
-            ids = ids[:seq_len]
-        else:
-            ids = ids + [pad_id] * (seq_len - len(ids))
-        rows.append(ids)
+        ids = list(tok.encode(p, add_special_tokens=True).ids)[: int(seq_len)]
+        raw_id_rows.append(ids)
+        real_lens.append(len(ids))
+    eff_seq_len = max(1, min(int(seq_len), max(real_lens, default=1)))
+    rows: list[list[int]] = [
+        ids + [int(pad_id)] * (eff_seq_len - len(ids)) if len(ids) < eff_seq_len else ids[:eff_seq_len]
+        for ids in raw_id_rows
+    ]
     cal_toks = mx.array(np.asarray(rows, dtype=np.int32), dtype=mx.int32)
 
     model = FastGemma4Model(model_dir=sdir, ple_mmap=False, use_mpp=False, mlp_dtype="quantized")
@@ -178,15 +291,16 @@ def calibrate_gemma4_gptq_sequential(
     bits_map = dict(module_bits_override or {})
 
     B, L = int(cal_toks.shape[0]), int(cal_toks.shape[1])
-    dedup_flat_idx: mx.array | None = None
-    shared_pfx_toks = 0
-    if deduplicate_shared_prefix and B > 1:
-        from fast_shared.mixed_bit_calibrator import build_prefix_dedup_mask
-
-        dedup_mask_2d, shared_pfx_toks = build_prefix_dedup_mask(rows)
-        if shared_pfx_toks > 0:
-            kept_flat = np.flatnonzero(dedup_mask_2d.reshape(-1)).astype(np.int32)
-            dedup_flat_idx = mx.array(kept_flat, dtype=mx.int32)
+    keep_mask_2d, mask_stats = build_cal_token_keep_mask(
+        rows,
+        pad_id=int(pad_id),
+        real_lens=real_lens,
+        deduplicate_shared_prefix=deduplicate_shared_prefix,
+    )
+    keep_flat_idx: mx.array | None = None
+    if 0 < mask_stats["n_kept_tokens"] < B * L:
+        kept_flat = np.flatnonzero(keep_mask_2d.reshape(-1)).astype(np.int32)
+        keep_flat_idx = mx.array(kept_flat, dtype=mx.int32)
     off_b = mx.zeros((B,), dtype=mx.int32)
     h_fp, pli = model._compute_embed_and_pli(cal_toks)
     x_fp_in = mx.fast.rms_norm(h_fp, model.layers[0]["w_in"], model.eps)
@@ -201,6 +315,7 @@ def calibrate_gemma4_gptq_sequential(
     prequantized: dict[str, tuple[RawTensor, RawTensor, RawTensor, int]] = {}
     max_repack_err = 0.0
     n_underdetermined = 0
+    n_qep_underdetermined = 0
     n_layers_run = min(model.num_layers, int(max_layers)) if max_layers is not None else model.num_layers
 
     def _quant_one(
@@ -209,16 +324,23 @@ def calibrate_gemma4_gptq_sequential(
         x_hat_3d: mx.array,
         x_fp_3d: mx.array,
     ) -> nn.QuantizedLinear:
-        nonlocal max_repack_err, n_underdetermined
+        nonlocal max_repack_err, n_underdetermined, n_qep_underdetermined
         bits = _lookup_bits(prefix, bits_map, default_bits=default_bits) or int(default_bits)
         xh = x_hat_3d.reshape(-1, int(x_hat_3d.shape[-1])).astype(mx.float32)  # guard: allow-fp32
         xf = x_fp_3d.reshape(-1, int(x_fp_3d.shape[-1])).astype(mx.float32)  # guard: allow-fp32
-        if dedup_flat_idx is not None:
-            xh = mx.take(xh, dedup_flat_idx, axis=0)
-            xf = mx.take(xf, dedup_flat_idx, axis=0)
-        w_target, _ = compute_mixquant_qep_target(
-            w0_np, xh, xf, alpha=qep_alpha, qep_damp_ratio=qep_damp_ratio
+        if keep_flat_idx is not None:
+            xh = mx.take(xh, keep_flat_idx, axis=0)
+            xf = mx.take(xf, keep_flat_idx, axis=0)
+        w_target, qep_info = compute_mixquant_qep_target(
+            w0_np,
+            xh,
+            xf,
+            alpha=qep_alpha,
+            qep_damp_ratio=qep_damp_ratio,
+            warn_underdetermined=warn_underdetermined,
         )
+        if qep_info.get("qep_underdetermined"):
+            n_qep_underdetermined += 1
         ql, st = quantize_gptq_linear(
             w_target,
             xh,
@@ -358,8 +480,18 @@ def calibrate_gemma4_gptq_sequential(
         "drq_beta": float(drq_beta),
         "n_prompts": len(cal_prompts),
         "seq_len": int(seq_len),
-        "n_cal_tokens": int(B * L),
+        "eff_seq_len": int(eff_seq_len),
+        "n_raw_tokens": int(B * L),
+        "n_cal_tokens": int(mask_stats["n_kept_tokens"]),
+        "n_pad_tokens_masked": int(mask_stats["n_pad_tokens_masked"]),
+        "shared_prefix_tokens": int(mask_stats["shared_prefix_tokens"]),
         "n_underdetermined_projections": int(n_underdetermined),
+        "n_qep_underdetermined_projections": int(n_qep_underdetermined),
+        "alpha_general": anchor_meta["alpha_general"],
+        "domain_divergence_eta": anchor_meta["domain_divergence_eta"],
+        "eta_threshold": DOMAIN_DIVERGENCE_ETA_THRESHOLD,
+        "eta_exceeds_threshold": anchor_meta["eta_exceeds_threshold"],
+        "anti_lobotomy": {k: v for k, v in anchor_meta.items() if k != "anchor_mask"},
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
     return prequantized, summary
@@ -367,6 +499,8 @@ def calibrate_gemma4_gptq_sequential(
 
 __all__ = [
     "DEFAULT_CAL_PROMPTS",
+    "DEFAULT_GENERAL_ANCHOR_PROMPTS",
+    "build_cal_token_keep_mask",
     "calibrate_gemma4_gptq_sequential",
     "load_cal_prompts",
 ]

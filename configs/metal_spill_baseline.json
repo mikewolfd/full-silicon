@@ -8,11 +8,20 @@
         "macos_version": "26.6",
         "supports_metal4": true,
         "supports_apple10_nax": false,
-        "total_audited": 575,
-        "zero_spill_count": 559,
-        "spilling_count": 16,
-        "skipped_count": 27,
-        "const_device_violation_count": 8
+        "total_audited": 625,
+        "zero_spill_count": 603,
+        "spilling_count": 22,
+        "skipped_count": 29,
+        "const_device_violation_count": 8,
+        "last_loosen_reason": "fs-gzap Part A: register 42 previously uncollected builders (6 legacy Apple9 spills in offline encoders and fast_search.codecs.l5 qtiled; 0 regressions on existing kernels; hot l5_b_sep_mt fixed to 0 B)",
+        "last_loosened_kernels": [
+          "fast_search.vpack::vpack_l5_r4_block_encoder",
+          "fast_search.vpack::vpack_l5_r4_qtiled_vpack_l5_r4_f4_sk2p0_c8_l2_s4_b8_none_d512_sym1",
+          "fast_search.vpack::vpack_l5_r4_qtiled_vpack_l5_r4_f4_sk2p1_c8_l2_s4_b8_none_d512_sym1",
+          "fast_search.vpack::vpack_l5_r4_warped_block_encoder",
+          "fast_shared.l5_d8::l5_d8_enc_3bpw_fast_fwht128",
+          "fast_shared.l5_d8::l5_d8_enc_4bpw_fast_fwht128"
+        ]
       },
       "kernels": {
         "fast_shared.l5_metal::l5_enc_accurate_r4_dg1": {
@@ -37,8 +46,20 @@
           "spill_bytes": 336,
           "const_device_violation": true
         },
+        "fast_shared.l5_d8::l5_d8_enc_3bpw_fast_fwht128": {
+          "spill_bytes": 320
+        },
+        "fast_shared.l5_d8::l5_d8_enc_4bpw_fast_fwht128": {
+          "spill_bytes": 320
+        },
         "fast_shared.xor_trellis_metal::xort_viterbi_L14": {
           "spill_bytes": 240
+        },
+        "fast_search.vpack::vpack_l5_r4_block_encoder": {
+          "spill_bytes": 224
+        },
+        "fast_search.vpack::vpack_l5_r4_qtiled_vpack_l5_r4_f4_sk2p1_c8_l2_s4_b8_none_d512_sym1": {
+          "spill_bytes": 224
         },
         "fast_bge_small.gpu::bge_mpp_bias": {
           "spill_bytes": 208,
@@ -56,6 +77,9 @@
           "spill_bytes": 208,
           "const_device_violation": true
         },
+        "fast_search.vpack::vpack_l5_r4_warped_block_encoder": {
+          "spill_bytes": 208
+        },
         "fast_shared.metal_mpp::mpp_matmul_64x64_bias": {
           "spill_bytes": 208,
           "const_device_violation": true
@@ -70,6 +94,9 @@
         "fast_shared.metal_mpp_bf16::mpp_bf16_geglu_64x32": {
           "spill_bytes": 144
         },
+        "fast_search.vpack::vpack_l5_r4_qtiled_vpack_l5_r4_f4_sk2p0_c8_l2_s4_b8_none_d512_sym1": {
+          "spill_bytes": 48
+        },
         "fast_shared.metal_mpp::mpp_matmul_64x64_none": {
           "spill_bytes": 0,
           "const_device_violation": true
@@ -82,11 +109,19 @@
         "macos_version": "27.2.1",
         "supports_metal4": true,
         "supports_apple10_nax": true,
-        "total_audited": 444,
-        "zero_spill_count": 427,
-        "spilling_count": 17,
+        "total_audited": 654,
+        "zero_spill_count": 632,
+        "spilling_count": 22,
         "skipped_count": 0,
-        "const_device_violation_count": 8
+        "const_device_violation_count": 8,
+        "last_loosen_reason": "fs-gzap Part A: register 42 previously uncollected builders (5 legacy Apple10 spills in offline encoders and fast_search.codecs.l5 qtiled; 0 regressions on existing kernels; hot l5_b_sep_mt fixed to 0 B)",
+        "last_loosened_kernels": [
+          "fast_search.vpack::vpack_l5_r4_block_encoder",
+          "fast_search.vpack::vpack_l5_r4_qtiled_vpack_l5_r4_f4_sk2p1_c8_l2_s4_b8_none_d512_sym1",
+          "fast_search.vpack::vpack_l5_r4_warped_block_encoder",
+          "fast_shared.l5_d8::l5_d8_enc_3bpw_fast_fwht128",
+          "fast_shared.l5_d8::l5_d8_enc_4bpw_fast_fwht128"
+        ]
       },
       "kernels": {
         "fast_shared.l5_metal::l5_enc_accurate_r4_dg1": {
@@ -135,14 +170,29 @@
           "spill_bytes": 208,
           "const_device_violation": true
         },
+        "fast_shared.l5_d8::l5_d8_enc_3bpw_fast_fwht128": {
+          "spill_bytes": 192
+        },
+        "fast_shared.l5_d8::l5_d8_enc_4bpw_fast_fwht128": {
+          "spill_bytes": 192
+        },
         "fast_shared.weighted_cvp::e8_2b_wc1_c_weighted_cvp": {
           "spill_bytes": 176
         },
         "fast_shared.metal_mpp_bf16::mpp_bf16_geglu_64x32": {
           "spill_bytes": 144
         },
+        "fast_search.vpack::vpack_l5_r4_qtiled_vpack_l5_r4_f4_sk2p1_c8_l2_s4_b8_none_d512_sym1": {
+          "spill_bytes": 112
+        },
         "fast_shared.xor_trellis_metal::xort_viterbi_L14": {
           "spill_bytes": 112
+        },
+        "fast_search.vpack::vpack_l5_r4_block_encoder": {
+          "spill_bytes": 96
+        },
+        "fast_search.vpack::vpack_l5_r4_warped_block_encoder": {
+          "spill_bytes": 96
         },
         "fast_bge_small.gpu::bge_varlen_fa32_mpp_32x64": {
           "spill_bytes": 48

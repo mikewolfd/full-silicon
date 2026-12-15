@@ -43,6 +43,7 @@ import shutil
 from typing import Any
 import urllib.error
 import uuid
+import warnings
 
 import numpy as np
 
@@ -969,6 +970,7 @@ class PackGptOssReport:
     config_path: str
     hot_mxfp4_preserved_bit_exact_layers: int = 0
     eden_beta: float = DEFAULT_EDEN_BETA
+    cascaded_repack: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -998,6 +1000,7 @@ class PackGptOssReport:
             "manifest_path": self.manifest_path,
             "config_path": self.config_path,
             "hot_mxfp4_preserved_bit_exact_layers": self.hot_mxfp4_preserved_bit_exact_layers,
+            "cascaded_repack": dict(self.cascaded_repack),
             "extra": dict(self.extra),
         }
 
@@ -1402,10 +1405,11 @@ def _pack_single_layer_bucket(
     h_diag_gu: np.ndarray | None = None,
     h_diag_dn: np.ndarray | None = None,
     force_cpu: bool = False,
-) -> tuple[dict[str, tuple[str, tuple[int, ...], bytes]], float, bool]:
+    allow_lossy_hot_repack: bool = False,
+) -> tuple[dict[str, tuple[str, tuple[int, ...], bytes]], float, bool, dict[str, Any]]:
     """Pack one decoder layer into unified `oMX-XORT` wire tensors with bounded RAM.
 
-    Returns `(out_tensors, router_perm_max_abs_diff, hot_mxfp4_preserved_bit_exact)`.
+    Returns `(out_tensors, router_perm_max_abs_diff, hot_mxfp4_preserved_bit_exact, repack_info)`.
     """
     sample_key = next(iter(keys))
     m = _LAYER_KEY_RE.match(sample_key)
@@ -1601,6 +1605,13 @@ def _pack_single_layer_bucket(
                 del hot_gu_w, hot_gu_s, hot_dn_w, hot_dn_s
                 hot_mxfp4_exact = True
             elif hot_format == "affine_q4_g64":
+                if not allow_lossy_hot_repack:
+                    raise ValueError(
+                        f"Layer {layer_idx}: refusing lossy cascaded hot-expert repack MXFP4 -> affine_q4_g64 "
+                        "(+161%-164% excess MSE / -4.22 dB while increasing size 4.25 -> 4.50 bpw; "
+                        "fs-bgpy / Paper 10 Thm 7(i)). Use hot_format='mxfp4' (bit-exact zero double-quantization) "
+                        "or a dense BF16 source, or pass allow_lossy_hot_repack=True to opt in explicitly."
+                    )
                 h_gu_w, h_gu_s, h_gu_b = quantize_affine_u32_np(
                     dequantize_mxfp4_np(gu_w_src_u32[hot_orig_ids], gu_s_src_u8[hot_orig_ids]),
                     bits=4,
@@ -1738,7 +1749,12 @@ def _pack_single_layer_bucket(
             continue
         out[k] = _to_wire_tuple(get_rt(k))
 
-    return out, router_max_diff, hot_mxfp4_exact
+    repack_info: dict[str, Any] = {
+        "src_expert_format": src_fmt,
+        "hot_affine_q4_cascaded": bool(src_fmt == "mxfp4" and n_hot > 0 and hot_format == "affine_q4_g64"),
+        "cold_xort_cascaded": bool(src_fmt == "mxfp4" and e_cold > 0),
+    }
+    return out, router_max_diff, hot_mxfp4_exact, repack_info
 
 
 # ---------------------------------------------------------------------------
@@ -1758,6 +1774,7 @@ def _build_pack_options(
     lm_head_quant: str,
     attn_quant: str,
     allow_quantized_router: bool,
+    allow_lossy_hot_repack: bool,
     perms_sha256: str,
     h_diag_sha256: str | None,
 ) -> dict[str, Any]:
@@ -1772,6 +1789,7 @@ def _build_pack_options(
         "lm_head_quant": str(lm_head_quant),
         "attn_quant": str(attn_quant),
         "allow_quantized_router": bool(allow_quantized_router),
+        "allow_lossy_hot_repack": bool(allow_lossy_hot_repack),
         "perms_sha256": str(perms_sha256),
         "h_diag_sha256": h_diag_sha256,
     }
@@ -1833,6 +1851,7 @@ def pack_gpt_oss_checkpoint(
     lm_head_quant: str = "bf16",
     attn_quant: str = "bf16",
     allow_quantized_router: bool = False,
+    allow_lossy_hot_repack: bool = False,
     stream_hf_shards: bool = False,
     revision: str = "main",
     base_url: str | None = None,
@@ -1949,6 +1968,7 @@ def pack_gpt_oss_checkpoint(
             lm_head_quant=lm_head_quant,
             attn_quant=attn_quant,
             allow_quantized_router=allow_quantized_router,
+            allow_lossy_hot_repack=allow_lossy_hot_repack,
             perms_sha256=perms_sha256,
             h_diag_sha256=h_diag_sha256,
         )
@@ -2003,6 +2023,9 @@ def pack_gpt_oss_checkpoint(
         layers_packed_this_run: list[int] = []
         max_router_perm_diff = 0.0
         hot_mxfp4_exact_layers = 0
+        hot_affine_q4_cascaded_layers = 0
+        cold_xort_cascaded_layers = 0
+        src_expert_formats: set[str] = set()
 
         shard_metadata = {
             "format": "omx_xort_v1",
@@ -2042,10 +2065,11 @@ def pack_gpt_oss_checkpoint(
             get_rt: Callable[[str], RawTensor],
         ) -> None:
             nonlocal max_router_perm_diff, hot_mxfp4_exact_layers
+            nonlocal hot_affine_q4_cascaded_layers, cold_xort_cascaded_layers
             if li in manifest.completed_layers:
                 return
             hd_gu, hd_dn = _extract_layer_h_diag(h_diag_map, li)
-            out_t, r_diff, mxfp4_exact = _pack_single_layer_bucket(
+            out_t, r_diff, mxfp4_exact, repack_info = _pack_single_layer_bucket(
                 layer_idx=li,
                 keys=keys_set,
                 get_rt=get_rt,
@@ -2063,10 +2087,16 @@ def pack_gpt_oss_checkpoint(
                 h_diag_gu=hd_gu,
                 h_diag_dn=hd_dn,
                 force_cpu=force_cpu,
+                allow_lossy_hot_repack=allow_lossy_hot_repack,
             )
             max_router_perm_diff = max(max_router_perm_diff, r_diff)
             if mxfp4_exact:
                 hot_mxfp4_exact_layers += 1
+            src_expert_formats.add(str(repack_info["src_expert_format"]))
+            if repack_info["hot_affine_q4_cascaded"]:
+                hot_affine_q4_cascaded_layers += 1
+            if repack_info["cold_xort_cascaded"]:
+                cold_xort_cascaded_layers += 1
 
             sname = f"model-layer-{li:05d}.safetensors"
             fbytes, sha = write_safetensors_raw_atomic(odir / sname, out_t, metadata=shard_metadata)
@@ -2229,6 +2259,65 @@ def pack_gpt_oss_checkpoint(
 
         write_safetensors_index(odir, weight_map_out, total_bytes=total_payload_bytes)
 
+        # Stamp cascaded-repack warning & collinearity telemetry (fs-bgpy / Paper 10 Thm 7(i))
+        transitions: list[str] = []
+        if hot_affine_q4_cascaded_layers > 0:
+            transitions.append("mxfp4->affine_q4_g64")
+        if cold_xort_cascaded_layers > 0:
+            transitions.append("mxfp4->xort_g128_v1")
+        is_cascaded_repack = bool(transitions)
+        shared_e2m1_palette = cold_xort_cascaded_layers > 0
+        collinearity_risk = (
+            "critical"
+            if hot_affine_q4_cascaded_layers > 0
+            else ("high" if cold_xort_cascaded_layers > 0 else "none")
+        )
+        cascaded_warning: str | None = None
+        if is_cascaded_repack:
+            parts: list[str] = []
+            if hot_affine_q4_cascaded_layers > 0:
+                parts.append(
+                    f"MXFP4->affine_q4_g64 on {hot_affine_q4_cascaded_layers} layer(s) "
+                    "(+161%-164% excess MSE / -4.22 dB and +0.25 bpw bloat)"
+                )
+            if cold_xort_cascaded_layers > 0:
+                parts.append(
+                    f"MXFP4->xort_g128_v1 on {cold_xort_cascaded_layers} layer(s) "
+                    "(shared E2M1/PAL16_FP4 palette positive collinearity rho_H~+0.108, +11.7% excess H-MSE)"
+                )
+            cascaded_warning = (
+                "Cascaded lossy repack detected ("
+                + "; ".join(parts)
+                + "; Paper 10 Thm 7(i)). Prefer a dense BF16 source checkpoint when available."
+            )
+            warnings.warn(cascaded_warning, UserWarning, stacklevel=2)
+
+        cascaded_repack_meta: dict[str, Any] = {
+            "is_cascaded_repack": is_cascaded_repack,
+            "source_expert_format": (
+                sorted(src_expert_formats)[0]
+                if len(src_expert_formats) == 1
+                else ("mixed" if len(src_expert_formats) > 1 else "unknown")
+            ),
+            "transitions": transitions,
+            "cold_xort_cascaded_layers": int(cold_xort_cascaded_layers),
+            "hot_affine_q4_cascaded_layers": int(hot_affine_q4_cascaded_layers),
+            "hot_mxfp4_preserved_bit_exact_layers": int(hot_mxfp4_exact_layers),
+            "allow_lossy_hot_repack": bool(allow_lossy_hot_repack),
+            "collinearity_check": {
+                "shared_e2m1_palette": bool(shared_e2m1_palette),
+                "expected_rho_h_sign": (
+                    "positive"
+                    if shared_e2m1_palette
+                    else ("negative_or_mixed" if hot_affine_q4_cascaded_layers > 0 else "none")
+                ),
+                "reference_rho_h": 0.1082 if shared_e2m1_palette else 0.0,
+                "collinearity_risk": collinearity_risk,
+            },
+            "warning": cascaded_warning,
+        }
+        extra_telemetry["cascaded_repack"] = cascaded_repack_meta
+
         # Write updated `config.json` atomically, stripping stale source quantization metadata
         out_cfg = dict(raw_config)
         out_cfg.pop("quantization", None)
@@ -2250,6 +2339,7 @@ def pack_gpt_oss_checkpoint(
             "source_repo": source_id_str,
             "source_revision": revision,
             "perm_new_to_old": perms_new_to_old if any(nh > 0 for nh in n_hot_per_layer) else None,
+            "cascaded_repack": cascaded_repack_meta,
         }
         cfg_out_path = _write_json_atomic(odir / "config.json", out_cfg)
 
@@ -2282,6 +2372,7 @@ def pack_gpt_oss_checkpoint(
             config_path=str(cfg_out_path),
             hot_mxfp4_preserved_bit_exact_layers=hot_mxfp4_exact_layers,
             eden_beta=float(eden_beta),
+            cascaded_repack=cascaded_repack_meta,
             extra=extra_telemetry,
         )
     finally:
@@ -2361,6 +2452,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--n-hot", type=int, default=0)
     p.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64"), default=None)
+    p.add_argument(
+        "--allow-lossy-hot-repack",
+        action="store_true",
+        help="Explicitly allow lossy MXFP4 -> affine_q4_g64 hot-expert double-quantization.",
+    )
     p.add_argument("--embed-quant", choices=VALID_EMBED_HEAD_QUANTS, default="bf16")
     p.add_argument("--lm-head-quant", choices=VALID_EMBED_HEAD_QUANTS, default="bf16")
     p.add_argument("--attn-quant", choices=VALID_ATTN_QUANTS, default="bf16")
@@ -2389,6 +2485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         eden_beta=args.eden_beta,
         n_hot=args.n_hot,
         hot_format=args.hot_format,
+        allow_lossy_hot_repack=args.allow_lossy_hot_repack,
         embed_quant=args.embed_quant,
         lm_head_quant=args.lm_head_quant,
         attn_quant=args.attn_quant,
