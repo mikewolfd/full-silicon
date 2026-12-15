@@ -86,7 +86,14 @@ from .hc import (
     hc_write,
 )
 from .ple import PLESnapshot, PLEState, _PLESpeculativeState, _slot_ids
-from .qsa import BatchQSAKVCache, QSASnapshot, Qwen4SparseAttention, _detach_copy, _valid_lengths
+from .qsa import (
+    BatchQSAKVCache,
+    QSASnapshot,
+    Qwen4SparseAttention,
+    SharedPositionsBuffer,
+    _detach_copy,
+    _valid_lengths,
+)
 
 
 _BATCH_SLOTS_CACHE: dict[int, mx.array] = {}
@@ -338,7 +345,7 @@ def _validate_qsa_attach_shared_prefix(entry: BatchQSAKVCache, snapshot: Any) ->
         raise ValueError(
             "Cannot attach shared prefix onto a 32B QSA cache without materialized BF16 pooled_keys"
         )
-    if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim < 2:
+    if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim not in (2, 3):
         raise ValueError("Shared prefix snapshot positions layout mismatch")
     if not isinstance(snapshot.pooled_keys, mx.array) or snapshot.pooled_keys.ndim < 2:
         raise ValueError("Shared prefix snapshot pooled_keys layout mismatch")
@@ -368,7 +375,7 @@ def _validate_qsa_restore_slot(
         or snapshot.compress_ratio != entry.compress_ratio
     ):
         raise ValueError("QSA snapshot format does not match target cache")
-    if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim != 3:
+    if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim not in (2, 3):
         raise ValueError("QSA snapshot index/position/pool layout mismatch")
     if not isinstance(snapshot.index_keys, mx.array) or not isinstance(snapshot.pooled_keys, mx.array):
         raise ValueError("QSA snapshot index/position/pool layout mismatch")
@@ -392,7 +399,7 @@ def _validate_qsa_restore_slot(
         or k_tail < rem
         or k_tail > n
         or snapshot.index_keys.dtype != entry.dtype
-        or snapshot.positions.shape != (1, n, 3)
+        or snapshot.positions.shape not in ((1, n), (1, n, 3))
         or snapshot.positions.dtype != mx.int32
         or (
             not compact_32b_snap
@@ -2193,6 +2200,8 @@ def _qsa_cache(
     layer_idx: int = 0,
     indexer_seed: int | None = None,
     transient_bf16_prefill: bool = False,
+    mrope: bool = False,
+    shared_positions: SharedPositionsBuffer | None = None,
 ):
     return BatchQSAKVCache(
         batch_size,
@@ -2208,6 +2217,8 @@ def _qsa_cache(
         layer_idx=layer_idx,
         indexer_seed=indexer_seed,
         transient_bf16_prefill=transient_bf16_prefill,
+        mrope=mrope,
+        shared_positions=shared_positions,
     )
 
 
@@ -2254,7 +2265,10 @@ class Qwen4MTPModule(nn.Module):
         indexer_jensen_beta: float | None = None,
         indexer_seed: int | None = None,
         indexer_transient_bf16_prefill: bool = False,
+        mrope: bool = True,
     ):
+        # Default `mrope=True` keeps the single-layer MTP cache aligned with `mtp.estimate_mtp_cache_bytes`
+        # (`b * cap * 3 * 4`) and 3D `_positions` callers until `mtp.py` accounts for 1D text positions.
         is_bf16_idx = indexer_mode == "bf16"
         return _qsa_cache(
             self.config,
@@ -2267,6 +2281,7 @@ class Qwen4MTPModule(nn.Module):
             layer_idx=int(self.config.num_hidden_layers),
             indexer_seed=None if is_bf16_idx else indexer_seed,
             transient_bf16_prefill=False if is_bf16_idx else bool(indexer_transient_bf16_prefill),
+            mrope=mrope,
         )
 
     def pack(self, *, release_sources=False):
@@ -3228,7 +3243,10 @@ class Qwen4LanguageModel(nn.Module):
         indexer_jensen_beta=None,
         indexer_seed: int | None = None,
         indexer_transient_bf16_prefill: bool = False,
+        mrope: bool = False,
     ):
+        if not isinstance(mrope, (bool, np.bool_)):
+            raise TypeError(f"mrope must be a bool; got {mrope!r}")
         c = self.config
         dtype = self._activation_dtype()
         eff_protected = (
@@ -3236,6 +3254,12 @@ class Qwen4LanguageModel(nn.Module):
             if gdn_protected_layers is None
             else _normalize_gdn_protected_layers(gdn_protected_layers)
         )
+        eff_indexer = (
+            "bf16"
+            if (indexer_mode == "composed_jensen_32b" and (batch_size != 1 or mrope))
+            else indexer_mode
+        )
+        shared_positions: SharedPositionsBuffer | None = None
         layer_caches = []
         for i, layer in enumerate(self.layers):
             if layer.is_linear:
@@ -3255,6 +3279,10 @@ class Qwen4LanguageModel(nn.Module):
                     entry._gdn_protected_layers = eff_protected
                 layer_caches.append(entry)
             else:
+                if shared_positions is None:
+                    shared_positions = SharedPositionsBuffer(
+                        batch_size, capacity, mrope=bool(mrope)
+                    )
                 layer_caches.append(
                     _qsa_cache(
                         c,
@@ -3262,11 +3290,13 @@ class Qwen4LanguageModel(nn.Module):
                         capacity,
                         dtype,
                         kv_mode,
-                        indexer_mode=indexer_mode,
-                        indexer_jensen_beta=indexer_jensen_beta,
+                        indexer_mode=eff_indexer,
+                        indexer_jensen_beta=indexer_jensen_beta if eff_indexer != "bf16" else None,
                         layer_idx=i,
-                        indexer_seed=indexer_seed,
+                        indexer_seed=indexer_seed if eff_indexer != "bf16" else None,
                         transient_bf16_prefill=indexer_transient_bf16_prefill,
+                        mrope=bool(mrope),
+                        shared_positions=shared_positions,
                     )
                 )
         return Qwen4Cache(
@@ -3299,8 +3329,11 @@ class Qwen4LanguageModel(nn.Module):
         indexer_seed: int | None = None,
         indexer_transient_bf16_prefill: bool = False,
         resting_snapshot_codec: bool | str = "auto",
+        mrope: bool = False,
     ) -> Qwen4Cache:
         """Allocate fixed `[b_slots, ...]` GDN, QSA, and PLE banks for continuous rolling decode."""
+        if not isinstance(mrope, (bool, np.bool_)):
+            raise TypeError(f"mrope must be a bool; got {mrope!r}")
         c = self.config
         dtype = self._activation_dtype()
         resolve_resting_gdn_codec(resting_snapshot_codec)
@@ -3311,9 +3344,10 @@ class Qwen4LanguageModel(nn.Module):
         )
         eff_indexer = (
             "bf16"
-            if (indexer_mode == "composed_jensen_32b" and b_slots != 1)
+            if (indexer_mode == "composed_jensen_32b" and (b_slots != 1 or mrope))
             else indexer_mode
         )
+        shared_positions: SharedPositionsBuffer | None = None
         layer_caches = []
         for i, layer in enumerate(self.layers):
             if layer.is_linear:
@@ -3340,6 +3374,10 @@ class Qwen4LanguageModel(nn.Module):
                     entry._gdn_protected_layers = eff_protected
                 layer_caches.append(entry)
             else:
+                if shared_positions is None:
+                    shared_positions = SharedPositionsBuffer(
+                        b_slots, capacity, mrope=bool(mrope)
+                    )
                 layer_caches.append(
                     _qsa_cache(
                         c,
@@ -3352,6 +3390,8 @@ class Qwen4LanguageModel(nn.Module):
                         layer_idx=i,
                         indexer_seed=indexer_seed if eff_indexer != "bf16" else None,
                         transient_bf16_prefill=indexer_transient_bf16_prefill,
+                        mrope=bool(mrope),
+                        shared_positions=shared_positions,
                     )
                 )
         return Qwen4Cache(

@@ -1,11 +1,14 @@
 """Single-request text, chat, batched rolling, and streaming generation for Qwen4."""
 
+import codecs
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import math
+import operator
+import os
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -64,6 +67,7 @@ from .model import load_qwen4_model
 from .paths import (
     _DEFAULT_PREFIX_DISK_BUDGET_LOW_RAM_MB,
     _DEFAULT_PREFIX_DISK_BUDGET_MB,
+    _is_bool_like,
     _normalize_prefix_disk_budget_policy,
     resolve_paths,
     resolve_prefix_disk_budget_mb,
@@ -510,14 +514,90 @@ def _prepare_messages_with_system(
     return out
 
 
+class _Utf8DeltaState:
+    """Amortized `O(T)` incremental UTF-8 decoder state for `_flush_utf8_delta` (`fs-ww6l`)."""
+
+    __slots__ = ("token_cursor", "emitted_chars", "pending_repl", "decoder", "tokens_decoded")
+
+    def __init__(self) -> None:
+        self.token_cursor: int = 0
+        self.emitted_chars: int = 0
+        self.pending_repl: int = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.tokens_decoded: int = 0
+
+
+def _can_use_incremental_utf8(tokenizer: Any) -> bool:
+    if type(tokenizer) is not Qwen4Tokenizer:
+        return False
+    inst = tokenizer.__dict__
+    return (
+        "decode" not in inst
+        and "decode_bytes" not in inst
+        and "token_bytes" not in inst
+        and "_skip_ids" in inst
+    )
+
+
 def _flush_utf8_delta(
     tokenizer: Qwen4Tokenizer,
     token_ids: Sequence[int],
     emitted_chars: int,
     *,
     final: bool = False,
+    state: _Utf8DeltaState | None = None,
 ) -> tuple[str, int]:
-    """Decode incrementally while holding back incomplete trailing UTF-8 replacement chars."""
+    """Decode incrementally while holding back incomplete trailing UTF-8 replacement chars.
+
+    When `state` is supplied on an unpatched byte-level `Qwen4Tokenizer`, only newly
+    appended tokens `token_ids[state.token_cursor:]` are decoded through CPython's
+    incremental UTF-8 decoder (`O(T)` total instead of `O(T^2)`), matching the full
+    re-decode step-for-step including held-back trailing `\\ufffd` counts.
+    """
+    n_total = len(token_ids)
+    if (
+        state is not None
+        and _can_use_incremental_utf8(tokenizer)
+        and state.token_cursor <= n_total
+        and state.emitted_chars == emitted_chars
+    ):
+        cursor = state.token_cursor
+        n_new = n_total - cursor
+        if n_new == 0 and not final:
+            return "", emitted_chars
+        skip_ids = tokenizer._skip_ids
+        if n_new == 1:
+            tid = int(token_ids[cursor])
+            raw = b"" if tid in skip_ids else tokenizer.token_bytes(tid)
+        elif n_new > 1:
+            raw = b"".join(
+                tokenizer.token_bytes(tid)
+                for tid in (int(t) for t in token_ids[cursor:])
+                if tid not in skip_ids
+            )
+        else:
+            raw = b""
+        state.token_cursor = n_total
+        state.tokens_decoded += n_new
+        chunk = state.decoder.decode(raw, final=final)
+        if final:
+            state.decoder.reset()
+            out = ("\ufffd" * state.pending_repl) + chunk if state.pending_repl else chunk
+            state.pending_repl = 0
+            state.emitted_chars += len(out)
+            return out, state.emitted_chars
+        if not chunk:
+            return "", state.emitted_chars
+        stripped = chunk.rstrip("\ufffd")
+        trailing = len(chunk) - len(stripped)
+        if not stripped:
+            state.pending_repl += trailing
+            return "", state.emitted_chars
+        out = ("\ufffd" * state.pending_repl) + stripped if state.pending_repl else stripped
+        state.pending_repl = trailing
+        state.emitted_chars += len(out)
+        return out, state.emitted_chars
+
     decoded = tokenizer.decode(list(token_ids), skip_special_tokens=True)
     if not final and decoded.endswith("\ufffd"):
         trimmed = decoded.rstrip("\ufffd")
@@ -583,7 +663,11 @@ def _json_brackets_open(data):
 # 0.996x @ 16K / 1.038x @ 32K live decode); `< 8192` and `b_slots >= 2` stay exact `bf16`.
 QSA_INDEXER_AUTO_MIN_CAPACITY: int = 8192
 QSA_KV_AUTO_MIN_CAPACITY: int = 16384
+QSA_KV_AUTO_MIN_CAPACITY_24GB: int = 8192
+QSA_KV_AUTO_MIN_CAPACITY_20GB: int = 4096
 QSA_KV_AUTO_TOTAL_TOKENS: int = 65536
+_QSA_KV_LOW_RAM_20GIB_BYTES: int = 20 << 30
+_QSA_KV_LOW_RAM_24GIB_BYTES: int = 24 << 30
 _VALID_INDEXER_MODES = ("auto", "bf16", "rb2_112_32b", "composed_jensen_32b")
 _VALID_KV_MODES = ("bf16", "q8", "q4_quarot", "auto")
 
@@ -595,24 +679,42 @@ def resolve_qsa_indexer_mode(
     b_slots: int = 1,
     index_head_dim: int = 128,
     mrope: bool = False,
+    allow_batched_rb2: bool | None = None,
 ) -> str:
-    """Resolve QSA Lightning Indexer cache mode (`fs-xmi1`, `fs-4v6l`).
+    """Resolve QSA Lightning Indexer cache mode (`fs-xmi1`, `fs-4v6l`, `fs-ww6l`).
 
     `'auto'` activates `'rb2_112_32b'` (8x smaller active indexer RAM, `0 B` residual
     pooled keys via default transient-BF16 prefill + post-prefill release and
     `jensen_beta=0.0`, verified 32/32 exact score parity vs BF16 across 8K-16K
     MQAR/NoLiMa, `0.996x` @ 16K / `1.038x` @ 32K live decode) when `b_slots == 1`,
     `capacity >= 8192` (`QSA_INDEXER_AUTO_MIN_CAPACITY`), and `index_head_dim == 128`.
-    Capacities `< 8192`, `b_slots >= 2`, and non-128 `index_head_dim` stay exact `'bf16'`.
+
+    Under `'auto'`, `b_slots >= 2` remains `'bf16'` by default so `rolling.py`'s
+    `shared_qsa_snaps` (which requires `eff_idx_mode == 'bf16'` and saves `7x-15x`
+    the entire shared-prefix KV cache at `B >= 8`) stays active and until the live
+    `B=4/8` 16K MQAR/NoLiMa parity gate (`KL <= +0.005 nat`) passes (since
+    `b_slots >= 2` runs without transient BF16 prefill). Pass `allow_batched_rb2=True`
+    or set `FAST_SILICON_QWEN4_BATCHED_RB2=1` to opt into `'rb2_112_32b'` for
+    `b_slots >= 2` at `capacity >= 8192`. `'composed_jensen_32b'` stays strictly
+    blocked on `mrope=True` and `b_slots != 1`.
     """
     mode = str(indexer_mode)
     if mode not in _VALID_INDEXER_MODES:
         raise ValueError(
             f"indexer_mode must be 'auto', 'bf16', 'rb2_112_32b', or 'composed_jensen_32b'; got {indexer_mode!r}"
         )
+    if allow_batched_rb2 is not None and not _is_bool_like(allow_batched_rb2):
+        raise ValueError(f"allow_batched_rb2 must be None or a bool; got {allow_batched_rb2!r}")
     if mode == "auto":
+        eff_batched_rb2 = (
+            bool(allow_batched_rb2)
+            if allow_batched_rb2 is not None
+            else (os.environ.get("FAST_SILICON_QWEN4_BATCHED_RB2", "0") == "1")
+        )
+        slots_i = int(b_slots)
+        slots_ok = slots_i >= 1 if eff_batched_rb2 else slots_i == 1
         if (
-            int(b_slots) == 1
+            slots_ok
             and int(capacity) >= QSA_INDEXER_AUTO_MIN_CAPACITY
             and int(index_head_dim) == 128
         ):
@@ -633,20 +735,45 @@ def resolve_qsa_kv_mode(
     capacity: int,
     b_slots: int = 1,
     head_dim: int = 256,
+    host_bytes: int | None = None,
 ) -> str:
-    """Resolve QSA KV precision (`fs-xmi1`), keeping `'bf16'` at `<= 8K` (`Dead-Ends Row 20/48`) and `'q4_quarot'` on long-context/heavy-batch regimes."""
+    """Resolve QSA KV precision (`fs-xmi1`, `fs-ww6l`) with bucket-aware auto thresholds.
+
+    Under `'auto'`, promotes `'bf16'` -> `'q4_quarot'` at `capacity >= min_cap` or
+    `b_slots * capacity >= 65536`, where `min_cap` scales with host RAM (`<= 20 GiB`
+    -> `4096`, `<= 24 GiB` -> `8192`, `> 24 GiB` or unknown `0` -> `16384`).
+    """
     mode = str(kv_mode)
     if mode not in _VALID_KV_MODES:
         raise ValueError(
             f"kv_mode must be 'bf16', 'q8', 'q4_quarot', or 'auto'; got {kv_mode!r}"
         )
+    if host_bytes is not None:
+        if _is_bool_like(host_bytes):
+            raise ValueError(f"host_bytes must be >= 0; got {host_bytes!r}")
+        try:
+            eff_host: int | None = int(operator.index(host_bytes))
+        except TypeError as exc:
+            raise ValueError(f"host_bytes must be >= 0; got {host_bytes!r}") from exc
+        if eff_host < 0:
+            raise ValueError(f"host_bytes must be >= 0; got {host_bytes!r}")
+    else:
+        eff_host = None
     if mode != "auto":
         return mode
     if int(head_dim) < 64 or int(head_dim) % 64 != 0:
         return "bf16"
+    if eff_host is None:
+        eff_host = int(host_phys_memory_bytes(default=0) or 0)
+    if 0 < eff_host <= _QSA_KV_LOW_RAM_20GIB_BYTES:
+        min_cap = QSA_KV_AUTO_MIN_CAPACITY_20GB
+    elif 0 < eff_host <= _QSA_KV_LOW_RAM_24GIB_BYTES:
+        min_cap = QSA_KV_AUTO_MIN_CAPACITY_24GB
+    else:
+        min_cap = QSA_KV_AUTO_MIN_CAPACITY
     cap = max(1, int(capacity))
     slots = max(1, int(b_slots))
-    if cap >= QSA_KV_AUTO_MIN_CAPACITY or (slots * cap) >= QSA_KV_AUTO_TOTAL_TOKENS:
+    if cap >= min_cap or (slots * cap) >= QSA_KV_AUTO_TOTAL_TOKENS:
         return "q4_quarot"
     return "bf16"
 
@@ -1562,6 +1689,7 @@ class FastQwen4Engine:
         *,
         b_slots: int = 1,
         mrope: bool = False,
+        allow_batched_rb2: bool | None = None,
     ) -> str:
         """Resolve effective QSA indexer mode for `(capacity, b_slots, mrope)`."""
         cfg = getattr(self.model, "config", None)
@@ -1572,9 +1700,16 @@ class FastQwen4Engine:
             b_slots=b_slots,
             index_head_dim=idx_hd,
             mrope=mrope,
+            allow_batched_rb2=allow_batched_rb2,
         )
 
-    def resolve_kv_mode(self, capacity: int, *, b_slots: int = 1) -> str:
+    def resolve_kv_mode(
+        self,
+        capacity: int,
+        *,
+        b_slots: int = 1,
+        host_bytes: int | None = None,
+    ) -> str:
         """Resolve effective QSA KV precision for `(capacity, b_slots)`."""
         cfg = getattr(self.model, "config", None)
         hd = int(getattr(cfg, "head_dim", 256))
@@ -1583,23 +1718,26 @@ class FastQwen4Engine:
             capacity=capacity,
             b_slots=b_slots,
             head_dim=hd,
+            host_bytes=host_bytes,
         )
 
     def _make_b1_cache(self, capacity: int, *, mrope: bool = False, kv_mode: str | None = None):
-        """Allocate a `B=1` Qwen4 cache, forwarding resolved QSA KV & 32 B/block indexer settings."""
+        """Allocate a `B=1` Qwen4 cache, forwarding resolved QSA KV, 32 B/block indexer, and `mrope` settings."""
         assert self.model is not None
         eff_indexer = self.resolve_indexer_mode(capacity, b_slots=1, mrope=mrope)
         eff_kv = self.resolve_kv_mode(capacity, b_slots=1) if kv_mode is None else kv_mode
-        indexer_opts = {}
+        cache_opts: dict[str, Any] = {}
         if eff_indexer != "bf16":
-            indexer_opts = dict(
+            cache_opts.update(
                 indexer_mode=eff_indexer,
                 indexer_jensen_beta=self.indexer_jensen_beta,
                 indexer_seed=self.indexer_seed,
                 indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
             )
+        if mrope:
+            cache_opts["mrope"] = True
         cache = self.model.make_cache(
-            capacity, gdn_state_mode=self.gdn_state_mode, kv_mode=eff_kv, **indexer_opts
+            capacity, gdn_state_mode=self.gdn_state_mode, kv_mode=eff_kv, **cache_opts
         )
         if (trace := engine_trace(self)) is not None:
             trace.admit(
@@ -3803,6 +3941,7 @@ class FastQwen4Engine:
                 think_stops = self.stop_ids | frozenset((think_close_id,))
                 think_reason = "length"
                 emitted_think = 0
+                think_utf8_state = _Utf8DeltaState()
                 while len(think_ids) < eff_think_budget:
                     picked, _ = self._choose(
                         hidden,
@@ -3825,7 +3964,11 @@ class FastQwen4Engine:
                         break
                     think_ids.append(picked)
                     delta_r, emitted_think = _flush_utf8_delta(
-                        self.tokenizer, think_ids, emitted_think, final=False
+                        self.tokenizer,
+                        think_ids,
+                        emitted_think,
+                        final=False,
+                        state=think_utf8_state,
                     )
                     if delta_r:
                         yield {"reasoning": delta_r}
@@ -3837,7 +3980,11 @@ class FastQwen4Engine:
                     if len(think_ids) < eff_think_budget:
                         hidden = self._decode(picked, cache)
                 tail_r, emitted_think = _flush_utf8_delta(
-                    self.tokenizer, think_ids, emitted_think, final=True
+                    self.tokenizer,
+                    think_ids,
+                    emitted_think,
+                    final=True,
+                    state=think_utf8_state,
                 )
                 if tail_r:
                     yield {"reasoning": tail_r}
@@ -3923,9 +4070,14 @@ class FastQwen4Engine:
             output: list[int] = list(upfront)
             content_ids: list[int] = list(upfront)
             emitted_content = 0
+            content_utf8_state = _Utf8DeltaState()
             if content_ids:
                 delta_u, emitted_content = _flush_utf8_delta(
-                    self.tokenizer, content_ids, emitted_content, final=False
+                    self.tokenizer,
+                    content_ids,
+                    emitted_content,
+                    final=False,
+                    state=content_utf8_state,
                 )
                 if delta_u:
                     yield {"content": delta_u}
@@ -3950,6 +4102,7 @@ class FastQwen4Engine:
                             content_ids,
                             emitted_content,
                             final=True,
+                            state=content_utf8_state,
                         )
                         if tail_c:
                             events.append({"content": tail_c})
@@ -3980,6 +4133,7 @@ class FastQwen4Engine:
                             content_ids,
                             emitted_content,
                             final=False,
+                            state=content_utf8_state,
                         )
                         if delta_c:
                             events.append({"content": delta_c})
@@ -3990,6 +4144,7 @@ class FastQwen4Engine:
                         content_ids,
                         emitted_content,
                         final=False,
+                        state=content_utf8_state,
                     )
                     if delta_c:
                         events.append({"content": delta_c})
@@ -4096,7 +4251,11 @@ class FastQwen4Engine:
                 reason = "stop"
 
             tail_c, emitted_content = _flush_utf8_delta(
-                self.tokenizer, content_ids, emitted_content, final=True
+                self.tokenizer,
+                content_ids,
+                emitted_content,
+                final=True,
+                state=content_utf8_state,
             )
             if tail_c:
                 yield {"content": tail_c}
