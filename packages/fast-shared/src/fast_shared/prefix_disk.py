@@ -85,7 +85,8 @@ _EF4_SCHEMA_MARKERS: frozenset[str] = frozenset({"gdn_i8ef4", "int8_ef4"})
 # Unified serialized codec/geometry versions stamped in `.pfxd`/`.pfxs` header `codec_versions`
 # whenever a quantized payload is present (`fs-s7yb`). Bump a tag whenever the on-disk bit layout,
 # sign seed, group/scale rule, or centroid table changes so stale caches fail closed as clean misses.
-# Keep version strings compact so combined headers stay well under +100 B JSON delta.
+# Keep version strings compact: single-model 3-codec combos stay <= 87 B (e.g. gdn_int8_ef4 +
+# kv_q4_quarot + qsa_idx32_snap); 4+ mixed codecs reach ~100-122 B, and unquantized records add 0 B.
 CODEC_VERSIONS: dict[str, str] = {
     "gdn_int8_ef4": EF4_GEOMETRY_TAG,  # block-32 int8 + BF16 scale + centered 15-level EF4
     "gdn_int8_blk32": "v1",  # block-32 symmetric int8 RTN + BF16 scale
@@ -230,14 +231,17 @@ def register_codec_version(codec: str, version: str, *, markers: Sequence[str] =
         raise ValueError("codec must be a non-empty string")
     if not isinstance(version, str) or not version:
         raise ValueError("version must be a non-empty string")
-    for marker in markers:
+    if isinstance(markers, (str, bytes, bytearray)):
+        raise TypeError("markers must be a sequence of strings, not a single str/bytes")
+    marker_list = list(markers)
+    for marker in marker_list:
         if not isinstance(marker, str) or not marker:
             raise ValueError("marker must be a non-empty string")
     with _REGISTRY_LOCK:
         CODEC_VERSIONS[codec] = version
-        if markers:
+        if marker_list:
             updated = dict(_CODEC_STRING_MARKERS)
-            for marker in markers:
+            for marker in marker_list:
                 updated[marker] = codec
             _CODEC_STRING_MARKERS = updated
 
@@ -398,7 +402,7 @@ def _pread_all_aligned(fd: int, buf: Any, nbytes: int, file_off: int) -> int:
 
 # --- Persistent 16 KiB-aligned I/O staging & executor pool (`fs-lpq4` Arm A) ---
 
-_DEFAULT_MAX_IDLE_IO_SLOTS: int = 2
+_DEFAULT_MAX_IDLE_IO_SLOTS: int = 1
 _FORK_HOOK_LOCK = threading.Lock()
 _FORK_HOOK_REGISTERED: bool = False
 _ACTIVE_IO_POOL_STATES: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -500,6 +504,14 @@ class _IOStagePoolState:
         if not keep:
             slot.close()
 
+    def clear_idle(self) -> None:
+        """Close currently idle staging slots without marking this pool closed."""
+        with self.lock:
+            slots = self.idle
+            self.idle = []
+        for slot in slots:
+            slot.close()
+
     def reset_after_fork(self) -> None:
         self.lock = threading.Lock()
         old = self.idle
@@ -520,7 +532,17 @@ def _drain_io_stage_pool(state: _IOStagePoolState) -> None:
         slot.close()
 
 
+def _fork_before_io_pools() -> None:
+    _FORK_HOOK_LOCK.acquire()
+
+
+def _fork_after_parent_io_pools() -> None:
+    _FORK_HOOK_LOCK.release()
+
+
 def _reset_io_pools_after_fork() -> None:
+    global _FORK_HOOK_LOCK
+    _FORK_HOOK_LOCK = threading.Lock()
     for state in list(_ACTIVE_IO_POOL_STATES):
         try:
             state.reset_after_fork()
@@ -534,392 +556,26 @@ def _register_io_pool_state(state: _IOStagePoolState) -> None:
         _ACTIVE_IO_POOL_STATES.add(state)
         if not _FORK_HOOK_REGISTERED and hasattr(os, "register_at_fork"):
             try:
-                os.register_at_fork(after_in_child=_reset_io_pools_after_fork)
+                os.register_at_fork(
+                    before=_fork_before_io_pools,
+                    after_in_parent=_fork_after_parent_io_pools,
+                    after_in_child=_reset_io_pools_after_fork,
+                )
             except Exception:
                 pass
             _FORK_HOOK_REGISTERED = True
 
 
-# --- Optional zero-copy shared `MTLBuffer` -> `mx.array` `allocator::Data` bridge (`fs-lpq4` Arm A) ---
-# Modeled on `sparse_kv.py:1633` (zero MLX fork, zero runtime nanobind dependency, `NB_DOMAIN=mlx`).
-# Strictly uses `MTLResourceStorageModeShared` (`newBufferWithBytesNoCopy:` over `mmap`) so `F_NOCACHE`
-# `preadv` writes directly into the buffer backing the returned `mx.array` and CPU `zlib.crc32` can
-# verify it fail-closed (`sparse_kv.py`'s existing placement-sparse buffers are `MTLStorageModePrivate`).
-# Falls back cleanly to a single writable `mx.array` when `FAST_SILICON_CPU_ONLY=1`, on non-Apple/CPU
-# hosts, or when optional nanobind build headers are unavailable.
-
-_PFXD_ZC_SHIM_CPP: str = r"""
-#include "mlx/backend/metal/device.h"
-#include "mlx/device.h"
-
-extern "C" void* pfxd_mlx_get_mtl_device(void) {
-  auto& dev = mlx::core::metal::device(mlx::core::Device::gpu);
-  return static_cast<void*>(dev.mtl_device());
-}
-"""
-
-_PFXD_ZC_BRIDGE_MM: str = r"""
-#import <CoreFoundation/CoreFoundation.h>
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-
-#include <stddef.h>
-#include <stdint.h>
-#include <sys/mman.h>
-
-extern "C" {
-void* pfxd_mlx_get_mtl_device(void);
-
-void* pfxd_alloc_shared_mtl_buffer(size_t aligned_nbytes) {
-  constexpr size_t kPage = 16384;
-  if (aligned_nbytes == 0 || (aligned_nbytes % kPage) != 0) {
-    return nullptr;
-  }
-  void* ptr = mmap(nullptr, aligned_nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (ptr == MAP_FAILED) {
-    return nullptr;
-  }
-  if ((reinterpret_cast<uintptr_t>(ptr) % kPage) != 0) {
-    munmap(ptr, aligned_nbytes);
-    return nullptr;
-  }
-  @autoreleasepool {
-    void* raw_dev = pfxd_mlx_get_mtl_device();
-    if (!raw_dev) {
-      munmap(ptr, aligned_nbytes);
-      return nullptr;
-    }
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)raw_dev;
-    id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:ptr
-                                               length:aligned_nbytes
-                                              options:MTLResourceStorageModeShared
-                                          deallocator:^(void* p, NSUInteger len) {
-                                            munmap(p, static_cast<size_t>(len));
-                                          }];
-    if (!buf) {
-      munmap(ptr, aligned_nbytes);
-      return nullptr;
-    }
-    return const_cast<void*>(CFRetain((__bridge CFTypeRef)buf));
-  }
-}
-
-void pfxd_release_mtl_buffer(void* cf_ref) {
-  if (cf_ref) {
-    CFRelease(static_cast<CFTypeRef>(cf_ref));
-  }
-}
-}  // extern "C"
-"""
-
-_PFXD_ZC_EXT_CPP: str = r"""
-#include <nanobind/nanobind.h>
-
-#include "mlx/allocator.h"
-#include "mlx/array.h"
-#include "mlx/dtype.h"
-
-#include <cstddef>
-#include <cstdint>
-#include <limits>
-#include <stdexcept>
-#include <utility>
-
-namespace mx = mlx::core;
-
-extern "C" {
-void* pfxd_alloc_shared_mtl_buffer(size_t aligned_nbytes);
-void  pfxd_release_mtl_buffer(void* cf_ref);
-}
-
-NB_MODULE(_fast_prefix_disk_zc_ext, m) {
-  m.def("alloc_shared_u8", [](uint64_t aligned_nbytes) -> mx::array {
-    constexpr uint64_t kPage = 16384;
-    if (aligned_nbytes == 0 || (aligned_nbytes % kPage) != 0) {
-      throw std::invalid_argument("alloc_shared_u8 requires positive 16 KiB-aligned size");
-    }
-    if (aligned_nbytes > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::invalid_argument("alloc_shared_u8 exceeds 32-bit MLX Shape dimension");
-    }
-    mx::Shape shape({static_cast<int32_t>(aligned_nbytes)});
-    void* retained = pfxd_alloc_shared_mtl_buffer(static_cast<size_t>(aligned_nbytes));
-    if (!retained) {
-      throw std::runtime_error("pfxd_alloc_shared_mtl_buffer failed");
-    }
-    bool handed_off = false;
-    try {
-      mx::allocator::Buffer buf(retained);
-      mx::allocator::Data data(buf, [retained](mx::allocator::Buffer) {
-        pfxd_release_mtl_buffer(retained);
-      });
-      handed_off = true;
-      return mx::array(std::move(data), std::move(shape), mx::uint8);
-    } catch (...) {
-      if (!handed_off) {
-        pfxd_release_mtl_buffer(retained);
-      }
-      throw;
-    }
-  });
-}
-"""
-
-_ZC_BRIDGE_LOCK = threading.Lock()
-_ZC_BRIDGE_EXT: Any | None = None
-_ZC_BRIDGE_ERR: str | None = None
+# --- Single-allocation spanning-blob destination buffers (`fs-lpq4` Arm A) ---
+# On Apple Silicon MLX, `mx.zeros((n,), dtype=mx.uint8, stream=mx.cpu)` + `mx.eval` yields a writable,
+# C-contiguous, 16 KiB-aligned buffer (for `n >= 16 KiB`) backed by MLX's shared `MetalAllocator`
+# (preserving `BufferCache`, `ResidencySets`, and `get_active_memory()` accounting) with zero
+# GPU-stream launch/flush. A custom `mmap` `newBufferWithBytesNoCopy:` nanobind bridge is deferred
+# unless paired ABBA proves avoiding CPU zero-fill beats `BufferCache` reuse + `ResidencySets`.
 
 
-def _is_cpu_only() -> bool:
-    return os.environ.get("FAST_SILICON_CPU_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _is_zerocopy_disabled() -> bool:
-    return _is_cpu_only() or os.environ.get("FAST_SILICON_PREFIX_DISK_ZEROCOPY", "").strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
-def reset_zerocopy_bridge_cache() -> None:
-    """Clear cached zero-copy `allocator::Data` bridge probe state (primarily for tests)."""
-    global _ZC_BRIDGE_EXT, _ZC_BRIDGE_ERR
-    with _ZC_BRIDGE_LOCK:
-        _ZC_BRIDGE_EXT = None
-        _ZC_BRIDGE_ERR = None
-
-
-def _load_zerocopy_bridge() -> tuple[Any | None, str]:
-    """Lazily load (or build when nanobind headers are present) the shared `MTLBuffer` -> `mx.array` bridge."""
-    global _ZC_BRIDGE_EXT, _ZC_BRIDGE_ERR
-    if _is_zerocopy_disabled():
-        return None, "disabled by environment"
-    if _ZC_BRIDGE_EXT is not None:
-        return _ZC_BRIDGE_EXT, "ok"
-    if _ZC_BRIDGE_ERR is not None:
-        return None, _ZC_BRIDGE_ERR
-
-    with _ZC_BRIDGE_LOCK:
-        if _is_zerocopy_disabled():
-            return None, "disabled by environment"
-        if _ZC_BRIDGE_EXT is not None:
-            return _ZC_BRIDGE_EXT, "ok"
-        if _ZC_BRIDGE_ERR is not None:
-            return None, _ZC_BRIDGE_ERR
-
-        import hashlib
-        import importlib.machinery
-        import importlib.util
-        import platform
-        import subprocess
-        import sysconfig
-        import tempfile
-
-        if sys.platform != "darwin" or platform.machine() != "arm64":
-            _ZC_BRIDGE_ERR = f"zero-copy MTLBuffer bridge requires macOS arm64 (found {sys.platform}/{platform.machine()})"
-            return None, _ZC_BRIDGE_ERR
-
-        try:
-            import mlx.core as mx
-        except Exception as exc:
-            _ZC_BRIDGE_ERR = f"mlx.core unavailable: {exc}"
-            return None, _ZC_BRIDGE_ERR
-
-        try:
-            if not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu):
-                _ZC_BRIDGE_ERR = "MLX Metal GPU device unavailable"
-                return None, _ZC_BRIDGE_ERR
-        except Exception as exc:
-            _ZC_BRIDGE_ERR = f"MLX Metal device check failed: {exc}"
-            return None, _ZC_BRIDGE_ERR
-
-        skv = None
-        try:
-            if __package__:
-                from . import sparse_kv as skv
-            else:
-                import fast_shared.sparse_kv as skv
-        except Exception:
-            skv = None
-
-        if skv is not None:
-            for candidate in (skv, getattr(skv, "_CACHED_EXT", None)):
-                if candidate is not None and callable(getattr(candidate, "alloc_shared_u8", None)):
-                    _ZC_BRIDGE_EXT = candidate
-                    return candidate, "ok"
-
-        mlx_core_so = Path(mx.__file__).resolve()
-        mlx_root = mlx_core_so.parent
-        mlx_inc = mlx_root / "include"
-        mlx_metal_cpp = mlx_inc / "metal_cpp"
-        mlx_lib = mlx_root / "lib"
-        if not (mlx_inc / "mlx" / "array.h").is_file() or not (mlx_lib / "libmlx.dylib").is_file():
-            _ZC_BRIDGE_ERR = "installed MLX package does not expose C++ headers or libmlx.dylib"
-            return None, _ZC_BRIDGE_ERR
-
-        abi_fn = getattr(skv, "_mlx_nanobind_abi_version", None) if skv is not None else None
-        discover_fn = getattr(skv, "_discover_nanobind_dir", None) if skv is not None else None
-        mlx_nb_ver = abi_fn(mlx_core_so) if callable(abi_fn) else None
-        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-        mlx_ver = str(getattr(mx, "__version__", "unknown"))
-
-        hasher = hashlib.sha256()
-        for part in (
-            _PFXD_ZC_SHIM_CPP,
-            _PFXD_ZC_BRIDGE_MM,
-            _PFXD_ZC_EXT_CPP,
-            mlx_ver,
-            str(mlx_lib),
-            sys.version,
-            str(mlx_nb_ver),
-            ext_suffix,
-        ):
-            hasher.update(part.encode("utf-8"))
-            hasher.update(b"\0")
-        build_key = hasher.hexdigest()[:16]
-
-        env_cache = os.environ.get("FAST_SILICON_PREFIX_DISK_CACHE_DIR", "").strip()
-        cache_root = Path(env_cache).expanduser() if env_cache else (Path.home() / ".cache" / "fast-silicon" / "prefix_disk_zc")
-        cache_dir = cache_root / f"build_{build_key}"
-        so_path = cache_dir / f"_fast_prefix_disk_zc_ext{ext_suffix}"
-
-        if not so_path.is_file():
-            nb_dir = None
-            mismatched_abis: list[int] = []
-            if callable(discover_fn):
-                nb_dir, mismatched_abis = discover_fn(target_abi=mlx_nb_ver)
-            if nb_dir is None:
-                if mismatched_abis:
-                    _ZC_BRIDGE_ERR = (
-                        f"nanobind ABI mismatch: mlx.core uses internals v{mlx_nb_ver}, "
-                        f"discovered headers only had v{sorted(set(mismatched_abis))}"
-                    )
-                else:
-                    _ZC_BRIDGE_ERR = (
-                        "nanobind build headers not found; falling back to single-allocation writable mx.array"
-                    )
-                return None, _ZC_BRIDGE_ERR
-
-            try:
-                py_inc = sysconfig.get_path("include")
-                nb_inc = nb_dir / "include"
-                nb_robin = nb_dir / "ext" / "robin_map" / "include"
-                nb_src = nb_dir / "src" / "nb_combined.cpp"
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(dir=str(cache_dir), prefix="tmp_build_") as tmp_s:
-                    tmp_dir = Path(tmp_s)
-                    (tmp_dir / "pfxd_zc_shim.cpp").write_text(_PFXD_ZC_SHIM_CPP, encoding="utf-8")
-                    (tmp_dir / "pfxd_zc_bridge.mm").write_text(_PFXD_ZC_BRIDGE_MM, encoding="utf-8")
-                    (tmp_dir / "_fast_prefix_disk_zc_ext.cpp").write_text(_PFXD_ZC_EXT_CPP, encoding="utf-8")
-                    cmds = [
-                        [
-                            "clang++",
-                            "-std=c++20",
-                            "-O2",
-                            "-fPIC",
-                            "-c",
-                            str(tmp_dir / "pfxd_zc_shim.cpp"),
-                            f"-I{mlx_inc}",
-                            f"-I{mlx_metal_cpp}",
-                            "-o",
-                            str(tmp_dir / "pfxd_zc_shim.o"),
-                        ],
-                        [
-                            "clang++",
-                            "-std=c++20",
-                            "-O2",
-                            "-fPIC",
-                            "-fobjc-arc",
-                            "-ObjC++",
-                            "-c",
-                            str(tmp_dir / "pfxd_zc_bridge.mm"),
-                            "-o",
-                            str(tmp_dir / "pfxd_zc_bridge.o"),
-                        ],
-                        [
-                            "clang++",
-                            "-std=c++20",
-                            "-O2",
-                            "-fPIC",
-                            "-fvisibility=hidden",
-                            "-DNB_DOMAIN=mlx",
-                            "-DNB_STATIC",
-                            "-c",
-                            str(nb_src),
-                            f"-I{nb_inc}",
-                            f"-I{nb_robin}",
-                            f"-I{py_inc}",
-                            "-o",
-                            str(tmp_dir / "nb_combined.o"),
-                        ],
-                        [
-                            "clang++",
-                            "-std=c++20",
-                            "-O2",
-                            "-fPIC",
-                            "-fvisibility=hidden",
-                            "-DNB_DOMAIN=mlx",
-                            "-DNB_STATIC",
-                            "-c",
-                            str(tmp_dir / "_fast_prefix_disk_zc_ext.cpp"),
-                            f"-I{nb_inc}",
-                            f"-I{nb_robin}",
-                            f"-I{py_inc}",
-                            f"-I{mlx_inc}",
-                            "-o",
-                            str(tmp_dir / "_fast_prefix_disk_zc_ext.o"),
-                        ],
-                        [
-                            "clang++",
-                            "-bundle",
-                            "-undefined",
-                            "dynamic_lookup",
-                            str(tmp_dir / "_fast_prefix_disk_zc_ext.o"),
-                            str(tmp_dir / "nb_combined.o"),
-                            str(tmp_dir / "pfxd_zc_shim.o"),
-                            str(tmp_dir / "pfxd_zc_bridge.o"),
-                            f"-L{mlx_lib}",
-                            "-lmlx",
-                            f"-Wl,-rpath,{mlx_lib}",
-                            "-framework",
-                            "Metal",
-                            "-framework",
-                            "Foundation",
-                            "-framework",
-                            "CoreFoundation",
-                            "-o",
-                            str(tmp_dir / so_path.name),
-                        ],
-                    ]
-                    for cmd in cmds:
-                        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                        if proc.returncode != 0:
-                            err_tail = (proc.stderr or proc.stdout or "").strip()[-800:]
-                            _ZC_BRIDGE_ERR = f"native prefix_disk zero-copy bridge build failed: {err_tail}"
-                            return None, _ZC_BRIDGE_ERR
-                    os.replace(tmp_dir / so_path.name, so_path)
-            except Exception as exc:
-                _ZC_BRIDGE_ERR = f"native prefix_disk zero-copy bridge build error: {exc}"
-                return None, _ZC_BRIDGE_ERR
-
-        try:
-            loader = importlib.machinery.ExtensionFileLoader("_fast_prefix_disk_zc_ext", str(so_path))
-            spec = importlib.util.spec_from_loader("_fast_prefix_disk_zc_ext", loader)
-            if spec is None:
-                _ZC_BRIDGE_ERR = f"failed to create module spec for {so_path}"
-                return None, _ZC_BRIDGE_ERR
-            mod = importlib.util.module_from_spec(spec)
-            loader.exec_module(mod)
-        except Exception as exc:
-            _ZC_BRIDGE_ERR = f"failed to load _fast_prefix_disk_zc_ext: {exc}"
-            return None, _ZC_BRIDGE_ERR
-
-        if not callable(getattr(mod, "alloc_shared_u8", None)):
-            _ZC_BRIDGE_ERR = "_fast_prefix_disk_zc_ext missing alloc_shared_u8"
-            return None, _ZC_BRIDGE_ERR
-        _ZC_BRIDGE_EXT = mod
-        return mod, "ok"
+def _is_direct_spanning_disabled() -> bool:
+    return os.environ.get("FAST_SILICON_PREFIX_DISK_ZEROCOPY", "").strip().lower() in ("0", "false", "no", "off")
 
 
 def _buffer_is_page_aligned(mv: memoryview) -> bool:
@@ -936,36 +592,27 @@ def _buffer_is_page_aligned(mv: memoryview) -> bool:
         return False
 
 
-def _alloc_destination_mx_u8(alloc_nbytes: int, *, allow_bridge: bool) -> tuple[Any, memoryview, bool] | None:
-    """Allocate a single writable `mx.uint8` buffer (optional shared `MTLBuffer` bridge or fallback `mx.array`)."""
+def _alloc_destination_mx_u8(alloc_nbytes: int) -> tuple[Any, memoryview] | None:
+    """Allocate a single writable C-contiguous `mx.uint8` buffer on `mx.cpu` (zero GPU-stream launch/flush)."""
     import mlx.core as mx
 
-    if allow_bridge and alloc_nbytes > 0 and (alloc_nbytes % PAGE_ALIGN) == 0 and alloc_nbytes <= 0x7FFFFFFF:
-        bridge, _ = _load_zerocopy_bridge()
-        if bridge is not None:
-            try:
-                arr = bridge.alloc_shared_u8(alloc_nbytes)
-                if _is_mlx_array(arr) and int(arr.nbytes) >= alloc_nbytes and _mlx_dtype_to_name(arr.dtype) == "uint8":
-                    mv = memoryview(arr)
-                    if not mv.readonly:
-                        return arr, mv, True
-                    mv.release()
-            except Exception:
-                pass
-
-    arr = mx.empty((alloc_nbytes,), dtype=mx.uint8) if hasattr(mx, "empty") else mx.zeros((alloc_nbytes,), dtype=mx.uint8)
+    arr = mx.zeros((alloc_nbytes,), dtype=mx.uint8, stream=mx.cpu)
     mx.eval(arr)  # guard: allow-eval
     mv = memoryview(arr)
-    if mv.readonly:
+    if (
+        mv.readonly
+        or not mv.c_contiguous
+        or (mv.nbytes > 0 and (not mv.strides or any(s <= 0 for s in mv.strides)))
+    ):
         mv.release()
         return None
-    return arr, mv, False
+    return arr, mv
 
 
 class _SpanningMxTarget:
     """Single-allocation destination `mx.array` for a spanning raw MLX blob (zero `bytearray` double-copy)."""
 
-    __slots__ = ("base_mv", "data_mv", "direct_eligible", "dtype", "lead_pad", "raw_u8", "spec", "used_bridge")
+    __slots__ = ("base_mv", "data_mv", "direct_eligible", "dtype", "lead_pad", "raw_u8", "spec")
 
     def __init__(
         self,
@@ -976,7 +623,6 @@ class _SpanningMxTarget:
         base_mv: memoryview,
         lead_pad: int,
         direct_eligible: bool,
-        used_bridge: bool,
     ) -> None:
         self.spec = spec
         self.dtype = dtype
@@ -985,7 +631,6 @@ class _SpanningMxTarget:
         self.data_mv: memoryview | None = base_mv[lead_pad : lead_pad + spec.nbytes]
         self.lead_pad = lead_pad
         self.direct_eligible = direct_eligible
-        self.used_bridge = used_bridge
 
     def close_views(self) -> None:
         dmv = self.data_mv
@@ -1032,22 +677,23 @@ class _SpanningNpTarget:
 def _alloc_spanning_mx_target(
     spec: _ReadBlobSpec,
     *,
-    stage_size: int,
+    stage_size: int = 0,
     want_direct: bool,
     decode_stats: dict[str, int] | None = None,
 ) -> _SpanningMxTarget | None:
+    del stage_size
     dt = _name_to_mlx_dtype(spec.dtype)
     _validate_mx_shape_bytes(spec.shape, int(dt.size), spec.nbytes)
+    eff_direct = bool(want_direct) and not _is_direct_spanning_disabled()
     elem_align = max(int(dt.size), BLOB_ALIGN)
-    can_lead_pad = want_direct and (spec.offset % elem_align) == 0
+    can_lead_pad = eff_direct and (spec.offset % elem_align) == 0
     lead_pad = (spec.offset % PAGE_ALIGN) if can_lead_pad else 0
-    need_page_align = want_direct or (stage_size > 0 and spec.nbytes > stage_size) or spec.nbytes >= PAGE_ALIGN
+    need_page_align = eff_direct
     alloc_n = _align_up(lead_pad + spec.nbytes, PAGE_ALIGN) if need_page_align else (lead_pad + spec.nbytes)
-    allow_bridge = (not _is_zerocopy_disabled()) and need_page_align and (alloc_n % PAGE_ALIGN) == 0
-    allocated = _alloc_destination_mx_u8(alloc_n, allow_bridge=allow_bridge)
+    allocated = _alloc_destination_mx_u8(alloc_n)
     if allocated is None:
         return None
-    raw_u8, base_mv, used_bridge = allocated
+    raw_u8, base_mv = allocated
     try:
         direct_ok = can_lead_pad and (lead_pad == (spec.offset % PAGE_ALIGN)) and _buffer_is_page_aligned(base_mv)
         target = _SpanningMxTarget(
@@ -1057,14 +703,13 @@ def _alloc_spanning_mx_target(
             base_mv=base_mv,
             lead_pad=lead_pad,
             direct_eligible=direct_ok,
-            used_bridge=used_bridge,
         )
     except Exception:
         base_mv.release()
         raise
     if decode_stats is not None:
         decode_stats["spanning_mx_blobs"] = decode_stats.get("spanning_mx_blobs", 0) + 1
-        if used_bridge:
+        if direct_ok:
             decode_stats["zerocopy_allocs"] = decode_stats.get("zerocopy_allocs", 0) + 1
     return target
 
@@ -1253,7 +898,7 @@ def _is_kv_win_segments_schema(segs_node: Any) -> bool:
         if (
             len(sv) == 7
             and isinstance(sv[0], dict)
-            and sv[0].get("__t") == "bytes"
+            and sv[0].get("__t") in ("bytes", "bytearray")
             and int(sv[0].get("n", -1)) == 5
             and _is_mlx_quant_triple(sv[1], sv[2], sv[3])
             and _is_mlx_quant_triple(sv[4], sv[5], sv[6])
@@ -1262,7 +907,7 @@ def _is_kv_win_segments_schema(segs_node: Any) -> bool:
         if (
             len(sv) == 3
             and isinstance(sv[0], dict)
-            and sv[0].get("__t") == "bytes"
+            and sv[0].get("__t") in ("bytes", "bytearray")
             and int(sv[0].get("n", -1)) == 4
             and _is_mx_4d_bf16(sv[1])
             and _is_mx_4d_bf16(sv[2])
@@ -1302,6 +947,8 @@ def _schema_collect_codecs(schema: Any) -> tuple[set[str], bool]:
                     continue
                 if n == 4 and _is_ef4_packed_triple(vals[1], vals[2], vals[3]):
                     found.add("gdn_int8_ef4")
+                    if vals[0] is not None:
+                        stack.append(vals[0])
                     continue
                 if n == 5 and isinstance(vals[0], str) and markers.get(vals[0]) == "gdn_int8_ef4":
                     found.add("gdn_int8_ef4")
@@ -1311,6 +958,8 @@ def _schema_collect_codecs(schema: Any) -> tuple[set[str], bool]:
                     continue
                 if n == 3 and _is_blk32_packed_pair(vals[1], vals[2]):
                     found.add("gdn_int8_blk32")
+                    if vals[0] is not None:
+                        stack.append(vals[0])
                     continue
                 if (
                     n == 3
@@ -1327,6 +976,8 @@ def _schema_collect_codecs(schema: Any) -> tuple[set[str], bool]:
                     and vals[3].get("__t") == "mx_dt"
                 ):
                     found.add("gdn_int8_blk32")
+                    if vals[0] is not None:
+                        stack.append(vals[0])
                     continue
                 if (
                     n == 7
@@ -1339,7 +990,7 @@ def _schema_collect_codecs(schema: Any) -> tuple[set[str], bool]:
                         if mapped is not None:
                             found.add(mapped)
                         continue
-                    if isinstance(v0, dict) and v0.get("__t") == "bytes":
+                    if isinstance(v0, dict) and v0.get("__t") in ("bytes", "bytearray"):
                         b_n = int(v0.get("n", -1))
                         if b_n in (9, 12):
                             found.add("kv_q4_quarot")
@@ -1351,10 +1002,10 @@ def _schema_collect_codecs(schema: Any) -> tuple[set[str], bool]:
                 if (
                     n == 3
                     and isinstance(vals[0], dict)
-                    and vals[0].get("__t") == "bytes"
+                    and vals[0].get("__t") in ("bytes", "bytearray")
                     and int(vals[0].get("n", -1)) == 9
                     and isinstance(vals[1], dict)
-                    and vals[1].get("__t") == "bytes"
+                    and vals[1].get("__t") in ("bytes", "bytearray")
                     and int(vals[1].get("n", -1)) >= 14
                     and _is_kv_win_segments_schema(vals[2])
                 ):
@@ -1417,11 +1068,14 @@ def _stamp_header_codec_versions(
 ) -> None:
     """Populate `codec_versions` (and backward-compatible `ef4_geom`) on a header dict before serialization."""
     codecs: set[str] = set(codec_hints)
-    c_req, _ = _schema_collect_codecs(chunks_schema)
+    c_req, has_unlabeled_kv = _schema_collect_codecs(chunks_schema)
     codecs.update(c_req)
     if snap_schema is not None:
-        s_req, _ = _schema_collect_codecs(snap_schema)
+        s_req, s_unlabeled = _schema_collect_codecs(snap_schema)
         codecs.update(s_req)
+        has_unlabeled_kv = has_unlabeled_kv or s_unlabeled
+    if has_unlabeled_kv and not (_KV_QUANT_CODECS & codecs):
+        raise ValueError("Quantized KV payload missing recognized codec mode tag")
     if not codecs:
         return
     with _REGISTRY_LOCK:
@@ -1489,23 +1143,70 @@ def _validate_header_codec_versions(hdr: dict[str, Any], *, has_snap: bool) -> N
         raise ValueError("Missing codec_versions entry for quantized KV payload")
 
 
-def _extract_bytes_seq_kv_codec(seq: tuple[Any, ...] | list[Any]) -> str | None:
-    """Return canonical KV codec key for live/decoded `bytes`-tagged `QuantizedKVCache` tuples."""
+def _as_raw_bytes(obj: Any) -> bytes | None:
+    if isinstance(obj, bytes):
+        return obj
+    if isinstance(obj, bytearray):
+        return bytes(obj)
+    if isinstance(obj, memoryview):
+        return obj.tobytes()
+    return None
+
+
+def _is_live_mlx_quant_triple(w: Any, s: Any, b: Any) -> bool:
+    if not (_is_mlx_array(w) and _is_mlx_array(s) and _is_mlx_array(b)):
+        return False
+    try:
+        w_dt = _mlx_dtype_to_name(w.dtype)
+        s_dt = _mlx_dtype_to_name(s.dtype)
+        b_dt = _mlx_dtype_to_name(b.dtype)
+    except ValueError:
+        return False
+    if w_dt != "uint32" or s_dt not in _KV_QUANT_SCALE_DTYPES or b_dt != s_dt:
+        return False
+    w_sh, s_sh, b_sh = w.shape, s.shape, b.shape
+    return (
+        len(w_sh) >= 1
+        and len(w_sh) == len(s_sh) == len(b_sh)
+        and w_sh[:-1] == s_sh[:-1] == b_sh[:-1]
+        and int(s_sh[-1]) == int(b_sh[-1])
+        and int(w_sh[-1]) >= 1
+        and int(s_sh[-1]) >= 1
+    )
+
+
+def _extract_bytes_seq_kv_codec(
+    seq: tuple[Any, ...] | list[Any], *, allow_quant_segment: bool = False
+) -> str | None:
+    """Return canonical KV codec key for live/decoded `bytes`-tagged `QuantizedKVCache` tuples.
+
+    Raises `ValueError` (fail-closed) when a `kv_win_v1` header or quantized 7-tuple carries an
+    unrecognized mode prefix/tag, preventing unreadable writes or fail-open mixed-KV reads.
+    """
     n = len(seq)
-    if n == 7 and isinstance(seq[0], (bytes, bytearray)):
-        mapped = _KV_MODE_BYTES_TO_CODEC.get(bytes(seq[0]))
-        if mapped is not None and all(_is_mlx_array(x) for x in seq[1:]):
-            return mapped
-    elif (
-        n == 3
-        and isinstance(seq[0], (bytes, bytearray))
-        and bytes(seq[0]) == b"kv_win_v1"
-        and isinstance(seq[1], (bytes, bytearray))
-    ):
-        segs = seq[2]
-        if isinstance(segs, (tuple, list)) and len(segs) > 0:
-            prefix = bytes(seq[1]).split(b":", 1)[0]
-            return _KV_MODE_BYTES_TO_CODEC.get(prefix)
+    if n == 7:
+        tag_b = _as_raw_bytes(seq[0])
+        if tag_b is not None:
+            mapped = _KV_MODE_BYTES_TO_CODEC.get(tag_b)
+            if mapped is not None and all(_is_mlx_array(x) for x in seq[1:]):
+                return mapped
+            if _is_live_mlx_quant_triple(seq[1], seq[2], seq[3]) and _is_live_mlx_quant_triple(
+                seq[4], seq[5], seq[6]
+            ):
+                if allow_quant_segment and tag_b == b"quant":
+                    return None
+                raise ValueError(f"Unknown quantized KV mode tag: {tag_b!r}")
+    elif n == 3:
+        tag_b = _as_raw_bytes(seq[0])
+        if tag_b == b"kv_win_v1":
+            sig_b = _as_raw_bytes(seq[1])
+            segs = seq[2]
+            if sig_b is not None and isinstance(segs, (tuple, list)):
+                prefix = sig_b.split(b":", 1)[0]
+                mapped = _KV_MODE_BYTES_TO_CODEC.get(prefix)
+                if mapped is None:
+                    raise ValueError(f"Unknown kv_win_v1 mode prefix: {prefix!r}")
+                return mapped if len(segs) > 0 else None
     return None
 
 
@@ -1515,29 +1216,39 @@ def _verify_decoded_bytes_codecs(obj: Any, hdr: dict[str, Any]) -> None:
         return
     raw_cv = hdr.get("codec_versions")
     cv_map = raw_cv if isinstance(raw_cv, dict) else {}
-    stack: list[Any] = [obj]
+    stack: list[tuple[Any, bool]] = [(obj, False)]
     while stack:
-        cur = stack.pop()
+        cur, allow_quant_seg = stack.pop()
         if isinstance(cur, (tuple, list)):
-            codec = _extract_bytes_seq_kv_codec(cur)
+            codec = _extract_bytes_seq_kv_codec(cur, allow_quant_segment=allow_quant_seg)
+            if codec is not None and codec not in cv_map:
+                raise ValueError(f"Missing codec_versions entry for decoded {codec!r} payload")
+            if (
+                len(cur) == 3
+                and _as_raw_bytes(cur[0]) == b"kv_win_v1"
+                and _as_raw_bytes(cur[1]) is not None
+                and isinstance(cur[2], (tuple, list))
+            ):
+                for seg in cur[2]:
+                    if isinstance(seg, (tuple, list, dict)) or (is_dataclass(seg) and not isinstance(seg, type)):
+                        stack.append((seg, True))
+                continue
             if codec is not None:
-                if codec not in cv_map:
-                    raise ValueError(f"Missing codec_versions entry for decoded {codec!r} payload")
                 continue
             for item in cur:
                 if isinstance(item, (tuple, list, dict)) or (is_dataclass(item) and not isinstance(item, type)):
-                    stack.append(item)
+                    stack.append((item, False))
         elif isinstance(cur, dict):
             for k, v in cur.items():
                 if isinstance(k, (tuple, list, dict)) or (is_dataclass(k) and not isinstance(k, type)):
-                    stack.append(k)
+                    stack.append((k, False))
                 if isinstance(v, (tuple, list, dict)) or (is_dataclass(v) and not isinstance(v, type)):
-                    stack.append(v)
+                    stack.append((v, False))
         elif is_dataclass(cur) and not isinstance(cur, type):
             for f in dc_fields(cur):
                 v = getattr(cur, f.name)
                 if isinstance(v, (tuple, list, dict)) or (is_dataclass(v) and not isinstance(v, type)):
-                    stack.append(v)
+                    stack.append((v, False))
 
 
 class _SectionEncoder:
@@ -1573,6 +1284,7 @@ class _SectionEncoder:
         self.rht128_fp16_passthrough_mask: int = 0
         self.rht128_fp16_passthrough_layers: list[int] = []
         self.codec_hints: set[str] = set()
+        self._in_kv_win_segments: bool = False
 
     def _alloc_blob(
         self,
@@ -1630,16 +1342,33 @@ class _SectionEncoder:
             node = {"__t": "bytes", "o": 0, "n": len(raw)}
             node["o"] = self._alloc_blob(raw, len(raw), schema_node=node)
             return node
-        if isinstance(obj, tuple):
-            hint = _extract_bytes_seq_kv_codec(obj)
-            if hint is not None:
-                self.codec_hints.add(hint)
-            return {"__t": "tup", "v": [self.encode(item) for item in obj]}
-        if isinstance(obj, list):
-            hint = _extract_bytes_seq_kv_codec(obj)
-            if hint is not None:
-                self.codec_hints.add(hint)
-            return {"__t": "lst", "v": [self.encode(item) for item in obj]}
+        if isinstance(obj, (tuple, list)):
+            allow_quant_seg = self._in_kv_win_segments
+            self._in_kv_win_segments = False
+            try:
+                is_kv_win = (
+                    len(obj) == 3
+                    and _as_raw_bytes(obj[0]) == b"kv_win_v1"
+                    and _as_raw_bytes(obj[1]) is not None
+                    and isinstance(obj[2], (tuple, list))
+                )
+                hint = _extract_bytes_seq_kv_codec(obj, allow_quant_segment=allow_quant_seg)
+                if hint is not None:
+                    self.codec_hints.add(hint)
+                seq_tag = "tup" if isinstance(obj, tuple) else "lst"
+                if is_kv_win:
+                    enc0 = self.encode(obj[0])
+                    enc1 = self.encode(obj[1])
+                    seg_tag = "tup" if isinstance(obj[2], tuple) else "lst"
+                    enc_segs = []
+                    for seg in obj[2]:
+                        self._in_kv_win_segments = True
+                        enc_segs.append(self.encode(seg))
+                    self._in_kv_win_segments = False
+                    return {"__t": seq_tag, "v": [enc0, enc1, {"__t": seg_tag, "v": enc_segs}]}
+                return {"__t": seq_tag, "v": [self.encode(item) for item in obj]}
+            finally:
+                self._in_kv_win_segments = False
         if isinstance(obj, dict):
             return {"__t": "dct", "v": [[self.encode(k), self.encode(v)] for k, v in obj.items()]}
         if _is_mlx_array(obj):
@@ -2330,6 +2059,7 @@ def _decode_window_blobs(
     *,
     stage_size: int = 0,
     spanning_targets: dict[int, _SpanningMxTarget] | None = None,
+    direct_fallback_idxs: set[int] | None = None,
     completed_targets: list[Any] | None = None,
     all_targets: list[Any] | None = None,
 ) -> tuple[int, list[tuple[_ReadBlobSpec, Any, int]]]:
@@ -2430,7 +2160,7 @@ def _decode_window_blobs(
             try:
                 if sp.kind == "mx" and sp.codec == "none":
                     target = spanning_targets.get(sp.idx) if spanning_targets is not None else None
-                    if target is None:
+                    if target is None and (direct_fallback_idxs is None or sp.idx not in direct_fallback_idxs):
                         target = _alloc_spanning_mx_target(
                             sp, stage_size=stage_size, want_direct=False, decode_stats=decode_stats
                         )
@@ -2675,7 +2405,7 @@ def _stream_read_section(
     `io_pool` + `crc_pool` (when supplied), overlaps sequential `stage_size` `F_NOCACHE` `preadv`,
     pipelined `zlib.crc32`, and decode, bypasses `bytearray` double-copy for spanning raw blobs,
     and reads interior full windows of large raw `mx` blobs (`> stage_size`) directly into a
-    single 16 KiB-aligned destination `mx.array` (or shared `MTLBuffer` `allocator::Data` bridge).
+    single 16 KiB-aligned destination `mx.array` allocated on `mx.cpu`.
     """
     specs: list[_ReadBlobSpec] = []
     _collect_read_blobs(schema, specs)
@@ -2743,11 +2473,6 @@ def _stream_read_section(
         stage2: mmap.mmap | None = None
         io_pool: ThreadPoolExecutor | None = None
         crc_pool: ThreadPoolExecutor | None = None
-        if not owns_pipeline and pipeline_slot is not None:
-            stage2, io_pool, crc_pool = pipeline_slot.ensure_pipeline()
-        else:
-            stage2 = mmap.mmap(-1, stage_size)
-
         mvs: tuple[memoryview, memoryview] | None = None
         fut_io = None
         inflight_io_mv: memoryview | None = None
@@ -2758,8 +2483,12 @@ def _stream_read_section(
         direct_fallback_idxs: set[int] = set()
         crc_state = [0]
         n_wins = (aligned_total + stage_size - 1) // stage_size
-        win_direct = _plan_direct_spanning_windows(
-            non_empty, stage_size=stage_size, aligned_total=aligned_total, n_wins=n_wins
+        win_direct = (
+            {}
+            if _is_direct_spanning_disabled()
+            else _plan_direct_spanning_windows(
+                non_empty, stage_size=stage_size, aligned_total=aligned_total, n_wins=n_wins
+            )
         )
 
         def _get_or_alloc_direct_target(sp: _ReadBlobSpec) -> _SpanningMxTarget | None:
@@ -2788,13 +2517,15 @@ def _stream_read_section(
                         dmv.release()
 
         try:
-            assert stage2 is not None
-            bufs = (stage, stage2)
-            mvs = (memoryview(stage), memoryview(stage2))
-            if owns_pipeline:
+            if not owns_pipeline and pipeline_slot is not None:
+                stage2, io_pool, crc_pool = pipeline_slot.ensure_pipeline()
+            else:
+                stage2 = mmap.mmap(-1, stage_size)
                 io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pfxd_io")
                 crc_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pfxd_crc")
-            assert io_pool is not None and crc_pool is not None
+            assert stage2 is not None and io_pool is not None and crc_pool is not None
+            bufs = (stage, stage2)
+            mvs = (memoryview(stage), memoryview(stage2))
 
             def _schedule_window(w_idx: int) -> tuple[Any, _ReadBlobSpec | None, _SpanningMxTarget | None, memoryview | None]:
                 w_pos = w_idx * stage_size
@@ -2903,6 +2634,7 @@ def _stream_read_section(
                             stats,
                             stage_size=stage_size,
                             spanning_targets=spanning_targets,
+                            direct_fallback_idxs=direct_fallback_idxs,
                             completed_targets=completed_targets,
                             all_targets=all_targets,
                         )
@@ -4521,7 +4253,8 @@ class PrefixDiskStore:
             self._session_entries.clear()
             self._reclaimable_entries.clear()
             self._disk_bytes_held = 0
-            return freed
+        self._io_pool_state.clear_idle()
+        return freed
 
     @property
     def disk_bytes_held(self) -> int:
@@ -4588,6 +4321,9 @@ class PrefixDiskStore:
                 "statetier_raw_bytes": self.statetier_raw_bytes,
                 "statetier_compressed_bytes": self.statetier_compressed_bytes,
                 "statetier_bytes_saved": self.statetier_bytes_saved,
+                "spanning_mx_blobs": self.spanning_mx_blobs,
+                "spanning_direct_windows": self.spanning_direct_windows,
+                "zerocopy_allocs": self.zerocopy_allocs,
             }
 
 
@@ -4624,6 +4360,5 @@ __all__ = [
     "PrefixDiskStore",
     "register_codec_version",
     "register_snapshot_dataclass",
-    "reset_zerocopy_bridge_cache",
     "resolve_snapshot_codec",
 ]

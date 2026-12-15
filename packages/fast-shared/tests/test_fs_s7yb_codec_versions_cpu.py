@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
+import statistics
 import struct
 import time
 import zlib
@@ -30,9 +32,14 @@ from fast_shared.qsa_indexer_32b import QSAIndexer32BSnapshot
 
 
 @pytest.fixture(autouse=True)
-def _force_cpu_device() -> None:
+def _force_cpu_device() -> Iterator[None]:
+    prev = mx.default_device()
     if os.environ.get("FAST_SILICON_CPU_ONLY", "").strip().lower() in ("1", "true", "yes", "on"):
         mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
 
 
 def _read_header(path: Path) -> tuple[dict[str, object], bytes]:
@@ -495,27 +502,202 @@ def test_extensible_future_gdn_codecs_and_version_bump_cpu(tmp_path: Path, monke
     assert store2.disk_corruptions == 2
 
 
-def test_scan_existing_64_files_validation_overhead_budget_cpu(tmp_path: Path) -> None:
-    """Header codec validation must add <= 0.05 ms/file across 64 files."""
-    store = _make_store(tmp_path / "perf64")
-    payload = _sample_payloads()["gdn_int8_ef4_dc"][1]
-    headers: list[dict[str, object]] = []
-    for i in range(64):
-        k, rows = _make_key(600 + i)
-        assert store.put_snapshot(
-            chain_key=k, first_chunk_key=k, depth=4, chunk_tokens=256, tokens=rows[0], snapshot=payload
-        )
-        hdr, _ = _read_header(store.root_dir / f"{k}.pfxs")
-        headers.append(hdr)
-    assert (store.root_dir / f"{k}.pfxs").stat().st_size % PAGE_ALIGN == 0
+def test_unknown_kv_win_and_bytearray_tags_fovea_tuple_and_non_string_cv_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown kv_win_v1/7-tuple tags, bytearray tags, (`gdn_fovea`, c, s), marker TypeError, and non-str values."""
+    monkeypatch.setattr(pd, "CODEC_VERSIONS", dict(pd.CODEC_VERSIONS))
+    monkeypatch.setattr(pd, "_CODEC_STRING_MARKERS", dict(pd._CODEC_STRING_MARKERS))
 
-    # Warm up once, then measure median per-file cost across 50 rounds of 64 headers.
+    def _replace_payload_bytes(path: Path, old: bytes, new: bytes) -> None:
+        assert len(old) == len(new)
+        raw = bytearray(path.read_bytes())
+        magic, version, flags, hdr_len, c_off, c_len, s_off, s_len, _c_crc, s_crc, _hdr_crc = struct.unpack(
+            _PREAMBLE_FMT, raw[:_PREAMBLE_SIZE]
+        )
+        sec = bytes(raw[c_off : c_off + c_len])
+        assert old in sec
+        sec2 = sec.replace(old, new, 1)
+        raw[c_off : c_off + c_len] = sec2
+        new_c_crc = zlib.crc32(sec2) & 0xFFFFFFFF
+        hdr_bytes = bytes(raw[_PREAMBLE_SIZE : _PREAMBLE_SIZE + hdr_len])
+        pre_no_crc = struct.pack(
+            "<8sIIIQQQQII", magic, version, flags, hdr_len, c_off, c_len, s_off, s_len, new_c_crc, s_crc
+        )
+        new_hdr_crc = zlib.crc32(hdr_bytes, zlib.crc32(pre_no_crc) & 0xFFFFFFFF) & 0xFFFFFFFF
+        raw[:_PREAMBLE_SIZE] = pre_no_crc + struct.pack("<I", new_hdr_crc)
+        path.write_bytes(bytes(raw))
+
+    rng = np.random.default_rng(123)
+    k_in = mx.array(rng.standard_normal((1, 2, 64, 64)).astype(np.float32)).astype(mx.bfloat16)
+    v_in = mx.array(rng.standard_normal((1, 2, 64, 64)).astype(np.float32)).astype(mx.bfloat16)
+    q4_cache = QuantizedKVCache(bits=4, group_size=64, use_quarot=True, n_sinks=8, n_hot=16, page_size=16)
+    q4_cache.write(k_in, v_in)
+    q8_cache = QuantizedKVCache(bits=8, group_size=64, use_quarot=False)
+    q8_cache.write(k_in, v_in)
+    q4_win = q4_cache.extract_window_payload(0, 64)
+    q8_slice = q8_cache.slice_quantized(0, 64)
+    bad_win = (b"kv_win_v1", b"q2_future:4:64:8:16:16:1", q4_win[2])
+    bad_empty_win = (b"kv_win_v1", b"q2_future:4:64:8:16:16:1", ())
+
+    with _make_store(tmp_path / "strict") as store:
+        # 1. Unknown kv_win_v1 prefix rejected on put() (solo, empty, and mixed with kv_q8), writing 0 files.
+        for seed, chunks in (
+            (700, [bad_win, (), (), ()]),
+            (701, [bad_empty_win, (), (), ()]),
+            (702, [bad_win, (b"q8",) + q8_slice, (), ()]),
+            (703, [(b"q2_future",) + q8_slice, (), (), ()]),
+            (704, [(b"quant",) + q8_slice, (), (), ()]),
+            (705, [(memoryview(b"q2_future"),) + q8_slice, (), (), ()]),
+        ):
+            k, rows = _make_key(seed)
+            with pytest.raises(ValueError, match="Unknown"):
+                store.put(
+                    chain_key=k,
+                    first_chunk_key=chain_key(ROOT_KEY, rows[0]),
+                    start_depth=1,
+                    end_depth=4,
+                    chunk_tokens=256,
+                    tokens=rows,
+                    chunks=chunks,
+                )
+            assert not (store.root_dir / f"{k}.pfxd").exists()
+
+        # 2. Tampered on-disk kv_win_v1 prefix (solo & mixed with kv_q8) and 7-tuple tag fail closed on get().
+        for seed, chunks, old_b, new_b in (
+            (710, [q4_win, (), (), ()], b"q4_quarot", b"q2_future"),
+            (711, [q4_win, (b"q8",) + q8_slice, (), ()], b"q4_quarot", b"q2_future"),
+            (712, [(b"q4_quarot",) + q4_cache.slice_quantized(0, 64), (), (), ()], b"q4_quarot", b"q2_future"),
+        ):
+            k, rows = _make_key(seed)
+            assert store.put(
+                chain_key=k,
+                first_chunk_key=chain_key(ROOT_KEY, rows[0]),
+                start_depth=1,
+                end_depth=4,
+                chunk_tokens=256,
+                tokens=rows,
+                chunks=chunks,
+            )
+            p = store.root_dir / f"{k}.pfxd"
+            _replace_payload_bytes(p, old_b, new_b)
+            before_c = store.disk_corruptions
+            assert store.get(k) is None and not p.exists()
+            assert store.disk_corruptions == before_c + 1
+
+        # 3. _stamp_header_codec_versions fails closed on unlabeled KV schema when codec_hints omit KV mode.
+        enc = pd._SectionEncoder()
+        win_schema = enc.encode(q4_win)
+        with pytest.raises(ValueError, match="missing recognized codec mode tag"):
+            pd._stamp_header_codec_versions({}, chunks_schema=win_schema, snap_schema=None, codec_hints=set())
+
+        # 4. bytearray tags for 7-tuple and kv_win_v1 stamp, round-trip, and fail closed when dropped.
+        ba_q8 = (bytearray(b"q8"),) + q8_slice
+        ba_win = (bytearray(b"kv_win_v1"), bytearray(q4_win[1]), q4_win[2])
+        for seed, payload, expected_cv in (
+            (720, ba_q8, {"kv_q8": "v1"}),
+            (721, ba_win, {"kv_q4_quarot": "v1"}),
+        ):
+            k, rows = _make_key(seed)
+            assert store.put(
+                chain_key=k,
+                first_chunk_key=chain_key(ROOT_KEY, rows[0]),
+                start_depth=1,
+                end_depth=4,
+                chunk_tokens=256,
+                tokens=rows,
+                chunks=[payload, (), (), ()],
+            )
+            p = store.root_dir / f"{k}.pfxd"
+            assert _read_header(p)[0]["codec_versions"] == expected_cv
+            assert store.get(k) is not None
+            _rewrite_header(p, lambda h: h.pop("codec_versions", None))
+            assert store.get(k) is None and not p.exists()
+
+        # 5. (`gdn_fovea`, c_i8, s_bf16) and 4-tuple with EF4 must inspect vals[0] instead of skipping `gdn_fovea`.
+        c_i8 = mx.zeros((1, 2, 16, 32), dtype=mx.int8)
+        s_bf16 = mx.ones((1, 2, 16, 1), dtype=mx.bfloat16)
+        e_u16 = mx.zeros((1, 2, 16, 8), dtype=mx.uint16)
+        kf1, rf1 = _make_key(730)
+        kf2, rf2 = _make_key(731)
+        for k, rows, tup in ((kf1, rf1, ("gdn_fovea", c_i8, s_bf16)), (kf2, rf2, ("gdn_fovea", c_i8, s_bf16, e_u16))):
+            with pytest.raises(ValueError, match="Unregistered quantized codec 'gdn_fovea'"):
+                store.put_snapshot(
+                    chain_key=k, first_chunk_key=k, depth=4, chunk_tokens=256, tokens=rows[0], snapshot=tup
+                )
+        register_codec_version("gdn_fovea", "v1")
+        assert store.put_snapshot(
+            chain_key=kf1,
+            first_chunk_key=kf1,
+            depth=4,
+            chunk_tokens=256,
+            tokens=rf1[0],
+            snapshot=("gdn_fovea", c_i8, s_bf16),
+        )
+        assert _read_header(store.root_dir / f"{kf1}.pfxs")[0]["codec_versions"] == {
+            "gdn_fovea": "v1",
+            "gdn_int8_blk32": "v1",
+        }
+        assert store.put_snapshot(
+            chain_key=kf2,
+            first_chunk_key=kf2,
+            depth=4,
+            chunk_tokens=256,
+            tokens=rf2[0],
+            snapshot=("gdn_fovea", c_i8, s_bf16, e_u16),
+        )
+        assert _read_header(store.root_dir / f"{kf2}.pfxs")[0]["codec_versions"] == {
+            "gdn_fovea": "v1",
+            "gdn_int8_ef4": EF4_GEOMETRY_TAG,
+        }
+
+        # 6. register_codec_version rejects bare str/bytes markers with TypeError (no 1-char marker pollution).
+        markers_before = dict(pd._CODEC_STRING_MARKERS)
+        for bad_m in ("gdn_fovea", b"gdn_fovea", bytearray(b"gdn_fovea")):
+            with pytest.raises(TypeError, match="sequence of strings"):
+                register_codec_version("gdn_fovea", "v1", markers=bad_m)  # type: ignore[arg-type]
+        assert pd._CODEC_STRING_MARKERS == markers_before
+
+        # 7. Non-string / bool / None values in codec_versions fail closed.
+        for seed, bad_val in ((740, 1), (741, True), (742, None)):
+            k, rows = _make_key(seed)
+            assert store.put(
+                chain_key=k,
+                first_chunk_key=chain_key(ROOT_KEY, rows[0]),
+                start_depth=1,
+                end_depth=4,
+                chunk_tokens=256,
+                tokens=rows,
+                chunks=[(b"q8",) + q8_slice, (), (), ()],
+            )
+            p = store.root_dir / f"{k}.pfxd"
+            _rewrite_header(p, lambda h, bv=bad_val: h["codec_versions"].__setitem__("kv_q8", bv))
+            before_c = store.disk_corruptions
+            assert store.get(k) is None and not p.exists()
+            assert store.disk_corruptions == before_c + 1
+
+
+def test_scan_existing_64_files_validation_overhead_budget_cpu(tmp_path: Path) -> None:
+    """Header codec validation must add <= 0.05 ms/file (median over 50 rounds) across 64 files."""
+    headers: list[dict[str, object]] = []
+    with _make_store(tmp_path / "perf64") as store:
+        payload = _sample_payloads()["gdn_int8_ef4_dc"][1]
+        for i in range(64):
+            k, rows = _make_key(600 + i)
+            assert store.put_snapshot(
+                chain_key=k, first_chunk_key=k, depth=4, chunk_tokens=256, tokens=rows[0], snapshot=payload
+            )
+            hdr, _ = _read_header(store.root_dir / f"{k}.pfxs")
+            headers.append(hdr)
+        assert (store.root_dir / f"{k}.pfxs").stat().st_size % PAGE_ALIGN == 0
+
     for h in headers:
         pd._validate_header_codec_versions(h, has_snap=True)
-    rounds = 50
-    t0 = time.perf_counter()
-    for _ in range(rounds):
+    round_ms_per_file: list[float] = []
+    for _ in range(50):
+        t0 = time.perf_counter()
         for h in headers:
             pd._validate_header_codec_versions(h, has_snap=True)
-    elapsed_ms_per_file = (time.perf_counter() - t0) * 1000.0 / (rounds * len(headers))
-    assert elapsed_ms_per_file < 0.05, f"Validation took {elapsed_ms_per_file:.4f} ms/file (> 0.05 ms/file)"
+        round_ms_per_file.append((time.perf_counter() - t0) * 1000.0 / len(headers))
+    median_ms_per_file = statistics.median(round_ms_per_file)
+    assert median_ms_per_file < 0.05, f"Validation median {median_ms_per_file:.4f} ms/file (> 0.05 ms/file)"

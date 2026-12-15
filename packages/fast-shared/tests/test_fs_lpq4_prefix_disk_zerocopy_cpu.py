@@ -1,7 +1,8 @@
-"""Pure-CPU tests for `fs-lpq4` Arm A: persistent staging/pools, spanning-blob bypass, and zero-copy bridge."""
+"""Pure-CPU tests for `fs-lpq4` Arm A: persistent staging/pools, spanning-blob bypass, and direct `mx.cpu` alloc."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import gc
@@ -24,15 +25,19 @@ from fast_shared.prefix_disk import (
     PrefixDiskStore,
     _PREAMBLE_FMT,
     _PREAMBLE_SIZE,
-    reset_zerocopy_bridge_cache,
 )
 from fast_shared.prefix_tree import ROOT_KEY, chain_key
 
 
 @pytest.fixture(autouse=True)
-def _force_cpu_device() -> None:
+def _force_cpu_device() -> Iterator[None]:
+    prev = mx.default_device()
     if os.environ.get("FAST_SILICON_CPU_ONLY", "").strip().lower() in ("1", "true", "yes", "on"):
         mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
 
 
 def _make_key(seed: int) -> tuple[str, list[list[int]]]:
@@ -167,6 +172,19 @@ def test_spanning_blob_roundtrip_mixed_codecs_empty_and_parity_cpu(tmp_path: Pat
         for off, n in seen_reads:
             assert (off % PAGE_ALIGN) == 0 and (n % PAGE_ALIGN) == 0 and 0 < n <= stage_sz
 
+        # Verify strictly ascending, contiguous sequential offsets within each section (no striping).
+        raw_hdr = (store.root_dir / f"{k1}.pfxd").read_bytes()[:_PREAMBLE_SIZE]
+        _, _, _, _, c_off, c_len, s_off, s_len, _, _, _ = struct.unpack(_PREAMBLE_FMT, raw_hdr)
+        c_reads = [(off, n) for off, n in seen_reads if c_off <= off < s_off]
+        s_reads = [(off, n) for off, n in seen_reads if off >= s_off]
+        assert len(c_reads) >= 4 and len(s_reads) >= 2
+        for sec_start, sec_len, sec_reads in ((c_off, c_len, c_reads), (s_off, s_len, s_reads)):
+            cursor = sec_start
+            for off, n in sec_reads:
+                assert off == cursor, f"Non-sequential read in section: got {off}, expected {cursor}"
+                cursor += n
+            assert cursor == sec_start + pd._align_up(sec_len, PAGE_ALIGN)
+
         # 0.0 ULP parity against single-window `_AlignedPosixIOBackend` reference read.
         ref_chunks, ref_snap = _baseline_read_single_window(store.root_dir / f"{k1}.pfxd")
         assert loaded.chunks[0][0].shape == (1, 0, 16) and loaded.chunks[0][0].size == 0
@@ -233,6 +251,79 @@ def test_exact_boundary_offset_zero_and_all_empty_and_unaligned_schema_cpu(tmp_p
         assert got is not None
         assert store.spanning_direct_windows == 3
         _assert_mx_bit_exact(got, exact_arr, "exact_0_3x")
+
+        # 1b. Exact blob == stage_size (boundary-aligned and straddling a window boundary) + raw bf16/f16/i32 spanning
+        eq_arr = mx.array(rng.integers(0, 256, size=(stage_sz,), dtype=np.uint8))
+        k_eq, rows_eq = _make_key(12)
+        assert store.put_snapshot(
+            chain_key=k_eq, first_chunk_key=k_eq, depth=4, chunk_tokens=256, tokens=rows_eq[0], snapshot=eq_arr
+        )
+        got_eq = store.get_snapshot(k_eq)
+        assert got_eq is not None
+        _assert_mx_bit_exact(got_eq, eq_arr, "exact_1x")
+
+        filler = mx.zeros((stage_sz // 2,), dtype=mx.uint8)
+        k_eq_str, rows_eq_str = _make_key(13)
+        assert store.put_snapshot(
+            chain_key=k_eq_str,
+            first_chunk_key=k_eq_str,
+            depth=4,
+            chunk_tokens=256,
+            tokens=rows_eq_str[0],
+            snapshot=(filler, eq_arr),
+        )
+        got_eq_str = store.get_snapshot(k_eq_str)
+        assert got_eq_str is not None
+        _assert_mx_bit_exact(got_eq_str[1], eq_arr, "straddle_1x")
+
+        raw_bf16 = mx.array(rng.integers(0, 65536, size=(stage_sz + 13,), dtype=np.uint16)).view(mx.bfloat16)
+        raw_f16 = mx.array(rng.standard_normal((stage_sz + 19,)).astype(np.float16))
+        raw_i32 = mx.array(rng.integers(-1 << 30, 1 << 30, size=(stage_sz // 2 + 11,), dtype=np.int32))
+        with PrefixDiskStore(
+            tmp_path / "edge_raw_dtypes",
+            disk_byte_budget=64 << 20,
+            min_disk_tokens=1024,
+            pin_session=True,
+            io_chunk_bytes=stage_sz,
+            bf16_codec="none",
+        ) as raw_store:
+            k_dt, rows_dt = _make_key(14)
+            assert raw_store.put_snapshot(
+                chain_key=k_dt,
+                first_chunk_key=k_dt,
+                depth=4,
+                chunk_tokens=256,
+                tokens=rows_dt[0],
+                snapshot=(raw_bf16, raw_f16, raw_i32),
+            )
+            got_dt = raw_store.get_snapshot(k_dt)
+            assert got_dt is not None
+            assert raw_store.loomkv_encoded_tensors == 0 and raw_store.spanning_direct_windows >= 3
+            _assert_mx_bit_exact(got_dt[0], raw_bf16, "raw_bf16")
+            _assert_mx_bit_exact(got_dt[1], raw_f16, "raw_f16")
+            _assert_mx_bit_exact(got_dt[2], raw_i32, "raw_i32")
+
+        # 1c. Partial os.preadv (returning <= 4096 B per call) loops cleanly with zero BufferError
+        if hasattr(os, "preadv"):
+            real_preadv = os.preadv
+            partial_calls = 0
+
+            def _partial_preadv(fd: int, buffers: list[memoryview], offset: int) -> int:
+                nonlocal partial_calls
+                partial_calls += 1
+                first = buffers[0]
+                cap = min(4096, len(first))
+                sub = first[:cap]
+                try:
+                    return real_preadv(fd, [sub], offset)
+                finally:
+                    sub.release()
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(os, "preadv", _partial_preadv)
+                got_p = store.get_snapshot(k_ex)
+            assert got_p is not None and partial_calls >= (3 * stage_sz) // 4096
+            _assert_mx_bit_exact(got_p, exact_arr, "partial_preadv")
 
         # 2. All-empty / zero-byte snapshot (section_len == 0)
         assert store.put_snapshot(
@@ -490,11 +581,22 @@ def test_persistent_pool_stage_reuse_concurrency_and_lifecycle_close_cpu(tmp_pat
     for r in results:
         assert r is not None
         _assert_mx_bit_exact(r, big, "concurrent")
-    assert len(store._io_pool_state.idle) <= store._io_pool_state.max_idle
+    assert store._io_pool_state.max_idle == 1
+    assert len(store._io_pool_state.idle) <= 1
+
+    # clear() drains idle staging slots without marking the store closed.
+    store.clear()
+    assert not store.closed and len(store._io_pool_state.idle) == 0
+    assert store.put_snapshot(
+        chain_key=k_bg, first_chunk_key=k_bg, depth=4, chunk_tokens=256, tokens=rows_bg[0], snapshot=big
+    )
+    assert store.get_snapshot(k_bg) is not None
+    assert len(store._io_pool_state.idle) == 1
 
     # close() closes mmaps, joins worker threads, and is idempotent.
-    stage_ref = slot0.stage
-    stage2_ref = slot0.stage2
+    cur_slot = store._io_pool_state.idle[0]
+    stage_ref = cur_slot.stage
+    stage2_ref = cur_slot.stage2
     store.close()
     assert store.closed
     assert stage_ref is not None and stage_ref.closed
@@ -502,6 +604,79 @@ def test_persistent_pool_stage_reuse_concurrency_and_lifecycle_close_cpu(tmp_pat
     assert len(store._io_pool_state.idle) == 0
     assert {t.ident for t in _pfxd_threads()} == baseline_threads
     store.close()
+
+    # Concurrent get() + close(): in-flight read completes cleanly, and its slot is closed on release (0 leaked).
+    race_store = PrefixDiskStore(
+        tmp_path / "pool",
+        disk_byte_budget=64 << 20,
+        min_disk_tokens=1024,
+        pin_session=True,
+        io_chunk_bytes=stage_sz,
+    )
+    entered = threading.Event()
+    proceed = threading.Event()
+    orig_read = pd._DEFAULT_IO_BACKEND.read_aligned
+    out_holder: list[object] = []
+
+    def _gated_read(fd: int, buf: object, nbytes: int, file_off: int) -> int:
+        if file_off >= PAGE_ALIGN and not entered.is_set():
+            entered.set()
+            assert proceed.wait(timeout=5.0)
+        return orig_read(fd, buf, nbytes, file_off)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pd._DEFAULT_IO_BACKEND, "read_aligned", _gated_read)
+        t = threading.Thread(target=lambda: out_holder.append(race_store.get_snapshot(k_bg)))
+        t.start()
+        assert entered.wait(timeout=5.0)
+        race_store.close()
+        assert race_store.closed
+        proceed.set()
+        t.join(timeout=5.0)
+    assert not t.is_alive() and len(out_holder) == 1 and out_holder[0] is not None
+    _assert_mx_bit_exact(out_holder[0], big, "concurrent_close")  # type: ignore[arg-type]
+    assert len(race_store._io_pool_state.idle) == 0
+    assert {t.ident for t in _pfxd_threads()} == baseline_threads
+
+    # _reset_io_pools_after_fork replaces _FORK_HOOK_LOCK and clears idle slots without joining dead parent pools.
+    fork_store = PrefixDiskStore(
+        tmp_path / "pool",
+        disk_byte_budget=64 << 20,
+        min_disk_tokens=1024,
+        pin_session=True,
+        io_chunk_bytes=stage_sz,
+    )
+    assert fork_store.get_snapshot(k_bg) is not None
+    f_slot = fork_store._io_pool_state.idle[0]
+    real_io_pool = f_slot.io_pool
+    real_crc_pool = f_slot.crc_pool
+    f_stage = f_slot.stage
+    f_stage2 = f_slot.stage2
+    shutdown_called = False
+
+    class _NoJoinPool:
+        def shutdown(self, **_kw: object) -> None:
+            nonlocal shutdown_called
+            shutdown_called = True
+
+    f_slot.io_pool = _NoJoinPool()  # type: ignore[assignment]
+    f_slot.crc_pool = _NoJoinPool()  # type: ignore[assignment]
+    old_lock = pd._FORK_HOOK_LOCK
+    pd._fork_before_io_pools()
+    pd._fork_after_parent_io_pools()
+    pd._fork_before_io_pools()
+    pd._reset_io_pools_after_fork()
+    assert pd._FORK_HOOK_LOCK is not old_lock
+    assert pd._FORK_HOOK_LOCK.acquire(blocking=False)
+    pd._FORK_HOOK_LOCK.release()
+    assert not shutdown_called
+    assert len(fork_store._io_pool_state.idle) == 0
+    assert f_stage is not None and f_stage.closed and f_stage2 is not None and f_stage2.closed
+    if real_io_pool is not None:
+        real_io_pool.shutdown(wait=True)
+    if real_crc_pool is not None:
+        real_crc_pool.shutdown(wait=True)
+    fork_store.close()
 
     # Read after close uses an ephemeral slot and leaves zero idle slots or leaked threads.
     got_after = store.get_snapshot(k_bg)
@@ -526,138 +701,193 @@ def test_persistent_pool_stage_reuse_concurrency_and_lifecycle_close_cpu(tmp_pat
     assert {t.ident for t in _pfxd_threads()} == baseline_threads
 
 
-def test_zerocopy_bridge_mock_and_fallbacks_and_cpu_only_isolation_cpu(
+def test_cpu_stream_direct_alloc_alignment_and_fallbacks_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify optional `allocator::Data` bridge mock, direct-read address match, fallbacks, and CPU-only guard."""
+    """Verify `mx.zeros(..., stream=mx.cpu)` 16 KiB alignment, zero-copy view, stats, and unaligned/readonly/stride-0 fallbacks."""
+    prev_dev = mx.default_device()
     mx.set_default_device(mx.cpu)
-    stage_sz = 32 * 1024
-    rng = np.random.default_rng(88)
-    big = mx.array(rng.standard_normal((3 * stage_sz // 4 + 17,)).astype(np.float32))
-    k, rows = _make_key(60)
+    try:
+        stage_sz = 32 * 1024
+        rng = np.random.default_rng(88)
+        big = mx.array(rng.standard_normal((3 * stage_sz // 4 + 17,)).astype(np.float32))
+        k, rows = _make_key(60)
+        k_seg, rows_seg = _make_key(61)
+        k_tiny, rows_tiny = _make_key(62)
 
-    with PrefixDiskStore(
-        tmp_path / "zc",
-        disk_byte_budget=64 << 20,
-        min_disk_tokens=1024,
-        pin_session=True,
-        io_chunk_bytes=stage_sz,
-    ) as store:
-        assert store.put_snapshot(
-            chain_key=k, first_chunk_key=k, depth=4, chunk_tokens=256, tokens=rows[0], snapshot=big
-        )
+        with PrefixDiskStore(
+            tmp_path / "zc",
+            disk_byte_budget=64 << 20,
+            min_disk_tokens=1024,
+            pin_session=True,
+            io_chunk_bytes=stage_sz,
+        ) as store:
+            assert store.put_snapshot(
+                chain_key=k, first_chunk_key=k, depth=4, chunk_tokens=256, tokens=rows[0], snapshot=big
+            )
+            assert store.put(
+                chain_key=k_seg,
+                first_chunk_key=chain_key(ROOT_KEY, rows_seg[0]),
+                start_depth=1,
+                end_depth=4,
+                chunk_tokens=256,
+                tokens=rows_seg,
+                chunks=[big, (), (), ()],
+            )
+            # Tiny 128-byte raw mx blob straddling the stage_sz boundary (want_direct=False -> no 16 KiB rounding).
+            pad_blob = mx.zeros((stage_sz - 64,), dtype=mx.uint8)
+            tiny_straddle = mx.array(rng.integers(0, 256, size=(128,), dtype=np.uint8))
+            assert store.put_snapshot(
+                chain_key=k_tiny,
+                first_chunk_key=k_tiny,
+                depth=4,
+                chunk_tokens=256,
+                tokens=rows_tiny[0],
+                snapshot=(pad_blob, tiny_straddle),
+            )
 
-        # 1. FAST_SILICON_CPU_ONLY=1 disables bridge immediately without probing Metal or compiling.
-        monkeypatch.setenv("FAST_SILICON_CPU_ONLY", "1")
-        reset_zerocopy_bridge_cache()
-        b_none, reason = pd._load_zerocopy_bridge()
-        assert b_none is None and "disabled" in reason
+            monkeypatch.delenv("FAST_SILICON_PREFIX_DISK_ZEROCOPY", raising=False)
+            alloc_spans: list[tuple[int, int]] = []
+            zeros_calls: list[tuple[object, object]] = []
+            real_zeros = mx.zeros
 
-        # 2. Mock bridge: verify 16 KiB-aligned alloc, direct read into exact backing range, and zero-copy returned view.
-        monkeypatch.delenv("FAST_SILICON_CPU_ONLY", raising=False)
-        monkeypatch.delenv("FAST_SILICON_PREFIX_DISK_ZEROCOPY", raising=False)
-        alloc_spans: list[tuple[int, int]] = []
-
-        class _MockBridge:
-            def alloc_shared_u8(self, aligned_nbytes: int) -> mx.array:
-                assert aligned_nbytes % PAGE_ALIGN == 0
-                arr = mx.empty((aligned_nbytes,), dtype=mx.uint8)
-                mx.eval(arr)  # guard: allow-eval
-                mv = memoryview(arr)
-                try:
-                    c_b = ctypes.c_char.from_buffer(mv)
-                    base = ctypes.addressof(c_b)
-                    del c_b
-                    assert base % PAGE_ALIGN == 0
-                    alloc_spans.append((base, base + aligned_nbytes))
-                finally:
-                    mv.release()
+            def _spy_zeros(shape: object, *args: object, **kwargs: object) -> mx.array:
+                zeros_calls.append((shape, kwargs.get("stream")))
+                arr = real_zeros(shape, *args, **kwargs)  # type: ignore[arg-type]
+                if kwargs.get("stream") == mx.cpu and kwargs.get("dtype") == mx.uint8:
+                    mx.eval(arr)  # guard: allow-eval
+                    mv = memoryview(arr)
+                    try:
+                        c_b = ctypes.c_char.from_buffer(mv)
+                        base = ctypes.addressof(c_b)
+                        del c_b
+                        alloc_spans.append((base, base + int(arr.nbytes)))
+                    finally:
+                        mv.release()
                 return arr
 
-        direct_hits = 0
-        orig_read = pd._DEFAULT_IO_BACKEND.read_aligned
+            direct_hits = 0
+            orig_read = pd._DEFAULT_IO_BACKEND.read_aligned
 
-        def _spy_read(fd: int, buf: object, nbytes: int, file_off: int) -> int:
-            nonlocal direct_hits
-            if isinstance(buf, memoryview):
-                c_b = ctypes.c_char.from_buffer(buf)
-                ptr = ctypes.addressof(c_b)
-                del c_b
-                assert ptr % PAGE_ALIGN == 0
-                if any(lo <= ptr < hi for lo, hi in alloc_spans):
-                    direct_hits += 1
-            return orig_read(fd, buf, nbytes, file_off)
+            def _spy_read(fd: int, buf: object, nbytes: int, file_off: int) -> int:
+                nonlocal direct_hits
+                if isinstance(buf, memoryview):
+                    c_b = ctypes.c_char.from_buffer(buf)
+                    ptr = ctypes.addressof(c_b)
+                    del c_b
+                    assert ptr % PAGE_ALIGN == 0
+                    if any(lo <= ptr < hi for lo, hi in alloc_spans):
+                        direct_hits += 1
+                return orig_read(fd, buf, nbytes, file_off)
 
-        monkeypatch.setattr(pd, "_load_zerocopy_bridge", lambda: (_MockBridge(), "mock"))
-        monkeypatch.setattr(pd._DEFAULT_IO_BACKEND, "read_aligned", _spy_read)
-        got = store.get_snapshot(k)
-        assert got is not None
-        assert len(alloc_spans) == 1
-        assert direct_hits >= 2
-        assert store.zerocopy_allocs == 1
-        assert store.spanning_direct_windows >= 2
-        _assert_mx_bit_exact(got, big, "mock_bridge")
+            monkeypatch.setattr(mx, "zeros", _spy_zeros)
+            monkeypatch.setattr(pd._DEFAULT_IO_BACKEND, "read_aligned", _spy_read)
 
-        # Returned array must share the exact backing buffer address (zero copy).
-        got_u8 = got.reshape(-1).view(mx.uint8)
-        mx.eval(got_u8)  # guard: allow-eval
-        gmv = memoryview(got_u8)
-        try:
-            c_g = ctypes.c_char.from_buffer(gmv)
-            gptr = ctypes.addressof(c_g)
-            del c_g
-            assert alloc_spans[0][0] <= gptr < alloc_spans[0][1]
-        finally:
-            gmv.release()
+            # 1a. offset == 0 (`.pfxs`): stream=mx.cpu, 16 KiB-aligned, zero-copy returned view.
+            got = store.get_snapshot(k)
+            assert got is not None
+            assert len(alloc_spans) == 1
+            assert zeros_calls[0][1] == mx.cpu
+            assert (alloc_spans[0][0] % PAGE_ALIGN) == 0
+            assert ((alloc_spans[0][1] - alloc_spans[0][0]) % PAGE_ALIGN) == 0
+            assert direct_hits >= 2
+            _assert_mx_bit_exact(got, big, "cpu_stream_offset0")
+            got_u8 = got.reshape(-1).view(mx.uint8)
+            mx.eval(got_u8)  # guard: allow-eval
+            gmv = memoryview(got_u8)
+            try:
+                c_g = ctypes.c_char.from_buffer(gmv)
+                gptr = ctypes.addressof(c_g)
+                del c_g
+                assert alloc_spans[0][0] <= gptr < alloc_spans[0][1]
+            finally:
+                gmv.release()
 
-        # 2b. Non-zero lead_pad (.pfxd chunk follows tok_arr, so sp.offset % PAGE_ALIGN != 0) still direct-reads
-        # into 16 KiB-aligned slices of the bridge buffer and returns a zero-copy view inside [lo, hi).
-        k_seg, rows_seg = _make_key(61)
-        assert store.put(
-            chain_key=k_seg,
-            first_chunk_key=chain_key(ROOT_KEY, rows_seg[0]),
-            start_depth=1,
-            end_depth=4,
-            chunk_tokens=256,
-            tokens=rows_seg,
-            chunks=[big, (), (), ()],
-        )
-        prev_hits = direct_hits
-        seg = store.get(k_seg)
-        assert seg is not None and len(alloc_spans) == 2 and direct_hits > prev_hits
-        seg_u8 = seg.chunks[0].reshape(-1).view(mx.uint8)
-        mx.eval(seg_u8)  # guard: allow-eval
-        smv = memoryview(seg_u8)
-        try:
-            c_s = ctypes.c_char.from_buffer(smv)
-            sptr = ctypes.addressof(c_s)
-            del c_s
-            assert alloc_spans[1][0] < sptr < alloc_spans[1][1]
-        finally:
-            smv.release()
-        _assert_mx_bit_exact(seg.chunks[0], big, "mock_bridge_lead_pad")
+            # 1b. Non-zero lead_pad (`.pfxd` chunk follows tok_arr): 16 KiB-aligned slices & zero-copy view inside (lo, hi).
+            prev_hits = direct_hits
+            seg = store.get(k_seg)
+            assert seg is not None and len(alloc_spans) == 2 and direct_hits > prev_hits
+            seg_u8 = seg.chunks[0].reshape(-1).view(mx.uint8)
+            mx.eval(seg_u8)  # guard: allow-eval
+            smv = memoryview(seg_u8)
+            try:
+                c_s = ctypes.c_char.from_buffer(smv)
+                sptr = ctypes.addressof(c_s)
+                del c_s
+                assert alloc_spans[1][0] < sptr < alloc_spans[1][1]
+            finally:
+                smv.release()
+            _assert_mx_bit_exact(seg.chunks[0], big, "cpu_stream_lead_pad")
 
-        # 3. Failing bridge falls back cleanly to single-allocation writable mx.array with 0.0 ULP parity.
-        class _FailBridge:
-            def alloc_shared_u8(self, aligned_nbytes: int) -> mx.array:
-                raise RuntimeError("synthetic Metal allocation failure")
+            # stats() exposes Arm A counters matching store attributes.
+            st = store.stats()
+            assert st["zerocopy_allocs"] == store.zerocopy_allocs == 2
+            assert st["spanning_mx_blobs"] == store.spanning_mx_blobs == 2
+            assert st["spanning_direct_windows"] == store.spanning_direct_windows >= 4
 
-        monkeypatch.setattr(pd._DEFAULT_IO_BACKEND, "read_aligned", orig_read)
-        monkeypatch.setattr(pd, "_load_zerocopy_bridge", lambda: (_FailBridge(), "fail"))
-        got_fb = store.get_snapshot(k)
-        assert got_fb is not None
-        assert store.zerocopy_allocs == 2  # unchanged
-        _assert_mx_bit_exact(got_fb, big, "fail_bridge_fallback")
+            # 1c. Tiny boundary-straddling blob (want_direct=False) is NOT rounded up to PAGE_ALIGN.
+            zeros_calls.clear()
+            got_tiny = store.get_snapshot(k_tiny)
+            assert got_tiny is not None
+            assert zeros_calls == [((128,), mx.cpu)]
+            _assert_mx_bit_exact(got_tiny[1], tiny_straddle, "tiny_straddle")
 
-        # 4. Absent bridge falls back cleanly with 0.0 ULP parity.
-        monkeypatch.setattr(pd, "_load_zerocopy_bridge", lambda: (None, "absent"))
-        got_ab = store.get_snapshot(k)
-        assert got_ab is not None
-        assert store.zerocopy_allocs == 2
-        _assert_mx_bit_exact(got_ab, big, "absent_bridge_fallback")
+            monkeypatch.setattr(mx, "zeros", real_zeros)
+            monkeypatch.setattr(pd._DEFAULT_IO_BACKEND, "read_aligned", orig_read)
 
-        # 5. Readonly writable-view fallback still succeeds cleanly (uses bytearray fallback).
-        monkeypatch.setattr(pd, "_alloc_destination_mx_u8", lambda _n, allow_bridge=False: None)
-        got_ro = store.get_snapshot(k)
-        assert got_ro is not None
-        _assert_mx_bit_exact(got_ro, big, "readonly_fallback")
+            # 2. FAST_SILICON_PREFIX_DISK_ZEROCOPY=0 disables direct preadv for paired ABBA comparison.
+            monkeypatch.setenv("FAST_SILICON_PREFIX_DISK_ZEROCOPY", "0")
+            prev_dw = store.spanning_direct_windows
+            prev_zc = store.zerocopy_allocs
+            got_off = store.get_snapshot(k)
+            assert got_off is not None
+            assert store.spanning_direct_windows == prev_dw and store.zerocopy_allocs == prev_zc
+            _assert_mx_bit_exact(got_off, big, "direct_disabled_abba")
+            monkeypatch.delenv("FAST_SILICON_PREFIX_DISK_ZEROCOPY", raising=False)
+
+            # 3. Unaligned allocation falls back cleanly to staged copy with 0.0 ULP parity.
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(pd, "_buffer_is_page_aligned", lambda _mv: False)
+                got_ua = store.get_snapshot(k)
+            assert got_ua is not None
+            assert store.spanning_direct_windows == prev_dw and store.zerocopy_allocs == prev_zc
+            _assert_mx_bit_exact(got_ua, big, "unaligned_fallback")
+
+            # 4. Readonly memoryview fallback: returns None and direct_fallback_idxs prevents retry on the same blob.
+            ro_calls = 0
+
+            def _readonly_alloc(_n: int) -> None:
+                nonlocal ro_calls
+                ro_calls += 1
+                return None
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(pd, "_alloc_destination_mx_u8", _readonly_alloc)
+                got_ro = store.get(k_seg)
+            assert got_ro is not None and ro_calls == 1
+            _assert_mx_bit_exact(got_ro.chunks[0], big, "readonly_fallback_no_retry")
+
+            # 5. `_alloc_destination_mx_u8` rejects readonly, non-contiguous, and stride-0 memoryviews and releases them.
+            for ro, contig, strides in (
+                (True, True, (1,)),
+                (False, False, (1,)),
+                (False, True, (0,)),
+            ):
+                released = False
+
+                class _BadView:
+                    readonly = ro
+                    c_contiguous = contig
+                    nbytes = 64
+                    def __init__(self, st_t: tuple[int, ...]) -> None:
+                        self.strides = st_t
+                    def release(self) -> None:
+                        nonlocal released
+                        released = True
+
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(pd, "memoryview", lambda _a, s=strides: _BadView(s), raising=False)
+                    assert pd._alloc_destination_mx_u8(64) is None
+                assert released
+    finally:
+        mx.set_default_device(prev_dev)
