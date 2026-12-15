@@ -330,7 +330,11 @@ def _validate_qsa_attach_shared_prefix(entry: BatchQSAKVCache, snapshot: Any) ->
         raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
     if any(o > p for o, p in zip(entry.offsets, entry.left_padding)):
         raise ValueError("Cannot attach shared prefix after local suffix tokens were appended")
-    if entry._drop_pooled_bf16 and int(entry.pooled_keys.shape[1]) == 0:
+    if (
+        entry._drop_pooled_bf16
+        and int(entry.pooled_keys.shape[1]) == 0
+        and not entry._transient_bf16_prefill
+    ):
         raise ValueError(
             "Cannot attach shared prefix onto a 32B QSA cache without materialized BF16 pooled_keys"
         )
@@ -2222,8 +2226,31 @@ class Qwen4MTPModule(nn.Module):
         ]
         self.hyper_connection_mixer = _mixer(config, use_combine=False)
 
-    def make_cache(self, capacity, batch_size=1, dtype=mx.bfloat16):
-        return _qsa_cache(self.config, batch_size, capacity, dtype)
+    def make_cache(
+        self,
+        capacity,
+        batch_size=1,
+        dtype=mx.bfloat16,
+        *,
+        kv_mode: str = "bf16",
+        indexer_mode: str = "bf16",
+        indexer_jensen_beta: float | None = None,
+        indexer_seed: int | None = None,
+        indexer_transient_bf16_prefill: bool = False,
+    ):
+        is_bf16_idx = indexer_mode == "bf16"
+        return _qsa_cache(
+            self.config,
+            batch_size,
+            capacity,
+            dtype,
+            kv_mode,
+            indexer_mode=indexer_mode,
+            indexer_jensen_beta=None if is_bf16_idx else indexer_jensen_beta,
+            layer_idx=int(self.config.num_hidden_layers),
+            indexer_seed=None if is_bf16_idx else indexer_seed,
+            transient_bf16_prefill=False if is_bf16_idx else bool(indexer_transient_bf16_prefill),
+        )
 
     def pack(self, *, release_sources=False):
         for layer in self.layers:
