@@ -84,6 +84,9 @@ DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M: int = 16
 DEFAULT_XORT3_ALPHA_GRID_1A: tuple[float, ...] = (0.80,)
 DEFAULT_XORT3_ALPHA_GRID_2A: tuple[float, ...] = (0.72, 0.90)
 DEFAULT_XORT3_LDLQ_DAMP_FRAC: float = 0.05
+VALID_LDLQ_DIRECTIONS: tuple[str, ...] = ("bwd", "fwd", "auto")
+DEFAULT_XORT3_LDLQ_DIRECTION: str = "bwd"
+_VALID_XORT3_META_LDLQ_DIRECTIONS: tuple[str, ...] = (*VALID_LDLQ_DIRECTIONS, "mixed", "none")
 DEFAULT_XORT3_DEAD_FLOOR_FRAC: float = 0.10  # fs-ficg: prevents Viterbi dead-channel garbage-dump
 XORT3_DEAD_CHANNEL_EPS: float = 1e-12
 
@@ -199,11 +202,21 @@ class Xort3QuantStats:
     damp_frac: float
     elapsed_s: float
     total_weights: int
+    ldlq_direction: str = "none"
+    ldlq_fwd_frac: float = 0.0
 
 
 # ---------------------------------------------------------------------------
 # 2. Fail-Closed Validation & ABI Metadata Helpers (Zero MLX Import!)
 # ---------------------------------------------------------------------------
+
+
+def _validate_ldlq_direction(direction: Any) -> str:
+    if not isinstance(direction, str) or direction not in VALID_LDLQ_DIRECTIONS:
+        raise ValueError(
+            f"ldlq_direction must be one of {VALID_LDLQ_DIRECTIONS}, got {direction!r}"
+        )
+    return direction
 
 
 def _validate_positive_int(val: Any, name: str) -> int:
@@ -240,6 +253,7 @@ def xort3_g128_metadata(
     h_diag_weighted: bool = True,
     ldlq: bool = False,
     damp_frac: float = DEFAULT_XORT3_LDLQ_DAMP_FRAC,
+    ldlq_direction: str | None = None,
 ) -> dict[str, Any]:
     """Return versioned ``xort3_g128_v1`` ABI metadata for serialization and loader guards."""
     k_dim = _validate_positive_int(K, "K")
@@ -249,8 +263,16 @@ def xort3_g128_metadata(
     df = float(damp_frac)
     if not math.isfinite(df) or df < 0.0:
         raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac}")
+    if ldlq_direction is not None and (
+        not isinstance(ldlq_direction, str)
+        or ldlq_direction not in _VALID_XORT3_META_LDLQ_DIRECTIONS
+    ):
+        raise ValueError(
+            f"ldlq_direction must be one of {_VALID_XORT3_META_LDLQ_DIRECTIONS} or None, "
+            f"got {ldlq_direction!r}"
+        )
     n_g128 = (k_dim + XORT3_GROUP_SIZE - 1) // XORT3_GROUP_SIZE
-    return {
+    meta: dict[str, Any] = {
         "format_id": XORT3_G128_FORMAT_ID,
         "format_version": XORT3_G128_FORMAT_VERSION,
         "codec": XORT3_CODEC_TAG,
@@ -278,6 +300,9 @@ def xort3_g128_metadata(
         "damp_frac": df,
         "hadamard_transform": "none",
     }
+    if ldlq_direction is not None:
+        meta["ldlq_direction"] = ldlq_direction
+    return meta
 
 
 def validate_xort3_g128_tensors(
@@ -2038,14 +2063,34 @@ def _quantize_xort3_blocks(
     return best_rec_np, best_cod_np, best_bnd_np, best_sc_np
 
 
-def _cholesky_damped_f64(H_in: np.ndarray, *, damp_frac: float) -> tuple[np.ndarray, np.ndarray]:
-    """Symmetrize, decouple dead channels, alive-only ridge-damp, and factor ``H = Lc Lc^T``.
+def _reverse_cholesky_f64(H_d: np.ndarray) -> np.ndarray:
+    """Compute lower-triangular ``L_rev`` satisfying ``H_d = L_rev^T L_rev`` in a single pass."""
+    H = np.asarray(H_d, dtype=np.float64)
+    if H.ndim != 2 or H.shape[0] != H.shape[1]:
+        raise ValueError(f"Expected square 2D Hessian (K, K), got shape {H.shape}")
+    if H.shape[0] == 0:
+        return np.empty((0, 0), dtype=np.float64)
+    C = np.linalg.cholesky(np.ascontiguousarray(H[::-1, ::-1]))
+    return np.ascontiguousarray(C.T[::-1, ::-1])
+
+
+def _damp_hessian_f64(
+    H_in: np.ndarray,
+    *,
+    damp_frac: float,
+    reverse: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Symmetrize, decouple dead channels, alive-only ridge-damp, and factor ``H_d``.
 
     Dead channels (``diag(H) <= 1e-12``, ``fs-ficg`` Part C) are excluded from ``mean_d`` so they
     cannot dilute damping, decoupled from active rows/cols (zero off-diagonals) so LDLQ error
     feedback never dumps into them, and assigned ``diag[dead] = mean_alive`` prior to damping.
     All-dead Hessians return the exact isotropic identity factor. All damping floors and spectral
     jitter retries are strictly scale-relative (no fixed ``1e-6`` or ``1.0`` floor).
+
+    Returns ``(H_d, factor, h_diag_eff)`` where ``factor`` is lower-triangular ``Lc_bwd``
+    (``H_d = Lc_bwd Lc_bwd^T``) when ``reverse=False`` or lower-triangular ``L_rev``
+    (``H_d = L_rev^T L_rev``) when ``reverse=True``.
     """
     df = float(damp_frac)
     if not math.isfinite(df) or df < 0.0:
@@ -2057,89 +2102,272 @@ def _cholesky_damped_f64(H_in: np.ndarray, *, damp_frac: float) -> tuple[np.ndar
         raise ValueError("Hessian H must contain only finite values")
     k_dim = int(H.shape[0])
     if k_dim == 0:
-        return np.empty((0, 0), dtype=np.float64), np.empty((0,), dtype=np.float64)
-    H = 0.5 * (H + H.T)
-    diag = np.diag(H)
+        return (
+            np.empty((0, 0), dtype=np.float64),
+            np.empty((0, 0), dtype=np.float64),
+            np.empty((0,), dtype=np.float64),
+        )
+    H_d = 0.5 * (H + H.T)  # freshly allocated; never mutates H_in
+    diag = np.diag(H_d)
     alive = diag > XORT3_DEAD_CHANNEL_EPS
     if not bool(np.any(alive)):
-        return np.eye(k_dim, dtype=np.float64), np.ones((k_dim,), dtype=np.float64)
+        return (
+            np.eye(k_dim, dtype=np.float64),
+            np.eye(k_dim, dtype=np.float64),
+            np.ones((k_dim,), dtype=np.float64),
+        )
     mean_d = float(np.mean(diag[alive]))
     dead = ~alive
     if bool(np.any(dead)):
-        H[dead, :] = 0.0
-        H[:, dead] = 0.0
-        H[dead, dead] = mean_d
+        H_d[dead, :] = 0.0
+        H_d[:, dead] = 0.0
+        H_d[dead, dead] = mean_d
     damp = max(df * mean_d, 1e-12 * mean_d, 1e-300)
-    H_d = H.copy()
     H_d[np.diag_indices(k_dim)] += damp
+
+    def _factor(mat: np.ndarray) -> np.ndarray:
+        return _reverse_cholesky_f64(mat) if reverse else np.linalg.cholesky(mat)
+
     try:
-        Lc = np.linalg.cholesky(H_d)
+        factor = _factor(H_d)
     except np.linalg.LinAlgError:
         H_d[np.diag_indices(k_dim)] += 4.0 * damp
         try:
-            Lc = np.linalg.cholesky(H_d)
+            factor = _factor(H_d)
         except np.linalg.LinAlgError:
             eig_min = float(np.min(np.linalg.eigvalsh(H_d)))
             scale_ref = max(abs(eig_min), float(np.max(np.abs(np.diag(H_d)))), mean_d, 1e-300)
             shift = max(-eig_min, 0.0) + max(damp, 1e-6 * scale_ref)
-            Lc_ok: np.ndarray | None = None
+            factor_ok: np.ndarray | None = None
             for _ in range(8):
                 H_try = H_d.copy()
                 H_try[np.diag_indices(k_dim)] += shift
                 try:
-                    Lc_ok = np.linalg.cholesky(H_try)
+                    factor_ok = _factor(H_try)
                     H_d = H_try
                     break
                 except np.linalg.LinAlgError:
                     shift *= 2.0
-            if Lc_ok is None:
+            if factor_ok is None:
                 raise np.linalg.LinAlgError(
                     "Failed to Cholesky-factor damped Hessian after bounded jitter retries"
                 )
-            Lc = Lc_ok
-    return Lc, np.maximum(np.diag(H_d), 0.0)
+            factor = factor_ok
+    return H_d, factor, np.maximum(np.diag(H_d), 0.0)
+
+
+def _cholesky_damped_f64(H_in: np.ndarray, *, damp_frac: float) -> tuple[np.ndarray, np.ndarray]:
+    """Symmetrize, decouple dead channels, alive-only ridge-damp, and factor ``H = Lc Lc^T``."""
+    _, Lc, h_diag_eff = _damp_hessian_f64(H_in, damp_frac=damp_frac)
+    return Lc, h_diag_eff
+
+
+def _prepare_ldlq_factors_f64(
+    H_in: np.ndarray,
+    *,
+    damp_frac: float,
+    direction: str,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Compute only the Cholesky factor(s) required for ``direction`` (``bwd``/``fwd``/``auto``)."""
+    eff_dir = _validate_ldlq_direction(direction)
+    if eff_dir == "bwd":
+        _, lc_bwd, h_diag_eff = _damp_hessian_f64(H_in, damp_frac=damp_frac)
+        return lc_bwd, None, h_diag_eff
+    if eff_dir == "fwd":
+        _, l_rev, h_diag_eff = _damp_hessian_f64(H_in, damp_frac=damp_frac, reverse=True)
+        return None, l_rev, h_diag_eff
+    h_d, lc_bwd, h_diag_eff = _damp_hessian_f64(H_in, damp_frac=damp_frac)
+    try:
+        l_rev = _reverse_cholesky_f64(h_d)
+    except np.linalg.LinAlgError:
+        k_dim = int(h_d.shape[0])
+        scale_ref = max(float(np.max(np.abs(np.diag(h_d)))), 1e-300)
+        shift = 1e-12 * scale_ref
+        l_rev_ok: np.ndarray | None = None
+        for _ in range(8):
+            h_d[np.diag_indices(k_dim)] += shift
+            try:
+                l_rev_ok = _reverse_cholesky_f64(h_d)
+                lc_bwd = np.linalg.cholesky(h_d)
+                h_diag_eff = np.maximum(np.diag(h_d), 0.0)
+                break
+            except np.linalg.LinAlgError:
+                shift *= 10.0
+        if l_rev_ok is None:
+            raise np.linalg.LinAlgError(
+                "Failed to reverse-Cholesky-factor damped Hessian after bounded jitter retries"
+            )
+        l_rev = l_rev_ok
+    return lc_bwd, l_rev, h_diag_eff
+
+
+def select_ldlq_direction_f64(
+    w_2d: np.ndarray,
+    Lc_bwd: np.ndarray,
+    L_rev: np.ndarray,
+    block_size: int = XORT3_GROUP_SIZE,
+) -> tuple[str, float, float]:
+    """Select 0-byte 2-way ``min(J_fwd, J_bwd)`` Block-LDLQ direction in FP64.
+
+    Computes ``J_dir = sum_b tr(S_b^dir) * mean_{j in b}(mean_i(W[i, j]^2))`` using explicit
+    ``s0:s1`` slicing (supporting non-multiple ``K % block_size != 0`` tails). Ties break
+    deterministically to ``"bwd"`` (``"fwd" if j_fwd < j_bwd else "bwd"``).
+
+    Returns ``(direction, j_fwd, j_bwd)``.
+    """
+    bs = _validate_positive_int(block_size, "block_size")
+    w_arr = np.asarray(w_2d)
+    if w_arr.ndim != 2:
+        raise ValueError(f"Expected 2D weight matrix (N, K), got shape {w_arr.shape}")
+    n_rows, k_dim = int(w_arr.shape[0]), int(w_arr.shape[1])
+    lc = np.asarray(Lc_bwd, dtype=np.float64)
+    lr = np.asarray(L_rev, dtype=np.float64)
+    if lc.shape != (k_dim, k_dim):
+        raise ValueError(f"Expected Lc_bwd shape {(k_dim, k_dim)}, got {lc.shape}")
+    if lr.shape != (k_dim, k_dim):
+        raise ValueError(f"Expected L_rev shape {(k_dim, k_dim)}, got {lr.shape}")
+    if n_rows == 0 or k_dim == 0:
+        return "bwd", 0.0, 0.0
+
+    # Chunk rows in FP64 so large (N, K) projections avoid an extra full-matrix copy.
+    col_sum_sq = np.zeros((k_dim,), dtype=np.float64)
+    row_chunk = 1024
+    for r0 in range(0, n_rows, row_chunk):
+        blk = np.asarray(w_arr[r0 : min(r0 + row_chunk, n_rows)], dtype=np.float64)
+        col_sum_sq += np.sum(blk * blk, axis=0)
+    col_var = col_sum_sq / float(n_rows)
+    if not bool(np.all(np.isfinite(col_var))):
+        raise ValueError("Weight matrix must contain only finite values")
+
+    j_bwd = 0.0
+    j_fwd = 0.0
+    for s0 in range(0, k_dim, bs):
+        s1 = min(s0 + bs, k_dim)
+        blk_var = float(np.mean(col_var[s0:s1]))
+        lc_b = lc[s0:s1, s0:s1]
+        lr_b = lr[s0:s1, s0:s1]
+        # sum(diag(L_bb L_bb^T)) == sum(L_bb^2) == sum(diag(L_rev_bb^T L_rev_bb)) == sum(L_rev_bb^2).
+        j_bwd += float(np.sum(lc_b * lc_b)) * blk_var
+        j_fwd += float(np.sum(lr_b * lr_b)) * blk_var
+    if not (math.isfinite(j_bwd) and math.isfinite(j_fwd)):
+        raise ValueError("Cholesky factors must contain only finite values")
+    return ("fwd" if j_fwd < j_bwd else "bwd"), j_fwd, j_bwd
+
+
+def _select_ldlq_factor_f64(
+    w_2d: np.ndarray,
+    lc_bwd: np.ndarray | None,
+    l_rev: np.ndarray | None,
+    *,
+    direction: str,
+    block_size: int = XORT3_GROUP_SIZE,
+) -> tuple[str, np.ndarray]:
+    eff_dir = _validate_ldlq_direction(direction)
+    if eff_dir == "bwd":
+        if lc_bwd is None:
+            raise ValueError("Backward Cholesky factor Lc_bwd is required for ldlq_direction='bwd'")
+        return "bwd", lc_bwd
+    if eff_dir == "fwd":
+        if l_rev is None:
+            raise ValueError("Reverse Cholesky factor L_rev is required for ldlq_direction='fwd'")
+        return "fwd", l_rev
+    if lc_bwd is None or l_rev is None:
+        raise ValueError(
+            "Both Lc_bwd and L_rev Cholesky factors are required for ldlq_direction='auto'"
+        )
+    chosen, _, _ = select_ldlq_direction_f64(w_2d, lc_bwd, l_rev, block_size)
+    return chosen, (l_rev if chosen == "fwd" else lc_bwd)
+
+
+def _ldlq_block_target_and_diag_f64(
+    W: np.ndarray,
+    W_rec: np.ndarray,
+    factor: np.ndarray,
+    s0: int,
+    s1: int,
+    *,
+    is_fwd: bool,
+    has_prev: bool,
+    compute_diag: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Compute compensated target block and optional exact Schur-complement diagonal."""
+    Lbb = factor[s0:s1, s0:s1]
+    if is_fwd:
+        h_eff_diag = np.sum(Lbb * Lbb, axis=0) if compute_diag else None
+        if has_prev:
+            err_prev = W[:, :s0] - W_rec[:, :s0]
+            rhs = err_prev @ factor[s0:s1, :s0].T
+            delta = np.linalg.solve(Lbb, rhs.T).T
+            return W[:, s0:s1] + delta, h_eff_diag
+        return W[:, s0:s1], h_eff_diag
+    # Exact block-diagonal Hessian diag(D_b) = diag(L_jj L_jj^T) = sum(L_jj^2, axis=1).
+    # NEVER use blind column 1/d_i^2 weighting.
+    h_eff_diag = np.sum(Lbb * Lbb, axis=1) if compute_diag else None
+    if has_prev:
+        err_hi = W[:, s1:] - W_rec[:, s1:]
+        rhs = err_hi @ factor[s1:, s0:s1]
+        delta = np.linalg.solve(Lbb.T, rhs.T).T
+        return W[:, s0:s1] + delta, h_eff_diag
+    return W[:, s0:s1], h_eff_diag
 
 
 def _block_ldlq_128_encode_2d(
     mx: Any,
     w_2d_f32: np.ndarray,
-    H_2d: np.ndarray,
+    H_2d: np.ndarray | None,
     *,
     damp_frac: float,
     eff_alphas: tuple[float, ...],
     normalize_omega: bool,
     chunk_blocks: int,
     use_gpu: bool,
+    ldlq_direction: str = DEFAULT_XORT3_LDLQ_DIRECTION,
+    precomputed_factors: tuple[np.ndarray | None, np.ndarray | None, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run Block-LDLQ(128) Cholesky error feedback on 2D ``(N, K)`` -> ``(codes, bnd, sc, w_rec, h_diag_eff)``."""
+    eff_dir = _validate_ldlq_direction(ldlq_direction)
     W = np.asarray(w_2d_f32, dtype=np.float64)
     n_rows, k_dim = W.shape
     n_g128 = (k_dim + XORT3_GROUP_SIZE - 1) // XORT3_GROUP_SIZE
 
-    Lc, h_diag_eff = _cholesky_damped_f64(H_2d, damp_frac=damp_frac)
+    if precomputed_factors is None:
+        if H_2d is None:
+            raise ValueError("H_2d must be provided when precomputed_factors is None")
+        lc_bwd, l_rev, h_diag_eff = _prepare_ldlq_factors_f64(
+            H_2d, damp_frac=damp_frac, direction=eff_dir
+        )
+    else:
+        lc_bwd, l_rev, h_diag_eff = precomputed_factors
+        if lc_bwd is not None and lc_bwd.shape != (k_dim, k_dim):
+            raise ValueError(f"Expected Lc_bwd shape {(k_dim, k_dim)}, got {lc_bwd.shape}")
+        if l_rev is not None and l_rev.shape != (k_dim, k_dim):
+            raise ValueError(f"Expected L_rev shape {(k_dim, k_dim)}, got {l_rev.shape}")
+        if h_diag_eff.shape != (k_dim,):
+            raise ValueError(f"Expected h_diag_eff shape {(k_dim,)}, got {h_diag_eff.shape}")
+
+    chosen_dir, factor = _select_ldlq_factor_f64(
+        W, lc_bwd, l_rev, direction=eff_dir, block_size=XORT3_GROUP_SIZE
+    )
+    lc_bwd = None
+    l_rev = None
 
     codes_all = np.zeros((n_rows, n_g128, XORT3_GROUP_SIZE), dtype=np.uint8)
     bnd_all = np.zeros((n_rows, n_g128), dtype=np.uint32)
     sc_all = np.zeros((n_rows, n_g128), dtype=np.float16)
     W_rec = np.zeros((n_rows, k_dim), dtype=np.float64)
 
-    for jb in range(n_g128 - 1, -1, -1):
+    is_fwd = chosen_dir == "fwd"
+    block_iter = range(n_g128) if is_fwd else range(n_g128 - 1, -1, -1)
+    for jb in block_iter:
         s0 = jb * XORT3_GROUP_SIZE
         s1 = min((jb + 1) * XORT3_GROUP_SIZE, k_dim)
         blk_len = s1 - s0
+        has_prev = (jb > 0) if is_fwd else (jb < n_g128 - 1)
 
-        Ljj = Lc[s0:s1, s0:s1]
-        # Exact block-diagonal Hessian diag(D_b) = diag(L_jj L_jj^T) = sum(L_jj^2, axis=1).
-        # NEVER use blind column 1/d_i^2 weighting.
-        h_eff_diag = np.sum(Ljj * Ljj, axis=1)
-
-        if jb < n_g128 - 1:
-            err_hi = W[:, s1:] - W_rec[:, s1:]
-            rhs = err_hi @ Lc[s1:, s0:s1]
-            delta = np.linalg.solve(Ljj.T, rhs.T).T
-            tgt = W[:, s0:s1] + delta
-        else:
-            tgt = W[:, s0:s1]
+        tgt, h_eff_diag = _ldlq_block_target_and_diag_f64(
+            W, W_rec, factor, s0, s1, is_fwd=is_fwd, has_prev=has_prev, compute_diag=True
+        )
+        assert h_eff_diag is not None
 
         if blk_len == XORT3_GROUP_SIZE:
             tgt_pad = np.ascontiguousarray(tgt, dtype=np.float32)
@@ -2181,6 +2409,7 @@ def quantize_xort3_weights(
     chunk_blocks: int = 2048,
     return_stats: bool = False,
     dead_floor_frac: float = DEFAULT_XORT3_DEAD_FLOOR_FRAC,
+    ldlq_direction: str = DEFAULT_XORT3_LDLQ_DIRECTION,
 ) -> tuple[Any, Any] | tuple[Any, Any, Xort3QuantStats]:
     """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into ``3.250 bpw`` ``xort3_g128``.
 
@@ -2198,6 +2427,7 @@ def quantize_xort3_weights(
 
     if H is not None and h_diag is not None:
         raise ValueError("Pass at most one of H (Block-LDLQ) or h_diag (diagonal curvature)")
+    eff_ldlq_dir = _validate_ldlq_direction(ldlq_direction)
 
     df = float(damp_frac)
     if not math.isfinite(df) or df < 0.0:
@@ -2256,6 +2486,9 @@ def quantize_xort3_weights(
 
     use_gpu = _metal_active(mx)
 
+    stat_ldlq_dir = "none"
+    stat_ldlq_fwd_frac = 0.0
+
     if H is not None:
         H_np = (
             np.asarray(H.astype(mx.float32), dtype=np.float64)  # guard: allow-fp32
@@ -2265,24 +2498,42 @@ def quantize_xort3_weights(
         if w_np.ndim == 2:
             if H_np.shape != (k_dim, k_dim):
                 raise ValueError(f"Expected H shape {(k_dim, k_dim)} for 2D weight, got {H_np.shape}")
+            lc_bwd, l_rev, h_diag_pre = _prepare_ldlq_factors_f64(
+                H_np, damp_frac=df, direction=eff_ldlq_dir
+            )
+            del H_np
+            chosen_dir, factor = _select_ldlq_factor_f64(
+                w_np, lc_bwd, l_rev, direction=eff_ldlq_dir, block_size=XORT3_GROUP_SIZE
+            )
+            del lc_bwd, l_rev
+            pre = (None, factor, h_diag_pre) if chosen_dir == "fwd" else (factor, None, h_diag_pre)
+            del factor
             codes_all, bnd_all, sc_all, w_hat_2d, h_diag_stat = _block_ldlq_128_encode_2d(
                 mx,
                 w_np,
-                H_np,
+                None,
                 damp_frac=df,
                 eff_alphas=eff_alphas,
                 normalize_omega=normalize_omega,
                 chunk_blocks=eff_chunk,
                 use_gpu=use_gpu,
+                ldlq_direction=chosen_dir,
+                precomputed_factors=pre,
             )
+            del pre
             packed_np, meta_np = pack_xort3_g128_np(codes_all, bnd_all, sc_all)
             om_stat = np.broadcast_to(h_diag_stat[None, :], (n_rows, k_dim))
+            stat_ldlq_dir = chosen_dir
+            stat_ldlq_fwd_frac = 1.0 if chosen_dir == "fwd" else 0.0
         else:
             e_dim, n_dim = orig_prefix
             if H_np.shape == (k_dim, k_dim):
-                h_list = [H_np] * e_dim
+                # Hoist shared 2D Hessian factorization outside the expert loop; select direction per expert.
+                shared_factors: tuple[np.ndarray | None, np.ndarray | None, np.ndarray] | None = (
+                    _prepare_ldlq_factors_f64(H_np, damp_frac=df, direction=eff_ldlq_dir)
+                )
             elif H_np.shape == (e_dim, k_dim, k_dim):
-                h_list = [H_np[e] for e in range(e_dim)]
+                shared_factors = None
             else:
                 raise ValueError(
                     f"Expected H shape {(k_dim, k_dim)} or {(e_dim, k_dim, k_dim)} for 3D weight, got {H_np.shape}"
@@ -2292,25 +2543,51 @@ def quantize_xort3_weights(
             sc_e = np.empty((e_dim, n_dim, n_g128), dtype=np.float16)
             w_hat_parts: list[np.ndarray] = []
             om_stat_parts: list[np.ndarray] = []
+            n_fwd = 0
             for e in range(e_dim):
+                if shared_factors is not None:
+                    lc_e, lr_e, hd_pre = shared_factors
+                    chosen_e, factor_e = _select_ldlq_factor_f64(
+                        w_np[e], lc_e, lr_e, direction=eff_ldlq_dir, block_size=XORT3_GROUP_SIZE
+                    )
+                else:
+                    lc_e, lr_e, hd_pre = _prepare_ldlq_factors_f64(
+                        H_np[e], damp_frac=df, direction=eff_ldlq_dir
+                    )
+                    chosen_e, factor_e = _select_ldlq_factor_f64(
+                        w_np[e], lc_e, lr_e, direction=eff_ldlq_dir, block_size=XORT3_GROUP_SIZE
+                    )
+                del lc_e, lr_e
+                pre_e = (
+                    (None, factor_e, hd_pre) if chosen_e == "fwd" else (factor_e, None, hd_pre)
+                )
+                del factor_e
+                if chosen_e == "fwd":
+                    n_fwd += 1
                 c_e, b_e, s_e, wr_e, hd_e = _block_ldlq_128_encode_2d(
                     mx,
                     w_np[e],
-                    h_list[e],
+                    None,
                     damp_frac=df,
                     eff_alphas=eff_alphas,
                     normalize_omega=normalize_omega,
                     chunk_blocks=eff_chunk,
                     use_gpu=use_gpu,
+                    ldlq_direction=chosen_e,
+                    precomputed_factors=pre_e,
                 )
+                del pre_e
                 codes_e[e] = c_e
                 bnd_e[e] = b_e
                 sc_e[e] = s_e
                 w_hat_parts.append(wr_e)
                 om_stat_parts.append(np.broadcast_to(hd_e[None, :], (n_dim, k_dim)))
+            del shared_factors, H_np
             packed_np, meta_np = pack_xort3_g128_np(codes_e, bnd_e, sc_e)
             w_hat_2d = np.concatenate(w_hat_parts, axis=0)
             om_stat = np.concatenate(om_stat_parts, axis=0)
+            stat_ldlq_fwd_frac = float(n_fwd) / float(e_dim)
+            stat_ldlq_dir = "fwd" if n_fwd == e_dim else ("bwd" if n_fwd == 0 else "mixed")
     else:
         w_2d = w_np.reshape(n_rows, k_dim)
         if k_pad == k_dim:
@@ -2378,6 +2655,8 @@ def quantize_xort3_weights(
         damp_frac=df,
         elapsed_s=round(time.perf_counter() - t0, 4),
         total_weights=int(n_rows * k_dim),
+        ldlq_direction=stat_ldlq_dir,
+        ldlq_fwd_frac=stat_ldlq_fwd_frac,
     )
     return packed_mx, meta_mx, stats
 
@@ -2387,10 +2666,12 @@ __all__ = [
     "DEFAULT_XORT3_ALPHA_GRID_2A",
     "DEFAULT_XORT3_DEAD_FLOOR_FRAC",
     "DEFAULT_XORT3_LDLQ_DAMP_FRAC",
+    "DEFAULT_XORT3_LDLQ_DIRECTION",
     "DEFAULT_XORT3_PREFILL_DEQUANT_MIN_M",
     "PAL32_RMS",
     "PAL32_SORTED_FP5_WIDE11",
     "PAL32_SP",
+    "VALID_LDLQ_DIRECTIONS",
     "XORT3_ALL_IDX16",
     "XORT3_ALL_IDX32",
     "XORT3_BND_MASK",
@@ -2418,6 +2699,7 @@ __all__ = [
     "pack_xort3_g128_np",
     "qmm_xort3",
     "quantize_xort3_weights",
+    "select_ldlq_direction_f64",
     "unpack_xort3_g128_np",
     "validate_xort3_g128_tensors",
     "viterbi_encode_xort3_gpu",
