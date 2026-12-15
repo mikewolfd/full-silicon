@@ -4356,70 +4356,85 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
         buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
                        "routes": "device uint*"},
     )
-    for has_bias, fused in ((False, False), (False, True), (True, False), (True, True)):
-        ctx.capture_one(
-            f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}", omx,
-            lambda has_bias=has_bias, fused=fused: omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused),
-            hot_path="oMX-XORT grouped decode", min_gpu_generation="apple9",
-            t_metal="half", template_defs={"T": "half"},
-            buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
-                           "routes": "const device uint*", "bias": "const device bfloat16_t*"},
-        )
-    for act_f16 in ("swiglu", "geglu"):
-        for has_bias in (False, True):
+    ctx.capture_one(
+        "omx_xort_decode_routes_256", omx, lambda: omx._get_decode_routes_kernel(mx, wide=True),
+        hot_path="oMX-XORT wide grouped decode (64 < M_tasks <= 256)", min_gpu_generation="apple9",
+        buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
+                       "routes": "device uint*"},
+    )
+    for wide_routes in (False, True):
+        w_lbl = "_w256" if wide_routes else ""
+        w_desc = " wide" if wide_routes else ""
+        for has_bias, fused in ((False, False), (False, True), (True, False), (True, True)):
             ctx.capture_one(
-                f"omx_xort_grouped_decode_{act_f16}_bias{int(has_bias)}_act1_f16", omx,
-                lambda has_bias=has_bias, act_f16=act_f16: omx._get_grouped_decode_qmv_kernel(
-                    mx, has_bias, True, hot_format="none", has_cold=True, act=act_f16,
+                f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}{w_lbl}", omx,
+                lambda has_bias=has_bias, fused=fused, wide_routes=wide_routes: (
+                    omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused, wide_routes=True)
+                    if wide_routes
+                    else omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused)
                 ),
-                hot_path="oMX-XORT grouped decode (half swiglu/geglu)", min_gpu_generation="apple9",
+                hot_path=f"oMX-XORT{w_desc} grouped decode", min_gpu_generation="apple9",
                 t_metal="half", template_defs={"T": "half"},
                 buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
                                "routes": "const device uint*", "bias": "const device bfloat16_t*"},
             )
-    for hf_g, has_cold_g in (
-        ("none", True),
-        ("mxfp4", True),
-        ("affine_q4_g64", True),
-        ("xort3_g128", True),
-        ("xort3_g128", False),
-    ):
-        ov_g = {**base_ov, "routes": "const device uint*"}
-        if hf_g == "mxfp4":
-            ov_g["s_hot"] = "const device uchar*"
-        elif hf_g == "affine_q4_g64":
-            ov_g["s_hot"] = "const device bfloat16_t*"
-            ov_g["b_hot"] = "const device bfloat16_t*"
-        elif hf_g == "xort3_g128":
-            ov_g["s_hot"] = "const device uint*"
-            ov_g["pal3_dev"] = "const device half*"
-        hc_lbl = "" if has_cold_g else "_hc0"
-        for fused_g, act_g in (
-            (False, "clamped_swiglu"),
-            (True, "clamped_swiglu"),
-            (True, "swiglu"),
-            (True, "geglu"),
-        ):
-            for hb_g in (False, True):
-                act_lbl = f"_{act_g}" if fused_g else ""
+        for act_f16 in ("swiglu", "geglu"):
+            for has_bias in (False, True):
                 ctx.capture_one(
-                    f"omx_xort_gdec_{hf_g}{hc_lbl}{act_lbl}_b{int(hb_g)}_f{int(fused_g)}_bf16",
-                    omx,
-                    lambda hf_g=hf_g, has_cold_g=has_cold_g, fused_g=fused_g, act_g=act_g, hb_g=hb_g: omx._get_grouped_decode_qmv_kernel(
-                        mx,
-                        hb_g,
-                        fused_g,
-                        hot_format=hf_g,
-                        has_cold=has_cold_g,
-                        act=act_g,
-                        dtype_tag="bf16" if hf_g == "affine_q4_g64" else "",
+                    f"omx_xort_grouped_decode_{act_f16}_bias{int(has_bias)}_act1_f16{w_lbl}", omx,
+                    lambda has_bias=has_bias, act_f16=act_f16, wide_routes=wide_routes: omx._get_grouped_decode_qmv_kernel(
+                        mx, has_bias, True, hot_format="none", has_cold=True, act=act_f16,
+                        wide_routes=wide_routes,
                     ),
-                    hot_path="oMX-XORT B_tile=4 mixed/uniform grouped decode",
-                    min_gpu_generation="apple9",
-                    t_metal="bfloat16_t",
-                    template_defs={"T": "bfloat16_t"},
-                    buf_overrides=ov_g,
+                    hot_path=f"oMX-XORT{w_desc} grouped decode (half swiglu/geglu)", min_gpu_generation="apple9",
+                    t_metal="half", template_defs={"T": "half"},
+                    buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
+                                   "routes": "const device uint*", "bias": "const device bfloat16_t*"},
                 )
+        for hf_g, has_cold_g in (
+            ("none", True),
+            ("mxfp4", True),
+            ("affine_q4_g64", True),
+            ("xort3_g128", True),
+            ("xort3_g128", False),
+        ):
+            ov_g = {**base_ov, "routes": "const device uint*"}
+            if hf_g == "mxfp4":
+                ov_g["s_hot"] = "const device uchar*"
+            elif hf_g == "affine_q4_g64":
+                ov_g["s_hot"] = "const device bfloat16_t*"
+                ov_g["b_hot"] = "const device bfloat16_t*"
+            elif hf_g == "xort3_g128":
+                ov_g["s_hot"] = "const device uint*"
+                ov_g["pal3_dev"] = "const device half*"
+            hc_lbl = "" if has_cold_g else "_hc0"
+            for fused_g, act_g in (
+                (False, "clamped_swiglu"),
+                (True, "clamped_swiglu"),
+                (True, "swiglu"),
+                (True, "geglu"),
+            ):
+                for hb_g in (False, True):
+                    act_lbl = f"_{act_g}" if fused_g else ""
+                    ctx.capture_one(
+                        f"omx_xort_gdec_{hf_g}{hc_lbl}{act_lbl}_b{int(hb_g)}_f{int(fused_g)}_bf16{w_lbl}",
+                        omx,
+                        lambda hf_g=hf_g, has_cold_g=has_cold_g, fused_g=fused_g, act_g=act_g, hb_g=hb_g, wide_routes=wide_routes: omx._get_grouped_decode_qmv_kernel(
+                            mx,
+                            hb_g,
+                            fused_g,
+                            hot_format=hf_g,
+                            has_cold=has_cold_g,
+                            act=act_g,
+                            dtype_tag="bf16" if hf_g == "affine_q4_g64" else "",
+                            wide_routes=wide_routes,
+                        ),
+                        hot_path=f"oMX-XORT B_tile=4 mixed/uniform{w_desc} grouped decode",
+                        min_gpu_generation="apple9",
+                        t_metal="bfloat16_t",
+                        template_defs={"T": "bfloat16_t"},
+                        buf_overrides=ov_g,
+                    )
     for depth in (12, 14):
         for hf in ("none", "mxfp4", "affine_q4_g64", "xort3_g128"):
             ov = dict(base_ov)
