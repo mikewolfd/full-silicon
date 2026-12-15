@@ -15,8 +15,11 @@ from fast_shared.grammar import (
     _effective_rollback_cap,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     preserve_whitespace_guards,
+    rollback_matcher_exact,
     take_ff_prefix,
+    validate_token_non_poisoning,
 )
 from fast_shared.hw_check import probe_host_hardware, supports_apple10_nax
 from fast_shared.mtp_breaker import (
@@ -717,15 +720,20 @@ def _iter_decode_mtp(
                 telemetry=False,
                 loop_abort=state.loop_abort,
             )
+            vsz_m0 = int(getattr(engine.tokenizer, "vocab_size", 0) or 0) or None
             if picked_0 < 0:
                 reason = "invalid_logits"
-            elif matcher is not None and not matcher.validate_tokens([picked_0]):
+            elif matcher is not None and not validate_token_non_poisoning(
+                matcher, picked_0, vocab_size=vsz_m0
+            ):
                 reason = "no_valid_token"
             elif picked_0 in stop_ids:
                 reason = _stop_reason(state, picked_0)
+            elif matcher is not None and not consume_tokens_non_poisoning(
+                matcher, [picked_0], allow_guard_fail_open=True, vocab_size=vsz_m0
+            ):
+                reason = "no_valid_token"
             else:
-                if matcher is not None:
-                    matcher.consume_token(picked_0)
                 output.append(picked_0)
                 remaining -= 1
                 if state.loop_abort and _is_repeat_abort(
@@ -1150,7 +1158,7 @@ def _iter_decode_mtp(
                                 seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
                     except BaseException:
                         if matcher_consumed > 0 and matcher is not None:
-                            matcher.rollback(matcher_consumed)
+                            rollback_matcher_exact(matcher, matcher_consumed)
                         if tx is not None:
                             tx.rollback()
                         raise
@@ -1642,7 +1650,7 @@ def _iter_decode_mtp(
                             ]
                     except BaseException:
                         if matcher_consumed > 0:
-                            matcher.rollback(matcher_consumed)
+                            rollback_matcher_exact(matcher, matcher_consumed)
                         if tx is not None:
                             tx.rollback()
                         if tracker_active:

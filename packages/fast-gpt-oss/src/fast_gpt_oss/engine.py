@@ -37,6 +37,7 @@ import numpy as np
 from fast_shared.bench import restore_wired_limit
 from fast_shared.grammar import (
     compute_loop_breaker_penalties,
+    consume_tokens_non_poisoning,
     detect_catastrophic_token_loop,
     gather_topk_stats_mlx,
     normalize_json_schema,
@@ -2838,7 +2839,11 @@ class FastGptOssEngine:
                 )
                 cur_pack = None
                 mask_hits += int(was_masked)
-                if not matcher.consume_token(tok_orig):
+                vsz_g = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                eff_vsz_g = int(vsz_g) if isinstance(vsz_g, int) and vsz_g > 0 else None
+                if not consume_tokens_non_poisoning(
+                    matcher, [tok_orig], allow_guard_fail_open=True, vocab_size=eff_vsz_g
+                ):
                     break
                 out_ids.append(tok_orig)
                 eff_ctx.append(tok_orig)
@@ -2859,18 +2864,24 @@ class FastGptOssEngine:
                 pending_ff = []
 
             if ff:
+                vsz_ff = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                eff_vsz_ff = int(vsz_ff) if isinstance(vsz_ff, int) and vsz_ff > 0 else None
                 rem = max(0, max_tokens - len(out_ids))
                 if rem < len(ff):
                     take = ff[:rem]
-                    if take:
-                        matcher.consume_tokens(take)
+                    if take and consume_tokens_non_poisoning(
+                        matcher, take, allow_guard_fail_open=True, vocab_size=eff_vsz_ff
+                    ):
                         out_ids.extend(take)
                         eff_ctx.extend(take)
                         if suffix_tree is not None:
                             suffix_tree.commit_tokens(take)
                         ff_skipped_ref[0] += len(take)
                     break
-                matcher.consume_tokens(ff)
+                if not consume_tokens_non_poisoning(
+                    matcher, ff, allow_guard_fail_open=True, vocab_size=eff_vsz_ff
+                ):
+                    break
                 out_ids.extend(ff)
                 eff_ctx.extend(ff)
                 if suffix_tree is not None:
@@ -2960,7 +2971,13 @@ class FastGptOssEngine:
                                     recent_ids=out_ids,
                                 )
                                 mask_hits += int(was_masked)
-                                if not matcher.consume_token(pred_j):
+                                vsz_v = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                                if not consume_tokens_non_poisoning(
+                                    matcher,
+                                    [pred_j],
+                                    allow_guard_fail_open=True,
+                                    vocab_size=int(vsz_v) if isinstance(vsz_v, int) and vsz_v > 0 else None,
+                                ):
                                     stop_now = True
                                     break
                                 m_consumed_verify += 1
@@ -2983,7 +3000,7 @@ class FastGptOssEngine:
                                         accepted += 1
                                     else:
                                         break
-                        except Exception:
+                        except BaseException:
                             if m_consumed_verify > 0 and supports_zero_clone_rollback(matcher, m_consumed_verify):
                                 rollback_matcher_exact(matcher, m_consumed_verify)
                             self.model.rewind_b1_cache(c1, base_pos, swa_backup=swa_backup)
@@ -3319,7 +3336,11 @@ class FastGptOssEngine:
                     )
                     samp_row += 1
                     mask_hits[orig_i] += int(was_masked)
-                    if not matchers[orig_i].consume_token(tok):
+                    vsz_b = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                    eff_vsz_b = int(vsz_b) if isinstance(vsz_b, int) and vsz_b > 0 else None
+                    if not consume_tokens_non_poisoning(
+                        matchers[orig_i], [tok], allow_guard_fail_open=True, vocab_size=eff_vsz_b
+                    ):
                         finished_flags[orig_i] = True
                         continue
                     out_ids[orig_i].append(tok)
@@ -3331,7 +3352,11 @@ class FastGptOssEngine:
                         continue
                     ff = matchers[orig_i].compute_ff_tokens() or []
                     if ff:
-                        matchers[orig_i].consume_tokens(ff)
+                        if not consume_tokens_non_poisoning(
+                            matchers[orig_i], ff, allow_guard_fail_open=True, vocab_size=eff_vsz_b
+                        ):
+                            finished_flags[orig_i] = True
+                            continue
                         ff_q[orig_i].extend(ff)
                         if matchers[orig_i].is_stopped() and not ff_q[orig_i]:
                             finished_flags[orig_i] = True
@@ -3538,7 +3563,11 @@ class FastGptOssEngine:
                         telemetry_out=slot_telemetry[orig_i],
                     )
                     mask_hits[orig_i] += int(was_masked)
-                    if not matchers[orig_i].consume_token(tok):
+                    vsz_b1 = getattr(getattr(grammar, "ltok", None), "vocab_size", None)
+                    eff_vsz_b1 = int(vsz_b1) if isinstance(vsz_b1, int) and vsz_b1 > 0 else None
+                    if not consume_tokens_non_poisoning(
+                        matchers[orig_i], [tok], allow_guard_fail_open=True, vocab_size=eff_vsz_b1
+                    ):
                         finished_flags[orig_i] = True
                         keep_orig = []
                         break
@@ -3553,7 +3582,12 @@ class FastGptOssEngine:
                         break
                     ff = matchers[orig_i].compute_ff_tokens() or []
                     if ff:
-                        matchers[orig_i].consume_tokens(ff)
+                        if not consume_tokens_non_poisoning(
+                            matchers[orig_i], ff, allow_guard_fail_open=True, vocab_size=eff_vsz_b1
+                        ):
+                            finished_flags[orig_i] = True
+                            keep_orig = []
+                            break
                         ff_q[orig_i].extend(ff)
                 else:
                     tok, _ = self._sample_row_from_eval(
