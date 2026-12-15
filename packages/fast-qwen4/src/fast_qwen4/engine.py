@@ -3624,7 +3624,7 @@ class FastQwen4Engine:
                 matcher = helper.new_matcher()
                 upfront = list(helper.upfront_ff[:eff_ans_max])
 
-            cache = self._make_b1_cache(max(cap, 1))
+            cache = None
 
             think_ids: list[int] = []
             generated_close = 0
@@ -3634,6 +3634,7 @@ class FastQwen4Engine:
             hidden = None
             if eff_enable:
                 assert eff_think_budget is not None and think_close_id is not None
+                cache = self._make_b1_cache(max(cap, 1))
                 hidden = self._prefill(prompt_ids, cache)
                 rng_think = np.random.default_rng(
                     None if seed is None else int(seed) ^ 0x51A7
@@ -3719,15 +3720,42 @@ class FastQwen4Engine:
                         speculative=speculative,
                     )
                 if stream_mtp_draft_k > 0:
-                    from .mtp import MAX_MTP_DRAFT_K, _MtpDraftTracker
+                    from .mtp import (
+                        MAX_MTP_DRAFT_K,
+                        _MtpDraftTracker,
+                        check_mtp_two_cap,
+                        mtp_cache_kwargs_from_target,
+                    )
 
+                    cache_cap = max(cap, 1)
+                    mtp_cap = cache_cap + MAX_MTP_DRAFT_K + 4
+                    two_cap = check_mtp_two_cap(
+                        self.model.config,
+                        mtp_cap,
+                        target_capacity=cache_cap,
+                        kv_mode=self.resolve_kv_mode(cache_cap, b_slots=1),
+                        indexer_mode=self.resolve_indexer_mode(cache_cap, b_slots=1),
+                        indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                        dtype_bytes=int(getattr(self.model._activation_dtype(), "size", 2)),
+                        wired_limit_bytes=_WIRED_LIMIT if self._limits._active else None,
+                    )
+                    if two_cap is not None and not two_cap.allow_mtp:
+                        stream_mtp_draft_k = 0
+                cache = self._make_b1_cache(max(cap, 1))
+                if stream_mtp_draft_k > 0:
                     prompt_in_stream = prompt_ids + upfront
                     stream_mtp_tracker = _MtpDraftTracker(
-                        self.model, cap + MAX_MTP_DRAFT_K + 4
+                        self.model,
+                        mtp_cap,
+                        **mtp_cache_kwargs_from_target(
+                            cache,
+                            indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
+                        ),
                     )
                     stream_last_streams = self._prefill_with_streams(
                         prompt_in_stream, cache, stream_mtp_tracker
                     )
+                    stream_mtp_tracker.release_prefill_pooled_bf16()
                 else:
                     hidden = self._prefill(prompt_ids + upfront, cache)
 

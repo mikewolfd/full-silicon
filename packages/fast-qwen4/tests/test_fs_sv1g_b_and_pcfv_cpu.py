@@ -15,6 +15,7 @@ from fast_qwen4 import model as model_mod
 from fast_qwen4.hc import Qwen4GatedResidual, hc_write
 from fast_qwen4.model import Qwen4Config, Qwen4DecoderLayer, Qwen4LanguageModel
 from fast_shared.gdn_cache import DeltaSlotCache
+from test_fast_qwen4_tokenizer_cpu import toy_dir  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -383,3 +384,166 @@ def test_sv1g_part_b_decode_b1_dispatch_and_zero_ulp_parity_cpu(
             assert fast_hc_calls == [id(model.hyper_connection_mixer)] and fallback_hc_calls == []
         else:
             assert fast_hc_calls == [] and fallback_hc_calls == [id(mixer)]
+
+
+def _mini_mtp_cfg(vocab_size: int) -> Qwen4Config:
+    return Qwen4Config(
+        hidden_size=128,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        ple_layer_ids=[],
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=256,
+        indexer_compress_ratio=4,
+        hc_count=4,
+        hc_lowrank=16,
+        vocab_size=vocab_size,
+        eos_token_id=vocab_size - 1,
+        bos_token_id=0,
+    )
+
+
+def test_mwzc_generate_chat_stream_mtp_gate_plumbing_and_release_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    toy_dir: Any,  # noqa: F811
+) -> None:
+    """`fs-mwzc`: `generate_chat_stream` checks Two-Cap pre-cache, forwards cache kwargs, and releases pooled BF16."""
+    from fast_qwen4 import FastQwen4Engine, Qwen4Tokenizer
+    from fast_qwen4 import mtp as mtp_mod
+    from fast_qwen4 import qsa as qsa_mod
+    from fast_qwen4.mtp import MAX_MTP_DRAFT_K, clear_mtp_probe_cache
+
+    clear_mtp_probe_cache()
+    monkeypatch.setattr(qsa_mod, "_has_32b_metal_backend", lambda: True)
+    tok = Qwen4Tokenizer(toy_dir)
+    cfg = _mini_mtp_cfg(vocab_size=max(64, tok.vocab_size))
+    model = Qwen4LanguageModel(cfg, load_mtp=True)
+    model.apply(lambda w: w.astype(mx.bfloat16))
+    with FastQwen4Engine(
+        model=model,
+        tokenizer=tok,
+        load_mtp=True,
+        kv_mode="q4_quarot",
+        indexer_mode="rb2_112_32b",
+        indexer_transient_bf16_prefill=True,
+        prefill_chunk_size=16,
+    ) as eng:
+        eng.stop_ids = frozenset()
+        events: list[str] = []
+        seen_trackers: list[Any] = []
+        release_calls: list[int] = []
+        orig_check = mtp_mod.check_mtp_two_cap
+        orig_make_cache = eng._make_b1_cache
+        orig_tracker = mtp_mod._MtpDraftTracker
+        orig_prefill_streams = eng._prefill_with_streams
+        orig_iter_mtp = mtp_mod._iter_decode_mtp
+
+        def _spy_check(*args: Any, **kwargs: Any):
+            events.append("check_mtp_two_cap")
+            return orig_check(*args, **kwargs)
+
+        def _spy_make_cache(*args: Any, **kwargs: Any):
+            events.append("make_b1_cache")
+            return orig_make_cache(*args, **kwargs)
+
+        def _spy_prefill_streams(*args: Any, **kwargs: Any):
+            events.append("prefill_with_streams")
+            return orig_prefill_streams(*args, **kwargs)
+
+        def _spy_iter_mtp(*args: Any, **kwargs: Any):
+            events.append("iter_decode_mtp")
+            return orig_iter_mtp(*args, **kwargs)
+
+        def _spy_tracker(*args: Any, **kwargs: Any):
+            events.append("make_tracker")
+            tr = orig_tracker(*args, **kwargs)
+            orig_rel = tr.release_prefill_pooled_bf16
+
+            def _spy_rel() -> int:
+                events.append("release_prefill_pooled_bf16")
+                freed = orig_rel()
+                release_calls.append(freed)
+                return freed
+
+            tr.release_prefill_pooled_bf16 = _spy_rel  # type: ignore[method-assign]
+            seen_trackers.append(tr)
+            return tr
+
+        monkeypatch.setattr(mtp_mod, "check_mtp_two_cap", _spy_check)
+        monkeypatch.setattr(eng, "_make_b1_cache", _spy_make_cache)
+        monkeypatch.setattr(eng, "_prefill_with_streams", _spy_prefill_streams)
+        monkeypatch.setattr(mtp_mod, "_iter_decode_mtp", _spy_iter_mtp)
+        monkeypatch.setattr(mtp_mod, "_MtpDraftTracker", _spy_tracker)
+
+        messages = [{"role": "user", "content": "hello world"}]
+        # 1. Under Two-Cap -> Two-Cap runs BEFORE _make_b1_cache, tracker mirrors q4_quarot + rb2_112_32b, and releases pooled BF16 post-prefill.
+        monkeypatch.setattr(mtp_mod, "host_phys_memory_bytes", lambda default=0: 48 << 30)
+        monkeypatch.setattr(mtp_mod, "_current_metal_active_bytes", lambda: 0)
+        chunks_mtp = list(
+            eng.generate_chat_stream(
+                messages,
+                max_tokens=4,
+                temperature=0.0,
+                speculative=True,
+                enable_thinking=False,
+                use_chat_template=False,
+                loop_abort=False,
+            )
+        )
+        assert events[:6] == [
+            "check_mtp_two_cap",
+            "make_b1_cache",
+            "make_tracker",
+            "prefill_with_streams",
+            "release_prefill_pooled_bf16",
+            "iter_decode_mtp",
+        ]
+        assert len(seen_trackers) == 1
+        assert len(release_calls) >= 1
+        prompt_tokens = int(chunks_mtp[-1]["prompt_tokens"])
+        assert seen_trackers[0].cache.kv_mode == "q4_quarot"
+        assert seen_trackers[0].cache.indexer_mode == "rb2_112_32b"
+        assert seen_trackers[0].cache.pooled_keys.shape == (1, 0, 128)
+        assert seen_trackers[0].cache.cap == prompt_tokens + 4 + MAX_MTP_DRAFT_K + 4
+        assert eng.last_mtp_stats is not None
+
+        # 2. Above Two-Cap -> tracker is NOT allocated, falls back to exact greedy AR stream.
+        events.clear()
+        seen_trackers.clear()
+        release_calls.clear()
+        monkeypatch.setattr(mtp_mod, "host_phys_memory_bytes", lambda default=0: 8 << 30)
+        monkeypatch.setattr(mtp_mod, "_current_metal_active_bytes", lambda: 6_184_752_906)
+        chunks_gated = list(
+            eng.generate_chat_stream(
+                messages,
+                max_tokens=4,
+                temperature=0.0,
+                speculative=True,
+                enable_thinking=False,
+                use_chat_template=False,
+                loop_abort=False,
+            )
+        )
+        assert events == ["check_mtp_two_cap", "make_b1_cache"]
+        assert seen_trackers == []
+        assert release_calls == []
+        assert eng.last_mtp_stats is None
+        text_mtp = "".join(c.get("content", "") for c in chunks_mtp)
+        text_gated = "".join(c.get("content", "") for c in chunks_gated)
+        assert text_gated == text_mtp
+        assert chunks_gated[-1] == chunks_mtp[-1]
+    clear_mtp_probe_cache()
