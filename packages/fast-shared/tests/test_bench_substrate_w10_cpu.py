@@ -740,7 +740,7 @@ def test_classify_quiescence_heavy_python_ml_runner_and_ignores_cpu() -> None:
 
 
 def test_raw_fcntl_flock_ast_guard_fs_a2g6() -> None:
-    """Forbid raw fcntl.flock() outside the 4 canonical lock/client/queue modules (fs-a2g6)."""
+    """Keep raw fcntl.flock() confined to the canonical lock implementations (fs-a2g6)."""
     import ast
 
     repo_root = Path(__file__).resolve().parents[3]
@@ -749,6 +749,16 @@ def test_raw_fcntl_flock_ast_guard_fs_a2g6() -> None:
         "packages/fast-worker/src/fast_worker/client.py",
         "packages/fast-shared/src/fast_shared/bench.py",
         "packages/fast-shared/src/fast_shared/gpu_queue.py",
+    }
+    # Local files that serialize run ownership or bundle writes are independent
+    # of GPU reservations. Limit each exception to the named helper and operations.
+    file_locks = {
+        "packages/fast-agent/src/fast_agent/run_lock.py": (
+            "try_runner_lock", ["fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)"],
+        ),
+        "packages/fast-worker/src/fast_worker/sync.py": (
+            "_acquire_path_lock", ["fcntl.flock(fd, fcntl.LOCK_EX)", "fcntl.flock(fd, fcntl.LOCK_UN)"],
+        ),
     }
     skip_dirs = {
         ".git",
@@ -775,8 +785,17 @@ def test_raw_fcntl_flock_ast_guard_fs_a2g6() -> None:
             if rel in allowlist:
                 continue
             tree = ast.parse(py_path.read_text(encoding="utf-8", errors="ignore"), filename=rel)
+            local_locks: set[ast.Call] = set()
+            if rel in file_locks:
+                helper, expected = file_locks[rel]
+                for definition in tree.body:
+                    if isinstance(definition, ast.FunctionDef) and definition.name == helper:
+                        for call in ast.walk(definition):
+                            if isinstance(call, ast.Call) and ast.unparse(call.func) == "fcntl.flock":
+                                local_locks.add(call)
+                assert sorted(map(ast.unparse, local_locks)) == expected, rel
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
+                if isinstance(node, ast.Call) and node not in local_locks:
                     fn = node.func
                     if (isinstance(fn, ast.Attribute) and fn.attr == "flock") or (
                         isinstance(fn, ast.Name) and fn.id == "flock"

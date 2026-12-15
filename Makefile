@@ -60,6 +60,7 @@ guard:
 		packages/fast-ocr/src packages/fast-ocr/tests \
 		packages/fast-decision-models/src packages/fast-decision-models/tests packages/fast-decision-models/scripts \
 		packages/fast-worker/src packages/fast-worker/tests \
+		packages/fast-agent/src packages/fast-agent/tests \
 		scripts tests
 	$(PYTHON) -m pytest -q packages/fast-shared/tests/test_ir_dtype_guard_cpu.py -k test_clean_pass_on_fast_repos
 
@@ -504,7 +505,7 @@ test-cpu: hw-check
 	echo "==> [test-cpu 5/7] REAPO, Showcase & CPU Hybrid import isolation (no MLX)"; \
 	$(PYTHON) -m pytest -v $(SHARED_NO_MLX_TESTS) tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py tests/test_vpack_scenarios_cpu.py; \
 	rc5=$$?; \
-	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
+	echo "==> [test-cpu 6/7] fast-worker & fast-agent pure-stdlib CPU & import isolation"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-worker/tests/test_store_and_scheduler_cpu.py \
 		packages/fast-worker/tests/test_telemetry_and_quiescence_cpu.py \
@@ -516,7 +517,8 @@ test-cpu: hw-check
 		packages/fast-worker/tests/test_cli_and_sync_cpu.py \
 		packages/fast-worker/tests/test_darwin_native_primitives_cpu.py \
 		packages/fast-worker/tests/test_gpu_pause_and_executor_native_cpu.py \
-		packages/fast-worker/tests/test_wave2b_pause_bonjour_pressure_cpu.py; \
+		packages/fast-worker/tests/test_wave2b_pause_bonjour_pressure_cpu.py \
+		packages/fast-agent/tests; \
 	rc6=$$?; \
 	echo "=== test-cpu group summary ==="; \
 	echo "  group 1a (shared/decision/emb2/gpt-oss CPU): exit $$rc1a"; \
@@ -540,7 +542,7 @@ test-gateway-worker:
 test-hw: hw-check
 	$(PYTHON) -m pytest -v $(SHARED_NO_MLX_TESTS)
 	$(PYTHON) -m pytest -v packages/fast-shared/tests $(addprefix --ignore=,$(SHARED_NO_MLX_TESTS) $(GATEWAY_WORKER_TEST))
-	@for pkg in fast-search fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
+	@for pkg in fast-search fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker fast-agent; do \
 		echo "==> Running full pytest suite for packages/$$pkg"; \
 		$(PYTHON) -m pytest -v packages/$$pkg/tests || exit 1; \
 	done

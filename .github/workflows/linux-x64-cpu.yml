@@ -7,6 +7,7 @@ on:
       - "packages/fast-search/**"
       - "packages/fast-shared/**"
       - "packages/fast-worker/**"
+      - "packages/fast-agent/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
       - "scripts/check_pq4d_x86_spills.py"
@@ -16,6 +17,7 @@ on:
       - "packages/fast-search/**"
       - "packages/fast-shared/**"
       - "packages/fast-worker/**"
+      - "packages/fast-agent/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
       - "scripts/check_pq4d_x86_spills.py"
@@ -72,6 +74,31 @@ jobs:
           PY
           fast-worker --help >/dev/null
           pytest -v packages/fast-worker/tests
+
+      - name: Install fast-agent (zero external deps, MLX-free) and run pytest suite
+        run: |
+          python -m pip install -e "packages/fast-agent[dev]"
+          python - <<'PY'
+          import importlib.util
+          import sys
+          import time
+
+          for forbidden in ("mlx", "numpy", "fast_shared"):
+              assert importlib.util.find_spec(forbidden) is None, (
+                  f"{forbidden} must NOT be installed before fast-agent isolation test"
+              )
+          t0 = time.perf_counter()
+          import fast_agent
+          bare_ms = (time.perf_counter() - t0) * 1000.0
+          from fast_agent.cli import main
+          from fast_agent.models import DagSpec, load_dag_spec
+          from fast_agent.runner import DagRunner
+          for forbidden in ("mlx", "numpy", "fast_shared", "fast_worker"):
+              assert forbidden not in sys.modules, f"{forbidden} must never be imported by fast-agent"
+          print(f"fast_agent {fast_agent.__version__} bare import: {bare_ms:.2f} ms")
+          PY
+          fast-agent --help >/dev/null
+          pytest -v packages/fast-agent/tests
 
       - name: Install g++, clang++, binutils, and optional qemu-user
         run: |

@@ -20,6 +20,7 @@ dependencies = [
     "fast-qwen4",
     "fast-ocr",
     "fast-worker",
+    "fast-agent",
 ]
 
 [project.optional-dependencies]
@@ -65,6 +66,7 @@ fast-qwen3 = { workspace = true }
 fast-qwen4 = { workspace = true }
 fast-ocr = { workspace = true }
 fast-worker = { workspace = true }
+fast-agent = { workspace = true }
 
 [tool.pytest.ini_options]
 markers = [
