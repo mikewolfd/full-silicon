@@ -5462,6 +5462,52 @@ def _collect_fast_shared_xor_trellis_metal(ctx: _CollectorCtx) -> None:
                 t_metal=tm,
                 buf_overrides=xt_ov,
             )
+    xt_tg_ov = {
+        "packed": "const device uint*",
+        "meta": "const device uint*",
+        "lhs_indices": "const device uint*",
+        "rhs_indices": "const device uint*",
+        "params": "const device uint*",
+    }
+    for L in (12, 14):
+        for tg_simds in (2, 4):
+            for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+                ctx.capture_one(
+                    f"xort_qmv_L{L}_tg_h2_rn1_sg{tg_simds}_{dtag}",
+                    xt,
+                    lambda L=L, tg_simds=tg_simds, dtag=dtag: xt._get_qmv_kernel(
+                        mx,
+                        L=L,
+                        lut_kind="tg_h2",
+                        k_lanes=8,
+                        rn=1,
+                        tg_simds=tg_simds,
+                        k_aligned=True,
+                        dtype_tag=dtag,
+                    ),
+                    hot_path="XOR-Trellis 2.25bpw M=1 QMV tg_h2 RN=1 (fs-ua9f)",
+                    t_metal=tm,
+                    buf_overrides=xt_tg_ov,
+                )
+    for L in (12, 14):
+        for dtag, tm in (("bf16", "bfloat16_t"), ("fp16", "half")):
+            ctx.capture_one(
+                f"xort_qmv_L{L}_dev_h2_rn1_sg2_{dtag}",
+                xt,
+                lambda L=L, dtag=dtag: xt._get_qmv_kernel(
+                    mx,
+                    L=L,
+                    lut_kind="dev_h2",
+                    k_lanes=8,
+                    rn=1,
+                    tg_simds=2,
+                    k_aligned=True,
+                    dtype_tag=dtag,
+                ),
+                hot_path="XOR-Trellis 2.25bpw M=1 QMV dev_h2 RN=1 (fs-ua9f)",
+                t_metal=tm,
+                buf_overrides=xt_ov,
+            )
     ctx.capture_one(
         "xort_dequant_L14_bf16",
         xt,

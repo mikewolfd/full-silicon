@@ -573,3 +573,267 @@ def test_quantize_xor_trellis_weights_1a_2a_mixed_depth_and_outliers() -> None:
         mx.zeros((0, 128), dtype=mx.bfloat16), L=12, return_stats=True
     )
     assert pk_e.shape == (0, 8) and mt_e.shape == (0, 1) and st_e.total_weights == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Chip & LUT-Aware RN=1 vs RN=2 Dispatch & `apple_gpu_generation` (fs-ua9f)
+# ---------------------------------------------------------------------------
+
+
+def test_apple_gpu_generation_parsing_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import MappingProxyType
+
+    from fast_shared import hw_check as hc
+
+    assert "apple_gpu_generation" in hc.__all__
+
+    # Standard and lowercase/variant strings
+    cases = [
+        ("Apple7", 7),
+        ("Apple8", 8),
+        ("Apple9", 9),
+        ("Apple10", 10),
+        ("Apple11", 11),
+        ("Apple12", 12),
+        ("apple8", 8),
+        ("apple9", 9),
+        ("  Apple10  ", 10),
+        ("MTLGPUFamilyApple9", 9),
+        ("MTLGPUFamilyApple10", 10),
+        ("apple_gpu_11", 11),
+        ("applegpu_g13g", 7),
+        ("applegpu_g14g", 8),
+        ("applegpu_g15g", 9),
+        ("applegpu_g16s", 9),
+        ("AGXMetalG17G", 10),
+        ("applegpu_g18g", 11),
+        ("applegpu_g19", 12),
+        ("NVIDIA", None),
+        ("NVIDIA H100", None),
+        ("Intel", None),
+        ("AMD Radeon", None),
+        ("Apple M4 Pro", None),
+        ("Apple0", None),
+        ("", None),
+        ("   ", None),
+    ]
+    for raw, expected in cases:
+        assert hc.apple_gpu_generation({"gpu_family": raw}) == expected, f"raw={raw!r}"
+
+    # Read-only Mapping, empty dict, missing/None, and non-string gpu_family never raise
+    assert hc.apple_gpu_generation(MappingProxyType({"gpu_family": "Apple10"})) == 10
+    assert hc.apple_gpu_generation({}) is None
+    assert hc.apple_gpu_generation({"gpu_family": None}) is None
+    for bad_val in (10, True, False, ["Apple9"], {"v": "Apple9"}, object()):
+        assert hc.apple_gpu_generation({"gpu_family": bad_val}) is None
+
+    # Fallback keys matching probe_host_hardware()
+    assert hc.apple_gpu_generation({"gpu_family": None, "mlx_architecture": "applegpu_g17g"}) == 10
+    assert hc.apple_gpu_generation({"metal_plugin_name": "AGXMetalG16X"}) == 9
+    assert hc.apple_gpu_generation({"supports_apple11": True}) == 11
+    assert hc.apple_gpu_generation({"supports_apple10": True}) == 10
+    assert hc.apple_gpu_generation({"supports_apple9": True}) == 9
+    assert hc.apple_gpu_generation({"system": "Linux", "machine": "x86_64", "gpu_family": None}) is None
+    assert hc.apple_gpu_generation({"gpu_family": "NVIDIA", "mlx_architecture": "applegpu_g16s"}) == 9
+    assert hc.apple_gpu_generation({"gpu_family": "Apple12", "supports_apple11": True}) == 12
+
+    # hw=None delegates to probe_host_hardware()
+    calls: list[int] = []
+
+    def _fake_probe() -> dict[str, object]:
+        calls.append(1)
+        return {"gpu_family": "Apple9", "system": "Darwin", "machine": "arm64"}
+
+    monkeypatch.setattr(hc, "probe_host_hardware", _fake_probe)
+    assert hc.apple_gpu_generation() == 9
+    assert hc.apple_gpu_generation(None) == 9
+    assert len(calls) == 2
+
+
+def test_select_xort_rn_exhaustive_matrix_and_edge_cases() -> None:
+    from fast_shared.xor_trellis_metal import _select_xort_rn
+
+    for gpu_gen in (None, 7, 8, 9, 10, 11):
+        for eff_lut in ("dev_h2", "tg_h2", "other"):
+            for n_dim in (1, 128, 4096, 4097, 8192):
+                for m_tokens in (0, 1, 2, 4, 8, 16):
+                    expected = 2
+                    if m_tokens == 1 and gpu_gen is not None:
+                        if gpu_gen == 9 and eff_lut == "dev_h2":
+                            expected = 1
+                        elif gpu_gen >= 10 and eff_lut == "tg_h2" and n_dim <= 4096:
+                            expected = 1
+                    got = _select_xort_rn(gpu_gen, eff_lut, n_dim, m_tokens)
+                    assert got == expected, (
+                        f"gpu_gen={gpu_gen} lut={eff_lut} n={n_dim} m={m_tokens}: got={got} expected={expected}"
+                    )
+
+    # bool / negative / zero guards (note True == 1 in Python)
+    assert _select_xort_rn(9, "dev_h2", 128, True) == 2  # type: ignore[arg-type]
+    assert _select_xort_rn(9, "dev_h2", 128, False) == 2  # type: ignore[arg-type]
+    assert _select_xort_rn(9, "dev_h2", 128, -1) == 2
+    assert _select_xort_rn(9, "dev_h2", 0, 1) == 2
+    assert _select_xort_rn(9, "dev_h2", -64, 1) == 2
+    assert _select_xort_rn(10, "tg_h2", 0, 1) == 2
+    assert _select_xort_rn(10, "tg_h2", -1, 1) == 2
+    assert _select_xort_rn(10, "tg_h2", True, 1) == 2  # type: ignore[arg-type]
+    assert _select_xort_rn(True, "dev_h2", 128, 1) == 2  # type: ignore[arg-type]
+    assert _select_xort_rn(9, "dev_h2", 128, np.int64(1)) == 1  # type: ignore[arg-type]
+    assert _select_xort_rn(9, "dev_h2", 128, np.bool_(True)) == 2  # type: ignore[arg-type]
+
+
+def test_cached_apple_gpu_generation_monkeypatch_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fast_shared import hw_check as hc
+    from fast_shared import xor_trellis_metal as xt
+
+    monkeypatch.setattr(xt, "_APPLE_GPU_GEN_CACHE", (9,))
+    assert xt._cached_apple_gpu_generation() == 9
+
+    # Monkeypatching hw_check.probe_host_hardware bypasses and preserves cache
+    with monkeypatch.context() as mp:
+        mp.setattr(hc, "probe_host_hardware", lambda: {"gpu_family": "Apple10"})
+        assert xt._cached_apple_gpu_generation() == 10
+    assert xt._APPLE_GPU_GEN_CACHE == (9,)
+
+    # Monkeypatching hw_check.apple_gpu_generation bypasses and preserves cache
+    with monkeypatch.context() as mp:
+        mp.setattr(hc, "apple_gpu_generation", lambda hw=None: 11)
+        assert xt._cached_apple_gpu_generation() == 11
+    assert xt._APPLE_GPU_GEN_CACHE == (9,)
+
+    # Monkeypatching xor_trellis_metal.apple_gpu_generation bypasses and preserves cache
+    with monkeypatch.context() as mp:
+        mp.setattr(xt, "apple_gpu_generation", lambda hw=None: 8)
+        assert xt._cached_apple_gpu_generation() == 8
+    assert xt._APPLE_GPU_GEN_CACHE == (9,)
+
+    # None is cached as a 1-tuple (None,) distinct from unset None
+    monkeypatch.setattr(xt, "_APPLE_GPU_GEN_CACHE", (None,))
+    assert xt._cached_apple_gpu_generation() is None
+
+    # Unset cache populates once via original probe (checked via spy on _ORIG_APPLE_GPU_GENERATION)
+    probe_calls: list[int] = []
+
+    def _fake_orig(hw=None):
+        probe_calls.append(1)
+        return 10
+
+    monkeypatch.setattr(xt, "_APPLE_GPU_GEN_CACHE", None)
+    monkeypatch.setattr(xt, "_ORIG_APPLE_GPU_GENERATION", _fake_orig)
+    monkeypatch.setattr(xt, "apple_gpu_generation", _fake_orig)
+    monkeypatch.setattr(hc, "apple_gpu_generation", _fake_orig)
+    assert xt._cached_apple_gpu_generation() == 10
+    assert xt._cached_apple_gpu_generation() == 10
+    assert len(probe_calls) == 1
+    assert xt._APPLE_GPU_GEN_CACHE == (10,)
+
+
+def test_qmv_dispatch_passes_m_tokens_and_selects_rn(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mlx.core as mx
+
+    from fast_shared import xor_trellis_metal as xt
+
+    monkeypatch.setattr(xt, "_metal_active", lambda _mx=None: True)
+
+    launch_calls: list[dict[str, object]] = []
+    kern_calls: list[dict[str, object]] = []
+    exec_calls: list[dict[str, object]] = []
+
+    orig_launch = xt._launch_qmv_metal
+
+    def _spy_launch(*args, **kwargs):
+        launch_calls.append(dict(kwargs))
+        return orig_launch(*args, **kwargs)
+
+    def _fake_get_qmv_kernel(_mx, **kwargs):
+        kern_calls.append(dict(kwargs))
+
+        def _fake_kern(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            exec_calls.append(
+                {
+                    "n_inputs": len(inputs),
+                    "grid": grid,
+                    "threadgroup": threadgroup,
+                    "output_shapes": output_shapes,
+                }
+            )
+            return (mx.zeros(output_shapes[0], dtype=output_dtypes[0]),)
+
+        return _fake_kern
+
+    monkeypatch.setattr(xt, "_launch_qmv_metal", _spy_launch)
+    monkeypatch.setattr(xt, "_get_qmv_kernel", _fake_get_qmv_kernel)
+
+    E, K = 8, 512
+    n_g128 = K // 128
+    pk3 = mx.zeros((E, 128, n_g128 * 8), dtype=mx.uint32)
+    mt3 = mx.zeros((E, 128, n_g128), dtype=mx.uint32)
+
+    # 1. gather_qmm_xor_trellis: B=1, top_k=8 -> m_tokens=1 (NOT m_tasks=8!), Apple9 dev_h2 -> rn=1
+    monkeypatch.setattr(xt, "_cached_apple_gpu_generation", lambda: 9)
+    x1 = mx.zeros((1, K), dtype=mx.bfloat16)
+    rhs_1x8 = mx.arange(8, dtype=mx.uint32).reshape(1, 8)
+    y_moe1 = xt.gather_qmm_xor_trellis(x1, pk3, mt3, rhs_1x8, K=K, L=14)
+    assert y_moe1.shape == (1, 8, 128)
+    assert launch_calls[-1]["m_tokens"] == 1
+    assert launch_calls[-1]["m_tasks"] == 8
+    assert kern_calls[-1]["lut_kind"] == "dev_h2"
+    assert kern_calls[-1]["rn"] == 1
+    assert kern_calls[-1]["tg_simds"] == 2
+    assert exec_calls[-1]["n_inputs"] == 7
+    # k_lanes=8 -> subs_per_simd=4, tg_simds=2, rn=1 -> rows_per_tg=8 -> n_tgs=16, grid_x=16*64=1024
+    assert exec_calls[-1]["grid"] == (1024, 8, 1)
+    assert exec_calls[-1]["threadgroup"] == (64, 1, 1)
+
+    # 2. gather_qmm_xor_trellis: B=2, top_k=2 -> m_tokens=2 -> rn=2 even on Apple9 dev_h2
+    x2 = mx.zeros((2, K), dtype=mx.bfloat16)
+    rhs_2x2 = mx.array([[0, 1], [2, 3]], dtype=mx.uint32)
+    y_moe2 = xt.gather_qmm_xor_trellis(x2, pk3, mt3, rhs_2x2, K=K, L=14)
+    assert y_moe2.shape == (2, 2, 128)
+    assert launch_calls[-1]["m_tokens"] == 2
+    assert launch_calls[-1]["m_tasks"] == 4
+    assert kern_calls[-1]["rn"] == 2
+    # rows_per_tg=16 -> n_tgs=8, grid_x=8*64=512
+    assert exec_calls[-1]["grid"] == (512, 4, 1)
+
+    # 3. qmm_xor_trellis: Apple10 tg_h2 -> M=1 selects rn=1 for N<=4096 (sg2 & sg4), rn=2 for N=4097; M=2 -> rn=2
+    monkeypatch.setattr(xt, "_cached_apple_gpu_generation", lambda: 10)
+    for n_dim, exp_rn, exp_sg in ((128, 1, 2), (255, 1, 2), (4096, 1, 4), (4097, 2, 4)):
+        pk2 = mx.zeros((n_dim, n_g128 * 8), dtype=mx.uint32)
+        mt2 = mx.zeros((n_dim, n_g128), dtype=mx.uint32)
+        y1 = xt.qmm_xor_trellis(x1, pk2, mt2, K=K, L=12)
+        assert y1.shape == (1, n_dim)
+        assert launch_calls[-1]["m_tokens"] == 1
+        assert kern_calls[-1]["lut_kind"] == "tg_h2"
+        assert kern_calls[-1]["rn"] == exp_rn
+        assert kern_calls[-1]["tg_simds"] == exp_sg
+        assert exec_calls[-1]["n_inputs"] == 6
+        rows_per_tg = exp_sg * 4 * exp_rn
+        exp_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+        assert exec_calls[-1]["grid"] == (exp_tgs * exp_sg * 32, 1, 1)
+
+    pk_4096 = mx.zeros((4096, n_g128 * 8), dtype=mx.uint32)
+    mt_4096 = mx.zeros((4096, n_g128), dtype=mx.uint32)
+    y2 = xt.qmm_xor_trellis(x2, pk_4096, mt_4096, K=K, L=12)
+    assert y2.shape == (2, 4096)
+    assert launch_calls[-1]["m_tokens"] == 2
+    assert kern_calls[-1]["rn"] == 2
+
+    # 4. Legacy direct _launch_qmv_metal call with default m_tokens=None safely picks rn=2
+    idx0 = mx.zeros((1,), dtype=mx.uint32)
+    for gen, lut in ((9, "dev_h2"), (10, "tg_h2")):
+        monkeypatch.setattr(xt, "_cached_apple_gpu_generation", lambda g=gen: g)
+        orig_launch(
+            mx,
+            x1,
+            pk3[0],
+            mt3[0],
+            idx0,
+            idx0,
+            n_dim=128,
+            k_dim=K,
+            m_tasks=1,
+            depth=14,
+            eff_lut=lut,
+        )
+        assert kern_calls[-1]["rn"] == 2

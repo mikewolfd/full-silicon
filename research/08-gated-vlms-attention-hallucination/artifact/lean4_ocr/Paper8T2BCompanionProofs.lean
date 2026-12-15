@@ -1,10 +1,10 @@
 /-
   Paper8T2BCompanionProofs.lean
   =============================
-  Pure-kernel Lean 4.36 machine-checked proofs for all 9 frozen companion T2B-track
+  Pure-kernel Lean 4.36 machine-checked proofs for all 11 frozen companion T2B-track
   theorems in `Paper8T2BCompanionSpec.lean`.
 
-  NOTE: These 9 theorems belong to the companion T2B track and lie OUTSIDE
+  NOTE: These 11 theorems belong to the companion T2B track and lie OUTSIDE
   Paper #8's published `main.tex` (whose 12 theorems live in `Paper8OCRSpec.lean`
   and `Paper8OCRProofs.lean`).
 
@@ -386,3 +386,128 @@ theorem catalan_dyck_subcritical_bound (L p₀ : ℝ) (k Δ : ℕ)
         ((L / (k : ℝ)) * (Δ : ℝ) * (((Δ : ℝ) - 1) ^ (k - 2)) * p₀ ^ k) := by ring
   rw [h1, h2]
   exact mul_le_mul_of_nonneg_right hdiv hcoef
+
+/-! ### Companion Group 4: SCoRE-SDR Batch Risk Control via e-BH (Bai & Jin 2026) -/
+
+theorem ebh_finite_sum_sdr_bound {Ω m : ℕ} (hm : 0 < m)
+    (P : Fin Ω → ℝ) (L e : Fin Ω → Fin m → ℝ)
+    (S : Fin Ω → Finset (Fin m)) (α : ℝ)
+    (hP : p8IsProbDist P) (hα : 0 < α)
+    (hL : ∀ ω j, 0 ≤ L ω j) (he : ∀ ω j, 0 ≤ e ω j)
+    (h_ebh : ∀ ω, ∀ j ∈ S ω, (m : ℝ) / (α * ((S ω).card : ℝ)) ≤ e ω j)
+    (h_valid : (∑ j : Fin m, ∑ ω : Fin Ω, P ω * L ω j * e ω j) ≤ (m : ℝ)) :
+    (∑ ω : Fin Ω, P ω * (if (S ω).Nonempty then
+        (∑ j ∈ S ω, L ω j) / ((S ω).card : ℝ) else 0)) ≤ α := by
+  have hm_pos : (0 : ℝ) < (m : ℝ) := by exact_mod_cast hm
+  have hαm_nn : 0 ≤ α / (m : ℝ) := div_nonneg hα.le hm_pos.le
+  have hper : ∀ ω : Fin Ω,
+      (if (S ω).Nonempty then (∑ j ∈ S ω, L ω j) / ((S ω).card : ℝ) else 0) ≤
+        (α / (m : ℝ)) * (∑ j : Fin m, L ω j * e ω j) := by
+    intro ω
+    split_ifs with hS
+    · have hc_pos : (0 : ℝ) < ((S ω).card : ℝ) := Nat.cast_pos.mpr hS.card_pos
+      have hterm : ∀ j ∈ S ω,
+          L ω j / ((S ω).card : ℝ) ≤ (α / (m : ℝ)) * (L ω j * e ω j) := by
+        intro j hj
+        have hstep1 : (α / (m : ℝ)) * ((m : ℝ) / (α * ((S ω).card : ℝ))) ≤
+            (α / (m : ℝ)) * e ω j :=
+          mul_le_mul_of_nonneg_left (h_ebh ω j hj) hαm_nn
+        have hinv : (α / (m : ℝ)) * ((m : ℝ) / (α * ((S ω).card : ℝ))) =
+            1 / ((S ω).card : ℝ) := by
+          field_simp [hm_pos.ne', hα.ne', hc_pos.ne']
+        rw [hinv] at hstep1
+        have hstep2 := mul_le_mul_of_nonneg_left hstep1 (hL ω j)
+        calc L ω j / ((S ω).card : ℝ)
+            = L ω j * (1 / ((S ω).card : ℝ)) := by ring
+          _ ≤ L ω j * ((α / (m : ℝ)) * e ω j) := hstep2
+          _ = (α / (m : ℝ)) * (L ω j * e ω j) := by ring
+      calc (∑ j ∈ S ω, L ω j) / ((S ω).card : ℝ)
+          = ∑ j ∈ S ω, L ω j / ((S ω).card : ℝ) := t2b_sum_div (S ω) (L ω) ((S ω).card : ℝ)
+        _ ≤ ∑ j ∈ S ω, (α / (m : ℝ)) * (L ω j * e ω j) := Finset.sum_le_sum hterm
+        _ = (α / (m : ℝ)) * ∑ j ∈ S ω, L ω j * e ω j := (Finset.mul_sum _ _ _).symm
+        _ ≤ (α / (m : ℝ)) * ∑ j : Fin m, L ω j * e ω j :=
+            mul_le_mul_of_nonneg_left
+              (Finset.sum_le_univ_sum_of_nonneg fun j => mul_nonneg (hL ω j) (he ω j))
+              hαm_nn
+    · exact mul_nonneg hαm_nn (Finset.sum_nonneg fun j _ => mul_nonneg (hL ω j) (he ω j))
+  calc ∑ ω : Fin Ω, P ω * (if (S ω).Nonempty then
+          (∑ j ∈ S ω, L ω j) / ((S ω).card : ℝ) else 0)
+      ≤ ∑ ω : Fin Ω, P ω * ((α / (m : ℝ)) * ∑ j : Fin m, L ω j * e ω j) :=
+        Finset.sum_le_sum fun ω _ => mul_le_mul_of_nonneg_left (hper ω) (hP.1 ω)
+    _ = (α / (m : ℝ)) * ∑ ω : Fin Ω, ∑ j : Fin m, P ω * L ω j * e ω j := by
+        rw [Finset.mul_sum]
+        refine Finset.sum_congr rfl fun ω _ => ?_
+        simp_rw [Finset.mul_sum]
+        refine Finset.sum_congr rfl fun j _ => by ring
+    _ = (α / (m : ℝ)) * ∑ j : Fin m, ∑ ω : Fin Ω, P ω * L ω j * e ω j := by
+        rw [Finset.sum_comm]
+    _ ≤ (α / (m : ℝ)) * (m : ℝ) := mul_le_mul_of_nonneg_left h_valid hαm_nn
+    _ = α := div_mul_cancel₀ α hm_pos.ne'
+
+theorem score_sdr_loo_conformal_evalue_valid {n : ℕ}
+    (l : Fin (n + 1) → ℝ) (accept : Fin (n + 1) → Prop) [DecidablePred accept]
+    (B : ℝ) (hB : 0 < B) (hl0 : ∀ i, 0 ≤ l i) (hlB : ∀ i, l i ≤ B) :
+    let e : Fin (n + 1) → ℝ := fun i =>
+      (((n + 1 : ℕ) : ℝ) * (if accept i then 1 else 0)) /
+        (B + ∑ k ∈ Finset.univ.erase i, if accept k then l k else 0)
+    (∀ i : Fin (n + 1), 0 ≤ e i) ∧
+    (1 / ((n + 1 : ℕ) : ℝ)) * (∑ i : Fin (n + 1), l i * e i) ≤ 1 := by
+  dsimp only
+  let m : ℝ := ((n + 1 : ℕ) : ℝ)
+  let A : Fin (n + 1) → ℝ := fun k => if accept k then l k else 0
+  let D : Fin (n + 1) → ℝ := fun i => B + ∑ k ∈ Finset.univ.erase i, A k
+  let e : Fin (n + 1) → ℝ := fun i => (m * (if accept i then 1 else 0)) / D i
+  change (∀ i : Fin (n + 1), 0 ≤ e i) ∧ (1 / m) * (∑ i : Fin (n + 1), l i * e i) ≤ 1
+  have hm_pos : (0 : ℝ) < m := Nat.cast_pos.mpr (Nat.succ_pos n)
+  have hA0 : ∀ k : Fin (n + 1), 0 ≤ A k := fun k => by
+    dsimp only [A]; split_ifs
+    · exact hl0 k
+    · exact le_rfl
+  have hAB : ∀ k : Fin (n + 1), A k ≤ B := fun k => by
+    dsimp only [A]; split_ifs
+    · exact hlB k
+    · exact hB.le
+  have hD_pos : ∀ i : Fin (n + 1), 0 < D i := fun i => by
+    have hsum_nn : 0 ≤ ∑ k ∈ Finset.univ.erase i, A k :=
+      Finset.sum_nonneg fun k _ => hA0 k
+    dsimp only [D]
+    linarith
+  refine ⟨?_, ?_⟩
+  · intro i
+    dsimp only [e]
+    have hnum_nn : 0 ≤ m * (if accept i then (1 : ℝ) else 0) := by
+      split_ifs
+      · linarith
+      · simp
+    exact div_nonneg hnum_nn (hD_pos i).le
+  · have hle_eq : ∀ i : Fin (n + 1), l i * e i = (m * A i) / D i := fun i => by
+      dsimp only [e, A]
+      split_ifs <;> ring
+    set T : ℝ := ∑ k : Fin (n + 1), A k
+    have hT0 : 0 ≤ T := Finset.sum_nonneg fun k _ => hA0 k
+    have hT_le_D : ∀ i : Fin (n + 1), T ≤ D i := fun i => by
+      have hdecomp : A i + ∑ k ∈ Finset.univ.erase i, A k = T :=
+        Finset.add_sum_erase Finset.univ A (Finset.mem_univ i)
+      have hAiB := hAB i
+      dsimp only [D]
+      linarith
+    by_cases hT : T = 0
+    · have hA_zero : ∀ i : Fin (n + 1), A i = 0 := fun i =>
+        (Finset.sum_eq_zero_iff_of_nonneg fun k _ => hA0 k).mp hT i (Finset.mem_univ i)
+      have hsum_zero : ∑ i : Fin (n + 1), l i * e i = 0 :=
+        Finset.sum_eq_zero fun i _ => by rw [hle_eq i, hA_zero i]; ring
+      rw [hsum_zero, mul_zero]
+      norm_num
+    · have hT_pos : 0 < T := lt_of_le_of_ne hT0 (Ne.symm hT)
+      have hsum_le : ∑ i : Fin (n + 1), l i * e i ≤ m := by
+        calc ∑ i : Fin (n + 1), l i * e i
+            = ∑ i : Fin (n + 1), (m * A i) / D i := Finset.sum_congr rfl fun i _ => hle_eq i
+          _ ≤ ∑ i : Fin (n + 1), (m * A i) / T :=
+              Finset.sum_le_sum fun i _ =>
+                div_le_div_of_nonneg_left (mul_nonneg hm_pos.le (hA0 i)) hT_pos (hT_le_D i)
+          _ = (∑ i : Fin (n + 1), m * A i) / T := (t2b_sum_div Finset.univ (fun i => m * A i) T).symm
+          _ = (m * T) / T := by rw [← Finset.mul_sum]
+          _ = m := mul_div_cancel_right₀ m hT_pos.ne'
+      calc (1 / m) * (∑ i : Fin (n + 1), l i * e i)
+          ≤ (1 / m) * m := mul_le_mul_of_nonneg_left hsum_le (div_nonneg zero_le_one hm_pos.le)
+        _ = 1 := one_div_mul_cancel hm_pos.ne'

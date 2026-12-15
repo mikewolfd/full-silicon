@@ -967,6 +967,32 @@ def coreai_specialization_cache_key_parts(
     return parts
 
 
+def apple_gpu_generation(hw: Mapping[str, Any] | None = None) -> int | None:
+    """Return the Apple Metal GPU family generation number (e.g. ``9`` for Apple9), or ``None``.
+
+    Reuses :func:`_parse_apple_gpu_family_num` across ``gpu_family``, ``mlx_architecture``, and
+    ``metal_plugin_name``, falling back to explicit ``supports_apple{11,10,9}`` flags when absent.
+    Calls :func:`probe_host_hardware` when ``hw is None``. Returns ``None`` for unknown, non-Apple,
+    or malformed/non-string entries without raising.
+    """
+    info = hw if hw is not None else probe_host_hardware()
+    if not isinstance(info, Mapping):
+        return None
+    for key in ("gpu_family", "mlx_architecture", "metal_plugin_name"):
+        raw = info.get(key)
+        if isinstance(raw, str):
+            fam = _parse_apple_gpu_family_num(raw)
+            if fam is not None and fam > 0:
+                return fam
+    if info.get("supports_apple11") is True:
+        return 11
+    if info.get("supports_apple10") is True:
+        return 10
+    if info.get("supports_apple9") is True:
+        return 9
+    return None
+
+
 def supports_apple10_nax(hw: dict[str, Any] | None = None) -> bool:
     """Return True if the host supports Apple10+ (M5/M6+) GPU Neural Accelerators (NAX) in MLX/Metal."""
     info = hw if hw is not None else probe_host_hardware()
@@ -2293,6 +2319,7 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "SUPPORTED_APPLE_SILICON_PROFILES",
     "TESTED_REFERENCE_HARDWARE",
+    "apple_gpu_generation",
     "coreai_specialization_cache_key_parts",
     "default_roofline_ceilings",
     "detect_apple10_d256_force_fused",
