@@ -742,7 +742,7 @@ def test_watermark_deferred_unmap_reuse_shared_and_pressure_reclaim() -> None:
     # Validation of watermark & target_free_pages.
     with pytest.raises(ValueError, match="non-negative"):
         SparseKvPagePool(max_phys_pages=16, deferred_unmap_low_watermark=-1, backend=backend)
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(ValueError, match="must be an int"):
         SparseKvPagePool(max_phys_pages=16, deferred_unmap_low_watermark=True, backend=backend)  # type: ignore[arg-type]
 
     # Default None disables deferred unmap (immediate reclamation).
@@ -1094,7 +1094,9 @@ def test_doc_typo_msl_export_and_unmap_validation_before_fence() -> None:
     unmap_body = mm[start:end]
     assert "skv_begin_unmap_fence(" not in unmap_body
     fence_pos = unmap_body.index("begin_unmap_fence_locked(ctx)")
-    assert unmap_body.index("buf_id < 0") < fence_pos
+    sm_pos = unmap_body.index("sync_mode != 0 && sync_mode != 1 && sync_mode != 2")
+    assert sm_pos < unmap_body.index("buf_id < 0") < fence_pos
+    assert "if (sync_mode != 0 && sync_mode != 1 && sync_mode != 2) return -1;" in unmap_body
     assert unmap_body.rindex("static_cast<size_t>(buf_id) >= ctx->vbufs.size()") < fence_pos
     assert unmap_body.rindex("virt_pages[i] >= vpages_limit") < fence_pos
     assert unmap_body.index("!ctx->ev_use") < fence_pos
@@ -1211,3 +1213,334 @@ def test_8l_b16_decode_deterministic_host_check_counts(monkeypatch: pytest.Monke
 
         for layer in layers:
             layer.close()
+
+
+def test_fast_path_rejects_non_int_and_numpy_fixed_width_overflow() -> None:
+    """NumPy NEP 50 fixed-width overflow (`int8`/`int32`/`uint8`), `int64`, `bool`, and `float` fall back safely."""
+    backend = _MockSparseBackend()
+    with SparseKvPagePool(max_phys_pages=512, slab_pages=128, backend=backend) as pool:
+        lock = _install_counting_lock(pool)
+        sb = SparseKvSlotBuffer(pool, b_slots=2, cap=256, n_kv=4, head_dim=256)
+        grp = SparseKvLayerGroup([sb])
+
+        # Slot 0: map pages 0..1 (16 tokens), then export page 1 [8, 16) so page 0 is private, page 1 is shared.
+        sb.ensure_mapped_for_write(0, 0, 16)
+        ek, ev = sb.export_prefix_pages(0, 8, 16)
+        backend.write_tok_word(pool._ctx, sb._k_buf_id, sb._virt_page(0, 1), 4242)
+        assert (sb._slot_writable_page_lo[0], sb._slot_mapped_page_hi[0]) == (0, 1)
+
+        # Warm the group's intersected window [0, 1) on slot 0.
+        assert grp.ensure_mapped_batch_for_write([0], [0], 1) == 0
+
+        # `np.int8(5) + 124` wraps to `np.int8(-127)` under NumPy 2.x NEP 50; must fall back to slow path,
+        # CoW-clone shared page 1, and map pages 2..16 (15 new page pairs) instead of returning 0!
+        cow_before = pool.cow_copies_total
+        lock.acquires = 0
+        added = sb.ensure_mapped_batch_for_write([0], [np.int8(5)], 125)  # type: ignore[list-item]
+        assert lock.acquires > 0
+        assert added == 15
+        assert pool.cow_copies_total == cow_before + 2
+        assert sb._slot_k_pages[0][1] != ek[0]
+        assert int(backend._ctxs[pool._ctx]["phys_mem"][ek[0], 0]) == 4242
+        pool.release_pages(list(ek + ev))
+
+        # Repeat `np.int8(5), s_len=125` on slot 1 through `SparseKvLayerGroup` (shared page 1 CoW trigger).
+        sb.ensure_mapped_for_write(1, 0, 16)
+        ek1, ev1 = sb.export_prefix_pages(1, 8, 16)
+        assert grp.ensure_mapped_batch_for_write([1], [0], 1) == 0
+        cow_before = pool.cow_copies_total
+        lock.acquires = 0
+        added_g = grp.ensure_mapped_batch_for_write([1], [np.int8(5)], 125)  # type: ignore[list-item]
+        assert lock.acquires > 0
+        assert added_g == 15
+        assert pool.cow_copies_total == cow_before + 2
+        assert sb._slot_k_pages[1][1] != ek1[0]
+        pool.release_pages(list(ek1 + ev1))
+
+        # `uint8` / `int32` overflow attempts must raise OOB `ValueError` instead of wrapping to valid pages.
+        for target in (sb, grp):
+            for bad_pos, sl in (
+                (np.uint8(250), 10),
+                (np.int32(2_147_483_645), 8),
+                (np.int8(120), 200),
+            ):
+                lock.acquires = 0
+                with pytest.raises(ValueError, match="out of bounds"):
+                    target.ensure_mapped_batch_for_write([0], [bad_pos], sl)  # type: ignore[list-item]
+                assert lock.acquires > 0
+
+        # Non-exact-`int` (`np.int64`, `np.int8`, `np.ndarray`, `bool`, `float`) always bypass fast path (s_len=1 & >1).
+        assert grp.ensure_mapped_batch_for_write([0], [0], 1) == 0
+        class _SubInt(int):
+            pass
+
+        for target in (sb, grp):
+            for sids_arg, pos_arg, sl in (
+                ([0], [np.int64(0)], 1),
+                ([np.int64(0)], [0], 1),
+                ([0], [np.int8(2)], 1),
+                ([np.int8(0)], [2], 2),
+                ([0], [np.uint8(1)], 1),
+                ([True], [0], 1),
+                ([0], [False], 1),
+                ([0], [1.0], 1),
+                ([0], [_SubInt(1)], 1),
+                ([_SubInt(0)], [1], 1),
+                (np.array([0], dtype=np.int8), np.array([0], dtype=np.int8), 1),
+            ):
+                lock.acquires = 0
+                assert target.ensure_mapped_batch_for_write(sids_arg, pos_arg, sl) == 0  # type: ignore[arg-type]
+                assert lock.acquires > 0
+
+            # `s_len <= 0` still returns 0 early even with non-int elements when lengths match.
+            assert target.ensure_mapped_batch_for_write([np.int8(0)], [np.int8(5)], 0) == 0  # type: ignore[list-item]
+            assert target.ensure_mapped_batch_for_write([-1], [0], -2) == 0
+
+            # Exact Python `int` still takes the zero-lock fast path for both `s_len=1` and `s_len>1`.
+            assert target.ensure_mapped_batch_for_write([0], [0], 1) == 0
+            lock.acquires = 0
+            assert target.ensure_mapped_batch_for_write([0, 1], [3, 4], 1) == 0
+            assert target.ensure_mapped_batch_for_write([0, 1], [0, 8], 8) == 0
+            assert lock.acquires == 0
+
+        _assert_window_invariant(backend, pool, [sb], expect_synced=True)
+        sb.close()
+
+
+def test_reclaim_deferred_v_unmap_failure_retry_reset_and_close() -> None:
+    """V `unmap_pages` failure during deferred reclaim keeps V tracked for clean retry, reset, and close."""
+    backend = _MockSparseBackend()
+    with SparseKvPagePool(
+        max_phys_pages=16, slab_pages=8, keep_warm_slabs=0, deferred_unmap_low_watermark=0, backend=backend
+    ) as pool:
+        sb = SparseKvSlotBuffer(pool, b_slots=2, cap=32, n_kv=4, head_dim=256)
+        sb_other = SparseKvSlotBuffer(pool, b_slots=1, cap=32, n_kv=4, head_dim=256)
+
+        # 1. Fail V unmap (+2), leaving K unmapped and V stranded -> retry unmaps V only (1 backend unmap call).
+        sb.ensure_mapped_for_write(0, 0, 8)  # 2 phys pages
+        sb.reset_slots([0])
+        assert pool.deferred_phys_pages == 2 and sb.deferred_phys_pages == 2
+        backend.fail_unmap_call = backend.unmap_calls + 2  # K succeeds (+1), V fails (+2)
+        with pytest.raises(RuntimeError, match="Injected unmap_pages failure"):
+            pool.reclaim_deferred_pages()
+        backend.fail_unmap_call = None
+
+        assert sb._slot_k_pages[0][0] is None and sb._slot_v_pages[0][0] is not None
+        assert sb.slot_deferred_pages(0) == (0, 1)
+        assert sb.slot_mapped_pages(0) == (0, 1)
+        assert sb.slot_active_pages(0) == (0, 0)
+        assert sb.deferred_page_pairs == 1
+        assert sb.deferred_phys_pages == 1
+        assert pool.deferred_phys_pages == 1
+        assert pool.allocated_phys_pages == 1
+
+        u_before = backend.unmap_calls
+        assert pool.reclaim_deferred_pages() == 1
+        assert backend.unmap_calls == u_before + 1  # K skipped (already None), V unmapped!
+        assert sb._slot_v_pages[0][0] is None
+        assert sb.slot_deferred_pages(0) == (0, 0)
+        assert sb.deferred_page_pairs == 0
+        assert sb.deferred_phys_pages == 0
+        assert pool.deferred_phys_pages == 0
+        assert pool.allocated_phys_pages == 0
+
+        # 2. After V failure on slot 0, `reset_slots([0])` unmaps V and subtracts 1 (not 2), keeping slot 1's 2 intact.
+        sb.ensure_mapped_for_write(0, 0, 8)
+        sb.ensure_mapped_for_write(1, 0, 8)
+        sb.reset_slots([0, 1])
+        assert pool.deferred_phys_pages == 4
+        backend.fail_unmap_call = backend.unmap_calls + 2
+        with pytest.raises(RuntimeError, match="Injected unmap_pages failure"):
+            sb.reclaim_deferred_pages([0])
+        backend.fail_unmap_call = None
+        assert pool.deferred_phys_pages == 3 and sb.deferred_phys_pages == 3
+
+        assert sb.reset_slots([0]) == 1
+        assert sb._slot_v_pages[0][0] is None
+        assert sb.deferred_page_pairs == 1
+        assert sb.deferred_phys_pages == 2
+        assert pool.deferred_phys_pages == 2
+        assert sb.slot_deferred_pages(1) == (1, 1)
+
+        # 3. Cross-thread `close()` with stranded V subtracts 1 (not 2), preserving `sb_other`'s 2 deferred pages.
+        sb_other.ensure_mapped_for_write(0, 0, 8)
+        sb_other.reset_slots([0])
+        assert pool.deferred_phys_pages == 4
+        backend.fail_unmap_call = backend.unmap_calls + 2
+        with pytest.raises(RuntimeError, match="Injected unmap_pages failure"):
+            sb.reclaim_deferred_pages([1])
+        backend.fail_unmap_call = None
+        assert pool.deferred_phys_pages == 3  # 1 stranded V on sb + 2 on sb_other
+
+        t = threading.Thread(target=sb.close)
+        t.start()
+        t.join(timeout=5.0)
+        assert pool.deferred_phys_pages == 2
+        assert pool.drain_retired_cross_thread() == 1
+        assert pool.allocated_phys_pages == 2
+        sb_other.close()
+        assert pool.deferred_phys_pages == 0 and pool.allocated_phys_pages == 0
+
+
+def test_strict_stdlib_int_validation_rejects_np_bool_float_str_and_accepts_np_int64() -> None:
+    backend = _MockSparseBackend()
+    for bad in (True, False, np.bool_(True), np.bool_(False), 1.5, 2.0, "4", "abc"):
+        with pytest.raises(ValueError, match="must be an int"):
+            SparseKvPagePool(max_phys_pages=16, deferred_unmap_low_watermark=bad, backend=backend)  # type: ignore[arg-type]
+
+    with SparseKvPagePool(
+        max_phys_pages=16, deferred_unmap_low_watermark=np.int64(4), backend=backend  # type: ignore[arg-type]
+    ) as pool:
+        assert pool.deferred_unmap_low_watermark == 4
+        assert type(pool.deferred_unmap_low_watermark) is int
+        for bad in (True, np.bool_(True), 1.5, "4"):
+            with pytest.raises(ValueError, match="must be an int"):
+                pool.deferred_unmap_low_watermark = bad  # type: ignore[assignment]
+            with pytest.raises(ValueError, match="must be an int"):
+                pool.reclaim_deferred_pages(target_free_pages=bad)  # type: ignore[arg-type]
+        pool.deferred_unmap_low_watermark = np.int64(2)  # type: ignore[assignment]
+        assert pool.deferred_unmap_low_watermark == 2 and type(pool.deferred_unmap_low_watermark) is int
+        assert pool.reclaim_deferred_pages(target_free_pages=np.int64(8)) == 0  # type: ignore[arg-type]
+
+        bid, _, _ = pool.alloc_virtual_buffer(4)
+        for bad in (True, np.bool_(True), np.bool_(False), 1.5, "0"):
+            with pytest.raises(ValueError, match="unmap_pages"):
+                pool.unmap_pages(bad, [0])  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="unmap_pages"):
+                pool.unmap_pages(bid, [bad])  # type: ignore[list-item]
+        assert backend.unmap_calls == 0 and backend.begin_unmap_fences == 0
+
+        pool.unmap_pages(np.int64(bid), [np.int64(0), np.int64(3)])  # type: ignore[arg-type,list-item]
+        assert backend.unmap_calls == 1 and backend.begin_unmap_fences == 1
+
+
+def test_layer_group_empty_duplicate_and_heterogeneous_reset_atomicity() -> None:
+    backend = _MockSparseBackend()
+    empty_grp = SparseKvLayerGroup([])
+    assert empty_grp.is_hoistable is False
+    assert empty_grp.ensure_mapped_batch_for_write([0], [0], 1) == 0
+    assert empty_grp.reset_slots([0]) == 0
+    assert empty_grp.reclaim_deferred_pages() == 0
+
+    with SparseKvPagePool(
+        max_phys_pages=32, slab_pages=8, deferred_unmap_low_watermark=0, backend=backend
+    ) as pool, SparseKvPagePool(
+        max_phys_pages=32, slab_pages=8, deferred_unmap_low_watermark=0, backend=backend
+    ) as pool_b:
+        sb4 = SparseKvSlotBuffer(pool, b_slots=4, cap=32, n_kv=4, head_dim=256)
+        sb2 = SparseKvSlotBuffer(pool, b_slots=2, cap=32, n_kv=4, head_dim=256)
+        sb2_other = SparseKvSlotBuffer(pool_b, b_slots=2, cap=32, n_kv=4, head_dim=256)
+
+        # Duplicate layers in group: reclaim_deferred_pages emits exact 1 K + 1 V unmap call (2 total, not 4).
+        sb4.ensure_mapped_for_write(0, 0, 8)
+        sb4.reset_slots([0])
+        dup_grp = SparseKvLayerGroup([sb4, sb4])
+        u_before = backend.unmap_calls
+        bf_before = backend.begin_unmap_fences
+        assert dup_grp.reclaim_deferred_pages() == 2
+        assert backend.unmap_calls == u_before + 2
+        assert backend.begin_unmap_fences == bf_before + 1
+        assert pool.deferred_phys_pages == 0
+
+        # Direct pool helper deduplicates `(id(sb), sid, lp)` even across duplicate targets and slot_ids.
+        sb4.ensure_mapped_for_write(0, 0, 8)
+        sb4.reset_slots([0])
+        u_before = backend.unmap_calls
+        with pool._lock:
+            freed = pool._reclaim_deferred_from_buffers_locked(
+                [(sb4, [0, 0]), (sb4, [0])], target_free_pages=None, deferred_fence=False
+            )
+        assert freed == 2 and backend.unmap_calls == u_before + 2
+
+        # Heterogeneous group reset_slots with OOB sid on layer 1 MUST NOT partially mutate layer 0.
+        sb4.ensure_mapped_for_write(3, 0, 8)
+        sb2.ensure_mapped_for_write(0, 0, 8)
+        sb2_other.ensure_mapped_for_write(0, 0, 8)
+        for het_grp in (SparseKvLayerGroup([sb4, sb2]), SparseKvLayerGroup([sb4, sb2_other])):
+            assert het_grp.is_hoistable is False
+            u_before = backend.unmap_calls
+            bf_before = backend.begin_unmap_fences
+            with pytest.raises(ValueError, match="out of bounds"):
+                het_grp.reset_slots([3], force_unmap=True)
+            assert sb4.slot_mapped_pages(3) == (1, 1)
+            assert sb4.slot_deferred_pages(3) == (0, 0)
+            assert (sb4._slot_writable_page_lo[3], sb4._slot_mapped_page_hi[3]) == (0, 1)
+            assert backend.unmap_calls == u_before and backend.begin_unmap_fences == bf_before
+
+        sb4.close()
+        sb2.close()
+        sb2_other.close()
+
+
+def test_reset_slots_after_pool_close_fails_closed_without_mutation() -> None:
+    backend = _MockSparseBackend()
+    pool = SparseKvPagePool(max_phys_pages=16, slab_pages=8, deferred_unmap_low_watermark=0, backend=backend)
+    sb = SparseKvSlotBuffer(pool, b_slots=2, cap=32, n_kv=4, head_dim=256)
+    sb.ensure_mapped_for_write(0, 0, 8)
+    kp0 = sb._slot_k_pages[0][0]
+    pool.close()
+    assert pool.deferred_phys_pages == 0
+    assert sb.needs_unmap_on_reset([0]) is False
+    with pytest.raises(RuntimeError, match="SparseKvPagePool is closed"):
+        sb.reset_slots([0])
+    assert pool.deferred_phys_pages == 0
+    assert sb._slot_k_pages[0][0] == kp0
+    sb.close()
+    assert sb.reset_slots([0]) == 0
+
+
+def test_alloc_pressure_reclaim_reuses_emptied_slab_without_churn() -> None:
+    backend = _MockSparseBackend()
+    # 1. Single slab emptied by pressure reclaim is immediately reused (zero `release_slab` churn).
+    with SparseKvPagePool(
+        max_phys_pages=4, slab_pages=4, keep_warm_slabs=0, deferred_unmap_low_watermark=0, backend=backend
+    ) as pool:
+        sb = SparseKvSlotBuffer(pool, b_slots=1, cap=32, n_kv=4, head_dim=256)
+        sb.ensure_mapped_for_write(0, 0, 16)  # 4 pages -> fills slab 0
+        sb.reset_slots([0])  # deferred
+        assert pool.has_uncommitted_fence is False
+        assert pool.allocated_slab_count == 1
+        backend.events.clear()
+        fresh = pool.alloc_pages(4)
+        assert len(fresh) == 4
+        assert not any(ev[0] == "release_slab" for ev in backend.events)
+        assert pool.slabs_reclaimed_total == 0
+        assert pool.allocated_slab_count == 1
+        assert pool.deferred_phys_pages == 0
+        pool.release_pages(fresh)
+        sb.close()
+
+    # 2. Two slabs emptied by pressure reclaim for 1 K/V pair: slab 0 reused, only slab 1 released.
+    with SparseKvPagePool(
+        max_phys_pages=8, slab_pages=4, keep_warm_slabs=0, deferred_unmap_low_watermark=6, backend=backend
+    ) as pool:
+        sb = SparseKvSlotBuffer(pool, b_slots=1, cap=64, n_kv=4, head_dim=256)
+        sb.ensure_mapped_for_write(0, 0, 32)  # 8 pages -> fills slabs 0 & 1
+        sb.reset_slots([0], force_unmap=False)  # free=0 < 6 -> unmaps immediately, so temporarily lower wm
+        pool.deferred_unmap_low_watermark = 0
+        sb.ensure_mapped_for_write(0, 0, 32)  # 8 pages -> slabs 0 & 1
+        sb.reset_slots([0])  # all 8 deferred
+        pool.deferred_unmap_low_watermark = 6
+        backend.events.clear()
+        rel_before = pool.slabs_reclaimed_total
+        kp, vp = pool.alloc_kv_pages(1)  # target = 2 + 6 = 8 -> reclaims both slabs, reuses slab 0
+        assert len(kp) == 1 and len(vp) == 1
+        assert pool.slabs_reclaimed_total == rel_before + 1
+        assert pool.allocated_slab_count == 1
+        released_ids = [ev[1] for ev in backend.events if ev[0] == "release_slab"]
+        assert released_ids == [1]
+        pool.release_pages(kp + vp)
+        sb.close()
+
+    # 3. OOM after reclaiming deferred pages still flushes empty slabs before raising `MemoryError`.
+    with SparseKvPagePool(
+        max_phys_pages=8, slab_pages=4, keep_warm_slabs=0, deferred_unmap_low_watermark=0, backend=backend
+    ) as pool:
+        sb = SparseKvSlotBuffer(pool, b_slots=1, cap=32, n_kv=4, head_dim=256)
+        sb.ensure_mapped_for_write(0, 0, 16)  # 4 pages -> slab 0
+        sb.reset_slots([0])  # deferred
+        with pytest.raises(MemoryError, match="SparseKvPagePool OOM"):
+            pool.alloc_pages(10)
+        assert pool.allocated_slab_count == 0
+        assert pool.slabs_reclaimed_total == 1
+        sb.close()

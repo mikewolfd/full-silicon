@@ -58,6 +58,7 @@ from dataclasses import dataclass
 import hashlib
 import importlib.machinery
 import importlib.util
+import operator
 import os
 from pathlib import Path
 import platform
@@ -77,6 +78,8 @@ _GIB: int = 1 << 30
 _DECIMAL_GB: int = 1_000_000_000
 STANDARD_UMA_BUCKETS_GB: tuple[int, ...] = (8, 16, 24, 36, 48)
 DEFAULT_UMA_POLICY_FRACTION: float = 0.78
+_IS_ALL_EXACT_INTS = frozenset((int,)).issuperset
+_FAST_INT_SEQ_TYPES = (list, tuple, range)
 
 # ---------------------------------------------------------------------------
 # Embedded Zero-Spill Metal 3 Kernels (verified 0 B spill on AGX Apple9/Apple10)
@@ -829,6 +832,7 @@ int32_t skv_unmap_pages(void* ctx_ptr,
                         uint64_t count,
                         int32_t sync_mode) {
   if (!ctx_ptr || !virt_pages || count == 0) return -1;
+  if (sync_mode != 0 && sync_mode != 1 && sync_mode != 2) return -1;
   if (buf_id < 0) return -2;
   @autoreleasepool {
     auto* ctx = static_cast<SparseKvContext*>(ctx_ptr);
@@ -2224,6 +2228,19 @@ def compute_sparse_kv_geometry(
     return tok_bytes, toks_per_page, cap_aligned, pages_per_slot
 
 
+def _as_strict_int(value: Any, label: str) -> int:
+    """Convert an exact integer (including `operator.index` types like `np.int64`) to `int`.
+
+    Rejects `bool`, `np.bool_`, `float`, and `str` with `ValueError` without importing `numpy`.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an int, got {value!r}")
+    try:
+        return int(operator.index(value))
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an int, got {value!r}") from exc
+
+
 class SparseKvPagePool:
     """Growable/shrinkable slabbed `MTLHeapTypePlacement` (`MTLSparsePageSize16`) page pool.
 
@@ -2236,9 +2253,7 @@ class SparseKvPagePool:
     def _validate_low_watermark(value: int | None) -> int | None:
         if value is None:
             return None
-        if isinstance(value, bool):
-            raise ValueError(f"deferred_unmap_low_watermark must be a non-negative int or None, got {value!r}")
-        wm = int(value)
+        wm = _as_strict_int(value, "deferred_unmap_low_watermark")
         if wm < 0:
             raise ValueError(f"deferred_unmap_low_watermark must be non-negative, got {wm}")
         return wm
@@ -2425,17 +2440,13 @@ class SparseKvPagePool:
     def _validate_vbuf_pages_locked(
         self, fn_name: str, buf_id: int, virt_pages: Sequence[int]
     ) -> tuple[int, list[int]]:
-        if isinstance(buf_id, bool):
-            raise ValueError(f"{fn_name}: invalid virtual buffer id {buf_id!r}")
-        bid = int(buf_id)
+        bid = _as_strict_int(buf_id, f"{fn_name}: virtual buffer id")
         limit = self._vbuf_pages.get(bid)
         if limit is None:
             raise ValueError(f"{fn_name}: invalid or released virtual buffer id {bid}")
         v_list: list[int] = []
         for raw_v in virt_pages:
-            if isinstance(raw_v, bool):
-                raise ValueError(f"{fn_name}: virtual page index must be an int, got {raw_v!r}")
-            v = int(raw_v)
+            v = _as_strict_int(raw_v, f"{fn_name}: virtual page index")
             if v < 0 or v >= limit:
                 raise ValueError(
                     f"{fn_name}: virtual page index {v} out of bounds for buffer {bid} (limit={limit})"
@@ -2501,12 +2512,14 @@ class SparseKvPagePool:
             need_free = int(target_free_pages) - cur_free
 
         plan: list[tuple[SparseKvSlotBuffer, list[tuple[int, int]], list[int], list[int]]] = []
+        seen_keys: set[tuple[int, int, int]] = set()
         expected_free = 0
         refcounts = self._refcounts
         done = False
         for sb, slot_ids in targets:
             if done or sb._closed or sb._deferred_page_pairs <= 0:
                 continue
+            sb_id = id(sb)
             sids = range(sb.b_slots) if slot_ids is None else slot_ids
             sb_pairs: list[tuple[int, int]] = []
             k_vpages: list[int] = []
@@ -2519,6 +2532,10 @@ class SparseKvPagePool:
                 v_row = sb._slot_v_pages[sid]
                 # Reclaim higher-offset tail pages first so lower prefix offsets stay warm for reuse.
                 for lp in sorted(dset, reverse=True):
+                    key = (sb_id, sid, lp)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
                     kp = k_row[lp]
                     vp = v_row[lp]
                     vpage = sb._virt_page(sid, lp)
@@ -2568,11 +2585,8 @@ class SparseKvPagePool:
                         sb._mapped_k_count -= 1
                         all_rel.append(kp)
                         reclaimed_unmapped += 1
-                    dset = sb._slot_deferred_pages[sid]
-                    if lp in dset:
-                        dset.remove(lp)
-                        sb._deferred_page_pairs -= 1
-                        self._deferred_pages = max(0, self._deferred_pages - 2)
+                        if lp in sb._slot_deferred_pages[sid]:
+                            self._deferred_pages = max(0, self._deferred_pages - 1)
                     sb._invalidate_slot_range(sid, lp, lp + 1)
                 if v_vpages:
                     self._backend.unmap_pages(self._ctx, sb._v_buf_id, v_vpages, 2)
@@ -2586,6 +2600,13 @@ class SparseKvPagePool:
                         sb._mapped_v_count -= 1
                         all_rel.append(vp)
                         reclaimed_unmapped += 1
+                        if lp in sb._slot_deferred_pages[sid]:
+                            self._deferred_pages = max(0, self._deferred_pages - 1)
+                    if sb._slot_k_pages[sid][lp] is None and sb._slot_v_pages[sid][lp] is None:
+                        dset = sb._slot_deferred_pages[sid]
+                        if lp in dset:
+                            dset.remove(lp)
+                            sb._deferred_page_pairs = max(0, sb._deferred_page_pairs - 1)
         finally:
             if reclaimed_unmapped:
                 self.deferred_unmap_reclaims_total += reclaimed_unmapped
@@ -2610,12 +2631,14 @@ class SparseKvPagePool:
         When set, stops once `free_phys_pages >= target_free_pages` (reclaiming tail pages first).
         Must run on the owning GPU thread when deferred pages are present.
         """
-        if target_free_pages is not None and (isinstance(target_free_pages, bool) or int(target_free_pages) < 0):
-            raise ValueError(f"target_free_pages must be a non-negative int or None, got {target_free_pages!r}")
+        eff_target: int | None = None
+        if target_free_pages is not None:
+            eff_target = _as_strict_int(target_free_pages, "target_free_pages")
+            if eff_target < 0:
+                raise ValueError(f"target_free_pages must be non-negative, got {eff_target}")
         with self._lock:
             if self._closed or self._ctx == 0 or self._deferred_pages <= 0:
                 return 0
-            eff_target = None if target_free_pages is None else int(target_free_pages)
             return self._reclaim_deferred_from_buffers_locked(
                 [(sb, None) for sb in list(self._slot_buffers)],
                 target_free_pages=eff_target,
@@ -2633,11 +2656,13 @@ class SparseKvPagePool:
         target = needed_pages if low_wm is None else max(needed_pages, needed_pages + low_wm)
         if avail >= target:
             return
+        # Defer slab flushing until after `_alloc_from_slabs_locked` (or before OOM) so a
+        # just-emptied slab is immediately reused without `MTLHeap` release/recreate churn.
         self._reclaim_deferred_from_buffers_locked(
             [(sb, None) for sb in list(self._slot_buffers)],
             target_free_pages=min(target, self.max_phys_pages),
             deferred_fence=self._has_uncommitted_fence,
-            flush_slabs=True,
+            flush_slabs=False,
         )
 
     def trim_empty_slabs(self, *, sync: bool = True, reclaim_deferred: bool = True) -> int:
@@ -2731,6 +2756,8 @@ class SparseKvPagePool:
             self._reclaim_deferred_for_alloc_locked(n)
             avail = self.max_phys_pages - self._allocated_pages
             if avail < n:
+                if self._pending_empty_slabs and not self._has_uncommitted_fence:
+                    self._flush_empty_slabs_locked(sync=False)
                 self.oom_rejections += 1
                 hint = (
                     f" ({self._deferred_pages} deferred pages await GPU-thread reclaim)"
@@ -2741,7 +2768,10 @@ class SparseKvPagePool:
                     f"SparseKvPagePool OOM: requested {n} pages ({n * self.page_size_bytes} B), "
                     f"only {avail} free of {self.max_phys_pages}{hint}"
                 )
-            return self._alloc_from_slabs_locked(n)
+            out = self._alloc_from_slabs_locked(n)
+            if self._pending_empty_slabs and not self._has_uncommitted_fence:
+                self._flush_empty_slabs_locked(sync=False)
+            return out
 
     def alloc_kv_pages(self, n_pairs: int) -> tuple[list[int], list[int]]:
         """Atomically allocate `n_pairs` K pages and `n_pairs` V pages under a single lock acquisition."""
@@ -2756,6 +2786,8 @@ class SparseKvPagePool:
             self._reclaim_deferred_for_alloc_locked(2 * n)
             avail = self.max_phys_pages - self._allocated_pages
             if avail < 2 * n:
+                if self._pending_empty_slabs and not self._has_uncommitted_fence:
+                    self._flush_empty_slabs_locked(sync=False)
                 self.oom_rejections += 1
                 hint = (
                     f" ({self._deferred_pages} deferred pages await GPU-thread reclaim)"
@@ -2768,6 +2800,8 @@ class SparseKvPagePool:
                 )
             k_phys = self._alloc_from_slabs_locked(n)
             v_phys = self._alloc_from_slabs_locked(n)
+            if self._pending_empty_slabs and not self._has_uncommitted_fence:
+                self._flush_empty_slabs_locked(sync=False)
             return k_phys, v_phys
 
     def _retain_pages_locked(self, phys_pages: Sequence[int], *, bump_epoch: bool = True) -> None:
@@ -3343,13 +3377,29 @@ class SparseKvSlotBuffer:
             return len(uniq) * self.pool.page_size_bytes
         return (self._mapped_k_count + self._mapped_v_count) * self.pool.page_size_bytes
 
+    def _count_deferred_phys_pages(self) -> int:
+        if self._deferred_page_pairs <= 0:
+            return 0
+        total = 0
+        for sid, dset in enumerate(self._slot_deferred_pages):
+            if not dset:
+                continue
+            k_row = self._slot_k_pages[sid]
+            v_row = self._slot_v_pages[sid]
+            for lp in dset:
+                if k_row[lp] is not None:
+                    total += 1
+                if v_row[lp] is not None:
+                    total += 1
+        return total
+
     @property
     def deferred_page_pairs(self) -> int:
         return self._deferred_page_pairs
 
     @property
     def deferred_phys_pages(self) -> int:
-        return 2 * self._deferred_page_pairs
+        return self._count_deferred_phys_pages()
 
     def slot_mapped_pages(self, slot_id: int) -> tuple[int, int]:
         """Return physically mapped `(k_pages, v_pages)` for `slot_id` (including deferred-unmap pages)."""
@@ -3361,8 +3411,14 @@ class SparseKvSlotBuffer:
     def slot_deferred_pages(self, slot_id: int) -> tuple[int, int]:
         """Return `(k_pages, v_pages)` currently kept mapped on `slot_id` via deferred unmap."""
         sid = self._check_slot(slot_id)
-        nd = len(self._slot_deferred_pages[sid]) if sid < len(self._slot_deferred_pages) else 0
-        return nd, nd
+        dset = self._slot_deferred_pages[sid] if sid < len(self._slot_deferred_pages) else None
+        if not dset:
+            return 0, 0
+        k_row = self._slot_k_pages[sid]
+        v_row = self._slot_v_pages[sid]
+        dk = sum(1 for lp in dset if k_row[lp] is not None)
+        dv = sum(1 for lp in dset if v_row[lp] is not None)
+        return dk, dv
 
     def slot_active_pages(self, slot_id: int) -> tuple[int, int]:
         """Return active (non-deferred) mapped `(k_pages, v_pages)` for `slot_id`."""
@@ -3529,41 +3585,53 @@ class SparseKvSlotBuffer:
         *,
         deferred_fence: bool = False,
     ) -> int:
-        """Batch-map missing pages and GPU-CoW any shared pages for per-slot write spans."""
+        """Batch-map missing pages and GPU-CoW any shared pages for per-slot write spans.
+
+        Fast-path hits avoid `pool._lock` by checking each slot's verified `[lo, hi)` private
+        writable window and `pool._retain_epoch`; callers must not race unsynchronized concurrent
+        `retain_pages()` on a `refcount == 1` slot page or `close()` against an active GPU write.
+        """
         n_slots = len(slot_ids)
         if n_slots == 0:
             return 0
-        # O(1)-per-slot lock-free, allocation-free fast path when every target page sits inside
-        # its slot's verified private writable window `[lo, hi)` and no unattributed retain
-        # (or pool close) occurred since this buffer last synced `pool._retain_epoch`.
-        if (
-            type(s_len) is int
-            and len(start_positions) == n_slots
-            and self._seen_retain_epoch == self.pool._retain_epoch
-            and 0 <= min(slot_ids)
-            and max(slot_ids) < self.b_slots
-        ):
+        # Lock-free O(1)-per-slot fast path (no list/set/dict allocations). Requires exact Python
+        # `int` elements in standard `(list, tuple, range)` sequences before checking bounds or
+        # adding `end_off`, so fixed-width `np.integer` (NEP 50 wrap), `bool`, and `float` fall
+        # back to the slow path. Checked in C via `_IS_ALL_EXACT_INTS` + `min`/`max` (after
+        # verifying all elements are exact `int`) to avoid per-element Python `type()` call overhead.
+        if type(s_len) is int and len(start_positions) == n_slots:
             if s_len <= 0:
                 return 0
-            win_lo = self._slot_writable_page_lo
-            win_hi = self._slot_mapped_page_hi
-            tpp = self.toks_per_page
-            if s_len == 1:
-                for raw_sid, raw_pos in zip(slot_ids, start_positions):
-                    if not (win_lo[raw_sid] <= raw_pos // tpp < win_hi[raw_sid]):
-                        break
+            if (
+                self._seen_retain_epoch == self.pool._retain_epoch
+                and type(slot_ids) in _FAST_INT_SEQ_TYPES
+                and type(start_positions) in _FAST_INT_SEQ_TYPES
+                and _IS_ALL_EXACT_INTS(map(type, slot_ids))
+                and _IS_ALL_EXACT_INTS(map(type, start_positions))
+                and 0 <= min(slot_ids)
+                and max(slot_ids) < self.b_slots
+            ):
+                win_lo = self._slot_writable_page_lo
+                win_hi = self._slot_mapped_page_hi
+                tpp = self.toks_per_page
+                if s_len == 1:
+                    for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                        if not (win_lo[raw_sid] <= (raw_pos // tpp) < win_hi[raw_sid]):
+                            break
+                    else:
+                        return 0
                 else:
-                    return 0
-            else:
-                end_off = s_len - 1
-                for raw_sid, raw_pos in zip(slot_ids, start_positions):
-                    if not (
-                        win_lo[raw_sid] <= raw_pos // tpp
-                        and (raw_pos + end_off) // tpp < win_hi[raw_sid]
-                    ):
-                        break
-                else:
-                    return 0
+                    end_off = s_len - 1
+                    for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                        if not (
+                            win_lo[raw_sid]
+                            <= (raw_pos // tpp)
+                            <= ((raw_pos + end_off) // tpp)
+                            < win_hi[raw_sid]
+                        ):
+                            break
+                    else:
+                        return 0
 
         if len(start_positions) != n_slots:
             raise ValueError("slot_ids and start_positions length mismatch")
@@ -3791,15 +3859,21 @@ class SparseKvSlotBuffer:
             # Mutate metadata ONLY after both K & V mappings succeed.
             dset = self._slot_deferred_pages[sid]
             cleared_deferred = 0
+            cleared_deferred_pages = 0
             for offset, lp in enumerate(range(p0, p1)):
-                k_row[lp] = k_list[offset]
-                v_row[lp] = v_list[offset]
                 if lp in dset:
+                    if k_row[lp] is not None:
+                        cleared_deferred_pages += 1
+                    if v_row[lp] is not None:
+                        cleared_deferred_pages += 1
                     dset.remove(lp)
                     cleared_deferred += 1
+                k_row[lp] = k_list[offset]
+                v_row[lp] = v_list[offset]
             if cleared_deferred:
-                self._deferred_page_pairs -= cleared_deferred
-                self.pool._deferred_pages = max(0, self.pool._deferred_pages - 2 * cleared_deferred)
+                self._deferred_page_pairs = max(0, self._deferred_page_pairs - cleared_deferred)
+            if cleared_deferred_pages:
+                self.pool._deferred_pages = max(0, self.pool._deferred_pages - cleared_deferred_pages)
             self._mapped_k_count += n_pages - old_k_cnt
             self._mapped_v_count += n_pages - old_v_cnt
             if old_pages:
@@ -3968,11 +4042,11 @@ class SparseKvSlotBuffer:
 
     def needs_unmap_on_reset(self, slot_ids: Sequence[int]) -> bool:
         """Return True iff `reset_slots(slot_ids)` will unmap at least one page under current policy."""
-        if not slot_ids or self._closed:
+        if not slot_ids or self._closed or self.pool._closed:
             return False
         sids = list(dict.fromkeys(self._check_slot(raw_sid) for raw_sid in slot_ids))
         with self.pool._lock:
-            if self._closed:
+            if self._closed or self.pool._closed:
                 return False
             low_wm = self.pool._deferred_unmap_low_watermark
             defer_ok = (low_wm is not None) and (
@@ -4040,6 +4114,7 @@ class SparseKvSlotBuffer:
         with self.pool._lock:
             if self._closed:
                 return 0
+            self.pool._require_open()
             if self.pool._gpu_thread_id is not None and threading.get_ident() != self.pool._gpu_thread_id:
                 self.pool._check_gpu_thread("reset_slots")
             low_wm = self.pool._deferred_unmap_low_watermark
@@ -4054,6 +4129,7 @@ class SparseKvSlotBuffer:
             rel_pages: list[int] = []
             newly_deferred = 0
             removed_deferred = 0
+            removed_deferred_pages = 0
 
             for sid in sids:
                 self._invalidate_slot_window(sid)
@@ -4081,6 +4157,10 @@ class SparseKvSlotBuffer:
                             newly_deferred += 1
                     else:
                         if is_deferred:
+                            if kp is not None:
+                                removed_deferred_pages += 1
+                            if vp is not None:
+                                removed_deferred_pages += 1
                             dset.remove(lp)
                             removed_deferred += 1
                         if kp is not None:
@@ -4096,8 +4176,10 @@ class SparseKvSlotBuffer:
 
             delta_pairs = newly_deferred - removed_deferred
             if delta_pairs:
-                self._deferred_page_pairs += delta_pairs
-                self.pool._deferred_pages = max(0, self.pool._deferred_pages + 2 * delta_pairs)
+                self._deferred_page_pairs = max(0, self._deferred_page_pairs + delta_pairs)
+            delta_pages = 2 * newly_deferred - removed_deferred_pages
+            if delta_pages:
+                self.pool._deferred_pages = max(0, self.pool._deferred_pages + delta_pages)
             if newly_deferred:
                 self.pool.deferred_unmap_skips_total += 2 * newly_deferred
 
@@ -4143,9 +4225,8 @@ class SparseKvSlotBuffer:
                         self._closed = True
                         self._invalidate_all_windows()
                         if self._deferred_page_pairs:
-                            self.pool._deferred_pages = max(
-                                0, self.pool._deferred_pages - 2 * self._deferred_page_pairs
-                            )
+                            rem_def = self._count_deferred_phys_pages()
+                            self.pool._deferred_pages = max(0, self.pool._deferred_pages - rem_def)
                             self._deferred_page_pairs = 0
                         for dset in self._slot_deferred_pages:
                             dset.clear()
@@ -4158,6 +4239,7 @@ class SparseKvSlotBuffer:
                     # Cross-thread or interpreter shutdown: never release pages or virtual buffers
                     # without an unmap fence on the owning GPU thread; clear slot metadata and
                     # enqueue retirement for fenced drainage on the owning GPU thread.
+                    rem_def = self._count_deferred_phys_pages()
                     k_vpages: list[int] = []
                     v_vpages: list[int] = []
                     rel: list[int] = []
@@ -4173,11 +4255,9 @@ class SparseKvSlotBuffer:
                                 v_vpages.append(self._virt_page(sid, lp))
                                 rel.append(vp)
                                 self._slot_v_pages[sid][lp] = None
-                    if self._deferred_page_pairs:
-                        self.pool._deferred_pages = max(
-                            0, self.pool._deferred_pages - 2 * self._deferred_page_pairs
-                        )
-                        self._deferred_page_pairs = 0
+                    if rem_def:
+                        self.pool._deferred_pages = max(0, self.pool._deferred_pages - rem_def)
+                    self._deferred_page_pairs = 0
                     for dset in self._slot_deferred_pages:
                         dset.clear()
                     self._mapped_k_count = 0
@@ -4300,45 +4380,56 @@ class SparseKvLayerGroup:
         *,
         deferred_fence: bool = False,
     ) -> int:
-        """Hoisted multi-layer `ensure_mapped_batch_for_write` with a single batched map fence."""
+        """Hoisted multi-layer `ensure_mapped_batch_for_write` with a single batched map fence.
+
+        Fast-path hits avoid `pool._lock` by checking the intersected `[lo, hi)` window,
+        `pool._retain_epoch`, and each layer's `_window_version`; callers must not race
+        unsynchronized concurrent `retain_pages()` on a `refcount == 1` slot page or `close()`
+        against an active GPU write.
+        """
         layers = self.layers
         n_slots = len(slot_ids)
         if not layers or n_slots == 0:
             return 0
-        if (
-            self._hoistable
-            and type(s_len) is int
-            and len(start_positions) == n_slots
-            and self.pool is not None
-            and self._cached_retain_epoch == self.pool._retain_epoch
-            and 0 <= min(slot_ids)
-            and max(slot_ids) < self.b_slots
-        ):
+        if type(s_len) is int and len(start_positions) == n_slots:
             if s_len <= 0:
                 return 0
-            for layer, ver in self._layer_ver_pairs:
-                if layer._window_version != ver:
-                    break
-            else:
-                win_lo = self._slot_writable_page_lo
-                win_hi = self._slot_mapped_page_hi
-                tpp = self.toks_per_page
-                if s_len == 1:
-                    for raw_sid, raw_pos in zip(slot_ids, start_positions):
-                        if not (win_lo[raw_sid] <= raw_pos // tpp < win_hi[raw_sid]):
-                            break
-                    else:
-                        return 0
+            if (
+                self._hoistable
+                and self.pool is not None
+                and self._cached_retain_epoch == self.pool._retain_epoch
+                and type(slot_ids) in _FAST_INT_SEQ_TYPES
+                and type(start_positions) in _FAST_INT_SEQ_TYPES
+                and _IS_ALL_EXACT_INTS(map(type, slot_ids))
+                and _IS_ALL_EXACT_INTS(map(type, start_positions))
+                and 0 <= min(slot_ids)
+                and max(slot_ids) < self.b_slots
+            ):
+                for layer, ver in self._layer_ver_pairs:
+                    if layer._window_version != ver:
+                        break
                 else:
-                    end_off = s_len - 1
-                    for raw_sid, raw_pos in zip(slot_ids, start_positions):
-                        if not (
-                            win_lo[raw_sid] <= raw_pos // tpp
-                            and (raw_pos + end_off) // tpp < win_hi[raw_sid]
-                        ):
-                            break
+                    win_lo = self._slot_writable_page_lo
+                    win_hi = self._slot_mapped_page_hi
+                    tpp = self.toks_per_page
+                    if s_len == 1:
+                        for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                            if not (win_lo[raw_sid] <= (raw_pos // tpp) < win_hi[raw_sid]):
+                                break
+                        else:
+                            return 0
                     else:
-                        return 0
+                        end_off = s_len - 1
+                        for raw_sid, raw_pos in zip(slot_ids, start_positions):
+                            if not (
+                                win_lo[raw_sid]
+                                <= (raw_pos // tpp)
+                                <= ((raw_pos + end_off) // tpp)
+                                < win_hi[raw_sid]
+                            ):
+                                break
+                        else:
+                            return 0
 
         self._invalidate_cache()
         pool = self.pool
@@ -4361,6 +4452,16 @@ class SparseKvLayerGroup:
             )
         return total_new
 
+    def _unique_layers(self) -> list[SparseKvSlotBuffer]:
+        seen: set[int] = set()
+        out: list[SparseKvSlotBuffer] = []
+        for layer in self.layers:
+            lid = id(layer)
+            if lid not in seen:
+                seen.add(lid)
+                out.append(layer)
+        return out
+
     def reset_slots(
         self,
         slot_ids: Sequence[int],
@@ -4372,23 +4473,28 @@ class SparseKvLayerGroup:
         if not self.layers or not slot_ids:
             return 0
         self._invalidate_cache()
+        unique_layers = self._unique_layers()
+        sids = list(dict.fromkeys(int(s) for s in slot_ids))
         pool = self.pool
         if pool is not None and not pool.closed:
             with pool._lock:
-                sids = list(dict.fromkeys(int(s) for s in slot_ids))
+                for layer in unique_layers:
+                    if not layer._closed:
+                        for s in sids:
+                            layer._check_slot(s)
                 if force_unmap:
                     need_fence = any(
                         (not layer._closed) and any(sum(layer.slot_mapped_pages(s)) > 0 for s in sids)
-                        for layer in self.layers
+                        for layer in unique_layers
                     )
                 else:
-                    need_fence = any(layer.needs_unmap_on_reset(sids) for layer in self.layers)
+                    need_fence = any(layer.needs_unmap_on_reset(sids) for layer in unique_layers)
                 had_fence = pool.has_uncommitted_fence
                 if need_fence and not deferred_fence:
                     pool.begin_unmap_fence()
                 freed = 0
                 try:
-                    for layer in self.layers:
+                    for layer in unique_layers:
                         freed += layer.reset_slots(
                             sids, deferred_fence=True, force_unmap=force_unmap
                         )
@@ -4396,9 +4502,13 @@ class SparseKvLayerGroup:
                     if not deferred_fence and (need_fence or (not had_fence and pool.has_uncommitted_fence)):
                         pool.commit_map_fence()
                 return freed
+        for layer in unique_layers:
+            if not layer._closed:
+                for s in sids:
+                    layer._check_slot(s)
         return sum(
-            layer.reset_slots(slot_ids, deferred_fence=deferred_fence, force_unmap=force_unmap)
-            for layer in self.layers
+            layer.reset_slots(sids, deferred_fence=deferred_fence, force_unmap=force_unmap)
+            for layer in unique_layers
         )
 
     def reclaim_deferred_pages(
@@ -4410,11 +4520,12 @@ class SparseKvLayerGroup:
         """Reclaim deferred-unmap pages across all layers with one batched unmap fence."""
         if not self.layers:
             return 0
+        unique_layers = self._unique_layers()
         pool = self.pool
         if pool is not None and not pool.closed:
             with pool._lock:
                 targets: list[tuple[SparseKvSlotBuffer, Sequence[int] | None]] = []
-                for layer in self.layers:
+                for layer in unique_layers:
                     if layer._closed or layer._deferred_page_pairs <= 0:
                         continue
                     sids = (
@@ -4433,7 +4544,7 @@ class SparseKvLayerGroup:
                 )
         return sum(
             layer.reclaim_deferred_pages(slot_ids, deferred_fence=deferred_fence)
-            for layer in self.layers
+            for layer in unique_layers
         )
 
 
