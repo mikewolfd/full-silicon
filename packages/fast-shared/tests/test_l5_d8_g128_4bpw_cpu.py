@@ -9,7 +9,7 @@ Covers:
   3. Quantization SQNR vs shipped `L5-R5` (`>= +0.90 dB`), `w7[15]` coarse sub-gain rescue,
      and `fwht128_np` / `fwht128_mlx` orthogonality parity.
   4. Fail-closed `L5LayerManifest` `format_version=2` (`codec`), `l5_linear_spec_key` codec
-     separation, `build_l5_bucketed_linear_group`, `split_l5_q_proj_to_q_gate`, and Gemma-4
+     separation, `SpecBucketedLinearGroup`, `split_l5_q_proj_to_q_gate`, and Gemma-4
      `K=704` (`% 128 != 0`) automatic `l5_box_g64` fallback + 0.0 ULP save/reload roundtrip.
   5. CPU `l5_d8_qmm` & `L5D8Linear` parity across `bpw in {3, 4}`, `input_transform`,
      non-aligned `N=131`, and `M in {0, 1, 5, 17}`.
@@ -61,12 +61,12 @@ from fast_shared.l5_d8 import (
     unpack_l5_d8_g128_np,
     voronoi_mod_d8_exact_np,
 )
+from fast_shared.kv_quant import SpecBucketedLinearGroup
 from fast_shared.l5_io import (
     DEFAULT_L5_CODEC,
     L5_MANIFEST_FILENAME,
     L5_MANIFEST_FORMAT_VERSION,
     L5_MANIFEST_FORMAT_VERSION_V2,
-    build_l5_bucketed_linear_group,
     concat_compatible_l5_linears,
     discover_l5_layer_files,
     extract_l5_linear_tensors,
@@ -386,7 +386,7 @@ def test_manifest_v2_fail_closed_and_l5_linear_spec_key(tmp_path: Path) -> None:
         concat_compatible_l5_linears([mod_d8_a, mod_box])
 
     # Compatible L5D8Linear concatenation + heterogeneous bucketed group (0.0 ULP exact)
-    grp = build_l5_bucketed_linear_group(
+    grp = SpecBucketedLinearGroup(
         [("d8_a", mod_d8_a), ("d8_b", mod_d8_b), ("box", mod_box)], enable_fusion=True
     )
     assert grp.num_gemms == 2  # (d8_a + d8_b fused) and (box separate)

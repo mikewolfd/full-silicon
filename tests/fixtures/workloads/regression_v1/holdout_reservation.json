@@ -1,0 +1,579 @@
+{
+  "schema_version": 1,
+  "reservation_id": "holdout_reservation_v1",
+  "ticket": "fs-vqua",
+  "consumers": [
+    "fs-wcpn",
+    "fs-gsbx"
+  ],
+  "source_lockfile": "configs/outcome_benchmarks.lock.json",
+  "sealed": true,
+  "unsealed_at": null,
+  "outcomes_revealed": false,
+  "defaults_selected": false,
+  "selected_default": null,
+  "min_cases_per_subtask_split": 2,
+  "min_families_per_subtask_split": 2,
+  "family_wise_alpha": 0.05,
+  "correction": "bonferroni_simultaneous",
+  "excluded_lineages": [
+    "synthetic_regression_only"
+  ],
+  "disjointness_policy": "No source_family or repo_id may appear in more than one split (fit, select, confirm).",
+  "pending_external_reservations": [
+    {
+      "subtask": "code-queries-tool-calls",
+      "target_split": "confirm",
+      "dataset_keys": [
+        "mbpp",
+        "humaneval_plus"
+      ],
+      "blocked_on": "fs-fs36",
+      "note": "Pin exact 40-char HF commit SHAs and file SHA-256 digests once fs-fs36 merges into configs/outcome_benchmarks.lock.json; no placeholder hashes recorded here."
+    }
+  ],
+  "subtasks": {
+    "layout-conversion": {
+      "fit": [
+        {
+          "case_id": "layout_fit_fintabnet_00",
+          "source_family": "docling_fintabnet_otsl",
+          "dataset_key": "fintabnet_otsl",
+          "repo_id": "docling-project/FinTabNet_OTSL",
+          "license": "CDLA-Permissive-1.0",
+          "gated": false,
+          "revision": "1fe37f0f9478b4c571c51c5c4d11e3ef357e75c4",
+          "artifact_path": "data/test-00000-of-00002-7d6f82c6161b0377.parquet",
+          "artifact_size": 142048252,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "fa4e457e3abe55eb6f41ea3b9ebb3bb2731e933f09d3dc28c9edbf882d79e734",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "table_structure",
+            "numeric_cells",
+            "page_order"
+          ],
+          "artifact_sha256": "fa4e457e3abe55eb6f41ea3b9ebb3bb2731e933f09d3dc28c9edbf882d79e734",
+          "case_sha256": "2c10e2aafcd51c723ef01cd4a83925b1263860e23fa505faa1079b1cf132cb8b"
+        },
+        {
+          "case_id": "layout_fit_fintabnet_01",
+          "source_family": "docling_fintabnet_otsl",
+          "dataset_key": "fintabnet_otsl",
+          "repo_id": "docling-project/FinTabNet_OTSL",
+          "license": "CDLA-Permissive-1.0",
+          "gated": false,
+          "revision": "1fe37f0f9478b4c571c51c5c4d11e3ef357e75c4",
+          "artifact_path": "data/test-00001-of-00002-7104c7ad37a00357.parquet",
+          "artifact_size": 145670615,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "edcc356f75f8613cae806dea32d1ab7a1b95553ff81bcffa0d080e6ef9f94e41",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "table_structure",
+            "numeric_cells",
+            "page_order"
+          ],
+          "artifact_sha256": "edcc356f75f8613cae806dea32d1ab7a1b95553ff81bcffa0d080e6ef9f94e41",
+          "case_sha256": "370934c9e93b703bde06e1e3c4acb84eca17100c7bb550c7486cbc80fd4b8fbc"
+        },
+        {
+          "case_id": "layout_fit_cord_v2_00",
+          "source_family": "naver_cord_v2",
+          "dataset_key": "cord_v2",
+          "repo_id": "naver-clova-ix/cord-v2",
+          "license": "CC-BY-4.0",
+          "gated": false,
+          "revision": "7f0115a4b758a71d6473b8d085751692da2fef98",
+          "artifact_path": "data/test-00000-of-00001-9c204eb3f4e11791.parquet",
+          "artifact_size": 234202795,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "51c65f1788faff392abe2a0b55b023eb23e9be551c509138eaa3a832514224e7",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "mandatory_fields",
+            "numeric_totals",
+            "reading_order"
+          ],
+          "artifact_sha256": "51c65f1788faff392abe2a0b55b023eb23e9be551c509138eaa3a832514224e7",
+          "case_sha256": "7c94222d26ae32fc3e1b1ee064b3086093fdb2b6972929b5868dbe93cf5eae1b"
+        }
+      ],
+      "select": [
+        {
+          "case_id": "layout_sel_olmocr_multi_column",
+          "source_family": "allenai_olmocr_bench",
+          "dataset_key": "olmocr_bench",
+          "repo_id": "allenai/olmOCR-bench",
+          "license": "ODC-BY",
+          "gated": false,
+          "revision": "54a96a6fb6a2bd3b297e59869491db4d3625b711",
+          "artifact_path": "bench_data/multi_column.jsonl",
+          "artifact_size": 503239,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "50192fd72f18434f3303b501bc9347763fb4b865238b7636604d3f6ebdf01595",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "reading_order",
+            "headings",
+            "page_order"
+          ],
+          "artifact_sha256": "50192fd72f18434f3303b501bc9347763fb4b865238b7636604d3f6ebdf01595",
+          "case_sha256": "2b8655f3917f55fa460a3eee6299a600c809445efa809dba6446d2b29f0f6869"
+        },
+        {
+          "case_id": "layout_sel_olmocr_table_tests",
+          "source_family": "allenai_olmocr_bench",
+          "dataset_key": "olmocr_bench",
+          "repo_id": "allenai/olmOCR-bench",
+          "license": "ODC-BY",
+          "gated": false,
+          "revision": "54a96a6fb6a2bd3b297e59869491db4d3625b711",
+          "artifact_path": "bench_data/table_tests.jsonl",
+          "artifact_size": 442926,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "e37a99bd60de56c62cd3f4c1b7910b603641901c15ae119f849ffefa86cde120",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "table_structure",
+            "numeric_cells",
+            "page_order"
+          ],
+          "artifact_sha256": "e37a99bd60de56c62cd3f4c1b7910b603641901c15ae119f849ffefa86cde120",
+          "case_sha256": "152d81f61cbc4e8816637a6ae36142395859c5eba236199e1cae942f8997d5ee"
+        },
+        {
+          "case_id": "layout_sel_vrdu_ad_buy",
+          "source_family": "google_vrdu",
+          "dataset_key": "vrdu_ad_buy",
+          "repo_id": "google-research-datasets/vrdu",
+          "license": "CC-BY-4.0",
+          "gated": false,
+          "revision": "04a4df7ac5cc694e51c48115c03fe428f0e240cc",
+          "artifact_path": "ad-buy-form/main/dataset.jsonl.gz",
+          "artifact_size": 31986319,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "5fbf579a023e1068433f3115006da109145307cdd3e1b64346b92c959384ef36",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "mandatory_fields",
+            "scan_legibility",
+            "page_order"
+          ],
+          "artifact_sha256": "5fbf579a023e1068433f3115006da109145307cdd3e1b64346b92c959384ef36",
+          "case_sha256": "94d8d4dd581b203d5292996d0812a334779fd40747acbd907d0db3c50c873e95"
+        }
+      ],
+      "confirm": [
+        {
+          "case_id": "layout_conf_doclaynet_03",
+          "source_family": "docling_doclaynet_v1_2",
+          "dataset_key": "doclaynet_gov",
+          "repo_id": "docling-project/DocLayNet-v1.2",
+          "license": "CDLA-Permissive-1.0",
+          "gated": false,
+          "revision": "0daf93102e2efce76c3e11a274a5e0d0969391d3",
+          "artifact_path": "data/test-00003-of-00006.parquet",
+          "artifact_size": 458137785,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "a94b2131b35176324cd7020bebb92eeb03b000ce93f5783ce85c94895600ae93",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "reading_order",
+            "headings",
+            "table_structure",
+            "page_order"
+          ],
+          "artifact_sha256": "a94b2131b35176324cd7020bebb92eeb03b000ce93f5783ce85c94895600ae93",
+          "case_sha256": "acad352552315e971b3612eeb98b0685ff5fc08ac1c0d1ca4502e8e833ef69bc"
+        },
+        {
+          "case_id": "layout_conf_doclaynet_04",
+          "source_family": "docling_doclaynet_v1_2",
+          "dataset_key": "doclaynet_gov",
+          "repo_id": "docling-project/DocLayNet-v1.2",
+          "license": "CDLA-Permissive-1.0",
+          "gated": false,
+          "revision": "0daf93102e2efce76c3e11a274a5e0d0969391d3",
+          "artifact_path": "data/test-00004-of-00006.parquet",
+          "artifact_size": 266503202,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "509e91dd74cb3d04fb7600834ac64fd1c52f450770dbd5dc26e1a44e828e5ba9",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "reading_order",
+            "headings",
+            "table_structure",
+            "page_order"
+          ],
+          "artifact_sha256": "509e91dd74cb3d04fb7600834ac64fd1c52f450770dbd5dc26e1a44e828e5ba9",
+          "case_sha256": "2f85ba82311a6823408043f1680d005ef52542d9e2f7dfcc048f0fb8458672fa"
+        },
+        {
+          "case_id": "layout_conf_puredocbench_legal_gt",
+          "source_family": "casia_puredocbench",
+          "dataset_key": "puredocbench_legal_gov",
+          "repo_id": "zhihengli-casia/puredocbench",
+          "license": "CC-BY-4.0",
+          "gated": false,
+          "revision": "4665b40a3333f7643bad7c8675a9062b482511ad",
+          "artifact_path": "gt/puredocbench_gt_latest.tar.gz",
+          "artifact_size": 8044648,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "4340c7120be012fe324ce13832c92869dd5eae7d384c473d335a7bed934ab534",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "mandatory_fields",
+            "reading_order",
+            "numeric_cells",
+            "page_order"
+          ],
+          "artifact_sha256": "4340c7120be012fe324ce13832c92869dd5eae7d384c473d335a7bed934ab534",
+          "case_sha256": "08155640b0251ae5a9e4830a703561ac4489b349a0ab448554b784adbd63022a"
+        }
+      ]
+    },
+    "structured-extraction": {
+      "fit": [
+        {
+          "case_id": "extract_fit_liquidai_test",
+          "source_family": "liquidai_structured_extraction",
+          "dataset_key": "liquidai_extraction",
+          "repo_id": "LiquidAI/structured-extraction",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "8e75ddc465f0785ff1030eb2e0aecfce695e3130",
+          "artifact_path": "test.parquet",
+          "artifact_size": 605150,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "f1b352868c0caf86ed8a0e32946bc691389655338999c8782c2b3196acafb80c",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "schema_validity",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "f1b352868c0caf86ed8a0e32946bc691389655338999c8782c2b3196acafb80c",
+          "case_sha256": "56d46ed534e262a55dd4603a20110df72b059db4978c4322368a3a885cbb974f"
+        },
+        {
+          "case_id": "extract_fit_liquidai_unseen",
+          "source_family": "liquidai_structured_extraction",
+          "dataset_key": "liquidai_extraction",
+          "repo_id": "LiquidAI/structured-extraction",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "8e75ddc465f0785ff1030eb2e0aecfce695e3130",
+          "artifact_path": "test_unseen.parquet",
+          "artifact_size": 359120,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "ab47c57935e6b1d742b925b544d7564282fb43996276e7053109fc54ca44c5cb",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "schema_validity",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "ab47c57935e6b1d742b925b544d7564282fb43996276e7053109fc54ca44c5cb",
+          "case_sha256": "aa30d9546da16ad3c844a934118d9f80014ed4f3305f91f3fa963435f6944ee4"
+        },
+        {
+          "case_id": "extract_fit_longembed_2wikimqa",
+          "source_family": "dwzhu_longembed",
+          "dataset_key": "longembed",
+          "repo_id": "dwzhu/LongEmbed",
+          "license": "OpenMDW-1.1/Apache-2.0/MIT",
+          "gated": false,
+          "revision": "10039a580487dacecf79db69166e17ace3ede392",
+          "artifact_path": "2wikimqa/corpus.jsonl",
+          "artifact_size": 11384376,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "f50e7df1dbd5bdf27d8c16a7e85390a1485c2c13b7e4f3e147d7718d52ae787b",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "source_attribution",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "f50e7df1dbd5bdf27d8c16a7e85390a1485c2c13b7e4f3e147d7718d52ae787b",
+          "case_sha256": "1ff3911f796dedca18384a9d458ebad5e7d4e355f1e3dd6367784ac306ecefa6"
+        }
+      ],
+      "select": [
+        {
+          "case_id": "extract_sel_ragtruth_test",
+          "source_family": "wandb_ragtruth",
+          "dataset_key": "ragtruth",
+          "repo_id": "wandb/RAGTruth-processed",
+          "license": "MIT",
+          "gated": false,
+          "revision": "eb4f4b9d1b68eb7092d3e1a61c0cd82d9808737b",
+          "artifact_path": "data/test-00000-of-00001.parquet",
+          "artifact_size": 3882700,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "2fc4fb703ea47ee0d4ab6110b86312f94fdf0bda157bc6ee67c7e61fb90d3bbd",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "groundedness",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "2fc4fb703ea47ee0d4ab6110b86312f94fdf0bda157bc6ee67c7e61fb90d3bbd",
+          "case_sha256": "196d39d466e4713f5c97285414169041738b95fce3fe43ae79d6baa7d803e093"
+        },
+        {
+          "case_id": "extract_sel_nanobeir_nfcorpus",
+          "source_family": "st_nanobeir_en",
+          "dataset_key": "nanobeir_en",
+          "repo_id": "sentence-transformers/NanoBEIR-en",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "beb106fbcfaa599c508c667041bf8c85fd78736b",
+          "artifact_path": "corpus/NanoNFCorpus-00000-of-00001.parquet",
+          "artifact_size": 2474144,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "d50e7ac973d4367434b68c1e7eb54d7827b29d85aa54a1dde42883f05fbf7d95",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "source_attribution",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "d50e7ac973d4367434b68c1e7eb54d7827b29d85aa54a1dde42883f05fbf7d95",
+          "case_sha256": "a93e67774f6480870b9c0ed5066b86bed354a0319afd67f4f518c8b32e5835c6"
+        }
+      ],
+      "confirm": [
+        {
+          "case_id": "extract_conf_extractbench_short",
+          "source_family": "llamaindex_extractbench",
+          "dataset_key": "extractbench",
+          "repo_id": "llamaindex/ExtractBench",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "f9b910906cd7e73cc9eb5379a8d5d935c67b92c4",
+          "artifact_path": "short.jsonl",
+          "artifact_size": 30717761,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "3373bfdd44077f852b8f60e1d5b878a582c0c9517b22bcc5f4ec0d28f2ada36c",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "schema_validity",
+            "mandatory_fields",
+            "page_order"
+          ],
+          "artifact_sha256": "3373bfdd44077f852b8f60e1d5b878a582c0c9517b22bcc5f4ec0d28f2ada36c",
+          "case_sha256": "5a9a6f96cbcec1abccb6fb371d49a2afc3aa798ff3aa3792ae2477a8dee0bc38"
+        },
+        {
+          "case_id": "extract_conf_legalbench_cuad",
+          "source_family": "awinml_legalbench_rag",
+          "dataset_key": "legalbench_rag",
+          "repo_id": "awinml/legalbench-rag",
+          "license": "MIT/CC-BY-4.0",
+          "gated": false,
+          "revision": "2b9c248bc8179ef0908fd6ba01d50b156facd48b",
+          "artifact_path": "benchmarks/cuad.json",
+          "artifact_size": 5331921,
+          "artifact_digest_kind": "git_blob_sha1",
+          "artifact_digest": "64e9209fa972c8a0983138c6d299bde17ae5aa1c",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "source_attribution",
+            "mandatory_fields"
+          ],
+          "artifact_blob_id": "64e9209fa972c8a0983138c6d299bde17ae5aa1c",
+          "case_sha256": "15ff6b442a9ff9f4b37f3804c2e067fb4cf263f94ebcce04622ced7430b6cbc0"
+        }
+      ]
+    },
+    "code-queries-tool-calls": {
+      "fit": [
+        {
+          "case_id": "code_fit_jsonschema_github_hard",
+          "source_family": "epfl_jsonschemabench",
+          "dataset_key": "jsonschemabench",
+          "repo_id": "epfl-dlab/JSONSchemaBench",
+          "license": "MIT",
+          "gated": false,
+          "revision": "5bd0f4640badc6f3f02df796421d21cb0ca0b141",
+          "artifact_path": "Github_hard/test-00000-of-00001.parquet",
+          "artifact_size": 964404,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "fe8ff2dba5e004368e9f0beaa129d55f1e9c54c61591286d8b52cf5caab6da5c",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "schema_validity",
+            "syntax_valid"
+          ],
+          "artifact_sha256": "fe8ff2dba5e004368e9f0beaa129d55f1e9c54c61591286d8b52cf5caab6da5c",
+          "case_sha256": "469e22a5122e91db3ae84c5f17860e4d9ef894ab5baaa57fba7199e7f8785428"
+        },
+        {
+          "case_id": "code_fit_jsonschema_kubernetes",
+          "source_family": "epfl_jsonschemabench",
+          "dataset_key": "jsonschemabench",
+          "repo_id": "epfl-dlab/JSONSchemaBench",
+          "license": "MIT",
+          "gated": false,
+          "revision": "5bd0f4640badc6f3f02df796421d21cb0ca0b141",
+          "artifact_path": "Kubernetes/test-00000-of-00001.parquet",
+          "artifact_size": 2181186,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "963fe0a0496a1eb59798b92e87957ddc73efbcfddbe5e558ac44b762dfd2825c",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "schema_validity",
+            "syntax_valid"
+          ],
+          "artifact_sha256": "963fe0a0496a1eb59798b92e87957ddc73efbcfddbe5e558ac44b762dfd2825c",
+          "case_sha256": "ef5f71c0b7fc9b6552a541922ce1a09ac1ac0080860d82b5e5bd0e0620bae782"
+        },
+        {
+          "case_id": "code_fit_clinc_oos_test",
+          "source_family": "clinc_oos",
+          "dataset_key": "clinc_oos",
+          "repo_id": "clinc/clinc_oos",
+          "license": "CC-BY-3.0",
+          "gated": false,
+          "revision": "155b9c710419136e17307b80d0a13e68cd46b4ec",
+          "artifact_path": "plus/test-00000-of-00001.parquet",
+          "artifact_size": 135844,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "3e60e45b25bf86543aa5df8ba4fcc674114164e6184f0197690648c2908d0102",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "tool_schema_valid",
+            "inert_execution"
+          ],
+          "artifact_sha256": "3e60e45b25bf86543aa5df8ba4fcc674114164e6184f0197690648c2908d0102",
+          "case_sha256": "7e22cd01899141f45fcbb165acd18f4d25484c74bf5420fdcf3e63ebf10555be"
+        }
+      ],
+      "select": [
+        {
+          "case_id": "code_sel_bfcl_v3_simple",
+          "source_family": "gorilla_bfcl_v3",
+          "dataset_key": "bfcl_v3",
+          "repo_id": "gorilla-llm/Berkeley-Function-Calling-Leaderboard",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda",
+          "artifact_path": "BFCL_v3_simple.json",
+          "artifact_size": 280474,
+          "artifact_digest_kind": "git_blob_sha1",
+          "artifact_digest": "927611976758b084570299cbda641199b9368765",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "tool_schema_valid",
+            "inert_execution"
+          ],
+          "artifact_blob_id": "927611976758b084570299cbda641199b9368765",
+          "case_sha256": "6d4bff0d7ac08a276b13ba26f6132e5a098de89befdf973634556f31ae0cb342"
+        },
+        {
+          "case_id": "code_sel_bfcl_v3_multiple",
+          "source_family": "gorilla_bfcl_v3",
+          "dataset_key": "bfcl_v3",
+          "repo_id": "gorilla-llm/Berkeley-Function-Calling-Leaderboard",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda",
+          "artifact_path": "BFCL_v3_multiple.json",
+          "artifact_size": 316583,
+          "artifact_digest_kind": "git_blob_sha1",
+          "artifact_digest": "83643fa853e7a29a50e7303b0279284c37dd63c8",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "tool_schema_valid",
+            "inert_execution"
+          ],
+          "artifact_blob_id": "83643fa853e7a29a50e7303b0279284c37dd63c8",
+          "case_sha256": "1e6315b35deb5e1f6d5a5cd6a3a000b7f9960fd1156870668a10a50feebb2d1d"
+        },
+        {
+          "case_id": "code_sel_ifeval_input",
+          "source_family": "google_ifeval",
+          "dataset_key": "ifeval",
+          "repo_id": "google/IFEval",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
+          "artifact_path": "ifeval_input_data.jsonl",
+          "artifact_size": 207111,
+          "artifact_digest_kind": "git_blob_sha1",
+          "artifact_digest": "7c875005c09550bc3fd94c7f42867f78490bc554",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "constraint_check",
+            "mandatory_fields"
+          ],
+          "artifact_blob_id": "7c875005c09550bc3fd94c7f42867f78490bc554",
+          "case_sha256": "0d4e138b221ce2bd29f9706c3e8caca1d37627b50d7f034bfc6c69d48b8d48b9"
+        }
+      ],
+      "confirm": [
+        {
+          "case_id": "code_conf_livebench_reasoning",
+          "source_family": "livebench_reasoning",
+          "dataset_key": "livebench_reasoning",
+          "repo_id": "livebench/reasoning",
+          "license": "Apache-2.0",
+          "gated": false,
+          "revision": "6fc6498a5dfba553f69f4413feabade1f1a2d384",
+          "artifact_path": "data/test-00000-of-00001.parquet",
+          "artifact_size": 88219,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "4204bb94c812690ef8ba5f4c1f10b5b1082ca0b7bc532166834f798aa56e2a3c",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "exact_format",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "4204bb94c812690ef8ba5f4c1f10b5b1082ca0b7bc532166834f798aa56e2a3c",
+          "case_sha256": "193737f1893c840da763280130cbd057c6dbee919dc7bd0025f818b56b8a3528"
+        },
+        {
+          "case_id": "code_conf_ifbench_test",
+          "source_family": "allenai_ifbench_test",
+          "dataset_key": "ifbench_test",
+          "repo_id": "allenai/IFBench_test",
+          "license": "ODC-BY-1.0",
+          "gated": false,
+          "revision": "ed7c12452594b7028b15807b86d3938150b663ae",
+          "artifact_path": "data/train-00000-of-00001.parquet",
+          "artifact_size": 94446,
+          "artifact_digest_kind": "sha256",
+          "artifact_digest": "80037e4d99c39a55c1e2e7d5a863d8d9edeb5ebe136ba8c1e849f8c015027c6a",
+          "lineage": "public_benchmark_pinned",
+          "blind_confirmation_eligible": true,
+          "mandatory_checks": [
+            "constraint_check",
+            "mandatory_fields"
+          ],
+          "artifact_sha256": "80037e4d99c39a55c1e2e7d5a863d8d9edeb5ebe136ba8c1e849f8c015027c6a",
+          "case_sha256": "374f284191089923e38d9eeb1822bb264286a28722a0a999a01f88dd9f00f84e"
+        }
+      ]
+    }
+  },
+  "reservation_sha256": "fa438c20e3759c64e0ba358ae0284e50a39f81aca8982c3f132c6997396b11f7"
+}

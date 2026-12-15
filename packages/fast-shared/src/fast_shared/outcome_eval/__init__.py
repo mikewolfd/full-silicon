@@ -83,6 +83,7 @@ from .hardest import (
     write_hardest_manifest,
 )
 from .hub_loader import (
+    ALLOWED_CODING_LICENSES,
     ALLOWED_LEGALBENCH_SUBSETS,
     ALLOWED_LONGEMBED_SUBSETS,
     ALLOWED_REWARDBENCH2_SUBSETS,
@@ -103,6 +104,8 @@ from .hub_loader import (
     filter_longembed_subsets,
     load_banking77,
     load_bfcl_v3,
+    load_humaneval_plus,
+    load_mbpp,
     load_clinc_oos,
     load_cord_v2,
     load_doclaynet_gov,
@@ -164,10 +167,24 @@ from .metrics import (
     evaluate_promotion_gates,
     retrieval_coverage_errors,
 )
+from .coding import (
+    CODING_ERROR_KINDS,
+    evaluate_coding_completions,
+    evaluate_protected_patch,
+    execute_python_sandbox,
+    extract_python_code,
+    format_humaneval_prompt,
+    format_mbpp_prompt,
+    verify_coding_split_disjoint,
+)
 from .parity import (
+    compute_ear_at_k,
     compute_embedding_parity,
     compute_per_file_kl,
     compute_shared_prefix_hit_rate,
+    compute_token_kl_and_ear_f64,
+    evaluate_full_vocab_kl_rows,
+    summarize_forking_top20,
 )
 from .parity_gate_v2 import (
     DEFAULT_REUSE_KV_TOL,
@@ -218,7 +235,6 @@ from .ptq_freerun import (
     PtqGateConfig,
     aggregate_token_kl_metrics,
     compute_cal_score_kl_metrics,
-    compute_token_kl_and_ear_f64,
     eval_cal_score_kl_mlx,
     evaluate_memory_buckets,
     evaluate_ptq_freerun_comparison_gate,
@@ -574,4 +590,18 @@ __all__ = [
     "score_mmlu_nothink_free_running",
     "split_think_and_answer",
     "summarize_per_seq_kl",
+    "ALLOWED_CODING_LICENSES",
+    "CODING_ERROR_KINDS",
+    "compute_ear_at_k",
+    "evaluate_coding_completions",
+    "evaluate_full_vocab_kl_rows",
+    "evaluate_protected_patch",
+    "execute_python_sandbox",
+    "extract_python_code",
+    "format_humaneval_prompt",
+    "format_mbpp_prompt",
+    "load_humaneval_plus",
+    "load_mbpp",
+    "summarize_forking_top20",
+    "verify_coding_split_disjoint",
 ]

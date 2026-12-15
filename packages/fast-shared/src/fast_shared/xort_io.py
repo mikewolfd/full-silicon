@@ -4,7 +4,7 @@ Production persistence and `nn.Module` inference adapters for `2.250 bpw` XOR-Tr
 weights (`fs-9srx` / `fast_shared.xor_trellis_metal`):
 
   1. `XortLinear` (`nn.Module`) — drop-in dense linear projection calling `qmm_xor_trellis`,
-     with `SpecBucketedLinearGroup` axis-0 fusion (`build_xort_bucketed_linear_group`) and
+     with `SpecBucketedLinearGroup` axis-0 fusion (`BucketableLinear`) and
      Qwen3.5 `q_proj` `[Q|Gate]` split/interleave helpers.
   2. `XortExpertProjection` & `FastXortSwitchGLUAdapter` (`nn.Module`) — drop-in MoE
      `_SwitchGLU` / `Gemma4SwitchGLU` replacement calling `gather_qmm_xor_trellis` with the
@@ -34,8 +34,7 @@ import mlx.nn as nn
 from .gdn_kernels import permute_q_proj_rows_to_q_gate
 from .kv_quant import (
     SpecBucketedLinearGroup,
-    concat_compatible_linears,
-    linear_quant_spec_key,
+    register_bucketable_linear,
 )
 from .xor_trellis_metal import (
     DEFAULT_XORT_L,
@@ -183,6 +182,13 @@ class XortLinear(nn.Module):
     def out_features(self) -> int:
         return int(self.packed.shape[-2])
 
+    def bucket_spec_key(self) -> tuple[Any, ...]:
+        return xort_linear_spec_key(self)
+
+    @classmethod
+    def concat_bucket(cls, mods: Sequence[Any]) -> nn.Module:
+        return concat_compatible_xort_linears(mods)
+
     def __call__(self, x: mx.array) -> mx.array:
         y = qmm_xor_trellis(
             x,
@@ -255,6 +261,13 @@ class Xort3Linear(nn.Module):
     @property
     def out_features(self) -> int:
         return int(self.packed.shape[-2])
+
+    def bucket_spec_key(self) -> tuple[Any, ...]:
+        return xort_linear_spec_key(self)
+
+    @classmethod
+    def concat_bucket(cls, mods: Sequence[Any]) -> nn.Module:
+        return concat_compatible_xort_linears(mods)
 
     def __call__(self, x: mx.array) -> mx.array:
         y = qmm_xort3(
@@ -492,48 +505,12 @@ def concat_compatible_xort_linears(
     )
 
 
-def build_xort_bucketed_linear_group(
-    named_linears: Sequence[tuple[str, nn.Module]],
-    *,
-    enable_fusion: bool = True,
-) -> SpecBucketedLinearGroup:
-    """Build a `SpecBucketedLinearGroup` supporting ``XortLinear``, ``Xort3Linear``, ``Linear``, and ``QuantizedLinear``."""
-    if not named_linears:
-        raise ValueError("named_linears must be non-empty")
-    if not enable_fusion:
-        return SpecBucketedLinearGroup(named_linears, enable_fusion=False)
-
-    grouped: OrderedDict[tuple[Any, ...], list[tuple[str, nn.Module]]] = OrderedDict()
-    for nm, mod in named_linears:
-        if isinstance(mod, (XortLinear, Xort3Linear)):
-            key: tuple[Any, ...] = xort_linear_spec_key(mod)
-        else:
-            key = ("std", linear_quant_spec_key(mod))
-        grouped.setdefault(key, []).append((nm, mod))
-
-    fused_buckets: list[nn.Module] = []
-    bucket_meta: list[tuple[list[str], list[int]]] = []
-    for key, entries in grouped.items():
-        sub_names = [nm for nm, _ in entries]
-        sub_mods = [m for _, m in entries]
-        if key[0] in ("xort", "xort3"):
-            fused_mod: nn.Module = concat_compatible_xort_linears(
-                sub_mods  # type: ignore[arg-type]
-            )
-        else:
-            fused_mod = concat_compatible_linears(sub_mods)
-        stops: list[int] = []
-        acc = 0
-        for m in sub_mods[:-1]:
-            acc += _xort_linear_out_features(m)
-            stops.append(acc)
-        fused_buckets.append(fused_mod)
-        bucket_meta.append((sub_names, stops))
-
-    grp = SpecBucketedLinearGroup(named_linears, enable_fusion=False)
-    grp.buckets = fused_buckets
-    grp._bucket_meta = bucket_meta
-    return grp
+register_bucketable_linear(
+    (XortLinear, Xort3Linear),
+    spec_key_fn=xort_linear_spec_key,
+    concat_fn=concat_compatible_xort_linears,
+    out_features_fn=_xort_linear_out_features,
+)
 
 
 def _unwrap_group(grp: Any) -> SpecBucketedLinearGroup:
@@ -779,6 +756,212 @@ class FastXortSwitchGLUAdapter(nn.Module):
         return y
 
 
+_OMX_ADAPTER_TENSOR_FIELDS: tuple[str, ...] = (
+    "gu_w_hot",
+    "gu_s_hot",
+    "gu_b_hot",
+    "gu_xort_packed",
+    "gu_xort_meta",
+    "dn_w_hot",
+    "dn_s_hot",
+    "dn_b_hot",
+    "dn_xort_packed",
+    "dn_xort_meta",
+    "gu_bias",
+    "dn_bias",
+)
+
+
+class OmxXortSwitchGLUAdapter(nn.Module):
+    """Drop-in ``_SwitchGLU`` / ``Gemma4SwitchGLU`` replacement backed by `oMX-XORT` (`fs-6h8e`)."""
+
+    is_omx_xort: bool = True
+
+    def __init__(
+        self,
+        *,
+        k_dim: int,
+        interm_dim: int,
+        num_experts: int,
+        n_hot: int = 0,
+        hot_format: str = "none",
+        L: int = DEFAULT_XORT_L,
+        act: str = "swiglu",
+        gu_layout: str = "split",
+        swiglu_limit: float = 7.0,
+        swiglu_alpha: float = 1.702,
+        gu_w_hot: mx.array | None = None,
+        gu_s_hot: mx.array | None = None,
+        gu_b_hot: mx.array | None = None,
+        gu_xort_packed: mx.array | None = None,
+        gu_xort_meta: mx.array | None = None,
+        dn_w_hot: mx.array | None = None,
+        dn_s_hot: mx.array | None = None,
+        dn_b_hot: mx.array | None = None,
+        dn_xort_packed: mx.array | None = None,
+        dn_xort_meta: mx.array | None = None,
+        gu_bias: mx.array | None = None,
+        dn_bias: mx.array | None = None,
+        prefill_dequant_min_m: int | None = None,
+        prefill_dequant_max_bytes: int | None = None,
+        group_decode_tasks: bool = False,
+    ) -> None:
+        super().__init__()
+        from .moe_xort_mixed_metal import (
+            DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
+            normalize_gu_layout,
+            normalize_hot_format,
+            normalize_moe_act,
+        )
+
+        self._offload = None
+        self.k_dim = int(k_dim)
+        self.interm_dim = int(interm_dim)
+        self.num_experts = int(num_experts)
+        self.n_hot = int(n_hot)
+        self.hot_format = normalize_hot_format(hot_format)
+        self.L = int(L)
+        self.act = normalize_moe_act(act)
+        self.gu_layout = normalize_gu_layout(gu_layout)
+        self.swiglu_limit = float(swiglu_limit)
+        self.swiglu_alpha = float(swiglu_alpha)
+        self.prefill_dequant_min_m = prefill_dequant_min_m
+        self.prefill_dequant_max_bytes = (
+            DEFAULT_PREFILL_DEQUANT_MAX_BYTES
+            if prefill_dequant_max_bytes is None
+            else int(prefill_dequant_max_bytes)
+        )
+        self.group_decode_tasks = bool(group_decode_tasks)
+
+        tensors = {
+            "gu_w_hot": gu_w_hot,
+            "gu_s_hot": gu_s_hot,
+            "gu_b_hot": gu_b_hot,
+            "gu_xort_packed": gu_xort_packed,
+            "gu_xort_meta": gu_xort_meta,
+            "dn_w_hot": dn_w_hot,
+            "dn_s_hot": dn_s_hot,
+            "dn_b_hot": dn_b_hot,
+            "dn_xort_packed": dn_xort_packed,
+            "dn_xort_meta": dn_xort_meta,
+            "gu_bias": gu_bias,
+            "dn_bias": dn_bias,
+        }
+        # Store non-None tensors as module attributes so `module.parameters()` materializes them.
+        for name in _OMX_ADAPTER_TENSOR_FIELDS:
+            val = tensors[name]
+            if val is not None:
+                self[name] = val
+        self._weights_cache: Any | None = None
+        self._weights_cache_ids: tuple[int, ...] | None = None
+
+    def as_weights(self) -> Any:
+        from .moe_xort_mixed_metal import OmxXortMoEWeights
+
+        vals = {name: self.get(name) for name in _OMX_ADAPTER_TENSOR_FIELDS}
+        cur_ids = tuple(id(vals[name]) for name in _OMX_ADAPTER_TENSOR_FIELDS)
+        if self._weights_cache is None or self._weights_cache_ids != cur_ids:
+            self._weights_cache = OmxXortMoEWeights(
+                k_dim=self.k_dim,
+                interm_dim=self.interm_dim,
+                num_experts=self.num_experts,
+                n_hot=self.n_hot,
+                hot_format=self.hot_format,
+                L=self.L,
+                act=self.act,
+                gu_layout=self.gu_layout,
+                swiglu_limit=self.swiglu_limit,
+                swiglu_alpha=self.swiglu_alpha,
+                gu_w_hot=vals["gu_w_hot"],
+                gu_s_hot=vals["gu_s_hot"],
+                gu_b_hot=vals["gu_b_hot"],
+                gu_xort_packed=vals["gu_xort_packed"],
+                gu_xort_meta=vals["gu_xort_meta"],
+                dn_w_hot=vals["dn_w_hot"],
+                dn_s_hot=vals["dn_s_hot"],
+                dn_b_hot=vals["dn_b_hot"],
+                dn_xort_packed=vals["dn_xort_packed"],
+                dn_xort_meta=vals["dn_xort_meta"],
+                gu_bias=vals["gu_bias"],
+                dn_bias=vals["dn_bias"],
+            )
+            self._weights_cache_ids = cur_ids
+        return self._weights_cache
+
+    def forward_sorted(self, x: mx.array, experts: mx.array) -> tuple[mx.array, mx.array]:
+        m_tasks = int(experts.size)
+        if m_tasks == 0:
+            return (
+                mx.zeros((0, 1, self.k_dim), dtype=x.dtype),
+                mx.zeros((0,), dtype=mx.uint32),
+            )
+        w = self.as_weights()
+        out = w(
+            x,
+            experts,
+            scores=None,
+            group_decode_tasks=self.group_decode_tasks,
+            prefill_dequant_min_m=self.prefill_dequant_min_m,
+            prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
+        )
+        return out.reshape(m_tasks, 1, self.k_dim), mx.arange(m_tasks, dtype=mx.uint32)
+
+    def __call__(
+        self,
+        x: mx.array,
+        indices: mx.array,
+        scores: mx.array | None = None,
+        *,
+        exact: bool = False,
+        singleton: bool = False,
+    ) -> mx.array:
+        if int(indices.size) == 0:
+            y = mx.zeros((*indices.shape, self.k_dim), dtype=x.dtype)
+        else:
+            w = self.as_weights()
+            top_k = int(indices.shape[-1])
+            idx_2d = indices.reshape(-1, top_k)
+            m_tokens = int(idx_2d.shape[0])
+            if (exact or singleton) and m_tokens > 1:
+                x_2d = x if x.ndim == 2 else x.reshape(-1, self.k_dim)
+                rows = [
+                    w(
+                        x_2d[t : t + 1],
+                        idx_2d[t : t + 1],
+                        scores=None,
+                        group_decode_tasks=False,
+                        prefill_dequant_min_m=m_tokens + 1,
+                        prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
+                    )
+                    for t in range(m_tokens)
+                ]
+                y = mx.concatenate(rows, axis=0).reshape(*indices.shape, self.k_dim)
+            elif exact or singleton:
+                y = w(
+                    x,
+                    indices,
+                    scores=None,
+                    group_decode_tasks=False,
+                    prefill_dequant_min_m=m_tokens + 1,
+                    prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
+                )
+            else:
+                y = w(
+                    x,
+                    indices,
+                    scores=None,
+                    group_decode_tasks=self.group_decode_tasks,
+                    prefill_dequant_min_m=self.prefill_dequant_min_m,
+                    prefill_dequant_max_bytes=self.prefill_dequant_max_bytes,
+                )
+
+        if scores is not None:
+            return (
+                mx.expand_dims(scores.astype(mx.float32), -1) * y.astype(mx.float32)  # guard: allow-fp32
+            ).sum(axis=-2).astype(y.dtype)
+        return y
+
+
 @dataclass(frozen=True)
 class XortLayerManifest:
     """Validated metadata and per-layer safetensors map discovered in an ``xort_dir``."""
@@ -958,22 +1141,50 @@ def _build_xort_switch_glu_from_tensors(
     manifest: XortLayerManifest,
     lut_mode: str = "auto",
     act: str = "swiglu",
-) -> FastXortSwitchGLUAdapter:
+) -> FastXortSwitchGLUAdapter | OmxXortSwitchGLUAdapter:
     pfx = f"layers.{int(layer_idx)}.mlp.switch_mlp"
     gu_stem = f"{pfx}.gate_up_proj"
     dn_stem = f"{pfx}.down_proj"
-    for stem in (gu_stem, dn_stem):
-        eff_codec = _normalize_xort_codec(manifest.codecs.get(stem, manifest.codec))
-        if eff_codec == XORT_CODEC_XORT3:
-            raise ValueError(
-                f"xort3_g128 is not supported for MoE switch_mlp projection {stem!r}; use xort_g128"
-            )
+    gu_codec = _normalize_xort_codec(manifest.codecs.get(gu_stem, manifest.codec))
+    dn_codec = _normalize_xort_codec(manifest.codecs.get(dn_stem, manifest.codec))
+    if gu_codec != dn_codec:
+        raise ValueError(
+            f"Mixed gate_up/down XOR-Trellis codecs on layer {layer_idx}: "
+            f"{gu_stem}={gu_codec!r} != {dn_stem}={dn_codec!r}"
+        )
     gu_p = tensors[f"{gu_stem}.packed"]
     gu_m = tensors[f"{gu_stem}.meta"]
     dn_p = tensors[f"{dn_stem}.packed"]
     dn_m = tensors[f"{dn_stem}.meta"]
     gu_k = manifest.k_dims.get(gu_stem, int(gu_m.shape[-1]) * 128)
     dn_k = manifest.k_dims.get(dn_stem, int(dn_m.shape[-1]) * 128)
+    if gu_codec == XORT_CODEC_XORT3:
+        if manifest.kind not in ("moe", "mixed"):
+            raise ValueError(
+                f"xort3_g128 is not supported for MoE switch_mlp projection {gu_stem!r} "
+                f"with manifest.kind={manifest.kind!r}; expected 'moe' or 'mixed'"
+            )
+        e_gu, n_gu, _, g2d = validate_xort3_g128_tensors(gu_p, gu_m, K=gu_k)
+        e_dn, n_dn, _, d2d = validate_xort3_g128_tensors(dn_p, dn_m, K=dn_k)
+        if g2d or d2d or e_gu != e_dn or n_gu != 2 * dn_k or n_dn != gu_k:
+            raise ValueError(
+                f"Incompatible xort3_g128 MoE shapes on layer {layer_idx}: "
+                f"gu=({e_gu}, {n_gu}, K={gu_k}), dn=({e_dn}, {n_dn}, K={dn_k})"
+            )
+        return OmxXortSwitchGLUAdapter(
+            k_dim=gu_k,
+            interm_dim=dn_k,
+            num_experts=e_gu,
+            n_hot=e_gu,
+            hot_format="xort3_g128",
+            L=XORT3_L,
+            act=_normalize_xort_glu_act(act),
+            gu_layout="split",
+            gu_w_hot=gu_p,
+            gu_s_hot=gu_m,
+            dn_w_hot=dn_p,
+            dn_s_hot=dn_m,
+        )
     validate_xort_g128_tensors(gu_p, gu_m, K=gu_k, L=manifest.L)
     validate_xort_g128_tensors(dn_p, dn_m, K=dn_k, L=manifest.L)
     gu = XortExpertProjection(gu_p, gu_m, k_dim=gu_k, L=manifest.L, lut_mode=lut_mode)
@@ -989,7 +1200,7 @@ def load_xort_switch_glu_adapter(
     manifest: XortLayerManifest,
     lut_mode: str = "auto",
     act: str = "swiglu",
-) -> FastXortSwitchGLUAdapter:
+) -> FastXortSwitchGLUAdapter | OmxXortSwitchGLUAdapter:
     tensors = load_xort_layer_tensors(xort_dir, layer_idx, rel_file)
     return _build_xort_switch_glu_from_tensors(
         tensors, layer_idx, manifest=manifest, lut_mode=lut_mode, act=act
@@ -1300,7 +1511,7 @@ def save_xort_model_dir(
                     new_in_pairs.append((nm, xl))
                 if in_place:
                     old_grp = lin_attn.in_group
-                    lin_attn.in_group = build_xort_bucketed_linear_group(
+                    lin_attn.in_group = SpecBucketedLinearGroup(
                         new_in_pairs, enable_fusion=enable_fusion
                     )
                     del old_grp
@@ -1351,7 +1562,7 @@ def save_xort_model_dir(
 
                 if in_place:
                     old_qgrp = self_attn.qkvg_group
-                    self_attn.qkvg_group = build_xort_bucketed_linear_group(
+                    self_attn.qkvg_group = SpecBucketedLinearGroup(
                         [("q", xl_q), ("k", xl_k), ("v", xl_v), ("gate", xl_g)],
                         enable_fusion=enable_fusion,
                     )
@@ -1403,7 +1614,7 @@ def save_xort_model_dir(
                     _store_xort_linear_tensors(tensors, k_dims, u_stem, xl_u)
                     if in_place:
                         old_gu = mlp_mod.gate_up
-                        mlp_mod.gate_up = build_xort_bucketed_linear_group(
+                        mlp_mod.gate_up = SpecBucketedLinearGroup(
                             [("gate", xl_g), ("up", xl_u)], enable_fusion=enable_fusion
                         )
                         del old_gu
@@ -1498,7 +1709,7 @@ def _install_dense_xort_layer_from_tensors(
                     installed_count += 1
                 else:
                     rebuilt.append((nm, existing[nm]))
-            lin_attn.in_group = build_xort_bucketed_linear_group(
+            lin_attn.in_group = SpecBucketedLinearGroup(
                 rebuilt, enable_fusion=enable_fusion
             )
             del existing, rebuilt
@@ -1571,7 +1782,7 @@ def _install_dense_xort_layer_from_tensors(
             else:
                 xl_v = existing["v"]
 
-            self_attn.qkvg_group = build_xort_bucketed_linear_group(
+            self_attn.qkvg_group = SpecBucketedLinearGroup(
                 [("q", xl_q), ("k", xl_k), ("v", xl_v), ("gate", xl_g)],
                 enable_fusion=enable_fusion,
             )
@@ -1642,7 +1853,7 @@ def _install_dense_xort_layer_from_tensors(
                 )
                 if _has(u_stem):
                     installed_count += 1
-                mlp_mod.gate_up = build_xort_bucketed_linear_group(
+                mlp_mod.gate_up = SpecBucketedLinearGroup(
                     [("gate", xl_g_m), ("up", xl_u_m)], enable_fusion=enable_fusion
                 )
                 del existing
@@ -1778,6 +1989,7 @@ def install_xort_adapters_from_dir(
 
 __all__ = [
     "FastXortSwitchGLUAdapter",
+    "OmxXortSwitchGLUAdapter",
     "VALID_XORT_CODECS",
     "VALID_XORT_MANIFEST_KINDS",
     "XORT_CODEC_XORT2",
@@ -1788,7 +2000,6 @@ __all__ = [
     "XortExpertProjection",
     "XortLayerManifest",
     "XortLinear",
-    "build_xort_bucketed_linear_group",
     "concat_compatible_xort_linears",
     "discover_xort_layer_files",
     "install_xort_adapters_from_dir",

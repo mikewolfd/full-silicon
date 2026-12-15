@@ -1522,6 +1522,7 @@ class Gemma4SwitchGLU:
                     n_dim=2 * interm_dim,
                     m_tasks=m_tasks,
                     dtype=x.dtype,
+                    num_experts=self._num_experts,
                 )
                 and supports_moe_qmv_metal(
                     bits=int(dn_p.bits),
@@ -1530,6 +1531,7 @@ class Gemma4SwitchGLU:
                     n_dim=in_dim,
                     m_tasks=m_tasks,
                     dtype=x.dtype,
+                    num_experts=self._num_experts,
                 )
             ):
                 y = moe_qmv_uniform_switch_glu(

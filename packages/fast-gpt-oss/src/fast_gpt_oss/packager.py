@@ -673,6 +673,39 @@ def apply_eden_scale_recalibration_np(
     return meta_out[0] if is_2d else meta_out
 
 
+def _quantize_xort3_chunk_np(
+    w_f32: np.ndarray,
+    *,
+    h_diag: np.ndarray | None = None,
+    n_alpha: int = DEFAULT_XORT_N_ALPHA,
+    force_cpu: bool = False,
+    chunk_blocks: int = 2048,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode `(E_chunk, N, K)` FP32 weights to `(packed_u32, meta_u32)` (`xort3_g128_v1`)."""
+    import mlx.core as mx  # noqa: PLC0415
+    from fast_shared.xort3_metal import quantize_xort3_weights  # noqa: PLC0415
+
+    cpu_only = bool(force_cpu) or (os.environ.get("FAST_SILICON_CPU_ONLY", "0") == "1")
+    prev_dev = mx.default_device()
+    if cpu_only:
+        mx.set_default_device(mx.cpu)
+    try:
+        p_mx, m_mx = quantize_xort3_weights(
+            w_f32,
+            h_diag=h_diag,
+            n_alpha=int(n_alpha),
+            chunk_blocks=int(chunk_blocks),
+        )
+        mx.eval(p_mx, m_mx)  # guard: allow-eval
+        p_np = np.ascontiguousarray(np.asarray(p_mx), dtype=np.dtype("<u4"))
+        m_np = np.ascontiguousarray(np.asarray(m_mx), dtype=np.dtype("<u4"))
+        del p_mx, m_mx
+        return p_np, m_np
+    finally:
+        if cpu_only:
+            mx.set_default_device(prev_dev)
+
+
 def _quantize_xort_chunk_np(
     w_f32: np.ndarray,
     *,
@@ -911,11 +944,76 @@ def _resolve_layer_permutations(
     perms: list[list[int]] = []
     explicit_perms = calibration.get("perm_new_to_old") if calibration else None
     traffic = None
+    traffic_key: str | None = None
     if calibration and explicit_perms is None:
         for k in ("traffic_counts", "pi_counts", "pi_probs", "expert_scores"):
             if k in calibration and calibration[k] is not None:
                 traffic = np.asarray(calibration[k], dtype=np.float64)
+                traffic_key = k
                 break
+
+    exp_dist_raw = calibration.get("expert_distortion") if calibration else None
+    if explicit_perms is None and exp_dist_raw is not None:
+        exp_dist = np.asarray(exp_dist_raw, dtype=np.float64)
+        if exp_dist.shape != (num_layers, num_experts):
+            raise ValueError(
+                f"Calibration expert_distortion shape {exp_dist.shape} != {(num_layers, num_experts)}"
+            )
+        if not np.all(np.isfinite(exp_dist)) or np.any(exp_dist < 0.0):
+            raise ValueError("Calibration expert_distortion must be finite and non-negative")
+        if traffic is not None:
+            if traffic.shape != (num_layers, num_experts):
+                raise ValueError(
+                    f"Calibration traffic shape {traffic.shape} != {(num_layers, num_experts)}"
+                )
+            pi_arr = traffic
+        else:
+            pi_arr = np.ones((num_layers, num_experts), dtype=np.float64)
+        assert calibration is not None
+        kl_raw = calibration.get("kl_frozen_layer")
+        if kl_raw is not None:
+            kl_layer = np.asarray(kl_raw, dtype=np.float64)
+            if kl_layer.shape != (num_layers,):
+                raise ValueError(
+                    f"Calibration kl_frozen_layer shape {kl_layer.shape} != {(num_layers,)}"
+                )
+        else:
+            kl_layer = np.maximum(np.mean(exp_dist, axis=1), 1e-12)
+        from fast_shared.mixed_bit_calibrator import allocate_moe_zipf_kkt  # noqa: PLC0415
+
+        alloc = allocate_moe_zipf_kkt(
+            pi_arr,
+            kl_layer,
+            exp_dist,
+            total_hot_slots=sum(n_hot_list),
+            budget_regime=str(calibration.get("budget_regime", "storage")),
+            pi_gamma=float(calibration.get("pi_gamma", 1.0)),
+            impute_unvisited=str(calibration.get("impute_unvisited", "median")),
+        )
+        is_scalar_n_hot = isinstance(n_hot, (int, np.integer)) and not isinstance(n_hot, bool)
+        if is_scalar_n_hot and kl_raw is not None:
+            return (
+                [int(x) for x in alloc["n_hot"].tolist()],
+                [[int(e) for e in row] for row in alloc["new_to_old"].tolist()],
+            )
+        scores = alloc["scores"]
+        for li in range(num_layers):
+            perms.append(sorted(range(num_experts), key=lambda e: (-float(scores[li, e]), e)))
+        return n_hot_list, perms
+
+    if (
+        explicit_perms is None
+        and traffic is not None
+        and traffic_key != "expert_scores"
+        and any(nh > 0 for nh in n_hot_list)
+    ):
+        warnings.warn(
+            "Frequency-only MoE n_hot ranking without calibration['expert_distortion'] or "
+            "calibration['expert_scores'] ignores joint (gate, up, down) sensitivity "
+            "(arXiv:2610.20826v1); pass expert_distortion for Zipf-KKT ranking.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     for li in range(num_layers):
         if explicit_perms is not None:
@@ -1570,6 +1668,30 @@ def _pack_single_layer_bucket(
     gu_src_f32: np.ndarray | None = None
     dn_src_f32: np.ndarray | None = None
 
+    def _pack_hot_xort3(get_chunk_f32: Callable[[np.ndarray, bool], np.ndarray], gu_n: int, gu_k: int, dn_n: int, dn_k: int) -> None:
+        from fast_shared.xort3_metal import XORT3_G128_PACKED_WORDS  # noqa: PLC0415
+
+        gu_ng = (gu_k + XORT_GROUP_SIZE - 1) // XORT_GROUP_SIZE
+        dn_ng = (dn_k + XORT_GROUP_SIZE - 1) // XORT_GROUP_SIZE
+        h_gu_p = np.empty((n_hot, gu_n, gu_ng * XORT3_G128_PACKED_WORDS), dtype=np.dtype("<u4"))
+        h_gu_m = np.empty((n_hot, gu_n, gu_ng), dtype=np.dtype("<u4"))
+        h_dn_p = np.empty((n_hot, dn_n, dn_ng * XORT3_G128_PACKED_WORDS), dtype=np.dtype("<u4"))
+        h_dn_m = np.empty((n_hot, dn_n, dn_ng), dtype=np.dtype("<u4"))
+        step_h = max(1, int(expert_chunk))
+        for start in range(0, n_hot, step_h):
+            end = min(n_hot, start + step_h)
+            c_ids = hot_orig_ids[start:end]
+            hd_gu_c = (h_diag_gu[c_ids] if h_diag_gu.ndim == 2 else h_diag_gu) if h_diag_gu is not None else None
+            hd_dn_c = (h_diag_dn[c_ids] if h_diag_dn.ndim == 2 else h_diag_dn) if h_diag_dn is not None else None
+            gp, gm = _quantize_xort3_chunk_np(get_chunk_f32(c_ids, True), h_diag=hd_gu_c, n_alpha=n_alpha, force_cpu=force_cpu)
+            dp, dm = _quantize_xort3_chunk_np(get_chunk_f32(c_ids, False), h_diag=hd_dn_c, n_alpha=n_alpha, force_cpu=force_cpu)
+            h_gu_p[start:end], h_gu_m[start:end] = gp, gm
+            h_dn_p[start:end], h_dn_m[start:end] = dp, dm
+        out[f"{exp}gate_up_proj.hot_weight"] = ("U32", tuple(int(d) for d in h_gu_p.shape), h_gu_p.tobytes(order="C"))
+        out[f"{exp}gate_up_proj.hot_scales"] = ("U32", tuple(int(d) for d in h_gu_m.shape), h_gu_m.tobytes(order="C"))
+        out[f"{exp}down_proj.hot_weight"] = ("U32", tuple(int(d) for d in h_dn_p.shape), h_dn_p.tobytes(order="C"))
+        out[f"{exp}down_proj.hot_scales"] = ("U32", tuple(int(d) for d in h_dn_m.shape), h_dn_m.tobytes(order="C"))
+
     if src_fmt == "mxfp4":
         if layout == "split":
             gw_u32 = np.ascontiguousarray(get_rt(f"{exp}gate_proj.weight").array, dtype=np.uint32)
@@ -1629,8 +1751,29 @@ def _pack_single_layer_bucket(
                 out[f"{exp}down_proj.hot_scales"] = _to_wire_tuple(h_dn_s)
                 out[f"{exp}down_proj.hot_biases"] = _to_wire_tuple(h_dn_b)
                 del h_gu_w, h_gu_s, h_gu_b, h_dn_w, h_dn_s, h_dn_b
+            elif hot_format == "xort3_g128":
+                if not allow_lossy_hot_repack:
+                    raise ValueError(
+                        f"Layer {layer_idx}: refusing lossy cascaded hot-expert repack MXFP4 -> xort3_g128 "
+                        "(fs-6h8e / fs-bgpy). Use hot_format='mxfp4' (bit-exact zero double-quantization) "
+                        "or a dense BF16 source, or pass allow_lossy_hot_repack=True strictly for ablations."
+                    )
+                assert gu_w_src_u32 is not None and gu_s_src_u8 is not None
+                assert dn_w_src_u32 is not None and dn_s_src_u8 is not None
+                _pack_hot_xort3(
+                    lambda c_ids, is_gu: dequantize_mxfp4_np(
+                        (gu_w_src_u32 if is_gu else dn_w_src_u32)[c_ids],
+                        (gu_s_src_u8 if is_gu else dn_s_src_u8)[c_ids],
+                    ),
+                    gu_n_dim,
+                    gu_k_dim,
+                    dn_n_dim,
+                    dn_k_dim,
+                )
             else:
-                raise ValueError(f"n_hot={n_hot} > 0 requires hot_format in ('mxfp4', 'affine_q4_g64'), got {hot_format!r}")
+                raise ValueError(
+                    f"n_hot={n_hot} > 0 requires hot_format in ('mxfp4', 'affine_q4_g64', 'xort3_g128'), got {hot_format!r}"
+                )
     else:
         # Dense float source experts
         if layout == "split":
@@ -1668,8 +1811,19 @@ def _pack_single_layer_bucket(
                 out[f"{exp}down_proj.hot_scales"] = _to_wire_tuple(h_dn_s)
                 out[f"{exp}down_proj.hot_biases"] = _to_wire_tuple(h_dn_b)
                 del h_gu_w, h_gu_s, h_gu_b, h_dn_w, h_dn_s, h_dn_b
+            elif hot_format == "xort3_g128":
+                assert gu_src_f32 is not None and dn_src_f32 is not None
+                _pack_hot_xort3(
+                    lambda c_ids, is_gu: np.ascontiguousarray((gu_src_f32 if is_gu else dn_src_f32)[c_ids], dtype=np.float32),
+                    gu_n_dim,
+                    gu_k_dim,
+                    dn_n_dim,
+                    dn_k_dim,
+                )
             else:
-                raise ValueError(f"n_hot={n_hot} > 0 requires hot_format in ('mxfp4', 'affine_q4_g64'), got {hot_format!r}")
+                raise ValueError(
+                    f"n_hot={n_hot} > 0 requires hot_format in ('mxfp4', 'affine_q4_g64', 'xort3_g128'), got {hot_format!r}"
+                )
 
     # Cold experts [n_hot, E) encoded in bounded-RAM chunks -> `xort_g128_v1`
     if e_cold > 0:
@@ -1752,6 +1906,7 @@ def _pack_single_layer_bucket(
     repack_info: dict[str, Any] = {
         "src_expert_format": src_fmt,
         "hot_affine_q4_cascaded": bool(src_fmt == "mxfp4" and n_hot > 0 and hot_format == "affine_q4_g64"),
+        "hot_xort3_cascaded": bool(src_fmt == "mxfp4" and n_hot > 0 and hot_format == "xort3_g128"),
         "cold_xort_cascaded": bool(src_fmt == "mxfp4" and e_cold > 0),
     }
     return out, router_max_diff, hot_mxfp4_exact, repack_info
@@ -2024,6 +2179,7 @@ def pack_gpt_oss_checkpoint(
         max_router_perm_diff = 0.0
         hot_mxfp4_exact_layers = 0
         hot_affine_q4_cascaded_layers = 0
+        hot_xort3_cascaded_layers = 0
         cold_xort_cascaded_layers = 0
         src_expert_formats: set[str] = set()
 
@@ -2065,7 +2221,7 @@ def pack_gpt_oss_checkpoint(
             get_rt: Callable[[str], RawTensor],
         ) -> None:
             nonlocal max_router_perm_diff, hot_mxfp4_exact_layers
-            nonlocal hot_affine_q4_cascaded_layers, cold_xort_cascaded_layers
+            nonlocal hot_affine_q4_cascaded_layers, hot_xort3_cascaded_layers, cold_xort_cascaded_layers
             if li in manifest.completed_layers:
                 return
             hd_gu, hd_dn = _extract_layer_h_diag(h_diag_map, li)
@@ -2095,6 +2251,8 @@ def pack_gpt_oss_checkpoint(
             src_expert_formats.add(str(repack_info["src_expert_format"]))
             if repack_info["hot_affine_q4_cascaded"]:
                 hot_affine_q4_cascaded_layers += 1
+            if repack_info.get("hot_xort3_cascaded"):
+                hot_xort3_cascaded_layers += 1
             if repack_info["cold_xort_cascaded"]:
                 cold_xort_cascaded_layers += 1
 
@@ -2263,6 +2421,8 @@ def pack_gpt_oss_checkpoint(
         transitions: list[str] = []
         if hot_affine_q4_cascaded_layers > 0:
             transitions.append("mxfp4->affine_q4_g64")
+        if hot_xort3_cascaded_layers > 0:
+            transitions.append("mxfp4->xort3_g128_v1")
         if cold_xort_cascaded_layers > 0:
             transitions.append("mxfp4->xort_g128_v1")
         is_cascaded_repack = bool(transitions)
@@ -2270,7 +2430,7 @@ def pack_gpt_oss_checkpoint(
         collinearity_risk = (
             "critical"
             if hot_affine_q4_cascaded_layers > 0
-            else ("high" if cold_xort_cascaded_layers > 0 else "none")
+            else ("high" if (cold_xort_cascaded_layers > 0 or hot_xort3_cascaded_layers > 0) else "none")
         )
         cascaded_warning: str | None = None
         if is_cascaded_repack:
@@ -2279,6 +2439,11 @@ def pack_gpt_oss_checkpoint(
                 parts.append(
                     f"MXFP4->affine_q4_g64 on {hot_affine_q4_cascaded_layers} layer(s) "
                     "(+161%-164% excess MSE / -4.22 dB and +0.25 bpw bloat)"
+                )
+            if hot_xort3_cascaded_layers > 0:
+                parts.append(
+                    f"MXFP4->xort3_g128_v1 on {hot_xort3_cascaded_layers} layer(s) "
+                    "(cascaded lossy hot-expert repack; do not use for quality claims)"
                 )
             if cold_xort_cascaded_layers > 0:
                 parts.append(
@@ -2302,6 +2467,7 @@ def pack_gpt_oss_checkpoint(
             "transitions": transitions,
             "cold_xort_cascaded_layers": int(cold_xort_cascaded_layers),
             "hot_affine_q4_cascaded_layers": int(hot_affine_q4_cascaded_layers),
+            "hot_xort3_cascaded_layers": int(hot_xort3_cascaded_layers),
             "hot_mxfp4_preserved_bit_exact_layers": int(hot_mxfp4_exact_layers),
             "allow_lossy_hot_repack": bool(allow_lossy_hot_repack),
             "collinearity_check": {
@@ -2451,7 +2617,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Capped-SwiGLU EDEN scale recalibration exponent (default: 1.0; 0.0 disables).",
     )
     p.add_argument("--n-hot", type=int, default=0)
-    p.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64"), default=None)
+    p.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64", "xort3_g128"), default=None)
     p.add_argument(
         "--allow-lossy-hot-repack",
         action="store_true",

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 import time
 
 import pytest
@@ -13,12 +15,17 @@ from fast_shared.decontaminate import (
     DEFAULT_MIN_EXACT_CHARS,
     DEFAULT_NGRAM_SIZE,
     SUPPORTED_BENCHMARKS,
+    VALID_SPLIT_ROLES,
     DecontaminationIndex,
+    SplitUseEntry,
+    SplitUseLedger,
+    TokenIdDecontaminationIndex,
     decontaminate_jsonl,
     decontaminate_records,
     decontaminate_tokenized_pairs,
     normalize_alnum,
     normalize_text,
+    screen_parquet_input_fields,
     word_tokens,
 )
 
@@ -390,3 +397,433 @@ def test_all_6_cached_benchmarks_recall_throughput_and_zero_fp_cpu(tmp_path: Pat
     elapsed_s = time.perf_counter() - t0
     assert clean_fp == 0, f"Unexpected false positives on 1,000 clean records: {clean_fp}"
     assert elapsed_s < 0.5, f"Too slow on 1,000 clean records: {elapsed_s:.3f}s >= 0.5s"
+
+
+def test_token_id_decontamination_index_exact_ngram_cpu() -> None:
+    """`TokenIdDecontaminationIndex` flags exact contiguous 13-token overlaps and ignores <=12."""
+    np = pytest.importorskip("numpy")
+
+    idx = TokenIdDecontaminationIndex()
+    assert idx.ngram_size == 13
+    ref_ids = list(range(100, 120))
+    idx.add_token_ids("heldout_suite", "row_7", ref_ids)
+    assert idx.total_items == 1
+
+    # Exact 13-token slice matches with expected rule and provenance
+    hit = idx.check_token_ids([1, 2, 3] + ref_ids[4:17] + [999])
+    assert hit is not None
+    assert hit.rule == "token_id_ngram_13"
+    assert hit.benchmark == "heldout_suite"
+    assert hit.item_id == "row_7"
+    assert hit.snippet == " ".join(str(t) for t in ref_ids[4:17])
+
+    # 1D numpy int64 array is accepted
+    assert idx.check_token_ids(np.asarray(ref_ids[:13], dtype=np.int64)) is not None
+
+    # 12-token overlap or single interrupted token in the middle stays clean
+    assert idx.check_token_ids([1, 2, 3] + ref_ids[4:16] + [999]) is None
+    gapped = list(ref_ids[4:10]) + [7777] + list(ref_ids[11:18])
+    assert idx.check_token_ids(gapped) is None
+
+    # Custom ngram_size
+    idx5 = TokenIdDecontaminationIndex(ngram_size=5)
+    idx5.add_token_ids("src", "i0", [10, 20, 30, 40, 50, 60])
+    m5 = idx5.check_token_ids([20, 30, 40, 50, 60])
+    assert m5 is not None and m5.rule == "token_id_ngram_5"
+    assert idx5.check_token_ids([20, 30, 40, 50]) is None
+
+    # Input validation
+    with pytest.raises(ValueError):
+        TokenIdDecontaminationIndex(ngram_size=0)
+    with pytest.raises(TypeError):
+        TokenIdDecontaminationIndex(ngram_size=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        idx.add_token_ids("src", "i1", "1234567890123")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        idx.check_token_ids(b"1234567890123")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        idx.check_token_ids([True] * 13)  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        idx.check_token_ids(np.zeros((2, 13), dtype=np.int64))
+
+
+def test_screen_parquet_input_fields_zero_label_access_and_filters_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`screen_parquet_input_fields` reads only requested input columns and enforces all filters."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    def _tok(start: int, count: int) -> str:
+        return " ".join(f"w{start + i}" for i in range(count))
+
+    def _encode(text: str) -> list[int]:
+        out: list[int] = []
+        for piece in text.split():
+            if piece.startswith("w") and piece[1:].isdigit():
+                out.append(int(piece[1:]))
+            else:
+                out.append(abs(hash(piece)) % 100000 + 50000)
+        return out
+
+    prior = TokenIdDecontaminationIndex(ngram_size=13)
+    prior.add_token_ids("eval_prior", "p0", list(range(1000, 1020)))
+    prior_before = (prior.total_items, len(prior.ngram_map))
+
+    p1 = tmp_path / "shard_a.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": ["k1", "prior_hit", "short_row", "exact_dup", "self_hit", "k2_12ov"],
+                "family": ["fam_alpha", "fam_prior", "fam_short", "fam_dup", "fam_self", "fam_beta"],
+                "prompt": [
+                    _tok(1, 16),  # kept (fam_alpha)
+                    "w50 w51 " + _tok(1003, 13) + " w52",  # dropped_prior (13-tok overlap)
+                    _tok(200, 8),  # dropped_short
+                    _tok(1, 16),  # dropped_exact (identical to k1)
+                    "w900 w901 " + _tok(2, 13) + " w902",  # dropped_self (13-tok overlap with k1)
+                    "w800 w801 " + _tok(2, 12) + " w802",  # kept (only 12-tok overlap, fam_beta)
+                ],
+                "label": ["FORBIDDEN"] * 6,
+                "answer": ["FORBIDDEN"] * 6,
+                "response": ["FORBIDDEN"] * 6,
+                "outcome": [1] * 6,
+            }
+        ),
+        p1,
+    )
+
+    p2 = tmp_path / "shard_b.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": ["k3_same_fam", "null_row"],
+                "family": ["fam_alpha", "fam_null"],
+                "prompt": [_tok(3000, 15), None],
+                "context": ["w4000 w4001", None],
+                "label": ["SECRET", "SECRET"],
+            }
+        ),
+        p2,
+    )
+
+    p3 = tmp_path / "labels_only.parquet"
+    pq.write_table(pa.table({"label": ["SECRET"], "outcome": [0]}), p3)
+
+    seen_reads: list[tuple[str, list[str] | None]] = []
+    orig_read_table = pq.read_table
+
+    def _spy_read_table(source: object, *args: object, columns: list[str] | None = None, **kwargs: object) -> object:
+        assert columns is not None, "pq.read_table must always specify explicit input columns"
+        forbidden = {"label", "answer", "response", "outcome"}
+        assert forbidden.isdisjoint(columns), f"Read forbidden columns: {columns}"
+        seen_reads.append((Path(str(source)).name, list(columns)))
+        return orig_read_table(source, *args, columns=columns, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", _spy_read_table)
+
+    res = screen_parquet_input_fields(
+        [p1, p2, p3],
+        input_columns=["prompt", "context", "nonexistent_col"],
+        encode_fn=_encode,
+        prior_index=prior,
+        ngram_size=13,
+        min_tokens=13,
+        check_self_overlap=True,
+        id_column="id",
+        family_column="family",
+    )
+
+    # Prior index is never mutated; labels_only.parquet is never passed to read_table
+    assert (prior.total_items, len(prior.ngram_map)) == prior_before
+    assert seen_reads == [
+        ("shard_a.parquet", ["prompt", "id", "family"]),
+        ("shard_b.parquet", ["prompt", "context", "id", "family"]),
+    ]
+    assert res["ngram_size"] == 13
+    assert res["total_rows"] == 8
+    assert res["kept_rows"] == 3
+    assert res["dropped_prior"] == 1
+    assert res["dropped_short"] == 2
+    assert res["dropped_exact"] == 1
+    assert res["dropped_self"] == 1
+    assert res["distinct_families"] == 2  # fam_alpha (2 kept rows) + fam_beta (1 kept row)
+    assert [r["id"] for r in res["kept"]] == ["k1", "k2_12ov", "k3_same_fam"]
+    assert len(res["flagged"]) == 5
+    for row in res["kept"]:
+        assert {"label", "answer", "response", "outcome"}.isdisjoint(row["inputs"].keys())
+
+    # check_self_overlap=False allows self_hit while still dropping exact_dup & prior_hit
+    res_noself = screen_parquet_input_fields(
+        [p1],
+        input_columns=["prompt"],
+        encode_fn=_encode,
+        prior_index=prior,
+        check_self_overlap=False,
+        id_column="id",
+    )
+    assert res_noself["dropped_self"] == 0
+    assert res_noself["dropped_exact"] == 1
+    assert res_noself["dropped_prior"] == 1
+    assert res_noself["kept_rows"] == 3
+
+    # Empty paths & validation checks
+    empty_res = screen_parquet_input_fields([], input_columns=["prompt"], encode_fn=_encode)
+    assert empty_res["total_rows"] == 0 and empty_res["kept_rows"] == 0
+    with pytest.raises(ValueError, match="ngram_size"):
+        screen_parquet_input_fields([], input_columns=["prompt"], encode_fn=_encode, prior_index=prior, ngram_size=7)
+    with pytest.raises(TypeError):
+        screen_parquet_input_fields(str(p1), input_columns=["prompt"], encode_fn=_encode)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        screen_parquet_input_fields([p1], input_columns="prompt", encode_fn=_encode)  # type: ignore[arg-type]
+
+
+def test_split_use_ledger_bugs_isolation_and_roundtrip_cpu(tmp_path: Path) -> None:
+    """`SplitUseLedger` enforces rate_lower, rejects bare str/bytes, isolates confirm, and round-trips."""
+    assert VALID_SPLIT_ROLES == ("fit", "select", "confirm", "control")
+    ledger = SplitUseLedger()
+
+    # Bug-1: rate_lower validation when fit=True (never mutates ledger on failure)
+    for bad_rl in (None, float("nan"), float("inf"), float("-inf"), -0.01, 1.01, True, "0.9"):
+        with pytest.raises(ValueError):
+            ledger.record(
+                SplitUseEntry(use_id="bad_rl", role="fit", families=("f0",), fit=True, rate_lower=bad_rl)  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="min_rate_lower"):
+        ledger.record(
+            SplitUseEntry(use_id="low_rl", role="fit", families=("f0",), fit=True, rate_lower=0.49),
+            min_rate_lower=0.50,
+        )
+    assert len(ledger) == 0
+
+    # fit=False allows rate_lower=None or below min_rate_lower; fit=True at boundary passes
+    ledger.record(
+        SplitUseEntry(use_id="fit_nofit", role="fit", families=("fam_fit",), template_ids=("t_fit",), fit=False),
+        min_rate_lower=0.90,
+    )
+    ledger.record(
+        SplitUseEntry(
+            use_id="fit_ok",
+            role="fit",
+            families=("fam_fit",),
+            template_ids=("t_fit", "t_fit"),
+            n_total=32,
+            fit=True,
+            rate_lower=0.75,
+        ),
+        min_rate_lower=0.75,
+    )
+    ledger.record(SplitUseEntry(use_id="sel_ok", role="select", families=("fam_fit", "fam_sel")))
+    ledger.record(SplitUseEntry(use_id="ctrl_ok", role="control", families=("fam_ctrl",), template_ids=("t_ctrl",)))
+    assert len(ledger) == 4
+
+    # Bug-2: bare str / bytes / bytearray rejected on record() and unseal()
+    for bad_seq in ("abc", b"abc", bytearray(b"abc")):
+        with pytest.raises(TypeError):
+            ledger.record(SplitUseEntry(use_id="b1", role="fit", families=bad_seq))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ledger.record(SplitUseEntry(use_id="b2", role="fit", families=("ok",), template_ids=bad_seq))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ledger.unseal(bad_seq, use_id="b3")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ledger.unseal(["fresh_x"], use_id="b4", template_ids=bad_seq)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ledger.record(SplitUseEntry(use_id="empty_f", role="fit", families=()))
+    with pytest.raises(ValueError):
+        ledger.record(SplitUseEntry(use_id="blank_f", role="fit", families=("  ",)))
+    with pytest.raises(ValueError):
+        ledger.record(SplitUseEntry(use_id="blank_t", role="fit", families=("ok",), template_ids=("",)))
+    with pytest.raises(ValueError):
+        ledger.unseal([], use_id="empty_u")
+
+    # Duplicate use_id and invalid role rejected
+    with pytest.raises(ValueError, match="Duplicate use_id"):
+        ledger.record(SplitUseEntry(use_id="fit_ok", role="fit", families=("other",)))
+    with pytest.raises(ValueError, match="Invalid split role"):
+        ledger.record(SplitUseEntry(use_id="bad_role", role="test", families=("other",)))
+
+    # Cross-role confirmation contamination rejected across prior fit/select/control
+    for prior_fam in ("fam_fit", "fam_sel", "fam_ctrl"):
+        with pytest.raises(ValueError, match="contamination"):
+            ledger.record(SplitUseEntry(use_id="c_bad", role="confirm", families=(prior_fam,)))
+        with pytest.raises(ValueError, match="contamination"):
+            ledger.record(
+                SplitUseEntry(use_id="c_bad_rt", role="confirm", families=(prior_fam,)),
+                allow_repeat_templates=True,
+            )
+        with pytest.raises(ValueError, match="already-used"):
+            ledger.unseal([prior_fam], use_id="u_bad")
+
+    # Template collision rejected unless allow_repeat_templates=True
+    with pytest.raises(ValueError, match="template_id"):
+        ledger.record(SplitUseEntry(use_id="c_tmpl", role="confirm", families=("fam_c0",), template_ids=("t_fit",)))
+    with pytest.raises(ValueError, match="template_id"):
+        ledger.unseal(["fam_c0"], use_id="u_tmpl", template_ids=["t_ctrl"])
+    ledger.record(
+        SplitUseEntry(use_id="c_tmpl_ok", role="confirm", families=("fam_c0",), template_ids=("t_fit",)),
+        allow_repeat_templates=True,
+    )
+
+    # unseal succeeds on completely fresh family + template and seals them against subsequent reuse
+    sealed = ledger.unseal(["fam_c1", "fam_c2"], use_id="c_unseal", template_ids=["t_c1", "t_c2"], note="blind")
+    assert sealed.role == "confirm"
+    assert sealed.families == ("fam_c1", "fam_c2")
+    assert sealed.created_utc.endswith("Z")
+
+    for reuse_role in ("fit", "select", "confirm", "control"):
+        with pytest.raises(ValueError):
+            ledger.record(SplitUseEntry(use_id=f"reuse_{reuse_role}", role=reuse_role, families=("fam_c1",)))
+    with pytest.raises(ValueError, match="template_id"):
+        ledger.record(SplitUseEntry(use_id="reuse_t_fit", role="fit", families=("fam_new",), template_ids=("t_c1",)))
+    assert len(ledger) == 6
+
+    # count_independent_families does not inflate repeated templates or equal-length pairs
+    assert ledger.count_independent_families(role="fit") == 1  # (fam_fit, t_fit) repeated 3x -> 1
+    assert ledger.count_independent_families(role="confirm") == 3  # (fam_c0, t_fit), (fam_c1, t_c1), (fam_c2, t_c2)
+    assert ledger.count_independent_families(role="select") == 2  # (fam_fit, ""), (fam_sel, "")
+    assert ledger.count_independent_families() == 7  # + (fam_ctrl, t_ctrl)
+
+    # Atomic save & reload round-trip (no leftover .tmp files)
+    out_path = tmp_path / "nested" / "uses.json"
+    saved = ledger.save_atomic(out_path)
+    assert saved == out_path and out_path.is_file()
+    assert [p.name for p in out_path.parent.iterdir()] == ["uses.json"]
+    reloaded = SplitUseLedger.load(out_path)
+    assert reloaded.entries == ledger.entries
+    with pytest.raises(ValueError, match="template_id"):
+        SplitUseLedger.load(out_path, allow_repeat_templates=False)
+    with pytest.raises(TypeError, match="allow_repeat_templates"):
+        SplitUseLedger.load(out_path, allow_repeat_templates=1)  # type: ignore[arg-type]
+
+    # Tampered JSON rejected on load (including missing or float schema_version)
+    for bad_payload, exc_type in (
+        ({"entries": []}, ValueError),
+        ({"schema_version": 1.0, "entries": []}, ValueError),
+        ({"schema_version": "1", "entries": []}, ValueError),
+        ({"schema_version": True, "entries": []}, ValueError),
+        ({"schema_version": 99, "entries": []}, ValueError),
+        ({"schema_version": 1, "entries": [{"use_id": "u1", "role": "fit", "families": "abc"}]}, TypeError),
+        ({"schema_version": 1, "entries": [{"use_id": "u1", "role": "fit", "families": ["f1"], "fit": True}]}, ValueError),
+        (
+            {
+                "schema_version": 1,
+                "entries": [
+                    {"use_id": "u1", "role": "fit", "families": ["f1"]},
+                    {"use_id": "u2", "role": "confirm", "families": ["f1"]},
+                ],
+            },
+            ValueError,
+        ),
+    ):
+        bad_p = tmp_path / "bad_uses.json"
+        bad_p.write_text(json.dumps(bad_payload), encoding="utf-8")
+        with pytest.raises(exc_type):
+            SplitUseLedger.load(bad_p)
+
+
+def test_decontaminate_zero_mlx_and_lazy_pyarrow_import_cpu() -> None:
+    """`decontaminate.py` is strictly zero-MLX and loads cleanly when `mlx` and `pyarrow` are absent."""
+    mod_path = Path(__file__).resolve().parents[1] / "src" / "fast_shared" / "decontaminate.py"
+    code = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('_iso_decontam', {str(mod_path)!r}); "
+        "iso = importlib.util.module_from_spec(spec); "
+        "sys.modules['_iso_decontam'] = iso; "
+        "spec.loader.exec_module(iso); "
+        "assert 'mlx' not in sys.modules, 'standalone decontaminate imported mlx'; "
+        "assert 'pyarrow' not in sys.modules, 'standalone decontaminate imported pyarrow'; "
+        "import fast_shared.decontaminate as d; "
+        "assert 'mlx' not in sys.modules, 'mlx imported eagerly via fast_shared.decontaminate'; "
+        "assert 'SplitUseLedger' in d.__all__ and 'screen_parquet_input_fields' in d.__all__"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+
+
+def test_split_use_ledger_count_independent_broadcast_and_ambiguous_cpu() -> None:
+    """`count_independent_families` allows 1xk and kx1 broadcasts and rejects 3x2 ambiguity."""
+    l_1xk = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1",), ("t1", "t2", "t3"))])
+    assert l_1xk.count_independent_families() == 3
+
+    l_1xk_dup = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1", "f1"), ("t1", "t2", "t2", "t3"))])
+    assert l_1xk_dup.count_independent_families() == 3
+
+    l_kx1 = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1", "f2", "f3"), ("t1",))])
+    assert l_kx1.count_independent_families() == 3
+
+    l_kx1_dup = SplitUseLedger([SplitUseEntry("u1", "fit", ("f1", "f2", "f2", "f3"), ("t1", "t1"))])
+    assert l_kx1_dup.count_independent_families() == 3
+
+    l_3x2 = SplitUseLedger([SplitUseEntry("u_amb", "fit", ("f1", "f2", "f3"), ("t1", "t2"))])
+    with pytest.raises(ValueError, match="Ambiguous family/template pairing"):
+        l_3x2.count_independent_families()
+    # Role filter skipping the ambiguous entry still succeeds cleanly
+    assert l_3x2.count_independent_families(role="confirm") == 0
+
+
+def test_screen_parquet_nan_missing_and_heterogeneous_exact_dedup_cpu(tmp_path: Path) -> None:
+    """`screen_parquet_input_fields` treats NaN as missing and canonicalizes absent optional columns."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    tok_16 = " ".join(f"w{i}" for i in range(1, 17))
+    tok_16_b = " ".join(f"w{i}" for i in range(100, 116))
+
+    def _encode(text: str) -> list[int]:
+        return [int(p[1:]) if p.startswith("w") and p[1:].isdigit() else 99999 for p in text.split()]
+
+    s_a = tmp_path / "hetero_a.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([float("nan"), 42.0], type=pa.float64()),
+                "family": pa.array([float("nan"), 7.0], type=pa.float64()),
+                "prompt": [tok_16, tok_16_b],
+                "opt_num": pa.array([float("nan"), 3.5], type=pa.float64()),
+            }
+        ),
+        s_a,
+    )
+
+    s_b = tmp_path / "hetero_b.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": ["dup_absent_col"],
+                "family": ["fam_b"],
+                "prompt": [tok_16],
+                # opt_num intentionally absent; must canonicalize identically to NaN/None in s_a
+                "opt_str": [""],
+            }
+        ),
+        s_b,
+    )
+
+    res = screen_parquet_input_fields(
+        [s_a, s_b],
+        input_columns=["prompt", "opt_num", "opt_str"],
+        encode_fn=_encode,
+        id_column="id",
+        family_column="family",
+    )
+    assert res["total_rows"] == 3
+    assert res["kept_rows"] == 2
+    assert res["dropped_exact"] == 1
+    assert res["flagged"][0]["id"] == "dup_absent_col"
+    assert res["flagged"][0]["reason"] == "exact_duplicate"
+
+    first = res["kept"][0]
+    assert first["id"] == "hetero_a:0:0"
+    assert first["family"] == "hetero_a"
+    assert first["inputs"]["opt_num"] is None
+    assert first["num_tokens"] == 16  # NaN not encoded as "nan" token
+
+    # memoryview rejected for token_ids and ledger string sequences
+    idx = TokenIdDecontaminationIndex(ngram_size=3)
+    with pytest.raises(TypeError):
+        idx.add_token_ids("s", "i", memoryview(b"\x01\x02\x03"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        idx.check_token_ids(memoryview(b"\x01\x02\x03"))  # type: ignore[arg-type]
+    ledger = SplitUseLedger()
+    with pytest.raises(TypeError):
+        ledger.unseal(memoryview(b"abc"), use_id="mv")  # type: ignore[arg-type]

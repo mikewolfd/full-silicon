@@ -27,9 +27,9 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from fast_shared.cold_head import ColdLMHead
+from fast_shared.kv_quant import SpecBucketedLinearGroup
 from fast_shared.l5_io import (
     L5LayerManifest,
-    build_l5_bucketed_linear_group,
     discover_l5_layer_files,
     discover_l5_layer_projections,
     load_l5_layer_tensors,
@@ -149,7 +149,7 @@ def _build_l5_swiglu_mlp(
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
     )
-    mlp.gate_up = build_l5_bucketed_linear_group(
+    mlp.gate_up = SpecBucketedLinearGroup(
         [("gate", l_gate), ("up", l_up)],
         enable_fusion=enable_fusion,
     )
@@ -241,7 +241,7 @@ def _build_l5_gated_delta_layer(
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
     )
-    la.in_group = build_l5_bucketed_linear_group(
+    la.in_group = SpecBucketedLinearGroup(
         [("qkv", l_qkv), ("z", l_z), ("b", l_b), ("a", l_a)],
         enable_fusion=enable_fusion,
     )
@@ -358,7 +358,7 @@ def _build_l5_full_attention_layer(
         quantize_group_size=quantize_group_size,
         l5_backend=l5_backend,
     )
-    sa.qkvg_group = build_l5_bucketed_linear_group(
+    sa.qkvg_group = SpecBucketedLinearGroup(
         [("q", l_q_only), ("k", l_k), ("v", l_v), ("gate", l_gate_only)],
         enable_fusion=enable_fusion,
     )

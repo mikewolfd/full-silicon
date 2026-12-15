@@ -47,6 +47,7 @@ Hardware Safety Invariants:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 import os
@@ -72,8 +73,16 @@ from .xor_trellis_metal import (
     dequantize_xor_trellis_np,
     validate_xort_g128_tensors,
 )
+from .xort3_metal import (
+    XORT3_G128_PACKED_WORDS,
+    _get_pal1024_f16_dev,
+    _get_xort3_decode_header,
+    dequantize_xort3_g128_np,
+    dequantize_xort3_metal,
+    validate_xort3_g128_tensors,
+)
 
-VALID_HOT_FORMATS: tuple[str, ...] = ("none", "mxfp4", "affine_q4_g64")
+VALID_HOT_FORMATS: tuple[str, ...] = ("none", "mxfp4", "affine_q4_g64", "xort3_g128")
 VALID_MOE_ACTS: tuple[str, ...] = ("clamped_swiglu", "swiglu", "geglu")
 VALID_GU_LAYOUTS: tuple[str, ...] = ("split", "interleaved")
 
@@ -111,6 +120,8 @@ def normalize_hot_format(hot_format: str | None) -> str:
         return "mxfp4"
     if key in ("affine_q4_g64", "q4_g64", "affine_q4", "q4"):
         return "affine_q4_g64"
+    if key in ("xort3_g128", "xort3", "xort3_l12", "xort3_g128_v1"):
+        return "xort3_g128"
     raise ValueError(
         f"Unsupported hot_format={hot_format!r}; expected one of {VALID_HOT_FORMATS}"
     )
@@ -149,6 +160,93 @@ def _validate_max_dequant_bytes(max_bytes: int) -> int:
             f"prefill_dequant_max_bytes={val} exceeds hard ceiling {HARD_MAX_PREFILL_DEQUANT_BYTES} (512 MiB)"
         )
     return val
+
+
+def resolve_prefill_dequant_min_m(
+    prefill_dequant_min_m: int | None,
+    *,
+    e_cold: int,
+    top_k: int,
+    n_hot: int = 0,
+    min_toks_per_expert: int = DEFAULT_PREFILL_MIN_TOKS_PER_EXPERT,
+    hot_format: str = "none",
+) -> int:
+    """Resolve `E_cold`-scaled prefill dequant crossover (`None` -> auto; explicit int preserved).
+
+    When ``e_cold <= 0`` and ``hot_format == "xort3_g128"``, uniform ``xort3_g128``
+    also uses the zero-dequant Metal QMV path (unlike native ``mx.gather_qmm`` hot
+    formats), so scale the crossover by ``n_hot`` instead of dropping back to 16.
+    """
+    if prefill_dequant_min_m is not None:
+        return max(1, int(prefill_dequant_min_m))
+    ec = max(0, int(e_cold))
+    nh = max(0, int(n_hot))
+    tk = max(1, int(top_k))
+    mte = max(1, int(min_toks_per_expert))
+    if ec <= 0:
+        if nh > 0 and normalize_hot_format(hot_format) == "xort3_g128":
+            return max(DEFAULT_PREFILL_DEQUANT_MIN_M, int(math.ceil(float(mte * nh) / float(tk))))
+        return DEFAULT_PREFILL_DEQUANT_MIN_M
+    e_tot = max(1, ec + nh)
+    p_cold = max(0.05, float(ec) / float(e_tot))
+    return max(
+        DEFAULT_PREFILL_DEQUANT_MIN_M,
+        int(math.ceil(float(mte * ec) / max(1e-6, float(tk) * p_cold))),
+    )
+
+
+def validate_omx_xort_metadata(
+    raw_config: Mapping[str, Any],
+    *,
+    num_layers: int,
+    num_experts: int,
+    default_act: str = "clamped_swiglu",
+) -> dict[str, Any] | None:
+    """Fail-closed validation for ``config.json['omx_xort']`` (``omx_xort_v1`` ABI)."""
+    omx = raw_config.get("omx_xort")
+    if omx is None:
+        return None
+    if not isinstance(omx, Mapping):
+        raise ValueError(f"config.json['omx_xort'] must be a dict, got {type(omx).__name__}")
+
+    fmt = omx.get("format")
+    if fmt != "omx_xort_v1":
+        raise ValueError(f"Unsupported omx_xort format={fmt!r}; expected 'omx_xort_v1'")
+
+    xort_l = omx.get("xort_L")
+    if isinstance(xort_l, bool) or not isinstance(xort_l, int) or xort_l not in XORT_VALID_DEPTHS:
+        raise ValueError(f"Invalid omx_xort.xort_L={xort_l!r}; expected one of {XORT_VALID_DEPTHS}")
+
+    hot_format = normalize_hot_format(omx.get("hot_format", "none"))
+    gu_layout = normalize_gu_layout(omx.get("gu_layout", "split"))
+    act = normalize_moe_act(omx.get("act", default_act))
+
+    n_hot_raw = omx.get("n_hot_per_layer")
+    if not isinstance(n_hot_raw, (list, tuple)) or len(n_hot_raw) != int(num_layers):
+        raise ValueError(
+            f"omx_xort.n_hot_per_layer must be a list of length num_layers={num_layers}, "
+            f"got {type(n_hot_raw).__name__} len={len(n_hot_raw) if isinstance(n_hot_raw, (list, tuple)) else 'N/A'}"
+        )
+    n_hot_per_layer: list[int] = []
+    for li, val in enumerate(n_hot_raw):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > int(num_experts):
+            raise ValueError(
+                f"Invalid omx_xort.n_hot_per_layer[{li}]={val!r}; expected int in [0, {num_experts}]"
+            )
+        if val > 0 and hot_format == "none":
+            raise ValueError(
+                f"omx_xort.n_hot_per_layer[{li}]={val} > 0 requires hot_format != 'none'"
+            )
+        n_hot_per_layer.append(int(val))
+
+    out = dict(omx)
+    out["format"] = "omx_xort_v1"
+    out["xort_L"] = int(xort_l)
+    out["hot_format"] = hot_format
+    out["gu_layout"] = gu_layout
+    out["act"] = act
+    out["n_hot_per_layer"] = n_hot_per_layer
+    return out
 
 
 def dequantize_mxfp4_np(w_u32: np.ndarray, scales_u8: np.ndarray) -> np.ndarray:
@@ -303,6 +401,15 @@ def reference_omx_xort_moe_np(
                 )[0]
                 dn_map[e] = dequantize_affine_q4_g64_np(
                     dn_w_hot[e : e + 1], dn_s_hot[e : e + 1], dn_b_hot[e : e + 1]
+                )[0]
+            elif hfmt == "xort3_g128":
+                assert gu_w_hot is not None and gu_s_hot is not None
+                assert dn_w_hot is not None and dn_s_hot is not None
+                gu_map[e] = dequantize_xort3_g128_np(
+                    gu_w_hot[e : e + 1], gu_s_hot[e : e + 1], K=k_i
+                )[0]
+                dn_map[e] = dequantize_xort3_g128_np(
+                    dn_w_hot[e : e + 1], dn_s_hot[e : e + 1], K=i_i
                 )[0]
             else:
                 raise ValueError(f"Expert {e} < n_hot={nh} requires hot_format != 'none'")
@@ -604,6 +711,20 @@ inline float _act_geglu_f32(float g, float u) {
 """
 
 
+def _build_omx_xort3_header() -> str:
+    """Append `xort3_metal` decode helpers (no duplicate tables/polynomials)."""
+    x3_hdr = _get_xort3_decode_header()
+    body_lines = [
+        ln
+        for ln in x3_hdr.splitlines()
+        if ln.strip() not in ("#include <metal_stdlib>", "using namespace metal;")
+    ]
+    return _OMX_XORT_HEADER + "\n" + "\n".join(body_lines) + "\n"
+
+
+_OMX_XORT3_HEADER: str = _build_omx_xort3_header()
+
+
 # ---------------------------------------------------------------------------
 # 3. Code Generators for Zero-Spill Mixed Hot + XORT QMV & Fused Gate-Up-Act
 # ---------------------------------------------------------------------------
@@ -619,8 +740,10 @@ def _emit_xort_loop_body(
     eid_expr: str,
     n_expr: str,
     task_suffixes: tuple[str, ...] = ("",),
+    pal_expr: str = "_as_h2(pal_dev)",
+    use_xoff: bool = False,
 ) -> str:
-    """Emit zero-SRAM, zero-barrier, zero-spill `xort_g128` accumulation loop for 1 or 2 rows."""
+    """Emit zero-spill `xort_g128` accumulation loop for 1 or 2 rows."""
     # Tasks sharing a weight block retain independent FP32 accumulators.
     if not k_mod64 and task_suffixes != ("",):
         raise ValueError("Grouped XORT decode requires K divisible by 64")
@@ -631,12 +754,13 @@ def _emit_xort_loop_body(
         f"        const uint cid = {eid_expr};",
         f"        auto w_exp = packed + (size_t)cid * ((size_t){n_expr} * n_g128 * 8u);",
         f"        auto meta_exp = meta + (size_t)cid * ((size_t){n_expr} * n_g128);",
-        "        auto pal2 = _as_h2(pal_dev);",
+        f"        auto pal2 = {pal_expr};",
     ]
     comps = ("x", "y", "z", "w")
     if k_mod64:
         if groups_per_step <= 0 or (groups_per_step & (groups_per_step - 1)) != 0:
             raise ValueError(f"groups_per_step must be a positive power of 2, got {groups_per_step}")
+        compact_wi = (len(task_suffixes) > 1) or (pal_expr == "pal_tg")
         # Fast branchless full-step loop: every lane is guaranteed strictly in-bounds
         # (`g < (K >> 7)` -> all 128 cols < K), eliminating `g_clamped`, `g_mask`, and `if`.
         lines.extend(
@@ -647,52 +771,132 @@ def _emit_xort_loop_body(
                 "            uint col_base = g * 128u + sub2 * 64u;",
             ]
         )
-        for t in task_suffixes:
-            lines.append(f"            auto x_lane{t} = x_ptr{t} + col_base;")
-        for r in range(rn):
-            rv = row_vars[r]
-            lines.append(f"            auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g) * 8u;")
-            lines.append(f"            uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
-            lines.append(f"            uint w0_{r} = qv_{r}.x, w1_{r} = qv_{r}.y, w2_{r} = qv_{r}.z, w3_{r} = qv_{r}.w;")
-            lines.append(f"            uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g];")
-            lines.append(f"            uint peer_w0_{r} = simd_shuffle_xor(w0_{r}, 1u);")
-            lines.append(f"            uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
-            lines.append(f"            float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));")
+        if not use_xoff:
             for t in task_suffixes:
-                lines.append(f"            float4 dot4_{r}{t} = float4(0.0f);")
-        for wi in range(4):
-            lines.append(f"            {{ // w{wi}")
+                lines.append(f"            auto x_lane{t} = x_ptr{t} + col_base;")
+        if compact_wi and rn > 1 and task_suffixes == ("",):
+            # Sequential per-row shift-register loop keeps mixed xort3+xort2 at 0 B spill
+            # (x stays in a single 128 B L1 line) with bit-exact FP32 `dot4` order.
             for r in range(rn):
-                w_lo = f"w{wi}_{r}"
-                w_hi = f"w{wi + 1}_{r}" if wi < 3 else f"wnext_{r}"
-                lines.append(f"                uint P_{r}, Bp_{r}; {wfn}({w_lo}, {w_hi}, P_{r}, Bp_{r});")
-                lines.append(
-                    f"                uchar4 ie_{r} = as_type<uchar4>((P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u));"
+                rv, av = row_vars[r], acc_vars[r]
+                lines.extend(
+                    [
+                        "            {",
+                        f"                auto p_0 = w_exp + ((size_t){rv} * n_g128 + g) * 8u;",
+                        "                uint4 qv_0 = *(_as_u32x4(p_0) + sub2);",
+                        "                uint cw0 = qv_0.x, cw1 = qv_0.y, cw2 = qv_0.z, cw3 = qv_0.w;",
+                        f"                uint meta_0 = meta_exp[(size_t){rv} * n_g128 + g];",
+                        "                uint peer_w0 = simd_shuffle_xor(cw0, 1u);",
+                        f"                uint wnext = (sub2 == 0u) ? peer_w0 : (meta_0 & {bmask_hex});",
+                        "                float sc_0 = float(as_type<half>(ushort(meta_0 >> 16)));",
+                        "                float4 dot4 = float4(0.0f);",
+                        "                #pragma clang loop unroll(disable)",
+                        "                for (uint wi = 0u; wi < 4u; ++wi) {",
+                        "                    uint w_off = wi << 4;",
+                        f"                    uint P, Bp; {wfn}(cw0, cw1, P, Bp);",
+                        "                    cw0 = cw1; cw1 = cw2; cw2 = cw3; cw3 = wnext;",
+                        "                    uint ie_u = (P & 0x0F0F0F0Fu) | ((Bp & 0x0F0F0F0Fu) << 4u);",
+                        "                    uint io_u = ((P >> 4u) & 0x0F0F0F0Fu) | (Bp & 0xF0F0F0F0u);",
+                        "                    #pragma clang loop unroll(disable)",
+                        "                    for (uint ci = 0u; ci < 4u; ++ci) {",
+                        "                        uint sh = ci * 8u;",
+                        "                        half2 a = pal2[(ie_u >> sh) & 0xFFu];",
+                        "                        half2 b = pal2[(io_u >> sh) & 0xFFu];",
+                        "                        dot4 = fma(float4(float(a.x), float(a.y), float(b.x), float(b.y)), "
+                        "_load_x4(x_lane + w_off + ci * 4u), dot4);",
+                        "                    }",
+                        "                }",
+                        f"                {av} = fma((dot4.x + dot4.y) + (dot4.z + dot4.w), sc_0, {av});",
+                        "            }",
+                    ]
                 )
-                lines.append(
-                    f"                uchar4 io_{r} = as_type<uchar4>(((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u));"
-                )
-            for ci in range(4):
-                col_off = wi * 16 + ci * 4
-                cc = comps[ci]
-                lines.append("                {")
+        else:
+            for r in range(rn):
+                rv = row_vars[r]
+                lines.append(f"            auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g) * 8u;")
+                lines.append(f"            uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
+                if compact_wi:
+                    lines.append(f"            uint cw0_{r} = qv_{r}.x, cw1_{r} = qv_{r}.y, cw2_{r} = qv_{r}.z, cw3_{r} = qv_{r}.w;")
+                else:
+                    lines.append(f"            uint w0_{r} = qv_{r}.x, w1_{r} = qv_{r}.y, w2_{r} = qv_{r}.z, w3_{r} = qv_{r}.w;")
+                lines.append(f"            uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g];")
+                w0_sym = f"cw0_{r}" if compact_wi else f"w0_{r}"
+                lines.append(f"            uint peer_w0_{r} = simd_shuffle_xor({w0_sym}, 1u);")
+                lines.append(f"            uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
+                lines.append(f"            float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));")
                 for t in task_suffixes:
-                    lines.append(f"                    float4 xv{t} = _load_x4(x_lane{t} + {col_off}u);")
+                    lines.append(f"            float4 dot4_{r}{t} = float4(0.0f);")
+            if compact_wi:
+                lines.append("            #pragma clang loop unroll(disable)")
+                lines.append("            for (uint wi = 0u; wi < 4u; ++wi) {")
+                lines.append("                uint w_off = wi << 4;")
                 for r in range(rn):
-                    lines.append(f"                    half2 a_{r} = pal2[ie_{r}.{cc}]; half2 b_{r} = pal2[io_{r}.{cc}];")
+                    lines.append(f"                uint P_{r}, Bp_{r}; {wfn}(cw0_{r}, cw1_{r}, P_{r}, Bp_{r});")
+                    lines.append(f"                cw0_{r} = cw1_{r}; cw1_{r} = cw2_{r}; cw2_{r} = cw3_{r}; cw3_{r} = wnext_{r};")
+                    lines.append(
+                        f"                uint ie_u_{r} = (P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u);"
+                    )
+                    lines.append(
+                        f"                uint io_u_{r} = ((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u);"
+                    )
+                lines.append("                #pragma clang loop unroll(disable)")
+                lines.append("                for (uint ci = 0u; ci < 4u; ++ci) {")
+                lines.append("                    uint sh = ci * 8u;")
+                lines.append("                    uint off = w_off + ci * 4u;")
+                if rn == 1 and len(task_suffixes) > 1:
+                    lines.append("                    half2 a_0 = pal2[(ie_u_0 >> sh) & 0xFFu]; half2 b_0 = pal2[(io_u_0 >> sh) & 0xFFu];")
+                    lines.append("                    float4 wv_0 = float4(float(a_0.x), float(a_0.y), float(b_0.x), float(b_0.y));")
                     for t in task_suffixes:
-                        lines.append(
-                            f"                    dot4_{r}{t} = fma(float4(float(a_{r}.x), float(a_{r}.y), "
-                            f"float(b_{r}.x), float(b_{r}.y)), xv{t}, dot4_{r}{t});"
-                        )
+                        xp = f"x + (size_t(xoff{t}) + (col_base + off))" if use_xoff else f"x_lane{t} + off"
+                        lines.append(f"                    dot4_0{t} = fma(wv_0, _load_x4({xp}), dot4_0{t});")
+                else:
+                    for t in task_suffixes:
+                        xp = f"x + (size_t(xoff{t}) + (col_base + off))" if use_xoff else f"x_lane{t} + off"
+                        lines.append(f"                    float4 xv{t} = _load_x4({xp});")
+                    for r in range(rn):
+                        lines.append(f"                    half2 a_{r} = pal2[(ie_u_{r} >> sh) & 0xFFu]; half2 b_{r} = pal2[(io_u_{r} >> sh) & 0xFFu];")
+                        for t in task_suffixes:
+                            lines.append(
+                                f"                    dot4_{r}{t} = fma(float4(float(a_{r}.x), float(a_{r}.y), "
+                                f"float(b_{r}.x), float(b_{r}.y)), xv{t}, dot4_{r}{t});"
+                            )
                 lines.append("                }")
-            lines.append("            }")
-        for r in range(rn):
-            for t in task_suffixes:
-                dot = f"dot4_{r}{t}"
-                av = acc_vars[r] + t
-                lines.append(f"            float ds_{r}{t} = ({dot}.x + {dot}.y) + ({dot}.z + {dot}.w);")
-                lines.append(f"            {av} = fma(ds_{r}{t}, sc_{r}, {av});")
+                lines.append("            }")
+            else:
+                for wi in range(4):
+                    lines.append(f"            {{ // w{wi}")
+                    for r in range(rn):
+                        w_lo = f"w{wi}_{r}"
+                        w_hi = f"w{wi + 1}_{r}" if wi < 3 else f"wnext_{r}"
+                        lines.append(f"                uint P_{r}, Bp_{r}; {wfn}({w_lo}, {w_hi}, P_{r}, Bp_{r});")
+                        lines.append(
+                            f"                uchar4 ie_{r} = as_type<uchar4>((P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u));"
+                        )
+                        lines.append(
+                            f"                uchar4 io_{r} = as_type<uchar4>(((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u));"
+                        )
+                    for ci in range(4):
+                        col_off = wi * 16 + ci * 4
+                        cc = comps[ci]
+                        lines.append("                {")
+                        for t in task_suffixes:
+                            xp = f"x + (size_t(xoff{t}) + (col_base + {col_off}u))" if use_xoff else f"x_lane{t} + {col_off}u"
+                            lines.append(f"                    float4 xv{t} = _load_x4({xp});")
+                        for r in range(rn):
+                            lines.append(f"                    half2 a_{r} = pal2[ie_{r}.{cc}]; half2 b_{r} = pal2[io_{r}.{cc}];")
+                            for t in task_suffixes:
+                                lines.append(
+                                    f"                    dot4_{r}{t} = fma(float4(float(a_{r}.x), float(a_{r}.y), "
+                                    f"float(b_{r}.x), float(b_{r}.y)), xv{t}, dot4_{r}{t});"
+                                )
+                        lines.append("                }")
+                    lines.append("            }")
+            for r in range(rn):
+                for t in task_suffixes:
+                    dot = f"dot4_{r}{t}"
+                    av = acc_vars[r] + t
+                    lines.append(f"            float ds_{r}{t} = ({dot}.x + {dot}.y) + ({dot}.z + {dot}.w);")
+                    lines.append(f"            {av} = fma(ds_{r}{t}, sc_{r}, {av});")
         lines.append("        }")
 
         # Single guarded trailing step (at most 1 iteration when K is not a multiple of
@@ -713,50 +917,98 @@ def _emit_xort_loop_body(
             )
         lines.append("            uint col_base = g * 128u + sub2 * 64u;")
         lines.append("            if (col_base < K) {")
-        for t in task_suffixes:
-            lines.append(f"                auto x_lane{t} = x_ptr{t} + col_base;")
-        for r in range(rn):
-            rv = row_vars[r]
-            lines.append(f"                auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g) * 8u;")
-            lines.append(f"                uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
-            lines.append(f"                uint cw0_{r} = qv_{r}.x, cw1_{r} = qv_{r}.y, cw2_{r} = qv_{r}.z, cw3_{r} = qv_{r}.w;")
-            lines.append(f"                uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g];")
-            lines.append(f"                uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
-            lines.append(f"                float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));")
+        if not use_xoff:
             for t in task_suffixes:
-                lines.append(f"                float4 dot4_{r}{t} = float4(0.0f);")
-        lines.append("                #pragma clang loop unroll(disable)")
-        lines.append("                for (uint wi = 0u; wi < 4u; ++wi) {")
-        lines.append("                    uint w_off = wi << 4;")
-        for r in range(rn):
-            lines.append(f"                    uint P_{r}, Bp_{r}; {wfn}(cw0_{r}, cw1_{r}, P_{r}, Bp_{r});")
-            lines.append(f"                    cw0_{r} = cw1_{r}; cw1_{r} = cw2_{r}; cw2_{r} = cw3_{r}; cw3_{r} = wnext_{r};")
-            lines.append(
-                f"                    uchar4 ie_{r} = as_type<uchar4>((P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u));"
-            )
-            lines.append(
-                f"                    uchar4 io_{r} = as_type<uchar4>(((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u));"
-            )
-        for ci in range(4):
-            cc = comps[ci]
-            lines.append("                    {")
-            for t in task_suffixes:
-                lines.append(f"                        float4 xv{t} = _load_x4(x_lane{t} + w_off + {ci * 4}u);")
+                lines.append(f"                auto x_lane{t} = x_ptr{t} + col_base;")
+        if compact_wi and rn > 1 and task_suffixes == ("",):
             for r in range(rn):
-                lines.append(f"                        half2 a_{r} = pal2[ie_{r}.{cc}]; half2 b_{r} = pal2[io_{r}.{cc}];")
+                rv, av = row_vars[r], acc_vars[r]
+                lines.extend(
+                    [
+                        "                {",
+                        f"                    auto p_0 = w_exp + ((size_t){rv} * n_g128 + g) * 8u;",
+                        "                    uint4 qv_0 = *(_as_u32x4(p_0) + sub2);",
+                        "                    uint cw0 = qv_0.x, cw1 = qv_0.y, cw2 = qv_0.z, cw3 = qv_0.w;",
+                        f"                    uint meta_0 = meta_exp[(size_t){rv} * n_g128 + g];",
+                        f"                    uint wnext = (sub2 == 0u) ? peer_w0_{r} : (meta_0 & {bmask_hex});",
+                        "                    float sc_0 = float(as_type<half>(ushort(meta_0 >> 16)));",
+                        "                    float4 dot4 = float4(0.0f);",
+                        "                    #pragma clang loop unroll(disable)",
+                        "                    for (uint wi = 0u; wi < 4u; ++wi) {",
+                        "                        uint w_off = wi << 4;",
+                        f"                        uint P, Bp; {wfn}(cw0, cw1, P, Bp);",
+                        "                        cw0 = cw1; cw1 = cw2; cw2 = cw3; cw3 = wnext;",
+                        "                        uint ie_u = (P & 0x0F0F0F0Fu) | ((Bp & 0x0F0F0F0Fu) << 4u);",
+                        "                        uint io_u = ((P >> 4u) & 0x0F0F0F0Fu) | (Bp & 0xF0F0F0F0u);",
+                        "                        #pragma clang loop unroll(disable)",
+                        "                        for (uint ci = 0u; ci < 4u; ++ci) {",
+                        "                            uint sh = ci * 8u;",
+                        "                            half2 a = pal2[(ie_u >> sh) & 0xFFu];",
+                        "                            half2 b = pal2[(io_u >> sh) & 0xFFu];",
+                        "                            dot4 = fma(float4(float(a.x), float(a.y), float(b.x), float(b.y)), "
+                        "_load_x4(x_lane + w_off + ci * 4u), dot4);",
+                        "                        }",
+                        "                    }",
+                        f"                    {av} = fma((dot4.x + dot4.y) + (dot4.z + dot4.w), sc_0, {av});",
+                        "                }",
+                    ]
+                )
+        else:
+            for r in range(rn):
+                rv = row_vars[r]
+                lines.append(f"                auto p_{r} = w_exp + ((size_t){rv} * n_g128 + g) * 8u;")
+                lines.append(f"                uint4 qv_{r} = *(_as_u32x4(p_{r}) + sub2);")
+                lines.append(f"                uint cw0_{r} = qv_{r}.x, cw1_{r} = qv_{r}.y, cw2_{r} = qv_{r}.z, cw3_{r} = qv_{r}.w;")
+                lines.append(f"                uint meta_{r} = meta_exp[(size_t){rv} * n_g128 + g];")
+                lines.append(f"                uint wnext_{r} = (sub2 == 0u) ? peer_w0_{r} : (meta_{r} & {bmask_hex});")
+                lines.append(f"                float sc_{r} = float(as_type<half>(ushort(meta_{r} >> 16)));")
                 for t in task_suffixes:
-                    lines.append(
-                        f"                        dot4_{r}{t} = fma(float4(float(a_{r}.x), float(a_{r}.y), "
-                        f"float(b_{r}.x), float(b_{r}.y)), xv{t}, dot4_{r}{t});"
-                    )
-            lines.append("                    }")
-        lines.append("                }")
-        for r in range(rn):
-            for t in task_suffixes:
-                dot = f"dot4_{r}{t}"
-                av = acc_vars[r] + t
-                lines.append(f"                float ds_{r}{t} = ({dot}.x + {dot}.y) + ({dot}.z + {dot}.w);")
-                lines.append(f"                {av} = fma(ds_{r}{t}, sc_{r}, {av});")
+                    lines.append(f"                float4 dot4_{r}{t} = float4(0.0f);")
+            lines.append("                #pragma clang loop unroll(disable)")
+            lines.append("                for (uint wi = 0u; wi < 4u; ++wi) {")
+            lines.append("                    uint w_off = wi << 4;")
+            for r in range(rn):
+                lines.append(f"                    uint P_{r}, Bp_{r}; {wfn}(cw0_{r}, cw1_{r}, P_{r}, Bp_{r});")
+                lines.append(f"                    cw0_{r} = cw1_{r}; cw1_{r} = cw2_{r}; cw2_{r} = cw3_{r}; cw3_{r} = wnext_{r};")
+                lines.append(
+                    f"                    uchar4 ie_{r} = as_type<uchar4>((P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u));"
+                )
+                lines.append(
+                    f"                    uchar4 io_{r} = as_type<uchar4>(((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u));"
+                )
+            if compact_wi and rn == 1 and len(task_suffixes) > 1:
+                lines.append("                    uint ie_u_0 = as_type<uint>(ie_0), io_u_0 = as_type<uint>(io_0);")
+                lines.append("                    #pragma clang loop unroll(disable)")
+                lines.append("                    for (uint ci = 0u; ci < 4u; ++ci) {")
+                lines.append("                        uint sh = ci * 8u; uint off = w_off + ci * 4u;")
+                lines.append("                        half2 a_0 = pal2[(ie_u_0 >> sh) & 0xFFu]; half2 b_0 = pal2[(io_u_0 >> sh) & 0xFFu];")
+                lines.append("                        float4 wv_0 = float4(float(a_0.x), float(a_0.y), float(b_0.x), float(b_0.y));")
+                for t in task_suffixes:
+                    xp = f"x + (size_t(xoff{t}) + (col_base + off))" if use_xoff else f"x_lane{t} + off"
+                    lines.append(f"                        dot4_0{t} = fma(wv_0, _load_x4({xp}), dot4_0{t});")
+                lines.append("                    }")
+            else:
+                for ci in range(4):
+                    cc = comps[ci]
+                    lines.append("                    {")
+                    for t in task_suffixes:
+                        xp = f"x + (size_t(xoff{t}) + (col_base + w_off + {ci * 4}u))" if use_xoff else f"x_lane{t} + w_off + {ci * 4}u"
+                        lines.append(f"                        float4 xv{t} = _load_x4({xp});")
+                    for r in range(rn):
+                        lines.append(f"                        half2 a_{r} = pal2[ie_{r}.{cc}]; half2 b_{r} = pal2[io_{r}.{cc}];")
+                        for t in task_suffixes:
+                            lines.append(
+                                f"                        dot4_{r}{t} = fma(float4(float(a_{r}.x), float(a_{r}.y), "
+                                f"float(b_{r}.x), float(b_{r}.y)), xv{t}, dot4_{r}{t});"
+                            )
+                    lines.append("                    }")
+            lines.append("                }")
+            for r in range(rn):
+                for t in task_suffixes:
+                    dot = f"dot4_{r}{t}"
+                    av = acc_vars[r] + t
+                    lines.append(f"                float ds_{r}{t} = ({dot}.x + {dot}.y) + ({dot}.z + {dot}.w);")
+                    lines.append(f"                {av} = fma(ds_{r}{t}, sc_{r}, {av});")
         lines.append("            }")
         lines.append("        }")
     else:
@@ -822,6 +1074,229 @@ def _emit_xort_loop_body(
     return "\n".join(lines)
 
 
+def _emit_pal_tg_prologue(tg_threads: int, *, has_cold: bool) -> str:
+    """Emit exact 4 KiB TG-aliased `pal_tg[1024]` cooperative load + unconditional barrier."""
+    if has_cold:
+        return (
+            "    threadgroup half2 pal_tg[1024];\n"
+            "    if (eid < n_hot) {\n"
+            f"        for (uint i = tid_in_tg; i < 1024u; i += {tg_threads}u) {{\n"
+            "            pal_tg[i] = x3_load_h2(pal3_dev, i);\n"
+            "        }\n"
+            "    } else {\n"
+            f"        for (uint i = tid_in_tg; i < 256u; i += {tg_threads}u) {{\n"
+            "            pal_tg[i] = x3_load_h2(pal_dev, i);\n"
+            "        }\n"
+            "    }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        )
+    return (
+        "    threadgroup half2 pal_tg[1024];\n"
+        f"    for (uint i = tid_in_tg; i < 1024u; i += {tg_threads}u) {{\n"
+        "        pal_tg[i] = x3_load_h2(pal3_dev, i);\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    )
+
+
+def _emit_xort3_shift_block(
+    rn: int,
+    task_suffixes: tuple[str, ...],
+    *,
+    masked: bool,
+    ind: str,
+    use_xoff: bool = False,
+    single_dh: bool = False,
+) -> list[str]:
+    """Emit non-unrolled `wi=0..3` shift-register `xort3_g128` (`ub2_L12`) dot-product loop."""
+    comps = ("x", "y", "z", "w")
+    lines: list[str] = [
+        f"{ind}#pragma clang loop unroll(disable)",
+        f"{ind}for (uint wi = 0u; wi < 4u; ++wi) {{",
+        f"{ind}    uint w_off = wi << 4;",
+    ]
+    for r in range(rn):
+        lines.extend(
+            [
+                f"{ind}    uint P_{r}, Bp_{r}; xort3_u64_l12(cw0_{r}, cw1_{r}, P_{r}, Bp_{r});",
+                f"{ind}    uint B2p_{r} = cb0_{r} & 0xFFFFu;",
+                f"{ind}    cw0_{r} = cw1_{r}; cw1_{r} = cw2_{r}; cw2_{r} = cw3_{r}; cw3_{r} = wnext_{r};",
+                f"{ind}    cb0_{r} = (cb0_{r} >> 16u) | (cb1_{r} << 16u); cb1_{r} >>= 16u;",
+                f"{ind}    uchar4 ie_{r} = as_type<uchar4>((P_{r} & 0x0F0F0F0Fu) | ((Bp_{r} & 0x0F0F0F0Fu) << 4u));",
+                f"{ind}    uchar4 io_{r} = as_type<uchar4>(((P_{r} >> 4u) & 0x0F0F0F0Fu) | (Bp_{r} & 0xF0F0F0F0u));",
+            ]
+        )
+    for ci in range(4):
+        cc = comps[ci]
+        sh_e, sh_o = ci * 4, ci * 4 + 2
+        lines.append(f"{ind}    {{")
+        if rn == 1:
+            b2_e = "(B2p_0 & 3u)" if sh_e == 0 else f"((B2p_0 >> {sh_e}u) & 3u)"
+            b2_o = f"((B2p_0 >> {sh_o}u) & 3u)"
+            lines.append(f"{ind}        half2 a_0 = pal_tg[uint(ie_0.{cc}) | ({b2_e} << 8u)];")
+            lines.append(f"{ind}        half2 b_0 = pal_tg[uint(io_0.{cc}) | ({b2_o} << 8u)];")
+            for t in task_suffixes:
+                if masked:
+                    x_expr = f"half4(_load_x4_masked(x_ptr{t}, col_base + w_off + {ci * 4}u, K))"
+                elif use_xoff:
+                    x_expr = f"x3_load_h4(x + (size_t(xoff{t}) + (col_base + w_off + {ci * 4}u)))"
+                else:
+                    x_expr = f"x3_load_h4(x_lane{t} + w_off + {ci * 4}u)"
+                if single_dh:
+                    lines.append(
+                        f"{ind}        {{ half4 xh = {x_expr};"
+                        f" dh0_0{t} = fma(a_0, xh.xy, fma(b_0, xh.zw, dh0_0{t})); }}"
+                    )
+                else:
+                    lines.append(
+                        f"{ind}        {{ half4 xh = {x_expr};"
+                        f" dh0_0{t} = fma(a_0, xh.xy, dh0_0{t});"
+                        f" dh1_0{t} = fma(b_0, xh.zw, dh1_0{t}); }}"
+                    )
+        else:
+            for t in task_suffixes:
+                if masked:
+                    x_expr = f"half4(_load_x4_masked(x_ptr{t}, col_base + w_off + {ci * 4}u, K))"
+                elif use_xoff:
+                    x_expr = f"x3_load_h4(x + (size_t(xoff{t}) + (col_base + w_off + {ci * 4}u)))"
+                else:
+                    x_expr = f"x3_load_h4(x_lane{t} + w_off + {ci * 4}u)"
+                lines.append(f"{ind}        half4 xh{t} = {x_expr};")
+            for r in range(rn):
+                b2_e = f"(B2p_{r} & 3u)" if sh_e == 0 else f"((B2p_{r} >> {sh_e}u) & 3u)"
+                b2_o = f"((B2p_{r} >> {sh_o}u) & 3u)"
+                lines.append(
+                    f"{ind}        half2 a_{r} = pal_tg[uint(ie_{r}.{cc}) | ({b2_e} << 8u)];"
+                    f" half2 b_{r} = pal_tg[uint(io_{r}.{cc}) | ({b2_o} << 8u)];"
+                )
+                for t in task_suffixes:
+                    lines.append(
+                        f"{ind}        dh0_{r}{t} = fma(a_{r}, xh{t}.xy, dh0_{r}{t});"
+                        f" dh1_{r}{t} = fma(b_{r}, xh{t}.zw, dh1_{r}{t});"
+                    )
+        lines.append(f"{ind}    }}")
+    lines.append(f"{ind}}}")
+    return lines
+
+
+def _emit_xort3_loop_body(
+    *,
+    row_vars: tuple[str, ...],
+    acc_vars: tuple[str, ...],
+    groups_per_step: int,
+    k_mod64: bool,
+    n_expr: str,
+    task_suffixes: tuple[str, ...] = ("",),
+    use_xoff: bool = False,
+) -> str:
+    """Emit zero-spill `xort3_g128` (`ub2_L12`) loop using `pal_tg[1024]` and `fs-xh68` trailing-K guards."""
+    if not k_mod64 and task_suffixes != ("",):
+        raise ValueError("Grouped xort3_g128 decode requires K divisible by 64")
+    if groups_per_step <= 0 or (groups_per_step & (groups_per_step - 1)) != 0:
+        raise ValueError(f"groups_per_step must be a positive power of 2, got {groups_per_step}")
+    rn = len(row_vars)
+    single_dh = len(task_suffixes) > 1
+    lines: list[str] = [
+        f"        auto w_h_exp = w_hot + (size_t)eid * ((size_t){n_expr} * n_g128 * 12u);",
+        f"        auto s_h_exp = s_hot + (size_t)eid * ((size_t){n_expr} * n_g128);",
+    ]
+
+    def _emit_single_row(ind: str, r: int, *, hoisted_peer: bool, masked: bool) -> None:
+        rv = row_vars[r]
+        av_base = acc_vars[r]
+        lines.append(f"{ind}{{")
+        ri = ind + "    "
+        lines.append(f"{ri}auto p_0 = w_h_exp + ((size_t){rv} * n_g128 + g) * 12u;")
+        lines.append(f"{ri}uint4 qv_0 = x3_load_u4(p_0, sub2);")
+        lines.append(f"{ri}uint2 bv_0 = x3_load_u2(p_0 + 8u, sub2);")
+        lines.append(f"{ri}uint cw0_0 = qv_0.x, cw1_0 = qv_0.y, cw2_0 = qv_0.z, cw3_0 = qv_0.w;")
+        lines.append(f"{ri}uint cb0_0 = bv_0.x, cb1_0 = bv_0.y;")
+        lines.append(f"{ri}uint mw_0 = s_h_exp[(size_t){rv} * n_g128 + g];")
+        if hoisted_peer:
+            lines.append(f"{ri}uint wnext_0 = (sub2 == 0u) ? peer_w0_{r} : (mw_0 & 0x3FFu);")
+        else:
+            lines.append(f"{ri}uint peer_w0_0 = simd_shuffle_xor(cw0_0, 1u);")
+            lines.append(f"{ri}uint wnext_0 = (sub2 == 0u) ? peer_w0_0 : (mw_0 & 0x3FFu);")
+        lines.append(f"{ri}float sc_0 = float(as_type<half>(ushort(mw_0 >> 16)));")
+        for t in task_suffixes:
+            if single_dh:
+                lines.append(f"{ri}half2 dh0_0{t} = half2(0.0h);")
+            else:
+                lines.append(f"{ri}half2 dh0_0{t} = half2(0.0h), dh1_0{t} = half2(0.0h);")
+        lines.extend(
+            _emit_xort3_shift_block(1, task_suffixes, masked=masked, ind=ri, use_xoff=use_xoff, single_dh=single_dh)
+        )
+        for t in task_suffixes:
+            av = av_base + t
+            if single_dh:
+                lines.append(f"{ri}{av} = fma(float(dh0_0{t}.x) + float(dh0_0{t}.y), sc_0, {av});")
+            else:
+                lines.append(
+                    f"{ri}{av} = fma((float(dh0_0{t}.x) + float(dh0_0{t}.y)) + "
+                    f"(float(dh1_0{t}.x) + float(dh1_0{t}.y)), sc_0, {av});"
+                )
+        lines.append(f"{ind}}}")
+
+    def _emit_group_body(ind: str, *, hoisted_peer: bool, masked: bool) -> None:
+        if not masked and not use_xoff:
+            for t in task_suffixes:
+                lines.append(f"{ind}auto x_lane{t} = x_ptr{t} + col_base;")
+        # Process each output row sequentially in its own scope (x stays in 128 B L1 line)
+        # so multi-row shift-register state never overlaps -> 0 B spill in mixed xort3+xort2.
+        for r in range(rn):
+            _emit_single_row(ind, r, hoisted_peer=hoisted_peer, masked=masked)
+
+    if k_mod64:
+        lines.extend(
+            [
+                f"        uint full_end = (K >> 7) & ~({groups_per_step}u - 1u);",
+                f"        for (uint g_base = 0u; g_base < full_end; g_base += {groups_per_step}u) {{",
+                "            uint g = g_base + g_in_step;",
+                "            uint col_base = g * 128u + sub2 * 64u;",
+            ]
+        )
+        _emit_group_body("            ", hoisted_peer=False, masked=False)
+        lines.extend(
+            [
+                "        }",
+                "        if (full_end < n_g128) {",
+                "            uint g = full_end + g_in_step;",
+                "            uint g_clamped = (g < n_g128) ? g : 0u;",
+            ]
+        )
+        for r in range(rn):
+            rv = row_vars[r]
+            lines.append(
+                f"            uint peer_w0_{r} = simd_shuffle_xor("
+                f"(w_h_exp + ((size_t){rv} * n_g128 + g_clamped) * 12u)[sub2 * 4u], 1u);"
+            )
+        lines.append("            uint col_base = g * 128u + sub2 * 64u;")
+        lines.append("            if (col_base < K) {")
+        _emit_group_body("                ", hoisted_peer=True, masked=False)
+        lines.append("            }")
+        lines.append("        }")
+    else:
+        lines.extend(
+            [
+                f"        for (uint g_base = 0u; g_base < n_g128; g_base += {groups_per_step}u) {{",
+                "            uint g = g_base + g_in_step;",
+                "            uint g_clamped = (g < n_g128) ? g : 0u;",
+            ]
+        )
+        for r in range(rn):
+            rv = row_vars[r]
+            lines.append(
+                f"            uint peer_w0_{r} = simd_shuffle_xor("
+                f"(w_h_exp + ((size_t){rv} * n_g128 + g_clamped) * 12u)[sub2 * 4u], 1u);"
+            )
+        lines.append("            uint col_base = g * 128u + sub2 * 64u;")
+        lines.append("            if (col_base < K) {")
+        _emit_group_body("                ", hoisted_peer=True, masked=True)
+        lines.append("            }")
+        lines.append("        }")
+    return "\n".join(lines)
+
+
 def _emit_hot_loop_body(
     *,
     hot_format: str,
@@ -829,6 +1304,8 @@ def _emit_hot_loop_body(
     acc_vars: tuple[str, ...],
     groups_per_step: int,
     n_expr: str,
+    task_suffixes: tuple[str, ...] = ("",),
+    use_xoff: bool = False,
 ) -> str:
     """Emit zero-SRAM hot-expert accumulation loop (`mxfp4` or `affine_q4_g64`) on 64-weight lanes."""
     rn = len(row_vars)
@@ -838,22 +1315,62 @@ def _emit_hot_loop_body(
             f"        auto w_h_exp = _as_u32x4(w_hot + (size_t)eid * ((size_t){n_expr} * n_g32 * 4u));",
             f"        auto s_h_exp = s_hot + (size_t)eid * ((size_t){n_expr} * n_g32);",
             f"        for (uint g_base = 0u; g_base < n_g128; g_base += {groups_per_step}u) {{",
-            "            uint blk0 = (g_base + g_in_step) * 4u + sub2 * 2u;",
-            "            if (blk0 < n_g32) {",
-            "                auto x0 = x_ptr + blk0 * 32u;",
         ]
+        if len(task_suffixes) > 1:
+            lines.extend(
+                [
+                    "            uint blk0 = (g_base + g_in_step) * 4u + sub2 * 2u;",
+                    "            #pragma clang loop unroll(disable)",
+                    "            for (uint bi = 0u; bi < 2u; ++bi) {",
+                    "                uint blk = blk0 + bi;",
+                    "                if (blk < n_g32) {",
+                ]
+            )
+            for r in range(rn):
+                rv, av = row_vars[r], acc_vars[r]
+                lines.append(f"                    size_t idx_{r} = (size_t){rv} * n_g32 + blk;")
+                lines.append(f"                    uint4 wv_{r} = w_h_exp[idx_{r}];")
+                lines.append(f"                    float sc_{r} = _e8m0_to_float(s_h_exp[idx_{r}]);")
+                lines.append(f"                    uint cw0_{r} = wv_{r}.x, cw1_{r} = wv_{r}.y, cw2_{r} = wv_{r}.z, cw3_{r} = wv_{r}.w;")
+                lines.append("                    #pragma clang loop unroll(disable)")
+                lines.append("                    for (uint wi = 0u; wi < 4u; ++wi) {")
+                lines.append(f"                        uint ww = cw0_{r}; cw0_{r} = cw1_{r}; cw1_{r} = cw2_{r}; cw2_{r} = cw3_{r};")
+                lines.append("                        float4 u0 = _unpack4_e2m1_f4(ww & 0xFFFFu);")
+                lines.append("                        float4 u1 = _unpack4_e2m1_f4(ww >> 16);")
+                lines.append("                        uint off = blk * 32u + wi * 8u;")
+                for t in task_suffixes:
+                    xp = f"x + (size_t(xoff{t}) + off)" if use_xoff else f"x_ptr{t} + off"
+                    lines.append(
+                        f"                        {{ float4 d = fma(u1, _load_x4(({xp}) + 4u), u0 * _load_x4({xp}));"
+                        f" {av}{t} = fma((d.x + d.y) + (d.z + d.w), sc_{r}, {av}{t}); }}"
+                    )
+                lines.append("                    }")
+            lines.extend(["                }", "            }", "        }"])
+            return "\n".join(lines)
+
+        lines.extend(
+            [
+                "            uint blk0 = (g_base + g_in_step) * 4u + sub2 * 2u;",
+                "            if (blk0 < n_g32) {",
+            ]
+        )
         for r in range(rn):
             rv, av = row_vars[r], acc_vars[r]
             lines.append(f"                size_t idx0_{r} = (size_t){rv} * n_g32 + blk0;")
-            lines.append(f"                {av} += _dot_mxfp4_32(w_h_exp[idx0_{r}], s_h_exp[idx0_{r}], x0);")
+            lines.append(f"                uint4 w0_{r} = w_h_exp[idx0_{r}]; uchar s0_{r} = s_h_exp[idx0_{r}];")
+            for t in task_suffixes:
+                xp = f"x + (size_t(xoff{t}) + blk0 * 32u)" if use_xoff else f"x_ptr{t} + blk0 * 32u"
+                lines.append(f"                {av}{t} += _dot_mxfp4_32(w0_{r}, s0_{r}, {xp});")
         lines.append("            }")
         lines.append("            uint blk1 = blk0 + 1u;")
         lines.append("            if (blk1 < n_g32) {")
-        lines.append("                auto x1 = x_ptr + blk1 * 32u;")
         for r in range(rn):
             rv, av = row_vars[r], acc_vars[r]
             lines.append(f"                size_t idx1_{r} = (size_t){rv} * n_g32 + blk1;")
-            lines.append(f"                {av} += _dot_mxfp4_32(w_h_exp[idx1_{r}], s_h_exp[idx1_{r}], x1);")
+            lines.append(f"                uint4 w1_{r} = w_h_exp[idx1_{r}]; uchar s1_{r} = s_h_exp[idx1_{r}];")
+            for t in task_suffixes:
+                xp = f"x + (size_t(xoff{t}) + blk1 * 32u)" if use_xoff else f"x_ptr{t} + blk1 * 32u"
+                lines.append(f"                {av}{t} += _dot_mxfp4_32(w1_{r}, s1_{r}, {xp});")
         lines.append("            }")
         lines.append("        }")
         return "\n".join(lines)
@@ -867,29 +1384,53 @@ def _emit_hot_loop_body(
             f"        for (uint g_base = 0u; g_base < n_g128; g_base += {groups_per_step}u) {{",
             "            uint blk = (g_base + g_in_step) * 2u + sub2;",
             "            if (blk < n_g64) {",
-            "                auto x_blk = x_ptr + blk * 64u;",
         ]
+        inline_scale = len(task_suffixes) > 1
         for r in range(rn):
             rv = row_vars[r]
             lines.append(f"                size_t gidx_{r} = (size_t){rv} * n_g64 + blk;")
             lines.append(f"                size_t wbase_{r} = gidx_{r} * 4u;")
-            lines.append(f"                float dq_{r} = 0.0f;")
-        lines.append("                float sx_blk = 0.0f;")
+            if inline_scale:
+                lines.append(
+                    f"                float sv_{r} = float(s_h_exp[gidx_{r}]); float bv_{r} = float(b_h_exp[gidx_{r}]);"
+                )
+            else:
+                for t in task_suffixes:
+                    lines.append(f"                float dq_{r}{t} = 0.0f;")
+        if not inline_scale:
+            for t in task_suffixes:
+                lines.append(f"                float sx_blk{t} = 0.0f;")
         lines.append("                #pragma clang loop unroll(disable)")
         lines.append("                for (uint c = 0u; c < 4u; ++c) {")
-        lines.append("                    auto xc = x_blk + c * 16u;")
-        lines.append("                    float4 x0 = _load_x4(xc + 0u), x1 = _load_x4(xc + 4u);")
-        lines.append("                    float4 x2 = _load_x4(xc + 8u), x3 = _load_x4(xc + 12u);")
-        lines.append("                    float4 sx4 = (x0 + x1) + (x2 + x3);")
-        lines.append("                    sx_blk += (sx4.x + sx4.y) + (sx4.z + sx4.w);")
         for r in range(rn):
-            lines.append(f"                    dq_{r} += _dot_u4_16_x(w_h_exp[wbase_{r} + c], x0, x1, x2, x3);")
+            lines.append(f"                    uint2 wc_{r} = w_h_exp[wbase_{r} + c];")
+        for t in task_suffixes:
+            xp = f"x + (size_t(xoff{t}) + (blk * 64u + c * 16u))" if use_xoff else f"x_ptr{t} + blk * 64u + c * 16u"
+            lines.append("                    {")
+            lines.append(f"                        auto xc = {xp};")
+            lines.append("                        float4 x0 = _load_x4(xc + 0u), x1 = _load_x4(xc + 4u);")
+            lines.append("                        float4 x2 = _load_x4(xc + 8u), x3 = _load_x4(xc + 12u);")
+            lines.append("                        float4 sx4 = (x0 + x1) + (x2 + x3);")
+            if inline_scale:
+                lines.append("                        float sx_c = (sx4.x + sx4.y) + (sx4.z + sx4.w);")
+                for r in range(rn):
+                    av = acc_vars[r]
+                    lines.append(
+                        f"                        {av}{t} = fma(sv_{r}, _dot_u4_16_x(wc_{r}, x0, x1, x2, x3), "
+                        f"fma(bv_{r}, sx_c, {av}{t}));"
+                    )
+            else:
+                lines.append(f"                        sx_blk{t} += (sx4.x + sx4.y) + (sx4.z + sx4.w);")
+                for r in range(rn):
+                    lines.append(f"                        dq_{r}{t} += _dot_u4_16_x(wc_{r}, x0, x1, x2, x3);")
+            lines.append("                    }")
         lines.append("                }")
-        for r in range(rn):
-            av = acc_vars[r]
-            lines.append(
-                f"                {av} = fma(float(s_h_exp[gidx_{r}]), dq_{r}, fma(float(b_h_exp[gidx_{r}]), sx_blk, {av}));"
-            )
+        if not inline_scale:
+            for r in range(rn):
+                av = acc_vars[r]
+                lines.append(f"                float sv_{r} = float(s_h_exp[gidx_{r}]); float bv_{r} = float(b_h_exp[gidx_{r}]);")
+                for t in task_suffixes:
+                    lines.append(f"                {av}{t} = fma(sv_{r}, dq_{r}{t}, fma(bv_{r}, sx_blk{t}, {av}{t}));")
         lines.append("            }")
         lines.append("        }")
         return "\n".join(lines)
@@ -920,8 +1461,11 @@ def _get_omx_xort_qmv_kernel(
     k_mod64: bool,
     has_bias: bool,
     dtype_tag: str,
+    has_cold: bool = True,
 ) -> Any:
-    key = (L, hot_format, k_lanes, rn, tg_simds, k_mod64, has_bias, dtype_tag)
+    if not has_cold and hot_format != "xort3_g128":
+        raise ValueError("has_cold=False is only supported for hot_format='xort3_g128'")
+    key = (L, hot_format, k_lanes, rn, tg_simds, k_mod64, has_bias, dtype_tag, has_cold)
     kern = _OMX_QMV_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -934,6 +1478,8 @@ def _get_omx_xort_qmv_kernel(
     acc_vars = tuple(f"acc{r}" for r in range(rn))
     row_decls = "\n".join(f"    uint r{r}_idx = min(row0 + {r}u, N - 1u);" for r in range(rn))
     acc_decls = "    float " + ", ".join(f"acc{r} = 0.0f" for r in range(rn)) + ";"
+    pal_prologue = ""
+    header = _OMX_XORT_HEADER
 
     if hot_format == "none":
         in_names = ["x", "packed", "meta", "pal_dev"]
@@ -993,6 +1539,36 @@ def _get_omx_xort_qmv_kernel(
             n_expr="N",
         )
         body_code = f"    if (eid < n_hot) {{\n{hot_code}\n    }} else {{\n{cold_code}\n    }}"
+    elif hot_format == "xort3_g128":
+        header = _OMX_XORT3_HEADER
+        pal_prologue = _emit_pal_tg_prologue(tg_simds * 32, has_cold=has_cold)
+        in_names = ["x", "w_hot", "s_hot", "pal3_dev"]
+        if has_cold:
+            in_names.extend(["packed", "meta", "pal_dev"])
+        if has_bias:
+            in_names.append("bias")
+        in_names.extend(["lhs_indices", "rhs_indices", "params"])
+        hot_code = _emit_xort3_loop_body(
+            row_vars=row_vars,
+            acc_vars=acc_vars,
+            groups_per_step=groups_per_step,
+            k_mod64=k_mod64,
+            n_expr="N",
+        )
+        if has_cold:
+            cold_code = _emit_xort_loop_body(
+                L=L,
+                row_vars=row_vars,
+                acc_vars=acc_vars,
+                groups_per_step=groups_per_step,
+                k_mod64=k_mod64,
+                eid_expr="eid - n_hot",
+                n_expr="N",
+                pal_expr="pal_tg",
+            )
+            body_code = f"    if (eid < n_hot) {{\n{hot_code}\n    }} else {{\n{cold_code}\n    }}"
+        else:
+            body_code = hot_code
     else:
         raise ValueError(f"Unsupported hot_format={hot_format!r}")
 
@@ -1027,11 +1603,11 @@ def _get_omx_xort_qmv_kernel(
     uint lane_k = lane & (K_LANES - 1u);
     uint sub_in_simd = lane >> {k_lanes_shift}u;
 
-    uint row_block = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
-    uint row0 = row_block * RN;
-{row_decls}
     uint tok = lhs_indices[task_idx];
     uint eid = rhs_indices[task_idx];
+{pal_prologue}    uint row_block = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
+    uint row0 = row_block * RN;
+{row_decls}
     uint n_g128 = (K + 127u) >> 7;
     uint sub2 = lane_k & 1u;
     uint g_in_step = lane_k >> 1;
@@ -1044,12 +1620,13 @@ def _get_omx_xort_qmv_kernel(
 {chr(10).join(store_lines)}
     }}
 """
+    hc_tag = "" if has_cold else "_hc0"
     kern = mx.fast.metal_kernel(
-        name=f"omx_xort_qmv_l{L}_{hot_format}_kl{k_lanes}_rn{rn}_sg{tg_simds}_m64{int(k_mod64)}_b{int(has_bias)}_{dtype_tag}",
+        name=f"omx_xort_qmv_l{L}_{hot_format}{hc_tag}_kl{k_lanes}_rn{rn}_sg{tg_simds}_m64{int(k_mod64)}_b{int(has_bias)}_{dtype_tag}",
         input_names=in_names,
         output_names=["out"],
         source=src,
-        header=_OMX_XORT_HEADER,
+        header=header,
         ensure_row_contiguous=True,
     )
     _OMX_QMV_KERNELS[key] = kern
@@ -1068,8 +1645,11 @@ def _get_omx_xort_fused_gu_act_kernel(
     k_mod64: bool,
     has_bias: bool,
     dtype_tag: str,
+    has_cold: bool = True,
 ) -> Any:
-    key = (L, hot_format, act, gu_layout, k_lanes, tg_simds, k_mod64, has_bias, dtype_tag)
+    if not has_cold and hot_format != "xort3_g128":
+        raise ValueError("has_cold=False is only supported for hot_format='xort3_g128'")
+    key = (L, hot_format, act, gu_layout, k_lanes, tg_simds, k_mod64, has_bias, dtype_tag, has_cold)
     kern = _OMX_FUSED_GU_KERNELS.get(key)
     if kern is not None:
         return kern
@@ -1091,6 +1671,8 @@ def _get_omx_xort_fused_gu_act_kernel(
 
     row_vars = ("row_g", "row_u")
     acc_vars = ("acc_g", "acc_u")
+    pal_prologue = ""
+    header = _OMX_XORT_HEADER
 
     if hot_format == "none":
         in_names = ["x", "packed", "meta", "pal_dev"]
@@ -1150,6 +1732,36 @@ def _get_omx_xort_fused_gu_act_kernel(
             n_expr="N2",
         )
         body_code = f"    if (eid < n_hot) {{\n{hot_code}\n    }} else {{\n{cold_code}\n    }}"
+    elif hot_format == "xort3_g128":
+        header = _OMX_XORT3_HEADER
+        pal_prologue = _emit_pal_tg_prologue(tg_simds * 32, has_cold=has_cold)
+        in_names = ["x", "w_hot", "s_hot", "pal3_dev"]
+        if has_cold:
+            in_names.extend(["packed", "meta", "pal_dev"])
+        if has_bias:
+            in_names.append("bias")
+        in_names.extend(["lhs_indices", "rhs_indices", "params"])
+        hot_code = _emit_xort3_loop_body(
+            row_vars=row_vars,
+            acc_vars=acc_vars,
+            groups_per_step=groups_per_step,
+            k_mod64=k_mod64,
+            n_expr="N2",
+        )
+        if has_cold:
+            cold_code = _emit_xort_loop_body(
+                L=L,
+                row_vars=row_vars,
+                acc_vars=acc_vars,
+                groups_per_step=groups_per_step,
+                k_mod64=k_mod64,
+                eid_expr="eid - n_hot",
+                n_expr="N2",
+                pal_expr="pal_tg",
+            )
+            body_code = f"    if (eid < n_hot) {{\n{hot_code}\n    }} else {{\n{cold_code}\n    }}"
+        else:
+            body_code = hot_code
     else:
         raise ValueError(f"Unsupported hot_format={hot_format!r}")
 
@@ -1188,10 +1800,10 @@ def _get_omx_xort_fused_gu_act_kernel(
     uint lane_k = lane & (K_LANES - 1u);
     uint sub_in_simd = lane >> {k_lanes_shift}u;
 
-    uint out_i = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
-{row_decls}
     uint tok = lhs_indices[task_idx];
     uint eid = rhs_indices[task_idx];
+{pal_prologue}    uint out_i = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
+{row_decls}
     uint n_g128 = (K + 127u) >> 7;
     uint sub2 = lane_k & 1u;
     uint g_in_step = lane_k >> 1;
@@ -1203,12 +1815,13 @@ def _get_omx_xort_fused_gu_act_kernel(
 {bias_add}        out[(size_t)task_idx * I_dim + out_i] = static_cast<T>({act_expr});
     }}
 """
+    hc_tag = "" if has_cold else "_hc0"
     kern = mx.fast.metal_kernel(
-        name=f"omx_xort_gu_{act}_{gu_layout}_l{L}_{hot_format}_kl{k_lanes}_sg{tg_simds}_m64{int(k_mod64)}_b{int(has_bias)}_{dtype_tag}",
+        name=f"omx_xort_gu_{act}_{gu_layout}_l{L}_{hot_format}{hc_tag}_kl{k_lanes}_sg{tg_simds}_m64{int(k_mod64)}_b{int(has_bias)}_{dtype_tag}",
         input_names=in_names,
         output_names=["out"],
         source=src,
-        header=_OMX_XORT_HEADER,
+        header=header,
         ensure_row_contiguous=True,
     )
     _OMX_FUSED_GU_KERNELS[key] = kern
@@ -1355,6 +1968,16 @@ def _validate_hot_tensors(
         if s_mx.dtype != b_mx.dtype:
             b_mx = b_mx.astype(s_mx.dtype)
         return w_mx, s_mx, b_mx
+    if hot_format == "xort3_g128":
+        if b_hot is not None:
+            raise ValueError("b_hot must be None for hot_format='xort3_g128'")
+        e_h, n_h, _, is_2d = validate_xort3_g128_tensors(w_mx, s_mx, K=k_dim)
+        if is_2d or e_h < n_hot or n_h != n_dim:
+            raise ValueError(
+                f"xort3_g128 w_hot must have shape (>= {n_hot}, {n_dim}, n_g128*{XORT3_G128_PACKED_WORDS}), "
+                f"got {tuple(w_mx.shape)}"
+            )
+        return w_mx, s_mx, None
     raise ValueError(f"Unsupported hot_format={hot_format!r}")
 
 
@@ -1364,7 +1987,7 @@ def _validate_hot_tensors(
 
 
 def _get_decode_routes_kernel(mx: Any) -> Any:
-    """Partition at most 32 routed tasks by expert, retaining the original output indices."""
+    """Partition at most 64 routed tasks by expert (6-bit indices, zero host sync)."""
     key = ("decode_routes",)
     if key not in _OMX_QMV_KERNELS:
         _OMX_QMV_KERNELS[key] = mx.fast.metal_kernel(
@@ -1375,25 +1998,26 @@ def _get_decode_routes_kernel(mx: Any) -> Any:
                 uint i = thread_position_in_grid.x;
                 uint count = params[0];
                 if (i >= count) return;
-                uint matches = 0;
+                ulong matches = 0ul;
+                uint target = rhs_indices[i];
                 for (uint j = 0; j < count; ++j) {
-                    matches |= uint(rhs_indices[j] == rhs_indices[i]) << j;
+                    matches |= ulong(rhs_indices[j] == target) << j;
                 }
-                uint earlier = (1u << i) - 1u;
-                uint rank = popcount(matches & earlier);
-                uint remaining = popcount(matches) - rank;
+                ulong earlier = (1ul << i) - 1ul;
+                uint rank = uint(popcount(matches & earlier));
+                uint remaining = uint(popcount(matches)) - rank;
                 // Groups of four, then a pair and/or a singleton at the tail.
                 if (rank % 4 != 0 && !(rank % 4 == 2 && remaining == 1)) {
                     routes[i] = 0;
                     return;
                 }
                 uint size = remaining >= 4 ? 4u : (remaining >= 2 ? 2u : 1u);
-                uint members = matches & ~earlier;
-                // A leader stores up to four 5-bit output indices below the group size.
-                uint route = size << 20;
+                ulong members = matches & ~earlier;
+                // A leader stores up to four 6-bit output indices below the group size (`size << 24`).
+                uint route = size << 24;
                 for (uint j = 0; j < size; ++j) {
-                    route |= uint(ctz(members)) << (5 * j);
-                    members &= members - 1u;
+                    route |= uint(ctz(members)) << (6 * j);
+                    members &= members - 1ul;
                 }
                 routes[i] = route;
             """,
@@ -1402,63 +2026,154 @@ def _get_decode_routes_kernel(mx: Any) -> Any:
     return _OMX_QMV_KERNELS[key]
 
 
-def _emit_grouped_decode_row(size: int, has_bias: bool, fused: bool) -> str:
+def _emit_grouped_decode_row(
+    size: int,
+    has_bias: bool,
+    fused: bool,
+    *,
+    kind: str = "xort2",
+    act: str = "clamped_swiglu",
+    eid_expr: str = "eid",
+    pal_expr: str = "_as_h2(pal_dev)",
+) -> str:
     """Unpack each weight once and retain a separate dot product for every task."""
     tasks = tuple(f"_s{i}" for i in range(size))
     accumulators = tuple("acc" + t for t in tasks)
     lines = []
-    for i, t in enumerate(tasks):
-        lines.extend([
-            f"float acc{t} = 0;",
-            f"uint task{t} = (route >> {5 * i}) & 31u;",
-            f"auto x_ptr{t} = x + size_t(lhs_indices[task{t}]) * K;",
-        ])
-    lines.append(_emit_xort_loop_body(
-        L=12, row_vars=("row",), acc_vars=("acc",), groups_per_step=4, k_mod64=True,
-        eid_expr="eid", n_expr="N", task_suffixes=tasks,
-    ))
+    if kind == "xort2":
+        for i, t in enumerate(tasks):
+            lines.extend([
+                f"float acc{t} = 0;",
+                f"auto x_ptr{t} = x + size_t(lhs_indices[(route >> {6 * i}) & 63u]) * K;",
+            ])
+        lines.append(_emit_xort_loop_body(
+            L=12, row_vars=("row",), acc_vars=("acc",), groups_per_step=4, k_mod64=True,
+            eid_expr=eid_expr, n_expr="N", task_suffixes=tasks, pal_expr=pal_expr, use_xoff=False,
+        ))
+    else:
+        for i, t in enumerate(tasks):
+            lines.extend([
+                f"float acc{t} = 0;",
+                f"uint xoff{t} = lhs_indices[(route >> {6 * i}) & 63u] * K;",
+            ])
+        if kind == "xort3_g128":
+            lines.append(_emit_xort3_loop_body(
+                row_vars=("row",), acc_vars=("acc",), groups_per_step=4, k_mod64=True,
+                n_expr="N", task_suffixes=tasks, use_xoff=True,
+            ))
+        else:
+            lines.append(_emit_hot_loop_body(
+                hot_format=kind, row_vars=("row",), acc_vars=("acc",), groups_per_step=4,
+                n_expr="N", task_suffixes=tasks, use_xoff=True,
+            ))
     lines.append(_emit_k_reduce(accumulators, 8))
-    for t, acc in zip(tasks, accumulators):
+    for i, (t, acc) in enumerate(zip(tasks, accumulators)):
+        task_expr = f"((route >> {6 * i}) & 63u)"
         if has_bias:
             lines.append(f"{acc} += float(bias[size_t(eid) * N + row]);")
         if fused:
+            if act == "clamped_swiglu":
+                act_expr = (
+                    f"_act_clamped_swiglu_f32({acc}, up{t}, "
+                    "as_type<float>(params[3]), as_type<float>(params[4]))"
+                )
+            elif act == "swiglu":
+                act_expr = f"_act_swiglu_f32({acc}, up{t})"
+            else:
+                act_expr = f"_act_geglu_f32({acc}, up{t})"
             # Adjacent eight-lane groups compute gate and up. Exchange the finished
             # FP32 dots before applying the same activation and single output cast.
             lines.extend([
                 f"float up{t} = simd_shuffle_xor({acc}, 8u);",
-                f"if ((lane & 15u) == 0) out[size_t(task{t}) * (N / 2u) + row] = "
-                f"T(_act_clamped_swiglu_f32({acc}, up{t}, as_type<float>(params[2]), "
-                "as_type<float>(params[3])));",
+                f"if ((lane & 15u) == 0) out[size_t({task_expr}) * (N / 2u) + row] = T({act_expr});",
             ])
         else:
-            lines.append(f"if (lane_k == 0) out[size_t(task{t}) * N + row] = T({acc});")
+            lines.append(f"if (lane_k == 0) out[size_t({task_expr}) * N + row] = T({acc});")
     return "\n".join(lines)
 
 
-def _get_grouped_decode_qmv_kernel(mx: Any, has_bias: bool, fused: bool = False) -> Any:
-    key = ("grouped_decode", has_bias, fused)
+def _get_grouped_decode_qmv_kernel(
+    mx: Any,
+    has_bias: bool,
+    fused: bool = False,
+    *,
+    hot_format: str = "none",
+    has_cold: bool = True,
+    act: str = "clamped_swiglu",
+    dtype_tag: str = "",
+) -> Any:
+    if not has_cold and hot_format != "xort3_g128":
+        raise ValueError("has_cold=False is only supported for hot_format='xort3_g128'")
+    eff_act = normalize_moe_act(act)
+    is_legacy = hot_format == "none" and has_cold and eff_act == "clamped_swiglu" and dtype_tag == ""
+    key: tuple[Any, ...] = (
+        ("grouped_decode", has_bias, fused)
+        if is_legacy
+        else ("grouped_decode", has_bias, fused, hot_format, has_cold, eff_act, dtype_tag)
+    )
     if key not in _OMX_QMV_KERNELS:
+        header = _OMX_XORT3_HEADER if hot_format == "xort3_g128" else _OMX_XORT_HEADER
+        pal_prologue = ""
+        in_names = ["x"]
+        if hot_format == "mxfp4":
+            in_names.extend(["w_hot", "s_hot"])
+        elif hot_format == "affine_q4_g64":
+            in_names.extend(["w_hot", "s_hot", "b_hot"])
+        elif hot_format == "xort3_g128":
+            in_names.extend(["w_hot", "s_hot", "pal3_dev"])
+            pal_prologue = _emit_pal_tg_prologue(64, has_cold=has_cold)
+        if has_cold:
+            in_names.extend(["packed", "meta", "pal_dev"])
+        in_names.extend(["lhs_indices", "rhs_indices", "routes", "params"])
+        if has_bias:
+            in_names.append("bias")
+
+        def _dispatch_sizes(kind: str, *, eid_expr: str = "eid", pal_expr: str = "_as_h2(pal_dev)") -> str:
+            return (
+                f"if (size == 4) {{ {_emit_grouped_decode_row(4, has_bias, fused, kind=kind, act=eff_act, eid_expr=eid_expr, pal_expr=pal_expr)} }}\n"
+                f"else if (size == 2) {{ {_emit_grouped_decode_row(2, has_bias, fused, kind=kind, act=eff_act, eid_expr=eid_expr, pal_expr=pal_expr)} }}\n"
+                f"else {{ {_emit_grouped_decode_row(1, has_bias, fused, kind=kind, act=eff_act, eid_expr=eid_expr, pal_expr=pal_expr)} }}"
+            )
+
+        if hot_format == "none":
+            body_code = _dispatch_sizes("xort2", eid_expr="eid", pal_expr="_as_h2(pal_dev)")
+        elif hot_format == "xort3_g128" and not has_cold:
+            body_code = _dispatch_sizes("xort3_g128")
+        else:
+            cold_pal = "pal_tg" if hot_format == "xort3_g128" else "_as_h2(pal_dev)"
+            body_code = (
+                f"if (eid < n_hot) {{\n{_dispatch_sizes(hot_format)}\n}} else {{\n"
+                f"{_dispatch_sizes('xort2', eid_expr='eid - n_hot', pal_expr=cold_pal)}\n}}"
+            )
+
+        if is_legacy:
+            kname = f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}"
+        else:
+            hc_tag = "" if has_cold else "_hc0"
+            act_tag = f"_{eff_act}" if fused else ""
+            dt_tag = f"_{dtype_tag}" if dtype_tag else ""
+            kname = f"omx_xort_grouped_decode_{hot_format}{hc_tag}{act_tag}_bias{int(has_bias)}_act{int(fused)}{dt_tag}"
+
         _OMX_QMV_KERNELS[key] = mx.fast.metal_kernel(
-            name=f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}",
-            input_names=["x", "packed", "meta", "pal_dev", "lhs_indices", "rhs_indices",
-                         "routes", "params"] + (["bias"] if has_bias else []),
+            name=kname,
+            input_names=in_names,
             output_names=["out"],
-            header=_OMX_XORT_HEADER,
+            header=header,
             source=f"""
-                uint N = params[0], K = params[1];
+                uint N = params[0], K = params[1], n_hot = params[2];
+                (void)n_hot;
                 uint task = threadgroup_position_in_grid.y;
-                uint route = routes[task], size = route >> 20;
+                uint route = routes[task], size = route >> 24;
                 if (size == 0) return;
                 uint eid = rhs_indices[task];
-                uint lane = thread_index_in_simdgroup, lane_k = lane & 7u;
+                uint tid_in_tg = thread_position_in_threadgroup.x;
+{pal_prologue}                uint lane = thread_index_in_simdgroup, lane_k = lane & 7u;
                 uint sub2 = lane_k & 1u, g_in_step = lane_k >> 1;
                 uint index = threadgroup_position_in_grid.x * 8u
-                    + (thread_position_in_threadgroup.x >> 5) * 4u + (lane >> 3);
+                    + (tid_in_tg >> 5) * 4u + (lane >> 3);
                 uint row = {"(index >> 1) + (index & 1u) * (N / 2u)" if fused else "index"};
                 uint n_g128 = (K + 127u) >> 7;
-                if (size == 4) {{ {_emit_grouped_decode_row(4, has_bias, fused)} }}
-                else if (size == 2) {{ {_emit_grouped_decode_row(2, has_bias, fused)} }}
-                else {{ {_emit_grouped_decode_row(1, has_bias, fused)} }}
+                {body_code}
             """,
             ensure_row_contiguous=True,
         )
@@ -1466,18 +2181,55 @@ def _get_grouped_decode_qmv_kernel(mx: Any, has_bias: bool, fused: bool = False)
 
 
 def _launch_grouped_decode(
-    mx: Any, x: Any, lhs: Any, rhs: Any, routes: Any, packed: Any, meta: Any,
-    bias: Any | None, n_dim: int, k_dim: int, activation: tuple[float, float] | None = None,
+    mx: Any, x: Any, lhs: Any, rhs: Any, routes: Any, packed: Any | None, meta: Any | None,
+    bias: Any | None, n_dim: int, k_dim: int, activation: tuple[float, ...] | None = None,
+    *,
+    n_hot: int = 0,
+    hot_format: str = "none",
+    w_hot: Any | None = None,
+    s_hot: Any | None = None,
+    b_hot: Any | None = None,
+    act: str = "clamped_swiglu",
 ) -> Any:
     # For fused gate-up the two weight rows produce one activated output.
-    params = [n_dim, k_dim]
-    if activation is not None:
+    eff_fmt = "none" if int(n_hot) <= 0 else hot_format
+    has_cold = packed is not None and meta is not None
+    fused = activation is not None
+    eff_act = normalize_moe_act(act)
+    params = [n_dim, k_dim, int(n_hot)]
+    if fused and eff_act == "clamped_swiglu":
+        assert activation is not None
         params.extend(_f32_to_u32_bits(value) for value in activation)
-    inputs = [x, packed, meta, _get_pal256_f16_dev(mx), lhs, rhs, routes, _get_u32_params(mx, *params)]
+    inputs: list[Any] = [x]
+    if eff_fmt == "mxfp4":
+        assert w_hot is not None and s_hot is not None
+        inputs.extend([w_hot, s_hot])
+    elif eff_fmt == "affine_q4_g64":
+        assert w_hot is not None and s_hot is not None and b_hot is not None
+        inputs.extend([w_hot, s_hot, b_hot])
+    elif eff_fmt == "xort3_g128":
+        assert w_hot is not None and s_hot is not None
+        inputs.extend([w_hot, s_hot, _get_pal1024_f16_dev(mx)])
+    if has_cold:
+        assert packed is not None and meta is not None
+        inputs.extend([packed, meta, _get_pal256_f16_dev(mx)])
+    inputs.extend([lhs, rhs, routes, _get_u32_params(mx, *params)])
     if bias is not None:
         inputs.append(bias)
-    width = n_dim if activation is None else n_dim // 2
-    return _get_grouped_decode_qmv_kernel(mx, bias is not None, activation is not None)(
+    width = n_dim if not fused else n_dim // 2
+    tag_parts: list[str] = []
+    if eff_fmt == "affine_q4_g64" and s_hot is not None:
+        tag_parts.append(_dtype_tag(mx, s_hot.dtype))
+    dtag = "_".join(tag_parts)
+    return _get_grouped_decode_qmv_kernel(
+        mx,
+        bias is not None,
+        fused,
+        hot_format=eff_fmt,
+        has_cold=has_cold,
+        act=eff_act,
+        dtype_tag=dtag,
+    )(
         inputs=inputs, template=[("T", x.dtype)],
         grid=(n_dim // 8 * 64, int(rhs.size), 1), threadgroup=(64, 1, 1),
         output_shapes=[(int(rhs.size), width)], output_dtypes=[x.dtype],
@@ -1505,8 +2257,11 @@ def _launch_omx_qmv_metal(
 ) -> Any:
     m_tasks = int(rhs_flat.size)
     if decode_routes is not None:
-        return _launch_grouped_decode(mx, x_2d, lhs_flat, rhs_flat, decode_routes,
-                                      xort_packed, xort_meta, bias, n_dim, k_dim)
+        return _launch_grouped_decode(
+            mx, x_2d, lhs_flat, rhs_flat, decode_routes,
+            xort_packed, xort_meta, bias, n_dim, k_dim,
+            n_hot=n_hot, hot_format=hot_format, w_hot=w_hot, s_hot=s_hot, b_hot=b_hot,
+        )
 
     k_lanes = _select_xort_k_lanes(k_dim)
     rn = 2
@@ -1517,6 +2272,7 @@ def _launch_omx_qmv_metal(
     n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
 
     eff_fmt = "none" if n_hot <= 0 else hot_format
+    has_cold = xort_packed is not None and xort_meta is not None
     has_bias = bias is not None
     x_tag = _dtype_tag(mx, x_2d.dtype)
     tmpl: list[tuple[str, Any]] = [("T", x_2d.dtype)]
@@ -1541,21 +2297,27 @@ def _launch_omx_qmv_metal(
         k_mod64=(k_dim % 64 == 0),
         has_bias=has_bias,
         dtype_tag=dtag,
+        has_cold=has_cold,
     )
-    pal_dev = _get_pal256_f16_dev(mx)
     params = _get_u32_params(mx, n_dim, k_dim, m_tasks, n_hot)
 
     if eff_fmt == "none":
         assert xort_packed is not None and xort_meta is not None
-        inputs: list[Any] = [x_2d, xort_packed, xort_meta, pal_dev]
+        inputs: list[Any] = [x_2d, xort_packed, xort_meta, _get_pal256_f16_dev(mx)]
     elif eff_fmt == "mxfp4":
         assert w_hot is not None and s_hot is not None
         assert xort_packed is not None and xort_meta is not None
-        inputs = [x_2d, w_hot, s_hot, xort_packed, xort_meta, pal_dev]
+        inputs = [x_2d, w_hot, s_hot, xort_packed, xort_meta, _get_pal256_f16_dev(mx)]
+    elif eff_fmt == "xort3_g128":
+        assert w_hot is not None and s_hot is not None
+        inputs = [x_2d, w_hot, s_hot, _get_pal1024_f16_dev(mx)]
+        if has_cold:
+            assert xort_packed is not None and xort_meta is not None
+            inputs.extend([xort_packed, xort_meta, _get_pal256_f16_dev(mx)])
     else:
         assert w_hot is not None and s_hot is not None and b_hot is not None
         assert xort_packed is not None and xort_meta is not None
-        inputs = [x_2d, w_hot, s_hot, b_hot, xort_packed, xort_meta, pal_dev]
+        inputs = [x_2d, w_hot, s_hot, b_hot, xort_packed, xort_meta, _get_pal256_f16_dev(mx)]
     if has_bias:
         inputs.append(bias)
     inputs.extend([lhs_flat, rhs_flat, params])
@@ -1602,6 +2364,7 @@ def _launch_omx_fused_gu_act_metal(
     n_tgs = (interm_dim + items_per_tg - 1) // items_per_tg
 
     eff_fmt = "none" if n_hot <= 0 else hot_format
+    has_cold = xort_packed is not None and xort_meta is not None
     has_bias = bias is not None
     x_tag = _dtype_tag(mx, x_2d.dtype)
     tmpl: list[tuple[str, Any]] = [("T", x_2d.dtype)]
@@ -1627,8 +2390,8 @@ def _launch_omx_fused_gu_act_metal(
         k_mod64=(k_dim % 64 == 0),
         has_bias=has_bias,
         dtype_tag=dtag,
+        has_cold=has_cold,
     )
-    pal_dev = _get_pal256_f16_dev(mx)
     params = _get_u32_params(
         mx,
         interm_dim,
@@ -1641,15 +2404,21 @@ def _launch_omx_fused_gu_act_metal(
 
     if eff_fmt == "none":
         assert xort_packed is not None and xort_meta is not None
-        inputs: list[Any] = [x_2d, xort_packed, xort_meta, pal_dev]
+        inputs: list[Any] = [x_2d, xort_packed, xort_meta, _get_pal256_f16_dev(mx)]
     elif eff_fmt == "mxfp4":
         assert w_hot is not None and s_hot is not None
         assert xort_packed is not None and xort_meta is not None
-        inputs = [x_2d, w_hot, s_hot, xort_packed, xort_meta, pal_dev]
+        inputs = [x_2d, w_hot, s_hot, xort_packed, xort_meta, _get_pal256_f16_dev(mx)]
+    elif eff_fmt == "xort3_g128":
+        assert w_hot is not None and s_hot is not None
+        inputs = [x_2d, w_hot, s_hot, _get_pal1024_f16_dev(mx)]
+        if has_cold:
+            assert xort_packed is not None and xort_meta is not None
+            inputs.extend([xort_packed, xort_meta, _get_pal256_f16_dev(mx)])
     else:
         assert w_hot is not None and s_hot is not None and b_hot is not None
         assert xort_packed is not None and xort_meta is not None
-        inputs = [x_2d, w_hot, s_hot, b_hot, xort_packed, xort_meta, pal_dev]
+        inputs = [x_2d, w_hot, s_hot, b_hot, xort_packed, xort_meta, _get_pal256_f16_dev(mx)]
     if has_bias:
         inputs.append(bias)
     inputs.extend([lhs_flat, rhs_flat, params])
@@ -1751,6 +2520,8 @@ def _cold_xort_chunked_active_prefill(
     max_dequant_bytes: int,
     dequant_dtype: Any | None = None,
     dense_tasks: np.ndarray | None = None,
+    _cold_rhs_np: np.ndarray | None = None,
+    _is_windowed: bool | None = None,
 ) -> Any:
     """Memory-bounded (`<= max_dequant_bytes <= 512 MiB`) active-expert-only XORT prefill.
 
@@ -1787,9 +2558,13 @@ def _cold_xort_chunked_active_prefill(
             del w_sub
         return mx.array(out_f32, dtype=out_dt)
 
-    # GPU path: inspect active cold experts from sorted `cold_rhs_sorted`
-    rhs_np = np.asarray(cold_rhs_sorted, dtype=np.int32)  # guard: allow-sync
-    windowed_prefill = dense_tasks is not None
+    # GPU path: inspect active cold experts from sorted `cold_rhs_sorted` (0 extra sync when hoisted)
+    rhs_np = (
+        _cold_rhs_np
+        if _cold_rhs_np is not None
+        else np.asarray(cold_rhs_sorted, dtype=np.int32)  # guard: allow-sync
+    )
+    windowed_prefill = (dense_tasks is not None) if _is_windowed is None else bool(_is_windowed)
     if dense_tasks is None:
         _, inverse, counts = np.unique(rhs_np, return_inverse=True, return_counts=True)
         dense_tasks = counts[inverse] >= min_toks_per_expert
@@ -1905,6 +2680,92 @@ def _cold_xort_chunked_active_prefill(
     return all_y[mx.array(inv_pos, dtype=mx.uint32)]
 
 
+def _xort3_chunked_active_prefill(
+    mx: Any,
+    x_2d: Any,
+    hot_packed: Any,
+    hot_meta: Any,
+    hot_lhs_sorted: Any,
+    hot_rhs_sorted: Any,
+    *,
+    n_dim: int,
+    k_dim: int,
+    max_dequant_bytes: int,
+    dequant_dtype: Any | None = None,
+    _hot_rhs_np: np.ndarray | None = None,
+) -> Any:
+    """Memory-bounded (`<= max_dequant_bytes <= 512 MiB`) active-expert-only `xort3_g128` prefill."""
+    m_hot = int(hot_rhs_sorted.size)
+    out_dt = x_2d.dtype
+    if m_hot == 0:
+        return mx.zeros((0, n_dim), dtype=out_dt)
+
+    eff_dt = out_dt if dequant_dtype is None else dequant_dtype
+    if not _metal_active(mx):
+        x_f32 = np.asarray(x_2d.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        p_np = np.asarray(hot_packed, dtype=np.uint32)
+        m_np = np.asarray(hot_meta, dtype=np.uint32)
+        lhs_np = np.asarray(hot_lhs_sorted, dtype=np.int64)
+        rhs_np = (
+            _hot_rhs_np.astype(np.int64, copy=False)
+            if _hot_rhs_np is not None
+            else np.asarray(hot_rhs_sorted, dtype=np.int64)
+        )
+        uniq_e, starts, counts = np.unique(rhs_np, return_index=True, return_counts=True)
+        out_f32 = np.empty((m_hot, n_dim), dtype=np.float32)
+        bpe = max(1, n_dim * k_dim * 4)
+        max_ce = max(1, max_dequant_bytes // bpe)
+        for c0 in range(0, len(uniq_e), max_ce):
+            c1 = min(len(uniq_e), c0 + max_ce)
+            ce_ids = uniq_e[c0:c1]
+            w_sub = dequantize_xort3_g128_np(p_np[ce_ids], m_np[ce_ids], K=k_dim)
+            for local_i, (st, cnt) in enumerate(zip(starts[c0:c1], counts[c0:c1])):
+                sl = slice(int(st), int(st + cnt))
+                out_f32[sl] = x_f32[lhs_np[sl]] @ w_sub[local_i].T
+            del w_sub
+        return mx.array(out_f32, dtype=out_dt)
+
+    rhs_np = (
+        _hot_rhs_np
+        if _hot_rhs_np is not None
+        else np.asarray(hot_rhs_sorted, dtype=np.int32)  # guard: allow-sync
+    )
+    uniq_e, starts, counts = np.unique(rhs_np, return_index=True, return_counts=True)
+    elem_bytes = 4 if eff_dt == mx.float32 else 2
+    bytes_per_expert = max(1, int(n_dim) * int(k_dim) * elem_bytes)
+    max_chunk_e = max(1, int(max_dequant_bytes) // bytes_per_expert)
+    x_mm = x_2d if x_2d.dtype == eff_dt else x_2d.astype(eff_dt)
+
+    chunks: list[Any] = []
+    n_uniq = len(uniq_e)
+    for c0 in range(0, n_uniq, max_chunk_e):
+        c1 = min(n_uniq, c0 + max_chunk_e)
+        chunk_eids = uniq_e[c0:c1]
+        st = int(starts[c0])
+        sp = int(starts[c1 - 1] + counts[c1 - 1])
+        eids_mx = mx.array(chunk_eids, dtype=mx.uint32)
+        local_lhs_mx = hot_lhs_sorted[st:sp]
+        local_rhs_mx = mx.array(
+            np.repeat(np.arange(c1 - c0, dtype=np.uint32), counts[c0:c1]),
+            dtype=mx.uint32,
+        )
+        w_sub = dequantize_xort3_metal(hot_packed[eids_mx], hot_meta[eids_mx], K=k_dim, dtype=eff_dt)
+        y_sub = mx.gather_mm(
+            x_mm[:, None, :],
+            w_sub.swapaxes(-1, -2),
+            lhs_indices=local_lhs_mx,
+            rhs_indices=local_rhs_mx,
+            sorted_indices=True,
+        ).squeeze(-2)
+        if y_sub.dtype != out_dt:
+            y_sub = y_sub.astype(out_dt)
+        del w_sub
+        if n_uniq > max_chunk_e:
+            mx.eval(y_sub)  # guard: allow-eval
+        chunks.append(y_sub)
+    return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
+
+
 def _hot_gather_qmm_sorted(
     mx: Any,
     x_2d: Any,
@@ -1915,7 +2776,28 @@ def _hot_gather_qmm_sorted(
     w_hot: Any,
     s_hot: Any,
     b_hot: Any | None,
+    k_dim: int | None = None,
+    n_dim: int | None = None,
+    max_dequant_bytes: int = DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
+    dequant_dtype: Any | None = None,
+    _hot_rhs_np: np.ndarray | None = None,
 ) -> Any:
+    if hot_format == "xort3_g128":
+        eff_k = int(x_2d.shape[-1]) if k_dim is None else int(k_dim)
+        eff_n = int(w_hot.shape[1]) if n_dim is None else int(n_dim)
+        return _xort3_chunked_active_prefill(
+            mx,
+            x_2d,
+            w_hot,
+            s_hot,
+            lhs_sorted,
+            rhs_sorted,
+            n_dim=eff_n,
+            k_dim=eff_k,
+            max_dequant_bytes=max_dequant_bytes,
+            dequant_dtype=dequant_dtype,
+            _hot_rhs_np=_hot_rhs_np,
+        )
     out_dt = x_2d.dtype
     x_in = x_2d[:, None, :]
     if hot_format == "mxfp4":
@@ -1974,12 +2856,15 @@ def moe_xort_mixed_qmv(
     bias: Any | None = None,
     lhs_indices: Any | None = None,
     sorted_indices: bool = False,
-    prefill_dequant_min_m: int = DEFAULT_PREFILL_DEQUANT_MIN_M,
+    prefill_dequant_min_m: int | None = None,
     prefill_min_toks_per_expert: int = DEFAULT_PREFILL_MIN_TOKS_PER_EXPERT,
     prefill_dequant_max_bytes: int = DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
     dequant_dtype: Any | None = None,
     split: int | None = None,
     _dense_cold_tasks: np.ndarray | None = None,
+    _cold_rhs_np: np.ndarray | None = None,
+    _hot_rhs_np: np.ndarray | None = None,
+    _is_windowed: bool | None = None,
 ) -> Any:
     """Single-projection offline-permuted `oMX-XORT` gathered quantized matmul.
 
@@ -2051,12 +2936,59 @@ def moe_xort_mixed_qmv(
         raise ValueError("At least one hot or cold expert must be provided")
 
     bias_mx = None if bias is None else (bias if isinstance(bias, mx.array) else mx.array(bias))
+    eff_top_k = (
+        int(rhs_mx.shape[1])
+        if rhs_mx.ndim == 2
+        else max(1, (m_tasks + max(1, m_tokens) - 1) // max(1, m_tokens))
+    )
+    eff_min_m = resolve_prefill_dequant_min_m(
+        prefill_dequant_min_m,
+        e_cold=e_cold,
+        top_k=eff_top_k,
+        n_hot=nh,
+        min_toks_per_expert=prefill_min_toks_per_expert,
+        hot_format=hfmt,
+    )
+    force_decoupled_f32 = x_2d.dtype == mx.float32 and hfmt == "xort3_g128"
 
-    # Pure hot checkpoint (all experts hot) -> direct native mx.gather_qmm
+    # Pure hot checkpoint (all experts hot)
     if e_cold == 0:
         assert wh_mx is not None and sh_mx is not None
+        if hfmt == "xort3_g128" and _metal_active(mx) and (not force_decoupled_f32) and m_tokens < eff_min_m:
+            y_flat = _launch_omx_qmv_metal(
+                mx,
+                x_2d,
+                lhs_flat,
+                rhs_flat,
+                n_dim=n_i,
+                k_dim=k_i,
+                n_hot=nh,
+                hot_format=hfmt,
+                L=depth,
+                w_hot=wh_mx,
+                s_hot=sh_mx,
+                b_hot=None,
+                xort_packed=None,
+                xort_meta=None,
+                bias=bias_mx,
+            )
+            return y_flat if len(out_prefix) == 1 else y_flat.reshape(*out_prefix, n_i)
         if sorted_indices:
-            y = _hot_gather_qmm_sorted(mx, x_2d, lhs_flat, rhs_flat, hot_format=hfmt, w_hot=wh_mx, s_hot=sh_mx, b_hot=bh_mx)
+            y = _hot_gather_qmm_sorted(
+                mx,
+                x_2d,
+                lhs_flat,
+                rhs_flat,
+                hot_format=hfmt,
+                w_hot=wh_mx,
+                s_hot=sh_mx,
+                b_hot=bh_mx,
+                k_dim=k_i,
+                n_dim=n_i,
+                max_dequant_bytes=max_dq_bytes,
+                dequant_dtype=dequant_dtype,
+                _hot_rhs_np=_hot_rhs_np,
+            )
             if bias_mx is not None:
                 y = y + bias_mx[rhs_flat].astype(y.dtype)
         else:
@@ -2064,14 +2996,27 @@ def moe_xort_mixed_qmv(
             inv = mx.argsort(order)
             rs = rhs_flat[order]
             ls = lhs_flat[order]
-            ys = _hot_gather_qmm_sorted(mx, x_2d, ls, rs, hot_format=hfmt, w_hot=wh_mx, s_hot=sh_mx, b_hot=bh_mx)
+            ys = _hot_gather_qmm_sorted(
+                mx,
+                x_2d,
+                ls,
+                rs,
+                hot_format=hfmt,
+                w_hot=wh_mx,
+                s_hot=sh_mx,
+                b_hot=bh_mx,
+                k_dim=k_i,
+                n_dim=n_i,
+                max_dequant_bytes=max_dq_bytes,
+                dequant_dtype=dequant_dtype,
+            )
             y = ys[inv]
             if bias_mx is not None:
                 y = y + bias_mx[rhs_flat].astype(y.dtype)
         return y if len(out_prefix) == 1 else y.reshape(*out_prefix, n_i)
 
     # Low-batch Metal QMV path (zero dequant scratch, zero host sync)
-    if _metal_active(mx) and m_tokens < int(prefill_dequant_min_m):
+    if _metal_active(mx) and (not force_decoupled_f32) and m_tokens < eff_min_m:
         y_flat = _launch_omx_qmv_metal(
             mx,
             x_2d,
@@ -2119,6 +3064,11 @@ def moe_xort_mixed_qmv(
             w_hot=wh_mx,
             s_hot=sh_mx,
             b_hot=bh_mx,
+            k_dim=k_i,
+            n_dim=n_i,
+            max_dequant_bytes=max_dq_bytes,
+            dequant_dtype=dequant_dtype,
+            _hot_rhs_np=_hot_rhs_np if sorted_indices else None,
         )
         y_parts.append(y_hot)
     if split_idx < m_tasks:
@@ -2138,6 +3088,8 @@ def moe_xort_mixed_qmv(
             max_dequant_bytes=max_dq_bytes,
             dequant_dtype=dequant_dtype,
             dense_tasks=_dense_cold_tasks,
+            _cold_rhs_np=_cold_rhs_np if sorted_indices else None,
+            _is_windowed=_is_windowed,
         )
         y_parts.append(y_cold)
 
@@ -2178,7 +3130,7 @@ def moe_xort_mixed_switch_glu(
     scores: Any | None = None,
     residual: Any | None = None,
     fused_gu_max_m: int = DEFAULT_FUSED_GU_MAX_M,
-    prefill_dequant_min_m: int = DEFAULT_PREFILL_DEQUANT_MIN_M,
+    prefill_dequant_min_m: int | None = None,
     prefill_min_toks_per_expert: int = DEFAULT_PREFILL_MIN_TOKS_PER_EXPERT,
     prefill_dequant_max_bytes: int = DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
     group_decode_tasks: bool = False,
@@ -2249,30 +3201,53 @@ def moe_xort_mixed_switch_glu(
         dn_xp = dn_xort_packed if isinstance(dn_xort_packed, mx.array) else mx.array(dn_xort_packed, dtype=mx.uint32)
         dn_xm = dn_xort_meta if isinstance(dn_xort_meta, mx.array) else mx.array(dn_xort_meta, dtype=mx.uint32)
 
+    if nh + e_cold <= 0:
+        raise ValueError("At least one hot or cold expert must be provided")
+
     gu_b_mx = _normalize_gu_bias(mx, gu_bias, gate_bias, up_bias, gu_layout=lay)
     dn_b_mx = None if dn_bias is None else (dn_bias if isinstance(dn_bias, mx.array) else mx.array(dn_bias))
     scores_mx = None if scores is None else (scores if isinstance(scores, mx.array) else mx.array(scores))
     resid_mx = None if residual is None else (residual if isinstance(residual, mx.array) else mx.array(residual))
 
+    eff_min_m = resolve_prefill_dequant_min_m(
+        prefill_dequant_min_m,
+        e_cold=e_cold,
+        top_k=top_k,
+        n_hot=nh,
+        min_toks_per_expert=prefill_min_toks_per_expert,
+        hot_format=hfmt,
+    )
+    force_decoupled_f32 = x_2d.dtype == mx.float32 and hfmt == "xort3_g128"
+
     # Fast zero-dequant Metal QMV path for low-batch decode (including B=1 fused gate_up + act!)
-    if _metal_active(mx) and e_cold > 0 and m_tokens < int(prefill_dequant_min_m):
+    if _metal_active(mx) and (e_cold > 0 or hfmt == "xort3_g128") and (not force_decoupled_f32) and m_tokens < eff_min_m:
         lhs_gu = _get_lhs_repeat(mx, m_tokens, top_k)
         lhs_dn = _get_lhs_repeat(mx, m_tasks, 1)
 
         decode_routes = None
-        if (group_decode_tasks and nh == 0 and depth == 12 and k_i == i_i == 2880
-                and e_cold == 32 and top_k == 4 and 2 <= m_tokens <= 8
-                and lay == "split" and act_n == "clamped_swiglu"):
+        if (
+            group_decode_tasks
+            and 2 <= m_tokens
+            and m_tasks <= 64
+            and depth == 12
+            and k_i % 64 == 0
+            and i_i % 64 == 0
+            and lay == "split"
+            and act_n in VALID_MOE_ACTS
+        ):
+            tg_r = 32 if m_tasks <= 32 else 64
             decode_routes = _get_decode_routes_kernel(mx)(
                 inputs=[eid_flat, _get_u32_params(mx, m_tasks)],
-                grid=(m_tasks, 1, 1), threadgroup=(32, 1, 1),
+                grid=(tg_r, 1, 1), threadgroup=(tg_r, 1, 1),
                 output_shapes=[(m_tasks,)], output_dtypes=[mx.uint32],
             )[0]
 
         if decode_routes is not None and m_tasks <= int(fused_gu_max_m):
+            act_params = (swiglu_limit, swiglu_alpha) if act_n == "clamped_swiglu" else ()
             mid = _launch_grouped_decode(
                 mx, x_2d, lhs_gu, eid_flat, decode_routes, gu_xp, gu_xm, gu_b_mx,
-                2 * i_i, k_i, (swiglu_limit, swiglu_alpha),
+                2 * i_i, k_i, act_params,
+                n_hot=nh, hot_format=hfmt, w_hot=gu_wh, s_hot=gu_sh, b_hot=gu_bh, act=act_n,
             )
         elif m_tasks <= int(fused_gu_max_m):
             mid = _launch_omx_fused_gu_act_metal(
@@ -2349,14 +3324,37 @@ def moe_xort_mixed_switch_glu(
             residual=resid_mx,
         )
 
-    # Prefill (M_tok >= prefill_dequant_min_m), pure-hot, or CPU path:
-    # Hoist single argsort + single hot/cold split across gate_up and down!
+    # Prefill (M_tok >= eff_min_m), pure-hot, or CPU path:
+    # Hoist single argsort + single host transfer across gate_up and down (3 -> 1 sync/layer)!
+    if prefill_routing_window is not None and prefill_routing_window < 1:
+        raise ValueError("prefill_routing_window must be positive")
     order = mx.argsort(eid_flat)
     rhs_s = eid_flat[order]
     lhs_gu_s = (order // top_k).astype(mx.uint32)
     inv_order = mx.argsort(order)
-    if nh == 0:
-        shared_split: int | None = 0
+
+    is_gpu_prefill = _metal_active(mx) and (m_tokens >= eff_min_m or force_decoupled_f32)
+    dense_cold_tasks: np.ndarray | None = None
+    cold_rhs_np: np.ndarray | None = None
+    hot_rhs_np: np.ndarray | None = None
+    is_windowed = False
+
+    if is_gpu_prefill and e_cold > 0 and prefill_routing_window is None:
+        rhs_np = np.asarray(rhs_s, dtype=np.int32)  # guard: allow-sync
+        shared_split: int | None = 0 if nh == 0 else int(np.searchsorted(rhs_np, nh, side="left"))
+        if shared_split > 0:
+            hot_rhs_np = rhs_np[:shared_split]
+        cold_rhs_np = rhs_np[shared_split:] if nh == 0 else (rhs_np[shared_split:] - nh)
+        if cold_rhs_np.size > 0:
+            _, inverse, counts = np.unique(cold_rhs_np, return_inverse=True, return_counts=True)
+            dense_cold_tasks = counts[inverse] >= prefill_min_toks_per_expert
+        else:
+            dense_cold_tasks = np.empty((0,), dtype=bool)
+    elif is_gpu_prefill and e_cold == 0 and hfmt == "xort3_g128":
+        shared_split = m_tasks
+        hot_rhs_np = np.asarray(rhs_s, dtype=np.int32)  # guard: allow-sync
+    elif nh == 0:
+        shared_split = 0
     elif e_cold == 0:
         shared_split = m_tasks
     else:
@@ -2364,16 +3362,16 @@ def moe_xort_mixed_switch_glu(
 
     # Keep the same dot product for each assignment as in the original prompt
     # windows. Reuse each dense weight slab across the complete prefill.
-    dense_cold_tasks = None
-    if prefill_routing_window is not None and prefill_routing_window < 1:
-        raise ValueError("prefill_routing_window must be positive")
     if prefill_routing_window is not None and nh == 0 and m_tokens > prefill_routing_window:
         experts_np = np.asarray(rhs_s, dtype=np.int32)  # guard: allow-sync
         token_np = np.asarray(lhs_gu_s, dtype=np.int32)  # guard: allow-sync
         window_expert = (token_np // prefill_routing_window) * e_cold + experts_np
         counts = np.bincount(window_expert)
         dense_cold_tasks = counts[window_expert] >= prefill_min_toks_per_expert
+        cold_rhs_np = experts_np
+        is_windowed = True
 
+    child_min_m = 1 if (m_tokens >= eff_min_m or force_decoupled_f32) else eff_min_m
     gu_s = moe_xort_mixed_qmv(
         x_2d,
         rhs_s,
@@ -2390,12 +3388,15 @@ def moe_xort_mixed_switch_glu(
         bias=gu_b_mx,
         lhs_indices=lhs_gu_s,
         sorted_indices=True,
-        prefill_dequant_min_m=1 if m_tokens >= int(prefill_dequant_min_m) else prefill_dequant_min_m,
+        prefill_dequant_min_m=child_min_m,
         prefill_min_toks_per_expert=prefill_min_toks_per_expert,
         prefill_dequant_max_bytes=max_dq_bytes,
         dequant_dtype=dequant_dtype,
         split=shared_split,
         _dense_cold_tasks=dense_cold_tasks,
+        _cold_rhs_np=cold_rhs_np,
+        _hot_rhs_np=hot_rhs_np,
+        _is_windowed=is_windowed,
     )
     mid_s = _get_compiled_act(mx, act_n, lay, swiglu_limit, swiglu_alpha)(gu_s)
     lhs_dn_s = _get_lhs_repeat(mx, m_tasks, 1)
@@ -2416,12 +3417,15 @@ def moe_xort_mixed_switch_glu(
         bias=dn_inline_bias,
         lhs_indices=lhs_dn_s,
         sorted_indices=True,
-        prefill_dequant_min_m=1 if m_tokens >= int(prefill_dequant_min_m) else prefill_dequant_min_m,
+        prefill_dequant_min_m=child_min_m,
         prefill_min_toks_per_expert=prefill_min_toks_per_expert,
         prefill_dequant_max_bytes=max_dq_bytes,
         dequant_dtype=dequant_dtype,
         split=shared_split,
         _dense_cold_tasks=dense_cold_tasks,
+        _cold_rhs_np=cold_rhs_np,
+        _hot_rhs_np=hot_rhs_np,
+        _is_windowed=is_windowed,
     )
     dn_per_exp = dn_s[inv_order].reshape(*exp_mx.shape, k_i)
     if scores_mx is None:
@@ -2472,6 +3476,7 @@ class OmxXortMoEWeights:
         residual: Any | None = None,
         group_decode_tasks: bool = False,
         prefill_routing_window: int | None = None,
+        prefill_dequant_min_m: int | None = None,
         prefill_dequant_max_bytes: int = DEFAULT_PREFILL_DEQUANT_MAX_BYTES,
     ) -> Any:
         return moe_xort_mixed_switch_glu(
@@ -2502,6 +3507,7 @@ class OmxXortMoEWeights:
             residual=residual,
             group_decode_tasks=group_decode_tasks,
             prefill_routing_window=prefill_routing_window,
+            prefill_dequant_min_m=prefill_dequant_min_m,
             prefill_dequant_max_bytes=prefill_dequant_max_bytes,
         )
 
@@ -2527,6 +3533,8 @@ __all__ = [
     "normalize_gu_layout",
     "normalize_hot_format",
     "normalize_moe_act",
-    "supports_windowed_xort_prefill",
     "reference_omx_xort_moe_np",
+    "resolve_prefill_dequant_min_m",
+    "supports_windowed_xort_prefill",
+    "validate_omx_xort_metadata",
 ]

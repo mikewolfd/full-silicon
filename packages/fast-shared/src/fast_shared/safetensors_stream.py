@@ -18,15 +18,18 @@ Pure Python stdlib + NumPy at import time (zero eager ``mlx`` import):
 from __future__ import annotations
 
 import atexit
-from collections.abc import Iterator, Mapping
+import bisect
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import tempfile
@@ -35,6 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 
 import numpy as np
 
@@ -1226,12 +1230,1599 @@ def load_and_validate_pack_manifest_for_resume(
     return manifest
 
 
+# ---------------------------------------------------------------------------
+# 5. Family Split Hooks, Safetensors-to-Module Bijection, Reversible
+#    Zero-Probe & <= 16 MiB Streaming BF16 Max-Abs (`fs-2d07`)
+# ---------------------------------------------------------------------------
+
+DEFAULT_BF16_SCAN_CHUNK_BYTES: int = 4 * 1024 * 1024
+MAX_BF16_SCAN_CHUNK_BYTES: int = 4 * 1024 * 1024  # keeps peak scratch + mask <= 16 MiB (even on NaN/Inf)
+MAX_SAFETENSORS_HEADER_BYTES: int = 100 * 1024 * 1024
+
+_LAYER_INDEX_RE = re.compile(r"^(?:(?:model\.language_model|language_model\.model|language_model|model)\.)?layers\.(\d+)\.")
+_MTP_LAYER_INDEX_RE = re.compile(r"^(?:(?:model|language_model)\.)?mtp\.layers\.(\d+)\.")
+_QWEN3_Q_PROJ_RE = re.compile(
+    r"^((?:(?:mtp\.)?layers\.\d+\.)?self_attn)\.q_proj(?:\.(weight|bias|scales|biases|weight_scale_inv))?$"
+)
+_EXPERTS_UNFUSED_RE = re.compile(
+    r"^((?:mtp\.)?layers\.\d+\.mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)"
+    r"(?:\.(weight|scales|biases|weight_scale_inv|bias))?$"
+)
+_EXPERTS_FUSED_RE = re.compile(
+    r"^((?:mtp\.)?layers\.\d+\.mlp)\.experts\.(gate_up_proj|down_proj)"
+    r"(?:\.(weight|scales|biases|weight_scale_inv|bias))?$"
+)
+_SWITCH_FUSED_GU_RE = re.compile(
+    r"^((?:mtp\.)?layers\.\d+\.mlp)\.switch_mlp\.gate_up_proj"
+    r"(?:\.(weight|scales|biases|weight_scale_inv|bias))?$"
+)
+_DENSE_FUSED_GU_RE = re.compile(
+    r"^((?:mtp\.)?layers\.\d+\.mlp)\.gate_up_proj"
+    r"(?:\.(weight|scales|biases|weight_scale_inv|bias))?$"
+)
+_VALID_SPLIT_KINDS: frozenset[str] = frozenset(
+    {
+        "identity",
+        "slice",
+        "slice_first_half",
+        "slice_second_half",
+        "head_interleaved_query",
+        "head_interleaved_gate",
+        "expert_slice",
+    }
+)
+_NP_TO_ST_DTYPE: dict[np.dtype[Any], str] = {
+    np.dtype(np.bool_): "BOOL",
+    np.dtype("<u1"): "U8",
+    np.dtype("<i1"): "I8",
+    np.dtype("<u2"): "U16",
+    np.dtype("<i2"): "I16",
+    np.dtype("<f2"): "F16",
+    np.dtype("<u4"): "U32",
+    np.dtype("<i4"): "I32",
+    np.dtype("<f4"): "F32",
+    np.dtype("<u8"): "U64",
+    np.dtype("<i8"): "I64",
+    np.dtype("<f8"): "F64",
+}
+
+
+@dataclass(frozen=True)
+class SplitRule:
+    """Declarative mapping from one source tensor slice to one runtime target key."""
+
+    target_key: str
+    shape: tuple[int, ...] | None = None
+    kind: str = "identity"
+    axis: int = 0
+    start: int | None = None
+    stop: int | None = None
+    head_dim: int | None = None
+    expert_index: int | None = None
+    schema: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.target_key, str) or not self.target_key:
+            raise ValueError(f"SplitRule.target_key must be a non-empty string, got {self.target_key!r}")
+        if self.kind not in _VALID_SPLIT_KINDS:
+            raise ValueError(f"Unsupported SplitRule.kind {self.kind!r}; expected one of {sorted(_VALID_SPLIT_KINDS)}")
+        if self.kind == "expert_slice":
+            if isinstance(self.expert_index, bool) or not isinstance(self.expert_index, int) or self.expert_index < 0:
+                raise ValueError(
+                    f"expert_slice SplitRule requires non-negative int expert_index, got {self.expert_index!r}"
+                )
+        if self.kind in ("head_interleaved_query", "head_interleaved_gate"):
+            if isinstance(self.head_dim, bool) or not isinstance(self.head_dim, int) or self.head_dim <= 0:
+                raise ValueError(
+                    f"{self.kind} SplitRule requires positive int head_dim, got {self.head_dim!r}"
+                )
+
+
+FamilySplitHook = Callable[[str, tuple[int, ...] | None, str | None], Sequence[SplitRule] | None]
+
+
+def _strip_common_model_prefixes(key: str) -> str:
+    """Strip standard HF/MLX wrapper prefixes while preserving ``mtp.`` and unifying ``visual.``."""
+    out = key
+    while out.startswith(("model.language_model.", "language_model.model.", "language_model.", "model.")):
+        if out.startswith("model.language_model."):
+            out = out[len("model.language_model.") :]
+        elif out.startswith("language_model.model."):
+            out = out[len("language_model.model.") :]
+        elif out.startswith("language_model."):
+            out = out[len("language_model.") :]
+        else:
+            out = out[len("model.") :]
+    if out.startswith("vision_tower."):
+        out = "visual." + out[len("vision_tower.") :]
+    return out
+
+
+def _half_split_shapes(
+    key: str,
+    shape: tuple[int, ...] | None,
+    axis: int,
+    *,
+    required_ndim: int | None = None,
+) -> tuple[tuple[int, ...] | None, int | None]:
+    if shape is None:
+        return None, None
+    if required_ndim is not None and len(shape) != required_ndim:
+        raise ValueError(f"Expected {required_ndim}D tensor for {key!r}, got shape {shape}")
+    if axis < 0:
+        axis += len(shape)
+    if axis < 0 or axis >= len(shape):
+        raise ValueError(f"Split axis {axis} out of bounds for {key!r} shape {shape}")
+    dim = int(shape[axis])
+    if dim % 2 != 0:
+        raise ValueError(f"Cannot bisect odd axis {axis} (size={dim}) of {key!r} shape {shape}")
+    half = dim // 2
+    out_shape = tuple(half if i == axis else int(d) for i, d in enumerate(shape))
+    return out_shape, half
+
+
+def make_qwen3_split_hook(*, head_dim: int | None = None) -> FamilySplitHook:
+    """Create a Qwen3/Qwen3.5 split hook splitting ``self_attn.q_proj`` into query & gate.
+
+    When ``head_dim`` is ``None``, splits contiguously along axis 0 (``[0:N/2]``,
+    ``[N/2:N]``). When ``head_dim`` is given, splits Qwen3.5's interleaved
+    ``[num_q_heads, 2, head_dim, ...]`` row layout (matching ``permute_q_proj_rows_to_q_gate``).
+    """
+    if head_dim is not None:
+        if isinstance(head_dim, bool) or not isinstance(head_dim, int) or head_dim <= 0:
+            raise ValueError(f"head_dim must be a positive int, got {head_dim!r}")
+
+    def _hook(
+        key: str,
+        shape: tuple[int, ...] | None,
+        _dtype: str | None,
+    ) -> tuple[SplitRule, ...]:
+        canon = _strip_common_model_prefixes(key)
+        m = _QWEN3_Q_PROJ_RE.match(canon)
+        if not m:
+            return (SplitRule(target_key=canon, shape=shape, kind="identity", schema="qwen3"),)
+        stem, field_name = m.group(1), m.group(2)
+        suf = f".{field_name}" if field_name else ""
+        half_shape, half = _half_split_shapes(key, shape, axis=0)
+        if head_dim is not None:
+            if shape is not None and (shape[0] % (2 * head_dim) != 0):
+                raise ValueError(
+                    f"q_proj {key!r} leading dim {shape[0]} is not divisible by 2*head_dim={2 * head_dim}"
+                )
+            return (
+                SplitRule(
+                    target_key=f"{stem}.q_proj_query{suf}",
+                    shape=half_shape,
+                    kind="head_interleaved_query",
+                    axis=0,
+                    head_dim=head_dim,
+                    schema="qwen3_q_gate_interleaved",
+                ),
+                SplitRule(
+                    target_key=f"{stem}.q_proj_gate{suf}",
+                    shape=half_shape,
+                    kind="head_interleaved_gate",
+                    axis=0,
+                    head_dim=head_dim,
+                    schema="qwen3_q_gate_interleaved",
+                ),
+            )
+        return (
+            SplitRule(
+                target_key=f"{stem}.q_proj_query{suf}",
+                shape=half_shape,
+                kind="slice_first_half" if half is None else "slice",
+                axis=0,
+                start=0 if half is not None else None,
+                stop=half,
+                schema="qwen3_q_gate_chunked",
+            ),
+            SplitRule(
+                target_key=f"{stem}.q_proj_gate{suf}",
+                shape=half_shape,
+                kind="slice_second_half" if half is None else "slice",
+                axis=0,
+                start=half,
+                stop=(2 * half) if half is not None else None,
+                schema="qwen3_q_gate_chunked",
+            ),
+        )
+
+    return _hook
+
+
+def make_qwen4_split_hook(*, stack_unfused_experts: bool = True) -> FamilySplitHook:
+    """Create a Qwen4 split hook unifying all 3 incompatible checkpoint key schemas.
+
+    1. **BF16 fused** (Wave 0B verified, no ``.weight`` suffix, no transpose):
+       - ``...mlp.experts.gate_up_proj`` ``(E, 2*I, H)`` -> ``...mlp.switch_mlp.gate_proj.weight``
+         (``[:, 0:I, :]``) and ``...mlp.switch_mlp.up_proj.weight`` (``[:, I:2*I, :]``).
+       - ``...mlp.experts.down_proj`` ``(E, H, I)`` -> ``...mlp.switch_mlp.down_proj.weight`` as-is.
+    2. **FP8 unfused**:
+       - ``...mlp.experts.{e}.{gate,up,down}_proj.{weight,weight_scale_inv,...}`` ->
+         stacked ``...mlp.switch_mlp.{proj}.{field}`` (with contiguous ``0..E-1`` check when
+         ``stack_unfused_experts=True``), or 1:1 normalized per-expert key when ``False``.
+    3. **MLX ``oQ4e-mtp``**:
+       - ``language_model.model.layers.{i}.mlp.switch_mlp.{gate,up,down}_proj.{weight,scales,biases}``
+         -> ``layers.{i}.mlp.switch_mlp.{proj}.{field}`` (and strips ``model.language_model.``,
+         ``language_model.model.``, ``language_model.``, ``model.``, mapping ``vision_tower.``
+         -> ``visual.`` while preserving ``mtp.``).
+    """
+
+    def _hook(
+        key: str,
+        shape: tuple[int, ...] | None,
+        _dtype: str | None,
+    ) -> tuple[SplitRule, ...]:
+        canon = _strip_common_model_prefixes(key)
+        is_mtp = canon.startswith("mtp.")
+        schema_pfx = "qwen4_mtp_" if is_mtp else "qwen4_"
+
+        m_fused = _EXPERTS_FUSED_RE.match(canon)
+        if m_fused:
+            stem, proj, field_name = m_fused.group(1), m_fused.group(2), m_fused.group(3)
+            field = field_name or "weight"
+            if proj == "down_proj":
+                if shape is not None and len(shape) != 3:
+                    raise ValueError(f"Expected 3D (E, H, I) for {key!r}, got shape {shape}")
+                return (
+                    SplitRule(
+                        target_key=f"{stem}.switch_mlp.down_proj.{field}",
+                        shape=shape,
+                        kind="identity",
+                        schema=f"{schema_pfx}bf16_fused",
+                    ),
+                )
+            half_shape, half = _half_split_shapes(key, shape, axis=1, required_ndim=3)
+            return (
+                SplitRule(
+                    target_key=f"{stem}.switch_mlp.gate_proj.{field}",
+                    shape=half_shape,
+                    kind="slice_first_half" if half is None else "slice",
+                    axis=1,
+                    start=0 if half is not None else None,
+                    stop=half,
+                    schema=f"{schema_pfx}bf16_fused",
+                ),
+                SplitRule(
+                    target_key=f"{stem}.switch_mlp.up_proj.{field}",
+                    shape=half_shape,
+                    kind="slice_second_half" if half is None else "slice",
+                    axis=1,
+                    start=half,
+                    stop=(2 * half) if half is not None else None,
+                    schema=f"{schema_pfx}bf16_fused",
+                ),
+            )
+
+        m_sw_gu = _SWITCH_FUSED_GU_RE.match(canon)
+        if m_sw_gu:
+            stem, field_name = m_sw_gu.group(1), m_sw_gu.group(2)
+            field = field_name or "weight"
+            half_shape, half = _half_split_shapes(key, shape, axis=1, required_ndim=3)
+            return (
+                SplitRule(
+                    target_key=f"{stem}.switch_mlp.gate_proj.{field}",
+                    shape=half_shape,
+                    kind="slice_first_half" if half is None else "slice",
+                    axis=1,
+                    start=0 if half is not None else None,
+                    stop=half,
+                    schema=f"{schema_pfx}switch_mlp_fused",
+                ),
+                SplitRule(
+                    target_key=f"{stem}.switch_mlp.up_proj.{field}",
+                    shape=half_shape,
+                    kind="slice_second_half" if half is None else "slice",
+                    axis=1,
+                    start=half,
+                    stop=(2 * half) if half is not None else None,
+                    schema=f"{schema_pfx}switch_mlp_fused",
+                ),
+            )
+
+        m_unfused = _EXPERTS_UNFUSED_RE.match(canon)
+        if m_unfused:
+            stem, eid_s, proj, field_name = (
+                m_unfused.group(1),
+                m_unfused.group(2),
+                m_unfused.group(3),
+                m_unfused.group(4),
+            )
+            field = field_name or "weight"
+            if stack_unfused_experts:
+                return (
+                    SplitRule(
+                        target_key=f"{stem}.switch_mlp.{proj}.{field}",
+                        shape=shape,
+                        kind="expert_slice",
+                        axis=0,
+                        expert_index=int(eid_s),
+                        schema=f"{schema_pfx}fp8_unfused",
+                    ),
+                )
+            return (
+                SplitRule(
+                    target_key=f"{stem}.experts.{int(eid_s)}.{proj}.{field}",
+                    shape=shape,
+                    kind="identity",
+                    schema=f"{schema_pfx}fp8_unfused",
+                ),
+            )
+
+        if canon.startswith(("visual.", "vision_model.")):
+            schema = "qwen4_visual"
+        elif ".mlp.switch_mlp." in canon and (canon.startswith("layers.") or is_mtp):
+            schema = f"{schema_pfx}mlx_switch_mlp"
+        else:
+            schema = f"{schema_pfx}common"
+        return (SplitRule(target_key=canon, shape=shape, kind="identity", schema=schema),)
+
+    return _hook
+
+
+def _gemma4_split_hook(
+    key: str,
+    shape: tuple[int, ...] | None,
+    _dtype: str | None,
+) -> tuple[SplitRule, ...]:
+    """Normalize Gemma-4 ``switch_mlp`` / ``gate_up_proj`` / ``q_proj`` checkpoint keys."""
+    canon = _strip_common_model_prefixes(key)
+
+    m_fused = _EXPERTS_FUSED_RE.match(canon)
+    if m_fused:
+        stem, proj, field_name = m_fused.group(1), m_fused.group(2), m_fused.group(3)
+        field = field_name or "weight"
+        if proj == "down_proj":
+            return (
+                SplitRule(
+                    target_key=f"{stem}.switch_mlp.down_proj.{field}",
+                    shape=shape,
+                    kind="identity",
+                    schema="gemma4_switch_mlp",
+                ),
+            )
+        half_shape, half = _half_split_shapes(key, shape, axis=1, required_ndim=3)
+        return (
+            SplitRule(
+                target_key=f"{stem}.switch_mlp.gate_proj.{field}",
+                shape=half_shape,
+                kind="slice_first_half" if half is None else "slice",
+                axis=1,
+                start=0 if half is not None else None,
+                stop=half,
+                schema="gemma4_switch_mlp",
+            ),
+            SplitRule(
+                target_key=f"{stem}.switch_mlp.up_proj.{field}",
+                shape=half_shape,
+                kind="slice_second_half" if half is None else "slice",
+                axis=1,
+                start=half,
+                stop=(2 * half) if half is not None else None,
+                schema="gemma4_switch_mlp",
+            ),
+        )
+
+    m_sw_gu = _SWITCH_FUSED_GU_RE.match(canon)
+    if m_sw_gu:
+        stem, field_name = m_sw_gu.group(1), m_sw_gu.group(2)
+        field = field_name or "weight"
+        half_shape, half = _half_split_shapes(key, shape, axis=1, required_ndim=3)
+        return (
+            SplitRule(
+                target_key=f"{stem}.switch_mlp.gate_proj.{field}",
+                shape=half_shape,
+                kind="slice_first_half" if half is None else "slice",
+                axis=1,
+                start=0 if half is not None else None,
+                stop=half,
+                schema="gemma4_switch_mlp",
+            ),
+            SplitRule(
+                target_key=f"{stem}.switch_mlp.up_proj.{field}",
+                shape=half_shape,
+                kind="slice_second_half" if half is None else "slice",
+                axis=1,
+                start=half,
+                stop=(2 * half) if half is not None else None,
+                schema="gemma4_switch_mlp",
+            ),
+        )
+
+    m_dense_gu = _DENSE_FUSED_GU_RE.match(canon)
+    if m_dense_gu:
+        stem, field_name = m_dense_gu.group(1), m_dense_gu.group(2)
+        field = field_name or "weight"
+        half_shape, half = _half_split_shapes(key, shape, axis=0)
+        return (
+            SplitRule(
+                target_key=f"{stem}.gate_proj.{field}",
+                shape=half_shape,
+                kind="slice_first_half" if half is None else "slice",
+                axis=0,
+                start=0 if half is not None else None,
+                stop=half,
+                schema="gemma4_dense_gate_up",
+            ),
+            SplitRule(
+                target_key=f"{stem}.up_proj.{field}",
+                shape=half_shape,
+                kind="slice_second_half" if half is None else "slice",
+                axis=0,
+                start=half,
+                stop=(2 * half) if half is not None else None,
+                schema="gemma4_dense_gate_up",
+            ),
+        )
+
+    m_unfused = _EXPERTS_UNFUSED_RE.match(canon)
+    if m_unfused:
+        stem, eid_s, proj, field_name = (
+            m_unfused.group(1),
+            m_unfused.group(2),
+            m_unfused.group(3),
+            m_unfused.group(4),
+        )
+        field = field_name or "weight"
+        return (
+            SplitRule(
+                target_key=f"{stem}.switch_mlp.{proj}.{field}",
+                shape=shape,
+                kind="expert_slice",
+                axis=0,
+                expert_index=int(eid_s),
+                schema="gemma4_experts_unfused",
+            ),
+        )
+
+    return (SplitRule(target_key=canon, shape=shape, kind="identity", schema="gemma4"),)
+
+
+_FAMILY_SPLIT_HOOKS: dict[str, FamilySplitHook] = {
+    "qwen3": make_qwen3_split_hook(head_dim=None),
+    "qwen4": make_qwen4_split_hook(stack_unfused_experts=True),
+    "gemma4": _gemma4_split_hook,
+}
+
+
+def register_family_split_hook(
+    family: str,
+    hook: FamilySplitHook,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """Register a model-family safetensors split/normalization hook by normalized name."""
+    if not isinstance(family, str) or not family.strip():
+        raise ValueError(f"family must be a non-empty string, got {family!r}")
+    if not callable(hook):
+        raise TypeError(f"hook must be callable, got {type(hook).__name__}")
+    key = family.strip().lower()
+    if key in _FAMILY_SPLIT_HOOKS and not overwrite:
+        raise ValueError(
+            f"Split hook for family {key!r} is already registered; pass overwrite=True to replace"
+        )
+    _FAMILY_SPLIT_HOOKS[key] = hook
+
+
+def default_family_split_hook(family: str) -> FamilySplitHook | None:
+    """Look up the registered split hook for ``family``, returning ``None`` if absent."""
+    if not isinstance(family, str) or not family.strip():
+        return None
+    return _FAMILY_SPLIT_HOOKS.get(family.strip().lower())
+
+
+def _is_mlx_obj(obj: Any) -> bool:
+    return type(obj).__module__.startswith("mlx.")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`json.loads` `object_pairs_hook` rejecting duplicate keys in headers/manifests."""
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"Duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _scan_safetensors_file_strict(path: Path) -> dict[str, TensorLocation]:
+    """Scan one `.safetensors` shard, rejecting malformed JSON, bounds, or overlapping ranges."""
+    if not path.is_file():
+        raise ValueError(f"Missing safetensors shard file: {path}")
+    file_size = int(path.stat().st_size)
+    if file_size < 8:
+        raise ValueError(f"Truncated safetensors file ({file_size} B): {path}")
+    try:
+        with path.open("rb") as fp:
+            raw_len = fp.read(8)
+            hdr_len = struct.unpack("<Q", raw_len)[0]
+            if hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+                raise ValueError(
+                    f"Malformed safetensors header length {hdr_len} exceeds "
+                    f"max {MAX_SAFETENSORS_HEADER_BYTES} B in {path}"
+                )
+            if hdr_len == 0 or (8 + hdr_len) > file_size:
+                raise ValueError(
+                    f"Malformed safetensors header length {hdr_len} for {file_size} B file {path}"
+                )
+            hdr_bytes = fp.read(hdr_len)
+            if len(hdr_bytes) != hdr_len:
+                raise ValueError(f"Truncated safetensors header in {path}")
+            hdr = json.loads(
+                hdr_bytes.decode("utf-8"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+    except (json.JSONDecodeError, UnicodeDecodeError, struct.error, OSError) as exc:
+        raise ValueError(f"Malformed safetensors header in {path}: {exc}") from exc
+    except ValueError:
+        raise
+
+    if not isinstance(hdr, dict):
+        raise ValueError(f"Malformed safetensors header in {path}: root must be a JSON object")
+    base = 8 + int(hdr_len)
+    payload_size = file_size - base
+    locations: dict[str, TensorLocation] = {}
+    intervals: list[tuple[int, int, str]] = []
+    zero_offsets: list[tuple[int, str]] = []
+    for k, info in hdr.items():
+        if k == "__metadata__":
+            if info is not None and not isinstance(info, Mapping):
+                raise ValueError(f"Malformed __metadata__ in {path}: must be a JSON object")
+            continue
+        if not isinstance(k, str) or not k or not isinstance(info, Mapping):
+            raise ValueError(f"Malformed tensor entry {k!r} in {path}")
+        for req in ("dtype", "shape", "data_offsets"):
+            if req not in info:
+                raise ValueError(f"Tensor entry {k!r} missing required field {req!r} in {path}")
+        dt = str(info["dtype"])
+        if dt not in SAFETENSORS_DTYPE_ITEMSIZE:
+            raise ValueError(f"Unsupported safetensors dtype {dt!r} for {k!r} in {path}")
+        raw_shape = info["shape"]
+        if not isinstance(raw_shape, list) or any(
+            isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in raw_shape
+        ):
+            raise ValueError(f"Malformed shape {raw_shape!r} for {k!r} in {path}")
+        shape = tuple(int(d) for d in raw_shape)
+        raw_off = info["data_offsets"]
+        if (
+            not isinstance(raw_off, list)
+            or len(raw_off) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in raw_off)
+        ):
+            raise ValueError(f"Malformed data_offsets {raw_off!r} for {k!r} in {path}")
+        b0, b1 = int(raw_off[0]), int(raw_off[1])
+        if b0 < 0 or b1 < b0 or b1 > payload_size:
+            raise ValueError(
+                f"Out-of-bounds data_offsets [{b0}, {b1}] (payload={payload_size}) for {k!r} in {path}"
+            )
+        expected = int(math.prod(shape)) * SAFETENSORS_DTYPE_ITEMSIZE[dt]
+        if (b1 - b0) != expected:
+            raise ValueError(f"Byte size mismatch for {k!r} in {path}: {b1 - b0} != {expected}")
+        if b1 > b0:
+            intervals.append((b0, b1, k))
+        else:
+            zero_offsets.append((b0, k))
+        locations[k] = TensorLocation(
+            shard=path,
+            key=k,
+            dtype=dt,
+            shape=shape,
+            data_start=base + b0,
+            data_end=base + b1,
+        )
+
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    for i in range(1, len(intervals)):
+        prev_b0, prev_b1, prev_k = intervals[i - 1]
+        cur_b0, cur_b1, cur_k = intervals[i]
+        if cur_b0 < prev_b1:
+            raise ValueError(
+                f"Overlapping data_offsets in {path}: {prev_k!r} [{prev_b0},{prev_b1}] "
+                f"vs {cur_k!r} [{cur_b0},{cur_b1}]"
+            )
+    if zero_offsets and intervals:
+        starts = [iv[0] for iv in intervals]
+        for zoff, zk in zero_offsets:
+            pos = bisect.bisect_right(starts, zoff) - 1
+            if pos >= 0:
+                eb0, eb1, ek = intervals[pos]
+                if eb0 < zoff < eb1:
+                    raise ValueError(
+                        f"Zero-length tensor {zk!r} offset [{zoff},{zoff}] lies strictly inside "
+                        f"{ek!r} [{eb0},{eb1}] in {path}"
+                    )
+    if not locations:
+        raise ValueError(f"Malformed safetensors shard {path}: contains zero tensors")
+    return locations
+
+
+def _load_bijection_sources(
+    source_tensors: Mapping[str, Any] | str | Path,
+) -> dict[str, tuple[tuple[int, ...] | None, str | None, Any]]:
+    """Normalize bijection sources to ``{key: (shape_or_None, dtype_or_None, payload_or_None)}``."""
+    if isinstance(source_tensors, (str, Path)):
+        p = Path(source_tensors)
+        if not p.exists():
+            raise ValueError(f"Source path does not exist: {p}")
+        if p.is_file():
+            if p.suffix == ".json":
+                try:
+                    raw_idx = json.loads(
+                        p.read_text(encoding="utf-8"),
+                        object_pairs_hook=_reject_duplicate_json_keys,
+                    )
+                except Exception as exc:
+                    raise ValueError(f"Malformed index JSON {p}: {exc}") from exc
+                if not isinstance(raw_idx, Mapping) or not isinstance(raw_idx.get("weight_map"), Mapping):
+                    raise ValueError(f"Malformed index JSON {p}: missing weight_map object")
+                wm = raw_idx["weight_map"]
+                if not wm:
+                    raise ValueError(f"Malformed index JSON {p}: empty weight_map")
+                out: dict[str, tuple[tuple[int, ...] | None, str | None, Any]] = {}
+                for k, sname in wm.items():
+                    if not isinstance(k, str) or not k:
+                        raise ValueError(f"Malformed tensor key {k!r} in {p}")
+                    _validate_rel_shard_name(str(sname))
+                    out[k] = (None, None, None)
+                return out
+            locs = _scan_safetensors_file_strict(p)
+            return {k: (loc.shape, loc.dtype, loc) for k, loc in locs.items()}
+        index_path = p / "model.safetensors.index.json"
+        if index_path.exists():
+            try:
+                raw_idx = json.loads(
+                    index_path.read_text(encoding="utf-8"),
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
+            except Exception as exc:
+                raise ValueError(f"Malformed index JSON {index_path}: {exc}") from exc
+            if not isinstance(raw_idx, Mapping) or not isinstance(raw_idx.get("weight_map"), Mapping):
+                raise ValueError(f"Malformed index JSON {index_path}: missing weight_map object")
+            wm = raw_idx["weight_map"]
+            if not wm:
+                raise ValueError(f"Malformed index JSON {index_path}: empty weight_map")
+            clean_wm: dict[str, str] = {}
+            shard_names: list[str] = []
+            seen_shards: set[str] = set()
+            for k, sname in wm.items():
+                if not isinstance(k, str) or not k or not isinstance(sname, str):
+                    raise ValueError(f"Malformed weight_map entry ({k!r}: {sname!r}) in {index_path}")
+                cs = _validate_rel_shard_name(sname)
+                clean_wm[k] = cs
+                if cs not in seen_shards:
+                    seen_shards.add(cs)
+                    shard_names.append(cs)
+            all_locs: dict[str, tuple[tuple[int, ...] | None, str | None, Any]] = {}
+            for sname in shard_names:
+                shard_locs = _scan_safetensors_file_strict(p / sname)
+                for k, loc in shard_locs.items():
+                    if k in all_locs:
+                        raise ValueError(f"Duplicate tensor key {k!r} across shards in {p}")
+                    if k not in clean_wm:
+                        raise ValueError(f"Unindexed tensor key {k!r} found in shard {sname!r}")
+                    if clean_wm[k] != sname:
+                        raise ValueError(
+                            f"Index weight_map mismatch for {k!r}: listed in {clean_wm[k]!r}, found in {sname!r}"
+                        )
+                    all_locs[k] = (loc.shape, loc.dtype, loc)
+            missing_indexed = sorted(set(clean_wm.keys()) - set(all_locs.keys()))
+            if missing_indexed:
+                raise ValueError(
+                    f"Index weight_map references tensors absent from shards: {missing_indexed[:10]}"
+                )
+            return all_locs
+        shard_files = sorted(p.glob("*.safetensors"))
+        if not shard_files:
+            raise ValueError(f"No .safetensors files found in {p}")
+        all_locs = {}
+        for sf in shard_files:
+            for k, loc in _scan_safetensors_file_strict(sf).items():
+                if k in all_locs:
+                    raise ValueError(f"Duplicate tensor key {k!r} across shards in {p}")
+                all_locs[k] = (loc.shape, loc.dtype, loc)
+        return all_locs
+
+    if not isinstance(source_tensors, Mapping):
+        raise TypeError(f"source_tensors must be a Mapping or path, got {type(source_tensors).__name__}")
+    if len(source_tensors) == 0:
+        raise ValueError("Malformed source_tensors: mapping is empty")
+    out = {}
+    for k, val in source_tensors.items():
+        if not isinstance(k, str) or not k:
+            raise ValueError(f"Malformed source tensor key: {k!r}")
+        if isinstance(val, TensorLocation):
+            out[k] = (tuple(int(d) for d in val.shape), val.dtype, val)
+        elif isinstance(val, RawTensor):
+            out[k] = (tuple(int(d) for d in val.shape), val.dtype, val)
+        elif isinstance(val, np.ndarray):
+            dt = _NP_TO_ST_DTYPE.get(val.dtype.newbyteorder("<"))
+            out[k] = (tuple(int(d) for d in val.shape), dt, val)
+        elif isinstance(val, Mapping):
+            raw_sh = val.get("shape")
+            sh = tuple(int(d) for d in raw_sh) if raw_sh is not None else None
+            dt = str(val["dtype"]) if val.get("dtype") is not None else None
+            out[k] = (sh, dt, None)
+        elif val is None:
+            out[k] = (None, None, None)
+        else:
+            raise ValueError(f"Unsupported source tensor value for {k!r}: {type(val).__name__}")
+    return out
+
+
+def _inspect_runtime_entry(
+    key: str,
+    val: Any,
+) -> tuple[tuple[int, ...] | None, str | None, Any, str | None]:
+    """Return ``(shape, dtype, tensor_obj_or_None, declared_sha256_or_None)`` for a runtime entry."""
+    if val is None:
+        return None, None, None, None
+    if isinstance(val, Mapping):
+        raw_sh = val.get("shape")
+        sh = tuple(int(d) for d in raw_sh) if raw_sh is not None else None
+        dt = str(val["dtype"]) if val.get("dtype") is not None else None
+        sha = str(val["sha256"]) if val.get("sha256") is not None else None
+        return sh, dt, None, sha
+    if hasattr(val, "weight") and not isinstance(val, (np.ndarray, RawTensor, TensorLocation)):
+        val = val.weight
+    if isinstance(val, TensorLocation):
+        return tuple(int(d) for d in val.shape), val.dtype, val, None
+    if isinstance(val, RawTensor):
+        return tuple(int(d) for d in val.shape), val.dtype, val, None
+    if isinstance(val, np.ndarray):
+        dt = _NP_TO_ST_DTYPE.get(val.dtype.newbyteorder("<"))
+        return tuple(int(d) for d in val.shape), dt, val, None
+    if _is_mlx_obj(val):
+        return tuple(int(d) for d in val.shape), None, val, None
+    raise ValueError(f"Unsupported runtime module value for {key!r}: {type(val).__name__}")
+
+
+def _read_exact(fp: Any, nbytes: int, context: str) -> bytes:
+    buf = fp.read(nbytes)
+    if len(buf) != nbytes:
+        raise ValueError(f"Truncated tensor payload for {context}: got {len(buf)} B != {nbytes} B")
+    return buf
+
+
+def _update_hash_from_file_range(
+    hasher: Any,
+    fp: Any,
+    offset: int,
+    nbytes: int,
+    context: str,
+    chunk_bytes: int = 4 * 1024 * 1024,
+) -> None:
+    fp.seek(offset)
+    rem = int(nbytes)
+    while rem > 0:
+        step = min(rem, chunk_bytes)
+        blk = _read_exact(fp, step, context)
+        hasher.update(blk)
+        rem -= step
+
+
+def _as_le_item_array(payload: RawTensor | np.ndarray, shape: tuple[int, ...]) -> tuple[np.ndarray, str | None]:
+    if isinstance(payload, RawTensor):
+        np_dt = np.dtype("<u2") if payload.dtype == "BF16" else SAFETENSORS_NP_DTYPES[payload.dtype]
+        arr = np.ascontiguousarray(payload.array.astype(np_dt, copy=False)).reshape(shape)
+        return arr, payload.dtype
+    le_dt = payload.dtype.newbyteorder("<") if payload.dtype.byteorder == ">" else payload.dtype
+    arr = np.ascontiguousarray(payload.astype(le_dt, copy=False)).reshape(shape)
+    return arr, _NP_TO_ST_DTYPE.get(arr.dtype.newbyteorder("<"))
+
+
+def _resolve_rule_slice(rule: SplitRule, shape: tuple[int, ...]) -> tuple[int, int, int]:
+    axis = rule.axis if rule.axis >= 0 else rule.axis + len(shape)
+    dim = shape[axis]
+    if rule.kind == "slice_first_half":
+        return axis, 0, dim // 2
+    if rule.kind == "slice_second_half":
+        return axis, dim // 2, dim
+    start = 0 if rule.start is None else int(rule.start)
+    stop = dim if rule.stop is None else int(rule.stop)
+    if start < 0 or stop < start or stop > dim:
+        raise ValueError(f"Slice [{start}:{stop}] out of bounds for axis {axis} dim {dim}")
+    return axis, start, stop
+
+
+def _update_hash_source_rule(
+    hasher: Any,
+    payload: TensorLocation | RawTensor | np.ndarray,
+    shape: tuple[int, ...],
+    rule: SplitRule,
+    fp_cache: dict[Path, Any],
+) -> None:
+    """Feed exact little-endian wire bytes of ``payload`` selected by ``rule`` into ``hasher``."""
+    if isinstance(payload, TensorLocation):
+        itemsize = SAFETENSORS_DTYPE_ITEMSIZE[payload.dtype]
+        fp = fp_cache.get(payload.shard)
+        if fp is None:
+            fp = payload.shard.open("rb")
+            fp_cache[payload.shard] = fp
+        if rule.kind in ("identity", "expert_slice"):
+            _update_hash_from_file_range(hasher, fp, payload.data_start, payload.nbytes, payload.key)
+            return
+        if rule.kind in ("slice", "slice_first_half", "slice_second_half"):
+            axis, start, stop = _resolve_rule_slice(rule, shape)
+            outer = int(math.prod(shape[:axis])) if axis > 0 else 1
+            inner_bytes = (int(math.prod(shape[axis + 1 :])) if axis + 1 < len(shape) else 1) * itemsize
+            stride_bytes = shape[axis] * inner_bytes
+            span_bytes = (stop - start) * inner_bytes
+            for o in range(outer):
+                off = payload.data_start + o * stride_bytes + start * inner_bytes
+                _update_hash_from_file_range(hasher, fp, off, span_bytes, payload.key)
+            return
+        if rule.kind in ("head_interleaved_query", "head_interleaved_gate"):
+            assert rule.head_dim is not None
+            hd = rule.head_dim
+            if shape[0] % (2 * hd) != 0:
+                raise ValueError(f"Shape {shape} not divisible by 2*head_dim={2 * hd}")
+            n_heads = shape[0] // (2 * hd)
+            row_bytes = (int(math.prod(shape[1:])) if len(shape) > 1 else 1) * itemsize
+            slab_bytes = hd * row_bytes
+            slot = 0 if rule.kind == "head_interleaved_query" else 1
+            for h_idx in range(n_heads):
+                off = payload.data_start + (2 * h_idx + slot) * slab_bytes
+                _update_hash_from_file_range(hasher, fp, off, slab_bytes, payload.key)
+            return
+        raise ValueError(f"Unsupported SplitRule.kind {rule.kind!r}")
+
+    arr, _ = _as_le_item_array(payload, shape)
+    if rule.kind in ("identity", "expert_slice"):
+        hasher.update(memoryview(arr))
+        return
+    if rule.kind in ("slice", "slice_first_half", "slice_second_half"):
+        axis, start, stop = _resolve_rule_slice(rule, shape)
+        idx = [slice(None)] * arr.ndim
+        idx[axis] = slice(start, stop)
+        sub = np.ascontiguousarray(arr[tuple(idx)])
+        hasher.update(memoryview(sub))
+        return
+    if rule.kind in ("head_interleaved_query", "head_interleaved_gate"):
+        assert rule.head_dim is not None
+        hd = rule.head_dim
+        if shape[0] % (2 * hd) != 0:
+            raise ValueError(f"Shape {shape} not divisible by 2*head_dim={2 * hd}")
+        n_heads = shape[0] // (2 * hd)
+        reshaped = arr.reshape((n_heads, 2, hd, *shape[1:]))
+        slot = 0 if rule.kind == "head_interleaved_query" else 1
+        sub = np.ascontiguousarray(reshaped[:, slot].reshape((n_heads * hd, *shape[1:])))
+        hasher.update(memoryview(sub))
+        return
+    raise ValueError(f"Unsupported SplitRule.kind {rule.kind!r}")
+
+
+def _hash_runtime_tensor(
+    obj: Any,
+    shape: tuple[int, ...] | None,
+    fp_cache: dict[Path, Any],
+) -> tuple[str, str | None]:
+    if isinstance(obj, TensorLocation):
+        h = hashlib.sha256()
+        fp = fp_cache.get(obj.shard)
+        if fp is None:
+            fp = obj.shard.open("rb")
+            fp_cache[obj.shard] = fp
+        _update_hash_from_file_range(h, fp, obj.data_start, obj.nbytes, obj.key)
+        return h.hexdigest(), obj.dtype
+    if isinstance(obj, (RawTensor, np.ndarray)):
+        eff_shape = shape if shape is not None else tuple(int(d) for d in obj.shape)
+        arr, dt = _as_le_item_array(obj, eff_shape)
+        return hashlib.sha256(memoryview(arr)).hexdigest(), dt
+    if _is_mlx_obj(obj):
+        dt, _sh, raw = mx_to_wire(obj)
+        return hashlib.sha256(raw).hexdigest(), dt
+    raise TypeError(f"Cannot hash runtime object of type {type(obj).__name__}")
+
+
+def _dtypes_compatible(src_dt: str | None, rt_dt: str | None) -> bool:
+    if src_dt is None or rt_dt is None or src_dt == rt_dt:
+        return True
+    # NumPy has no native BF16/FP8 dtype; callers represent raw wire bit-patterns as U16/U8.
+    pair = {src_dt, rt_dt}
+    return pair in ({"BF16", "U16"}, {"F8_E4M3", "U8"}, {"F8_E5M2", "U8"})
+
+
+def _extract_trunk_layer_index(canon_key: str) -> int | None:
+    if canon_key.startswith(("mtp.", "visual.", "vision_tower.", "vision_model.")):
+        return None
+    m = _LAYER_INDEX_RE.match(canon_key)
+    return int(m.group(1)) if m else None
+
+
+def _extract_mtp_layer_index(canon_key: str) -> int | None:
+    m = _MTP_LAYER_INDEX_RE.match(canon_key)
+    return int(m.group(1)) if m else None
+
+
+def verify_safetensors_module_bijection(
+    source_tensors: Mapping[str, TensorLocation | RawTensor | np.ndarray] | str | Path,
+    runtime_modules: Mapping[str, Any],
+    *,
+    family: str | None = None,
+    split_hook: FamilySplitHook | None = None,
+    expected_layers: int | None = None,
+    excluded_keys: Sequence[str] = (),
+    verify_hashes: bool = True,
+) -> dict[str, Any]:
+    """Verify exact 100% safetensors-to-runtime-module bijection with optional SHA-256 check.
+
+    Rejects malformed manifests, missing/unexpected layers (when ``expected_layers`` is set),
+    duplicate runtime targets, sparse/non-contiguous unfused expert stacks, silent uncovered
+    source tensors, silent uncovered runtime modules, shape mismatches, and byte/SHA-256
+    mismatches by raising ``ValueError`` with explicit sorted diff lists.
+    """
+    if isinstance(excluded_keys, (str, bytes, bytearray)):
+        raise TypeError("excluded_keys must be a sequence of strings, not a bare string/bytes")
+    if not isinstance(runtime_modules, Mapping):
+        raise TypeError(f"runtime_modules must be a Mapping, got {type(runtime_modules).__name__}")
+    for rk in runtime_modules:
+        if not isinstance(rk, str) or not rk:
+            raise ValueError(f"Malformed runtime module key: {rk!r}")
+    if expected_layers is not None:
+        if isinstance(expected_layers, bool) or not isinstance(expected_layers, int) or expected_layers < 0:
+            raise ValueError(f"expected_layers must be a non-negative int, got {expected_layers!r}")
+
+    hook: FamilySplitHook
+    if split_hook is not None:
+        if not callable(split_hook):
+            raise TypeError(f"split_hook must be callable, got {type(split_hook).__name__}")
+        hook = split_hook
+    elif family is not None:
+        resolved = default_family_split_hook(family)
+        if resolved is None:
+            raise ValueError(
+                f"Unknown model family {family!r}; registered families: {sorted(_FAMILY_SPLIT_HOOKS)}"
+            )
+        hook = resolved
+    else:
+        hook = lambda k, sh, _dt: (SplitRule(target_key=k, shape=sh, kind="identity"),)
+
+    sources = _load_bijection_sources(source_tensors)
+    excluded_set = {str(k) for k in excluded_keys}
+    excluded_matched: list[str] = []
+    active_keys: list[str] = []
+
+    single_targets: dict[str, tuple[str, tuple[int, ...] | None, str | None, Any, SplitRule]] = {}
+    expert_groups: dict[
+        str, dict[int, tuple[str, tuple[int, ...] | None, str | None, Any, SplitRule]]
+    ] = {}
+    duplicate_targets: list[str] = []
+    schemas_seen: set[str] = set()
+    n_splits = 0
+
+    for sk in sorted(sources.keys()):
+        if sk in excluded_set:
+            excluded_matched.append(sk)
+            continue
+        active_keys.append(sk)
+        src_shape, src_dtype, src_payload = sources[sk]
+        rules = hook(sk, src_shape, src_dtype)
+        if rules is None:
+            rules = (SplitRule(target_key=sk, shape=src_shape, kind="identity"),)
+        rule_list = list(rules)
+        if not rule_list:
+            raise ValueError(
+                f"Split hook silently dropped source tensor {sk!r}; pass excluded_keys instead"
+            )
+        if len(rule_list) > 1:
+            n_splits += 1
+        for rule in rule_list:
+            if not isinstance(rule, SplitRule):
+                raise TypeError(f"Split hook must yield SplitRule objects, got {type(rule).__name__}")
+            if rule.schema:
+                schemas_seen.add(rule.schema)
+            tk = rule.target_key
+            if rule.kind == "expert_slice":
+                assert rule.expert_index is not None
+                if tk in single_targets:
+                    duplicate_targets.append(f"{tk} (conflicts with {single_targets[tk][0]})")
+                    continue
+                grp = expert_groups.setdefault(tk, {})
+                if rule.expert_index in grp:
+                    duplicate_targets.append(
+                        f"{tk}[expert={rule.expert_index}] ({grp[rule.expert_index][0]} vs {sk})"
+                    )
+                    continue
+                grp[rule.expert_index] = (sk, src_shape, src_dtype, src_payload, rule)
+            else:
+                if tk in single_targets:
+                    duplicate_targets.append(f"{tk} ({single_targets[tk][0]} vs {sk})")
+                    continue
+                if tk in expert_groups:
+                    duplicate_targets.append(f"{tk} (conflicts with unfused expert stack)")
+                    continue
+                single_targets[tk] = (sk, src_shape, src_dtype, src_payload, rule)
+
+    mapped_target_keys = set(single_targets.keys()) | set(expert_groups.keys())
+    runtime_keys = set(runtime_modules.keys())
+
+    uncovered_source = sorted(mapped_target_keys - runtime_keys)
+    uncovered_runtime = sorted(runtime_keys - mapped_target_keys)
+    sparse_experts: list[str] = []
+    shape_mismatches: list[str] = []
+    hash_mismatches: list[str] = []
+    dtype_mismatches: list[str] = []
+
+    observed_layers: set[int] = set()
+    observed_mtp_layers: set[int] = set()
+    for tk in mapped_target_keys:
+        li = _extract_trunk_layer_index(tk)
+        if li is not None:
+            observed_layers.add(li)
+        else:
+            mi = _extract_mtp_layer_index(tk)
+            if mi is not None:
+                observed_mtp_layers.add(mi)
+    missing_layers: list[int] = []
+    unexpected_layers: list[int] = []
+    if expected_layers is not None:
+        exp_set = set(range(expected_layers))
+        missing_layers = sorted(exp_set - observed_layers)
+        unexpected_layers = sorted(observed_layers - exp_set)
+
+    mappings: dict[str, dict[str, Any]] = {}
+    fp_cache: dict[Path, Any] = {}
+    try:
+        # Validate single-source (1:1 and 1:K split) targets.
+        for tk in sorted(single_targets.keys()):
+            if tk not in runtime_modules:
+                continue
+            sk, src_shape, src_dtype, src_payload, rule = single_targets[tk]
+            rt_shape, rt_dtype, rt_obj, rt_decl_sha = _inspect_runtime_entry(tk, runtime_modules[tk])
+            exp_shape = rule.shape if rule.shape is not None else src_shape
+            if exp_shape is not None and rt_shape is not None and exp_shape != rt_shape:
+                shape_mismatches.append(f"{tk}: expected {exp_shape} from {sk}, got {rt_shape}")
+                continue
+            if not _dtypes_compatible(src_dtype, rt_dtype):
+                dtype_mismatches.append(f"{tk}: source {src_dtype} != runtime {rt_dtype}")
+                continue
+            verified_sha: str | None = None
+            if verify_hashes:
+                if src_payload is None or src_shape is None:
+                    hash_mismatches.append(f"{tk}: source {sk} has no payload bytes for verify_hashes=True")
+                    continue
+                if rt_obj is None and rt_decl_sha is None:
+                    hash_mismatches.append(f"{tk}: runtime module has no payload/sha256 for verify_hashes=True")
+                    continue
+                h_src = hashlib.sha256()
+                _update_hash_source_rule(h_src, src_payload, src_shape, rule, fp_cache)
+                src_sha = h_src.hexdigest()
+                if rt_obj is not None:
+                    rt_sha, resolved_rt_dt = _hash_runtime_tensor(rt_obj, rt_shape, fp_cache)
+                    eff_rt_dt = rt_dtype or resolved_rt_dt
+                else:
+                    assert rt_decl_sha is not None
+                    rt_sha = rt_decl_sha
+                    eff_rt_dt = rt_dtype
+                if not _dtypes_compatible(src_dtype, eff_rt_dt):
+                    dtype_mismatches.append(f"{tk}: source {src_dtype} != runtime {eff_rt_dt}")
+                elif src_sha != rt_sha:
+                    hash_mismatches.append(f"{tk}: source {src_sha[:16]} != runtime {rt_sha[:16]}")
+                else:
+                    verified_sha = src_sha
+            mappings[tk] = {
+                "source_keys": [sk],
+                "kind": rule.kind,
+                "schema": rule.schema,
+                "shape": list(exp_shape) if exp_shape is not None else None,
+                "sha256": verified_sha,
+            }
+
+        # Validate stacked unfused expert groups (E -> 1, contiguous 0..E-1).
+        for tk in sorted(expert_groups.keys()):
+            grp = expert_groups[tk]
+            eids = sorted(grp.keys())
+            n_exp = len(eids)
+            if eids != list(range(n_exp)):
+                max_e = eids[-1]
+                eid_set = set(eids)
+                missing_e: list[int] = []
+                for cand in range(max_e + 1):
+                    if cand not in eid_set:
+                        missing_e.append(cand)
+                        if len(missing_e) == 8:
+                            break
+                sparse_experts.append(
+                    f"{tk}: non-contiguous expert IDs (got {n_exp} IDs in [{eids[0]}..{max_e}], missing {missing_e})"
+                )
+                continue
+            if tk not in runtime_modules:
+                continue
+            rt_shape, rt_dtype, rt_obj, rt_decl_sha = _inspect_runtime_entry(tk, runtime_modules[tk])
+            first_shape = grp[0][1]
+            first_dtype = grp[0][2]
+            inconsistent = False
+            for e in eids[1:]:
+                if grp[e][1] != first_shape or grp[e][2] != first_dtype:
+                    shape_mismatches.append(
+                        f"{tk}: expert {e} ({grp[e][2]} {grp[e][1]}) != expert 0 ({first_dtype} {first_shape})"
+                    )
+                    inconsistent = True
+                    break
+            if inconsistent:
+                continue
+            exp_shape = (n_exp, *first_shape) if first_shape is not None else None
+            if exp_shape is not None and rt_shape is not None and exp_shape != rt_shape:
+                shape_mismatches.append(f"{tk}: expected stacked {exp_shape}, got {rt_shape}")
+                continue
+            if exp_shape is None and rt_shape is not None and len(rt_shape) >= 1 and rt_shape[0] != n_exp:
+                shape_mismatches.append(f"{tk}: expected {n_exp} experts, runtime leading dim {rt_shape[0]}")
+                continue
+            if not _dtypes_compatible(first_dtype, rt_dtype):
+                dtype_mismatches.append(f"{tk}: source {first_dtype} != runtime {rt_dtype}")
+                continue
+            verified_sha = None
+            if verify_hashes:
+                if any(grp[e][3] is None or grp[e][1] is None for e in eids):
+                    hash_mismatches.append(f"{tk}: unfused experts lack payload bytes for verify_hashes=True")
+                    continue
+                if rt_obj is None and rt_decl_sha is None:
+                    hash_mismatches.append(f"{tk}: runtime module lacks payload/sha256 for verify_hashes=True")
+                    continue
+                h_src = hashlib.sha256()
+                for e in eids:
+                    _sk, s_sh, _s_dt, s_pl, s_rule = grp[e]
+                    assert s_sh is not None
+                    _update_hash_source_rule(h_src, s_pl, s_sh, s_rule, fp_cache)
+                src_sha = h_src.hexdigest()
+                if rt_obj is not None:
+                    rt_sha, resolved_rt_dt = _hash_runtime_tensor(rt_obj, rt_shape, fp_cache)
+                    eff_rt_dt = rt_dtype or resolved_rt_dt
+                else:
+                    assert rt_decl_sha is not None
+                    rt_sha = rt_decl_sha
+                    eff_rt_dt = rt_dtype
+                if not _dtypes_compatible(first_dtype, eff_rt_dt):
+                    dtype_mismatches.append(f"{tk}: source {first_dtype} != runtime {eff_rt_dt}")
+                elif src_sha != rt_sha:
+                    hash_mismatches.append(f"{tk}: stacked source {src_sha[:16]} != runtime {rt_sha[:16]}")
+                else:
+                    verified_sha = src_sha
+            mappings[tk] = {
+                "source_keys": [grp[e][0] for e in eids],
+                "kind": "expert_stack",
+                "num_experts": n_exp,
+                "schema": grp[0][4].schema,
+                "shape": list(exp_shape) if exp_shape is not None else None,
+                "sha256": verified_sha,
+            }
+    finally:
+        for fp in fp_cache.values():
+            try:
+                fp.close()
+            except OSError:
+                pass
+
+    errors: list[str] = []
+    if duplicate_targets:
+        errors.append(f"duplicate_targets={sorted(duplicate_targets)}")
+    if sparse_experts:
+        errors.append(f"sparse_expert_targets={sorted(sparse_experts)}")
+    if missing_layers:
+        errors.append(f"missing_layers={missing_layers}")
+    if unexpected_layers:
+        errors.append(f"unexpected_layers={unexpected_layers}")
+    if uncovered_source:
+        errors.append(f"uncovered_source_targets={uncovered_source}")
+    if uncovered_runtime:
+        errors.append(f"uncovered_runtime_modules={uncovered_runtime}")
+    if shape_mismatches:
+        errors.append(f"shape_mismatches={sorted(shape_mismatches)}")
+    if dtype_mismatches:
+        errors.append(f"dtype_mismatches={sorted(dtype_mismatches)}")
+    if hash_mismatches:
+        errors.append(f"hash_mismatches={sorted(hash_mismatches)}")
+    if errors:
+        raise ValueError("Safetensors-to-module bijection failed: " + "; ".join(errors))
+
+    return {
+        "ok": True,
+        "family": family,
+        "verify_hashes": bool(verify_hashes),
+        "n_source_tensors": len(sources),
+        "n_active_source_tensors": len(active_keys),
+        "n_excluded_source_tensors": len(excluded_matched),
+        "n_runtime_modules": len(runtime_modules),
+        "n_mappings": len(mappings),
+        "n_splits": n_splits,
+        "n_expert_stacks": len(expert_groups),
+        "observed_layers": sorted(observed_layers),
+        "observed_mtp_layers": sorted(observed_mtp_layers),
+        "expected_layers": expected_layers,
+        "schemas_seen": sorted(schemas_seen),
+        "excluded_source_keys": sorted(excluded_matched),
+        "unused_excluded_keys": sorted(excluded_set - set(excluded_matched)),
+        "mappings": mappings,
+    }
+
+
+def _probe_output_to_f64(out: Any) -> np.ndarray:
+    if _is_mlx_obj(out):
+        import mlx.core as mx
+
+        arr = out.astype(mx.float32) if out.dtype == mx.bfloat16 else out  # guard: allow-fp32
+        mx.eval(arr)  # guard: allow-eval
+        return np.array(arr, dtype=np.float64, copy=True)
+    return np.array(out, dtype=np.float64, copy=True)
+
+
+def _is_mmap_backed(arr: np.ndarray) -> bool:
+    """Return True if ``arr`` or any ancestor in its ``.base``/``.obj`` chain is mmap-backed."""
+    seen: set[int] = set()
+    cur: Any = arr
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (np.memmap, mmap.mmap)):
+            return True
+        nxt = getattr(cur, "base", None)
+        cur = nxt if nxt is not None else getattr(cur, "obj", None)
+    return False
+
+
+def _snapshot_and_zero_target(
+    name: str,
+    modules: Mapping[str, Any],
+) -> tuple[str, Callable[[], str]]:
+    """Save original bytes, zero ``modules[name]`` in place (or via rebind), return ``(sha_before, restore_fn)``."""
+    target = modules[name]
+    has_weight_attr = hasattr(target, "weight") and not isinstance(target, (np.ndarray, RawTensor))
+    weight_obj = target.weight if has_weight_attr else target
+
+    if isinstance(weight_obj, np.ndarray):
+        orig_bytes = np.ascontiguousarray(weight_obj).tobytes(order="C")
+        sha_before = hashlib.sha256(orig_bytes).hexdigest()
+        dt = weight_obj.dtype
+        sh = weight_obj.shape
+        if weight_obj.flags.writeable and not _is_mmap_backed(weight_obj):
+            weight_obj.fill(0)
+
+            def _restore_np_inplace() -> str:
+                restored = np.frombuffer(orig_bytes, dtype=dt).reshape(sh)
+                cur = target.weight if has_weight_attr else modules[name]
+                cur[...] = restored
+                return hashlib.sha256(np.ascontiguousarray(cur).tobytes(order="C")).hexdigest()
+
+            return sha_before, _restore_np_inplace
+        if has_weight_attr:
+            orig_ref = weight_obj
+            target.weight = np.zeros(sh, dtype=dt)
+
+            def _restore_np_attr() -> str:
+                target.weight = orig_ref
+                return hashlib.sha256(np.ascontiguousarray(target.weight).tobytes(order="C")).hexdigest()
+
+            return sha_before, _restore_np_attr
+        if isinstance(modules, MutableMapping):
+            orig_ref = weight_obj
+            modules[name] = np.zeros(sh, dtype=dt)
+
+            def _restore_np_map() -> str:
+                modules[name] = orig_ref
+                return hashlib.sha256(np.ascontiguousarray(modules[name]).tobytes(order="C")).hexdigest()
+
+            return sha_before, _restore_np_map
+        raise TypeError(
+            f"Read-only or mmap-backed ndarray target {name!r} inside immutable mapping cannot be zeroed"
+        )
+
+    if isinstance(weight_obj, RawTensor):
+        orig_arr = weight_obj.array
+        orig_bytes = weight_obj.to_bytes()
+        sha_before = hashlib.sha256(orig_bytes).hexdigest()
+        # Swap with a fresh RAM zero array so mmap-backed or read-only backing storage,
+        # writeable flag, dtype, and exact raw bytes are never mutated in place.
+        weight_obj.array = np.zeros(orig_arr.shape, dtype=orig_arr.dtype)
+
+        def _restore_rt() -> str:
+            weight_obj.array = orig_arr
+            return hashlib.sha256(weight_obj.to_bytes()).hexdigest()
+
+        return sha_before, _restore_rt
+
+    if _is_mlx_obj(weight_obj):
+        import mlx.core as mx
+
+        _dt_s, _sh, orig_bytes = mx_to_wire(weight_obj)
+        sha_before = hashlib.sha256(orig_bytes).hexdigest()
+        orig_mx = weight_obj
+        zeros_mx = mx.zeros(weight_obj.shape, dtype=weight_obj.dtype)
+        mx.eval(zeros_mx)  # guard: allow-eval
+        if has_weight_attr:
+            target.weight = zeros_mx
+
+            def _restore_mx_attr() -> str:
+                target.weight = orig_mx
+                mx.eval(target.weight)  # guard: allow-eval
+                _, _, after_bytes = mx_to_wire(target.weight)
+                mx.clear_cache()
+                return hashlib.sha256(after_bytes).hexdigest()
+
+            return sha_before, _restore_mx_attr
+        if isinstance(modules, MutableMapping):
+            modules[name] = zeros_mx
+
+            def _restore_mx_map() -> str:
+                modules[name] = orig_mx
+                mx.eval(modules[name])  # guard: allow-eval
+                _, _, after_bytes = mx_to_wire(modules[name])
+                mx.clear_cache()
+                return hashlib.sha256(after_bytes).hexdigest()
+
+            return sha_before, _restore_mx_map
+        raise TypeError(f"Immutable mx.array target {name!r} inside immutable mapping cannot be zeroed")
+
+    raise TypeError(f"Unsupported zero-probe target {name!r}: {type(target).__name__}")
+
+
+def run_reversible_zero_probe(
+    forward_fn: Callable[[], np.ndarray],
+    modules: Mapping[str, Any],
+    *,
+    target_names: Sequence[str] | None = None,
+    check_swap: bool = True,
+) -> dict[str, Any]:
+    """Zero each target module in turn, measure output delta, and restore exact weight bytes.
+
+    Supports ``np.ndarray``, ``RawTensor``, ``mx.array`` (lazy import), and module objects
+    exposing a ``.weight`` attribute. Always restores inside ``finally:`` and raises
+    ``RuntimeError`` if ``sha256_after != sha256_before``. Checks ``swap_delta_mib <= 0``
+    via lazy ``fast_shared.bench.read_host_swap_used_mib`` when ``check_swap=True``.
+    """
+    if target_names is not None:
+        if isinstance(target_names, (str, bytes, bytearray)):
+            raise TypeError("target_names must be a sequence of strings, not a bare string/bytes")
+        targets = [str(t) for t in target_names]
+        unknown = [t for t in targets if t not in modules]
+        if unknown:
+            raise ValueError(f"Unknown zero-probe target module(s): {sorted(unknown)}")
+    else:
+        targets = sorted(modules.keys())
+
+    swap_before: float | None = None
+    if check_swap:
+        from .bench import read_host_swap_used_mib
+
+        swap_before = float(read_host_swap_used_mib())
+
+    base_out = _probe_output_to_f64(forward_fn())
+    results: list[dict[str, Any]] = []
+    for name in targets:
+        sha_before, restore_fn = _snapshot_and_zero_target(name, modules)
+        probe_out: np.ndarray | None = None
+        fwd_exc: BaseException | None = None
+        try:
+            probe_out = _probe_output_to_f64(forward_fn())
+        except BaseException as exc:  # noqa: BLE001
+            fwd_exc = exc
+            raise
+        finally:
+            sha_after = restore_fn()
+            if sha_after != sha_before:
+                err = RuntimeError(
+                    f"Reversible zero-probe restore mismatch for {name!r}: "
+                    f"sha256_after={sha_after} != sha256_before={sha_before}"
+                )
+                if fwd_exc is not None:
+                    raise err from fwd_exc
+                raise err
+
+        assert probe_out is not None
+        if probe_out.shape != base_out.shape:
+            raise ValueError(
+                f"Zero-probe forward_fn changed output shape for {name!r}: "
+                f"{probe_out.shape} != {base_out.shape}"
+            )
+        with np.errstate(invalid="ignore"):
+            diff = np.abs(probe_out - base_out)
+        both_nan = np.isnan(probe_out) & np.isnan(base_out)
+        changed_mask = (probe_out != base_out) & (~both_nan)
+        n_changed = int(np.count_nonzero(changed_mask))
+        if n_changed == 0:
+            max_abs_delta = 0.0
+            mean_abs_delta = 0.0
+        else:
+            changed_diff = diff[changed_mask]
+            max_abs_delta = float(np.max(changed_diff)) if not np.any(np.isnan(changed_diff)) else float("nan")
+            mean_abs_delta = float(np.mean(np.where(changed_mask, diff, 0.0)))
+        results.append(
+            {
+                "name": name,
+                "sha256_before": sha_before,
+                "sha256_after": sha_after,
+                "restored": True,
+                "n_output_elements": int(base_out.size),
+                "n_changed": n_changed,
+                "changed": bool(n_changed > 0),
+                "max_abs_delta": max_abs_delta,
+                "mean_abs_delta": mean_abs_delta,
+            }
+        )
+
+    swap_after: float | None = None
+    swap_delta_mib = 0.0
+    swap_ok = True
+    if check_swap:
+        from .bench import read_host_swap_used_mib
+
+        swap_after = float(read_host_swap_used_mib())
+        assert swap_before is not None
+        swap_delta_mib = float(swap_after - swap_before)
+        swap_ok = bool(swap_delta_mib <= 0.0)
+        if not swap_ok:
+            warnings.warn(
+                f"Reversible zero-probe observed host swap growth: "
+                f"swap_delta_mib={swap_delta_mib:+.2f} MiB "
+                f"({swap_before:.2f} -> {swap_after:.2f} MiB).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    changed_targets = [r["name"] for r in results if r["changed"]]
+    unchanged_targets = [r["name"] for r in results if not r["changed"]]
+    return {
+        "ok": bool(swap_ok if check_swap else True),
+        "n_targets": len(results),
+        "all_restored": True,
+        "all_changed": len(unchanged_targets) == 0,
+        "changed_targets": changed_targets,
+        "unchanged_targets": unchanged_targets,
+        "check_swap": bool(check_swap),
+        "swap_before_mib": swap_before,
+        "swap_after_mib": swap_after,
+        "swap_delta_mib": swap_delta_mib,
+        "swap_ok": swap_ok,
+        "results": results,
+    }
+
+
+def _bf16_mag_u16_to_float(mag_u16: int) -> float:
+    return float(struct.unpack("<f", struct.pack("<I", (int(mag_u16) & 0xFFFF) << 16))[0])
+
+
+def stream_bf16_max_abs(
+    source: TensorLocation | str | Path,
+    *,
+    key: str | None = None,
+    chunk_bytes: int = DEFAULT_BF16_SCAN_CHUNK_BYTES,
+) -> dict[str, Any]:
+    """Stream exact ``0.0``-ULP ``max(|W|)`` of a ``BF16`` tensor with ``<= 16 MiB`` buffer.
+
+    Reads directly from disk into a single reusable ``bytearray`` (rounded down to an even
+    number of bytes and clamped to ``MAX_BF16_SCAN_CHUNK_BYTES = 4 MiB``) and uses IEEE-754
+    BF16 unsigned magnitude ordering ``mag = u16 & 0x7FFF`` in-place without allocating any
+    full FP32 tensor or retaining multiple boolean masks.
+    """
+    if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes < 2:
+        raise ValueError(f"chunk_bytes must be an int >= 2, got {chunk_bytes!r}")
+    eff_chunk = min((chunk_bytes // 2) * 2, MAX_BF16_SCAN_CHUNK_BYTES)
+
+    if isinstance(source, TensorLocation):
+        if key is not None and key != source.key:
+            raise ValueError(f"key {key!r} does not match TensorLocation.key {source.key!r}")
+        loc = source
+    else:
+        p = Path(source)
+        if p.is_file() and p.suffix == ".json":
+            raise ValueError(f"stream_bf16_max_abs requires a .safetensors file or checkpoint dir, got {p}")
+        raw_sources = _load_bijection_sources(p)
+        locs = {k: payload for k, (_sh, _dt, payload) in raw_sources.items() if isinstance(payload, TensorLocation)}
+        if key is None:
+            if len(locs) != 1:
+                raise ValueError(f"key is required when {p} contains {len(locs)} tensors")
+            loc = next(iter(locs.values()))
+        else:
+            if key not in locs:
+                raise ValueError(f"Tensor key {key!r} not found in {p}")
+            loc = locs[key]
+
+    if loc.dtype != "BF16":
+        raise ValueError(f"stream_bf16_max_abs requires dtype 'BF16', got {loc.dtype!r} for {loc.key!r}")
+    if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in loc.shape):
+        raise ValueError(f"Invalid BF16 tensor shape {loc.shape!r} for {loc.key!r}")
+    total_bytes = int(loc.nbytes)
+    expected_bytes = int(math.prod(loc.shape)) * SAFETENSORS_DTYPE_ITEMSIZE["BF16"]
+    if loc.data_start < 0 or loc.data_end < loc.data_start or total_bytes != expected_bytes or (total_bytes % 2) != 0:
+        raise ValueError(
+            f"Invalid BF16 tensor span [{loc.data_start}, {loc.data_end}] "
+            f"(nbytes={total_bytes}, expected={expected_bytes}) for {loc.key!r}"
+        )
+    if not loc.shard.is_file():
+        raise ValueError(f"Missing safetensors shard file: {loc.shard}")
+    if loc.data_end > int(loc.shard.stat().st_size):
+        raise ValueError(
+            f"Truncated BF16 payload for {loc.key!r} in {loc.shard}: "
+            f"data_end={loc.data_end} > file_size={loc.shard.stat().st_size}"
+        )
+
+    n_elements = total_bytes // 2
+    if n_elements == 0:
+        return {
+            "max_abs": 0.0,
+            "max_abs_u16": 0,
+            "max_finite_abs": 0.0,
+            "n_elements": 0,
+            "n_nan": 0,
+            "n_inf": 0,
+            "has_nan": False,
+            "has_inf": False,
+        }
+
+    scratch = bytearray(min(eff_chunk, total_bytes))
+    mv = memoryview(scratch)
+    max_finite_u16 = 0
+    max_nan_u16 = 0
+    n_nan = 0
+    n_inf = 0
+    rem = total_bytes
+
+    with loc.shard.open("rb") as fp:
+        fp.seek(loc.data_start)
+        while rem > 0:
+            want = min(rem, len(scratch))
+            got = 0
+            while got < want:
+                nread = fp.readinto(mv[got:want])
+                if not nread:
+                    raise ValueError(
+                        f"Truncated BF16 payload for {loc.key!r} in {loc.shard} "
+                        f"({total_bytes - rem + got}/{total_bytes} B read)"
+                    )
+                got += nread
+            rem -= want
+
+            u16 = np.frombuffer(mv[:want], dtype=np.dtype("<u2"))
+            # In-place magnitude clear on private scratch buffer (0 B extra allocation).
+            u16 &= np.uint16(0x7FFF)
+            chunk_max = int(u16.max())
+            if chunk_max <= 0x7F7F:
+                if chunk_max > max_finite_u16:
+                    max_finite_u16 = chunk_max
+            else:
+                if chunk_max > 0x7F80:
+                    if chunk_max > max_nan_u16:
+                        max_nan_u16 = chunk_max
+                    n_nan += int(np.count_nonzero(u16 > np.uint16(0x7F80)))
+                n_inf += int(np.count_nonzero(u16 == np.uint16(0x7F80)))
+                # Zero non-finite lanes in place so no filtered value copy is allocated.
+                u16[u16 >= np.uint16(0x7F80)] = 0
+                cf_max = int(u16.max())
+                if cf_max > max_finite_u16:
+                    max_finite_u16 = cf_max
+
+    max_finite_abs = _bf16_mag_u16_to_float(max_finite_u16)
+    if n_nan > 0:
+        max_abs = float("nan")
+        max_abs_u16 = max_nan_u16
+    elif n_inf > 0:
+        max_abs = float("inf")
+        max_abs_u16 = 0x7F80
+    else:
+        max_abs = max_finite_abs
+        max_abs_u16 = max_finite_u16
+
+    return {
+        "max_abs": max_abs,
+        "max_abs_u16": int(max_abs_u16),
+        "max_finite_abs": max_finite_abs,
+        "n_elements": int(n_elements),
+        "n_nan": int(n_nan),
+        "n_inf": int(n_inf),
+        "has_nan": bool(n_nan > 0),
+        "has_inf": bool(n_inf > 0),
+    }
+
+
 __all__ = [
+    "DEFAULT_BF16_SCAN_CHUNK_BYTES",
     "DEFAULT_HTTP_CHUNK_BYTES",
     "DEFAULT_HTTP_TIMEOUT_SEC",
     "DEFAULT_HTTP_USER_AGENT",
     "DEFAULT_MAX_SHARD_BYTES",
     "DirectHttpShardStreamer",
+    "FamilySplitHook",
+    "MAX_BF16_SCAN_CHUNK_BYTES",
+    "MAX_SAFETENSORS_HEADER_BYTES",
     "PACK_MANIFEST_FILENAME",
     "PACK_MANIFEST_SCHEMA_VERSION",
     "PackManifest",
@@ -1242,26 +2833,34 @@ __all__ = [
     "SAFETENSORS_DTYPE_ITEMSIZE",
     "SAFETENSORS_FLOAT_DTYPES",
     "SAFETENSORS_NP_DTYPES",
+    "SplitRule",
     "StreamingSafetensorsWriter",
     "TensorLocation",
     "array_to_raw_tensor",
     "bf16_u16_to_f32",
     "compute_file_sha256",
+    "default_family_split_hook",
     "f32_to_bf16_u16",
     "inspect_safetensors_headers",
     "list_shard_names",
     "load_and_validate_pack_manifest_for_resume",
     "load_safetensors_dir",
     "load_safetensors_file",
+    "make_qwen3_split_hook",
+    "make_qwen4_split_hook",
     "mx_to_wire",
     "np_f32_to_bf16_bytes",
     "read_raw_tensor_bytes",
     "read_safetensors_header",
     "read_tensor_mx",
     "read_tensor_np",
+    "register_family_split_hook",
+    "run_reversible_zero_probe",
     "save_pack_manifest_atomic",
     "scan_checkpoint_tensors",
     "scan_safetensors_file",
+    "stream_bf16_max_abs",
+    "verify_safetensors_module_bijection",
     "verify_shard_record",
     "write_safetensors_dir",
     "write_safetensors_file",

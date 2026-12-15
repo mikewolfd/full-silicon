@@ -15,8 +15,8 @@ Standalone persistence module for bit-planed fused-g64 ``L_5`` weights (``R=3/4/
      peak unified memory stays flat.
   3. Zero-byte safetensors header discovery (`inspect_l5_safetensor_header_keys`,
      `discover_l5_layer_projections`) and direct zero-spike loaders (`load_l5_layer_tensors`,
-     `load_l5_linear`, `load_l5_switch_glu_adapter`, `install_l5_adapters_from_dir`,
-     `build_l5_bucketed_linear_group`).
+     `load_l5_linear`, `load_l5_switch_glu_adapter`, `install_l5_adapters_from_dir`),
+     with `L5Linear` / `L5D8Linear` registered on `SpecBucketedLinearGroup`.
 """
 
 from __future__ import annotations
@@ -38,8 +38,7 @@ import numpy as np
 from .gdn_kernels import permute_q_proj_rows_to_q_gate
 from .kv_quant import (
     SpecBucketedLinearGroup,
-    concat_compatible_linears,
-    linear_quant_spec_key,
+    register_bucketable_linear,
 )
 from .l5_d8 import (
     L5_BOX_CODEC_G64,
@@ -936,53 +935,12 @@ def _linear_out_features(mod: nn.Module) -> int:
     return int(inner.weight.shape[0])
 
 
-def build_l5_bucketed_linear_group(
-    named_linears: Sequence[tuple[str, nn.Module]],
-    *,
-    enable_fusion: bool = True,
-) -> SpecBucketedLinearGroup:
-    """Build a `SpecBucketedLinearGroup` supporting ``L5Linear``, ``L5D8Linear``, ``Linear``, and ``QuantizedLinear``.
-
-    Compatible ``L5Linear`` / ``L5D8Linear`` projections sharing an input ``x`` and codec are
-    concatenated along axis 0 into a single kernel launch (0.0 ULP exact), while mismatched
-    codecs, L5 tiers, or unquantized siblings remain in separate spec buckets automatically.
-    """
-    if not named_linears:
-        raise ValueError("named_linears must be non-empty")
-    if not enable_fusion:
-        return SpecBucketedLinearGroup(named_linears, enable_fusion=False)
-
-    grouped: OrderedDict[tuple[Any, ...], list[tuple[str, nn.Module]]] = OrderedDict()
-    for nm, mod in named_linears:
-        if isinstance(mod, _L5_LINEAR_TYPES):
-            key: tuple[Any, ...] = l5_linear_spec_key(mod)
-        else:
-            key = ("std", linear_quant_spec_key(mod))
-        grouped.setdefault(key, []).append((nm, mod))
-
-    fused_buckets: list[nn.Module] = []
-    bucket_meta: list[tuple[list[str], list[int]]] = []
-    for key, entries in grouped.items():
-        sub_names = [nm for nm, _ in entries]
-        sub_mods = [m for _, m in entries]
-        if key[0] == "l5":
-            fused_mod: nn.Module = concat_compatible_l5_linears(
-                sub_mods  # type: ignore[arg-type]
-            )
-        else:
-            fused_mod = concat_compatible_linears(sub_mods)
-        stops: list[int] = []
-        acc = 0
-        for m in sub_mods[:-1]:
-            acc += _linear_out_features(m)
-            stops.append(acc)
-        fused_buckets.append(fused_mod)
-        bucket_meta.append((sub_names, stops))
-
-    grp = SpecBucketedLinearGroup(named_linears, enable_fusion=False)
-    grp.buckets = fused_buckets
-    grp._bucket_meta = bucket_meta
-    return grp
+register_bucketable_linear(
+    _L5_LINEAR_TYPES,
+    spec_key_fn=l5_linear_spec_key,
+    concat_fn=concat_compatible_l5_linears,
+    out_features_fn=_linear_out_features,
+)
 
 
 def extract_l5_linear_tensors(
@@ -2365,7 +2323,7 @@ def save_l5_model_dir(
                 new_in_pairs.append((nm, l5_m))
             if in_place:
                 old_grp = lin_attn.in_group
-                lin_attn.in_group = build_l5_bucketed_linear_group(
+                lin_attn.in_group = SpecBucketedLinearGroup(
                     new_in_pairs, enable_fusion=enable_fusion
                 )
                 del old_grp
@@ -2504,7 +2462,7 @@ def save_l5_model_dir(
 
             if in_place:
                 old_qgrp = self_attn.qkvg_group
-                self_attn.qkvg_group = build_l5_bucketed_linear_group(
+                self_attn.qkvg_group = SpecBucketedLinearGroup(
                     [("q", l5_q), ("k", l5_k), ("v", l5_v), ("gate", l5_g)],
                     enable_fusion=enable_fusion,
                 )
@@ -2655,7 +2613,7 @@ def save_l5_model_dir(
                     recorded_specs[u_stem] = u_diff
                 if in_place:
                     old_gu = mlp_mod.gate_up
-                    mlp_mod.gate_up = build_l5_bucketed_linear_group(
+                    mlp_mod.gate_up = SpecBucketedLinearGroup(
                         [("gate", l5_g), ("up", l5_u)], enable_fusion=enable_fusion
                     )
                     del old_gu
@@ -2796,7 +2754,7 @@ def _install_dense_layer_from_tensors(
                     installed_count += 1
                 else:
                     rebuilt.append((nm, existing[nm]))
-            lin_attn.in_group = build_l5_bucketed_linear_group(
+            lin_attn.in_group = SpecBucketedLinearGroup(
                 rebuilt, enable_fusion=enable_fusion
             )
             del existing, rebuilt
@@ -2873,7 +2831,7 @@ def _install_dense_layer_from_tensors(
             else:
                 l5_v = existing["v"]
 
-            self_attn.qkvg_group = build_l5_bucketed_linear_group(
+            self_attn.qkvg_group = SpecBucketedLinearGroup(
                 [("q", l5_q), ("k", l5_k), ("v", l5_v), ("gate", l5_g)],
                 enable_fusion=enable_fusion,
             )
@@ -2952,7 +2910,7 @@ def _install_dense_layer_from_tensors(
                 )
                 if _has(u_stem):
                     installed_count += 1
-                mlp_mod.gate_up = build_l5_bucketed_linear_group(
+                mlp_mod.gate_up = SpecBucketedLinearGroup(
                     [("gate", l5_g_m), ("up", l5_u_m)], enable_fusion=enable_fusion
                 )
                 del existing
@@ -3142,7 +3100,6 @@ __all__ = [
     "VALID_L5_CODECS",
     "VALID_L5_MANIFEST_FORMAT_VERSIONS",
     "VALID_L5_MANIFEST_KINDS",
-    "build_l5_bucketed_linear_group",
     "collect_h_diag_map",
     "concat_compatible_l5_linears",
     "discover_l5_layer_files",

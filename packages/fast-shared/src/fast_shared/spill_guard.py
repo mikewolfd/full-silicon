@@ -4352,7 +4352,7 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
     )
     ctx.capture_one(
         "omx_xort_decode_routes", omx, lambda: omx._get_decode_routes_kernel(mx),
-        hot_path="GPT-OSS 20B grouped decode", min_gpu_generation="apple10",
+        hot_path="oMX-XORT grouped decode (M_tasks <= 64)", min_gpu_generation="apple9",
         buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
                        "routes": "device uint*"},
     )
@@ -4360,13 +4360,68 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
         ctx.capture_one(
             f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}", omx,
             lambda has_bias=has_bias, fused=fused: omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused),
-            hot_path="GPT-OSS 20B grouped decode", min_gpu_generation="apple10",
+            hot_path="oMX-XORT grouped decode", min_gpu_generation="apple9",
             t_metal="half", template_defs={"T": "half"},
             buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
                            "routes": "const device uint*", "bias": "const device bfloat16_t*"},
         )
+    for act_f16 in ("swiglu", "geglu"):
+        for has_bias in (False, True):
+            ctx.capture_one(
+                f"omx_xort_grouped_decode_{act_f16}_bias{int(has_bias)}_act1_f16", omx,
+                lambda has_bias=has_bias, act_f16=act_f16: omx._get_grouped_decode_qmv_kernel(
+                    mx, has_bias, True, hot_format="none", has_cold=True, act=act_f16,
+                ),
+                hot_path="oMX-XORT grouped decode (half swiglu/geglu)", min_gpu_generation="apple9",
+                t_metal="half", template_defs={"T": "half"},
+                buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
+                               "routes": "const device uint*", "bias": "const device bfloat16_t*"},
+            )
+    for hf_g, has_cold_g in (
+        ("none", True),
+        ("mxfp4", True),
+        ("affine_q4_g64", True),
+        ("xort3_g128", True),
+        ("xort3_g128", False),
+    ):
+        ov_g = {**base_ov, "routes": "const device uint*"}
+        if hf_g == "mxfp4":
+            ov_g["s_hot"] = "const device uchar*"
+        elif hf_g == "affine_q4_g64":
+            ov_g["s_hot"] = "const device bfloat16_t*"
+            ov_g["b_hot"] = "const device bfloat16_t*"
+        elif hf_g == "xort3_g128":
+            ov_g["s_hot"] = "const device uint*"
+            ov_g["pal3_dev"] = "const device half*"
+        hc_lbl = "" if has_cold_g else "_hc0"
+        for fused_g, act_g in (
+            (False, "clamped_swiglu"),
+            (True, "clamped_swiglu"),
+            (True, "swiglu"),
+            (True, "geglu"),
+        ):
+            for hb_g in (False, True):
+                act_lbl = f"_{act_g}" if fused_g else ""
+                ctx.capture_one(
+                    f"omx_xort_gdec_{hf_g}{hc_lbl}{act_lbl}_b{int(hb_g)}_f{int(fused_g)}_bf16",
+                    omx,
+                    lambda hf_g=hf_g, has_cold_g=has_cold_g, fused_g=fused_g, act_g=act_g, hb_g=hb_g: omx._get_grouped_decode_qmv_kernel(
+                        mx,
+                        hb_g,
+                        fused_g,
+                        hot_format=hf_g,
+                        has_cold=has_cold_g,
+                        act=act_g,
+                        dtype_tag="bf16" if hf_g == "affine_q4_g64" else "",
+                    ),
+                    hot_path="oMX-XORT B_tile=4 mixed/uniform grouped decode",
+                    min_gpu_generation="apple9",
+                    t_metal="bfloat16_t",
+                    template_defs={"T": "bfloat16_t"},
+                    buf_overrides=ov_g,
+                )
     for depth in (12, 14):
-        for hf in ("none", "mxfp4", "affine_q4_g64"):
+        for hf in ("none", "mxfp4", "affine_q4_g64", "xort3_g128"):
             ov = dict(base_ov)
             tdefs = {"T": "bfloat16_t", "ScalarT": "half"}
             if hf == "mxfp4":
@@ -4375,47 +4430,55 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
                 ov["s_hot"] = "const device bfloat16_t*"
                 ov["b_hot"] = "const device bfloat16_t*"
                 tdefs["ScaleT"] = "bfloat16_t"
-            for km in (False, True):
-                ctx.capture_one(
-                    f"omx_xort_qmv_L{depth}_{hf}_m{int(km)}_bf16",
-                    omx,
-                    lambda depth=depth, hf=hf, km=km: omx._get_omx_xort_qmv_kernel(
-                        mx,
-                        L=depth,
-                        hot_format=hf,
-                        k_lanes=8,
-                        rn=2,
-                        tg_simds=2,
-                        k_mod64=km,
-                        has_bias=True,
-                        dtype_tag="bf16_f16",
-                    ),
-                    hot_path="oMX-XORT Mixed Hot+XORT MoE QMV",
-                    t_metal="bfloat16_t",
-                    template_defs=tdefs,
-                    buf_overrides=ov,
-                )
-            for act in ("clamped_swiglu", "swiglu", "geglu"):
-                ctx.capture_one(
-                    f"omx_xort_fgu_L{depth}_{hf}_{act}_split_bf16",
-                    omx,
-                    lambda depth=depth, hf=hf, act=act: omx._get_omx_xort_fused_gu_act_kernel(
-                        mx,
-                        L=depth,
-                        hot_format=hf,
-                        act=act,
-                        gu_layout="split",
-                        k_lanes=8,
-                        tg_simds=2,
-                        k_mod64=True,
-                        has_bias=True,
-                        dtype_tag="bf16_f16",
-                    ),
-                    hot_path="oMX-XORT Mixed Hot+XORT Fused Gate-Up-Act",
-                    t_metal="bfloat16_t",
-                    template_defs=tdefs,
-                    buf_overrides=ov,
-                )
+            elif hf == "xort3_g128":
+                ov["s_hot"] = "const device uint*"
+                ov["pal3_dev"] = "const device half*"
+            hc_opts = (True, False) if hf == "xort3_g128" else (True,)
+            for has_cold in hc_opts:
+                hc_lbl = "" if has_cold else "_hc0"
+                for km in (False, True):
+                    ctx.capture_one(
+                        f"omx_xort_qmv_L{depth}_{hf}{hc_lbl}_m{int(km)}_bf16",
+                        omx,
+                        lambda depth=depth, hf=hf, km=km, has_cold=has_cold: omx._get_omx_xort_qmv_kernel(
+                            mx,
+                            L=depth,
+                            hot_format=hf,
+                            k_lanes=8,
+                            rn=2,
+                            tg_simds=2,
+                            k_mod64=km,
+                            has_bias=True,
+                            dtype_tag="bf16_f16",
+                            has_cold=has_cold,
+                        ),
+                        hot_path="oMX-XORT Mixed Hot+XORT MoE QMV",
+                        t_metal="bfloat16_t",
+                        template_defs=tdefs,
+                        buf_overrides=ov,
+                    )
+                for act in ("clamped_swiglu", "swiglu", "geglu"):
+                    ctx.capture_one(
+                        f"omx_xort_fgu_L{depth}_{hf}{hc_lbl}_{act}_split_bf16",
+                        omx,
+                        lambda depth=depth, hf=hf, act=act, has_cold=has_cold: omx._get_omx_xort_fused_gu_act_kernel(
+                            mx,
+                            L=depth,
+                            hot_format=hf,
+                            act=act,
+                            gu_layout="split",
+                            k_lanes=8,
+                            tg_simds=2,
+                            k_mod64=True,
+                            has_bias=True,
+                            dtype_tag="bf16_f16",
+                            has_cold=has_cold,
+                        ),
+                        hot_path="oMX-XORT Mixed Hot+XORT Fused Gate-Up-Act",
+                        t_metal="bfloat16_t",
+                        template_defs=tdefs,
+                        buf_overrides=ov,
+                    )
 
 
 def _collect_fast_shared_exact_linear_kernels(ctx: _CollectorCtx) -> None:

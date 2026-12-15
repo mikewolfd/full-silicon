@@ -5,7 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -189,6 +189,10 @@ class Qwen4Config:
     quantization: dict = field(default_factory=dict)
     quantization_config: dict = field(default_factory=dict)
     mixed_bit_experts: dict = field(default_factory=dict)
+    omx_xort: dict = field(default_factory=dict)
+    bitwoven_lm_head: dict = field(default_factory=dict)
+    mmap_embeddings: bool = False
+    cold_head_resident: bool | None = None
     mtp: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -199,6 +203,15 @@ class Qwen4Config:
         self.quantization = self.quantization or {}
         self.quantization_config = self.quantization_config or {}
         self.mixed_bit_experts = self.mixed_bit_experts or {}
+        self.omx_xort = self.omx_xort or {}
+        self.bitwoven_lm_head = self.bitwoven_lm_head or {}
+        if not isinstance(self.bitwoven_lm_head, dict):
+            raise ValueError("bitwoven_lm_head config must be a JSON object")
+        if self.cold_head_resident is not None and not isinstance(
+            self.cold_head_resident, bool
+        ):
+            raise ValueError("cold_head_resident config must be a boolean or null")
+        self.mmap_embeddings = bool(self.mmap_embeddings)
         self.mtp = self.mtp or {}
         if self.layer_types is None:
             self.layer_types = [
@@ -1265,6 +1278,7 @@ class _SwitchGLU(nn.Module):
                 n_dim=2 * self._interm_size,
                 m_tasks=m_tasks,
                 dtype=x.dtype,
+                num_experts=self._num_experts,
             )
             and supports_moe_qmv_metal(
                 bits=bits,
@@ -1273,6 +1287,7 @@ class _SwitchGLU(nn.Module):
                 n_dim=self._hidden_size,
                 m_tasks=m_tasks,
                 dtype=x.dtype,
+                num_experts=self._num_experts,
             )
         ):
             return None
@@ -1301,6 +1316,7 @@ class _SwitchGLU(nn.Module):
                     n_dim=2 * self._interm_size,
                     m_tasks=m_tasks,
                     dtype=x.dtype,
+                    num_experts=self._num_experts,
                 )
                 and supports_moe_qmv_metal(
                     bits=(4, 3),
@@ -1309,6 +1325,7 @@ class _SwitchGLU(nn.Module):
                     n_dim=self._hidden_size,
                     m_tasks=m_tasks,
                     dtype=x.dtype,
+                    num_experts=self._num_experts,
                 )
             ):
                 out = moe_qmv_mixed_switch_glu(
@@ -2739,6 +2756,287 @@ def restore_cache_prefix(
     cache.restore_slot(slot_id, snapshot, model=model)
 
 
+_ST_KIND_TO_MX_DTYPE: dict[str, mx.Dtype] = {
+    "BF16": mx.bfloat16,
+    "F16": mx.float16,
+    "F32": mx.float32,
+}
+
+
+class ColdLMHeadWrapper(nn.Module):
+    """Non-resident `nn.Module` wrapper over `BitWovenQ8ColdLMHead` or `ColdLMHead`.
+
+    Subclasses `nn.Module` directly (NOT `HeadRows`), keeps `weight = scales = biases = bias = None`,
+    and always exposes a non-None `dict` `spec` so wired Metal kernels in `_head.py` and
+    `UmaCandidateHeadView` stay cleanly disabled while `parameters()` remains empty.
+    """
+
+    def __init__(
+        self,
+        cold_head: Any,
+        *,
+        sample_indices: np.ndarray | Sequence[int] | None = None,
+        out_dtype: mx.Dtype | None = None,
+        tile_rows: int | None = None,
+    ) -> None:
+        super().__init__()
+        cold_size = int(cold_head.size)
+        if cold_size < 0:
+            raise ValueError(f"cold_head.size must be non-negative, got {cold_size}")
+        self._cold = cold_head
+        if sample_indices is not None:
+            if isinstance(sample_indices, mx.array):
+                mx.eval(sample_indices)  # guard: allow-eval
+                arr = np.asarray(sample_indices)
+            else:
+                arr = np.asarray(sample_indices)
+            if arr.ndim == 0 or arr.size == 0 or arr.dtype.kind not in "iu":
+                raise ValueError(
+                    "sample_indices must be a non-empty integer sequence of row indices"
+                )
+            flat = np.ascontiguousarray(arr.reshape(-1), dtype=np.int64)
+            if bool(np.any((flat < 0) | (flat >= cold_size))) or int(
+                np.unique(flat).size
+            ) != int(flat.size):
+                raise ValueError(
+                    f"sample_indices must be unique indices in [0, {cold_size})"
+                )
+            self._sample_indices: np.ndarray | None = flat.astype(np.int32, copy=False)
+        else:
+            self._sample_indices = None
+
+        self.weight = None
+        self.scales = None
+        self.biases = None
+        self.bias = None
+        raw_spec = getattr(cold_head, "spec", None)
+        self._spec: dict[str, Any] = (
+            dict(raw_spec) if isinstance(raw_spec, Mapping) else {"mode": "cold_disk"}
+        )
+
+        if out_dtype is not None:
+            self._out_dtype = out_dtype
+        else:
+            kind = getattr(getattr(cold_head, "_t_scales", None), "kind", None)
+            if kind is None:
+                tensors = getattr(cold_head, "_tensors", None)
+                if isinstance(tensors, Mapping):
+                    ref_t = tensors.get("scales") or tensors.get("weight")
+                    kind = getattr(ref_t, "kind", None)
+            self._out_dtype = _ST_KIND_TO_MX_DTYPE.get(str(kind), mx.bfloat16)
+
+        if tile_rows is not None:
+            if isinstance(tile_rows, bool) or int(tile_rows) < 1:
+                raise ValueError(f"tile_rows must be a positive int, got {tile_rows!r}")
+            self._tile_rows = int(tile_rows)
+        else:
+            self._tile_rows = max(
+                1, int(getattr(cold_head, "tile_rows", 4096) or 4096)
+            )
+
+    @property
+    def spec(self) -> dict[str, Any]:
+        return self._spec
+
+    @property
+    def size(self) -> int:
+        if self._sample_indices is not None:
+            return int(self._sample_indices.size)
+        return int(self._cold.size)
+
+    @property
+    def dtype(self) -> mx.Dtype:
+        return self._out_dtype
+
+    @property
+    def wired_bytes(self) -> int:
+        return int(getattr(self._cold, "wired_bytes", 0) or 0)
+
+    @property
+    def cold_head(self) -> Any:
+        return self._cold
+
+    def pad_for_qmv(self, multiple: int = 8) -> "ColdLMHeadWrapper":
+        if multiple < 1:
+            raise ValueError("row alignment must be positive")
+        return self
+
+    def select(self, indices) -> Any:
+        if isinstance(indices, slice):
+            if self._sample_indices is None:
+                return self._cold.rows(indices)
+            return self._cold.rows(self._sample_indices[indices])
+        if isinstance(indices, mx.array):
+            mx.eval(indices)  # guard: allow-eval
+            idx_np = np.asarray(indices, dtype=np.int64)
+        else:
+            idx_np = np.asarray(indices, dtype=np.int64)
+        if self._sample_indices is None:
+            return self._cold.rows(idx_np)
+        if idx_np.ndim != 1:
+            raise IndexError("LM head row outside the active vocabulary")
+        n_act = int(self._sample_indices.size)
+        if idx_np.size > 0 and bool(np.any((idx_np < 0) | (idx_np >= n_act))):
+            raise IndexError("LM head row outside the active vocabulary")
+        return self._cold.rows(self._sample_indices[idx_np])
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if x.ndim < 1:
+            raise ValueError("ColdLMHeadWrapper expects at least 1D input [..., H]")
+        lead = tuple(int(d) for d in x.shape[:-1])
+        n_rows = int(math.prod(lead)) if lead else 1
+        v_size = self.size
+        if n_rows == 0 or v_size == 0:
+            return mx.zeros((*lead, v_size), dtype=self._out_dtype)
+        if self._sample_indices is not None:
+            if v_size <= self._tile_rows:
+                return self._cold.rows(self._sample_indices)(x)
+            x_2d = x.reshape(1, -1) if x.ndim == 1 else x.reshape(n_rows, int(x.shape[-1]))
+            tiles: list[mx.array] = []
+            for start in range(0, v_size, self._tile_rows):
+                end = min(v_size, start + self._tile_rows)
+                y_t = self._cold.rows(self._sample_indices[start:end])(x_2d)
+                mx.eval(y_t)  # guard: allow-eval
+                tiles.append(y_t)
+            out = mx.concatenate(tiles, axis=-1)
+            return out.reshape(v_size) if x.ndim == 1 else out.reshape(*lead, v_size)
+        if x.ndim == 1:
+            return self._cold.compute_full_logits_1d(x)
+        x_2d = x.reshape(n_rows, int(x.shape[-1]))
+        tiles = []
+        # Stream each vocab tile once across all R rows (1 SSD pass instead of R).
+        for start in range(0, v_size, self._tile_rows):
+            end = min(v_size, start + self._tile_rows)
+            y_t = self._cold.rows(slice(start, end))(x_2d)
+            mx.eval(y_t)  # guard: allow-eval
+            tiles.append(y_t)
+        return mx.concatenate(tiles, axis=-1).reshape(*lead, v_size)
+
+    def exact_row(self, x: mx.array) -> mx.array:
+        if self.size == 0:
+            return mx.zeros((0,), dtype=self._out_dtype)
+        if self._sample_indices is None:
+            return self._cold.compute_full_logits_1d(x)
+        v_size = int(self._sample_indices.size)
+        if v_size <= self._tile_rows:
+            return self._cold.rows(self._sample_indices).exact_row(x)
+        x_1d = x.reshape(-1)
+        tiles: list[mx.array] = []
+        for start in range(0, v_size, self._tile_rows):
+            end = min(v_size, start + self._tile_rows)
+            y_t = self._cold.rows(self._sample_indices[start:end]).exact_row(x_1d)
+            mx.eval(y_t)  # guard: allow-eval
+            tiles.append(y_t)
+        return mx.concatenate(tiles, axis=-1)
+
+    def argmax_batch(self, x: mx.array) -> mx.array:
+        """Compute exact argmax indices for `[..., H]` with `NaN -> -1` and lowest-id ties."""
+        if x.ndim < 1:
+            raise ValueError("argmax_batch expects at least 1D input [..., H]")
+        v_size = self.size
+        if v_size < 1:
+            raise ValueError("output projection requires positive row counts")
+        lead = tuple(int(d) for d in x.shape[:-1])
+        n_rows = int(math.prod(lead)) if lead else 1
+        if n_rows == 0:
+            return mx.zeros(lead, dtype=mx.int32)
+        x_2d = x.reshape(n_rows, int(x.shape[-1]))
+        def _tiled_argmax(x_sub: mx.array) -> mx.array:
+            has_nan = mx.any(mx.isnan(x_sub), axis=-1)
+            any_valid_sub = mx.any(~has_nan)
+            mx.eval(has_nan, any_valid_sub)  # guard: allow-eval
+            if not bool(any_valid_sub.item()):
+                return mx.full((int(x_sub.shape[0]),), -1, dtype=mx.int32)
+            best_val: mx.array | None = None
+            best_id: mx.array | None = None
+            for start in range(0, v_size, self._tile_rows):
+                end = min(v_size, start + self._tile_rows)
+                if self._sample_indices is None:
+                    y_t = self._cold.rows(slice(start, end))(x_sub)
+                else:
+                    y_t = self._cold.rows(self._sample_indices[start:end])(x_sub)
+                y_f = y_t.astype(mx.float32)  # guard: allow-fp32
+                tile_nan = mx.any(mx.isnan(y_f), axis=-1)
+                y_safe = mx.where(
+                    mx.isnan(y_f),
+                    mx.array(-math.inf, dtype=mx.float32),  # guard: allow-fp32
+                    y_f,
+                )
+                t_idx = mx.argmax(y_safe, axis=-1).astype(mx.int32) + int(start)
+                t_val = mx.max(y_safe, axis=-1)
+                has_nan = has_nan | tile_nan
+                if best_val is None or best_id is None:
+                    best_val = t_val
+                    best_id = t_idx
+                else:
+                    better = t_val > best_val
+                    best_val = mx.where(better, t_val, best_val)
+                    best_id = mx.where(better, t_idx, best_id)
+                mx.eval(best_val, best_id, has_nan)  # guard: allow-eval
+            assert best_id is not None
+            return mx.where(has_nan, mx.array(-1, dtype=mx.int32), best_id)
+
+        if self._sample_indices is None and hasattr(self._cold, "topk_exact"):
+            nan_in = mx.any(mx.isnan(x_2d), axis=-1)
+            nonfin_in = ~mx.all(mx.isfinite(x_2d), axis=-1)
+            inf_only = nonfin_in & ~nan_in
+            any_valid = mx.any(~nan_in)
+            any_nan = mx.any(nan_in)
+            any_inf = mx.any(inf_only)
+            mx.eval(nan_in, nonfin_in, inf_only, any_valid, any_nan, any_inf)  # guard: allow-eval
+            if not bool(any_valid.item()):
+                return mx.full(lead, -1, dtype=mx.int32)
+            # Note: read-only `cold_head._select_topk_from_scores` sorts NaN weight logits
+            # last (`nan_flag=True`) when finite rows exist; all-NaN outputs map to -1.
+            if bool(any_inf.item()):
+                # Route `+/-inf` rows through `_tiled_argmax` so they do not poison `x_norm`
+                # or the Cauchy-Schwarz union gate in `topk_exact`.
+                out_np = np.full((n_rows,), -1, dtype=np.int32)
+                fin_idx = np.flatnonzero(~np.asarray(nonfin_in, dtype=np.bool_))
+                inf_idx = np.flatnonzero(np.asarray(inf_only, dtype=np.bool_))
+                if fin_idx.size > 0:
+                    f_ids, f_vals = self._cold.topk_exact(
+                        x_2d[mx.array(fin_idx.astype(np.int32))], top_k=1
+                    )
+                    f_win = mx.where(
+                        mx.isnan(f_vals[:, 0]),
+                        mx.array(-1, dtype=mx.int32),
+                        f_ids[:, 0].astype(mx.int32),
+                    )
+                    mx.eval(f_win)  # guard: allow-eval
+                    out_np[fin_idx] = np.asarray(f_win, dtype=np.int32)
+                i_win = _tiled_argmax(x_2d[mx.array(inf_idx.astype(np.int32))])
+                mx.eval(i_win)  # guard: allow-eval
+                out_np[inf_idx] = np.asarray(i_win, dtype=np.int32)
+                return mx.array(out_np, dtype=mx.int32).reshape(lead)
+            # Zero out NaN rows before `topk_exact` so they do not force sibling rows into a full scan.
+            x_safe = (
+                mx.where(nan_in[:, None], mx.zeros_like(x_2d), x_2d)
+                if bool(any_nan.item())
+                else x_2d
+            )
+            top_ids, top_vals = self._cold.topk_exact(x_safe, top_k=1)
+            winners = mx.where(
+                nan_in | mx.isnan(top_vals[:, 0]),
+                mx.array(-1, dtype=mx.int32),
+                top_ids[:, 0].astype(mx.int32),
+            )
+            return winners.reshape(lead)
+
+        return _tiled_argmax(x_2d).reshape(lead)
+
+    def argmax_rows(self, x: mx.array) -> mx.array:
+        if x.ndim != 3:
+            raise ValueError("argmax_rows requires [B, T, H] hidden states")
+        return self.argmax_batch(x)
+
+    def close(self) -> None:
+        cold = getattr(self, "_cold", None)
+        close_fn = getattr(cold, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
 class Qwen4LanguageModel(nn.Module):
     def __init__(self, config: Qwen4Config, *, load_mtp=False, fp32_router: bool = False):
         super().__init__()
@@ -2780,11 +3078,12 @@ class Qwen4LanguageModel(nn.Module):
                 layer.linear_attn.gdn_chunkwise_wy = mode
 
     def _activation_dtype(self):
-        return (
-            self.embed_tokens.scales.dtype
-            if isinstance(self.embed_tokens, nn.QuantizedEmbedding)
-            else self.embed_tokens.weight.dtype
-        )
+        if isinstance(self.embed_tokens, nn.QuantizedEmbedding):
+            return self.embed_tokens.scales.dtype
+        out_dt = getattr(self.embed_tokens, "out_dtype", None)
+        if isinstance(out_dt, mx.Dtype):
+            return out_dt
+        return self.embed_tokens.weight.dtype
 
     def make_cache(
         self,
@@ -3471,7 +3770,11 @@ class Qwen4LanguageModel(nn.Module):
                 mixed = self.hyper_connection_mixer.mix_from_normed(normed, exact=True)
             else:
                 mixed = self.hyper_connection_mixer(hidden, exact=True)
-            am_mx = lm_head_argmax_rows(mixed, self.lm_head)
+            am_mx = (
+                self.lm_head.argmax_rows(mixed)
+                if isinstance(self.lm_head, ColdLMHeadWrapper)
+                else lm_head_argmax_rows(mixed, self.lm_head)
+            )
             return (mixed, hidden), am_mx, tx
         except BaseException:
             tx.rollback()
@@ -3496,6 +3799,12 @@ class Qwen4LanguageModel(nn.Module):
 
     def lm_head_argmax(self, hidden, *, telemetry=False, valid_mask=None):
         row = hidden.reshape(-1)
+        if (
+            isinstance(self.lm_head, ColdLMHeadWrapper)
+            and not telemetry
+            and valid_mask is None
+        ):
+            return row, self.lm_head.argmax_batch(row.reshape(1, -1))[0]
         idx, stats = _argmax_bf16_single_pass(
             row, self.lm_head, telemetry=telemetry, valid_mask=valid_mask
         )
@@ -3507,8 +3816,16 @@ class Qwen4LanguageModel(nn.Module):
     def close(self):
         for embedding in self.ple_embeddings.values():
             embedding.close()
+        emb_close = getattr(self.embed_tokens, "close", None)
+        if callable(emb_close):
+            emb_close()
+        head_cold = getattr(self.lm_head, "_cold", None)
+        head_close = getattr(self.lm_head, "close", None)
+        if callable(head_close):
+            head_close()
         if self._cold_lm_head is not None:
-            self._cold_lm_head.close()
+            if self._cold_lm_head is not head_cold:
+                self._cold_lm_head.close()
             self._cold_lm_head = None
         if self._expert_offload_pool is not None:
             self._expert_offload_pool.close()
@@ -3528,6 +3845,7 @@ def load_qwen4_model(model_dir, **kwargs):
 
 __all__ = [
     "ColdLMHead",
+    "ColdLMHeadWrapper",
     "DeltaSlotCache",
     "DeltaSlotSnapshot",
     "Qwen4Cache",
