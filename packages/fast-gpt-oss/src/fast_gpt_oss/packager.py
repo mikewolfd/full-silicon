@@ -2617,7 +2617,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Capped-SwiGLU EDEN scale recalibration exponent (default: 1.0; 0.0 disables).",
     )
     p.add_argument("--n-hot", type=int, default=0)
-    p.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64"), default=None)
+    p.add_argument("--hot-format", choices=("none", "mxfp4", "affine_q4_g64", "xort3_g128"), default=None)
     p.add_argument(
         "--allow-lossy-hot-repack",
         action="store_true",

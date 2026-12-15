@@ -2213,19 +2213,27 @@ class FastGptOssModel:
                 return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
             omx_chunk = 128
             if n_tok > omx_chunk and getattr(self, "_use_xort_windowed_prefill", False):
-                from fast_shared.moe_xort_mixed_metal import DEFAULT_PREFILL_DEQUANT_MIN_M
+                from fast_shared.moe_xort_mixed_metal import resolve_prefill_dequant_min_m
 
                 # Very short trailing windows use the decode kernels in the reference.
+                eff_min_m = resolve_prefill_dequant_min_m(
+                    None,
+                    e_cold=self.num_local_experts,
+                    top_k=self.num_experts_per_tok,
+                    n_hot=0,
+                )
                 tail = n_tok % omx_chunk
-                wide_end = n_tok - tail if 0 < tail < DEFAULT_PREFILL_DEQUANT_MIN_M else n_tok
+                wide_end = n_tok - tail if 0 < tail < eff_min_m else n_tok
                 outputs = []
                 for start in range(0, wide_end, 1024):
                     span = slice(start, min(start + 1024, wide_end))
                     outputs.append(omx_moe(pn_2d[span], inds_2d[span], scores_2d[span],
-                                           residual=h_2d[span], prefill_routing_window=omx_chunk))
+                                           residual=h_2d[span], prefill_routing_window=omx_chunk,
+                                           prefill_dequant_min_m=eff_min_m))
                 if wide_end < n_tok:
                     outputs.append(omx_moe(pn_2d[wide_end:], inds_2d[wide_end:],
-                                           scores_2d[wide_end:], residual=h_2d[wide_end:]))
+                                           scores_2d[wide_end:], residual=h_2d[wide_end:],
+                                           prefill_dequant_min_m=eff_min_m))
                 return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
             if n_tok <= omx_chunk:
                 return omx_moe(pn_2d, inds_2d, scores_2d, residual=h_2d)

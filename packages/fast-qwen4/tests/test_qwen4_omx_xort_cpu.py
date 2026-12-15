@@ -742,3 +742,129 @@ def test_qwen4_switch_glu_forwards_num_experts_256_all_four_sites_cpu(
     assert moe_qmv_metal.supports_moe_qmv_metal(bits=4, group_size=64, k_dim=2048, n_dim=1024, m_tasks=264, dtype=mx.bfloat16, num_experts=256) is True
     monkeypatch.setenv("FAST_SILICON_DISABLE_MOE_BT4", "1")
     assert moe_qmv_metal.supports_moe_qmv_metal(bits=4, group_size=64, k_dim=2048, n_dim=1024, m_tasks=264, dtype=mx.bfloat16, num_experts=256) is False
+
+
+def test_early_wave0b_fence_partial_resume_and_url_map_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify early Wave 0B fence before calibration/distortion, bool n_hot rejection, `.partial/` resume/corruption, `bf16_url_map`, and manifest hygiene."""
+    _install_fast_xort_mocks(monkeypatch)
+    cfg = _mini_cfg(num_layers=1, num_experts=4)
+    base_q4 = tmp_path / "base_q4"
+    _write_base_qwen4(base_q4, cfg, quantize_q4=True)
+    # Plant a decoy pack_manifest.json in source_dir; _copy_auxiliary_files must NOT copy it over output's manifest
+    (base_q4 / "pack_manifest.json").write_text('{"stale": true}\n', encoding="utf-8")
+
+    # 1. Early fail-closed with n_hot=None, target_avg_bits=3.0 BEFORE calibration/distortion!
+    monkeypatch.setattr(q4_pkg, "calibrate_qwen4_mixed_bit", lambda *a, **kw: pytest.fail("calibrate should not be called"))
+    monkeypatch.setattr(
+        q4_pkg, "compute_expert_distortion_from_shards", lambda *a, **kw: pytest.fail("distortion scan should not be called")
+    )
+    with pytest.raises(ValueError, match="allow_lossy_cold_repack|Wave 0B"):
+        pack_omx_xort_checkpoint(
+            base_q4,
+            tmp_path / "rej_early",
+            hot_format="affine_q4_g64",
+            n_hot=None,
+            target_avg_bits=3.0,
+            device="cpu",
+        )
+
+    # 2. Reject bool elements in sequence n_hot
+    with pytest.raises(ValueError, match="bool"):
+        pack_omx_xort_checkpoint(base_q4, tmp_path / "rej_bool", hot_format="affine_q4_g64", n_hot=[True], device="cpu")
+
+    # 3. `.partial/` resume between shard 11 (gate_up_proj) and shard 12 (down_proj) + bf16_url_map + stream_bf16_lm_head with bf16_expert_source=None
+    bf16_dir = tmp_path / "bf16_split"
+    _write_bf16_remote_shards(bf16_dir, cfg, split_layer0=True, add_decoy_mtp_layer0=False, add_lm_head=True)
+    out_dir = tmp_path / "out_partial"
+    with _LocalShardServer(bf16_dir, fail_once_path="model-00012-of-00033.safetensors") as srv:
+        url_map = {
+            fname: f"{srv.base_url}/{fname}"
+            for fname in (
+                "model.safetensors.index.json",
+                "model-00011-of-00033.safetensors",
+                "model-00012-of-00033.safetensors",
+                "model-00032-of-00033.safetensors",
+            )
+        }
+        with pytest.raises(Exception):
+            pack_omx_xort_checkpoint(
+                base_q4,
+                out_dir,
+                hot_format="affine_q4_g64",
+                n_hot=2,
+                bf16_expert_source=None,
+                stream_hf_shards=True,
+                bf16_url_map=url_map,
+                stream_bf16_lm_head=True,
+                max_shard_bytes=16 * 1024 * 1024,
+                n_alpha=1,
+                device="cpu",
+            )
+        part_file = out_dir / ".partial" / "layer_00_gate_up_proj.safetensors"
+        assert part_file.is_file()
+        assert srv.counts["model-00011-of-00033.safetensors"] == 1
+
+        # max_shard_bytes mismatch fails closed on resume
+        with pytest.raises(PackResumeMismatchError):
+            pack_omx_xort_checkpoint(
+                base_q4,
+                out_dir,
+                hot_format="affine_q4_g64",
+                n_hot=2,
+                bf16_expert_source=None,
+                stream_hf_shards=True,
+                bf16_url_map=url_map,
+                stream_bf16_lm_head=True,
+                max_shard_bytes=8 * 1024 * 1024,
+                resume=True,
+                n_alpha=1,
+                device="cpu",
+            )
+
+        # Corrupt 1 byte of `.partial/` file -> PackResumeIntegrityError
+        orig_part = part_file.read_bytes()
+        bad_part = bytearray(orig_part)
+        bad_part[-1] ^= 0xFF
+        part_file.write_bytes(bytes(bad_part))
+        with pytest.raises(PackResumeIntegrityError, match="partial"):
+            pack_omx_xort_checkpoint(
+                base_q4,
+                out_dir,
+                hot_format="affine_q4_g64",
+                n_hot=2,
+                bf16_expert_source=None,
+                stream_hf_shards=True,
+                bf16_url_map=url_map,
+                stream_bf16_lm_head=True,
+                max_shard_bytes=16 * 1024 * 1024,
+                resume=True,
+                n_alpha=1,
+                device="cpu",
+            )
+        part_file.write_bytes(orig_part)
+
+        # Resume completes WITHOUT re-fetching shard 11!
+        rep = pack_omx_xort_checkpoint(
+            base_q4,
+            out_dir,
+            hot_format="affine_q4_g64",
+            n_hot=2,
+            bf16_expert_source=None,
+            stream_hf_shards=True,
+            bf16_url_map=url_map,
+            stream_bf16_lm_head=True,
+            max_shard_bytes=16 * 1024 * 1024,
+            resume=True,
+            n_alpha=1,
+            device="cpu",
+        )
+        assert srv.counts["model-00011-of-00033.safetensors"] == 1
+        assert srv.counts["model-00032-of-00033.safetensors"] == 1
+        assert not (out_dir / ".partial").exists()
+        assert rep.layers_packed_this_run == [0]
+
+    # Verify source_dir's stale pack_manifest.json was NOT copied over output's manifest
+    out_man = json.loads((out_dir / "pack_manifest.json").read_text(encoding="utf-8"))
+    assert out_man.get("finalized") is True and "stale" not in out_man

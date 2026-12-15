@@ -395,6 +395,15 @@ def test_omx_xort_switch_glu_adapter_and_xort_io_loader_cpu(
         flat_params = dict(tree_flatten(mod.parameters()))
         assert len(flat_params) == 4
 
+    # Verify as_weights() invalidates its cached wrapper when a tensor is replaced (e.g. nn.Module.update / zero probe)
+    w_before = mod.as_weights()
+    assert mod.as_weights() is w_before
+    new_gu = mx.zeros_like(mod["gu_w_hot"])
+    mod["gu_w_hot"] = new_gu
+    w_after = mod.as_weights()
+    assert w_after is not w_before and w_after.gu_w_hot is new_gu
+    mod["gu_w_hot"] = mx.array(gu_p, dtype=mx.uint32)
+
     # kind="dense" still rejected fail-closed (preserves test_xort3_metal_cpu:665 contract)
     man_dense = XortLayerManifest(root=tmp_path, kind="dense", L=12, codec=XORT_CODEC_XORT3)
     with pytest.raises(ValueError, match="xort3_g128 is not supported for MoE"):

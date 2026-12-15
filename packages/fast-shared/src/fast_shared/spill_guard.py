@@ -4365,7 +4365,20 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
             buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
                            "routes": "const device uint*", "bias": "const device bfloat16_t*"},
         )
+    for act_f16 in ("swiglu", "geglu"):
+        for has_bias in (False, True):
+            ctx.capture_one(
+                f"omx_xort_grouped_decode_{act_f16}_bias{int(has_bias)}_act1_f16", omx,
+                lambda has_bias=has_bias, act_f16=act_f16: omx._get_grouped_decode_qmv_kernel(
+                    mx, has_bias, True, hot_format="none", has_cold=True, act=act_f16,
+                ),
+                hot_path="oMX-XORT grouped decode (half swiglu/geglu)", min_gpu_generation="apple9",
+                t_metal="half", template_defs={"T": "half"},
+                buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
+                               "routes": "const device uint*", "bias": "const device bfloat16_t*"},
+            )
     for hf_g, has_cold_g in (
+        ("none", True),
         ("mxfp4", True),
         ("affine_q4_g64", True),
         ("xort3_g128", True),
@@ -4381,7 +4394,12 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
             ov_g["s_hot"] = "const device uint*"
             ov_g["pal3_dev"] = "const device half*"
         hc_lbl = "" if has_cold_g else "_hc0"
-        for fused_g, act_g in ((False, "clamped_swiglu"), (True, "clamped_swiglu"), (True, "swiglu")):
+        for fused_g, act_g in (
+            (False, "clamped_swiglu"),
+            (True, "clamped_swiglu"),
+            (True, "swiglu"),
+            (True, "geglu"),
+        ):
             for hb_g in (False, True):
                 act_lbl = f"_{act_g}" if fused_g else ""
                 ctx.capture_one(

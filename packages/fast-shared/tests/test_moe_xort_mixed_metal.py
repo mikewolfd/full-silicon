@@ -1118,39 +1118,105 @@ def test_omx_xort32_gpu_k2880_tail_trailing_inf_acts_and_fp32() -> None:
     import mlx.core as mx
 
     rng = np.random.default_rng(6401)
-    # 1. K=2880 half-group tail (2880 % 128 == 64) + K=100 trailing-K non-mod64 with Inf/1e37 padding
-    for k_dim, n_dim in ((2880, 16), (100, 16)):
-        wh, sh, wh_np, sh_np = _make_random_xort3_tensors(rng, 2, n_dim, k_dim, scale_std=0.01)
-        xp_np, xm_np = _make_random_xort_tensors(rng, 2, n_dim, k_dim, L=12, scale_std=0.01)
+    # 1. K=2880 half-group tail (2880 % 128 == 64) + K=100 trailing-K non-mod64 with contiguous row-1 Inf/1e37 poison
+    from fast_shared.xort3_metal import dequantize_xort3_g128_np
+
+    for k_dim, i_dim in ((2880, 64), (100, 64)):
+        n_dim = 16
+        wh, sh, wh_np, sh_np = _make_random_xort3_tensors(rng, 2, n_dim, k_dim, scale_std=0.008)
+        xp_np, xm_np = _make_random_xort_tensors(rng, 2, n_dim, k_dim, L=12, scale_std=0.008)
         xp, xm = mx.array(xp_np, dtype=mx.uint32), mx.array(xm_np, dtype=mx.uint32)
-        # Put Inf/1e37 immediately past row 0 (and at tail of row 1) so any out-of-bounds read produces NaN
-        x_raw = (rng.standard_normal((2, k_dim)) * 0.1).astype(np.float32)
-        x_raw[0, 0] = 0.0
-        x_bf = mx.array(x_raw, dtype=mx.bfloat16)
-        x_poison = mx.concatenate(
-            [x_bf, mx.full((2, 64), float("inf"), dtype=mx.bfloat16)], axis=1
-        )[:, :k_dim]
-        mx.eval(x_poison)  # guard: allow-eval
-        eids = mx.array([[0, 2], [1, 3]], dtype=mx.uint32)
-        for dtype_x in (mx.bfloat16, mx.float32):
-            xin = x_poison if dtype_x == mx.bfloat16 else x_poison.astype(mx.float32)  # guard: allow-fp32
-            out = omx.moe_xort_mixed_qmv(
-                xin,
-                eids,
-                n_dim=n_dim,
-                k_dim=k_dim,
-                n_hot=2,
-                hot_format="xort3_g128",
-                L=12,
-                w_hot=wh,
-                s_hot=sh,
-                xort_packed=xp,
-                xort_meta=xm,
-                prefill_dequant_min_m=16,
-            )
-            mx.eval(out)  # guard: allow-eval
-            got = np.asarray(out.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
-            assert np.all(np.isfinite(got)), f"Non-finite output for k={k_dim}, dtype={dtype_x}"
+        w_ref_hot = dequantize_xort3_g128_np(wh_np, sh_np, K=k_dim)
+        w_ref_cold = dequantize_xor_trellis_np(xp_np, xm_np, K=k_dim, L=12)
+        x_row0 = (rng.standard_normal((1, k_dim)) * 0.08).astype(np.float32)
+        x_row0[0, 0] = 0.0
+        for poison_val in (float("inf"), 1e37):
+            x_row1 = np.full((1, k_dim), poison_val, dtype=np.float32)
+            x_bf = mx.contiguous(mx.array(np.concatenate([x_row0, x_row1], axis=0), dtype=mx.bfloat16))
+            mx.eval(x_bf)  # guard: allow-eval
+            x0_ref = np.asarray(x_bf[:1].astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+            lhs = mx.array([0, 0], dtype=mx.uint32)
+            rhs = mx.array([0, 2], dtype=mx.uint32)
+            for dtype_x in (mx.bfloat16, mx.float32):
+                xin = x_bf if dtype_x == mx.bfloat16 else x_bf.astype(mx.float32)  # guard: allow-fp32
+                out = omx.moe_xort_mixed_qmv(
+                    xin,
+                    rhs,
+                    lhs_indices=lhs,
+                    n_dim=n_dim,
+                    k_dim=k_dim,
+                    n_hot=2,
+                    hot_format="xort3_g128",
+                    L=12,
+                    w_hot=wh,
+                    s_hot=sh,
+                    xort_packed=xp,
+                    xort_meta=xm,
+                    prefill_dequant_min_m=16,
+                )
+                mx.eval(out)  # guard: allow-eval
+                got = np.asarray(out.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+                assert np.all(np.isfinite(got)), f"Non-finite output for k={k_dim}, poison={poison_val}, dtype={dtype_x}"
+                ref0 = np.stack([(w_ref_hot[0] @ x0_ref[0]), (w_ref_cold[0] @ x0_ref[0])], axis=0)
+                tol = 2e-3 if dtype_x == mx.bfloat16 else 1e-4
+                assert float(np.max(np.abs(got - ref0))) <= tol, (
+                    f"k={k_dim} poison={poison_val} dtype={dtype_x} max_abs={np.max(np.abs(got - ref0)):.6f}"
+                )
+
+    # 1b. SwitchGLU contiguous row-1 Inf/1e37 poison checked directly against reference_omx_xort_moe_np
+    for k_p, i_p in ((192, 64), (100, 64)):
+        gu_wh, gu_sh, gu_wh_np, gu_sh_np = _make_random_xort3_tensors(rng, 2, 2 * i_p, k_p, scale_std=0.01)
+        dn_wh, dn_sh, dn_wh_np, dn_sh_np = _make_random_xort3_tensors(rng, 2, k_p, i_p, scale_std=0.01)
+        gu_xp_np, gu_xm_np = _make_random_xort_tensors(rng, 2, 2 * i_p, k_p, L=12, scale_std=0.01)
+        dn_xp_np, dn_xm_np = _make_random_xort_tensors(rng, 2, k_p, i_p, L=12, scale_std=0.01)
+        r0 = (rng.standard_normal((1, k_p)) * 0.1).astype(np.float32)
+        r1 = np.where(np.arange(k_p)[None, :] % 2 == 0, float("inf"), 1e37).astype(np.float32)
+        x_pair = mx.contiguous(mx.array(np.concatenate([r0, r1], axis=0), dtype=mx.bfloat16))
+        mx.eval(x_pair)  # guard: allow-eval
+        eids_p = np.array([[0, 2]], dtype=np.int32)
+        out_p = omx.moe_xort_mixed_switch_glu(
+            x_pair[:1],
+            mx.array(eids_p.astype(np.uint32)),
+            k_dim=k_p,
+            interm_dim=i_p,
+            n_hot=2,
+            hot_format="xort3_g128",
+            L=12,
+            act="swiglu",
+            gu_layout="split",
+            gu_w_hot=gu_wh,
+            gu_s_hot=gu_sh,
+            gu_xort_packed=mx.array(gu_xp_np, dtype=mx.uint32),
+            gu_xort_meta=mx.array(gu_xm_np, dtype=mx.uint32),
+            dn_w_hot=dn_wh,
+            dn_s_hot=dn_sh,
+            dn_xort_packed=mx.array(dn_xp_np, dtype=mx.uint32),
+            dn_xort_meta=mx.array(dn_xm_np, dtype=mx.uint32),
+            prefill_dequant_min_m=16,
+        )
+        mx.eval(out_p)  # guard: allow-eval
+        ref_p = omx.reference_omx_xort_moe_np(
+            np.asarray(x_pair[:1].astype(mx.float32), dtype=np.float32),  # guard: allow-fp32
+            eids_p,
+            k_dim=k_p,
+            interm_dim=i_p,
+            n_hot=2,
+            hot_format="xort3_g128",
+            L=12,
+            act="swiglu",
+            gu_layout="split",
+            gu_w_hot=gu_wh_np,
+            gu_s_hot=gu_sh_np,
+            gu_xort_packed=gu_xp_np,
+            gu_xort_meta=gu_xm_np,
+            dn_w_hot=dn_wh_np,
+            dn_s_hot=dn_sh_np,
+            dn_xort_packed=dn_xp_np,
+            dn_xort_meta=dn_xm_np,
+        )
+        got_p = np.asarray(out_p.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        assert np.all(np.isfinite(got_p))
+        assert float(np.max(np.abs(got_p - ref_p))) <= 2e-3
 
     # 2. All activations + split/interleaved layouts
     k_dim, i_dim = 128, 64
@@ -1246,3 +1312,119 @@ def test_grouped_decode_64_tasks_mixed_hot_gpu_parity(hot_format: str) -> None:
     mx.eval(ref, grp)  # guard: allow-eval
     diff = float(np.max(np.abs(np.asarray(grp.astype(mx.float32)) - np.asarray(ref.astype(mx.float32)))))  # guard: allow-fp32
     assert diff <= 2e-3, f"hot_format={hot_format} grouped vs ungrouped max_abs={diff:.6f}"
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="Apple Silicon Metal GPU required")
+@pytest.mark.parametrize(
+    ("hot_format", "n_hot"),
+    [("none", 0), ("mxfp4", 4), ("affine_q4_g64", 4), ("xort3_g128", 4), ("xort3_g128", 8)],
+)
+@pytest.mark.parametrize("act", ["clamped_swiglu", "swiglu", "geglu"])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_grouped_decode_fused_all_formats_acts_and_bias_gpu_parity(
+    hot_format: str, n_hot: int, act: str, has_bias: bool
+) -> None:
+    """Verify fused grouped decode (`m_tasks=16 <= fused_gu_max_m=64`) across all 4 formats, `has_cold=False`, 3 acts, and bias."""
+    import mlx.core as mx
+
+    rng = np.random.default_rng(9100 + n_hot * 17 + len(hot_format) + len(act) + int(has_bias))
+    b_sz, top_k, num_experts, k_dim, i_dim = 4, 4, 8, 192, 64
+    e_cold = num_experts - n_hot
+    gu_wh = gu_sh = gu_bh = dn_wh = dn_sh = dn_bh = None
+    gu_wh_np = gu_sh_np = gu_bh_np = dn_wh_np = dn_sh_np = dn_bh_np = None
+    if hot_format == "mxfp4":
+        gu_wh, gu_sh, gu_wh_np, gu_sh_np = _make_random_hot_mxfp4(rng, n_hot, 2 * i_dim, k_dim, scale_std=0.012)
+        dn_wh, dn_sh, dn_wh_np, dn_sh_np = _make_random_hot_mxfp4(rng, n_hot, k_dim, i_dim, scale_std=0.012)
+    elif hot_format == "affine_q4_g64":
+        gu_wh, gu_sh, gu_bh, gu_wh_np, gu_sh_np, gu_bh_np = _make_random_hot_affine_q4(rng, n_hot, 2 * i_dim, k_dim, scale_std=0.012)
+        dn_wh, dn_sh, dn_bh, dn_wh_np, dn_sh_np, dn_bh_np = _make_random_hot_affine_q4(rng, n_hot, k_dim, i_dim, scale_std=0.012)
+    elif hot_format == "xort3_g128":
+        gu_wh, gu_sh, gu_wh_np, gu_sh_np = _make_random_xort3_tensors(rng, n_hot, 2 * i_dim, k_dim, scale_std=0.012)
+        dn_wh, dn_sh, dn_wh_np, dn_sh_np = _make_random_xort3_tensors(rng, n_hot, k_dim, i_dim, scale_std=0.012)
+    gu_xp = gu_xm = dn_xp = dn_xm = None
+    gu_xp_np = gu_xm_np = dn_xp_np = dn_xm_np = None
+    if e_cold > 0:
+        gu_xp_np, gu_xm_np = _make_random_xort_tensors(rng, e_cold, 2 * i_dim, k_dim, L=12, scale_std=0.01)
+        dn_xp_np, dn_xm_np = _make_random_xort_tensors(rng, e_cold, k_dim, i_dim, L=12, scale_std=0.01)
+        gu_xp, gu_xm = mx.array(gu_xp_np, dtype=mx.uint32), mx.array(gu_xm_np, dtype=mx.uint32)
+        dn_xp, dn_xm = mx.array(dn_xp_np, dtype=mx.uint32), mx.array(dn_xm_np, dtype=mx.uint32)
+    gu_b_np = (rng.standard_normal((num_experts, 2 * i_dim)) * 0.01).astype(np.float16) if has_bias else None
+    dn_b_np = (rng.standard_normal((num_experts, k_dim)) * 0.01).astype(np.float16) if has_bias else None
+    x_bf = mx.array((rng.standard_normal((b_sz, k_dim)) * 0.12).astype(np.float32), dtype=mx.bfloat16)
+    mx.eval(x_bf)  # guard: allow-eval
+    # Force repeated expert runs of size 4 (both hot and cold when mixed) so B_tile=4 actually triggers!
+    eids_np = np.array([[0, 1, 4, 5]] * b_sz, dtype=np.int32)
+    eids = mx.array(eids_np.astype(np.uint32), dtype=mx.uint32)
+    kw = dict(
+        k_dim=k_dim, interm_dim=i_dim, n_hot=n_hot, hot_format=hot_format, L=12,
+        act=act, gu_layout="split",
+        gu_w_hot=gu_wh, gu_s_hot=gu_sh, gu_b_hot=gu_bh,
+        gu_xort_packed=gu_xp, gu_xort_meta=gu_xm,
+        dn_w_hot=dn_wh, dn_s_hot=dn_sh, dn_b_hot=dn_bh,
+        dn_xort_packed=dn_xp, dn_xort_meta=dn_xm,
+        gu_bias=mx.array(gu_b_np, dtype=mx.bfloat16) if gu_b_np is not None else None,
+        dn_bias=mx.array(dn_b_np, dtype=mx.bfloat16) if dn_b_np is not None else None,
+        fused_gu_max_m=64,
+        prefill_dequant_min_m=64,
+    )
+    ungrp = omx.moe_xort_mixed_switch_glu(x_bf, eids, group_decode_tasks=False, **kw)
+    grp = omx.moe_xort_mixed_switch_glu(x_bf, eids, group_decode_tasks=True, **kw)
+    mx.eval(ungrp, grp)  # guard: allow-eval
+    ref_np = omx.reference_omx_xort_moe_np(
+        np.asarray(x_bf.astype(mx.float32), dtype=np.float32),  # guard: allow-fp32
+        eids_np,
+        k_dim=k_dim, interm_dim=i_dim, n_hot=n_hot, hot_format=hot_format, L=12,
+        act=act, gu_layout="split",
+        gu_w_hot=gu_wh_np, gu_s_hot=gu_sh_np, gu_b_hot=gu_bh_np,
+        gu_xort_packed=gu_xp_np, gu_xort_meta=gu_xm_np,
+        dn_w_hot=dn_wh_np, dn_s_hot=dn_sh_np, dn_b_hot=dn_bh_np,
+        dn_xort_packed=dn_xp_np, dn_xort_meta=dn_xm_np,
+        gu_bias=gu_b_np, dn_bias=dn_b_np,
+    )
+    grp_np = np.asarray(grp.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    ungrp_np = np.asarray(ungrp.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    assert float(np.max(np.abs(grp_np - ungrp_np))) <= 2e-3
+    assert float(np.max(np.abs(grp_np - ref_np))) <= 2e-3
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="Apple Silicon Metal GPU required")
+def test_omx_xort32_gpu_parity_xort2_l14_cold() -> None:
+    """Verify mixed `xort3_g128` (L=12) hot + `xort2` `L=14` cold GPU parity vs FP32 reference."""
+    import mlx.core as mx
+
+    rng = np.random.default_rng(1414)
+    k_dim, i_dim, n_hot, e_cold = 192, 64, 4, 4
+    gu_wh, gu_sh, gu_wh_np, gu_sh_np = _make_random_xort3_tensors(rng, n_hot, 2 * i_dim, k_dim, scale_std=0.012)
+    dn_wh, dn_sh, dn_wh_np, dn_sh_np = _make_random_xort3_tensors(rng, n_hot, k_dim, i_dim, scale_std=0.012)
+    gu_xp_np, gu_xm_np = _make_random_xort_tensors(rng, e_cold, 2 * i_dim, k_dim, L=14, scale_std=0.01)
+    dn_xp_np, dn_xm_np = _make_random_xort_tensors(rng, e_cold, k_dim, i_dim, L=14, scale_std=0.01)
+    x_bf = mx.array((rng.standard_normal((4, k_dim)) * 0.12).astype(np.float32), dtype=mx.bfloat16)
+    mx.eval(x_bf)  # guard: allow-eval
+    eids_np = np.array([[0, 4, 1, 5], [2, 6, 3, 7], [0, 7, 3, 4], [1, 6, 2, 5]], dtype=np.int32)
+    scores_np = rng.dirichlet(np.ones(4), size=4).astype(np.float32)
+    out = omx.moe_xort_mixed_switch_glu(
+        x_bf,
+        mx.array(eids_np.astype(np.uint32)),
+        k_dim=k_dim, interm_dim=i_dim, n_hot=n_hot, hot_format="xort3_g128", L=14,
+        act="swiglu", gu_layout="split",
+        gu_w_hot=gu_wh, gu_s_hot=gu_sh,
+        gu_xort_packed=mx.array(gu_xp_np, dtype=mx.uint32), gu_xort_meta=mx.array(gu_xm_np, dtype=mx.uint32),
+        dn_w_hot=dn_wh, dn_s_hot=dn_sh,
+        dn_xort_packed=mx.array(dn_xp_np, dtype=mx.uint32), dn_xort_meta=mx.array(dn_xm_np, dtype=mx.uint32),
+        scores=mx.array(scores_np, dtype=mx.float32),  # guard: allow-fp32
+        prefill_dequant_min_m=64,
+    )
+    mx.eval(out)  # guard: allow-eval
+    ref = omx.reference_omx_xort_moe_np(
+        np.asarray(x_bf.astype(mx.float32), dtype=np.float32),  # guard: allow-fp32
+        eids_np,
+        k_dim=k_dim, interm_dim=i_dim, n_hot=n_hot, hot_format="xort3_g128", L=14,
+        act="swiglu", gu_layout="split",
+        gu_w_hot=gu_wh_np, gu_s_hot=gu_sh_np,
+        gu_xort_packed=gu_xp_np, gu_xort_meta=gu_xm_np,
+        dn_w_hot=dn_wh_np, dn_s_hot=dn_sh_np,
+        dn_xort_packed=dn_xp_np, dn_xort_meta=dn_xm_np,
+        scores=scores_np,
+    )
+    got = np.asarray(out.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+    assert float(np.max(np.abs(got - ref))) <= 2e-3

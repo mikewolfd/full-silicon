@@ -1226,7 +1226,7 @@ def _clean_config_quantization_overrides(cfg_raw: dict[str, Any], num_layers: in
 
 def _copy_auxiliary_files(source_dir: Path, output_dir: Path) -> None:
     """Copy tokenizer, chat template, and auxiliary JSON/Python metadata files verbatim."""
-    skip_exact = {"config.json", "model.safetensors.index.json", "expert_permutation.json"}
+    skip_exact = {"config.json", "model.safetensors.index.json", "expert_permutation.json", "pack_manifest.json"}
     for item in sorted(source_dir.iterdir()):
         if item.name in skip_exact or item.name.endswith(".safetensors") or item.name.startswith("."):
             continue
@@ -2311,8 +2311,8 @@ def pack_omx_xort_checkpoint(
         raise ValueError(f"expert_chunk must be >= 1, got {expert_chunk}")
     if int(n_alpha) < 1:
         raise ValueError(f"n_alpha must be >= 1, got {n_alpha}")
-    if stream_bf16_lm_head and bf16_expert_source is None:
-        raise ValueError("stream_bf16_lm_head=True requires bf16_expert_source")
+    if stream_bf16_lm_head and not (bf16_expert_source is not None or bf16_base_url or bf16_url_map):
+        raise ValueError("stream_bf16_lm_head=True requires bf16_expert_source (or bf16_base_url/bf16_url_map)")
     if stream_hf_shards and bf16_expert_source is None and not bf16_base_url and not bf16_url_map:
         raise ValueError("stream_hf_shards=True requires bf16_expert_source (or bf16_base_url/bf16_url_map)")
 
@@ -2461,13 +2461,42 @@ def _pack_omx_xort_checkpoint_guarded(
     if resume and saved_perm_path.is_file():
         saved_perm_data = json.loads(saved_perm_path.read_text(encoding="utf-8"))
 
+    def _check_omx_lossy_fences(check_hot: bool, check_cold: bool) -> None:
+        if eff_hot_from_base and check_hot:
+            if not base_has_experts:
+                raise ValueError(
+                    "hot_from_base=True requires expert tensors in source_dir; pass --no-hot-from-base with bf16_expert_source"
+                )
+            if base_is_quantized and (hfmt == "xort3_g128" or not base_is_bit_exact_q4_g64) and not allow_lossy_hot_repack:
+                raise ValueError(
+                    f"Refusing lossy cascaded hot-expert repack from quantized base checkpoint to "
+                    f"hot_format={hfmt!r} (fs-bgpy / Wave 0B). Pass bf16_expert_source with "
+                    "hot_from_base=False (or a dense BF16 source_dir), or pass allow_lossy_hot_repack=True "
+                    "strictly for ablation runs."
+                )
+        if (not has_bf16_source) and check_cold:
+            if not base_has_experts:
+                raise ValueError("source_dir lacks expert tensors and bf16_expert_source was not provided")
+            if base_is_quantized and not allow_lossy_cold_repack:
+                raise ValueError(
+                    "Refusing lossy cascaded cold-expert repack oQ4e/quantized -> xort2 "
+                    "(Wave 0B FAIL_ROUTE_TO_BF16_STREAM: E4/E2 = 0.1169, +10.57% excess MSE at L=12; "
+                    "E4/E2 = 0.1211, +11.01% excess MSE at L=14). Pass bf16_expert_source "
+                    "(with stream_hf_shards=True for HF repos) or a dense BF16 source_dir, or pass "
+                    "allow_lossy_cold_repack=True strictly for synthetic/ablation runs."
+                )
+
     n_hot_seq: list[int] | None = None
     proxy_target_bits: float = DEFAULT_TARGET_AVG_BITS
+    early_slots: int | None = None
     if n_hot is not None:
         if isinstance(n_hot, (int, np.integer)) and not isinstance(n_hot, bool):
             n_hot_seq = [int(n_hot)] * l_cnt
         elif isinstance(n_hot, Sequence) and not isinstance(n_hot, (str, bytes, bytearray)):
-            n_hot_seq = [int(v) for v in n_hot]
+            raw_nh = list(n_hot)
+            if any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) for v in raw_nh):
+                raise ValueError(f"n_hot sequence elements must be ints (not bool), got {n_hot!r}")
+            n_hot_seq = [int(v) for v in raw_nh]
             if len(n_hot_seq) != l_cnt:
                 raise ValueError(f"len(n_hot)={len(n_hot_seq)} != num_layers={l_cnt}")
         else:
@@ -2492,6 +2521,7 @@ def _pack_omx_xort_checkpoint_guarded(
                 )
             frac = (tb - cold_bpw) / (hot_bpw - cold_bpw)
             slots = int(round(frac * float(l_cnt * e_cnt)))
+            early_slots = slots
             proxy_target_bits = 3.0 + float(slots) / float(max(1, l_cnt * e_cnt))
     elif hfmt == "none":
         n_hot_seq = [0] * l_cnt
@@ -2499,6 +2529,12 @@ def _pack_omx_xort_checkpoint_guarded(
         n_hot_seq = [int(v) for v in saved_perm_data["n_hot_per_layer"]]
     else:
         raise ValueError(f"Specify n_hot or target_avg_bits when hot_format={hfmt!r}")
+
+    # Fail-closed Wave 0B / lossy-hot check BEFORE loading the 35B model for calibration or scanning shards!
+    if n_hot_seq is not None:
+        _check_omx_lossy_fences(any(v > 0 for v in n_hot_seq), any(v < e_cnt for v in n_hot_seq))
+    elif early_slots is not None:
+        _check_omx_lossy_fences(hfmt != "none" and early_slots > 0, hfmt == "none" or early_slots < l_cnt * e_cnt)
 
     eff_permutations = permutations
     if (
@@ -2646,30 +2682,8 @@ def _pack_omx_xort_checkpoint_guarded(
     any_hot = any(v > 0 for v in n_hot_list)
     any_cold = any(v < e_cnt for v in n_hot_list)
 
-    # Fail-closed Wave 0B + fs-bgpy cascaded-repack fences BEFORE creating `odir` or downloading shards!
-    if eff_hot_from_base and any_hot:
-        if not base_has_experts:
-            raise ValueError(
-                "hot_from_base=True requires expert tensors in source_dir; pass --no-hot-from-base with bf16_expert_source"
-            )
-        if base_is_quantized and (hfmt == "xort3_g128" or not base_is_bit_exact_q4_g64) and not allow_lossy_hot_repack:
-            raise ValueError(
-                f"Refusing lossy cascaded hot-expert repack from quantized base checkpoint to "
-                f"hot_format={hfmt!r} (fs-bgpy / Wave 0B). Pass bf16_expert_source with "
-                "hot_from_base=False (or a dense BF16 source_dir), or pass allow_lossy_hot_repack=True "
-                "strictly for ablation runs."
-            )
-    if (not has_bf16_source) and any_cold:
-        if not base_has_experts:
-            raise ValueError("source_dir lacks expert tensors and bf16_expert_source was not provided")
-        if base_is_quantized and not allow_lossy_cold_repack:
-            raise ValueError(
-                "Refusing lossy cascaded cold-expert repack oQ4e/quantized -> xort2 "
-                "(Wave 0B FAIL_ROUTE_TO_BF16_STREAM: E4/E2 = 0.1169, +10.57% excess MSE at L=12; "
-                "E4/E2 = 0.1211, +11.01% excess MSE at L=14). Pass bf16_expert_source "
-                "(with stream_hf_shards=True for HF repos) or a dense BF16 source_dir, or pass "
-                "allow_lossy_cold_repack=True strictly for synthetic/ablation runs."
-            )
+    # Re-check Wave 0B + fs-bgpy fences on the final solved allocation BEFORE creating `odir` or downloading shards!
+    _check_omx_lossy_fences(any_hot, any_cold)
 
     perm_sha256 = hashlib.sha256(
         json.dumps(new_to_old_list, separators=(",", ":")).encode("utf-8")
@@ -2694,6 +2708,7 @@ def _pack_omx_xort_checkpoint_guarded(
         "strip_vision": bool(strip_vision),
         "n_alpha": int(n_alpha),
         "scale_dtype": str(scale_dtype),
+        "max_shard_bytes": int(max_shard_bytes),
         "allow_lossy_hot_repack": bool(allow_lossy_hot_repack),
         "allow_lossy_cold_repack": bool(allow_lossy_cold_repack),
     }
@@ -3247,6 +3262,10 @@ def _pack_omx_xort_checkpoint_guarded(
     if len(manifest.completed_layers) != l_cnt:
         missing_l = sorted(set(range(l_cnt)) - set(manifest.completed_layers))
         raise RuntimeError(f"Incomplete oMX pack: missing layers {missing_l}")
+    if stream_bf16_lm_head and has_bf16_source and "aux_lm_head" not in manifest.completed_aux:
+        raise RuntimeError(
+            f"Incomplete oMX pack: missing streamed BF16 lm_head (`aux_lm_head`) from {source_repo_id!r}"
+        )
 
     # Finalize index, auxiliary files, expert_permutation.json, config.json, pack_manifest.json
     weight_map_out: dict[str, str] = {}

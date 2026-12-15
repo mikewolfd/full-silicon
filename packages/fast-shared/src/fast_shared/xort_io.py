@@ -876,11 +876,14 @@ class OmxXortSwitchGLUAdapter(nn.Module):
             if val is not None:
                 self[name] = val
         self._weights_cache: Any | None = None
+        self._weights_cache_ids: tuple[int, ...] | None = None
 
     def as_weights(self) -> Any:
         from .moe_xort_mixed_metal import OmxXortMoEWeights
 
-        if self._weights_cache is None:
+        vals = {name: self.get(name) for name in _OMX_ADAPTER_TENSOR_FIELDS}
+        cur_ids = tuple(id(vals[name]) for name in _OMX_ADAPTER_TENSOR_FIELDS)
+        if self._weights_cache is None or self._weights_cache_ids != cur_ids:
             self._weights_cache = OmxXortMoEWeights(
                 k_dim=self.k_dim,
                 interm_dim=self.interm_dim,
@@ -892,19 +895,20 @@ class OmxXortSwitchGLUAdapter(nn.Module):
                 gu_layout=self.gu_layout,
                 swiglu_limit=self.swiglu_limit,
                 swiglu_alpha=self.swiglu_alpha,
-                gu_w_hot=self.get("gu_w_hot"),
-                gu_s_hot=self.get("gu_s_hot"),
-                gu_b_hot=self.get("gu_b_hot"),
-                gu_xort_packed=self.get("gu_xort_packed"),
-                gu_xort_meta=self.get("gu_xort_meta"),
-                dn_w_hot=self.get("dn_w_hot"),
-                dn_s_hot=self.get("dn_s_hot"),
-                dn_b_hot=self.get("dn_b_hot"),
-                dn_xort_packed=self.get("dn_xort_packed"),
-                dn_xort_meta=self.get("dn_xort_meta"),
-                gu_bias=self.get("gu_bias"),
-                dn_bias=self.get("dn_bias"),
+                gu_w_hot=vals["gu_w_hot"],
+                gu_s_hot=vals["gu_s_hot"],
+                gu_b_hot=vals["gu_b_hot"],
+                gu_xort_packed=vals["gu_xort_packed"],
+                gu_xort_meta=vals["gu_xort_meta"],
+                dn_w_hot=vals["dn_w_hot"],
+                dn_s_hot=vals["dn_s_hot"],
+                dn_b_hot=vals["dn_b_hot"],
+                dn_xort_packed=vals["dn_xort_packed"],
+                dn_xort_meta=vals["dn_xort_meta"],
+                gu_bias=vals["gu_bias"],
+                dn_bias=vals["dn_bias"],
             )
+            self._weights_cache_ids = cur_ids
         return self._weights_cache
 
     def forward_sorted(self, x: mx.array, experts: mx.array) -> tuple[mx.array, mx.array]:
@@ -1219,7 +1223,7 @@ def load_xort_switch_glu_adapter(
     manifest: XortLayerManifest,
     lut_mode: str = "auto",
     act: str = "swiglu",
-) -> FastXortSwitchGLUAdapter:
+) -> FastXortSwitchGLUAdapter | OmxXortSwitchGLUAdapter:
     tensors = load_xort_layer_tensors(xort_dir, layer_idx, rel_file)
     return _build_xort_switch_glu_from_tensors(
         tensors, layer_idx, manifest=manifest, lut_mode=lut_mode, act=act
