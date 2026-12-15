@@ -37,6 +37,11 @@ QSA_INDEXER_MAX_SCRATCH_CAP_BYTES: int = 128 * 1024 * 1024
 _QSA_INDEXER_MIN_SCRATCH_BYTES: int = 4096
 _QSA_INDEXER_SCRATCH_STEP_BYTES: int = 8 * 1024 * 1024
 _QSA_INDEXER_HEADROOM_DIVISOR: int = 32
+_QSA_INDEXER_FALLBACK_SCRATCH_MULT: int = 6
+_HOST_BUCKET_16G_BYTES: int = (33 << 30) // 2  # 16.5 GiB (covers 8/16 GB decimal & binary)
+_HOST_BUCKET_24G_BYTES: int = 28 << 30         # 28 GiB (covers 24 GB decimal & binary)
+_HOST_BUCKET_36G_BYTES: int = 40 << 30         # 40 GiB (covers 36 GB decimal & binary)
+_INT32_MAX: int = 0x7FFFFFFF
 _INV_SQRT_128: float = 1.0 / math.sqrt(128.0)
 _METAL_AVAILABLE: bool | None = None
 
@@ -64,10 +69,11 @@ def resolve_qsa_indexer_scratch_config(
     Explicit integer overrides are validated (rejecting booleans/non-integers and values `< 1`)
     and returned verbatim. When `max_scratch_bytes` is `None`, scales adaptively from the host
     memory bucket and Two-Cap UMA headroom (`fast_shared.kv_quant.estimate_uma_headroom_bytes`),
-    staying at `8 MiB` (`QSA_INDEXER_MAX_SCRATCH_BYTES`) on `<= 16 GB` hosts or under memory
-    pressure, and capping at `32 MiB` (`24 GB`), `64 MiB` (`36 GB`), and `128 MiB` (`48 GB+`)
-    so `T_c` stays `128–256` through `512K` context on `36/48 GB` hosts while remaining bounded
-    to `<= headroom // 32` (`~headroom // 16` including Top-K scratch).
+    using an `8 MiB` (`QSA_INDEXER_MAX_SCRATCH_BYTES`) floor on `<= 16 GB` hosts or under memory
+    pressure (so score scratch stays at `8 MiB` even if `headroom < 256 MiB`), and capping at
+    `32 MiB` (`24 GB`), `64 MiB` (`36 GB`), and `128 MiB` (`48 GB+`) so `T_c` stays `128–256`
+    through `512K` context on `36/48 GB` hosts while staying `<= headroom // 32` above the floor
+    (`<= ~2x` including `hist11` Top-K scratch, or `~6x` on the non-`hist11` `uint64` fallback).
     """
     resolved_t = (
         QSA_INDEXER_MAX_T_CHUNK
@@ -94,12 +100,11 @@ def resolve_qsa_indexer_scratch_config(
         else _require_int(available_bytes, "available_bytes", minimum=0)
     )
 
-    host_gib = eff_host / float(1 << 30)
-    if eff_host <= 0 or host_gib <= 16.5:
+    if eff_host <= _HOST_BUCKET_16G_BYTES:
         bucket_cap = QSA_INDEXER_MAX_SCRATCH_BYTES
-    elif host_gib <= 28.0:
+    elif eff_host <= _HOST_BUCKET_24G_BYTES:
         bucket_cap = 32 * 1024 * 1024
-    elif host_gib <= 40.0:
+    elif eff_host <= _HOST_BUCKET_36G_BYTES:
         bucket_cap = 64 * 1024 * 1024
     else:
         bucket_cap = QSA_INDEXER_MAX_SCRATCH_CAP_BYTES
@@ -111,7 +116,7 @@ def resolve_qsa_indexer_scratch_config(
         headroom = eff_headroom
     elif host_bytes is not None or eff_used is not None or eff_avail is not None:
         headroom = estimate_uma_headroom_bytes(
-            host_bytes=eff_host if eff_host > 0 else None,
+            host_bytes=eff_host if host_bytes is not None else None,
             used_bytes=eff_used,
             available_bytes=eff_avail,
             respect_env=(host_bytes is None),
@@ -451,6 +456,26 @@ def fused_qsa_indexer_score_and_mask_metal(
     return scores
 
 
+def _topk_tile_scratch_bytes(n_rows: int, n_cols: int, k: int) -> int:
+    """Estimate unevaluated scratch bytes for scoring + selecting top-`k` on `[1, n_rows, n_cols]`."""
+    base = n_rows * n_cols * 4
+    if n_cols <= k or should_use_hist11_topk_metal(n_rows, n_cols, k):
+        return base
+    return base * _QSA_INDEXER_FALLBACK_SCRATCH_MULT
+
+
+def _mx_complete_to_i32(complete: mx.array, n_sz: int) -> mx.array:
+    """Validate integer dtype and clamp `complete` into `[0, min(n_sz, INT32_MAX)]` as `int32`."""
+    if not mx.issubdtype(complete.dtype, mx.integer):
+        raise TypeError(f"complete must have integer dtype, got {complete.dtype}")
+    hi = min(n_sz, _INT32_MAX)
+    if complete.dtype == mx.int32:
+        return mx.clip(complete, 0, hi)
+    if complete.dtype == mx.uint64:
+        return mx.minimum(complete, mx.array(hi, dtype=mx.uint64)).astype(mx.int32)
+    return mx.clip(complete.astype(mx.int64), 0, hi).astype(mx.int32)
+
+
 def _select_topk_from_scores(
     scores: mx.array,
     complete: mx.array,
@@ -485,7 +510,7 @@ def _stream_topk_over_n_tiles(
     for ns in range(0, n_eff, n_chunk):
         ne = min(n_eff, ns + n_chunk)
         n_len = ne - ns
-        comp_rel = mx.minimum(mx.maximum(comp_slice - ns, 0), n_len)
+        comp_rel = mx.minimum(mx.maximum(mx.maximum(comp_slice, 0) - ns, 0), n_len)
         tile_sc = fused_qsa_indexer_score_and_mask_metal(
             q_slice,
             k_slice[:, ns:ne, :],
@@ -587,10 +612,11 @@ def _normalize_max_complete(value: Any, b_sz: int, n_sz: int) -> list[int]:
     if isinstance(value, (int, np.integer)):
         return [min(n_sz, int(value))] * b_sz
     if isinstance(value, (Sequence, np.ndarray)) and not isinstance(value, (str, bytes, bytearray)):
-        if isinstance(value, np.ndarray) and (
-            value.ndim != 1 or value.dtype == np.bool_ or value.dtype.kind not in "iu"
-        ):
-            raise ValueError("max_complete ndarray must be 1D with integer dtype")
+        if isinstance(value, np.ndarray):
+            if value.dtype == np.bool_ or value.dtype.kind not in "iu":
+                raise TypeError(f"max_complete must have integer dtype, got {value.dtype}")
+            if value.ndim != 1:
+                raise ValueError(f"Expected 1D max_complete ndarray, got shape {value.shape}")
         if len(value) != b_sz:
             raise ValueError(f"Expected max_complete length {b_sz}, got {len(value)}")
         return [min(n_sz, _require_int(v, f"max_complete[{bi}]")) for bi, v in enumerate(value)]
@@ -605,12 +631,13 @@ def _host_complete_to_mx(
     t_sz: int,
     n_sz: int,
 ) -> mx.array:
+    hi = min(n_sz, _INT32_MAX)
     if isinstance(host_complete, int):
-        return mx.full((b_sz, t_sz), max(0, min(host_complete, n_sz)), dtype=mx.int32)
+        return mx.full((b_sz, t_sz), max(0, min(host_complete, hi)), dtype=mx.int32)
     if isinstance(host_complete, np.ndarray):
-        return mx.array(host_complete.clip(0, n_sz).astype(np.int32, copy=False), dtype=mx.int32)
+        return mx.array(host_complete.clip(0, hi).astype(np.int32, copy=False), dtype=mx.int32)
     return mx.array(
-        [[max(0, min(v, n_sz)) for v in row] for row in host_complete],
+        [[max(0, min(v, hi)) for v in row] for row in host_complete],
         dtype=mx.int32,
     )
 
@@ -631,14 +658,19 @@ def fused_qsa_indexer_select_topk_metal(
     """Chunked (`T_c <= 256`) + causal upper-tile-skip + AttnEx streaming Top-K block selection (`fs-1wj2`, `fs-2bq2`).
 
     Prevents `[B, T, N]` (`16 GiB` at `128K`) FP32 score-matrix OOMs by bounding peak intermediate
-    indexer scratch to `<= max_scratch_bytes` (when omitted, resolved adaptively from Two-Cap UMA
-    headroom via :func:`resolve_qsa_indexer_scratch_config`: `8 MiB` `QSA_INDEXER_MAX_SCRATCH_BYTES`
-    baseline/floor on `<= 16 GB` hosts, up to `32 MiB` on `24 GB`, `64 MiB` on `36 GB`, and
-    `128 MiB` on `48 GB+`; `<= ~2x` including Top-K scratch). Assembles `[B, T, k]` strictly on
-    device via tile concatenation (zero per-tile GPU->CPU `np.asarray` copies) and avoids the
-    upfront host read of `complete` when counts are already supplied on host (`complete` as an
-    `int`/sequence/`ndarray`, `complete_host`, or `max_complete` upper bound), preserving exact
-    `stable_ties=True` Top-K block parity across `B >= 1` and `L = 2K..1M+`.
+    indexer score scratch to `<= max_scratch_bytes` (when omitted, resolved adaptively from Two-Cap
+    UMA headroom via :func:`resolve_qsa_indexer_scratch_config`: `8 MiB`
+    `QSA_INDEXER_MAX_SCRATCH_BYTES` floor on `<= 16 GB` hosts or under memory pressure, up to
+    `32 MiB` on `24 GB`, `64 MiB` on `36 GB`, and `128 MiB` on `48 GB+`; `<= ~2x` including
+    `hist11` Top-K scratch, or `~6x` on the non-`hist11` `uint64` `argpartition` fallback, which
+    is weighted into pending-tile flushes). Assembles `[B, T, k]` strictly on device via tile
+    concatenation (zero per-tile GPU->CPU `np.asarray` copies) and avoids the upfront host read of
+    `complete` when counts are already supplied on host (`complete` as an `int`/sequence/`ndarray`).
+    When `complete` is an `mx.array`, callers may pass at most one of `complete_host` or
+    `max_complete` as **trusted host upper bounds** (`>= complete`) used solely for chunk sizing
+    and causal upper-tile skipping (exact masking still reads `complete`); passing either alongside
+    a non-`mx.array` `complete` raises `ValueError`. Preserves exact `stable_ties=True` Top-K block
+    parity across `B >= 1` and `L = 2K..1M+`.
     """
     k_int = _require_int(k, "k", minimum=1)
     if stream_n_chunk is not None:
@@ -664,14 +696,18 @@ def fused_qsa_indexer_select_topk_metal(
     complete_is_mx = isinstance(complete, mx.array)
     host_complete: int | np.ndarray | list[list[int]] | None = None
     if complete_is_mx:
+        if not mx.issubdtype(complete.dtype, mx.integer):
+            raise TypeError(f"complete must have integer dtype, got {complete.dtype}")
         if tuple(int(x) for x in complete.shape) != (b_sz, t_sz):
             raise ValueError(f"Expected complete shape {(b_sz, t_sz)}, got {complete.shape}")
         if complete_host is not None:
             host_complete = _normalize_host_complete(complete_host, "complete_host", b_sz, t_sz)
     else:
+        if complete_host is not None or max_complete is not None:
+            raise ValueError(
+                "complete_host and max_complete may only be passed when complete is an mx.array"
+            )
         host_complete = _normalize_host_complete(complete, "complete", b_sz, t_sz)
-        if complete_host is not None:
-            _normalize_host_complete(complete_host, "complete_host", b_sz, t_sz)
 
     row_upper_bounds = (
         _normalize_max_complete(max_complete, b_sz, n_sz) if max_complete is not None else None
@@ -691,19 +727,18 @@ def fused_qsa_indexer_select_topk_metal(
 
     if n_sz <= k_int:
         comp_mx = (
-            complete.astype(mx.int32)
+            _mx_complete_to_i32(complete, n_sz)
             if complete_is_mx
             else _host_complete_to_mx(host_complete, b_sz, t_sz, n_sz)  # type: ignore[arg-type]
         )
-        eff_comp = mx.minimum(comp_mx, n_sz)
         idx_k = mx.arange(k_int, dtype=mx.int32)[None, None, :]
-        return mx.where(idx_k < eff_comp[..., None], idx_k, mx.array(-1, dtype=mx.int32))
+        return mx.where(idx_k < comp_mx[..., None], idx_k, mx.array(-1, dtype=mx.int32))
 
     # Avoid probing live UMA headroom on tiny calls that always fit in the 8 MiB floor.
     full_score_bytes = b_sz * t_sz * n_sz * 4
     if max_scratch_bytes is None and eff_stream_n is None and full_score_bytes <= QSA_INDEXER_MAX_SCRATCH_BYTES:
         comp_mx = (
-            complete
+            _mx_complete_to_i32(complete, n_sz)
             if complete_is_mx
             else _host_complete_to_mx(host_complete, b_sz, t_sz, n_sz)  # type: ignore[arg-type]
         )
@@ -722,7 +757,7 @@ def fused_qsa_indexer_select_topk_metal(
     # Fast zero-sync single-shot path when the entire `[B, T, N]` score tensor fits comfortably in budget.
     if eff_stream_n is None and full_score_bytes <= budget:
         comp_mx = (
-            complete
+            _mx_complete_to_i32(complete, n_sz)
             if complete_is_mx
             else _host_complete_to_mx(host_complete, b_sz, t_sz, n_sz)  # type: ignore[arg-type]
         )
@@ -732,7 +767,7 @@ def fused_qsa_indexer_select_topk_metal(
         return _select_topk_from_scores(scores, comp_mx, k_int)
 
     comp_i32 = (
-        mx.contiguous(complete.astype(mx.int32))
+        mx.contiguous(_mx_complete_to_i32(complete, n_sz))
         if complete_is_mx
         else _host_complete_to_mx(host_complete, b_sz, t_sz, n_sz)  # type: ignore[arg-type]
     )
@@ -811,7 +846,7 @@ def fused_qsa_indexer_select_topk_metal(
                 eff_n_chunk = n_eff
 
             if eff_n_chunk < n_eff:
-                stream_tile_bytes = t_c * eff_n_chunk * 4
+                stream_tile_bytes = _topk_tile_scratch_bytes(t_c, eff_n_chunk, k_int)
                 if pending_tile_evals and (pending_scratch_bytes + stream_tile_bytes) > budget:
                     mx.eval(*pending_tile_evals)  # guard: allow-eval
                     pending_tile_evals.clear()
@@ -826,7 +861,7 @@ def fused_qsa_indexer_select_topk_metal(
                     force_metal=force_metal,
                 )
             else:
-                tile_scratch_bytes = t_c * n_eff * 4
+                tile_scratch_bytes = _topk_tile_scratch_bytes(t_c, n_eff, k_int)
                 if pending_tile_evals and (pending_scratch_bytes + tile_scratch_bytes) > budget:
                     mx.eval(*pending_tile_evals)  # guard: allow-eval
                     pending_tile_evals.clear()
