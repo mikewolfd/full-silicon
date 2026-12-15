@@ -3842,19 +3842,38 @@ class MMapEmbeddingTable:
             raise ValueError("MMapEmbeddingTable is closed")
         lead_shape: tuple[int, ...]
         if host_token_ids is not None:
+            if isinstance(host_token_ids, mx.array):
+                raise TypeError("host_token_ids must be a host array/sequence/int, not mx.array")
+            if isinstance(host_token_ids, (bool, np.bool_)):
+                raise TypeError("host_token_ids cannot be bool")
+            if isinstance(host_token_ids, (str, bytes, bytearray)):
+                raise TypeError(
+                    f"Unsupported host_token_ids type {type(host_token_ids).__name__}"
+                )
             if isinstance(host_token_ids, (int, np.integer)):
                 host_shape: tuple[int, ...] = ()
                 ids_flat = np.array([int(host_token_ids)], dtype=np.int64)
             else:
-                host_arr = np.asarray(host_token_ids, dtype=np.int64)
+                raw_host = np.asarray(host_token_ids)
+                if raw_host.dtype == np.bool_ or (
+                    raw_host.size > 0 and not np.issubdtype(raw_host.dtype, np.integer)
+                ):
+                    raise TypeError(
+                        f"host_token_ids must have integer dtype, got {raw_host.dtype}"
+                    )
+                host_arr = raw_host.astype(np.int64, copy=False)
                 host_shape = tuple(int(d) for d in host_arr.shape)
                 ids_flat = host_arr.reshape(-1)
             if isinstance(tokens, (mx.array, np.ndarray)):
                 lead_shape = tuple(int(d) for d in tokens.shape)
+            elif isinstance(tokens, (bool, np.bool_)):
+                raise TypeError("tokens cannot be bool")
             elif isinstance(tokens, (int, np.integer)):
                 lead_shape = ()
+            elif isinstance(tokens, Sequence) and not isinstance(tokens, (str, bytes, bytearray)):
+                lead_shape = tuple(int(d) for d in np.asarray(tokens).shape)
             else:
-                lead_shape = host_shape
+                raise TypeError(f"Unsupported tokens type {type(tokens).__name__}")
             if int(ids_flat.size) != math.prod(lead_shape) or (
                 host_shape != lead_shape and len(host_shape) > 1
             ):

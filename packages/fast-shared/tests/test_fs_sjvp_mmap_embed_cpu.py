@@ -617,3 +617,22 @@ def test_host_token_ids_bypasses_mx_array_sync_and_validates_shape(
             _ = emb(mx.zeros((2, 3), dtype=mx.int32), host_token_ids=[1, 2])
         with pytest.raises(ValueError, match="host_token_ids"):
             _ = emb(mx.zeros((2, 3), dtype=mx.int32), host_token_ids=np.zeros((3, 2), dtype=np.int32))
+
+        # Sequence `tokens` preserves shape and fails closed on mismatch or invalid type.
+        out_seq = emb([[0, 0, 0], [0, 0, 0]], host_token_ids=[1, 2, 3, 4, 5, 6])
+        assert tuple(out_seq.shape) == (2, 3, hidden)
+        np.testing.assert_array_equal(_decode_row_ids(out_seq), [[1, 2, 3], [4, 5, 6]])
+        for bad_tok, bad_host, exc in [
+            ([[0, 0, 0], [0, 0, 0]], [1, 2], ValueError),
+            ((0, 0, 0), [], ValueError),
+            (None, [1, 2], TypeError),
+            ("ab", [1, 2], TypeError),
+            (True, 1, TypeError),
+            (mx.array([[0]]), True, TypeError),
+            (mx.array([0, 0]), np.array([True, False]), TypeError),
+            (mx.array([0]), [1.9], TypeError),
+            (mx.array([0]), mx.array([3], dtype=mx.int32), TypeError),
+            (mx.array([0]), "3", TypeError),
+        ]:
+            with pytest.raises(exc):
+                _ = emb(bad_tok, host_token_ids=bad_host)  # type: ignore[arg-type]
