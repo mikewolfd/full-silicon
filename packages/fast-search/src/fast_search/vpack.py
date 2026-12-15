@@ -683,6 +683,39 @@ def _rotate_query_cpu(
     return q_rot, q_sq, q_const
 
 
+def _maxsim_query_l2_scale(
+    q_rot: np.ndarray,
+    q_sq: np.ndarray,
+    *,
+    coherence_weight: float = 1.0,
+) -> float:
+    """Compute MaxSim adaptive rerank query L2 error scale with 0 B cross-token coherence guard (`fs-fib2`).
+
+    When multiple query tokens are positively correlated (e.g., ColBERT ``[MASK]`` padding) and
+    collide onto the same document token ``j*``, the MaxSim residual scales with ``||sum_t q_t||_2``
+    rather than the independent-hit ``sqrt(sum_t ||q_t||^2)``. Since FWHT is orthogonal,
+    ``||sum_t q_rot[t]||_2 == ||sum_t q_c[t]||_2`` with zero extra index memory and zero inflation
+    on independent/orthogonal query tokens.
+    """
+    if (
+        isinstance(coherence_weight, (bool, np.bool_))
+        or not isinstance(coherence_weight, (int, float, np.floating, np.integer))
+        or not math.isfinite(float(coherence_weight))
+        or float(coherence_weight) < 0.0
+    ):
+        raise ValueError(f"coherence_weight must be a finite float >= 0, got {coherence_weight!r}")
+    sum_sq = max(0.0, float(np.sum(q_sq, dtype=np.float64)))
+    if q_rot.size == 0 or sum_sq == 0.0:
+        return 0.0
+    c = float(coherence_weight)
+    if q_rot.ndim == 1 or int(q_rot.shape[0]) <= 1 or c == 0.0:
+        return math.sqrt(sum_sq)
+    sum_vec = np.sum(q_rot, axis=0, dtype=np.float64)
+    sum_vec_sq = float(np.dot(sum_vec, sum_vec))
+    excess = max(0.0, sum_vec_sq - sum_sq)
+    return math.sqrt(sum_sq + c * excess)
+
+
 def prepare_queries_cpu(
     q_f32: np.ndarray,
     mu_f32: np.ndarray,
@@ -5627,7 +5660,7 @@ class CompressedVPackIndex:
                     ord_loc = np.lexsort((sub_ids, -sub_est))
                     c_ids_sparse[qi] = sub_ids[ord_loc]
                     c_sc_sparse[qi] = sub_est[ord_loc]
-                    q_l2_sparse[qi] = float(np.sqrt(np.sum(q_sq)))
+                    q_l2_sparse[qi] = _maxsim_query_l2_scale(q_rot, q_sq)
                 elif rr_store is not None:
                     loc_c = (
                         np.argpartition(-doc_sc, eff_r - 1)[:eff_r]
@@ -5736,7 +5769,7 @@ class CompressedVPackIndex:
                     if use_adaptive_dense_f:
                         assert c_sc_all is not None and q_l2_all is not None
                         c_sc_all[qi, : int(c_sc.size)] = c_sc
-                        q_l2_all[qi] = float(np.sqrt(np.sum(q_sq)))
+                        q_l2_all[qi] = _maxsim_query_l2_scale(q_rot, q_sq)
             if rr_store is not None:
                 assert c_ids_all is not None
                 if use_adaptive_dense_f:
@@ -6553,7 +6586,7 @@ class CompressedVPackIndex:
                     if use_adaptive_ms:
                         assert c_sc_all is not None and q_l2_all is not None
                         c_sc_all[qi, : int(c_sc.size)] = c_sc
-                        q_l2_all[qi] = float(np.sqrt(np.sum(q_sq)))
+                        q_l2_all[qi] = _maxsim_query_l2_scale(q_rot, q_sq)
             if rr_store is not None:
                 assert c_ids_all is not None
                 if use_adaptive_ms:

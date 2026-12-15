@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import plistlib
+import subprocess
+import sys
 from functools import lru_cache
 from typing import Any
 
@@ -648,6 +651,97 @@ def _build_gw1b_4bq_dense_fused_topk_kernel(
     return kern, vecs_per_tg
 
 
+@lru_cache(maxsize=1)
+def _detect_apple_gpu_cores() -> int | None:
+    """Return host Apple GPU core count via stdlib `ioreg` (cached once; `None` if unavailable)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        raw = subprocess.check_output(
+            ["ioreg", "-r", "-d", "1", "-c", "AGXAccelerator", "-a"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        items = plistlib.loads(raw)
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict):
+                    cores = entry.get("gpu-core-count")
+                    if isinstance(cores, int) and not isinstance(cores, bool) and cores > 0:
+                        return cores
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_gw1b_4bq_fused_topk_dispatch(
+    n_q: int,
+    n_vecs: int,
+    eff_k: int,
+    vecs_per_tg: int,
+    *,
+    p_split: int | None = None,
+    m_per_subwarp: int | None = None,
+    gpu_cores: int | None = None,
+) -> tuple[int, int]:
+    """Select `(eff_p, eff_m)` for `gw1b_4bq_dense_fused_topk_metal` (`fs-bspv`).
+
+    Avoids GPU core starvation at `B=1` (`eff_p=128, eff_m=2` for wide GPUs / `gpu_cores > 12` or
+    unknown, and `eff_p=48, eff_m=2` for `<= 12`-core Base M4/M5 GPUs to avoid `argpartition`
+    tail overhead) and eliminates the `eff_p=4 -> eff_m=8` occupancy/register-pressure cliff at
+    `B=8..16` (`eff_p=32, eff_m=2`), while clamping automatic `eff_p` to `ceil(n_vecs / vecs_per_tg)`
+    so small `N` never launches idle threadgroups and never escalates `eff_m` past `2`.
+    """
+    if n_q <= 0 or n_vecs <= 0 or eff_k <= 0 or vecs_per_tg <= 0:
+        raise ValueError(
+            "Expected positive dispatch dimensions, got "
+            f"n_q={n_q}, n_vecs={n_vecs}, eff_k={eff_k}, vecs_per_tg={vecs_per_tg}"
+        )
+    if gpu_cores is not None:
+        if isinstance(gpu_cores, bool) or int(gpu_cores) <= 0:
+            raise ValueError(f"gpu_cores must be a positive int or None, got {gpu_cores!r}")
+        gpu_cores = int(gpu_cores)
+    k_clamped = min(eff_k, n_vecs)
+    max_useful_p = max(1, (n_vecs + vecs_per_tg - 1) // vecs_per_tg)
+
+    if m_per_subwarp is not None:
+        eff_m = int(m_per_subwarp)
+        if eff_m not in (2, 4, 8):
+            raise ValueError(f"m_per_subwarp must be 2, 4, or 8, got {eff_m}")
+    else:
+        eff_m = 2
+
+    if p_split is None:
+        if n_q == 1:
+            target_p = 48 if (gpu_cores is not None and gpu_cores <= 12) else 128
+        elif n_q <= 4:
+            target_p = 64
+        elif n_q <= 16:
+            target_p = 32
+        elif n_q <= 32:
+            target_p = 16
+        else:
+            target_p = 8
+        slots_per_p = vecs_per_tg * eff_m
+        min_p_for_margin = (max(k_clamped * 2, 64) + slots_per_p - 1) // slots_per_p
+        eff_p = min(max_useful_p, max(target_p, min_p_for_margin))
+    else:
+        eff_p = max(1, int(p_split))
+        if m_per_subwarp is None and eff_p < max_useful_p:
+            min_raw = max(k_clamped * 2, 64)
+            if eff_p * vecs_per_tg * 2 >= min_raw:
+                eff_m = 2
+            elif eff_p * vecs_per_tg * 4 >= min_raw:
+                eff_m = 4
+            else:
+                eff_m = 8
+
+    if eff_p * vecs_per_tg * eff_m < k_clamped:
+        eff_p = (k_clamped + vecs_per_tg * eff_m - 1) // (vecs_per_tg * eff_m)
+
+    return eff_p, eff_m
+
+
 def gw1b_4bq_dense_fused_topk_metal(
     q_planes: Any,
     q_delta: Any,
@@ -661,7 +755,17 @@ def gw1b_4bq_dense_fused_topk_metal(
     m_per_subwarp: int | None = None,
     smaller_id_wins: bool = True,
 ) -> tuple[Any, Any]:
-    """Single-pass fused Metal `gw1b_fwht` 4bQ scan + per-subwarp register Top-K -> `(ids_u32 [Q, eff_k], scores_f32 [Q, eff_k])` (`fs-v1z4`)."""
+    """Single-pass fused Metal `gw1b_fwht` 4bQ scan + per-subwarp register Top-K -> `(ids_u32 [Q, eff_k], scores_f32 [Q, eff_k])` (`fs-v1z4`).
+
+    Exactness contract:
+      - Returned scores are exact against `gw1b_4bq_dense_batch_score_metal` for every returned ID.
+      - Top-K ID selection is guaranteed 100% exact (including deterministic `smaller_id_wins` tie-breaking)
+        whenever `n_vecs <= eff_p * vecs_per_tg * eff_m` (every strided subwarp scans `<= eff_m` vectors).
+      - When `n_vecs > eff_p * vecs_per_tg * eff_m`, each of the `S = eff_p * vecs_per_tg` strided subwarps
+        keeps its top `eff_m` candidates in registers (`eff_m=2` under automatic dispatch), so tail ranks may
+        incur probabilistic subwarp collisions when `eff_k / S` is large (top-1 and top-10 remain exact across
+        tested workloads up to `N=248K, k=256, B=1..32`). Returned rows are unordered (`argpartition`).
+    """
     mx = _resolve_use_metal(True)
     assert mx is not None
     n_q = int(q_delta.shape[0])
@@ -677,35 +781,15 @@ def gw1b_4bq_dense_fused_topk_metal(
     lanes = 8 if (n_words % 8 == 0) else 4
     vecs_per_tg = 4 * (32 // lanes)
 
-    if p_split is None:
-        if n_q == 1:
-            if n_vecs >= 500_000:
-                eff_p = 64
-            elif n_vecs >= 65_536:
-                eff_p = 32
-            else:
-                eff_p = max(1, min(16, (n_vecs + vecs_per_tg - 1) // vecs_per_tg))
-        elif n_q <= 4:
-            eff_p = 16
-        elif n_q <= 16:
-            eff_p = 4
-        else:
-            eff_p = 1
-    else:
-        eff_p = max(1, int(p_split))
-
-    if m_per_subwarp is None:
-        if eff_p * vecs_per_tg * 2 >= max(eff_k * 2, 64):
-            eff_m = 2
-        elif eff_p * vecs_per_tg * 4 >= max(eff_k * 2, 64):
-            eff_m = 4
-        else:
-            eff_m = 8
-    else:
-        eff_m = int(m_per_subwarp)
-
-    if eff_p * vecs_per_tg * eff_m < eff_k:
-        eff_p = (eff_k + vecs_per_tg * eff_m - 1) // (vecs_per_tg * eff_m)
+    eff_p, eff_m = _resolve_gw1b_4bq_fused_topk_dispatch(
+        n_q,
+        n_vecs,
+        eff_k,
+        vecs_per_tg,
+        p_split=p_split,
+        m_per_subwarp=m_per_subwarp,
+        gpu_cores=_detect_apple_gpu_cores() if p_split is None else None,
+    )
 
     kern, vpt = _build_gw1b_4bq_dense_fused_topk_kernel(
         d_valid, m_per_subwarp=eff_m, smaller_id_wins=smaller_id_wins
