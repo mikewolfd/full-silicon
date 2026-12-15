@@ -666,6 +666,7 @@ def test_substrate_modules_zero_mlx_torch_scipy_import_cpu() -> None:
         "import fast_shared.bench\n"
         "import fast_shared.outcome_eval\n"
         "import fast_shared.outcome_eval.parity\n"
+        "import fast_shared.outcome_eval.coding\n"
         "import fast_shared.outcome_eval.metrics\n"
         "import fast_shared.outcome_eval.hub_loader\n"
         "import fast_shared.outcome_eval.hardest\n"
@@ -949,4 +950,217 @@ def test_dvfs_prewarm_gpu_only_in_vpack_peers_and_capabilities_fs_a2g6(
     ns_gpu = types.SimpleNamespace(worker_suite="prefix-tree", no_wired_limit=True, worker_out_file=None)
     assert bcap_mod._run_worker_main(ns_gpu) == 0
     assert len(prewarm_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# 11. fs-28fe: Exact full-vocab EAR, EAR@K bound, forking-entropy stratification
+# ---------------------------------------------------------------------------
+
+
+def test_parity_exact_ear_dedup_and_boundaries_cpu() -> None:
+    import fast_shared.outcome_eval.parity as parity_mod
+    import fast_shared.outcome_eval.ptq_freerun as ptq_mod
+
+    # Single source of truth re-export checks (S6).
+    assert ptq_mod.compute_token_kl_and_ear_f64 is parity_mod.compute_token_kl_and_ear_f64
+    assert oe.compute_token_kl_and_ear_f64 is parity_mod.compute_token_kl_and_ear_f64
+
+    rng = np.random.default_rng(20261215)
+    ref = rng.normal(0.0, 2.5, size=(64, 128)).astype(np.float64)
+    cand = ref + rng.normal(0.0, 0.4, size=(64, 128)).astype(np.float64)
+
+    # Identical logits -> exact EAR == 1.0 everywhere.
+    exact = compute_per_file_kl(ref, ref)
+    assert exact["mean_ear"] == 1.0
+    assert exact["p05_ear"] == 1.0
+    assert exact["min_ear"] == 1.0
+    assert exact["forking_ear_top20"] == 1.0
+    assert exact["forking_kl_top20"] == 0.0
+    assert exact["forking_top1_top20"] == 1.0
+    assert all(v == 1.0 for v in exact["per_file_ear"])
+
+    # Exact identity: EAR == 1 - d_TV == sum(min(p, q)) within <= 1e-12.
+    def _softmax_f64(x: np.ndarray) -> np.ndarray:
+        z = x - np.max(x, axis=-1, keepdims=True)
+        e = np.exp(z)
+        return e / np.sum(e, axis=-1, keepdims=True)
+
+    p = _softmax_f64(ref)
+    q = _softmax_f64(cand)
+    ear_tv = 1.0 - 0.5 * np.sum(np.abs(p - q), axis=-1)
+    ear_min = np.sum(np.minimum(p, q), axis=-1)
+
+    tok = parity_mod.compute_token_kl_and_ear_f64(ref, cand)
+    assert "ref_top2_margin" in tok
+    assert np.all((tok["ear"] >= 0.0) & (tok["ear"] <= 1.0))
+    assert float(np.max(np.abs(tok["ear"] - ear_tv))) <= 1e-12
+    assert float(np.max(np.abs(tok["ear"] - ear_min))) <= 1e-12
+
+    tok_fast = parity_mod.compute_token_kl_and_ear_f64(ref, cand, include_top2_margin=False)
+    assert "ref_top2_margin" not in tok_fast
+    assert np.array_equal(tok_fast["ear"], tok["ear"])
+    assert np.array_equal(tok_fast["kl_nats"], tok["kl_nats"])
+
+    pf = compute_per_file_kl(ref, cand)
+    pf_ear = np.asarray(pf["per_file_ear"], dtype=np.float64)
+    assert np.all((pf_ear >= 0.0) & (pf_ear <= 1.0))
+    assert float(np.max(np.abs(pf_ear - ear_tv))) <= 1e-12
+    assert pf["mean_ear"] == pytest.approx(float(np.mean(ear_tv)), abs=1e-12)
+    assert pf["p05_ear"] == pytest.approx(float(np.percentile(ear_tv, 5)), abs=1e-12)
+    assert pf["min_ear"] == pytest.approx(float(np.min(ear_tv)), abs=1e-12)
+    assert pf["mean_ref_entropy"] > 0.0
+    assert pf["n_forking_rows"] >= int(math.ceil(0.20 * 64))
+
+    # Streaming full-vocab helper is invariant to chunk_size.
+    s1 = parity_mod.evaluate_full_vocab_kl_rows(ref, cand, chunk_size=1)
+    s7 = parity_mod.evaluate_full_vocab_kl_rows(ref, cand, chunk_size=7)
+    s128 = parity_mod.evaluate_full_vocab_kl_rows(ref, cand, chunk_size=128)
+    for k in ("mean_kl_nats", "sum_kl_nats", "mean_ear", "p05_ear", "min_ear", "forking_ear_top20", "top1_agreement"):
+        assert s1[k] == pytest.approx(s128[k], abs=1e-12)
+        assert s7[k] == pytest.approx(s128[k], abs=1e-12)
+    assert s128["n_rows"] == 64 and s128["vocab_size"] == 128
+
+    # Single-row, n < 5, n == 5, V == 1, and near-tie boundaries.
+    for n_rows in (1, 2, 4, 5):
+        r_small = np.array([[5.0, 5.0 - 0.5 * i, -2.0] for i in range(n_rows)], dtype=np.float64)
+        c_small = r_small.copy()
+        c_small[0, 1] += 1e-6
+        res_s = compute_per_file_kl(r_small, c_small)
+        assert 1 <= res_s["n_forking_rows"] <= n_rows
+        assert 0.0 <= res_s["forking_ear_top20"] <= 1.0
+
+    v1 = parity_mod.compute_token_kl_and_ear_f64(np.array([[3.0]]), np.array([[-1.0]]))
+    assert v1["ear"][0] == 1.0 and v1["ref_top2_margin"][0] == 0.0
+
+    # NaN / Inf / empty / bad-shape rejection.
+    bad_nan = ref.copy()
+    bad_nan[3, 5] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        compute_per_file_kl(bad_nan, cand)
+    with pytest.raises(ValueError, match="finite"):
+        parity_mod.compute_token_kl_and_ear_f64(bad_nan, cand)
+    bad_inf = cand.copy()
+    bad_inf[0, 0] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        compute_per_file_kl(ref, bad_inf)
+    with pytest.raises(ValueError):
+        parity_mod.evaluate_full_vocab_kl_rows(ref, cand, chunk_size=0)
+    with pytest.raises(ValueError):
+        parity_mod.summarize_forking_top20([], [], [], [])
+
+
+def test_parity_ear_at_k_truncation_bound_and_inversion_recovery_cpu() -> None:
+    import fast_shared.outcome_eval.parity as parity_mod
+
+    rng = np.random.default_rng(99)
+    n, vocab, k = 200, 64, 8
+    ref = rng.normal(0.0, 1.5, size=(n, vocab))
+    cand = ref + rng.normal(0.0, 0.8, size=(n, vocab))
+    p = np.exp(ref - np.max(ref, axis=-1, keepdims=True))
+    p /= np.sum(p, axis=-1, keepdims=True)
+    q = np.exp(cand - np.max(cand, axis=-1, keepdims=True))
+    q /= np.sum(q, axis=-1, keepdims=True)
+    ear_exact = 1.0 - 0.5 * np.sum(np.abs(p - q), axis=-1)
+
+    top_idx = np.argsort(-p, axis=-1)[:, :k]
+    p_top = np.take_along_axis(p, top_idx, axis=-1)
+    q_top = np.take_along_axis(q, top_idx, axis=-1)
+
+    res_2d = parity_mod.compute_ear_at_k(p_top, q_top)
+    gap = ear_exact - res_2d["ear_at_k"]
+    assert np.all(gap >= -1e-12)
+    assert np.all(gap <= res_2d["max_truncation_gap"] + 1e-12)
+    assert res_2d["k"] == k
+
+    # 1D sparse row returns scalar floats obeying the same exact bound.
+    res_1d = parity_mod.compute_ear_at_k(p_top[0], q_top[0])
+    assert isinstance(res_1d["ear_at_k"], float)
+    assert -1e-12 <= (float(ear_exact[0]) - res_1d["ear_at_k"]) <= res_1d["max_truncation_gap"] + 1e-12
+
+    # Validation rejects negative, NaN, and sums > 1 + 1e-6.
+    with pytest.raises(ValueError, match="non-negative"):
+        parity_mod.compute_ear_at_k([-0.1, 0.5], [0.2, 0.5])
+    with pytest.raises(ValueError, match="finite"):
+        parity_mod.compute_ear_at_k([np.nan, 0.5], [0.2, 0.5])
+    with pytest.raises(ValueError, match="sum"):
+        parity_mod.compute_ear_at_k([0.6, 0.6], [0.4, 0.4])
+
+    # Code-boilerplate inversion recovery: 90% peaked low-entropy boilerplate, 10% flat forking tokens.
+    v_inv = 32
+    ref_inv = np.full((100, v_inv), -20.0, dtype=np.float64)
+    # 90 boilerplate rows: p0 ~ 0.999 (tiny realistic entropy spread avoids an 80th-percentile 90-way tie)
+    ref_inv[:90, 0] = 0.0
+    ref_inv[:90, 1] = np.linspace(-10.0, -7.0, 90)
+    # 10 fork rows: nearly uniform across 8 choices (high entropy)
+    ref_inv[90:, :8] = np.linspace(0.07, 0.0, 8)
+
+    # Candidate A: exact on boilerplate, severely corrupted on fork rows.
+    cand_a = ref_inv.copy()
+    cand_a[90:, :8] = -20.0
+    cand_a[90:, 8:16] = 0.0
+    # Candidate B: slight uniform shift on boilerplate (EAR ~ 0.88), exact on fork rows.
+    # mean_ear(A) ~ 0.90 > mean_ear(B) ~ 0.892 (inversion!), while forking_ear_top20(B) = 1.0 >> (A) ~ 0.5.
+    cand_b = ref_inv.copy()
+    cand_b[:90, 1] = math.log(0.12 / 0.88)
+    ma = compute_per_file_kl(ref_inv, cand_a)
+    mb = compute_per_file_kl(ref_inv, cand_b)
+    assert ma["mean_ear"] > mb["mean_ear"]
+    assert mb["forking_ear_top20"] > ma["forking_ear_top20"] + 0.40
+
+    # Single-document KL outlier leverage is bounded under 1 - EAR vs unbounded KLD.
+    base_ref = np.tile(np.array([2.0, 0.0, -2.0, -4.0]), (32, 1))
+    base_cand = base_ref.copy()
+    base_cand[:, 1] += 0.1
+    out_cand = base_cand.copy()
+    out_cand[0, 0] = -40.0
+    out_cand[0, 3] = 40.0
+    m_clean = compute_per_file_kl(base_ref, base_cand)
+    m_out = compute_per_file_kl(base_ref, out_cand)
+    kl_jump = m_out["mean_kl"] - m_clean["mean_kl"]
+    ear_drop = m_clean["mean_ear"] - m_out["mean_ear"]
+    assert ear_drop <= (1.0 / 32.0) + 1e-9
+    assert kl_jump > 10.0 * ear_drop
+
+
+def test_parity_compute_per_file_kl_overhead_within_budget_cpu() -> None:
+    """Verify updated compute_per_file_kl stays <= 1.15x of the legacy 3-exp KL-only loop."""
+    rng = np.random.default_rng(7)
+    ref = rng.normal(0.0, 2.0, size=(16, 32768)).astype(np.float32)
+    cand = (ref + rng.normal(0.0, 0.05, size=ref.shape)).astype(np.float32)
+
+    def _legacy_kl(r_arr: np.ndarray, c_arr: np.ndarray) -> float:
+        total = 0.0
+        for i in range(r_arr.shape[0]):
+            a = np.asarray(r_arr[i], dtype=np.float64).reshape(-1)
+            b = np.asarray(c_arr[i], dtype=np.float64).reshape(-1)
+            assert np.all(np.isfinite(a)) and np.all(np.isfinite(b))
+            a_shift = a - float(np.max(a))
+            b_shift = b - float(np.max(b))
+            log_pa = a_shift - math.log(float(np.sum(np.exp(a_shift))))
+            log_pb = b_shift - math.log(float(np.sum(np.exp(b_shift))))
+            pa = np.exp(log_pa)
+            total += max(0.0, float(np.sum(pa * (log_pa - log_pb))))
+            _ = float(np.max(np.abs(a - b)))
+            _ = int(np.argmax(a)) == int(np.argmax(b))
+        return total
+
+    # Warmup both paths, then take median of interleaved ABBA pairs.
+    _legacy_kl(ref, cand)
+    compute_per_file_kl(ref, cand)
+    t_leg: list[float] = []
+    t_new: list[float] = []
+    for _ in range(7):
+        t0 = time.perf_counter()
+        _legacy_kl(ref, cand)
+        t1 = time.perf_counter()
+        compute_per_file_kl(ref, cand)
+        t2 = time.perf_counter()
+        compute_per_file_kl(ref, cand)
+        t3 = time.perf_counter()
+        _legacy_kl(ref, cand)
+        t4 = time.perf_counter()
+        t_leg.extend((t1 - t0, t4 - t3))
+        t_new.extend((t2 - t1, t3 - t2))
+    ratio = float(np.median(t_new)) / max(1e-9, float(np.median(t_leg)))
+    assert ratio <= 1.15, f"compute_per_file_kl overhead ratio {ratio:.3f}x exceeded 1.15x"
 

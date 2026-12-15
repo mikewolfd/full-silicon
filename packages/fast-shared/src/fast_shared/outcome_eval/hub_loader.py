@@ -29,6 +29,9 @@ ALLOWED_LEGALBENCH_SUBSETS: frozenset[str] = frozenset({"cuad", "contractnli", "
 FORBIDDEN_LONGEMBED_SUBSETS: frozenset[str] = frozenset({"summ_screen_fd"})
 ALLOWED_LONGEMBED_SUBSETS: frozenset[str] = frozenset({"2wikimqa", "passkey", "qmsum"})
 ALLOWED_REWARDBENCH2_SUBSETS: tuple[str, ...] = ("Factuality", "Precise IF", "Math", "Safety", "Focus")
+ALLOWED_CODING_LICENSES: frozenset[str] = frozenset(
+    {"apache-2.0", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "isc", "mit"}
+)
 
 # Official Larson et al. (EMNLP 2019) 10-domain x 15-intent CLINC150 hierarchy (+ "oos").
 CLINC150_DOMAINS: dict[str, tuple[str, ...]] = {
@@ -432,6 +435,8 @@ def download_pinned_file(
         raise ValueError("Refusing excluded LegalBench-RAG subset 'maud' (unverified upstream license)")
     if dataset_key == "longembed" and "summ_screen_fd" in fn_low:
         raise ValueError("Refusing excluded LongEmbed subset 'summ_screen_fd' (CC-BY-SA-4.0)")
+    if dataset_key in ("mbpp", "humaneval_plus"):
+        _require_allowed_coding_license(dataset_key, ds)
 
     base_cache = resolve_cache_dir(cache_dir)
     dest_root = base_cache / dataset_key
@@ -1263,6 +1268,148 @@ def load_livebench_reasoning(
         dataset_key=f"livebench_reasoning:{tier}",
         id_fn=lambda r: r["id"],
         stratum_fn=lambda r: r["task"],
+        total_n=target_n,
+    )
+
+
+def _require_allowed_coding_license(dataset_key: str, ds: Mapping[str, Any]) -> None:
+    """Enforce permissive license allowlist for coding benchmarks before any network/file access."""
+    lic = str(ds.get("license") or "").strip().lower()
+    if lic not in ALLOWED_CODING_LICENSES:
+        raise ValueError(
+            f"Refusing coding dataset {dataset_key!r} with unapproved license {ds.get('license')!r}; "
+            f"allowed={sorted(ALLOWED_CODING_LICENSES)}"
+        )
+
+
+def _infer_python_entry_point(code: str) -> str:
+    m = re.search(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", code, re.M)
+    return m.group(1) if m else ""
+
+
+def load_mbpp(
+    *,
+    tier: str = "tier1",
+    max_items: int | None = None,
+    config: str = "sanitized",
+    split: str = "test",
+    include_challenge_tests: bool = False,
+    lock: Mapping[str, Any] | None = None,
+    lock_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Load commit-pinned ``google-research-datasets/mbpp`` (CC-BY-4.0) via direct Parquet."""
+    if config not in ("sanitized", "full"):
+        raise ValueError(f"Unsupported MBPP config={config!r}; expected 'sanitized' or 'full'")
+    if split not in ("test", "validation", "train", "prompt"):
+        raise ValueError(f"Unsupported MBPP split={split!r}; expected 'test', 'validation', 'train', or 'prompt'")
+    if lock is None:
+        lock, _ = load_lockfile(lock_path)
+    ds = lock["datasets"]["mbpp"]
+    if ds.get("gated", False):
+        raise PermissionError("Refusing gated dataset 'mbpp'")
+    _require_allowed_coding_license("mbpp", ds)
+
+    if config == "sanitized" and split == "test" and ds.get("files"):
+        filename = str(ds["files"][0])
+    else:
+        filename = f"{config}/{split}-00000-of-00001.parquet"
+    p = download_pinned_file(
+        "mbpp", filename, lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
+    )
+    rows = read_jsonl_rows(p) if p.suffix == ".jsonl" else read_parquet_rows(p)
+    items: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        raw_tid = r.get("task_id")
+        tid = int(raw_tid) if raw_tid is not None else idx
+        prompt = str(r.get("prompt") if r.get("prompt") is not None else (r.get("text") or ""))
+        code = str(r.get("code") or "")
+        test_imports = [str(x) for x in (r.get("test_imports") or ())]
+        setup_parts = list(test_imports)
+        raw_setup = str(r.get("test_setup_code") or "").strip()
+        if raw_setup:
+            setup_parts.append(raw_setup)
+        test_list = [str(x) for x in (r.get("test_list") or ())]
+        tests = list(test_list)
+        if include_challenge_tests:
+            tests.extend(str(x) for x in (r.get("challenge_test_list") or ()))
+        items.append(
+            {
+                "id": str(tid),
+                "task_id": tid,
+                "benchmark": "mbpp",
+                "config": config,
+                "split": split,
+                "prompt": prompt,
+                "code": code,
+                "entry_point": _infer_python_entry_point(code),
+                "test_imports": test_imports,
+                "test_setup_code": "\n".join(setup_parts),
+                "test_list": test_list,
+                "tests": tests,
+            }
+        )
+    if max_items is not None:
+        target_n: int | None = int(max_items)
+    elif split == "test":
+        target_n = ds.get(tier, ds.get("tier1", {})).get("n")
+    else:
+        target_n = None
+    if target_n == 0:
+        return []
+    return stratified_sha256_sample(
+        items,
+        dataset_key=f"mbpp:{config}:{split}:{tier}",
+        id_fn=lambda r: r["id"],
+        total_n=target_n,
+    )
+
+
+def load_humaneval_plus(
+    *,
+    tier: str = "tier1",
+    max_items: int | None = None,
+    lock: Mapping[str, Any] | None = None,
+    lock_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Load commit-pinned ``evalplus/humanevalplus`` (Apache-2.0) via direct Parquet/JSONL."""
+    if lock is None:
+        lock, _ = load_lockfile(lock_path)
+    ds = lock["datasets"]["humaneval_plus"]
+    if ds.get("gated", False):
+        raise PermissionError("Refusing gated dataset 'humaneval_plus'")
+    _require_allowed_coding_license("humaneval_plus", ds)
+
+    p = download_pinned_file(
+        "humaneval_plus", ds["files"][0], lock=lock, cache_dir=cache_dir, local_files_only=local_files_only
+    )
+    rows = read_jsonl_rows(p) if p.suffix == ".jsonl" else read_parquet_rows(p)
+    items: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        tid = str(r.get("task_id") or f"HumanEval/{idx}")
+        test_src = str(r.get("test") or "")
+        items.append(
+            {
+                "id": tid,
+                "task_id": tid,
+                "benchmark": "humaneval_plus",
+                "prompt": str(r.get("prompt") or ""),
+                "canonical_solution": str(r.get("canonical_solution") or ""),
+                "entry_point": str(r.get("entry_point") or ""),
+                "test": test_src,
+                "tests": test_src,
+            }
+        )
+    target_n = int(max_items) if max_items is not None else ds.get(tier, ds.get("tier1", {})).get("n")
+    if target_n == 0:
+        return []
+    return stratified_sha256_sample(
+        items,
+        dataset_key=f"humaneval_plus:{tier}",
+        id_fn=lambda r: r["id"],
         total_n=target_n,
     )
 
@@ -2786,6 +2933,7 @@ def stage_tier_datasets(
 
 
 __all__ = [
+    "ALLOWED_CODING_LICENSES",
     "ALLOWED_LEGALBENCH_SUBSETS",
     "ALLOWED_LONGEMBED_SUBSETS",
     "ALLOWED_REWARDBENCH2_SUBSETS",
@@ -2811,6 +2959,7 @@ __all__ = [
     "load_doclaynet_gov",
     "load_extractbench",
     "load_fintabnet_otsl",
+    "load_humaneval_plus",
     "load_ifbench_test",
     "load_ifeval",
     "load_jsonschemabench",
@@ -2820,6 +2969,7 @@ __all__ = [
     "load_lockfile",
     "load_longembed_subset",
     "load_math_500",
+    "load_mbpp",
     "load_mmlu_redux",
     "load_nanobeir_subset",
     "load_olmocr_bench",

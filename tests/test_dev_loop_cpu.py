@@ -191,6 +191,65 @@ def test_layer_a_kl_track_verdicts_pass_warn_kill_cpu() -> None:
     assert any("top1_agreement" in r for r in res_flip["reasons"])
 
 
+def test_layer_a_kl_gate_nonblocking_forking_ear_telemetry_cpu() -> None:
+    """Verify fs-28fe additive EAR/forking keys and strictly non-blocking divergence warning."""
+    # 1. Identical logits: EAR == 1.0, no divergence warning.
+    ref_same = np.array([[4.0, 1.0, -1.0, -2.0]] * 10, dtype=np.float32)
+    res_same = dl.evaluate_layer_a_kl_gate(ref_same, ref_same.copy(), track="quantization")
+    assert res_same["verdict"] == "PASS"
+    assert res_same["mean_ear"] == 1.0
+    assert res_same["p05_ear"] == 1.0
+    assert res_same["forking_ear_top20"] == 1.0
+    assert res_same["forking_kl_top20"] == 0.0
+    assert res_same["forking_top1_top20"] == 1.0
+    assert res_same["forking_ear_divergence"] is False
+    assert res_same["forking_ear_warning"] is None
+
+    # 2. High-entropy forking EAR gap while mean_ear >= 0.94 -> warning=True, verdict stays PASS (non-blocking!).
+    ref_div = np.full((50, 16), -20.0, dtype=np.float32)
+    ref_div[:40, 0] = 0.0
+    ref_div[:40, 1] = np.linspace(-10.0, -7.0, 40)  # low-entropy boilerplate
+    ref_div[40:, 0] = 1.0
+    ref_div[40:, 1:4] = 0.0  # higher-entropy fork rows (20% of rows)
+    cand_div = ref_div.copy()
+    # Keep top-1 unchanged and mean_kl <= 0.020 while shifting probability mass on fork rows (gap ~ 9.7 pp).
+    cand_div[40:, 0] = 0.50
+    res_div = dl.evaluate_layer_a_kl_gate(ref_div, cand_div, track="quantization")
+    assert res_div["mean_ear"] >= 0.94
+    assert res_div["forking_ear_top20"] < res_div["mean_ear"] - 0.05
+    assert res_div["forking_ear_divergence"] is True
+    assert isinstance(res_div["forking_ear_warning"], str)
+    assert "ptq-freerun" in res_div["forking_ear_warning"]
+    assert res_div["verdict"] == "PASS"
+
+    # 3. Top-1 gap trigger on fork rows (forking_top1_top20 < top1 - 0.10) with tiny EAR shift -> non-blocking PASS.
+    ref_t1 = np.full((50, 16), -20.0, dtype=np.float32)
+    ref_t1[:40, 0] = 0.0
+    ref_t1[:40, 1] = -8.0
+    ref_t1[40:, 0] = 0.02
+    ref_t1[40:, 1] = 0.0
+    cand_t1 = ref_t1.copy()
+    # Flip 2 of 10 fork rows via tiny 0.04 logit swap -> top1=0.96, forking_top1_top20=0.80 (< 0.86), mean_ear ~ 0.999.
+    cand_t1[40:42, 0] = -0.02
+    cand_t1[40:42, 1] = 0.02
+    res_t1 = dl.evaluate_layer_a_kl_gate(ref_t1, cand_t1, track="quantization")
+    assert res_t1["mean_ear"] >= 0.99
+    assert res_t1["forking_top1_top20"] < res_t1["metrics"]["top1_agreement"] - 0.10
+    assert res_t1["forking_ear_divergence"] is True
+    assert res_t1["verdict"] == "PASS"
+
+    # 4. When mean_ear < 0.94, forking_ear_divergence stays False even with a > 5 pp fork gap.
+    cand_low = ref_div.copy()
+    cand_low[:40, 1] = float(np.log(0.08 / 0.92))
+    cand_low[40:, 0] = -0.5
+    cand_low[40:, 1:4] = 0.5
+    res_low = dl.evaluate_layer_a_kl_gate(ref_div, cand_low, track="quantization")
+    assert res_low["mean_ear"] < 0.94
+    assert res_low["forking_ear_top20"] < res_low["mean_ear"] - 0.05
+    assert res_low["forking_ear_divergence"] is False
+    assert res_low["forking_ear_warning"] is None
+
+
 def test_layer_a_shared_prefix_token_exclusion_cpu() -> None:
     # A) 3D per-position logits: prefix positions 0..3 have huge divergence, suffix 4..6 are identical.
     rng = np.random.default_rng(7)

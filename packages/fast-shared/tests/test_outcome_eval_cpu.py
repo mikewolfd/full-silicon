@@ -167,6 +167,8 @@ def test_lockfile_pins_all_20_datasets_and_excludes_restricted_subsets(tmp_path:
         "vrdu_registration",
         "doclaynet_gov",
         "puredocbench_legal_gov",
+        "mbpp",
+        "humaneval_plus",
     }
     assert set(ds.keys()) == expected_keys
     for key, entry in ds.items():

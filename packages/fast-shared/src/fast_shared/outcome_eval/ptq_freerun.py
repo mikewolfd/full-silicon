@@ -56,6 +56,10 @@ from .hub_loader import (
     load_reward_bench_2,
     resolve_cache_dir,
 )
+from .parity import (
+    compute_token_kl_and_ear_f64 as compute_token_kl_and_ear_f64,
+    summarize_forking_top20,
+)
 
 # ---------------------------------------------------------------------------
 # Canonical Constants & Defaults
@@ -699,51 +703,6 @@ def summarize_per_seq_kl(
     }
 
 
-def compute_token_kl_and_ear_f64(
-    ref_logits: np.ndarray,
-    cand_logits: np.ndarray,
-) -> dict[str, np.ndarray]:
-    """Compute exact float64 per-token KL(P||Q), exact full-vocab EAR (1 - d_TV), teacher H(P), and Top-1."""
-    r = np.asarray(ref_logits, dtype=np.float64)
-    t = np.asarray(cand_logits, dtype=np.float64)
-    if r.shape != t.shape or r.ndim != 2 or r.shape[0] == 0 or r.shape[1] == 0:
-        raise ValueError(f"Expected matching non-empty 2D logit arrays [N_tok, V], got {r.shape} vs {t.shape}")
-    if not (np.all(np.isfinite(r)) and np.all(np.isfinite(t))):
-        raise ValueError("ref_logits and cand_logits must contain only finite values")
-
-    r_shift = r - np.max(r, axis=-1, keepdims=True)
-    t_shift = t - np.max(t, axis=-1, keepdims=True)
-    log_p = r_shift - np.log(np.sum(np.exp(r_shift), axis=-1, keepdims=True))
-    log_q = t_shift - np.log(np.sum(np.exp(t_shift), axis=-1, keepdims=True))
-    p = np.exp(log_p)
-    q = np.exp(log_q)
-
-    kl = np.maximum(0.0, np.sum(p * (log_p - log_q), axis=-1))
-    ear = np.clip(1.0 - 0.5 * np.sum(np.abs(p - q), axis=-1), 0.0, 1.0)
-    ref_entropy = np.maximum(0.0, -np.sum(p * log_p, axis=-1))
-    ref_argmax = np.argmax(r, axis=-1).astype(np.int32)
-    cand_argmax = np.argmax(t, axis=-1).astype(np.int32)
-    top1_match = (ref_argmax == cand_argmax)
-
-    if r.shape[1] >= 2:
-        part2 = np.partition(r, -2, axis=-1)[:, -2:]
-        ref_top2_margin = np.maximum(0.0, part2[:, 1] - part2[:, 0])
-    else:
-        ref_top2_margin = np.zeros((r.shape[0],), dtype=np.float64)
-
-    max_abs = np.max(np.abs(r - t), axis=-1)
-    return {
-        "kl_nats": kl,
-        "ear": ear,
-        "ref_entropy": ref_entropy,
-        "ref_argmax": ref_argmax,
-        "cand_argmax": cand_argmax,
-        "top1_match": top1_match,
-        "ref_top2_margin": ref_top2_margin,
-        "max_abs_diff": max_abs,
-    }
-
-
 def aggregate_token_kl_metrics(
     *,
     kl_nats: np.ndarray,
@@ -776,22 +735,14 @@ def aggregate_token_kl_metrics(
         min_tokens=min_tokens,
     )
 
-    # Zero-oracle top-20% high-entropy forking-token stratification (fs-28fe compatible)
-    if n_tok >= 5:
-        ent_thr = float(np.percentile(ent_1d, 80))
-        fork_mask = ent_1d >= ent_thr
-        if not np.any(fork_mask):
-            fork_mask = np.zeros((n_tok,), dtype=np.bool_)
-            fork_mask[int(np.argmax(ent_1d))] = True
-    else:
-        ent_thr = float(np.max(ent_1d))
-        fork_mask = ent_1d >= ent_thr
-
-    n_fork = int(np.sum(fork_mask))
+    # Zero-oracle top-20% high-entropy forking-token stratification (single source of truth in parity.py).
+    fork = summarize_forking_top20(kl_1d, ear_1d, ent_1d, t1_1d)
+    ent_thr = float(fork["forking_entropy_threshold"])
+    n_fork = int(fork["n_forking_rows"])
     mean_ear = float(np.mean(ear_1d))
-    fork_ear = float(np.mean(ear_1d[fork_mask]))
-    fork_kl_mnats = float(np.mean(kl_1d[fork_mask])) * 1e3
-    fork_top1_pct = 100.0 * float(np.mean(t1_1d[fork_mask]))
+    fork_ear = float(fork["forking_ear_top20"])
+    fork_kl_mnats = float(fork["forking_kl_top20"]) * 1e3
+    fork_top1_pct = 100.0 * float(fork["forking_top1_top20"])
 
     out: dict[str, Any] = {
         "n_seqs": int(n_seqs),
