@@ -502,10 +502,13 @@ def allocate_moe_zipf_kkt(
     else:
         for l in range(L):
             row = np.maximum(pi_raw[l], 0.0)
+            pos = row > 0.0
+            r_max = float(np.max(row)) if row.size > 0 else 0.0
+            row = (row / r_max) if r_max > 0.0 else row
             if impute_unvisited == "median":
-                nz = row[row > 0.0]
+                nz = row[pos]
                 fill = float(np.median(nz)) if nz.size > 0 else (1.0 / float(E))
-                row = np.where(row > 0.0, row, fill)
+                row = np.where(pos, row, fill)
             s = float(np.sum(row))
             pi_eff[l] = (row / s) if s > 0.0 else np.full((E,), 1.0 / float(E), dtype=np.float64)
 
@@ -3139,14 +3142,16 @@ def allocate_joint_trunk_moe_rushton(
                     pi_prob[l_idx] = np.clip(row_s * (k_f / r_sum), 0.0, 1.0)
                     continue
                 # Preserve sum == min(top_k, nnz) inside [0, 1] without raising zero-count experts.
-                free_mask = row_s > 0.0
+                # Inspect unscaled `row` so tiny visited values (e.g. 1e-100 next to 1e308) do not
+                # underflow to 0 during `row / r_max`; `sub` is rescaled by `sub_max` below.
+                free_mask = row > 0.0
                 rem = k_f
                 while rem > 0.0 and bool(np.any(free_mask)):
                     n_free = int(np.sum(free_mask))
                     if rem >= float(n_free):
                         pi_prob[l_idx, free_mask] = 1.0
                         break
-                    sub = row_s[free_mask]
+                    sub = row[free_mask]
                     sub_max = float(np.max(sub))
                     if sub_max <= 0.0:
                         pi_prob[l_idx, free_mask] = min(1.0, rem / float(n_free))
