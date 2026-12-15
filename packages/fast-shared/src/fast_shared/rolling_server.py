@@ -26,6 +26,7 @@ from __future__ import annotations
 import collections
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+import inspect
 import json
 import math
 from pathlib import Path
@@ -69,15 +70,24 @@ from fast_shared.server import (
 )
 
 # Kill-list / hardware ceiling constants (apple-silicon-ml-optimizer Rows 45 & 74)
+DEFAULT_MAX_STREAMS_DENSE_8GB: int = 2
+DEFAULT_MAX_STREAMS_DENSE_16GB: int = 4
 DEFAULT_MAX_STREAMS_DENSE_24GB: int = 8
+DEFAULT_MAX_STREAMS_MOE256_8GB: int = 1
+DEFAULT_MAX_STREAMS_MOE256_16GB_DEFAULT: int = 1
+DEFAULT_MAX_STREAMS_MOE256_16GB: int = 2
 DEFAULT_MAX_STREAMS_MOE256_24GB: int = 4
 DEFAULT_MAX_STREAMS_MOE256_DEFAULT_24GB: int = 2
+DEFAULT_MAX_STREAMS_GDN_8GB: int = 1
+DEFAULT_MAX_STREAMS_GDN_16GB: int = 2
 DEFAULT_MAX_STREAMS_GDN_24GB: int = 4
 DEFAULT_MAX_STREAMS_DENSE_48GB: int = 8
 DEFAULT_MAX_STREAMS_MOE256_48GB: int = 8
 DEFAULT_MAX_STREAMS_GDN_48GB: int = 4
 DEFAULT_MIN_FREE_MEM_GIB: float = 1.0
 DEFAULT_RETRY_AFTER_SEC: int = 2
+DEFAULT_SLOT_DOC_CAP_8GB: int = 1024
+DEFAULT_SLOT_DOC_CAP_16GB: int = 2048
 DEFAULT_SLOT_DOC_CAP: int = 4096
 DEFAULT_PREFILL_LEN_GROUP_DELTA: int = 48
 DEFAULT_RADIXFLOW_MAX_SKIPS: int = 4
@@ -150,6 +160,46 @@ def detect_engine_profile(engine: Any) -> dict[str, Any]:
     }
 
 
+def estimate_per_stream_mem_gib(
+    engine: Any | None = None,
+    *,
+    doc_cap_full: int = DEFAULT_SLOT_DOC_CAP,
+    is_moe_256e: bool = False,
+    is_gdn: bool = False,
+    is_moe: bool = False,
+    kv_i8: bool | None = None,
+    kv_mode: str | None = None,
+    gdn_state_mode: str | None = None,
+) -> float:
+    """Return a conservative per-stream unified-memory reservation in GiB for SALT admission."""
+    cap = max(256, int(doc_cap_full))
+    if kv_mode is not None:
+        kv_l = str(kv_mode).strip().lower()
+    elif kv_i8 is True:
+        kv_l = "q8"
+    else:
+        kv_l = str(getattr(engine, "kv_mode", "") or "bf16").strip().lower()
+    if kv_l == "auto":
+        kv_l = "q4_quarot" if cap >= 16384 else "bf16"
+    kv_bpe = 0.625 if "q4" in kv_l else (1.125 if kv_l in ("q8", "i8", "int8") else 2.0)
+
+    raw_gdn = gdn_state_mode if gdn_state_mode is not None else getattr(engine, "gdn_state_mode", None)
+    gdn_l = str(raw_gdn or "int8_ef4").strip().lower()
+    cap_scale = float(cap) / 4096.0
+
+    if is_moe_256e:
+        gdn_gib = 0.03 if ("int8" in gdn_l or "q8" in gdn_l) else (0.04 if "bf16" in gdn_l else 0.08)
+        kv_gib = 0.16 * cap_scale * (kv_bpe / 2.0)
+        scratch_gib = 0.06
+        return round(max(0.08, gdn_gib + kv_gib + scratch_gib), 4)
+    if is_gdn or is_moe:
+        gdn_gib = 0.02 if (is_gdn and ("int8" in gdn_l or "q8" in gdn_l)) else (0.05 if is_gdn else 0.0)
+        kv_gib = 0.10 * cap_scale * (kv_bpe / 2.0)
+        return round(max(0.06, gdn_gib + kv_gib + 0.03), 4)
+    kv_gib = 0.08 * cap_scale * (kv_bpe / 2.0)
+    return round(max(0.04, kv_gib + 0.02), 4)
+
+
 def resolve_safe_max_concurrent_streams(
     requested: int | None = None,
     *,
@@ -161,30 +211,70 @@ def resolve_safe_max_concurrent_streams(
     """Clamp concurrent streaming slots strictly to Apple Silicon safe UMA ceilings.
 
     Enforces dead-ends-registry Rows 7, 17, 45, 74 and SALT (arXiv:2612.11196v1):
-    - ``256E`` MoE: default ``2`` on <= 24 GiB (ceiling ``4``), default ``4`` on 48+ GiB (ceiling ``8``).
-    - Hybrid GDN / non-256E MoE (Qwen3.5, GPT-OSS): default ``4`` on 24/48 GiB (ceiling ``4`` on 24 GiB, ``8`` on 48+ GiB).
-    - Dense pure-attention (Gemma-4): default ``8`` (ceiling ``8`` on <= 24 GiB, ``16`` on 48+ GiB).
-    - Recommends ``int8_ef4`` GDN state mode whenever ``is_gdn`` and ``eff_b >= 8``.
+    - ``256E`` MoE: ``8 GB`` default/ceiling ``1`` (``doc_cap=1024``); ``16 GB`` default ``1`` /
+      ceiling ``2`` (``doc_cap=2048``); ``24 GB`` default ``2`` / ceiling ``4`` (``doc_cap=4096``);
+      ``48+ GB`` default ``4`` / ceiling ``8`` (``doc_cap=4096``).
+    - Hybrid GDN / non-256E MoE (Qwen3.5, GPT-OSS): ``8 GB`` default/ceiling ``1``; ``16 GB``
+      default/ceiling ``2``; ``24 GB`` default/ceiling ``4``; ``48+ GB`` default ``4`` / ceiling ``8``.
+    - Dense pure-attention (Gemma-4): ``8 GB`` ``2``; ``16 GB`` ``4``; ``24 GB`` ``8``;
+      ``48+ GB`` default ``8`` / ceiling ``16``.
+    - Recommends ``int8_ef4`` GDN state mode whenever ``is_gdn`` and (``eff_b >= 8`` or ``<= 16 GB``).
     """
     ram_gib = float(host_ram_gib) if host_ram_gib is not None else float(host_phys_memory_gib(default=0.0))
+    is_8gb_tier = 0.0 < ram_gib <= 8.5
+    is_16gb_tier = 8.5 < ram_gib <= 16.5
     is_24gb_or_less = 0.0 < ram_gib <= 24.5
 
+    if is_8gb_tier:
+        ram_tier = "8gb"
+        rec_doc_cap = DEFAULT_SLOT_DOC_CAP_8GB
+    elif is_16gb_tier:
+        ram_tier = "16gb"
+        rec_doc_cap = DEFAULT_SLOT_DOC_CAP_16GB
+    elif is_24gb_or_less:
+        ram_tier = "24gb"
+        rec_doc_cap = DEFAULT_SLOT_DOC_CAP
+    elif ram_gib <= 0.0:
+        ram_tier = "unknown"
+        rec_doc_cap = DEFAULT_SLOT_DOC_CAP
+    else:
+        ram_tier = "48gb_plus"
+        rec_doc_cap = DEFAULT_SLOT_DOC_CAP
+
     if is_moe_256e:
-        if is_24gb_or_less:
+        if is_8gb_tier:
+            ceiling = DEFAULT_MAX_STREAMS_MOE256_8GB
+            default_b = DEFAULT_MAX_STREAMS_MOE256_8GB
+        elif is_16gb_tier:
+            ceiling = DEFAULT_MAX_STREAMS_MOE256_16GB
+            default_b = DEFAULT_MAX_STREAMS_MOE256_16GB_DEFAULT
+        elif is_24gb_or_less:
             ceiling = DEFAULT_MAX_STREAMS_MOE256_24GB
             default_b = DEFAULT_MAX_STREAMS_MOE256_DEFAULT_24GB
         else:
             ceiling = DEFAULT_MAX_STREAMS_MOE256_48GB
             default_b = DEFAULT_MAX_STREAMS_MOE256_24GB
     elif is_gdn or is_moe:
-        if is_24gb_or_less:
+        if is_8gb_tier:
+            ceiling = DEFAULT_MAX_STREAMS_GDN_8GB
+            default_b = DEFAULT_MAX_STREAMS_GDN_8GB
+        elif is_16gb_tier:
+            ceiling = DEFAULT_MAX_STREAMS_GDN_16GB
+            default_b = DEFAULT_MAX_STREAMS_GDN_16GB
+        elif is_24gb_or_less:
             ceiling = DEFAULT_MAX_STREAMS_GDN_24GB
             default_b = DEFAULT_MAX_STREAMS_GDN_24GB
         else:
             ceiling = DEFAULT_MAX_STREAMS_MOE256_48GB
             default_b = DEFAULT_MAX_STREAMS_GDN_48GB
     else:
-        if is_24gb_or_less:
+        if is_8gb_tier:
+            ceiling = DEFAULT_MAX_STREAMS_DENSE_8GB
+            default_b = DEFAULT_MAX_STREAMS_DENSE_8GB
+        elif is_16gb_tier:
+            ceiling = DEFAULT_MAX_STREAMS_DENSE_16GB
+            default_b = DEFAULT_MAX_STREAMS_DENSE_16GB
+        elif is_24gb_or_less:
             ceiling = DEFAULT_MAX_STREAMS_DENSE_24GB
             default_b = DEFAULT_MAX_STREAMS_DENSE_24GB
         else:
@@ -201,8 +291,17 @@ def resolve_safe_max_concurrent_streams(
         eff_b = min(req_i, ceiling)
         clamped = eff_b < req_i
 
+    rec_per_stream = estimate_per_stream_mem_gib(
+        doc_cap_full=rec_doc_cap,
+        is_moe_256e=bool(is_moe_256e),
+        is_gdn=bool(is_gdn),
+        is_moe=bool(is_moe or is_moe_256e),
+    )
     policy: dict[str, Any] = {
         "host_ram_gib": round(ram_gib, 2),
+        "ram_tier": ram_tier,
+        "is_8gb_tier": is_8gb_tier,
+        "is_16gb_tier": is_16gb_tier,
         "is_24gb_tier": is_24gb_or_less,
         "is_moe_256e": bool(is_moe_256e),
         "is_moe": bool(is_moe or is_moe_256e),
@@ -210,9 +309,11 @@ def resolve_safe_max_concurrent_streams(
         "ceiling": ceiling,
         "default_max_concurrent_streams": default_b,
         "effective_max_concurrent_streams": eff_b,
+        "recommended_doc_cap_full": rec_doc_cap,
+        "recommended_per_stream_mem_gib": rec_per_stream,
         "clamped": clamped,
     }
-    if is_gdn and eff_b >= 8:
+    if is_gdn and (eff_b >= 8 or is_8gb_tier or is_16gb_tier):
         policy["recommended_gdn_state_mode"] = "int8_ef4"
     return eff_b, policy
 
@@ -1639,6 +1740,25 @@ def _encode_messages_for_rolling(
     raise TypeError(f"Engine {type(engine).__name__} exposes no supported tokenizer/encoder")
 
 
+def _has_active_prefix_tree_writer(engine: Any | None, backend: Any | None) -> bool:
+    """Return True when a backend/engine can actually materialize RadixFlow prefixes.
+
+    Without a live ``PrefixTree`` writer (or external ``inflight_prefix_keys`` producer hook),
+    holding back matching queued consumers stalls them for up to ``radixflow_max_skips``
+    admission waves waiting for state that will never be published.
+    """
+    if backend is not None and callable(getattr(backend, "inflight_prefix_keys", None)):
+        return True
+    if backend is not None and getattr(backend, "supports_prefix_tree_write", None) is False:
+        return False
+    if backend is not None and getattr(backend, "_use_prefix_tree", None) is False:
+        return False
+    ptree = getattr(backend, "prefix_tree", None) if backend is not None else None
+    if ptree is None and engine is not None:
+        ptree = getattr(engine, "prefix_tree", None)
+    return ptree is not None
+
+
 def _extract_radixflow_prefix_key(
     prompt_ids: Sequence[int],
     engine: Any | None,
@@ -1651,6 +1771,8 @@ def _extract_radixflow_prefix_key(
         if isinstance(explicit, str) and explicit.strip():
             return explicit.strip()
     ptree = getattr(engine, "prefix_tree", None) if engine is not None else None
+    if ptree is None:
+        return None
     ct = int(getattr(ptree, "chunk_tokens", 256) or 256)
     if ct <= 0 or len(prompt_ids) < ct:
         return None
@@ -1999,25 +2121,74 @@ class Qwen3RollingSlotBackend:
 class Qwen4RollingSlotBackend:
     """Continuous-rolling MoE/GDN slot backend for ``FastQwen4Engine`` / ``FastQwen4Model``.
 
-    Drives ``model.make_rolling_cache(capacity, b_slots, gdn_state_mode=...)`` +
-    ``model.forward_streams(..., slot_ids=...)`` + ``model.lm_head_argmax`` /
-    ``model.lm_head_slice`` under strict SALT 2-4 stream MoE/GDN ceilings.
+    Drives ``model.make_rolling_cache(capacity, b_slots, gdn_state_mode=..., kv_mode=...)`` +
+    chunked ``model.forward_streams(..., slot_ids=...)`` + GPU greedy argmax (``lm_head_argmax``,
+    ``lm_head.argmax_batch``, or ``mx.argmax`` without copying full FP32 logits to CPU) under
+    strict 8/16/24/48+ GB SALT MoE/GDN ceilings.
     """
+
+    # prefill_slots does not currently publish snapshots into PrefixTree; keep RadixFlow
+    # producer waits gated off unless a subclass/wrapper sets this True or exposes
+    # inflight_prefix_keys().
+    supports_prefix_tree_write: bool = False
 
     def __init__(
         self,
         engine: Any,
         *,
-        max_slots: int,
-        doc_cap_full: int = DEFAULT_SLOT_DOC_CAP,
-        gdn_state_mode: str = "int8_ef4",
+        max_slots: int | None = None,
+        doc_cap_full: int | None = None,
+        gdn_state_mode: str | None = None,
+        kv_i8: bool | None = None,
+        kv_mode: str | None = None,
+        prefill_chunk_size: int | None = None,
+        host_ram_gib: float | None = None,
     ) -> None:
         self.engine = engine
         self.model = engine.model
         self.tokenizer = getattr(engine, "tokenizer", None)
-        self.max_slots = max(1, int(max_slots))
-        self._cap = max(256, int(doc_cap_full))
-        self._gdn_state_mode = str(gdn_state_mode or "int8_ef4")
+        tier_b, tier_policy = resolve_safe_max_concurrent_streams(
+            max_slots if (max_slots is None or host_ram_gib is not None) else None,
+            host_ram_gib=host_ram_gib,
+            is_moe_256e=True,
+            is_gdn=True,
+            is_moe=True,
+        )
+        self._host_ram_gib: float = float(tier_policy["host_ram_gib"])
+        self._ram_tier: str = str(tier_policy["ram_tier"])
+        if max_slots is None or host_ram_gib is not None:
+            self.max_slots = max(1, int(tier_b))
+        else:
+            self.max_slots = max(1, int(max_slots))
+        eff_doc_cap = (
+            int(tier_policy["recommended_doc_cap_full"])
+            if doc_cap_full is None
+            else int(doc_cap_full)
+        )
+        self._cap = max(256, eff_doc_cap)
+        raw_gdn = gdn_state_mode if gdn_state_mode is not None else getattr(engine, "gdn_state_mode", None)
+        self._gdn_state_mode: str = str(raw_gdn) if raw_gdn else "int8_ef4"
+        self._kv_i8: bool | None = None if kv_i8 is None else bool(kv_i8)
+        if kv_mode is not None:
+            self._kv_mode_policy: str | None = str(kv_mode)
+        elif self._kv_i8 is True:
+            self._kv_mode_policy = "q8"
+        elif self._kv_i8 is False:
+            self._kv_mode_policy = "bf16"
+        else:
+            eng_kv = getattr(engine, "kv_mode", None)
+            self._kv_mode_policy = str(eng_kv) if isinstance(eng_kv, str) and eng_kv.strip() else None
+        self._kv_mode: str = self._resolve_kv_mode(self._cap) or "bf16"
+        if prefill_chunk_size is not None:
+            if (
+                isinstance(prefill_chunk_size, (bool, np.bool_))
+                or not isinstance(prefill_chunk_size, (int, np.integer))
+                or int(prefill_chunk_size) < 1
+            ):
+                raise ValueError(f"prefill_chunk_size must be a positive integer, got {prefill_chunk_size!r}")
+            self._prefill_chunk_size: int | None = int(prefill_chunk_size)
+        else:
+            self._prefill_chunk_size = None
         self._tok_lock = threading.Lock()
         self._cache: Any = None
         self._slots: dict[int, _GenericSlotState] = {}
@@ -2033,11 +2204,68 @@ class Qwen4RollingSlotBackend:
     def prefix_tree(self) -> Any | None:
         return getattr(self.engine, "prefix_tree", None)
 
+    @property
+    def estimated_per_stream_mem_gib(self) -> float:
+        return estimate_per_stream_mem_gib(
+            self.engine,
+            doc_cap_full=self._cap,
+            is_moe_256e=True,
+            is_gdn=True,
+            is_moe=True,
+            kv_i8=self._kv_i8,
+            kv_mode=self._kv_mode,
+            gdn_state_mode=self._gdn_state_mode,
+        )
+
+    def _resolve_kv_mode(self, capacity: int) -> str | None:
+        pol = self._kv_mode_policy
+        resolve_fn = getattr(self.engine, "resolve_kv_mode", None)
+        if pol is None:
+            if callable(resolve_fn):
+                return str(resolve_fn(capacity, b_slots=self.max_slots))
+            return None
+        if pol.strip().lower() == "auto":
+            if callable(resolve_fn):
+                return str(resolve_fn(capacity, b_slots=self.max_slots))
+            return "q4_quarot" if (capacity >= 16384 or self._ram_tier in ("8gb", "16gb")) else "bf16"
+        return pol
+
+    def _resolve_prefill_chunk_size(self, total_tokens: int) -> int:
+        if self._prefill_chunk_size is not None:
+            return self._prefill_chunk_size
+        eng_chunk = getattr(self.engine, "prefill_chunk_size", None)
+        if (
+            eng_chunk is not None
+            and not isinstance(eng_chunk, (bool, np.bool_))
+            and isinstance(eng_chunk, (int, np.integer))
+            and int(eng_chunk) >= 1
+        ):
+            return int(eng_chunk)
+        from fast_shared.runtime_lessons import resolve_prefill_chunk_size
+
+        cfg = getattr(self.model, "config", None)
+        hidden_size = int(getattr(cfg, "hidden_size", 2048) or 2048)
+        return resolve_prefill_chunk_size(
+            total_tokens=total_tokens,
+            is_low_ram=self._ram_tier in ("8gb", "16gb", "24gb"),
+            is_moe=True,
+            hidden_size=hidden_size,
+            low_ram_chunk=512,
+            high_ram_chunk=512,
+            host_ram_gb=self._host_ram_gib if self._host_ram_gib > 0.0 else None,
+        )
+
     def stats(self) -> dict[str, Any]:
         return {
             "backend": "qwen4",
             "max_slots": self.max_slots,
+            "doc_cap_full": self._cap,
+            "ram_tier": self._ram_tier,
             "gdn_state_mode": self._gdn_state_mode,
+            "kv_i8": self._kv_i8,
+            "kv_mode": self._kv_mode,
+            "prefill_chunk_size": self._resolve_prefill_chunk_size(0),
+            "per_stream_mem_gib": self.estimated_per_stream_mem_gib,
             "active_slots": len(self._slots),
         }
 
@@ -2050,19 +2278,144 @@ class Qwen4RollingSlotBackend:
             except TypeError:
                 return str(self.tokenizer.decode(list(ids)))
 
-    def _ensure_cache(self, required_cap: int) -> Any:
-        need_cap = max(self._cap, int(required_cap))
-        if self._cache is not None and int(getattr(self._cache, "capacity", need_cap)) >= need_cap:
-            return self._cache
-        new_cap = 1 << (max(need_cap, 256) - 1).bit_length()
+    def _cache_capacity(self, cache: Any) -> int:
+        for attr in ("capacity", "cap"):
+            val = getattr(cache, attr, None)
+            if val is not None and not isinstance(val, (bool, np.bool_)) and isinstance(val, (int, np.integer)):
+                return int(val)
+        layer_caps: list[int] = []
+        for entry in getattr(cache, "layers", ()) or ():
+            for attr in ("cap", "capacity"):
+                val = getattr(entry, attr, None)
+                if val is not None and not isinstance(val, (bool, np.bool_)) and isinstance(val, (int, np.integer)):
+                    iv = int(val)
+                    if iv > 0:
+                        layer_caps.append(iv)
+                        break
+        if layer_caps:
+            return min(layer_caps)
+        return self._cap
+
+    @staticmethod
+    def _close_cache_obj(cache: Any) -> None:
+        if cache is None:
+            return
+        close_fn = getattr(cache, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+            return
+        for entry in getattr(cache, "layers", ()) or ():
+            e_close = getattr(entry, "close", None)
+            if callable(e_close):
+                try:
+                    e_close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _accepted_kwargs(fn: Any) -> tuple[frozenset[str], bool]:
         try:
-            self._cache = self.model.make_rolling_cache(
-                new_cap, self.max_slots, gdn_state_mode=self._gdn_state_mode
+            params = inspect.signature(fn).parameters.values()
+        except (TypeError, ValueError):
+            return frozenset(), True
+        names = frozenset(
+            p.name
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        return names, has_var_kw
+
+    def _allocate_cache(self, new_cap: int) -> Any:
+        factory = self.model.make_rolling_cache
+        accepted, has_var_kw = self._accepted_kwargs(factory)
+        eff_kv_mode = self._resolve_kv_mode(new_cap)
+        kw: dict[str, Any] = {}
+        if has_var_kw or "gdn_state_mode" in accepted:
+            kw["gdn_state_mode"] = self._gdn_state_mode
+        if eff_kv_mode is not None and (has_var_kw or "kv_mode" in accepted):
+            kw["kv_mode"] = eff_kv_mode
+        elif self._kv_i8 is not None and (has_var_kw or "kv_i8" in accepted):
+            kw["kv_i8"] = self._kv_i8
+        cache = factory(new_cap, self.max_slots, **kw)
+        self._kv_mode = eff_kv_mode or "bf16"
+        return cache
+
+    def _restore_slot_into(self, cache: Any, slot_id: int, snapshot: Any) -> None:
+        restore_fn = getattr(cache, "restore_slot", None)
+        if not callable(restore_fn):
+            raise RuntimeError(
+                "New Qwen4 rolling cache does not expose restore_slot; cannot preserve active slots"
             )
-        except TypeError:
-            self._cache = self.model.make_rolling_cache(new_cap, self.max_slots)
+        accepted, has_var_kw = self._accepted_kwargs(restore_fn)
+        if has_var_kw or "model" in accepted:
+            restore_fn(slot_id, snapshot, model=self.model)
+        else:
+            restore_fn(slot_id, snapshot)
+
+    def _ensure_cache(
+        self,
+        required_cap: int,
+        *,
+        preserve_slot_ids: Sequence[int] | None = None,
+    ) -> Any:
+        need_cap = max(self._cap, int(required_cap))
+        old_cache = self._cache
+        if old_cache is not None:
+            cur_cap = self._cache_capacity(old_cache)
+            if cur_cap >= need_cap:
+                return old_cache
+        else:
+            cur_cap = 0
+
+        new_cap = 1 << (max(need_cap, 256) - 1).bit_length()
+        if old_cache is None:
+            new_cache = self._allocate_cache(new_cap)
+            self._cache = new_cache
+            self._cap = new_cap
+            return new_cache
+
+        raw_sids = (
+            list(self._slots.keys())
+            if preserve_slot_ids is None
+            else [int(s) for s in preserve_slot_ids]
+        )
+        active_sids = sorted(s for s in set(raw_sids) if s in self._slots and not self._slots[s].done)
+        snapshots: dict[int, Any] = {}
+        if active_sids:
+            snap_fn = getattr(old_cache, "snapshot_slot", None)
+            restore_fn = getattr(old_cache, "restore_slot", None)
+            if not callable(snap_fn) or not callable(restore_fn):
+                raise RuntimeError(
+                    f"Cannot grow Qwen4 rolling cache from {cur_cap} to {new_cap} while slots "
+                    f"{active_sids} are active without snapshot_slot/restore_slot support; "
+                    "wait for active streams to drain or raise doc_cap_full."
+                )
+            for sid in active_sids:
+                snapshots[sid] = snap_fn(sid)
+
+        # Close and release old_cache BEFORE allocating new_cache to avoid a 2x peak memory spike.
+        self._cache = None
+        self._close_cache_obj(old_cache)
+        del old_cache
+        clear_mlx_arena(0)
+
+        new_cache: Any = None
+        try:
+            new_cache = self._allocate_cache(new_cap)
+            for sid in active_sids:
+                self._restore_slot_into(new_cache, sid, snapshots[sid])
+        except BaseException:
+            if new_cache is not None:
+                self._close_cache_obj(new_cache)
+                clear_mlx_arena(0)
+            raise
+        self._cache = new_cache
         self._cap = new_cap
-        return self._cache
+        return new_cache
 
     def _reset_cache_slots(self, slot_ids: Sequence[int]) -> None:
         if self._cache is None or not slot_ids:
@@ -2075,7 +2428,10 @@ class Qwen4RollingSlotBackend:
             r_fn = getattr(entry, "reset_slots", None)
             if callable(r_fn):
                 r_fn(list(slot_ids))
-        for ple_st in (getattr(self._cache, "ple", None) or {}).values():
+        ple_map = getattr(self._cache, "ple_states", None)
+        if ple_map is None:
+            ple_map = getattr(self._cache, "ple", None)
+        for ple_st in (ple_map or {}).values():
             r_fn = getattr(ple_st, "reset_slots", None)
             if callable(r_fn):
                 r_fn(list(slot_ids))
@@ -2095,6 +2451,52 @@ class Qwen4RollingSlotBackend:
             sid = slot_ids[0]
             tid = int(am.item()) if hasattr(am, "item") else int(am)
             return {sid: self._consume_token(self._slots[sid], tid)}
+
+        if all_greedy:
+            argmax_batch_fn = getattr(getattr(self.model, "lm_head", None), "argmax_batch", None)
+            if callable(argmax_batch_fn):
+                mixed_2d = last_streams[:, -1, :] if getattr(last_streams, "ndim", 2) == 3 else last_streams
+                am_batch = argmax_batch_fn(mixed_2d)
+                if isinstance(am_batch, np.ndarray):
+                    raw_ids: Any = am_batch.reshape(-1).tolist()
+                else:
+                    import mlx.core as mx
+
+                    mx.eval(am_batch)  # guard: allow-eval (Qwen4 rolling greedy argmax_batch IDs)
+                    raw_ids = am_batch.tolist()
+                tids = [int(raw_ids)] if isinstance(raw_ids, int) else [int(v) for v in raw_ids]
+                if len(tids) != len(slot_ids):
+                    raise ValueError(
+                        f"lm_head.argmax_batch returned {len(tids)} ids for {len(slot_ids)} slots"
+                    )
+                return {sid: self._consume_token(self._slots[sid], tid) for sid, tid in zip(slot_ids, tids)}
+
+            slice_fn = getattr(self.model, "lm_head_slice", None)
+            lm_head_fn = getattr(self.model, "lm_head", None)
+            if not callable(slice_fn) and not callable(lm_head_fn) and callable(argmax_fn):
+                out_g: dict[int, SlotStepOutput] = {}
+                for r, sid in enumerate(slot_ids):
+                    am = argmax_fn(last_streams[r : r + 1])
+                    if isinstance(am, tuple):
+                        am = am[1]
+                    tid = int(am.item()) if hasattr(am, "item") else int(am)
+                    out_g[sid] = self._consume_token(self._slots[sid], tid)
+                return out_g
+
+            lg = slice_fn(last_streams) if callable(slice_fn) else self.model.lm_head(last_streams)
+            if isinstance(lg, np.ndarray):
+                lg_2d_np = lg[:, -1, :] if lg.ndim == 3 else lg
+                raw_ids = np.argmax(lg_2d_np, axis=-1).tolist()
+            else:
+                import mlx.core as mx
+
+                # Reduce argmax on GPU instead of casting/copying full [B, V] FP32 logits to CPU.
+                lg_2d = lg[:, -1, :] if lg.ndim == 3 else lg
+                am_mx = mx.argmax(lg_2d, axis=-1).astype(mx.int32)
+                mx.eval(am_mx)  # guard: allow-eval (Qwen4 rolling greedy GPU argmax IDs)
+                raw_ids = am_mx.tolist()
+            tids = [int(raw_ids)] if isinstance(raw_ids, int) else [int(v) for v in raw_ids]
+            return {sid: self._consume_token(self._slots[sid], tid) for sid, tid in zip(slot_ids, tids)}
 
         slice_fn = getattr(self.model, "lm_head_slice", None)
         if callable(slice_fn):
@@ -2171,9 +2573,10 @@ class Qwen4RollingSlotBackend:
         raw_sid = kwargs.get("session_id")
         if isinstance(raw_sid, str) and raw_sid.strip():
             extra["session_id"] = raw_sid.strip()
-        rf_key = _extract_radixflow_prefix_key(prompt_ids, self.engine, extra=kwargs)
-        if rf_key is not None:
-            extra["radixflow_prefix_key"] = rf_key
+        if _has_active_prefix_tree_writer(self.engine, self):
+            rf_key = _extract_radixflow_prefix_key(prompt_ids, self.engine, extra=kwargs)
+            if rf_key is not None:
+                extra["radixflow_prefix_key"] = rf_key
         return PreparedStreamRequest(
             prompt_ids=prompt_ids,
             max_tokens=int(max_tokens),
@@ -2192,48 +2595,95 @@ class Qwen4RollingSlotBackend:
             return {}
         out: dict[int, SlotStepOutput] = {}
         active_pf: list[tuple[int, PreparedStreamRequest]] = []
+        done_entries: list[tuple[int, _GenericSlotState]] = []
         for sid, req in slot_requests:
             st = _GenericSlotState(req=req, rng=np.random.default_rng(req.seed))
-            self._slots[sid] = st
             if req.max_tokens <= 0:
                 st.done = True
                 st.finish_reason = "length"
+                done_entries.append((sid, st))
                 out[sid] = SlotStepOutput(done=True, finish_reason="length", prompt_tokens=req.prompt_tokens)
             else:
                 active_pf.append((sid, req))
         if not active_pf:
+            for sid, st in done_entries:
+                self._slots[sid] = st
             return out
 
+        incoming_sids = {int(sid) for sid, _ in slot_requests}
+        existing_active = [
+            int(sid)
+            for sid, st in self._slots.items()
+            if int(sid) not in incoming_sids and not st.done
+        ]
         max_need = max(len(req.prompt_ids) + req.max_tokens + 16 for _, req in active_pf)
-        cache = self._ensure_cache(max_need)
+        cache = self._ensure_cache(max_need, preserve_slot_ids=existing_active)
+        for sid, st in done_entries:
+            self._slots[sid] = st
+        for sid, req in active_pf:
+            self._slots[sid] = _GenericSlotState(req=req, rng=np.random.default_rng(req.seed))
         sids = [sid for sid, _ in active_pf]
         self._reset_cache_slots(sids)
 
         lens = [len(req.prompt_ids) for _, req in active_pf]
         max_len = max(lens)
+        chunk_size = max(1, int(self._resolve_prefill_chunk_size(max_len)))
         pad_np = np.zeros((len(active_pf), max_len), dtype=np.int32)
         for r, (_, req) in enumerate(active_pf):
             pad_np[r, : len(req.prompt_ids)] = req.prompt_ids
 
         use_np = bool(getattr(cache, "_is_numpy_mock", False))
+        captured: list[Any] = [None] * len(active_pf)
         if use_np:
-            streams = self.model.forward_streams(
-                pad_np, cache, slot_ids=tuple(sids), valid_lengths=tuple(lens)
-            )
-            last_rows = np.stack([streams[r, lens[r] - 1 : lens[r], :] for r in range(len(active_pf))], axis=0)
+            for start in range(0, max_len, chunk_size):
+                end = min(max_len, start + chunk_size)
+                live_rows = [r for r, ln in enumerate(lens) if ln > start]
+                sub_sids = tuple(sids[r] for r in live_rows)
+                sub_lens = tuple(min(lens[r], end) - start for r in live_rows)
+                width = max(sub_lens)
+                sub_np = np.ascontiguousarray(pad_np[live_rows, start : start + width])
+                streams = self.model.forward_streams(
+                    sub_np, cache, slot_ids=sub_sids, valid_lengths=sub_lens
+                )
+                for local_r, orig_r in enumerate(live_rows):
+                    take = sub_lens[local_r]
+                    if start + take == lens[orig_r]:
+                        captured[orig_r] = streams[local_r, take - 1 : take, :]
+            last_rows = np.stack(captured, axis=0)
         else:
             import mlx.core as mx
 
-            streams = self.model.forward_streams(
-                mx.array(pad_np, dtype=mx.int32),
-                cache,
-                host_token_ids=pad_np,
-                slot_ids=tuple(sids),
-                valid_lengths=tuple(lens),
-            )
-            row_idx = mx.arange(len(active_pf), dtype=mx.int32)
-            col_idx = mx.array([ln - 1 for ln in lens], dtype=mx.int32)
-            last_rows = streams[row_idx, col_idx][:, None, :]
+            async_eval_fn = getattr(mx, "async_eval", None)
+            prev_chunk: Any = None
+            for start in range(0, max_len, chunk_size):
+                end = min(max_len, start + chunk_size)
+                live_rows = [r for r, ln in enumerate(lens) if ln > start]
+                sub_sids = tuple(sids[r] for r in live_rows)
+                sub_lens = tuple(min(lens[r], end) - start for r in live_rows)
+                width = max(sub_lens)
+                sub_np = np.ascontiguousarray(pad_np[live_rows, start : start + width])
+                streams = self.model.forward_streams(
+                    mx.array(sub_np, dtype=mx.int32),
+                    cache,
+                    host_token_ids=sub_np,
+                    slot_ids=sub_sids,
+                    valid_lengths=sub_lens,
+                )
+                for local_r, orig_r in enumerate(live_rows):
+                    take = sub_lens[local_r]
+                    if start + take == lens[orig_r]:
+                        captured[orig_r] = streams[local_r : local_r + 1, take - 1 : take, :]
+                if end < max_len:
+                    if callable(async_eval_fn):
+                        async_eval_fn(streams)
+                        if prev_chunk is not None:
+                            mx.eval(prev_chunk)  # guard: allow-eval (depth-1 chunked prefill drain)
+                        prev_chunk = streams
+                    else:
+                        mx.eval(streams)  # guard: allow-eval (chunked prefill drain)
+            if prev_chunk is not None:
+                mx.eval(prev_chunk)  # guard: allow-eval (final chunked prefill drain)
+            last_rows = mx.concatenate(captured, axis=0) if len(captured) > 1 else captured[0]
 
         for sid, req in active_pf:
             self._slots[sid].offset = len(req.prompt_ids)
@@ -2243,7 +2693,8 @@ class Qwen4RollingSlotBackend:
     def decode_step_slots(self, active_slot_ids: Sequence[int]) -> dict[int, SlotStepOutput]:
         if not active_slot_ids:
             return {}
-        assert self._cache is not None
+        if self._cache is None:
+            raise RuntimeError("Qwen4 rolling cache is not initialized")
         sids = [int(s) for s in active_slot_ids]
         toks_np = np.array([[self._slots[s].last_tok] for s in sids], dtype=np.int32)
         for s in sids:
@@ -2271,11 +2722,7 @@ class Qwen4RollingSlotBackend:
         self._slots.clear()
         old_cache = self._cache
         self._cache = None
-        if old_cache is not None and callable(getattr(old_cache, "close", None)):
-            try:
-                old_cache.close()
-            except Exception:
-                pass
+        self._close_cache_obj(old_cache)
         clear_mlx_arena(0)
 
 
@@ -3354,8 +3801,12 @@ def build_rolling_slot_backend(
     engine: Any,
     *,
     max_slots: int,
-    doc_cap_full: int = DEFAULT_SLOT_DOC_CAP,
+    doc_cap_full: int | None = None,
     kv_i8: bool | None = None,
+    kv_mode: str | None = None,
+    gdn_state_mode: str | None = None,
+    prefill_chunk_size: int | None = None,
+    host_ram_gib: float | None = None,
     use_prefix_tree: bool = True,
     allow_generator_fallback: bool = True,
     use_placement_sparse: bool | Literal["auto"] = False,
@@ -3363,6 +3814,7 @@ def build_rolling_slot_backend(
 ) -> RollingSlotBackend:
     """Auto-select a ``RollingSlotBackend`` across Gemma-4, Qwen4, Qwen3, GPT-OSS, or fallback."""
     eff_sparse = validate_use_placement_sparse(use_placement_sparse)
+    eff_doc_cap = DEFAULT_SLOT_DOC_CAP if doc_cap_full is None else int(doc_cap_full)
     model = getattr(engine, "model", None)
     if (
         model is not None
@@ -3378,7 +3830,7 @@ def build_rolling_slot_backend(
         return Gemma4RollingSlotBackend(
             engine,
             max_slots=max_slots,
-            doc_cap_full=doc_cap_full,
+            doc_cap_full=eff_doc_cap,
             kv_i8=kv_i8,
             use_prefix_tree=use_prefix_tree,
         )
@@ -3396,6 +3848,11 @@ def build_rolling_slot_backend(
             engine,
             max_slots=max_slots,
             doc_cap_full=doc_cap_full,
+            gdn_state_mode=gdn_state_mode,
+            kv_i8=kv_i8,
+            kv_mode=kv_mode,
+            prefill_chunk_size=prefill_chunk_size,
+            host_ram_gib=host_ram_gib,
         )
     layers = getattr(model, "layers", None) if model is not None else None
     if model is not None and (
@@ -3411,7 +3868,8 @@ def build_rolling_slot_backend(
         return Qwen3RollingSlotBackend(
             engine,
             max_slots=max_slots,
-            doc_cap_full=doc_cap_full,
+            doc_cap_full=eff_doc_cap,
+            gdn_state_mode=gdn_state_mode,
             use_placement_sparse=eff_sparse,
             sparse_kv_budget_bytes=sparse_kv_budget_bytes,
         )
@@ -3428,7 +3886,7 @@ def build_rolling_slot_backend(
         return GptOssRollingSlotBackend(
             engine,
             max_slots=max_slots,
-            doc_cap_full=doc_cap_full,
+            doc_cap_full=eff_doc_cap,
         )
     if allow_generator_fallback and callable(getattr(engine, "generate_chat_stream", None)):
         if eff_sparse is True:
@@ -3591,13 +4049,16 @@ class ContinuousStreamingDispatcher:
         backend: RollingSlotBackend | None = None,
         max_concurrent_streams: int | None = None,
         min_free_mem_gib: float = DEFAULT_MIN_FREE_MEM_GIB,
-        per_stream_mem_gib: float = 0.0,
+        per_stream_mem_gib: float | None = None,
         retry_after_sec: int = DEFAULT_RETRY_AFTER_SEC,
         free_mem_reader: Callable[[], float | None] | None = None,
         memory_guard: DeviceMemoryGuard | None = None,
         engine_lock: threading.Lock | None = None,
-        doc_cap_full: int = DEFAULT_SLOT_DOC_CAP,
+        doc_cap_full: int | None = None,
         kv_i8: bool | None = None,
+        kv_mode: str | None = None,
+        gdn_state_mode: str | None = None,
+        prefill_chunk_size: int | None = None,
         prefill_len_group_delta: int = DEFAULT_PREFILL_LEN_GROUP_DELTA,
         host_ram_gib: float | None = None,
         is_moe_256e: bool | None = None,
@@ -3623,6 +4084,19 @@ class ContinuousStreamingDispatcher:
             is_gdn=eff_gdn,
             is_moe=eff_moe,
         )
+        eff_doc_cap = (
+            int(policy.get("recommended_doc_cap_full", DEFAULT_SLOT_DOC_CAP))
+            if doc_cap_full is None
+            else int(doc_cap_full)
+        )
+        eff_gdn_mode = (
+            gdn_state_mode
+            if gdn_state_mode is not None
+            else (
+                getattr(engine, "gdn_state_mode", None)
+                or policy.get("recommended_gdn_state_mode")
+            )
+        )
         self.engine = engine
         self.slot_policy: dict[str, Any] = policy
         self.max_concurrent_streams: int = eff_max_slots
@@ -3630,7 +4104,6 @@ class ContinuousStreamingDispatcher:
         self._clear_arena_on_idle_mib: int = int(clear_arena_on_idle_mib)
         self._on_step = on_step
         self._enable_radixflow_explicit: bool | None = enable_radixflow
-        self._enable_radixflow: bool = bool(eff_gdn) if enable_radixflow is None else bool(enable_radixflow)
         self._radixflow_max_skips: int = max(1, int(radixflow_max_skips))
 
         eff_sparse = validate_use_placement_sparse(use_placement_sparse)
@@ -3645,8 +4118,12 @@ class ContinuousStreamingDispatcher:
             self.backend = build_rolling_slot_backend(
                 engine,
                 max_slots=eff_max_slots,
-                doc_cap_full=doc_cap_full,
+                doc_cap_full=eff_doc_cap,
                 kv_i8=kv_i8,
+                kv_mode=kv_mode,
+                gdn_state_mode=eff_gdn_mode,
+                prefill_chunk_size=prefill_chunk_size,
+                host_ram_gib=host_ram_gib,
                 use_prefix_tree=use_prefix_tree,
                 use_placement_sparse=eff_sparse,
                 sparse_kv_budget_bytes=sparse_kv_budget_bytes,
@@ -3654,10 +4131,45 @@ class ContinuousStreamingDispatcher:
         else:
             raise ValueError("Provide either `engine` or `backend` to ContinuousStreamingDispatcher")
 
+        has_prefix_writer = _has_active_prefix_tree_writer(engine, self.backend)
+        self._enable_radixflow: bool = (
+            bool(eff_gdn and has_prefix_writer)
+            if enable_radixflow is None
+            else bool(enable_radixflow)
+        )
+
+        if per_stream_mem_gib is None:
+            backend_est = getattr(self.backend, "estimated_per_stream_mem_gib", None)
+            if (
+                backend_est is not None
+                and not isinstance(backend_est, (bool, np.bool_))
+                and isinstance(backend_est, (int, float, np.number))
+                and math.isfinite(float(backend_est))
+                and float(backend_est) >= 0.0
+            ):
+                eff_per_stream_gib = float(backend_est)
+            elif engine is not None:
+                eff_per_stream_gib = estimate_per_stream_mem_gib(
+                    engine,
+                    doc_cap_full=eff_doc_cap,
+                    is_moe_256e=eff_moe_256e,
+                    is_gdn=eff_gdn,
+                    is_moe=eff_moe,
+                    kv_i8=kv_i8,
+                    kv_mode=kv_mode,
+                    gdn_state_mode=eff_gdn_mode,
+                )
+            else:
+                eff_per_stream_gib = 0.0
+        else:
+            if isinstance(per_stream_mem_gib, (bool, np.bool_)):
+                raise ValueError(f"per_stream_mem_gib must be finite and >= 0, got {per_stream_mem_gib!r}")
+            eff_per_stream_gib = float(per_stream_mem_gib)
+
         self.admission = SaltAdmissionController(
             max_concurrent_streams=eff_max_slots,
             min_free_mem_gib=min_free_mem_gib,
-            per_stream_mem_gib=per_stream_mem_gib,
+            per_stream_mem_gib=eff_per_stream_gib,
             retry_after_sec=retry_after_sec,
             free_mem_reader=free_mem_reader,
             memory_guard=memory_guard,
@@ -3745,7 +4257,9 @@ class ContinuousStreamingDispatcher:
                 "decode_batched_steps_total": self._decode_batched_steps_total,
                 "max_active_slots_seen": self._max_active_slots_seen,
                 "total_tokens_emitted": self._total_tokens_emitted,
-                "radixflow_enabled": self._enable_radixflow,
+                "radixflow_enabled": bool(
+                    self._enable_radixflow and _has_active_prefix_tree_writer(self.engine, self.backend)
+                ),
                 "radixflow_hol_skips_total": self._radixflow_hol_skips_total,
                 "radixflow_blocked_waits_total": self._radixflow_blocked_waits_total,
                 "radixflow_forced_admissions_total": self._radixflow_forced_admissions_total,
@@ -3848,10 +4362,14 @@ class ContinuousStreamingDispatcher:
                 ticket.release()
                 raise RuntimeError("ContinuousStreamingDispatcher is closed")
             self._seq += 1
-            rf_key = _extract_radixflow_prefix_key(
-                prepared.prompt_ids,
-                self.engine,
-                extra=(prepared.extra if prepared.extra else kwargs),
+            rf_key = (
+                _extract_radixflow_prefix_key(
+                    prepared.prompt_ids,
+                    self.engine,
+                    extra=(prepared.extra if prepared.extra else kwargs),
+                )
+                if _has_active_prefix_tree_writer(self.engine, backend)
+                else None
             )
             req = _StreamRequest(
                 request_seq=self._seq,
@@ -4065,7 +4583,10 @@ class ContinuousStreamingDispatcher:
                                 except Exception:
                                     ext_inflight = set()
                             all_inflight = set(self._inflight_prefix_producers.keys()) | ext_inflight
-                            if self._enable_radixflow_explicit is False:
+                            has_prefix_writer = bool(ext_inflight) or _has_active_prefix_tree_writer(
+                                self.engine, self.backend
+                            )
+                            if self._enable_radixflow_explicit is False or not has_prefix_writer:
                                 use_rf = False
                             else:
                                 use_rf = bool(
@@ -4330,7 +4851,7 @@ class _SubprocessStreamDispatcher:
         *,
         max_concurrent_streams: int | None = None,
         min_free_mem_gib: float = DEFAULT_MIN_FREE_MEM_GIB,
-        per_stream_mem_gib: float = 0.0,
+        per_stream_mem_gib: float | None = None,
         retry_after_sec: int = DEFAULT_RETRY_AFTER_SEC,
         free_mem_reader: Callable[[], float | None] | None = None,
         memory_guard: DeviceMemoryGuard | None = None,
@@ -4342,13 +4863,18 @@ class _SubprocessStreamDispatcher:
             is_gdn=bool(profile.get("is_gdn", False)),
             is_moe=bool(profile.get("enable_moe", False)),
         )
+        eff_per_stream_gib = (
+            float(policy.get("recommended_per_stream_mem_gib", 0.0))
+            if per_stream_mem_gib is None
+            else float(per_stream_mem_gib)
+        )
         self.engine = engine
         self.slot_policy: dict[str, Any] = policy
         self.max_concurrent_streams: int = eff_max_slots
         self.admission = SaltAdmissionController(
             max_concurrent_streams=eff_max_slots,
             min_free_mem_gib=min_free_mem_gib,
-            per_stream_mem_gib=per_stream_mem_gib,
+            per_stream_mem_gib=eff_per_stream_gib,
             retry_after_sec=retry_after_sec,
             free_mem_reader=free_mem_reader,
             memory_guard=memory_guard,
@@ -4441,10 +4967,12 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
         dispatcher: ContinuousStreamingDispatcher | None = None,
         max_concurrent_streams: int | None = None,
         min_free_mem_gib: float = DEFAULT_MIN_FREE_MEM_GIB,
-        per_stream_mem_gib: float = 0.0,
+        per_stream_mem_gib: float | None = None,
         retry_after_sec: int = DEFAULT_RETRY_AFTER_SEC,
         free_mem_reader: Callable[[], float | None] | None = None,
         memory_guard: DeviceMemoryGuard | None = _DEFAULT_MEMORY_GUARD,
+        kv_i8: bool | None = None,
+        gdn_state_mode: str | None = None,
         model_name: str | None = None,
         owned_by: str = "local",
         extra_key: str = "fast_chat",
@@ -4512,6 +5040,8 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
                 free_mem_reader=free_mem_reader,
                 memory_guard=eff_memory_guard,
                 engine_lock=self.batcher._engine_lock,
+                kv_i8=kv_i8,
+                gdn_state_mode=gdn_state_mode,
             )
         if prefix_disk_dir is not None:
             self._attached_prefix_disk_stores.extend(
