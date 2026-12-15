@@ -1,4 +1,5 @@
 """Policy and reset tests without loading any model."""
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -148,3 +149,203 @@ def test_no_residency_during_interactive_gpu_lifecycle():
     manager.status.return_value = {"state": "UNLOADED"}
     budget._admitted_spawns.add("chat")
     assert not budget.allow_batch_residency()
+
+
+def test_quiescence_guard_node_id_scoping_and_queued_selectors(tmp_path, monkeypatch):
+    """FW-6: strict job on M5 must not 429 M4 Pro; queued strict honors require selectors."""
+    m4_node = {
+        "node_id": "m4-pro-48g",
+        "caps": {"chip_family": "M4 Pro", "gpu_family": "Apple9", "has_nax": False, "mem_gb": 48},
+        "telemetry": {"burden_state": "idle"},
+    }
+    m5_node = {
+        "node_id": "m5-24g",
+        "caps": {"chip_family": "M5", "gpu_family": "Apple10", "has_nax": True, "mem_gb": 24},
+        "telemetry": {"burden_state": "idle"},
+    }
+    status = {"nodes": [m4_node, m5_node], "jobs": [], "queues": [], "server_time": 1000.0}
+    m4_guard = worker_bridge.FastWorkerQuiescenceGuard(
+        node_id="m4-pro-48g",
+        check_legacy_gpu_flock=False,
+        cache_ttl_sec=0.0,
+        status_reader=lambda: status,
+    )
+    unscoped_guard = worker_bridge.FastWorkerQuiescenceGuard(
+        check_legacy_gpu_flock=False,
+        cache_ttl_sec=0.0,
+        status_reader=lambda: status,
+    )
+
+    # Running strict job and reserving_strict state on M5 do not block M4 Pro.
+    m5_node["reserved_strict_job_id"] = "j-m5"
+    m5_node["telemetry"] = {"burden_state": "reserving_strict"}
+    status["jobs"] = [
+        {"job_id": "j-m5", "node_id": "m5-24g", "state": "RUNNING", "spec": {"quiesce": "strict"}},
+    ]
+    assert m4_guard.check_busy() == (False, None)
+    # Backwards-compatible unscoped status_reader still reports busy cluster-wide.
+    assert unscoped_guard.check_busy()[0] is True
+
+    # Queued strict job pinned to M5 via require.node_id or require.chip or has_nax does not block M4 Pro.
+    m5_node["reserved_strict_job_id"] = None
+    m5_node["telemetry"] = {"burden_state": "idle"}
+    for req in ({"node_id": "m5-24g"}, {"chip": "M5"}, {"gpu_family": "Apple10"}, {"has_nax": True}, {"min_mem_gb": 96}):
+        status["jobs"] = [
+            {"job_id": "j-q-m5", "state": "QUEUED", "spec": {"quiesce": "strict", "require": req}},
+        ]
+        assert m4_guard.check_busy() == (False, None), req
+
+    # Queued strict job targeting M4 Pro (by node_id, normalized chip, or unpinned) blocks M4 Pro.
+    for req in ({"node_id": "m4-pro-48g"}, {"chip": "m4-pro"}, {}):
+        status["jobs"] = [
+            {"job_id": "j-q-m4", "state": "QUEUED", "spec": {"quiesce": "strict", "require": req}},
+        ]
+        busy, reason = m4_guard.check_busy()
+        assert busy is True and "j-q-m4" in (reason or ""), req
+
+    # Unpinned queued strict job already reserved on M5 does not block M4 Pro.
+    m5_node["reserved_strict_job_id"] = "j-q-unpinned"
+    status["jobs"] = [
+        {"job_id": "j-q-unpinned", "state": "QUEUED", "spec": {"quiesce": "strict", "require": {}}},
+    ]
+    assert m4_guard.check_busy() == (False, None)
+    m5_node["reserved_strict_job_id"] = None
+
+    # Paused queue, future not_before, and non-strict queued jobs do not block M4 Pro.
+    status["queues"] = [{"name": "gpu", "paused": True}]
+    status["jobs"] = [{"job_id": "j-paused", "state": "QUEUED", "spec": {"queue": "gpu", "quiesce": "strict"}}]
+    assert m4_guard.check_busy() == (False, None)
+    status["queues"] = []
+    status["jobs"] = [
+        {"job_id": "j-later", "state": "QUEUED", "not_before": 1060.0, "spec": {"quiesce": "strict"}},
+        {"job_id": "j-norm", "state": "QUEUED", "spec": {"queue": "gpu", "quiesce": "none"}},
+    ]
+    assert m4_guard.check_busy() == (False, None)
+
+    # Default server_time=0.0 (omitted/unset) and non-finite not_before=inf must fail closed (busy).
+    status["server_time"] = 0.0
+    status["jobs"] = [
+        {"job_id": "j-later", "state": "QUEUED", "not_before": 1060.0, "spec": {"quiesce": "strict"}},
+    ]
+    assert m4_guard.check_busy()[0] is True
+    status["server_time"] = 1000.0
+    status["jobs"] = [
+        {"job_id": "j-inf", "state": "QUEUED", "not_before": float("inf"), "spec": {"quiesce": "strict"}},
+    ]
+    assert m4_guard.check_busy()[0] is True
+
+    # Stale sibling holding reserved_strict_job_id must NOT suppress an unpinned queued strict job.
+    m5_node["status"] = "stale"
+    m5_node["reserved_strict_job_id"] = "j-q-stale"
+    status["jobs"] = [
+        {"job_id": "j-q-stale", "state": "QUEUED", "spec": {"quiesce": "strict", "require": {}}},
+    ]
+    assert m4_guard.check_busy()[0] is True
+    m5_node.pop("status", None)
+    m5_node["reserved_strict_job_id"] = None
+
+    # dual_ane=False with ane_cores=32 still satisfies dual_ane=True (matches scheduler semantics).
+    m4_node["caps"]["dual_ane"] = False
+    m4_node["caps"]["ane_cores"] = 32
+    status["jobs"] = [
+        {"job_id": "j-dual", "state": "QUEUED", "spec": {"quiesce": "strict", "require": {"dual_ane": True}}},
+    ]
+    assert m4_guard.check_busy()[0] is True
+    m4_node["caps"].pop("dual_ane", None)
+    m4_node["caps"].pop("ane_cores", None)
+
+    # Non-finite min_gpu_cores / min_mem_gb must not raise and must fail closed (busy).
+    m4_node["caps"]["gpu_cores"] = 20
+    for req in ({"min_gpu_cores": float("inf")}, {"min_mem_gb": float("nan")}, {"min_mem_gb": float("inf")}):
+        status["jobs"] = [
+            {"job_id": "j-nf", "state": "QUEUED", "spec": {"quiesce": "strict", "require": req}},
+        ]
+        assert m4_guard.check_busy()[0] is True, req
+
+    # Local daemon.json node_id auto-discovery when connected to a real client (no status_reader).
+    client = Mock()
+    client.status.return_value = {
+        "nodes": [m4_node, {**m5_node, "reserved_strict_job_id": "j-m5"}],
+        "jobs": [{"job_id": "j-m5", "node_id": "m5-24g", "state": "RUNNING", "spec": {"quiesce": "strict"}}],
+    }
+    monkeypatch.setattr(worker_bridge, "_try_connect_existing_fast_worker", lambda **kw: (client, "http://127.0.0.1:7842"))
+    monkeypatch.setattr("fast_worker.client.read_daemon_info", lambda _st: {"node_id": "m4-pro-48g"})
+    auto_guard = worker_bridge.FastWorkerQuiescenceGuard(
+        state_dir=tmp_path,
+        check_legacy_gpu_flock=False,
+        cache_ttl_sec=0.0,
+    )
+    assert auto_guard.check_busy() == (False, None)
+
+
+def test_runtime_files_cache_hit_and_invalidation(tmp_path, monkeypatch):
+    """FW-6: _runtime_files caches directory enumeration while detecting edits, adds, and deletes."""
+    pkg = tmp_path / "pkg"
+    sub = pkg / "sub"
+    sub.mkdir(parents=True)
+    mod_a = pkg / "a.py"
+    mod_b = sub / "b.py"
+    mod_a.write_text("v1\n")
+    mod_b.write_text("b1\n")
+
+    batch_resident._clear_runtime_files_cache()
+    scans = []
+    orig_scan = batch_resident._scan_runtime_root
+
+    def _counting_scan(root_path):
+        scans.append(root_path)
+        return orig_scan(root_path)
+
+    monkeypatch.setattr(batch_resident, "_scan_runtime_root", _counting_scan)
+    monkeypatch.setattr("importlib.util.find_spec", lambda _: SimpleNamespace(submodule_search_locations=[pkg]))
+    monkeypatch.setattr(batch_resident, "native_runtime_paths", lambda _t: [])
+    # Confirm relaxed child idle cap aligns with AgentConfig.
+    assert batch_resident._MAX_RESIDENT_IDLE_SEC == 600.0
+
+    r1 = batch_resident._runtime_files()
+    first_scans = len(scans)
+    assert first_scans == 1
+    assert mod_a in r1 and mod_b in r1
+
+    # Unchanged tree hits cache without re-scanning.
+    r2 = batch_resident._runtime_files()
+    assert r2 == r1
+    assert len(scans) == first_scans
+
+    # Writing inside __pycache__ (when already present) does not invalidate the cache.
+    # (Adding a new __pycache__ subdir changes pkg's mtime once, so test a file inside it.)
+    pycache = pkg / "__pycache__"
+    pycache.mkdir()
+    _ = batch_resident._runtime_files()
+    after_pyc_dir = len(scans)
+    (pycache / "a.cpython-312.pyc").write_bytes(b"pyc")
+    assert batch_resident._runtime_files() == r1
+    assert len(scans) == after_pyc_dir
+
+    # In-place edit (does not change parent directory mtime) is still detected on cache hit!
+    mod_a.write_text("v2-longer-content\n")
+    r3 = batch_resident._runtime_files()
+    assert r3 != r1
+    assert r3[mod_a] != r1[mod_a]
+    assert len(scans) == after_pyc_dir
+
+    # Adding a new file in a subdirectory invalidates and triggers a rescan.
+    # Backdate sub first so coarse-mtime filesystems always register a distinct stamp.
+    old_mtime = 1_700_000_000.0
+    os.utime(sub, (old_mtime, old_mtime))
+    _ = batch_resident._runtime_files()
+    before_add = len(scans)
+    mod_c = sub / "c.py"
+    mod_c.write_text("c1\n")
+    r4 = batch_resident._runtime_files()
+    assert mod_c in r4
+    assert len(scans) == before_add + 1
+
+    # Deleting a file invalidates and triggers a rescan.
+    os.utime(sub, (old_mtime + 10.0, old_mtime + 10.0))
+    _ = batch_resident._runtime_files()
+    before_del = len(scans)
+    mod_c.unlink()
+    r5 = batch_resident._runtime_files()
+    assert mod_c not in r5
+    assert len(scans) == before_del + 1

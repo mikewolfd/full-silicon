@@ -29,6 +29,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -48,12 +49,23 @@ THREAD_ENV_KEYS: tuple[str, ...] = (
 TOKENIZERS_PARALLELISM_ENV = "TOKENIZERS_PARALLELISM"
 DVFS_PREWARM_ENV = "FAST_WORKER_DVFS_PREWARM"
 SAFE_WIRED_LIMIT_BYTES_ENV = "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
+MLX_CACHE_LIMIT_BYTES_ENV = "FAST_WORKER_MLX_CACHE_LIMIT_BYTES"
+TIMEOUT_SEC_ENV = "FAST_WORKER_TIMEOUT_SEC"
 DEFAULT_MAX_UMA_FRACTION = 0.78
 
+_STRICT_POS_INT_RE = re.compile(r"^[0-9]+$")
+_STRICT_POS_FLOAT_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _DARWIN_CANONICAL_TMPDIR = "/private/tmp"
 _LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost")
 _HOOK_MANAGED_ENV_KEYS: frozenset[str] = frozenset(
-    {"TMPDIR", "NO_PROXY", "no_proxy", SAFE_WIRED_LIMIT_BYTES_ENV}
+    {
+        "TMPDIR",
+        "NO_PROXY",
+        "no_proxy",
+        SAFE_WIRED_LIMIT_BYTES_ENV,
+        MLX_CACHE_LIMIT_BYTES_ENV,
+        TIMEOUT_SEC_ENV,
+    }
 )
 
 _RUSAGE_INFO_V4 = 4
@@ -334,6 +346,7 @@ class PlacementRequest:
     prevent_sleep: bool = False
     dvfs_prewarm_hint: bool = False
     safe_wired_limit_bytes: int | None = None
+    mlx_cache_limit_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.core_tier not in VALID_CORE_TIERS:
@@ -391,6 +404,16 @@ class PlacementRequest:
                 raise ValueError(
                     "safe_wired_limit_bytes must be a positive integer, "
                     f"got {self.safe_wired_limit_bytes!r}"
+                )
+        if self.mlx_cache_limit_bytes is not None:
+            if (
+                not isinstance(self.mlx_cache_limit_bytes, int)
+                or isinstance(self.mlx_cache_limit_bytes, bool)
+                or self.mlx_cache_limit_bytes <= 0
+            ):
+                raise ValueError(
+                    "mlx_cache_limit_bytes must be a positive integer, "
+                    f"got {self.mlx_cache_limit_bytes!r}"
                 )
 
     def effective_threads(self) -> int:
@@ -859,6 +882,56 @@ def _parse_positive_int_env(raw: str | None) -> int | None:
     return val if val > 0 else None
 
 
+def _validate_optional_positive_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _validate_optional_positive_finite_float(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    res = float(value)
+    if not math.isfinite(res) or res <= 0.0:
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    return res
+
+
+def _parse_strict_positive_int_env(raw: str | None) -> int | None:
+    if not isinstance(raw, str) or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None
+    text = raw.strip()
+    if not text or len(text) > 64 or not _STRICT_POS_INT_RE.match(text):
+        return None
+    try:
+        val = int(text, 10)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _parse_strict_positive_float_env(raw: str | None) -> float | None:
+    if not isinstance(raw, str) or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None
+    text = raw.strip()
+    if not text or not _STRICT_POS_FLOAT_RE.match(text):
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if (math.isfinite(val) and val > 0.0) else None
+
+
+def _format_positive_float_env(value: float) -> str:
+    val = float(value)
+    return str(int(val)) if val.is_integer() else str(val)
+
+
 def build_placement_env(
     req: PlacementRequest,
     *,
@@ -867,10 +940,14 @@ def build_placement_env(
     host_ram_gb: float | None = None,
     max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
     safe_wired_limit_bytes: int | None = None,
+    mlx_cache_limit_bytes: int | None = None,
     mem_limit_gb: float | None = None,
 ) -> dict[str, str]:
     """Build deterministic thread-cap, prewarm, and runtime safety env overrides."""
     explicit_wired = _validate_optional_wired_limit(safe_wired_limit_bytes)
+    explicit_mlx_cache = _validate_optional_positive_int(
+        mlx_cache_limit_bytes, "mlx_cache_limit_bytes"
+    )
     env: dict[str, str] = {}
     if not req.preserve_thread_env:
         threads = req.effective_threads()
@@ -909,6 +986,12 @@ def build_placement_env(
         if resolved_limit is not None and resolved_limit > 0:
             env[SAFE_WIRED_LIMIT_BYTES_ENV] = str(resolved_limit)
 
+    resolved_mlx_cache = (
+        explicit_mlx_cache if explicit_mlx_cache is not None else req.mlx_cache_limit_bytes
+    )
+    if resolved_mlx_cache is not None and resolved_mlx_cache > 0:
+        env[MLX_CACHE_LIMIT_BYTES_ENV] = str(resolved_mlx_cache)
+
     return env
 
 
@@ -923,11 +1006,17 @@ def build_child_env(
     host_ram_gb: float | None = None,
     max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
     safe_wired_limit_bytes: int | None = None,
+    mlx_cache_limit_bytes: int | None = None,
+    timeout_sec: float | None = None,
     mem_limit_gb: float | None = None,
     clear_m4_lock_env_key: str | None = None,
 ) -> dict[str, str]:
     """Assemble final child process environment with placement, TMPDIR, NO_PROXY, and wired limits."""
     explicit_wired = _validate_optional_wired_limit(safe_wired_limit_bytes)
+    explicit_mlx_cache = _validate_optional_positive_int(
+        mlx_cache_limit_bytes, "mlx_cache_limit_bytes"
+    )
+    explicit_timeout = _validate_optional_positive_finite_float(timeout_sec, "timeout_sec")
     child_env: dict[str, str] = dict(base_env) if base_env is not None else {}
 
     if plan_env is not None:
@@ -940,12 +1029,17 @@ def build_child_env(
             host_ram_gb=host_ram_gb,
             max_uma_fraction=max_uma_fraction,
             safe_wired_limit_bytes=explicit_wired,
+            mlx_cache_limit_bytes=explicit_mlx_cache,
             mem_limit_gb=mem_limit_gb,
         )
     else:
         placement_overrides = {}
 
     plan_wired = _parse_positive_int_env(placement_overrides.get(SAFE_WIRED_LIMIT_BYTES_ENV))
+    plan_mlx_cache = _parse_strict_positive_int_env(
+        placement_overrides.get(MLX_CACHE_LIMIT_BYTES_ENV)
+    )
+    plan_timeout = _parse_strict_positive_float_env(placement_overrides.get(TIMEOUT_SEC_ENV))
     for key, value in placement_overrides.items():
         if key in _HOOK_MANAGED_ENV_KEYS:
             continue
@@ -996,6 +1090,58 @@ def build_child_env(
         resolved_limit = _clamp_wired_limit_with_mem_limit(resolved_limit, mem_limit_gb)
         if resolved_limit is not None and resolved_limit > 0:
             child_env[SAFE_WIRED_LIMIT_BYTES_ENV] = str(resolved_limit)
+
+    # 4. MLX free-buffer cache limit (strict positive integer bytes; drop invalid/injected values).
+    # Precedence: spec_env > explicit_mlx_cache > plan_mlx_cache > req.mlx_cache_limit_bytes > base_env
+    # (skipping base_env when spec_env explicitly supplied a value, even if invalid).
+    spec_has_mlx_cache = bool(spec_env and MLX_CACHE_LIMIT_BYTES_ENV in spec_env)
+    spec_mlx_cache = (
+        _parse_strict_positive_int_env(spec_env.get(MLX_CACHE_LIMIT_BYTES_ENV))
+        if spec_has_mlx_cache and spec_env is not None
+        else None
+    )
+    base_mlx_cache = (
+        _parse_strict_positive_int_env(base_env.get(MLX_CACHE_LIMIT_BYTES_ENV))
+        if (not spec_has_mlx_cache and base_env and MLX_CACHE_LIMIT_BYTES_ENV in base_env)
+        else None
+    )
+    resolved_mlx_cache = (
+        spec_mlx_cache
+        if spec_mlx_cache is not None
+        else (
+            explicit_mlx_cache
+            if explicit_mlx_cache is not None
+            else (
+                plan_mlx_cache
+                if plan_mlx_cache is not None
+                else (
+                    req.mlx_cache_limit_bytes
+                    if (req is not None and req.mlx_cache_limit_bytes is not None)
+                    else base_mlx_cache
+                )
+            )
+        )
+    )
+    if resolved_mlx_cache is not None and resolved_mlx_cache > 0:
+        child_env[MLX_CACHE_LIMIT_BYTES_ENV] = str(resolved_mlx_cache)
+    else:
+        child_env.pop(MLX_CACHE_LIMIT_BYTES_ENV, None)
+
+    # 5. Effective wall-clock timeout hint (authoritative when explicit; strict positive finite float).
+    if explicit_timeout is not None:
+        child_env[TIMEOUT_SEC_ENV] = _format_positive_float_env(explicit_timeout)
+    else:
+        if spec_env and TIMEOUT_SEC_ENV in spec_env:
+            env_timeout = _parse_strict_positive_float_env(spec_env.get(TIMEOUT_SEC_ENV))
+        elif base_env and TIMEOUT_SEC_ENV in base_env:
+            env_timeout = _parse_strict_positive_float_env(base_env.get(TIMEOUT_SEC_ENV))
+        else:
+            env_timeout = None
+        resolved_timeout = env_timeout if env_timeout is not None else plan_timeout
+        if resolved_timeout is not None:
+            child_env[TIMEOUT_SEC_ENV] = _format_positive_float_env(resolved_timeout)
+        else:
+            child_env.pop(TIMEOUT_SEC_ENV, None)
 
     return child_env
 
@@ -2022,6 +2168,7 @@ __all__ = [
     "IOPOL_TYPE_DISK",
     "IOPOL_UTILITY",
     "LinuxAffinityPlacement",
+    "MLX_CACHE_LIMIT_BYTES_ENV",
     "NoopPlacement",
     "PRIO_DARWIN_BG",
     "PRIO_DARWIN_PROCESS",
@@ -2031,6 +2178,7 @@ __all__ = [
     "PlacementRequest",
     "SAFE_WIRED_LIMIT_BYTES_ENV",
     "THREAD_ENV_KEYS",
+    "TIMEOUT_SEC_ENV",
     "TOKENIZERS_PARALLELISM_ENV",
     "VALID_CORE_TIERS",
     "VALID_IO_CLASSES",

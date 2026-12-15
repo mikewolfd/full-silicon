@@ -352,6 +352,7 @@ class BurdenThresholds:
     window_server_block_cpu_pct: float = 80.0
     browser_block_cpu_pct: float = 15.0
     ide_helper_block_cpu_pct: float = 60.0
+    resident_max_swap_delta_mib: float = 4.0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -374,6 +375,7 @@ class BurdenThresholds:
             ),
             browser_block_cpu_pct=float(data.get("browser_block_cpu_pct", 15.0)),
             ide_helper_block_cpu_pct=float(data.get("ide_helper_block_cpu_pct", 60.0)),
+            resident_max_swap_delta_mib=float(data.get("resident_max_swap_delta_mib", 4.0)),
         )
 
 

@@ -20,6 +20,7 @@ import hashlib
 import importlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -47,6 +48,7 @@ _DEFAULT_GPU_LOCK_PATHS: tuple[str, ...] = (
     "/tmp/m5_gpu_validation.lock",
 )
 _STRICT_BURDEN_STATES: frozenset[str] = frozenset({"reserving_strict"})
+_UNSET_NODE_ID: object = object()
 _TERMINAL_JOB_STATES: frozenset[str] = frozenset(
     {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "LEASE_LOST", "MEM_LIMIT_EXCEEDED", "DEP_FAILED"}
 )
@@ -134,6 +136,142 @@ def probe_legacy_gpu_flock_busy(lock_paths: Sequence[str] = _DEFAULT_GPU_LOCK_PA
     return None
 
 
+def _match_selector_str_or_list(actual: str, expected: Any, *, case_insensitive: bool = True) -> bool:
+    act = actual.lower() if case_insensitive else actual
+    if isinstance(expected, str):
+        exp = expected.lower() if case_insensitive else expected
+        return act == exp
+    if isinstance(expected, (list, tuple, set, frozenset)):
+        exps = {str(x).lower() if case_insensitive else str(x) for x in expected}
+        return act in exps
+    return False
+
+
+def _normalize_selector_chip(value: str) -> str:
+    cleaned = value.strip().lower().replace("_", " ").replace("-", " ")
+    return " ".join(cleaned.split())
+
+
+def _match_selector_chip_or_list(actual: str, expected: Any) -> bool:
+    norm_actual = _normalize_selector_chip(actual)
+    if isinstance(expected, (list, tuple, set, frozenset)):
+        return any(_normalize_selector_chip(str(v)) == norm_actual for v in expected)
+    return _normalize_selector_chip(str(expected)) == norm_actual
+
+
+def _job_targets_node(
+    job: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    target_node_id: str,
+    target_node: Mapping[str, Any] | None,
+) -> bool:
+    """Return True if ``job`` is assigned to or could plausibly be scheduled onto ``target_node_id``.
+
+    Fails closed (returns True) when node capability fields required to exclude the job
+    are omitted from a partial status snapshot.
+    """
+    raw_nid = job.get("node_id")
+    if isinstance(raw_nid, str) and raw_nid.strip():
+        return raw_nid.strip() == target_node_id
+
+    protected_nid = spec.get("protected_node_id")
+    if isinstance(protected_nid, str) and protected_nid.strip():
+        if protected_nid.strip() != target_node_id:
+            return False
+
+    req = spec.get("require") if isinstance(spec.get("require"), Mapping) else {}
+    if not req:
+        return True
+
+    for key in ("node_id", "node"):
+        if key in req and req[key] is not None:
+            if not _match_selector_str_or_list(target_node_id, req[key], case_insensitive=False):
+                return False
+
+    caps = target_node.get("caps") if (isinstance(target_node, Mapping) and isinstance(target_node.get("caps"), Mapping)) else None
+    if "hostname" in req and req["hostname"] is not None:
+        raw_host = caps.get("hostname") if caps is not None else None
+        actual_host = str(raw_host).strip() if isinstance(raw_host, str) and raw_host.strip() else target_node_id
+        if not _match_selector_str_or_list(actual_host, req["hostname"], case_insensitive=True):
+            return False
+
+    if caps is None:
+        return True
+
+    for key in ("os", "arch", "gpu_family", "hw_model"):
+        if key in req and req[key] is not None:
+            actual = caps.get(key)
+            if isinstance(actual, str) and actual.strip():
+                if not _match_selector_str_or_list(actual.strip(), req[key], case_insensitive=True):
+                    return False
+
+    for key in ("chip", "chip_family"):
+        if key in req and req[key] is not None:
+            actual = caps.get("chip_family")
+            if isinstance(actual, str) and actual.strip():
+                if not _match_selector_chip_or_list(actual, req[key]):
+                    return False
+
+    for key in ("has_nax", "has_eff_cores"):
+        if key in req and req[key] is not None and caps.get(key) is not None:
+            if bool(caps.get(key)) != bool(req[key]):
+                return False
+
+    if "dual_ane" in req and req["dual_ane"] is not None:
+        raw_dual = caps.get("dual_ane")
+        raw_ane = caps.get("ane_cores")
+        if raw_dual is not None or raw_ane is not None:
+            ane_ge_32 = (
+                not isinstance(raw_ane, bool)
+                and isinstance(raw_ane, (int, float))
+                and math.isfinite(float(raw_ane))
+                and float(raw_ane) >= 32.0
+            )
+            if bool(bool(raw_dual) or ane_ge_32) != bool(req["dual_ane"]):
+                return False
+
+    if "min_mem_gb" in req and req["min_mem_gb"] is not None and caps.get("mem_gb") is not None:
+        req_mem = req["min_mem_gb"]
+        cap_mem = caps["mem_gb"]
+        if (
+            not isinstance(req_mem, bool)
+            and not isinstance(cap_mem, bool)
+            and isinstance(req_mem, (int, float))
+            and isinstance(cap_mem, (int, float))
+            and math.isfinite(float(req_mem))
+            and math.isfinite(float(cap_mem))
+            and float(cap_mem) > 0.0
+            and float(cap_mem) + 1e-9 < float(req_mem)
+        ):
+            return False
+
+    int_map = (
+        ("min_p_cores", "perf_cores"),
+        ("min_perf_cores", "perf_cores"),
+        ("min_cpu_cores", "cpu_cores"),
+        ("min_gpu_cores", "gpu_cores"),
+        ("min_ane_cores", "ane_cores"),
+    )
+    for req_key, cap_key in int_map:
+        if req_key in req and req[req_key] is not None and caps.get(cap_key) is not None:
+            need = req[req_key]
+            have = caps[cap_key]
+            if (
+                not isinstance(need, bool)
+                and not isinstance(have, bool)
+                and isinstance(need, (int, float))
+                and isinstance(have, (int, float))
+                and math.isfinite(float(need))
+                and math.isfinite(float(have))
+                and float(need).is_integer()
+                and float(have).is_integer()
+                and int(have) < int(need)
+            ):
+                return False
+
+    return True
+
+
 class FastWorkerQuiescenceGuard:
     """Guard preventing GPU model respawns while `fast-worker` holds the GPU for strict benchmarks."""
 
@@ -144,6 +282,7 @@ class FastWorkerQuiescenceGuard:
         coordinator_url: str | None = None,
         token_file: str | Path | None = None,
         state_dir: str | Path | None = None,
+        node_id: str | None = None,
         block_on_any_gpu_job: bool = False,
         check_legacy_gpu_flock: bool = True,
         yield_idle_resident: bool = False,
@@ -156,6 +295,9 @@ class FastWorkerQuiescenceGuard:
         self.coordinator_url = coordinator_url
         self.token_file = token_file
         self.state_dir = state_dir
+        self.node_id: str | None = (
+            node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        )
         self.block_on_any_gpu_job = bool(block_on_any_gpu_job)
         self.check_legacy_gpu_flock = bool(check_legacy_gpu_flock)
         self.yield_idle_resident = yield_idle_resident
@@ -166,10 +308,55 @@ class FastWorkerQuiescenceGuard:
         self._lock = threading.Lock()
         self._last_check_mono: float = -1e9
         self._last_result: tuple[bool, str | None] = (False, None)
+        self._discovered_node_id: str | None = None
+        self._derived_local_node_id: str | None = None
+        self._derived_local_probed: bool = False
 
-    def _read_cluster_status(self) -> Mapping[str, Any] | None:
+    def _resolve_discovered_node_id(self, st: Mapping[str, Any]) -> str | None:
+        if self.node_id is not None:
+            return self.node_id
+        nodes = st.get("nodes") or []
+        node_ids = {
+            n["node_id"].strip()
+            for n in nodes
+            if isinstance(n, Mapping)
+            and isinstance(n.get("node_id"), str)
+            and n["node_id"].strip()
+        }
+        if not node_ids:
+            return None
+        try:
+            from fast_worker.client import read_daemon_info, resolve_state_dir
+
+            info = read_daemon_info(resolve_state_dir(self.state_dir)) or {}
+            raw_info_nid = info.get("node_id")
+            if isinstance(raw_info_nid, str) and raw_info_nid.strip() in node_ids:
+                return raw_info_nid.strip()
+        except Exception:
+            pass
+        env_nid = (os.environ.get("FAST_WORKER_NODE_ID") or "").strip()
+        if env_nid and env_nid in node_ids:
+            return env_nid
+        with self._lock:
+            probed = self._derived_local_probed
+            derived = self._derived_local_node_id
+        if not probed:
+            try:
+                from fast_worker.agent import derive_node_id
+
+                derived = derive_node_id(None)
+            except Exception:
+                derived = None
+            with self._lock:
+                self._derived_local_node_id = derived
+                self._derived_local_probed = True
+        if isinstance(derived, str) and derived in node_ids:
+            return derived
+        return None
+
+    def _read_cluster_status_with_node_id(self) -> tuple[Mapping[str, Any] | None, str | None]:
         if self._status_reader is not None:
-            return self._status_reader()
+            return self._status_reader(), self.node_id
         client, _ = _try_connect_existing_fast_worker(
             coordinator_url=self.coordinator_url,
             token_file=self.token_file,
@@ -177,37 +364,97 @@ class FastWorkerQuiescenceGuard:
             timeout_sec=0.75,
         )
         if client is None:
-            return None
+            return None, self.node_id
         try:
             st = client.status(include_why=False, include_terminal=False)
             if hasattr(st, "to_dict"):
                 st = st.to_dict()
+            snap_node_id = self.node_id
             if self.yield_idle_resident:
                 from fast_worker.client import read_daemon_info, resolve_state_dir
                 info = read_daemon_info(resolve_state_dir(self.state_dir)) or {}
                 if not info.get("instance_id") or info["instance_id"] != client.health().get("instance_id"):
-                    return None
+                    return None, self.node_id
                 local = next(n for n in st["nodes"] if n["node_id"] == info["node_id"])
                 path = local["config"].get("legacy_gpu_lock_path")
-                if path and path not in self.gpu_lock_paths:
-                    with self._lock:
+                info_nid = info["node_id"].strip() if isinstance(info.get("node_id"), str) and info["node_id"].strip() else None
+                with self._lock:
+                    if path and path not in self.gpu_lock_paths:
                         self.gpu_lock_paths = (*self.gpu_lock_paths, path)
+                    if self.node_id is None and info_nid is not None:
+                        self._discovered_node_id = info_nid
+                if snap_node_id is None:
+                    snap_node_id = info_nid
             if isinstance(st, Mapping):
-                return st
+                if not self.yield_idle_resident and self.node_id is None:
+                    discovered = self._resolve_discovered_node_id(st)
+                    with self._lock:
+                        self._discovered_node_id = discovered
+                    snap_node_id = discovered
+                return st, snap_node_id
         except Exception:
-            return None
-        return None
+            return None, self.node_id
+        return None, self.node_id
+
+    def _read_cluster_status(self) -> Mapping[str, Any] | None:
+        st, _ = self._read_cluster_status_with_node_id()
+        return st
 
     def _inspect_status_busy(
-        self, status_dict: Mapping[str, Any], own: tuple[str, str] | None = None,
+        self,
+        status_dict: Mapping[str, Any],
+        own: tuple[str, str] | None = None,
+        *,
+        node_id: Any = _UNSET_NODE_ID,
     ) -> str | None:
+        if node_id is not _UNSET_NODE_ID:
+            target_node_id: str | None = (
+                node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+            )
+        elif self.node_id is not None:
+            target_node_id = self.node_id
+        else:
+            with self._lock:
+                target_node_id = self._discovered_node_id
+
+        nodes = status_dict.get("nodes") or []
+        target_node: Mapping[str, Any] | None = None
+        reserved_here: set[str] = set()
+        reserved_elsewhere: set[str] = set()
+        if target_node_id is not None:
+            for node in nodes:
+                if not isinstance(node, Mapping):
+                    continue
+                nid = node.get("node_id")
+                res_jid = node.get("reserved_strict_job_id")
+                if nid == target_node_id:
+                    target_node = node
+                    if res_jid:
+                        reserved_here.add(str(res_jid))
+                elif res_jid and node.get("status") in (None, "online"):
+                    reserved_elsewhere.add(str(res_jid))
+            reserved_elsewhere -= reserved_here
+
+        paused_queues: set[str] = set()
+        for q in status_dict.get("queues") or []:
+            if isinstance(q, Mapping) and q.get("paused"):
+                qname = str(q.get("name") or "").strip().lower()
+                if qname:
+                    paused_queues.add(qname)
+        raw_server_time = status_dict.get("server_time")
+        server_time: float | None = None
+        if isinstance(raw_server_time, (int, float)) and not isinstance(raw_server_time, bool):
+            parsed_st = float(raw_server_time)
+            if math.isfinite(parsed_st) and parsed_st > 0.0:
+                server_time = parsed_st
+
         own_strict_running = False
         jobs = status_dict.get("jobs") or []
         for job in jobs:
             if not isinstance(job, Mapping):
                 continue
             jstate = str(job.get("state") or "").strip().upper()
-            if jstate not in ("RUNNING", "QUIESCING", "CLAIMED"):
+            if jstate not in ("RUNNING", "QUIESCING", "CLAIMED", "QUEUED"):
                 continue
             spec = job.get("spec") if isinstance(job.get("spec"), Mapping) else {}
             quiesce = str(spec.get("quiesce") or "").strip().lower()
@@ -217,13 +464,37 @@ class FastWorkerQuiescenceGuard:
             if own is not None and own == (job.get("job_id"), job.get("node_id")):
                 own_strict_running = strict and jstate == "RUNNING"
                 continue
+            if jstate == "QUEUED":
+                if not strict:
+                    continue
+                if queue_name and queue_name in paused_queues:
+                    continue
+                not_before = job.get("not_before")
+                if (
+                    server_time is not None
+                    and isinstance(not_before, (int, float))
+                    and not isinstance(not_before, bool)
+                    and math.isfinite(float(not_before))
+                    and float(not_before) > server_time
+                ):
+                    continue
+                if target_node_id is not None:
+                    jid_str = str(job.get("job_id") or "")
+                    if jid_str and jid_str in reserved_elsewhere:
+                        continue
+                    if not _job_targets_node(job, spec, target_node_id, target_node):
+                        continue
+                return f"queued strict fast-worker job {job.get('job_id', '?')}"
+            if target_node_id is not None and not _job_targets_node(job, spec, target_node_id, target_node):
+                continue
             if strict:
                 return f"active strict fast-worker job {job.get('job_id', '?')}"
             if self.block_on_any_gpu_job and queue_name == "gpu":
                 return f"active fast-worker GPU job {job.get('job_id', '?')}"
-        nodes = status_dict.get("nodes") or []
         for node in nodes:
             if not isinstance(node, Mapping):
+                continue
+            if target_node_id is not None and node.get("node_id") != target_node_id:
                 continue
             if own is not None and own[1] == node.get("node_id"):
                 # Claim clears the coordinator reservation, but the agent keeps
@@ -250,7 +521,7 @@ class FastWorkerQuiescenceGuard:
             if not bypass_cache and self.cache_ttl_sec > 0.0 and (now - self._last_check_mono) < self.cache_ttl_sec:
                 return self._last_result
 
-        st = self._read_cluster_status()
+        st, snap_node_id = self._read_cluster_status_with_node_id()
         if self.yield_idle_resident and st is None:
             return True, "local worker identity unavailable"
         own = None
@@ -273,7 +544,7 @@ class FastWorkerQuiescenceGuard:
                     break
                 lock_name = None
 
-        reason = self._inspect_status_busy(st, own) if isinstance(st, Mapping) else None
+        reason = self._inspect_status_busy(st, own, node_id=snap_node_id) if isinstance(st, Mapping) else None
         if reason is None and lock_name is not None:
             reason = f"GPU lock held ({lock_name})"
 

@@ -52,6 +52,7 @@ from fast_worker.legacy_lock import (
 )
 from fast_worker.models import VALID_PYTHON_MODES, VALID_SYNC_MODES, sanitize_log_line
 from fast_worker.placement import (
+    TIMEOUT_SEC_ENV,
     NoopPlacement,
     PlacementBackend,
     PlacementPlan,
@@ -1793,6 +1794,61 @@ class RunningProcessHandle:
     def last_log_line(self) -> str | None:
         return self._log_writer.last_log_line
 
+    def _collect_live_pgids_for_policy(self, *, allow_cached_on_error: bool = False) -> list[int]:
+        """Return ``[self._pgid, *sorted(verified live detached pgids)]`` excluding init and self."""
+        try:
+            self_pgid = os.getpgrp()
+        except OSError:
+            self_pgid = 0
+        try:
+            detached_pids, detached_pgids = self._refresh_detached_descendants()
+        except Exception:
+            if not allow_cached_on_error:
+                return [self._pgid]
+            with self._state_lock:
+                detached_pgids = set(self._detached_pgids)
+            extras = sorted(
+                pg for pg in detached_pgids if pg > 1 and pg != self._pgid and pg != self_pgid
+            )
+            return [self._pgid, *extras]
+
+        if detached_pids:
+            with self._state_lock:
+                known_starts = dict(self._detached_pid_start)
+            recycled_pids: list[int] = []
+            new_starts: dict[int, int] = {}
+            for pid, pg in detached_pids.items():
+                if pg <= 1 or pg == self._pgid or pg == self_pgid:
+                    continue
+                try:
+                    sample = read_pid_footprint_sample(pid)
+                except Exception:
+                    sample = None
+                if sample is not None and sample[0] > 0:
+                    prev_start = known_starts.get(pid, 0)
+                    if prev_start > 0 and sample[0] != prev_start:
+                        recycled_pids.append(pid)
+                    elif prev_start == 0:
+                        new_starts[pid] = sample[0]
+            if recycled_pids or new_starts:
+                with self._state_lock:
+                    for pid, st_key in new_starts.items():
+                        if pid in self._detached_pid_pgid and pid not in self._detached_pid_start:
+                            self._detached_pid_start[pid] = st_key
+                    for pid in recycled_pids:
+                        old_pg = self._detached_pid_pgid.pop(pid, None)
+                        self._detached_pid_start.pop(pid, None)
+                        if old_pg is not None and (
+                            old_pg == pid or old_pg not in self._detached_pid_pgid.values()
+                        ):
+                            self._detached_pgids.discard(old_pg)
+                            detached_pgids.discard(old_pg)
+
+        extras = sorted(
+            pg for pg in detached_pgids if pg > 1 and pg != self._pgid and pg != self_pgid
+        )
+        return [self._pgid, *extras]
+
     def demote(self) -> list[int]:
         if not self._spec.demotable:
             raise RuntimeError(f"Job {self._spec.job_id!r} is not demotable")
@@ -1800,7 +1856,21 @@ class RunningProcessHandle:
             with self._state_lock:
                 if self._done or self._terminating:
                     return []
-            pids = self._placement.demote_pgid(self._pgid)
+            target_pgids = self._collect_live_pgids_for_policy()
+            pids: list[int] = []
+            seen: set[int] = set()
+            for pg in target_pgids:
+                with self._state_lock:
+                    if self._done or self._terminating:
+                        break
+                try:
+                    demoted = self._placement.demote_pgid(pg)
+                except OSError:
+                    continue
+                for pid in demoted:
+                    if pid not in seen:
+                        seen.add(pid)
+                        pids.append(pid)
             with self._state_lock:
                 if pids and not self._done and not self._terminating:
                     self._demoted = True
@@ -1812,7 +1882,21 @@ class RunningProcessHandle:
             with self._state_lock:
                 if self._done or self._terminating:
                     return []
-            pids = self._placement.promote_pgid(self._pgid)
+            target_pgids = self._collect_live_pgids_for_policy()
+            pids: list[int] = []
+            seen: set[int] = set()
+            for pg in target_pgids:
+                with self._state_lock:
+                    if self._done or self._terminating:
+                        break
+                try:
+                    promoted = self._placement.promote_pgid(pg)
+                except OSError:
+                    continue
+                for pid in promoted:
+                    if pid not in seen:
+                        seen.add(pid)
+                        pids.append(pid)
             with self._state_lock:
                 if not self._done and (pids or self._demoted):
                     self._demoted = False
@@ -1885,20 +1969,54 @@ class RunningProcessHandle:
                 self._wake_monitor()
                 return True
 
-        with self._state_lock:
-            if self._done or self._terminating:
-                return False
-            sent = self._placement.pause_pgid(self._pgid)
-            if sent:
-                if not self._paused:
-                    cur_out_mono = self._log_writer.last_output_mono
-                    if cur_out_mono > self._stall_last_output_mono:
-                        self._stall_last_output_mono = cur_out_mono
-                        self._stall_anchor_mono = cur_out_mono
-                    self._pause_started_mono = self._monotonic()
-                    self._pause_started_at = self._now()
-                    self._paused_count += 1
-                self._paused = True
+        with self._policy_lock:
+            # Pause the leader PGID first so it cannot fork additional detached descendants,
+            # then iteratively discover and pause newly forked detached (start_new_session) PGIDs.
+            sent = False
+            aborted = False
+            stopped_pgids: set[int] = {self._pgid}
+            try:
+                with self._state_lock:
+                    if self._done or self._terminating:
+                        aborted = True
+                    else:
+                        try:
+                            sent = bool(self._placement.pause_pgid(self._pgid))
+                        except OSError:
+                            sent = False
+                if not aborted:
+                    for _pass in range(4):
+                        detached_pgids = self._collect_live_pgids_for_policy()[1:]
+                        new_pgids = [pg for pg in detached_pgids if pg not in stopped_pgids]
+                        if not new_pgids:
+                            break
+                        with self._state_lock:
+                            if self._done or self._terminating:
+                                aborted = True
+                                break
+                            for pg in new_pgids:
+                                stopped_pgids.add(pg)
+                                try:
+                                    if self._placement.pause_pgid(pg):
+                                        sent = True
+                                except OSError:
+                                    continue
+            finally:
+                with self._state_lock:
+                    if sent and not aborted and not self._done and not self._terminating:
+                        if not self._paused:
+                            cur_out_mono = self._log_writer.last_output_mono
+                            if cur_out_mono > self._stall_last_output_mono:
+                                self._stall_last_output_mono = cur_out_mono
+                                self._stall_anchor_mono = cur_out_mono
+                            self._pause_started_mono = self._monotonic()
+                            self._pause_started_at = self._now()
+                            self._paused_count += 1
+                        self._paused = True
+                    elif self._done or self._terminating:
+                        aborted = True
+        if aborted:
+            return False
         if sent:
             self._wake_monitor()
         return sent
@@ -1981,23 +2099,34 @@ class RunningProcessHandle:
                         else:
                             self._lock_guard.release_keeping_proof()
 
-        with self._state_lock:
-            if self._done or self._terminating:
-                return False
-            sent = self._placement.resume_pgid(self._pgid)
-            if self._paused:
-                now_m = self._monotonic()
-                cur_out_mono = self._log_writer.last_output_mono
-                if cur_out_mono > self._stall_last_output_mono:
-                    self._stall_last_output_mono = cur_out_mono
-                    self._stall_anchor_mono = now_m
-                elif self._pause_started_mono is not None:
-                    self._stall_anchor_mono += max(0.0, now_m - self._pause_started_mono)
-                if self._pause_started_mono is not None:
-                    self._paused_total_sec += max(0.0, now_m - self._pause_started_mono)
-                self._pause_started_mono = None
-                self._pause_started_at = None
-            self._paused = False
+        with self._policy_lock:
+            with self._state_lock:
+                if self._done or self._terminating:
+                    return False
+            target_pgids = self._collect_live_pgids_for_policy(allow_cached_on_error=True)
+            with self._state_lock:
+                if self._done or self._terminating:
+                    return False
+                sent = False
+                for pg in target_pgids:
+                    try:
+                        if self._placement.resume_pgid(pg):
+                            sent = True
+                    except OSError:
+                        continue
+                if self._paused:
+                    now_m = self._monotonic()
+                    cur_out_mono = self._log_writer.last_output_mono
+                    if cur_out_mono > self._stall_last_output_mono:
+                        self._stall_last_output_mono = cur_out_mono
+                        self._stall_anchor_mono = now_m
+                    elif self._pause_started_mono is not None:
+                        self._stall_anchor_mono += max(0.0, now_m - self._pause_started_mono)
+                    if self._pause_started_mono is not None:
+                        self._paused_total_sec += max(0.0, now_m - self._pause_started_mono)
+                    self._pause_started_mono = None
+                    self._pause_started_at = None
+                self._paused = False
         self._wake_monitor()
         return sent
 
@@ -2811,6 +2940,7 @@ class JobExecutor:
                 lock_env=(lock_guard.child_env_vars() if lock_guard is not None else None),
                 system=(getattr(caps, "system", None) if caps is not None else None),
                 host_ram_gb=(getattr(caps, "mem_gb", None) if caps is not None else None),
+                timeout_sec=spec.timeout_sec,
                 clear_m4_lock_env_key=(M4_LOCK_HELD_ENV if lock_guard is not None else None),
             )
 
@@ -2867,6 +2997,12 @@ class JobExecutor:
                     child_env.pop("FAST_WORKER_MLX_PAUSE", None)
                 if "FAST_WORKER_PAUSE_FIFO" not in resolved_spec_env:
                     child_env.pop("FAST_WORKER_PAUSE_FIFO", None)
+            if spec.timeout_sec is None and TIMEOUT_SEC_ENV not in resolved_spec_env:
+                child_env.pop(TIMEOUT_SEC_ENV, None)
+            if not spec.pausable and "FAST_WORKER_PAUSABLE" not in resolved_spec_env:
+                child_env.pop("FAST_WORKER_PAUSABLE", None)
+            if not spec.demotable and "FAST_WORKER_DEMOTABLE" not in resolved_spec_env:
+                child_env.pop("FAST_WORKER_DEMOTABLE", None)
 
             full_cmd = [*plan.argv_prefix, *resolved_cmd]
             keep_fds = tuple(fd for fd in (control_fd, lease_fd) if fd is not None)

@@ -40,7 +40,8 @@ def eligible(job, node):
         and job.spec.require.get("node_id") == node and job.node_id == node
         and job.workload_class == "gpu_decode" and job.quiesce == "none"
         and job.attempts == 1 and not job.preempted_by and job.fencing_token > 0
-        and not job.preemptible and not job.spec.retries and not job.spec.retry_on_lease_loss
+        and not job.preemptible and not job.pausable and not job.demotable
+        and not job.spec.retries and not job.spec.retry_on_lease_loss
         and job.stall_timeout_sec is None
         and not job.env and not job.artifacts and not job.preflight_cmd
     )
@@ -166,7 +167,12 @@ class ResidentPool:
                     # timeouts and fencing are enforced independently below.
                     # A physical stream outlives the first job. Never upload
                     # later model output under that first job's log path.
-                    lifetime = replace(spec, log_path=os.devnull, timeout_sec=None, kill_grace_sec=0.2,
+                    lifetime_env = {
+                        k: v
+                        for k, v in spec.env.items()
+                        if k not in ("FAST_WORKER_TIMEOUT_SEC", "FAST_WORKER_PAUSABLE", "FAST_WORKER_DEMOTABLE")
+                    }
+                    lifetime = replace(spec, env=lifetime_env, log_path=os.devnull, timeout_sec=None, kill_grace_sec=0.2,
                                        on_output_liveness=None, on_before_log_flush=None,
                                        stall_timeout_sec=None)
                     self.process = self.executor.launch(lifetime, control_fd=child.fileno())
@@ -246,10 +252,17 @@ class ResidentRun:
     def _exchange(self):
         env = self.spec.env
         self.process.bind_resident_lease(env)
-        request = {"args": self.spec.cmd[3:], "idle_sec": self.pool.idle_sec, "env": {
+        claim_env = {
             k: env[k] for k in ("FAST_WORKER_JOB_ID", "FAST_WORKER_NODE_ID",
                                 "FAST_WORKER_FENCING_TOKEN", "FAST_WORKER_FIRST_ATTEMPT")
-        }}
+        }
+        if self.spec.timeout_sec is not None:
+            t_val = env.get("FAST_WORKER_TIMEOUT_SEC")
+            if not t_val:
+                tv = float(self.spec.timeout_sec)
+                t_val = str(int(tv)) if tv.is_integer() else str(tv)
+            claim_env["FAST_WORKER_TIMEOUT_SEC"] = t_val
+        request = {"args": self.spec.cmd[3:], "idle_sec": self.pool.idle_sec, "env": claim_env}
         timeout = self.start + self.spec.timeout_sec if self.spec.timeout_sec else float("inf")
         channel = self.pool.channel
         deadline = 0
