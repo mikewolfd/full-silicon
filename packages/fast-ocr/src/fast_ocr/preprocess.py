@@ -2577,8 +2577,7 @@ class PDFiumRenderOwner:
             self._executor = None
         if ex is not None:
             try:
-                if self._doc is not None:
-                    ex.submit(self._close_on_owner).result()
+                ex.submit(self._close_on_owner).result()
             finally:
                 ex.shutdown(wait=True)
 

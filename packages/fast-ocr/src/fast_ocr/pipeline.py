@@ -17,6 +17,7 @@ import queue
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
@@ -2897,36 +2898,138 @@ class AutoOCRPipeline:
             )
 
         wave_cap = max(1, int(batch_size))
+
+        def _render_flagged_page(pos: int) -> Any:
+            pg_idx = int(results[pos].page_index)
+            pg_dpi = int(upscale_dpis.get(pg_idx, dpi))
+            imgs_i, _idxs_i, _ms_i = owner.render_pages([pg_idx], dpi=pg_dpi, max_pixels=max_pixels)
+            im: Any = imgs_i[0] if imgs_i else None
+            if im is not None and apply_pre_filters:
+                prep_i, _ = self._prepare_auto_images([im])
+                if prep_i[0] is not im and isinstance(im, Image.Image):
+                    im.close()
+                im = prep_i[0]
+            return im
+
         if len(flagged_positions) <= wave_cap:
             re_sources: list[Any] = [None] * len(results)
             opened: list[Image.Image] = []
             try:
                 for pos in flagged_positions:
-                    pg_idx = int(results[pos].page_index)
-                    pg_dpi = int(upscale_dpis.get(pg_idx, dpi))
-                    imgs_i, _idxs_i, _ms_i = owner.render_pages([pg_idx], dpi=pg_dpi, max_pixels=max_pixels)
-                    if imgs_i:
-                        im = imgs_i[0]
-                        if apply_pre_filters:
-                            prep_i, _ = self._prepare_auto_images([im])
-                            if prep_i[0] is not im and isinstance(im, Image.Image):
-                                im.close()
-                            im = prep_i[0]
-                        if isinstance(im, Image.Image):
-                            opened.append(im)
-                        re_sources[pos] = im
+                    im = _render_flagged_page(pos)
+                    if isinstance(im, Image.Image):
+                        opened.append(im)
+                    re_sources[pos] = im
                 return self._maybe_escalate_qwen4_pages(results, re_sources, vision_texts=vision_texts)
             finally:
                 self._close_images_safe(opened)
 
-        # Bounded O(B) chunked re-render when > batch_size pages are flagged.
+        # Match `execute_vlm_escalation_wave` subprocess-isolation resolution (`vlm_escalation.py`):
+        # when isolated, stage flagged pages as PNGs in a TemporaryDirectory (closing each PIL image
+        # immediately -> O(1) parent RAM) so Qwen4-35B-A3B loads once instead of once per chunk, and
+        # full-document summaries/indices remain exact without chunk remapping.
+        if self._qwen4_engine_factory is None or isinstance(self._qwen4_engine_factory, str):
+            eff_isolate = True if self.qwen4_subprocess_isolate is None else bool(self.qwen4_subprocess_isolate)
+        else:
+            eff_isolate = self.qwen4_subprocess_isolate is True
+
+        if eff_isolate:
+            with tempfile.TemporaryDirectory(prefix="fast_ocr_qwen4_") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                re_sources = [None] * len(results)
+                for pos in flagged_positions:
+                    im = _render_flagged_page(pos)
+                    if im is None:
+                        continue
+                    pil_to_close: list[Image.Image] = []
+                    try:
+                        if isinstance(im, Image.Image):
+                            pil_to_close.append(im)
+                            pil_im = im
+                        elif isinstance(im, np.ndarray):
+                            pil_im = Image.fromarray(im)
+                            pil_to_close.append(pil_im)
+                        else:
+                            re_sources[pos] = im
+                            continue
+                        png_path = tmp_root / f"page_{pos:05d}.png"
+                        pil_im.save(png_path, format="PNG")
+                        re_sources[pos] = png_path
+                    finally:
+                        self._close_images_safe(pil_to_close)
+                return self._maybe_escalate_qwen4_pages(results, re_sources, vision_texts=vision_texts)
+
+        # Non-isolated fallback when > batch_size pages are flagged: keep strictly <= wave_cap PIL
+        # images in memory per chunk (note: `_maybe_escalate_qwen4_pages` may reload an in-process
+        # Qwen4 engine per chunk; use `qwen4_subprocess_isolate=True` for single-load PNG staging),
+        # and aggregate summaries with chunk-local-to-document index remapping.
+        sum_time_keys = ("worker_wall_sec", "worker_load_sec", "worker_infer_sec", "spawn_ipc_overhead_sec")
+        max_mem_keys = ("worker_peak_phys_mb", "worker_phys_mb", "worker_rss_mb")
+
+        def _merge_summary(
+            acc: dict[str, Any] | None,
+            sub: Mapping[str, Any] | None,
+            pos_map: Sequence[int],
+            total_pages: int,
+        ) -> dict[str, Any] | None:
+            if not isinstance(sub, Mapping):
+                return acc
+            cur: dict[str, Any] = {} if acc is None else dict(acc)
+            cur["total_pages"] = int(total_pages)
+            if "ovis_pages" in sub and sub["ovis_pages"] is not None:
+                cur["ovis_pages"] = int(cur.get("ovis_pages", 0)) + int(sub["ovis_pages"])
+            if "escalated_indices" in sub and sub["escalated_indices"] is not None:
+                prev_idxs = {int(i) for i in cur.get("escalated_indices", ())}
+                for local_i in sub["escalated_indices"]:
+                    li = int(local_i)
+                    prev_idxs.add(int(pos_map[li]) if 0 <= li < len(pos_map) else li)
+                cur["escalated_indices"] = sorted(prev_idxs)
+                cur["escalated_count"] = len(cur["escalated_indices"])
+            elif "escalated_count" in sub and sub["escalated_count"] is not None:
+                cur["escalated_count"] = int(cur.get("escalated_count", 0)) + int(sub["escalated_count"])
+            if "reasons" in sub and isinstance(sub["reasons"], Mapping):
+                prev_reasons: dict[int, Any] = dict(cur.get("reasons", {}))
+                for local_k, reason_val in sub["reasons"].items():
+                    li = int(local_k)
+                    doc_i = int(pos_map[li]) if 0 <= li < len(pos_map) else li
+                    prev_reasons[doc_i] = reason_val
+                cur["reasons"] = prev_reasons
+            if "conformal" in sub and sub["conformal"] is not None:
+                cur["conformal"] = sub["conformal"]
+            for tk in sum_time_keys:
+                if tk in sub and sub[tk] is not None:
+                    cur[tk] = round(float(cur.get(tk, 0.0)) + float(sub[tk]), 4)
+            for mk in max_mem_keys:
+                if mk in sub and sub[mk] is not None:
+                    cur[mk] = max(float(cur.get(mk, 0.0)), float(sub[mk]))
+            if "batched" in sub:
+                cur["batched"] = bool(cur.get("batched", False)) or bool(sub["batched"])
+            if "batch_size" in sub and sub["batch_size"] is not None:
+                cur["batch_size"] = max(int(cur.get("batch_size", 0)), int(sub["batch_size"]))
+            handled = {
+                "total_pages", "ovis_pages", "escalated_indices", "escalated_count",
+                "reasons", "conformal", "batched", "batch_size", *sum_time_keys, *max_mem_keys,
+            }
+            for k, v in sub.items():
+                if k not in handled:
+                    cur[k] = v
+            return cur
+
         out = list(results)
+        total_pages = len(out)
+        flagged_set = set(flagged_positions)
+        merged_conf: dict[str, Any] | None = None
+        merged_qwen: dict[str, Any] | None = None
         # First annotate unflagged pages if conformal rule is active.
-        unflagged = [p for p in range(len(out)) if p not in set(flagged_positions)]
+        unflagged = [p for p in range(total_pages) if p not in flagged_set]
         if unflagged and self.conformal_escalation_rule is not None:
             un_res = [out[p] for p in unflagged]
             un_vis = [vision_texts[p] for p in unflagged] if vision_texts is not None else None
+            self.last_conformal_escalation_summary = None
+            self.last_qwen4_escalation_summary = None
             ann_un = self._maybe_escalate_qwen4_pages(un_res, [None] * len(un_res), vision_texts=un_vis)  # type: ignore[arg-type]
+            merged_conf = _merge_summary(merged_conf, self.last_conformal_escalation_summary, unflagged, total_pages)
+            merged_qwen = _merge_summary(merged_qwen, self.last_qwen4_escalation_summary, unflagged, total_pages)
             for p, r in zip(unflagged, ann_un):
                 out[p] = r
         for start in range(0, len(flagged_positions), wave_cap):
@@ -2937,23 +3040,23 @@ class AutoOCRPipeline:
             opened = []
             try:
                 for p in chunk_pos:
-                    pg_idx = int(out[p].page_index)
-                    pg_dpi = int(upscale_dpis.get(pg_idx, dpi))
-                    imgs_i, _idxs_i, _ms_i = owner.render_pages([pg_idx], dpi=pg_dpi, max_pixels=max_pixels)
-                    im: Any = imgs_i[0] if imgs_i else None
-                    if im is not None and apply_pre_filters:
-                        prep_i, _ = self._prepare_auto_images([im])
-                        if prep_i[0] is not im and isinstance(im, Image.Image):
-                            im.close()
-                        im = prep_i[0]
+                    im = _render_flagged_page(p)
                     if isinstance(im, Image.Image):
                         opened.append(im)
                     chunk_srcs.append(im)
+                self.last_conformal_escalation_summary = None
+                self.last_qwen4_escalation_summary = None
                 upd = self._maybe_escalate_qwen4_pages(chunk_res, chunk_srcs, vision_texts=chunk_vis)
+                merged_conf = _merge_summary(merged_conf, self.last_conformal_escalation_summary, chunk_pos, total_pages)
+                merged_qwen = _merge_summary(merged_qwen, self.last_qwen4_escalation_summary, chunk_pos, total_pages)
                 for p, r in zip(chunk_pos, upd):
                     out[p] = r
             finally:
                 self._close_images_safe(opened)
+        if merged_conf is not None:
+            self.last_conformal_escalation_summary = merged_conf
+        if merged_qwen is not None:
+            self.last_qwen4_escalation_summary = merged_qwen
         return out
 
     def _run_raster_pdf_streaming(

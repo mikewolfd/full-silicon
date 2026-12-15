@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 import platform
@@ -494,6 +495,7 @@ def test_continuous_shm_abort_waits_for_inflight_and_closes_all_images(
     """Regression for [MAJOR] #1: Stage-2 error while Stage-1 SHM futures are live must wait before freeing SHM & leak 0 images."""
     pdf_path = _write_synthetic_pdf(tmp_path / "abort_shm.pdf", n_pages=10)
     worker_events: list[str] = []
+    inflight_started = threading.Event()
     inflight_done = threading.Event()
     opened_ids: set[int] = set()
     closed_ids: set[int] = set()
@@ -514,12 +516,18 @@ def test_continuous_shm_abort_waits_for_inflight_and_closes_all_images(
     class _SlowMockPool:
         def __init__(self, max_workers: int) -> None:
             self._ex = ThreadPoolExecutor(max_workers=max_workers)
+            self.submitted: list[Future[OCRResult]] = []
 
         def submit(self, _fn: Any, task: tuple[Any, ...]) -> Future[OCRResult]:
             page_idx = int(task[7])
 
             def _run() -> OCRResult:
-                if page_idx >= 1:
+                if page_idx == 0:
+                    # Wait until worker 1 has started processing page 1 so page 1 is guaranteed
+                    # to be mid-flight holding an SHM slot when Stage-2 aborts on page 0.
+                    assert inflight_started.wait(timeout=5.0), "page 1 worker did not start concurrently"
+                else:
+                    inflight_started.set()
                     time.sleep(0.08)
                 worker_events.append(f"worker_done:{page_idx}")
                 # Verify SHM slots are STILL locked in-use while worker runs!
@@ -542,7 +550,9 @@ def test_continuous_shm_abort_waits_for_inflight_and_closes_all_images(
                     timings=OCRTimings(apple_vision_ms=1.0, total_ms=1.0),
                 )
 
-            return self._ex.submit(_run)
+            fut = self._ex.submit(_run)
+            self.submitted.append(fut)
+            return fut
 
         def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
             self._ex.shutdown(wait=wait, cancel_futures=cancel_futures)
@@ -567,8 +577,12 @@ def test_continuous_shm_abort_waits_for_inflight_and_closes_all_images(
     try:
         with pytest.raises(RuntimeError, match="Injected VLM error on page 0"):
             pipe.ocr_pdf(pdf_path, dpi=72, batch_size=1, use_native_text=False, stream_pdf=True)
-        # After return, SHM slots MUST be released, in-flight workers finished, and ALL rendered PIL images closed!
+        # After return, SHM slots MUST be released, in-flight workers finished cleanly, and ALL rendered PIL images closed!
         assert pipeline_mod._VISION_SHM_SLOTS_IN_USE is False
+        assert inflight_done.is_set(), "expected at least one in-flight worker future to run before teardown"
+        for fut in mock_pool.submitted:
+            if not fut.cancelled():
+                fut.result()  # surfaces any AssertionError raised inside background worker thread
         assert opened_ids, "expected at least one rendered image"
         assert opened_ids == closed_ids, f"leaked {len(opened_ids - closed_ids)} PIL images!"
     finally:
@@ -711,3 +725,231 @@ def test_finalize_stream_qwen4_renders_only_flagged_and_on_page_done_covers_nati
     assert mix_emitted[0].backend_used.startswith("native")
     assert mix_emitted[1].backend_used == "ovis:fake"
     assert all("text_hygiene" in r.metadata for r in mix_emitted)
+
+
+def test_finalize_stream_qwen4_multi_wave_summary_merge_and_temp_png_single_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for [MEDIUM] #2: >batch_size flagged pages merge/remap summaries cleanly and stage PNGs once when isolated."""
+    pdf_path = _write_synthetic_pdf(tmp_path / "qwen4_multi.pdf", n_pages=7)
+    flagged_idxs = [0, 2, 3, 5, 6]  # 5 flagged out of 7 at batch_size=2 (> wave_cap)
+    flagged_set = set(flagged_idxs)
+
+    def _make_results() -> list[OCRResult]:
+        return [
+            OCRResult(
+                text=f"ovis_page_{i}",
+                raw_text=f"ovis_page_{i}",
+                backend_used="ovis:fake",
+                page_index=i,
+                finish_reason="loop" if i in flagged_set else "stop",
+                metadata={
+                    "logprob_confidence": (
+                        {"n_tokens": 10, "low_conf_frac": 0.5, "mean_margin": 1.0, "min_window_margin": 0.5}
+                        if i in flagged_set
+                        else {"n_tokens": 10, "low_conf_frac": 0.0, "mean_margin": 12.0, "min_window_margin": 10.0}
+                    )
+                },
+            )
+            for i in range(7)
+        ]
+
+    class _FakeDecision:
+        def __init__(self, should_esc: bool, reason: str) -> None:
+            self.should_escalate = should_esc
+            self.reason = reason
+            self.evaluated = True
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"should_escalate": self.should_escalate, "reason": self.reason}
+
+    class _FakeConformalRule:
+        def evaluate_result(self, res: OCRResult) -> _FakeDecision:
+            esc = int(res.page_index) in flagged_set
+            return _FakeDecision(esc, f"conf_flag_p{res.page_index}" if esc else "ok")
+
+        def summary_dict(self) -> dict[str, Any]:
+            return {"alpha": 0.1, "guarantee_type": "marginal_split_crc"}
+
+    # --- Subtest A: non-isolated chunked path (qwen4_subprocess_isolate=False) ---
+    live_pil = 0
+    max_live_pil = 0
+    orig_close = Image.Image.close
+    orig_render = PDFiumRenderOwner.render_pages
+    tracked_ids: set[int] = set()
+
+    def _track_render(self: PDFiumRenderOwner, *args: Any, **kwargs: Any):
+        nonlocal live_pil, max_live_pil
+        imgs, idxs, ms = orig_render(self, *args, **kwargs)
+        for im in imgs:
+            tracked_ids.add(id(im))
+            live_pil += 1
+            max_live_pil = max(max_live_pil, live_pil)
+        return imgs, idxs, ms
+
+    def _track_close(self: Image.Image) -> None:
+        nonlocal live_pil
+        if id(self) in tracked_ids:
+            tracked_ids.remove(id(self))
+            live_pil -= 1
+        orig_close(self)
+
+    monkeypatch.setattr(PDFiumRenderOwner, "render_pages", _track_render)
+    monkeypatch.setattr(Image.Image, "close", _track_close)
+
+    chunk_calls: list[list[int]] = []
+
+    def _fake_chunked_escalate(
+        self: AutoOCRPipeline,
+        results: list[OCRResult],
+        sources: Sequence[Any],
+        *,
+        vision_texts: Sequence[str | None] | None = None,
+    ) -> list[OCRResult]:
+        _ = vision_texts
+        chunk_calls.append([int(r.page_index) for r in results])
+        assert len(sources) == len(results)
+        local_esc: list[int] = []
+        local_reasons: dict[int, str] = {}
+        out: list[OCRResult] = []
+        for local_i, (r, src) in enumerate(zip(results, sources)):
+            if src is not None:
+                local_esc.append(local_i)
+                local_reasons[local_i] = f"reason_p{r.page_index}"
+                out.append(
+                    OCRResult(
+                        text=f"QWEN4:{r.page_index}",
+                        raw_text=f"QWEN4:{r.page_index}",
+                        backend_used="qwen4:fake",
+                        page_index=r.page_index,
+                    )
+                )
+            else:
+                out.append(replace(r, metadata={**dict(r.metadata), "conformal_annotated": True}))
+        summary = {
+            "total_pages": len(results),
+            "ovis_pages": len(results),
+            "escalated_count": len(local_esc),
+            "escalated_indices": local_esc,
+            "reasons": local_reasons,
+            "conformal": {"alpha": 0.1},
+        }
+        self.last_conformal_escalation_summary = dict(summary)
+        q_sum = dict(summary)
+        if local_esc:
+            q_sum["worker_wall_sec"] = 1.5
+            q_sum["worker_peak_phys_mb"] = 1000.0 + 100.0 * len(local_esc)
+            q_sum["batched"] = len(local_esc) > 1
+            q_sum["batch_size"] = len(local_esc)
+        self.last_qwen4_escalation_summary = q_sum
+        return out
+
+    monkeypatch.setattr(AutoOCRPipeline, "_maybe_escalate_qwen4_pages", _fake_chunked_escalate)
+    pipe_chunk = AutoOCRPipeline(
+        backend="auto",
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=False,
+        strip_headers_footers=False,
+        escalate_qwen4=True,
+        qwen4_subprocess_isolate=False,
+    )
+    pipe_chunk.conformal_escalation_rule = _FakeConformalRule()  # type: ignore[assignment]
+    with PDFiumRenderOwner(pdf_path) as owner:
+        out_chunk = pipe_chunk._finalize_stream_qwen4(
+            owner,
+            _make_results(),
+            dpi=72,
+            max_pixels=None,
+            upscale_dpis={},
+            apply_pre_filters=False,
+            vision_texts=None,
+            batch_size=2,
+        )
+    # 1 unflagged call ([1, 4]) + 3 flagged chunks ([0, 2], [3, 5], [6])
+    assert chunk_calls == [[1, 4], [0, 2], [3, 5], [6]]
+    assert max_live_pil == 2, f"expected O(batch_size=2) live PIL cap, got {max_live_pil}"
+    assert live_pil == 0 and not tracked_ids
+    for i, r in enumerate(out_chunk):
+        if i in flagged_set:
+            assert r.text == f"QWEN4:{i}"
+        else:
+            assert r.text == f"ovis_page_{i}"
+            assert r.metadata.get("conformal_annotated") is True
+    for s in (pipe_chunk.last_conformal_escalation_summary, pipe_chunk.last_qwen4_escalation_summary):
+        assert s is not None
+        assert s["total_pages"] == 7
+        assert s["ovis_pages"] == 7
+        assert s["escalated_count"] == 5
+        assert s["escalated_indices"] == flagged_idxs
+        assert s["reasons"] == {i: f"reason_p{i}" for i in flagged_idxs}
+        assert s["conformal"] == {"alpha": 0.1}
+    assert pipe_chunk.last_qwen4_escalation_summary is not None
+    assert pipe_chunk.last_qwen4_escalation_summary["worker_wall_sec"] == 4.5
+    assert pipe_chunk.last_qwen4_escalation_summary["worker_peak_phys_mb"] == 1200.0
+    assert pipe_chunk.last_qwen4_escalation_summary["batched"] is True
+    assert pipe_chunk.last_qwen4_escalation_summary["batch_size"] == 2
+
+    # --- Subtest B: isolated temp-PNG single-wave path (qwen4_subprocess_isolate=True) ---
+    live_pil = 0
+    max_live_pil = 0
+    tracked_ids.clear()
+    iso_calls = 0
+    staged_paths: list[Path] = []
+    staged_dir: Path | None = None
+
+    def _fake_iso_escalate(
+        self: AutoOCRPipeline,
+        results: list[OCRResult],
+        sources: Sequence[Any],
+        *,
+        vision_texts: Sequence[str | None] | None = None,
+    ) -> list[OCRResult]:
+        nonlocal iso_calls, staged_dir
+        _ = vision_texts
+        iso_calls += 1
+        assert len(results) == 7 and len(sources) == 7
+        # During escalation call, zero rendered PIL images remain open in parent (strict O(1) RAM!).
+        assert live_pil == 0
+        out: list[OCRResult] = []
+        for i, (r, src) in enumerate(zip(results, sources)):
+            if i in flagged_set:
+                assert isinstance(src, Path) and src.is_file() and src.suffix == ".png"
+                staged_paths.append(src)
+                staged_dir = src.parent
+                out.append(OCRResult(text=f"QWEN4_ISO:{i}", raw_text=f"QWEN4_ISO:{i}", backend_used="qwen4:iso", page_index=i))
+            else:
+                assert src is None
+                out.append(r)
+        return out
+
+    monkeypatch.setattr(AutoOCRPipeline, "_maybe_escalate_qwen4_pages", _fake_iso_escalate)
+    pipe_iso = AutoOCRPipeline(
+        backend="auto",
+        deskew="off",
+        normalize_faded_scans=False,
+        adaptive_resolution=False,
+        strip_headers_footers=False,
+        escalate_qwen4=True,
+        qwen4_subprocess_isolate=True,
+    )
+    with PDFiumRenderOwner(pdf_path) as owner:
+        out_iso = pipe_iso._finalize_stream_qwen4(
+            owner,
+            _make_results(),
+            dpi=72,
+            max_pixels=None,
+            upscale_dpis={},
+            apply_pre_filters=False,
+            vision_texts=None,
+            batch_size=2,
+        )
+    assert iso_calls == 1, f"expected single Qwen4 escalation wave, got {iso_calls}"
+    assert max_live_pil == 1, f"expected O(1) live PIL during PNG staging, got {max_live_pil}"
+    assert live_pil == 0 and not tracked_ids
+    assert len(staged_paths) == 5
+    assert staged_dir is not None and not staged_dir.exists(), "TemporaryDirectory was not cleaned up!"
+    assert all(not p.exists() for p in staged_paths)
+    for i, r in enumerate(out_iso):
+        assert r.text == (f"QWEN4_ISO:{i}" if i in flagged_set else f"ovis_page_{i}")
