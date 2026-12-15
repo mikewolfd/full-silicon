@@ -1939,8 +1939,20 @@ def normalize_vrdu_value(val: Any, match_func: str) -> str | None:
     return s
 
 
-def normalize_vrdu_parse(obj: Any, meta: Mapping[str, Any]) -> Any:
-    """Apply VRDU type-specific normalization across flat fields and nested ``line_items``."""
+def normalize_vrdu_parse(
+    obj: Any,
+    meta: Mapping[str, Any],
+    *,
+    preserve_null_keys: bool = True,
+) -> Any:
+    """Apply VRDU type-specific normalization across flat fields and nested ``line_items``.
+
+    When ``preserve_null_keys=True`` (default), keys present in ``obj`` whose value is ``None``
+    or normalizes to ``None`` are kept as ``None`` so JSON Schema ``required`` checks accept
+    honest ``null`` outputs while still rejecting genuinely omitted required keys or unexpected
+    extra keys. All-null ``line_items`` rows are dropped so Hungarian row matching does not treat
+    empty placeholder rows as extra predicted items.
+    """
     if not isinstance(obj, Mapping):
         return obj
     match_map = dict(meta.get("entity_name_to_match_func") or {})
@@ -1950,19 +1962,25 @@ def normalize_vrdu_parse(obj: Any, meta: Mapping[str, Any]) -> Any:
             norm_rows: list[dict[str, Any]] = []
             for row in v:
                 if not isinstance(row, Mapping):
+                    if preserve_null_keys:
+                        norm_rows.append(row)  # type: ignore[arg-type]
                     continue
                 nr: dict[str, Any] = {}
                 for rk, rv in row.items():
                     nv = normalize_vrdu_value(rv, str(match_map.get(rk, "GeneralStringMatch")))
                     if nv is not None:
                         nr[str(rk)] = nv
-                if nr:
+                    elif preserve_null_keys:
+                        nr[str(rk)] = None
+                if any(val is not None for val in nr.values()):
                     norm_rows.append(nr)
             out["line_items"] = norm_rows
         else:
             nv = normalize_vrdu_value(v, str(match_map.get(k, "GeneralStringMatch")))
             if nv is not None:
                 out[str(k)] = nv
+            elif preserve_null_keys:
+                out[str(k)] = None
     return out
 
 
@@ -1978,11 +1996,11 @@ def evaluate_vrdu(
     norm_raws: list[str] = []
     for item, raw in zip(items, raw_outputs):
         meta = item.get("meta") if isinstance(item.get("meta"), Mapping) else {}
-        norm_gold = normalize_vrdu_parse(item.get("gt_parse") or {}, meta)
+        norm_gold = normalize_vrdu_parse(item.get("gt_parse") or {}, meta, preserve_null_keys=False)
         norm_items.append({**item, "_norm_gt": norm_gold})
         try:
             parsed = json.loads(_strip_json_fences(raw or ""))
-            norm_pred = normalize_vrdu_parse(parsed, meta)
+            norm_pred = normalize_vrdu_parse(parsed, meta, preserve_null_keys=True)
             norm_raws.append(json.dumps(norm_pred, ensure_ascii=False))
         except Exception:
             norm_raws.append(raw or "")
