@@ -1,41 +1,66 @@
-//! Pure-Rust zero-copy `.vpack v3` & `ivf_mmap_v1` retrieval core.
+//! Pure-Rust zero-copy `.vpack v3`, `ivf_mmap_v1`, `FSBM0002`, `FSSP0002`, and `.fsq1` retrieval core.
 //!
-//! `vpack-core` compiles as `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`,
-//! sharing one memory-safe, bit-exact container and rotation core across native
-//! CPU, Python wheels, C FFI, and Safari-safe browser WASM targets.
-//!
-//! # Capabilities
-//! - Zero-copy, bounds- and alignment-validated `.vpack v3` (`RFVP0001`) parser
-//!   and writer supporting legacy codecs (`gw1b_fwht`, `pq4d_c16`, `e8_2b`,
-//!   `l5_r4`, `e8q_c4`) and Wave-0 frozen `osq_2b`/`osq_4b`, `rotMode`,
-//!   `quantMode`, and `pcaProjection` with zero `serde_json` dependency.
-//! - Zero-copy `ivf_mmap_v1` (`FSIVFPQ1` / `FSIVFMS1`) shard reader and writer.
-//! - Bit-exact `NumPy` `SeedSequence` + `PCG64` Rademacher signs, legacy
-//!   `fwht128x2`, and `fs-tae7` `SGHAQuant` `S`-signed `Q_3` (`rotMode = 1`) and
-//!   5-op QR-circulant Paley `H_12` (`rotMode = 2`) rotations.
-//! - Deterministic `MinTopK` (`(-score, id)` tie-breaking, `NaN` skipping) and
-//!   little-endian `u64` `AllowBitset` filtering.
+//! `vpack-core` compiles as `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`
+//! by default (and `#![deny(unsafe_code)]` when `wasm-simd` is enabled to isolate
+//! bounds-checked `wasm32` `v128_load` intrinsics), sharing one memory-safe,
+//! bit-exact container, dense/sparse scorer, tokenizer, and Tier-1 query encoder
+//! core across native CPU and Safari-safe browser WASM targets.
 
 // Rust guideline compliant 2026-02-21
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "wasm-simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "wasm-simd", deny(unsafe_code))]
 
 extern crate alloc;
 
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod codecs;
+pub mod encoder;
 pub mod error;
 pub mod format;
 pub mod fp16;
 pub mod fwht;
 pub mod io;
 pub mod json;
+pub mod math;
 pub mod sha256;
+pub mod simd_wasm;
+pub mod sparse;
 pub mod topk;
 
 #[doc(inline)]
+pub use codecs::cone::{CachedRotSigns, PreparedQuery, QueryConeProjMode};
+#[doc(inline)]
+pub use codecs::gw1b::Gw1bQueryMode;
+#[doc(inline)]
+pub use codecs::index::VpackIndex;
+#[doc(inline)]
+pub use codecs::ivf_rslm::{
+    IVF_RSLM_MAGIC, IVF_RSLM_SCHEMA_VERSION, IvfRslmEngine, IvfRslmHeader, IvfRslmMetaView,
+    compute_auto_nprobe,
+};
+#[doc(inline)]
+pub use codecs::pq4d::BandQuicConfig;
+#[doc(inline)]
+pub use codecs::rerank::{Grouped9View, Packed10View, RerankView};
+#[doc(inline)]
+pub use codecs::split_osq::{SplitOsq4bIndex, StreamingSplitOsqBuilder};
+#[cfg(feature = "starse")]
+#[doc(inline)]
+pub use encoder::starse::StarseEncoder;
+#[cfg(feature = "query-enc")]
+#[doc(inline)]
+pub use encoder::transformer::Tier1Encoder;
+#[doc(inline)]
 pub use error::VpackError;
+#[doc(inline)]
+pub use format::fsq1::{
+    FSQ1_MAGIC, FSQ1_SCHEMA_VERSION, Fsq1FfnMode, Fsq1HeadType, Fsq1Header, Fsq1NormPlacement,
+    Fsq1NormType, Fsq1PoolMode, Fsq1PosType, Fsq1Quant, Fsq1StarseHeader, Fsq1TensorDesc,
+    Fsq1TokenizerHeader, Fsq1TokenizerKind, Fsq1TransformerHeader, Fsq1View,
+};
 #[doc(inline)]
 pub use format::ivf_mmap::{
     IVF_MAXSIM_MAGIC, IVF_PQ4D_MAGIC, IVF_SCHEMA_VERSION, IvfDtype, IvfMaxSimManifest,
@@ -60,6 +85,20 @@ pub use fwht::{
 };
 #[doc(inline)]
 pub use io::IoReader;
+#[doc(inline)]
+pub use sparse::bm25::{FSBM_V2_MAGIC, Fsbm2Index, tokenize_lexical};
+#[doc(inline)]
+pub use sparse::fssp2::{FSSP_V2_MAGIC, Fssp2Index, TaatScratch};
+#[doc(inline)]
+pub use sparse::fusion::fuse_tmm_cc;
+#[doc(inline)]
+pub use sparse::lut_max::{
+    FSLUT_V1_MAGIC, SparseUpDocEncoder, StaticLutExpander, is_exact_identifier_query,
+};
+#[doc(inline)]
+pub use sparse::tokenizer_bpe::{FSBPE_V1_MAGIC, ImplicitMergeBpe, gpt2_bytelevel_pretokenize_dfa};
+#[doc(inline)]
+pub use sparse::tokenizer_wp::{FSWP_V1_MAGIC, WordPieceConfig, WordPieceTokenizer};
 #[doc(inline)]
 pub use topk::{
     AllowBitset, MinTopK, OwnedAllowBitset, ScoreId, UNFILLED_SENTINEL_ID, UNFILLED_SENTINEL_SCORE,

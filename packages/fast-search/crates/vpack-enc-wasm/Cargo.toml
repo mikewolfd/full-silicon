@@ -1,0 +1,21 @@
+[package]
+name = "vpack-enc-wasm"
+description = "Lazy-loaded Safari-safe Zero-ORT WebAssembly Tier-1 .fsq1 Transformer query encoder."
+readme = "README.md"
+publish = false
+keywords = ["transformer", "embeddings", "quantization", "int4", "wasm"]
+categories = ["algorithms", "wasm", "web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vpack-core = { path = "../vpack-core", default-features = false, features = ["wasm-simd", "query-enc"] }
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

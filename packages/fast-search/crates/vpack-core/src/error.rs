@@ -7,7 +7,7 @@
 
 // Rust guideline compliant 2026-02-21
 
-use alloc::string::String;
+use alloc::borrow::Cow;
 use core::fmt::{self, Debug, Display, Formatter};
 
 /// Internal failure classification kept private for forward compatibility.
@@ -37,56 +37,58 @@ pub(crate) enum ErrorKind {
 /// an exhaustive enum.
 pub struct VpackError {
     kind: ErrorKind,
-    message: String,
+    message: Cow<'static, str>,
     #[cfg(feature = "std")]
     backtrace: std::backtrace::Backtrace,
 }
 
 impl VpackError {
-    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    #[cold]
+    #[inline(never)]
+    fn from_cow(kind: ErrorKind, message: Cow<'static, str>) -> Self {
         Self {
             kind,
-            message: message.into(),
+            message,
             #[cfg(feature = "std")]
             backtrace: std::backtrace::Backtrace::capture(),
         }
     }
 
-    pub(crate) fn invalid_format(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::InvalidFormat, message)
+    pub(crate) fn invalid_format(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::InvalidFormat, message.into())
     }
 
-    pub(crate) fn invalid_argument(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::InvalidArgument, message)
+    pub(crate) fn invalid_argument(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::InvalidArgument, message.into())
     }
 
-    pub(crate) fn dim_mismatch(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::DimensionMismatch, message)
+    pub(crate) fn dim_mismatch(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::DimensionMismatch, message.into())
     }
 
-    pub(crate) fn non_finite(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::NonFinite, message)
+    pub(crate) fn non_finite(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::NonFinite, message.into())
     }
 
-    pub(crate) fn alignment(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Alignment, message)
+    pub(crate) fn alignment(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::Alignment, message.into())
     }
 
-    pub(crate) fn bounds(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Bounds, message)
+    pub(crate) fn bounds(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::Bounds, message.into())
     }
 
-    pub(crate) fn overlap(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Overlap, message)
+    pub(crate) fn overlap(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::Overlap, message.into())
     }
 
-    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Unsupported, message)
+    pub(crate) fn unsupported(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::Unsupported, message.into())
     }
 
     #[cfg(any(feature = "std", feature = "test-util"))]
-    pub(crate) fn io(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Io, message)
+    pub(crate) fn io(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::from_cow(ErrorKind::Io, message.into())
     }
 
     /// Returns the diagnostic message describing why the operation failed.

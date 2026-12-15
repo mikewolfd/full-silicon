@@ -5,13 +5,17 @@
 
 // Rust guideline compliant 2026-02-21
 
+use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use bytemuck::Pod;
 
 use crate::error::VpackError;
+use crate::format::vpack_v3::SectionSpan;
+use crate::json::JsonValue;
 
 /// Canonical 64-byte binary section alignment for `.vpack v3` and `ivf_mmap_v1`.
 pub const ALIGN_64: usize = 64;
@@ -77,6 +81,75 @@ pub const fn align_up(value: usize, align: usize) -> Option<usize> {
         Some(v) => Some(v & !mask),
         None => None,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn overflow_bounds_err() -> VpackError {
+    VpackError::bounds("length/offset overflow")
+}
+
+/// Multiplies two `usize` values, returning a bounds `VpackError` on overflow.
+#[inline(never)]
+pub(crate) fn checked_mul_len(a: usize, b: usize) -> Result<usize, VpackError> {
+    a.checked_mul(b).ok_or_else(overflow_bounds_err)
+}
+
+/// Adds two `usize` values, returning a bounds `VpackError` on overflow.
+#[inline(never)]
+pub(crate) fn checked_add_len(a: usize, b: usize) -> Result<usize, VpackError> {
+    a.checked_add(b).ok_or_else(overflow_bounds_err)
+}
+
+/// Converts a `u64` byte offset into `usize`, returning a bounds `VpackError` on overflow.
+#[inline(never)]
+pub(crate) fn u64_to_usize(v: u64) -> Result<usize, VpackError> {
+    usize::try_from(v).ok().ok_or_else(overflow_bounds_err)
+}
+
+/// Parses and validates a container's `"sections"` JSON object into 64-byte-aligned spans.
+#[inline(never)]
+pub(crate) fn parse_sections_json(
+    obj: &BTreeMap<String, JsonValue>,
+    hdr_end: usize,
+    buf_len: usize,
+    allow_oob_section: fn(&str) -> bool,
+) -> Result<BTreeMap<String, SectionSpan>, VpackError> {
+    let sections_obj = obj
+        .get("sections")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| VpackError::invalid_format("missing sections"))?;
+    let mut sections = BTreeMap::new();
+    let mut intervals: Vec<(usize, usize, &str)> = Vec::with_capacity(sections_obj.len());
+    for (name, val) in sections_obj {
+        let so = val
+            .as_object()
+            .ok_or_else(|| VpackError::invalid_format("section entry must be object"))?;
+        let offset = so
+            .get("offset")
+            .and_then(JsonValue::as_usize)
+            .ok_or_else(|| VpackError::invalid_format("invalid section offset"))?;
+        let nbytes = so
+            .get("nbytes")
+            .and_then(JsonValue::as_usize)
+            .ok_or_else(|| VpackError::invalid_format("invalid section nbytes"))?;
+        if offset < hdr_end {
+            return Err(VpackError::bounds("section overlaps header"));
+        }
+        if offset % ALIGN_64 != 0 {
+            return Err(VpackError::alignment("section not 64-byte aligned"));
+        }
+        let end = checked_add_len(offset, nbytes)?;
+        if !allow_oob_section(name.as_str()) && end > buf_len {
+            return Err(VpackError::bounds("section exceeds buffer"));
+        }
+        if nbytes > 0 {
+            intervals.push((offset, end, name.as_str()));
+        }
+        sections.insert(name.clone(), SectionSpan { offset, nbytes });
+    }
+    validate_non_overlapping(&mut intervals)?;
+    Ok(sections)
 }
 
 /// Casts `bytes[offset..offset + count * size_of::<T>()]` into a zero-copy `&[T]`.

@@ -36,6 +36,7 @@ const F16_EXP_INF_NAN: u32 = 31;
 /// assert_eq!(f16_bits_to_f32(0x3C00), 1.0);
 /// ```
 #[must_use]
+#[inline]
 pub fn f16_bits_to_f32(bits: u16) -> f32 {
     let raw = u32::from(bits);
     let sign = (raw & F16_SIGN_MASK) << 16;

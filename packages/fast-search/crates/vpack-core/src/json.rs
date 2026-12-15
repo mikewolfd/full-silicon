@@ -489,15 +489,220 @@ impl Parser<'_> {
                 return Ok(JsonValue::Uint(u));
             }
         }
-        let f = slice.parse::<f64>().map_err(|err| {
-            VpackError::invalid_format(format!("invalid JSON number '{slice}': {err}"))
-        })?;
+        let f = parse_f64_json(slice)?;
         if !f.is_finite() {
             return Err(VpackError::non_finite(format!(
                 "JSON number '{slice}' is not finite"
             )));
         }
         Ok(JsonValue::Float(f))
+    }
+}
+
+/// Compact `#![no_std]` JSON float parser avoiding `core::num::dec2flt` bloat on `wasm32`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    reason = "self-contained zero-bloat decimal float parser with O(1) exponent bounds"
+)]
+fn parse_f64_compact(slice: &str) -> Result<f64, VpackError> {
+    const POW10_EXACT: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    let bytes = slice.as_bytes();
+    if bytes.is_empty() {
+        return Err(VpackError::invalid_format("empty JSON number"));
+    }
+    let mut pos = 0usize;
+    let neg = if bytes[pos] == b'-' {
+        pos += 1;
+        true
+    } else {
+        false
+    };
+    let mut mant: u64 = 0;
+    let mut sig_digits = 0usize;
+    let mut dec_exp: i32 = 0;
+
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        let d = u64::from(bytes[pos] - b'0');
+        if sig_digits < 19 {
+            if mant != 0 || d != 0 {
+                mant = mant * 10 + d;
+                sig_digits += 1;
+            }
+        } else {
+            dec_exp = dec_exp.saturating_add(1);
+        }
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            let d = u64::from(bytes[pos] - b'0');
+            if sig_digits < 19 {
+                if mant != 0 || d != 0 {
+                    mant = mant * 10 + d;
+                    sig_digits += 1;
+                }
+                dec_exp = dec_exp.saturating_sub(1);
+            }
+            pos += 1;
+        }
+    }
+    if pos < bytes.len() && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+        pos += 1;
+        let exp_neg = if pos < bytes.len() && bytes[pos] == b'-' {
+            pos += 1;
+            true
+        } else {
+            if pos < bytes.len() && bytes[pos] == b'+' {
+                pos += 1;
+            }
+            false
+        };
+        let mut e_val: i32 = 0;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            e_val = e_val
+                .saturating_mul(10)
+                .saturating_add(i32::from(bytes[pos] - b'0'));
+            pos += 1;
+        }
+        dec_exp = if exp_neg {
+            dec_exp.saturating_sub(e_val)
+        } else {
+            dec_exp.saturating_add(e_val)
+        };
+    }
+    if pos != bytes.len() {
+        return Err(VpackError::invalid_format("trailing bytes in JSON float"));
+    }
+    if mant == 0 {
+        return Ok(if neg { -0.0 } else { 0.0 });
+    }
+    if dec_exp > 309 {
+        return Ok(if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    if dec_exp < -350 {
+        return Ok(if neg { -0.0 } else { 0.0 });
+    }
+    let mut val = mant as f64;
+    if dec_exp > 0 {
+        let mut e = dec_exp;
+        while e >= 22 {
+            val *= POW10_EXACT[22];
+            e -= 22;
+        }
+        val *= POW10_EXACT[usize::try_from(e).unwrap_or(0)];
+    } else if dec_exp < 0 {
+        let mut e = dec_exp.saturating_neg();
+        while e >= 22 {
+            val /= POW10_EXACT[22];
+            e -= 22;
+        }
+        val /= POW10_EXACT[usize::try_from(e).unwrap_or(0)];
+    }
+    Ok(if neg { -val } else { val })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parse_f64_json(slice: &str) -> Result<f64, VpackError> {
+    parse_f64_compact(slice)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_f64_json(slice: &str) -> Result<f64, VpackError> {
+    slice
+        .parse::<f64>()
+        .map_err(|err| VpackError::invalid_format(format!("invalid JSON number '{slice}': {err}")))
+}
+
+/// Compact `#![no_std]` JSON float serializer avoiding `core::num::flt2dec` (`dragon`/`grisu`) on `wasm32`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "normalized scaled mantissa fits cleanly in u64"
+)]
+fn write_f64_compact(norm: f64, out: &mut String) {
+    if norm == 0.0 {
+        out.push_str("0.0");
+        return;
+    }
+    let mut v = norm;
+    if v < 0.0 {
+        out.push('-');
+        v = -v;
+    }
+    if (0.1..1e15).contains(&v) {
+        let int_part = v as u64;
+        let frac = v - (int_part as f64);
+        let scaled = (frac * 1_000_000_000.0 + 0.5) as u64;
+        if scaled >= 1_000_000_000 {
+            let _ = write!(out, "{}.0", int_part + 1);
+            return;
+        }
+        let _ = write!(out, "{int_part}.");
+        if scaled == 0 {
+            out.push('0');
+            return;
+        }
+        let mut digits = [b'0'; 9];
+        let mut rem = scaled;
+        let mut i = 9usize;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+        }
+        let mut end = 9usize;
+        while end > 1 && digits[end - 1] == b'0' {
+            end -= 1;
+        }
+        for &ch in &digits[..end] {
+            out.push(ch as char);
+        }
+    } else {
+        let mut exp: i32 = 0;
+        while v >= 10.0 {
+            v /= 10.0;
+            exp += 1;
+        }
+        while v < 1.0 && v > 0.0 {
+            v *= 10.0;
+            exp -= 1;
+        }
+        let scaled = (v * 1_000_000_000.0 + 0.5) as u64;
+        let lead = scaled / 1_000_000_000;
+        let frac = scaled % 1_000_000_000;
+        let _ = write!(out, "{lead}.");
+        if frac == 0 {
+            out.push('0');
+        } else {
+            let mut digits = [b'0'; 9];
+            let mut rem = frac;
+            let mut i = 9usize;
+            while i > 0 {
+                i -= 1;
+                digits[i] = b'0' + (rem % 10) as u8;
+                rem /= 10;
+            }
+            let mut end = 9usize;
+            while end > 1 && digits[end - 1] == b'0' {
+                end -= 1;
+            }
+            for &ch in &digits[..end] {
+                out.push(ch as char);
+            }
+        }
+        let _ = write!(out, "e{exp}");
     }
 }
 
@@ -519,11 +724,16 @@ fn write_value(value: &JsonValue, out: &mut String) -> Result<(), VpackError> {
                 ));
             }
             let norm = if *v == 0.0 { 0.0 } else { *v };
-            let start = out.len();
-            let _ = write!(out, "{norm}");
-            // Match Python float JSON rendering: always include a decimal point when neither '.' nor 'e' appears.
-            if !out[start..].contains(['.', 'e', 'E']) {
-                out.push_str(".0");
+            #[cfg(target_arch = "wasm32")]
+            write_f64_compact(norm, out);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let start = out.len();
+                let _ = write!(out, "{norm}");
+                // Match Python float JSON rendering: always include a decimal point when neither '.' nor 'e' appears.
+                if !out[start..].contains(['.', 'e', 'E']) {
+                    out.push_str(".0");
+                }
             }
         }
         JsonValue::String(s) => write_escaped_string(s, out),
@@ -611,5 +821,45 @@ mod tests {
             let canonical = write_canonical_json(&parsed).expect("serialize high u64");
             assert_eq!(canonical, json);
         }
+    }
+
+    #[test]
+    fn compact_f64_parse_and_format_match_ieee() {
+        for &s in &[
+            "0.0",
+            "-0.0",
+            "1e-12",
+            "0.014992907468010398",
+            "10000.0",
+            "1.5",
+            "0.75",
+            "139.103515625",
+            "3.0737899828190896e-05",
+            "-1.25e6",
+        ] {
+            let a = super::parse_f64_compact(s).expect("parse compact");
+            let b: f64 = s.parse().expect("parse std");
+            assert!((a - b).abs() <= b.abs() * 1e-14 + 1e-300, "{s}: {a} vs {b}");
+            let mut rendered = alloc::string::String::new();
+            super::write_f64_compact(if a == 0.0 { 0.0 } else { a }, &mut rendered);
+            let reparsed = super::parse_f64_compact(&rendered).expect("reparse compact");
+            assert!(
+                (reparsed - a).abs() <= a.abs() * 1e-8 + 1e-15,
+                "{s} -> {rendered} -> {reparsed}"
+            );
+        }
+        // Extreme exponents short-circuit in O(1) without DoS loops.
+        assert!(
+            super::parse_f64_compact("1e2000000000")
+                .expect("huge pos exp")
+                .is_infinite()
+        );
+        let neg_inf = super::parse_f64_compact("-1e2000000000").expect("huge neg exp");
+        assert!(neg_inf.is_infinite() && neg_inf.is_sign_negative());
+        let pos_z = super::parse_f64_compact("1e-2000000000").expect("tiny pos exp");
+        assert_eq!(pos_z.to_bits(), 0.0_f64.to_bits());
+        let neg_z = super::parse_f64_compact("-1e-2000000000").expect("tiny neg exp");
+        assert_eq!(neg_z.to_bits(), (-0.0_f64).to_bits());
+        let _err = parse_json_str(r#"{"x":1e2000000000}"#).unwrap_err();
     }
 }
