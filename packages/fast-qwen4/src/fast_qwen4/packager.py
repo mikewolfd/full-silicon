@@ -2172,6 +2172,771 @@ def _encode_omx_proj_from_reader(
     return wire
 
 
+_BITWOVEN_AUX_KEYS: frozenset[str] = frozenset({"aux_lm_head_hi4", "aux_lm_head_lo4"})
+_DEFAULT_TRUNK_OPTIONS_BPW: tuple[float, ...] = (4.5, 6.5, 8.5)
+_DEFAULT_EXTRA_PINNED_TRUNK: tuple[str, ...] = (
+    "hyper_connection_mixer.input_mix_weight_down",
+    "hyper_connection_mixer.input_mix_weight_up",
+)
+_BPW_TO_AFFINE_SPEC: tuple[tuple[float, tuple[int, int]], ...] = (
+    (4.25, (4, 128)),
+    (4.5, (4, 64)),
+    (6.5, (6, 64)),
+    (8.25, (8, 128)),
+    (8.5, (8, 64)),
+)
+_AFFINE_SPEC_TO_BPW: dict[tuple[int, int], float] = {
+    spec: bpw for bpw, spec in _BPW_TO_AFFINE_SPEC
+}
+_TRUNK_FIELD_SUFFIXES: tuple[str, ...] = (
+    ".weight_scale_inv",
+    ".weight",
+    ".scales",
+    ".biases",
+    ".bias",
+)
+
+
+def _bpw_to_affine_spec(bpw: float) -> tuple[int, int]:
+    if isinstance(bpw, bool) or not isinstance(bpw, (int, float, np.number)):
+        raise ValueError(f"Expected finite numeric bpw, got {bpw!r}")
+    val = float(bpw)
+    if not math.isfinite(val):
+        raise ValueError(f"Expected finite numeric bpw, got {bpw!r}")
+    for known_bpw, spec in _BPW_TO_AFFINE_SPEC:
+        if math.isclose(val, known_bpw, rel_tol=0.0, abs_tol=1e-9):
+            return spec
+    supported = [b for b, _ in _BPW_TO_AFFINE_SPEC]
+    raise ValueError(f"Unsupported trunk bpw={bpw!r}; expected one of {supported}")
+
+
+def _canonical_bpw(bpw: float) -> float:
+    return _AFFINE_SPEC_TO_BPW[_bpw_to_affine_spec(bpw)]
+
+
+def _affine_tensor_bytes(
+    n_out: int, k_in: int, bits: int, group_size: int, *, scale_itemsize: int = 2
+) -> int:
+    if k_in % group_size != 0 or (k_in * bits) % 32 != 0:
+        raise ValueError(
+            f"Incompatible affine shape ({n_out}, {k_in}) for Q{bits}_g{group_size}"
+        )
+    w_bytes = int(n_out) * ((int(k_in) * int(bits)) // 32) * 4
+    sb_bytes = 2 * int(n_out) * (int(k_in) // int(group_size)) * int(scale_itemsize)
+    return int(w_bytes + sb_bytes)
+
+
+def _split_trunk_stem_field(key: str) -> tuple[str, str]:
+    for sfx in _TRUNK_FIELD_SUFFIXES:
+        if key.endswith(sfx):
+            return key[: -len(sfx)], sfx[1:]
+    return key, ""
+
+
+def _write_bitwoven_pair_atomic(
+    odir: Path, packed: Mapping[str, Any]
+) -> tuple[PackShardRecord, PackShardRecord]:
+    """Write `lm_head_{hi4,lo4}.safetensors` via `.partial/*.tmp` + atomic `os.replace`."""
+    from fast_shared.cold_head import save_q8_g64_bitwoven_safetensors
+
+    partial_dir = odir / ".partial"
+    partial_dir.mkdir(parents=True, exist_ok=True)
+    hi_tmp = partial_dir / "lm_head_hi4.safetensors.tmp"
+    lo_tmp = partial_dir / "lm_head_lo4.safetensors.tmp"
+    hi_dst = odir / "lm_head_hi4.safetensors"
+    lo_dst = odir / "lm_head_lo4.safetensors"
+    try:
+        hi_payload, lo_payload = save_q8_g64_bitwoven_safetensors(hi_tmp, lo_tmp, packed)
+        os.replace(hi_tmp, hi_dst)
+        os.replace(lo_tmp, lo_dst)
+    finally:
+        hi_tmp.unlink(missing_ok=True)
+        lo_tmp.unlink(missing_ok=True)
+    hi_rec = PackShardRecord(
+        shard_file=hi_dst.name,
+        byte_size=int(hi_dst.stat().st_size),
+        sha256=_compute_file_sha256(hi_dst),
+        tensor_keys=[
+            "lm_head.w_hi4",
+            "lm_head.s_hi4",
+            "lm_head.b_hi4",
+            "lm_head.r_norm_ceil_f16",
+        ],
+        tensor_payload_bytes=int(hi_payload),
+    )
+    lo_rec = PackShardRecord(
+        shard_file=lo_dst.name,
+        byte_size=int(lo_dst.stat().st_size),
+        sha256=_compute_file_sha256(lo_dst),
+        tensor_keys=["lm_head.w_lo4", "lm_head.scales", "lm_head.biases"],
+        tensor_payload_bytes=int(lo_payload),
+    )
+    return hi_rec, lo_rec
+
+
+def _pack_streamed_bf16_lm_head_bitwoven(
+    sfp: Any,
+    *,
+    data_base: int,
+    b0: int,
+    dtype: str,
+    shape: tuple[int, ...],
+    odir: Path,
+    chunk_rows: int = 4096,
+) -> tuple[PackShardRecord, PackShardRecord]:
+    """Quantize a dense float `lm_head.weight` in bounded row chunks into atomic `hi4`/`lo4` files."""
+    import mlx.core as mx
+    from fast_shared.cold_head import pack_q8_g64_to_hi4_lo4
+
+    if dtype not in _FLOAT_DTYPES:
+        raise ValueError(
+            f"Expected dense float BF16/F16/F32 lm_head.weight, got dtype={dtype!r}"
+        )
+    if len(shape) != 2 or int(shape[0]) <= 0 or int(shape[1]) <= 0:
+        raise ValueError(f"Expected 2D non-empty lm_head.weight shape, got {shape}")
+    v_dim, d_dim = int(shape[0]), int(shape[1])
+    if d_dim % 64 != 0:
+        raise ValueError(
+            f"Bit-woven Q8_g64 lm_head requires hidden_size % 64 == 0, got {d_dim}"
+        )
+    itemsize = _DTYPE_ITEMSIZE[dtype]
+    row_bytes = d_dim * itemsize
+    step = max(1, int(chunk_rows))
+
+    arrays: dict[str, np.ndarray] = {}
+    scale_kind: str | None = None
+    pack_keys = (
+        "w_hi4",
+        "s_hi4",
+        "b_hi4",
+        "r_norm_ceil_f16",
+        "w_lo4",
+        "scales",
+        "biases",
+    )
+    for r0 in range(0, v_dim, step):
+        r1 = min(v_dim, r0 + step)
+        cnt = r1 - r0
+        nbytes = cnt * row_bytes
+        sfp.seek(int(data_base) + int(b0) + r0 * row_bytes)
+        buf = sfp.read(nbytes)
+        if len(buf) != nbytes:
+            raise IOError(
+                f"Truncated lm_head chunk [{r0}:{r1}]: got {len(buf)} B, expected {nbytes} B"
+            )
+        if dtype == "BF16":
+            raw_np = np.frombuffer(buf, dtype=np.dtype("<u2")).reshape(cnt, d_dim).copy()
+            w_mx = mx.array(raw_np).view(mx.bfloat16)
+        elif dtype == "F16":
+            raw_np = np.frombuffer(buf, dtype=np.dtype("<f2")).reshape(cnt, d_dim).copy()
+            w_mx = mx.array(raw_np)
+        else:
+            raw_np = np.frombuffer(buf, dtype=np.dtype("<f4")).reshape(cnt, d_dim).copy()
+            w_mx = mx.array(raw_np)
+        wq, sq, bq = mx.quantize(w_mx, group_size=64, bits=8, mode="affine")
+        mx.eval(wq, sq, bq)  # guard: allow-eval
+        part = pack_q8_g64_to_hi4_lo4(wq, sq, bq, group_size=64, chunk_rows=step)
+        if not arrays:
+            scale_kind = str(part["scale_kind"])
+            for pk in pack_keys:
+                arr = part[pk]
+                arrays[pk] = np.empty((v_dim, *arr.shape[1:]), dtype=arr.dtype)
+        for pk in pack_keys:
+            arrays[pk][r0:r1] = part[pk]
+        del buf, raw_np, w_mx, wq, sq, bq, part
+        mx.clear_cache()
+
+    assert scale_kind is not None
+    packed: dict[str, Any] = {
+        **arrays,
+        "scale_kind": scale_kind,
+        "vocab_size": v_dim,
+        "hidden_size": d_dim,
+        "group_size": 64,
+    }
+    try:
+        return _write_bitwoven_pair_atomic(odir, packed)
+    finally:
+        arrays.clear()
+        packed.clear()
+
+
+def _pack_local_q8_lm_head_bitwoven(
+    w_loc: _TensorLocation,
+    s_loc: _TensorLocation,
+    b_loc: _TensorLocation,
+    fp_cache: Mapping[Path, Any],
+    *,
+    odir: Path,
+    chunk_rows: int = 4096,
+) -> tuple[PackShardRecord, PackShardRecord]:
+    """Split an existing local `Q8_g64` `lm_head` in bounded row chunks into atomic `hi4`/`lo4` files."""
+    from fast_shared.cold_head import pack_q8_g64_to_hi4_lo4
+
+    v_dim, w_cols = int(w_loc.shape[0]), int(w_loc.shape[1])
+    d_dim = w_cols * 4
+    s_cols = int(s_loc.shape[1])
+    w_fp = fp_cache[w_loc.shard]
+    s_fp = fp_cache[s_loc.shard]
+    b_fp = fp_cache[b_loc.shard]
+    s_kind = str(s_loc.dtype)
+    s_dt = np.dtype("<u2") if s_kind == "BF16" else np.dtype(_NP_DTYPES[s_kind])
+    w_rb = w_cols * 4
+    s_rb = s_cols * s_dt.itemsize
+    step = max(1, int(chunk_rows))
+
+    arrays: dict[str, np.ndarray] = {}
+    pack_keys = (
+        "w_hi4",
+        "s_hi4",
+        "b_hi4",
+        "r_norm_ceil_f16",
+        "w_lo4",
+        "scales",
+        "biases",
+    )
+    for r0 in range(0, v_dim, step):
+        r1 = min(v_dim, r0 + step)
+        cnt = r1 - r0
+        w_fp.seek(w_loc.data_start + r0 * w_rb)
+        w_buf = w_fp.read(cnt * w_rb)
+        s_fp.seek(s_loc.data_start + r0 * s_rb)
+        s_buf = s_fp.read(cnt * s_rb)
+        b_fp.seek(b_loc.data_start + r0 * s_rb)
+        b_buf = b_fp.read(cnt * s_rb)
+        if len(w_buf) != cnt * w_rb or len(s_buf) != cnt * s_rb or len(b_buf) != cnt * s_rb:
+            raise IOError(f"Truncated local Q8 lm_head chunk [{r0}:{r1}]")
+        w_np = np.frombuffer(w_buf, dtype=np.dtype("<u4")).reshape(cnt, w_cols).copy()
+        s_np = np.frombuffer(s_buf, dtype=s_dt).reshape(cnt, s_cols).copy()
+        b_np = np.frombuffer(b_buf, dtype=s_dt).reshape(cnt, s_cols).copy()
+        part = pack_q8_g64_to_hi4_lo4(
+            w_np, s_np, b_np, group_size=64, scale_kind=s_kind, chunk_rows=step
+        )
+        if not arrays:
+            for pk in pack_keys:
+                arr = part[pk]
+                arrays[pk] = np.empty((v_dim, *arr.shape[1:]), dtype=arr.dtype)
+        for pk in pack_keys:
+            arrays[pk][r0:r1] = part[pk]
+        del w_buf, s_buf, b_buf, w_np, s_np, b_np, part
+
+    packed: dict[str, Any] = {
+        **arrays,
+        "scale_kind": s_kind,
+        "vocab_size": v_dim,
+        "hidden_size": d_dim,
+        "group_size": 64,
+    }
+    try:
+        return _write_bitwoven_pair_atomic(odir, packed)
+    finally:
+        arrays.clear()
+        packed.clear()
+
+
+def _inspect_trunk_stem_spec(
+    config: Qwen4Config,
+    raw_stem: str,
+    canon_stem: str,
+    fields: Mapping[str, _TensorLocation],
+) -> dict[str, Any]:
+    w_loc = fields["weight"]
+    n_out = int(w_loc.shape[0])
+    if "weight_scale_inv" in fields:
+        return {
+            "is_quantized": True,
+            "bits": 8,
+            "group_size": None,
+            "mode": "fp8",
+            "shape": (n_out, int(w_loc.shape[1])),
+            "bpw": 8.0,
+            "scale_dtype": "F32",
+        }
+    if "scales" in fields:
+        s_loc = fields["scales"]
+        b_loc = fields.get("biases")
+        w_cols = int(w_loc.shape[1])
+        s_cols = int(s_loc.shape[1])
+        if len(s_loc.shape) != 2 or int(s_loc.shape[0]) != n_out or s_cols <= 0:
+            raise ValueError(f"Invalid quantized trunk scales shape for {raw_stem!r}: {s_loc.shape}")
+        spec_cfg: dict[str, Any] = {}
+        for table in (config.quantization_config, config.quantization):
+            if not isinstance(table, Mapping):
+                continue
+            for k in ("group_size", "bits", "mode"):
+                if k in table:
+                    spec_cfg[k] = table[k]
+            for nm in (canon_stem, raw_stem):
+                ov = table.get(nm, table.get(f"{nm}.weight"))
+                if isinstance(ov, Mapping):
+                    for k in ("group_size", "bits", "mode"):
+                        if k in ov:
+                            spec_cfg[k] = ov[k]
+        if "group_size" in spec_cfg:
+            gs = int(spec_cfg["group_size"])
+            k_in = s_cols * gs
+            if k_in <= 0 or (w_cols * 32) % k_in != 0:
+                raise ValueError(
+                    f"Invalid quantized trunk layout for {raw_stem!r}: "
+                    f"weight={w_loc.shape}, scales={s_loc.shape}, group_size={gs}"
+                )
+            bits = (w_cols * 32) // k_in
+        else:
+            matches: list[tuple[int, int, int]] = []
+            for cand_gs in (64, 128, 32):
+                cand_k = s_cols * cand_gs
+                if (w_cols * 32) % cand_k == 0:
+                    cand_b = (w_cols * 32) // cand_k
+                    if cand_b in (2, 3, 4, 6, 8):
+                        matches.append((cand_b, cand_gs, cand_k))
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Cannot uniquely infer affine spec for trunk stem {raw_stem!r}: "
+                    f"weight={w_loc.shape}, scales={s_loc.shape}, candidates={matches}"
+                )
+            bits, gs, k_in = matches[0]
+        if "bits" in spec_cfg and int(spec_cfg["bits"]) != bits:
+            raise ValueError(
+                f"Quantization config mismatch for trunk stem {raw_stem!r}: "
+                f"config bits={spec_cfg['bits']} vs packed bits={bits} (group_size={gs})"
+            )
+        mode = str(spec_cfg.get("mode", "affine"))
+        if mode == "affine" and b_loc is None:
+            raise ValueError(f"Missing affine biases for trunk stem {raw_stem!r}")
+        s_item = _DTYPE_ITEMSIZE.get(s_loc.dtype, 2)
+        src_bpw = float(bits) + (16.0 * float(s_item)) / float(gs)
+        return {
+            "is_quantized": True,
+            "bits": int(bits),
+            "group_size": int(gs),
+            "mode": mode,
+            "shape": (n_out, int(k_in)),
+            "bpw": float(src_bpw),
+            "scale_dtype": str(s_loc.dtype),
+        }
+    if w_loc.dtype not in _FLOAT_DTYPES:
+        raise ValueError(f"Unsupported non-float trunk weight dtype for {raw_stem!r}: {w_loc.dtype}")
+    bits = 16 if w_loc.dtype in ("BF16", "F16") else 32
+    return {
+        "is_quantized": False,
+        "bits": bits,
+        "group_size": None,
+        "mode": None,
+        "shape": (n_out, int(w_loc.shape[1])),
+        "bpw": float(bits),
+        "scale_dtype": str(w_loc.dtype),
+    }
+
+
+def _requantize_trunk_stem_to_wire(
+    raw_stem: str,
+    fields: Mapping[str, _TensorLocation],
+    src_info: Mapping[str, Any],
+    *,
+    target_bits: int,
+    target_group_size: int,
+    scale_dtype: str,
+    fp_cache: dict[Path, Any],
+) -> dict[str, tuple[str, tuple[int, ...], bytes]]:
+    import mlx.core as mx
+
+    w_src = _read_tensor_mx(fields["weight"], fp_cache)
+    if src_info["is_quantized"]:
+        s_src = _read_tensor_mx(fields["scales"], fp_cache)
+        b_src = _read_tensor_mx(fields["biases"], fp_cache) if "biases" in fields else None
+        w_bf16 = mx.dequantize(
+            w_src,
+            s_src,
+            b_src,
+            group_size=int(src_info["group_size"]),
+            bits=int(src_info["bits"]),
+            mode=str(src_info["mode"]),
+            dtype=mx.bfloat16,
+        )
+        del s_src, b_src
+    else:
+        w_bf16 = w_src if w_src.dtype == mx.bfloat16 else w_src.astype(mx.bfloat16)
+    del w_src
+
+    dt_norm = str(scale_dtype).strip().lower()
+    q_in = w_bf16
+    if dt_norm in ("float16", "f16", "fp16") and w_bf16.size > 0:
+        max_abs = float(mx.max(mx.abs(w_bf16.astype(mx.float32))).item())  # guard: allow-fp32
+        if math.isfinite(max_abs) and max_abs <= FP16_SCALE_MAX_ABS:
+            q_in = w_bf16.astype(mx.float16)
+    elif dt_norm in ("float32", "f32", "fp32"):
+        q_in = w_bf16.astype(mx.float32)  # guard: allow-fp32
+
+    wq, sq, bq = mx.quantize(
+        q_in,
+        group_size=int(target_group_size),
+        bits=int(target_bits),
+        mode="affine",
+    )
+    mx.eval(wq, sq, bq)  # guard: allow-eval
+    out: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        f"{raw_stem}.weight": _mx_to_wire(wq),
+        f"{raw_stem}.scales": _mx_to_wire(sq),
+        f"{raw_stem}.biases": _mx_to_wire(bq),
+    }
+    if "bias" in fields:
+        bl = fields["bias"]
+        out[bl.key] = (bl.dtype, bl.shape, _read_raw_bytes(bl, fp_cache))
+    del w_bf16, q_in, wq, sq, bq
+    return out
+
+
+def _plan_protected_trunk_compression(
+    *,
+    config: Qwen4Config,
+    locations: Mapping[str, _TensorLocation],
+    layer_non_expert: Mapping[int, Sequence[str]],
+    router_by_layer: Mapping[int, Mapping[str, _TensorLocation]],
+    aux_keys: Sequence[str],
+    num_layers: int,
+    norm_trunk_plan: Mapping[str, tuple[int, int]],
+    use_rushton_trunk: bool,
+    trunk_target_bpw: float | None,
+    trunk_budget_bytes: int | None,
+    norm_trunk_opts: Sequence[float],
+    extra_pinned_canon: frozenset[str],
+    allow_lossy_trunk_repack: bool,
+    has_bf16_source: bool,
+    base_is_quantized: bool,
+    base_is_bit_exact_q4_g64: bool,
+    allow_lossy_cold_repack: bool,
+    scale_dtype: str,
+    kl_frozen_layer: np.ndarray | None,
+) -> tuple[
+    dict[str, tuple[int, int]],
+    dict[str, dict[str, Any]],
+    int,
+    int,
+]:
+    """Plan protected trunk requantization using `2A` classifier + optional Rushton allocator."""
+    from fast_shared.mixed_bit_calibrator import (
+        allocate_joint_trunk_moe_rushton,
+        classify_protected_trunk_tensor,
+    )
+
+    dt_norm = str(scale_dtype).strip().lower()
+    target_scale_itemsize = 4 if dt_norm in ("float32", "f32", "fp32") else 2
+    stems_by_raw: dict[str, tuple[int, dict[str, _TensorLocation], bool]] = {}
+    non2d_trunk_bytes = 0
+
+    for li in range(num_layers):
+        grouped: dict[str, dict[str, _TensorLocation]] = defaultdict(dict)
+        for k in sorted(layer_non_expert.get(li, ())):
+            stem, fld = _split_trunk_stem_field(k)
+            if fld:
+                grouped[stem][fld] = locations[k]
+            else:
+                non2d_trunk_bytes += int(locations[k].nbytes)
+        for stem, flds in grouped.items():
+            wl = flds.get("weight")
+            if wl is None or len(wl.shape) != 2:
+                non2d_trunk_bytes += sum(int(loc.nbytes) for loc in flds.values())
+                continue
+            stems_by_raw[stem] = (li, flds, False)
+        r_flds = router_by_layer.get(li)
+        if r_flds and "weight" in r_flds:
+            rw = r_flds["weight"]
+            r_stem, _ = _split_trunk_stem_field(rw.key)
+            if len(rw.shape) == 2:
+                stems_by_raw[r_stem] = (li, dict(r_flds), True)
+            else:
+                non2d_trunk_bytes += sum(int(loc.nbytes) for loc in r_flds.values())
+
+    aux_grouped: dict[str, dict[str, _TensorLocation]] = defaultdict(dict)
+    for k in sorted(aux_keys):
+        if _is_mtp_or_vision_key(k):
+            continue
+        ck = _canonical_omx_key(k)
+        if (
+            ck.startswith("embed_tokens.")
+            or ck.startswith("lm_head.")
+            or ".ple.ple_embedding." in ck
+        ):
+            continue
+        stem, fld = _split_trunk_stem_field(k)
+        if fld:
+            aux_grouped[stem][fld] = locations[k]
+        else:
+            non2d_trunk_bytes += int(locations[k].nbytes)
+    for stem, flds in aux_grouped.items():
+        wl = flds.get("weight")
+        if wl is None or len(wl.shape) != 2:
+            non2d_trunk_bytes += sum(int(loc.nbytes) for loc in flds.values())
+            continue
+        stems_by_raw[stem] = (num_layers, flds, False)
+
+    records: list[dict[str, Any]] = []
+    seen_plan_keys: set[str] = set()
+    pinned_count = 0
+    for raw_stem in sorted(stems_by_raw):
+        li, flds, is_router = stems_by_raw[raw_stem]
+        canon_stem = _canonical_omx_key(raw_stem)
+        src_info = _inspect_trunk_stem_spec(config, raw_stem, canon_stem, flds)
+        n_out, k_in = int(src_info["shape"][0]), int(src_info["shape"][1])
+        cat = classify_protected_trunk_tensor(canon_stem, shape=(n_out, k_in))
+        if is_router and cat is None:
+            cat = "router"
+        is_extra_pin = canon_stem in extra_pinned_canon
+        is_pinned = (cat is not None) or is_extra_pin
+        if is_pinned:
+            pinned_count += 1
+        src_nbytes = sum(
+            int(loc.nbytes) for fld, loc in flds.items() if fld != "bias"
+        )
+        bias_bytes = int(flds["bias"].nbytes) if "bias" in flds else 0
+        non2d_trunk_bytes += bias_bytes
+
+        explicit_spec = norm_trunk_plan.get(canon_stem)
+        if explicit_spec is not None:
+            seen_plan_keys.add(canon_stem)
+            req_b, req_gs = explicit_spec
+            if is_pinned:
+                if req_b < int(src_info["bits"]):
+                    raise ValueError(
+                        f"Refusing to downgrade protected trunk stem {raw_stem!r} "
+                        f"(category={cat or 'extra_pinned'}) from {src_info['bits']}-bit to {req_b}-bit"
+                    )
+                if req_b > int(src_info["bits"]) or (
+                    src_info["is_quantized"] and req_gs != src_info["group_size"]
+                ):
+                    raise ValueError(
+                        f"Refusing to modify protected trunk stem {raw_stem!r} "
+                        f"(category={cat or 'extra_pinned'})"
+                    )
+            if src_info["mode"] == "fp8":
+                raise ValueError(
+                    f"Cannot affine-requantize FP8 trunk stem {raw_stem!r} via trunk_quant_plan"
+                )
+            if k_in % req_gs != 0 or (k_in * req_b) % 32 != 0:
+                raise ValueError(
+                    f"Trunk stem {raw_stem!r} shape {(n_out, k_in)} incompatible with Q{req_b}_g{req_gs}"
+                )
+
+        if not is_pinned and src_info["mode"] != "fp8":
+            if (use_rushton_trunk or trunk_target_bpw is not None or explicit_spec is not None) and (
+                src_info["is_quantized"]
+                and int(src_info["bits"]) < 8
+                and not allow_lossy_trunk_repack
+            ):
+                raise ValueError(
+                    f"Refusing lossy trunk repack of unpinned stem {raw_stem!r} from "
+                    f"Q{src_info['bits']}_g{src_info['group_size']} (bits < 8); "
+                    "pass allow_lossy_trunk_repack=True strictly for ablation runs."
+                )
+
+        records.append(
+            {
+                "raw_stem": raw_stem,
+                "canon_stem": canon_stem,
+                "layer": li,
+                "fields": flds,
+                "src_info": src_info,
+                "n_out": n_out,
+                "k_in": k_in,
+                "src_nbytes": src_nbytes,
+                "is_pinned": is_pinned,
+                "category": cat or ("extra_pinned" if is_extra_pin else None),
+                "explicit_spec": explicit_spec,
+            }
+        )
+
+    unknown_plan = sorted(set(norm_trunk_plan) - seen_plan_keys)
+    if unknown_plan:
+        for uk in unknown_plan:
+            if uk in extra_pinned_canon or classify_protected_trunk_tensor(uk) is not None:
+                raise ValueError(
+                    f"Refusing to modify protected trunk stem {uk!r} (not found as an eligible 2D stem)"
+                )
+        raise ValueError(f"Unknown trunk stems in trunk_quant_plan: {unknown_plan}")
+
+    chosen_specs: dict[str, tuple[int, int] | None] = {
+        rec["raw_stem"]: rec["explicit_spec"] for rec in records
+    }
+
+    if use_rushton_trunk and records:
+        trunk_blocks: list[dict[str, Any]] = []
+        free_recs: list[tuple[dict[str, Any], list[float], dict[float, int]]] = []
+        pinned_bytes_est = 0
+        for rec in records:
+            n_out, k_in = rec["n_out"], rec["k_in"]
+            src_info = rec["src_info"]
+            src_bpw = float(src_info["bpw"])
+            src_nb = int(rec["src_nbytes"])
+            exp_spec = rec["explicit_spec"]
+            if rec["is_pinned"] or src_info["mode"] == "fp8":
+                trunk_blocks.append(
+                    {
+                        "name": rec["canon_stem"],
+                        "layer": rec["layer"],
+                        "n_params": n_out * k_in,
+                        "lambda_base": 1.0,
+                        "current_bpw": src_bpw,
+                        "shape": (n_out, k_in),
+                        "pinned": True,
+                        "pinned_bpw": src_bpw,
+                        "bytes_by_bpw": {src_bpw: src_nb},
+                    }
+                )
+                pinned_bytes_est += src_nb
+                continue
+            if exp_spec is not None:
+                eb = _AFFINE_SPEC_TO_BPW[exp_spec]
+                en = (
+                    src_nb
+                    if (
+                        src_info["is_quantized"]
+                        and (src_info["bits"], src_info["group_size"]) == exp_spec
+                    )
+                    else _affine_tensor_bytes(
+                        n_out, k_in, exp_spec[0], exp_spec[1], scale_itemsize=target_scale_itemsize
+                    )
+                )
+                trunk_blocks.append(
+                    {
+                        "name": rec["canon_stem"],
+                        "layer": rec["layer"],
+                        "n_params": n_out * k_in,
+                        "lambda_base": 1.0,
+                        "current_bpw": eb,
+                        "shape": (n_out, k_in),
+                        "pinned": True,
+                        "pinned_bpw": eb,
+                        "bytes_by_bpw": {eb: en},
+                    }
+                )
+                pinned_bytes_est += en
+                continue
+            valid_bpws = [
+                float(b)
+                for b in norm_trunk_opts
+                if k_in % _bpw_to_affine_spec(b)[1] == 0
+                and (k_in * _bpw_to_affine_spec(b)[0]) % 32 == 0
+            ]
+            if not valid_bpws:
+                trunk_blocks.append(
+                    {
+                        "name": rec["canon_stem"],
+                        "layer": rec["layer"],
+                        "n_params": n_out * k_in,
+                        "lambda_base": 1.0,
+                        "current_bpw": src_bpw,
+                        "shape": (n_out, k_in),
+                        "pinned": True,
+                        "pinned_bpw": src_bpw,
+                        "bytes_by_bpw": {src_bpw: src_nb},
+                    }
+                )
+                pinned_bytes_est += src_nb
+                continue
+            bytes_map: dict[float, int] = {src_bpw: src_nb}
+            for b in valid_bpws:
+                sb, sgs = _bpw_to_affine_spec(b)
+                if src_info["is_quantized"] and (src_info["bits"], src_info["group_size"]) == (sb, sgs):
+                    bytes_map[b] = src_nb
+                else:
+                    bytes_map[b] = _affine_tensor_bytes(
+                        n_out, k_in, sb, sgs, scale_itemsize=target_scale_itemsize
+                    )
+            blk: dict[str, Any] = {
+                "name": rec["canon_stem"],
+                "layer": rec["layer"],
+                "n_params": n_out * k_in,
+                "lambda_base": 1.0,
+                "current_bpw": src_bpw,
+                "shape": (n_out, k_in),
+                "pinned": False,
+                "bytes_by_bpw": bytes_map,
+            }
+            if len(valid_bpws) != len(norm_trunk_opts):
+                blk["distortions"] = {b: float(2.0 ** (-2.0 * b)) for b in valid_bpws}
+            trunk_blocks.append(blk)
+            free_recs.append((rec, valid_bpws, bytes_map))
+
+        if free_recs:
+            if trunk_budget_bytes is not None:
+                eff_budget: int | None = int(trunk_budget_bytes)
+            elif trunk_target_bpw is not None:
+                tb_canon = _canonical_bpw(trunk_target_bpw)
+                free_target = 0
+                for _rec, vbpws, bmap in free_recs:
+                    pick = tb_canon if tb_canon in bmap else min(vbpws, key=lambda x: abs(x - tb_canon))
+                    free_target += int(bmap[pick])
+                eff_budget = int(pinned_bytes_est + free_target)
+            else:
+                eff_budget = None
+            n_lay_tot = max(int(b["layer"]) for b in trunk_blocks) + 1
+            coupling = np.zeros((n_lay_tot,), dtype=np.float64)
+            if kl_frozen_layer is not None and kl_frozen_layer.size >= num_layers:
+                coupling[:num_layers] = np.maximum(
+                    np.asarray(kl_frozen_layer[:num_layers], dtype=np.float64), 0.0
+                )
+            else:
+                coupling[:num_layers] = 1.0
+            src_fmt = (
+                "bf16"
+                if (has_bf16_source or not base_is_quantized)
+                else ("oQ4e" if base_is_bit_exact_q4_g64 else None)
+            )
+            rushton_res = allocate_joint_trunk_moe_rushton(
+                trunk_blocks,
+                moe_coupling=coupling,
+                router_aware=True,
+                uma_budget_bytes=eff_budget,
+                trunk_options_bpw=tuple(float(b) for b in norm_trunk_opts),
+                r_min_trunk=min(4.0, float(min(norm_trunk_opts))),
+                r_max_trunk=max(8.5, float(max(norm_trunk_opts))),
+                dense_collinearity_warn=False,
+                expert_source_format=src_fmt,
+                allow_lossy_cold_repack=allow_lossy_cold_repack,
+            )
+            solved_bpw = rushton_res["trunk_bpw"]
+            for rec, _vbpws, _bmap in free_recs:
+                chosen_specs[rec["raw_stem"]] = _bpw_to_affine_spec(
+                    float(solved_bpw[rec["canon_stem"]])
+                )
+    elif trunk_target_bpw is not None:
+        t_bits, t_gs = _bpw_to_affine_spec(trunk_target_bpw)
+        for rec in records:
+            if rec["is_pinned"] or rec["explicit_spec"] is not None or rec["src_info"]["mode"] == "fp8":
+                continue
+            k_in = rec["k_in"]
+            if k_in % t_gs != 0 or (k_in * t_bits) % 32 != 0:
+                continue
+            chosen_specs[rec["raw_stem"]] = (t_bits, t_gs)
+
+    targets: dict[str, tuple[int, int]] = {}
+    stem_src_map: dict[str, dict[str, Any]] = {}
+    total_trunk_bytes = int(non2d_trunk_bytes)
+    for rec in records:
+        raw_stem = rec["raw_stem"]
+        src_info = rec["src_info"]
+        stem_src_map[raw_stem] = src_info
+        spec = chosen_specs.get(raw_stem)
+        if spec is None or rec["is_pinned"]:
+            total_trunk_bytes += int(rec["src_nbytes"])
+            continue
+        t_bits, t_gs = spec
+        if (
+            src_info["is_quantized"]
+            and int(src_info["bits"]) == t_bits
+            and int(src_info["group_size"]) == t_gs
+            and src_info["mode"] == "affine"
+        ):
+            total_trunk_bytes += int(rec["src_nbytes"])
+            continue
+        targets[raw_stem] = (t_bits, t_gs)
+        total_trunk_bytes += _affine_tensor_bytes(
+            rec["n_out"], rec["k_in"], t_bits, t_gs, scale_itemsize=target_scale_itemsize
+        )
+
+    return targets, stem_src_map, int(pinned_count), int(total_trunk_bytes)
+
+
 @dataclass(frozen=True)
 class PackOmxReport:
     """Summary receipt returned by :func:`pack_omx_xort_checkpoint`."""
@@ -2203,6 +2968,11 @@ class PackOmxReport:
     manifest_path: str
     cascaded_repack: dict[str, Any] = field(default_factory=dict)
     lock_telemetry: dict[str, Any] | None = None
+    bitwoven_lm_head: bool = False
+    mmap_embeddings_default: bool = False
+    trunk_requantized_stems: int = 0
+    trunk_pinned_stems: int = 0
+    trunk_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -2232,6 +3002,11 @@ class PackOmxReport:
             "calibration_source": self.calibration_source,
             "manifest_path": self.manifest_path,
             "cascaded_repack": dict(self.cascaded_repack),
+            "bitwoven_lm_head": self.bitwoven_lm_head,
+            "mmap_embeddings_default": self.mmap_embeddings_default,
+            "trunk_requantized_stems": self.trunk_requantized_stems,
+            "trunk_pinned_stems": self.trunk_pinned_stems,
+            "trunk_bytes": self.trunk_bytes,
         }
         if self.lock_telemetry is not None:
             out["lock_telemetry"] = dict(self.lock_telemetry)
@@ -2281,6 +3056,17 @@ def pack_omx_xort_checkpoint(
     lock_path: str | Path | None = None,
     min_free_mem_gib: float | None = None,
     free_mem_reader: Callable[[], float | None] | None = None,
+    bitwoven_lm_head: bool = False,
+    bitwoven_hi4_resident: bool = True,
+    bitwoven_chunk_rows: int = 4096,
+    mmap_embeddings_default: bool = False,
+    trunk_quant_plan: Mapping[str, Mapping[str, Any]] | None = None,
+    use_rushton_trunk: bool = False,
+    trunk_target_bpw: float | None = None,
+    trunk_budget_bytes: int | None = None,
+    trunk_options_bpw: Sequence[float] = _DEFAULT_TRUNK_OPTIONS_BPW,
+    extra_pinned_trunk: Sequence[str] = _DEFAULT_EXTRA_PINNED_TRUNK,
+    allow_lossy_trunk_repack: bool = False,
 ) -> PackOmxReport:
     """Stream-pack a Qwen4 checkpoint into `omx_xort_v1` (`oMX-Q4X2`, `oMX-XORT32`, or uniform `xort`).
 
@@ -2315,6 +3101,67 @@ def pack_omx_xort_checkpoint(
         raise ValueError("stream_bf16_lm_head=True requires bf16_expert_source (or bf16_base_url/bf16_url_map)")
     if stream_hf_shards and bf16_expert_source is None and not bf16_base_url and not bf16_url_map:
         raise ValueError("stream_hf_shards=True requires bf16_expert_source (or bf16_base_url/bf16_url_map)")
+    for bname, bval in (
+        ("bitwoven_lm_head", bitwoven_lm_head),
+        ("bitwoven_hi4_resident", bitwoven_hi4_resident),
+        ("mmap_embeddings_default", mmap_embeddings_default),
+        ("use_rushton_trunk", use_rushton_trunk),
+        ("allow_lossy_trunk_repack", allow_lossy_trunk_repack),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be a bool, got {type(bval).__name__}")
+    if isinstance(bitwoven_chunk_rows, bool) or int(bitwoven_chunk_rows) < 1:
+        raise ValueError(f"bitwoven_chunk_rows must be a positive int, got {bitwoven_chunk_rows!r}")
+    norm_trunk_target_bpw: float | None = None
+    if trunk_target_bpw is not None:
+        norm_trunk_target_bpw = _canonical_bpw(trunk_target_bpw)
+    norm_trunk_budget: int | None = None
+    if trunk_budget_bytes is not None:
+        if isinstance(trunk_budget_bytes, bool) or not isinstance(trunk_budget_bytes, (int, np.integer)) or int(trunk_budget_bytes) < 0:
+            raise ValueError(
+                f"trunk_budget_bytes must be a non-negative int or None, got {trunk_budget_bytes!r}"
+            )
+        norm_trunk_budget = int(trunk_budget_bytes)
+    if isinstance(trunk_options_bpw, (str, bytes, bytearray)) or not isinstance(trunk_options_bpw, Sequence):
+        raise ValueError("trunk_options_bpw must be a sequence of bpw floats")
+    norm_trunk_opts = tuple(sorted({_canonical_bpw(b) for b in trunk_options_bpw}))
+    if not norm_trunk_opts:
+        raise ValueError("trunk_options_bpw must be non-empty")
+    if isinstance(extra_pinned_trunk, (str, bytes, bytearray)) or not isinstance(extra_pinned_trunk, Sequence):
+        raise ValueError("extra_pinned_trunk must be a sequence of stem strings")
+    extra_pinned_list: list[str] = []
+    for item in extra_pinned_trunk:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"extra_pinned_trunk elements must be non-empty str, got {item!r}")
+        extra_pinned_list.append(_canonical_omx_key(item.strip()))
+    extra_pinned_canon = frozenset(extra_pinned_list)
+    norm_trunk_plan: dict[str, tuple[int, int]] = {}
+    if trunk_quant_plan is not None:
+        if not isinstance(trunk_quant_plan, Mapping):
+            raise ValueError("trunk_quant_plan must be a mapping of stem -> {'bits', 'group_size'}")
+        for raw_k, spec_v in trunk_quant_plan.items():
+            if not isinstance(raw_k, str) or not raw_k.strip():
+                raise ValueError(f"trunk_quant_plan keys must be non-empty str, got {raw_k!r}")
+            if not isinstance(spec_v, Mapping):
+                raise ValueError(f"trunk_quant_plan[{raw_k!r}] must be a mapping")
+            bits_v = spec_v.get("bits")
+            gs_v = spec_v.get("group_size")
+            mode_v = spec_v.get("mode", "affine")
+            if isinstance(bits_v, bool) or bits_v not in (4, 6, 8):
+                raise ValueError(f"trunk_quant_plan[{raw_k!r}]['bits'] must be 4, 6, or 8, got {bits_v!r}")
+            if isinstance(gs_v, bool) or gs_v not in (64, 128):
+                raise ValueError(f"trunk_quant_plan[{raw_k!r}]['group_size'] must be 64 or 128, got {gs_v!r}")
+            if mode_v != "affine":
+                raise ValueError(f"trunk_quant_plan[{raw_k!r}]['mode'] must be 'affine', got {mode_v!r}")
+            if (int(bits_v), int(gs_v)) not in _AFFINE_SPEC_TO_BPW:
+                raise ValueError(
+                    f"trunk_quant_plan[{raw_k!r}] unsupported (bits={bits_v}, group_size={gs_v}); "
+                    f"expected one of {sorted(_AFFINE_SPEC_TO_BPW)}"
+                )
+            ck = _canonical_omx_key(raw_k.strip())
+            if ck in norm_trunk_plan:
+                raise ValueError(f"Duplicate canonical stem in trunk_quant_plan: {ck!r}")
+            norm_trunk_plan[ck] = (int(bits_v), int(gs_v))
 
     _validate_min_free_mem_gib_arg(min_free_mem_gib)
     with optional_locked_swap_window(
@@ -2363,6 +3210,17 @@ def pack_omx_xort_checkpoint(
             device=str(device),
             scale_dtype=str(scale_dtype),
             lock_info=lock_info,
+            bitwoven_lm_head=bool(bitwoven_lm_head),
+            bitwoven_hi4_resident=bool(bitwoven_hi4_resident),
+            bitwoven_chunk_rows=int(bitwoven_chunk_rows),
+            mmap_embeddings_default=bool(mmap_embeddings_default),
+            norm_trunk_plan=norm_trunk_plan,
+            use_rushton_trunk=bool(use_rushton_trunk),
+            trunk_target_bpw=norm_trunk_target_bpw,
+            trunk_budget_bytes=norm_trunk_budget,
+            norm_trunk_opts=norm_trunk_opts,
+            extra_pinned_canon=extra_pinned_canon,
+            allow_lossy_trunk_repack=bool(allow_lossy_trunk_repack),
         )
 
 
@@ -2407,6 +3265,17 @@ def _pack_omx_xort_checkpoint_guarded(
     device: str,
     scale_dtype: str,
     lock_info: Any,
+    bitwoven_lm_head: bool,
+    bitwoven_hi4_resident: bool,
+    bitwoven_chunk_rows: int,
+    mmap_embeddings_default: bool,
+    norm_trunk_plan: Mapping[str, tuple[int, int]],
+    use_rushton_trunk: bool,
+    trunk_target_bpw: float | None,
+    trunk_budget_bytes: int | None,
+    norm_trunk_opts: tuple[float, ...],
+    extra_pinned_canon: frozenset[str],
+    allow_lossy_trunk_repack: bool,
 ) -> PackOmxReport:
     import mlx.core as mx
     from .model import Qwen4Config
@@ -2430,6 +3299,66 @@ def _pack_omx_xort_checkpoint_guarded(
     ).hexdigest()
 
     has_bf16_source = bf16_expert_source is not None or bool(bf16_base_url) or bool(bf16_url_map)
+    stream_bitwoven_lm = bool(bitwoven_lm_head and stream_bf16_lm_head and has_bf16_source)
+    local_lm_locs: dict[str, _TensorLocation] = {}
+    if bitwoven_lm_head:
+        if config.tie_word_embeddings:
+            raise ValueError(
+                "bitwoven_lm_head=True requires an untied lm_head (tie_word_embeddings=False; "
+                "Wave-3 guardrail prohibits resident bit-weaving on tied embeddings)"
+            )
+        if h_dim % 64 != 0:
+            raise ValueError(
+                f"bitwoven_lm_head=True requires hidden_size % 64 == 0, got {h_dim}"
+            )
+        if not stream_bitwoven_lm:
+            for orig_k, loc in locations.items():
+                if _is_mtp_or_vision_key(orig_k):
+                    continue
+                ck = _canonical_omx_key(orig_k)
+                if ck.startswith("lm_head."):
+                    local_lm_locs[ck[len("lm_head.") :]] = loc
+            if "weight" not in local_lm_locs:
+                raise ValueError(
+                    "bitwoven_lm_head=True without stream_bf16_lm_head requires lm_head.weight in source_dir"
+                )
+            if "bias" in local_lm_locs:
+                raise ValueError(
+                    "bitwoven_lm_head=True does not support an additive lm_head.bias tensor"
+                )
+            if "weight_scale_inv" in local_lm_locs:
+                raise ValueError(
+                    "bitwoven_lm_head=True does not support FP8 local lm_head without stream_bf16_lm_head=True"
+                )
+            if "scales" in local_lm_locs:
+                lm_spec = _infer_affine_spec(
+                    local_lm_locs["weight"],
+                    local_lm_locs["scales"],
+                    local_lm_locs.get("biases"),
+                    h_dim,
+                )
+                s_dt = local_lm_locs["scales"].dtype
+                b_dt = local_lm_locs["biases"].dtype
+                if (
+                    int(lm_spec["bits"]) != 8
+                    or int(lm_spec["group_size"]) != 64
+                    or lm_spec["mode"] != "affine"
+                    or s_dt != b_dt
+                    or s_dt not in _FLOAT_DTYPES
+                ):
+                    raise ValueError(
+                        f"Refusing bitwoven_lm_head=True from local Q{lm_spec['bits']}_g{lm_spec['group_size']} "
+                        "lm_head without stream_bf16_lm_head=True; pass bf16_expert_source with "
+                        "stream_bf16_lm_head=True (or a dense BF16/F16/F32 or Q8_g64 source_dir)."
+                    )
+            else:
+                wl = local_lm_locs["weight"]
+                if wl.dtype not in _FLOAT_DTYPES or len(wl.shape) != 2 or int(wl.shape[1]) != h_dim:
+                    raise ValueError(
+                        f"bitwoven_lm_head=True requires dense BF16/F16/F32 lm_head [V, {h_dim}] or Q8_g64; "
+                        f"got dtype={wl.dtype!r}, shape={wl.shape}"
+                    )
+
     prefixes, router_by_layer, moe_by_layer, layer_non_expert, aux_keys, lm_head_out_key = (
         _group_omx_base_tensors(
             locations,
@@ -2437,7 +3366,7 @@ def _pack_omx_xort_checkpoint_guarded(
             strip_vision=strip_vision,
             strip_mtp=strip_mtp,
             strip_ple=strip_ple,
-            drop_lm_head=(stream_bf16_lm_head and has_bf16_source),
+            drop_lm_head=((stream_bf16_lm_head and has_bf16_source) or bitwoven_lm_head),
         )
     )
     _validate_routers(router_by_layer, l_cnt, allow_quantized_router=allow_quantized_router)
@@ -2547,6 +3476,7 @@ def _pack_omx_xort_checkpoint_guarded(
         eff_permutations = saved_perm_data["new_to_old"]
 
     cal_source = "explicit_plan"
+    cal_kl_frozen: np.ndarray | None = None
     if eff_permutations is not None and n_hot_seq is not None:
         dummy_cal = MixedBitCalibration(
             traffic_counts=np.ones((l_cnt, e_cnt), dtype=np.float64),
@@ -2669,6 +3599,7 @@ def _pack_omx_xort_checkpoint_guarded(
             permutations=None,
         )
         cal_source = cal.source
+        cal_kl_frozen = cal.kl_frozen_layer
 
     n_hot_arr: np.ndarray = plan["n_hot"]
     new_to_old: np.ndarray = plan["new_to_old"]
@@ -2684,6 +3615,44 @@ def _pack_omx_xort_checkpoint_guarded(
 
     # Re-check Wave 0B + fs-bgpy fences on the final solved allocation BEFORE creating `odir` or downloading shards!
     _check_omx_lossy_fences(any_hot, any_cold)
+
+    trunk_active = bool(use_rushton_trunk or trunk_target_bpw is not None or norm_trunk_plan)
+    is_16gb_residency_pack = bool(bitwoven_lm_head or mmap_embeddings_default or trunk_active)
+    if is_16gb_residency_pack and allow_quantized_router:
+        warnings.warn(
+            "16 GB residency packs require fp32_router=True and unquantized (>= BF16) routers; "
+            "allow_quantized_router=True is strictly for ablation runs.",
+            UserWarning,
+            stacklevel=2,
+        )
+    trunk_targets: dict[str, tuple[int, int]] = {}
+    trunk_stem_src_map: dict[str, dict[str, Any]] = {}
+    trunk_pinned_stems = 0
+    trunk_bytes: int | None = None
+    if trunk_active:
+        trunk_targets, trunk_stem_src_map, trunk_pinned_stems, trunk_bytes = (
+            _plan_protected_trunk_compression(
+                config=config,
+                locations=locations,
+                layer_non_expert=layer_non_expert,
+                router_by_layer=router_by_layer,
+                aux_keys=aux_keys,
+                num_layers=l_cnt,
+                norm_trunk_plan=norm_trunk_plan,
+                use_rushton_trunk=use_rushton_trunk,
+                trunk_target_bpw=trunk_target_bpw,
+                trunk_budget_bytes=trunk_budget_bytes,
+                norm_trunk_opts=norm_trunk_opts,
+                extra_pinned_canon=extra_pinned_canon,
+                allow_lossy_trunk_repack=allow_lossy_trunk_repack,
+                has_bf16_source=has_bf16_source,
+                base_is_quantized=base_is_quantized,
+                base_is_bit_exact_q4_g64=base_is_bit_exact_q4_g64,
+                allow_lossy_cold_repack=allow_lossy_cold_repack,
+                scale_dtype=scale_dtype,
+                kl_frozen_layer=cal_kl_frozen,
+            )
+        )
 
     perm_sha256 = hashlib.sha256(
         json.dumps(new_to_old_list, separators=(",", ":")).encode("utf-8")
@@ -2711,6 +3680,20 @@ def _pack_omx_xort_checkpoint_guarded(
         "max_shard_bytes": int(max_shard_bytes),
         "allow_lossy_hot_repack": bool(allow_lossy_hot_repack),
         "allow_lossy_cold_repack": bool(allow_lossy_cold_repack),
+        "bitwoven_lm_head": bool(bitwoven_lm_head),
+        "bitwoven_hi4_resident": bool(bitwoven_hi4_resident),
+        "bitwoven_chunk_rows": int(bitwoven_chunk_rows),
+        "mmap_embeddings_default": bool(mmap_embeddings_default),
+        "use_rushton_trunk": bool(use_rushton_trunk),
+        "trunk_target_bpw": trunk_target_bpw,
+        "trunk_budget_bytes": trunk_budget_bytes,
+        "trunk_options_bpw": [float(b) for b in norm_trunk_opts],
+        "extra_pinned_trunk": sorted(extra_pinned_canon),
+        "trunk_quant_plan": {
+            k: {"bits": v[0], "group_size": v[1], "mode": "affine"}
+            for k, v in sorted(norm_trunk_plan.items())
+        },
+        "allow_lossy_trunk_repack": bool(allow_lossy_trunk_repack),
     }
 
     if resume:
@@ -2743,6 +3726,8 @@ def _pack_omx_xort_checkpoint_guarded(
                 "max_perm_diff": 0.0,
                 "routers_verified": True,
                 "router_verification": {},
+                "trunk_requant_overrides": {},
+                "trunk_requant_sources": {},
             },
         )
         _write_json_atomic(
@@ -2785,6 +3770,19 @@ def _pack_omx_xort_checkpoint_guarded(
     def _load_partial_wire(li: int, proj: str) -> dict[str, tuple[str, tuple[int, ...], bytes]]:
         rt_map, _ = load_safetensors_file(_partial_path(li, proj))
         return {k: (rt.dtype, tuple(int(d) for d in rt.shape), rt.to_bytes()) for k, rt in rt_map.items()}
+
+    def _has_completed_bitwoven_lm_head() -> bool:
+        return (
+            "aux_lm_head_hi4" in manifest.completed_aux
+            and "aux_lm_head_lo4" in manifest.completed_aux
+        )
+
+    def _has_completed_streamed_lm_head() -> bool:
+        return (
+            _has_completed_bitwoven_lm_head()
+            if bitwoven_lm_head
+            else ("aux_lm_head" in manifest.completed_aux)
+        )
 
     out_meta = dict(src_meta)
     out_meta["format"] = "pt"
@@ -2913,10 +3911,48 @@ def _pack_omx_xort_checkpoint_guarded(
                     layer_wire[r_locs["bias"].key] = _mx_to_wire(b_gate_perm)
                 del w_gate_orig, w_gate_perm, b_gate_orig, b_gate_perm
 
-                # Include base non-expert tensors belonging to layer `li` verbatim
-                for k in sorted(layer_non_expert.get(li, ())):
-                    loc = locations[k]
-                    layer_wire[k] = (loc.dtype, loc.shape, _read_raw_bytes(loc, fp_cache))
+                # Include base non-expert tensors belonging to layer `li` (verbatim or requantized per trunk plan)
+                layer_keys = sorted(layer_non_expert.get(li, ()))
+                if trunk_targets:
+                    grouped_ne: dict[str, dict[str, _TensorLocation]] = defaultdict(dict)
+                    verbatim_ne: list[str] = []
+                    for k in layer_keys:
+                        stem, fld = _split_trunk_stem_field(k)
+                        if stem in trunk_targets and fld:
+                            grouped_ne[stem][fld] = locations[k]
+                        else:
+                            verbatim_ne.append(k)
+                    for k in verbatim_ne:
+                        loc = locations[k]
+                        layer_wire[k] = (loc.dtype, loc.shape, _read_raw_bytes(loc, fp_cache))
+                    req_overrides = manifest.extra.setdefault("trunk_requant_overrides", {})
+                    req_sources = manifest.extra.setdefault("trunk_requant_sources", {})
+                    for raw_stem in sorted(grouped_ne):
+                        t_bits, t_gs = trunk_targets[raw_stem]
+                        src_info = trunk_stem_src_map[raw_stem]
+                        layer_wire.update(
+                            _requantize_trunk_stem_to_wire(
+                                raw_stem,
+                                grouped_ne[raw_stem],
+                                src_info,
+                                target_bits=t_bits,
+                                target_group_size=t_gs,
+                                scale_dtype=scale_dtype,
+                                fp_cache=fp_cache,
+                            )
+                        )
+                        req_overrides[raw_stem] = {
+                            "group_size": int(t_gs),
+                            "bits": int(t_bits),
+                            "mode": "affine",
+                        }
+                        req_sources[raw_stem] = (
+                            f"q{src_info['bits']}" if src_info["is_quantized"] else "bf16"
+                        )
+                else:
+                    for k in layer_keys:
+                        loc = locations[k]
+                        layer_wire[k] = (loc.dtype, loc.shape, _read_raw_bytes(loc, fp_cache))
 
                 sname = f"layer_{li:02d}.safetensors"
                 fbytes, sha = write_safetensors_raw_atomic(odir / sname, layer_wire, metadata=out_meta)
@@ -2950,8 +3986,16 @@ def _pack_omx_xort_checkpoint_guarded(
                 mx.clear_cache()
 
             # 1. Write bounded non-layer aux pass-through shards from `source_dir`
+            aux_requant_stems: dict[str, dict[str, _TensorLocation]] = defaultdict(dict)
+            aux_passthrough: list[str] = []
+            for k in aux_keys:
+                stem, fld = _split_trunk_stem_field(k)
+                if trunk_targets and stem in trunk_targets and fld:
+                    aux_requant_stems[stem][fld] = locations[k]
+                else:
+                    aux_passthrough.append(k)
             ordered_aux = sorted(
-                aux_keys,
+                aux_passthrough,
                 key=lambda k: (str(locations[k].shard), locations[k].data_start, k),
             )
             aux_groups: list[list[str]] = []
@@ -2986,6 +4030,75 @@ def _pack_omx_xort_checkpoint_guarded(
                 )
                 save_pack_manifest_atomic(odir, manifest)
                 del aux_wire
+
+            if aux_requant_stems and "aux_trunk_requant" not in manifest.completed_aux:
+                tr_wire: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+                req_overrides = manifest.extra.setdefault("trunk_requant_overrides", {})
+                req_sources = manifest.extra.setdefault("trunk_requant_sources", {})
+                for raw_stem in sorted(aux_requant_stems):
+                    t_bits, t_gs = trunk_targets[raw_stem]
+                    src_info = trunk_stem_src_map[raw_stem]
+                    tr_wire.update(
+                        _requantize_trunk_stem_to_wire(
+                            raw_stem,
+                            aux_requant_stems[raw_stem],
+                            src_info,
+                            target_bits=t_bits,
+                            target_group_size=t_gs,
+                            scale_dtype=scale_dtype,
+                            fp_cache=fp_cache,
+                        )
+                    )
+                    req_overrides[raw_stem] = {
+                        "group_size": int(t_gs),
+                        "bits": int(t_bits),
+                        "mode": "affine",
+                    }
+                    req_sources[raw_stem] = (
+                        f"q{src_info['bits']}" if src_info["is_quantized"] else "bf16"
+                    )
+                sname = "aux_trunk_requant.safetensors"
+                fbytes, sha = write_safetensors_raw_atomic(odir / sname, tr_wire, metadata=out_meta)
+                manifest.completed_aux["aux_trunk_requant"] = PackShardRecord(
+                    shard_file=sname,
+                    byte_size=fbytes,
+                    sha256=sha,
+                    tensor_keys=sorted(tr_wire.keys()),
+                    tensor_payload_bytes=sum(len(v[2]) for v in tr_wire.values()),
+                )
+                save_pack_manifest_atomic(odir, manifest)
+                del tr_wire
+                mx.clear_cache()
+
+            # 1b. Local dense or Q8_g64 `lm_head` -> atomic bit-woven `hi4`/`lo4`
+            if bitwoven_lm_head and not stream_bitwoven_lm and not _has_completed_bitwoven_lm_head():
+                wl = local_lm_locs["weight"]
+                if "scales" in local_lm_locs:
+                    sl = local_lm_locs["scales"]
+                    bl = local_lm_locs["biases"]
+                    hi_rec, lo_rec = _pack_local_q8_lm_head_bitwoven(
+                        wl, sl, bl, fp_cache, odir=odir, chunk_rows=bitwoven_chunk_rows
+                    )
+                    lm_scale_kind = str(sl.dtype)
+                else:
+                    hi_rec, lo_rec = _pack_streamed_bf16_lm_head_bitwoven(
+                        fp_cache[wl.shard],
+                        data_base=0,
+                        b0=wl.data_start,
+                        dtype=wl.dtype,
+                        shape=wl.shape,
+                        odir=odir,
+                        chunk_rows=bitwoven_chunk_rows,
+                    )
+                    lm_scale_kind = str(wl.dtype)
+                manifest.completed_aux["aux_lm_head_hi4"] = hi_rec
+                manifest.completed_aux["aux_lm_head_lo4"] = lo_rec
+                manifest.extra["bitwoven_lm_head_info"] = {
+                    "vocab_size": int(wl.shape[0]),
+                    "hidden_size": int(h_dim),
+                    "scale_kind": lm_scale_kind,
+                }
+                save_pack_manifest_atomic(odir, manifest)
 
             # 2. Layers requiring NO BF16 source (all hot verbatim from base)
             layers_needing_bf16: set[int] = set()
@@ -3072,11 +4185,11 @@ def _pack_omx_xort_checkpoint_guarded(
                             if li not in manifest.completed_layers and not _has_valid_partial(li, proj):
                                 pending_items.append((kind, li, proj, rk))
                         elif kind == "lm_head":
-                            if "aux_lm_head" not in manifest.completed_aux:
+                            if not _has_completed_streamed_lm_head():
                                 pending_items.append((kind, li, proj, rk))
                         elif kind == "discover_single":
                             if any(l_i not in manifest.completed_layers for l_i in layers_needing_bf16) or (
-                                stream_bf16_lm_head and "aux_lm_head" not in manifest.completed_aux
+                                stream_bf16_lm_head and not _has_completed_streamed_lm_head()
                             ):
                                 pending_items.append((kind, li, proj, rk))
                     if not pending_items:
@@ -3101,7 +4214,7 @@ def _pack_omx_xort_checkpoint_guarded(
                                     if li in layers_needing_bf16 and li not in manifest.completed_layers:
                                         pending_items.append(("expert", li, proj, rk))
                                 elif stream_bf16_lm_head and _OMX_BF16_LM_HEAD_KEY_RE.fullmatch(rk):
-                                    if "aux_lm_head" not in manifest.completed_aux:
+                                    if not _has_completed_streamed_lm_head():
                                         pending_items.append(("lm_head", -1, "lm_head", rk))
 
                         in_mem: dict[int, dict[str, dict[str, tuple[str, tuple[int, ...], bytes]]]] = defaultdict(dict)
@@ -3114,6 +4227,39 @@ def _pack_omx_xort_checkpoint_guarded(
                                 shape = tuple(int(d) for d in info["shape"])
                                 b0, b1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
                                 if kind == "lm_head":
+                                    if bitwoven_lm_head:
+                                        if len(shape) != 2 or int(shape[1]) != h_dim:
+                                            raise ValueError(
+                                                f"Streamed BF16 lm_head {rk!r} shape {shape} != [V, {h_dim}]"
+                                            )
+                                        if int(shape[0]) != int(config.vocab_size):
+                                            raise ValueError(
+                                                f"Streamed BF16 lm_head {rk!r} vocab={shape[0]} != "
+                                                f"config.vocab_size={config.vocab_size}"
+                                            )
+                                        if dt in _FLOAT_DTYPES and (b1 - b0) != int(shape[0]) * int(shape[1]) * _DTYPE_ITEMSIZE[dt]:
+                                            raise ValueError(
+                                                f"Streamed BF16 lm_head {rk!r} byte span {b1 - b0} != "
+                                                f"expected {int(shape[0]) * int(shape[1]) * _DTYPE_ITEMSIZE[dt]}"
+                                            )
+                                        hi_rec, lo_rec = _pack_streamed_bf16_lm_head_bitwoven(
+                                            sfp,
+                                            data_base=data_base,
+                                            b0=b0,
+                                            dtype=dt,
+                                            shape=shape,
+                                            odir=odir,
+                                            chunk_rows=bitwoven_chunk_rows,
+                                        )
+                                        manifest.completed_aux["aux_lm_head_hi4"] = hi_rec
+                                        manifest.completed_aux["aux_lm_head_lo4"] = lo_rec
+                                        manifest.extra["bitwoven_lm_head_info"] = {
+                                            "vocab_size": int(shape[0]),
+                                            "hidden_size": int(shape[1]),
+                                            "scale_kind": str(dt),
+                                        }
+                                        save_pack_manifest_atomic(odir, manifest)
+                                        continue
                                     sfp.seek(data_base + b0)
                                     raw_lm = sfp.read(b1 - b0)
                                     lm_wire = {lm_head_out_key: (dt, shape, raw_lm)}
@@ -3262,9 +4408,13 @@ def _pack_omx_xort_checkpoint_guarded(
     if len(manifest.completed_layers) != l_cnt:
         missing_l = sorted(set(range(l_cnt)) - set(manifest.completed_layers))
         raise RuntimeError(f"Incomplete oMX pack: missing layers {missing_l}")
-    if stream_bf16_lm_head and has_bf16_source and "aux_lm_head" not in manifest.completed_aux:
+    if stream_bf16_lm_head and has_bf16_source and not _has_completed_streamed_lm_head():
         raise RuntimeError(
-            f"Incomplete oMX pack: missing streamed BF16 lm_head (`aux_lm_head`) from {source_repo_id!r}"
+            f"Incomplete oMX pack: missing streamed BF16 lm_head from {source_repo_id!r}"
+        )
+    if bitwoven_lm_head and not _has_completed_bitwoven_lm_head():
+        raise RuntimeError(
+            "Incomplete oMX pack: missing bit-woven lm_head_{hi4,lo4}.safetensors"
         )
 
     # Finalize index, auxiliary files, expert_permutation.json, config.json, pack_manifest.json
@@ -3275,6 +4425,8 @@ def _pack_omx_xort_checkpoint_guarded(
         rec = manifest.completed_aux[aux_k]
         output_shards.append(rec.shard_file)
         output_total_bytes += int(rec.tensor_payload_bytes)
+        if aux_k in _BITWOVEN_AUX_KEYS:
+            continue
         for tk in rec.tensor_keys:
             weight_map_out[tk] = rec.shard_file
     for li in range(l_cnt):
@@ -3325,6 +4477,19 @@ def _pack_omx_xort_checkpoint_guarded(
     else:
         cold_src_label = "local_bf16"
 
+    trunk_overrides_raw = manifest.extra.get("trunk_requant_overrides") or {}
+    trunk_overrides: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in trunk_overrides_raw.items()
+    }
+    trunk_sources_raw = manifest.extra.get("trunk_requant_sources") or {}
+    trunk_requantized_stems = len(trunk_overrides)
+    if trunk_requantized_stems == 0:
+        trunk_source_label = "verbatim"
+    elif any(str(v).startswith("q") for v in trunk_sources_raw.values()):
+        trunk_source_label = "base_q8_requant"
+    else:
+        trunk_source_label = "base_bf16"
+
     cascaded_meta: dict[str, Any] = {
         "source_expert_format": src_exp_fmt,
         "hot_source": hot_src_label,
@@ -3336,7 +4501,15 @@ def _pack_omx_xort_checkpoint_guarded(
         "hot_cascaded_experts": hot_cascaded,
         "cold_xort_experts": cold_xort_experts,
         "lossy_transitions": lossy_transitions,
+        "trunk_source": trunk_source_label,
+        "trunk_requantized_stems": int(trunk_requantized_stems),
+        "trunk_pinned_stems": int(trunk_pinned_stems),
+        "trunk_bytes": trunk_bytes,
     }
+    if trunk_source_label == "base_q8_requant":
+        cascaded_meta["trunk_q8_to_q4_note"] = "E8/E4 ~ 2e-3 (48 dB -> 21 dB)"
+    if is_16gb_residency_pack:
+        cascaded_meta["fp32_router_required"] = True
 
     router_verif_map = manifest.extra.get("router_verification") or {}
     router_verif_list = [router_verif_map[str(li)] for li in range(l_cnt) if str(li) in router_verif_map]
@@ -3390,10 +4563,24 @@ def _pack_omx_xort_checkpoint_guarded(
                         if lm is not None and 0 <= int(lm.group("layer")) < l_cnt:
                             qtbl.pop(key_k, None)
                             continue
-                    if stream_bf16_lm_head and has_bf16_source:
+                    if (stream_bf16_lm_head and has_bf16_source) or bitwoven_lm_head:
                         ck = _canonical_omx_key(key_k)
                         if ck in ("lm_head", "lm_head.weight"):
                             qtbl.pop(key_k, None)
+            if trunk_overrides:
+                q_targets: list[dict[str, Any]] = []
+                if not isinstance(tbl_root.get("quantization"), dict):
+                    tbl_root["quantization"] = {}
+                q_targets.append(tbl_root["quantization"])
+                if isinstance(tbl_root.get("quantization_config"), dict):
+                    q_targets.append(tbl_root["quantization_config"])
+                for qtbl in q_targets:
+                    for raw_stem, ov in sorted(trunk_overrides.items()):
+                        canon_stem = _canonical_omx_key(raw_stem)
+                        for existing_k in list(qtbl):
+                            if _canonical_omx_key(existing_k) in (canon_stem, f"{canon_stem}.weight"):
+                                qtbl.pop(existing_k, None)
+                        qtbl[raw_stem] = dict(ov)
             tbl_root.pop("mixed_bit_experts", None)
     omx_meta: dict[str, Any] = {
         "format": "omx_xort_v1",
@@ -3405,9 +4592,45 @@ def _pack_omx_xort_checkpoint_guarded(
         "expert_permutation_file": saved_perm_path.name,
         "cascaded_repack": cascaded_meta,
     }
+    if is_16gb_residency_pack:
+        omx_meta["recommended_runtime"] = {
+            "fp32_router": True,
+            "kv_mode": "q4_quarot",
+            "gdn_state_mode": "int8_ef4",
+        }
     out_cfg["omx_xort"] = omx_meta
     if isinstance(out_cfg.get("text_config"), dict):
         out_cfg["text_config"]["omx_xort"] = omx_meta
+    if bitwoven_lm_head:
+        bw_info = manifest.extra.get("bitwoven_lm_head_info") or {}
+        if not bw_info:
+            hi_hdr, _ = _read_safetensors_header(odir / "lm_head_hi4.safetensors")
+            lo_hdr, _ = _read_safetensors_header(odir / "lm_head_lo4.safetensors")
+            bw_info = {
+                "vocab_size": int(hi_hdr["lm_head.w_hi4"]["shape"][0]),
+                "hidden_size": int(hi_hdr["lm_head.w_hi4"]["shape"][1]) * 8,
+                "scale_kind": str(lo_hdr["lm_head.scales"]["dtype"]),
+            }
+        bw_cfg: dict[str, Any] = {
+            "hi4_file": "lm_head_hi4.safetensors",
+            "lo4_file": "lm_head_lo4.safetensors",
+            "hi4_resident": bool(bitwoven_hi4_resident),
+            "lo4_resident": False,
+            "vocab_size": int(bw_info["vocab_size"]),
+            "hidden_size": int(bw_info["hidden_size"]),
+            "group_size": 64,
+            "scale_dtype": str(bw_info["scale_kind"]),
+            "source": "bf16_stream" if stream_bitwoven_lm else "local_base",
+        }
+        out_cfg["bitwoven_lm_head"] = bw_cfg
+        out_cfg["cold_head_resident"] = False
+        if isinstance(out_cfg.get("text_config"), dict):
+            out_cfg["text_config"]["bitwoven_lm_head"] = dict(bw_cfg)
+            out_cfg["text_config"]["cold_head_resident"] = False
+    if mmap_embeddings_default:
+        out_cfg["mmap_embeddings"] = True
+        if isinstance(out_cfg.get("text_config"), dict):
+            out_cfg["text_config"]["mmap_embeddings"] = True
     _write_json_atomic(odir / "config.json", out_cfg)
 
     manifest.finalized = True
@@ -3441,6 +4664,11 @@ def _pack_omx_xort_checkpoint_guarded(
         manifest_path=str(saved_perm_path),
         cascaded_repack=cascaded_meta,
         lock_telemetry=final_lock_telemetry,
+        bitwoven_lm_head=bool(bitwoven_lm_head),
+        mmap_embeddings_default=bool(mmap_embeddings_default),
+        trunk_requantized_stems=int(trunk_requantized_stems),
+        trunk_pinned_stems=int(trunk_pinned_stems),
+        trunk_bytes=trunk_bytes,
     )
 
 
