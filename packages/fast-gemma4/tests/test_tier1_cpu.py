@@ -701,8 +701,8 @@ def test_defaults_swa512_and_roll_slots256_cpu() -> None:
     """Verify Deliverable #2: aligned `swa_ring_cap=512`, `b_slots=256`, `waves=1`, `select_execution_plan`."""
     from fast_gemma4.engine import select_execution_plan
 
-    assert inspect.signature(FastGemma4Model.make_batch_cache).parameters["swa_ring_cap"].default == 512
-    assert inspect.signature(FastGemma4Model.make_slot_cache).parameters["swa_ring_cap"].default == 512
+    assert inspect.signature(FastGemma4Model.make_batch_cache).parameters["swa_ring_cap"].default is None
+    assert inspect.signature(FastGemma4Model.make_slot_cache).parameters["swa_ring_cap"].default is None
     sig_roll = inspect.signature(run_decode_rolling).parameters
     assert sig_roll["b_slots"].default == 256
     assert sig_roll["swa_ring_cap"].default == 512
@@ -728,6 +728,9 @@ def test_defaults_swa512_and_roll_slots256_cpu() -> None:
             m.make_batch_cache({"l_sys": 0, "k_sys": [], "v_sys": []}, batch_size=2, swa_ring_cap=256)
         with pytest.raises(ValueError):
             m.make_slot_cache({"l_sys": 0, "k_sys": [], "v_sys": []}, batch_size=2, swa_ring_cap=600)
+        b_def = m.make_batch_cache({"l_sys": 0, "k_sys": [], "v_sys": []}, batch_size=2)
+        c_def = m.make_slot_cache({"l_sys": 0, "k_sys": [], "v_sys": []}, batch_size=2)
+        assert int(b_def["meta_swa"].data[1]) == 512 and c_def["swa_cap"] == 512
         c512 = m.make_slot_cache({"l_sys": 0, "k_sys": [], "v_sys": []}, batch_size=2, swa_ring_cap=512)
         c1024 = m.make_slot_cache({"l_sys": 0, "k_sys": [], "v_sys": []}, batch_size=2, swa_ring_cap=1024)
         assert c512["swa_cap"] == 512 and c1024["swa_cap"] == 1024
@@ -890,11 +893,26 @@ def test_drain_ff_slots_mixed_ks_swa512_wrap_cpu() -> None:
                     self.seq = seq
                     self.used = False
                     self.stopped = False
+                    self._stopped_hist: list[bool] = []
 
                 def try_consume_tokens(self, toks):
-                    if toks == [1]:
-                        self.stopped = True
-                    return 1
+                    n = 0
+                    for tok in toks:
+                        if self.stopped:
+                            break
+                        self._stopped_hist.append(self.stopped)
+                        if tok == 1:
+                            self.stopped = True
+                        n += 1
+                    return n
+
+                def rollback(self, n: int):
+                    cnt = int(n)
+                    if cnt > len(self._stopped_hist):
+                        return False
+                    for _ in range(cnt):
+                        self.stopped = self._stopped_hist.pop()
+                    return None
 
                 def is_stopped(self):
                     return self.stopped
@@ -1011,12 +1029,33 @@ class _ForcedRunMatcher:
 
     def __init__(self, picks: int) -> None:
         self.left, self.ff = picks, []
+        self._hist: list[tuple[int, list[int]]] = []
 
     def try_consume_tokens(self, toks):
-        self.left -= 1
-        n_ff = toks[0] % 16 if toks[0] % 16 < 6 else toks[0] % 16 + 3
-        self.ff = [] if self.left <= 0 else [3 + (toks[0] * 7 + j) % (_TOY_VOCAB - 3) for j in range(n_ff)]
-        return 1
+        n = 0
+        for tok in toks:
+            if self.ff:
+                if tok != self.ff[0]:
+                    break
+                self._hist.append((self.left, list(self.ff)))
+                self.ff.pop(0)
+            elif self.left > 0:
+                self._hist.append((self.left, list(self.ff)))
+                self.left -= 1
+                n_ff = tok % 16 if tok % 16 < 6 else tok % 16 + 3
+                self.ff = [] if self.left <= 0 else [3 + (tok * 7 + j) % (_TOY_VOCAB - 3) for j in range(n_ff)]
+            else:
+                break
+            n += 1
+        return n
+
+    def rollback(self, n: int):
+        cnt = int(n)
+        if cnt > len(self._hist):
+            return False
+        for _ in range(cnt):
+            self.left, self.ff = self._hist.pop()
+        return None
 
     def compute_ff_tokens(self):
         return list(self.ff)
@@ -2486,6 +2525,7 @@ def test_use_ane_ring_auto_chip_ram_batch_and_explicit_overrides_cpu(tmp_path: P
             "mask_fallbacks": 0,
             "used_speculative": False,
             "used_ane_ring": ring_arg is not None,
+            "ane_covered_tokens": sum(len(s) for s in sufs) if ring_arg is not None else 0,
         }
 
     def _fake_prompt_lookup(_model: Any, _stop: Any, _g: Any, _lg: Any, _ob: Any, _c: Any, _wp: Any, B: int, **_kw: Any) -> dict[str, Any]:

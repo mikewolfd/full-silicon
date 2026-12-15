@@ -243,7 +243,7 @@ def test_batch_order_gate_catches_equal_recall_change(tmp_path, monkeypatch):
 
 
 def test_unavailable_backend_is_never_counted_as_measured(monkeypatch, tmp_path):
-    from fast_shared import cpu_kernels
+    from fast_search.backends import cpu as cpu_kernels
 
     monkeypatch.setattr(cpu_kernels, "get_cpu_retrieval_lib", lambda **kw: ("numpy", None))
     grid = dict(

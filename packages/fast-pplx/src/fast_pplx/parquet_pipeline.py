@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+import functools
 import os
 from pathlib import Path
 import queue
@@ -143,9 +144,12 @@ class _DocPrefixSpanEngineProxy:
     def __init__(self, engine: Any) -> None:
         self._engine = engine
 
-    def encode_corpus(self, *args: Any, **kwargs: Any) -> np.ndarray:
-        kwargs.setdefault("exclude_document_prefix", True)
-        return self._engine.encode_corpus(*args, **kwargs)
+        @functools.wraps(engine.encode_corpus)
+        def _encode_corpus(*args: Any, **kwargs: Any) -> np.ndarray:
+            kwargs.setdefault("exclude_document_prefix", True)
+            return self._engine.encode_corpus(*args, **kwargs)
+
+        self.encode_corpus = _encode_corpus
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._engine, name)

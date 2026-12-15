@@ -1343,7 +1343,8 @@ def test_prose_and_json_mtp_on_off(tmp_path, monkeypatch, toy_dir):
         r_off = eng.generate(prompt, max_tokens=12, json_schema=schema, speculative=False)
         m_cold._cold_lm_head.calls = 0
         r_on = eng.generate(prompt, max_tokens=12, json_schema=schema, speculative=True)
-    assert m_cold._cold_lm_head.calls >= 1
+        cold_calls = m_cold._cold_lm_head.calls
+    assert cold_calls >= 1
     assert r_on.token_ids == r_off.token_ids
     assert r_on.text == r_off.text
     assert r_on.finish_reason == r_off.finish_reason == "stop"
