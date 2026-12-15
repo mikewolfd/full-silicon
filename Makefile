@@ -169,6 +169,16 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_wave5_gptq_fp16_scales_cpu.py \
 		packages/fast-shared/tests/test_hardening_fixes_cpu.py \
 		packages/fast-shared/tests/test_calibrator_pad_anchor_cpu.py \
+		packages/fast-shared/tests/test_power_planner_and_gcd_cpu.py \
+		packages/fast-shared/tests/test_omx_xort32_cpu.py \
+		packages/fast-shared/tests/test_hessian_calibrator_cpu.py \
+		packages/fast-shared/tests/test_safetensors_bijection_cpu.py \
+		packages/fast-shared/tests/test_coding_eval_cpu.py \
+		packages/fast-shared/tests/test_mlx_air_fingerprint_cpu.py \
+		packages/fast-gpt-oss/tests/test_gpt_oss_omx_xort32_cpu.py \
+		packages/fast-qwen4/tests/test_qwen4_omx_xort_cpu.py \
+		packages/fast-gemma4/tests/test_gemma4_num_experts_qmv_cpu.py \
+		tests/test_ldlq_control_and_fixtures_cpu.py \
 		packages/fast-shared/tests/test_ficg_dead_channels_cpu.py \
 		packages/fast-shared/tests/test_cold_head_l7rs_cpu.py \
 		packages/fast-shared/tests/test_uma_candidate_head_cpu.py \
