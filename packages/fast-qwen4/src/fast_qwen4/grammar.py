@@ -38,6 +38,7 @@ class Qwen4GrammarHelper(GrammarHelper):
         max_whitespace_run: int | None = DEFAULT_MAX_WHITESPACE_RUN,
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
+        unordered_object_keys: bool = False,
         _allow_ws_guard_when_fixed: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
@@ -58,6 +59,7 @@ class Qwen4GrammarHelper(GrammarHelper):
             max_whitespace_run=eff_max_ws,
             eos_token_id=eff_eos,
             separators=eff_sep,
+            unordered_object_keys=unordered_object_keys,
             _allow_ws_guard_when_fixed=(whitespace_flexible is not False),
             **extra,
         )
@@ -72,6 +74,7 @@ class Qwen4GrammarHelper(GrammarHelper):
         max_whitespace_run: int | None = DEFAULT_MAX_WHITESPACE_RUN,
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
+        unordered_object_keys: bool = False,
     ) -> None:
         eff_max_ws = DEFAULT_MAX_WHITESPACE_RUN if max_whitespace_run is None else int(max_whitespace_run)
         if eff_max_ws < 0:
@@ -88,6 +91,7 @@ class Qwen4GrammarHelper(GrammarHelper):
                 if eos_token_id is not None
                 else getattr(tokenizer, "eos_token_id", getattr(tokenizer, "eos_token", EOS_TOKEN_ID))
             ),
+            unordered_object_keys=unordered_object_keys,
             _allow_ws_guard_when_fixed=(whitespace_flexible is not False),
         )
 
@@ -106,6 +110,7 @@ class PerDocGrammarHelper(_BasePerDocGrammarHelper):
         max_whitespace_run: int | None = DEFAULT_MAX_WHITESPACE_RUN,
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
+        unordered_object_keys: bool = False,
         std_schema: str | dict[str, Any] | None = None,
         sync_ff_with_std: bool = True,
         helper_cls: type[GrammarHelper] = Qwen4GrammarHelper,
@@ -119,6 +124,7 @@ class PerDocGrammarHelper(_BasePerDocGrammarHelper):
             max_whitespace_run=max_whitespace_run,
             eos_token_id=eos_token_id,
             separators=separators,
+            unordered_object_keys=unordered_object_keys,
             std_schema=std_schema,
             sync_ff_with_std=sync_ff_with_std,
             helper_cls=helper_cls,

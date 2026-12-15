@@ -40,6 +40,7 @@ class GrammarHelper(_BaseGrammarHelper):
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = True,
+        unordered_object_keys: bool = False,
         _allow_ws_guard_when_fixed: bool = False,
     ) -> dict[str, Any]:
         return _BaseGrammarHelper._resolve_init_params(
@@ -51,6 +52,7 @@ class GrammarHelper(_BaseGrammarHelper):
             eos_token_id=eos_token_id,
             separators=separators if separators is not None else ((",", ": ") if whitespace_flexible is None else (",", ":")),
             canon_bpe_tier_a=canon_bpe_tier_a,
+            unordered_object_keys=unordered_object_keys,
         )
 
     def __init__(
@@ -64,6 +66,7 @@ class GrammarHelper(_BaseGrammarHelper):
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
         canon_bpe_tier_a: bool = True,
+        unordered_object_keys: bool = False,
     ) -> None:
         super().__init__(
             tokenizer,
@@ -75,6 +78,7 @@ class GrammarHelper(_BaseGrammarHelper):
             max_whitespace_run=max_whitespace_run,
             eos_token_id=eos_token_id,
             canon_bpe_tier_a=canon_bpe_tier_a,
+            unordered_object_keys=unordered_object_keys,
         )
 
 
